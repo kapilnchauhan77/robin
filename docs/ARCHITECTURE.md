@@ -6,197 +6,150 @@ The benchmark is OpenAI's Skydive. Robin should match it on speed and on screen 
 
 ## 1. What Robin must do
 
-| # | Capability | Target |
-|---|---|---|
-| C1 | Hear you at any time, tell whether you are talking to Robin, and start acting before you finish the sentence | Simple commands start within 300 ms of speech end |
-| C2 | See the screen continuously, not one screenshot per step | Fresh view within 100 ms of any change |
-| C3 | Act on any app: accessibility actions first, then keys, then pointer | One UI action, including the check, under 1 s |
-| C4 | Build whole things in one step where an app allows it (a diagram pasted into Excalidraw, a doc through its API) | A 10-box diagram in under 10 s |
-| C5 | Draw on top of the screen to point things out | Ink appears within 100 ms |
-| C6 | Notice events and offer help unprompted: a meeting starting, a failing build, a long email thread, a form you keep filling | Suggestions are rare, relevant, and dismissible with one key |
-| C7 | Reach your services: mail, calendar, chat, code hosts, docs, through MCP connectors and your subscriptions | No API keys required where a subscription CLI exists |
-| C8 | Remember preferences, people and ongoing work across days | Recall a fact from last week in one turn |
-| C9 | Stop the moment you take over, and resume on "go on" | Pause within 150 ms of your input |
-| C10 | Never take a consequential action without your OK | All sends, payments and deletes go through approval |
+Each target is split by path. Local paths use no network. Model paths include a cloud model call. Times are from the moment you stop speaking.
 
-## 2. Where the time goes today (lessons from the Node prototype)
+| # | Capability | Local path (p50 / p95) | Model path (p50 / p95) |
+|---|---|---|---|
+| C1 | Hear you at any time, tell whether you are talking to Robin, start before you finish | Known command starts: 0.5 s / 0.9 s (end-of-speech detection alone takes 0.3 to 0.7 s) | First action: 1.5 s / 3 s |
+| C2 | See the screen continuously | New frame and accessibility change on the bus: 100 ms / 250 ms | n/a |
+| C3 | Act on any app (skill, connector, accessibility, keys, pointer) | Action plus check: 150 ms / 400 ms | Next action after a check: 1.5 s / 3 s |
+| C4 | Build whole things through the app's best channel (a diagram pasted into Excalidraw) | Paste: 200 ms | First shapes on the canvas: 3 s / 6 s, then more batches while you talk |
+| C5 | Draw on top of the screen to point things out | Ink: 50 ms | Ink placed by the model: 1.5 s / 3 s |
+| C6 | Offer help on events (meeting starting, build failed, a form you keep filling) | n/a | Suggestion acceptance of 40% or more, with at least 2 suggestions a day |
+| C7 | Reach your services through MCP connectors | n/a | First result: 2 s / 5 s |
+| C8 | Remember preferences, people and ongoing work | Recall: 50 ms | n/a |
+| C9 | Stop the moment you take over, resume on "go on" | Pause: 150 ms / 300 ms | n/a |
+| C10 | Never take a consequential action without your OK | Always | Always |
 
-The Node prototype was slow because of how it was designed, more than because of Node. The measurements:
+The prototype's numbers set the bar to beat. Model round trips took 2 to 4 s per step, with one screenshot per step and one shape per step. Excalidraw took 30 to 140 s for a single shape.
 
-- Model round trips cost 2 to 4 s each, and a task took one round trip per step.
-- Each step took a fresh screenshot and accessibility read before the model call.
-- Subscription CLIs add start-up time to every call. A warm process pool reduced this but did not remove it.
-- The model drew one shape per step. Excalidraw took 30 to 140 s for a single shape.
+## 2. What decides speed
 
-A Rust core lowers idle CPU and memory and gives predictable latency on the event path. Most of the speed, though, comes from three design choices:
+Model latency decides most of Robin's speed. The implementation language does not. Rust is chosen for the daemon because it is always on: small idle cost, predictable latency on the event path, safe concurrency, one binary. The speed comes from four design choices:
 
-1. **Streaming everything.** Audio, screen and the model's output are all streams. Robin acts on partial results.
-2. **Fast local paths.** A small on-device model handles wake detection, intent and common commands with no network call.
-3. **Whole-artifact actions.** Where an app has a better channel than the pointer (clipboard formats, URLs, APIs, MCP), Robin uses it.
+1. **Local first.** End-of-speech detection, speech-to-text, the "is this for me?" decision, and known commands all run on the device.
+2. **Realtime sessions for the model path.** A request/response API cannot take new input mid-stream. Robin uses a realtime (bidirectional) model session, so audio, screen changes and action results flow in while the model is still thinking. Where only request/response is available, Robin cancels the call and re-issues it with the new state. That is a deliberate fallback, not the main path.
+3. **Prompt caching.** Each model call re-sends the screen as an image. The system prompt, tools and the unchanged part of the context are cached, so a call costs about what changed.
+4. **Whole-artifact actions.** Where an app has a better channel than the pointer (clipboard formats, URLs, an extension, MCP), Robin uses it.
+
+**Subscription CLIs** (Claude Code, Codex, Gemini CLI, OpenCode) are not on the latency path. They cannot stream partial tool calls to an outside executor, and using them as a product's backend may break their terms. Robin uses them only for long background work the user starts ("research this and write it up"), on the user's own account, through each CLI's normal interface.
 
 ## 3. Shape of the system
 
+Two processes:
+
 ```
-          ┌──────────────────────── Shell (Swift, macOS) ─────────────────────────┐
-          │ menu bar · overlay/ink · approvals · settings · automation builder    │
-          └───────────────▲───────────────────────────────────────▲──────────────┘
-                          │ local IPC (Unix socket, protobuf)     │
-┌─────────────────────────┴──────────── robind (Rust, tokio) ─────┴──────────────┐
-│                                                                                │
-│  Senses ──► Event bus ──► Attention ──► Planner ──► Executor ──► Verifier      │
-│   screen      (typed     (is this      (tiered     (skills,     (screen diff, │
-│   audio        events,    for me?      models)      AX, keys,    AX check)    │
-│   activity     ring       proactive?)               pointer,                  │
-│   services     buffer)                              MCP)                      │
-│                    │                                                          │
-│                    └──► Memory (SQLite + vectors, timeline, preferences)       │
-│                                                                                │
-│  Safety: risk policy · approvals · audit log · kill switch                    │
+┌────────────────────────── Robin.app (Swift, signed) ───────────────────────────┐
+│ Sensors: ScreenCaptureKit, Accessibility, CoreAudio, event tap, CGEvent        │
+│ Shell:   presence mark, command bar, ink overlay, cards, approvals, builder    │
+└───────────────────────────────▲────────────────────────────────────────────────┘
+                                │ local socket (length-prefixed messages)
+┌───────────────────────────────┴──────── robind (Rust, tokio) ──────────────────┐
+│ Event bus ─► Attention ─► Planner ─► Executor ─► Verifier                      │
+│                 │             │          │                                      │
+│                 │      model sessions  skills · MCP · AX · keys · pointer       │
+│                 └─► Memory (SQLite, timeline, facts, embeddings)                │
+│ Safety: risk policy · provenance · approvals · audit log · kill switch         │
 └────────────────────────────────────────────────────────────────────────────────┘
-          ▲                         ▲                            ▲
-   native sensors           model providers                connectors
-   (Swift helper:           (APIs, subscription CLIs,      (MCP servers, plugins
-   ScreenCaptureKit,        realtime voice, local          in WASM)
-   AX, CoreAudio)           models)
 ```
 
-### 3.1 Processes and languages
+### 3.1 Why the sensors live in the app
 
-| Part | Language | Why |
+macOS grants Screen Recording, Microphone, Accessibility and Input Monitoring to the responsible signed app bundle. A bare background binary either fails or shows confusing prompts. So every sensor and actuator lives inside `Robin.app`. `robind` is a login item launched by the app, and it holds no permissions of its own.
+
+| Part | Language | Notes |
 |---|---|---|
-| `robind` core daemon | Rust (tokio) | Always on, low idle cost, safe concurrency, one binary |
-| macOS sensors and actuators | Swift, as a small helper or a static library over C ABI | ScreenCaptureKit, Accessibility, CoreAudio and CGEvent are Apple APIs. Swift is the shortest path |
-| Shell UI | SwiftUI | Native overlay, menu bar, approval sheets |
-| On-device speech and models | C/C++ libraries (whisper.cpp or Parakeet through sherpa-onnx, llama.cpp or MLX) linked from Rust | Already fast and maintained |
-| Plugins | WASM (wasmtime) | Sandboxed third-party skills |
-| Windows and Linux later | Same Rust core, a new sensor helper per OS | Only the helper and shell change |
-
-C++ is used only through existing libraries. Writing Robin's own logic in C++ adds risk without a speed gain over Rust.
+| `robind` | Rust (tokio) | Bus, attention, planner, executor logic, memory, safety, MCP client |
+| `Robin.app` | Swift and SwiftUI | Sensors, actuators, all UI. Distributed with Developer ID and notarized. Accessibility access rules out the App Store |
+| On-device speech and models | C/C++ libraries (Parakeet or whisper through sherpa-onnx, a small local LLM through llama.cpp or MLX), linked into `robind` | Already fast and maintained |
+| Extensions | MCP servers | One extension system. A separate plugin runtime is deferred |
+| Browser bridge | A Chrome/Safari extension with native messaging | Recent Chrome blocks DevTools Protocol on the default profile |
 
 ### 3.2 Senses
 
-- **Screen.** A ScreenCaptureKit stream at a low frame rate, raised to 10 fps while a task runs. Frames are diffed. Only changed regions and the accessibility tree changes go upstream. The model sees a keyframe plus deltas, not a new screenshot per step.
-- **Audio.** Always-on capture, voice activity detection, and streaming speech-to-text on the device. Partial transcripts flow onto the bus every 200 ms.
-- **Activity.** Front app, window titles, focused element, clipboard (opt-in), file changes in chosen folders, notifications, calendar.
-- **Services.** Webhooks and polling from connectors: new mail, PR review requested, build failed, message mentioning you.
-
-Every sense writes typed events onto the bus. Each kind of event has a retention limit and a privacy class.
+- **Screen.** A ScreenCaptureKit stream at a low rate, raised to 10 fps while a task runs. Frames are diffed, so only changes cross to `robind`. Windows marked secure, private browser windows and a denylist of apps (password managers, banking) are skipped before capture.
+- **Accessibility.** The tree of the front app, refreshed on change. Chromium and Electron apps expose nothing until Robin sets `AXManualAccessibility` (Electron) or `AXEnhancedUserInterface` on them. Canvas apps such as Excalidraw have no tree at all, so they need a skill.
+- **Audio.** Always-on capture, voice activity detection, and streaming speech-to-text on the device. Robin keeps no raw audio, only transcripts, and only within the retention you set.
+- **Your input.** An event tap (Input Monitoring permission) tells Robin when you use the mouse or keyboard, so it can pause. It goes blind while a secure field has focus, which is acceptable because Robin also stops acting then.
+- **Activity.** Front app, window titles, notifications, calendar. Clipboard and the window-title timeline are opt-in.
+- **Services.** Webhooks and polling from connectors: new mail, PR review requested, build failed.
 
 ### 3.3 Attention: "is this for me?"
 
 A small local model scores each utterance and each event:
 
-- **Addressed:** you said Robin's name, pressed the hotkey, or continued a conversation within 8 s.
-- **Implied:** you are talking about the work on screen while Robin is drawing or acting for you. This is how Skydive draws along while two people talk.
-- **Proactive:** an event matches a trigger and Robin's confidence passes your threshold.
+- **Addressed:** you said "Robin", pressed the hotkey, or continued a conversation within 8 s. On by default.
+- **Implied:** you are talking about the work Robin is doing, as in Skydive drawing along while two people talk. **Off by default.** You turn it on per session, and a distinct indicator shows while it is on. Other people's speech can count as recording them, and in all-party-consent places that needs their agreement.
+- **Proactive:** an event matches a trigger and the score passes your threshold.
 - **Ignore:** everything else. Nothing leaves the device.
 
-### 3.4 Planner: three tiers of models
+### 3.4 Planner: three tiers
 
-| Tier | Model (examples) | Used for | Budget |
-|---|---|---|---|
-| T0 local | small on-device model | wake, intent, slot filling, known commands ("open", "search", "pause") | under 100 ms |
-| T1 fast | Haiku 5.5, GPT-6 Luna, Gemini Flash | one-step actions, short answers | under 1.5 s to first action |
-| T2 strong | Sonnet 5.5 or Opus 5.5, GPT-6.3 Astra | planning, hard screens, writing | streams actions as it thinks |
+| Tier | Examples | Used for |
+|---|---|---|
+| T0 local | small on-device model plus a command grammar | wake, intent, known commands |
+| T1 fast | Haiku 5.5, GPT-6 Luna, Gemini Flash, or a realtime voice model | one-step actions, short answers, live drawing batches |
+| T2 strong | Sonnet 5.5 or Opus 5.5, GPT-6.3 Astra | planning, hard screens, long writing |
 
-Providers sit behind one `Brain` trait: Anthropic API, OpenAI API (including realtime voice), Gemini, local models, and subscription CLIs (Claude Code, Codex, Gemini CLI, OpenCode) through warm process pools. When a provider reports a usage limit, Robin reads the reset time and skips that provider until then.
-
-The planner returns a stream of actions, not one reply per step. The executor runs each action as soon as it arrives, and the verifier feeds the result back while the model is still writing.
+Providers sit behind one `Brain` trait (Anthropic, OpenAI including realtime, Gemini, local). When a provider reports a usage limit, Robin reads the reset time and skips that provider until then.
 
 ### 3.5 Executor and skills
 
 The executor picks the most reliable channel available:
 
-1. **Skill:** an app-specific recipe. Examples: Excalidraw (paste a whole diagram as clipboard JSON), browsers (Chrome DevTools Protocol for tabs and the DOM), Mail, Calendar, Finder, Terminal, Figma.
-2. **Connector:** an MCP tool or a subscription CLI for a service (send mail, create an issue).
-3. **Accessibility:** press, set value, focus. This runs without moving your pointer.
+1. **Skill:** an app-specific recipe. First skills: Excalidraw (paste diagrams as clipboard JSON, in batches so the drawing grows as you talk), browser (through the extension), Mail, Calendar, Finder.
+2. **Connector:** an MCP tool for a service.
+3. **Accessibility:** press, set value, focus, without moving your pointer.
 4. **Keys:** shortcuts and typing.
-5. **Pointer:** click and drag at screen coordinates, verified by a hit-test first.
+5. **Pointer:** a click or drag after a hit-test confirms the target. This moves your cursor, so Robin uses it last and treats your next pointer move as taking over.
 
-Skills are plugins with a manifest (which apps and sites they cover, their actions, their risk levels). First-party skills are Rust. Third-party skills are WASM.
+### 3.6 Safety
 
-### 3.6 Proactive engine
+- **Risk policy** per action kind (read, write, send, pay, delete), enforced by the executor, not by the prompt.
+- **Provenance.** Every argument is tagged with where it came from: your words, Robin's own reasoning, or observed content (screen, mail, web pages). An action with any argument from observed content needs your approval, whatever its risk class. This is the defence against instructions planted on screen or in mail.
+- **Approval sheets** say exactly what will happen ("Send this email to Dana").
+- **Pause and stop:** any input from you pauses the task. Esc twice stops it.
+- **Audit log:** append-only, every action.
+- Robin's overlay windows are excluded from its own capture.
 
-Triggers come in two kinds:
+### 3.7 Proactive engine
 
-- **Rules** you set, or build in the automation builder: "When a meeting starts, open the notes doc and mute Slack."
-- **Learned** patterns: Robin notices that you do the same thing after the same event three times and offers to take it over.
-
-A suggestion appears as a small card by the notch. Enter accepts it, Esc dismisses it, and a dismissal lowers that trigger's score. Robin never acts on a proactive suggestion that needs approval without asking.
-
-### 3.7 Automation builder (drag and drop)
-
-A canvas where you drag a trigger (event, time, voice phrase), conditions, and actions (skills, connectors, "ask Robin"), then connect them. Saved as a small JSON graph that the proactive engine runs. Robin can also draft a graph from a sentence ("every Friday at 5, summarise my PRs into Slack"), and you edit it.
+- **Rules** you set, by sentence or in the builder ("when a meeting starts, open the notes doc and mute Slack").
+- **Learned patterns:** the same action sequence, within 10 minutes after the same kind of event, on 3 different days. Robin then offers to take it over.
+- Suggestions are cards. Enter accepts and Esc dismisses. A dismissal lowers that trigger's score. Success means acceptance stays at 40% or more, not that few cards appear.
 
 ### 3.8 Memory
 
-- **Timeline:** a rolling log of activity events (titles, apps, files), kept 7 days by default.
-- **Facts:** people, preferences, projects. Robin writes them when you state them, and you can review and delete each one.
-- **Embeddings** for recall, computed on the device.
+A timeline of activity (7 days by default), facts you state (each one can be reviewed and deleted), and on-device embeddings for recall. All of it lives in SQLite under `~/Library/Application Support/Robin`, encrypted with a Keychain key.
 
-All of it lives in SQLite in `~/Library/Application Support/Robin`, encrypted with a key held in the Keychain.
+### 3.9 macOS realities to design for
 
-### 3.9 Safety
-
-- A risk policy for each action kind (read, write, send, pay, delete). The policy is enforced by the executor, not by the model's prompt.
-- Approval sheets show exactly what will happen ("Send this email to Dana").
-- Any input from you pauses the current task. Esc twice stops it.
-- An append-only audit log of every action Robin took.
-- Robin's own overlay windows are excluded from screen capture.
-
-### 3.10 Networks: devices and services
-
-- **Services** through MCP connectors and subscription CLIs (section 3.4).
-- **Devices:** a Robin on another Mac, or a phone, pairs through an end-to-end encrypted relay. A task can start on your phone ("Robin, send me the deck from my Mac") and run on the Mac.
-- **Offline:** T0 and local models keep wake, dictation and known commands working without a network.
+- Screen Recording shows a persistent indicator and asks again from time to time. The microphone shows the orange dot. Onboarding says so plainly, and Robin's presence mark explains what it is doing.
+- Not every Mac has a notch. The presence mark sits in the notch where there is one, otherwise at the top centre of the screen or in the menu bar.
 
 ## 4. Look and feel
 
-Robin has its own identity: a small, quick sidekick that stays out of the way until it is needed. The palette is crimson, deep green and gold accents on a dark glass base, with a simple original robin-bird mark.
+Robin has its own identity: a small, quick sidekick that stays out of the way until needed. The palette is crimson and deep green with gold accents on a dark glass base, with a simple original robin-bird mark. It uses no DC character art, logos, costumes or emblems. "Robin" is a common word and a bird, and the look stays original.
 
-Robin must not copy any trademarked character art. No DC logos, costume designs or emblems. "Robin" is a common word and a bird, and the visual identity must stay original.
+Surfaces: presence mark, command bar (live transcript and plan), ink overlay, cards, settings, automation builder.
 
-Surfaces:
-- **Notch presence:** a small animated mark that shows listening, thinking and acting.
-- **Command bar:** opens with the hotkey or the name, and shows the live transcript and the plan.
-- **Ink overlay:** circles, arrows and labels drawn over any app.
-- **Cards:** suggestions and approvals.
-- **Settings and the automation builder.**
+## 5. To confirm with you before P1
 
-## 5. Repository layout
-
-```
-robin/
-  crates/
-    robind/          daemon: bus, attention, planner, executor, verifier, safety
-    robin-brain/     Brain trait + providers (APIs, CLIs, realtime, local)
-    robin-memory/    SQLite timeline, facts, embeddings
-    robin-skills/    first-party skills (excalidraw, browser, mail, calendar, ...)
-    robin-proto/     IPC messages (protobuf)
-    robin-plugin/    WASM plugin host and SDK
-  native/macos/
-    Sensors/         ScreenCaptureKit, AX, CoreAudio, CGEvent (Swift)
-    Shell/           SwiftUI app: notch, command bar, overlay, cards, builder
-  docs/
-  bench/             latency benchmarks against the C1-C10 targets
-```
+- Q1 **"Connect to different networks"**: services (mail, Slack, GitHub through MCP), your other devices (phone, a second Mac), switching networks (Wi-Fi, VPN) without losing state, or several model providers? The draft assumes services, devices and providers.
+- Q2 **"Drag-and-drop"**: the automation builder, dropping files or text onto Robin to work on, dragging Robin's results into other apps, or all three? The draft assumes all three.
+- Q3 **"Source file"**: one file that records what Robin understands about you (preferences, projects, routines) that you can read and edit? Or something else?
+- Q4 Repository visibility (public or private) and licence.
 
 ## 6. Roadmap
 
+The riskiest assumption is the Skydive loop: conversation, then attention, then a streamed plan, then something visibly built on screen. P0 proves or disproves it before any infrastructure.
+
 | Phase | Delivers | Exit test |
 |---|---|---|
-| P0 Spine | robind, event bus, Swift sensor helper, IPC, shell with notch mark and command bar | Hotkey, then typed "open Safari" opens it in under 300 ms |
-| P1 Voice | Always-on audio, local streaming speech-to-text, attention model, T0 commands | Spoken "Robin, open Calculator" in under 500 ms. Room talk is ignored |
-| P2 Hands | Streaming planner on T1/T2, executor with AX, keys, pointer, verifier, pause and resume | 20 scripted desktop tasks at 90% or better, median under 15 s |
-| P3 Skills | Excalidraw, browser (CDP), Mail, Calendar, Finder. Ink overlay | The Skydive Excalidraw demo reproduced: a diagram drawn live from conversation |
-| P4 Services | MCP hub, subscription CLIs, connectors for mail, calendar, Slack, GitHub | "Summarise my unread mail" and "create an issue" without API keys |
-| P5 Proactive | Triggers, suggestion cards, learned patterns, automation builder | A week of daily use with at most 3 dismissed suggestions a day |
-| P6 Memory and devices | Facts, recall, encrypted device pairing | A fact from last week recalled. A task started from the phone |
-| P7 Platforms | Windows sensor helper and shell | P0 to P3 exit tests pass on Windows |
-
-## 7. Open decisions
-
-- D1: Repository visibility (public or private) and licence.
-- D2: Swift helper as a separate process, or linked into robind as a library. A separate process is simpler to crash-isolate. A library saves about 1 ms per call.
-- D3: Default realtime voice provider, if any, for speech in and out.
-- D4: Whether the clipboard and the window-title timeline are on by default or opt-in.
+| P0 Spike (2 weeks) | Throwaway: on-device speech-to-text, a hard-coded Implied trigger, a realtime model session, the Excalidraw paste skill | Two people talk for 2 minutes and a diagram grows on the canvas. Report p50/p95 from speech to first shape and from speech to each batch |
+| P1 Spine | `Robin.app` with sensors and presence mark, `robind`, socket, event bus, safety core, audit log | Spoken "Robin, open Calculator" opens it in 0.5 s p50 (local path). Room talk is ignored |
+| P2 Hands | Planner on T1/T2, executor, verifier, provenance, pause and resume | 20 scripted desktop tasks at 90% or better, median under 15 s |
+| P3 Skills | Excalidraw, browser extension, Mail, Calendar, Finder, ink overlay | The Skydive Excalidraw demo reproduced with Implied mode turned on |
+| P4 Services | MCP hub and connectors for mail, calendar, Slack, GitHub | "Summarise my unread mail" and "create an issue" |
+| P5 Proactive | Triggers, cards, learned patterns, automation builder | One week of use: at least 2 suggestions a day, 40% or more accepted |
+| Later | Device pairing, Windows, a plugin runtime if MCP proves too limited | Decided after P5 |

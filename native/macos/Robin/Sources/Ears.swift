@@ -64,13 +64,32 @@ final class Ears: @unchecked Sendable {
     /// Text of the shape "Robin open Calculator": wake word, verb, a target that is not an unfinished article.
     private let finalizeCommandMs: Double = Double(ProcessInfo.processInfo.environment["ROBIN_FINALIZE_CMD_MS"] ?? "") ?? 250
 
-    /// Quit and close lose unsaved state, so they wait longer for the rest of the sentence.
-    private let finalizeQuitMs: Double = Double(ProcessInfo.processInfo.environment["ROBIN_FINALIZE_QUIT_MS"] ?? "") ?? 550
+    /// Quit and close lose unsaved state, so they wait longer for the rest of the sentence. So does a question about
+    /// the screen ("Robin, where is the… export button"): cut short, it asks about the wrong thing.
+    private let finalizeQuitMs: Double = Double(ProcessInfo.processInfo.environment["ROBIN_FINALIZE_QUIT_MS"] ?? "") ?? 700
+    private let finalizeQuestionMs: Double = 700
     private static let quitVerbs: Set<String> = ["quit", "close", "quick", "quiz"]
-    private static func isQuitShaped(_ text: String) -> Bool {
-        var w = text.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init)
-        if let f = w.first, ["hey", "ok", "okay"].contains(f) { w.removeFirst() }
-        return w.count >= 2 && (w[0] == "robin" || w[0] == "robyn") && quitVerbs.contains(w[1])
+    private static let questionWords: Set<String> = ["where", "wheres", "show", "point", "what", "whats", "how", "find", "help", "highlight", "circle"]
+    private static let fillers: Set<String> = ["please", "can", "could", "would", "will", "you", "so", "um", "uh"]
+
+    private static func words(_ text: String) -> [String] {
+        text.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init)
+    }
+    /// Words after the first wake word, or nil without one. Over-inclusive on purpose (robind decides what counts):
+    /// it covers fillers ("Robin, can you quit…") and a wake word in a later sentence ("Okay. Robin, quit…").
+    private static func afterWake(_ text: String) -> ArraySlice<String>? {
+        let w = words(text)
+        guard let i = w.firstIndex(where: { $0 == "robin" || $0 == "robyn" }) else { return nil }
+        return w[(i + 1)...]
+    }
+    /// Any quit or close verb after the wake word.
+    static func isQuitShaped(_ text: String) -> Bool {
+        afterWake(text)?.contains { quitVerbs.contains($0) } ?? false
+    }
+    /// The wake word, fillers, then a question word.
+    static func isQuestionShaped(_ text: String) -> Bool {
+        guard let rest = afterWake(text), let first = rest.first(where: { !fillers.contains($0) }) else { return false }
+        return questionWords.contains(first)
     }
 
     private static let verbs: Set<String> = ["open", "launch", "start", "quit", "close", "quick", "quiz"]
@@ -258,6 +277,7 @@ final class Ears: @unchecked Sendable {
         if finalizeAfterMs > 0, !lastText.isEmpty, finalizedUtterance != utterance, let an = analyzer,
            nowMs() - end >= (Ears.isWakeOnly(lastText) ? finalizeWakeOnlyMs
                               : Ears.isQuitShaped(lastText) ? finalizeQuitMs
+                              : Ears.isQuestionShaped(lastText) ? finalizeQuestionMs
                               : Ears.isCommandShaped(lastText) ? finalizeCommandMs : finalizeAfterMs) {
             finalizedUtterance = utterance
             Task { try? await an.finalize(through: nil) }

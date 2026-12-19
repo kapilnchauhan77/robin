@@ -113,7 +113,11 @@ impl Session {
     }
 }
 
+/// After this long without a question or a wake word the warm processes are stopped (about 150 MB each).
+pub const IDLE_SLEEP_MS: f64 = 600_000.0;
+
 /// Keeps `spares` warmed sessions ready. Single-threaded (robind runs a current-thread runtime).
+/// Sleeps (stops them) after IDLE_SLEEP_MS without use, and warms again on the wake word.
 #[derive(Clone)]
 pub struct Pool {
     inner: Rc<RefCell<PoolInner>>,
@@ -126,12 +130,56 @@ struct PoolInner {
     spares: usize,
     ready: VecDeque<Session>,
     warming: usize,
+    last_active: f64,
+    asleep: bool,
+    /// Bumped on sleep: a warm-up that finishes afterwards is dropped.
+    gen: u64,
 }
 
 impl Pool {
-    pub fn new(model: &str, system: &str, spares: usize) -> Self {
-        let inner = PoolInner { claude: find_claude(), model: model.into(), system: system.into(), spares, ready: VecDeque::new(), warming: 0 };
+    pub fn new(model: &str, system: &str, spares: usize, now: f64) -> Self {
+        Self::with_claude(find_claude(), model, system, spares, now)
+    }
+
+    fn with_claude(claude: Option<PathBuf>, model: &str, system: &str, spares: usize, now: f64) -> Self {
+        let inner = PoolInner {
+            claude, model: model.into(), system: system.into(), spares, ready: VecDeque::new(), warming: 0,
+            last_active: now, asleep: false, gen: 0,
+        };
         Pool { inner: Rc::new(RefCell::new(inner)) }
+    }
+
+    /// The wake word was heard: warm up again if asleep.
+    pub fn wake(&self, now: f64) {
+        {
+            let mut i = self.inner.borrow_mut();
+            i.last_active = now;
+            i.asleep = false;
+        }
+        self.fill();
+    }
+
+    /// Stops the warm processes after IDLE_SLEEP_MS without use. True when it went to sleep now.
+    pub fn sleep_if_idle(&self, now: f64) -> bool {
+        let mut i = self.inner.borrow_mut();
+        if i.asleep || now < i.last_active + IDLE_SLEEP_MS {
+            return false;
+        }
+        i.asleep = true;
+        i.gen += 1;
+        i.ready.clear(); // kill_on_drop stops each process
+        true
+    }
+
+    /// When `sleep_if_idle` has work to do.
+    pub fn idle_deadline(&self) -> Option<f64> {
+        let i = self.inner.borrow();
+        (!i.asleep).then_some(i.last_active + IDLE_SLEEP_MS)
+    }
+
+    pub fn ready_or_warming(&self) -> usize {
+        let i = self.inner.borrow();
+        i.ready.len() + i.warming
     }
 
     pub fn model(&self) -> String {
@@ -144,10 +192,13 @@ impl Pool {
 
     /// Starts warming sessions until `spares` are ready or warming. Needs a `LocalSet`.
     pub fn fill(&self) {
-        let (claude, model, system, n) = {
+        let (claude, model, system, n, gen) = {
             let i = self.inner.borrow();
             let Some(c) = i.claude.clone() else { return };
-            (c, i.model.clone(), i.system.clone(), i.spares.saturating_sub(i.ready.len() + i.warming))
+            if i.asleep {
+                return;
+            }
+            (c, i.model.clone(), i.system.clone(), i.spares.saturating_sub(i.ready.len() + i.warming), i.gen)
         };
         for _ in 0..n {
             self.inner.borrow_mut().warming += 1;
@@ -158,7 +209,8 @@ impl Pool {
                 let mut i = me.inner.borrow_mut();
                 i.warming -= 1;
                 match r {
-                    Ok(s) => i.ready.push_back(s),
+                    Ok(s) if i.gen == gen => i.ready.push_back(s),
+                    Ok(_) => {} // went to sleep meanwhile: dropped, which stops it
                     Err(e) => eprintln!("robind: look model warm-up failed ({e})"),
                 }
             });
@@ -166,8 +218,13 @@ impl Pool {
     }
 
     /// A warmed session if one is ready, otherwise a fresh one (slower). Refills in the background.
-    pub async fn take(&self) -> Result<Session, String> {
-        let ready = self.inner.borrow_mut().ready.pop_front();
+    pub async fn take(&self, now: f64) -> Result<Session, String> {
+        let ready = {
+            let mut i = self.inner.borrow_mut();
+            i.last_active = now;
+            i.asleep = false;
+            i.ready.pop_front()
+        };
         self.fill();
         if let Some(s) = ready {
             return Ok(s);
@@ -177,5 +234,24 @@ impl Pool {
             (i.claude.clone().ok_or("no_claude")?, i.model.clone(), i.system.clone())
         };
         Session::spawn(&claude, &model, &system).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pool_sleeps_after_ten_idle_minutes_and_wakes_on_the_wake_word() {
+        let p = Pool::with_claude(None, "haiku", "", 2, 1000.0);
+        assert_eq!(p.idle_deadline(), Some(1000.0 + IDLE_SLEEP_MS));
+        assert!(!p.sleep_if_idle(1000.0 + IDLE_SLEEP_MS - 1.0));
+        assert!(p.sleep_if_idle(1000.0 + IDLE_SLEEP_MS));
+        assert!(!p.sleep_if_idle(1000.0 + IDLE_SLEEP_MS * 2.0), "once");
+        assert_eq!(p.idle_deadline(), None);
+        p.wake(2_000_000.0);
+        assert_eq!(p.idle_deadline(), Some(2_000_000.0 + IDLE_SLEEP_MS));
+        // without the claude CLI nothing is started
+        assert_eq!(p.ready_or_warming(), 0);
     }
 }

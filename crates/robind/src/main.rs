@@ -103,7 +103,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("robind: indexed {} apps", engine.app_count());
     let look_model = std::env::var("ROBIN_LOOK_MODEL").ok().filter(|m| !m.is_empty()).unwrap_or_else(|| "haiku".into());
     let spares = std::env::var("ROBIN_LOOK_SPARES").ok().and_then(|s| s.parse().ok()).unwrap_or(2usize);
-    let pool = Pool::new(&look_model, look::SYSTEM, spares);
+    let pool = Pool::new(&look_model, look::SYSTEM, spares, now_ms());
     let mut look = Look::new(&look_model);
     if pool.has_claude() {
         pool.fill();
@@ -171,7 +171,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let (id, n) = (job.id.clone(), job.attempt);
                 let mut marks_sent = false;
                 let res = async {
-                    let mut s = pool.take().await?;
+                    let mut s = pool.take(now_ms()).await?;
                     let turn = s.turn(job.content, |e| match e {
                         TurnEv::FirstToken => {
                             let _ = tx.send(Ev::LookFirst(id.clone(), n, now_ms()));
@@ -195,7 +195,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    fn flush(outs: Vec<Out>, client: &Option<Client>, audit: &mut Audit, look: &mut Look) {
+    fn flush(outs: Vec<Out>, client: &Option<Client>, audit: &mut Audit, look: &mut Look, pool: &Pool) {
         let mut queue: std::collections::VecDeque<Out> = outs.into();
         while let Some(o) = queue.pop_front() {
             match o {
@@ -207,6 +207,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if let (Some(c), Ok(buf)) = (client, serde_json::to_vec(&m)) {
                         let _ = c.tx.send(buf);
                     }
+                }
+                Out::Look(look::Hook::Woke) => {
+                    if pool.idle_deadline().is_none() {
+                        eprintln!("robind: look model waking up");
+                    }
+                    pool.wake(now_ms());
                 }
                 Out::Look(h) => queue.extend(look.on_hook(now_ms(), &h)),
             }
@@ -227,7 +233,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     loop {
         spawn_jobs(&mut look, &pool, &ev_tx);
-        let deadline = [engine.next_deadline(), look.next_deadline()].into_iter().flatten().reduce(f64::min);
+        engine.set_look_busy(look.busy());
+        let deadline = [engine.next_deadline(), look.next_deadline(), pool.idle_deadline()].into_iter().flatten().reduce(f64::min);
         let sleep = match deadline {
             Some(d) => Duration::from_secs_f64(((d - now_ms()).max(0.0)) / 1000.0),
             None => Duration::from_secs(3600),
@@ -236,9 +243,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             _ = sigterm.recv() => break,
             _ = sigint.recv() => break,
             _ = tokio::time::sleep(sleep) => {
+                if pool.sleep_if_idle(now_ms()) {
+                    eprintln!("robind: look model idle, warm processes stopped");
+                }
                 let mut outs = engine.tick(now_ms());
                 outs.extend(look.tick(now_ms()));
-                flush(outs, &client, &mut audit, &mut look);
+                flush(outs, &client, &mut audit, &mut look, &pool);
             }
             ev = ev_rx.recv() => {
                 let Some(ev) = ev else { break };
@@ -249,7 +259,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             old.kill();
                             let mut outs = engine.on_disconnect(now_ms());
                             outs.extend(look.on_disconnect(now_ms()));
-                            flush(outs, &None, &mut audit, &mut look);
+                            flush(outs, &None, &mut audit, &mut look, &pool);
                         } else {
                             eprintln!("robind: connection {id}");
                         }
@@ -261,18 +271,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             if let Some(c) = client.take() { c.kill(); }
                             let mut outs = engine.on_disconnect(now_ms());
                             outs.extend(look.on_disconnect(now_ms()));
-                            flush(outs, &None, &mut audit, &mut look);
+                            flush(outs, &None, &mut audit, &mut look, &pool);
                         }
                     }
                     Ev::LookFirst(id, n, t) => look.on_first_token(t, &id, n),
                     Ev::LookMarks(id, n, m) => {
                         let outs = look.on_marks(now_ms(), &id, n, &m);
-                        flush(outs, &client, &mut audit, &mut look);
+                        flush(outs, &client, &mut audit, &mut look, &pool);
                     }
                     Ev::LookDone(id, n, res) => {
                         eprintln!("robind: look {id}.{n} model {}", if res.is_ok() { "ok" } else { "failed" });
                         let outs = look.on_model_done(now_ms(), &id, n, res);
-                        flush(outs, &client, &mut audit, &mut look);
+                        flush(outs, &client, &mut audit, &mut look, &pool);
                     }
                     Ev::Msg(id, msg) => {
                         if client.as_ref().is_none_or(|c| c.id != id) { continue; }
@@ -315,7 +325,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 _ => {}
                             }
                         }
-                        flush(outs, &client, &mut audit, &mut look);
+                        flush(outs, &client, &mut audit, &mut look, &pool);
                     }
                 }
             }
@@ -325,7 +335,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("robind: shutting down");
     let mut outs = engine.on_shutdown(now_ms());
     outs.extend(look.on_disconnect(now_ms()));
-    flush(outs, &None, &mut audit, &mut look);
+    flush(outs, &None, &mut audit, &mut look, &pool);
     accept.abort();
     if let Some(c) = client.take() {
         c.kill();

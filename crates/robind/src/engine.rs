@@ -43,6 +43,8 @@ struct Utt {
     woke: bool,
     /// The current text is only the wake word.
     wake_only: bool,
+    /// Started inside the follow-up window that a bare "Robin." opened: addressed to Robin without the wake word.
+    wake_follow: bool,
     acted: bool,
     closed: bool,
     /// A final transcript message arrived for this utterance.
@@ -78,7 +80,14 @@ pub struct Engine {
     /// Finished actions whose audit record waits for the utterance's speech-end time (or FINISH_WAIT_MS).
     finished: Vec<Finished>,
     next_id: u64,
+    /// Until when the follow-up window opened by a bare "Robin." lasts.
+    wake_follow_until: Option<f64>,
+    /// A question about the screen is running (set by the caller from look.rs). Room talk then changes nothing.
+    look_busy: bool,
 }
+
+/// What Robin can do now: said when a final text for Robin asks for nothing it knows.
+pub const CAN_DO: &str = "Try open, quit, where is, or diagram";
 
 /// How long a finished action's audit record may wait for its utterance's speech-end time.
 const FINISH_WAIT_MS: f64 = 2000.0;
@@ -90,6 +99,10 @@ fn presence(out: &mut Vec<Out>, idle_at: &mut Option<f64>, state: PresenceState,
     out.push(Out::Send(Outgoing::Presence { state, label }));
 }
 
+fn actions_in(out: &[Out]) -> usize {
+    out.iter().filter(|o| matches!(o, Out::Send(Outgoing::Action { .. }))).count()
+}
+
 fn audit_finished(now: f64, ready: Vec<Finished>, out: &mut Vec<Out>) {
     for (p, ok, error, t_done) in ready {
         let tm = Timing { speech_end: p.speech_end, heard: Some(p.t_heard), dispatch: Some(p.t_dispatch), done: Some(t_done) };
@@ -99,7 +112,15 @@ fn audit_finished(now: f64, ready: Vec<Finished>, out: &mut Vec<Out>) {
 
 impl Engine {
     pub fn new(index: AppIndex) -> Self {
-        Self { index, utt: None, max_utt: None, follow: Follow::default(), idle_at: None, pending: HashMap::new(), finished: Vec::new(), next_id: 0 }
+        Self {
+            index, utt: None, max_utt: None, follow: Follow::default(), idle_at: None, pending: HashMap::new(),
+            finished: Vec::new(), next_id: 0, wake_follow_until: None, look_busy: false,
+        }
+    }
+
+    /// While a question about the screen runs, utterances without the wake word leave the presence mark alone.
+    pub fn set_look_busy(&mut self, busy: bool) {
+        self.look_busy = busy;
     }
 
     pub fn app_count(&self) -> usize {
@@ -122,11 +143,12 @@ impl Engine {
                     // "Robin." on its own: the command comes in the next utterance. Stay visibly listening.
                     presence(out, &mut self.idle_at, PresenceState::Listening, Some("Listening…".into()));
                     self.idle_at = Some(now + FOLLOW_MS);
+                    self.wake_follow_until = Some(now + FOLLOW_MS);
                 } else if u.final_seen && u.woke {
                     // Addressed to Robin on the final text, but nothing to run: say so. Follow-up room talk stays silent.
                     let label = match u.last_cmd.as_deref().and_then(grammar::parse) {
                         Some(p) => format!("No app called {}", title_case(&p.targets[0])),
-                        None => "I can only open and quit apps for now".to_string(),
+                        None => CAN_DO.to_string(),
                     };
                     presence(out, &mut self.idle_at, PresenceState::Error, Some(label));
                     self.idle_at = Some(now + ERROR_MS);
@@ -164,6 +186,7 @@ impl Engine {
                 for_robin: false,
                 woke: false,
                 wake_only: false,
+                wake_follow: self.wake_follow_until.is_some_and(|t| now <= t),
                 acted: false,
                 closed: false,
                 final_seen: false,
@@ -195,13 +218,20 @@ impl Engine {
         u.words = t.text.split_whitespace().count();
         u.woke = wake_rest.is_some();
         u.wake_only = wake_rest.as_deref() == Some("");
-        if !u.for_robin && (u.woke || u.follow_ok) {
+        // Room talk while a question about the screen runs must not replace "Looking…" or show its words.
+        let mute = self.look_busy && !u.woke && !u.wake_follow;
+        if !u.for_robin && (u.woke || u.follow_ok || u.wake_follow) {
             u.for_robin = true;
             presence(&mut out, &mut self.idle_at, PresenceState::Listening, None);
+            if u.woke {
+                out.push(Out::Look(crate::look::Hook::Woke));
+            }
         }
-        // Look (look.rs): questions about the screen. Wake word required; ink only after the final text.
-        if u.woke && !u.acted && u.cand.is_none() {
-            if let Some(h) = crate::look::hook(u.id, wake_rest.as_deref().unwrap_or(""), t) {
+        // Look (look.rs): questions about the screen. Wake word required (or the window a bare "Robin." opened);
+        // ink only after the final text.
+        if (u.woke || u.wake_follow) && !u.acted && u.cand.is_none() {
+            let rest = wake_rest.clone().unwrap_or_else(|| norm.clone());
+            if let Some(h) = crate::look::hook(u.id, &rest, t) {
                 let asks = matches!(&h, crate::look::Hook::Ask { question: Some(_), is_final: true, .. });
                 if asks || h == crate::look::Hook::Clear {
                     u.acted = true;
@@ -252,7 +282,8 @@ impl Engine {
                 // The text did not change and the speaker went quiet after it: that is the pause we wait for.
                 u.cand_se = t.t_speech_end;
             }
-            dispatch = t.is_final && u.cand.is_some();
+            // Quit only on an exact app name: it loses unsaved work.
+            dispatch = t.is_final && u.cand.as_ref().is_some_and(|c| c.is_exact() || !matches!(c, Resolved::QuitApp { .. }));
         } else if u.for_robin && u.acted {
             self.follow.touch(now);
         }
@@ -261,6 +292,9 @@ impl Engine {
         }
         if t.is_final {
             self.close_utt(now, &mut out);
+        }
+        if mute && actions_in(&out) == 0 {
+            out.retain(|o| !matches!(o, Out::Send(Outgoing::Presence { .. })));
         }
         out
     }
@@ -742,7 +776,7 @@ mod tests {
     fn not_a_command_shows_error() {
         let mut e = eng();
         let o = e.on_transcript(0.0, &tr(1, "Robin, how are you", true, None, 0.0));
-        assert_eq!(last_presence(&o), (PresenceState::Error, Some("I can only open and quit apps for now".into())));
+        assert_eq!(last_presence(&o), (PresenceState::Error, Some(CAN_DO.into())));
         assert_eq!(states(&e.tick(2500.0)), vec![PresenceState::Idle]);
         // partial only: nothing yet
         let mut e = eng();
@@ -983,7 +1017,7 @@ mod tests {
     }
 
     fn looks(o: &[Out]) -> Vec<&crate::look::Hook> {
-        o.iter().filter_map(|x| if let Out::Look(h) = x { Some(h) } else { None }).collect()
+        o.iter().filter_map(|x| if let Out::Look(h) = x { Some(h) } else { None }).filter(|h| **h != crate::look::Hook::Woke).collect()
     }
 
     #[test]
@@ -1009,5 +1043,66 @@ mod tests {
         // a command still opens apps
         let o = e.on_transcript(200.0, &tr(3, "Robin, open Notes.", true, Some(190.0), 200.0));
         assert_eq!(actions(&o).len(), 1);
+    }
+
+    #[test]
+    fn quick_note_does_not_quit_notes() {
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "Robin, quick note", false, Some(0.0), 0.0));
+        assert!(actions(&e.tick(1000.0)).is_empty());
+        let o = e.on_transcript(1100.0, &tr(1, "Robin, quick note.", true, Some(0.0), 1100.0));
+        assert!(actions(&o).is_empty());
+        // the exact name still quits
+        let o = e.on_transcript(5000.0, &tr(2, "Robin, quit Notes.", true, Some(4990.0), 5000.0));
+        assert!(matches!(actions(&o)[..], [Outgoing::Action { action: Action::QuitApp { .. }, .. }]));
+    }
+
+    #[test]
+    fn question_after_a_bare_wake_word_is_asked() {
+        use crate::look::Hook;
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "Robin.", true, Some(0.0), 0.0));
+        let o = e.on_transcript(1500.0, &tr(2, "Where is the save button?", true, Some(1490.0), 1500.0));
+        assert!(matches!(looks(&o)[..], [Hook::Ask { is_final: true, question: Some(q), .. }] if q == "where is the save button"));
+        assert!(states(&o).contains(&PresenceState::Acting));
+        // not after the window
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "Robin.", true, Some(0.0), 0.0));
+        let o = e.on_transcript(FOLLOW_MS + 100.0, &tr(2, "Where is the save button?", true, None, FOLLOW_MS + 100.0));
+        assert!(looks(&o).is_empty());
+        // nor in the window after a command (no bare wake word)
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "Robin, open Notes.", true, Some(0.0), 0.0));
+        let o = e.on_transcript(1000.0, &tr(2, "Where is the save button?", true, None, 1000.0));
+        assert!(looks(&o).is_empty());
+    }
+
+    #[test]
+    fn room_talk_while_looking_leaves_the_mark_alone() {
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "Robin, where is the search box?", true, Some(0.0), 0.0));
+        e.set_look_busy(true);
+        // inside the follow-up window, no wake word
+        let o = e.on_transcript(500.0, &tr(2, "and then we went home", false, None, 500.0));
+        assert!(states(&o).is_empty(), "{o:?}");
+        let o = e.on_transcript(900.0, &tr(2, "and then we went home.", true, Some(890.0), 900.0));
+        assert!(states(&o).is_empty(), "{o:?}");
+        // the wake word still shows
+        let o = e.on_transcript(1500.0, &tr(3, "Robin, open Calculator", false, None, 1500.0));
+        assert!(!states(&o).is_empty());
+        e.set_look_busy(false);
+        let o = e.on_transcript(1600.0, &tr(4, "something else", false, None, 1600.0));
+        assert!(states(&o).contains(&PresenceState::Listening), "follow-up window shows again once the answer is up");
+    }
+
+    #[test]
+    fn wake_word_warms_the_model_once_per_utterance() {
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "Robin", false, None, 0.0));
+        assert_eq!(o.iter().filter(|x| matches!(x, Out::Look(crate::look::Hook::Woke))).count(), 1);
+        let o = e.on_transcript(50.0, &tr(1, "Robin open", false, None, 50.0));
+        assert!(!o.iter().any(|x| matches!(x, Out::Look(crate::look::Hook::Woke))));
+        let o = e.on_transcript(5000.0, &tr(2, "hello there", false, None, 5000.0));
+        assert!(!o.iter().any(|x| matches!(x, Out::Look(crate::look::Hook::Woke))));
     }
 }

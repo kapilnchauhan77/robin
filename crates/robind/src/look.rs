@@ -28,6 +28,9 @@ const MAX_LABEL: usize = 40;
 const MAX_SAY: usize = 220;
 
 pub const ERR_NO_SCREEN: &str = "I can't see the screen \u{2014} allow Screen Recording in the Robin menu.";
+pub const ERR_CAPTURE: &str = "I couldn't capture the screen. Try again.";
+pub const ERR_NO_DISPLAY: &str = "I can't find the display under the pointer. Try again.";
+pub const ERR_ENCODE: &str = "I couldn't read the screenshot. Try again.";
 pub const ERR_MODEL: &str = "I couldn't work that out. Try again.";
 pub const ERR_NO_CLAUDE: &str = "I can't reach the model. Is Claude Code installed and signed in?";
 
@@ -114,6 +117,8 @@ pub enum Hook {
     /// A question about the screen. `question: None` on a final text = this utterance asks nothing (drop guesses).
     Ask { utt: i64, question: Option<String>, is_final: bool, speech_end: Option<f64> },
     Clear,
+    /// The wake word was heard: the model processes should be warm (brain.rs re-warms after a long idle).
+    Woke,
 }
 
 // MARK: grammar
@@ -335,15 +340,10 @@ pub struct Job {
     pub content: Value,
 }
 
-/// A guess (made on a pause, before the final text) is sent to the model once its wording held this long.
-pub const STABLE_MS: f64 = 300.0;
-
 struct Req {
     id: String,
     utt: i64,
     question: String,
-    /// When the wording last changed.
-    q_at: f64,
     confirmed: bool,
     speech_end: Option<f64>,
     /// The screenshot, in memory only, until the request ends (a reworded question reuses it).
@@ -413,17 +413,17 @@ impl Look {
         send(out, Outgoing::CaptureScreen { id: id.clone() });
         let deadline = now + if confirmed { SCREEN_WAIT_MS } else { SPEC_KEEP_MS };
         self.reqs.push(Req {
-            id, utt, question, q_at: now, confirmed, speech_end, screen: None, t_captured: None, asked: None, attempt: 0,
+            id, utt, question, confirmed, speech_end, screen: None, t_captured: None, asked: None, attempt: 0,
             t_first: None, t_model_done: None, marks: None, say: None, error: None, ink_sent: false, shown: None,
             card_sent: false, speculative: !confirmed, deadline,
         });
     }
 
-    /// Asks the model when there is a screen and the wording is settled (final, or a guess unchanged for STABLE_MS).
+    /// Asks the model once there is a screen and the final text confirmed the question. A guess made on a pause
+    /// only captures: the screenshot never leaves the machine for words the user may not have meant as a question.
     fn maybe_ask(&mut self, now: f64, i: usize) {
         let r = &mut self.reqs[i];
-        let settled = r.confirmed || now >= r.q_at + STABLE_MS;
-        if !settled || r.asked.as_deref() == Some(r.question.as_str()) || r.error.is_some() {
+        if !r.confirmed || r.asked.as_deref() == Some(r.question.as_str()) || r.error.is_some() {
             return;
         }
         let Some(s) = &r.screen else { return };
@@ -434,13 +434,14 @@ impl Look {
         r.say = None;
         r.t_first = None;
         r.t_model_done = None;
-        r.deadline = if r.confirmed { now + MODEL_WAIT_MS } else { r.deadline.max(now + MODEL_WAIT_MS) };
+        r.deadline = now + MODEL_WAIT_MS;
         self.jobs.push(Job { id: r.id.clone(), attempt: r.attempt, content: user_content(s, &r.question) });
     }
 
     pub fn on_hook(&mut self, now: f64, h: &Hook) -> Vec<Out> {
         let mut out = vec![];
         match h {
+            Hook::Woke => {}
             Hook::Clear => {
                 self.reqs.retain(|r| !r.confirmed);
                 send(&mut out, Outgoing::ClearInk);
@@ -462,10 +463,7 @@ impl Look {
                 match self.reqs.iter().position(|r| r.utt == utt && !r.confirmed) {
                     Some(i) => {
                         let r = &mut self.reqs[i];
-                        if r.question != q {
-                            r.question = q;
-                            r.q_at = now;
-                        }
+                        r.question = q;
                         if speech_end.is_some() {
                             r.speech_end = *speech_end; // the latest pause is the end of the question
                         }
@@ -504,6 +502,7 @@ impl Look {
                 }
             }
             (Some(e), _) if e == "denied" => r.error = Some("no_screen".into()),
+            (Some(e), _) if matches!(e.as_str(), "capture_failed" | "no_display" | "encode_failed") => r.error = Some(e.clone()),
             _ => r.error = Some("bad_screen".into()),
         }
         self.maybe_ask(now, i);
@@ -596,12 +595,16 @@ impl Look {
         if let Some(e) = self.reqs[i].error.clone() {
             let r = self.reqs.remove(i);
             let text = match e.as_str() {
-                "no_screen" | "bad_screen" => ERR_NO_SCREEN,
+                "no_screen" => ERR_NO_SCREEN,
+                "no_display" => ERR_NO_DISPLAY,
+                "encode_failed" => ERR_ENCODE,
+                "capture_failed" | "bad_screen" | "screen_timeout" => ERR_CAPTURE,
                 "no_claude" | "api_key" => ERR_NO_CLAUDE,
                 _ => ERR_MODEL,
             };
             send(out, Outgoing::Card { text: text.into(), ttl_ms: INK_TTL_MS, error: true });
-            presence(out, PresenceState::Error, Some(if e.ends_with("screen") { "Can't see the screen" } else { "No answer" }));
+            let screen_err = matches!(e.as_str(), "no_screen" | "no_display" | "encode_failed" | "capture_failed" | "bad_screen" | "screen_timeout");
+            presence(out, PresenceState::Error, Some(if screen_err { "Can't see the screen" } else { "No answer" }));
             self.idle_at = Some(now + DONE_TO_IDLE_MS);
             out.push(Out::Audit(self.record(now, &r, Some(&e))));
             return;
@@ -638,9 +641,6 @@ impl Look {
             self.idle_at = None;
             presence(&mut out, PresenceState::Idle, None);
         }
-        for i in 0..self.reqs.len() {
-            self.maybe_ask(now, i);
-        }
         while let Some(i) = self.reqs.iter().position(|r| now >= r.deadline) {
             let r = &self.reqs[i];
             if !r.confirmed {
@@ -661,12 +661,12 @@ impl Look {
     }
 
     pub fn next_deadline(&self) -> Option<f64> {
-        let ask = self
-            .reqs
-            .iter()
-            .filter(|r| !r.confirmed && r.screen.is_some() && r.asked.as_deref() != Some(r.question.as_str()))
-            .map(|r| r.q_at + STABLE_MS);
-        self.reqs.iter().map(|r| r.deadline).chain(ask).chain(self.idle_at).reduce(f64::min)
+        self.reqs.iter().map(|r| r.deadline).chain(self.idle_at).reduce(f64::min)
+    }
+
+    /// A confirmed question is running: its answer is not on screen yet.
+    pub fn busy(&self) -> bool {
+        self.reqs.iter().any(|r| r.confirmed && !r.card_sent)
     }
 
     /// The app went away: running requests are recorded as failed.
@@ -811,54 +811,52 @@ mod tests {
     }
 
     #[test]
-    fn guess_captures_at_once_asks_when_settled_and_shows_only_after_the_final() {
+    fn guess_captures_at_once_but_the_model_is_asked_only_after_the_final() {
         let mut l = Look::new("haiku");
         let id = capture_id(&l.on_hook(1050.0, &ask(1, "where is the search", false, 1000.0)));
         assert!(l.on_screen(1110.0, &screen(&id)).is_empty());
-        assert!(l.take_jobs().is_empty(), "wording not settled yet");
-        // the recogniser adds a word: same capture, new wording, new clock
+        // the recogniser adds a word: same capture, and still nothing goes to the model
         assert!(l.on_hook(1300.0, &ask(1, "where is the search box", false, 1000.0)).is_empty());
-        assert!(l.tick(1599.0).is_empty() && l.take_jobs().is_empty());
-        assert_eq!(l.next_deadline(), Some(1600.0));
-        l.tick(1600.0);
+        assert!(l.tick(5000.0).is_empty() && l.take_jobs().is_empty(), "no screenshot leaves before the final");
+        let o = l.on_hook(5050.0, &ask(1, "where is the search box", true, 1000.0));
+        assert!(!sends(&o).iter().any(|m| matches!(m, Outgoing::CaptureScreen { .. })), "no second capture");
         let jobs = l.take_jobs();
         assert_eq!(jobs.len(), 1);
-        assert_eq!(question_of(&jobs[0]), "where is the search box");
-        l.on_first_token(1900.0, &id, 1);
-        assert!(l.on_marks(2000.0, &id, 1, "[{\"kind\":\"circle\",\"x\":100,\"y\":50,\"w\":20,\"h\":10}]").is_empty(), "nothing shown before the final");
-        let o = l.on_hook(2050.0, &ask(1, "where is the search box", true, 1000.0));
-        assert!(l.take_jobs().is_empty(), "same wording: no second model call");
+        assert_eq!((jobs[0].attempt, question_of(&jobs[0]).as_str()), (1, "where is the search box"));
+        l.on_first_token(5300.0, &id, 1);
+        let o = l.on_marks(5400.0, &id, 1, "[{\"kind\":\"circle\",\"x\":100,\"y\":50,\"w\":20,\"h\":10}]");
         assert!(matches!(sends(&o)[0], Outgoing::Ink { marks, .. } if marks.len() == 1 && marks[0].x == 100.0));
-        let o = l.on_model_done(2200.0, &id, 1, Ok(ANSWER.into()));
+        let o = l.on_model_done(5600.0, &id, 1, Ok(ANSWER.into()));
         assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Card { text, error: false, .. } if text == "Here.")));
         assert!(audits(&o).is_empty(), "waits for ink_shown");
-        let o = l.on_ink_shown(2300.0, &id, 2100.0, 1);
+        let o = l.on_ink_shown(5700.0, &id, 5500.0, 1);
         let a = audits(&o)[0];
         assert_eq!((a["kind"].as_str(), a["marks"].as_u64(), a["snapped"].as_u64(), a["attempts"].as_u64()), (Some("look"), Some(1), Some(1), Some(1)));
         assert_eq!(a["speculative"], true);
         assert_eq!(a["ms"]["speech_end_to_capture"], 100.0);
-        assert_eq!(a["ms"]["speech_end_to_model_first_token"], 900.0);
-        assert_eq!(a["ms"]["speech_end_to_ink"], 1100.0);
+        assert_eq!(a["ms"]["speech_end_to_model_first_token"], 4300.0);
+        assert_eq!(a["ms"]["speech_end_to_ink"], 4500.0);
         assert!(!a.to_string().contains("search"), "no words in the audit");
-        assert!(matches!(sends(&l.tick(5000.0))[..], [Outgoing::Presence { state: PresenceState::Idle, .. }]));
+        assert!(matches!(sends(&l.tick(9000.0))[..], [Outgoing::Presence { state: PresenceState::Idle, .. }]));
         assert_eq!(l.next_deadline(), None);
     }
 
     #[test]
-    fn final_with_new_wording_reasks_on_the_same_screenshot_and_drops_the_old_answer() {
+    fn final_with_new_wording_asks_once_on_the_early_screenshot() {
         let mut l = Look::new("haiku");
         let id = capture_id(&l.on_hook(0.0, &ask(1, "where is the", false, 0.0)));
         l.on_screen(10.0, &screen(&id));
         l.tick(400.0);
-        assert_eq!(l.take_jobs()[0].attempt, 1);
+        assert!(l.take_jobs().is_empty());
         let o = l.on_hook(500.0, &ask(1, "where is the dock", true, 450.0));
         assert!(!sends(&o).iter().any(|m| matches!(m, Outgoing::CaptureScreen { .. })), "no second capture");
         let jobs = l.take_jobs();
-        assert_eq!((jobs[0].attempt, question_of(&jobs[0]).as_str()), (2, "where is the dock"));
-        // the answer to the old wording is ignored
-        assert!(l.on_model_done(600.0, &id, 1, Ok(ANSWER.into())).is_empty());
-        let o = l.on_model_done(900.0, &id, 2, Ok(ANSWER.into()));
+        assert_eq!((jobs.len(), jobs[0].attempt, question_of(&jobs[0]).as_str()), (1, 1, "where is the dock"));
+        // a stale attempt number is ignored
+        assert!(l.on_model_done(600.0, &id, 7, Ok(ANSWER.into())).is_empty());
+        let o = l.on_model_done(900.0, &id, 1, Ok(ANSWER.into()));
         assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Ink { .. })));
+        assert!(!l.busy());
     }
 
     #[test]
@@ -898,6 +896,13 @@ mod tests {
         let id = asked(&mut l, 3, "whats this", 1000.0);
         let o = l.on_model_done(1900.0, &id, 1, Ok("I cannot help with that.".into()));
         assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Card { text, .. } if text == ERR_MODEL)));
+        // each capture failure has its own card
+        for (why, text) in [("capture_failed", ERR_CAPTURE), ("no_display", ERR_NO_DISPLAY), ("encode_failed", ERR_ENCODE), ("garbage", ERR_CAPTURE)] {
+            let id = capture_id(&l.on_hook(2000.0, &ask(9, "whats this", true, 2000.0)));
+            let o = l.on_screen(2010.0, &Screen { id, error: Some(why.into()), ..Default::default() });
+            assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Card { text: t, error: true, .. } if t == text)), "{why}");
+            assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Presence { label: Some(lb), .. } if lb == "Can't see the screen")));
+        }
         // screen never arrives
         capture_id(&l.on_hook(3000.0, &ask(4, "whats this", true, 3000.0)));
         assert!(l.tick(3000.0 + SCREEN_WAIT_MS - 1.0).iter().all(|o| !matches!(o, Out::Audit(_))));
@@ -915,6 +920,18 @@ mod tests {
         assert!(!sends(&o).iter().any(|m| matches!(m, Outgoing::Ink { .. })));
         assert_eq!(audits(&o)[0]["marks"], 0);
         assert!(audits(&o)[0]["ms"]["speech_end_to_ink"].is_null());
+    }
+
+    #[test]
+    fn busy_from_the_final_until_the_answer_and_woke_changes_nothing() {
+        let mut l = Look::new("haiku");
+        assert!(l.on_hook(0.0, &Hook::Woke).is_empty());
+        capture_id(&l.on_hook(0.0, &ask(1, "where is x", false, 0.0)));
+        assert!(!l.busy(), "a guess is not a question yet");
+        let id = asked(&mut l, 2, "where is x", 100.0);
+        assert!(l.busy());
+        l.on_model_done(900.0, &id, 1, Ok(ANSWER.into()));
+        assert!(!l.busy());
     }
 
     #[test]

@@ -24,6 +24,10 @@ final class PresenceMark {
     /// The words of the current utterance (local display only), shown while listening.
     private var transcript = ""
     var panelForSnapshot: NSPanel { panel }
+    /// The screen the mark is on (the answer card goes there too).
+    var currentScreen: NSScreen? { screen ?? NSScreen.main }
+    /// The follow-up window a bare "Robin." opened: what is said next is for Robin even without the wake word.
+    private var wakeWindow = false
     private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
     init() {
@@ -90,10 +94,24 @@ final class PresenceMark {
         panel.contentView = effect
     }
 
-    /// Live transcript of the current utterance. Shown in the mark once Robin is listening (the wake word was heard).
+    /// Live transcript of the current utterance. Shown while listening, and only for words meant for Robin: the
+    /// utterance carries the wake word, or comes in the window a bare "Robin." opened. Room talk is never shown.
     func setTranscript(_ t: String) {
-        transcript = t
+        transcript = (wakeWindow || PresenceMark.carriesWake(t)) ? t : ""
         if state == "listening" { apply(state: "listening", label: nil) }
+    }
+
+    /// Same rule as robind (attention.rs): "Robin" (or "Hey/OK Robin") starts the first or the last sentence.
+    static func carriesWake(_ t: String) -> Bool {
+        let sentences = t.split(whereSeparator: { ".?!".contains($0) }).map(String.init)
+            .filter { $0.contains(where: { $0.isLetter }) }
+        func starts(_ s: String) -> Bool {
+            var w = s.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init)
+            if let f = w.first, ["hey", "ok", "okay"].contains(f) { w.removeFirst() }
+            return w.first == "robin" || w.first == "robyn"
+        }
+        guard let first = sentences.first else { return false }
+        return starts(first) || starts(sentences.last!)
     }
 
     private func transcriptTail() -> String {
@@ -103,6 +121,8 @@ final class PresenceMark {
 
     func apply(state: String, label text: String?) {
         self.state = state
+        if state == "listening" && text == "Listening\u{2026}" { wakeWindow = true }
+        else if state != "listening" { wakeWindow = false }
         if state == "idle" { transcript = ""; hide(); return }
         let colorFor: [String: UInt32] = ["listening": 0xD7263D, "heard": 0xE9B949, "acting": 0x1F7A4D,
                                            "done": 0x2FB36A, "error": 0xD7263D]

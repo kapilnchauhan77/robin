@@ -37,6 +37,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         screenLook = ScreenLook(daemon: daemon, fixedImage: flags.screenImage)
         screenLook.onHint = { [weak self] s in self?.statusLine.title = s }
         ink = InkOverlay()
+        ink.cardScreen = { [weak self] in self?.presence.currentScreen }
         ink.onShown = { [weak self] id, snapped in
             self?.daemon.send(["type": "ink_shown", "id": id, "t_shown": nowMs(), "snapped": snapped])
         }
@@ -80,7 +81,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "action":
             actions.handle(m)
         case "capture_screen":
-            if let id = m["id"] as? String { log("capture_screen \(id)"); screenLook.capture(id: id) }
+            if let id = m["id"] as? String { log("capture_screen \(id)"); ink.newRequest(); screenLook.capture(id: id) }
         case "ink":
             guard let id = m["id"] as? String, let marks = m["marks"] as? [[String: Any]] else { return }
             let ttl = m["ttl_ms"] as? Double ?? 8000
@@ -88,6 +89,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let count = marks.count
             // A fixed test screenshot is not the real screen: nothing to snap to.
             let snap = flags.screenImage == nil
+            let g = ink.requestGen
             DispatchQueue.global(qos: .userInteractive).async { [weak self] in
                 let raw = box.value["marks"] as? [[String: Any]] ?? []
                 let (snapped, n) = snap ? Snapper.snap(raw) : (raw, 0)
@@ -95,6 +97,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
                         guard let self else { return }
+                        // Cleared (Robin, clear / Esc) or a new question started while snapping: stale.
+                        guard g == self.ink.requestGen else { log("ink \(id) dropped (stale)"); return }
                         log("ink \(id) marks=\(count) snapped=\(n)")
                         self.ink.show(id: id, marks: out.value["marks"] as? [[String: Any]] ?? [], snapped: n, ttlMs: ttl)
                         if !Snapper.allowed && !self.axHintShown {

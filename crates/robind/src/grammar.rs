@@ -124,6 +124,11 @@ fn try_target(verb: Verb, target: &str, index: &AppIndex) -> Option<Resolved> {
     if let (Some(e), None) = (same.next(), same.next()) {
         return Some(entry_resolved(verb, e, true));
     }
+    // Only an exact name may quit: quitting loses unsaved work, so no aliases, prefixes or near misses
+    // ("Robin, quick note" must not quit Notes).
+    if verb == Verb::Quit {
+        return None;
+    }
     // Words the recogniser returns for an installed app name. Never a run on a partial: not exact.
     if let Some(e) = APP_ALIASES.iter().find(|a| a.0 == target).and_then(|a| index.exact(a.1)) {
         return Some(entry_resolved(verb, e, false));
@@ -322,7 +327,11 @@ mod tests {
         assert!(go("quit photobooth").unwrap().is_exact());
         assert_eq!(go("open chase").unwrap().target(), "Chess");
         assert!(!go("open chase").unwrap().is_exact());
-        assert_eq!(go("quit note").unwrap().target(), "Notes");
+        // aliases are for open only: "Robin, quick note" must not quit Notes
+        assert_eq!(go("open note").unwrap().target(), "Notes");
+        assert!(go("quit note").is_none());
+        assert!(go("quick note").is_none());
+        assert!(go("quit notes").unwrap().is_exact());
         assert!(go("open chasing").is_none());
     }
 

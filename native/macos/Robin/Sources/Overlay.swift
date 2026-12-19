@@ -30,7 +30,7 @@ nonisolated func panelSharing() -> NSWindow.SharingType {
     return p
 }
 
-/// Esc while ink is up. A hot key registered only while marks are visible: Esc is never taken otherwise,
+/// Esc while ink or the answer card is up. A hot key registered only while one is visible: Esc is never taken otherwise,
 /// and no keyboard monitoring (Input Monitoring) is needed.
 @MainActor
 final class EscKey {
@@ -69,6 +69,14 @@ final class InkOverlay {
     private var gen = 0
     private let esc = EscKey()
     private let card = Card()
+    private var inkUp = false
+    /// Bumped by clear (Robin, clear / Esc) and by each new request: ink prepared for an older one is dropped.
+    private(set) var requestGen = 0
+    /// The screen the presence mark is on: the card goes there too.
+    var cardScreen: (() -> NSScreen?)? {
+        get { card.screen }
+        set { card.screen = newValue }
+    }
     private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
     var onShown: ((String, Int) -> Void)?
     /// Called once all marks are drawn (for the docs snapshot in test mode).
@@ -76,6 +84,7 @@ final class InkOverlay {
 
     init() {
         esc.onPress = { [weak self] in self?.clear() }
+        card.onVisibility = { [weak self] in self?.syncEsc() }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.clear(); self?.panels.values.forEach { $0.orderOut(nil) }; self?.panels = [:] }
         }
@@ -91,6 +100,14 @@ final class InkOverlay {
         p.contentView = v
         panels[id] = p
         return p
+    }
+
+    /// A new question: whatever is still being prepared for an older one is stale.
+    func newRequest() { requestGen += 1 }
+
+    /// Esc is registered exactly while ink or the card is visible.
+    private func syncEsc() {
+        if inkUp || card.isShowing { esc.enable() } else { esc.disable() }
     }
 
     func show(id: String, marks: [[String: Any]], snapped: Int, ttlMs: Double) {
@@ -119,8 +136,9 @@ final class InkOverlay {
                 draw(kind: k, rect: r, text: text, in: root, bounds: CGRect(origin: .zero, size: s.frame.size), delay: Double(i) * 0.08)
             }
             p.orderFrontRegardless()
+            inkUp = true
         }
-        esc.enable()
+        syncEsc()
         DispatchQueue.main.async { [weak self] in self?.onShown?(id, snapped) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
             guard let self, self.gen == g else { return }
@@ -134,12 +152,12 @@ final class InkOverlay {
 
     func showCard(_ text: String, ttlMs: Double, error: Bool) {
         card.show(text, ttlMs: ttlMs, error: error)
-        esc.enable()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in self?.afterDraw?() }
     }
 
     /// "Robin, clear", Esc, or a new question.
     func clear() {
+        requestGen += 1
         card.avoid = []
         removeInk(animated: true)
         card.hide()
@@ -151,7 +169,8 @@ final class InkOverlay {
     private func removeInk(animated: Bool) {
         gen += 1
         let g = gen
-        esc.disable()
+        inkUp = false
+        syncEsc()
         for p in panels.values {
             guard let root = p.contentView?.layer, !(root.sublayers ?? []).isEmpty else { continue }
             if animated && !reduceMotion {
@@ -298,6 +317,9 @@ final class Card {
     /// Areas the card must not cover (the marks).
     var avoid: [CGRect] = []
     private var current: (String, Bool)?
+    private(set) var isShowing = false
+    var onVisibility: (() -> Void)?
+    var screen: (() -> NSScreen?)?
 
     init() {
         panel = makePanel(NSRect(x: 0, y: 0, width: 300, height: 40), level: .statusBar)
@@ -322,9 +344,9 @@ final class Card {
         panel.alphaValue = 0
     }
 
-    /// Same place rule as the presence mark (Presence.swift): under the notch or menu bar of the main screen.
+    /// Same place rule as the presence mark (Presence.swift): under the notch or menu bar of the screen it is on.
     private func top() -> (NSScreen, CGFloat)? {
-        guard let s = NSScreen.main else { return nil }
+        guard let s = screen?() ?? NSScreen.main else { return nil }
         let pillTop = s.safeAreaInsets.top > 0 ? s.frame.maxY - s.safeAreaInsets.top - 6 : s.visibleFrame.maxY - 6
         return (s, pillTop - 30 - 8)
     }
@@ -374,6 +396,8 @@ final class Card {
         current = (s, error)
         layout(s, error: error)
         panel.orderFrontRegardless()
+        isShowing = true
+        onVisibility?()
         NSAnimationContext.runAnimationGroup { c in
             c.duration = 0.18
             panel.animator().alphaValue = 1
@@ -387,6 +411,10 @@ final class Card {
     func hide() {
         gen += 1
         let g = gen
+        if isShowing {
+            isShowing = false
+            onVisibility?()
+        }
         NSAnimationContext.runAnimationGroup({ c in
             c.duration = 0.3
             panel.animator().alphaValue = 0

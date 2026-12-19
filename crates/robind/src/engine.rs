@@ -19,6 +19,8 @@ const EPS: f64 = 0.5;
 pub enum Out {
     Send(Outgoing),
     Audit(Value),
+    /// "Robin, start a diagram" / "Robin, stop drawing": for the diagram controller (P0).
+    Diagram(crate::diagram::DiagramCmd),
 }
 
 struct Utt {
@@ -84,6 +86,11 @@ fn audit_finished(now: f64, ready: Vec<Finished>, out: &mut Vec<Out>) {
 impl Engine {
     pub fn new(index: AppIndex) -> Self {
         Self { index, utt: None, max_utt: None, follow: Follow::default(), idle_at: None, pending: HashMap::new(), finished: Vec::new(), next_id: 0 }
+    }
+
+    /// The engine ran a command (or a diagram command) for utterance `utt`.
+    pub fn acted_on(&self, utt: i64) -> bool {
+        self.utt.as_ref().is_some_and(|u| u.id == utt && u.acted)
     }
 
     pub fn app_count(&self) -> usize {
@@ -173,11 +180,14 @@ impl Engine {
         if u.for_robin && !u.acted {
             let cmd = wake_rest.unwrap_or(norm);
             let woke = u.woke;
+            // P0 hook: a diagram command is not an app command. It runs on the final text only.
+            let diagram = if woke { crate::diagram::trigger::parse(&cmd) } else { None };
             if u.last_cmd.as_deref() != Some(cmd.as_str()) {
                 // Without the wake word only low-risk commands may run, so a medium-risk one is not a candidate.
                 let resolved = grammar::parse(&cmd)
                     .and_then(|p| grammar::resolve(&p, &mut self.index))
-                    .filter(|c| woke || safety::risk_of(c.kind()) == Risk::Low);
+                    .filter(|c| woke || safety::risk_of(c.kind()) == Risk::Low)
+                    .filter(|_| diagram.is_none());
                 // The recogniser sometimes glues a stray fragment onto the last word ("calculatorcul") and then
                 // takes it back. Such a partial keeps the command already heard and its clock.
                 let glued = u.cand.is_some()
@@ -206,6 +216,10 @@ impl Engine {
             } else if u.cand_se.is_none() {
                 // The text did not change and the speaker went quiet after it: that is the pause we wait for.
                 u.cand_se = t.t_speech_end;
+            }
+            if let (true, Some(c)) = (t.is_final, diagram) {
+                u.acted = true;
+                out.push(Out::Diagram(c));
             }
             dispatch = t.is_final && u.cand.is_some();
         } else if u.for_robin && u.acted {

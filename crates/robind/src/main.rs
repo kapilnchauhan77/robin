@@ -1,5 +1,6 @@
 use robind::apps::{default_roots, AppIndex};
 use robind::audit::Audit;
+use robind::diagram::{self, DgIn};
 use robind::engine::{Engine, Out};
 use robind::ipc::{read_frame, write_frame, Incoming};
 use std::os::fd::AsRawFd;
@@ -145,11 +146,30 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut sigint = signal(SignalKind::interrupt())?;
     let mut client: Option<Client> = None;
 
-    fn flush(outs: Vec<Out>, client: &Option<Client>, audit: &mut Audit) {
+    // P0: the diagram controller runs as its own task. Its presence, actions and audit records come back here.
+    let (dg_out_tx, mut dg_out_rx) = mpsc::unbounded_channel::<Out>();
+    let dg = diagram::spawn(diagram::Config::from_env(), dg_out_tx);
+
+    fn flush(outs: Vec<Out>, client: &Option<Client>, audit: &mut Audit, dg: &diagram::Handle) {
         for o in outs {
             match o {
                 Out::Audit(v) => audit.write(&v),
+                Out::Diagram(c) => {
+                    let _ = dg.tx.send(DgIn::Cmd(c));
+                }
                 Out::Send(m) => {
+                    // While drawing, the mark rests on "Drawing…" instead of disappearing.
+                    let m = match m {
+                        robind::ipc::Outgoing::Presence { state: robind::ipc::PresenceState::Idle, .. }
+                            if dg.active.load(std::sync::atomic::Ordering::SeqCst) =>
+                        {
+                            robind::ipc::Outgoing::Presence {
+                                state: robind::ipc::PresenceState::Drawing,
+                                label: Some(diagram::DRAWING_LABEL.into()),
+                            }
+                        }
+                        m => m,
+                    };
                     if let (Some(c), Ok(buf)) = (client, serde_json::to_vec(&m)) {
                         let _ = c.tx.send(buf);
                     }
@@ -166,9 +186,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         tokio::select! {
             _ = sigterm.recv() => break,
             _ = sigint.recv() => break,
+            Some(o) = dg_out_rx.recv() => {
+                if let Out::Send(robind::ipc::Outgoing::Presence { state, .. }) = &o {
+                    eprintln!("robind: presence {state:?} (diagram)");
+                }
+                flush(vec![o], &client, &mut audit, &dg);
+            }
             _ = tokio::time::sleep(sleep) => {
                 let outs = engine.tick(now_ms());
-                flush(outs, &client, &mut audit);
+                flush(outs, &client, &mut audit, &dg);
             }
             ev = ev_rx.recv() => {
                 let Some(ev) = ev else { break };
@@ -178,7 +204,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             eprintln!("robind: connection {} replaced by {id}", old.id);
                             old.kill();
                             let outs = engine.on_disconnect(now_ms());
-                            flush(outs, &None, &mut audit);
+                            flush(outs, &None, &mut audit, &dg);
                         } else {
                             eprintln!("robind: connection {id}");
                         }
@@ -189,7 +215,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             eprintln!("robind: connection {id} closed");
                             if let Some(c) = client.take() { c.kill(); }
                             let outs = engine.on_disconnect(now_ms());
-                            flush(outs, &None, &mut audit);
+                            flush(outs, &None, &mut audit, &dg);
                         }
                     }
                     Ev::Msg(id, msg) => {
@@ -202,7 +228,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             Incoming::Transcript(t) => {
                                 eprintln!("robind: transcript utt={} words={} final={}", t.utterance, t.text.split_whitespace().count(), t.is_final);
-                                engine.on_transcript(now, &t)
+                                let outs = engine.on_transcript(now, &t);
+                                let robin = engine.acted_on(t.utterance);
+                                let _ = dg.tx.send(DgIn::Transcript { t, robin });
+                                outs
                             }
                             Incoming::FrontApp { .. } => {
                                 eprintln!("robind: front_app");
@@ -225,7 +254,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 _ => {}
                             }
                         }
-                        flush(outs, &client, &mut audit);
+                        flush(outs, &client, &mut audit, &dg);
                     }
                 }
             }
@@ -234,7 +263,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     eprintln!("robind: shutting down");
     let outs = engine.on_shutdown(now_ms());
-    flush(outs, &None, &mut audit);
+    flush(outs, &None, &mut audit, &dg);
+    // Let the diagram controller save the board and write its last records.
+    let _ = dg.tx.send(DgIn::Shutdown);
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            tokio::select! {
+                o = dg_out_rx.recv() => match o {
+                    Some(o) => flush(vec![o], &None, &mut audit, &dg),
+                    None => break,
+                },
+                _ = tokio::time::sleep(Duration::from_millis(50)) => if dg.task.is_finished() { break },
+            }
+        }
+    })
+    .await;
+    while let Ok(o) = dg_out_rx.try_recv() {
+        flush(vec![o], &None, &mut audit, &dg);
+    }
     accept.abort();
     if let Some(c) = client.take() {
         c.kill();

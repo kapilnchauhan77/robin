@@ -1,0 +1,445 @@
+//! The local board: static page files and a WebSocket on 127.0.0.1, random port. Every request must carry the
+//! current token as its first path segment (`/<token>/...`) and name this server in its Host header (so a page on
+//! another site cannot reach it through DNS rebinding). The WebSocket also checks Origin.
+use futures_util::{SinkExt, StreamExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc::{self, UnboundedSender};
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::WebSocketStream;
+
+const MAX_HEAD: usize = 16 * 1024;
+const MAX_WS_MESSAGE: usize = 16 << 20;
+/// Close code telling the page this board is over (a newer one replaced it): do not reconnect.
+pub const CLOSE_REPLACED: u16 = 4001;
+
+#[derive(Debug)]
+pub enum BoardEvent {
+    /// The page has painted revision `rev` at `t` (epoch ms).
+    Drawn { rev: u64, t: f64 },
+    /// The page's whole scene as .excalidraw JSON, sent after changes (Robin's or the user's).
+    Scene(String),
+}
+
+struct Client {
+    tx: UnboundedSender<Message>,
+}
+
+#[derive(Default)]
+struct Shared {
+    token: String,
+    clients: Vec<Client>,
+    /// Sent to every page as it connects.
+    last_graph: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct Board {
+    pub port: u16,
+    assets: PathBuf,
+    shared: Arc<Mutex<Shared>>,
+}
+
+/// 32 hex characters from the system's random source.
+pub fn random_token() -> String {
+    let mut b = [0u8; 16];
+    let ok = std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b)).is_ok();
+    if !ok {
+        // Never expected on macOS. Still unpredictable enough for a local token: time and pid mixed.
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        b = (t ^ ((std::process::id() as u128) << 64)).to_le_bytes();
+    }
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Compares without stopping at the first difference.
+pub fn token_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Where the page's files are: $ROBIN_BOARD_DIR, the app bundle (Contents/Resources/board next to
+/// Contents/MacOS/robind), or board/dist in the source tree (target/{debug,release}/robind).
+pub fn find_assets() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("ROBIN_BOARD_DIR") {
+        return Some(PathBuf::from(p));
+    }
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let dir = exe.parent()?;
+    [dir.join("../Resources/board"), dir.join("../../board/dist")]
+        .into_iter()
+        .find(|p| p.join("index.html").is_file())
+        .and_then(|p| p.canonicalize().ok())
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Head {
+    pub method: String,
+    pub path: String,
+    pub host: Option<String>,
+    pub origin: Option<String>,
+    pub upgrade: bool,
+    pub ws_key: Option<String>,
+}
+
+pub fn parse_head(raw: &str) -> Option<Head> {
+    let mut lines = raw.split("\r\n");
+    let mut first = lines.next()?.split(' ');
+    let method = first.next()?.to_string();
+    let path = first.next()?.to_string();
+    let mut h = Head { method, path, host: None, origin: None, upgrade: false, ws_key: None };
+    for l in lines {
+        let Some((k, v)) = l.split_once(':') else { continue };
+        let v = v.trim().to_string();
+        match k.trim().to_ascii_lowercase().as_str() {
+            "host" => h.host = Some(v),
+            "origin" => h.origin = Some(v),
+            "upgrade" => h.upgrade = v.eq_ignore_ascii_case("websocket"),
+            "sec-websocket-key" => h.ws_key = Some(v),
+            _ => {}
+        }
+    }
+    Some(h)
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Route {
+    Socket,
+    File(String),
+    Forbidden,
+    NotFound,
+}
+
+/// Decides what a request may get. `token` is the current board token.
+pub fn route(h: &Head, token: &str, port: u16) -> Route {
+    let me = format!("127.0.0.1:{port}");
+    if h.method != "GET" || h.host.as_deref() != Some(me.as_str()) || token.is_empty() {
+        return Route::Forbidden;
+    }
+    let path = h.path.split(['?', '#']).next().unwrap_or("");
+    let Some(rest) = path.strip_prefix('/') else { return Route::Forbidden };
+    let (tok, file) = match rest.split_once('/') {
+        Some(x) => x,
+        None => (rest, "\0"),
+    };
+    if !token_eq(tok, token) {
+        return Route::Forbidden;
+    }
+    if file == "\0" {
+        // "/<token>" without the slash: relative asset paths would miss the token.
+        return Route::NotFound;
+    }
+    if file == "ws" {
+        let origin_ok = h.origin.as_deref() == Some(format!("http://{me}").as_str());
+        return if h.upgrade && h.ws_key.is_some() && origin_ok { Route::Socket } else { Route::Forbidden };
+    }
+    let file = if file.is_empty() { "index.html" } else { file };
+    let safe = file.split('/').all(|seg| {
+        !seg.is_empty() && !seg.starts_with('.') && seg.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    });
+    if safe {
+        Route::File(file.to_string())
+    } else {
+        Route::NotFound
+    }
+}
+
+fn content_type(file: &str) -> &'static str {
+    match file.rsplit('.').next().unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "png" => "image/png",
+        "svg" => "image/svg+xml",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+fn csp(port: u16) -> String {
+    format!(
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; \
+         font-src 'self' data:; connect-src 'self' ws://127.0.0.1:{port}; worker-src 'self' blob:; frame-src 'none'; object-src 'none'; \
+         base-uri 'none'; form-action 'none'"
+    )
+}
+
+impl Board {
+    /// Binds 127.0.0.1 on a free port and starts serving. Events from pages go to `events`.
+    pub async fn start(assets: PathBuf, events: UnboundedSender<BoardEvent>) -> std::io::Result<Board> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = listener.local_addr()?.port();
+        let board = Board { port, assets, shared: Arc::new(Mutex::new(Shared::default())) };
+        let b = board.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, peer)) = listener.accept().await else { continue };
+                if !peer.ip().is_loopback() {
+                    continue;
+                }
+                let b = b.clone();
+                let ev = events.clone();
+                tokio::spawn(async move {
+                    let _ = b.serve(stream, ev).await;
+                });
+            }
+        });
+        Ok(board)
+    }
+
+    /// A new board: new token (old pages are closed and cannot reconnect), no graph yet. Returns the page URL.
+    pub fn reset(&self) -> String {
+        let token = random_token();
+        let mut s = self.shared.lock().unwrap();
+        for c in s.clients.drain(..) {
+            let _ = c.tx.send(Message::Close(Some(CloseFrame { code: CloseCode::from(CLOSE_REPLACED), reason: "replaced".into() })));
+        }
+        s.last_graph = None;
+        s.token = token.clone();
+        format!("http://127.0.0.1:{}/{token}/", self.port)
+    }
+
+    /// Sends a message to every page. With `keep`, it is also sent to pages that connect later.
+    pub fn broadcast(&self, msg: String, keep: bool) {
+        let mut s = self.shared.lock().unwrap();
+        s.clients.retain(|c| c.tx.send(Message::text(msg.clone())).is_ok());
+        if keep {
+            s.last_graph = Some(msg);
+        }
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.shared.lock().unwrap().clients.len()
+    }
+
+    async fn serve(&self, stream: TcpStream, events: UnboundedSender<BoardEvent>) -> std::io::Result<()> {
+        let mut reader = BufReader::new(stream);
+        let mut head = String::new();
+        // The request head must arrive promptly. A WebSocket then stays open as long as the page does.
+        let got = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let n = reader.read_line(&mut head).await?;
+                if n == 0 || head.len() > MAX_HEAD {
+                    return Ok::<bool, std::io::Error>(false);
+                }
+                if head.ends_with("\r\n\r\n") {
+                    return Ok(true);
+                }
+            }
+        })
+        .await;
+        if !matches!(got, Ok(Ok(true))) {
+            return Ok(());
+        }
+        let Some(h) = parse_head(&head) else { return Ok(()) };
+        let token = self.shared.lock().unwrap().token.clone();
+        match route(&h, &token, self.port) {
+            Route::Forbidden => respond(reader.get_mut(), 403, "text/plain", b"forbidden", "").await,
+            Route::NotFound => respond(reader.get_mut(), 404, "text/plain", b"not found", "").await,
+            Route::File(f) => {
+                let path = self.assets.join(&f);
+                match read_inside(&self.assets, &path).await {
+                    Some(body) => {
+                        let cache = if f == "index.html" { "no-store" } else { "max-age=3600" };
+                        let extra = format!("Cache-Control: {cache}\r\nContent-Security-Policy: {}\r\n", csp(self.port));
+                        respond(reader.get_mut(), 200, content_type(&f), &body, &extra).await
+                    }
+                    None => respond(reader.get_mut(), 404, "text/plain", b"not found", "").await,
+                }
+            }
+            Route::Socket => {
+                let key = h.ws_key.unwrap_or_default();
+                let resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                    derive_accept_key(key.as_bytes())
+                );
+                reader.get_mut().write_all(resp.as_bytes()).await?;
+                let cfg = WebSocketConfig::default().max_message_size(Some(MAX_WS_MESSAGE)).max_frame_size(Some(MAX_WS_MESSAGE));
+                let ws = WebSocketStream::from_raw_socket(reader, Role::Server, Some(cfg)).await;
+                self.socket(ws, token, events).await;
+                Ok(())
+            }
+        }
+    }
+
+    async fn socket<S>(&self, ws: WebSocketStream<S>, token: String, events: UnboundedSender<BoardEvent>)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let (mut sink, mut stream) = ws.split();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+        {
+            let mut s = self.shared.lock().unwrap();
+            if s.token != token {
+                return;
+            }
+            if let Some(g) = &s.last_graph {
+                let _ = tx.send(Message::text(g.clone()));
+            }
+            s.clients.push(Client { tx });
+        }
+        let writer = tokio::spawn(async move {
+            while let Some(m) = rx.recv().await {
+                let close = matches!(m, Message::Close(_));
+                if sink.send(m).await.is_err() || close {
+                    break;
+                }
+            }
+        });
+        while let Some(Ok(m)) = stream.next().await {
+            let Message::Text(t) = m else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(t.as_str()) else { continue };
+            match v.get("type").and_then(|x| x.as_str()) {
+                Some("drawn") => {
+                    if let (Some(rev), Some(t)) = (v.get("rev").and_then(|x| x.as_u64()), v.get("t").and_then(|x| x.as_f64())) {
+                        let _ = events.send(BoardEvent::Drawn { rev, t });
+                    }
+                }
+                Some("scene") => {
+                    if let Some(d) = v.get("data").and_then(|x| x.as_str()) {
+                        // Only the current board may save: a page left open from an older board cannot overwrite.
+                        if self.shared.lock().unwrap().token == token {
+                            let _ = events.send(BoardEvent::Scene(d.to_string()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        writer.abort();
+    }
+}
+
+/// Reads a file only if it really is inside `root` (no symlink escapes).
+async fn read_inside(root: &Path, path: &Path) -> Option<Vec<u8>> {
+    let real = tokio::fs::canonicalize(path).await.ok()?;
+    if !real.starts_with(root) {
+        return None;
+    }
+    let mut f = tokio::fs::File::open(&real).await.ok()?;
+    let mut v = Vec::new();
+    f.read_to_end(&mut v).await.ok()?;
+    Some(v)
+}
+
+async fn respond<W: AsyncWriteExt + Unpin>(w: &mut W, code: u16, ctype: &str, body: &[u8], extra: &str) -> std::io::Result<()> {
+    let reason = match code {
+        200 => "OK",
+        403 => "Forbidden",
+        _ => "Not Found",
+    };
+    let head = format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n{extra}Connection: close\r\n\r\n",
+        body.len()
+    );
+    w.write_all(head.as_bytes()).await?;
+    w.write_all(body).await?;
+    w.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOK: &str = "0123456789abcdef0123456789abcdef";
+
+    fn head(path: &str, host: &str) -> Head {
+        Head { method: "GET".into(), path: path.into(), host: Some(host.into()), origin: None, upgrade: false, ws_key: None }
+    }
+
+    #[test]
+    fn token_is_required() {
+        let h = |p: &str| route(&head(p, "127.0.0.1:5000"), TOK, 5000);
+        assert_eq!(h(&format!("/{TOK}/")), Route::File("index.html".into()));
+        assert_eq!(h(&format!("/{TOK}")), Route::NotFound);
+        assert_eq!(h(&format!("/{TOK}/main.js?x=1")), Route::File("main.js".into()));
+        assert_eq!(h(&format!("/{TOK}/fonts/Nunito/a.woff2")), Route::File("fonts/Nunito/a.woff2".into()));
+        assert_eq!(h("/"), Route::Forbidden);
+        assert_eq!(h("/index.html"), Route::Forbidden);
+        assert_eq!(h("/0123456789abcdef0123456789abcdee/"), Route::Forbidden);
+        assert_eq!(h(&format!("/{}/", &TOK[..31])), Route::Forbidden);
+        // no token configured yet: nothing is served
+        assert_eq!(route(&head("//", "127.0.0.1:5000"), "", 5000), Route::Forbidden);
+    }
+
+    #[test]
+    fn host_method_and_paths() {
+        let p = format!("/{TOK}/");
+        assert_eq!(route(&head(&p, "localhost:5000"), TOK, 5000), Route::Forbidden);
+        assert_eq!(route(&head(&p, "evil.example:5000"), TOK, 5000), Route::Forbidden);
+        assert_eq!(route(&head(&p, "127.0.0.1:5001"), TOK, 5000), Route::Forbidden);
+        let mut post = head(&p, "127.0.0.1:5000");
+        post.method = "POST".into();
+        assert_eq!(route(&post, TOK, 5000), Route::Forbidden);
+        for bad in ["../secret", "fonts/../../x", ".env", "a//b", "x%2e%2e/y"] {
+            assert_eq!(route(&head(&format!("/{TOK}/{bad}"), "127.0.0.1:5000"), TOK, 5000), Route::NotFound, "{bad}");
+        }
+    }
+
+    #[test]
+    fn websocket_needs_origin() {
+        let mut h = head(&format!("/{TOK}/ws"), "127.0.0.1:5000");
+        h.upgrade = true;
+        h.ws_key = Some("dGhlIHNhbXBsZSBub25jZQ==".into());
+        assert_eq!(route(&h, TOK, 5000), Route::Forbidden);
+        h.origin = Some("http://evil.example".into());
+        assert_eq!(route(&h, TOK, 5000), Route::Forbidden);
+        h.origin = Some("http://127.0.0.1:5000".into());
+        assert_eq!(route(&h, TOK, 5000), Route::Socket);
+        h.upgrade = false;
+        assert_eq!(route(&h, TOK, 5000), Route::Forbidden);
+    }
+
+    #[test]
+    fn head_parsing_and_tokens() {
+        let h = parse_head("GET /x/ws HTTP/1.1\r\nHost: 127.0.0.1:1\r\nUpgrade: WebSocket\r\nSec-WebSocket-Key: k\r\nOrigin: o\r\n\r\n").unwrap();
+        assert_eq!((h.path.as_str(), h.upgrade, h.ws_key.as_deref(), h.origin.as_deref()), ("/x/ws", true, Some("k"), Some("o")));
+        let a = random_token();
+        let b = random_token();
+        assert_eq!(a.len(), 32);
+        assert_ne!(a, b);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(token_eq(&a, &a.clone()));
+        assert!(!token_eq(&a, &b));
+        assert!(!token_eq("ab", "abc"));
+    }
+
+    #[tokio::test]
+    async fn serves_files_and_refuses_without_token() {
+        let dir = std::env::temp_dir().join(format!("robin-board-test-{}", random_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), "<p>hi</p>").unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let board = Board::start(dir.canonicalize().unwrap(), tx).await.unwrap();
+        let url = board.reset();
+        let get = |path: String, host: String| async move {
+            let mut s = TcpStream::connect(("127.0.0.1", board.port)).await.unwrap();
+            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes()).await.unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.unwrap();
+            out
+        };
+        let host = format!("127.0.0.1:{}", board.port);
+        let path = url.trim_start_matches(&format!("http://{host}")).to_string();
+        let ok = get(path.clone(), host.clone()).await;
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        assert!(ok.contains("Content-Security-Policy"));
+        assert!(ok.ends_with("<p>hi</p>"));
+        assert!(get("/index.html".into(), host.clone()).await.starts_with("HTTP/1.1 403"));
+        assert!(get(path.clone(), "localhost".into()).await.starts_with("HTTP/1.1 403"));
+        // a new board invalidates the old token
+        board.reset();
+        assert!(get(path, host).await.starts_with("HTTP/1.1 403"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

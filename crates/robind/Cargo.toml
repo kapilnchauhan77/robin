@@ -1,0 +1,11 @@
+[package]
+name = "robind"
+version = "0.1.0"
+edition = "2021"
+description = "Robin background daemon"
+license = "MIT"
+
+[dependencies]
+tokio = { version = "1", features = ["rt", "net", "io-util", "time", "sync", "macros", "signal", "fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

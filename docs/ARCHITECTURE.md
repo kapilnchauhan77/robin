@@ -127,6 +127,33 @@ A timeline of activity (7 days by default), facts you state (each one can be rev
 - Screen Recording shows a persistent indicator and asks again from time to time. The microphone shows the orange dot. Onboarding says so plainly, and Robin's presence mark explains what it is doing.
 - Not every Mac has a notch. The presence mark sits in the notch where there is one, otherwise at the top centre of the screen or in the menu bar.
 
+## 3.10 Lessons carried over from the prototype
+
+Robin is new code. These behaviours were proven in the earlier prototype and are requirements here.
+
+| # | Behaviour | Where in Robin |
+|---|---|---|
+| L1 | Known commands ("open X", "search YouTube for Y", "pause", "next tab") run with no model, in under 0.5 s. Web apps with no Mac app (Excalidraw, Canva, Miro, Linear) open by name. A known site beats a loose app-name match | T0 command grammar |
+| L2 | Dictation runs on the device (Parakeet through Hex took about 0.2 s). Plain speech is tidied without a model | Senses: audio |
+| L3 | The mic stays warm between uses, with a 400 ms pre-roll so the first word is never cut. End of speech after 0.7 s of silence. At a 250 ms pause, the words so far are checked: a complete command runs at once | Senses: audio, attention |
+| L4 | Answers only to its name when always listening. A follow-up within 8 s needs no name, but only after a named request, so room talk cannot keep the window open | Attention |
+| L5 | Fast model first, strong model when the fast one gives up, repeats itself, or passes 4 steps. Low effort for the fast model, medium for the strong one | Planner |
+| L6 | Never says "done" after a click, drag or typing without one more look. Only opening, shortcuts, scrolling and pointing can finish unseen | Verifier |
+| L7 | A step that repeats counts as a loop only when it does the same thing with every point within 30 px. Pressing a different element, the next shape in a row, or new text is progress. Waits and looks are not | Verifier |
+| L8 | In a browser, a web button gets a real click, and only after a hit-test at its centre finds that same element. Otherwise an accessibility press | Executor |
+| L9 | Canvas apps: pick tools by their keys (Excalidraw: r, o, d, a, l, t). Drags pause 30 ms around mouse-down. Better still, paste whole diagrams | Skills |
+| L10 | A page that was just opened gets 1.5 s to load before the next look | Verifier |
+| L11 | You take over by moving the mouse about 30 points, clicking, scrolling or typing. Robin's own events are tagged and ignored. "Go on" resumes with what was done so far | Safety, executor |
+| L12 | Speed setting: Fast (quick model first, one-step finishes, quick pointer) or Careful (strong model, a check after every step, slower pointer) | Settings |
+| L13 | Ink overlay: circles, boxes, arrows and labels, click-through, left out of screenshots, fading after 8 s. Robin says in words what it marked | Shell, skills |
+| L14 | "Talk to Claude" opens the Claude app's own voice mode | Skills |
+| L15 | Service work through Claude Code with your MCP connectors when you ask ("check my calendar") | Connectors |
+| L16 | Every turn of a chat is remembered, including ones that went straight to an action | Memory |
+| L17 | Typing into a search or address field and pressing Return needs no approval. Sends, payments and deletes do | Safety |
+| L18 | A provider that reports a usage limit is skipped until the reset time it states (including Codex's "try again at Dec 23rd, 2026 1:11 AM" and "try again at 3:59 PM"). Only the provider's own error lines count | Brain |
+| L19 | Logs say what happened (timings, step counts, how a task ended), never what you said | Audit log |
+| L20 | macOS Full Keyboard Access makes Space press buttons. Onboarding checks for it | Onboarding |
+
 ## 4. Look and feel
 
 Robin has its own identity: a small, quick sidekick that stays out of the way until needed. The palette is crimson and deep green with gold accents on a dark glass base, with a simple original robin-bird mark. It uses no DC character art, logos, costumes or emblems. "Robin" is a common word and a bird, and the look stays original.

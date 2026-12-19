@@ -3,12 +3,18 @@ use crate::apps::normalize;
 
 pub const FOLLOW_MS: f64 = 8000.0;
 
+/// Spellings of "Robin" the recogniser produces for the name. Only spellings seen in recordings of the name, and
+/// that are not ordinary words ("robbing", "Ruben" stay out).
+fn is_robin(w: &str) -> bool {
+    matches!(w, "robin" | "robyn")
+}
+
 /// `norm` is normalised text. If it starts with a wake word, returns the remainder.
 pub fn strip_wake(norm: &str) -> Option<String> {
     let t: Vec<&str> = norm.split(' ').filter(|s| !s.is_empty()).collect();
     let n = match t.as_slice() {
-        ["robin", ..] => 1,
-        ["hey" | "ok" | "okay", "robin", ..] => 2,
+        [w, ..] if is_robin(w) => 1,
+        ["hey" | "ok" | "okay", w, ..] if is_robin(w) => 2,
         _ => return None,
     };
     Some(t[n..].join(" "))
@@ -67,6 +73,10 @@ mod tests {
         assert_eq!(strip_wake_raw("OK, Robin! open x"), Some("open x".into()));
         assert_eq!(strip_wake_raw("okay robin quit x"), Some("quit x".into()));
         assert_eq!(strip_wake_raw("Robin"), Some("".into()));
+        assert_eq!(strip_wake_raw("Robyn, quit Notes."), Some("quit notes".into()));
+        assert_eq!(strip_wake_raw("Hey Robyn open x"), Some("open x".into()));
+        assert_eq!(strip_wake_raw("robbing open x"), None);
+        assert_eq!(strip_wake_raw("Ruben open x"), None);
         assert_eq!(strip_wake_raw("open calculator"), None);
         assert_eq!(strip_wake_raw("tell robin to open x"), None);
         assert_eq!(strip_wake_raw("robinson open x"), None);

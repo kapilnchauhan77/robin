@@ -55,6 +55,37 @@ final class Ears: @unchecked Sendable {
     private var paused = false
     private var utterance = 1
     private var lastText = ""
+    private var finalizedUtterance = 0
+    /// The recogniser closes an utterance only after about 1.5 s of quiet. After this much quiet following speech the
+    /// analyzer is told to finalise at once, so the final text (which quit needs) arrives about 0.4 s after the
+    /// speaker stops. A wake word with nothing after it waits longer: the command usually follows a short pause.
+    private let finalizeAfterMs: Double = Double(ProcessInfo.processInfo.environment["ROBIN_FINALIZE_MS"] ?? "") ?? 350
+    private let finalizeWakeOnlyMs: Double = 1000
+    /// Text of the shape "Robin open Calculator": wake word, verb, a target that is not an unfinished article.
+    private let finalizeCommandMs: Double = Double(ProcessInfo.processInfo.environment["ROBIN_FINALIZE_CMD_MS"] ?? "") ?? 250
+
+    /// Quit and close lose unsaved state, so they wait longer for the rest of the sentence.
+    private let finalizeQuitMs: Double = Double(ProcessInfo.processInfo.environment["ROBIN_FINALIZE_QUIT_MS"] ?? "") ?? 550
+    private static let quitVerbs: Set<String> = ["quit", "close", "quick", "quiz"]
+    private static func isQuitShaped(_ text: String) -> Bool {
+        var w = text.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init)
+        if let f = w.first, ["hey", "ok", "okay"].contains(f) { w.removeFirst() }
+        return w.count >= 2 && (w[0] == "robin" || w[0] == "robyn") && quitVerbs.contains(w[1])
+    }
+
+    private static let verbs: Set<String> = ["open", "launch", "start", "quit", "close", "quick", "quiz"]
+    private static func isCommandShaped(_ text: String) -> Bool {
+        var w = text.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init)
+        if let f = w.first, ["hey", "ok", "okay"].contains(f) { w.removeFirst() }
+        guard w.count >= 3, w[0] == "robin" || w[0] == "robyn", verbs.contains(w[1]) else { return false }
+        return !["the", "a", "an", "to", "my", "please"].contains(w.last!)
+    }
+
+    private static func isWakeOnly(_ text: String) -> Bool {
+        let w = text.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init)
+        guard let last = w.last, last == "robin" || last == "robyn" else { return false }
+        return w.dropLast().allSatisfy { ["hey", "ok", "okay"].contains($0) }
+    }
     private var sentEnd: Double?
     private var flowing = false           // true once a buffer has arrived since the last (re)start
     private var lastRestart = Date.distantPast
@@ -73,6 +104,9 @@ final class Ears: @unchecked Sendable {
     private var engine: AVAudioEngine?
     private var configObserver: NSObjectProtocol?
     private var micGeneration = 0
+
+    /// ROBIN_TRACE=1 also logs the recognised text to stderr. For tests only: the text is never stored otherwise.
+    private let traceText = ProcessInfo.processInfo.environment["ROBIN_TRACE"] == "1"
 
     init(daemon: Daemon, audioFile: String?) { self.daemon = daemon; self.audioFile = audioFile }
 
@@ -139,6 +173,8 @@ final class Ears: @unchecked Sendable {
             log("no analyzer format"); onStatus?("Speech model unavailable"); return false
         }
         let an = SpeechAnalyzer(modules: [tr])
+        // Load the model now, so the first command after launch is not slow.
+        do { try await an.prepareToAnalyze(in: fmt) } catch { log("prepare failed: \(error.localizedDescription)") }
         do { try await an.setContext(Vocabulary.context()) }
         catch { log("vocabulary context failed: \(error.localizedDescription)") }
         let (stream, cont) = AsyncStream<AnalyzerInput>.makeStream()
@@ -207,6 +243,7 @@ final class Ears: @unchecked Sendable {
         sentEnd = end
         let u = utterance
         if final { utterance += 1; lastText = "" }
+        if traceText { log("trace u=\(u) final=\(final) end=\(end.map { String(Int($0)) } ?? "-") heard=\(Int(heard)) text=\(t)") }
         log("transcript u=\(u) words=\(wordCount(t)) final=\(final)")
         // Sent under the lock (send never blocks) so a late speechEndChanged cannot overtake the final.
         daemon.send(["type": "transcript", "utterance": u, "text": t, "final": final,
@@ -218,6 +255,13 @@ final class Ears: @unchecked Sendable {
     private func speechEndChanged() {
         guard let end = tracker.speechEndMs else { return }
         lock.lock(); defer { lock.unlock() }
+        if finalizeAfterMs > 0, !lastText.isEmpty, finalizedUtterance != utterance, let an = analyzer,
+           nowMs() - end >= (Ears.isWakeOnly(lastText) ? finalizeWakeOnlyMs
+                              : Ears.isQuitShaped(lastText) ? finalizeQuitMs
+                              : Ears.isCommandShaped(lastText) ? finalizeCommandMs : finalizeAfterMs) {
+            finalizedUtterance = utterance
+            Task { try? await an.finalize(through: nil) }
+        }
         // Read and recheck under one lock: an utterance that handle() already finalised has lastText == "".
         guard end != sentEnd, !lastText.isEmpty else { return }
         sentEnd = end

@@ -10,7 +10,7 @@ use crate::safety::{self, Risk};
 use serde_json::Value;
 use std::collections::HashMap;
 
-pub const STABLE_MS: f64 = 200.0;
+pub const STABLE_MS: f64 = 100.0;
 pub const IDLE_MS: f64 = 1200.0;
 pub const PENDING_TIMEOUT_MS: f64 = 30_000.0;
 const EPS: f64 = 0.5;
@@ -477,12 +477,12 @@ mod tests {
         assert_eq!(e.next_deadline(), None);
         assert!(actions(&e.tick(5000.0)).is_empty());
         e.on_transcript(1150.0, &tr(1, "Robin open Calculator", false, Some(1140.0), 1150.0));
-        assert_eq!(e.next_deadline(), Some(1300.0));
-        assert!(actions(&e.tick(1250.0)).is_empty());
+        assert_eq!(e.next_deadline(), Some(1100.0 + STABLE_MS));
+        assert!(actions(&e.tick(1100.0 + STABLE_MS - 10.0)).is_empty());
         // unchanged repeat does not reset the timer
-        e.on_transcript(1250.0, &tr(1, "Robin, open Calculator", false, Some(1140.0), 1250.0));
-        assert_eq!(e.next_deadline(), Some(1300.0));
-        let o = e.tick(1300.0);
+        e.on_transcript(1200.0, &tr(1, "Robin, open Calculator", false, Some(1140.0), 1200.0));
+        assert_eq!(e.next_deadline(), Some(1100.0 + STABLE_MS));
+        let o = e.tick(1100.0 + STABLE_MS);
         assert_eq!(actions(&o).len(), 1);
         assert_eq!(e.next_deadline().map(|d| d > 1300.0), Some(true)); // pending timeout only
     }
@@ -493,8 +493,8 @@ mod tests {
         e.on_transcript(1000.0, &tr(1, "Robin open Notes", false, None, 1000.0));
         e.on_transcript(1150.0, &tr(1, "Robin open Notes please", false, None, 1150.0));
         e.on_transcript(1200.0, &tr(1, "Robin open Notes please", false, Some(1190.0), 1200.0));
-        assert!(actions(&e.tick(1300.0)).is_empty());
-        assert_eq!(actions(&e.tick(1350.0)).len(), 1);
+        assert!(actions(&e.tick(1150.0 + STABLE_MS - 10.0)).is_empty());
+        assert_eq!(actions(&e.tick(1150.0 + STABLE_MS)).len(), 1);
         let o = e.on_transcript(1400.0, &tr(1, "Robin open Notes please", true, Some(1390.0), 1400.0));
         assert!(actions(&o).is_empty());
         assert!(actions(&e.tick(5000.0)).is_empty());
@@ -687,7 +687,7 @@ mod tests {
         // quit stays exact, short names never fuzzy
         let o = e.on_transcript(4000.0, &tr(4, "Robin, quit Notez.", true, None, 4000.0));
         assert!(actions(&o).is_empty());
-        let o = e.on_transcript(5000.0, &tr(5, "Robin, open Note", true, None, 5000.0));
+        let o = e.on_transcript(5000.0, &tr(5, "Robin, open Nots", true, None, 5000.0));
         assert!(actions(&o).is_empty());
     }
 
@@ -792,8 +792,8 @@ mod tests {
         assert!(actions(&e.tick(2000.0)).is_empty());
         // a speech end in the message that set the text means the speaker was already quiet after those words
         e.on_transcript(2100.0, &tr(1, "robin open notes", false, Some(2090.0), 2100.0));
-        assert!(actions(&e.tick(2250.0)).is_empty(), "still waits 200 ms");
-        assert_eq!(actions(&e.tick(2300.0)).len(), 1);
+        assert!(actions(&e.tick(2100.0 + STABLE_MS - 10.0)).is_empty(), "still waits for the debounce");
+        assert_eq!(actions(&e.tick(2100.0 + STABLE_MS)).len(), 1);
     }
 
     #[test]

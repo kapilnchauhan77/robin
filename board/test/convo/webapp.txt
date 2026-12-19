@@ -1,0 +1,13 @@
+# A web app architecture discussion, two voices.
+Daniel|Robin, start a diagram.
+Samantha|Okay so the, um, / the users come in through the React front end.
+Daniel|Right.
+Daniel|The front end talks to an API server / written in Go.
+Samantha|And the API server / stores everything in, uh, / Postgres.
+Daniel|For login / we use Auth0, / the front end redirects there / and the API checks the tokens.
+Samantha|Mm.
+Samantha|Uploads go straight to an S3 bucket, / and then, um, / a worker makes thumbnails.
+Daniel|The worker gets jobs / from a Redis queue / that the API fills.
+Samantha|Actually, / let's put a CDN / in front of the S3 bucket / for the images.
+Daniel|Sounds good.
+Daniel|Oh and, um, / emails go out through SendGrid / from the worker.

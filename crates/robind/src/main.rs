@@ -208,6 +208,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Out::Diagram(c) => {
                     let _ = dg.tx.send(DgIn::Cmd(c));
                 }
+                Out::DiagramRequest { text, speech_end } => {
+                    eprintln!("robind: diagram request words={}", text.split_whitespace().count());
+                    let _ = dg.tx.send(DgIn::Request { text, speech_end });
+                }
                 Out::Send(m) => {
                     if let Some(kind) = look_kind(&m) {
                         eprintln!("robind: {kind}");
@@ -219,7 +223,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         {
                             robind::ipc::Outgoing::Presence {
                                 state: robind::ipc::PresenceState::Drawing,
-                                label: Some(diagram::DRAWING_LABEL.into()),
+                                label: Some(dg.resting_label()),
                             }
                         }
                         m => m,
@@ -294,7 +298,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         if dg.active.load(std::sync::atomic::Ordering::SeqCst) {
                             let p = robind::ipc::Outgoing::Presence {
                                 state: robind::ipc::PresenceState::Drawing,
-                                label: Some(diagram::DRAWING_LABEL.into()),
+                                label: Some(dg.resting_label()),
                             };
                             flush(vec![Out::Send(p)], &client, &mut audit, &mut look, &pool, &dg);
                         }
@@ -328,10 +332,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             Incoming::Transcript(t) => {
                                 eprintln!("robind: transcript utt={} words={} final={}", t.utterance, t.text.split_whitespace().count(), t.is_final);
+                                engine.set_drawing(dg.active.load(std::sync::atomic::Ordering::SeqCst));
                                 let outs = engine.on_transcript(now, &t);
                                 let robin = engine.addressed(t.utterance);
                                 let _ = dg.tx.send(DgIn::Transcript { t, robin });
                                 outs
+                            }
+                            Incoming::Voice { t } => {
+                                let _ = dg.tx.send(DgIn::Voice { t });
+                                vec![]
                             }
                             Incoming::FrontApp { .. } => {
                                 eprintln!("robind: front_app");

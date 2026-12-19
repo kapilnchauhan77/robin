@@ -28,6 +28,12 @@ final class Actions {
             guard let s = m["url"] as? String, let u = URL(string: s), u.host != nil, u.scheme == "https"
             else { return reply(id, false, "https only") }
             if NSWorkspace.shared.open(u) { reply(id, true, nil) } else { reply(id, false, "could not open url") }
+        case "restart_app":
+            // Test runs (--audio-file) must not start a second copy.
+            if CommandLine.arguments.contains("--audio-file") { log("restart skipped (test audio)"); return reply(id, true, nil) }
+            reply(id, true, nil)
+            // Let the result reach robind before it is stopped.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { Relaunch.now() }
         default:
             reply(id, false, "unknown kind")
         }
@@ -57,5 +63,18 @@ final class FrontApp {
         guard let app else { return }
         daemon.send(["type": "front_app", "name": app.localizedName ?? "",
                      "bundle_id": app.bundleIdentifier as Any? ?? NSNull()])
+    }
+}
+
+/// Quits Robin and opens it again once this process is gone (robind goes and comes back with it).
+@MainActor
+enum Relaunch {
+    static func now() {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; /usr/bin/open \"$0\"",
+                       Bundle.main.bundlePath, String(getpid())]
+        do { try p.run(); log("relaunching") } catch { log("relaunch failed: \(error.localizedDescription)"); return }
+        NSApp.terminate(nil)
     }
 }

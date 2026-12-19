@@ -1,0 +1,486 @@
+[
+ {
+  "name": "onboarding-fragments",
+  "turns": [
+   "Heard: OK so let's smack out how long boarding works for a new engineer",
+   "Heard: sure it starts when the offer is signed then HR sent the welcome email with the start date",
+   "Heard: right and before day, one IT shipped the laptop",
+   "Heard: on day, one they meet their manager and the manager assigns a buddy",
+   "Heard: the body does that the code base walk-through in the first week",
+   "Heard: then they pick a starter ticket from the backlog"
+  ],
+  "expect": {
+   "min_nodes": 6,
+   "min_edges": 4,
+   "labels": [
+    [
+     "offer"
+    ],
+    [
+     "welcome",
+     "email"
+    ],
+    [
+     "laptop"
+    ],
+    [
+     "buddy"
+    ],
+    [
+     "starter",
+     "ticket"
+    ]
+   ],
+   "title": [
+    "onboard"
+   ]
+  }
+ },
+ {
+  "name": "onboarding-split-pieces",
+  "turns": [
+   "Heard: OK so let's smack out how long boarding works",
+   "Heard: for a new engineer",
+   "Heard: sure it starts when the offer is signed then HR",
+   "Heard: sends the welcome email with the start date",
+   "Heard: right and before day one IT ships the laptop",
+   "Heard: on day one they meet their manager and the manager assigns a buddy"
+  ],
+  "expect": {
+   "min_nodes": 4,
+   "min_edges": 3,
+   "labels": [
+    [
+     "offer"
+    ],
+    [
+     "welcome",
+     "email"
+    ],
+    [
+     "laptop"
+    ],
+    [
+     "buddy"
+    ]
+   ],
+   "absent": [
+    "new engineer",
+    "time each"
+   ],
+   "title": [
+    "onboard",
+    "boarding"
+   ]
+  }
+ },
+ {
+  "name": "onboarding-correction",
+  "turns": [
+   "Heard: it starts when the offer is signed then HR sends the welcome email",
+   "Heard: after the first pool request is merged they joined the on-call rotation",
+   "Heard: actually uncle comes after the 30 day review not after the first pool request",
+   "Heard: The 30 day review is with the manager. And HR."
+  ],
+  "expect": {
+   "min_nodes": 4,
+   "labels": [
+    [
+     "pull request"
+    ],
+    [
+     "on-call",
+     "on call"
+    ],
+    [
+     "30",
+     "thirty"
+    ]
+   ],
+   "edges": [
+    [
+     "30|thirty",
+     "on-call|on call"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "trip-plan",
+  "turns": [
+   "Heard: so for the weekend we leave Friday evening and drive to the lake house",
+   "Heard: Saturday morning we hike to the waterfall and then lunch at the the village cafe",
+   "Heard: if it rains we skip the hike and go to the museum instead",
+   "Heard: Saturday night is the dinner at Marco's I'll book a table for six",
+   "Heard: and Sunday we rent kayaks on the lake before checking out at noon"
+  ],
+  "expect": {
+   "min_nodes": 6,
+   "min_edges": 4,
+   "labels": [
+    [
+     "lake house"
+    ],
+    [
+     "waterfall",
+     "hike"
+    ],
+    [
+     "museum"
+    ],
+    [
+     "kayak"
+    ],
+    [
+     "marco"
+    ]
+   ],
+   "title": [
+    "trip",
+    "weekend"
+   ]
+  }
+ },
+ {
+  "name": "trip-small-pieces",
+  "turns": [
+   "Heard: so for the weekend",
+   "Heard: we leave Friday evening",
+   "Heard: and",
+   "Heard: drive to the lake house",
+   "Heard: then the hike"
+  ],
+  "expect": {
+   "min_nodes": 3,
+   "min_edges": 1,
+   "labels": [
+    [
+     "friday",
+     "leave",
+     "depart"
+    ],
+    [
+     "lake house"
+    ],
+    [
+     "hike"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "webapp-architecture",
+  "turns": [
+   "Heard: OK so the users come in through the react front end",
+   "Heard: the front end talks to an API server written in go and the API server stores everything in postgres",
+   "Heard: for login we use off zero the front end redirects there and the API checks the tokens",
+   "Heard: uploads go straight to an S3 bucket and then a worker makes thumbnails",
+   "Heard: the worker gets jobs from a red is queue that the API fills"
+  ],
+  "expect": {
+   "min_nodes": 7,
+   "min_edges": 5,
+   "labels": [
+    [
+     "react",
+     "front end",
+     "frontend"
+    ],
+    [
+     "api"
+    ],
+    [
+     "postgres"
+    ],
+    [
+     "auth0",
+     "auth"
+    ],
+    [
+     "s3"
+    ],
+    [
+     "worker"
+    ],
+    [
+     "redis",
+     "queue"
+    ]
+   ],
+   "edges": [
+    [
+     "front",
+     "api"
+    ],
+    [
+     "api",
+     "postgres"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "recipe",
+  "turns": [
+   "Heard: OK for the pancakes you first whisk the eggs and the milk",
+   "Heard: then fold in the flour and a pinch of salt and let the batter rest ten minutes",
+   "Heard: heat the pan with butter pour a ladle flip when bubbles show and serve with maple syrup"
+  ],
+  "expect": {
+   "min_nodes": 5,
+   "min_edges": 3,
+   "labels": [
+    [
+     "whisk",
+     "egg"
+    ],
+    [
+     "flour"
+    ],
+    [
+     "rest"
+    ],
+    [
+     "flip"
+    ],
+    [
+     "serve",
+     "syrup"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "org-chart",
+  "turns": [
+   "Heard: so Maria is the head of engineering",
+   "Heard: under her there are two leads, Tom runs the platform team and Aisha runs the mobile team",
+   "Heard: Tom has three engineers and Aisha has a designer and two engineers",
+   "Heard: and the QA lead Ben also reports to Maria"
+  ],
+  "expect": {
+   "min_nodes": 5,
+   "min_edges": 4,
+   "labels": [
+    [
+     "maria"
+    ],
+    [
+     "tom"
+    ],
+    [
+     "aisha"
+    ],
+    [
+     "ben"
+    ]
+   ],
+   "edges": [
+    [
+     "maria",
+     "tom"
+    ],
+    [
+     "maria",
+     "aisha"
+    ],
+    [
+     "maria",
+     "ben"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "project-timeline",
+  "turns": [
+   "Heard: the launch plan is design is done by March",
+   "Heard: then the beta goes out in April to fifty customers",
+   "Heard: we fix the bugs in May and the public launch is the first week of June",
+   "Heard: marketing starts the campaign two weeks before launch"
+  ],
+  "expect": {
+   "min_nodes": 4,
+   "min_edges": 3,
+   "labels": [
+    [
+     "design"
+    ],
+    [
+     "beta"
+    ],
+    [
+     "bug"
+    ],
+    [
+     "launch"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "mind-map-ideas",
+  "turns": [
+   "Heard: let's brainstorm ideas for the team offsite",
+   "Heard: we could do a cooking class or maybe go bowling",
+   "Heard: or a hackathon, and someone said an escape room would be fun",
+   "Heard: budget is about fifty per person"
+  ],
+  "expect": {
+   "min_nodes": 4,
+   "labels": [
+    [
+     "cooking"
+    ],
+    [
+     "bowling"
+    ],
+    [
+     "hackathon"
+    ],
+    [
+     "escape"
+    ]
+   ],
+   "title": [
+    "offsite"
+   ]
+  }
+ },
+ {
+  "name": "support-triage-decisions",
+  "turns": [
+   "Heard: when a ticket comes in the bot checks if it's a password reset",
+   "Heard: if it is the bot sends the reset link otherwise it goes to a human agent",
+   "Heard: and if the agent can't solve it in a day it escalates to engineering"
+  ],
+  "expect": {
+   "min_nodes": 5,
+   "min_edges": 4,
+   "labels": [
+    [
+     "ticket"
+    ],
+    [
+     "password",
+     "reset"
+    ],
+    [
+     "agent"
+    ],
+    [
+     "engineering",
+     "escalat"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "small-talk-only",
+  "turns": [
+   "Heard: hey how was your weekend",
+   "Heard: good good I went to see my sister, did you watch the match",
+   "Heard: yeah that last minute goal was unreal",
+   "Heard: OK let's get started in a minute, is everyone here"
+  ],
+  "expect": {
+   "max_nodes": 0
+  }
+ },
+ {
+  "name": "off-topic-mixed-in",
+  "turns": [
+   "Heard: the checkout service calls stripe for payments",
+   "Heard: by the way did you try the new coffee place on the corner the oat latte is great",
+   "Heard: and the checkout service writes the order into the orders database"
+  ],
+  "expect": {
+   "min_nodes": 3,
+   "max_nodes": 4,
+   "labels": [
+    [
+     "checkout"
+    ],
+    [
+     "stripe"
+    ],
+    [
+     "order"
+    ]
+   ],
+   "absent": [
+    "coffee",
+    "latte"
+   ]
+  }
+ },
+ {
+  "name": "direct-requests",
+  "turns": [
+   "Request: start a diagram of the shop backend. Make that the title.",
+   "Request: add a box called payments",
+   "Request: add a box called orders",
+   "Request: connect payments to orders",
+   "Request: rename orders to checkout",
+   "Request: add a database called ledger",
+   "Heard: and connect Payments to it.",
+   "Request: remove ledger"
+  ],
+  "expect": {
+   "min_nodes": 2,
+   "max_nodes": 2,
+   "labels": [
+    [
+     "payments"
+    ],
+    [
+     "checkout"
+    ]
+   ],
+   "edges": [
+    [
+     "payments",
+     "checkout"
+    ]
+   ],
+   "absent": [
+    "ledger",
+    "orders"
+   ],
+   "title": [
+    "shop"
+   ]
+  }
+ },
+ {
+  "name": "request-overrides-talk",
+  "turns": [
+   "Heard: the mobile app talks to the API and the API reads from Postgres",
+   "Request: add a cache between the API and Postgres",
+   "Request: make the mobile app a person shape and call it Customer"
+  ],
+  "expect": {
+   "min_nodes": 4,
+   "labels": [
+    [
+     "cache"
+    ],
+    [
+     "customer"
+    ],
+    [
+     "api"
+    ],
+    [
+     "postgres"
+    ]
+   ],
+   "edges": [
+    [
+     "api",
+     "cache"
+    ]
+   ]
+  }
+ }
+]

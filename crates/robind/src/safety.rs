@@ -9,7 +9,7 @@ pub enum Risk {
 pub fn risk_of(kind: &str) -> Risk {
     match kind {
         "open_app" | "open_url" => Risk::Low,
-        "quit_app" => Risk::Medium,
+        "quit_app" | "restart_app" => Risk::Medium,
         _ => Risk::High,
     }
 }
@@ -29,6 +29,7 @@ mod tests {
         assert_eq!(risk_of("open_app"), Risk::Low);
         assert_eq!(risk_of("open_url"), Risk::Low);
         assert_eq!(risk_of("quit_app"), Risk::Medium);
+        assert_eq!(risk_of("restart_app"), Risk::Medium);
         assert!(permit("quit_app").is_ok());
         assert!(permit("delete_file").is_err());
     }

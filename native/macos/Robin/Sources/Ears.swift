@@ -55,6 +55,17 @@ final class Ears: @unchecked Sendable {
     private var paused = false
     private var utterance = 1
     private var lastText = ""
+    /// Text the recogniser already finalised inside the current utterance. It commits pieces on its own, sometimes
+    /// while the speaker is still talking ("hum" then "actually it comes after…"), and a forced finalise can come
+    /// back as two final results. The utterance stays open until the speaker was quiet long enough, so none of that
+    /// splits a sentence or a command.
+    private var committed = ""
+    /// The latest result not final yet.
+    private var volatileText = ""
+    /// A forced finalise is running for the current utterance: it closes the utterance when it returns.
+    private var finalizing = false
+    /// The last speech-end time seen, to tell the daemon when speech starts again.
+    private var lastEndSeen: Double?
     private var finalizedUtterance = 0
     /// The recogniser closes an utterance only after about 1.5 s of quiet. After this much quiet following speech the
     /// analyzer is told to finalise at once, so the final text (which quit needs) arrives about 0.4 s after the
@@ -156,6 +167,7 @@ final class Ears: @unchecked Sendable {
             c?.finish()
             try? await a?.finalizeAndFinishThroughEndOfInput()
             await r?.value
+            lock.withLock { close(end: tracker.speechEndMs, heard: nowMs()) }
         } else {
             onStatus?("Starting microphone")
             micQueue.async { [self] in startMic() }
@@ -252,37 +264,94 @@ final class Ears: @unchecked Sendable {
 
     // MARK: results
 
+    private static func join(_ a: String, _ b: String) -> String {
+        a.isEmpty ? b : b.isEmpty ? a : a + " " + b
+    }
+
+    /// Quiet after speech before the utterance is closed, by what it says so far.
+    private func finalizeMs(_ text: String) -> Double {
+        Ears.isWakeOnly(text) ? finalizeWakeOnlyMs
+            : Ears.isQuitShaped(text) ? finalizeQuitMs
+            : Ears.isQuestionShaped(text) ? finalizeQuestionMs
+            : Ears.isCommandShaped(text) ? finalizeCommandMs : finalizeAfterMs
+    }
+
     private func handle(_ text: String, final: Bool) {
         let heard = nowMs()
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let end = tracker.speechEndMs
         lock.lock(); defer { lock.unlock() }
-        if (t.isEmpty || t == lastText) && !final { return }
-        lastText = t
+        if traceText { log("trace result u=\(utterance) final=\(final) end=\(end.map { String(Int($0)) } ?? "-") heard=\(Int(heard)) text=\(t)") }
+        if final {
+            committed = Ears.join(committed, t)
+            volatileText = ""
+            // A forced finalise closes the utterance when it returns (right after its results). A final the
+            // recogniser made on its own closes it only if the speaker has been quiet long enough already.
+            if !finalizing, let e = end, heard - e >= finalizeMs(committed) {
+                close(end: end, heard: heard)
+            } else {
+                sendPartial(committed, end: end, heard: heard)
+            }
+        } else {
+            volatileText = t
+            sendPartial(Ears.join(committed, t), end: end, heard: heard)
+        }
+    }
+
+    /// Under the lock.
+    private func sendPartial(_ full: String, end: Double?, heard: Double) {
+        if full.isEmpty || full == lastText { return }
+        lastText = full
         sentEnd = end
+        if traceText { log("trace u=\(utterance) final=false end=\(end.map { String(Int($0)) } ?? "-") heard=\(Int(heard)) text=\(full)") }
+        log("transcript u=\(utterance) words=\(wordCount(full)) final=false")
+        daemon.send(["type": "transcript", "utterance": utterance, "text": full, "final": false,
+                     "t_speech_end": end as Any? ?? NSNull(), "t_heard": heard])
+    }
+
+    /// Ends the current utterance with everything heard in it. Under the lock. Sent under the lock (send never
+    /// blocks) so a late speechEndChanged cannot overtake the final.
+    /// `afterFinalize`: a not-final result that came after the finalise's own results is new speech, and the
+    /// recogniser reports it again in the next utterance, so it is left out.
+    private func close(end: Double?, heard: Double, afterFinalize: Bool = false) {
+        let full = afterFinalize && !committed.isEmpty ? committed : Ears.join(committed, volatileText)
+        committed = ""; volatileText = ""; finalizing = false
+        if full.isEmpty && lastText.isEmpty { return }
         let u = utterance
-        if final { utterance += 1; lastText = "" }
-        if traceText { log("trace u=\(u) final=\(final) end=\(end.map { String(Int($0)) } ?? "-") heard=\(Int(heard)) text=\(t)") }
-        log("transcript u=\(u) words=\(wordCount(t)) final=\(final)")
-        // Sent under the lock (send never blocks) so a late speechEndChanged cannot overtake the final.
-        daemon.send(["type": "transcript", "utterance": u, "text": t, "final": final,
+        utterance += 1; lastText = ""; sentEnd = end
+        if traceText { log("trace u=\(u) final=true end=\(end.map { String(Int($0)) } ?? "-") heard=\(Int(heard)) text=\(full)") }
+        log("transcript u=\(u) words=\(wordCount(full)) final=true")
+        daemon.send(["type": "transcript", "utterance": u, "text": full, "final": true,
                      "t_speech_end": end as Any? ?? NSNull(), "t_heard": heard])
     }
 
     /// The recogniser often has the whole command before 100 ms of quiet has passed, so the text it sent carried no
     /// speech-end time. When that time becomes known, the same text goes again with it.
     private func speechEndChanged() {
-        guard let end = tracker.speechEndMs else { return }
+        let end = tracker.speechEndMs
         lock.lock(); defer { lock.unlock() }
-        if finalizeAfterMs > 0, !lastText.isEmpty, finalizedUtterance != utterance, let an = analyzer,
-           nowMs() - end >= (Ears.isWakeOnly(lastText) ? finalizeWakeOnlyMs
-                              : Ears.isQuitShaped(lastText) ? finalizeQuitMs
-                              : Ears.isQuestionShaped(lastText) ? finalizeQuestionMs
-                              : Ears.isCommandShaped(lastText) ? finalizeCommandMs : finalizeAfterMs) {
-            finalizedUtterance = utterance
-            Task { try? await an.finalize(through: nil) }
+        if end == nil {
+            // Speech started again after a pause: tell the daemon now, before any words are recognised.
+            if lastEndSeen != nil {
+                lastEndSeen = nil
+                daemon.send(["type": "voice", "t": nowMs()])
+            }
+            return
         }
-        // Read and recheck under one lock: an utterance that handle() already finalised has lastText == "".
+        lastEndSeen = end
+        guard let end else { return }
+        if finalizeAfterMs > 0, !lastText.isEmpty, finalizedUtterance != utterance, let an = analyzer,
+           nowMs() - end >= finalizeMs(lastText) {
+            finalizedUtterance = utterance
+            finalizing = true
+            let u = utterance
+            Task { [self] in
+                try? await an.finalize(through: nil)
+                // Every final result of this finalise has been handled by now: close the utterance with all of it.
+                lock.withLock { if utterance == u && finalizing { close(end: end, heard: nowMs(), afterFinalize: true) } }
+            }
+        }
+        // Read and recheck under one lock: an utterance that was closed already has lastText == "".
         guard end != sentEnd, !lastText.isEmpty else { return }
         sentEnd = end
         daemon.send(["type": "transcript", "utterance": utterance, "text": lastText, "final": false,

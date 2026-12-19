@@ -1,0 +1,15 @@
+# Two people walk through a new-hire onboarding process. Pauses ( / ) mid-sentence, fillers, short replies.
+Samantha|Robin, start a diagram.
+Daniel|Okay so, um, / let's map out how onboarding works / for a new engineer.
+Samantha|Sure.
+Samantha|It starts when the offer is signed. / Then HR sends the welcome email / with the start date.
+Daniel|Right, and / before day one, / IT ships the laptop.
+Samantha|On day one / they meet their manager, / and the manager assigns a buddy.
+Daniel|Yeah.
+Daniel|The buddy does the, um, / the codebase walkthrough / in the first week.
+Samantha|Then they pick a starter ticket / from the backlog.
+Daniel|And if the ticket is too big, / um, / the manager splits it.
+Samantha|Okay. / After the first pull request is merged, / they join the on-call rotation.
+Daniel|Hmm, / actually, / on-call comes after the thirty day review, / not after the first pull request.
+Samantha|Good point.
+Daniel|The thirty day review is with the manager / and HR.

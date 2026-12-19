@@ -76,6 +76,12 @@ pub enum Incoming {
     },
     /// The screen for a `capture_screen` request (or the reason there is none).
     Screen(crate::look::Screen),
+    /// The speaker started talking again (from audio energy), before any words are recognised. Lets the drawing
+    /// wait for the rest of a sentence instead of sending half of it.
+    Voice {
+        #[serde(default)]
+        t: f64,
+    },
     /// The overlay drew the marks of `ink{id}`.
     InkShown {
         id: String,
@@ -107,6 +113,8 @@ pub enum Action {
     OpenApp { path: String },
     QuitApp { bundle_id: String },
     OpenUrl { url: String },
+    /// Relaunch Robin.app (and with it robind): "Robin, restart", after granting Screen Recording.
+    RestartApp,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq)]

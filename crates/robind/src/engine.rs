@@ -35,6 +35,9 @@ pub enum Out {
     Look(crate::look::Hook),
     /// "Robin, start a diagram" / "Robin, stop drawing": for the diagram controller (P0).
     Diagram(crate::diagram::DiagramCmd),
+    /// While drawing: something said to Robin that is not one of its commands ("Robin, add a box called Payments").
+    /// The drawing model is told to do exactly that. `text` is what followed the wake word, normalised.
+    DiagramRequest { text: String, speech_end: Option<f64> },
 }
 
 struct Utt {
@@ -86,10 +89,24 @@ pub struct Engine {
     wake_follow_until: Option<f64>,
     /// A question about the screen is running (set by the caller from look.rs). Room talk then changes nothing.
     look_busy: bool,
+    /// Diagram mode is on (set by the caller): what is said to Robin that is not a command goes to the drawing.
+    drawing: bool,
 }
 
 /// What Robin can do now: said when a final text for Robin asks for nothing it knows.
 pub const CAN_DO: &str = "Try open, quit, where is, or diagram";
+/// Shown while a request goes to the drawing model.
+pub const DRAWING_REQUEST: &str = "Drawing that\u{2026}";
+
+/// "Robin, restart": relaunch the app (and with it robind). Used after granting Screen Recording.
+pub fn is_restart(cmd: &str) -> bool {
+    matches!(cmd, "restart" | "restart yourself" | "restart robin" | "relaunch" | "relaunch yourself" | "reload" | "reload yourself" | "restart the app")
+}
+
+/// Fillers after the wake word that ask nothing ("Robin, um."): not a request for the drawing.
+fn asks_nothing(cmd: &str) -> bool {
+    cmd.split_whitespace().all(|w| matches!(w, "um" | "uh" | "hmm" | "so" | "okay" | "ok" | "yeah" | "yes" | "no" | "thanks" | "thank" | "you"))
+}
 
 /// How long a finished action's audit record may wait for its utterance's speech-end time.
 const FINISH_WAIT_MS: f64 = 2000.0;
@@ -116,13 +133,18 @@ impl Engine {
     pub fn new(index: AppIndex) -> Self {
         Self {
             index, utt: None, max_utt: None, follow: Follow::default(), idle_at: None, pending: HashMap::new(),
-            finished: Vec::new(), next_id: 0, wake_follow_until: None, look_busy: false,
+            finished: Vec::new(), next_id: 0, wake_follow_until: None, look_busy: false, drawing: false,
         }
     }
 
     /// While a question about the screen runs, utterances without the wake word leave the presence mark alone.
     pub fn set_look_busy(&mut self, busy: bool) {
         self.look_busy = busy;
+    }
+
+    /// Diagram mode on or off (the diagram controller owns it; the caller copies it in before each transcript).
+    pub fn set_drawing(&mut self, on: bool) {
+        self.drawing = on;
     }
 
     /// The engine ran a command (or a diagram command) for utterance `utt`.
@@ -257,11 +279,21 @@ impl Engine {
             }
         }
         let mut dispatch = false;
+        let mut request: Option<String> = None;
+        let mut restart = false;
         if u.for_robin && !u.acted {
             let cmd = wake_rest.unwrap_or(norm);
             let woke = u.woke;
-            // P0 hook: a diagram command is not an app command. It runs on the final text only.
-            let diagram = if woke || u.wake_follow { crate::diagram::trigger::parse(&cmd) } else { None };
+            // P0 hook: a diagram command is not an app command. It runs on the final text only. While drawing,
+            // "Robin, stop" alone stops it too.
+            let diagram = if woke || u.wake_follow {
+                crate::diagram::trigger::parse(&cmd)
+                    .or_else(|| (self.drawing && matches!(cmd.as_str(), "stop" | "stop it" | "thats enough")).then_some(crate::diagram::DiagramCmd::Stop))
+            } else {
+                None
+            };
+            // "Robin, restart": medium risk (it ends what Robin is doing), so the wake word is needed. Final only.
+            restart = woke && t.is_final && is_restart(&cmd);
             if u.last_cmd.as_deref() != Some(cmd.as_str()) {
                 // Without the wake word only low-risk commands may run, so a medium-risk one is not a candidate.
                 let resolved = grammar::parse(&cmd)
@@ -278,7 +310,7 @@ impl Engine {
                     // keep u.cand, u.last_cmd, u.last_change and u.cand_se
                 } else {
                     u.cand = resolved;
-                    u.last_cmd = Some(cmd);
+                    u.last_cmd = Some(cmd.clone());
                     u.last_change = now;
                     u.cand_heard = t.t_heard;
                     // The app attaches t_speech_end only while the speaker has been quiet for at least 100 ms, so
@@ -297,17 +329,36 @@ impl Engine {
                 // The text did not change and the speaker went quiet after it: that is the pause we wait for.
                 u.cand_se = t.t_speech_end;
             }
+            let is_diagram = diagram.is_some();
             if let (true, Some(c)) = (t.is_final, diagram) {
                 u.acted = true;
                 out.push(Out::Diagram(c));
             }
             // Quit only on an exact app name: it loses unsaved work.
-            dispatch = t.is_final && u.cand.as_ref().is_some_and(|c| c.is_exact() || !matches!(c, Resolved::QuitApp { .. }));
+            dispatch = !restart && t.is_final && u.cand.as_ref().is_some_and(|c| c.is_exact() || !matches!(c, Resolved::QuitApp { .. }));
+            // While drawing, anything else said to Robin is an instruction for the drawing ("Robin, add a box
+            // called Payments", "Robin, connect Payments to Orders"). Look questions and "clear" were taken above.
+            if self.drawing && t.is_final && !dispatch && !restart && !is_diagram && !u.acted && (woke || u.wake_follow) && !asks_nothing(&cmd) {
+                u.acted = true;
+                request = Some(cmd);
+            }
         } else if u.for_robin && u.acted {
             self.follow.touch(now);
         }
         if dispatch {
             self.dispatch(now, &mut out);
+        }
+        if restart {
+            let u = self.utt.as_mut().unwrap();
+            u.acted = true;
+            let (se, heard) = (t.t_speech_end, t.t_heard);
+            self.follow.touch(now);
+            self.send_action(now, "restart_app", "Robin", "Restarting Robin".into(), Ok(Action::RestartApp), se, heard, &mut out);
+        }
+        if let Some(text) = request {
+            self.follow.touch(now);
+            presence(&mut out, &mut self.idle_at, PresenceState::Heard, Some(DRAWING_REQUEST.into()));
+            out.push(Out::DiagramRequest { text, speech_end: t.t_speech_end });
         }
         if t.is_final {
             self.close_utt(now, &mut out);
@@ -328,7 +379,7 @@ impl Engine {
         let kind = cand.kind();
         let target = cand.target().to_string();
         let label = cand.label();
-        let built: Result<Action, String> = safety::permit(kind).and_then(|_| match &cand {
+        let built: Result<Action, String> = match &cand {
             Resolved::OpenApp { path, .. } => Ok(Action::OpenApp { path: path.to_string_lossy().into_owned() }),
             Resolved::QuitApp { path, .. } => self
                 .index
@@ -336,8 +387,14 @@ impl Engine {
                 .map(|bundle_id| Action::QuitApp { bundle_id })
                 .ok_or_else(|| "no bundle id".to_string()),
             Resolved::OpenUrl { url, .. } => Ok(Action::OpenUrl { url: url.clone() }),
-        });
-        match built {
+        };
+        self.send_action(now, kind, &target, label, built, speech_end, t_heard, out);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_action(&mut self, now: f64, kind: &'static str, target: &str, label: String, built: Result<Action, String>, speech_end: Option<f64>, t_heard: f64, out: &mut Vec<Out>) {
+        let target = target.to_string();
+        match safety::permit(kind).and(built) {
             Ok(action) => {
                 self.next_id += 1;
                 let id = format!("a{}", self.next_id);
@@ -1139,5 +1196,70 @@ mod tests {
         assert!(!o.iter().any(|x| matches!(x, Out::Look(crate::look::Hook::Woke))));
         let o = e.on_transcript(5000.0, &tr(2, "hello there", false, None, 5000.0));
         assert!(!o.iter().any(|x| matches!(x, Out::Look(crate::look::Hook::Woke))));
+    }
+
+    fn requests(o: &[Out]) -> Vec<String> {
+        o.iter().filter_map(|x| if let Out::DiagramRequest { text, .. } = x { Some(text.clone()) } else { None }).collect()
+    }
+
+    #[test]
+    fn while_drawing_anything_said_to_robin_goes_to_the_drawing() {
+        let mut e = eng();
+        e.set_drawing(true);
+        // partials never send a request
+        let o = e.on_transcript(0.0, &tr(1, "Robin, add a box called", false, Some(0.0), 0.0));
+        assert!(requests(&o).is_empty());
+        let o = e.on_transcript(400.0, &tr(1, "Robin, add a box called Payments.", true, Some(300.0), 400.0));
+        assert_eq!(requests(&o), vec!["add a box called payments"]);
+        assert!(matches!(o.iter().find_map(|x| if let Out::DiagramRequest { speech_end, .. } = x { Some(*speech_end) } else { None }), Some(Some(300.0))));
+        assert_eq!(last_presence(&o), (PresenceState::Heard, Some(DRAWING_REQUEST.into())));
+        assert!(e.addressed(1));
+        // commands keep working and are not requests
+        let o = e.on_transcript(1000.0, &tr(2, "Robin, open Calculator.", true, Some(900.0), 1000.0));
+        assert_eq!(actions(&o).len(), 1);
+        assert!(requests(&o).is_empty());
+        let o = e.on_transcript(20_000.0, &tr(3, "Robin, where is the export button?", true, Some(19_900.0), 20_000.0));
+        assert!(requests(&o).is_empty());
+        assert!(o.iter().any(|x| matches!(x, Out::Look(crate::look::Hook::Ask { question: Some(_), .. }))));
+        // "Robin." then the request in its own utterance
+        e.on_transcript(30_000.0, &tr(4, "Robin.", true, Some(29_900.0), 30_000.0));
+        let o = e.on_transcript(31_000.0, &tr(5, "connect payments to orders", true, Some(30_900.0), 31_000.0));
+        assert_eq!(requests(&o), vec!["connect payments to orders"]);
+        // talk without the wake word is not a request
+        let o = e.on_transcript(60_000.0, &tr(6, "and then the API writes to Postgres", true, Some(59_900.0), 60_000.0));
+        assert!(requests(&o).is_empty());
+        // "Robin, stop" alone stops the drawing; fillers ask nothing
+        let o = e.on_transcript(70_000.0, &tr(7, "Robin, stop.", true, Some(69_900.0), 70_000.0));
+        assert!(o.contains(&Out::Diagram(crate::diagram::DiagramCmd::Stop)));
+        let o = e.on_transcript(80_000.0, &tr(8, "Robin, um.", true, Some(79_900.0), 80_000.0));
+        assert!(requests(&o).is_empty());
+    }
+
+    #[test]
+    fn without_drawing_the_same_words_are_not_understood() {
+        let mut e = eng();
+        let o = e.on_transcript(400.0, &tr(1, "Robin, add a box called Payments.", true, Some(300.0), 400.0));
+        assert!(requests(&o).is_empty());
+        assert_eq!(last_presence(&o), (PresenceState::Error, Some(CAN_DO.into())));
+        let o = e.on_transcript(1000.0, &tr(2, "Robin, stop.", true, Some(900.0), 1000.0));
+        assert!(!o.iter().any(|x| matches!(x, Out::Diagram(_))));
+    }
+
+    #[test]
+    fn restart_needs_the_wake_word_and_the_final_text() {
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "Robin, restart", false, Some(0.0), 0.0));
+        assert!(actions(&o).is_empty());
+        assert!(actions(&e.tick(5000.0)).is_empty(), "never on a partial");
+        let o = e.on_transcript(5100.0, &tr(1, "Robin, restart.", true, Some(0.0), 5100.0));
+        assert!(matches!(actions(&o)[..], [Outgoing::Action { action: Action::RestartApp, .. }]));
+        // in the follow-up window, without the wake word: nothing
+        let o = e.on_transcript(6000.0, &tr(2, "restart", true, Some(5900.0), 6000.0));
+        assert!(actions(&o).is_empty());
+        // while drawing it is still a restart, not a request
+        e.set_drawing(true);
+        let o = e.on_transcript(20_000.0, &tr(3, "Robin, restart yourself.", true, Some(19_900.0), 20_000.0));
+        assert_eq!(actions(&o).len(), 1);
+        assert!(requests(&o).is_empty());
     }
 }

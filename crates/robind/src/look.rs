@@ -27,8 +27,10 @@ const MAX_MARKS: usize = 4;
 const MAX_LABEL: usize = 40;
 const MAX_SAY: usize = 220;
 
-pub const ERR_NO_SCREEN: &str = "I can't see the screen \u{2014} allow Screen Recording in the Robin menu.";
-pub const ERR_CAPTURE: &str = "I couldn't capture the screen. Try again.";
+pub const ERR_NO_SCREEN: &str = "Allow Screen Recording for Robin in System Settings, then say \u{201C}Robin, restart\u{201D}.";
+/// Granted after launch: macOS shows this process the wallpaper only until it restarts.
+pub const ERR_RESTART: &str = "Screen Recording is on, but Robin sees only the desktop until it restarts. Say \u{201C}Robin, restart\u{201D}.";
+pub const ERR_CAPTURE: &str = "I couldn't capture the screen. If you just allowed Screen Recording, say \u{201C}Robin, restart\u{201D}.";
 pub const ERR_NO_DISPLAY: &str = "I can't find the display under the pointer. Try again.";
 pub const ERR_ENCODE: &str = "I couldn't read the screenshot. Try again.";
 pub const ERR_MODEL: &str = "I couldn't work that out. Try again.";
@@ -78,6 +80,12 @@ pub struct Screen {
     /// Set instead of the image when capture failed: `denied` or a short reason.
     #[serde(default)]
     pub error: Option<String>,
+    /// Ordinary windows of other apps on the display: as the capture saw them (ScreenCaptureKit), and as the window
+    /// server lists them (no permission needed). None in test mode.
+    #[serde(default)]
+    pub sc_windows: Option<u32>,
+    #[serde(default)]
+    pub cg_windows: Option<u32>,
     #[serde(default)]
     pub t_captured: f64,
 }
@@ -326,6 +334,12 @@ pub fn b64(data: &[u8]) -> String {
     s
 }
 
+/// The capture saw no windows while the window server lists some on that display: the permission was granted after
+/// Robin started and only the wallpaper came through. Asking the model about it would only confuse it.
+pub fn wallpaper_only(s: &Screen) -> bool {
+    matches!((s.sc_windows, s.cg_windows), (Some(0), Some(n)) if n > 0)
+}
+
 fn plausible_b64(s: &str) -> bool {
     !s.is_empty() && s.len().is_multiple_of(4) && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'='))
 }
@@ -495,6 +509,7 @@ impl Look {
         let ok_img = s.image_b64.as_deref().is_some_and(plausible_b64) && s.width >= 1.0 && s.height >= 1.0;
         let ok_display = s.display.is_some_and(|d| d.w > 0.0 && d.h > 0.0);
         match (&s.error, ok_img && ok_display) {
+            (None, true) if wallpaper_only(s) => r.error = Some("restart_needed".into()),
             (None, true) => {
                 r.screen = Some(s.clone());
                 if r.confirmed {
@@ -596,6 +611,7 @@ impl Look {
             let r = self.reqs.remove(i);
             let text = match e.as_str() {
                 "no_screen" => ERR_NO_SCREEN,
+                "restart_needed" => ERR_RESTART,
                 "no_display" => ERR_NO_DISPLAY,
                 "encode_failed" => ERR_ENCODE,
                 "capture_failed" | "bad_screen" | "screen_timeout" => ERR_CAPTURE,
@@ -603,7 +619,7 @@ impl Look {
                 _ => ERR_MODEL,
             };
             send(out, Outgoing::Card { text: text.into(), ttl_ms: INK_TTL_MS, error: true });
-            let screen_err = matches!(e.as_str(), "no_screen" | "no_display" | "encode_failed" | "capture_failed" | "bad_screen" | "screen_timeout");
+            let screen_err = matches!(e.as_str(), "no_screen" | "restart_needed" | "no_display" | "encode_failed" | "capture_failed" | "bad_screen" | "screen_timeout");
             presence(out, PresenceState::Error, Some(if screen_err { "Can't see the screen" } else { "No answer" }));
             self.idle_at = Some(now + DONE_TO_IDLE_MS);
             out.push(Out::Audit(self.record(now, &r, Some(&e))));
@@ -918,8 +934,33 @@ mod tests {
         let id = asked(&mut l, 1, "what am i looking at", 0.0);
         let o = l.on_model_done(800.0, &id, 1, Ok("{\"marks\":[],\"say\":\"A calendar for December.\"}".into()));
         assert!(!sends(&o).iter().any(|m| matches!(m, Outgoing::Ink { .. })));
+        // the model's words are the answer: always shown as the card
+        assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Card { text, error: false, .. } if text == "A calendar for December.")));
         assert_eq!(audits(&o)[0]["marks"], 0);
         assert!(audits(&o)[0]["ms"]["speech_end_to_ink"].is_null());
+        // no marks and no words: an error card, never silence
+        let id = asked(&mut l, 2, "where is the export button", 1000.0);
+        let o = l.on_model_done(1800.0, &id, 1, Ok("{\"marks\":[],\"say\":\"\"}".into()));
+        assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Card { text, error: true, .. } if text == ERR_MODEL)));
+    }
+
+    #[test]
+    fn wallpaper_only_capture_asks_for_a_restart_not_the_model() {
+        // granted after launch: the capture shows no windows, the window server lists three
+        let mut l = Look::new("haiku");
+        let id = capture_id(&l.on_hook(0.0, &ask(1, "where is the export button", true, 0.0)));
+        let o = l.on_screen(30.0, &Screen { sc_windows: Some(0), cg_windows: Some(3), ..screen(&id) });
+        assert!(l.take_jobs().is_empty(), "nothing goes to the model");
+        assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Card { text, error: true, .. } if text == ERR_RESTART)));
+        assert_eq!(audits(&o)[0]["error"], "restart_needed");
+        // a desktop that is really empty, a normal capture, and test mode (no counts) all go to the model
+        for (sc, cg) in [(Some(0), Some(0)), (Some(2), Some(3)), (None, None)] {
+            let id = capture_id(&l.on_hook(100.0, &ask(2, "whats this", true, 100.0)));
+            l.on_screen(130.0, &Screen { sc_windows: sc, cg_windows: cg, ..screen(&id) });
+            assert_eq!(l.take_jobs().len(), 1, "{sc:?} {cg:?}");
+            l.on_model_done(900.0, &id, 1, Ok(ANSWER.into()));
+        }
+        assert!(ERR_NO_SCREEN.contains("Robin, restart") && ERR_RESTART.contains("Robin, restart"));
     }
 
     #[test]

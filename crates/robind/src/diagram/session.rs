@@ -7,24 +7,27 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::mpsc::UnboundedSender;
 
-pub const SYSTEM: &str = r#"You draw a live diagram of a conversation. "Heard:" is what was just said. A piece starting with "…" continues the one before.
+pub const SYSTEM: &str = r#"You draw a live diagram of what people are talking about, on a board they all see. Each message holds what was just said ("Heard: …"), sometimes a direct instruction to you ("Request: …"), and notes in parentheses.
 Reply only with JSON lines, one op per line, no other text:
-{"node":{"id":"api","label":"API Gateway","kind":"box","group":"backend"}}  add a node, or change one (id + changed fields)
-{"del":"api"}  remove a node and its arrows
-{"edge":{"from":"web","to":"api"}}  arrow the way requests or data flow; add "label" only if not obvious
-{"unedge":{"from":"web","to":"api"}}  remove an arrow
-{"group":{"id":"backend","label":"Backend"}}  name a group; nodes join with "group"
-{"title":"Photo Sharing App"}  the whole system being designed
+{"node":{"id":"offer","label":"Offer Signed","kind":"box","group":"before"}}  add a node, or change one (id + changed fields)
+{"del":"offer"}  remove a node and its arrows
+{"edge":{"from":"offer","to":"email"}}  arrow; add "label" only for a condition or choice ("yes", "if it rains")
+{"unedge":{"from":"offer","to":"email"}}  remove an arrow
+{"group":{"id":"before","label":"Before Day One"}}  name a group (only for parts the talk names: phases, teams, layers; at least two)
+{"title":"New Engineer Onboarding"}  the subject of the whole talk
 {"skip":true}  nothing to draw
-kind: box (service, step), actor (person, client app), store (database, cache, queue, bucket), decision (yes/no), note.
-Rules:
-- Small talk or anything off the subject: {"skip":true} only.
-- Draw the parts and how they connect. The whole system is the title, never a node. Never draw the meeting or the speakers.
-- One node per thing: reuse its id, never add a near-duplicate.
-- Corrections: unedge the wrong arrow, edge the right one. Rename: same id, new label. Dropped: del.
-- Draw at once what a piece makes clear, even if the sentence is unfinished. Skip only a cut-off last word.
-- Labels 1-3 words, Title Case. At most 6 ops, nodes before their arrows.
-- "Complete: ..." repeats a sentence whose start you heard: fix what you drew from it and add the rest. Never draw anything twice."#;
+kind: box (step, event, part, thing, idea), actor (person, role, team, user, client app), store (database, file, cache, queue, bucket, place where things are kept), decision (a choice or condition, yes/no), note (a remark or open question).
+Draw by default. Whatever the talk describes becomes the diagram, on any subject: steps of a process, a plan or schedule, people and who reports to whom, places and routes, systems and how data flows, options and decisions, ideas around a topic.
+- Pick the shape that fits and keep it: a process, plan or recipe is steps in order with arrows from each step to the next; a structure (org chart, architecture) is parts with arrows for who reports to whom or how data flows; ideas are a mind map around one central node; a schedule is a timeline in time order. Conditions ("if it rains", "if it is too big") are a decision node with labelled arrows.
+- Title: the subject of the talk, in a few words, as soon as you can tell it ("Weekend Lake Trip", "Photo App Architecture"). Change it when the subject gets clearer. The title is never a node.
+- Speech comes in pieces and the recogniser mishears words. A piece can continue the one before, or stop mid-sentence. Draw what is clear now and read misheard words as what they obviously meant ("pool request" is "pull request", "the body" next to onboarding is "the buddy"). Never skip a piece only because it is incomplete or oddly worded.
+- {"skip":true} only for pieces with nothing to draw: greetings, thanks, "okay", "yeah", jokes, talk about the meeting itself, or talk plainly off the subject (coffee, sports, weather during a planning talk). Never draw the speakers or the meeting.
+- One node per thing: reuse its id, never add a near-duplicate. Corrections ("actually X comes after Y, not after Z"): unedge the wrong arrow, edge the right one. Rename: same id, new label. Dropped or cancelled: del.
+- "Request:" is someone telling you directly what to change ("add a box called Payments", "connect Payments to Orders", "rename Orders to Checkout", "remove Ledger"). Do exactly that and nothing else, even if you would have drawn it differently. A requested box, database or person is a node with that label. "Start a diagram of X": set the title to X.
+- A node is a thing, step, person or place. Its details go in its label, not in nodes of their own: "Maria (Head of Eng)", "Beta: 50 Customers", "Design Done (March)", "30-Day Review (Manager, HR)". People in a hierarchy get arrows from manager to report.
+- In a process, who does a step belongs in that step's label ("HR Sends Welcome Email", "IT Ships Laptop"), not in a node of its own. Words that only say what the talk is about ("let's map out how onboarding works", "for a new engineer") set the title and draw nothing else.
+- Name things the way people do in the talk; do not fold a part they talk about into the title.
+- Labels 1-5 words, Title Case. At most 8 ops per reply, nodes before their arrows."#;
 
 /// Environment variables that would make the CLI use an API key or another provider instead of the subscription.
 const STRIP_ENV: &[&str] = &[

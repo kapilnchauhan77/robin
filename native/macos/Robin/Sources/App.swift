@@ -59,6 +59,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         daemon.onConnect = { [weak self] in self?.front.report() }
         daemon.start(spawn: !flags.noDaemon)
 
+        // Look needs Screen Recording. Ask once at launch (macOS shows its prompt only the first time), so it is
+        // granted before the first question. Never in test mode.
+        if flags.audioFile == nil && flags.screenImage == nil { ScreenLook.requestIfNeeded() }
+
         ears = Ears(daemon: daemon, audioFile: flags.audioFile)
         ears.onStatus = { [weak self] s in DispatchQueue.main.async { self?.statusLine.title = s } }
         ears.start()
@@ -77,7 +81,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "presence":
             let s = m["state"] as? String ?? "idle"
             log("presence \(s)")
-            presence.apply(state: s, label: m["label"] as? String)
+            presence.fromDaemon(state: s, label: m["label"] as? String)
         case "action":
             actions.handle(m)
         case "capture_screen":
@@ -136,6 +140,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(screenItem)
         menu.addItem(axItem)
         menu.delegate = self
+        let restart = NSMenuItem(title: "Restart Robin", action: #selector(restartApp), keyEquivalent: "")
+        restart.target = self
+        menu.addItem(restart)
         let audit = NSMenuItem(title: "Open audit log", action: #selector(openAudit), keyEquivalent: "")
         audit.target = self
         menu.addItem(audit)
@@ -161,6 +168,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func quitApp() { NSApp.terminate(nil) }
+
+    /// Menu item and "Robin, restart": a new Screen Recording permission only takes effect in a new process.
+    @objc private func restartApp() { Relaunch.now() }
 
     /// Permission items show only while the permission is missing.
     func menuWillOpen(_ menu: NSMenu) {

@@ -239,12 +239,11 @@ pub fn same_thing(a: &str, b: &str) -> bool {
     small.is_subset(big) && small.iter().any(|w| !GENERIC.contains(w)) && big.difference(small).all(|w| GENERIC.contains(w))
 }
 
-/// True when a node label names the whole system: the title, or two or more of the title's words ("Checkout
-/// Service" in "Shop Checkout Service").
+/// True when a node label names the whole subject: the title itself, give or take generic words ("Photo Sharing" for
+/// "Photo Sharing App"). Parts whose names the title repeats stay nodes: "Lake House" in "Lake House Trip", "Mobile
+/// App" in "Mobile App Architecture".
 pub fn names_title(label: &str, title: &str) -> bool {
-    let t: HashSet<String> = label_words(title).into_iter().collect();
-    let l = label_words(label);
-    same_thing(label, title) || (l.len() >= 2 && l.iter().all(|w| t.contains(w)))
+    same_thing(label, title)
 }
 
 /// A change the user made to one of Robin's shapes on the board.
@@ -643,7 +642,10 @@ mod tests {
         assert!(!same_thing("Thumbnail Worker", "Thumbnails Bucket"));
         assert!(!same_thing("Mobile App", "App"));
         assert!(!same_thing("Database", "Postgres Database"));
-        assert!(names_title("Checkout Service", "Shop Checkout Service"));
+        assert!(names_title("Shop Checkout", "Shop Checkout Service"));
+        assert!(!names_title("Checkout Service", "Shop Checkout Service"));
+        assert!(!names_title("Lake House", "Lake House Trip"));
+        assert!(!names_title("Mobile App", "Mobile App Architecture"));
         assert!(!names_title("Checkout", "Shop Checkout Service"));
         assert!(!names_title("Payment Service", "Shop Checkout Service"));
 

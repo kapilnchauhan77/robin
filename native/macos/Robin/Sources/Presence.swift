@@ -28,6 +28,11 @@ final class PresenceMark {
     var currentScreen: NSScreen? { screen ?? NSScreen.main }
     /// The follow-up window a bare "Robin." opened: what is said next is for Robin even without the wake word.
     private var wakeWindow = false
+    /// While drawing: the label robind last sent ("Drawing…", "Drew 3 shapes"), and until when a turn's result stays
+    /// up before heard words may replace it.
+    private var drawingLabel = "Drawing\u{2026}"
+    private var statusUntil = Date.distantPast
+    private var heardGen = 0
     private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
     init() {
@@ -97,8 +102,40 @@ final class PresenceMark {
     /// Live transcript of the current utterance. Shown while listening, and only for words meant for Robin: the
     /// utterance carries the wake word, or comes in the window a bare "Robin." opened. Room talk is never shown.
     func setTranscript(_ t: String) {
+        if state == "drawing" {
+            showHeard(t)
+            return
+        }
         transcript = (wakeWindow || PresenceMark.carriesWake(t)) ? t : ""
         if state == "listening" { apply(state: "listening", label: nil) }
+    }
+
+    /// From robind. While drawing, remembers the label to come back to after heard words.
+    func fromDaemon(state: String, label: String?) {
+        if state == "drawing", let l = label {
+            drawingLabel = l
+            // A turn's result ("Drew 3 shapes", "Nothing to draw yet") stays readable for a moment.
+            statusUntil = (l.hasPrefix("Drew") || l.hasPrefix("Nothing")) ? Date().addingTimeInterval(2.0) : .distantPast
+        }
+        heardGen += 1
+        apply(state: state, label: label)
+    }
+
+    /// While drawing, the latest words heard show briefly, so people see Robin is listening. On this Mac only: the
+    /// words are not stored or logged.
+    private func showHeard(_ t: String) {
+        let words = t.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !words.isEmpty, Date() >= statusUntil else { return }
+        heardGen += 1
+        let g = heardGen
+        let tail = words.count <= 38 ? words : "\u{2026}" + String(words.suffix(37))
+        apply(state: "drawing", label: "\u{201C}" + tail + "\u{201D}")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.heardGen == g, self.state == "drawing" else { return }
+                self.apply(state: "drawing", label: self.drawingLabel)
+            }
+        }
     }
 
     /// Same rule as robind (attention.rs): "Robin" (or "Hey/OK Robin") starts the first or the last sentence.

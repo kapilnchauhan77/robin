@@ -34,6 +34,25 @@ final class ScreenLook {
 
     static var screenAllowed: Bool { CGPreflightScreenCaptureAccess() }
 
+    /// Asks for Screen Recording if it is not granted. macOS shows its prompt only once per app.
+    static func requestIfNeeded() {
+        if !screenAllowed { log("screen recording not granted: asking"); _ = CGRequestScreenCaptureAccess() }
+    }
+
+    /// Ordinary windows of other apps on this display (Quartz points), per the window server. This list needs no
+    /// permission, so it tells a capture that could only see the wallpaper from a desktop that is really empty.
+    nonisolated static func otherWindows(on bounds: CGRect) -> Int {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+        else { return 0 }
+        let me = Int(getpid())
+        return list.filter { w in
+            guard (w[kCGWindowLayer as String] as? Int) == 0, (w[kCGWindowOwnerPID as String] as? Int) != me,
+                  let b = w[kCGWindowBounds as String] as? [String: Any], let r = CGRect(dictionaryRepresentation: b as CFDictionary)
+            else { return false }
+            return r.width > 40 && r.height > 40 && r.intersects(bounds)
+        }.count
+    }
+
     func capture(id: String) {
         let pointer = NSEvent.mouseLocation
         let screen = NSScreen.screens.first { NSMouseInRect(pointer, $0.frame, false) } ?? NSScreen.main ?? NSScreen.screens[0]
@@ -47,10 +66,14 @@ final class ScreenLook {
             "scale": screen.backingScaleFactor, "pointer": ["x": q.x, "y": q.y], "front_app": front,
         ]
         if let path = fixedImage {
-            // Test mode: a fixed screenshot stands in for the display under the pointer.
+            // Test mode: a fixed screenshot stands in for the display under the pointer. ROBIN_TEST_SCREEN plays the
+            // permission cases: "denied" (not granted), "wallpaper" (granted, but this process only sees the desktop).
+            let play = ProcessInfo.processInfo.environment["ROBIN_TEST_SCREEN"]
+            if play == "denied" { return fail(id, "denied", base) }
             guard let src = NSImage(contentsOfFile: path)?.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
                 return fail(id, "bad_image", base)
             }
+            if play == "wallpaper" { base["sc_windows"] = 0; base["cg_windows"] = 3 }
             base["t_captured"] = nowMs()
             return send(Shot(image: src), base)
         }
@@ -60,7 +83,7 @@ final class ScreenLook {
                 // Shows the system prompt once. After that the menu item opens System Settings.
                 _ = CGRequestScreenCaptureAccess()
             }
-            onHint?("Allow Screen Recording in this menu to ask about the screen")
+            onHint?("Allow Screen Recording in this menu, then restart Robin")
             return fail(id, "denied", base)
         }
         let pxW = Int(bounds.width * screen.backingScaleFactor)
@@ -72,6 +95,14 @@ final class ScreenLook {
                     return self.fail(id, "no_display", base)
                 }
                 let me = content.applications.filter { $0.processID == getpid() }
+                // Granted after launch, macOS still gives this process the wallpaper only, with no windows in its
+                // list. robind compares the two counts and asks for a restart instead of asking the model.
+                let df = display.frame
+                base["sc_windows"] = content.windows.filter {
+                    $0.isOnScreen && $0.windowLayer == 0 && $0.owningApplication?.processID != getpid()
+                        && $0.frame.width > 40 && $0.frame.height > 40 && $0.frame.intersects(df)
+                }.count
+                base["cg_windows"] = ScreenLook.otherWindows(on: bounds)
                 let filter = SCContentFilter(display: display, excludingApplications: me, exceptingWindows: [])
                 let cfg = SCStreamConfiguration()
                 let w = min(ScreenLook.maxWidth, pxW)

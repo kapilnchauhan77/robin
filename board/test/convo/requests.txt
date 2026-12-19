@@ -1,0 +1,9 @@
+# Direct requests to Robin while drawing.
+Samantha|Robin, start a diagram.
+Samantha|Robin, add a box called Payments.
+Samantha|Robin, add a box called Orders.
+Samantha|Robin, connect Payments to Orders.
+Samantha|Robin, rename Orders to Checkout.
+Samantha|Robin, add a database called Ledger / and connect Payments to it.
+Samantha|Robin, remove Ledger.
+Samantha|Robin, stop drawing.

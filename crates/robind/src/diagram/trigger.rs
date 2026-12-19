@@ -1,7 +1,9 @@
-//! "Robin, start a diagram" / "Robin, stop drawing". Input is the normalised text after the wake word.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+//! "Robin, start a diagram (of our onboarding flow)" / "Robin, stop drawing". Input is the normalised text after the
+//! wake word.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiagramCmd {
-    Start,
+    /// `topic`: what to draw, when the command named it ("start a diagram of our onboarding flow").
+    Start { topic: Option<String> },
     Stop,
 }
 
@@ -15,8 +17,16 @@ const STOP: &[&str] = &[
     "stop drawing", "stop the diagram", "stop diagram", "stop diagramming", "end the diagram", "end diagram",
     "finish the diagram", "finish drawing", "done drawing", "close the diagram",
 ];
+/// Start phrases that may name a topic after "of / about / for / on": "draw a diagram of the hiring process".
+const START_TOPIC: &[&str] = &[
+    "start a diagram", "start the diagram", "start diagram", "start a new diagram", "draw a diagram", "make a diagram",
+    "start drawing", "draw a map", "make a map", "draw a flowchart", "make a flowchart", "start a flowchart",
+];
+/// These also take a topic straight after them: "start drawing our onboarding flow", "diagram the trip".
+const START_TOPIC_BARE: &[&str] = &["start drawing", "diagram"];
+const TOPIC_PREP: &[&str] = &["of", "about", "for", "on"];
 
-pub fn parse(norm: &str) -> Option<DiagramCmd> {
+fn strip_fillers(norm: &str) -> Vec<&str> {
     let mut w: Vec<&str> = norm.split_whitespace().collect();
     loop {
         let before = w.len();
@@ -33,13 +43,49 @@ pub fn parse(norm: &str) -> Option<DiagramCmd> {
             break;
         }
     }
+    w
+}
+
+fn topic(w: &[&str]) -> Option<String> {
+    for p in START_TOPIC {
+        let pw: Vec<&str> = p.split(' ').collect();
+        if w.len() <= pw.len() || w[..pw.len()] != pw[..] {
+            continue;
+        }
+        let rest = &w[pw.len()..];
+        let rest = match rest.first() {
+            Some(x) if TOPIC_PREP.contains(x) => &rest[1..],
+            _ if START_TOPIC_BARE.contains(p) => rest,
+            _ => continue,
+        };
+        if !rest.is_empty() && rest != ["this"] && rest != ["that"] && rest != ["it"] {
+            return Some(rest.join(" "));
+        }
+    }
+    // "diagram our onboarding flow"
+    if w.len() >= 2 && w[0] == "diagram" && !["this", "that", "it"].contains(&w[1]) {
+        return Some(w[1..].join(" "));
+    }
+    None
+}
+
+pub fn parse(norm: &str) -> Option<DiagramCmd> {
+    let mut w = strip_fillers(norm);
+    // The recogniser often writes "Robin, start a diagram" as "Robin started a diagram" (and "stopped drawing").
+    if let Some(first) = w.first_mut() {
+        match *first {
+            "started" | "starts" | "starting" | "starter" => *first = "start",
+            "stopped" | "stops" | "stopping" => *first = "stop",
+            _ => {}
+        }
+    }
     let s = w.join(" ");
     if START.contains(&s.as_str()) {
-        Some(DiagramCmd::Start)
+        Some(DiagramCmd::Start { topic: None })
     } else if STOP.contains(&s.as_str()) {
         Some(DiagramCmd::Stop)
     } else {
-        None
+        topic(&w).map(|t| DiagramCmd::Start { topic: Some(t) })
     }
 }
 
@@ -52,15 +98,38 @@ mod tests {
     fn cmd(utterance: &str) -> Option<DiagramCmd> {
         find_wake(utterance).and_then(|rest| parse(&normalize(&rest)))
     }
+    fn start(t: Option<&str>) -> Option<DiagramCmd> {
+        Some(DiagramCmd::Start { topic: t.map(str::to_string) })
+    }
 
     #[test]
     fn start_and_stop() {
-        assert_eq!(cmd("Robin, start a diagram."), Some(DiagramCmd::Start));
-        assert_eq!(cmd("Robin, draw this."), Some(DiagramCmd::Start));
-        assert_eq!(cmd("Hey Robin, diagram this please"), Some(DiagramCmd::Start));
-        assert_eq!(cmd("Robin, can you draw this for us?"), Some(DiagramCmd::Start));
+        assert_eq!(cmd("Robin, start a diagram."), start(None));
+        assert_eq!(cmd("Robin, draw this."), start(None));
+        assert_eq!(cmd("Hey Robin, diagram this please"), start(None));
+        assert_eq!(cmd("Robin, can you draw this for us?"), start(None));
         assert_eq!(cmd("Robin, stop drawing."), Some(DiagramCmd::Stop));
         assert_eq!(cmd("OK Robin, stop the diagram now."), Some(DiagramCmd::Stop));
+    }
+
+    #[test]
+    fn misheard_start_still_starts() {
+        assert_eq!(parse("started a diagram"), Some(DiagramCmd::Start { topic: None }));
+        assert_eq!(parse("starts drawing"), Some(DiagramCmd::Start { topic: None }));
+        assert_eq!(parse("started a diagram of the trip"), Some(DiagramCmd::Start { topic: Some("the trip".into()) }));
+        assert_eq!(parse("started"), None);
+        assert_eq!(parse("starter diagram"), Some(DiagramCmd::Start { topic: None }));
+        assert_eq!(parse("stopped drawing"), Some(DiagramCmd::Stop));
+    }
+
+    #[test]
+    fn start_with_a_topic() {
+        assert_eq!(cmd("Robin, start a diagram of our onboarding flow."), start(Some("our onboarding flow")));
+        assert_eq!(cmd("Robin, draw a diagram about the weekend trip"), start(Some("the weekend trip")));
+        assert_eq!(cmd("Robin, start drawing the checkout architecture"), start(Some("the checkout architecture")));
+        assert_eq!(cmd("Robin, make a flowchart for hiring, please"), start(Some("hiring")));
+        assert_eq!(cmd("Robin, diagram our release process"), start(Some("our release process")));
+        assert_eq!(cmd("Robin, make a diagram of this"), start(None));
     }
 
     #[test]
@@ -70,6 +139,7 @@ mod tests {
         assert_eq!(cmd("Robin, draw this box bigger"), None);
         assert_eq!(cmd("Robin, open Calculator"), None);
         assert_eq!(cmd("Robin, stop"), None);
+        assert_eq!(cmd("Robin, start a diagram box"), None);
         assert_eq!(parse(""), None);
     }
 }

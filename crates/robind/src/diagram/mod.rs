@@ -46,6 +46,12 @@ const MAX_FAILURES: u32 = 3;
 const RECENT_PIECES: usize = 4;
 
 pub const DRAWING_LABEL: &str = "Drawing…";
+/// The resting label once three turns in a row drew nothing on an empty board: the user should know it listens.
+pub const HINT_LABEL: &str = "Drawing… (say what to draw)";
+/// How long "Drew 3 shapes" / "Nothing to draw yet" stays before the resting label comes back.
+const TURN_LABEL_MS: f64 = 2500.0;
+/// Turns that drew nothing on an empty board before the hint shows.
+const HINT_AFTER_TURNS: u32 = 3;
 
 /// ROBIN_DIAGRAM_DEBUG=1 prints what is heard and sent to stderr. For tests only: the text is never logged otherwise.
 fn debug_text() -> bool {
@@ -61,6 +67,10 @@ pub enum DgIn {
     Cmd(DiagramCmd),
     /// Every transcript message. `robin`: the engine acted on this utterance (a normal Robin command).
     Transcript { t: Transcript, robin: bool },
+    /// Said to Robin while drawing, not a command: the model does exactly this ("add a box called Payments").
+    Request { text: String, speech_end: Option<f64> },
+    /// The app heard the speaker start talking again.
+    Voice { t: f64 },
     Shutdown,
 }
 
@@ -90,169 +100,172 @@ pub struct Handle {
     pub tx: UnboundedSender<DgIn>,
     /// True while drawing: the presence mark stays on "Drawing…" instead of going idle.
     pub active: Arc<AtomicBool>,
+    /// The label the mark rests on while drawing ("Drawing…", or the hint).
+    pub label: Arc<std::sync::Mutex<String>>,
     pub task: JoinHandle<()>,
+}
+
+impl Handle {
+    pub fn resting_label(&self) -> String {
+        self.label.lock().map(|l| l.clone()).unwrap_or_else(|_| DRAWING_LABEL.to_string())
+    }
 }
 
 pub fn spawn(cfg: Config, out: UnboundedSender<Out>) -> Handle {
     let (tx, rx) = mpsc::unbounded_channel();
     let active = Arc::new(AtomicBool::new(false));
-    let task = tokio::spawn(run(cfg, rx, out, active.clone()));
-    Handle { tx, active, task }
+    let label = Arc::new(std::sync::Mutex::new(DRAWING_LABEL.to_string()));
+    let task = tokio::spawn(run(cfg, rx, out, active.clone(), label.clone()));
+    Handle { tx, active, label, task }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // What was heard -> pieces of text for the model
 //
-// Ears sends the final text about 0.4 s after the speaker stops. Sending earlier, at the pause, saves about 0.15 s
-// but splits an utterance into two model turns, and the second waits for the first: measured on talk.wav, that
-// was slower. ROBIN_DIAGRAM_PIECES picks how text goes to the model:
-// - final (default): the whole utterance once, when its final text comes (or after 1.5 s of quiet without one).
-// - continue: at each pause, the words not sent yet (at least 4), then the rest at the end, as "…rest". If the
-//   recogniser rewrote a word already sent (a cut-off "S" becoming "S3"), the piece starts at that word.
-// - complete: one early piece at the first pause, then the whole sentence again as "Complete: …".
+// The app closes an utterance after 350 ms of quiet, so people who pause mid-sentence ("the buddy does the, um, /
+// the codebase walkthrough / in the first week") arrive as several short utterances. Sent one by one, each was too
+// small to draw and the model skipped them all. Instead, finished utterances collect in a buffer that goes to the
+// model at a natural boundary:
+// - 900 ms of quiet after speech (BOUNDARY_QUIET_MS), or
+// - a finished sentence (ends with . ? ! and not with "and", "the", ...) and 500 ms of quiet, or
+// - 25 words or more (BOUNDARY_WORDS), at once.
+// Speech that starts again before the boundary (a `voice` message from the app, or new words) holds the buffer
+// until that utterance ends, so "and" + "then the API" go together. Requests to Robin ("Robin, add a box called
+// Payments") go at once, after whatever was said before them.
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Piece {
     pub text: String,
+    /// When the speaker stopped, for the last words of this piece.
     pub speech_end: Option<f64>,
     pub words: usize,
+    /// Said to Robin directly: the model must do exactly this.
+    pub request: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub enum PieceMode {
-    Continue,
-    Complete,
-    /// Nothing at the pause: the whole utterance when its final text comes.
-    #[default]
-    Final,
-}
-
-impl PieceMode {
-    pub fn from_env() -> PieceMode {
-        match std::env::var("ROBIN_DIAGRAM_PIECES").as_deref() {
-            Ok("complete") => PieceMode::Complete,
-            Ok("continue") => PieceMode::Continue,
-            _ => PieceMode::Final,
-        }
-    }
-}
-
-/// Text at a pause goes once it stood unchanged this long...
-pub const COMMIT_STABLE_MS: f64 = 100.0;
-/// ...and the speaker has been quiet this long.
-pub const COMMIT_QUIET_MS: f64 = 250.0;
-/// Fewer new words than this wait for the final text.
-pub const MIN_EARLY_WORDS: usize = 4;
-/// Without a final, the text so far is sent after this much quiet.
+/// Quiet after speech that ends a piece.
+pub const BOUNDARY_QUIET_MS: f64 = 900.0;
+/// Quiet after a finished sentence that ends a piece.
+pub const SENTENCE_QUIET_MS: f64 = 500.0;
+/// Quiet that ends a piece that is plainly unfinished: under 4 words ("and Sunday"), or ending on "and", "the", "we".
+pub const OPEN_QUIET_MS: f64 = 1600.0;
+/// A piece shorter than this waits for more (OPEN_QUIET_MS).
+pub const SHORT_WORDS: usize = 4;
+/// A piece this long goes at once.
+pub const BOUNDARY_WORDS: usize = 25;
+/// The speaker started again but no words came of it (a cough, a door): send after this long anyway.
+pub const VOICE_HOLD_MS: f64 = 1500.0;
+/// Never hold a piece longer than this after its first words ended, however the talk goes on.
+pub const MAX_HOLD_MS: f64 = 6000.0;
+/// Without a final, an utterance's text counts as finished after this much quiet.
 pub const COMMIT_LATE_MS: f64 = 1500.0;
 
 #[derive(Debug)]
 struct Heard {
     id: i64,
     text: String,
-    last_change: f64,
     speech_end: Option<f64>,
-    /// The text already sent, if any.
-    sent: Option<String>,
     robin: bool,
     closed: bool,
 }
 
 /// Turns transcript messages into pieces. Utterances for Robin (wake word, or a command the engine ran) are never
-/// sent.
+/// sent as talk.
 #[derive(Debug, Default)]
 pub struct Tracker {
-    pub mode: PieceMode,
     cur: Option<Heard>,
     max_id: Option<i64>,
+    /// Finished utterances not sent yet.
+    buf: Vec<String>,
+    /// When the speaker stopped after the last of them, and after the first.
+    buf_end: Option<f64>,
+    buf_first_end: Option<f64>,
+    /// The speaker started talking again at this time (from the app's `voice` message).
+    voice: Option<f64>,
 }
 
 fn norm_words(s: &str) -> Vec<String> {
     normalize(s).split_whitespace().map(str::to_string).collect()
 }
 
-fn norm_token(s: &str) -> String {
-    normalize(s).split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Fillers that carry nothing to draw. A piece made only of these is not sent: it would hold up the next turn.
+/// Fillers that carry nothing to draw. An utterance made only of these is not sent on its own.
 const FILLER: &[&str] = &[
-    "yeah", "yes", "yep", "no", "nope", "ok", "okay", "right", "sure", "so", "and", "um", "uh", "hmm", "mhm", "cool", "great",
-    "exactly", "thanks", "thank", "you", "alright", "well", "oh", "ah", "true", "nice", "anyway", "good",
+    "yeah", "yes", "yep", "no", "nope", "ok", "okay", "right", "sure", "so", "and", "um", "uh", "hmm", "hum", "mhm", "mm",
+    "cool", "great", "exactly", "thanks", "thank", "you", "alright", "well", "oh", "ah", "true", "nice", "anyway",
+    "good", "point", "hmm", "mm-hmm", "uh-huh", "works", "that", "sounds", "agreed", "fine",
 ];
 
 pub fn is_filler(text: &str) -> bool {
-    let w = norm_words(text.trim_start_matches("Complete: ").trim_start_matches('…'));
-    w.len() <= 3 && w.iter().all(|x| FILLER.contains(&x.as_str()))
+    let w = norm_words(text);
+    w.len() <= 4 && w.iter().all(|x| FILLER.contains(&x.as_str()))
 }
 
-/// The words of `text` not yet covered by `sent`, as a continuation ("…rest"). Compared word by word, ignoring case
-/// and punctuation: if the recogniser rewrote a word already sent, the piece starts at that word.
-pub fn continuation(sent: Option<&str>, text: &str) -> Option<String> {
-    let toks: Vec<&str> = text.split_whitespace().collect();
-    let Some(sent) = sent else {
-        return (!toks.is_empty()).then(|| toks.join(" "));
-    };
-    let old: Vec<String> = sent.split_whitespace().map(norm_token).collect();
-    let new: Vec<String> = toks.iter().map(|t| norm_token(t)).collect();
-    let same = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
-    if same >= new.len() {
-        return None;
-    }
-    Some(format!("…{}", toks[same..].join(" ")))
+/// Words a sentence does not end on: a pause after them is mid-sentence, whatever the punctuation says.
+const OPEN_ENDS: &[&str] = &[
+    "and", "or", "but", "so", "then", "the", "a", "an", "to", "of", "for", "with", "from", "in", "on", "at", "into",
+    "because", "that", "which", "if", "when", "um", "uh", "our", "my", "their", "is", "are", "goes", "through", "by",
+];
+/// Subjects waiting for their verb: "then we", "and they".
+const OPEN_SUBJECTS: &[&str] = &["we", "i", "they", "you", "he", "she"];
+
+/// The text stops on a word that cannot end a sentence ("… and then we").
+fn ends_open(text: &str) -> bool {
+    norm_words(text).last().is_some_and(|w| OPEN_ENDS.contains(&w.as_str()) || OPEN_SUBJECTS.contains(&w.as_str()))
 }
 
-/// The piece for the end of an utterance in `complete` mode. `early`: the early piece already sent, if any.
-pub fn final_piece(early: Option<&str>, text: &str) -> Option<String> {
-    let t = norm_words(text);
-    if t.is_empty() {
-        return None;
+/// The text ends a sentence: . ? or ! after a word that can end one.
+pub fn ends_sentence(text: &str) -> bool {
+    let t = text.trim_end();
+    if !t.ends_with(['.', '?', '!']) {
+        return false;
     }
-    match early {
-        None => Some(text.trim().to_string()),
-        // Nothing beyond what was sent (or the recogniser took words back).
-        Some(e) if norm_words(e).starts_with(&t) => None,
-        Some(_) => Some(format!("Complete: {}", text.trim())),
-    }
+    norm_words(t).last().is_some_and(|w| !OPEN_ENDS.contains(&w.as_str()))
 }
 
 impl Tracker {
-    pub fn new(mode: PieceMode) -> Tracker {
-        Tracker { mode, ..Default::default() }
+    pub fn new() -> Tracker {
+        Tracker::default()
     }
 
-    fn piece(h: &Heard, text: String) -> Option<Piece> {
-        if is_filler(&text) {
+    fn buf_words(&self) -> usize {
+        self.buf.iter().map(|t| t.split_whitespace().count()).sum()
+    }
+
+    /// The buffer as one piece, emptied.
+    fn flush(&mut self) -> Option<Piece> {
+        if self.buf.is_empty() {
             return None;
         }
-        Some(Piece { words: text.split_whitespace().count(), text, speech_end: h.speech_end })
+        let text = std::mem::take(&mut self.buf).join(" ");
+        let words = text.split_whitespace().count();
+        let speech_end = self.buf_end.take();
+        self.buf_first_end = None;
+        self.voice = None;
+        Some(Piece { text, speech_end, words, request: false })
     }
 
-    /// Words heard and not sent yet.
-    fn unsent(mode: PieceMode, h: &Heard) -> usize {
-        if mode == PieceMode::Final {
-            return 0;
+    /// The current utterance ended: its text joins the buffer.
+    fn close_cur(&mut self, now: f64) {
+        let Some(h) = self.cur.as_mut() else { return };
+        if h.closed {
+            return;
         }
-        let n = norm_words(&h.text).len();
-        match (mode, &h.sent) {
-            (_, None) => n,
-            (PieceMode::Continue, Some(s)) => n.saturating_sub(norm_words(s).len()),
-            // One early piece only: the rest waits for the end of the utterance.
-            (PieceMode::Complete, Some(_)) => 0,
-            (PieceMode::Final, _) => unreachable!(),
-        }
-    }
-
-    fn finish(mode: PieceMode, h: &mut Heard) -> Option<Piece> {
         h.closed = true;
-        if h.robin {
-            return None;
+        // A filler alone is dropped. After other words it stays: "and" joins the sentence it continues.
+        if h.robin || h.text.trim().is_empty() || (is_filler(&h.text) && self.buf.is_empty()) {
+            return;
         }
-        let text = match mode {
-            PieceMode::Continue | PieceMode::Final => continuation(h.sent.as_deref(), &h.text)?,
-            PieceMode::Complete => final_piece(h.sent.as_deref(), &h.text)?,
-        };
-        Self::piece(h, text)
+        let end = h.speech_end.unwrap_or(now);
+        self.buf.push(h.text.trim().to_string());
+        self.buf_end = Some(end);
+        self.buf_first_end.get_or_insert(end);
+        // Words heard after the voice started: that voice is accounted for.
+        self.voice = None;
+    }
+
+    /// An utterance is still being spoken (words came, no final yet).
+    fn talking(&self) -> bool {
+        self.cur.as_ref().is_some_and(|h| !h.closed && !h.robin && !h.text.trim().is_empty())
     }
 
     pub fn on_transcript(&mut self, now: f64, t: &Transcript, robin: bool) -> Vec<Piece> {
@@ -262,64 +275,104 @@ impl Tracker {
         }
         self.max_id = Some(t.utterance);
         if self.cur.as_ref().map(|h| h.id) != Some(t.utterance) {
-            if let Some(h) = self.cur.as_mut() {
-                if !h.closed {
-                    out.extend(Self::finish(self.mode, h));
-                }
-            }
-            self.cur = Some(Heard { id: t.utterance, text: String::new(), last_change: now, speech_end: None, sent: None, robin: false, closed: false });
+            self.close_cur(now);
+            self.cur = Some(Heard { id: t.utterance, text: String::new(), speech_end: None, robin: false, closed: false });
         }
         let h = self.cur.as_mut().unwrap();
         if h.closed {
             return out;
         }
+        let was_robin = h.robin;
         h.robin |= robin || find_wake(&t.text).is_some();
+        if h.robin && !was_robin {
+            // Said to Robin: what was said before goes first, so a request comes after the talk it refers to.
+            out.extend(self.flush());
+            return out;
+        }
+        let h = self.cur.as_mut().unwrap();
         if t.text != h.text {
             h.text = t.text.clone();
-            h.last_change = now;
             h.speech_end = t.t_speech_end;
         } else if h.speech_end.is_none() {
             h.speech_end = t.t_speech_end;
         }
         if t.is_final {
             h.speech_end = h.speech_end.or(t.t_speech_end);
-            out.extend(Self::finish(self.mode, h));
+            self.close_cur(now);
+            if self.buf_words() >= BOUNDARY_WORDS {
+                out.extend(self.flush());
+            }
         }
         out
     }
 
-    /// When the current text may be sent.
-    pub fn deadline(&self) -> Option<f64> {
-        let h = self.cur.as_ref()?;
-        if h.closed || h.robin {
-            return None;
-        }
-        let se = h.speech_end?;
-        if Self::unsent(self.mode, h) >= MIN_EARLY_WORDS {
-            Some((h.last_change + COMMIT_STABLE_MS).max(se + COMMIT_QUIET_MS))
-        } else {
-            // The rest goes with the final text, or after a long quiet without one.
-            Some(se + COMMIT_LATE_MS)
+    /// The app heard the speaker start again at `t`.
+    pub fn on_voice(&mut self, t: f64) {
+        if self.buf_end.is_some_and(|e| t > e) {
+            self.voice = Some(t);
         }
     }
 
+    /// A request to Robin: whatever was said before it, then the request.
+    pub fn request(&mut self, text: &str, speech_end: Option<f64>) -> Vec<Piece> {
+        let mut out: Vec<Piece> = self.flush().into_iter().collect();
+        let text = text.trim();
+        if !text.is_empty() {
+            out.push(Piece { text: text.to_string(), speech_end, words: text.split_whitespace().count(), request: true });
+        }
+        out
+    }
+
+    /// How long the buffer waits after the speaker stopped: shorter after a finished sentence.
+    fn quiet_needed(&self) -> f64 {
+        // Short first: some voices get a period at every pause ("Full login."), which ends nothing.
+        if self.buf_words() < SHORT_WORDS || self.buf.last().is_some_and(|t| ends_open(t)) {
+            OPEN_QUIET_MS
+        } else if self.buf.last().is_some_and(|t| ends_sentence(t)) {
+            SENTENCE_QUIET_MS
+        } else {
+            BOUNDARY_QUIET_MS
+        }
+    }
+
+    /// When the buffer may be sent (or an unfinished utterance closed).
+    pub fn deadline(&self) -> Option<f64> {
+        let late = match &self.cur {
+            Some(h) if !h.closed && !h.robin => h.speech_end.map(|se| se + COMMIT_LATE_MS),
+            _ => None,
+        };
+        let Some(end) = self.buf_end else { return late };
+        let cap = self.buf_first_end.unwrap_or(end) + MAX_HOLD_MS;
+        let d = if self.talking() {
+            cap
+        } else if let Some(v) = self.voice {
+            (v + VOICE_HOLD_MS).min(cap)
+        } else {
+            (end + self.quiet_needed()).min(cap)
+        };
+        Some(late.map_or(d, |l| l.min(d)))
+    }
+
     pub fn tick(&mut self, now: f64) -> Vec<Piece> {
-        let Some(d) = self.deadline() else { return Vec::new() };
-        if now + 0.5 < d {
-            return Vec::new();
+        let due = |t: f64| now + 0.5 >= t;
+        // Quiet for long without a final: the recogniser missed the end. Take its text as finished.
+        if let Some(h) = &self.cur {
+            if !h.closed && !h.robin && h.speech_end.is_some_and(|se| due(se + COMMIT_LATE_MS)) {
+                self.close_cur(now);
+            }
         }
-        let mode = self.mode;
-        let h = self.cur.as_mut().unwrap();
-        if Self::unsent(mode, h) >= MIN_EARLY_WORDS {
-            let text = match mode {
-                PieceMode::Continue | PieceMode::Final => continuation(h.sent.as_deref(), &h.text),
-                PieceMode::Complete => Some(h.text.trim().to_string()),
-            };
-            h.sent = Some(h.text.clone());
-            return text.and_then(|t| Self::piece(h, t)).into_iter().collect();
+        let Some(end) = self.buf_end else { return Vec::new() };
+        let capped = due(self.buf_first_end.unwrap_or(end) + MAX_HOLD_MS);
+        let ready = match self.voice {
+            _ if self.talking() => false,
+            Some(v) => due(v + VOICE_HOLD_MS),
+            None => due(end + self.quiet_needed()),
+        };
+        if capped || ready {
+            self.flush().into_iter().collect()
+        } else {
+            Vec::new()
         }
-        // Long quiet and no final: the recogniser missed the end. Send what there is and close the utterance.
-        Self::finish(mode, h).into_iter().collect()
     }
 }
 // ---------------------------------------------------------------------------------------------------------------
@@ -361,6 +414,7 @@ pub fn seed_message(graph: &Graph, recent: &[String]) -> String {
 }
 
 /// The user message for one turn. `graph_note`: the diagram, when it changed since this session was seeded.
+/// Talk goes as "Heard: …", requests to Robin as "Request: …", in the order they came.
 pub fn turn_message(pieces: &[Piece], graph_note: Option<&Graph>, user_notes: &[String]) -> String {
     let mut lines: Vec<String> = Vec::new();
     if let Some(g) = graph_note {
@@ -371,12 +425,12 @@ pub fn turn_message(pieces: &[Piece], graph_note: Option<&Graph>, user_notes: &[
     }
     let mut heard: Vec<&str> = Vec::new();
     for p in pieces {
-        if let Some(r) = p.text.strip_prefix("Complete: ") {
+        if p.request {
             if !heard.is_empty() {
                 lines.push(format!("Heard: {}", heard.join(" ")));
                 heard.clear();
             }
-            lines.push(format!("Complete: {r}"));
+            lines.push(format!("Request: {}", p.text));
         } else {
             heard.push(&p.text);
         }
@@ -427,7 +481,7 @@ impl Turn {
     fn record(&self, now: f64) -> Value {
         json!({
             "t": now, "kind": "diagram_turn", "session": self.sid, "turn": self.n, "speech_end": self.speech_end,
-            "pieces": self.pieces.len(), "words": self.pieces.iter().map(|p| p.words).sum::<usize>(),
+            "pieces": self.pieces.len(), "requests": self.pieces.iter().filter(|p| p.request).count(), "words": self.pieces.iter().map(|p| p.words).sum::<usize>(),
             "ops": self.ops, "changed": self.changed, "skipped": self.failed.is_none() && self.changed == 0,
             "bad_lines": self.bad_lines, "error": self.failed,
             "ms": {
@@ -462,6 +516,8 @@ struct Active {
     turns: u32,
     skipped: u32,
     sessions: u32,
+    /// "Drew 3 shapes" is up until then; the resting label comes back after.
+    status_until: Option<f64>,
 }
 
 /// Keeps the board file current. Outlives a drawing: edits made on the page after "stop drawing" are saved too.
@@ -536,6 +592,7 @@ struct Ctl {
     cfg: Config,
     out: UnboundedSender<Out>,
     active: Arc<AtomicBool>,
+    label: Arc<std::sync::Mutex<String>>,
     sess_tx: UnboundedSender<(u64, Event)>,
     board_tx: mpsc::Sender<BoardEvent>,
     board: Option<Board>,
@@ -548,7 +605,7 @@ struct Ctl {
     cwd: PathBuf,
 }
 
-async fn run(cfg: Config, mut rx: UnboundedReceiver<DgIn>, out: UnboundedSender<Out>, active: Arc<AtomicBool>) {
+async fn run(cfg: Config, mut rx: UnboundedReceiver<DgIn>, out: UnboundedSender<Out>, active: Arc<AtomicBool>, label: Arc<std::sync::Mutex<String>>) {
     let (sess_tx, mut sess_rx) = mpsc::unbounded_channel();
     let (board_tx, mut board_rx) = mpsc::channel(board::EVENTS_QUEUE);
     let (opened_tx, mut opened_rx) = mpsc::unbounded_channel();
@@ -563,6 +620,7 @@ async fn run(cfg: Config, mut rx: UnboundedReceiver<DgIn>, out: UnboundedSender<
         cfg,
         out,
         active,
+        label,
         sess_tx,
         board_tx,
         board: None,
@@ -578,9 +636,13 @@ async fn run(cfg: Config, mut rx: UnboundedReceiver<DgIn>, out: UnboundedSender<
         let sleep = c.deadline().map(|d| Duration::from_secs_f64(((d - now_ms()).max(0.0)) / 1000.0)).unwrap_or(Duration::from_secs(3600));
         tokio::select! {
             m = rx.recv() => match m {
-                Some(DgIn::Cmd(DiagramCmd::Start)) => c.start().await,
+                Some(DgIn::Cmd(DiagramCmd::Start { topic })) => c.start(topic).await,
                 Some(DgIn::Cmd(DiagramCmd::Stop)) => c.stop("asked", None),
                 Some(DgIn::Transcript { t, robin }) => c.on_transcript(&t, robin).await,
+                Some(DgIn::Request { text, speech_end }) => c.on_request(&text, speech_end).await,
+                Some(DgIn::Voice { t }) => {
+                    if let Some(st) = c.st.as_mut() { st.tracker.on_voice(t); }
+                }
                 Some(DgIn::Shutdown) | None => {
                     c.stop("shutdown", None);
                     if c.save.due.is_some() { c.save.write(&c.saver); }
@@ -620,6 +682,7 @@ impl Ctl {
         min(self.idle_at);
         if let Some(st) = &self.st {
             min(st.page_check_at);
+            min(st.status_until);
             min(st.tracker.deadline());
             min(Some(st.last_speech + IDLE_END_MS));
             min(st.turn.as_ref().map(|t| t.sent + TURN_TIMEOUT_MS));
@@ -670,9 +733,19 @@ impl Ctl {
         }
     }
 
-    async fn start(&mut self) {
+    /// What to draw, from "Robin, start a diagram of our onboarding flow": a request the model obeys first.
+    fn topic_request(topic: &str) -> String {
+        format!("start a diagram of {topic}. Make that the title.")
+    }
+
+    async fn start(&mut self, topic: Option<String>) {
         let now = now_ms();
         if let Some(st) = self.st.as_mut() {
+            if let Some(t) = &topic {
+                let pieces = st.tracker.request(&Self::topic_request(t), None);
+                self.enqueue(pieces).await;
+            }
+            let Some(st) = self.st.as_mut() else { return };
             // Already drawing. If the page was closed, open it again.
             let url = st.url.clone();
             let closed = self.board.as_ref().is_some_and(|b| b.page_count() == 0);
@@ -680,7 +753,8 @@ impl Ctl {
                 st.page_check_at = Some(now + PAGE_WAIT_MS);
             }
             self.presence(PresenceState::Listening, None);
-            self.presence(PresenceState::Done, Some(DRAWING_LABEL));
+            let label = self.resting_label();
+            self.presence(PresenceState::Drawing, Some(&label));
             if closed {
                 self.open_board(&url);
             }
@@ -721,7 +795,8 @@ impl Ctl {
         self.st = Some(Active {
             started: now,
             graph: Graph::default(),
-            tracker: Tracker::new(PieceMode::from_env()),
+            tracker: Tracker::new(),
+            status_until: None,
             queue: Vec::new(),
             cur: None,
             next: None,
@@ -752,9 +827,53 @@ impl Ctl {
             b.broadcast(json!({"type": "status", "text": "Drawing"}).to_string(), false);
         }
         self.open_board(&url);
+        self.set_resting(DRAWING_LABEL);
         self.presence(PresenceState::Drawing, Some(DRAWING_LABEL));
-        self.audit(json!({"t": now, "kind": "diagram_start"}));
+        self.audit(json!({"t": now, "kind": "diagram_start", "topic": topic.is_some()}));
         self.save.mark(now);
+        if let Some(t) = topic {
+            let pieces = self.st.as_mut().map(|st| st.tracker.request(&Self::topic_request(&t), None)).unwrap_or_default();
+            self.enqueue(pieces).await;
+        }
+    }
+
+    /// The label the mark rests on while drawing. The hint shows once a few turns drew nothing on an empty board.
+    fn resting_label(&self) -> String {
+        match &self.st {
+            Some(st) if st.turns >= HINT_AFTER_TURNS && st.graph.nodes.is_empty() => HINT_LABEL.to_string(),
+            _ => DRAWING_LABEL.to_string(),
+        }
+    }
+
+    fn set_resting(&self, label: &str) {
+        if let Ok(mut l) = self.label.lock() {
+            *l = label.to_string();
+        }
+    }
+
+    /// After a turn: what it did, for a moment, then the resting label.
+    fn turn_label(&mut self, now: f64, changed: u32) {
+        let resting = self.resting_label();
+        self.set_resting(&resting);
+        let Some(st) = self.st.as_mut() else { return };
+        let text = match changed {
+            0 if st.graph.nodes.is_empty() => "Nothing to draw yet".to_string(),
+            0 => "Nothing new to draw".to_string(),
+            1 => "Drew 1 shape".to_string(),
+            n => format!("Drew {n} shapes"),
+        };
+        st.status_until = Some(now + TURN_LABEL_MS);
+        self.presence(PresenceState::Drawing, Some(&text));
+    }
+
+    async fn on_request(&mut self, text: &str, speech_end: Option<f64>) {
+        let Some(st) = self.st.as_mut() else { return };
+        if debug_text() {
+            eprintln!("robind: [debug] request {text:?}");
+        }
+        st.last_speech = now_ms();
+        let pieces = st.tracker.request(text, speech_end);
+        self.enqueue(pieces).await;
     }
 
     /// Opens the board in the default browser. robind opens it itself: the app only opens https links.
@@ -800,6 +919,7 @@ impl Ctl {
         let Some(mut st) = self.st.take() else { return };
         let now = now_ms();
         self.active.store(false, Ordering::SeqCst);
+        self.set_resting(DRAWING_LABEL);
         if let Some(mut t) = st.turn.take() {
             t.failed = Some("stopped");
             st.drawing.push(t);
@@ -1028,7 +1148,11 @@ impl Ctl {
                     st.skipped += u32::from(turn.failed.is_none());
                 }
                 st.failures = 0;
+                let changed = turn.changed;
                 st.drawing.push(turn);
+                self.turn_label(now, changed);
+                let st = self.st.as_mut().unwrap();
+                let cur = st.cur.as_mut().unwrap();
                 let prewarm = st.next.is_none() && should_prewarm(cur.turns, &cur.first_token_ms);
                 if prewarm {
                     let recent: Vec<String> = st.recent.iter().cloned().collect();
@@ -1194,6 +1318,12 @@ impl Ctl {
             self.stop("idle", None);
             return;
         }
+        if st.status_until.is_some_and(|t| now + 0.5 >= t) {
+            st.status_until = None;
+            let label = self.resting_label();
+            self.presence(PresenceState::Drawing, Some(&label));
+        }
+        let Some(st) = self.st.as_mut() else { return };
         if st.page_check_at.is_some_and(|t| now + 0.5 >= t) {
             st.page_check_at = None;
             if self.board.as_ref().is_some_and(|b| b.page_count() == 0) {
@@ -1249,130 +1379,155 @@ mod tests {
     }
 
     #[test]
-    fn final_pieces() {
-        assert_eq!(final_piece(None, "We have an API."), Some("We have an API.".into()));
-        assert_eq!(final_piece(Some("We have an API"), "We have an API."), None);
-        assert_eq!(final_piece(Some("We have an API and a"), "We have an API"), None);
-        assert_eq!(final_piece(Some("stores files in an S"), "stores files in an S3 bucket."), Some("Complete: stores files in an S3 bucket.".into()));
-        assert_eq!(final_piece(Some("the mobile laptop talks"), "The mobile app talks."), Some("Complete: The mobile app talks.".into()));
-        assert_eq!(final_piece(None, "  "), None);
-    }
-
-    #[test]
-    fn fillers() {
+    fn fillers_and_sentence_ends() {
         assert!(is_filler("Yeah."));
         assert!(is_filler("Okay, sure."));
         assert!(is_filler("Thank you."));
+        assert!(is_filler("Good point."));
         assert!(!is_filler("Yeah, add a cache."));
         assert!(!is_filler("A cache."));
+        assert!(ends_sentence("The API writes to Postgres."));
+        assert!(ends_sentence("Is that the buddy?"));
+        assert!(!ends_sentence("right and."));
+        assert!(!ends_sentence("then they pick a starter ticket from the"));
+        assert!(!ends_sentence("they meet their manager"));
+    }
+
+    fn texts(p: &[Piece]) -> Vec<&str> {
+        p.iter().map(|p| p.text.as_str()).collect()
     }
 
     #[test]
-    fn continuations() {
-        assert_eq!(continuation(None, "We have an API."), Some("We have an API.".into()));
-        assert_eq!(continuation(Some("We have an API"), "We have an API."), None);
-        assert_eq!(continuation(Some("We have an API and a"), "We have an API"), None);
-        assert_eq!(continuation(Some("We have an API"), "We have an API and a database."), Some("…and a database.".into()));
-        // the cut-off word was rewritten: the piece starts there
-        assert_eq!(continuation(Some("stores files in an S"), "stores files in an S3 bucket."), Some("…S3 bucket.".into()));
-        assert_eq!(continuation(Some("the mobile laptop talks"), "The mobile app talks to the API."), Some("…app talks to the API.".into()));
-        assert_eq!(continuation(None, "  "), None);
-    }
-
-    #[test]
-    fn continue_mode_sends_only_new_words() {
-        let mut k = Tracker::new(PieceMode::Continue);
-        k.on_transcript(0.0, &tr(1, "The web app calls the", false, Some(0.0)), false);
-        assert_eq!(k.deadline(), Some(COMMIT_QUIET_MS));
-        assert_eq!(k.tick(COMMIT_QUIET_MS)[0].text, "The web app calls the");
-        // the speaker goes on after a pause: the new words go at the next pause
-        k.on_transcript(1000.0, &tr(1, "The web app calls the API and the API writes to", false, None), false);
-        assert_eq!(k.deadline(), None); // talking
-        k.on_transcript(1500.0, &tr(1, "The web app calls the API and the API writes to", false, Some(1400.0)), false);
-        assert_eq!(k.deadline(), Some(1650.0));
-        assert_eq!(k.tick(1650.0)[0].text, "…API and the API writes to");
-        // a short tail waits for the final, which sends only that tail
-        k.on_transcript(2000.0, &tr(1, "The web app calls the API and the API writes to Postgres", false, Some(1900.0)), false);
-        assert_eq!(k.deadline(), Some(1900.0 + COMMIT_LATE_MS));
-        let p = k.on_transcript(2600.0, &tr(1, "The web app calls the API, and the API writes to Postgres.", true, Some(1900.0)), false);
-        assert_eq!(p[0].text, "…Postgres.");
-        assert_eq!(p[0].speech_end, Some(1900.0));
-    }
-
-    #[test]
-    fn final_mode_sends_once_per_utterance() {
-        let mut k = Tracker::new(PieceMode::Final);
-        k.on_transcript(0.0, &tr(1, "The web app calls the API", false, Some(0.0)), false);
-        assert_eq!(k.deadline(), Some(COMMIT_LATE_MS));
-        assert!(k.tick(COMMIT_QUIET_MS).is_empty());
-        let p = k.on_transcript(400.0, &tr(1, "The web app calls the API.", true, Some(0.0)), false);
-        assert_eq!(p[0].text, "The web app calls the API.");
+    fn fragments_of_one_sentence_go_together() {
+        let mut k = Tracker::new();
+        assert!(k.on_transcript(1400.0, &tr(1, "let's map out how onboarding works", true, Some(1000.0)), false).is_empty());
+        assert_eq!(k.deadline(), Some(1000.0 + BOUNDARY_QUIET_MS));
+        // the speaker goes on after 600 ms: the app says so before any words are recognised
+        k.on_voice(1600.0);
+        assert_eq!(k.deadline(), Some(1600.0 + VOICE_HOLD_MS));
+        assert!(k.tick(1900.0).is_empty());
+        // words come: wait for that utterance to end
+        assert!(k.on_transcript(1950.0, &tr(2, "for a new", false, None), false).is_empty());
+        assert!(k.tick(3100.0).is_empty());
+        assert!(k.on_transcript(3000.0, &tr(2, "for a new engineer", true, Some(2600.0)), false).is_empty());
+        assert_eq!(k.deadline(), Some(2600.0 + BOUNDARY_QUIET_MS));
+        assert!(k.tick(3499.0).is_empty());
+        let p = k.tick(3500.0);
+        assert_eq!(texts(&p), vec!["let's map out how onboarding works for a new engineer"]);
+        assert_eq!(p[0].speech_end, Some(2600.0));
+        assert_eq!(p[0].words, 10);
+        assert!(!p[0].request);
         assert_eq!(k.deadline(), None);
     }
 
     #[test]
-    fn early_piece_at_the_pause_then_complete_sentence() {
-        let mut k = Tracker::new(PieceMode::Complete);
-        assert!(k.on_transcript(0.0, &tr(1, "The web app", false, None), false).is_empty());
-        assert_eq!(k.deadline(), None); // still talking
-        assert!(k.on_transcript(100.0, &tr(1, "The web app calls the", false, None), false).is_empty());
-        // quiet since 150: sendable at max(250+100, 150+250) = 400
-        assert!(k.on_transcript(250.0, &tr(1, "The web app calls the", false, Some(150.0)), false).is_empty());
-        assert_eq!(k.deadline(), Some(400.0));
-        assert!(k.tick(399.0).is_empty());
-        let p = k.tick(400.0);
-        assert_eq!(p, vec![Piece { text: "The web app calls the".into(), speech_end: Some(150.0), words: 5 }]);
-        // only one early piece: later partials wait for the final
-        k.on_transcript(600.0, &tr(1, "The web app calls the API", false, Some(150.0)), false);
-        assert_eq!(k.deadline(), Some(150.0 + COMMIT_LATE_MS));
-        let p = k.on_transcript(900.0, &tr(1, "The web app calls the API over HTTPS.", true, Some(150.0)), false);
-        assert_eq!(p[0].text, "Complete: The web app calls the API over HTTPS.");
-        // later messages of a closed utterance do nothing
-        assert!(k.on_transcript(950.0, &tr(1, "zzz", true, None), false).is_empty());
-        assert_eq!(k.deadline(), None);
+    fn a_tail_word_joins_its_sentence() {
+        // "and" as its own utterance, then "then the API"
+        let mut k = Tracker::new();
+        k.on_transcript(400.0, &tr(1, "The web app calls", true, Some(0.0)), false);
+        k.on_transcript(700.0, &tr(2, "and", true, Some(600.0)), false);
+        k.on_transcript(1300.0, &tr(3, "then the API", true, Some(1200.0)), false);
+        assert!(k.tick(2000.0).is_empty());
+        assert_eq!(texts(&k.tick(2100.0)), vec!["The web app calls and then the API"]);
     }
 
     #[test]
-    fn short_or_unchanged() {
-        let mut k = Tracker::new(PieceMode::Continue);
-        k.on_transcript(0.0, &tr(1, "Add a Redis cache there.", false, Some(0.0)), false);
-        assert_eq!(k.tick(1000.0).len(), 1);
-        assert!(k.on_transcript(1100.0, &tr(1, "Add a Redis cache there.", true, Some(0.0)), false).is_empty());
-        // a short utterance waits for the final text
-        let mut k = Tracker::default();
-        k.on_transcript(0.0, &tr(1, "Add a cache.", false, Some(0.0)), false);
+    fn a_finished_sentence_goes_sooner() {
+        let mut k = Tracker::new();
+        k.on_transcript(400.0, &tr(1, "The API writes orders to Postgres.", true, Some(0.0)), false);
+        assert_eq!(k.deadline(), Some(SENTENCE_QUIET_MS));
+        assert_eq!(k.tick(SENTENCE_QUIET_MS).len(), 1);
+        // a period after "and" is the recogniser's, not the speaker's
+        let mut k = Tracker::new();
+        k.on_transcript(400.0, &tr(1, "Right, and.", true, Some(0.0)), false);
+        assert!(k.tick(SENTENCE_QUIET_MS).is_empty() || is_filler("Right, and."));
+        k.on_transcript(400.0, &tr(2, "the worker reads from the.", true, Some(0.0)), false);
+        assert_eq!(k.deadline(), Some(OPEN_QUIET_MS));
+    }
+
+    #[test]
+    fn plainly_unfinished_talk_waits_longer() {
+        // "and Sunday", a 1 s pause, "we rent kayaks on the lake": one piece
+        let mut k = Tracker::new();
+        k.on_transcript(400.0, &tr(1, "and Sunday", true, Some(0.0)), false);
+        assert_eq!(k.deadline(), Some(OPEN_QUIET_MS));
+        assert!(k.tick(1000.0).is_empty());
+        k.on_transcript(2400.0, &tr(2, "we rent kayaks on the lake", true, Some(2000.0)), false);
+        assert_eq!(texts(&k.tick(2000.0 + BOUNDARY_QUIET_MS)), vec!["and Sunday we rent kayaks on the lake"]);
+        // "then we" waits too, though it is 4+ words with what came before
+        let mut k = Tracker::new();
+        k.on_transcript(400.0, &tr(1, "and stop at the farm stand then we", true, Some(0.0)), false);
+        assert_eq!(k.deadline(), Some(OPEN_QUIET_MS));
+        // nor does a short piece with a period the recogniser put at a pause
+        let mut k = Tracker::new();
+        k.on_transcript(400.0, &tr(1, "Full login.", true, Some(0.0)), false);
+        assert_eq!(k.deadline(), Some(OPEN_QUIET_MS));
+        // a whole clause does not
+        let mut k = Tracker::new();
+        k.on_transcript(400.0, &tr(1, "we leave Friday evening", true, Some(0.0)), false);
+        assert_eq!(k.deadline(), Some(BOUNDARY_QUIET_MS));
+        assert!(ends_sentence("We did it."));
+    }
+
+    #[test]
+    fn long_talk_goes_at_25_words_and_never_waits_forever() {
+        let mut k = Tracker::new();
+        let long = "one two three four five six seven eight nine ten eleven twelve thirteen";
+        assert!(k.on_transcript(100.0, &tr(1, long, true, Some(0.0)), false).is_empty());
+        let p = k.on_transcript(900.0, &tr(2, long, true, Some(800.0)), false);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].words, 26);
+        // someone talks on and on in one utterance: what was finished goes after MAX_HOLD_MS
+        let mut k = Tracker::new();
+        k.on_transcript(100.0, &tr(1, "the queue feeds the workers", true, Some(0.0)), false);
+        k.on_transcript(300.0, &tr(2, "and the workers", false, None), false);
+        assert_eq!(k.deadline(), Some(MAX_HOLD_MS));
+        assert!(k.tick(MAX_HOLD_MS - 1.0).is_empty());
+        assert_eq!(texts(&k.tick(MAX_HOLD_MS)), vec!["the queue feeds the workers"]);
+        // a voice with no words after it does not hold the piece for long
+        let mut k = Tracker::new();
+        k.on_transcript(100.0, &tr(1, "the queue feeds the workers", true, Some(0.0)), false);
+        k.on_voice(500.0);
+        assert!(k.tick(1900.0).is_empty());
+        assert_eq!(k.tick(500.0 + VOICE_HOLD_MS).len(), 1);
+    }
+
+    #[test]
+    fn no_final_closes_after_a_long_quiet() {
+        let mut k = Tracker::new();
+        k.on_transcript(0.0, &tr(1, "Add a Redis cache.", false, Some(0.0)), false);
         assert_eq!(k.deadline(), Some(COMMIT_LATE_MS));
-        assert_eq!(k.on_transcript(800.0, &tr(1, "Add a cache.", true, Some(0.0)), false)[0].text, "Add a cache.");
-        // no final at all: sent after the late deadline, once
-        let mut k = Tracker::default();
-        k.on_transcript(0.0, &tr(1, "Add a cache.", false, Some(0.0)), false);
-        assert_eq!(k.tick(COMMIT_LATE_MS).len(), 1);
+        assert!(k.tick(COMMIT_LATE_MS - 1.0).is_empty());
+        assert_eq!(texts(&k.tick(COMMIT_LATE_MS)), vec!["Add a Redis cache."]);
         assert!(k.tick(COMMIT_LATE_MS * 3.0).is_empty());
-        assert!(k.on_transcript(5000.0, &tr(1, "Add a cache.", true, Some(0.0)), false).is_empty());
+        assert!(k.on_transcript(5000.0, &tr(1, "Add a Redis cache.", true, Some(0.0)), false).is_empty());
     }
 
     #[test]
-    fn robin_utterances_never_go_to_the_model() {
-        let mut k = Tracker::default();
-        k.on_transcript(0.0, &tr(1, "Robin, open Calculator", false, Some(0.0)), false);
-        assert_eq!(k.deadline(), None);
-        assert!(k.tick(5000.0).is_empty());
-        assert!(k.on_transcript(5000.0, &tr(1, "Robin, open Calculator.", true, Some(0.0)), false).is_empty());
-        // follow-up command the engine ran (no wake word): flagged by the caller
-        assert!(k.on_transcript(6000.0, &tr(2, "Open Notes.", true, Some(5900.0)), true).is_empty());
+    fn robin_utterances_never_go_as_talk_and_requests_come_after_the_talk() {
+        let mut k = Tracker::new();
+        k.on_transcript(400.0, &tr(1, "the API calls Stripe", true, Some(0.0)), false);
+        // a wake word: what was said before goes now, the utterance itself never
+        let p = k.on_transcript(600.0, &tr(2, "Robin, add a box", false, None), false);
+        assert_eq!(texts(&p), vec!["the API calls Stripe"]);
+        assert!(k.on_transcript(900.0, &tr(2, "Robin, add a box called Payments.", true, Some(800.0)), false).is_empty());
+        assert!(k.tick(10_000.0).is_empty());
+        let p = k.request("add a box called payments", Some(800.0));
+        assert_eq!(p, vec![Piece { text: "add a box called payments".into(), speech_end: Some(800.0), words: 5, request: true }]);
+        // a command the engine ran (no wake word, follow-up window): flagged by the caller
+        assert!(k.on_transcript(6000.0, &tr(3, "Open Notes.", true, Some(5900.0)), true).is_empty());
+        assert!(k.tick(20_000.0).is_empty());
         // fillers are dropped
-        assert!(k.on_transcript(7000.0, &tr(3, "Yeah.", true, Some(6900.0)), false).is_empty());
+        assert!(k.on_transcript(7000.0, &tr(4, "Yeah.", true, Some(6900.0)), false).is_empty());
+        assert_eq!(k.deadline(), None);
         // stale utterance ids are ignored
         assert!(k.on_transcript(8000.0, &tr(2, "Late words about the API.", true, None), false).is_empty());
-    }
-
-    #[test]
-    fn new_utterance_flushes_an_unfinished_one() {
-        let mut k = Tracker::default();
-        k.on_transcript(0.0, &tr(1, "The queue feeds the workers", false, None), false);
-        let p = k.on_transcript(10.0, &tr(2, "and", false, None), false);
-        assert_eq!(p.len(), 1);
-        assert_eq!(p[0].text, "The queue feeds the workers");
+        assert_eq!(k.deadline(), None);
+        // talk then a request with the talk still waiting: talk first
+        k.on_transcript(9000.0, &tr(5, "the gateway sends uploads to storage", true, Some(8900.0)), false);
+        let p = k.request("connect payments to orders", None);
+        assert_eq!(texts(&p), vec!["the gateway sends uploads to storage", "connect payments to orders"]);
+        assert!(p[1].request && !p[0].request);
     }
 
     #[test]
@@ -1396,10 +1551,10 @@ mod tests {
         assert!(s.contains(r#""id":"api""#));
         assert!(s.contains("we have an API"));
         assert!(s.ends_with(r#"Reply {"skip":true} now."#));
-        let p = |t: &str| Piece { text: t.into(), speech_end: None, words: 1 };
+        let p = |t: &str| Piece { text: t.into(), speech_end: None, words: 1, request: false };
+        let r = |t: &str| Piece { text: t.into(), speech_end: None, words: 1, request: true };
         assert_eq!(turn_message(&[p("a b"), p("c")], None, &[]), "Heard: a b c");
-        assert_eq!(turn_message(&[p("a b"), p("…c")], None, &[]), "Heard: a b …c");
-        assert_eq!(turn_message(&[p("a"), p("Complete: x y"), p("c")], None, &[]), "Heard: a\nComplete: x y\nHeard: c");
+        assert_eq!(turn_message(&[p("a"), r("add a box called x"), p("c")], None, &[]), "Heard: a\nRequest: add a box called x\nHeard: c");
         assert!(turn_message(&[p("a")], Some(&g), &[]).starts_with("(Diagram now: {"));
         assert_eq!(turn_message(&[p("a")], None, &["The user renamed api to \"Gateway\" on the board.".into()]), "(The user renamed api to \"Gateway\" on the board.)\nHeard: a");
     }
@@ -1417,7 +1572,7 @@ mod tests {
         all.extend(e.tick(1000.0));
         assert!(!all.iter().any(|o| matches!(o, Out::Send(Outgoing::Action { .. }) | Out::Diagram(_))), "{all:?}");
         let o = e.on_transcript(1100.0, &tr(1, "Robin, start drawing.", true, Some(0.0)));
-        assert!(o.contains(&Out::Diagram(DiagramCmd::Start)));
+        assert!(o.contains(&Out::Diagram(DiagramCmd::Start { topic: None })));
         assert!(!o.iter().any(|o| matches!(o, Out::Send(Outgoing::Action { .. }))));
         assert!(!o.iter().any(|o| matches!(o, Out::Audit(v) if v["kind"] == "ignored")));
         assert!(e.acted_on(1));

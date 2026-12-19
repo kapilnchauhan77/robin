@@ -102,10 +102,13 @@ async function userEdits() {
 }
 
 if (args.wav) {
+  // --app-log FILE keeps the app's log with ROBIN_TRACE=1 (recognised text, test audio only).
   const app = spawn(appBin, ['--no-daemon', '--audio-file', resolve(args.wav), '--exit-after', String(args['exit-after'] ?? 240)], {
-    env: { ...process.env, ROBIN_SOCKET: sock }, stdio: ['ignore', 'ignore', 'pipe'],
+    env: { ...process.env, ROBIN_SOCKET: sock, ...(args['app-log'] ? { ROBIN_TRACE: '1' } : {}) }, stdio: ['ignore', 'ignore', 'pipe'],
   });
-  app.stderr.on('data', () => {});
+  const { createWriteStream } = await import('node:fs');
+  const appLog = args['app-log'] ? createWriteStream(resolve(args['app-log'])) : null;
+  app.stderr.on('data', (d) => appLog?.write(d));
   await new Promise((r) => app.on('exit', r));
   log('app exited');
 } else {
@@ -174,6 +177,20 @@ console.log('sessions:', [...new Set(turns.map((t) => t.session))].join(','), '|
 console.log('per turn (session#turn words ops changed skipped first_op drawn):');
 for (const t of turns) console.log(`  s${t.session}#${t.turn} w=${t.words} ops=${t.ops} ch=${t.changed} ${t.skipped ? 'SKIP' : '    '} ${t.ms.speech_end_to_first_op ?? '-'} ${t.ms.speech_end_to_drawn ?? '-'}${t.error ? ' ERR ' + t.error : ''}`);
 if (geometry) console.log('geometry:', JSON.stringify(geometry));
+{
+  // The board as saved: what was drawn in the end (test audio only, so the labels are test text).
+  const { readdirSync } = await import('node:fs');
+  const f = existsSync(boards) && readdirSync(boards).filter((x) => x.endsWith('.excalidraw')).sort().pop();
+  const g = f && JSON.parse(readFileSync(join(boards, f), 'utf8')).robin?.graph;
+  if (g) {
+    console.log(`final board: title ${JSON.stringify(g.title ?? null)}, ${g.nodes.length} nodes, ${g.edges.length} edges, ${g.groups.length} groups`);
+    const name = Object.fromEntries(g.nodes.map((n) => [n.id, n.label]));
+    console.log('  nodes:', g.nodes.map((n) => n.label).join(' | '));
+    console.log('  edges:', g.edges.map((e) => `${name[e.from]} -> ${name[e.to]}${e.label ? ` (${e.label})` : ''}`).join(' | '));
+  }
+}
+const reqs = recs.filter((r) => r.kind === 'diagram_turn' && r.requests > 0);
+if (reqs.length) console.log(`turns with a request: ${reqs.length}, of which drew: ${reqs.filter((t) => t.changed > 0).length}`);
 if (edits) {
   // What robind kept: the saved board's graph.
   const { readdirSync } = await import('node:fs');

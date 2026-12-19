@@ -122,7 +122,8 @@ export async function layout(graph, direction = 'RIGHT', wrapAspect = 0, groupWi
   // rows in process order (packBlocks). With INCLUDE_CHILDREN a group's steps all stay on one row. Any other graph
   // wraps as one piece. A group is wrapped towards rows as wide as the window, or wider (fewer rows): the better of
   // the two is kept.
-  const order = wrapAspect > 0 ? phases(graph, boxes, used) : null;
+  const ph = wrapAspect > 0 ? phases(graph, boxes, used) : null;
+  const order = ph?.order;
   if (order && !groupWiden) {
     const [a, b] = await Promise.all([1, 3].map((f) => layout(graph, direction, wrapAspect, f)));
     const fit = (l) => Math.min(wrapAspect / l.width, 1 / l.height);
@@ -220,26 +221,50 @@ export async function layout(graph, direction = 'RIGHT', wrapAspect = 0, groupWi
   // words into lines.
   let { width, height } = out;
   let blockBoxes = [];
-  if (byBlock) ({ width, height, blockBoxes } = packBlocks(graph, nodes, groups, edges, wrapAspect, order));
+  let rows = [], rowOf = new Map(), slot = new Map();
+  if (byBlock) ({ width, height, blockBoxes, rows, rowOf, slot } = packBlocks(graph, nodes, groups, edges, wrapAspect, order));
   // Arrows between blocks, given to ELK only as links between the blocks.
   const inGraph = graph.edges.filter((e) => e.from !== e.to && nodes.has(e.from) && nodes.has(e.to));
-  const degree = (id) => inGraph.filter((e) => e.from === id || e.to === id).length;
-  const side = (id) => !groupOf.get(id) && degree(id) === 1;
-  // A step with an arrow on to the next step (or in from the one before) besides the one to a side note.
+  const side = (id) => !!ph?.side.has(id);
+  // A step with an arrow on to another step (or in from one) besides the one to a side note.
   const hasNext = (id) => inGraph.some((e) => e.from === id && !side(e.to));
   const hasPrev = (id) => inGraph.some((e) => e.to === id && !side(e.from));
+  const keyOf = (id) => (groupOf.get(id) ? `g:${graph.nodes.find((n) => n.id === id).group}` : `n:${id}`);
+  const members = (id) => graph.nodes.filter((n) => groupOf.get(n.id) === groupOf.get(id)).map((n) => nodes.get(n.id)).filter(Boolean);
+  const next = (x, y) => rowOf.get(keyOf(x)) === rowOf.get(keyOf(y)) && Math.abs(slot.get(keyOf(x)) - slot.get(keyOf(y))) === 1;
+  let track = 0;
   graph.edges.forEach((e, i) => {
     if (done.has(i) || e.from === e.to || !nodes.has(e.from) || !nodes.has(e.to)) return;
     const [a, b] = [nodes.get(e.from), nodes.get(e.to)];
     const [ga, gb] = [groupOf.get(e.from) || a, groupOf.get(e.to) || b];
     let points;
-    const members = (id) => graph.nodes.filter((n) => groupOf.get(n.id) === groupOf.get(id)).map((n) => nodes.get(n.id)).filter(Boolean);
-    if (side(e.to) && groupOf.get(e.from) && hasNext(e.from)) points = lane(a, ga, b, members(e.from));
-    else if (side(e.from) && groupOf.get(e.to) && hasPrev(e.to)) points = lane(b, gb, a, members(e.to)).reverse();
-    else points = across(a, b, ga, gb, blockBoxes);
+    if (!byBlock) points = across(a, b, ga, gb, blockBoxes);
+    else if (side(e.to) && groupOf.get(e.from) && hasNext(e.from) && next(e.from, e.to)) points = lane(a, ga, b, members(e.from));
+    else if (side(e.from) && groupOf.get(e.to) && hasPrev(e.to) && next(e.from, e.to)) points = lane(b, gb, a, members(e.to)).reverse();
+    else {
+      const [ra, rb] = [rowOf.get(keyOf(e.from)), rowOf.get(keyOf(e.to))];
+      // Straight across only from the last step of a group's last row, into the first step of its first row: the
+      // sides of other steps hold the arrows of the process, and the gaps beside groups those of the rows.
+      const last = (id, n) => {
+        const { rows: sr, at } = stepRows(members(id), n);
+        return at === sr.length - 1 && !sr[at].items.some((m) => m !== n && m.x > n.x);
+      };
+      const first = (id, n) => {
+        const { rows: sr, at } = stepRows(members(id), n);
+        return at === 0 && !sr[0].items.some((m) => m !== n && m.x < n.x);
+      };
+      const clear = !groupOf.get(e.from) || last(e.from, a);
+      const clearIn = !groupOf.get(e.to) || first(e.to, b);
+      const onward = (ra === rb && slot.get(keyOf(e.to)) > slot.get(keyOf(e.from))) || rb === ra + 1;
+      points = clear && clearIn && onward ? across(a, b, ga, gb, blockBoxes) : null;
+      if (!points) {
+        const port = (id, n, want) => portOf(n, groupOf.get(id) ? members(id) : null, groupOf.get(id) || null, rowOf.get(keyOf(id)), want, track);
+        points = channel(port(e.from, a, rb > ra ? 'down' : 'up'), port(e.to, b, ra > rb ? 'down' : 'up'), rows, blockBoxes, track++);
+      }
+    }
     edges.push({ from: e.from, to: e.to, label: e.label, points, labelBox: null });
   });
-  if (wrapAspect) placeLabels(edges, labelW);
+  if (wrapAspect) placeLabels(edges, labelW, [...nodes.values()]);
   // Arrows routed here can run outside the blocks: the size covers them.
   if (byBlock) ({ width, height } = fitBounds(nodes, groups, edges));
   pinNodes(graph, nodes, groups, edges);
@@ -247,67 +272,121 @@ export async function layout(graph, direction = 'RIGHT', wrapAspect = 0, groupWi
 }
 
 /** Wrapped layout: each arrow label sits on the middle of its arrow's longest segment. */
-function placeLabels(edges, labelW) {
+function placeLabels(edges, labelW, boxes = []) {
   const h = SIZE.edge * 1.25 + 4;
+  const placed = [];
+  const hits = (r, p, q) => Math.max(p[0], q[0]) > r.x && Math.min(p[0], q[0]) < r.x + r.w && Math.max(p[1], q[1]) > r.y && Math.min(p[1], q[1]) < r.y + r.h;
+  const overlap = (r, o) => r.x < o.x + o.w && o.x < r.x + r.w && r.y < o.y + o.h && o.y < r.y + r.h;
   for (const e of edges) {
     if (!e.label) continue;
-    let best = 0, len = -1;
-    for (let i = 0; i + 1 < e.points.length; i++) {
-      const [a, b] = [e.points[i], e.points[i + 1]];
-      const l = Math.abs(b[0] - a[0]) + Math.abs(b[1] - a[1]);
-      if (l > len) { len = l; best = i; }
-    }
-    const [a, b] = [e.points[best], e.points[best + 1]];
     const w = labelW(e);
-    e.labelBox = { x: (a[0] + b[0]) / 2 - w / 2, y: (a[1] + b[1]) / 2 - h / 2, w, h };
+    // Spots along the arrow, longest segments first, at the middle then a quarter from each end. The first spot
+    // clear of other arrows, other labels and shapes wins; with none clear, the middle of the longest segment.
+    const segs = e.points.slice(1).map((q, i) => [e.points[i], q]).sort((s1, s2) => len(s2) - len(s1));
+    let pick = null;
+    for (const [a, b] of segs) {
+      if (len([a, b]) < 24) continue;
+      for (const t of [0.5, 0.25, 0.75]) {
+        const c = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+        const r = { x: c[0] - w / 2, y: c[1] - h / 2, w, h };
+        const busy = edges.some((o) => o !== e && o.points.slice(1).some((q, i) => hits(r, o.points[i], q)))
+          || placed.some((o) => overlap(r, o)) || boxes.some((o) => overlap(r, o));
+        if (!busy) { pick = r; break; }
+      }
+      if (pick) break;
+    }
+    if (!pick) {
+      const [a, b] = segs[0];
+      pick = { x: (a[0] + b[0]) / 2 - w / 2, y: (a[1] + b[1]) / 2 - h / 2, w, h };
+    }
+    e.labelBox = pick;
+    placed.push(pick);
   }
+}
+
+function len([a, b]) {
+  return Math.abs(b[0] - a[0]) + Math.abs(b[1] - a[1]);
 }
 
 const GUTTER = 18;
 const BLOCK_GAP = 72;
 
 /**
- * A process in phases: its steps (every node but side notes) follow one another in one chain with no loop, the chain
- * passes through each group in one go, and it touches a group. A side note is a node in no group with a single arrow
- * (a database a step writes to, an actor who starts it). Returns the blocks (`g:<group>` for a group, `n:<id>` for a
- * node in no group) in the order they are drawn, side notes next to their step's block, or null.
+ * A process in phases: its steps (every node but side notes) mostly follow one long path (loops back, branches and
+ * skips allowed: the longest path without loops covers at least 70% of the steps), it touches a group, and its blocks
+ * (`g:<group>` for a group, `n:<id>` for a node in no group) can be put in an order that every forward arrow follows.
+ * A side note is a node in no group whose arrows all go out of it (an actor who starts the process) or all come into it
+ * (a database the steps write to). An architecture, where one thing fans out to many, is not a process.
+ * Returns {order: the blocks in the order they are drawn, side notes next to their first step's block; side: the side
+ * notes}, or null.
  */
 export function phases(graph, boxes, used) {
   if (!used.size) return null;
   const groupOf = new Map(graph.nodes.map((n) => [n.id, n.group && used.has(n.group) ? n.group : null]));
-  const links = graph.edges.filter((e) => e.from !== e.to && boxes.has(e.from) && boxes.has(e.to));
-  const degree = new Map();
-  for (const e of links) for (const id of [e.from, e.to]) degree.set(id, (degree.get(id) ?? 0) + 1);
-  const side = (id) => !groupOf.get(id) && degree.get(id) === 1;
+  const back = loopEdges(graph);
+  const links = graph.edges.map((e, i) => ({ ...e, i })).filter((e) => e.from !== e.to && boxes.has(e.from) && boxes.has(e.to));
+  const ins = new Map(), outs = new Map();
+  for (const e of links) { outs.set(e.from, (outs.get(e.from) ?? 0) + 1); ins.set(e.to, (ins.get(e.to) ?? 0) + 1); }
+  const side = new Set(graph.nodes.filter((n) => boxes.has(n.id) && !groupOf.get(n.id) && (ins.has(n.id) !== outs.has(n.id))).map((n) => n.id));
+  const steps = graph.nodes.filter((n) => boxes.has(n.id) && !side.has(n.id) && (ins.has(n.id) || outs.has(n.id))).map((n) => n.id);
+  if (steps.length < 2 || !steps.some((id) => groupOf.get(id))) return null;
+  const fwd = links.filter((e) => !back.has(e.i) && !side.has(e.from) && !side.has(e.to));
+  // One thing linked to three or more (side notes included) is an architecture, not a step of a process; and a
+  // short diagram fits without phases.
+  const fan = (id) => links.filter((e) => !back.has(e.i) && e.from === id).length > 2 || links.filter((e) => !back.has(e.i) && e.to === id && !side.has(e.from)).length > 2;
+  if (steps.length < 6 || steps.some(fan)) return null;
+  // Steps in an order every forward arrow follows (Kahn, ties in the order they were added).
+  const indeg = new Map(steps.map((id) => [id, 0]));
+  for (const e of fwd) indeg.set(e.to, indeg.get(e.to) + 1);
+  const topo = [];
+  const ready = steps.filter((id) => indeg.get(id) === 0);
+  while (ready.length) {
+    const id = ready.shift();
+    topo.push(id);
+    for (const e of fwd) if (e.from === id && indeg.set(e.to, indeg.get(e.to) - 1).get(e.to) === 0) ready.push(e.to);
+  }
+  if (topo.length !== steps.length) return null;
+  const longest = new Map();
+  for (const id of topo) {
+    const before = fwd.filter((e) => e.to === id).map((e) => longest.get(e.from));
+    longest.set(id, 1 + Math.max(0, ...before));
+  }
+  if (Math.max(...longest.values()) < 0.7 * steps.length) return null;
+  // The blocks, in an order every forward arrow between blocks follows, each as early as its first step.
   const block = (id) => (groupOf.get(id) ? `g:${groupOf.get(id)}` : `n:${id}`);
-  const next = new Map(), prev = new Map();
-  for (const e of links) {
-    if (side(e.from) || side(e.to)) continue;
-    if (next.has(e.from) || prev.has(e.to)) return null;
-    next.set(e.from, e.to);
-    prev.set(e.to, e.from);
-  }
-  const chained = [...new Set([...next.keys(), ...prev.keys()])];
-  const starts = chained.filter((id) => !prev.has(id));
-  if (starts.length !== 1) return null; // a loop, or more than one chain
-  const steps = [];
-  for (let id = starts[0]; id !== undefined; id = next.get(id)) steps.push(id);
-  if (steps.length !== chained.length || !steps.some((id) => groupOf.get(id))) return null;
+  const rank = new Map();
+  topo.forEach((id, k) => { if (!rank.has(block(id))) rank.set(block(id), k); });
+  const keys = [...rank.keys()];
+  const links2 = new Set(fwd.filter((e) => block(e.from) !== block(e.to)).map((e) => `${block(e.from)}>${block(e.to)}`));
+  const bin = new Map(keys.map((k) => [k, 0]));
+  for (const l of links2) { const t = l.split('>')[1]; bin.set(t, bin.get(t) + 1); }
   const order = [];
-  for (const id of steps) {
-    const b = block(id);
-    if (order[order.length - 1] === b) continue;
-    if (order.includes(b)) return null; // the chain leaves a group and comes back
-    order.push(b);
+  const open = keys.filter((k) => bin.get(k) === 0);
+  while (open.length) {
+    open.sort((p, q) => rank.get(p) - rank.get(q));
+    const k = open.shift();
+    order.push(k);
+    for (const l of links2) {
+      const [f, t] = l.split('>');
+      if (f === k && bin.set(t, bin.get(t) - 1).get(t) === 0) open.push(t);
+    }
   }
-  // Side notes beside their step's block: before it for an arrow into the step, after it for one out of it.
-  for (const e of links) {
-    if (side(e.from) && !side(e.to) && order.includes(block(e.to))) order.splice(order.indexOf(block(e.to)), 0, block(e.from));
-    else if (side(e.to) && !side(e.from) && order.includes(block(e.from))) order.splice(order.indexOf(block(e.from)) + 1, 0, block(e.to));
+  if (order.length !== keys.length) return null; // the process leaves a phase and comes back
+  // Side notes beside a step's block: a note the arrows leave just before its first step's block, one they reach just
+  // after its last step's block (a database written all along the process sits at its end).
+  const pos = new Map(topo.map((id, k) => [id, k]));
+  for (const n of graph.nodes) {
+    if (!side.has(n.id)) continue;
+    const anchors = links.filter((e) => e.from === n.id || e.to === n.id).map((e) => (e.from === n.id ? e.to : e.from)).filter((id) => pos.has(id));
+    if (!anchors.length) continue;
+    anchors.sort((p, q) => pos.get(p) - pos.get(q));
+    const anchor = outs.has(n.id) ? anchors[0] : anchors[anchors.length - 1];
+    const at = order.indexOf(block(anchor));
+    order.splice(outs.has(n.id) ? at : at + 1, 0, block(n.id));
   }
-  // Anything else (a node with no arrows, two side notes joined to each other) goes at the end.
+  // Anything else (a node with no arrows, notes joined only to each other) goes at the end.
   for (const n of graph.nodes) if (boxes.has(n.id) && !order.includes(block(n.id))) order.push(block(n.id));
-  return order;
+  return { order, side };
 }
 
 /**
@@ -363,7 +442,17 @@ function packBlocks(graph, nodes, groups, edges, aspect, order) {
     }
   });
   const blockBoxes = blocks.map((b) => (b.key.startsWith('g:') ? b.box : nodes.get(b.members[0])));
-  return { width: best.w, height: best.h, blockBoxes };
+  // The rows (top and bottom of each), the row of each block and its place in the order.
+  const rows = [], rowOf = new Map(), slot = new Map();
+  blocks.forEach((b, i) => {
+    const y = best.at[i][1];
+    if (!rows.length || rows[rows.length - 1].top !== y) rows.push({ top: y, bottom: y });
+    const r = rows[rows.length - 1];
+    r.bottom = Math.max(r.bottom, y + b.h);
+    rowOf.set(b.key, rows.length - 1);
+    slot.set(b.key, i);
+  });
+  return { width: best.w, height: best.h, blockBoxes, rows, rowOf, slot };
 }
 
 /**
@@ -374,17 +463,21 @@ function packBlocks(graph, nodes, groups, edges, aspect, order) {
  * `members`: the boxes of the steps in the group.
  */
 export function lane(step, group, note, members) {
-  const bottom = Math.max(...members.map((m) => m.y + m.h)), top = Math.min(...members.map((m) => m.y));
-  const onBottom = step.y + step.h >= bottom - 1, onTop = step.y <= top + 1;
-  const sx = step.x + step.w / 2, nx = note.x + note.w / 2, nmid = note.y + note.h / 2;
+  const { rows: sr, at } = stepRows(members, step);
+  const onBottom = at === sr.length - 1, onTop = at === 0;
+  let sx = step.x + step.w / 2;
+  const nx = note.x + note.w / 2, nmid = note.y + note.h / 2;
   const noteBelow = nmid >= step.y + step.h / 2;
   let sy, ly;
   if (onBottom && (noteBelow || !onTop)) [sy, ly] = [step.y + step.h, group.y + group.h + 2 * GUTTER];
-  else if (onTop) [sy, ly] = [step.y, group.y - 2 * GUTTER];
-  else {
-    // A middle row: the gap below it, above the middle, where the arrow on to the next row runs.
+  else if (onTop) {
+    [sy, ly] = [step.y, group.y - 2 * GUTTER];
+    // The first step on the top row: right of centre, clear of the group's title.
+    if (!sr[0].items.some((m) => m !== step && m.x < step.x)) sx = step.x + step.w * 0.75;
+  } else {
+    // A middle row: the gap below the row, above the middle, where the arrow on to the next row runs.
     sy = step.y + step.h;
-    ly = sy + (Math.min(...members.filter((m) => m.y >= sy).map((m) => m.y)) - sy) * 0.3;
+    ly = sr[at].bottom + (sr[at + 1].top - sr[at].bottom) * 0.3;
   }
   const start = [[sx, sy], [sx, ly]];
   // A note beside the group: down (or up) the side of the group, into the note's near side.
@@ -402,6 +495,78 @@ export function lane(step, group, note, members) {
   const ex = nx >= group.x + group.w / 2 ? group.x + group.w + 2 * GUTTER : group.x - 2 * GUTTER;
   const ty = below ? note.y - GUTTER : note.y + note.h + GUTTER;
   return [...start, [ex, ly], [ex, ty], [nx, ty], [nx, below ? note.y : note.y + note.h]];
+}
+
+const TRACKS = [10, 20, 28, 46, 62];
+
+/**
+ * The rows of steps in a group: steps whose boxes overlap in height share a row (ELK centres a small box beside a
+ * tall one or a diamond). Returns [{top, bottom}] from the top, and the row index of `n`.
+ */
+export function stepRows(members, n) {
+  const rows = [];
+  for (const m of [...members].sort((p, q) => p.y - q.y)) {
+    const r = rows[rows.length - 1];
+    if (r && m.y < r.bottom) { r.bottom = Math.max(r.bottom, m.y + m.h); r.items.push(m); }
+    else rows.push({ top: m.y, bottom: m.y + m.h, items: [m] });
+  }
+  return { rows, at: rows.findIndex((r) => r.items.includes(n)) };
+}
+
+/**
+ * Where an arrow between blocks leaves (or reaches) node `n`, for the channel router: points from the node's edge
+ * out to the space between rows of blocks, and which channel (the space above row r is channel r, below it r + 1) they
+ * end in. A node in no group: from its top or bottom. A step in a group (`group`, `members`): from its top on the
+ * group's top row, its bottom on the bottom row, or, on a middle row, down into the gap below its row and out of the
+ * group's side. `want`: 'up' or 'down', the way to the other end.
+ */
+export function portOf(n, members, group, row, want, track) {
+  // Arrows meeting one node leave or reach it a little apart, so that each keeps its own line.
+  const cx = n.x + n.w / 2 + [0, -14, 14, -28][track % 4];
+  if (!group) return want === 'down' ? { pts: [[cx, n.y + n.h]], c: row + 1 } : { pts: [[cx, n.y]], c: row };
+  const { rows: sr, at } = stepRows(members, n);
+  const onTop = at === 0, onBottom = at === sr.length - 1;
+  // From the top of the first step on the top row: right of centre, clear of the group's title.
+  const tx = sr[0].items.some((m) => m !== n && m.x < n.x) ? cx : n.x + n.w * 0.75;
+  if (onTop && (want === 'up' || !onBottom)) return { pts: [[tx, n.y]], c: row };
+  if (onBottom) return { pts: [[cx, n.y + n.h]], c: row + 1 };
+  // The gap below the step's row (not just below the step: a taller step may share the row).
+  const sy = sr[at].bottom;
+  const below = sr[at + 1].top;
+  // Above or below the middle of the gap, where the arrow on to the next row runs.
+  const gy = sy + (below - sy) * [0.25, 0.75][track % 2];
+  const ex = group.x - 2 * GUTTER;
+  return { pts: [[cx, n.y + n.h], [cx, gy], [ex, gy]], c: want === 'down' ? row + 1 : row };
+}
+
+/**
+ * An arrow between blocks that are not side by side, or that goes back: out of its source (`from`, a port), along
+ * the space between rows, round the left of everything if it changes rows, and into its target (`to`, a port).
+ * `track` keeps arrows apart: each runs on its own line.
+ */
+export function channel(from, to, rows, blockBoxes, track) {
+  const chY = (c) => {
+    const top = c === 0 ? rows[0].top - BLOCK_GAP : rows[c - 1].bottom;
+    return top + TRACKS[track % TRACKS.length];
+  };
+  const [p, q] = [from.pts[from.pts.length - 1], to.pts[to.pts.length - 1]];
+  const [ys, yt] = [chY(from.c), chY(to.c)];
+  const inward = [...to.pts].reverse();
+  if (from.c === to.c) return dedupe([...from.pts, [p[0], ys], [q[0], ys], ...inward]);
+  // Round the side of everything nearer the two ends.
+  const left = Math.min(...blockBoxes.map((b) => b.x)), right = Math.max(...blockBoxes.map((b) => b.x + b.w));
+  const off = 2 * GUTTER + 12 * track;
+  const mx = p[0] + q[0] < left + right ? left - off : right + off;
+  return dedupe([...from.pts, [p[0], ys], [mx, ys], [mx, yt], [q[0], yt], ...inward]);
+}
+
+function dedupe(points) {
+  const out = [];
+  for (const pt of points) {
+    const last = out[out.length - 1];
+    if (!last || Math.abs(last[0] - pt[0]) > 0.5 || Math.abs(last[1] - pt[1]) > 0.5) out.push(pt);
+  }
+  return out;
 }
 
 /**
@@ -436,7 +601,7 @@ export function across(a, b, ga, gb, others = []) {
     // Another block in between: over the top of the row instead of through it.
     const between = others.some((o) => o !== ga && o !== gb && o.x >= ga.x + ga.w && o.x + o.w <= gb.x && o.y < ga.y + ga.h && ga.y < o.y + o.h);
     if (between) {
-      const rx = ga.x + ga.w + GUTTER, ty = Math.min(ga.y, gb.y, ...others.filter((o) => o.x >= ga.x && o.x <= gb.x && o.y < ga.y + ga.h && ga.y < o.y + o.h).map((o) => o.y)) - GUTTER, lx = gb.x - GUTTER;
+      const rx = ga.x + ga.w + GUTTER, ty = Math.min(ga.y, gb.y, ...others.filter((o) => o.x >= ga.x && o.x <= gb.x && o.y < ga.y + ga.h && ga.y < o.y + o.h).map((o) => o.y)) - 1.5 * GUTTER, lx = gb.x - GUTTER;
       return [[a.x + a.w, ay], [rx, ay], [rx, ty], [lx, ty], [lx, by], [b.x, by]];
     }
     // Bend one gutter before b's block, like the arrows on to a later row, which keeps the middle of the gap for

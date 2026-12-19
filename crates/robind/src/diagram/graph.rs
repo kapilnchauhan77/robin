@@ -6,6 +6,7 @@
 //! `{"edge":{"from":"web","to":"api","label":"calls"}}` add an edge, or change its label
 //! `{"unedge":{"from":"web","to":"api"}}` remove an edge
 //! `{"group":{"id":"backend","label":"Backend"}}` add or rename a group
+//! `{"highlight":["api","db"]}` highlight exactly these nodes (`[]` removes the highlight)
 //! `{"title":"Photo Sharing App"}` the name of the whole system (drawn as the board's title, never as a node)
 //! `{"skip":true}` nothing to draw
 //!
@@ -21,6 +22,8 @@ pub const MAX_GROUPS: usize = 16;
 const MAX_ID: usize = 40;
 const MAX_LABEL: usize = 48;
 const MAX_WAITING: usize = 30;
+/// At most this many nodes are highlighted at once.
+pub const MAX_HIGHLIGHT: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -58,6 +61,9 @@ pub struct Node {
     /// The user renamed it on the board: the model's labels no longer apply.
     #[serde(skip)]
     pub user_label: bool,
+    /// Asked for ("Robin, highlight Payments"): drawn in a highlight colour until another highlight replaces it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub highlight: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -83,6 +89,8 @@ pub enum Op {
     Unedge { from: String, to: String },
     Group { id: String, label: String },
     Title { label: String },
+    /// Exactly these nodes are highlighted afterwards. Empty: no highlight.
+    Highlight { ids: Vec<String> },
     Skip,
 }
 
@@ -141,6 +149,25 @@ pub fn parse_op(v: &Value) -> Result<Op, String> {
         let from = clean_id(&s(e, "from").ok_or("unedge without from")?)?;
         let to = clean_id(&s(e, "to").ok_or("unedge without to")?)?;
         return Ok(Op::Unedge { from, to });
+    }
+    if let Some(h) = obj.get("highlight") {
+        let raw: Vec<&Value> = match h {
+            Value::Array(a) => a.iter().collect(),
+            Value::String(_) => vec![h],
+            Value::Null => vec![],
+            _ => return Err("bad highlight".into()),
+        };
+        // A bad id is skipped, not the whole op. Past MAX_HIGHLIGHT the rest are dropped.
+        let mut ids = Vec::new();
+        for id in raw.into_iter().filter_map(|v| v.as_str().and_then(|x| clean_id(x).ok())) {
+            if !ids.contains(&id) && ids.len() < MAX_HIGHLIGHT {
+                ids.push(id);
+            }
+        }
+        if ids.is_empty() && !matches!(h, Value::Null) && !h.as_array().is_some_and(Vec::is_empty) {
+            return Err("bad highlight".into());
+        }
+        return Ok(Op::Highlight { ids });
     }
     if let Some(t) = obj.get("title") {
         let raw = match t {
@@ -367,6 +394,7 @@ impl Graph {
                     group: group.clone().flatten(),
                     pin: None,
                     user_label: false,
+                    highlight: false,
                 });
                 self.release_waiting();
                 Ok(true)
@@ -435,6 +463,20 @@ impl Graph {
                 }
                 self.groups.push(Group { id: id.clone(), label: label.clone() });
                 Ok(true)
+            }
+            Op::Highlight { ids } => {
+                let want: HashSet<String> = ids.iter().filter_map(|id| self.resolve(id)).filter(|id| self.has_node(id)).collect();
+                if !ids.is_empty() && want.is_empty() {
+                    // Only names of things not on the board: keep the highlight that is there.
+                    return Ok(false);
+                }
+                let mut changed = false;
+                for n in &mut self.nodes {
+                    let on = want.contains(&n.id);
+                    changed |= n.highlight != on;
+                    n.highlight = on;
+                }
+                Ok(changed)
             }
             Op::Title { label } => {
                 if self.title.as_deref() == Some(label.as_str()) {
@@ -547,6 +589,14 @@ mod tests {
         assert_eq!(op(r#"{"edge":{"from":"a","to":"b","label":"reads"}}"#), Op::Edge { from: "a".into(), to: "b".into(), label: Some("reads".into()) });
         assert_eq!(op(r#"{"unedge":{"from":"a","to":"b"}}"#), Op::Unedge { from: "a".into(), to: "b".into() });
         assert_eq!(op(r#"{"group":{"id":"backend"}}"#), Op::Group { id: "backend".into(), label: "Backend".into() });
+        assert_eq!(op(r#"{"highlight":["Pay ments","db","db"]}"#), Op::Highlight { ids: vec!["pay_ments".into(), "db".into()] });
+        assert_eq!(op(r#"{"highlight":"db"}"#), Op::Highlight { ids: vec!["db".into()] });
+        assert_eq!(op(r#"{"highlight":[]}"#), Op::Highlight { ids: vec![] });
+        assert!(parse_op(&serde_json::json!({"highlight": 3})).is_err());
+        assert_eq!(op(r#"{"highlight":["pay","",null,7]}"#), Op::Highlight { ids: vec!["pay".into()] });
+        assert!(parse_op(&serde_json::json!({"highlight": [""]})).is_err());
+        let Op::Highlight { ids } = op(r#"{"highlight":["a","b","c","d","e","f","g","h","i"]}"#) else { panic!() };
+        assert_eq!(ids.len(), MAX_HIGHLIGHT);
         assert_eq!(op(r#"{"skip":true}"#), Op::Skip);
         assert_eq!(op(r#"```json {"skip":true}"#), Op::Skip);
         assert_eq!(op(r#"{"skip":true},"#), Op::Skip);
@@ -712,5 +762,34 @@ mod tests {
             g.apply(&Op::Group { id: format!("g{i}"), label: "x".into() }).unwrap();
         }
         assert!(g.apply(&Op::Group { id: "g_more".into(), label: "x".into() }).is_err());
+    }
+
+    #[test]
+    fn highlight_marks_exactly_the_named_nodes() {
+        let mut g = Graph::default();
+        for l in [r#"{"node":{"id":"pay","label":"Payments"}}"#, r#"{"node":{"id":"orders","label":"Orders"}}"#, r#"{"node":{"id":"db","label":"Database","kind":"store"}}"#] {
+            g.apply(&op(l)).unwrap();
+        }
+        let lit = |g: &Graph| g.nodes.iter().filter(|n| n.highlight).map(|n| n.id.clone()).collect::<Vec<_>>();
+        assert!(g.apply(&op(r#"{"highlight":["pay"]}"#)).unwrap());
+        assert_eq!(lit(&g), vec!["pay"]);
+        assert!(!g.apply(&op(r#"{"highlight":["pay"]}"#)).unwrap());
+        // a new highlight replaces the old one
+        assert!(g.apply(&op(r#"{"highlight":["orders","db"]}"#)).unwrap());
+        assert_eq!(lit(&g), vec!["orders", "db"]);
+        // names not on the board keep what is there
+        assert!(!g.apply(&op(r#"{"highlight":["ledger"]}"#)).unwrap());
+        assert_eq!(lit(&g), vec!["orders", "db"]);
+        // a second name for a drawn node is followed
+        g.apply(&op(r#"{"node":{"id":"database","label":"Database"}}"#)).unwrap();
+        assert!(g.apply(&op(r#"{"highlight":["database"]}"#)).unwrap());
+        assert_eq!(lit(&g), vec!["db"]);
+        // shown to the board and the model, and only when on
+        let j = g.to_json();
+        assert_eq!(j["nodes"][2]["highlight"], true);
+        assert!(j["nodes"][0].get("highlight").is_none());
+        assert_eq!(g.to_model_json()["nodes"][2]["highlight"], true);
+        assert!(g.apply(&op(r#"{"highlight":[]}"#)).unwrap());
+        assert!(lit(&g).is_empty());
     }
 }

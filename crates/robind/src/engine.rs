@@ -171,7 +171,40 @@ fn board_intent(cmd: &str, labels: &[String]) -> Option<BoardIntent> {
     let first = c.split_whitespace().next().unwrap_or("");
     let names_shape = labels.iter().any(|l| l.len() >= 3 && has_words(c, l));
     let names_noun = c.split_whitespace().any(|w| BOARD_NOUNS.contains(&w));
-    (DRAW_VERBS.contains(&first) || names_shape || (POINT_VERBS.contains(&first) && names_noun)).then_some(BoardIntent::Draw)
+    // "Highlight the database" with "Postgres Database" on the board: one word of a label is enough for these, unless
+    // the words name a control on the screen ("highlight the login button" with "Login Page" on the board).
+    let ui = c.split_whitespace().any(|w| UI_NOUNS.contains(&w));
+    let names_part = MARK_VERBS.contains(&first) && !ui && (names_label_word(c, labels) || REFS.contains(&c[first.len()..].trim()));
+    (DRAW_VERBS.contains(&first) || names_shape || names_part || unhighlight(c) || (POINT_VERBS.contains(&first) && names_noun))
+        .then_some(BoardIntent::Draw)
+}
+
+/// Verbs that only change how a shape looks: with one word of a board label they are about the board.
+const MARK_VERBS: &[&str] = &["highlight", "circle", "select"];
+/// Words for the thing just talked about: "highlight it" while drawing is about the board.
+const REFS: &[&str] = &["it", "that", "that one", "them", "those", "both"];
+/// Controls on the screen: with one of these the words are about the screen, whatever the board says.
+const UI_NOUNS: &[&str] = &[
+    "button", "buttons", "field", "fields", "menu", "menus", "icon", "icons", "tab", "tabs", "link", "links", "checkbox",
+    "toggle", "dropdown", "input", "toolbar", "sidebar", "window", "dialog", "popup", "scrollbar",
+];
+
+/// "Clear the highlight", "stop highlighting", "unhighlight it": takes the highlight off the board.
+fn unhighlight(c: &str) -> bool {
+    let mut w = c.split_whitespace();
+    let first = w.next().unwrap_or("");
+    let names = |x: &str| matches!(x, "highlight" | "highlights" | "highlighting" | "highlighted");
+    matches!(first, "unhighlight" | "dehighlight")
+        || (matches!(first, "clear" | "remove" | "stop" | "turn" | "take" | "drop" | "undo" | "cancel" | "lose" | "get") && w.any(names))
+}
+
+/// True when a word of a board label (2+ letters, so "DB" and "UI" count, not a filler) is in `c`.
+fn names_label_word(c: &str, labels: &[String]) -> bool {
+    const FILLERS: &[&str] = &[
+        "the", "and", "for", "our", "with", "from", "into", "of", "to", "in", "on", "an", "my", "at", "by", "or", "is", "it",
+        "me", "us", "we", "you", "your", "this", "that",
+    ];
+    labels.iter().flat_map(|l| l.split_whitespace()).any(|w| w.len() >= 2 && !FILLERS.contains(&w) && has_words(c, w))
 }
 
 /// Drawing verbs that make an order of words not said to Robin, while drawing. Narrower than DRAW_VERBS: "make sure",
@@ -1502,7 +1535,7 @@ mod tests {
         let o = e.on_transcript(60_400.0, &tr(4, "Robin, highlight the Payments box.", true, Some(59_900.0), 60_400.0));
         assert!(looks(&o).is_empty());
         assert_eq!(requests(&o), vec!["highlight the payments box"]);
-        for (n, text) in [(5, "Robin, circle the orders DB."), (6, "Robin, show me the Payments node."), (7, "Robin, find the box for orders DB."), (8, "Robin, make Payments red."), (9, "Robin, connect Payments to the orders DB."), (10, "Robin, delete the arrow.")] {
+        for (n, text) in [(5, "Robin, circle the orders DB."), (6, "Robin, show me the Payments node."), (7, "Robin, find the box for orders DB."), (8, "Robin, make Payments red."), (9, "Robin, connect Payments to the orders DB."), (10, "Robin, delete the arrow."), (11, "Robin, highlight the DB."), (12, "Robin, highlight orders.")] {
             let o = e.on_transcript(80_000.0 + n as f64 * 20_000.0, &tr(n, text, true, Some(79_900.0 + n as f64 * 20_000.0), 80_000.0 + n as f64 * 20_000.0));
             assert_eq!(requests(&o).len(), 1, "{text}: {o:?}");
             assert!(looks(&o).is_empty(), "{text}");
@@ -1527,5 +1560,31 @@ mod tests {
         let o = e.on_transcript(1_000_000.0, &tr(40, "Robin, clear.", true, Some(999_900.0), 1_000_000.0));
         assert!(!o.iter().any(|x| matches!(x, Out::Diagram(_))));
         assert_eq!(looks(&o), vec![&crate::look::Hook::Clear]);
+    }
+
+    #[test]
+    fn highlighting_a_thing_not_on_the_board_is_a_screen_question() {
+        let mut e = eng();
+        e.set_drawing(true);
+        e.set_board_labels(&["Postgres Database".into(), "Our API".into()]);
+        let o = e.on_transcript(1000.0, &tr(1, "Robin, highlight the database.", true, Some(900.0), 1000.0));
+        assert_eq!(requests(&o), vec!["highlight the database"]);
+        let o = e.on_transcript(20_000.0, &tr(2, "Robin, highlight the export button.", true, Some(19_900.0), 20_000.0));
+        assert!(requests(&o).is_empty());
+        assert!(matches!(looks(&o)[..], [crate::look::Hook::Ask { question: Some(_), .. }]));
+        // "our" is a filler: it names nothing
+        let o = e.on_transcript(40_000.0, &tr(3, "Robin, highlight our menu.", true, Some(39_900.0), 40_000.0));
+        assert!(requests(&o).is_empty());
+        // a control on the screen whose name shares a word with a box: the screen
+        e.set_board_labels(&["Login Page".into(), "HR Sends Welcome Email".into()]);
+        for (n, t) in [(4, "Robin, highlight the login button."), (5, "Robin, circle the email field.")] {
+            let o = e.on_transcript(60_000.0 + n as f64 * 20_000.0, &tr(n, t, true, Some(59_900.0 + n as f64 * 20_000.0), 60_000.0 + n as f64 * 20_000.0));
+            assert!(requests(&o).is_empty(), "{t}");
+        }
+        // taking the highlight off, and "highlight it": the board
+        for (n, t) in [(10, "Robin, clear the highlight."), (11, "Robin, stop highlighting."), (12, "Robin, unhighlight it."), (13, "Robin, highlight it."), (14, "Robin, highlight the login page.")] {
+            let o = e.on_transcript(300_000.0 + n as f64 * 20_000.0, &tr(n, t, true, Some(299_900.0 + n as f64 * 20_000.0), 300_000.0 + n as f64 * 20_000.0));
+            assert_eq!(requests(&o).len(), 1, "{t}: {o:?}");
+        }
     }
 }

@@ -13,6 +13,9 @@ const STYLE = {
   note: { type: 'rectangle', stroke: '#e0b400', fill: '#fff9db', round: 3, dashed: true, width: 1 },
 };
 
+// A node someone asked to highlight ("Robin, highlight Payments"): same shape, louder colours and outline.
+export const HIGHLIGHT = { stroke: '#e03131', fill: '#ffec99', width: 4 }; // a stroke no kind uses
+
 const rnd = () => Math.floor(Math.random() * 2 ** 31);
 const safe = (s) => String(s).replace(/[^a-zA-Z0-9_-]/g, '_');
 export const ids = {
@@ -47,6 +50,7 @@ function text(prev, id, s, x, y, w, h, size, more) {
 export function buildElements(graph, lay, prev) {
   const groups = [], arrows = [], shapes = [], texts = [];
   const kindOf = new Map(graph.nodes.map((n) => [n.id, n.kind]));
+  const lit = new Set(graph.nodes.filter((n) => n.highlight).map((n) => n.id));
   const bound = new Map(); // shape id -> boundElements
 
   for (const [gid, g] of lay.groups) {
@@ -62,8 +66,10 @@ export function buildElements(graph, lay, prev) {
   for (const [nid, b] of lay.nodes) {
     const st = STYLE[kindOf.get(nid)] ?? STYLE.box;
     const sid = ids.node(nid), tid = ids.nodeText(nid);
+    const hl = lit.has(nid);
     shapes.push(base(prev, sid, st.type, b.x, b.y, b.w, b.h, {
-      strokeColor: st.stroke, backgroundColor: st.fill, strokeWidth: st.width ?? 2, strokeStyle: st.dashed ? 'dashed' : 'solid',
+      strokeColor: hl ? HIGHLIGHT.stroke : st.stroke, backgroundColor: hl ? HIGHLIGHT.fill : st.fill,
+      strokeWidth: hl ? HIGHLIGHT.width : st.width ?? 2, strokeStyle: st.dashed && !hl ? 'dashed' : 'solid',
       roundness: st.round ? { type: st.round } : null,
     }));
     bound.set(sid, [{ type: 'text', id: tid }]);

@@ -62,7 +62,7 @@ final class Ears: @unchecked Sendable {
 
     // Kept for the whole session so the analyzer is not torn down when run() returns.
     private var analyzer: SpeechAnalyzer?
-    private var transcriber: SpeechTranscriber?
+    private var transcriber: DictationTranscriber?
     private var inputCont: AsyncStream<AnalyzerInput>.Continuation?
     private var reader: Task<Void, Never>?
     private var format: AVAudioFormat?
@@ -120,9 +120,10 @@ final class Ears: @unchecked Sendable {
     /// Checks the en-US speech model (downloads it if needed), then builds analyzer + reader and keeps them on self.
     private func prepareAnalyzer() async -> Bool {
         let loc = Locale(identifier: "en-US")
-        let tr = SpeechTranscriber(locale: loc, transcriptionOptions: [],
-                                   reportingOptions: [.volatileResults, .fastResults], attributeOptions: [])
-        let installed = await SpeechTranscriber.installedLocales
+        // DictationTranscriber, not SpeechTranscriber: only it honours AnalysisContext.contextualStrings
+        // (measured: "Excalidraw" heard as "Excalidra"/"Excalibur" by SpeechTranscriber with or without context).
+        let tr = DictationTranscriber(locale: loc, preset: .progressiveShortDictation)
+        let installed = await DictationTranscriber.installedLocales
         do {
             if let req = try await AssetInventory.assetInstallationRequest(supporting: [tr]) {
                 log("speech model download needed (installed=\(isInstalled(loc, Set(installed))))")
@@ -138,6 +139,8 @@ final class Ears: @unchecked Sendable {
             log("no analyzer format"); onStatus?("Speech model unavailable"); return false
         }
         let an = SpeechAnalyzer(modules: [tr])
+        do { try await an.setContext(Vocabulary.context()) }
+        catch { log("vocabulary context failed: \(error.localizedDescription)") }
         let (stream, cont) = AsyncStream<AnalyzerInput>.makeStream()
         do { try await an.start(inputSequence: stream) }
         catch { log("analyzer start failed: \(error.localizedDescription)"); onStatus?("Speech model unavailable"); return false }

@@ -16,6 +16,7 @@ export async function openCanvas(): Promise<{ paste(json: string): Promise<void>
     await page.evaluate((x) => navigator.clipboard.writeText(x), t);
     await page.keyboard.press('ControlOrMeta+V');
     await page.keyboard.press('Escape');   // drop the selection the paste leaves
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));   // drawn, not just queued
   };
   await page.goto('https://excalidraw.com', { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('canvas.interactive', { timeout: 30_000 });
@@ -28,8 +29,8 @@ export async function openCanvas(): Promise<{ paste(json: string): Promise<void>
   await page.mouse.move(740, 470);   // every later paste is centred here
   return {
     paste,
-    count: () => page.evaluate(() => (JSON.parse(localStorage.getItem('excalidraw') ?? '[]') as { isDeleted?: boolean; opacity?: number }[])
-      .filter((e) => !e.isDeleted && e.opacity !== 0).length),
+    count: async () => { await page.waitForTimeout(600); return page.evaluate(() => (JSON.parse(localStorage.getItem('excalidraw') ?? '[]') as { isDeleted?: boolean; opacity?: number; type: string; containerId?: string }[])
+      .filter((e) => !e.isDeleted && e.opacity !== 0 && !(e.type === 'text' && e.containerId)).length); },   // a box's own label is not counted
     shot: async (file) => { await page.screenshot({ path: file }); },
     close: () => browser.close(),
   };

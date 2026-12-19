@@ -14,21 +14,39 @@ Grid: col 0-5 left to right, row 0-5 top to bottom; each cell holds one box. Put
 Ignore small talk and anything unrelated to the topic being diagrammed: reply {"skip":true}.
 Draw only what was actually said. Labels are 1-4 words. At most 5 ops per reply. Never repeat an id you already used. Emit the most important op first.`;
 
+/** The user's environment minus every way the CLI could pick up an API key instead of the subscription. */
+function subscriptionEnv() {
+  const env = { ...process.env };
+  for (const k of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX']) delete env[k];
+  return env;
+}
+
 export class Brain {
   private proc = spawn('claude', ['-p', '--model', process.env.ROBIN_MODEL ?? 'haiku', '--effort', 'low', '--system-prompt', SYSTEM, '--tools', '',
     '--settings', '{"disableAllHooks":true}', '--strict-mcp-config', '--disable-slash-commands', '--no-session-persistence',
     '--input-format', 'stream-json', '--output-format', 'stream-json', '--include-partial-messages', '--verbose'],
-    { env: { ...process.env, ANTHROPIC_API_KEY: '' }, stdio: ['pipe', 'pipe', 'inherit'] });
+    { env: subscriptionEnv(), stdio: ['pipe', 'pipe', 'inherit'] });
   private onOp?: (op: Op) => void;
   private onDone?: () => void;
   private onFirstToken?: () => void;
+  private onFail?: (e: Error) => void;
   private line = '';
-  busy = false;
+  skips = 0;
+  badLines = 0;
+  /** Resolves once the CLI says which credential it uses; rejects unless it is the subscription. */
+  ready: Promise<void>;
 
   constructor() {
+    let ok!: () => void, bad!: (e: Error) => void;
+    this.ready = new Promise((a, b) => { ok = a; bad = b; });
+    this.ready.catch(() => {});
+    this.proc.on('exit', (code) => { const e = new Error(`claude exited (${code})`); bad(e); this.onFail?.(e); });
     readline.createInterface({ input: this.proc.stdout! }).on('line', (raw) => {
       let ev: any;
       try { ev = JSON.parse(raw); } catch { return; }
+      if (ev.type === 'system' && ev.subtype === 'init') {
+        if (ev.apiKeySource === 'none') ok(); else { bad(new Error(`claude is using an API key (${ev.apiKeySource}), not the subscription`)); this.proc.kill(); }
+      }
       const delta = ev.type === 'stream_event' && ev.event?.type === 'content_block_delta' ? ev.event.delta?.text : undefined;
       if (typeof delta === 'string') {
         this.onFirstToken?.(); this.onFirstToken = undefined;
@@ -36,22 +54,31 @@ export class Brain {
         let i;
         while ((i = this.line.indexOf('\n')) >= 0) { this.emit(this.line.slice(0, i)); this.line = this.line.slice(i + 1); }
       }
-      if (ev.type === 'result') { this.emit(this.line); this.line = ''; this.busy = false; this.onDone?.(); }
+      if (ev.type === 'result') { this.emit(this.line); this.line = ''; this.onDone?.(); }
     });
   }
 
   private emit(s: string) {
     const t = s.trim().replace(/^```\w*|```$/g, '');
     if (!t.startsWith('{')) return;
-    try { this.onOp?.(JSON.parse(t)); } catch { /* half a line: ignore */ }
+    let op: Op;
+    try { op = JSON.parse(t); } catch { this.badLines++; return; }
+    if ('skip' in op) this.skips++; else this.onOp?.(op);
   }
 
   /** Sends what was heard; ops arrive through onOp as they stream. Resolves when the reply ends. */
   hear(text: string, onOp: (op: Op) => void, onFirstToken: () => void): Promise<void> {
-    this.busy = true;
     this.onOp = onOp; this.onFirstToken = onFirstToken;
     this.proc.stdin!.write(JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: `Heard: ${text}` }] } }) + '\n');
-    return new Promise((r) => { this.onDone = r; });
+    return new Promise((r, j) => { this.onDone = r; this.onFail = j; });
+  }
+
+  /** Starts the session (the CLI reports its credential only once a message arrives) and checks it is the subscription. */
+  async warm() {
+    const reply = this.hear('(nothing yet; reply {"skip":true})', () => {}, () => {});
+    await this.ready;
+    await reply;
+    this.skips = 0;
   }
 
   close() { this.proc.stdin!.end(); this.proc.kill(); }

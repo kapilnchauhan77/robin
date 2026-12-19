@@ -9,6 +9,7 @@ const RATE = 16000, FRAME = 320;   // 20 ms of 16-bit mono
 const QUIET_MS = 500, MIN_SPEECH_MS = 300;
 
 export interface Utterance { text: string; endedAt: number; transcribedAt: number }
+export const dropped = { short: 0, empty: 0 };
 
 function pcmSource(wav?: string): NodeJS.ReadableStream {
   const args = wav
@@ -31,11 +32,23 @@ function transcribe(pcm: Buffer): Promise<string> {
   return new Promise((resolve) => execFile('hex', ['transcribe', f], { timeout: 20_000 }, (_e, out) => { fs.rm(f, () => {}); resolve(String(out ?? '').trim()); }));
 }
 
+/** Resolves once the source has ended and every utterance has been transcribed and delivered, in order. */
 export function listen(onUtterance: (u: Utterance) => void, wav?: string): Promise<void> {
   const src = pcmSource(wav);
   let buf = Buffer.alloc(0), speech: Buffer[] = [], spoke = 0, quiet = 0, floor = 0.01;
+  let delivered = Promise.resolve();   // transcripts run in parallel but are handed on in speaking order
+  const cut = (endedAt: number) => {
+    const pcm = Buffer.concat(speech), long = spoke >= MIN_SPEECH_MS;
+    speech = []; spoke = 0; quiet = 0;
+    if (!long) { dropped.short++; return; }
+    const text = transcribe(pcm);
+    delivered = delivered.then(() => text).then((t) => {
+      if (t) onUtterance({ text: t, endedAt, transcribedAt: performance.now() }); else dropped.empty++;
+    });
+  };
   return new Promise((done) => {
     src.on('data', (chunk: Buffer) => {
+      const arrived = performance.now();
       buf = Buffer.concat([buf, chunk]);
       while (buf.length >= FRAME * 2) {
         const frame = buf.subarray(0, FRAME * 2); buf = buf.subarray(FRAME * 2);
@@ -46,14 +59,13 @@ export function listen(onUtterance: (u: Utterance) => void, wav?: string): Promi
         if (!loud) floor = floor * 0.995 + rms * 0.005;
         if (loud || spoke) speech.push(Buffer.from(frame));
         if (loud) { spoke += 20; quiet = 0; } else if (spoke) quiet += 20;
-        if (spoke && quiet >= QUIET_MS) {
-          const endedAt = performance.now() - QUIET_MS;   // when the speaking stopped
-          const pcm = Buffer.concat(speech); const long = spoke >= MIN_SPEECH_MS;
-          speech = []; spoke = 0; quiet = 0;
-          if (long) transcribe(pcm).then((text) => { if (text) onUtterance({ text, endedAt, transcribedAt: performance.now() }); });
-        }
+        // This frame was played (buf.length / 2 / RATE) s before the chunk arrived; speech stopped QUIET_MS before it.
+        if (spoke && quiet >= QUIET_MS) cut(arrived - (buf.length / 2 / RATE) * 1000 - QUIET_MS);
       }
     });
-    src.on('end', () => setTimeout(done, 1500));
+    src.on('end', () => {
+      if (spoke) cut(performance.now() - quiet);   // speech still going when the input ended
+      delivered.then(() => done());
+    });
   });
 }

@@ -1,1 +1,1 @@
-{ "name": "robin-spike", "private": true, "type": "module", "scripts": { "start": "node src/main.ts" }, "dependencies": { "playwright-core": "*" } }
+{"name":"robin-spike","private":true,"type":"module","scripts":{"start":"node src/main.ts"},"dependencies":{"playwright-core":"*"},"devDependencies":{"@types/node":"^24.19.5","typescript":"^5.9.3"}}

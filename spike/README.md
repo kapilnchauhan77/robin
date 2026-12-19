@@ -11,17 +11,26 @@ node src/main.ts path/to/conversation.wav   # or no argument for the live mic
 
 Needs `hex`, `ffmpeg` and the `claude` CLI signed in. The headless browser has its own clipboard, so your clipboard is never touched. `ROBIN_SHOW=1` shows the browser but then uses your real clipboard.
 
-## Results (19 Dec 2026, M-series Mac)
+## Results (19 Dec 2026, Apple silicon Mac)
 
-Input: a 97 s two-voice conversation made with macOS `say`, 18 utterances, 3 of them off-topic. This is synthetic speech, not people talking live.
+Input: a 97 s two-voice conversation made with macOS `say`: 18 utterances, 3 of them off-topic (coffee, a football game). This is synthetic speech, not people talking live. Every number below is printed by `src/main.ts`. Percentiles are nearest-rank. Speech end is taken from the audio frame where speaking stopped. "Drawn" is stamped after Excalidraw renders the paste.
 
-| Stage | p50 | p95 |
+Two runs of the same file, after the review fixes:
+
+| Stage | Run A p50 / p95 | Run B p50 / p95 |
 |---|---|---|
-| Speech end → transcript (includes the 500 ms end-of-speech wait) | 0.74 s | 0.81 s |
-| Speech end → first model token | 1.65 s | 1.94 s |
-| Speech end → shape on the canvas | 1.98 s | 2.07 s |
-| One paste into Excalidraw | ~55 ms | |
+| Speech end → transcript (includes the 500 ms end-of-speech wait), n=18 | 0.75 / 0.81 s | 0.75 / 0.84 s |
+| Speech end → first model token, n=18 | 1.35 / 1.41 s | 1.67 / 2.21 s |
+| Speech end → drawn on the canvas, n=15 | 1.52 / 1.61 s | 1.88 / 2.45 s |
+| One paste into Excalidraw | | 0.05 / 0.07 s (n=34) |
 
-All 3 off-topic utterances (coffee, a football game) were skipped. The other 15 produced a 13-box diagram with notes and arrows. The earlier prototype took 30 to 140 s for one shape.
+Both runs skipped all 3 off-topic utterances and none of the on-topic ones. There were no failed turns, unparsable lines, rejected ops or dropped utterances. Run B drew 40 shapes (boxes, notes and arrows): [result.png](result.png). For comparison, the earlier prototype took 30 to 140 s to draw one shape.
 
-Not yet tested: the live microphone path, real people talking over each other, and the native-app paste into a browser the user owns.
+The run refuses to start unless the `claude` CLI reports `apiKeySource: none`, which means it is on the subscription.
+
+## Limits
+
+- Model time varies from run to run by about 0.3 to 0.8 s at p95.
+- The one session keeps the whole conversation, so turns will slow down as a talk gets longer. 97 s does not show this.
+- Some arrows still cross boxes. Layout is the model's choice on a fixed grid.
+- Not yet tested: the live microphone, people talking over each other, drawing in a browser the user owns.

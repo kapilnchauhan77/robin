@@ -1,0 +1,184 @@
+import AppKit
+
+private func hex(_ v: UInt32, _ a: CGFloat = 1) -> NSColor {
+    NSColor(srgbRed: CGFloat(v >> 16 & 255) / 255, green: CGFloat(v >> 8 & 255) / 255,
+            blue: CGFloat(v & 255) / 255, alpha: a)
+}
+
+/// The visible identity: a small dark-glass capsule under the notch / menu bar.
+@MainActor
+final class PresenceMark {
+    private let height: CGFloat = 30
+    private let panel: NSPanel
+    private let effect = NSVisualEffectView()
+    private let border = NSView()
+    private let content = NSView()
+    private let dot = CALayer()
+    private let arc = CAShapeLayer()
+    private let label = NSTextField(labelWithString: "")
+    private var shown = false
+    private var gen = 0
+    private var currentLabel = ""
+    private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+
+    init() {
+        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 30, height: 30),
+                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.level = .statusBar
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+        panel.ignoresMouseEvents = true
+        panel.hasShadow = false
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.sharingType = ProcessInfo.processInfo.environment["ROBIN_PANEL_CAPTURABLE"] == "1" ? .readOnly : .none
+        panel.alphaValue = 0
+
+        effect.material = .hudWindow
+        effect.appearance = NSAppearance(named: .darkAqua)
+        effect.state = .active
+        effect.blendingMode = .behindWindow
+        effect.wantsLayer = true
+        effect.layer?.cornerRadius = height / 2
+        effect.layer?.masksToBounds = true
+        effect.autoresizingMask = [.width, .height]
+        effect.frame = NSRect(x: 0, y: 0, width: 30, height: height)
+
+        border.wantsLayer = true
+        border.layer?.cornerRadius = height / 2
+        border.layer?.borderWidth = 1
+        border.layer?.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
+        border.autoresizingMask = [.width, .height]
+        border.frame = effect.bounds
+
+        content.wantsLayer = true
+        content.frame = effect.bounds
+        dot.bounds = CGRect(x: 0, y: 0, width: 8, height: 8)
+        dot.cornerRadius = 4
+        content.layer?.addSublayer(dot)
+        arc.bounds = CGRect(x: 0, y: 0, width: 18, height: 18)
+        arc.path = {
+            let p = CGMutablePath()
+            p.addArc(center: CGPoint(x: 9, y: 9), radius: 7, startAngle: 0, endAngle: .pi * 1.5, clockwise: false)
+            return p
+        }()
+        arc.fillColor = nil
+        arc.strokeColor = hex(0x6FE3A0).cgColor
+        arc.lineWidth = 1.5
+        arc.lineCap = .round
+        arc.isHidden = true
+        content.layer?.addSublayer(arc)
+
+        var font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        if let d = font.fontDescriptor.withDesign(.rounded), let f = NSFont(descriptor: d, size: 13) { font = f }
+        label.font = font
+        label.textColor = NSColor.white.withAlphaComponent(0.92)
+        label.lineBreakMode = .byClipping
+        label.isHidden = true
+        content.addSubview(label)
+
+        effect.addSubview(content)
+        effect.addSubview(border)
+        panel.contentView = effect
+    }
+
+    func apply(state: String, label text: String?) {
+        if state == "idle" { hide(); return }
+        let colorFor: [String: UInt32] = ["listening": 0xD7263D, "heard": 0xE9B949, "acting": 0x1F7A4D,
+                                           "done": 0x2FB36A, "error": 0xD7263D]
+        guard let c = colorFor[state] else { return }
+        switch state {
+        case "listening": currentLabel = ""
+        case "heard", "error": currentLabel = String((text ?? "").prefix(40))
+        default: if let t = text { currentLabel = String(t.prefix(40)) }
+        }
+        let hasLabel = !currentLabel.isEmpty
+        label.stringValue = currentLabel
+        label.isHidden = !hasLabel
+        label.textColor = state == "error" ? hex(0xFF8A8A) : NSColor.white.withAlphaComponent(0.92)
+
+        var labelW: CGFloat = 0
+        let lh: CGFloat = ceil(label.intrinsicContentSize.height)
+        if hasLabel { labelW = ceil(label.intrinsicContentSize.width) }
+        let w: CGFloat = hasLabel ? 10 + 8 + 8 + labelW + 14 : 30
+        let dotX: CGFloat = hasLabel ? 14 : 15
+        label.frame = NSRect(x: 26, y: (height - lh) / 2, width: labelW + 2, height: lh)
+        content.frame = NSRect(x: 0, y: 0, width: w, height: height)
+
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.15)
+        dot.position = CGPoint(x: dotX, y: height / 2)
+        dot.backgroundColor = hex(c).cgColor
+        arc.position = dot.position
+        arc.isHidden = state != "acting"
+        CATransaction.commit()
+
+        dot.removeAnimation(forKey: "pulse")
+        arc.removeAnimation(forKey: "spin")
+        if state == "listening" && !reduceMotion {
+            let a = CABasicAnimation(keyPath: "opacity")
+            a.fromValue = 0.5; a.toValue = 1.0; a.duration = 0.6
+            a.autoreverses = true; a.repeatCount = .infinity
+            a.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            dot.add(a, forKey: "pulse")
+        }
+        if state == "acting" && !reduceMotion {
+            let a = CABasicAnimation(keyPath: "transform.rotation.z")
+            a.fromValue = 0; a.toValue = -2 * Double.pi; a.duration = 0.9; a.repeatCount = .infinity
+            arc.add(a, forKey: "spin")
+        }
+        show(width: w)
+    }
+
+    private func frame(width: CGFloat) -> NSRect {
+        guard let s = NSScreen.main else { return NSRect(x: 0, y: 0, width: width, height: height) }
+        let top = s.safeAreaInsets.top > 0 ? s.frame.maxY - s.safeAreaInsets.top - 6 : s.visibleFrame.maxY - 6
+        return NSRect(x: (s.frame.midX - width / 2).rounded(), y: top - height, width: width, height: height)
+    }
+
+    private func show(width: CGFloat) {
+        gen += 1
+        let target = frame(width: width)
+        if !shown {
+            shown = true
+            var start = target
+            if !reduceMotion { start.origin.y += 4 }
+            panel.setFrame(start, display: true)
+            panel.alphaValue = 0
+            panel.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.2
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().alphaValue = 1
+                panel.animator().setFrame(target, display: true)
+            }
+        } else {
+            panel.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.18
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().alphaValue = 1
+                panel.animator().setFrame(target, display: true)
+            }
+        }
+    }
+
+    private func hide() {
+        guard shown else { return }
+        gen += 1
+        let g = gen
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.25
+            panel.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.gen == g else { return }
+                self.panel.orderOut(nil)
+                self.shown = false
+                self.dot.removeAllAnimations()
+                self.arc.removeAllAnimations()
+            }
+        })
+    }
+}

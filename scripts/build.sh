@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Builds build/Robin.app (Swift app + robind if present).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+APP=build/Robin.app
+MACOS=$APP/Contents/MacOS
+
+if [ -f Cargo.toml ] && [ -d crates/robind ]; then
+  cargo build --release -p robind
+else
+  echo "warning: crates/robind not found, building the app without the daemon" >&2
+fi
+
+rm -rf "$APP"
+mkdir -p "$MACOS"
+swiftc -O -parse-as-library -swift-version 5 -o "$MACOS/Robin" native/macos/Robin/Sources/*.swift
+cp native/macos/Robin/Info.plist "$APP/Contents/Info.plist"
+[ -f target/release/robind ] && cp target/release/robind "$MACOS/robind"
+
+codesign --force --deep --sign "${ROBIN_SIGN_ID:--}" "$APP"
+codesign --verify --deep --strict "$APP"
+echo "built $APP"

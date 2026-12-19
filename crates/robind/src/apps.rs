@@ -78,6 +78,9 @@ impl AppIndex {
     pub fn len(&self) -> usize {
         self.entries.len()
     }
+    pub fn entries(&self) -> &[AppEntry] {
+        &self.entries
+    }
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

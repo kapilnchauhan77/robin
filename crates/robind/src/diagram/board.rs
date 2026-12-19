@@ -24,6 +24,22 @@ pub enum BoardEvent {
     Drawn { rev: u64, t: f64 },
     /// The page's whole scene as .excalidraw JSON, sent after changes (Robin's or the user's).
     Scene(String),
+    /// The user moved, renamed or deleted one of Robin's shapes.
+    Edit(super::graph::UserEdit),
+}
+
+/// `{"type":"edit","id":..,"x":..,"y":..}` / `{.., "label":..}` / `{.., "deleted":true}` -> the edit.
+pub fn parse_edit(v: &serde_json::Value) -> Option<super::graph::UserEdit> {
+    use super::graph::{clean_id, UserEdit};
+    let id = clean_id(v.get("id")?.as_str()?).ok()?;
+    if v.get("deleted").and_then(|x| x.as_bool()) == Some(true) {
+        return Some(UserEdit::Deleted { id });
+    }
+    if let Some(l) = v.get("label").and_then(|x| x.as_str()) {
+        return Some(UserEdit::Renamed { id, label: l.to_string() });
+    }
+    let (x, y) = (v.get("x")?.as_f64()?, v.get("y")?.as_f64()?);
+    (x.is_finite() && y.is_finite() && x.abs() < 1e7 && y.abs() < 1e7).then_some(UserEdit::Moved { id, x, y })
 }
 
 struct Client {
@@ -305,6 +321,13 @@ impl Board {
                         let _ = events.send(BoardEvent::Drawn { rev, t });
                     }
                 }
+                Some("edit") => {
+                    if let Some(e) = parse_edit(&v) {
+                        if self.shared.lock().unwrap().token == token {
+                            let _ = events.send(BoardEvent::Edit(e));
+                        }
+                    }
+                }
                 Some("scene") => {
                     if let Some(d) = v.get("data").and_then(|x| x.as_str()) {
                         // Only the current board may save: a page left open from an older board cannot overwrite.
@@ -352,6 +375,18 @@ mod tests {
     use super::*;
 
     const TOK: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn edits_from_the_page() {
+        use crate::diagram::graph::UserEdit;
+        let e = |s: &str| parse_edit(&serde_json::from_str(s).unwrap());
+        assert_eq!(e(r#"{"type":"edit","id":"api","x":10.5,"y":-3}"#), Some(UserEdit::Moved { id: "api".into(), x: 10.5, y: -3.0 }));
+        assert_eq!(e(r#"{"type":"edit","id":"api","label":"Gateway"}"#), Some(UserEdit::Renamed { id: "api".into(), label: "Gateway".into() }));
+        assert_eq!(e(r#"{"type":"edit","id":"api","deleted":true}"#), Some(UserEdit::Deleted { id: "api".into() }));
+        assert_eq!(e(r#"{"type":"edit","id":"api"}"#), None);
+        assert_eq!(e(r#"{"type":"edit","id":"api","x":1e9,"y":0}"#), None);
+        assert_eq!(e(r#"{"type":"edit","x":1,"y":2}"#), None);
+    }
 
     fn head(path: &str, host: &str) -> Head {
         Head { method: "GET".into(), path: path.into(), host: Some(host.into()), origin: None, upgrade: false, ws_key: None }

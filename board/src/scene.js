@@ -1,6 +1,6 @@
 // Layout -> Excalidraw elements. Every element Robin draws has a stable id derived from the graph id, so a rename
 // or a move changes the same element in place. Elements the user adds (any other id) are never touched.
-import { SIZE } from './layout.js';
+import { SIZE, textWidth } from './layout.js';
 
 export const PREFIX = 'rb-';
 export const isRobin = (el) => typeof el.id === 'string' && el.id.startsWith(PREFIX);
@@ -22,7 +22,9 @@ export const ids = {
   groupText: (id) => `${PREFIX}gt-${safe(id)}`,
   edge: (f, t) => `${PREFIX}e-${safe(f)}--${safe(t)}`,
   edgeText: (f, t) => `${PREFIX}et-${safe(f)}--${safe(t)}`,
+  title: () => `${PREFIX}title`,
 };
+export const TITLE_SIZE = 30;
 
 function base(prev, id, type, x, y, w, h, more) {
   const p = prev.get(id);
@@ -92,6 +94,14 @@ export function buildElements(graph, lay, prev) {
     arrows.push(arrow);
   }
   for (const s of shapes) s.boundElements = bound.get(s.id) ?? null;
+  // The system's name, above the drawing.
+  const b = bounds([...groups, ...arrows, ...shapes]);
+  if (graph.title && b) {
+    const w = textWidth(graph.title, TITLE_SIZE);
+    texts.push(text(prev, ids.title(), graph.title, b.x, b.y - TITLE_SIZE * 1.25 - 28, w, TITLE_SIZE * 1.25, TITLE_SIZE, {
+      textAlign: 'left', verticalAlign: 'top', strokeColor: '#1e1e1e',
+    }));
+  }
   // Back to front: groups, arrows, shapes, labels.
   return [...groups, ...arrows, ...shapes, ...texts];
 }

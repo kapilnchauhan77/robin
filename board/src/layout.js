@@ -55,13 +55,52 @@ const ROOT_OPTS = {
   'elk.spacing.componentComponent': '70',
   // Keep the order things were added in: the drawing stays put as it grows.
   'elk.layered.considerModelOrder.strategy': 'NODES_AND_EDGES',
-  // In a loop, the arrow that goes back to something said earlier is the one drawn backwards.
-  'elk.layered.cycleBreaking.strategy': 'MODEL_ORDER',
   'elk.layered.nodePlacement.strategy': 'BRANDES_KOEPF',
   'elk.edgeLabels.placement': 'CENTER',
   'elk.json.shapeCoords': 'ROOT',
   'elk.json.edgeCoords': 'ROOT',
 };
+/**
+ * The arrows that close a loop, found by walking the flow from people and other starting points first. ELK gets
+ * them reversed, so it sees no loop and lays the main flow out left to right; they are drawn the right way round.
+ * In app -> ... -> notification -> user, the arrow back to the user is the one that loops.
+ */
+export function loopEdges(graph) {
+  const out = new Map(graph.nodes.map((n) => [n.id, []]));
+  const indeg = new Map(graph.nodes.map((n) => [n.id, 0]));
+  graph.edges.forEach((e, i) => {
+    if (!out.has(e.from) || !out.has(e.to) || e.from === e.to) return;
+    out.get(e.from).push([e.to, i]);
+    indeg.set(e.to, indeg.get(e.to) + 1);
+  });
+  const starts = [
+    ...graph.nodes.filter((n) => n.kind === 'actor'),
+    ...graph.nodes.filter((n) => n.kind !== 'actor' && indeg.get(n.id) === 0),
+    ...graph.nodes,
+  ];
+  const state = new Map(); // id -> 1 on the current path, 2 done
+  const back = new Set();
+  for (const s of starts) {
+    if (state.has(s.id)) continue;
+    // Iterative DFS: [node, next out-edge index]
+    const stack = [[s.id, 0]];
+    state.set(s.id, 1);
+    while (stack.length) {
+      const top = stack[stack.length - 1];
+      const edges = out.get(top[0]);
+      if (top[1] >= edges.length) {
+        state.set(top[0], 2);
+        stack.pop();
+        continue;
+      }
+      const [t, i] = edges[top[1]++];
+      if (state.get(t) === 1) back.add(i);
+      else if (!state.has(t)) { state.set(t, 1); stack.push([t, 0]); }
+    }
+  }
+  return back;
+}
+
 const GROUP_OPTS = { 'elk.padding': '[top=46,left=26,bottom=26,right=26]' };
 
 /**
@@ -84,10 +123,12 @@ export async function layout(graph, direction = 'RIGHT') {
     const en = { id: `n:${n.id}`, width: b.w, height: b.h };
     (groupNodes.get(n.group) ?? root).children.push(en);
   }
+  const back = loopEdges(graph);
   graph.edges.forEach((e, i) => {
     if (e.from === e.to || !boxes.has(e.from) || !boxes.has(e.to)) return;
     const labels = e.label ? [{ id: `l:${i}`, text: e.label, width: textWidth(e.label, SIZE.edge) + 8, height: SIZE.edge * 1.25 + 4 }] : [];
-    root.edges.push({ id: `e:${i}`, sources: [`n:${e.from}`], targets: [`n:${e.to}`], labels });
+    const [a, b] = back.has(i) ? [e.to, e.from] : [e.from, e.to];
+    root.edges.push({ id: `e:${i}`, sources: [`n:${a}`], targets: [`n:${b}`], labels });
   });
   const out = await elk.layout(root);
 
@@ -114,10 +155,59 @@ export async function layout(graph, direction = 'RIGHT') {
     const s = le.sections?.[0];
     if (!e || !s) continue;
     const points = [[s.startPoint.x, s.startPoint.y], ...(s.bendPoints ?? []).map((p) => [p.x, p.y]), [s.endPoint.x, s.endPoint.y]];
+    if (back.has(Number(le.id.slice(2)))) points.reverse();
     const l = le.labels?.[0];
     edges.push({ from: e.from, to: e.to, label: e.label, points, labelBox: l ? { x: l.x, y: l.y, w: l.width, h: l.height } : null });
   }
+  pinNodes(graph, nodes, groups, edges);
   return { nodes, groups, edges, width: out.width, height: out.height, direction };
+}
+
+const GROUP_PAD = { top: 46, side: 26 };
+
+/** Nodes the user moved stay where they were put. Their arrows go straight there with one bend. */
+function pinNodes(graph, nodes, groups, edges) {
+  const pinned = new Set();
+  for (const n of graph.nodes) {
+    const b = nodes.get(n.id);
+    if (!n.pin || !b) continue;
+    b.x = n.pin[0];
+    b.y = n.pin[1];
+    pinned.add(n.id);
+  }
+  if (!pinned.size) return;
+  for (const e of edges) {
+    if (!pinned.has(e.from) && !pinned.has(e.to)) continue;
+    e.points = elbow(nodes.get(e.from), nodes.get(e.to));
+    if (e.labelBox) {
+      const [a, b] = e.points.length > 2 ? [e.points[1], e.points[2]] : [e.points[0], e.points[1]];
+      const { w, h } = e.labelBox;
+      e.labelBox = { x: (a[0] + b[0]) / 2 - w / 2, y: (a[1] + b[1]) / 2 - h / 2, w, h };
+    }
+  }
+  // A group still holds its members.
+  for (const n of graph.nodes) {
+    const g = n.group && groups.get(n.group);
+    if (!g || !pinned.has(n.id)) continue;
+    const b = nodes.get(n.id);
+    const x1 = Math.min(g.x, b.x - GROUP_PAD.side), y1 = Math.min(g.y, b.y - GROUP_PAD.top);
+    const x2 = Math.max(g.x + g.w, b.x + b.w + GROUP_PAD.side), y2 = Math.max(g.y + g.h, b.y + b.h + GROUP_PAD.side);
+    Object.assign(g, { x: x1, y: y1, w: x2 - x1, h: y2 - y1 });
+  }
+}
+
+/** An arrow from box a to box b: out of the side facing b, one bend halfway, into the side facing a. */
+export function elbow(a, b) {
+  const ca = [a.x + a.w / 2, a.y + a.h / 2], cb = [b.x + b.w / 2, b.y + b.h / 2];
+  const dx = cb[0] - ca[0], dy = cb[1] - ca[1];
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    const sx = dx >= 0 ? a.x + a.w : a.x, ex = dx >= 0 ? b.x : b.x + b.w;
+    const mx = (sx + ex) / 2;
+    return [[sx, ca[1]], [mx, ca[1]], [mx, cb[1]], [ex, cb[1]]];
+  }
+  const sy = dy >= 0 ? a.y + a.h : a.y, ey = dy >= 0 ? b.y : b.y + b.h;
+  const my = (sy + ey) / 2;
+  return [[ca[0], sy], [ca[0], my], [cb[0], my], [cb[0], ey]];
 }
 
 let direction = 'RIGHT';

@@ -10,6 +10,7 @@ import { buildElements, bounds, isRobin, tween } from './scene.js';
 const TWEEN_MS = 280;
 const SAVE_DEBOUNCE_MS = 800;
 const USER_VIEW_HOLD_MS = 15000;
+const EDIT_DEBOUNCE_MS = 300;
 
 const base = new URL('.', location.href);
 let api = null;
@@ -21,6 +22,7 @@ let busy = false;
 let shown = new Map(); // id -> Robin element as last drawn (target state)
 let userViewAt = 0;
 let saveTimer = null;
+let editTimer = null;
 let lastSaved = '';
 
 const send = (m) => { if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(m)); };
@@ -35,6 +37,36 @@ function scheduleSave() {
     lastSaved = data;
     send({ type: 'scene', data });
   }, SAVE_DEBOUNCE_MS);
+}
+
+const plain = (t) => String(t ?? '').replace(/\s+/g, ' ').trim();
+
+/**
+ * Finds what the user changed on Robin's shapes since Robin drew them: a shape moved, a label edited, a shape
+ * deleted. robind keeps the change (moved shapes stay put, edited labels stay) and tells the model.
+ */
+function findEdits() {
+  if (busy || !api) return;
+  const now = new Map(api.getSceneElementsIncludingDeleted().map((e) => [e.id, e]));
+  for (const [id, was] of shown) {
+    const el = now.get(id);
+    if (id.startsWith('rb-n-')) {
+      const node = id.slice(5);
+      if (!el || el.isDeleted) {
+        if (!was.isDeleted) send({ type: 'edit', id: node, deleted: true });
+        shown.set(id, { ...was, isDeleted: true });
+      } else if (Math.abs(el.x - was.x) > 1 || Math.abs(el.y - was.y) > 1) {
+        send({ type: 'edit', id: node, x: Math.round(el.x), y: Math.round(el.y) });
+        shown.set(id, el);
+      }
+    } else if (id.startsWith('rb-nt-') && el && !el.isDeleted) {
+      const label = plain(el.originalText ?? el.text);
+      if (label && label !== plain(was.originalText ?? was.text)) {
+        send({ type: 'edit', id: id.slice(6), label });
+        shown.set(id, el);
+      }
+    }
+  }
 }
 
 /** Zoom and scroll so the whole drawing fits, unless the user moved the view recently. */
@@ -127,7 +159,11 @@ function App() {
       <Excalidraw
         excalidrawAPI={(a) => { api = a; draw(); }}
         initialData={{ appState: { viewBackgroundColor: '#ffffff', currentItemFontFamily: 6, name: 'Robin board' } }}
-        onChange={() => scheduleSave()}
+        onChange={() => {
+          scheduleSave();
+          clearTimeout(editTimer);
+          editTimer = setTimeout(findEdits, EDIT_DEBOUNCE_MS);
+        }}
         renderTopRightUI={() => <Status />}
       />
     </div>
@@ -136,6 +172,15 @@ function App() {
 
 // Draws a graph without robind (board/test/preview.mjs).
 window.__robinShow = (graph) => { latest = { rev: -1, graph }; draw(); };
+
+// Where a shape is on screen, for the P0 test's mouse edits (board/test/p0-run.mjs --edit-at).
+window.__robinScreenBox = (id) => {
+  const el = api?.getSceneElements().find((e) => e.id === id);
+  if (!el) return null;
+  const { zoom, scrollX, scrollY, offsetLeft, offsetTop } = api.getAppState();
+  const z = zoom.value;
+  return { x: (el.x + scrollX) * z + offsetLeft, y: (el.y + scrollY) * z + offsetTop, w: el.width * z, h: el.height * z };
+};
 
 // Layout check used by the P0 test (board/test/p0-run.mjs): arrows crossing boxes and overlapping labels.
 window.__robinCheck = () => {

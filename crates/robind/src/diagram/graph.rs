@@ -6,9 +6,14 @@
 //! `{"edge":{"from":"web","to":"api","label":"calls"}}` add an edge, or change its label
 //! `{"unedge":{"from":"web","to":"api"}}` remove an edge
 //! `{"group":{"id":"backend","label":"Backend"}}` add or rename a group
+//! `{"title":"Photo Sharing App"}` the name of the whole system (drawn as the board's title, never as a node)
 //! `{"skip":true}` nothing to draw
+//!
+//! The graph also keeps the diagram clean whatever the model sends: a new node that names the same thing as an
+//! existing one (or as the title) is folded into it, and changes the user made on the board win over the model's.
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 
 pub const MAX_NODES: usize = 80;
 pub const MAX_EDGES: usize = 160;
@@ -47,6 +52,12 @@ pub struct Node {
     pub kind: Kind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// Where the user put it on the board (top-left corner). The layout keeps it there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pin: Option<[f64; 2]>,
+    /// The user renamed it on the board: the model's labels no longer apply.
+    #[serde(skip)]
+    pub user_label: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -71,6 +82,7 @@ pub enum Op {
     Edge { from: String, to: String, label: Option<String> },
     Unedge { from: String, to: String },
     Group { id: String, label: String },
+    Title { label: String },
     Skip,
 }
 
@@ -130,6 +142,13 @@ pub fn parse_op(v: &Value) -> Result<Op, String> {
         let to = clean_id(&s(e, "to").ok_or("unedge without to")?)?;
         return Ok(Op::Unedge { from, to });
     }
+    if let Some(t) = obj.get("title") {
+        let raw = match t {
+            Value::String(x) => x.clone(),
+            _ => s(t, "label").ok_or("title without label")?,
+        };
+        return Ok(Op::Title { label: clean_label(&raw).ok_or("empty title")? });
+    }
     if let Some(g) = obj.get("group") {
         let id = clean_id(&s(g, "id").ok_or("group without id")?)?;
         let label = s(g, "label").and_then(|l| clean_label(&l)).unwrap_or_else(|| title(&id));
@@ -177,18 +196,83 @@ fn title(id: &str) -> String {
         .join(" ")
 }
 
+/// Words that only say what sort of thing something is. "Redis" and "Redis Cache" name the same thing.
+const GENERIC: &[&str] = &[
+    "service", "server", "database", "store", "storage", "cache", "bucket", "app", "system", "platform", "component", "module",
+];
+const STOP: &[&str] = &["the", "a", "an", "of", "and", "for"];
+
+fn label_words(label: &str) -> Vec<String> {
+    label
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let w = w.to_lowercase();
+            let w = match w.as_str() {
+                "db" | "dbs" => "database".to_string(),
+                "svc" => "service".to_string(),
+                "application" | "apps" => "app".to_string(),
+                _ => w,
+            };
+            // Plurals: "photos" -> "photo", but not "postgres" vs "postgre" mismatches (both sides get the same).
+            if w.len() > 3 && w.ends_with('s') && !w.ends_with("ss") {
+                w[..w.len() - 1].to_string()
+            } else {
+                w
+            }
+        })
+        .filter(|w| !STOP.contains(&w.as_str()))
+        .collect()
+}
+
+/// True when two labels name the same thing: the same words, or one adds only generic words to the other.
+pub fn same_thing(a: &str, b: &str) -> bool {
+    let (wa, wb) = (label_words(a), label_words(b));
+    if wa.is_empty() || wb.is_empty() {
+        return false;
+    }
+    let (sa, sb): (HashSet<&str>, HashSet<&str>) = (wa.iter().map(String::as_str).collect(), wb.iter().map(String::as_str).collect());
+    if sa == sb {
+        return true;
+    }
+    let (small, big) = if sa.len() < sb.len() { (&sa, &sb) } else { (&sb, &sa) };
+    small.is_subset(big) && small.iter().any(|w| !GENERIC.contains(w)) && big.difference(small).all(|w| GENERIC.contains(w))
+}
+
+/// A change the user made to one of Robin's shapes on the board.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UserEdit {
+    Moved { id: String, x: f64, y: f64 },
+    Renamed { id: String, label: String },
+    Deleted { id: String },
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Graph {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
     pub groups: Vec<Group>,
+    pub title: Option<String>,
     /// Edges whose ends do not exist yet. Added when both ends appear.
     waiting: Vec<Edge>,
+    /// Ids the model used for something already drawn -> the id it is drawn under. "" means the title.
+    alias: HashMap<String, String>,
+    /// Nodes the user deleted on the board: the model may not bring them back.
+    user_deleted: HashSet<String>,
     /// Increases on every change.
     pub rev: u64,
 }
 
 impl Graph {
+    /// The id a node is drawn under, or `None` if the model's id stands for the title (not a node).
+    fn resolve(&self, id: &str) -> Option<String> {
+        match self.alias.get(id) {
+            Some(a) if a.is_empty() => None,
+            Some(a) => Some(a.clone()),
+            None => Some(id.to_string()),
+        }
+    }
+
     fn node_mut(&mut self, id: &str) -> Option<&mut Node> {
         self.nodes.iter_mut().find(|n| n.id == id)
     }
@@ -220,12 +304,33 @@ impl Graph {
         match op {
             Op::Skip => Ok(false),
             Op::Node { id, label, kind, group } => {
+                let Some(mut id) = self.resolve(id) else { return Ok(false) };
+                if self.user_deleted.contains(&id) {
+                    return Ok(false);
+                }
+                let mut label = label.as_ref();
+                if !self.has_node(&id) {
+                    let l = label.cloned().unwrap_or_else(|| title(&id));
+                    if self.title.as_deref().is_some_and(|t| same_thing(t, &l)) {
+                        // The system as a whole is the title, not a node.
+                        self.alias.insert(id, String::new());
+                        return Ok(false);
+                    }
+                    if let Some(n) = self.nodes.iter().find(|n| same_thing(&n.label, &l)) {
+                        // A second name for something already drawn: changes go to that node.
+                        let to = n.id.clone();
+                        self.alias.insert(id, to.clone());
+                        id = to;
+                        label = None; // keep the name it was drawn with
+                    }
+                }
+                let id = &id;
                 let mut changed = false;
                 if let Some(Some(g)) = group {
                     changed |= self.ensure_group(g)?;
                 }
                 if let Some(n) = self.node_mut(id) {
-                    if let Some(l) = label {
+                    if let Some(l) = label.filter(|_| !n.user_label) {
                         changed |= n.label != *l;
                         n.label = l.clone();
                     }
@@ -244,14 +349,18 @@ impl Graph {
                 }
                 self.nodes.push(Node {
                     id: id.clone(),
-                    label: label.clone().unwrap_or_else(|| title(id)),
+                    label: label.cloned().unwrap_or_else(|| title(id)),
                     kind: kind.unwrap_or(Kind::Box),
                     group: group.clone().flatten(),
+                    pin: None,
+                    user_label: false,
                 });
                 self.release_waiting();
                 Ok(true)
             }
             Op::Del { id } => {
+                let Some(id) = self.resolve(id) else { return Ok(false) };
+                let id = &id;
                 let before = self.nodes.len();
                 self.nodes.retain(|n| n.id != *id);
                 if self.nodes.len() == before {
@@ -262,6 +371,8 @@ impl Graph {
                 Ok(true)
             }
             Op::Edge { from, to, label } => {
+                let (Some(from), Some(to)) = (self.resolve(from), self.resolve(to)) else { return Ok(false) };
+                let (from, to) = (&from, &to);
                 if from == to {
                     return Err("edge to itself".into());
                 }
@@ -287,6 +398,8 @@ impl Graph {
                 Ok(true)
             }
             Op::Unedge { from, to } => {
+                let (Some(from), Some(to)) = (self.resolve(from), self.resolve(to)) else { return Ok(false) };
+                let (from, to) = (&from, &to);
                 self.waiting.retain(|e| !(e.from == *from && e.to == *to));
                 let before = self.edges.len();
                 self.edges.retain(|e| !(e.from == *from && e.to == *to));
@@ -310,12 +423,63 @@ impl Graph {
                 self.groups.push(Group { id: id.clone(), label: label.clone() });
                 Ok(true)
             }
+            Op::Title { label } => {
+                if self.title.as_deref() == Some(label.as_str()) {
+                    return Ok(false);
+                }
+                self.title = Some(label.clone());
+                // A node drawn earlier for the whole system goes: the title names it now.
+                let gone: Vec<String> = self.nodes.iter().filter(|n| !n.user_label && same_thing(&n.label, label)).map(|n| n.id.clone()).collect();
+                for id in gone {
+                    self.nodes.retain(|n| n.id != id);
+                    self.edges.retain(|e| e.from != id && e.to != id);
+                    self.alias.insert(id, String::new());
+                }
+                Ok(true)
+            }
         }
     }
 
+    /// Applies a change the user made on the board. Returns a note for the model when it needs to know.
+    pub fn user_edit(&mut self, e: &UserEdit) -> Option<String> {
+        let note = match e {
+            UserEdit::Moved { id, x, y } => {
+                let n = self.node_mut(id)?;
+                if !(x.is_finite() && y.is_finite()) || n.pin == Some([*x, *y]) {
+                    return None;
+                }
+                n.pin = Some([*x, *y]);
+                None
+            }
+            UserEdit::Renamed { id, label } => {
+                let label = clean_label(label)?;
+                let n = self.node_mut(id)?;
+                if n.label == label {
+                    return None;
+                }
+                n.label = label.clone();
+                n.user_label = true;
+                Some(format!("The user renamed {id} to \"{label}\" on the board."))
+            }
+            UserEdit::Deleted { id } => {
+                let label = self.nodes.iter().find(|n| n.id == *id)?.label.clone();
+                self.nodes.retain(|n| n.id != *id);
+                self.edges.retain(|e| e.from != *id && e.to != *id);
+                self.user_deleted.insert(id.clone());
+                Some(format!("The user deleted {id} (\"{label}\") from the board. Do not draw it again."))
+            }
+        };
+        self.rev += 1;
+        note
+    }
+
     fn release_waiting(&mut self) {
-        let (ready, keep): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut self.waiting).into_iter().partition(|e| self.has_node(&e.from) && self.has_node(&e.to));
+        let waiting: Vec<Edge> = std::mem::take(&mut self.waiting)
+            .into_iter()
+            .filter_map(|e| Some(Edge { from: self.resolve(&e.from)?, to: self.resolve(&e.to)?, label: e.label }))
+            .filter(|e| e.from != e.to)
+            .collect();
+        let (ready, keep): (Vec<_>, Vec<_>) = waiting.into_iter().partition(|e| self.has_node(&e.from) && self.has_node(&e.to));
         self.waiting = keep;
         for e in ready {
             if self.edges.len() < MAX_EDGES && !self.edges.iter().any(|x| x.from == e.from && x.to == e.to) {
@@ -326,7 +490,25 @@ impl Graph {
 
     /// What the board draws and what a new model session is seeded with.
     pub fn to_json(&self) -> Value {
-        json!({ "nodes": self.nodes, "edges": self.edges, "groups": self.groups })
+        json!({ "title": self.title, "nodes": self.nodes, "edges": self.edges, "groups": self.groups })
+    }
+
+    /// The graph as the model sees it: no board positions.
+    pub fn to_model_json(&self) -> Value {
+        let mut v = self.to_json();
+        if let Some(ns) = v.get_mut("nodes").and_then(Value::as_array_mut) {
+            for n in ns {
+                if let Some(o) = n.as_object_mut() {
+                    o.remove("pin");
+                }
+            }
+        }
+        if self.title.is_none() {
+            if let Some(o) = v.as_object_mut() {
+                o.remove("title");
+            }
+        }
+        v
     }
 }
 
@@ -441,6 +623,63 @@ mod tests {
         let j = g.to_json();
         assert_eq!(j["edges"].as_array().unwrap().len(), 1);
         assert_eq!(j["nodes"][0]["kind"], "box");
+    }
+
+    #[test]
+    fn near_duplicates_and_title() {
+        assert!(same_thing("Redis", "Redis Cache"));
+        assert!(same_thing("Postgres DB", "Postgres Database"));
+        assert!(same_thing("Upload Service", "upload"));
+        assert!(same_thing("Thumbnails", "Thumbnail"));
+        assert!(!same_thing("API", "API Gateway"));
+        assert!(!same_thing("Thumbnail Worker", "Thumbnails Bucket"));
+        assert!(!same_thing("Mobile App", "App"));
+        assert!(!same_thing("Database", "Postgres Database"));
+
+        let mut g = Graph::default();
+        g.apply(&op(r#"{"node":{"id":"app","label":"Photo Sharing App"}}"#)).unwrap();
+        g.apply(&op(r#"{"node":{"id":"redis","label":"Redis Cache","kind":"store"}}"#)).unwrap();
+        g.apply(&op(r#"{"node":{"id":"api","label":"API"}}"#)).unwrap();
+        // the model names the cache again under a new id: folded into the existing node, arrows follow
+        assert!(!g.apply(&op(r#"{"node":{"id":"cache","label":"Redis"}}"#)).unwrap());
+        assert!(g.apply(&op(r#"{"edge":{"from":"cache","to":"api"}}"#)).unwrap());
+        assert_eq!(g.nodes.len(), 3);
+        assert_eq!(g.edges[0].from, "redis");
+        // the title replaces the node drawn for the whole system, and the model cannot draw it again
+        g.apply(&op(r#"{"edge":{"from":"app","to":"api"}}"#)).unwrap();
+        assert!(g.apply(&op(r#"{"title":"Photo Sharing App"}"#)).unwrap());
+        assert!(!g.has_node("app"));
+        assert_eq!(g.edges.len(), 1);
+        assert!(!g.apply(&op(r#"{"node":{"id":"app","label":"Photo Sharing App"}}"#)).unwrap());
+        assert!(!g.apply(&op(r#"{"edge":{"from":"user","to":"app"}}"#)).unwrap());
+        assert_eq!(g.to_json()["title"], "Photo Sharing App");
+    }
+
+    #[test]
+    fn user_edits_win() {
+        let mut g = Graph::default();
+        g.apply(&op(r#"{"node":{"id":"api","label":"API"}}"#)).unwrap();
+        g.apply(&op(r#"{"node":{"id":"db","label":"Database"}}"#)).unwrap();
+        g.apply(&op(r#"{"edge":{"from":"api","to":"db"}}"#)).unwrap();
+        let rev = g.rev;
+        assert_eq!(g.user_edit(&UserEdit::Moved { id: "api".into(), x: 10.0, y: 20.0 }), None);
+        assert_eq!(g.nodes[0].pin, Some([10.0, 20.0]));
+        assert!(g.rev > rev);
+        assert_eq!(g.to_json()["nodes"][0]["pin"][0], 10.0);
+        assert!(g.to_model_json()["nodes"][0].get("pin").is_none());
+        // renamed by the user: the model's label no longer applies, other changes still do
+        let note = g.user_edit(&UserEdit::Renamed { id: "api".into(), label: "Gateway".into() }).unwrap();
+        assert!(note.contains("\"Gateway\""));
+        g.apply(&op(r#"{"node":{"id":"api","label":"API Server","kind":"store"}}"#)).unwrap();
+        assert_eq!(g.nodes[0].label, "Gateway");
+        assert_eq!(g.nodes[0].kind, Kind::Store);
+        // deleted by the user: gone with its arrows, and the model cannot bring it back
+        assert!(g.user_edit(&UserEdit::Deleted { id: "db".into() }).unwrap().contains("Do not draw it again"));
+        assert!(g.edges.is_empty());
+        assert!(!g.apply(&op(r#"{"node":{"id":"db","label":"Database"}}"#)).unwrap());
+        assert!(!g.has_node("db"));
+        // edits to unknown nodes do nothing
+        assert_eq!(g.user_edit(&UserEdit::Deleted { id: "nope".into() }), None);
     }
 
     #[test]

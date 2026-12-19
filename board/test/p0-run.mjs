@@ -47,15 +47,47 @@ boardUrl.then(async (url) => {
   page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.on('console', (m) => { if (m.type() === 'error' && !m.text().includes('esm.sh')) log('page error:', m.text().slice(0, 200)); });
   let blocked = 0;
-  page.on('requestfailed', (r) => { if (r.url().startsWith('http://127.0.0.1')) log('request failed:', r.url().slice(0, 120)); else blocked++; });
+  page.on('request', (r) => { if (!r.url().startsWith('http://127.0.0.1') && !r.url().startsWith('data:') && blocked++ < 3) log('request to another host:', r.url().slice(0, 140)); });
+  page.on('requestfailed', (r) => { if (r.url().startsWith('http://127.0.0.1')) log('request failed:', r.url().slice(0, 120)); });
   page.on('response', (r) => { if (r.status() >= 400) log('HTTP', r.status(), r.url().replace(/\/\w{32}\//, '/<token>/').slice(0, 120)); });
-  process.on('exit', () => blocked && console.log(`[p0] ${blocked} requests to other hosts were blocked by the page's CSP (Excalidraw font fallbacks); none left the machine`));
+  process.on('exit', () => console.log(`[p0] requests to other hosts: ${blocked}`));
   await page.goto(url);
   log('board open');
 });
 
 await new Promise((r) => setTimeout(r, 600));
 if (!existsSync(sock)) await new Promise((r) => setTimeout(r, 1500));
+
+// --edit-at N: after script line N, edit the board with the mouse and keyboard like a user: move the first shape,
+// rename the second, delete the third. robind must keep these changes and tell the model.
+let edits = null;
+async function userEdits() {
+  await new Promise((r) => setTimeout(r, 2500));
+  const labels = (await page.evaluate(() => window.__robinCheck())).labels;
+  if (labels.length < 3) { log('edit: fewer than 3 shapes'); return null; }
+  const [[moved], [renamed], [deleted]] = labels;
+  const box = (id) => page.evaluate((i) => window.__robinScreenBox(i), `rb-n-${id}`);
+  let b = await box(moved);
+  await page.mouse.move(b.x + b.w / 2, b.y + b.h / 2);
+  await page.mouse.down();
+  await page.mouse.move(b.x + b.w / 2 + 40, b.y + b.h / 2 + 160, { steps: 12 });
+  await page.mouse.up();
+  await page.keyboard.press('Escape');
+  b = await box(renamed);
+  await page.mouse.dblclick(b.x + b.w / 2, b.y + b.h / 2);
+  await page.waitForTimeout(300);
+  await page.keyboard.press('Meta+A');
+  await page.keyboard.type('Renamed By User');
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(300);
+  b = await box(deleted);
+  await page.mouse.click(b.x + b.w / 2, b.y + b.h / 2);
+  await page.keyboard.press('Delete');
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(1500);
+  log(`edit: moved ${moved}, renamed ${renamed}, deleted ${deleted}`);
+  return { moved, renamed, deleted };
+}
 
 if (args.wav) {
   const app = spawn(appBin, ['--no-daemon', '--audio-file', resolve(args.wav), '--exit-after', String(args['exit-after'] ?? 240)], {
@@ -85,6 +117,7 @@ if (args.wav) {
     send({ type: 'transcript', utterance: u, text: line, final: true, t_speech_end: end, t_heard: Date.now() });
     u++;
     await new Promise((r) => setTimeout(r, Number(args.gap ?? 2500)));
+    if (args['edit-at'] && u - 1 === Number(args['edit-at'])) edits = await userEdits();
   }
   c.end();
 }
@@ -113,7 +146,31 @@ console.log(`audit: ${auditPath}`);
 console.log(`board files: ${boards}`);
 console.log(`turns: ${turns.length}, drew something: ${turns.filter((t) => t.changed > 0).length}, skipped (no change): ${turns.filter((t) => t.skipped).length}, failed: ${turns.filter((t) => t.error).length}, bad lines: ${turns.reduce((a, t) => a + t.bad_lines, 0)}`);
 for (const k of ['speech_end_to_sent', 'speech_end_to_first_token', 'speech_end_to_first_op', 'speech_end_to_drawn', 'sent_to_first_token']) console.log(line(k));
+// Per utterance: speech end -> the first new shape drawn for it (later turns of the same utterance add more).
+const firstDrawn = new Map();
+for (const t of turns) {
+  if (t.speech_end == null || typeof t.ms.speech_end_to_drawn !== 'number') continue;
+  const k = Math.round(t.speech_end);
+  firstDrawn.set(k, Math.min(firstDrawn.get(k) ?? Infinity, t.ms.speech_end_to_drawn));
+}
+const fd = [...firstDrawn.values()];
+console.log(`per utterance, speech end -> first new shape drawn: p50 ${pct(fd, 0.5)} ms, p95 ${pct(fd, 0.95)} ms, max ${fd.length ? Math.max(...fd) : null} ms (n=${fd.length} utterances that drew)`);
+const sent = turns.filter((t) => typeof t.ms.speech_end_to_sent === 'number');
+const at35 = turns.filter((t) => typeof t.ms.speech_end_to_drawn === 'number' && t.ms.speech_end_to_sent <= 400).map((t) => t.ms.speech_end_to_drawn);
+console.log(`turns sent at the pause (<= 400 ms after speech end): ${at35.length} of ${sent.length}; their speech end -> drawn p50 ${pct(at35, 0.5)} p95 ${pct(at35, 0.95)}`);
 console.log('sessions:', [...new Set(turns.map((t) => t.session))].join(','), '| other records:', recs.filter((r) => r.kind !== 'diagram_turn').map((r) => r.kind + (r.target ? `:${r.target}` : '') + (r.reason ? `:${r.reason}` : '')).join(', '));
 console.log('per turn (session#turn words ops changed skipped first_op drawn):');
 for (const t of turns) console.log(`  s${t.session}#${t.turn} w=${t.words} ops=${t.ops} ch=${t.changed} ${t.skipped ? 'SKIP' : '    '} ${t.ms.speech_end_to_first_op ?? '-'} ${t.ms.speech_end_to_drawn ?? '-'}${t.error ? ' ERR ' + t.error : ''}`);
 if (geometry) console.log('geometry:', JSON.stringify(geometry));
+if (edits) {
+  // What robind kept: the saved board's graph.
+  const { readdirSync } = await import('node:fs');
+  const f = readdirSync(boards).find((x) => x.endsWith('.excalidraw'));
+  const g = JSON.parse(readFileSync(join(boards, f), 'utf8')).robin.graph;
+  const node = (id) => g.nodes.find((n) => n.id === id);
+  console.log('user edits kept:', JSON.stringify({
+    moved_pinned: node(edits.moved)?.pin ?? null,
+    renamed_label: node(edits.renamed)?.label ?? null,
+    deleted_gone: !node(edits.deleted),
+  }));
+}

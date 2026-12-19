@@ -102,10 +102,13 @@ pub fn spawn(cfg: Config, out: UnboundedSender<Out>) -> Handle {
 // What was heard -> pieces of text for the model
 //
 // The recogniser's partial text lags the audio by up to about 0.8 s, in bursts, and its final text comes about
-// 0.8 s after the speaker stops. Waiting for it costs that much on every turn. So each utterance may send one
-// early piece: the partial at the first pause, if it has MIN_EARLY_WORDS words. Its last words may be cut off
-// ("in an S" for "in an S3 bucket"), which the model is told about. When the utterance ends, the whole sentence
-// goes again as "Complete: ..." if it says more than the early piece, so the model can finish or fix the drawing.
+// 0.8 s after the speaker stops. Waiting for it costs that much on every turn, so the text is sent at the pause.
+// Its last word may be cut off ("in an S" for "in an S3 bucket"), which the model is told about.
+//
+// Two ways to send the rest (ROBIN_DIAGRAM_PIECES):
+// - continue (default): at each pause, and when the utterance ends, only the words not sent yet go, starting with
+//   "…". If the recogniser rewrote the last words sent, the piece starts at the first rewritten word.
+// - complete: one early piece at the first pause, then the whole sentence again as "Complete: …".
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Piece {
@@ -114,12 +117,28 @@ pub struct Piece {
     pub words: usize,
 }
 
-/// The early piece goes once the text stood unchanged this long...
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum PieceMode {
+    #[default]
+    Continue,
+    Complete,
+}
+
+impl PieceMode {
+    pub fn from_env() -> PieceMode {
+        match std::env::var("ROBIN_DIAGRAM_PIECES").as_deref() {
+            Ok("complete") => PieceMode::Complete,
+            _ => PieceMode::Continue,
+        }
+    }
+}
+
+/// Text at a pause goes once it stood unchanged this long...
 pub const COMMIT_STABLE_MS: f64 = 100.0;
 /// ...and the speaker has been quiet this long.
 pub const COMMIT_QUIET_MS: f64 = 250.0;
-/// A partial shorter than this waits for the final text.
-pub const MIN_EARLY_WORDS: usize = 5;
+/// Fewer new words than this wait for the final text.
+pub const MIN_EARLY_WORDS: usize = 4;
 /// Without a final, the text so far is sent after this much quiet.
 pub const COMMIT_LATE_MS: f64 = 1500.0;
 
@@ -129,8 +148,8 @@ struct Heard {
     text: String,
     last_change: f64,
     speech_end: Option<f64>,
-    /// The text of the early piece, if one was sent.
-    early: Option<String>,
+    /// The text already sent, if any.
+    sent: Option<String>,
     robin: bool,
     closed: bool,
 }
@@ -139,12 +158,17 @@ struct Heard {
 /// sent.
 #[derive(Debug, Default)]
 pub struct Tracker {
+    pub mode: PieceMode,
     cur: Option<Heard>,
     max_id: Option<i64>,
 }
 
 fn norm_words(s: &str) -> Vec<String> {
     normalize(s).split_whitespace().map(str::to_string).collect()
+}
+
+fn norm_token(s: &str) -> String {
+    normalize(s).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Fillers that carry nothing to draw. A piece made only of these is not sent: it would hold up the next turn.
@@ -154,11 +178,27 @@ const FILLER: &[&str] = &[
 ];
 
 pub fn is_filler(text: &str) -> bool {
-    let w = norm_words(text);
+    let w = norm_words(text.trim_start_matches("Complete: ").trim_start_matches('…'));
     w.len() <= 3 && w.iter().all(|x| FILLER.contains(&x.as_str()))
 }
 
-/// The piece for the end of an utterance. `early`: the early piece already sent, if any.
+/// The words of `text` not yet covered by `sent`, as a continuation ("…rest"). Compared word by word, ignoring case
+/// and punctuation: if the recogniser rewrote a word already sent, the piece starts at that word.
+pub fn continuation(sent: Option<&str>, text: &str) -> Option<String> {
+    let toks: Vec<&str> = text.split_whitespace().collect();
+    let Some(sent) = sent else {
+        return (!toks.is_empty()).then(|| toks.join(" "));
+    };
+    let old: Vec<String> = sent.split_whitespace().map(norm_token).collect();
+    let new: Vec<String> = toks.iter().map(|t| norm_token(t)).collect();
+    let same = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    if same >= new.len() {
+        return None;
+    }
+    Some(format!("…{}", toks[same..].join(" ")))
+}
+
+/// The piece for the end of an utterance in `complete` mode. `early`: the early piece already sent, if any.
 pub fn final_piece(early: Option<&str>, text: &str) -> Option<String> {
     let t = norm_words(text);
     if t.is_empty() {
@@ -173,19 +213,37 @@ pub fn final_piece(early: Option<&str>, text: &str) -> Option<String> {
 }
 
 impl Tracker {
+    pub fn new(mode: PieceMode) -> Tracker {
+        Tracker { mode, ..Default::default() }
+    }
+
     fn piece(h: &Heard, text: String) -> Option<Piece> {
-        if is_filler(text.trim_start_matches("Complete: ")) {
+        if is_filler(&text) {
             return None;
         }
         Some(Piece { words: text.split_whitespace().count(), text, speech_end: h.speech_end })
     }
 
-    fn finish(h: &mut Heard) -> Option<Piece> {
+    /// Words heard and not sent yet.
+    fn unsent(mode: PieceMode, h: &Heard) -> usize {
+        let n = norm_words(&h.text).len();
+        match (mode, &h.sent) {
+            (_, None) => n,
+            (PieceMode::Continue, Some(s)) => n.saturating_sub(norm_words(s).len()),
+            // One early piece only: the rest waits for the end of the utterance.
+            (PieceMode::Complete, Some(_)) => 0,
+        }
+    }
+
+    fn finish(mode: PieceMode, h: &mut Heard) -> Option<Piece> {
         h.closed = true;
         if h.robin {
             return None;
         }
-        let text = final_piece(h.early.as_deref(), &h.text)?;
+        let text = match mode {
+            PieceMode::Continue => continuation(h.sent.as_deref(), &h.text)?,
+            PieceMode::Complete => final_piece(h.sent.as_deref(), &h.text)?,
+        };
         Self::piece(h, text)
     }
 
@@ -198,10 +256,10 @@ impl Tracker {
         if self.cur.as_ref().map(|h| h.id) != Some(t.utterance) {
             if let Some(h) = self.cur.as_mut() {
                 if !h.closed {
-                    out.extend(Self::finish(h));
+                    out.extend(Self::finish(self.mode, h));
                 }
             }
-            self.cur = Some(Heard { id: t.utterance, text: String::new(), last_change: now, speech_end: None, early: None, robin: false, closed: false });
+            self.cur = Some(Heard { id: t.utterance, text: String::new(), last_change: now, speech_end: None, sent: None, robin: false, closed: false });
         }
         let h = self.cur.as_mut().unwrap();
         if h.closed {
@@ -217,21 +275,22 @@ impl Tracker {
         }
         if t.is_final {
             h.speech_end = h.speech_end.or(t.t_speech_end);
-            out.extend(Self::finish(h));
+            out.extend(Self::finish(self.mode, h));
         }
         out
     }
 
-    /// When the current partial may be sent.
+    /// When the current text may be sent.
     pub fn deadline(&self) -> Option<f64> {
         let h = self.cur.as_ref()?;
         if h.closed || h.robin {
             return None;
         }
         let se = h.speech_end?;
-        if h.early.is_none() && norm_words(&h.text).len() >= MIN_EARLY_WORDS {
+        if Self::unsent(self.mode, h) >= MIN_EARLY_WORDS {
             Some((h.last_change + COMMIT_STABLE_MS).max(se + COMMIT_QUIET_MS))
         } else {
+            // The rest goes with the final text, or after a long quiet without one.
             Some(se + COMMIT_LATE_MS)
         }
     }
@@ -241,13 +300,18 @@ impl Tracker {
         if now + 0.5 < d {
             return Vec::new();
         }
+        let mode = self.mode;
         let h = self.cur.as_mut().unwrap();
-        if h.early.is_none() && norm_words(&h.text).len() >= MIN_EARLY_WORDS {
-            h.early = Some(h.text.clone());
-            return Self::piece(h, h.text.trim().to_string()).into_iter().collect();
+        if Self::unsent(mode, h) >= MIN_EARLY_WORDS {
+            let text = match mode {
+                PieceMode::Continue => continuation(h.sent.as_deref(), &h.text),
+                PieceMode::Complete => Some(h.text.trim().to_string()),
+            };
+            h.sent = Some(h.text.clone());
+            return text.and_then(|t| Self::piece(h, t)).into_iter().collect();
         }
         // Long quiet and no final: the recogniser missed the end. Send what there is and close the utterance.
-        Self::finish(h).into_iter().collect()
+        Self::finish(mode, h).into_iter().collect()
     }
 }
 // ---------------------------------------------------------------------------------------------------------------
@@ -274,22 +338,28 @@ pub fn should_prewarm(turns: u32, first_token_ms: &[f64]) -> bool {
 }
 
 const WARM: &str = r#"(Nobody has spoken yet. Reply {"skip":true}.)"#;
+/// A real turn sent before a session is used, so the first turn someone waits for is not its slowest. Its ops are
+/// thrown away.
+const WARM_TURN: &str = "(Warm-up, not part of the talk: draw this one sentence. These ops are thrown away and never shown, so do not reuse these ids later.)\nHeard: The demo client sends a request to the demo server.";
 
 /// The first message of a replacement session: the diagram so far and the last few things said.
 pub fn seed_message(graph: &Graph, recent: &[String]) -> String {
     let talk = if recent.is_empty() { "(none)".to_string() } else { recent.join(" / ") };
     format!(
         "You are taking over a diagram that is already on the board. Keep using these ids.\nDiagram so far: {}\nLast things said: {}\nReply {{\"skip\":true}} now.",
-        graph.to_json(),
+        graph.to_model_json(),
         talk
     )
 }
 
 /// The user message for one turn. `graph_note`: the diagram, when it changed since this session was seeded.
-pub fn turn_message(pieces: &[Piece], graph_note: Option<&Graph>) -> String {
+pub fn turn_message(pieces: &[Piece], graph_note: Option<&Graph>, user_notes: &[String]) -> String {
     let mut lines: Vec<String> = Vec::new();
     if let Some(g) = graph_note {
-        lines.push(format!("(Diagram now: {})", g.to_json()));
+        lines.push(format!("(Diagram now: {})", g.to_model_json()));
+    }
+    for n in user_notes {
+        lines.push(format!("({n})"));
     }
     let mut heard: Vec<&str> = Vec::new();
     for p in pieces {
@@ -317,6 +387,8 @@ struct Slot {
     turns: u32,
     first_token_ms: Vec<f64>,
     seed_rev: u64,
+    /// Warm-up turns still to run before the session takes real turns.
+    warm_left: u8,
 }
 
 #[derive(Debug)]
@@ -344,7 +416,7 @@ fn ms(a: Option<f64>, b: Option<f64>) -> Value {
 impl Turn {
     fn record(&self, now: f64) -> Value {
         json!({
-            "t": now, "kind": "diagram_turn", "session": self.sid, "turn": self.n,
+            "t": now, "kind": "diagram_turn", "session": self.sid, "turn": self.n, "speech_end": self.speech_end,
             "pieces": self.pieces.len(), "words": self.pieces.iter().map(|p| p.words).sum::<usize>(),
             "ops": self.ops, "changed": self.changed, "skipped": self.failed.is_none() && self.changed == 0,
             "bad_lines": self.bad_lines, "error": self.failed,
@@ -370,6 +442,8 @@ struct Active {
     drawing: Vec<Turn>,
     last_speech: f64,
     recent: VecDeque<String>,
+    /// What the user changed on the board since the last turn, for the model.
+    notes: Vec<String>,
     lines: LineBuf,
     failures: u32,
     turns: u32,
@@ -525,7 +599,8 @@ impl Ctl {
         let _ = std::fs::create_dir_all(&self.cwd);
         match Session::spawn(self.next_sid, &claude, &self.cfg.model, &self.cwd, self.sess_tx.clone()) {
             Ok(s) => {
-                let mut slot = Slot { s, ready: false, init_ok: false, started: now_ms(), turns: 0, first_token_ms: Vec::new(), seed_rev };
+                let mut slot =
+                    Slot { s, ready: false, init_ok: false, started: now_ms(), turns: 0, first_token_ms: Vec::new(), seed_rev, warm_left: 1 };
                 // The CLI reports its credential only after a first message: this one warms it up.
                 if let Err(e) = slot.s.send(first).await {
                     eprintln!("robind: diagram session write failed: {e}");
@@ -577,7 +652,7 @@ impl Ctl {
         self.st = Some(Active {
             started: now,
             graph: Graph::default(),
-            tracker: Tracker::default(),
+            tracker: Tracker::new(PieceMode::from_env()),
             queue: Vec::new(),
             cur: None,
             next: None,
@@ -585,6 +660,7 @@ impl Ctl {
             drawing: Vec::new(),
             last_speech: now,
             recent: VecDeque::new(),
+            notes: Vec::new(),
             lines: LineBuf::default(),
             failures: 0,
             turns: 0,
@@ -709,7 +785,8 @@ impl Ctl {
         }
         let pieces = std::mem::take(&mut st.queue);
         let note = (st.graph.rev != cur.seed_rev).then_some(&st.graph);
-        let text = turn_message(&pieces, note);
+        let notes = std::mem::take(&mut st.notes);
+        let text = turn_message(&pieces, note, &notes);
         if debug_text() {
             eprintln!("robind: [debug] send {:?}", text.chars().take(300).collect::<String>());
         }
@@ -782,6 +859,13 @@ impl Ctl {
                 if !slot.ready {
                     if !slot.init_ok {
                         self.stop("no_init", Some("Claude did not start"));
+                        return;
+                    }
+                    if slot.warm_left > 0 {
+                        slot.warm_left -= 1;
+                        if let Err(e) = slot.s.send(WARM_TURN).await {
+                            eprintln!("robind: diagram session write failed: {e}");
+                        }
                         return;
                     }
                     slot.ready = true;
@@ -916,6 +1000,23 @@ impl Ctl {
                 self.save.scene = Some(s);
                 self.save.mark(now);
             }
+            BoardEvent::Edit(e) => {
+                let Some(st) = self.st.as_mut() else { return };
+                let rev = st.graph.rev;
+                if let Some(note) = st.graph.user_edit(&e) {
+                    st.notes.push(note);
+                }
+                if st.graph.rev != rev {
+                    // The board redraws around the change; the model's view of the graph is only updated by notes.
+                    if let Some(c) = st.cur.as_mut() {
+                        if c.seed_rev == rev {
+                            c.seed_rev = st.graph.rev;
+                        }
+                    }
+                    self.push_graph();
+                    self.save.mark(now);
+                }
+            }
         }
     }
 
@@ -1007,8 +1108,40 @@ mod tests {
     }
 
     #[test]
+    fn continuations() {
+        assert_eq!(continuation(None, "We have an API."), Some("We have an API.".into()));
+        assert_eq!(continuation(Some("We have an API"), "We have an API."), None);
+        assert_eq!(continuation(Some("We have an API and a"), "We have an API"), None);
+        assert_eq!(continuation(Some("We have an API"), "We have an API and a database."), Some("…and a database.".into()));
+        // the cut-off word was rewritten: the piece starts there
+        assert_eq!(continuation(Some("stores files in an S"), "stores files in an S3 bucket."), Some("…S3 bucket.".into()));
+        assert_eq!(continuation(Some("the mobile laptop talks"), "The mobile app talks to the API."), Some("…app talks to the API.".into()));
+        assert_eq!(continuation(None, "  "), None);
+    }
+
+    #[test]
+    fn continue_mode_sends_only_new_words() {
+        let mut k = Tracker::new(PieceMode::Continue);
+        k.on_transcript(0.0, &tr(1, "The web app calls the", false, Some(0.0)), false);
+        assert_eq!(k.deadline(), Some(COMMIT_QUIET_MS));
+        assert_eq!(k.tick(COMMIT_QUIET_MS)[0].text, "The web app calls the");
+        // the speaker goes on after a pause: the new words go at the next pause
+        k.on_transcript(1000.0, &tr(1, "The web app calls the API and the API writes to", false, None), false);
+        assert_eq!(k.deadline(), None); // talking
+        k.on_transcript(1500.0, &tr(1, "The web app calls the API and the API writes to", false, Some(1400.0)), false);
+        assert_eq!(k.deadline(), Some(1650.0));
+        assert_eq!(k.tick(1650.0)[0].text, "…API and the API writes to");
+        // a short tail waits for the final, which sends only that tail
+        k.on_transcript(2000.0, &tr(1, "The web app calls the API and the API writes to Postgres", false, Some(1900.0)), false);
+        assert_eq!(k.deadline(), Some(1900.0 + COMMIT_LATE_MS));
+        let p = k.on_transcript(2600.0, &tr(1, "The web app calls the API, and the API writes to Postgres.", true, Some(1900.0)), false);
+        assert_eq!(p[0].text, "…Postgres.");
+        assert_eq!(p[0].speech_end, Some(1900.0));
+    }
+
+    #[test]
     fn early_piece_at_the_pause_then_complete_sentence() {
-        let mut k = Tracker::default();
+        let mut k = Tracker::new(PieceMode::Complete);
         assert!(k.on_transcript(0.0, &tr(1, "The web app", false, None), false).is_empty());
         assert_eq!(k.deadline(), None); // still talking
         assert!(k.on_transcript(100.0, &tr(1, "The web app calls the", false, None), false).is_empty());
@@ -1093,9 +1226,11 @@ mod tests {
         assert!(s.contains("we have an API"));
         assert!(s.ends_with(r#"Reply {"skip":true} now."#));
         let p = |t: &str| Piece { text: t.into(), speech_end: None, words: 1 };
-        assert_eq!(turn_message(&[p("a b"), p("c")], None), "Heard: a b c");
-        assert_eq!(turn_message(&[p("a"), p("Complete: x y"), p("c")], None), "Heard: a\nComplete: x y\nHeard: c");
-        assert!(turn_message(&[p("a")], Some(&g)).starts_with("(Diagram now: {"));
+        assert_eq!(turn_message(&[p("a b"), p("c")], None, &[]), "Heard: a b c");
+        assert_eq!(turn_message(&[p("a b"), p("…c")], None, &[]), "Heard: a b …c");
+        assert_eq!(turn_message(&[p("a"), p("Complete: x y"), p("c")], None, &[]), "Heard: a\nComplete: x y\nHeard: c");
+        assert!(turn_message(&[p("a")], Some(&g), &[]).starts_with("(Diagram now: {"));
+        assert_eq!(turn_message(&[p("a")], None, &["The user renamed api to \"Gateway\" on the board.".into()]), "(The user renamed api to \"Gateway\" on the board.)\nHeard: a");
     }
 
     #[test]

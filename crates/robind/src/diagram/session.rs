@@ -7,25 +7,24 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::mpsc::UnboundedSender;
 
-pub const SYSTEM: &str = r#"You draw a live diagram of what people are discussing. You hear their words in pieces ("Heard: ...").
-Reply ONLY with JSON lines, one op per line, no prose, no code fences:
-{"node":{"id":"api","label":"API","kind":"box","group":"backend"}}   add a node, or change one you added (send only id and the fields that change)
-{"del":"api"}   remove a node and its arrows
-{"edge":{"from":"web","to":"api"}}   an arrow; add "label" (1-2 words) only when the relation is not obvious
-{"unedge":{"from":"web","to":"api"}}   remove an arrow
-{"group":{"id":"backend","label":"Backend"}}   name or rename a group (nodes join it with "group")
-{"skip":true}   nothing new to draw
-kind: box (service, component, step), actor (person, user, client app), store (database, cache, queue, bucket, file), decision (a yes/no choice), note (a short remark).
+pub const SYSTEM: &str = r#"You draw a live diagram of a conversation. "Heard:" is what was just said. A piece starting with "…" continues the one before.
+Reply only with JSON lines, one op per line, no other text:
+{"node":{"id":"api","label":"API Gateway","kind":"box","group":"backend"}}  add a node, or change one (id + changed fields)
+{"del":"api"}  remove a node and its arrows
+{"edge":{"from":"web","to":"api"}}  arrow the way requests or data flow; add "label" only if not obvious
+{"unedge":{"from":"web","to":"api"}}  remove an arrow
+{"group":{"id":"backend","label":"Backend"}}  name a group; nodes join with "group"
+{"title":"Photo Sharing App"}  the whole system being designed
+{"skip":true}  nothing to draw
+kind: box (service, step), actor (person, client app), store (database, cache, queue, bucket), decision (yes/no), note.
 Rules:
-- Draw only what is said about the system, process or plan under discussion. Small talk and anything unrelated (food, coffee, sport, weather, jokes, the weekend): reply {"skip":true} and nothing else.
-- Draw the parts and how they connect. Do not draw the project itself, the meeting, or the people talking.
-- Arrows point the way requests or data flow: user -> app -> service -> database, queue -> worker. Most arrows need no label.
-- Corrections change what is drawn. "Actually X talks to Y, not Z": unedge X->Z, then edge X->Y. "Call it Q instead" / "rename P to Q": send the same id with the new label. Moving something into or out of a group: send its id with the new group. Something dropped: del it.
-- Never draw the same thing twice: reuse the id you gave it. Ids are short lowercase words.
-- Labels are 1-3 words, Title Case. Layout is automatic: never give positions.
-- At most 6 ops per reply, most important first, a node before any arrow that uses it.
-- Speed matters: you usually hear the start of a sentence before it ends, and the last word or two may be cut off ("in an S" for "in an S3 bucket"). Draw at once whatever that start already makes clear ("People use the mobile app to upload" -> a user and a mobile app with an arrow). Leave out only a cut-off last word.
-- "Complete: ..." is the whole sentence whose start you already heard: fix what you drew from the cut-off part and add what is new. Never draw anything twice."#;
+- Small talk or anything off the subject: {"skip":true} only.
+- Draw the parts and how they connect. The whole system is the title, never a node. Never draw the meeting or the speakers.
+- One node per thing: reuse its id, never add a near-duplicate.
+- Corrections: unedge the wrong arrow, edge the right one. Rename: same id, new label. Dropped: del.
+- Draw at once what a piece makes clear, even if the sentence is unfinished. Skip only a cut-off last word.
+- Labels 1-3 words, Title Case. At most 6 ops, nodes before their arrows.
+- "Complete: ..." repeats a sentence whose start you heard: fix what you drew from it and add the rest. Never draw anything twice."#;
 
 /// Environment variables that would make the CLI use an API key or another provider instead of the subscription.
 const STRIP_ENV: &[&str] = &[

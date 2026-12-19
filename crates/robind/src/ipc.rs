@@ -74,6 +74,16 @@ pub enum Incoming {
         #[serde(default)]
         t_done: f64,
     },
+    /// The screen for a `capture_screen` request (or the reason there is none).
+    Screen(crate::look::Screen),
+    /// The overlay drew the marks of `ink{id}`.
+    InkShown {
+        id: String,
+        #[serde(default)]
+        t_shown: f64,
+        #[serde(default)]
+        snapped: usize,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -109,6 +119,24 @@ pub enum Outgoing {
         #[serde(flatten)]
         action: Action,
     },
+    /// Capture the display the pointer is on and answer with `screen{id}`.
+    CaptureScreen {
+        id: String,
+    },
+    /// Draw these marks (global screen points, top-left origin) on top of the screen.
+    Ink {
+        id: String,
+        marks: Vec<crate::look::Mark>,
+        ttl_ms: u64,
+    },
+    /// Show this text under the presence mark.
+    Card {
+        text: String,
+        ttl_ms: u64,
+        error: bool,
+    },
+    /// Remove all ink and the card.
+    ClearInk,
 }
 
 #[cfg(test)]

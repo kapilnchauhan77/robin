@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 
 @main
 struct RobinMain {
@@ -12,7 +13,7 @@ struct RobinMain {
 }
 
 @MainActor
-final class AppController: NSObject, NSApplicationDelegate {
+final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let flags = Flags.parse()
     private let daemon = Daemon()
     private var presence: PresenceMark!
@@ -23,11 +24,34 @@ final class AppController: NSObject, NSApplicationDelegate {
     private let statusLine = NSMenuItem(title: "Starting", action: nil, keyEquivalent: "")
     private let pauseItem = NSMenuItem(title: "Pause listening", action: #selector(togglePause), keyEquivalent: "")
     private var paused = false
+    private var screenLook: ScreenLook!
+    private var ink: InkOverlay!
+    private let screenItem = NSMenuItem(title: "Allow Screen Recording (to ask about the screen)\u{2026}", action: #selector(openScreenSettings), keyEquivalent: "")
+    private let axItem = NSMenuItem(title: "Allow Accessibility (exact pointing)\u{2026}", action: #selector(askAccessibility), keyEquivalent: "")
+    private var axHintShown = false
 
     func applicationDidFinishLaunching(_ n: Notification) {
         presence = PresenceMark()
         actions = Actions(daemon: daemon)
         front = FrontApp(daemon: daemon)
+        screenLook = ScreenLook(daemon: daemon, fixedImage: flags.screenImage)
+        screenLook.onHint = { [weak self] s in self?.statusLine.title = s }
+        ink = InkOverlay()
+        ink.onShown = { [weak self] id, snapped in
+            self?.daemon.send(["type": "ink_shown", "id": id, "t_shown": nowMs(), "snapped": snapped])
+        }
+        if let out = ProcessInfo.processInfo.environment["ROBIN_INK_SNAPSHOT"], let bg = flags.screenImage {
+            ink.afterDraw = { [weak self] in
+                guard let self else { return }
+                let p = NSEvent.mouseLocation
+                let s = NSScreen.screens.first { NSMouseInRect(p, $0.frame, false) } ?? NSScreen.screens[0]
+                InkSnapshot.write(to: out, background: bg, screen: s, ink: self.ink.inkPanels,
+                                  glassy: [self.ink.cardPanel, self.presence.panelForSnapshot])
+            }
+        }
+        daemon.onTranscriptSent = { [weak self] t in
+            DispatchQueue.main.async { self?.presence.setTranscript(t) }
+        }
         buildMenu()
 
         daemon.onMessage = { [weak self] m in self?.route(m) }
@@ -55,6 +79,36 @@ final class AppController: NSObject, NSApplicationDelegate {
             presence.apply(state: s, label: m["label"] as? String)
         case "action":
             actions.handle(m)
+        case "capture_screen":
+            if let id = m["id"] as? String { log("capture_screen \(id)"); screenLook.capture(id: id) }
+        case "ink":
+            guard let id = m["id"] as? String, let marks = m["marks"] as? [[String: Any]] else { return }
+            let ttl = m["ttl_ms"] as? Double ?? 8000
+            let box = MessageDict(["marks": marks])
+            let count = marks.count
+            // A fixed test screenshot is not the real screen: nothing to snap to.
+            let snap = flags.screenImage == nil
+            DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+                let raw = box.value["marks"] as? [[String: Any]] ?? []
+                let (snapped, n) = snap ? Snapper.snap(raw) : (raw, 0)
+                let out = MessageDict(["marks": snapped])
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        log("ink \(id) marks=\(count) snapped=\(n)")
+                        self.ink.show(id: id, marks: out.value["marks"] as? [[String: Any]] ?? [], snapped: n, ttlMs: ttl)
+                        if !Snapper.allowed && !self.axHintShown {
+                            self.axHintShown = true
+                            self.statusLine.title = "Tip: allow Accessibility in this menu for exact pointing"
+                        }
+                    }
+                }
+            }
+        case "card":
+            guard let t = m["text"] as? String else { return }
+            ink.showCard(t, ttlMs: m["ttl_ms"] as? Double ?? 8000, error: m["error"] as? Bool ?? false)
+        case "clear_ink":
+            ink.clear()
         default: break
         }
     }
@@ -73,6 +127,11 @@ final class AppController: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
         pauseItem.target = self
         menu.addItem(pauseItem)
+        screenItem.target = self
+        axItem.target = self
+        menu.addItem(screenItem)
+        menu.addItem(axItem)
+        menu.delegate = self
         let audit = NSMenuItem(title: "Open audit log", action: #selector(openAudit), keyEquivalent: "")
         audit.target = self
         menu.addItem(audit)
@@ -98,4 +157,22 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     @objc private func quitApp() { NSApp.terminate(nil) }
+
+    /// Permission items show only while the permission is missing.
+    func menuWillOpen(_ menu: NSMenu) {
+        screenItem.isHidden = flags.screenImage != nil || ScreenLook.screenAllowed
+        axItem.isHidden = Snapper.allowed
+    }
+
+    @objc private func openScreenSettings() {
+        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") { NSWorkspace.shared.open(u) }
+    }
+
+    /// Only from this menu item, never on its own.
+    @objc private func askAccessibility() {
+        let opts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+        if !AXIsProcessTrustedWithOptions(opts), let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(u)
+        }
+    }
 }

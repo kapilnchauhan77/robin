@@ -1,0 +1,435 @@
+import AppKit
+import Carbon.HIToolbox
+
+private func rgb(_ v: UInt32, _ a: CGFloat = 1) -> NSColor {
+    NSColor(srgbRed: CGFloat(v >> 16 & 255) / 255, green: CGFloat(v >> 8 & 255) / 255, blue: CGFloat(v & 255) / 255, alpha: a)
+}
+
+private let crimson = rgb(0xD7263D)
+private let gold = rgb(0xE9B949)
+private let glass = NSColor(srgbRed: 0.08, green: 0.09, blue: 0.10, alpha: 0.86)
+
+/// Test mode only (--audio-file or --screen-image) with ROBIN_PANEL_CAPTURABLE=1: panels may be captured.
+nonisolated func panelSharing() -> NSWindow.SharingType {
+    let a = CommandLine.arguments
+    let test = a.contains("--audio-file") || a.contains("--screen-image")
+    return (test && ProcessInfo.processInfo.environment["ROBIN_PANEL_CAPTURABLE"] == "1") ? .readOnly : .none
+}
+
+@MainActor private func makePanel(_ frame: NSRect, level: NSWindow.Level) -> NSPanel {
+    let p = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    p.level = level
+    p.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+    p.ignoresMouseEvents = true
+    p.hasShadow = false
+    p.isOpaque = false
+    p.backgroundColor = .clear
+    p.hidesOnDeactivate = false
+    p.isReleasedWhenClosed = false
+    p.sharingType = panelSharing()  // never in screenshots, including Robin's own capture
+    return p
+}
+
+/// Esc while ink is up. A hot key registered only while marks are visible: Esc is never taken otherwise,
+/// and no keyboard monitoring (Input Monitoring) is needed.
+@MainActor
+final class EscKey {
+    nonisolated(unsafe) private static var target: EscKey?
+    private var ref: EventHotKeyRef?
+    private var installed = false
+    var onPress: (() -> Void)?
+
+    func enable() {
+        guard ref == nil else { return }
+        if !installed {
+            installed = true
+            EscKey.target = self
+            var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+            InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
+                DispatchQueue.main.async { MainActor.assumeIsolated { EscKey.target?.onPress?() } }
+                return noErr
+            }, 1, &spec, nil, nil)
+        }
+        let hid = EventHotKeyID(signature: OSType(0x524F_424E), id: 1)
+        let rc = RegisterEventHotKey(UInt32(kVK_Escape), 0, hid, GetApplicationEventTarget(), 0, &ref)
+        if rc != noErr { ref = nil; log("esc hot key unavailable (\(rc))") }
+    }
+
+    func disable() {
+        if let r = ref { UnregisterEventHotKey(r) }
+        ref = nil
+    }
+}
+
+/// Robin's ink: one transparent, click-through, non-activating panel per display, above normal windows.
+/// Marks arrive in Quartz points (global, top-left origin).
+@MainActor
+final class InkOverlay {
+    private var panels: [CGDirectDisplayID: NSPanel] = [:]
+    private var gen = 0
+    private let esc = EscKey()
+    private let card = Card()
+    private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+    var onShown: ((String, Int) -> Void)?
+    /// Called once all marks are drawn (for the docs snapshot in test mode).
+    var afterDraw: (() -> Void)?
+
+    init() {
+        esc.onPress = { [weak self] in self?.clear() }
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.clear(); self?.panels.values.forEach { $0.orderOut(nil) }; self?.panels = [:] }
+        }
+    }
+
+    private func panel(for s: NSScreen) -> NSPanel {
+        let id = Coords.displayID(s)
+        if let p = panels[id], p.frame == s.frame { return p }
+        panels[id]?.orderOut(nil)
+        let p = makePanel(s.frame, level: NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue - 1))
+        let v = NSView(frame: NSRect(origin: .zero, size: s.frame.size))
+        v.wantsLayer = true
+        p.contentView = v
+        panels[id] = p
+        return p
+    }
+
+    func show(id: String, marks: [[String: Any]], snapped: Int, ttlMs: Double) {
+        removeInk(animated: false)
+        gen += 1
+        let g = gen
+        // Where the ink is (AppKit global points, with room for the stroke and a label): the card keeps clear of it.
+        card.avoid = marks.compactMap { m in
+            guard let x = m["x"] as? Double, let y = m["y"] as? Double else { return nil }
+            return Coords.toAppKit(CGRect(x: x, y: y, width: m["w"] as? Double ?? 0, height: m["h"] as? Double ?? 0)).insetBy(dx: -24, dy: -40)
+        }
+        card.relayout()
+        for s in NSScreen.screens {
+            let rects = marks.compactMap { m -> (String, CGRect, String?)? in
+                guard let k = m["kind"] as? String, let x = m["x"] as? Double, let y = m["y"] as? Double else { return nil }
+                let r = Coords.toAppKit(CGRect(x: x, y: y, width: m["w"] as? Double ?? 0, height: m["h"] as? Double ?? 0))
+                guard s.frame.intersects(r.insetBy(dx: -2, dy: -2)) else { return nil }
+                return (k, r.offsetBy(dx: -s.frame.minX, dy: -s.frame.minY), m["text"] as? String)
+            }
+            if rects.isEmpty { continue }
+            let p = panel(for: s)
+            guard let root = p.contentView?.layer else { continue }
+            root.sublayers?.forEach { $0.removeFromSuperlayer() }
+            root.opacity = 1
+            for (i, (k, r, text)) in rects.enumerated() {
+                draw(kind: k, rect: r, text: text, in: root, bounds: CGRect(origin: .zero, size: s.frame.size), delay: Double(i) * 0.08)
+            }
+            p.orderFrontRegardless()
+        }
+        esc.enable()
+        DispatchQueue.main.async { [weak self] in self?.onShown?(id, snapped) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+            guard let self, self.gen == g else { return }
+            self.afterDraw?()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + ttlMs / 1000) { [weak self] in
+            guard let self, self.gen == g else { return }
+            self.removeInk(animated: true)
+        }
+    }
+
+    func showCard(_ text: String, ttlMs: Double, error: Bool) {
+        card.show(text, ttlMs: ttlMs, error: error)
+        esc.enable()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in self?.afterDraw?() }
+    }
+
+    /// "Robin, clear", Esc, or a new question.
+    func clear() {
+        card.avoid = []
+        removeInk(animated: true)
+        card.hide()
+    }
+
+    var cardPanel: NSPanel { card.panel }
+    var inkPanels: [NSPanel] { Array(panels.values) }
+
+    private func removeInk(animated: Bool) {
+        gen += 1
+        let g = gen
+        esc.disable()
+        for p in panels.values {
+            guard let root = p.contentView?.layer, !(root.sublayers ?? []).isEmpty else { continue }
+            if animated && !reduceMotion {
+                CATransaction.begin()
+                CATransaction.setAnimationDuration(0.3)
+                CATransaction.setCompletionBlock { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.gen == g else { return }
+                        root.sublayers?.forEach { $0.removeFromSuperlayer() }
+                        p.orderOut(nil)
+                    }
+                }
+                root.opacity = 0
+                CATransaction.commit()
+            } else {
+                root.sublayers?.forEach { $0.removeFromSuperlayer() }
+                p.orderOut(nil)
+            }
+        }
+    }
+
+    // MARK: drawing
+
+    private func stroke(_ path: CGPath, in root: CALayer, delay: Double, width: CGFloat = 4) {
+        let l = CAShapeLayer()
+        l.path = path
+        l.fillColor = nil
+        l.strokeColor = crimson.cgColor
+        l.lineWidth = width
+        l.lineCap = .round
+        l.lineJoin = .round
+        l.shadowColor = crimson.cgColor
+        l.shadowOpacity = 0.85
+        l.shadowRadius = 7
+        l.shadowOffset = .zero
+        root.addSublayer(l)
+        guard !reduceMotion else { return }
+        let a = CABasicAnimation(keyPath: "strokeEnd")
+        a.fromValue = 0
+        a.toValue = 1
+        a.duration = 0.25
+        a.beginTime = CACurrentMediaTime() + delay
+        a.fillMode = .backwards
+        a.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        l.add(a, forKey: "draw")
+    }
+
+    private func draw(kind: String, rect r: CGRect, text: String?, in root: CALayer, bounds: CGRect, delay: Double) {
+        var anchor = r  // where a label goes
+        switch kind {
+        case "circle":
+            // A slightly loose hand-drawn loop around the element: overshoots its start a little.
+            let pad: CGFloat = 8
+            var e = r.insetBy(dx: -pad, dy: -pad)
+            if e.width < 36 { e = e.insetBy(dx: -(36 - e.width) / 2, dy: 0) }
+            if e.height < 30 { e = e.insetBy(dx: 0, dy: -(30 - e.height) / 2) }
+            let p = CGMutablePath()
+            let c = CGPoint(x: e.midX, y: e.midY)
+            let steps = 64
+            for i in 0...steps {
+                let t = Double(i) / Double(steps) * 2.15 * Double.pi + 2.4
+                let wobble = 1 + 0.035 * sin(Double(i) / Double(steps) * 6)
+                let pt = CGPoint(x: c.x + e.width / 2 * CGFloat(cos(t) * wobble), y: c.y + e.height / 2 * CGFloat(sin(t) * wobble))
+                if i == 0 { p.move(to: pt) } else { p.addLine(to: pt) }
+            }
+            stroke(p, in: root, delay: delay)
+            anchor = e
+        case "box":
+            let e = r.insetBy(dx: -6, dy: -6)
+            stroke(CGPath(roundedRect: e, cornerWidth: 8, cornerHeight: 8, transform: nil), in: root, delay: delay)
+            anchor = e
+        case "underline":
+            let p = CGMutablePath()
+            p.move(to: CGPoint(x: r.minX, y: r.minY - 4))
+            p.addLine(to: CGPoint(x: r.maxX, y: r.minY - 5))
+            stroke(p, in: root, delay: delay)
+        case "arrow":
+            // Comes in from the side with more room, toward the middle of the screen, and stops just short of the box.
+            let c = CGPoint(x: r.midX, y: r.midY)
+            var dx = bounds.midX - c.x, dy = bounds.midY - c.y
+            let len = max(1, (dx * dx + dy * dy).squareRoot())
+            dx /= len; dy /= len
+            let reach = max(r.width, r.height) / 2 + 10
+            let tip = CGPoint(x: c.x + dx * reach, y: c.y + dy * reach)
+            let tail = CGPoint(x: tip.x + dx * 110, y: tip.y + dy * 110)
+            let p = CGMutablePath()
+            p.move(to: tail)
+            p.addQuadCurve(to: tip, control: CGPoint(x: (tail.x + tip.x) / 2 - dy * 18, y: (tail.y + tip.y) / 2 + dx * 18))
+            let ang = atan2(-dy, -dx)
+            for s in [-0.5, 0.5] {
+                p.move(to: tip)
+                p.addLine(to: CGPoint(x: tip.x - 16 * cos(ang + s), y: tip.y - 16 * sin(ang + s)))
+            }
+            stroke(p, in: root, delay: delay)
+            anchor = CGRect(x: tail.x - 1, y: tail.y - 1, width: 2, height: 2)
+        default:  // label
+            break
+        }
+        if let t = text, !t.isEmpty { label(t, near: anchor, kind: kind, in: root, bounds: bounds, delay: delay + 0.2) }
+    }
+
+    private func label(_ text: String, near a: CGRect, kind: String, in root: CALayer, bounds: CGRect, delay: Double) {
+        let font = NSFont.systemFont(ofSize: 14, weight: .semibold)
+        let str = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: gold])
+        let size = str.size()
+        let w = ceil(size.width) + 20, h = ceil(size.height) + 10
+        var x = a.midX - w / 2
+        var y = a.maxY + 8  // above
+        if kind == "label" { y = a.minY }
+        if y + h > bounds.maxY - 4 { y = a.minY - h - 8 }  // no room above: below
+        x = min(max(x, bounds.minX + 6), bounds.maxX - w - 6)
+        y = min(max(y, bounds.minY + 6), bounds.maxY - h - 6)
+        let bg = CALayer()
+        bg.frame = CGRect(x: x, y: y, width: w, height: h)
+        bg.backgroundColor = glass.cgColor
+        bg.cornerRadius = h / 2
+        bg.borderWidth = 1
+        bg.borderColor = gold.withAlphaComponent(0.35).cgColor
+        let tl = CATextLayer()
+        tl.string = str
+        tl.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
+        tl.frame = CGRect(x: 10, y: (h - ceil(size.height)) / 2, width: ceil(size.width) + 2, height: ceil(size.height))
+        bg.addSublayer(tl)
+        root.addSublayer(bg)
+        guard !reduceMotion else { return }
+        let f = CABasicAnimation(keyPath: "opacity")
+        f.fromValue = 0
+        f.toValue = 1
+        f.duration = 0.15
+        f.beginTime = CACurrentMediaTime() + delay
+        f.fillMode = .backwards
+        bg.add(f, forKey: "in")
+    }
+}
+
+/// The answer text, on dark glass under the presence mark: at most 3 lines, fades with the ink.
+@MainActor
+final class Card {
+    let panel: NSPanel
+    private let effect = NSVisualEffectView()
+    private let text = NSTextField(wrappingLabelWithString: "")
+    private var gen = 0
+    private let maxW: CGFloat = 460
+    /// Areas the card must not cover (the marks).
+    var avoid: [CGRect] = []
+    private var current: (String, Bool)?
+
+    init() {
+        panel = makePanel(NSRect(x: 0, y: 0, width: 300, height: 40), level: .statusBar)
+        effect.material = .hudWindow
+        effect.appearance = NSAppearance(named: .darkAqua)
+        effect.state = .active
+        effect.blendingMode = .behindWindow
+        effect.wantsLayer = true
+        effect.layer?.cornerRadius = 14
+        effect.layer?.masksToBounds = true
+        effect.layer?.backgroundColor = glass.withAlphaComponent(0.55).cgColor
+        effect.layer?.borderWidth = 1
+        effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
+        var font = NSFont.systemFont(ofSize: 14, weight: .medium)
+        if let d = font.fontDescriptor.withDesign(.rounded), let f = NSFont(descriptor: d, size: 14) { font = f }
+        text.font = font
+        text.maximumNumberOfLines = 3
+        text.lineBreakMode = .byWordWrapping
+        text.cell?.truncatesLastVisibleLine = true
+        effect.addSubview(text)
+        panel.contentView = effect
+        panel.alphaValue = 0
+    }
+
+    /// Same place rule as the presence mark (Presence.swift): under the notch or menu bar of the main screen.
+    private func top() -> (NSScreen, CGFloat)? {
+        guard let s = NSScreen.main else { return nil }
+        let pillTop = s.safeAreaInsets.top > 0 ? s.frame.maxY - s.safeAreaInsets.top - 6 : s.visibleFrame.maxY - 6
+        return (s, pillTop - 30 - 8)
+    }
+
+    /// Size for the text: wraps at the maximum width, at most 3 lines.
+    private func size(_ s: String) -> NSSize {
+        let inner = maxW - 32
+        let bounds = NSRect(x: 0, y: 0, width: inner, height: 1000)
+        let one = text.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: 10_000, height: 1000)) ?? .zero
+        if one.width <= inner { return NSSize(width: ceil(one.width), height: ceil(one.height)) }
+        let wrapped = text.cell?.cellSize(forBounds: bounds) ?? .zero
+        let lineH = ceil(one.height)
+        return NSSize(width: inner, height: min(ceil(wrapped.height), lineH * 3))
+    }
+
+    /// Under the presence mark, unless that covers a mark: then at the bottom of the screen.
+    private func place(_ w: CGFloat, _ h: CGFloat) {
+        guard let (screen, topY) = top() else { return }
+        var f = NSRect(x: (screen.frame.midX - w / 2).rounded(), y: topY - h, width: w, height: h)
+        if avoid.contains(where: { $0.intersects(f) }) {
+            f.origin.y = screen.visibleFrame.minY + 28
+            if avoid.contains(where: { $0.intersects(f) }) { f.origin.y = screen.visibleFrame.midY - h / 2 }
+        }
+        panel.setFrame(f, display: true)
+    }
+
+    func relayout() {
+        guard let (s, e) = current, panel.isVisible else { return }
+        layout(s, error: e)
+    }
+
+    private func layout(_ s: String, error: Bool) {
+        text.stringValue = s
+        text.textColor = error ? rgb(0xFF8A8A) : NSColor.white.withAlphaComponent(0.95)
+        text.preferredMaxLayoutWidth = maxW - 32
+        let fit = size(s)
+        let w = fit.width + 32, h = fit.height + 22
+        text.frame = NSRect(x: 16, y: 11, width: fit.width + 1, height: fit.height)
+        effect.frame = NSRect(x: 0, y: 0, width: w, height: h)
+        place(w, h)
+    }
+
+    func show(_ s: String, ttlMs: Double, error: Bool) {
+        guard top() != nil else { return }
+        gen += 1
+        let g = gen
+        current = (s, error)
+        layout(s, error: error)
+        panel.orderFrontRegardless()
+        NSAnimationContext.runAnimationGroup { c in
+            c.duration = 0.18
+            panel.animator().alphaValue = 1
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + ttlMs / 1000) { [weak self] in
+            guard let self, self.gen == g else { return }
+            self.hide()
+        }
+    }
+
+    func hide() {
+        gen += 1
+        let g = gen
+        NSAnimationContext.runAnimationGroup({ c in
+            c.duration = 0.3
+            panel.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.gen == g else { return }
+                self.panel.orderOut(nil)
+            }
+        })
+    }
+}
+
+/// Test mode: renders the fixed screenshot with the ink, card and presence mark on top, to a PNG (docs/ink-*.png).
+@MainActor
+enum InkSnapshot {
+    static func write(to path: String, background: String, screen s: NSScreen, ink: [NSPanel], glassy: [NSPanel]) {
+        let scale = s.backingScaleFactor
+        let W = Int(s.frame.width * scale), H = Int(s.frame.height * scale)
+        guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+        if let bg = NSImage(contentsOfFile: background)?.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            ctx.draw(bg, in: CGRect(x: 0, y: 0, width: W, height: H))
+        }
+        for p in ink + glassy where p.isVisible && p.alphaValue > 0 {
+            guard let v = p.contentView, let layer = v.layer else { continue }
+            v.displayIfNeeded()
+            let o = CGPoint(x: (p.frame.minX - s.frame.minX) * scale, y: (p.frame.minY - s.frame.minY) * scale)
+            ctx.saveGState()
+            ctx.translateBy(x: o.x, y: o.y)
+            ctx.scaleBy(x: scale, y: scale)
+            if glassy.contains(where: { $0 === p }) {
+                // Glass does not render offscreen: stand in a dark fill for the blur.
+                ctx.setFillColor(glass.cgColor)
+                let r = CGRect(origin: .zero, size: p.frame.size)
+                ctx.addPath(CGPath(roundedRect: r, cornerWidth: min(14, r.height / 2), cornerHeight: min(14, r.height / 2), transform: nil))
+                ctx.fillPath()
+            }
+            layer.render(in: ctx)
+            ctx.restoreGState()
+        }
+        guard let img = ctx.makeImage(), let data = NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:]) else { return }
+        try? data.write(to: URL(fileURLWithPath: path))
+        log("ink snapshot written")
+    }
+}

@@ -19,6 +19,10 @@ final class PresenceMark {
     private var shown = false
     private var gen = 0
     private var currentLabel = ""
+    private var state = "idle"
+    /// The words of the current utterance (local display only), shown while listening.
+    private var transcript = ""
+    var panelForSnapshot: NSPanel { panel }
     private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
     init() {
@@ -34,7 +38,7 @@ final class PresenceMark {
         panel.isReleasedWhenClosed = false
         // Excluded from screen capture always. The only exception is test mode (--audio-file) with ROBIN_PANEL_CAPTURABLE=1.
         let testMode = CommandLine.arguments.contains("--audio-file")
-        panel.sharingType = (testMode && ProcessInfo.processInfo.environment["ROBIN_PANEL_CAPTURABLE"] == "1") ? .readOnly : .none
+        panel.sharingType = (testMode && ProcessInfo.processInfo.environment["ROBIN_PANEL_CAPTURABLE"] == "1") ? .readOnly : panelSharing()
         panel.alphaValue = 0
 
         effect.material = .hudWindow
@@ -85,13 +89,25 @@ final class PresenceMark {
         panel.contentView = effect
     }
 
+    /// Live transcript of the current utterance. Shown in the mark once Robin is listening (the wake word was heard).
+    func setTranscript(_ t: String) {
+        transcript = t
+        if state == "listening" { apply(state: "listening", label: nil) }
+    }
+
+    private func transcriptTail() -> String {
+        let t = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.count <= 48 ? t : "\u{2026}" + String(t.suffix(47))
+    }
+
     func apply(state: String, label text: String?) {
-        if state == "idle" { hide(); return }
+        self.state = state
+        if state == "idle" { transcript = ""; hide(); return }
         let colorFor: [String: UInt32] = ["listening": 0xD7263D, "heard": 0xE9B949, "acting": 0x1F7A4D,
                                            "done": 0x2FB36A, "error": 0xD7263D]
         guard let c = colorFor[state] else { return }
         switch state {
-        case "listening": currentLabel = ""
+        case "listening": currentLabel = transcriptTail()
         case "heard", "error": currentLabel = String((text ?? "").prefix(40))
         default: if let t = text { currentLabel = String(t.prefix(40)) }
         }

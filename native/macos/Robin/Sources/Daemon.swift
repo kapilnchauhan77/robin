@@ -7,6 +7,8 @@ private struct MessageBox: @unchecked Sendable { let value: [String: Any]; init(
 final class Daemon: @unchecked Sendable {
     var onMessage: (([String: Any]) -> Void)?
     var onConnect: (() -> Void)?
+    /// Every transcript message sent (any thread), for the live display in the presence mark.
+    var onTranscriptSent: ((String) -> Void)?
 
     private let path = socketPath()
     private let lock = NSLock()
@@ -125,6 +127,7 @@ final class Daemon: @unchecked Sendable {
     /// Thread-safe and never blocks the caller: encodes here, writes on a private serial queue.
     /// Dropped (and counted) when the socket is down or the backlog is large.
     func send(_ obj: [String: Any]) {
+        if obj["type"] as? String == "transcript", let t = obj["text"] as? String { onTranscriptSent?(t) }
         guard let body = try? JSONSerialization.data(withJSONObject: obj) else { return }
         var out = Data()
         let n = UInt32(body.count)

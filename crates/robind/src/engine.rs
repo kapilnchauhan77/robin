@@ -19,6 +19,8 @@ const EPS: f64 = 0.5;
 pub enum Out {
     Send(Outgoing),
     Audit(Value),
+    /// A question about the screen, or "clear" (look.rs).
+    Look(crate::look::Hook),
 }
 
 struct Utt {
@@ -168,6 +170,21 @@ impl Engine {
         if !u.for_robin && (u.woke || u.follow_ok) {
             u.for_robin = true;
             presence(&mut out, &mut self.idle_at, PresenceState::Listening, None);
+        }
+        // Look (look.rs): questions about the screen. Wake word required; ink only after the final text.
+        if u.woke && !u.acted && u.cand.is_none() {
+            if let Some(h) = crate::look::hook(u.id, wake_rest.as_deref().unwrap_or(""), t) {
+                let asks = matches!(&h, crate::look::Hook::Ask { question: Some(_), is_final: true, .. });
+                if asks || h == crate::look::Hook::Clear {
+                    u.acted = true;
+                    self.follow.touch(now);
+                    self.idle_at = None;
+                }
+                if asks {
+                    presence(&mut out, &mut self.idle_at, PresenceState::Acting, Some(crate::look::LOOKING.into()));
+                }
+                out.push(Out::Look(h));
+            }
         }
         let mut dispatch = false;
         if u.for_robin && !u.acted {
@@ -846,5 +863,34 @@ mod tests {
         assert!(e.tick(29_000.0).is_empty());
         let o = e.tick(30_000.0);
         assert_eq!(audits(&o)[0]["error"], "timeout");
+    }
+
+    fn looks(o: &[Out]) -> Vec<&crate::look::Hook> {
+        o.iter().filter_map(|x| if let Out::Look(h) = x { Some(h) } else { None }).collect()
+    }
+
+    #[test]
+    fn look_question_needs_the_wake_word_and_acts_on_final() {
+        use crate::look::Hook;
+        let mut e = eng();
+        // a pause after the question: a guess goes out, nothing is marked as acted yet
+        let o = e.on_transcript(0.0, &tr(1, "Robin, where is the search box", false, Some(0.0), 0.0));
+        assert!(matches!(looks(&o)[..], [Hook::Ask { is_final: false, question: Some(_), .. }]));
+        let o = e.on_transcript(10.0, &tr(1, "Robin, where is the search box?", true, Some(0.0), 10.0));
+        assert!(matches!(looks(&o)[..], [Hook::Ask { is_final: true, question: Some(_), .. }]));
+        assert!(states(&o).contains(&PresenceState::Acting));
+        assert!(audits(&o).is_empty(), "not counted as ignored");
+        // no wake word: nothing, also inside the follow-up window
+        let o = e.on_transcript(1000.0, &tr(2, "where is the search box", true, Some(990.0), 1000.0));
+        assert!(looks(&o).is_empty());
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "Where is the search box? Robin said so.", true, Some(0.0), 0.0));
+        assert!(!looks(&o).iter().any(|h| matches!(h, Hook::Ask { question: Some(_), .. })));
+        // clear
+        let o = e.on_transcript(100.0, &tr(2, "Robin, clear.", true, Some(90.0), 100.0));
+        assert_eq!(looks(&o), vec![&Hook::Clear]);
+        // a command still opens apps
+        let o = e.on_transcript(200.0, &tr(3, "Robin, open Notes.", true, Some(190.0), 200.0));
+        assert_eq!(actions(&o).len(), 1);
     }
 }

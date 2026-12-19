@@ -14,6 +14,8 @@ struct Flags {
     var audioFile: String?
     var exitAfter: Double?
     var noDaemon = false
+    /// Test mode: this image stands in for the screen in `capture_screen` (no Screen Recording needed).
+    var screenImage: String?
 
     static func parse() -> Flags {
         var f = Flags()
@@ -24,6 +26,7 @@ struct Flags {
             case "--audio-file": if i + 1 < a.count { f.audioFile = a[i + 1]; i += 1 }
             case "--exit-after": if i + 1 < a.count { f.exitAfter = Double(a[i + 1]); i += 1 }
             case "--no-daemon": f.noDaemon = true
+            case "--screen-image": if i + 1 < a.count { f.screenImage = a[i + 1]; i += 1 }
             default: break
             }
             i += 1

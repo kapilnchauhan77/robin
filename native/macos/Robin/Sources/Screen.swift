@@ -1,0 +1,217 @@
+import AppKit
+import ApplicationServices
+import ScreenCaptureKit
+
+/// Quartz (global, top-left origin) ⇄ AppKit (bottom-left origin of the primary screen).
+enum Coords {
+    static var primaryHeight: CGFloat { NSScreen.screens.first?.frame.height ?? 0 }
+    static func toAppKit(_ r: CGRect) -> CGRect {
+        CGRect(x: r.minX, y: primaryHeight - r.minY - r.height, width: r.width, height: r.height)
+    }
+    static func toQuartz(_ p: CGPoint) -> CGPoint { CGPoint(x: p.x, y: primaryHeight - p.y) }
+    static func displayID(_ s: NSScreen) -> CGDirectDisplayID {
+        (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? CGMainDisplayID()
+    }
+}
+
+/// Image bytes handed from the capture task to the main actor; never mutated.
+private struct Shot: @unchecked Sendable { let image: CGImage }
+
+/// Answers `capture_screen`: the display the pointer is on, without Robin's own windows, about 1280 px wide.
+/// The image goes to robind in the message itself. It is never written to disk and never logged.
+@MainActor
+final class ScreenLook {
+    private let daemon: Daemon
+    private let fixedImage: String?
+    var onHint: ((String) -> Void)?
+    private var requestedOnce = false
+    nonisolated static let maxWidth = 1280
+
+    init(daemon: Daemon, fixedImage: String?) {
+        self.daemon = daemon
+        self.fixedImage = fixedImage
+    }
+
+    static var screenAllowed: Bool { CGPreflightScreenCaptureAccess() }
+
+    func capture(id: String) {
+        let pointer = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { NSMouseInRect(pointer, $0.frame, false) } ?? NSScreen.main ?? NSScreen.screens[0]
+        let did = Coords.displayID(screen)
+        let bounds = CGDisplayBounds(did)  // Quartz points
+        let front = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
+        let q = Coords.toQuartz(pointer)
+        var base: [String: Any] = [
+            "type": "screen", "id": id,
+            "display": ["x": bounds.minX, "y": bounds.minY, "w": bounds.width, "h": bounds.height],
+            "scale": screen.backingScaleFactor, "pointer": ["x": q.x, "y": q.y], "front_app": front,
+        ]
+        if let path = fixedImage {
+            // Test mode: a fixed screenshot stands in for the display under the pointer.
+            guard let src = NSImage(contentsOfFile: path)?.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+                return fail(id, "bad_image", base)
+            }
+            base["t_captured"] = nowMs()
+            return send(Shot(image: src), base)
+        }
+        guard ScreenLook.screenAllowed else {
+            if !requestedOnce {
+                requestedOnce = true
+                // Shows the system prompt once. After that the menu item opens System Settings.
+                _ = CGRequestScreenCaptureAccess()
+            }
+            onHint?("Allow Screen Recording in this menu to ask about the screen")
+            return fail(id, "denied", base)
+        }
+        let pxW = Int(bounds.width * screen.backingScaleFactor)
+        let pxH = Int(bounds.height * screen.backingScaleFactor)
+        Task { @MainActor in
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                guard let display = content.displays.first(where: { $0.displayID == did }) else {
+                    return self.fail(id, "no_display", base)
+                }
+                let me = content.applications.filter { $0.processID == getpid() }
+                let filter = SCContentFilter(display: display, excludingApplications: me, exceptingWindows: [])
+                let cfg = SCStreamConfiguration()
+                let w = min(ScreenLook.maxWidth, pxW)
+                cfg.width = w
+                cfg.height = max(1, Int((Double(pxH) * Double(w) / Double(max(1, pxW))).rounded()))
+                cfg.showsCursor = true
+                let img = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+                base["t_captured"] = nowMs()
+                self.send(Shot(image: img), base)
+            } catch {
+                log("screen capture failed: \(error.localizedDescription)")
+                self.fail(id, ScreenLook.screenAllowed ? "capture_failed" : "denied", base)
+            }
+        }
+    }
+
+    private func fail(_ id: String, _ why: String, _ base: [String: Any]) {
+        var m = base
+        m["error"] = why
+        daemon.send(m)
+    }
+
+    /// Scales to at most 1280 px wide and encodes JPEG off the main thread, then sends.
+    private func send(_ shot: Shot, _ base: [String: Any]) {
+        let box = MessageDict(base)
+        let daemon = self.daemon
+        DispatchQueue.global(qos: .userInitiated).async {
+            var m = box.value
+            guard let (data, w, h) = ScreenLook.jpeg(shot.image) else {
+                m["error"] = "encode_failed"; daemon.send(m); return
+            }
+            m["image_b64"] = data.base64EncodedString()
+            m["media_type"] = "image/jpeg"
+            m["width"] = w
+            m["height"] = h
+            daemon.send(m)
+        }
+    }
+
+    nonisolated static func jpeg(_ src: CGImage) -> (Data, Int, Int)? {
+        var img = src
+        if src.width > maxWidth {
+            let w = maxWidth, h = max(1, Int((Double(src.height) * Double(maxWidth) / Double(src.width)).rounded()))
+            guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+            ctx.interpolationQuality = .high
+            ctx.draw(src, in: CGRect(x: 0, y: 0, width: w, height: h))
+            guard let s = ctx.makeImage() else { return nil }
+            img = s
+        }
+        let rep = NSBitmapImageRep(cgImage: img)
+        // Keep the message well under the 1 MiB frame limit (base64 adds a third).
+        for q in [0.7, 0.5, 0.35] {
+            if let d = rep.representation(using: .jpeg, properties: [.compressionFactor: q]), d.count < 700_000 {
+                return (d, img.width, img.height)
+            }
+        }
+        return nil
+    }
+}
+
+/// A JSON dictionary handed between queues; never mutated after creation.
+struct MessageDict: @unchecked Sendable { let value: [String: Any]; init(_ v: [String: Any]) { value = v } }
+
+/// Snaps marks to the smallest real UI element around their centre (needs Accessibility, never requested silently).
+enum Snapper {
+    static var allowed: Bool { AXIsProcessTrusted() }
+
+    private static let controls: Set<String> = [
+        "AXButton", "AXTextField", "AXSearchField", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton",
+        "AXLink", "AXComboBox", "AXSlider", "AXMenuItem", "AXMenuBarItem", "AXTab", "AXCell", "AXRow", "AXImage",
+        "AXStaticText", "AXDisclosureTriangle", "AXIncrementor", "AXTextArea", "AXSegmentedControl",
+    ]
+
+    private static func frame(_ el: AXUIElement) -> CGRect? {
+        var pos: CFTypeRef?, size: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &pos) == .success,
+              AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &size) == .success,
+              let pv = pos, let sv = size else { return nil }
+        var p = CGPoint.zero, s = CGSize.zero
+        guard AXValueGetValue(pv as! AXValue, .cgPoint, &p), AXValueGetValue(sv as! AXValue, .cgSize, &s) else { return nil }
+        return CGRect(origin: p, size: s)
+    }
+
+    private static func role(_ el: AXUIElement) -> String {
+        var r: CFTypeRef?
+        AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &r)
+        return (r as? String) ?? ""
+    }
+
+    private static func parent(_ el: AXUIElement) -> AXUIElement? {
+        var p: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXParentAttribute as CFString, &p) == .success, let v = p else { return nil }
+        return (v as! AXUIElement)
+    }
+
+    /// Picks the element frame for one model box (Quartz points), or nil to keep the model's box.
+    /// Pure choice over (role, frame) candidates, innermost first.
+    static func choose(box: CGRect, candidates: [(String, CGRect)]) -> CGRect? {
+        let c = CGPoint(x: box.midX, y: box.midY)
+        let boxArea = max(box.width, 16) * max(box.height, 16)
+        for (role, f) in candidates {
+            guard f.width >= 4, f.height >= 4, f.insetBy(dx: -2, dy: -2).contains(c) else { continue }
+            let ratio = (f.width * f.height) / boxArea
+            if controls.contains(role) && ratio >= 0.15 && ratio <= 4 { return f }
+            if ratio > 4 { return nil }  // walked out to a container: the model's box is better
+        }
+        return nil
+    }
+
+    /// Returns the marks with snapped frames, and how many were snapped. Runs AX calls; call off the main thread.
+    static func snap(_ marks: [[String: Any]]) -> ([[String: Any]], Int) {
+        guard allowed else { return (marks, 0) }
+        let sys = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(sys, 0.25)
+        var n = 0
+        let me = getpid()
+        let out = marks.map { m -> [String: Any] in
+            guard let kind = m["kind"] as? String, kind != "label",
+                  let x = m["x"] as? Double, let y = m["y"] as? Double,
+                  let w = m["w"] as? Double, let h = m["h"] as? Double else { return m }
+            let box = CGRect(x: x, y: y, width: w, height: h)
+            var hit: AXUIElement?
+            guard AXUIElementCopyElementAtPosition(sys, Float(box.midX), Float(box.midY), &hit) == .success, var el = hit else { return m }
+            var pid: pid_t = 0
+            AXUIElementGetPid(el, &pid)
+            if pid == me { return m }
+            var cands: [(String, CGRect)] = []
+            for _ in 0..<5 {
+                if let f = frame(el) { cands.append((role(el), f)) }
+                guard let p = parent(el) else { break }
+                el = p
+            }
+            guard let f = choose(box: box, candidates: cands) else { return m }
+            n += 1
+            var s = m
+            s["x"] = f.minX; s["y"] = f.minY; s["w"] = f.width; s["h"] = f.height
+            return s
+        }
+        return (out, n)
+    }
+}

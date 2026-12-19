@@ -5,5 +5,7 @@ pub mod audit;
 pub mod engine;
 pub mod grammar;
 pub mod ipc;
+pub mod look;
+pub mod brain;
 pub mod safety;
 pub mod sites;

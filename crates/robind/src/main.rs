@@ -1,5 +1,7 @@
 use robind::apps::{default_roots, AppIndex};
 use robind::audit::Audit;
+use robind::brain::{Pool, TurnEv};
+use robind::look::{self, Look};
 use robind::engine::{Engine, Out};
 use robind::ipc::{read_frame, write_frame, Incoming};
 use std::os::fd::AsRawFd;
@@ -19,6 +21,10 @@ enum Ev {
     Connected { id: u64, tx: mpsc::UnboundedSender<Vec<u8>>, reader: JoinHandle<()>, writer: JoinHandle<()> },
     Msg(u64, Incoming),
     Closed(u64),
+    /// From a Look model task: first token time, the marks array (complete), or the whole answer.
+    LookFirst(String, u32, f64),
+    LookMarks(String, u32, String),
+    LookDone(String, u32, Result<String, String>),
 }
 
 struct Client {
@@ -59,7 +65,9 @@ fn ensure_dir(dir: &std::path::Path, private: bool) -> std::io::Result<()> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    if let Err(e) = run().await {
+    // Look's model sessions live on this thread (spawn_local).
+    let local = tokio::task::LocalSet::new();
+    if let Err(e) = local.run_until(run()).await {
         eprintln!("robind: fatal: {e}");
         std::process::exit(1);
     }
@@ -93,6 +101,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut audit = Audit::open(&audit_path)?;
     let mut engine = Engine::new(AppIndex::scan(default_roots()));
     eprintln!("robind: indexed {} apps", engine.app_count());
+    let look_model = std::env::var("ROBIN_LOOK_MODEL").ok().filter(|m| !m.is_empty()).unwrap_or_else(|| "haiku".into());
+    let spares = std::env::var("ROBIN_LOOK_SPARES").ok().and_then(|s| s.parse().ok()).unwrap_or(2usize);
+    let pool = Pool::new(&look_model, look::SYSTEM, spares);
+    let mut look = Look::new(&look_model);
+    if pool.has_claude() {
+        pool.fill();
+        eprintln!("robind: look model {look_model}, warming {spares} session(s)");
+    } else {
+        eprintln!("robind: claude CLI not found, questions about the screen will fail");
+    }
 
     let _ = std::fs::remove_file(&socket_path);
     let listener = UnixListener::bind(&socket_path)?;
@@ -145,21 +163,72 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut sigint = signal(SignalKind::interrupt())?;
     let mut client: Option<Client> = None;
 
-    fn flush(outs: Vec<Out>, client: &Option<Client>, audit: &mut Audit) {
-        for o in outs {
+    /// Runs each model job Look asked for: a warmed session, the answer streamed back as events.
+    fn spawn_jobs(look: &mut Look, pool: &Pool, ev_tx: &mpsc::UnboundedSender<Ev>) {
+        for job in look.take_jobs() {
+            let (pool, tx) = (pool.clone(), ev_tx.clone());
+            tokio::task::spawn_local(async move {
+                let (id, n) = (job.id.clone(), job.attempt);
+                let mut marks_sent = false;
+                let res = async {
+                    let mut s = pool.take().await?;
+                    let turn = s.turn(job.content, |e| match e {
+                        TurnEv::FirstToken => {
+                            let _ = tx.send(Ev::LookFirst(id.clone(), n, now_ms()));
+                        }
+                        TurnEv::Text(t) => {
+                            if !marks_sent {
+                                if let Some(m) = look::early_marks(t) {
+                                    marks_sent = true;
+                                    let _ = tx.send(Ev::LookMarks(id.clone(), n, m.to_string()));
+                                }
+                            }
+                        }
+                    });
+                    tokio::time::timeout(Duration::from_secs_f64(look::MODEL_WAIT_MS / 1000.0), turn)
+                        .await
+                        .map_err(|_| "model_timeout".to_string())?
+                }
+                .await;
+                let _ = tx.send(Ev::LookDone(id, n, res));
+            });
+        }
+    }
+
+    fn flush(outs: Vec<Out>, client: &Option<Client>, audit: &mut Audit, look: &mut Look) {
+        let mut queue: std::collections::VecDeque<Out> = outs.into();
+        while let Some(o) = queue.pop_front() {
             match o {
                 Out::Audit(v) => audit.write(&v),
                 Out::Send(m) => {
+                    if let Some(kind) = look_kind(&m) {
+                        eprintln!("robind: {kind}");
+                    }
                     if let (Some(c), Ok(buf)) = (client, serde_json::to_vec(&m)) {
                         let _ = c.tx.send(buf);
                     }
                 }
+                Out::Look(h) => queue.extend(look.on_hook(now_ms(), &h)),
             }
         }
     }
 
+    /// Log line for Look messages: kind, id and mark count only.
+    fn look_kind(m: &robind::ipc::Outgoing) -> Option<String> {
+        use robind::ipc::Outgoing as O;
+        match m {
+            O::CaptureScreen { id } => Some(format!("capture_screen {id}")),
+            O::Ink { id, marks, .. } => Some(format!("ink {id} marks={}", marks.len())),
+            O::Card { error, .. } => Some(format!("card error={error}")),
+            O::ClearInk => Some("clear_ink".into()),
+            _ => None,
+        }
+    }
+
     loop {
-        let sleep = match engine.next_deadline() {
+        spawn_jobs(&mut look, &pool, &ev_tx);
+        let deadline = [engine.next_deadline(), look.next_deadline()].into_iter().flatten().reduce(f64::min);
+        let sleep = match deadline {
             Some(d) => Duration::from_secs_f64(((d - now_ms()).max(0.0)) / 1000.0),
             None => Duration::from_secs(3600),
         };
@@ -167,8 +236,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             _ = sigterm.recv() => break,
             _ = sigint.recv() => break,
             _ = tokio::time::sleep(sleep) => {
-                let outs = engine.tick(now_ms());
-                flush(outs, &client, &mut audit);
+                let mut outs = engine.tick(now_ms());
+                outs.extend(look.tick(now_ms()));
+                flush(outs, &client, &mut audit, &mut look);
             }
             ev = ev_rx.recv() => {
                 let Some(ev) = ev else { break };
@@ -177,8 +247,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         if let Some(old) = client.take() {
                             eprintln!("robind: connection {} replaced by {id}", old.id);
                             old.kill();
-                            let outs = engine.on_disconnect(now_ms());
-                            flush(outs, &None, &mut audit);
+                            let mut outs = engine.on_disconnect(now_ms());
+                            outs.extend(look.on_disconnect(now_ms()));
+                            flush(outs, &None, &mut audit, &mut look);
                         } else {
                             eprintln!("robind: connection {id}");
                         }
@@ -188,9 +259,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         if client.as_ref().is_some_and(|c| c.id == id) {
                             eprintln!("robind: connection {id} closed");
                             if let Some(c) = client.take() { c.kill(); }
-                            let outs = engine.on_disconnect(now_ms());
-                            flush(outs, &None, &mut audit);
+                            let mut outs = engine.on_disconnect(now_ms());
+                            outs.extend(look.on_disconnect(now_ms()));
+                            flush(outs, &None, &mut audit, &mut look);
                         }
+                    }
+                    Ev::LookFirst(id, n, t) => look.on_first_token(t, &id, n),
+                    Ev::LookMarks(id, n, m) => {
+                        let outs = look.on_marks(now_ms(), &id, n, &m);
+                        flush(outs, &client, &mut audit, &mut look);
+                    }
+                    Ev::LookDone(id, n, res) => {
+                        eprintln!("robind: look {id}.{n} model {}", if res.is_ok() { "ok" } else { "failed" });
+                        let outs = look.on_model_done(now_ms(), &id, n, res);
+                        flush(outs, &client, &mut audit, &mut look);
                     }
                     Ev::Msg(id, msg) => {
                         if client.as_ref().is_none_or(|c| c.id != id) { continue; }
@@ -212,6 +294,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 eprintln!("robind: action_result {id} ok={ok}");
                                 engine.on_action_result(now, &id, ok, error.as_deref(), t_done)
                             }
+                            Incoming::Screen(sc) => {
+                                eprintln!("robind: screen {} image={} error={}", sc.id, sc.image_b64.as_ref().map_or(0, String::len), sc.error.is_some());
+                                look.on_screen(now, &sc)
+                            }
+                            Incoming::InkShown { id, t_shown, snapped } => {
+                                eprintln!("robind: ink_shown {id} snapped={snapped}");
+                                look.on_ink_shown(now, &id, t_shown, snapped)
+                            }
                             Incoming::Unknown => vec![],
                         };
                         for o in &outs {
@@ -225,7 +315,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 _ => {}
                             }
                         }
-                        flush(outs, &client, &mut audit);
+                        flush(outs, &client, &mut audit, &mut look);
                     }
                 }
             }
@@ -233,8 +323,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     eprintln!("robind: shutting down");
-    let outs = engine.on_shutdown(now_ms());
-    flush(outs, &None, &mut audit);
+    let mut outs = engine.on_shutdown(now_ms());
+    outs.extend(look.on_disconnect(now_ms()));
+    flush(outs, &None, &mut audit, &mut look);
     accept.abort();
     if let Some(c) = client.take() {
         c.kill();

@@ -79,7 +79,7 @@ An action needs the user's OK when any of these hold:
 
 Exempt (L17): typing into a search field, a URL bar or a field whose role is `AXSearchField`, and pressing Return there.
 
-Approval: the presence mark shows "Waiting for your OK", and a card says exactly what will happen ("Press Send in Mail. Say “yes” or “no”."). The task waits 60 s, then stops. Approve or Deny comes by voice (section 1.1) or from the card's buttons (`approval{id, ok}` from the app).
+Approval: the presence mark shows "Waiting for your OK", and a card says exactly what will happen ("Press Send in Mail. Say “yes” or “no”."). The task waits 60 s, then stops. Approve or Deny comes by voice (section 1.1) or from the card's buttons (a `choice_card`, section 1.6).
 
 ### 1.5 Pause and take-over (C9, L11)
 
@@ -91,14 +91,15 @@ Daemon → app:
 
 - `capture_screen{id, ax: true}`: as today, plus `elements` in the answer.
 - `act{id, task, step, action}` where `action` is one row of the table above with `el` resolved to the snapshot id and `x, y` already in global screen points.
-- `approval_card{id, text}` and `card{…}` as today.
+- `choice_card{id, text, yes, no, ttl_ms}`: a card with two buttons ("Send" / "Cancel", "Accept" / "Dismiss"). Enter presses `yes` and Esc presses `no` while it shows. Used for approvals (P2), suggestions (P5) and memory proposals (P6).
+- `card{…}` as today.
 
 App → daemon:
 
 - `screen{…, elements: [{id, role, label, value?, frame{x,y,w,h}, enabled, focused, secure?}], snapshot}`: at most 200 elements from the front window, visible on screen, actionable roles first. `label` is the title, description, placeholder or help text, cut to 80 characters. `value` only for text fields, cut to 200. Never for secure fields.
 - `act_result{id, ok, error?, t_done}`.
 - `user_input{kind, t}`.
-- `approval{id, ok}`.
+- `choice{id, ok}`: the answer to a `choice_card` (a button, Enter or Esc). No answer before `ttl_ms` counts as `no`.
 
 ### 1.7 Audit records
 
@@ -148,7 +149,7 @@ Skill results come back as `act_result{id, ok, error?, data?}`. `data` goes to t
 - Triggers: `meeting_soon` (calendar event in 2 minutes), `app_opened(name)`, `time(hh:mm)`, `build_failed` (a connector event), `repeated_sequence` (learned).
 - Rules come from `~/Robin/rules.md` (section 5) and from "Robin, when X, do Y".
 - Learned patterns: the same sequence of at least two task actions or app switches, within 10 minutes after the same trigger kind, on 3 different days. Robin then offers to take it over.
-- A suggestion is a card with Accept and Dismiss (`suggest{id, text}` / `suggestion{id, accepted}`). Enter accepts, Esc dismisses. A dismissal halves that trigger's score. Quiet hours from `rules.md` hold all cards.
+- A suggestion is a `choice_card` with Accept and Dismiss. Enter accepts, Esc dismisses. A dismissal halves that trigger's score. Quiet hours from `rules.md` hold all cards.
 - Exit test: a week of use with at least 2 suggestions a day and 40% or more accepted. The daily counts are in `audit.jsonl` as `{"kind":"suggestion", "trigger", "outcome"}`.
 
 ## 5. P6 Reach

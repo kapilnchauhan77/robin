@@ -202,6 +202,24 @@ pub fn follow_question(cmd: &str) -> Option<String> {
     (screen && FOLLOW_PREFIXES.iter().any(|p| starts_with_words(c, p))).then(|| c.to_string())
 }
 
+/// In a conversation with Robin (it just answered), without the wake word: a question, which may start with a
+/// joining word ("and what about the speaker", "okay, how do I turn it off"). Not one aimed at a person ("are you
+/// coming", "did you see the game") or a request to a person ("tell him", "help me with the bags").
+pub fn conversation_question(cmd: &str, asked: bool) -> Option<String> {
+    let mut c = strip_filler(cmd);
+    while let Some(r) = ["and ", "also ", "okay ", "ok ", "now ", "then ", "but "].iter().find_map(|p| c.strip_prefix(p)) {
+        c = strip_filler(r);
+    }
+    let mut w = c.split_whitespace();
+    let (first, second) = (w.next().unwrap_or(""), w.next().unwrap_or(""));
+    if second.is_empty() || matches!(first, "tell" | "help" | "look" | "check" | "give" | "any") {
+        return None;
+    }
+    let to_person = matches!(second, "you" | "we" | "he" | "she" | "they" | "u") && !matches!(first, "how" | "where" | "what" | "whats" | "which");
+    let about_you = matches!(c, "what do you think" | "what about you" | "how are you" | "how was your weekend") || c.contains(" your ");
+    (question_shaped(c, asked) && !to_person && !about_you).then(|| c.to_string())
+}
+
 /// Shaped like a question or a request about something ("what…", "is there…", "read…", "summarize…"), not a
 /// statement ("Robin Williams was so funny", "Robin, the meeting is at 3").
 /// `asked`: the recogniser punctuated it as a question. A sentence that starts with "is", "has" or "will" asks only
@@ -473,6 +491,8 @@ pub struct Look {
     next: u64,
     idle_at: Option<f64>,
     model: String,
+    /// An answer card went out since the engine last asked (it opens a conversation; an error card does not).
+    answered: bool,
 }
 
 fn send(out: &mut Vec<Out>, m: Outgoing) {
@@ -485,7 +505,7 @@ fn presence(out: &mut Vec<Out>, state: PresenceState, label: Option<&str>) {
 
 impl Look {
     pub fn new(model: &str) -> Self {
-        Self { reqs: vec![], jobs: vec![], next: 0, idle_at: None, model: model.to_string() }
+        Self { reqs: vec![], jobs: vec![], next: 0, idle_at: None, model: model.to_string(), answered: false }
     }
 
     /// Model work produced by the last calls. The caller runs each one (brain.rs).
@@ -717,6 +737,7 @@ impl Look {
             r.screen = None; // done with the screenshot
             if !say.is_empty() {
                 send(out, Outgoing::Card { ttl_ms: card_ttl(&say), text: say, error: false });
+                self.answered = true;
             }
             // An empty label clears "Looking…" (the mark keeps the last label otherwise).
             presence(out, PresenceState::Done, Some(""));
@@ -761,6 +782,11 @@ impl Look {
     }
 
     /// A confirmed question is running: its answer is not on screen yet.
+    /// An answer card went out since the last call.
+    pub fn take_answered(&mut self) -> bool {
+        std::mem::take(&mut self.answered)
+    }
+
     pub fn busy(&self) -> bool {
         self.reqs.iter().any(|r| r.confirmed && !r.card_sent)
     }

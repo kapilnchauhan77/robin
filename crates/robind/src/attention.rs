@@ -2,6 +2,27 @@
 use crate::apps::normalize;
 
 pub const FOLLOW_MS: f64 = 8000.0;
+/// After Robin answers a question, a conversation: for this long, questions and commands need no wake word. Each
+/// answer opens it again.
+pub const TALK_MS: f64 = 20_000.0;
+
+/// "Robin," with a comma after the name: spoken to Robin ("Robin, the mic is at the top"), unlike talk that has the
+/// name in it ("Robin and I went", "Robin Williams was funny").
+pub fn wake_with_comma(text: &str) -> bool {
+    // The name opens the first or the last sentence (where a wake word counts), and a comma follows it.
+    let t = text.to_lowercase();
+    let sentences: Vec<&str> = t.split(['.', '?', '!']).map(str::trim).filter(|s| !s.is_empty()).collect();
+    let opens = |s: &str| {
+        let mut s = s;
+        for p in ["hey ", "hey, ", "ok ", "ok, ", "okay ", "okay, "] {
+            if let Some(r) = s.strip_prefix(p) {
+                s = r.trim_start();
+            }
+        }
+        ["robin", "robyn"].iter().any(|w| s.strip_prefix(w).is_some_and(|r| r.trim_start().starts_with(',')))
+    };
+    sentences.first().is_some_and(|s| opens(s)) || sentences.last().is_some_and(|s| opens(s))
+}
 
 /// Spellings of "Robin" the recogniser produces for the name. Only spellings seen in recordings of the name, and
 /// that are not ordinary words ("robbing", "Ruben" stay out).
@@ -95,14 +116,27 @@ pub fn find_wake(text: &str) -> Option<String> {
 #[derive(Debug, Default)]
 pub struct Follow {
     last_end: Option<f64>,
+    talk_until: Option<f64>,
 }
 
 impl Follow {
     pub fn touch(&mut self, now: f64) {
         self.last_end = Some(now);
     }
+    /// Robin answered: a conversation is open for TALK_MS.
+    pub fn converse(&mut self, now: f64) {
+        self.talk_until = Some(now + TALK_MS);
+        self.last_end = Some(now);
+    }
     pub fn is_open(&self, now: f64) -> bool {
-        self.last_end.is_some_and(|e| now - e <= FOLLOW_MS)
+        self.last_end.is_some_and(|e| now - e <= FOLLOW_MS) || self.is_talking(now)
+    }
+    /// "Robin, thanks", Esc, or a cleared question: the conversation is over.
+    pub fn end_talk(&mut self) {
+        self.talk_until = None;
+    }
+    pub fn is_talking(&self, now: f64) -> bool {
+        self.talk_until.is_some_and(|t| now <= t)
     }
 }
 

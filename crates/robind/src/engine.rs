@@ -70,6 +70,8 @@ struct Utt {
     no_touch: bool,
     /// A partial of this utterance looked like a follow-up question (a screenshot may be waiting for it).
     follow_guess: bool,
+    /// Started inside a conversation (Robin had just answered).
+    talking: bool,
 }
 
 struct Pending {
@@ -84,6 +86,8 @@ struct Pending {
 type Finished = (Pending, bool, Option<String>, f64);
 
 pub struct Engine {
+    /// Answers in a row to questions asked without the wake word.
+    talk_chain: u32,
     index: AppIndex,
     utt: Option<Utt>,
     max_utt: Option<i64>,
@@ -264,16 +268,18 @@ impl Engine {
         Self {
             index, utt: None, max_utt: None, follow: Follow::default(), idle_at: None, pending: HashMap::new(),
             finished: Vec::new(), next_id: 0, wake_follow_until: None, look_busy: false, drawing: false,
-            board_labels: Vec::new(),
+            board_labels: Vec::new(), talk_chain: 0,
         }
     }
 
     /// While a question about the screen runs, utterances without the wake word leave the presence mark alone.
     /// When a question ends, the follow-up window opens from then (the answer can take seconds), so the next
     /// question about it needs no wake word.
-    pub fn set_look_busy(&mut self, now: f64, busy: bool) {
-        if self.look_busy && !busy {
-            self.follow.touch(now);
+    /// `answered`: an answer card went out (not an error). It opens a conversation, unless three answers in a row
+    /// came without the wake word: then the next question needs it again.
+    pub fn set_look_busy(&mut self, now: f64, busy: bool, answered: bool) {
+        if answered && self.talk_chain < 3 {
+            self.follow.converse(now);
         }
         self.look_busy = busy;
     }
@@ -391,6 +397,7 @@ impl Engine {
                 talk_se: None,
                 no_touch: false,
                 follow_guess: false,
+                talking: self.follow.is_talking(now),
             });
         }
         let norm = normalize(&t.text);
@@ -453,22 +460,34 @@ impl Engine {
         // In the follow-up window after an action, a question about the screen counts without the wake word
         // ("Robin, open WhatsApp" … "what's the last message?"). Not while drawing: there it is about the board.
         // Not while a question runs (room talk would replace it), and it does not keep the window open.
+        // In a conversation (Robin just answered), any question counts without the wake word.
+        let talking = u.talking;
+        let asked = t.text.contains('?');
+        let follow_text = |c: &str| {
+            crate::look::follow_question(c).or_else(|| talking.then(|| crate::look::conversation_question(c, asked)).flatten().filter(|c| grammar::parse(c).is_none()))
+        };
         let follow_q = u.follow_ok && !u.woke && !u.wake_follow && !self.drawing && !self.look_busy
-            && crate::look::follow_question(&norm).is_some();
+            && follow_text(&norm).is_some();
         if (u.woke || u.wake_follow || follow_q) && !u.acted && u.cand.is_none() && board.is_none() {
             let rest = wake_rest.clone().unwrap_or_else(|| norm.clone());
             let h = if follow_q && !u.woke && !u.wake_follow {
                 u.follow_guess = true;
-                let q = crate::look::follow_question(&rest);
+                let q = follow_text(&rest);
                 (t.is_final || t.t_speech_end.is_some()).then_some(crate::look::Hook::Ask { utt: u.id, question: q, is_final: t.is_final, speech_end: t.t_speech_end })
             } else {
                 crate::look::hook(u.id, &rest, t, self.drawing)
             };
             if let Some(h) = h {
                 let asks = matches!(&h, crate::look::Hook::Ask { question: Some(_), is_final: true, .. });
+                if h == crate::look::Hook::Clear {
+                    self.follow.end_talk();
+                }
                 if asks || h == crate::look::Hook::Clear {
                     u.acted = true;
                     u.no_touch = follow_q;
+                    if asks {
+                        self.talk_chain = if follow_q { self.talk_chain + 1 } else { 0 };
+                    }
                     if !follow_q {
                         self.follow.touch(now);
                     }
@@ -588,9 +607,12 @@ impl Engine {
         if open && crate::look::is_dismissal(&said) {
             // "Robin, thanks" / "Robin, stop it": clear what is on screen, take no screenshot.
             u.acted = true;
+            self.follow.end_talk();
             presence(&mut out, &mut self.idle_at, PresenceState::Idle, None);
             out.push(Out::Look(crate::look::Hook::Clear));
-        } else if open && !self.drawing && crate::look::question_shaped(&said, t.text.contains('?')) && said.split_whitespace().count() >= 2
+        } else if open && !self.drawing
+            && (crate::look::question_shaped(&said, t.text.contains('?')) || u.wake_follow || crate::attention::wake_with_comma(&t.text))
+            && said.split_whitespace().count() >= 2
             && grammar::parse(&said).is_none()
             // A drawing order outside drawing mode ("Robin, add a box") is not a question.
             && talk_request(&said, &[]).is_none()
@@ -600,6 +622,7 @@ impl Engine {
             // catch that" instead: no screenshot for room talk.
             u.acted = true;
             self.follow.touch(now);
+            self.talk_chain = 0;
             self.idle_at = None;
             presence(&mut out, &mut self.idle_at, PresenceState::Acting, Some(crate::look::LOOKING.into()));
             out.push(Out::Look(crate::look::Hook::Ask { utt: u.id, question: Some(said), is_final: true, speech_end: t.t_speech_end }));
@@ -1163,7 +1186,7 @@ mod tests {
         e.on_transcript(0.0, &tr(1, "Robin, open Notes.", true, Some(0.0), 0.0));
         let o = e.on_transcript(6000.0, &tr(2, "read the last message", true, Some(6000.0), 6000.0));
         assert!(asked(&o));
-        e.set_look_busy(0.0, false);
+        e.set_look_busy(0.0, false, false); // no answer (an answer would open a conversation)
         let o = e.on_transcript(6000.0 + FOLLOW_MS - 1000.0, &tr(3, "where is the reply box", true, None, 6000.0 + FOLLOW_MS - 1000.0));
         assert!(!asked(&o), "the follow-up ask must not extend the window");
     }
@@ -1173,7 +1196,7 @@ mod tests {
         use crate::look::Hook;
         let mut e = eng();
         e.on_transcript(0.0, &tr(1, "Robin, summarize this chat", true, Some(0.0), 0.0));
-        e.set_look_busy(0.0, true);
+        e.set_look_busy(0.0, true, false);
         let o = e.on_transcript(1500.0, &tr(2, "what is the deadline for this", true, Some(1500.0), 1500.0));
         assert!(!looks(&o).iter().any(|h| matches!(h, Hook::Ask { question: Some(_), .. })));
     }
@@ -1193,7 +1216,7 @@ mod tests {
             assert!(looks(&o).iter().all(|h| !matches!(h, Hook::Ask { question: Some(_), .. })), "{line}");
         }
         // statements and talk with the name in it: no screenshot either
-        for line in ["Robin and I went to lunch", "Robin Williams was so funny", "Robin, you are awesome", "Robin, the meeting is at 3", "Robin, I love you"] {
+        for line in ["Robin and I went to lunch", "Robin Williams was so funny", "We watched Batman. Robin the sidekick was great."] {
             let mut e = eng();
             let o = e.on_transcript(0.0, &tr(1, line, true, Some(0.0), 0.0));
             assert!(looks(&o).iter().all(|h| !matches!(h, Hook::Ask { question: Some(_), .. })), "{line}");
@@ -1239,6 +1262,93 @@ mod tests {
         e.on_transcript(0.0, &tr(1, "Robin.", true, Some(0.0), 0.0));
         let o = e.on_transcript(1000.0, &tr(2, "banana", true, Some(1000.0), 1000.0));
         assert_eq!(last_presence(&o), (PresenceState::Error, Some(CAN_DO.into())));
+    }
+
+    #[test]
+    fn spoken_to_robin_with_a_comma_goes_to_look() {
+        use crate::look::Hook;
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "Robin, the mic icon is at the top right", true, Some(0.0), 0.0));
+        assert!(looks(&o).iter().any(|h| matches!(h, Hook::Ask { question: Some(_), .. })));
+    }
+
+    #[test]
+    fn after_an_answer_questions_need_no_wake_word() {
+        use crate::look::Hook;
+        let asked = |o: &[Out]| looks(o).iter().any(|h| matches!(h, Hook::Ask { question: Some(_), .. }));
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "Robin, where is the mic", true, Some(0.0), 0.0));
+        e.set_look_busy(100.0, true, false);
+        e.set_look_busy(3000.0, false, true); // answered
+        let o = e.on_transcript(12_000.0, &tr(2, "and what about the speaker?", true, Some(12_000.0), 12_000.0));
+        assert!(asked(&o), "a follow-up may start with \"and\"");
+        e.set_look_busy(12_100.0, true, false);
+        e.set_look_busy(13_000.0, false, true);
+        let o = e.on_transcript(14_000.0, &tr(3, "how do I turn it off", true, Some(14_000.0), 14_000.0));
+        assert!(asked(&o));
+        e.set_look_busy(14_100.0, true, false);
+        e.set_look_busy(16_000.0, false, true); // answered again: the conversation goes on
+        let o = e.on_transcript(34_000.0, &tr(4, "which one is the volume", true, Some(34_000.0), 34_000.0));
+        assert!(asked(&o));
+        // statements in the conversation are not asked
+        e.set_look_busy(34_100.0, true, false);
+        e.set_look_busy(35_000.0, false, true);
+        let o = e.on_transcript(36_000.0, &tr(5, "I think lunch is ready", true, Some(36_000.0), 36_000.0));
+        assert!(!asked(&o));
+        // and after it ends, nothing without the wake word
+        let o = e.on_transcript(60_000.0, &tr(6, "how do I turn it off", true, Some(60_000.0), 60_000.0));
+        assert!(!asked(&o));
+    }
+
+    #[test]
+    fn conversation_limits() {
+        use crate::look::Hook;
+        let asked = |o: &[Out]| looks(o).iter().any(|h| matches!(h, Hook::Ask { question: Some(_), .. }));
+        // F1: the name inside room talk is not a wake
+        for line in ["Robin and what's his name came over yesterday", "Robin and how many people came"] {
+            let mut e = eng();
+            assert!(!asked(&e.on_transcript(0.0, &tr(1, line, true, Some(0.0), 0.0))), "{line}");
+        }
+        // F2: "Robin, thanks" ends the conversation; an error card opens none
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "Robin, where is the mic", true, Some(0.0), 0.0));
+        e.set_look_busy(100.0, true, false);
+        e.set_look_busy(1000.0, false, true);
+        e.on_transcript(3000.0, &tr(2, "Robin, thanks", true, Some(3000.0), 3000.0));
+        assert!(!asked(&e.on_transcript(10_000.0, &tr(3, "how does this work", true, Some(10_000.0), 10_000.0))));
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "Robin, where is the mic", true, Some(0.0), 0.0));
+        e.set_look_busy(100.0, true, false);
+        e.set_look_busy(1000.0, false, false);
+        assert!(!asked(&e.on_transcript(10_000.0, &tr(2, "how does this work", true, Some(10_000.0), 10_000.0))));
+        // F3: questions to a person are not for Robin; three answers in a row without the wake word end it
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "Robin, where is the mic", true, Some(0.0), 0.0));
+        e.set_look_busy(100.0, true, false);
+        e.set_look_busy(1000.0, false, true);
+        for (i, line) in ["are you coming to lunch?", "did you see the game", "how was your weekend", "tell him I said hi", "help me with the bags", "what do you think"].iter().enumerate() {
+            let t = 2000.0 + i as f64 * 500.0;
+            assert!(!asked(&e.on_transcript(t, &tr(2 + i as i64, line, true, Some(t), t))), "{line}");
+        }
+        let mut t = 6000.0;
+        for n in 0..3 {
+            let o = e.on_transcript(t, &tr(20 + n, "how do I turn it off", true, Some(t), t));
+            assert!(asked(&o), "answer {n}");
+            e.set_look_busy(t + 100.0, true, false);
+            e.set_look_busy(t + 1000.0, false, true);
+            t += 10_000.0;
+        }
+        assert!(!asked(&e.on_transcript(t, &tr(30, "and the volume?", true, Some(t), t))), "fourth needs the wake word");
+        // F4: a question that starts inside the conversation counts even if it ends after
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "Robin, where is the mic", true, Some(0.0), 0.0));
+        e.set_look_busy(100.0, true, false);
+        e.set_look_busy(1000.0, false, true);
+        e.on_transcript(20_500.0, &tr(2, "how do I", false, None, 20_500.0));
+        assert!(asked(&e.on_transcript(22_500.0, &tr(2, "how do I turn it off", true, Some(22_400.0), 22_500.0))));
+        // F5: the comma must follow the wake word
+        let mut e = eng();
+        assert!(!asked(&e.on_transcript(0.0, &tr(1, "Robin is cool. I told Robin, yes.", true, Some(0.0), 0.0))));
     }
 
     #[test]
@@ -1570,7 +1680,7 @@ mod tests {
     fn room_talk_while_looking_leaves_the_mark_alone() {
         let mut e = eng();
         e.on_transcript(0.0, &tr(1, "Robin, where is the search box?", true, Some(0.0), 0.0));
-        e.set_look_busy(0.0, true);
+        e.set_look_busy(0.0, true, false);
         // inside the follow-up window, no wake word
         let o = e.on_transcript(500.0, &tr(2, "and then we went home", false, None, 500.0));
         assert!(states(&o).is_empty(), "{o:?}");
@@ -1579,7 +1689,7 @@ mod tests {
         // the wake word still shows
         let o = e.on_transcript(1500.0, &tr(3, "Robin, open Calculator", false, None, 1500.0));
         assert!(!states(&o).is_empty());
-        e.set_look_busy(0.0, false);
+        e.set_look_busy(0.0, false, true);
         let o = e.on_transcript(1600.0, &tr(4, "something else", false, None, 1600.0));
         assert!(states(&o).contains(&PresenceState::Listening), "follow-up window shows again once the answer is up");
     }

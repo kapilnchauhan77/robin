@@ -72,6 +72,8 @@ struct Utt {
     follow_guess: bool,
     /// Started inside a conversation (Robin had just answered).
     talking: bool,
+    /// Talk about Robin ("Robin said…"): never for Robin, whatever window is open.
+    about_robin: bool,
 }
 
 struct Pending {
@@ -398,15 +400,27 @@ impl Engine {
                 no_touch: false,
                 follow_guess: false,
                 talking: self.follow.is_talking(now),
+                about_robin: false,
             });
         }
         let norm = normalize(&t.text);
         let wake_rest = find_wake(&t.text);
+        // The window may open while the speaker is already talking (Robin answered mid-sentence): an utterance that
+        // overlaps it counts as in it.
+        let (open_now, talking_now) = (self.follow.is_open(now), self.follow.is_talking(now));
+        if let Some(u) = self.utt.as_mut() {
+            if !u.about_robin {
+                u.follow_ok |= open_now;
+                u.talking |= talking_now;
+            }
+        }
         if tells_about_robin(&t.text) {
             // "Robin said the API is slow": talk about Robin, even in a follow-up window.
             if let Some(u) = self.utt.as_mut() {
                 u.follow_ok = false;
                 u.wake_follow = false;
+                u.talking = false;
+                u.about_robin = true;
             }
         }
         // While drawing, a request about the board goes to the drawing, not to Look or an app. An exact app or site
@@ -611,7 +625,8 @@ impl Engine {
             presence(&mut out, &mut self.idle_at, PresenceState::Idle, None);
             out.push(Out::Look(crate::look::Hook::Clear));
         } else if open && !self.drawing
-            && (crate::look::question_shaped(&said, t.text.contains('?')) || u.wake_follow || crate::attention::wake_with_comma(&t.text))
+            && (crate::look::question_shaped(&said, t.text.contains('?')) || u.wake_follow || u.follow_ok || u.talking
+                || crate::attention::wake_with_comma(&t.text))
             && said.split_whitespace().count() >= 2
             && grammar::parse(&said).is_none()
             // A drawing order outside drawing mode ("Robin, add a box") is not a question.
@@ -1349,6 +1364,27 @@ mod tests {
         // F5: the comma must follow the wake word
         let mut e = eng();
         assert!(!asked(&e.on_transcript(0.0, &tr(1, "Robin is cool. I told Robin, yes.", true, Some(0.0), 0.0))));
+    }
+
+    #[test]
+    fn a_follow_up_started_during_the_answer_counts() {
+        use crate::look::Hook;
+        let asked = |o: &[Out]| looks(o).iter().any(|h| matches!(h, Hook::Ask { question: Some(_), .. }));
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "Robin, where is the mic", true, Some(0.0), 0.0));
+        e.set_look_busy(100.0, true, false);
+        // the speaker starts the next sentence before the answer is up, and finishes long after the 8 s window
+        e.on_transcript(1500.0, &tr(2, "and", false, None, 1500.0));
+        e.set_look_busy(2500.0, false, true);
+        assert!(asked(&e.on_transcript(11_000.0, &tr(2, "and how do I mute it", true, Some(10_900.0), 11_000.0))));
+        // corrections count in the conversation
+        e.set_look_busy(11_100.0, true, false);
+        e.set_look_busy(12_000.0, false, true);
+        assert!(asked(&e.on_transcript(14_000.0, &tr(3, "no, the one on the left", true, Some(14_000.0), 14_000.0))));
+        // "Robin …" in the conversation counts without a comma
+        e.set_look_busy(14_100.0, true, false);
+        e.set_look_busy(15_000.0, false, true);
+        assert!(asked(&e.on_transcript(16_000.0, &tr(4, "Robin that is not the mic", true, Some(16_000.0), 16_000.0))));
     }
 
     #[test]

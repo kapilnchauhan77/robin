@@ -212,6 +212,14 @@ pub fn conversation_question(cmd: &str, asked: bool) -> Option<String> {
     }
     let mut w = c.split_whitespace();
     let (first, second) = (w.next().unwrap_or(""), w.next().unwrap_or(""));
+    // A correction or a nudge to what Robin just said: "no, the one on the left", "I meant the speaker", "more".
+    const NUDGES: &[&str] = &[
+        "no", "nope", "not", "wrong", "actually", "i meant", "i mean", "thats wrong", "thats not", "its not", "the other",
+        "try again", "again", "more", "another", "next one", "go on", "continue", "keep going", "the one", "what about",
+    ];
+    if NUDGES.iter().any(|p| starts_with_words(c, p)) {
+        return Some(c.to_string());
+    }
     if second.is_empty() || matches!(first, "tell" | "help" | "look" | "check" | "give" | "any") {
         return None;
     }

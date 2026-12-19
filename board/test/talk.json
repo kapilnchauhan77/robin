@@ -1,0 +1,10 @@
+["Robin, start a diagram.",
+ "So we're building a checkout service for the shop.",
+ "Customers use the web app, and the web app calls our API.",
+ "The API writes orders into a Postgres database.",
+ "Did you get coffee this morning? The new place is great.",
+ "Payments go through Stripe, the API calls Stripe directly.",
+ "And we put a Redis cache in front of the database.",
+ "Actually no, the cache sits in front of the API, not the database.",
+ "Let's call the API the Order Service instead.",
+ "Robin, stop drawing."]

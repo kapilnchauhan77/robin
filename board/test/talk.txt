@@ -1,0 +1,29 @@
+Samantha|Robin, start a diagram.
+Daniel|Okay, let's sketch the new photo sharing app before the planning meeting.
+Samantha|People use the mobile app to upload photos.
+Daniel|The mobile app talks to an API gateway, and the gateway sends requests to the upload service.
+Samantha|The upload service stores the original files in an S3 bucket.
+Daniel|It also writes the photo metadata into a Postgres database.
+Samantha|By the way, did you try the new coffee place on the corner?
+Daniel|Yes, the oat latte is really good, but it was packed this morning.
+Samantha|Anyway. After an upload, the upload service puts a job on a queue.
+Daniel|A thumbnail worker reads from the queue and makes small versions of each photo.
+Samantha|The thumbnails go back into the same S3 bucket.
+Daniel|For viewing, the mobile app calls a feed service through the gateway.
+Samantha|The feed service reads from Postgres, and we put a Redis cache in front of the database.
+Daniel|Actually, the cache sits in front of the API gateway, not the database.
+Samantha|Right, so the mobile app hits the cache first, and the cache forwards misses to the gateway.
+Daniel|Did you watch the match last night? That last minute goal was unreal.
+Samantha|I missed it, I was at my sister's place.
+Daniel|Let's rename the upload service to ingest service, that is what the team calls it.
+Samantha|Robin, open Calculator.
+Daniel|Group the ingest service, the queue and the thumbnail worker together as the processing pipeline.
+Samantha|And the feed service and Postgres are the read side.
+Daniel|We also need a notification service that tells users when a friend posts.
+Samantha|The notification service listens to the queue and sends push messages through Apple push.
+Daniel|One more correction: the thumbnail worker writes to a separate thumbnails bucket, not the originals bucket.
+Samantha|Robin, quit Calculator.
+Daniel|What are you doing for lunch? I was thinking tacos.
+Samantha|Let's add a content moderation check between ingest and storage, if a photo fails it gets rejected.
+Daniel|Good. I think that covers the first version.
+Samantha|Robin, stop drawing.

@@ -88,7 +88,8 @@ final class PresenceMark {
     func apply(state: String, label text: String?) {
         if state == "idle" { hide(); return }
         let colorFor: [String: UInt32] = ["listening": 0xD7263D, "heard": 0xE9B949, "acting": 0x1F7A4D,
-                                           "done": 0x2FB36A, "error": 0xD7263D]
+                                           "done": 0x2FB36A, "error": 0xD7263D,
+                                           "drawing": 0x5B8DEF]  // drawing: calm blue, no pulse
         guard let c = colorFor[state] else { return }
         switch state {
         case "listening": currentLabel = ""

@@ -29,3 +29,25 @@ Recorded speech (macOS `say`), fed at real-time pace through the real app and da
 What made it fast: the app asks the speech analyzer to finalise after 250 ms (open), 350 ms (other text) or 550 ms (quit) of quiet instead of waiting for its own 1.5 s endpoint, the model is preloaded before the first command, the debounce on an exact partial is 100 ms, and the vocabulary now includes phrases like "Robin, quit" so "quit" is heard more often. See `docs/PROTOCOL.md` for the rules.
 
 Not yet tested: the live microphone (permission prompt, device changes, real voices, room noise).
+
+## Look: ask about the screen
+
+Say "Robin, where is the search box?", "Robin, show me the merge button", "Robin, point to Wi-Fi", "Robin, what's this?" or "Robin, how do I make a new note?". Robin captures the display your pointer is on, asks Claude, circles the answer on screen in crimson ink and shows a one or two sentence answer under the presence mark. The ink and text fade after 8 s. "Robin, clear" or Esc removes them sooner. Esc is only taken while ink is showing.
+
+- **Permissions.** The first question asks for Screen Recording. Until it is granted, Robin says so and the menu has an "Allow Screen Recording" item. With Accessibility granted (menu item "Allow Accessibility"), marks snap to the exact button under them. Robin never asks for Accessibility by itself.
+- **Model.** Claude Code (`claude -p`) on your Claude subscription, never an API key. Default `haiku`. `ROBIN_LOOK_MODEL=sonnet` changes it. Two warmed processes wait for questions (`ROBIN_LOOK_SPARES`, about 150 MB each).
+- **Privacy.** The screenshot goes to the model for that one question only and is never written to disk or logged. The audit log records timings and the number of marks. Robin's own overlay is never in any screenshot. See [docs/PROTOCOL.md](docs/PROTOCOL.md).
+- **Test mode.** `Robin --audio-file q.wav --screen-image shot.png` uses a fixed screenshot instead of the screen (no Screen Recording needed, no snapping). `ROBIN_INK_SNAPSHOT=out.png` writes the screenshot with Robin's ink, card and presence mark on top.
+
+### Look results (19 Dec 2026)
+
+Ten app-like screens (System Settings, Finder, Google, Notes, Mail, GitHub, VS Code, Calendar, Spotify, an account page) rendered in headless Chrome by `scripts/look-eval-pages.mjs`, each with one question and the target element's box.
+
+| Model | Mark on the right element | First token p50 / p95 | Marks complete p50 / p95 |
+|---|---|---|---|
+| Haiku (chosen) | 10/10 | 1.03 s / 1.78 s | 1.17 s / 1.91 s |
+| Sonnet | 10/10 | 1.29 s / 1.89 s | 1.60 s / 2.17 s |
+
+Model only, from `target/release/look-eval` (raw lines in `docs/look-eval/`). End to end, through the real app and daemon (questions spoken by macOS `say`, fed at real-time pace, fixed screenshots), speech end to ink on screen over the same 10 screens: p50 1.54 s, p95 2.46 s, 10/10 marks on the right element. The recogniser heard "Robin, point to the Run and Debug button" as "Robin going to the run in debugged button", so that case was asked as "where is". Examples: [docs/ink-notes.png](docs/ink-notes.png), [docs/ink-github.png](docs/ink-github.png), [docs/ink-music.png](docs/ink-music.png), [docs/ink-settings.png](docs/ink-settings.png), [docs/ink-error.png](docs/ink-error.png).
+
+Not yet tested: the live microphone, the live Screen Recording prompt and capture, and Accessibility snapping on a real screen.

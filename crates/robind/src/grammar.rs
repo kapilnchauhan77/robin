@@ -18,9 +18,9 @@ pub struct Parsed {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resolved {
-    OpenApp { name: String, path: PathBuf },
-    QuitApp { name: String, path: PathBuf },
-    OpenUrl { name: String, url: String },
+    OpenApp { name: String, path: PathBuf, exact: bool },
+    QuitApp { name: String, path: PathBuf, exact: bool },
+    OpenUrl { name: String, url: String, exact: bool },
 }
 
 impl Resolved {
@@ -29,6 +29,12 @@ impl Resolved {
             Resolved::OpenApp { .. } => "open_app",
             Resolved::QuitApp { .. } => "quit_app",
             Resolved::OpenUrl { .. } => "open_url",
+        }
+    }
+    /// True when the target matched an app name or site exactly (not by prefix).
+    pub fn is_exact(&self) -> bool {
+        match self {
+            Resolved::OpenApp { exact, .. } | Resolved::QuitApp { exact, .. } | Resolved::OpenUrl { exact, .. } => *exact,
         }
     }
     pub fn target(&self) -> &str {
@@ -96,18 +102,18 @@ fn try_target(verb: Verb, target: &str, index: &AppIndex) -> Option<Resolved> {
     }
     if let Some(e) = index.exact(&target) {
         return Some(match verb {
-            Verb::Open => Resolved::OpenApp { name: e.name.clone(), path: e.path.clone() },
-            Verb::Quit => Resolved::QuitApp { name: e.name.clone(), path: e.path.clone() },
+            Verb::Open => Resolved::OpenApp { name: e.name.clone(), path: e.path.clone(), exact: true },
+            Verb::Quit => Resolved::QuitApp { name: e.name.clone(), path: e.path.clone(), exact: true },
         });
     }
     if verb == Verb::Open {
         if let Some((name, url)) = sites::lookup(&target) {
-            return Some(Resolved::OpenUrl { name: name.into(), url: url.into() });
+            return Some(Resolved::OpenUrl { name: name.into(), url: url.into(), exact: true });
         }
     }
     index.loose(&target).map(|e| match verb {
-        Verb::Open => Resolved::OpenApp { name: e.name.clone(), path: e.path.clone() },
-        Verb::Quit => Resolved::QuitApp { name: e.name.clone(), path: e.path.clone() },
+        Verb::Open => Resolved::OpenApp { name: e.name.clone(), path: e.path.clone(), exact: false },
+        Verb::Quit => Resolved::QuitApp { name: e.name.clone(), path: e.path.clone(), exact: false },
     })
 }
 

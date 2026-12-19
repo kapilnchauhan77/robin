@@ -18,20 +18,28 @@ pub fn strip_wake_raw(text: &str) -> Option<String> {
     strip_wake(&normalize(text))
 }
 
-/// Like `strip_wake_raw`, but the wake word may also open a later sentence: the recogniser sometimes joins the
-/// tail of room talk ("By the way.") onto a command. Returns everything after the first wake word that starts a
-/// sentence.
+/// The wake word counts at the start of the utterance or at the start of its LAST sentence only: the recogniser
+/// sometimes joins the tail of room talk ("By the way.") onto a command. Returns everything after the wake word.
 pub fn find_wake(text: &str) -> Option<String> {
+    // The wake word must sit inside the first sentence: "Okay. Robin said ..." is not "okay Robin".
+    let first = text.split(['.', '?', '!']).next().unwrap_or("");
+    if strip_wake_raw(first).is_some() {
+        return strip_wake_raw(text);
+    }
+    let mut last = 0;
     let mut start = 0;
     for (i, c) in text.char_indices() {
         if matches!(c, '.' | '?' | '!') {
-            if let Some(rest) = strip_wake_raw(&text[start..]) {
-                return Some(rest);
+            if !normalize(&text[start..i]).is_empty() {
+                last = start;
             }
             start = i + c.len_utf8();
         }
     }
-    strip_wake_raw(&text[start..]).or_else(|| strip_wake_raw(text))
+    if !normalize(&text[start..]).is_empty() {
+        last = start;
+    }
+    strip_wake_raw(&text[last..])
 }
 
 /// Tracks the end of the last utterance that was for Robin and ran a command.
@@ -65,6 +73,12 @@ mod tests {
         assert_eq!(find_wake("By the way. Okay, Robin, open calculator."), Some("open calculator".into()));
         assert_eq!(find_wake("Robin, open calculator."), Some("open calculator".into()));
         assert_eq!(find_wake("I said robin. open calculator."), None);
+        // start of the utterance counts, whatever follows
+        assert_eq!(find_wake("Robin, open x. And then something."), Some("open x and then something".into()));
+        // only the last sentence otherwise
+        assert_eq!(find_wake("Okay. Robin said open Music. Later."), None);
+        assert_eq!(find_wake("We watched Batman last night. Robin, start Music."), Some("start music".into()));
+        assert_eq!(find_wake("Okay. Then robin, open x. By the way."), None);
         assert_eq!(find_wake("Did you ask Robin? No."), None);
     }
     #[test]

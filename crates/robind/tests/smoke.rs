@@ -36,7 +36,9 @@ fn recv(s: &mut UnixStream, timeout: Duration) -> Option<serde_json::Value> {
 }
 
 fn start() -> (Daemon, UnixStream, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("robind-smoke-{}-{}", std::process::id(), now_ms() as u64));
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("robind-smoke-{}-{}-{n}", std::process::id(), now_ms() as u64));
     std::fs::create_dir_all(&dir).unwrap();
     let sock = dir.join("r.sock");
     let audit = dir.join("audit.jsonl");
@@ -70,8 +72,11 @@ fn wake_word_opens_calculator_and_others_are_ignored() {
     send(&mut s, transcript(1, "Robin, open", false, None));
     std::thread::sleep(Duration::from_millis(40));
     let se = now_ms();
-    send(&mut s, transcript(1, "Robin, open Calculator", false, Some(se)));
+    send(&mut s, transcript(1, "Robin, open Calculator", false, None));
     let last = Instant::now();
+    // the speaker pauses after the command words: the recogniser text is unchanged, the speech end is known
+    std::thread::sleep(Duration::from_millis(20));
+    send(&mut s, transcript(1, "Robin, open Calculator", false, Some(se)));
 
     let mut got = None;
     while last.elapsed() < Duration::from_millis(1000) {
@@ -85,7 +90,7 @@ fn wake_word_opens_calculator_and_others_are_ignored() {
     let (m, dt) = got.expect("no action arrived");
     assert_eq!(m["kind"], "open_app");
     assert!(m["path"].as_str().unwrap().ends_with("Calculator.app"));
-    assert!(dt < Duration::from_millis(300), "action took {dt:?}");
+    assert!(dt < Duration::from_millis(400), "action took {dt:?}");
     let id = m["id"].as_str().unwrap().to_string();
     send(&mut s, serde_json::json!({"type":"action_result","id":id,"ok":true,"error":null,"t_done":now_ms()}));
 
@@ -104,4 +109,22 @@ fn wake_word_opens_calculator_and_others_are_ignored() {
     let log = std::fs::read_to_string(&audit).unwrap();
     assert!(log.contains("\"kind\":\"open_app\"") && log.contains("\"ignored\""), "{log}");
     assert!(!log.to_lowercase().contains("robin,"), "transcript leaked into audit");
+}
+
+#[test]
+fn second_daemon_in_the_same_directory_exits_with_status_2() {
+    let (d, mut s, _audit) = start();
+    let sock = d.dir.join("r.sock");
+    let out = Command::new(env!("CARGO_BIN_EXE_robind"))
+        .arg("--socket").arg(&sock).arg("--audit").arg(d.dir.join("audit2.jsonl"))
+        .output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("already running"));
+    // the first daemon still owns its socket and answers
+    send(&mut s, transcript(1, "Robin, open Calculator", true, Some(now_ms())));
+    let mut got = false;
+    for _ in 0..10 {
+        if let Some(m) = recv(&mut s, Duration::from_millis(300)) { if m["type"] == "action" { got = true; break; } } else { break; }
+    }
+    assert!(got, "live daemon lost its socket");
 }

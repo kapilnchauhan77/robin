@@ -2,6 +2,7 @@ use robind::apps::{default_roots, AppIndex};
 use robind::audit::Audit;
 use robind::engine::{Engine, Out};
 use robind::ipc::{read_frame, write_frame, Incoming};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -78,6 +79,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 ensure_dir(parent, false)?;
             }
         }
+    }
+
+    // One daemon per directory. Only the holder of the lock may touch the socket.
+    let lock_path = socket_path.parent().map(|d| d.join("robind.lock")).unwrap_or_else(|| PathBuf::from("robind.lock"));
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path)?;
+    // SAFETY: flock on a file descriptor we own and keep open for the life of the process.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        eprintln!("robind: another robind is already running (lock {} is held). Exiting.", lock_path.display());
+        std::process::exit(2);
     }
 
     let mut audit = Audit::open(&audit_path)?;
@@ -223,10 +233,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     eprintln!("robind: shutting down");
+    let outs = engine.on_shutdown(now_ms());
+    flush(outs, &None, &mut audit);
     accept.abort();
     if let Some(c) = client.take() {
         c.kill();
     }
     let _ = std::fs::remove_file(&socket_path);
+    drop(lock);
     Ok(())
 }

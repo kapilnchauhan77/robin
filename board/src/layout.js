@@ -101,17 +101,31 @@ export function loopEdges(graph) {
   return back;
 }
 
+const WRAP_OPTS = {
+  'elk.layered.wrapping.strategy': 'MULTI_EDGE',
+  'elk.layered.wrapping.additionalEdgeSpacing': '24',
+  'elk.layered.wrapping.correctionFactor': '1.4',
+};
+
 const GROUP_OPTS = { 'elk.padding': '[top=46,left=26,bottom=26,right=26]' };
 
 /**
  * graph: {nodes:[{id,label,kind,group}], edges:[{from,to,label}], groups:[{id,label}]}
  * Returns {nodes: Map id->{x,y,w,h,lines,size}, groups: Map id->{x,y,w,h,label}, edges: [{from,to,label,points:[[x,y]..], labelBox}]}
  */
-export async function layout(graph, direction = 'RIGHT') {
+export async function layout(graph, direction = 'RIGHT', wrapAspect = 0) {
   const boxes = new Map(graph.nodes.map((n) => [n.id, nodeBox(n)]));
   const used = new Set(graph.nodes.map((n) => n.group).filter(Boolean));
   const groupNodes = new Map();
-  const root = { id: 'root', layoutOptions: { ...ROOT_OPTS, 'elk.direction': direction }, children: [], edges: [] };
+  // A long process laid out left to right is cut into rows that fill a window of this width/height.
+  // ELK will not cut a row at an arrow label, so when wrapping the labels are placed afterwards (placeLabels), and the
+  // gap between steps is made wide enough to hold the widest one.
+  const labelW = (e) => textWidth(e.label, SIZE.edge) + 8;
+  const widest = Math.max(0, ...graph.edges.filter((e) => e.label).map(labelW));
+  const wrap = wrapAspect > 0
+    ? { ...WRAP_OPTS, 'elk.aspectRatio': String(wrapAspect), 'elk.layered.spacing.nodeNodeBetweenLayers': String(Math.max(64, widest + 32)) }
+    : {};
+  const root = { id: 'root', layoutOptions: { ...ROOT_OPTS, 'elk.direction': direction, ...wrap }, children: [], edges: [] };
   for (const g of graph.groups) {
     if (!used.has(g.id)) continue;
     const gn = { id: `g:${g.id}`, layoutOptions: GROUP_OPTS, children: [] };
@@ -126,7 +140,7 @@ export async function layout(graph, direction = 'RIGHT') {
   const back = loopEdges(graph);
   graph.edges.forEach((e, i) => {
     if (e.from === e.to || !boxes.has(e.from) || !boxes.has(e.to)) return;
-    const labels = e.label ? [{ id: `l:${i}`, text: e.label, width: textWidth(e.label, SIZE.edge) + 8, height: SIZE.edge * 1.25 + 4 }] : [];
+    const labels = e.label && !wrapAspect ? [{ id: `l:${i}`, text: e.label, width: labelW(e), height: SIZE.edge * 1.25 + 4 }] : [];
     const [a, b] = back.has(i) ? [e.to, e.from] : [e.from, e.to];
     root.edges.push({ id: `e:${i}`, sources: [`n:${a}`], targets: [`n:${b}`], labels });
   });
@@ -159,8 +173,26 @@ export async function layout(graph, direction = 'RIGHT') {
     const l = le.labels?.[0];
     edges.push({ from: e.from, to: e.to, label: e.label, points, labelBox: l ? { x: l.x, y: l.y, w: l.width, h: l.height } : null });
   }
+  if (wrapAspect) placeLabels(edges, labelW);
   pinNodes(graph, nodes, groups, edges);
-  return { nodes, groups, edges, width: out.width, height: out.height, direction };
+  return { nodes, groups, edges, width: out.width, height: out.height, direction, wrapped: wrapAspect > 0 };
+}
+
+/** Wrapped layout: each arrow label sits on the middle of its arrow's longest segment. */
+function placeLabels(edges, labelW) {
+  const h = SIZE.edge * 1.25 + 4;
+  for (const e of edges) {
+    if (!e.label) continue;
+    let best = 0, len = -1;
+    for (let i = 0; i + 1 < e.points.length; i++) {
+      const [a, b] = [e.points[i], e.points[i + 1]];
+      const l = Math.abs(b[0] - a[0]) + Math.abs(b[1] - a[1]);
+      if (l > len) { len = l; best = i; }
+    }
+    const [a, b] = [e.points[best], e.points[best + 1]];
+    const w = labelW(e);
+    e.labelBox = { x: (a[0] + b[0]) / 2 - w / 2, y: (a[1] + b[1]) / 2 - h / 2, w, h };
+  }
 }
 
 const GROUP_PAD = { top: 46, side: 26 };
@@ -210,19 +242,32 @@ export function elbow(a, b) {
   return [[ca[0], sy], [ca[0], my], [cb[0], my], [cb[0], ey]];
 }
 
-let direction = 'RIGHT';
+let mode = 'RIGHT'; // 'RIGHT', 'DOWN' or 'WRAP' (left to right, cut into rows)
 /**
- * Lays the graph out left-to-right or top-to-bottom, whichever fits the window better. The direction changes only
- * when the other one is much better (it moves everything), so the drawing stays put as it grows.
+ * Lays the graph out left to right, top to bottom, or left to right in rows (a long process), whichever fits the
+ * window best. The way changes only when another one is much better (it moves everything), so the drawing stays put
+ * as it grows.
  */
 export async function layoutToFit(graph, viewW, viewH) {
-  const zoom = (l) => Math.min((viewW * 0.88) / Math.max(1, l.width), (viewH * 0.82) / Math.max(1, l.height));
-  const a = await layout(graph, direction);
-  if (graph.nodes.length < 5) return a;
-  const b = await layout(graph, direction === 'RIGHT' ? 'DOWN' : 'RIGHT');
-  if (zoom(b) > zoom(a) * 1.3) {
-    direction = b.direction;
-    return b;
+  // The page never zooms in past 1.1 (fitView), so more than that is no gain.
+  const zoom = (l) => Math.min(1.1, (viewW * 0.88) / Math.max(1, l.width), (viewH * 0.82) / Math.max(1, l.height));
+  const run = (m) => (m === 'WRAP' ? layout(graph, 'RIGHT', (viewW * 0.88) / (viewH * 0.82)) : layout(graph, m));
+  let a = await run(mode).catch(() => null);
+  if (!a) {
+    // The current way failed on this graph: plain left to right always works.
+    mode = 'RIGHT';
+    a = await run(mode);
   }
-  return a;
+  if (graph.nodes.length < 5) return a;
+  // The best other way, if it is much better than the current one.
+  let best = null;
+  for (const m of ['RIGHT', 'DOWN', 'WRAP']) {
+    if (m === mode) continue;
+    // Another way failing (ELK can refuse an option on some graphs) only means it is not used.
+    const b = await run(m).catch(() => null);
+    if (b && (!best || zoom(b) > zoom(best))) best = b;
+  }
+  if (!best || zoom(best) <= zoom(a) * 1.3) return a;
+  mode = best.wrapped ? 'WRAP' : best.direction;
+  return best;
 }

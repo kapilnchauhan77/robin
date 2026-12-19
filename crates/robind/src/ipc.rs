@@ -97,6 +97,8 @@ pub enum PresenceState {
     Acting,
     Done,
     Error,
+    /// Diagram mode is on: a calm mark with the label "Drawing…".
+    Drawing,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq)]

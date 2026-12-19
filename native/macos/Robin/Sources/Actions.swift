@@ -24,7 +24,9 @@ final class Actions {
                 reply(id, true, nil)
             } else { reply(id, false, "not running") }
         case "open_url":
-            guard let s = m["url"] as? String, let u = URL(string: s), u.scheme == "https", u.host != nil
+            // https anywhere, or http to this Mac only (Robin's board on 127.0.0.1).
+            guard let s = m["url"] as? String, let u = URL(string: s), u.host != nil,
+                  u.scheme == "https" || (u.scheme == "http" && u.host == "127.0.0.1")
             else { return reply(id, false, "https only") }
             if NSWorkspace.shared.open(u) { reply(id, true, nil) } else { reply(id, false, "could not open url") }
         default:

@@ -1,5 +1,7 @@
 # P0 spike: talk, and a diagram grows
 
+**Superseded.** P0 now runs inside Robin: see `crates/robind/src/diagram/` (daemon side), `board/` (the board page) and the P0 section of the top-level README. This folder is kept as the record of the spike.
+
 Throwaway code that tests Robin's riskiest assumption: conversation in, a diagram drawn live in Excalidraw, fast enough to keep up.
 
 Pipeline: audio at real-time pace (a WAV file or the mic) → energy endpointer (500 ms of quiet ends an utterance) → Hex on-device speech-to-text → one long-lived streaming Claude Code session on your subscription (Haiku, low effort) → JSON diagram ops, handled line by line as they stream → Excalidraw clipboard JSON → a real ⌘V in a headless test browser.

@@ -1,0 +1,40 @@
+=== P0 run report ===
+audit: /var/folders/2c/3l_3p1zn5xl2svh83r7_c4nc0000gn/T/robin-p0-alRR5R/audit.jsonl
+board files: /var/folders/2c/3l_3p1zn5xl2svh83r7_c4nc0000gn/T/robin-p0-alRR5R/boards
+turns: 25, drew something: 17, skipped (no change): 8, failed: 0, bad lines: 0
+speech_end_to_sent: p50 410.7 ms, p95 623.9 ms, max 648.8 ms (n=25)
+speech_end_to_first_token: p50 1176.7 ms, p95 2849.2 ms, max 2852.1 ms (n=25)
+speech_end_to_first_op: p50 1335.4 ms, p95 2912.4 ms, max 2912.4 ms (n=17)
+speech_end_to_drawn: p50 1364.9 ms, p95 2968.1 ms, max 2968.1 ms (n=17)
+sent_to_first_token: p50 735.2 ms, p95 2418.6 ms, max 2458.3 ms (n=25)
+per utterance, speech end -> first new shape drawn: p50 1364.9 ms, p95 2968.1 ms, max 2968.1 ms (n=17 utterances that drew)
+turns sent at the pause (<= 400 ms after speech end): 5 of 25; their speech end -> drawn p50 1699.9 p95 2917
+sessions: 1,2,3 | other records: diagram_start, ignored, ignored, ignored, ignored, ignored, ignored, ignored, ignored, ignored, ignored, ignored, ignored, ignored, ignored, ignored, ignored, ignored, open_app:Calculator, ignored, ignored, ignored, ignored, ignored, quit_app:Calculator, ignored, ignored, ignored, ignored, diagram_end:shutdown
+per turn (session#turn words ops changed skipped first_op drawn):
+  s1#1 w=12 ops=0 ch=0 SKIP - -
+  s1#2 w=8 ops=4 ch=4      1195.8 1224
+  s1#3 w=17 ops=4 ch=4      1335.4 1364.9
+  s1#4 w=11 ops=2 ch=2      1060.9 1097
+  s1#5 w=10 ops=2 ch=2      1242.8 1279.9
+  s1#6 w=13 ops=0 ch=0 SKIP - -
+  s1#7 w=13 ops=0 ch=0 SKIP - -
+  s1#8 w=13 ops=2 ch=2      1284.2 1332.9
+  s1#9 w=14 ops=3 ch=3      1306.9 1356
+  s1#10 w=10 ops=1 ch=0 SKIP - -
+  s1#11 w=12 ops=3 ch=3      1210.6 1256
+  s1#12 w=16 ops=3 ch=3      1056.8 1111.9
+  s2#1 w=13 ops=2 ch=2      1281.4 1341.9
+  s2#2 w=17 ops=4 ch=4      2912.4 2968.1
+  s2#3 w=13 ops=0 ch=0 SKIP - -
+  s2#4 w=9 ops=0 ch=0 SKIP - -
+  s2#5 w=15 ops=1 ch=1      1366.6 1417.9
+  s2#6 w=14 ops=3 ch=3      1662.6 1713.9
+  s2#7 w=10 ops=2 ch=2      2119 2175
+  s2#8 w=13 ops=3 ch=3      1647.3 1699.9
+  s2#9 w=13 ops=5 ch=5      2851.9 2917
+  s2#10 w=16 ops=3 ch=3      1931.6 2002.4
+  s2#11 w=10 ops=0 ch=0 SKIP - -
+  s2#12 w=17 ops=6 ch=6      2425.9 2499.4
+  s3#1 w=8 ops=0 ch=0 SKIP - -
+geometry: {"shapes":15,"arrows":17,"crossings":[],"overlaps":[],"labels":[["upload_service","Ingest Service"],["thumb_worker","Thumb Worker"],["feed_service","Feed Service"],["user","User"],["mobile_app","Mobile App"],["api_gateway","API Gateway"],["s3_bucket","S3 Bucket"],["metadata_db","Metadata DB"],["job_queue","Job Queue"],["cache","Cache"],["notification_service","Notification Service"],["apple_push","Apple Push"],["thumbs_bucket","Thumbs Bucket"],["content_moderation","Content Moderation"],["rejected","Rejected"]]}
+[p0] requests to other hosts: 0

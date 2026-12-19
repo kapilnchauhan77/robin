@@ -18,6 +18,22 @@ pub fn strip_wake_raw(text: &str) -> Option<String> {
     strip_wake(&normalize(text))
 }
 
+/// Like `strip_wake_raw`, but the wake word may also open a later sentence: the recogniser sometimes joins the
+/// tail of room talk ("By the way.") onto a command. Returns everything after the first wake word that starts a
+/// sentence.
+pub fn find_wake(text: &str) -> Option<String> {
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        if matches!(c, '.' | '?' | '!') {
+            if let Some(rest) = strip_wake_raw(&text[start..]) {
+                return Some(rest);
+            }
+            start = i + c.len_utf8();
+        }
+    }
+    strip_wake_raw(&text[start..]).or_else(|| strip_wake_raw(text))
+}
+
 /// Tracks the end of the last utterance that was for Robin and ran a command.
 #[derive(Debug, Default)]
 pub struct Follow {
@@ -46,6 +62,10 @@ mod tests {
         assert_eq!(strip_wake_raw("open calculator"), None);
         assert_eq!(strip_wake_raw("tell robin to open x"), None);
         assert_eq!(strip_wake_raw("robinson open x"), None);
+        assert_eq!(find_wake("By the way. Okay, Robin, open calculator."), Some("open calculator".into()));
+        assert_eq!(find_wake("Robin, open calculator."), Some("open calculator".into()));
+        assert_eq!(find_wake("I said robin. open calculator."), None);
+        assert_eq!(find_wake("Did you ask Robin? No."), None);
     }
     #[test]
     fn follow_window() {

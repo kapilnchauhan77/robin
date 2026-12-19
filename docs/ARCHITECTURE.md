@@ -61,7 +61,8 @@ macOS grants Screen Recording, Microphone, Accessibility and Input Monitoring to
 |---|---|---|
 | `robind` | Rust (tokio) | Bus, attention, planner, executor logic, memory, safety, MCP client |
 | `Robin.app` | Swift and SwiftUI | Sensors, actuators, all UI. Distributed with Developer ID and notarized. Accessibility access rules out the App Store |
-| On-device speech and models | C/C++ libraries (Parakeet or whisper through sherpa-onnx, a small local LLM through llama.cpp or MLX), linked into `robind` | Already fast and maintained |
+| On-device speech | Apple `SpeechAnalyzer` in `Robin.app` | Measured 19 Dec 2026: a streaming partial result 0.16 s after speech ended, no model download, and the microphone permission already sits with the app. Replaces the earlier plan of whisper or Parakeet inside `robind` |
+| Small local model (later) | llama.cpp or MLX, linked into `robind` | For intent beyond the fixed grammar |
 | Extensions | MCP servers | One extension system. A separate plugin runtime is deferred |
 | Browser bridge | A Chrome/Safari extension with native messaging | Recent Chrome blocks DevTools Protocol on the default profile |
 

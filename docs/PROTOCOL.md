@@ -1,0 +1,41 @@
+# Robin.app ⇄ robind protocol (v1)
+
+`robind` listens on a Unix socket at `~/Library/Application Support/Robin/robind.sock` (directory mode 0700, socket mode 0600). `Robin.app` starts `robind` from its own bundle (`Contents/MacOS/robind`) and connects. There is one connection at a time. A new connection replaces the old one.
+
+## Framing
+
+Each message is a 4-byte big-endian unsigned length followed by that many bytes of UTF-8 JSON (one object). Maximum 1 MiB. Every object has a `"type"` string. Unknown types are ignored, and unknown fields too.
+
+Times are `t…` fields: Unix epoch milliseconds as a float (sub-millisecond precision). Both processes run on the same Mac, so their clocks agree.
+
+## App → daemon
+
+| type | fields | meaning |
+|---|---|---|
+| `hello` | `version` (string), `pid` (int) | first message on connect |
+| `transcript` | `utterance` (int, increasing), `text` (string), `final` (bool), `t_speech_end` (float or null), `t_heard` (float) | the latest words of one utterance so far. Sent on every change. `final` = the recogniser closed the utterance. `t_speech_end` = when the speaker last went quiet, computed from audio frames (null while still speaking). `t_heard` = when this text came out of the recogniser |
+| `front_app` | `name`, `bundle_id` (string or null) | the frontmost app changed |
+| `action_result` | `id` (string), `ok` (bool), `error` (string or null), `t_done` (float) | an action finished. For `open_app`: the app is running |
+
+## Daemon → app
+
+| type | fields | meaning |
+|---|---|---|
+| `presence` | `state`: `idle` / `listening` / `heard` / `acting` / `done` / `error`, `label` (string or null, at most 40 chars) | what the presence mark shows |
+| `action` | `id` (string), `kind`, plus kind fields | do something on the Mac |
+
+Action kinds in v1:
+
+| kind | fields | app does |
+|---|---|---|
+| `open_app` | `path` (absolute path of the .app) | `NSWorkspace.openApplication(at:)`, activate it, report when running |
+| `quit_app` | `bundle_id` | ask the running app to quit (normal quit, so it can ask to save) |
+| `open_url` | `url` (https only) | open in the default browser |
+
+## Daemon rules (v1)
+
+- **Attention.** An utterance is for Robin when its first words are "Robin", "hey Robin" or "OK Robin" (case and punctuation ignored). Or when it starts within 8 s of the end of an utterance that was for Robin and ran a command. Everything else is ignored: it is counted, never stored.
+- **Commands (T0 grammar, no model).** `open|launch|start <app or site>`, `quit|close <app>`. App names match installed apps in `/Applications`, `/Applications/*/`, `/System/Applications`, `/System/Applications/Utilities`, `~/Applications`, without case or punctuation. Sites come from a fixed list (Excalidraw, Canva, Miro, tldraw, Linear, YouTube, Gmail and more). A site wins over a loose app match.
+- **When to act.** As soon as the partial text is a complete command naming a known app or site and has not changed for 200 ms, or when it is final. Each utterance runs at most one command.
+- **Safety.** Each action kind has a risk class (`open_app`, `open_url`: low; `quit_app`: medium). In v1 low and medium run without asking. Anything higher is refused until approvals exist.
+- **Audit.** Every action is appended to `~/Library/Application Support/Robin/audit.jsonl`: `{t, kind, target, ok, error, ms: {speech_end_to_heard, speech_end_to_dispatch, speech_end_to_done}}`. Ignored utterances are counted (`{t, kind:"ignored", words:n}`). The text of what was said is never written anywhere.

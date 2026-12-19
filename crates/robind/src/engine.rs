@@ -1,6 +1,6 @@
 //! Per-utterance state machine. Pure: time is passed in (epoch ms), output is returned.
 use crate::apps::{normalize, AppIndex};
-use crate::attention::{strip_wake, Follow};
+use crate::attention::{find_wake, Follow};
 use crate::audit::{self, Timing};
 use crate::grammar::{self, Resolved};
 use crate::ipc::{Action, Outgoing, PresenceState, Transcript};
@@ -35,6 +35,7 @@ struct Utt {
 }
 
 struct Pending {
+    utt: i64,
     kind: &'static str,
     target: String,
     speech_end: Option<f64>,
@@ -48,8 +49,13 @@ pub struct Engine {
     follow: Follow,
     idle_at: Option<f64>,
     pending: HashMap<String, Pending>,
+    /// Finished actions whose audit record waits for the utterance's speech-end time (or FINISH_WAIT_MS).
+    finished: Vec<(Pending, bool, Option<String>, f64)>,
     next_id: u64,
 }
+
+/// How long a finished action's audit record may wait for its utterance's speech-end time.
+const FINISH_WAIT_MS: f64 = 2000.0;
 
 fn presence(out: &mut Vec<Out>, idle_at: &mut Option<f64>, state: PresenceState, label: Option<String>) {
     if state != PresenceState::Idle {
@@ -61,7 +67,7 @@ fn presence(out: &mut Vec<Out>, idle_at: &mut Option<f64>, state: PresenceState,
 
 impl Engine {
     pub fn new(index: AppIndex) -> Self {
-        Self { index, utt: None, follow: Follow::default(), idle_at: None, pending: HashMap::new(), next_id: 0 }
+        Self { index, utt: None, follow: Follow::default(), idle_at: None, pending: HashMap::new(), finished: Vec::new(), next_id: 0 }
     }
 
     pub fn app_count(&self) -> usize {
@@ -75,10 +81,26 @@ impl Engine {
             return;
         }
         u.closed = true;
-        if !u.for_robin {
+        if !u.acted {
+            // Not for Robin, or for Robin but no command came of it: counted, never stored.
             out.push(Out::Audit(audit::ignored(now, u.words)));
-        } else if !u.acted {
-            presence(out, &mut self.idle_at, PresenceState::Idle, None);
+            if u.for_robin {
+                presence(out, &mut self.idle_at, PresenceState::Idle, None);
+            }
+        }
+        let id = u.id;
+        self.flush_finished(now, Some(id), out);
+    }
+
+    /// Writes the audit records of finished actions: those of utterance `utt`, and any that waited too long.
+    fn flush_finished(&mut self, now: f64, utt: Option<i64>, out: &mut Vec<Out>) {
+        let (ready, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.finished)
+            .into_iter()
+            .partition(|(p, _, _, t_done)| Some(p.utt) == utt || now + EPS >= t_done + FINISH_WAIT_MS);
+        self.finished = keep;
+        for (p, ok, error, t_done) in ready {
+            let tm = Timing { speech_end: p.speech_end, heard: Some(p.t_heard), dispatch: Some(p.t_dispatch), done: Some(t_done) };
+            out.push(Out::Audit(audit::action(now, p.kind, &p.target, ok, error.as_deref(), &tm)));
         }
     }
 
@@ -102,13 +124,20 @@ impl Engine {
             });
         }
         let norm = normalize(&t.text);
-        let wake_rest = strip_wake(&norm);
+        let wake_rest = find_wake(&t.text);
         let u = self.utt.as_mut().unwrap();
         if u.closed {
             return out;
         }
         if let Some(se) = t.t_speech_end {
             u.speech_end = Some(se);
+            // A speech-end time that arrives after the command ran still belongs in its timing.
+            let id = u.id;
+            for p in self.pending.values_mut().chain(self.finished.iter_mut().map(|f| &mut f.0)) {
+                if p.utt == id {
+                    p.speech_end = Some(se);
+                }
+            }
         }
         u.words = t.text.split_whitespace().count();
         if !u.for_robin && (wake_rest.is_some() || u.follow_ok) {
@@ -118,8 +147,15 @@ impl Engine {
         let mut dispatch = false;
         if u.for_robin && !u.acted {
             let cmd = wake_rest.unwrap_or(norm);
-            if u.last_cmd.as_deref() != Some(cmd.as_str()) {
-                u.cand = grammar::parse(&cmd).and_then(|p| grammar::resolve(&p, &mut self.index));
+            // The recogniser sometimes glues a stray fragment onto the last word ("calculatorcul") and then takes it
+            // back. Such a partial keeps the command already heard and its 200 ms clock.
+            let glued = u.cand.is_some()
+                && u.last_cmd.as_deref().is_some_and(|last| cmd.len() > last.len() && cmd.starts_with(last) && !cmd[last.len()..].contains(' '));
+            let new_cand = if glued { None } else { grammar::parse(&cmd).and_then(|p| grammar::resolve(&p, &mut self.index)) };
+            if glued && !t.is_final {
+                // keep u.cand, u.last_cmd and u.last_change
+            } else if u.last_cmd.as_deref() != Some(cmd.as_str()) {
+                u.cand = new_cand;
                 u.last_cmd = Some(cmd);
                 u.last_change = now;
                 u.cand_heard = t.t_heard;
@@ -170,7 +206,8 @@ impl Engine {
                 let id = format!("a{}", self.next_id);
                 presence(out, &mut self.idle_at, PresenceState::Acting, Some(label));
                 out.push(Out::Send(Outgoing::Action { id: id.clone(), action }));
-                self.pending.insert(id, Pending { kind, target, speech_end, t_heard, t_dispatch: now });
+                let utt = self.utt.as_ref().map_or(0, |u| u.id);
+                self.pending.insert(id, Pending { utt, kind, target, speech_end, t_heard, t_dispatch: now });
             }
             Err(e) => {
                 let tm = Timing { speech_end, heard: Some(t_heard), dispatch: Some(now), done: None };
@@ -184,8 +221,12 @@ impl Engine {
     pub fn on_action_result(&mut self, now: f64, id: &str, ok: bool, error: Option<&str>, t_done: f64) -> Vec<Out> {
         let mut out = Vec::new();
         let Some(p) = self.pending.remove(id) else { return out };
-        let tm = Timing { speech_end: p.speech_end, heard: Some(p.t_heard), dispatch: Some(p.t_dispatch), done: Some(t_done) };
-        out.push(Out::Audit(audit::action(now, p.kind, &p.target, ok, if ok { None } else { Some(error.unwrap_or("failed")) }, &tm)));
+        let utt = p.utt;
+        let closed = self.utt.as_ref().is_none_or(|u| u.id != utt || u.closed);
+        self.finished.push((p, ok, if ok { None } else { Some(error.unwrap_or("failed").to_string()) }, t_done));
+        if closed {
+            self.flush_finished(now, Some(utt), &mut out);
+        }
         if ok {
             presence(&mut out, &mut self.idle_at, PresenceState::Done, None);
         } else {
@@ -204,6 +245,7 @@ impl Engine {
         if stable {
             self.dispatch(now, &mut out);
         }
+        self.flush_finished(now, None, &mut out);
         if self.idle_at.is_some_and(|t| now + EPS >= t) {
             presence(&mut out, &mut self.idle_at, PresenceState::Idle, None);
         }
@@ -342,9 +384,25 @@ mod tests {
         let mut e = eng();
         let o = e.on_transcript(0.0, &tr(1, "robin open notes", false, None, 0.0));
         assert_eq!(states(&o), vec![PresenceState::Listening, PresenceState::Heard]);
-        let o = e.on_transcript(50.0, &tr(1, "robin open notesx", false, None, 50.0));
+        let o = e.on_transcript(50.0, &tr(1, "robin open notes and photos", false, None, 50.0));
         assert_eq!(states(&o), vec![PresenceState::Listening]);
         assert_eq!(e.next_deadline(), None);
+    }
+
+    #[test]
+    fn glued_fragment_keeps_the_command_and_its_clock() {
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "robin open notes", false, None, 0.0));
+        let o = e.on_transcript(150.0, &tr(1, "robin open notesx", false, None, 150.0));
+        assert!(states(&o).is_empty());
+        assert_eq!(actions(&e.tick(200.0)).len(), 1);
+    }
+
+    #[test]
+    fn wake_word_after_room_talk_in_one_utterance() {
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "By the way. Okay, Robin, open Notes.", false, Some(0.0), 0.0));
+        assert_eq!(actions(&e.tick(200.0)).len(), 1);
     }
 
     #[test]
@@ -427,6 +485,8 @@ mod tests {
         };
         let o = e.on_action_result(1400.0, &id, true, None, 1380.0);
         assert_eq!(states(&o), vec![PresenceState::Done]);
+        assert!(!o.iter().any(|x| matches!(x, Out::Audit(_))), "audit waits for the utterance to end");
+        let o = e.on_transcript(2000.0, &tr(1, "robin open calculator", true, Some(1000.0), 2000.0));
         let v = o.iter().find_map(|x| if let Out::Audit(v) = x { Some(v) } else { None }).unwrap();
         assert_eq!(v["kind"], "open_app");
         assert_eq!(v["target"], "Calculator");
@@ -434,7 +494,6 @@ mod tests {
         assert_eq!(v["ms"]["speech_end_to_heard"], 60.0);
         assert_eq!(v["ms"]["speech_end_to_dispatch"], 300.0);
         assert_eq!(v["ms"]["speech_end_to_done"], 380.0);
-        assert!(e.tick(2500.0).is_empty());
         assert_eq!(states(&e.tick(2600.0)), vec![PresenceState::Idle]);
     }
 

@@ -56,6 +56,7 @@ final class Ears: @unchecked Sendable {
     private var engine: AVAudioEngine?
     private var utterance = 1
     private var lastText = ""
+    private var sentEnd: Double?
 
     init(daemon: Daemon, audioFile: String?) { self.daemon = daemon; self.audioFile = audioFile }
 
@@ -103,14 +104,29 @@ final class Ears: @unchecked Sendable {
     private func handle(_ text: String, final: Bool) {
         let heard = nowMs()
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if t.isEmpty && !final { return }
-        if t == lastText && !final { return }
-        lastText = t
         let end = tracker.speechEndMs
-        log("transcript u=\(utterance) words=\(wordCount(t)) final=\(final)")
-        daemon.send(["type": "transcript", "utterance": utterance, "text": t, "final": final,
-                     "t_speech_end": end as Any? ?? NSNull(), "t_heard": heard])
+        lock.lock()
+        if (t.isEmpty || t == lastText) && !final { lock.unlock(); return }
+        lastText = t
+        sentEnd = end
+        let u = utterance
         if final { utterance += 1; lastText = "" }
+        lock.unlock()
+        log("transcript u=\(u) words=\(wordCount(t)) final=\(final)")
+        daemon.send(["type": "transcript", "utterance": u, "text": t, "final": final,
+                     "t_speech_end": end as Any? ?? NSNull(), "t_heard": heard])
+    }
+
+    /// The recogniser often has the whole command before 100 ms of quiet has passed, so the text it sent carried no
+    /// speech-end time. When that time becomes known, the same text goes again with it.
+    private func speechEndChanged() {
+        guard let end = tracker.speechEndMs else { return }
+        lock.lock()
+        guard end != sentEnd, !lastText.isEmpty else { lock.unlock(); return }
+        sentEnd = end
+        let u = utterance, t = lastText
+        lock.unlock()
+        daemon.send(["type": "transcript", "utterance": u, "text": t, "final": false, "t_speech_end": end, "t_heard": nowMs()])
     }
 
     // MARK: file
@@ -130,6 +146,7 @@ final class Ears: @unchecked Sendable {
                 chunk.frameLength = n
                 memcpy(chunk.floatChannelData![0], d + Int(pos), Int(n) * 4)
                 tracker.feed(chunk.floatChannelData![0], count: Int(n), rate: src.sampleRate, arrivalMs: nowMs())
+                speechEndChanged()
                 if let out = convert(chunk, conv, fmt) { cont.yield(AnalyzerInput(buffer: out)) }
             }
             pos += n
@@ -164,6 +181,7 @@ final class Ears: @unchecked Sendable {
             let arrival = nowMs()
             if let ch = buf.floatChannelData?[0] {
                 tracker.feed(ch, count: Int(buf.frameLength), rate: buf.format.sampleRate, arrivalMs: arrival)
+                self.speechEndChanged()
             }
             if let out = convert(buf, conv, fmt) { cont.yield(AnalyzerInput(buffer: out)) }
         }

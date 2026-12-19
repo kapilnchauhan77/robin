@@ -15,14 +15,21 @@ const EDIT_DEBOUNCE_MS = 300;
 const base = new URL('.', location.href);
 let api = null;
 let ws = null;
-let setStatus = () => {};
+// Excalidraw may remount the status pill: the text lives here so a remount shows the current one.
+let statusText = 'Connecting';
+let setStatusView = () => {};
+const setStatus = (t) => { statusText = t; setStatusView(t); };
 
 let latest = null; // {rev, graph} not yet drawn
 let busy = false;
+let settled = true; // the scene shows `shown` exactly (the last animation finished)
 let shown = new Map(); // id -> Robin element as last drawn (target state)
 let userViewAt = 0;
 let saveTimer = null;
 let editTimer = null;
+// Edits sent to robind and not yet in the graph it sends back: applied here meanwhile, so a redraw that was
+// already on its way does not undo them. node id -> {pin?, label?, deleted?}
+const localEdits = new Map();
 let lastSaved = '';
 
 const send = (m) => { if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(m)); };
@@ -42,31 +49,58 @@ function scheduleSave() {
 const plain = (t) => String(t ?? '').replace(/\s+/g, ' ').trim();
 
 /**
- * Finds what the user changed on Robin's shapes since Robin drew them: a shape moved, a label edited, a shape
- * deleted. robind keeps the change (moved shapes stay put, edited labels stay) and tells the model.
+ * Finds what the user changed on Robin's shapes since Robin drew them: a label edited, a shape deleted (moves are
+ * found around each drag, by findMoves). robind keeps the change (moved shapes stay put, edited labels stay) and tells the model.
  */
-function findEdits() {
-  if (busy || !api) return;
+function findEdits(force = false) {
+  if ((busy && !force) || !settled || !api) return;
   const now = new Map(api.getSceneElementsIncludingDeleted().map((e) => [e.id, e]));
   for (const [id, was] of shown) {
     const el = now.get(id);
     if (id.startsWith('rb-n-')) {
       const node = id.slice(5);
       if (!el || el.isDeleted) {
-        if (!was.isDeleted) send({ type: 'edit', id: node, deleted: true });
+        if (!was.isDeleted) edit(node, { deleted: true });
         shown.set(id, { ...was, isDeleted: true });
-      } else if (Math.abs(el.x - was.x) > 1 || Math.abs(el.y - was.y) > 1) {
-        send({ type: 'edit', id: node, x: Math.round(el.x), y: Math.round(el.y) });
-        shown.set(id, el);
       }
     } else if (id.startsWith('rb-nt-') && el && !el.isDeleted) {
       const label = plain(el.originalText ?? el.text);
       if (label && label !== plain(was.originalText ?? was.text)) {
-        send({ type: 'edit', id: id.slice(6), label });
+        edit(id.slice(6), { label });
         shown.set(id, el);
       }
     }
   }
+}
+
+function edit(node, e) {
+  send({ type: 'edit', id: node, ...e });
+  const l = { ...localEdits.get(node) };
+  if (e.deleted) l.deleted = true;
+  if (e.label) l.label = e.label;
+  if (e.x !== undefined) l.pin = [e.x, e.y];
+  localEdits.set(node, l);
+}
+
+/** The graph with the user's edits that robind has not confirmed yet. Confirmed ones are forgotten. */
+function withLocalEdits(graph) {
+  if (!localEdits.size) return graph;
+  const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+  for (const [id, l] of localEdits) {
+    const n = byId.get(id);
+    const done = l.deleted ? !n : n && (!l.label || n.label === l.label) && (!l.pin || (n.pin?.[0] === l.pin[0] && n.pin?.[1] === l.pin[1]));
+    if (done) localEdits.delete(id);
+  }
+  if (!localEdits.size) return graph;
+  const gone = new Set([...localEdits].filter(([, l]) => l.deleted).map(([id]) => id));
+  return {
+    ...graph,
+    nodes: graph.nodes.filter((n) => !gone.has(n.id)).map((n) => {
+      const l = localEdits.get(n.id);
+      return l ? { ...n, ...(l.label ? { label: l.label } : {}), ...(l.pin ? { pin: l.pin } : {}) } : n;
+    }),
+    edges: graph.edges.filter((e) => !gone.has(e.from) && !gone.has(e.to)),
+  };
 }
 
 /** Zoom and scroll so the whole drawing fits, unless the user moved the view recently. */
@@ -79,12 +113,40 @@ function fitView(els) {
   return { zoom: { value: zoom }, scrollX: w / (2 * zoom) - (b.x + b.w / 2), scrollY: (h / 2 + 50) / zoom - (b.y + b.h / 2) };
 }
 
+let pointerDown = false;
+let atPointerDown = new Map(); // Robin's shapes -> [x, y] when the pointer went down
+
+/** Positions of Robin's shapes before and after a drag: what the user moved is kept where they put it. */
+function shapePositions() {
+  return new Map(api.getSceneElements().filter((e) => e.id.startsWith('rb-n-')).map((e) => [e.id, [e.x, e.y]]));
+}
+function findMoves() {
+  if (!api) return;
+  const now = new Map(api.getSceneElements().filter((e) => e.id.startsWith('rb-n-')).map((e) => [e.id, e]));
+  for (const [id, [x, y]] of atPointerDown) {
+    const el = now.get(id);
+    if (!el || (Math.abs(el.x - x) <= 1 && Math.abs(el.y - y) <= 1)) continue;
+    edit(id.slice(5), { x: Math.round(el.x), y: Math.round(el.y) });
+    if (shown.has(id)) shown.set(id, { ...shown.get(id), x: el.x, y: el.y });
+  }
+  atPointerDown = new Map();
+}
+/** The user is dragging or typing on the board: Robin's redraw waits until they finish. */
+const userBusy = () => pointerDown || Boolean(api?.getAppState().editingTextElement);
+
 async function draw() {
   if (busy || !latest || !api) return;
+  if (userBusy()) {
+    setTimeout(draw, 200);
+    return;
+  }
   busy = true;
   try {
     while (latest) {
-      const { rev, graph } = latest;
+      // The user may have changed something since the last check: keep it before redrawing over it.
+      findEdits(true);
+      const { rev } = latest;
+      const graph = withLocalEdits(latest.graph);
       latest = null;
       const lay = await layoutToFit(graph, window.innerWidth, window.innerHeight - 70);
       const target = restoreElements(buildElements(graph, lay, shown), null, { refreshDimensions: false, repairBindings: false });
@@ -92,6 +154,7 @@ async function draw() {
       const view = fitView(target);
       const others = () => api.getSceneElementsIncludingDeleted().filter((e) => !isRobin(e));
       const t0 = performance.now();
+      settled = false;
       let first = true;
       for (;;) {
         const f = Math.min(1, (performance.now() - t0) / TWEEN_MS);
@@ -108,7 +171,10 @@ async function draw() {
           send({ type: 'drawn', rev, t: Date.now() });
           first = false;
         }
-        if (f >= 1 || latest) break;
+        if (f >= 1 || latest) {
+          settled = f >= 1;
+          break;
+        }
       }
       shown = new Map(target.map((e) => [e.id, e]));
       scheduleSave();
@@ -142,8 +208,11 @@ function connect() {
 }
 
 function Status() {
-  const [s, set] = useState('Connecting');
-  useEffect(() => { setStatus = set; }, []);
+  const [s, set] = useState(statusText);
+  useEffect(() => {
+    setStatusView = set;
+    set(statusText);
+  }, []);
   return <div className="robin-status" title="Robin">Robin · {s}</div>;
 }
 
@@ -151,7 +220,16 @@ function App() {
   useEffect(() => {
     const touched = () => { userViewAt = Date.now(); };
     window.addEventListener('wheel', touched, { passive: true });
-    window.addEventListener('pointerdown', (e) => { if (e.button === 1 || e.buttons === 4 || e.target.closest?.('.excalidraw')) touched(); });
+    window.addEventListener('pointerdown', (e) => {
+      pointerDown = true;
+      if (api) atPointerDown = shapePositions();
+      if (e.button === 1 || e.buttons === 4 || e.target.closest?.('.excalidraw')) touched();
+    }, true);
+    window.addEventListener('pointerup', () => {
+      pointerDown = false;
+      // After Excalidraw has handled the drop.
+      setTimeout(findMoves, 0);
+    }, true);
     connect();
   }, []);
   return (

@@ -239,6 +239,14 @@ pub fn same_thing(a: &str, b: &str) -> bool {
     small.is_subset(big) && small.iter().any(|w| !GENERIC.contains(w)) && big.difference(small).all(|w| GENERIC.contains(w))
 }
 
+/// True when a node label names the whole system: the title, or two or more of the title's words ("Checkout
+/// Service" in "Shop Checkout Service").
+pub fn names_title(label: &str, title: &str) -> bool {
+    let t: HashSet<String> = label_words(title).into_iter().collect();
+    let l = label_words(label);
+    same_thing(label, title) || (l.len() >= 2 && l.iter().all(|w| t.contains(w)))
+}
+
 /// A change the user made to one of Robin's shapes on the board.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UserEdit {
@@ -311,7 +319,7 @@ impl Graph {
                 let mut label = label.as_ref();
                 if !self.has_node(&id) {
                     let l = label.cloned().unwrap_or_else(|| title(&id));
-                    if self.title.as_deref().is_some_and(|t| same_thing(t, &l)) {
+                    if self.title.as_deref().is_some_and(|t| names_title(&l, t)) {
                         // The system as a whole is the title, not a node.
                         self.alias.insert(id, String::new());
                         return Ok(false);
@@ -429,7 +437,7 @@ impl Graph {
                 }
                 self.title = Some(label.clone());
                 // A node drawn earlier for the whole system goes: the title names it now.
-                let gone: Vec<String> = self.nodes.iter().filter(|n| !n.user_label && same_thing(&n.label, label)).map(|n| n.id.clone()).collect();
+                let gone: Vec<String> = self.nodes.iter().filter(|n| !n.user_label && names_title(&n.label, label)).map(|n| n.id.clone()).collect();
                 for id in gone {
                     self.nodes.retain(|n| n.id != id);
                     self.edges.retain(|e| e.from != id && e.to != id);
@@ -635,6 +643,9 @@ mod tests {
         assert!(!same_thing("Thumbnail Worker", "Thumbnails Bucket"));
         assert!(!same_thing("Mobile App", "App"));
         assert!(!same_thing("Database", "Postgres Database"));
+        assert!(names_title("Checkout Service", "Shop Checkout Service"));
+        assert!(!names_title("Checkout", "Shop Checkout Service"));
+        assert!(!names_title("Payment Service", "Shop Checkout Service"));
 
         let mut g = Graph::default();
         g.apply(&op(r#"{"node":{"id":"app","label":"Photo Sharing App"}}"#)).unwrap();

@@ -119,7 +119,7 @@ impl Session {
     pub fn spawn(id: u64, claude: &Path, model: &str, cwd: &Path, tx: UnboundedSender<(u64, Event)>) -> std::io::Result<Session> {
         let mut cmd = Command::new(claude);
         cmd.args(["-p", "--model", model, "--effort", "low", "--system-prompt", SYSTEM, "--tools", ""])
-            .args(["--settings", r#"{"disableAllHooks":true}"#, "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"])
+            .args(["--settings", r#"{"disableAllHooks":true,"alwaysThinkingEnabled":false}"#, "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"])
             .args(["--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages", "--verbose"])
             .current_dir(cwd)
             .stdin(Stdio::piped())
@@ -131,6 +131,9 @@ impl Session {
         }
         // The user's CLAUDE.md files are not part of drawing: keeps them private and the context small.
         cmd.env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1");
+        // Haiku sometimes thinks before a correction, which adds 0.5 to 1.5 s to that turn. Small graph edits do
+        // not need it: with thinking off, first tokens stay under about 0.75 s.
+        cmd.env("MAX_THINKING_TOKENS", "0");
         let home = std::env::var("HOME").unwrap_or_default();
         let path = std::env::var("PATH").unwrap_or_default();
         cmd.env("PATH", format!("{path}:{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"));

@@ -45,7 +45,7 @@ const boardUrl = new Promise((ok) => {
 boardUrl.then(async (url) => {
   browser = await chromium.launch({ executablePath: chrome, headless: true });
   page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-  page.on('console', (m) => { if (m.type() === 'error' && !m.text().includes('esm.sh')) log('page error:', m.text().slice(0, 200)); });
+  page.on('console', (m) => { if (m.text().startsWith('robin edit')) log(m.text()); if (m.type() === 'error' && !m.text().includes('esm.sh')) log('page error:', m.text().slice(0, 200)); });
   let blocked = 0;
   page.on('request', (r) => { if (!r.url().startsWith('http://127.0.0.1') && !r.url().startsWith('data:') && blocked++ < 3) log('request to another host:', r.url().slice(0, 140)); });
   page.on('requestfailed', (r) => { if (r.url().startsWith('http://127.0.0.1')) log('request failed:', r.url().slice(0, 120)); });
@@ -62,17 +62,26 @@ if (!existsSync(sock)) await new Promise((r) => setTimeout(r, 1500));
 // rename the second, delete the third. robind must keep these changes and tell the model.
 let edits = null;
 async function userEdits() {
-  await new Promise((r) => setTimeout(r, 2500));
+  await new Promise((r) => setTimeout(r, 1000));
   const labels = (await page.evaluate(() => window.__robinCheck())).labels;
   if (labels.length < 3) { log('edit: fewer than 3 shapes'); return null; }
-  const [[moved], [renamed], [deleted]] = labels;
   const box = (id) => page.evaluate((i) => window.__robinScreenBox(i), `rb-n-${id}`);
+  // Shapes clear of the style panel Excalidraw opens on the left when something is selected.
+  const clear = [];
+  for (const [id] of labels) { const b = await box(id); if (b && b.x + b.w / 2 > 320) clear.push(id); }
+  if (clear.length < 3) { log('edit: fewer than 3 shapes clear of the left panel'); return null; }
+  const [moved, renamed, deleted] = clear;
+  const pause = (ms) => page.waitForTimeout(ms);
   let b = await box(moved);
-  await page.mouse.move(b.x + b.w / 2, b.y + b.h / 2);
+  const [cx, cy] = [b.x + b.w / 2, b.y + b.h / 2];
+  await page.mouse.click(cx, cy);
+  await pause(150);
   await page.mouse.down();
-  await page.mouse.move(b.x + b.w / 2 + 40, b.y + b.h / 2 + 160, { steps: 12 });
+  for (let i = 1; i <= 12; i++) { await page.mouse.move(cx + 4 * i, cy + 14 * i); await pause(16); }
   await page.mouse.up();
+  log('edit: move', JSON.stringify(b), '->', JSON.stringify(await box(moved)));
   await page.keyboard.press('Escape');
+  await pause(300);
   b = await box(renamed);
   await page.mouse.dblclick(b.x + b.w / 2, b.y + b.h / 2);
   await page.waitForTimeout(300);
@@ -80,8 +89,11 @@ async function userEdits() {
   await page.keyboard.type('Renamed By User');
   await page.keyboard.press('Escape');
   await page.waitForTimeout(300);
+  await page.keyboard.press('Escape');
+  await pause(300);
   b = await box(deleted);
   await page.mouse.click(b.x + b.w / 2, b.y + b.h / 2);
+  await pause(150);
   await page.keyboard.press('Delete');
   await page.keyboard.press('Escape');
   await page.waitForTimeout(1500);

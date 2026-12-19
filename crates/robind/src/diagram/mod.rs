@@ -101,13 +101,12 @@ pub fn spawn(cfg: Config, out: UnboundedSender<Out>) -> Handle {
 // ---------------------------------------------------------------------------------------------------------------
 // What was heard -> pieces of text for the model
 //
-// The recogniser's partial text lags the audio by up to about 0.8 s, in bursts, and its final text comes about
-// 0.8 s after the speaker stops. Waiting for it costs that much on every turn, so the text is sent at the pause.
-// Its last word may be cut off ("in an S" for "in an S3 bucket"), which the model is told about.
-//
-// Two ways to send the rest (ROBIN_DIAGRAM_PIECES):
-// - continue (default): at each pause, and when the utterance ends, only the words not sent yet go, starting with
-//   "…". If the recogniser rewrote the last words sent, the piece starts at the first rewritten word.
+// Ears sends the final text about 0.4 s after the speaker stops. Sending earlier, at the pause, saves about 0.15 s
+// but splits an utterance into two model turns, and the second waits for the first: measured on talk.wav, that
+// was slower. ROBIN_DIAGRAM_PIECES picks how text goes to the model:
+// - final (default): the whole utterance once, when its final text comes (or after 1.5 s of quiet without one).
+// - continue: at each pause, the words not sent yet (at least 4), then the rest at the end, as "…rest". If the
+//   recogniser rewrote a word already sent (a cut-off "S" becoming "S3"), the piece starts at that word.
 // - complete: one early piece at the first pause, then the whole sentence again as "Complete: …".
 
 #[derive(Debug, Clone, PartialEq)]
@@ -119,16 +118,19 @@ pub struct Piece {
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum PieceMode {
-    #[default]
     Continue,
     Complete,
+    /// Nothing at the pause: the whole utterance when its final text comes.
+    #[default]
+    Final,
 }
 
 impl PieceMode {
     pub fn from_env() -> PieceMode {
         match std::env::var("ROBIN_DIAGRAM_PIECES").as_deref() {
             Ok("complete") => PieceMode::Complete,
-            _ => PieceMode::Continue,
+            Ok("continue") => PieceMode::Continue,
+            _ => PieceMode::Final,
         }
     }
 }
@@ -226,12 +228,16 @@ impl Tracker {
 
     /// Words heard and not sent yet.
     fn unsent(mode: PieceMode, h: &Heard) -> usize {
+        if mode == PieceMode::Final {
+            return 0;
+        }
         let n = norm_words(&h.text).len();
         match (mode, &h.sent) {
             (_, None) => n,
             (PieceMode::Continue, Some(s)) => n.saturating_sub(norm_words(s).len()),
             // One early piece only: the rest waits for the end of the utterance.
             (PieceMode::Complete, Some(_)) => 0,
+            (PieceMode::Final, _) => unreachable!(),
         }
     }
 
@@ -241,7 +247,7 @@ impl Tracker {
             return None;
         }
         let text = match mode {
-            PieceMode::Continue => continuation(h.sent.as_deref(), &h.text)?,
+            PieceMode::Continue | PieceMode::Final => continuation(h.sent.as_deref(), &h.text)?,
             PieceMode::Complete => final_piece(h.sent.as_deref(), &h.text)?,
         };
         Self::piece(h, text)
@@ -304,7 +310,7 @@ impl Tracker {
         let h = self.cur.as_mut().unwrap();
         if Self::unsent(mode, h) >= MIN_EARLY_WORDS {
             let text = match mode {
-                PieceMode::Continue => continuation(h.sent.as_deref(), &h.text),
+                PieceMode::Continue | PieceMode::Final => continuation(h.sent.as_deref(), &h.text),
                 PieceMode::Complete => Some(h.text.trim().to_string()),
             };
             h.sent = Some(h.text.clone());
@@ -1140,6 +1146,17 @@ mod tests {
     }
 
     #[test]
+    fn final_mode_sends_once_per_utterance() {
+        let mut k = Tracker::new(PieceMode::Final);
+        k.on_transcript(0.0, &tr(1, "The web app calls the API", false, Some(0.0)), false);
+        assert_eq!(k.deadline(), Some(COMMIT_LATE_MS));
+        assert!(k.tick(COMMIT_QUIET_MS).is_empty());
+        let p = k.on_transcript(400.0, &tr(1, "The web app calls the API.", true, Some(0.0)), false);
+        assert_eq!(p[0].text, "The web app calls the API.");
+        assert_eq!(k.deadline(), None);
+    }
+
+    #[test]
     fn early_piece_at_the_pause_then_complete_sentence() {
         let mut k = Tracker::new(PieceMode::Complete);
         assert!(k.on_transcript(0.0, &tr(1, "The web app", false, None), false).is_empty());
@@ -1163,7 +1180,7 @@ mod tests {
 
     #[test]
     fn short_or_unchanged() {
-        let mut k = Tracker::default();
+        let mut k = Tracker::new(PieceMode::Continue);
         k.on_transcript(0.0, &tr(1, "Add a Redis cache there.", false, Some(0.0)), false);
         assert_eq!(k.tick(1000.0).len(), 1);
         assert!(k.on_transcript(1100.0, &tr(1, "Add a Redis cache there.", true, Some(0.0)), false).is_empty());

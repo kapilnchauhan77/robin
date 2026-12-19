@@ -133,12 +133,14 @@ Robin has its own identity: a small, quick sidekick that stays out of the way un
 
 Surfaces: presence mark, command bar (live transcript and plan), ink overlay, cards, settings, automation builder.
 
-## 5. To confirm with you before P1
+## 5. Decisions (confirmed by Kapil, 19 Dec 2026)
 
-- Q1 **"Connect to different networks"**: services (mail, Slack, GitHub through MCP), your other devices (phone, a second Mac), switching networks (Wi-Fi, VPN) without losing state, or several model providers? The draft assumes services, devices and providers.
-- Q2 **"Drag-and-drop"**: the automation builder, dropping files or text onto Robin to work on, dragging Robin's results into other apps, or all three? The draft assumes all three.
-- Q3 **"Source file"**: one file that records what Robin understands about you (preferences, projects, routines) that you can read and edit? Or something else?
-- Q4 Repository visibility (public or private) and licence.
+- **Networks** means all four: services (MCP connectors), your other devices (start a task on the phone, run it on the Mac, through an end-to-end encrypted relay), switching networks (Wi-Fi, VPN, offline) without losing a task, and several model providers with free switching.
+- **Drag-and-drop** means all three: the automation builder, dropping files or text onto Robin to work on, and dragging Robin's results into other apps.
+- **Source files**, two of them, both plain Markdown you can read and edit:
+  - `~/Robin/me.md`: what Robin knows about you (preferences, people, projects, routines). Robin proposes changes, and you can edit it directly.
+  - `~/Robin/rules.md`: how Robin behaves (what it may do unasked, quiet hours, apps it must ignore, proactive rules). Robin reads it on every change.
+- **Repository:** public, under `kapilnchauhan77/robin`. Licence still open: until one is added, all rights are reserved.
 
 ## 6. Roadmap
 
@@ -152,4 +154,5 @@ The riskiest assumption is the Skydive loop: conversation, then attention, then 
 | P3 Skills | Excalidraw, browser extension, Mail, Calendar, Finder, ink overlay | The Skydive Excalidraw demo reproduced with Implied mode turned on |
 | P4 Services | MCP hub and connectors for mail, calendar, Slack, GitHub | "Summarise my unread mail" and "create an issue" |
 | P5 Proactive | Triggers, cards, learned patterns, automation builder | One week of use: at least 2 suggestions a day, 40% or more accepted |
-| Later | Device pairing, Windows, a plugin runtime if MCP proves too limited | Decided after P5 |
+| P6 Reach | Device pairing through an encrypted relay, network handover, drag in and out, `me.md` and `rules.md` | A task started on the phone finishes on the Mac across a Wi-Fi to VPN switch |
+| Later | Windows, a plugin runtime if MCP proves too limited | Decided after P6 |

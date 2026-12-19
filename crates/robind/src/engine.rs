@@ -191,7 +191,9 @@ impl Engine {
                     u.last_cmd = Some(cmd);
                     u.last_change = now;
                     u.cand_heard = t.t_heard;
-                    u.cand_se = None;
+                    // The app attaches t_speech_end only while the speaker has been quiet for at least 100 ms, so
+                    // one in the same message means every word of this text was already spoken: a pause after it.
+                    u.cand_se = t.t_speech_end;
                     let label = u.cand.as_ref().map(|c| c.label());
                     if label != u.heard_label {
                         match &label {
@@ -671,11 +673,10 @@ mod tests {
         e.on_transcript(1100.0, &tr(1, "robin open calculator", false, Some(1090.0), 1100.0));
         e.on_transcript(1110.0, &tr(1, "robin open calculator and", false, Some(1105.0), 1110.0));
         assert!(actions(&e.tick(2000.0)).is_empty());
-        // a pause after the command words does
+        // a speech end in the message that set the text means the speaker was already quiet after those words
         e.on_transcript(2100.0, &tr(1, "robin open notes", false, Some(2090.0), 2100.0));
-        assert!(actions(&e.tick(2500.0)).is_empty());
-        e.on_transcript(2600.0, &tr(1, "robin open notes", false, Some(2590.0), 2600.0));
-        assert_eq!(actions(&e.tick(2700.0)).len(), 1);
+        assert!(actions(&e.tick(2250.0)).is_empty(), "still waits 200 ms");
+        assert_eq!(actions(&e.tick(2300.0)).len(), 1);
     }
 
     #[test]
@@ -819,9 +820,18 @@ mod tests {
     }
 
     #[test]
-    fn timing_is_null_when_no_speech_end_arrives() {
+    fn timing_uses_the_speech_end_in_the_same_message() {
         let mut e = eng();
         let o = e.on_transcript(0.0, &tr(1, "robin open calculator", true, Some(-100.0), 0.0));
+        let id = action_id(&o);
+        let o = e.on_action_result(50.0, &id, true, None, 40.0);
+        assert_eq!(audits(&o)[0]["ms"]["speech_end_to_dispatch"], 100.0);
+    }
+
+    #[test]
+    fn timing_is_null_when_no_speech_end_arrives() {
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "robin open calculator", true, None, 0.0));
         let id = action_id(&o);
         let o = e.on_action_result(50.0, &id, true, None, 40.0);
         let v = audits(&o)[0];

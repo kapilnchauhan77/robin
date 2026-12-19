@@ -9,6 +9,8 @@ for r in acts:
     m = r['ms']
     print(f"  {r['kind']:9} {r['target']:12} ok={r['ok']!s:5} heard {m['speech_end_to_heard']} dispatch {m['speech_end_to_dispatch']} done {m['speech_end_to_done']}" + (f"  error={r['error']}" if r['error'] else ''))
 def stat(name, xs):
+    neg = sum(1 for x in xs if x is not None and x < 0)
+    if neg: print(f"  note: {neg} negative value(s) in {name}: the action ran before the measured speech end")
     xs = sorted(x for x in xs if x is not None)
     if not xs: return print(f"{name}: no samples")
     at = lambda p: xs[max(0, math.ceil(p * len(xs)) - 1)]

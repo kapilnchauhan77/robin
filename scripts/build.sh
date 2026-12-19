@@ -13,7 +13,8 @@ fi
 
 rm -rf "$APP"
 mkdir -p "$MACOS"
-swiftc -O -parse-as-library -swift-version 5 -o "$MACOS/Robin" native/macos/Robin/Sources/*.swift
+# Swift 6 language mode: builds clean (only an installTap deprecation warning).
+swiftc -O -parse-as-library -swift-version 6 -o "$MACOS/Robin" native/macos/Robin/Sources/*.swift
 cp native/macos/Robin/Info.plist "$APP/Contents/Info.plist"
 [ -f target/release/robind ] && cp target/release/robind "$MACOS/robind"
 

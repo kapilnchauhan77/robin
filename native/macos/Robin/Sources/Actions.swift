@@ -26,8 +26,7 @@ final class Actions {
         case "open_url":
             guard let s = m["url"] as? String, let u = URL(string: s), u.scheme == "https", u.host != nil
             else { return reply(id, false, "https only") }
-            NSWorkspace.shared.open(u)
-            reply(id, true, nil)
+            if NSWorkspace.shared.open(u) { reply(id, true, nil) } else { reply(id, false, "could not open url") }
         default:
             reply(id, false, "unknown kind")
         }

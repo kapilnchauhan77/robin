@@ -1,5 +1,8 @@
 import Foundation
 
+/// Parsed JSON handed from the read thread to the main queue; never mutated after creation.
+private struct MessageBox: @unchecked Sendable { let value: [String: Any]; init(_ v: [String: Any]) { value = v } }
+
 /// Link to robind: spawns it, connects to its Unix socket, length-prefixed JSON both ways.
 final class Daemon: @unchecked Sendable {
     var onMessage: (([String: Any]) -> Void)?
@@ -10,6 +13,10 @@ final class Daemon: @unchecked Sendable {
     private var fd: Int32 = -1
     private var quitting = false
     private var process: Process?
+    private let writeLock = NSLock()          // held while writing to a socket, so close never races a write
+    private let sendQueue = DispatchQueue(label: "robin.daemon.send")
+    private var pending = 0                   // frames queued but not yet written (guarded by lock)
+    private var dropped = 0                   // frames dropped because the socket was down or the queue was full
 
     func start(spawn: Bool) {
         if spawn { spawnDaemon() }
@@ -40,7 +47,8 @@ final class Daemon: @unchecked Sendable {
         lock.lock()
         quitting = true
         let p = process
-        if fd >= 0 { close(fd); fd = -1 }
+        // Unblock the read loop and any writer. The connect loop owns close().
+        if fd >= 0 { _ = Darwin.shutdown(fd, SHUT_RDWR) }
         lock.unlock()
         if let p, p.isRunning { p.terminate(); p.waitUntilExit() }
     }
@@ -84,7 +92,8 @@ final class Daemon: @unchecked Sendable {
             DispatchQueue.main.async { self.onConnect?() }
             readLoop(s)
             lock.lock(); if fd == s { fd = -1 }; lock.unlock()
-            close(s)
+            _ = Darwin.shutdown(s, SHUT_RDWR)
+            writeLock.lock(); close(s); writeLock.unlock()
             log("disconnected")
         }
     }
@@ -107,25 +116,42 @@ final class Daemon: @unchecked Sendable {
             if len > 1_048_576 { return }
             guard let body = len == 0 ? Data() : readExact(s, len) else { return }
             if let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] {
-                DispatchQueue.main.async { self.onMessage?(obj) }
+                let box = MessageBox(obj)
+                DispatchQueue.main.async { self.onMessage?(box.value) }
             }
         }
     }
 
-    /// Thread-safe. Dropped silently when not connected.
+    /// Thread-safe and never blocks the caller: encodes here, writes on a private serial queue.
+    /// Dropped (and counted) when the socket is down or the backlog is large.
     func send(_ obj: [String: Any]) {
         guard let body = try? JSONSerialization.data(withJSONObject: obj) else { return }
         var out = Data()
         let n = UInt32(body.count)
         out.append(contentsOf: [UInt8(n >> 24 & 255), UInt8(n >> 16 & 255), UInt8(n >> 8 & 255), UInt8(n & 255)])
         out.append(body)
-        lock.lock(); defer { lock.unlock() }
-        guard fd >= 0 else { return }
-        var off = 0
-        while off < out.count {
-            let w = out.withUnsafeBytes { write(fd, $0.baseAddress! + off, out.count - off) }
-            if w <= 0 { return }
-            off += w
+        let frame = out
+        lock.lock()
+        if fd < 0 || pending >= 512 {
+            dropped += 1
+            let d = dropped
+            lock.unlock()
+            if d == 1 || d % 100 == 0 { log("dropped \(d) message(s): daemon not reachable") }
+            return
+        }
+        pending += 1
+        lock.unlock()
+        sendQueue.async { [self] in
+            writeLock.lock()
+            lock.lock(); let s = fd; lock.unlock()   // read under writeLock so close() cannot slip in between
+            var ok = s >= 0
+            var off = 0
+            while ok && off < frame.count {
+                let w = frame.withUnsafeBytes { write(s, $0.baseAddress! + off, frame.count - off) }
+                if w <= 0 { ok = false } else { off += w }
+            }
+            writeLock.unlock()
+            lock.lock(); pending -= 1; if !ok { dropped += 1 }; lock.unlock()
         }
     }
 }

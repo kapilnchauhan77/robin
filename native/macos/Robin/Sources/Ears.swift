@@ -51,21 +51,41 @@ final class Ears: @unchecked Sendable {
     var onStatus: ((String) -> Void)?
 
     private let tracker = EnergyTracker()
-    private let lock = NSLock()
+    private let lock = NSLock()           // guards everything below
     private var paused = false
-    private var engine: AVAudioEngine?
     private var utterance = 1
     private var lastText = ""
     private var sentEnd: Double?
+    private var flowing = false           // true once a buffer has arrived since the last (re)start
+    private var lastRestart = Date.distantPast
+    private var restartScheduled = false
+
+    // Kept for the whole session so the analyzer is not torn down when run() returns.
+    private var analyzer: SpeechAnalyzer?
+    private var transcriber: SpeechTranscriber?
+    private var inputCont: AsyncStream<AnalyzerInput>.Continuation?
+    private var reader: Task<Void, Never>?
+    private var format: AVAudioFormat?
+    private var converter: AVAudioConverter?
+
+    // Mic engine state lives on micQueue.
+    private let micQueue = DispatchQueue(label: "robin.ears.mic")
+    private var engine: AVAudioEngine?
+    private var configObserver: NSObjectProtocol?
+    private var micGeneration = 0
 
     init(daemon: Daemon, audioFile: String?) { self.daemon = daemon; self.audioFile = audioFile }
 
     func start() { Task { await run() } }
 
     func setPaused(_ p: Bool) {
-        lock.lock(); paused = p; lock.unlock()
-        if let e = engine { if p { e.pause() } else { try? e.start() } }
-        onStatus?(p ? "Paused" : (audioFile != nil ? "Listening (test audio)" : "Listening"))
+        lock.lock(); paused = p; if !p { flowing = false }; lock.unlock()
+        micQueue.async { [self] in
+            guard let e = engine else { return }
+            if p { e.pause() } else { do { try e.start() } catch { log("resume failed: \(error.localizedDescription)"); scheduleMicRebuild() } }
+        }
+        if p { onStatus?("Paused") }
+        else { onStatus?(audioFile != nil ? "Listening (test audio)" : "Starting microphone") }
     }
     private var isPaused: Bool { lock.lock(); defer { lock.unlock() }; return paused }
 
@@ -74,28 +94,101 @@ final class Ears: @unchecked Sendable {
             let ok = await AVCaptureDevice.requestAccess(for: .audio)
             if !ok { log("microphone denied"); onStatus?("Microphone access needed"); return }
         }
-        let tr = SpeechTranscriber(locale: Locale(identifier: "en-US"), transcriptionOptions: [],
-                                   reportingOptions: [.volatileResults, .fastResults], attributeOptions: [])
-        let an = SpeechAnalyzer(modules: [tr])
-        guard let fmt = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [tr]) else {
-            log("no analyzer format"); onStatus?("Speech model unavailable"); return
+        guard await prepareAnalyzer() else { return }
+        if let f = audioFile {
+            onStatus?("Listening (test audio)")
+            guard let fmt = lockedFormat() else { return }
+            await feedFile(f, fmt: fmt)
+            let (c, a, r) = lock.withLock { (inputCont, analyzer, reader) }
+            c?.finish()
+            try? await a?.finalizeAndFinishThroughEndOfInput()
+            await r?.value
+        } else {
+            onStatus?("Starting microphone")
+            micQueue.async { [self] in startMic() }
         }
+    }
+
+    private func lockedFormat() -> AVAudioFormat? { lock.lock(); defer { lock.unlock() }; return format }
+
+    // MARK: analyzer
+
+    private func isInstalled(_ loc: Locale, _ set: Set<Locale>) -> Bool {
+        set.contains { $0.identifier(.bcp47) == loc.identifier(.bcp47) }
+    }
+
+    /// Checks the en-US speech model (downloads it if needed), then builds analyzer + reader and keeps them on self.
+    private func prepareAnalyzer() async -> Bool {
+        let loc = Locale(identifier: "en-US")
+        let tr = SpeechTranscriber(locale: loc, transcriptionOptions: [],
+                                   reportingOptions: [.volatileResults, .fastResults], attributeOptions: [])
+        let installed = await SpeechTranscriber.installedLocales
+        do {
+            if let req = try await AssetInventory.assetInstallationRequest(supporting: [tr]) {
+                log("speech model download needed (installed=\(isInstalled(loc, Set(installed))))")
+                onStatus?("Downloading speech model\u{2026}")
+                try await req.downloadAndInstall()
+            }
+        } catch {
+            log("speech assets failed: \(error.localizedDescription)")
+            onStatus?("Speech model unavailable")
+            return false
+        }
+        guard let fmt = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [tr]) else {
+            log("no analyzer format"); onStatus?("Speech model unavailable"); return false
+        }
+        let an = SpeechAnalyzer(modules: [tr])
         let (stream, cont) = AsyncStream<AnalyzerInput>.makeStream()
         do { try await an.start(inputSequence: stream) }
-        catch { log("analyzer start failed: \(error.localizedDescription)"); onStatus?("Speech model unavailable"); return }
+        catch { log("analyzer start failed: \(error.localizedDescription)"); onStatus?("Speech model unavailable"); return false }
 
-        let reader = Task { [self] in
+        let live = audioFile == nil
+        let task = Task { [self] in
+            var failed = false
             do { for try await r in tr.results { handle(String(r.text.characters), final: r.isFinal) } }
-            catch { log("results error: \(error.localizedDescription)") }
+            catch { failed = true; log("results error: \(error.localizedDescription)") }
+            if live && !Task.isCancelled {
+                if !failed { log("results stream ended unexpectedly") }
+                onStatus?("Speech recognition stopped")
+                scheduleAnalyzerRestart()
+            }
         }
-        onStatus?(audioFile != nil ? "Listening (test audio)" : "Listening")
-        if let f = audioFile {
-            await feedFile(f, fmt: fmt, cont: cont)
-            cont.finish()
-            try? await an.finalizeAndFinishThroughEndOfInput()
-            await reader.value
-        } else {
-            startMic(fmt: fmt, cont: cont)
+        lock.withLock {
+            analyzer = an; transcriber = tr; inputCont = cont; reader = task; format = fmt
+            converter = nil
+        }
+        return true
+    }
+
+    /// Restart after 1 s, but never more than once per 10 s.
+    private func scheduleAnalyzerRestart() {
+        let sinceLast: Double? = lock.withLock {
+            if restartScheduled { return nil }
+            restartScheduled = true
+            return Date().timeIntervalSince(lastRestart)
+        }
+        guard let sinceLast else { return }
+        let delay = max(1.0, 10.0 - sinceLast)
+        Task { [self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1e9))
+            let old = lock.withLock { () -> (AsyncStream<AnalyzerInput>.Continuation?, Task<Void, Never>?, SpeechAnalyzer?) in
+                let o = (inputCont, reader, analyzer)
+                lastRestart = Date(); flowing = false
+                inputCont = nil; reader = nil; analyzer = nil; transcriber = nil
+                return o
+            }
+            old.0?.finish(); old.1?.cancel()
+            await old.2?.cancelAndFinishNow()
+            log("restarting analyzer")
+            if await prepareAnalyzer() {
+                lock.withLock { restartScheduled = false }
+                // The tap converter depends on the analyzer format: rebuild it.
+                micQueue.async { [self] in rebuildConverter() }
+                onStatus?("Starting microphone")
+            } else {
+                lock.withLock { restartScheduled = false }
+                scheduleAnalyzerRestart()
+            }
         }
     }
 
@@ -105,14 +198,14 @@ final class Ears: @unchecked Sendable {
         let heard = nowMs()
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let end = tracker.speechEndMs
-        lock.lock()
-        if (t.isEmpty || t == lastText) && !final { lock.unlock(); return }
+        lock.lock(); defer { lock.unlock() }
+        if (t.isEmpty || t == lastText) && !final { return }
         lastText = t
         sentEnd = end
         let u = utterance
         if final { utterance += 1; lastText = "" }
-        lock.unlock()
         log("transcript u=\(u) words=\(wordCount(t)) final=\(final)")
+        // Sent under the lock (send never blocks) so a late speechEndChanged cannot overtake the final.
         daemon.send(["type": "transcript", "utterance": u, "text": t, "final": final,
                      "t_speech_end": end as Any? ?? NSNull(), "t_heard": heard])
     }
@@ -121,17 +214,22 @@ final class Ears: @unchecked Sendable {
     /// speech-end time. When that time becomes known, the same text goes again with it.
     private func speechEndChanged() {
         guard let end = tracker.speechEndMs else { return }
-        lock.lock()
-        guard end != sentEnd, !lastText.isEmpty else { lock.unlock(); return }
+        lock.lock(); defer { lock.unlock() }
+        // Read and recheck under one lock: an utterance that handle() already finalised has lastText == "".
+        guard end != sentEnd, !lastText.isEmpty else { return }
         sentEnd = end
-        let u = utterance, t = lastText
-        lock.unlock()
-        daemon.send(["type": "transcript", "utterance": u, "text": t, "final": false, "t_speech_end": end, "t_heard": nowMs()])
+        daemon.send(["type": "transcript", "utterance": utterance, "text": lastText, "final": false,
+                     "t_speech_end": end, "t_heard": nowMs()])
+    }
+
+    private func yield(_ buf: AVAudioPCMBuffer) {
+        lock.lock(); let c = inputCont; lock.unlock()
+        c?.yield(AnalyzerInput(buffer: buf))
     }
 
     // MARK: file
 
-    private func feedFile(_ path: String, fmt: AVAudioFormat, cont: AsyncStream<AnalyzerInput>.Continuation) async {
+    private func feedFile(_ path: String, fmt: AVAudioFormat) async {
         guard let file = try? AVAudioFile(forReading: URL(fileURLWithPath: path)),
               let all = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)),
               (try? file.read(into: all)) != nil, let conv = AVAudioConverter(from: file.processingFormat, to: fmt),
@@ -147,7 +245,7 @@ final class Ears: @unchecked Sendable {
                 memcpy(chunk.floatChannelData![0], d + Int(pos), Int(n) * 4)
                 tracker.feed(chunk.floatChannelData![0], count: Int(n), rate: src.sampleRate, arrivalMs: nowMs())
                 speechEndChanged()
-                if let out = convert(chunk, conv, fmt) { cont.yield(AnalyzerInput(buffer: out)) }
+                if let out = convert(chunk, conv, fmt) { yield(out) }
             }
             pos += n
             let wait = Double(pos) / src.sampleRate - Date().timeIntervalSince(t0)
@@ -167,25 +265,80 @@ final class Ears: @unchecked Sendable {
         return out.frameLength > 0 ? out : nil
     }
 
-    // MARK: mic
+    // MARK: mic (all on micQueue)
 
-    private func startMic(fmt: AVAudioFormat, cont: AsyncStream<AnalyzerInput>.Continuation) {
+    private func startMic() {
+        micGeneration += 1
         let e = AVAudioEngine()
-        let input = e.inputNode
-        let inFmt = input.outputFormat(forBus: 0)
-        guard inFmt.sampleRate > 0, let conv = AVAudioConverter(from: inFmt, to: fmt) else {
-            log("no input device"); onStatus?("Microphone access needed"); return
+        engine = e
+        if let o = configObserver { NotificationCenter.default.removeObserver(o) }
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: e, queue: nil
+        ) { [weak self] _ in
+            log("audio configuration changed")
+            self?.scheduleMicRebuild()
         }
+        installTapAndStart()
+    }
+
+    private func scheduleMicRebuild() {
+        lock.lock(); flowing = false; lock.unlock()
+        micQueue.async { [self] in
+            onStatus?("Switching microphone")
+            installTapAndStart()
+        }
+    }
+
+    private func rebuildConverter() {
+        guard let e = engine else { return }
+        let inFmt = e.inputNode.outputFormat(forBus: 0)
+        lock.lock()
+        if inFmt.sampleRate > 0, let f = format { converter = AVAudioConverter(from: inFmt, to: f) }
+        lock.unlock()
+    }
+
+    /// Stop the tap, rebuild the converter for the current input format, reinstall the tap, restart the engine.
+    private func installTapAndStart() {
+        guard let e = engine else { return }
+        let gen = micGeneration
+        let input = e.inputNode
+        input.removeTap(onBus: 0)
+        e.stop()
+        let inFmt = input.outputFormat(forBus: 0)
+        lock.lock(); let f = format; lock.unlock()
+        guard inFmt.sampleRate > 0, inFmt.channelCount > 0, let f, let conv = AVAudioConverter(from: inFmt, to: f) else {
+            log("no usable input device"); onStatus?("No microphone")
+            retryMic(gen); return
+        }
+        lock.lock(); converter = conv; flowing = false; lock.unlock()
         input.installTap(onBus: 0, bufferSize: 1024, format: inFmt) { [self] buf, _ in
             if isPaused { return }
             let arrival = nowMs()
             if let ch = buf.floatChannelData?[0] {
                 tracker.feed(ch, count: Int(buf.frameLength), rate: buf.format.sampleRate, arrivalMs: arrival)
-                self.speechEndChanged()
+                speechEndChanged()
             }
-            if let out = convert(buf, conv, fmt) { cont.yield(AnalyzerInput(buffer: out)) }
+            lock.lock()
+            let c = converter, fm = format
+            let first = !flowing; flowing = true
+            lock.unlock()
+            if first { onStatus?("Listening") }
+            if let c, let fm, let out = convert(buf, c, fm) { yield(out) }
         }
-        do { try e.start(); engine = e; log("mic started") }
-        catch { log("engine start failed: \(error.localizedDescription)"); onStatus?("Microphone access needed") }
+        e.prepare()
+        do { try e.start(); log("mic started") }
+        catch {
+            log("engine start failed: \(error.localizedDescription)")
+            onStatus?("Microphone unavailable")
+            input.removeTap(onBus: 0)
+            retryMic(gen)
+        }
+    }
+
+    private func retryMic(_ gen: Int) {
+        micQueue.asyncAfter(deadline: .now() + 2) { [self] in
+            guard gen == micGeneration, !isPaused else { return }
+            installTapAndStart()
+        }
     }
 }

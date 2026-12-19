@@ -32,7 +32,9 @@ final class PresenceMark {
         panel.backgroundColor = .clear
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
-        panel.sharingType = ProcessInfo.processInfo.environment["ROBIN_PANEL_CAPTURABLE"] == "1" ? .readOnly : .none
+        // Excluded from screen capture always. The only exception is test mode (--audio-file) with ROBIN_PANEL_CAPTURABLE=1.
+        let testMode = CommandLine.arguments.contains("--audio-file")
+        panel.sharingType = (testMode && ProcessInfo.processInfo.environment["ROBIN_PANEL_CAPTURABLE"] == "1") ? .readOnly : .none
         panel.alphaValue = 0
 
         effect.material = .hudWindow

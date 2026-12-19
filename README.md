@@ -16,16 +16,15 @@ open build/Robin.app                  # menu bar bird; say "Robin, open Calculat
 
 ## P1 results (19 Dec 2026)
 
-Recorded speech (macOS `say`), fed at real-time pace through the real app and daemon.
+Recorded speech (macOS `say`), fed at real-time pace through the real app and daemon (`scripts/run-file-test.sh`, `scripts/run-voices.sh`). The live microphone is not covered.
 
-- **Exit test** (78 s: 5 × open Calculator, 5 × quit, 3 room-talk lines, two of them inside the follow-up window). Two runs. Every command ran, and every room-talk line was ignored.
-  - Speech end → Calculator running: p50 263 ms and 326 ms, p95 1.43 s and 1.54 s.
-  - Quits wait for the final text by design, about 1.1 s.
-- **Trap test** (44 s). Robin did nothing for:
-  - "close calculator" spoken in the follow-up window
-  - "Robin, quit Calculator and then come eat with us"
-  - "Robin said open Chess"
+- **Exit test** (78 s: 5 × open Calculator, 5 × quit, 3 room-talk lines, two of them inside the follow-up window), three runs, 30 of 30 commands ran, every room-talk line ignored.
+  - Speech end → Calculator running: p50 263 to 315 ms, p95 370 to 392 ms, max 392 ms.
+  - Speech end → Calculator quit: p50 295 to 300 ms, p95 305 to 315 ms, max 315 ms.
+  - Before (same files, same build without the changes below): open p50 313 ms and max 593 ms, quit about 1.8 s.
+- **Six voices** (Daniel, Samantha, Karen, Moira, Rishi, Tessa; open and quit with "Robin", "Hey Robin", "Okay Robin"): open p50 0.36 to 0.39 s, quit p50 0.29 to 0.39 s. The commands that failed were misheard verbs or app names ("could Calculator", "quit texted"), not slow ones.
+- **Trap test** (44 s). Robin did nothing for "close calculator" in the follow-up window, "Robin, quit Calculator and then come eat with us" and "Robin said open Chess". "Robin." then "Open Chess." as separate utterances opened Chess, and no longer waits 2.4 s for the final.
 
-  "Robin." followed by "Open Chess." as a separate utterance opened Chess.
+What made it fast: the app asks the speech analyzer to finalise after 250 to 350 ms of quiet instead of waiting for its own 1.5 s endpoint, the model is preloaded before the first command, the debounce on an exact partial is 100 ms, and the vocabulary now includes phrases like "Robin, quit" so "quit" is heard more often. See `docs/PROTOCOL.md` for the rules.
 
-Not yet tested: the live microphone (permission prompt, device changes, real voices). A rebuild with the ad-hoc signature resets the microphone permission.
+Not yet tested: the live microphone (permission prompt, device changes, real voices, room noise).

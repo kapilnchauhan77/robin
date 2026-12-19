@@ -68,7 +68,8 @@ pub fn parse(norm: &str) -> Option<Parsed> {
     }
     let (verb, rest) = match t.split_first() {
         Some((&"open" | &"launch" | &"start", r)) => (Verb::Open, r),
-        Some((&"quit" | &"close", r)) => (Verb::Quit, r),
+        // "quick" and "quiz" are what the recogniser writes for "quit" ("Robin quick Chess"); a wake word and an exact app name are still needed.
+        Some((&"quit" | &"close" | &"quick" | &"quiz", r)) => (Verb::Quit, r),
         _ => return None,
     };
     let mut r: Vec<&str> = rest.to_vec();
@@ -95,6 +96,17 @@ pub fn parse(norm: &str) -> Option<Parsed> {
     Some(Parsed { verb, targets })
 }
 
+/// Recogniser mishearings of app names seen in recordings, normalised, mapped to the normalised app name. Used only
+/// when that app is installed.
+const APP_ALIASES: &[(&str, &str)] = &[("chase", "chess"), ("note", "notes")];
+
+fn entry_resolved(verb: Verb, e: &crate::apps::AppEntry, exact: bool) -> Resolved {
+    match verb {
+        Verb::Open => Resolved::OpenApp { name: e.name.clone(), path: e.path.clone(), exact },
+        Verb::Quit => Resolved::QuitApp { name: e.name.clone(), path: e.path.clone(), exact },
+    }
+}
+
 fn try_target(verb: Verb, target: &str, index: &AppIndex) -> Option<Resolved> {
     let target = normalize(target);
     if target.is_empty() {
@@ -105,6 +117,16 @@ fn try_target(verb: Verb, target: &str, index: &AppIndex) -> Option<Resolved> {
             Verb::Open => Resolved::OpenApp { name: e.name.clone(), path: e.path.clone(), exact: true },
             Verb::Quit => Resolved::QuitApp { name: e.name.clone(), path: e.path.clone(), exact: true },
         });
+    }
+    // Same letters, different spacing ("text edit" for TextEdit, "photobooth" for Photo Booth): the same name.
+    let compact: String = target.split(' ').collect();
+    let mut same = index.entries().iter().filter(|e| e.norm.split(' ').collect::<String>() == compact);
+    if let (Some(e), None) = (same.next(), same.next()) {
+        return Some(entry_resolved(verb, e, true));
+    }
+    // Words the recogniser returns for an installed app name. Never a run on a partial: not exact.
+    if let Some(e) = APP_ALIASES.iter().find(|a| a.0 == target).and_then(|a| index.exact(a.1)) {
+        return Some(entry_resolved(verb, e, false));
     }
     if verb == Verb::Open {
         if let Some((name, url)) = sites::lookup(&target) {
@@ -227,6 +249,8 @@ mod tests {
         assert!(matches!(run("please open calculator for me"), Some(Resolved::OpenApp { .. })));
         assert!(matches!(run("quit calculator"), Some(Resolved::QuitApp { .. })));
         assert!(matches!(run("close the calculator"), Some(Resolved::QuitApp { .. })));
+        assert!(matches!(run("quick calculator"), Some(Resolved::QuitApp { .. })));
+        assert!(run("quick calculation").is_none());
         assert!(run("open chrome").is_none()); // not a whole-name prefix: "google chrome"
         assert!(matches!(run("open google"), Some(Resolved::OpenApp { .. })));
     }
@@ -283,6 +307,23 @@ mod tests {
         assert_eq!(distance("notes", "notez"), 1);
         assert_eq!(distance("notse", "notes"), 1);
         assert_eq!(distance("excalidra", "excalidraw"), 1);
+    }
+
+    #[test]
+    fn spacing_and_mishearings() {
+        let mut i = AppIndex::from_entries(vec![
+            AppEntry::new("/A/TextEdit.app".into(), None),
+            AppEntry::new("/A/Photo Booth.app".into(), None),
+            AppEntry::new("/A/Chess.app".into(), None),
+            AppEntry::new("/A/Notes.app".into(), None),
+        ]);
+        let mut go = |s: &str| parse(&normalize(s)).and_then(|p| resolve(&p, &mut i));
+        assert!(go("open text edit").unwrap().is_exact());
+        assert!(go("quit photobooth").unwrap().is_exact());
+        assert_eq!(go("open chase").unwrap().target(), "Chess");
+        assert!(!go("open chase").unwrap().is_exact());
+        assert_eq!(go("quit note").unwrap().target(), "Notes");
+        assert!(go("open chasing").is_none());
     }
 
     #[test]

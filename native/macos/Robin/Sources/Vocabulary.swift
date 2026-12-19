@@ -13,7 +13,9 @@ enum Vocabulary {
         for s in (try? fm.contentsOfDirectory(atPath: "/Applications")) ?? [] where !s.hasSuffix(".app") {
             dirs.append("/Applications/" + s)
         }
-        var out = ["Robin"]
+        // contextualStrings carries no weights. Phrases with the name measurably help: with them the recogniser wrote
+        // "Robyn" and "could/quick/quiz" for "quit" far less often (6 voices, 10 commands each).
+        var out = ["Robin", "Hey Robin", "Okay Robin", "Robin, open", "Robin, quit", "Robin, launch", "Robin, close"]
         var seen: Set<String> = ["robin"]
         for d in dirs {
             for n in (try? fm.contentsOfDirectory(atPath: d)) ?? [] where n.hasSuffix(".app") {

@@ -14,11 +14,11 @@ use crate::apps::normalize;
 use crate::attention::find_wake;
 use crate::audit;
 use crate::engine::Out;
-use crate::ipc::{Action, Outgoing, PresenceState, Transcript};
+use crate::ipc::{Outgoing, PresenceState, Transcript};
 use board::{Board, BoardEvent};
 use graph::{parse_line, Graph, Op};
 use serde_json::{json, Value};
-use session::{Event, LineBuf, Session};
+use session::{Event, LineBuf, Problem, Session};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,6 +36,8 @@ const WARM_TIMEOUT_MS: f64 = 45_000.0;
 /// How long a finished turn's audit record waits for the page to report the drawing.
 const DRAWN_WAIT_MS: f64 = 4000.0;
 const SAVED_LABEL_MS: f64 = 2500.0;
+/// No page connected this long after the board was opened: say where it is.
+const PAGE_WAIT_MS: f64 = 5000.0;
 /// A session answers this many turns, then a fresh one (seeded with the graph) takes over.
 pub const ROTATE_TURNS: u32 = 12;
 /// The next session starts warming this many turns in, so it is ready by ROTATE_TURNS.
@@ -395,6 +397,8 @@ struct Slot {
     seed_rev: u64,
     /// Warm-up turns still to run before the session takes real turns.
     warm_left: u8,
+    /// The first message, sent once `initialize` reported the user's subscription.
+    first: Option<String>,
 }
 
 #[derive(Debug)]
@@ -451,6 +455,9 @@ struct Active {
     /// What the user changed on the board since the last turn, for the model.
     notes: Vec<String>,
     lines: LineBuf,
+    /// The board page, and when to check that one is open.
+    url: String,
+    page_check_at: Option<f64>,
     failures: u32,
     turns: u32,
     skipped: u32,
@@ -458,13 +465,16 @@ struct Active {
 }
 
 /// Keeps the board file current. Outlives a drawing: edits made on the page after "stop drawing" are saved too.
+/// The file is built and written on its own thread, in order, so a big scene never stalls the controller.
 #[derive(Default)]
 struct Saver {
     file: Option<PathBuf>,
-    scene: Option<String>,
+    scene: Option<Arc<str>>,
     graph: Value,
     due: Option<f64>,
 }
+
+type SaveJob = (PathBuf, Option<Arc<str>>, Value);
 
 impl Saver {
     fn mark(&mut self, now: f64) {
@@ -473,32 +483,44 @@ impl Saver {
         }
     }
 
-    fn write(&mut self) {
+    fn write(&mut self, to: &std::sync::mpsc::Sender<SaveJob>) {
         self.due = None;
-        let Some(file) = &self.file else { return };
-        let mut doc: Value = self.scene.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_else(|| {
-            json!({"type": "excalidraw", "version": 2, "source": "robin", "elements": [], "appState": {"viewBackgroundColor": "#ffffff"}, "files": {}})
-        });
-        if let Some(o) = doc.as_object_mut() {
-            o.insert("robin".into(), json!({ "graph": self.graph }));
-        }
-        if let Err(e) = write_private(file, doc.to_string().as_bytes()) {
-            eprintln!("robind: board save failed: {e}");
+        if let Some(file) = &self.file {
+            let _ = to.send((file.clone(), self.scene.clone(), self.graph.clone()));
         }
     }
 }
 
+fn save_doc(file: &std::path::Path, scene: Option<&str>, graph: Value) {
+    let mut doc: Value = scene.and_then(|s| serde_json::from_str(s).ok()).unwrap_or_else(|| {
+        json!({"type": "excalidraw", "version": 2, "source": "robin", "elements": [], "appState": {"viewBackgroundColor": "#ffffff"}, "files": {}})
+    });
+    if let Some(o) = doc.as_object_mut() {
+        o.insert("robin".into(), json!({ "graph": graph }));
+    }
+    if let Err(e) = write_private(file, doc.to_string().as_bytes()) {
+        eprintln!("robind: board save failed: {e}");
+    }
+}
+
+/// Write then rename: a crash leaves the old file or the new one, never half of one.
 fn write_private(file: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    if let Some(d) = file.parent() {
-        std::fs::create_dir_all(d)?;
-    }
     let tmp = file.with_extension("excalidraw.tmp");
     let mut f = std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(&tmp)?;
     f.write_all(data)?;
-    f.sync_all()?;
+    drop(f);
     std::fs::rename(&tmp, file)
+}
+
+/// A new board file in `dir` (which must exist): the date and time, with -2, -3... if that name is taken.
+fn new_board_file(dir: &std::path::Path, taken: Option<&std::path::Path>) -> PathBuf {
+    let base = stamp();
+    (1..)
+        .map(|n| dir.join(if n == 1 { format!("{base}.excalidraw") } else { format!("{base}-{n}.excalidraw") }))
+        .find(|p| !p.exists() && Some(p.as_path()) != taken)
+        .unwrap()
 }
 
 /// Local date and time for file names: 2026-12-19-143205.
@@ -515,19 +537,27 @@ struct Ctl {
     out: UnboundedSender<Out>,
     active: Arc<AtomicBool>,
     sess_tx: UnboundedSender<(u64, Event)>,
-    board_tx: UnboundedSender<BoardEvent>,
+    board_tx: mpsc::Sender<BoardEvent>,
     board: Option<Board>,
     st: Option<Active>,
     save: Saver,
+    saver: std::sync::mpsc::Sender<SaveJob>,
+    opened_tx: UnboundedSender<(String, bool)>,
     next_sid: u64,
-    next_action: u64,
     idle_at: Option<f64>,
     cwd: PathBuf,
 }
 
 async fn run(cfg: Config, mut rx: UnboundedReceiver<DgIn>, out: UnboundedSender<Out>, active: Arc<AtomicBool>) {
     let (sess_tx, mut sess_rx) = mpsc::unbounded_channel();
-    let (board_tx, mut board_rx) = mpsc::unbounded_channel();
+    let (board_tx, mut board_rx) = mpsc::channel(board::EVENTS_QUEUE);
+    let (opened_tx, mut opened_rx) = mpsc::unbounded_channel();
+    let (saver, jobs) = std::sync::mpsc::channel::<SaveJob>();
+    let writer = std::thread::spawn(move || {
+        for (file, scene, graph) in jobs {
+            save_doc(&file, scene.as_deref(), graph);
+        }
+    });
     let cwd = std::env::temp_dir().join("robin-diagram");
     let mut c = Ctl {
         cfg,
@@ -538,8 +568,9 @@ async fn run(cfg: Config, mut rx: UnboundedReceiver<DgIn>, out: UnboundedSender<
         board: None,
         st: None,
         save: Saver::default(),
+        saver,
+        opened_tx,
         next_sid: 0,
-        next_action: 0,
         idle_at: None,
         cwd,
     };
@@ -552,15 +583,19 @@ async fn run(cfg: Config, mut rx: UnboundedReceiver<DgIn>, out: UnboundedSender<
                 Some(DgIn::Transcript { t, robin }) => c.on_transcript(&t, robin).await,
                 Some(DgIn::Shutdown) | None => {
                     c.stop("shutdown", None);
-                    if c.save.due.is_some() { c.save.write(); }
+                    if c.save.due.is_some() { c.save.write(&c.saver); }
                     break;
                 }
             },
             Some((sid, ev)) = sess_rx.recv() => c.on_session(sid, ev).await,
             Some(ev) = board_rx.recv() => c.on_board(ev),
+            Some((url, ok)) = opened_rx.recv() => c.on_opened(&url, ok),
             _ = tokio::time::sleep(sleep) => c.tick().await,
         }
     }
+    // Let the last save finish.
+    drop(c);
+    let _ = tokio::task::spawn_blocking(move || writer.join()).await;
 }
 
 impl Ctl {
@@ -584,6 +619,7 @@ impl Ctl {
         min(self.save.due);
         min(self.idle_at);
         if let Some(st) = &self.st {
+            min(st.page_check_at);
             min(st.tracker.deadline());
             min(Some(st.last_speech + IDLE_END_MS));
             min(st.turn.as_ref().map(|t| t.sent + TURN_TIMEOUT_MS));
@@ -605,10 +641,19 @@ impl Ctl {
         let _ = std::fs::create_dir_all(&self.cwd);
         match Session::spawn(self.next_sid, &claude, &self.cfg.model, &self.cwd, self.sess_tx.clone()) {
             Ok(s) => {
-                let mut slot =
-                    Slot { s, ready: false, init_ok: false, started: now_ms(), turns: 0, first_token_ms: Vec::new(), seed_rev, warm_left: 1 };
-                // The CLI reports its credential only after a first message: this one warms it up.
-                if let Err(e) = slot.s.send(first).await {
+                let mut slot = Slot {
+                    s,
+                    ready: false,
+                    init_ok: false,
+                    started: now_ms(),
+                    turns: 0,
+                    first_token_ms: Vec::new(),
+                    seed_rev,
+                    warm_left: 1,
+                    first: Some(first.to_string()),
+                };
+                // Nothing billed until `initialize` says which account the CLI would use.
+                if let Err(e) = slot.s.initialize().await {
                     eprintln!("robind: diagram session write failed: {e}");
                     slot.s.kill();
                     return None;
@@ -627,9 +672,18 @@ impl Ctl {
 
     async fn start(&mut self) {
         let now = now_ms();
-        if self.st.is_some() {
+        if let Some(st) = self.st.as_mut() {
+            // Already drawing. If the page was closed, open it again.
+            let url = st.url.clone();
+            let closed = self.board.as_ref().is_some_and(|b| b.page_count() == 0);
+            if closed {
+                st.page_check_at = Some(now + PAGE_WAIT_MS);
+            }
             self.presence(PresenceState::Listening, None);
             self.presence(PresenceState::Done, Some(DRAWING_LABEL));
+            if closed {
+                self.open_board(&url);
+            }
             return;
         }
         if self.cfg.claude.is_none() {
@@ -650,11 +704,20 @@ impl Ctl {
                 }
             }
         }
+        let dir = match std::fs::create_dir_all(&self.cfg.boards_dir).and_then(|_| std::fs::canonicalize(&self.cfg.boards_dir)) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("robind: boards folder {}: {e}", self.cfg.boards_dir.display());
+                self.fail_start("boards_dir", "Cannot save boards");
+                return;
+            }
+        };
         let url = self.board.as_ref().unwrap().reset();
         if self.save.due.is_some() {
-            self.save.write();
+            self.save.write(&self.saver);
         }
-        self.save = Saver { file: Some(self.cfg.boards_dir.join(format!("{}.excalidraw", stamp()))), ..Default::default() };
+        let file = new_board_file(&dir, self.save.file.as_deref());
+        self.save = Saver { file: Some(file), ..Default::default() };
         self.st = Some(Active {
             started: now,
             graph: Graph::default(),
@@ -668,6 +731,8 @@ impl Ctl {
             recent: VecDeque::new(),
             notes: Vec::new(),
             lines: LineBuf::default(),
+            url: url.clone(),
+            page_check_at: Some(now + PAGE_WAIT_MS),
             failures: 0,
             turns: 0,
             skipped: 0,
@@ -686,15 +751,41 @@ impl Ctl {
         if let Some(b) = &self.board {
             b.broadcast(json!({"type": "status", "text": "Drawing"}).to_string(), false);
         }
-        if self.cfg.no_open {
-            eprintln!("robind: board {url}");
-        } else {
-            self.next_action += 1;
-            self.send(Out::Send(Outgoing::Action { id: format!("d{}", self.next_action), action: Action::OpenUrl { url } }));
-        }
+        self.open_board(&url);
         self.presence(PresenceState::Drawing, Some(DRAWING_LABEL));
         self.audit(json!({"t": now, "kind": "diagram_start"}));
         self.save.mark(now);
+    }
+
+    /// Opens the board in the default browser. robind opens it itself: the app only opens https links.
+    fn open_board(&self, url: &str) {
+        if self.cfg.no_open {
+            eprintln!("robind: board {url}");
+            return;
+        }
+        let (url, tx) = (url.to_string(), self.opened_tx.clone());
+        tokio::spawn(async move {
+            let ok = tokio::process::Command::new("/usr/bin/open")
+                .arg(&url)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await
+                .is_ok_and(|s| s.success());
+            let _ = tx.send((url, ok));
+        });
+    }
+
+    fn on_opened(&mut self, url: &str, ok: bool) {
+        let Some(st) = self.st.as_mut() else { return };
+        if url != st.url || ok {
+            return;
+        }
+        eprintln!("robind: could not open the board");
+        st.page_check_at = None;
+        self.audit(json!({"t": now_ms(), "kind": "diagram_error", "error": "board_open"}));
+        self.presence(PresenceState::Error, Some(&format!("Open the board: {url}")));
     }
 
     fn fail_start(&mut self, code: &str, label: &str) {
@@ -720,7 +811,7 @@ impl Ctl {
             s.s.kill();
         }
         self.save.graph = st.graph.to_json();
-        self.save.write();
+        self.save.write(&self.saver);
         if let Some(b) = &self.board {
             b.broadcast(json!({"type": "status", "text": "Saved"}).to_string(), false);
         }
@@ -861,10 +952,44 @@ impl Ctl {
                     self.on_line(now, &l);
                 }
             }
-            Event::Result { is_error } => {
+            Event::ApiError(_) => {}
+            Event::Account(a) => match a.check() {
+                Ok(()) => {
+                    if let Some(first) = slot.first.take() {
+                        if let Err(e) = slot.s.send(&first).await {
+                            eprintln!("robind: diagram session write failed: {e}");
+                        }
+                    }
+                }
+                Err(p) => {
+                    eprintln!("robind: claude account not usable ({}): refusing", if p.is_some() { "signed out" } else { "API key or other provider" });
+                    match p {
+                        Some(p) => self.stop("sign_in", Some(p.label())),
+                        None => self.stop("api_key", Some("Claude must use your subscription")),
+                    }
+                }
+            },
+            Event::Result { is_error, problem } => {
+                if let Some(p) = problem {
+                    // Logged out or over the limit: no retry fixes it, the user has to.
+                    eprintln!("robind: claude error: {p:?}");
+                    self.stop(if p == Problem::SignIn { "sign_in" } else { "limit" }, Some(p.label()));
+                    return;
+                }
                 if !slot.ready {
                     if !slot.init_ok {
                         self.stop("no_init", Some("Claude did not start"));
+                        return;
+                    }
+                    if is_error {
+                        eprintln!("robind: diagram session {sid} failed its warm-up");
+                        if is_next {
+                            if let Some(n) = st.next.take() {
+                                n.s.kill();
+                            }
+                        } else {
+                            self.session_failed(now, "warm_error").await;
+                        }
                         return;
                     }
                     if slot.warm_left > 0 {
@@ -882,15 +1007,17 @@ impl Ctl {
                 if !is_cur {
                     return;
                 }
+                if is_error {
+                    // Retried on a fresh session; failures count up until a clean turn.
+                    self.session_failed(now, "model_error").await;
+                    return;
+                }
                 if let Some(last) = st.lines.finish() {
                     self.on_line(now, &last);
                 }
                 let st = self.st.as_mut().unwrap();
                 let Some(mut turn) = st.turn.take() else { return };
                 turn.done = Some(now);
-                if is_error {
-                    turn.failed = Some("model_error");
-                }
                 let cur = st.cur.as_mut().unwrap();
                 // The session knows its own ops: only changes made elsewhere need a "Diagram now" note.
                 cur.seed_rev = st.graph.rev;
@@ -951,6 +1078,10 @@ impl Ctl {
             let seed = seed_message(&st.graph, &recent);
             let rev = st.graph.rev;
             let slot = self.spawn_session(&seed, rev).await;
+            if slot.is_none() {
+                self.stop("claude_start", Some("Claude did not start"));
+                return;
+            }
             if let Some(st) = self.st.as_mut() {
                 st.cur = slot;
             }
@@ -1003,7 +1134,7 @@ impl Ctl {
                 self.flush_turns(now);
             }
             BoardEvent::Scene(s) => {
-                self.save.scene = Some(s);
+                self.save.scene = Some(s.into());
                 self.save.mark(now);
             }
             BoardEvent::Edit(e) => {
@@ -1050,7 +1181,7 @@ impl Ctl {
     async fn tick(&mut self) {
         let now = now_ms();
         if self.save.due.is_some_and(|d| now + 0.5 >= d) {
-            self.save.write();
+            self.save.write(&self.saver);
         }
         if self.idle_at.is_some_and(|t| now + 0.5 >= t) {
             self.idle_at = None;
@@ -1063,6 +1194,16 @@ impl Ctl {
             self.stop("idle", None);
             return;
         }
+        if st.page_check_at.is_some_and(|t| now + 0.5 >= t) {
+            st.page_check_at = None;
+            if self.board.as_ref().is_some_and(|b| b.page_count() == 0) {
+                let url = st.url.clone();
+                eprintln!("robind: no board page connected");
+                self.audit(json!({"t": now, "kind": "diagram_error", "error": "no_page"}));
+                self.presence(PresenceState::Error, Some(&format!("Open the board: {url}")));
+            }
+        }
+        let Some(st) = self.st.as_mut() else { return };
         let pieces = st.tracker.tick(now);
         if !pieces.is_empty() {
             self.enqueue(pieces).await;
@@ -1092,6 +1233,19 @@ mod tests {
 
     fn tr(u: i64, text: &str, fin: bool, se: Option<f64>) -> Transcript {
         Transcript { utterance: u, text: text.into(), is_final: fin, t_speech_end: se, t_heard: 0.0 }
+    }
+
+    #[test]
+    fn board_files_never_overwrite() {
+        let dir = std::env::temp_dir().join(format!("robin-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = new_board_file(&dir, None);
+        std::fs::write(&a, "x").unwrap();
+        let b = new_board_file(&dir, None);
+        assert_ne!(a, b);
+        // a name already picked but not yet written is taken too
+        assert_ne!(new_board_file(&dir, Some(&b)), b);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

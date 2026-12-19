@@ -38,9 +38,73 @@ pub enum Event {
     Init { api_key_source: String },
     /// The first text of a reply started streaming.
     Delta(String),
-    /// The reply ended.
-    Result { is_error: bool },
+    /// The reply ended. `problem` says why, for an error the user has to fix.
+    Result { is_error: bool, problem: Option<Problem> },
+    /// The CLI's own error code on a reply it made up instead of the model ("authentication_failed").
+    ApiError(String),
+    /// The answer to `initialize`: which account the CLI would use. Arrives before any message is sent.
+    Account(Account),
     Exited,
+}
+
+/// What `initialize` reports about the credential, before any billed message.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Account {
+    /// Set when an API key would be used ("ANTHROPIC_API_KEY", "apiKeyHelper", ...).
+    pub api_key_source: Option<String>,
+    /// "none" when signed out.
+    pub token_source: Option<String>,
+    pub subscription: Option<String>,
+    pub provider: Option<String>,
+}
+
+impl Account {
+    /// Ok to draw: the user's own subscription, no API key, Anthropic's own service.
+    pub fn check(&self) -> Result<(), Option<Problem>> {
+        if self.api_key_source.as_deref().is_some_and(|s| s != "none") || self.provider.as_deref().is_some_and(|p| p != "firstParty") {
+            return Err(None);
+        }
+        if self.subscription.is_none() {
+            return Err(Some(Problem::SignIn));
+        }
+        Ok(())
+    }
+}
+
+/// Asks the CLI for its account without a model turn.
+pub const INITIALIZE: &str = r#"{"type":"control_request","request_id":"robin-init","request":{"subtype":"initialize"}}"#;
+
+/// An error no retry fixes: drawing stops and says what to do.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Problem {
+    SignIn,
+    Limit,
+}
+
+impl Problem {
+    pub fn label(self) -> &'static str {
+        match self {
+            Problem::SignIn => "Claude: sign in needed",
+            Problem::Limit => "Claude limit reached",
+        }
+    }
+
+    /// From the CLI's error code or, failing that, the text of the failed reply.
+    pub fn of(code: Option<&str>, text: &str) -> Option<Problem> {
+        match code {
+            Some("authentication_failed" | "oauth_org_not_allowed") => return Some(Problem::SignIn),
+            Some("rate_limit" | "billing_error") => return Some(Problem::Limit),
+            _ => {}
+        }
+        let t = text.to_lowercase();
+        if ["not logged in", "/login", "log in", "sign in", "authentication", "oauth token"].iter().any(|k| t.contains(k)) {
+            Some(Problem::SignIn)
+        } else if t.contains("limit") {
+            Some(Problem::Limit)
+        } else {
+            None
+        }
+    }
 }
 
 /// One line of the CLI's stream-json output -> an event we care about.
@@ -57,7 +121,22 @@ pub fn parse_event(line: &str) -> Option<Event> {
             }
             ev.get("delta")?.get("text")?.as_str().map(|t| Event::Delta(t.to_string()))
         }
-        "result" => Some(Event::Result { is_error: v.get("is_error").and_then(Value::as_bool).unwrap_or(false) }),
+        "result" => {
+            let is_error = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+            let text = v.get("result").and_then(Value::as_str).unwrap_or("");
+            Some(Event::Result { is_error, problem: if is_error { Problem::of(None, text) } else { None } })
+        }
+        "control_response" => {
+            let a = v.get("response")?.get("response")?.get("account")?;
+            let s = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string);
+            Some(Event::Account(Account {
+                api_key_source: s("apiKeySource"),
+                token_source: s("tokenSource"),
+                subscription: s("subscriptionType"),
+                provider: s("apiProvider"),
+            }))
+        }
+        "assistant" => v.get("error").and_then(Value::as_str).map(|e| Event::ApiError(e.to_string())),
         _ => None,
     }
 }
@@ -142,8 +221,23 @@ impl Session {
         let stdout = child.stdout.take().ok_or_else(|| std::io::Error::other("no stdout"))?;
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
+            // The CLI's error code comes on the made-up reply before the result: it names the problem better.
+            let mut code: Option<String> = None;
             while let Ok(Some(l)) = lines.next_line().await {
-                if let Some(ev) = parse_event(&l) {
+                if let Some(mut ev) = parse_event(&l) {
+                    match &mut ev {
+                        Event::ApiError(c) => {
+                            code = Some(std::mem::take(c));
+                            continue;
+                        }
+                        Event::Result { is_error: true, problem } => {
+                            if let Some(p) = Problem::of(code.take().as_deref(), "") {
+                                *problem = Some(p);
+                            }
+                        }
+                        Event::Result { .. } => code = None,
+                        _ => {}
+                    }
                     if tx.send((id, ev)).is_err() {
                         return;
                     }
@@ -152,6 +246,12 @@ impl Session {
             let _ = tx.send((id, Event::Exited));
         });
         Ok(Session { id, child, stdin })
+    }
+
+    /// Asks for the account (answered with `Event::Account`). Nothing is billed.
+    pub async fn initialize(&mut self) -> std::io::Result<()> {
+        self.stdin.write_all(format!("{INITIALIZE}\n").as_bytes()).await?;
+        self.stdin.flush().await
     }
 
     pub async fn send(&mut self, text: &str) -> std::io::Result<()> {
@@ -183,8 +283,36 @@ mod tests {
             Some(Event::Delta("{\"sk".into()))
         );
         assert_eq!(parse_event(r#"{"type":"stream_event","event":{"type":"message_start"}}"#), None);
-        assert_eq!(parse_event(r#"{"type":"result","is_error":false,"result":"x"}"#), Some(Event::Result { is_error: false }));
+        assert_eq!(parse_event(r#"{"type":"result","is_error":false,"result":"x"}"#), Some(Event::Result { is_error: false, problem: None }));
         assert_eq!(parse_event(r#"{"type":"assistant"}"#), None);
+        // logged out and over the limit, as the CLI reports them
+        assert_eq!(
+            parse_event(r#"{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login"}"#),
+            Some(Event::Result { is_error: true, problem: Some(Problem::SignIn) })
+        );
+        assert_eq!(
+            parse_event(r#"{"type":"result","is_error":true,"result":"Claude AI usage limit reached|1766150000"}"#),
+            Some(Event::Result { is_error: true, problem: Some(Problem::Limit) })
+        );
+        assert_eq!(parse_event(r#"{"type":"result","is_error":true,"result":"Overloaded"}"#), Some(Event::Result { is_error: true, problem: None }));
+        assert_eq!(
+            parse_event(r#"{"type":"assistant","message":{},"error":"authentication_failed"}"#),
+            Some(Event::ApiError("authentication_failed".into()))
+        );
+        assert_eq!(Problem::of(Some("rate_limit"), ""), Some(Problem::Limit));
+    }
+
+    #[test]
+    fn account_before_any_message() {
+        let acct = |a: &str| match parse_event(&format!(r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"robin-init","response":{{"account":{a}}}}}}}"#)) {
+            Some(Event::Account(a)) => a,
+            e => panic!("{e:?}"),
+        };
+        // as the CLI reports: signed in, signed out, an API key in the environment
+        assert_eq!(acct(r#"{"email":"x","subscriptionType":"Claude Team","apiProvider":"firstParty"}"#).check(), Ok(()));
+        assert_eq!(acct(r#"{"tokenSource":"none","apiProvider":"firstParty"}"#).check(), Err(Some(Problem::SignIn)));
+        assert_eq!(acct(r#"{"subscriptionType":"Claude Team","apiKeySource":"ANTHROPIC_API_KEY","apiProvider":"firstParty"}"#).check(), Err(None));
+        assert_eq!(acct(r#"{"subscriptionType":"Max","apiProvider":"bedrock"}"#).check(), Err(None));
         assert_eq!(parse_event("not json"), None);
     }
 

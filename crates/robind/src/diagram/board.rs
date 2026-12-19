@@ -3,10 +3,11 @@
 //! another site cannot reach it through DNS rebinding). The WebSocket also checks Origin.
 use futures_util::{SinkExt, StreamExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc::{self, UnboundedSender};
+use tokio::sync::mpsc::{self, Sender};
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
@@ -14,7 +15,15 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
 const MAX_HEAD: usize = 16 * 1024;
-const MAX_WS_MESSAGE: usize = 16 << 20;
+const MAX_WS_MESSAGE: usize = 4 << 20;
+/// Open connections at once (pages and file requests). More are refused.
+const MAX_CONNECTIONS: usize = 8;
+/// Messages waiting for one page. A page this far behind is dropped; it reconnects and gets the latest graph.
+const PAGE_QUEUE: usize = 64;
+/// Events from pages waiting for the controller. Past this they are dropped.
+pub const EVENTS_QUEUE: usize = 256;
+/// A message this big is parsed off the async thread (scenes).
+const BIG_MESSAGE: usize = 64 * 1024;
 /// Close code telling the page this board is over (a newer one replaced it): do not reconnect.
 pub const CLOSE_REPLACED: u16 = 4001;
 
@@ -43,7 +52,7 @@ pub fn parse_edit(v: &serde_json::Value) -> Option<super::graph::UserEdit> {
 }
 
 struct Client {
-    tx: UnboundedSender<Message>,
+    tx: Sender<Message>,
 }
 
 #[derive(Default)]
@@ -59,6 +68,7 @@ pub struct Board {
     pub port: u16,
     assets: PathBuf,
     shared: Arc<Mutex<Shared>>,
+    open: Arc<AtomicUsize>,
 }
 
 /// 32 hex characters from the system's random source.
@@ -190,21 +200,23 @@ fn csp(port: u16) -> String {
 
 impl Board {
     /// Binds 127.0.0.1 on a free port and starts serving. Events from pages go to `events`.
-    pub async fn start(assets: PathBuf, events: UnboundedSender<BoardEvent>) -> std::io::Result<Board> {
+    pub async fn start(assets: PathBuf, events: Sender<BoardEvent>) -> std::io::Result<Board> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let port = listener.local_addr()?.port();
-        let board = Board { port, assets, shared: Arc::new(Mutex::new(Shared::default())) };
+        let board = Board { port, assets, shared: Arc::new(Mutex::new(Shared::default())), open: Arc::new(AtomicUsize::new(0)) };
         let b = board.clone();
         tokio::spawn(async move {
             loop {
                 let Ok((stream, peer)) = listener.accept().await else { continue };
-                if !peer.ip().is_loopback() {
+                if !peer.ip().is_loopback() || b.open.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
                     continue;
                 }
+                b.open.fetch_add(1, Ordering::SeqCst);
                 let b = b.clone();
                 let ev = events.clone();
                 tokio::spawn(async move {
                     let _ = b.serve(stream, ev).await;
+                    b.open.fetch_sub(1, Ordering::SeqCst);
                 });
             }
         });
@@ -216,7 +228,7 @@ impl Board {
         let token = random_token();
         let mut s = self.shared.lock().unwrap();
         for c in s.clients.drain(..) {
-            let _ = c.tx.send(Message::Close(Some(CloseFrame { code: CloseCode::from(CLOSE_REPLACED), reason: "replaced".into() })));
+            let _ = c.tx.try_send(Message::Close(Some(CloseFrame { code: CloseCode::from(CLOSE_REPLACED), reason: "replaced".into() })));
         }
         s.last_graph = None;
         s.token = token.clone();
@@ -226,7 +238,7 @@ impl Board {
     /// Sends a message to every page. With `keep`, it is also sent to pages that connect later.
     pub fn broadcast(&self, msg: String, keep: bool) {
         let mut s = self.shared.lock().unwrap();
-        s.clients.retain(|c| c.tx.send(Message::text(msg.clone())).is_ok());
+        s.clients.retain(|c| c.tx.try_send(Message::text(msg.clone())).is_ok());
         if keep {
             s.last_graph = Some(msg);
         }
@@ -236,13 +248,15 @@ impl Board {
         self.shared.lock().unwrap().clients.len()
     }
 
-    async fn serve(&self, stream: TcpStream, events: UnboundedSender<BoardEvent>) -> std::io::Result<()> {
+    async fn serve(&self, stream: TcpStream, events: Sender<BoardEvent>) -> std::io::Result<()> {
         let mut reader = BufReader::new(stream);
         let mut head = String::new();
-        // The request head must arrive promptly. A WebSocket then stays open as long as the page does.
+        // The request head must arrive promptly, and no more of it than MAX_HEAD is read. A WebSocket then stays
+        // open as long as the page does.
         let got = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
-                let n = reader.read_line(&mut head).await?;
+                let left = (MAX_HEAD + 1).saturating_sub(head.len()) as u64;
+                let n = (&mut reader).take(left).read_line(&mut head).await?;
                 if n == 0 || head.len() > MAX_HEAD {
                     return Ok::<bool, std::io::Error>(false);
                 }
@@ -286,19 +300,19 @@ impl Board {
         }
     }
 
-    async fn socket<S>(&self, ws: WebSocketStream<S>, token: String, events: UnboundedSender<BoardEvent>)
+    async fn socket<S>(&self, ws: WebSocketStream<S>, token: String, events: Sender<BoardEvent>)
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         let (mut sink, mut stream) = ws.split();
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+        let (tx, mut rx) = mpsc::channel::<Message>(PAGE_QUEUE);
         {
             let mut s = self.shared.lock().unwrap();
             if s.token != token {
                 return;
             }
             if let Some(g) = &s.last_graph {
-                let _ = tx.send(Message::text(g.clone()));
+                let _ = tx.try_send(Message::text(g.clone()));
             }
             s.clients.push(Client { tx });
         }
@@ -314,17 +328,22 @@ impl Board {
             let Message::Text(t) = m else {
                 continue;
             };
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(t.as_str()) else { continue };
+            let parsed = if t.len() > BIG_MESSAGE {
+                tokio::task::spawn_blocking(move || serde_json::from_str::<serde_json::Value>(t.as_str())).await.ok()
+            } else {
+                Some(serde_json::from_str::<serde_json::Value>(t.as_str()))
+            };
+            let Some(Ok(v)) = parsed else { continue };
             match v.get("type").and_then(|x| x.as_str()) {
                 Some("drawn") => {
                     if let (Some(rev), Some(t)) = (v.get("rev").and_then(|x| x.as_u64()), v.get("t").and_then(|x| x.as_f64())) {
-                        let _ = events.send(BoardEvent::Drawn { rev, t });
+                        let _ = events.try_send(BoardEvent::Drawn { rev, t });
                     }
                 }
                 Some("edit") => {
                     if let Some(e) = parse_edit(&v) {
                         if self.shared.lock().unwrap().token == token {
-                            let _ = events.send(BoardEvent::Edit(e));
+                            let _ = events.try_send(BoardEvent::Edit(e));
                         }
                     }
                 }
@@ -332,7 +351,7 @@ impl Board {
                     if let Some(d) = v.get("data").and_then(|x| x.as_str()) {
                         // Only the current board may save: a page left open from an older board cannot overwrite.
                         if self.shared.lock().unwrap().token == token {
-                            let _ = events.send(BoardEvent::Scene(d.to_string()));
+                            let _ = events.try_send(BoardEvent::Scene(d.to_string()));
                         }
                     }
                 }
@@ -454,7 +473,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("robin-board-test-{}", random_token()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("index.html"), "<p>hi</p>").unwrap();
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = mpsc::channel(EVENTS_QUEUE);
         let board = Board::start(dir.canonicalize().unwrap(), tx).await.unwrap();
         let url = board.reset();
         let get = |path: String, host: String| async move {

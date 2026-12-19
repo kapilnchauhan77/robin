@@ -290,6 +290,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             eprintln!("robind: connection {id}");
                         }
                         client = Some(Client { id, tx, reader, writer });
+                        // The app forgot the mark when it went away: while drawing, show "Drawing…" again.
+                        if dg.active.load(std::sync::atomic::Ordering::SeqCst) {
+                            let p = robind::ipc::Outgoing::Presence {
+                                state: robind::ipc::PresenceState::Drawing,
+                                label: Some(diagram::DRAWING_LABEL.into()),
+                            };
+                            flush(vec![Out::Send(p)], &client, &mut audit, &mut look, &pool, &dg);
+                        }
                     }
                     Ev::Closed(id) => {
                         if client.as_ref().is_some_and(|c| c.id == id) {
@@ -321,7 +329,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             Incoming::Transcript(t) => {
                                 eprintln!("robind: transcript utt={} words={} final={}", t.utterance, t.text.split_whitespace().count(), t.is_final);
                                 let outs = engine.on_transcript(now, &t);
-                                let robin = engine.acted_on(t.utterance);
+                                let robin = engine.addressed(t.utterance);
                                 let _ = dg.tx.send(DgIn::Transcript { t, robin });
                                 outs
                             }

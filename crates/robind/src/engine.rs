@@ -130,6 +130,11 @@ impl Engine {
         self.utt.as_ref().is_some_and(|u| u.id == utt && u.acted)
     }
 
+    /// Said to Robin, not to the room: acted on, or with the wake word, or in the window a bare "Robin." opened.
+    pub fn addressed(&self, utt: i64) -> bool {
+        self.utt.as_ref().is_some_and(|u| u.id == utt && (u.acted || u.woke || u.wake_follow))
+    }
+
     pub fn app_count(&self) -> usize {
         self.index.len()
     }
@@ -256,7 +261,7 @@ impl Engine {
             let cmd = wake_rest.unwrap_or(norm);
             let woke = u.woke;
             // P0 hook: a diagram command is not an app command. It runs on the final text only.
-            let diagram = if woke { crate::diagram::trigger::parse(&cmd) } else { None };
+            let diagram = if woke || u.wake_follow { crate::diagram::trigger::parse(&cmd) } else { None };
             if u.last_cmd.as_deref() != Some(cmd.as_str()) {
                 // Without the wake word only low-risk commands may run, so a medium-risk one is not a candidate.
                 let resolved = grammar::parse(&cmd)
@@ -704,6 +709,22 @@ mod tests {
         e.on_transcript(0.0, &tr(1, "Hey Robin", true, Some(0.0), 0.0));
         let o = e.on_transcript(9000.0, &tr(2, "open Calculator", true, Some(9000.0), 9000.0));
         assert!(actions(&o).is_empty());
+    }
+
+    #[test]
+    fn wake_word_alone_then_diagram_command() {
+        let mut e = eng();
+        e.on_transcript(1000.0, &tr(1, "Robin.", true, Some(990.0), 1000.0));
+        let o = e.on_transcript(2000.0, &tr(2, "stop drawing", false, None, 2000.0));
+        assert!(e.addressed(2), "a partial in the window is Robin's, not room talk");
+        assert!(!o.iter().any(|o| matches!(o, Out::Diagram(_))), "commands run on the final text only");
+        let o = e.on_transcript(2400.0, &tr(2, "stop drawing", true, Some(2390.0), 2400.0));
+        assert!(o.iter().any(|o| matches!(o, Out::Diagram(crate::diagram::DiagramCmd::Stop))));
+        // without the window it is room talk
+        let mut e = eng();
+        let o = e.on_transcript(2400.0, &tr(1, "stop drawing", true, Some(2390.0), 2400.0));
+        assert!(!o.iter().any(|o| matches!(o, Out::Diagram(_))));
+        assert!(!e.addressed(1));
     }
 
     #[test]

@@ -26,6 +26,10 @@ if [ -f board/package.json ]; then
   cp -R board/dist "$APP/Contents/Resources/board"
 fi
 
+# A stable identity keeps macOS permissions (microphone) across rebuilds. Ad-hoc signing resets them.
+if [ -z "${ROBIN_SIGN_ID:-}" ] && security find-identity -p codesigning 2>/dev/null | grep -q '"Robin Local"'; then
+  ROBIN_SIGN_ID="Robin Local"
+fi
 codesign --force --deep --sign "${ROBIN_SIGN_ID:--}" "$APP"
 codesign --verify --deep --strict "$APP"
 echo "built $APP"

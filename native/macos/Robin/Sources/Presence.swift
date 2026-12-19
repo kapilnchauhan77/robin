@@ -17,6 +17,7 @@ final class PresenceMark {
     private let arc = CAShapeLayer()
     private let label = NSTextField(labelWithString: "")
     private var shown = false
+    private var screen: NSScreen?
     private var gen = 0
     private var currentLabel = ""
     private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
@@ -135,16 +136,18 @@ final class PresenceMark {
     }
 
     private func frame(width: CGFloat) -> NSRect {
-        guard let s = NSScreen.main else { return NSRect(x: 0, y: 0, width: width, height: height) }
+        guard let s = screen ?? NSScreen.main else { return NSRect(x: 0, y: 0, width: width, height: height) }
         let top = s.safeAreaInsets.top > 0 ? s.frame.maxY - s.safeAreaInsets.top - 6 : s.visibleFrame.maxY - 6
         return NSRect(x: (s.frame.midX - width / 2).rounded(), y: top - height, width: width, height: height)
     }
 
     private func show(width: CGFloat) {
         gen += 1
-        let target = frame(width: width)
         if !shown {
             shown = true
+            let mouse = NSEvent.mouseLocation
+            screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
+            let target = frame(width: width)
             var start = target
             if !reduceMotion { start.origin.y += 4 }
             panel.setFrame(start, display: true)
@@ -157,6 +160,7 @@ final class PresenceMark {
                 panel.animator().setFrame(target, display: true)
             }
         } else {
+            let target = frame(width: width)
             panel.orderFrontRegardless()
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.18

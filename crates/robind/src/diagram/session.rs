@@ -24,7 +24,8 @@ Rules:
 - Never draw the same thing twice: reuse the id you gave it. Ids are short lowercase words.
 - Labels are 1-3 words, Title Case. Layout is automatic: never give positions.
 - At most 6 ops per reply, most important first, a node before any arrow that uses it.
-- "Revised: ..." repeats the last piece with corrected words: fix what you drew from it, do not add it again."#;
+- Speed matters: you usually hear the start of a sentence before it ends, and the last word or two may be cut off ("in an S" for "in an S3 bucket"). Draw at once whatever that start already makes clear ("People use the mobile app to upload" -> a user and a mobile app with an arrow). Leave out only a cut-off last word.
+- "Complete: ..." is the whole sentence whose start you already heard: fix what you drew from the cut-off part and add what is new. Never draw anything twice."#;
 
 /// Environment variables that would make the CLI use an API key or another provider instead of the subscription.
 const STRIP_ENV: &[&str] = &[

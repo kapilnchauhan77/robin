@@ -1,0 +1,64 @@
+=== P0 run report ===
+audit: /var/folders/2c/3l_3p1zn5xl2svh83r7_c4nc0000gn/T/robin-p0-Lwiejw/audit.jsonl
+board files: /var/folders/2c/3l_3p1zn5xl2svh83r7_c4nc0000gn/T/robin-p0-Lwiejw/boards
+turns: 52, drew something: 31, skipped (no change): 21, failed: 0, bad lines: 0
+speech_end_to_sent: p50 371.3 ms, p95 1349.1 ms, max 1497.6 ms (n=48)
+speech_end_to_first_token: p50 1186.7 ms, p95 2408.2 ms, max 3271.2 ms (n=48)
+speech_end_to_first_op: p50 1404.4 ms, p95 2585.6 ms, max 3334.9 ms (n=31)
+speech_end_to_drawn: p50 1460.4 ms, p95 2621.4 ms, max 3384.4 ms (n=31)
+sent_to_first_token: p50 728.5 ms, p95 1871.7 ms, max 2274 ms (n=52)
+per turn (session#turn words ops changed skipped first_op drawn):
+  s1#1 w=9 ops=1 ch=1      1125.5 1157.4
+  s1#2 w=13 ops=1 ch=0 SKIP - -
+  s1#3 w=7 ops=4 ch=4      962.7 986.6
+  s1#4 w=9 ops=2 ch=2      1878.9 1919.6
+  s1#5 w=7 ops=3 ch=3      991.6 1031.5
+  s1#6 w=18 ops=5 ch=5      2430.2 2474.5
+  s1#7 w=10 ops=2 ch=2      888.5 923.5
+  s1#8 w=12 ops=1 ch=1      1743.3 1774.5
+  s1#9 w=10 ops=2 ch=2      1057 1090.4
+  s1#10 w=11 ops=1 ch=0 SKIP - -
+  s1#11 w=10 ops=0 ch=0 SKIP - -
+  s1#12 w=14 ops=0 ch=0 SKIP - -
+  s2#2 w=14 ops=0 ch=0 SKIP - -
+  s2#3 w=8 ops=0 ch=0 SKIP - -
+  s2#4 w=14 ops=2 ch=2      2387.9 2425.4
+  s2#5 w=15 ops=2 ch=2      1275.9 1316.4
+  s2#6 w=16 ops=3 ch=2      2268 2299.4
+  s2#7 w=8 ops=3 ch=3      1094.6 1139.4
+  s2#8 w=10 ops=0 ch=0 SKIP - -
+  s2#9 w=12 ops=2 ch=2      1032.8 1082.4
+  s2#10 w=13 ops=4 ch=4      2055.3 2098.4
+  s2#11 w=5 ops=3 ch=3      2197.8 2242.4
+  s2#12 w=18 ops=4 ch=4      2073.3 2105.4
+  s3#1 w=9 ops=3 ch=3      2585.6 2621.4
+  s3#2 w=14 ops=2 ch=2      3334.9 3384.4
+  s3#3 w=8 ops=0 ch=0 SKIP - -
+  s3#4 w=17 ops=0 ch=0 SKIP - -
+  s3#5 w=5 ops=0 ch=0 SKIP - -
+  s3#6 w=8 ops=0 ch=0 SKIP - -
+  s3#7 w=6 ops=0 ch=0 SKIP - -
+  s3#8 w=3 ops=0 ch=0 SKIP - -
+  s3#9 w=5 ops=0 ch=0 SKIP - -
+  s3#10 w=7 ops=0 ch=0 SKIP - -
+  s3#11 w=8 ops=1 ch=1      1103.3 1134.4
+  s3#12 w=9 ops=1 ch=0 SKIP - -
+  s4#1 w=7 ops=0 ch=0 SKIP - -
+  s4#2 w=14 ops=4 ch=4      977.4 1024.5
+  s4#3 w=16 ops=4 ch=1      1964.1 2025.5
+  s4#4 w=8 ops=1 ch=1      1010.2 1067.4
+  s4#5 w=11 ops=3 ch=3      1716.5 1766.4
+  s4#6 w=8 ops=1 ch=1      1010.2 1061.4
+  s4#7 w=14 ops=3 ch=2      1404.4 1460.4
+  s4#8 w=13 ops=2 ch=2      942.8 983.6
+  s4#9 w=15 ops=4 ch=2      1860.4 1916.6
+  s4#10 w=3 ops=0 ch=0 SKIP - -
+  s4#11 w=8 ops=3 ch=3      1070.7 1126.3
+  s4#12 w=14 ops=3 ch=1      1752.6 1806.5
+  s5#1 w=6 ops=0 ch=0 SKIP - -
+  s5#2 w=4 ops=0 ch=0 SKIP - -
+  s5#3 w=9 ops=2 ch=2      1113.1 1188.4
+  s5#4 w=18 ops=6 ch=6      1649.5 1708.5
+  s5#5 w=7 ops=0 ch=0 SKIP - -
+geometry: {"shapes":17,"arrows":19,"crossings":[],"overlaps":[],"labels":[["upload","Ingest Service"],["queue","Job Queue"],["thumb","Thumbnail Worker"],["decide","Passes Check?"],["photos","Photo Storage"],["feed","Feed Service"],["app","Photo Sharing App"],["user","User"],["mobile","Mobile App"],["api","API Gateway"],["originals","S3 Bucket"],["db","Postgres Database"],["cache","Redis Cache"],["notify","Notification Service"],["push","Apple Push"],["thumbs","Thumbnails Bucket"],["rejected","Rejected Photo"]]}
+[p0] 230 requests to other hosts were blocked by the page's CSP (Excalidraw font fallbacks); none left the machine

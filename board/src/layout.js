@@ -55,6 +55,8 @@ const ROOT_OPTS = {
   'elk.spacing.componentComponent': '70',
   // Keep the order things were added in: the drawing stays put as it grows.
   'elk.layered.considerModelOrder.strategy': 'NODES_AND_EDGES',
+  // In a loop, the arrow that goes back to something said earlier is the one drawn backwards.
+  'elk.layered.cycleBreaking.strategy': 'MODEL_ORDER',
   'elk.layered.nodePlacement.strategy': 'BRANDES_KOEPF',
   'elk.edgeLabels.placement': 'CENTER',
   'elk.json.shapeCoords': 'ROOT',

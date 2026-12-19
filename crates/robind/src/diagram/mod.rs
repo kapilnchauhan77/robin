@@ -28,20 +28,6 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 pub use trigger::DiagramCmd;
 
-// The recogniser's partial text lags the audio by up to about 0.8 s, in bursts. Text sent at the first pause is
-// often cut off mid-word ("an S" for "an S3 bucket"), and the model then draws fragments. So a partial is sent
-// early only when the recogniser has caught up: its text changed after the speaker went quiet (or ends a
-// sentence). Otherwise the final text is sent, or the partial after COMMIT_LATE_MS of quiet.
-/// A caught-up partial is sent once it stood unchanged this long...
-pub const COMMIT_STABLE_MS: f64 = 100.0;
-/// ...and the speaker has been quiet this long.
-pub const COMMIT_QUIET_MS: f64 = 250.0;
-/// Text that changed this long after the speaker went quiet covers the end of what was said.
-pub const CAUGHT_UP_MS: f64 = 150.0;
-/// A partial adding fewer words than this waits for the final text.
-pub const MIN_EARLY_WORDS: usize = 4;
-/// Without a final, a partial is sent after this much quiet.
-pub const COMMIT_LATE_MS: f64 = 1500.0;
 /// Drawing ends after this long without speech.
 pub const IDLE_END_MS: f64 = 10.0 * 60.0 * 1000.0;
 const SAVE_DEBOUNCE_MS: f64 = 1000.0;
@@ -114,6 +100,12 @@ pub fn spawn(cfg: Config, out: UnboundedSender<Out>) -> Handle {
 
 // ---------------------------------------------------------------------------------------------------------------
 // What was heard -> pieces of text for the model
+//
+// The recogniser's partial text lags the audio by up to about 0.8 s, in bursts, and its final text comes about
+// 0.8 s after the speaker stops. Waiting for it costs that much on every turn. So each utterance may send one
+// early piece: the partial at the first pause, if it has MIN_EARLY_WORDS words. Its last words may be cut off
+// ("in an S" for "in an S3 bucket"), which the model is told about. When the utterance ends, the whole sentence
+// goes again as "Complete: ..." if it says more than the early piece, so the model can finish or fix the drawing.
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Piece {
@@ -122,19 +114,29 @@ pub struct Piece {
     pub words: usize,
 }
 
+/// The early piece goes once the text stood unchanged this long...
+pub const COMMIT_STABLE_MS: f64 = 100.0;
+/// ...and the speaker has been quiet this long.
+pub const COMMIT_QUIET_MS: f64 = 250.0;
+/// A partial shorter than this waits for the final text.
+pub const MIN_EARLY_WORDS: usize = 5;
+/// Without a final, the text so far is sent after this much quiet.
+pub const COMMIT_LATE_MS: f64 = 1500.0;
+
 #[derive(Debug)]
 struct Heard {
     id: i64,
     text: String,
     last_change: f64,
     speech_end: Option<f64>,
-    sent: String,
+    /// The text of the early piece, if one was sent.
+    early: Option<String>,
     robin: bool,
     closed: bool,
 }
 
-/// Turns transcript messages into pieces: a partial is sent when the speaker paused after it, the rest of the
-/// utterance when it ends. Utterances for Robin (wake word, or a command the engine ran) are never sent.
+/// Turns transcript messages into pieces. Utterances for Robin (wake word, or a command the engine ran) are never
+/// sent.
 #[derive(Debug, Default)]
 pub struct Tracker {
     cur: Option<Heard>,
@@ -148,7 +150,7 @@ fn norm_words(s: &str) -> Vec<String> {
 /// Fillers that carry nothing to draw. A piece made only of these is not sent: it would hold up the next turn.
 const FILLER: &[&str] = &[
     "yeah", "yes", "yep", "no", "nope", "ok", "okay", "right", "sure", "so", "and", "um", "uh", "hmm", "mhm", "cool", "great",
-    "exactly", "thanks", "thank", "you", "alright", "well", "oh", "ah", "true", "nice",
+    "exactly", "thanks", "thank", "you", "alright", "well", "oh", "ah", "true", "nice", "anyway", "good",
 ];
 
 pub fn is_filler(text: &str) -> bool {
@@ -156,51 +158,35 @@ pub fn is_filler(text: &str) -> bool {
     w.len() <= 3 && w.iter().all(|x| FILLER.contains(&x.as_str()))
 }
 
-/// What is new in `text` after `sent` was already sent. A rewrite of the sent words is sent whole, as a revision.
-pub fn remainder(sent: &str, text: &str) -> Option<String> {
+/// The piece for the end of an utterance. `early`: the early piece already sent, if any.
+pub fn final_piece(early: Option<&str>, text: &str) -> Option<String> {
     let t = norm_words(text);
     if t.is_empty() {
         return None;
     }
-    let s = norm_words(sent);
-    if s.is_empty() {
-        return Some(text.trim().to_string());
-    }
-    if t.len() >= s.len() && t[..s.len()] == s[..] {
-        if t.len() == s.len() {
-            return None;
-        }
-        // Keep the original words (case, punctuation) of the new part.
-        let raw: Vec<&str> = text.split_whitespace().collect();
-        let skip = raw.len().saturating_sub(t.len() - s.len());
-        return Some(raw[skip..].join(" "));
-    }
-    if s.len() > t.len() && s[..t.len()] == t[..] {
-        // The recogniser took words back. Nothing new to say.
-        return None;
-    }
-    Some(format!("Revised: {}", text.trim()))
-}
-
-/// How many words `text` adds to `sent` (all of them when it rewrites what was sent).
-pub fn new_words(sent: &str, text: &str) -> usize {
-    match remainder(sent, text) {
-        None => 0,
-        Some(r) => r.strip_prefix("Revised: ").unwrap_or(&r).split_whitespace().count(),
+    match early {
+        None => Some(text.trim().to_string()),
+        // Nothing beyond what was sent (or the recogniser took words back).
+        Some(e) if norm_words(e).starts_with(&t) => None,
+        Some(_) => Some(format!("Complete: {}", text.trim())),
     }
 }
 
 impl Tracker {
-    fn commit(h: &mut Heard) -> Option<Piece> {
+    fn piece(h: &Heard, text: String) -> Option<Piece> {
+        if is_filler(text.trim_start_matches("Complete: ")) {
+            return None;
+        }
+        Some(Piece { words: text.split_whitespace().count(), text, speech_end: h.speech_end })
+    }
+
+    fn finish(h: &mut Heard) -> Option<Piece> {
+        h.closed = true;
         if h.robin {
             return None;
         }
-        let rest = remainder(&h.sent, &h.text)?;
-        h.sent = h.text.clone();
-        if is_filler(rest.trim_start_matches("Revised: ")) {
-            return None;
-        }
-        Some(Piece { words: rest.split_whitespace().count(), text: rest, speech_end: h.speech_end })
+        let text = final_piece(h.early.as_deref(), &h.text)?;
+        Self::piece(h, text)
     }
 
     pub fn on_transcript(&mut self, now: f64, t: &Transcript, robin: bool) -> Vec<Piece> {
@@ -212,18 +198,10 @@ impl Tracker {
         if self.cur.as_ref().map(|h| h.id) != Some(t.utterance) {
             if let Some(h) = self.cur.as_mut() {
                 if !h.closed {
-                    out.extend(Self::commit(h));
+                    out.extend(Self::finish(h));
                 }
             }
-            self.cur = Some(Heard {
-                id: t.utterance,
-                text: String::new(),
-                last_change: now,
-                speech_end: None,
-                sent: String::new(),
-                robin: false,
-                closed: false,
-            });
+            self.cur = Some(Heard { id: t.utterance, text: String::new(), last_change: now, speech_end: None, early: None, robin: false, closed: false });
         }
         let h = self.cur.as_mut().unwrap();
         if h.closed {
@@ -239,8 +217,7 @@ impl Tracker {
         }
         if t.is_final {
             h.speech_end = h.speech_end.or(t.t_speech_end);
-            out.extend(Self::commit(h));
-            h.closed = true;
+            out.extend(Self::finish(h));
         }
         out
     }
@@ -248,12 +225,11 @@ impl Tracker {
     /// When the current partial may be sent.
     pub fn deadline(&self) -> Option<f64> {
         let h = self.cur.as_ref()?;
-        if h.closed || h.robin || norm_words(&h.text) == norm_words(&h.sent) {
+        if h.closed || h.robin {
             return None;
         }
         let se = h.speech_end?;
-        let caught_up = h.last_change >= se + CAUGHT_UP_MS || h.text.trim_end().ends_with(['.', '?', '!']);
-        if caught_up && new_words(&h.sent, &h.text) >= MIN_EARLY_WORDS {
+        if h.early.is_none() && norm_words(&h.text).len() >= MIN_EARLY_WORDS {
             Some((h.last_change + COMMIT_STABLE_MS).max(se + COMMIT_QUIET_MS))
         } else {
             Some(se + COMMIT_LATE_MS)
@@ -261,13 +237,19 @@ impl Tracker {
     }
 
     pub fn tick(&mut self, now: f64) -> Vec<Piece> {
-        if self.deadline().is_some_and(|d| now + 0.5 >= d) {
-            return self.cur.as_mut().and_then(Self::commit).into_iter().collect();
+        let Some(d) = self.deadline() else { return Vec::new() };
+        if now + 0.5 < d {
+            return Vec::new();
         }
-        Vec::new()
+        let h = self.cur.as_mut().unwrap();
+        if h.early.is_none() && norm_words(&h.text).len() >= MIN_EARLY_WORDS {
+            h.early = Some(h.text.clone());
+            return Self::piece(h, h.text.trim().to_string()).into_iter().collect();
+        }
+        // Long quiet and no final: the recogniser missed the end. Send what there is and close the utterance.
+        Self::finish(h).into_iter().collect()
     }
 }
-
 // ---------------------------------------------------------------------------------------------------------------
 // Sessions and turns
 
@@ -311,12 +293,12 @@ pub fn turn_message(pieces: &[Piece], graph_note: Option<&Graph>) -> String {
     }
     let mut heard: Vec<&str> = Vec::new();
     for p in pieces {
-        if let Some(r) = p.text.strip_prefix("Revised: ") {
+        if let Some(r) = p.text.strip_prefix("Complete: ") {
             if !heard.is_empty() {
                 lines.push(format!("Heard: {}", heard.join(" ")));
                 heard.clear();
             }
-            lines.push(format!("Revised: {r}"));
+            lines.push(format!("Complete: {r}"));
         } else {
             heard.push(&p.text);
         }
@@ -1006,13 +988,13 @@ mod tests {
     }
 
     #[test]
-    fn remainder_cases() {
-        assert_eq!(remainder("", "We have an API."), Some("We have an API.".into()));
-        assert_eq!(remainder("We have an API", "We have an API."), None);
-        assert_eq!(remainder("We have an API", "We have an API and a database."), Some("and a database.".into()));
-        assert_eq!(remainder("We have an API and a", "We have an API"), None);
-        assert_eq!(remainder("We have a nape eye", "We have an API"), Some("Revised: We have an API".into()));
-        assert_eq!(remainder("x", "  "), None);
+    fn final_pieces() {
+        assert_eq!(final_piece(None, "We have an API."), Some("We have an API.".into()));
+        assert_eq!(final_piece(Some("We have an API"), "We have an API."), None);
+        assert_eq!(final_piece(Some("We have an API and a"), "We have an API"), None);
+        assert_eq!(final_piece(Some("stores files in an S"), "stores files in an S3 bucket."), Some("Complete: stores files in an S3 bucket.".into()));
+        assert_eq!(final_piece(Some("the mobile laptop talks"), "The mobile app talks."), Some("Complete: The mobile app talks.".into()));
+        assert_eq!(final_piece(None, "  "), None);
     }
 
     #[test]
@@ -1025,41 +1007,44 @@ mod tests {
     }
 
     #[test]
-    fn partial_sent_after_pause_then_rest_on_final() {
+    fn early_piece_at_the_pause_then_complete_sentence() {
         let mut k = Tracker::default();
         assert!(k.on_transcript(0.0, &tr(1, "The web app", false, None), false).is_empty());
         assert_eq!(k.deadline(), None); // still talking
         assert!(k.on_transcript(100.0, &tr(1, "The web app calls the", false, None), false).is_empty());
-        // quiet since 150, but the text has not caught up with the audio: only the late deadline
+        // quiet since 150: sendable at max(250+100, 150+250) = 400
         assert!(k.on_transcript(250.0, &tr(1, "The web app calls the", false, Some(150.0)), false).is_empty());
+        assert_eq!(k.deadline(), Some(400.0));
+        assert!(k.tick(399.0).is_empty());
+        let p = k.tick(400.0);
+        assert_eq!(p, vec![Piece { text: "The web app calls the".into(), speech_end: Some(150.0), words: 5 }]);
+        // only one early piece: later partials wait for the final
+        k.on_transcript(600.0, &tr(1, "The web app calls the API", false, Some(150.0)), false);
         assert_eq!(k.deadline(), Some(150.0 + COMMIT_LATE_MS));
-        // the recogniser's next burst, 450 ms into the quiet: caught up. Sendable at max(600+100, 150+250) = 700
-        assert!(k.on_transcript(600.0, &tr(1, "The web app calls the API", false, Some(150.0)), false).is_empty());
-        assert_eq!(k.deadline(), Some(700.0));
-        assert!(k.tick(699.0).is_empty());
-        let p = k.tick(700.0);
-        assert_eq!(p, vec![Piece { text: "The web app calls the API".into(), speech_end: Some(150.0), words: 6 }]);
-        assert_eq!(k.deadline(), None);
-        // the final adds words: only the new ones go
         let p = k.on_transcript(900.0, &tr(1, "The web app calls the API over HTTPS.", true, Some(150.0)), false);
-        assert_eq!(p[0].text, "over HTTPS.");
+        assert_eq!(p[0].text, "Complete: The web app calls the API over HTTPS.");
         // later messages of a closed utterance do nothing
         assert!(k.on_transcript(950.0, &tr(1, "zzz", true, None), false).is_empty());
+        assert_eq!(k.deadline(), None);
     }
 
     #[test]
-    fn final_same_text_sends_nothing_more() {
+    fn short_or_unchanged() {
         let mut k = Tracker::default();
-        // ends a sentence: counts as caught up
-        k.on_transcript(0.0, &tr(1, "Add a Redis cache.", false, Some(0.0)), false);
-        assert_eq!(k.deadline(), Some(COMMIT_QUIET_MS));
+        k.on_transcript(0.0, &tr(1, "Add a Redis cache there.", false, Some(0.0)), false);
         assert_eq!(k.tick(1000.0).len(), 1);
-        assert!(k.on_transcript(1100.0, &tr(1, "Add a Redis cache.", true, Some(0.0)), false).is_empty());
-        // a short tail waits for the final text
+        assert!(k.on_transcript(1100.0, &tr(1, "Add a Redis cache there.", true, Some(0.0)), false).is_empty());
+        // a short utterance waits for the final text
         let mut k = Tracker::default();
         k.on_transcript(0.0, &tr(1, "Add a cache.", false, Some(0.0)), false);
         assert_eq!(k.deadline(), Some(COMMIT_LATE_MS));
-        assert_eq!(k.on_transcript(800.0, &tr(1, "Add a cache.", true, Some(0.0)), false).len(), 1);
+        assert_eq!(k.on_transcript(800.0, &tr(1, "Add a cache.", true, Some(0.0)), false)[0].text, "Add a cache.");
+        // no final at all: sent after the late deadline, once
+        let mut k = Tracker::default();
+        k.on_transcript(0.0, &tr(1, "Add a cache.", false, Some(0.0)), false);
+        assert_eq!(k.tick(COMMIT_LATE_MS).len(), 1);
+        assert!(k.tick(COMMIT_LATE_MS * 3.0).is_empty());
+        assert!(k.on_transcript(5000.0, &tr(1, "Add a cache.", true, Some(0.0)), false).is_empty());
     }
 
     #[test]
@@ -1109,7 +1094,7 @@ mod tests {
         assert!(s.ends_with(r#"Reply {"skip":true} now."#));
         let p = |t: &str| Piece { text: t.into(), speech_end: None, words: 1 };
         assert_eq!(turn_message(&[p("a b"), p("c")], None), "Heard: a b c");
-        assert_eq!(turn_message(&[p("a"), p("Revised: x y"), p("c")], None), "Heard: a\nRevised: x y\nHeard: c");
+        assert_eq!(turn_message(&[p("a"), p("Complete: x y"), p("c")], None), "Heard: a\nComplete: x y\nHeard: c");
         assert!(turn_message(&[p("a")], Some(&g)).starts_with("(Diagram now: {"));
     }
 

@@ -14,6 +14,20 @@ open build/Robin.app                  # menu bar bird; say "Robin, open Calculat
 
 `Robin --audio-file <wav>` feeds a recording at real-time pace instead of the microphone. `scripts/exit-test-report.py` summarises the audit log at `~/Library/Application Support/Robin/audit.jsonl`, which holds actions and timings, never what was said.
 
+## Diagrams while you talk (P0)
+
+Say "Robin, start a diagram" (or "Robin, draw this" / "Robin, diagram this"). Robin opens a board in your default browser and the menu bar mark shows "Drawing…". From then on, just talk: what you say about the system goes, as text, to one warm `claude -p` session on your Claude subscription (Haiku), which answers with small graph edits. The board lays them out (ELK, left to right or top to bottom, whichever fits the window) and draws them with Excalidraw. Corrections and renames change the shapes already drawn. Small talk draws nothing. Commands with the wake word ("Robin, open Calculator") still work and are not sent to the model. Say "Robin, stop drawing", or stay quiet for 10 minutes, to end it.
+
+- The board is served by `robind` on `127.0.0.1` with a new random token in the URL each time. You can edit, export and copy it like any Excalidraw scene, but Robin's next change redraws its own shapes.
+- Each board is saved as `~/Robin/boards/<date-time>.excalidraw` (opens in excalidraw.com or the Excalidraw app).
+- Robin refuses to draw unless the `claude` CLI is signed in to a subscription (`apiKeySource: none`). It never uses an API key.
+- The audit log records word counts and timings per turn, never text. Protocol details: [docs/PROTOCOL.md](docs/PROTOCOL.md#diagram-mode-p0).
+- Test without the mic: `node board/test/p0-run.mjs --wav board/test/talk.wav --shot out.png` runs a separate `robind` and `Robin.app` on a recording (`board/test/make-talk.sh` makes it) with the board in a headless test browser, and prints the timings.
+
+![P0 board](docs/p0-board.png)
+
+Measured 19 Dec 2026 on `board/test/talk.wav`: a 3.5 minute two-voice `say` conversation, 29 utterances, fed through the real `Robin.app` and `robind` into the board in a headless browser. Speech end to the first new shape drawn: p50 1.46 s, p95 2.62 s, max 3.38 s (31 turns that drew). That misses the 1.2 s / 2 s target. About 0.37 s (p50) goes to waiting for the recogniser and 0.73 s (p50, 1.87 s p95) to the model's first token. Off-topic talk (coffee, the match, lunch) drew nothing. The cache correction moved the existing arrows, and the rename changed the existing shape's label. No arrow crosses a box. Report and audit log: [docs/evidence/](docs/evidence/). Not yet tried on a live mic or in your own browser.
+
 ## P1 results (19 Dec 2026)
 
 Recorded speech (macOS `say`), fed at real-time pace through the real app and daemon.

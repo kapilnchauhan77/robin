@@ -31,7 +31,7 @@ Start ─► Look (capture_screen with ax=true) ─► Plan (model) ─► Act �
 ```
 
 - One action per model turn. After every action Robin looks again before the next plan, so "done" is always decided on a fresh look (L6). Opening an app or URL waits 1.5 s before the next look (L10). Keys, typing and presses wait 300 ms.
-- Model tiers (L5): T1 is `ROBIN_HANDS_FAST` (default `claude-haiku-4-5`); T2 is `ROBIN_HANDS_STRONG` (default `claude-sonnet-4-5`). T2 takes over when T1 returns a bad answer twice, repeats an action (L7), or the task passes 4 steps.
+- Model tiers (L5): T1 is `ROBIN_HANDS_FAST` (default `haiku`, the `claude` CLI alias); T2 is `ROBIN_HANDS_STRONG` (default `sonnet`). T2 takes over when T1 returns a bad answer twice, repeats an action (L7), or the task passes 4 steps.
 - Loop (L7): the same action kind on the same element, or a pointer action within 30 px of the last one with the same text, counts as a repeat. Two repeats in a row end the task as failed.
 - Limits: 15 actions, 120 s. Either ends the task as failed with a card that says how far it got.
 - Speech: the model's `say` for the final step is shown as a card. Intermediate steps update the presence label ("Typing…", "Pressing Send…"), 40 characters at most.

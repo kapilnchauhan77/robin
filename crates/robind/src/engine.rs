@@ -66,6 +66,10 @@ struct Utt {
     /// for COMMIT_LATE_MS after it, the drawing already took the text as talk.
     talk_text: String,
     talk_se: Option<f64>,
+    /// A question asked in the follow-up window without the wake word: it does not keep the window open.
+    no_touch: bool,
+    /// A partial of this utterance looked like a follow-up question (a screenshot may be waiting for it).
+    follow_guess: bool,
 }
 
 struct Pending {
@@ -100,7 +104,7 @@ pub struct Engine {
 }
 
 /// What Robin can do now: said when a final text for Robin asks for nothing it knows.
-pub const CAN_DO: &str = "Try open, quit, where is, or diagram";
+pub const CAN_DO: &str = "Didn\u{2019}t catch that. Try again.";
 /// Shown while a request goes to the drawing model.
 pub const DRAWING_REQUEST: &str = "Drawing that\u{2026}";
 
@@ -265,7 +269,12 @@ impl Engine {
     }
 
     /// While a question about the screen runs, utterances without the wake word leave the presence mark alone.
-    pub fn set_look_busy(&mut self, busy: bool) {
+    /// When a question ends, the follow-up window opens from then (the answer can take seconds), so the next
+    /// question about it needs no wake word.
+    pub fn set_look_busy(&mut self, now: f64, busy: bool) {
+        if self.look_busy && !busy {
+            self.follow.touch(now);
+        }
         self.look_busy = busy;
     }
 
@@ -302,7 +311,22 @@ impl Engine {
         u.closed = true;
         if !u.acted {
             // Not for Robin, or for Robin but no command came of it: counted, never stored.
-            out.push(Out::Audit(audit::ignored(now, u.words)));
+            let reason = if !u.for_robin {
+                "not_addressed"
+            } else if u.wake_only {
+                "wake_only"
+            } else if !u.final_seen {
+                "no_final"
+            } else if u.last_cmd.as_deref().and_then(grammar::parse).is_some() {
+                "no_app"
+            } else if u.woke || u.wake_follow {
+                "not_understood"
+            } else {
+                "follow_not_command"
+            };
+            out.push(Out::Audit(audit::ignored(now, u.words, &audit::Why {
+                reason, woke: u.woke, follow: u.follow_ok || u.wake_follow, drawing: self.drawing,
+            })));
             if u.for_robin {
                 presence(out, &mut self.idle_at, PresenceState::Idle, None);
                 if u.final_seen && u.wake_only {
@@ -310,7 +334,7 @@ impl Engine {
                     presence(out, &mut self.idle_at, PresenceState::Listening, Some("Listening…".into()));
                     self.idle_at = Some(now + FOLLOW_MS);
                     self.wake_follow_until = Some(now + FOLLOW_MS);
-                } else if u.final_seen && u.woke {
+                } else if u.final_seen && (u.woke || u.wake_follow) {
                     // Addressed to Robin on the final text, but nothing to run: say so. Follow-up room talk stays silent.
                     let label = match u.last_cmd.as_deref().and_then(grammar::parse) {
                         Some(p) => format!("No app called {}", title_case(&p.targets[0])),
@@ -365,6 +389,8 @@ impl Engine {
                 heard_label: None,
                 talk_text: String::new(),
                 talk_se: None,
+                no_touch: false,
+                follow_guess: false,
             });
         }
         let norm = normalize(&t.text);
@@ -424,13 +450,28 @@ impl Engine {
         }
         // Look (look.rs): questions about the screen. Wake word required (or the window a bare "Robin." opened);
         // ink only after the final text.
-        if (u.woke || u.wake_follow) && !u.acted && u.cand.is_none() && board.is_none() {
+        // In the follow-up window after an action, a question about the screen counts without the wake word
+        // ("Robin, open WhatsApp" … "what's the last message?"). Not while drawing: there it is about the board.
+        // Not while a question runs (room talk would replace it), and it does not keep the window open.
+        let follow_q = u.follow_ok && !u.woke && !u.wake_follow && !self.drawing && !self.look_busy
+            && crate::look::follow_question(&norm).is_some();
+        if (u.woke || u.wake_follow || follow_q) && !u.acted && u.cand.is_none() && board.is_none() {
             let rest = wake_rest.clone().unwrap_or_else(|| norm.clone());
-            if let Some(h) = crate::look::hook(u.id, &rest, t) {
+            let h = if follow_q && !u.woke && !u.wake_follow {
+                u.follow_guess = true;
+                let q = crate::look::follow_question(&rest);
+                (t.is_final || t.t_speech_end.is_some()).then_some(crate::look::Hook::Ask { utt: u.id, question: q, is_final: t.is_final, speech_end: t.t_speech_end })
+            } else {
+                crate::look::hook(u.id, &rest, t, self.drawing)
+            };
+            if let Some(h) = h {
                 let asks = matches!(&h, crate::look::Hook::Ask { question: Some(_), is_final: true, .. });
                 if asks || h == crate::look::Hook::Clear {
                     u.acted = true;
-                    self.follow.touch(now);
+                    u.no_touch = follow_q;
+                    if !follow_q {
+                        self.follow.touch(now);
+                    }
                     self.idle_at = None;
                 }
                 if asks {
@@ -439,6 +480,7 @@ impl Engine {
                 out.push(Out::Look(h));
             }
         }
+        let said = wake_rest.clone().unwrap_or_else(|| norm.clone());
         let mut dispatch = false;
         let mut request: Option<String> = None;
         // A request from words not said to Robin: it must not open the follow-up window, or room talk could open apps.
@@ -509,7 +551,9 @@ impl Engine {
             dispatch = !restart && t.is_final && u.cand.as_ref().is_some_and(|c| c.is_exact() || !matches!(c, Resolved::QuitApp { .. }));
             // While drawing, anything else said to Robin is an instruction for the drawing ("Robin, add a box
             // called Payments", "Robin, connect Payments to Orders"). Look questions and "clear" were taken above.
-            if self.drawing && t.is_final && !dispatch && !restart && !is_diagram && !u.acted && !asks_nothing(&cmd) {
+            if self.drawing && t.is_final && !dispatch && !restart && !is_diagram && !u.acted && !asks_nothing(&cmd)
+                && !crate::look::is_dismissal(&cmd)
+            {
                 // In the follow-up window without the wake word, only an order with a drawing verb counts.
                 let addressed = woke || u.wake_follow;
                 let text = if addressed { Some(cmd) } else { talk_request(&cmd, &self.board_labels).filter(|_| !late_talk) };
@@ -519,7 +563,7 @@ impl Engine {
                     request = text;
                 }
             }
-        } else if u.for_robin && u.acted {
+        } else if u.for_robin && u.acted && !u.no_touch {
             self.follow.touch(now);
         } else if self.drawing && t.is_final && !u.acted {
             // Not said to Robin, while drawing. A clear way out ends the drawing ("get out of drawing mode"), and an
@@ -535,6 +579,35 @@ impl Engine {
         }
         if dispatch {
             self.dispatch(now, &mut out);
+        }
+        // Said to Robin, on the final text, and nothing else took it: a question about the screen ("Robin, read
+        // the last message", "Robin, what does this say"). Not a command that named no app, not one word, not
+        // fillers, not while drawing (there it went to the drawing).
+        let u = self.utt.as_mut().unwrap();
+        let open = t.is_final && (u.woke || u.wake_follow) && !u.acted && board.is_none() && !restart;
+        if open && crate::look::is_dismissal(&said) {
+            // "Robin, thanks" / "Robin, stop it": clear what is on screen, take no screenshot.
+            u.acted = true;
+            presence(&mut out, &mut self.idle_at, PresenceState::Idle, None);
+            out.push(Out::Look(crate::look::Hook::Clear));
+        } else if open && !self.drawing && crate::look::question_shaped(&said, t.text.contains('?')) && said.split_whitespace().count() >= 2
+            && grammar::parse(&said).is_none()
+            // A drawing order outside drawing mode ("Robin, add a box") is not a question.
+            && talk_request(&said, &[]).is_none()
+        {
+            // Said to Robin, a question or a request, and nothing else took it: a question about the screen
+            // ("Robin, give me the gist of this chat"). A statement ("Robin, the meeting is at 3") shows "didn't
+            // catch that" instead: no screenshot for room talk.
+            u.acted = true;
+            self.follow.touch(now);
+            self.idle_at = None;
+            presence(&mut out, &mut self.idle_at, PresenceState::Acting, Some(crate::look::LOOKING.into()));
+            out.push(Out::Look(crate::look::Hook::Ask { utt: u.id, question: Some(said), is_final: true, speech_end: t.t_speech_end }));
+        }
+        // A screenshot taken on a pause for a follow-up question that the final text did not confirm: drop it now.
+        let u = self.utt.as_mut().unwrap();
+        if t.is_final && u.follow_guess && !u.acted {
+            out.push(Out::Look(crate::look::Hook::Ask { utt: u.id, question: None, is_final: true, speech_end: t.t_speech_end }));
         }
         if restart {
             let u = self.utt.as_mut().unwrap();
@@ -1055,9 +1128,135 @@ mod tests {
     }
 
     #[test]
+    fn anything_else_said_to_robin_goes_to_look() {
+        use crate::look::Hook;
+        let mut e = eng();
+        // not a pointing question, not a command: still asked about the screen
+        let o = e.on_transcript(0.0, &tr(1, "Robin, give me the gist of this chat", true, Some(0.0), 0.0));
+        // (after the hook's "asks nothing" for the pointing grammar, which only drops a guess)
+        assert!(matches!(looks(&o).last(), Some(Hook::Ask { is_final: true, question: Some(q), .. }) if q == "give me the gist of this chat"));
+        assert!(states(&o).contains(&PresenceState::Acting));
+        assert!(audits(&o).is_empty());
+        // a command naming no app stays an error
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "Robin, open Frobnicator.", true, None, 0.0));
+        assert!(looks(&o).iter().all(|h| !matches!(h, Hook::Ask { question: Some(_), .. })));
+        // a reading question gets the early capture on a pause
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "Robin, read the last message", false, Some(0.0), 0.0));
+        assert!(matches!(looks(&o)[..], [Hook::Ask { is_final: false, question: Some(_), .. }]));
+    }
+
+    #[test]
+    fn room_talk_after_an_action_takes_no_screenshot() {
+        use crate::look::Hook;
+        let asked = |o: &[Out]| looks(o).iter().any(|h| matches!(h, Hook::Ask { question: Some(_), .. }));
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "Robin, open Notes.", true, Some(0.0), 0.0));
+        for (i, line) in ["what do you want for lunch", "when are we leaving", "who cares", "check the oven", "read my lips", "where are we going for lunch", "where is everyone", "read the room guys", "summarize the meeting for me", "who sent you", "show me your phone"].iter().enumerate() {
+            let t = 1000.0 + i as f64 * 1000.0;
+            let o = e.on_transcript(t, &tr(2 + i as i64, line, true, Some(t), t));
+            assert!(!asked(&o), "{line}");
+        }
+        // a reading request in the window counts once, and does not keep the window open
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "Robin, open Notes.", true, Some(0.0), 0.0));
+        let o = e.on_transcript(6000.0, &tr(2, "read the last message", true, Some(6000.0), 6000.0));
+        assert!(asked(&o));
+        e.set_look_busy(0.0, false);
+        let o = e.on_transcript(6000.0 + FOLLOW_MS - 1000.0, &tr(3, "where is the reply box", true, None, 6000.0 + FOLLOW_MS - 1000.0));
+        assert!(!asked(&o), "the follow-up ask must not extend the window");
+    }
+
+    #[test]
+    fn room_talk_while_looking_does_not_replace_the_question() {
+        use crate::look::Hook;
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "Robin, summarize this chat", true, Some(0.0), 0.0));
+        e.set_look_busy(0.0, true);
+        let o = e.on_transcript(1500.0, &tr(2, "what is the deadline for this", true, Some(1500.0), 1500.0));
+        assert!(!looks(&o).iter().any(|h| matches!(h, Hook::Ask { question: Some(_), .. })));
+    }
+
+    #[test]
+    fn dismissals_and_talk_about_robin_take_no_screenshot() {
+        use crate::look::Hook;
+        for line in ["Robin, thank you so much", "Robin, stop it", "Robin, cancel that", "Robin, good job", "Robin, go away"] {
+            let mut e = eng();
+            let o = e.on_transcript(0.0, &tr(1, line, true, Some(0.0), 0.0));
+            assert!(!looks(&o).iter().any(|h| matches!(h, Hook::Ask { question: Some(_), .. })), "{line}");
+            assert!(looks(&o).contains(&&Hook::Clear), "{line}");
+        }
+        for line in ["Robin is slow today", "Robin can't hear me", "Robin keeps mishearing me"] {
+            let mut e = eng();
+            let o = e.on_transcript(0.0, &tr(1, line, true, Some(0.0), 0.0));
+            assert!(looks(&o).iter().all(|h| !matches!(h, Hook::Ask { question: Some(_), .. })), "{line}");
+        }
+        // statements and talk with the name in it: no screenshot either
+        for line in ["Robin and I went to lunch", "Robin Williams was so funny", "Robin, you are awesome", "Robin, the meeting is at 3", "Robin, I love you"] {
+            let mut e = eng();
+            let o = e.on_transcript(0.0, &tr(1, line, true, Some(0.0), 0.0));
+            assert!(looks(&o).iter().all(|h| !matches!(h, Hook::Ask { question: Some(_), .. })), "{line}");
+        }
+        // commands with polite starts still run, and "never mind" clears
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "Robin, will you open Notes", true, Some(0.0), 0.0));
+        assert_eq!(actions(&o).len(), 1);
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "Robin, never mind", true, Some(0.0), 0.0));
+        assert!(looks(&o).contains(&&Hook::Clear));
+        for line in ["Robin, thanks", "Robin, okay thanks", "Robin, cool"] {
+            let mut e = eng();
+            let o = e.on_transcript(0.0, &tr(1, line, true, Some(0.0), 0.0));
+            assert!(looks(&o).contains(&&Hook::Clear), "{line}");
+            assert!(!states(&o).contains(&PresenceState::Error), "{line}");
+        }
+        // a question to Robin starting with "has" asks
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "Robin, has anyone messaged me?", true, Some(0.0), 0.0));
+        assert!(looks(&o).iter().any(|h| matches!(h, Hook::Ask { question: Some(_), .. })));
+        // but "Robin, is there a new message" asks
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "Robin, is there a new message", true, Some(0.0), 0.0));
+        assert!(looks(&o).iter().any(|h| matches!(h, Hook::Ask { question: Some(_), .. })));
+    }
+
+    #[test]
+    fn while_drawing_board_questions_stay_with_the_drawing() {
+        use crate::look::Hook;
+        for line in ["Robin, which step comes after checkout", "Robin, is there a step for refunds", "Robin, when the payment fails add an arrow to retry"] {
+            let mut e = eng();
+            e.set_drawing(true);
+            let o = e.on_transcript(0.0, &tr(1, line, true, Some(0.0), 0.0));
+            assert!(!looks(&o).iter().any(|h| matches!(h, Hook::Ask { question: Some(_), .. })), "{line}");
+            assert_eq!(requests(&o).len(), 1, "{line}");
+        }
+    }
+
+    #[test]
+    fn after_a_bare_wake_word_a_failure_is_shown() {
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "Robin.", true, Some(0.0), 0.0));
+        let o = e.on_transcript(1000.0, &tr(2, "banana", true, Some(1000.0), 1000.0));
+        assert_eq!(last_presence(&o), (PresenceState::Error, Some(CAN_DO.into())));
+    }
+
+    #[test]
+    fn ignored_records_say_why() {
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "lunch was good", true, None, 0.0));
+        assert_eq!(audits(&o)[0]["reason"], "not_addressed");
+        assert_eq!(audits(&o)[0]["woke"], false);
+        assert!(audits(&o)[0].get("text").is_none());
+        let o = e.on_transcript(5000.0, &tr(2, "Robin, open Frobnicator.", true, None, 5000.0));
+        assert_eq!(audits(&o)[0]["reason"], "no_app");
+        assert_eq!(audits(&o)[0]["woke"], true);
+    }
+
+    #[test]
     fn not_a_command_shows_error() {
         let mut e = eng();
-        let o = e.on_transcript(0.0, &tr(1, "Robin, how are you", true, None, 0.0));
+        let o = e.on_transcript(0.0, &tr(1, "Robin, banana", true, None, 0.0));
         assert_eq!(last_presence(&o), (PresenceState::Error, Some(CAN_DO.into())));
         assert_eq!(states(&e.tick(2500.0)), vec![PresenceState::Idle]);
         // partial only: nothing yet
@@ -1313,8 +1512,15 @@ mod tests {
         assert!(matches!(looks(&o)[..], [Hook::Ask { is_final: true, question: Some(_), .. }]));
         assert!(states(&o).contains(&PresenceState::Acting));
         assert!(audits(&o).is_empty(), "not counted as ignored");
-        // no wake word: nothing, also inside the follow-up window
+        // no wake word: in the follow-up window after it acted, a question still counts
         let o = e.on_transcript(1000.0, &tr(2, "where is the search box", true, Some(990.0), 1000.0));
+        assert!(matches!(looks(&o)[..], [Hook::Ask { is_final: true, question: Some(_), .. }]));
+        // room talk that is not a question does not
+        let o = e.on_transcript(2000.0, &tr(3, "lunch was good", true, Some(1990.0), 2000.0));
+        assert!(looks(&o).iter().all(|h| !matches!(h, Hook::Ask { question: Some(_), .. })));
+        // and without any window, nothing
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "where is the search box", true, Some(0.0), 0.0));
         assert!(looks(&o).is_empty());
         let mut e = eng();
         let o = e.on_transcript(0.0, &tr(1, "Where is the search box? Robin said so.", true, Some(0.0), 0.0));
@@ -1352,18 +1558,19 @@ mod tests {
         e.on_transcript(0.0, &tr(1, "Robin.", true, Some(0.0), 0.0));
         let o = e.on_transcript(FOLLOW_MS + 100.0, &tr(2, "Where is the save button?", true, None, FOLLOW_MS + 100.0));
         assert!(looks(&o).is_empty());
-        // nor in the window after a command (no bare wake word)
+        // but in the window after a command it does ("Robin, open WhatsApp" … "what's the last message?")
         let mut e = eng();
         e.on_transcript(0.0, &tr(1, "Robin, open Notes.", true, Some(0.0), 0.0));
-        let o = e.on_transcript(1000.0, &tr(2, "Where is the save button?", true, None, 1000.0));
-        assert!(looks(&o).is_empty());
+        let o = e.on_transcript(1000.0, &tr(2, "Whats the last message?", true, None, 1000.0));
+        assert!(matches!(looks(&o)[..], [Hook::Ask { is_final: true, question: Some(_), .. }]));
+        assert!(states(&o).contains(&PresenceState::Acting));
     }
 
     #[test]
     fn room_talk_while_looking_leaves_the_mark_alone() {
         let mut e = eng();
         e.on_transcript(0.0, &tr(1, "Robin, where is the search box?", true, Some(0.0), 0.0));
-        e.set_look_busy(true);
+        e.set_look_busy(0.0, true);
         // inside the follow-up window, no wake word
         let o = e.on_transcript(500.0, &tr(2, "and then we went home", false, None, 500.0));
         assert!(states(&o).is_empty(), "{o:?}");
@@ -1372,7 +1579,7 @@ mod tests {
         // the wake word still shows
         let o = e.on_transcript(1500.0, &tr(3, "Robin, open Calculator", false, None, 1500.0));
         assert!(!states(&o).is_empty());
-        e.set_look_busy(false);
+        e.set_look_busy(0.0, false);
         let o = e.on_transcript(1600.0, &tr(4, "something else", false, None, 1600.0));
         assert!(states(&o).contains(&PresenceState::Listening), "follow-up window shows again once the answer is up");
     }

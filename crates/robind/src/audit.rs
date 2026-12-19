@@ -34,8 +34,16 @@ pub fn diff(a: Option<f64>, b: Option<f64>) -> Value {
     }
 }
 
-pub fn ignored(t: f64, words: usize) -> Value {
-    json!({"t": t, "kind": "ignored", "words": words})
+/// Why an utterance came to nothing. Flags only, never words.
+pub struct Why {
+    pub reason: &'static str,
+    pub woke: bool,
+    pub follow: bool,
+    pub drawing: bool,
+}
+
+pub fn ignored(t: f64, words: usize, why: &Why) -> Value {
+    json!({"t": t, "kind": "ignored", "words": words, "reason": why.reason, "woke": why.woke, "follow": why.follow, "drawing": why.drawing})
 }
 
 pub struct Timing {
@@ -68,6 +76,9 @@ mod tests {
         assert_eq!(v["ms"]["speech_end_to_heard"], 30.0);
         assert!(v["ms"]["speech_end_to_done"].is_null());
         assert!(v["error"].is_null());
-        assert_eq!(ignored(1.0, 3)["words"], 3);
+        let i = ignored(1.0, 3, &Why { reason: "no_app", woke: true, follow: false, drawing: false });
+        assert_eq!(i["words"], 3);
+        assert_eq!(i["reason"], "no_app");
+        assert_eq!(i["woke"], true);
     }
 }

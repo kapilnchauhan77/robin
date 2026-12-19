@@ -2,8 +2,37 @@ import Foundation
 
 func nowMs() -> Double { Date().timeIntervalSince1970 * 1000.0 }
 
+private let logClock: DateFormatter = {
+    let f = DateFormatter()
+    f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+    return f
+}()
+
 func log(_ s: String) {
-    FileHandle.standardError.write(Data(("[robin] " + s + "\n").utf8))
+    FileHandle.standardError.write(Data(("\(logClock.string(from: Date())) [robin] " + s + "\n").utf8))
+}
+
+/// Started from Finder or `open`, stderr goes nowhere. Then it goes (ours, and robind's, which inherits it) to
+/// ~/Library/Logs/Robin/robin.log, kept under 5 MB by moving it to robin.1.log at launch. Lines carry counts and
+/// timings, never what was said (only the ROBIN_TRACE flags print text).
+enum LogFile {
+    static func redirectStderr() {
+        guard isatty(STDERR_FILENO) == 0 else { return }
+        let fm = FileManager.default
+        let dir = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Robin")
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent("robin.log")
+        if let size = (try? fm.attributesOfItem(atPath: url.path))?[.size] as? Int, size > 5_000_000 {
+            let old = dir.appendingPathComponent("robin.1.log")
+            try? fm.removeItem(at: old)
+            try? fm.moveItem(at: url, to: old)
+        }
+        let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_APPEND, 0o600)
+        guard fd >= 0 else { return }
+        dup2(fd, STDERR_FILENO)
+        close(fd)
+        log("Robin started")
+    }
 }
 
 func wordCount(_ s: String) -> Int {

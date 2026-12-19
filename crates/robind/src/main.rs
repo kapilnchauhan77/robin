@@ -282,7 +282,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     loop {
         spawn_jobs(&mut look, &pool, &ev_tx);
-        engine.set_look_busy(look.busy());
+        engine.set_look_busy(now_ms(), look.busy());
         let alone_at = alone_since.map(|t| t + ALONE_EXIT_MS);
         let deadline = [engine.next_deadline(), look.next_deadline(), pool.idle_deadline(), alone_at, pid_check_at].into_iter().flatten().reduce(f64::min);
         let sleep = match deadline {

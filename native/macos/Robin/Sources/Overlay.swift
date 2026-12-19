@@ -313,7 +313,7 @@ final class Card {
     private let effect = NSVisualEffectView()
     private let text = NSTextField(wrappingLabelWithString: "")
     private var gen = 0
-    private let maxW: CGFloat = 460
+    private let maxW: CGFloat = 520
     /// Areas the card must not cover (the marks).
     var avoid: [CGRect] = []
     private var current: (String, Bool)?
@@ -336,7 +336,7 @@ final class Card {
         var font = NSFont.systemFont(ofSize: 14, weight: .medium)
         if let d = font.fontDescriptor.withDesign(.rounded), let f = NSFont(descriptor: d, size: 14) { font = f }
         text.font = font
-        text.maximumNumberOfLines = 3
+        text.maximumNumberOfLines = Card.maxLines
         text.lineBreakMode = .byWordWrapping
         text.cell?.truncatesLastVisibleLine = true
         effect.addSubview(text)
@@ -351,7 +351,10 @@ final class Card {
         return (s, pillTop - 30 - 8)
     }
 
-    /// Size for the text: wraps at the maximum width, at most 3 lines.
+    /// A read or summarized answer runs to several lines.
+    static let maxLines = 10
+
+    /// Size for the text: wraps at the maximum width, at most `maxLines` lines (the last one ends in … when cut).
     private func size(_ s: String) -> NSSize {
         let inner = maxW - 32
         let bounds = NSRect(x: 0, y: 0, width: inner, height: 1000)
@@ -359,7 +362,7 @@ final class Card {
         if one.width <= inner { return NSSize(width: ceil(one.width), height: ceil(one.height)) }
         let wrapped = text.cell?.cellSize(forBounds: bounds) ?? .zero
         let lineH = ceil(one.height)
-        return NSSize(width: inner, height: min(ceil(wrapped.height), lineH * 3))
+        return NSSize(width: inner, height: min(ceil(wrapped.height), lineH * CGFloat(Card.maxLines)))
     }
 
     /// Under the presence mark, unless that covers a mark: then at the bottom of the screen.
@@ -390,12 +393,14 @@ final class Card {
     }
 
     func show(_ s: String, ttlMs: Double, error: Bool) {
-        guard top() != nil else { return }
+        guard top() != nil else { log("card dropped: no screen"); return }
         gen += 1
         let g = gen
         current = (s, error)
         layout(s, error: error)
         panel.orderFrontRegardless()
+        let f = panel.frame
+        log("card shown chars=\(s.count) at \(Int(f.minX)),\(Int(f.minY)) \(Int(f.width))x\(Int(f.height)) ttl=\(Int(ttlMs))ms")
         isShowing = true
         onVisibility?()
         NSAnimationContext.runAnimationGroup { c in
@@ -412,6 +417,7 @@ final class Card {
         gen += 1
         let g = gen
         if isShowing {
+            log("card hidden")
             isShowing = false
             onVisibility?()
         }

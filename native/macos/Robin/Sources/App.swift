@@ -4,6 +4,7 @@ import ApplicationServices
 @main
 struct RobinMain {
     @MainActor static func main() {
+        LogFile.redirectStderr()
         let app = NSApplication.shared
         let delegate = AppController()
         app.delegate = delegate

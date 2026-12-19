@@ -37,8 +37,17 @@ const TELLS: &[&str] = &[
 pub fn is_room_talk(rest: &str) -> bool {
     let mut w = rest.split_whitespace();
     let (Some(first), Some(_)) = (w.next(), w.next()) else { return false };
-    TELLS.contains(&first) && crate::diagram::trigger::parse(rest).is_none()
+    if crate::diagram::trigger::parse(rest).is_some() {
+        return false;
+    }
+    TELLS.contains(&first) || DESCRIBES.contains(&first)
 }
+
+/// Present-tense words that describe Robin ("Robin keeps mishearing me", "Robin can't hear me").
+const DESCRIBES: &[&str] = &[
+    "keeps", "cant", "cannot", "isnt", "doesnt", "didnt", "wont", "always", "sucks", "needs", "seems", "hates",
+    "likes",
+];
 
 /// The wake word counts at the start of the utterance or at the start of its LAST sentence only: the recogniser
 /// sometimes joins the tail of room talk ("By the way.") onto a command. Returns the raw text before the wake

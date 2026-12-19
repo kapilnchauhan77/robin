@@ -68,19 +68,24 @@ final class Ears: @unchecked Sendable {
     private var lastEndSeen: Double?
     private var finalizedUtterance = 0
     /// The recogniser closes an utterance only after about 1.5 s of quiet. After this much quiet following speech the
-    /// analyzer is told to finalise at once, so the final text (which quit needs) arrives about 0.4 s after the
-    /// speaker stops. A wake word with nothing after it waits longer: the command usually follows a short pause.
-    private let finalizeAfterMs: Double = Double(ProcessInfo.processInfo.environment["ROBIN_FINALIZE_MS"] ?? "") ?? 350
+    /// analyzer is told to finalise at once, so the final text (which quit needs) arrives soon after the speaker
+    /// stops. Not sooner: a finalise freezes the text, and a short pause inside a sentence then locks in words the
+    /// recogniser would have corrected from what came next. A wake word with nothing after it waits longer: the command usually follows a short pause.
+    private let finalizeAfterMs: Double = Double(ProcessInfo.processInfo.environment["ROBIN_FINALIZE_MS"] ?? "") ?? 600
     private let finalizeWakeOnlyMs: Double = 1000
     /// Text of the shape "Robin open Calculator": wake word, verb, a target that is not an unfinished article.
-    private let finalizeCommandMs: Double = Double(ProcessInfo.processInfo.environment["ROBIN_FINALIZE_CMD_MS"] ?? "") ?? 250
+    private let finalizeCommandMs: Double = Double(ProcessInfo.processInfo.environment["ROBIN_FINALIZE_CMD_MS"] ?? "") ?? 400
 
     /// Quit and close lose unsaved state, so they wait longer for the rest of the sentence. So does a question about
     /// the screen ("Robin, where is the… export button"): cut short, it asks about the wrong thing.
     private let finalizeQuitMs: Double = Double(ProcessInfo.processInfo.environment["ROBIN_FINALIZE_QUIT_MS"] ?? "") ?? 700
-    private let finalizeQuestionMs: Double = 700
+    private let finalizeQuestionMs: Double = 900
     private static let quitVerbs: Set<String> = ["quit", "close", "quick", "quiz"]
-    private static let questionWords: Set<String> = ["where", "wheres", "show", "point", "what", "whats", "how", "find", "help", "highlight", "circle"]
+    private static let questionWords: Set<String> = [
+        "where", "wheres", "show", "point", "what", "whats", "how", "find", "help", "highlight", "circle",
+        "read", "summarize", "summarise", "sum", "explain", "describe", "translate", "tell", "who", "whos", "which",
+        "when", "why", "is", "are", "any", "do", "did", "check", "look",
+    ]
     private static let fillers: Set<String> = ["please", "can", "could", "would", "will", "you", "so", "um", "uh"]
 
     private static func words(_ text: String) -> [String] {
@@ -116,6 +121,9 @@ final class Ears: @unchecked Sendable {
         guard let last = w.last, last == "robin" || last == "robyn" else { return false }
         return w.dropLast().allSatisfy { ["hey", "ok", "okay"].contains($0) }
     }
+    private var micStartedAt = Date.distantPast
+    /// Off by default: with it on, the mic went deaf after the engine restarted itself (20 Dec). ROBIN_VOICE_PROCESSING=1 turns it on.
+    private var voiceProcessing = ProcessInfo.processInfo.environment["ROBIN_VOICE_PROCESSING"] == "1"
     private var sentEnd: Double?
     private var flowing = false           // true once a buffer has arrived since the last (re)start
     private var lastRestart = Date.distantPast
@@ -182,9 +190,30 @@ final class Ears: @unchecked Sendable {
         set.contains { $0.identifier(.bcp47) == loc.identifier(.bcp47) }
     }
 
-    /// Checks the en-US speech model (downloads it if needed), then builds analyzer + reader and keeps them on self.
+    /// English for the region set in System Settings (en-IN for India, en-GB for the UK) when the recogniser has
+    /// it, else en-US. ROBIN_LOCALE overrides (e.g. "en-US").
+    private func speechLocale() async -> Locale {
+        let us = Locale(identifier: "en-US")
+        if let s = ProcessInfo.processInfo.environment["ROBIN_LOCALE"], !s.isEmpty { return Locale(identifier: s) }
+        guard let region = Locale.current.region else { return us }
+        let want = Locale(languageCode: .english, languageRegion: region)
+        let supported = await DictationTranscriber.supportedLocales
+        return supported.first { $0.identifier(.bcp47) == want.identifier(.bcp47) } ?? us
+    }
+
+    /// Checks the speech model (downloads it if needed), then builds analyzer + reader and keeps them on self.
     private func prepareAnalyzer() async -> Bool {
-        let loc = Locale(identifier: "en-US")
+        let loc = await speechLocale()
+        if await prepareAnalyzer(loc) { return true }
+        // The region's model could not be had (offline, download failed): en-US, as before.
+        let us = Locale(identifier: "en-US")
+        guard loc.identifier(.bcp47) != us.identifier(.bcp47) else { return false }
+        log("falling back to en-US")
+        return await prepareAnalyzer(us)
+    }
+
+    private func prepareAnalyzer(_ loc: Locale) async -> Bool {
+        log("speech locale \(loc.identifier(.bcp47))")
         // DictationTranscriber, not SpeechTranscriber: only it honours AnalysisContext.contextualStrings
         // (measured: "Excalidraw" heard as "Excalidra"/"Excalibur" by SpeechTranscriber with or without context).
         let tr = DictationTranscriber(locale: loc, preset: .progressiveShortDictation)
@@ -411,8 +440,14 @@ final class Ears: @unchecked Sendable {
         configObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: e, queue: nil
         ) { [weak self] _ in
+            guard let self else { return }
+            // Starting the engine with voice processing posts a change of its own: not a new device.
+            if Date().timeIntervalSince(self.lock.withLock { self.micStartedAt }) < 1.5 {
+                log("audio configuration changed (own start, ignored)")
+                return
+            }
             log("audio configuration changed")
-            self?.scheduleMicRebuild()
+            self.scheduleMicRebuild()
         }
         installTapAndStart()
     }
@@ -429,7 +464,10 @@ final class Ears: @unchecked Sendable {
         guard let e = engine else { return }
         let inFmt = e.inputNode.outputFormat(forBus: 0)
         lock.lock()
-        if inFmt.sampleRate > 0, let f = format { converter = AVAudioConverter(from: inFmt, to: f) }
+        if inFmt.sampleRate > 0, let f = format, let c = AVAudioConverter(from: inFmt, to: f) {
+            if inFmt.channelCount > 1 && f.channelCount == 1 { c.channelMap = [0] }
+            converter = c
+        }
         lock.unlock()
     }
 
@@ -440,12 +478,27 @@ final class Ears: @unchecked Sendable {
         let input = e.inputNode
         input.removeTap(onBus: 0)
         e.stop()
+        // Apple's voice processing: echo cancellation and noise suppression, so the recogniser hears the speaker
+        // and less of the room and the speakers. Other audio is ducked as little as macOS allows. Opt-in
+        // (ROBIN_VOICE_PROCESSING=1), and off for good if the engine will not start with it.
+        if voiceProcessing && !input.isVoiceProcessingEnabled {
+            do {
+                try input.setVoiceProcessingEnabled(true)
+                input.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: false, duckingLevel: .min)
+                log("voice processing on")
+            } catch {
+                voiceProcessing = false
+                log("voice processing unavailable: \(error.localizedDescription)")
+            }
+        }
         let inFmt = input.outputFormat(forBus: 0)
         lock.lock(); let f = format; lock.unlock()
         guard inFmt.sampleRate > 0, inFmt.channelCount > 0, let f, let conv = AVAudioConverter(from: inFmt, to: f) else {
             log("no usable input device"); onStatus?("No microphone")
             retryMic(gen); return
         }
+        // Voice processing can give several channels with the processed voice on the first: take that one.
+        if inFmt.channelCount > 1 && f.channelCount == 1 { conv.channelMap = [0] }
         lock.lock(); converter = conv; flowing = false; lock.unlock()
         input.installTap(onBus: 0, bufferSize: 1024, format: inFmt) { [self] buf, _ in
             if isPaused { return }
@@ -458,11 +511,20 @@ final class Ears: @unchecked Sendable {
             let c = converter, fm = format
             let first = !flowing; flowing = true
             lock.unlock()
-            if first { onStatus?("Listening") }
+            if first { onStatus?("Listening"); log("mic audio flowing") }
             if let c, let fm, let out = convert(buf, c, fm) { yield(out) }
         }
         e.prepare()
-        do { try e.start(); log("mic started") }
+        lock.withLock { micStartedAt = Date() }
+        do { try e.start(); lock.withLock { micStartedAt = Date() }; log("mic started (\(Int(inFmt.sampleRate)) Hz, \(inFmt.channelCount) ch)") }
+        catch where voiceProcessing {
+            log("engine start failed with voice processing, retrying without: \(error.localizedDescription)")
+            voiceProcessing = false
+            input.removeTap(onBus: 0)
+            try? input.setVoiceProcessingEnabled(false)
+            installTapAndStart()
+            return
+        }
         catch {
             log("engine start failed: \(error.localizedDescription)")
             onStatus?("Microphone unavailable")

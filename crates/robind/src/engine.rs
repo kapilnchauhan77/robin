@@ -62,6 +62,10 @@ struct Utt {
     /// First `t_speech_end` received after the candidate text was set.
     cand_se: Option<f64>,
     heard_label: Option<String>,
+    /// Mirrors the drawing's view of this utterance as talk: the speech-end time of its latest text. Without a final
+    /// for COMMIT_LATE_MS after it, the drawing already took the text as talk.
+    talk_text: String,
+    talk_se: Option<f64>,
 }
 
 struct Pending {
@@ -168,6 +172,33 @@ fn board_intent(cmd: &str, labels: &[String]) -> Option<BoardIntent> {
     let names_shape = labels.iter().any(|l| l.len() >= 3 && has_words(c, l));
     let names_noun = c.split_whitespace().any(|w| BOARD_NOUNS.contains(&w));
     (DRAW_VERBS.contains(&first) || names_shape || (POINT_VERBS.contains(&first) && names_noun)).then_some(BoardIntent::Draw)
+}
+
+/// Drawing verbs that make an order of words not said to Robin, while drawing. Narrower than DRAW_VERBS: "make sure",
+/// "call me" and "move on" are talk.
+const TALK_DRAW_VERBS: &[&str] = &["draw", "rename", "erase", "highlight", "unlink", "disconnect"];
+/// These are orders only when they name something on the board or a shape: "add a box for payments", "connect login
+/// to home". "Add Sarah to the invite" and "remove him from the thread" are talk.
+const TALK_SHAPE_VERBS: &[&str] = &["add", "connect", "link", "remove", "delete", "label", "insert"];
+const SHAPE_NOUNS: &[&str] = &[
+    "box", "boxes", "node", "nodes", "arrow", "arrows", "shape", "shapes", "circle", "circles", "square", "rectangle",
+    "line", "lines", "step", "steps", "group", "title", "diagram", "board",
+];
+
+/// While drawing, words not said to Robin that are still an order for the board: "draw a circle", "let's draw a
+/// mouse", "connect login to home". `norm`: the normalised utterance. `labels`: the board's labels, normalised.
+fn talk_request(norm: &str, labels: &[String]) -> Option<String> {
+    let mut c = strip_lead(norm);
+    for p in ["lets ", "let us ", "go ahead and ", "i want you to ", "now "] {
+        if let Some(r) = c.strip_prefix(p) {
+            c = strip_lead(r);
+        }
+    }
+    let mut w = c.split_whitespace();
+    let first = w.next()?;
+    w.next()?;
+    let names_shape = c.split_whitespace().any(|x| SHAPE_NOUNS.contains(&x)) || labels.iter().any(|l| l.len() >= 3 && has_words(c, l));
+    (TALK_DRAW_VERBS.contains(&first) || (TALK_SHAPE_VERBS.contains(&first) && names_shape)).then(|| c.to_string())
 }
 
 /// How long a finished action's audit record may wait for its utterance's speech-end time.
@@ -299,6 +330,8 @@ impl Engine {
                 cand_heard: t.t_heard,
                 cand_se: None,
                 heard_label: None,
+                talk_text: String::new(),
+                talk_se: None,
             });
         }
         let norm = normalize(&t.text);
@@ -325,6 +358,14 @@ impl Engine {
         let u = self.utt.as_mut().unwrap();
         if u.closed {
             return out;
+        }
+        // The drawing took this text as talk already (no final came in time): an order in it must not be drawn twice.
+        let late_talk = u.talk_se.is_some_and(|se| now + 100.0 >= se + crate::diagram::COMMIT_LATE_MS);
+        if t.text != u.talk_text {
+            u.talk_text = t.text.clone();
+            u.talk_se = t.t_speech_end;
+        } else if u.talk_se.is_none() {
+            u.talk_se = t.t_speech_end;
         }
         if let Some(se) = t.t_speech_end {
             // The first speech-end time after an action was dispatched belongs to its timing. Never overwritten.
@@ -367,6 +408,8 @@ impl Engine {
         }
         let mut dispatch = false;
         let mut request: Option<String> = None;
+        // A request from words not said to Robin: it must not open the follow-up window, or room talk could open apps.
+        let mut talk_req = false;
         let mut restart = false;
         if u.for_robin && !u.acted {
             let cmd = wake_rest.unwrap_or(norm);
@@ -377,6 +420,9 @@ impl Engine {
                 crate::diagram::trigger::parse(&cmd)
                     .or_else(|| (self.drawing && matches!(cmd.as_str(), "stop" | "stop it" | "thats enough")).then_some(crate::diagram::DiagramCmd::Stop))
                     .or_else(|| (board == Some(BoardIntent::Clear)).then_some(crate::diagram::DiagramCmd::Clear))
+            } else if self.drawing && crate::diagram::trigger::is_exit(&cmd) {
+                // In the follow-up window after a command, a way out still ends the drawing.
+                Some(crate::diagram::DiagramCmd::Stop)
             } else {
                 None
             };
@@ -430,12 +476,29 @@ impl Engine {
             dispatch = !restart && t.is_final && u.cand.as_ref().is_some_and(|c| c.is_exact() || !matches!(c, Resolved::QuitApp { .. }));
             // While drawing, anything else said to Robin is an instruction for the drawing ("Robin, add a box
             // called Payments", "Robin, connect Payments to Orders"). Look questions and "clear" were taken above.
-            if self.drawing && t.is_final && !dispatch && !restart && !is_diagram && !u.acted && (woke || u.wake_follow) && !asks_nothing(&cmd) {
-                u.acted = true;
-                request = Some(cmd);
+            if self.drawing && t.is_final && !dispatch && !restart && !is_diagram && !u.acted && !asks_nothing(&cmd) {
+                // In the follow-up window without the wake word, only an order with a drawing verb counts.
+                let addressed = woke || u.wake_follow;
+                let text = if addressed { Some(cmd) } else { talk_request(&cmd, &self.board_labels).filter(|_| !late_talk) };
+                if text.is_some() {
+                    u.acted = true;
+                    talk_req = !addressed;
+                    request = text;
+                }
             }
         } else if u.for_robin && u.acted {
             self.follow.touch(now);
+        } else if self.drawing && t.is_final && !u.acted {
+            // Not said to Robin, while drawing. A clear way out ends the drawing ("get out of drawing mode"), and an
+            // order that starts with a drawing verb is a request ("draw a circle", "let's add a box for payments").
+            if crate::diagram::trigger::is_exit(&norm) {
+                u.acted = true;
+                out.push(Out::Diagram(crate::diagram::DiagramCmd::Stop));
+            } else if let Some(text) = talk_request(&norm, &self.board_labels).filter(|_| !late_talk) {
+                u.acted = true;
+                talk_req = true;
+                request = Some(text);
+            }
         }
         if dispatch {
             self.dispatch(now, &mut out);
@@ -448,7 +511,9 @@ impl Engine {
             self.send_action(now, "restart_app", "Robin", "Restarting Robin".into(), Ok(Action::RestartApp), se, heard, &mut out);
         }
         if let Some(text) = request {
-            self.follow.touch(now);
+            if !talk_req {
+                self.follow.touch(now);
+            }
             presence(&mut out, &mut self.idle_at, PresenceState::Heard, Some(DRAWING_REQUEST.into()));
             out.push(Out::DiagramRequest { text, speech_end: t.t_speech_end });
         }
@@ -1320,10 +1385,36 @@ mod tests {
         // talk without the wake word is not a request
         let o = e.on_transcript(60_000.0, &tr(6, "and then the API writes to Postgres", true, Some(59_900.0), 60_000.0));
         assert!(requests(&o).is_empty());
-        // "Robin, stop" alone stops the drawing; fillers ask nothing
-        let o = e.on_transcript(70_000.0, &tr(7, "Robin, stop.", true, Some(69_900.0), 70_000.0));
+        // ...but an order with a drawing verb is, and a way out ends the drawing without the wake word
+        let o = e.on_transcript(62_000.0, &tr(60, "Draw circle.", true, Some(61_900.0), 62_000.0));
+        assert_eq!(requests(&o), vec!["draw circle"]);
+        assert!(e.addressed(60));
+        let o = e.on_transcript(63_000.0, &tr(61, "OK, let's draw a mouse", true, Some(62_900.0), 63_000.0));
+        assert_eq!(requests(&o), vec!["draw a mouse"]);
+        let o = e.on_transcript(64_000.0, &tr(62, "make sure the API is fast", true, Some(63_900.0), 64_000.0));
+        assert!(requests(&o).is_empty());
+        for (i, t) in ["Add Sarah to the invite.", "Link is in the chat.", "Remove him from the thread.", "Delete that email later."].iter().enumerate() {
+            let o = e.on_transcript(64_100.0 + i as f64, &tr(62_000 + i as i64, t, true, Some(64_000.0), 64_100.0 + i as f64));
+            assert!(requests(&o).is_empty(), "{t}");
+        }
+        let o = e.on_transcript(64_200.0, &tr(62_100, "Add a box for payments.", true, Some(64_100.0), 64_200.0));
+        assert_eq!(requests(&o), vec!["add a box for payments"]);
+        // a request without the wake word does not open the follow-up window: "open Calculator" after it is talk
+        let o = e.on_transcript(64_300.0, &tr(62_200, "open Calculator", true, Some(64_250.0), 64_300.0));
+        assert!(actions(&o).is_empty());
+        // the drawing took a late text as talk already: its final is not drawn again as a request
+        e.on_transcript(64_400.0, &tr(62_300, "Draw a square", false, Some(64_400.0), 64_400.0));
+        let o = e.on_transcript(66_000.0, &tr(62_300, "Draw a square.", true, Some(64_400.0), 66_000.0));
+        assert!(requests(&o).is_empty());
+        let o = e.on_transcript(64_500.0, &tr(62_400, "Get out of", false, None, 64_500.0));
+        assert!(!o.contains(&Out::Diagram(crate::diagram::DiagramCmd::Stop)));
+        let o = e.on_transcript(65_000.0, &tr(62_400, "Get out of drawing mode.", true, Some(64_900.0), 65_000.0));
         assert!(o.contains(&Out::Diagram(crate::diagram::DiagramCmd::Stop)));
-        let o = e.on_transcript(80_000.0, &tr(8, "Robin, um.", true, Some(79_900.0), 80_000.0));
+        assert!(requests(&o).is_empty());
+        // "Robin, stop" alone stops the drawing; fillers ask nothing
+        let o = e.on_transcript(70_000.0, &tr(70_000, "Robin, stop.", true, Some(69_900.0), 70_000.0));
+        assert!(o.contains(&Out::Diagram(crate::diagram::DiagramCmd::Stop)));
+        let o = e.on_transcript(80_000.0, &tr(80_000, "Robin, um.", true, Some(79_900.0), 80_000.0));
         assert!(requests(&o).is_empty());
     }
 

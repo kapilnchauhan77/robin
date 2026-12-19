@@ -241,7 +241,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(kind) = look_kind(&m) {
                         eprintln!("robind: {kind}");
                     }
-                    // While drawing, the mark rests on "Drawing…" instead of disappearing.
+                    // While drawing, the mark rests on its drawing label instead of disappearing.
                     let m = match m {
                         robind::ipc::Outgoing::Presence { state: robind::ipc::PresenceState::Idle, .. }
                             if dg.active.load(std::sync::atomic::Ordering::SeqCst) =>
@@ -337,7 +337,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         pid_check_at = None;
                         // A new app numbers its utterances from the start: what the drawing heard so far goes now.
                         let _ = dg.tx.send(DgIn::Reset);
-                        // The app forgot the mark when it went away: while drawing, show "Drawing…" again.
+                        // The app forgot the mark when it went away: while drawing, show its drawing label again.
                         if dg.active.load(std::sync::atomic::Ordering::SeqCst) {
                             let p = robind::ipc::Outgoing::Presence {
                                 state: robind::ipc::PresenceState::Drawing,

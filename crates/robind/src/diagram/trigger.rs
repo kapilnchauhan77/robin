@@ -93,13 +93,32 @@ pub fn parse(norm: &str) -> Option<DiagramCmd> {
     let s = w.join(" ");
     if START.contains(&s.as_str()) {
         Some(DiagramCmd::Start { topic: None })
-    } else if STOP.contains(&s.as_str()) {
+    } else if STOP.contains(&s.as_str()) || is_exit(&s) {
         Some(DiagramCmd::Stop)
     } else if misheard {
         None
     } else {
         topic(&w).map(|t| DiagramCmd::Start { topic: Some(t) })
     }
+}
+
+/// Ways out of drawing mode besides STOP: "get out of drawing mode", "exit drawing", "turn off drawing mode", "we're
+/// done with the diagram". The whole text must be the phrase, so talk that only mentions drawing does not end it.
+pub fn is_exit(norm: &str) -> bool {
+    const VERBS: &[&str] = &[
+        "get out of", "get me out of", "take me out of", "exit", "exit out of", "leave", "quit", "stop", "end", "close",
+        "finish", "turn off", "switch off", "cancel", "done with", "done", "im done with", "im done", "were done with",
+        "were done", "we are done with", "i am done with",
+    ];
+    const THINGS: &[&str] = &[
+        "drawing", "drawing mode", "the drawing", "the drawing mode", "a drawing mode", "draw mode", "the draw mode",
+        "diagram", "the diagram", "diagram mode", "the diagram mode", "diagramming", "the board", "board",
+    ];
+    let s = strip_fillers(norm).join(" ");
+    if STOP.contains(&s.as_str()) || matches!(s.as_str(), "drawing mode off" | "drawing off" | "no more drawing") {
+        return true;
+    }
+    VERBS.iter().any(|v| s.strip_prefix(v).and_then(|r| r.strip_prefix(' ')).is_some_and(|r| THINGS.contains(&r)))
 }
 
 /// While drawing: words that clear the board ("Robin, clear the board", "Robin, clear it", "Robin, clear").
@@ -123,6 +142,24 @@ mod tests {
     }
     fn start(t: Option<&str>) -> Option<DiagramCmd> {
         Some(DiagramCmd::Start { topic: t.map(str::to_string) })
+    }
+
+    #[test]
+    fn ways_out_of_drawing_mode() {
+        for t in [
+            "Robin, get out of drawing mode.", "Robin, exit drawing mode", "Robin, exit drawing", "Robin, leave drawing mode",
+            "Robin, turn off drawing mode", "Robin, I'm done with the diagram", "Robin, we're done drawing",
+            "Robin, quit drawing", "Robin, close the board", "Robin, end drawing mode please",
+        ] {
+            assert_eq!(cmd(t), Some(DiagramCmd::Stop), "{t}");
+        }
+        for t in ["get out of drawing mode", "exit drawing", "stop drawing now"] {
+            assert!(is_exit(&normalize(t)), "{t}");
+        }
+        // talk that only mentions drawing
+        for t in ["the drawing mode is stuck", "get out of the car", "exit the app", "we are done with the drawing of the plan", "stop"] {
+            assert!(!is_exit(&normalize(t)), "{t}");
+        }
     }
 
     #[test]

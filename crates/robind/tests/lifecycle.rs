@@ -120,7 +120,7 @@ fn labels(p: &[Value]) -> Vec<String> {
 /// Starts drawing and waits for the session's warm-up turns.
 fn start_drawing(d: &Daemon, s: &mut UnixStream, got: &mut Vec<Value>) {
     send(s, said(1, "Robin, start a diagram."));
-    assert!(wait_for(s, got, 5.0, |g| labels(g).iter().any(|l| l == "Drawing…")), "{got:?}");
+    assert!(wait_for(s, got, 5.0, |g| labels(g).iter().any(|l| l == "Drawing… (say “stop drawing” to end)")), "{got:?}");
     assert!(wait_model(d, 10.0, |m| m.iter().any(|t| t.starts_with("(Warm-up"))), "no warm-up");
     std::thread::sleep(Duration::from_millis(300));
 }

@@ -48,9 +48,9 @@ pub const PREWARM_TURNS: u32 = 10;
 const MAX_FAILURES: u32 = 3;
 const RECENT_PIECES: usize = 4;
 
-pub const DRAWING_LABEL: &str = "Drawing…";
+pub const DRAWING_LABEL: &str = "Drawing… (say “stop drawing” to end)";
 /// The resting label once three turns in a row drew nothing on an empty board: the user should know it listens.
-pub const HINT_LABEL: &str = "Drawing… (say what to draw)";
+pub const HINT_LABEL: &str = "Say what to draw, or “stop drawing”";
 /// How long "Drew 3 shapes" / "Nothing to draw yet" stays before the resting label comes back.
 const TURN_LABEL_MS: f64 = 2500.0;
 /// Turns that drew nothing on an empty board before the hint shows.

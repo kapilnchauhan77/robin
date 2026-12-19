@@ -103,7 +103,7 @@ pub enum PresenceState {
     Acting,
     Done,
     Error,
-    /// Diagram mode is on: a calm mark with the label "Drawing…".
+    /// Diagram mode is on: a calm mark with the label "Drawing… (say “stop drawing” to end)".
     Drawing,
 }
 

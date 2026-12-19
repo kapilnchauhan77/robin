@@ -22,9 +22,10 @@ Recorded speech (macOS `say`), fed at real-time pace through the real app and da
   - Speech end → Calculator running: p50 263 to 315 ms, p95 370 to 392 ms, max 392 ms.
   - Speech end → Calculator quit: p50 295 to 300 ms, p95 305 to 315 ms, max 315 ms.
   - Before (same files, same build without the changes below): open p50 313 ms and max 593 ms, quit about 1.8 s.
-- **Six voices** (Daniel, Samantha, Karen, Moira, Rishi, Tessa; open and quit with "Robin", "Hey Robin", "Okay Robin"): open p50 0.36 to 0.39 s, quit p50 0.29 to 0.39 s. The commands that failed were misheard verbs or app names ("could Calculator", "quit texted"), not slow ones.
+- **Six voices** (Daniel, Samantha, Karen, Moira, Rishi, Tessa; open and quit with "Robin", "Hey Robin", "Okay Robin"): open p50 0.36 to 0.39 s (measured before the quit delay went to 550 ms). The commands that failed were misheard verbs or app names ("could Calculator", "quit texted"), not slow ones.
+- **Quit pause trap** (`scripts/make-quit-traps.py`: wav of "Robin, quit Calculator", a pause, "and then come eat with us"): no quit at 300 and 450 ms pauses, quit at 600 ms.
 - **Trap test** (44 s). Robin did nothing for "close calculator" in the follow-up window, "Robin, quit Calculator and then come eat with us" and "Robin said open Chess". "Robin." then "Open Chess." as separate utterances opened Chess, and no longer waits 2.4 s for the final.
 
-What made it fast: the app asks the speech analyzer to finalise after 250 to 350 ms of quiet instead of waiting for its own 1.5 s endpoint, the model is preloaded before the first command, the debounce on an exact partial is 100 ms, and the vocabulary now includes phrases like "Robin, quit" so "quit" is heard more often. See `docs/PROTOCOL.md` for the rules.
+What made it fast: the app asks the speech analyzer to finalise after 250 ms (open), 350 ms (other text) or 550 ms (quit) of quiet instead of waiting for its own 1.5 s endpoint, the model is preloaded before the first command, the debounce on an exact partial is 100 ms, and the vocabulary now includes phrases like "Robin, quit" so "quit" is heard more often. See `docs/PROTOCOL.md` for the rules.
 
 Not yet tested: the live microphone (permission prompt, device changes, real voices, room noise).

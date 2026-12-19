@@ -64,6 +64,15 @@ final class Ears: @unchecked Sendable {
     /// Text of the shape "Robin open Calculator": wake word, verb, a target that is not an unfinished article.
     private let finalizeCommandMs: Double = Double(ProcessInfo.processInfo.environment["ROBIN_FINALIZE_CMD_MS"] ?? "") ?? 250
 
+    /// Quit and close lose unsaved state, so they wait longer for the rest of the sentence.
+    private let finalizeQuitMs: Double = Double(ProcessInfo.processInfo.environment["ROBIN_FINALIZE_QUIT_MS"] ?? "") ?? 550
+    private static let quitVerbs: Set<String> = ["quit", "close", "quick", "quiz"]
+    private static func isQuitShaped(_ text: String) -> Bool {
+        var w = text.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init)
+        if let f = w.first, ["hey", "ok", "okay"].contains(f) { w.removeFirst() }
+        return w.count >= 2 && (w[0] == "robin" || w[0] == "robyn") && quitVerbs.contains(w[1])
+    }
+
     private static let verbs: Set<String> = ["open", "launch", "start", "quit", "close", "quick", "quiz"]
     private static func isCommandShaped(_ text: String) -> Bool {
         var w = text.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init)
@@ -248,6 +257,7 @@ final class Ears: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         if finalizeAfterMs > 0, !lastText.isEmpty, finalizedUtterance != utterance, let an = analyzer,
            nowMs() - end >= (Ears.isWakeOnly(lastText) ? finalizeWakeOnlyMs
+                              : Ears.isQuitShaped(lastText) ? finalizeQuitMs
                               : Ears.isCommandShaped(lastText) ? finalizeCommandMs : finalizeAfterMs) {
             finalizedUtterance = utterance
             Task { try? await an.finalize(through: nil) }

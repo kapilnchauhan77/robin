@@ -2,7 +2,7 @@
 //!
 //! Rule that governs everything here: Robin never acts when the user did not ask. A slower action is fine.
 use crate::apps::{normalize, AppIndex};
-use crate::attention::{find_wake, Follow};
+use crate::attention::{find_wake, Follow, FOLLOW_MS};
 use crate::audit::{self, Timing};
 use crate::grammar::{self, Resolved};
 use crate::ipc::{Action, Outgoing, PresenceState, Transcript};
@@ -14,6 +14,18 @@ pub const STABLE_MS: f64 = 200.0;
 pub const IDLE_MS: f64 = 1200.0;
 pub const PENDING_TIMEOUT_MS: f64 = 30_000.0;
 const EPS: f64 = 0.5;
+/// How long an error label stays up.
+const ERROR_MS: f64 = 2500.0;
+
+fn title_case(s: &str) -> String {
+    s.split_whitespace()
+        .map(|w| {
+            let mut c = w.chars();
+            c.next().map_or(String::new(), |f| f.to_uppercase().collect::<String>() + c.as_str())
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Out {
@@ -31,6 +43,8 @@ struct Utt {
     wake_only: bool,
     acted: bool,
     closed: bool,
+    /// A final transcript message arrived for this utterance.
+    final_seen: bool,
     words: usize,
     last_cmd: Option<String>,
     last_change: f64,
@@ -102,9 +116,21 @@ impl Engine {
             out.push(Out::Audit(audit::ignored(now, u.words)));
             if u.for_robin {
                 presence(out, &mut self.idle_at, PresenceState::Idle, None);
+                if u.final_seen && u.wake_only {
+                    // "Robin." on its own: the command comes in the next utterance. Stay visibly listening.
+                    presence(out, &mut self.idle_at, PresenceState::Listening, Some("Listening…".into()));
+                    self.idle_at = Some(now + FOLLOW_MS);
+                } else if u.final_seen && u.woke {
+                    // Addressed to Robin on the final text, but nothing to run: say so. Follow-up room talk stays silent.
+                    let label = match u.last_cmd.as_deref().and_then(grammar::parse) {
+                        Some(p) => format!("No app called {}", title_case(&p.targets[0])),
+                        None => "I can only open and quit apps for now".to_string(),
+                    };
+                    presence(out, &mut self.idle_at, PresenceState::Error, Some(label));
+                    self.idle_at = Some(now + ERROR_MS);
+                }
             }
             if u.for_robin && u.wake_only {
-                // "Robin." on its own: the command comes in the next utterance.
                 self.follow.touch(now);
             }
         }
@@ -138,6 +164,7 @@ impl Engine {
                 wake_only: false,
                 acted: false,
                 closed: false,
+                final_seen: false,
                 words: 0,
                 last_cmd: None,
                 last_change: now,
@@ -162,6 +189,7 @@ impl Engine {
                 }
             }
         }
+        u.final_seen |= t.is_final;
         u.words = t.text.split_whitespace().count();
         u.woke = wake_rest.is_some();
         u.wake_only = wake_rest.as_deref() == Some("");
@@ -184,7 +212,7 @@ impl Engine {
                     && u.last_cmd
                         .as_deref()
                         .is_some_and(|last| cmd.len() > last.len() && cmd.starts_with(last) && !cmd[last.len()..].contains(' '));
-                if glued && resolved.is_none() && !t.is_final {
+                if glued && resolved.as_ref().is_none_or(|r| !r.is_exact()) && !t.is_final {
                     // keep u.cand, u.last_cmd, u.last_change and u.cand_se
                 } else {
                     u.cand = resolved;
@@ -517,7 +545,7 @@ mod tests {
     fn glued_final_that_resolves_to_nothing_does_not_act() {
         let mut e = eng();
         e.on_transcript(0.0, &tr(1, "robin open notes", false, None, 0.0));
-        let o = e.on_transcript(50.0, &tr(1, "Robin, open notesx.", true, Some(40.0), 50.0));
+        let o = e.on_transcript(50.0, &tr(1, "Robin, open notesxyz.", true, Some(40.0), 50.0));
         assert!(actions(&o).is_empty());
     }
 
@@ -626,7 +654,96 @@ mod tests {
         let mut e = eng();
         let o = e.on_transcript(0.0, &tr(1, "Robin, open calculatorcul", true, Some(0.0), 0.0));
         assert!(actions(&o).is_empty());
-        assert_eq!(states(&o), vec![PresenceState::Listening, PresenceState::Idle]);
+        assert_eq!(states(&o), vec![PresenceState::Listening, PresenceState::Idle, PresenceState::Error]);
+    }
+
+    fn last_presence(o: &[Out]) -> (PresenceState, Option<String>) {
+        o.iter()
+            .rev()
+            .find_map(|x| match x {
+                Out::Send(Outgoing::Presence { state, label }) => Some((*state, label.clone())),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn near_miss_names_act_on_final_only() {
+        let mut e = Engine::new(AppIndex::from_entries(vec![AppEntry::new("/System/Applications/Notes.app".into(), Some("com.apple.Notes"))]));
+        // partial with pause: no action
+        e.on_transcript(0.0, &tr(1, "robin open excalidra", false, None, 0.0));
+        e.on_transcript(50.0, &tr(1, "robin open excalidra", false, Some(40.0), 50.0));
+        assert!(actions(&e.tick(1000.0)).is_empty());
+        let o = e.on_transcript(1100.0, &tr(1, "Robin, open Excalidra.", true, Some(40.0), 1100.0));
+        match actions(&o)[..] {
+            [Outgoing::Action { action: Action::OpenUrl { url }, .. }] => assert_eq!(url, "https://excalidraw.com"),
+            ref x => panic!("{x:?}"),
+        }
+        assert!(o.iter().any(|x| matches!(x, Out::Send(Outgoing::Presence { label: Some(l), .. }) if l == "Open Excalidraw")));
+        let o = e.on_transcript(2000.0, &tr(2, "Robin, open Excalibur.", true, None, 2000.0));
+        assert_eq!(actions(&o).len(), 1);
+        let o = e.on_transcript(3000.0, &tr(3, "Robin, open Notez.", true, None, 3000.0));
+        assert!(open_path(actions(&o)[0]).ends_with("Notes.app"));
+        // quit stays exact, short names never fuzzy
+        let o = e.on_transcript(4000.0, &tr(4, "Robin, quit Notez.", true, None, 4000.0));
+        assert!(actions(&o).is_empty());
+        let o = e.on_transcript(5000.0, &tr(5, "Robin, open Note", true, None, 5000.0));
+        assert!(actions(&o).is_empty());
+    }
+
+    #[test]
+    fn wake_word_alone_shows_listening_for_the_window() {
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "Robin.", false, None, 0.0));
+        let o = e.on_transcript(300.0, &tr(1, "Robin.", true, Some(290.0), 300.0));
+        assert_eq!(last_presence(&o), (PresenceState::Listening, Some("Listening…".into())));
+        assert_eq!(e.next_deadline(), Some(8300.0));
+        assert!(states(&e.tick(8000.0)).is_empty());
+        assert_eq!(states(&e.tick(8300.0)), vec![PresenceState::Idle]);
+        // a command in the window replaces it
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "Robin.", true, None, 0.0));
+        let o = e.on_transcript(2000.0, &tr(2, "open notes", true, None, 2000.0));
+        assert_eq!(last_presence(&o).0, PresenceState::Acting);
+    }
+
+    #[test]
+    fn unknown_target_shows_error_then_idle() {
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "Robin, open Frobnicator.", true, None, 0.0));
+        assert!(actions(&o).is_empty());
+        assert_eq!(last_presence(&o), (PresenceState::Error, Some("No app called Frobnicator".into())));
+        assert!(states(&e.tick(2400.0)).is_empty());
+        assert_eq!(states(&e.tick(2500.0)), vec![PresenceState::Idle]);
+        // long names fit in 40 chars
+        let o = e.on_transcript(10_000.0, &tr(2, "Robin, open the extremely long unknown application name here", true, None, 10_000.0));
+        let (_, l) = last_presence(&o);
+        assert!(l.unwrap().chars().count() <= 40);
+    }
+
+    #[test]
+    fn not_a_command_shows_error() {
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "Robin, how are you", true, None, 0.0));
+        assert_eq!(last_presence(&o), (PresenceState::Error, Some("I can only open and quit apps for now".into())));
+        assert_eq!(states(&e.tick(2500.0)), vec![PresenceState::Idle]);
+        // partial only: nothing yet
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "Robin, how are you", false, None, 0.0));
+        assert!(!states(&o).contains(&PresenceState::Error));
+    }
+
+    #[test]
+    fn follow_up_room_talk_and_ignored_stay_silent() {
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "robin open notes", true, None, 0.0));
+        let o = e.on_transcript(3000.0, &tr(2, "how are you", true, None, 3000.0));
+        assert!(!states(&o).contains(&PresenceState::Error));
+        let o = e.on_transcript(3100.0, &tr(3, "open frobnicator", true, None, 3100.0));
+        assert!(!states(&o).contains(&PresenceState::Error));
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "how are you", true, None, 0.0));
+        assert!(states(&o).is_empty());
     }
 
     #[test]

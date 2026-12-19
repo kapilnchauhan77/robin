@@ -111,10 +111,78 @@ fn try_target(verb: Verb, target: &str, index: &AppIndex) -> Option<Resolved> {
             return Some(Resolved::OpenUrl { name: name.into(), url: url.into(), exact: true });
         }
     }
-    index.loose(&target).map(|e| match verb {
-        Verb::Open => Resolved::OpenApp { name: e.name.clone(), path: e.path.clone(), exact: false },
-        Verb::Quit => Resolved::QuitApp { name: e.name.clone(), path: e.path.clone(), exact: false },
-    })
+    if verb == Verb::Open {
+        if let Some((name, url)) = sites::alias(&target) {
+            return Some(Resolved::OpenUrl { name: name.into(), url: url.into(), exact: false });
+        }
+    }
+    if let Some(e) = index.loose(&target) {
+        return Some(match verb {
+            Verb::Open => Resolved::OpenApp { name: e.name.clone(), path: e.path.clone(), exact: false },
+            Verb::Quit => Resolved::QuitApp { name: e.name.clone(), path: e.path.clone(), exact: false },
+        });
+    }
+    if verb == Verb::Open {
+        return near_miss(&target, index);
+    }
+    None
+}
+
+/// Damerau-Levenshtein distance (optimal string alignment) over chars.
+fn distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let c = usize::from(a[i - 1] != b[j - 1]);
+            d[i][j] = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + c);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    d[a.len()][b.len()]
+}
+
+const FUZZY_MIN_LEN: usize = 5;
+
+/// Last resort for `open`: a unique name within 2 edits (and 25% of the longer name). Never acts on a tie.
+fn near_miss(target: &str, index: &AppIndex) -> Option<Resolved> {
+    if target.chars().count() < FUZZY_MIN_LEN {
+        return None;
+    }
+    // Installed apps first so that an app and a site with the same name count once, as an app.
+    let mut cands: Vec<(String, Resolved)> = index
+        .entries()
+        .iter()
+        .map(|e| (e.norm.clone(), Resolved::OpenApp { name: e.name.clone(), path: e.path.clone(), exact: false }))
+        .collect();
+    for (key, name, url) in sites::SITES {
+        if !cands.iter().any(|c| c.0 == *key) {
+            cands.push((key.to_string(), Resolved::OpenUrl { name: (*name).into(), url: (*url).into(), exact: false }));
+        }
+    }
+    let mut scored: Vec<(usize, Resolved)> = cands
+        .into_iter()
+        .filter_map(|(norm, r)| {
+            let d = distance(target, &norm);
+            let longer = target.chars().count().max(norm.chars().count());
+            (d <= 2 && d * 4 <= longer).then_some((d, r))
+        })
+        .collect();
+    scored.sort_by_key(|s| s.0);
+    let best = scored.first()?.0;
+    if scored.get(1).is_some_and(|s| s.0 < best + 2) {
+        return None;
+    }
+    Some(scored.swap_remove(0).1)
 }
 
 /// Resolves a parsed command. On a miss, rescans the app index (throttled) and retries once.
@@ -183,6 +251,38 @@ mod tests {
         assert!(matches!(run("open google docs"), Some(Resolved::OpenUrl { .. })));
         // sites cannot be quit
         assert!(run("quit excalidraw").is_none());
+    }
+
+    #[test]
+    fn near_misses() {
+        let site = |s: &str| matches!(run(s), Some(Resolved::OpenUrl { ref url, .. }) if url == "https://excalidraw.com");
+        assert!(site("open excalidra"));
+        assert!(site("open excalibur"));
+        assert!(site("open excali draw"));
+        assert!(!run("open excalidra").unwrap().is_exact());
+        assert!(matches!(run("open calculater"), Some(Resolved::OpenApp { .. })));
+        assert!(run("quit calculater").is_none());
+        assert!(run("quit excalibur").is_none());
+        assert!(run("open note").is_none()); // under 5 chars
+        assert!(run("open mirror").is_none());
+        assert_eq!(run("open lineer").unwrap().target(), "Linear");
+    }
+
+    #[test]
+    fn near_miss_ambiguous() {
+        let mut i = AppIndex::from_entries(vec![
+            AppEntry::new("/A/Notes.app".into(), None),
+            AppEntry::new("/A/Notez.app".into(), None),
+        ]);
+        let p = parse("open notey").unwrap();
+        assert!(resolve(&p, &mut i).is_none());
+    }
+
+    #[test]
+    fn distance_basics() {
+        assert_eq!(distance("notes", "notez"), 1);
+        assert_eq!(distance("notse", "notes"), 1);
+        assert_eq!(distance("excalidra", "excalidraw"), 1);
     }
 
     #[test]

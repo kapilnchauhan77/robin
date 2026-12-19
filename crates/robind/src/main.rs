@@ -14,6 +14,17 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+/// With no app connected for this long, robind exits: it never outlives its app.
+const ALONE_EXIT_MS: f64 = 5000.0;
+/// How often robind checks that the app that said hello is still running.
+const PID_CHECK_MS: f64 = 1000.0;
+
+/// The process `pid` is gone (not merely someone else's).
+fn pid_gone(pid: i32) -> bool {
+    // SAFETY: kill with signal 0 only checks that the process exists; it sends nothing.
+    unsafe { libc::kill(pid, 0) != 0 && *libc::__error() == libc::ESRCH }
+}
+
 fn now_ms() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
 }
@@ -98,6 +109,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("robind: another robind is already running (lock {} is held). Exiting.", lock_path.display());
         std::process::exit(2);
     }
+    // The app reads this to stop a daemon it did not start (an older one still holding the lock).
+    {
+        use std::io::Write;
+        lock.set_len(0)?;
+        (&lock).write_all(format!("{}\n", std::process::id()).as_bytes())?;
+    }
 
     let mut audit = Audit::open(&audit_path)?;
     let mut engine = Engine::new(AppIndex::scan(default_roots()));
@@ -163,6 +180,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
     let mut client: Option<Client> = None;
+    // Since when no app is connected (after one was), and the pid the connected app gave in its hello.
+    let mut alone_since: Option<f64> = None;
+    let mut app_pid: Option<i32> = None;
+    let mut pid_check_at: Option<f64> = None;
 
     // P0: the diagram controller runs as its own task. Its presence, actions and audit records come back here.
     let (dg_out_tx, mut dg_out_rx) = mpsc::unbounded_channel::<Out>();
@@ -206,6 +227,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             match o {
                 Out::Audit(v) => audit.write(&v),
                 Out::Diagram(c) => {
+                    if matches!(c, diagram::DiagramCmd::Start { .. }) {
+                        // Drawing from now: a request said while the account is checked is queued, not refused.
+                        dg.active.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
                     let _ = dg.tx.send(DgIn::Cmd(c));
                 }
                 Out::DiagramRequest { text, speech_end } => {
@@ -258,7 +283,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         spawn_jobs(&mut look, &pool, &ev_tx);
         engine.set_look_busy(look.busy());
-        let deadline = [engine.next_deadline(), look.next_deadline(), pool.idle_deadline()].into_iter().flatten().reduce(f64::min);
+        let alone_at = alone_since.map(|t| t + ALONE_EXIT_MS);
+        let deadline = [engine.next_deadline(), look.next_deadline(), pool.idle_deadline(), alone_at, pid_check_at].into_iter().flatten().reduce(f64::min);
         let sleep = match deadline {
             Some(d) => Duration::from_secs_f64(((d - now_ms()).max(0.0)) / 1000.0),
             None => Duration::from_secs(3600),
@@ -273,6 +299,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 flush(vec![o], &client, &mut audit, &mut look, &pool, &dg);
             }
             _ = tokio::time::sleep(sleep) => {
+                let now = now_ms();
+                if alone_at.is_some_and(|t| now + 0.5 >= t) {
+                    eprintln!("robind: no app for {} s, exiting", ALONE_EXIT_MS / 1000.0);
+                    break;
+                }
+                if pid_check_at.is_some_and(|t| now + 0.5 >= t) {
+                    if app_pid.is_some_and(pid_gone) {
+                        eprintln!("robind: the app (pid {}) is gone, exiting", app_pid.unwrap_or(0));
+                        break;
+                    }
+                    pid_check_at = Some(now + PID_CHECK_MS);
+                }
                 if pool.sleep_if_idle(now_ms()) {
                     eprintln!("robind: look model idle, warm processes stopped");
                 }
@@ -294,6 +332,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             eprintln!("robind: connection {id}");
                         }
                         client = Some(Client { id, tx, reader, writer });
+                        alone_since = None;
+                        app_pid = None;
+                        pid_check_at = None;
+                        // A new app numbers its utterances from the start: what the drawing heard so far goes now.
+                        let _ = dg.tx.send(DgIn::Reset);
                         // The app forgot the mark when it went away: while drawing, show "Drawing…" again.
                         if dg.active.load(std::sync::atomic::Ordering::SeqCst) {
                             let p = robind::ipc::Outgoing::Presence {
@@ -307,6 +350,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         if client.as_ref().is_some_and(|c| c.id == id) {
                             eprintln!("robind: connection {id} closed");
                             if let Some(c) = client.take() { c.kill(); }
+                            // The app's pid stays watched: if it died, there is no need to wait the 5 s.
+                            alone_since = Some(now_ms());
+                            let _ = dg.tx.send(DgIn::Reset);
                             let mut outs = engine.on_disconnect(now_ms());
                             outs.extend(look.on_disconnect(now_ms()));
                             flush(outs, &None, &mut audit, &mut look, &pool, &dg);
@@ -328,11 +374,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let outs = match msg {
                             Incoming::Hello { version, pid } => {
                                 eprintln!("robind: hello version={version} pid={pid}");
+                                if let Ok(p) = i32::try_from(pid) {
+                                    if p > 0 && p as u32 != std::process::id() {
+                                        app_pid = Some(p);
+                                        pid_check_at = Some(now + PID_CHECK_MS);
+                                    }
+                                }
                                 vec![]
                             }
                             Incoming::Transcript(t) => {
                                 eprintln!("robind: transcript utt={} words={} final={}", t.utterance, t.text.split_whitespace().count(), t.is_final);
                                 engine.set_drawing(dg.active.load(std::sync::atomic::Ordering::SeqCst));
+                                engine.set_board_labels(&dg.board_labels());
                                 let outs = engine.on_transcript(now, &t);
                                 let robin = engine.addressed(t.utterance);
                                 let _ = dg.tx.send(DgIn::Transcript { t, robin });

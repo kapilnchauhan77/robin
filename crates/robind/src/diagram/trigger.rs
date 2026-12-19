@@ -5,6 +5,8 @@ pub enum DiagramCmd {
     /// `topic`: what to draw, when the command named it ("start a diagram of our onboarding flow").
     Start { topic: Option<String> },
     Stop,
+    /// While drawing: "Robin, clear the board". Everything Robin drew is removed.
+    Clear,
 }
 
 const START: &[&str] = &[
@@ -72,21 +74,42 @@ fn topic(w: &[&str]) -> Option<String> {
 pub fn parse(norm: &str) -> Option<DiagramCmd> {
     let mut w = strip_fillers(norm);
     // The recogniser often writes "Robin, start a diagram" as "Robin started a diagram" (and "stopped drawing").
-    if let Some(first) = w.first_mut() {
-        match *first {
-            "started" | "starts" | "starting" | "starter" => *first = "start",
-            "stopped" | "stops" | "stopping" => *first = "stop",
-            _ => {}
-        }
-    }
+    // Only the exact phrases count: a past-tense verb never carries a topic ("Robin started drawing the new flow
+    // yesterday" is talk about Robin).
+    let misheard = match w.first_mut() {
+        Some(first) => match *first {
+            "started" | "starts" | "starting" | "starter" => {
+                *first = "start";
+                true
+            }
+            "stopped" | "stops" | "stopping" => {
+                *first = "stop";
+                true
+            }
+            _ => false,
+        },
+        None => false,
+    };
     let s = w.join(" ");
     if START.contains(&s.as_str()) {
         Some(DiagramCmd::Start { topic: None })
     } else if STOP.contains(&s.as_str()) {
         Some(DiagramCmd::Stop)
+    } else if misheard {
+        None
     } else {
         topic(&w).map(|t| DiagramCmd::Start { topic: Some(t) })
     }
+}
+
+/// While drawing: words that clear the board ("Robin, clear the board", "Robin, clear it", "Robin, clear").
+pub fn is_board_clear(norm: &str) -> bool {
+    let s = strip_fillers(norm).join(" ");
+    matches!(
+        s.as_str(),
+        "clear" | "clear it" | "clear the board" | "clear board" | "clear the diagram" | "clear everything" | "clear all"
+            | "clear it all" | "erase the board" | "erase everything" | "wipe the board" | "start over"
+    )
 }
 
 #[cfg(test)]
@@ -116,7 +139,11 @@ mod tests {
     fn misheard_start_still_starts() {
         assert_eq!(parse("started a diagram"), Some(DiagramCmd::Start { topic: None }));
         assert_eq!(parse("starts drawing"), Some(DiagramCmd::Start { topic: None }));
-        assert_eq!(parse("started a diagram of the trip"), Some(DiagramCmd::Start { topic: Some("the trip".into()) }));
+        // a past-tense verb never carries a topic
+        assert_eq!(parse("started a diagram of the trip"), None);
+        assert_eq!(parse("started drawing the new flow yesterday"), None);
+        assert_eq!(cmd("Robin started drawing the new flow yesterday."), None);
+        assert_eq!(parse("stopped drawing the boxes"), None);
         assert_eq!(parse("started"), None);
         assert_eq!(parse("starter diagram"), Some(DiagramCmd::Start { topic: None }));
         assert_eq!(parse("stopped drawing"), Some(DiagramCmd::Stop));
@@ -141,5 +168,14 @@ mod tests {
         assert_eq!(cmd("Robin, stop"), None);
         assert_eq!(cmd("Robin, start a diagram box"), None);
         assert_eq!(parse(""), None);
+    }
+
+    #[test]
+    fn board_clear_phrases() {
+        assert!(is_board_clear("clear the board"));
+        assert!(is_board_clear("clear it"));
+        assert!(is_board_clear("please clear"));
+        assert!(!is_board_clear("clear the payments box"));
+        assert!(!is_board_clear("never mind"));
     }
 }

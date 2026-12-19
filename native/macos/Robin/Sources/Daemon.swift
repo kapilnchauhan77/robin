@@ -9,6 +9,9 @@ final class Daemon: @unchecked Sendable {
     var onConnect: (() -> Void)?
     /// Every transcript message sent (any thread), for the live display in the presence mark.
     var onTranscriptSent: ((String) -> Void)?
+    /// robind keeps failing to start: shown to the user (main queue).
+    var onStuck: ((String) -> Void)?
+    static let stuckText = "Robin\u{2019}s helper is stuck \u{2014} quit and reopen"
 
     private let path = socketPath()
     private let lock = NSLock()
@@ -19,15 +22,24 @@ final class Daemon: @unchecked Sendable {
     private let sendQueue = DispatchQueue(label: "robin.daemon.send")
     private var pending = 0                   // frames queued but not yet written (guarded by lock)
     private var dropped = 0                   // frames dropped because the socket was down or the queue was full
+    private var spawned = false               // this app starts robind (not --no-daemon)
+    private var failures = 0                  // robind starts in a row that ended within 10 s (guarded by lock)
+    private let supervise = DispatchQueue(label: "robin.daemon.supervise")
+    /// robind writes its pid here once it holds the lock.
+    private var lockPath: String { (path as NSString).deletingLastPathComponent + "/robind.lock" }
 
     func start(spawn: Bool) {
-        if spawn { spawnDaemon() }
+        spawned = spawn
+        if spawn { supervise.async { [self] in spawnDaemon() } }
         Thread.detachNewThread { [self] in connectLoop() }
     }
 
     // MARK: process
 
+    /// Runs on `supervise`.
     private func spawnDaemon() {
+        lock.lock(); let q = quitting; lock.unlock()
+        if q { return }
         let url = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/robind")
         guard FileManager.default.isExecutableFile(atPath: url.path) else {
             log("robind not in bundle, assuming one is running")
@@ -35,24 +47,94 @@ final class Daemon: @unchecked Sendable {
         }
         let p = Process()
         p.executableURL = url
+        if let s = ProcessInfo.processInfo.environment["ROBIN_SOCKET"], !s.isEmpty {
+            // A test copy: its own socket, lock and audit next to each other.
+            p.arguments = ["--socket", s, "--audit", (s as NSString).deletingLastPathComponent + "/audit.jsonl"]
+        }
+        let started = Date()
         p.terminationHandler = { [weak self] proc in
             guard let self else { return }
-            self.lock.lock(); let q = self.quitting; self.lock.unlock()
-            log("robind exited (\(proc.terminationStatus))")
-            if !q { DispatchQueue.global().asyncAfter(deadline: .now() + 1.0) { self.spawnDaemon() } }
+            let status = proc.terminationStatus
+            self.supervise.async { self.daemonExited(status: status, ran: Date().timeIntervalSince(started)) }
         }
         do { try p.run(); lock.lock(); process = p; lock.unlock(); log("robind started pid \(p.processIdentifier)") }
-        catch { log("robind spawn failed: \(error.localizedDescription)") }
+        catch { log("robind spawn failed: \(error.localizedDescription)"); daemonExited(status: -1, ran: 0) }
     }
 
+    /// Runs on `supervise`. Status 2: another robind holds the lock (an old one that outlived its app). It is stopped
+    /// and ours starts. Any exit is retried with a growing pause, at most 3 times in a row.
+    private func daemonExited(status: Int32, ran: TimeInterval) {
+        lock.lock()
+        let q = quitting
+        process = nil
+        if ran >= 10 { failures = 0 }
+        failures += 1
+        let n = failures
+        lock.unlock()
+        log("robind exited (\(status))")
+        if q { return }
+        if n > 3 {
+            log("robind keeps failing, giving up")
+            DispatchQueue.main.async { self.onStuck?(Daemon.stuckText) }
+            return
+        }
+        if status == 2 { stopOtherDaemons(except: nil) }
+        let pause = status == 2 ? 0.2 : pow(2.0, Double(n - 1))
+        supervise.asyncAfter(deadline: .now() + pause) { [self] in spawnDaemon() }
+    }
+
+    /// The robind holding this socket's lock, by the pid it wrote there, or by whoever has the file open (a robind
+    /// too old to write its pid). Only processes whose executable is named robind count.
+    private func lockHolders() -> [pid_t] {
+        var pids: [pid_t] = []
+        if let s = try? String(contentsOfFile: lockPath, encoding: .utf8), let p = pid_t(s.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            pids = [p]
+        } else {
+            let lsof = Process()
+            let out = Pipe()
+            lsof.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
+            lsof.arguments = ["-t", "--", lockPath]
+            lsof.standardOutput = out
+            lsof.standardError = FileHandle.nullDevice
+            if (try? lsof.run()) != nil {
+                lsof.waitUntilExit()
+                let text = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                pids = text.split(separator: "\n").compactMap { pid_t($0.trimmingCharacters(in: .whitespaces)) }
+            }
+        }
+        return pids.filter { $0 > 0 && $0 != getpid() && Daemon.isRobind($0) }
+    }
+
+    private static func isRobind(_ pid: pid_t) -> Bool {
+        var buf = [UInt8](repeating: 0, count: 4096)
+        let n = buf.withUnsafeMutableBytes { proc_pidpath(pid, $0.baseAddress, UInt32($0.count)) }
+        guard n > 0 else { return false }
+        return (String(decoding: buf[..<Int(n)], as: UTF8.self) as NSString).lastPathComponent == "robind"
+    }
+
+    /// Stops every robind on this socket (ours and any old one): SIGTERM, up to 5 s to save and exit, then SIGKILL.
+    private func stopOtherDaemons(except keep: pid_t?) {
+        lock.lock(); let own = process; lock.unlock()
+        var pids = Set(lockHolders())
+        if let own, own.isRunning { pids.insert(own.processIdentifier) }
+        if let keep { pids.remove(keep) }
+        if pids.isEmpty { return }
+        for p in pids { log("stopping robind pid \(p)"); kill(p, SIGTERM) }
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline && pids.contains(where: { kill($0, 0) == 0 }) { Thread.sleep(forTimeInterval: 0.05) }
+        for p in pids where kill(p, 0) == 0 { log("robind pid \(p) did not stop, killing it"); kill(p, SIGKILL) }
+        let hard = Date().addingTimeInterval(1)
+        while Date() < hard && pids.contains(where: { kill($0, 0) == 0 }) { Thread.sleep(forTimeInterval: 0.05) }
+    }
+
+    /// Quit and "Robin, restart": robind (found through its lock) stops and has exited before this returns.
     func shutdown() {
         lock.lock()
         quitting = true
-        let p = process
         // Unblock the read loop and any writer. The connect loop owns close().
         if fd >= 0 { _ = Darwin.shutdown(fd, SHUT_RDWR) }
         lock.unlock()
-        if let p, p.isRunning { p.terminate(); p.waitUntilExit() }
+        if spawned { stopOtherDaemons(except: nil) }
     }
 
     // MARK: socket

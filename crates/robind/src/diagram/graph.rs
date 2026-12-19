@@ -283,6 +283,12 @@ impl Graph {
     fn node_mut(&mut self, id: &str) -> Option<&mut Node> {
         self.nodes.iter_mut().find(|n| n.id == id)
     }
+    /// "Robin, clear the board": nothing is left, and anything may be drawn again.
+    pub fn clear(&mut self) {
+        let rev = self.rev + 1;
+        *self = Graph { rev, ..Graph::default() };
+    }
+
     pub fn has_node(&self, id: &str) -> bool {
         self.nodes.iter().any(|n| n.id == id)
     }

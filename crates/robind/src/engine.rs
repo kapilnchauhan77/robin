@@ -2,7 +2,7 @@
 //!
 //! Rule that governs everything here: Robin never acts when the user did not ask. A slower action is fine.
 use crate::apps::{normalize, AppIndex};
-use crate::attention::{find_wake, Follow, FOLLOW_MS};
+use crate::attention::{find_wake, tells_about_robin, Follow, FOLLOW_MS};
 use crate::audit::{self, Timing};
 use crate::grammar::{self, Resolved};
 use crate::ipc::{Action, Outgoing, PresenceState, Transcript};
@@ -91,6 +91,8 @@ pub struct Engine {
     look_busy: bool,
     /// Diagram mode is on (set by the caller): what is said to Robin that is not a command goes to the drawing.
     drawing: bool,
+    /// The labels on the board while drawing, normalised (set by the caller).
+    board_labels: Vec<String>,
 }
 
 /// What Robin can do now: said when a final text for Robin asks for nothing it knows.
@@ -106,6 +108,66 @@ pub fn is_restart(cmd: &str) -> bool {
 /// Fillers after the wake word that ask nothing ("Robin, um."): not a request for the drawing.
 fn asks_nothing(cmd: &str) -> bool {
     cmd.split_whitespace().all(|w| matches!(w, "um" | "uh" | "hmm" | "so" | "okay" | "ok" | "yeah" | "yes" | "no" | "thanks" | "thank" | "you"))
+}
+
+/// While drawing, where a request to Robin goes when it is about the board rather than the screen or an app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoardIntent {
+    /// "Robin, clear the board".
+    Clear,
+    /// For the drawing model: "Robin, add a box called Payments", "Robin, highlight the Payments box".
+    Draw,
+}
+
+/// Verbs that change a drawing. As the first word of a request they send it to the drawing model.
+const DRAW_VERBS: &[&str] = &[
+    "add", "connect", "link", "rename", "remove", "delete", "move", "make", "put", "draw", "change", "label", "call",
+    "group", "join", "attach", "insert", "create", "drop", "erase", "swap", "merge", "split", "turn", "set", "replace",
+    "switch", "color", "colour", "undo", "unlink", "disconnect",
+];
+/// Look verbs that point at a thing: about the board when they name a shape on it ("highlight the Payments box").
+const POINT_VERBS: &[&str] = &["highlight", "circle", "show", "find", "mark", "select"];
+const BOARD_NOUNS: &[&str] = &[
+    "box", "boxes", "node", "nodes", "arrow", "arrows", "shape", "shapes", "diagram", "board", "title", "group", "groups",
+];
+/// Questions about the screen: they stay with Look while drawing.
+const SCREEN_QUESTIONS: &[&str] = &[
+    "where", "wheres", "what is this", "whats this", "what is that", "whats that", "what am i looking at", "what is on",
+    "whats on", "point", "how do i", "how can i", "how to", "help me find",
+];
+
+fn strip_lead(cmd: &str) -> &str {
+    let mut c = cmd.trim();
+    loop {
+        let before = c;
+        for f in ["please ", "can you ", "could you ", "would you ", "will you ", "so ", "um ", "uh ", "now ", "okay ", "ok ", "and "] {
+            if let Some(r) = c.strip_prefix(f) {
+                c = r.trim_start();
+            }
+        }
+        if c == before {
+            return c;
+        }
+    }
+}
+
+fn has_words(hay: &str, needle: &str) -> bool {
+    format!(" {hay} ").contains(&format!(" {needle} "))
+}
+
+/// `cmd`: normalised words after the wake word. `labels`: the board's labels, normalised.
+fn board_intent(cmd: &str, labels: &[String]) -> Option<BoardIntent> {
+    if crate::diagram::trigger::is_board_clear(cmd) {
+        return Some(BoardIntent::Clear);
+    }
+    let c = strip_lead(cmd);
+    if SCREEN_QUESTIONS.iter().any(|q| c == *q || c.starts_with(&format!("{q} "))) {
+        return None;
+    }
+    let first = c.split_whitespace().next().unwrap_or("");
+    let names_shape = labels.iter().any(|l| l.len() >= 3 && has_words(c, l));
+    let names_noun = c.split_whitespace().any(|w| BOARD_NOUNS.contains(&w));
+    (DRAW_VERBS.contains(&first) || names_shape || (POINT_VERBS.contains(&first) && names_noun)).then_some(BoardIntent::Draw)
 }
 
 /// How long a finished action's audit record may wait for its utterance's speech-end time.
@@ -134,6 +196,7 @@ impl Engine {
         Self {
             index, utt: None, max_utt: None, follow: Follow::default(), idle_at: None, pending: HashMap::new(),
             finished: Vec::new(), next_id: 0, wake_follow_until: None, look_busy: false, drawing: false,
+            board_labels: Vec::new(),
         }
     }
 
@@ -145,6 +208,11 @@ impl Engine {
     /// Diagram mode on or off (the diagram controller owns it; the caller copies it in before each transcript).
     pub fn set_drawing(&mut self, on: bool) {
         self.drawing = on;
+    }
+
+    /// The labels on the board (any case): a request naming one is about the board.
+    pub fn set_board_labels(&mut self, labels: &[String]) {
+        self.board_labels = labels.iter().map(|l| normalize(l)).filter(|l| !l.is_empty()).collect();
     }
 
     /// The engine ran a command (or a diagram command) for utterance `utt`.
@@ -235,6 +303,25 @@ impl Engine {
         }
         let norm = normalize(&t.text);
         let wake_rest = find_wake(&t.text);
+        if tells_about_robin(&t.text) {
+            // "Robin said the API is slow": talk about Robin, even in a follow-up window.
+            if let Some(u) = self.utt.as_mut() {
+                u.follow_ok = false;
+                u.wake_follow = false;
+            }
+        }
+        // While drawing, a request about the board goes to the drawing, not to Look or an app. An exact app or site
+        // name still wins ("Robin, open Notes" opens Notes even with a Notes box on the board).
+        let board = {
+            let u = self.utt.as_ref().unwrap();
+            let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
+            let addressed = wake_rest.is_some() || u.wake_follow;
+            let own = crate::diagram::trigger::parse(&cmd).is_some() || is_restart(&cmd) || matches!(cmd.as_str(), "stop" | "stop it" | "thats enough");
+            match (self.drawing && addressed && !own && !u.acted).then(|| board_intent(&cmd, &self.board_labels)).flatten() {
+                Some(BoardIntent::Draw) if grammar::parse(&cmd).and_then(|p| grammar::resolve(&p, &mut self.index)).is_some_and(|r| r.is_exact()) => None,
+                b => b,
+            }
+        };
         let u = self.utt.as_mut().unwrap();
         if u.closed {
             return out;
@@ -263,7 +350,7 @@ impl Engine {
         }
         // Look (look.rs): questions about the screen. Wake word required (or the window a bare "Robin." opened);
         // ink only after the final text.
-        if (u.woke || u.wake_follow) && !u.acted && u.cand.is_none() {
+        if (u.woke || u.wake_follow) && !u.acted && u.cand.is_none() && board.is_none() {
             let rest = wake_rest.clone().unwrap_or_else(|| norm.clone());
             if let Some(h) = crate::look::hook(u.id, &rest, t) {
                 let asks = matches!(&h, crate::look::Hook::Ask { question: Some(_), is_final: true, .. });
@@ -289,6 +376,7 @@ impl Engine {
             let diagram = if woke || u.wake_follow {
                 crate::diagram::trigger::parse(&cmd)
                     .or_else(|| (self.drawing && matches!(cmd.as_str(), "stop" | "stop it" | "thats enough")).then_some(crate::diagram::DiagramCmd::Stop))
+                    .or_else(|| (board == Some(BoardIntent::Clear)).then_some(crate::diagram::DiagramCmd::Clear))
             } else {
                 None
             };
@@ -299,7 +387,7 @@ impl Engine {
                 let resolved = grammar::parse(&cmd)
                     .and_then(|p| grammar::resolve(&p, &mut self.index))
                     .filter(|c| woke || safety::risk_of(c.kind()) == Risk::Low)
-                    .filter(|_| diagram.is_none());
+                    .filter(|_| diagram.is_none() && board.is_none());
                 // The recogniser sometimes glues a stray fragment onto the last word ("calculatorcul") and then
                 // takes it back. Such a partial keeps the command already heard and its clock.
                 let glued = u.cand.is_some()
@@ -332,6 +420,10 @@ impl Engine {
             let is_diagram = diagram.is_some();
             if let (true, Some(c)) = (t.is_final, diagram) {
                 u.acted = true;
+                if c == crate::diagram::DiagramCmd::Clear {
+                    // Ink from a question goes too.
+                    out.push(Out::Look(crate::look::Hook::Clear));
+                }
                 out.push(Out::Diagram(c));
             }
             // Quit only on an exact app name: it loses unsaved work.
@@ -1261,5 +1353,88 @@ mod tests {
         let o = e.on_transcript(20_000.0, &tr(3, "Robin, restart yourself.", true, Some(19_900.0), 20_000.0));
         assert_eq!(actions(&o).len(), 1);
         assert!(requests(&o).is_empty());
+    }
+
+    #[test]
+    fn talk_about_robin_is_never_a_request_or_command() {
+        let mut e = eng();
+        e.set_drawing(true);
+        let o = e.on_transcript(400.0, &tr(1, "Robin said the API is slow.", true, Some(300.0), 400.0));
+        assert!(requests(&o).is_empty());
+        assert!(states(&o).iter().all(|s| *s == PresenceState::Idle || *s == PresenceState::Listening), "{o:?}");
+        assert!(!e.addressed(1));
+        let o = e.on_transcript(2000.0, &tr(2, "Robin started drawing the new flow yesterday.", true, Some(1900.0), 2000.0));
+        assert!(!o.iter().any(|x| matches!(x, Out::Diagram(_))));
+        assert!(requests(&o).is_empty());
+        assert!(!e.addressed(2));
+        // its first partial was only "Robin"
+        e.on_transcript(2500.0, &tr(30, "Robin", false, None, 2500.0));
+        let o = e.on_transcript(2600.0, &tr(30, "Robin said the API is slow.", true, Some(2550.0), 2600.0));
+        assert!(requests(&o).is_empty());
+        assert!(!e.addressed(30));
+        // in the window a bare "Robin." opened, too
+        e.on_transcript(3000.0, &tr(31, "Robin.", true, Some(2900.0), 3000.0));
+        let o = e.on_transcript(4000.0, &tr(32, "Robin was right about the cache.", true, Some(3900.0), 4000.0));
+        assert!(requests(&o).is_empty());
+        assert!(!e.addressed(32));
+        // not drawing: silent, no "Try open…"
+        let mut e = eng();
+        let o = e.on_transcript(400.0, &tr(1, "Robin said open Calculator.", true, Some(300.0), 400.0));
+        assert!(actions(&o).is_empty());
+        assert!(!states(&o).contains(&PresenceState::Error));
+        // the exact misheard command still works
+        let o = e.on_transcript(1000.0, &tr(2, "Robin, started a diagram.", true, Some(900.0), 1000.0));
+        assert!(o.contains(&Out::Diagram(crate::diagram::DiagramCmd::Start { topic: None })));
+    }
+
+    #[test]
+    fn while_drawing_requests_about_the_board_go_to_the_drawing() {
+        let mut e = Engine::new(AppIndex::from_entries(vec![
+            AppEntry::new("/System/Applications/Calculator.app".into(), Some("com.apple.calculator")),
+            AppEntry::new("/Applications/Payment.app".into(), Some("com.example.payment")),
+        ]));
+        // not drawing: "open Payments" is a near-miss for the Payment app
+        let o = e.on_transcript(400.0, &tr(1, "Robin, open Payments.", true, Some(300.0), 400.0));
+        assert_eq!(actions(&o).len(), 1);
+        e.set_drawing(true);
+        e.set_board_labels(&["Payments".into(), "Calculator".into(), "Orders DB".into()]);
+        // a fuzzy app name that names a shape on the board: the drawing
+        let o = e.on_transcript(20_000.0, &tr(2, "Robin, open Payments.", true, Some(19_900.0), 20_000.0));
+        assert!(actions(&o).is_empty(), "{o:?}");
+        assert_eq!(requests(&o), vec!["open payments"]);
+        // an exact app name still opens the app
+        let o = e.on_transcript(40_000.0, &tr(3, "Robin, open Calculator.", true, Some(39_900.0), 40_000.0));
+        assert_eq!(actions(&o).len(), 1);
+        // highlight / circle / show me / find a shape: the drawing, and no screen capture on the pause
+        let o = e.on_transcript(60_000.0, &tr(4, "Robin, highlight the Payments box", false, Some(59_900.0), 60_000.0));
+        assert!(looks(&o).is_empty(), "{o:?}");
+        let o = e.on_transcript(60_400.0, &tr(4, "Robin, highlight the Payments box.", true, Some(59_900.0), 60_400.0));
+        assert!(looks(&o).is_empty());
+        assert_eq!(requests(&o), vec!["highlight the payments box"]);
+        for (n, text) in [(5, "Robin, circle the orders DB."), (6, "Robin, show me the Payments node."), (7, "Robin, find the box for orders DB."), (8, "Robin, make Payments red."), (9, "Robin, connect Payments to the orders DB."), (10, "Robin, delete the arrow.")] {
+            let o = e.on_transcript(80_000.0 + n as f64 * 20_000.0, &tr(n, text, true, Some(79_900.0 + n as f64 * 20_000.0), 80_000.0 + n as f64 * 20_000.0));
+            assert_eq!(requests(&o).len(), 1, "{text}: {o:?}");
+            assert!(looks(&o).is_empty(), "{text}");
+        }
+        // questions about the screen stay with Look
+        let o = e.on_transcript(300_000.0, &tr(20, "Robin, where is the Payments box?", true, Some(299_900.0), 300_000.0));
+        assert!(requests(&o).is_empty());
+        assert!(matches!(looks(&o)[..], [crate::look::Hook::Ask { question: Some(_), .. }]));
+        let o = e.on_transcript(320_000.0, &tr(21, "Robin, show me the export button.", true, Some(319_900.0), 320_000.0));
+        assert!(requests(&o).is_empty());
+        assert!(matches!(looks(&o)[..], [crate::look::Hook::Ask { question: Some(_), .. }]));
+        let o = e.on_transcript(340_000.0, &tr(22, "Robin, what's this?", true, Some(339_900.0), 340_000.0));
+        assert!(matches!(looks(&o)[..], [crate::look::Hook::Ask { question: Some(_), .. }]));
+        // clear: the board (and any ink)
+        for (n, text) in [(23, "Robin, clear the board."), (24, "Robin, clear it."), (25, "Robin, clear.")] {
+            let o = e.on_transcript(400_000.0 + n as f64 * 20_000.0, &tr(n, text, true, Some(399_900.0 + n as f64 * 20_000.0), 400_000.0 + n as f64 * 20_000.0));
+            assert!(o.contains(&Out::Diagram(crate::diagram::DiagramCmd::Clear)), "{text}: {o:?}");
+            assert!(requests(&o).is_empty());
+        }
+        // not drawing: "clear" is Look's again
+        e.set_drawing(false);
+        let o = e.on_transcript(1_000_000.0, &tr(40, "Robin, clear.", true, Some(999_900.0), 1_000_000.0));
+        assert!(!o.iter().any(|x| matches!(x, Out::Diagram(_))));
+        assert_eq!(looks(&o), vec![&crate::look::Hook::Clear]);
     }
 }

@@ -11,7 +11,7 @@ pub mod session;
 pub mod trigger;
 
 use crate::apps::normalize;
-use crate::attention::find_wake;
+use crate::attention::{find_wake, split_wake};
 use crate::audit;
 use crate::engine::Out;
 use crate::ipc::{Outgoing, PresenceState, Transcript};
@@ -38,6 +38,9 @@ const DRAWN_WAIT_MS: f64 = 4000.0;
 const SAVED_LABEL_MS: f64 = 2500.0;
 /// No page connected this long after the board was opened: say where it is.
 const PAGE_WAIT_MS: f64 = 5000.0;
+/// "Stop drawing" lets the turn in flight and what is queued finish, for at most this long.
+pub const STOP_FINISH_MS: f64 = 5000.0;
+pub const STOPPED_LABEL: &str = "Drawing stopped";
 /// A session answers this many turns, then a fresh one (seeded with the graph) takes over.
 pub const ROTATE_TURNS: u32 = 12;
 /// The next session starts warming this many turns in, so it is ready by ROTATE_TURNS.
@@ -71,6 +74,8 @@ pub enum DgIn {
     Request { text: String, speech_end: Option<f64> },
     /// The app heard the speaker start talking again.
     Voice { t: f64 },
+    /// The app connected or went away: its utterance numbers start again. What was heard so far goes to the model.
+    Reset,
     Shutdown,
 }
 
@@ -102,6 +107,8 @@ pub struct Handle {
     pub active: Arc<AtomicBool>,
     /// The label the mark rests on while drawing ("Drawing…", or the hint).
     pub label: Arc<std::sync::Mutex<String>>,
+    /// The labels of the nodes on the board, so a request naming one goes to the drawing.
+    pub labels: Arc<std::sync::Mutex<Vec<String>>>,
     pub task: JoinHandle<()>,
 }
 
@@ -109,14 +116,18 @@ impl Handle {
     pub fn resting_label(&self) -> String {
         self.label.lock().map(|l| l.clone()).unwrap_or_else(|_| DRAWING_LABEL.to_string())
     }
+    pub fn board_labels(&self) -> Vec<String> {
+        self.labels.lock().map(|l| l.clone()).unwrap_or_default()
+    }
 }
 
 pub fn spawn(cfg: Config, out: UnboundedSender<Out>) -> Handle {
     let (tx, rx) = mpsc::unbounded_channel();
     let active = Arc::new(AtomicBool::new(false));
     let label = Arc::new(std::sync::Mutex::new(DRAWING_LABEL.to_string()));
-    let task = tokio::spawn(run(cfg, rx, out, active.clone(), label.clone()));
-    Handle { tx, active, label, task }
+    let labels = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let task = tokio::spawn(run(cfg, rx, out, active.clone(), label.clone(), labels.clone()));
+    Handle { tx, active, label, labels, task }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -251,12 +262,14 @@ impl Tracker {
             return;
         }
         h.closed = true;
+        // Said to Robin: only the talk before the wake word is talk ("The API writes to Postgres. Robin, add that.").
+        let text = if h.robin { split_wake(&h.text).map(|(pre, _)| pre).unwrap_or_default() } else { h.text.trim().to_string() };
         // A filler alone is dropped. After other words it stays: "and" joins the sentence it continues.
-        if h.robin || h.text.trim().is_empty() || (is_filler(&h.text) && self.buf.is_empty()) {
+        if text.is_empty() || (is_filler(&text) && self.buf.is_empty()) {
             return;
         }
         let end = h.speech_end.unwrap_or(now);
-        self.buf.push(h.text.trim().to_string());
+        self.buf.push(text);
         self.buf_end = Some(end);
         self.buf_first_end.get_or_insert(end);
         // Words heard after the voice started: that voice is accounted for.
@@ -283,10 +296,17 @@ impl Tracker {
             return out;
         }
         let was_robin = h.robin;
-        h.robin |= robin || find_wake(&t.text).is_some();
+        // Follows the latest text: "Robin" alone, then "Robin said the API is slow", is talk. `robin` (the engine's
+        // view) stays true once the engine acted on the utterance.
+        h.robin = robin || find_wake(&t.text).is_some();
         if h.robin && !was_robin {
             // Said to Robin: what was said before goes first, so a request comes after the talk it refers to.
+            h.text = t.text.clone();
+            h.speech_end = t.t_speech_end;
             out.extend(self.flush());
+            if t.is_final {
+                self.close_cur(now);
+            }
             return out;
         }
         let h = self.cur.as_mut().unwrap();
@@ -304,6 +324,22 @@ impl Tracker {
             }
         }
         out
+    }
+
+    /// The app connected again (or went away): utterance ids start over. The open utterance counts as finished and
+    /// everything heard goes now.
+    pub fn reset(&mut self, now: f64) -> Vec<Piece> {
+        self.close_cur(now);
+        self.cur = None;
+        self.max_id = None;
+        self.voice = None;
+        self.flush().into_iter().collect()
+    }
+
+    /// Everything heard, now (drawing is stopping).
+    pub fn drain(&mut self, now: f64) -> Vec<Piece> {
+        self.close_cur(now);
+        self.flush().into_iter().collect()
     }
 
     /// The app heard the speaker start again at `t`.
@@ -518,6 +554,8 @@ struct Active {
     sessions: u32,
     /// "Drew 3 shapes" is up until then; the resting label comes back after.
     status_until: Option<f64>,
+    /// "Stop drawing" was said: the turn in flight and the queue finish, until this time at most.
+    stopping: Option<f64>,
 }
 
 /// Keeps the board file current. Outlives a drawing: edits made on the page after "stop drawing" are saved too.
@@ -593,6 +631,7 @@ struct Ctl {
     out: UnboundedSender<Out>,
     active: Arc<AtomicBool>,
     label: Arc<std::sync::Mutex<String>>,
+    labels: Arc<std::sync::Mutex<Vec<String>>>,
     sess_tx: UnboundedSender<(u64, Event)>,
     board_tx: mpsc::Sender<BoardEvent>,
     board: Option<Board>,
@@ -605,7 +644,14 @@ struct Ctl {
     cwd: PathBuf,
 }
 
-async fn run(cfg: Config, mut rx: UnboundedReceiver<DgIn>, out: UnboundedSender<Out>, active: Arc<AtomicBool>, label: Arc<std::sync::Mutex<String>>) {
+async fn run(
+    cfg: Config,
+    mut rx: UnboundedReceiver<DgIn>,
+    out: UnboundedSender<Out>,
+    active: Arc<AtomicBool>,
+    label: Arc<std::sync::Mutex<String>>,
+    labels: Arc<std::sync::Mutex<Vec<String>>>,
+) {
     let (sess_tx, mut sess_rx) = mpsc::unbounded_channel();
     let (board_tx, mut board_rx) = mpsc::channel(board::EVENTS_QUEUE);
     let (opened_tx, mut opened_rx) = mpsc::unbounded_channel();
@@ -621,6 +667,7 @@ async fn run(cfg: Config, mut rx: UnboundedReceiver<DgIn>, out: UnboundedSender<
         out,
         active,
         label,
+        labels,
         sess_tx,
         board_tx,
         board: None,
@@ -637,7 +684,9 @@ async fn run(cfg: Config, mut rx: UnboundedReceiver<DgIn>, out: UnboundedSender<
         tokio::select! {
             m = rx.recv() => match m {
                 Some(DgIn::Cmd(DiagramCmd::Start { topic })) => c.start(topic).await,
-                Some(DgIn::Cmd(DiagramCmd::Stop)) => c.stop("asked", None),
+                Some(DgIn::Cmd(DiagramCmd::Stop)) => c.ask_stop().await,
+                Some(DgIn::Cmd(DiagramCmd::Clear)) => c.clear_board(),
+                Some(DgIn::Reset) => c.reset().await,
                 Some(DgIn::Transcript { t, robin }) => c.on_transcript(&t, robin).await,
                 Some(DgIn::Request { text, speech_end }) => c.on_request(&text, speech_end).await,
                 Some(DgIn::Voice { t }) => {
@@ -685,6 +734,7 @@ impl Ctl {
             min(st.status_until);
             min(st.tracker.deadline());
             min(Some(st.last_speech + IDLE_END_MS));
+            min(st.stopping);
             min(st.turn.as_ref().map(|t| t.sent + TURN_TIMEOUT_MS));
             for t in &st.drawing {
                 min(t.done.map(|d| d + DRAWN_WAIT_MS));
@@ -740,6 +790,10 @@ impl Ctl {
 
     async fn start(&mut self, topic: Option<String>) {
         let now = now_ms();
+        if self.st.as_ref().is_some_and(|st| st.stopping.is_some()) {
+            // Still finishing the last drawing: end it now and start a new one.
+            self.stop("asked", None);
+        }
         if let Some(st) = self.st.as_mut() {
             if let Some(t) = &topic {
                 let pieces = st.tracker.request(&Self::topic_request(t), None);
@@ -812,6 +866,7 @@ impl Ctl {
             turns: 0,
             skipped: 0,
             sessions: 0,
+            stopping: None,
         });
         let slot = self.spawn_session(WARM, 0).await;
         if slot.is_none() {
@@ -856,6 +911,9 @@ impl Ctl {
         let resting = self.resting_label();
         self.set_resting(&resting);
         let Some(st) = self.st.as_mut() else { return };
+        if st.stopping.is_some() {
+            return;
+        }
         let text = match changed {
             0 if st.graph.nodes.is_empty() => "Nothing to draw yet".to_string(),
             0 => "Nothing new to draw".to_string(),
@@ -867,6 +925,18 @@ impl Ctl {
     }
 
     async fn on_request(&mut self, text: &str, speech_end: Option<f64>) {
+        let stopped = self.st.as_ref().is_none_or(|st| st.stopping.is_some());
+        if stopped {
+            // The drawing ended (or is ending) before the request came: say so instead of leaving "Drawing that…".
+            if self.st.is_none() {
+                self.active.store(false, Ordering::SeqCst);
+            }
+            self.presence(PresenceState::Error, Some(STOPPED_LABEL));
+            if self.st.is_none() {
+                self.idle_at = Some(now_ms() + SAVED_LABEL_MS);
+            }
+            return;
+        }
         let Some(st) = self.st.as_mut() else { return };
         if debug_text() {
             eprintln!("robind: [debug] request {text:?}");
@@ -909,9 +979,62 @@ impl Ctl {
 
     fn fail_start(&mut self, code: &str, label: &str) {
         let now = now_ms();
+        // robind marks drawing on as soon as it asks for it, so requests are not refused meanwhile.
+        self.active.store(false, Ordering::SeqCst);
         self.audit(json!({"t": now, "kind": "diagram_error", "error": code}));
         self.presence(PresenceState::Error, Some(label));
         self.idle_at = Some(now + SAVED_LABEL_MS);
+    }
+
+    /// "Robin, stop drawing": what was said before it is still drawn. The turn in flight and the queue finish (at most
+    /// STOP_FINISH_MS), then the drawing ends.
+    async fn ask_stop(&mut self) {
+        let now = now_ms();
+        let Some(st) = self.st.as_mut() else { return };
+        if st.stopping.is_some() {
+            return;
+        }
+        let pieces = st.tracker.drain(now);
+        st.stopping = Some(now + STOP_FINISH_MS);
+        self.enqueue_pieces(pieces);
+        self.send_next().await;
+        self.presence(PresenceState::Drawing, Some("Finishing\u{2026}"));
+        self.finish_stop_if_done();
+    }
+
+    /// Stopping and nothing left to draw: end it.
+    fn finish_stop_if_done(&mut self) {
+        let Some(st) = self.st.as_ref() else { return };
+        if st.stopping.is_some() && st.turn.is_none() && st.queue.is_empty() {
+            self.stop("asked", None);
+        }
+    }
+
+    /// The app connected again or went away.
+    async fn reset(&mut self) {
+        let Some(st) = self.st.as_mut() else { return };
+        let pieces = st.tracker.reset(now_ms());
+        self.enqueue(pieces).await;
+    }
+
+    /// "Robin, clear the board": everything goes. The model is told, so it does not draw it again.
+    fn clear_board(&mut self) {
+        let now = now_ms();
+        let Some(st) = self.st.as_mut() else { return };
+        if st.stopping.is_some() {
+            return;
+        }
+        st.graph.clear();
+        st.notes.push("The user cleared the board: it is empty now. Start again from what is said next.".into());
+        if let Some(c) = st.cur.as_mut() {
+            c.seed_rev = st.graph.rev;
+        }
+        self.push_graph();
+        self.save.mark(now);
+        if let Some(st) = self.st.as_mut() {
+            st.status_until = Some(now + TURN_LABEL_MS);
+        }
+        self.presence(PresenceState::Drawing, Some("Board cleared"));
     }
 
     /// Ends the drawing: sessions stop, the board is saved, the pill says so.
@@ -920,6 +1043,9 @@ impl Ctl {
         let now = now_ms();
         self.active.store(false, Ordering::SeqCst);
         self.set_resting(DRAWING_LABEL);
+        if let Ok(mut l) = self.labels.lock() {
+            l.clear();
+        }
         if let Some(mut t) = st.turn.take() {
             t.failed = Some("stopped");
             st.drawing.push(t);
@@ -951,6 +1077,9 @@ impl Ctl {
     fn push_graph(&mut self) {
         let Some(st) = &self.st else { return };
         self.save.graph = st.graph.to_json();
+        if let Ok(mut l) = self.labels.lock() {
+            *l = st.graph.nodes.iter().map(|n| n.label.clone()).collect();
+        }
         if let Some(b) = &self.board {
             b.broadcast(json!({"type": "graph", "rev": st.graph.rev, "graph": self.save.graph}).to_string(), true);
         }
@@ -959,17 +1088,25 @@ impl Ctl {
     async fn on_transcript(&mut self, t: &Transcript, robin: bool) {
         let now = now_ms();
         let Some(st) = self.st.as_mut() else { return };
+        if st.stopping.is_some() {
+            return;
+        }
         if !t.text.trim().is_empty() {
             st.last_speech = now;
         }
         if debug_text() {
-            eprintln!("robind: [debug] heard u{} final={} quiet={:?} {:?}", t.utterance, t.is_final, t.t_speech_end.map(|x| (now - x).round()), t.text);
+            eprintln!("robind: [debug] heard u{} final={} robin={robin} quiet={:?} {:?}", t.utterance, t.is_final, t.t_speech_end.map(|x| (now - x).round()), t.text);
         }
         let pieces = st.tracker.on_transcript(now, t, robin);
         self.enqueue(pieces).await;
     }
 
     async fn enqueue(&mut self, pieces: Vec<Piece>) {
+        self.enqueue_pieces(pieces);
+        self.send_next().await;
+    }
+
+    fn enqueue_pieces(&mut self, pieces: Vec<Piece>) {
         let Some(st) = self.st.as_mut() else { return };
         for p in pieces {
             st.recent.push_back(p.text.clone());
@@ -978,7 +1115,6 @@ impl Ctl {
             }
             st.queue.push(p);
         }
-        self.send_next().await;
     }
 
     /// Sends the queued pieces as one turn when no turn is running and a session is ready.
@@ -1153,7 +1289,7 @@ impl Ctl {
                 self.turn_label(now, changed);
                 let st = self.st.as_mut().unwrap();
                 let cur = st.cur.as_mut().unwrap();
-                let prewarm = st.next.is_none() && should_prewarm(cur.turns, &cur.first_token_ms);
+                let prewarm = st.stopping.is_none() && st.next.is_none() && should_prewarm(cur.turns, &cur.first_token_ms);
                 if prewarm {
                     let recent: Vec<String> = st.recent.iter().cloned().collect();
                     let seed = seed_message(&st.graph, &recent);
@@ -1165,6 +1301,7 @@ impl Ctl {
                 }
                 self.flush_turns(now);
                 self.send_next().await;
+                self.finish_stop_if_done();
             }
             Event::Exited => {
                 if is_next {
@@ -1193,6 +1330,11 @@ impl Ctl {
         }
         if st.failures >= MAX_FAILURES {
             self.stop("failed", Some("Drawing stopped: Claude failed"));
+            return;
+        }
+        if st.stopping.is_some() {
+            // No retry while stopping: end it with what was drawn.
+            self.stop("asked", None);
             return;
         }
         if st.next.is_some() {
@@ -1318,10 +1460,16 @@ impl Ctl {
             self.stop("idle", None);
             return;
         }
+        if st.stopping.is_some_and(|t| now + 0.5 >= t) {
+            self.stop("asked", None);
+            return;
+        }
         if st.status_until.is_some_and(|t| now + 0.5 >= t) {
             st.status_until = None;
-            let label = self.resting_label();
-            self.presence(PresenceState::Drawing, Some(&label));
+            if st.stopping.is_none() {
+                let label = self.resting_label();
+                self.presence(PresenceState::Drawing, Some(&label));
+            }
         }
         let Some(st) = self.st.as_mut() else { return };
         if st.page_check_at.is_some_and(|t| now + 0.5 >= t) {
@@ -1528,6 +1676,15 @@ mod tests {
         let p = k.request("connect payments to orders", None);
         assert_eq!(texts(&p), vec!["the gateway sends uploads to storage", "connect payments to orders"]);
         assert!(p[1].request && !p[0].request);
+    }
+
+    #[test]
+    fn talk_about_robin_is_talk_after_a_bare_robin_partial() {
+        let mut k = Tracker::new();
+        // the engine calls the bare "Robin" addressed, and the whole sentence not
+        assert!(k.on_transcript(0.0, &tr(1, "Robin", false, None), true).is_empty());
+        assert!(k.on_transcript(500.0, &tr(1, "Robin said the API is slow.", true, Some(400.0)), false).is_empty());
+        assert_eq!(texts(&k.tick(400.0 + SENTENCE_QUIET_MS)), vec!["Robin said the API is slow."]);
     }
 
     #[test]

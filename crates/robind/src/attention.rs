@@ -24,28 +24,62 @@ pub fn strip_wake_raw(text: &str) -> Option<String> {
     strip_wake(&normalize(text))
 }
 
+/// Verbs that tell about Robin instead of asking it ("Robin said the API is slow", "Robin started drawing the new
+/// flow yesterday"). With more words after them the utterance is room talk, never a request or a command.
+const TELLS: &[&str] = &[
+    "said", "says", "started", "stopped", "was", "were", "did", "told", "tells", "went", "made", "had", "asked",
+    "wanted", "thought", "knew", "mentioned", "drew", "showed", "wrote", "came", "got", "gave", "took", "used",
+    "built", "tried", "added", "missed", "forgot", "heard", "saw", "looked", "opened", "closed", "finished", "ended",
+];
+
+/// `rest` (normalised, after the wake word) tells about Robin: a past-tense verb followed by more words, and not one
+/// of the exact misheard commands ("started a diagram", "stopped drawing").
+pub fn is_room_talk(rest: &str) -> bool {
+    let mut w = rest.split_whitespace();
+    let (Some(first), Some(_)) = (w.next(), w.next()) else { return false };
+    TELLS.contains(&first) && crate::diagram::trigger::parse(rest).is_none()
+}
+
 /// The wake word counts at the start of the utterance or at the start of its LAST sentence only: the recogniser
-/// sometimes joins the tail of room talk ("By the way.") onto a command. Returns everything after the wake word.
-pub fn find_wake(text: &str) -> Option<String> {
+/// sometimes joins the tail of room talk ("By the way.") onto a command. Returns the raw text before the wake
+/// sentence ("" when the wake word starts the utterance) and the normalised words after the wake word. Room talk
+/// about Robin ("Robin said the API is slow") is not a wake.
+pub fn split_wake(text: &str) -> Option<(String, String)> {
+    split_any(text).filter(|(_, rest)| !is_room_talk(rest))
+}
+
+/// The utterance names Robin where a wake word would be, but tells about it ("Robin said the API is slow").
+pub fn tells_about_robin(text: &str) -> bool {
+    split_any(text).is_some_and(|(_, rest)| is_room_talk(&rest))
+}
+
+fn split_any(text: &str) -> Option<(String, String)> {
     // The wake word must sit inside the first sentence: "Okay. Robin said ..." is not "okay Robin".
     let first = text.split(['.', '?', '!']).next().unwrap_or("");
-    if strip_wake_raw(first).is_some() {
-        return strip_wake_raw(text);
-    }
-    let mut last = 0;
-    let mut start = 0;
-    for (i, c) in text.char_indices() {
-        if matches!(c, '.' | '?' | '!') {
-            if !normalize(&text[start..i]).is_empty() {
-                last = start;
+    let (pre, rest) = if strip_wake_raw(first).is_some() {
+        (String::new(), strip_wake_raw(text)?)
+    } else {
+        let mut last = 0;
+        let mut start = 0;
+        for (i, c) in text.char_indices() {
+            if matches!(c, '.' | '?' | '!') {
+                if !normalize(&text[start..i]).is_empty() {
+                    last = start;
+                }
+                start = i + c.len_utf8();
             }
-            start = i + c.len_utf8();
         }
-    }
-    if !normalize(&text[start..]).is_empty() {
-        last = start;
-    }
-    strip_wake_raw(&text[last..])
+        if !normalize(&text[start..]).is_empty() {
+            last = start;
+        }
+        (text[..last].trim().to_string(), strip_wake_raw(&text[last..])?)
+    };
+    Some((pre, rest))
+}
+
+/// Everything after the wake word, when the utterance is for Robin (see `split_wake`).
+pub fn find_wake(text: &str) -> Option<String> {
+    split_wake(text).map(|(_, rest)| rest)
 }
 
 /// Tracks the end of the last utterance that was for Robin and ran a command.
@@ -90,6 +124,26 @@ mod tests {
         assert_eq!(find_wake("We watched Batman last night. Robin, start Music."), Some("start music".into()));
         assert_eq!(find_wake("Okay. Then robin, open x. By the way."), None);
         assert_eq!(find_wake("Did you ask Robin? No."), None);
+    }
+    #[test]
+    fn talk_about_robin_is_not_for_robin() {
+        assert_eq!(find_wake("Robin said the API is slow."), None);
+        assert_eq!(find_wake("Robin started drawing the new flow yesterday."), None);
+        assert_eq!(find_wake("Robin was great today."), None);
+        assert_eq!(find_wake("Robin stopped working again."), None);
+        assert_eq!(find_wake("The API is slow. Robin said so."), None);
+        // the exact misheard commands still count
+        assert_eq!(find_wake("Robin, started a diagram."), Some("started a diagram".into()));
+        assert_eq!(find_wake("Robin stopped drawing."), Some("stopped drawing".into()));
+        // a past-tense word alone is not talk, and present-tense commands are untouched
+        assert_eq!(find_wake("Robin, started."), Some("started".into()));
+        assert_eq!(find_wake("Robin, add a box called Payments."), Some("add a box called payments".into()));
+    }
+    #[test]
+    fn text_before_the_wake_sentence() {
+        assert_eq!(split_wake("The API writes to Postgres. Robin, add that."), Some(("The API writes to Postgres.".into(), "add that".into())));
+        assert_eq!(split_wake("Robin, add that."), Some((String::new(), "add that".into())));
+        assert_eq!(split_wake("The API writes to Postgres."), None);
     }
     #[test]
     fn follow_window() {

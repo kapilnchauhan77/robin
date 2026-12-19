@@ -115,7 +115,7 @@ final class PresenceMark {
         if state == "drawing", let l = label {
             drawingLabel = l
             // A turn's result ("Drew 3 shapes", "Nothing to draw yet") stays readable for a moment.
-            statusUntil = (l.hasPrefix("Drew") || l.hasPrefix("Nothing")) ? Date().addingTimeInterval(2.0) : .distantPast
+            statusUntil = (l.hasPrefix("Drew") || l.hasPrefix("Nothing") || l == "Board cleared") ? Date().addingTimeInterval(2.0) : .distantPast
         }
         heardGen += 1
         apply(state: state, label: label)

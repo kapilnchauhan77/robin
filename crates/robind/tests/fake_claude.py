@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+# A stand-in for `claude -p` in stream-json mode, for robind's tests. It answers `initialize` with a subscription
+# account and draws one node per "Heard:" or "Request:" line. FAKE_LOG: append each user message. FAKE_DELAY:
+# seconds to wait before answering a real turn (warm-ups answer at once).
+import json, os, re, sys, time
+
+log = os.environ.get("FAKE_LOG")
+delay = float(os.environ.get("FAKE_DELAY", "0"))
+inited = False
+
+def out(o):
+    sys.stdout.write(json.dumps(o) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    try:
+        m = json.loads(line)
+    except ValueError:
+        continue
+    if m.get("type") == "control_request":
+        out({"type": "control_response", "response": {"subtype": "success", "request_id": m.get("request_id"),
+             "response": {"account": {"subscriptionType": "Max", "apiProvider": "firstParty"}}}})
+        continue
+    if m.get("type") != "user":
+        continue
+    text = m["message"]["content"][0]["text"]
+    if log:
+        with open(log, "a") as f:
+            f.write(json.dumps(text) + "\n")
+    if not inited:
+        inited = True
+        out({"type": "system", "subtype": "init", "apiKeySource": "none"})
+    warm = text.startswith("(Warm-up") or text.startswith("(Nobody") or text.startswith("You are taking over")
+    if not warm and delay:
+        time.sleep(delay)
+    ops = []
+    if not warm:
+        for l in text.split("\n"):
+            mm = re.match(r"(Heard|Request): (.*)", l)
+            if not mm:
+                continue
+            words = re.sub(r"[^A-Za-z0-9 ]", "", mm.group(2)).split()[:4]
+            if words:
+                ops.append({"node": {"id": "-".join(w.lower() for w in words), "label": " ".join(words).title()}})
+    body = "\n".join(json.dumps(o) for o in ops) or '{"skip":true}'
+    out({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": body + "\n"}}})
+    out({"type": "result", "is_error": False, "result": body})

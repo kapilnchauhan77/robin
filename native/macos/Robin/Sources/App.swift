@@ -57,6 +57,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         daemon.onMessage = { [weak self] m in self?.route(m) }
         daemon.onConnect = { [weak self] in self?.front.report() }
+        daemon.onStuck = { [weak self] text in
+            MainActor.assumeIsolated {
+                self?.statusLine.title = text
+                self?.presence.fromDaemon(state: "error", label: text)
+            }
+        }
         daemon.start(spawn: !flags.noDaemon)
 
         // Look needs Screen Recording. Ask once at launch (macOS shows its prompt only the first time), so it is

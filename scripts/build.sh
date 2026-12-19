@@ -18,6 +18,10 @@ swiftc -O -parse-as-library -swift-version 6 -o "$MACOS/Robin" native/macos/Robi
 cp native/macos/Robin/Info.plist "$APP/Contents/Info.plist"
 [ -f target/release/robind ] && cp target/release/robind "$MACOS/robind"
 
+# A stable identity keeps macOS permissions (microphone) across rebuilds. Ad-hoc signing resets them.
+if [ -z "${ROBIN_SIGN_ID:-}" ] && security find-identity -p codesigning 2>/dev/null | grep -q '"Robin Local"'; then
+  ROBIN_SIGN_ID="Robin Local"
+fi
 codesign --force --deep --sign "${ROBIN_SIGN_ID:--}" "$APP"
 codesign --verify --deep --strict "$APP"
 echo "built $APP"

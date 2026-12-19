@@ -1,0 +1,160 @@
+# P2–P6 interfaces
+
+This file fixes the contracts between the parts built for P2 to P6, so each part can be built and tested on its own. `docs/ARCHITECTURE.md` says what each phase delivers. `docs/PROTOCOL.md` documents the socket messages that exist today. Every new message below is added there as it lands.
+
+Rules that hold for every part:
+
+- Logs and `audit.jsonl` never hold what was said, typed, read on screen, or returned by a service. Only kinds, ids, counts, timings and outcomes.
+- Robin never takes a consequential action without the user's OK (C10). The daemon enforces it, not the prompt.
+- Nothing new runs at login or listens on the network unless the user turned it on.
+- Every Rust part has unit tests in its module. `cargo test -q -p robind --lib` and `cargo clippy -q -p robind` stay clean.
+
+## 1. P2 Hands: tasks
+
+### 1.1 Routing
+
+`engine.rs` gives a final utterance addressed to Robin (wake word, follow-up window or conversation) to Hands when all of these hold:
+
+- the command grammar did not take it (no known command),
+- it is not a screen question (Look takes those: `look::question_shaped`),
+- it is not a diagram request or drawing-mode talk,
+- it starts with a task verb after the wake word and filler: type, write, enter, fill, click, press, tap, select, choose, check, uncheck, toggle, turn, switch, set, change, rename, move, drag, scroll, close, minimise, maximise, create, make, add, new, delete, remove, clear, reply, send, forward, compose, email, message, schedule, book, save, export, copy, paste, find (when followed by "and"), go, navigate, sign, mute, unmute, play, pause, sort, search (when not a known site), plus "do", "can you", "could you", "please" before any of them.
+
+Engine output: `Out::Hands(hands::Hook::Start { utt, goal, speech_end })`. Other hooks: `Hook::Approve`, `Hook::Deny` (spoken "yes", "do it", "go ahead", "send it" / "no", "don't", "cancel"), `Hook::Resume` ("go on", "continue", "carry on", "resume"), `Hook::Stop` ("stop", "cancel that", "never mind" while a task runs). These short replies need no wake word while a task waits for an answer or is paused.
+
+### 1.2 The loop (`crates/robind/src/hands.rs`)
+
+```
+Start ─► Look (capture_screen with ax=true) ─► Plan (model) ─► Act ─► wait ─► Look ─► Plan ─► … ─► Done | Failed | Stopped
+                                                   │
+                                                   └─► needs approval ─► card, wait for Approve/Deny
+```
+
+- One action per model turn. After every action Robin looks again before the next plan, so "done" is always decided on a fresh look (L6). Opening an app or URL waits 1.5 s before the next look (L10). Keys, typing and presses wait 300 ms.
+- Model tiers (L5): T1 is `ROBIN_HANDS_FAST` (default `claude-haiku-4-5`); T2 is `ROBIN_HANDS_STRONG` (default `claude-sonnet-4-5`). T2 takes over when T1 returns a bad answer twice, repeats an action (L7), or the task passes 4 steps.
+- Loop (L7): the same action kind on the same element, or a pointer action within 30 px of the last one with the same text, counts as a repeat. Two repeats in a row end the task as failed.
+- Limits: 15 actions, 120 s. Either ends the task as failed with a card that says how far it got.
+- Speech: the model's `say` for the final step is shown as a card. Intermediate steps update the presence label ("Typing…", "Pressing Send…"), 40 characters at most.
+- One task at a time. A new Start while a task runs replaces it (the old one is recorded as stopped).
+
+### 1.3 Model answer
+
+The model gets the screenshot, the AX element list, the goal, the steps done so far (kind, target label, ok) and the risk rules. It answers one JSON object:
+
+```json
+{"say": "short status or final answer",
+ "action": {"kind": "press", "el": "e12"},
+ "done": false}
+```
+
+Action kinds and fields:
+
+| kind | fields | channel (L8 order) |
+|---|---|---|
+| `press` | `el` | AXPress on the element |
+| `set_value` | `el`, `text`, `src` | focus, then AXValue (falls back to select-all and typing) |
+| `focus` | `el` | AXFocused |
+| `type` | `text`, `src` | keyboard events into the focused element |
+| `key` | `keys` (`"cmd+n"`, `"return"`, `"esc"`, `"tab"`, `"down"`) | keyboard events |
+| `click` | `x`, `y` (image pixels), optional `el` | pointer, only after a hit test finds that element (or any element when `el` is absent) at the point |
+| `scroll` | `dir` (`up`/`down`), `amount` (1–10), optional `el` | scroll wheel over the element or the pointer |
+| `open_app` | `name` | existing `open_app` through `apps.rs` |
+| `open_url` | `url` (https) | existing `open_url` |
+| `skill` | `name`, `args` | P3 skill (section 2) |
+| `tool` | `server`, `name`, `args` | P4 connector tool (section 3) |
+| `wait` | `ms` (≤ 3000) | nothing, then look again |
+
+`done: true` ends the task with `say` as the final card. `{"fail": "reason"}` ends it as failed.
+
+`src` says where a text argument came from: `user` (the user's own words), `robin` (Robin composed it, such as a reply), or `screen` (copied from the screen, mail, a page or a service result).
+
+### 1.4 Safety (`safety.rs`)
+
+An action needs the user's OK when any of these hold:
+
+- any text argument has `src: "screen"` (provenance rule, defends against planted instructions),
+- `press`, `click` or `key return` would send, submit, post, publish, pay, buy, order, delete, remove, erase, empty trash, sign out, transfer, or confirm one of those. The daemon decides this from the target element's label and role and the window title, not from the model's word,
+- a `skill` or `tool` call whose declared risk is `write`, `send`, `delete` or `pay`,
+- typing into a secure text field (refused outright, never typed).
+
+Exempt (L17): typing into a search field, a URL bar or a field whose role is `AXSearchField`, and pressing Return there.
+
+Approval: the presence mark shows "Waiting for your OK", and a card says exactly what will happen ("Press Send in Mail. Say “yes” or “no”."). The task waits 60 s, then stops. Approve or Deny comes by voice (section 1.1) or from the card's buttons (`approval{id, ok}` from the app).
+
+### 1.5 Pause and take-over (C9, L11)
+
+The app reports user input that is not Robin's own (`user_input{kind}`: `pointer` after 30 points of travel, `click`, `scroll`, `key`). Robin's own events carry a source marker and are not reported. While a task acts, user input pauses it within 150 ms: the in-flight action finishes, nothing new starts, and the mark says "Paused. Say “go on”". "Go on" resumes with a fresh look. Esc pressed twice within 1 s stops the task.
+
+### 1.6 Socket messages
+
+Daemon → app:
+
+- `capture_screen{id, ax: true}`: as today, plus `elements` in the answer.
+- `act{id, task, step, action}` where `action` is one row of the table above with `el` resolved to the snapshot id and `x, y` already in global screen points.
+- `approval_card{id, text}` and `card{…}` as today.
+
+App → daemon:
+
+- `screen{…, elements: [{id, role, label, value?, frame{x,y,w,h}, enabled, focused, secure?}], snapshot}`: at most 200 elements from the front window, visible on screen, actionable roles first. `label` is the title, description, placeholder or help text, cut to 80 characters. `value` only for text fields, cut to 200. Never for secure fields.
+- `act_result{id, ok, error?, t_done}`.
+- `user_input{kind, t}`.
+- `approval{id, ok}`.
+
+### 1.7 Audit records
+
+`{"kind":"task","id","steps","ended":"done|failed|stopped|timeout","tier_max":"fast|strong","approvals","ms":{"total","first_action"}}` and one `{"kind":"act","task","step","action":"press","ok","ms"}` per action. No labels, text or values.
+
+### 1.8 Exit test
+
+`crates/robind/src/bin/hands-eval.rs` runs 20 scripted tasks from `evals/hands/tasks.json` against the real app through the socket and reports the pass rate and the median time. Each task has a setup command, the goal, and a check command (AppleScript or a file check) that decides pass or fail. Target: 18 of 20 or better, median under 15 s.
+
+## 2. P3 Skills
+
+A skill is an app recipe that beats the pointer. Skills run in `Robin.app` (they need its permissions) and are called with `act{action:{kind:"skill", name, args}}`. Each has a declared risk.
+
+| name | args | risk | does |
+|---|---|---|---|
+| `mail.compose` | `to[], subject, body` | write | opens a new Mail message filled in, not sent |
+| `mail.send_draft` | `id` | send | sends a draft Robin composed (needs OK) |
+| `mail.unread` | `limit` | read | sender, subject, date of unread messages |
+| `calendar.today` | `days` | read | events from now (EventKit) |
+| `calendar.create` | `title, start, end, notes?` | write | creates an event |
+| `finder.reveal` | `path` | read | reveals a file |
+| `finder.find` | `query, limit` | read | Spotlight search, names and paths |
+| `finder.new_folder` | `parent, name` | write | creates a folder |
+| `finder.trash` | `paths[]` | delete | moves to Trash (needs OK) |
+| `excalidraw.paste` | `scene` | write | already built in P0 (diagram mode) |
+| `browser.tabs` | | read | open tabs from the extension |
+| `browser.open` | `url` | read | opens a tab |
+| `browser.read` | `tab?` | read | the page's readable text |
+| `browser.click` | `selector or text` | write | clicks in the page |
+| `browser.fill` | `selector, text, src` | write | fills a field |
+
+The browser extension (`extensions/chrome/`, Manifest V3) talks to a native messaging host (`robin-native-host`, a small Rust binary in `crates/robind/src/bin/`) that relays to `robind` over its socket. The extension is installed by the user. Robin never drives the user's Chrome without it.
+
+Skill results come back as `act_result{id, ok, error?, data?}`. `data` goes to the model and never to the log.
+
+## 3. P4 Services: MCP hub (`crates/robind/src/mcp.rs`)
+
+- Servers are listed in `~/Robin/mcp.json` in the same shape Claude Desktop uses (`{"mcpServers": {"name": {"command", "args", "env"}}}`). Robin starts each one over stdio when first needed and stops it after 10 idle minutes.
+- The hub lists tools (`tools/list`) and calls them (`tools/call`) with JSON-RPC 2.0. Each tool gets a risk: `read` when its annotations say `readOnlyHint`, otherwise `write`, and `send` or `delete` when the name says so. Non-read tools need the user's OK.
+- The planner sees the tool list (name, description, input schema, trimmed) and can answer with a `tool` action. Results go back to the model as text, cut to 8 KB.
+- Connectors for mail, calendar, Slack and GitHub are the user's MCP servers. Robin ships an example `mcp.json` and the skills of section 2 cover Mail and Calendar with no server.
+- Exit test: "Robin, summarise my unread mail" (through `mail.unread` or a mail server) and "Robin, create an issue in <repo> titled …" (GitHub server, with approval).
+
+## 4. P5 Proactive (`crates/robind/src/proactive.rs`, `memory.rs`)
+
+- Memory: SQLite at `~/Library/Application Support/Robin/memory.db`. Tables: `timeline(t, kind, app, detail_hash)` kept 7 days, `facts(id, text, source, t)`, `suggestions(id, trigger, t, outcome)`. The timeline stores app switches, task outcomes and trigger events, never what was said or typed.
+- Triggers: `meeting_soon` (calendar event in 2 minutes), `app_opened(name)`, `time(hh:mm)`, `build_failed` (a connector event), `repeated_sequence` (learned).
+- Rules come from `~/Robin/rules.md` (section 5) and from "Robin, when X, do Y".
+- Learned patterns: the same sequence of at least two task actions or app switches, within 10 minutes after the same trigger kind, on 3 different days. Robin then offers to take it over.
+- A suggestion is a card with Accept and Dismiss (`suggest{id, text}` / `suggestion{id, accepted}`). Enter accepts, Esc dismisses. A dismissal halves that trigger's score. Quiet hours from `rules.md` hold all cards.
+- Exit test: a week of use with at least 2 suggestions a day and 40% or more accepted. The daily counts are in `audit.jsonl` as `{"kind":"suggestion", "trigger", "outcome"}`.
+
+## 5. P6 Reach
+
+- `~/Robin/me.md`: what Robin knows about the user. Robin reads it at start and on change, and passes it to the planner. Robin proposes additions as a card ("Remember that Dana is your manager?"), and writes only after Accept.
+- `~/Robin/rules.md`: Markdown with sections `## Never`, `## Ask first`, `## Allowed`, `## Quiet hours`, `## Ignore apps`, `## When`. Robin reloads it on change. `Never` and `Ask first` lines tighten the safety policy. `Ignore apps` adds to the capture denylist. `When` lines are proactive rules.
+- Drag in and out: files or text dropped on the presence mark become the subject of the next request ("Robin, summarise this"). A finished result card can be dragged into another app as text.
+- Devices: a phone pairs by scanning a QR code with a one-time key (X25519 key exchange, then ChaCha20-Poly1305 for every message). Messages go through a relay that sees only ciphertext. The relay is a small binary (`robin-relay`) the user runs on a host they choose. A task is identified by an id and its last completed step, so it continues after the Mac changes network (Wi-Fi to VPN) when the connection comes back.
+- Exit test: a task started on the phone finishes on the Mac across a Wi-Fi to VPN switch.

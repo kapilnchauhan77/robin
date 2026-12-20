@@ -21,4 +21,5 @@ pub mod reach;
 pub mod rules;
 pub mod dropped;
 pub mod offers;
+pub mod notify;
 pub mod remote;

@@ -137,6 +137,17 @@ pub enum Incoming {
     InjectTranscript {
         text: String,
     },
+    /// A Notification Center banner the app read (P5 notification summary). Content: never logged.
+    Notification {
+        #[serde(default)]
+        app: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        body: String,
+        #[serde(default)]
+        t: f64,
+    },
     #[serde(other)]
     Unknown,
 }

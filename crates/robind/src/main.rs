@@ -10,6 +10,7 @@ use robind::ipc::{read_frame, write_frame, Incoming};
 use robind::dropped::{Inbox, Subject};
 use robind::mcp::{self, Hub, ToolInfo};
 use robind::memory::{self, KeychainKey, Memory};
+use robind::notify::{self, Decide, NOut, Notify};
 use robind::offers::Offers;
 use robind::proactive::{self, Trigger, TriggerKind};
 use robind::reach::endpoint::{self, Inbound};
@@ -61,6 +62,8 @@ enum Ev {
     /// P5 ambient help: a need check or an answer job finished.
     AmbientDetect(u64, Result<String, String>),
     AmbientAnswer(u64, Result<String, String>),
+    /// P5 notification summary: a decision job finished.
+    NotifyDecided(u64, Result<String, String>),
 }
 
 /// The model-backed parts: Look and its pool, Hands and its two tiers (the strong one started on first use),
@@ -88,6 +91,9 @@ struct Brains {
     tool_call: Option<(String, tokio::task::AbortHandle)>,
     /// P5 ambient help (off until the app's toggle turns it on).
     ambient: Ambient,
+    /// P5 notification summary, and the engine that decides priorities.
+    notify: Notify,
+    decider: std::rc::Rc<dyn Decide>,
     ev_tx: mpsc::UnboundedSender<Ev>,
 }
 
@@ -104,13 +110,50 @@ impl Brains {
         let s = (now / 1000.0) as i64;
         let gate = Gate {
             busy: self.busy(),
-            card_up: self.offers.showing(),
+            card_up: self.offers.showing() || self.notify.showing(),
             quiet: proactive::in_quiet_hours(&rules, s, proactive::local_offset_secs(s)),
             rules: &rules,
             front: front.as_deref(),
         };
         let outs = f(&mut self.ambient, &gate);
         self.ambient_outs(outs)
+    }
+
+    /// What the notification summary needs to know about the rest.
+    fn notify_gate(&self, now: f64) -> notify::Gate {
+        let s = (now / 1000.0) as i64;
+        notify::Gate {
+            busy: self.busy(),
+            card_up: self.offers.showing() || self.ambient.showing(),
+            quiet: proactive::in_quiet_hours(&self.rules.get(), s, proactive::local_offset_secs(s)),
+        }
+    }
+
+    /// Notification summary output. The decision runs off the loop; notification text is never logged. A task from
+    /// "do it" carries the notification as untrusted content (any text it passes on needs the OK).
+    fn notify_outs(&mut self, outs: Vec<NOut>) -> Vec<Out> {
+        let mut res = vec![];
+        for o in outs {
+            match o {
+                NOut::Send(m) => res.push(Out::Send(m)),
+                NOut::Audit(v) => res.push(Out::Audit(v)),
+                NOut::Decide { id, notes } => {
+                    eprintln!("robind: notify decide {id} n={}", notes.len());
+                    let input = notify::decide_input(&notes, &self.me.get().text);
+                    let (tx, decider) = (self.ev_tx.clone(), self.decider.clone());
+                    tokio::task::spawn_local(async move {
+                        let r = tokio::time::timeout(NOTIFY_WAIT, decider.decide(input)).await.unwrap_or_else(|_| Err("model_timeout".into()));
+                        let _ = tx.send(Ev::NotifyDecided(id, r));
+                    });
+                }
+                NOut::Task { goal, content } => {
+                    eprintln!("robind: notify task words={}", goal.split_whitespace().count());
+                    self.hands.set_subject(Some(Subject::Content { what: "a notification", text: content }));
+                    res.extend(self.hands.on_hook(now_ms(), &hands::Hook::Start { utt: 0, goal, speech_end: None }));
+                }
+            }
+        }
+        res
     }
 
     /// Cards and audit records go out as usual. Model jobs run off the loop; nothing they carry is logged.
@@ -142,6 +185,7 @@ impl Brains {
     }
 }
 
+const NOTIFY_WAIT: Duration = Duration::from_secs(90);
 const AMBIENT_DETECT_WAIT: Duration = Duration::from_secs(30);
 const AMBIENT_ANSWER_WAIT: Duration = Duration::from_secs(90);
 
@@ -357,7 +401,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut b = Brains {
         look, pool, hands, fast, strong: None, strong_model, hub, tools_asked: false, mem, offers: Offers::new(),
-        rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, tool_call: None, ambient: Ambient::new(), ev_tx: ev_tx.clone(),
+        rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, tool_call: None, ambient: Ambient::new(),
+        notify: Notify::new(), decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), ev_tx: ev_tx.clone(),
     };
     // Eval only: a second socket that takes `inject_transcript`, so hands-eval can speak while the app stays connected.
     let eval_path = (std::env::var("ROBIN_EVAL").as_deref() == Ok("1")).then(|| {
@@ -563,15 +608,25 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             queue.extend(b.offers.replaced(now_ms(), mem));
                         }
                     }
-                    // Any other card (an approval, a suggestion) takes the place of an ambient card.
+                    // Any other card (an approval, a suggestion, a notification summary) takes the place of an ambient card.
                     let other_card = match &m {
                         robind::ipc::Outgoing::ChoiceCard { .. } => true,
-                        robind::ipc::Outgoing::AmbientCard { id, .. } => b.offers.owns(id),
+                        robind::ipc::Outgoing::AmbientCard { id, .. } => b.offers.owns(id) || b.notify.owns(id),
                         _ => false,
                     };
                     if other_card {
                         let r = b.ambient.replaced(now_ms());
                         queue.extend(b.ambient_outs(r));
+                    }
+                    // ... and of a notification summary card.
+                    let replaces_summary = match &m {
+                        robind::ipc::Outgoing::ChoiceCard { .. } => true,
+                        robind::ipc::Outgoing::AmbientCard { id, .. } => !b.notify.owns(id),
+                        _ => false,
+                    };
+                    if replaces_summary {
+                        let r = b.notify.replaced(now_ms());
+                        queue.extend(b.notify_outs(r));
                     }
                     // While drawing, the mark rests on its drawing label instead of disappearing.
                     let m = match m {
@@ -588,6 +643,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if let (Some(c), Ok(buf)) = (client, serde_json::to_vec(&m)) {
                         let _ = c.tx.send(buf);
                     }
+                }
+                Out::Notify(h) => {
+                    eprintln!("robind: notify {}", if h == notify::Hook::Ask { "ask" } else { "act" });
+                    let now = now_ms();
+                    let r = match &h {
+                        notify::Hook::Ask => b.notify.ask(now),
+                        notify::Hook::Act(w) => b.notify.act(now, w),
+                    };
+                    queue.extend(b.notify_outs(r));
                 }
                 Out::Look(look::Hook::Woke) => {
                     if b.pool.idle_deadline().is_none() {
@@ -654,10 +718,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let answered = b.look.take_answered();
         engine.set_look_busy(now_ms(), b.look.busy(), answered);
         engine.set_hands(b.hands.mode());
+        engine.set_notify_follow(b.notify.follow_open(now_ms()));
         let alone_at = alone_since.map(|t| t + ALONE_EXIT_MS);
         let strong_idle = b.strong.as_ref().and_then(Pool::idle_deadline);
         let offers_at = b.mem.as_ref().and(b.offers.next_deadline());
-        let deadline = [engine.next_deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at, offers_at, b.inbox.next_deadline(), b.ambient.next_deadline()]
+        let deadline = [engine.next_deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at, offers_at, b.inbox.next_deadline(), b.ambient.next_deadline(), b.notify.next_deadline()]
             .into_iter()
             .flatten()
             .reduce(f64::min);
@@ -705,6 +770,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     outs.extend(b.offers.tick(now_ms(), &b.rules.get(), m, busy));
                 }
                 outs.extend(b.ambient(now_ms(), |a, g| a.tick(now_ms(), g)));
+                let g = b.notify_gate(now_ms());
+                let r = b.notify.tick(now_ms(), &g);
+                outs.extend(b.notify_outs(r));
                 flush(outs, &client, &mut audit, &mut b, &dg);
             }
             ev = ev_rx.recv() => {
@@ -822,10 +890,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let outs = b.ambient(now_ms(), |a, g| a.on_answer_done(now_ms(), id, res, g));
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
+                    Ev::NotifyDecided(id, res) => {
+                        eprintln!("robind: notify decide {id} {}", if res.is_ok() { "ok" } else { "failed" });
+                        let g = b.notify_gate(now_ms());
+                        let r = b.notify.on_decided(now_ms(), id, res, &g);
+                        let outs = b.notify_outs(r);
+                        flush(outs, &client, &mut audit, &mut b, &dg);
+                    }
                     Ev::Inject(text) => {
                         eprintln!("robind: injected transcript words={}", text.split_whitespace().count());
                         engine.set_drawing(dg.active.load(std::sync::atomic::Ordering::SeqCst));
                         engine.set_hands(b.hands.mode());
+                        engine.set_notify_follow(b.notify.follow_open(now_ms()));
                         let outs = engine.on_injected(now_ms(), &text);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
@@ -851,6 +927,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 let answered = b.look.take_answered();
                                 engine.set_look_busy(now, b.look.busy(), answered);
                                 engine.set_hands(b.hands.mode());
+                                engine.set_notify_follow(b.notify.follow_open(now));
                                 // P5 ambient help hears room talk too (RAM only, never logged).
                                 b.ambient.on_transcript(now, t.utterance, &t.text, t.is_final);
                                 let outs = engine.on_transcript(now, &t);
@@ -898,6 +975,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             Incoming::UserInput { kind, key, .. } => {
                                 eprintln!("robind: user_input {kind}");
                                 b.ambient.on_user_input(now);
+                                b.notify.on_user_input(now);
                                 b.hands.on_user_input(now, &kind, key.as_deref())
                             }
                             Incoming::Choice { id, ok } => {
@@ -906,6 +984,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     _ if b.ambient.owns(&id) => {
                                         let r = b.ambient.on_choice(now, &id, ok);
                                         b.ambient_outs(r)
+                                    }
+                                    _ if b.notify.owns(&id) => {
+                                        let r = b.notify.on_choice(now, &id, ok);
+                                        b.notify_outs(r)
                                     }
                                     Some(m) if b.offers.owns(&id) => b.offers.on_choice(now, &id, ok, m),
                                     _ => b.hands.on_choice(now, &id, ok),
@@ -926,6 +1008,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             // Only on the eval socket.
                             Incoming::InjectTranscript { .. } => vec![],
+                            Incoming::Notification { app, title, body, .. } => {
+                                // Counts only: the app name, title and text are never logged.
+                                eprintln!("robind: notification (buffered {})", b.notify.len());
+                                let g = b.notify_gate(now);
+                                let r = b.notify.on_note(now, &app, &title, &body, &b.rules.get(), &g);
+                                b.notify_outs(r)
+                            }
                             Incoming::ActionResult { id, ok, error, t_done } => {
                                 eprintln!("robind: action_result {id} ok={ok}");
                                 engine.on_action_result(now, &id, ok, error.as_deref(), t_done)

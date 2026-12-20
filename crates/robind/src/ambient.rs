@@ -438,6 +438,11 @@ impl Ambient {
         self.card.as_ref().is_some_and(|c| c.id == id)
     }
 
+    /// An ambient card is up.
+    pub fn showing(&self) -> bool {
+        self.card.is_some()
+    }
+
     pub fn on_choice(&mut self, now: f64, id: &str, ok: bool) -> Vec<AOut> {
         let Some(c) = self.card.as_ref().filter(|c| c.id == id) else { return vec![] };
         let outcome = if ok {

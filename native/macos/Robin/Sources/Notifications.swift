@@ -1,0 +1,140 @@
+import AppKit
+import ApplicationServices
+
+/// One Notification Center banner as read through Accessibility.
+struct Banner: Sendable {
+    let app: String
+    let title: String
+    let body: String
+}
+
+/// P5 notification summary: reads Notification Center banners (process `com.apple.notificationcenterui`) through
+/// Accessibility and sends `notification{app, title, body, t}` to robind. A light poll every 2 s: with no banner on
+/// screen it reads one attribute. robind decides what to ignore (rules.md `## Ignore apps`); the app only reads.
+/// The log gets counts only, never what a banner says.
+@MainActor
+final class NotificationWatcher {
+    private let daemon: Daemon
+    private var timer: Timer?
+    /// Banners already sent (app, title, body), with when: a banner stays up for seconds and is read many times.
+    private var seen: [String: Double] = [:]
+    private let queue = DispatchQueue(label: "robin.notifications", qos: .utility)
+    private var reading = false
+
+    init(daemon: Daemon) { self.daemon = daemon }
+
+    func start() {
+        timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.poll() }
+        }
+    }
+
+    private func poll() {
+        // Robin never asks for Accessibility on its own: without it there is nothing to read.
+        guard !reading, AXIsProcessTrusted(),
+              let pid = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.notificationcenterui").first?.processIdentifier
+        else { return }
+        reading = true
+        queue.async { [weak self] in
+            let banners = NotificationReader.read(pid: pid)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self?.deliver(banners) }
+            }
+        }
+    }
+
+    private func deliver(_ banners: [Banner]) {
+        reading = false
+        let now = nowMs()
+        seen = seen.filter { now - $0.value < 600_000 }
+        var sent = 0
+        for b in banners {
+            let sig = b.app + "\u{1}" + b.title + "\u{1}" + b.body
+            if seen[sig] != nil { continue }
+            seen[sig] = now
+            if b.app.caseInsensitiveCompare("Robin") == .orderedSame { continue }
+            daemon.send(["type": "notification", "app": b.app, "title": b.title, "body": String(b.body.prefix(1000)), "t": now])
+            sent += 1
+        }
+        if sent > 0 { log("notifications sent=\(sent)") }
+    }
+}
+
+/// Reads banners out of Notification Center's windows. Tolerant of layout changes between macOS versions: a banner is
+/// a group whose subrole starts with `AXNotificationCenter` (Sonoma and later: `AXNotificationCenterBanner`,
+/// `AXNotificationCenterAlert`), or failing that one that offers a custom "Close" action. Its static texts are the
+/// title and body; the app name comes from the group's description ("Mail, Dana, Slides…") when it has one.
+enum NotificationReader {
+    nonisolated static let maxDepth = 12
+    nonisolated static let maxNodes = 600
+    nonisolated static let budget: CFAbsoluteTime = 0.100
+
+    nonisolated static func read(pid: pid_t) -> [Banner] {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.25)
+        let windows = children(app, kAXWindowsAttribute)
+        if windows.isEmpty { return [] }
+        let deadline = CFAbsoluteTimeGetCurrent() + budget
+        var nodes = 0
+        var out: [Banner] = []
+        func walk(_ el: AXUIElement, _ depth: Int) {
+            nodes += 1
+            if depth > maxDepth || nodes > maxNodes || CFAbsoluteTimeGetCurrent() > deadline { return }
+            if isBanner(el) {
+                if let b = banner(el) { out.append(b) }
+                return
+            }
+            for c in children(el, kAXChildrenAttribute) { walk(c, depth + 1) }
+        }
+        for w in windows { walk(w, 0) }
+        return out
+    }
+
+    nonisolated static func children(_ el: AXUIElement, _ attr: String) -> [AXUIElement] {
+        var v: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &v) == .success, let arr = v as? [AXUIElement] else { return [] }
+        return arr
+    }
+
+    nonisolated static func isBanner(_ el: AXUIElement) -> Bool {
+        if AXu.string(el, kAXSubroleAttribute)?.hasPrefix("AXNotificationCenter") == true { return true }
+        guard AXu.string(el, kAXRoleAttribute) == "AXGroup" else { return false }
+        var names: CFArray?
+        guard AXUIElementCopyActionNames(el, &names) == .success, let list = names as? [String] else { return false }
+        return list.contains { $0.contains("Name:Close") }
+    }
+
+    /// Static texts under the banner, in reading order (at most 8, depth 6).
+    nonisolated static func texts(_ el: AXUIElement, _ depth: Int = 0, into out: inout [String]) {
+        if depth > 6 || out.count >= 8 { return }
+        for c in children(el, kAXChildrenAttribute) {
+            let role = AXu.string(c, kAXRoleAttribute)
+            if role == "AXStaticText" || role == "AXTextArea" {
+                if let s = (AXu.string(c, kAXValueAttribute) ?? AXu.string(c, kAXDescriptionAttribute))?
+                    .trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty, !out.contains(s) {
+                    out.append(s)
+                }
+            } else {
+                texts(c, depth + 1, into: &out)
+            }
+        }
+    }
+
+    nonisolated static func banner(_ el: AXUIElement) -> Banner? {
+        var parts: [String] = []
+        texts(el, into: &parts)
+        let desc = (AXu.string(el, kAXDescriptionAttribute) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let descParts = desc.components(separatedBy: ", ").filter { !$0.isEmpty }
+        if parts.isEmpty {
+            // Only a description: "App, Title, Body".
+            guard descParts.count >= 2 else { return nil }
+            return Banner(app: descParts[0], title: descParts[1], body: descParts.dropFirst(2).joined(separator: ", "))
+        }
+        let title = parts[0]
+        let body = parts.dropFirst().joined(separator: "\n")
+        var app = AXu.string(el, kAXTitleAttribute) ?? ""
+        if let first = descParts.first, first != title, !parts.contains(first) { app = first }
+        if app.isEmpty { app = "Unknown app" }
+        return Banner(app: app, title: title, body: body)
+    }
+}

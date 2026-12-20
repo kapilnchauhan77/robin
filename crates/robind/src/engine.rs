@@ -45,6 +45,8 @@ pub enum Out {
     Tool { id: String, server: String, name: String, args: Value },
     /// The task that made the tool call `id` ended while it ran: abort the call.
     CancelTool { id: String },
+    /// "Robin, what did I miss?", or "do it" right after a notification summary (notify.rs).
+    Notify(crate::notify::Hook),
     /// A timeline row for memory (P5): `kind` (`action`, `task`), `app` (an action kind or outcome) and a hash.
     /// Never raw text.
     Timeline { kind: &'static str, app: String, detail_hash: String },
@@ -119,6 +121,8 @@ pub struct Engine {
     board_labels: Vec<String>,
     /// What the running task is doing (set by the caller from hands.rs).
     hands: crate::hands::Mode,
+    /// A notification summary was just shown: "do it" / "reply to her" are for it.
+    notify_follow: bool,
 }
 
 /// What Robin can do now: said when a final text for Robin asks for nothing it knows.
@@ -290,12 +294,18 @@ impl Engine {
             index, utt: None, max_utt: None, follow: Follow::default(), idle_at: None, pending: HashMap::new(),
             finished: Vec::new(), next_id: 0, wake_follow_until: None, look_busy: false, drawing: false,
             board_labels: Vec::new(), talk_chain: 0, hands: crate::hands::Mode::Idle,
+            notify_follow: false,
         }
     }
 
     /// A task runs, waits for an OK or is paused: short replies ("yes", "go on", "stop") are for it.
     pub fn set_hands(&mut self, mode: crate::hands::Mode) {
         self.hands = mode;
+    }
+
+    /// A notification summary is on screen or was just shown (notify.rs `follow_open`).
+    pub fn set_notify_follow(&mut self, open: bool) {
+        self.notify_follow = open;
     }
 
     /// While a question about the screen runs, utterances without the wake word leave the presence mark alone.
@@ -492,6 +502,36 @@ impl Engine {
                 u.for_robin = true;
                 u.final_seen = true;
                 out.push(Out::Hands(h));
+                self.close_utt(now, &mut out);
+                return out;
+            }
+        }
+        // Notifications (notify.rs): "Robin, what did I miss?" always; "do it" / "reply to her" right after a summary,
+        // when no task waits for an OK (there "do it" approves). Without the wake word only a short reply counts.
+        if t.is_final && !u.acted && !u.about_robin && !self.drawing {
+            let named = wake_rest.is_some() || u.wake_follow;
+            let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
+            let hook = if named && crate::notify::is_ask(&cmd) {
+                Some(crate::notify::Hook::Ask)
+            } else if self.notify_follow && self.hands == crate::hands::Mode::Idle {
+                crate::notify::act_goal(&cmd)
+                    .filter(|w| named || matches!(w, crate::notify::ActWords::NextStep) || cmd.split_whitespace().count() <= 4)
+                    .map(|w| match w {
+                        // The user's own spelling ("I'm", "Q3"), as for a task goal.
+                        crate::notify::ActWords::Own(g) => crate::notify::ActWords::Own(crate::hands::raw_goal(&t.text, &g)),
+                        w => w,
+                    })
+                    .map(crate::notify::Hook::Act)
+            } else {
+                None
+            };
+            if let Some(h) = hook {
+                u.acted = true;
+                u.for_robin = true;
+                u.final_seen = true;
+                self.idle_at = None;
+                presence(&mut out, &mut self.idle_at, PresenceState::Idle, None);
+                out.push(Out::Notify(h));
                 self.close_utt(now, &mut out);
                 return out;
             }
@@ -2103,5 +2143,32 @@ mod tests {
         // the app's next utterance (6) is heard, not taken for the injected one
         let o = e.on_transcript(2000.0, &tr(6, "Robin, open Notes", true, Some(2000.0), 2000.0));
         assert_eq!(actions(&o).len(), 1);
+    }
+
+    fn notify_hook(o: &[Out]) -> Option<crate::notify::Hook> {
+        o.iter().find_map(|x| if let Out::Notify(h) = x { Some(h.clone()) } else { None })
+    }
+
+    #[test]
+    fn what_did_i_miss_and_do_it_after_a_summary() {
+        use crate::notify::{ActWords, Hook as N};
+        let mut e = eng();
+        assert_eq!(notify_hook(&e.on_transcript(1000.0, &tr(1, "Robin, what did I miss?", true, Some(990.0), 1000.0))), Some(N::Ask));
+        // Without the wake word it is room talk.
+        assert_eq!(notify_hook(&e.on_transcript(2000.0, &tr(2, "What did I miss?", true, Some(1990.0), 2000.0))), None);
+        // "Do it" counts only right after a summary.
+        assert_eq!(notify_hook(&e.on_transcript(3000.0, &tr(3, "Do it.", true, Some(2990.0), 3000.0))), None);
+        e.set_notify_follow(true);
+        assert_eq!(notify_hook(&e.on_transcript(4000.0, &tr(4, "Do it.", true, Some(3990.0), 4000.0))), Some(N::Act(ActWords::NextStep)));
+        let o = e.on_transcript(5000.0, &tr(5, "Robin, reply to her and say I'm on it.", true, Some(4990.0), 5000.0));
+        assert_eq!(notify_hook(&o), Some(N::Act(ActWords::Own("reply to her and say I'm on it".into()))));
+        assert!(!o.iter().any(|x| matches!(x, Out::Hands(_))), "not a plain task without the notification");
+        // A long sentence without the wake word is room talk.
+        assert_eq!(notify_hook(&e.on_transcript(6000.0, &tr(6, "reply to him later when you get the numbers", true, Some(5990.0), 6000.0))), None);
+        // While a task waits for an OK, "do it" approves it.
+        e.set_hands(crate::hands::Mode::Waiting);
+        let o = e.on_transcript(7000.0, &tr(7, "Do it.", true, Some(6990.0), 7000.0));
+        assert_eq!(notify_hook(&o), None);
+        assert!(o.contains(&Out::Hands(crate::hands::Hook::Approve)));
     }
 }

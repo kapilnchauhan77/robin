@@ -128,6 +128,12 @@ Privacy: what Robin hears and reads for this stays in memory for 3 minutes and i
 
 Limits: at most 4 cards an hour, one per topic, none in quiet hours or while a task or another card is up. Only the Mac's microphone is heard, so the other side of a call is not. System audio capture is not built. Details in docs/HANDS.md section 4.1.
 
+### Notification summary (P5)
+
+When a banner appears (Mail, Slack, Teams or any app), Robin reads it through Accessibility, batches what came in over the next minute, and asks Claude what needs you. If something does, one card shows the headline and up to three lines like "Dana: slides for the board → send her the slides". Say "do it" or "reply to her" right after and Robin starts that as a task, with any send still waiting for your OK. "Robin, what did I miss?" always answers, also with "Nothing needs you".
+
+Privacy: notifications stay in memory for 24 hours and are never written to disk, the memory database, logs or the audit file, which records counts per app and per priority. Apps in `## Ignore apps` are dropped on arrival. Limits: at most one unasked summary every 10 minutes, none in quiet hours or while a task or another card is up. Verified: the banner reader on macOS 27 with a real banner. Not yet tested end to end with real Mail, Slack or Teams banners. Details: [docs/HANDS.md](docs/HANDS.md) section 4.2.
+
 ## P6 Reach
 
 Built: `rules.rs` (`rules.md` and `me.md` parsing, reload by mtime polling every 2 s, `tightens` for the safety policy, examples in `docs/rules.example.md` and `docs/me.example.md`), `reach.rs` (QR pairing with X25519, ChaCha20-Poly1305 sealing with counters, task handoff and resume), `robin-relay` (opaque frame relay, loopback only unless `--allow-public`) and `robin-phone` (CLI stand-in for the phone).

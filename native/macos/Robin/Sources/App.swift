@@ -34,6 +34,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hands: Hands!
     private var choice: ChoiceCard!
     private var userInput: UserInputMonitor!
+    private var notifications: NotificationWatcher!
     private let screenItem = NSMenuItem(title: "Allow Screen Recording (to ask about the screen)\u{2026}", action: #selector(openScreenSettings), keyEquivalent: "")
     private let axItem = NSMenuItem(title: "Allow Accessibility (exact pointing)\u{2026}", action: #selector(askAccessibility), keyEquivalent: "")
     private var axHintShown = false
@@ -51,6 +52,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         choice.screen = { [weak self] in self?.presence.currentScreen }
         userInput = UserInputMonitor(daemon: daemon)
         userInput.start()
+        // P5 notification summary: banners go to robind (not in the test modes, where the screen is not real).
+        notifications = NotificationWatcher(daemon: daemon)
+        if flags.audioFile == nil && flags.screenImage == nil { notifications.start() }
         ink.cardScreen = { [weak self] in self?.presence.currentScreen }
         ink.onShown = { [weak self] id, snapped in
             self?.daemon.send(["type": "ink_shown", "id": id, "t_shown": nowMs(), "snapped": snapped])

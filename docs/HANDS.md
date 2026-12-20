@@ -23,7 +23,9 @@ Rules that hold for every part:
 
 Without the wake word (follow-up window, conversation) the task verb must come first, so room talk such as "my email is so full today" or "the issue is the wifi" never starts a task.
 
-Engine output: `Out::Hands(hands::Hook::Start { utt, goal, speech_end, trust })` (`trust` is `user` for the user’s words, section 1.4). Other hooks: `Hook::Approve`, `Hook::Deny` (spoken "yes", "do it", "go ahead", "send it" / "no", "don't", "cancel"), `Hook::Resume` ("go on", "continue", "carry on", "resume"), `Hook::Stop` ("stop", "cancel that", "never mind" while a task runs). These short replies need no wake word while a task waits for an answer or is paused.
+Engine output: `Out::Hands(hands::Hook::Start { utt, goal, speech_end, trust })` (`trust` is `user` for the user’s words, section 1.4). Other hooks: `Hook::Approve`, `Hook::Deny` (spoken "yes", "do it", "go ahead", "send it" / "no", "don't", "cancel"), `Hook::Resume` ("go on", "continue", "carry on", "resume"), `Hook::Stop` ("stop", "cancel that", "never mind" while a task runs), `Hook::Answer { text }` (the answer to a task's question, section 1.3). These short replies need no wake word while a task waits for an answer or is paused.
+
+While a task asks a question (`Mode::Asking`), the next final utterance is the answer, wake word or not, unless it is "stop", "cancel" or "never mind" (those stop the task) or only fillers ("um", "uh", "hmm"), which are ignored. The answer keeps the user's spelling. Tradeoff: Robin cannot tell an answer from room talk, so whatever is said next within the 60 s counts. One utterance answers the question and nothing after it is taken.
 
 ### 1.2 The loop (`crates/robind/src/hands.rs`)
 
@@ -67,7 +69,14 @@ Action kinds and fields:
 | `tool` | `server`, `name`, `args` | P4 connector tool (section 3) |
 | `wait` | `ms` (≤ 3000) | nothing, then look again |
 
-`done: true` ends the task with `say` as the final card. `{"fail": "reason"}` ends it as failed.
+`done: true` ends the task with `say` as the final card. `{"fail": "reason"}` ends it as failed. With `"missing": "which repo"` the card says "I couldn’t tell which repo." instead of the reason.
+
+Questions. `{"action": {"kind": "ask", "question": "Which repo should the issue go in?", "options": ["robin", "notchling"]}}` asks the user instead of guessing. The prompt tells the planner to ask when a detail needed to create, send, delete or change something outside the screen (a connector tool, mail, a file, an event) is missing or sounds misheard, to check me.md first ("my robin repo"), and to guess freely for reading and harmless steps. Speech recognition garbles names ("create a great Bihu on the Robin book" for "create a GitHub issue in the robin repo"), so a question costs less than a wrong issue.
+
+- The question shows on a `choice_card` with no yes button, a Cancel button and up to 4 option buttons (`options`, each cut to 20 characters, duplicates dropped). Robin does not say it aloud. The card text is Robin's question followed by how to answer, so it never reads as the user's words.
+- The task waits in `Mode::Asking` for 60 s (not counted against the 120 s limit). The answer comes by voice (section 1.1) or by a click on an option. Cancel, Esc, "cancel" or "never mind" stop the task. No answer stops it with "No answer, so I stopped." (`why` `no_answer`).
+- The answer goes to every later plan as "You asked: … / The user answered: …", marked as the user's own words, so text from it may carry `src: "user"`. It never changes the task's trust or provenance: after a tool result or dropped text, or on an `untrusted` goal, text still needs the OK. A question the planner asks after reading screen or tool text is shown as Robin's question and gains nothing.
+- At most 2 questions per task. A third `ask` ends the task as failed (`why` `gave_up`) with "I still couldn’t tell what you meant, so I stopped. Try again with the details."
 
 `src` says where a text argument came from: `user` (the user's own words), `robin` (Robin composed it, such as a reply), or `screen` (copied from the screen, mail, a page or a service result).
 
@@ -100,7 +109,7 @@ Daemon → app:
 
 - `capture_screen{id, ax: true}`: as today, plus `elements` in the answer.
 - `act{id, task, step, action}` where `action` is one row of the table above with `el` resolved to the snapshot id and `x, y` already in global screen points.
-- `choice_card{id, text, yes, no, ttl_ms}`: a card with two buttons ("Send" / "Cancel", "Accept" / "Dismiss"). Enter presses `yes` and Esc presses `no` while it shows. Used for approvals (P2), suggestions (P5) and memory proposals (P6).
+- `choice_card{id, text, yes, no, ttl_ms}`: a card with two buttons ("Send" / "Cancel", "Accept" / "Dismiss"). Enter presses `yes` and Esc presses `no` while it shows. Used for approvals (P2), suggestions (P5) and memory proposals (P6). A task's question (section 1.3) sends `yes: ""`, `no: "Cancel"` and `options` (up to 4 buttons).
 - `card{…}` as today.
 
 App → daemon:
@@ -108,11 +117,11 @@ App → daemon:
 - `screen{…, elements: [{id, role, label, value?, frame{x,y,w,h}, enabled, focused, secure?}], snapshot}`: at most 200 elements from the front window, visible on screen, actionable roles first. `label` is the title, description, placeholder or help text, cut to 80 characters. `value` only for text fields, cut to 200. Never for secure fields.
 - `act_result{id, ok, error?, t_done}`.
 - `user_input{kind, t}`.
-- `choice{id, ok}`: the answer to a `choice_card` (a button, Enter or Esc). No answer before `ttl_ms` counts as `no`.
+- `choice{id, ok, option?}`: the answer to a `choice_card` (a button, Enter or Esc). No answer before `ttl_ms` counts as `no`. A click on a question's option `i` sends `ok: true, option: i`.
 
 ### 1.7 Audit records
 
-`{"kind":"task","id","steps","ended":"done|failed|stopped|timeout","tier_max":"fast|strong","approvals","ms":{"total","first_action"}}` and one `{"kind":"act","task","step","action":"press","ok","ms"}` per action. No labels, text or values.
+`{"kind":"task","id","steps","ended":"done|failed|stopped|timeout","tier_max":"fast|strong","approvals","asks","ms":{"total","first_action"}}` and one `{"kind":"act","task","step","action":"press","ok","ms"}` per action. No labels, text or values.
 
 ### 1.8 Exit test
 

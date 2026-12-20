@@ -112,11 +112,14 @@ pub enum Incoming {
         #[serde(default)]
         t: f64,
     },
-    /// The answer to a `choice_card`: a button, Enter (`ok: true`) or Esc (`ok: false`).
+    /// The answer to a `choice_card`: a button, Enter (`ok: true`) or Esc (`ok: false`). `option`: the index of the
+    /// option button clicked on a card that had `options`.
     Choice {
         id: String,
         #[serde(default)]
         ok: bool,
+        #[serde(default)]
+        option: Option<usize>,
     },
     /// Files or text dropped on the presence mark (P6): the subject of the next request. Never logged.
     Dropped {
@@ -221,6 +224,10 @@ pub enum Outgoing {
         yes: String,
         no: String,
         ttl_ms: u64,
+        /// A task's question (HANDS.md 1.3): up to 4 answers as buttons instead of `yes`. Answered with
+        /// `choice{id, ok: true, option}`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<String>,
     },
     /// A `choice_card` that was not asked for (P5 ambient help, a suggestion). `keys: false`: Enter and Esc stay with
     /// the user's app; only a click on a button answers it.
@@ -321,7 +328,7 @@ mod tests {
         let m: Incoming = serde_json::from_str(r#"{"type":"user_input","kind":"click","t":1.0}"#).unwrap();
         assert!(matches!(m, Incoming::UserInput { kind, key: None, .. } if kind == "click"));
         let m: Incoming = serde_json::from_str(r#"{"type":"choice","id":"c1","ok":true}"#).unwrap();
-        assert_eq!(m, Incoming::Choice { id: "c1".into(), ok: true });
+        assert_eq!(m, Incoming::Choice { id: "c1".into(), ok: true, option: None });
         // capture_screen carries ax only when asked
         let v = serde_json::to_value(Outgoing::CaptureScreen { id: "l1".into(), ax: false }).unwrap();
         assert!(v.get("ax").is_none());
@@ -329,8 +336,14 @@ mod tests {
         assert_eq!(v["ax"], true);
         let v = serde_json::to_value(Outgoing::Act { id: "h1.1".into(), task: "h1".into(), step: 1, snapshot: Some("s9".into()), action: serde_json::json!({"kind":"press","el":"e3"}) }).unwrap();
         assert_eq!((v["type"].as_str(), v["action"]["kind"].as_str(), v["snapshot"].as_str()), (Some("act"), Some("press"), Some("s9")));
-        let v = serde_json::to_value(Outgoing::ChoiceCard { id: "c1".into(), text: "Press Send?".into(), yes: "Send".into(), no: "Cancel".into(), ttl_ms: 60_000 }).unwrap();
+        let v = serde_json::to_value(Outgoing::ChoiceCard { id: "c1".into(), text: "Press Send?".into(), yes: "Send".into(), no: "Cancel".into(), ttl_ms: 60_000, options: vec![] }).unwrap();
         assert_eq!((v["type"].as_str(), v["yes"].as_str(), v["ttl_ms"].as_u64()), (Some("choice_card"), Some("Send"), Some(60_000)));
+        assert!(v.get("options").is_none(), "an approval card has no options");
+        // a task's question: options as buttons, answered with the option's index
+        let v = serde_json::to_value(Outgoing::ChoiceCard { id: "c2".into(), text: "Which repo?".into(), yes: String::new(), no: "Cancel".into(), ttl_ms: 62_000, options: vec!["robin".into(), "notchling".into()] }).unwrap();
+        assert_eq!(v["options"], serde_json::json!(["robin", "notchling"]));
+        let m: Incoming = serde_json::from_str(r#"{"type":"choice","id":"c2","ok":true,"option":1}"#).unwrap();
+        assert_eq!(m, Incoming::Choice { id: "c2".into(), ok: true, option: Some(1) });
     }
 
     #[test]

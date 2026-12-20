@@ -338,7 +338,8 @@ pub fn reply(cmd: &str, mode: Mode, hands: crate::hands::Mode) -> Option<Hook> {
     } else {
         return None;
     };
-    if h != Hook::Stop && matches!(hands, crate::hands::Mode::Waiting | crate::hands::Mode::Paused) && crate::hands::reply(c, hands).is_some() {
+    // A task's question takes the next utterance as its answer: "next" or "go back" may be one.
+    if h != Hook::Stop && (hands == crate::hands::Mode::Asking || matches!(hands, crate::hands::Mode::Waiting | crate::hands::Mode::Paused) && crate::hands::reply(c, hands).is_some()) {
         return None;
     }
     Some(h)

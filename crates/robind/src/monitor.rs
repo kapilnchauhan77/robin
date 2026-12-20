@@ -617,7 +617,7 @@ impl Monitor {
             (v.next_step.clone(), "Show me".to_string(), "Dismiss".to_string())
         };
         let mut out = vec![MOut::Send(if asked {
-            Outgoing::ChoiceCard { id: id.clone(), text, yes, no, ttl_ms: CARD_TTL_MS }
+            Outgoing::ChoiceCard { id: id.clone(), text, yes, no, ttl_ms: CARD_TTL_MS, options: vec![] }
         } else {
             Outgoing::AmbientCard { id: id.clone(), text, yes, no, ttl_ms: CARD_TTL_MS, keys: false }
         })];

@@ -493,12 +493,14 @@ private final class ChoiceButton: NSView {
 
 /// `choice_card`: the answer-card look with two buttons. Enter = yes, Esc = no (global and local key monitors that only
 /// observe, except when Robin is the front app). One at a time: a new card answers the old one `ok:false`.
+/// With `options` (a task's question, at most 4) each option is a button answered with `choice{ok:true, option}`.
 @MainActor
 final class ChoiceCard {
     private let daemon: Daemon
     private let card = Card()
     private var yesPanel: NSPanel?
     private var noPanel: NSPanel?
+    private var optionPanels: [(NSPanel, CGFloat)] = []
     private var yesW: CGFloat = 64, noW: CGFloat = 64
     private var currentId: String?
     private var gen = 0
@@ -520,7 +522,7 @@ final class ChoiceCard {
 
     /// `keys: false` (an unasked ambient card): only a click answers it, so Enter and Esc stay with the user's app.
     /// An empty `yes` shows the `no` button only, and Enter does not answer it.
-    func show(id: String, text: String, yes: String, no: String, ttlMs: Double, keys: Bool = true) {
+    func show(id: String, text: String, yes: String, no: String, ttlMs: Double, keys: Bool = true, options: [String] = []) {
         if let old = currentId { answer(old, false) }
         gen += 1
         let g = gen
@@ -532,9 +534,15 @@ final class ChoiceCard {
         let np = buttonPanel(nt, primary: false) { [weak self] in self?.answer(id, false) }
         yesPanel = yp
         noPanel = np
+        optionPanels = options.prefix(4).enumerated().map { i, o in
+            let t = String(o.prefix(20))
+            return (buttonPanel(t, primary: i == 0) { [weak self] in self?.pick(id, i) }, ChoiceButton.width(t))
+        }
+        let row = optionPanels.reduce(yesW + noW) { $0 + $1.1 + 8 } + 48
+        card.minWidth = max(240, row)
         // The card's own timer runs a little longer than ours, so ours always answers first.
         card.show(text, ttlMs: ttlMs + 1000, error: false)
-        for p in [yp, np].compactMap({ $0 }) {
+        for p in [yp, np].compactMap({ $0 }) + optionPanels.map(\.0) {
             p.alphaValue = 0
             p.orderFrontRegardless()
             NSAnimationContext.runAnimationGroup { c in c.duration = 0.18; p.animator().alphaValue = 1 }
@@ -558,25 +566,42 @@ final class ChoiceCard {
         return p
     }
 
-    /// Buttons sit in the reserved row under the text, right-aligned: [no] [yes].
+    /// Buttons sit in the reserved row under the text, right-aligned: [no] [options…] [yes].
     private func placeButtons(_ f: NSRect) {
         let y = f.minY + 10
-        let yesX = f.maxX - 16 - yesW
-        yesPanel?.setFrame(NSRect(x: yesX, y: y, width: yesW, height: buttonH), display: true)
-        let noX = yesPanel == nil ? f.maxX - 16 - noW : yesX - 8 - noW
-        noPanel?.setFrame(NSRect(x: noX, y: y, width: noW, height: buttonH), display: true)
+        var x = f.maxX - 16
+        let right: [(NSPanel, CGFloat)] = (yesPanel.map { [($0, yesW)] } ?? []) + optionPanels.reversed()
+        for (p, w) in right {
+            x -= w
+            p.setFrame(NSRect(x: x, y: y, width: w, height: buttonH), display: true)
+            x -= 8
+        }
+        noPanel?.setFrame(NSRect(x: x - noW, y: y, width: noW, height: buttonH), display: true)
+    }
+
+    private func takeDown() {
+        removeKeys()
+        for p in [yesPanel, noPanel].compactMap({ $0 }) + optionPanels.map(\.0) { p.orderOut(nil) }
+        yesPanel = nil
+        noPanel = nil
+        optionPanels = []
+        card.hide()
+    }
+
+    private func pick(_ id: String, _ index: Int) {
+        guard currentId == id else { return }
+        currentId = nil
+        gen += 1
+        takeDown()
+        log("choice \(id) option=\(index)")
+        daemon.send(["type": "choice", "id": id, "ok": true, "option": index])
     }
 
     private func answer(_ id: String, _ ok: Bool) {
         guard currentId == id else { return }
         currentId = nil
         gen += 1
-        removeKeys()
-        yesPanel?.orderOut(nil)
-        noPanel?.orderOut(nil)
-        yesPanel = nil
-        noPanel = nil
-        card.hide()
+        takeDown()
         log("choice \(id) ok=\(ok)")
         daemon.send(["type": "choice", "id": id, "ok": ok])
     }
@@ -587,12 +612,7 @@ final class ChoiceCard {
         guard currentId == id else { return }
         currentId = nil
         gen += 1
-        removeKeys()
-        yesPanel?.orderOut(nil)
-        noPanel?.orderOut(nil)
-        yesPanel = nil
-        noPanel = nil
-        card.hide()
+        takeDown()
     }
 
     private func installKeys() {

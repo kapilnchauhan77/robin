@@ -903,6 +903,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Out::Hands(h) => {
                     eprintln!("robind: hands {}", match &h {
                         hands::Hook::Start { goal, .. } => format!("start words={}", goal.split_whitespace().count()),
+                        hands::Hook::Answer { text } => format!("answer words={}", text.split_whitespace().count()),
                         other => format!("{other:?}").to_lowercase(),
                     });
                     // P6: what was dropped goes only with a task the user started by voice on this Mac, never with a
@@ -1276,8 +1277,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 o.extend(b.hands.on_user_input(now, &kind, key.as_deref()));
                                 o
                             }
-                            Incoming::Choice { id, ok } => {
-                                eprintln!("robind: choice {id} ok={ok}");
+                            Incoming::Choice { id, ok, option } => {
+                                eprintln!("robind: choice {id} ok={ok}{}", option.map(|i| format!(" option={i}")).unwrap_or_default());
                                 match &b.mem {
                                     _ if b.monitor.owns(&id) => {
                                         let busy = b.busy();
@@ -1298,7 +1299,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         b.notify_outs(r)
                                     }
                                     Some(m) if b.offers.owns(&id) => b.offers.on_choice(now, &id, ok, m),
-                                    _ => b.hands.on_choice(now, &id, ok),
+                                    _ => match option {
+                                        Some(i) if ok => b.hands.on_pick(now, &id, i),
+                                        _ => b.hands.on_choice(now, &id, ok),
+                                    },
                                 }
                             }
                             Incoming::Ambient { on } => {

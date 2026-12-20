@@ -525,12 +525,17 @@ impl Engine {
             }
         }
         // A short reply to a running task: "yes" / "no" while it waits for an OK, "go on" while paused, with or
-        // without the wake word; "Robin, stop" while it runs.
+        // without the wake word; "Robin, stop" while it runs. While it asks a question (HANDS.md 1.3), the next final
+        // utterance that is not only fillers is the answer, wake word or not: room talk said then is taken as the
+        // answer too (the 60 s limit and one answer per question bound that).
         if t.is_final && !u.acted && !u.about_robin && self.hands != crate::hands::Mode::Idle {
             let named = wake_rest.is_some() || u.wake_follow;
             let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
-            let quiet_ok = matches!(self.hands, crate::hands::Mode::Waiting | crate::hands::Mode::Paused);
-            if let Some(h) = crate::hands::reply(&cmd, self.hands).filter(|_| named || quiet_ok) {
+            let asking = self.hands == crate::hands::Mode::Asking;
+            let quiet_ok = asking || matches!(self.hands, crate::hands::Mode::Waiting | crate::hands::Mode::Paused);
+            let said = || crate::hands::answer_text(&t.text, &cmd).map(|text| crate::hands::Hook::Answer { text });
+            let hook = crate::hands::reply(&cmd, self.hands).filter(|_| named || quiet_ok).or_else(|| asking.then(said).flatten());
+            if let Some(h) = hook {
                 u.acted = true;
                 u.for_robin = true;
                 u.final_seen = true;
@@ -2223,6 +2228,38 @@ mod tests {
         e.set_hands(Mode::Idle);
         assert!(hands_hooks(&e.on_transcript(8000.0, &tr(9, "yes", true, Some(0.0), 8000.0))).is_empty());
         assert!(hands_hooks(&e.on_transcript(9000.0, &tr(10, "Robin, go on", true, Some(0.0), 9000.0))).is_empty());
+    }
+
+    #[test]
+    fn a_task_question_takes_the_next_final_utterance_as_its_answer() {
+        use crate::hands::{Hook as H, Mode};
+        let answer = |o: &[Out]| hands_hooks(o).iter().find_map(|h| if let H::Answer { text } = h { Some(text.clone()) } else { None });
+        let mut e = eng();
+        e.set_hands(Mode::Asking);
+        // no wake word needed, the user's spelling kept; never on a partial
+        assert!(hands_hooks(&e.on_transcript(0.0, &tr(1, "The Robin repo", false, None, 0.0))).is_empty());
+        let o = e.on_transcript(100.0, &tr(1, "The Robin repo.", true, Some(100.0), 100.0));
+        assert_eq!(answer(&o).as_deref(), Some("The Robin repo"));
+        assert!(goal(&o).is_none() && looks(&o).is_empty());
+        // with the wake word too, and a task verb is an answer, not a new task
+        let o = e.on_transcript(1000.0, &tr(2, "Robin, create it in notchling.", true, Some(1000.0), 1000.0));
+        assert_eq!(answer(&o).as_deref(), Some("create it in notchling"));
+        assert!(goal(&o).is_none());
+        // fillers answer nothing
+        assert!(hands_hooks(&e.on_transcript(2000.0, &tr(3, "Um, uh.", true, Some(2000.0), 2000.0))).is_empty());
+        // "never mind" stops the task
+        assert_eq!(hands_hooks(&e.on_transcript(3000.0, &tr(4, "Never mind.", true, Some(3000.0), 3000.0))), vec![&H::Stop]);
+        // a demo's "next" is the answer while a task asks
+        e.set_guide(crate::guide::Mode::Waiting);
+        let o = e.on_transcript(4000.0, &tr(5, "next", true, Some(4000.0), 4000.0));
+        assert_eq!(answer(&o).as_deref(), Some("next"));
+        assert!(!o.iter().any(|x| matches!(x, Out::Guide(_))));
+        e.set_guide(crate::guide::Mode::Idle);
+        // with no question, the same words are room talk
+        e.set_hands(Mode::Running);
+        assert!(answer(&e.on_transcript(5000.0, &tr(6, "The Robin repo.", true, Some(5000.0), 5000.0))).is_none());
+        e.set_hands(Mode::Idle);
+        assert!(hands_hooks(&e.on_transcript(6000.0, &tr(7, "The Robin repo.", true, Some(6000.0), 6000.0))).is_empty());
     }
 
     #[test]

@@ -6,9 +6,19 @@ use robind::look::{self, Look};
 use robind::diagram::{self, DgIn};
 use robind::engine::{Engine, Out};
 use robind::ipc::{read_frame, write_frame, Incoming};
+use robind::dropped::{Inbox, Subject};
+use robind::mcp::{self, Hub, ToolInfo};
+use robind::memory::{self, KeychainKey, Memory};
+use robind::offers::Offers;
+use robind::proactive::{Trigger, TriggerKind};
+use robind::reach::endpoint::{self, Inbound};
+use robind::reach::Msg;
+use robind::remote::{self, Remote};
+use robind::rules::{self, Live, Me, Rules};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::UnixListener;
 use tokio::signal::unix::{signal, SignalKind};
@@ -42,9 +52,15 @@ enum Ev {
     HandsDone(String, u32, Result<String, String>),
     /// Eval only: a final transcript from the eval socket.
     Inject(String),
+    /// P4: a connector tool call finished (its text, or an error), and the hub's tool list.
+    ToolDone(String, Result<String, String>),
+    Tools(Vec<ToolInfo>),
+    /// P6: the phone link.
+    Reach(Inbound),
 }
 
-/// The model-backed parts: Look and its pool, Hands and its two tiers (the strong one started on first use).
+/// The model-backed parts: Look and its pool, Hands and its two tiers (the strong one started on first use),
+/// and what P4 to P6 add around them.
 struct Brains {
     look: Look,
     pool: Pool,
@@ -52,6 +68,26 @@ struct Brains {
     fast: Pool,
     strong: Option<Pool>,
     strong_model: String,
+    /// P4: the MCP hub (only with `~/Robin/mcp.json`), and whether its tools were asked for.
+    hub: Option<Hub>,
+    tools_asked: bool,
+    /// P5: memory (None when it could not open) and suggestion cards.
+    mem: Option<Memory>,
+    offers: Offers,
+    /// P6: `rules.md`, `me.md`, a dropped subject, the phone link and the front app.
+    rules: Arc<Live<Rules>>,
+    me: Arc<Live<Me>>,
+    inbox: Inbox,
+    remote: Option<(Remote, mpsc::UnboundedSender<Msg>)>,
+    front: Option<String>,
+    ev_tx: mpsc::UnboundedSender<Ev>,
+}
+
+impl Brains {
+    /// A task or a question is running: no suggestion card now.
+    fn busy(&self) -> bool {
+        self.hands.mode() != hands::Mode::Idle || self.look.busy()
+    }
 }
 
 struct Client {
@@ -158,7 +194,71 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("robind: listening on {}", socket_path.display());
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Ev>();
-    let mut b = Brains { look, pool, hands, fast, strong: None, strong_model };
+    // P6: rules.md and me.md, reloaded on change (polled every 2 s). A missing file is empty.
+    let rules_live = rules::watch_rules(&rules::default_rules_path());
+    let me_live = rules::watch_me(&rules::default_me_path());
+    let mut background = vec![rules_live.spawn_poller(rules::POLL_EVERY), me_live.spawn_poller(rules::POLL_EVERY)];
+    // Connectors, memory and the phone belong to the app's own daemon, not to one run elsewhere (tests, evals).
+    let home_run = socket_path.parent() == Some(default_dir.as_path());
+    // P4: connectors only when ~/Robin/mcp.json exists. Servers start when first needed.
+    let mcp_path = mcp::default_config_path();
+    let hub = match (home_run && mcp_path.exists()).then(|| Hub::from_file(&mcp_path)) {
+        None => {
+            eprintln!("robind: no mcp.json, connectors off");
+            None
+        }
+        Some(Err(e)) => {
+            eprintln!("robind: mcp.json not usable ({e}), connectors off");
+            None
+        }
+        Some(Ok(h)) => {
+            eprintln!("robind: connectors: {} server(s)", h.server_names().len());
+            background.push(h.spawn_reaper(Duration::from_secs(60)));
+            Some(h)
+        }
+    };
+    // P5: memory, encrypted with a key in the Keychain. Without it Robin runs with no timeline and no suggestions.
+    let mem = if home_run {
+        match Memory::open(&memory::default_db_path(), &KeychainKey::default()) {
+            Ok(m) => {
+                eprintln!("robind: memory on (encrypted={})", m.encrypted);
+                Some(m)
+            }
+            Err(e) => {
+                eprintln!("robind: memory off ({})", e.split(':').next().unwrap_or(""));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    // P6: the phone, only with a pairing file. It dials out to the relay; nothing listens here.
+    let remote = match home_run.then(|| remote::load_pairing(&remote::default_pairing_path())) {
+        Some(Ok(Some((relay, peer)))) => {
+            eprintln!("robind: phone link on");
+            let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Inbound>();
+            let (out_tx, out_rx) = mpsc::unbounded_channel::<Msg>();
+            background.push(tokio::spawn(endpoint::run_forever(relay, peer, in_tx, out_rx)));
+            let etx = ev_tx.clone();
+            background.push(tokio::spawn(async move {
+                while let Some(i) = in_rx.recv().await {
+                    if etx.send(Ev::Reach(i)).is_err() {
+                        break;
+                    }
+                }
+            }));
+            Some((Remote::default(), out_tx))
+        }
+        Some(Err(code)) => {
+            eprintln!("robind: reach.json not usable ({code}), phone link off");
+            None
+        }
+        _ => None,
+    };
+    let mut b = Brains {
+        look, pool, hands, fast, strong: None, strong_model, hub, tools_asked: false, mem, offers: Offers::new(),
+        rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, ev_tx: ev_tx.clone(),
+    };
     // Eval only: a second socket that takes `inject_transcript`, so hands-eval can speak while the app stays connected.
     let eval_path = (std::env::var("ROBIN_EVAL").as_deref() == Ok("1")).then(|| {
         let mut p = socket_path.clone().into_os_string();
@@ -302,7 +402,34 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut queue: std::collections::VecDeque<Out> = outs.into();
         while let Some(o) = queue.pop_front() {
             match o {
-                Out::Audit(v) => audit.write(&v),
+                Out::Audit(v) => {
+                    // P6: a phone task's steps and end go back to the phone.
+                    if let Some((r, tx)) = b.remote.as_mut() {
+                        for m in r.on_audit(&v) {
+                            let _ = tx.send(m);
+                        }
+                    }
+                    audit.write(&v)
+                }
+                Out::Tool { id, server, name, args } => {
+                    eprintln!("robind: tool {id}");
+                    match b.hub.clone() {
+                        // Off the loop: a call may take up to a minute. Arguments and results are never logged.
+                        Some(hub) => {
+                            let tx = b.ev_tx.clone();
+                            tokio::spawn(async move {
+                                let r = hub.call(&server, &name, args).await.map_err(|e| e.to_string());
+                                let _ = tx.send(Ev::ToolDone(id, r));
+                            });
+                        }
+                        None => queue.extend(b.hands.on_act_result(now_ms(), &id, false, Some("no connectors"), None)),
+                    }
+                }
+                Out::Timeline { kind, app, detail_hash } => {
+                    if let Some(m) = &b.mem {
+                        let _ = m.record_event((now_ms() / 1000.0) as i64, kind, &app, &detail_hash);
+                    }
+                }
                 Out::Diagram(c) => {
                     if matches!(c, diagram::DiagramCmd::Start { .. }) {
                         // Drawing from now: a request said while the account is checked is queued, not refused.
@@ -317,6 +444,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Out::Send(m) => {
                     if let Some(kind) = look_kind(&m) {
                         eprintln!("robind: {kind}");
+                    }
+                    // An approval card takes the place of a suggestion card: that one ends unanswered.
+                    if let (robind::ipc::Outgoing::ChoiceCard { id, .. }, Some(mem)) = (&m, &b.mem) {
+                        if !b.offers.owns(id) {
+                            queue.extend(b.offers.replaced(now_ms(), mem));
+                        }
                     }
                     // While drawing, the mark rests on its drawing label instead of disappearing.
                     let m = match m {
@@ -340,13 +473,32 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     b.pool.wake(now_ms());
                     b.fast.wake(now_ms());
+                    // P4: the connector tools, listed once (this starts the servers; idle ones stop after 10 minutes).
+                    if let (Some(hub), false) = (&b.hub, b.tools_asked) {
+                        b.tools_asked = true;
+                        let (hub, tx) = (hub.clone(), b.ev_tx.clone());
+                        tokio::spawn(async move {
+                            let _ = tx.send(Ev::Tools(hub.list_tools().await));
+                        });
+                    }
                 }
-                Out::Look(h) => queue.extend(b.look.on_hook(now_ms(), &h)),
+                Out::Look(h) => {
+                    // P6: what was dropped goes with the next confirmed question.
+                    if matches!(&h, look::Hook::Ask { question: Some(_), is_final: true, .. }) {
+                        let sj = b.inbox.take(now_ms());
+                        b.look.set_subject(sj);
+                    }
+                    queue.extend(b.look.on_hook(now_ms(), &h))
+                }
                 Out::Hands(h) => {
                     eprintln!("robind: hands {}", match &h {
                         hands::Hook::Start { goal, .. } => format!("start words={}", goal.split_whitespace().count()),
                         other => format!("{other:?}").to_lowercase(),
                     });
+                    if matches!(h, hands::Hook::Start { .. }) {
+                        let sj = b.inbox.take(now_ms());
+                        b.hands.set_subject(sj);
+                    }
                     queue.extend(b.hands.on_hook(now_ms(), &h));
                 }
             }
@@ -368,13 +520,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     loop {
+        let (rules_now, me_now) = (b.rules.get(), b.me.get());
+        b.hands.set_context(rules_now.clone(), me_now.clone());
+        b.look.set_context(rules_now, me_now);
         spawn_jobs(&mut b, &ev_tx);
         let answered = b.look.take_answered();
         engine.set_look_busy(now_ms(), b.look.busy(), answered);
         engine.set_hands(b.hands.mode());
         let alone_at = alone_since.map(|t| t + ALONE_EXIT_MS);
         let strong_idle = b.strong.as_ref().and_then(Pool::idle_deadline);
-        let deadline = [engine.next_deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at]
+        let offers_at = b.mem.as_ref().and(b.offers.next_deadline());
+        let deadline = [engine.next_deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at, offers_at, b.inbox.next_deadline()]
             .into_iter()
             .flatten()
             .reduce(f64::min);
@@ -414,6 +570,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let mut outs = engine.tick(now_ms());
                 outs.extend(b.look.tick(now_ms()));
                 outs.extend(b.hands.tick(now_ms()));
+                if b.inbox.tick(now_ms()) {
+                    eprintln!("robind: dropped subject expired");
+                }
+                if let Some(m) = &b.mem {
+                    let busy = b.busy();
+                    outs.extend(b.offers.tick(now_ms(), &b.rules.get(), m, busy));
+                }
                 flush(outs, &client, &mut audit, &mut b, &dg);
             }
             ev = ev_rx.recv() => {
@@ -473,6 +636,46 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let outs = b.hands.on_model_done(now_ms(), &id, n, res);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
+                    Ev::ToolDone(id, res) => {
+                        eprintln!("robind: tool {id} ok={}", res.is_ok());
+                        let outs = match res {
+                            Ok(text) => b.hands.on_act_result(now_ms(), &id, true, None, Some(&serde_json::Value::String(text))),
+                            Err(e) => b.hands.on_act_result(now_ms(), &id, false, Some(&e), None),
+                        };
+                        flush(outs, &client, &mut audit, &mut b, &dg);
+                    }
+                    Ev::Tools(list) => {
+                        eprintln!("robind: connector tools {}", list.len());
+                        // None answered: ask again on the next wake word.
+                        b.tools_asked = !list.is_empty();
+                        b.hands.set_tools(list);
+                    }
+                    Ev::Reach(i) => {
+                        let msg = match i {
+                            Inbound::Linked | Inbound::Unlinked => {
+                                eprintln!("robind: phone {}", if i == Inbound::Linked { "linked" } else { "unlinked" });
+                                None
+                            }
+                            Inbound::Msg(m) => Some(m),
+                        };
+                        let start = match (msg, b.remote.as_mut()) {
+                            (Some(m), Some((r, tx))) => {
+                                let (start, replies) = r.on_msg(&m);
+                                for m in replies {
+                                    let _ = tx.send(m);
+                                }
+                                if let Some((task, _)) = &start {
+                                    r.bind(task, &b.hands.next_task_id());
+                                }
+                                start
+                            }
+                            _ => None,
+                        };
+                        if let Some((_, goal)) = start {
+                            let h = hands::Hook::Start { utt: 0, goal, speech_end: None };
+                            flush(vec![Out::Hands(h)], &client, &mut audit, &mut b, &dg);
+                        }
+                    }
                     Ev::Inject(text) => {
                         eprintln!("robind: injected transcript words={}", text.split_whitespace().count());
                         engine.set_drawing(dg.active.load(std::sync::atomic::Ordering::SeqCst));
@@ -511,8 +714,33 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 let _ = dg.tx.send(DgIn::Voice { t });
                                 vec![]
                             }
-                            Incoming::FrontApp { .. } => {
+                            Incoming::FrontApp { name, bundle_id } => {
                                 eprintln!("robind: front_app");
+                                let app = (!name.is_empty()).then(|| name.clone());
+                                let changed = app.is_some() && app != b.front;
+                                b.front = app;
+                                b.hands.set_front_app(b.front.clone());
+                                b.look.set_front_app(b.front.clone());
+                                // P5: an app switch is a timeline row and an `app_opened` trigger.
+                                match (&b.mem, changed) {
+                                    (Some(m), true) => {
+                                        let s = (now / 1000.0) as i64;
+                                        let _ = m.record_event(s, "app", &name, &memory::detail_hash(bundle_id.as_deref().unwrap_or("")));
+                                        let busy = b.busy();
+                                        let trig = Trigger { kind: TriggerKind::AppOpened, name, t: s };
+                                        b.offers.on_trigger(now, &trig, &b.rules.get(), m, busy)
+                                    }
+                                    _ => vec![],
+                                }
+                            }
+                            Incoming::Dropped { kind, paths, text, .. } => {
+                                match Subject::from_msg(&kind, &paths, text.as_deref()) {
+                                    Some(sj) => {
+                                        eprintln!("robind: dropped kind={} count={}", sj.kind(), sj.count());
+                                        b.inbox.put(now, sj);
+                                    }
+                                    None => eprintln!("robind: dropped (unusable)"),
+                                }
                                 vec![]
                             }
                             Incoming::ActResult { id, ok, error, t_done: _, data } => {
@@ -525,7 +753,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             Incoming::Choice { id, ok } => {
                                 eprintln!("robind: choice {id} ok={ok}");
-                                b.hands.on_choice(now, &id, ok)
+                                match &b.mem {
+                                    Some(m) if b.offers.owns(&id) => b.offers.on_choice(now, &id, ok, m),
+                                    _ => b.hands.on_choice(now, &id, ok),
+                                }
                             }
                             // Only on the eval socket.
                             Incoming::InjectTranscript { .. } => vec![],
@@ -584,6 +815,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         flush(vec![o], &None, &mut audit, &mut b, &dg);
     }
     accept.abort();
+    if let Some(h) = &b.hub {
+        h.shutdown().await;
+    }
+    for t in background {
+        t.abort();
+    }
     if let Some(a) = eval_accept {
         a.abort();
     }

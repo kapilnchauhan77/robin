@@ -78,6 +78,8 @@ pub enum Why {
     Declared,
     /// A password field: never typed into.
     Secure,
+    /// A `## Never` or `## Ask first` line of the user's `rules.md` (it only tightens).
+    Rule,
 }
 
 impl Why {
@@ -87,6 +89,7 @@ impl Why {
             Why::Consequential => "consequential",
             Why::Declared => "declared_risk",
             Why::Secure => "secure_field",
+            Why::Rule => "rule",
         }
     }
 }

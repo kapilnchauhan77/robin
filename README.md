@@ -110,17 +110,20 @@ Drag files or text from any app. While you drag, Robin's mark shows "Drop here" 
 
 Built: `crates/robind/src/mcp.rs`. Reads `~/Robin/mcp.json` (Claude Desktop shape, example in `docs/mcp.example.json`), starts each server over stdio on first use, speaks JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call`), times a call out at 30 s, stops servers idle for 10 minutes, restarts a dead one on the next call, and cuts results to 8 KB. Each tool gets a risk (`read`, `write`, `send`, `delete`).
 Tested: 11 unit tests against a fake MCP server (`crates/robind/tests/fake_mcp.py`): lazy start, handshake order, risk classes, truncation, timeout, restart, mid-call death (reported, never re-sent), idle stop.
-Still needed for the exit test: wiring the `tool` action into the planner and safety policy (P2), and real servers (mail, GitHub) configured by the user.
+Wired: with `~/Robin/mcp.json`, robind lists the tools on the first wake word and gives them to the Hands planner. A `tool` action runs through the hub off the main loop. Non-read tools need the OK, and after a tool result any text the planner passes on needs the OK too.
+Still needed for the exit test: real servers (mail, GitHub) configured by the user.
 
 ## P5 Proactive
 
 Built: `memory.rs` (SQLCipher database with a Keychain key through the `security` CLI, 7-day timeline, facts, suggestion outcomes) and `proactive.rs` (triggers, `When` rule matching, scores that halve on dismissal, quiet hours, the learned-pattern detector: 2 or more steps within 10 minutes after the same trigger on 3 different days).
 Tested: 25 unit tests with synthetic days, including time zones, window edges, repeats on one day, and score recovery.
-Still needed for the exit test: a real week of use with at least 2 suggestions a day and 40% or more accepted, and the engine wiring that records timeline rows and shows the cards.
+Wired: robind opens memory at start. App switches, task actions (kind and a hash of the target) and task outcomes go to the timeline. App switches and `## When` clock times fire triggers, and the top suggestion shows as an Accept / Dismiss card. Accept starts it as a task. Outcomes go to memory and `audit.jsonl`, and the timeline is pruned daily.
+Still needed for the exit test: a real week of use with at least 2 suggestions a day and 40% or more accepted. `meeting_soon` and `build_failed` have no event source yet.
 
 ## P6 Reach
 
 Built: `rules.rs` (`rules.md` and `me.md` parsing, reload by mtime polling every 2 s, `tightens` for the safety policy, examples in `docs/rules.example.md` and `docs/me.example.md`), `reach.rs` (QR pairing with X25519, ChaCha20-Poly1305 sealing with counters, task handoff and resume), `robin-relay` (opaque frame relay, loopback only unless `--allow-public`) and `robin-phone` (CLI stand-in for the phone).
 Tested: 28 unit tests plus `tests/reach_handover.rs`, which runs the real relay and phone binaries against a Mac-side peer on localhost, drops and re-opens the Mac's connection mid-task, and checks the task finishes once with no step repeated.
-Still needed for the exit test: a real phone app, a relay on a host with TLS, and a real Wi-Fi to VPN switch. Drag in and out and the memory-proposal card are app and engine work.
+Wired: `rules.md` tightens every Hands action and its `Ignore apps` keep Look and Hands out of those apps. `me.md` goes to the Hands and Look prompts. A dropped file list or text is the subject of the next request for 3 minutes. With `~/Robin/reach.json` (`{"relay", "peer"}`), robind dials the relay, runs phone tasks as Hands tasks and sends their steps and outcome back.
+Still needed for the exit test: a real phone app, a relay on a host with TLS, a real Wi-Fi to VPN switch, and a Mac-side pairing step that writes `reach.json`. The memory-proposal card is engine work.
 

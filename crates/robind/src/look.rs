@@ -7,10 +7,13 @@
 //!
 //! Pure: time is passed in, output is returned. Model calls run elsewhere (brain.rs) and report back here.
 use crate::audit;
+use crate::dropped::Subject;
 use crate::engine::Out;
 use crate::ipc::{Outgoing, PresenceState, Transcript};
+use crate::rules::{Me, Rules};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 pub const LOOKING: &str = "Looking\u{2026}";
 pub const INK_TTL_MS: u64 = 8000;
@@ -27,6 +30,7 @@ const MAX_MARKS: usize = 4;
 const MAX_LABEL: usize = 40;
 const MAX_SAY: usize = 600;
 
+pub const ERR_IGNORED: &str = "That app is on your ignore list in rules.md, so I didn\u{2019}t look.";
 pub const ERR_NO_SCREEN: &str = "Allow Screen Recording for Robin in System Settings, then say \u{201C}Robin, restart\u{201D}.";
 /// Granted after launch: macOS shows this process the wallpaper only until it restarts.
 pub const ERR_RESTART: &str = "Screen Recording is on, but Robin sees only the desktop until it restarts. Say \u{201C}Robin, restart\u{201D}.";
@@ -516,6 +520,8 @@ struct Req {
     /// Created on a pause, before the final text.
     speculative: bool,
     deadline: f64,
+    /// What the user dropped on the mark for this question, as the model sees it (P6).
+    subject: Option<String>,
 }
 
 impl Req {
@@ -533,6 +539,11 @@ pub struct Look {
     model: String,
     /// An answer card went out since the engine last asked (it opens a conversation; an error card does not).
     answered: bool,
+    /// `rules.md` and `me.md` (P6), the front app, and a dropped subject for the next question.
+    rules: Arc<Rules>,
+    me: Arc<Me>,
+    front_app: Option<String>,
+    subject: Option<Subject>,
 }
 
 fn send(out: &mut Vec<Out>, m: Outgoing) {
@@ -545,7 +556,29 @@ fn presence(out: &mut Vec<Out>, state: PresenceState, label: Option<&str>) {
 
 impl Look {
     pub fn new(model: &str) -> Self {
-        Self { reqs: vec![], jobs: vec![], next: 0, idle_at: None, model: model.to_string(), answered: false }
+        Self {
+            reqs: vec![], jobs: vec![], next: 0, idle_at: None, model: model.to_string(), answered: false,
+            rules: Arc::default(), me: Arc::default(), front_app: None, subject: None,
+        }
+    }
+
+    /// The latest `rules.md` and `me.md`.
+    pub fn set_context(&mut self, rules: Arc<Rules>, me: Arc<Me>) {
+        self.rules = rules;
+        self.me = me;
+    }
+
+    pub fn set_front_app(&mut self, app: Option<String>) {
+        self.front_app = app;
+    }
+
+    /// What the user dropped, for the next confirmed question only.
+    pub fn set_subject(&mut self, s: Option<Subject>) {
+        self.subject = s;
+    }
+
+    fn ignored(&self, app: Option<&str>) -> bool {
+        app.is_some_and(|a| self.rules.ignores_app(a))
     }
 
     /// Model work produced by the last calls. The caller runs each one (brain.rs).
@@ -569,7 +602,7 @@ impl Look {
         self.reqs.push(Req {
             id, utt, question, confirmed, speech_end, screen: None, t_captured: None, asked: None, attempt: 0,
             t_first: None, t_model_done: None, marks: None, say: None, error: None, ink_sent: false, shown: None,
-            card_sent: false, speculative: !confirmed, deadline,
+            card_sent: false, speculative: !confirmed, deadline, subject: None,
         });
     }
 
@@ -589,7 +622,18 @@ impl Look {
         r.t_first = None;
         r.t_model_done = None;
         r.deadline = now + MODEL_WAIT_MS;
-        self.jobs.push(Job { id: r.id.clone(), attempt: r.attempt, content: user_content(s, &r.question) });
+        let mut content = user_content(s, &r.question);
+        let mut ctx = String::new();
+        if !self.me.text.is_empty() {
+            ctx += &format!("About the user (their own notes):\n{}\n", self.me.text);
+        }
+        if let Some(sj) = &r.subject {
+            ctx += &format!("{sj}\n");
+        }
+        if !ctx.is_empty() {
+            content[1]["text"] = json!(format!("{ctx}{}", content[1]["text"].as_str().unwrap_or("")));
+        }
+        self.jobs.push(Job { id: r.id.clone(), attempt: r.attempt, content });
     }
 
     pub fn on_hook(&mut self, now: f64, h: &Hook) -> Vec<Out> {
@@ -609,6 +653,18 @@ impl Look {
                     self.reqs.retain(|r| r.utt != utt || r.confirmed);
                     return out;
                 };
+                // rules.md `## Ignore apps`: no capture while that app is in front. A guess is dropped quietly.
+                if self.ignored(self.front_app.as_deref()) {
+                    self.reqs.retain(|r| r.utt != utt || r.confirmed);
+                    if *is_final {
+                        self.subject = None;
+                        send(&mut out, Outgoing::Card { text: ERR_IGNORED.into(), ttl_ms: INK_TTL_MS, error: false });
+                        presence(&mut out, PresenceState::Done, Some(""));
+                        self.idle_at = Some(now + DONE_TO_IDLE_MS);
+                        out.push(Out::Audit(json!({"t": now, "kind": "look", "ok": false, "error": "ignored_app", "model": self.model})));
+                    }
+                    return out;
+                }
                 if *is_final && self.reqs.iter().any(|r| r.confirmed) {
                     // A new question replaces whatever was on screen or still running.
                     self.reqs.retain(|r| !r.confirmed);
@@ -623,6 +679,7 @@ impl Look {
                         }
                         if *is_final {
                             r.confirmed = true;
+                            r.subject = self.subject.take().map(|s| s.prompt());
                             if r.screen.is_none() && r.error.is_none() {
                                 r.deadline = now + SCREEN_WAIT_MS;
                             }
@@ -630,7 +687,15 @@ impl Look {
                         self.maybe_ask(now, i);
                         self.deliver(now, i, &mut out);
                     }
-                    None => self.new_req(now, utt, q, *is_final, *speech_end, &mut out),
+                    None => {
+                        self.new_req(now, utt, q, *is_final, *speech_end, &mut out);
+                        if *is_final {
+                            let subject = self.subject.take().map(|s| s.prompt());
+                            if let Some(r) = self.reqs.last_mut() {
+                                r.subject = subject;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -648,7 +713,10 @@ impl Look {
         r.t_captured = Some(if s.t_captured > 0.0 { s.t_captured } else { now });
         let ok_img = s.image_b64.as_deref().is_some_and(plausible_b64) && s.width >= 1.0 && s.height >= 1.0;
         let ok_display = s.display.is_some_and(|d| d.w > 0.0 && d.h > 0.0);
+        let ignored = s.front_app.as_deref().is_some_and(|a| self.rules.ignores_app(a));
         match (&s.error, ok_img && ok_display) {
+            // The screenshot is dropped here and never goes to the model.
+            (None, true) if ignored => r.error = Some("ignored_app".into()),
             (None, true) if wallpaper_only(s) => r.error = Some("restart_needed".into()),
             (None, true) => {
                 r.screen = Some(s.clone());
@@ -756,6 +824,7 @@ impl Look {
                 "encode_failed" => ERR_ENCODE,
                 "capture_failed" | "bad_screen" | "screen_timeout" => ERR_CAPTURE,
                 "no_claude" | "api_key" => ERR_NO_CLAUDE,
+                "ignored_app" => ERR_IGNORED,
                 _ => ERR_MODEL,
             };
             send(out, Outgoing::Card { text: text.into(), ttl_ms: INK_TTL_MS, error: true });
@@ -1145,5 +1214,33 @@ mod tests {
         // disconnect records running requests
         asked(&mut l, 4, "where is q", 6000.0);
         assert_eq!(audits(&l.on_disconnect(6100.0))[0]["error"], "disconnected");
+    }
+
+    #[test]
+    fn ignored_apps_are_never_captured_and_me_and_the_dropped_subject_go_to_the_model() {
+        let mut l = Look::new("haiku");
+        l.set_context(Arc::new(Rules::parse("## Ignore apps\n- Signal\n")), Arc::new(Me::parse("My manager is Dana.")));
+        // the ignored app is in front: a guess captures nothing, the final question gets a plain card
+        l.set_front_app(Some("signal".into()));
+        assert!(l.on_hook(1000.0, &ask(1, "what is this", false, 900.0)).is_empty());
+        let o = l.on_hook(1200.0, &ask(1, "what is this", true, 900.0));
+        assert!(!sends(&o).iter().any(|m| matches!(m, Outgoing::CaptureScreen { .. })));
+        assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Card { text, .. } if text == ERR_IGNORED)));
+        assert_eq!(audits(&o)[0]["error"], "ignored_app");
+        // another app: me.md and the dropped text go with the question, once
+        l.set_front_app(Some("Mail".into()));
+        l.set_subject(Some(Subject::Text("Q3 revenue 4.2M".into())));
+        let o = l.on_hook(2000.0, &ask(2, "summarise this", true, 1900.0));
+        let id = capture_id(&o);
+        l.on_screen(2100.0, &Screen { front_app: Some("Mail".into()), ..screen(&id) });
+        let text = l.take_jobs()[0].content[1]["text"].as_str().unwrap().to_string();
+        assert!(text.contains("My manager is Dana.") && text.contains("Q3 revenue 4.2M") && text.ends_with("Question: summarise this"), "{text}");
+        assert!(l.subject.is_none());
+        // the user switched to the ignored app before the capture: the screenshot never goes to the model
+        let o = l.on_hook(30_000.0, &ask(3, "what is this", true, 29_900.0));
+        let id = capture_id(&o);
+        let o = l.on_screen(30_100.0, &Screen { front_app: Some("Signal".into()), ..screen(&id) });
+        assert!(l.take_jobs().is_empty());
+        assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Card { text, .. } if text == ERR_IGNORED)));
     }
 }

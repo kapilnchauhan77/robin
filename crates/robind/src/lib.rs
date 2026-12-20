@@ -17,3 +17,6 @@ pub mod memory;
 pub mod proactive;
 pub mod reach;
 pub mod rules;
+pub mod dropped;
+pub mod offers;
+pub mod remote;

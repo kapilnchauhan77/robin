@@ -40,6 +40,12 @@ pub enum Out {
     DiagramRequest { text: String, speech_end: Option<f64> },
     /// A task for Hands ("Robin, make a new note that says milk"), or a reply to a running task (hands.rs).
     Hands(crate::hands::Hook),
+    /// A connector tool call for the MCP hub (P4). The caller runs it off the loop and answers with
+    /// `Hands::on_act_result(id, …)`. Arguments and results are never logged.
+    Tool { id: String, server: String, name: String, args: Value },
+    /// A timeline row for memory (P5): `kind` (`action`, `task`), `app` (an action kind or outcome) and a hash.
+    /// Never raw text.
+    Timeline { kind: &'static str, app: String, detail_hash: String },
 }
 
 struct Utt {

@@ -1,0 +1,264 @@
+//! P5 cards: runs the proactive engine when a trigger fires and shows the top suggestion as a `choice_card`
+//! (Accept / Dismiss). docs/HANDS.md section 4.
+//!
+//! Triggers: an app coming to the front (`app_opened`, from the app's `front_app`) and the clock times of `## When`
+//! rules (checked every 30 s). Learned patterns come from the timeline through `proactive::suggest`.
+//! An accepted card starts its action as a Hands task. Every card ends with an outcome in memory and an
+//! `audit.jsonl` record `{kind:"suggestion", trigger, outcome}`; nothing else about it is logged.
+//!
+//! Pure apart from the memory database: time is passed in (epoch ms), output is returned.
+use crate::engine::Out;
+use crate::hands::Hook;
+use crate::ipc::Outgoing;
+use crate::memory::{Memory, Outcome};
+use crate::proactive::{self, Ctx, Trigger, TriggerKind};
+use crate::rules::Rules;
+
+/// How long a suggestion card shows.
+pub const CARD_TTL_MS: u64 = 30_000;
+/// A `choice{ok:false}` this close to the card's end is the app's timeout, not a dismissal.
+const TIMEOUT_SLACK_MS: f64 = 500.0;
+/// With no answer from the app this long after the card's end, it counts as expired.
+const GRACE_MS: f64 = 2000.0;
+/// How often clock-time rules are checked.
+pub const TIMER_MS: f64 = 30_000.0;
+const WEEK_SECS: i64 = 7 * 86_400;
+
+struct Card {
+    id: String,
+    /// The suggestion row in memory.
+    rec: Option<i64>,
+    kind: TriggerKind,
+    /// What Hands does on Accept.
+    action: String,
+    shown: f64,
+}
+
+pub struct Offers {
+    card: Option<Card>,
+    next: u64,
+    /// Clock time (s) up to which time rules were checked.
+    last_check: Option<i64>,
+    next_timer: f64,
+    pruned_day: Option<i64>,
+    /// Tests fix the time zone; the daemon uses the Mac's.
+    pub tz_override: Option<i32>,
+}
+
+fn secs(now: f64) -> i64 {
+    (now / 1000.0).floor() as i64
+}
+
+impl Default for Offers {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Offers {
+    pub fn new() -> Self {
+        Offers { card: None, next: 0, last_check: None, next_timer: 0.0, pruned_day: None, tz_override: None }
+    }
+
+    fn tz(&self, s: i64) -> i32 {
+        self.tz_override.unwrap_or_else(|| proactive::local_offset_secs(s))
+    }
+
+    /// The card `id` is a suggestion (its `choice` goes to [`Offers::on_choice`]).
+    pub fn owns(&self, id: &str) -> bool {
+        self.card.as_ref().is_some_and(|c| c.id == id)
+    }
+
+    pub fn next_deadline(&self) -> Option<f64> {
+        let card = self.card.as_ref().map(|c| c.shown + CARD_TTL_MS as f64 + GRACE_MS);
+        Some(card.map_or(self.next_timer, |c| c.min(self.next_timer)))
+    }
+
+    /// A trigger fired. It is recorded in the timeline; a card shows when no other card, task or question is up
+    /// (`busy`), it is not quiet hours, and `proactive::suggest` has something.
+    pub fn on_trigger(&mut self, now: f64, trig: &Trigger, rules: &Rules, mem: &Memory, busy: bool) -> Vec<Out> {
+        let row = trig.timeline_row();
+        let _ = mem.record_event(row.t, &row.kind, &row.app, &row.detail_hash);
+        let s = secs(now);
+        let tz = self.tz(s);
+        if busy || self.card.is_some() || proactive::in_quiet_hours(rules, s, tz) {
+            return vec![];
+        }
+        let timeline = mem.timeline_since(s - WEEK_SECS).unwrap_or_default();
+        let history = mem.suggestions_since(s - WEEK_SECS).unwrap_or_default();
+        let ctx = Ctx { now: s, tz_offset: tz, rules, timeline: &timeline, history: &history };
+        let mut found = proactive::suggest(&ctx, trig);
+        // Highest score first; on a tie the user's own rule before a learned pattern (suggest lists rules first).
+        found.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let Some(top) = found.into_iter().next() else { return vec![] };
+        let rec = mem.add_suggestion(&top.key, s).ok();
+        self.next += 1;
+        let id = format!("p{}", self.next);
+        self.card = Some(Card { id: id.clone(), rec, kind: top.kind, action: top.action, shown: now });
+        vec![Out::Send(Outgoing::ChoiceCard { id, text: top.text, yes: "Accept".into(), no: "Dismiss".into(), ttl_ms: CARD_TTL_MS })]
+    }
+
+    fn finish(&mut self, now: f64, outcome: Outcome, mem: &Memory) -> Vec<Out> {
+        let Some(c) = self.card.take() else { return vec![] };
+        if let Some(r) = c.rec {
+            let _ = mem.set_outcome(r, outcome);
+        }
+        let mut out = vec![Out::Audit(proactive::audit_record(now, c.kind, outcome))];
+        if outcome == Outcome::Accepted {
+            out.push(Out::Hands(Hook::Start { utt: 0, goal: c.action, speech_end: None }));
+        }
+        out
+    }
+
+    /// The app answered the card: Accept starts the action as a task.
+    pub fn on_choice(&mut self, now: f64, id: &str, ok: bool, mem: &Memory) -> Vec<Out> {
+        let Some(c) = self.card.as_ref().filter(|c| c.id == id) else { return vec![] };
+        let outcome = if ok {
+            Outcome::Accepted
+        } else if now + TIMEOUT_SLACK_MS >= c.shown + CARD_TTL_MS as f64 {
+            Outcome::Expired
+        } else {
+            Outcome::Dismissed
+        };
+        self.finish(now, outcome, mem)
+    }
+
+    /// Another `choice_card` (an approval) took the card's place before the user answered it.
+    pub fn replaced(&mut self, now: f64, mem: &Memory) -> Vec<Out> {
+        self.finish(now, Outcome::Expired, mem)
+    }
+
+    /// Expires an unanswered card, runs clock-time rules every 30 s and prunes memory once a day.
+    pub fn tick(&mut self, now: f64, rules: &Rules, mem: &Memory, busy: bool) -> Vec<Out> {
+        let mut out = vec![];
+        if self.card.as_ref().is_some_and(|c| now >= c.shown + CARD_TTL_MS as f64 + GRACE_MS) {
+            out.extend(self.finish(now, Outcome::Expired, mem));
+        }
+        if now < self.next_timer {
+            return out;
+        }
+        self.next_timer = now + TIMER_MS;
+        let s = secs(now);
+        let tz = self.tz(s);
+        let day = proactive::local_day(s, tz);
+        if self.pruned_day != Some(day) {
+            self.pruned_day = Some(day);
+            let _ = mem.prune(s);
+        }
+        let from = self.last_check.unwrap_or(s);
+        self.last_check = Some(s);
+        for trig in proactive::due_time_triggers(rules, from, s, tz) {
+            out.extend(self.on_trigger(now, &trig, rules, mem, busy));
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::FixedKey;
+
+    fn mem(dir: &tempfile::TempDir) -> Memory {
+        Memory::open(&dir.path().join("m.db"), &FixedKey("k".repeat(64))).unwrap()
+    }
+
+    fn offers() -> Offers {
+        let mut o = Offers::new();
+        o.tz_override = Some(0);
+        o
+    }
+
+    fn rules(text: &str) -> Rules {
+        Rules::parse(text)
+    }
+
+    /// 2026-12-21 09:00 UTC, in ms.
+    const NINE: f64 = 1_798_189_200_000.0;
+
+    fn card(o: &[Out]) -> Option<(String, String)> {
+        o.iter().find_map(|x| if let Out::Send(Outgoing::ChoiceCard { id, text, .. }) = x { Some((id.clone(), text.clone())) } else { None })
+    }
+
+    fn opened(app: &str, now: f64) -> Trigger {
+        Trigger { kind: TriggerKind::AppOpened, name: app.into(), t: secs(now) }
+    }
+
+    #[test]
+    fn a_when_rule_card_accepted_starts_the_task_and_is_recorded() {
+        let d = tempfile::tempdir().unwrap();
+        let m = mem(&d);
+        let r = rules("## When\n- when I open Zoom, mute Slack\n");
+        let mut of = offers();
+        let o = of.on_trigger(NINE, &opened("Zoom", NINE), &r, &m, false);
+        let (id, text) = card(&o).expect("a card");
+        assert_eq!(text, "When I open Zoom, mute Slack?");
+        assert!(of.owns(&id));
+        let o = of.on_choice(NINE + 3000.0, &id, true, &m);
+        assert!(o.contains(&Out::Hands(Hook::Start { utt: 0, goal: "mute Slack".into(), speech_end: None })));
+        let a = o.iter().find_map(|x| if let Out::Audit(v) = x { Some(v.clone()) } else { None }).unwrap();
+        assert_eq!((a["kind"].as_str(), a["trigger"].as_str(), a["outcome"].as_str()), (Some("suggestion"), Some("app_opened"), Some("accepted")));
+        assert!(!a.to_string().contains("Zoom") && !a.to_string().contains("Slack"), "no names in the audit");
+        let h = m.suggestions_since(0).unwrap();
+        assert_eq!((h.len(), h[0].outcome), (1, Some(Outcome::Accepted)));
+        assert_eq!(m.timeline_since(0).unwrap()[0].kind, "trigger");
+        // the same offer is not shown again within the cool-down
+        assert!(card(&of.on_trigger(NINE + 60_000.0, &opened("Zoom", NINE + 60_000.0), &r, &m, false)).is_none());
+    }
+
+    #[test]
+    fn dismiss_expire_busy_and_quiet_hours() {
+        let d = tempfile::tempdir().unwrap();
+        let m = mem(&d);
+        let r = rules("## When\n- when I open Zoom, mute Slack\n");
+        let mut of = offers();
+        // busy (a task or question runs): recorded, no card
+        assert!(of.on_trigger(NINE, &opened("Zoom", NINE), &r, &m, true).is_empty());
+        // Esc before the end: dismissed, no task
+        let (id, _) = card(&of.on_trigger(NINE, &opened("Zoom", NINE), &r, &m, false)).unwrap();
+        let o = of.on_choice(NINE + 1000.0, &id, false, &m);
+        assert!(!o.iter().any(|x| matches!(x, Out::Hands(_))));
+        assert!(o.iter().any(|x| matches!(x, Out::Audit(v) if v["outcome"] == "dismissed")));
+        // the app's own timeout answers false at the end: expired
+        let later = NINE + 700_000.0;
+        let (id, _) = card(&of.on_trigger(later, &opened("Zoom", later), &r, &m, false)).unwrap();
+        let o = of.on_choice(later + CARD_TTL_MS as f64, &id, false, &m);
+        assert!(o.iter().any(|x| matches!(x, Out::Audit(v) if v["outcome"] == "expired")));
+        // no answer at all: expired by the tick
+        let later = NINE + 1_400_000.0;
+        let (id, _) = card(&of.on_trigger(later, &opened("Zoom", later), &r, &m, false)).unwrap();
+        let o = of.tick(later + CARD_TTL_MS as f64 + GRACE_MS, &r, &m, false);
+        assert!(o.iter().any(|x| matches!(x, Out::Audit(v) if v["outcome"] == "expired")) && !of.owns(&id));
+        // quiet hours hold every card
+        let q = rules("## When\n- when I open Zoom, mute Slack\n## Quiet hours\n- 08:00-10:00\n");
+        let later = NINE + 2_100_000.0;
+        assert!(card(&offers().on_trigger(later, &opened("Zoom", later), &q, &m, false)).is_none());
+    }
+
+    #[test]
+    fn clock_rules_fire_on_the_timer_and_memory_is_pruned() {
+        let d = tempfile::tempdir().unwrap();
+        let m = mem(&d);
+        let old = secs(NINE) - 8 * 86_400;
+        m.record_event(old, "app", "Notes", "h").unwrap();
+        let r = rules("## When\n- at 09:01, open the standup doc\n");
+        let mut of = offers();
+        assert!(card(&of.tick(NINE, &r, &m, false)).is_none(), "09:00: not yet");
+        assert!(m.timeline_since(0).unwrap().iter().all(|row| row.t != old), "pruned on the first tick");
+        assert!(of.tick(NINE + 10_000.0, &r, &m, false).is_empty(), "the timer runs every 30 s");
+        let o = of.tick(NINE + 60_000.0, &r, &m, false);
+        assert_eq!(card(&o).unwrap().1, "When at 09:01, open the standup doc?");
+    }
+
+    #[test]
+    fn an_approval_card_replacing_the_suggestion_expires_it() {
+        let d = tempfile::tempdir().unwrap();
+        let m = mem(&d);
+        let r = rules("## When\n- when I open Zoom, mute Slack\n");
+        let mut of = offers();
+        let (id, _) = card(&of.on_trigger(NINE, &opened("Zoom", NINE), &r, &m, false)).unwrap();
+        let o = of.replaced(NINE + 100.0, &m);
+        assert!(o.iter().any(|x| matches!(x, Out::Audit(v) if v["outcome"] == "expired")));
+        assert!(of.on_choice(NINE + 200.0, &id, true, &m).is_empty(), "a late answer does nothing");
+    }
+}

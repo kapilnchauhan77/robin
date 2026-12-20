@@ -117,6 +117,17 @@ pub enum Incoming {
         #[serde(default)]
         ok: bool,
     },
+    /// Files or text dropped on the presence mark (P6): the subject of the next request. Never logged.
+    Dropped {
+        #[serde(default)]
+        kind: String,
+        #[serde(default)]
+        paths: Vec<String>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        t: f64,
+    },
     /// Eval only (`ROBIN_EVAL=1`, on the eval socket): a final transcript, as if spoken.
     InjectTranscript {
         text: String,

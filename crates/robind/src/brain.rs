@@ -43,8 +43,13 @@ pub struct Session {
 
 impl Session {
     pub async fn spawn(claude: &PathBuf, model: &str, system: &str) -> Result<Session, String> {
+        Self::spawn_with(claude, model, system, "low").await
+    }
+
+    /// As `spawn`, with a reasoning effort (`low`, `medium`, `high`).
+    pub async fn spawn_with(claude: &PathBuf, model: &str, system: &str, effort: &str) -> Result<Session, String> {
         let mut cmd = Command::new(claude);
-        cmd.args(["-p", "--model", model, "--effort", "low", "--system-prompt", system, "--tools", ""])
+        cmd.args(["-p", "--model", model, "--effort", effort, "--system-prompt", system, "--tools", ""])
             .args(["--settings", "{\"disableAllHooks\":true}", "--strict-mcp-config", "--disable-slash-commands"])
             .args(["--no-session-persistence", "--input-format", "stream-json", "--output-format", "stream-json"])
             .args(["--include-partial-messages", "--verbose"])
@@ -107,11 +112,17 @@ impl Session {
 
     /// Starts a process and sends a tiny first message, so the next turn starts hot.
     pub async fn warm(claude: &PathBuf, model: &str, system: &str) -> Result<Session, String> {
-        let mut s = Self::spawn(claude, model, system).await?;
-        s.turn(json!([{"type": "text", "text": "Warm-up, no screenshot yet. Reply {\"marks\":[],\"say\":\"ok\"}"}]), |_| {}).await?;
+        Self::warm_with(claude, model, system, "low", LOOK_WARM).await
+    }
+
+    pub async fn warm_with(claude: &PathBuf, model: &str, system: &str, effort: &str, text: &str) -> Result<Session, String> {
+        let mut s = Self::spawn_with(claude, model, system, effort).await?;
+        s.turn(json!([{"type": "text", "text": text}]), |_| {}).await?;
         Ok(s)
     }
 }
+
+const LOOK_WARM: &str = "Warm-up, no screenshot yet. Reply {\"marks\":[],\"say\":\"ok\"}";
 
 /// After this long without a question or a wake word the warm processes are stopped (about 150 MB each).
 pub const IDLE_SLEEP_MS: f64 = 600_000.0;
@@ -127,6 +138,8 @@ struct PoolInner {
     claude: Option<PathBuf>,
     model: String,
     system: String,
+    effort: String,
+    warm: String,
     spares: usize,
     ready: VecDeque<Session>,
     warming: usize,
@@ -141,9 +154,20 @@ impl Pool {
         Self::with_claude(find_claude(), model, system, spares, now)
     }
 
+    /// A pool with its own effort and warm-up message (Hands: low for the fast model, medium for the strong one).
+    pub fn with_options(model: &str, system: &str, spares: usize, now: f64, effort: &str, warm: &str) -> Self {
+        let p = Self::with_claude(find_claude(), model, system, spares, now);
+        {
+            let mut i = p.inner.borrow_mut();
+            i.effort = effort.into();
+            i.warm = warm.into();
+        }
+        p
+    }
+
     fn with_claude(claude: Option<PathBuf>, model: &str, system: &str, spares: usize, now: f64) -> Self {
         let inner = PoolInner {
-            claude, model: model.into(), system: system.into(), spares, ready: VecDeque::new(), warming: 0,
+            claude, model: model.into(), system: system.into(), effort: "low".into(), warm: LOOK_WARM.into(), spares, ready: VecDeque::new(), warming: 0,
             last_active: now, asleep: false, gen: 0,
         };
         Pool { inner: Rc::new(RefCell::new(inner)) }
@@ -192,20 +216,21 @@ impl Pool {
 
     /// Starts warming sessions until `spares` are ready or warming. Needs a `LocalSet`.
     pub fn fill(&self) {
-        let (claude, model, system, n, gen) = {
+        let (claude, model, system, effort, warm, n, gen) = {
             let i = self.inner.borrow();
             let Some(c) = i.claude.clone() else { return };
             if i.asleep {
                 return;
             }
-            (c, i.model.clone(), i.system.clone(), i.spares.saturating_sub(i.ready.len() + i.warming), i.gen)
+            let n = i.spares.saturating_sub(i.ready.len() + i.warming);
+            (c, i.model.clone(), i.system.clone(), i.effort.clone(), i.warm.clone(), n, i.gen)
         };
         for _ in 0..n {
             self.inner.borrow_mut().warming += 1;
             let me = self.clone();
-            let (c, m, s) = (claude.clone(), model.clone(), system.clone());
+            let (c, m, s, e, w) = (claude.clone(), model.clone(), system.clone(), effort.clone(), warm.clone());
             tokio::task::spawn_local(async move {
-                let r = Session::warm(&c, &m, &s).await;
+                let r = Session::warm_with(&c, &m, &s, &e, &w).await;
                 let mut i = me.inner.borrow_mut();
                 i.warming -= 1;
                 match r {
@@ -229,11 +254,11 @@ impl Pool {
         if let Some(s) = ready {
             return Ok(s);
         }
-        let (claude, model, system) = {
+        let (claude, model, system, effort) = {
             let i = self.inner.borrow();
-            (i.claude.clone().ok_or("no_claude")?, i.model.clone(), i.system.clone())
+            (i.claude.clone().ok_or("no_claude")?, i.model.clone(), i.system.clone(), i.effort.clone())
         };
-        Session::spawn(&claude, &model, &system).await
+        Session::spawn_with(&claude, &model, &system, &effort).await
     }
 }
 

@@ -38,6 +38,8 @@ pub enum Out {
     /// While drawing: something said to Robin that is not one of its commands ("Robin, add a box called Payments").
     /// The drawing model is told to do exactly that. `text` is what followed the wake word, normalised.
     DiagramRequest { text: String, speech_end: Option<f64> },
+    /// A task for Hands ("Robin, make a new note that says milk"), or a reply to a running task (hands.rs).
+    Hands(crate::hands::Hook),
 }
 
 struct Utt {
@@ -107,6 +109,8 @@ pub struct Engine {
     drawing: bool,
     /// The labels on the board while drawing, normalised (set by the caller).
     board_labels: Vec<String>,
+    /// What the running task is doing (set by the caller from hands.rs).
+    hands: crate::hands::Mode,
 }
 
 /// What Robin can do now: said when a final text for Robin asks for nothing it knows.
@@ -244,6 +248,13 @@ fn talk_request(norm: &str, labels: &[String]) -> Option<String> {
     (TALK_DRAW_VERBS.contains(&first) || (TALK_SHAPE_VERBS.contains(&first) && names_shape)).then(|| c.to_string())
 }
 
+/// Outside drawing mode, an order for a diagram ("Robin, add a box called Payments"): not a task for Hands.
+fn diagram_talk(cmd: &str) -> bool {
+    let first = strip_lead(cmd).split_whitespace().next().unwrap_or("");
+    talk_request(cmd, &[]).is_some()
+        && (matches!(first, "draw" | "erase" | "unlink" | "disconnect" | "highlight") || cmd.split_whitespace().any(|w| BOARD_NOUNS.contains(&w)))
+}
+
 /// How long a finished action's audit record may wait for its utterance's speech-end time.
 const FINISH_WAIT_MS: f64 = 2000.0;
 
@@ -270,8 +281,13 @@ impl Engine {
         Self {
             index, utt: None, max_utt: None, follow: Follow::default(), idle_at: None, pending: HashMap::new(),
             finished: Vec::new(), next_id: 0, wake_follow_until: None, look_busy: false, drawing: false,
-            board_labels: Vec::new(), talk_chain: 0,
+            board_labels: Vec::new(), talk_chain: 0, hands: crate::hands::Mode::Idle,
         }
+    }
+
+    /// A task runs, waits for an OK or is paused: short replies ("yes", "go on", "stop") are for it.
+    pub fn set_hands(&mut self, mode: crate::hands::Mode) {
+        self.hands = mode;
     }
 
     /// While a question about the screen runs, utterances without the wake word leave the presence mark alone.
@@ -435,9 +451,42 @@ impl Engine {
                 b => b,
             }
         };
+        // Hands (docs/HANDS.md 1.1): a final utterance for Robin that starts with a task verb, when the grammar,
+        // Look (a question) and the drawing did not take it. Without the wake word (follow-up window or
+        // conversation) the verb must come first and no question may be running.
+        let task = {
+            let u = self.utt.as_ref().unwrap();
+            let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
+            let named = wake_rest.is_some() || u.wake_follow;
+            let window = (u.follow_ok || u.talking) && !self.look_busy && crate::hands::task_goal(&cmd).is_some_and(|g| cmd.starts_with(&g));
+            let first = crate::hands::task_goal(&cmd).and_then(|g| g.split_whitespace().next().map(String::from)).unwrap_or_default();
+            let question = crate::look::question_shaped(&cmd, t.text.contains('?')) && first != "find";
+            let eligible = t.is_final && !self.drawing && board.is_none() && !u.acted && !u.about_robin && (named || window)
+                && !question && !crate::look::is_dismissal(&cmd) && !diagram_talk(&cmd) && !is_restart(&cmd)
+                && crate::diagram::trigger::parse(&cmd).is_none();
+            match eligible.then(|| crate::hands::task_goal(&cmd)).flatten() {
+                Some(_) if grammar::parse(&cmd).and_then(|p| grammar::resolve(&p, &mut self.index)).is_some() => None,
+                g => g,
+            }
+        };
         let u = self.utt.as_mut().unwrap();
         if u.closed {
             return out;
+        }
+        // A short reply to a running task: "yes" / "no" while it waits for an OK, "go on" while paused, with or
+        // without the wake word; "Robin, stop" while it runs.
+        if t.is_final && !u.acted && !u.about_robin && self.hands != crate::hands::Mode::Idle {
+            let named = wake_rest.is_some() || u.wake_follow;
+            let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
+            let quiet_ok = matches!(self.hands, crate::hands::Mode::Waiting | crate::hands::Mode::Paused);
+            if let Some(h) = crate::hands::reply(&cmd, self.hands).filter(|_| named || quiet_ok) {
+                u.acted = true;
+                u.for_robin = true;
+                u.final_seen = true;
+                out.push(Out::Hands(h));
+                self.close_utt(now, &mut out);
+                return out;
+            }
         }
         // The drawing took this text as talk already (no final came in time): an order in it must not be drawn twice.
         let late_talk = u.talk_se.is_some_and(|se| now + 100.0 >= se + crate::diagram::COMMIT_LATE_MS);
@@ -482,7 +531,11 @@ impl Engine {
         };
         let follow_q = u.follow_ok && !u.woke && !u.wake_follow && !self.drawing && !self.look_busy
             && follow_text(&norm).is_some();
-        if (u.woke || u.wake_follow || follow_q) && !u.acted && u.cand.is_none() && board.is_none() {
+        if task.is_some() {
+            // The final text is a task: a guess made on a pause is dropped.
+            out.push(Out::Look(crate::look::Hook::Ask { utt: u.id, question: None, is_final: true, speech_end: t.t_speech_end }));
+        }
+        if (u.woke || u.wake_follow || follow_q) && !u.acted && u.cand.is_none() && board.is_none() && task.is_none() {
             let rest = wake_rest.clone().unwrap_or_else(|| norm.clone());
             let h = if follow_q && !u.woke && !u.wake_follow {
                 u.follow_guess = true;
@@ -618,7 +671,15 @@ impl Engine {
         // fillers, not while drawing (there it went to the drawing).
         let u = self.utt.as_mut().unwrap();
         let open = t.is_final && (u.woke || u.wake_follow) && !u.acted && board.is_none() && !restart;
-        if open && crate::look::is_dismissal(&said) {
+        if let (Some(goal), false) = (task, u.acted || dispatch || restart) {
+            u.acted = true;
+            u.for_robin = true;
+            self.follow.touch(now);
+            self.talk_chain = 0;
+            self.idle_at = None;
+            let goal = crate::hands::raw_goal(&t.text, &goal);
+            out.push(Out::Hands(crate::hands::Hook::Start { utt: u.id, goal, speech_end: t.t_speech_end }));
+        } else if open && crate::look::is_dismissal(&said) {
             // "Robin, thanks" / "Robin, stop it": clear what is on screen, take no screenshot.
             u.acted = true;
             self.follow.end_talk();
@@ -667,6 +728,20 @@ impl Engine {
         if mute && actions_in(&out) == 0 {
             out.retain(|o| !matches!(o, Out::Send(Outgoing::Presence { .. })));
         }
+        out
+    }
+
+    /// Eval only (`ROBIN_EVAL=1`): a final transcript, as if the user said `text` in an utterance of its own. The
+    /// app's utterance numbering is left as it was.
+    pub fn on_injected(&mut self, now: f64, text: &str) -> Vec<Out> {
+        let mut out = Vec::new();
+        self.close_utt(now, &mut out);
+        let saved = self.max_utt;
+        let id = saved.unwrap_or(0) + 1;
+        let t = Transcript { utterance: id, text: text.to_string(), is_final: true, t_speech_end: Some(now), t_heard: now };
+        out.extend(self.on_transcript(now, &t));
+        self.max_utt = saved;
+        self.utt = None;
         out
     }
 
@@ -1939,5 +2014,86 @@ mod tests {
             let o = e.on_transcript(300_000.0 + n as f64 * 20_000.0, &tr(n, t, true, Some(299_900.0 + n as f64 * 20_000.0), 300_000.0 + n as f64 * 20_000.0));
             assert_eq!(requests(&o).len(), 1, "{t}: {o:?}");
         }
+    }
+
+    fn hands_hooks(o: &[Out]) -> Vec<&crate::hands::Hook> {
+        o.iter().filter_map(|x| if let Out::Hands(h) = x { Some(h) } else { None }).collect()
+    }
+
+    fn goal(o: &[Out]) -> Option<String> {
+        hands_hooks(o).iter().find_map(|h| if let crate::hands::Hook::Start { goal, .. } = h { Some(goal.clone()) } else { None })
+    }
+
+    #[test]
+    fn task_verbs_go_to_hands() {
+        use crate::look::Hook;
+        for (line, g) in [
+            ("Robin, type hello world.", "type hello world"), ("Robin, can you make a new note that says milk", "make a new note that says milk"),
+            ("Robin, close this window", "close this window"), ("Robin, find the invoice and open it", "find the invoice and open it"),
+            ("Robin, turn on dark mode", "turn on dark mode"), ("Robin, please send this to Dana", "send this to Dana"),
+            ("Robin, rename draft.txt to final.txt.", "rename draft.txt to final.txt"), ("Robin, write milk on a new line", "write milk on a new line"),
+        ] {
+            let mut e = eng();
+            let o = e.on_transcript(0.0, &tr(1, line, true, Some(0.0), 0.0));
+            assert_eq!(goal(&o).as_deref(), Some(g), "{line}");
+            assert!(!looks(&o).iter().any(|h| matches!(h, Hook::Ask { question: Some(_), .. })), "{line}");
+            assert!(actions(&o).is_empty() && audits(&o).is_empty(), "{line}");
+        }
+        // never on a partial
+        let mut e = eng();
+        assert!(goal(&e.on_transcript(0.0, &tr(1, "Robin, type hello", false, Some(0.0), 0.0))).is_none());
+        // questions stay with Look, commands with the grammar, board talk with the drawing, statements nowhere
+        for line in ["Robin, check my mail", "Robin, find the save button", "Robin, where is the send button", "Robin, open Notes", "Robin, close Notes", "Robin, add a box called Payments.", "Robin said type hello", "type hello world"] {
+            let mut e = eng();
+            assert!(goal(&e.on_transcript(0.0, &tr(1, line, true, Some(0.0), 0.0))).is_none(), "{line}");
+        }
+        let mut e = eng();
+        e.set_drawing(true);
+        let o = e.on_transcript(0.0, &tr(1, "Robin, rename Orders to Checkout", true, Some(0.0), 0.0));
+        assert!(goal(&o).is_none() && requests(&o).len() == 1);
+        // after a bare "Robin." the next utterance counts
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "Robin.", true, Some(0.0), 0.0));
+        assert_eq!(goal(&e.on_transcript(1000.0, &tr(2, "type hello", true, Some(1000.0), 1000.0))).as_deref(), Some("type hello"));
+        // in the follow-up window only when the verb comes first
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "Robin, open Notes.", true, Some(0.0), 0.0));
+        assert!(goal(&e.on_transcript(1000.0, &tr(2, "so can you type hello", true, Some(1000.0), 1000.0))).is_none());
+        assert_eq!(goal(&e.on_transcript(2000.0, &tr(3, "type hello", true, Some(2000.0), 2000.0))).as_deref(), Some("type hello"));
+    }
+
+    #[test]
+    fn replies_to_a_task_need_no_wake_word_while_it_waits_or_is_paused() {
+        use crate::hands::{Hook as H, Mode};
+        let mut e = eng();
+        e.set_hands(Mode::Waiting);
+        assert_eq!(hands_hooks(&e.on_transcript(0.0, &tr(1, "Yes.", true, Some(0.0), 0.0))), vec![&H::Approve]);
+        assert_eq!(hands_hooks(&e.on_transcript(1000.0, &tr(2, "No, I meant the other one.", true, Some(0.0), 1000.0))).len(), 0, "not an exact reply");
+        assert_eq!(hands_hooks(&e.on_transcript(2000.0, &tr(3, "Robin, no.", true, Some(0.0), 2000.0))), vec![&H::Deny]);
+        assert!(hands_hooks(&e.on_transcript(3000.0, &tr(4, "yes I think so", true, Some(0.0), 3000.0))).is_empty());
+        e.set_hands(Mode::Paused);
+        assert_eq!(hands_hooks(&e.on_transcript(4000.0, &tr(5, "Go on.", true, Some(0.0), 4000.0))), vec![&H::Resume]);
+        assert_eq!(hands_hooks(&e.on_transcript(5000.0, &tr(6, "stop", true, Some(0.0), 5000.0))), vec![&H::Stop]);
+        // while it runs, stop needs the name, and the dismissal clears nothing else
+        e.set_hands(Mode::Running);
+        assert!(hands_hooks(&e.on_transcript(6000.0, &tr(7, "stop", true, Some(0.0), 6000.0))).is_empty());
+        let o = e.on_transcript(7000.0, &tr(8, "Robin, stop.", true, Some(0.0), 7000.0));
+        assert_eq!(hands_hooks(&o), vec![&H::Stop]);
+        assert!(looks(&o).is_empty() && audits(&o).is_empty());
+        // with no task, "yes" is room talk and "Robin, go on" is not a resume
+        e.set_hands(Mode::Idle);
+        assert!(hands_hooks(&e.on_transcript(8000.0, &tr(9, "yes", true, Some(0.0), 8000.0))).is_empty());
+        assert!(hands_hooks(&e.on_transcript(9000.0, &tr(10, "Robin, go on", true, Some(0.0), 9000.0))).is_empty());
+    }
+
+    #[test]
+    fn injected_transcripts_leave_the_app_numbering_alone() {
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(5, "hello there", true, None, 0.0));
+        let o = e.on_injected(1000.0, "Robin, type hello");
+        assert_eq!(goal(&o).as_deref(), Some("type hello"));
+        // the app's next utterance (6) is heard, not taken for the injected one
+        let o = e.on_transcript(2000.0, &tr(6, "Robin, open Notes", true, Some(2000.0), 2000.0));
+        assert_eq!(actions(&o).len(), 1);
     }
 }

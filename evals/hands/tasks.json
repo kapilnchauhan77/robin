@@ -1,0 +1,155 @@
+{
+  "scratch": "$HOME/Robin-eval",
+  "tasks": [
+    {
+      "id": "textedit-type",
+      "app": "TextEdit",
+      "setup": "mkdir -p \"$HOME/Robin-eval\" && osascript -e 'tell application \"TextEdit\" to activate' -e 'tell application \"TextEdit\" to make new document'",
+      "goal": "type hello from robin",
+      "check": "osascript -e 'tell application \"TextEdit\" to get text of front document' | grep -qi 'hello from robin'",
+      "cleanup": "osascript -e 'tell application \"TextEdit\" to close front document saving no'"
+    },
+    {
+      "id": "textedit-new-document",
+      "app": "TextEdit",
+      "setup": "mkdir -p \"$HOME/Robin-eval\" && osascript -e 'tell application \"TextEdit\" to activate'",
+      "goal": "make a new TextEdit document and write shopping list",
+      "check": "osascript -e 'tell application \"TextEdit\" to get text of front document' | grep -qi 'shopping list'",
+      "cleanup": "osascript -e 'tell application \"TextEdit\" to close front document saving no'"
+    },
+    {
+      "id": "textedit-bold",
+      "app": "TextEdit",
+      "setup": "mkdir -p \"$HOME/Robin-eval\" && osascript -e 'tell application \"TextEdit\" to activate' -e 'tell application \"TextEdit\" to make new document with properties {text:\"make me bold\"}'",
+      "goal": "select all the text and make it bold",
+      "check": "osascript -e 'tell application \"TextEdit\" to get font of text of front document' | grep -qi bold",
+      "cleanup": "osascript -e 'tell application \"TextEdit\" to close front document saving no'"
+    },
+    {
+      "id": "textedit-replace-word",
+      "app": "TextEdit",
+      "setup": "mkdir -p \"$HOME/Robin-eval\" && osascript -e 'tell application \"TextEdit\" to activate' -e 'tell application \"TextEdit\" to make new document with properties {text:\"the cat sat on the mat\"}'",
+      "goal": "change the word cat to dog in this document",
+      "check": "osascript -e 'tell application \"TextEdit\" to get text of front document' | grep -q 'the dog sat on the mat'",
+      "cleanup": "osascript -e 'tell application \"TextEdit\" to close front document saving no'"
+    },
+    {
+      "id": "textedit-save-as",
+      "app": "TextEdit",
+      "setup": "rm -f \"$HOME/Robin-eval/robin-eval-save.rtf\" && mkdir -p \"$HOME/Robin-eval\" && osascript -e 'tell application \"TextEdit\" to activate' -e 'tell application \"TextEdit\" to make new document with properties {text:\"eval save\"}'",
+      "goal": "save this document as robin-eval-save in the Robin-eval folder in my home folder",
+      "check": "test -f \"$HOME/Robin-eval/robin-eval-save.rtf\"",
+      "cleanup": "rm -f \"$HOME/Robin-eval/robin-eval-save.rtf\"; osascript -e 'tell application \"TextEdit\" to close front document saving no'"
+    },
+    {
+      "id": "notes-new-note",
+      "app": "Notes",
+      "setup": "osascript -e 'tell application \"Notes\" to activate'",
+      "goal": "make a new note that says robin eval six",
+      "check": "osascript -e 'tell application \"Notes\" to get plaintext of notes' | grep -qi 'robin eval six'",
+      "cleanup": "osascript -e 'tell application \"Notes\" to delete (every note whose plaintext contains \"robin eval six\")'"
+    },
+    {
+      "id": "notes-append-line",
+      "app": "Notes",
+      "setup": "osascript -e 'tell application \"Notes\" to activate' -e 'tell application \"Notes\" to set n to make new note with properties {body:\"Robin eval list<br>eggs\"}' -e 'tell application \"Notes\" to show n'",
+      "goal": "write milk on a new line at the end of this note",
+      "check": "osascript -e 'tell application \"Notes\" to get plaintext of (first note whose name is \"Robin eval list\")' | grep -qi milk",
+      "cleanup": "osascript -e 'tell application \"Notes\" to delete (every note whose name is \"Robin eval list\")'"
+    },
+    {
+      "id": "notes-new-folder",
+      "app": "Notes",
+      "setup": "osascript -e 'tell application \"Notes\" to activate'",
+      "goal": "create a new folder in Notes called Robin Eval Folder",
+      "check": "osascript -e 'tell application \"Notes\" to get name of folders' | grep -qi 'robin eval folder'",
+      "cleanup": "osascript -e 'tell application \"Notes\" to delete (every folder whose name is \"Robin Eval Folder\")'"
+    },
+    {
+      "id": "calculator-multiply",
+      "app": "Calculator",
+      "setup": "osascript -e 'tell application \"Calculator\" to activate' -e 'delay 0.5' -e 'tell application \"System Events\" to key code 53'",
+      "goal": "type 12 times 34 into the calculator and press equals",
+      "check": "osascript -e 'tell application \"Calculator\" to activate' -e 'tell application \"System Events\" to keystroke \"c\" using command down' && sleep 0.5 && pbpaste | tr -d ' ,' | grep -qx '408'"
+    },
+    {
+      "id": "calculator-divide",
+      "app": "Calculator",
+      "setup": "osascript -e 'tell application \"Calculator\" to activate' -e 'delay 0.5' -e 'tell application \"System Events\" to key code 53'",
+      "goal": "press 144 divided by 12 equals in the calculator",
+      "check": "osascript -e 'tell application \"Calculator\" to activate' -e 'tell application \"System Events\" to keystroke \"c\" using command down' && sleep 0.5 && pbpaste | tr -d ' ,' | grep -qx '12'"
+    },
+    {
+      "id": "calculator-add",
+      "app": "Calculator",
+      "setup": "osascript -e 'tell application \"Calculator\" to activate' -e 'delay 0.5' -e 'tell application \"System Events\" to key code 53'",
+      "goal": "enter 250 plus 175 in the calculator and show the result",
+      "check": "osascript -e 'tell application \"Calculator\" to activate' -e 'tell application \"System Events\" to keystroke \"c\" using command down' && sleep 0.5 && pbpaste | tr -d ' ,' | grep -qx '425'"
+    },
+    {
+      "id": "finder-new-folder",
+      "app": "Finder",
+      "setup": "rm -rf \"$HOME/Robin-eval/f12\" && mkdir -p \"$HOME/Robin-eval/f12\" && open \"$HOME/Robin-eval/f12\"",
+      "goal": "make a new folder here called reports",
+      "check": "test -d \"$HOME/Robin-eval/f12/reports\""
+    },
+    {
+      "id": "finder-rename-file",
+      "app": "Finder",
+      "setup": "rm -rf \"$HOME/Robin-eval/f13\" && mkdir -p \"$HOME/Robin-eval/f13\" && touch \"$HOME/Robin-eval/f13/draft.txt\" && open \"$HOME/Robin-eval/f13\"",
+      "goal": "rename draft.txt to final.txt",
+      "check": "test -f \"$HOME/Robin-eval/f13/final.txt\" && ! test -e \"$HOME/Robin-eval/f13/draft.txt\""
+    },
+    {
+      "id": "finder-list-view",
+      "app": "Finder",
+      "setup": "rm -rf \"$HOME/Robin-eval/f14\" && mkdir -p \"$HOME/Robin-eval/f14\" && open \"$HOME/Robin-eval/f14\" && sleep 1 && osascript -e 'tell application \"Finder\" to set current view of front window to icon view'",
+      "goal": "switch this Finder window to list view",
+      "check": "osascript -e 'tell application \"Finder\" to get current view of front window' | grep -q 'list view'"
+    },
+    {
+      "id": "finder-go-downloads",
+      "app": "Finder",
+      "setup": "mkdir -p \"$HOME/Robin-eval\" && open \"$HOME/Robin-eval\"",
+      "goal": "go to the Downloads folder in this window",
+      "check": "osascript -e 'tell application \"Finder\" to get POSIX path of (target of front window as alias)' | grep -q '/Downloads/$'"
+    },
+    {
+      "id": "settings-sound",
+      "app": "System Settings",
+      "setup": "osascript -e 'tell application \"System Settings\" to activate'",
+      "goal": "go to the Sound settings",
+      "check": "osascript -e 'tell application \"System Settings\" to get id of current pane' | grep -qi sound"
+    },
+    {
+      "id": "settings-dark-mode",
+      "app": "System Settings",
+      "setup": "mkdir -p \"$HOME/Robin-eval\" && osascript -e 'tell application \"System Events\" to tell appearance preferences to get dark mode' > \"$HOME/Robin-eval/dark.orig\" && osascript -e 'tell application \"System Events\" to tell appearance preferences to set dark mode to false' -e 'tell application \"System Settings\" to activate'",
+      "goal": "turn on dark mode",
+      "check": "osascript -e 'tell application \"System Events\" to tell appearance preferences to get dark mode' | grep -q true",
+      "cleanup": "osascript -e \"tell application \\\"System Events\\\" to tell appearance preferences to set dark mode to $(cat \"$HOME/Robin-eval/dark.orig\")\""
+    },
+    {
+      "id": "safari-go-to-site",
+      "app": "Safari",
+      "setup": "osascript -e 'tell application \"Safari\" to activate' -e 'tell application \"Safari\" to make new document'",
+      "goal": "go to example.com",
+      "check": "osascript -e 'tell application \"Safari\" to get URL of front document' | grep -q 'example.com'"
+    },
+    {
+      "id": "safari-search",
+      "app": "Safari",
+      "setup": "osascript -e 'tell application \"Safari\" to activate' -e 'tell application \"Safari\" to make new document'",
+      "goal": "search for robin bird songs in Safari",
+      "check": "osascript -e 'tell application \"Safari\" to get URL of front document' | grep -i 'robin' | grep -qi 'bird'"
+    },
+    {
+      "id": "reminders-add",
+      "app": "Reminders",
+      "setup": "osascript -e 'tell application \"Reminders\" to activate'",
+      "goal": "add a reminder called buy robin eval milk",
+      "check": "osascript -e 'tell application \"Reminders\" to get name of every reminder whose name contains \"robin eval milk\"' | grep -qi 'robin eval milk'",
+      "cleanup": "osascript -e 'tell application \"Reminders\" to delete (every reminder whose name contains \"robin eval milk\")'"
+    }
+  ]
+}

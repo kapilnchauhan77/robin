@@ -66,6 +66,12 @@ Model only, from `target/release/look-eval` (raw lines in `docs/look-eval/`). En
 
 Not yet tested: the live microphone, the live Screen Recording prompt and capture, and Accessibility snapping on a real screen.
 
+## Hands: tasks (P2, daemon side)
+
+Say "Robin, make a new note that says milk", "Robin, type hello from Robin", "Robin, turn on dark mode" or "Robin, rename draft.txt to final.txt". Robin looks at the front window (screenshot and accessibility elements), asks Claude for one action, does it, looks again, and repeats until the model sees the goal reached on a fresh look. Haiku plans first and Sonnet takes over after the fourth action, after two unusable answers or when Haiku repeats itself (`ROBIN_HANDS_FAST`, `ROBIN_HANDS_STRONG`). Anything that sends, posts, pays, buys or deletes, and any text copied from the screen, waits for your OK on a card: say "yes" or "no", or press Enter or Esc. Password fields are never typed into. Touching the mouse or keyboard pauses the task ("go on" resumes), Esc twice or "Robin, stop" ends it. A task stops after 15 actions or 120 s. The audit log records step counts, outcomes and timings, never the goal or what was typed or read. Rules and messages: [docs/HANDS.md](docs/HANDS.md), [docs/PROTOCOL.md](docs/PROTOCOL.md#hands-tasks-p2).
+
+What works: the daemon's task loop, approval rules, routing and messages, covered by unit tests with a scripted app and model. The app side (`act`, `choice_card`, `user_input`, elements in `screen`) is in `Hands.swift`, `AXSnapshot.swift` and `UserInput.swift`. The exit test (`hands-eval --run`, 20 tasks in TextEdit, Notes, Calculator, Finder, System Settings, Safari and Reminders) has not been run against a live desktop.
+
 ## Skills (P3)
 
 Skills are app recipes that beat the pointer. They run inside `Robin.app` (`native/macos/Robin/Sources/Skills.swift`), are called as `act{action:{kind:"skill", name, args}}` and answer with `act_result{ok, error?, data?}`. `data` goes to the model and never to the log. Contract: [docs/HANDS.md](docs/HANDS.md#2-p3-skills).

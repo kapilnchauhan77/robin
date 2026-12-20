@@ -1,6 +1,7 @@
 use robind::apps::{default_roots, AppIndex};
 use robind::audit::Audit;
 use robind::brain::{Pool, TurnEv};
+use robind::hands::{self, Hands, Tier};
 use robind::look::{self, Look};
 use robind::diagram::{self, DgIn};
 use robind::engine::{Engine, Out};
@@ -37,6 +38,20 @@ enum Ev {
     LookFirst(String, u32, f64),
     LookMarks(String, u32, String),
     LookDone(String, u32, Result<String, String>),
+    /// From a Hands model task: the whole answer to one plan.
+    HandsDone(String, u32, Result<String, String>),
+    /// Eval only: a final transcript from the eval socket.
+    Inject(String),
+}
+
+/// The model-backed parts: Look and its pool, Hands and its two tiers (the strong one started on first use).
+struct Brains {
+    look: Look,
+    pool: Pool,
+    hands: Hands,
+    fast: Pool,
+    strong: Option<Pool>,
+    strong_model: String,
 }
 
 struct Client {
@@ -122,7 +137,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let look_model = std::env::var("ROBIN_LOOK_MODEL").ok().filter(|m| !m.is_empty()).unwrap_or_else(|| "haiku".into());
     let spares = std::env::var("ROBIN_LOOK_SPARES").ok().and_then(|s| s.parse().ok()).unwrap_or(2usize);
     let pool = Pool::new(&look_model, look::SYSTEM, spares, now_ms());
-    let mut look = Look::new(&look_model);
+    let look = Look::new(&look_model);
+    let env_model = |k: &str, d: &str| std::env::var(k).ok().filter(|m| !m.is_empty()).unwrap_or_else(|| d.into());
+    let fast_model = env_model("ROBIN_HANDS_FAST", "haiku");
+    let strong_model = env_model("ROBIN_HANDS_STRONG", "sonnet");
+    // Warmed on the first wake word, like Look's.
+    let fast = Pool::with_options(&fast_model, hands::SYSTEM, 1, now_ms(), "low", hands::WARM);
+    let hands = Hands::new(AppIndex::scan(default_roots()));
+    eprintln!("robind: hands models {fast_model} / {strong_model}");
     if pool.has_claude() {
         pool.fill();
         eprintln!("robind: look model {look_model}, warming {spares} session(s)");
@@ -136,6 +158,36 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("robind: listening on {}", socket_path.display());
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Ev>();
+    let mut b = Brains { look, pool, hands, fast, strong: None, strong_model };
+    // Eval only: a second socket that takes `inject_transcript`, so hands-eval can speak while the app stays connected.
+    let eval_path = (std::env::var("ROBIN_EVAL").as_deref() == Ok("1")).then(|| {
+        let mut p = socket_path.clone().into_os_string();
+        p.push(".eval");
+        PathBuf::from(p)
+    });
+    let eval_accept = match &eval_path {
+        Some(p) => {
+            let _ = std::fs::remove_file(p);
+            let l = UnixListener::bind(p)?;
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600))?;
+            eprintln!("robind: eval socket {}", p.display());
+            let etx = ev_tx.clone();
+            Some(tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = l.accept().await else { continue };
+                    let etx = etx.clone();
+                    tokio::spawn(async move {
+                        while let Ok(Some(buf)) = read_frame(&mut stream).await {
+                            if let Ok(Incoming::InjectTranscript { text }) = serde_json::from_slice::<Incoming>(&buf) {
+                                let _ = etx.send(Ev::Inject(text));
+                            }
+                        }
+                    });
+                }
+            }))
+        }
+        None => None,
+    };
     let accept_tx = ev_tx.clone();
     let accept = tokio::spawn(async move {
         let mut next = 0u64;
@@ -190,9 +242,34 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let dg = diagram::spawn(diagram::Config::from_env(), dg_out_tx);
 
     /// Runs each model job Look asked for: a warmed session, the answer streamed back as events.
-    fn spawn_jobs(look: &mut Look, pool: &Pool, ev_tx: &mpsc::UnboundedSender<Ev>) {
-        for job in look.take_jobs() {
-            let (pool, tx) = (pool.clone(), ev_tx.clone());
+    fn spawn_jobs(b: &mut Brains, ev_tx: &mpsc::UnboundedSender<Ev>) {
+        for job in b.hands.take_jobs() {
+            let pool = match job.tier {
+                Tier::Fast => b.fast.clone(),
+                Tier::Strong => b
+                    .strong
+                    .get_or_insert_with(|| {
+                        eprintln!("robind: hands strong model {} starting", b.strong_model);
+                        Pool::with_options(&b.strong_model, hands::SYSTEM, 1, now_ms(), "medium", hands::WARM)
+                    })
+                    .clone(),
+            };
+            let tx = ev_tx.clone();
+            tokio::task::spawn_local(async move {
+                let (id, n) = (job.id.clone(), job.attempt);
+                let res = async {
+                    let mut s = pool.take(now_ms()).await?;
+                    let turn = s.turn(job.content, |_| {});
+                    tokio::time::timeout(Duration::from_secs_f64(hands::MODEL_WAIT_MS / 1000.0), turn)
+                        .await
+                        .map_err(|_| "model_timeout".to_string())?
+                }
+                .await;
+                let _ = tx.send(Ev::HandsDone(id, n, res));
+            });
+        }
+        for job in b.look.take_jobs() {
+            let (pool, tx) = (b.pool.clone(), ev_tx.clone());
             tokio::task::spawn_local(async move {
                 let (id, n) = (job.id.clone(), job.attempt);
                 let mut marks_sent = false;
@@ -221,7 +298,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    fn flush(outs: Vec<Out>, client: &Option<Client>, audit: &mut Audit, look: &mut Look, pool: &Pool, dg: &diagram::Handle) {
+    fn flush(outs: Vec<Out>, client: &Option<Client>, audit: &mut Audit, b: &mut Brains, dg: &diagram::Handle) {
         let mut queue: std::collections::VecDeque<Out> = outs.into();
         while let Some(o) = queue.pop_front() {
             match o {
@@ -258,12 +335,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 Out::Look(look::Hook::Woke) => {
-                    if pool.idle_deadline().is_none() {
+                    if b.pool.idle_deadline().is_none() {
                         eprintln!("robind: look model waking up");
                     }
-                    pool.wake(now_ms());
+                    b.pool.wake(now_ms());
+                    b.fast.wake(now_ms());
                 }
-                Out::Look(h) => queue.extend(look.on_hook(now_ms(), &h)),
+                Out::Look(h) => queue.extend(b.look.on_hook(now_ms(), &h)),
+                Out::Hands(h) => {
+                    eprintln!("robind: hands {}", match &h {
+                        hands::Hook::Start { goal, .. } => format!("start words={}", goal.split_whitespace().count()),
+                        other => format!("{other:?}").to_lowercase(),
+                    });
+                    queue.extend(b.hands.on_hook(now_ms(), &h));
+                }
             }
         }
     }
@@ -272,20 +357,27 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     fn look_kind(m: &robind::ipc::Outgoing) -> Option<String> {
         use robind::ipc::Outgoing as O;
         match m {
-            O::CaptureScreen { id } => Some(format!("capture_screen {id}")),
+            O::CaptureScreen { id, ax } => Some(format!("capture_screen {id} ax={ax}")),
             O::Ink { id, marks, .. } => Some(format!("ink {id} marks={}", marks.len())),
             O::Card { error, .. } => Some(format!("card error={error}")),
             O::ClearInk => Some("clear_ink".into()),
+            O::Act { id, action, .. } => Some(format!("act {id} {}", action["kind"].as_str().unwrap_or(""))),
+            O::ChoiceCard { id, .. } => Some(format!("choice_card {id}")),
             _ => None,
         }
     }
 
     loop {
-        spawn_jobs(&mut look, &pool, &ev_tx);
-        let answered = look.take_answered();
-        engine.set_look_busy(now_ms(), look.busy(), answered);
+        spawn_jobs(&mut b, &ev_tx);
+        let answered = b.look.take_answered();
+        engine.set_look_busy(now_ms(), b.look.busy(), answered);
+        engine.set_hands(b.hands.mode());
         let alone_at = alone_since.map(|t| t + ALONE_EXIT_MS);
-        let deadline = [engine.next_deadline(), look.next_deadline(), pool.idle_deadline(), alone_at, pid_check_at].into_iter().flatten().reduce(f64::min);
+        let strong_idle = b.strong.as_ref().and_then(Pool::idle_deadline);
+        let deadline = [engine.next_deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at]
+            .into_iter()
+            .flatten()
+            .reduce(f64::min);
         let sleep = match deadline {
             Some(d) => Duration::from_secs_f64(((d - now_ms()).max(0.0)) / 1000.0),
             None => Duration::from_secs(3600),
@@ -297,7 +389,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if let Out::Send(robind::ipc::Outgoing::Presence { state, .. }) = &o {
                     eprintln!("robind: presence {state:?} (diagram)");
                 }
-                flush(vec![o], &client, &mut audit, &mut look, &pool, &dg);
+                flush(vec![o], &client, &mut audit, &mut b, &dg);
             }
             _ = tokio::time::sleep(sleep) => {
                 let now = now_ms();
@@ -312,12 +404,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     pid_check_at = Some(now + PID_CHECK_MS);
                 }
-                if pool.sleep_if_idle(now_ms()) {
+                if b.pool.sleep_if_idle(now_ms()) {
                     eprintln!("robind: look model idle, warm processes stopped");
                 }
+                b.fast.sleep_if_idle(now_ms());
+                if let Some(p) = &b.strong {
+                    p.sleep_if_idle(now_ms());
+                }
                 let mut outs = engine.tick(now_ms());
-                outs.extend(look.tick(now_ms()));
-                flush(outs, &client, &mut audit, &mut look, &pool, &dg);
+                outs.extend(b.look.tick(now_ms()));
+                outs.extend(b.hands.tick(now_ms()));
+                flush(outs, &client, &mut audit, &mut b, &dg);
             }
             ev = ev_rx.recv() => {
                 let Some(ev) = ev else { break };
@@ -327,8 +424,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             eprintln!("robind: connection {} replaced by {id}", old.id);
                             old.kill();
                             let mut outs = engine.on_disconnect(now_ms());
-                            outs.extend(look.on_disconnect(now_ms()));
-                            flush(outs, &None, &mut audit, &mut look, &pool, &dg);
+                            outs.extend(b.look.on_disconnect(now_ms()));
+                            outs.extend(b.hands.on_disconnect(now_ms()));
+                            flush(outs, &None, &mut audit, &mut b, &dg);
                         } else {
                             eprintln!("robind: connection {id}");
                         }
@@ -344,7 +442,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 state: robind::ipc::PresenceState::Drawing,
                                 label: Some(dg.resting_label()),
                             };
-                            flush(vec![Out::Send(p)], &client, &mut audit, &mut look, &pool, &dg);
+                            flush(vec![Out::Send(p)], &client, &mut audit, &mut b, &dg);
                         }
                     }
                     Ev::Closed(id) => {
@@ -355,19 +453,32 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             alone_since = Some(now_ms());
                             let _ = dg.tx.send(DgIn::Reset);
                             let mut outs = engine.on_disconnect(now_ms());
-                            outs.extend(look.on_disconnect(now_ms()));
-                            flush(outs, &None, &mut audit, &mut look, &pool, &dg);
+                            outs.extend(b.look.on_disconnect(now_ms()));
+                            outs.extend(b.hands.on_disconnect(now_ms()));
+                            flush(outs, &None, &mut audit, &mut b, &dg);
                         }
                     }
-                    Ev::LookFirst(id, n, t) => look.on_first_token(t, &id, n),
+                    Ev::LookFirst(id, n, t) => b.look.on_first_token(t, &id, n),
                     Ev::LookMarks(id, n, m) => {
-                        let outs = look.on_marks(now_ms(), &id, n, &m);
-                        flush(outs, &client, &mut audit, &mut look, &pool, &dg);
+                        let outs = b.look.on_marks(now_ms(), &id, n, &m);
+                        flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                     Ev::LookDone(id, n, res) => {
                         eprintln!("robind: look {id}.{n} model {}", if res.is_ok() { "ok" } else { "failed" });
-                        let outs = look.on_model_done(now_ms(), &id, n, res);
-                        flush(outs, &client, &mut audit, &mut look, &pool, &dg);
+                        let outs = b.look.on_model_done(now_ms(), &id, n, res);
+                        flush(outs, &client, &mut audit, &mut b, &dg);
+                    }
+                    Ev::HandsDone(id, n, res) => {
+                        eprintln!("robind: hands {id}.{n} model {}", if res.is_ok() { "ok" } else { "failed" });
+                        let outs = b.hands.on_model_done(now_ms(), &id, n, res);
+                        flush(outs, &client, &mut audit, &mut b, &dg);
+                    }
+                    Ev::Inject(text) => {
+                        eprintln!("robind: injected transcript words={}", text.split_whitespace().count());
+                        engine.set_drawing(dg.active.load(std::sync::atomic::Ordering::SeqCst));
+                        engine.set_hands(b.hands.mode());
+                        let outs = engine.on_injected(now_ms(), &text);
+                        flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                     Ev::Msg(id, msg) => {
                         if client.as_ref().is_none_or(|c| c.id != id) { continue; }
@@ -388,8 +499,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 engine.set_drawing(dg.active.load(std::sync::atomic::Ordering::SeqCst));
                                 engine.set_board_labels(&dg.board_labels());
                                 // An answer that just went out opens the conversation before this text is judged.
-                                let answered = look.take_answered();
-                                engine.set_look_busy(now, look.busy(), answered);
+                                let answered = b.look.take_answered();
+                                engine.set_look_busy(now, b.look.busy(), answered);
+                                engine.set_hands(b.hands.mode());
                                 let outs = engine.on_transcript(now, &t);
                                 let robin = engine.addressed(t.utterance);
                                 let _ = dg.tx.send(DgIn::Transcript { t, robin });
@@ -403,17 +515,31 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 eprintln!("robind: front_app");
                                 vec![]
                             }
+                            Incoming::ActResult { id, ok, error, t_done: _, data } => {
+                                eprintln!("robind: act_result {id} ok={ok}");
+                                b.hands.on_act_result(now, &id, ok, error.as_deref(), data.as_ref())
+                            }
+                            Incoming::UserInput { kind, key, .. } => {
+                                eprintln!("robind: user_input {kind}");
+                                b.hands.on_user_input(now, &kind, key.as_deref())
+                            }
+                            Incoming::Choice { id, ok } => {
+                                eprintln!("robind: choice {id} ok={ok}");
+                                b.hands.on_choice(now, &id, ok)
+                            }
+                            // Only on the eval socket.
+                            Incoming::InjectTranscript { .. } => vec![],
                             Incoming::ActionResult { id, ok, error, t_done } => {
                                 eprintln!("robind: action_result {id} ok={ok}");
                                 engine.on_action_result(now, &id, ok, error.as_deref(), t_done)
                             }
                             Incoming::Screen(sc) => {
-                                eprintln!("robind: screen {} image={} error={}", sc.id, sc.image_b64.as_ref().map_or(0, String::len), sc.error.is_some());
-                                look.on_screen(now, &sc)
+                                eprintln!("robind: screen {} image={} elements={} error={}", sc.id, sc.image_b64.as_ref().map_or(0, String::len), sc.elements.len(), sc.error.is_some());
+                                if b.hands.owns_screen(&sc.id) { b.hands.on_screen(now, &sc) } else { b.look.on_screen(now, &sc) }
                             }
                             Incoming::InkShown { id, t_shown, snapped } => {
                                 eprintln!("robind: ink_shown {id} snapped={snapped}");
-                                look.on_ink_shown(now, &id, t_shown, snapped)
+                                b.look.on_ink_shown(now, &id, t_shown, snapped)
                             }
                             Incoming::Unknown => vec![],
                         };
@@ -428,7 +554,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 _ => {}
                             }
                         }
-                        flush(outs, &client, &mut audit, &mut look, &pool, &dg);
+                        flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                 }
             }
@@ -437,15 +563,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     eprintln!("robind: shutting down");
     let mut outs = engine.on_shutdown(now_ms());
-    outs.extend(look.on_disconnect(now_ms()));
-    flush(outs, &None, &mut audit, &mut look, &pool, &dg);
+    outs.extend(b.look.on_disconnect(now_ms()));
+    outs.extend(b.hands.on_disconnect(now_ms()));
+    flush(outs, &None, &mut audit, &mut b, &dg);
     // Let the diagram controller save the board and write its last records.
     let _ = dg.tx.send(DgIn::Shutdown);
     let _ = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             tokio::select! {
                 o = dg_out_rx.recv() => match o {
-                    Some(o) => flush(vec![o], &None, &mut audit, &mut look, &pool, &dg),
+                    Some(o) => flush(vec![o], &None, &mut audit, &mut b, &dg),
                     None => break,
                 },
                 _ = tokio::time::sleep(Duration::from_millis(50)) => if dg.task.is_finished() { break },
@@ -454,9 +581,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     })
     .await;
     while let Ok(o) = dg_out_rx.try_recv() {
-        flush(vec![o], &None, &mut audit, &mut look, &pool, &dg);
+        flush(vec![o], &None, &mut audit, &mut b, &dg);
     }
     accept.abort();
+    if let Some(a) = eval_accept {
+        a.abort();
+    }
+    if let Some(p) = &eval_path {
+        let _ = std::fs::remove_file(p);
+    }
     if let Some(c) = client.take() {
         c.kill();
     }

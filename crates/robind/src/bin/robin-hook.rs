@@ -107,9 +107,27 @@ fn install(add: bool, args: &[String]) -> i32 {
 fn write(path: &Path, before: &str, after: &str) -> std::io::Result<Option<PathBuf>> {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let backup = path.exists().then(|| path.with_file_name(format!("{name}.robin-backup-{secs}")));
-    if let Some(b) = &backup {
-        std::fs::write(b, before)?;
+    // A new backup file every time (a second run in the same second never overwrites the first one), private and
+    // then given the file's own permissions.
+    let mut backup = None;
+    if let Ok(meta) = std::fs::metadata(path) {
+        use std::os::unix::fs::OpenOptionsExt;
+        for n in 0..100 {
+            let b = path.with_file_name(if n == 0 { format!("{name}.robin-backup-{secs}") } else { format!("{name}.robin-backup-{secs}-{n}") });
+            match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&b) {
+                Ok(mut f) => {
+                    std::io::Write::write_all(&mut f, before.as_bytes())?;
+                    std::fs::set_permissions(&b, meta.permissions())?;
+                    backup = Some(b);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        if backup.is_none() {
+            return Err(std::io::Error::other("no free backup name"));
+        }
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;

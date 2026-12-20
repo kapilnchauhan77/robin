@@ -466,12 +466,12 @@ pub fn diff(label: &str, a: &str, b: &str) -> String {
             ops.push((' ', i, j, x[i]));
             i += 1;
             j += 1;
-        } else if j < m && (i == n || l[i][j + 1] >= l[i + 1][j]) {
-            ops.push(('+', i, j, y[j]));
-            j += 1;
-        } else {
+        } else if i < n && (j == m || l[i + 1][j] >= l[i][j + 1]) {
             ops.push(('-', i, j, x[i]));
             i += 1;
+        } else {
+            ops.push(('+', i, j, y[j]));
+            j += 1;
         }
     }
     let mut out = format!("--- {label}\n+++ {label} (with Robin)\n");
@@ -683,5 +683,6 @@ mod tests {
     fn diff_shows_only_the_change() {
         let d = diff("f", "a\nb\nc\nd\ne\nf\ng\nh\n", "a\nb\nc\nd\nX\ne\nf\ng\nh\n");
         assert_eq!(d, "--- f\n+++ f (with Robin)\n@@ -2,6 +2,7 @@\n b\n c\n d\n+X\n e\n f\n g\n");
+        assert_eq!(diff("f", "a\nb\n", "a\nc\n"), "--- f\n+++ f (with Robin)\n@@ -1,2 +1,2 @@\n a\n-b\n+c\n", "removed lines first");
     }
 }

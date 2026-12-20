@@ -17,6 +17,8 @@ mkdir -p "$MACOS"
 swiftc -O -parse-as-library -swift-version 6 -o "$MACOS/Robin" native/macos/Robin/Sources/*.swift
 cp native/macos/Robin/Info.plist "$APP/Contents/Info.plist"
 [ -f target/release/robind ] && cp target/release/robind "$MACOS/robind"
+# Coding agents: the hook Claude Code and Codex call (installed by `robin-hook install`, never automatically).
+[ -f target/release/robin-hook ] && cp target/release/robin-hook "$MACOS/robin-hook"
 # P3: Chrome native messaging host (installed for the user by scripts/install-browser-host.sh, never automatically).
 [ -f target/release/robin-native-host ] && cp target/release/robin-native-host "$MACOS/robin-native-host"
 

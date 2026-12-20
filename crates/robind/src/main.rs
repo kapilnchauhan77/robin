@@ -411,7 +411,7 @@ async fn run_agent_job(job: agents::Job) -> Result<agents::Done, String> {
     let mut env = vec![("PATH", std::env::join_paths(path).unwrap_or_default())];
     if job.robin_codex_home {
         let dir = agents::handoff_codex_home(&home).map_err(|_| "cannot prepare Codex".to_string())?;
-        robind::codex::link_auth(&dir.join("auth.json"), &robind::codex::user_auth()).map_err(|_| "Codex is not signed in".to_string())?;
+        robind::codex::link_auth(&dir.join("auth.json"), &robind::codex::user_auth()).map_err(|e| agents::auth_error(&e))?;
         env.push(("CODEX_HOME", dir.into_os_string()));
     }
     agents::run(&job, &bin, &env).await
@@ -1082,7 +1082,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     // ... and of an agent's card.
                     if let robind::ipc::Outgoing::ChoiceCard { id, .. } | robind::ipc::Outgoing::AmbientCard { id, .. } | robind::ipc::Outgoing::LessonCard { id, .. } = &m {
                         if !b.agents.owns(id) {
-                            b.agents.replaced(now_ms());
+                            b.agents.replaced();
                         }
                     }
                     // ... and of a demo guide's offer.

@@ -362,7 +362,8 @@ pub fn best_project(question: &str, folders: &[(PathBuf, bool)], home: &Path) ->
     let mut best: Option<(u32, &PathBuf)> = None;
     for (p, git) in folders {
         let rel = p.strip_prefix(home).unwrap_or(p);
-        if rel.starts_with("Library") || p.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
+        // Only below home: a home like /Users/john.smith is not a hidden folder.
+        if rel.starts_with("Library") || rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
             continue;
         }
         let f: Vec<String> = folder_words(&folder_name(&p.to_string_lossy())).into_iter().filter(|w| w.len() >= 2).collect();
@@ -634,7 +635,8 @@ pub enum GOut {
 #[derive(Debug, Clone, PartialEq)]
 enum Shown {
     /// `live`: the agent's process still runs, so it is not resumed from here.
-    Event { ev: Event, live: bool },
+    /// `t`: when the event arrived, so a card that keeps coming back still expires after `HOLD_MAX_MS`.
+    Event { ev: Event, live: bool, t: f64 },
     Summary,
     Confirm { s: Session, msg: String, fork: bool },
     Pick { cands: Vec<Session>, msg: String },
@@ -748,16 +750,16 @@ impl Agents {
     }
 
     /// Puts up a card of ours. One it covers comes back later: a "waiting" card, or a result not yet retried.
-    fn set_card(&mut self, now: f64, id: String, shown: Shown) {
+    fn set_card(&mut self, id: String, shown: Shown) {
         if let Some((_, old)) = self.card.take() {
-            self.requeue(now, old);
+            self.requeue(old);
         }
         self.card = Some((id, shown));
     }
 
-    fn requeue(&mut self, now: f64, old: Shown) {
+    fn requeue(&mut self, old: Shown) {
         match old {
-            Shown::Event { ev, live } if ev.kind == EventKind::NeedsInput => self.pending.push(Pending::Event { ev, t: now, live }),
+            Shown::Event { ev, live, t } if ev.kind == EventKind::NeedsInput => self.pending.push(Pending::Event { ev, t, live }),
             Shown::Result { text, file, retried: false } => self.pending.push(Pending::Result { text, file, retried: true }),
             _ => {}
         }
@@ -838,7 +840,7 @@ impl Agents {
             return vec![GOut::Send(Outgoing::AmbientCard { id, text, yes: "Show agents".into(), no: "Dismiss".into(), ttl_ms: DONE_TTL_MS, keys: false })];
         }
         let Some(i) = self.pending.iter().position(|p| matches!(p, Pending::Event { .. })) else { return vec![] };
-        let Pending::Event { ev, live, .. } = self.pending.remove(i) else { unreachable!() };
+        let Pending::Event { ev, live, t } = self.pending.remove(i) else { unreachable!() };
         self.shown_at.insert((ev.session.clone(), ev.kind), now);
         let id = self.id();
         let place = format!("{} in {}", ev.agent.name(), folder_name(&ev.cwd));
@@ -862,7 +864,7 @@ impl Agents {
             (EventKind::Done, _) => Outgoing::AmbientCard { id: id.clone(), text: format!("{place} finished."), yes: open.into(), no: "Dismiss".into(), ttl_ms: DONE_TTL_MS, keys: false },
         };
         let rec = audit(now, "card", json!({"agent": ev.agent.as_str(), "card": ev.kind.as_str(), "live": live, "folder": detail_hash(&ev.cwd)}));
-        self.card = Some((id, Shown::Event { ev, live }));
+        self.card = Some((id, Shown::Event { ev, live, t }));
         vec![GOut::Send(m), rec]
     }
 
@@ -933,7 +935,7 @@ impl Agents {
                         let id = self.id();
                         let rec = audit(now, "message", json!({"found": cands.len()}));
                         let text = format!("Which agent should get {}?", quote(&msg, 120));
-                        self.set_card(now, id.clone(), Shown::Pick { cands, msg });
+                        self.set_card(id.clone(), Shown::Pick { cands, msg });
                         vec![GOut::Send(Outgoing::ChoiceCard { id, text, yes: String::new(), no: "Cancel".into(), ttl_ms: ASK_TTL_MS, options }), rec]
                     }
                 }
@@ -953,7 +955,7 @@ impl Agents {
                 let id = self.id();
                 let text = format!("Ask {} about this?\n{}\n{place}", who(order[0]), quote(&question, 200));
                 let rec = audit(now, "handoff_offer", json!({"new_project": project.new}));
-                self.set_card(now, id.clone(), Shown::Handoff { question, order, project: project.path, new: project.new });
+                self.set_card(id.clone(), Shown::Handoff { question, order, project: project.path, new: project.new });
                 vec![GOut::Send(Outgoing::ChoiceCard { id, text, yes: String::new(), no: "Cancel".into(), ttl_ms: ASK_TTL_MS, options }), rec]
             }
         }
@@ -979,7 +981,7 @@ impl Agents {
             text += "\nIt is open in a terminal: this goes to a copy of the session, and the reply comes from the copy.";
         }
         let rec = audit(now, "confirm", json!({"agent": s.agent.as_str(), "fork": fork, "folder": detail_hash(&s.cwd)}));
-        self.set_card(now, id.clone(), Shown::Confirm { s: s.clone(), msg, fork });
+        self.set_card(id.clone(), Shown::Confirm { s: s.clone(), msg, fork });
         vec![GOut::Send(Outgoing::ChoiceCard { id, text, yes: "Send".into(), no: "Cancel".into(), ttl_ms: ASK_TTL_MS, options: vec![] }), rec]
     }
 
@@ -1008,7 +1010,7 @@ impl Agents {
             return vec![];
         }
         let mut out = match shown {
-            Shown::Event { ev, live } => match (r.ok, r.text.map(str::trim).filter(|t| !t.is_empty())) {
+            Shown::Event { ev, live, .. } => match (r.ok, r.text.map(str::trim).filter(|t| !t.is_empty())) {
                 (true, Some(t)) if !live => {
                     let s = Session { agent: ev.agent, id: ev.session.clone(), cwd: ev.cwd.clone(), last: 0.0, pid: None, running: false, busy: false };
                     self.confirm(now, &s, t.to_string())
@@ -1076,11 +1078,22 @@ impl Agents {
             Agent::Codex => vec![
                 "exec".into(),
                 "resume".into(),
+                // Not the user's config.toml (it may say danger-full-access) nor their execpolicy rules (which may
+                // allow commands outside the sandbox). Sign-in and the session still come from their Codex home.
+                "--ignore-user-config".into(),
+                "--ignore-rules".into(),
                 "--skip-git-repo-check".into(),
                 "-c".into(),
                 "sandbox_mode=\"workspace-write\"".into(),
                 "-c".into(),
                 "approval_policy=\"never\"".into(),
+                // Writes only in the session's folder: no network, and not /tmp or $TMPDIR either.
+                "-c".into(),
+                "sandbox_workspace_write.network_access=false".into(),
+                "-c".into(),
+                "sandbox_workspace_write.exclude_slash_tmp=true".into(),
+                "-c".into(),
+                "sandbox_workspace_write.exclude_tmpdir_env_var=true".into(),
                 "-o".into(),
                 file.to_string_lossy().into_owned(),
                 s.id.clone(),
@@ -1128,7 +1141,7 @@ impl Agents {
         let (mut text, file) = match &res {
             Ok(d) if ok => (format!("{name} {}:\n{}", if j.session.is_some() { "replied" } else { "answered" }, summary(&d.text, SUMMARY_MAX)), d.file.clone()),
             Ok(_) => (format!("{name} gave no answer."), None),
-            Err(e) => (format!("{name} did not answer ({}).", summary(e, 60)), None),
+            Err(e) => (format!("{name} did not answer ({}).", summary(e, 100)), None),
         };
         let denied = res.as_ref().map_or(0, |d| d.denied);
         if denied > 0 {
@@ -1145,9 +1158,9 @@ impl Agents {
 
     /// Covered by another card (main.rs sees a newer card go out): ours is gone from the screen. A "waiting" card, or
     /// a result not yet retried, comes back when the screen is free.
-    pub fn replaced(&mut self, now: f64) {
+    pub fn replaced(&mut self) {
         if let Some((_, old)) = self.card.take() {
-            self.requeue(now, old);
+            self.requeue(old);
         }
     }
 }
@@ -1174,6 +1187,15 @@ impl Drop for Group {
                 libc::killpg(pg, libc::SIGKILL);
             }
         }
+    }
+}
+
+/// The card's reason when Robin's hand-off Codex home cannot use the user's sign-in (`codex::link_auth` codes).
+pub fn auth_error(code: &str) -> String {
+    if code == "codex_auth_split" {
+        "Robin\u{2019}s ChatGPT sign-in is out of sync; open Codex once to refresh".into()
+    } else {
+        "cannot prepare Codex".into()
     }
 }
 
@@ -1427,6 +1449,12 @@ mod tests {
         let f = vec![(PathBuf::from("/h/Documents/tax-returns"), false)];
         assert_eq!(best_project("what changed in returns policy", &f, h), None);
         assert_eq!(best_project("summarise my tax returns", &f, h), Some(PathBuf::from("/h/Documents/tax-returns")));
+        // Only the path below home counts: a home inside a dot folder, or with a dot in its name, hides nothing.
+        for home in ["/Volumes/.homes/k", "/Users/john.smith"] {
+            let h = Path::new(home);
+            let f = vec![(h.join("code/payments"), true), (h.join(".config/payments"), true)];
+            assert_eq!(best_project("why do payments fail", &f, h), Some(h.join("code/payments")), "{home}");
+        }
     }
 
     #[test]
@@ -1518,7 +1546,7 @@ mod tests {
         let mut a = Agents::new(PathBuf::from("/h"));
         let o = a.on_event(0.0, ev(EventKind::NeedsInput, "s1", "/h/r"), true, FREE);
         let id = card_id(&o);
-        a.replaced(10.0);
+        a.replaced();
         assert!(!a.owns(&id) && a.on_choice(20.0, &id, no(), FREE).is_empty());
         assert!(a.tick(30.0, Gate { card_up: true, ..FREE }).is_empty());
         let o = a.tick(40.0, FREE);
@@ -1528,6 +1556,30 @@ mod tests {
         a.on_scanned(60.0, scan_id(&o), vec![sess(Agent::Claude, "a", "/h/x", 1.0, false, false), sess(Agent::Claude, "b", "/h/x", 2.0, false, false)], None);
         let ours = a.card.as_ref().unwrap().0.clone();
         assert_eq!(card_text(&a.on_choice(70.0, &ours, no(), FREE)), "Claude in r is waiting for you.");
+    }
+
+    #[test]
+    fn a_waiting_card_that_keeps_coming_back_still_expires() {
+        let mut a = Agents::new(PathBuf::from("/h"));
+        a.on_event(0.0, ev(EventKind::NeedsInput, "s1", "/h/r"), true, FREE);
+        // Covered again and again: it never gets a fresh hold time.
+        for k in 1..=3 {
+            a.replaced();
+            assert!(sends(&a.tick(k as f64 * 1_000_000.0 + 1.0, FREE)).len() == 1, "back while under an hour");
+        }
+        a.replaced();
+        assert!(a.tick(HOLD_MAX_MS + 2.0, FREE).is_empty(), "dropped an hour after it arrived");
+    }
+
+    #[test]
+    fn a_split_sign_in_says_so() {
+        let mut a = Agents::new(PathBuf::from("/h"));
+        let o = a.on_hook(0.0, Hook::Ask { agent: None, question: "a long enough question".into() });
+        let o = a.on_scanned(1.0, scan_id(&o), vec![], None);
+        let job = run_of(&a.on_choice(2.0, &card_id(&o), pick(0), FREE));
+        let o = a.on_job_done(3.0, &job.id, Err(auth_error("codex_auth_split")), FREE);
+        assert!(card_text(&o).starts_with("ChatGPT (long-enough-question) did not answer (Robin\u{2019}s ChatGPT sign-in is out of sync; open Codex once to refresh)."), "{}", card_text(&o));
+        assert_eq!(auth_error("codex_home"), "cannot prepare Codex");
     }
 
     #[test]
@@ -1549,7 +1601,7 @@ mod tests {
         let o = a.on_scanned(11.0, scan_id(&o), vec![], None);
         let job = run_of(&a.on_choice(12.0, &card_id(&o), pick(0), FREE));
         a.on_job_done(13.0, &job.id, done("answer two"), FREE);
-        a.replaced(14.0);
+        a.replaced();
         let o = a.tick(15.0, FREE);
         assert!(card_text(&o).contains("answer two"));
         assert!(a.on_choice(16.0, &card_id(&o), no(), FREE).is_empty() && a.tick(17.0, FREE).is_empty());
@@ -1593,9 +1645,14 @@ mod tests {
         assert!(card_text(&o).ends_with("\nRuns in /y/web-site, can edit files there."));
         let job = run_of(&a.on_choice(200_020.0, &card_id(&o), yes(), FREE));
         // Sandboxed to its folder and never waiting on an approval, whatever the user's own Codex settings are.
-        assert_eq!(job.args[..7], ["exec", "resume", "--skip-git-repo-check", "-c", "sandbox_mode=\"workspace-write\"", "-c", "approval_policy=\"never\""]);
-        assert_eq!(job.args[9..], ["b", "rebase"]);
-        assert_eq!(job.args[7..9], ["-o".to_string(), job.answer_file.to_string_lossy().into_owned()]);
+        let o = ["-o".to_string(), job.answer_file.to_string_lossy().into_owned()];
+        let want: Vec<&str> = vec![
+            "exec", "resume", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check",
+            "-c", "sandbox_mode=\"workspace-write\"", "-c", "approval_policy=\"never\"",
+            "-c", "sandbox_workspace_write.network_access=false", "-c", "sandbox_workspace_write.exclude_slash_tmp=true", "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+            &o[0], &o[1], "b", "rebase",
+        ];
+        assert_eq!(job.args, want);
         assert!(!job.args.iter().any(|x| x.contains("danger") || x.contains("bypass")));
         // Nobody by that name. The listing is reused (under 5 s old): no second scan.
         let o = a.on_hook(200_030.0, Hook::Tell { target: "payments".into(), msg: "x".into() });

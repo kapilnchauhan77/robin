@@ -1,0 +1,608 @@
+//! P4 Services: an MCP client hub.
+//!
+//! Servers come from `~/Robin/mcp.json` (the Claude Desktop shape). The [`Hub`] starts a server over stdio the first time
+//! it is needed (newline-delimited JSON-RPC 2.0: `initialize`, `notifications/initialized`, `tools/list`, `tools/call`),
+//! stops it after 10 idle minutes and restarts a dead one once per call. A call that is already sent when the server dies
+//! or times out is reported as an error and never re-sent, because the tool may have run (the result is unknown).
+//!
+//! Nothing here logs arguments or results. Errors carry codes and the server's own error text only for JSON-RPC and tool errors,
+//! which the caller shows to the model and the user, not to a log.
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex;
+
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+pub const IDLE_STOP: Duration = Duration::from_secs(600);
+pub const RESULT_CAP: usize = 8 * 1024;
+const PROTOCOL_VERSION: &str = "2025-06-18";
+
+pub fn default_config_path() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Robin").join("mcp.json")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ServerSpec {
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct McpConfig {
+    pub servers: BTreeMap<String, ServerSpec>,
+}
+
+impl McpConfig {
+    pub fn parse(text: &str) -> Result<McpConfig, String> {
+        let v: Value = serde_json::from_str(text).map_err(|_| "config_json".to_string())?;
+        let mut servers = BTreeMap::new();
+        if let Some(map) = v.get("mcpServers").and_then(|m| m.as_object()) {
+            for (name, s) in map {
+                let Some(command) = s.get("command").and_then(|c| c.as_str()) else { continue };
+                let args = s.get("args").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+                let env = s
+                    .get("env")
+                    .and_then(|e| e.as_object())
+                    .map(|e| e.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect())
+                    .unwrap_or_default();
+                servers.insert(name.clone(), ServerSpec { command: command.to_string(), args, env });
+            }
+        }
+        Ok(McpConfig { servers })
+    }
+
+    /// A missing file is an empty config. A file that is not valid JSON is an error.
+    pub fn load(path: &Path) -> Result<McpConfig, String> {
+        match std::fs::read_to_string(path) {
+            Ok(t) => McpConfig::parse(&t),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(McpConfig::default()),
+            Err(_) => Err("config_read".into()),
+        }
+    }
+}
+
+/// What a tool can do, for the safety policy. Anything but `Read` needs the user's OK.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolRisk {
+    Read,
+    Write,
+    Send,
+    Delete,
+}
+
+impl ToolRisk {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ToolRisk::Read => "read",
+            ToolRisk::Write => "write",
+            ToolRisk::Send => "send",
+            ToolRisk::Delete => "delete",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolInfo {
+    pub server: String,
+    pub name: String,
+    pub description: String,
+    pub schema: Value,
+    pub risk: ToolRisk,
+}
+
+/// `read` when the annotations say `readOnlyHint`. Otherwise `delete` or `send` when the name or the `destructiveHint` says so,
+/// else `write`. Names are split on `_`, `-`, spaces and camelCase.
+pub fn classify(name: &str, annotations: Option<&Value>) -> ToolRisk {
+    let hint = |k: &str| annotations.and_then(|a| a.get(k)).and_then(|v| v.as_bool()).unwrap_or(false);
+    if hint("readOnlyHint") {
+        return ToolRisk::Read;
+    }
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for c in name.chars() {
+        if !c.is_alphanumeric() {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur).to_lowercase());
+            }
+        } else {
+            if c.is_uppercase() && !cur.is_empty() && cur.chars().last().is_some_and(|l| l.is_lowercase()) {
+                words.push(std::mem::take(&mut cur).to_lowercase());
+            }
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur.to_lowercase());
+    }
+    let any = |set: &[&str]| words.iter().any(|w| set.contains(&w.as_str()));
+    if any(&["delete", "remove", "trash", "destroy", "erase", "drop", "purge", "clear"]) || hint("destructiveHint") {
+        ToolRisk::Delete
+    } else if any(&["send", "post", "publish", "reply", "forward", "email", "tweet", "broadcast", "notify"]) {
+        ToolRisk::Send
+    } else {
+        ToolRisk::Write
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpError {
+    UnknownServer,
+    /// The server could not be started or did not complete `initialize`.
+    Start,
+    /// No answer within the call timeout. The server was stopped. The tool may or may not have run.
+    Timeout,
+    /// The server closed or broke the pipe mid-call. The tool may or may not have run.
+    Died,
+    /// JSON-RPC error object: code and message from the server.
+    Rpc(i64, String),
+    /// The tool ran and reported `isError`. The text is its message.
+    Tool(String),
+    Protocol,
+}
+
+impl std::fmt::Display for McpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            McpError::UnknownServer => write!(f, "unknown_server"),
+            McpError::Start => write!(f, "start_failed"),
+            McpError::Timeout => write!(f, "timeout"),
+            McpError::Died => write!(f, "server_died"),
+            McpError::Rpc(c, m) => write!(f, "rpc_{c}: {m}"),
+            McpError::Tool(m) => write!(f, "tool_error: {m}"),
+            McpError::Protocol => write!(f, "protocol"),
+        }
+    }
+}
+
+pub fn truncate_bytes(s: &str, cap: usize) -> String {
+    if s.len() <= cap {
+        return s.to_string();
+    }
+    let mut cut = cap;
+    while !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    s[..cut].to_string()
+}
+
+struct Conn {
+    child: Child,
+    stdin: ChildStdin,
+    lines: Lines<BufReader<ChildStdout>>,
+    next_id: i64,
+    last_used: Instant,
+}
+
+impl Conn {
+    async fn start(spec: &ServerSpec, timeout: Duration) -> Result<Conn, McpError> {
+        let mut cmd = Command::new(&spec.command);
+        cmd.args(&spec.args)
+            .envs(&spec.env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().map_err(|_| McpError::Start)?;
+        let stdin = child.stdin.take().ok_or(McpError::Start)?;
+        let stdout = child.stdout.take().ok_or(McpError::Start)?;
+        let mut c = Conn { child, stdin, lines: BufReader::new(stdout).lines(), next_id: 1, last_used: Instant::now() };
+        let init = json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "robin", "version": env!("CARGO_PKG_VERSION")}});
+        c.request("initialize", init, timeout).await.map_err(|_| McpError::Start)?;
+        c.notify("notifications/initialized").await.map_err(|_| McpError::Start)?;
+        Ok(c)
+    }
+
+    fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    async fn send(&mut self, v: &Value) -> Result<(), McpError> {
+        let mut line = v.to_string();
+        line.push('\n');
+        self.stdin.write_all(line.as_bytes()).await.map_err(|_| McpError::Died)?;
+        self.stdin.flush().await.map_err(|_| McpError::Died)
+    }
+
+    async fn notify(&mut self, method: &str) -> Result<(), McpError> {
+        self.send(&json!({"jsonrpc": "2.0", "method": method})).await
+    }
+
+    /// Sends a request and waits for its response. Notifications and requests from the server are skipped.
+    async fn request(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value, McpError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).await?;
+        let wait = async {
+            loop {
+                let line = self.lines.next_line().await.map_err(|_| McpError::Died)?.ok_or(McpError::Died)?;
+                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                if v.get("method").is_some() || v.get("id") != Some(&json!(id)) {
+                    continue;
+                }
+                if let Some(e) = v.get("error") {
+                    return Err(McpError::Rpc(e["code"].as_i64().unwrap_or(0), e["message"].as_str().unwrap_or("").to_string()));
+                }
+                return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+            }
+        };
+        let r = tokio::time::timeout(timeout, wait).await.map_err(|_| McpError::Timeout)?;
+        self.last_used = Instant::now();
+        r
+    }
+
+    async fn stop(mut self) {
+        let _ = self.child.kill().await;
+    }
+}
+
+struct Slot {
+    spec: ServerSpec,
+    conn: Option<Conn>,
+    starts: u32,
+}
+
+/// Starts MCP servers on demand and talks to them. Cheap to clone.
+#[derive(Clone)]
+pub struct Hub {
+    slots: Arc<BTreeMap<String, Mutex<Slot>>>,
+    call_timeout: Duration,
+    idle_stop: Duration,
+}
+
+impl Hub {
+    pub fn new(config: McpConfig) -> Hub {
+        Hub::with_timings(config, CALL_TIMEOUT, IDLE_STOP)
+    }
+
+    pub fn with_timings(config: McpConfig, call_timeout: Duration, idle_stop: Duration) -> Hub {
+        let slots = config.servers.into_iter().map(|(n, spec)| (n, Mutex::new(Slot { spec, conn: None, starts: 0 }))).collect();
+        Hub { slots: Arc::new(slots), call_timeout, idle_stop }
+    }
+
+    pub fn from_file(path: &Path) -> Result<Hub, String> {
+        Ok(Hub::new(McpConfig::load(path)?))
+    }
+
+    pub fn server_names(&self) -> Vec<String> {
+        self.slots.keys().cloned().collect()
+    }
+
+    /// Makes sure the slot has a live connection. Starts it, or restarts it once if the process died.
+    async fn ensure(&self, slot: &mut Slot) -> Result<(), McpError> {
+        if let Some(c) = slot.conn.as_mut() {
+            if c.alive() {
+                return Ok(());
+            }
+            slot.conn = None;
+        }
+        slot.conn = Some(Conn::start(&slot.spec, self.call_timeout).await?);
+        slot.starts += 1;
+        Ok(())
+    }
+
+    /// Runs `f` on a live connection. A broken or timed-out connection is dropped so the next call starts fresh.
+    async fn with_conn<T, F>(&self, server: &str, f: F) -> Result<T, McpError>
+    where
+        F: for<'a> FnOnce(&'a mut Conn, Duration) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, McpError>> + Send + 'a>>,
+    {
+        let slot = self.slots.get(server).ok_or(McpError::UnknownServer)?;
+        let mut slot = slot.lock().await;
+        self.ensure(&mut slot).await?;
+        let r = f(slot.conn.as_mut().expect("ensured"), self.call_timeout).await;
+        if matches!(r, Err(McpError::Timeout | McpError::Died | McpError::Protocol)) {
+            if let Some(c) = slot.conn.take() {
+                c.stop().await;
+            }
+        }
+        r
+    }
+
+    pub async fn list_server_tools(&self, server: &str) -> Result<Vec<ToolInfo>, McpError> {
+        let name = server.to_string();
+        self.with_conn(server, move |c, t| {
+            Box::pin(async move {
+                let mut out = Vec::new();
+                let mut cursor: Option<String> = None;
+                for _ in 0..20 {
+                    let params = cursor.as_ref().map(|c| json!({"cursor": c})).unwrap_or_else(|| json!({}));
+                    let res = c.request("tools/list", params, t).await?;
+                    for tool in res["tools"].as_array().ok_or(McpError::Protocol)? {
+                        let Some(n) = tool["name"].as_str() else { continue };
+                        out.push(ToolInfo {
+                            server: name.clone(),
+                            name: n.to_string(),
+                            description: tool["description"].as_str().unwrap_or("").to_string(),
+                            schema: tool.get("inputSchema").cloned().unwrap_or(json!({"type": "object"})),
+                            risk: classify(n, tool.get("annotations")),
+                        });
+                    }
+                    cursor = res["nextCursor"].as_str().map(String::from);
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+                Ok(out)
+            })
+        })
+        .await
+    }
+
+    /// Tools of every configured server. A server that fails to start or answer is skipped.
+    pub async fn list_tools(&self) -> Vec<ToolInfo> {
+        let mut all = Vec::new();
+        for name in self.server_names() {
+            if let Ok(mut t) = self.list_server_tools(&name).await {
+                all.append(&mut t);
+            }
+        }
+        all
+    }
+
+    /// Calls a tool. The result is the tool's text content cut to 8 KB.
+    pub async fn call(&self, server: &str, tool: &str, args: Value) -> Result<String, McpError> {
+        self.reap_idle().await;
+        let tool = tool.to_string();
+        self.with_conn(server, move |c, t| {
+            Box::pin(async move {
+                let res = c.request("tools/call", json!({"name": tool, "arguments": args}), t).await?;
+                let text = res["content"]
+                    .as_array()
+                    .map(|parts| parts.iter().filter_map(|p| (p["type"] == "text").then(|| p["text"].as_str()).flatten()).collect::<Vec<_>>().join("\n"))
+                    .unwrap_or_default();
+                let text = truncate_bytes(&text, RESULT_CAP);
+                if res["isError"].as_bool().unwrap_or(false) {
+                    Err(McpError::Tool(text))
+                } else {
+                    Ok(text)
+                }
+            })
+        })
+        .await
+    }
+
+    /// Stops servers idle for longer than the idle limit. Returns how many were stopped.
+    pub async fn reap_idle(&self) -> usize {
+        let mut n = 0;
+        for slot in self.slots.values() {
+            // A busy slot is locked by its caller, so it is not idle.
+            let Ok(mut s) = slot.try_lock() else { continue };
+            if s.conn.as_ref().is_some_and(|c| c.last_used.elapsed() >= self.idle_stop) {
+                if let Some(c) = s.conn.take() {
+                    c.stop().await;
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// Reaps idle servers every `every` until the handle is aborted.
+    pub fn spawn_reaper(&self, every: Duration) -> tokio::task::JoinHandle<()> {
+        let hub = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(every);
+            loop {
+                tick.tick().await;
+                hub.reap_idle().await;
+            }
+        })
+    }
+
+    /// Servers with a live process right now.
+    pub async fn running(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        for (n, slot) in self.slots.iter() {
+            if let Ok(mut s) = slot.try_lock() {
+                if s.conn.as_mut().is_some_and(|c| c.alive()) {
+                    v.push(n.clone());
+                }
+            } else {
+                v.push(n.clone());
+            }
+        }
+        v
+    }
+
+    /// How many times each server has been started, for audit counts.
+    pub async fn start_counts(&self) -> BTreeMap<String, u32> {
+        let mut m = BTreeMap::new();
+        for (n, slot) in self.slots.iter() {
+            m.insert(n.clone(), slot.lock().await.starts);
+        }
+        m
+    }
+
+    pub async fn shutdown(&self) {
+        for slot in self.slots.values() {
+            if let Some(c) = slot.lock().await.conn.take() {
+                c.stop().await;
+            }
+        }
+    }
+}
+
+/// The tool list as the planner sees it: name, description and schema, each trimmed.
+pub fn planner_view(tools: &[ToolInfo], desc_cap: usize) -> Value {
+    Value::Array(
+        tools
+            .iter()
+            .map(|t| {
+                json!({"server": t.server, "name": t.name, "description": truncate_bytes(&t.description, desc_cap), "risk": t.risk.as_str(), "schema": t.schema})
+            })
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_config(count_file: Option<&Path>) -> McpConfig {
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_mcp.py");
+        let mut env = BTreeMap::new();
+        if let Some(p) = count_file {
+            env.insert("FAKE_MCP_STARTS".to_string(), p.display().to_string());
+        }
+        let mut servers = BTreeMap::new();
+        servers.insert("fake".to_string(), ServerSpec { command: "python3".into(), args: vec![script.into()], env });
+        McpConfig { servers }
+    }
+
+    fn starts(p: &Path) -> usize {
+        std::fs::read_to_string(p).map(|s| s.lines().count()).unwrap_or(0)
+    }
+
+    #[test]
+    fn config_shape_and_missing_file() {
+        let c = McpConfig::parse(r#"{"mcpServers":{"gh":{"command":"npx","args":["-y","x"],"env":{"T":"1"}},"bad":{"args":[]}}}"#).unwrap();
+        assert_eq!(c.servers.len(), 1);
+        assert_eq!(c.servers["gh"], ServerSpec { command: "npx".into(), args: vec!["-y".into(), "x".into()], env: [("T".to_string(), "1".to_string())].into() });
+        assert!(McpConfig::parse("not json").is_err());
+        assert!(McpConfig::parse("{}").unwrap().servers.is_empty());
+        let d = tempfile::tempdir().unwrap();
+        assert!(McpConfig::load(&d.path().join("none.json")).unwrap().servers.is_empty());
+    }
+
+    #[test]
+    fn the_shipped_example_parses_and_holds_no_secrets() {
+        let text = include_str!("../../../docs/mcp.example.json");
+        let c = McpConfig::parse(text).unwrap();
+        for n in ["mail", "calendar", "slack", "github"] {
+            assert!(c.servers.contains_key(n), "{n}");
+        }
+        assert!(!text.contains("xoxb-") && !text.contains("ghp_"), "placeholders only");
+    }
+
+    #[test]
+    fn risk_classes() {
+        let ro = json!({"readOnlyHint": true});
+        assert_eq!(classify("search_issues", Some(&ro)), ToolRisk::Read);
+        assert_eq!(classify("delete_everything", Some(&ro)), ToolRisk::Read, "annotation wins");
+        assert_eq!(classify("create_issue", None), ToolRisk::Write);
+        assert_eq!(classify("send_message", None), ToolRisk::Send);
+        assert_eq!(classify("sendEmail", None), ToolRisk::Send);
+        assert_eq!(classify("slack-post-message", None), ToolRisk::Send);
+        assert_eq!(classify("delete_file", None), ToolRisk::Delete);
+        assert_eq!(classify("removeLabel", None), ToolRisk::Delete);
+        assert_eq!(classify("list_things", None), ToolRisk::Write, "no hint means not read");
+        assert_eq!(classify("update_thing", Some(&json!({"destructiveHint": true}))), ToolRisk::Delete);
+        assert_eq!(classify("resend_nothing", None), ToolRisk::Write, "words, not substrings");
+    }
+
+    #[test]
+    fn truncation_respects_char_boundaries() {
+        let s = "é".repeat(10);
+        assert_eq!(truncate_bytes(&s, 5), "éé");
+        assert_eq!(truncate_bytes("abc", 8), "abc");
+    }
+
+    #[tokio::test]
+    async fn lists_tools_with_risk_after_a_lazy_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let cf = dir.path().join("starts");
+        let hub = Hub::new(fake_config(Some(&cf)));
+        assert!(hub.running().await.is_empty());
+        assert_eq!(starts(&cf), 0, "nothing starts until used");
+        let tools = hub.list_tools().await;
+        let by = |n: &str| tools.iter().find(|t| t.name == n).unwrap();
+        assert_eq!(by("read_note").risk, ToolRisk::Read);
+        assert_eq!(by("send_mail").risk, ToolRisk::Send);
+        assert_eq!(by("delete_file").risk, ToolRisk::Delete);
+        assert_eq!(by("create_item").risk, ToolRisk::Write);
+        assert_eq!(by("echo").server, "fake");
+        assert_eq!(by("echo").schema["type"], "object");
+        assert_eq!(hub.running().await, vec!["fake"]);
+        assert_eq!(starts(&cf), 1);
+        let v = planner_view(&tools, 20);
+        assert_eq!(v.as_array().unwrap().len(), tools.len());
+    }
+
+    #[tokio::test]
+    async fn calls_return_text_and_big_results_are_cut() {
+        let hub = Hub::new(fake_config(None));
+        assert_eq!(hub.call("fake", "echo", json!({"text": "hello"})).await.unwrap(), "echo: hello");
+        let big = hub.call("fake", "big", json!({})).await.unwrap();
+        assert_eq!(big.len(), RESULT_CAP);
+        assert_eq!(hub.call("fake", "two_parts", json!({})).await.unwrap(), "one\ntwo");
+        assert_eq!(hub.call("nope", "echo", json!({})).await, Err(McpError::UnknownServer));
+        match hub.call("fake", "fail", json!({})).await {
+            Err(McpError::Tool(m)) => assert_eq!(m, "it broke"),
+            other => panic!("{other:?}"),
+        }
+        match hub.call("fake", "no_such_tool", json!({})).await {
+            Err(McpError::Rpc(code, _)) => assert_eq!(code, -32601),
+            other => panic!("{other:?}"),
+        }
+        // The same process served all of that.
+        assert_eq!(hub.start_counts().await["fake"], 1);
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_slow_call_times_out_and_the_next_call_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let cf = dir.path().join("starts");
+        let hub = Hub::with_timings(fake_config(Some(&cf)), Duration::from_millis(400), IDLE_STOP);
+        assert_eq!(hub.call("fake", "sleep", json!({"secs": 3})).await, Err(McpError::Timeout));
+        assert!(hub.running().await.is_empty(), "a server that timed out is stopped");
+        assert_eq!(hub.call("fake", "echo", json!({"text": "again"})).await.unwrap(), "echo: again");
+        assert_eq!(starts(&cf), 2);
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_dead_server_is_restarted_once_on_the_next_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let cf = dir.path().join("starts");
+        let hub = Hub::new(fake_config(Some(&cf)));
+        assert_eq!(hub.call("fake", "echo", json!({"text": "a"})).await.unwrap(), "echo: a");
+        // The server exits right after answering, so the next call finds it dead and restarts it.
+        assert_eq!(hub.call("fake", "exit_after_reply", json!({})).await.unwrap(), "bye");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(hub.call("fake", "echo", json!({"text": "b"})).await.unwrap(), "echo: b");
+        assert_eq!(starts(&cf), 2);
+        // Dying mid-call is reported and the call is not re-sent. The next call restarts.
+        assert_eq!(hub.call("fake", "die_mid_call", json!({})).await, Err(McpError::Died));
+        assert_eq!(hub.call("fake", "echo", json!({"text": "c"})).await.unwrap(), "echo: c");
+        assert_eq!(starts(&cf), 3);
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn idle_servers_are_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let cf = dir.path().join("starts");
+        let hub = Hub::with_timings(fake_config(Some(&cf)), CALL_TIMEOUT, Duration::from_millis(100));
+        hub.call("fake", "echo", json!({"text": "x"})).await.unwrap();
+        assert_eq!(hub.reap_idle().await, 0, "just used");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(hub.reap_idle().await, 1);
+        assert!(hub.running().await.is_empty());
+        hub.call("fake", "echo", json!({"text": "y"})).await.unwrap();
+        assert_eq!(starts(&cf), 2);
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_server_that_will_not_start_is_an_error_not_a_hang() {
+        let mut servers = BTreeMap::new();
+        servers.insert("ghost".to_string(), ServerSpec { command: "/nonexistent/robin-mcp".into(), ..Default::default() });
+        let hub = Hub::new(McpConfig { servers });
+        assert_eq!(hub.call("ghost", "x", json!({})).await, Err(McpError::Start));
+        assert!(hub.list_tools().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_handshake_is_complete_before_tools_list() {
+        // The fake rejects tools/list unless notifications/initialized came first.
+        let hub = Hub::new(fake_config(None));
+        assert!(!hub.list_server_tools("fake").await.unwrap().is_empty());
+        hub.shutdown().await;
+    }
+}

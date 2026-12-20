@@ -99,3 +99,22 @@ The extension asks for access to all http and https pages, because Robin must re
 ### Drag in and out (P6)
 
 Drag files or text from any app. While you drag, Robin's mark shows "Drop here" under the notch or menu bar. Drop on it and Robin sends the file paths (or the text) to the daemon as `dropped` ([PROTOCOL.md](docs/PROTOCOL.md)), as the subject of your next request. A shown answer card can be dragged into another app as plain text (the full answer, not the cut-down card text).
+
+## P4 Services: MCP hub
+
+Built: `crates/robind/src/mcp.rs`. Reads `~/Robin/mcp.json` (Claude Desktop shape, example in `docs/mcp.example.json`), starts each server over stdio on first use, speaks JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call`), times a call out at 30 s, stops servers idle for 10 minutes, restarts a dead one on the next call, and cuts results to 8 KB. Each tool gets a risk (`read`, `write`, `send`, `delete`).
+Tested: 11 unit tests against a fake MCP server (`crates/robind/tests/fake_mcp.py`): lazy start, handshake order, risk classes, truncation, timeout, restart, mid-call death (reported, never re-sent), idle stop.
+Still needed for the exit test: wiring the `tool` action into the planner and safety policy (P2), and real servers (mail, GitHub) configured by the user.
+
+## P5 Proactive
+
+Built: `memory.rs` (SQLCipher database with a Keychain key through the `security` CLI, 7-day timeline, facts, suggestion outcomes) and `proactive.rs` (triggers, `When` rule matching, scores that halve on dismissal, quiet hours, the learned-pattern detector: 2 or more steps within 10 minutes after the same trigger on 3 different days).
+Tested: 25 unit tests with synthetic days, including time zones, window edges, repeats on one day, and score recovery.
+Still needed for the exit test: a real week of use with at least 2 suggestions a day and 40% or more accepted, and the engine wiring that records timeline rows and shows the cards.
+
+## P6 Reach
+
+Built: `rules.rs` (`rules.md` and `me.md` parsing, reload by mtime polling every 2 s, `tightens` for the safety policy, examples in `docs/rules.example.md` and `docs/me.example.md`), `reach.rs` (QR pairing with X25519, ChaCha20-Poly1305 sealing with counters, task handoff and resume), `robin-relay` (opaque frame relay, loopback only unless `--allow-public`) and `robin-phone` (CLI stand-in for the phone).
+Tested: 28 unit tests plus `tests/reach_handover.rs`, which runs the real relay and phone binaries against a Mac-side peer on localhost, drops and re-opens the Mac's connection mid-task, and checks the task finishes once with no step repeated.
+Still needed for the exit test: a real phone app, a relay on a host with TLS, and a real Wi-Fi to VPN switch. Drag in and out and the memory-proposal card are app and engine work.
+

@@ -10,3 +10,8 @@ pub mod look;
 pub mod brain;
 pub mod safety;
 pub mod sites;
+pub mod mcp;
+pub mod memory;
+pub mod proactive;
+pub mod reach;
+pub mod rules;

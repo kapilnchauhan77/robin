@@ -616,6 +616,8 @@ pub struct Hands {
     front_app: Option<String>,
     /// A dropped subject for the next task (P6 drag-in).
     subject: Option<Subject>,
+    /// The goal of the last task the user asked for that the planner gave up on (docs/AGENTS.md hand-off).
+    gave_up: Option<String>,
 }
 
 fn send(out: &mut Vec<Out>, m: Outgoing) {
@@ -829,7 +831,7 @@ impl Hands {
     pub fn new(apps: AppIndex) -> Self {
         Self {
             task: None, jobs: vec![], next: 0, next_choice: 0, idle_at: None, last_esc: None, apps, tools: vec![],
-            rules: Arc::default(), me: Arc::default(), front_app: None, subject: None,
+            rules: Arc::default(), me: Arc::default(), front_app: None, subject: None, gave_up: None,
         }
     }
 
@@ -915,6 +917,11 @@ impl Hands {
         self.jobs.push(Job { id: t.id.clone(), attempt: t.attempt, tier: t.tier, content });
         t.phase = Phase::Plan;
         t.deadline = now + MODEL_WAIT_MS;
+    }
+
+    /// The goal of a task the user asked for that the planner could not do, once (docs/AGENTS.md).
+    pub fn take_gave_up(&mut self) -> Option<String> {
+        self.gave_up.take()
     }
 
     /// Ends the task: card, presence, the audit record.
@@ -1142,6 +1149,11 @@ impl Hands {
             Err(e) => self.bad_answer(now, &e, &mut out),
             Ok(Answer::Ask { question, options }) => self.ask(now, question, options, &mut out),
             Ok(Answer::Fail { reason, missing }) => {
+                // Not for a missing detail (the user can say it) or a goal Robin read: only the user's own request
+                // may go on to another model.
+                if missing.is_none() && t.trust == Trust::User {
+                    self.gave_up = Some(t.goal.clone());
+                }
                 let text = match missing {
                     Some(m) => format!("I couldn\u{2019}t tell {}.", cut(m.trim_end_matches(['.', '?']), 60)),
                     None => format!("I couldn\u{2019}t do that: {}", cut(&reason, 160)),
@@ -2422,6 +2434,17 @@ mod tests {
         assert_eq!(card(&o).as_deref(), Some("I couldn\u{2019}t tell which repo."));
         assert_eq!(task_rec(&o).unwrap()["why"], "gave_up");
         assert!(SYSTEM.contains("\"kind\":\"ask\"") && SYSTEM.contains("Ask instead of guessing"));
+        assert_eq!(h.take_gave_up(), None, "a missing detail is not handed on");
+    }
+
+    #[test]
+    fn a_goal_the_planner_cannot_do_is_kept_for_the_hand_off() {
+        let mut h = hands();
+        let j = started(&mut h, 0.0);
+        let goal = h.task.as_ref().unwrap().goal.clone();
+        h.on_model_done(10.0, &j.id, j.attempt, Ok(r#"{"fail":"no app can do that"}"#.into()));
+        assert_eq!(h.take_gave_up(), Some(goal));
+        assert_eq!(h.take_gave_up(), None, "once");
     }
 
     #[test]

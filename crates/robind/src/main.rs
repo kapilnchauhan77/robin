@@ -8,6 +8,7 @@ use robind::diagram::{self, DgIn};
 use robind::engine::{Engine, Out};
 use robind::guide::{self, Guides};
 use robind::teach::{self, TOut, Teach};
+use robind::agents::{self, Agents, GOut};
 use robind::ipc::{read_frame, write_frame, Incoming};
 use robind::dropped::{Inbox, Subject};
 use robind::mcp::{self, Hub, ToolInfo};
@@ -74,6 +75,10 @@ enum Ev {
     GuideIn(String, bool, tokio::sync::oneshot::Sender<serde_json::Value>),
     /// Teaching mode: a lesson turn finished.
     TeachDone(String, Result<String, String>),
+    /// Coding agents (docs/AGENTS.md): a hook event, a fresh session list (and a question's project), a run's end.
+    AgentEvent(agents::Event),
+    AgentsScanned(Vec<agents::Session>, Option<agents::Project>),
+    AgentJobDone(String, Result<String, String>, Option<PathBuf>),
 }
 
 /// The model-backed parts: Look and its pool, Hands and its two tiers (the strong one started on first use),
@@ -118,6 +123,8 @@ struct Brains {
     /// Teaching mode, and its model turn in flight (to abort on stop or pause).
     teach: Teach,
     teach_job: Option<(String, tokio::task::AbortHandle)>,
+    /// The user's Claude Code and Codex sessions.
+    agents: Agents,
     ev_tx: mpsc::UnboundedSender<Ev>,
 }
 
@@ -135,6 +142,7 @@ impl Brains {
             notify: self.notify.showing(),
             guide: self.guide.showing(),
             monitor: self.monitor.showing(),
+            agents: self.agents.showing(),
         }
     }
 
@@ -260,6 +268,75 @@ impl Brains {
         res
     }
 
+    /// What the agents cards need to know about the rest.
+    fn agents_gate(&self, now: f64) -> agents::Gate {
+        let s = (now / 1000.0) as i64;
+        agents::Gate {
+            busy: self.busy(),
+            card_up: self.cards_up().besides(Unasked::Agents),
+            quiet: proactive::in_quiet_hours(&self.rules.get(), s, proactive::local_offset_secs(s)),
+        }
+    }
+
+    /// Agents output. Listing, opening and agent runs happen off the loop. Ids and counts are logged, never a
+    /// message, a question, an answer or a folder.
+    fn agents_outs(&mut self, outs: Vec<GOut>) -> Vec<Out> {
+        let mut res = vec![];
+        for o in outs {
+            match o {
+                GOut::Send(m) => res.push(Out::Send(m)),
+                GOut::Audit(v) => res.push(Out::Audit(v)),
+                GOut::Scan { question } => {
+                    let tx = self.ev_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let home = home_dir();
+                        let sessions = agents::discover(&home, now_ms(), &|pid| !pid_gone(pid));
+                        let project = question.map(|q| {
+                            let folders: Vec<(PathBuf, bool)> = agents::list_folders(&agents::project_roots(&home)).into_iter().map(|p| {
+                                let git = p.join(".git").exists();
+                                (p, git)
+                            }).collect();
+                            match agents::best_project(&q, &folders) {
+                                Some(path) => agents::Project { path, new: false },
+                                None => agents::Project { path: home.join("Robin/projects").join(agents::slug(&q)), new: true },
+                            }
+                        });
+                        eprintln!("robind: agents listed {} session(s)", sessions.len());
+                        let _ = tx.send(Ev::AgentsScanned(sessions, project));
+                    });
+                }
+                GOut::Run(job) => {
+                    eprintln!("robind: agents run {} {}", job.id, job.agent.as_str());
+                    let tx = self.ev_tx.clone();
+                    tokio::task::spawn_local(async move {
+                        let id = job.id.clone();
+                        let (r, file) = run_agent_job(job).await;
+                        let _ = tx.send(Ev::AgentJobDone(id, r, file));
+                    });
+                }
+                GOut::OpenSession { session } => {
+                    tokio::task::spawn_blocking(move || {
+                        let app = agents::claude_pid(&home_dir(), &session).and_then(|pid| agents::host_app(pid, &ps_parent));
+                        eprintln!("robind: agents open found={}", app.is_some());
+                        if let Some(app) = app {
+                            let _ = std::process::Command::new("/usr/bin/open").args(["-a", &app]).stdin(std::process::Stdio::null()).status();
+                        }
+                    });
+                }
+                GOut::OpenFile(p) => {
+                    let ok = p.is_file();
+                    eprintln!("robind: agents open answer ok={ok}");
+                    if ok {
+                        tokio::spawn(async move {
+                            let _ = tokio::process::Command::new("/usr/bin/open").arg("--").arg(&p).stdin(std::process::Stdio::null()).status().await;
+                        });
+                    }
+                }
+            }
+        }
+        res
+    }
+
     /// Cards and audit records go out as usual. Model jobs run off the loop; nothing they carry is logged.
     fn ambient_outs(&mut self, outs: Vec<AOut>) -> Vec<Out> {
         let mut res = vec![];
@@ -298,6 +375,79 @@ impl Brains {
             }
         }
         res
+    }
+}
+
+fn home_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+}
+
+/// A process's parent and executable path (`ps`), for finding the app an agent runs in.
+fn ps_parent(pid: i32) -> Option<(i32, String)> {
+    let o = std::process::Command::new("/bin/ps").args(["-o", "ppid=,comm=", "-p", &pid.to_string()]).stderr(std::process::Stdio::null()).output().ok()?;
+    let line = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    let (pp, exe) = line.split_once(char::is_whitespace)?;
+    Some((pp.trim().parse().ok()?, exe.trim().to_string()))
+}
+
+/// One agent run (docs/AGENTS.md): the agent's own CLI in the folder, no stdin, with `ROBIN_AGENT_JOB` set so its hooks
+/// stay quiet, the usual tool folders on PATH (a login item gets a bare one), killed at the time limit. The answer:
+/// Codex's `-o` file or the standard output, saved to the answer file when there is one. Untrusted: shown only.
+async fn run_agent_job(job: agents::Job) -> (Result<String, String>, Option<PathBuf>) {
+    let bin = match job.agent {
+        agents::Agent::Claude => robind::brain::find_claude(),
+        agents::Agent::Codex => robind::codex::find_codex(),
+    };
+    let Some(bin) = bin else { return (Err(format!("{} is not installed", job.agent.as_str())), None) };
+    if job.mkdir && std::fs::create_dir_all(&job.cwd).is_err() {
+        return (Err("cannot create the folder".into()), None);
+    }
+    if !job.cwd.is_dir() {
+        return (Err("the folder is gone".into()), None);
+    }
+    if let Some(dir) = job.answer_file.as_ref().and_then(|f| f.parent()) {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let home = home_dir();
+    let mut path: Vec<PathBuf> = [".local/bin", ".cargo/bin", ".bun/bin"].iter().map(|d| home.join(d)).collect();
+    path.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    path.extend(std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default());
+    let child = tokio::process::Command::new(bin)
+        .args(&job.args)
+        .current_dir(&job.cwd)
+        .env(robind::agent_hooks::JOB_ENV, "1")
+        .env("PATH", std::env::join_paths(path).unwrap_or_default())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn();
+    let Ok(child) = child else { return (Err("could not start".into()), None) };
+    let out = match tokio::time::timeout(Duration::from_secs_f64(job.timeout_ms / 1000.0), child.wait_with_output()).await {
+        Err(_) => return (Err("no answer in 10 minutes".into()), None),
+        Ok(Err(_)) => return (Err("could not run".into()), None),
+        Ok(Ok(o)) => o,
+    };
+    let stdout: String = String::from_utf8_lossy(&out.stdout).chars().take(1 << 20).collect();
+    let answer = job.answer_file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).filter(|t| !t.trim().is_empty()).unwrap_or(stdout);
+    if answer.trim().is_empty() && !out.status.success() {
+        return (Err(format!("it stopped with code {}", out.status.code().unwrap_or(-1))), None);
+    }
+    let file = job.answer_file.filter(|f| std::fs::write(f, &answer).is_ok());
+    (Ok(answer), file)
+}
+
+/// One `robin-hook` connection on the agents socket: at most 4 `agent_event` frames, each checked by `Event::parse`.
+async fn agents_conn(mut stream: tokio::net::UnixStream, etx: mpsc::UnboundedSender<Ev>) {
+    for _ in 0..4 {
+        let Ok(Some(buf)) = read_frame(&mut stream).await else { break };
+        let v: serde_json::Value = serde_json::from_slice(&buf).unwrap_or_default();
+        match agents::Event::parse(&v) {
+            Some(e) => {
+                let _ = etx.send(Ev::AgentEvent(e));
+            }
+            None => eprintln!("robind: agents event refused"),
+        }
     }
 }
 
@@ -577,11 +727,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut b = Brains {
         look, pool, hands, fast, strong: None, strong_model, hands_brain, hub, tools_asked: false, mem, offers: Offers::new(),
         rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, tool_call: None, ambient_job: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![],
-        notify: Notify::new(), notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, ev_tx: ev_tx.clone(),
+        notify: Notify::new(), notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, agents: Agents::new(home_dir()), ev_tx: ev_tx.clone(),
     };
     // An eval drives the desktop alone: no demo Run card, no guide over the socket.
     b.guide.set_eval(eval_mode);
     b.teach.set_eval(eval_mode);
+    b.agents.set_eval(eval_mode);
     // Eval only: a second socket that takes `inject_transcript`, so hands-eval can speak while the app stays connected.
     let eval_path = eval_mode.then(|| {
         let mut p = socket_path.clone().into_os_string();
@@ -632,6 +783,27 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let etx = etx.clone();
                 tokio::spawn(guide_conn(stream, etx));
+            }
+        }))
+    };
+    // Coding agents: `robin-hook` sends events on its own socket (mode 0600, same user only). Not in an eval run.
+    let agents_path = socket_path.with_file_name("agents.sock");
+    let agents_accept = if eval_mode {
+        None
+    } else {
+        let _ = std::fs::remove_file(&agents_path);
+        let l = UnixListener::bind(&agents_path)?;
+        std::fs::set_permissions(&agents_path, std::fs::Permissions::from_mode(0o600))?;
+        let etx = ev_tx.clone();
+        Some(tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = l.accept().await else { continue };
+                // SAFETY: geteuid has no preconditions.
+                let me = unsafe { libc::geteuid() };
+                if stream.peer_cred().map(|c| c.uid()).ok() != Some(me) {
+                    continue;
+                }
+                tokio::spawn(agents_conn(stream, etx.clone()));
             }
         }))
     };
@@ -832,6 +1004,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let nt = b.hands.next_task_id();
                         queue.extend(b.guide.on_audit(now_ms(), &v, &nt));
                     }
+                    // A task the user asked for that the planner could not do: offer to ask ChatGPT (docs/AGENTS.md).
+                    if v["kind"] == "task" && v["why"] == "gave_up" {
+                        if let Some(goal) = b.hands.take_gave_up() {
+                            let r = b.agents.offer(now_ms(), goal);
+                            queue.extend(b.agents_outs(r));
+                        }
+                    }
                     // P6: a phone task's steps and end go back to the phone.
                     if let Some((r, tx)) = b.remote.as_mut() {
                         for m in r.on_audit(&v) {
@@ -896,7 +1075,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     // Any other card (an approval, a suggestion, a notification summary) takes the place of an ambient card.
                     let other_card = match &m {
                         robind::ipc::Outgoing::ChoiceCard { .. } => true,
-                        robind::ipc::Outgoing::AmbientCard { id, .. } => b.offers.owns(id) || b.notify.owns(id) || b.guide.owns(id),
+                        robind::ipc::Outgoing::AmbientCard { id, .. } => b.offers.owns(id) || b.notify.owns(id) || b.guide.owns(id) || b.agents.owns(id),
                         _ => false,
                     };
                     if other_card {
@@ -921,6 +1100,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if replaces_summary {
                         let r = b.notify.replaced(now_ms());
                         queue.extend(b.notify_outs(r));
+                    }
+                    // ... and of an agent's card.
+                    if let robind::ipc::Outgoing::ChoiceCard { id, .. } | robind::ipc::Outgoing::AmbientCard { id, .. } | robind::ipc::Outgoing::LessonCard { id, .. } = &m {
+                        if !b.agents.owns(id) {
+                            b.agents.replaced(now_ms());
+                        }
                     }
                     // ... and of a demo guide's offer.
                     match &m {
@@ -994,6 +1179,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         notify::Hook::Act(w) => b.notify.act(now, w),
                     };
                     queue.extend(b.notify_outs(r));
+                }
+                Out::Agents(h) => {
+                    eprintln!("robind: agents {}", match &h {
+                        agents::Hook::Status => "status",
+                        agents::Hook::Tell { .. } => "message",
+                        agents::Hook::Ask { .. } => "ask",
+                    });
+                    let r = b.agents.on_hook(now_ms(), h);
+                    queue.extend(b.agents_outs(r));
                 }
                 Out::WhatNext => {
                     eprintln!("robind: monitor ask");
@@ -1106,7 +1300,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let alone_at = alone_since.map(|t| t + ALONE_EXIT_MS);
         let strong_idle = b.strong.as_ref().and_then(Pool::idle_deadline);
         let offers_at = b.mem.as_ref().and(b.offers.next_deadline());
-        let deadline = [engine.next_deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at, offers_at, b.inbox.next_deadline(), b.ambient.next_deadline(), b.monitor.next_deadline(), b.notify.next_deadline(), b.guide.next_deadline(), b.teach.next_deadline()]
+        let deadline = [engine.next_deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at, offers_at, b.inbox.next_deadline(), b.ambient.next_deadline(), b.monitor.next_deadline(), b.notify.next_deadline(), b.guide.next_deadline(), b.teach.next_deadline(), b.agents.next_deadline(now_ms())]
             .into_iter()
             .flatten()
             .reduce(f64::min);
@@ -1163,6 +1357,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 outs.extend(b.guide.tick(now_ms(), hands_busy, &nt));
                 let r = b.teach.tick(now_ms());
                 outs.extend(teach_outs(&mut b, r, &dg));
+                let g = b.agents_gate(now_ms());
+                let r = b.agents.tick(now_ms(), g);
+                outs.extend(b.agents_outs(r));
                 flush(outs, &client, &mut audit, &mut b, &dg);
             }
             ev = ev_rx.recv() => {
@@ -1314,6 +1511,25 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let outs = teach_outs(&mut b, r, &dg);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
+                    Ev::AgentEvent(e) => {
+                        eprintln!("robind: agents event {} {} {}", e.agent.as_str(), if e.kind == agents::EventKind::NeedsInput { "needs_input" } else { "done" }, e.session);
+                        let g = b.agents_gate(now_ms());
+                        let r = b.agents.on_event(now_ms(), e, g);
+                        let outs = b.agents_outs(r);
+                        flush(outs, &client, &mut audit, &mut b, &dg);
+                    }
+                    Ev::AgentsScanned(sessions, project) => {
+                        let r = b.agents.on_scanned(now_ms(), sessions, project);
+                        let outs = b.agents_outs(r);
+                        flush(outs, &client, &mut audit, &mut b, &dg);
+                    }
+                    Ev::AgentJobDone(id, res, file) => {
+                        eprintln!("robind: agents run {id} ok={}", res.is_ok());
+                        let g = b.agents_gate(now_ms());
+                        let r = b.agents.on_job_done(now_ms(), &id, res, file, g);
+                        let outs = b.agents_outs(r);
+                        flush(outs, &client, &mut audit, &mut b, &dg);
+                    }
                     Ev::NotifyDecided(id, res) => {
                         eprintln!("robind: notify decide {id} {}", if res.is_ok() { "ok" } else { "failed" });
                         let g = b.notify_gate(now_ms());
@@ -1449,6 +1665,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         let r = b.notify.on_choice(now, &id, ok);
                                         b.notify_outs(r)
                                     }
+                                    _ if b.agents.owns(&id) => {
+                                        let g = b.agents_gate(now);
+                                        let r = b.agents.on_choice(now, &id, ok, option, text.as_deref(), g);
+                                        b.agents_outs(r)
+                                    }
                                     Some(m) if b.offers.owns(&id) => b.offers.on_choice(now, &id, ok, m),
                                     _ => match option {
                                         Some(i) if ok => b.hands.on_pick(now, &id, i),
@@ -1565,6 +1786,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(g) = guide_accept {
         g.abort();
         let _ = std::fs::remove_file(&guide_path);
+    }
+    if let Some(a) = agents_accept {
+        a.abort();
+        let _ = std::fs::remove_file(&agents_path);
     }
     if let Some(p) = &eval_path {
         let _ = std::fs::remove_file(p);

@@ -14,5 +14,7 @@
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>Robin listens for its name so it can help when you ask.</string>
   <key>NSSpeechRecognitionUsageDescription</key><string>Robin recognises your speech on this Mac, on-device, so it can help when you ask.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Robin writes and reads your mail in Mail when you ask it to.</string>
+  <key>NSCalendarsFullAccessUsageDescription</key><string>Robin reads your calendar and adds events when you ask it to.</string>
 </dict>
 </plist>

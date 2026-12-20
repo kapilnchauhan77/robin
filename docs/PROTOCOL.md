@@ -19,6 +19,7 @@ Times are `t…` fields: Unix epoch milliseconds as a float (sub-millisecond pre
 | `action_result` | `id` (string), `ok` (bool), `error` (string or null), `t_done` (float) | an action finished. For `open_app`: the app is running |
 | `screen` | `id` (from `capture_screen`), `image_b64` (base64 JPEG, at most 1280 px wide), `media_type`, `width`, `height` (image pixels), `display` `{x,y,w,h}` (the captured display in global points, top-left origin), `scale` (pixels per point), `pointer` `{x,y}` (global points), `front_app` (string), `t_captured` (float), `sc_windows` (int or null: windows of other apps in the capture), `cg_windows` (int or null: other apps' windows the window server lists on that display); or `error` (`denied`, `capture_failed`, `no_display`, `encode_failed`) instead of the image | the display the pointer is on, without Robin's own windows |
 | `ink_shown` | `id`, `t_shown` (float), `snapped` (int) | the overlay drew the marks of `ink{id}`. `snapped` = marks moved onto a real UI element through Accessibility |
+| `dropped` | `kind` (`files` or `text`), `paths` (list of at most 20 absolute paths that exist, for `files`), `text` (at most 20000 characters, for `text`), `t` (float) | the user dropped files or text on the presence mark (P6 drag-in). It becomes the subject of the next request ("Robin, summarise this"). The app reads no file contents and logs only the kind and the count. A daemon without P6 ignores it |
 
 ## Daemon → app
 

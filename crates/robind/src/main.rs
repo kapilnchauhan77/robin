@@ -11,6 +11,7 @@ use robind::ipc::{read_frame, write_frame, Incoming};
 use robind::dropped::{Inbox, Subject};
 use robind::mcp::{self, Hub, ToolInfo};
 use robind::memory::{self, KeychainKey, Memory};
+use robind::monitor::{self, MOut, Monitor};
 use robind::notify::{self, Decide, NOut, Notify};
 use robind::offers::{CardsUp, Offers, Unasked};
 use robind::proactive::{self, Trigger, TriggerKind};
@@ -63,6 +64,9 @@ enum Ev {
     /// P5 ambient help: a need check or an answer job finished.
     AmbientDetect(u64, Result<String, String>),
     AmbientAnswer(u64, Result<String, String>),
+    /// P5 running user monitor: a picture refresh or a stuck check finished.
+    MonitorRefreshed(u64, Result<String, String>),
+    MonitorChecked(u64, Result<String, String>),
     /// P5 notification summary: a decision job finished.
     NotifyDecided(u64, Result<String, String>),
     /// A demo guide from `robin-guide` (guide socket): its text, whether to run it now, and where the answer goes.
@@ -96,6 +100,9 @@ struct Brains {
     ambient_job: Option<(u64, tokio::task::AbortHandle)>,
     /// P5 ambient help (off until the app's toggle turns it on).
     ambient: Ambient,
+    /// P5 running user monitor (follows the Ambient help toggle), and its model jobs in flight.
+    monitor: Monitor,
+    monitor_jobs: Vec<(u64, tokio::task::AbortHandle)>,
     /// P5 notification summary, and the engine that decides priorities.
     notify: Notify,
     decider: std::rc::Rc<dyn Decide>,
@@ -114,7 +121,13 @@ impl Brains {
 
     /// The unasked cards on screen now.
     fn cards_up(&self) -> CardsUp {
-        CardsUp { suggestion: self.offers.showing(), ambient: self.ambient.showing(), notify: self.notify.showing(), guide: self.guide.showing() }
+        CardsUp {
+            suggestion: self.offers.showing(),
+            ambient: self.ambient.showing(),
+            notify: self.notify.showing(),
+            guide: self.guide.showing(),
+            monitor: self.monitor.showing(),
+        }
     }
 
     /// A busy Robin or another unasked card: `me` must not show its card now.
@@ -141,6 +154,65 @@ impl Brains {
         };
         let outs = f(&mut self.ambient, &gate);
         self.ambient_outs(outs)
+    }
+
+    /// Runs one step of the running user monitor with what else is going on (and ambient's room talk, RAM only).
+    fn monitor(&mut self, now: f64, f: impl FnOnce(&mut Monitor, &monitor::Gate) -> Vec<MOut>) -> Vec<Out> {
+        let rules = self.rules.get();
+        let front = self.front.clone();
+        let talk = self.ambient.recent_talk(4000);
+        let s = (now / 1000.0) as i64;
+        let gate = monitor::Gate {
+            busy: self.busy(),
+            card_up: self.cards_up().besides(Unasked::Monitor),
+            quiet: proactive::in_quiet_hours(&rules, s, proactive::local_offset_secs(s)),
+            rules: &rules,
+            front: front.as_deref(),
+            talk: &talk,
+        };
+        let outs = f(&mut self.monitor, &gate);
+        self.monitor_outs(outs)
+    }
+
+    /// Monitor output: model jobs run off the loop on the brain (nothing they carry is logged); "Show me" starts an
+    /// untrusted Hands task.
+    fn monitor_outs(&mut self, outs: Vec<MOut>) -> Vec<Out> {
+        let mut res = vec![];
+        for o in outs {
+            if let Some(line) = monitor::log_line(&o) {
+                eprintln!("{line}");
+            }
+            match o {
+                MOut::Send(m) => res.push(Out::Send(m)),
+                MOut::Audit(v) => res.push(Out::Audit(v)),
+                MOut::Refresh { id, content } => self.monitor_job(id, monitor::SUMMARY_SYSTEM, content, Ev::MonitorRefreshed),
+                MOut::Check { id, content } => self.monitor_job(id, monitor::CHECK_SYSTEM, content, Ev::MonitorChecked),
+                MOut::Task { goal } => res.extend(self.hands.on_hook(now_ms(), &Monitor::task_hook(goal))),
+                MOut::Cancel { id } => self.monitor_jobs.retain(|(j, h)| {
+                    if *j == id {
+                        h.abort();
+                    }
+                    *j != id
+                }),
+            }
+        }
+        res
+    }
+
+    /// One turn on the brain (the warm Codex app-server, or Claude when it is down).
+    fn monitor_job(&mut self, id: u64, system: &'static str, content: String, done: fn(u64, Result<String, String>) -> Ev) {
+        let tx = self.ev_tx.clone();
+        let model = monitor_model();
+        let h = tokio::task::spawn_local(async move {
+            let run = async {
+                let mut s = Session::open(&model, system, "low").await?;
+                s.turn(serde_json::json!([{"type": "text", "text": content}]), |_| {}).await
+            };
+            let r = tokio::time::timeout(MONITOR_WAIT, run).await.unwrap_or_else(|_| Err("model_timeout".into()));
+            let _ = tx.send(done(id, r));
+        });
+        self.monitor_jobs.retain(|(_, h)| !h.is_finished());
+        self.monitor_jobs.push((id, h.abort_handle()));
     }
 
     /// What the notification summary needs to know about the rest.
@@ -224,6 +296,12 @@ impl Brains {
 const NOTIFY_WAIT: Duration = Duration::from_secs(90);
 const AMBIENT_DETECT_WAIT: Duration = Duration::from_secs(30);
 const AMBIENT_ANSWER_WAIT: Duration = Duration::from_secs(90);
+const MONITOR_WAIT: Duration = Duration::from_secs(30);
+
+/// The model the monitor asks for on Claude (`ROBIN_MONITOR_MODEL`); on Codex every role uses `ROBIN_CODEX_MODEL`.
+fn monitor_model() -> String {
+    ambient_model("ROBIN_MONITOR_MODEL", "haiku")
+}
 
 fn ambient_model(var: &str, default: &str) -> String {
     std::env::var(var).ok().filter(|m| !m.is_empty()).unwrap_or_else(|| default.into())
@@ -475,7 +553,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut b = Brains {
         look, pool, hands, fast, strong: None, strong_model, hub, tools_asked: false, mem, offers: Offers::new(),
-        rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, tool_call: None, ambient_job: None, ambient: Ambient::new(),
+        rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, tool_call: None, ambient_job: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![],
         notify: Notify::new(), notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), ev_tx: ev_tx.clone(),
     };
     // An eval drives the desktop alone: no demo Run card, no guide over the socket.
@@ -648,6 +726,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         while let Some(o) = queue.pop_front() {
             match o {
                 Out::Audit(v) => {
+                    // The running user monitor's picture is out of date after Robin's own task or answer.
+                    if v["kind"] == "task" || v["kind"] == "look" {
+                        b.monitor.on_robin_event(now_ms());
+                    }
                     // P6: a task's end moves a running demo guide on.
                     if v["kind"] == "task" && b.guide.active() {
                         let nt = b.hands.next_task_id();
@@ -724,6 +806,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let r = b.ambient.replaced(now_ms());
                         queue.extend(b.ambient_outs(r));
                     }
+                    // ... and of the running user monitor's card.
+                    let replaces_monitor = match &m {
+                        robind::ipc::Outgoing::ChoiceCard { id, .. } | robind::ipc::Outgoing::AmbientCard { id, .. } => !b.monitor.owns(id),
+                        _ => false,
+                    };
+                    if replaces_monitor {
+                        let r = b.monitor.replaced();
+                        queue.extend(b.monitor_outs(r));
+                    }
                     // ... and of a notification summary card.
                     let replaces_summary = match &m {
                         robind::ipc::Outgoing::ChoiceCard { .. } => true,
@@ -774,6 +865,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     };
                     queue.extend(b.notify_outs(r));
                 }
+                Out::WhatNext => {
+                    eprintln!("robind: monitor ask");
+                    let now = now_ms();
+                    let r = b.monitor(now, |m, g| m.ask(now, g));
+                    queue.extend(r);
+                }
                 Out::Look(look::Hook::Woke) => {
                     if b.pool.idle_deadline().is_none() {
                         eprintln!("robind: look model waking up");
@@ -820,6 +917,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             Some("look") => b.pool.model(),
             Some("task") => b.fast.model(),
             Some("ambient") => ambient_model("ROBIN_AMBIENT_ANSWER", "sonnet"),
+            Some("monitor") => monitor_model(),
             Some("notify") => b.notify_model.clone(),
             _ => return v,
         };
@@ -865,7 +963,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let alone_at = alone_since.map(|t| t + ALONE_EXIT_MS);
         let strong_idle = b.strong.as_ref().and_then(Pool::idle_deadline);
         let offers_at = b.mem.as_ref().and(b.offers.next_deadline());
-        let deadline = [engine.next_deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at, offers_at, b.inbox.next_deadline(), b.ambient.next_deadline(), b.notify.next_deadline(), b.guide.next_deadline()]
+        let deadline = [engine.next_deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at, offers_at, b.inbox.next_deadline(), b.ambient.next_deadline(), b.monitor.next_deadline(), b.notify.next_deadline(), b.guide.next_deadline()]
             .into_iter()
             .flatten()
             .reduce(f64::min);
@@ -913,6 +1011,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     outs.extend(b.offers.tick(now_ms(), &b.rules.get(), m, busy));
                 }
                 outs.extend(b.ambient(now_ms(), |a, g| a.tick(now_ms(), g)));
+                outs.extend(b.monitor(now_ms(), |m, g| m.tick(now_ms(), g)));
                 let g = b.notify_gate(now_ms());
                 let r = b.notify.tick(now_ms(), &g);
                 outs.extend(b.notify_outs(r));
@@ -1039,6 +1138,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let outs = b.ambient(now_ms(), |a, g| a.on_answer_done(now_ms(), id, res, g));
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
+                    Ev::MonitorRefreshed(id, res) => {
+                        eprintln!("robind: monitor refresh {id} {}", if res.is_ok() { "ok" } else { "failed" });
+                        b.monitor.on_refresh_done(id, res);
+                        eprintln!("robind: monitor picture chars={}", b.monitor.summary_chars());
+                    }
+                    Ev::MonitorChecked(id, res) => {
+                        eprintln!("robind: monitor check {id} {}", if res.is_ok() { "ok" } else { "failed" });
+                        let outs = b.monitor(now_ms(), |m, g| m.on_check_done(now_ms(), id, res, g));
+                        flush(outs, &client, &mut audit, &mut b, &dg);
+                    }
                     Ev::GuideIn(text, run, reply) => {
                         // Never starts by itself: with `run` the Run card asks the user (queued while busy).
                         let busy = b.held_back(Unasked::Guide);
@@ -1091,6 +1200,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 b.ambient.on_transcript(now, t.utterance, &t.text, t.is_final);
                                 let outs = engine.on_transcript(now, &t);
                                 let robin = engine.addressed(t.utterance);
+                                b.monitor.on_transcript(&t.text, t.is_final, robin);
                                 let _ = dg.tx.send(DgIn::Transcript { t, robin });
                                 outs
                             }
@@ -1108,6 +1218,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 let mut outs = b.hands.set_front_app(now, b.front.clone());
                                 b.look.set_front_app(b.front.clone());
                                 b.ambient.on_front_app(&b.rules.get(), b.front.as_deref());
+                                b.monitor.on_front_app(now, &b.rules.get(), b.front.as_deref());
                                 if let (Some(m), true) = (&b.mem, record) {
                                     let s = (now / 1000.0) as i64;
                                     let _ = m.record_event(s, "app", &name, &memory::detail_hash(bundle_id.as_deref().unwrap_or("")));
@@ -1143,6 +1254,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             Incoming::UserInput { kind, key, .. } => {
                                 eprintln!("robind: user_input {kind}");
                                 b.ambient.on_user_input(now);
+                                b.monitor.on_user_input(now, &kind, key.as_deref());
                                 b.notify.on_user_input(now);
                                 let mut o = b.guide.on_user_input(now, &kind, key.as_deref());
                                 o.extend(b.hands.on_user_input(now, &kind, key.as_deref()));
@@ -1151,6 +1263,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             Incoming::Choice { id, ok } => {
                                 eprintln!("robind: choice {id} ok={ok}");
                                 match &b.mem {
+                                    _ if b.monitor.owns(&id) => {
+                                        let r = b.monitor.on_choice(now, &id, ok);
+                                        b.monitor_outs(r)
+                                    }
                                     _ if b.ambient.owns(&id) => {
                                         let r = b.ambient.on_choice(now, &id, ok);
                                         b.ambient_outs(r)
@@ -1172,7 +1288,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 let on = on && !eval_mode;
                                 eprintln!("robind: ambient on={on}");
                                 let r = b.ambient.set_on(now, on);
-                                let outs = b.ambient_outs(r);
+                                let mut outs = b.ambient_outs(r);
+                                let r = b.monitor.set_on(now, on);
+                                outs.extend(b.monitor_outs(r));
                                 // The read-only connector tools, if no wake word asked for them yet.
                                 if let (true, Some(hub), false) = (on, &b.hub, b.tools_asked) {
                                     b.tools_asked = true;
@@ -1202,8 +1320,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 if b.guide.owns_screen(&sc.id) {
                                     b.guide.on_screen(now, &sc)
                                 } else if b.ambient.owns_screen(&sc.id) {
+                                    // Ambient's glance also feeds the running user monitor.
                                     b.ambient.on_screen(now, &sc, &b.rules.get());
-                                    vec![]
+                                    b.monitor(now, |m, g| m.on_screen(now, &sc, g))
+                                } else if b.monitor.owns_screen(&sc.id) {
+                                    b.monitor(now, |m, g| m.on_screen(now, &sc, g))
                                 } else if b.hands.owns_screen(&sc.id) { b.hands.on_screen(now, &sc) } else { b.look.on_screen(now, &sc) }
                             }
                             Incoming::InkShown { id, t_shown, snapped } => {

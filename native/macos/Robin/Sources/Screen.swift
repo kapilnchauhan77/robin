@@ -101,6 +101,7 @@ final class ScreenLook {
                 let w = await walk.value
                 var b = base
                 b["elements"] = w.elements
+                if let t = w.title, !t.isEmpty { b["window_title"] = t }
                 if !w.trusted { b["error"] = "ax_denied" }
                 self.daemon.send(b)
             }

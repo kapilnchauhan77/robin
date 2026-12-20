@@ -102,7 +102,8 @@ pub enum Incoming {
         data: Option<serde_json::Value>,
     },
     /// The user moved the pointer (30 points or more), clicked, scrolled or pressed a key, not through Robin.
-    /// `kind`: `pointer`, `click`, `scroll`, `key`, or `esc` (Esc pressed; also `kind:"key", key:"esc"`).
+    /// `kind`: `pointer`, `click`, `scroll`, `key`, or `esc` (Esc pressed; also `kind:"key", key:"esc"`). Cmd-Z is
+    /// `kind:"key", key:"undo"`.
     UserInput {
         #[serde(default)]
         kind: String,

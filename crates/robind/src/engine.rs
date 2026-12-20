@@ -47,6 +47,8 @@ pub enum Out {
     CancelTool { id: String },
     /// "Robin, what did I miss?", or "do it" right after a notification summary (notify.rs).
     Notify(crate::notify::Hook),
+    /// "Robin, what next?": the running user monitor's next step, on demand (monitor.rs).
+    WhatNext,
     /// "Robin, run this demo", or "next" / "skip" / "stop" while a demo guide runs (guide.rs).
     Guide(crate::guide::Hook),
     /// A timeline row for memory (P5): `kind` (`action`, `task`), `app` (an action kind or outcome) and a hash.
@@ -543,6 +545,16 @@ impl Engine {
         if t.is_final && !u.acted && !u.about_robin && !self.drawing {
             let named = wake_rest.is_some() || u.wake_follow;
             let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
+            if named && crate::monitor::is_ask(&cmd) {
+                u.acted = true;
+                u.for_robin = true;
+                u.final_seen = true;
+                self.idle_at = None;
+                presence(&mut out, &mut self.idle_at, PresenceState::Idle, None);
+                out.push(Out::WhatNext);
+                self.close_utt(now, &mut out);
+                return out;
+            }
             let hook = if named && crate::notify::is_ask(&cmd) {
                 Some(crate::notify::Hook::Ask)
             } else if self.notify_follow && self.hands == crate::hands::Mode::Idle {
@@ -2205,6 +2217,16 @@ mod tests {
         let o = e.on_transcript(7000.0, &tr(9, "Do it.", true, Some(6990.0), 7000.0));
         assert_eq!(notify_hook(&o), None);
         assert!(o.contains(&Out::Hands(crate::hands::Hook::Approve)));
+    }
+
+    #[test]
+    fn what_next_needs_the_wake_word() {
+        let mut e = eng();
+        assert!(e.on_transcript(1000.0, &tr(1, "Robin, what next?", true, Some(990.0), 1000.0)).contains(&Out::WhatNext));
+        let o = e.on_transcript(2000.0, &tr(2, "Robin, what should I do next?", true, Some(1990.0), 2000.0));
+        assert!(o.contains(&Out::WhatNext) && !o.iter().any(|x| matches!(x, Out::Look(_))), "not a question about the screen");
+        assert!(!e.on_transcript(3000.0, &tr(3, "What next?", true, Some(2990.0), 3000.0)).contains(&Out::WhatNext), "room talk");
+        assert!(!e.on_transcript(4000.0, &tr(4, "Robin, what's next on my calendar?", true, Some(3990.0), 4000.0)).contains(&Out::WhatNext));
     }
 
     fn guide_hook(o: &[Out]) -> Option<crate::guide::Hook> {

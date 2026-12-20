@@ -128,6 +128,12 @@ Privacy: what Robin hears and reads for this stays in memory for 3 minutes and i
 
 Limits: at most 4 cards an hour, one per topic, none in quiet hours or while a task or another card is up. Only the Mac's microphone is heard, so the other side of a call is not. System audio capture is not built. Details in docs/HANDS.md section 4.1.
 
+### Running user monitor (P5)
+
+With Ambient help on, Robin also keeps a short picture of what you are doing (the front app, the window's text, what was said in the room) and offers the next step when you look stuck: the same window for 90 s while you keep typing or clicking, three undos in 30 s, a question said aloud ("how do I export this?"), switching back and forth between two apps, or an error message. The card says the step, boxes the control to use when it can see it, and has "Show me" and "Dismiss" buttons. Show me starts it as a task where every action waits for your OK. "Robin, what next?" always answers.
+
+Privacy: the picture stays in memory, at most 600 characters, and is cleared when you turn Ambient help off. The audit file records only the signal, a confidence range and your answer. Limits: at most 3 cards an hour, the same step once in 30 minutes, none in quiet hours or while a task or another card is up. Not yet tried on a live desktop. Details in docs/HANDS.md section 4.3.
+
 ### Notification summary (P5)
 
 When a banner appears (Mail, Slack, Teams or any app), Robin reads it through Accessibility, batches what came in over the next minute, and asks Claude what needs you. If something does, one card shows the headline and up to three lines like "Dana: slides for the board → send her the slides". Say "do it" or "reply to her" right after and Robin starts that as a task, with any send still waiting for your OK. "Robin, what did I miss?" always answers, also with "Nothing needs you".

@@ -1,6 +1,6 @@
 # Brains: which model answers
 
-Every model call in robind (Look, both Hands tiers, ambient detect and answer, the notification summary and the live diagram) goes through `brain.rs`. Suggestion cards use no model.
+Every model call in robind (Look, both Hands tiers, ambient detect and answer, the running user monitor, the notification summary and the live diagram) goes through `brain.rs`. Suggestion cards use no model.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -35,7 +35,7 @@ Each conversation is its own ephemeral thread, so a screenshot is in exactly one
 
 When Codex is missing, signed out, backing off, or its first turn of a conversation fails, that conversation runs on the existing Claude path. The log says why once per outage with a code only, for example `robind: brain codex unavailable (codex_signed_out), using claude`, and says `brain codex back` when Codex works again. If the server refuses a request (`codex_error`, for example an idle thread it unloaded), robind first tries once more on a fresh Codex thread. A failure after the first turn is not retried on Claude, because Claude would not have the conversation so far. The live diagram uses Codex while the app-server is up and Claude otherwise.
 
-Logs and audit hold no content. Errors are codes (`codex_down`, `codex_timeout`, `codex_signed_out`, `codex_api_key`, `codex_limit`, `tool_refused`, `model`), and the server's error text is never kept. Audit records of kind `look`, `task`, `ambient` and `notify` gain `backend` (`codex` or `claude`) and `model`.
+Logs and audit hold no content. Errors are codes (`codex_down`, `codex_timeout`, `codex_signed_out`, `codex_api_key`, `codex_limit`, `tool_refused`, `model`), and the server's error text is never kept. Audit records of kind `look`, `task`, `ambient`, `monitor` and `notify` gain `backend` (`codex` or `claude`) and `model`.
 
 ## Latency on this Mac (20 Dec 2026)
 

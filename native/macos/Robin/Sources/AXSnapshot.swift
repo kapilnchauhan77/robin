@@ -17,6 +17,8 @@ struct AXWalk: @unchecked Sendable {
     var trusted = true
     /// Why the walk read nothing (`no_app`, `no_window`, `off_display`), for the log.
     var empty: String?
+    /// The front window's title (at most 120 characters).
+    var title: String?
 }
 
 /// The element references of the latest snapshot (taken by a `capture_screen` with `ax: true`).
@@ -207,6 +209,7 @@ enum AXSnapshot {
         AXUIElementSetMessagingTimeout(app, 0.05)
         if prepare(app, pid: pid) { Thread.sleep(forTimeInterval: 0.04) }
         guard let win = window(app) else { out.empty = "no_window"; return out }
+        out.title = AXu.string(win, kAXTitleAttribute).map { String($0.prefix(120)) }
         var visible = display
         if let wf = AXu.frame(win) { visible = display.intersection(wf) }
         guard !visible.isNull, visible.width > 1, visible.height > 1 else { out.empty = "off_display"; return out }

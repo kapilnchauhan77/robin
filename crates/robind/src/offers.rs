@@ -57,13 +57,15 @@ fn secs(now: f64) -> i64 {
     (now / 1000.0).floor() as i64
 }
 
-/// The unasked cards: a suggestion, ambient help, a notification summary and a demo guide's Run card.
+/// The unasked cards: a suggestion, ambient help, a notification summary, a demo guide's Run card and the running
+/// user monitor's next step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unasked {
     Suggestion,
     Ambient,
     Notify,
     Guide,
+    Monitor,
 }
 
 /// Which unasked cards are on screen now.
@@ -73,6 +75,7 @@ pub struct CardsUp {
     pub ambient: bool,
     pub notify: bool,
     pub guide: bool,
+    pub monitor: bool,
 }
 
 impl CardsUp {
@@ -82,6 +85,7 @@ impl CardsUp {
             || (self.ambient && me != Unasked::Ambient)
             || (self.notify && me != Unasked::Notify)
             || (self.guide && me != Unasked::Guide)
+            || (self.monitor && me != Unasked::Monitor)
     }
 }
 
@@ -239,6 +243,13 @@ mod tests {
         assert!(CardsUp { suggestion: true, ..none }.besides(Unasked::Guide));
         // Its own card does not hold a kind back.
         assert!(!CardsUp { suggestion: true, ..none }.besides(Unasked::Suggestion));
+        // The monitor's next step waits for every other card, and they for it.
+        for up in [CardsUp { suggestion: true, ..none }, CardsUp { ambient: true, ..none }, CardsUp { notify: true, ..none }, CardsUp { guide: true, ..none }] {
+            assert!(up.besides(Unasked::Monitor), "{up:?}");
+        }
+        let monitor = CardsUp { monitor: true, ..none };
+        assert!([Unasked::Suggestion, Unasked::Ambient, Unasked::Notify, Unasked::Guide].into_iter().all(|me| monitor.besides(me)));
+        assert!(!monitor.besides(Unasked::Monitor));
     }
     use crate::memory::FixedKey;
 

@@ -232,6 +232,12 @@ impl Ambient {
         self.heard.iter().map(|h| h.text.split_whitespace().count()).sum()
     }
 
+    /// The last `cap` characters of the room talk in the buffer, for the running user monitor (RAM only).
+    pub fn recent_talk(&self, cap: usize) -> String {
+        let talk: Vec<&str> = self.heard.iter().map(|h| h.text.as_str()).collect();
+        tail_chars(&talk.join("\n"), cap)
+    }
+
     pub fn has_screen_text(&self) -> bool {
         self.screen.is_some()
     }
@@ -645,18 +651,18 @@ pub fn screen_text(s: &Screen) -> String {
 }
 
 /// The two texts share less than 70% of their words.
-fn differs(a: &str, b: &str) -> bool {
+pub(crate) fn differs(a: &str, b: &str) -> bool {
     let set = |s: &str| s.split_whitespace().map(str::to_lowercase).collect::<std::collections::HashSet<_>>();
     let (x, y) = (set(a), set(b));
     let union = x.union(&y).count();
     union > 0 && (x.intersection(&y).count() as f64 / union as f64) < 0.7
 }
 
-fn cut_chars(s: &str, n: usize) -> String {
+pub(crate) fn cut_chars(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
-fn tail_chars(s: &str, n: usize) -> String {
+pub(crate) fn tail_chars(s: &str, n: usize) -> String {
     let len = s.chars().count();
     s.chars().skip(len.saturating_sub(n)).collect()
 }

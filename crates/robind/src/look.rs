@@ -221,6 +221,9 @@ fn starts_with_words(s: &str, p: &str) -> bool {
 pub fn question(cmd: &str) -> Option<String> {
     let c = strip_filler(cmd);
     let c = c.strip_suffix(" please").unwrap_or(c);
+    if beyond_screen(c) {
+        return None;
+    }
     POINTING_PREFIXES.iter().chain(READING_PREFIXES).any(|p| starts_with_words(c, p)).then(|| c.to_string())
 }
 
@@ -247,6 +250,18 @@ pub fn follow_question(cmd: &str) -> Option<String> {
     let c = c.strip_suffix(" please").unwrap_or(c);
     let screen = c.split_whitespace().any(|w| SCREEN_WORDS.contains(&w));
     (screen && FOLLOW_PREFIXES.iter().any(|p| starts_with_words(c, p))).then(|| c.to_string())
+}
+
+/// Names a source a skill or connector reads, not the screen: "summarise my unread mail", "what's on my calendar",
+/// "create an issue in the robin repo". These go to Hands.
+const BEYOND_SCREEN: &[&str] = &[
+    "my unread", "my mail", "my inbox", "my email", "my emails", "my calendar", "my schedule", "my meetings",
+    "my reminders", "an issue", "the issue", "issues in", "issues on", "a pull request", "my pull requests",
+];
+
+fn beyond_screen(c: &str) -> bool {
+    let padded = format!(" {c} ");
+    BEYOND_SCREEN.iter().any(|p| padded.contains(&format!(" {p} ")))
 }
 
 /// In a conversation with Robin (it just answered), without the wake word: a question, which may start with a
@@ -1262,5 +1277,15 @@ mod tests {
         let o = l.on_screen(30_100.0, &Screen { front_app: Some("Signal".into()), ..screen(&id) });
         assert!(l.take_jobs().is_empty());
         assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Card { text, .. } if text == ERR_IGNORED)));
+    }
+
+    #[test]
+    fn mail_calendar_and_github_requests_are_not_screen_questions() {
+        for c in ["summarise my unread mail", "summarize my inbox", "what is on my calendar today", "create an issue in kapilnchauhan77/robin titled x", "check my email", "list issues in the robin repo"] {
+            assert_eq!(question(c), None, "{c}");
+        }
+        for c in ["summarise this", "summarize this email", "read the message", "what is the last message", "where is the send button"] {
+            assert!(question(c).is_some(), "{c}");
+        }
     }
 }

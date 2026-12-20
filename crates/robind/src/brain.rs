@@ -125,6 +125,11 @@ pub fn codex_selected(v: Option<&str>) -> bool {
     !v.is_some_and(|v| v.trim().eq_ignore_ascii_case("claude"))
 }
 
+/// `ROBIN_HANDS_BRAIN`: Hands runs on Claude unless it says `codex` (the Codex terra eval scored 14/20 against 19/20 on Claude).
+pub fn hands_on_claude(v: Option<&str>) -> bool {
+    !v.is_some_and(|v| v.trim().eq_ignore_ascii_case("codex"))
+}
+
 /// The fallback note for the log: the backend and a reason code only.
 pub fn fallback_note(reason: &str) -> String {
     let code: String = reason.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').take(40).collect();
@@ -180,6 +185,19 @@ impl Brain {
             (_, Err(_)) => eprintln!("{}", fallback_note("codex_home")),
         }
         b
+    }
+
+    /// The brain Hands uses. On Claude (`claude` true) its conversations open on `claude -p` and Codex is not asked.
+    /// When `claude` is not installed, or this brain has no Codex to differ from, Hands keeps this brain.
+    pub fn for_hands(&self, claude: bool) -> Brain {
+        if !claude || self.primary.is_none() {
+            return self.clone();
+        }
+        if !self.claude_ok {
+            eprintln!("robind: hands claude unavailable (no_claude), using codex");
+            return self.clone();
+        }
+        Brain { primary: None, codex: None, ..self.clone() }
     }
 
     /// Makes this the brain every `Pool` and `Session::open` on this thread uses.
@@ -415,8 +433,8 @@ impl Pool {
     }
 
     /// A pool with its own effort and warm-up message (Hands: low for the fast tier, medium for the strong one).
-    pub fn with_options(model: &str, system: &str, spares: usize, now: f64, effort: &str, warm: &str) -> Self {
-        let p = Self::with_brain(Brain::current(), model, system, spares, now);
+    pub fn with_options(brain: Brain, model: &str, system: &str, spares: usize, now: f64, effort: &str, warm: &str) -> Self {
+        let p = Self::with_brain(brain, model, system, spares, now);
         {
             let mut i = p.inner.borrow_mut();
             i.effort = effort.into();
@@ -597,6 +615,46 @@ mod tests {
         assert!(codex_selected(Some("")));
         assert!(!codex_selected(Some("claude")));
         assert!(!codex_selected(Some(" Claude ")));
+    }
+
+    #[test]
+    fn hands_run_on_claude_unless_the_env_says_codex() {
+        assert!(hands_on_claude(None));
+        assert!(hands_on_claude(Some("")));
+        assert!(hands_on_claude(Some("claude")));
+        assert!(!hands_on_claude(Some("codex")));
+        assert!(!hands_on_claude(Some(" Codex ")));
+    }
+
+    #[tokio::test]
+    async fn hands_open_on_claude_by_default_and_everything_else_stays_on_codex() {
+        let (codex, claude) = (fake("codex", false, 0), fake("claude", false, 0));
+        let base = Brain::new(Some(codex.clone()), claude.clone(), true);
+        let hands = base.for_hands(true);
+        let pool = Pool::with_options(hands.clone(), "haiku", "sys", 0, 0.0, "low", "warm");
+        assert_eq!(pool.active(), ("claude", "haiku".into()), "audit names Claude and the asked model");
+        let mut s = pool.take(1.0).await.unwrap();
+        assert_eq!(s.backend(), "claude");
+        assert_eq!(s.turn(text("q"), |_| {}).await.unwrap(), "claude:q");
+        assert_eq!(codex.opened.get(), 0, "Hands never touch Codex");
+        let o = base.open("haiku", "sys", "low", None).await.unwrap();
+        assert_eq!(o.backend(), "codex", "Look and ambient stay on Codex");
+        assert_eq!(base.active("haiku"), ("codex", "terra".into()));
+    }
+
+    #[tokio::test]
+    async fn hands_open_on_codex_when_asked_to() {
+        let b = Brain::new(Some(fake("codex", false, 0)), fake("claude", false, 0), true).for_hands(false);
+        let pool = Pool::with_options(b, "haiku", "sys", 0, 0.0, "low", "warm");
+        assert_eq!(pool.active(), ("codex", "terra".into()));
+        assert_eq!(pool.take(1.0).await.unwrap().backend(), "codex");
+    }
+
+    #[tokio::test]
+    async fn hands_fall_back_to_codex_when_claude_is_missing() {
+        let b = Brain::new(Some(fake("codex", false, 0)), fake("claude", false, 0), false).for_hands(true);
+        assert_eq!(b.active("haiku"), ("codex", "terra".into()));
+        assert_eq!(b.open("haiku", "sys", "low", None).await.unwrap().backend(), "codex");
     }
 
     #[tokio::test]

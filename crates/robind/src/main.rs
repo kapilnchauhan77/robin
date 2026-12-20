@@ -1,7 +1,7 @@
 use robind::ambient::{self, AOut, Ambient, Gate};
 use robind::apps::{default_roots, AppIndex};
 use robind::audit::Audit;
-use robind::brain::{Brain, Pool, Session, TurnEv};
+use robind::brain::{hands_on_claude, Brain, Pool, Session, TurnEv};
 use robind::hands::{self, Hands, Tier};
 use robind::look::{self, Look};
 use robind::diagram::{self, DgIn};
@@ -82,6 +82,8 @@ struct Brains {
     fast: Pool,
     strong: Option<Pool>,
     strong_model: String,
+    /// The brain both Hands tiers open on (`ROBIN_HANDS_BRAIN`, default Claude).
+    hands_brain: Brain,
     /// P4: the MCP hub (only with `~/Robin/mcp.json`), and whether its tools were asked for.
     hub: Option<Hub>,
     tools_asked: bool,
@@ -466,7 +468,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let fast_model = env_model("ROBIN_HANDS_FAST", "haiku");
     let strong_model = env_model("ROBIN_HANDS_STRONG", "sonnet");
     // Warmed on the first wake word, like Look's.
-    let fast = Pool::with_options(&fast_model, hands::SYSTEM, 1, now_ms(), "low", hands::WARM);
+    let hands_brain = Brain::current().for_hands(hands_on_claude(std::env::var("ROBIN_HANDS_BRAIN").ok().as_deref()));
+    let fast = Pool::with_options(hands_brain.clone(), &fast_model, hands::SYSTEM, 1, now_ms(), "low", hands::WARM);
     let hands = Hands::new(AppIndex::scan(default_roots()));
     match fast.active() {
         ("codex", m) => eprintln!("robind: hands model codex {m} (strong tier at medium effort)"),
@@ -552,7 +555,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         _ => None,
     };
     let mut b = Brains {
-        look, pool, hands, fast, strong: None, strong_model, hub, tools_asked: false, mem, offers: Offers::new(),
+        look, pool, hands, fast, strong: None, strong_model, hands_brain, hub, tools_asked: false, mem, offers: Offers::new(),
         rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, tool_call: None, ambient_job: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![],
         notify: Notify::new(), notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), ev_tx: ev_tx.clone(),
     };
@@ -673,7 +676,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .strong
                     .get_or_insert_with(|| {
                         eprintln!("robind: hands strong model {} starting", b.strong_model);
-                        Pool::with_options(&b.strong_model, hands::SYSTEM, 1, now_ms(), "medium", hands::WARM)
+                        Pool::with_options(b.hands_brain.clone(), &b.strong_model, hands::SYSTEM, 1, now_ms(), "medium", hands::WARM)
                     })
                     .clone(),
             };
@@ -912,16 +915,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     /// Model-backed records name the backend and model in use (never content).
-    fn stamp_backend(mut v: serde_json::Value, b: &Brains) -> serde_json::Value {
+    fn stamp_backend(v: serde_json::Value, b: &Brains) -> serde_json::Value {
         let asked = match v["kind"].as_str() {
             Some("look") => b.pool.model(),
-            Some("task") => b.fast.model(),
+            Some("task") => return stamp(v, b.fast.active()),
             Some("ambient") => ambient_model("ROBIN_AMBIENT_ANSWER", "sonnet"),
             Some("monitor") => monitor_model(),
             Some("notify") => b.notify_model.clone(),
             _ => return v,
         };
-        let (backend, model) = Brain::current().active(&asked);
+        stamp(v, Brain::current().active(&asked))
+    }
+
+    fn stamp(mut v: serde_json::Value, (backend, model): (&'static str, String)) -> serde_json::Value {
         v["backend"] = backend.into();
         v["model"] = model.into();
         v

@@ -1,10 +1,11 @@
 # Brains: which model answers
 
-Every model call in robind (Look, both Hands tiers, ambient detect and answer, the running user monitor, the notification summary and the live diagram) goes through `brain.rs`. Suggestion cards use no model.
+Every model call in robind (Look, both Hands tiers, ambient detect and answer, the running user monitor, the notification summary and the live diagram) goes through `brain.rs`. Everything except Hands runs on Codex by default. Hands runs on Claude (`ROBIN_HANDS_BRAIN`). Suggestion cards use no model.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `ROBIN_BRAIN` | `codex` | `codex` uses OpenAI through the user's Codex CLI. `claude` uses `claude -p` as before. |
+| `ROBIN_HANDS_BRAIN` | `claude` | Where both Hands tiers run. `claude` is `claude -p` with Haiku (fast, low effort) and Sonnet (strong, medium effort), set by `ROBIN_HANDS_FAST` and `ROBIN_HANDS_STRONG`. `codex` runs them on the warm app-server like every other role. Read once at start. If `claude` is not installed, Hands use Codex and the log says `robind: hands claude unavailable (no_claude), using codex` once. Task audit records name the backend and model Hands actually use. Why Claude: hands-eval scored 14/20 on `gpt-6.1-terra` against 19/20 on Claude (20 Dec 2026). |
 | `ROBIN_CODEX_MODEL` | `gpt-6.1-terra` | The model for every role. The Claude model settings (`ROBIN_LOOK_MODEL`, `ROBIN_HANDS_FAST`, ...) apply only on Claude. |
 | `ROBIN_CODEX_EFFORT` | `low` | Reasoning effort. A caller that asks for more gets it: the Hands strong tier asks for `medium`. It takes over when the fast tier gives two unusable answers, repeats an action or passes 4 steps. |
 | `ROBIN_CODEX` | PATH, then `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin` | The `codex` binary. |
@@ -64,4 +65,4 @@ Model `gpt-6.1-terra`, effort low, ChatGPT sign-in. Text is a one-line strict-JS
 
 The warm app-server is about 4x faster than `codex exec`. The live tests (`cargo test -p robind --lib -- --ignored codex_live --nocapture --test-threads=1`; one of them kills the app-server, so they must not run in parallel) also pass through robind's own client: process, `initialize`, account check and thread in 1.9 s, a text turn in 2.4 s, the System Settings screenshot ("item below Bluetooth" answers `Network`) in 3.0 s, and a new turn after an interrupted one in 2.1 s. With the app-server killed under a warm pooled session, the next question was answered on Claude in 4.1 s (20 Dec 2026).
 
-Not measured: how well Hands plans with terra compared with Haiku and Sonnet (re-run hands-eval), and Look accuracy on the look-eval set (`look-eval --cases …` now runs on the selected brain).
+Hands on terra scored 14/20 in hands-eval against 19/20 for Haiku and Sonnet (20 Dec 2026, target 18), so Hands stays on Claude. Not measured:  Look accuracy on the look-eval set (`look-eval --cases …` now runs on the selected brain).

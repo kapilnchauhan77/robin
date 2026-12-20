@@ -259,9 +259,18 @@ const BEYOND_SCREEN: &[&str] = &[
     "my reminders", "an issue", "the issue", "issues in", "issues on", "a pull request", "my pull requests",
 ];
 
+/// Nouns for a source outside the screen. With "my" before them anywhere ("summarise my hundred email", as the
+/// recogniser heard "unread"), and nothing pointing at the screen ("this email"), the request goes to Hands.
+const SOURCE_NOUNS: &[&str] = &["mail", "email", "emails", "mails", "inbox", "calendar", "schedule", "meetings", "reminders"];
+
 fn beyond_screen(c: &str) -> bool {
     let padded = format!(" {c} ");
-    BEYOND_SCREEN.iter().any(|p| padded.contains(&format!(" {p} ")))
+    if BEYOND_SCREEN.iter().any(|p| padded.contains(&format!(" {p} "))) {
+        return true;
+    }
+    let w: Vec<&str> = c.split_whitespace().collect();
+    let points = w.iter().any(|x| matches!(*x, "this" | "that" | "here" | "these" | "screen"));
+    w.iter().enumerate().any(|(i, x)| SOURCE_NOUNS.contains(x) && w[..i].contains(&"my")) && !points
 }
 
 /// In a conversation with Robin (it just answered), without the wake word: a question, which may start with a
@@ -1281,10 +1290,10 @@ mod tests {
 
     #[test]
     fn mail_calendar_and_github_requests_are_not_screen_questions() {
-        for c in ["summarise my unread mail", "summarize my inbox", "what is on my calendar today", "create an issue in kapilnchauhan77/robin titled x", "check my email", "list issues in the robin repo"] {
+        for c in ["summarise my unread mail", "summarize my inbox", "summarise my hundred email", "read my new emails", "what is on my calendar today", "create an issue in kapilnchauhan77/robin titled x", "check my email", "list issues in the robin repo"] {
             assert_eq!(question(c), None, "{c}");
         }
-        for c in ["summarise this", "summarize this email", "read the message", "what is the last message", "where is the send button"] {
+        for c in ["summarise this", "summarize this email", "summarise this email from my boss", "read the message", "what is the last message", "where is the send button"] {
             assert!(question(c).is_some(), "{c}");
         }
     }

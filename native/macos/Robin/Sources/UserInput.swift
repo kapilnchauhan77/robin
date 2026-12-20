@@ -10,13 +10,12 @@ extension NSEvent {
 
 /// Reports input that is not Robin's own: `user_input{kind, t}` with kind pointer (30 points of travel since the last
 /// report), click, scroll, key. Always on, at most one report per 100 ms per kind. Only the kind and time leave this
-/// class: never a key code, character or position. Esc twice within 1 s sends kind `stop`.
+/// class: never a key code, character or position. Esc is reported as kind `esc`, unthrottled.
 @MainActor
 final class UserInputMonitor {
     private let daemon: Daemon
     private var lastSent: [String: Double] = [:]
     private var lastPointer = NSEvent.mouseLocation
-    private var escAt: Double = 0
     private var monitor: Any?
 
     init(daemon: Daemon) { self.daemon = daemon }
@@ -52,13 +51,11 @@ final class UserInputMonitor {
             if !e.isRobins { report("scroll") }
         case .keyDown:
             if e.isRobins { return }
-            report("key")
-            if e.keyCode == 53 && !e.isARepeat {
-                let now = nowMs()
-                if now - escAt <= 1000 {
-                    escAt = 0
-                    daemon.send(["type": "user_input", "kind": "stop", "t": now])
-                } else { escAt = now }
+            if e.keyCode == 53 {
+                // Esc is never throttled: the daemon stops the task on two within 1 s.
+                if !e.isARepeat { daemon.send(["type": "user_input", "kind": "esc", "t": nowMs()]) }
+            } else {
+                report("key")
             }
         default: break
         }

@@ -140,6 +140,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         ttlMs: m["ttl_ms"] as? Double ?? 60000)
         case "clear_ink":
             ink.clear()
+            choice.dismiss()
         default: break
         }
     }

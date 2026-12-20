@@ -108,23 +108,37 @@ fn split_any(text: &str) -> Option<(String, String)> {
 }
 
 /// The name at the end, or a restart after it: "open his chat, Robin" gives "open his chat", "open his chat Robin, open
-/// his chat" gives "open his chat". The caller accepts it only when the rest is a command or a correction.
+/// his chat" gives "open his chat". The recogniser must show a break next to the name: a comma or a full stop before a
+/// final "Robin" (and at most 6 words before it), or a comma right after a "Robin" that the command follows. The caller
+/// accepts the rest only when it is a command or a correction.
 pub fn trailing_wake(text: &str) -> Option<String> {
-    let n = normalize(text);
-    let w: Vec<&str> = n.split_whitespace().collect();
-    let i = w.iter().rposition(|x| is_robin(x)).filter(|&i| i > 0)?;
-    let rest = if i + 1 == w.len() { w[..i].join(" ") } else { w[i + 1..].join(" ") };
+    let raw: Vec<&str> = text.split_whitespace().collect();
+    let i = raw.iter().rposition(|w| is_robin(&normalize(w))).filter(|&i| i > 0)?;
+    let join = |ws: &[&str]| ws.iter().map(|w| normalize(w)).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    let last = raw[i + 1..].iter().all(|w| normalize(w).is_empty());
+    let rest = if last {
+        let before = join(&raw[..i]);
+        let pause = raw[i - 1].ends_with([',', '.', ';', '\u{2014}']);
+        (pause && before.split_whitespace().count() <= 6).then_some(before)?
+    } else {
+        raw[i].ends_with(',').then(|| join(&raw[i + 1..]))?
+    };
     (!rest.is_empty()).then_some(rest)
 }
 
-/// "No, it's the one at the top", "it's right there": the user corrects what Robin just did.
+/// Words that point at the target on screen, which a correction must have.
+const POINTS: &[&str] = &["its", "it is", "right there", "right here", "on the screen", "that one", "the other", "not that", "the one"];
+
+/// "No, it's the one at the top", "it's right there": the user corrects what Robin just did. At least 4 words, an
+/// opening "no", "nope", "wrong" or "it's right there", and a word pointing at the target ("it's", "right there", "on
+/// the screen", "that one", "the other", "not that", "the one"). "No thanks, that's all" and "no I don't think so" are
+/// not corrections.
 pub fn is_correction(norm: &str) -> bool {
     let w: Vec<&str> = norm.split_whitespace().collect();
-    w.len() >= 3
-        && (matches!(w[0], "no" | "nope" | "wrong")
-            || ["its right there", "it is right there", "its right here", "its there", "not that one", "the other one"]
-                .iter()
-                .any(|p| norm.starts_with(p)))
+    let padded = format!(" {norm} ");
+    w.len() >= 4
+        && (matches!(w[0], "no" | "nope" | "wrong") || norm.starts_with("its right there") || norm.starts_with("it is right there"))
+        && POINTS.iter().any(|p| padded.contains(&format!(" {p} ")))
 }
 
 /// Everything after the wake word, when the utterance is for Robin (see `split_wake`).
@@ -166,11 +180,17 @@ mod tests {
     #[test]
     fn the_name_at_the_end_or_before_a_restart() {
         assert_eq!(trailing_wake("open his chat Robin, open his chat").as_deref(), Some("open his chat"));
-        assert_eq!(trailing_wake("No, Mexican is right there on the screen, Robin.").as_deref(), Some("no mexican is right there on the screen"));
+        assert_eq!(trailing_wake("No, Mexican is right there, Robin.").as_deref(), Some("no mexican is right there"));
+        assert_eq!(trailing_wake("open the door, Robin").as_deref(), Some("open the door"));
+        // No break before the name, more than 6 words, or the name alone: not a wake.
+        assert_eq!(trailing_wake("I had lunch with Robin"), None);
+        assert_eq!(trailing_wake("no Mexican is right there on the screen, Robin"), None);
+        assert_eq!(trailing_wake("open his chat Robin open his chat"), None);
         assert_eq!(trailing_wake("Robin"), None);
-        assert_eq!(trailing_wake("lunch was good"), None);
-        assert!(is_correction("no mexican is right there on the screen") && is_correction("its right there on the left"));
-        assert!(!is_correction("no") && !is_correction("open notes"));
+        assert!(is_correction("no mexican is right there on the screen") && is_correction("its right there on the left") && is_correction("no the one at the top"));
+        for not in ["no", "open notes", "no thanks thats all", "no i dont think so", "no its fine"] {
+            assert!(!is_correction(not), "{not}");
+        }
     }
 
     #[test]

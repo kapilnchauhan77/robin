@@ -102,6 +102,7 @@ final class ScreenLook {
                 var b = base
                 b["elements"] = w.elements
                 if let t = w.title, !t.isEmpty { b["window_title"] = t }
+                if let f = w.frame { b["window_frame"] = ["x": f.minX.rounded(), "y": f.minY.rounded(), "w": f.width.rounded(), "h": f.height.rounded()] }
                 if !w.trusted { b["error"] = "ax_denied" }
                 self.daemon.send(b)
             }
@@ -177,6 +178,7 @@ final class ScreenLook {
             b["elements"] = w.elements
             b["snapshot"] = ElementStore.shared.replace(w)
             if let d = w.document { b["document"] = d }
+            if let f = w.frame { b["window_frame"] = ["x": f.minX.rounded(), "y": f.minY.rounded(), "w": f.width.rounded(), "h": f.height.rounded()] }
             if !w.trusted { b["ax_error"] = "denied" }
             log("ax snapshot elements=\(w.elements.count) ms=\(w.ms)\(w.empty.map { " empty=\($0)" } ?? "")")
             self.encodeAndSend(shot, b)

@@ -236,6 +236,18 @@ From Kapil's live session:
 - [x] G5 "Start teaching mode", "lesson on …", "explain … to me" and similar phrases start a lesson
 - [x] G6 Look marks the element its answer names
 
+From the final review of the F and G fixes:
+
+- [x] N1 "Explain this to me" and "explain this error to me" stay questions for Look, not lessons
+- [x] N2 A lesson opens pages without asking only on a short allowlist. Every other address is shown in full on a click-only card, every time. Redirectors are refused
+- [x] N3 A code lesson never takes the home folder, Desktop, Documents or Downloads as its folder
+- [x] N4 Corrections need at least 4 words and a pointer at the target. Without the wake word they come only within 60 s of a task, never after a dismissal, and need the OK for effects
+- [x] N5 The name at the end needs a break before it and at most 6 words. "Open X" goes to Hands only for a chat, a remembered name or a chat app in front. Otherwise the "No app called" card stays
+- [x] N6 Forget writes `forgotten.json`, which also hides the name in graph.json, and the card says where the name came from
+- [x] N7 A WhatsApp or Messages name comes only from a selected row in the sidebar. Slack group names pass the plain-name check
+- [x] N8 The AX walk again never sends a secure field's value (the `selected` line had broken the else chain)
+- [x] N9 Look's fallback box skips denied labels, prefers what the question names, and draws nothing on a tie
+
 ### 7.4 Release steps
 
 - [ ] Re-run the stale 100x checks (`codex-no-tools`, `codex-lifecycle`, `brain-fallback`)

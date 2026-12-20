@@ -260,7 +260,9 @@ pub fn start(cmd: &str) -> Option<Hook> {
         return Some(Hook::Start { kind: Kind::Code, topic: "the code on screen".into(), socratic: false });
     }
     let topic_after = |prefixes: &[&str]| prefixes.iter().find_map(|p| c.strip_prefix(p)).map(str::trim).filter(|t| !t.is_empty());
-    let sized = |t: &str| (1..=14).contains(&t.split_whitespace().count());
+    // A topic that points at the screen ("explain this error to me", "help me understand what this does") is a
+    // question for Look, never a lesson.
+    let sized = |t: &str| (1..=14).contains(&t.split_whitespace().count()) && !points_at_screen(t);
     if let Some(t) = topic_after(&[
         "start a mock interview for ", "give me a mock interview for ", "do a mock interview for ", "mock interview for ", "mock interview on ",
         "mock interview about ", "interview me for ", "interview me on ", "interview me about ",
@@ -293,6 +295,14 @@ pub fn start(cmd: &str) -> Option<Hook> {
         return sized(&t).then_some(Hook::Start { kind: Kind::Topic, topic: t, socratic: false });
     }
     None
+}
+
+/// The topic starts with a word that points at the screen: this, that, these, those, it, here, what, why, how, "the
+/// error", "the screen".
+fn points_at_screen(topic: &str) -> bool {
+    let first = topic.split_whitespace().next().unwrap_or("");
+    matches!(first, "this" | "that" | "these" | "those" | "it" | "its" | "here" | "what" | "whats" | "why" | "how")
+        || ["the error", "the screen", "the message", "the page", "the window"].iter().any(|p| topic == *p || topic.starts_with(&format!("{p} ")))
 }
 
 /// "Robin, what should I review?" (wake word needed).
@@ -502,6 +512,14 @@ pub fn lesson_url(url: &str, topic: &str, seen: &str) -> Option<String> {
     if segs.iter().any(|s| s.chars().count() > MAX_URL_SEGMENT) {
         return None;
     }
+    // Redirectors carry another address: never opened.
+    let redirect_param = query.split('&').filter_map(|kv| kv.split_once('=')).any(|(k, v)| {
+        let v = pct_decode(v).to_ascii_lowercase();
+        matches!(k.to_ascii_lowercase().as_str(), "url" | "u") || (k == "q" && v.starts_with("http"))
+    });
+    if redirect_param || segs.iter().any(|s| matches!(s.to_ascii_lowercase().as_str(), "url" | "amp" | "redirect" | "out" | "l")) {
+        return None;
+    }
     let topic_words = alnum_runs(topic);
     let search = SEARCH.iter().find(|(h, p, _)| (host == *h || host.ends_with(&format!(".{h}"))) && path == *p);
     let kept = search.and_then(|(_, _, param)| {
@@ -523,6 +541,44 @@ pub fn lesson_url(url: &str, topic: &str, seen: &str) -> Option<String> {
         Some(q) => format!("https://{auth}{path}?{q}"),
         None => format!("https://{auth}{path}"),
     })
+}
+
+/// Hosts a lesson opens without asking (exact hosts, no subdomains), with the path each must start with.
+const OPEN_ALLOW: &[(&str, &str)] = &[
+    ("en.wikipedia.org", "/wiki/"), ("developer.mozilla.org", "/"), ("docs.rs", "/"), ("doc.rust-lang.org", "/"),
+    ("docs.python.org", "/"), ("developer.apple.com", "/documentation"),
+];
+
+/// A cleaned lesson URL (see [`lesson_url`]) that opens without a card: an allowlisted host and path whose segments
+/// hold no run of 6 digits and no 12-character run that looks like hex or base64, or a search engine whose query
+/// [`lesson_url`] kept (only the topic's words). Anything else is shown in full and opens only on a click.
+pub fn allowlisted(url: &str) -> bool {
+    let Some(host) = url_host(url) else { return false };
+    let rest = &url["https://".len()..];
+    let tail = &rest[rest.find('/').unwrap_or(rest.len())..];
+    let (path, query) = tail.split_once('?').unwrap_or((tail, ""));
+    let path = if path.is_empty() { "/" } else { path };
+    if !query.is_empty() {
+        return SEARCH.iter().any(|(h, p, _)| (host == *h || host == format!("www.{h}")) && path == *p);
+    }
+    let odd = |seg: &str| {
+        let digits = seg.split(|c: char| !c.is_ascii_digit()).any(|r| r.len() >= 6);
+        let coded = seg.split(|c: char| !c.is_ascii_alphanumeric()).any(|r| {
+            r.len() >= 12 && (r.chars().all(|c| c.is_ascii_hexdigit()) || (r.chars().any(|c| c.is_ascii_digit()) && r.chars().any(|c| c.is_ascii_alphabetic())))
+        });
+        digits || coded
+    };
+    OPEN_ALLOW.iter().any(|(h, p)| host == *h && path.starts_with(p)) && !path.split('/').map(pct_decode).any(|s| odd(&s))
+}
+
+/// The address as the card shows it: host and path, cut visibly at 120 characters.
+fn shown_url(url: &str) -> String {
+    let u = url.strip_prefix("https://").unwrap_or(url);
+    if u.chars().count() > 120 {
+        format!("{}\u{2026}", u.chars().take(119).collect::<String>())
+    } else {
+        u.to_string()
+    }
 }
 
 /// A file name that may hold a secret: never opened by a lesson.
@@ -558,7 +614,10 @@ pub fn code_root(doc: &str, home: &str) -> Option<std::path::PathBuf> {
     }
     let dir = p.parent()?.to_path_buf();
     let git = dir.ancestors().take_while(|a| a.starts_with(&home) && *a != home.as_path()).find(|a| a.join(".git").exists()).map(std::path::Path::to_path_buf);
-    Some(git.unwrap_or(dir))
+    let root = git.unwrap_or(dir);
+    // Never a whole personal folder: a file loose in ~, ~/Desktop, ~/Documents or ~/Downloads opens nothing else.
+    let broad = root == home || ["Desktop", "Documents", "Downloads"].iter().any(|d| root == home.join(d));
+    (!broad).then_some(root)
 }
 
 /// A file a code lesson may open, resolved: an absolute path with a code or text extension, no hidden part and no
@@ -765,8 +824,8 @@ enum Step {
     Capturing { id: String, until: f64, event: Event },
     Model { job: String, sent: f64, event: Event, attempt: u32, content: Value },
     Opening { until: f64 },
-    /// The first page on a new host waits for a click on "Open <host>?".
-    Confirm { url: String, host: String },
+    /// A page off the allowlist waits for a click on "Open <address>?".
+    Confirm { url: String, shown: String },
     Waiting,
     Paused { since: f64, event: Option<Event> },
 }
@@ -808,7 +867,6 @@ struct Lesson {
     /// The folder a code lesson may open files in (the git root of the file in front when it started, or its folder).
     root: Option<std::path::PathBuf>,
     /// Hosts the learner let this lesson open.
-    hosts: Vec<String>,
     /// The text of this turn's screen, as [`alnum_runs`] joined by spaces: a URL may not repeat it.
     seen: String,
     /// Turns in a row that asked the learner nothing.
@@ -985,7 +1043,6 @@ impl Teach {
             geo: Geo::default(),
             editor,
             root: None,
-            hosts: vec![],
             seen: String::new(),
             quiet_turns: 0,
             board_used: false,
@@ -1425,20 +1482,21 @@ impl Teach {
         out.push(TOut::Audit(json!({"t": now, "kind": "teach", "event": "shown", "lesson": l.id, "turn": l.turns, "marks": marks.len() / 2, "board_ops": ops, "stripped": stripped, "question": l.card.is_some() && l.question.as_ref().is_some_and(|q| q.attempts == 0)})));
         // Then: open something and look again, finish, wait for the answer, or go on.
         let opened = match t.open.take().filter(|_| l.opens < MAX_OPENS) {
-            Some(Open::Url(url)) => match lesson_url(&url, &l.topic, &l.seen).and_then(|u| url_host(&u).map(|h| (u, h))) {
-                Some((url, host)) if l.hosts.contains(&host) => {
+            Some(Open::Url(url)) => match lesson_url(&url, &l.topic, &l.seen) {
+                Some(url) if allowlisted(&url) => {
                     out.push(TOut::Send(Outgoing::Action { id: format!("{}.o{}", l.id, l.turns), action: crate::ipc::Action::OpenUrl { url } }));
                     true
                 }
-                // A host this lesson has not opened yet: the learner says yes with a click.
-                Some((url, host)) => {
+                // Any other page: the learner sees the whole address and says yes with a click, every time.
+                Some(url) => {
+                    let shown = shown_url(&url);
                     let cid = format!("{}.h{}", l.id, l.turns);
                     if let Some(old) = l.card.replace(cid.clone()) {
                         out.push(TOut::Send(Outgoing::DismissChoice { id: old }));
                     }
                     out.push(TOut::Send(Outgoing::LessonCard {
                         id: cid,
-                        text: format!("Open {host}?"),
+                        text: format!("Open {shown}?"),
                         yes: "Open".into(),
                         no: "Skip".into(),
                         ttl_ms: 30_000,
@@ -1446,7 +1504,7 @@ impl Teach {
                         input: false,
                         options: vec![],
                     }));
-                    l.step = Step::Confirm { url, host };
+                    l.step = Step::Confirm { url, shown };
                     presence(out, PresenceState::Listening, "Open the page?");
                     return;
                 }
@@ -1461,9 +1519,15 @@ impl Teach {
                         out.push(TOut::OpenFile { path, app, line });
                         true
                     }
-                    None => false,
+                    None => {
+                        l.notes.push("That file was refused: open only code files in the folder of the file in front.".into());
+                        false
+                    }
                 },
-                _ => false,
+                _ => {
+                    l.notes.push("Files cannot be opened in this lesson (no editor in front, or its file is not in a project folder): explain from the screen.".into());
+                    false
+                }
             },
             None => false,
         };
@@ -1521,18 +1585,17 @@ impl Teach {
         if l.card.as_deref() != Some(id) {
             return out;
         }
-        // "Open <host>?": only a click on Open opens it. Skip, the card timing out or being replaced do not.
+        // "Open <address>?": only a click on Open opens it. Skip, the card timing out or being replaced do not.
         if let Step::Confirm { .. } = l.step {
             l.card = None;
-            let Step::Confirm { url, host } = std::mem::replace(&mut l.step, Step::Waiting) else { unreachable!() };
+            let Step::Confirm { url, shown } = std::mem::replace(&mut l.step, Step::Waiting) else { unreachable!() };
             if ok {
-                l.hosts.push(host);
                 l.opens += 1;
                 out.push(TOut::Send(Outgoing::Action { id: format!("{}.o{}", l.id, l.turns), action: crate::ipc::Action::OpenUrl { url } }));
                 l.step = Step::Opening { until: now + OPEN_WAIT_MS };
                 presence(&mut out, PresenceState::Acting, "Opening\u{2026}");
             } else {
-                l.notes.push(format!("The learner chose not to open {host}. Go on without it."));
+                l.notes.push(format!("The learner chose not to open {shown}. Go on without it."));
                 self.begin(now, Event::Continue, &mut out);
             }
             return out;
@@ -2096,7 +2159,7 @@ mod tests {
         let mut t = Teach::new();
         let (_, j) = started(&mut t, Kind::Topic);
         let o = turn(&mut t, 100.0, &j, r#"{"say":"Let's read this.","open":{"url":"https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html"},"marks":[{"el":"e1","note":"x"}]}"#);
-        let o = t.on_choice(100.0, &lesson_card(&o).unwrap().0, true, None, None, None);
+        assert!(lesson_card(&o).is_none(), "an allowlisted page opens without a card");
         assert!(o.iter().any(|x| matches!(x, TOut::Send(Outgoing::Action { action: crate::ipc::Action::OpenUrl { .. }, .. }))));
         assert!(!o.iter().any(|x| matches!(x, TOut::Send(Outgoing::Ink { .. }))), "marks wait for the new page");
         assert_eq!(t.next_deadline(), Some(100.0 + OPEN_WAIT_MS));
@@ -2138,22 +2201,33 @@ mod tests {
         fs::write(h.join("notes/a.md"), "x").unwrap();
         assert_eq!(code_root(h.join("notes/a.md").to_str().unwrap(), hs), Some(fs::canonicalize(h.join("notes")).unwrap()));
         assert_eq!(code_root("/etc/hosts", hs), None);
+        // Never a whole personal folder.
+        for d in ["", "Desktop", "Documents", "Downloads"] {
+            fs::create_dir_all(h.join(d)).unwrap();
+            fs::write(h.join(d).join("loose.rs"), "x").unwrap();
+            assert_eq!(code_root(h.join(d).join("loose.rs").to_str().unwrap(), hs), None, "{d}");
+        }
         // The lesson: the folder comes from the document in front at the start; the file opens in the editor at the line.
-        let lesson = |front: &str, doc: Option<String>| {
+        let lesson_at = |front: &str, doc: Option<String>, file: &std::path::Path| {
             let mut t = Teach::new();
             t.home = hs.to_string();
             let o = t.start(0.0, Kind::Code, "the code on screen", false, vec![], Some(front.into()));
             let mut s = sc(&capture_id(&o));
             s.document = doc;
             let j = job_id(&t.on_screen(1.0, &s, false));
-            turn(&mut t, 100.0, &j, &format!(r#"{{"say":"Open lib.","question":"q?","open":{{"file":"{}","line":3}}}}"#, repo.join("lib.rs").display()))
+            turn(&mut t, 100.0, &j, &format!(r#"{{"say":"Open lib.","question":"q?","open":{{"file":"{}","line":3}}}}"#, file.display()))
         };
+        let lesson = |front: &str, doc: Option<String>| lesson_at(front, doc, &repo.join("lib.rs"));
         let doc = Some(format!("file://{}", main.display()));
         let o = lesson("Cursor", doc.clone());
         assert!(o.iter().any(|x| matches!(x, TOut::OpenFile { app, line: Some(3), path } if app == "Cursor" && path.ends_with("src/robin/lib.rs"))), "{o:?}");
         // No document known, or not an editor in front: nothing opens.
         assert!(!lesson("Cursor", None).iter().any(|x| matches!(x, TOut::OpenFile { .. })));
         assert!(!lesson("Terminal", doc).iter().any(|x| matches!(x, TOut::OpenFile { .. })));
+        // A file loose on the Desktop gives no folder: nothing opens, even a file next to it.
+        fs::write(h.join("Desktop/next.rs"), "x").unwrap();
+        let loose = Some(format!("file://{}", h.join("Desktop/loose.rs").display()));
+        assert!(!lesson_at("Cursor", loose, &h.join("Desktop/next.rs")).iter().any(|x| matches!(x, TOut::OpenFile { .. })));
     }
 
     #[test]
@@ -2328,7 +2402,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_host_waits_for_a_click_and_screen_text_never_rides_along() {
+    fn a_page_off_the_allowlist_shows_its_whole_address_and_waits_for_a_click_every_time() {
         let mut t = Teach::new();
         let o = t.start(0.0, Kind::Topic, "Rust ownership", false, vec![], None);
         let mut s = sc(&capture_id(&o));
@@ -2338,26 +2412,50 @@ mod tests {
         let o = turn(&mut t, 100.0, &j, r#"{"say":"Read this.","open":{"url":"https://evil.example/x/ghpabcdef123456"}}"#);
         assert!(sent_url(&o).is_none() && lesson_card(&o).is_none());
         let j = job_id(&t.on_screen(110.0, &sc(&capture_id(&o)), false));
-        let o = turn(&mut t, 200.0, &j, r#"{"say":"Read this.","open":{"url":"https://doc.rust-lang.org/book/ch04.html?from=screen"}}"#);
-        assert!(sent_url(&o).is_none(), "the first page on a host asks first");
+        let o = turn(&mut t, 200.0, &j, r#"{"say":"Read this.","open":{"url":"https://blog.example/rust/ownership?from=screen"}}"#);
+        assert!(sent_url(&o).is_none(), "off the allowlist: asks first");
         let card = o.iter().find_map(|x| if let TOut::Send(Outgoing::LessonCard { id, text, keys, input, .. }) = x { Some((id.clone(), text.clone(), *keys, *input)) } else { None }).unwrap();
-        assert_eq!((card.1.as_str(), card.2, card.3), ("Open doc.rust-lang.org?", false, false));
+        assert_eq!((card.1.as_str(), card.2, card.3), ("Open blog.example/rust/ownership?", false, false));
         assert_eq!(t.mode(), Mode::Thinking);
         // Replaced or timed out: not opened; the lesson goes on without it.
         let mut t2 = Teach::new();
         let (_, j2) = started(&mut t2, Kind::Topic);
-        let o2 = turn(&mut t2, 100.0, &j2, r#"{"say":"Read.","open":{"url":"https://doc.rust-lang.org/book/"}}"#);
+        let o2 = turn(&mut t2, 100.0, &j2, r#"{"say":"Read.","open":{"url":"https://blog.example/rust"}}"#);
         let id2 = lesson_card(&o2).unwrap().0;
         let o2 = t2.on_choice(200.0, &id2, false, None, None, Some("timeout"));
         assert!(sent_url(&o2).is_none() && t2.active());
-        assert!(job_text(&t2.on_screen(210.0, &sc(&capture_id(&o2)), false)).contains("chose not to open doc.rust-lang.org"));
-        // Open: opened without its query; the same host later opens at once.
+        assert!(job_text(&t2.on_screen(210.0, &sc(&capture_id(&o2)), false)).contains("chose not to open blog.example/rust"));
+        // Open: opened without its query. The same host later asks again: approval is per address.
         let o = t.on_choice(300.0, &card.0, true, None, None, None);
-        assert_eq!(sent_url(&o).as_deref(), Some("https://doc.rust-lang.org/book/ch04.html"));
+        assert_eq!(sent_url(&o).as_deref(), Some("https://blog.example/rust/ownership"));
         let o = t.tick(300.0 + OPEN_WAIT_MS);
         let j = job_id(&t.on_screen(2000.0, &sc(&capture_id(&o)), false));
-        let o = turn(&mut t, 2100.0, &j, r#"{"say":"And this.","open":{"url":"https://doc.rust-lang.org/book/ch05.html"}}"#);
-        assert_eq!(sent_url(&o).as_deref(), Some("https://doc.rust-lang.org/book/ch05.html"));
+        let o = turn(&mut t, 2100.0, &j, r#"{"say":"And this.","open":{"url":"https://blog.example/rust/borrowing"}}"#);
+        assert!(sent_url(&o).is_none() && lesson_card(&o).is_some());
+        // A long address is cut visibly on the card.
+        assert_eq!(shown_url(&format!("https://e.example/{}", "a/".repeat(80))).chars().count(), 120);
+    }
+
+    #[test]
+    fn only_exact_allowlisted_hosts_and_plain_paths_open_without_a_card() {
+        let topic = "Rust ownership";
+        let ok = |u: &str| lesson_url(u, topic, "").is_some_and(|c| allowlisted(&c));
+        assert!(ok("https://en.wikipedia.org/wiki/Ownership"));
+        assert!(ok("https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html"));
+        assert!(ok("https://developer.apple.com/documentation/swift"));
+        assert!(ok("https://www.google.com/search?q=rust+ownership"));
+        assert!(!ok("https://www.google.com/search?q=rust+ownership+hunter2"), "query dropped: not a search any more");
+        assert!(!ok("https://evil.en.wikipedia.org/wiki/Ownership"), "no subdomains");
+        assert!(!ok("https://en.wikipedia.org/w/Ownership"), "only article paths");
+        assert!(!ok("https://developer.apple.com/news/"));
+        assert!(!ok("https://docs.rs/x/1234567/y"), "a run of 6 digits");
+        assert!(!ok("https://docs.rs/deadbeefcafe12/y"), "hex-looking");
+        assert!(!ok("https://docs.rs/aGVsbG8gd29ybGQ1/y"), "base64-looking");
+        // Redirectors are refused outright, allowlisted or not.
+        for u in ["https://www.google.com/url?q=https://evil.example", "https://docs.rs/redirect/x", "https://e.example/out/x", "https://e.example/l/x",
+            "https://e.example/amp/x", "https://e.example/p?url=https%3A%2F%2Fevil", "https://e.example/p?u=x", "https://www.google.com/search?q=http://evil"] {
+            assert_eq!(lesson_url(u, topic, ""), None, "{u}");
+        }
     }
 
     #[test]
@@ -2384,7 +2482,6 @@ mod tests {
         let (_, j) = started(&mut t, Kind::Topic);
         let _ = turn(&mut t, 100.0, &j, r#"{"say":"Q","question":"Who?","plan":["owner"]}"#);
         let j = answer(&mut t, 200.0, "me");
-        t.lesson.as_mut().unwrap().hosts.push("doc.rust-lang.org".into());
         let _ = turn(&mut t, 300.0, &j, r#"{"say":"Read.","open":{"url":"https://doc.rust-lang.org/book/"}}"#);
         assert!(t.on_hook(310.0, &Hook::Answer { text: "room talk".into() }).is_empty());
         assert!(!t.lesson.as_ref().unwrap().history.iter().any(|(_, a)| a.contains("room talk")));

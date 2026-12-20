@@ -101,6 +101,9 @@ pub struct Screen {
     /// The front window's title, when the app sends it (otherwise the `AXWindow` element's label is used).
     #[serde(default)]
     pub window_title: Option<String>,
+    /// With `ax: true`: the front window's frame (global points), when the app reports it.
+    #[serde(default)]
+    pub window_frame: Option<Rect>,
     /// The front window's document (`AXDocument`, a `file://` URL), when the app exposes one. A code lesson opens
     /// files only in its folder.
     #[serde(default)]
@@ -484,23 +487,36 @@ pub fn parse_marks(v: &Value, img_w: f64, img_h: f64) -> Vec<Mark> {
 /// The id suffix of Look's text-only glance.
 const AX_SUFFIX: &str = "-ax";
 
-/// The element an answer names when the model drew no mark: the longest label (3+ letters, not the window) that
-/// appears in `say` as whole words, on the captured display. A box in global points.
-pub fn named_element(say: &str, els: &[Element], d: Rect) -> Option<Mark> {
+/// The element an answer names when the model drew no mark: a label (3+ letters, not the window) that appears in
+/// `say` as whole words, in a sentence that does not deny it ("no", "not", "isn't", "can't find", "don't see"), on the
+/// captured display. Labels the question also names come first, then the longest. Two candidates as good as each
+/// other: no box. A box in global points.
+pub fn named_element(say: &str, question: &str, els: &[Element], d: Rect) -> Option<Mark> {
     let words = |t: &str| format!(" {} ", crate::apps::normalize(t));
-    let said = words(say);
+    const DENY: &[&str] = &[" no ", " not ", " isnt ", " arent ", " cant find ", " cannot find ", " couldnt find ", " dont see ", " cant see ", " doesnt ", " nothing ", " none "];
+    let sentences: Vec<String> = say.split(['.', '!', '?', ';', '\n']).map(words).collect();
+    let asked = words(question);
     let on_display = |r: Rect| {
         let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
         r.w > 0.0 && r.h > 0.0 && cx >= d.x && cx < d.x + d.w && cy >= d.y && cy < d.y + d.h && r.w * r.h < d.w * d.h / 4.0
     };
-    els.iter()
+    let cands: Vec<(&Element, bool, usize)> = els
+        .iter()
         .filter(|e| e.role != "AXWindow" && !e.secure && on_display(e.frame))
-        .filter(|e| {
+        .filter_map(|e| {
             let l = words(&e.label);
-            l.trim().chars().filter(|c| c.is_alphanumeric()).count() >= 3 && said.contains(&l)
+            let named = l.trim().chars().filter(|c| c.is_alphanumeric()).count() >= 3
+                && sentences.iter().any(|s| s.contains(&l) && !DENY.iter().any(|n| s.contains(n)));
+            named.then(|| (e, asked.contains(&l), e.label.chars().count()))
         })
-        .max_by_key(|e| e.label.chars().count())
-        .map(|e| Mark { kind: MarkKind::Rect, x: e.frame.x, y: e.frame.y, w: e.frame.w, h: e.frame.h, text: None })
+        .collect();
+    let best = cands.iter().map(|c| (c.1, c.2)).max()?;
+    let mut top = cands.iter().filter(|c| (c.1, c.2) == best);
+    let (e, ..) = top.next()?;
+    if top.next().is_some() {
+        return None;
+    }
+    Some(Mark { kind: MarkKind::Rect, x: e.frame.x, y: e.frame.y, w: e.frame.w, h: e.frame.h, text: None })
 }
 
 /// Parses the model's whole answer. Tolerates prose or code fences around the JSON object.
@@ -853,7 +869,7 @@ impl Look {
                     r.marks = Some(a.marks.iter().map(|m| to_points(m, w, h, d)).collect());
                 }
                 if !r.ink_sent && r.marks.as_ref().is_some_and(Vec::is_empty) {
-                    if let Some(m) = named_element(&a.say, &r.ax, d) {
+                    if let Some(m) = named_element(&a.say, r.asked.as_deref().unwrap_or(&r.question), &r.ax, d) {
                         r.marks = Some(vec![m]);
                     }
                 }
@@ -1150,9 +1166,21 @@ mod tests {
         assert_eq!((ink.len(), ink[0].kind, ink[0].x), (1, MarkKind::Rect, 200.0));
         // Nothing named: no mark; off-display or window elements never count.
         let d = Rect { x: 0.0, y: 0.0, w: 1280.0, h: 800.0 };
-        assert_eq!(named_element("Nothing like that here.", &g.elements, d), None);
-        assert_eq!(named_element("Turn it off.", &g.elements, d), None);
-        assert_eq!(named_element("This is Slack.", &g.elements, d), None);
+        let q = "where is the tako mexican chat";
+        assert_eq!(named_element("Nothing like that here.", q, &g.elements, d), None);
+        assert_eq!(named_element("Turn it off.", q, &g.elements, d), None);
+        assert_eq!(named_element("This is Slack.", q, &g.elements, d), None);
+        // Denied in its sentence: no box.
+        for say in ["There is no Tako Mexican chat here.", "I can't find Tako Mexican.", "I don't see Tako Mexican on screen.", "Tako Mexican isn't open."] {
+            assert_eq!(named_element(say, q, &g.elements, d), None, "{say}");
+        }
+        // The label the question names wins over a longer one; two as good as each other: no box.
+        let mut els = g.elements.clone();
+        els.push(el("e5", "AXButton", "Tako Mexican Settings", 400.0));
+        let m = named_element("Tako Mexican is above Tako Mexican Settings.", q, &els, d).unwrap();
+        assert_eq!(m.x, 200.0);
+        els.push(el("e6", "AXRow", "Tako Mexican", 600.0));
+        assert_eq!(named_element("Tako Mexican is in the sidebar.", q, &els, d), None, "two rows with the same label");
     }
 
     #[test]

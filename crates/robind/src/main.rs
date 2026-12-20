@@ -973,11 +973,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     // "Robin, forget Prashant": a click-only card first (Enter or Esc meant for an app never forgets).
                     let found = b.contacts.as_ref().and_then(|c| c.find(&name));
                     let text = match &found {
-                        Some(n) => format!("Forget {n}? Robin will no longer know when you talked."),
+                        Some((n, from)) => format!("Forget {n} ({from})? Robin will no longer know when you talked."),
                         None => "Robin doesn\u{2019}t remember anyone by that name.".to_string(),
                     };
                     match found {
-                        Some(n) => {
+                        Some((n, _)) => {
                             let id = format!("cf{}", (now_ms() as u64) % 1_000_000);
                             if let Some((old, _)) = b.forget_card.replace((id.clone(), n)) {
                                 queue.push_back(Out::Send(robind::ipc::Outgoing::DismissChoice { id: old }));
@@ -1147,6 +1147,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         engine.set_notify_follow(b.notify.follow_open(now_ms()));
         engine.set_guide(b.guide.mode());
         engine.set_teach(b.teach.mode());
+        engine.set_last_task_end(b.hands.last_ended_at());
+        engine.set_front_app(b.front.as_deref());
         if std::mem::take(&mut b.names_dirty) {
             engine.set_known_names(b.contacts.as_ref().map(Contacts::names).unwrap_or_default());
         }

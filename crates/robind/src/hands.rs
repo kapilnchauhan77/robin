@@ -858,6 +858,11 @@ impl Hands {
         }
     }
 
+    /// When the last task ended (the engine lets a correction refine it for a short while).
+    pub fn last_ended_at(&self) -> Option<f64> {
+        self.last.as_ref().map(|l| l.2)
+    }
+
     /// People and chats matching the next task's goal (contacts.rs), for the planner only.
     pub fn set_people(&mut self, people: Vec<String>) {
         self.people = people;

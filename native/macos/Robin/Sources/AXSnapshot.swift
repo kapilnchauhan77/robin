@@ -22,6 +22,8 @@ struct AXWalk: @unchecked Sendable {
     /// The front window's document (`AXDocument`, a file URL) when the app exposes one: a code lesson opens files only
     /// in its folder.
     var document: String?
+    /// The front window's frame (global points): a chat's sidebar is read only inside its left part.
+    var frame: CGRect?
 }
 
 /// The element references of the latest snapshot (taken by a `capture_screen` with `ax: true`).
@@ -216,7 +218,7 @@ enum AXSnapshot {
         out.title = AXu.string(win, kAXTitleAttribute).map { String($0.prefix(120)) }
         out.document = AXu.string(win, kAXDocumentAttribute).flatMap { $0.hasPrefix("file://") ? String($0.prefix(1024)) : nil }
         var visible = display
-        if let wf = AXu.frame(win) { visible = display.intersection(wf) }
+        if let wf = AXu.frame(win) { visible = display.intersection(wf); out.frame = wf }
         guard !visible.isNull, visible.width > 1, visible.height > 1 else { out.empty = "off_display"; return out }
         let deadline = t0 + budget
         var cands: [Cand] = []
@@ -259,8 +261,8 @@ enum AXSnapshot {
                 "enabled": c.a.enabled, "focused": c.a.focused,
             ]
             if secure { row["secure"] = true }
-            if c.a.selected { row["selected"] = true }
             else if textRoles.contains(c.a.role), let v = c.a.value { row["value"] = String(v.prefix(200)) }
+            if c.a.selected { row["selected"] = true }
             out.elements.append(row)
             out.entries[id] = AXEntry(el: c.el, role: c.a.role, secure: secure, frame: f)
         }

@@ -89,9 +89,14 @@ pub fn from_screen(sc: &Screen) -> Option<Seen> {
     let title = sc.window_title.as_deref().map(str::trim).filter(|t| !t.is_empty()).or_else(|| {
         sc.elements.iter().find(|e| e.role == "AXWindow").map(|e| e.label.trim()).filter(|t| !t.is_empty())
     });
+    // The open chat: a selected row inside the sidebar, the left 40% of the window (a selected message in the chat
+    // area is never a name).
+    let win = sc.window_frame;
     let selected = || {
+        let w = win.filter(|w| w.w > 0.0)?;
         sc.elements
             .iter()
+            .filter(|e| e.frame.x + e.frame.w / 2.0 < w.x + 0.4 * w.w && e.frame.x >= w.x)
             .find(|e| e.selected && matches!(e.role.as_str(), "AXRow" | "AXCell"))
             .and_then(|e| e.label.split([',', '\n']).next())
             .and_then(plain)
@@ -116,9 +121,6 @@ pub fn from_screen(sc: &Screen) -> Option<Seen> {
             } else {
                 return None;
             };
-            if kind == Kind::Group {
-                return seen(name.trim().chars().take(MAX_NAME).collect(), kind).filter(|s| !s.name.is_empty() && !s.name.contains(':'));
-            }
             seen(plain(name)?, kind)
         }
         "Microsoft Teams" | "Microsoft Teams (work or school)" | "Microsoft Teams classic" => {
@@ -191,6 +193,8 @@ pub struct Contacts {
     rows: BTreeMap<(String, String), Row>,
     /// Person names from `graph.json`, normalised (read only).
     known: Vec<String>,
+    /// Names the user told Robin to forget (normalised, `forgotten.json`): never taken from `graph.json` again.
+    forgotten: Vec<String>,
     dirty: bool,
     last_write: Option<f64>,
 }
@@ -228,7 +232,10 @@ impl Contacts {
     /// Reads what is stored: the interactions (the source), then `contacts.json` for later `last_seen` times, then
     /// `graph.json`'s Person names. A missing or broken file reads as empty.
     pub fn open(dir: PathBuf) -> Self {
-        let mut c = Contacts { dir, rows: BTreeMap::new(), known: vec![], dirty: false, last_write: None };
+        let mut c = Contacts { dir, rows: BTreeMap::new(), known: vec![], forgotten: vec![], dirty: false, last_write: None };
+        if let Ok(f) = fs::read_to_string(c.dir.join("forgotten.json")) {
+            c.forgotten = serde_json::from_str(&f).unwrap_or_default();
+        }
         if let Ok(text) = fs::read_to_string(c.dir.join("interactions.jsonl")) {
             for v in text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
                 let (Some(name), Some(kind), Some(app), Some(t)) =
@@ -255,7 +262,7 @@ impl Contacts {
                 .flatten()
                 .filter(|e| e["type"] == "Person")
                 .filter_map(|e| e["properties"]["name"].as_str().map(normalize))
-                .filter(|n| !n.is_empty())
+                .filter(|n| !n.is_empty() && !c.forgotten.contains(n))
                 .collect();
         }
         c
@@ -384,18 +391,42 @@ impl Contacts {
         out
     }
 
-    /// The stored spelling of a remembered name, for the forget card.
-    pub fn find(&self, name: &str) -> Option<String> {
+    /// A remembered name for the forget card: its stored spelling and where it came from ("seen in Slack and
+    /// WhatsApp", "from your notes in graph.json").
+    pub fn find(&self, name: &str) -> Option<(String, String)> {
         let n = normalize(name);
-        self.rows.values().find(|r| normalize(&r.name) == n).map(|r| r.name.clone())
+        let rows: Vec<&Row> = self.rows.values().filter(|r| normalize(&r.name) == n).collect();
+        let notes = self.known.contains(&n);
+        let apps: Vec<&str> = rows.iter().map(|r| r.app.as_str()).collect();
+        let shown = rows.first().map_or_else(|| name.trim().to_string(), |r| r.name.clone());
+        let from = match (apps.is_empty(), notes) {
+            (true, false) => return None,
+            (true, true) => "from your notes in graph.json".to_string(),
+            (false, false) => format!("seen in {}", apps.join(" and ")),
+            (false, true) => format!("seen in {}, and in your notes in graph.json", apps.join(" and ")),
+        };
+        Some((shown, from))
     }
 
-    /// Removes the name from `contacts.json` and `interactions.jsonl` (both rewritten). Returns the rows removed.
+    /// Removes the name from `contacts.json` and `interactions.jsonl` (both rewritten) and adds it to
+    /// `forgotten.json`, which hides it in `graph.json` (never written) from now on. Returns the rows removed.
     pub fn forget(&mut self, now: f64, name: &str) -> std::io::Result<usize> {
         let n = normalize(name);
         let before = self.rows.len();
         self.rows.retain(|(k, _), _| *k != n);
         let removed = before - self.rows.len();
+        self.known.retain(|k| *k != n);
+        if !self.forgotten.contains(&n) {
+            self.forgotten.push(n.clone());
+        }
+        private_dir(&self.dir)?;
+        let tmp = self.dir.join(".forgotten.json.tmp");
+        {
+            let mut f = open_private(&tmp, false)?;
+            f.write_all(serde_json::to_string(&self.forgotten).unwrap_or_default().as_bytes())?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, self.dir.join("forgotten.json"))?;
         let path = self.dir.join("interactions.jsonl");
         if let Ok(text) = fs::read_to_string(&path) {
             let keep: String = text
@@ -445,19 +476,35 @@ mod tests {
         assert_eq!(s("Microsoft Teams", "Chat | Prashant | Microsoft Teams").map(|x| x.name), Some("Prashant".into()));
         assert_eq!(s("Mail", "Inbox – 3 messages"), None, "mail is never read");
         assert_eq!(s("Safari", "Prashant (DM) - Acme - Slack"), None);
-        // WhatsApp: the selected row, only its first part, and never a message-like label.
+        assert_eq!(s("Slack", "Asha, Kunal (DM) - Acme - Slack").map(|x| (x.name, x.kind)), Some(("Asha, Kunal".into(), Kind::Group)));
+        assert_eq!(s("Slack", "Are you coming tonight? I booked it (DM) - Acme - Slack"), None, "group names pass the plain-name check");
+        // WhatsApp: the selected row in the sidebar, only its first part, and never a message-like label.
+        let frame = |x: f64, w: f64| crate::look::Rect { x, y: 100.0, w, h: 40.0 };
         let mut w = shot("WhatsApp", "WhatsApp");
+        w.window_frame = Some(crate::look::Rect { x: 0.0, y: 0.0, w: 1000.0, h: 800.0 });
         w.elements = vec![
-            Element { id: "e1".into(), role: "AXRow".into(), label: "Tako Mexican, Prashant: see you at 7, 10:32".into(), selected: true, ..Default::default() },
-            Element { id: "e2".into(), role: "AXRow".into(), label: "Mom".into(), ..Default::default() },
+            Element { id: "e1".into(), role: "AXRow".into(), label: "Tako Mexican, Prashant: see you at 7, 10:32".into(), selected: true, frame: frame(0.0, 300.0), ..Default::default() },
+            Element { id: "e2".into(), role: "AXRow".into(), label: "Mom".into(), frame: frame(0.0, 300.0), ..Default::default() },
         ];
         assert_eq!(from_screen(&w).map(|x| x.name), Some("Tako Mexican".into()));
         w.elements[0].label = "Are you coming tonight? I booked the table at 7".into();
+        assert_eq!(from_screen(&w), None);
+        // A selected message in the chat area: not a name, however plain it looks.
+        w.elements[0].label = "Sure thing, see you".into();
+        w.elements[0].frame = frame(420.0, 560.0);
+        assert_eq!(from_screen(&w), None);
+        // No window frame: nothing.
+        w.elements[0].frame = frame(0.0, 300.0);
+        assert!(from_screen(&w).is_some());
+        w.window_frame = None;
         assert_eq!(from_screen(&w), None);
     }
 
     fn tmp() -> tempfile::TempDir {
         tempfile::Builder::new().prefix("history").tempdir().unwrap()
+    }
+    fn dir_g(d: &tempfile::TempDir) -> PathBuf {
+        d.path().join("h")
     }
     fn seen(name: &str, app: &str) -> Seen {
         Seen { name: name.into(), kind: Kind::Person, app: app.into() }
@@ -529,13 +576,23 @@ mod tests {
         c.record(t0, &seen("Prashant", "Slack")).unwrap();
         c.record(t0 + DAY, &seen("Prashant", "WhatsApp")).unwrap();
         c.record(t0 + DAY, &seen("Kunal", "Slack")).unwrap();
-        assert_eq!(c.find("prashant").as_deref(), Some("Prashant"));
+        assert_eq!(c.find("prashant"), Some(("Prashant".into(), "seen in Slack and WhatsApp".into())));
         assert_eq!(c.forget(t0 + DAY + 1.0, "prashant").unwrap(), 2);
         let jl = fs::read_to_string(dir.join("interactions.jsonl")).unwrap();
         let cj = fs::read_to_string(dir.join("contacts.json")).unwrap();
         assert!(!jl.contains("Prashant") && !cj.contains("Prashant") && jl.contains("Kunal") && cj.contains("Kunal"));
         assert!(Contacts::open(dir).find("Prashant").is_none(), "gone after a restart too");
         assert_eq!(forget_cmd("forget prashant").as_deref(), Some("prashant"));
+        // A name only in graph.json: the card says so; forgetting it hides it from then on (graph.json untouched).
+        fs::write(dir_g(&d).join("graph.json"), r#"{"entities":[{"id":"p1","type":"Person","properties":{"name":"Asha Rao"}}]}"#).unwrap();
+        let mut c = Contacts::open(dir_g(&d));
+        assert_eq!(c.find("Asha Rao"), Some(("Asha Rao".into(), "from your notes in graph.json".into())));
+        c.forget(t0 + 2.0 * DAY, "Asha Rao").unwrap();
+        let c = Contacts::open(dir_g(&d));
+        assert!(c.find("asha rao").is_none() && !c.names().contains(&"asha rao".to_string()) && c.lookup("open asha").is_empty());
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(dir_g(&d).join("forgotten.json")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(fs::read_to_string(dir_g(&d).join("graph.json")).unwrap().contains("Asha Rao"));
         // An eval run records nothing.
         assert!(Contacts::start(false, Some(d.path().join("eval"))).is_none());
         assert!(Contacts::start(true, Some(d.path().join("h"))).is_some());

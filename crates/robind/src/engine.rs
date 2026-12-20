@@ -16,8 +16,12 @@ pub const PENDING_TIMEOUT_MS: f64 = 30_000.0;
 const EPS: f64 = 0.5;
 /// How long an error label stays up.
 const ERROR_MS: f64 = 2500.0;
-/// A correction ("no, it's right there") re-plans the last task for this long after it started.
+/// A correction said with the wake word refines the last task for this long after it ended.
 const CORRECTION_MS: f64 = 5.0 * 60_000.0;
+/// Without the wake word, only this long after it ended.
+const UNNAMED_CORRECTION_MS: f64 = 60_000.0;
+/// Apps whose "open X" means a chat.
+const CHAT_APPS: &[&str] = &["Slack", "Microsoft Teams", "WhatsApp", "Messages", "Discord", "Telegram", "Signal"];
 
 fn title_case(s: &str) -> String {
     s.split_whitespace()
@@ -139,8 +143,12 @@ pub struct Engine {
     teach: crate::teach::Mode,
     /// People and chats the user talks with (contacts.rs), normalised: "open Prashant" is a chat, not an app.
     known_names: Vec<String>,
-    /// When the last task started: a correction ("no, it's right there") soon after goes to a new plan (G4).
-    last_task_at: Option<f64>,
+    /// When the last task ended (hands.rs): a correction ("no, it's right there") soon after goes to a new plan (G4).
+    last_task_end: Option<f64>,
+    /// A dismissal ("thanks", "stop it") since the last task: no correction without the wake word.
+    dismissed: bool,
+    /// The front app is a chat app (Slack, Teams, WhatsApp…): "open X" with an unknown X is a chat there.
+    front_chat: bool,
 }
 
 /// What Robin can do now: said when a final text for Robin asks for nothing it knows.
@@ -312,13 +320,28 @@ impl Engine {
             index, utt: None, max_utt: None, follow: Follow::default(), idle_at: None, pending: HashMap::new(),
             finished: Vec::new(), next_id: 0, wake_follow_until: None, look_busy: false, drawing: false,
             board_labels: Vec::new(), talk_chain: 0, hands: crate::hands::Mode::Idle,
-            notify_follow: false, guide: crate::guide::Mode::Idle, teach: crate::teach::Mode::Idle, known_names: vec![], last_task_at: None,
+            notify_follow: false, guide: crate::guide::Mode::Idle, teach: crate::teach::Mode::Idle, known_names: vec![], last_task_end: None, dismissed: false, front_chat: false,
         }
     }
 
     /// A task runs, waits for an OK or is paused: short replies ("yes", "go on", "stop") are for it.
     pub fn set_hands(&mut self, mode: crate::hands::Mode) {
         self.hands = mode;
+    }
+
+    /// When the last Hands task ended (corrections refine it for a short while).
+    pub fn set_last_task_end(&mut self, at: Option<f64>) {
+        self.last_task_end = at;
+    }
+
+    /// The front app's name: in a chat app "open X" opens the chat X.
+    pub fn set_front_app(&mut self, app: Option<&str>) {
+        self.front_chat = app.is_some_and(|a| CHAT_APPS.contains(&a));
+    }
+
+    /// A task runs, or ended within `ms`: a correction may refine it.
+    fn task_recent(&self, now: f64, ms: f64) -> bool {
+        self.hands != crate::hands::Mode::Idle || self.last_task_end.is_some_and(|e| now - e <= ms)
     }
 
     /// What the demo guide runner is doing: its short replies need no wake word while it waits or is paused.
@@ -475,7 +498,7 @@ impl Engine {
         let wake_rest = find_wake(&t.text).or_else(|| {
             let r = crate::attention::trailing_wake(&t.text).filter(|_| t.is_final && !tells_about_robin(&t.text))?;
             let ok = grammar::parse(&r).is_some() || crate::hands::task_goal(&r, true).is_some() || crate::teach::start(&r).is_some()
-                || (crate::attention::is_correction(&r) && self.last_task_at.is_some_and(|at| now - at <= CORRECTION_MS));
+                || (crate::attention::is_correction(&r) && !crate::look::is_dismissal(&r) && self.task_recent(now, CORRECTION_MS));
             ok.then_some(r)
         });
         // The window may open while the speaker is already talking (Robin answered mid-sentence): an utterance that
@@ -512,6 +535,7 @@ impl Engine {
         // Look (a question) and the drawing did not take it. Without the wake word (follow-up window or
         // conversation) the verb must come first and no question may be running.
         let mut open_goal = false;
+        let mut untrusted = false;
         let task = {
             let u = self.utt.as_ref().unwrap();
             let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
@@ -526,31 +550,44 @@ impl Engine {
                 Some(_) if grammar::parse(&cmd).and_then(|p| grammar::resolve(&p, &mut self.index)).is_some() => None,
                 g => g,
             };
-            // "Robin, open the Tako Mexican chat", "Robin, open Prashant": not an app, so a task finds it (G1).
+            // "Robin, open the Tako Mexican chat", "Robin, open Prashant": not an app, so a task finds it (G1). Only a
+            // target that names a chat, a remembered person or chat, or any name while a chat app is in front; "open
+            // Frobnicator" elsewhere keeps the "No app called" card. A loose app match gives way only to a remembered name.
+            let known = |t: &str| {
+                t.split_whitespace().filter(|w| w.len() >= 3 && *w != "the").any(|w| self.known_names.iter().any(|n| n.split_whitespace().any(|x| x == w)))
+            };
             let open_target = t.is_final && named && !self.drawing && self.teach == crate::teach::Mode::Idle && board.is_none() && !u.acted
                 && !u.about_robin && task.is_none() && crate::diagram::trigger::parse(&cmd).is_none()
                 && grammar::parse(&cmd).is_some_and(|p| {
                     p.verb == grammar::Verb::Open
                         && match grammar::resolve(&p, &mut self.index) {
-                            None => true,
-                            Some(r) => !r.is_exact() && p.targets.iter().any(|t| self.known_names.iter().any(|n| t.split_whitespace().any(|w| n.split_whitespace().any(|x| x == w)))),
+                            None => self.front_chat || p.targets.iter().any(|t| grammar::names_conversation(t) || known(t)),
+                            Some(r) => !r.is_exact() && p.targets.iter().any(|t| known(t)),
                         }
                 });
-            // "No, it's right there": soon after a task, with the name or in the follow-up window, a new plan with
-            // the previous task as context (hands.rs passes it to the planner).
+            // "No, it's right there": a new plan with the previous task as context (hands.rs passes it to the planner).
+            // With the wake word: while a task runs or up to 5 minutes after it. Without: only up to 60 s after, never
+            // after a dismissal, and as untrusted words (effects need the OK).
+            let by_name = wake_rest.is_some() || u.wake_follow;
             let correction = t.is_final && (named || u.follow_ok || u.talking) && !self.drawing && self.teach == crate::teach::Mode::Idle
-                && board.is_none() && !u.acted && !u.about_robin && task.is_none()
-                && self.last_task_at.is_some_and(|at| now - at <= CORRECTION_MS) && crate::attention::is_correction(&cmd);
+                && board.is_none() && !u.acted && !u.about_robin && task.is_none() && !crate::look::is_dismissal(&cmd)
+                && crate::attention::is_correction(&cmd)
+                && if by_name { self.task_recent(now, CORRECTION_MS) } else { !self.dismissed && self.task_recent(now, UNNAMED_CORRECTION_MS) };
             if open_target {
                 open_goal = true;
                 Some(cmd.trim_start_matches("please ").to_string())
             } else if correction {
                 open_goal = true;
+                untrusted = !by_name;
                 Some(cmd.clone())
             } else {
                 task
             }
         };
+        // "No thanks, that's all", said to anyone: no correction without the wake word until the next task.
+        if t.is_final && crate::look::is_dismissal(&wake_rest.clone().unwrap_or_else(|| norm.clone())) {
+            self.dismissed = true;
+        }
         let u = self.utt.as_mut().unwrap();
         if u.closed {
             return out;
@@ -889,11 +926,13 @@ impl Engine {
             self.talk_chain = 0;
             self.idle_at = None;
             let goal = crate::hands::raw_goal(&t.text, &goal);
-            self.last_task_at = Some(now);
-            out.push(Out::Hands(crate::hands::Hook::Start { utt: u.id, goal, speech_end: t.t_speech_end, trust: Default::default() }));
+            self.dismissed = false;
+            let trust = if untrusted { crate::hands::Trust::Untrusted } else { crate::hands::Trust::User };
+            out.push(Out::Hands(crate::hands::Hook::Start { utt: u.id, goal, speech_end: t.t_speech_end, trust }));
         } else if open && crate::look::is_dismissal(&said) {
             // "Robin, thanks" / "Robin, stop it": clear what is on screen, take no screenshot.
             u.acted = true;
+            self.dismissed = true;
             self.follow.end_talk();
             presence(&mut out, &mut self.idle_at, PresenceState::Idle, None);
             out.push(Out::Look(crate::look::Hook::Clear));
@@ -1465,36 +1504,76 @@ mod tests {
 
     #[test]
     fn the_name_at_the_end_and_corrections_after_a_task() {
-        // The live traces.
+        use crate::hands::{Hook as H, Trust};
+        let start = |o: &[Out]| hands_hooks(o).iter().find_map(|h| if let H::Start { goal, trust, .. } = h { Some((goal.clone(), *trust)) } else { None });
+        // The live trace: the name after a restart.
         let mut e = eng();
         let o = e.on_transcript(0.0, &tr(1, "open his chat Robin, open his chat", true, Some(0.0), 0.0));
         assert_eq!(goal(&o).as_deref(), Some("open his chat"));
-        let o = e.on_transcript(30_000.0, &tr(2, "No, Mexican is right there on the screen, Robin.", true, Some(30_000.0), 30_000.0));
-        assert_eq!(goal(&o).as_deref(), Some("No, Mexican is right there on the screen"));
-        // In the follow-up window a correction needs no name.
+        // The task ended; a named correction refines it, as the user's words.
+        e.set_last_task_end(Some(20_000.0));
+        let o = e.on_transcript(30_000.0, &tr(2, "No, it's right there, Robin.", true, Some(30_000.0), 30_000.0));
+        assert_eq!(start(&o), Some(("No, it's right there".into(), Trust::User)));
+        // In the follow-up window a correction needs no name, but runs untrusted (effects need the OK).
+        e.set_last_task_end(Some(31_000.0));
         let o = e.on_transcript(32_000.0, &tr(3, "No, the one at the top.", true, Some(32_000.0), 32_000.0));
-        assert_eq!(goal(&o).as_deref(), Some("No, the one at the top"));
-        // Talk that ends with the name is not a command; a correction long after a task is not one either.
+        assert_eq!(start(&o), Some(("No, the one at the top".into(), Trust::Untrusted)));
+        // Not corrections: refusals and thanks.
+        for (n, line) in ["No thanks, that's all.", "No, I don't think so."].iter().enumerate() {
+            e.set_last_task_end(Some(40_000.0 + n as f64));
+            let o = e.on_transcript(41_000.0 + n as f64 * 100.0, &tr(4 + n as i64, line, true, Some(41_000.0), 41_000.0));
+            assert!(goal(&o).is_none(), "{line}");
+        }
+        // After a dismissal (said to anyone), no unnamed correction until the next task.
+        for (dismiss, starts) in [(true, false), (false, true)] {
+            let mut e = eng();
+            e.set_last_task_end(Some(0.0));
+            assert_eq!(actions(&e.on_transcript(1000.0, &tr(1, "Robin, open Calculator.", true, Some(1000.0), 1000.0))).len(), 1);
+            if dismiss {
+                e.on_transcript(2000.0, &tr(2, "No thanks, that's all.", true, Some(2000.0), 2000.0));
+            }
+            let o = e.on_transcript(3000.0, &tr(3, "No, the one at the top.", true, Some(3000.0), 3000.0));
+            assert_eq!(goal(&o).is_some(), starts, "dismissed: {dismiss}");
+        }
+        for (ended, starts) in [(0.0, false), (30_000.0, true)] {
+            let mut e = eng();
+            e.set_last_task_end(Some(ended));
+            assert_eq!(actions(&e.on_transcript(60_000.0, &tr(1, "Robin, open Calculator.", true, Some(60_000.0), 60_000.0))).len(), 1);
+            let o = e.on_transcript(61_000.0, &tr(2, "No, the one at the top.", true, Some(61_000.0), 61_000.0));
+            assert_eq!(goal(&o).is_some(), starts, "ended at {ended}");
+        }
+        // Talk that ends with the name, no break before it or too long: not addressed.
         let mut e = eng();
-        let o = e.on_transcript(0.0, &tr(1, "I had lunch with Robin.", true, Some(0.0), 0.0));
-        assert!(goal(&o).is_none() && actions(&o).is_empty());
-        let o = e.on_transcript(1000.0, &tr(2, "No, it was great, Robin.", true, Some(1000.0), 1000.0));
-        assert!(o.iter().all(|x| !matches!(x, Out::Hands(_) | Out::Look(_))), "{o:?}");
+        for (n, line) in ["I had lunch with Robin.", "No, it was great, Robin.", "open the door, Robin", "no Mexican is right there on the screen now, Robin."].iter().enumerate() {
+            let o = e.on_transcript(n as f64 * 10_000.0, &tr(n as i64 + 1, line, true, Some(0.0), 0.0));
+            assert!(goal(&o).is_none() && actions(&o).is_empty(), "{line}: {o:?}");
+        }
         // The name at the end still runs an app command.
-        let o = e.on_transcript(20_000.0, &tr(3, "open Calculator, Robin", true, Some(20_000.0), 20_000.0));
+        let o = e.on_transcript(90_000.0, &tr(9, "open Calculator, Robin", true, Some(90_000.0), 90_000.0));
         assert_eq!(actions(&o).len(), 1);
     }
 
     #[test]
     fn open_a_chat_or_unknown_name_goes_to_a_task_not_nowhere() {
         // The live traces: each of these was dropped as no_app.
-        for (n, line) in ["Robin, open Tako Mexican chat.", "Robin, open Tako Mexican na group chat.", "Robin open Prashant chat.", "Robin open his chat.", "Robin, open Frobnicator."].iter().enumerate() {
+        for (n, line) in ["Robin, open Tako Mexican chat.", "Robin, open Tako Mexican na group chat.", "Robin open Prashant chat.", "Robin open his chat."].iter().enumerate() {
             let mut e = eng();
             let o = e.on_transcript(n as f64, &tr(1, line, true, Some(0.0), 0.0));
             assert!(actions(&o).is_empty(), "{line}");
             let g = goal(&o).unwrap_or_else(|| panic!("{line}"));
             assert!(g.starts_with("open"), "{g}");
         }
+        // An unknown name that is no chat keeps the card; in front of a chat app, or a remembered name, it is a task.
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "Robin, open Frobnicator.", true, Some(0.0), 0.0));
+        assert!(goal(&o).is_none());
+        assert_eq!(last_presence(&o), (PresenceState::Error, Some("No app called Frobnicator".into())));
+        let mut e = eng();
+        e.set_known_names(vec!["prashant".into()]);
+        assert_eq!(goal(&e.on_transcript(0.0, &tr(1, "Robin, open Prashant.", true, Some(0.0), 0.0))).as_deref(), Some("open Prashant"));
+        let mut e = eng();
+        e.set_front_app(Some("Slack"));
+        assert_eq!(goal(&e.on_transcript(0.0, &tr(1, "Robin, open Kunal.", true, Some(0.0), 0.0))).as_deref(), Some("open Kunal"));
         // The user's spelling is kept.
         let mut e = eng();
         assert_eq!(goal(&e.on_transcript(0.0, &tr(1, "Robin, open Tako Mexican chat.", true, Some(0.0), 0.0))).as_deref(), Some("open Tako Mexican chat"));
@@ -2461,6 +2540,20 @@ mod tests {
         e.set_teach(Mode::Idle);
         assert!(teach_hooks(&e.on_transcript(7000.0, &tr(9, "The owner frees it.", true, Some(7000.0), 7000.0))).is_empty());
         assert!(goal(&e.on_transcript(8000.0, &tr(10, "Robin, delete the reference.", true, Some(8000.0), 8000.0))).is_some());
+    }
+
+    #[test]
+    fn explain_this_to_me_is_a_question_for_look_not_a_lesson() {
+        use crate::teach::{Hook as T, Kind};
+        for (n, line) in ["Robin, explain this to me.", "Robin, explain this error to me.", "Robin, explain what this does to me.", "Robin, help me understand the error.", "Robin, teach me how this works."].iter().enumerate() {
+            let mut e = eng();
+            let o = e.on_transcript(n as f64, &tr(1, line, true, Some(0.0), 0.0));
+            assert!(teach_hooks(&o).is_empty(), "{line}");
+            assert!(o.iter().any(|x| matches!(x, Out::Look(crate::look::Hook::Ask { .. }))), "{line}: {o:?}");
+        }
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "Robin, explain recursion to me.", true, Some(0.0), 0.0));
+        assert_eq!(teach_hooks(&o), vec![&T::Start { kind: Kind::Topic, topic: "recursion".into(), socratic: false }]);
     }
 
     #[test]

@@ -263,7 +263,7 @@ const BEYOND_SCREEN: &[&str] = &[
 /// recogniser heard "unread"), and nothing pointing at the screen ("this email"), the request goes to Hands.
 const SOURCE_NOUNS: &[&str] = &["mail", "email", "emails", "mails", "inbox", "calendar", "schedule", "meetings", "reminders"];
 
-fn beyond_screen(c: &str) -> bool {
+pub fn beyond_screen(c: &str) -> bool {
     let padded = format!(" {c} ");
     if BEYOND_SCREEN.iter().any(|p| padded.contains(&format!(" {p} "))) {
         return true;

@@ -489,7 +489,7 @@ impl Engine {
             let named = wake_rest.is_some() || u.wake_follow;
             let window = (u.follow_ok || u.talking) && !self.look_busy && crate::hands::task_goal(&cmd).is_some_and(|g| cmd.starts_with(&g));
             let first = crate::hands::task_goal(&cmd).and_then(|g| g.split_whitespace().next().map(String::from)).unwrap_or_default();
-            let question = crate::look::question_shaped(&cmd, t.text.contains('?')) && first != "find";
+            let question = crate::look::question_shaped(&cmd, t.text.contains('?')) && first != "find" && !crate::look::beyond_screen(&cmd);
             let eligible = t.is_final && !self.drawing && board.is_none() && !u.acted && !u.about_robin && (named || window)
                 && !question && !crate::look::is_dismissal(&cmd) && !diagram_talk(&cmd) && !is_restart(&cmd)
                 && crate::diagram::trigger::parse(&cmd).is_none();
@@ -1374,6 +1374,17 @@ mod tests {
     }
 
     #[test]
+    fn mail_and_issue_requests_start_a_task_not_a_look() {
+        use crate::look::Hook;
+        for line in ["Robin, summarise my unread mail", "Robin, summarise my hundred email", "Robin, create an issue in my robin repo titled P4 exit test"] {
+            let mut e = eng();
+            let o = e.on_transcript(0.0, &tr(1, line, true, Some(0.0), 0.0));
+            assert!(o.iter().any(|x| matches!(x, Out::Hands(crate::hands::Hook::Start { .. }))), "{line}");
+            assert!(!looks(&o).iter().any(|h| matches!(h, Hook::Ask { question: Some(_), .. })), "{line}");
+        }
+    }
+
+    #[test]
     fn room_talk_while_looking_does_not_replace_the_question() {
         use crate::look::Hook;
         let mut e = eng();
@@ -2123,7 +2134,7 @@ mod tests {
             ("Robin, type hello world.", "type hello world"), ("Robin, can you make a new note that says milk", "make a new note that says milk"),
             ("Robin, close this window", "close this window"), ("Robin, find the invoice and open it", "find the invoice and open it"),
             ("Robin, turn on dark mode", "turn on dark mode"), ("Robin, please send this to Dana", "send this to Dana"),
-            ("Robin, rename draft.txt to final.txt.", "rename draft.txt to final.txt"), ("Robin, write milk on a new line", "write milk on a new line"),
+            ("Robin, rename draft.txt to final.txt.", "rename draft.txt to final.txt"), ("Robin, write milk on a new line", "write milk on a new line"), ("Robin, check my mail", "check my mail"),
         ] {
             let mut e = eng();
             let o = e.on_transcript(0.0, &tr(1, line, true, Some(0.0), 0.0));
@@ -2135,7 +2146,7 @@ mod tests {
         let mut e = eng();
         assert!(goal(&e.on_transcript(0.0, &tr(1, "Robin, type hello", false, Some(0.0), 0.0))).is_none());
         // questions stay with Look, commands with the grammar, board talk with the drawing, statements nowhere
-        for line in ["Robin, check my mail", "Robin, find the save button", "Robin, where is the send button", "Robin, open Notes", "Robin, close Notes", "Robin, add a box called Payments.", "Robin said type hello", "type hello world"] {
+        for line in ["Robin, find the save button", "Robin, where is the send button", "Robin, open Notes", "Robin, close Notes", "Robin, add a box called Payments.", "Robin said type hello", "type hello world"] {
             let mut e = eng();
             assert!(goal(&e.on_transcript(0.0, &tr(1, line, true, Some(0.0), 0.0))).is_none(), "{line}");
         }

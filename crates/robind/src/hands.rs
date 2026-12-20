@@ -164,7 +164,8 @@ pub fn task_goal(cmd: &str) -> Option<String> {
     let w: Vec<&str> = c.split_whitespace().collect();
     let first = *w.first()?;
     // Replies and nudges, not tasks.
-    if w.len() < 2 || !TASK_VERBS.contains(&first) || matches!(c, "go on" | "go ahead" | "go away") {
+    // A request about mail, the calendar or GitHub ("summarise my unread mail") is a task whatever its verb.
+    if w.len() < 2 || !(TASK_VERBS.contains(&first) || crate::look::beyond_screen(c)) || matches!(c, "go on" | "go ahead" | "go away") {
         return None;
     }
     match first {

@@ -59,6 +59,9 @@ pub enum Out {
     Guide(crate::guide::Hook),
     /// Teaching mode (teach.rs): "Robin, teach me …", a learner's answer or a lesson control.
     Teach(crate::teach::Hook),
+    /// Coding agents (agents.rs): "Robin, what are my agents doing?", "Robin, tell the robin agent to …",
+    /// "Robin, ask ChatGPT …".
+    Agents(crate::agents::Hook),
     /// A timeline row for memory (P5): `kind` (`action`, `task`), `app` (an action kind or outcome) and a hash.
     /// Never raw text.
     Timeline { kind: &'static str, app: String, detail_hash: String },
@@ -690,6 +693,29 @@ impl Engine {
                 u.for_robin = true;
                 u.final_seen = true;
                 out.push(Out::Hands(h));
+                self.close_utt(now, &mut out);
+                return out;
+            }
+        }
+        // Coding agents (agents.rs, docs/AGENTS.md): always with the wake word, never while drawing or in a lesson.
+        if t.is_final && !u.acted && !u.about_robin && !self.drawing && self.teach == crate::teach::Mode::Idle && (wake_rest.is_some() || u.wake_follow) {
+            use crate::agents::{self, Hook as AH};
+            let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
+            let own = |c: &str| crate::hands::raw_goal(&t.text, c);
+            let hook = if let Some((agent, q)) = agents::ask(&cmd) {
+                Some(AH::Ask { agent, question: own(&q) })
+            } else if let Some((target, msg)) = agents::tell(&cmd) {
+                Some(AH::Tell { target, msg: own(&msg) })
+            } else {
+                agents::is_status(&cmd).then_some(AH::Status)
+            };
+            if let Some(h) = hook {
+                u.acted = true;
+                u.for_robin = true;
+                u.final_seen = true;
+                self.idle_at = None;
+                presence(&mut out, &mut self.idle_at, PresenceState::Idle, None);
+                out.push(Out::Agents(h));
                 self.close_utt(now, &mut out);
                 return out;
             }
@@ -2642,6 +2668,28 @@ mod tests {
         // the app's next utterance (6) is heard, not taken for the injected one
         let o = e.on_transcript(2000.0, &tr(6, "Robin, open Notes", true, Some(2000.0), 2000.0));
         assert_eq!(actions(&o).len(), 1);
+    }
+
+    fn agents_hook(o: &[Out]) -> Option<crate::agents::Hook> {
+        o.iter().find_map(|x| if let Out::Agents(h) = x { Some(h.clone()) } else { None })
+    }
+
+    #[test]
+    fn agents_need_the_wake_word_and_keep_the_users_words() {
+        use crate::agents::{Agent, Hook as A};
+        let mut e = eng();
+        let o = e.on_transcript(1000.0, &tr(1, "Robin, what are my agents doing?", true, Some(990.0), 1000.0));
+        assert_eq!(agents_hook(&o), Some(A::Status));
+        assert!(!o.iter().any(|x| matches!(x, Out::Look(crate::look::Hook::Ask { .. }))), "not a question about the screen");
+        assert_eq!(agents_hook(&e.on_transcript(2000.0, &tr(2, "What are my agents doing?", true, Some(1990.0), 2000.0))), None, "room talk");
+        let o = e.on_transcript(3000.0, &tr(3, "Robin, tell the robin agent to run cargo test in CI.", true, Some(2990.0), 3000.0));
+        assert_eq!(agents_hook(&o), Some(A::Tell { target: "robin".into(), msg: "run cargo test in CI".into() }));
+        assert!(!o.iter().any(|x| matches!(x, Out::Hands(_))));
+        let o = e.on_transcript(4000.0, &tr(4, "Robin, ask ChatGPT about Rust's borrow checker.", true, Some(3990.0), 4000.0));
+        assert_eq!(agents_hook(&o), Some(A::Ask { agent: Some(Agent::Codex), question: "Rust's borrow checker".into() }));
+        // During a lesson the words are the learner's answer.
+        e.set_teach(crate::teach::Mode::Waiting);
+        assert_eq!(agents_hook(&e.on_transcript(5000.0, &tr(5, "Robin, what are my agents doing?", true, Some(4990.0), 5000.0))), None);
     }
 
     fn notify_hook(o: &[Out]) -> Option<crate::notify::Hook> {

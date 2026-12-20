@@ -208,8 +208,8 @@ This section keeps track of what is done, what is being built and what waits on 
 | Live monitor and guide ("Robin, what next?", stuck cards) | Done | |
 | Clarifying questions (Hands asks on a card) | Done, fixes in progress | See 7.3 |
 | Teaching mode (`docs/TEACH.md`) | Built, not usable yet | It starts only on "teach me …". "Start teaching mode" started the drawing board instead. Start phrases and the security fixes are in 7.3 |
-| Agent hub: list Claude and Codex sessions, show a card when one waits for Kapil, pass a message after an OK, hand complex questions to ChatGPT (default) or Claude in a project folder (an existing one, or a new `~/Robin/projects/<name>`), report the result on a card | Being built | It needs Claude `Notification`/`Stop` hooks and a Codex `notify` line. Show Kapil the exact lines and back up the files before installing |
-| History graph of the user (Ontology Anything trial) | Trial running | Sources: the Obsidian vault on Elements, Calendar, Contacts, git repos, Hex meeting notes. Output goes to `~/Robin/history/`. Prose goes through terra. If the graph is good, propose a nightly job that feeds `me.md`, agent-hub routing and teaching |
+| Agent hub: list Claude and Codex sessions, show a card when one waits for Kapil, pass a message after an OK, hand complex questions to ChatGPT (default) or Claude in a project folder (an existing one, or a new `~/Robin/projects/<name>`), report the result on a card | Built and merged, hooks not installed | `docs/AGENTS.md`. Resumed runs are limited to their folder (Codex workspace-write, checked with a real resume). Install with `Robin.app/Contents/MacOS/robin-hook install` only after Kapil OKs the exact lines from `--dry-run` |
+| History graph of the user (Ontology Anything trial) | Trial done | 995 entities, 273 relations, 18 of 20 spot-checked facts right, topics noisy. Sources: the Obsidian vault on Elements, Calendar, Contacts, git repos, Hex meeting notes. Output goes to `~/Robin/history/`. Prose goes through terra. If the graph is good, propose a nightly job that feeds `me.md`, agent-hub routing and teaching |
 
 ### 7.3 Fixes in progress
 
@@ -250,8 +250,8 @@ From the final review of the F and G fixes:
 
 ### 7.4 Release steps
 
-- [ ] Re-run the stale 100x checks (`codex-no-tools`, `codex-lifecycle`, `brain-fallback`)
-- [ ] Opus review of the fixes and the agent hub, at most 2 fix rounds
+- [x] Re-run the stale 100x checks (`codex-no-tools`, `codex-lifecycle`, `brain-fallback`)
+- [x] Opus review of the fixes and the agent hub, at most 2 fix rounds
 - [ ] Merge the agent hub branch, rebuild, push to `origin/main` (local main is ahead of the 271f4f3 already pushed)
 - [ ] Kapil OKs the hook lines, then they are installed
 - [ ] Kapil retries "open Prashant", a lesson and an annotated question

@@ -57,8 +57,8 @@ fn secs(now: f64) -> i64 {
     (now / 1000.0).floor() as i64
 }
 
-/// The unasked cards: a suggestion, ambient help, a notification summary, a demo guide's Run card and the running
-/// user monitor's next step.
+/// The unasked cards: a suggestion, ambient help, a notification summary, a demo guide's Run card, the running
+/// user monitor's next step and a coding agent's "waiting for you" or "finished" card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unasked {
     Suggestion,
@@ -66,6 +66,7 @@ pub enum Unasked {
     Notify,
     Guide,
     Monitor,
+    Agents,
 }
 
 /// Which unasked cards are on screen now.
@@ -76,6 +77,7 @@ pub struct CardsUp {
     pub notify: bool,
     pub guide: bool,
     pub monitor: bool,
+    pub agents: bool,
 }
 
 impl CardsUp {
@@ -86,6 +88,7 @@ impl CardsUp {
             || (self.notify && me != Unasked::Notify)
             || (self.guide && me != Unasked::Guide)
             || (self.monitor && me != Unasked::Monitor)
+            || (self.agents && me != Unasked::Agents)
     }
 }
 
@@ -250,6 +253,10 @@ mod tests {
         let monitor = CardsUp { monitor: true, ..none };
         assert!([Unasked::Suggestion, Unasked::Ambient, Unasked::Notify, Unasked::Guide].into_iter().all(|me| monitor.besides(me)));
         assert!(!monitor.besides(Unasked::Monitor));
+        // An agent's card waits for the others, and they for it.
+        let agents = CardsUp { agents: true, ..none };
+        assert!([Unasked::Suggestion, Unasked::Ambient, Unasked::Notify, Unasked::Guide, Unasked::Monitor].into_iter().all(|me| agents.besides(me)));
+        assert!(monitor.besides(Unasked::Agents) && !agents.besides(Unasked::Agents));
     }
     use crate::memory::FixedKey;
 

@@ -53,13 +53,15 @@ final class ScreenLook {
         }.count
     }
 
-    func capture(id: String) {
+    func capture(id: String, ax: Bool = false) {
         let pointer = NSEvent.mouseLocation
         let screen = NSScreen.screens.first { NSMouseInRect(pointer, $0.frame, false) } ?? NSScreen.main ?? NSScreen.screens[0]
         let did = Coords.displayID(screen)
         let bounds = CGDisplayBounds(did)  // Quartz points
         let front = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
         let q = Coords.toQuartz(pointer)
+        let walk: Task<AXWalk, Never>? = ax
+            ? AXSnapshot.start(display: bounds, pid: NSWorkspace.shared.frontmostApplication?.processIdentifier) : nil
         var base: [String: Any] = [
             "type": "screen", "id": id,
             "display": ["x": bounds.minX, "y": bounds.minY, "w": bounds.width, "h": bounds.height],
@@ -75,7 +77,7 @@ final class ScreenLook {
             }
             if play == "wallpaper" { base["sc_windows"] = 0; base["cg_windows"] = 3 }
             base["t_captured"] = nowMs()
-            return send(Shot(image: src), base)
+            return send(Shot(image: src), base, walk)
         }
         guard ScreenLook.screenAllowed else {
             if !requestedOnce {
@@ -111,7 +113,7 @@ final class ScreenLook {
                 cfg.showsCursor = true
                 let img = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
                 base["t_captured"] = nowMs()
-                self.send(Shot(image: img), base)
+                self.send(Shot(image: img), base, walk)
             } catch {
                 log("screen capture failed: \(error.localizedDescription)")
                 self.fail(id, ScreenLook.screenAllowed ? "capture_failed" : "denied", base)
@@ -125,13 +127,31 @@ final class ScreenLook {
         daemon.send(m)
     }
 
+    /// With `ax`, waits for the element walk (it ran while the screen was captured), stores the references, and adds
+    /// `elements` and `snapshot`.
+    private func send(_ shot: Shot, _ base: [String: Any], _ walk: Task<AXWalk, Never>?) {
+        guard let walk else { return encodeAndSend(shot, base) }
+        Task { @MainActor in
+            let w = await walk.value
+            var b = base
+            b["elements"] = w.elements
+            b["snapshot"] = ElementStore.shared.replace(w)
+            if !w.trusted { b["ax_error"] = "denied" }
+            log("ax snapshot elements=\(w.elements.count) ms=\(w.ms)")
+            self.encodeAndSend(shot, b)
+        }
+    }
+
     /// Scales to at most 1280 px wide and encodes JPEG off the main thread, then sends.
-    private func send(_ shot: Shot, _ base: [String: Any]) {
+    private func encodeAndSend(_ shot: Shot, _ base: [String: Any]) {
         let box = MessageDict(base)
         let daemon = self.daemon
         DispatchQueue.global(qos: .userInitiated).async {
             var m = box.value
-            guard let (data, w, h) = ScreenLook.jpeg(shot.image) else {
+            // The whole message must stay under the 1 MiB frame limit: the elements take their share.
+            let extra = (m["elements"]).flatMap { try? JSONSerialization.data(withJSONObject: $0).count } ?? 0
+            let maxBytes = min(700_000, (1_040_000 - extra - 3000) * 3 / 4)
+            guard let (data, w, h) = ScreenLook.jpeg(shot.image, maxBytes: maxBytes) else {
                 m["error"] = "encode_failed"; daemon.send(m); return
             }
             m["image_b64"] = data.base64EncodedString()
@@ -142,7 +162,7 @@ final class ScreenLook {
         }
     }
 
-    nonisolated static func jpeg(_ src: CGImage) -> (Data, Int, Int)? {
+    nonisolated static func jpeg(_ src: CGImage, maxBytes: Int = 700_000) -> (Data, Int, Int)? {
         var img = src
         if src.width > maxWidth {
             let w = maxWidth, h = max(1, Int((Double(src.height) * Double(maxWidth) / Double(src.width)).rounded()))
@@ -157,7 +177,7 @@ final class ScreenLook {
         let rep = NSBitmapImageRep(cgImage: img)
         // Keep the message well under the 1 MiB frame limit (base64 adds a third).
         for q in [0.7, 0.5, 0.35] {
-            if let d = rep.representation(using: .jpeg, properties: [.compressionFactor: q]), d.count < 700_000 {
+            if let d = rep.representation(using: .jpeg, properties: [.compressionFactor: q]), d.count < maxBytes {
                 return (d, img.width, img.height)
             }
         }

@@ -27,6 +27,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var paused = false
     private var screenLook: ScreenLook!
     private var ink: InkOverlay!
+    private var hands: Hands!
+    private var choice: ChoiceCard!
+    private var userInput: UserInputMonitor!
     private let screenItem = NSMenuItem(title: "Allow Screen Recording (to ask about the screen)\u{2026}", action: #selector(openScreenSettings), keyEquivalent: "")
     private let axItem = NSMenuItem(title: "Allow Accessibility (exact pointing)\u{2026}", action: #selector(askAccessibility), keyEquivalent: "")
     private var axHintShown = false
@@ -38,6 +41,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         screenLook = ScreenLook(daemon: daemon, fixedImage: flags.screenImage)
         screenLook.onHint = { [weak self] s in self?.statusLine.title = s }
         ink = InkOverlay()
+        hands = Hands(daemon: daemon, actions: actions)
+        choice = ChoiceCard(daemon: daemon)
+        choice.screen = { [weak self] in self?.presence.currentScreen }
+        userInput = UserInputMonitor(daemon: daemon)
+        userInput.start()
         ink.cardScreen = { [weak self] in self?.presence.currentScreen }
         ink.onShown = { [weak self] id, snapped in
             self?.daemon.send(["type": "ink_shown", "id": id, "t_shown": nowMs(), "snapped": snapped])
@@ -92,7 +100,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "action":
             actions.handle(m)
         case "capture_screen":
-            if let id = m["id"] as? String { log("capture_screen \(id)"); ink.newRequest(); screenLook.capture(id: id) }
+            if let id = m["id"] as? String { log("capture_screen \(id)"); ink.newRequest(); screenLook.capture(id: id, ax: m["ax"] as? Bool ?? false) }
         case "ink":
             guard let id = m["id"] as? String, let marks = m["marks"] as? [[String: Any]] else { return }
             let ttl = m["ttl_ms"] as? Double ?? 8000
@@ -122,6 +130,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "card":
             guard let t = m["text"] as? String else { return }
             ink.showCard(t, ttlMs: m["ttl_ms"] as? Double ?? 8000, error: m["error"] as? Bool ?? false)
+        case "act":
+            hands.handle(m)
+        case "choice_card":
+            guard let id = m["id"] as? String, let t = m["text"] as? String else { return }
+            ink.clear()  // an older answer card or ink would sit where the buttons are, and Esc must reach the choice
+            choice.show(id: id, text: t, yes: m["yes"] as? String ?? "Yes", no: m["no"] as? String ?? "No",
+                        ttlMs: m["ttl_ms"] as? Double ?? 60000)
         case "clear_ink":
             ink.clear()
         default: break

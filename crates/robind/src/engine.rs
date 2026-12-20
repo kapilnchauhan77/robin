@@ -248,6 +248,13 @@ fn talk_request(norm: &str, labels: &[String]) -> Option<String> {
     (TALK_DRAW_VERBS.contains(&first) || (TALK_SHAPE_VERBS.contains(&first) && names_shape)).then(|| c.to_string())
 }
 
+/// Outside drawing mode, an order for a diagram ("Robin, add a box called Payments"): not a task for Hands.
+fn diagram_talk(cmd: &str) -> bool {
+    let first = strip_lead(cmd).split_whitespace().next().unwrap_or("");
+    talk_request(cmd, &[]).is_some()
+        && (matches!(first, "draw" | "erase" | "unlink" | "disconnect" | "highlight") || cmd.split_whitespace().any(|w| BOARD_NOUNS.contains(&w)))
+}
+
 /// How long a finished action's audit record may wait for its utterance's speech-end time.
 const FINISH_WAIT_MS: f64 = 2000.0;
 
@@ -455,7 +462,7 @@ impl Engine {
             let first = crate::hands::task_goal(&cmd).and_then(|g| g.split_whitespace().next().map(String::from)).unwrap_or_default();
             let question = crate::look::question_shaped(&cmd, t.text.contains('?')) && first != "find";
             let eligible = t.is_final && !self.drawing && board.is_none() && !u.acted && !u.about_robin && (named || window)
-                && !question && !crate::look::is_dismissal(&cmd) && talk_request(&cmd, &[]).is_none() && !is_restart(&cmd)
+                && !question && !crate::look::is_dismissal(&cmd) && !diagram_talk(&cmd) && !is_restart(&cmd)
                 && crate::diagram::trigger::parse(&cmd).is_none();
             match eligible.then(|| crate::hands::task_goal(&cmd)).flatten() {
                 Some(_) if grammar::parse(&cmd).and_then(|p| grammar::resolve(&p, &mut self.index)).is_some() => None,
@@ -670,6 +677,7 @@ impl Engine {
             self.follow.touch(now);
             self.talk_chain = 0;
             self.idle_at = None;
+            let goal = crate::hands::raw_goal(&t.text, &goal);
             out.push(Out::Hands(crate::hands::Hook::Start { utt: u.id, goal, speech_end: t.t_speech_end }));
         } else if open && crate::look::is_dismissal(&said) {
             // "Robin, thanks" / "Robin, stop it": clear what is on screen, take no screenshot.
@@ -2022,7 +2030,8 @@ mod tests {
         for (line, g) in [
             ("Robin, type hello world.", "type hello world"), ("Robin, can you make a new note that says milk", "make a new note that says milk"),
             ("Robin, close this window", "close this window"), ("Robin, find the invoice and open it", "find the invoice and open it"),
-            ("Robin, turn on dark mode", "turn on dark mode"), ("Robin, please send this to Dana", "send this to dana"),
+            ("Robin, turn on dark mode", "turn on dark mode"), ("Robin, please send this to Dana", "send this to Dana"),
+            ("Robin, rename draft.txt to final.txt.", "rename draft.txt to final.txt"), ("Robin, write milk on a new line", "write milk on a new line"),
         ] {
             let mut e = eng();
             let o = e.on_transcript(0.0, &tr(1, line, true, Some(0.0), 0.0));

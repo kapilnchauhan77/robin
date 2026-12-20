@@ -130,6 +130,19 @@ pub fn task_goal(cmd: &str) -> Option<String> {
     Some(c.to_string())
 }
 
+/// The goal in the user's own spelling ("rename draft.txt to final.txt", not "rename drafttxt to finaltxt"):
+/// the raw words of `text` that normalise to `goal`. Falls back to `goal`.
+pub fn raw_goal(text: &str, goal: &str) -> String {
+    let raw: Vec<&str> = text.split_whitespace().filter(|w| !normalize(w).is_empty()).collect();
+    let norm: Vec<String> = raw.iter().map(|w| normalize(w)).collect();
+    let g: Vec<&str> = goal.split_whitespace().collect();
+    let found = (0..=norm.len().saturating_sub(g.len())).rev().find(|&p| norm.len() >= g.len() && norm[p..p + g.len()].iter().zip(&g).all(|(a, b)| a == b));
+    match found {
+        Some(p) if !g.is_empty() => raw[p..p + g.len()].join(" ").trim_end_matches(['.', '?', '!', ',', ';']).to_string(),
+        _ => goal.to_string(),
+    }
+}
+
 /// A short reply while a task waits for an OK, is paused, or runs. `cmd`: normalised words after any wake word.
 pub fn reply(cmd: &str, mode: Mode) -> Option<Hook> {
     let c = cmd.trim();
@@ -1220,6 +1233,15 @@ mod tests {
         assert_eq!(reply("yes", Mode::Running), None);
         assert_eq!(reply("go on", Mode::Waiting), None);
         assert_eq!(reply("yes I think so too", Mode::Waiting), None);
+    }
+
+    #[test]
+    fn the_goal_keeps_the_users_spelling() {
+        assert_eq!(raw_goal("Robin, rename draft.txt to final.txt.", "rename drafttxt to finaltxt"), "rename draft.txt to final.txt");
+        assert_eq!(raw_goal("Robin, can you go to example.com?", "go to examplecom"), "go to example.com");
+        assert_eq!(raw_goal("Robin, search for Robin songs.", "search for robin songs"), "search for Robin songs");
+        assert_eq!(raw_goal("Robin, type hello please", "type hello"), "type hello");
+        assert_eq!(raw_goal("garbled", "type hello"), "type hello");
     }
 
     #[test]

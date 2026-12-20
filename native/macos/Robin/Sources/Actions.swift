@@ -11,12 +11,7 @@ final class Actions {
         switch kind {
         case "open_app":
             guard let path = m["path"] as? String else { return reply(id, false, "missing path") }
-            let cfg = NSWorkspace.OpenConfiguration()
-            cfg.activates = true
-            NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: cfg) { app, err in
-                if app != nil { self.reply(id, true, nil) }
-                else { self.reply(id, false, err?.localizedDescription ?? "app did not start") }
-            }
+            openApp(path: path) { ok, err in self.reply(id, ok, err) }
         case "quit_app":
             guard let bid = m["bundle_id"] as? String else { return reply(id, false, "missing bundle_id") }
             if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first {
@@ -24,10 +19,8 @@ final class Actions {
                 reply(id, true, nil)
             } else { reply(id, false, "not running") }
         case "open_url":
-            // https only. robind opens Robin's own board (http on 127.0.0.1) itself.
-            guard let s = m["url"] as? String, let u = URL(string: s), u.host != nil, u.scheme == "https"
-            else { return reply(id, false, "https only") }
-            if NSWorkspace.shared.open(u) { reply(id, true, nil) } else { reply(id, false, "could not open url") }
+            let (ok, err) = openURL(m["url"] as? String)
+            reply(id, ok, err)
         case "restart_app":
             // Test runs (--audio-file) must not start a second copy.
             if CommandLine.arguments.contains("--audio-file") { log("restart skipped (test audio)"); return reply(id, true, nil) }
@@ -37,6 +30,22 @@ final class Actions {
         default:
             reply(id, false, "unknown kind")
         }
+    }
+
+    func openApp(path: String, done: @escaping @MainActor (Bool, String?) -> Void) {
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = true
+        NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: cfg) { app, err in
+            let ok = app != nil
+            let msg: String? = ok ? nil : (err?.localizedDescription ?? "app did not start")
+            Task { @MainActor in done(ok, msg) }
+        }
+    }
+
+    /// https only. robind opens Robin's own board (http on 127.0.0.1) itself.
+    func openURL(_ s: String?) -> (Bool, String?) {
+        guard let s, let u = URL(string: s), u.host != nil, u.scheme == "https" else { return (false, "https only") }
+        return NSWorkspace.shared.open(u) ? (true, nil) : (false, "could not open url")
     }
 
     nonisolated private func reply(_ id: String, _ ok: Bool, _ err: String?) {

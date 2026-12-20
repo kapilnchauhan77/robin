@@ -320,6 +320,10 @@ final class Card {
     private(set) var isShowing = false
     var onVisibility: (() -> Void)?
     var screen: (() -> NSScreen?)?
+    /// Room kept under the text for buttons, a minimum width, and a callback with the placed frame (choice card).
+    var extraBottom: CGFloat = 0
+    var minWidth: CGFloat = 0
+    var onPlaced: ((NSRect) -> Void)?
 
     init() {
         panel = makePanel(NSRect(x: 0, y: 0, width: 300, height: 40), level: .statusBar)
@@ -374,6 +378,7 @@ final class Card {
             if avoid.contains(where: { $0.intersects(f) }) { f.origin.y = screen.visibleFrame.midY - h / 2 }
         }
         panel.setFrame(f, display: true)
+        onPlaced?(f)
     }
 
     func relayout() {
@@ -386,8 +391,8 @@ final class Card {
         text.textColor = error ? rgb(0xFF8A8A) : NSColor.white.withAlphaComponent(0.95)
         text.preferredMaxLayoutWidth = maxW - 32
         let fit = size(s)
-        let w = fit.width + 32, h = fit.height + 22
-        text.frame = NSRect(x: 16, y: 11, width: fit.width + 1, height: fit.height)
+        let w = max(fit.width + 32, minWidth), h = fit.height + 22 + extraBottom
+        text.frame = NSRect(x: 16, y: 11 + extraBottom, width: fit.width + 1, height: fit.height)
         effect.frame = NSRect(x: 0, y: 0, width: w, height: h)
         place(w, h)
     }
@@ -430,6 +435,167 @@ final class Card {
                 self.panel.orderOut(nil)
             }
         })
+    }
+}
+
+/// A pill button in its own small panel, so the card around it stays click-through.
+@MainActor
+private final class ChoiceButton: NSView {
+    let title: String
+    let primary: Bool
+    var onClick: (() -> Void)?
+    private var hover = false
+
+    init(title: String, primary: Bool, size: NSSize) {
+        self.title = title
+        self.primary = primary
+        super.init(frame: NSRect(origin: .zero, size: size))
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseEntered(with event: NSEvent) { hover = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { hover = false; needsDisplay = true }
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?() }
+    }
+
+    override func draw(_ dirty: NSRect) {
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: bounds.height / 2, yRadius: bounds.height / 2)
+        (primary ? NSColor.white.withAlphaComponent(hover ? 1 : 0.92) : NSColor.white.withAlphaComponent(hover ? 0.20 : 0.10)).setFill()
+        path.fill()
+        if !primary { NSColor.white.withAlphaComponent(0.14).setStroke(); path.lineWidth = 1; path.stroke() }
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+            .foregroundColor: primary ? rgb(0x15171A) : NSColor.white.withAlphaComponent(0.92),
+        ]
+        let sz = (title as NSString).size(withAttributes: attrs)
+        (title as NSString).draw(at: NSPoint(x: (bounds.width - sz.width) / 2, y: (bounds.height - sz.height) / 2), withAttributes: attrs)
+    }
+
+    static func width(_ title: String) -> CGFloat {
+        let w = (title as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold)]).width
+        return max(64, ceil(w) + 28)
+    }
+}
+
+/// `choice_card`: the answer-card look with two buttons. Enter = yes, Esc = no (global and local key monitors that only
+/// observe, except when Robin is the front app). One at a time: a new card answers the old one `ok:false`.
+@MainActor
+final class ChoiceCard {
+    private let daemon: Daemon
+    private let card = Card()
+    private var yesPanel: NSPanel?
+    private var noPanel: NSPanel?
+    private var yesW: CGFloat = 64, noW: CGFloat = 64
+    private var currentId: String?
+    private var gen = 0
+    private var shownAt = Date.distantPast
+    private var globalMon: Any?
+    private var localMon: Any?
+    private let buttonH: CGFloat = 28
+    var screen: (() -> NSScreen?)? {
+        get { card.screen }
+        set { card.screen = newValue }
+    }
+
+    init(daemon: Daemon) {
+        self.daemon = daemon
+        card.extraBottom = 42
+        card.minWidth = 240
+        card.onPlaced = { [weak self] f in self?.placeButtons(f) }
+    }
+
+    func show(id: String, text: String, yes: String, no: String, ttlMs: Double) {
+        if let old = currentId { answer(old, false) }
+        gen += 1
+        let g = gen
+        currentId = id
+        let yt = String(yes.prefix(20)), nt = String(no.prefix(20))
+        yesW = ChoiceButton.width(yt)
+        noW = ChoiceButton.width(nt)
+        let yp = buttonPanel(yt, primary: true) { [weak self] in self?.answer(id, true) }
+        let np = buttonPanel(nt, primary: false) { [weak self] in self?.answer(id, false) }
+        yesPanel = yp
+        noPanel = np
+        // The card's own timer runs a little longer than ours, so ours always answers first.
+        card.show(text, ttlMs: ttlMs + 1000, error: false)
+        for p in [yp, np] {
+            p.alphaValue = 0
+            p.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { c in c.duration = 0.18; p.animator().alphaValue = 1 }
+        }
+        shownAt = Date()
+        installKeys()
+        log("choice card \(id) shown chars=\(text.count) ttl=\(Int(ttlMs))ms")
+        DispatchQueue.main.asyncAfter(deadline: .now() + ttlMs / 1000) { [weak self] in
+            guard let self, self.gen == g else { return }
+            self.answer(id, false)
+        }
+    }
+
+    private func buttonPanel(_ title: String, primary: Bool, _ onClick: @escaping () -> Void) -> NSPanel {
+        let w = ChoiceButton.width(title)
+        let p = makePanel(NSRect(x: 0, y: 0, width: w, height: buttonH), level: NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1))
+        p.ignoresMouseEvents = false
+        let v = ChoiceButton(title: title, primary: primary, size: NSSize(width: w, height: buttonH))
+        v.onClick = onClick
+        p.contentView = v
+        return p
+    }
+
+    /// Buttons sit in the reserved row under the text, right-aligned: [no] [yes].
+    private func placeButtons(_ f: NSRect) {
+        let y = f.minY + 10
+        let yesX = f.maxX - 16 - yesW
+        yesPanel?.setFrame(NSRect(x: yesX, y: y, width: yesW, height: buttonH), display: true)
+        noPanel?.setFrame(NSRect(x: yesX - 8 - noW, y: y, width: noW, height: buttonH), display: true)
+    }
+
+    private func answer(_ id: String, _ ok: Bool) {
+        guard currentId == id else { return }
+        currentId = nil
+        gen += 1
+        removeKeys()
+        yesPanel?.orderOut(nil)
+        noPanel?.orderOut(nil)
+        yesPanel = nil
+        noPanel = nil
+        card.hide()
+        log("choice \(id) ok=\(ok)")
+        daemon.send(["type": "choice", "id": id, "ok": ok])
+    }
+
+    private func installKeys() {
+        removeKeys()
+        globalMon = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            MainActor.assumeIsolated { _ = self?.key(e) }
+        }
+        localMon = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            let used = MainActor.assumeIsolated { self?.key(e) ?? false }
+            return used ? nil : e
+        }
+    }
+
+    private func removeKeys() {
+        if let m = globalMon { NSEvent.removeMonitor(m) }
+        if let m = localMon { NSEvent.removeMonitor(m) }
+        globalMon = nil
+        localMon = nil
+    }
+
+    /// True when the key was used. Robin's own synthetic keys and repeats never answer. A short grace after the card
+    /// appears keeps a Return the user was already typing from approving it.
+    private func key(_ e: NSEvent) -> Bool {
+        guard let id = currentId, !e.isARepeat, !e.isRobins, Date().timeIntervalSince(shownAt) > 0.25,
+              e.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
+        switch e.keyCode {
+        case 36, 76: answer(id, true); return true
+        case 53: answer(id, false); return true
+        default: return false
+        }
     }
 }
 

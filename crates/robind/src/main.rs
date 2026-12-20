@@ -955,6 +955,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         b.hands.set_context(rules_now.clone(), me_now.clone());
         b.look.set_context(rules_now, me_now);
         spawn_jobs(&mut b, &ev_tx);
+        // A task, question or demo started: the monitor's card goes, so its "Show me" cannot replace that work.
+        let busy = b.busy();
+        let r = b.monitor.on_busy(busy);
+        if !r.is_empty() {
+            let o = b.monitor_outs(r);
+            flush(o, &client, &mut audit, &mut b, &dg);
+        }
         let answered = b.look.take_answered();
         engine.set_look_busy(now_ms(), b.look.busy(), answered);
         engine.set_hands(b.hands.mode());
@@ -1264,7 +1271,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 eprintln!("robind: choice {id} ok={ok}");
                                 match &b.mem {
                                     _ if b.monitor.owns(&id) => {
-                                        let r = b.monitor.on_choice(now, &id, ok);
+                                        let busy = b.busy();
+                                        let r = b.monitor.on_choice(now, &id, ok, busy);
                                         b.monitor_outs(r)
                                     }
                                     _ if b.ambient.owns(&id) => {

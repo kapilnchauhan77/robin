@@ -8,7 +8,7 @@
 //! Picture: at most 600 characters, refreshed by one model turn at most every 60 s and only after a material change
 //! (another app, another window or window text, 12 or more new words, a Robin task).
 //!
-//! Stuck signals: the same window barely changing for 90 s while the user types or clicks, 3 undos in 30 s, a question
+//! Stuck signals: the window's text not changing at all for 90 s while the user types or clicks, 3 undos in 30 s, a question
 //! said aloud not to Robin, 4 switches between the same two apps in 60 s, an error message in the window. A signal
 //! asks the model once ([`MOut::Check`]); a confident answer on a new topic becomes a card.
 //!
@@ -30,7 +30,7 @@ pub const SUMMARY_MAX: usize = 600;
 pub const REFRESH_GAP_MS: f64 = 60_000.0;
 /// New words heard since the last refresh that are a material change.
 pub const REFRESH_WORDS: usize = 12;
-/// The same window barely changing this long while the user types or clicks is a signal.
+/// The window's text not changing at all this long while the user types or clicks is a signal.
 pub const LINGER_MS: f64 = 90_000.0;
 /// "Active" for the linger signal: this many keys or clicks in the last ACTIVE_MS.
 pub const ACTIVE_INPUTS: usize = 3;
@@ -78,7 +78,7 @@ const QUESTIONS: &[&str] = &[
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Signal {
-    /// The same window, little change, the user typing or clicking.
+    /// The same window text for 90 s, the user typing or clicking.
     Linger,
     Undo,
     /// A question said aloud, not to Robin.
@@ -105,7 +105,7 @@ impl Signal {
 
     fn describe(self) -> &'static str {
         match self {
-            Signal::Linger => "The same window has barely changed for 90 seconds while the user keeps typing or clicking.",
+            Signal::Linger => "The front window's title and text stayed the same for 90 seconds while the user typed or clicked.",
             Signal::Undo => "The user pressed Undo 3 times within 30 seconds.",
             Signal::Question => "The user asked a question aloud, not to Robin (see the room talk).",
             Signal::Switching => "The user switched back and forth between the same two apps 4 times within a minute.",
@@ -197,6 +197,8 @@ struct Card {
     latency: f64,
     next_step: String,
     asked: bool,
+    /// The step sends, deletes, pays or transfers: shown as "Check: ..." with Dismiss only, and never run.
+    risky: bool,
 }
 
 pub struct Monitor {
@@ -204,8 +206,11 @@ pub struct Monitor {
     /// An eval run: the unasked side never turns on.
     eval: bool,
     glance: Option<Glanced>,
-    /// When the window last changed (another app, title or text).
-    changed_at: f64,
+    /// The window's text at its last material change (another app or title, or text that differs from this one), so
+    /// gradual edits add up against it.
+    changed_text: String,
+    /// When the window's text last changed at all (typing into a document counts): the linger clock.
+    moved_at: f64,
     /// Keys, clicks and scrolls (times only).
     inputs: VecDeque<f64>,
     undos: VecDeque<f64>,
@@ -235,7 +240,7 @@ pub struct Monitor {
 impl Monitor {
     pub fn new(eval: bool) -> Self {
         Monitor {
-            on: false, eval, glance: None, changed_at: f64::MIN, inputs: VecDeque::new(), undos: VecDeque::new(),
+            on: false, eval, glance: None, changed_text: String::new(), moved_at: f64::MIN, inputs: VecDeque::new(), undos: VecDeque::new(),
             switches: VecDeque::new(), robin: VecDeque::new(), pending: vec![], summary: String::new(), refreshed_at: f64::MIN,
             dirty: false, new_words: 0, refreshing: None, checking: None, last_check: f64::MIN, asked: None, card: None,
             shown: VecDeque::new(), topics: HashMap::new(), weight: HashMap::new(), next: 0, next_tick: 0.0,
@@ -263,6 +268,7 @@ impl Monitor {
         }
         let mut out = vec![];
         if !on {
+            out.extend(self.retract());
             if let Some((id, _)) = self.refreshing.take() {
                 out.push(MOut::Cancel { id });
             }
@@ -280,7 +286,8 @@ impl Monitor {
         self.summary.clear();
         self.dirty = false;
         self.new_words = 0;
-        self.changed_at = now;
+        self.changed_text.clear();
+        self.moved_at = now;
         self.next_tick = now;
         out
     }
@@ -331,7 +338,7 @@ impl Monitor {
         }
         self.switches.push_back((now, app.to_string()));
         self.dirty = true;
-        self.changed_at = now;
+        self.moved_at = now;
         while self.switches.front().is_some_and(|(t, _)| now - t > SWITCH_MS) {
             self.switches.pop_front();
         }
@@ -376,7 +383,8 @@ impl Monitor {
         let text = screen_text(s);
         let title = s.window_title.as_deref().unwrap_or("").trim().to_string();
         let prev = self.glance.as_ref();
-        let changed = prev.is_none_or(|g| g.app != app || g.title != title || differs(&g.text, &text));
+        let changed = prev.is_none_or(|g| g.app != app || g.title != title) || differs(&self.changed_text, &text);
+        let moved = changed || prev.is_none_or(|g| g.text != text);
         let new_error = error_text(s).filter(|e| prev.is_none_or(|g| g.app != app || !g.text.contains(e.as_str())));
         let elements = s.elements.iter().filter(|e| !e.secure && e.frame.w > 0.0 && e.frame.h > 0.0).cloned().collect();
         self.glance = Some(Glanced { t: now, app, title, text, elements });
@@ -384,8 +392,11 @@ impl Monitor {
             return;
         }
         if changed {
-            self.changed_at = now;
+            self.changed_text = self.glance.as_ref().map(|g| g.text.clone()).unwrap_or_default();
             self.dirty = true;
+        }
+        if moved {
+            self.moved_at = now;
         }
         if new_error.is_some() {
             self.raise(Signal::Error);
@@ -412,6 +423,7 @@ impl Monitor {
         if self.card.as_ref().is_some_and(|c| now >= c.shown + CARD_TTL_MS as f64 + GRACE_MS) {
             out.extend(self.finish("expired"));
         }
+        out.extend(self.on_busy(gate.busy));
         if let Some((_, t)) = self.asked.take_if(|(_, t)| now >= *t + ASK_GLANCE_MS) {
             out.extend(self.start_asked(now, t, gate));
         }
@@ -432,9 +444,9 @@ impl Monitor {
             return out;
         }
         let keys = self.inputs.iter().filter(|&&t| now - t <= ACTIVE_MS).count();
-        let lingering = self.glance.as_ref().is_some_and(|g| Some(g.app.as_str()) == gate.front) && now - self.changed_at >= LINGER_MS;
+        let lingering = self.glance.as_ref().is_some_and(|g| Some(g.app.as_str()) == gate.front) && now - self.moved_at >= LINGER_MS;
         if lingering && keys >= ACTIVE_INPUTS {
-            self.changed_at = now;
+            self.moved_at = now;
             self.raise(Signal::Linger);
         }
         out.extend(self.refresh(now, gate));
@@ -597,8 +609,13 @@ impl Monitor {
             self.shown.push_back(now);
         }
         self.topics.insert(topic_hash(&v.next_step), now);
-        self.card = Some(Card { id: id.clone(), signal, confidence: v.confidence, shown: now, latency, next_step: v.next_step.clone(), asked });
-        let (text, yes, no) = (v.next_step.clone(), "Show me".to_string(), "Dismiss".to_string());
+        let risky = is_risky(&v.next_step);
+        self.card = Some(Card { id: id.clone(), signal, confidence: v.confidence, shown: now, latency, next_step: v.next_step.clone(), asked, risky });
+        let (text, yes, no) = if risky {
+            (format!("Check: {}", v.next_step), String::new(), "Dismiss".to_string())
+        } else {
+            (v.next_step.clone(), "Show me".to_string(), "Dismiss".to_string())
+        };
         let mut out = vec![MOut::Send(if asked {
             Outgoing::ChoiceCard { id: id.clone(), text, yes, no, ttl_ms: CARD_TTL_MS }
         } else {
@@ -628,9 +645,18 @@ impl Monitor {
         self.card.is_some()
     }
 
-    /// "Show me" starts the task; Dismiss raises that signal's bar.
-    pub fn on_choice(&mut self, now: f64, id: &str, ok: bool) -> Vec<MOut> {
+    /// "Show me" starts the task; Dismiss raises that signal's bar. While Robin is busy (a task, a question, a demo)
+    /// "Show me" starts nothing: a new task would replace the running one. A risky step is never run.
+    pub fn on_choice(&mut self, now: f64, id: &str, ok: bool, busy: bool) -> Vec<MOut> {
         let Some(c) = self.card.as_ref().filter(|c| c.id == id) else { return vec![] };
+        if ok && c.risky {
+            return self.finish("seen");
+        }
+        if ok && busy {
+            let mut out = self.finish("busy");
+            out.push(MOut::Send(Outgoing::Card { text: BUSY.into(), ttl_ms: 8000, error: false }));
+            return out;
+        }
         let outcome = if ok {
             "show_me"
         } else if now + TIMEOUT_SLACK_MS >= c.shown + CARD_TTL_MS as f64 {
@@ -649,6 +675,19 @@ impl Monitor {
     /// Another card took the card's place.
     pub fn replaced(&mut self) -> Vec<MOut> {
         self.finish("expired")
+    }
+
+    /// Takes the card down: it ends as expired and the app removes it.
+    fn retract(&mut self) -> Vec<MOut> {
+        let Some(id) = self.card.as_ref().map(|c| c.id.clone()) else { return vec![] };
+        let mut out = self.finish("expired");
+        out.push(MOut::Send(Outgoing::DismissChoice { id }));
+        out
+    }
+
+    /// Robin became busy (Hands, a question, a demo): the card goes, so "Show me" cannot replace that work.
+    pub fn on_busy(&mut self, busy: bool) -> Vec<MOut> {
+        if busy { self.retract() } else { vec![] }
     }
 
     fn finish(&mut self, outcome: &str) -> Vec<MOut> {
@@ -725,6 +764,17 @@ impl Monitor {
 }
 
 const IGNORED: &str = "I don't read this app.";
+const BUSY: &str = "Robin is busy. Ask \"what next?\" again later.";
+/// Word starts that make a next step risky: it would send, delete, pay or transfer something.
+const RISKY: &[&str] = &["send", "sent", "delet", "pay", "paid", "transfer"];
+
+/// The step sends, deletes, pays or transfers something.
+pub fn is_risky(step: &str) -> bool {
+    step.split(|c: char| !c.is_alphanumeric()).any(|w| {
+        let w = w.to_lowercase();
+        RISKY.iter().any(|r| w.starts_with(r))
+    })
+}
 const NO_STEP: &str = "I don't see a clear next step here.";
 
 /// The audit record of one check. No words of any kind.
@@ -920,7 +970,7 @@ mod tests {
         }
         let c = checks(&m.tick(T0 + 100_000.0, &gate(&r)));
         assert_eq!(c.len(), 1);
-        assert!(signal_of(&c[0].1).contains("barely changed"));
+        assert!(signal_of(&c[0].1).contains("stayed the same for 90 seconds"));
         // A changed window restarts the clock.
         let mut m = on();
         m.on_screen(T0, &screen("amb1", "Pages", "Report", &["Format the table header"]), &gate(&r));
@@ -1059,7 +1109,7 @@ mod tests {
         let o = m.on_check_done(T0 + 68_000.0, cid, Ok(answer), &g);
         let (card, _, _) = unasked_card(&o).expect("a card");
         all.extend(o);
-        all.extend(m.on_choice(T0 + 70_000.0, &card, true));
+        all.extend(m.on_choice(T0 + 70_000.0, &card, true, false));
         let recs = audits(&all);
         assert_eq!(recs.len(), 2);
         for v in &recs {
@@ -1103,14 +1153,14 @@ mod tests {
         for step in ["Click Export", "Open the Format pane", "Choose Save As"] {
             let ans = format!(r#"{{"stuck":true,"confidence":0.9,"next_step":"{step}"}}"#);
             let (cid, shown) = show_card(&mut m, &r, t, &ans).expect("card");
-            m.on_choice(shown + 1000.0, &cid, true);
+            m.on_choice(shown + 1000.0, &cid, true, false);
             t += 120_000.0;
         }
         assert!(show_card(&mut m, &r, t, r#"{"stuck":true,"confidence":0.9,"next_step":"Press Undo once more"}"#).is_none(), "fourth in the hour");
         // After the hour: the same step within 30 minutes is not offered again... (topics older than 30 min are gone)
         let mut m = on();
         let (cid, shown) = show_card(&mut m, &r, T0, STUCK).unwrap();
-        m.on_choice(shown + 1000.0, &cid, true);
+        m.on_choice(shown + 1000.0, &cid, true, false);
         let o = undo3(&mut m, &r, T0 + 600_000.0);
         let (id, _) = checks(&o)[0].clone();
         let o = m.on_check_done(T0 + 606_000.0, id, Ok(STUCK.into()), &gate(&r));
@@ -1122,7 +1172,7 @@ mod tests {
         let (id, _) = checks(&undo3(&mut m, &r, T0))[0].clone();
         assert_eq!(audits(&m.on_check_done(T0 + 6000.0, id, Ok(low.into()), &gate(&r)))[0]["result"], "low");
         let (cid, shown) = show_card(&mut m, &r, T0 + 70_000.0, STUCK).unwrap();
-        assert_eq!(audits(&m.on_choice(shown + 2000.0, &cid, false))[0]["outcome"], "dismiss");
+        assert_eq!(audits(&m.on_choice(shown + 2000.0, &cid, false, false))[0]["outcome"], "dismiss");
         assert!(m.threshold(Signal::Undo) > 0.85 && m.threshold(Signal::Linger) == MIN_CONFIDENCE);
         let mid = r#"{"stuck":true,"confidence":0.8,"next_step":"Open the Share menu"}"#;
         assert!(show_card(&mut m, &r, T0 + 200_000.0, mid).is_none());
@@ -1209,13 +1259,13 @@ mod tests {
         let r = rules();
         let mut m = on();
         let (cid, shown) = show_card(&mut m, &r, T0, STUCK).unwrap();
-        let o = m.on_choice(shown + 1000.0, &cid, true);
+        let o = m.on_choice(shown + 1000.0, &cid, true, false);
         let goal = o.iter().find_map(|x| if let MOut::Task { goal } = x { Some(goal.clone()) } else { None }).expect("a task");
         assert_eq!(goal, "Click Export, then choose PDF");
         assert!(matches!(Monitor::task_hook(goal), crate::hands::Hook::Start { trust: crate::hands::Trust::Untrusted, .. }));
         // Dismiss and expiry start nothing.
         let (cid, shown) = show_card(&mut m, &r, T0 + 120_000.0, r#"{"stuck":true,"confidence":0.95,"next_step":"Open the Format pane"}"#).unwrap();
-        assert!(!m.on_choice(shown + 1000.0, &cid, false).iter().any(|x| matches!(x, MOut::Task { .. })));
+        assert!(!m.on_choice(shown + 1000.0, &cid, false, false).iter().any(|x| matches!(x, MOut::Task { .. })));
         let (_, shown) = show_card(&mut m, &r, T0 + 240_000.0, r#"{"stuck":true,"confidence":0.95,"next_step":"Choose Save As"}"#).unwrap();
         let o = m.tick(shown + CARD_TTL_MS as f64 + GRACE_MS, &gate(&r));
         assert_eq!(audits(&o)[0]["outcome"], "expired");
@@ -1264,7 +1314,80 @@ mod tests {
         assert_eq!((text.as_str(), keys), ("Click Export, then choose PDF", false));
         assert!(m.owns(&cid) && m.showing());
         assert_eq!(audits(&m.replaced())[0]["outcome"], "expired");
-        assert!(m.on_choice(T0 + 9000.0, &cid, true).is_empty(), "a late answer does nothing");
+        assert!(m.on_choice(T0 + 9000.0, &cid, true, false).is_empty(), "a late answer does nothing");
+    }
+
+
+    #[test]
+    fn typing_into_a_long_document_is_not_lingering() {
+        let r = rules();
+        let mut m = on();
+        let mut doc = "Quarterly report draft with the numbers for every region and the notes from the review".to_string();
+        let mut t = T0;
+        for i in 0..8 {
+            // A few new words every 15 s: never 30 % of the text, so not a material change by itself.
+            doc += &format!(" more{i} words{i}");
+            m.on_screen(t, &screen("amb", "Pages", "Report", &[&doc]), &gate(&r));
+            for k in 0..3 {
+                m.on_user_input(t + 1000.0 + k as f64 * 300.0, "key", None);
+            }
+            assert!(checks(&m.tick(t + 5000.0, &gate(&r))).iter().all(|(_, c)| !signal_of(c).contains("90 seconds")), "{i}");
+            t += 15_000.0;
+        }
+        // The text stops changing while the user keeps clicking: that is a signal after 90 s.
+        for k in 0..7 {
+            m.on_screen(t + k as f64 * 15_000.0, &screen("amb", "Pages", "Report", &[&doc]), &gate(&r));
+        }
+        for k in 0..3 {
+            m.on_user_input(t + 95_000.0 + k as f64 * 300.0, "click", None);
+        }
+        let c = checks(&m.tick(t + 100_000.0, &gate(&r)));
+        assert!(c.iter().any(|(_, c)| signal_of(c).contains("stayed the same for 90 seconds")));
+    }
+
+    #[test]
+    fn show_me_while_robin_is_busy_starts_nothing_and_a_busy_robin_takes_the_card_down() {
+        let r = rules();
+        let mut m = on();
+        let (cid, shown) = show_card(&mut m, &r, T0, STUCK).unwrap();
+        let o = m.on_choice(shown + 1000.0, &cid, true, true);
+        assert!(!o.iter().any(|x| matches!(x, MOut::Task { .. })), "no task over the running one");
+        assert!(matches!(&sends(&o)[..], [Outgoing::Card { text, .. }] if text == BUSY));
+        assert_eq!(audits(&o)[0]["outcome"], "busy");
+        assert!(!m.showing());
+        // A task, question or demo starts while the card is up: it goes, and the app is told.
+        let (cid, shown) = show_card(&mut m, &r, T0 + 120_000.0, r#"{"stuck":true,"confidence":0.95,"next_step":"Open the Format pane"}"#).unwrap();
+        let o = m.tick(shown + 1000.0, &Gate { busy: true, ..gate(&r) });
+        assert!(sends(&o).contains(&Outgoing::DismissChoice { id: cid.clone() }));
+        assert_eq!(audits(&o)[0]["outcome"], "expired");
+        assert!(!m.showing() && m.on_choice(shown + 2000.0, &cid, true, false).is_empty());
+    }
+
+    #[test]
+    fn turning_ambient_help_off_takes_the_card_down() {
+        let r = rules();
+        let mut m = on();
+        let (cid, shown) = show_card(&mut m, &r, T0, STUCK).unwrap();
+        let o = m.set_on(shown + 1000.0, false);
+        assert!(sends(&o).contains(&Outgoing::DismissChoice { id: cid.clone() }));
+        assert_eq!(audits(&o)[0]["outcome"], "expired");
+        assert!(!m.showing() && m.on_choice(shown + 2000.0, &cid, true, false).is_empty());
+    }
+
+    #[test]
+    fn a_step_that_sends_deletes_pays_or_transfers_is_only_shown_to_check() {
+        let r = rules();
+        for step in ["Click Send to mail the report", "Delete the old draft", "Pay the invoice", "Transfer the balance"] {
+            let mut m = on();
+            let ans = format!(r#"{{"stuck":true,"confidence":0.95,"next_step":"{step}"}}"#);
+            let o = undo3(&mut m, &r, T0);
+            let (id, _) = checks(&o)[0].clone();
+            let o = m.on_check_done(T0 + 7000.0, id, Ok(ans), &gate(&r));
+            let (cid, text, yes) = sends(&o).into_iter().find_map(|s| if let Outgoing::AmbientCard { id, text, yes, .. } = s { Some((id, text, yes)) } else { None }).expect(step);
+            assert_eq!((text, yes.as_str()), (format!("Check: {step}"), ""), "{step}");
+            assert!(!m.on_choice(T0 + 8000.0, &cid, true, false).iter().any(|x| matches!(x, MOut::Task { .. })), "{step}");
+        }
+        assert!(!is_risky("Open the Format pane") && !is_risky("Choose Save As"));
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //! Nothing content-bearing is logged: errors are short codes.
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -20,28 +20,42 @@ use tokio::time::Instant;
 pub const DEFAULT_MODEL: &str = "gpt-6.1-terra";
 pub const DEFAULT_EFFORT: &str = "low";
 
-/// Features off: no shell, apps, plugins, MCP, hooks, sub-agents, browser, computer use, image tools or goals. Measured
-/// on 0.179: the first turn's input drops from about 22k tokens (the user's config) to about 5.4k.
+/// Features off: no shell, shell snapshots, exec, apps, plugins, MCP, hooks, sub-agents, browser, computer use, image
+/// tools or goals. Written to the `config.toml` in Robin's Codex home: `--disable` flags did not stop the shell
+/// snapshot (which saved the user's environment to disk), and `unified_exec` stays on in 0.179 whatever is set, so
+/// the shell tool that uses it is off. Measured on 0.179: the first turn's input drops from about 22k tokens (the
+/// user's config) to about 5.4k.
 const FEATURES_OFF: &[&str] = &[
-    "plugins", "apps", "shell_tool", "unified_exec", "multi_agent", "goals", "image_generation", "browser_use", "computer_use",
-    "in_app_browser", "model_catalog_in_context", "view_image", "tool_suggest", "sleep_tool", "collaboration_modes",
-    "code_mode_host", "code_mode_interrupt", "hooks", "deferred_tool_world_state", "defer_goal_tools", "incremental_tools",
-    "incremental_tools_legacy", "skill_mcp_dependency_install",
+    "plugins", "apps", "shell_tool", "shell_snapshot", "unified_exec", "unified_exec_tty", "write_stdin_approval",
+    "command_sessions_world_state", "multi_agent", "goals", "image_generation", "browser_use", "browser_use_external",
+    "browser_use_full_cdp_access", "computer_use", "in_app_browser", "in_app_local_automation", "model_catalog_in_context",
+    "view_image", "tool_suggest", "sleep_tool", "collaboration_modes", "code_mode_host", "code_mode_interrupt", "hooks",
+    "deferred_tool_world_state", "defer_goal_tools", "incremental_tools", "incremental_tools_legacy",
+    "skill_mcp_dependency_install", "tool_call_mcp_elicitation", "remote_plugin", "workspace_dependencies",
+    "external_agent_memory_import", "daemon_auto_start",
 ];
+/// Top-level settings of the same `config.toml` (TOML, dotted keys allowed).
 const CONFIG: &[&str] = &[
-    "include_permissions_instructions=false",
-    "include_environment_context=false",
-    "include_apps_instructions=false",
-    "include_collaboration_mode_instructions=false",
-    "web_search=\"disabled\"",
-    "skills.bundled.enabled=false",
-    "cli_auth_credentials_store=\"file\"",
+    "include_permissions_instructions = false",
+    "include_environment_context = false",
+    "include_apps_instructions = false",
+    "include_collaboration_mode_instructions = false",
+    "web_search = \"disabled\"",
+    "skills.bundled.enabled = false",
+    "cli_auth_credentials_store = \"file\"",
 ];
-/// The ChatGPT sign-in only: an API key would bill the user's API account.
-const STRIP_ENV: &[&str] = &["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"];
-/// Anything else a turn starts (a command, a tool, a sub-agent, a web search) fails the turn.
-const ALLOWED_ITEMS: &[&str] = &["userMessage", "agentMessage", "reasoning"];
-const RPC_WAIT: Duration = Duration::from_secs(20);
+/// Items a turn may start: messages, reasoning, a proposed plan (text) and a context compaction. Anything else (a
+/// command, a file change, an MCP or other tool call, a sub-agent, a web search, an image) fails the turn.
+const ALLOWED_ITEMS: &[&str] = &["userMessage", "agentMessage", "reasoning", "plan", "contextCompaction"];
+/// Well below every caller's timeout (Look 20 s, Hands 30 s, the monitor's own), so a failed Codex call still leaves
+/// time for the Claude retry.
+const RPC_WAIT: Duration = Duration::from_secs(5);
+/// Launch, `initialize` and the account check together.
+const START_WAIT: Duration = Duration::from_secs(4);
+/// Opening a conversation: waiting for a start in progress, the start, then `thread/start`.
+const OPEN_WAIT: Duration = Duration::from_secs(6);
+/// After a turn fails on the sign-in, new conversations use Claude for this many times the minimum backoff (5 min).
+const AUTH_BACKOFF_FACTOR: u32 = 300;
 /// An ended ephemeral thread stays loaded in the app-server (`thread/unsubscribe` does not unload it; measured on
 /// 0.179). New conversations go to a fresh process after this many, and the old one exits when its last thread ends,
 /// so no ended conversation stays in memory for long.
@@ -62,56 +76,114 @@ pub fn find_codex() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Robin's own Codex home: no user AGENTS.md, skills, plugins, MCP servers or hooks. The sign-in is the user's own
-/// `auth.json`, linked (never copied, so a token refresh by either side is seen by both).
+/// Robin's own Codex home: no user AGENTS.md, skills, plugins, MCP servers or hooks. Robin's `config.toml` turns every
+/// tool feature off. The directory is 0700 and every file in it 0600 (the app-server also runs with umask 077).
 pub fn robin_home() -> std::io::Result<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
     let home = PathBuf::from(std::env::var_os("HOME").ok_or_else(|| std::io::Error::other("HOME"))?);
     let dir = home.join("Library/Caches/Robin/codex");
     std::fs::create_dir_all(&dir)?;
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    let user = std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".codex"));
-    let link = dir.join("auth.json");
-    let target = user.join("auth.json");
-    if std::fs::read_link(&link).ok().as_deref() != Some(target.as_path()) {
-        let _ = std::fs::remove_file(&link);
-        std::os::unix::fs::symlink(&target, &link)?;
-    }
+    lock_down(&dir)?;
+    write_private(&dir.join("config.toml"), &config_toml())?;
     Ok(dir)
+}
+
+/// Robin's `config.toml`.
+pub fn config_toml() -> String {
+    let mut s = String::from("# Written by Robin on every start: no tools, no shell, no snapshots. See docs/BRAINS.md.\n");
+    for c in CONFIG {
+        s += c;
+        s.push('\n');
+    }
+    s += "\n[features]\n";
+    for f in FEATURES_OFF {
+        s += &format!("{f} = false\n");
+    }
+    s
+}
+
+/// Directories 0700, files 0600, all the way down. Symlinks (the sign-in) are left alone.
+fn lock_down(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    for e in std::fs::read_dir(dir)?.flatten() {
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_dir() {
+            lock_down(&e.path())?;
+        } else if ft.is_file() {
+            std::fs::set_permissions(e.path(), std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(())
+}
+
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+    f.write_all(text.as_bytes())
+}
+
+/// The user's own sign-in: `$CODEX_HOME/auth.json`, else `~/.codex/auth.json`.
+fn user_auth() -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".codex")).join("auth.json")
+}
+
+/// Robin's `auth.json` is a link to the user's own, so a token refresh by either side is seen by both. A real file
+/// there means the link was replaced (Codex wrote its own copy): the two sign-ins may have split. It is left as it is,
+/// Codex counts as unavailable (`codex_auth_split`) and Claude answers until the user signs in again and removes it.
+/// Robin never writes to the user's Codex home.
+pub fn link_auth(link: &Path, target: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(link) {
+        Ok(m) if m.file_type().is_symlink() => {
+            if std::fs::read_link(link).ok().as_deref() == Some(target) {
+                return Ok(());
+            }
+            // Removing a symlink never touches the file it points to.
+            std::fs::remove_file(link).map_err(|_| "codex_home".to_string())?;
+        }
+        Ok(_) => return Err("codex_auth_split".into()),
+        Err(_) => {}
+    }
+    std::os::unix::fs::symlink(target, link).map_err(|_| "codex_home".to_string())
 }
 
 type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 type Reader = Box<dyn AsyncRead + Send + Unpin>;
-/// Starts one app-server: its stdin, its stdout, and the process (None for the fake in tests).
-pub type Launch = Arc<dyn Fn() -> std::io::Result<(Writer, Reader, Option<Child>)> + Send + Sync>;
+/// Starts one app-server: its stdin, its stdout, and the process (None for the fake in tests). Errors are codes.
+pub type Launch = Arc<dyn Fn() -> Result<(Writer, Reader, Option<Child>), String> + Send + Sync>;
 
-/// The real launcher: `codex app-server` in Robin's Codex home.
+/// The real launcher: `codex app-server` in Robin's Codex home, with only HOME, PATH, CODEX_HOME, LANG and TMPDIR in
+/// its environment (no API keys, tokens or other secrets of the user's shell) and umask 077.
 pub fn launcher(bin: PathBuf, home: PathBuf) -> Launch {
     Arc::new(move || {
-        let mut cmd = Command::new(&bin);
-        cmd.arg("app-server");
-        for f in FEATURES_OFF {
-            cmd.args(["--disable", f]);
-        }
-        for c in CONFIG {
-            cmd.args(["-c", c]);
-        }
+        link_auth(&home.join("auth.json"), &user_auth())?;
         let user_home = std::env::var("HOME").unwrap_or_default();
-        let path = std::env::var("PATH").unwrap_or_default();
-        // `codex` is a node script: node must be on PATH even under a login item's bare PATH.
-        cmd.env("PATH", format!("{path}:/opt/homebrew/bin:/usr/local/bin:{user_home}/.local/bin:/usr/bin:/bin"))
+        let bin_dir = bin.parent().map(|d| d.display().to_string()).unwrap_or_default();
+        let mut cmd = Command::new(&bin);
+        // `codex` is a node script: node is next to it or in the usual places, even under a login item's bare PATH.
+        cmd.arg("app-server")
+            .env_clear()
+            .env("HOME", &user_home)
+            .env("PATH", format!("{bin_dir}:/opt/homebrew/bin:/usr/local/bin:{user_home}/.local/bin:/usr/bin:/bin"))
             .env("CODEX_HOME", &home)
+            .env("LANG", std::env::var("LANG").unwrap_or_else(|_| "en_US.UTF-8".into()))
+            .env("TMPDIR", std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into()))
             .current_dir(&home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        for k in STRIP_ENV {
-            cmd.env_remove(k);
+        // SAFETY: umask is async-signal-safe and touches only the child's own state.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::umask(0o077);
+                Ok(())
+            });
         }
-        let mut child = cmd.spawn()?;
-        let w = child.stdin.take().ok_or_else(|| std::io::Error::other("stdin"))?;
-        let r = child.stdout.take().ok_or_else(|| std::io::Error::other("stdout"))?;
+        let mut child = cmd.spawn().map_err(|_| "codex_missing".to_string())?;
+        let w = child.stdin.take().ok_or("codex_missing")?;
+        let r = child.stdout.take().ok_or("codex_missing")?;
         Ok((Box::new(w) as Writer, Box::new(r) as Reader, Some(child)))
     })
 }
@@ -125,37 +197,62 @@ struct Conn {
     started: AtomicU64,
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
     threads: Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>,
+    /// `turn/start` requests whose caller gave up before the answer: request id -> thread. The turn is interrupted
+    /// as soon as its id arrives.
+    orphans: Mutex<HashMap<u64, String>>,
     next: AtomicU64,
     alive: AtomicBool,
 }
+
+type Reply = oneshot::Receiver<Result<Value, String>>;
 
 impl Conn {
     fn send(&self, v: Value) -> bool {
         self.out.send(format!("{v}\n")).is_ok()
     }
 
-    async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+    fn pending(&self) -> std::sync::MutexGuard<'_, HashMap<u64, oneshot::Sender<Result<Value, String>>>> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+
+    /// Sends a request. A dead process fails at once instead of after RPC_WAIT. (`alive` is read after the insert:
+    /// the reader marks the process dead before it clears `pending`, so the request is failed one way or the other.)
+    fn request(&self, method: &str, params: Value) -> Result<(u64, Reply), String> {
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
-        if !self.send(json!({"id": id, "method": method, "params": params})) {
-            self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        self.pending().insert(id, tx);
+        if !self.is_alive() || !self.send(json!({"id": id, "method": method, "params": params})) {
+            self.pending().remove(&id);
             return Err("codex_down".into());
         }
-        match tokio::time::timeout(RPC_WAIT, rx).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(_)) => Err("codex_down".into()),
-            Err(_) => {
-                self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-                Err("codex_timeout".into())
-            }
+        Ok((id, rx))
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        let (id, mut rx) = self.request(method, params)?;
+        let r = wait(&mut rx).await;
+        if r.as_ref().is_err_and(|e| e == "codex_timeout") {
+            self.pending().remove(&id);
         }
+        r
     }
 
     /// A request whose answer nobody waits for (interrupt, unsubscribe). Safe from `Drop`.
     fn fire(&self, method: &str, params: Value) {
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         self.send(json!({"id": id, "method": method, "params": params}));
+    }
+}
+
+async fn wait(rx: &mut Reply) -> Result<Value, String> {
+    match tokio::time::timeout(RPC_WAIT, rx).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(_)) => Err("codex_down".into()),
+        Err(_) => Err("codex_timeout".into()),
     }
 }
 
@@ -187,9 +284,17 @@ async fn read_loop(weak: Weak<Conn>, rd: Reader, owner: Weak<Inner>) {
             }
             (None, Some(id)) => {
                 let Some(id) = id.as_u64() else { continue };
-                if let Some(tx) = conn.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
-                    let r = if m.get("error").is_some() { Err("codex_error".to_string()) } else { Ok(m["result"].clone()) };
+                let r = if m.get("error").is_some() { Err("codex_error".to_string()) } else { Ok(m["result"].clone()) };
+                // Answered under the lock: a turn guard that finds no pending entry finds the answer in its receiver.
+                let mut pending = conn.pending();
+                if let Some(tx) = pending.remove(&id) {
                     let _ = tx.send(r);
+                } else if let Some(th) = conn.orphans.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
+                    drop(pending);
+                    // A turn whose caller gave up before this answer: stop it now.
+                    if let Some(turn) = m["result"]["turn"]["id"].as_str() {
+                        conn.fire("turn/interrupt", json!({"threadId": th, "turnId": turn}));
+                    }
                 }
             }
             _ => {}
@@ -199,7 +304,7 @@ async fn read_loop(weak: Weak<Conn>, rd: Reader, owner: Weak<Inner>) {
     let Some(conn) = weak.upgrade() else { return };
     conn.alive.store(false, Ordering::SeqCst);
     // Dropping the senders fails every waiting call and turn.
-    conn.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    conn.pending().clear();
     conn.threads.lock().unwrap_or_else(|e| e.into_inner()).clear();
     if let Some(inner) = owner.upgrade() {
         Codex { inner }.died(&conn);
@@ -283,22 +388,23 @@ impl Codex {
         d.min(BACKOFF_MAX.max(self.inner.backoff_min))
     }
 
-    /// The live connection, starting the app-server if needed. Fails fast while backing off.
+    /// The live connection, starting the app-server if needed. Fails fast while backing off, except that a used-up
+    /// process that is still alive keeps serving while a fresh one cannot start.
     async fn conn(&self) -> Result<Arc<Conn>, String> {
         let _g = self.inner.starting.lock().await;
-        {
-            let st = self.st();
-            let fresh = |c: &&Arc<Conn>| c.alive.load(Ordering::SeqCst) && c.started.load(Ordering::SeqCst) < RECYCLE_AFTER as u64;
+        let old = {
+            let mut st = self.st();
+            let fresh = |c: &&Arc<Conn>| c.is_alive() && c.started.load(Ordering::SeqCst) < RECYCLE_AFTER as u64;
             if let Some(c) = st.conn.as_ref().filter(fresh) {
                 return Ok(c.clone());
             }
             if st.retry_at.is_some_and(|t| Instant::now() < t) {
-                return Err(st.last_err.clone());
+                return st.conn.as_ref().filter(|c| c.is_alive()).cloned().ok_or_else(|| st.last_err.clone());
             }
-        }
-        // A used-up process is let go now: it exits when its last open thread ends.
-        let old = self.st().conn.take();
-        let r = self.start().await;
+            // A used-up process is let go now: it exits when its last open thread ends.
+            st.conn.take()
+        };
+        let r = tokio::time::timeout(START_WAIT, self.start()).await.unwrap_or_else(|_| Err("codex_timeout".into()));
         let mut st = self.st();
         match r {
             Ok(c) => {
@@ -307,25 +413,23 @@ impl Codex {
                 Ok(c)
             }
             Err(e) => {
-                // A live old process keeps serving until a new one starts.
-                st.conn = old.filter(|c| c.alive.load(Ordering::SeqCst));
-                if let Some(c) = st.conn.clone() {
-                    return Ok(c);
-                }
                 st.fails += 1;
                 st.retry_at = Some(Instant::now() + self.backoff(st.fails));
                 st.last_err = e.clone();
-                Err(e)
+                // A live old process keeps serving until a new one starts.
+                st.conn = old.filter(|c| c.is_alive());
+                st.conn.clone().ok_or(e)
             }
         }
     }
 
     async fn start(&self) -> Result<Arc<Conn>, String> {
         self.st().launches += 1;
-        let (mut wr, rd, child) = (self.inner.launch)().map_err(|_| "codex_missing".to_string())?;
+        let (mut wr, rd, child) = (self.inner.launch)()?;
         let (out, mut orx) = mpsc::unbounded_channel::<String>();
         let conn = Arc::new(Conn {
-            out, _child: child, started: AtomicU64::new(0), pending: Mutex::new(HashMap::new()), threads: Mutex::new(HashMap::new()), next: AtomicU64::new(1), alive: AtomicBool::new(true),
+            out, _child: child, started: AtomicU64::new(0), pending: Mutex::new(HashMap::new()), threads: Mutex::new(HashMap::new()),
+            orphans: Mutex::new(HashMap::new()), next: AtomicU64::new(1), alive: AtomicBool::new(true),
         });
         tokio::spawn(async move {
             while let Some(s) = orx.recv().await {
@@ -384,8 +488,22 @@ impl Codex {
         self.st().fails = 0;
     }
 
-    /// A new conversation: an ephemeral thread with `system` as its only instructions.
+    /// A turn failed on the sign-in (expired or revoked): new conversations go to Claude for a while instead of
+    /// failing their first turn each time. Open conversations keep their process.
+    fn auth_failed(&self) {
+        let mut st = self.st();
+        st.conn = None;
+        st.fails += 1;
+        st.retry_at = Some(Instant::now() + self.inner.backoff_min.saturating_mul(AUTH_BACKOFF_FACTOR));
+        st.last_err = "codex_signed_out".into();
+    }
+
+    /// A new conversation: an ephemeral thread with `system` as its only instructions. Bounded by OPEN_WAIT.
     pub async fn thread(&self, system: &str, effort: &str) -> Result<Thread, String> {
+        tokio::time::timeout(OPEN_WAIT, self.open_thread(system, effort)).await.unwrap_or_else(|_| Err("codex_timeout".into()))
+    }
+
+    async fn open_thread(&self, system: &str, effort: &str) -> Result<Thread, String> {
         let conn = self.conn().await?;
         conn.started.fetch_add(1, Ordering::SeqCst);
         let params = json!({
@@ -434,18 +552,35 @@ fn error_code(turn: &Value) -> String {
     }
 }
 
-/// Interrupts the turn unless it completed: a dropped (aborted, timed out) turn stops on the server too.
+/// Interrupts the turn unless it completed: a dropped (aborted, timed out) turn stops on the server too. Armed before
+/// `turn/start` answers: a turn dropped while waiting for its id is interrupted when the id arrives.
 struct Interrupt<'a> {
     conn: &'a Conn,
     thread: &'a str,
-    turn: String,
+    /// The `turn/start` request and its answer.
+    req: u64,
+    rx: Reply,
+    turn: Option<String>,
     armed: bool,
 }
 
 impl Drop for Interrupt<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            self.conn.fire("turn/interrupt", json!({"threadId": self.thread, "turnId": self.turn}));
+        if !self.armed {
+            return;
+        }
+        let turn = self.turn.clone().or_else(|| {
+            let mut pending = self.conn.pending();
+            if pending.remove(&self.req).is_some() {
+                // Not answered yet: the reader interrupts the turn when its id arrives.
+                self.conn.orphans.lock().unwrap_or_else(|e| e.into_inner()).insert(self.req, self.thread.to_string());
+                return None;
+            }
+            drop(pending);
+            self.rx.try_recv().ok()?.ok()?["turn"]["id"].as_str().map(str::to_string)
+        });
+        if let Some(turn) = turn {
+            self.conn.fire("turn/interrupt", json!({"threadId": self.thread, "turnId": turn}));
         }
     }
 }
@@ -464,14 +599,21 @@ impl Thread {
         &self.id
     }
 
+    /// False once its app-server process ended: every turn on it fails.
+    pub fn alive(&self) -> bool {
+        self.conn.is_alive()
+    }
+
     /// Sends one user message and streams the reply text (`on(Some(text so far))`, `on(None)` before the first
     /// token). Returns the final answer.
     pub async fn turn(&mut self, input: Vec<Value>, mut on: impl FnMut(Option<&str>)) -> Result<String, String> {
         while self.rx.try_recv().is_ok() {}
         let params = json!({"threadId": self.id, "input": input, "effort": self.effort});
-        let r = self.conn.call("turn/start", params).await?;
+        let (req, rx) = self.conn.request("turn/start", params)?;
+        let mut guard = Interrupt { conn: &self.conn, thread: &self.id, req, rx, turn: None, armed: true };
+        let r = wait(&mut guard.rx).await?;
         let turn_id = r["turn"]["id"].as_str().ok_or("codex_error")?.to_string();
-        let mut guard = Interrupt { conn: &self.conn, thread: &self.id, turn: turn_id.clone(), armed: true };
+        guard.turn = Some(turn_id.clone());
         let (mut text, mut done_text, mut first) = (String::new(), None::<String>, true);
         loop {
             let Some(m) = self.rx.recv().await else { return Err("codex_down".into()) };
@@ -504,12 +646,15 @@ impl Thread {
                 }
                 "turn/completed" => {
                     guard.armed = false;
-                    return if p["turn"]["status"] == "completed" {
+                    if p["turn"]["status"] == "completed" {
                         self.codex.turn_ok();
-                        Ok(done_text.unwrap_or(text))
-                    } else {
-                        Err(error_code(&p["turn"]))
-                    };
+                        return Ok(done_text.unwrap_or(text));
+                    }
+                    let e = error_code(&p["turn"]);
+                    if e == "codex_signed_out" {
+                        self.codex.auth_failed();
+                    }
+                    return Err(e);
                 }
                 _ => {}
             }
@@ -541,11 +686,13 @@ pub(crate) mod fake {
         pub account: &'static str,
         /// Close the pipe (the process "dies") after this many turns; 0 = never.
         pub die_after_turns: u64,
+        /// Never answer `initialize` (a hung start).
+        pub hang_start: bool,
     }
 
     impl Fake {
         pub fn new() -> Fake {
-            Fake { seen: Arc::default(), fail_launches: Arc::new(AtomicU64::new(0)), account: "chatgpt", die_after_turns: 0 }
+            Fake { seen: Arc::default(), fail_launches: Arc::new(AtomicU64::new(0)), account: "chatgpt", die_after_turns: 0, hang_start: false }
         }
 
         pub fn methods(&self) -> Vec<String> {
@@ -553,21 +700,21 @@ pub(crate) mod fake {
         }
 
         pub fn launch(&self) -> Launch {
-            let (seen, fails, account, die) = (self.seen.clone(), self.fail_launches.clone(), self.account, self.die_after_turns);
+            let (seen, fails, account, die, hang) = (self.seen.clone(), self.fail_launches.clone(), self.account, self.die_after_turns, self.hang_start);
             Arc::new(move || {
                 if fails.load(Ordering::SeqCst) > 0 {
                     fails.fetch_sub(1, Ordering::SeqCst);
-                    return Err(std::io::Error::other("no codex"));
+                    return Err("codex_missing".into());
                 }
                 let (client_w, server_r) = tokio::io::duplex(1 << 20);
                 let (server_w, client_r) = tokio::io::duplex(1 << 20);
-                tokio::spawn(serve(server_r, server_w, seen.clone(), account, die));
+                tokio::spawn(serve(server_r, server_w, seen.clone(), account, die, hang));
                 Ok((Box::new(client_w) as Writer, Box::new(client_r) as Reader, None))
             })
         }
     }
 
-    async fn serve(r: tokio::io::DuplexStream, mut w: tokio::io::DuplexStream, seen: Arc<Mutex<Seen>>, account: &'static str, die: u64) {
+    async fn serve(r: tokio::io::DuplexStream, mut w: tokio::io::DuplexStream, seen: Arc<Mutex<Seen>>, account: &'static str, die: u64, hang: bool) {
         let mut lines = BufReader::new(r).lines();
         let (mut threads, mut turns) = (0u64, 0u64);
         while let Ok(Some(l)) = lines.next_line().await {
@@ -577,6 +724,7 @@ pub(crate) mod fake {
             let id = m["id"].clone();
             let mut out: Vec<Value> = vec![];
             match method.as_str() {
+                "initialize" if hang => {}
                 "initialize" => out.push(json!({"id": id, "result": {}})),
                 "account/read" => {
                     let acct = if account.is_empty() { Value::Null } else { json!({"type": account}) };
@@ -588,6 +736,9 @@ pub(crate) mod fake {
                 }
                 "turn/start" => {
                     turns += 1;
+                    if m["params"]["input"][0]["text"] == "late" {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
                     let th = m["params"]["threadId"].as_str().unwrap().to_string();
                     let tu = format!("tu{turns}");
                     out.push(json!({"id": id, "result": {"turn": {"id": tu}}}));
@@ -603,6 +754,12 @@ pub(crate) mod fake {
                         "tool" => out.push(n("item/started", json!({"turnId": tu, "item": {"type": "commandExecution"}}))),
                         "ask" => out.push(json!({"id": "srv1", "method": "item/commandExecution/requestApproval", "params": {"threadId": th}})),
                         "fail" => out.push(done("failed", json!({"message": "SECRET-CONTENT leaked", "codexErrorInfo": "other"}))),
+                        "unauth" => out.push(done("failed", json!({"message": "token revoked", "codexErrorInfo": "unauthorized"}))),
+                        "compact" => {
+                            out.push(n("item/started", json!({"turnId": tu, "item": {"type": "contextCompaction"}})));
+                            out.push(n("item/completed", json!({"turnId": tu, "item": {"type": "agentMessage", "text": "re:compact"}})));
+                            out.push(done("completed", Value::Null));
+                        }
                         t => {
                             out.push(n("item/started", json!({"turnId": tu, "item": {"type": "agentMessage"}})));
                             out.push(n("item/agentMessage/delta", json!({"turnId": tu, "delta": "re:"})));
@@ -735,7 +892,8 @@ mod tests {
         let _ = ask(&mut t, "hi").await;
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!c.is_up());
-        assert!(ask(&mut t, "again").await.is_err(), "a thread of the dead process fails");
+        let again = tokio::time::timeout(Duration::from_secs(1), ask(&mut t, "again")).await;
+        assert_eq!(again.expect("fails at once, not after RPC_WAIT"), Err("codex_down".into()), "a thread of the dead process fails");
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert_eq!(c.launches(), 2, "restarted on its own");
         assert!(c.is_up());
@@ -755,6 +913,140 @@ mod tests {
         assert_eq!(ask(&mut next, "hi").await.unwrap(), "re:hi");
         drop(open);
         assert!(c.is_up());
+    }
+
+
+    #[tokio::test]
+    async fn a_waiting_thread_of_a_dead_process_fails_at_once() {
+        let mut f = Fake::new();
+        f.die_after_turns = 1;
+        let c = codex(&f);
+        let mut a = c.thread("s", "low").await.unwrap();
+        let mut spare = c.thread("s", "low").await.unwrap();
+        let _ = ask(&mut a, "hi").await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!spare.alive(), "a pool can see it and drop it");
+        let t0 = std::time::Instant::now();
+        assert_eq!(ask(&mut spare, "q").await.unwrap_err(), "codex_down");
+        assert!(t0.elapsed() < Duration::from_millis(500), "{:?}", t0.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_hung_start_gives_up_well_before_any_caller_timeout() {
+        let mut f = Fake::new();
+        f.hang_start = true;
+        let c = codex(&f);
+        let t0 = Instant::now();
+        assert_eq!(c.thread("s", "low").await.err().unwrap(), "codex_timeout");
+        assert!(t0.elapsed() < START_WAIT + Duration::from_millis(500), "{:?}", t0.elapsed());
+        // Backing off: the next caller fails at once.
+        let t1 = Instant::now();
+        assert_eq!(c.thread("s", "low").await.err().unwrap(), "codex_timeout");
+        assert!(t1.elapsed() < Duration::from_millis(50));
+        assert!(RPC_WAIT.as_millis() as f64 * 2.0 < crate::look::MODEL_WAIT_MS);
+    }
+
+    #[tokio::test]
+    async fn a_failed_recycle_launch_backs_off_and_the_old_process_keeps_serving() {
+        let f = Fake::new();
+        let c = codex(&f);
+        for _ in 0..RECYCLE_AFTER {
+            drop(c.thread("s", "low").await.unwrap());
+        }
+        f.fail_launches.store(5, Ordering::SeqCst);
+        let mut t = c.thread("s", "low").await.expect("the used-up process serves");
+        assert_eq!(ask(&mut t, "hi").await.unwrap(), "re:hi");
+        drop(c.thread("s", "low").await.unwrap());
+        assert_eq!(c.launches(), 2, "one failed launch, then no new attempt within the backoff");
+    }
+
+    #[tokio::test]
+    async fn a_turn_dropped_before_turn_start_answers_is_interrupted_when_it_does() {
+        let f = Fake::new();
+        let c = codex(&f);
+        let mut t = c.thread("s", "low").await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(30), ask(&mut t, "late")).await.is_err());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(f.methods().contains(&"turn/interrupt".to_string()), "{:?}", f.methods());
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_failure_sends_new_conversations_to_claude_for_a_while() {
+        let f = Fake::new();
+        let c = codex(&f);
+        let mut t = c.thread("s", "low").await.unwrap();
+        assert_eq!(ask(&mut t, "unauth").await.unwrap_err(), "codex_signed_out");
+        assert_eq!(c.thread("s", "low").await.err().unwrap(), "codex_signed_out", "no new first turn that fails the same way");
+        assert!(!c.is_up());
+        assert_eq!(c.launches(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_context_compaction_is_not_a_tool() {
+        let f = Fake::new();
+        let c = codex(&f);
+        let mut t = c.thread("s", "low").await.unwrap();
+        assert_eq!(ask(&mut t, "compact").await.unwrap(), "re:compact");
+    }
+
+    #[test]
+    fn config_turns_off_every_tool_feature_and_the_shell_snapshot() {
+        let cfg = config_toml();
+        let (top, feats) = cfg.split_once("\n[features]\n").expect("a features table");
+        for f in ["shell_tool", "shell_snapshot", "unified_exec", "apps", "plugins", "hooks", "browser_use", "computer_use", "view_image"] {
+            assert!(feats.lines().any(|l| l == format!("{f} = false")), "{f}");
+        }
+        assert!(!feats.contains('['), "no other table after features");
+        for k in ["skills.bundled.enabled = false", "web_search = \"disabled\"", "cli_auth_credentials_store = \"file\""] {
+            assert!(top.lines().any(|l| l == k), "{k}");
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("robin-codex-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_real_auth_file_is_never_deleted_and_counts_as_a_split() {
+        let d = scratch("auth");
+        let (link, target) = (d.join("auth.json"), d.join("user-auth.json"));
+        link_auth(&link, &target).unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), target);
+        // A link elsewhere is pointed back.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(d.join("other.json"), &link).unwrap();
+        link_auth(&link, &target).unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), target);
+        // Codex replaced the link with its own copy: left alone, and Codex is unavailable.
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, "{\"tokens\":\"robin-copy\"}").unwrap();
+        assert_eq!(link_auth(&link, &target).unwrap_err(), "codex_auth_split");
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "{\"tokens\":\"robin-copy\"}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn the_app_server_gets_a_bare_environment_and_umask_077() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = scratch("env");
+        let bin = d.join("codex");
+        std::fs::write(&bin, "#!/bin/sh\numask > \"$CODEX_HOME/umask\"\nenv > \"$CODEX_HOME/env\"\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let home = d.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let (_w, _r, child) = (launcher(bin, home.clone()))().unwrap();
+        child.unwrap().wait().await.unwrap();
+        let env = std::fs::read_to_string(home.join("env")).unwrap();
+        let keys: Vec<&str> = env.lines().filter_map(|l| l.split_once('=').map(|(k, _)| k)).filter(|k| !matches!(*k, "PWD" | "SHLVL" | "_" | "OLDPWD")).collect();
+        let mut keys = keys;
+        keys.sort();
+        assert_eq!(keys, ["CODEX_HOME", "HOME", "LANG", "PATH", "TMPDIR"]);
+        assert_eq!(std::fs::read_to_string(home.join("umask")).unwrap().trim(), "0077");
+        assert_eq!(std::fs::metadata(home.join("env")).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

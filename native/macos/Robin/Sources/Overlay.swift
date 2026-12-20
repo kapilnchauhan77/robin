@@ -519,21 +519,22 @@ final class ChoiceCard {
     }
 
     /// `keys: false` (an unasked ambient card): only a click answers it, so Enter and Esc stay with the user's app.
+    /// An empty `yes` shows the `no` button only, and Enter does not answer it.
     func show(id: String, text: String, yes: String, no: String, ttlMs: Double, keys: Bool = true) {
         if let old = currentId { answer(old, false) }
         gen += 1
         let g = gen
         currentId = id
         let yt = String(yes.prefix(20)), nt = String(no.prefix(20))
-        yesW = ChoiceButton.width(yt)
+        yesW = yt.isEmpty ? 0 : ChoiceButton.width(yt)
         noW = ChoiceButton.width(nt)
-        let yp = buttonPanel(yt, primary: true) { [weak self] in self?.answer(id, true) }
+        let yp = yt.isEmpty ? nil : buttonPanel(yt, primary: true) { [weak self] in self?.answer(id, true) }
         let np = buttonPanel(nt, primary: false) { [weak self] in self?.answer(id, false) }
         yesPanel = yp
         noPanel = np
         // The card's own timer runs a little longer than ours, so ours always answers first.
         card.show(text, ttlMs: ttlMs + 1000, error: false)
-        for p in [yp, np] {
+        for p in [yp, np].compactMap({ $0 }) {
             p.alphaValue = 0
             p.orderFrontRegardless()
             NSAnimationContext.runAnimationGroup { c in c.duration = 0.18; p.animator().alphaValue = 1 }
@@ -562,7 +563,8 @@ final class ChoiceCard {
         let y = f.minY + 10
         let yesX = f.maxX - 16 - yesW
         yesPanel?.setFrame(NSRect(x: yesX, y: y, width: yesW, height: buttonH), display: true)
-        noPanel?.setFrame(NSRect(x: yesX - 8 - noW, y: y, width: noW, height: buttonH), display: true)
+        let noX = yesPanel == nil ? f.maxX - 16 - noW : yesX - 8 - noW
+        noPanel?.setFrame(NSRect(x: noX, y: y, width: noW, height: buttonH), display: true)
     }
 
     private func answer(_ id: String, _ ok: Bool) {
@@ -617,7 +619,9 @@ final class ChoiceCard {
         guard let id = currentId, !e.isARepeat, !e.isRobins, Date().timeIntervalSince(shownAt) > 0.25,
               e.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
         switch e.keyCode {
-        case 36, 76: answer(id, true); return true
+        case 36, 76:
+            guard yesPanel != nil else { return false }
+            answer(id, true); return true
         case 53: answer(id, false); return true
         default: return false
         }

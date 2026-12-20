@@ -59,6 +59,10 @@ pub trait Backend {
 /// One conversation with a backend.
 pub trait Conversation {
     fn turn<'a>(&'a mut self, content: Value, on: &'a mut dyn FnMut(TurnEv)) -> LocalFut<'a, Result<String, String>>;
+    /// False when it can no longer answer (its Codex app-server ended).
+    fn alive(&self) -> bool {
+        true
+    }
 }
 
 /// `claude -p` processes.
@@ -109,6 +113,10 @@ impl Conversation for codex::Thread {
             })
             .await
         })
+    }
+
+    fn alive(&self) -> bool {
+        codex::Thread::alive(self)
     }
 }
 
@@ -254,6 +262,10 @@ impl Session {
 
     pub fn backend(&self) -> &'static str {
         self.backend
+    }
+
+    pub fn alive(&self) -> bool {
+        self.conv.alive()
     }
 
     /// Sends one user message and streams the reply. Returns the whole text. When the first turn of a Codex
@@ -496,12 +508,14 @@ impl Pool {
         }
     }
 
-    /// A warmed session if one is ready, otherwise a fresh one (slower). Refills in the background.
+    /// A warmed session if one is ready, otherwise a fresh one (slower). Refills in the background. A warmed session
+    /// whose Codex app-server ended is dropped: its turn would fail and leave no time for Claude.
     pub async fn take(&self, now: f64) -> Result<Session, String> {
         let ready = {
             let mut i = self.inner.borrow_mut();
             i.last_active = now;
             i.asleep = false;
+            i.ready.retain(Session::alive);
             i.ready.pop_front()
         };
         self.fill();
@@ -657,6 +671,81 @@ mod tests {
         assert_eq!(s.turn(text("q"), |_| {}).await.unwrap(), "codex:q");
         assert_eq!(opened.get(), 2);
         assert_eq!(s.backend(), "codex");
+    }
+
+    #[tokio::test]
+    async fn the_pool_drops_a_warmed_session_whose_codex_process_ended() {
+        let alive = Rc::new(Cell::new(true));
+        struct Conv(Rc<Cell<bool>>, &'static str);
+        impl Conversation for Conv {
+            fn turn<'a>(&'a mut self, _c: Value, _on: &'a mut dyn FnMut(TurnEv)) -> LocalFut<'a, Result<String, String>> {
+                let r = if self.0.get() { Ok(self.1.to_string()) } else { Err("codex_down".to_string()) };
+                Box::pin(async move { r })
+            }
+            fn alive(&self) -> bool {
+                self.0.get()
+            }
+        }
+        struct Dies(Rc<Cell<bool>>);
+        impl Backend for Dies {
+            fn name(&self) -> &'static str {
+                "codex"
+            }
+            fn model(&self, _a: &str) -> String {
+                "terra".into()
+            }
+            fn open(&self, _m: &str, _s: &str, _e: &str, _w: Option<&str>) -> LocalFut<'static, Result<Box<dyn Conversation>, String>> {
+                let up = self.0.clone();
+                Box::pin(async move {
+                    if up.get() { Ok(Box::new(Conv(up, "codex")) as Box<dyn Conversation>) } else { Err("codex_down".into()) }
+                })
+            }
+        }
+        let b = Brain::new(Some(Rc::new(Dies(alive.clone()))), fake("claude", false, 0), true);
+        let p = Pool::with_brain(b, "haiku", "sys", 0, 0.0);
+        let brain = p.inner.borrow().brain.clone();
+        let s = brain.open("haiku", "sys", "low", None).await.unwrap();
+        p.inner.borrow_mut().ready.push_back(s);
+        alive.set(false);
+        let mut s = p.take(1.0).await.unwrap();
+        assert_eq!(s.backend(), "claude", "the dead warmed session is not handed out");
+        assert_eq!(s.turn(text("q"), |_| {}).await.unwrap(), "claude:q");
+    }
+
+    /// The real app-server killed under a warm session: the next question is answered on Claude, and how long that
+    /// takes. `cargo test -p robind --lib -- --ignored codex_live --nocapture`. Costs one Codex and one Claude call.
+    #[tokio::test]
+    #[ignore]
+    async fn codex_live_fallback_after_the_app_server_is_killed() {
+        let home = codex::robin_home().unwrap();
+        let c = Codex::new(codex::launcher(codex::find_codex().expect("codex CLI"), home.clone()), home, codex::DEFAULT_MODEL, codex::DEFAULT_EFFORT);
+        let claude = find_claude();
+        let ok = claude.is_some();
+        let b = Brain::new(Some(Rc::new(c.clone())), Rc::new(ClaudeBackend { claude }), ok);
+        let p = Pool::with_brain(b.clone(), "haiku", "You answer with strict JSON only.", 0, 0.0);
+        let warm = b.open("haiku", "You answer with strict JSON only.", "low", None).await.unwrap();
+        assert_eq!(warm.backend(), "codex");
+        p.inner.borrow_mut().ready.push_back(warm);
+        let mut held = b.open("haiku", "You answer with strict JSON only.", "low", None).await.unwrap();
+        // Kill the app-server (our only child process) and everything under it.
+        let me = std::process::id().to_string();
+        let kids = String::from_utf8(std::process::Command::new("pgrep").args(["-P", &me]).output().unwrap().stdout).unwrap();
+        for k in kids.split_whitespace() {
+            let _ = std::process::Command::new("pkill").args(["-9", "-P", k]).status();
+            let _ = std::process::Command::new("kill").args(["-9", k]).status();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!c.is_up(), "killed");
+        let q = json!([{"type": "text", "text": "Reply {\"ok\":true}"}]);
+        let t0 = std::time::Instant::now();
+        let mut s = p.take(1.0).await.unwrap();
+        let a = s.turn(q.clone(), |_| {}).await.expect("an answer");
+        println!("pooled session after kill: backend {} in {} ms: {a}", s.backend(), t0.elapsed().as_millis());
+        assert_eq!(s.backend(), "claude");
+        let t1 = std::time::Instant::now();
+        let a = held.turn(q, |_| {}).await.expect("an answer");
+        println!("open session after kill: backend {} in {} ms: {a}", held.backend(), t1.elapsed().as_millis());
+        assert_eq!(held.backend(), "claude");
     }
 
     #[test]

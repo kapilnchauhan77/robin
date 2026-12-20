@@ -46,6 +46,8 @@ pub const ROTATE_TURNS: u32 = 12;
 /// The next session starts warming this many turns in, so it is ready by ROTATE_TURNS.
 pub const PREWARM_TURNS: u32 = 10;
 const MAX_FAILURES: u32 = 3;
+/// After a Codex drawing session fails (its app-server died or hung), new sessions use Claude for this long.
+const CODEX_OFF_MS: f64 = 60_000.0;
 const RECENT_PIECES: usize = 4;
 
 pub const DRAWING_LABEL: &str = "Drawing… (say “stop drawing” to end)";
@@ -645,6 +647,7 @@ struct Ctl {
     next_sid: u64,
     idle_at: Option<f64>,
     cwd: PathBuf,
+    codex_off_until: f64,
 }
 
 async fn run(
@@ -681,6 +684,7 @@ async fn run(
         next_sid: 0,
         idle_at: None,
         cwd,
+        codex_off_until: 0.0,
     };
     loop {
         let sleep = c.deadline().map(|d| Duration::from_secs_f64(((d - now_ms()).max(0.0)) / 1000.0)).unwrap_or(Duration::from_secs(3600));
@@ -753,7 +757,7 @@ impl Ctl {
 
     async fn spawn_session(&mut self, first: &str, seed_rev: u64) -> Option<Slot> {
         self.next_sid += 1;
-        let codex = self.cfg.codex.clone().filter(|c| c.is_up());
+        let codex = self.cfg.codex.clone().filter(|c| c.is_up() && now_ms() >= self.codex_off_until);
         let spawned = match codex {
             Some(c) => Ok(Session::spawn_codex(self.next_sid, c, self.sess_tx.clone())),
             None => {
@@ -1314,6 +1318,9 @@ impl Ctl {
                 self.finish_stop_if_done();
             }
             Event::Exited => {
+                if slot.s.is_codex() {
+                    self.codex_off_until = now + CODEX_OFF_MS;
+                }
                 if is_next {
                     st.next = None;
                     return;

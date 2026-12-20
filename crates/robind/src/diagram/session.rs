@@ -290,6 +290,11 @@ impl Session {
                         }
                     })
                     .await;
+                if matches!(r.as_ref().map_err(String::as_str), Err("codex_down" | "codex_timeout")) {
+                    // The app-server died or does not answer: the controller starts a fresh session, on Claude.
+                    let _ = tx.send((id, Event::Exited));
+                    return;
+                }
                 let problem = match r.as_ref().map_err(String::as_str) {
                     Err("codex_signed_out") => Some(Problem::SignIn),
                     Err("codex_limit") => Some(Problem::Limit),
@@ -299,6 +304,10 @@ impl Session {
             }
         });
         Session { id, kind: Kind::Codex { tx: in_tx, task } }
+    }
+
+    pub fn is_codex(&self) -> bool {
+        matches!(self.kind, Kind::Codex { .. })
     }
 
     /// Asks for the account (answered with `Event::Account`). Nothing is billed. A Codex session reports it itself.
@@ -371,6 +380,22 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_codex_session_whose_app_server_died_exits_so_the_controller_moves_on() {
+        let mut f = crate::codex::fake::Fake::new();
+        f.die_after_turns = 1;
+        let c = crate::codex::Codex::with_backoff(f.launch(), PathBuf::from("/tmp"), "m", "low", std::time::Duration::from_millis(40));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut s = Session::spawn_codex(3, c, tx);
+        assert!(s.is_codex());
+        s.send("hi").await.unwrap();
+        while !matches!(rx.recv().await, Some((_, Event::Result { .. }))) {}
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        s.send("again").await.unwrap();
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv()).await.expect("at once").unwrap();
+        assert_eq!(ev, (3, Event::Exited));
+    }
 
     #[test]
     fn events() {

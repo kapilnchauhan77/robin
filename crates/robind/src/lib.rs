@@ -1,4 +1,5 @@
 //! robind: the Robin background daemon.
+pub mod ambient;
 pub mod apps;
 pub mod attention;
 pub mod audit;

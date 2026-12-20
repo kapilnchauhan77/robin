@@ -53,7 +53,7 @@ final class ScreenLook {
         }.count
     }
 
-    func capture(id: String, ax: Bool = false) {
+    func capture(id: String, ax: Bool = false, axOnly: Bool = false) {
         let pointer = NSEvent.mouseLocation
         let screen = NSScreen.screens.first { NSMouseInRect(pointer, $0.frame, false) } ?? NSScreen.main ?? NSScreen.screens[0]
         let did = Coords.displayID(screen)
@@ -67,6 +67,21 @@ final class ScreenLook {
             "display": ["x": bounds.minX, "y": bounds.minY, "w": bounds.width, "h": bounds.height],
             "scale": screen.backingScaleFactor, "pointer": ["x": q.x, "y": q.y], "front_app": front,
         ]
+        // P5 ambient glance: the front window's text elements only. No screenshot, and the element references are not
+        // kept (a running task's snapshot stays as it was). Never Robin's own windows.
+        if axOnly {
+            guard let walk, NSWorkspace.shared.frontmostApplication?.processIdentifier != getpid() else {
+                return fail(id, "no_window", base)
+            }
+            Task { @MainActor in
+                let w = await walk.value
+                var b = base
+                b["elements"] = w.elements
+                if !w.trusted { b["error"] = "ax_denied" }
+                self.daemon.send(b)
+            }
+            return
+        }
         if let path = fixedImage {
             // Test mode: a fixed screenshot stands in for the display under the pointer. ROBIN_TEST_SCREEN plays the
             // permission cases: "denied" (not granted), "wallpaper" (granted, but this process only sees the desktop).

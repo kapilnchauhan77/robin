@@ -1,6 +1,7 @@
+use robind::ambient::{self, AOut, Ambient, Gate};
 use robind::apps::{default_roots, AppIndex};
 use robind::audit::Audit;
-use robind::brain::{Pool, TurnEv};
+use robind::brain::{self, Pool, Session, TurnEv};
 use robind::hands::{self, Hands, Tier};
 use robind::look::{self, Look};
 use robind::diagram::{self, DgIn};
@@ -10,7 +11,7 @@ use robind::dropped::{Inbox, Subject};
 use robind::mcp::{self, Hub, ToolInfo};
 use robind::memory::{self, KeychainKey, Memory};
 use robind::offers::Offers;
-use robind::proactive::{Trigger, TriggerKind};
+use robind::proactive::{self, Trigger, TriggerKind};
 use robind::reach::endpoint::{self, Inbound};
 use robind::reach::Msg;
 use robind::remote::{self, Remote};
@@ -57,6 +58,9 @@ enum Ev {
     Tools(Vec<ToolInfo>),
     /// P6: the phone link.
     Reach(Inbound),
+    /// P5 ambient help: a need check or an answer job finished.
+    AmbientDetect(u64, Result<String, String>),
+    AmbientAnswer(u64, Result<String, String>),
 }
 
 /// The model-backed parts: Look and its pool, Hands and its two tiers (the strong one started on first use),
@@ -80,6 +84,8 @@ struct Brains {
     inbox: Inbox,
     remote: Option<(Remote, mpsc::UnboundedSender<Msg>)>,
     front: Option<String>,
+    /// P5 ambient help (off until the app's toggle turns it on).
+    ambient: Ambient,
     ev_tx: mpsc::UnboundedSender<Ev>,
 }
 
@@ -88,6 +94,97 @@ impl Brains {
     fn busy(&self) -> bool {
         self.hands.mode() != hands::Mode::Idle || self.look.busy()
     }
+
+    /// Runs one step of ambient help with what else is going on, and turns its output into daemon output.
+    fn ambient(&mut self, now: f64, f: impl FnOnce(&mut Ambient, &Gate) -> Vec<AOut>) -> Vec<Out> {
+        let rules = self.rules.get();
+        let front = self.front.clone();
+        let s = (now / 1000.0) as i64;
+        let gate = Gate {
+            busy: self.busy(),
+            card_up: self.offers.showing(),
+            quiet: proactive::in_quiet_hours(&rules, s, proactive::local_offset_secs(s)),
+            rules: &rules,
+            front: front.as_deref(),
+        };
+        let outs = f(&mut self.ambient, &gate);
+        self.ambient_outs(outs)
+    }
+
+    /// Cards and audit records go out as usual. Model jobs run off the loop; nothing they carry is logged.
+    fn ambient_outs(&mut self, outs: Vec<AOut>) -> Vec<Out> {
+        let mut res = vec![];
+        for o in outs {
+            match o {
+                AOut::Send(m) => res.push(Out::Send(m)),
+                AOut::Audit(v) => res.push(Out::Audit(v)),
+                AOut::Detect { id, content } => {
+                    eprintln!("robind: ambient check {id}");
+                    let tx = self.ev_tx.clone();
+                    tokio::task::spawn_local(async move {
+                        let r = ambient_detect(content).await;
+                        let _ = tx.send(Ev::AmbientDetect(id, r));
+                    });
+                }
+                AOut::Answer { id, content, tools } => {
+                    eprintln!("robind: ambient answer {id} tools={}", tools.len());
+                    let (tx, hub) = (self.ev_tx.clone(), self.hub.clone());
+                    tokio::task::spawn_local(async move {
+                        let r = ambient_answer(content, tools, hub).await;
+                        let _ = tx.send(Ev::AmbientAnswer(id, r));
+                    });
+                }
+            }
+        }
+        res
+    }
+}
+
+const AMBIENT_DETECT_WAIT: Duration = Duration::from_secs(30);
+const AMBIENT_ANSWER_WAIT: Duration = Duration::from_secs(90);
+
+fn ambient_model(var: &str, default: &str) -> String {
+    std::env::var(var).ok().filter(|m| !m.is_empty()).unwrap_or_else(|| default.into())
+}
+
+/// One turn of the small model: is help needed? A fresh process each time, gone when the turn ends.
+async fn ambient_detect(content: String) -> Result<String, String> {
+    let claude = brain::find_claude().ok_or("no_claude")?;
+    let model = ambient_model("ROBIN_AMBIENT_DETECT", "haiku");
+    let run = async {
+        let mut s = Session::spawn_with(&claude, &model, ambient::DETECT_SYSTEM, "low").await?;
+        s.turn(serde_json::json!([{"type": "text", "text": content}]), |_| {}).await
+    };
+    tokio::time::timeout(AMBIENT_DETECT_WAIT, run).await.map_err(|_| "model_timeout".to_string())?
+}
+
+/// The answer job: the larger model, which may call only the `read` connector tools it was given, at most
+/// `MAX_TOOL_ROUNDS` times. A tool outside that list ends the job with no card.
+async fn ambient_answer(content: String, tools: Vec<ToolInfo>, hub: Option<Hub>) -> Result<String, String> {
+    let claude = brain::find_claude().ok_or("no_claude")?;
+    let model = ambient_model("ROBIN_AMBIENT_ANSWER", "sonnet");
+    let run = async {
+        let mut s = Session::spawn_with(&claude, &model, ambient::ANSWER_SYSTEM, "low").await?;
+        let mut msg = format!("{content}\n{}", ambient::tools_note(&tools));
+        for round in 0..=ambient::MAX_TOOL_ROUNDS {
+            let text = s.turn(serde_json::json!([{"type": "text", "text": msg}]), |_| {}).await?;
+            match ambient::parse_step(&text) {
+                ambient::Step::Answer(a) => return Ok(a),
+                ambient::Step::Tool { server, name, args } if round < ambient::MAX_TOOL_ROUNDS && ambient::tool_allowed(&tools, &server, &name) => {
+                    let r = match &hub {
+                        Some(h) => h.call(&server, &name, args).await.map_err(|e| e.to_string()),
+                        None => Err("no connectors".to_string()),
+                    };
+                    eprintln!("robind: ambient tool ok={}", r.is_ok());
+                    msg = ambient::tool_result_text(&server, &name, &r);
+                }
+                ambient::Step::Tool { .. } => return Err("tool_refused".into()),
+                ambient::Step::Bad => return Err("model".into()),
+            }
+        }
+        Err("too_many_tools".into())
+    };
+    tokio::time::timeout(AMBIENT_ANSWER_WAIT, run).await.map_err(|_| "model_timeout".to_string())?
 }
 
 struct Client {
@@ -257,7 +354,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut b = Brains {
         look, pool, hands, fast, strong: None, strong_model, hub, tools_asked: false, mem, offers: Offers::new(),
-        rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, ev_tx: ev_tx.clone(),
+        rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, ambient: Ambient::new(), ev_tx: ev_tx.clone(),
     };
     // Eval only: a second socket that takes `inject_transcript`, so hands-eval can speak while the app stays connected.
     let eval_path = (std::env::var("ROBIN_EVAL").as_deref() == Ok("1")).then(|| {
@@ -451,6 +548,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             queue.extend(b.offers.replaced(now_ms(), mem));
                         }
                     }
+                    // Any other card takes the place of an ambient card.
+                    if matches!(m, robind::ipc::Outgoing::ChoiceCard { .. }) {
+                        let r = b.ambient.replaced(now_ms());
+                        queue.extend(b.ambient_outs(r));
+                    }
                     // While drawing, the mark rests on its drawing label instead of disappearing.
                     let m = match m {
                         robind::ipc::Outgoing::Presence { state: robind::ipc::PresenceState::Idle, .. }
@@ -515,6 +617,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             O::ClearInk => Some("clear_ink".into()),
             O::Act { id, action, .. } => Some(format!("act {id} {}", action["kind"].as_str().unwrap_or(""))),
             O::ChoiceCard { id, .. } => Some(format!("choice_card {id}")),
+            O::Glance { id, .. } => Some(format!("glance {id}")),
+            O::AmbientCard { id, .. } => Some(format!("ambient_card {id}")),
             _ => None,
         }
     }
@@ -530,7 +634,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let alone_at = alone_since.map(|t| t + ALONE_EXIT_MS);
         let strong_idle = b.strong.as_ref().and_then(Pool::idle_deadline);
         let offers_at = b.mem.as_ref().and(b.offers.next_deadline());
-        let deadline = [engine.next_deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at, offers_at, b.inbox.next_deadline()]
+        let deadline = [engine.next_deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at, offers_at, b.inbox.next_deadline(), b.ambient.next_deadline()]
             .into_iter()
             .flatten()
             .reduce(f64::min);
@@ -577,6 +681,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let busy = b.busy();
                     outs.extend(b.offers.tick(now_ms(), &b.rules.get(), m, busy));
                 }
+                outs.extend(b.ambient(now_ms(), |a, g| a.tick(now_ms(), g)));
                 flush(outs, &client, &mut audit, &mut b, &dg);
             }
             ev = ev_rx.recv() => {
@@ -648,6 +753,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         eprintln!("robind: connector tools {}", list.len());
                         // None answered: ask again on the next wake word.
                         b.tools_asked = !list.is_empty();
+                        b.ambient.set_tools(&list);
                         b.hands.set_tools(list);
                     }
                     Ev::Reach(i) => {
@@ -675,6 +781,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             let h = hands::Hook::Start { utt: 0, goal, speech_end: None };
                             flush(vec![Out::Hands(h)], &client, &mut audit, &mut b, &dg);
                         }
+                    }
+                    Ev::AmbientDetect(id, res) => {
+                        eprintln!("robind: ambient check {id} {}", if res.is_ok() { "ok" } else { "failed" });
+                        let me = b.me.get();
+                        let outs = b.ambient(now_ms(), |a, g| a.on_detect_done(now_ms(), id, res, g, &me.text));
+                        flush(outs, &client, &mut audit, &mut b, &dg);
+                    }
+                    Ev::AmbientAnswer(id, res) => {
+                        eprintln!("robind: ambient answer {id} {}", if res.is_ok() { "ok" } else { "failed" });
+                        let outs = b.ambient(now_ms(), |a, g| a.on_answer_done(now_ms(), id, res, g));
+                        flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                     Ev::Inject(text) => {
                         eprintln!("robind: injected transcript words={}", text.split_whitespace().count());
@@ -705,6 +822,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 let answered = b.look.take_answered();
                                 engine.set_look_busy(now, b.look.busy(), answered);
                                 engine.set_hands(b.hands.mode());
+                                // P5 ambient help hears room talk too (RAM only, never logged).
+                                b.ambient.on_transcript(now, t.utterance, &t.text, t.is_final);
                                 let outs = engine.on_transcript(now, &t);
                                 let robin = engine.addressed(t.utterance);
                                 let _ = dg.tx.send(DgIn::Transcript { t, robin });
@@ -721,6 +840,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 b.front = app;
                                 b.hands.set_front_app(b.front.clone());
                                 b.look.set_front_app(b.front.clone());
+                                b.ambient.on_front_app(&b.rules.get(), b.front.as_deref());
                                 // P5: an app switch is a timeline row and an `app_opened` trigger.
                                 match (&b.mem, changed) {
                                     (Some(m), true) => {
@@ -749,14 +869,32 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             Incoming::UserInput { kind, key, .. } => {
                                 eprintln!("robind: user_input {kind}");
+                                b.ambient.on_user_input(now);
                                 b.hands.on_user_input(now, &kind, key.as_deref())
                             }
                             Incoming::Choice { id, ok } => {
                                 eprintln!("robind: choice {id} ok={ok}");
                                 match &b.mem {
+                                    _ if b.ambient.owns(&id) => {
+                                        let r = b.ambient.on_choice(now, &id, ok);
+                                        b.ambient_outs(r)
+                                    }
                                     Some(m) if b.offers.owns(&id) => b.offers.on_choice(now, &id, ok, m),
                                     _ => b.hands.on_choice(now, &id, ok),
                                 }
+                            }
+                            Incoming::Ambient { on } => {
+                                eprintln!("robind: ambient on={on}");
+                                b.ambient.set_on(now, on);
+                                // The read-only connector tools, if no wake word asked for them yet.
+                                if let (true, Some(hub), false) = (on, &b.hub, b.tools_asked) {
+                                    b.tools_asked = true;
+                                    let (hub, tx) = (hub.clone(), b.ev_tx.clone());
+                                    tokio::spawn(async move {
+                                        let _ = tx.send(Ev::Tools(hub.list_tools().await));
+                                    });
+                                }
+                                vec![]
                             }
                             // Only on the eval socket.
                             Incoming::InjectTranscript { .. } => vec![],
@@ -766,7 +904,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             Incoming::Screen(sc) => {
                                 eprintln!("robind: screen {} image={} elements={} error={}", sc.id, sc.image_b64.as_ref().map_or(0, String::len), sc.elements.len(), sc.error.is_some());
-                                if b.hands.owns_screen(&sc.id) { b.hands.on_screen(now, &sc) } else { b.look.on_screen(now, &sc) }
+                                if b.ambient.owns_screen(&sc.id) {
+                                    b.ambient.on_screen(now, &sc, &b.rules.get());
+                                    vec![]
+                                } else if b.hands.owns_screen(&sc.id) { b.hands.on_screen(now, &sc) } else { b.look.on_screen(now, &sc) }
                             }
                             Incoming::InkShown { id, t_shown, snapped } => {
                                 eprintln!("robind: ink_shown {id} snapped={snapped}");

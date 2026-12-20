@@ -69,6 +69,11 @@ impl Offers {
         self.card.as_ref().is_some_and(|c| c.id == id)
     }
 
+    /// A suggestion card is up.
+    pub fn showing(&self) -> bool {
+        self.card.is_some()
+    }
+
     pub fn next_deadline(&self) -> Option<f64> {
         let card = self.card.as_ref().map(|c| c.shown + CARD_TTL_MS as f64 + GRACE_MS);
         Some(card.map_or(self.next_timer, |c| c.min(self.next_timer)))

@@ -518,7 +518,8 @@ final class ChoiceCard {
         card.onPlaced = { [weak self] f in self?.placeButtons(f) }
     }
 
-    func show(id: String, text: String, yes: String, no: String, ttlMs: Double) {
+    /// `keys: false` (an unasked ambient card): only a click answers it, so Enter and Esc stay with the user's app.
+    func show(id: String, text: String, yes: String, no: String, ttlMs: Double, keys: Bool = true) {
         if let old = currentId { answer(old, false) }
         gen += 1
         let g = gen
@@ -538,7 +539,7 @@ final class ChoiceCard {
             NSAnimationContext.runAnimationGroup { c in c.duration = 0.18; p.animator().alphaValue = 1 }
         }
         shownAt = Date()
-        installKeys()
+        if keys { installKeys() } else { removeKeys() }
         log("choice card \(id) shown chars=\(text.count) ttl=\(Int(ttlMs))ms")
         DispatchQueue.main.asyncAfter(deadline: .now() + ttlMs / 1000) { [weak self] in
             guard let self, self.gen == g else { return }

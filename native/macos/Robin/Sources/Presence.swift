@@ -248,17 +248,29 @@ final class PresenceMark {
         return t.count <= 48 ? t : "\u{2026}" + String(t.suffix(47))
     }
 
+    /// P5 ambient help is on: when idle, the mark rests as a dim, still listening dot instead of hiding.
+    private var ambientRest = false
+
+    func setAmbient(_ on: Bool) {
+        ambientRest = on
+        if state == "idle" { apply(state: "idle", label: nil) }
+    }
+
     func apply(state: String, label text: String?) {
         self.state = state
         if state == "listening" && text == "Listening\u{2026}" { wakeWindow = true }
         else if state != "listening" { wakeWindow = false }
-        if state == "idle" { transcript = ""; hide(); return }
+        let resting = state == "idle" && ambientRest
+        if state == "idle" && !resting { transcript = ""; dot.opacity = 1; hide(); return }
+        if resting { transcript = "" }
         let colorFor: [String: UInt32] = ["listening": 0xD7263D, "heard": 0xE9B949, "acting": 0x1F7A4D,
                                            "done": 0x2FB36A, "error": 0xD7263D,
                                            "drawing": 0x5B8DEF,  // drawing: calm blue, no pulse
                                            "drop": 0x5B8DEF]     // a drag of files or text is under way (P6)
-        guard let c = colorFor[state] else { return }
+        guard let c = colorFor[resting ? "listening" : state] else { return }
+        dot.opacity = resting ? 0.45 : 1
         switch state {
+        case "idle": currentLabel = ""
         case "listening": currentLabel = transcriptTail()
         case "heard", "error": currentLabel = String((text ?? "").prefix(40))
         default: if let t = text { currentLabel = String(t.prefix(40)) }

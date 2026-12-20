@@ -26,6 +26,7 @@ Times are `t…` fields: Unix epoch milliseconds as a float (sub-millisecond pre
 | `act_result` | `id` (the `act` id), `ok` (bool), `error` (string or null), `t_done` (float), `data` (any JSON, optional) | a task action finished. `data` is a skill's result: it goes to the model for the next step only and is never logged |
 | `user_input` | `kind` (`pointer` after 30 points of travel, `click`, `scroll`, `key`, or `esc`), `key` (string, optional: `"esc"` for Esc), `t` (float) | the user used the pointer or keyboard, not through Robin (Robin's own events carry a source marker and are not reported). Pauses a running task. Esc twice within 1 s stops it |
 | `choice` | `id` (the `choice_card` id), `ok` (bool) | the answer to a `choice_card`: the yes button or Enter (`true`), the no button or Esc (`false`). No answer before `ttl_ms` counts as no |
+| `ambient` | `on` (bool) | the "Ambient help" menu toggle (P5), sent at every connect and on change. Default off. Off clears what robind heard and read for ambient help at once. A daemon without it ignores it |
 | `dropped` | `kind` (`files` or `text`), `paths` (list of at most 20 absolute paths that exist, for `files`), `text` (at most 20000 characters, for `text`), `t` (float) | the user dropped files or text on the presence mark (P6 drag-in). It becomes the subject of the next request ("Robin, summarise this"). The app reads no file contents and logs only the kind and the count. A daemon without P6 ignores it |
 
 ## Daemon → app
@@ -43,6 +44,8 @@ Times are `t…` fields: Unix epoch milliseconds as a float (sub-millisecond pre
 | `capture_screen` (with `ax`) | `id`, `ax: true` | as `capture_screen`, and also list the front window's accessibility elements in the answer. Hands asks with `ax: true`, Look without it (the field is left out) |
 | `act` | `id` (`<task>.<step>`), `task` (`h1`…), `step` (int, from 1), `snapshot` (string or absent), `action` (object, below) | do one task step and answer with `act_result{id}` |
 | `choice_card` | `id`, `text` (what will happen, ending in "Say “yes” or “no”."), `yes` (button label, such as "Send"), `no` ("Cancel"), `ttl_ms` (60000 for approvals) | a card with two buttons. Enter presses `yes` and Esc presses `no` while it shows. Answered with `choice{id, ok}` |
+| `choice_card` (ambient) | as above, plus `keys: false` | an unasked ambient-help card (P5), buttons "Thanks" / "Dismiss", `ttl_ms` 20000. With `keys: false` Enter and Esc are not taken: only a click answers it. Without the field, keys are on |
+| `capture_screen` (ambient glance) | `id`, `ax: true`, `ax_only: true` | the front window's text only (P5 ambient help): no screenshot, and the element references are not kept, so a task's snapshot is untouched. Answered with `screen{id, front_app, elements}` and no image, or `error` (`no_window` when Robin itself is in front, `ax_denied`). Ink is not made stale by it |
 
 Action kinds in v1:
 

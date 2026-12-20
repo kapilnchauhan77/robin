@@ -120,6 +120,14 @@ Tested: 25 unit tests with synthetic days, including time zones, window edges, r
 Wired: robind opens memory at start. App switches, task actions (kind and a hash of the target) and task outcomes go to the timeline. App switches and `## When` clock times fire triggers, and the top suggestion shows as an Accept / Dismiss card. Accept starts it as a task. Outcomes go to memory and `audit.jsonl`, and the timeline is pruned daily.
 Still needed for the exit test: a real week of use with at least 2 suggestions a day and 40% or more accepted. `meeting_soon` and `build_failed` have no event source yet.
 
+### Ambient help (P5)
+
+Turn on "Ambient help" in Robin's menu (off by default). Robin then listens to the conversation in the room and reads the front window's text, and when you could use a fact, a lookup or something from your own mail or calendar, it shows a short answer on a card without being asked: a few restaurants while you are choosing one, or your last appointment while you search Gmail for it or talk about it. It only shows information and never clicks, types, sends or opens anything. The card has "Thanks" and "Dismiss" buttons and does not take Enter or Esc.
+
+Privacy: what Robin hears and reads for this stays in memory for 3 minutes and is cleared when you turn it off. It is never written to disk, the memory database, logs or the audit file, which records only the kind of need, a confidence range and your answer. Apps in `## Ignore apps` of `rules.md` and password fields are never read. Lookups use only read-only connector tools from `~/Robin/mcp.json`.
+
+Limits: at most 4 cards an hour, one per topic, none in quiet hours or while a task or another card is up. Only the Mac's microphone is heard, so the other side of a call is not. System audio capture is not built. Details in docs/HANDS.md section 4.1.
+
 ## P6 Reach
 
 Built: `rules.rs` (`rules.md` and `me.md` parsing, reload by mtime polling every 2 s, `tightens` for the safety policy, examples in `docs/rules.example.md` and `docs/me.example.md`), `reach.rs` (QR pairing with X25519, ChaCha20-Poly1305 sealing with counters, task handoff and resume), `robin-relay` (opaque frame relay, loopback only unless `--allow-public`) and `robin-phone` (CLI stand-in for the phone).

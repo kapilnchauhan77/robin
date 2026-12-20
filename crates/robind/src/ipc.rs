@@ -128,6 +128,11 @@ pub enum Incoming {
         #[serde(default)]
         t: f64,
     },
+    /// P5 ambient help: the menu toggle, sent at connect and on change. Off clears what was heard and read at once.
+    Ambient {
+        #[serde(default)]
+        on: bool,
+    },
     /// Eval only (`ROBIN_EVAL=1`, on the eval socket): a final transcript, as if spoken.
     InjectTranscript {
         text: String,
@@ -178,6 +183,14 @@ pub enum Outgoing {
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         ax: bool,
     },
+    /// P5 ambient help: a `capture_screen` with no image, only the front window's elements (`ax_only`). The app takes
+    /// no screenshot and keeps no snapshot for it.
+    #[serde(rename = "capture_screen")]
+    Glance {
+        id: String,
+        ax: bool,
+        ax_only: bool,
+    },
     /// Do one task step (docs/HANDS.md 1.6). `action`: one row of the action table, `el` an element id of
     /// `snapshot`, `x, y` in global screen points.
     Act {
@@ -196,6 +209,17 @@ pub enum Outgoing {
         yes: String,
         no: String,
         ttl_ms: u64,
+    },
+    /// P5 ambient help: a `choice_card` that was not asked for. `keys: false`: Enter and Esc stay with the user's app;
+    /// only a click on a button answers it.
+    #[serde(rename = "choice_card")]
+    AmbientCard {
+        id: String,
+        text: String,
+        yes: String,
+        no: String,
+        ttl_ms: u64,
+        keys: bool,
     },
     /// Draw these marks (global screen points, top-left origin) on top of the screen.
     Ink {
@@ -291,6 +315,16 @@ mod tests {
         assert_eq!((v["type"].as_str(), v["action"]["kind"].as_str(), v["snapshot"].as_str()), (Some("act"), Some("press"), Some("s9")));
         let v = serde_json::to_value(Outgoing::ChoiceCard { id: "c1".into(), text: "Press Send?".into(), yes: "Send".into(), no: "Cancel".into(), ttl_ms: 60_000 }).unwrap();
         assert_eq!((v["type"].as_str(), v["yes"].as_str(), v["ttl_ms"].as_u64()), (Some("choice_card"), Some("Send"), Some(60_000)));
+    }
+
+    #[test]
+    fn ambient_messages() {
+        let m: Incoming = serde_json::from_str(r#"{"type":"ambient","on":true}"#).unwrap();
+        assert_eq!(m, Incoming::Ambient { on: true });
+        let v = serde_json::to_value(Outgoing::Glance { id: "amb1".into(), ax: true, ax_only: true }).unwrap();
+        assert_eq!((v["type"].as_str(), v["ax_only"].as_bool()), (Some("capture_screen"), Some(true)));
+        let v = serde_json::to_value(Outgoing::AmbientCard { id: "amb2".into(), text: "t".into(), yes: "Thanks".into(), no: "Dismiss".into(), ttl_ms: 1, keys: false }).unwrap();
+        assert_eq!((v["type"].as_str(), v["keys"].as_bool()), (Some("choice_card"), Some(false)));
     }
 
     #[test]

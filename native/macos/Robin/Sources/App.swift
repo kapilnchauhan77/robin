@@ -25,6 +25,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let statusLine = NSMenuItem(title: "Starting", action: nil, keyEquivalent: "")
     private let pauseItem = NSMenuItem(title: "Pause listening", action: #selector(togglePause), keyEquivalent: "")
     private var paused = false
+    /// P5 ambient help: off by default, remembered across launches.
+    private let ambientItem = NSMenuItem(title: "Ambient help", action: #selector(toggleAmbient), keyEquivalent: "")
+    private static let ambientKey = "ambientHelp"
+    private var ambientOn: Bool { UserDefaults.standard.bool(forKey: AppController.ambientKey) }
     private var screenLook: ScreenLook!
     private var ink: InkOverlay!
     private var hands: Hands!
@@ -66,7 +70,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         buildMenu()
 
         daemon.onMessage = { [weak self] m in self?.route(m) }
-        daemon.onConnect = { [weak self] in self?.front.report() }
+        daemon.onConnect = { [weak self] in
+            guard let self else { return }
+            self.front.report()
+            self.daemon.send(["type": "ambient", "on": self.ambientOn])
+        }
+        presence.setAmbient(ambientOn)
         daemon.onStuck = { [weak self] text in
             MainActor.assumeIsolated {
                 self?.statusLine.title = text
@@ -101,7 +110,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "action":
             actions.handle(m)
         case "capture_screen":
-            if let id = m["id"] as? String { log("capture_screen \(id)"); ink.newRequest(); screenLook.capture(id: id, ax: m["ax"] as? Bool ?? false) }
+            guard let id = m["id"] as? String else { return }
+            log("capture_screen \(id)")
+            // An ambient glance reads text only: no screenshot, and it must not make a question's ink stale.
+            if m["ax_only"] as? Bool ?? false { screenLook.capture(id: id, ax: true, axOnly: true); return }
+            ink.newRequest()
+            screenLook.capture(id: id, ax: m["ax"] as? Bool ?? false)
         case "ink":
             guard let id = m["id"] as? String, let marks = m["marks"] as? [[String: Any]] else { return }
             let ttl = m["ttl_ms"] as? Double ?? 8000
@@ -137,7 +151,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let id = m["id"] as? String, let t = m["text"] as? String else { return }
             ink.clear()  // an older answer card or ink would sit where the buttons are, and Esc must reach the choice
             choice.show(id: id, text: t, yes: m["yes"] as? String ?? "Yes", no: m["no"] as? String ?? "No",
-                        ttlMs: m["ttl_ms"] as? Double ?? 60000)
+                        ttlMs: m["ttl_ms"] as? Double ?? 60000, keys: m["keys"] as? Bool ?? true)
         case "clear_ink":
             ink.clear()
             choice.dismiss()
@@ -159,6 +173,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         pauseItem.target = self
         menu.addItem(pauseItem)
+        ambientItem.target = self
+        ambientItem.state = ambientOn ? .on : .off
+        menu.addItem(ambientItem)
         screenItem.target = self
         axItem.target = self
         menu.addItem(screenItem)
@@ -181,6 +198,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         paused.toggle()
         pauseItem.title = paused ? "Resume listening" : "Pause listening"
         ears.setPaused(paused)
+    }
+
+    /// Ambient help: Robin listens to room talk and reads the front window's text to offer facts unasked.
+    @objc private func toggleAmbient() {
+        let on = !ambientOn
+        UserDefaults.standard.set(on, forKey: AppController.ambientKey)
+        ambientItem.state = on ? .on : .off
+        presence.setAmbient(on)
+        daemon.send(["type": "ambient", "on": on])
     }
 
     @objc private func openAudit() {

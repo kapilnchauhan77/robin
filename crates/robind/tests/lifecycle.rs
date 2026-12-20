@@ -55,6 +55,8 @@ fn start(d: PathBuf, delay: f64) -> Daemon {
     let child = Command::new(env!("CARGO_BIN_EXE_robind"))
         .arg("--socket").arg(d.join("r.sock")).arg("--audit").arg(d.join("audit.jsonl"))
         .env("ROBIN_CLAUDE", fake)
+        // The fake Claude only: no Codex app-server in tests.
+        .env("ROBIN_BRAIN", "claude")
         .env("FAKE_LOG", d.join("fake.log"))
         .env("FAKE_DELAY", delay.to_string())
         .env("ROBIN_BOARD_NO_OPEN", "1")

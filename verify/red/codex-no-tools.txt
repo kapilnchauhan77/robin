@@ -1,0 +1,36 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=/Users/kapil/Desktop/open/robin/target PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- codex::tests::a_tool_or codex::tests::signed_out
+# defect: crates/robind/src/codex.rs:327 edit: API key accepted
+# exit: 101
+# digest: 73e23e6cbffd7896
+FAIL  codex-no-tools. a planted defect made the check fail at crates/robind/src/codex.rs:327: edit: API key accepted (exit 101)
+warning: field `0` is never read
+   --> crates/robind/src/brain.rs:628:24
+    |
+628 |         struct Refused(Rc<Cell<u32>>);
+    |                ------- ^^^^^^^^^^^^^
+    |                |
+    |                field in this struct
+    |
+    = help: consider removing this field
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+
+running 2 tests
+codex::tests::signed_out_or_api_key_is_refused --- FAILED
+.
+failures:
+
+---- codex::tests::signed_out_or_api_key_is_refused stdout ----
+
+thread 'codex::tests::signed_out_or_api_key_is_refused' (1095465) panicked at crates/robind/src/codex.rs:694:61:
+called `Option::unwrap()` on a `None` value
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    codex::tests::signed_out_or_api_key_is_refused
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 363 filtered out; finished in 0.04s
+
+error: test failed, to rerun pass `-p robind --lib`

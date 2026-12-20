@@ -11,6 +11,7 @@ pub mod hands_eval;
 pub mod ipc;
 pub mod look;
 pub mod brain;
+pub mod codex;
 pub mod safety;
 pub mod sites;
 pub mod mcp;

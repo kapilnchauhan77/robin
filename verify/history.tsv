@@ -1,0 +1,14 @@
+ts	id	event	commit	hash	note	result
+2026-12-20T11:53:24Z	codex-no-tools	add	622e36e	c6dfb72ae5639e47	A Codex turn that starts any item other than userMessage, agentMessage or reasoning, or receives a server request, ends with tool_refused and sends turn/interrupt; a ChatGPT account is required (signed out or API key is refused)	unchecked
+2026-12-20T11:53:25Z	codex-lifecycle	add	622e36e	c6dfb72ae5639e47	A dropped Codex turn sends turn/interrupt, a dropped thread sends thread/unsubscribe, failed starts back off without relaunching, and a dead process is relaunched after the backoff	unchecked
+2026-12-20T11:53:26Z	brain-fallback	add	622e36e	33570c41addf90f8	When Codex cannot open or fails a conversation's first turn the answer comes from Claude, a refused request is retried once on a fresh Codex thread, a later-turn failure is returned unreplayed, and the fallback log line carries only a code	unchecked
+2026-12-20T11:53:27Z	codex-no-tools	run	622e36e	c6dfb72ae5639e47	exit 0, 18.5 s	holds
+2026-12-20T11:53:45Z	codex-lifecycle	run	622e36e	c6dfb72ae5639e47	exit 0, 20.6 s	holds
+2026-12-20T11:54:06Z	brain-fallback	run	622e36e	33570c41addf90f8	exit 0, 0.4 s	holds
+2026-12-20T12:15:00Z	codex-no-tools	mutate	622e36e	c6dfb72ae5639e47	killed 3 (2 by a timeout), survived 0, invalid 0. 3 planted. Report in verify/mutation/codex-no-tools.txt	killed 3 of 3
+2026-12-20T12:16:48Z	codex-lifecycle	amend	622e36e	470183b01e8c996d	was {"property":"A dropped Codex turn sends turn/interrupt, a dropped thread sends thread/unsubscribe, failed starts back off without relaunching, and a dead process is relaunched after the backoff","covers":"crates/robind/src/codex.rs","command":"CARGO_TARGET_DIR=/Users/kapil/Desktop/open/robin/target PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- codex::tests::a_dropped codex::tests::each_conversation codex::tests::failed_starts codex::tests::a_dead_process","level":"sampled"} evidence: Added process recycling after RECYCLE_AFTER threads (ended ephemeral threads stay loaded after thread/unsubscribe, measured)	unchecked
+2026-12-20T12:16:50Z	codex-no-tools	run	622e36e	470183b01e8c996d	exit 0, 13.3 s	holds
+2026-12-20T12:17:03Z	codex-lifecycle	run	622e36e	470183b01e8c996d	exit 0, 20.7 s	holds
+2026-12-20T12:17:24Z	brain-fallback	run	622e36e	54d9cfa2e12ac683	exit 0, 0.5 s	holds
+2026-12-20T12:17:38Z	codex-no-tools	sync	622e36e	470183b01e8c996d	Read codex.rs and brain.rs after the recycle change and the test fix; the check is green and failed on a seeded defect	holds
+2026-12-20T12:17:40Z	brain-fallback	sync	622e36e	54d9cfa2e12ac683	Read codex.rs and brain.rs after the recycle change and the test fix; the check is green and failed on a seeded defect	holds

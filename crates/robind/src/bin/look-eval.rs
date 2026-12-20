@@ -3,7 +3,7 @@
 //! `look-eval --model haiku --cases cases.json` where cases.json is a list of
 //! `{name, app, question, image, img_w, img_h, points:{w,h}, target:{x,y,w,h}}` (target in screen points).
 //! Prints one JSON line per case and a summary. The screenshots are test images, never the user's screen.
-use robind::brain::{find_claude, Session, TurnEv};
+use robind::brain::{Brain, TurnEv, LOOK_WARM};
 use robind::look::{self, Pt, Rect, Screen};
 use serde_json::{json, Value};
 use std::time::Instant;
@@ -15,7 +15,8 @@ async fn main() {
     let model = get("--model").unwrap_or_else(|| "haiku".into());
     let cases: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(get("--cases").expect("--cases")).unwrap()).unwrap();
     let slack = get("--slack").and_then(|s| s.parse().ok()).unwrap_or(6.0f64);
-    let claude = find_claude().expect("claude CLI not found");
+    // ROBIN_BRAIN=claude measures a Claude model; the default measures the Codex model (ROBIN_CODEX_MODEL).
+    let brain = Brain::from_env();
     let (mut hits, mut firsts, mut totals) = (0, vec![], vec![]);
     for c in &cases {
         let img = std::fs::read(c["image"].as_str().unwrap()).unwrap();
@@ -25,7 +26,7 @@ async fn main() {
             id: "eval".into(), image_b64: Some(look::b64(&img)), width: iw, height: ih, display: Some(d), scale: 2.0,
             pointer: Some(Pt { x: d.w / 2.0, y: d.h / 2.0 }), front_app: c["app"].as_str().map(String::from), ..Default::default()
         };
-        let mut sess = Session::warm(&claude, &model, look::SYSTEM).await.expect("warm-up");
+        let mut sess = brain.open(&model, look::SYSTEM, "low", Some(LOOK_WARM)).await.expect("warm-up");
         let t0 = Instant::now();
         let mut first = None;
         let mut marks_at = None;

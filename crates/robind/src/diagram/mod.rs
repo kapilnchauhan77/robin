@@ -81,6 +81,8 @@ pub enum DgIn {
 
 pub struct Config {
     pub claude: Option<PathBuf>,
+    /// The warm Codex app-server: drawing uses it while it is up, Claude otherwise.
+    pub codex: Option<crate::codex::Codex>,
     pub model: String,
     pub boards_dir: PathBuf,
     pub assets: Option<PathBuf>,
@@ -93,6 +95,7 @@ impl Config {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         Config {
             claude: session::find_claude(),
+            codex: crate::brain::Brain::current().codex(),
             model: std::env::var("ROBIN_DIAGRAM_MODEL").unwrap_or_else(|_| "haiku".into()),
             boards_dir: std::env::var_os("ROBIN_BOARDS_DIR").map(PathBuf::from).unwrap_or_else(|| home.join("Robin/boards")),
             assets: board::find_assets(),
@@ -749,10 +752,17 @@ impl Ctl {
     }
 
     async fn spawn_session(&mut self, first: &str, seed_rev: u64) -> Option<Slot> {
-        let claude = self.cfg.claude.clone()?;
         self.next_sid += 1;
-        let _ = std::fs::create_dir_all(&self.cwd);
-        match Session::spawn(self.next_sid, &claude, &self.cfg.model, &self.cwd, self.sess_tx.clone()) {
+        let codex = self.cfg.codex.clone().filter(|c| c.is_up());
+        let spawned = match codex {
+            Some(c) => Ok(Session::spawn_codex(self.next_sid, c, self.sess_tx.clone())),
+            None => {
+                let claude = self.cfg.claude.clone()?;
+                let _ = std::fs::create_dir_all(&self.cwd);
+                Session::spawn(self.next_sid, &claude, &self.cfg.model, &self.cwd, self.sess_tx.clone())
+            }
+        };
+        match spawned {
             Ok(s) => {
                 let mut slot = Slot {
                     s,
@@ -814,7 +824,7 @@ impl Ctl {
             }
             return;
         }
-        if self.cfg.claude.is_none() {
+        if self.cfg.claude.is_none() && self.cfg.codex.is_none() {
             self.fail_start("claude_cli_missing", "Claude CLI not found");
             return;
         }

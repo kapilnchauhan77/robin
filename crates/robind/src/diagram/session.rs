@@ -193,8 +193,13 @@ pub fn find_claude() -> Option<PathBuf> {
 
 pub struct Session {
     pub id: u64,
-    child: Child,
-    stdin: ChildStdin,
+    kind: Kind,
+}
+
+enum Kind {
+    Claude { child: Child, stdin: ChildStdin },
+    /// A thread on the warm Codex app-server, driven by its own task: messages in, the same events out.
+    Codex { tx: tokio::sync::mpsc::UnboundedSender<String>, task: tokio::task::JoinHandle<()> },
 }
 
 impl Session {
@@ -249,27 +254,122 @@ impl Session {
             }
             let _ = tx.send((id, Event::Exited));
         });
-        Ok(Session { id, child, stdin })
+        Ok(Session { id, kind: Kind::Claude { child, stdin } })
     }
 
-    /// Asks for the account (answered with `Event::Account`). Nothing is billed.
+    /// A drawing conversation on the Codex app-server. It reports the ChatGPT sign-in as the account (the
+    /// app-server checked it at start: a signed-out or API-key Codex is never up), then streams each reply.
+    pub fn spawn_codex(id: u64, codex: crate::codex::Codex, tx: UnboundedSender<(u64, Event)>) -> Session {
+        let (in_tx, mut in_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let task = tokio::spawn(async move {
+            let mut th = match codex.thread(SYSTEM, "low").await {
+                Ok(t) => t,
+                Err(_) => {
+                    let _ = tx.send((id, Event::Exited));
+                    return;
+                }
+            };
+            let s = |v: &str| Some(v.to_string());
+            let acct = Account { api_key_source: s("none"), token_source: s("codex"), subscription: s("chatgpt"), provider: s("firstParty") };
+            let _ = tx.send((id, Event::Account(acct)));
+            let mut init = false;
+            while let Some(text) = in_rx.recv().await {
+                if !std::mem::replace(&mut init, true) {
+                    let _ = tx.send((id, Event::Init { api_key_source: "none".into() }));
+                }
+                let mut sent = 0usize;
+                let r = th
+                    .turn(crate::codex::input(&Value::String(text)), |t| {
+                        let Some(t) = t else { return };
+                        if t.len() < sent {
+                            sent = 0;
+                        }
+                        if t.len() > sent {
+                            let _ = tx.send((id, Event::Delta(t[sent..].to_string())));
+                            sent = t.len();
+                        }
+                    })
+                    .await;
+                let problem = match r.as_ref().map_err(String::as_str) {
+                    Err("codex_signed_out") => Some(Problem::SignIn),
+                    Err("codex_limit") => Some(Problem::Limit),
+                    _ => None,
+                };
+                let _ = tx.send((id, Event::Result { is_error: r.is_err(), problem }));
+            }
+        });
+        Session { id, kind: Kind::Codex { tx: in_tx, task } }
+    }
+
+    /// Asks for the account (answered with `Event::Account`). Nothing is billed. A Codex session reports it itself.
     pub async fn initialize(&mut self) -> std::io::Result<()> {
-        self.stdin.write_all(format!("{INITIALIZE}\n").as_bytes()).await?;
-        self.stdin.flush().await
+        match &mut self.kind {
+            Kind::Claude { stdin, .. } => {
+                stdin.write_all(format!("{INITIALIZE}\n").as_bytes()).await?;
+                stdin.flush().await
+            }
+            Kind::Codex { .. } => Ok(()),
+        }
     }
 
     pub async fn send(&mut self, text: &str) -> std::io::Result<()> {
-        self.stdin.write_all(user_message(text).as_bytes()).await?;
-        self.stdin.flush().await
+        match &mut self.kind {
+            Kind::Claude { stdin, .. } => {
+                stdin.write_all(user_message(text).as_bytes()).await?;
+                stdin.flush().await
+            }
+            Kind::Codex { tx, .. } => tx.send(text.to_string()).map_err(|_| std::io::Error::other("codex session ended")),
+        }
     }
 
+    /// Ends it. A Codex turn in flight is interrupted on the server and the thread unloaded.
     pub fn kill(mut self) {
-        let _ = self.child.start_kill();
+        match &mut self.kind {
+            Kind::Claude { child, .. } => {
+                let _ = child.start_kill();
+            }
+            Kind::Codex { task, .. } => task.abort(),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn a_codex_session_reports_its_account_and_streams_each_reply() {
+        let f = crate::codex::fake::Fake::new();
+        let c = crate::codex::Codex::with_backoff(f.launch(), PathBuf::from("/tmp"), "m", "low", std::time::Duration::from_millis(40));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut s = Session::spawn_codex(7, c, tx);
+        s.initialize().await.unwrap();
+        let (sid, ev) = rx.recv().await.unwrap();
+        assert_eq!(sid, 7);
+        let Event::Account(a) = ev else { panic!("account first") };
+        assert_eq!(a.check(), Ok(()));
+        s.send("hi").await.unwrap();
+        let mut evs = vec![];
+        while let Some((_, e)) = rx.recv().await {
+            let end = matches!(e, Event::Result { .. });
+            evs.push(e);
+            if end {
+                break;
+            }
+        }
+        assert_eq!(evs, vec![
+            Event::Init { api_key_source: "none".into() },
+            Event::Delta("re:".into()),
+            Event::Delta("hi".into()),
+            Event::Result { is_error: false, problem: None },
+        ]);
+        s.send("hang").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        s.kill();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let m = f.methods();
+        assert!(m.contains(&"turn/interrupt".to_string()) && m.contains(&"thread/unsubscribe".to_string()), "{m:?}");
+    }
+
     use super::*;
 
     #[test]

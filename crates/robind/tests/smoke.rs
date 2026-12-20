@@ -44,6 +44,8 @@ fn start() -> (Daemon, UnixStream, PathBuf) {
     let audit = dir.join("audit.jsonl");
     let child = Command::new(env!("CARGO_BIN_EXE_robind"))
         .arg("--socket").arg(&sock).arg("--audit").arg(&audit)
+        // No Codex app-server in tests.
+        .env("ROBIN_BRAIN", "claude")
         .stderr(std::process::Stdio::null())
         .spawn().unwrap();
     let d = Daemon { child, dir };

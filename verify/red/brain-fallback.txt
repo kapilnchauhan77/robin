@@ -1,0 +1,18 @@
+FAIL  brain-fallback. a defect seeded by hand made the check fail (exit 101)
+Defect seeded by hand: Session::turn never falls back on a failed first turn (crates/robind/src/brain.rs).
+$ cargo test -q -p robind --lib -- brain::tests
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- brain::tests::a_failed_first_codex_turn_is_asked_again_on_claude_but_a_later_one_is_not stdout ----
+
+thread 'brain::tests::a_failed_first_codex_turn_is_asked_again_on_claude_but_a_later_one_is_not' (1265022) panicked at crates/robind/src/brain.rs:614:22:
+called `Result::unwrap()` on an `Err` value: "codex_down"
+
+
+failures:
+    brain::tests::a_failed_first_codex_turn_is_asked_again_on_claude_but_a_later_one_is_not
+    brain::tests::a_refused_request_is_asked_once_more_on_a_fresh_codex_thread
+
+test result: FAILED. 5 passed; 2 failed; 0 ignored; 0 measured; 359 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p robind --lib`

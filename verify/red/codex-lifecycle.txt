@@ -1,0 +1,19 @@
+FAIL  codex-lifecycle. a defect seeded by hand made the check fail (exit 101)
+Defect seeded by hand: Interrupt::drop sends turn/interrupt only when NOT armed (crates/robind/src/codex.rs).
+$ cargo test -q -p robind --lib -- codex::tests::a_dropped codex::tests::each_conversation codex::tests::failed_starts codex::tests::a_dead_process
+failures:
+
+---- codex::tests::a_dropped_turn_is_interrupted_on_the_server stdout ----
+
+thread 'codex::tests::a_dropped_turn_is_interrupted_on_the_server' (1261770) panicked at crates/robind/src/codex.rs:680:9:
+assertion failed: f.methods().contains(&"turn/interrupt".to_string())
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    codex::tests::a_dropped_turn_is_interrupted_on_the_server
+
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 362 filtered out; finished in 0.15s
+
+error: test failed, to rerun pass `-p robind --lib`
+exit 101

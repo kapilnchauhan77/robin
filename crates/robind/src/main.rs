@@ -1,7 +1,7 @@
 use robind::ambient::{self, AOut, Ambient, Gate};
 use robind::apps::{default_roots, AppIndex};
 use robind::audit::Audit;
-use robind::brain::{self, Pool, Session, TurnEv};
+use robind::brain::{Brain, Pool, Session, TurnEv};
 use robind::hands::{self, Hands, Tier};
 use robind::look::{self, Look};
 use robind::diagram::{self, DgIn};
@@ -99,6 +99,8 @@ struct Brains {
     /// P5 notification summary, and the engine that decides priorities.
     notify: Notify,
     decider: std::rc::Rc<dyn Decide>,
+    /// The Claude model the notification summary asks for (audit records).
+    notify_model: String,
     /// P6 demo guides: the latest guide and the run.
     guide: Guides,
     ev_tx: mpsc::UnboundedSender<Ev>,
@@ -229,10 +231,9 @@ fn ambient_model(var: &str, default: &str) -> String {
 
 /// One turn of the small model: is help needed? A fresh process each time, gone when the turn ends.
 async fn ambient_detect(content: String) -> Result<String, String> {
-    let claude = brain::find_claude().ok_or("no_claude")?;
     let model = ambient_model("ROBIN_AMBIENT_DETECT", "haiku");
     let run = async {
-        let mut s = Session::spawn_with(&claude, &model, ambient::DETECT_SYSTEM, "low").await?;
+        let mut s = Session::open(&model, ambient::DETECT_SYSTEM, "low").await?;
         s.turn(serde_json::json!([{"type": "text", "text": content}]), |_| {}).await
     };
     tokio::time::timeout(AMBIENT_DETECT_WAIT, run).await.map_err(|_| "model_timeout".to_string())?
@@ -241,10 +242,9 @@ async fn ambient_detect(content: String) -> Result<String, String> {
 /// The answer job: the larger model, which may call only the `read` connector tools it was given, at most
 /// `MAX_TOOL_ROUNDS` times. A tool outside that list ends the job with no card.
 async fn ambient_answer(content: String, tools: Vec<ToolInfo>, hub: Option<Hub>) -> Result<String, String> {
-    let claude = brain::find_claude().ok_or("no_claude")?;
     let model = ambient_model("ROBIN_AMBIENT_ANSWER", "sonnet");
     let run = async {
-        let mut s = Session::spawn_with(&claude, &model, ambient::ANSWER_SYSTEM, "low").await?;
+        let mut s = Session::open(&model, ambient::ANSWER_SYSTEM, "low").await?;
         let mut msg = format!("{content}\n{}", ambient::tools_note(&tools));
         for round in 0..=ambient::MAX_TOOL_ROUNDS {
             let text = s.turn(serde_json::json!([{"type": "text", "text": msg}]), |_| {}).await?;
@@ -378,6 +378,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut audit = Audit::open(&audit_path)?;
     let mut engine = Engine::new(AppIndex::scan(default_roots()));
     eprintln!("robind: indexed {} apps", engine.app_count());
+    // Every model call goes through this brain: the warm Codex app-server starts now (ROBIN_BRAIN, default codex).
+    Brain::from_env().install();
     let look_model = std::env::var("ROBIN_LOOK_MODEL").ok().filter(|m| !m.is_empty()).unwrap_or_else(|| "haiku".into());
     let spares = std::env::var("ROBIN_LOOK_SPARES").ok().and_then(|s| s.parse().ok()).unwrap_or(2usize);
     let pool = Pool::new(&look_model, look::SYSTEM, spares, now_ms());
@@ -388,12 +390,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Warmed on the first wake word, like Look's.
     let fast = Pool::with_options(&fast_model, hands::SYSTEM, 1, now_ms(), "low", hands::WARM);
     let hands = Hands::new(AppIndex::scan(default_roots()));
-    eprintln!("robind: hands models {fast_model} / {strong_model}");
-    if pool.has_claude() {
+    match fast.active() {
+        ("codex", m) => eprintln!("robind: hands model codex {m} (strong tier at medium effort)"),
+        _ => eprintln!("robind: hands models {fast_model} / {strong_model}"),
+    }
+    if pool.available() {
         pool.fill();
-        eprintln!("robind: look model {look_model}, warming {spares} session(s)");
+        let (backend, model) = pool.active();
+        eprintln!("robind: look model {backend} {model}, warming {spares} session(s)");
     } else {
-        eprintln!("robind: claude CLI not found, questions about the screen will fail");
+        eprintln!("robind: no model CLI found (codex or claude), questions about the screen will fail");
     }
 
     let _ = std::fs::remove_file(&socket_path);
@@ -470,7 +476,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut b = Brains {
         look, pool, hands, fast, strong: None, strong_model, hub, tools_asked: false, mem, offers: Offers::new(),
         rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, tool_call: None, ambient_job: None, ambient: Ambient::new(),
-        notify: Notify::new(), decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), ev_tx: ev_tx.clone(),
+        notify: Notify::new(), notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), ev_tx: ev_tx.clone(),
     };
     // An eval drives the desktop alone: no demo Run card, no guide over the socket.
     b.guide.set_eval(eval_mode);
@@ -653,6 +659,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             let _ = tx.send(m);
                         }
                     }
+                    let v = stamp_backend(v, b);
                     audit.write(&v)
                 }
                 Out::Tool { id, server, name, args } => {
@@ -805,6 +812,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+    }
+
+    /// Model-backed records name the backend and model in use (never content).
+    fn stamp_backend(mut v: serde_json::Value, b: &Brains) -> serde_json::Value {
+        let asked = match v["kind"].as_str() {
+            Some("look") => b.pool.model(),
+            Some("task") => b.fast.model(),
+            Some("ambient") => ambient_model("ROBIN_AMBIENT_ANSWER", "sonnet"),
+            Some("notify") => b.notify_model.clone(),
+            _ => return v,
+        };
+        let (backend, model) = Brain::current().active(&asked);
+        v["backend"] = backend.into();
+        v["model"] = model.into();
+        v
     }
 
     /// Log line for Look messages: kind, id and mark count only.

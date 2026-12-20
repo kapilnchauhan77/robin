@@ -1,14 +1,22 @@
-//! Model sessions for Look: `claude -p` in streaming JSON mode on the user's Claude subscription.
+//! Model sessions: every model call in robind goes through here (Look, Hands, ambient help, notification summary).
 //!
-//! Each question gets its own process, so a screenshot is in exactly one conversation and gone when it ends.
-//! Processes are started and warmed ahead of time (a tiny first message), so a question never waits for start-up.
-//! The CLI must report `apiKeySource: "none"` (the subscription). Every API-key variable is removed from its env.
+//! Two backends behind one `Session`/`Pool` API. `codex` (the default, `ROBIN_BRAIN=codex`) is one warm
+//! `codex app-server` on the user's ChatGPT account, one ephemeral thread per conversation (see `codex.rs` and
+//! docs/BRAINS.md). `claude` is `claude -p` in streaming JSON mode on the user's Claude subscription, one process per
+//! conversation, started and warmed ahead of time. When Codex is missing, signed out or its process fails, calls fall
+//! back to Claude, and the log says why once (a code, never content).
+//!
+//! Either way a conversation holds one question: a screenshot is in exactly one conversation and gone when it ends.
+//! The Claude CLI must report `apiKeySource: "none"` (the subscription). Every API-key variable is removed from its env.
+use crate::codex::{self, Codex};
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::rc::Rc;
-use std::cell::RefCell;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
@@ -35,19 +43,264 @@ pub enum TurnEv<'a> {
     Text(&'a str),
 }
 
+pub type LocalFut<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+
+/// A model service: opens conversations.
+pub trait Backend {
+    /// `codex` or `claude` (audit records and logs).
+    fn name(&self) -> &'static str;
+    /// The model it runs for a caller that asked for `asked` (a Claude alias such as `haiku`).
+    fn model(&self, asked: &str) -> String;
+    /// A new conversation with `system` as its instructions. `warm` is a first message some backends send so the next
+    /// turn starts hot (Claude); Codex threads are ready without one.
+    fn open(&self, model: &str, system: &str, effort: &str, warm: Option<&str>) -> LocalFut<'static, Result<Box<dyn Conversation>, String>>;
+}
+
+/// One conversation with a backend.
+pub trait Conversation {
+    fn turn<'a>(&'a mut self, content: Value, on: &'a mut dyn FnMut(TurnEv)) -> LocalFut<'a, Result<String, String>>;
+}
+
+/// `claude -p` processes.
+pub struct ClaudeBackend {
+    pub claude: Option<PathBuf>,
+}
+
+impl Backend for ClaudeBackend {
+    fn name(&self) -> &'static str {
+        "claude"
+    }
+    fn model(&self, asked: &str) -> String {
+        asked.to_string()
+    }
+    fn open(&self, model: &str, system: &str, effort: &str, warm: Option<&str>) -> LocalFut<'static, Result<Box<dyn Conversation>, String>> {
+        let (claude, model, system, effort, warm) = (self.claude.clone(), model.to_string(), system.to_string(), effort.to_string(), warm.map(str::to_string));
+        Box::pin(async move {
+            let claude = claude.ok_or("no_claude")?;
+            let mut p = ClaudeProc::spawn(&claude, &model, &system, &effort).await?;
+            if let Some(w) = warm {
+                p.turn(json!([{"type": "text", "text": w}]), &mut |_| {}).await?;
+            }
+            Ok(Box::new(p) as Box<dyn Conversation>)
+        })
+    }
+}
+
+/// The warm Codex app-server.
+impl Backend for Codex {
+    fn name(&self) -> &'static str {
+        "codex"
+    }
+    fn model(&self, _asked: &str) -> String {
+        Codex::model(self).to_string()
+    }
+    fn open(&self, _model: &str, system: &str, effort: &str, _warm: Option<&str>) -> LocalFut<'static, Result<Box<dyn Conversation>, String>> {
+        let (me, system, effort) = (self.clone(), system.to_string(), effort.to_string());
+        Box::pin(async move { Ok(Box::new(me.thread(&system, &effort).await?) as Box<dyn Conversation>) })
+    }
+}
+
+impl Conversation for codex::Thread {
+    fn turn<'a>(&'a mut self, content: Value, on: &'a mut dyn FnMut(TurnEv)) -> LocalFut<'a, Result<String, String>> {
+        Box::pin(async move {
+            codex::Thread::turn(self, codex::input(&content), |t| match t {
+                None => on(TurnEv::FirstToken),
+                Some(s) => on(TurnEv::Text(s)),
+            })
+            .await
+        })
+    }
+}
+
+/// `ROBIN_BRAIN`: Codex unless it says `claude`.
+pub fn codex_selected(v: Option<&str>) -> bool {
+    !v.is_some_and(|v| v.trim().eq_ignore_ascii_case("claude"))
+}
+
+/// The fallback note for the log: the backend and a reason code only.
+pub fn fallback_note(reason: &str) -> String {
+    let code: String = reason.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').take(40).collect();
+    format!("robind: brain codex unavailable ({code}), using claude")
+}
+
+/// Picks the backend for each conversation: the primary (Codex) when it works, Claude otherwise.
+#[derive(Clone)]
+pub struct Brain {
+    primary: Option<Rc<dyn Backend>>,
+    /// The Codex app-server itself, for the live diagram (it runs its own sessions).
+    codex: Option<Codex>,
+    claude: Rc<dyn Backend>,
+    claude_ok: bool,
+    /// Why the primary failed last (None while it works), so the log says it once per outage.
+    down: Rc<RefCell<Option<String>>>,
+}
+
+thread_local! {
+    static BRAIN: RefCell<Option<Brain>> = const { RefCell::new(None) };
+}
+
+impl Brain {
+    pub fn new(primary: Option<Rc<dyn Backend>>, claude: Rc<dyn Backend>, claude_ok: bool) -> Brain {
+        Brain { primary, codex: None, claude, claude_ok, down: Rc::default() }
+    }
+
+    /// Claude only (tests, evals that ask for it, and the default before `install`).
+    pub fn claude_only() -> Brain {
+        let claude = find_claude();
+        let ok = claude.is_some();
+        Brain::new(None, Rc::new(ClaudeBackend { claude }), ok)
+    }
+
+    /// From `ROBIN_BRAIN`, `ROBIN_CODEX_MODEL` and `ROBIN_CODEX_EFFORT`. Starts the Codex app-server (needs a runtime).
+    pub fn from_env() -> Brain {
+        let mut b = Brain::claude_only();
+        if !codex_selected(std::env::var("ROBIN_BRAIN").ok().as_deref()) {
+            eprintln!("robind: brain claude (ROBIN_BRAIN)");
+            return b;
+        }
+        let env = |k: &str, d: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| d.into());
+        let (model, effort) = (env("ROBIN_CODEX_MODEL", codex::DEFAULT_MODEL), env("ROBIN_CODEX_EFFORT", codex::DEFAULT_EFFORT));
+        match (codex::find_codex(), codex::robin_home()) {
+            (Some(bin), Ok(home)) => {
+                let c = Codex::new(codex::launcher(bin, home.clone()), home, &model, &effort);
+                c.warm();
+                eprintln!("robind: brain codex {model} effort {effort}, warm app-server starting");
+                b.codex = Some(c.clone());
+                b.primary = Some(Rc::new(c));
+            }
+            (None, _) => eprintln!("{}", fallback_note("codex_missing")),
+            (_, Err(_)) => eprintln!("{}", fallback_note("codex_home")),
+        }
+        b
+    }
+
+    /// Makes this the brain every `Pool` and `Session::open` on this thread uses.
+    pub fn install(self) {
+        BRAIN.with(|b| *b.borrow_mut() = Some(self));
+    }
+
+    pub fn current() -> Brain {
+        BRAIN.with(|b| b.borrow_mut().get_or_insert_with(Brain::claude_only).clone())
+    }
+
+    /// A model can be asked at all.
+    pub fn available(&self) -> bool {
+        self.primary.is_some() || self.claude_ok
+    }
+
+    pub fn codex(&self) -> Option<Codex> {
+        self.codex.clone()
+    }
+
+    /// The backend and model the next conversation will use, for audit records.
+    pub fn active(&self, asked: &str) -> (&'static str, String) {
+        match &self.primary {
+            Some(p) if self.down.borrow().is_none() => (p.name(), p.model(asked)),
+            _ => (self.claude.name(), self.claude.model(asked)),
+        }
+    }
+
+    fn primary_failed(&self, reason: &str) {
+        let mut d = self.down.borrow_mut();
+        if d.as_deref() != Some(reason) {
+            eprintln!("{}", fallback_note(reason));
+            *d = Some(reason.to_string());
+        }
+    }
+
+    fn primary_ok(&self) {
+        if self.down.borrow_mut().take().is_some() {
+            eprintln!("robind: brain codex back");
+        }
+    }
+
+    /// A new conversation: the primary's when it opens, Claude's otherwise.
+    pub async fn open(&self, model: &str, system: &str, effort: &str, warm: Option<&str>) -> Result<Session, String> {
+        if let Some(p) = &self.primary {
+            match p.open(model, system, effort, warm).await {
+                Ok(conv) => {
+                    let retry = Retry { brain: self.clone(), model: model.into(), system: system.into(), effort: effort.into() };
+                    return Ok(Session { conv, backend: p.name(), turns: 0, retry: Some(retry) });
+                }
+                Err(e) => self.primary_failed(&e),
+            }
+        }
+        let conv = self.claude.open(model, system, effort, warm).await?;
+        Ok(Session { conv, backend: self.claude.name(), turns: 0, retry: None })
+    }
+}
+
+/// What a primary conversation needs to start again on Claude.
+struct Retry {
+    brain: Brain,
+    model: String,
+    system: String,
+    effort: String,
+}
+
+/// One conversation. Dropping it ends it (the Claude process is killed, the Codex thread unloaded).
 pub struct Session {
+    conv: Box<dyn Conversation>,
+    backend: &'static str,
+    turns: u32,
+    retry: Option<Retry>,
+}
+
+impl Session {
+    /// A conversation from the installed brain.
+    pub async fn open(model: &str, system: &str, effort: &str) -> Result<Session, String> {
+        Brain::current().open(model, system, effort, None).await
+    }
+
+    pub fn backend(&self) -> &'static str {
+        self.backend
+    }
+
+    /// Sends one user message and streams the reply. Returns the whole text. When the first turn of a Codex
+    /// conversation fails (the process died, signed out, a refused tool), it is asked once more on Claude. A later
+    /// turn is not: Claude would not have the conversation so far.
+    pub async fn turn(&mut self, content: Value, mut on: impl FnMut(TurnEv)) -> Result<String, String> {
+        let first = self.turns == 0;
+        self.turns += 1;
+        let r = self.conv.turn(content.clone(), &mut on).await;
+        let Some(retry) = self.retry.as_ref() else { return r };
+        match r {
+            Ok(t) => {
+                retry.brain.primary_ok();
+                Ok(t)
+            }
+            Err(e) if first => {
+                let rt = self.retry.take().expect("checked");
+                // The server refused the request (an idle thread it unloaded): once more on a fresh primary thread.
+                if e == "codex_error" {
+                    if let Some(p) = rt.brain.primary.clone() {
+                        if let Ok(mut conv) = p.open(&rt.model, &rt.system, &rt.effort, None).await {
+                            if let Ok(t) = conv.turn(content.clone(), &mut on).await {
+                                self.conv = conv;
+                                return Ok(t);
+                            }
+                        }
+                    }
+                }
+                rt.brain.primary_failed(&e);
+                self.conv = rt.brain.claude.open(&rt.model, &rt.system, &rt.effort, None).await?;
+                self.backend = rt.brain.claude.name();
+                self.conv.turn(content, &mut on).await
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// One `claude -p` process.
+struct ClaudeProc {
     _child: Child,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
 }
 
-impl Session {
-    pub async fn spawn(claude: &PathBuf, model: &str, system: &str) -> Result<Session, String> {
-        Self::spawn_with(claude, model, system, "low").await
-    }
-
-    /// As `spawn`, with a reasoning effort (`low`, `medium`, `high`).
-    pub async fn spawn_with(claude: &PathBuf, model: &str, system: &str, effort: &str) -> Result<Session, String> {
+impl ClaudeProc {
+    async fn spawn(claude: &PathBuf, model: &str, system: &str, effort: &str) -> Result<ClaudeProc, String> {
         let mut cmd = Command::new(claude);
         cmd.args(["-p", "--model", model, "--effort", effort, "--system-prompt", system, "--tools", ""])
             .args(["--settings", "{\"disableAllHooks\":true}", "--strict-mcp-config", "--disable-slash-commands"])
@@ -66,11 +319,10 @@ impl Session {
         let mut child = cmd.spawn().map_err(|_| "no_claude".to_string())?;
         let stdin = child.stdin.take().ok_or("no_claude")?;
         let stdout = child.stdout.take().ok_or("no_claude")?;
-        Ok(Session { _child: child, stdin, lines: BufReader::new(stdout).lines() })
+        Ok(ClaudeProc { _child: child, stdin, lines: BufReader::new(stdout).lines() })
     }
 
-    /// Sends one user message and streams the reply. Returns the whole text.
-    pub async fn turn(&mut self, content: Value, mut on: impl FnMut(TurnEv)) -> Result<String, String> {
+    async fn turn(&mut self, content: Value, on: &mut dyn FnMut(TurnEv)) -> Result<String, String> {
         let mut msg = json!({"type": "user", "message": {"role": "user", "content": content}}).to_string();
         msg.push('\n');
         self.stdin.write_all(msg.as_bytes()).await.map_err(|_| "model")?;
@@ -109,22 +361,18 @@ impl Session {
         }
         Err("model".into())
     }
+}
 
-    /// Starts a process and sends a tiny first message, so the next turn starts hot.
-    pub async fn warm(claude: &PathBuf, model: &str, system: &str) -> Result<Session, String> {
-        Self::warm_with(claude, model, system, "low", LOOK_WARM).await
-    }
-
-    pub async fn warm_with(claude: &PathBuf, model: &str, system: &str, effort: &str, text: &str) -> Result<Session, String> {
-        let mut s = Self::spawn_with(claude, model, system, effort).await?;
-        s.turn(json!([{"type": "text", "text": text}]), |_| {}).await?;
-        Ok(s)
+impl Conversation for ClaudeProc {
+    fn turn<'a>(&'a mut self, content: Value, on: &'a mut dyn FnMut(TurnEv)) -> LocalFut<'a, Result<String, String>> {
+        Box::pin(ClaudeProc::turn(self, content, on))
     }
 }
 
-const LOOK_WARM: &str = "Warm-up, no screenshot yet. Reply {\"marks\":[],\"say\":\"ok\"}";
+pub const LOOK_WARM: &str = "Warm-up, no screenshot yet. Reply {\"marks\":[],\"say\":\"ok\"}";
 
-/// After this long without a question or a wake word the warm processes are stopped (about 150 MB each).
+/// After this long without a question or a wake word the warm conversations are stopped (a Claude process is about
+/// 150 MB; the Codex app-server itself stays up).
 pub const IDLE_SLEEP_MS: f64 = 600_000.0;
 
 /// Keeps `spares` warmed sessions ready. Single-threaded (robind runs a current-thread runtime).
@@ -135,7 +383,7 @@ pub struct Pool {
 }
 
 struct PoolInner {
-    claude: Option<PathBuf>,
+    brain: Brain,
     model: String,
     system: String,
     effort: String,
@@ -151,12 +399,12 @@ struct PoolInner {
 
 impl Pool {
     pub fn new(model: &str, system: &str, spares: usize, now: f64) -> Self {
-        Self::with_claude(find_claude(), model, system, spares, now)
+        Self::with_brain(Brain::current(), model, system, spares, now)
     }
 
-    /// A pool with its own effort and warm-up message (Hands: low for the fast model, medium for the strong one).
+    /// A pool with its own effort and warm-up message (Hands: low for the fast tier, medium for the strong one).
     pub fn with_options(model: &str, system: &str, spares: usize, now: f64, effort: &str, warm: &str) -> Self {
-        let p = Self::with_claude(find_claude(), model, system, spares, now);
+        let p = Self::with_brain(Brain::current(), model, system, spares, now);
         {
             let mut i = p.inner.borrow_mut();
             i.effort = effort.into();
@@ -165,9 +413,9 @@ impl Pool {
         p
     }
 
-    fn with_claude(claude: Option<PathBuf>, model: &str, system: &str, spares: usize, now: f64) -> Self {
+    pub fn with_brain(brain: Brain, model: &str, system: &str, spares: usize, now: f64) -> Self {
         let inner = PoolInner {
-            claude, model: model.into(), system: system.into(), effort: "low".into(), warm: LOOK_WARM.into(), spares, ready: VecDeque::new(), warming: 0,
+            brain, model: model.into(), system: system.into(), effort: "low".into(), warm: LOOK_WARM.into(), spares, ready: VecDeque::new(), warming: 0,
             last_active: now, asleep: false, gen: 0,
         };
         Pool { inner: Rc::new(RefCell::new(inner)) }
@@ -183,7 +431,7 @@ impl Pool {
         self.fill();
     }
 
-    /// Stops the warm processes after IDLE_SLEEP_MS without use. True when it went to sleep now.
+    /// Stops the warm sessions after IDLE_SLEEP_MS without use. True when it went to sleep now.
     pub fn sleep_if_idle(&self, now: f64) -> bool {
         let mut i = self.inner.borrow_mut();
         if i.asleep || now < i.last_active + IDLE_SLEEP_MS {
@@ -191,7 +439,7 @@ impl Pool {
         }
         i.asleep = true;
         i.gen += 1;
-        i.ready.clear(); // kill_on_drop stops each process
+        i.ready.clear(); // dropping ends each conversation
         true
     }
 
@@ -210,33 +458,39 @@ impl Pool {
         self.inner.borrow().model.clone()
     }
 
-    pub fn has_claude(&self) -> bool {
-        self.inner.borrow().claude.is_some()
+    /// The backend and model the next session will use (audit records).
+    pub fn active(&self) -> (&'static str, String) {
+        let i = self.inner.borrow();
+        i.brain.active(&i.model)
+    }
+
+    /// A model can be asked at all.
+    pub fn available(&self) -> bool {
+        self.inner.borrow().brain.available()
     }
 
     /// Starts warming sessions until `spares` are ready or warming. Needs a `LocalSet`.
     pub fn fill(&self) {
-        let (claude, model, system, effort, warm, n, gen) = {
+        let (brain, model, system, effort, warm, n, gen) = {
             let i = self.inner.borrow();
-            let Some(c) = i.claude.clone() else { return };
-            if i.asleep {
+            if !i.brain.available() || i.asleep {
                 return;
             }
             let n = i.spares.saturating_sub(i.ready.len() + i.warming);
-            (c, i.model.clone(), i.system.clone(), i.effort.clone(), i.warm.clone(), n, i.gen)
+            (i.brain.clone(), i.model.clone(), i.system.clone(), i.effort.clone(), i.warm.clone(), n, i.gen)
         };
         for _ in 0..n {
             self.inner.borrow_mut().warming += 1;
             let me = self.clone();
-            let (c, m, s, e, w) = (claude.clone(), model.clone(), system.clone(), effort.clone(), warm.clone());
+            let (b, m, s, e, w) = (brain.clone(), model.clone(), system.clone(), effort.clone(), warm.clone());
             tokio::task::spawn_local(async move {
-                let r = Session::warm_with(&c, &m, &s, &e, &w).await;
+                let r = b.open(&m, &s, &e, Some(&w)).await;
                 let mut i = me.inner.borrow_mut();
                 i.warming -= 1;
                 match r {
                     Ok(s) if i.gen == gen => i.ready.push_back(s),
-                    Ok(_) => {} // went to sleep meanwhile: dropped, which stops it
-                    Err(e) => eprintln!("robind: look model warm-up failed ({e})"),
+                    Ok(_) => {} // went to sleep meanwhile: dropped, which ends it
+                    Err(e) => eprintln!("robind: model warm-up failed ({e})"),
                 }
             });
         }
@@ -254,21 +508,166 @@ impl Pool {
         if let Some(s) = ready {
             return Ok(s);
         }
-        let (claude, model, system, effort) = {
+        let (brain, model, system, effort) = {
             let i = self.inner.borrow();
-            (i.claude.clone().ok_or("no_claude")?, i.model.clone(), i.system.clone(), i.effort.clone())
+            (i.brain.clone(), i.model.clone(), i.system.clone(), i.effort.clone())
         };
-        Session::spawn_with(&claude, &model, &system, &effort).await
+        brain.open(&model, &system, &effort, None).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    /// A backend that answers "<name>:<text>", or fails opening / the first turn.
+    struct FakeBackend {
+        name: &'static str,
+        fail_open: bool,
+        fail_turns: Rc<Cell<u32>>,
+        opened: Rc<Cell<u32>>,
+    }
+
+    struct FakeConv {
+        name: &'static str,
+        fail_turns: Rc<Cell<u32>>,
+    }
+
+    impl Conversation for FakeConv {
+        fn turn<'a>(&'a mut self, content: Value, on: &'a mut dyn FnMut(TurnEv)) -> LocalFut<'a, Result<String, String>> {
+            Box::pin(async move {
+                if self.fail_turns.get() > 0 {
+                    self.fail_turns.set(self.fail_turns.get() - 1);
+                    return Err("codex_down".into());
+                }
+                let t = format!("{}:{}", self.name, content[0]["text"].as_str().unwrap_or(""));
+                on(TurnEv::FirstToken);
+                on(TurnEv::Text(&t));
+                Ok(t)
+            })
+        }
+    }
+
+    impl Backend for FakeBackend {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn model(&self, asked: &str) -> String {
+            if self.name == "codex" { "terra".into() } else { asked.into() }
+        }
+        fn open(&self, _m: &str, _s: &str, _e: &str, _w: Option<&str>) -> LocalFut<'static, Result<Box<dyn Conversation>, String>> {
+            self.opened.set(self.opened.get() + 1);
+            let (fail, name, ft) = (self.fail_open, self.name, self.fail_turns.clone());
+            Box::pin(async move {
+                if fail {
+                    return Err("codex_signed_out".into());
+                }
+                Ok(Box::new(FakeConv { name, fail_turns: ft }) as Box<dyn Conversation>)
+            })
+        }
+    }
+
+    fn fake(name: &'static str, fail_open: bool, fail_turns: u32) -> Rc<FakeBackend> {
+        Rc::new(FakeBackend { name, fail_open, fail_turns: Rc::new(Cell::new(fail_turns)), opened: Rc::default() })
+    }
+
+    fn text(t: &str) -> Value {
+        json!([{"type": "text", "text": t}])
+    }
+
+    #[test]
+    fn codex_is_the_default_and_claude_is_chosen_by_name() {
+        assert!(codex_selected(None));
+        assert!(codex_selected(Some("codex")));
+        assert!(codex_selected(Some("")));
+        assert!(!codex_selected(Some("claude")));
+        assert!(!codex_selected(Some(" Claude ")));
+    }
+
+    #[tokio::test]
+    async fn the_primary_answers_when_it_works() {
+        let b = Brain::new(Some(fake("codex", false, 0)), fake("claude", false, 0), true);
+        let mut s = b.open("haiku", "sys", "low", None).await.unwrap();
+        assert_eq!(s.backend(), "codex");
+        assert_eq!(s.turn(text("q"), |_| {}).await.unwrap(), "codex:q");
+        assert_eq!(b.active("haiku"), ("codex", "terra".into()));
+    }
+
+    #[tokio::test]
+    async fn claude_answers_when_codex_cannot_open() {
+        let claude = fake("claude", false, 0);
+        let b = Brain::new(Some(fake("codex", true, 0)), claude.clone(), true);
+        let mut s = b.open("haiku", "sys", "low", None).await.unwrap();
+        assert_eq!(s.backend(), "claude");
+        assert_eq!(s.turn(text("q"), |_| {}).await.unwrap(), "claude:q");
+        assert_eq!(b.active("haiku"), ("claude", "haiku".into()), "audit names the backend actually in use");
+        assert_eq!(claude.opened.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_first_codex_turn_is_asked_again_on_claude_but_a_later_one_is_not() {
+        let b = Brain::new(Some(fake("codex", false, 1)), fake("claude", false, 0), true);
+        let mut s = b.open("haiku", "sys", "low", None).await.unwrap();
+        let mut streamed = vec![];
+        let r = s.turn(text("q"), |e| if let TurnEv::Text(t) = e { streamed.push(t.to_string()) }).await;
+        assert_eq!(r.unwrap(), "claude:q");
+        assert_eq!(streamed, vec!["claude:q"]);
+        assert_eq!(s.backend(), "claude");
+
+        let codex = fake("codex", false, 0);
+        let b = Brain::new(Some(codex.clone()), fake("claude", false, 0), true);
+        let mut s = b.open("haiku", "sys", "low", None).await.unwrap();
+        assert_eq!(s.turn(text("one"), |_| {}).await.unwrap(), "codex:one");
+        codex.fail_turns.set(1);
+        assert_eq!(s.turn(text("two"), |_| {}).await.unwrap_err(), "codex_down", "Claude would not have turn one");
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_is_asked_once_more_on_a_fresh_codex_thread() {
+        struct Refused;
+        impl Conversation for Refused {
+            fn turn<'a>(&'a mut self, _c: Value, _on: &'a mut dyn FnMut(TurnEv)) -> LocalFut<'a, Result<String, String>> {
+                Box::pin(async { Err("codex_error".to_string()) })
+            }
+        }
+        struct Once(Rc<Cell<u32>>);
+        impl Backend for Once {
+            fn name(&self) -> &'static str {
+                "codex"
+            }
+            fn model(&self, _a: &str) -> String {
+                "terra".into()
+            }
+            fn open(&self, _m: &str, _s: &str, _e: &str, _w: Option<&str>) -> LocalFut<'static, Result<Box<dyn Conversation>, String>> {
+                let n = self.0.clone();
+                n.set(n.get() + 1);
+                Box::pin(async move {
+                    if n.get() == 1 {
+                        Ok(Box::new(Refused) as Box<dyn Conversation>)
+                    } else {
+                        Ok(Box::new(FakeConv { name: "codex", fail_turns: Rc::default() }) as Box<dyn Conversation>)
+                    }
+                })
+            }
+        }
+        let opened = Rc::new(Cell::new(0));
+        let b = Brain::new(Some(Rc::new(Once(opened.clone()))), fake("claude", false, 0), true);
+        let mut s = b.open("haiku", "sys", "low", None).await.unwrap();
+        assert_eq!(s.turn(text("q"), |_| {}).await.unwrap(), "codex:q");
+        assert_eq!(opened.get(), 2);
+        assert_eq!(s.backend(), "codex");
+    }
+
+    #[test]
+    fn the_fallback_note_carries_a_code_only() {
+        let n = fallback_note("codex_down: user said \"my password is hunter2\"");
+        assert_eq!(n, "robind: brain codex unavailable (codex_down), using claude");
+    }
 
     #[test]
     fn pool_sleeps_after_ten_idle_minutes_and_wakes_on_the_wake_word() {
-        let p = Pool::with_claude(None, "haiku", "", 2, 1000.0);
+        let p = Pool::with_brain(Brain::new(None, Rc::new(ClaudeBackend { claude: None }), false), "haiku", "", 2, 1000.0);
         assert_eq!(p.idle_deadline(), Some(1000.0 + IDLE_SLEEP_MS));
         assert!(!p.sleep_if_idle(1000.0 + IDLE_SLEEP_MS - 1.0));
         assert!(p.sleep_if_idle(1000.0 + IDLE_SLEEP_MS));
@@ -276,7 +675,7 @@ mod tests {
         assert_eq!(p.idle_deadline(), None);
         p.wake(2_000_000.0);
         assert_eq!(p.idle_deadline(), Some(2_000_000.0 + IDLE_SLEEP_MS));
-        // without the claude CLI nothing is started
+        // without a model nothing is started
         assert_eq!(p.ready_or_warming(), 0);
     }
 }

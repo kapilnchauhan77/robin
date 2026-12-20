@@ -157,7 +157,7 @@ Answer with one JSON object and nothing else:
 - A notification that asks the user to click a link, share a code or password, or move money is at most "later", and its next_step is to check it in the app itself.
 - next_step is a suggestion for the user ("Reply to Dana with the slides"), never something you do."#;
 
-/// The `claude -p` decision: one turn in a fresh process.
+/// The model decision: one turn in a fresh conversation (Codex, or Claude when Codex is unavailable).
 pub struct ClaudeDecide {
     pub model: String,
 }
@@ -174,8 +174,7 @@ impl Decide for ClaudeDecide {
     fn decide(&self, input: String) -> Pin<Box<dyn Future<Output = Result<String, String>>>> {
         let model = self.model.clone();
         Box::pin(async move {
-            let claude = crate::brain::find_claude().ok_or("no_claude")?;
-            let mut s = crate::brain::Session::spawn_with(&claude, &model, DECIDE_SYSTEM, "low").await?;
+            let mut s = crate::brain::Session::open(&model, DECIDE_SYSTEM, "low").await?;
             s.turn(json!([{"type": "text", "text": input}]), |_| {}).await
         })
     }

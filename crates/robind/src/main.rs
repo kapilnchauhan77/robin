@@ -77,8 +77,9 @@ enum Ev {
     TeachDone(String, Result<String, String>),
     /// Coding agents (docs/AGENTS.md): a hook event, a fresh session list (and a question's project), a run's end.
     AgentEvent(agents::Event),
-    AgentsScanned(Vec<agents::Session>, Option<agents::Project>),
-    AgentJobDone(String, Result<String, String>, Option<PathBuf>),
+    AgentEventLive(agents::Event, bool),
+    AgentsScanned(u64, Vec<agents::Session>, Option<agents::Project>),
+    AgentJobDone(String, Result<agents::Done, String>),
 }
 
 /// The model-backed parts: Look and its pool, Hands and its two tiers (the strong one started on first use),
@@ -125,6 +126,8 @@ struct Brains {
     teach_job: Option<(String, tokio::task::AbortHandle)>,
     /// The user's Claude Code and Codex sessions.
     agents: Agents,
+    /// Agent runs in flight, aborted at shutdown (which kills each run's process group).
+    agent_runs: Vec<tokio::task::AbortHandle>,
     ev_tx: mpsc::UnboundedSender<Ev>,
 }
 
@@ -286,7 +289,7 @@ impl Brains {
             match o {
                 GOut::Send(m) => res.push(Out::Send(m)),
                 GOut::Audit(v) => res.push(Out::Audit(v)),
-                GOut::Scan { question } => {
+                GOut::Scan { id, question } => {
                     let tx = self.ev_tx.clone();
                     tokio::task::spawn_blocking(move || {
                         let home = home_dir();
@@ -296,23 +299,25 @@ impl Brains {
                                 let git = p.join(".git").exists();
                                 (p, git)
                             }).collect();
-                            match agents::best_project(&q, &folders) {
+                            match agents::best_project(&q, &folders, &home) {
                                 Some(path) => agents::Project { path, new: false },
                                 None => agents::Project { path: home.join("Robin/projects").join(agents::slug(&q)), new: true },
                             }
                         });
                         eprintln!("robind: agents listed {} session(s)", sessions.len());
-                        let _ = tx.send(Ev::AgentsScanned(sessions, project));
+                        let _ = tx.send(Ev::AgentsScanned(id, sessions, project));
                     });
                 }
                 GOut::Run(job) => {
                     eprintln!("robind: agents run {} {}", job.id, job.agent.as_str());
                     let tx = self.ev_tx.clone();
-                    tokio::task::spawn_local(async move {
+                    self.agent_runs.retain(|h| !h.is_finished());
+                    let h = tokio::task::spawn_local(async move {
                         let id = job.id.clone();
-                        let (r, file) = run_agent_job(job).await;
-                        let _ = tx.send(Ev::AgentJobDone(id, r, file));
+                        let r = run_agent_job(job).await;
+                        let _ = tx.send(Ev::AgentJobDone(id, r));
                     });
+                    self.agent_runs.push(h.abort_handle());
                 }
                 GOut::OpenSession { session } => {
                     tokio::task::spawn_blocking(move || {
@@ -393,61 +398,33 @@ fn ps_parent(pid: i32) -> Option<(i32, String)> {
 /// One agent run (docs/AGENTS.md): the agent's own CLI in the folder, no stdin, with `ROBIN_AGENT_JOB` set so its hooks
 /// stay quiet, the usual tool folders on PATH (a login item gets a bare one), killed at the time limit. The answer:
 /// Codex's `-o` file or the standard output, saved to the answer file when there is one. Untrusted: shown only.
-async fn run_agent_job(job: agents::Job) -> (Result<String, String>, Option<PathBuf>) {
+async fn run_agent_job(job: agents::Job) -> Result<agents::Done, String> {
     let bin = match job.agent {
         agents::Agent::Claude => robind::brain::find_claude(),
         agents::Agent::Codex => robind::codex::find_codex(),
     };
-    let Some(bin) = bin else { return (Err(format!("{} is not installed", job.agent.as_str())), None) };
-    if job.mkdir && std::fs::create_dir_all(&job.cwd).is_err() {
-        return (Err("cannot create the folder".into()), None);
-    }
-    if !job.cwd.is_dir() {
-        return (Err("the folder is gone".into()), None);
-    }
-    if let Some(dir) = job.answer_file.as_ref().and_then(|f| f.parent()) {
-        let _ = std::fs::create_dir_all(dir);
-    }
+    let Some(bin) = bin else { return Err(format!("{} is not installed", job.agent.as_str())) };
     let home = home_dir();
     let mut path: Vec<PathBuf> = [".local/bin", ".cargo/bin", ".bun/bin"].iter().map(|d| home.join(d)).collect();
     path.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
     path.extend(std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default());
-    let child = tokio::process::Command::new(bin)
-        .args(&job.args)
-        .current_dir(&job.cwd)
-        .env(robind::agent_hooks::JOB_ENV, "1")
-        .env("PATH", std::env::join_paths(path).unwrap_or_default())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn();
-    let Ok(child) = child else { return (Err("could not start".into()), None) };
-    let out = match tokio::time::timeout(Duration::from_secs_f64(job.timeout_ms / 1000.0), child.wait_with_output()).await {
-        Err(_) => return (Err("no answer in 10 minutes".into()), None),
-        Ok(Err(_)) => return (Err("could not run".into()), None),
-        Ok(Ok(o)) => o,
-    };
-    let stdout: String = String::from_utf8_lossy(&out.stdout).chars().take(1 << 20).collect();
-    let answer = job.answer_file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).filter(|t| !t.trim().is_empty()).unwrap_or(stdout);
-    if answer.trim().is_empty() && !out.status.success() {
-        return (Err(format!("it stopped with code {}", out.status.code().unwrap_or(-1))), None);
+    let mut env = vec![("PATH", std::env::join_paths(path).unwrap_or_default())];
+    if job.robin_codex_home {
+        let dir = agents::handoff_codex_home(&home).map_err(|_| "cannot prepare Codex".to_string())?;
+        robind::codex::link_auth(&dir.join("auth.json"), &robind::codex::user_auth()).map_err(|_| "Codex is not signed in".to_string())?;
+        env.push(("CODEX_HOME", dir.into_os_string()));
     }
-    let file = job.answer_file.filter(|f| std::fs::write(f, &answer).is_ok());
-    (Ok(answer), file)
+    agents::run(&job, &bin, &env).await
 }
 
-/// One `robin-hook` connection on the agents socket: at most 4 `agent_event` frames, each checked by `Event::parse`.
+/// One `robin-hook` connection on the agents socket (`agents::read_events`).
 async fn agents_conn(mut stream: tokio::net::UnixStream, etx: mpsc::UnboundedSender<Ev>) {
-    for _ in 0..4 {
-        let Ok(Some(buf)) = read_frame(&mut stream).await else { break };
-        let v: serde_json::Value = serde_json::from_slice(&buf).unwrap_or_default();
-        match agents::Event::parse(&v) {
-            Some(e) => {
-                let _ = etx.send(Ev::AgentEvent(e));
-            }
-            None => eprintln!("robind: agents event refused"),
-        }
+    let refused = agents::read_events(&mut stream, agents::READ_WAIT, |e| {
+        let _ = etx.send(Ev::AgentEvent(e));
+    })
+    .await;
+    if refused > 0 {
+        eprintln!("robind: agents event refused {refused}");
     }
 }
 
@@ -728,6 +705,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         look, pool, hands, fast, strong: None, strong_model, hands_brain, hub, tools_asked: false, mem, offers: Offers::new(),
         rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, tool_call: None, ambient_job: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![],
         notify: Notify::new(), notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, agents: Agents::new(home_dir()), ev_tx: ev_tx.clone(),
+        agent_runs: Vec::new(),
     };
     // An eval drives the desktop alone: no demo Run card, no guide over the socket.
     b.guide.set_eval(eval_mode);
@@ -1512,21 +1490,30 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                     Ev::AgentEvent(e) => {
-                        eprintln!("robind: agents event {} {} {}", e.agent.as_str(), if e.kind == agents::EventKind::NeedsInput { "needs_input" } else { "done" }, e.session);
+                        // Is the session's process still running? Claude's from its pid file; a Codex notify comes
+                        // from a running Codex.
+                        let tx = b.ev_tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let live = e.agent == agents::Agent::Codex || agents::claude_pid(&home_dir(), &e.session).is_some_and(|p| !pid_gone(p));
+                            let _ = tx.send(Ev::AgentEventLive(e, live));
+                        });
+                    }
+                    Ev::AgentEventLive(e, live) => {
+                        eprintln!("robind: agents event {} {} {} live={live}", e.agent.as_str(), if e.kind == agents::EventKind::NeedsInput { "needs_input" } else { "done" }, e.session);
                         let g = b.agents_gate(now_ms());
-                        let r = b.agents.on_event(now_ms(), e, g);
+                        let r = b.agents.on_event(now_ms(), e, live, g);
                         let outs = b.agents_outs(r);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
-                    Ev::AgentsScanned(sessions, project) => {
-                        let r = b.agents.on_scanned(now_ms(), sessions, project);
+                    Ev::AgentsScanned(id, sessions, project) => {
+                        let r = b.agents.on_scanned(now_ms(), id, sessions, project);
                         let outs = b.agents_outs(r);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
-                    Ev::AgentJobDone(id, res, file) => {
+                    Ev::AgentJobDone(id, res) => {
                         eprintln!("robind: agents run {id} ok={}", res.is_ok());
                         let g = b.agents_gate(now_ms());
-                        let r = b.agents.on_job_done(now_ms(), &id, res, file, g);
+                        let r = b.agents.on_job_done(now_ms(), &id, res, g);
                         let outs = b.agents_outs(r);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
@@ -1667,7 +1654,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                     _ if b.agents.owns(&id) => {
                                         let g = b.agents_gate(now);
-                                        let r = b.agents.on_choice(now, &id, ok, option, text.as_deref(), g);
+                                        let reply = agents::Reply { ok, option, text: text.as_deref(), why: why.as_deref() };
+                                        let r = b.agents.on_choice(now, &id, reply, g);
                                         b.agents_outs(r)
                                     }
                                     Some(m) if b.offers.owns(&id) => b.offers.on_choice(now, &id, ok, m),
@@ -1786,6 +1774,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(g) = guide_accept {
         g.abort();
         let _ = std::fs::remove_file(&guide_path);
+    }
+    for h in b.agent_runs.drain(..) {
+        h.abort();
     }
     if let Some(a) = agents_accept {
         a.abort();

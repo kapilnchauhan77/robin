@@ -10,7 +10,7 @@
 //! always exits 0 at once: a missing Robin or a bad payload never holds up or fails the agent.
 use robind::agent_hooks::{self as ah, Edit};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -66,6 +66,12 @@ fn install(add: bool, args: &[String]) -> i32 {
             return 1;
         }
     };
+    if add {
+        if let Err(e) = ah::hook_path_ok(&hook, &home) {
+            eprintln!("robin-hook: not installing: {e}");
+            return 1;
+        }
+    }
     let mut code = 0;
     for (path, is_claude) in [(claude, true), (codex, false)] {
         let before = std::fs::read_to_string(&path).unwrap_or_default();
@@ -84,9 +90,12 @@ fn install(add: bool, args: &[String]) -> i32 {
             }
             Edit::Change(after) => {
                 print!("{}", ah::diff(&path.display().to_string(), &before, &after));
+                if add && !is_claude && ah::codex_chains(&after) {
+                    println!("Note: Robin's hook now runs in front of your own Codex notify command and then starts it with the same arguments. `robin-hook uninstall` puts your line back exactly as it was.");
+                }
                 if !dry {
-                    match write(&path, &before, &after) {
-                        Ok(backup) => println!("{}: written{}", path.display(), backup.map(|b| format!(", backup {}", b.display())).unwrap_or_default()),
+                    match ah::write_file(&path, &before, &after) {
+                        Ok((real, backup)) => println!("{}: written{}", real.display(), backup.map(|b| format!(", backup {}", b.display())).unwrap_or_default()),
                         Err(e) => {
                             println!("{}: not written ({e})", path.display());
                             code = 1;
@@ -100,43 +109,4 @@ fn install(add: bool, args: &[String]) -> i32 {
         println!("(dry run: nothing written)");
     }
     code
-}
-
-/// Backs the file up to `<file>.robin-backup-<unix time>`, then replaces it through a temp file and a rename, with
-/// the old file's permissions.
-fn write(path: &Path, before: &str, after: &str) -> std::io::Result<Option<PathBuf>> {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    // A new backup file every time (a second run in the same second never overwrites the first one), private and
-    // then given the file's own permissions.
-    let mut backup = None;
-    if let Ok(meta) = std::fs::metadata(path) {
-        use std::os::unix::fs::OpenOptionsExt;
-        for n in 0..100 {
-            let b = path.with_file_name(if n == 0 { format!("{name}.robin-backup-{secs}") } else { format!("{name}.robin-backup-{secs}-{n}") });
-            match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&b) {
-                Ok(mut f) => {
-                    std::io::Write::write_all(&mut f, before.as_bytes())?;
-                    std::fs::set_permissions(&b, meta.permissions())?;
-                    backup = Some(b);
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        if backup.is_none() {
-            return Err(std::io::Error::other("no free backup name"));
-        }
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_file_name(format!(".{name}.robin-tmp-{secs}"));
-    std::fs::write(&tmp, after)?;
-    if let Ok(m) = std::fs::metadata(path) {
-        std::fs::set_permissions(&tmp, m.permissions())?;
-    }
-    std::fs::rename(&tmp, path)?;
-    Ok(backup)
 }

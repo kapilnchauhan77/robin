@@ -30,12 +30,17 @@ fn event(agent: &str, session: &str, cwd: &str, kind: &str) -> Option<Value> {
         .then(|| json!({"type": "agent_event", "agent": agent, "session": session, "cwd": cwd, "kind": kind}))
 }
 
-/// A Claude Code hook's stdin (`session_id`, `cwd`, `hook_event_name`): `Notification` is input needed, `Stop` a
-/// finished turn. Anything else, or a malformed payload, sends nothing. The message field is never read.
+/// The Claude Code notifications that mean the user must act: a permission prompt or a question (an MCP elicitation).
+/// An idle reminder or a sign-in notice is not one.
+pub const CLAUDE_NEEDS: [&str; 2] = ["permission_prompt", "elicitation_dialog"];
+
+/// A Claude Code hook's stdin (`session_id`, `cwd`, `hook_event_name`, `notification_type`): a `Notification` of a
+/// `CLAUDE_NEEDS` type is input needed, `Stop` a finished turn. Anything else, or a malformed payload, sends nothing.
+/// The message field is never read.
 pub fn from_claude(stdin: &str) -> Option<Value> {
     let v: Value = serde_json::from_str(stdin).ok()?;
     let kind = match v["hook_event_name"].as_str()? {
-        "Notification" => "needs_input",
+        "Notification" if v["notification_type"].as_str().is_some_and(|t| CLAUDE_NEEDS.contains(&t)) => "needs_input",
         "Stop" => "done",
         _ => return None,
     };
@@ -127,24 +132,30 @@ fn line_indent(text: &str, pos: usize) -> String {
     text[start..].chars().take_while(|c| *c == ' ' || *c == '\t').collect()
 }
 
-/// `v` pretty-printed (2 spaces), every line after the first indented by `ind`.
-fn pretty(v: &Value, ind: &str) -> String {
-    serde_json::to_string_pretty(v).unwrap_or_default().replace('\n', &format!("\n{ind}"))
+/// The file's line ending: CRLF when it has one, else LF. Added lines use it.
+fn nl(text: &str) -> &'static str {
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+/// `v` pretty-printed (2 spaces), every line after the first indented by `ind`, lines ended by `nl`.
+fn pretty(v: &Value, ind: &str, nl: &str) -> String {
+    serde_json::to_string_pretty(v).unwrap_or_default().replace('\n', &format!("{nl}{ind}"))
 }
 
 /// Adds `item` (already indented text) at the end of the object or array `text[s..e]`.
 fn append(text: &str, s: usize, e: usize, last_end: Option<usize>, first_start: Option<usize>, item: impl Fn(&str) -> String) -> String {
+    let nl = nl(text);
     match (last_end, first_start) {
         (Some(le), Some(fs)) => {
             let ind = line_indent(text, fs);
-            format!("{},\n{ind}{}{}", &text[..le], item(&ind), &text[le..])
+            format!("{},{nl}{ind}{}{}", &text[..le], item(&ind), &text[le..])
         }
         _ => {
             let outer = line_indent(text, s);
             let ind = format!("{outer}  ");
             let open = &text[s..s + 1];
             let close = &text[e - 1..e];
-            format!("{}{open}\n{ind}{}\n{outer}{close}{}", &text[..s], item(&ind), &text[e..])
+            format!("{}{open}{nl}{ind}{}{nl}{outer}{close}{}", &text[..s], item(&ind), &text[e..])
         }
     }
 }
@@ -186,7 +197,8 @@ fn remove_member(text: &str, ms: &[(String, usize, usize)], idx: usize) -> Strin
     remove(text, key_start(text, vs), ve, prev, next)
 }
 
-/// `settings.json` without Robin's hook groups. Removes an event list, and then `hooks`, that only Robin filled.
+/// `settings.json` without Robin's hook groups. Removes an event list that only Robin filled; `hooks` itself stays,
+/// so a `"hooks": {}` that was there before install is still there.
 pub fn claude_uninstall(text: &str) -> Result<Edit, String> {
     let mut t = text.to_string();
     if t.trim().is_empty() {
@@ -194,8 +206,7 @@ pub fn claude_uninstall(text: &str) -> Result<Edit, String> {
     }
     loop {
         let top = members(&t, 0, t.len())?;
-        let Some(hi) = top.iter().position(|m| m.0 == "hooks") else { break };
-        let (_, hs, he) = top[hi];
+        let Some((_, hs, he)) = top.iter().find(|m| m.0 == "hooks").cloned() else { break };
         let ev = members(&t, hs, he)?;
         let mut changed = false;
         for (ei, (name, s, e)) in ev.iter().enumerate() {
@@ -205,11 +216,7 @@ pub fn claude_uninstall(text: &str) -> Result<Edit, String> {
             let els = elements(&t, *s, *e)?;
             let Some(i) = els.iter().position(|(a, b)| serde_json::from_str::<Value>(&t[*a..*b]).is_ok_and(|v| is_ours_group(&v))) else { continue };
             t = if els.len() == 1 {
-                if ev.len() == 1 {
-                    remove_member(&t, &top, hi)
-                } else {
-                    remove_member(&t, &ev, ei)
-                }
+                remove_member(&t, &ev, ei)
             } else {
                 remove(&t, els[i].0, els[i].1, i.checked_sub(1).map(|p| els[p].1), els.get(i + 1).map(|n| n.0))
             };
@@ -229,15 +236,17 @@ pub fn claude_install(text: &str, hook: &Path) -> Result<Edit, String> {
         Edit::Change(t) => t,
         _ => text.to_string(),
     };
-    let group = json!({"hooks": [{"type": "command", "command": claude_command(hook), "async": true, "timeout": 5}]});
+    let hooks = json!([{"type": "command", "command": claude_command(hook), "async": true, "timeout": 5}]);
     let mut t = if base.trim().is_empty() { "{}\n".to_string() } else { base };
+    let nl = nl(&t);
     for name in CLAUDE_EVENTS {
+        // Only the notifications that need the user (`CLAUDE_NEEDS`) run the hook at all.
+        let group = if name == "Notification" { json!({"matcher": CLAUDE_NEEDS.join("|"), "hooks": hooks}) } else { json!({"hooks": hooks}) };
         let top = members(&t, 0, t.len())?;
         let (os, oe) = object_span(&t)?;
         t = match top.iter().find(|m| m.0 == "hooks") {
             None => {
-                let hooks = json!({ name: [group.clone()] });
-                append(&t, os, oe, top.last().map(|m| m.2), top.first().map(|m| key_start(&t, m.1)), |ind| format!("\"hooks\": {}", pretty(&hooks, ind)))
+                append(&t, os, oe, top.last().map(|m| m.2), top.first().map(|m| key_start(&t, m.1)), |ind| format!("\"hooks\": {}", pretty(&json!({ name: [group.clone()] }), ind, nl)))
             }
             Some((_, hs, he)) => {
                 if !t[*hs..].starts_with('{') {
@@ -246,14 +255,14 @@ pub fn claude_install(text: &str, hook: &Path) -> Result<Edit, String> {
                 let ev = members(&t, *hs, *he)?;
                 match ev.iter().find(|m| m.0 == name) {
                     None => append(&t, *hs, *he, ev.last().map(|m| m.2), ev.first().map(|m| key_start(&t, m.1)), |ind| {
-                        format!("\"{name}\": {}", pretty(&json!([group.clone()]), ind))
+                        format!("\"{name}\": {}", pretty(&json!([group.clone()]), ind, nl))
                     }),
                     Some((_, s, e)) => {
                         if !t[*s..].starts_with('[') {
                             return Err(format!("\"hooks.{name}\" is not a list"));
                         }
                         let els = elements(&t, *s, *e)?;
-                        append(&t, *s, *e, els.last().map(|x| x.1), els.first().map(|x| x.0), |ind| pretty(&group, ind))
+                        append(&t, *s, *e, els.last().map(|x| x.1), els.first().map(|x| x.0), |ind| pretty(&group, ind, nl))
                     }
                 }
             }
@@ -271,7 +280,8 @@ fn object_span(text: &str) -> Result<(usize, usize), String> {
 
 // MARK: Codex config.toml
 
-/// A top-level `notify = [...]`: the statement's line span, the array's `[` position, and each string with its span.
+/// The root `notify` of a config: the statement's line span, the array's `[`, and each string with its span. Found by
+/// `toml_edit`, so a `notify = …` inside a multi-line string or a table is never taken for it.
 #[derive(Debug, PartialEq)]
 struct Notify {
     line: (usize, usize),
@@ -279,108 +289,32 @@ struct Notify {
     items: Vec<(String, usize, usize)>,
 }
 
-/// Finds the top-level `notify` (before the first table). Only a plain array of one-line strings is understood;
-/// anything else is an error, so the installer leaves the file alone.
-fn find_notify(text: &str) -> Result<Option<Notify>, String> {
-    let mut pos = 0;
-    for line in text.split_inclusive('\n') {
-        let start = pos;
-        pos += line.len();
-        let tl = line.trim_start();
-        if tl.starts_with('[') {
-            return Ok(None);
-        }
-        let Some(rest) = tl.strip_prefix("notify") else { continue };
-        let r = rest.trim_start();
-        if !r.starts_with('=') {
-            continue;
-        }
-        let eq = start + (line.len() - tl.len()) + ("notify".len() + rest.len() - r.len());
-        return parse_array(text, eq + 1, start).map(Some);
-    }
-    Ok(None)
-}
-
-fn parse_array(text: &str, from: usize, line_start: usize) -> Result<Notify, String> {
-    let b = text.as_bytes();
-    let mut i = from;
-    let skip_ws = |i: &mut usize| {
-        while *i < b.len() && (b[*i] == b' ' || b[*i] == b'\t' || b[*i] == b'\n' || b[*i] == b'\r') {
-            *i += 1;
-        }
-    };
-    skip_ws(&mut i);
-    if b.get(i) != Some(&b'[') {
-        return Err("notify is not a list".into());
-    }
-    let open = i;
-    i += 1;
+fn root_notify(text: &str) -> Result<Option<Notify>, String> {
+    let doc = toml_edit::ImDocument::parse(text).map_err(|_| "config.toml does not parse as TOML".to_string())?;
+    let Some((key, item)) = doc.as_table().get_key_value("notify") else { return Ok(None) };
+    let arr = item.as_array().ok_or("notify is not a list")?;
+    let span = arr.span().or_else(|| item.span()).ok_or("notify has no position")?;
+    let ks = key.span().ok_or("notify has no position")?;
     let mut items = vec![];
-    loop {
-        skip_ws(&mut i);
-        match b.get(i) {
-            Some(b']') => {
-                i += 1;
-                break;
-            }
-            Some(b'"') | Some(b'\'') => {
-                let (s, end) = parse_string(text, i)?;
-                items.push((s, i, end));
-                i = end;
-                skip_ws(&mut i);
-                match b.get(i) {
-                    Some(b',') => i += 1,
-                    Some(b']') => {}
-                    _ => return Err("notify has something other than strings".into()),
-                }
-            }
-            _ => return Err("notify has something other than strings".into()),
-        }
+    for v in arr.iter() {
+        let s = v.as_str().ok_or("notify has something other than strings")?;
+        let sp = v.span().ok_or("notify has no position")?;
+        items.push((s.to_string(), sp.start, sp.end));
     }
-    // The rest of the line may hold a comment only.
-    let eol = text[i..].find('\n').map_or(text.len(), |n| i + n + 1);
-    let tail = text[i..eol].trim();
+    if text.as_bytes().get(span.start) != Some(&b'[') {
+        return Err("notify is not a plain list".into());
+    }
+    // A statement Robin removes whole must have its lines to itself.
+    let line_start = text[..ks.start].rfind('\n').map_or(0, |i| i + 1);
+    if !text[line_start..ks.start].trim().is_empty() {
+        return Err("notify shares its line with something else".into());
+    }
+    let eol = text[span.end..].find('\n').map_or(text.len(), |n| span.end + n + 1);
+    let tail = text[span.end..eol].trim();
     if !(tail.is_empty() || tail.starts_with('#')) {
         return Err("notify is followed by something on its line".into());
     }
-    Ok(Notify { line: (line_start, eol), open, items })
-}
-
-/// One TOML basic or literal string starting at `at`: its value and the position after it.
-fn parse_string(text: &str, at: usize) -> Result<(String, usize), String> {
-    let q = text.as_bytes()[at] as char;
-    if text[at..].starts_with("\"\"\"") || text[at..].starts_with("'''") {
-        return Err("notify uses a multi-line string".into());
-    }
-    let mut out = String::new();
-    let mut it = text[at + 1..].char_indices();
-    while let Some((n, c)) = it.next() {
-        match c {
-            '\n' => break,
-            c if c == q => return Ok((out, at + 1 + n + 1)),
-            '\\' if q == '"' => {
-                let (_, e) = it.next().ok_or("bad escape")?;
-                match e {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    'n' => out.push('\n'),
-                    't' => out.push('\t'),
-                    'r' => out.push('\r'),
-                    'b' => out.push('\u{8}'),
-                    'f' => out.push('\u{c}'),
-                    'u' | 'U' => {
-                        let len = if e == 'u' { 4 } else { 8 };
-                        let hex: String = (0..len).filter_map(|_| it.next().map(|x| x.1)).collect();
-                        let ch = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32).ok_or("bad escape")?;
-                        out.push(ch);
-                    }
-                    _ => return Err("bad escape".into()),
-                }
-            }
-            c => out.push(c),
-        }
-    }
-    Err("unterminated string in notify".into())
+    Ok(Some(Notify { line: (line_start, eol), open: span.start, items }))
 }
 
 /// A TOML basic string.
@@ -402,39 +336,127 @@ fn is_ours_notify(n: &Notify) -> bool {
     n.items.first().is_some_and(|i| i.0.ends_with("/robin-hook")) && n.items.get(1).is_some_and(|i| i.0 == "codex")
 }
 
+/// The root `notify` strings of `text` (None without one). The check every edit must pass.
+fn notify_strings(text: &str) -> Result<Option<Vec<String>>, String> {
+    Ok(root_notify(text)?.map(|n| n.items.into_iter().map(|i| i.0).collect()))
+}
+
 /// `config.toml` without Robin's `notify`: the user's own command comes back exactly as it was.
 pub fn codex_uninstall(text: &str) -> Result<Edit, String> {
-    let Some(n) = find_notify(text)? else { return Ok(Edit::Same) };
+    let Some(n) = root_notify(text)? else { return Ok(Edit::Same) };
     if !is_ours_notify(&n) {
         return Ok(Edit::Same);
     }
-    let t = match n.items.get(2) {
+    let theirs: Option<Vec<String>> = (n.items.len() > 3 && n.items[2].0 == "--then").then(|| n.items[3..].iter().map(|i| i.0.clone()).collect());
+    let t = match &theirs {
         // Exactly what install put after `[`: Robin's two strings, `"--then"` and one ", ".
-        Some(then) if then.0 == "--then" && n.items.len() > 3 => {
+        Some(_) => {
+            let then = &n.items[2];
             let end = if text[then.2..].starts_with(", ") { then.2 + 2 } else { then.2 };
             format!("{}{}", &text[..n.open + 1], &text[end..])
         }
-        _ => format!("{}{}", &text[..n.line.0], &text[n.line.1..]),
+        None => format!("{}{}", &text[..n.line.0], &text[n.line.1..]),
     };
+    if notify_strings(&t)? != theirs {
+        return Err("the result would not be the user's own notify".into());
+    }
     Ok(Edit::Change(t))
 }
 
-/// `config.toml` with Robin's `notify`. A `notify` of the user's is kept and chained: Robin's hook runs it with the
-/// same arguments (`--then`). A `notify` Robin cannot read safely is reported and left alone.
+/// `config.toml` with Robin's `notify`, at the root. A `notify` of the user's is kept and chained: Robin's hook runs
+/// it with the same arguments (`--then`). A config that does not parse, a `notify` that is not a list of strings, or a
+/// result that does not parse back to exactly the expected root `notify` is reported and left alone.
 pub fn codex_install(text: &str, hook: &Path) -> Result<Edit, String> {
     let base = match codex_uninstall(text) {
         Ok(Edit::Change(t)) => t,
         Ok(_) => text.to_string(),
         Err(e) => return Ok(Edit::Skip(e)),
     };
-    let ours = format!("{}, \"codex\"", toml_str(&hook.to_string_lossy()));
-    let t = match find_notify(&base) {
+    let h = hook.to_string_lossy().into_owned();
+    let ours = format!("{}, \"codex\"", toml_str(&h));
+    let (t, want) = match root_notify(&base) {
         Err(e) => return Ok(Edit::Skip(e)),
-        Ok(None) => format!("notify = [{ours}]\n{base}"),
+        Ok(None) => (format!("notify = [{ours}]{}{base}", nl(&base)), vec![h, "codex".into()]),
         Ok(Some(n)) if n.items.is_empty() => return Ok(Edit::Skip("notify is an empty list".into())),
-        Ok(Some(n)) => format!("{}{ours}, \"--then\", {}", &base[..n.open + 1], &base[n.open + 1..]),
+        Ok(Some(n)) => {
+            let mut want = vec![h, "codex".into(), "--then".into()];
+            want.extend(n.items.iter().map(|i| i.0.clone()));
+            (format!("{}{ours}, \"--then\", {}", &base[..n.open + 1], &base[n.open + 1..]), want)
+        }
     };
+    match notify_strings(&t) {
+        Ok(Some(got)) if got == want => {}
+        _ => return Ok(Edit::Skip("the edited config would not have exactly Robin's notify at the root".into())),
+    }
     Ok(if t == text { Edit::Same } else { Edit::Change(t) })
+}
+
+/// The installed config chains a `notify` of the user's.
+pub fn codex_chains(text: &str) -> bool {
+    root_notify(text).ok().flatten().is_some_and(|n| is_ours_notify(&n) && n.items.get(2).is_some_and(|i| i.0 == "--then"))
+}
+
+// MARK: files
+
+/// `robin-hook` may only be installed from Robin.app in /Applications, ~/Applications or the repo's `build/`: never
+/// from a translocated copy (macOS moves a quarantined app that was opened in place) whose path goes away.
+pub fn hook_path_ok(hook: &Path, home: &Path) -> Result<(), String> {
+    let s = hook.to_string_lossy();
+    if s.contains("/AppTranslocation/") {
+        return Err("Robin is running from a translocated copy. Move Robin.app to /Applications, open it once, then install again".into());
+    }
+    let ok = hook.starts_with("/Applications") || hook.starts_with(home.join("Applications")) || s.contains("/build/Robin.app/Contents/MacOS/");
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("robin-hook must be inside Robin.app in /Applications, ~/Applications or the repo's build/ folder (it is at {s})"))
+    }
+}
+
+/// Writes `after` to the real file behind `path` (a symlink is followed and stays a symlink). The old text goes to a
+/// new `<file>.robin-backup-<secs>[-n]` (0600, never overwriting one), the new text through a 0600 temp file created
+/// with `create_new`, given the file's own permissions, then renamed into place. Returns the file written and the
+/// backup.
+pub fn write_file(path: &Path, before: &str, after: &str) -> std::io::Result<(PathBuf, Option<PathBuf>)> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let name = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let create = |p: &Path| std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(p);
+    let meta = std::fs::metadata(&real).ok();
+    let mut backup = None;
+    if meta.is_some() {
+        for n in 0..100 {
+            let b = real.with_file_name(if n == 0 { format!("{name}.robin-backup-{secs}") } else { format!("{name}.robin-backup-{secs}-{n}") });
+            match create(&b) {
+                Ok(mut f) => {
+                    f.write_all(before.as_bytes())?;
+                    backup = Some(b);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        if backup.is_none() {
+            return Err(std::io::Error::other("no free backup name"));
+        }
+    }
+    if let Some(dir) = real.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = real.with_file_name(format!(".{name}.robin-tmp-{secs}-{}", std::process::id()));
+    let mut f = create(&tmp)?;
+    let done = f.write_all(after.as_bytes()).and_then(|_| f.sync_all()).and_then(|_| match &meta {
+        Some(m) => std::fs::set_permissions(&tmp, m.permissions()),
+        None => Ok(()),
+    });
+    if let Err(e) = done.and_then(|_| std::fs::rename(&tmp, &real)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok((real, backup))
 }
 
 /// The program and arguments of a chained `notify`: what follows `--then` in Robin's own arguments.
@@ -516,11 +538,16 @@ mod tests {
 
     #[test]
     fn claude_payloads_carry_no_message() {
-        let v = from_claude(r#"{"session_id":"abc-1","cwd":"/Users/k/robin","hook_event_name":"Notification","message":"Claude needs your permission to use Bash"}"#).unwrap();
+        let v = from_claude(r#"{"session_id":"abc-1","cwd":"/Users/k/robin","hook_event_name":"Notification","notification_type":"permission_prompt","message":"Claude needs your permission to use Bash"}"#).unwrap();
         assert_eq!(v, json!({"type":"agent_event","agent":"claude","session":"abc-1","cwd":"/Users/k/robin","kind":"needs_input"}));
         let v = from_claude(r#"{"session_id":"abc-1","cwd":"/x","hook_event_name":"Stop","stop_hook_active":false}"#).unwrap();
         assert_eq!(v["kind"], "done");
         assert!(from_claude(r#"{"session_id":"abc-1","cwd":"/x","hook_event_name":"PreToolUse"}"#).is_none());
+        // Only a permission prompt or a question needs the user: not an idle reminder, a sign-in notice or an unknown kind.
+        assert_eq!(from_claude(r#"{"session_id":"a","cwd":"/x","hook_event_name":"Notification","notification_type":"elicitation_dialog"}"#).unwrap()["kind"], "needs_input");
+        for t in [r#","notification_type":"idle_prompt""#, r#","notification_type":"auth_success""#, ""] {
+            assert!(from_claude(&format!(r#"{{"session_id":"a","cwd":"/x","hook_event_name":"Notification"{t}}}"#)).is_none(), "{t}");
+        }
         assert!(from_claude(r#"{"session_id":"../etc","cwd":"/x","hook_event_name":"Stop"}"#).is_none(), "odd id");
         assert!(from_claude(r#"{"session_id":"a","cwd":"rel","hook_event_name":"Stop"}"#).is_none(), "relative cwd");
         assert!(from_claude("not json").is_none());
@@ -593,6 +620,8 @@ mod tests {
         assert_eq!(v["hooks"]["Notification"][0], before["hooks"]["Notification"][0]);
         assert_eq!(v["hooks"]["Notification"][1]["hooks"][0]["command"], format!("'{HOOK}' claude"));
         assert_eq!(v["hooks"]["Notification"][1]["hooks"][0]["async"], true);
+        assert_eq!(v["hooks"]["Notification"][1]["matcher"], "permission_prompt|elicitation_dialog");
+        assert!(v["hooks"]["Stop"][0].get("matcher").is_none());
         assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["command"], format!("'{HOOK}' claude"));
         assert_eq!(v["hooks"]["PreToolUse"], before["hooks"]["PreToolUse"]);
         assert_eq!((v["model"].as_str(), v["theme"].as_str()), (Some("opus"), Some("dark")));
@@ -609,10 +638,27 @@ mod tests {
         let t = changed(claude_install(s, Path::new(HOOK)).unwrap());
         let v: Value = serde_json::from_str(&t).unwrap();
         assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["timeout"], 5);
-        assert_eq!(changed(claude_uninstall(&t).unwrap()), s);
+        // `hooks` stays, empty: Robin cannot tell it apart from one the user had.
+        assert_eq!(changed(claude_uninstall(&t).unwrap()), "{\n  \"model\": \"opus\",\n  \"hooks\": {}\n}\n");
         let t = changed(claude_install("", Path::new(HOOK)).unwrap());
         assert!(serde_json::from_str::<Value>(&t).unwrap()["hooks"]["Notification"].is_array());
         assert!(claude_install("[1,2]", Path::new(HOOK)).is_err());
+    }
+
+    #[test]
+    fn claude_uninstall_keeps_an_empty_hooks_the_user_had() {
+        let s = "{\n  \"hooks\": {},\n  \"model\": \"opus\"\n}\n";
+        let t = changed(claude_install(s, Path::new(HOOK)).unwrap());
+        assert_eq!(changed(claude_uninstall(&t).unwrap()), s);
+    }
+
+    #[test]
+    fn claude_install_keeps_crlf() {
+        let s = SETTINGS.replace('\n', "\r\n");
+        let t = changed(claude_install(&s, Path::new(HOOK)).unwrap());
+        assert!(!t.replace("\r\n", "").contains('\n'), "every added line ends in CRLF");
+        assert!(serde_json::from_str::<Value>(&t).is_ok());
+        assert_eq!(changed(claude_uninstall(&t).unwrap()), s);
     }
 
     #[test]
@@ -659,16 +705,75 @@ mod tests {
         assert_eq!(codex_uninstall(c).unwrap(), Edit::Same);
     }
 
+    fn strings(t: &str) -> Vec<String> {
+        notify_strings(t).unwrap().unwrap()
+    }
+
     #[test]
     fn codex_install_skips_what_it_cannot_read() {
-        for c in ["notify = \"a string\"\n", "notify = [\n  \"a\", # comment\n  \"b\"\n]\n", "notify = ['''x''']\n", "notify = []\n", "notify = [\"a\"] x = 1\n"] {
+        for c in ["notify = \"a string\"\n", "notify = []\n", "notify = [\"a\"] x = 1\n", "notify.x = 1\n", "not toml [\n", "notify = [1, 2]\n", "x = 1; notify = [\"a\"]\n"] {
             assert!(matches!(codex_install(c, Path::new(HOOK)).unwrap(), Edit::Skip(_)), "{c}");
         }
-        // Multi-line arrays without comments, literal strings and escapes are fine.
-        let c = "notify = [\n  'C:\\x',\n  \"a\\\"b\\u0041\",\n]\n";
+        // Multi-line arrays, comments in them, literal and multi-line strings and escapes are fine.
+        let c = "notify = [\n  'C:\\x', # theirs\n  \"a\\\"b\\u0041\",\n  '''z''',\n]\n";
         let t = changed(codex_install(c, Path::new(HOOK)).unwrap());
-        assert_eq!(find_notify(&t).unwrap().unwrap().items.iter().map(|i| i.0.as_str()).collect::<Vec<_>>(), [HOOK, "codex", "--then", "C:\\x", "a\"bA"]);
+        assert_eq!(strings(&t), [HOOK, "codex", "--then", "C:\\x", "a\"bA", "z"]);
         assert_eq!(changed(codex_uninstall(&t).unwrap()), c);
+    }
+
+    #[test]
+    fn codex_install_finds_only_the_root_notify() {
+        // `[` lines and `notify =` inside a multi-line string are text, not TOML.
+        let c = "model = \"\"\"\n[fake]\nnotify = [\"x\"]\n\"\"\"\nnotify = [\"a\", \"b\"]\n[tui]\nnotify = true\n";
+        let t = changed(codex_install(c, Path::new(HOOK)).unwrap());
+        assert_eq!(strings(&t), [HOOK, "codex", "--then", "a", "b"]);
+        assert!(t.contains("[fake]\nnotify = [\"x\"]\n"), "the string is untouched");
+        assert_eq!(changed(codex_uninstall(&t).unwrap()), c);
+        // With `notify =` only inside a string, Robin's goes at the top, and only one root notify results.
+        let c = "prompt = '''\nnotify = [\"x\"]\n'''\n[tui]\nx = 1\n";
+        let t = changed(codex_install(c, Path::new(HOOK)).unwrap());
+        assert_eq!(strings(&t), [HOOK, "codex"]);
+        assert_eq!(changed(codex_uninstall(&t).unwrap()), c);
+    }
+
+    #[test]
+    fn codex_install_keeps_crlf() {
+        let c = "model = \"gpt\"\r\n";
+        let t = changed(codex_install(c, Path::new(HOOK)).unwrap());
+        assert_eq!(t, format!("notify = [\"{HOOK}\", \"codex\"]\r\n{c}"));
+    }
+
+    #[test]
+    fn hook_path_must_be_the_installed_app() {
+        let home = Path::new("/Users/k");
+        assert!(hook_path_ok(Path::new("/Applications/Robin.app/Contents/MacOS/robin-hook"), home).is_ok());
+        assert!(hook_path_ok(Path::new("/Users/k/Applications/Robin.app/Contents/MacOS/robin-hook"), home).is_ok());
+        assert!(hook_path_ok(Path::new("/Users/k/robin/build/Robin.app/Contents/MacOS/robin-hook"), home).is_ok());
+        assert!(hook_path_ok(Path::new("/private/var/folders/x/T/AppTranslocation/ABC/d/Robin.app/Contents/MacOS/robin-hook"), home).unwrap_err().contains("translocated"));
+        assert!(hook_path_ok(Path::new("/Users/k/Downloads/Robin.app/Contents/MacOS/robin-hook"), home).is_err());
+        assert!(hook_path_ok(Path::new("/Users/k/robin/target/debug/robin-hook"), home).is_err());
+    }
+
+    #[test]
+    fn write_file_follows_a_symlink_and_keeps_private_backups() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("real.json");
+        std::fs::write(&real, "old").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = d.path().join("settings.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let (written, b1) = write_file(&link, "old", "new").unwrap();
+        assert_eq!(written, std::fs::canonicalize(&real).unwrap());
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link stays a link");
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "new");
+        assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o644, "the file keeps its mode");
+        let b1 = b1.unwrap();
+        assert_eq!(std::fs::read_to_string(&b1).unwrap(), "old");
+        assert_eq!(std::fs::metadata(&b1).unwrap().permissions().mode() & 0o777, 0o600);
+        let (_, b2) = write_file(&link, "new", "newer").unwrap();
+        assert_ne!(b2.unwrap(), b1, "a second backup never overwrites the first");
+        assert!(!std::fs::read_dir(d.path()).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("robin-tmp")));
     }
 
     #[test]

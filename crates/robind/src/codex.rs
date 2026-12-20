@@ -124,7 +124,7 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 /// The user's own sign-in: `$CODEX_HOME/auth.json`, else `~/.codex/auth.json`.
-fn user_auth() -> PathBuf {
+pub fn user_auth() -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".codex")).join("auth.json")
 }

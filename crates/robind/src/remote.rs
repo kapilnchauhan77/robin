@@ -125,6 +125,14 @@ impl Remote {
         out
     }
 
+    /// A phone task that may not run now (a lesson owns the screen): it fails to the phone at once with `why`. A task
+    /// still bound is left alone.
+    pub fn refuse(&mut self, task: &str, why: &str) -> Vec<Msg> {
+        let out: Vec<Msg> = self.tasks.fail(task, why).into_iter().collect();
+        self.save();
+        out
+    }
+
     /// An audit record went out: steps and the end of the bound task go to the phone.
     pub fn on_audit(&mut self, v: &Value) -> Vec<Msg> {
         let Some((phone, hands)) = self.bound.clone() else { return vec![] };
@@ -194,6 +202,17 @@ mod tests {
         start(&mut r, "t2");
         assert!(r.bind("t2", "h4").is_empty());
         assert_eq!(r.on_audit(&json!({"kind": "task", "id": "h4", "ended": "stopped", "why": "denied"})), vec![Msg::Failed { task: "t2".into(), steps: 0, reason: "denied".into() }]);
+    }
+
+    #[test]
+    fn a_phone_task_refused_during_a_lesson_fails_at_once_and_leaves_the_bound_one() {
+        let mut r = Remote::default();
+        start(&mut r, "t1");
+        assert!(r.bind("t1", "h1").is_empty());
+        start(&mut r, "t2");
+        assert_eq!(r.refuse("t2", "lesson_running"), vec![Msg::Failed { task: "t2".into(), steps: 0, reason: "lesson_running".into() }]);
+        // the bound task still reports its end
+        assert_eq!(r.on_audit(&json!({"kind": "task", "id": "h1", "ended": "done", "why": "done"})), vec![Msg::Done { task: "t1".into(), steps: 0 }]);
     }
 
     #[test]

@@ -515,13 +515,24 @@ impl Engine {
         // this code", "what should I review?", "forget my progress on …" (wake word). While a lesson runs and is not
         // paused, the next final utterance is the learner's answer, wake word or not, like a task's question; lesson
         // controls ("stop the lesson", "pause", "skip") need no wake word. With the wake word an app command and
-        // "restart" still run.
-        if t.is_final && !u.acted && !u.about_robin {
+        // "restart" still run. A task waiting for an OK or an answer is served first. A lesson does not start while a
+        // task or a demo runs.
+        let hands_first = matches!(self.hands, crate::hands::Mode::Waiting | crate::hands::Mode::Asking);
+        if t.is_final && !u.acted && !u.about_robin && !hands_first {
             use crate::teach::{self, Hook as TH, Mode as TM};
             let named = wake_rest.is_some() || u.wake_follow;
             let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
             let own = |c: &str| crate::hands::raw_goal(&t.text, c);
+            let busy = self.hands != crate::hands::Mode::Idle || self.guide != crate::guide::Mode::Idle;
             let hook = match (named, teach::start(&cmd)) {
+                (true, Some(TH::Start { .. })) if busy => {
+                    u.acted = true;
+                    u.for_robin = true;
+                    u.final_seen = true;
+                    out.push(Out::Send(Outgoing::Card { text: teach::BUSY.into(), ttl_ms: 6000, error: false }));
+                    self.close_utt(now, &mut out);
+                    return out;
+                }
                 (true, Some(TH::Start { kind, topic, socratic })) => {
                     let topic = if kind == teach::Kind::Code { topic } else { own(&topic) };
                     Some(TH::Start { kind, topic, socratic })
@@ -578,7 +589,7 @@ impl Engine {
             let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
             let asking = self.hands == crate::hands::Mode::Asking;
             let quiet_ok = asking || matches!(self.hands, crate::hands::Mode::Waiting | crate::hands::Mode::Paused);
-            let said = || crate::hands::answer_text(&t.text, &cmd).map(|text| crate::hands::Hook::Answer { text });
+            let said = || crate::hands::answer_text(&t.text, &cmd).map(|text| crate::hands::Hook::Answer { text, named });
             let hook = crate::hands::reply(&cmd, self.hands).filter(|_| named || quiet_ok).or_else(|| asking.then(said).flatten());
             if let Some(h) = hook {
                 u.acted = true;
@@ -2331,9 +2342,36 @@ mod tests {
     }
 
     #[test]
+    fn a_lesson_waits_for_a_running_task_and_its_replies_come_first() {
+        use crate::hands::{Hook as H, Mode as HM};
+        let mut e = eng();
+        // A task or a demo runs: no lesson, a card says why.
+        let cases = [(HM::Running, crate::guide::Mode::Idle), (HM::Paused, crate::guide::Mode::Idle), (HM::Idle, crate::guide::Mode::Waiting)];
+        for (n, (hm, gm)) in cases.into_iter().enumerate() {
+            e.set_hands(hm);
+            e.set_guide(gm);
+            let at = n as f64 * 100.0;
+            let o = e.on_transcript(at, &tr(n as i64 + 1, "Robin, teach me Rust.", true, Some(at), at));
+            assert!(teach_hooks(&o).is_empty());
+            assert!(o.iter().any(|x| matches!(x, Out::Send(Outgoing::Card { text, .. }) if text == crate::teach::BUSY)));
+        }
+        // A task asks while a lesson waits: the answer is the task's, and says whether the wake word named Robin.
+        e.set_guide(crate::guide::Mode::Idle);
+        e.set_hands(HM::Asking);
+        e.set_teach(crate::teach::Mode::Waiting);
+        let o = e.on_transcript(1000.0, &tr(12, "The robin repo.", true, Some(1000.0), 1000.0));
+        assert!(teach_hooks(&o).is_empty());
+        assert_eq!(hands_hooks(&o), vec![&H::Answer { text: "The robin repo".into(), named: false }]);
+        let o = e.on_transcript(2000.0, &tr(13, "Robin, the robin repo.", true, Some(2000.0), 2000.0));
+        assert!(matches!(hands_hooks(&o)[..], [H::Answer { named: true, .. }]));
+        e.set_hands(HM::Waiting);
+        assert_eq!(hands_hooks(&e.on_transcript(3000.0, &tr(14, "Yes.", true, Some(3000.0), 3000.0))), vec![&H::Approve]);
+    }
+
+    #[test]
     fn a_task_question_takes_the_next_final_utterance_as_its_answer() {
         use crate::hands::{Hook as H, Mode};
-        let answer = |o: &[Out]| hands_hooks(o).iter().find_map(|h| if let H::Answer { text } = h { Some(text.clone()) } else { None });
+        let answer = |o: &[Out]| hands_hooks(o).iter().find_map(|h| if let H::Answer { text, .. } = h { Some(text.clone()) } else { None });
         let mut e = eng();
         e.set_hands(Mode::Asking);
         // no wake word needed, the user's spelling kept; never on a partial

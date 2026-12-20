@@ -176,6 +176,7 @@ final class ScreenLook {
             var b = base
             b["elements"] = w.elements
             b["snapshot"] = ElementStore.shared.replace(w)
+            if let d = w.document { b["document"] = d }
             if !w.trusted { b["ax_error"] = "denied" }
             log("ax snapshot elements=\(w.elements.count) ms=\(w.ms)\(w.empty.map { " empty=\($0)" } ?? "")")
             self.encodeAndSend(shot, b)

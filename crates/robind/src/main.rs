@@ -779,25 +779,37 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
+                // The lesson board is its own page, never the user's drawing: while the user draws, the ops are dropped.
                 TOut::Board(ops) => {
-                    if !dg.active.load(std::sync::atomic::Ordering::SeqCst) {
-                        dg.active.store(true, std::sync::atomic::Ordering::SeqCst);
-                        let _ = dg.tx.send(DgIn::Cmd(diagram::DiagramCmd::Start { topic: None }));
+                    if dg.active.load(std::sync::atomic::Ordering::SeqCst) {
+                        eprintln!("robind: teach board ops dropped (drawing)");
+                        b.teach.board_busy();
+                    } else {
+                        let _ = dg.tx.send(DgIn::LessonOps(ops));
                     }
-                    let _ = dg.tx.send(DgIn::Ops(ops));
                 }
-                TOut::OpenFile { path, app } => {
+                TOut::BoardEnd => {
+                    let _ = dg.tx.send(DgIn::LessonEnd);
+                }
+                TOut::OpenFile { path, app, line } => {
                     let ok = std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 4 * 1024 * 1024);
                     eprintln!("robind: teach open file ok={ok}");
                     if ok {
                         tokio::spawn(async move {
-                            let _ = tokio::process::Command::new("/usr/bin/open")
-                                .args(["-a", &app, "--", &path])
-                                .stdin(std::process::Stdio::null())
-                                .stdout(std::process::Stdio::null())
-                                .stderr(std::process::Stdio::null())
-                                .status()
-                                .await;
+                            let run = |prog: String, args: Vec<String>| {
+                                tokio::process::Command::new(prog)
+                                    .args(args)
+                                    .stdin(std::process::Stdio::null())
+                                    .stdout(std::process::Stdio::null())
+                                    .stderr(std::process::Stdio::null())
+                                    .status()
+                            };
+                            let (prog, args) = teach::open_command(&app, &path, line);
+                            // The editor's command line tool may be missing: then the file opens without the jump.
+                            if !run(prog, args).await.is_ok_and(|s| s.success()) && line.is_some() {
+                                let (prog, args) = teach::open_command(&app, &path, None);
+                                let _ = run(prog, args).await;
+                            }
                         });
                     }
                 }
@@ -1027,7 +1039,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Out::Hands(h) => {
                     eprintln!("robind: hands {}", match &h {
                         hands::Hook::Start { goal, .. } => format!("start words={}", goal.split_whitespace().count()),
-                        hands::Hook::Answer { text } => format!("answer words={}", text.split_whitespace().count()),
+                        hands::Hook::Answer { text, .. } => format!("answer words={}", text.split_whitespace().count()),
                         other => format!("{other:?}").to_lowercase(),
                     });
                     // P6: what was dropped goes only with a task the user started by voice on this Mac, never with a
@@ -1252,13 +1264,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             Inbound::Msg(m) => Some(m),
                         };
+                        let lesson = b.teach.active();
                         let start = match (msg, b.remote.as_mut()) {
                             (Some(m), Some((r, tx))) => {
                                 let (start, replies) = r.on_msg(&m);
                                 for m in replies {
                                     let _ = tx.send(m);
                                 }
-                                if let Some((task, _)) = &start {
+                                if let Some((task, _)) = start.as_ref().filter(|_| !lesson) {
                                     // A phone task still running is replaced: it fails to the phone now.
                                     for m in r.bind(task, &b.hands.next_task_id()) {
                                         let _ = tx.send(m);
@@ -1268,9 +1281,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             _ => None,
                         };
-                        if let Some((_, goal)) = start {
-                            let h = hands::Hook::Start { utt: 0, goal, speech_end: None, trust: Default::default() };
-                            flush(vec![Out::Hands(h)], &client, &mut audit, &mut b, &dg);
+                        match start {
+                            // A lesson owns the screen: the phone task is refused, on the phone and on a card.
+                            Some((task, _)) if lesson => {
+                                eprintln!("robind: phone task refused (lesson)");
+                                if let Some((r, tx)) = b.remote.as_mut() {
+                                    for m in r.refuse(&task, "lesson_running") {
+                                        let _ = tx.send(m);
+                                    }
+                                }
+                                let card = robind::ipc::Outgoing::Card { text: teach::PHONE_REFUSED.into(), ttl_ms: 8000, error: false };
+                                flush(vec![Out::Send(card)], &client, &mut audit, &mut b, &dg);
+                            }
+                            Some((_, goal)) => {
+                                let h = hands::Hook::Start { utt: 0, goal, speech_end: None, trust: Default::default() };
+                                flush(vec![Out::Hands(h)], &client, &mut audit, &mut b, &dg);
+                            }
+                            None => {}
                         }
                     }
                     Ev::AmbientDetect(id, res) => {
@@ -1452,7 +1479,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     Some(m) if b.offers.owns(&id) => b.offers.on_choice(now, &id, ok, m),
                                     _ => match option {
                                         Some(i) if ok => b.hands.on_pick(now, &id, i),
-                                        _ => b.hands.on_choice(now, &id, ok),
+                                        _ => b.hands.on_choice(now, &id, ok, why.as_deref()),
                                     },
                                 }
                             }

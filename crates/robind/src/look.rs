@@ -101,6 +101,10 @@ pub struct Screen {
     /// The front window's title, when the app sends it (otherwise the `AXWindow` element's label is used).
     #[serde(default)]
     pub window_title: Option<String>,
+    /// The front window's document (`AXDocument`, a `file://` URL), when the app exposes one. A code lesson opens
+    /// files only in its folder.
+    #[serde(default)]
+    pub document: Option<String>,
     /// With `ax: true`: `denied` when Robin may not use Accessibility (then `elements` is empty).
     #[serde(default)]
     pub ax_error: Option<String>,

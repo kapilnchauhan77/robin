@@ -15,17 +15,19 @@ All start phrases need the wake word and run on the final text.
 | "Robin, mock interview for <role or topic>", "interview me for …" | interview |
 
 - "can you", "please", "let's" before the phrase are fine. The topic goes to the model in the user's spelling.
-- Stop: "stop the lesson" (also "end the lesson", "stop teaching", "stop the quiz", "end the interview"), with or without the wake word; "Robin, stop"; Esc twice; or the card's Stop button.
+- Stop: "stop the lesson" (also "end the lesson", "stop teaching", "stop the quiz", "end the interview"), with or without the wake word; "Robin, stop"; Esc three times within 1.2 s (twice is an everyday key in an editor or a vim mode); or the card's Stop button.
 - Pause: "pause" or "pause the lesson". Resume: "resume", "go on", "continue". An unanswered question card pauses the lesson after 10 minutes. A lesson paused for 30 minutes ends.
 - Skip: "skip", "skip this", "next question". The concept may then be left behind.
-- A new start replaces a running lesson. Lessons are off in an eval run (`ROBIN_EVAL=1`).
+- A new start replaces a running lesson. A lesson does not start while a Hands task, its OK or question, or a demo runs: a card says "Finish or stop the current task first." Lessons are off in an eval run (`ROBIN_EVAL=1`).
+- Three turns in a row that ask the learner nothing pause the lesson with "Lesson paused: I lost the thread. Say "resume" to continue." 
 
 ## 2. Answering
 
-- While a question is up, the next final utterance is the answer, wake word or not, like a task's question (HANDS.md 1.1). Fillers alone ("um") answer nothing. Speech said while Robin is still thinking is kept as the answer to the question that comes next.
+- While a question is up, the next final utterance is the answer, wake word or not, like a task's question (HANDS.md 1.1). Fillers alone ("um") answer nothing. Speech heard while Robin is thinking about an answer is the rest of that answer (speech recognition splits long answers): it is joined to it and the turn starts again on the whole answer. Speech heard at any other time while Robin thinks (before the first question, while a page opens) is dropped: it never answers a question the learner has not seen.
 - With the wake word, an exact app command ("Robin, open Notes") and "Robin, restart" still run. Everything else, questions included, goes to the tutor, so "Robin, what does this line do?" is a question to the lesson, not to Look.
 - The card has a text field for a typed answer (code is easier typed). It takes the keyboard only after a click into it. Return sends it. Multiple choice questions also show up to 4 option buttons.
-- While a lesson runs, spoken tasks and demo guides do not start, and unasked cards (suggestions, ambient help, notification summaries, the running user monitor) wait. A task sent from the phone still runs. While paused, Look questions work.
+- While a lesson runs, spoken tasks and demo guides do not start, and unasked cards (suggestions, ambient help, notification summaries, the running user monitor) wait. A task sent from the phone is refused: it fails to the phone (`lesson_running`) and a card says so. While paused, Look questions work.
+- A Hands task that waits for an OK or asks a question is served first: its replies go to the task, not the lesson.
 - The answer is the user's own words. It only ever goes to the lesson model.
 
 ## 3. The loop
@@ -42,7 +44,7 @@ The model answers one JSON object:
 
 ```json
 {"say": "≤300 chars", "question": "…", "ask": "probe|question|explain_back|quiz|interview",
- "expect": "hidden rubric", "options": ["≤4"], "check": {"concept", "verdict": "correct|partial|wrong", "why"},
+ "expect": "hidden rubric", "key": "term" | ["terms"], "options": ["≤4"], "check": {"concept", "verdict": "correct|partial|wrong", "why"},
  "plan": ["concepts"], "next_concept": "…", "misconception": "…",
  "marks": [{"el": "e12", "note": "≤40 chars"}, {"box": [x, y, w, h], "note": "…", "style": "underline|box|circle"}],
  "board": [{"node": {…}}, {"edge": {…}}], "open": {"url": "https://…"} | {"file": "/abs/path", "line": 12},
@@ -53,24 +55,26 @@ Any other field (an action, a tool call) is ignored: a lesson cannot press, type
 
 ## 4. Rules the code enforces
 
-- **Never the answer first.** `expect` is never shown. When the turn's `say` (or a free-text question) contains the rubric of a question the learner has not tried yet (all its words in order, or a single word of 4 letters or more), it is removed and the next turn is told why. After a try, an explanation may name it.
-- **Solid needs an explain-back.** A verdict counts only on a question the learner just answered, and its effect follows the kind of question Robin recorded: correct on `explain_back` makes the concept solid; wrong or partial makes it shaky (a solid one too); correct on anything else leaves it shaky.
+- **Never the answer first.** `expect` is never shown. Before the learner tried, the turn's `say` (or a free-text question) is removed, and the next turn told why, when it names one of the rubric's `key` terms, or when the rubric has 3 content words or more (stop words dropped) and at least 60% of them are in the text. A question that lists options is never removed. After a try, an explanation may name the answer.
+- **Solid needs an explain-back after a correct answer.** A verdict counts only on a question the learner just answered, goes to the concept that question was asked about (whatever concept the model names), and its effect follows the kind of question Robin recorded: correct on `explain_back` makes the concept solid only when the code already recorded a correct answer to another kind of question on it in this lesson, or it was solid in an earlier session; wrong or partial makes it shaky (a solid one too); correct on anything else leaves it shaky.
 - **One concept at a time.** `next_concept` is refused while the current concept is neither solid nor skipped.
 - **Done means done.** `done` is refused until every concept is solid (or skipped) and, with two or more concepts, a quiz question was answered after they all were. The model is told what is missing. A lesson ends after 80 turns at most.
 - **Mock interviews.** By default Robin is the interviewer (no hints) until it gives `scores`, at the latest when 30 minutes are up. The card then shows the scores and the dimensions scored 3 or less become the concepts of a Socratic review. With `interview: socratic` in `~/Robin/teach.md`, or "… socratic" at the end of the start phrase, the interview is Socratic throughout.
 
 ## 5. Showing
 
-- **Ink above the content.** Each mark targets an element (`el`, from the snapshot) or a box in screenshot pixels. Robin underlines (or boxes, or circles) the target and writes the note just above it: the note's box is `NOTE_H` (26 pt) high with its bottom 6 pt above the target's top, at the target's left edge, kept on the display; with no room above it goes just below. The note is an `ink` mark of kind `label`, which the app never snaps. At most 4 marks. Ink stays until the next turn's ink, a pause or the end. Marks are skipped on a turn that opens something.
-- **The board.** `board` ops use the drawing's op format (PROTOCOL.md, Diagram mode) and are validated with its parser (24 per turn). The first ops start the drawing if it is not on, then go to it as `DgIn::Ops`, applied as they are, with no drawing model turn. While the lesson waits or thinks, what is said is not talk for the drawing.
-- **Opening.** `open.url` must be https, at most 300 characters, with no credentials in it, and goes through the app's `open_url`. `open.file` opens a code or text file (an allow-list of extensions) under the home folder, with no `..`, at most 4 MB, in the editor that was in front when a code lesson started (VS Code, Cursor, Zed, Xcode, Sublime Text, BBEdit, Nova, TextEdit, Windsurf), with `/usr/bin/open -a`. The line is not jumped to. At most 6 opens per lesson. After opening Robin waits 1.5 s, looks again and runs a turn on the new screen.
+- **Ink above the content.** Each mark targets an element (`el`, from the snapshot) or a box in screenshot pixels. A target whose centre is on another display than the captured one is skipped. Robin underlines (or boxes, or circles) the target and writes the note just above it: the note's box is `NOTE_H` (26 pt) high with its bottom 6 pt above the target's top, at the target's left edge, kept on the display; with no room above it goes just below. The note is an `ink` mark of kind `label`, which the app never snaps. At most 4 marks. Ink stays until the next turn's ink, a pause or the end. Marks are skipped on a turn that opens something.
+- **The board.** `board` ops use the drawing's op format (PROTOCOL.md, Diagram mode) and are validated with its parser (24 per turn). The first ops open a lesson board (`DgIn::LessonOps`): the board page with no drawing model, not drawing mode, and never saved to disk. When the user is drawing, the ops are dropped and the model is told not to send more: a lesson never changes the user's drawing. "Start drawing" during a lesson replaces the lesson board. The lesson's end closes it (`DgIn::LessonEnd`).
+- **Opening a page.** Any site, but nothing can ride along: `open.url` must be https, at most 300 characters, with no credentials in it. Its query and fragment are cut, except a search on Google, Bing, DuckDuckGo, Kagi, YouTube or Wikipedia whose query is only the topic's words. A path segment over 40 characters is refused, and so is a URL that repeats any run of 8 letters or digits from this turn's screen text, the exchange or the answers (the topic's own words excepted). The first page on a host the lesson has not opened asks on a click-only card, "Open <host>?" (Open / Skip, `keys: false`); Skip, a timeout or a replaced card open nothing and the lesson goes on. Allowed hosts are kept for the lesson. A page goes through the app's `open_url`.
+- **Opening a file.** `open.file` opens a code or text file (an allow-list of extensions), at most 4 MB, in the editor that was in front when a code lesson started (VS Code, Cursor, Zed, Xcode, Sublime Text, BBEdit, Nova, TextEdit, Windsurf). Only under the lesson's folder: the git root of the file that was in front when the lesson started (the window's `AXDocument`), or else that file's folder, under the home folder. With no document known, no file opens. The path is resolved (symlinks followed) and checked again. No part may start with `.`, and secret-like names never open (`.env*`, `*.pem`, `*.key`, `*.p12`, `id_*`, `credentials*`, `*secret*`). With a `line`, VS Code, Cursor and Windsurf open with `-g file:line` and Xcode with `xed -l`; other editors, or a missing command line tool, open the file with `/usr/bin/open -a`.
+- At most 6 opens per lesson. After opening Robin waits 1.5 s, looks again and runs a turn on the new screen.
 
 ## 6. Progress
 
-memory.db (encrypted) gets a `lessons` table: topic key (the normalised topic), the topic as said, concept, status, right and wrong counts, review stage, last seen and next review. Only concept names and statuses: no questions, answers, transcripts or page text. A solid verdict schedules the next review 1, 3, 7, then every 14 days. A wrong or partial one makes it due now and starts the steps again. A new lesson on the same topic starts with what is known: due concepts first, solid ones only quizzed.
+memory.db (encrypted) gets a `lessons` table: topic key (the normalised topic), the topic as said, concept, status, right and wrong counts, review stage, last seen and next review. Only concept names and statuses: no questions, answers, transcripts or page text. A solid verdict schedules the next review 1, 3, 7, then every 14 days. A correct answer that does not make it solid leaves it shaky and due tomorrow. A wrong or partial one makes it due now and starts the steps again. Interview questions make no review items. A new lesson on the same topic starts with what is known: due concepts first, solid ones only quizzed.
 
 - "Robin, what should I review?" (also "what's due for review", "what should I study") shows the due concepts on a card, in quiet hours too.
-- "Robin, forget my progress on <topic>" asks on a card ("Forget" / "Keep") and deletes that topic's rows only after Forget.
+- "Robin, forget my progress on <topic>" asks on a click-only card ("Forget" / "Keep", `keys: false`) and deletes that topic's rows only after Forget.
 
 ## 7. Records
 
@@ -79,6 +83,6 @@ memory.db (encrypted) gets a `lessons` table: topic key (the normalised topic), 
 ## 8. Limits and what is not built
 
 - Robin does not speak; the lesson is on cards.
-- Code lessons read what the screen and the accessibility tree show (text values up to 200 characters per element). Opening a file does not scroll to the line.
-- The board starts a normal drawing session, which opens the board page in the browser and stays on after the lesson (say "stop drawing" or it stops after 10 idle minutes).
+- Code lessons read what the screen and the accessibility tree show (text values up to 200 characters per element). Editors that expose no `AXDocument` (many Electron editors) give no lesson folder, so no file opens in them.
+- The lesson board page stays open in the browser after the lesson; it shows "Lesson ended" and nothing of it is saved.
 - No menu item for lessons: the card's Stop button and voice cover it.

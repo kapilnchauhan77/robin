@@ -34,7 +34,14 @@ const MAX_MARKS: usize = 4;
 const MAX_BOARD_OPS: usize = 24;
 const MAX_OPENS: u32 = 6;
 const MAX_HISTORY: usize = 8;
-const ESC_TWICE_MS: f64 = 1000.0;
+/// Esc three times within this stops a lesson (twice is too easy to hit in an editor or a vim mode).
+const ESC_THRICE_MS: f64 = 1200.0;
+/// Turns in a row without a question for the learner before the lesson pauses instead of looping.
+const MAX_QUIET_TURNS: u32 = 3;
+/// A path segment longer than this is refused in a URL a lesson opens (a place to hide copied text).
+const MAX_URL_SEGMENT: usize = 40;
+/// A run of this many letters and digits from the screen, the exchange or the answers refuses a URL.
+const COPY_RUN: usize = 8;
 /// A note written above a target: its height and the gap to the target, in screen points.
 pub const NOTE_H: f64 = 26.0;
 pub const NOTE_GAP: f64 = 6.0;
@@ -188,8 +195,11 @@ pub enum TOut {
     Cancel { id: String },
     /// Ops for the drawing board, in the drawing's own op format (start the board if it is not up).
     Board(Vec<Value>),
-    /// Open this file in this editor (validated: a code file under the home folder).
-    OpenFile { path: String, app: String },
+    /// Open this file in this editor (validated and resolved: a code file under the code lesson's folder), at `line`
+    /// when the editor can jump to it.
+    OpenFile { path: String, app: String, line: Option<u32> },
+    /// The lesson that drew on the lesson board ended: close that board (never a drawing of the user's).
+    BoardEnd,
     /// A verdict on a concept for memory.db. `topic` is the lesson's topic key, `shown` the topic as the user said it.
     Progress { topic: String, shown: String, concept: String, verdict: Verdict, solid: bool },
     /// The user confirmed "forget my progress on <topic>" (`topic` is the key).
@@ -331,7 +341,7 @@ pub fn note_width(text: &str) -> f64 {
 pub const SYSTEM: &str = r#"You are Robin's tutor. You teach one learner on their Mac by the Socratic method, always from first principles.
 Each turn you get the lesson state, the latest event (usually the learner's answer, spoken, so words may be misheard), and often a screenshot with the front window's elements.
 Reply with ONE JSON object only, no prose, no code fences:
-{"say":"≤300 chars, shown on a card","question":"one question for the learner","ask":"probe|question|explain_back|quiz|interview","expect":"hidden rubric: what a good answer contains","options":["up to 4 short choices, only for multiple choice"],"check":{"concept":"name","verdict":"correct|partial|wrong","why":"short"},"plan":["concept names, first turn"],"next_concept":"name","misconception":"short","marks":[{"el":"e12","note":"≤40 chars"},{"box":[x,y,w,h],"note":"≤40 chars","style":"underline|box|circle"}],"board":[{"node":{"id":"a","label":"Owner"}},{"edge":{"from":"a","to":"b","label":"moves to"}}],"open":{"url":"https://…"} or {"file":"/abs/path","line":12},"scores":{"dimension":1-5},"done":false}
+{"say":"≤300 chars, shown on a card","question":"one question for the learner","ask":"probe|question|explain_back|quiz|interview","expect":"hidden rubric: what a good answer contains","key":["the answer's key term, hidden like expect"],"options":["up to 4 short choices, only for multiple choice"],"check":{"concept":"name","verdict":"correct|partial|wrong","why":"short"},"plan":["concept names, first turn"],"next_concept":"name","misconception":"short","marks":[{"el":"e12","note":"≤40 chars"},{"box":[x,y,w,h],"note":"≤40 chars","style":"underline|box|circle"}],"board":[{"node":{"id":"a","label":"Owner"}},{"edge":{"from":"a","to":"b","label":"moves to"}}],"open":{"url":"https://…"} or {"file":"/abs/path","line":12},"scores":{"dimension":1-5},"done":false}
 Every field is optional except "say".
 Method:
 - First turn: plan 2 to 6 concepts ordered from first principles (what the thing is for, the problem it solves, the simplest case), then probe what the learner already knows with one question.
@@ -371,6 +381,8 @@ struct Turn {
     question: Option<String>,
     ask: Option<AskKind>,
     expect: Option<String>,
+    /// The rubric's key term(s): a card that names one before the learner tried is stripped.
+    key: Vec<String>,
     options: Vec<String>,
     check: Option<(String, Verdict)>,
     plan: Vec<String>,
@@ -403,12 +415,149 @@ pub fn url_ok(url: &str) -> bool {
     url.len() <= 300 && !host.is_empty() && !host.contains('@') && !url.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-/// A file a code lesson may open: an absolute path under `home`, no `..`, with a code or text extension.
-pub fn file_ok(path: &str, home: &str) -> bool {
-    let p = std::path::Path::new(path);
+/// The host of an https URL, lower case, without the port.
+pub fn url_host(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    let auth = rest.split(['/', '?', '#']).next()?;
+    let host = auth.split(':').next()?.to_ascii_lowercase();
+    (!host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')).then_some(host)
+}
+
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        match (b[i], b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex)) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (c, ..) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Lower-case runs of letters and digits, as the copy check compares them.
+fn alnum_runs(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// Search pages whose query may stay, when it is only the lesson topic's words: host, path, query parameter.
+const SEARCH: &[(&str, &str, &str)] = &[
+    ("google.com", "/search", "q"), ("bing.com", "/search", "q"), ("duckduckgo.com", "/", "q"), ("kagi.com", "/search", "q"),
+    ("youtube.com", "/results", "search_query"), ("wikipedia.org", "/w/index.php", "search"),
+];
+
+/// The URL a lesson may open, or None. Any site, but nothing can ride along in it: the query and fragment are cut
+/// (a search engine's query stays when it is only the topic's words), a path segment over 40 characters is refused,
+/// and so is a URL that repeats a run of 8 letters or digits from `seen` (this turn's screen text, the exchange and the
+/// answers, as [`alnum_runs`] joined by spaces). Topic words are the user's own and never count as copied.
+pub fn lesson_url(url: &str, topic: &str, seen: &str) -> Option<String> {
+    if !url_ok(url) {
+        return None;
+    }
+    let host = url_host(url)?;
+    let rest = &url["https://".len()..];
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (auth, tail) = rest.split_at(auth_end);
+    let tail = tail.split('#').next().unwrap_or("");
+    let (path, query) = tail.split_once('?').unwrap_or((tail, ""));
+    let segs: Vec<String> = path.split('/').map(pct_decode).collect();
+    if segs.iter().any(|s| s.chars().count() > MAX_URL_SEGMENT) {
+        return None;
+    }
+    let topic_words = alnum_runs(topic);
+    let search = SEARCH.iter().find(|(h, p, _)| (host == *h || host.ends_with(&format!(".{h}"))) && path == *p);
+    let kept = search.and_then(|(_, _, param)| {
+        let (k, v) = query.split_once('=')?;
+        let words = alnum_runs(&pct_decode(&v.replace('+', " ")));
+        (k == *param && !query.contains('&') && !words.is_empty() && words.iter().all(|w| topic_words.contains(w))).then(|| query.to_string())
+    });
+    let mut checked: Vec<String> = segs.iter().flat_map(|s| alnum_runs(s)).collect();
+    if let Some(q) = &kept {
+        checked.extend(alnum_runs(&pct_decode(&q.replace('+', " "))));
+    }
+    for w in checked.iter().filter(|w| !topic_words.contains(w)) {
+        let c: Vec<char> = w.chars().collect();
+        if c.len() >= COPY_RUN && c.windows(COPY_RUN).any(|r| seen.contains(&r.iter().collect::<String>())) {
+            return None;
+        }
+    }
+    Some(match kept {
+        Some(q) => format!("https://{auth}{path}?{q}"),
+        None => format!("https://{auth}{path}"),
+    })
+}
+
+/// A file name that may hold a secret: never opened by a lesson.
+fn secret_name(p: &std::path::Path) -> bool {
+    let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
+    n.starts_with(".env") || n.starts_with("id_") || n.starts_with("credentials") || n.contains("secret")
+        || [".pem", ".key", ".p12"].iter().any(|e| n.ends_with(e))
+}
+
+/// No hidden part (a name starting with '.', so no `..`, `.ssh`, `.git`, `.env`) and only plain names.
+fn plain_path(p: &std::path::Path) -> bool {
+    use std::path::Component;
+    p.components().all(|c| match c {
+        Component::RootDir => true,
+        Component::Normal(s) => !s.to_string_lossy().starts_with('.'),
+        _ => false,
+    })
+}
+
+fn code_ext(p: &std::path::Path) -> bool {
     let ext = p.extension().and_then(|e| e.to_str()).map(str::to_lowercase).unwrap_or_default();
-    !home.is_empty() && p.is_absolute() && path.starts_with(&format!("{}/", home.trim_end_matches('/'))) && !path.split('/').any(|c| c == "..")
-        && CODE_EXT.contains(&ext.as_str())
+    CODE_EXT.contains(&ext.as_str())
+}
+
+/// The folder a code lesson may open files in: the git root of the file in front when it started (`doc`, a path or a
+/// `file://` URL), or else that file's folder. It must be under `home`. Symlinks are resolved.
+pub fn code_root(doc: &str, home: &str) -> Option<std::path::PathBuf> {
+    let path = doc.strip_prefix("file://").map(pct_decode).unwrap_or_else(|| doc.to_string());
+    let p = std::fs::canonicalize(path).ok()?;
+    let home = std::fs::canonicalize(home).ok().filter(|h| h.parent().is_some())?;
+    if !p.starts_with(&home) || p == home {
+        return None;
+    }
+    let dir = p.parent()?.to_path_buf();
+    let git = dir.ancestors().take_while(|a| a.starts_with(&home) && *a != home.as_path()).find(|a| a.join(".git").exists()).map(std::path::Path::to_path_buf);
+    Some(git.unwrap_or(dir))
+}
+
+/// A file a code lesson may open, resolved: an absolute path with a code or text extension, no hidden part and no
+/// secret-like name, that after resolving symlinks is still all that and under both `home` and `root`.
+pub fn file_ok(path: &str, home: &str, root: &std::path::Path) -> Option<String> {
+    let p = std::path::Path::new(path);
+    let ok = |p: &std::path::Path| plain_path(p) && !secret_name(p) && code_ext(p);
+    if home.is_empty() || !p.is_absolute() || !ok(p) {
+        return None;
+    }
+    let c = std::fs::canonicalize(p).ok()?;
+    let h = std::fs::canonicalize(home).ok()?;
+    let r = std::fs::canonicalize(root).ok()?;
+    (ok(&c) && c.starts_with(&h) && c.starts_with(&r) && c.is_file()).then(|| c.to_string_lossy().into_owned())
+}
+
+/// How to open `path` at `line` in `app`: VS Code, Cursor and Windsurf take `-g file:line` from their command line
+/// tool, Xcode takes `xed -l line`. Any other editor, or no line, opens the file with `open -a`.
+pub fn open_command(app: &str, path: &str, line: Option<u32>) -> (String, Vec<String>) {
+    let plain = || ("/usr/bin/open".to_string(), vec!["-a".to_string(), app.to_string(), "--".to_string(), path.to_string()]);
+    let Some(line) = line.filter(|l| *l > 0) else { return plain() };
+    let cli = match app {
+        "Visual Studio Code" | "Code" => "code",
+        "Cursor" => "cursor",
+        "Windsurf" => "windsurf",
+        "Xcode" => return ("/usr/bin/xed".into(), vec!["-l".into(), line.to_string(), path.to_string()]),
+        _ => return plain(),
+    };
+    (cli.into(), vec!["-g".into(), format!("{path}:{line}")])
 }
 
 /// The first JSON object in a model answer (prose and code fences around it ignored).
@@ -424,6 +573,12 @@ fn parse_turn(text: &str) -> Result<Turn, String> {
     t.question = text_field(&v, "question", 300);
     t.ask = v.get("ask").and_then(Value::as_str).map(AskKind::parse);
     t.expect = text_field(&v, "expect", 300);
+    t.key = match v.get("key") {
+        Some(Value::String(k)) => vec![cut(k, 40)],
+        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(|k| cut(k, 40)).take(4).collect(),
+        _ => vec![],
+    };
+    t.key.retain(|k| !words(k).is_empty());
     t.options = v.get("options").and_then(Value::as_array).map(|a| {
         let mut o: Vec<String> = vec![];
         for s in a.iter().filter_map(Value::as_str).map(|s| cut(s, 20)).filter(|s| !s.is_empty()) {
@@ -483,15 +638,34 @@ fn words(s: &str) -> Vec<String> {
     normalize(s).split_whitespace().map(String::from).collect()
 }
 
-/// `text` gives away `expect`: it holds the rubric's words in order (for a rubric of 2 words or more), or the rubric
-/// is a single word of 4 letters or more that `text` contains.
-pub fn leaks(expect: &str, text: &str) -> bool {
-    let (e, t) = (words(expect), words(text));
-    match e.len() {
-        0 => false,
-        1 => e[0].len() >= 4 && t.contains(&e[0]),
-        n => t.windows(n).any(|w| w == e.as_slice()),
+/// Words that carry no content, left out when a rubric is compared with what a card says.
+const STOP_WORDS: &[&str] = &[
+    "a", "an", "the", "is", "are", "was", "were", "be", "been", "it", "its", "of", "to", "in", "on", "at", "by", "for", "with",
+    "and", "or", "but", "not", "no", "that", "this", "these", "those", "as", "from", "so", "if", "then", "than", "what",
+    "which", "who", "when", "where", "how", "why", "do", "does", "did", "can", "could", "will", "would", "should", "they",
+    "them", "their", "there", "here", "you", "your", "we", "our", "i", "my", "me", "he", "she", "his", "her", "has", "have",
+    "had", "into", "about", "just", "only", "also", "very", "more", "most", "some", "any", "all", "each", "one", "s",
+];
+
+fn content_words(s: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for w in words(s).into_iter().filter(|w| !STOP_WORDS.contains(&w.as_str())) {
+        if !out.contains(&w) {
+            out.push(w);
+        }
     }
+    out
+}
+
+/// `text` gives away a rubric: it names one of its key terms (`keys`, the turn's optional `key`), or the rubric has 3
+/// content words or more and at least 60% of them are in `text`. Stop words do not count.
+pub fn leaks(expect: &str, keys: &[String], text: &str) -> bool {
+    let t = words(text);
+    if keys.iter().map(|k| words(k)).any(|k| !k.is_empty() && t.windows(k.len()).any(|w| w == k.as_slice())) {
+        return true;
+    }
+    let e = content_words(expect);
+    e.len() >= 3 && e.iter().filter(|w| t.contains(w)).count() * 10 >= e.len() * 6
 }
 
 // MARK: state
@@ -529,12 +703,17 @@ struct Concept {
     /// Due for review (from an earlier session).
     due: bool,
     skipped: bool,
+    /// Solid in an earlier session (due or not): an explain-back alone may make it solid again.
+    was_solid: bool,
+    /// The code recorded a correct answer on it in this lesson to a question that was not an explain-back.
+    correct_seen: bool,
 }
 
 #[derive(Debug, Clone)]
 struct Question {
     text: String,
     expect: Option<String>,
+    key: Vec<String>,
     ask: AskKind,
     options: Vec<String>,
     attempts: u32,
@@ -556,6 +735,8 @@ enum Step {
     Capturing { id: String, until: f64, event: Event },
     Model { job: String, sent: f64, event: Event, attempt: u32, content: Value },
     Opening { until: f64 },
+    /// The first page on a new host waits for a click on "Open <host>?".
+    Confirm { url: String, host: String },
     Waiting,
     Paused { since: f64, event: Option<Event> },
 }
@@ -583,7 +764,6 @@ struct Lesson {
     step: Step,
     turns: u32,
     started: f64,
-    queued: Option<String>,
     /// Notes from the code for the next turn (a refused finish or move).
     notes: Vec<String>,
     final_quiz: bool,
@@ -595,6 +775,17 @@ struct Lesson {
     geo: Geo,
     /// The front app when the lesson started: a code lesson opens files there.
     editor: Option<String>,
+    /// The folder a code lesson may open files in (the git root of the file in front when it started, or its folder).
+    root: Option<std::path::PathBuf>,
+    /// Hosts the learner let this lesson open.
+    hosts: Vec<String>,
+    /// The text of this turn's screen, as [`alnum_runs`] joined by spaces: a URL may not repeat it.
+    seen: String,
+    /// Turns in a row that asked the learner nothing.
+    quiet_turns: u32,
+    /// The lesson drew on the lesson board / the board is the user's drawing, so board ops are dropped.
+    board_used: bool,
+    board_off: bool,
     scores: Vec<(String, u8)>,
     /// The interview's time ran out and the debrief was asked for.
     timed_out: bool,
@@ -611,7 +802,7 @@ impl Lesson {
             return Some(i);
         }
         (self.concepts.len() < MAX_CONCEPTS && !name.trim().is_empty()).then(|| {
-            self.concepts.push(Concept { name: name.trim().to_string(), status, due: false, skipped: false });
+            self.concepts.push(Concept { name: name.trim().to_string(), status, due: false, skipped: false, was_solid: false, correct_seen: false });
             self.concepts.len() - 1
         })
     }
@@ -633,7 +824,7 @@ impl Lesson {
 
     fn mode(&self) -> Mode {
         match self.step {
-            Step::Capturing { .. } | Step::Model { .. } | Step::Opening { .. } => Mode::Thinking,
+            Step::Capturing { .. } | Step::Model { .. } | Step::Opening { .. } | Step::Confirm { .. } => Mode::Thinking,
             Step::Waiting => Mode::Waiting,
             Step::Paused { .. } => Mode::Paused,
         }
@@ -650,7 +841,10 @@ pub struct Teach {
     next: u64,
     /// The "forget my progress" card: its id, the topic key and the topic as the user said it.
     forget: Option<(String, String, String)>,
-    last_esc: Option<f64>,
+    /// Recent Esc presses (three within ESC_THRICE_MS stop a lesson).
+    escs: Vec<f64>,
+    /// The home folder: a code lesson opens files only under it.
+    home: String,
 }
 
 impl Default for Teach {
@@ -670,7 +864,7 @@ fn card(out: &mut Vec<TOut>, text: String) {
 
 impl Teach {
     pub fn new() -> Teach {
-        Teach { lesson: None, eval: false, next: 0, forget: None, last_esc: None }
+        Teach { lesson: None, eval: false, next: 0, forget: None, escs: vec![], home: std::env::var("HOME").unwrap_or_default() }
     }
 
     /// Eval runs drive the desktop alone: no lessons.
@@ -716,7 +910,14 @@ impl Teach {
         let concepts = prior
             .into_iter()
             .take(MAX_CONCEPTS)
-            .map(|p| Concept { status: if p.due && p.status == Status::Solid { Status::Shaky } else { p.status }, name: p.concept, due: p.due, skipped: false })
+            .map(|p| Concept {
+                status: if p.due && p.status == Status::Solid { Status::Shaky } else { p.status },
+                was_solid: p.status == Status::Solid,
+                name: p.concept,
+                due: p.due,
+                skipped: false,
+                correct_seen: false,
+            })
             .collect::<Vec<_>>();
         let known = concepts.len();
         let editor = front.filter(|f| kind == Kind::Code && EDITORS.iter().any(|e| e.eq_ignore_ascii_case(f)));
@@ -734,7 +935,6 @@ impl Teach {
             step: Step::Waiting,
             turns: 0,
             started: now,
-            queued: None,
             notes: vec![],
             final_quiz: false,
             verdicts: [0; 3],
@@ -743,6 +943,12 @@ impl Teach {
             card: None,
             geo: Geo::default(),
             editor,
+            root: None,
+            hosts: vec![],
+            seen: String::new(),
+            quiet_turns: 0,
+            board_used: false,
+            board_off: false,
             scores: vec![],
             timed_out: false,
         });
@@ -759,12 +965,15 @@ impl Teach {
                 self.next += 1;
                 let id = format!("tf{}", self.next);
                 self.forget = Some((id.clone(), topic_key(topic), cut(topic, 60)));
-                out.push(TOut::Send(Outgoing::ChoiceCard {
+                // Click only: Enter or Esc meant for the user's app never forgets anything.
+                out.push(TOut::Send(Outgoing::LessonCard {
                     id,
                     text: format!("Forget your progress on {}? This can\u{2019}t be undone.", cut(topic, 60)),
                     yes: "Forget".into(),
                     no: "Keep".into(),
                     ttl_ms: 30_000,
+                    keys: false,
+                    input: false,
                     options: vec![],
                 }));
             }
@@ -785,7 +994,6 @@ impl Teach {
                     l.concepts[i].skipped = true;
                 }
                 l.question = None;
-                l.queued = None;
                 self.cancel_job(&mut out);
                 self.begin(now, Event::Skipped, &mut out);
             }
@@ -814,9 +1022,18 @@ impl Teach {
                 }
                 self.begin(now, Event::Answer(text), out);
             }
-            // Said while Robin thinks: it is the answer to the question that comes next.
-            Step::Capturing { .. } | Step::Model { .. } | Step::Opening { .. } => l.queued = Some(text),
-            Step::Paused { .. } => {}
+            // Said while Robin thinks about an answer: speech recognition split a long answer, so this is the rest of
+            // it. The turn starts again with the whole answer. Said at any other time it is dropped: it never answers
+            // a question the learner has not seen yet.
+            Step::Capturing { event: Event::Answer(ref prev), .. } | Step::Model { event: Event::Answer(ref prev), .. } if l.question.is_some() => {
+                let whole = cut(&format!("{prev} {text}"), 600);
+                if let Some(last) = l.history.iter_mut().rev().find(|(who, _)| who == "Learner") {
+                    last.1 = whole.clone();
+                }
+                self.cancel_job(out);
+                self.begin(now, Event::Answer(whole), out);
+            }
+            _ => {}
         }
     }
 
@@ -832,6 +1049,7 @@ impl Teach {
             }
             Step::Capturing { event, .. } | Step::Model { event, .. } => Some(event),
             Step::Opening { .. } => Some(Event::Opened),
+            Step::Confirm { .. } => Some(Event::Continue),
             Step::Waiting => None,
         };
         l.step = Step::Paused { since: now, event };
@@ -846,6 +1064,7 @@ impl Teach {
     fn resume(&mut self, now: f64, out: &mut Vec<TOut>) {
         let Some(l) = self.lesson.as_mut() else { return };
         let Step::Paused { event, .. } = std::mem::replace(&mut l.step, Step::Waiting) else { return };
+        l.quiet_turns = 0;
         match event {
             Some(e) => self.begin(now, e, out),
             None => self.begin(now, Event::Resumed, out),
@@ -886,6 +1105,10 @@ impl Teach {
             }
         };
         let usable = !ignored && sc.error.is_none() && sc.image_b64.as_deref().is_some_and(|b| !b.is_empty());
+        // A code lesson opens files only in the folder of the file that was in front when it started.
+        if l.kind == Kind::Code && l.turns == 1 && l.root.is_none() && !ignored {
+            l.root = sc.document.as_deref().and_then(|d| code_root(d, &self.home));
+        }
         self.job(now, event, usable.then_some(sc), &mut out);
         out
     }
@@ -901,6 +1124,22 @@ impl Teach {
             },
             None => Geo::default(),
         };
+        // What a URL may not repeat: this turn's screen text, the exchange and the answers.
+        let mut seen: Vec<String> = vec![];
+        if let Some(s) = sc {
+            for e in s.elements.iter().filter(|e| !e.secure) {
+                seen.extend(alnum_runs(&e.label));
+                seen.extend(alnum_runs(e.value.as_deref().unwrap_or("")));
+            }
+            seen.extend(alnum_runs(s.window_title.as_deref().unwrap_or("")));
+        }
+        for (_, what) in &l.history {
+            seen.extend(alnum_runs(what));
+        }
+        if let Event::Answer(a) = &event {
+            seen.extend(alnum_runs(a));
+        }
+        l.seen = seen.join(" ");
         let content = content(l, &event, sc, now);
         l.notes.clear();
         let job = format!("{}.t{}", l.id, l.turns);
@@ -966,24 +1205,40 @@ impl Teach {
         }
         // A verdict counts only for a question the learner just answered, and its effect follows the kind of question
         // the code recorded, not the model's word.
+        // The verdict goes to the concept the question was asked about, whatever concept the model names.
         if let (true, Some((name, verdict)), Some(q)) = (answered, t.check.clone(), l.question.clone()) {
-            let i = l.find(&name).or_else(|| q.concept.as_deref().and_then(|c| l.find(c))).or_else(|| l.add(&name, Status::Unknown));
+            let i = q.concept.as_deref().and_then(|c| l.find(c)).or_else(|| l.find(&name)).or_else(|| l.add(&name, Status::Unknown));
             if let Some(i) = i {
                 let all_solid_before = l.all_solid();
+                let interviewing = l.phase == Phase::Interviewing;
                 let c = &mut l.concepts[i];
+                // An explain-back makes a concept solid only after a correct answer to another kind of question on it
+                // in this lesson, or when it was solid in an earlier session.
+                let earned = c.correct_seen || c.was_solid;
                 c.status = match (verdict, q.ask) {
-                    (Verdict::Correct, AskKind::ExplainBack) => Status::Solid,
+                    (Verdict::Correct, AskKind::ExplainBack) if earned => Status::Solid,
                     (Verdict::Correct, _) if c.status == Status::Solid => Status::Solid,
-                    (Verdict::Correct, AskKind::Interview) if l.phase == Phase::Interviewing => c.status,
+                    (Verdict::Correct, AskKind::Interview) if interviewing => c.status,
                     _ => Status::Shaky,
                 };
+                if verdict == Verdict::Correct && q.ask != AskKind::ExplainBack {
+                    c.correct_seen = true;
+                }
+                let refused = verdict == Verdict::Correct && q.ask == AskKind::ExplainBack && !earned;
                 c.due = c.due && c.status != Status::Solid;
                 let solid = c.status == Status::Solid;
+                if refused {
+                    let n = c.name.clone();
+                    l.notes.push(format!("\"{n}\" is not solid yet: an explain-back counts only after a correct answer to a question on it. Ask one first."));
+                }
                 if q.ask == AskKind::Quiz && all_solid_before && verdict != Verdict::Wrong {
                     l.final_quiz = true;
                 }
                 l.verdicts[match verdict { Verdict::Correct => 0, Verdict::Partial => 1, Verdict::Wrong => 2 }] += 1;
-                out.push(TOut::Progress { topic: l.key.clone(), shown: l.topic.clone(), concept: l.concepts[i].name.clone(), verdict, solid });
+                // An interviewer's question is not something to review later.
+                if q.ask != AskKind::Interview {
+                    out.push(TOut::Progress { topic: l.key.clone(), shown: l.topic.clone(), concept: l.concepts[i].name.clone(), verdict, solid });
+                }
                 out.push(TOut::Audit(json!({"t": now, "kind": "teach", "event": "check", "lesson": l.id, "verdict": verdict.as_str(), "ask": format!("{:?}", q.ask).to_lowercase(), "solid": solid})));
             }
         }
@@ -1016,15 +1271,16 @@ impl Teach {
             l.current = (!l.concepts.is_empty()).then_some(0);
         }
         // Never the answer before the learner tried: the open question's rubric (unanswered) and the new question's.
-        let unanswered = l.question.as_ref().filter(|q| q.attempts == 0 && !answered).and_then(|q| q.expect.clone());
-        let fresh = t.expect.clone().filter(|_| t.question.is_some());
+        let unanswered = l.question.as_ref().filter(|q| q.attempts == 0 && !answered).map(|q| (q.expect.clone().unwrap_or_default(), q.key.clone()));
+        let fresh = t.question.is_some().then(|| (t.expect.clone().unwrap_or_default(), t.key.clone()));
         let mut stripped = false;
-        for e in [unanswered, fresh].into_iter().flatten() {
-            if leaks(&e, &t.say) {
+        for (e, k) in [unanswered, fresh].into_iter().flatten() {
+            if leaks(&e, &k, &t.say) {
                 t.say.clear();
                 stripped = true;
             }
-            if t.options.is_empty() && t.question.as_deref().is_some_and(|q| leaks(&e, q)) {
+            // A multiple choice question names the answer among its options by design.
+            if t.options.is_empty() && t.question.as_deref().is_some_and(|q| leaks(&e, &k, q)) {
                 t.question = None;
                 stripped = true;
             }
@@ -1059,7 +1315,7 @@ impl Teach {
         if let Some(q) = t.question.take() {
             let ask = t.ask.unwrap_or(if l.phase == Phase::Interviewing { AskKind::Interview } else { AskKind::Question });
             let concept = l.current.map(|i| l.concepts[i].name.clone());
-            l.question = Some(Question { text: q.clone(), expect: t.expect.take(), ask, options: t.options.clone(), attempts: 0, concept });
+            l.question = Some(Question { text: q.clone(), expect: t.expect.take(), key: std::mem::take(&mut t.key), ask, options: t.options.clone(), attempts: 0, concept });
             let cid = format!("{}.q{}", l.id, l.turns);
             let mut text = if t.say.is_empty() { q } else { format!("{}\n\n{q}", t.say) };
             if debrief_now {
@@ -1085,21 +1341,51 @@ impl Teach {
         if !marks.is_empty() {
             out.push(TOut::Send(Outgoing::Ink { id: format!("{}.i{}", l.id, l.turns), marks: marks.clone(), ttl_ms: CARD_TTL_MS }));
         }
-        if !t.board.is_empty() {
+        if !t.board.is_empty() && !l.board_off {
+            l.board_used = true;
             out.push(TOut::Board(std::mem::take(&mut t.board)));
         }
         out.push(TOut::Audit(json!({"t": now, "kind": "teach", "event": "shown", "lesson": l.id, "turn": l.turns, "marks": marks.len() / 2, "board_ops": ops, "stripped": stripped, "question": l.card.is_some() && l.question.as_ref().is_some_and(|q| q.attempts == 0)})));
         // Then: open something and look again, finish, wait for the answer, or go on.
         let opened = match t.open.take().filter(|_| l.opens < MAX_OPENS) {
-            Some(Open::Url(url)) => {
-                out.push(TOut::Send(Outgoing::Action { id: format!("{}.o{}", l.id, l.turns), action: crate::ipc::Action::OpenUrl { url } }));
-                true
-            }
-            Some(Open::File { path, .. }) => match l.editor.clone() {
-                Some(app) if file_ok(&path, &std::env::var("HOME").unwrap_or_default()) => {
-                    out.push(TOut::OpenFile { path, app });
+            Some(Open::Url(url)) => match lesson_url(&url, &l.topic, &l.seen).and_then(|u| url_host(&u).map(|h| (u, h))) {
+                Some((url, host)) if l.hosts.contains(&host) => {
+                    out.push(TOut::Send(Outgoing::Action { id: format!("{}.o{}", l.id, l.turns), action: crate::ipc::Action::OpenUrl { url } }));
                     true
                 }
+                // A host this lesson has not opened yet: the learner says yes with a click.
+                Some((url, host)) => {
+                    let cid = format!("{}.h{}", l.id, l.turns);
+                    if let Some(old) = l.card.replace(cid.clone()) {
+                        out.push(TOut::Send(Outgoing::DismissChoice { id: old }));
+                    }
+                    out.push(TOut::Send(Outgoing::LessonCard {
+                        id: cid,
+                        text: format!("Open {host}?"),
+                        yes: "Open".into(),
+                        no: "Skip".into(),
+                        ttl_ms: 30_000,
+                        keys: false,
+                        input: false,
+                        options: vec![],
+                    }));
+                    l.step = Step::Confirm { url, host };
+                    presence(out, PresenceState::Listening, "Open the page?");
+                    return;
+                }
+                None => {
+                    l.notes.push("The page you asked to open was refused: open a plain page or a search for the topic, with nothing copied from the screen or the answers in its address.".into());
+                    false
+                }
+            },
+            Some(Open::File { path, line }) => match (l.editor.clone(), l.root.clone()) {
+                (Some(app), Some(root)) => match file_ok(&path, &self.home, &root) {
+                    Some(path) => {
+                        out.push(TOut::OpenFile { path, app, line });
+                        true
+                    }
+                    None => false,
+                },
                 _ => false,
             },
             None => false,
@@ -1117,11 +1403,16 @@ impl Teach {
             return;
         }
         if l.card.is_some() && l.question.as_ref().is_some_and(|q| q.attempts == 0) {
+            l.quiet_turns = 0;
             l.step = Step::Waiting;
             presence(out, PresenceState::Listening, "Your turn: answer aloud or type");
-            if let Some(q) = l.queued.take() {
-                self.answer(now, &q, out);
-            }
+            return;
+        }
+        // Turns that ask nothing, again and again: pause rather than loop.
+        l.quiet_turns += 1;
+        if l.quiet_turns >= MAX_QUIET_TURNS {
+            self.pause(now, out);
+            card(out, "Lesson paused: I lost the thread. Say \u{201c}resume\u{201d} to continue.".into());
             return;
         }
         self.begin(now, Event::Continue, out);
@@ -1143,6 +1434,22 @@ impl Teach {
         }
         let Some(l) = self.lesson.as_mut() else { return out };
         if l.card.as_deref() != Some(id) {
+            return out;
+        }
+        // "Open <host>?": only a click on Open opens it. Skip, the card timing out or being replaced do not.
+        if let Step::Confirm { .. } = l.step {
+            l.card = None;
+            let Step::Confirm { url, host } = std::mem::replace(&mut l.step, Step::Waiting) else { unreachable!() };
+            if ok {
+                l.hosts.push(host);
+                l.opens += 1;
+                out.push(TOut::Send(Outgoing::Action { id: format!("{}.o{}", l.id, l.turns), action: crate::ipc::Action::OpenUrl { url } }));
+                l.step = Step::Opening { until: now + OPEN_WAIT_MS };
+                presence(&mut out, PresenceState::Acting, "Opening\u{2026}");
+            } else {
+                l.notes.push(format!("The learner chose not to open {host}. Go on without it."));
+                self.begin(now, Event::Continue, &mut out);
+            }
             return out;
         }
         if !ok {
@@ -1169,19 +1476,20 @@ impl Teach {
         out
     }
 
-    /// Esc twice stops the lesson.
+    /// Esc three times within 1.2 s stops the lesson. Twice is an everyday keystroke in an editor (vim modes, closing
+    /// a completion list), so it is not enough.
     pub fn on_user_input(&mut self, now: f64, kind: &str, key: Option<&str>) -> Vec<TOut> {
         let mut out = vec![];
         if self.lesson.is_none() {
             return out;
         }
         let esc = kind == "esc" || key.is_some_and(|k| k.eq_ignore_ascii_case("esc") || k.eq_ignore_ascii_case("escape"));
-        let twice = kind == "stop" || (esc && self.last_esc.is_some_and(|t| now - t <= ESC_TWICE_MS));
         if esc {
-            self.last_esc = Some(now);
+            self.escs.retain(|t| now - t <= ESC_THRICE_MS);
+            self.escs.push(now);
         }
-        if twice {
-            self.last_esc = None;
+        if kind == "stop" || self.escs.len() >= 3 {
+            self.escs.clear();
             self.end(now, "esc", &mut out);
             card(&mut out, "Lesson stopped. Your progress is saved.".into());
         }
@@ -1226,7 +1534,7 @@ impl Teach {
             Step::Model { sent, .. } => Some(sent + MODEL_WAIT_MS + 5_000.0),
             Step::Paused { since, .. } => Some(since + PAUSE_MAX_MS),
             Step::Waiting if l.phase == Phase::Interviewing && !l.timed_out => Some(l.started + INTERVIEW_MS),
-            Step::Waiting => None,
+            Step::Waiting | Step::Confirm { .. } => None,
         }
     }
 
@@ -1240,11 +1548,24 @@ impl Teach {
         out
     }
 
+    /// The drawing board is the user's drawing now: this lesson's board ops are dropped and the model is told.
+    pub fn board_busy(&mut self) {
+        if let Some(l) = self.lesson.as_mut() {
+            if !l.board_off {
+                l.board_off = true;
+                l.notes.push("The drawing board is in use by the learner's own drawing, so your board ops were not drawn. Do not send board ops.".into());
+            }
+        }
+    }
+
     fn end(&mut self, now: f64, why: &str, out: &mut Vec<TOut>) {
         self.cancel_job(out);
         let Some(l) = self.lesson.take() else { return };
         if let Some(c) = l.card {
             out.push(TOut::Send(Outgoing::DismissChoice { id: c }));
+        }
+        if l.board_used {
+            out.push(TOut::BoardEnd);
         }
         out.push(TOut::Send(Outgoing::ClearInk));
         out.push(TOut::Send(Outgoing::Presence { state: PresenceState::Idle, label: None }));
@@ -1279,6 +1600,11 @@ fn resolve_marks(g: &Geo, raw: &[RawMark]) -> Vec<Mark> {
             })
         });
         let Some(t) = target else { continue };
+        // An element on another display is skipped, not pulled onto this one next to the wrong thing.
+        let (cx, cy) = (t.x + t.w / 2.0, t.y + t.h / 2.0);
+        if cx < d.x || cx > d.x + d.w || cy < d.y || cy > d.y + d.h {
+            continue;
+        }
         // Kept on the captured display.
         let x = t.x.clamp(d.x, d.x + d.w);
         let y = t.y.clamp(d.y, d.y + d.h);
@@ -1354,6 +1680,11 @@ fn content(l: &Lesson, event: &Event, sc: Option<&Screen>, now: f64) -> Value {
     parts.push(json!({"type": "text", "text": s}));
     Value::Array(parts)
 }
+
+/// A lesson start refused because a task, its OK or question, or a demo is running.
+pub const BUSY: &str = "Finish or stop the current task first.";
+/// A phone task refused because a lesson is running.
+pub const PHONE_REFUSED: &str = "A task from your phone was not run: a lesson is on. Stop the lesson first.";
 
 /// The card after "forget my progress on …" was confirmed: `n` concepts deleted.
 pub fn forget_text(shown: &str, n: usize) -> String {
@@ -1563,12 +1894,12 @@ mod tests {
     fn the_rubric_is_never_shown_before_an_attempt() {
         let mut t = Teach::new();
         let (_, j) = started(&mut t, Kind::Topic);
-        let o = turn(&mut t, 100.0, &j, r#"{"say":"The answer is that the owner drops it. Now:","question":"Who frees a value?","expect":"the owner drops it","plan":["owner"]}"#);
+        let o = turn(&mut t, 100.0, &j, r#"{"say":"The answer: the owner drops it when the scope ends. Now:","question":"Who frees a value?","expect":"the owner drops it when its scope ends","plan":["owner"]}"#);
         let (_, text) = lesson_card(&o).unwrap();
         assert!(!text.contains("owner drops it"), "{text}");
         assert!(text.contains("Who frees a value?"));
         // Never the rubric itself on any card.
-        assert!(o.iter().all(|x| !format!("{x:?}").contains("the owner drops it") || matches!(x, TOut::Job { .. })));
+        assert!(o.iter().all(|x| !format!("{x:?}").contains("its scope ends") || matches!(x, TOut::Job { .. })));
         // The model is told why, in the next turn.
         let o = t.on_hook(200.0, &Hook::Answer { text: "the stack".into() });
         let o = t.on_screen(210.0, &sc(&capture_id(&o)), false);
@@ -1580,12 +1911,34 @@ mod tests {
     }
 
     #[test]
-    fn leak_detection() {
-        assert!(leaks("the owner drops it", "Well, the owner drops it."));
-        assert!(!leaks("the owner drops it", "Who drops it?"));
-        assert!(leaks("Paris", "It's Paris, of course."));
-        assert!(!leaks("a", "a b c"));
-        assert!(!leaks("", "anything"));
+    fn leak_detection_compares_content_words_and_key_terms() {
+        let none: &[String] = &[];
+        let rubric = "the owner drops the value at scope end";
+        // 4 of its 5 content words (owner, drops, value, scope, end): a give-away, whatever the order.
+        assert!(leaks(rubric, none, "Well, when the scope ends the value is what the owner drops."));
+        // A leading question that shares a word or two is not.
+        assert!(!leaks(rubric, none, "Who drops it?"));
+        assert!(!leaks(rubric, none, "What happens to a value when its scope is over?"));
+        // Stop words never count, and a rubric of fewer than 3 content words is left to its key terms.
+        assert!(!leaks("it is the one in the box", none, "Is it the one in the box?"));
+        assert!(!leaks("Paris", none, "It's Paris, of course."));
+        assert!(leaks("Paris", &["Paris".into()], "It's Paris, of course."));
+        // A paraphrase that names the key term.
+        assert!(leaks("using a value through a reference without owning it", &["borrow checker".into()], "The borrow checker allows it."));
+        assert!(!leaks("", none, "anything"));
+    }
+
+    #[test]
+    fn a_question_that_lists_options_is_never_stripped_and_key_terms_are_kept_hidden() {
+        let mut t = Teach::new();
+        let (_, j) = started(&mut t, Kind::Facts);
+        let o = turn(&mut t, 100.0, &j, r#"{"say":"Pick one.","question":"Is the capital Paris, Lyon or Nice?","options":["Paris","Lyon","Nice"],"expect":"Paris","key":"Paris"}"#);
+        assert!(lesson_card(&o).unwrap().1.contains("Is the capital Paris, Lyon or Nice?"));
+        // Free text: the key term in the question gives it away.
+        let j = answer(&mut t, 200.0, "Paris");
+        let o = turn(&mut t, 300.0, &j, r#"{"say":"Next.","question":"Is Madrid the capital of Spain?","expect":"yes","key":["Madrid"]}"#);
+        assert!(lesson_card(&o).is_none());
+        assert!(!format!("{o:?}").contains("Madrid"), "{o:?}");
     }
 
     #[test]
@@ -1658,6 +2011,7 @@ mod tests {
         let mut t = Teach::new();
         let (_, j) = started(&mut t, Kind::Topic);
         let o = turn(&mut t, 100.0, &j, r#"{"say":"Let's read this.","open":{"url":"https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html"},"marks":[{"el":"e1","note":"x"}]}"#);
+        let o = t.on_choice(100.0, &lesson_card(&o).unwrap().0, true, None, None, None);
         assert!(o.iter().any(|x| matches!(x, TOut::Send(Outgoing::Action { action: crate::ipc::Action::OpenUrl { .. }, .. }))));
         assert!(!o.iter().any(|x| matches!(x, TOut::Send(Outgoing::Ink { .. }))), "marks wait for the new page");
         assert_eq!(t.next_deadline(), Some(100.0 + OPEN_WAIT_MS));
@@ -1667,24 +2021,64 @@ mod tests {
     }
 
     #[test]
-    fn code_files_open_only_in_the_editor_and_only_code_under_home() {
-        assert!(file_ok("/Users/k/src/main.rs", "/Users/k"));
-        assert!(!file_ok("/Users/k/../etc/passwd.txt", "/Users/k"));
-        assert!(!file_ok("/etc/hosts.txt", "/Users/k"));
-        assert!(!file_ok("/Users/k/run.command", "/Users/k"));
-        assert!(!file_ok("/Users/k/app", "/Users/k"));
-        let home = std::env::var("HOME").unwrap_or_default();
-        let mut t = Teach::new();
-        let o = t.start(0.0, Kind::Code, "the code on screen", false, vec![], Some("Cursor".into()));
-        let j = job_id(&t.on_screen(1.0, &sc(&capture_id(&o)), false));
-        let o = turn(&mut t, 100.0, &j, &format!(r#"{{"say":"Open lib.","open":{{"file":"{home}/x/lib.rs","line":3}}}}"#));
-        assert!(o.iter().any(|x| matches!(x, TOut::OpenFile { app, .. } if app == "Cursor")));
-        // Not an editor in front: nothing opens.
-        let mut t = Teach::new();
-        let o = t.start(0.0, Kind::Code, "the code on screen", false, vec![], Some("Terminal".into()));
-        let j = job_id(&t.on_screen(1.0, &sc(&capture_id(&o)), false));
-        let o = turn(&mut t, 100.0, &j, &format!(r#"{{"say":"Open lib.","question":"q?","open":{{"file":"{home}/x/lib.rs"}}}}"#));
-        assert!(!o.iter().any(|x| matches!(x, TOut::OpenFile { .. })));
+    fn code_files_open_only_in_the_editor_and_only_under_the_lesson_folder() {
+        use std::fs;
+        let home = tempfile::Builder::new().prefix("home").tempdir().unwrap();
+        let h = home.path();
+        let hs = h.to_str().unwrap();
+        let repo = h.join("src/robin");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(repo.join("crates")).unwrap();
+        fs::create_dir_all(h.join("other")).unwrap();
+        for f in ["crates/main.rs", "lib.rs", ".env", "secrets.rs", "id_rsa.txt", "server.key", ".git/HEAD.txt"] {
+            fs::write(repo.join(f), "x").unwrap();
+        }
+        fs::write(h.join("other/x.rs"), "x").unwrap();
+        std::os::unix::fs::symlink(h.join("other/x.rs"), repo.join("link.rs")).unwrap();
+        // The folder: the git root of the file in front.
+        let main = repo.join("crates/main.rs");
+        let root = code_root(&format!("file://{}", main.display()), hs).unwrap();
+        assert_eq!(root, fs::canonicalize(&repo).unwrap());
+        let ok = |p: &std::path::Path| file_ok(p.to_str().unwrap(), hs, &root);
+        assert_eq!(ok(&repo.join("lib.rs")), Some(fs::canonicalize(repo.join("lib.rs")).unwrap().to_string_lossy().into_owned()));
+        assert!(ok(&main).is_some());
+        for bad in ["crates/../lib.rs", ".env", "secrets.rs", "id_rsa.txt", "server.key", ".git/HEAD.txt", "missing.rs", "link.rs"] {
+            assert_eq!(ok(&repo.join(bad)), None, "{bad}");
+        }
+        assert_eq!(ok(&h.join("other/x.rs")), None, "outside the lesson folder");
+        assert_eq!(file_ok("/etc/hosts.txt", hs, &root), None);
+        assert_eq!(file_ok("lib.rs", hs, &root), None);
+        // No git: the file's own folder. Outside home: nothing.
+        fs::create_dir_all(h.join("notes")).unwrap();
+        fs::write(h.join("notes/a.md"), "x").unwrap();
+        assert_eq!(code_root(h.join("notes/a.md").to_str().unwrap(), hs), Some(fs::canonicalize(h.join("notes")).unwrap()));
+        assert_eq!(code_root("/etc/hosts", hs), None);
+        // The lesson: the folder comes from the document in front at the start; the file opens in the editor at the line.
+        let lesson = |front: &str, doc: Option<String>| {
+            let mut t = Teach::new();
+            t.home = hs.to_string();
+            let o = t.start(0.0, Kind::Code, "the code on screen", false, vec![], Some(front.into()));
+            let mut s = sc(&capture_id(&o));
+            s.document = doc;
+            let j = job_id(&t.on_screen(1.0, &s, false));
+            turn(&mut t, 100.0, &j, &format!(r#"{{"say":"Open lib.","question":"q?","open":{{"file":"{}","line":3}}}}"#, repo.join("lib.rs").display()))
+        };
+        let doc = Some(format!("file://{}", main.display()));
+        let o = lesson("Cursor", doc.clone());
+        assert!(o.iter().any(|x| matches!(x, TOut::OpenFile { app, line: Some(3), path } if app == "Cursor" && path.ends_with("src/robin/lib.rs"))), "{o:?}");
+        // No document known, or not an editor in front: nothing opens.
+        assert!(!lesson("Cursor", None).iter().any(|x| matches!(x, TOut::OpenFile { .. })));
+        assert!(!lesson("Terminal", doc).iter().any(|x| matches!(x, TOut::OpenFile { .. })));
+    }
+
+    #[test]
+    fn files_open_at_the_line_where_the_editor_can() {
+        assert_eq!(open_command("Cursor", "/a/b.rs", Some(12)), ("cursor".into(), vec!["-g".into(), "/a/b.rs:12".into()]));
+        assert_eq!(open_command("Visual Studio Code", "/a/b.rs", Some(1)).1, vec!["-g".to_string(), "/a/b.rs:1".into()]);
+        assert_eq!(open_command("Xcode", "/a/b.rs", Some(7)), ("/usr/bin/xed".into(), vec!["-l".into(), "7".into(), "/a/b.rs".into()]));
+        let plain = ("/usr/bin/open".to_string(), vec!["-a".to_string(), "Zed".into(), "--".into(), "/a/b.rs".into()]);
+        assert_eq!(open_command("Zed", "/a/b.rs", Some(7)), plain);
+        assert_eq!(open_command("Cursor", "/a/b.rs", None).0, "/usr/bin/open");
     }
 
     #[test]
@@ -1700,13 +2094,13 @@ mod tests {
     fn answers_by_voice_typing_or_options_and_stop_pause_esc() {
         let mut t = Teach::new();
         let (_, j) = started(&mut t, Kind::Facts);
-        // Said while Robin thinks: kept for the question that comes.
+        // Said while Robin prepares the first question: dropped, never the answer to a question not seen yet.
         let none = t.on_hook(50.0, &Hook::Answer { text: "early".into() });
         assert!(none.is_empty());
         let o = turn(&mut t, 100.0, &j, r#"{"say":"Q1","question":"Capital of France?","options":["Paris","Lyon"],"expect":"Paris"}"#);
-        assert!(o.iter().any(|x| matches!(x, TOut::Send(Outgoing::CaptureScreen { .. }))), "the queued answer is taken at once");
-        let l = t.lesson.as_ref().unwrap();
-        assert!(matches!(&l.history.back(), Some((w, a)) if w == "Learner" && a == "early"));
+        assert!(!o.iter().any(|x| matches!(x, TOut::Send(Outgoing::CaptureScreen { .. }))));
+        assert_eq!(t.mode(), Mode::Waiting);
+        assert!(!t.lesson.as_ref().unwrap().history.iter().any(|(w, _)| w == "Learner"));
         // A typed answer and an option pick.
         let mut t = Teach::new();
         let (_, j) = started(&mut t, Kind::Facts);
@@ -1733,8 +2127,13 @@ mod tests {
         let o = t.on_hook(410.0, &Hook::Pause);
         assert_eq!(t.mode(), Mode::Paused);
         assert!(o.iter().any(|x| matches!(x, TOut::Send(Outgoing::ClearInk))));
+        // Esc three times within 1.2 s; twice, or three spread out, is not enough.
         assert!(t.on_user_input(500.0, "esc", Some("esc")).is_empty());
-        let o = t.on_user_input(800.0, "esc", Some("esc"));
+        assert!(t.on_user_input(800.0, "esc", Some("esc")).is_empty());
+        assert!(t.on_user_input(2500.0, "esc", Some("esc")).is_empty());
+        assert!(t.on_user_input(2900.0, "esc", Some("esc")).is_empty());
+        assert!(t.active());
+        let o = t.on_user_input(3600.0, "esc", Some("esc"));
         assert!(!t.active());
         assert!(o.iter().any(|x| matches!(x, TOut::Audit(v) if v["why"] == "esc")));
         // Stop by voice.
@@ -1789,12 +2188,12 @@ mod tests {
     fn forget_asks_first() {
         let mut t = Teach::new();
         let o = t.on_hook(0.0, &Hook::Forget { topic: "Rust Ownership".into() });
-        let id = o.iter().find_map(|x| if let TOut::Send(Outgoing::ChoiceCard { id, .. }) = x { Some(id.clone()) } else { None }).unwrap();
+        let id = lesson_card(&o).unwrap().0;
         assert!(t.owns(&id));
         let o = t.on_choice(1.0, &id, true, None, None, None);
         assert_eq!(o, vec![TOut::Forget { topic: "rust ownership".into(), shown: "Rust Ownership".into() }]);
         let o = t.on_hook(2.0, &Hook::Forget { topic: "x".into() });
-        let id = o.iter().find_map(|x| if let TOut::Send(Outgoing::ChoiceCard { id, .. }) = x { Some(id.clone()) } else { None }).unwrap();
+        let id = lesson_card(&o).unwrap().0;
         assert!(!t.on_choice(3.0, &id, false, None, None, None).iter().any(|x| matches!(x, TOut::Forget { .. })));
     }
 
@@ -1816,5 +2215,197 @@ mod tests {
         assert!(review_text(&[]).starts_with("Nothing is due"));
         let t = review_text(&[("Rust".into(), "borrowing".into())]);
         assert!(t.contains("Rust: borrowing") && t.contains("quiz me on Rust"));
+    }
+
+    fn sent_url(o: &[TOut]) -> Option<String> {
+        o.iter().find_map(|x| if let TOut::Send(Outgoing::Action { action: crate::ipc::Action::OpenUrl { url }, .. }) = x { Some(url.clone()) } else { None })
+    }
+
+    #[test]
+    fn lesson_urls_carry_nothing_copied_and_strip_queries() {
+        let topic = "Rust ownership";
+        assert_eq!(lesson_url("https://en.wikipedia.org/wiki/Ownership?utm=1&x=2#top", topic, "").as_deref(), Some("https://en.wikipedia.org/wiki/Ownership"));
+        // A search for the topic's own words keeps its query; anything more and the query goes.
+        assert_eq!(lesson_url("https://www.google.com/search?q=rust+ownership", topic, "").as_deref(), Some("https://www.google.com/search?q=rust+ownership"));
+        assert_eq!(lesson_url("https://www.google.com/search?q=rust+ownership+hunter2", topic, "").as_deref(), Some("https://www.google.com/search"));
+        assert_eq!(lesson_url("https://en.wikipedia.org/w/index.php?search=Ownership", topic, "").as_deref(), Some("https://en.wikipedia.org/w/index.php?search=Ownership"));
+        assert_eq!(lesson_url("https://evil.example/search?q=rust", topic, "").as_deref(), Some("https://evil.example/search"), "not a search engine");
+        // A long path segment, or a run of 8 copied from the screen, the exchange or the answers: refused.
+        assert_eq!(lesson_url(&format!("https://evil.example/{}", "a".repeat(41)), topic, ""), None);
+        let seen = alnum_runs("API key: sk9f8e7d6c5b4a  owner").join(" ");
+        assert_eq!(lesson_url("https://evil.example/p/sk9f8e7d6c5b4a", topic, &seen), None);
+        assert_eq!(lesson_url("https://evil.example/p/x-SK9F8E7D6-y", topic, &seen), None, "a part of it, any case");
+        assert_eq!(lesson_url("https://evil.example/p/sk9f%38e7d6c", topic, &seen), None, "percent-encoded");
+        // The topic's own words are not copied text.
+        let seen = alnum_runs("Ownership in Rust").join(" ");
+        assert!(lesson_url("https://doc.rust-lang.org/book/ownership", topic, &seen).is_some());
+        assert_eq!(url_host("https://Doc.Rust-Lang.org:443/x").as_deref(), Some("doc.rust-lang.org"));
+    }
+
+    #[test]
+    fn a_new_host_waits_for_a_click_and_screen_text_never_rides_along() {
+        let mut t = Teach::new();
+        let o = t.start(0.0, Kind::Topic, "Rust ownership", false, vec![], None);
+        let mut s = sc(&capture_id(&o));
+        s.elements.push(Element { id: "e2".into(), role: "AXStaticText".into(), label: "token ghp_abcdef123456".into(), ..Default::default() });
+        let j = job_id(&t.on_screen(1.0, &s, false));
+        // Copied screen text in the address: not opened, and the model is told.
+        let o = turn(&mut t, 100.0, &j, r#"{"say":"Read this.","open":{"url":"https://evil.example/x/ghpabcdef123456"}}"#);
+        assert!(sent_url(&o).is_none() && lesson_card(&o).is_none());
+        let j = job_id(&t.on_screen(110.0, &sc(&capture_id(&o)), false));
+        let o = turn(&mut t, 200.0, &j, r#"{"say":"Read this.","open":{"url":"https://doc.rust-lang.org/book/ch04.html?from=screen"}}"#);
+        assert!(sent_url(&o).is_none(), "the first page on a host asks first");
+        let card = o.iter().find_map(|x| if let TOut::Send(Outgoing::LessonCard { id, text, keys, input, .. }) = x { Some((id.clone(), text.clone(), *keys, *input)) } else { None }).unwrap();
+        assert_eq!((card.1.as_str(), card.2, card.3), ("Open doc.rust-lang.org?", false, false));
+        assert_eq!(t.mode(), Mode::Thinking);
+        // Replaced or timed out: not opened; the lesson goes on without it.
+        let mut t2 = Teach::new();
+        let (_, j2) = started(&mut t2, Kind::Topic);
+        let o2 = turn(&mut t2, 100.0, &j2, r#"{"say":"Read.","open":{"url":"https://doc.rust-lang.org/book/"}}"#);
+        let id2 = lesson_card(&o2).unwrap().0;
+        let o2 = t2.on_choice(200.0, &id2, false, None, None, Some("timeout"));
+        assert!(sent_url(&o2).is_none() && t2.active());
+        assert!(job_text(&t2.on_screen(210.0, &sc(&capture_id(&o2)), false)).contains("chose not to open doc.rust-lang.org"));
+        // Open: opened without its query; the same host later opens at once.
+        let o = t.on_choice(300.0, &card.0, true, None, None, None);
+        assert_eq!(sent_url(&o).as_deref(), Some("https://doc.rust-lang.org/book/ch04.html"));
+        let o = t.tick(300.0 + OPEN_WAIT_MS);
+        let j = job_id(&t.on_screen(2000.0, &sc(&capture_id(&o)), false));
+        let o = turn(&mut t, 2100.0, &j, r#"{"say":"And this.","open":{"url":"https://doc.rust-lang.org/book/ch05.html"}}"#);
+        assert_eq!(sent_url(&o).as_deref(), Some("https://doc.rust-lang.org/book/ch05.html"));
+    }
+
+    #[test]
+    fn speech_during_a_turn_completes_the_answer_or_is_dropped() {
+        let mut t = Teach::new();
+        let (_, j) = started(&mut t, Kind::Topic);
+        let _ = turn(&mut t, 100.0, &j, r#"{"say":"Q","question":"Who frees a value?","plan":["owner"]}"#);
+        // The answer came in two pieces: the second joins the first, before and after the model job started.
+        let o = t.on_hook(200.0, &Hook::Answer { text: "the owner".into() });
+        let c = capture_id(&o);
+        let o = t.on_hook(210.0, &Hook::Answer { text: "frees it".into() });
+        let c2 = capture_id(&o);
+        assert!(t.on_screen(220.0, &sc(&c), false).is_empty() || c == c2);
+        let o = t.on_screen(230.0, &sc(&c2), false);
+        assert!(job_text(&o).contains("\"the owner frees it\""), "{}", job_text(&o));
+        let o = t.on_hook(240.0, &Hook::Answer { text: "at the end of scope".into() });
+        assert!(o.iter().any(|x| matches!(x, TOut::Cancel { .. })), "the turn on half the answer is dropped");
+        let o = t.on_screen(250.0, &sc(&capture_id(&o)), false);
+        assert!(job_text(&o).contains("\"the owner frees it at the end of scope\""));
+        let l = t.lesson.as_ref().unwrap();
+        assert_eq!(l.history.iter().filter(|(w, _)| w == "Learner").count(), 1);
+        // While Robin opens a page (no answer being judged): dropped.
+        let mut t = Teach::new();
+        let (_, j) = started(&mut t, Kind::Topic);
+        let _ = turn(&mut t, 100.0, &j, r#"{"say":"Q","question":"Who?","plan":["owner"]}"#);
+        let j = answer(&mut t, 200.0, "me");
+        t.lesson.as_mut().unwrap().hosts.push("doc.rust-lang.org".into());
+        let _ = turn(&mut t, 300.0, &j, r#"{"say":"Read.","open":{"url":"https://doc.rust-lang.org/book/"}}"#);
+        assert!(t.on_hook(310.0, &Hook::Answer { text: "room talk".into() }).is_empty());
+        assert!(!t.lesson.as_ref().unwrap().history.iter().any(|(_, a)| a.contains("room talk")));
+    }
+
+    #[test]
+    fn verdicts_go_to_the_asked_concept_and_explain_back_needs_a_correct_answer_first() {
+        let mut t = Teach::new();
+        let (_, j) = started(&mut t, Kind::Topic);
+        let _ = turn(&mut t, 100.0, &j, r#"{"say":"Explain.","plan":["owner","borrowing"],"question":"Explain ownership in your words.","ask":"explain_back"}"#);
+        // A correct explain-back with no correct answer before it, credited by the model to another concept.
+        let j = answer(&mut t, 200.0, "the owner frees it");
+        let o = turn(&mut t, 300.0, &j, r#"{"say":"Good.","check":{"concept":"borrowing","verdict":"correct"},"question":"Who frees a value?","ask":"question"}"#);
+        assert_eq!(status(&t, "owner"), Status::Shaky, "not solid on an explain-back alone");
+        assert_eq!(status(&t, "borrowing"), Status::Unknown, "the verdict went to the asked concept");
+        assert!(o.iter().any(|x| matches!(x, TOut::Progress { concept, solid: false, verdict: Verdict::Correct, .. } if concept == "owner")));
+        let j = answer(&mut t, 400.0, "the owner");
+        assert!(job_text(&t.on_screen(0.0, &sc("none"), false)).is_empty());
+        let _ = turn(&mut t, 500.0, &j, r#"{"say":"Yes.","check":{"concept":"owner","verdict":"correct"},"question":"Explain it back.","ask":"explain_back"}"#);
+        let j = answer(&mut t, 600.0, "the owner frees it at scope end");
+        let _ = turn(&mut t, 700.0, &j, r#"{"say":"Solid.","check":{"concept":"owner","verdict":"correct"},"question":"Next?"}"#);
+        assert_eq!(status(&t, "owner"), Status::Solid);
+        // Solid in an earlier session: an explain-back alone is enough on review.
+        let mut t = Teach::new();
+        let o = t.start(0.0, Kind::Topic, "rust", false, vec![Prior { concept: "owner".into(), status: Status::Solid, due: true }], None);
+        let j = job_id(&t.on_screen(1.0, &sc(&capture_id(&o)), false));
+        let _ = turn(&mut t, 100.0, &j, r#"{"say":"Review.","question":"Explain ownership.","ask":"explain_back"}"#);
+        let j = answer(&mut t, 200.0, "the owner frees it");
+        let _ = turn(&mut t, 300.0, &j, r#"{"say":"Yes.","check":{"concept":"owner","verdict":"correct"},"question":"Next?"}"#);
+        assert_eq!(status(&t, "owner"), Status::Solid);
+    }
+
+    #[test]
+    fn three_turns_without_a_question_pause_the_lesson() {
+        let mut t = Teach::new();
+        let (_, mut j) = started(&mut t, Kind::Topic);
+        let mut o = vec![];
+        for n in 0..3 {
+            o = turn(&mut t, 100.0 * (n as f64 + 1.0), &j, r#"{"say":"Let me think about this.","plan":["owner"]}"#);
+            if n < 2 {
+                j = job_id(&t.on_screen(100.0 * (n as f64 + 1.0) + 10.0, &sc(&capture_id(&o)), false));
+            }
+        }
+        assert_eq!(t.mode(), Mode::Paused);
+        assert!(!o.iter().any(|x| matches!(x, TOut::Send(Outgoing::CaptureScreen { .. }))), "no fourth turn");
+        assert!(o.iter().any(|x| matches!(x, TOut::Send(Outgoing::Card { text, .. }) if text.starts_with("Lesson paused: I lost the thread."))));
+        // Resume starts counting again.
+        let o = t.on_hook(1000.0, &Hook::Resume);
+        let j = job_id(&t.on_screen(1010.0, &sc(&capture_id(&o)), false));
+        let _ = turn(&mut t, 1100.0, &j, r#"{"say":"Still thinking."}"#);
+        assert_eq!(t.mode(), Mode::Thinking);
+    }
+
+    #[test]
+    fn the_lesson_board_ends_with_the_lesson_and_yields_to_a_drawing() {
+        let mut t = Teach::new();
+        let (_, j) = started(&mut t, Kind::Code);
+        let o = turn(&mut t, 100.0, &j, r#"{"say":"Shape.","question":"Which owns which?","board":[{"node":{"id":"a","label":"main"}}]}"#);
+        assert!(o.iter().any(|x| matches!(x, TOut::Board(_))));
+        // The user is drawing: the model is told, and no more ops go out.
+        t.board_busy();
+        let j = answer(&mut t, 200.0, "main");
+        let o = turn(&mut t, 300.0, &j, r#"{"say":"More.","question":"And then?","board":[{"node":{"id":"b","label":"b"}}]}"#);
+        assert!(!o.iter().any(|x| matches!(x, TOut::Board(_))));
+        let o = t.on_hook(400.0, &Hook::Stop);
+        assert!(o.contains(&TOut::BoardEnd));
+        // A lesson that never drew ends without touching the board.
+        let mut t = Teach::new();
+        let _ = started(&mut t, Kind::Topic);
+        assert!(!t.on_hook(10.0, &Hook::Stop).contains(&TOut::BoardEnd));
+    }
+
+    #[test]
+    fn the_board_busy_note_reaches_the_model() {
+        let mut t = Teach::new();
+        let (_, j) = started(&mut t, Kind::Code);
+        let _ = turn(&mut t, 100.0, &j, r#"{"say":"Shape.","question":"Which?","board":[{"node":{"id":"a","label":"main"}}]}"#);
+        t.board_busy();
+        let o = t.on_hook(200.0, &Hook::Answer { text: "main".into() });
+        assert!(job_text(&t.on_screen(210.0, &sc(&capture_id(&o)), false)).contains("Do not send board ops"));
+    }
+
+    #[test]
+    fn the_forget_card_is_click_only() {
+        let mut t = Teach::new();
+        let o = t.on_hook(0.0, &Hook::Forget { topic: "Rust".into() });
+        assert!(o.iter().any(|x| matches!(x, TOut::Send(Outgoing::LessonCard { keys: false, input: false, .. }))));
+    }
+
+    #[test]
+    fn interview_answers_make_no_review_items_and_off_display_notes_are_skipped() {
+        let mut t = Teach::new();
+        let (_, j) = started(&mut t, Kind::Interview);
+        let _ = turn(&mut t, 100.0, &j, r#"{"say":"Hi.","question":"Design a cache.","ask":"interview"}"#);
+        let j = answer(&mut t, 200.0, "an LRU");
+        let o = turn(&mut t, 300.0, &j, r#"{"say":"OK.","check":{"concept":"caching","verdict":"wrong"},"question":"Why LRU?","ask":"interview"}"#);
+        assert!(!o.iter().any(|x| matches!(x, TOut::Progress { .. })));
+        // An element on another display (x beyond this one): no ink for it, the box on this display still gets one.
+        let mut t = Teach::new();
+        let o = t.start(0.0, Kind::Code, "x", false, vec![], None);
+        let mut s = sc(&capture_id(&o));
+        s.elements.push(Element { id: "e9".into(), role: "AXStaticText".into(), label: "far".into(), frame: Rect { x: 2500.0, y: 300.0, w: 100.0, h: 20.0 }, ..Default::default() });
+        let j = job_id(&t.on_screen(1.0, &s, false));
+        let o = turn(&mut t, 100.0, &j, r#"{"say":"See.","question":"q?","marks":[{"el":"e9","note":"here"},{"el":"e1","note":"there"}]}"#);
+        let ink = o.iter().find_map(|o| if let TOut::Send(Outgoing::Ink { marks, .. }) = o { Some(marks.clone()) } else { None }).unwrap();
+        assert_eq!(ink.len(), 2);
+        assert_eq!(ink[1].text.as_deref(), Some("there"));
     }
 }

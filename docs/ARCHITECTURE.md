@@ -215,17 +215,17 @@ This section keeps track of what is done, what is being built and what waits on 
 
 From the review of clarifying questions and teaching mode:
 
-- [ ] F1 A lesson cannot open a URL that carries screen text. A new host asks first
-- [ ] F2 Code lessons open only files inside the project. No dot folders, symlinks out of the project or secret files
-- [ ] F3 Speech heard while Robin thinks joins the current answer and is never sent to an unseen question
-- [ ] F4 Lessons and tasks no longer cancel each other's cards. A lesson does not start while a task runs
-- [ ] F5 Explain-back counts only after a correct answer on that concept
-- [ ] F6 Three turns with no question pause the lesson
-- [ ] F7 The leak guard compares content words and never strips a question that lists options
-- [ ] F8 The lesson board is not saved and closes when the lesson ends
-- [ ] F9 When Hands asks a question on an untrusted task, an answer given without the wake word needs an OK before Robin acts on it
-- [ ] F10, F11 The forget card takes no keys. Escape three times stops a lesson
-- [ ] F12 Review scheduling, notes on another display, opening a file at a line
+- [x] F1 A lesson cannot open a URL that carries screen text. A new host asks first
+- [x] F2 Code lessons open only files inside the project. No dot folders, symlinks out of the project or secret files
+- [x] F3 Speech heard while Robin thinks joins the current answer and is never sent to an unseen question
+- [x] F4 Lessons and tasks no longer cancel each other's cards. A lesson does not start while a task runs
+- [x] F5 Explain-back counts only after a correct answer on that concept
+- [x] F6 Three turns with no question pause the lesson
+- [x] F7 The leak guard compares content words and never strips a question that lists options
+- [x] F8 The lesson board is not saved and closes when the lesson ends
+- [x] F9 When Hands asks a question on an untrusted task, an answer given without the wake word needs an OK before Robin acts on it
+- [x] F10, F11 The forget card takes no keys. Escape three times stops a lesson
+- [x] F12 Review scheduling, notes on another display, opening a file at a line
 
 From Kapil's live session:
 
@@ -248,4 +248,4 @@ From Kapil's live session:
 
 - Codex terra keeps two harmless tools (`list_agents`, `request_user_input`) that cannot be disabled
 - Room talk can still be mistaken for a command when it starts with the wake word
-- Phone tasks during a lesson: queued or refused, per F4
+- Phone tasks during a lesson are refused (F4), not queued

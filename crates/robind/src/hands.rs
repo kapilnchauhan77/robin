@@ -90,8 +90,9 @@ pub enum Hook {
     Deny,
     Resume,
     Stop,
-    /// The user's answer to a task's question, in their own words (section 1.3).
-    Answer { text: String },
+    /// The user's answer to a task's question, in their own words (section 1.3). `named`: said with the wake word (or
+    /// picked on the card), so it is surely the user's.
+    Answer { text: String, named: bool },
 }
 
 impl Hook {
@@ -597,6 +598,9 @@ struct Task {
     asks: u32,
     /// Each question with the user's answer in their own words.
     answers: Vec<(String, String)>,
+    /// An answer came without the wake word: room talk may have answered. On a tainted or untrusted task every action
+    /// after it needs the OK.
+    unnamed_answer: bool,
 }
 
 pub struct Hands {
@@ -964,7 +968,7 @@ impl Hands {
                     budget_end: now + MAX_MS, steps: vec![], actions: 0, tier: Tier::Fast, tier_max: Tier::Fast, bad: 0,
                     repeats: 0, last_sig: None, approvals: 0, first_action: None, screen: None, attempt: 0, caps: 0,
                     pause_after_act: false, pauses: 0, label: WORKING.into(), data: None, note: None, subject: None, tainted: false,
-                    trust: *trust, asks: 0, answers: vec![],
+                    trust: *trust, asks: 0, answers: vec![], unnamed_answer: false,
                 });
                 let subject = self.subject.take();
                 if let Some(t) = self.task.as_mut() {
@@ -984,7 +988,7 @@ impl Hands {
             Hook::Stop => self.end(now, "stopped", "user", Some((STOPPED, false)), &mut out),
             Hook::Approve => self.approve(now, true, &mut out),
             Hook::Deny => self.approve(now, false, &mut out),
-            Hook::Answer { text } => self.answer(now, text, &mut out),
+            Hook::Answer { text, named } => self.answer(now, text, *named, &mut out),
             Hook::Resume => {
                 if let Some(t) = self.task.as_mut() {
                     if let Phase::Paused { since } = t.phase {
@@ -1016,9 +1020,10 @@ impl Hands {
 
     /// The user answered the task's question: the answer joins what the planner sees as the user's own words, and
     /// the task looks again. The task's trust and taint stay as they were.
-    fn answer(&mut self, now: f64, text: &str, out: &mut Vec<Out>) {
+    fn answer(&mut self, now: f64, text: &str, named: bool, out: &mut Vec<Out>) {
         let Some(t) = self.task.as_mut() else { return };
         let Phase::Ask { .. } = t.phase else { return };
+        t.unnamed_answer |= !named;
         let Phase::Ask { choice, question, since, .. } = std::mem::replace(&mut t.phase, Phase::Plan) else { unreachable!() };
         t.answers.push((question, cut(text.trim(), MAX_TEXT)));
         t.budget_end += now - since;
@@ -1027,9 +1032,14 @@ impl Hands {
         self.look(now, out);
     }
 
-    /// The app answered `choice_card{id}`. No (a button, Esc, the card's own timeout) stops a task's question.
-    pub fn on_choice(&mut self, now: f64, id: &str, ok: bool) -> Vec<Out> {
+    /// The app answered `choice_card{id}`. No (a button, Esc) stops a task's question or denies its OK. A card that
+    /// went because another took its place (`why: replaced`) or timed out in the app (`timeout`) is not an answer: the
+    /// task keeps waiting (by voice) until its own time limit.
+    pub fn on_choice(&mut self, now: f64, id: &str, ok: bool, why: Option<&str>) -> Vec<Out> {
         let mut out = vec![];
+        if !ok && matches!(why, Some("replaced" | "timeout")) {
+            return out;
+        }
         match self.task.as_ref().map(|t| &t.phase) {
             Some(Phase::Approve { choice, .. }) if choice == id => self.approve(now, ok, &mut out),
             Some(Phase::Ask { choice, .. }) if choice == id && !ok => self.end(now, "stopped", "user", Some((STOPPED, false)), &mut out),
@@ -1046,7 +1056,7 @@ impl Hands {
             _ => None,
         };
         if let Some(text) = picked {
-            self.answer(now, &text, &mut out);
+            self.answer(now, &text, true, &mut out);
         }
         out
     }
@@ -1269,6 +1279,11 @@ impl Hands {
             _ => false,
         };
         let verdict = match verdict {
+            // An answer heard without the wake word may be room talk: on a task that read untrusted text, or whose goal
+            // is not the user's, nothing after it but focus, scroll and wait runs without the OK.
+            Verdict::Allow if t.unnamed_answer && (t.tainted || t.trust != Trust::User) && !matches!(action, Action::Focus { .. } | Action::Scroll { .. } | Action::Wait { .. }) => {
+                Verdict::Ask(Why::Provenance)
+            }
             Verdict::Allow if t.tainted && carries_text => Verdict::Ask(Why::Provenance),
             // A goal Robin read (a notification) or a guide's step: only what that trust allows runs without the OK.
             // Guide trust names a control: a container that lends its name to a point does not count.
@@ -1836,9 +1851,9 @@ mod tests {
         let j = started(&mut h, 0.0);
         let o = h.on_model_done(10.0, &j.id, j.attempt, Ok(send_it.into()));
         let cid2 = sends(&o).iter().find_map(|m| if let Outgoing::ChoiceCard { id, .. } = m { Some(id.clone()) } else { None }).unwrap();
-        assert!(h.on_choice(20.0, "c999", true).is_empty());
+        assert!(h.on_choice(20.0, "c999", true, None).is_empty());
         let _ = cid;
-        assert!(act(&h.on_choice(30.0, &cid2, true)).is_some());
+        assert!(act(&h.on_choice(30.0, &cid2, true, None)).is_some());
         // deny
         let mut h = hands();
         let j = started(&mut h, 0.0);
@@ -2259,7 +2274,7 @@ mod tests {
         let cid = choice_id(&h.on_model_done(10.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"press","el":"e1"}}"#.into()))).unwrap();
         let o = h.set_front_app(20.0, Some("1Password".into()));
         assert!(act(&o).is_none() && sends(&o).contains(&&Outgoing::DismissChoice { id: cid.clone() }));
-        assert!(act(&h.on_choice(30.0, &cid, true)).is_none(), "a late OK does nothing");
+        assert!(act(&h.on_choice(30.0, &cid, true, None)).is_none(), "a late OK does nothing");
         // the re-check right before an act: the front app changed while the rules did not say so yet
         let mut h = hands();
         h.set_front_app(0.0, Some("Mail".into()));
@@ -2267,7 +2282,7 @@ mod tests {
         let cid = choice_id(&h.on_model_done(10.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"press","el":"e1"}}"#.into()))).unwrap();
         assert!(h.set_front_app(20.0, Some("1Password".into())).is_empty(), "not ignored yet");
         h.set_context(rules, Arc::default());
-        let o = h.on_choice(30.0, &cid, true);
+        let o = h.on_choice(30.0, &cid, true, None);
         assert!(act(&o).is_none(), "approved, but the app in front now is ignored");
         assert_eq!(task_rec(&o).unwrap()["why"], "ignored_app");
     }
@@ -2375,7 +2390,7 @@ mod tests {
         let j = started(&mut h, 0.0);
         let o = h.on_model_done(10.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"skill","name":"browser.click","args":{"ref":"b1"}}}"#.into()));
         let cid = choice_id(&o).unwrap();
-        let (id, _) = act(&h.on_choice(20.0, &cid, true)).unwrap();
+        let (id, _) = act(&h.on_choice(20.0, &cid, true, None)).unwrap();
         let err = "the browser did not answer: it may or may not have happened. Do not repeat it; check the page first";
         let o = h.on_act_result(100.0, &id, false, Some(err), None);
         assert_eq!((audits(&o)[0]["ok"].as_bool(), audits(&o)[0]["unknown"].as_bool()), (Some(false), Some(true)));
@@ -2437,7 +2452,7 @@ mod tests {
         assert!(act(&o).is_none() && h.take_jobs().is_empty(), "nothing runs while it asks");
         // the time asking does not count against the task's limit
         assert!(h.tick(30_000.0).is_empty());
-        let o = h.on_hook(50_000.0, &Hook::Answer { text: "the Robin repo".into() });
+        let o = h.on_hook(50_000.0, &Hook::Answer { text: "the Robin repo".into(), named: false });
         assert!(sends(&o).contains(&&Outgoing::DismissChoice { id: cid }));
         assert_eq!(h.mode(), Mode::Running);
         let j = look_after(&mut h, &o, 50_100.0);
@@ -2447,7 +2462,7 @@ mod tests {
         let o = h.on_model_done(50_200.0, &j.id, j.attempt, Ok(TYPE_USER.into()));
         assert!(act(&o).is_some());
         // a second answer is not taken: the task no longer asks
-        assert!(h.on_hook(50_300.0, &Hook::Answer { text: "notchling".into() }).is_empty());
+        assert!(h.on_hook(50_300.0, &Hook::Answer { text: "notchling".into(), named: false }).is_empty());
     }
 
     #[test]
@@ -2464,7 +2479,7 @@ mod tests {
         let mut h = hands();
         let j = started(&mut h, 0.0);
         h.on_model_done(10.0, &j.id, j.attempt, Ok(ASK_REPO.into()));
-        let o = h.on_hook(30.0, &Hook::Answer { text: "notchling".into() });
+        let o = h.on_hook(30.0, &Hook::Answer { text: "notchling".into(), named: false });
         let j = look_after(&mut h, &o, 100.0);
         assert!(j.content[1]["text"].as_str().unwrap().contains("The user answered: notchling\n"));
     }
@@ -2485,7 +2500,7 @@ mod tests {
         let mut h = hands();
         let j = started(&mut h, 0.0);
         let (cid, ..) = ask_card(&h.on_model_done(10.0, &j.id, j.attempt, Ok(ASK_REPO.into()))).unwrap();
-        let o = h.on_choice(20.0, &cid, false);
+        let o = h.on_choice(20.0, &cid, false, None);
         assert_eq!(task_rec(&o).unwrap()["why"], "user");
         // no answer in 60 s
         let mut h = hands();
@@ -2505,7 +2520,7 @@ mod tests {
         for n in 0..MAX_ASKS {
             let now = 1000.0 * (n as f64 + 1.0);
             assert!(ask_card(&h.on_model_done(now, &j.id, j.attempt, Ok(ASK_REPO.into()))).is_some());
-            let o = h.on_hook(now + 10.0, &Hook::Answer { text: "robin".into() });
+            let o = h.on_hook(now + 10.0, &Hook::Answer { text: "robin".into(), named: false });
             j = look_after(&mut h, &o, now + 100.0);
         }
         let o = h.on_model_done(9000.0, &j.id, j.attempt, Ok(ASK_REPO.into()));
@@ -2531,7 +2546,7 @@ mod tests {
         let o = h.on_model_done(600.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"ask","question":"Type your password here?"}}"#.into()));
         let (_, text, _) = ask_card(&o).unwrap();
         assert_eq!(text, "Type your password here? Say your answer, or \u{201C}cancel\u{201D}.");
-        let o = h.on_hook(700.0, &Hook::Answer { text: "hello".into() });
+        let o = h.on_hook(700.0, &Hook::Answer { text: "hello".into(), named: false });
         let j = look_after(&mut h, &o, 800.0);
         // the answer does not clear the taint: text the model passes on still needs the OK
         let o = h.on_model_done(900.0, &j.id, j.attempt, Ok(TYPE_USER.into()));
@@ -2542,9 +2557,75 @@ mod tests {
         h.on_screen(50.0, &screen(&cap(&o), std_els()));
         let j = h.take_jobs().pop().unwrap();
         h.on_model_done(60.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"ask","question":"Say what?"}}"#.into()));
-        let o = h.on_hook(70.0, &Hook::Answer { text: "hello".into() });
+        let o = h.on_hook(70.0, &Hook::Answer { text: "hello".into(), named: false });
         let j = look_after(&mut h, &o, 100.0);
         assert!(act(&h.on_model_done(200.0, &j.id, j.attempt, Ok(TYPE_USER.into()))).is_none() && h.mode() == Mode::Waiting);
+    }
+
+    /// A task that read a tool result, then asked: returns the plan job after the answer.
+    fn tainted_then_answered(h: &mut Hands, named: bool) -> Job {
+        use crate::mcp::ToolRisk;
+        h.set_tools(vec![tool("list_issues", ToolRisk::Read)]);
+        let j = started(h, 0.0);
+        let o = h.on_model_done(10.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"tool","server":"gh","name":"list_issues","args":{}}}"#.into()));
+        let id = o.iter().find_map(|x| if let Out::Tool { id, .. } = x { Some(id.clone()) } else { None }).unwrap();
+        h.on_act_result(100.0, &id, true, None, Some(&json!("issue list")));
+        let c = cap(&h.tick(100.0 + STEP_WAIT_MS));
+        h.on_screen(500.0, &screen(&c, std_els()));
+        let j = h.take_jobs().pop().unwrap();
+        h.on_model_done(600.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"ask","question":"Which one?"}}"#.into()));
+        let o = h.on_hook(700.0, &Hook::Answer { text: "the bold one".into(), named });
+        look_after(h, &o, 800.0)
+    }
+
+    #[test]
+    fn an_answer_without_the_wake_word_needs_the_ok_on_a_tainted_or_untrusted_task() {
+        let bold = r#"{"action":{"kind":"press","el":"e2"}}"#;
+        // Room talk may have answered: a press after it waits for the OK.
+        let mut h = hands();
+        let j = tainted_then_answered(&mut h, false);
+        assert!(act(&h.on_model_done(900.0, &j.id, j.attempt, Ok(bold.into()))).is_none());
+        assert_eq!(h.mode(), Mode::Waiting);
+        // "Robin, the bold one": trusted as before, the press runs.
+        let mut h = hands();
+        let j = tainted_then_answered(&mut h, true);
+        assert!(act(&h.on_model_done(900.0, &j.id, j.attempt, Ok(bold.into()))).is_some());
+        // An untrusted goal: the same.
+        let mut h = hands();
+        let o = h.on_hook(0.0, &Hook::Start { utt: 0, goal: "press bold".into(), speech_end: None, trust: Trust::Untrusted });
+        h.on_screen(50.0, &screen(&cap(&o), std_els()));
+        let j = h.take_jobs().pop().unwrap();
+        h.on_model_done(60.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"ask","question":"Which?"}}"#.into()));
+        let o = h.on_hook(70.0, &Hook::Answer { text: "bold".into(), named: false });
+        let j = look_after(&mut h, &o, 100.0);
+        assert!(act(&h.on_model_done(200.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"scroll","dir":"down","amount":2}}"#.into()))).is_some(), "scroll still runs");
+        // A clean task the user started: an answer without the wake word needs nothing more (the user's decision).
+        let mut h = hands();
+        let j = started(&mut h, 0.0);
+        h.on_model_done(10.0, &j.id, j.attempt, Ok(ASK_REPO.into()));
+        let o = h.on_hook(20.0, &Hook::Answer { text: "robin".into(), named: false });
+        let j = look_after(&mut h, &o, 100.0);
+        assert!(act(&h.on_model_done(200.0, &j.id, j.attempt, Ok(bold.into()))).is_some());
+    }
+
+    #[test]
+    fn a_replaced_or_timed_out_card_is_not_an_answer() {
+        let send_it = r#"{"say":"Sending","action":{"kind":"press","el":"e1"}}"#;
+        let mut h = hands();
+        let j = started(&mut h, 0.0);
+        let o = h.on_model_done(10.0, &j.id, j.attempt, Ok(send_it.into()));
+        let cid = sends(&o).iter().find_map(|m| if let Outgoing::ChoiceCard { id, .. } = m { Some(id.clone()) } else { None }).unwrap();
+        assert!(h.on_choice(20.0, &cid, false, Some("replaced")).is_empty());
+        assert!(h.on_choice(20.0, &cid, false, Some("timeout")).is_empty());
+        assert_eq!(h.mode(), Mode::Waiting, "the OK is still asked for");
+        assert!(act(&h.on_hook(30.0, &Hook::Approve)).is_some());
+        // a question card: the same, and its own 60 s still ends it
+        let mut h = hands();
+        let j = started(&mut h, 0.0);
+        let (cid, ..) = ask_card(&h.on_model_done(10.0, &j.id, j.attempt, Ok(ASK_REPO.into()))).unwrap();
+        assert!(h.on_choice(20.0, &cid, false, Some("replaced")).is_empty());
+        assert_eq!(h.mode(), Mode::Asking);
+        assert_eq!(task_rec(&h.tick(10.0 + ASK_MS)).unwrap()["why"], "no_answer");
     }
 
     #[test]
@@ -2552,7 +2633,7 @@ mod tests {
         let mut h = hands();
         let j = started(&mut h, 0.0);
         let mut all = h.on_model_done(10.0, &j.id, j.attempt, Ok(ASK_REPO.into()));
-        all.extend(h.on_hook(20.0, &Hook::Answer { text: "secret answer words".into() }));
+        all.extend(h.on_hook(20.0, &Hook::Answer { text: "secret answer words".into(), named: false }));
         all.extend(h.on_hook(30.0, &Hook::Stop));
         let rec = task_rec(&all).unwrap();
         assert_eq!(rec["asks"], 1);

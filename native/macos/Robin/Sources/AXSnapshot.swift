@@ -19,6 +19,9 @@ struct AXWalk: @unchecked Sendable {
     var empty: String?
     /// The front window's title (at most 120 characters).
     var title: String?
+    /// The front window's document (`AXDocument`, a file URL) when the app exposes one: a code lesson opens files only
+    /// in its folder.
+    var document: String?
 }
 
 /// The element references of the latest snapshot (taken by a `capture_screen` with `ax: true`).
@@ -210,6 +213,7 @@ enum AXSnapshot {
         if prepare(app, pid: pid) { Thread.sleep(forTimeInterval: 0.04) }
         guard let win = window(app) else { out.empty = "no_window"; return out }
         out.title = AXu.string(win, kAXTitleAttribute).map { String($0.prefix(120)) }
+        out.document = AXu.string(win, kAXDocumentAttribute).flatMap { $0.hasPrefix("file://") ? String($0.prefix(1024)) : nil }
         var visible = display
         if let wf = AXu.frame(win) { visible = display.intersection(wf) }
         guard !visible.isNull, visible.width > 1, visible.height > 1 else { out.empty = "off_display"; return out }

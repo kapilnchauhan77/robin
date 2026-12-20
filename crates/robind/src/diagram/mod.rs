@@ -76,8 +76,11 @@ pub enum DgIn {
     Request { text: String, speech_end: Option<f64> },
     /// The app heard the speaker start talking again.
     Voice { t: f64 },
-    /// Ops a lesson drew (teach.rs), in the model's op format, applied as they are. Ignored when not drawing.
-    Ops(Vec<Value>),
+    /// Ops a lesson drew (teach.rs), in the model's op format, applied as they are on the lesson board: a board of its
+    /// own that is never saved and never in drawing mode. Started by the first ops. Refused while the user draws.
+    LessonOps(Vec<Value>),
+    /// The lesson ended: its board closes. A drawing of the user's is left alone.
+    LessonEnd,
     /// The app connected or went away: its utterance numbers start again. What was heard so far goes to the model.
     Reset,
     Shutdown,
@@ -563,6 +566,36 @@ struct Active {
     status_until: Option<f64>,
     /// "Stop drawing" was said: the turn in flight and the queue finish, until this time at most.
     stopping: Option<f64>,
+    /// A lesson's board (teach.rs): no model session, no talk, not saved, not drawing mode.
+    lesson: bool,
+}
+
+impl Active {
+    fn new(now: f64, url: String, lesson: bool) -> Active {
+        Active {
+            started: now,
+            graph: Graph::default(),
+            tracker: Tracker::new(),
+            status_until: None,
+            queue: Vec::new(),
+            cur: None,
+            next: None,
+            turn: None,
+            drawing: Vec::new(),
+            last_speech: now,
+            recent: VecDeque::new(),
+            notes: Vec::new(),
+            lines: LineBuf::default(),
+            url,
+            page_check_at: Some(now + PAGE_WAIT_MS),
+            failures: 0,
+            turns: 0,
+            skipped: 0,
+            sessions: 0,
+            stopping: None,
+            lesson,
+        }
+    }
 }
 
 /// Keeps the board file current. Outlives a drawing: edits made on the page after "stop drawing" are saved too.
@@ -701,7 +734,8 @@ async fn run(
                 Some(DgIn::Voice { t }) => {
                     if let Some(st) = c.st.as_mut() { st.tracker.on_voice(t); }
                 }
-                Some(DgIn::Ops(ops)) => c.apply_ops(&ops),
+                Some(DgIn::LessonOps(ops)) => c.lesson_ops(&ops).await,
+                Some(DgIn::LessonEnd) => c.end_lesson(),
                 Some(DgIn::Shutdown) | None => {
                     c.stop("shutdown", None);
                     if c.save.due.is_some() { c.save.write(&c.saver); }
@@ -743,7 +777,9 @@ impl Ctl {
             min(st.page_check_at);
             min(st.status_until);
             min(st.tracker.deadline());
-            min(Some(st.last_speech + IDLE_END_MS));
+            if !st.lesson {
+                min(Some(st.last_speech + IDLE_END_MS));
+            }
             min(st.stopping);
             min(st.turn.as_ref().map(|t| t.sent + TURN_TIMEOUT_MS));
             for t in &st.drawing {
@@ -807,6 +843,8 @@ impl Ctl {
 
     async fn start(&mut self, topic: Option<String>) {
         let now = now_ms();
+        // The user's own drawing takes the board from a lesson.
+        self.end_lesson();
         if self.st.as_ref().is_some_and(|st| st.stopping.is_some()) {
             // Still finishing the last drawing: end it now and start a new one.
             self.stop("asked", None);
@@ -863,28 +901,7 @@ impl Ctl {
         }
         let file = new_board_file(&dir, self.save.file.as_deref());
         self.save = Saver { file: Some(file), ..Default::default() };
-        self.st = Some(Active {
-            started: now,
-            graph: Graph::default(),
-            tracker: Tracker::new(),
-            status_until: None,
-            queue: Vec::new(),
-            cur: None,
-            next: None,
-            turn: None,
-            drawing: Vec::new(),
-            last_speech: now,
-            recent: VecDeque::new(),
-            notes: Vec::new(),
-            lines: LineBuf::default(),
-            url: url.clone(),
-            page_check_at: Some(now + PAGE_WAIT_MS),
-            failures: 0,
-            turns: 0,
-            skipped: 0,
-            sessions: 0,
-            stopping: None,
-        });
+        self.st = Some(Active::new(now, url.clone(), false));
         let slot = self.spawn_session(WARM, 0).await;
         if slot.is_none() {
             self.st = None;
@@ -942,7 +959,7 @@ impl Ctl {
     }
 
     async fn on_request(&mut self, text: &str, speech_end: Option<f64>) {
-        let stopped = self.st.as_ref().is_none_or(|st| st.stopping.is_some());
+        let stopped = self.st.as_ref().is_none_or(|st| st.stopping.is_some() || st.lesson);
         if stopped {
             // The drawing ended (or is ending) before the request came: say so instead of leaving "Drawing that…".
             if self.st.is_none() {
@@ -1056,6 +1073,9 @@ impl Ctl {
 
     /// Ends the drawing: sessions stop, the board is saved, the pill says so.
     fn stop(&mut self, reason: &str, error: Option<&str>) {
+        if self.st.as_ref().is_some_and(|st| st.lesson) {
+            return self.end_lesson();
+        }
         let Some(mut st) = self.st.take() else { return };
         let now = now_ms();
         self.active.store(false, Ordering::SeqCst);
@@ -1105,7 +1125,7 @@ impl Ctl {
     async fn on_transcript(&mut self, t: &Transcript, robin: bool) {
         let now = now_ms();
         let Some(st) = self.st.as_mut() else { return };
-        if st.stopping.is_some() {
+        if st.stopping.is_some() || st.lesson {
             return;
         }
         if !t.text.trim().is_empty() {
@@ -1376,16 +1396,61 @@ impl Ctl {
         self.send_next().await;
     }
 
-    /// A lesson's board ops: applied in order, then the page and the save are updated once.
-    fn apply_ops(&mut self, ops: &[Value]) {
-        let now = now_ms();
-        let Some(st) = self.st.as_mut() else { return };
+    /// A lesson's board ops. The first ones open the lesson board. A drawing of the user's is never changed: then the
+    /// ops are dropped (teach.rs is told by the daemon, which sees drawing mode on).
+    async fn lesson_ops(&mut self, ops: &[Value]) {
+        if self.st.is_none() && !self.start_lesson().await {
+            return;
+        }
+        let changed = self.apply_lesson_ops(ops);
+        eprintln!("robind: diagram lesson ops={} changed={changed:?}", ops.len());
+    }
+
+    /// Applies ops to the lesson board and updates the page. Nothing is saved. None: no lesson board is up.
+    fn apply_lesson_ops(&mut self, ops: &[Value]) -> Option<usize> {
+        let st = self.st.as_mut().filter(|st| st.lesson)?;
         let changed = ops.iter().filter_map(|v| parse_op(v).ok()).filter(|op| st.graph.apply(op).unwrap_or(false)).count();
         if changed > 0 {
             self.push_graph();
-            self.save.mark(now);
         }
-        eprintln!("robind: diagram lesson ops={} changed={changed}", ops.len());
+        Some(changed)
+    }
+
+    /// Opens the board page for a lesson: no model session, no file.
+    async fn start_lesson(&mut self) -> bool {
+        let Some(assets) = self.cfg.assets.clone() else { return false };
+        if self.board.is_none() {
+            match Board::start(assets, self.board_tx.clone()).await {
+                Ok(b) => self.board = Some(b),
+                Err(e) => {
+                    eprintln!("robind: board server failed: {e}");
+                    return false;
+                }
+            }
+        }
+        let url = self.board.as_ref().unwrap().reset();
+        // The last drawing's pending save goes first; then nothing the lesson board shows is written.
+        if self.save.due.is_some() {
+            self.save.write(&self.saver);
+        }
+        self.save = Saver::default();
+        self.st = Some(Active::new(now_ms(), url.clone(), true));
+        self.open_board(&url);
+        true
+    }
+
+    /// Closes the lesson board, if that is what is up. Nothing is saved and no drawing ends.
+    fn end_lesson(&mut self) {
+        if !self.st.as_ref().is_some_and(|st| st.lesson) {
+            return;
+        }
+        self.st = None;
+        if let Ok(mut l) = self.labels.lock() {
+            l.clear();
+        }
+        if let Some(b) = &self.board {
+            b.broadcast(json!({"type": "status", "text": "Lesson ended"}).to_string(), false);
+        }
     }
 
     fn on_line(&mut self, now: f64, line: &str) {
@@ -1488,7 +1553,7 @@ impl Ctl {
             }
         }
         let Some(st) = self.st.as_mut() else { return };
-        if now >= st.last_speech + IDLE_END_MS {
+        if !st.lesson && now >= st.last_speech + IDLE_END_MS {
             self.stop("idle", None);
             return;
         }
@@ -1782,5 +1847,43 @@ mod tests {
         let s = stamp();
         assert_eq!(s.len(), 17);
         assert_eq!(&s[4..5], "-");
+    }
+
+    fn ctl() -> Ctl {
+        let (out, _) = mpsc::unbounded_channel();
+        let (sess_tx, _) = mpsc::unbounded_channel();
+        let (board_tx, _) = mpsc::channel(4);
+        let (opened_tx, _) = mpsc::unbounded_channel();
+        let (saver, _) = std::sync::mpsc::channel::<SaveJob>();
+        let cfg = Config { claude: None, codex: None, model: "haiku".into(), boards_dir: std::env::temp_dir(), assets: None, no_open: true };
+        Ctl {
+            cfg, out, active: Arc::new(AtomicBool::new(false)), label: Arc::new(std::sync::Mutex::new(String::new())),
+            labels: Arc::new(std::sync::Mutex::new(vec![])), sess_tx, board_tx, board: None, st: None, save: Saver::default(), saver,
+            opened_tx, next_sid: 0, idle_at: None, cwd: std::env::temp_dir(), codex_off_until: 0.0,
+        }
+    }
+
+    #[test]
+    fn lesson_ops_never_touch_a_drawing_and_are_never_saved() {
+        let node = |id: &str| json!({"node": {"id": id, "label": id}});
+        // The user is drawing (with a board file): a lesson's ops change nothing and schedule no save.
+        let mut c = ctl();
+        c.st = Some(Active::new(0.0, "u".into(), false));
+        c.save = Saver { file: Some(std::env::temp_dir().join("x.excalidraw")), ..Default::default() };
+        assert_eq!(c.apply_lesson_ops(&[node("a")]), None);
+        assert!(c.st.as_ref().unwrap().graph.nodes.is_empty());
+        assert!(c.save.due.is_none());
+        // Lesson end leaves the user's drawing up.
+        c.end_lesson();
+        assert!(c.st.is_some());
+        // The lesson board: ops apply, no file, nothing to save; its end closes it.
+        let mut c = ctl();
+        c.st = Some(Active::new(0.0, "l".into(), true));
+        assert_eq!(c.apply_lesson_ops(&[node("a"), node("b")]), Some(2));
+        c.save.mark(1.0);
+        assert!(c.save.due.is_none() && c.save.file.is_none());
+        assert!(!c.active.load(Ordering::SeqCst), "a lesson board is not drawing mode");
+        c.end_lesson();
+        assert!(c.st.is_none());
     }
 }

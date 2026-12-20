@@ -190,11 +190,14 @@ CREATE TABLE IF NOT EXISTS lessons(topic TEXT NOT NULL, shown TEXT NOT NULL, con
 pub const REVIEW_DAYS: [i64; 4] = [1, 3, 7, 14];
 
 /// A concept's progress after a verdict: its new status, review stage and due time (epoch seconds).
-/// Solid moves the review out one step; anything else makes it due now and starts the steps again.
-pub fn review_schedule(stage: i64, solid: bool, now: i64) -> (&'static str, i64, i64) {
+/// Solid moves the review out one step. A correct answer that did not make it solid leaves it shaky, due tomorrow.
+/// Anything else makes it due now and starts the steps again.
+pub fn review_schedule(stage: i64, solid: bool, correct: bool, now: i64) -> (&'static str, i64, i64) {
     if solid {
         let s = stage.clamp(0, REVIEW_DAYS.len() as i64 - 1);
         ("solid", stage + 1, now + REVIEW_DAYS[s as usize] * 86_400)
+    } else if correct {
+        ("shaky", 0, now + 86_400)
     } else {
         ("shaky", 0, now)
     }
@@ -310,7 +313,7 @@ impl Memory {
             .optional()
             .map_err(|e| e.to_string())?
             .unwrap_or(0);
-        let (status, stage, due) = review_schedule(stage, solid, now);
+        let (status, stage, due) = review_schedule(stage, solid, correct, now);
         self.conn
             .execute(
                 "INSERT INTO lessons(topic, shown, concept, status, right, wrong, stage, seen, due) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -429,12 +432,14 @@ mod tests {
     #[test]
     fn review_schedule_steps_out_then_resets() {
         let now = 1_000_000;
-        assert_eq!(review_schedule(0, true, now), ("solid", 1, now + 86_400));
-        assert_eq!(review_schedule(1, true, now), ("solid", 2, now + 3 * 86_400));
-        assert_eq!(review_schedule(2, true, now), ("solid", 3, now + 7 * 86_400));
-        assert_eq!(review_schedule(3, true, now), ("solid", 4, now + 14 * 86_400));
-        assert_eq!(review_schedule(9, true, now), ("solid", 10, now + 14 * 86_400));
-        assert_eq!(review_schedule(3, false, now), ("shaky", 0, now));
+        assert_eq!(review_schedule(0, true, true, now), ("solid", 1, now + 86_400));
+        assert_eq!(review_schedule(1, true, true, now), ("solid", 2, now + 3 * 86_400));
+        assert_eq!(review_schedule(2, true, true, now), ("solid", 3, now + 7 * 86_400));
+        assert_eq!(review_schedule(3, true, true, now), ("solid", 4, now + 14 * 86_400));
+        assert_eq!(review_schedule(9, true, true, now), ("solid", 10, now + 14 * 86_400));
+        assert_eq!(review_schedule(3, false, false, now), ("shaky", 0, now));
+        // Right, but not yet solid (no explain-back): shaky, due tomorrow, not now.
+        assert_eq!(review_schedule(3, false, true, now), ("shaky", 0, now + 86_400));
     }
 
     #[test]

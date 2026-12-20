@@ -12,7 +12,7 @@ use robind::dropped::{Inbox, Subject};
 use robind::mcp::{self, Hub, ToolInfo};
 use robind::memory::{self, KeychainKey, Memory};
 use robind::notify::{self, Decide, NOut, Notify};
-use robind::offers::Offers;
+use robind::offers::{CardsUp, Offers, Unasked};
 use robind::proactive::{self, Trigger, TriggerKind};
 use robind::reach::endpoint::{self, Inbound};
 use robind::reach::Msg;
@@ -92,6 +92,8 @@ struct Brains {
     front: Option<String>,
     /// P4: the connector call in flight (its act id), so it can be aborted when its task ends.
     tool_call: Option<(String, tokio::task::AbortHandle)>,
+    /// The ambient answer job running now, to abort when ambient help is turned off.
+    ambient_job: Option<(u64, tokio::task::AbortHandle)>,
     /// P5 ambient help (off until the app's toggle turns it on).
     ambient: Ambient,
     /// P5 notification summary, and the engine that decides priorities.
@@ -108,6 +110,21 @@ impl Brains {
         self.hands.mode() != hands::Mode::Idle || self.look.busy() || self.guide.active()
     }
 
+    /// The unasked cards on screen now.
+    fn cards_up(&self) -> CardsUp {
+        CardsUp { suggestion: self.offers.showing(), ambient: self.ambient.showing(), notify: self.notify.showing(), guide: self.guide.showing() }
+    }
+
+    /// A busy Robin or another unasked card: `me` must not show its card now.
+    fn held_back(&self, me: Unasked) -> bool {
+        self.busy() || self.cards_up().besides(me)
+    }
+
+    /// A Hands task or its approval is up: a demo Run must not replace it.
+    fn hands_busy(&self) -> bool {
+        self.hands.mode() != hands::Mode::Idle
+    }
+
     /// Runs one step of ambient help with what else is going on, and turns its output into daemon output.
     fn ambient(&mut self, now: f64, f: impl FnOnce(&mut Ambient, &Gate) -> Vec<AOut>) -> Vec<Out> {
         let rules = self.rules.get();
@@ -115,7 +132,7 @@ impl Brains {
         let s = (now / 1000.0) as i64;
         let gate = Gate {
             busy: self.busy(),
-            card_up: self.offers.showing() || self.notify.showing(),
+            card_up: self.cards_up().besides(Unasked::Ambient),
             quiet: proactive::in_quiet_hours(&rules, s, proactive::local_offset_secs(s)),
             rules: &rules,
             front: front.as_deref(),
@@ -129,7 +146,7 @@ impl Brains {
         let s = (now / 1000.0) as i64;
         notify::Gate {
             busy: self.busy(),
-            card_up: self.offers.showing() || self.ambient.showing(),
+            card_up: self.cards_up().besides(Unasked::Notify),
             quiet: proactive::in_quiet_hours(&self.rules.get(), s, proactive::local_offset_secs(s)),
         }
     }
@@ -154,7 +171,7 @@ impl Brains {
                 NOut::Task { goal, content } => {
                     eprintln!("robind: notify task words={}", goal.split_whitespace().count());
                     self.hands.set_subject(Some(Subject::Content { what: "a notification", text: content }));
-                    res.extend(self.hands.on_hook(now_ms(), &hands::Hook::Start { utt: 0, goal, speech_end: None }));
+                    res.extend(self.hands.on_hook(now_ms(), &Notify::task_hook(goal)));
                 }
             }
         }
@@ -179,10 +196,22 @@ impl Brains {
                 AOut::Answer { id, content, tools } => {
                     eprintln!("robind: ambient answer {id} tools={}", tools.len());
                     let (tx, hub) = (self.ev_tx.clone(), self.hub.clone());
-                    tokio::task::spawn_local(async move {
+                    let h = tokio::task::spawn_local(async move {
                         let r = ambient_answer(content, tools, hub).await;
                         let _ = tx.send(Ev::AmbientAnswer(id, r));
                     });
+                    self.ambient_job = Some((id, h.abort_handle()));
+                }
+                // Dropping the job's future kills its model process (kill_on_drop) and any tool call in it.
+                AOut::Cancel { id } => {
+                    if let Some((jid, h)) = self.ambient_job.take() {
+                        if jid == id {
+                            eprintln!("robind: ambient answer {id} cancelled");
+                            h.abort();
+                        } else {
+                            self.ambient_job = Some((jid, h));
+                        }
+                    }
                 }
             }
         }
@@ -221,7 +250,7 @@ async fn ambient_answer(content: String, tools: Vec<ToolInfo>, hub: Option<Hub>)
             let text = s.turn(serde_json::json!([{"type": "text", "text": msg}]), |_| {}).await?;
             match ambient::parse_step(&text) {
                 ambient::Step::Answer(a) => return Ok(a),
-                ambient::Step::Tool { server, name, args } if round < ambient::MAX_TOOL_ROUNDS && ambient::tool_allowed(&tools, &server, &name) => {
+                ambient::Step::Tool { server, name, args } if ambient::may_call(round, &tools, &server, &name) => {
                     let r = match &hub {
                         Some(h) => h.call(&server, &name, args).await.map_err(|e| e.to_string()),
                         None => Err("no connectors".to_string()),
@@ -255,7 +284,7 @@ async fn guide_conn(mut stream: tokio::net::UnixStream, etx: mpsc::UnboundedSend
         let ans = match (v["type"].as_str(), v["text"].as_str()) {
             (Some("guide"), Some(text)) => {
                 let (tx, rx) = tokio::sync::oneshot::channel();
-                if etx.send(Ev::GuideIn(text.to_string(), v["run"].as_bool().unwrap_or(true), tx)).is_err() {
+                if etx.send(Ev::GuideIn(text.to_string(), v["run"].as_bool().unwrap_or(false), tx)).is_err() {
                     break;
                 }
                 rx.await.unwrap_or_else(|_| serde_json::json!({"type": "guide_error", "error": "robind is stopping"}))
@@ -440,9 +469,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut b = Brains {
         look, pool, hands, fast, strong: None, strong_model, hub, tools_asked: false, mem, offers: Offers::new(),
-        rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, tool_call: None, ambient: Ambient::new(),
+        rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, tool_call: None, ambient_job: None, ambient: Ambient::new(),
         notify: Notify::new(), decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), ev_tx: ev_tx.clone(),
     };
+    // An eval drives the desktop alone: no demo Run card, no guide over the socket.
+    b.guide.set_eval(eval_mode);
     // Eval only: a second socket that takes `inject_transcript`, so hands-eval can speak while the app stays connected.
     let eval_path = eval_mode.then(|| {
         let mut p = socket_path.clone().into_os_string();
@@ -474,13 +505,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     // P6: `robin-guide` hands over demo guides on its own socket (mode 0600, same user only), so it never takes the
     // app's place on the main socket.
+    // An eval run does not listen there (nor remove the app's own socket).
     let guide_path = socket_path.with_file_name("guide.sock");
-    let guide_accept = {
+    let guide_accept = if eval_mode {
+        None
+    } else {
         let _ = std::fs::remove_file(&guide_path);
         let l = UnixListener::bind(&guide_path)?;
         std::fs::set_permissions(&guide_path, std::fs::Permissions::from_mode(0o600))?;
         let etx = ev_tx.clone();
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = l.accept().await else { continue };
                 // SAFETY: geteuid has no preconditions.
@@ -491,7 +525,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let etx = etx.clone();
                 tokio::spawn(guide_conn(stream, etx));
             }
-        })
+        }))
     };
     let accept_tx = ev_tx.clone();
     let accept = tokio::spawn(async move {
@@ -718,7 +752,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Out::Guide(h) => {
                     eprintln!("robind: guide {h:?}");
                     let nt = b.hands.next_task_id();
-                    queue.extend(b.guide.on_hook(now_ms(), &h, &nt));
+                    let hands_busy = b.hands_busy();
+                    queue.extend(b.guide.on_hook(now_ms(), &h, hands_busy, &nt));
                 }
                 Out::Notify(h) => {
                     eprintln!("robind: notify {}", if h == notify::Hook::Ask { "ask" } else { "act" });
@@ -787,6 +822,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     loop {
+        // A queued demo Run card, once Robin is idle and no other card is up.
+        let busy = b.held_back(Unasked::Guide);
+        let queued = b.guide.show_queued(now_ms(), busy);
+        if !queued.is_empty() {
+            flush(queued, &client, &mut audit, &mut b, &dg);
+        }
         let (rules_now, me_now) = (b.rules.get(), b.me.get());
         b.hands.set_context(rules_now.clone(), me_now.clone());
         b.look.set_context(rules_now, me_now);
@@ -843,7 +884,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("robind: dropped subject expired");
                 }
                 if let Some(m) = &b.mem {
-                    let busy = b.busy();
+                    let busy = b.held_back(Unasked::Suggestion);
                     outs.extend(b.offers.tick(now_ms(), &b.rules.get(), m, busy));
                 }
                 outs.extend(b.ambient(now_ms(), |a, g| a.tick(now_ms(), g)));
@@ -954,7 +995,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             _ => None,
                         };
                         if let Some((_, goal)) = start {
-                            let h = hands::Hook::Start { utt: 0, goal, speech_end: None };
+                            let h = hands::Hook::Start { utt: 0, goal, speech_end: None, trust: Default::default() };
                             flush(vec![Out::Hands(h)], &client, &mut audit, &mut b, &dg);
                         }
                     }
@@ -966,25 +1007,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     Ev::AmbientAnswer(id, res) => {
                         eprintln!("robind: ambient answer {id} {}", if res.is_ok() { "ok" } else { "failed" });
+                        if b.ambient_job.as_ref().is_some_and(|(j, _)| *j == id) {
+                            b.ambient_job = None;
+                        }
                         let outs = b.ambient(now_ms(), |a, g| a.on_answer_done(now_ms(), id, res, g));
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                     Ev::GuideIn(text, run, reply) => {
-                        let (ans, outs) = match guide::parse(&text) {
-                            Ok(g) => {
-                                eprintln!("robind: guide from socket steps={} run={run}", g.steps.len());
-                                let ans = serde_json::json!({"type": "guide_ok", "id": g.id, "title": g.title, "steps": g.steps.len()});
-                                let mut outs = b.guide.load(g, false);
-                                if run {
-                                    outs.push(Out::Guide(guide::Hook::Run));
-                                }
-                                (ans, outs)
-                            }
-                            Err(e) => {
-                                eprintln!("robind: guide from socket refused");
-                                (serde_json::json!({"type": "guide_error", "error": e}), vec![])
-                            }
-                        };
+                        // Never starts by itself: with `run` the Run card asks the user (queued while busy).
+                        let busy = b.held_back(Unasked::Guide);
+                        let (ans, outs) = b.guide.from_socket(now_ms(), &text, run, busy);
+                        eprintln!("robind: guide from socket {} run={run}", if ans["type"] == "guide_ok" { "loaded" } else { "refused" });
                         let _ = reply.send(ans);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
@@ -1052,7 +1085,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 if let (Some(m), true) = (&b.mem, record) {
                                     let s = (now / 1000.0) as i64;
                                     let _ = m.record_event(s, "app", &name, &memory::detail_hash(bundle_id.as_deref().unwrap_or("")));
-                                    let busy = b.busy();
+                                    let busy = b.held_back(Unasked::Suggestion);
                                     let trig = Trigger { kind: TriggerKind::AppOpened, name, t: s };
                                     outs.extend(b.offers.on_trigger(now, &trig, &b.rules.get(), m, busy));
                                 }
@@ -1067,8 +1100,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         if let Subject::Files(ps) = &sj {
                                             if let Some(g) = ps.iter().find_map(|p| dropped_guide(p)) {
                                                 eprintln!("robind: dropped guide steps={}", g.steps.len());
-                                                let offer = !b.busy();
-                                                outs.extend(b.guide.load(g, offer));
+                                                let busy = b.held_back(Unasked::Guide);
+                                                outs.extend(b.guide.load(now, g, true, busy));
                                             }
                                         }
                                         b.inbox.put(now, sj);
@@ -1098,7 +1131,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                     _ if b.guide.owns(&id) => {
                                         let nt = b.hands.next_task_id();
-                                        b.guide.on_choice(now, &id, ok, &nt)
+                                        let hands_busy = b.hands_busy();
+                                        b.guide.on_choice(now, &id, ok, hands_busy, &nt)
                                     }
                                     _ if b.notify.owns(&id) => {
                                         let r = b.notify.on_choice(now, &id, ok);
@@ -1111,7 +1145,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             Incoming::Ambient { on } => {
                                 let on = on && !eval_mode;
                                 eprintln!("robind: ambient on={on}");
-                                b.ambient.set_on(now, on);
+                                let r = b.ambient.set_on(now, on);
+                                let outs = b.ambient_outs(r);
                                 // The read-only connector tools, if no wake word asked for them yet.
                                 if let (true, Some(hub), false) = (on, &b.hub, b.tools_asked) {
                                     b.tools_asked = true;
@@ -1120,7 +1155,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         let _ = tx.send(Ev::Tools(hub.list_tools().await));
                                     });
                                 }
-                                vec![]
+                                outs
                             }
                             // Only on the eval socket.
                             Incoming::InjectTranscript { .. } => vec![],
@@ -1201,8 +1236,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(a) = eval_accept {
         a.abort();
     }
-    guide_accept.abort();
-    let _ = std::fs::remove_file(&guide_path);
+    if let Some(g) = guide_accept {
+        g.abort();
+        let _ = std::fs::remove_file(&guide_path);
+    }
     if let Some(p) = &eval_path {
         let _ = std::fs::remove_file(p);
     }

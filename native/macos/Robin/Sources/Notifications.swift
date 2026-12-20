@@ -132,9 +132,15 @@ enum NotificationReader {
         }
         let title = parts[0]
         let body = parts.dropFirst().joined(separator: "\n")
-        var app = AXu.string(el, kAXTitleAttribute) ?? ""
-        if let first = descParts.first, first != title, !parts.contains(first) { app = first }
-        if app.isEmpty { app = "Unknown app" }
+        // The app name only when the banner names it apart from its texts. Anything else is "" (unknown): a guess
+        // could put a sender or subject where robind expects an app name.
+        var app = ""
+        if let first = descParts.first, first != title, !parts.contains(first) {
+            app = first
+        } else if let t = AXu.string(el, kAXTitleAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !t.isEmpty, t != title, !parts.contains(t) {
+            app = t
+        }
         return Banner(app: app, title: title, body: body)
     }
 }

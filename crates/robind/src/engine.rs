@@ -537,8 +537,9 @@ impl Engine {
                 return out;
             }
         }
-        // Notifications (notify.rs): "Robin, what did I miss?" always; "do it" / "reply to her" right after a summary,
-        // when no task waits for an OK (there "do it" approves). Without the wake word only a short reply counts.
+        // Notifications (notify.rs): "Robin, what did I miss?" always; "Robin, do it" / "Robin, reply to her" right after
+        // a summary, when no task waits for an OK (there "do it" approves). Always with the wake word: room talk must not
+        // start a task from a notification.
         if t.is_final && !u.acted && !u.about_robin && !self.drawing {
             let named = wake_rest.is_some() || u.wake_follow;
             let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
@@ -546,7 +547,7 @@ impl Engine {
                 Some(crate::notify::Hook::Ask)
             } else if self.notify_follow && self.hands == crate::hands::Mode::Idle {
                 crate::notify::act_goal(&cmd)
-                    .filter(|w| named || matches!(w, crate::notify::ActWords::NextStep) || cmd.split_whitespace().count() <= 4)
+                    .filter(|_| named)
                     .map(|w| match w {
                         // The user's own spelling ("I'm", "Q3"), as for a task goal.
                         crate::notify::ActWords::Own(g) => crate::notify::ActWords::Own(crate::hands::raw_goal(&t.text, &g)),
@@ -757,7 +758,7 @@ impl Engine {
             self.talk_chain = 0;
             self.idle_at = None;
             let goal = crate::hands::raw_goal(&t.text, &goal);
-            out.push(Out::Hands(crate::hands::Hook::Start { utt: u.id, goal, speech_end: t.t_speech_end }));
+            out.push(Out::Hands(crate::hands::Hook::Start { utt: u.id, goal, speech_end: t.t_speech_end, trust: Default::default() }));
         } else if open && crate::look::is_dismissal(&said) {
             // "Robin, thanks" / "Robin, stop it": clear what is on screen, take no screenshot.
             u.acted = true;
@@ -2190,15 +2191,18 @@ mod tests {
         // "Do it" counts only right after a summary.
         assert_eq!(notify_hook(&e.on_transcript(3000.0, &tr(3, "Do it.", true, Some(2990.0), 3000.0))), None);
         e.set_notify_follow(true);
-        assert_eq!(notify_hook(&e.on_transcript(4000.0, &tr(4, "Do it.", true, Some(3990.0), 4000.0))), Some(N::Act(ActWords::NextStep)));
-        let o = e.on_transcript(5000.0, &tr(5, "Robin, reply to her and say I'm on it.", true, Some(4990.0), 5000.0));
+        // Right after a summary still only with the wake word: "do it" or "reply" said in the room starts nothing.
+        assert_eq!(notify_hook(&e.on_transcript(3500.0, &tr(4, "Do it.", true, Some(3490.0), 3500.0))), None);
+        assert_eq!(notify_hook(&e.on_transcript(3600.0, &tr(5, "Reply to her.", true, Some(3590.0), 3600.0))), None);
+        assert_eq!(notify_hook(&e.on_transcript(4000.0, &tr(6, "Robin, do it.", true, Some(3990.0), 4000.0))), Some(N::Act(ActWords::NextStep)));
+        let o = e.on_transcript(5000.0, &tr(7, "Robin, reply to her and say I'm on it.", true, Some(4990.0), 5000.0));
         assert_eq!(notify_hook(&o), Some(N::Act(ActWords::Own("reply to her and say I'm on it".into()))));
         assert!(!o.iter().any(|x| matches!(x, Out::Hands(_))), "not a plain task without the notification");
         // A long sentence without the wake word is room talk.
-        assert_eq!(notify_hook(&e.on_transcript(6000.0, &tr(6, "reply to him later when you get the numbers", true, Some(5990.0), 6000.0))), None);
+        assert_eq!(notify_hook(&e.on_transcript(6000.0, &tr(8, "reply to him later when you get the numbers", true, Some(5990.0), 6000.0))), None);
         // While a task waits for an OK, "do it" approves it.
         e.set_hands(crate::hands::Mode::Waiting);
-        let o = e.on_transcript(7000.0, &tr(7, "Do it.", true, Some(6990.0), 7000.0));
+        let o = e.on_transcript(7000.0, &tr(9, "Do it.", true, Some(6990.0), 7000.0));
         assert_eq!(notify_hook(&o), None);
         assert!(o.contains(&Out::Hands(crate::hands::Hook::Approve)));
     }

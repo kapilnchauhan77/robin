@@ -1,6 +1,6 @@
 //! robin-guide: hands a demo guide to Robin (docs/GUIDES.md).
 //!
-//!   robin-guide run <file>    load the guide and start it now
+//!   robin-guide run <file>    load the guide and ask "Run demo: <title>?" on a card (it runs only on the user's yes)
 //!   robin-guide load <file>   load it as the latest guide ("Robin, run the demo guide" starts it)
 //!
 //! Talks to robind over `~/Library/Application Support/Robin/guide.sock` (mode 0600, same user only; robind checks
@@ -49,7 +49,7 @@ fn run() -> Result<String, String> {
     match v["type"].as_str() {
         Some("guide_ok") => Ok(format!(
             "{} guide {} \u{201C}{}\u{201D}, {} steps",
-            if run { "running" } else { "loaded" },
+            if run { "loaded, Robin asks to run" } else { "loaded" },
             v["id"].as_str().unwrap_or(""),
             v["title"].as_str().unwrap_or(""),
             v["steps"].as_u64().unwrap_or(0)

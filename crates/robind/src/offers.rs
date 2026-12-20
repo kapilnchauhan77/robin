@@ -57,6 +57,34 @@ fn secs(now: f64) -> i64 {
     (now / 1000.0).floor() as i64
 }
 
+/// The unasked cards: a suggestion, ambient help, a notification summary and a demo guide's Run card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unasked {
+    Suggestion,
+    Ambient,
+    Notify,
+    Guide,
+}
+
+/// Which unasked cards are on screen now.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CardsUp {
+    pub suggestion: bool,
+    pub ambient: bool,
+    pub notify: bool,
+    pub guide: bool,
+}
+
+impl CardsUp {
+    /// An unasked card other than `me`'s is up, so `me` waits: no unasked card ever replaces another.
+    pub fn besides(&self, me: Unasked) -> bool {
+        (self.suggestion && me != Unasked::Suggestion)
+            || (self.ambient && me != Unasked::Ambient)
+            || (self.notify && me != Unasked::Notify)
+            || (self.guide && me != Unasked::Guide)
+    }
+}
+
 impl Default for Offers {
     fn default() -> Self {
         Self::new()
@@ -88,7 +116,7 @@ impl Offers {
     }
 
     /// A trigger fired. It is recorded in the timeline; a card shows when no other card, task or question is up
-    /// (`busy`), it is not quiet hours, and `proactive::suggest` has something. In quiet hours the trigger is held
+    /// (`busy`, which counts every other unasked card: [`CardsUp::besides`]), it is not quiet hours, and `proactive::suggest` has something. In quiet hours the trigger is held
     /// and offered by [`Offers::tick`] once they end.
     pub fn on_trigger(&mut self, now: f64, trig: &Trigger, rules: &Rules, mem: &Memory, busy: bool) -> Vec<Out> {
         let row = trig.timeline_row();
@@ -133,7 +161,7 @@ impl Offers {
         }
         let mut out = vec![Out::Audit(proactive::audit_record(now, c.kind, outcome))];
         if outcome == Outcome::Accepted {
-            out.push(Out::Hands(Hook::Start { utt: 0, goal: c.action, speech_end: None }));
+            out.push(Out::Hands(Hook::Start { utt: 0, goal: c.action, speech_end: None, trust: Default::default() }));
         }
         out
     }
@@ -194,6 +222,24 @@ impl Offers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_unasked_card_replaces_another() {
+        let none = CardsUp::default();
+        for me in [Unasked::Suggestion, Unasked::Ambient, Unasked::Notify, Unasked::Guide] {
+            assert!(!none.besides(me));
+        }
+        // A suggestion waits for an ambient card, a notification summary or a guide's Run card.
+        for up in [CardsUp { ambient: true, ..none }, CardsUp { notify: true, ..none }, CardsUp { guide: true, ..none }] {
+            assert!(up.besides(Unasked::Suggestion), "{up:?}");
+        }
+        // Ambient help and the notification summary wait for the guide's Run card too.
+        let guide = CardsUp { guide: true, ..none };
+        assert!(guide.besides(Unasked::Ambient) && guide.besides(Unasked::Notify) && !guide.besides(Unasked::Guide));
+        assert!(CardsUp { suggestion: true, ..none }.besides(Unasked::Guide));
+        // Its own card does not hold a kind back.
+        assert!(!CardsUp { suggestion: true, ..none }.besides(Unasked::Suggestion));
+    }
     use crate::memory::FixedKey;
 
     fn mem(dir: &tempfile::TempDir) -> Memory {
@@ -237,7 +283,7 @@ mod tests {
         assert_eq!(text, "When I open Zoom, mute Slack?");
         assert!(of.owns(&id));
         let o = of.on_choice(NINE + 3000.0, &id, true, &m);
-        assert!(o.contains(&Out::Hands(Hook::Start { utt: 0, goal: "mute Slack".into(), speech_end: None })));
+        assert!(o.contains(&Out::Hands(Hook::Start { utt: 0, goal: "mute Slack".into(), speech_end: None, trust: Default::default() })));
         let a = o.iter().find_map(|x| if let Out::Audit(v) = x { Some(v.clone()) } else { None }).unwrap();
         assert_eq!((a["kind"].as_str(), a["trigger"].as_str(), a["outcome"].as_str()), (Some("suggestion"), Some("app_opened"), Some("accepted")));
         assert!(!a.to_string().contains("Zoom") && !a.to_string().contains("Slack"), "no names in the audit");

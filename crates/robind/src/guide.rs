@@ -30,6 +30,8 @@ const GLANCE_WAIT_MS: f64 = 3000.0;
 pub const WAIT_MAX_MS: f64 = 30.0 * 60_000.0;
 /// The offer card for a dropped guide.
 pub const OFFER_TTL_MS: u64 = 30_000;
+/// After its time and this, an unanswered Run card no longer holds other cards back.
+const OFFER_GRACE_MS: f64 = 5_000.0;
 const ESC_TWICE_MS: f64 = 1000.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,9 +85,6 @@ fn finish(text: &str, title: String, app: Option<String>, url: Option<String>, s
     if steps.is_empty() {
         return Err(bad("no steps"));
     }
-    if steps.len() > MAX_STEPS {
-        return Err(bad(format!("more than {MAX_STEPS} steps")));
-    }
     let mut all = vec![];
     if let Some(a) = &app {
         all.push(Step { instruction: format!("Open the app {a}"), say: None, highlight: None, wait_next: false });
@@ -94,6 +93,10 @@ fn finish(text: &str, title: String, app: Option<String>, url: Option<String>, s
         all.push(Step { instruction: format!("Open {u} in the browser"), say: None, highlight: None, wait_next: false });
     }
     all.extend(steps);
+    // The cap counts the "Open the app" and "Open <url>" steps too.
+    if all.len() > MAX_STEPS {
+        return Err(bad(format!("more than {MAX_STEPS} steps (with the app and url steps)")));
+    }
     let id = crate::memory::detail_hash(text)[..8].to_string();
     Ok(Guide { id, title, app, url, steps: all })
 }
@@ -314,10 +317,11 @@ pub enum Hook {
 /// A spoken reply while a guide runs. `hands` is the task's mode: while a task waits for an OK or is paused, its own
 /// replies win ("yes", "no", "go on"), except stopping the demo.
 pub fn reply(cmd: &str, mode: Mode, hands: crate::hands::Mode) -> Option<Hook> {
-    if mode == Mode::Idle {
-        return None;
-    }
     let c = cmd.trim().trim_end_matches(" please").trim_end_matches(" robin").trim();
+    // No demo runs: "next" alone is answered ("No demo is running."), when no task is up.
+    if mode == Mode::Idle {
+        return (hands == crate::hands::Mode::Idle && ["next", "next step", "next one"].contains(&c)).then_some(Hook::Next);
+    }
     const STOP: &[&str] = &["stop", "stop the demo", "end the demo", "stop demo", "cancel the demo", "stop the guide", "end the guide"];
     let h = if STOP.contains(&c) {
         Hook::Stop
@@ -378,7 +382,12 @@ pub struct Guides {
     /// The most recent guide given (dropped, or from `robin-guide`).
     latest: Option<Guide>,
     run: Option<Run>,
-    offer: Option<String>,
+    /// The Run card on screen: its id and when it showed.
+    offer: Option<(String, f64)>,
+    /// A Run card waiting for Robin to be idle (no task, approval or other card up), since when.
+    queued: Option<f64>,
+    /// Eval mode: no Run card, no guide over the socket.
+    eval: bool,
     next: u64,
     last_esc: Option<f64>,
 }
@@ -420,7 +429,15 @@ fn reason(why: &str) -> &'static str {
 
 impl Guides {
     pub fn new() -> Self {
-        Guides { latest: None, run: None, offer: None, next: 0, last_esc: None }
+        Guides { latest: None, run: None, offer: None, queued: None, eval: false, next: 0, last_esc: None }
+    }
+
+    /// Eval mode (ROBIN_EVAL=1): guides from the socket are refused and a dropped guide shows no card.
+    pub fn set_eval(&mut self, on: bool) {
+        self.eval = on;
+        if on {
+            self.queued = None;
+        }
     }
 
     pub fn mode(&self) -> Mode {
@@ -441,9 +458,14 @@ impl Guides {
         self.latest.as_ref().map(|g| g.title.as_str())
     }
 
+    /// The Run card is up (no other unasked card may show meanwhile).
+    pub fn showing(&self) -> bool {
+        self.offer.is_some()
+    }
+
     /// The offer card `id` is ours.
     pub fn owns(&self, id: &str) -> bool {
-        self.offer.as_deref() == Some(id)
+        self.offer.as_ref().is_some_and(|(o, _)| o == id)
     }
 
     pub fn owns_screen(&self, id: &str) -> bool {
@@ -451,34 +473,81 @@ impl Guides {
     }
 
     pub fn next_deadline(&self) -> Option<f64> {
-        match self.run.as_ref().map(|r| &r.phase) {
+        let offer = self.offer.as_ref().map(|(_, shown)| shown + OFFER_TTL_MS as f64 + OFFER_GRACE_MS);
+        let run = match self.run.as_ref().map(|r| &r.phase) {
             Some(Phase::Glancing { until, .. } | Phase::Showing { until }) => Some(*until),
             Some(Phase::WaitNext { since } | Phase::Paused { since, .. }) => Some(since + WAIT_MAX_MS),
             _ => None,
+        };
+        [offer, run].into_iter().flatten().reduce(f64::min)
+    }
+
+    /// A Run card the app never answered (no connection) stops counting as shown after its time.
+    fn expire_offer(&mut self, now: f64) {
+        if self.offer.as_ref().is_some_and(|(_, shown)| now >= shown + OFFER_TTL_MS as f64 + OFFER_GRACE_MS) {
+            self.offer = None;
         }
     }
 
-    /// A guide arrived. It becomes the latest; with `offer` (a dropped file, nothing busy) a card asks to run it.
-    pub fn load(&mut self, g: Guide, offer: bool) -> Vec<Out> {
+    /// A guide arrived. It becomes the latest; with `offer` (a dropped file, `robin-guide run`) a card asks
+    /// "Run demo: <title>?", now when `busy` is false, else once Robin is idle ([`Guides::show_queued`]).
+    pub fn load(&mut self, now: f64, g: Guide, offer: bool, busy: bool) -> Vec<Out> {
         let mut out = vec![out_audit("load", &g, json!({}))];
-        if offer {
-            self.next += 1;
-            let id = format!("gd{}", self.next);
-            self.offer = Some(id.clone());
-            let title: String = g.title.chars().take(60).collect();
-            out.push(Out::Send(Outgoing::AmbientCard { id, text: format!("Run demo: {title}?"), yes: "Run".into(), no: "Not now".into(), ttl_ms: OFFER_TTL_MS, keys: false }));
-        }
         self.latest = Some(g);
+        if offer && !self.eval {
+            self.queued = Some(now);
+            out.extend(self.show_queued(now, busy));
+        }
         out
     }
 
-    pub fn on_choice(&mut self, now: f64, id: &str, ok: bool, next_task: &str) -> Vec<Out> {
+    /// The queued Run card, when nothing is `busy` (a task, an approval, a question, a demo or another card). It is
+    /// dropped after 30 minutes unshown.
+    pub fn show_queued(&mut self, now: f64, busy: bool) -> Vec<Out> {
+        let mut out = vec![];
+        let Some(since) = self.queued else { return out };
+        if now >= since + WAIT_MAX_MS || self.latest.is_none() {
+            self.queued = None;
+            return out;
+        }
+        self.expire_offer(now);
+        if busy || self.offer.is_some() {
+            return out;
+        }
+        self.queued = None;
+        let Some(g) = &self.latest else { return out };
+        self.next += 1;
+        let id = format!("gd{}", self.next);
+        self.offer = Some((id.clone(), now));
+        let title: String = g.title.chars().take(60).collect();
+        out.push(Out::Send(Outgoing::AmbientCard { id, text: format!("Run demo: {title}?"), yes: "Run".into(), no: "Not now".into(), ttl_ms: OFFER_TTL_MS, keys: false }));
+        out
+    }
+
+    /// A `robin-guide` request: `{"type":"guide","text","run"}`. The guide only ever loads: with `run` the Run card asks
+    /// the user (queued while busy). It never starts by itself. Refused in eval mode.
+    pub fn from_socket(&mut self, now: f64, text: &str, run: bool, busy: bool) -> (Value, Vec<Out>) {
+        if self.eval {
+            return (json!({"type": "guide_error", "error": "Robin runs an eval: guides are off"}), vec![]);
+        }
+        match parse(text) {
+            Ok(g) => {
+                let ans = json!({"type": "guide_ok", "id": g.id, "title": g.title, "steps": g.steps.len(), "asked": run});
+                (ans, self.load(now, g, run, busy))
+            }
+            Err(e) => (json!({"type": "guide_error", "error": e}), vec![]),
+        }
+    }
+
+    /// The Run card's answer. A yes while a task or approval is up (`hands_busy`) never replaces it: the card comes
+    /// back once Robin is idle.
+    pub fn on_choice(&mut self, now: f64, id: &str, ok: bool, hands_busy: bool, next_task: &str) -> Vec<Out> {
         if !self.owns(id) {
             return vec![];
         }
         self.offer = None;
         if ok {
-            self.on_hook(now, &Hook::Run, next_task)
+            self.on_hook(now, &Hook::Run, hands_busy, next_task)
         } else {
             vec![]
         }
@@ -489,7 +558,8 @@ impl Guides {
         self.offer = None;
     }
 
-    pub fn on_hook(&mut self, now: f64, h: &Hook, next_task: &str) -> Vec<Out> {
+    /// `hands_busy`: a Hands task or its approval is up. A Run then never replaces it: the Run card is queued.
+    pub fn on_hook(&mut self, now: f64, h: &Hook, hands_busy: bool, next_task: &str) -> Vec<Out> {
         let mut out = vec![];
         match h {
             Hook::Run => {
@@ -497,6 +567,10 @@ impl Guides {
                     card(&mut out, "No demo guide yet. Drop one on Robin or run robin-guide.".into());
                     return out;
                 };
+                if hands_busy {
+                    self.queued = Some(now);
+                    return out;
+                }
                 self.end(now, "replaced", &mut out);
                 let n = g.steps.len();
                 self.run = Some(Run { guide: g, i: 0, phase: Phase::Showing { until: now }, results: vec![None; n], step_start: now, started: now, pause_after: false });
@@ -511,7 +585,11 @@ impl Guides {
                 }
             }
             Hook::Next | Hook::Skip | Hook::Retry => {
-                let Some(r) = self.run.as_mut() else { return out };
+                let Some(r) = self.run.as_mut() else {
+                    // After a restart, or once a demo ended: say so rather than nothing.
+                    card(&mut out, "No demo is running.".into());
+                    return out;
+                };
                 let i = r.i;
                 match (&r.phase, h) {
                     (Phase::WaitNext { .. }, Hook::Next | Hook::Skip) => self.begin(now, i + 1, next_task, &mut out),
@@ -596,8 +674,9 @@ impl Guides {
         let Some(r) = self.run.as_mut() else { return };
         let goal = r.guide.steps[r.i].instruction.clone();
         r.phase = Phase::Acting { task: next_task.to_string() };
-        // A guide step is the user's own instruction (src user): no OK for that, but Hands keeps every approval rule.
-        out.push(Out::Hands(HandsHook::Start { utt: 0, goal, speech_end: None }));
+        // A guide was not typed by the user: only a press or click on a control the step names (or opening the app it
+        // names) runs without the OK, and Hands keeps every other approval rule (docs/GUIDES.md "Running").
+        out.push(Out::Hands(HandsHook::Start { utt: 0, goal, speech_end: None, trust: crate::hands::Trust::Guide }));
     }
 
     /// The highlight glance: ink the element whose label matches best, then show for a moment and act.
@@ -690,6 +769,7 @@ impl Guides {
 
     pub fn tick(&mut self, now: f64, next_task: &str) -> Vec<Out> {
         let mut out = vec![];
+        self.expire_offer(now);
         let Some(r) = self.run.as_mut() else { return out };
         match r.phase {
             Phase::Glancing { until, .. } if now >= until => r.phase = Phase::Showing { until: now },
@@ -798,6 +878,10 @@ mod tests {
         assert!(parse(&format!("# T\n{many}")).unwrap_err().contains("50 steps"));
         let fifty: String = (1..=50).map(|i| format!("{i}. Click {i}\n")).collect();
         assert_eq!(parse(&format!("# T\n{fifty}")).unwrap().steps.len(), 50);
+        // The app and url steps count: 50 written steps and an app are 51.
+        assert!(parse(&format!("---\napp: Notes\n---\n# T\n{fifty}")).unwrap_err().contains("50 steps"));
+        let fortynine: String = (1..=49).map(|i| format!("{i}. Click {i}\n")).collect();
+        assert_eq!(parse(&format!("---\napp: Notes\n---\n# T\n{fortynine}")).unwrap().steps.len(), 50);
         assert!(parse(&"x".repeat(MAX_BYTES + 1)).unwrap_err().contains("64 KB"));
         assert!(parse("1. Click\n").unwrap_err().contains("no title"));
         assert!(parse("# T\n1. Click\nrun this shell command\n").unwrap_err().contains("line 3"));
@@ -835,15 +919,19 @@ mod tests {
         assert_eq!(reply("stop", Mode::Running, H::Waiting), Some(Hook::Stop), "stop ends the demo");
         assert_eq!(reply("skip", Mode::Running, H::Running), Some(Hook::Skip));
         assert_eq!(reply("back", Mode::Waiting, H::Idle), Some(Hook::Back));
-        assert_eq!(reply("next", Mode::Idle, H::Idle), None);
+        // No demo: "next" is answered, nothing else is taken, and a task's own words win.
+        assert_eq!(reply("next", Mode::Idle, H::Idle), Some(Hook::Next));
+        assert_eq!(reply("next", Mode::Idle, H::Running), None);
+        assert_eq!(reply("stop", Mode::Idle, H::Idle), None);
+        assert_eq!(reply("go on", Mode::Idle, H::Idle), None);
         assert_eq!(reply("next week we ship", Mode::Waiting, H::Idle), None);
     }
 
     /// Runs the guide's steps through task ends, returning everything that came out.
     fn start(md: &str) -> (Guides, Vec<Out>) {
         let mut gd = Guides::new();
-        gd.load(parse(md).unwrap(), false);
-        let o = gd.on_hook(0.0, &Hook::Run, "h1");
+        gd.load(0.0, parse(md).unwrap(), false, false);
+        let o = gd.on_hook(0.0, &Hook::Run, false, "h1");
         (gd, o)
     }
 
@@ -875,10 +963,10 @@ mod tests {
         assert!(goal(&o).is_none());
         assert_eq!(gd.mode(), Mode::Waiting);
         // "back" repeats the last talking point and does nothing else.
-        let o = gd.on_hook(10_500.0, &Hook::Back, "h4");
+        let o = gd.on_hook(10_500.0, &Hook::Back, false, "h4");
         assert_eq!(cards(&o), vec!["Billing lives under Settings."]);
         assert!(goal(&o).is_none());
-        let o = gd.on_hook(11_000.0, &Hook::Next, "h4");
+        let o = gd.on_hook(11_000.0, &Hook::Next, false, "h4");
         assert_eq!(goal(&o).as_deref(), Some("Close the dialog"));
         let o = gd.on_audit(12_000.0, &done("h4"), "h5");
         assert_eq!(cards(&o), vec!["Demo done: Billing tour"]);
@@ -894,16 +982,16 @@ mod tests {
         assert_eq!(cards(&o), vec!["Step 1 failed: it kept repeating itself. Say retry, skip or stop."]);
         assert_eq!(gd.mode(), Mode::Paused);
         assert!(gd.on_audit(1100.0, &done("h1"), "h2").is_empty(), "a late record for an old task does nothing");
-        assert_eq!(goal(&gd.on_hook(2000.0, &Hook::Retry, "h2")).as_deref(), Some("Click A"));
+        assert_eq!(goal(&gd.on_hook(2000.0, &Hook::Retry, false, "h2")).as_deref(), Some("Click A"));
         gd.on_audit(3000.0, &json!({"kind": "task", "id": "h2", "ended": "stopped", "why": "denied"}), "h3");
-        let o = gd.on_hook(4000.0, &Hook::Skip, "h3");
+        let o = gd.on_hook(4000.0, &Hook::Skip, false, "h3");
         assert_eq!(goal(&o).as_deref(), Some("Click B"));
         // Skip while a step runs: its task stops and the next starts.
-        let o = gd.on_hook(5000.0, &Hook::Skip, "h4");
+        let o = gd.on_hook(5000.0, &Hook::Skip, false, "h4");
         assert!(o.contains(&Out::Hands(HandsHook::Stop)));
         assert_eq!(goal(&o).as_deref(), Some("Click C"));
         assert!(gd.on_audit(5100.0, &json!({"kind": "task", "id": "h3", "ended": "stopped", "why": "user"}), "h5").is_empty(), "the skipped task's end is not this step's");
-        let o = gd.on_hook(6000.0, &Hook::Stop, "h5");
+        let o = gd.on_hook(6000.0, &Hook::Stop, false, "h5");
         assert!(o.contains(&Out::Hands(HandsHook::Stop)));
         assert_eq!(gd.mode(), Mode::Idle);
         let run = audits(&o).into_iter().find(|a| a["event"] == "run").unwrap();
@@ -933,21 +1021,79 @@ mod tests {
     #[test]
     fn pause_waits_after_the_running_step() {
         let (mut gd, _) = start("# T\n1. Click A\n2. Click B\n");
-        assert!(gd.on_hook(100.0, &Hook::Pause, "h2").is_empty());
+        assert!(gd.on_hook(100.0, &Hook::Pause, false, "h2").is_empty());
         let o = gd.on_audit(1000.0, &done("h1"), "h2");
         assert!(goal(&o).is_none());
         assert_eq!(gd.mode(), Mode::Paused);
-        assert_eq!(goal(&gd.on_hook(2000.0, &Hook::Next, "h2")).as_deref(), Some("Click B"));
+        assert_eq!(goal(&gd.on_hook(2000.0, &Hook::Next, false, "h2")).as_deref(), Some("Click B"));
     }
 
     #[test]
     fn run_needs_a_guide_and_a_dropped_guide_is_offered() {
         let mut gd = Guides::new();
-        assert_eq!(cards(&gd.on_hook(0.0, &Hook::Run, "h1")), vec!["No demo guide yet. Drop one on Robin or run robin-guide."]);
-        let o = gd.load(parse("# Tour\n1. Click A\n").unwrap(), true);
+        assert_eq!(cards(&gd.on_hook(0.0, &Hook::Run, false, "h1")), vec!["No demo guide yet. Drop one on Robin or run robin-guide."]);
+        let o = gd.load(0.0, parse("# Tour\n1. Click A\n").unwrap(), true, false);
         let id = o.iter().find_map(|x| if let Out::Send(Outgoing::AmbientCard { id, text, keys: false, .. }) = x { assert_eq!(text, "Run demo: Tour?"); Some(id.clone()) } else { None }).unwrap();
-        assert!(gd.owns(&id));
-        assert_eq!(goal(&gd.on_choice(10.0, &id, true, "h1")).as_deref(), Some("Click A"));
+        assert!(gd.owns(&id) && gd.showing());
+        // Never answered (the app went away): after its time it no longer holds other cards back.
+        gd.tick(OFFER_TTL_MS as f64 + OFFER_GRACE_MS, "h1");
+        assert!(!gd.showing());
+        let id = run_card(&gd.load(1.0, parse("# Tour\n1. Click A\n").unwrap(), true, false)).unwrap();
+        assert_eq!(goal(&gd.on_choice(10.0, &id, true, false, "h1")).as_deref(), Some("Click A"));
+    }
+
+    fn run_card(o: &[Out]) -> Option<String> {
+        o.iter().find_map(|x| if let Out::Send(Outgoing::AmbientCard { id, text, .. }) = x { text.starts_with("Run demo: ").then(|| id.clone()) } else { None })
+    }
+
+    #[test]
+    fn a_socket_guide_only_asks_and_its_steps_run_as_a_guide() {
+        let mut gd = Guides::new();
+        // `run` asks with the Run card; nothing starts.
+        let (ans, o) = gd.from_socket(0.0, "# Tour\n1. Click A\n", true, false);
+        assert_eq!(ans["type"], "guide_ok");
+        let id = run_card(&o).expect("the Run card");
+        assert!(goal(&o).is_none() && gd.mode() == Mode::Idle, "never starts by itself");
+        // Only on the user's yes, and its step is not the user's own words.
+        let o = gd.on_choice(10.0, &id, true, false, "h1");
+        assert!(o.iter().any(|x| matches!(x, Out::Hands(HandsHook::Start { trust: crate::hands::Trust::Guide, .. }))));
+        // `load` only loads.
+        let mut gd = Guides::new();
+        let (ans, o) = gd.from_socket(0.0, "# Tour\n1. Click A\n", false, false);
+        assert_eq!(ans["type"], "guide_ok");
+        assert!(run_card(&o).is_none() && goal(&o).is_none());
+        assert_eq!(gd.from_socket(0.0, "not a guide", true, false).0["type"], "guide_error");
+    }
+
+    #[test]
+    fn a_run_while_a_task_is_up_waits_until_robin_is_idle() {
+        let mut gd = Guides::new();
+        gd.load(0.0, parse("# Tour\n1. Click A\n").unwrap(), false, false);
+        // "Robin, run this demo" while a task or its approval is up: nothing starts, the Run card waits.
+        let o = gd.on_hook(100.0, &Hook::Run, true, "h2");
+        assert!(o.is_empty(), "the task is not replaced");
+        assert!(gd.show_queued(200.0, true).is_empty(), "still busy");
+        let id = run_card(&gd.show_queued(300.0, false)).expect("the Run card once idle");
+        // A yes while busy again: the card comes back later, the task stays.
+        assert!(goal(&gd.on_choice(400.0, &id, true, true, "h3")).is_none());
+        let id = run_card(&gd.show_queued(500.0, false)).unwrap();
+        assert_eq!(goal(&gd.on_choice(600.0, &id, true, false, "h3")).as_deref(), Some("Click A"));
+        // From the socket while busy: queued, and dropped after 30 minutes unshown.
+        let mut gd = Guides::new();
+        let (_, o) = gd.from_socket(0.0, "# Tour\n1. Click A\n", true, true);
+        assert!(run_card(&o).is_none());
+        assert!(gd.show_queued(WAIT_MAX_MS + 1.0, false).is_empty());
+    }
+
+    #[test]
+    fn eval_mode_and_next_without_a_demo() {
+        let mut gd = Guides::new();
+        gd.set_eval(true);
+        assert_eq!(gd.from_socket(0.0, "# Tour\n1. Click A\n", true, false).0["type"], "guide_error");
+        assert!(run_card(&gd.load(0.0, parse("# Tour\n1. Click A\n").unwrap(), true, false)).is_none(), "no card for a dropped guide");
+        assert!(gd.show_queued(1.0, false).is_empty());
+        let mut gd = Guides::new();
+        assert_eq!(cards(&gd.on_hook(0.0, &Hook::Next, false, "h1")), vec!["No demo is running."]);
     }
 
     #[test]
@@ -975,14 +1121,14 @@ mod tests {
     fn nothing_content_bearing_in_the_audit() {
         let md = "---\napp: SECRETAPP\nurl: https://secret.example.com\n---\n# SECRET TITLE\n1. SECRET STEP\n   say: SECRET SAY\n   highlight: SECRET HL\n2. SECRET TWO\n";
         let mut gd = Guides::new();
-        let mut all = gd.load(parse(md).unwrap(), true);
-        all.extend(gd.on_hook(0.0, &Hook::Run, "h1"));
+        let mut all = gd.load(0.0, parse(md).unwrap(), true, false);
+        all.extend(gd.on_hook(0.0, &Hook::Run, false, "h1"));
         all.extend(gd.on_audit(1.0, &done("h1"), "h2"));
         all.extend(gd.on_audit(2.0, &done("h2"), "h3"));
         all.extend(gd.tick(3.0 + GLANCE_WAIT_MS + DWELL_MAX_MS, "h3"));
         all.extend(gd.tick(4.0 + GLANCE_WAIT_MS + DWELL_MAX_MS, "h3"));
         all.extend(gd.on_audit(20_000.0, &json!({"kind": "task", "id": "h3", "ended": "failed", "why": "gave_up"}), "h4"));
-        all.extend(gd.on_hook(21_000.0, &Hook::Stop, "h4"));
+        all.extend(gd.on_hook(21_000.0, &Hook::Stop, false, "h4"));
         let a = audits(&all);
         assert!(a.iter().any(|x| x["kind"] == "guide_step") && a.iter().any(|x| x["event"] == "run"));
         let dump = serde_json::to_string(&a).unwrap().to_lowercase();

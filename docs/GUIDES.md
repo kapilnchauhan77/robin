@@ -1,10 +1,10 @@
 # Demo guides
 
-A demo guide tells Robin how to run a product demo live: what to do on screen, what to say, what to point at and where to wait for the presenter. The user or another agent writes it. Robin runs each step as a Hands task (docs/HANDS.md section 1), so every approval and refusal rule still holds. Code: `crates/robind/src/guide.rs`. Example: [guide.example.md](guide.example.md).
+A demo guide tells Robin how to run a product demo live: what to do on screen, what to say, what to point at and where to wait for the presenter. The user or another agent writes it. Robin runs it only after the user says yes, and runs each step as a Hands task (docs/HANDS.md section 1) with guide trust, so every approval and refusal rule still holds and more actions wait for the OK than in a task the user said. Code: `crates/robind/src/guide.rs`. Example: [guide.example.md](guide.example.md).
 
 ## Format
 
-A guide is Markdown or JSON (JSON when the text starts with `{`). At most 64 KB and 50 steps. Parsing is strict: anything it does not know is refused with the line or step number, and nothing of a refused guide runs.
+A guide is Markdown or JSON (JSON when the text starts with `{`). At most 64 KB and 50 steps, counting the steps `app` and `url` add. Parsing is strict: anything it does not know is refused with the line or step number, and nothing of a refused guide runs.
 
 ### Markdown
 
@@ -49,17 +49,19 @@ Same fields and limits. Unknown fields are refused.
 ## Giving Robin a guide
 
 1. Drop the file on Robin's mark. A `.md`, `.markdown` or `.json` file named `*guide*`, or one whose first 2 KB carry `robin-guide`, becomes the latest guide, and a card asks "Run demo: <title>?" (Run / Not now, Enter and Esc stay with your app). The dropped file is also the subject of the next request, as any dropped file.
-2. From a terminal or another agent: `robin-guide run <file>` loads and starts it, `robin-guide load <file>` only loads it. The tool talks to robind over `~/Library/Application Support/Robin/guide.sock` (mode 0600; robind accepts only connections from the same user) and prints the guide id, title and step count, or why it was refused.
+2. From a terminal or another agent: `robin-guide run <file>` loads it and shows the same "Run demo: <title>?" card, `robin-guide load <file>` only loads it. A guide from the socket never starts by itself: it runs only on the user's yes (Run, or "Robin, run this demo"). The tool talks to robind over `~/Library/Application Support/Robin/guide.sock` (mode 0600; robind accepts only connections from the same user) and prints the guide id, title and step count, or why it was refused.
 3. "Robin, run this demo" (also "run the demo", "run the demo guide", "start the demo") runs the latest guide.
+
+The Run card never covers another card and never replaces a running task: while a task, its approval, a question, a demo or another unasked card is up, it waits (at most 30 minutes) and shows once Robin is idle. "Robin, run this demo" said while a task or its approval is up, or Run pressed then, queues the card the same way. In an eval run (`ROBIN_EVAL=1`) robind does not listen on `guide.sock` and a dropped guide shows no card.
 
 ## Running
 
 - Before a step acts, its `say` shows as a card and its `highlight` is inked: Robin reads the front window's elements (text only, as ambient help does) and boxes the element whose label matches best. Both show for 2.5 to 6 s by the talking point's length, then the step's task starts. Hands clears the card and ink when it starts.
-- Each step is a Hands task with the step's instruction as the goal and the usual limits (15 actions, 120 s). A guide is the user's own instruction, so a step needs no OK for that, but pressing Send, deleting, paying or typing text read from the screen still waits for the OK, and secure fields are refused. Text on the screen during a demo is untrusted as always. A guide can only describe goals: it never runs shell commands or AppleScript.
+- Each step is a Hands task with the step's instruction as the goal and the usual limits (15 actions, 120 s). The user did not write the guide, so a step runs with guide trust (docs/HANDS.md 1.4): only a press or click on a control whose label the step names as whole words ("Click Upgrade" presses Upgrade), opening an app the step names, and focus, scroll and wait run without the OK. Typing, keys, opening a URL (also the `url` step), skills, connector tools and any other press wait for the OK. Pressing Send, deleting or paying waits for the OK even when the step names it, and secure fields are refused. Text on the screen during a demo is untrusted as always. A guide can only describe goals: it never runs shell commands or AppleScript.
 - After a step, the next one starts, or with `wait: next` Robin waits (the mark says "Say “next” to go on").
-- Voice: "next" (or "go on", "continue"), "back" (shows the previous talking point again, nothing is undone), "skip", "pause" (after the running step), "retry" (after a failure), "stop". While the guide waits or is paused these need no wake word. While a step runs they need "Robin". While a step's task waits for an OK, "yes" and "no" answer the task and "stop" ends the demo. Esc twice stops the demo.
+- Voice: "next" (or "go on", "continue"; "Robin, next" with no demo running answers "No demo is running.", also after robind restarted), "back" (shows the previous talking point again, nothing is undone), "skip", "pause" (after the running step), "retry" (after a failure), "stop". While the guide waits or is paused these need no wake word. While a step runs they need "Robin". While a step's task waits for an OK, "yes" and "no" answer the task and "stop" ends the demo. Esc twice stops the demo.
 - A failed step pauses the guide with a card: "Step 4 failed: <short reason>. Say retry, skip or stop."
-- A guide waiting or paused for 30 minutes stops. A new guide run replaces the old one. No suggestion, ambient or notification card shows while a demo runs.
+- A guide waiting or paused for 30 minutes stops. A new guide run replaces the old one, but never a running task. No suggestion, ambient or notification card shows while a demo runs.
 
 ## Records
 

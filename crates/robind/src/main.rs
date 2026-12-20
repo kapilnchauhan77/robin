@@ -8,6 +8,7 @@ use robind::diagram::{self, DgIn};
 use robind::engine::{Engine, Out};
 use robind::guide::{self, Guides};
 use robind::teach::{self, TOut, Teach};
+use robind::contacts::{self, Contacts};
 use robind::ipc::{read_frame, write_frame, Incoming};
 use robind::dropped::{Inbox, Subject};
 use robind::mcp::{self, Hub, ToolInfo};
@@ -119,6 +120,12 @@ struct Brains {
     teach: Teach,
     teach_job: Option<(String, tokio::task::AbortHandle)>,
     ev_tx: mpsc::UnboundedSender<Ev>,
+    /// Whom the user talks with (G2), in ~/Robin/history. None in an eval or a run outside the app's own folder.
+    contacts: Option<Contacts>,
+    /// The names changed: the engine gets them again.
+    names_dirty: bool,
+    /// The "Forget <name>?" card up: its id and the name.
+    forget_card: Option<(String, String)>,
 }
 
 impl Brains {
@@ -578,7 +585,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         look, pool, hands, fast, strong: None, strong_model, hands_brain, hub, tools_asked: false, mem, offers: Offers::new(),
         rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, tool_call: None, ambient_job: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![],
         notify: Notify::new(), notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, ev_tx: ev_tx.clone(),
+        contacts: Contacts::start(home_run, Contacts::default_dir()), names_dirty: true, forget_card: None,
     };
+    eprintln!("robind: contacts {}", b.contacts.as_ref().map_or(0, Contacts::len));
     // An eval drives the desktop alone: no demo Run card, no guide over the socket.
     b.guide.set_eval(eval_mode);
     b.teach.set_eval(eval_mode);
@@ -788,6 +797,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let _ = dg.tx.send(DgIn::LessonOps(ops));
                     }
                 }
+                TOut::StartTopic { topic } => res.push(Out::Teach(teach::Hook::Start { kind: teach::Kind::Topic, topic, socratic: false })),
                 TOut::BoardEnd => {
                     let _ = dg.tx.send(DgIn::LessonEnd);
                 }
@@ -959,6 +969,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let _ = c.tx.send(buf);
                     }
                 }
+                Out::ForgetContact { name } => {
+                    // "Robin, forget Prashant": a click-only card first (Enter or Esc meant for an app never forgets).
+                    let found = b.contacts.as_ref().and_then(|c| c.find(&name));
+                    let text = match &found {
+                        Some(n) => format!("Forget {n}? Robin will no longer know when you talked."),
+                        None => "Robin doesn\u{2019}t remember anyone by that name.".to_string(),
+                    };
+                    match found {
+                        Some(n) => {
+                            let id = format!("cf{}", (now_ms() as u64) % 1_000_000);
+                            if let Some((old, _)) = b.forget_card.replace((id.clone(), n)) {
+                                queue.push_back(Out::Send(robind::ipc::Outgoing::DismissChoice { id: old }));
+                            }
+                            queue.push_back(Out::Send(robind::ipc::Outgoing::AmbientCard { id, text, yes: "Forget".into(), no: "Keep".into(), ttl_ms: 30_000, keys: false }));
+                        }
+                        None => queue.push_back(Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: false })),
+                    }
+                }
                 Out::Guide(h) => {
                     eprintln!("robind: guide {h:?}");
                     let nt = b.hands.next_task_id();
@@ -1044,9 +1072,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     });
                     // P6: what was dropped goes only with a task the user started by voice on this Mac, never with a
                     // phone task or an accepted suggestion (and it stays for the next spoken request).
-                    if matches!(h, hands::Hook::Start { .. }) {
+                    if let hands::Hook::Start { goal, .. } = &h {
                         let sj = if h.by_voice() { b.inbox.take(now_ms()) } else { None };
                         b.hands.set_subject(sj);
+                        // G2: the people and chats whose names the goal mentions, for the planner.
+                        let people = b.contacts.as_ref().map(|c| c.lookup(goal)).unwrap_or_default();
+                        eprintln!("robind: contacts matched={}", people.len());
+                        b.hands.set_people(people);
                     }
                     queue.extend(b.hands.on_hook(now_ms(), &h));
                 }
@@ -1115,6 +1147,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         engine.set_notify_follow(b.notify.follow_open(now_ms()));
         engine.set_guide(b.guide.mode());
         engine.set_teach(b.teach.mode());
+        if std::mem::take(&mut b.names_dirty) {
+            engine.set_known_names(b.contacts.as_ref().map(Contacts::names).unwrap_or_default());
+        }
         let alone_at = alone_since.map(|t| t + ALONE_EXIT_MS);
         let strong_idle = b.strong.as_ref().and_then(Pool::idle_deadline);
         let offers_at = b.mem.as_ref().and(b.offers.next_deadline());
@@ -1454,6 +1489,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             Incoming::Choice { id, ok, option, text, why } => {
                                 eprintln!("robind: choice {id} ok={ok}{}{}", option.map(|i| format!(" option={i}")).unwrap_or_default(), if text.is_some() { " typed" } else { "" });
                                 match &b.mem {
+                                    _ if b.forget_card.as_ref().is_some_and(|f| f.0 == id) => {
+                                        let (_, name) = b.forget_card.take().unwrap_or_default();
+                                        let mut outs = vec![];
+                                        if let (true, Some(c)) = (ok, b.contacts.as_mut()) {
+                                            let removed = c.forget(now, &name).unwrap_or_else(|e| {
+                                                eprintln!("robind: contacts forget failed: {}", e.kind());
+                                                0
+                                            });
+                                            b.names_dirty = true;
+                                            outs.push(Out::Audit(serde_json::json!({"t": now, "kind": "contacts_forget", "removed": removed})));
+                                            let text = format!("Forgot {name}.");
+                                            outs.push(Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: false }));
+                                        }
+                                        outs
+                                    }
                                     _ if b.teach.owns(&id) => {
                                         let r = b.teach.on_choice(now, &id, ok, option, text.as_deref(), why.as_deref());
                                         teach_outs(&mut b, r, &dg)
@@ -1516,6 +1566,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             Incoming::Screen(sc) => {
                                 eprintln!("robind: screen {} image={} elements={} error={}", sc.id, sc.image_b64.as_ref().map_or(0, String::len), sc.elements.len(), sc.error.is_some());
+                                // G2: a conversation on screen is remembered by name only (never an ignored app).
+                                let ignored = sc.front_app.as_deref().is_some_and(|a| b.rules.get().ignores_app(a));
+                                if let (Some(c), Some(seen), false) = (b.contacts.as_mut(), contacts::from_screen(&sc), ignored) {
+                                    let n = c.len();
+                                    if let Err(e) = c.record(now, &seen) {
+                                        eprintln!("robind: contacts write failed: {}", e.kind());
+                                    }
+                                    if c.len() != n {
+                                        b.names_dirty = true;
+                                        eprintln!("robind: contacts {}", c.len());
+                                    }
+                                }
                                 if b.teach.owns_screen(&sc.id) {
                                     // An ignored app's screen is never shown to the lesson model.
                                     let ignored = sc.front_app.as_deref().is_some_and(|a| b.rules.get().ignores_app(a));
@@ -1556,6 +1618,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     eprintln!("robind: shutting down");
+    if let Some(c) = b.contacts.as_mut() {
+        let _ = c.flush(now_ms(), true);
+    }
     let mut outs = engine.on_shutdown(now_ms());
     outs.extend(b.look.on_disconnect(now_ms()));
     outs.extend(b.hands.on_disconnect(now_ms()));

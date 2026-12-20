@@ -84,7 +84,7 @@ enum AXSnapshot {
     nonisolated(unsafe) private static let attrNames: [CFString] = [
         kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute,
         kAXHelpAttribute, kAXValueAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXEnabledAttribute,
-        kAXFocusedAttribute, kAXChildrenAttribute,
+        kAXFocusedAttribute, kAXChildrenAttribute, kAXSelectedAttribute,
     ].map { $0 as CFString }
 
     /// Actionable roles first, in the order HANDS.md 1.6 lists them; static text last.
@@ -122,7 +122,7 @@ enum AXSnapshot {
         var role = "", subrole = ""
         var title: String?, desc: String?, placeholder: String?, help: String?, value: String?
         var frame: CGRect?
-        var enabled = true, focused = false
+        var enabled = true, focused = false, selected = false
         var children: [AXUIElement] = []
     }
 
@@ -146,6 +146,7 @@ enum AXSnapshot {
         }
         a.enabled = (arr[9] as? NSNumber)?.boolValue ?? true
         a.focused = (arr[10] as? NSNumber)?.boolValue ?? false
+        a.selected = (arr[12] as? NSNumber)?.boolValue ?? false
         if let kids = arr[11] as? [AnyObject] {
             a.children = kids.filter { CFGetTypeID($0) == AXUIElementGetTypeID() }.map { $0 as! AXUIElement }
         }
@@ -258,6 +259,7 @@ enum AXSnapshot {
                 "enabled": c.a.enabled, "focused": c.a.focused,
             ]
             if secure { row["secure"] = true }
+            if c.a.selected { row["selected"] = true }
             else if textRoles.contains(c.a.role), let v = c.a.value { row["value"] = String(v.prefix(200)) }
             out.elements.append(row)
             out.entries[id] = AXEntry(el: c.el, role: c.a.role, secure: secure, frame: f)

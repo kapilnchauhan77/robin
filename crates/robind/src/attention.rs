@@ -107,6 +107,26 @@ fn split_any(text: &str) -> Option<(String, String)> {
     Some((pre, rest))
 }
 
+/// The name at the end, or a restart after it: "open his chat, Robin" gives "open his chat", "open his chat Robin, open
+/// his chat" gives "open his chat". The caller accepts it only when the rest is a command or a correction.
+pub fn trailing_wake(text: &str) -> Option<String> {
+    let n = normalize(text);
+    let w: Vec<&str> = n.split_whitespace().collect();
+    let i = w.iter().rposition(|x| is_robin(x)).filter(|&i| i > 0)?;
+    let rest = if i + 1 == w.len() { w[..i].join(" ") } else { w[i + 1..].join(" ") };
+    (!rest.is_empty()).then_some(rest)
+}
+
+/// "No, it's the one at the top", "it's right there": the user corrects what Robin just did.
+pub fn is_correction(norm: &str) -> bool {
+    let w: Vec<&str> = norm.split_whitespace().collect();
+    w.len() >= 3
+        && (matches!(w[0], "no" | "nope" | "wrong")
+            || ["its right there", "it is right there", "its right here", "its there", "not that one", "the other one"]
+                .iter()
+                .any(|p| norm.starts_with(p)))
+}
+
 /// Everything after the wake word, when the utterance is for Robin (see `split_wake`).
 pub fn find_wake(text: &str) -> Option<String> {
     split_wake(text).map(|(_, rest)| rest)
@@ -143,6 +163,16 @@ impl Follow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_name_at_the_end_or_before_a_restart() {
+        assert_eq!(trailing_wake("open his chat Robin, open his chat").as_deref(), Some("open his chat"));
+        assert_eq!(trailing_wake("No, Mexican is right there on the screen, Robin.").as_deref(), Some("no mexican is right there on the screen"));
+        assert_eq!(trailing_wake("Robin"), None);
+        assert_eq!(trailing_wake("lunch was good"), None);
+        assert!(is_correction("no mexican is right there on the screen") && is_correction("its right there on the left"));
+        assert!(!is_correction("no") && !is_correction("open notes"));
+    }
+
     #[test]
     fn wake_words() {
         assert_eq!(strip_wake_raw("Robin, open Calculator."), Some("open calculator".into()));

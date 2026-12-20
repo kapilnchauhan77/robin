@@ -8,13 +8,15 @@ All start phrases need the wake word and run on the final text.
 
 | Say | Lesson kind |
 |---|---|
-| "Robin, teach me <topic>", "teach me about …", "help me learn …", "help me understand …" | topic |
+| "Robin, teach me <topic>", "teach me about …", "help me learn …", "help me understand …", "let's learn …", "explain … to me", "I want to understand …", "start a lesson on …", "lesson on …", "use teaching mode for …" | topic |
+| "Robin, start teaching mode", "teaching mode", "teach me", "teach me something", "start a lesson" | asks "What should we learn?" on a card; the spoken (no wake word needed) or typed answer is the topic |
 | "Robin, teach me how to <skill>" | technique |
 | "Robin, quiz me on <topic>", "test me on …", "drill me on …" | facts (retrieval practice first) |
-| "Robin, teach me this code", "explain this code", "walk me through this file / function" | code (the front editor) |
+| "Robin, teach me this code", "explain this code", "walk me through this file / function", "explain this on the board" | code (the front editor) |
 | "Robin, mock interview for <role or topic>", "interview me for …" | interview |
 
 - "can you", "please", "let's" before the phrase are fine. The topic goes to the model in the user's spelling.
+- "… on the board" at the end still starts a lesson (the lesson draws on its own board), never drawing mode. "Explain the error" without "to me" stays a question for Look.
 - Stop: "stop the lesson" (also "end the lesson", "stop teaching", "stop the quiz", "end the interview"), with or without the wake word; "Robin, stop"; Esc three times within 1.2 s (twice is an everyday key in an editor or a vim mode); or the card's Stop button.
 - Pause: "pause" or "pause the lesson". Resume: "resume", "go on", "continue". An unanswered question card pauses the lesson after 10 minutes. A lesson paused for 30 minutes ends.
 - Skip: "skip", "skip this", "next question". The concept may then be left behind.

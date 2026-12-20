@@ -26,4 +26,5 @@ pub mod notify;
 pub mod monitor;
 pub mod guide;
 pub mod teach;
+pub mod contacts;
 pub mod remote;

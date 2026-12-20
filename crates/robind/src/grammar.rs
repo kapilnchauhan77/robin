@@ -100,6 +100,17 @@ pub fn parse(norm: &str) -> Option<Parsed> {
 /// when that app is installed.
 const APP_ALIASES: &[(&str, &str)] = &[("chase", "chess"), ("note", "notes")];
 
+/// Words that name a conversation, not an app: "open the Tako Mexican chat", "open Prashant's DM".
+const CONVERSATION_WORDS: &[&str] = &[
+    "chat", "chats", "channel", "channels", "dm", "dms", "conversation", "conversations", "thread", "threads", "group", "groups",
+    "message", "messages", "inbox",
+];
+
+/// The target names a chat, channel, DM, thread or group: only an exact app or site name may take it.
+pub fn names_conversation(target: &str) -> bool {
+    normalize(target).split_whitespace().any(|w| CONVERSATION_WORDS.contains(&w) || w == "his" || w == "her" || w == "their")
+}
+
 fn entry_resolved(verb: Verb, e: &crate::apps::AppEntry, exact: bool) -> Resolved {
     match verb {
         Verb::Open => Resolved::OpenApp { name: e.name.clone(), path: e.path.clone(), exact },
@@ -128,6 +139,11 @@ fn try_target(verb: Verb, target: &str, index: &AppIndex) -> Option<Resolved> {
     // ("Robin, quick note" must not quit Notes).
     if verb == Verb::Quit {
         return None;
+    }
+    // A chat, channel or message takes only an exact site name: never an alias, a prefix or a near miss of an app
+    // ("open message" is not Messages, "open the Tako Mexican chat" is a task).
+    if names_conversation(&target) {
+        return sites::lookup(&target).map(|(name, url)| Resolved::OpenUrl { name: name.into(), url: url.into(), exact: true });
     }
     // Words the recogniser returns for an installed app name. Never a run on a partial: not exact.
     if let Some(e) = APP_ALIASES.iter().find(|a| a.0 == target).and_then(|a| index.exact(a.1)) {
@@ -258,6 +274,21 @@ mod tests {
         assert!(run("quick calculation").is_none());
         assert!(run("open chrome").is_none()); // not a whole-name prefix: "google chrome"
         assert!(matches!(run("open google"), Some(Resolved::OpenApp { .. })));
+    }
+
+    #[test]
+    fn a_chat_or_channel_is_never_a_loose_app_match() {
+        let mut i = idx();
+        i = AppIndex::from_entries(i.entries().iter().cloned().chain([AppEntry::new("/System/Applications/Messages.app".into(), None)]).collect());
+        let mut r = |s: &str| parse(&normalize(s)).and_then(|p| resolve(&p, &mut i));
+        assert!(matches!(r("open messag"), Some(Resolved::OpenApp { exact: false, .. })), "a near miss still opens an app");
+        assert!(r("open message").is_none(), "not a near miss of Messages");
+        assert!(r("open calculator chat").is_none());
+        assert!(r("open the tako mexican group chat").is_none());
+        assert!(matches!(r("open messages"), Some(Resolved::OpenApp { exact: true, .. })));
+        assert!(names_conversation("prashant chat") && names_conversation("his chat") && !names_conversation("calculator"));
+        // an exact app name still opens
+        assert!(matches!(run("open calculator"), Some(Resolved::OpenApp { .. })));
     }
 
     #[test]

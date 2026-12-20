@@ -89,6 +89,8 @@ pub enum Mode {
 pub enum Hook {
     /// `socratic`: the start phrase asked for a Socratic mock interview.
     Start { kind: Kind, topic: String, socratic: bool },
+    /// "Robin, start teaching mode" with no topic: ask what to learn first.
+    AskTopic,
     /// The learner's answer, in their own spelling.
     Answer { text: String },
     Stop,
@@ -204,6 +206,8 @@ pub enum TOut {
     Progress { topic: String, shown: String, concept: String, verdict: Verdict, solid: bool },
     /// The user confirmed "forget my progress on <topic>" (`topic` is the key).
     Forget { topic: String, shown: String },
+    /// The answer to "What should we learn?": start a topic lesson on it.
+    StartTopic { topic: String },
 }
 
 // MARK: phrases
@@ -233,12 +237,26 @@ pub fn topic_key(topic: &str) -> String {
 /// A start phrase (wake word needed, the caller checks). `cmd`: normalised words after the wake word.
 /// The topic in the result is normalised; the caller puts it back in the user's spelling.
 pub fn start(cmd: &str) -> Option<Hook> {
+    // "Let's learn X" (the lead "lets" is stripped below, and "learn X" alone is too loose to start a lesson).
+    let lets_learn = cmd.trim().strip_prefix("lets learn ").map(|t| t.trim_start_matches("about ").trim().to_string());
     let c = strip_lead(cmd);
+    const ASK: &[&str] = &[
+        "start teaching mode", "teaching mode", "start the teaching mode", "turn on teaching mode", "use teaching mode", "teach me",
+        "teach me something", "start a lesson", "start teaching", "start teaching me", "lets learn", "learn something", "teach",
+    ];
+    if ASK.contains(&c) || cmd.trim() == "lets learn" {
+        return Some(Hook::AskTopic);
+    }
+    // "… on the board": a lesson that draws, not plain drawing.
+    let board = c.strip_suffix(" on the board").or_else(|| c.strip_suffix(" on the drawing board")).or_else(|| c.strip_suffix(" on a board"));
+    let c = board.unwrap_or(c);
     const CODE: &[&str] = &[
         "teach me this code", "explain this code", "walk me through this code", "teach me the code on screen", "teach me this file",
         "explain this file", "walk me through this file", "teach me this function", "explain this function", "walk me through this function",
+        "explain this code to me", "teach me this",
     ];
-    if CODE.contains(&c) {
+    // "Explain this" alone is a question for Look; on the board it is a lesson on what is in front.
+    if CODE.contains(&c) || (board.is_some() && matches!(c, "explain this" | "explain this to me" | "walk me through this")) {
         return Some(Hook::Start { kind: Kind::Code, topic: "the code on screen".into(), socratic: false });
     }
     let topic_after = |prefixes: &[&str]| prefixes.iter().find_map(|p| c.strip_prefix(p)).map(str::trim).filter(|t| !t.is_empty());
@@ -259,8 +277,20 @@ pub fn start(cmd: &str) -> Option<Hook> {
     if let Some(t) = topic_after(&["teach me how to ", "teach me how ", "help me learn how to "]) {
         return sized(t).then(|| Hook::Start { kind: Kind::Technique, topic: format!("how to {t}"), socratic: false });
     }
-    if let Some(t) = topic_after(&["teach me about ", "teach me ", "help me learn ", "help me understand ", "i want to learn about ", "i want to learn "]) {
+    // "Explain X to me" (the "to me" keeps "explain the error" a question for Look).
+    if let Some(t) = c.strip_prefix("explain ").and_then(|t| t.strip_suffix(" to me")).map(str::trim).filter(|t| !t.is_empty()) {
         return sized(t).then(|| Hook::Start { kind: Kind::Topic, topic: t.into(), socratic: false });
+    }
+    if let Some(t) = topic_after(&[
+        "teach me about ", "teach me ", "help me learn ", "help me understand ", "i want to learn about ", "i want to learn ",
+        "i want to understand ", "start a lesson on ", "start a lesson about ", "give me a lesson on ", "lesson on ", "lesson about ",
+        "use teaching mode for ", "use teaching mode on ", "teaching mode for ", "teaching mode on ", "start teaching mode for ",
+        "start teaching mode on ", "start teaching me ",
+    ])
+    .map(str::to_string)
+    .or(lets_learn)
+    {
+        return sized(&t).then_some(Hook::Start { kind: Kind::Topic, topic: t, socratic: false });
     }
     None
 }
@@ -845,6 +875,8 @@ pub struct Teach {
     escs: Vec<f64>,
     /// The home folder: a code lesson opens files only under it.
     home: String,
+    /// "What should we learn?" is up (its card id): the next answer is the topic.
+    topic_ask: Option<String>,
 }
 
 impl Default for Teach {
@@ -864,7 +896,7 @@ fn card(out: &mut Vec<TOut>, text: String) {
 
 impl Teach {
     pub fn new() -> Teach {
-        Teach { lesson: None, eval: false, next: 0, forget: None, escs: vec![], home: std::env::var("HOME").unwrap_or_default() }
+        Teach { lesson: None, eval: false, next: 0, forget: None, escs: vec![], home: std::env::var("HOME").unwrap_or_default(), topic_ask: None }
     }
 
     /// Eval runs drive the desktop alone: no lessons.
@@ -872,8 +904,13 @@ impl Teach {
         self.eval = on;
     }
 
+    /// While "What should we learn?" is up the next utterance is its answer, as for a lesson's question.
     pub fn mode(&self) -> Mode {
-        self.lesson.as_ref().map_or(Mode::Idle, Lesson::mode)
+        match (&self.lesson, &self.topic_ask) {
+            (Some(l), _) => l.mode(),
+            (None, Some(_)) => Mode::Waiting,
+            (None, None) => Mode::Idle,
+        }
     }
 
     /// A lesson runs (or is paused): unasked cards, Hands tasks and demos wait.
@@ -883,6 +920,7 @@ impl Teach {
 
     pub fn owns(&self, id: &str) -> bool {
         self.lesson.as_ref().is_some_and(|l| l.card.as_deref() == Some(id)) || self.forget.as_ref().is_some_and(|f| f.0 == id)
+            || self.topic_ask.as_deref() == Some(id)
     }
 
     pub fn owns_screen(&self, id: &str) -> bool {
@@ -904,6 +942,9 @@ impl Teach {
         }
         if self.lesson.is_some() {
             self.end(now, "replaced", &mut out);
+        }
+        if let Some(id) = self.topic_ask.take() {
+            out.push(TOut::Send(Outgoing::DismissChoice { id }));
         }
         self.next += 1;
         let id = format!("l{}", self.next);
@@ -961,6 +1002,42 @@ impl Teach {
         let mut out = vec![];
         match h {
             Hook::Start { .. } | Hook::Review => {}
+            Hook::AskTopic => {
+                if self.eval || self.lesson.is_some() {
+                    return out;
+                }
+                self.next += 1;
+                let id = format!("tt{}", self.next);
+                if let Some(old) = self.topic_ask.replace(id.clone()) {
+                    out.push(TOut::Send(Outgoing::DismissChoice { id: old }));
+                }
+                out.push(TOut::Send(Outgoing::LessonCard {
+                    id,
+                    text: "What should we learn? Say it, or type below.".into(),
+                    yes: String::new(),
+                    no: "Cancel".into(),
+                    ttl_ms: 60_000,
+                    keys: false,
+                    input: true,
+                    options: vec![],
+                }));
+                presence(&mut out, PresenceState::Listening, "What should we learn?");
+            }
+            Hook::Answer { text } if self.lesson.is_none() => {
+                if let Some(id) = self.topic_ask.take() {
+                    out.push(TOut::Send(Outgoing::DismissChoice { id }));
+                    let topic = cut(text, 120);
+                    if !topic.is_empty() {
+                        out.push(TOut::StartTopic { topic });
+                    }
+                }
+            }
+            Hook::Stop if self.lesson.is_none() => {
+                if let Some(id) = self.topic_ask.take() {
+                    out.push(TOut::Send(Outgoing::DismissChoice { id }));
+                    out.push(TOut::Send(Outgoing::Presence { state: PresenceState::Idle, label: None }));
+                }
+            }
             Hook::Forget { topic } => {
                 self.next += 1;
                 let id = format!("tf{}", self.next);
@@ -1421,6 +1498,14 @@ impl Teach {
     /// A click on the lesson card: an option, typed text, Stop, or the card going away. Or the forget card.
     pub fn on_choice(&mut self, now: f64, id: &str, ok: bool, option: Option<usize>, text: Option<&str>, why: Option<&str>) -> Vec<TOut> {
         let mut out = vec![];
+        if self.topic_ask.as_deref() == Some(id) {
+            self.topic_ask = None;
+            match text.map(str::trim).filter(|t| ok && !t.is_empty()) {
+                Some(t) => out.push(TOut::StartTopic { topic: cut(t, 120) }),
+                None => out.push(TOut::Send(Outgoing::Presence { state: PresenceState::Idle, label: None })),
+            }
+            return out;
+        }
         if let Some((fid, key, shown)) = self.forget.take() {
             if fid == id {
                 if ok {
@@ -1783,7 +1868,7 @@ mod tests {
         assert_eq!(start("mock interview for system design socratic"), Some(Hook::Start { kind: Kind::Interview, topic: "system design".into(), socratic: true }));
         assert!(matches!(start("teach me this code"), Some(Hook::Start { kind: Kind::Code, .. })));
         assert!(matches!(start("explain this code"), Some(Hook::Start { kind: Kind::Code, .. })));
-        assert_eq!(start("teach me"), None);
+        assert_eq!(start("teach me"), Some(Hook::AskTopic));
         assert_eq!(start("open safari"), None);
         assert_eq!(start("what is this"), None);
     }
@@ -2407,5 +2492,45 @@ mod tests {
         let ink = o.iter().find_map(|o| if let TOut::Send(Outgoing::Ink { marks, .. }) = o { Some(marks.clone()) } else { None }).unwrap();
         assert_eq!(ink.len(), 2);
         assert_eq!(ink[1].text.as_deref(), Some("there"));
+    }
+
+    #[test]
+    fn more_start_phrases_and_teaching_mode_asks_for_a_topic() {
+        let topic = |c: &str| match start(c) {
+            Some(Hook::Start { kind: Kind::Topic, topic, .. }) => Some(topic),
+            _ => None,
+        };
+        for c in ["start teaching mode", "teaching mode", "teach me something", "lets learn", "start a lesson", "can you start teaching mode"] {
+            assert_eq!(start(c), Some(Hook::AskTopic), "{c}");
+        }
+        assert_eq!(topic("lets learn rust lifetimes").as_deref(), Some("rust lifetimes"));
+        assert_eq!(topic("explain closures to me").as_deref(), Some("closures"));
+        assert_eq!(topic("i want to understand tcp").as_deref(), Some("tcp"));
+        assert_eq!(topic("start a lesson on graphs").as_deref(), Some("graphs"));
+        assert_eq!(topic("lesson on sql joins").as_deref(), Some("sql joins"));
+        assert_eq!(topic("use teaching mode for kafka").as_deref(), Some("kafka"));
+        assert_eq!(topic("teach me rust on the board").as_deref(), Some("rust"));
+        assert!(matches!(start("explain this on the board"), Some(Hook::Start { kind: Kind::Code, .. })));
+        // Questions about the screen stay with Look.
+        assert_eq!(start("explain the error"), None);
+        assert_eq!(start("explain this"), None);
+        assert_eq!(start("learn this shortcut"), None);
+        // The topic is asked on a card; the next answer starts the lesson.
+        let mut t = Teach::new();
+        let o = t.on_hook(0.0, &Hook::AskTopic);
+        let (id, text) = lesson_card(&o).unwrap();
+        assert!(text.starts_with("What should we learn?"));
+        assert_eq!(t.mode(), Mode::Waiting);
+        assert!(t.owns(&id));
+        assert_eq!(t.on_hook(10.0, &Hook::Answer { text: "Rust lifetimes".into() }).last(), Some(&TOut::StartTopic { topic: "Rust lifetimes".into() }));
+        assert_eq!(t.mode(), Mode::Idle);
+        // Typed on the card; or cancelled.
+        let o = t.on_hook(20.0, &Hook::AskTopic);
+        let id = lesson_card(&o).unwrap().0;
+        assert_eq!(t.on_choice(30.0, &id, true, None, Some("graphs"), None), vec![TOut::StartTopic { topic: "graphs".into() }]);
+        let o = t.on_hook(40.0, &Hook::AskTopic);
+        let id = lesson_card(&o).unwrap().0;
+        assert!(!t.on_choice(50.0, &id, false, None, None, Some("timeout")).iter().any(|x| matches!(x, TOut::StartTopic { .. })));
+        assert_eq!(t.mode(), Mode::Idle);
     }
 }

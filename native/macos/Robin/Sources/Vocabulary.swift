@@ -17,7 +17,8 @@ enum Vocabulary {
         // "Robyn" and "could/quick/quiz" for "quit" far less often (6 voices, 10 commands each).
         var out = ["Robin", "Hey Robin", "Okay Robin", "Robin, open", "Robin, quit", "Robin, launch", "Robin, close",
                    "Robin, summarise my unread mail", "unread mail", "unread email", "Robin, create an issue",
-                   "create an issue", "issue titled", "my Robin repo"]
+                   "create an issue", "issue titled", "my Robin repo", "teaching mode", "teach me",
+                   "Robin, start teaching mode", "Robin, teach me", "quiz me on", "mock interview"]
         var seen: Set<String> = ["robin"]
         for d in dirs {
             for n in (try? fm.contentsOfDirectory(atPath: d)) ?? [] where n.hasSuffix(".app") {

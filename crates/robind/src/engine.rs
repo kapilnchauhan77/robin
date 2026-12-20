@@ -16,6 +16,8 @@ pub const PENDING_TIMEOUT_MS: f64 = 30_000.0;
 const EPS: f64 = 0.5;
 /// How long an error label stays up.
 const ERROR_MS: f64 = 2500.0;
+/// A correction ("no, it's right there") re-plans the last task for this long after it started.
+const CORRECTION_MS: f64 = 5.0 * 60_000.0;
 
 fn title_case(s: &str) -> String {
     s.split_whitespace()
@@ -56,6 +58,8 @@ pub enum Out {
     /// A timeline row for memory (P5): `kind` (`action`, `task`), `app` (an action kind or outcome) and a hash.
     /// Never raw text.
     Timeline { kind: &'static str, app: String, detail_hash: String },
+    /// "Robin, forget Prashant": the name as said, for a confirmation card (contacts.rs).
+    ForgetContact { name: String },
 }
 
 struct Utt {
@@ -133,6 +137,10 @@ pub struct Engine {
     guide: crate::guide::Mode,
     /// A lesson runs (teach.rs): its answers need no wake word.
     teach: crate::teach::Mode,
+    /// People and chats the user talks with (contacts.rs), normalised: "open Prashant" is a chat, not an app.
+    known_names: Vec<String>,
+    /// When the last task started: a correction ("no, it's right there") soon after goes to a new plan (G4).
+    last_task_at: Option<f64>,
 }
 
 /// What Robin can do now: said when a final text for Robin asks for nothing it knows.
@@ -304,7 +312,7 @@ impl Engine {
             index, utt: None, max_utt: None, follow: Follow::default(), idle_at: None, pending: HashMap::new(),
             finished: Vec::new(), next_id: 0, wake_follow_until: None, look_busy: false, drawing: false,
             board_labels: Vec::new(), talk_chain: 0, hands: crate::hands::Mode::Idle,
-            notify_follow: false, guide: crate::guide::Mode::Idle, teach: crate::teach::Mode::Idle,
+            notify_follow: false, guide: crate::guide::Mode::Idle, teach: crate::teach::Mode::Idle, known_names: vec![], last_task_at: None,
         }
     }
 
@@ -316,6 +324,11 @@ impl Engine {
     /// What the demo guide runner is doing: its short replies need no wake word while it waits or is paused.
     pub fn set_guide(&mut self, mode: crate::guide::Mode) {
         self.guide = mode;
+    }
+
+    /// The names of people and chats the user talks with (normalised), from contacts.rs.
+    pub fn set_known_names(&mut self, names: Vec<String>) {
+        self.known_names = names;
     }
 
     /// What the lesson is doing: while it is not idle or paused, the next final utterance is the learner's answer.
@@ -458,7 +471,13 @@ impl Engine {
             });
         }
         let norm = normalize(&t.text);
-        let wake_rest = find_wake(&t.text);
+        // "Open his chat, Robin": the name at the end counts when the rest is a command or a correction (G4).
+        let wake_rest = find_wake(&t.text).or_else(|| {
+            let r = crate::attention::trailing_wake(&t.text).filter(|_| t.is_final && !tells_about_robin(&t.text))?;
+            let ok = grammar::parse(&r).is_some() || crate::hands::task_goal(&r, true).is_some() || crate::teach::start(&r).is_some()
+                || (crate::attention::is_correction(&r) && self.last_task_at.is_some_and(|at| now - at <= CORRECTION_MS));
+            ok.then_some(r)
+        });
         // The window may open while the speaker is already talking (Robin answered mid-sentence): an utterance that
         // overlaps it counts as in it.
         let (open_now, talking_now) = (self.follow.is_open(now), self.follow.is_talking(now));
@@ -492,6 +511,7 @@ impl Engine {
         // Hands (docs/HANDS.md 1.1): a final utterance for Robin that starts with a task verb, when the grammar,
         // Look (a question) and the drawing did not take it. Without the wake word (follow-up window or
         // conversation) the verb must come first and no question may be running.
+        let mut open_goal = false;
         let task = {
             let u = self.utt.as_ref().unwrap();
             let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
@@ -502,9 +522,33 @@ impl Engine {
             let eligible = t.is_final && !self.drawing && self.teach == crate::teach::Mode::Idle && board.is_none() && !u.acted && !u.about_robin && (named || window)
                 && !question && !crate::look::is_dismissal(&cmd) && !diagram_talk(&cmd) && !is_restart(&cmd)
                 && crate::diagram::trigger::parse(&cmd).is_none();
-            match eligible.then(|| crate::hands::task_goal(&cmd, named)).flatten() {
+            let task = match eligible.then(|| crate::hands::task_goal(&cmd, named)).flatten() {
                 Some(_) if grammar::parse(&cmd).and_then(|p| grammar::resolve(&p, &mut self.index)).is_some() => None,
                 g => g,
+            };
+            // "Robin, open the Tako Mexican chat", "Robin, open Prashant": not an app, so a task finds it (G1).
+            let open_target = t.is_final && named && !self.drawing && self.teach == crate::teach::Mode::Idle && board.is_none() && !u.acted
+                && !u.about_robin && task.is_none() && crate::diagram::trigger::parse(&cmd).is_none()
+                && grammar::parse(&cmd).is_some_and(|p| {
+                    p.verb == grammar::Verb::Open
+                        && match grammar::resolve(&p, &mut self.index) {
+                            None => true,
+                            Some(r) => !r.is_exact() && p.targets.iter().any(|t| self.known_names.iter().any(|n| t.split_whitespace().any(|w| n.split_whitespace().any(|x| x == w)))),
+                        }
+                });
+            // "No, it's right there": soon after a task, with the name or in the follow-up window, a new plan with
+            // the previous task as context (hands.rs passes it to the planner).
+            let correction = t.is_final && (named || u.follow_ok || u.talking) && !self.drawing && self.teach == crate::teach::Mode::Idle
+                && board.is_none() && !u.acted && !u.about_robin && task.is_none()
+                && self.last_task_at.is_some_and(|at| now - at <= CORRECTION_MS) && crate::attention::is_correction(&cmd);
+            if open_target {
+                open_goal = true;
+                Some(cmd.trim_start_matches("please ").to_string())
+            } else if correction {
+                open_goal = true;
+                Some(cmd.clone())
+            } else {
+                task
             }
         };
         let u = self.utt.as_mut().unwrap();
@@ -525,7 +569,7 @@ impl Engine {
             let own = |c: &str| crate::hands::raw_goal(&t.text, c);
             let busy = self.hands != crate::hands::Mode::Idle || self.guide != crate::guide::Mode::Idle;
             let hook = match (named, teach::start(&cmd)) {
-                (true, Some(TH::Start { .. })) if busy => {
+                (true, Some(TH::Start { .. } | TH::AskTopic)) if busy => {
                     u.acted = true;
                     u.for_robin = true;
                     u.final_seen = true;
@@ -537,6 +581,7 @@ impl Engine {
                     let topic = if kind == teach::Kind::Code { topic } else { own(&topic) };
                     Some(TH::Start { kind, topic, socratic })
                 }
+                (true, Some(TH::AskTopic)) => Some(TH::AskTopic),
                 _ if named && teach::is_review(&cmd) => Some(TH::Review),
                 _ => match teach::forget(&cmd).filter(|_| named) {
                     Some(topic) => Some(TH::Forget { topic: own(&topic) }),
@@ -554,6 +599,18 @@ impl Engine {
                 u.final_seen = true;
                 self.idle_at = None;
                 out.push(Out::Teach(h));
+                self.close_utt(now, &mut out);
+                return out;
+            }
+        }
+        // "Robin, forget Prashant" (G2): the remembered conversations with that name, after a click-only card.
+        if t.is_final && !u.acted && !u.about_robin && !self.drawing && self.teach == crate::teach::Mode::Idle && wake_rest.is_some() {
+            if let Some(name) = wake_rest.as_deref().and_then(crate::contacts::forget_cmd) {
+                u.acted = true;
+                u.for_robin = true;
+                u.final_seen = true;
+                self.idle_at = None;
+                out.push(Out::ForgetContact { name: crate::hands::raw_goal(&t.text, &name) });
                 self.close_utt(now, &mut out);
                 return out;
             }
@@ -746,6 +803,7 @@ impl Engine {
                 // Without the wake word only low-risk commands may run, so a medium-risk one is not a candidate.
                 let resolved = grammar::parse(&cmd)
                     .and_then(|p| grammar::resolve(&p, &mut self.index))
+                    .filter(|_| !open_goal)
                     .filter(|c| woke || safety::risk_of(c.kind()) == Risk::Low)
                     .filter(|_| diagram.is_none() && board.is_none());
                 // The recogniser sometimes glues a stray fragment onto the last word ("calculatorcul") and then
@@ -831,6 +889,7 @@ impl Engine {
             self.talk_chain = 0;
             self.idle_at = None;
             let goal = crate::hands::raw_goal(&t.text, &goal);
+            self.last_task_at = Some(now);
             out.push(Out::Hands(crate::hands::Hook::Start { utt: u.id, goal, speech_end: t.t_speech_end, trust: Default::default() }));
         } else if open && crate::look::is_dismissal(&said) {
             // "Robin, thanks" / "Robin, stop it": clear what is on screen, take no screenshot.
@@ -1324,7 +1383,7 @@ mod tests {
     #[test]
     fn no_match_is_idle_after_final() {
         let mut e = eng();
-        let o = e.on_transcript(0.0, &tr(1, "Robin, open calculatorcul", true, Some(0.0), 0.0));
+        let o = e.on_transcript(0.0, &tr(1, "Robin, quit calculatorcul", true, Some(0.0), 0.0));
         assert!(actions(&o).is_empty());
         assert_eq!(states(&o), vec![PresenceState::Listening, PresenceState::Idle, PresenceState::Error]);
     }
@@ -1380,17 +1439,80 @@ mod tests {
     }
 
     #[test]
-    fn unknown_target_shows_error_then_idle() {
+    fn unknown_quit_target_shows_error_then_idle() {
         let mut e = eng();
-        let o = e.on_transcript(0.0, &tr(1, "Robin, open Frobnicator.", true, None, 0.0));
+        let o = e.on_transcript(0.0, &tr(1, "Robin, quit Frobnicator.", true, None, 0.0));
         assert!(actions(&o).is_empty());
         assert_eq!(last_presence(&o), (PresenceState::Error, Some("No app called Frobnicator".into())));
         assert!(states(&e.tick(2400.0)).is_empty());
         assert_eq!(states(&e.tick(2500.0)), vec![PresenceState::Idle]);
         // long names fit in 40 chars
-        let o = e.on_transcript(10_000.0, &tr(2, "Robin, open the extremely long unknown application name here", true, None, 10_000.0));
+        let o = e.on_transcript(10_000.0, &tr(2, "Robin, quit the extremely long unknown application name here", true, None, 10_000.0));
         let (_, l) = last_presence(&o);
         assert!(l.unwrap().chars().count() <= 40);
+    }
+
+    #[test]
+    fn forget_a_name_asks_the_daemon_and_nothing_else_acts() {
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "Robin, forget Prashant.", true, Some(0.0), 0.0));
+        assert!(o.iter().any(|x| matches!(x, Out::ForgetContact { name } if name == "Prashant")), "{o:?}");
+        assert!(o.iter().all(|x| !matches!(x, Out::Hands(_) | Out::Look(_) | Out::Teach(_))));
+        assert!(audits(&o).iter().all(|v| !v.to_string().to_lowercase().contains("prashant")), "no names in audit");
+        let o = e.on_transcript(1000.0, &tr(2, "Robin, forget my progress on Rust.", true, Some(1000.0), 1000.0));
+        assert!(!o.iter().any(|x| matches!(x, Out::ForgetContact { .. })));
+    }
+
+    #[test]
+    fn the_name_at_the_end_and_corrections_after_a_task() {
+        // The live traces.
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "open his chat Robin, open his chat", true, Some(0.0), 0.0));
+        assert_eq!(goal(&o).as_deref(), Some("open his chat"));
+        let o = e.on_transcript(30_000.0, &tr(2, "No, Mexican is right there on the screen, Robin.", true, Some(30_000.0), 30_000.0));
+        assert_eq!(goal(&o).as_deref(), Some("No, Mexican is right there on the screen"));
+        // In the follow-up window a correction needs no name.
+        let o = e.on_transcript(32_000.0, &tr(3, "No, the one at the top.", true, Some(32_000.0), 32_000.0));
+        assert_eq!(goal(&o).as_deref(), Some("No, the one at the top"));
+        // Talk that ends with the name is not a command; a correction long after a task is not one either.
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "I had lunch with Robin.", true, Some(0.0), 0.0));
+        assert!(goal(&o).is_none() && actions(&o).is_empty());
+        let o = e.on_transcript(1000.0, &tr(2, "No, it was great, Robin.", true, Some(1000.0), 1000.0));
+        assert!(o.iter().all(|x| !matches!(x, Out::Hands(_) | Out::Look(_))), "{o:?}");
+        // The name at the end still runs an app command.
+        let o = e.on_transcript(20_000.0, &tr(3, "open Calculator, Robin", true, Some(20_000.0), 20_000.0));
+        assert_eq!(actions(&o).len(), 1);
+    }
+
+    #[test]
+    fn open_a_chat_or_unknown_name_goes_to_a_task_not_nowhere() {
+        // The live traces: each of these was dropped as no_app.
+        for (n, line) in ["Robin, open Tako Mexican chat.", "Robin, open Tako Mexican na group chat.", "Robin open Prashant chat.", "Robin open his chat.", "Robin, open Frobnicator."].iter().enumerate() {
+            let mut e = eng();
+            let o = e.on_transcript(n as f64, &tr(1, line, true, Some(0.0), 0.0));
+            assert!(actions(&o).is_empty(), "{line}");
+            let g = goal(&o).unwrap_or_else(|| panic!("{line}"));
+            assert!(g.starts_with("open"), "{g}");
+        }
+        // The user's spelling is kept.
+        let mut e = eng();
+        assert_eq!(goal(&e.on_transcript(0.0, &tr(1, "Robin, open Tako Mexican chat.", true, Some(0.0), 0.0))).as_deref(), Some("open Tako Mexican chat"));
+        // A known person: even a loose app match ("Tako" is a prefix of Tako Pay) does not take it; an exact app
+        // still opens at once.
+        let apps = || AppIndex::from_entries(vec![
+            AppEntry::new("/System/Applications/Calculator.app".into(), Some("com.apple.calculator")),
+            AppEntry::new("/Applications/Tako Pay.app".into(), None),
+        ]);
+        let mut e = Engine::new(apps());
+        assert_eq!(actions(&e.on_transcript(0.0, &tr(1, "Robin, open Tako.", true, Some(0.0), 0.0))).len(), 1, "unknown name: the app");
+        let mut e = Engine::new(apps());
+        e.set_known_names(vec!["tako mexican".into()]);
+        let o = e.on_transcript(0.0, &tr(1, "Robin, open Tako.", true, Some(0.0), 0.0));
+        assert!(actions(&o).is_empty() && goal(&o).as_deref() == Some("open Tako"), "{o:?}");
+        let o = e.on_transcript(1000.0, &tr(2, "Robin, open Calculator.", true, Some(1000.0), 1000.0));
+        assert_eq!(actions(&o).len(), 1);
+        assert!(goal(&o).is_none());
     }
 
     #[test]
@@ -1669,7 +1791,7 @@ mod tests {
         assert_eq!(audits(&o)[0]["reason"], "not_addressed");
         assert_eq!(audits(&o)[0]["woke"], false);
         assert!(audits(&o)[0].get("text").is_none());
-        let o = e.on_transcript(5000.0, &tr(2, "Robin, open Frobnicator.", true, None, 5000.0));
+        let o = e.on_transcript(5000.0, &tr(2, "Robin, quit Frobnicator.", true, None, 5000.0));
         assert_eq!(audits(&o)[0]["reason"], "no_app");
         assert_eq!(audits(&o)[0]["woke"], true);
     }
@@ -2339,6 +2461,24 @@ mod tests {
         e.set_teach(Mode::Idle);
         assert!(teach_hooks(&e.on_transcript(7000.0, &tr(9, "The owner frees it.", true, Some(7000.0), 7000.0))).is_empty());
         assert!(goal(&e.on_transcript(8000.0, &tr(10, "Robin, delete the reference.", true, Some(8000.0), 8000.0))).is_some());
+    }
+
+    #[test]
+    fn teaching_mode_phrases_start_a_lesson_not_the_drawing() {
+        use crate::teach::{Hook as T, Kind};
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "Robin, start teaching mode.", true, Some(0.0), 0.0));
+        assert_eq!(teach_hooks(&o), vec![&T::AskTopic]);
+        assert!(!o.iter().any(|x| matches!(x, Out::Diagram(_))));
+        let o = e.on_transcript(1000.0, &tr(2, "Robin, explain this on the board.", true, Some(1000.0), 1000.0));
+        assert!(matches!(teach_hooks(&o)[..], [T::Start { kind: Kind::Code, .. }]));
+        assert!(!o.iter().any(|x| matches!(x, Out::Diagram(_))));
+        let o = e.on_transcript(2000.0, &tr(3, "Robin, let's learn Kafka.", true, Some(2000.0), 2000.0));
+        assert_eq!(teach_hooks(&o), vec![&T::Start { kind: Kind::Topic, topic: "Kafka".into(), socratic: false }]);
+        // The topic card is up: the answer needs no wake word.
+        e.set_teach(crate::teach::Mode::Waiting);
+        let o = e.on_transcript(3000.0, &tr(4, "Rust lifetimes.", true, Some(3000.0), 3000.0));
+        assert_eq!(teach_hooks(&o), vec![&T::Answer { text: "Rust lifetimes".into() }]);
     }
 
     #[test]

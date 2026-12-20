@@ -588,6 +588,15 @@ fn window_title(sc: &Screen) -> String {
         .unwrap_or_default()
 }
 
+/// Roles that act when pressed. A guide step may press one it names without the OK; a group or window never counts.
+fn is_control(role: &str) -> bool {
+    matches!(
+        role,
+        "AXButton" | "AXMenuItem" | "AXMenuBarItem" | "AXMenuButton" | "AXPopUpButton" | "AXCheckBox" | "AXRadioButton"
+            | "AXLink" | "AXTab" | "AXDisclosureTriangle" | "AXSwitch" | "AXToolbarButton"
+    )
+}
+
 fn target(e: &Element) -> Target<'_> {
     Target { role: &e.role, label: &e.label, secure: e.secure }
 }
@@ -1040,6 +1049,7 @@ impl Hands {
             None => None,
         };
         let mut label = el.map(|e| e.label.clone()).unwrap_or_default();
+        let mut control = el.is_some_and(|e| is_control(&e.role));
         let mut at = el.map(|e| center(e.frame));
         let mut wire = json!({"kind": action.kind()});
         // What the action would do, in the words a rules.md line uses.
@@ -1084,6 +1094,7 @@ impl Hands {
                 if let Some(h) = hit {
                     label = h.label.clone();
                 }
+                control = hit.is_some_and(|h| is_control(&h.role));
                 class = hit.and_then(|h| safety::press_class(&target(h), &window));
                 at = Some((gx, gy));
                 wire["x"] = json!((gx * 10.0).round() / 10.0);
@@ -1137,7 +1148,8 @@ impl Hands {
         let verdict = match verdict {
             Verdict::Allow if t.tainted && carries_text => Verdict::Ask(Why::Provenance),
             // A goal Robin read (a notification) or a guide's step: only what that trust allows runs without the OK.
-            Verdict::Allow if !t.trust.allows(&action, &label, &t.goal) => Verdict::Ask(Why::Provenance),
+            // Guide trust names a control: a container that lends its name to a point does not count.
+            Verdict::Allow if !t.trust.allows(&action, if control || !matches!(action, Action::Press { .. } | Action::Click { .. }) { &label } else { "" }, &t.goal) => Verdict::Ask(Why::Provenance),
             v => v,
         };
         let sig = match &action {
@@ -1999,9 +2011,13 @@ mod tests {
 
     /// The first plan of a task with `goal` and `trust`, answered with `answer`: whether it acted at once.
     fn acts_at_once(goal: &str, trust: Trust, answer: &str) -> bool {
+        acts_at_once_on(goal, trust, answer, std_els())
+    }
+
+    fn acts_at_once_on(goal: &str, trust: Trust, answer: &str, els: Vec<Element>) -> bool {
         let mut h = hands();
         let o = h.on_hook(0.0, &Hook::Start { utt: 0, goal: goal.into(), speech_end: None, trust });
-        h.on_screen(50.0, &screen(&cap(&o), std_els()));
+        h.on_screen(50.0, &screen(&cap(&o), els));
         let j = h.take_jobs().pop().unwrap();
         let o = h.on_model_done(100.0, &j.id, j.attempt, Ok(answer.into()));
         assert!(act(&o).is_some() || h.mode() == Mode::Waiting, "{goal}: {answer}");
@@ -2044,6 +2060,22 @@ mod tests {
         assert!(!acts_at_once("Open https://example.com in the browser", Trust::Guide, OPEN_URL));
         // Send named in the step still waits: the consequential rule holds.
         assert!(!acts_at_once("Click Send", Trust::Guide, r#"{"action":{"kind":"press","el":"e1"}}"#));
+    }
+
+    #[test]
+    fn a_guide_click_needs_a_named_control_not_a_container() {
+        // The real Bold button is missing from the snapshot: a group named Bold lends its name to the point.
+        let group = || vec![el("e2", "AXGroup", "Bold", 200.0, 10.0)];
+        assert!(!acts_at_once_on("Click Bold", Trust::Guide, CLICK_BOLD, group()), "coordinate inside a named group");
+        assert!(!acts_at_once_on("Click Bold", Trust::Guide, PRESS_BOLD, group()), "press by id on a group");
+        assert!(!acts_at_once_on("Click Bold", Trust::Guide, r#"{"action":{"kind":"click","el":"e2","x":260,"y":40}}"#, group()));
+        // Text inside the control is smaller than it: another element is smaller there.
+        let mut els = std_els();
+        els.push(Element { frame: Rect { x: 210.0, y: 12.0, w: 20.0, h: 10.0 }, ..el("e5", "AXStaticText", "Bold", 210.0, 12.0) });
+        assert!(!acts_at_once_on("Click Bold", Trust::Guide, CLICK_BOLD, els));
+        // A named control still runs, and the user's own trust is unchanged.
+        assert!(acts_at_once_on("Click Bold", Trust::Guide, CLICK_BOLD, vec![el("e2", "AXButton", "Bold", 200.0, 10.0)]));
+        assert!(acts_at_once_on("Click Bold", Trust::User, CLICK_BOLD, group()));
     }
 
     fn choice_id(o: &[Out]) -> Option<String> {

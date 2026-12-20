@@ -895,7 +895,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let r = b.notify.tick(now_ms(), &g);
                 outs.extend(b.notify_outs(r));
                 let nt = b.hands.next_task_id();
-                outs.extend(b.guide.tick(now_ms(), &nt));
+                let hands_busy = b.hands_busy();
+                outs.extend(b.guide.tick(now_ms(), hands_busy, &nt));
                 flush(outs, &client, &mut audit, &mut b, &dg);
             }
             ev = ev_rx.recv() => {

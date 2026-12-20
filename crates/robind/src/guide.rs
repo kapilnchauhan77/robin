@@ -510,8 +510,7 @@ impl Guides {
     pub fn show_queued(&mut self, now: f64, busy: bool) -> Vec<Out> {
         let mut out = vec![];
         let Some((since, for_guide)) = self.queued.clone() else { return out };
-        // The guide it was for is gone (replaced by another): drop it.
-        if now >= since + WAIT_MAX_MS || self.latest.as_ref().is_none_or(|g| g.id != for_guide) {
+        if now >= since + WAIT_MAX_MS || self.latest.is_none() {
             self.queued = None;
             return out;
         }
@@ -524,6 +523,12 @@ impl Guides {
             return out;
         }
         self.queued = None;
+        // Another guide became the latest since the request: it was not asked for, so say so instead of offering it.
+        if self.latest.as_ref().is_some_and(|g| g.id != for_guide) {
+            let title: String = self.latest.as_ref().map_or(String::new(), |g| g.title.chars().take(60).collect());
+            card(&mut out, format!("The demo changed; say run the demo to start {title}"));
+            return out;
+        }
         let Some(g) = &self.latest else { return out };
         self.next += 1;
         let id = format!("gd{}", self.next);
@@ -757,6 +762,11 @@ impl Guides {
             }
             return out;
         }
+        // The user's own request replaced the step's task: pause on this step, it did not fail.
+        if why == "replaced" {
+            self.pause_for_user(now, i, &mut out);
+            return out;
+        }
         // Esc twice or "Robin, stop" said to the task ends the whole demo.
         if why == "esc" || why == "user" {
             r.results[i] = Some((StepEnd::Failed, now - r.step_start));
@@ -792,7 +802,8 @@ impl Guides {
         out
     }
 
-    pub fn tick(&mut self, now: f64, next_task: &str) -> Vec<Out> {
+    /// `hands_busy`: a Hands task or its approval is up. While no step's task runs, it is the user's own request.
+    pub fn tick(&mut self, now: f64, hands_busy: bool, next_task: &str) -> Vec<Out> {
         let mut out = vec![];
         self.expire_offer(now);
         let Some(r) = self.run.as_mut() else { return out };
@@ -806,10 +817,23 @@ impl Guides {
         }
         if let Some(Phase::Showing { until }) = self.run.as_ref().map(|r| &r.phase) {
             if now >= *until {
-                self.act(now, next_task, &mut out);
+                if hands_busy {
+                    // The user started their own task during the dwell: never replace it with the step's.
+                    self.pause_for_user(now, self.run.as_ref().map_or(0, |r| r.i), &mut out);
+                } else {
+                    self.act(now, next_task, &mut out);
+                }
             }
         }
         out
+    }
+
+    /// Pauses the demo at step `resume` because Robin is doing the user's own request. "Next" runs the step then.
+    fn pause_for_user(&mut self, now: f64, resume: usize, out: &mut Vec<Out>) {
+        let Some(r) = self.run.as_mut() else { return };
+        r.phase = Phase::Paused { since: now, failed: false, resume };
+        card(out, "Demo paused while Robin does your request. Say next to go on.".into());
+        presence(out, PresenceState::Heard, "Demo paused. Say \u{201C}next\u{201D}");
     }
 
     fn step_audit(&self, _now: f64, out: &mut Vec<Out>) {
@@ -978,8 +1002,8 @@ mod tests {
         let o = gd.on_screen(1100.0, &Screen { id: cap, elements: els, ..Default::default() });
         let ink = o.iter().find_map(|x| if let Out::Send(Outgoing::Ink { marks, .. }) = x { Some(marks.clone()) } else { None }).unwrap();
         assert_eq!((ink[0].x, ink[0].y), (10.0, 20.0), "the exact label wins");
-        assert!(gd.tick(1200.0, "h2").is_empty());
-        let o = gd.tick(1100.0 + DWELL_MAX_MS, "h2");
+        assert!(gd.tick(1200.0, false, "h2").is_empty());
+        let o = gd.tick(1100.0 + DWELL_MAX_MS, false, "h2");
         assert_eq!(goal(&o).as_deref(), Some("Open Settings > Billing"));
         // Step 3 has wait: next.
         let o = gd.on_audit(9000.0, &done("h2"), "h3");
@@ -1061,7 +1085,7 @@ mod tests {
         let id = o.iter().find_map(|x| if let Out::Send(Outgoing::AmbientCard { id, text, keys: false, .. }) = x { assert_eq!(text, "Run demo: Tour?"); Some(id.clone()) } else { None }).unwrap();
         assert!(gd.owns(&id) && gd.showing());
         // Never answered (the app went away): after its time it no longer holds other cards back.
-        gd.tick(OFFER_TTL_MS as f64 + OFFER_GRACE_MS, "h1");
+        gd.tick(OFFER_TTL_MS as f64 + OFFER_GRACE_MS, false, "h1");
         assert!(!gd.showing());
         let id = run_card(&gd.load(1.0, parse("# Tour\n1. Click A\n").unwrap(), true, false)).unwrap();
         assert_eq!(goal(&gd.on_choice(10.0, &id, true, false, "h1")).as_deref(), Some("Click A"));
@@ -1133,8 +1157,33 @@ mod tests {
         gd.load(0.0, parse("# Alpha\n1. Click A\n").unwrap(), false, false);
         assert!(gd.on_hook(1.0, &Hook::Run, true, "h1").is_empty());
         gd.load(2.0, parse("# Beta\n1. Click B\n").unwrap(), false, false);
-        assert!(gd.show_queued(3.0, false).is_empty(), "queued for A, A is gone");
-        assert!(gd.show_queued(4.0, false).is_empty());
+        assert!(gd.show_queued(3.0, true).is_empty(), "no card over a busy Robin");
+        let o = gd.show_queued(3.0, false);
+        assert!(run_card(&o).is_none(), "B was not asked for");
+        assert_eq!(cards(&o), vec!["The demo changed; say run the demo to start Beta"]);
+        assert!(gd.show_queued(4.0, false).is_empty(), "said once");
+    }
+
+    #[test]
+    fn a_users_own_task_during_the_dwell_pauses_the_demo() {
+        let (mut gd, _) = start("# T\n1. Click A\n2. Click B\n   say: Talking point.\n");
+        gd.on_audit(1000.0, &done("h1"), "h2");
+        let o = gd.tick(1000.0 + DWELL_MAX_MS, true, "h2");
+        assert!(goal(&o).is_none(), "the step must not replace the user's task");
+        assert_eq!(cards(&o), vec!["Demo paused while Robin does your request. Say next to go on."]);
+        assert_eq!(gd.mode(), Mode::Paused);
+        gd.on_hook(9000.0, &Hook::Next, false, "h3");
+        assert_eq!(goal(&gd.tick(9000.0 + DWELL_MAX_MS, false, "h3")).as_deref(), Some("Click B"));
+    }
+
+    #[test]
+    fn a_users_task_replacing_a_step_pauses_it_without_failing() {
+        let (mut gd, _) = start("# T\n1. Click A\n2. Click B\n");
+        let o = gd.on_audit(1000.0, &json!({"kind": "task", "id": "h1", "ended": "stopped", "why": "replaced"}), "h2");
+        assert_eq!(cards(&o), vec!["Demo paused while Robin does your request. Say next to go on."]);
+        assert_eq!(gd.mode(), Mode::Paused);
+        assert!(audits(&o).iter().all(|a| a["kind"] != "guide_step"), "not counted as a failed step");
+        assert_eq!(goal(&gd.on_hook(2000.0, &Hook::Next, false, "h3")).as_deref(), Some("Click A"));
     }
 
     #[test]
@@ -1198,8 +1247,8 @@ mod tests {
         all.extend(gd.on_hook(0.0, &Hook::Run, false, "h1"));
         all.extend(gd.on_audit(1.0, &done("h1"), "h2"));
         all.extend(gd.on_audit(2.0, &done("h2"), "h3"));
-        all.extend(gd.tick(3.0 + GLANCE_WAIT_MS + DWELL_MAX_MS, "h3"));
-        all.extend(gd.tick(4.0 + GLANCE_WAIT_MS + DWELL_MAX_MS, "h3"));
+        all.extend(gd.tick(3.0 + GLANCE_WAIT_MS + DWELL_MAX_MS, false, "h3"));
+        all.extend(gd.tick(4.0 + GLANCE_WAIT_MS + DWELL_MAX_MS, false, "h3"));
         all.extend(gd.on_audit(20_000.0, &json!({"kind": "task", "id": "h3", "ended": "failed", "why": "gave_up"}), "h4"));
         all.extend(gd.on_hook(21_000.0, &Hook::Stop, false, "h4"));
         let a = audits(&all);

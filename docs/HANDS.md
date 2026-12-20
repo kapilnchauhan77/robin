@@ -83,7 +83,7 @@ Trust (`hands::Trust`, set by who wrote the goal) adds to these rules, never rem
 
 - `user`: the user's own words (voice, the phone, an accepted suggestion). The rules above only.
 - `untrusted`: a goal built from notification text ("Robin, do it" after a summary). Every action except `focus`, `scroll` and `wait` needs the OK.
-- `guide`: a demo guide step (docs/GUIDES.md), run only after the user said yes to the demo. A `press` or `click` on an element whose label the goal names as whole words, and `open_app` of an app the goal names, run without the OK when the rules above allow them. Every other action except `focus`, `scroll` and `wait` needs the OK.
+- `guide`: a demo guide step (docs/GUIDES.md), run only after the user said yes to the demo. A `press` or `click` on a control (button, menu item, checkbox, radio button, tab, link and the like, never a group, window or other container) whose label the goal names as whole words, and `open_app` of an app the goal names, run without the OK when the rules above allow them. Every other action except `focus`, `scroll` and `wait` needs the OK. A click by coordinates runs without the OK only when the smallest element under the point is such a control: when the real control is missing from the snapshot, the container under the point lends no name and the click waits for the OK.
 
 Approval: the presence mark shows "Waiting for your OK", and a card says exactly what will happen ("Press Send in Mail. Say “yes” or “no”."). The task waits 60 s, then stops. Approve or Deny comes by voice (section 1.1) or from the card's buttons (a `choice_card`, section 1.6).
 

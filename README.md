@@ -65,3 +65,37 @@ Ten app-like screens (System Settings, Finder, Google, Notes, Mail, GitHub, VS C
 Model only, from `target/release/look-eval` (raw lines in `docs/look-eval/`). End to end, through the real app and daemon (questions spoken by macOS `say`, fed at real-time pace, fixed screenshots), speech end to ink on screen over the same 10 screens: p50 1.93 s, p95 3.20 s, 10/10 marks on the right element. That is slower than the first build (p50 1.54 s, p95 2.46 s), which sent the screenshot to the model on a pause before the final text. Now the screenshot is taken on the pause but goes to the model only once the final text confirms the question, and a question waits 700 ms of quiet before it is final. The recogniser heard "Robin, point to the Run and Debug button" as "Robin going to the run in debugged button", so that case was asked as "where is". Examples: [docs/ink-notes.png](docs/ink-notes.png), [docs/ink-github.png](docs/ink-github.png), [docs/ink-music.png](docs/ink-music.png), [docs/ink-settings.png](docs/ink-settings.png), [docs/ink-error.png](docs/ink-error.png).
 
 Not yet tested: the live microphone, the live Screen Recording prompt and capture, and Accessibility snapping on a real screen.
+
+## Skills (P3)
+
+Skills are app recipes that beat the pointer. They run inside `Robin.app` (`native/macos/Robin/Sources/Skills.swift`), are called as `act{action:{kind:"skill", name, args}}` and answer with `act_result{ok, error?, data?}`. `data` goes to the model and never to the log. Contract: [docs/HANDS.md](docs/HANDS.md#2-p3-skills).
+
+| skill | does | risk | permission, asked on first use |
+|---|---|---|---|
+| `mail.compose` | opens a new visible Mail message with recipients, subject and body. Not sent | write | Automation: Robin controls Mail |
+| `mail.send_draft` | sends a message `mail.compose` made in this run (by id). Any other id is refused | send | Automation: Mail |
+| `mail.unread` | sender, subject and date of unread inbox mail, at most 20 | read | Automation: Mail |
+| `calendar.today` | events from now to the end of today (or of the next `days` days, at most 31) | read | Calendars, Full Access |
+| `calendar.create` | adds an event (`title`, ISO 8601 `start` and `end`, optional `notes`) to the default calendar | write | Calendars, Full Access |
+| `finder.reveal` | shows a file or folder in Finder | read | none |
+| `finder.find` | Spotlight search by file name, at most 20 results, skipping hidden, system and Library files | read | none |
+| `finder.new_folder` | makes a folder in an existing folder | write | none (only where you can write) |
+| `finder.trash` | moves up to 20 items to the Trash (never deletes for good). Refuses system folders, your home folder and its top-level folders, and `~/Library` | delete | none |
+| `browser.tabs`, `browser.open`, `browser.read`, `browser.click`, `browser.fill` | list tabs, open an https page, read the page text (20 KB), click by CSS selector or visible text, fill a text field (never password or file fields) | read, read, read, write, write | the Chrome extension below |
+
+Arguments are checked before anything runs, and text you say never becomes AppleScript source: scripts are fixed and values are passed as handler parameters. If a permission is denied the skill answers with a plain error ("Allow Robin to control Mail: System Settings > Privacy & Security > Automation.").
+
+### Browser extension
+
+Robin never drives your Chrome unless you install the extension and its native messaging host. Nothing is installed automatically.
+
+1. `scripts/build.sh` (puts `robin-native-host` in `Robin.app/Contents/MacOS`), or `cargo build --release -p robind --bin robin-native-host`.
+2. In Chrome open `chrome://extensions`, turn on Developer mode, choose Load unpacked and pick `extensions/chrome`. Copy the extension id (32 letters).
+3. `scripts/install-browser-host.sh <extension-id>` writes `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.robin.native.json` (pass the host path as a second argument if it is not in `build/Robin.app` or `/Applications/Robin.app`).
+4. Restart Chrome. Robin answers browser skills only while Chrome is open with the extension.
+
+The extension asks for access to all http and https pages, because Robin must read and click without you pressing anything first. It talks only to the native host. The host passes JSON between Chrome and Robin over `~/Library/Application Support/Robin/browser.sock` (created by the app, mode 0600, opened the first time a browser skill runs). Pages are read only when a skill asks.
+
+### Drag in and out (P6)
+
+Drag files or text from any app. While you drag, Robin's mark shows "Drop here" under the notch or menu bar. Drop on it and Robin sends the file paths (or the text) to the daemon as `dropped` ([PROTOCOL.md](docs/PROTOCOL.md)), as the subject of your next request. A shown answer card can be dragged into another app as plain text (the full answer, not the cut-down card text).

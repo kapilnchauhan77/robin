@@ -311,7 +311,7 @@ final class InkOverlay {
 final class Card {
     let panel: NSPanel
     private let effect = NSVisualEffectView()
-    private let text = NSTextField(wrappingLabelWithString: "")
+    private let text = DragLabel(wrappingLabelWithString: "")
     private var gen = 0
     private let maxW: CGFloat = 520
     /// Areas the card must not cover (the marks).
@@ -346,6 +346,13 @@ final class Card {
         effect.addSubview(text)
         panel.contentView = effect
         panel.alphaValue = 0
+        // P6 drag-out: the text can be dragged into another app. The card stays up while dragging.
+        text.onDragStart = { [weak self] in self?.gen += 1 }
+        text.onDragEnd = { [weak self] in
+            guard let self else { return }
+            let g = self.gen
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { MainActor.assumeIsolated { if self.gen == g { self.hide() } } }
+        }
     }
 
     /// Same place rule as the presence mark (Presence.swift): under the notch or menu bar of the screen it is on.
@@ -388,6 +395,7 @@ final class Card {
 
     private func layout(_ s: String, error: Bool) {
         text.stringValue = s
+        text.dragText = s
         text.textColor = error ? rgb(0xFF8A8A) : NSColor.white.withAlphaComponent(0.95)
         text.preferredMaxLayoutWidth = maxW - 32
         let fit = size(s)
@@ -403,6 +411,7 @@ final class Card {
         let g = gen
         current = (s, error)
         layout(s, error: error)
+        panel.ignoresMouseEvents = false   // so the text can be dragged out
         panel.orderFrontRegardless()
         let f = panel.frame
         log("card shown chars=\(s.count) at \(Int(f.minX)),\(Int(f.minY)) \(Int(f.width))x\(Int(f.height)) ttl=\(Int(ttlMs))ms")
@@ -433,6 +442,7 @@ final class Card {
             MainActor.assumeIsolated {
                 guard let self, self.gen == g else { return }
                 self.panel.orderOut(nil)
+                self.panel.ignoresMouseEvents = true
             }
         })
     }
@@ -597,6 +607,33 @@ final class ChoiceCard {
         default: return false
         }
     }
+}
+
+/// The card's text. Dragging it out gives the whole answer as plain text (the card itself may show less).
+@MainActor
+final class DragLabel: NSTextField, NSDraggingSource {
+    var dragText = ""
+    var onDragStart: (() -> Void)?
+    var onDragEnd: (() -> Void)?
+    private var downAt: NSPoint?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { downAt = event.locationInWindow }
+    override func mouseDragged(with event: NSEvent) {
+        guard let d = downAt, hypot(event.locationInWindow.x - d.x, event.locationInWindow.y - d.y) > 4, !dragText.isEmpty else { return }
+        downAt = nil
+        let item = NSDraggingItem(pasteboardWriter: dragText as NSString)
+        let img = NSImage(size: bounds.size)
+        if let rep = bitmapImageRepForCachingDisplay(in: bounds) {
+            cacheDisplay(in: bounds, to: rep)
+            img.addRepresentation(rep)
+        }
+        item.setDraggingFrame(bounds, contents: img)
+        onDragStart?()
+        beginDraggingSession(with: [item], event: event, source: self)
+    }
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation { .copy }
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) { onDragEnd?() }
 }
 
 /// Test mode: renders the fixed screenshot with the ink, card and presence mark on top, to a PNG (docs/ink-*.png).

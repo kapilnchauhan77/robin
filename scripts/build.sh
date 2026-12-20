@@ -17,6 +17,8 @@ mkdir -p "$MACOS"
 swiftc -O -parse-as-library -swift-version 6 -o "$MACOS/Robin" native/macos/Robin/Sources/*.swift
 cp native/macos/Robin/Info.plist "$APP/Contents/Info.plist"
 [ -f target/release/robind ] && cp target/release/robind "$MACOS/robind"
+# P3: Chrome native messaging host (installed for the user by scripts/install-browser-host.sh, never automatically).
+[ -f target/release/robin-native-host ] && cp target/release/robin-native-host "$MACOS/robin-native-host"
 
 # P0 board page (Excalidraw + ELK), served by robind from Contents/Resources/board.
 if [ -f board/package.json ]; then

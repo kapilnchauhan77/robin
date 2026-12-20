@@ -10,7 +10,7 @@ private func hex(_ v: UInt32, _ a: CGFloat = 1) -> NSColor {
 final class PresenceMark {
     private let height: CGFloat = 30
     private let panel: NSPanel
-    private let effect = NSVisualEffectView()
+    private let effect = DropEffectView()
     private let border = NSView()
     private let content = NSView()
     private let dot = CALayer()
@@ -24,6 +24,12 @@ final class PresenceMark {
     /// The words of the current utterance (local display only), shown while listening.
     private var transcript = ""
     var panelForSnapshot: NSPanel { panel }
+    /// P6 drag-in: files or text dropped on the mark, as the `dropped` message for robind (the app sends it).
+    var onDrop: (([String: Any]) -> Void)?
+    private var dragMonitor: Any?
+    private var dragDownCount = 0
+    private var dropArmed = false
+    private var dropToken = 0
     /// The screen the mark is on (the answer card goes there too).
     var currentScreen: NSScreen? { screen ?? NSScreen.main }
     /// The follow-up window a bare "Robin." opened: what is said next is for Robin even without the wake word.
@@ -97,6 +103,92 @@ final class PresenceMark {
         effect.addSubview(content)
         effect.addSubview(border)
         panel.contentView = effect
+        setUpDrops()
+    }
+
+    // MARK: drag in (P6)
+
+    /// The mark ignores the mouse, and is hidden while idle, so it cannot receive a drop by itself. A global monitor
+    /// (mouse events need no permission) notices a drag of files or text that starts in another app. While one is under
+    /// way the mark shows "Drop here" and takes mouse events, and it goes back to click-through when the drag ends.
+    private func setUpDrops() {
+        effect.registerForDraggedTypes([.fileURL, .URL, .string])
+        effect.onEnter = { [weak self] in self?.border.layer?.borderColor = NSColor.white.withAlphaComponent(0.65).cgColor }
+        effect.onExit = { [weak self] in self?.border.layer?.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor }
+        effect.onDrop = { [weak self] pb in self?.accept(pb) ?? false }
+        dragMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] e in
+            let t = e.type
+            MainActor.assumeIsolated { self?.mouse(t) }
+        }
+    }
+
+    private func mouse(_ t: NSEvent.EventType) {
+        let pb = NSPasteboard(name: .drag)
+        switch t {
+        case .leftMouseDown:
+            dragDownCount = pb.changeCount
+            if dropArmed { disarmDrops() }
+        case .leftMouseDragged:
+            let holds = pb.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) || pb.types?.contains(.string) == true
+            if !dropArmed, pb.changeCount != dragDownCount, holds { armDrops() }
+        case .leftMouseUp:
+            // The drop lands first, then this runs.
+            if dropArmed { DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in MainActor.assumeIsolated { self?.disarmDrops() } } }
+        default: break
+        }
+    }
+
+    private func armDrops() {
+        dropArmed = true
+        panel.ignoresMouseEvents = false
+        if state == "idle" { apply(state: "drop", label: "Drop here") }
+        // Safety net if no mouse-up reaches the monitor: the button is up, so the drag is over.
+        func poll() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.dropArmed else { return }
+                    if NSEvent.pressedMouseButtons & 1 == 0 { self.disarmDrops() } else { poll() }
+                }
+            }
+        }
+        poll()
+    }
+
+    private func disarmDrops() {
+        guard dropArmed else { return }
+        dropArmed = false
+        panel.ignoresMouseEvents = true
+        border.layer?.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
+        if state == "drop" { apply(state: "idle", label: nil) }
+    }
+
+    /// Files win over text. Only paths and the text itself are sent, nothing is read from the files and nothing is logged.
+    nonisolated static func dropPayload(_ pb: NSPasteboard) -> [String: Any]? {
+        let urls = (pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+        let paths = urls.map { $0.standardizedFileURL.path }.filter { FileManager.default.fileExists(atPath: $0) }
+        if !paths.isEmpty { return ["type": "dropped", "kind": "files", "paths": Array(paths.prefix(20)), "t": nowMs()] }
+        if let t = pb.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+            return ["type": "dropped", "kind": "text", "text": String(t.prefix(20_000)), "t": nowMs()]
+        }
+        return nil
+    }
+
+    private func accept(_ pb: NSPasteboard) -> Bool {
+        guard let m = PresenceMark.dropPayload(pb) else { return false }
+        log("dropped kind=\(m["kind"] as? String ?? "") count=\((m["paths"] as? [String])?.count ?? 1)")
+        onDrop?(m)
+        apply(state: "heard", label: "Got it")
+        dropToken += 1
+        let tok = dropToken
+        // robind answers with its own presence. If it does not (older daemon), the mark goes away by itself.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.dropToken == tok, self.state == "heard", self.currentLabel == "Got it" else { return }
+                self.apply(state: "idle", label: nil)
+            }
+        }
+        disarmDrops()
+        return true
     }
 
     /// Live transcript of the current utterance. Shown while listening, and only for words meant for Robin: the
@@ -163,7 +255,8 @@ final class PresenceMark {
         if state == "idle" { transcript = ""; hide(); return }
         let colorFor: [String: UInt32] = ["listening": 0xD7263D, "heard": 0xE9B949, "acting": 0x1F7A4D,
                                            "done": 0x2FB36A, "error": 0xD7263D,
-                                           "drawing": 0x5B8DEF]  // drawing: calm blue, no pulse
+                                           "drawing": 0x5B8DEF,  // drawing: calm blue, no pulse
+                                           "drop": 0x5B8DEF]     // a drag of files or text is under way (P6)
         guard let c = colorFor[state] else { return }
         switch state {
         case "listening": currentLabel = transcriptTail()
@@ -261,4 +354,15 @@ final class PresenceMark {
             }
         })
     }
+}
+
+/// The mark's background view. Takes files and text dropped on it (see PresenceMark.setUpDrops).
+@MainActor
+final class DropEffectView: NSVisualEffectView {
+    var onEnter: (() -> Void)?
+    var onExit: (() -> Void)?
+    var onDrop: ((NSPasteboard) -> Bool)?
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation { onEnter?(); return .copy }
+    override func draggingExited(_ sender: (any NSDraggingInfo)?) { onExit?() }
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool { onDrop?(sender.draggingPasteboard) ?? false }
 }

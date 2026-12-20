@@ -22,6 +22,7 @@ Times are `t…` fields: Unix epoch milliseconds as a float (sub-millisecond pre
 | `user_input` | `kind` (`pointer` / `click` / `scroll` / `key` / `stop`), `t` (float) | input that is not Robin's own (events carrying Robin's source marker are ignored). Sent always, no `presence` flag needed, at most one per 100 ms per kind. `pointer` = 30 points of travel since the last pointer report. `stop` = Esc twice within 1 s (the two Esc also send `key`). Only the kind and time leave the app, never a key, character or position |
 | `choice` | `id` (from `choice_card`), `ok` (bool) | the answer to a `choice_card`: Yes button or Enter = true, No button or Esc = false. A timeout, or a newer `choice_card` replacing this one, answers false. Sent once per card |
 | `ink_shown` | `id`, `t_shown` (float), `snapped` (int) | the overlay drew the marks of `ink{id}`. `snapped` = marks moved onto a real UI element through Accessibility |
+| `dropped` | `kind` (`files` or `text`), `paths` (list of at most 20 absolute paths that exist, for `files`), `text` (at most 20000 characters, for `text`), `t` (float) | the user dropped files or text on the presence mark (P6 drag-in). It becomes the subject of the next request ("Robin, summarise this"). The app reads no file contents and logs only the kind and the count. A daemon without P6 ignores it |
 
 ## Daemon → app
 

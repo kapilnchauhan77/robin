@@ -36,6 +36,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ n: Notification) {
         presence = PresenceMark()
+        presence.onDrop = { [weak self] m in self?.daemon.send(m) }   // P6 drag-in: `dropped` goes to robind
         actions = Actions(daemon: daemon)
         front = FrontApp(daemon: daemon)
         screenLook = ScreenLook(daemon: daemon, fixedImage: flags.screenImage)

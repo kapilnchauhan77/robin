@@ -9,10 +9,10 @@ Robin lists sessions active in the last 48 hours, newest first, at most 30. It r
 | Agent | Source | What is read |
 |---|---|---|
 | Claude Code, running | `~/.claude/sessions/<pid>.json` | pid (checked alive), session id, folder, `busy`/`idle`, last update |
-| Claude Code, recent | `~/.claude/projects/*/<id>.jsonl` | the file's mtime, and the `"cwd":"…"` value found as text in its first 64 lines |
+| Claude Code, recent | `~/.claude/projects/*/<id>.jsonl`, project folders newest first, at most 200 files looked at | the file's mtime, and the `"cwd":"…"` value found as text in its first 64 lines |
 | Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`, the 3 newest day folders | mtime, and `payload.id` and `payload.cwd` of the first line |
 
-Robin never opens Codex's history database. States: **waiting for you** (a "needs input" event with no activity after it), **working** (Claude says busy, or a Codex rollout written in the last 2 minutes), **done** (a "done" event, or a Claude process idle at its prompt), **idle** (anything else).
+A listing is reused for 5 seconds by the list and by messages. A question always lists afresh. Each listing carries a request id: one that comes back after a newer request is dropped. Robin never opens Codex's history database. States: **waiting for you** (a "needs input" event with no activity after it), **working** (Claude says busy, or a Codex rollout written in the last 2 minutes), **done** (a "done" event, or a Claude process idle at its prompt), **idle** (anything else).
 
 ## 2. Hooks
 
@@ -20,34 +20,36 @@ Robin never opens Codex's history database. States: **waiting for you** (a "need
 
 | Agent | Hook | Kind |
 |---|---|---|
-| Claude Code | `Notification` (a permission or idle prompt) | `needs_input` |
+| Claude Code | `Notification` of type `permission_prompt` or `elicitation_dialog` (the hook group's `matcher` is `permission_prompt\|elicitation_dialog`, and `robin-hook` checks `notification_type` too). An idle reminder or a sign-in notice sends nothing. | `needs_input` |
 | Claude Code | `Stop` (a turn finished) | `done` |
 | Codex | `notify` `agent-turn-complete` | `done` |
 | Codex | `notify` with `approval` or `input` in its type | `needs_input` |
 
-The hook exits 0 at once (about 10 ms): no Robin, a slow Robin or a bad payload never holds up or fails the agent. It sends nothing when `ROBIN_AGENT_JOB` is set, so the runs Robin starts itself are never announced.
+Codex today only calls `notify` for `agent-turn-complete`, so from Codex Robin may only ever see "finished". The hook exits 0 at once (about 10 ms): no Robin, a slow Robin or a bad payload never holds up or fails the agent. It sends nothing when `ROBIN_AGENT_JOB` is set, so the runs Robin starts itself are never announced.
 
 ### Installing
 
 ```
 robin-hook install --dry-run     # prints the exact diff for both files, writes nothing
-robin-hook install               # backs each file up to <file>.robin-backup-<unix time>, then writes it
+robin-hook install               # backs each file up to <file>.robin-backup-<unix time> (0600), then writes it
 robin-hook uninstall [--dry-run] # removes Robin's entries only
 ```
 
-`--claude-settings PATH` and `--codex-config PATH` point it at other files. The hook path written is `robin-hook`'s own (in the app, `Robin.app/Contents/MacOS/robin-hook`). Robin never installs the hooks by itself.
+`--claude-settings PATH` and `--codex-config PATH` point it at other files. The hook path written is `robin-hook`'s own (in the app, `Robin.app/Contents/MacOS/robin-hook`). Install refuses to run from a translocated copy (a path with `/AppTranslocation/`, which macOS removes later) and from anywhere but `/Applications`, `~/Applications` or the repo's `build/Robin.app`. Robin never installs the hooks by itself: the user runs the command after seeing the dry run.
 
-- `~/.claude/settings.json`: one hook group (`"async": true`, `"timeout": 5`, command `'<path>/robin-hook' claude`) is appended to `hooks.Notification` and `hooks.Stop`, after the user's own groups. The file is edited as text: every other byte stays as it was, and uninstall gives back the exact original.
-- `~/.codex/config.toml`: with no top-level `notify`, the line `notify = ["<path>/robin-hook", "codex"]` is added at the top. With the user's own `notify`, Robin chains it: `notify = ["<path>/robin-hook", "codex", "--then", <theirs as written>]`. The hook sends its event and then runs their command in its place (`exec`) with the same arguments, so their notifier still gets every call. Uninstall removes exactly what install added. A `notify` Robin cannot read safely (not a list of one-line strings, a comment inside the list, something after it on the line, an empty list) is reported and left alone.
-- Running install twice changes nothing. A new hook path (the app moved) replaces the old one. Backups are written 0600 then given the file's own permissions, and never overwrite an earlier backup. The new file goes through a temp file and a rename.
+- `~/.claude/settings.json`: one hook group (`"async": true`, `"timeout": 5`, command `'<path>/robin-hook' claude`) is appended to `hooks.Notification` (with `"matcher": "permission_prompt|elicitation_dialog"`) and `hooks.Stop`, after the user's own groups. The file is edited as text: every other byte stays as it was, added lines use the file's own line ending (CRLF or LF), and uninstall gives back the exact original. Uninstall removes an event list that only Robin filled but keeps `hooks`, so a `"hooks": {}` the user had stays. A file that had no `hooks` at all keeps an empty `"hooks": {}` after uninstall.
+- `~/.codex/config.toml`: the file is parsed with `toml_edit` to find the root `notify` (a `notify =` inside a multi-line string or under a table is not it). With none, the line `notify = ["<path>/robin-hook", "codex"]` is added at the top. With the user's own, Robin chains it: `notify = ["<path>/robin-hook", "codex", "--then", <theirs as written>]`. The hook sends its event and then runs their command in its place (`exec`) with the same arguments, so their notifier still gets every call. The install output says so, and that uninstall puts their line back. Uninstall removes exactly what install added. The edited text must parse again with exactly the expected root `notify`, or nothing is written and the reason is shown. A config that does not parse, a `notify` that is not a non-empty list of strings, or one sharing its line with something else is reported and left alone.
+- Running install twice changes nothing. A new hook path (the app moved) replaces the old one. A symlinked file is followed: the real file is written and the link stays. Backups are new 0600 files that never overwrite an earlier backup. The new text goes to a 0600 temp file created with `create_new`, is given the file's own permissions, then renamed into place.
 
 ## 3. Cards
 
-- **needs input**: "Claude in robin is waiting for you." A text field takes a typed reply (Return). **Open** brings the app hosting the session to the front (the first ancestor of its process inside a `.app`, found with `ps`; Claude only, as Codex sessions have no pid on disk). **Dismiss**. Shown 2 minutes.
+- **needs input**, session still running: "Claude in robin is waiting for you." **Open** brings the app hosting the session to the front (the first ancestor of its process inside a `.app`, found with `ps`; Claude only, as Codex sessions have no pid on disk) and **Dismiss**. No typed reply: a running session is answered in its own window, never through a second copy. Shown 2 minutes.
+- **needs input**, session no longer running (its Claude process has exited): "… is waiting for you. Type a reply to send it." with a text field and **Dismiss**. A typed reply goes to the confirmation card below.
+- Running is checked when the event arrives: for Claude, the pid in `~/.claude/sessions` is alive. A Codex event always counts as running (Codex sends it from a running process).
 - **done**: "Codex in api finished." Open (Claude) and Dismiss, 20 seconds.
-- These are unasked cards (`offers::Unasked::Agents`): they wait while Robin is busy (a task, a question, a demo, a lesson) or another unasked card is up, and no other unasked card replaces them. One card per session per 5 minutes for "waiting", per 10 minutes for "finished". Two events of one session while waiting become one card. A held event older than an hour is dropped. A "waiting" card covered by another card comes back when the screen is free.
+- These are unasked cards (`offers::Unasked::Agents`): they wait while Robin is busy (a task, a question, a demo, a lesson) or another unasked card is up, and no other unasked card replaces them. One card per session per 5 minutes for "waiting", per 10 minutes for "finished". Two events of one session while waiting become one card. A held event older than an hour is dropped. A "waiting" card covered by another card, Robin's own included, comes back when the screen is free.
+- **Results** (a reply or an answer) are shown once more if they time out unseen or another card covers them, then not again.
 - **Quiet hours** (`rules.md`): events are held and counted. When quiet hours end, one card: "While it was quiet: 2 agents waited for you, 1 finished." with **Show agents**.
-- A typed reply is never sent straight away: it goes to the confirmation card below.
 
 ## 4. Voice
 
@@ -62,16 +64,22 @@ All need the wake word and run on the final text. Not while drawing or in a less
 ### Messages
 
 1. The target is matched on the folder name ("robin", "api server" matches `api_server`), filtered by "Claude", "Codex" or "ChatGPT" when said. The newest session per agent and folder counts. With no folder named, a lone running session of that agent is the one meant. Several equal matches: a card with up to 4 buttons ("Claude · web-app") asks which. No match: a card says so.
-2. The confirmation card shows the agent, the folder and the message: **Send** / **Cancel**. Nothing runs before Send. For a Claude session open in a terminal, the card says the reply comes from a resumed copy.
-3. On Send, in the session's folder, without stdin, with `ROBIN_AGENT_JOB=1`, killed after 10 minutes: `claude --resume <id> -p "<msg>"` or `codex exec resume --skip-git-repo-check <id> "<msg>"`. The agent runs with its own settings. Leading dashes are trimmed from the message so it never reads as an option. At most 3 runs at a time.
-4. The reply comes back on a card: "Claude in robin replied:" and at most 400 characters.
+2. The confirmation card shows the agent, the folder, the message and "Runs in <folder>, can edit files there.": **Send** / **Cancel**. Nothing runs before Send.
+3. A Claude session still open in a terminal gets `--fork-session`: the message goes to a copy of the session, never a second writer on its history, and the card says the reply comes from the copy. A Codex session that is running or wrote in the last 2 minutes is not resumed: a card says to ask again when it has finished.
+4. On Send, in the session's folder, without stdin, with `ROBIN_AGENT_JOB=1`, in its own process group (the whole group is killed after 10 minutes, when the run is cancelled and when robind shuts down):
+   - `claude --resume <id> [--fork-session] -p "<msg>" --permission-mode default --output-format json`. Never the user's own permission mode (such as `bypassPermissions`). Run without a terminal, Claude refuses any tool that needs an OK, and the result card says how many steps it was not allowed (`permission_denials`).
+   - `codex exec resume --skip-git-repo-check -c sandbox_mode="workspace-write" -c approval_policy="never" -o <answer file> <id> "<msg>"`. Writes only inside the folder, never waits for an approval, whatever the user's own Codex settings (such as `danger-full-access`).
+   - There is no full-access option. Leading dashes are trimmed from the message so it never reads as an option. At most 3 runs at a time.
+5. The reply comes back on a card: "Claude in robin replied:" and at most 400 characters, with **Open full answer**. The whole reply is saved to `~/Robin/answers/<unix time>-<hash>.md` (file 0600, folder 0700).
 
 ### Hand-off
 
-1. "Ask ChatGPT about this?" with the question, the project and the buttons **ChatGPT** / **Claude** / **Cancel**. ChatGPT is first unless the user said Claude.
-2. The project is a folder on this Mac: folders up to two levels under `~/Desktop`, `~/projects`, `~/Projects`, `~/code`, `~/src`, `~/Developer`, `~/Documents` and `~/Robin/projects` (no hidden or build folders, at most 3000). A folder fits when all of its name's words are in the question, or one long word is. Git repositories win ties, then shallower folders. With none, the card offers a new folder `~/Robin/projects/<first four key words>`.
-3. On a pick, the folder is created if new, then: `codex exec --sandbox read-only --skip-git-repo-check -o <answer file> "<question>"` or `claude -p "<question>" --permission-mode plan`. Both read only. Same limits as messages.
-4. The answer is saved to `<project>/.robin/answers/<unix time>-<slug>.md`. A card shows at most 400 characters with **Open full answer** (opens the file) and **Dismiss**.
+1. "Ask ChatGPT about this?" with the question, the project and the buttons **ChatGPT** / **Claude** / **Cancel**. ChatGPT is first unless the user said Claude. With a matched project the card also offers **ChatGPT, new folder** and **Claude, new folder**.
+2. The project is a folder on this Mac: folders up to two levels under `~/Desktop`, `~/projects`, `~/Projects`, `~/code`, `~/src`, `~/Developer`, `~/Documents` and `~/Robin/projects` (no hidden or build folders, at most 3000). A folder fits when all of its name's words are in the question, or one long word is. A git repository beats any other folder, then a whole-name match, then a shallower folder. Never a folder under `~/Library` or with a hidden component. Under `~/Documents` only a whole-name match counts. With none, the card offers a new folder `~/Robin/projects/<first four key words>`.
+3. On a pick, the folder is created if new, then, read only, with the same limits as messages:
+   - `codex exec --sandbox read-only --skip-git-repo-check -o <answer file> "<question>"` with `CODEX_HOME` set to `~/Library/Caches/Robin/codex-handoff` (0700). Its `config.toml` holds only the sign-in store, its `auth.json` links to the user's. No MCP servers, hooks or `notify`, and no project is trusted there, so a project's own `.codex/config.toml` is not loaded.
+   - `claude -p "<question>" --permission-mode plan --setting-sources user --output-format json`: the user's own settings only, so the project's hooks and MCP servers are not loaded.
+4. The answer is saved to `~/Robin/answers/<unix time>-<hash>.md` (file 0600, folder 0700), never inside the project. A card shows at most 400 characters and the project's path with **Open full answer** (opens the file) and **Dismiss**.
 5. A Hands task the user asked for that the planner gives up on (`fail` without a missing detail) gets the same card with the task's goal as the question. Not for a goal Robin read (a notification) and not for a missing detail, which the user can just say.
 
 Screen content is never sent: the question is the user's words only.
@@ -82,10 +90,10 @@ An agent's reply or answer is shown and saved, never acted on and never given to
 
 ## 5. Records
 
-Audit (`audit.jsonl`): `{"kind":"agents", "event", "agent"?, "card"?, "folder"?: hash, counts?, "latency_ms"?, "ok"?}`. Events: `needs_input` and `done` (with `card`: `queued`, `held_quiet` or `dropped`), `card`, `asked`, `status` (with `waiting`, `working`, `done`, `idle`), `message` (`found`), `confirm`, `message_sent`, `message_cancelled`, `handoff_offer` (`new_project`), `handoff`, `handoff_cancelled`, `result` (`ok`, `latency_ms`, `handoff`), `busy`. Folders are a hash (`memory::detail_hash`). No message, question, answer or folder name. Logs carry ids and counts only.
+Audit (`audit.jsonl`): `{"kind":"agents", "event", "agent"?, "card"?, "folder"?: hash, counts?, "latency_ms"?, "ok"?}`. Events: `needs_input` and `done` (with `card`: `queued`, `held_quiet` or `dropped`), `card`, `asked`, `status` (with `waiting`, `working`, `done`, `idle`), `message` (`found`), `confirm`, `message_sent`, `message_cancelled`, `handoff_offer` (`new_project`), `handoff`, `handoff_cancelled`, `result` (`ok`, `denied`, `latency_ms`, `handoff`), `busy`. `card` and `confirm` carry `live` or `fork`, and `message` carries `refused: "live"` when a working Codex session was not resumed. Folders are a hash (`memory::detail_hash`). No message, question, answer or folder name. Logs carry ids and counts only.
 
-An eval run (`ROBIN_EVAL=1`) does not listen on `agents.sock`, and the module shows nothing and writes no record.
+A connection on `agents.sock` that sends nothing is dropped after 2 seconds per frame. An eval run (`ROBIN_EVAL=1`) does not listen on `agents.sock`, and the module shows nothing and writes no record.
 
 ## 6. Not verified live
 
-Unit tests cover the payloads, the installer on copies of real files, discovery on a fake home, the state machine and the routing. Not yet run: a real Claude Code or Codex calling the hook, a real resume, a real hand-off, the Open button, and the cards through the app. The installer has not been run on the real files.
+Unit tests cover the payloads, the installer on copies of real files, discovery on a fake home, the state machine, the routing, and a run of a fake agent (process group killed on timeout, answer saved 0600). Not yet run: a real Claude Code or Codex calling the hook, a real resume, a real hand-off, the Open button, and the cards through the app. The installer has not been run on the real files.

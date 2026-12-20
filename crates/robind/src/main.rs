@@ -378,7 +378,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let me_live = rules::watch_me(&rules::default_me_path());
     let mut background = vec![rules_live.spawn_poller(rules::POLL_EVERY), me_live.spawn_poller(rules::POLL_EVERY)];
     // Connectors, memory and the phone belong to the app's own daemon, not to one run elsewhere (tests, evals).
-    let home_run = socket_path.parent() == Some(default_dir.as_path());
+    // An eval run (ROBIN_EVAL=1) measures Hands alone: no connectors, memory, suggestions, phone, ambient or
+    // notification cards, so nothing unasked starts a task or covers the screen while the eval drives the desktop.
+    let eval_mode = std::env::var("ROBIN_EVAL").as_deref() == Ok("1");
+    let home_run = socket_path.parent() == Some(default_dir.as_path()) && !eval_mode;
     // P4: connectors only when ~/Robin/mcp.json exists. Servers start when first needed.
     let mcp_path = mcp::default_config_path();
     let hub = match (home_run && mcp_path.exists()).then(|| Hub::from_file(&mcp_path)) {
@@ -441,7 +444,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         notify: Notify::new(), decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), ev_tx: ev_tx.clone(),
     };
     // Eval only: a second socket that takes `inject_transcript`, so hands-eval can speak while the app stays connected.
-    let eval_path = (std::env::var("ROBIN_EVAL").as_deref() == Ok("1")).then(|| {
+    let eval_path = eval_mode.then(|| {
         let mut p = socket_path.clone().into_os_string();
         p.push(".eval");
         PathBuf::from(p)
@@ -1106,6 +1109,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                             Incoming::Ambient { on } => {
+                                let on = on && !eval_mode;
                                 eprintln!("robind: ambient on={on}");
                                 b.ambient.set_on(now, on);
                                 // The read-only connector tools, if no wake word asked for them yet.
@@ -1120,6 +1124,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             // Only on the eval socket.
                             Incoming::InjectTranscript { .. } => vec![],
+                            Incoming::Notification { .. } if eval_mode => vec![],
                             Incoming::Notification { app, title, body, .. } => {
                                 // Counts only: the app name, title and text are never logged.
                                 eprintln!("robind: notification (buffered {})", b.notify.len());

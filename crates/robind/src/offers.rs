@@ -11,7 +11,7 @@ use crate::engine::Out;
 use crate::hands::Hook;
 use crate::ipc::Outgoing;
 use crate::memory::{Memory, Outcome};
-use crate::proactive::{self, Ctx, Trigger, TriggerKind};
+use crate::proactive::{self, Ctx, Held, Suggestion, Trigger, TriggerKind};
 use crate::rules::Rules;
 
 /// How long a suggestion card shows.
@@ -47,6 +47,8 @@ pub struct Offers {
     last_check: Option<i64>,
     next_timer: f64,
     pruned_day: Option<i64>,
+    /// Triggers that fired in quiet hours, offered (best one only) on the first tick after they end.
+    held: Held,
     /// Tests fix the time zone; the daemon uses the Mac's.
     pub tz_override: Option<i32>,
 }
@@ -63,7 +65,7 @@ impl Default for Offers {
 
 impl Offers {
     pub fn new() -> Self {
-        Offers { card: None, next: 0, last_check: None, next_timer: 0.0, pruned_day: None, tz_override: None }
+        Offers { card: None, next: 0, last_check: None, next_timer: 0.0, pruned_day: None, held: Held::default(), tz_override: None }
     }
 
     fn tz(&self, s: i64) -> i32 {
@@ -86,13 +88,18 @@ impl Offers {
     }
 
     /// A trigger fired. It is recorded in the timeline; a card shows when no other card, task or question is up
-    /// (`busy`), it is not quiet hours, and `proactive::suggest` has something.
+    /// (`busy`), it is not quiet hours, and `proactive::suggest` has something. In quiet hours the trigger is held
+    /// and offered by [`Offers::tick`] once they end.
     pub fn on_trigger(&mut self, now: f64, trig: &Trigger, rules: &Rules, mem: &Memory, busy: bool) -> Vec<Out> {
         let row = trig.timeline_row();
         let _ = mem.record_event(row.t, &row.kind, &row.app, &row.detail_hash);
         let s = secs(now);
         let tz = self.tz(s);
-        if busy || self.card.is_some() || proactive::in_quiet_hours(rules, s, tz) {
+        if proactive::in_quiet_hours(rules, s, tz) {
+            self.held.hold(trig.clone());
+            return vec![];
+        }
+        if busy || self.card.is_some() {
             return vec![];
         }
         let timeline = mem.timeline_since(s - WEEK_SECS).unwrap_or_default();
@@ -101,13 +108,22 @@ impl Offers {
         let mut found = proactive::suggest(&ctx, trig);
         // Highest score first; on a tie the user's own rule before a learned pattern (suggest lists rules first).
         found.sort_by(|a, b| b.score.total_cmp(&a.score));
-        let Some(top) = found.into_iter().next() else { return vec![] };
-        let rec = mem.add_suggestion(&top.key, s).ok();
+        found.into_iter().next().map(|top| self.show(now, top, mem)).unwrap_or_default()
+    }
+
+    /// Shows `top` as the suggestion card.
+    fn show(&mut self, now: f64, top: Suggestion, mem: &Memory) -> Vec<Out> {
+        let rec = mem.add_suggestion(&top.key, secs(now)).ok();
         self.next += 1;
         let id = format!("p{}", self.next);
         self.card = Some(Card { id: id.clone(), rec, kind: top.kind, action: top.action, shown: now });
         // Not asked for: Enter and Esc stay with the user's app, only a click answers it.
         vec![Out::Send(Outgoing::AmbientCard { id, text: top.text, yes: "Accept".into(), no: "Dismiss".into(), ttl_ms: CARD_TTL_MS, keys: false })]
+    }
+
+    /// Triggers held in quiet hours, still waiting.
+    pub fn held(&self) -> usize {
+        self.held.len()
     }
 
     fn finish(&mut self, now: f64, outcome: Outcome, mem: &Memory) -> Vec<Out> {
@@ -161,6 +177,15 @@ impl Offers {
         self.last_check = Some(s);
         for trig in proactive::due_time_triggers(rules, from, s, tz) {
             out.extend(self.on_trigger(now, &trig, rules, mem, busy));
+        }
+        // Quiet hours are over: the best of what was held, once nothing else is up. `release` empties the hold.
+        if !busy && self.card.is_none() && !self.held.is_empty() {
+            let timeline = mem.timeline_since(s - WEEK_SECS).unwrap_or_default();
+            let history = mem.suggestions_since(s - WEEK_SECS).unwrap_or_default();
+            let ctx = Ctx { now: s, tz_offset: tz, rules, timeline: &timeline, history: &history };
+            if let Some(top) = self.held.release(&ctx).into_iter().next() {
+                out.extend(self.show(now, top, mem));
+            }
         }
         out
     }
@@ -286,5 +311,44 @@ mod tests {
         let o = of.replaced(NINE + 100.0, &m);
         assert!(o.iter().any(|x| matches!(x, Out::Audit(v) if v["outcome"] == "expired")));
         assert!(of.on_choice(NINE + 200.0, &id, true, &m).is_empty(), "a late answer does nothing");
+    }
+
+    #[test]
+    fn a_trigger_in_quiet_hours_is_held_and_offered_after_them_when_nothing_is_up() {
+        let d = tempfile::tempdir().unwrap();
+        let m = mem(&d);
+        // Quiet 08:00-09:30; NINE is 09:00.
+        let r = rules("## When\n- when I open Zoom, mute Slack\n## Quiet hours\n- 08:00-09:30\n");
+        let mut of = offers();
+        assert!(of.on_trigger(NINE, &opened("Zoom", NINE), &r, &m, false).is_empty());
+        assert_eq!(of.held(), 1);
+        // Still quiet: the tick shows nothing and keeps it.
+        assert!(card(&of.tick(NINE + 60_000.0, &r, &m, false)).is_none());
+        assert_eq!(of.held(), 1);
+        // After 09:30 but a task runs: still held.
+        let after = NINE + 31.0 * 60_000.0;
+        assert!(card(&of.tick(after, &r, &m, true)).is_none());
+        assert_eq!(of.held(), 1);
+        // Nothing up: the card shows once and the hold is empty.
+        let o = of.tick(after + TIMER_MS, &r, &m, false);
+        assert_eq!(card(&o).unwrap().1, "When I open Zoom, mute Slack?");
+        assert_eq!(of.held(), 0);
+        assert!(card(&of.tick(after + 2.0 * TIMER_MS, &r, &m, false)).is_none(), "offered once");
+    }
+
+    #[test]
+    fn a_held_trigger_waits_while_another_card_is_up() {
+        let d = tempfile::tempdir().unwrap();
+        let m = mem(&d);
+        let r = rules("## When\n- when I open Zoom, mute Slack\n- at 09:31, open the standup doc\n## Quiet hours\n- 08:00-09:30\n");
+        let mut of = offers();
+        of.on_trigger(NINE, &opened("Zoom", NINE), &r, &m, false);
+        assert_eq!(of.held(), 1);
+        // 09:31: the clock rule fires first and its card is up, so the held trigger waits.
+        let t = NINE + 31.0 * 60_000.0;
+        of.tick(t - TIMER_MS, &r, &m, true);
+        let o = of.tick(t + 1000.0, &r, &m, false);
+        assert_eq!(card(&o).unwrap().1, "When at 09:31, open the standup doc?");
+        assert_eq!(of.held(), 1, "a card is up: nothing released");
     }
 }

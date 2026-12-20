@@ -6,6 +6,7 @@ use robind::hands::{self, Hands, Tier};
 use robind::look::{self, Look};
 use robind::diagram::{self, DgIn};
 use robind::engine::{Engine, Out};
+use robind::guide::{self, Guides};
 use robind::ipc::{read_frame, write_frame, Incoming};
 use robind::dropped::{Inbox, Subject};
 use robind::mcp::{self, Hub, ToolInfo};
@@ -64,6 +65,8 @@ enum Ev {
     AmbientAnswer(u64, Result<String, String>),
     /// P5 notification summary: a decision job finished.
     NotifyDecided(u64, Result<String, String>),
+    /// A demo guide from `robin-guide` (guide socket): its text, whether to run it now, and where the answer goes.
+    GuideIn(String, bool, tokio::sync::oneshot::Sender<serde_json::Value>),
 }
 
 /// The model-backed parts: Look and its pool, Hands and its two tiers (the strong one started on first use),
@@ -94,13 +97,15 @@ struct Brains {
     /// P5 notification summary, and the engine that decides priorities.
     notify: Notify,
     decider: std::rc::Rc<dyn Decide>,
+    /// P6 demo guides: the latest guide and the run.
+    guide: Guides,
     ev_tx: mpsc::UnboundedSender<Ev>,
 }
 
 impl Brains {
-    /// A task or a question is running: no suggestion card now.
+    /// A task, a question or a demo is running: no unasked card now.
     fn busy(&self) -> bool {
-        self.hands.mode() != hands::Mode::Idle || self.look.busy()
+        self.hands.mode() != hands::Mode::Idle || self.look.busy() || self.guide.active()
     }
 
     /// Runs one step of ambient help with what else is going on, and turns its output into daemon output.
@@ -231,6 +236,37 @@ async fn ambient_answer(content: String, tools: Vec<ToolInfo>, hub: Option<Hub>)
         Err("too_many_tools".into())
     };
     tokio::time::timeout(AMBIENT_ANSWER_WAIT, run).await.map_err(|_| "model_timeout".to_string())?
+}
+
+/// A dropped file that is a demo guide (named `*guide*` or marked `robin-guide`, at most 64 KB), parsed.
+fn dropped_guide(path: &str) -> Option<guide::Guide> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() as usize > guide::MAX_BYTES {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    guide::looks_like_guide(path, &text).then(|| guide::parse(&text).ok()).flatten()
+}
+
+/// One `robin-guide` connection: `{"type":"guide","text","run"}` frames, each answered with `guide_ok` or `guide_error`.
+async fn guide_conn(mut stream: tokio::net::UnixStream, etx: mpsc::UnboundedSender<Ev>) {
+    while let Ok(Some(buf)) = read_frame(&mut stream).await {
+        let v: serde_json::Value = serde_json::from_slice(&buf).unwrap_or_default();
+        let ans = match (v["type"].as_str(), v["text"].as_str()) {
+            (Some("guide"), Some(text)) => {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                if etx.send(Ev::GuideIn(text.to_string(), v["run"].as_bool().unwrap_or(true), tx)).is_err() {
+                    break;
+                }
+                rx.await.unwrap_or_else(|_| serde_json::json!({"type": "guide_error", "error": "robind is stopping"}))
+            }
+            _ => serde_json::json!({"type": "guide_error", "error": "expected {\"type\":\"guide\",\"text\":…}"}),
+        };
+        let Ok(out) = serde_json::to_vec(&ans) else { break };
+        if write_frame(&mut stream, &out).await.is_err() {
+            break;
+        }
+    }
 }
 
 struct Client {
@@ -402,7 +438,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut b = Brains {
         look, pool, hands, fast, strong: None, strong_model, hub, tools_asked: false, mem, offers: Offers::new(),
         rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, tool_call: None, ambient: Ambient::new(),
-        notify: Notify::new(), decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), ev_tx: ev_tx.clone(),
+        notify: Notify::new(), decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), ev_tx: ev_tx.clone(),
     };
     // Eval only: a second socket that takes `inject_transcript`, so hands-eval can speak while the app stays connected.
     let eval_path = (std::env::var("ROBIN_EVAL").as_deref() == Ok("1")).then(|| {
@@ -432,6 +468,27 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }))
         }
         None => None,
+    };
+    // P6: `robin-guide` hands over demo guides on its own socket (mode 0600, same user only), so it never takes the
+    // app's place on the main socket.
+    let guide_path = socket_path.with_file_name("guide.sock");
+    let guide_accept = {
+        let _ = std::fs::remove_file(&guide_path);
+        let l = UnixListener::bind(&guide_path)?;
+        std::fs::set_permissions(&guide_path, std::fs::Permissions::from_mode(0o600))?;
+        let etx = ev_tx.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = l.accept().await else { continue };
+                // SAFETY: geteuid has no preconditions.
+                let me = unsafe { libc::geteuid() };
+                if stream.peer_cred().map(|c| c.uid()).ok() != Some(me) {
+                    continue;
+                }
+                let etx = etx.clone();
+                tokio::spawn(guide_conn(stream, etx));
+            }
+        })
     };
     let accept_tx = ev_tx.clone();
     let accept = tokio::spawn(async move {
@@ -548,6 +605,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         while let Some(o) = queue.pop_front() {
             match o {
                 Out::Audit(v) => {
+                    // P6: a task's end moves a running demo guide on.
+                    if v["kind"] == "task" && b.guide.active() {
+                        let nt = b.hands.next_task_id();
+                        queue.extend(b.guide.on_audit(now_ms(), &v, &nt));
+                    }
                     // P6: a phone task's steps and end go back to the phone.
                     if let Some((r, tx)) = b.remote.as_mut() {
                         for m in r.on_audit(&v) {
@@ -611,7 +673,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     // Any other card (an approval, a suggestion, a notification summary) takes the place of an ambient card.
                     let other_card = match &m {
                         robind::ipc::Outgoing::ChoiceCard { .. } => true,
-                        robind::ipc::Outgoing::AmbientCard { id, .. } => b.offers.owns(id) || b.notify.owns(id),
+                        robind::ipc::Outgoing::AmbientCard { id, .. } => b.offers.owns(id) || b.notify.owns(id) || b.guide.owns(id),
                         _ => false,
                     };
                     if other_card {
@@ -628,6 +690,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let r = b.notify.replaced(now_ms());
                         queue.extend(b.notify_outs(r));
                     }
+                    // ... and of a demo guide's offer.
+                    match &m {
+                        robind::ipc::Outgoing::ChoiceCard { .. } => b.guide.replaced(),
+                        robind::ipc::Outgoing::AmbientCard { id, .. } if !b.guide.owns(id) => b.guide.replaced(),
+                        _ => {}
+                    }
                     // While drawing, the mark rests on its drawing label instead of disappearing.
                     let m = match m {
                         robind::ipc::Outgoing::Presence { state: robind::ipc::PresenceState::Idle, .. }
@@ -643,6 +711,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if let (Some(c), Ok(buf)) = (client, serde_json::to_vec(&m)) {
                         let _ = c.tx.send(buf);
                     }
+                }
+                Out::Guide(h) => {
+                    eprintln!("robind: guide {h:?}");
+                    let nt = b.hands.next_task_id();
+                    queue.extend(b.guide.on_hook(now_ms(), &h, &nt));
                 }
                 Out::Notify(h) => {
                     eprintln!("robind: notify {}", if h == notify::Hook::Ask { "ask" } else { "act" });
@@ -719,10 +792,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         engine.set_look_busy(now_ms(), b.look.busy(), answered);
         engine.set_hands(b.hands.mode());
         engine.set_notify_follow(b.notify.follow_open(now_ms()));
+        engine.set_guide(b.guide.mode());
         let alone_at = alone_since.map(|t| t + ALONE_EXIT_MS);
         let strong_idle = b.strong.as_ref().and_then(Pool::idle_deadline);
         let offers_at = b.mem.as_ref().and(b.offers.next_deadline());
-        let deadline = [engine.next_deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at, offers_at, b.inbox.next_deadline(), b.ambient.next_deadline(), b.notify.next_deadline()]
+        let deadline = [engine.next_deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at, offers_at, b.inbox.next_deadline(), b.ambient.next_deadline(), b.notify.next_deadline(), b.guide.next_deadline()]
             .into_iter()
             .flatten()
             .reduce(f64::min);
@@ -773,6 +847,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let g = b.notify_gate(now_ms());
                 let r = b.notify.tick(now_ms(), &g);
                 outs.extend(b.notify_outs(r));
+                let nt = b.hands.next_task_id();
+                outs.extend(b.guide.tick(now_ms(), &nt));
                 flush(outs, &client, &mut audit, &mut b, &dg);
             }
             ev = ev_rx.recv() => {
@@ -890,6 +966,25 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let outs = b.ambient(now_ms(), |a, g| a.on_answer_done(now_ms(), id, res, g));
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
+                    Ev::GuideIn(text, run, reply) => {
+                        let (ans, outs) = match guide::parse(&text) {
+                            Ok(g) => {
+                                eprintln!("robind: guide from socket steps={} run={run}", g.steps.len());
+                                let ans = serde_json::json!({"type": "guide_ok", "id": g.id, "title": g.title, "steps": g.steps.len()});
+                                let mut outs = b.guide.load(g, false);
+                                if run {
+                                    outs.push(Out::Guide(guide::Hook::Run));
+                                }
+                                (ans, outs)
+                            }
+                            Err(e) => {
+                                eprintln!("robind: guide from socket refused");
+                                (serde_json::json!({"type": "guide_error", "error": e}), vec![])
+                            }
+                        };
+                        let _ = reply.send(ans);
+                        flush(outs, &client, &mut audit, &mut b, &dg);
+                    }
                     Ev::NotifyDecided(id, res) => {
                         eprintln!("robind: notify decide {id} {}", if res.is_ok() { "ok" } else { "failed" });
                         let g = b.notify_gate(now_ms());
@@ -902,6 +997,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         engine.set_drawing(dg.active.load(std::sync::atomic::Ordering::SeqCst));
                         engine.set_hands(b.hands.mode());
                         engine.set_notify_follow(b.notify.follow_open(now_ms()));
+                        engine.set_guide(b.guide.mode());
                         let outs = engine.on_injected(now_ms(), &text);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
@@ -928,6 +1024,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 engine.set_look_busy(now, b.look.busy(), answered);
                                 engine.set_hands(b.hands.mode());
                                 engine.set_notify_follow(b.notify.follow_open(now));
+                                engine.set_guide(b.guide.mode());
                                 // P5 ambient help hears room talk too (RAM only, never logged).
                                 b.ambient.on_transcript(now, t.utterance, &t.text, t.is_final);
                                 let outs = engine.on_transcript(now, &t);
@@ -959,14 +1056,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 outs
                             }
                             Incoming::Dropped { kind, paths, text, .. } => {
+                                let mut outs = vec![];
                                 match Subject::from_msg(&kind, &paths, text.as_deref()) {
                                     Some(sj) => {
                                         eprintln!("robind: dropped kind={} count={}", sj.kind(), sj.count());
+                                        // P6: a dropped demo guide becomes the latest guide, offered on a card.
+                                        if let Subject::Files(ps) = &sj {
+                                            if let Some(g) = ps.iter().find_map(|p| dropped_guide(p)) {
+                                                eprintln!("robind: dropped guide steps={}", g.steps.len());
+                                                let offer = !b.busy();
+                                                outs.extend(b.guide.load(g, offer));
+                                            }
+                                        }
                                         b.inbox.put(now, sj);
                                     }
                                     None => eprintln!("robind: dropped (unusable)"),
                                 }
-                                vec![]
+                                outs
                             }
                             Incoming::ActResult { id, ok, error, t_done: _, data } => {
                                 eprintln!("robind: act_result {id} ok={ok}");
@@ -976,7 +1082,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 eprintln!("robind: user_input {kind}");
                                 b.ambient.on_user_input(now);
                                 b.notify.on_user_input(now);
-                                b.hands.on_user_input(now, &kind, key.as_deref())
+                                let mut o = b.guide.on_user_input(now, &kind, key.as_deref());
+                                o.extend(b.hands.on_user_input(now, &kind, key.as_deref()));
+                                o
                             }
                             Incoming::Choice { id, ok } => {
                                 eprintln!("robind: choice {id} ok={ok}");
@@ -984,6 +1092,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     _ if b.ambient.owns(&id) => {
                                         let r = b.ambient.on_choice(now, &id, ok);
                                         b.ambient_outs(r)
+                                    }
+                                    _ if b.guide.owns(&id) => {
+                                        let nt = b.hands.next_task_id();
+                                        b.guide.on_choice(now, &id, ok, &nt)
                                     }
                                     _ if b.notify.owns(&id) => {
                                         let r = b.notify.on_choice(now, &id, ok);
@@ -1021,7 +1133,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             Incoming::Screen(sc) => {
                                 eprintln!("robind: screen {} image={} elements={} error={}", sc.id, sc.image_b64.as_ref().map_or(0, String::len), sc.elements.len(), sc.error.is_some());
-                                if b.ambient.owns_screen(&sc.id) {
+                                if b.guide.owns_screen(&sc.id) {
+                                    b.guide.on_screen(now, &sc)
+                                } else if b.ambient.owns_screen(&sc.id) {
                                     b.ambient.on_screen(now, &sc, &b.rules.get());
                                     vec![]
                                 } else if b.hands.owns_screen(&sc.id) { b.hands.on_screen(now, &sc) } else { b.look.on_screen(now, &sc) }
@@ -1082,6 +1196,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(a) = eval_accept {
         a.abort();
     }
+    guide_accept.abort();
+    let _ = std::fs::remove_file(&guide_path);
     if let Some(p) = &eval_path {
         let _ = std::fs::remove_file(p);
     }

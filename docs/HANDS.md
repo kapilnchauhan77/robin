@@ -181,3 +181,7 @@ Skill results come back as `act_result{id, ok, error?, data?}`. `data` goes to t
 - Drag in and out: files or text dropped on the presence mark become the subject of the next request ("Robin, summarise this"). A finished result card can be dragged into another app as text.
 - Devices: a phone pairs by scanning a QR code with a one-time key (X25519 key exchange, then ChaCha20-Poly1305 for every message). Messages go through a relay that sees only ciphertext. The relay is a small binary (`robin-relay`) the user runs on a host they choose. A task is identified by an id and its last completed step, so it continues after the Mac changes network (Wi-Fi to VPN) when the connection comes back.
 - Exit test: a task started on the phone finishes on the Mac across a Wi-Fi to VPN switch.
+
+### 5.1 Demo guides (`crates/robind/src/guide.rs`)
+
+docs/GUIDES.md is the contract: the Markdown and JSON format (64 KB, 50 steps, strict), the three ways in (a dropped file, `robin-guide run <file>` over `guide.sock`, "Robin, run this demo"), and the runner. Each step is a Hands task with the step's instruction as its goal, so approvals, refusals, `rules.md` and the limits above apply per step. A step's `say` card and `highlight` ink show before it acts. Voice: next, back, skip, pause, retry, stop; Esc twice stops. A failed step pauses the guide. Audit: guide id, step count, per-step ok and ms, never step text.

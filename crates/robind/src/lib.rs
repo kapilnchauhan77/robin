@@ -22,4 +22,5 @@ pub mod rules;
 pub mod dropped;
 pub mod offers;
 pub mod notify;
+pub mod guide;
 pub mod remote;

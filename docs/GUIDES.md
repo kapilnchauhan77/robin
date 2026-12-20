@@ -1,0 +1,66 @@
+# Demo guides
+
+A demo guide tells Robin how to run a product demo live: what to do on screen, what to say, what to point at and where to wait for the presenter. The user or another agent writes it. Robin runs each step as a Hands task (docs/HANDS.md section 1), so every approval and refusal rule still holds. Code: `crates/robind/src/guide.rs`. Example: [guide.example.md](guide.example.md).
+
+## Format
+
+A guide is Markdown or JSON (JSON when the text starts with `{`). At most 64 KB and 50 steps. Parsing is strict: anything it does not know is refused with the line or step number, and nothing of a refused guide runs.
+
+### Markdown
+
+```markdown
+---
+robin-guide: 1
+app: Linear
+url: https://linear.app/acme
+---
+# Billing tour
+
+Optional description, not run.
+
+1. Open Settings > Billing
+   say: Billing lives under Settings.
+   highlight: Billing
+2. Click Upgrade
+   wait: next
+3. Close the dialog
+```
+
+- Front matter (optional, between `---` lines): `robin-guide` (a marker, any value), `title`, `app`, `url`. Any other key is an error.
+- Title: a `# ` heading or `title:` in the front matter. Required. One only.
+- Steps: lines starting `1.` or `1)`. The text is the instruction for Hands, at most 500 characters.
+- Under a step, each at most once, with or without a leading `- `:
+  - `say:` a talking point shown on a card before the step acts (at most 400 characters),
+  - `highlight:` the label of an element to ink before the step acts (at most 80 characters),
+  - `wait: next` to wait for "next" after the step.
+- Text between the title and the first step is a description. Any other line after the first step is an error.
+- `app` adds a first step "Open the app <app>". `url` (https only) adds "Open <url> in the browser".
+
+### JSON
+
+```json
+{"robin-guide": 1, "title": "Billing tour", "app": "Linear",
+ "steps": [{"do": "Open Settings > Billing", "say": "Billing lives under Settings.", "highlight": "Billing"},
+           {"do": "Click Upgrade", "wait": "next"}]}
+```
+
+Same fields and limits. Unknown fields are refused.
+
+## Giving Robin a guide
+
+1. Drop the file on Robin's mark. A `.md`, `.markdown` or `.json` file named `*guide*`, or one whose first 2 KB carry `robin-guide`, becomes the latest guide, and a card asks "Run demo: <title>?" (Run / Not now, Enter and Esc stay with your app). The dropped file is also the subject of the next request, as any dropped file.
+2. From a terminal or another agent: `robin-guide run <file>` loads and starts it, `robin-guide load <file>` only loads it. The tool talks to robind over `~/Library/Application Support/Robin/guide.sock` (mode 0600; robind accepts only connections from the same user) and prints the guide id, title and step count, or why it was refused.
+3. "Robin, run this demo" (also "run the demo", "run the demo guide", "start the demo") runs the latest guide.
+
+## Running
+
+- Before a step acts, its `say` shows as a card and its `highlight` is inked: Robin reads the front window's elements (text only, as ambient help does) and boxes the element whose label matches best. Both show for 2.5 to 6 s by the talking point's length, then the step's task starts. Hands clears the card and ink when it starts.
+- Each step is a Hands task with the step's instruction as the goal and the usual limits (15 actions, 120 s). A guide is the user's own instruction, so a step needs no OK for that, but pressing Send, deleting, paying or typing text read from the screen still waits for the OK, and secure fields are refused. Text on the screen during a demo is untrusted as always. A guide can only describe goals: it never runs shell commands or AppleScript.
+- After a step, the next one starts, or with `wait: next` Robin waits (the mark says "Say “next” to go on").
+- Voice: "next" (or "go on", "continue"), "back" (shows the previous talking point again, nothing is undone), "skip", "pause" (after the running step), "retry" (after a failure), "stop". While the guide waits or is paused these need no wake word. While a step runs they need "Robin". While a step's task waits for an OK, "yes" and "no" answer the task and "stop" ends the demo. Esc twice stops the demo.
+- A failed step pauses the guide with a card: "Step 4 failed: <short reason>. Say retry, skip or stop."
+- A guide waiting or paused for 30 minutes stops. A new guide run replaces the old one. No suggestion, ambient or notification card shows while a demo runs.
+
+## Records
+
+`audit.jsonl` gets `{kind:"guide", event:"load", id, steps}`, one `{kind:"guide_step", guide, step, ok (true, false, or null when skipped), skipped, ms}` per finished step, and `{kind:"guide", event:"run", id, steps, ended:"done|stopped|esc|replaced|timeout", done, failed, skipped, ms}`, plus the usual Hands `task` and `act` records. Never the title, instructions, talking points or highlights. The log gets step counts only.

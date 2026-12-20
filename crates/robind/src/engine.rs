@@ -47,6 +47,8 @@ pub enum Out {
     CancelTool { id: String },
     /// "Robin, what did I miss?", or "do it" right after a notification summary (notify.rs).
     Notify(crate::notify::Hook),
+    /// "Robin, run this demo", or "next" / "skip" / "stop" while a demo guide runs (guide.rs).
+    Guide(crate::guide::Hook),
     /// A timeline row for memory (P5): `kind` (`action`, `task`), `app` (an action kind or outcome) and a hash.
     /// Never raw text.
     Timeline { kind: &'static str, app: String, detail_hash: String },
@@ -123,6 +125,8 @@ pub struct Engine {
     hands: crate::hands::Mode,
     /// A notification summary was just shown: "do it" / "reply to her" are for it.
     notify_follow: bool,
+    /// A demo guide runs, waits for "next" or is paused.
+    guide: crate::guide::Mode,
 }
 
 /// What Robin can do now: said when a final text for Robin asks for nothing it knows.
@@ -294,13 +298,18 @@ impl Engine {
             index, utt: None, max_utt: None, follow: Follow::default(), idle_at: None, pending: HashMap::new(),
             finished: Vec::new(), next_id: 0, wake_follow_until: None, look_busy: false, drawing: false,
             board_labels: Vec::new(), talk_chain: 0, hands: crate::hands::Mode::Idle,
-            notify_follow: false,
+            notify_follow: false, guide: crate::guide::Mode::Idle,
         }
     }
 
     /// A task runs, waits for an OK or is paused: short replies ("yes", "go on", "stop") are for it.
     pub fn set_hands(&mut self, mode: crate::hands::Mode) {
         self.hands = mode;
+    }
+
+    /// What the demo guide runner is doing: its short replies need no wake word while it waits or is paused.
+    pub fn set_guide(&mut self, mode: crate::guide::Mode) {
+        self.guide = mode;
     }
 
     /// A notification summary is on screen or was just shown (notify.rs `follow_open`).
@@ -490,6 +499,28 @@ impl Engine {
         let u = self.utt.as_mut().unwrap();
         if u.closed {
             return out;
+        }
+        // Demo guides (guide.rs): "Robin, run this demo"; while one runs "next", "back", "skip", "pause", "retry",
+        // "stop" (without the wake word while it waits for "next" or is paused). A task's own replies win while it
+        // waits for an OK or is paused, except stopping the demo.
+        if t.is_final && !u.acted && !u.about_robin && !self.drawing {
+            let named = wake_rest.is_some() || u.wake_follow;
+            let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
+            let quiet_ok = matches!(self.guide, crate::guide::Mode::Waiting | crate::guide::Mode::Paused);
+            let hook = if named && crate::guide::is_run(&cmd) {
+                Some(crate::guide::Hook::Run)
+            } else {
+                crate::guide::reply(&cmd, self.guide, self.hands).filter(|_| named || quiet_ok)
+            };
+            if let Some(h) = hook {
+                u.acted = true;
+                u.for_robin = true;
+                u.final_seen = true;
+                self.idle_at = None;
+                out.push(Out::Guide(h));
+                self.close_utt(now, &mut out);
+                return out;
+            }
         }
         // A short reply to a running task: "yes" / "no" while it waits for an OK, "go on" while paused, with or
         // without the wake word; "Robin, stop" while it runs.
@@ -2170,5 +2201,30 @@ mod tests {
         let o = e.on_transcript(7000.0, &tr(7, "Do it.", true, Some(6990.0), 7000.0));
         assert_eq!(notify_hook(&o), None);
         assert!(o.contains(&Out::Hands(crate::hands::Hook::Approve)));
+    }
+
+    fn guide_hook(o: &[Out]) -> Option<crate::guide::Hook> {
+        o.iter().find_map(|x| if let Out::Guide(h) = x { Some(h.clone()) } else { None })
+    }
+
+    #[test]
+    fn demo_guide_words() {
+        use crate::guide::{Hook as G, Mode as M};
+        let mut e = eng();
+        assert_eq!(guide_hook(&e.on_transcript(1000.0, &tr(1, "Robin, run this demo.", true, Some(990.0), 1000.0))), Some(G::Run));
+        assert_eq!(guide_hook(&e.on_transcript(2000.0, &tr(2, "Run this demo.", true, Some(1990.0), 2000.0))), None, "needs the wake word");
+        // Running: "next" alone is room talk, "Robin, skip" is for the guide.
+        e.set_guide(M::Running);
+        assert_eq!(guide_hook(&e.on_transcript(3000.0, &tr(3, "Next.", true, Some(2990.0), 3000.0))), None);
+        assert_eq!(guide_hook(&e.on_transcript(4000.0, &tr(4, "Robin, skip.", true, Some(3990.0), 4000.0))), Some(G::Skip));
+        // Waiting for "next": no wake word needed.
+        e.set_guide(M::Waiting);
+        assert_eq!(guide_hook(&e.on_transcript(5000.0, &tr(5, "Next.", true, Some(4990.0), 5000.0))), Some(G::Next));
+        // A task waiting for an OK keeps "yes" and "no"; "stop" ends the demo.
+        e.set_guide(M::Running);
+        e.set_hands(crate::hands::Mode::Waiting);
+        let o = e.on_transcript(6000.0, &tr(6, "No.", true, Some(5990.0), 6000.0));
+        assert!(o.contains(&Out::Hands(crate::hands::Hook::Deny)) && guide_hook(&o).is_none());
+        assert_eq!(guide_hook(&e.on_transcript(7000.0, &tr(7, "Robin, stop.", true, Some(6990.0), 7000.0))), Some(G::Stop));
     }
 }

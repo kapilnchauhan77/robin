@@ -70,7 +70,7 @@ fn run_one(t: &EvalTask, eval_sock: &PathBuf, audit: &PathBuf) -> (bool, Option<
     let line = json!({
         "id": t.id, "app": t.app, "pass": ok, "setup_status": setup, "check_status": status,
         "sent": sent.is_ok(), "ended": end.as_ref().map(|e| e.ended.clone()), "why": end.as_ref().map(|e| e.why.clone()),
-        "steps": end.as_ref().map(|e| e.steps), "ms": ms.map(f64::round),
+        "steps": end.as_ref().map(|e| e.steps), "pauses": end.as_ref().map(|e| e.pauses), "ms": ms.map(f64::round),
     });
     (ok, ms, line)
 }

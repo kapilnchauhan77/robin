@@ -521,6 +521,8 @@ struct Task {
     attempt: u32,
     caps: u32,
     pause_after_act: bool,
+    /// Times user input paused the task (the audit's `pauses`: an eval run with pauses was not left alone).
+    pauses: u32,
     label: String,
     /// The last skill result, for the next plan only.
     data: Option<String>,
@@ -866,7 +868,7 @@ impl Hands {
         out.push(Out::Timeline { kind: "task", app: ended.to_string(), detail_hash: detail_hash(&t.goal) });
         out.push(Out::Audit(json!({
             "t": now, "kind": "task", "id": t.id, "steps": t.actions, "ended": ended, "why": why,
-            "tier_max": t.tier_max.as_str(), "approvals": t.approvals,
+            "tier_max": t.tier_max.as_str(), "approvals": t.approvals, "pauses": t.pauses,
             "ms": {"total": (now - t.t_start).round(), "first_action": t.first_action.map(|f| (f - t.t_start).round())},
         })));
     }
@@ -882,7 +884,7 @@ impl Hands {
                     id: format!("h{}", self.next), goal: goal.clone(), t_start: now, phase: Phase::Plan, deadline: now,
                     budget_end: now + MAX_MS, steps: vec![], actions: 0, tier: Tier::Fast, tier_max: Tier::Fast, bad: 0,
                     repeats: 0, last_sig: None, approvals: 0, first_action: None, screen: None, attempt: 0, caps: 0,
-                    pause_after_act: false, label: WORKING.into(), data: None, note: None, subject: None, tainted: false,
+                    pause_after_act: false, pauses: 0, label: WORKING.into(), data: None, note: None, subject: None, tainted: false,
                     trust: *trust,
                 });
                 let subject = self.subject.take();
@@ -1299,6 +1301,7 @@ impl Hands {
     fn after_act(&mut self, now: f64, wait: f64, out: &mut Vec<Out>) {
         let t = self.task.as_mut().unwrap();
         if std::mem::take(&mut t.pause_after_act) {
+            t.pauses += 1;
             t.phase = Phase::Paused { since: now };
             t.deadline = now + PAUSE_MAX_MS;
             presence(out, PresenceState::Heard, PAUSED);
@@ -1328,6 +1331,7 @@ impl Hands {
             Phase::Act { .. } => t.pause_after_act = true, // the action in flight finishes, nothing new starts
             Phase::Look { .. } | Phase::Plan | Phase::Settle => {
                 t.attempt += 1; // a late answer to this look is dropped
+                t.pauses += 1;
                 t.phase = Phase::Paused { since: now };
                 t.deadline = now + PAUSE_MAX_MS;
                 presence(&mut out, PresenceState::Heard, PAUSED);
@@ -1774,6 +1778,28 @@ mod tests {
         started(&mut h, 0.0);
         h.on_user_input(20.0, "scroll", None);
         assert_eq!(task_rec(&h.tick(20.0 + PAUSE_MAX_MS)).unwrap()["why"], "paused_too_long");
+    }
+
+    #[test]
+    fn the_task_record_counts_pauses() {
+        // a task the user never touched: 0
+        let mut h = hands();
+        let j = started(&mut h, 0.0);
+        let o = h.on_model_done(10.0, &j.id, j.attempt, Ok(r#"{"done":true,"say":"ok"}"#.into()));
+        assert_eq!(task_rec(&o).unwrap()["pauses"], 0);
+        // paused while planning, resumed, paused after the action in flight: 2 (input while paused adds none)
+        let mut h = hands();
+        let j = started(&mut h, 0.0);
+        h.on_user_input(20.0, "key", None);
+        h.on_user_input(30.0, "key", None);
+        let c = cap(&h.on_hook(1000.0, &Hook::Resume));
+        h.on_screen(1100.0, &screen(&c, std_els()));
+        let j2 = h.take_jobs().pop().unwrap();
+        assert_ne!(j.attempt, j2.attempt);
+        let (id, _) = act(&h.on_model_done(1200.0, &j2.id, j2.attempt, Ok(TYPE_USER.into()))).unwrap();
+        h.on_user_input(1250.0, "click", None);
+        h.on_act_result(1300.0, &id, true, None, None);
+        assert_eq!(task_rec(&h.tick(1300.0 + PAUSE_MAX_MS)).unwrap()["pauses"], 2);
     }
 
     #[test]

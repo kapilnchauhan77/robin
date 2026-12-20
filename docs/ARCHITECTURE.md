@@ -230,7 +230,7 @@ From the review of clarifying questions and teaching mode:
 From Kapil's live session:
 
 - [ ] G1 "Open X" where X is not an app (a chat, a channel or a person) goes to Hands instead of being dropped
-- [ ] G2 Robin keeps a 2-hour, memory-only index of the names it has seen per app, so "Prashant" means the Slack chat. When the name is ambiguous, Robin asks
+- [ ] G2 Robin always remembers whom Kapil talks to and when: name, app, first and last seen, never message text. It is stored in the ontology at `~/Robin/history/` (`interactions.jsonl` and `contacts.json`, readable by Kapil only), so "Prashant" means the Slack chat. When the name is ambiguous, Robin asks. "Robin, forget <name>" removes a person
 - [ ] G3 "His chat" and "click on it" refer back to the last task
 - [ ] G4 A wake word at the end ("…, Robin") and corrections ("no, it's right there") are heard
 - [ ] G5 "Start teaching mode", "lesson on …", "explain … to me" and similar phrases start a lesson

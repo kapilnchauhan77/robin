@@ -172,6 +172,18 @@ impl Memory {
             .map_err(|e| e.to_string())
     }
 
+    /// Inserts many rows in one transaction (used by the usage import).
+    pub fn record_events(&self, rows: &[TimelineRow]) -> Result<(), String> {
+        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        {
+            let mut st = tx.prepare("INSERT INTO timeline(t, kind, app, detail_hash) VALUES (?1, ?2, ?3, ?4)").map_err(|e| e.to_string())?;
+            for r in rows {
+                st.execute(params![r.t, r.kind, r.app, r.detail_hash]).map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
     /// Rows with `t >= since`, oldest first.
     pub fn timeline_since(&self, since: i64) -> Result<Vec<TimelineRow>, String> {
         let mut st = self

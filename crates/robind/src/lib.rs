@@ -16,6 +16,7 @@ pub mod sites;
 pub mod mcp;
 pub mod memory;
 pub mod proactive;
+pub mod usage;
 pub mod reach;
 pub mod rules;
 pub mod dropped;

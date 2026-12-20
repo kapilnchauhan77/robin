@@ -88,6 +88,38 @@ pub struct Screen {
     pub cg_windows: Option<u32>,
     #[serde(default)]
     pub t_captured: f64,
+    /// With `capture_screen{ax: true}`: the front window's elements (at most 200) and the snapshot they belong to.
+    #[serde(default)]
+    pub elements: Vec<Element>,
+    #[serde(default)]
+    pub snapshot: Option<String>,
+    /// The front window's title, when the app sends it (otherwise the `AXWindow` element's label is used).
+    #[serde(default)]
+    pub window_title: Option<String>,
+}
+
+/// One accessibility element of the front window. `frame` in global screen points, top-left origin.
+#[derive(Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct Element {
+    pub id: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub frame: Rect,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub focused: bool,
+    #[serde(default)]
+    pub secure: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -532,7 +564,7 @@ impl Look {
     fn new_req(&mut self, now: f64, utt: i64, question: String, confirmed: bool, speech_end: Option<f64>, out: &mut Vec<Out>) {
         self.next += 1;
         let id = format!("l{}", self.next);
-        send(out, Outgoing::CaptureScreen { id: id.clone() });
+        send(out, Outgoing::CaptureScreen { id: id.clone(), ax: false });
         let deadline = now + if confirmed { SCREEN_WAIT_MS } else { SPEC_KEEP_MS };
         self.reqs.push(Req {
             id, utt, question, confirmed, speech_end, screen: None, t_captured: None, asked: None, attempt: 0,
@@ -922,7 +954,7 @@ mod tests {
         o.iter().filter_map(|x| if let Out::Audit(v) = x { Some(v) } else { None }).collect()
     }
     fn capture_id(o: &[Out]) -> String {
-        sends(o).iter().find_map(|m| if let Outgoing::CaptureScreen { id } = m { Some(id.clone()) } else { None }).unwrap()
+        sends(o).iter().find_map(|m| if let Outgoing::CaptureScreen { id, .. } = m { Some(id.clone()) } else { None }).unwrap()
     }
     fn ask(utt: i64, q: &str, fin: bool, se: f64) -> Hook {
         Hook::Ask { utt, question: Some(q.into()), is_final: fin, speech_end: Some(se) }

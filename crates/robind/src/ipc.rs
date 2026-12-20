@@ -75,7 +75,7 @@ pub enum Incoming {
         t_done: f64,
     },
     /// The screen for a `capture_screen` request (or the reason there is none).
-    Screen(crate::look::Screen),
+    Screen(Box<crate::look::Screen>),
     /// The speaker started talking again (from audio energy), before any words are recognised. Lets the drawing
     /// wait for the rest of a sentence instead of sending half of it.
     Voice {
@@ -89,6 +89,37 @@ pub enum Incoming {
         t_shown: f64,
         #[serde(default)]
         snapped: usize,
+    },
+    /// A task action (`act{id}`) finished. `data`: a skill's result, for the model only, never logged.
+    ActResult {
+        id: String,
+        ok: bool,
+        #[serde(default)]
+        error: Option<String>,
+        #[serde(default)]
+        t_done: f64,
+        #[serde(default)]
+        data: Option<serde_json::Value>,
+    },
+    /// The user moved the pointer (30 points or more), clicked, scrolled or pressed a key, not through Robin.
+    /// `kind`: `pointer`, `click`, `scroll`, `key`, or `esc` (Esc pressed; also `kind:"key", key:"esc"`).
+    UserInput {
+        #[serde(default)]
+        kind: String,
+        #[serde(default)]
+        key: Option<String>,
+        #[serde(default)]
+        t: f64,
+    },
+    /// The answer to a `choice_card`: a button, Enter (`ok: true`) or Esc (`ok: false`).
+    Choice {
+        id: String,
+        #[serde(default)]
+        ok: bool,
+    },
+    /// Eval only (`ROBIN_EVAL=1`, on the eval socket): a final transcript, as if spoken.
+    InjectTranscript {
+        text: String,
     },
     #[serde(other)]
     Unknown,
@@ -132,6 +163,28 @@ pub enum Outgoing {
     /// Capture the display the pointer is on and answer with `screen{id}`.
     CaptureScreen {
         id: String,
+        /// Also list the front window's accessibility elements (`elements`, `snapshot` in the answer).
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        ax: bool,
+    },
+    /// Do one task step (docs/HANDS.md 1.6). `action`: one row of the action table, `el` an element id of
+    /// `snapshot`, `x, y` in global screen points.
+    Act {
+        id: String,
+        task: String,
+        step: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        snapshot: Option<String>,
+        action: serde_json::Value,
+    },
+    /// A card with two buttons. Enter presses `yes`, Esc presses `no`. Answered with `choice{id, ok}`; no answer
+    /// before `ttl_ms` counts as no.
+    ChoiceCard {
+        id: String,
+        text: String,
+        yes: String,
+        no: String,
+        ttl_ms: u64,
     },
     /// Draw these marks (global screen points, top-left origin) on top of the screen.
     Ink {
@@ -208,6 +261,25 @@ mod tests {
         }
         let u: Incoming = serde_json::from_str(r#"{"type":"future_thing","x":1}"#).unwrap();
         assert_eq!(u, Incoming::Unknown);
+    }
+
+    #[test]
+    fn hands_messages() {
+        let m: Incoming = serde_json::from_str(r#"{"type":"act_result","id":"h1.2","ok":false,"error":"no_element","t_done":5.0}"#).unwrap();
+        assert_eq!(m, Incoming::ActResult { id: "h1.2".into(), ok: false, error: Some("no_element".into()), t_done: 5.0, data: None });
+        let m: Incoming = serde_json::from_str(r#"{"type":"user_input","kind":"click","t":1.0}"#).unwrap();
+        assert!(matches!(m, Incoming::UserInput { kind, key: None, .. } if kind == "click"));
+        let m: Incoming = serde_json::from_str(r#"{"type":"choice","id":"c1","ok":true}"#).unwrap();
+        assert_eq!(m, Incoming::Choice { id: "c1".into(), ok: true });
+        // capture_screen carries ax only when asked
+        let v = serde_json::to_value(Outgoing::CaptureScreen { id: "l1".into(), ax: false }).unwrap();
+        assert!(v.get("ax").is_none());
+        let v = serde_json::to_value(Outgoing::CaptureScreen { id: "h1.c1".into(), ax: true }).unwrap();
+        assert_eq!(v["ax"], true);
+        let v = serde_json::to_value(Outgoing::Act { id: "h1.1".into(), task: "h1".into(), step: 1, snapshot: Some("s9".into()), action: serde_json::json!({"kind":"press","el":"e3"}) }).unwrap();
+        assert_eq!((v["type"].as_str(), v["action"]["kind"].as_str(), v["snapshot"].as_str()), (Some("act"), Some("press"), Some("s9")));
+        let v = serde_json::to_value(Outgoing::ChoiceCard { id: "c1".into(), text: "Press Send?".into(), yes: "Send".into(), no: "Cancel".into(), ttl_ms: 60_000 }).unwrap();
+        assert_eq!((v["type"].as_str(), v["yes"].as_str(), v["ttl_ms"].as_u64()), (Some("choice_card"), Some("Send"), Some(60_000)));
     }
 
     #[test]

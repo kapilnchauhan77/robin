@@ -156,7 +156,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ink.clear()  // an older answer card or ink would sit where the buttons are, and Esc must reach the choice
             choice.show(id: id, text: t, yes: m["yes"] as? String ?? "Yes", no: m["no"] as? String ?? "No",
                         ttlMs: m["ttl_ms"] as? Double ?? 60000, keys: m["keys"] as? Bool ?? true,
-                        options: m["options"] as? [String] ?? [])
+                        options: m["options"] as? [String] ?? [], input: m["input"] as? Bool ?? false)
         case "clear_ink":
             ink.clear()  // a choice card stays: only its own `dismiss_choice` takes it down
         case "dismiss_choice":

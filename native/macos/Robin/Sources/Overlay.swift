@@ -493,7 +493,14 @@ private final class ChoiceButton: NSView {
 
 /// `choice_card`: the answer-card look with two buttons. Enter = yes, Esc = no (global and local key monitors that only
 /// observe, except when Robin is the front app). One at a time: a new card answers the old one `ok:false`.
+/// A panel that can take typing (a lesson card's answer field) without activating Robin: it becomes key only when the
+/// user clicks into it.
+private final class KeyPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+}
+
 /// With `options` (a task's question, at most 4) each option is a button answered with `choice{ok:true, option}`.
+/// With `input` (a lesson's question, docs/TEACH.md) a text field above the buttons: Return sends `choice{ok:true, text}`.
 @MainActor
 final class ChoiceCard {
     private let daemon: Daemon
@@ -501,6 +508,8 @@ final class ChoiceCard {
     private var yesPanel: NSPanel?
     private var noPanel: NSPanel?
     private var optionPanels: [(NSPanel, CGFloat)] = []
+    private var inputPanel: NSPanel?
+    private let inputH: CGFloat = 26
     private var yesW: CGFloat = 64, noW: CGFloat = 64
     private var currentId: String?
     private var gen = 0
@@ -522,8 +531,8 @@ final class ChoiceCard {
 
     /// `keys: false` (an unasked ambient card): only a click answers it, so Enter and Esc stay with the user's app.
     /// An empty `yes` shows the `no` button only, and Enter does not answer it.
-    func show(id: String, text: String, yes: String, no: String, ttlMs: Double, keys: Bool = true, options: [String] = []) {
-        if let old = currentId { answer(old, false) }
+    func show(id: String, text: String, yes: String, no: String, ttlMs: Double, keys: Bool = true, options: [String] = [], input: Bool = false) {
+        if let old = currentId { answer(old, false, why: "replaced") }
         gen += 1
         let g = gen
         currentId = id
@@ -538,11 +547,13 @@ final class ChoiceCard {
             let t = String(o.prefix(20))
             return (buttonPanel(t, primary: i == 0) { [weak self] in self?.pick(id, i) }, ChoiceButton.width(t))
         }
+        inputPanel = input ? inputField(id) : nil
+        card.extraBottom = input ? 42 + inputH + 8 : 42
         let row = optionPanels.reduce(yesW + noW) { $0 + $1.1 + 8 } + 48
-        card.minWidth = max(240, row)
+        card.minWidth = max(input ? 360 : 240, row)
         // The card's own timer runs a little longer than ours, so ours always answers first.
         card.show(text, ttlMs: ttlMs + 1000, error: false)
-        for p in [yp, np].compactMap({ $0 }) + optionPanels.map(\.0) {
+        for p in [yp, np, inputPanel].compactMap({ $0 }) + optionPanels.map(\.0) {
             p.alphaValue = 0
             p.orderFrontRegardless()
             NSAnimationContext.runAnimationGroup { c in c.duration = 0.18; p.animator().alphaValue = 1 }
@@ -552,8 +563,42 @@ final class ChoiceCard {
         log("choice card \(id) shown chars=\(text.count) ttl=\(Int(ttlMs))ms")
         DispatchQueue.main.asyncAfter(deadline: .now() + ttlMs / 1000) { [weak self] in
             guard let self, self.gen == g else { return }
-            self.answer(id, false)
+            self.answer(id, false, why: "timeout")
         }
+    }
+
+    /// The typed-answer field. It takes the keyboard only after the user clicks into it; Return sends the text.
+    private func inputField(_ id: String) -> NSPanel {
+        let p = KeyPanel(contentRect: NSRect(x: 0, y: 0, width: 300, height: inputH), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        p.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+        p.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.hidesOnDeactivate = false
+        p.isReleasedWhenClosed = false
+        p.becomesKeyOnlyIfNeeded = true
+        p.sharingType = panelSharing()
+        let f = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: inputH))
+        f.placeholderString = "Type your answer, then Return"
+        f.appearance = NSAppearance(named: .darkAqua)
+        f.bezelStyle = .roundedBezel
+        f.font = NSFont.systemFont(ofSize: 13)
+        f.autoresizingMask = [.width]
+        f.target = self
+        f.action = #selector(submitTyped(_:))
+        p.contentView = f
+        return p
+    }
+
+    @objc private func submitTyped(_ sender: NSTextField) {
+        let t = sender.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let id = currentId, !t.isEmpty else { return }
+        currentId = nil
+        gen += 1
+        takeDown()
+        log("choice \(id) typed chars=\(t.count)")
+        daemon.send(["type": "choice", "id": id, "ok": true, "text": String(t.prefix(2000))])
     }
 
     private func buttonPanel(_ title: String, primary: Bool, _ onClick: @escaping () -> Void) -> NSPanel {
@@ -577,13 +622,15 @@ final class ChoiceCard {
             x -= 8
         }
         noPanel?.setFrame(NSRect(x: x - noW, y: y, width: noW, height: buttonH), display: true)
+        inputPanel?.setFrame(NSRect(x: f.minX + 16, y: y + buttonH + 8, width: f.width - 32, height: inputH), display: true)
     }
 
     private func takeDown() {
         removeKeys()
-        for p in [yesPanel, noPanel].compactMap({ $0 }) + optionPanels.map(\.0) { p.orderOut(nil) }
+        for p in [yesPanel, noPanel, inputPanel].compactMap({ $0 }) + optionPanels.map(\.0) { p.orderOut(nil) }
         yesPanel = nil
         noPanel = nil
+        inputPanel = nil
         optionPanels = []
         card.hide()
     }
@@ -597,13 +644,16 @@ final class ChoiceCard {
         daemon.send(["type": "choice", "id": id, "ok": true, "option": index])
     }
 
-    private func answer(_ id: String, _ ok: Bool) {
+    /// `why`: `timeout` or `replaced` when no button answered it.
+    private func answer(_ id: String, _ ok: Bool, why: String? = nil) {
         guard currentId == id else { return }
         currentId = nil
         gen += 1
         takeDown()
-        log("choice \(id) ok=\(ok)")
-        daemon.send(["type": "choice", "id": id, "ok": ok])
+        log("choice \(id) ok=\(ok)\(why.map { " why=\($0)" } ?? "")")
+        var m: [String: Any] = ["type": "choice", "id": id, "ok": ok]
+        if let why { m["why"] = why }
+        daemon.send(m)
     }
 
     /// Takes the card `id` down without answering: the daemon already has its answer (a spoken yes or no, or the task

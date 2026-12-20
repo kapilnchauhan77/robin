@@ -24,6 +24,11 @@ pub fn default_db_path() -> PathBuf {
 /// Where the database key comes from. The real one is the Keychain, tests use a fixed key.
 pub trait KeyProvider {
     fn key(&self) -> Result<String, String>;
+    /// Like `key`, told whether the database file already exists. A provider must not invent a new key for an
+    /// existing database, because that would orphan its data.
+    fn key_for(&self, _db_exists: bool) -> Result<String, String> {
+        self.key()
+    }
 }
 
 pub struct FixedKey(pub String);
@@ -34,43 +39,76 @@ impl KeyProvider for FixedKey {
     }
 }
 
-/// Fetches the key with `security find-generic-password`, creating a random one with
-/// `add-generic-password` on first use. The key is passed to `security` as an argument, which is how the CLI works.
+/// Exit code of `security` when the keychain item does not exist (errSecItemNotFound).
+const SECURITY_NOT_FOUND: i32 = 44;
+
+/// Runs `/usr/bin/security` with `args` and optional stdin. Returns `(exit code, stdout)`.
+pub type SecurityRunner = fn(&[&str], Option<&str>) -> Result<(i32, String), String>;
+
+fn run_security(args: &[&str], stdin: Option<&str>) -> Result<(i32, String), String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new("/usr/bin/security")
+        .args(args)
+        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "security_missing".to_string())?;
+    if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        let _ = pipe.write_all(text.as_bytes());
+    }
+    let out = child.wait_with_output().map_err(|_| "security_missing".to_string())?;
+    Ok((out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).trim().to_string()))
+}
+
+/// Fetches the key with `security find-generic-password`. A key is created only when the item does not exist
+/// (exit 44) and no database exists yet. Any other failure (locked keychain, denied access prompt) is an error and
+/// never replaces an existing key. The key is passed to `security -i` on stdin, so it is not in any process's argv.
 pub struct KeychainKey {
     pub service: String,
     pub account: String,
+    pub runner: SecurityRunner,
 }
 
 impl Default for KeychainKey {
     fn default() -> Self {
-        KeychainKey { service: KEYCHAIN_SERVICE.into(), account: "Robin".into() }
+        KeychainKey { service: KEYCHAIN_SERVICE.into(), account: "Robin".into(), runner: run_security }
+    }
+}
+
+impl KeychainKey {
+    fn lookup_or_create(&self, db_exists: bool) -> Result<String, String> {
+        let (code, out) = (self.runner)(&["find-generic-password", "-s", &self.service, "-a", &self.account, "-w"], None)?;
+        if code == 0 {
+            return if out.is_empty() { Err("keychain_empty_key".into()) } else { Ok(out) };
+        }
+        if code != SECURITY_NOT_FOUND {
+            return Err(format!("keychain_unavailable_{code}"));
+        }
+        if db_exists {
+            return Err("keychain_key_missing".into());
+        }
+        let mut raw = [0u8; 32];
+        getrandom::fill(&mut raw).map_err(|_| "random".to_string())?;
+        let key: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        // No -U: an item created meanwhile is never overwritten (security then fails with a duplicate error).
+        let cmd = format!("add-generic-password -s \"{}\" -a \"{}\" -w {}\n", self.service, self.account, key);
+        let (code, _) = (self.runner)(&["-i"], Some(&cmd))?;
+        if code == 0 {
+            Ok(key)
+        } else {
+            Err("keychain_denied".into())
+        }
     }
 }
 
 impl KeyProvider for KeychainKey {
     fn key(&self) -> Result<String, String> {
-        let find = Command::new("/usr/bin/security")
-            .args(["find-generic-password", "-s", &self.service, "-a", &self.account, "-w"])
-            .output()
-            .map_err(|_| "security_missing".to_string())?;
-        if find.status.success() {
-            let k = String::from_utf8_lossy(&find.stdout).trim().to_string();
-            if !k.is_empty() {
-                return Ok(k);
-            }
-        }
-        let mut raw = [0u8; 32];
-        getrandom::fill(&mut raw).map_err(|_| "random".to_string())?;
-        let key: String = raw.iter().map(|b| format!("{b:02x}")).collect();
-        let add = Command::new("/usr/bin/security")
-            .args(["add-generic-password", "-s", &self.service, "-a", &self.account, "-w", &key, "-U"])
-            .output()
-            .map_err(|_| "security_missing".to_string())?;
-        if add.status.success() {
-            Ok(key)
-        } else {
-            Err("keychain_denied".into())
-        }
+        self.lookup_or_create(false)
+    }
+    fn key_for(&self, db_exists: bool) -> Result<String, String> {
+        self.lookup_or_create(db_exists)
     }
 }
 
@@ -153,7 +191,7 @@ impl Memory {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|_| "mkdir".to_string())?;
         }
-        let key = keys.key()?;
+        let key = keys.key_for(path.exists())?;
         let conn = Connection::open(path).map_err(|e| format!("open: {e}"))?;
         conn.pragma_update(None, "key", &key).map_err(|e| format!("key: {e}"))?;
         // A wrong key surfaces here as "file is not a database".
@@ -262,6 +300,66 @@ pub fn detail_hash(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod keychain {
+        use super::super::*;
+        use std::sync::Mutex;
+        static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        static LOCK: Mutex<()> = Mutex::new(());
+
+        fn kc(r: SecurityRunner) -> KeychainKey {
+            KeychainKey { service: "s".into(), account: "a".into(), runner: r }
+        }
+        fn missing(args: &[&str], stdin: Option<&str>) -> Result<(i32, String), String> {
+            LOG.lock().unwrap().push(format!("{} {}", args[0], stdin.unwrap_or("")));
+            Ok(if args[0] == "find-generic-password" { (44, String::new()) } else { (0, String::new()) })
+        }
+        fn locked(args: &[&str], _: Option<&str>) -> Result<(i32, String), String> {
+            LOG.lock().unwrap().push(args[0].to_string());
+            Ok((36, String::new()))
+        }
+        fn found(args: &[&str], _: Option<&str>) -> Result<(i32, String), String> {
+            LOG.lock().unwrap().push(args[0].to_string());
+            Ok((0, "abc\n".trim().to_string()))
+        }
+
+        #[test]
+        fn not_found_creates_key_via_stdin_without_overwrite() {
+            let _g = LOCK.lock().unwrap();
+            LOG.lock().unwrap().clear();
+            let k = kc(missing).key_for(false).unwrap();
+            assert_eq!(k.len(), 64);
+            let log = LOG.lock().unwrap().clone();
+            assert_eq!(log.len(), 2);
+            assert!(log[1].starts_with("-i add-generic-password") && log[1].contains(&k) && !log[1].contains(" -U"));
+        }
+
+        #[test]
+        fn other_error_is_error_and_creates_nothing() {
+            let _g = LOCK.lock().unwrap();
+            LOG.lock().unwrap().clear();
+            assert_eq!(kc(locked).key_for(false), Err("keychain_unavailable_36".into()));
+            assert_eq!(LOG.lock().unwrap().clone(), vec!["find-generic-password".to_string()]);
+        }
+
+        #[test]
+        fn existing_db_with_missing_key_is_error() {
+            let _g = LOCK.lock().unwrap();
+            LOG.lock().unwrap().clear();
+            assert_eq!(kc(missing).key_for(true), Err("keychain_key_missing".into()));
+            assert_eq!(LOG.lock().unwrap().len(), 1);
+        }
+
+        #[test]
+        fn open_refuses_to_replace_key_of_existing_db() {
+            let _g = LOCK.lock().unwrap();
+            let d = tempfile::tempdir().unwrap();
+            let p = d.path().join("memory.db");
+            Memory::open(&p, &FixedKey("k".repeat(64))).unwrap();
+            assert_eq!(Memory::open(&p, &kc(missing)).err(), Some("keychain_key_missing".into()));
+            assert_eq!(Memory::open(&p, &kc(found)).err(), Some("bad_key".into()));
+        }
+    }
 
     fn open(dir: &Path) -> Memory {
         Memory::open(&dir.join("memory.db"), &FixedKey("k".repeat(64))).unwrap()

@@ -310,6 +310,63 @@ pub fn suggest(ctx: &Ctx, trigger: &Trigger) -> Vec<Suggestion> {
     if in_quiet_hours(ctx.rules, ctx.now, ctx.tz_offset) {
         return Vec::new();
     }
+    suggest_ignoring_quiet(ctx, trigger)
+}
+
+/// A held trigger older than this when quiet hours end is dropped as stale.
+pub const HOLD_MAX_SECS: i64 = 2 * 3600;
+const HOLD_MAX_ENTRIES: usize = 16;
+
+/// Triggers that fired during quiet hours. Quiet hours hold cards (docs/HANDS.md section 4): the caller calls
+/// [`Held::hold`] instead of dropping the trigger, and [`Held::release`] on its periodic tick.
+#[derive(Debug, Default)]
+pub struct Held {
+    triggers: Vec<Trigger>,
+}
+
+impl Held {
+    pub fn len(&self) -> usize {
+        self.triggers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.triggers.is_empty()
+    }
+
+    /// Keeps `trigger` until quiet hours end. A repeat of the same trigger replaces the older one. At most 16 are kept.
+    pub fn hold(&mut self, trigger: Trigger) {
+        self.triggers.retain(|t| t.pattern_key() != trigger.pattern_key() || t.name != trigger.name);
+        self.triggers.push(trigger);
+        if self.triggers.len() > HOLD_MAX_ENTRIES {
+            self.triggers.remove(0);
+        }
+    }
+
+    /// Nothing while quiet hours are on. Afterwards: drops triggers older than [`HOLD_MAX_SECS`], re-evaluates the
+    /// rest against the current history (so cooldowns, scores and accepted patterns still apply) and returns the
+    /// suggestions best score first. The caller shows the first one. All held triggers are cleared on release,
+    /// so only the best card is offered.
+    pub fn release(&mut self, ctx: &Ctx) -> Vec<Suggestion> {
+        if self.triggers.is_empty() || in_quiet_hours(ctx.rules, ctx.now, ctx.tz_offset) {
+            return Vec::new();
+        }
+        let mut out: Vec<Suggestion> = Vec::new();
+        for t in std::mem::take(&mut self.triggers) {
+            if ctx.now - t.t > HOLD_MAX_SECS {
+                continue;
+            }
+            for s in suggest_ignoring_quiet(ctx, &t) {
+                if !out.iter().any(|o| o.key == s.key) {
+                    out.push(s);
+                }
+            }
+        }
+        out.sort_by(|a, b| b.score.total_cmp(&a.score));
+        out
+    }
+}
+
+fn suggest_ignoring_quiet(ctx: &Ctx, trigger: &Trigger) -> Vec<Suggestion> {
     let pkey = trigger.pattern_key();
     let mut out = Vec::new();
     for (trig_text, action) in &ctx.rules.when {
@@ -599,6 +656,35 @@ mod tests {
         assert!(in_quiet_hours(&rules, night, 0));
         assert!(in_quiet_hours(&rules, night, 3 * 3600), "02:00 local");
         assert!(!in_quiet_hours(&rules, night, 9 * 3600), "08:00 local");
+    }
+
+    #[test]
+    fn quiet_hours_suggestion_is_held_then_released_after_the_window() {
+        let rules = Rules::parse("## Quiet hours\n- 22:00-07:00\n## When\n- a meeting starts, open the notes doc\n");
+        let night = 50 * DAY + 23 * H;
+        let trig = Trigger { kind: TriggerKind::MeetingSoon, name: "e".into(), t: night };
+        let mut held = Held::default();
+        assert!(suggest(&ctx(night, &rules, &[], &[]), &trig).is_empty());
+        held.hold(trig);
+        assert!(held.release(&ctx(night + H, &rules, &[], &[])).is_empty(), "still quiet");
+        assert_eq!(held.len(), 1);
+        let morning = 51 * DAY + 7 * H + 60;
+        let mut held2 = Held::default();
+        held2.hold(Trigger { kind: TriggerKind::MeetingSoon, name: "e".into(), t: morning - 1800 });
+        let out = held2.release(&ctx(morning, &rules, &[], &[]));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].action, "open the notes doc");
+        assert!(held2.is_empty());
+    }
+
+    #[test]
+    fn held_trigger_is_dropped_when_stale() {
+        let rules = Rules::parse("## When\n- a meeting starts, open the notes doc\n");
+        let t0 = 50 * DAY + 3 * H;
+        let mut held = Held::default();
+        held.hold(Trigger { kind: TriggerKind::MeetingSoon, name: "e".into(), t: t0 });
+        assert!(held.release(&ctx(t0 + HOLD_MAX_SECS + 1, &rules, &[], &[])).is_empty());
+        assert!(held.is_empty());
     }
 
     #[test]

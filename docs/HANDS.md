@@ -18,7 +18,10 @@ Rules that hold for every part:
 - the command grammar did not take it (no known command),
 - it is not a screen question (Look takes those: `look::question_shaped`),
 - it is not a diagram request or drawing-mode talk,
-- it starts with a task verb after the wake word and filler: type, write, enter, fill, click, press, tap, select, choose, check, uncheck, toggle, turn, switch, set, change, rename, move, drag, scroll, close, minimise, maximise, create, make, add, new, delete, remove, clear, reply, send, forward, compose, email, message, schedule, book, save, export, copy, paste, find (when followed by "and"), go, navigate, sign, mute, unmute, play, pause, sort, search (when not a known site), plus "do", "can you", "could you", "please" before any of them.
+- it starts with a task verb after the wake word and filler: type, write, enter, fill, click, press, tap, select, choose, check, uncheck, toggle, turn, switch, set, change, rename, move, drag, scroll, close, minimise, maximise, create, make, add, new, delete, remove, clear, reply, send, forward, compose, email, message, schedule, book, save, export, copy, paste, find (when followed by "and"), go, navigate, sign, mute, unmute, play, pause, sort, search (when not a known site), plus "do", "can you", "could you", "please" before any of them,
+- or, only when the wake word named Robin, it asks for mail, the calendar or GitHub (`look::beyond_screen`: "my mail", "my inbox", "my calendar", "any new mail", "create an issue", "open an issue", "file an issue", "an issue in", "issues in", "issues on", "pull request(s) in", or a mail or calendar noun after "my") with nothing pointing at the screen (this, that, here, these, screen) and starts like a request: summarise, summarize, read, list, show, check, open, get, give, tell, what, whats, any, find, "do I have", "did I get". "Robin, summarise my unread mail" and "Robin, do I have any new email" start a task. "Robin, what's the issue here" and "Robin, read my email here" stay with Look. "Robin, my email is slow" starts nothing.
+
+Without the wake word (follow-up window, conversation) the task verb must come first, so room talk such as "my email is so full today" or "the issue is the wifi" never starts a task.
 
 Engine output: `Out::Hands(hands::Hook::Start { utt, goal, speech_end, trust })` (`trust` is `user` for the user’s words, section 1.4). Other hooks: `Hook::Approve`, `Hook::Deny` (spoken "yes", "do it", "go ahead", "send it" / "no", "don't", "cancel"), `Hook::Resume` ("go on", "continue", "carry on", "resume"), `Hook::Stop` ("stop", "cancel that", "never mind" while a task runs). These short replies need no wake word while a task waits for an answer or is paused.
 
@@ -147,7 +150,7 @@ Skill results come back as `act_result{id, ok, error?, data?}`. `data` goes to t
 - The hub lists tools (`tools/list`) and calls them (`tools/call`) with JSON-RPC 2.0. Each tool gets a risk: `send` or `delete` when the name says so (this beats any annotation), otherwise `read` when its annotations say `readOnlyHint`, otherwise `write`. Non-read tools need the user's OK.
 - The planner sees the tool list (name, description, input schema, trimmed) and can answer with a `tool` action. Results go back to the model as text, cut to 8 KB.
 - Connectors for mail, calendar, Slack and GitHub are the user's MCP servers. Robin ships an example `mcp.json` and the skills of section 2 cover Mail and Calendar with no server.
-- Exit test: "Robin, summarise my unread mail" (through `mail.unread` or a mail server) and "Robin, create an issue in <repo> titled …" (GitHub server, with approval).
+- Exit test: "Robin, summarise my unread mail" (through `mail.unread` or a mail server) and "Robin, create an issue in <repo> titled …" (GitHub server, with approval). Both need the wake word. Routing: section 1.1.
 
 ## 4. P5 Proactive (`crates/robind/src/proactive.rs`, `memory.rs`)
 

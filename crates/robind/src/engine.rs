@@ -487,13 +487,13 @@ impl Engine {
             let u = self.utt.as_ref().unwrap();
             let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
             let named = wake_rest.is_some() || u.wake_follow;
-            let window = (u.follow_ok || u.talking) && !self.look_busy && crate::hands::task_goal(&cmd).is_some_and(|g| cmd.starts_with(&g));
-            let first = crate::hands::task_goal(&cmd).and_then(|g| g.split_whitespace().next().map(String::from)).unwrap_or_default();
-            let question = crate::look::question_shaped(&cmd, t.text.contains('?')) && first != "find" && !crate::look::beyond_screen(&cmd);
+            let window = (u.follow_ok || u.talking) && !self.look_busy && crate::hands::task_goal(&cmd, false).is_some_and(|g| cmd.starts_with(&g));
+            let first = crate::hands::task_goal(&cmd, named).and_then(|g| g.split_whitespace().next().map(String::from)).unwrap_or_default();
+            let question = crate::look::question_shaped(&cmd, t.text.contains('?')) && first != "find" && !(named && crate::look::beyond_screen(&cmd));
             let eligible = t.is_final && !self.drawing && board.is_none() && !u.acted && !u.about_robin && (named || window)
                 && !question && !crate::look::is_dismissal(&cmd) && !diagram_talk(&cmd) && !is_restart(&cmd)
                 && crate::diagram::trigger::parse(&cmd).is_none();
-            match eligible.then(|| crate::hands::task_goal(&cmd)).flatten() {
+            match eligible.then(|| crate::hands::task_goal(&cmd, named)).flatten() {
                 Some(_) if grammar::parse(&cmd).and_then(|p| grammar::resolve(&p, &mut self.index)).is_some() => None,
                 g => g,
             }
@@ -1381,6 +1381,42 @@ mod tests {
             let o = e.on_transcript(0.0, &tr(1, line, true, Some(0.0), 0.0));
             assert!(o.iter().any(|x| matches!(x, Out::Hands(crate::hands::Hook::Start { .. }))), "{line}");
             assert!(!looks(&o).iter().any(|h| matches!(h, Hook::Ask { question: Some(_), .. })), "{line}");
+        }
+    }
+
+    #[test]
+    fn mail_and_issue_routing_edges() {
+        use crate::look::Hook;
+        let asked = |o: &[Out]| looks(o).iter().any(|h| matches!(h, Hook::Ask { question: Some(_), .. }));
+        // with the wake word: mail and GitHub requests go to Hands
+        for line in ["Robin, do I have any new email?", "Robin, any new mail", "Robin, what's in my inbox", "Robin, find my mail", "Robin, open an issue in my robin repo"] {
+            let mut e = eng();
+            let o = e.on_transcript(0.0, &tr(1, line, true, Some(0.0), 0.0));
+            assert!(goal(&o).is_some() && !asked(&o), "{line}");
+        }
+        // screen questions stay with Look
+        for line in ["Robin, what's the issue here", "Robin, is there an issue with this code", "Robin, explain the issue on this page", "Robin, what's in my inbox on screen", "Robin, read my email here"] {
+            let mut e = eng();
+            let o = e.on_transcript(0.0, &tr(1, line, true, Some(0.0), 0.0));
+            assert!(goal(&o).is_none() && asked(&o), "{line}");
+        }
+        // a statement about mail starts no task: "didn't catch that", or Look after "Robin," as for any statement
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "Robin my email is slow", true, Some(0.0), 0.0));
+        assert!(goal(&o).is_none() && !asked(&o));
+        assert_eq!(last_presence(&o), (PresenceState::Error, Some(CAN_DO.into())));
+        let mut e = eng();
+        assert!(goal(&e.on_transcript(0.0, &tr(1, "Robin, my email is slow", true, Some(0.0), 0.0))).is_none());
+        // room talk in the follow-up window or a conversation starts nothing
+        for line in ["my email is so full today", "the issue is the wifi", "summarise my unread mail", "find my mail", "list issues in the robin repo"] {
+            let mut e = eng();
+            e.on_transcript(0.0, &tr(1, "Robin, open Notes.", true, Some(0.0), 0.0));
+            assert!(goal(&e.on_transcript(1000.0, &tr(2, line, true, Some(1000.0), 1000.0))).is_none(), "{line}");
+            let mut e = eng();
+            e.on_transcript(0.0, &tr(1, "Robin, where is the mic", true, Some(0.0), 0.0));
+            e.set_look_busy(100.0, true, false);
+            e.set_look_busy(3000.0, false, true);
+            assert!(goal(&e.on_transcript(4000.0, &tr(2, line, true, Some(4000.0), 4000.0))).is_none(), "{line}");
         }
     }
 

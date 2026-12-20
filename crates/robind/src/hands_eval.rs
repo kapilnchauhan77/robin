@@ -54,7 +54,7 @@ pub fn load(json: &str) -> Result<Vec<EvalTask>, String> {
         if t.timeout_s == 0 || t.timeout_s > MAX_TIMEOUT_S {
             return Err(format!("{}: timeout_s must be 1..={MAX_TIMEOUT_S}", t.id));
         }
-        if crate::hands::task_goal(&normalize(&t.goal)).is_none() {
+        if crate::hands::task_goal(&normalize(&t.goal), true).is_none() {
             return Err(format!("{}: the goal does not start with a task verb, so it would not reach Hands", t.id));
         }
     }

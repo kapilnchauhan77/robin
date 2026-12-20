@@ -253,24 +253,29 @@ pub fn follow_question(cmd: &str) -> Option<String> {
 }
 
 /// Names a source a skill or connector reads, not the screen: "summarise my unread mail", "what's on my calendar",
-/// "create an issue in the robin repo". These go to Hands.
+/// "create an issue in the robin repo". These go to Hands. GitHub phrases are narrow on purpose: "what's the issue"
+/// is a screen question.
 const BEYOND_SCREEN: &[&str] = &[
     "my unread", "my mail", "my inbox", "my email", "my emails", "my calendar", "my schedule", "my meetings",
-    "my reminders", "an issue", "the issue", "issues in", "issues on", "a pull request", "my pull requests",
+    "my reminders", "my pull requests", "any new mail", "any new email", "any new emails", "any unread mail",
+    "any unread email", "any unread emails", "create an issue", "open an issue", "file an issue", "an issue in",
+    "issues in", "issues on", "pull request in", "pull requests in",
 ];
 
 /// Nouns for a source outside the screen. With "my" before them anywhere ("summarise my hundred email", as the
-/// recogniser heard "unread"), and nothing pointing at the screen ("this email"), the request goes to Hands.
+/// recogniser heard "unread"), the request goes to Hands.
 const SOURCE_NOUNS: &[&str] = &["mail", "email", "emails", "mails", "inbox", "calendar", "schedule", "meetings", "reminders"];
 
+/// Mail, calendar or GitHub, and nothing pointing at the screen ("this email", "my inbox on screen", "the issue
+/// here" stay with Look).
 pub fn beyond_screen(c: &str) -> bool {
-    let padded = format!(" {c} ");
-    if BEYOND_SCREEN.iter().any(|p| padded.contains(&format!(" {p} "))) {
-        return true;
-    }
     let w: Vec<&str> = c.split_whitespace().collect();
-    let points = w.iter().any(|x| matches!(*x, "this" | "that" | "here" | "these" | "screen"));
-    w.iter().enumerate().any(|(i, x)| SOURCE_NOUNS.contains(x) && w[..i].contains(&"my")) && !points
+    if w.iter().any(|x| matches!(*x, "this" | "that" | "here" | "these" | "screen")) {
+        return false;
+    }
+    let padded = format!(" {c} ");
+    BEYOND_SCREEN.iter().any(|p| padded.contains(&format!(" {p} ")))
+        || w.iter().enumerate().any(|(i, x)| SOURCE_NOUNS.contains(x) && w[..i].contains(&"my"))
 }
 
 /// In a conversation with Robin (it just answered), without the wake word: a question, which may start with a
@@ -1293,7 +1298,7 @@ mod tests {
         for c in ["summarise my unread mail", "summarize my inbox", "summarise my hundred email", "read my new emails", "what is on my calendar today", "create an issue in kapilnchauhan77/robin titled x", "check my email", "list issues in the robin repo"] {
             assert_eq!(question(c), None, "{c}");
         }
-        for c in ["summarise this", "summarize this email", "summarise this email from my boss", "read the message", "what is the last message", "where is the send button"] {
+        for c in ["summarise this", "summarize this email", "summarise this email from my boss", "read the message", "what is the last message", "where is the send button", "whats the issue here", "whats the issue", "is there an issue with this code", "explain the issue on this page", "read my email here"] {
             assert!(question(c).is_some(), "{c}");
         }
     }

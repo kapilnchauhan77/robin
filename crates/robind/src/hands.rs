@@ -157,19 +157,28 @@ fn strip_leads(cmd: &str) -> &str {
     }
 }
 
-/// `cmd`: normalised words after the wake word. The goal when it starts with a task verb (section 1.1).
-pub fn task_goal(cmd: &str) -> Option<String> {
+/// Ways to ask for mail, the calendar or GitHub that do not start with a task verb: "summarise my unread mail",
+/// "what's on my calendar", "do I have any new email".
+const REQUEST_STARTS: &[&str] = &[
+    "summarise", "summarize", "read", "list", "show", "check", "open", "get", "give", "tell", "whats", "what", "any",
+    "do i have", "did i get", "find",
+];
+
+/// `cmd`: normalised words for Robin. The goal when it starts with a task verb (section 1.1). `named`: the wake word
+/// named Robin. Only then may a request about mail, the calendar or GitHub start with a reading verb
+/// ("summarise my unread mail"). Without it (follow-up window, conversation) the task verb must come first.
+pub fn task_goal(cmd: &str, named: bool) -> Option<String> {
     let c = strip_leads(cmd);
     let c = c.strip_suffix(" please").unwrap_or(c);
     let w: Vec<&str> = c.split_whitespace().collect();
     let first = *w.first()?;
+    let source = named && crate::look::beyond_screen(c) && REQUEST_STARTS.iter().any(|p| c == *p || c.starts_with(&format!("{p} ")));
     // Replies and nudges, not tasks.
-    // A request about mail, the calendar or GitHub ("summarise my unread mail") is a task whatever its verb.
-    if w.len() < 2 || !(TASK_VERBS.contains(&first) || crate::look::beyond_screen(c)) || matches!(c, "go on" | "go ahead" | "go away") {
+    if w.len() < 2 || !(TASK_VERBS.contains(&first) || source) || matches!(c, "go on" | "go ahead" | "go away") {
         return None;
     }
     match first {
-        "find" if !w.contains(&"and") => return None,
+        "find" if !source && !w.contains(&"and") => return None,
         // "search YouTube for cats" belongs to the site grammar, not to a task.
         "search" => {
             let site = |i: usize| w.get(i).is_some_and(|s| crate::sites::lookup(s).is_some());
@@ -1478,11 +1487,20 @@ mod tests {
             ("find the invoice and open it", "find the invoice and open it"), ("search for robin bird", "search for robin bird"),
             ("do click the blue button", "click the blue button"), ("close this window", "close this window"),
         ] {
-            assert_eq!(task_goal(c).as_deref(), Some(g), "{c}");
+            assert_eq!(task_goal(c, true).as_deref(), Some(g), "{c}");
         }
         for c in ["go on", "go ahead", "find the save button", "search youtube for cats", "where is the save button", "what is this", "type", "open notes", "do it", "the meeting is at 3", "hello there"] {
-            assert_eq!(task_goal(c), None, "{c}");
+            assert_eq!(task_goal(c, true), None, "{c}");
         }
+        // mail and GitHub requests without a task verb: only when the wake word named Robin, and only as a request
+        for c in ["summarise my unread mail", "whats in my inbox", "do i have any new email", "any new mail", "find my mail"] {
+            assert_eq!(task_goal(c, true).as_deref(), Some(c), "{c}");
+            assert_eq!(task_goal(c, false), None, "{c}");
+        }
+        for c in ["my email is so full today", "the issue is the wifi", "my email is slow", "whats the issue here"] {
+            assert_eq!(task_goal(c, true), None, "{c}");
+        }
+        assert_eq!(task_goal("create an issue in my robin repo titled x", false).as_deref(), Some("create an issue in my robin repo titled x"));
         assert_eq!(reply("yes", Mode::Waiting), Some(Hook::Approve));
         assert_eq!(reply("go ahead", Mode::Waiting), Some(Hook::Approve));
         assert_eq!(reply("send it", Mode::Waiting), Some(Hook::Approve));

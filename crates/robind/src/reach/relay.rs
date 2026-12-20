@@ -5,8 +5,8 @@
 //! A newer connection for the same role in a room replaces the older one, which is how a Mac that changed network takes its place back.
 //! The relay logs nothing about traffic.
 //!
-//! The relay cannot authenticate a join: the pairing key never reaches it, and there is no TLS, so anyone who sees a room id can
-//! join that room. What it does instead is limit the damage: joins per room are rate limited (a flood of joins cannot make the two
+//! The relay cannot authenticate a join: the pairing key never reaches it, so anyone who sees a room id can join that room
+//! (TLS, [`Relay::serve_tls`], hides room ids from the network, not from the relay). What it does instead is limit the damage: joins per room are rate limited (a flood of joins cannot make the two
 //! peers flap faster than the limit), and one IP address may hold only a few rooms. The peers authenticate each other end to end
 //! (a session whose first sealed frame fails to open is ignored), so an intruder cannot read or inject, only disturb.
 use super::*;
@@ -15,7 +15,9 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
+#[cfg(test)]
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 pub const MAX_ROOMS: usize = 4096;
@@ -105,19 +107,37 @@ impl Relay {
         self.rooms.lock().unwrap().len()
     }
 
-    /// Accepts connections until the task is dropped.
+    /// Accepts plain TCP connections until the task is dropped.
     pub async fn serve(&self, listener: TcpListener) {
         loop {
-            let Ok((stream, _)) = listener.accept().await else { continue };
+            let Ok((stream, peer)) = listener.accept().await else { continue };
             let _ = stream.set_nodelay(true);
+            transport::keepalive(&stream);
             let me = self.clone();
-            tokio::spawn(async move { me.handle(stream).await });
+            tokio::spawn(async move { me.handle(stream, Some(peer.ip())).await });
         }
     }
 
-    pub async fn handle(&self, stream: TcpStream) {
-        let ip = stream.peer_addr().ok().map(|a| a.ip());
-        let (mut rd, mut wr) = stream.into_split();
+    /// Accepts TLS connections until the task is dropped. A handshake that fails or takes longer than
+    /// [`CONNECT_TIMEOUT`] is dropped before any join is read.
+    pub async fn serve_tls(&self, listener: TcpListener, config: Arc<rustls::ServerConfig>) {
+        let acceptor = tokio_rustls::TlsAcceptor::from(config);
+        loop {
+            let Ok((stream, peer)) = listener.accept().await else { continue };
+            let _ = stream.set_nodelay(true);
+            transport::keepalive(&stream);
+            let (me, acceptor) = (self.clone(), acceptor.clone());
+            tokio::spawn(async move {
+                if let Ok(Ok(tls)) = tokio::time::timeout(CONNECT_TIMEOUT, acceptor.accept(stream)).await {
+                    me.handle(tls, Some(peer.ip())).await
+                }
+            });
+        }
+    }
+
+    /// One peer's connection, plain or TLS. `ip` is the peer's address, for the rooms-per-IP limit.
+    pub async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(&self, stream: S, ip: Option<IpAddr>) {
+        let (mut rd, mut wr) = tokio::io::split(stream);
         let Ok(Ok(join)) = tokio::time::timeout(CONNECT_TIMEOUT, read_frame(&mut rd)).await else { return };
         let Some((role, room)) = parse_join(&join) else { return };
         if !self.join_allowed(&room) {

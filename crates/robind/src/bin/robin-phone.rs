@@ -6,6 +6,8 @@
 //! `pair` scans the QR payload (pasted as text), pairs through the relay and saves the keys to the state file (mode 0600).
 //! `run` starts a task on the Mac and prints its progress. If the connection drops it reconnects and resumes from the last step it saw.
 //! Output lines: `paired`, `linked`, `step N text`, `done N`, `failed N reason`, `lost`.
+//! The relay address comes from the QR payload: `tls://host:port#sha256=<hex>`, `tls://host:port` or loopback `tcp://`
+//! (`reach::transport`). A pin mismatch ends `pair` with `pairing failed: TlsPin` and is printed once during `run`.
 use robind::reach::endpoint::{phone_pair, run_forever, Inbound};
 use robind::reach::{Msg, Outcome, PairingOffer, PhoneEvent, PhoneTasks, Peer};
 use serde::{Deserialize, Serialize};

@@ -1,12 +1,12 @@
 //! Connection logic shared by the Mac daemon and the phone stand-in: join a room on the relay, set up a session link
-//! (`Hello`/`Ack`), then carry [`Msg`] values both ways. One call to [`run_connection`] is one TCP connection. It returns
+//! (`Hello`/`Ack`), then carry [`Msg`] values both ways. One call to [`run_connection`] is one TCP or TLS connection
+//! ([`transport`]). It returns
 //! when the connection ends, and the caller reconnects ([`run_forever`]).
 //!
 //! The outbound queue is best effort: it is emptied each time a link comes up. What the peer missed is recovered by `Resume`
 //! from the task records (`MacTasks`), not from the queue.
+use super::transport::{dial, Reader, Writer};
 use super::*;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::TcpStream;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,10 +21,8 @@ pub enum Inbound {
 pub const BACKOFF_MIN: Duration = Duration::from_millis(200);
 pub const BACKOFF_MAX: Duration = Duration::from_secs(5);
 
-pub async fn connect(addr: &str, role: Role, room: &[u8; 16]) -> Result<(OwnedReadHalf, OwnedWriteHalf), ReachError> {
-    let s = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await.map_err(|_| ReachError::Timeout)??;
-    let _ = s.set_nodelay(true);
-    let (rd, mut wr) = s.into_split();
+pub async fn connect(addr: &str, role: Role, room: &[u8; 16]) -> Result<(Reader, Writer), ReachError> {
+    let (rd, mut wr) = dial(addr).await?;
     write_frame(&mut wr, &join_frame(role, room)).await?;
     Ok((rd, wr))
 }
@@ -118,12 +116,23 @@ pub fn next_backoff(wait: Duration, linked: bool) -> Duration {
     }
 }
 
-/// Reconnects with backoff until `inbound` is closed.
+/// Reconnects with backoff until `inbound` is closed. A refusal that will not fix itself by retrying (a bad address,
+/// plain TCP beyond loopback, an untrusted certificate or a pin mismatch) is printed once to stderr as its code, and the
+/// loop keeps retrying the same address: it never falls back to anything weaker.
 pub async fn run_forever(addr: String, peer: Peer, inbound: UnboundedSender<Inbound>, mut outbound: UnboundedReceiver<Msg>) {
     let mut wait = BACKOFF_MIN / 2;
+    let mut said: Option<ReachError> = None;
     while !inbound.is_closed() {
         let mut linked = false;
-        let _ = run_connection_inner(&addr, &peer, &inbound, &mut outbound, &mut linked).await;
+        let r = run_connection_inner(&addr, &peer, &inbound, &mut outbound, &mut linked).await;
+        if let Err(e @ (ReachError::Address | ReachError::Plain | ReachError::Tls | ReachError::TlsPin)) = r {
+            if said != Some(e) {
+                eprintln!("robin reach: relay refused ({e})");
+            }
+            said = Some(e);
+        } else if linked {
+            said = None;
+        }
         wait = next_backoff(wait, linked);
         tokio::time::sleep(wait).await;
     }

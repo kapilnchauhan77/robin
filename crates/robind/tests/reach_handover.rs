@@ -1,6 +1,7 @@
 //! End to end on localhost: the real `robin-relay` and `robin-phone` binaries and a Mac-side peer built on the library.
 //! The phone starts a task. Mid-task the Mac's connection is dropped and re-opened (a Wi-Fi to VPN switch).
 //! The task must finish once, every step must run once on the Mac, and the phone must see every step once, in order.
+//! It runs twice: over plain TCP on loopback, and over TLS pinned to the relay's self-signed certificate.
 use robind::reach::endpoint::{mac_pair, run_connection, Inbound};
 use robind::reach::{MacPairing, MacTasks, Msg, TaskState};
 use std::process::Stdio;
@@ -12,9 +13,10 @@ use tokio::sync::{mpsc, Notify};
 
 const STEPS: u32 = 10;
 
-async fn start_relay() -> (tokio::process::Child, String) {
+async fn start_relay(extra: &[&str]) -> (tokio::process::Child, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_robin-relay"))
         .args(["--bind", "127.0.0.1:0"])
+        .args(extra)
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
@@ -23,19 +25,41 @@ async fn start_relay() -> (tokio::process::Child, String) {
     let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await.unwrap().unwrap().unwrap();
     let addr = line.strip_prefix("listening ").expect("relay announces its address").to_string();
     assert!(addr.starts_with("127.0.0.1:"), "{addr}");
+    // keep the pipe drained so later lines never block the relay
+    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
     (child, addr)
 }
 
 #[test]
-fn relay_refuses_a_public_bind_by_default() {
+fn relay_refuses_a_plain_public_bind() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_robin-relay")).args(["--bind", "0.0.0.0:0"]).output().unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("--allow-public"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--tls-cert"));
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_robin-relay")).args(["--bind", "0.0.0.0:0", "--allow-public"]).output().unwrap();
+    assert!(!out.status.success(), "--allow-public no longer opens a plain relay to the network");
 }
 
 #[tokio::test]
 async fn task_started_on_the_phone_finishes_once_across_a_mac_reconnect() {
-    let (_relay, addr) = start_relay().await;
+    let (_relay, addr) = start_relay(&[]).await;
+    handover(addr).await;
+}
+
+#[tokio::test]
+async fn the_same_handover_over_pinned_tls() {
+    let certs = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_robin-relay")).arg("--gen-cert").arg(certs.path()).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let fp = stdout.lines().find_map(|l| l.strip_prefix("sha256=")).expect("gen-cert prints the fingerprint").to_string();
+    let (cert, key) = (certs.path().join("cert.pem"), certs.path().join("key.pem"));
+    let (_relay, addr) = start_relay(&["--tls-cert", cert.to_str().unwrap(), "--tls-key", key.to_str().unwrap()]).await;
+    handover(format!("tls://{addr}#sha256={fp}")).await;
+}
+
+/// Pairs through the relay at `addr`, starts a task from the phone, drops the Mac's connection after step 4 and checks the
+/// task finishes once.
+async fn handover(addr: String) {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("phone.json");
 

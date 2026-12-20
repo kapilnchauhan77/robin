@@ -1,12 +1,14 @@
 //! P6 Reach on the Mac: a task sent from the paired phone becomes a Hands task, and its progress goes back.
 //!
-//! Pairing state is `~/Robin/reach.json`: `{"relay": "host:port", "peer": {"role": "mac", "room": hex, "root": hex}}`
+//! Pairing state is `~/Robin/reach.json`: `{"relay": "tls://host:port#sha256=<hex>", "peer": {"role": "mac", "room": hex, "root": hex}}`
+//! (relay address forms: `reach::transport`; plain `tcp://` only to loopback)
 //! (mode 0600, written by whatever paired the phone). Without that file nothing runs. The connection itself is
 //! `reach::endpoint::run_forever`, which only dials out to the relay.
 //!
 //! Progress comes from the Hands audit records of the bound task (`act` per step, `task` at the end), so the phone
 //! gets the same facts the audit has: step kinds and the outcome code. Nothing here logs.
-use crate::reach::{MacTasks, Msg, Peer, Role};
+use crate::reach::transport::RelayAddr;
+use crate::reach::{MacTasks, Msg, Peer, ReachError, Role};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -23,6 +25,11 @@ pub fn load_pairing(path: &Path) -> Result<Option<(String, Peer)>, &'static str>
     };
     let v: Value = serde_json::from_str(&text).map_err(|_| "json")?;
     let relay = v["relay"].as_str().filter(|r| !r.is_empty()).ok_or("relay")?.to_string();
+    match RelayAddr::parse(&relay) {
+        Err(ReachError::Plain) => return Err("plain_relay"),
+        Err(_) => return Err("relay"),
+        Ok(_) => {}
+    }
     let peer = match &v["peer"] {
         Value::String(s) => Peer::from_json(s),
         p @ Value::Object(_) => Peer::from_json(&p.to_string()),
@@ -229,6 +236,23 @@ mod tests {
         let (g, replies) = r.on_msg(&Msg::Start { task: "t2".into(), goal: "make a note".into() });
         assert!(g.is_none());
         assert_eq!(replies, vec![Msg::Done { task: "t2".into(), steps: 0 }]);
+    }
+
+    #[test]
+    fn a_pairing_file_never_names_a_plain_relay_beyond_this_machine() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("reach.json");
+        let peer = json!({"role": "mac", "room": "00".repeat(16), "root": "11".repeat(32)});
+        let write = |relay: &str| std::fs::write(&p, json!({"relay": relay, "peer": peer}).to_string()).unwrap();
+        write("relay.example.com:7878");
+        assert_eq!(load_pairing(&p), Err("plain_relay"));
+        write("tcp://203.0.113.7:7878");
+        assert_eq!(load_pairing(&p), Err("plain_relay"));
+        write("tls://203.0.113.7:7878#sha256=abc");
+        assert_eq!(load_pairing(&p), Err("relay"));
+        let pinned = format!("tls://203.0.113.7:7878#sha256={}", "ab".repeat(32));
+        write(&pinned);
+        assert_eq!(load_pairing(&p).unwrap().unwrap().0, pinned);
     }
 
     #[test]

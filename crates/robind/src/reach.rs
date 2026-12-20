@@ -27,6 +27,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 pub mod endpoint;
 pub mod relay;
+pub mod transport;
 
 pub const MAX_FRAME: usize = 64 * 1024;
 const T_PAIR: u8 = 0x10;
@@ -52,6 +53,14 @@ pub enum ReachError {
     Timeout,
     /// A task id that is already known was started again with a different goal.
     GoalMismatch,
+    /// The relay address does not parse.
+    Address,
+    /// Plain TCP to a host that is not this machine. Use `tls://`.
+    Plain,
+    /// The TLS handshake failed or the relay's certificate is not trusted.
+    Tls,
+    /// The relay's certificate does not have the pinned SHA-256 fingerprint.
+    TlsPin,
 }
 
 impl std::fmt::Display for ReachError {

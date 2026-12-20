@@ -382,10 +382,12 @@ pub struct Guides {
     /// The most recent guide given (dropped, or from `robin-guide`).
     latest: Option<Guide>,
     run: Option<Run>,
-    /// The Run card on screen: its id and when it showed.
-    offer: Option<(String, f64)>,
-    /// A Run card waiting for Robin to be idle (no task, approval or other card up), since when.
-    queued: Option<f64>,
+    /// The Run card on screen: its id, when it showed and the id of the guide it offers.
+    offer: Option<(String, f64, String)>,
+    /// A Run card waiting for Robin to be idle (no task, approval or other card up): since when and for which guide.
+    queued: Option<(f64, String)>,
+    /// A queued Run card waits until this time, so it does not wipe a result card the user is still reading.
+    hold_until: f64,
     /// Eval mode: no Run card, no guide over the socket.
     eval: bool,
     next: u64,
@@ -429,7 +431,7 @@ fn reason(why: &str) -> &'static str {
 
 impl Guides {
     pub fn new() -> Self {
-        Guides { latest: None, run: None, offer: None, queued: None, eval: false, next: 0, last_esc: None }
+        Guides { latest: None, run: None, offer: None, queued: None, hold_until: 0.0, eval: false, next: 0, last_esc: None }
     }
 
     /// Eval mode (ROBIN_EVAL=1): guides from the socket are refused and a dropped guide shows no card.
@@ -465,7 +467,7 @@ impl Guides {
 
     /// The offer card `id` is ours.
     pub fn owns(&self, id: &str) -> bool {
-        self.offer.as_ref().is_some_and(|(o, _)| o == id)
+        self.offer.as_ref().is_some_and(|(o, ..)| o == id)
     }
 
     pub fn owns_screen(&self, id: &str) -> bool {
@@ -473,18 +475,19 @@ impl Guides {
     }
 
     pub fn next_deadline(&self) -> Option<f64> {
-        let offer = self.offer.as_ref().map(|(_, shown)| shown + OFFER_TTL_MS as f64 + OFFER_GRACE_MS);
+        let offer = self.offer.as_ref().map(|(_, shown, _)| shown + OFFER_TTL_MS as f64 + OFFER_GRACE_MS);
+        let hold = self.queued.as_ref().and(Some(self.hold_until)).filter(|h| *h > 0.0);
         let run = match self.run.as_ref().map(|r| &r.phase) {
             Some(Phase::Glancing { until, .. } | Phase::Showing { until }) => Some(*until),
             Some(Phase::WaitNext { since } | Phase::Paused { since, .. }) => Some(since + WAIT_MAX_MS),
             _ => None,
         };
-        [offer, run].into_iter().flatten().reduce(f64::min)
+        [offer, run, hold].into_iter().flatten().reduce(f64::min)
     }
 
     /// A Run card the app never answered (no connection) stops counting as shown after its time.
     fn expire_offer(&mut self, now: f64) {
-        if self.offer.as_ref().is_some_and(|(_, shown)| now >= shown + OFFER_TTL_MS as f64 + OFFER_GRACE_MS) {
+        if self.offer.as_ref().is_some_and(|(_, shown, _)| now >= shown + OFFER_TTL_MS as f64 + OFFER_GRACE_MS) {
             self.offer = None;
         }
     }
@@ -493,9 +496,10 @@ impl Guides {
     /// "Run demo: <title>?", now when `busy` is false, else once Robin is idle ([`Guides::show_queued`]).
     pub fn load(&mut self, now: f64, g: Guide, offer: bool, busy: bool) -> Vec<Out> {
         let mut out = vec![out_audit("load", &g, json!({}))];
+        let g_id = g.id.clone();
         self.latest = Some(g);
         if offer && !self.eval {
-            self.queued = Some(now);
+            self.queued = Some((now, g_id));
             out.extend(self.show_queued(now, busy));
         }
         out
@@ -505,11 +509,16 @@ impl Guides {
     /// dropped after 30 minutes unshown.
     pub fn show_queued(&mut self, now: f64, busy: bool) -> Vec<Out> {
         let mut out = vec![];
-        let Some(since) = self.queued else { return out };
-        if now >= since + WAIT_MAX_MS || self.latest.is_none() {
+        let Some((since, for_guide)) = self.queued.clone() else { return out };
+        // The guide it was for is gone (replaced by another): drop it.
+        if now >= since + WAIT_MAX_MS || self.latest.as_ref().is_none_or(|g| g.id != for_guide) {
             self.queued = None;
             return out;
         }
+        if now < self.hold_until {
+            return out;
+        }
+        self.hold_until = 0.0;
         self.expire_offer(now);
         if busy || self.offer.is_some() {
             return out;
@@ -518,7 +527,7 @@ impl Guides {
         let Some(g) = &self.latest else { return out };
         self.next += 1;
         let id = format!("gd{}", self.next);
-        self.offer = Some((id.clone(), now));
+        self.offer = Some((id.clone(), now, g.id.clone()));
         let title: String = g.title.chars().take(60).collect();
         out.push(Out::Send(Outgoing::AmbientCard { id, text: format!("Run demo: {title}?"), yes: "Run".into(), no: "Not now".into(), ttl_ms: OFFER_TTL_MS, keys: false }));
         out
@@ -545,12 +554,23 @@ impl Guides {
         if !self.owns(id) {
             return vec![];
         }
-        self.offer = None;
-        if ok {
-            self.on_hook(now, &Hook::Run, hands_busy, next_task)
-        } else {
-            vec![]
+        let offered = self.offer.take().map(|(_, _, g)| g);
+        if !ok {
+            return vec![];
         }
+        // The latest guide was replaced while the card was up: ask again for the new one, never run it unasked.
+        match &self.latest {
+            Some(g) if offered.as_deref() != Some(g.id.as_str()) => {
+                self.queued = Some((now, g.id.clone()));
+                vec![]
+            }
+            _ => self.on_hook(now, &Hook::Run, hands_busy, next_task),
+        }
+    }
+
+    /// A result card (a task's answer, an error) is on screen for `ttl_ms`: a queued Run card waits for it.
+    pub fn hold(&mut self, now: f64, ttl_ms: u64) {
+        self.hold_until = self.hold_until.max(now + ttl_ms as f64);
     }
 
     /// Another card took the offer's place.
@@ -568,9 +588,14 @@ impl Guides {
                     return out;
                 };
                 if hands_busy {
-                    self.queued = Some(now);
+                    self.queued = Some((now, g.id.clone()));
                     return out;
                 }
+                // A visible Run card must not restart the demo at step 1 later.
+                if let Some((id, ..)) = self.offer.take() {
+                    out.push(Out::Send(Outgoing::DismissChoice { id }));
+                }
+                self.queued = None;
                 self.end(now, "replaced", &mut out);
                 let n = g.steps.len();
                 self.run = Some(Run { guide: g, i: 0, phase: Phase::Showing { until: now }, results: vec![None; n], step_start: now, started: now, pause_after: false });
@@ -1083,6 +1108,54 @@ mod tests {
         let (_, o) = gd.from_socket(0.0, "# Tour\n1. Click A\n", true, true);
         assert!(run_card(&o).is_none());
         assert!(gd.show_queued(WAIT_MAX_MS + 1.0, false).is_empty());
+    }
+
+    fn dismissed(o: &[Out]) -> Vec<String> {
+        o.iter().filter_map(|x| if let Out::Send(Outgoing::DismissChoice { id }) = x { Some(id.clone()) } else { None }).collect()
+    }
+
+    #[test]
+    fn a_yes_runs_only_the_guide_the_card_offered() {
+        let mut gd = Guides::new();
+        let id = run_card(&gd.load(0.0, parse("# Alpha\n1. Click A\n").unwrap(), true, false)).unwrap();
+        // Guide B replaces the latest while the card is up.
+        gd.load(1.0, parse("# Beta\n1. Click B\n").unwrap(), false, false);
+        let o = gd.on_choice(2.0, &id, true, false, "h1");
+        assert!(goal(&o).is_none() && gd.mode() == Mode::Idle, "B must not start on A's card");
+        let id2 = run_card(&gd.show_queued(3.0, false)).expect("a fresh card for B");
+        assert!(gd.show_queued(3.0, true).is_empty());
+        assert_eq!(goal(&gd.on_choice(4.0, &id2, true, false, "h1")).as_deref(), Some("Click B"));
+    }
+
+    #[test]
+    fn a_queued_run_is_dropped_when_its_guide_is_replaced() {
+        let mut gd = Guides::new();
+        gd.load(0.0, parse("# Alpha\n1. Click A\n").unwrap(), false, false);
+        assert!(gd.on_hook(1.0, &Hook::Run, true, "h1").is_empty());
+        gd.load(2.0, parse("# Beta\n1. Click B\n").unwrap(), false, false);
+        assert!(gd.show_queued(3.0, false).is_empty(), "queued for A, A is gone");
+        assert!(gd.show_queued(4.0, false).is_empty());
+    }
+
+    #[test]
+    fn a_queued_run_card_waits_for_the_result_card() {
+        let mut gd = Guides::new();
+        gd.load(0.0, parse("# Tour\n1. Click A\n").unwrap(), true, true);
+        // A result card with a 10 s time shows at t=100.
+        gd.hold(100.0, 10_000);
+        assert_eq!(gd.next_deadline(), Some(10_100.0));
+        assert!(gd.show_queued(5_000.0, false).is_empty(), "the result card is still up");
+        assert!(run_card(&gd.show_queued(10_100.0, false)).is_some());
+    }
+
+    #[test]
+    fn starting_a_run_dismisses_the_visible_offer() {
+        let mut gd = Guides::new();
+        let id = run_card(&gd.load(0.0, parse("# Tour\n1. Click A\n").unwrap(), true, false)).unwrap();
+        let o = gd.on_hook(1.0, &Hook::Run, false, "h1");
+        assert_eq!(dismissed(&o), vec![id.clone()]);
+        assert!(goal(&o).is_some() && !gd.showing());
+        assert!(gd.on_choice(2.0, &id, true, false, "h2").is_empty(), "the stale card cannot restart the demo");
     }
 
     #[test]

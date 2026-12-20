@@ -52,7 +52,9 @@ Same fields and limits. Unknown fields are refused.
 2. From a terminal or another agent: `robin-guide run <file>` loads it and shows the same "Run demo: <title>?" card, `robin-guide load <file>` only loads it. A guide from the socket never starts by itself: it runs only on the user's yes (Run, or "Robin, run this demo"). The tool talks to robind over `~/Library/Application Support/Robin/guide.sock` (mode 0600; robind accepts only connections from the same user) and prints the guide id, title and step count, or why it was refused.
 3. "Robin, run this demo" (also "run the demo", "run the demo guide", "start the demo") runs the latest guide.
 
-The Run card never covers another card and never replaces a running task: while a task, its approval, a question, a demo or another unasked card is up, it waits (at most 30 minutes) and shows once Robin is idle. "Robin, run this demo" said while a task or its approval is up, or Run pressed then, queues the card the same way. In an eval run (`ROBIN_EVAL=1`) robind does not listen on `guide.sock` and a dropped guide shows no card.
+The Run card never covers another card and never replaces a running task: while a task, its approval, a question, a demo or another unasked card is up, it waits (at most 30 minutes) and shows once Robin is idle. "Robin, run this demo" said while a task or its approval is up, or Run pressed then, queues the card the same way. A yes on a Run card runs only the guide the card offered. If another guide replaced it meanwhile, nothing starts and a fresh "Run demo: <new title>?" card follows under the same rules, and a queued request for a replaced guide is dropped. A queued Run card also waits until the last result card (a task's answer or error) has gone, so it does not wipe it. Starting a demo by voice dismisses a visible Run card.
+
+In an eval run (`ROBIN_EVAL=1`) robind does not listen on `guide.sock` and a dropped guide shows no card.
 
 ## Running
 

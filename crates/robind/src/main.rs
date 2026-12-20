@@ -745,6 +745,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         m => m,
                     };
+                    if let robind::ipc::Outgoing::Card { ttl_ms, .. } = &m {
+                        b.guide.hold(now_ms(), *ttl_ms);
+                    }
                     if let (Some(c), Ok(buf)) = (client, serde_json::to_vec(&m)) {
                         let _ = c.tx.send(buf);
                     }

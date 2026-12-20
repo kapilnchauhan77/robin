@@ -183,7 +183,30 @@ CREATE INDEX IF NOT EXISTS timeline_t ON timeline(t);
 CREATE TABLE IF NOT EXISTS facts(id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL, source TEXT NOT NULL, t INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS suggestions(id INTEGER PRIMARY KEY AUTOINCREMENT, trigger TEXT NOT NULL, t INTEGER NOT NULL, outcome TEXT);
 CREATE INDEX IF NOT EXISTS suggestions_trigger ON suggestions(trigger);
+CREATE TABLE IF NOT EXISTS lessons(topic TEXT NOT NULL, shown TEXT NOT NULL, concept TEXT NOT NULL, status TEXT NOT NULL, right INTEGER NOT NULL DEFAULT 0, wrong INTEGER NOT NULL DEFAULT 0, stage INTEGER NOT NULL DEFAULT 0, seen INTEGER NOT NULL, due INTEGER, PRIMARY KEY(topic, concept));
 ";
+
+/// Days to the next review after a concept is solid: 1, 3, 7, then every 14 (docs/TEACH.md).
+pub const REVIEW_DAYS: [i64; 4] = [1, 3, 7, 14];
+
+/// A concept's progress after a verdict: its new status, review stage and due time (epoch seconds).
+/// Solid moves the review out one step; anything else makes it due now and starts the steps again.
+pub fn review_schedule(stage: i64, solid: bool, now: i64) -> (&'static str, i64, i64) {
+    if solid {
+        let s = stage.clamp(0, REVIEW_DAYS.len() as i64 - 1);
+        ("solid", stage + 1, now + REVIEW_DAYS[s as usize] * 86_400)
+    } else {
+        ("shaky", 0, now)
+    }
+}
+
+/// One concept of a topic the user learned (teaching mode). Concept names and statuses only.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LessonRow {
+    pub concept: String,
+    pub status: String,
+    pub due: Option<i64>,
+}
 
 impl Memory {
     /// Opens (creating if needed) the database at `path`, keyed with `keys`. The file and its folder are private to the user.
@@ -279,6 +302,44 @@ impl Memory {
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 
+    /// Records a verdict on a concept of `topic` (the topic key; `shown` is how the user named it).
+    pub fn lesson_record(&self, topic: &str, shown: &str, concept: &str, correct: bool, solid: bool, now: i64) -> Result<(), String> {
+        let stage: i64 = self
+            .conn
+            .query_row("SELECT stage FROM lessons WHERE topic = ?1 AND concept = ?2", params![topic, concept], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?
+            .unwrap_or(0);
+        let (status, stage, due) = review_schedule(stage, solid, now);
+        self.conn
+            .execute(
+                "INSERT INTO lessons(topic, shown, concept, status, right, wrong, stage, seen, due) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(topic, concept) DO UPDATE SET shown = ?2, status = ?4, right = right + ?5, wrong = wrong + ?6, stage = ?7, seen = ?8, due = ?9",
+                params![topic, shown, concept, status, correct as i64, !correct as i64, stage, now, due],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// The concepts of `topic`, with their status and next review.
+    pub fn lesson_concepts(&self, topic: &str) -> Result<Vec<LessonRow>, String> {
+        let mut st = self.conn.prepare("SELECT concept, status, due FROM lessons WHERE topic = ?1 ORDER BY seen, rowid").map_err(|e| e.to_string())?;
+        let rows = st.query_map([topic], |r| Ok(LessonRow { concept: r.get(0)?, status: r.get(1)?, due: r.get(2)? })).map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    /// Concepts due for review now, oldest due first: (topic as the user named it, concept).
+    pub fn lessons_due(&self, now: i64) -> Result<Vec<(String, String)>, String> {
+        let mut st = self.conn.prepare("SELECT shown, concept FROM lessons WHERE due IS NOT NULL AND due <= ?1 ORDER BY due, rowid").map_err(|e| e.to_string())?;
+        let rows = st.query_map([now], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    /// Deletes everything kept about `topic`. Returns how many concepts.
+    pub fn lesson_forget(&self, topic: &str) -> Result<usize, String> {
+        self.conn.execute("DELETE FROM lessons WHERE topic = ?1", [topic]).map_err(|e| e.to_string())
+    }
+
     /// Row counts only, for the audit log.
     pub fn counts(&self) -> Result<Counts, String> {
         let n = |t: &str| self.conn.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string());
@@ -363,6 +424,40 @@ mod tests {
 
     fn open(dir: &Path) -> Memory {
         Memory::open(&dir.join("memory.db"), &FixedKey("k".repeat(64))).unwrap()
+    }
+
+    #[test]
+    fn review_schedule_steps_out_then_resets() {
+        let now = 1_000_000;
+        assert_eq!(review_schedule(0, true, now), ("solid", 1, now + 86_400));
+        assert_eq!(review_schedule(1, true, now), ("solid", 2, now + 3 * 86_400));
+        assert_eq!(review_schedule(2, true, now), ("solid", 3, now + 7 * 86_400));
+        assert_eq!(review_schedule(3, true, now), ("solid", 4, now + 14 * 86_400));
+        assert_eq!(review_schedule(9, true, now), ("solid", 10, now + 14 * 86_400));
+        assert_eq!(review_schedule(3, false, now), ("shaky", 0, now));
+    }
+
+    #[test]
+    fn lessons_keep_concepts_schedule_reviews_and_forget() {
+        let d = tempfile::tempdir().unwrap();
+        let m = open(d.path());
+        let now = 2_000_000;
+        m.lesson_record("rust ownership", "Rust ownership", "borrowing", true, true, now).unwrap();
+        m.lesson_record("rust ownership", "Rust ownership", "lifetimes", false, false, now).unwrap();
+        // Due: lifetimes now; borrowing after a day.
+        assert_eq!(m.lessons_due(now).unwrap(), vec![("Rust ownership".to_string(), "lifetimes".to_string())]);
+        assert_eq!(m.lessons_due(now + 86_400).unwrap().len(), 2);
+        // A second solid review moves it to 3 days.
+        m.lesson_record("rust ownership", "Rust ownership", "borrowing", true, true, now + 86_400).unwrap();
+        let rows = m.lesson_concepts("rust ownership").unwrap();
+        let b = rows.iter().find(|r| r.concept == "borrowing").unwrap();
+        assert_eq!((b.status.as_str(), b.due), ("solid", Some(now + 86_400 + 3 * 86_400)));
+        // Wrong on review: due again now, steps start over.
+        m.lesson_record("rust ownership", "Rust ownership", "borrowing", false, false, now + 5 * 86_400).unwrap();
+        let rows = m.lesson_concepts("rust ownership").unwrap();
+        assert_eq!(rows.iter().find(|r| r.concept == "borrowing").unwrap().status, "shaky");
+        assert_eq!(m.lesson_forget("rust ownership").unwrap(), 2);
+        assert!(m.lesson_concepts("rust ownership").unwrap().is_empty());
     }
 
     #[test]

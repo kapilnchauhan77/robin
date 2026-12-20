@@ -16,7 +16,7 @@ use crate::audit;
 use crate::engine::Out;
 use crate::ipc::{Outgoing, PresenceState, Transcript};
 use board::{Board, BoardEvent};
-use graph::{parse_line, Graph, Op};
+use graph::{parse_line, parse_op, Graph, Op};
 use serde_json::{json, Value};
 use session::{Event, LineBuf, Problem, Session};
 use std::collections::VecDeque;
@@ -76,6 +76,8 @@ pub enum DgIn {
     Request { text: String, speech_end: Option<f64> },
     /// The app heard the speaker start talking again.
     Voice { t: f64 },
+    /// Ops a lesson drew (teach.rs), in the model's op format, applied as they are. Ignored when not drawing.
+    Ops(Vec<Value>),
     /// The app connected or went away: its utterance numbers start again. What was heard so far goes to the model.
     Reset,
     Shutdown,
@@ -699,6 +701,7 @@ async fn run(
                 Some(DgIn::Voice { t }) => {
                     if let Some(st) = c.st.as_mut() { st.tracker.on_voice(t); }
                 }
+                Some(DgIn::Ops(ops)) => c.apply_ops(&ops),
                 Some(DgIn::Shutdown) | None => {
                     c.stop("shutdown", None);
                     if c.save.due.is_some() { c.save.write(&c.saver); }
@@ -1371,6 +1374,18 @@ impl Ctl {
         }
         self.flush_turns(now);
         self.send_next().await;
+    }
+
+    /// A lesson's board ops: applied in order, then the page and the save are updated once.
+    fn apply_ops(&mut self, ops: &[Value]) {
+        let now = now_ms();
+        let Some(st) = self.st.as_mut() else { return };
+        let changed = ops.iter().filter_map(|v| parse_op(v).ok()).filter(|op| st.graph.apply(op).unwrap_or(false)).count();
+        if changed > 0 {
+            self.push_graph();
+            self.save.mark(now);
+        }
+        eprintln!("robind: diagram lesson ops={} changed={changed}", ops.len());
     }
 
     fn on_line(&mut self, now: f64, line: &str) {

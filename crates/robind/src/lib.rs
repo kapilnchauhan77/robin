@@ -25,4 +25,5 @@ pub mod offers;
 pub mod notify;
 pub mod monitor;
 pub mod guide;
+pub mod teach;
 pub mod remote;

@@ -120,6 +120,12 @@ pub enum Incoming {
         ok: bool,
         #[serde(default)]
         option: Option<usize>,
+        /// A lesson card's typed answer (docs/TEACH.md). The learner's own words: never logged.
+        #[serde(default)]
+        text: Option<String>,
+        /// Why the card answered no without a click: `timeout` (its `ttl_ms` ran out) or `replaced` (a newer card).
+        #[serde(default)]
+        why: Option<String>,
     },
     /// Files or text dropped on the presence mark (P6): the subject of the next request. Never logged.
     Dropped {
@@ -240,6 +246,20 @@ pub enum Outgoing {
         ttl_ms: u64,
         keys: bool,
     },
+    /// A lesson's question card (docs/TEACH.md): `keys: false`, a text field for a typed answer (`input: true`), up
+    /// to 4 option buttons and a Stop button. Answered with `choice{id, ok, option?, text?, why?}`.
+    #[serde(rename = "choice_card")]
+    LessonCard {
+        id: String,
+        text: String,
+        yes: String,
+        no: String,
+        ttl_ms: u64,
+        keys: bool,
+        input: bool,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        options: Vec<String>,
+    },
     /// Draw these marks (global screen points, top-left origin) on top of the screen.
     Ink {
         id: String,
@@ -328,7 +348,7 @@ mod tests {
         let m: Incoming = serde_json::from_str(r#"{"type":"user_input","kind":"click","t":1.0}"#).unwrap();
         assert!(matches!(m, Incoming::UserInput { kind, key: None, .. } if kind == "click"));
         let m: Incoming = serde_json::from_str(r#"{"type":"choice","id":"c1","ok":true}"#).unwrap();
-        assert_eq!(m, Incoming::Choice { id: "c1".into(), ok: true, option: None });
+        assert_eq!(m, Incoming::Choice { id: "c1".into(), ok: true, option: None, text: None, why: None });
         // capture_screen carries ax only when asked
         let v = serde_json::to_value(Outgoing::CaptureScreen { id: "l1".into(), ax: false }).unwrap();
         assert!(v.get("ax").is_none());
@@ -343,7 +363,18 @@ mod tests {
         let v = serde_json::to_value(Outgoing::ChoiceCard { id: "c2".into(), text: "Which repo?".into(), yes: String::new(), no: "Cancel".into(), ttl_ms: 62_000, options: vec!["robin".into(), "notchling".into()] }).unwrap();
         assert_eq!(v["options"], serde_json::json!(["robin", "notchling"]));
         let m: Incoming = serde_json::from_str(r#"{"type":"choice","id":"c2","ok":true,"option":1}"#).unwrap();
-        assert_eq!(m, Incoming::Choice { id: "c2".into(), ok: true, option: Some(1) });
+        assert_eq!(m, Incoming::Choice { id: "c2".into(), ok: true, option: Some(1), text: None, why: None });
+    }
+
+    #[test]
+    fn lesson_card_messages() {
+        let v = serde_json::to_value(Outgoing::LessonCard { id: "l1.q2".into(), text: "Who frees it?".into(), yes: String::new(), no: "Stop".into(), ttl_ms: 600_000, keys: false, input: true, options: vec![] }).unwrap();
+        assert_eq!((v["type"].as_str(), v["keys"].as_bool(), v["input"].as_bool(), v["no"].as_str()), (Some("choice_card"), Some(false), Some(true), Some("Stop")));
+        assert!(v.get("options").is_none());
+        let m: Incoming = serde_json::from_str(r#"{"type":"choice","id":"l1.q2","ok":true,"text":"the owner"}"#).unwrap();
+        assert_eq!(m, Incoming::Choice { id: "l1.q2".into(), ok: true, option: None, text: Some("the owner".into()), why: None });
+        let m: Incoming = serde_json::from_str(r#"{"type":"choice","id":"l1.q2","ok":false,"why":"timeout"}"#).unwrap();
+        assert_eq!(m, Incoming::Choice { id: "l1.q2".into(), ok: false, option: None, text: None, why: Some("timeout".into()) });
     }
 
     #[test]

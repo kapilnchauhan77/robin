@@ -7,6 +7,7 @@ use robind::look::{self, Look};
 use robind::diagram::{self, DgIn};
 use robind::engine::{Engine, Out};
 use robind::guide::{self, Guides};
+use robind::teach::{self, TOut, Teach};
 use robind::ipc::{read_frame, write_frame, Incoming};
 use robind::dropped::{Inbox, Subject};
 use robind::mcp::{self, Hub, ToolInfo};
@@ -71,6 +72,8 @@ enum Ev {
     NotifyDecided(u64, Result<String, String>),
     /// A demo guide from `robin-guide` (guide socket): its text, whether to run it now, and where the answer goes.
     GuideIn(String, bool, tokio::sync::oneshot::Sender<serde_json::Value>),
+    /// Teaching mode: a lesson turn finished.
+    TeachDone(String, Result<String, String>),
 }
 
 /// The model-backed parts: Look and its pool, Hands and its two tiers (the strong one started on first use),
@@ -112,13 +115,16 @@ struct Brains {
     notify_model: String,
     /// P6 demo guides: the latest guide and the run.
     guide: Guides,
+    /// Teaching mode, and its model turn in flight (to abort on stop or pause).
+    teach: Teach,
+    teach_job: Option<(String, tokio::task::AbortHandle)>,
     ev_tx: mpsc::UnboundedSender<Ev>,
 }
 
 impl Brains {
     /// A task, a question or a demo is running: no unasked card now.
     fn busy(&self) -> bool {
-        self.hands.mode() != hands::Mode::Idle || self.look.busy() || self.guide.active()
+        self.hands.mode() != hands::Mode::Idle || self.look.busy() || self.guide.active() || self.teach.active()
     }
 
     /// The unasked cards on screen now.
@@ -299,6 +305,17 @@ const NOTIFY_WAIT: Duration = Duration::from_secs(90);
 const AMBIENT_DETECT_WAIT: Duration = Duration::from_secs(30);
 const AMBIENT_ANSWER_WAIT: Duration = Duration::from_secs(90);
 const MONITOR_WAIT: Duration = Duration::from_secs(30);
+
+/// The model a lesson asks for on Claude (`ROBIN_TEACH_MODEL`); on Codex every role uses `ROBIN_CODEX_MODEL`.
+fn teach_model() -> String {
+    ambient_model("ROBIN_TEACH_MODEL", "sonnet")
+}
+
+/// `~/Robin/teach.md`: the mock interview style (docs/TEACH.md).
+fn interview_socratic_setting() -> bool {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    std::fs::read_to_string(home.join("Robin/teach.md")).is_ok_and(|t| teach::interview_socratic(&t))
+}
 
 /// The model the monitor asks for on Claude (`ROBIN_MONITOR_MODEL`); on Codex every role uses `ROBIN_CODEX_MODEL`.
 fn monitor_model() -> String {
@@ -560,10 +577,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut b = Brains {
         look, pool, hands, fast, strong: None, strong_model, hands_brain, hub, tools_asked: false, mem, offers: Offers::new(),
         rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, tool_call: None, ambient_job: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![],
-        notify: Notify::new(), notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), ev_tx: ev_tx.clone(),
+        notify: Notify::new(), notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, ev_tx: ev_tx.clone(),
     };
     // An eval drives the desktop alone: no demo Run card, no guide over the socket.
     b.guide.set_eval(eval_mode);
+    b.teach.set_eval(eval_mode);
     // Eval only: a second socket that takes `inject_transcript`, so hands-eval can speak while the app stays connected.
     let eval_path = eval_mode.then(|| {
         let mut p = socket_path.clone().into_os_string();
@@ -727,6 +745,79 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    /// Lesson output: model turns run off the loop on the brain; board ops go to the drawing (started if needed);
+    /// progress goes to memory.db. Nothing a lesson says, shows or hears is logged.
+    fn teach_outs(b: &mut Brains, outs: Vec<TOut>, dg: &diagram::Handle) -> Vec<Out> {
+        let mut res = vec![];
+        let now_s = (now_ms() / 1000.0) as i64;
+        for o in outs {
+            match o {
+                TOut::Send(m) => res.push(Out::Send(m)),
+                TOut::Audit(v) => res.push(Out::Audit(v)),
+                TOut::Job { id, content } => {
+                    eprintln!("robind: teach job {id}");
+                    let tx = b.ev_tx.clone();
+                    let model = teach_model();
+                    let jid = id.clone();
+                    let h = tokio::task::spawn_local(async move {
+                        let run = async {
+                            let mut s = Session::open(&model, teach::SYSTEM, "medium").await?;
+                            s.turn(content, |_| {}).await
+                        };
+                        let r = tokio::time::timeout(Duration::from_secs_f64(teach::MODEL_WAIT_MS / 1000.0), run).await.unwrap_or_else(|_| Err("model_timeout".into()));
+                        let _ = tx.send(Ev::TeachDone(jid, r));
+                    });
+                    b.teach_job = Some((id, h.abort_handle()));
+                }
+                TOut::Cancel { id } => {
+                    if let Some((j, h)) = b.teach_job.take() {
+                        if j == id {
+                            eprintln!("robind: teach job {id} cancelled");
+                            h.abort();
+                        } else {
+                            b.teach_job = Some((j, h));
+                        }
+                    }
+                }
+                TOut::Board(ops) => {
+                    if !dg.active.load(std::sync::atomic::Ordering::SeqCst) {
+                        dg.active.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let _ = dg.tx.send(DgIn::Cmd(diagram::DiagramCmd::Start { topic: None }));
+                    }
+                    let _ = dg.tx.send(DgIn::Ops(ops));
+                }
+                TOut::OpenFile { path, app } => {
+                    let ok = std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 4 * 1024 * 1024);
+                    eprintln!("robind: teach open file ok={ok}");
+                    if ok {
+                        tokio::spawn(async move {
+                            let _ = tokio::process::Command::new("/usr/bin/open")
+                                .args(["-a", &app, "--", &path])
+                                .stdin(std::process::Stdio::null())
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .status()
+                                .await;
+                        });
+                    }
+                }
+                TOut::Progress { topic, shown, concept, verdict, solid } => {
+                    if let Some(m) = &b.mem {
+                        if let Err(e) = m.lesson_record(&topic, &shown, &concept, verdict == teach::Verdict::Correct, solid, now_s) {
+                            eprintln!("robind: teach progress not saved ({})", e.chars().take(40).collect::<String>());
+                        }
+                    }
+                }
+                TOut::Forget { topic, shown } => {
+                    let n = b.mem.as_ref().and_then(|m| m.lesson_forget(&topic).ok()).unwrap_or(0);
+                    eprintln!("robind: teach forget concepts={n}");
+                    res.push(Out::Send(robind::ipc::Outgoing::Card { text: teach::forget_text(&shown, n), ttl_ms: 6000, error: false }));
+                }
+            }
+        }
+        res
+    }
+
     fn flush(outs: Vec<Out>, client: &Option<Client>, audit: &mut Audit, b: &mut Brains, dg: &diagram::Handle) {
         let mut queue: std::collections::VecDeque<Out> = outs.into();
         while let Some(o) = queue.pop_front() {
@@ -862,6 +953,39 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let hands_busy = b.hands_busy();
                     queue.extend(b.guide.on_hook(now_ms(), &h, hands_busy, &nt));
                 }
+                Out::Teach(h) => {
+                    let now = now_ms();
+                    let r = match h {
+                        teach::Hook::Start { kind, topic, socratic } => {
+                            eprintln!("robind: teach start {}", kind.as_str());
+                            let key = teach::topic_key(&topic);
+                            let s = (now / 1000.0) as i64;
+                            let prior = b.mem.as_ref().and_then(|m| m.lesson_concepts(&key).ok()).unwrap_or_default().into_iter()
+                                .map(|r| teach::Prior { status: teach::Status::parse(&r.status), due: r.due.is_some_and(|d| d <= s), concept: r.concept })
+                                .collect();
+                            let socratic = socratic || (kind == teach::Kind::Interview && interview_socratic_setting());
+                            let front = b.front.clone();
+                            b.teach.start(now, kind, &topic, socratic, prior, front)
+                        }
+                        teach::Hook::Review => {
+                            eprintln!("robind: teach review");
+                            let text = match &b.mem {
+                                Some(m) => teach::review_text(&m.lessons_due((now / 1000.0) as i64).unwrap_or_default()),
+                                None => "Memory is not available, so I have no progress to review.".to_string(),
+                            };
+                            vec![TOut::Send(robind::ipc::Outgoing::Card { text, ttl_ms: 15_000, error: false })]
+                        }
+                        h => {
+                            eprintln!("robind: teach {}", match &h {
+                                teach::Hook::Answer { text } => format!("answer words={}", text.split_whitespace().count()),
+                                teach::Hook::Forget { .. } => "forget".into(),
+                                other => format!("{other:?}").to_lowercase(),
+                            });
+                            b.teach.on_hook(now, &h)
+                        }
+                    };
+                    queue.extend(teach_outs(b, r, dg));
+                }
                 Out::Notify(h) => {
                     eprintln!("robind: notify {}", if h == notify::Hook::Ask { "ask" } else { "act" });
                     let now = now_ms();
@@ -926,6 +1050,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             Some("ambient") => ambient_model("ROBIN_AMBIENT_ANSWER", "sonnet"),
             Some("monitor") => monitor_model(),
             Some("notify") => b.notify_model.clone(),
+            Some("teach") => teach_model(),
             _ => return v,
         };
         stamp(v, Brain::current().active(&asked))
@@ -977,10 +1102,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         engine.set_hands(b.hands.mode());
         engine.set_notify_follow(b.notify.follow_open(now_ms()));
         engine.set_guide(b.guide.mode());
+        engine.set_teach(b.teach.mode());
         let alone_at = alone_since.map(|t| t + ALONE_EXIT_MS);
         let strong_idle = b.strong.as_ref().and_then(Pool::idle_deadline);
         let offers_at = b.mem.as_ref().and(b.offers.next_deadline());
-        let deadline = [engine.next_deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at, offers_at, b.inbox.next_deadline(), b.ambient.next_deadline(), b.monitor.next_deadline(), b.notify.next_deadline(), b.guide.next_deadline()]
+        let deadline = [engine.next_deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at, offers_at, b.inbox.next_deadline(), b.ambient.next_deadline(), b.monitor.next_deadline(), b.notify.next_deadline(), b.guide.next_deadline(), b.teach.next_deadline()]
             .into_iter()
             .flatten()
             .reduce(f64::min);
@@ -1035,6 +1161,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let nt = b.hands.next_task_id();
                 let hands_busy = b.hands_busy();
                 outs.extend(b.guide.tick(now_ms(), hands_busy, &nt));
+                let r = b.teach.tick(now_ms());
+                outs.extend(teach_outs(&mut b, r, &dg));
                 flush(outs, &client, &mut audit, &mut b, &dg);
             }
             ev = ev_rx.recv() => {
@@ -1047,6 +1175,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             let mut outs = engine.on_disconnect(now_ms());
                             outs.extend(b.look.on_disconnect(now_ms()));
                             outs.extend(b.hands.on_disconnect(now_ms()));
+                            let r = b.teach.on_disconnect(now_ms());
+                            outs.extend(teach_outs(&mut b, r, &dg));
                             flush(outs, &None, &mut audit, &mut b, &dg);
                         } else {
                             eprintln!("robind: connection {id}");
@@ -1076,6 +1206,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             let mut outs = engine.on_disconnect(now_ms());
                             outs.extend(b.look.on_disconnect(now_ms()));
                             outs.extend(b.hands.on_disconnect(now_ms()));
+                            let r = b.teach.on_disconnect(now_ms());
+                            outs.extend(teach_outs(&mut b, r, &dg));
                             flush(outs, &None, &mut audit, &mut b, &dg);
                         }
                     }
@@ -1173,6 +1305,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let _ = reply.send(ans);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
+                    Ev::TeachDone(id, res) => {
+                        eprintln!("robind: teach {id} model {}", if res.is_ok() { "ok" } else { "failed" });
+                        if b.teach_job.as_ref().is_some_and(|(j, _)| *j == id) {
+                            b.teach_job = None;
+                        }
+                        let r = b.teach.on_model_done(now_ms(), &id, res);
+                        let outs = teach_outs(&mut b, r, &dg);
+                        flush(outs, &client, &mut audit, &mut b, &dg);
+                    }
                     Ev::NotifyDecided(id, res) => {
                         eprintln!("robind: notify decide {id} {}", if res.is_ok() { "ok" } else { "failed" });
                         let g = b.notify_gate(now_ms());
@@ -1186,6 +1327,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         engine.set_hands(b.hands.mode());
                         engine.set_notify_follow(b.notify.follow_open(now_ms()));
                         engine.set_guide(b.guide.mode());
+                        engine.set_teach(b.teach.mode());
                         let outs = engine.on_injected(now_ms(), &text);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
@@ -1213,12 +1355,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 engine.set_hands(b.hands.mode());
                                 engine.set_notify_follow(b.notify.follow_open(now));
                                 engine.set_guide(b.guide.mode());
+                                engine.set_teach(b.teach.mode());
                                 // P5 ambient help hears room talk too (RAM only, never logged).
                                 b.ambient.on_transcript(now, t.utterance, &t.text, t.is_final);
                                 let outs = engine.on_transcript(now, &t);
                                 let robin = engine.addressed(t.utterance);
                                 b.monitor.on_transcript(&t.text, t.is_final, robin);
-                                let _ = dg.tx.send(DgIn::Transcript { t, robin });
+                                // During a lesson the learner's answers are not talk for a board the lesson draws on.
+                                let lesson = matches!(b.teach.mode(), teach::Mode::Waiting | teach::Mode::Thinking);
+                                let _ = dg.tx.send(DgIn::Transcript { t, robin: robin || lesson });
                                 outs
                             }
                             Incoming::Voice { t } => {
@@ -1273,13 +1418,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 b.ambient.on_user_input(now);
                                 b.monitor.on_user_input(now, &kind, key.as_deref());
                                 b.notify.on_user_input(now);
-                                let mut o = b.guide.on_user_input(now, &kind, key.as_deref());
+                                let r = b.teach.on_user_input(now, &kind, key.as_deref());
+                                let mut o = teach_outs(&mut b, r, &dg);
+                                o.extend(b.guide.on_user_input(now, &kind, key.as_deref()));
                                 o.extend(b.hands.on_user_input(now, &kind, key.as_deref()));
                                 o
                             }
-                            Incoming::Choice { id, ok, option } => {
-                                eprintln!("robind: choice {id} ok={ok}{}", option.map(|i| format!(" option={i}")).unwrap_or_default());
+                            Incoming::Choice { id, ok, option, text, why } => {
+                                eprintln!("robind: choice {id} ok={ok}{}{}", option.map(|i| format!(" option={i}")).unwrap_or_default(), if text.is_some() { " typed" } else { "" });
                                 match &b.mem {
+                                    _ if b.teach.owns(&id) => {
+                                        let r = b.teach.on_choice(now, &id, ok, option, text.as_deref(), why.as_deref());
+                                        teach_outs(&mut b, r, &dg)
+                                    }
                                     _ if b.monitor.owns(&id) => {
                                         let busy = b.busy();
                                         let r = b.monitor.on_choice(now, &id, ok, busy);
@@ -1338,7 +1489,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             Incoming::Screen(sc) => {
                                 eprintln!("robind: screen {} image={} elements={} error={}", sc.id, sc.image_b64.as_ref().map_or(0, String::len), sc.elements.len(), sc.error.is_some());
-                                if b.guide.owns_screen(&sc.id) {
+                                if b.teach.owns_screen(&sc.id) {
+                                    // An ignored app's screen is never shown to the lesson model.
+                                    let ignored = sc.front_app.as_deref().is_some_and(|a| b.rules.get().ignores_app(a));
+                                    let r = b.teach.on_screen(now, &sc, ignored);
+                                    teach_outs(&mut b, r, &dg)
+                                } else if b.guide.owns_screen(&sc.id) {
                                     b.guide.on_screen(now, &sc)
                                 } else if b.ambient.owns_screen(&sc.id) {
                                     // Ambient's glance also feeds the running user monitor.
@@ -1376,6 +1532,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut outs = engine.on_shutdown(now_ms());
     outs.extend(b.look.on_disconnect(now_ms()));
     outs.extend(b.hands.on_disconnect(now_ms()));
+    let r = b.teach.on_disconnect(now_ms());
+    outs.extend(teach_outs(&mut b, r, &dg));
     flush(outs, &None, &mut audit, &mut b, &dg);
     // Let the diagram controller save the board and write its last records.
     let _ = dg.tx.send(DgIn::Shutdown);

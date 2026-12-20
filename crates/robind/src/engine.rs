@@ -51,6 +51,8 @@ pub enum Out {
     WhatNext,
     /// "Robin, run this demo", or "next" / "skip" / "stop" while a demo guide runs (guide.rs).
     Guide(crate::guide::Hook),
+    /// Teaching mode (teach.rs): "Robin, teach me …", a learner's answer or a lesson control.
+    Teach(crate::teach::Hook),
     /// A timeline row for memory (P5): `kind` (`action`, `task`), `app` (an action kind or outcome) and a hash.
     /// Never raw text.
     Timeline { kind: &'static str, app: String, detail_hash: String },
@@ -129,6 +131,8 @@ pub struct Engine {
     notify_follow: bool,
     /// A demo guide runs, waits for "next" or is paused.
     guide: crate::guide::Mode,
+    /// A lesson runs (teach.rs): its answers need no wake word.
+    teach: crate::teach::Mode,
 }
 
 /// What Robin can do now: said when a final text for Robin asks for nothing it knows.
@@ -300,7 +304,7 @@ impl Engine {
             index, utt: None, max_utt: None, follow: Follow::default(), idle_at: None, pending: HashMap::new(),
             finished: Vec::new(), next_id: 0, wake_follow_until: None, look_busy: false, drawing: false,
             board_labels: Vec::new(), talk_chain: 0, hands: crate::hands::Mode::Idle,
-            notify_follow: false, guide: crate::guide::Mode::Idle,
+            notify_follow: false, guide: crate::guide::Mode::Idle, teach: crate::teach::Mode::Idle,
         }
     }
 
@@ -312,6 +316,11 @@ impl Engine {
     /// What the demo guide runner is doing: its short replies need no wake word while it waits or is paused.
     pub fn set_guide(&mut self, mode: crate::guide::Mode) {
         self.guide = mode;
+    }
+
+    /// What the lesson is doing: while it is not idle or paused, the next final utterance is the learner's answer.
+    pub fn set_teach(&mut self, mode: crate::teach::Mode) {
+        self.teach = mode;
     }
 
     /// A notification summary is on screen or was just shown (notify.rs `follow_open`).
@@ -490,7 +499,7 @@ impl Engine {
             let window = (u.follow_ok || u.talking) && !self.look_busy && crate::hands::task_goal(&cmd, false).is_some_and(|g| cmd.starts_with(&g));
             let first = crate::hands::task_goal(&cmd, named).and_then(|g| g.split_whitespace().next().map(String::from)).unwrap_or_default();
             let question = crate::look::question_shaped(&cmd, t.text.contains('?')) && first != "find" && !(named && crate::look::beyond_screen(&cmd));
-            let eligible = t.is_final && !self.drawing && board.is_none() && !u.acted && !u.about_robin && (named || window)
+            let eligible = t.is_final && !self.drawing && self.teach == crate::teach::Mode::Idle && board.is_none() && !u.acted && !u.about_robin && (named || window)
                 && !question && !crate::look::is_dismissal(&cmd) && !diagram_talk(&cmd) && !is_restart(&cmd)
                 && crate::diagram::trigger::parse(&cmd).is_none();
             match eligible.then(|| crate::hands::task_goal(&cmd, named)).flatten() {
@@ -502,10 +511,46 @@ impl Engine {
         if u.closed {
             return out;
         }
+        // Teaching mode (teach.rs, docs/TEACH.md): "Robin, teach me …", "quiz me on …", "mock interview for …", "teach me
+        // this code", "what should I review?", "forget my progress on …" (wake word). While a lesson runs and is not
+        // paused, the next final utterance is the learner's answer, wake word or not, like a task's question; lesson
+        // controls ("stop the lesson", "pause", "skip") need no wake word. With the wake word an app command and
+        // "restart" still run.
+        if t.is_final && !u.acted && !u.about_robin {
+            use crate::teach::{self, Hook as TH, Mode as TM};
+            let named = wake_rest.is_some() || u.wake_follow;
+            let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
+            let own = |c: &str| crate::hands::raw_goal(&t.text, c);
+            let hook = match (named, teach::start(&cmd)) {
+                (true, Some(TH::Start { kind, topic, socratic })) => {
+                    let topic = if kind == teach::Kind::Code { topic } else { own(&topic) };
+                    Some(TH::Start { kind, topic, socratic })
+                }
+                _ if named && teach::is_review(&cmd) => Some(TH::Review),
+                _ => match teach::forget(&cmd).filter(|_| named) {
+                    Some(topic) => Some(TH::Forget { topic: own(&topic) }),
+                    None => teach::control(&cmd, named, self.teach).or_else(|| {
+                        let lesson = matches!(self.teach, TM::Waiting | TM::Thinking);
+                        let command = named
+                            && (is_restart(&cmd) || grammar::parse(&cmd).and_then(|p| grammar::resolve(&p, &mut self.index)).is_some_and(|r| r.is_exact()));
+                        (lesson && !command).then(|| crate::hands::answer_text(&t.text, &cmd).map(|text| TH::Answer { text })).flatten()
+                    }),
+                },
+            };
+            if let Some(h) = hook {
+                u.acted = true;
+                u.for_robin = true;
+                u.final_seen = true;
+                self.idle_at = None;
+                out.push(Out::Teach(h));
+                self.close_utt(now, &mut out);
+                return out;
+            }
+        }
         // Demo guides (guide.rs): "Robin, run this demo"; while one runs "next", "back", "skip", "pause", "retry",
         // "stop" (without the wake word while it waits for "next" or is paused). A task's own replies win while it
         // waits for an OK or is paused, except stopping the demo.
-        if t.is_final && !u.acted && !u.about_robin && !self.drawing {
+        if t.is_final && !u.acted && !u.about_robin && !self.drawing && self.teach == crate::teach::Mode::Idle {
             let named = wake_rest.is_some() || u.wake_follow;
             let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
             let quiet_ok = matches!(self.guide, crate::guide::Mode::Waiting | crate::guide::Mode::Paused);
@@ -2228,6 +2273,61 @@ mod tests {
         e.set_hands(Mode::Idle);
         assert!(hands_hooks(&e.on_transcript(8000.0, &tr(9, "yes", true, Some(0.0), 8000.0))).is_empty());
         assert!(hands_hooks(&e.on_transcript(9000.0, &tr(10, "Robin, go on", true, Some(0.0), 9000.0))).is_empty());
+    }
+
+    fn teach_hooks(o: &[Out]) -> Vec<&crate::teach::Hook> {
+        o.iter().filter_map(|x| if let Out::Teach(h) = x { Some(h) } else { None }).collect()
+    }
+
+    #[test]
+    fn lesson_start_phrases_go_to_teach_not_look_or_hands() {
+        use crate::teach::{Hook as T, Kind};
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "Robin, teach me Rust ownership.", true, Some(0.0), 0.0));
+        assert_eq!(teach_hooks(&o), vec![&T::Start { kind: Kind::Topic, topic: "Rust ownership".into(), socratic: false }]);
+        assert!(looks(&o).iter().all(|h| !matches!(h, crate::look::Hook::Ask { question: Some(_), .. })) && goal(&o).is_none());
+        let o = e.on_transcript(1000.0, &tr(2, "Robin, explain this code.", true, Some(1000.0), 1000.0));
+        assert!(matches!(teach_hooks(&o)[..], [T::Start { kind: Kind::Code, .. }]));
+        let o = e.on_transcript(2000.0, &tr(3, "Robin, mock interview for a backend role.", true, Some(2000.0), 2000.0));
+        assert!(matches!(teach_hooks(&o)[..], [T::Start { kind: Kind::Interview, .. }]));
+        let o = e.on_transcript(3000.0, &tr(4, "Robin, what should I review?", true, Some(3000.0), 3000.0));
+        assert_eq!(teach_hooks(&o), vec![&T::Review]);
+        let o = e.on_transcript(4000.0, &tr(5, "Robin, forget my progress on Rust.", true, Some(4000.0), 4000.0));
+        assert_eq!(teach_hooks(&o), vec![&T::Forget { topic: "Rust".into() }]);
+        // Without the wake word, never.
+        assert!(teach_hooks(&e.on_transcript(5000.0, &tr(6, "teach me Rust ownership", true, Some(5000.0), 5000.0))).is_empty());
+    }
+
+    #[test]
+    fn a_lesson_takes_the_next_final_utterance_as_the_answer_and_commands_still_work() {
+        use crate::teach::{Hook as T, Mode};
+        let answer = |o: &[Out]| teach_hooks(o).iter().find_map(|h| if let T::Answer { text } = h { Some(text.clone()) } else { None });
+        let mut e = eng();
+        e.set_teach(Mode::Waiting);
+        // No wake word, the learner's spelling, final only.
+        assert!(teach_hooks(&e.on_transcript(0.0, &tr(1, "The owner frees it", false, None, 0.0))).is_empty());
+        let o = e.on_transcript(100.0, &tr(1, "The owner frees it.", true, Some(100.0), 100.0));
+        assert_eq!(answer(&o).as_deref(), Some("The owner frees it"));
+        // A task verb is an answer, not a task; a question is an answer, not Look.
+        let o = e.on_transcript(1000.0, &tr(2, "Robin, delete the reference first?", true, Some(1000.0), 1000.0));
+        assert_eq!(answer(&o).as_deref(), Some("delete the reference first"));
+        assert!(goal(&o).is_none() && !looks(&o).iter().any(|h| matches!(h, crate::look::Hook::Ask { question: Some(_), .. })));
+        // Fillers answer nothing; controls without the wake word.
+        assert!(teach_hooks(&e.on_transcript(2000.0, &tr(3, "Um.", true, Some(2000.0), 2000.0))).is_empty());
+        assert_eq!(teach_hooks(&e.on_transcript(3000.0, &tr(4, "Stop the lesson.", true, Some(3000.0), 3000.0))), vec![&T::Stop]);
+        assert_eq!(teach_hooks(&e.on_transcript(3500.0, &tr(5, "Skip this.", true, Some(3500.0), 3500.0))), vec![&T::Skip]);
+        // "Robin, open Notes" still opens Notes.
+        let o = e.on_transcript(4000.0, &tr(6, "Robin, open Notes.", true, Some(4000.0), 4000.0));
+        assert!(teach_hooks(&o).is_empty());
+        assert_eq!(actions(&o).len(), 1);
+        // Paused: talk is not an answer, "resume" is.
+        e.set_teach(Mode::Paused);
+        assert!(answer(&e.on_transcript(5000.0, &tr(7, "The owner frees it.", true, Some(5000.0), 5000.0))).is_none());
+        assert_eq!(teach_hooks(&e.on_transcript(6000.0, &tr(8, "Resume.", true, Some(6000.0), 6000.0))), vec![&T::Resume]);
+        // No lesson: the same words are room talk, and a task verb starts a task again.
+        e.set_teach(Mode::Idle);
+        assert!(teach_hooks(&e.on_transcript(7000.0, &tr(9, "The owner frees it.", true, Some(7000.0), 7000.0))).is_empty());
+        assert!(goal(&e.on_transcript(8000.0, &tr(10, "Robin, delete the reference.", true, Some(8000.0), 8000.0))).is_some());
     }
 
     #[test]

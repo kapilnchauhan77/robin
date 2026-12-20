@@ -48,9 +48,13 @@ impl Remote {
     /// and replies to send.
     pub fn on_msg(&mut self, m: &Msg) -> (Option<(String, String)>, Vec<Msg>) {
         match m {
-            Msg::Start { task, goal } if self.tasks.start(task, goal) => (Some((task.clone(), goal.clone())), vec![]),
-            // Already known: never run twice, send what the phone missed.
-            Msg::Start { task, .. } => (None, self.tasks.on_resume(task, 0)),
+            Msg::Start { task, goal } => match self.tasks.start(task, goal) {
+                Ok(true) => (Some((task.clone(), goal.clone())), vec![]),
+                // Already known with the same goal: never run twice, send what the phone missed.
+                Ok(false) => (None, self.tasks.on_resume(task, 0)),
+                // Same id, different goal: refuse. Nothing runs and nothing is replayed.
+                Err(_) => (None, vec![Msg::Failed { task: task.clone(), steps: 0, reason: "task id already used for a different goal".into() }]),
+            },
             Msg::Resume { task, last_step } => (None, self.tasks.on_resume(task, *last_step)),
             _ => (None, vec![]),
         }
@@ -111,6 +115,10 @@ mod tests {
         let (g, replies) = r.on_msg(&Msg::Start { task: "t1".into(), goal: "make a note".into() });
         assert!(g.is_none());
         assert_eq!(replies.len(), 3);
+        // the same id with another goal is refused, not replayed
+        let (g, replies) = r.on_msg(&Msg::Start { task: "t1".into(), goal: "delete everything".into() });
+        assert!(g.is_none());
+        assert_eq!(replies, vec![Msg::Failed { task: "t1".into(), steps: 0, reason: "task id already used for a different goal".into() }]);
         assert_eq!(r.on_msg(&Msg::Resume { task: "t1".into(), last_step: 2 }).1, vec![Msg::Done { task: "t1".into(), steps: 2 }]);
         // a stopped or failed task reports its code
         start(&mut r, "t2");

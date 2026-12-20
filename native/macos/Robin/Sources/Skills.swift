@@ -19,7 +19,7 @@ enum Skills {
         "mail.compose": "write", "mail.send_draft": "send", "mail.unread": "read",
         "calendar.today": "read", "calendar.create": "write",
         "finder.reveal": "read", "finder.find": "read", "finder.new_folder": "write", "finder.trash": "delete",
-        "browser.tabs": "read", "browser.open": "read", "browser.read": "read",
+        "browser.tabs": "read", "browser.open": "write", "browser.read": "read",
         "browser.click": "write", "browser.fill": "write",
     ]
 
@@ -369,10 +369,13 @@ enum SkillArgs {
     }
 
     /// Why Robin will not move this path to the Trash, or nil.
-    static func trashRefusal(_ path: String, home: String) -> String? {
-        let top: Set<String> = ["/", "/Users", "/Applications", "/System", "/Library", "/usr", "/bin", "/sbin", "/etc", "/var", "/private", "/opt", "/Volumes", home]
+    /// Compared case-insensitively (APFS is) and after resolving symlinks, so a link or "/users" cannot dodge it.
+    static func trashRefusal(_ rawPath: String, home rawHome: String) -> String? {
+        func norm(_ s: String) -> String { URL(fileURLWithPath: s).resolvingSymlinksInPath().standardizedFileURL.path.lowercased() }
+        let path = norm(rawPath), home = norm(rawHome)
+        let top: Set<String> = ["/", "/users", "/applications", "/system", "/library", "/usr", "/bin", "/sbin", "/etc", "/var", "/private", "/opt", "/volumes", home]
         if top.contains(path) { return "refusing to trash a system or home folder" }
-        for p in ["/System/", "/usr/", "/bin/", "/sbin/", "/etc/", "/Library/", "/private/", home + "/Library/"] where path.hasPrefix(p) {
+        for p in ["/system/", "/usr/", "/bin/", "/sbin/", "/etc/", "/library/", "/private/", home + "/library/"] where path.hasPrefix(p) {
             return "refusing to trash system or Library files"
         }
         if path.hasPrefix(home + "/"), !path.dropFirst(home.count + 1).contains("/") {
@@ -606,6 +609,9 @@ final class BrowserBridge: @unchecked Sendable {
         Task { @MainActor in done(false, msg, nil) }
     }
 
+    /// Text for a timed-out click, fill or open. The daemon and the model must not treat it as "did not happen".
+    static let unknownOutcome = "the browser did not answer: it may or may not have happened. Do not repeat it; check the page first"
+
     func request(cmd: String, args: [String: Any], timeout: TimeInterval, done: @escaping SkillDone) {
         let id = UUID().uuidString
         guard var line = try? JSONSerialization.data(withJSONObject: ["id": id, "cmd": cmd, "args": args] as [String: Any]) else {
@@ -613,17 +619,20 @@ final class BrowserBridge: @unchecked Sendable {
         }
         line.append(10)
         if let e = start() { return fail(done, e) }
-        attempt(id: id, line: line, timeout: timeout, done: done, until: Date().addingTimeInterval(3))
+        attempt(id: id, cmd: cmd, line: line, timeout: timeout, done: done, until: Date().addingTimeInterval(3))
     }
 
     /// Waits up to 3 s for the extension's host to connect (Chrome starts it, then it finds the socket within a second).
-    private func attempt(id: String, line: Data, timeout: TimeInterval, done: @escaping SkillDone, until: Date) {
+    private func attempt(id: String, cmd: String, line: Data, timeout: TimeInterval, done: @escaping SkillDone, until: Date) {
         lock.lock()
         if let fd = hosts.last {
             pending[id] = Pending(fd: fd, done: done)
             lock.unlock()
             if !writeAll(fd, line) { return resolve(id, false, "the Chrome extension disconnected", nil) }
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [self] in resolve(id, false, "the browser did not answer in time", nil) }
+            // A read that times out simply failed. A click or fill may have happened: say so, and never retry it.
+            let mayHaveActed = cmd == "click" || cmd == "fill" || cmd == "open"
+            let msg = mayHaveActed ? BrowserBridge.unknownOutcome : "the browser did not answer in time"
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [self] in resolve(id, false, msg, nil) }
             return
         }
         lock.unlock()
@@ -631,7 +640,7 @@ final class BrowserBridge: @unchecked Sendable {
             return fail(done, "Robin\u{2019}s Chrome extension is not connected. Install it (README, Skills P3) and keep Chrome open.")
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + 0.25) { [self] in
-            attempt(id: id, line: line, timeout: timeout, done: done, until: until)
+            attempt(id: id, cmd: cmd, line: line, timeout: timeout, done: done, until: until)
         }
     }
 

@@ -78,7 +78,7 @@ async fn task_started_on_the_phone_finishes_once_across_a_mac_reconnect() {
                 let Inbound::Msg(m) = ev else { continue };
                 match m {
                     Msg::Start { task, goal } => {
-                        let is_new = tasks.lock().unwrap().start(&task, &goal);
+                        let is_new = tasks.lock().unwrap().start(&task, &goal).unwrap_or(false);
                         if !is_new {
                             for r in tasks.lock().unwrap().on_resume(&task, 0) {
                                 let _ = out_tx.send(r);

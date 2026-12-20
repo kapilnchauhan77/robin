@@ -132,13 +132,13 @@ const handlers = {
         const want = norm(text);
         const all = [...document.querySelectorAll("a, button, [role=button], [role=link], [role=menuitem], [role=tab], input[type=submit], input[type=button], summary, label")].filter(visible);
         const label = (e) => norm(e.innerText || e.value || e.getAttribute("aria-label"));
-        const exact = all.filter((e) => label(e) === want);
-        const part = all.filter((e) => label(e).includes(want));
-        const pick = exact.length ? exact : part;
+        // Only a single exact match is clicked. Zero or several is an error that names the count.
+        const pick = all.filter((e) => label(e) === want);
         matches = pick.length;
+        if (matches > 1) return { error: "text matches " + matches + " elements, not one: use a selector" };
         el = pick[0] || null;
       }
-      if (!el) return { error: "nothing matches" };
+      if (!el) return { error: "text matches 0 elements" };
       el.scrollIntoView({ block: "center" });
       el.click();
       return { clicked: true, tag: el.tagName.toLowerCase(), matches };
@@ -159,7 +159,17 @@ const handlers = {
       if (!el) return { error: "nothing matches" };
       const tag = el.tagName.toLowerCase();
       const type = (el.getAttribute("type") || "text").toLowerCase();
-      if (tag === "input" && ["password", "file", "hidden"].includes(type)) return { error: "refused: this field is not filled by Robin" };
+      const refuse = { error: "refused: this field is not filled by Robin" };
+      const secretAuto = /current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp/i;
+      const secretField = (e) =>
+        e.type === "password" ||
+        (e.getAttribute && (e.getAttribute("type") || "").toLowerCase() === "password") ||
+        secretAuto.test((e.getAttribute && e.getAttribute("autocomplete")) || "") ||
+        getComputedStyle(e).webkitTextSecurity !== undefined && getComputedStyle(e).webkitTextSecurity !== "none";
+      if (tag === "input" && ["password", "file", "hidden"].includes(type)) return refuse;
+      if (secretField(el)) return refuse;
+      // a contentEditable inside (or holding) such a field
+      if (el.isContentEditable && (el.closest("[autocomplete]") && secretAuto.test(el.closest("[autocomplete]").getAttribute("autocomplete")) || el.querySelector("input[type=password]") || el.closest("input[type=password]"))) return refuse;
       el.focus();
       if (tag === "input" || tag === "textarea") {
         const proto = tag === "input" ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;

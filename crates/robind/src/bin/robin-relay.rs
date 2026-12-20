@@ -1,7 +1,9 @@
 //! The Robin relay: forwards opaque encrypted frames between a Mac and a phone. It never sees plaintext.
 //!
 //! `robin-relay [--bind ADDR]`. The default is 127.0.0.1:7878. A non-loopback address is refused unless `--allow-public` is given.
-//! Put it behind TLS (a reverse proxy) on a host you choose before exposing it. Run it only when you want phone access.
+//! Frames are end-to-end encrypted, but the connection to the relay is plain TCP and the relay cannot authenticate a join (it never
+//! sees the pairing key). It limits joins per room and rooms per IP. The client does not support TLS, so a TLS reverse proxy
+//! in front is not usable yet. Run it on a network you trust, and only when you want phone access.
 use robind::reach::relay::Relay;
 use std::net::SocketAddr;
 

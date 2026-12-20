@@ -50,6 +50,8 @@ pub enum ReachError {
     /// The relay or the network failed.
     Io,
     Timeout,
+    /// A task id that is already known was started again with a different goal.
+    GoalMismatch,
 }
 
 impl std::fmt::Display for ReachError {
@@ -408,12 +410,13 @@ pub struct MacTasks {
 impl MacTasks {
     /// True when the task is new and the caller should run it. False for a task already known: do not run it again,
     /// answer with [`MacTasks::on_resume`] from step 0.
-    pub fn start(&mut self, task: &str, goal: &str) -> bool {
-        if self.tasks.contains_key(task) {
-            return false;
+    /// A known id with a different goal is refused (`GoalMismatch`): replaying the old task's result for a new goal would be wrong.
+    pub fn start(&mut self, task: &str, goal: &str) -> Result<bool, ReachError> {
+        if let Some(r) = self.tasks.get(task) {
+            return if r.goal == goal { Ok(false) } else { Err(ReachError::GoalMismatch) };
         }
         self.tasks.insert(task.to_string(), MacRec { goal: goal.to_string(), steps: Vec::new(), state: TaskState::Running });
-        true
+        Ok(true)
     }
 
     pub fn goal(&self, task: &str) -> Option<&str> {
@@ -795,8 +798,10 @@ mod tests {
     #[test]
     fn mac_assigns_step_numbers_and_replays_what_the_phone_missed() {
         let mut t = MacTasks::default();
-        assert!(t.start("a", "goal"));
-        assert!(!t.start("a", "goal"), "a duplicate Start must not run the task twice");
+        assert_eq!(t.start("a", "goal"), Ok(true));
+        assert_eq!(t.start("a", "goal"), Ok(false), "a duplicate Start must not run the task twice");
+        assert_eq!(t.start("a", "another goal"), Err(ReachError::GoalMismatch), "same id, different goal: refused, not replayed");
+        assert_eq!(t.goal("a"), Some("goal"));
         for i in 1..=4 {
             let Msg::Step { step, .. } = t.step_done("a", &format!("s{i}")).unwrap() else { panic!() };
             assert_eq!(step, i);
@@ -816,12 +821,12 @@ mod tests {
     #[test]
     fn mac_state_survives_a_daemon_restart_and_resumes_after_the_last_step() {
         let mut t = MacTasks::default();
-        t.start("a", "g");
+        t.start("a", "g").unwrap();
         t.step_done("a", "one");
         t.step_done("a", "two");
         let mut t2 = MacTasks::from_json(&t.to_json()).unwrap();
         assert_eq!(t2.last_step("a"), Some(2), "the executor continues at step 3");
-        assert!(!t2.start("a", "g"));
+        assert_eq!(t2.start("a", "g"), Ok(false));
         let Msg::Step { step, .. } = t2.step_done("a", "three").unwrap() else { panic!() };
         assert_eq!(step, 3);
     }

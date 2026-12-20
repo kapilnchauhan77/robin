@@ -24,11 +24,13 @@ if [ -z "$HOST" ] || [ ! -x "$HOST" ]; then
   exit 1
 fi
 HOST="$(cd "$(dirname "$HOST")" && pwd)/$(basename "$HOST")"
-case "$HOST$ID" in *[\"\\\|]*) echo "unsupported character in path" >&2; exit 1 ;; esac
+# The values go into JSON (a double quote would break it) and through sed (escape \, & and the | delimiter).
+case "$HOST$ID" in *\"*|*\\*) echo "unsupported character in path" >&2; exit 1 ;; esac
+esc() { printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'; }
 
 DIR="${ROBIN_NMH_DIR:-$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts}"
 mkdir -p "$DIR"
-sed -e "s|__HOST_PATH__|$HOST|" -e "s|__EXTENSION_ID__|$ID|" extensions/chrome/com.robin.native.json > "$DIR/com.robin.native.json"
+sed -e "s|__HOST_PATH__|$(esc "$HOST")|" -e "s|__EXTENSION_ID__|$(esc "$ID")|" extensions/chrome/com.robin.native.json > "$DIR/com.robin.native.json"
 chmod 644 "$DIR/com.robin.native.json"
 echo "wrote $DIR/com.robin.native.json"
 echo "host: $HOST"

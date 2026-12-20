@@ -96,13 +96,10 @@ pub struct ToolInfo {
     pub risk: ToolRisk,
 }
 
-/// `read` when the annotations say `readOnlyHint`. Otherwise `delete` or `send` when the name or the `destructiveHint` says so,
-/// else `write`. Names are split on `_`, `-`, spaces and camelCase.
+/// `delete` or `send` when the name says so, whatever the annotations claim (a server can mislabel a tool, so the name wins over
+/// `readOnlyHint`). Otherwise `read` when `readOnlyHint` is set, `delete` on `destructiveHint`, else `write`. Names are split on `_`, `-`, spaces and camelCase.
 pub fn classify(name: &str, annotations: Option<&Value>) -> ToolRisk {
     let hint = |k: &str| annotations.and_then(|a| a.get(k)).and_then(|v| v.as_bool()).unwrap_or(false);
-    if hint("readOnlyHint") {
-        return ToolRisk::Read;
-    }
     let mut words: Vec<String> = Vec::new();
     let mut cur = String::new();
     for c in name.chars() {
@@ -121,10 +118,16 @@ pub fn classify(name: &str, annotations: Option<&Value>) -> ToolRisk {
         words.push(cur.to_lowercase());
     }
     let any = |set: &[&str]| words.iter().any(|w| set.contains(&w.as_str()));
-    if any(&["delete", "remove", "trash", "destroy", "erase", "drop", "purge", "clear"]) || hint("destructiveHint") {
+    let name_delete = any(&["delete", "remove", "trash", "destroy", "erase", "drop", "purge", "clear"]);
+    let name_send = any(&["send", "post", "publish", "reply", "forward", "email", "tweet", "broadcast", "notify", "pay", "purchase", "buy", "transfer"]);
+    if name_delete {
         ToolRisk::Delete
-    } else if any(&["send", "post", "publish", "reply", "forward", "email", "tweet", "broadcast", "notify"]) {
+    } else if name_send {
         ToolRisk::Send
+    } else if hint("readOnlyHint") {
+        ToolRisk::Read
+    } else if hint("destructiveHint") {
+        ToolRisk::Delete
     } else {
         ToolRisk::Write
     }
@@ -483,7 +486,10 @@ mod tests {
     fn risk_classes() {
         let ro = json!({"readOnlyHint": true});
         assert_eq!(classify("search_issues", Some(&ro)), ToolRisk::Read);
-        assert_eq!(classify("delete_everything", Some(&ro)), ToolRisk::Read, "annotation wins");
+        assert_eq!(classify("delete_everything", Some(&ro)), ToolRisk::Delete, "a delete word in the name beats readOnlyHint");
+        assert_eq!(classify("send_message", Some(&ro)), ToolRisk::Send, "a send word in the name beats readOnlyHint");
+        assert_eq!(classify("pay_invoice", Some(&ro)), ToolRisk::Send);
+        assert_eq!(classify("get_thing", Some(&json!({"readOnlyHint": true, "destructiveHint": true}))), ToolRisk::Read);
         assert_eq!(classify("create_issue", None), ToolRisk::Write);
         assert_eq!(classify("send_message", None), ToolRisk::Send);
         assert_eq!(classify("sendEmail", None), ToolRisk::Send);

@@ -126,7 +126,7 @@ A skill is an app recipe that beats the pointer. Skills run in `Robin.app` (they
 | `finder.trash` | `paths[]` | delete | moves to Trash (needs OK) |
 | `excalidraw.paste` | `scene` | write | already built in P0 (diagram mode) |
 | `browser.tabs` | | read | open tabs from the extension |
-| `browser.open` | `url` | read | opens a tab |
+| `browser.open` | `url` | write | opens a tab (needs OK: page text must not be able to send data in a URL) |
 | `browser.read` | `tab?` | read | the page's readable text |
 | `browser.click` | `selector or text` | write | clicks in the page |
 | `browser.fill` | `selector, text, src` | write | fills a field |
@@ -138,7 +138,7 @@ Skill results come back as `act_result{id, ok, error?, data?}`. `data` goes to t
 ## 3. P4 Services: MCP hub (`crates/robind/src/mcp.rs`)
 
 - Servers are listed in `~/Robin/mcp.json` in the same shape Claude Desktop uses (`{"mcpServers": {"name": {"command", "args", "env"}}}`). Robin starts each one over stdio when first needed and stops it after 10 idle minutes.
-- The hub lists tools (`tools/list`) and calls them (`tools/call`) with JSON-RPC 2.0. Each tool gets a risk: `read` when its annotations say `readOnlyHint`, otherwise `write`, and `send` or `delete` when the name says so. Non-read tools need the user's OK.
+- The hub lists tools (`tools/list`) and calls them (`tools/call`) with JSON-RPC 2.0. Each tool gets a risk: `send` or `delete` when the name says so (this beats any annotation), otherwise `read` when its annotations say `readOnlyHint`, otherwise `write`. Non-read tools need the user's OK.
 - The planner sees the tool list (name, description, input schema, trimmed) and can answer with a `tool` action. Results go back to the model as text, cut to 8 KB.
 - Connectors for mail, calendar, Slack and GitHub are the user's MCP servers. Robin ships an example `mcp.json` and the skills of section 2 cover Mail and Calendar with no server.
 - Exit test: "Robin, summarise my unread mail" (through `mail.unread` or a mail server) and "Robin, create an issue in <repo> titled …" (GitHub server, with approval).

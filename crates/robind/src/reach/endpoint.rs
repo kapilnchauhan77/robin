@@ -36,6 +36,17 @@ pub async fn run_connection(
     inbound: &UnboundedSender<Inbound>,
     outbound: &mut UnboundedReceiver<Msg>,
 ) -> Result<(), ReachError> {
+    run_connection_inner(addr, peer, inbound, outbound, &mut false).await
+}
+
+/// `linked` is set once a session link came up on this connection.
+async fn run_connection_inner(
+    addr: &str,
+    peer: &Peer,
+    inbound: &UnboundedSender<Inbound>,
+    outbound: &mut UnboundedReceiver<Msg>,
+    linked: &mut bool,
+) -> Result<(), ReachError> {
     let (mut rd, mut wr) = connect(addr, peer.role, &peer.room).await?;
     let mut link: Option<Link> = None;
     let mut hello: Option<HelloState> = None;
@@ -66,6 +77,7 @@ pub async fn run_connection(
                                 write_frame(&mut wr, &ack).await?;
                                 link = Some(l);
                                 while outbound.try_recv().is_ok() {}
+                                *linked = true;
                                 let _ = inbound.send(Inbound::Linked);
                             }
                         }
@@ -74,6 +86,7 @@ pub async fn run_connection(
                                 hello = None;
                                 link = Some(l);
                                 while outbound.try_recv().is_ok() {}
+                                *linked = true;
                                 let _ = inbound.send(Inbound::Linked);
                             }
                         }
@@ -94,17 +107,25 @@ pub async fn run_connection(
     }
 }
 
+/// Backoff before the next dial. It resets only after a session link was really established. A connection that stays open
+/// but never links (a stranger in the room, or garbage frames) keeps backing off. Task state lives outside this loop, so
+/// reconnecting never drops it.
+pub fn next_backoff(wait: Duration, linked: bool) -> Duration {
+    if linked {
+        BACKOFF_MIN
+    } else {
+        (wait * 2).min(BACKOFF_MAX)
+    }
+}
+
 /// Reconnects with backoff until `inbound` is closed.
 pub async fn run_forever(addr: String, peer: Peer, inbound: UnboundedSender<Inbound>, mut outbound: UnboundedReceiver<Msg>) {
-    let mut wait = BACKOFF_MIN;
+    let mut wait = BACKOFF_MIN / 2;
     while !inbound.is_closed() {
-        let started = std::time::Instant::now();
-        let _ = run_connection(&addr, &peer, &inbound, &mut outbound).await;
-        if started.elapsed() > Duration::from_secs(2) {
-            wait = BACKOFF_MIN;
-        }
+        let mut linked = false;
+        let _ = run_connection_inner(&addr, &peer, &inbound, &mut outbound, &mut linked).await;
+        wait = next_backoff(wait, linked);
         tokio::time::sleep(wait).await;
-        wait = (wait * 2).min(BACKOFF_MAX);
     }
 }
 
@@ -144,4 +165,23 @@ pub async fn phone_pair(offer: &PairingOffer, limit: Duration) -> Result<Peer, R
         }
     };
     tokio::time::timeout(limit, work).await.map_err(|_| ReachError::Timeout)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_grows_until_a_link_is_made() {
+        let mut w = BACKOFF_MIN / 2;
+        let mut seen = vec![];
+        for _ in 0..8 {
+            w = next_backoff(w, false);
+            seen.push(w);
+        }
+        assert_eq!(seen[0], BACKOFF_MIN);
+        assert_eq!(*seen.last().unwrap(), BACKOFF_MAX);
+        assert!(seen.windows(2).all(|p| p[1] >= p[0]));
+        assert_eq!(next_backoff(BACKOFF_MAX, true), BACKOFF_MIN);
+    }
 }

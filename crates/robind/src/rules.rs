@@ -7,6 +7,7 @@
 //! Nothing here logs the content of either file.
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
@@ -53,25 +54,51 @@ const STOP: &[&str] = &[
     "anything", "anyone", "everyone", "someone", "please", "that", "this",
 ];
 
-fn words(s: &str) -> Vec<String> {
-    s.to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(stem)
-        .collect()
+fn raw_words(s: &str) -> Vec<String> {
+    s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect()
 }
 
-/// Crude plural strip so "emails" matches "email".
+fn words(s: &str) -> Vec<String> {
+    raw_words(s).iter().map(|w| stem(w)).collect()
+}
+
+/// Simple stems (-s, -ing, -ed, trailing -e) and one canonical word per group of synonyms for the risk verbs, so a rule
+/// written as "reading my mail" still matches the action `mail.unread`. Used on both sides of a match, so the exact
+/// form does not matter, only that the two agree. Matching on this is deliberately loose: it can only refuse or ask more.
 fn stem(w: &str) -> String {
+    let mut w = w.to_string();
     if w.len() > 3 && w.ends_with('s') && !w.ends_with("ss") {
-        w[..w.len() - 1].to_string()
-    } else {
-        w.to_string()
+        w.pop();
     }
+    let mut cut = false;
+    for suf in ["ing", "ed"] {
+        if !cut && w.len() > suf.len() + 2 && w.ends_with(suf) {
+            w.truncate(w.len() - suf.len());
+            cut = true;
+        }
+    }
+    if cut {
+        let b = w.as_bytes();
+        if b.len() > 3 && b[b.len() - 1] == b[b.len() - 2] && !matches!(b[b.len() - 1], b'l' | b's' | b'a' | b'e' | b'i' | b'o' | b'u') {
+            w.pop();
+        }
+    }
+    if w.len() > 3 && w.ends_with('e') {
+        w.pop();
+    }
+    match w.as_str() {
+        "unread" => "read",
+        "email" | "messag" | "msg" => "mail",
+        "sent" => "send",
+        "remov" | "trash" => "delet",
+        "paid" | "purchas" | "buy" | "bought" => "pay",
+        _ => return w,
+    }
+    .to_string()
 }
 
 fn keywords(s: &str) -> Vec<String> {
-    words(s).into_iter().filter(|w| w.len() > 1 && !STOP.contains(&w.as_str())).collect()
+    raw_words(s).into_iter().filter(|w| w.len() > 1 && !STOP.contains(&w.as_str())).map(|w| stem(&w)).collect()
 }
 
 /// A rule line matches an action description when every keyword of the line is in the description.
@@ -276,12 +303,13 @@ pub struct Live<T> {
     parse: fn(&str) -> T,
     cur: RwLock<Arc<T>>,
     stamp: RwLock<Option<(SystemTime, u64)>>,
+    read_failed: AtomicBool,
 }
 
 impl<T: Send + Sync + 'static> Live<T> {
     /// Loads once now. A missing or unreadable file gives `parse("")`. Nothing is created on disk.
     pub fn open(path: &Path, parse: fn(&str) -> T) -> Arc<Live<T>> {
-        let live = Arc::new(Live { path: path.to_path_buf(), parse, cur: RwLock::new(Arc::new(parse(""))), stamp: RwLock::new(None) });
+        let live = Arc::new(Live { path: path.to_path_buf(), parse, cur: RwLock::new(Arc::new(parse(""))), stamp: RwLock::new(None), read_failed: AtomicBool::new(false) });
         live.poll_now();
         live
     }
@@ -299,7 +327,24 @@ impl<T: Send + Sync + 'static> Live<T> {
         if now.is_none() && self.stamp.read().unwrap().is_none() {
             return false;
         }
-        let text = if now.is_some() { std::fs::read_to_string(&self.path).unwrap_or_default() } else { String::new() };
+        let text = if now.is_some() {
+            match std::fs::read_to_string(&self.path) {
+                Ok(t) => {
+                    self.read_failed.store(false, Ordering::Relaxed);
+                    t
+                }
+                Err(e) => {
+                    // Keep the last good value and try again on the next poll. One log line per run of failures, no contents.
+                    if !self.read_failed.swap(true, Ordering::Relaxed) {
+                        let code = if e.kind() == std::io::ErrorKind::InvalidData { "invalid_utf8".to_string() } else { format!("{:?}", e.kind()) };
+                        eprintln!("robind: rules reload failed ({code}), keeping the previous version");
+                    }
+                    return false;
+                }
+            }
+        } else {
+            String::new()
+        };
         *self.cur.write().unwrap() = Arc::new((self.parse)(&text));
         *self.stamp.write().unwrap() = now;
         true
@@ -381,6 +426,39 @@ mod tests {
         assert_eq!(r.tightens("delete an email"), Some(Decision::Refuse));
         // A line of only stop words never matches everything.
         assert_eq!(r.tightens("anything at all"), None);
+    }
+
+    #[test]
+    fn stems_and_synonyms_fail_safe() {
+        let r = Rules::parse("## Ask first\n- Ask first before reading my mail\n## Never\n- paying anyone\n- deleting messages\n");
+        assert_eq!(r.tightens("mail.unread"), Some(Decision::Ask));
+        assert_eq!(r.tightens("read unread email"), Some(Decision::Ask));
+        assert_eq!(r.tightens("purchase a ticket"), Some(Decision::Refuse));
+        assert_eq!(r.tightens("buy shoes"), Some(Decision::Refuse));
+        assert_eq!(r.tightens("remove the email"), Some(Decision::Refuse));
+        assert_eq!(r.tightens("trash message"), Some(Decision::Refuse));
+        assert_eq!(r.tightens("I deleted a message"), Some(Decision::Refuse));
+        let s = Rules::parse("## Ask first\n- sending email\n");
+        assert_eq!(s.tightens("send_message to Dana"), Some(Decision::Ask));
+        assert_eq!(s.tightens("sent an email"), Some(Decision::Ask));
+        assert_eq!(s.tightens("open Calendar"), None);
+        assert_eq!(s.tightens("read the news"), None);
+    }
+
+    #[test]
+    fn a_bad_read_keeps_the_last_good_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("rules.md");
+        std::fs::write(&p, "## Never\n- buy things\n").unwrap();
+        let live = watch_rules(&p);
+        assert_eq!(live.get().never, vec!["buy things"]);
+        std::fs::write(&p, [0xff, 0xfe, 0xfd, 0xfc, 0xfb, 0xfa, 0xf9, 0xf8, 0xf7, 0xf6, 0xf5, 0xf4, 0xf3]).unwrap();
+        assert!(!live.poll_now(), "invalid UTF-8 is not applied");
+        assert_eq!(live.get().never, vec!["buy things"]);
+        assert!(!live.poll_now(), "and is retried, still failing");
+        std::fs::write(&p, "## Never\n- sell things, then more text\n").unwrap();
+        assert!(live.poll_now());
+        assert_eq!(live.get().never, vec!["sell things, then more text"]);
     }
 
     #[test]

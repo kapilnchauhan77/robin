@@ -4,17 +4,44 @@
 //! forwards with `W_DATA` and tells a peer with `W_JOINED` when the other peer arrives (or was already there) and with `W_LEFT` when it goes.
 //! A newer connection for the same role in a room replaces the older one, which is how a Mac that changed network takes its place back.
 //! The relay logs nothing about traffic.
+//!
+//! The relay cannot authenticate a join: the pairing key never reaches it, and there is no TLS, so anyone who sees a room id can
+//! join that room. What it does instead is limit the damage: joins per room are rate limited (a flood of joins cannot make the two
+//! peers flap faster than the limit), and one IP address may hold only a few rooms. The peers authenticate each other end to end
+//! (a session whose first sealed frame fails to open is ignored), so an intruder cannot read or inject, only disturb.
 use super::*;
+use std::collections::VecDeque;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 pub const MAX_ROOMS: usize = 4096;
 const QUEUE: usize = 256;
+/// Joins one room accepts per window. A legitimate peer reconnecting with backoff (200 ms to 5 s) stays far below this.
+pub const JOINS_PER_WINDOW: usize = 30;
+pub const JOIN_WINDOW: Duration = Duration::from_secs(60);
+/// Rooms one IP address may hold at once.
+pub const MAX_ROOMS_PER_IP: usize = 16;
+
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub joins_per_window: usize,
+    pub window: Duration,
+    pub rooms_per_ip: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits { joins_per_window: JOINS_PER_WINDOW, window: JOIN_WINDOW, rooms_per_ip: MAX_ROOMS_PER_IP }
+    }
+}
 
 struct Slot {
     id: u64,
+    ip: Option<IpAddr>,
     tx: mpsc::Sender<Vec<u8>>,
 }
 
@@ -43,11 +70,35 @@ impl Room {
 pub struct Relay {
     rooms: Arc<Mutex<HashMap<[u8; 16], Room>>>,
     next: Arc<AtomicU64>,
+    joins: Arc<Mutex<HashMap<[u8; 16], VecDeque<Instant>>>>,
+    limits: Limits,
 }
 
 impl Relay {
     pub fn new() -> Relay {
         Relay::default()
+    }
+
+    pub fn with_limits(limits: Limits) -> Relay {
+        Relay { limits, ..Relay::default() }
+    }
+
+    /// Records a join for `room`. False when the room has had too many joins in the window.
+    fn join_allowed(&self, room: &[u8; 16]) -> bool {
+        let now = Instant::now();
+        let mut g = self.joins.lock().unwrap();
+        if g.len() > MAX_ROOMS * 2 {
+            g.retain(|_, q| q.back().is_some_and(|t| now.duration_since(*t) < self.limits.window));
+        }
+        let q = g.entry(*room).or_default();
+        while q.front().is_some_and(|t| now.duration_since(*t) >= self.limits.window) {
+            q.pop_front();
+        }
+        if q.len() >= self.limits.joins_per_window {
+            return false;
+        }
+        q.push_back(now);
+        true
     }
 
     pub fn room_count(&self) -> usize {
@@ -65,19 +116,31 @@ impl Relay {
     }
 
     pub async fn handle(&self, stream: TcpStream) {
+        let ip = stream.peer_addr().ok().map(|a| a.ip());
         let (mut rd, mut wr) = stream.into_split();
         let Ok(Ok(join)) = tokio::time::timeout(CONNECT_TIMEOUT, read_frame(&mut rd)).await else { return };
         let Some((role, room)) = parse_join(&join) else { return };
+        if !self.join_allowed(&room) {
+            return;
+        }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(QUEUE);
         {
             let mut g = self.rooms.lock().unwrap();
-            if !g.contains_key(&room) && g.len() >= MAX_ROOMS {
-                return;
+            if !g.contains_key(&room) {
+                if g.len() >= MAX_ROOMS {
+                    return;
+                }
+                if let Some(ip) = ip {
+                    let held = g.values().filter(|r| [&r.mac, &r.phone].iter().any(|s| s.as_ref().is_some_and(|s| s.ip == Some(ip)))).count();
+                    if held >= self.limits.rooms_per_ip {
+                        return;
+                    }
+                }
             }
             let r = g.entry(room).or_default();
             // Replacing drops the old sender, which ends the old connection's writer.
-            *r.slot(role) = Some(Slot { id, tx: tx.clone() });
+            *r.slot(role) = Some(Slot { id, ip, tx: tx.clone() });
             if let Some(o) = r.other(role) {
                 let _ = o.tx.try_send(vec![W_JOINED]);
                 let _ = tx.try_send(vec![W_JOINED]);
@@ -203,6 +266,50 @@ mod tests {
         // The phone was not told the Mac left, because a Mac is still there.
         write_frame(&mut mac2, b"back").await.unwrap();
         assert_eq!(next(&mut phone).await, Wire::Data(b"back".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn joins_to_one_room_are_rate_limited_and_other_rooms_are_not_affected() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let relay = Relay::with_limits(Limits { joins_per_window: 3, window: Duration::from_secs(60), rooms_per_ip: 16 });
+        let r2 = relay.clone();
+        tokio::spawn(async move { r2.serve(l).await });
+        let room = [9u8; 16];
+        let mut phone = join(addr, Role::Phone, &room).await;
+        for _ in 0..2 {
+            let _mac = join(addr, Role::Mac, &room).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // the fourth join in the window is refused: the relay closes it without joining the room
+        let mut flood = join(addr, Role::Mac, &room).await;
+        let r = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut flood)).await.unwrap();
+        assert!(r.is_err());
+        // another room is unaffected
+        let mut other = join(addr, Role::Phone, &[8u8; 16]).await;
+        let mut other_mac = join(addr, Role::Mac, &[8u8; 16]).await;
+        assert_eq!(next(&mut other).await, Wire::PeerJoined);
+        assert_eq!(next(&mut other_mac).await, Wire::PeerJoined);
+        let _ = &mut phone;
+    }
+
+    #[tokio::test]
+    async fn one_ip_cannot_hold_more_than_its_share_of_rooms() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let relay = Relay::with_limits(Limits { joins_per_window: 100, window: Duration::from_secs(60), rooms_per_ip: 2 });
+        let r2 = relay.clone();
+        tokio::spawn(async move { r2.serve(l).await });
+        let _a = join(addr, Role::Phone, &[1u8; 16]).await;
+        let _b = join(addr, Role::Phone, &[2u8; 16]).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut c = join(addr, Role::Phone, &[3u8; 16]).await;
+        let r = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut c)).await.unwrap();
+        assert!(r.is_err(), "third room from the same address is refused");
+        assert_eq!(relay.room_count(), 2);
+        // joining a room it already holds is still fine
+        let mut a2 = join(addr, Role::Mac, &[1u8; 16]).await;
+        assert_eq!(next(&mut a2).await, Wire::PeerJoined);
     }
 
     #[tokio::test]

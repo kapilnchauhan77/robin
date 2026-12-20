@@ -87,7 +87,7 @@ Skills are app recipes that beat the pointer. They run inside `Robin.app` (`nati
 | `finder.find` | Spotlight search by file name, at most 20 results, skipping hidden, system and Library files | read | none |
 | `finder.new_folder` | makes a folder in an existing folder | write | none (only where you can write) |
 | `finder.trash` | moves up to 20 items to the Trash (never deletes for good). Refuses system folders, your home folder and its top-level folders, and `~/Library` | delete | none |
-| `browser.tabs`, `browser.open`, `browser.read`, `browser.click`, `browser.fill` | list tabs, open an https page, read the page text (20 KB), click by CSS selector or visible text, fill a text field (never password or file fields) | read, read, read, write, write | the Chrome extension below |
+| `browser.tabs`, `browser.open`, `browser.read`, `browser.click`, `browser.fill` | list tabs, open an https page, read the page text (20 KB), click by CSS selector or visible text, fill a text field (never password or file fields) | read, write, read, write, write | the Chrome extension below |
 
 Arguments are checked before anything runs, and text you say never becomes AppleScript source: scripts are fixed and values are passed as handler parameters. If a permission is denied the skill answers with a plain error ("Allow Robin to control Mail: System Settings > Privacy & Security > Automation.").
 
@@ -125,5 +125,5 @@ Still needed for the exit test: a real week of use with at least 2 suggestions a
 Built: `rules.rs` (`rules.md` and `me.md` parsing, reload by mtime polling every 2 s, `tightens` for the safety policy, examples in `docs/rules.example.md` and `docs/me.example.md`), `reach.rs` (QR pairing with X25519, ChaCha20-Poly1305 sealing with counters, task handoff and resume), `robin-relay` (opaque frame relay, loopback only unless `--allow-public`) and `robin-phone` (CLI stand-in for the phone).
 Tested: 28 unit tests plus `tests/reach_handover.rs`, which runs the real relay and phone binaries against a Mac-side peer on localhost, drops and re-opens the Mac's connection mid-task, and checks the task finishes once with no step repeated.
 Wired: `rules.md` tightens every Hands action and its `Ignore apps` keep Look and Hands out of those apps. `me.md` goes to the Hands and Look prompts. A dropped file list or text is the subject of the next request for 3 minutes. With `~/Robin/reach.json` (`{"relay", "peer"}`), robind dials the relay, runs phone tasks as Hands tasks and sends their steps and outcome back.
-Still needed for the exit test: a real phone app, a relay on a host with TLS, a real Wi-Fi to VPN switch, and a Mac-side pairing step that writes `reach.json`. The memory-proposal card is engine work.
+Still needed for the exit test: a real phone app, TLS support in the client (it speaks plain TCP to the relay, so a TLS proxy does not work yet), a real Wi-Fi to VPN switch, and a Mac-side pairing step that writes `reach.json`. The memory-proposal card is engine work.
 

@@ -31,6 +31,21 @@ fn state_path(args: &[String]) -> std::path::PathBuf {
     }
 }
 
+/// A fresh id per run. A pid repeats, and a repeated id would replay an old task's result.
+fn random_task_id() -> String {
+    let mut b = [0u8; 8];
+    getrandom::fill(&mut b).expect("system random");
+    format!("t{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>())
+}
+
+/// Writes the keys file. Mode 0600 is set after opening so an existing 0644 file is tightened before any key goes in.
+fn write_state(path: &std::path::Path, json: &str) -> Result<(), &'static str> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path).map_err(|_| "cannot write the state file")?;
+    f.set_permissions(std::fs::Permissions::from_mode(0o600)).map_err(|_| "cannot restrict the state file")?;
+    f.write_all(json.as_bytes()).map_err(|_| "cannot write the state file")
+}
+
 fn opt(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
 }
@@ -53,8 +68,7 @@ async fn main() {
                 Err(e) => die(&format!("pairing failed: {e}")),
             };
             let json = serde_json::to_string(&State { relay: offer.relay.clone(), peer: peer.to_json() }).unwrap();
-            let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&state_file).unwrap_or_else(|_| die("cannot write the state file"));
-            f.write_all(json.as_bytes()).unwrap_or_else(|_| die("cannot write the state file"));
+            write_state(&state_file, &json).unwrap_or_else(|e| die(e));
             say("paired");
         }
         Some("run") => {
@@ -62,7 +76,7 @@ async fn main() {
             let st: State = serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap_or_else(|_| die("not paired: run `robin-phone pair` first")))
                 .unwrap_or_else(|_| die("state file is damaged"));
             let peer = Peer::from_json(&st.peer).unwrap_or_else(|_| die("state file is damaged"));
-            let task = opt(&args, "--task").unwrap_or_else(|| format!("t{}", std::process::id()));
+            let task = opt(&args, "--task").unwrap_or_else(random_task_id);
             let limit = Duration::from_secs(opt(&args, "--timeout").and_then(|s| s.parse().ok()).unwrap_or(60));
             let mut tasks = PhoneTasks::default();
             tasks.begin(&task, goal);
@@ -99,5 +113,29 @@ async fn main() {
             }
         }
         _ => die("usage: robin-phone pair <qr> | run <goal> [--state FILE] [--task ID] [--timeout SECS]"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_existing_state_file_is_tightened_to_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("s.json");
+        std::fs::write(&p, "old").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_state(&p, "{\"k\":1}").unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"k\":1}");
+    }
+
+    #[test]
+    fn task_ids_do_not_repeat() {
+        let a: std::collections::HashSet<String> = (0..50).map(|_| random_task_id()).collect();
+        assert_eq!(a.len(), 50);
+        assert!(a.iter().all(|i| i.len() == 17 && i.starts_with('t')));
     }
 }

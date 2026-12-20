@@ -1,0 +1,24 @@
+{
+  "mcpServers": {
+    "mail": {
+      "command": "/path/to/your-mail-mcp-server",
+      "args": [],
+      "env": { "MAIL_ACCOUNT": "you@example.com" }
+    },
+    "calendar": {
+      "command": "/path/to/your-calendar-mcp-server",
+      "args": ["--read-write"],
+      "env": {}
+    },
+    "slack": {
+      "command": "npx",
+      "args": ["-y", "@your-org/slack-mcp-server"],
+      "env": { "SLACK_BOT_TOKEN": "PASTE_YOUR_TOKEN_HERE" }
+    },
+    "github": {
+      "command": "/path/to/github-mcp-server",
+      "args": ["stdio"],
+      "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "PASTE_YOUR_TOKEN_HERE" }
+    }
+  }
+}

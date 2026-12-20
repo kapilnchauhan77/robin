@@ -184,3 +184,68 @@ The riskiest assumption is the Skydive loop: conversation, then attention, then 
 | P5 Proactive | Triggers, cards, learned patterns, automation builder | One week of use: at least 2 suggestions a day, 40% or more accepted |
 | P6 Reach | Device pairing through an encrypted relay, network handover, drag in and out, `me.md` and `rules.md` | A task started on the phone finishes on the Mac across a Wi-Fi to VPN switch |
 | Later | Windows, a plugin runtime if MCP proves too limited | Decided after P6 |
+
+## 7. Status and open work (21 Dec 2026)
+
+This section keeps track of what is done, what is being built and what waits on someone, so nothing is lost between sessions.
+
+### 7.1 Exit tests
+
+| Phase | State | Evidence or next step |
+|---|---|---|
+| P0, P1 | Passed | Shipped |
+| P2 Hands | Passed | 19 of 20 tasks, median 6.0 s, Hands on Claude (Haiku, then Sonnet) |
+| P3 Skills | Not run | Kapil runs the Skydive demo with Implied mode on ("Robin, start a diagram of …", 2 minutes of talk, "Robin, stop drawing"). Then measure speech to first shape and to each batch from the logs |
+| P4 Services | Passed | "Summarise my unread mail" (Gmail connector, 5.8 s) and "create an issue" (GitHub connector, issue #1) |
+| P5 Proactive | Running | One week of use. The count runs automatically on 28 Dec 2026 from `audit.jsonl` |
+| P6 Reach | Blocked | The TLS relay is built for Linux. It waits until omarch-dev is reachable. Then rebuild the relay at the current main, deploy it, pair the phone, and switch Wi-Fi to VPN. A Mac-side pairing step that writes `reach.json` is still missing |
+
+### 7.2 Features beyond the roadmap
+
+| Feature | State | Notes |
+|---|---|---|
+| Warm Codex brain (gpt-6.1-terra) for Look, ambient, monitor, notify, diagram and teach | Done | Hands stays on Claude because terra scored 14 of 20 |
+| Live monitor and guide ("Robin, what next?", stuck cards) | Done | |
+| Clarifying questions (Hands asks on a card) | Done, fixes in progress | See 7.3 |
+| Teaching mode (`docs/TEACH.md`) | Built, not usable yet | It starts only on "teach me …". "Start teaching mode" started the drawing board instead. Start phrases and the security fixes are in 7.3 |
+| Agent hub: list Claude and Codex sessions, show a card when one waits for Kapil, pass a message after an OK, hand complex questions to ChatGPT (default) or Claude in a project folder (an existing one, or a new `~/Robin/projects/<name>`), report the result on a card | Being built | It needs Claude `Notification`/`Stop` hooks and a Codex `notify` line. Show Kapil the exact lines and back up the files before installing |
+| History graph of the user (Ontology Anything trial) | Trial running | Sources: the Obsidian vault on Elements, Calendar, Contacts, git repos, Hex meeting notes. Output goes to `~/Robin/history/`. Prose goes through terra. If the graph is good, propose a nightly job that feeds `me.md`, agent-hub routing and teaching |
+
+### 7.3 Fixes in progress
+
+From the review of clarifying questions and teaching mode:
+
+- [ ] F1 A lesson cannot open a URL that carries screen text. A new host asks first
+- [ ] F2 Code lessons open only files inside the project. No dot folders, symlinks out of the project or secret files
+- [ ] F3 Speech heard while Robin thinks joins the current answer and is never sent to an unseen question
+- [ ] F4 Lessons and tasks no longer cancel each other's cards. A lesson does not start while a task runs
+- [ ] F5 Explain-back counts only after a correct answer on that concept
+- [ ] F6 Three turns with no question pause the lesson
+- [ ] F7 The leak guard compares content words and never strips a question that lists options
+- [ ] F8 The lesson board is not saved and closes when the lesson ends
+- [ ] F9 When Hands asks a question on an untrusted task, an answer given without the wake word needs an OK before Robin acts on it
+- [ ] F10, F11 The forget card takes no keys. Escape three times stops a lesson
+- [ ] F12 Review scheduling, notes on another display, opening a file at a line
+
+From Kapil's live session:
+
+- [ ] G1 "Open X" where X is not an app (a chat, a channel or a person) goes to Hands instead of being dropped
+- [ ] G2 Robin keeps a 2-hour, memory-only index of the names it has seen per app, so "Prashant" means the Slack chat. When the name is ambiguous, Robin asks
+- [ ] G3 "His chat" and "click on it" refer back to the last task
+- [ ] G4 A wake word at the end ("…, Robin") and corrections ("no, it's right there") are heard
+- [ ] G5 "Start teaching mode", "lesson on …", "explain … to me" and similar phrases start a lesson
+- [ ] G6 Look marks the element its answer names
+
+### 7.4 Release steps
+
+- [ ] Re-run the stale 100x checks (`codex-no-tools`, `codex-lifecycle`, `brain-fallback`)
+- [ ] Opus review of the fixes and the agent hub, at most 2 fix rounds
+- [ ] Merge the agent hub branch, rebuild, push to `origin/main` (local main is ahead of the 271f4f3 already pushed)
+- [ ] Kapil OKs the hook lines, then they are installed
+- [ ] Kapil retries "open Prashant", a lesson and an annotated question
+
+### 7.5 Known open risks
+
+- Codex terra keeps two harmless tools (`list_agents`, `request_user_input`) that cannot be disabled
+- Room talk can still be mistaken for a command when it starts with the wake word
+- Phone tasks during a lesson: queued or refused, per F4

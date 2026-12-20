@@ -550,6 +550,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some(Err(code)) => {
             eprintln!("robind: reach.json not usable ({code}), phone link off");
+            if let Some(h) = remote::pairing_hint(code) {
+                eprintln!("robind: {h}");
+            }
             None
         }
         _ => None,

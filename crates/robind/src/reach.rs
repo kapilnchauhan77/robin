@@ -140,8 +140,10 @@ pub struct PairingOffer {
 }
 
 impl PairingOffer {
+    /// The relay is percent-encoded: its `#sha256=` would otherwise end the URL for any standard parser, which drops
+    /// what follows '#' (the pin, room, key and token).
     pub fn to_qr(&self) -> String {
-        format!("robin://pair?v=1&relay={}&room={}&pk={}&t={}", self.relay, to_hex(&self.room), to_hex(&self.mac_pk), to_hex(&self.token))
+        format!("robin://pair?v=1&relay={}&room={}&pk={}&t={}", percent_encode(&self.relay), to_hex(&self.room), to_hex(&self.mac_pk), to_hex(&self.token))
     }
 
     pub fn parse(s: &str) -> Result<PairingOffer, ReachError> {
@@ -151,12 +153,32 @@ impl PairingOffer {
             return Err(ReachError::Offer);
         }
         Ok(PairingOffer {
-            relay: get("relay")?.to_string(),
+            relay: percent_decode(get("relay")?).ok_or(ReachError::Offer)?,
             room: from_hex(get("room")?).ok_or(ReachError::Offer)?,
             mac_pk: from_hex(get("pk")?).ok_or(ReachError::Offer)?,
             token: from_hex(get("t")?).ok_or(ReachError::Offer)?,
         })
     }
+}
+
+/// Everything but RFC 3986 unreserved characters as `%XX`.
+fn percent_encode(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// `%XX` back to bytes. Text without '%' (an older QR with the relay unescaped) is unchanged.
+fn percent_decode(s: &str) -> Option<String> {
+    let (b, mut out, mut i) = (s.as_bytes(), Vec::with_capacity(s.len()), 0);
+    while i < b.len() {
+        if b[i] == b'%' {
+            out.push(u8::from_str_radix(s.get(i + 1..i + 3)?, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// The Mac's half of a pairing in progress.
@@ -669,11 +691,14 @@ pub enum Wire {
     Data(Vec<u8>),
     PeerJoined,
     PeerLeft,
+    /// The relay's answer to a ping (an empty frame from this peer).
+    Pong,
 }
 
 pub const W_DATA: u8 = 0;
 pub const W_JOINED: u8 = 1;
 pub const W_LEFT: u8 = 2;
+pub const W_PONG: u8 = 3;
 
 pub fn parse_wire(mut f: Vec<u8>) -> Option<Wire> {
     match *f.first()? {
@@ -683,6 +708,7 @@ pub fn parse_wire(mut f: Vec<u8>) -> Option<Wire> {
         }
         W_JOINED => Some(Wire::PeerJoined),
         W_LEFT => Some(Wire::PeerLeft),
+        W_PONG => Some(Wire::Pong),
         _ => None,
     }
 }
@@ -700,6 +726,21 @@ mod tests {
         let (mac_peer, mac_link, ack) = mac.accept(&frame).unwrap();
         let (phone_peer, phone_link) = ph.finish(&ack).unwrap();
         (mac_peer, mac_link, phone_peer, phone_link)
+    }
+
+    #[test]
+    fn a_qr_with_a_pinned_tls_relay_survives_a_standard_url_parser() {
+        let relay = format!("tls://relay.example.com:7878#sha256={}", "ab".repeat(32));
+        let o = MacPairing::new(&relay).offer().clone();
+        let qr = o.to_qr();
+        // A URL parser (and a browser) drops everything after '#'. Nothing of the offer may be there.
+        let (before_fragment, fragment) = (qr.split('#').next().unwrap(), qr.split_once('#').map(|x| x.1));
+        assert_eq!(fragment, None, "{qr}");
+        assert_eq!(PairingOffer::parse(before_fragment).unwrap(), o);
+        assert_eq!(PairingOffer::parse(before_fragment).unwrap().relay, relay);
+        // an older QR with the relay unescaped still parses
+        let old = format!("robin://pair?v=1&relay={relay}&room={}&pk={}&t={}", to_hex(&o.room), to_hex(&o.mac_pk), to_hex(&o.token));
+        assert_eq!(PairingOffer::parse(&old).unwrap(), o);
     }
 
     #[test]

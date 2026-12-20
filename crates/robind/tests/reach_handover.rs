@@ -37,6 +37,7 @@ fn relay_refuses_a_plain_public_bind() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("--tls-cert"));
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_robin-relay")).args(["--bind", "0.0.0.0:0", "--allow-public"]).output().unwrap();
     assert!(!out.status.success(), "--allow-public no longer opens a plain relay to the network");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("plain public relays were removed; use --tls-cert/--tls-key (see --gen-cert)"));
 }
 
 #[tokio::test]

@@ -4,7 +4,7 @@
 //!   robin-relay --gen-cert DIR
 //!
 //! The default bind is 127.0.0.1:7878. Plain TCP is for loopback only. A non-loopback bind needs `--tls-cert` and `--tls-key`.
-//! `--gen-cert DIR` writes a self-signed `cert.pem` and `key.pem` (mode 0600) and prints `sha256=<hex>`, the fingerprint
+//! `--gen-cert DIR` writes a self-signed `cert.pem` (mode 0644) and `key.pem` (mode 0600) and prints `sha256=<hex>`, the fingerprint
 //! clients pin with `tls://host:port#sha256=<hex>`. With TLS the relay prints that fingerprint after the `listening` line.
 //! Frames are end-to-end encrypted either way. TLS hides room ids and traffic from the network. The relay still cannot
 //! authenticate a join (it never sees the pairing key), so it limits joins per room and rooms per IP.
@@ -41,6 +41,7 @@ async fn main() {
             "--tls-cert" => cert = Some(value().into()),
             "--tls-key" => key = Some(value().into()),
             "--gen-cert" => gen = Some(value().into()),
+            "--allow-public" => die("plain public relays were removed; use --tls-cert/--tls-key (see --gen-cert)", 2),
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return;

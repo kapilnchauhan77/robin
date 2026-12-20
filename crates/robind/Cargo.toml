@@ -22,7 +22,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 webpki-roots = "1.0.12"
 rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
-socket2 = "0.6"
+socket2 = { version = "0.6", features = ["all"] }
 
 # robind runs on macOS, where SQLCipher uses CommonCrypto. Elsewhere only robin-relay is built (for a Linux relay host),
 # and plain bundled SQLite keeps that build free of an OpenSSL for the target.
@@ -34,3 +34,4 @@ rusqlite = { version = "0.44.0", features = ["bundled"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+tokio = { version = "1", features = ["test-util"] }

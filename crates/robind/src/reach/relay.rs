@@ -27,17 +27,56 @@ pub const JOINS_PER_WINDOW: usize = 30;
 pub const JOIN_WINDOW: Duration = Duration::from_secs(60);
 /// Rooms one IP address may hold at once.
 pub const MAX_ROOMS_PER_IP: usize = 16;
+/// Open TLS connections, in all and per IP address. Beyond either a new connection is closed before its handshake.
+pub const MAX_CONNS: usize = 256;
+pub const MAX_CONNS_PER_IP: usize = 16;
+/// Wait after a failed accept (out of file descriptors), so the loop does not spin.
+pub const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy)]
 pub struct Limits {
     pub joins_per_window: usize,
     pub window: Duration,
     pub rooms_per_ip: usize,
+    pub conns: usize,
+    pub conns_per_ip: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { joins_per_window: JOINS_PER_WINDOW, window: JOIN_WINDOW, rooms_per_ip: MAX_ROOMS_PER_IP }
+        Limits { joins_per_window: JOINS_PER_WINDOW, window: JOIN_WINDOW, rooms_per_ip: MAX_ROOMS_PER_IP, conns: MAX_CONNS, conns_per_ip: MAX_CONNS_PER_IP }
+    }
+}
+
+/// Calls `accept` until it succeeds, waiting [`ACCEPT_BACKOFF`] after each error.
+async fn accept_paced<T, F, Fut>(mut accept: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    loop {
+        match accept().await {
+            Ok(x) => return x,
+            Err(_) => tokio::time::sleep(ACCEPT_BACKOFF).await,
+        }
+    }
+}
+
+/// One open connection from `ip`, counted until dropped.
+struct IpConn {
+    ip: IpAddr,
+    open: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+impl Drop for IpConn {
+    fn drop(&mut self) {
+        let mut g = self.open.lock().unwrap();
+        if let Some(n) = g.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                g.remove(&self.ip);
+            }
+        }
     }
 }
 
@@ -110,7 +149,7 @@ impl Relay {
     /// Accepts plain TCP connections until the task is dropped.
     pub async fn serve(&self, listener: TcpListener) {
         loop {
-            let Ok((stream, peer)) = listener.accept().await else { continue };
+            let (stream, peer) = accept_paced(|| listener.accept()).await;
             let _ = stream.set_nodelay(true);
             transport::keepalive(&stream);
             let me = self.clone();
@@ -119,17 +158,32 @@ impl Relay {
     }
 
     /// Accepts TLS connections until the task is dropped. A handshake that fails or takes longer than
-    /// [`CONNECT_TIMEOUT`] is dropped before any join is read.
+    /// [`CONNECT_TIMEOUT`] is dropped before any join is read. Connections beyond [`Limits::conns`] in all or
+    /// [`Limits::conns_per_ip`] from one address are closed at once.
     pub async fn serve_tls(&self, listener: TcpListener, config: Arc<rustls::ServerConfig>) {
         let acceptor = tokio_rustls::TlsAcceptor::from(config);
+        let all = Arc::new(tokio::sync::Semaphore::new(self.limits.conns));
+        let open: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::default();
         loop {
-            let Ok((stream, peer)) = listener.accept().await else { continue };
+            let (stream, peer) = accept_paced(|| listener.accept()).await;
+            let Ok(permit) = all.clone().try_acquire_owned() else { continue };
+            let ip = peer.ip();
+            {
+                let mut g = open.lock().unwrap();
+                let n = g.entry(ip).or_default();
+                if *n >= self.limits.conns_per_ip {
+                    continue;
+                }
+                *n += 1;
+            }
+            let held = IpConn { ip, open: open.clone() };
             let _ = stream.set_nodelay(true);
             transport::keepalive(&stream);
             let (me, acceptor) = (self.clone(), acceptor.clone());
             tokio::spawn(async move {
+                let _slots = (permit, held);
                 if let Ok(Ok(tls)) = tokio::time::timeout(CONNECT_TIMEOUT, acceptor.accept(stream)).await {
-                    me.handle(tls, Some(peer.ip())).await
+                    me.handle(tls, Some(ip)).await
                 }
             });
         }
@@ -178,6 +232,14 @@ impl Relay {
             tokio::select! {
                 f = read_frame(&mut rd) => {
                     let Ok(f) = f else { break };
+                    if f.is_empty() {
+                        // A ping: answered here, never forwarded. The relay opens nothing.
+                        let me = self.rooms.lock().unwrap().get_mut(&room).and_then(|r| r.slot(role).as_ref().filter(|s| s.id == id).map(|s| s.tx.clone()));
+                        if let Some(me) = me {
+                            let _ = me.try_send(vec![W_PONG]);
+                        }
+                        continue;
+                    }
                     let to = self.rooms.lock().unwrap().get(&room).and_then(|r| r.other(role)).map(|s| s.tx.clone());
                     if let Some(to) = to {
                         let mut out = Vec::with_capacity(1 + f.len());
@@ -292,7 +354,7 @@ mod tests {
     async fn joins_to_one_room_are_rate_limited_and_other_rooms_are_not_affected() {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
-        let relay = Relay::with_limits(Limits { joins_per_window: 3, window: Duration::from_secs(60), rooms_per_ip: 16 });
+        let relay = Relay::with_limits(Limits { joins_per_window: 3, window: Duration::from_secs(60), rooms_per_ip: 16, ..Limits::default() });
         let r2 = relay.clone();
         tokio::spawn(async move { r2.serve(l).await });
         let room = [9u8; 16];
@@ -317,7 +379,7 @@ mod tests {
     async fn one_ip_cannot_hold_more_than_its_share_of_rooms() {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
-        let relay = Relay::with_limits(Limits { joins_per_window: 100, window: Duration::from_secs(60), rooms_per_ip: 2 });
+        let relay = Relay::with_limits(Limits { joins_per_window: 100, window: Duration::from_secs(60), rooms_per_ip: 2, ..Limits::default() });
         let r2 = relay.clone();
         tokio::spawn(async move { r2.serve(l).await });
         let _a = join(addr, Role::Phone, &[1u8; 16]).await;
@@ -330,6 +392,69 @@ mod tests {
         // joining a room it already holds is still fine
         let mut a2 = join(addr, Role::Mac, &[1u8; 16]).await;
         assert_eq!(next(&mut a2).await, Wire::PeerJoined);
+    }
+
+    async fn tls_start(limits: Limits) -> (String, tempfile::TempDir) {
+        let d = tempfile::tempdir().unwrap();
+        let fp = transport::generate_cert(d.path()).unwrap();
+        let (cfg, _) = transport::server_config(&d.path().join("cert.pem"), &d.path().join("key.pem")).unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("tls://{}#sha256={fp}", l.local_addr().unwrap());
+        let relay = Relay::with_limits(limits);
+        tokio::spawn(async move { relay.serve_tls(l, cfg).await });
+        (url, d)
+    }
+
+    /// Dials until a connection gets through the caps (a released slot is freed by a task that may not have run yet).
+    async fn dial_eventually(url: &str) -> (transport::Reader, transport::Writer) {
+        for _ in 0..50 {
+            if let Ok(c) = transport::dial(url).await {
+                return c;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("never accepted");
+    }
+
+    #[tokio::test]
+    async fn tls_connections_are_capped_overall_and_per_address() {
+        for limits in [Limits { conns: 2, ..Limits::default() }, Limits { conns_per_ip: 2, ..Limits::default() }] {
+            let (url, _d) = tls_start(limits).await;
+            let a = transport::dial(&url).await.unwrap();
+            let _b = transport::dial(&url).await.unwrap();
+            assert!(transport::dial(&url).await.is_err(), "a third connection is refused");
+            drop(a);
+            let _c = dial_eventually(&url).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn accept_errors_back_off_instead_of_spinning() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let accept = || async {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Err::<(), _>(std::io::Error::other("EMFILE"))
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(350), accept_paced(accept)).await;
+        let n = calls.load(Ordering::Relaxed);
+        assert!((2..=5).contains(&n), "{n} accepts in 350 ms");
+    }
+
+    #[tokio::test]
+    async fn a_ping_is_answered_by_the_relay_and_never_forwarded() {
+        let (addr, _) = start().await;
+        let room = [4u8; 16];
+        let mut mac = join(addr, Role::Mac, &room).await;
+        // alone in the room, a ping is still answered
+        write_frame(&mut mac, &[]).await.unwrap();
+        assert_eq!(next(&mut mac).await, Wire::Pong);
+        let mut phone = join(addr, Role::Phone, &room).await;
+        assert_eq!(next(&mut mac).await, Wire::PeerJoined);
+        assert_eq!(next(&mut phone).await, Wire::PeerJoined);
+        write_frame(&mut mac, &[]).await.unwrap();
+        write_frame(&mut mac, b"sealed").await.unwrap();
+        assert_eq!(next(&mut mac).await, Wire::Pong);
+        assert_eq!(next(&mut phone).await, Wire::Data(b"sealed".to_vec()), "the phone never sees the ping");
     }
 
     #[tokio::test]

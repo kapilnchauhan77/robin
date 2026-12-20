@@ -8,6 +8,7 @@
 use super::transport::{dial, Reader, Writer};
 use super::*;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::time::Instant;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Inbound {
@@ -37,6 +38,12 @@ pub async fn run_connection(
     run_connection_inner(addr, peer, inbound, outbound, &mut false).await
 }
 
+/// Send a ping (an empty frame, which the relay answers with `W_PONG` and never forwards) after this long without writing.
+pub const PING_EVERY: Duration = Duration::from_secs(10);
+/// No frame from the relay for this long, or a write blocked this long after the last one: the connection is dead.
+/// Keepalive alone misses a connection whose peer stopped reading while we write.
+pub const DEAD_AFTER: Duration = Duration::from_secs(30);
+
 /// `linked` is set once a session link came up on this connection.
 async fn run_connection_inner(
     addr: &str,
@@ -45,64 +52,110 @@ async fn run_connection_inner(
     outbound: &mut UnboundedReceiver<Msg>,
     linked: &mut bool,
 ) -> Result<(), ReachError> {
-    let (mut rd, mut wr) = connect(addr, peer.role, &peer.room).await?;
-    let mut link: Option<Link> = None;
-    let mut hello: Option<HelloState> = None;
-    loop {
-        tokio::select! {
-            f = read_frame(&mut rd) => {
-                let Some(wire) = f.ok().and_then(parse_wire) else { return Ok(()) };
-                match wire {
-                    Wire::PeerJoined => {
-                        if link.take().is_some() {
-                            let _ = inbound.send(Inbound::Unlinked);
-                        }
-                        if peer.role == Role::Phone {
-                            let (st, f) = peer.hello();
-                            hello = Some(st);
-                            write_frame(&mut wr, &f).await?;
-                        }
-                    }
-                    Wire::PeerLeft => {
-                        hello = None;
-                        if link.take().is_some() {
-                            let _ = inbound.send(Inbound::Unlinked);
-                        }
-                    }
-                    Wire::Data(d) => match (peer.role, d.first().copied()) {
-                        (Role::Mac, Some(T_HELLO)) => {
-                            if let Ok((l, ack)) = peer.answer_hello(&d) {
-                                write_frame(&mut wr, &ack).await?;
-                                link = Some(l);
-                                while outbound.try_recv().is_ok() {}
-                                *linked = true;
-                                let _ = inbound.send(Inbound::Linked);
-                            }
-                        }
-                        (Role::Phone, Some(T_ACK)) => {
-                            if let Some(l) = hello.as_ref().and_then(|st| peer.finish_hello(st, &d).ok()) {
-                                hello = None;
-                                link = Some(l);
-                                while outbound.try_recv().is_ok() {}
-                                *linked = true;
-                                let _ = inbound.send(Inbound::Linked);
-                            }
-                        }
-                        (_, Some(T_DATA)) => {
-                            if let Some(m) = link.as_mut().and_then(|l| l.open_msg(&d).ok()) {
-                                let _ = inbound.send(Inbound::Msg(m));
-                            }
-                        }
-                        _ => {}
-                    },
-                }
+    let (rd, wr) = connect(addr, peer.role, &peer.room).await?;
+    run_link(rd, wr, peer, inbound, outbound, linked).await
+}
+
+/// Writes one frame, failing with [`ReachError::Timeout`] if it has not gone out by `dead`.
+async fn put(wr: &mut Writer, f: &[u8], dead: Instant) -> Result<(), ReachError> {
+    tokio::time::timeout_at(dead, write_frame(wr, f)).await.map_err(|_| ReachError::Timeout)?.map_err(ReachError::from)
+}
+
+/// One joined connection: links, carries messages and pings until the relay closes it or it goes quiet.
+async fn run_link(
+    mut rd: Reader,
+    mut wr: Writer,
+    peer: &Peer,
+    inbound: &UnboundedSender<Inbound>,
+    outbound: &mut UnboundedReceiver<Msg>,
+    linked: &mut bool,
+) -> Result<(), ReachError> {
+    // Frames are read in their own task: a timer firing mid-frame must not drop half a frame.
+    let (frames_tx, mut frames) = tokio::sync::mpsc::channel(8);
+    let reader = tokio::spawn(async move {
+        loop {
+            let f = read_frame(&mut rd).await;
+            let end = f.is_err();
+            if frames_tx.send(f).await.is_err() || end {
+                break;
             }
-            Some(m) = outbound.recv(), if link.is_some() => {
-                let f = link.as_mut().expect("guarded").seal_msg(&m);
-                write_frame(&mut wr, &f).await?;
+        }
+    });
+    let r = async {
+        let mut link: Option<Link> = None;
+        let mut hello: Option<HelloState> = None;
+        let (mut heard, mut wrote) = (Instant::now(), Instant::now());
+        loop {
+            let dead = heard + DEAD_AFTER;
+            tokio::select! {
+                f = frames.recv() => {
+                    let Some(wire) = f.and_then(|f| f.ok()).and_then(parse_wire) else { return Ok(()) };
+                    heard = Instant::now();
+                    let dead = heard + DEAD_AFTER;
+                    match wire {
+                        Wire::Pong => {}
+                        Wire::PeerJoined => {
+                            if link.take().is_some() {
+                                let _ = inbound.send(Inbound::Unlinked);
+                            }
+                            if peer.role == Role::Phone {
+                                let (st, f) = peer.hello();
+                                hello = Some(st);
+                                put(&mut wr, &f, dead).await?;
+                                wrote = Instant::now();
+                            }
+                        }
+                        Wire::PeerLeft => {
+                            hello = None;
+                            if link.take().is_some() {
+                                let _ = inbound.send(Inbound::Unlinked);
+                            }
+                        }
+                        Wire::Data(d) => match (peer.role, d.first().copied()) {
+                            (Role::Mac, Some(T_HELLO)) => {
+                                if let Ok((l, ack)) = peer.answer_hello(&d) {
+                                    put(&mut wr, &ack, dead).await?;
+                                    wrote = Instant::now();
+                                    link = Some(l);
+                                    while outbound.try_recv().is_ok() {}
+                                    *linked = true;
+                                    let _ = inbound.send(Inbound::Linked);
+                                }
+                            }
+                            (Role::Phone, Some(T_ACK)) => {
+                                if let Some(l) = hello.as_ref().and_then(|st| peer.finish_hello(st, &d).ok()) {
+                                    hello = None;
+                                    link = Some(l);
+                                    while outbound.try_recv().is_ok() {}
+                                    *linked = true;
+                                    let _ = inbound.send(Inbound::Linked);
+                                }
+                            }
+                            (_, Some(T_DATA)) => {
+                                if let Some(m) = link.as_mut().and_then(|l| l.open_msg(&d).ok()) {
+                                    let _ = inbound.send(Inbound::Msg(m));
+                                }
+                            }
+                            _ => {}
+                        },
+                    }
+                }
+                Some(m) = outbound.recv(), if link.is_some() => {
+                    let f = link.as_mut().expect("guarded").seal_msg(&m);
+                    put(&mut wr, &f, dead).await?;
+                    wrote = Instant::now();
+                }
+                _ = tokio::time::sleep_until(wrote + PING_EVERY) => {
+                    put(&mut wr, &[], dead).await?;
+                    wrote = Instant::now();
+                }
+                _ = tokio::time::sleep_until(dead) => return Err(ReachError::Timeout),
             }
         }
     }
+    .await;
+    reader.abort();
+    r
 }
 
 /// Backoff before the next dial. It resets only after a session link was really established. A connection that stays open
@@ -179,6 +232,74 @@ pub async fn phone_pair(offer: &PairingOffer, limit: Duration) -> Result<Peer, R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, DuplexStream};
+    use tokio::sync::mpsc::unbounded_channel;
+
+    fn peers() -> (Peer, Peer) {
+        let mut mac = MacPairing::new("tls://relay.example:1");
+        let (st, pair) = PhonePairing::start(mac.offer()).unwrap();
+        let (mac_peer, _, ack) = mac.accept(&pair).unwrap();
+        (mac_peer, st.finish(&ack).unwrap().0)
+    }
+
+    /// The Mac's link over an in-memory stream with a small buffer. The other end plays the relay and the phone:
+    /// it links, then hands back its end.
+    async fn linked_mac() -> (tokio::task::JoinHandle<Result<(), ReachError>>, DuplexStream, UnboundedSender<Msg>) {
+        let (mac, phone) = peers();
+        let (ours, mut theirs) = tokio::io::duplex(512);
+        let (in_tx, mut in_rx) = unbounded_channel();
+        let (out_tx, out_rx) = unbounded_channel();
+        let task = tokio::spawn(async move {
+            let (rd, wr) = tokio::io::split(ours);
+            let mut out_rx = out_rx;
+            run_link(Box::new(rd), Box::new(wr), &mac, &in_tx, &mut out_rx, &mut false).await
+        });
+        let (_, hello) = phone.hello();
+        let mut f = vec![W_DATA];
+        f.extend_from_slice(&hello);
+        write_frame(&mut theirs, &f).await.unwrap();
+        let ack = read_frame(&mut theirs).await.unwrap();
+        assert_eq!(ack.first(), Some(&T_ACK));
+        assert_eq!(in_rx.recv().await, Some(Inbound::Linked));
+        tokio::spawn(async move { while in_rx.recv().await.is_some() {} });
+        (task, theirs, out_tx)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_stops_reading_while_we_write_is_dead_within_35_s() {
+        let (task, theirs, out) = linked_mac().await;
+        let t0 = Instant::now();
+        // the far end never reads again: the writes fill the buffer and block
+        for i in 0..200 {
+            out.send(Msg::Step { task: "t".into(), step: i, say: "x".repeat(500) }).unwrap();
+        }
+        let r = tokio::time::timeout(Duration::from_secs(35), task).await.expect("still running after 35 s").unwrap();
+        assert_eq!(r, Err(ReachError::Timeout));
+        assert!(t0.elapsed() <= Duration::from_secs(35));
+        drop(theirs);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_link_pings_and_stays_up_while_the_relay_answers() {
+        let (task, mut theirs, _out) = linked_mac().await;
+        let t0 = Instant::now();
+        let mut pings = 0;
+        while t0.elapsed() < Duration::from_secs(120) {
+            let f = tokio::time::timeout(Duration::from_secs(11), read_frame(&mut theirs)).await.expect("a ping every 10 s").unwrap();
+            assert!(f.is_empty(), "a ping is an empty frame");
+            pings += 1;
+            write_frame(&mut theirs, &[W_PONG]).await.unwrap();
+        }
+        assert!(pings >= 11 && !task.is_finished(), "{pings}");
+        // the relay stops answering: dead 30 s after the last frame it sent
+        let t1 = Instant::now();
+        let mut sink = [0u8; 64];
+        let r = tokio::time::timeout(Duration::from_secs(35), async {
+            tokio::select! { r = task => r.unwrap(), _ = async { loop { let _ = theirs.read(&mut sink).await; } } => unreachable!() }
+        }).await.expect("dead within 35 s");
+        assert_eq!(r, Err(ReachError::Timeout));
+        assert!(t1.elapsed() <= Duration::from_secs(31));
+    }
 
     #[test]
     fn backoff_grows_until_a_link_is_made() {

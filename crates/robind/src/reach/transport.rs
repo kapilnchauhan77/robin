@@ -2,6 +2,8 @@
 //!
 //! A relay address is one of
 //! - `tls://host:port#sha256=<hex>`: TLS, and the relay's certificate must have that SHA-256 fingerprint (no CA involved).
+//!   Also accepted: `#sha256:<hex>`, any case for the scheme and the label, the pin in openssl's `AB:CD:…` form, and
+//!   whitespace around the address.
 //! - `tls://host:port`: TLS, checked against the Mozilla root set (`webpki-roots`) and the host name.
 //! - `tcp://host:port` or a bare `host:port`: plain TCP, only to a loopback host.
 //!
@@ -36,9 +38,14 @@ pub struct RelayAddr {
 
 impl RelayAddr {
     pub fn parse(s: &str) -> Result<RelayAddr, ReachError> {
+        let s = s.trim();
         let (scheme, rest) = s.split_once("://").unwrap_or(("tcp", s));
+        let scheme = scheme.to_ascii_lowercase();
         let (hostport, pin) = match rest.split_once('#') {
-            Some((h, f)) => (h, Some(f.strip_prefix("sha256=").ok_or(ReachError::Address)?)),
+            Some((h, f)) => {
+                let label = f.get(..7).filter(|l| l.eq_ignore_ascii_case("sha256=") || l.eq_ignore_ascii_case("sha256:")).ok_or(ReachError::Address)?;
+                (h, Some(&f[label.len()..]))
+            }
             None => (rest, None),
         };
         let (host, port) = hostport.rsplit_once(':').ok_or(ReachError::Address)?;
@@ -47,7 +54,7 @@ impl RelayAddr {
         if host.is_empty() {
             return Err(ReachError::Address);
         }
-        let security = match (scheme, pin) {
+        let security = match (scheme.as_str(), pin) {
             ("tcp", None) => Security::Plain,
             ("tls", None) => Security::Roots,
             ("tls", Some(p)) => Security::Pin(super::from_hex(&p.replace(':', "").to_ascii_lowercase()).ok_or(ReachError::Address)?),
@@ -110,9 +117,14 @@ fn tls_error(e: &std::io::Error) -> ReachError {
 }
 
 /// TCP keepalive, so a connection whose network went away (Wi-Fi to VPN) errors within about 30 s instead of hanging.
+/// On Linux (the relay host) also `TCP_USER_TIMEOUT`: data unacknowledged for 30 s ends the connection, which keepalive
+/// misses while writes are outstanding.
 pub fn keepalive(s: &TcpStream) {
     let k = socket2::TcpKeepalive::new().with_time(Duration::from_secs(15)).with_interval(Duration::from_secs(5)).with_retries(3);
-    let _ = socket2::SockRef::from(s).set_tcp_keepalive(&k);
+    let sock = socket2::SockRef::from(s);
+    let _ = sock.set_tcp_keepalive(&k);
+    #[cfg(target_os = "linux")]
+    let _ = sock.set_tcp_user_timeout(Some(Duration::from_secs(30)));
 }
 
 /// Lowercase hex SHA-256 of a DER certificate: the value after `#sha256=`.
@@ -130,6 +142,9 @@ pub fn server_config(cert: &Path, key: &Path) -> Result<(Arc<rustls::ServerConfi
         .map_err(|e| format!("cannot read the certificate {}: {e}", cert.display()))?;
     let leaf = chain.first().ok_or_else(|| format!("no certificate in {}", cert.display()))?;
     let fp = fingerprint(leaf.as_ref());
+    if let Some(code) = key_warning(key) {
+        eprintln!("robin-relay: warning {code}");
+    }
     let key = PrivateKeyDer::from_pem_file(key).map_err(|e| format!("cannot read the key {}: {e}", key.display()))?;
     let config = rustls::ServerConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
@@ -140,7 +155,13 @@ pub fn server_config(cert: &Path, key: &Path) -> Result<(Arc<rustls::ServerConfi
     Ok((Arc::new(config), fp))
 }
 
-/// Writes a new self-signed `cert.pem` and `key.pem` (mode 0600) into `dir` and returns the fingerprint.
+/// `tls_key_readable` when the key file is readable by its group or by others (it should be 0600).
+pub fn key_warning(key: &Path) -> Option<&'static str> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(key).ok().filter(|m| m.permissions().mode() & 0o077 != 0).map(|_| "tls_key_readable")
+}
+
+/// Writes a new self-signed `cert.pem` (mode 0644) and `key.pem` (mode 0600) into `dir` and returns the fingerprint.
 /// Existing files are never overwritten.
 pub fn generate_cert(dir: &Path) -> Result<String, String> {
     use std::io::Write;
@@ -222,6 +243,11 @@ mod tests {
         // the openssl form (upper case, colons) is the same pin
         let openssl = vec!["AB"; 32].join(":");
         assert_eq!(parse(&format!("tls://h:1#sha256={openssl}")).unwrap().security, Security::Pin([0xab; 32]));
+        // the forms people paste: upper-case scheme or label, "sha256:", surrounding whitespace
+        for form in [format!("TLS://h:1#SHA256={hex}"), format!("tls://h:1#sha256:{hex}"), format!("  tls://h:1#sha256={hex}\n"), format!("Tls://h:1#Sha256:{openssl}")] {
+            assert_eq!(parse(&form).unwrap(), RelayAddr { host: "h".into(), port: 1, security: Security::Pin([0xab; 32]) }, "{form}");
+        }
+        assert_eq!(parse(" TCP://127.0.0.1:1 ").unwrap().security, Security::Plain);
         for bad in ["tls://h", "tls://h:99999", "tls://:1", "udp://h:1", "tls://h:1#sha256=abc", "tls://h:1#md5=00", "tcp://127.0.0.1:1#sha256=ab", ""] {
             assert_eq!(parse(bad), Err(ReachError::Address), "{bad}");
         }
@@ -280,12 +306,28 @@ mod tests {
     }
 
     #[test]
+    fn a_key_others_can_read_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        generate_cert(d.path()).unwrap();
+        let key = d.path().join("key.pem");
+        assert_eq!(key_warning(&key), None);
+        for mode in [0o640, 0o604, 0o644] {
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(key_warning(&key), Some("tls_key_readable"), "{mode:o}");
+        }
+        // still served: the warning does not stop the relay
+        assert!(server_config(&d.path().join("cert.pem"), &key).is_ok());
+    }
+
+    #[test]
     fn a_generated_key_is_private_and_never_overwritten() {
         use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         let fp = generate_cert(d.path()).unwrap();
         assert_eq!(fp.len(), 64);
         assert_eq!(std::fs::metadata(d.path().join("key.pem")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(d.path().join("cert.pem")).unwrap().permissions().mode() & 0o777, 0o644);
         let key = std::fs::read(d.path().join("key.pem")).unwrap();
         assert!(generate_cert(d.path()).is_err());
         assert_eq!(std::fs::read(d.path().join("key.pem")).unwrap(), key);

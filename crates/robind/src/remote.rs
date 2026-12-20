@@ -42,6 +42,11 @@ pub fn load_pairing(path: &Path) -> Result<Option<(String, Peer)>, &'static str>
     Ok(Some((relay, peer)))
 }
 
+/// What to do about a `load_pairing` code, printed once next to it.
+pub fn pairing_hint(code: &str) -> Option<&'static str> {
+    (code == "plain_relay").then_some("plain TCP is for loopback only; run robin-relay with --tls-cert/--tls-key and use tls://host:port#sha256=<hex>")
+}
+
 /// Why a phone task that was running when robind stopped ended.
 pub const INTERRUPTED: &str = "interrupted";
 /// Why a phone task ended when a newer phone task took its place.
@@ -248,6 +253,8 @@ mod tests {
         assert_eq!(load_pairing(&p), Err("plain_relay"));
         write("tcp://203.0.113.7:7878");
         assert_eq!(load_pairing(&p), Err("plain_relay"));
+        assert!(pairing_hint("plain_relay").is_some_and(|h| h.contains("tls://")));
+        assert_eq!(pairing_hint("json"), None);
         write("tls://203.0.113.7:7878#sha256=abc");
         assert_eq!(load_pairing(&p), Err("relay"));
         let pinned = format!("tls://203.0.113.7:7878#sha256={}", "ab".repeat(32));

@@ -17,7 +17,8 @@ enum Coords {
 /// Image bytes handed from the capture task to the main actor; never mutated.
 private struct Shot: @unchecked Sendable { let image: CGImage }
 
-/// Answers `capture_screen`: the display the pointer is on, without Robin's own windows, about 1280 px wide.
+/// Answers `capture_screen`: the display the pointer is on (with `ax`, the display with the front app's window), without
+/// Robin's own windows, about 1280 px wide.
 /// The image goes to robind in the message itself. It is never written to disk and never logged.
 @MainActor
 final class ScreenLook {
@@ -53,9 +54,32 @@ final class ScreenLook {
         }.count
     }
 
+    /// The screen holding most of the app's front window, per the window server (needs no permission). Nil when the
+    /// app has no ordinary window on screen.
+    static func screenHolding(pid: pid_t?) -> NSScreen? {
+        guard let pid, pid != getpid(),
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+        else { return nil }
+        // The list runs front to back: the app's first ordinary window is its front window.
+        guard let win = list.lazy.compactMap({ w -> CGRect? in
+            guard (w[kCGWindowLayer as String] as? Int) == 0, (w[kCGWindowOwnerPID as String] as? Int) == Int(pid),
+                  let b = w[kCGWindowBounds as String] as? [String: Any], let r = CGRect(dictionaryRepresentation: b as CFDictionary),
+                  r.width > 40, r.height > 40 else { return nil }
+            return r
+        }).first else { return nil }
+        func area(_ s: NSScreen) -> CGFloat {
+            let i = CGDisplayBounds(Coords.displayID(s)).intersection(win)
+            return i.isNull ? 0 : i.width * i.height
+        }
+        return NSScreen.screens.filter { area($0) > 0 }.max { area($0) < area($1) }
+    }
+
     func capture(id: String, ax: Bool = false, axOnly: Bool = false) {
         let pointer = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { NSMouseInRect(pointer, $0.frame, false) } ?? NSScreen.main ?? NSScreen.screens[0]
+        // A task (ax) looks at the display with the front app's window, where it acts and where the element walk reads;
+        // a question looks at the display the pointer is on.
+        let underPointer = NSScreen.screens.first { NSMouseInRect(pointer, $0.frame, false) } ?? NSScreen.main ?? NSScreen.screens[0]
+        let screen = (ax ? ScreenLook.screenHolding(pid: NSWorkspace.shared.frontmostApplication?.processIdentifier) : nil) ?? underPointer
         let did = Coords.displayID(screen)
         let bounds = CGDisplayBounds(did)  // Quartz points
         let front = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
@@ -152,7 +176,7 @@ final class ScreenLook {
             b["elements"] = w.elements
             b["snapshot"] = ElementStore.shared.replace(w)
             if !w.trusted { b["ax_error"] = "denied" }
-            log("ax snapshot elements=\(w.elements.count) ms=\(w.ms)")
+            log("ax snapshot elements=\(w.elements.count) ms=\(w.ms)\(w.empty.map { " empty=\($0)" } ?? "")")
             self.encodeAndSend(shot, b)
         }
     }

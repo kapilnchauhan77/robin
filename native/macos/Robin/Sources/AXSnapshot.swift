@@ -15,6 +15,8 @@ struct AXWalk: @unchecked Sendable {
     var entries: [String: AXEntry] = [:]
     var ms = 0
     var trusted = true
+    /// Why the walk read nothing (`no_app`, `no_window`, `off_display`), for the log.
+    var empty: String?
 }
 
 /// The element references of the latest snapshot (taken by a `capture_screen` with `ax: true`).
@@ -200,14 +202,14 @@ enum AXSnapshot {
         let t0 = CFAbsoluteTimeGetCurrent()
         var out = AXWalk()
         guard AXIsProcessTrusted() else { out.trusted = false; return out }
-        guard let pid, pid != getpid() else { return out }
+        guard let pid, pid != getpid() else { out.empty = "no_app"; return out }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.05)
         if prepare(app, pid: pid) { Thread.sleep(forTimeInterval: 0.04) }
-        guard let win = window(app) else { return out }
+        guard let win = window(app) else { out.empty = "no_window"; return out }
         var visible = display
         if let wf = AXu.frame(win) { visible = display.intersection(wf) }
-        guard !visible.isNull, visible.width > 1, visible.height > 1 else { return out }
+        guard !visible.isNull, visible.width > 1, visible.height > 1 else { out.empty = "off_display"; return out }
         let deadline = t0 + budget
         var cands: [Cand] = []
         var nodes = 0

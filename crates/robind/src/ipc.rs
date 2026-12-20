@@ -187,7 +187,7 @@ pub enum Outgoing {
         #[serde(flatten)]
         action: Action,
     },
-    /// Capture the display the pointer is on and answer with `screen{id}`.
+    /// Capture the display the pointer is on (with `ax`, the one holding the front app's window) and answer with `screen{id}`.
     CaptureScreen {
         id: String,
         /// Also list the front window's accessibility elements (`elements`, `snapshot` in the answer).

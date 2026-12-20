@@ -35,21 +35,60 @@ pub fn load_pairing(path: &Path) -> Result<Option<(String, Peer)>, &'static str>
     Ok(Some((relay, peer)))
 }
 
+/// Why a phone task that was running when robind stopped ended.
+pub const INTERRUPTED: &str = "interrupted";
+/// Why a phone task ended when a newer phone task took its place.
+pub const REPLACED: &str = "replaced";
+
 /// Phone tasks and the Hands task each one runs as.
 #[derive(Default)]
 pub struct Remote {
     tasks: MacTasks,
     /// (phone task id, Hands task id)
     bound: Option<(String, String)>,
+    /// The state file (task ids, a hash of each goal, the state and the steps sent; mode 0600). None: not kept.
+    path: Option<PathBuf>,
 }
 
 impl Remote {
+    /// Loads the saved phone tasks from `path` (a missing or unreadable file is empty) and keeps them there from now on.
+    /// A task that was still running when robind stopped is failed: it is never run again.
+    pub fn open(path: PathBuf) -> Remote {
+        let mut tasks = std::fs::read_to_string(&path).ok().and_then(|t| MacTasks::from_json(&t).ok()).unwrap_or_default();
+        tasks.interrupt_running(INTERRUPTED);
+        let r = Remote { tasks, bound: None, path: Some(path) };
+        r.save();
+        r
+    }
+
+    /// Write and rename, mode 0600 from the start.
+    fn save(&self) {
+        let Some(p) = &self.path else { return };
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let tmp = p.with_extension("json.tmp");
+        let res = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(self.tasks.to_json().as_bytes()))
+            .and_then(|_| std::fs::rename(&tmp, p));
+        if res.is_err() {
+            eprintln!("robind: phone tasks not saved");
+        }
+    }
+
     /// A message from the phone. Gives a goal to start (the caller binds it with [`Remote::bind`] before starting it)
     /// and replies to send.
     pub fn on_msg(&mut self, m: &Msg) -> (Option<(String, String)>, Vec<Msg>) {
         match m {
             Msg::Start { task, goal } => match self.tasks.start(task, goal) {
-                Ok(true) => (Some((task.clone(), goal.clone())), vec![]),
+                Ok(true) => {
+                    self.save();
+                    (Some((task.clone(), goal.clone())), vec![])
+                }
                 // Already known with the same goal: never run twice, send what the phone missed.
                 Ok(false) => (None, self.tasks.on_resume(task, 0)),
                 // Same id, different goal: refuse. Nothing runs and nothing is replayed.
@@ -60,10 +99,18 @@ impl Remote {
         }
     }
 
-    /// The phone task `task` runs as the Hands task `hands_id`. A task still bound is replaced, and Hands reports it
-    /// as stopped.
-    pub fn bind(&mut self, task: &str, hands_id: &str) {
-        self.bound = Some((task.to_string(), hands_id.to_string()));
+    /// The phone task `task` runs as the Hands task `hands_id`. A phone task still bound is replaced: it fails to the
+    /// phone at once (`replaced`), since the records of its Hands task no longer reach it. Returns what to send.
+    pub fn bind(&mut self, task: &str, hands_id: &str) -> Vec<Msg> {
+        let old = self.bound.replace((task.to_string(), hands_id.to_string()));
+        let out: Vec<Msg> = match old {
+            Some((phone, _)) if phone != task => self.tasks.fail(&phone, REPLACED).into_iter().collect(),
+            _ => vec![],
+        };
+        if !out.is_empty() {
+            self.save();
+        }
+        out
     }
 
     /// An audit record went out: steps and the end of the bound task go to the phone.
@@ -71,9 +118,19 @@ impl Remote {
         let Some((phone, hands)) = self.bound.clone() else { return vec![] };
         match v["kind"].as_str() {
             Some("act") if v["task"].as_str() == Some(hands.as_str()) => {
-                let ok = if v["ok"].as_bool() == Some(true) { "" } else { " (failed)" };
+                let ok = if v["ok"].as_bool() == Some(true) {
+                    ""
+                } else if v["cancelled"].as_bool() == Some(true) {
+                    " (cancelled)"
+                } else if v["unknown"].as_bool() == Some(true) {
+                    " (unknown)"
+                } else {
+                    " (failed)"
+                };
                 let say = format!("{}{ok}", v["action"].as_str().unwrap_or("step"));
-                self.tasks.step_done(&phone, &say).into_iter().collect()
+                let m: Vec<Msg> = self.tasks.step_done(&phone, &say).into_iter().collect();
+                self.save();
+                m
             }
             Some("task") if v["id"].as_str() == Some(hands.as_str()) => {
                 self.bound = None;
@@ -82,6 +139,7 @@ impl Remote {
                 } else {
                     self.tasks.fail(&phone, v["why"].as_str().unwrap_or("failed"))
                 };
+                self.save();
                 m.into_iter().collect()
             }
             _ => vec![],
@@ -104,7 +162,7 @@ mod tests {
     fn a_phone_task_runs_once_and_reports_steps_and_the_end() {
         let mut r = Remote::default();
         assert_eq!(start(&mut r, "t1").as_deref(), Some("make a note"));
-        r.bind("t1", "h3");
+        assert!(r.bind("t1", "h3").is_empty());
         // another task's records are not the phone's
         assert!(r.on_audit(&json!({"kind": "act", "task": "h2", "step": 1, "action": "press", "ok": true})).is_empty());
         assert_eq!(r.on_audit(&json!({"kind": "act", "task": "h3", "step": 1, "action": "open_app", "ok": true})), vec![Msg::Step { task: "t1".into(), step: 1, say: "open_app".into() }]);
@@ -122,8 +180,55 @@ mod tests {
         assert_eq!(r.on_msg(&Msg::Resume { task: "t1".into(), last_step: 2 }).1, vec![Msg::Done { task: "t1".into(), steps: 2 }]);
         // a stopped or failed task reports its code
         start(&mut r, "t2");
-        r.bind("t2", "h4");
+        assert!(r.bind("t2", "h4").is_empty());
         assert_eq!(r.on_audit(&json!({"kind": "task", "id": "h4", "ended": "stopped", "why": "denied"})), vec![Msg::Failed { task: "t2".into(), steps: 0, reason: "denied".into() }]);
+    }
+
+    #[test]
+    fn a_second_phone_task_fails_the_first_instead_of_leaving_it_running() {
+        let mut r = Remote::default();
+        start(&mut r, "t1");
+        assert!(r.bind("t1", "h1").is_empty());
+        start(&mut r, "t2");
+        assert_eq!(r.bind("t2", "h2"), vec![Msg::Failed { task: "t1".into(), steps: 0, reason: REPLACED.into() }]);
+        // Hands then reports h1 as replaced: that record is no longer the phone's
+        assert!(r.on_audit(&json!({"kind": "task", "id": "h1", "ended": "stopped", "why": "replaced"})).is_empty());
+        assert_eq!(r.on_msg(&Msg::Resume { task: "t1".into(), last_step: 0 }).1, vec![Msg::Failed { task: "t1".into(), steps: 0, reason: REPLACED.into() }]);
+        // binding the same task again replaces nothing
+        assert!(r.bind("t2", "h2").is_empty());
+    }
+
+    #[test]
+    fn phone_tasks_survive_a_restart_and_are_never_run_twice() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("reach-tasks.json");
+        let goal = "email the quarterly numbers to Dana";
+        let mut r = Remote::open(p.clone());
+        let (g, _) = r.on_msg(&Msg::Start { task: "t1".into(), goal: goal.into() });
+        assert!(g.is_some());
+        r.bind("t1", "h1");
+        r.on_audit(&json!({"kind": "act", "task": "h1", "step": 1, "action": "open_app", "ok": true}));
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        let saved = std::fs::read_to_string(&p).unwrap();
+        assert!(!saved.contains("Dana") && !saved.contains("quarterly"), "never the goal text: {saved}");
+        // robind restarts while t1 runs: the same Start is answered from the saved state, never run again
+        let mut r = Remote::open(p.clone());
+        let (g, replies) = r.on_msg(&Msg::Start { task: "t1".into(), goal: goal.into() });
+        assert!(g.is_none(), "a known task id never runs again");
+        assert_eq!(replies, vec![
+            Msg::Step { task: "t1".into(), step: 1, say: "open_app".into() },
+            Msg::Failed { task: "t1".into(), steps: 1, reason: INTERRUPTED.into() },
+        ]);
+        // a finished task stays finished across restarts
+        let (g, _) = r.on_msg(&Msg::Start { task: "t2".into(), goal: "make a note".into() });
+        assert!(g.is_some());
+        r.bind("t2", "h2");
+        r.on_audit(&json!({"kind": "task", "id": "h2", "ended": "done", "why": "done"}));
+        let mut r = Remote::open(p);
+        let (g, replies) = r.on_msg(&Msg::Start { task: "t2".into(), goal: "make a note".into() });
+        assert!(g.is_none());
+        assert_eq!(replies, vec![Msg::Done { task: "t2".into(), steps: 0 }]);
     }
 
     #[test]

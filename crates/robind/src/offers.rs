@@ -24,6 +24,12 @@ const GRACE_MS: f64 = 2000.0;
 pub const TIMER_MS: f64 = 30_000.0;
 const WEEK_SECS: i64 = 7 * 86_400;
 
+/// The front app became `name` (was `prev`): a timeline row and an `app_opened` trigger, unless it is the same app or
+/// one on the `## Ignore apps` list (an ignored app leaves no trace).
+pub fn records_app_switch(rules: &Rules, prev: Option<&str>, name: &str) -> bool {
+    !name.is_empty() && prev != Some(name) && !rules.ignores_app(name)
+}
+
 struct Card {
     id: String,
     /// The suggestion row in memory.
@@ -100,7 +106,8 @@ impl Offers {
         self.next += 1;
         let id = format!("p{}", self.next);
         self.card = Some(Card { id: id.clone(), rec, kind: top.kind, action: top.action, shown: now });
-        vec![Out::Send(Outgoing::ChoiceCard { id, text: top.text, yes: "Accept".into(), no: "Dismiss".into(), ttl_ms: CARD_TTL_MS })]
+        // Not asked for: Enter and Esc stay with the user's app, only a click answers it.
+        vec![Out::Send(Outgoing::AmbientCard { id, text: top.text, yes: "Accept".into(), no: "Dismiss".into(), ttl_ms: CARD_TTL_MS, keys: false })]
     }
 
     fn finish(&mut self, now: f64, outcome: Outcome, mem: &Memory) -> Vec<Out> {
@@ -182,7 +189,12 @@ mod tests {
     const NINE: f64 = 1_798_189_200_000.0;
 
     fn card(o: &[Out]) -> Option<(String, String)> {
-        o.iter().find_map(|x| if let Out::Send(Outgoing::ChoiceCard { id, text, .. }) = x { Some((id.clone(), text.clone())) } else { None })
+        o.iter().find_map(|x| if let Out::Send(Outgoing::AmbientCard { id, text, keys, .. }) = x {
+            assert!(!keys, "a suggestion never takes Enter or Esc");
+            Some((id.clone(), text.clone()))
+        } else {
+            None
+        })
     }
 
     fn opened(app: &str, now: f64) -> Trigger {
@@ -209,6 +221,15 @@ mod tests {
         assert_eq!(m.timeline_since(0).unwrap()[0].kind, "trigger");
         // the same offer is not shown again within the cool-down
         assert!(card(&of.on_trigger(NINE + 60_000.0, &opened("Zoom", NINE + 60_000.0), &r, &m, false)).is_none());
+    }
+
+    #[test]
+    fn ignored_apps_leave_no_timeline_row_and_fire_no_trigger() {
+        let r = rules("## Ignore apps\n- 1Password\n");
+        assert!(!records_app_switch(&r, Some("Mail"), "1password"));
+        assert!(records_app_switch(&r, Some("1Password"), "Mail"));
+        assert!(!records_app_switch(&r, Some("Mail"), "Mail"), "the same app again is no switch");
+        assert!(!records_app_switch(&r, None, ""));
     }
 
     #[test]

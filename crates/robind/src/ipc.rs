@@ -210,8 +210,8 @@ pub enum Outgoing {
         no: String,
         ttl_ms: u64,
     },
-    /// P5 ambient help: a `choice_card` that was not asked for. `keys: false`: Enter and Esc stay with the user's app;
-    /// only a click on a button answers it.
+    /// A `choice_card` that was not asked for (P5 ambient help, a suggestion). `keys: false`: Enter and Esc stay with
+    /// the user's app; only a click on a button answers it.
     #[serde(rename = "choice_card")]
     AmbientCard {
         id: String,
@@ -233,8 +233,12 @@ pub enum Outgoing {
         ttl_ms: u64,
         error: bool,
     },
-    /// Remove all ink and the card.
+    /// Remove all ink and the card. A choice card stays.
     ClearInk,
+    /// Take down the choice card `id` without an answer (the daemon has one already). Another card stays.
+    DismissChoice {
+        id: String,
+    },
 }
 
 #[cfg(test)]
@@ -323,6 +327,8 @@ mod tests {
         assert_eq!(m, Incoming::Ambient { on: true });
         let v = serde_json::to_value(Outgoing::Glance { id: "amb1".into(), ax: true, ax_only: true }).unwrap();
         assert_eq!((v["type"].as_str(), v["ax_only"].as_bool()), (Some("capture_screen"), Some(true)));
+        let v = serde_json::to_value(Outgoing::DismissChoice { id: "c3".into() }).unwrap();
+        assert_eq!(v, serde_json::json!({"type": "dismiss_choice", "id": "c3"}));
         let v = serde_json::to_value(Outgoing::AmbientCard { id: "amb2".into(), text: "t".into(), yes: "Thanks".into(), no: "Dismiss".into(), ttl_ms: 1, keys: false }).unwrap();
         assert_eq!((v["type"].as_str(), v["keys"].as_bool()), (Some("choice_card"), Some(false)));
     }

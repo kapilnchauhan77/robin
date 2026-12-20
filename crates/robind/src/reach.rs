@@ -395,7 +395,8 @@ pub enum TaskState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct MacRec {
-    goal: String,
+    /// SHA-256 of the goal (hex). The goal text itself is never kept, so the saved state holds no words of it.
+    goal_hash: String,
     /// `say` of each completed step. `steps[0]` is step 1.
     steps: Vec<String>,
     state: TaskState,
@@ -412,15 +413,22 @@ impl MacTasks {
     /// answer with [`MacTasks::on_resume`] from step 0.
     /// A known id with a different goal is refused (`GoalMismatch`): replaying the old task's result for a new goal would be wrong.
     pub fn start(&mut self, task: &str, goal: &str) -> Result<bool, ReachError> {
+        let h = goal_hash(goal);
         if let Some(r) = self.tasks.get(task) {
-            return if r.goal == goal { Ok(false) } else { Err(ReachError::GoalMismatch) };
+            return if r.goal_hash == h { Ok(false) } else { Err(ReachError::GoalMismatch) };
         }
-        self.tasks.insert(task.to_string(), MacRec { goal: goal.to_string(), steps: Vec::new(), state: TaskState::Running });
+        self.tasks.insert(task.to_string(), MacRec { goal_hash: h, steps: Vec::new(), state: TaskState::Running });
         Ok(true)
     }
 
-    pub fn goal(&self, task: &str) -> Option<&str> {
-        self.tasks.get(task).map(|r| r.goal.as_str())
+    /// Tasks still running when the state was saved cannot go on after a restart (the Hands task is gone): they end
+    /// as failed with `reason`, so a phone that asks again stops waiting instead of the task running twice.
+    pub fn interrupt_running(&mut self, reason: &str) {
+        for r in self.tasks.values_mut() {
+            if r.state == TaskState::Running {
+                r.state = TaskState::Failed(reason.to_string());
+            }
+        }
     }
 
     /// The last completed step. The executor continues at this plus one.
@@ -485,6 +493,12 @@ impl MacTasks {
     pub fn from_json(s: &str) -> Result<MacTasks, ReachError> {
         serde_json::from_str(s).map_err(|_| ReachError::Frame)
     }
+}
+
+/// SHA-256 of a goal, hex: what [`MacTasks`] keeps instead of the goal.
+pub fn goal_hash(goal: &str) -> String {
+    use sha2::Digest;
+    Sha256::digest(goal.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// How a task ended, as the phone knows it.
@@ -801,7 +815,8 @@ mod tests {
         assert_eq!(t.start("a", "goal"), Ok(true));
         assert_eq!(t.start("a", "goal"), Ok(false), "a duplicate Start must not run the task twice");
         assert_eq!(t.start("a", "another goal"), Err(ReachError::GoalMismatch), "same id, different goal: refused, not replayed");
-        assert_eq!(t.goal("a"), Some("goal"));
+        assert!(!t.to_json().contains("another"), "only a hash of the goal is kept");
+        assert!(t.to_json().contains(&goal_hash("goal")));
         for i in 1..=4 {
             let Msg::Step { step, .. } = t.step_done("a", &format!("s{i}")).unwrap() else { panic!() };
             assert_eq!(step, i);

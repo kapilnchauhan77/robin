@@ -43,6 +43,8 @@ pub enum Out {
     /// A connector tool call for the MCP hub (P4). The caller runs it off the loop and answers with
     /// `Hands::on_act_result(id, …)`. Arguments and results are never logged.
     Tool { id: String, server: String, name: String, args: Value },
+    /// The task that made the tool call `id` ended while it ran: abort the call.
+    CancelTool { id: String },
     /// A timeline row for memory (P5): `kind` (`action`, `task`), `app` (an action kind or outcome) and a hash.
     /// Never raw text.
     Timeline { kind: &'static str, app: String, detail_hash: String },

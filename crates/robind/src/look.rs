@@ -35,6 +35,7 @@ pub const ERR_NO_SCREEN: &str = "Allow Screen Recording for Robin in System Sett
 /// Granted after launch: macOS shows this process the wallpaper only until it restarts.
 pub const ERR_RESTART: &str = "Screen Recording is on, but Robin sees only the desktop until it restarts. Say \u{201C}Robin, restart\u{201D}.";
 pub const ERR_CAPTURE: &str = "I couldn't capture the screen. If you just allowed Screen Recording, say \u{201C}Robin, restart\u{201D}.";
+pub const ERR_AX_DENIED: &str = "Robin needs Accessibility for that. Allow it in System Settings > Privacy & Security > Accessibility, then try again.";
 pub const ERR_NO_DISPLAY: &str = "I can't find the display under the pointer. Try again.";
 pub const ERR_ENCODE: &str = "I couldn't read the screenshot. Try again.";
 pub const ERR_MODEL: &str = "I couldn't work that out. Try again.";
@@ -100,6 +101,16 @@ pub struct Screen {
     /// The front window's title, when the app sends it (otherwise the `AXWindow` element's label is used).
     #[serde(default)]
     pub window_title: Option<String>,
+    /// With `ax: true`: `denied` when Robin may not use Accessibility (then `elements` is empty).
+    #[serde(default)]
+    pub ax_error: Option<String>,
+}
+
+impl Screen {
+    /// The app said Accessibility is not allowed.
+    pub fn ax_denied(&self) -> bool {
+        self.ax_error.as_deref() == Some("denied")
+    }
 }
 
 /// One accessibility element of the front window. `frame` in global screen points, top-left origin.
@@ -717,6 +728,8 @@ impl Look {
         match (&s.error, ok_img && ok_display) {
             // The screenshot is dropped here and never goes to the model.
             (None, true) if ignored => r.error = Some("ignored_app".into()),
+            // Without Accessibility the elements are missing: say so, not that nothing was found.
+            (None, true) if s.ax_denied() => r.error = Some("ax_denied".into()),
             (None, true) if wallpaper_only(s) => r.error = Some("restart_needed".into()),
             (None, true) => {
                 r.screen = Some(s.clone());
@@ -825,6 +838,7 @@ impl Look {
                 "capture_failed" | "bad_screen" | "screen_timeout" => ERR_CAPTURE,
                 "no_claude" | "api_key" => ERR_NO_CLAUDE,
                 "ignored_app" => ERR_IGNORED,
+                "ax_denied" => ERR_AX_DENIED,
                 _ => ERR_MODEL,
             };
             send(out, Outgoing::Card { text: text.into(), ttl_ms: INK_TTL_MS, error: true });
@@ -1121,6 +1135,12 @@ mod tests {
         assert!(l.take_jobs().is_empty());
         assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Card { text, error: true, .. } if text == ERR_NO_SCREEN)));
         assert_eq!(audits(&o)[0]["error"], "no_screen");
+        // a screen that says Accessibility is not allowed: the card names the setting, nothing goes to the model
+        let id = capture_id(&l.on_hook(50.0, &ask(9, "whats this", true, 50.0)));
+        let o = l.on_screen(60.0, &Screen { ax_error: Some("denied".into()), ..screen(&id) });
+        assert!(l.take_jobs().is_empty());
+        assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Card { text, .. } if text == ERR_AX_DENIED)), "{o:?}");
+        assert_eq!(audits(&o)[0]["error"], "ax_denied");
         let id = asked(&mut l, 2, "whats this", 100.0);
         let o = l.on_model_done(900.0, &id, 1, Err("no_claude".into()));
         assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Card { text, .. } if text == ERR_NO_CLAUDE)));

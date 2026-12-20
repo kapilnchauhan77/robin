@@ -153,8 +153,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             choice.show(id: id, text: t, yes: m["yes"] as? String ?? "Yes", no: m["no"] as? String ?? "No",
                         ttlMs: m["ttl_ms"] as? Double ?? 60000, keys: m["keys"] as? Bool ?? true)
         case "clear_ink":
-            ink.clear()
-            choice.dismiss()
+            ink.clear()  // a choice card stays: only its own `dismiss_choice` takes it down
+        case "dismiss_choice":
+            guard let id = m["id"] as? String else { return }
+            choice.dismiss(id: id)
         default: break
         }
     }

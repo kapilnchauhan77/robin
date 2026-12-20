@@ -135,6 +135,52 @@ pub fn consequential(t: &Target, window: &str) -> bool {
     words_risky(t.label) || (confirm_label(t.label) && words_risky(window))
 }
 
+/// The class of what pressing this does (`send`, `delete`, `pay`), from the words that make it consequential, for the
+/// user's rules.md lines. None when nothing in the label (or, for a confirm button, the window title) says.
+pub fn press_class(t: &Target, window: &str) -> Option<&'static str> {
+    if PASSIVE_ROLES.contains(&t.role) {
+        return None;
+    }
+    let from = if words_risky(t.label) {
+        t.label
+    } else if confirm_label(t.label) && words_risky(window) {
+        window
+    } else {
+        return None;
+    };
+    class_of(from)
+}
+
+/// The class of keys that send or delete wherever they are pressed.
+pub fn key_class(keys: &str) -> Option<&'static str> {
+    if !risky_keys(keys) {
+        return None;
+    }
+    let k = keys.to_lowercase();
+    Some(if k.ends_with("delete") || k.ends_with("backspace") { "delete" } else { "send" })
+}
+
+fn class_of(text: &str) -> Option<&'static str> {
+    let n = normalize(text);
+    let padded = format!(" {n} ");
+    for w in n.split_whitespace() {
+        let w = w.strip_suffix('s').filter(|b| RISK_WORDS.contains(b)).unwrap_or(w);
+        match w {
+            "send" | "submit" | "post" | "publish" | "unsubscribe" => return Some("send"),
+            "delete" | "remove" | "erase" | "trash" => return Some("delete"),
+            "pay" | "payment" | "buy" | "order" | "purchase" | "checkout" | "transfer" | "sell" => return Some("pay"),
+            _ => {}
+        }
+    }
+    if ["empty trash", "move to trash"].iter().any(|p| padded.contains(&format!(" {p} "))) {
+        return Some("delete");
+    }
+    if ["check out", "place order"].iter().any(|p| padded.contains(&format!(" {p} "))) {
+        return Some("pay");
+    }
+    None
+}
+
 /// L17: a search field or an address bar. Typing there and pressing Return needs no OK.
 pub fn is_search_field(t: &Target) -> bool {
     if t.role == "AXSearchField" {
@@ -218,9 +264,9 @@ pub fn judge(c: &Check) -> Verdict {
 /// Declared risk of the P3 skills (docs/HANDS.md section 2). None: not a known skill.
 pub fn skill_risk(name: &str) -> Option<&'static str> {
     Some(match name {
-        "mail.unread" | "calendar.today" | "finder.reveal" | "finder.find" | "browser.tabs" | "browser.open"
-        | "browser.read" => "read",
-        "mail.compose" | "calendar.create" | "finder.new_folder" | "excalidraw.paste" | "browser.click"
+        "mail.unread" | "calendar.today" | "finder.reveal" | "finder.find" | "browser.tabs" | "browser.read" => "read",
+        // Opening a page sends whatever its URL carries: not a read.
+        "mail.compose" | "calendar.create" | "finder.new_folder" | "excalidraw.paste" | "browser.open" | "browser.click"
         | "browser.fill" => "write",
         "mail.send_draft" => "send",
         "finder.trash" => "delete",
@@ -323,5 +369,21 @@ mod tests {
         assert_eq!(skill_risk("finder.trash"), Some("delete"));
         assert_eq!(skill_risk("mail.unread"), Some("read"));
         assert_eq!(skill_risk("rm.rf"), None);
+        // a page's URL can carry data away: opening it is not a read
+        assert_eq!(skill_risk("browser.open"), Some("write"));
+        assert_eq!(skill_risk("browser.read"), Some("read"));
+    }
+
+    #[test]
+    fn press_and_key_classes_for_the_rules() {
+        assert_eq!(press_class(&t("AXButton", "Send").unwrap(), "Re: Q3"), Some("send"));
+        assert_eq!(press_class(&t("AXButton", "Move to Trash").unwrap(), "Downloads"), Some("delete"));
+        assert_eq!(press_class(&t("AXButton", "Place Order").unwrap(), "Cart"), Some("pay"));
+        assert_eq!(press_class(&t("AXButton", "OK").unwrap(), "Delete 3 items?"), Some("delete"));
+        assert_eq!(press_class(&t("AXButton", "Bold").unwrap(), "Send money"), None);
+        assert_eq!(press_class(&t("AXTextField", "Send to").unwrap(), "Mail"), None);
+        assert_eq!(key_class("cmd+return"), Some("send"));
+        assert_eq!(key_class("cmd+delete"), Some("delete"));
+        assert_eq!(key_class("cmd+n"), None);
     }
 }

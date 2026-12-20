@@ -579,9 +579,10 @@ final class ChoiceCard {
         daemon.send(["type": "choice", "id": id, "ok": ok])
     }
 
-    /// Takes the card down without answering: the daemon already has its answer (a spoken yes or no).
-    func dismiss() {
-        guard currentId != nil else { return }
+    /// Takes the card `id` down without answering: the daemon already has its answer (a spoken yes or no, or the task
+    /// ended). Any other card stays.
+    func dismiss(id: String) {
+        guard currentId == id else { return }
         currentId = nil
         gen += 1
         removeKeys()

@@ -87,6 +87,8 @@ enum Ev {
     AgentJobDone(String, Result<agents::Done, String>),
     /// `robin-history refresh` ended: its exit code and when it started.
     HistoryDone(Option<i32>, f64),
+    /// `graph.json` read and parsed on a worker thread (None: unreadable, the loaded graph stays).
+    HistoryLoaded(Option<history::Loaded>),
     /// Explain tours (docs/TEACH.md section 9): the code to explain, found off the loop.
     ExplainFound(Result<Found, String>),
     /// A code map job (docs/JOBS.md): Codex's events so far, then its verified map (or why not).
@@ -210,13 +212,23 @@ impl Brains {
         self.busy() || self.cards_up().besides(me)
     }
 
+    /// When `graph.json` changed (a refresh replaced it), reads and parses it on a worker thread: the result comes back
+    /// as `Ev::HistoryLoaded` (history.rs `changed`, `read`, `install`).
+    fn history_poll(&mut self, now: f64, force: bool) {
+        if let Some(dir) = self.history.as_mut().and_then(|h| h.changed(now, force)) {
+            let tx = self.ev_tx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(Ev::HistoryLoaded(History::read(&dir)));
+            });
+        }
+    }
+
     /// History facts for a model prompt that names known people, organisations or projects (history.rs), and the
     /// audit record of how many (never which).
     fn history_context(&mut self, text: &str, queue: &mut std::collections::VecDeque<Out>) -> Option<String> {
-        let h = self.history.as_mut()?;
         let now = now_ms();
-        self.names_dirty |= h.reload_if_changed(now, false);
-        let c = h.context(text)?;
+        self.history_poll(now, false);
+        let c = self.history.as_ref()?.context(text)?;
         let n = c.lines().filter(|l| l.starts_with("- ")).count();
         eprintln!("robind: history context facts={n}");
         queue.push_back(Out::Audit(serde_json::json!({"t": now, "kind": "history", "event": "context", "counts": {"facts": n}, "ms": 0, "ok": true})));
@@ -1595,10 +1607,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Out::History(h) => {
                     let now = now_ms();
+                    b.history_poll(now, false);
                     let text = match (h, b.history.as_mut()) {
                         (_, None) => "Your history is not available in this run.".to_string(),
                         (history::Hook::Ask { name }, Some(hi)) => {
-                            b.names_dirty |= hi.reload_if_changed(now, false);
                             let talked = b.contacts.as_ref().and_then(|c| c.last_talked(&name));
                             let (text, facts) = hi.card(&name, talked);
                             eprintln!("robind: history ask facts={facts}");
@@ -1844,9 +1856,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         engine.set_last_task_end(b.hands.last_ended_at());
         engine.set_front_app(b.front.as_deref());
         // The history graph is reloaded when a refresh replaced it (its mtime, checked at most once a minute).
-        if let Some(h) = b.history.as_mut() {
-            b.names_dirty |= h.reload_if_changed(now_ms(), false);
-        }
+        b.history_poll(now_ms(), false);
         if std::mem::take(&mut b.names_dirty) {
             engine.set_known_names(b.contacts.as_ref().map(Contacts::names).unwrap_or_default());
             engine.set_history_names(b.history.as_ref().map(History::names).unwrap_or_default());
@@ -2097,16 +2107,30 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             let _ = tx.send(Ev::AgentEventLive(e, live));
                         });
                     }
+                    Ev::HistoryLoaded(l) => {
+                        if let Some(h) = b.history.as_mut() {
+                            match l {
+                                Some(l) => {
+                                    h.install(l);
+                                    b.names_dirty = true;
+                                    eprintln!("robind: history loaded entities={} relations={}", h.len(), h.relations());
+                                }
+                                None => h.load_failed(),
+                            }
+                        }
+                    }
                     Ev::HistoryDone(code, t0) => {
                         b.history_job = None;
                         let now = now_ms();
                         let st = b.history.as_ref().and_then(|h| history_build::read_status(h.dir()));
                         let failed = st.as_ref().and_then(|s| s["notes"]["failed"].as_u64()).unwrap_or(0);
                         let done = history_build::Done::from_code(code);
-                        let text = match (b.history.as_mut(), done) {
-                            (Some(h), history_build::Done::Ok | history_build::Done::Partial) => {
-                                b.names_dirty |= h.reload_if_changed(now, true);
-                                let mut t = format!("History updated: {} entities, {} relations.", h.len(), h.relations());
+                        let text = match (b.history.is_some(), done) {
+                            (true, history_build::Done::Ok | history_build::Done::Partial) => {
+                                // The new graph loads off the loop (Ev::HistoryLoaded); the card counts from status.json.
+                                b.history_poll(now, true);
+                                let n = |k: &str| st.as_ref().and_then(|s| s["after"][k].as_u64()).unwrap_or(0);
+                                let mut t = format!("History updated: {} entities, {} relations.", n("entities"), n("relations"));
                                 if failed > 0 {
                                     t += &format!(" {failed} note{} could not be read and kept their last facts.", if failed == 1 { "" } else { "s" });
                                 }

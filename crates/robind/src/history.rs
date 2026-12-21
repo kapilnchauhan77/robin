@@ -519,18 +519,34 @@ pub struct History {
     forgotten: Vec<String>,
     mtime: Option<std::time::SystemTime>,
     checked: Option<f64>,
+    /// A `read` is under way on a worker thread.
+    loading: bool,
+}
+
+/// `graph.json` as a worker thread read it, for `History::install`.
+pub struct Loaded {
+    graph: Graph,
+    forgotten: Vec<String>,
+    mtime: Option<std::time::SystemTime>,
 }
 
 impl History {
     /// None in an eval (`ROBIN_EVAL=1`) or a run outside the app's own folder: no history in prompts, no refresh.
+    /// Empty until the first `changed`/`read`/`install` round loads `graph.json` off the main loop (H-17).
     pub fn start(record: bool, dir: Option<PathBuf>) -> Option<Self> {
-        dir.filter(|_| record).map(History::open)
+        dir.filter(|_| record).map(History::empty)
     }
 
-    /// Reads `graph.json` (a missing or broken file is an empty graph) without the forgotten names.
+    fn empty(dir: PathBuf) -> Self {
+        History { dir, graph: Graph::default(), index: HashMap::new(), degree: HashMap::new(), forgotten: vec![], mtime: None, checked: None, loading: false }
+    }
+
+    /// Reads `graph.json` now (a missing or broken file is an empty graph), without the forgotten names.
     pub fn open(dir: PathBuf) -> Self {
-        let mut h = History { dir, graph: Graph::default(), index: HashMap::new(), degree: HashMap::new(), forgotten: vec![], mtime: None, checked: None };
-        h.load();
+        let mut h = History::empty(dir);
+        if let Some(l) = History::read(&h.dir) {
+            h.install(l);
+        }
         h
     }
 
@@ -538,14 +554,33 @@ impl History {
         self.dir.join("graph.json")
     }
 
-    fn load(&mut self) {
-        let path = self.path();
-        self.mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
-        let Some(mut g) = fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Graph>(&t).ok()) else { return };
-        self.forgotten = read_forgotten(&self.dir);
-        apply_forgotten(&mut g, &self.forgotten);
-        self.graph = g;
+    /// Reads and parses `graph.json` and `forgotten.json` in `dir` (a worker thread runs this, never the main loop).
+    /// None when the graph cannot be read or parsed: what is loaded stays.
+    pub fn read(dir: &Path) -> Option<Loaded> {
+        let path = dir.join("graph.json");
+        let mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let graph = fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Graph>(&t).ok());
+        Some(Loaded { graph: graph?, forgotten: read_forgotten(dir), mtime })
+    }
+
+    /// Takes a graph `read` loaded: the forgotten names (also any forgotten since it was read) are left out.
+    pub fn install(&mut self, l: Loaded) {
+        self.loading = false;
+        // A forget that rewrote graph.json while this was read is newer, and already in this graph once applied.
+        self.mtime = self.mtime.max(l.mtime);
+        for f in l.forgotten {
+            if !self.forgotten.contains(&f) {
+                self.forgotten.push(f);
+            }
+        }
+        self.graph = l.graph;
+        apply_forgotten(&mut self.graph, &self.forgotten);
         self.reindex();
+    }
+
+    /// A load ended without a graph: the next check may try again.
+    pub fn load_failed(&mut self) {
+        self.loading = false;
     }
 
     fn reindex(&mut self) {
@@ -562,19 +597,20 @@ impl History {
         }
     }
 
-    /// Reloads `graph.json` when its mtime changed, checking at most once a minute (`force` checks now). True when it
-    /// reloaded. A file that vanished keeps the graph in memory (a refresh renames it into place).
-    pub fn reload_if_changed(&mut self, now: f64, force: bool) -> bool {
-        if !force && self.checked.is_some_and(|c| now - c < POLL_MS) {
-            return false;
+    /// Whether `graph.json` changed since it was loaded, checking its mtime at most once a minute (`force` checks now):
+    /// Some(folder) to `read` off the main loop, then `install`. None while a load is under way. A file that vanished
+    /// keeps the graph in memory (a refresh renames it into place).
+    pub fn changed(&mut self, now: f64, force: bool) -> Option<PathBuf> {
+        if self.loading || (!force && self.checked.is_some_and(|c| now - c < POLL_MS)) {
+            return None;
         }
         self.checked = Some(now);
         let m = fs::metadata(self.path()).and_then(|m| m.modified()).ok();
         if m.is_none() || m == self.mtime {
-            return false;
+            return None;
         }
-        self.load();
-        true
+        self.loading = true;
+        Some(self.dir.clone())
     }
 
     pub fn len(&self) -> usize {
@@ -839,6 +875,15 @@ mod tests {
             ],
         }
     }
+    /// The main loop's round: a change found, read (here, not on a thread), installed.
+    fn reload(h: &mut History, now: f64, force: bool) -> bool {
+        let Some(d) = h.changed(now, force) else { return false };
+        match History::read(&d) {
+            Some(l) => h.install(l),
+            None => h.load_failed(),
+        }
+        true
+    }
     fn hist(g: &Graph) -> (tempfile::TempDir, History) {
         let d = tempfile::tempdir().unwrap();
         let dir = d.path().join("h");
@@ -1039,7 +1084,7 @@ mod tests {
         write_private(&dir.join("graph.json"), serde_json::to_string(&g).unwrap().as_bytes()).unwrap();
         let t = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
         fs::File::options().write(true).open(dir.join("graph.json")).unwrap().set_modified(t).unwrap();
-        assert!(h.reload_if_changed(1000.0, true));
+        assert!(reload(&mut h, 1000.0, true));
         assert!(h.find("zara khan").is_some() && h.find("akshay rao").is_none());
         // Contacts reads the same list.
         let c = crate::contacts::Contacts::open(dir.clone());
@@ -1104,27 +1149,55 @@ mod tests {
         assert!(fs::read_to_string(dir.join("graph.json")).unwrap().contains("CrossCheck"));
         assert!(!dir.join("graph.prev.json").exists());
         // Its own write is not a change to reload.
-        assert!(!h.reload_if_changed(1.0, true));
+        assert!(!reload(&mut h, 1.0, true));
         assert!(h.find("crosscheck").is_some());
+    }
+
+    #[test]
+    fn the_graph_loads_off_the_main_loop() {
+        let (d, _) = hist(&sample());
+        let dir = d.path().join("h");
+        // Starting reads nothing: the first check hands the folder to a worker.
+        let mut h = History::start(true, Some(dir.clone())).unwrap();
+        assert_eq!(h.len(), 0);
+        let got = h.changed(0.0, false).unwrap();
+        assert_eq!(got, dir);
+        assert!(h.changed(1.0, true).is_none(), "one load at a time");
+        let l = History::read(&got).unwrap();
+        // A name forgotten while the worker read the file stays forgotten.
+        h.forget("Procys").unwrap();
+        h.install(l);
+        assert_eq!(h.len(), sample().entities.len() - 1);
+        assert!(h.find("procys").is_none() && h.find("akshay rao").is_some());
+        assert!(h.changed(2.0, true).is_none(), "loaded: nothing changed");
+        // A broken file: what is loaded stays, and a later check may try again.
+        fs::write(dir.join("graph.json"), "{not json").unwrap();
+        let t = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        fs::File::options().write(true).open(dir.join("graph.json")).unwrap().set_modified(t).unwrap();
+        let got = h.changed(3.0, true).unwrap();
+        assert!(History::read(&got).is_none());
+        h.load_failed();
+        assert!(h.find("akshay rao").is_some());
+        assert!(h.changed(4.0, true).is_some());
     }
 
     #[test]
     fn reload_is_polled_at_most_once_a_minute() {
         let (d, mut h) = hist(&sample());
         let dir = d.path().join("h");
-        assert!(!h.reload_if_changed(0.0, false), "unchanged");
+        assert!(!reload(&mut h, 0.0, false), "unchanged");
         let mut g = sample();
         g.entities.push(ent("z", "Person", "Zara Khan", "obsidian/z.md"));
         write_private(&dir.join("graph.json"), serde_json::to_string(&g).unwrap().as_bytes()).unwrap();
         let t = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
         fs::File::options().write(true).open(dir.join("graph.json")).unwrap().set_modified(t).unwrap();
-        assert!(!h.reload_if_changed(POLL_MS / 2.0, false), "checked too recently");
+        assert!(!reload(&mut h, POLL_MS / 2.0, false), "checked too recently");
         assert!(h.find("zara khan").is_none());
-        assert!(h.reload_if_changed(POLL_MS + 1.0, false));
+        assert!(reload(&mut h, POLL_MS + 1.0, false));
         assert!(h.find("zara khan").is_some());
         // A vanished file keeps what is loaded.
         fs::remove_file(dir.join("graph.json")).unwrap();
-        assert!(!h.reload_if_changed(3.0 * POLL_MS, false));
+        assert!(!reload(&mut h, 3.0 * POLL_MS, false));
         assert!(h.find("zara khan").is_some());
     }
 }

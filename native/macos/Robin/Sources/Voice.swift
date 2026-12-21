@@ -2,7 +2,7 @@ import AVFoundation
 
 /// Robin's voice, for lesson explanations: robind sends `speak{id,text}` and `speak_stop`, the app answers
 /// `spoke{id,ok}` when an utterance was said (ok) or was stopped or cancelled before its end (not ok). One queue, in the
-/// order robind sent. The microphone stays on: while this plays, and for 400 ms after, every transcript the app sends
+/// order robind sent. The microphone stays on: while this plays, and for 1500 ms after, every transcript the app sends
 /// carries `speaking: true` (Daemon.setSpeaking), so robind can tell Robin's own voice from the user's.
 @MainActor
 final class Voice: NSObject, AVSpeechSynthesizerDelegate {
@@ -61,30 +61,37 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
         daemon.send(["type": "spoke", "id": id, "ok": ok])
     }
 
-    private func started(_ key: ObjectIdentifier) {
-        if queue.contains(where: { ObjectIdentifier($0.utterance) == key }) { daemon.setSpeaking(true) }
+    /// Matched by the utterance object itself: the callback holds it, so a finished utterance's address is never a
+    /// new one's. One that stop() already reported is not in the queue any more and is ignored.
+    private func started(_ u: AVSpeechUtterance) {
+        if queue.contains(where: { $0.utterance === u }) { daemon.setSpeaking(true) }
     }
 
-    /// An utterance that stop() already reported is not in the queue any more.
-    private func ended(_ key: ObjectIdentifier, ok: Bool) {
-        guard let i = queue.firstIndex(where: { ObjectIdentifier($0.utterance) == key }) else { return }
+    private func ended(_ u: AVSpeechUtterance, ok: Bool) {
+        guard let i = queue.firstIndex(where: { $0.utterance === u }) else { return }
         let id = queue.remove(at: i).id
         if queue.isEmpty { daemon.setSpeaking(false) }
         reply(id, ok)
     }
 
     nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, didStart u: AVSpeechUtterance) {
-        let key = ObjectIdentifier(u)
-        DispatchQueue.main.async { MainActor.assumeIsolated { self.started(key) } }
+        let box = UtteranceBox(u)
+        DispatchQueue.main.async { MainActor.assumeIsolated { self.started(box.u) } }
     }
 
     nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, didFinish u: AVSpeechUtterance) {
-        let key = ObjectIdentifier(u)
-        DispatchQueue.main.async { MainActor.assumeIsolated { self.ended(key, ok: true) } }
+        let box = UtteranceBox(u)
+        DispatchQueue.main.async { MainActor.assumeIsolated { self.ended(box.u, ok: true) } }
     }
 
     nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, didCancel u: AVSpeechUtterance) {
-        let key = ObjectIdentifier(u)
-        DispatchQueue.main.async { MainActor.assumeIsolated { self.ended(key, ok: false) } }
+        let box = UtteranceBox(u)
+        DispatchQueue.main.async { MainActor.assumeIsolated { self.ended(box.u, ok: false) } }
     }
+}
+
+/// A strong reference to an utterance, handed from the synthesizer's callback to the main actor (only read there).
+private final class UtteranceBox: @unchecked Sendable {
+    let u: AVSpeechUtterance
+    init(_ u: AVSpeechUtterance) { self.u = u }
 }

@@ -1373,6 +1373,9 @@ impl Teach {
                 if let Some(c) = l.card.take() {
                     out.push(TOut::Send(Outgoing::DismissChoice { id: c }));
                 }
+                if let Some(t) = l.tour.as_mut() {
+                    t.restore_panel(out);
+                }
                 self.begin(now, Event::Answer(text), out);
             }
             // Said while Robin thinks about an answer: speech recognition split a long answer, so this is the rest of
@@ -2126,6 +2129,8 @@ struct Tour {
     /// The repo-relative path in the code panel (C3 opens only this one).
     shown: Option<String>,
     window: Option<Window>,
+    /// A document's lines an answer rests on, shown over the tour's own window until the next step or answer.
+    overlay: Option<Window>,
     /// The last explanation and its question card, for "repeat".
     say: String,
     last_card: Option<String>,
@@ -2139,6 +2144,22 @@ struct Tour {
 impl Tour {
     fn map(&self) -> Option<&crate::codemap::Map> {
         self.map.as_ref()
+    }
+    /// The document lines over the panel go: the tour's own window comes back (or the panel closes).
+    fn restore_panel(&mut self, out: &mut Vec<TOut>) {
+        if self.overlay.take().is_none() {
+            return;
+        }
+        match &self.window {
+            Some(w) => {
+                out.push(TOut::BoardMsg(code_msg(w, &[], self.doc)));
+                self.shown = Some(w.path.clone());
+            }
+            None => {
+                out.push(TOut::BoardMsg(json!({"type": "code", "path": null})));
+                self.shown = None;
+            }
+        }
     }
     fn comp(&self) -> Option<&crate::codemap::Component> {
         let m = self.map()?;
@@ -2339,7 +2360,7 @@ impl Teach {
         l.editor = front.filter(|f| EDITORS.iter().any(|e| e.eq_ignore_ascii_case(f)));
         let mut tour = Tour {
             map: None, root, name, doc, level: Level::Arch, pos: 0, deep: 0, recap: 0, recap_n: 0, tries: 0, drawn: vec![], muted: !voice,
-            shown: None, window: None, say: String::new(), last_card: None, pending: None, recall_retry: false, spoken: 0,
+            shown: None, window: None, overlay: None, say: String::new(), last_card: None, pending: None, recall_retry: false, spoken: 0,
         };
         let components = map.as_ref().map_or(0, |m| m.components.len());
         out.push(TOut::Audit(json!({"t": now, "kind": "teach", "event": "tour_start", "lesson": l.id, "source": if doc { "doc" } else if tour.root.is_some() { "code" } else { "topic" }, "components": components, "cached": cached, "voice": voice})));
@@ -2392,6 +2413,7 @@ impl Teach {
         let Some(l) = self.lesson.as_mut() else { return };
         let board_off = l.board_off;
         let Some(t) = l.tour.as_mut() else { return };
+        t.restore_panel(out);
         t.tries = 0;
         t.recall_retry = false;
         t.pending = None;
@@ -2822,27 +2844,28 @@ impl Teach {
 
     /// "Open in editor" on the code panel (C3): only the file shown now, by the tour's file rules.
     /// Lines of a document an answer rests on ("what does the RCM guide say about …"), in the code panel while a tour
-    /// runs (its board is open). `root`: ~/Robin/docs; the lines must be in the file.
+    /// runs (its board is open), over the tour's own window until the next step or answer. `root`: ~/Robin/docs; the
+    /// lines must be in the file.
     pub fn show_lines(&mut self, root: &std::path::Path, file: &str, a: u32, b: u32) -> Vec<TOut> {
         let Some(l) = self.lesson.as_mut().filter(|l| !l.board_off) else { return vec![] };
         let Some(t) = l.tour.as_mut() else { return vec![] };
         let Some(w) = read_window(root, file, a, b).filter(|w| a >= w.start && b < w.start + w.lines.len() as u32) else { return vec![] };
         let msg = code_msg(&w, &[], true);
         t.shown = Some(w.path.clone());
-        t.window = Some(w);
+        t.overlay = Some(w);
         vec![TOut::BoardMsg(msg)]
     }
 
     fn open_in_editor(&mut self, path: &str, line: u32, out: &mut Vec<TOut>) {
         let Some(l) = self.lesson.as_ref() else { return };
         let Some(t) = l.tour.as_ref() else { return };
-        let (Some(w), Some(shown)) = (t.window.as_ref(), t.shown.as_deref()) else { return };
+        let (Some(w), Some(shown)) = (t.overlay.as_ref().or(t.window.as_ref()), t.shown.as_deref()) else { return };
         if shown != path || w.path != path {
             eprintln!("robind: teach open in editor refused (not the file shown)");
             return;
         }
         let Some(abs) = crate::codemap::repo_file(&w.root, path) else { return };
-        let line = t.window.as_ref().map_or(line, |w| line.clamp(w.start, w.start + w.lines.len().saturating_sub(1) as u32));
+        let line = line.clamp(w.start, w.start + w.lines.len().saturating_sub(1) as u32);
         out.push(TOut::OpenFile { path: abs.to_string_lossy().into_owned(), app: l.editor.clone().unwrap_or_default(), line: Some(line.max(1)) });
     }
 }
@@ -3832,6 +3855,24 @@ mod tests {
         let want = root.join("rcm.md").to_string_lossy().into_owned();
         assert!(matches!(&o[..], [TOut::OpenFile { path, line: Some(5), .. }] if *path == want), "{o:?}");
         assert!(Teach::new().show_lines(&root, "rcm.md", 4, 6).is_empty(), "no tour, no board: nothing");
+    }
+
+    #[test]
+    fn a_documents_lines_over_the_panel_leave_the_tours_own_code_in_place() {
+        let (mut t, o, _d) = tour(false);
+        turn(&mut t, 1.0, &job_id(&o), r#"{"say":"It starts here.","question":"Why here?","expect":"x y z"}"#);
+        let o = t.on_hook(2.0, &Hook::Nav(Nav::Deeper));
+        assert_eq!(msgs(&o)[0]["path"], "src/main.rs");
+        turn(&mut t, 3.0, &job_id(&o), r#"{"say":"run is separate.","question":"Why separate?","expect":"x y z"}"#);
+        let docs = tempfile::tempdir().unwrap();
+        std::fs::write(docs.path().join("rcm.md"), (1..=30).map(|i| format!("Line {i}\n")).collect::<String>()).unwrap();
+        let root = std::fs::canonicalize(docs.path()).unwrap();
+        assert_eq!(msgs(&t.show_lines(&root, "rcm.md", 4, 6))[0]["path"], "rcm.md");
+        // The next answer: the tour's code is back in the panel, and its turn reads that code, not the document.
+        let o = t.on_hook(4.0, &Hook::Answer { text: "to test it".into() });
+        assert_eq!(msgs(&o)[0]["path"], "src/main.rs", "{o:?}");
+        assert!(job_text(&o).contains("<code_content> src/main.rs") && !job_text(&o).contains("rcm.md"));
+        assert!(t.on_hook(6.0, &Hook::OpenInEditor { path: "rcm.md".into(), line: 5 }).is_empty(), "the document is not shown any more");
     }
 
     #[test]

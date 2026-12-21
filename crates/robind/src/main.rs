@@ -1859,7 +1859,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         b.history_poll(now_ms(), false);
         if std::mem::take(&mut b.names_dirty) {
             engine.set_known_names(b.contacts.as_ref().map(Contacts::names).unwrap_or_default());
-            engine.set_history_names(b.history.as_ref().map(History::names).unwrap_or_default());
+            let names = b.history.as_ref().map(History::names).unwrap_or_default();
+            eprintln!("robind: history names={}", names.len());
+            engine.set_history_names(names);
         }
         let alone_at = alone_since.map(|t| t + ALONE_EXIT_MS);
         let strong_idle = b.strong.as_ref().and_then(Pool::idle_deadline);

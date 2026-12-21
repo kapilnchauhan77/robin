@@ -808,8 +808,13 @@ impl Engine {
         // History (history.rs): "Robin, what do you know about X", "who is X" (a known name only), "refresh my history".
         // Never while a task waits for an OK or an answer.
         let hands_free = !matches!(self.hands, crate::hands::Mode::Waiting | crate::hands::Mode::Asking);
-        if t.is_final && !u.acted && !u.about_robin && !self.drawing && self.teach == crate::teach::Mode::Idle && hands_free && wake_rest.is_some() {
-            let cmd = wake_rest.as_deref().unwrap_or("");
+        // In the follow-up window after an answer the name is not needed ("who is Akshay Rao?" right after a card),
+        // as for Look's follow-up questions.
+        let follow_cmd = (wake_rest.is_none() && (u.follow_ok || u.wake_follow)).then(|| norm.clone());
+        if t.is_final && !u.acted && !u.about_robin && !self.drawing && self.teach == crate::teach::Mode::Idle && hands_free
+            && (wake_rest.is_some() || follow_cmd.is_some())
+        {
+            let cmd = wake_rest.as_deref().or(follow_cmd.as_deref()).unwrap_or("");
             // Only names the graph or contacts know (H-7): anything else falls through to Look as before.
             let known: Vec<String> = self.history_names.iter().chain(&self.known_names).cloned().collect();
             let hook = match crate::history::ask(cmd, &known) {
@@ -1823,6 +1828,21 @@ mod tests {
         assert!(hist(&o).is_none() && o.iter().any(|x| matches!(x, Out::Jobs(_))), "{o:?}");
         let o = e.on_transcript(110_000.0, &tr(11, "Robin, what do you know about Notchling?", true, Some(110_000.0), 110_000.0));
         assert_eq!(hist(&o), Some(HH::Ask { name: "Notchling".into() }));
+        // Said with a full stop after the name, as speech often writes it, and with the name split in two.
+        e.set_history_names(vec!["openprovider".into(), "notchling".into()]);
+        let o = e.on_transcript(120_000.0, &tr(12, "Robin. What do you know about Openprovider?", true, Some(120_000.0), 120_000.0));
+        assert!(hist(&o).is_some(), "{o:?}");
+        let o = e.on_transcript(130_000.0, &tr(13, "Robin, what do you know about Open Provider?", true, Some(130_000.0), 130_000.0));
+        assert!(hist(&o).is_some(), "{o:?}");
+        // Live order: a partial with a pause first (Look captures the screen early), then the final.
+        e.set_history_names(vec!["akshay rao".into()]);
+        let _ = e.on_transcript(140_000.0, &tr(14, "Robin who is Akshay", false, Some(140_000.0), 140_000.0));
+        let o = e.on_transcript(140_600.0, &tr(14, "Robin who is Akshay", true, Some(140_000.0), 140_600.0));
+        assert!(hist(&o).is_some(), "{o:?}");
+        // Right after an answer card, without the name (the recogniser often drops the first word).
+        e.follow.touch(150_000.0);
+        let o = e.on_transcript(151_000.0, &tr(15, "Who is Akshay Rao?", true, Some(151_000.0), 151_000.0));
+        assert!(hist(&o).is_some(), "{o:?}");
     }
 
     #[test]

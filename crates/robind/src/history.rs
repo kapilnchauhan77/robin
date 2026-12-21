@@ -487,8 +487,65 @@ pub fn ask(cmd: &str, known: &[String]) -> Option<String> {
     };
     let rest = ALWAYS.iter().find_map(|p| c.strip_prefix(p)).or_else(|| c.strip_prefix("who is ")).or_else(|| c.strip_prefix("whos "))?;
     let n = name(rest)?;
-    let hit = known.iter().any(|k| *k == n || k.split_whitespace().next() == Some(n.as_str()));
-    hit.then_some(n)
+    if known.iter().any(|k| *k == n || k.split_whitespace().next() == Some(n.as_str())) {
+        return Some(n);
+    }
+    // Speech splits or bends names ("open provider", "akshai rao"): one known name that matches with spaces and
+    // punctuation removed, or within one letter in a name of 7 letters or more, is the one meant.
+    let said = squash(&n);
+    let long = said.chars().count() >= 7;
+    let mut close: Vec<String> = known.iter().filter(|k| {
+        let k = squash(k);
+        k == said || (long && near(&k, &said))
+    }).cloned().collect();
+    // A first name heard a letter off ("akshey" for Akshay Rao): the first word of one multi-word name.
+    if close.is_empty() && !n.contains(' ') && said.chars().count() >= 5 {
+        close = known.iter().filter(|k| {
+            let mut w = k.split_whitespace();
+            matches!((w.next(), w.next()), (Some(f), Some(_)) if near(&squash(f), &said))
+        }).cloned().collect();
+        close.sort();
+        close.dedup();
+        if close.len() == 1 {
+            let first = close[0].split_whitespace().next().unwrap_or("").to_string();
+            return Some(first);
+        }
+    }
+    (close.len() == 1).then(|| close[0].clone())
+}
+
+/// Letters and digits only, lower case.
+pub fn squash(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// Edit distance of at most 1.
+fn near(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    if a.len().abs_diff(b.len()) > 1 {
+        return false;
+    }
+    let (mut i, mut j, mut edits) = (0, 0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        edits += 1;
+        if edits > 1 {
+            return false;
+        }
+        match a.len().cmp(&b.len()) {
+            std::cmp::Ordering::Greater => i += 1,
+            std::cmp::Ordering::Less => j += 1,
+            std::cmp::Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    edits + (a.len() - i) + (b.len() - j) <= 1
 }
 
 /// "Robin, refresh my history" (also update, rebuild; "history graph").
@@ -654,6 +711,12 @@ impl History {
         }
         if let Some(c) = self.index.get(&n) {
             return self.best(c);
+        }
+        // "open provider" for Openprovider: one key equal with spaces and punctuation removed.
+        let sq = squash(&n);
+        let same: Vec<&Vec<usize>> = self.index.iter().filter(|(k, _)| squash(k) == sq).map(|(_, v)| v).collect();
+        if same.len() == 1 {
+            return self.best(same[0]);
         }
         let firsts: HashSet<usize> = self
             .index
@@ -905,6 +968,13 @@ mod tests {
         assert_eq!(ask("who is akshay", &known).as_deref(), Some("akshay"), "first word of a known name");
         assert_eq!(ask("who is akshay rao", &known).as_deref(), Some("akshay rao"));
         assert_eq!(ask("who is this", &known), None);
+        let known2 = vec!["akshay rao".to_string(), "openprovider".to_string(), "procys".to_string()];
+        assert_eq!(ask("what do you know about open provider", &known2).as_deref(), Some("openprovider"), "speech splits a name");
+        assert_eq!(ask("who is akshai rao", &known2).as_deref(), Some("akshay rao"), "one letter off in a long name");
+        assert_eq!(ask("who is procis", &known2), None, "too short to guess");
+        assert_eq!(ask("who is akshey", &known2).as_deref(), Some("akshay"), "a first name one letter off");
+        assert_eq!(ask("who is akshey rao", &known2).as_deref(), Some("akshay rao"));
+        assert_eq!(ask("what do you know about open water", &known2), None);
         assert_eq!(ask("who is calling", &known), None, "unknown: stays a screen question");
         assert_eq!(ask("what do you know about this error", &known), None);
         assert!(is_refresh("refresh my history") && is_refresh("update my history graph please") && is_refresh("rebuild your history"));

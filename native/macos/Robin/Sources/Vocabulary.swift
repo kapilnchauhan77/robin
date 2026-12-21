@@ -26,12 +26,34 @@ enum Vocabulary {
                 if seen.insert(name.lowercased()).inserted { out.append(name) }
             }
         }
+        // People, organisations and projects from the history graph (docs/HISTORY.md), best connected first, so
+        // "what do you know about Openprovider" is not heard as "provider". Read when the recogniser starts.
+        for n in historyNames(limit: 120) where seen.insert(n.lowercased()).inserted { out.append(n) }
         for s in sites where seen.insert(s.lowercased()).inserted { out.append(s) }
         // Sites come last in the scan order, so reserve their slots when capping.
         let cap = 300
         if out.count <= cap { return out }
         let tail = Array(out.suffix(sites.count))
         return Array(out.prefix(cap - tail.count)) + tail
+    }
+
+    /// Names of Person, Organisation and Project entities in ~/Robin/history/graph.json, most relations first.
+    static func historyNames(limit: Int) -> [String] {
+        let path = NSHomeDirectory() + "/Robin/history/graph.json"
+        guard let data = FileManager.default.contents(atPath: path),
+              let g = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let ents = g["entities"] as? [[String: Any]] else { return [] }
+        var degree: [String: Int] = [:]
+        for r in (g["relations"] as? [[String: Any]]) ?? [] {
+            for k in ["source_id", "target_id"] { if let id = r[k] as? String { degree[id, default: 0] += 1 } }
+        }
+        let kinds: Set<String> = ["Person", "Organisation", "Project"]
+        let picked = ents.compactMap { e -> (String, Int)? in
+            guard let t = e["type"] as? String, kinds.contains(t), let n = e["name"] as? String,
+                  (2...40).contains(n.count), !n.contains("@") else { return nil }
+            return (n, degree[(e["id"] as? String) ?? ""] ?? 0)
+        }
+        return picked.sorted { $0.1 != $1.1 ? $0.1 > $1.1 : $0.0 < $1.0 }.prefix(limit).map { $0.0 }
     }
 
     static func context() -> AnalysisContext {

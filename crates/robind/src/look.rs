@@ -981,6 +981,8 @@ impl Look {
             r.card_sent = true;
             r.screen = None; // done with the screenshot
             if !say.is_empty() {
+                // Said aloud too unless muted (the daemon drops `an.` speech then, and during a lesson).
+                send(out, Outgoing::Speak { id: format!("an.{}", r.id), text: crate::jobs::speech_text(&say) });
                 send(out, Outgoing::Card { ttl_ms: card_ttl(&say), text: say, error: false });
                 self.answered = true;
             }
@@ -1188,6 +1190,8 @@ mod tests {
         let id = asked(&mut l, 1, "how does this whole codebase work", 0.0);
         let o = l.on_model_done(900.0, &id, 1, Ok(r#"{"marks":[],"say":"It is a Rust daemon.","heavy":{"why":"needs the whole repository","kind":"codemap"}}"#.into()));
         assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Card { text, .. } if text == "It is a Rust daemon.")));
+        // Said aloud as an answer (`an.`), without the word "Robin".
+        assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Speak { id, text } if id.starts_with("an.") && text == "It is a Rust daemon.")), "{o:?}");
         let (q, why, kind, say) = l.take_heavy().unwrap();
         assert_eq!((why.as_str(), kind, say.as_str()), ("needs the whole repository", crate::jobs::Kind::Codemap, "It is a Rust daemon."));
         assert!(q.contains("codebase"));

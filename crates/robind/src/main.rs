@@ -157,6 +157,8 @@ struct Brains {
     /// Teaching mode, and its model turn in flight (to abort on stop or pause).
     teach: Teach,
     teach_job: Option<(String, tokio::task::AbortHandle)>,
+    /// Answers and job news are said aloud ("Robin, quiet" / "Robin, speak"); off while `voice_off` exists.
+    voice_on: bool,
     /// The user's Claude Code and Codex sessions.
     agents: Agents,
     /// Agent runs in flight by job id, aborted when cancelled and at shutdown (which kills each run's process group).
@@ -749,6 +751,19 @@ impl Brains {
     }
 }
 
+/// Present while spoken answers are muted (it outlives a restart).
+fn voice_off_path() -> PathBuf {
+    home_dir().join("Library/Application Support/Robin/voice_off")
+}
+
+/// Speech of an answer (`an.`) or of a job (`jb.`): dropped while muted, and an answer's during a lesson.
+fn speech_muted(m: &robind::ipc::Outgoing, voice_on: bool, lesson: bool) -> bool {
+    match m {
+        robind::ipc::Outgoing::Speak { id, .. } => (!voice_on && (id.starts_with("an.") || id.starts_with("jb."))) || (lesson && id.starts_with("an.")),
+        _ => false,
+    }
+}
+
 fn home_dir() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
 }
@@ -1131,6 +1146,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         agent_runs: Vec::new(),
         jobs: Jobs::new(Some(jobs::history_path(&home_dir()))), job_runs: Vec::new(), recent: codemap::Recent::default(), speech: Default::default(), screen: Default::default(), next_job: 0,
         explain_glance: None, explain_card: None, folders: vec![], eval: eval_mode,
+        voice_on: !voice_off_path().exists(),
     };
     eprintln!("robind: contacts {}", b.contacts.as_ref().map_or(0, Contacts::len));
     eprintln!("robind: history {}", b.history.as_ref().map_or(0, History::len));
@@ -1513,6 +1529,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("robind: diagram request words={}", text.split_whitespace().count());
                     let _ = dg.tx.send(DgIn::Request { text, speech_end });
                 }
+                Out::Send(m) if speech_muted(&m, b.voice_on, b.teach.active()) => {}
+                Out::Voice(on) => {
+                    b.voice_on = on;
+                    let p = voice_off_path();
+                    let r = if on { std::fs::remove_file(&p).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }) } else { std::fs::write(&p, b"") };
+                    if let Err(e) = r {
+                        eprintln!("robind: voice_off write failed kind={:?}", e.kind());
+                    }
+                    eprintln!("robind: voice on={on}");
+                    let text = if on && b.teach.active() {
+                        "I\u{2019}ll say my answers aloud again after the lesson."
+                    } else if on { "I\u{2019}ll say my answers aloud again." } else { "Muted. Say \u{201c}Robin, speak\u{201d} to hear my answers again." };
+                    queue.push_back(Out::Send(robind::ipc::Outgoing::Card { text: text.into(), ttl_ms: 5000, error: false }));
+                }
                 Out::Send(m) => {
                     b.speech.sent(&m);
                     b.screen.sent(now_ms(), &m);
@@ -1614,6 +1644,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             let talked = b.contacts.as_ref().and_then(|c| c.last_talked(&name));
                             let (text, facts) = hi.card(&name, talked);
                             eprintln!("robind: history ask facts={facts}");
+                            if facts > 0 {
+                                queue.push_back(Out::Send(robind::ipc::Outgoing::Speak { id: format!("an.h{}", (now as u64) % 1_000_000), text: jobs::speech_text(&text) }));
+                            }
                             queue.push_back(Out::Audit(serde_json::json!({"t": now, "kind": "history", "event": "ask", "counts": {"facts": facts}, "ms": (now_ms() - now).round(), "ok": facts > 0})));
                             text
                         }
@@ -2247,6 +2280,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 eprintln!("robind: spoke {id} ok={ok}");
                                 if let Some(text) = b.speech.done(&id) {
                                     engine.spoke(now, &text);
+                                    // A spoken answer used up some of the follow-up window: it runs from the speech's end.
+                                    if id.starts_with("an.") {
+                                        engine.answer_spoken(now);
+                                    }
                                 }
                                 let r = b.teach.on_spoke(now, &id);
                                 teach_outs(&mut b, r, &dg)
@@ -2567,4 +2604,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let _ = std::fs::remove_file(&socket_path);
     drop(lock);
     Ok(())
+}
+
+#[cfg(test)]
+mod voice_tests {
+    use super::speech_muted;
+    use robind::ipc::Outgoing;
+
+    #[test]
+    fn muted_drops_answer_and_job_speech_and_a_lesson_drops_answer_speech_only() {
+        let sp = |id: &str| Outgoing::Speak { id: id.into(), text: "x".into() };
+        assert!(!speech_muted(&sp("an.3"), true, false));
+        assert!(speech_muted(&sp("an.3"), false, false));
+        assert!(speech_muted(&sp("jb.s1"), false, false));
+        assert!(!speech_muted(&sp("l1.s3"), false, false), "a tour has its own mute");
+        assert!(speech_muted(&sp("an.h1"), true, true));
+        assert!(!speech_muted(&sp("jb.s1"), true, true));
+        assert!(!speech_muted(&Outgoing::SpeakStop, false, true));
+    }
 }

@@ -71,6 +71,8 @@ pub enum Out {
     History(crate::history::Hook),
     /// Jobs (jobs.rs): "Robin, how's the job going?", "Robin, cancel the job".
     Jobs(crate::jobs::Hook),
+    /// "Robin, quiet" (false) / "Robin, speak" (true): whether answers and job news are said aloud. A tour has its own.
+    Voice(bool),
 }
 
 struct Utt {
@@ -710,6 +712,22 @@ impl Engine {
         if u.closed {
             return out;
         }
+        // "Robin, quiet" / "Robin, speak": spoken answers off or on. A tour's own "quiet" mutes only the tour.
+        if t.is_final && !u.acted && !u.about_robin && !self.tour {
+            let said = wake_rest.clone().or_else(|| u.wake_follow.then(|| norm.clone()));
+            if let Some(on) = said.as_deref().and_then(voice_cmd) {
+                u.acted = true;
+                u.for_robin = true;
+                u.final_seen = true;
+                self.idle_at = None;
+                if !on {
+                    out.push(Out::Send(Outgoing::SpeakStop));
+                }
+                out.push(Out::Voice(on));
+                self.close_utt(now, &mut out);
+                return out;
+            }
+        }
         // Jobs (jobs.rs, docs/JOBS.md): "Robin, how's the job going?", "Robin, cancel the job". With the wake word; the
         // general ones ("status", "what are you working on") only while a job runs.
         if t.is_final && !u.acted && !u.about_robin && (wake_rest.is_some() || u.wake_follow) {
@@ -1319,6 +1337,11 @@ impl Engine {
         self.spoken = Some((word_pairs(text), now));
     }
 
+    /// A spoken answer ended: the follow-up window ("and the other one?") runs from now.
+    pub fn answer_spoken(&mut self, now: f64) {
+        self.follow.touch(now);
+    }
+
     fn remember_echo(&mut self, utt: i64) {
         if !self.echo_utts.contains(&utt) {
             self.echo_utts.push(utt);
@@ -1419,12 +1442,28 @@ impl Engine {
     }
 }
 
+/// What follows the wake word to turn spoken answers off (false) or on (true).
+pub fn voice_cmd(rest: &str) -> Option<bool> {
+    match normalize(rest).as_str() {
+        "quiet" | "be quiet" | "shush" | "silence" | "mute" | "dont talk" | "no voice" | "voice off" => Some(false),
+        "speak" | "talk" | "unmute" | "speak up" | "talk to me" | "you can talk" | "voice on" | "speak again" | "talk again" => {
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
 /// Said with the wake word while Robin speaks: "stop" and "quiet" stop the speech ("quiet" mutes the tour), "pause",
 /// "skip" and "next" also stop it and act on the lesson. Anything else: None (ignored).
 fn speaking_control(rest: &str, mode: crate::teach::Mode, tour: bool) -> Option<Vec<Out>> {
     use crate::teach::{Hook as TH, Mode as TM, Nav};
     let lesson = mode != TM::Idle;
-    let then = match normalize(rest).as_str() {
+    let cmd = normalize(rest);
+    // Outside a tour "quiet" mutes spoken answers.
+    if !tour && voice_cmd(&cmd) == Some(false) {
+        return Some(vec![Out::Send(Outgoing::SpeakStop), Out::Voice(false)]);
+    }
+    let then = match cmd.as_str() {
         "stop" | "stop talking" | "stop it" => None,
         "quiet" | "be quiet" | "shush" | "silence" | "mute" => tour.then_some(TH::Nav(Nav::Quiet)),
         "pause" | "pause the lesson" => lesson.then_some(TH::Pause),
@@ -2934,6 +2973,45 @@ mod tests {
         // Not touring: "next" is an answer.
         e.set_tour(false);
         assert!(matches!(teach_hooks(&e.on_transcript(11_000.0, &tr(12, "Next.", true, Some(11_000.0), 11_000.0)))[..], [T::Answer { .. }]));
+    }
+
+    #[test]
+    fn quiet_and_speak_turn_spoken_answers_off_and_on_outside_a_tour() {
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "Robin, quiet.", true, Some(0.0), 0.0));
+        assert_eq!(o.iter().filter(|x| matches!(x, Out::Send(Outgoing::SpeakStop) | Out::Voice(_))).collect::<Vec<_>>(), vec![&Out::Send(Outgoing::SpeakStop), &Out::Voice(false)]);
+        assert!(!o.iter().any(|x| matches!(x, Out::Look(_))), "not a screen question: {o:?}");
+        let o = e.on_transcript(1000.0, &tr(2, "Robin, speak.", true, Some(1000.0), 1000.0));
+        assert!(o.contains(&Out::Voice(true)) && !o.contains(&Out::Send(Outgoing::SpeakStop)), "{o:?}");
+        // Without the wake word it is talk, not a command.
+        assert!(!e.on_transcript(20_000.0, &tr(3, "Be quiet.", true, Some(20_000.0), 20_000.0)).iter().any(|x| matches!(x, Out::Voice(_))));
+        // During a tour "quiet" is the tour's own mute.
+        e.set_teach(crate::teach::Mode::Thinking);
+        e.set_tour(true);
+        let o = e.on_transcript(30_000.0, &tr(4, "Robin, quiet.", true, Some(30_000.0), 30_000.0));
+        assert!(!o.iter().any(|x| matches!(x, Out::Voice(_))) && o.contains(&Out::Teach(crate::teach::Hook::Nav(crate::teach::Nav::Quiet))), "{o:?}");
+        // While an answer is being said (no tour): it stops and mutes; "stop talking" only stops.
+        let sp = |u: i64, text: &str, t: f64| Transcript { speaking: true, ..tr(u, text, true, Some(t), t) };
+        let mut e = eng();
+        assert_eq!(e.on_transcript(0.0, &sp(5, "Robin, mute.", 0.0)), vec![Out::Send(Outgoing::SpeakStop), Out::Voice(false)]);
+        assert_eq!(e.on_transcript(100.0, &sp(6, "Robin, stop talking.", 100.0)), vec![Out::Send(Outgoing::SpeakStop)]);
+        assert_eq!(voice_cmd("Don't talk."), Some(false));
+        // "Stop talking" only ever stops the speech: it never mutes for good.
+        assert_eq!(voice_cmd("stop talking"), None);
+        // "Robin." then "quiet." in the window the bare name opened.
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(7, "Robin.", true, Some(0.0), 0.0));
+        assert!(e.on_transcript(1500.0, &tr(8, "Quiet.", true, Some(1500.0), 1500.0)).contains(&Out::Voice(false)));
+        assert_eq!(voice_cmd("talk to me"), Some(true));
+        assert_eq!(voice_cmd("talk to Prashant"), None);
+    }
+
+    #[test]
+    fn a_spoken_answer_reopens_the_follow_up_window_when_it_ends() {
+        let mut e = eng();
+        e.answer_spoken(50_000.0);
+        assert!(e.follow.is_open(57_000.0));
+        assert!(!e.follow.is_open(59_000.0));
     }
 
     #[test]

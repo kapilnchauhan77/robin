@@ -29,6 +29,16 @@ pub const SHIM: &str = include_str!("../../../tools/history/shim.py");
 /// The OA commit `tools/history/setup.sh` builds; part of each note's cache key.
 pub const OA_COMMIT: &str = include_str!("../../../tools/history/OA_COMMIT");
 pub const LABEL: &str = "com.robin.history";
+/// The model OA's calls go to (through the shim).
+pub const MODEL: &str = "gpt-6.1-terra";
+/// The version of how an OA result becomes a cached part (`oa_part`): raise it when that changes, and every note is
+/// extracted again.
+pub const CONVERT: u32 = 2;
+
+/// What a cached note result depends on besides its text (H-15): OA's commit, the schema, the conversion and the model.
+pub fn salt() -> String {
+    format!("{}|{}|convert{CONVERT}|{MODEL}", OA_COMMIT.trim(), sha(&[SCHEMA]))
+}
 /// The nightly run: 03:30 local time.
 pub const AT: (i64, i64) = (3, 30);
 
@@ -532,22 +542,23 @@ pub fn git_part(root: &Path) -> Result<Part, String> {
     Ok(part)
 }
 
-/// Copies a SQLite database and its WAL files into `tmp` and opens the copy read-only (Apple's file is never locked).
+/// Copies a SQLite database and its write-ahead log into `tmp` and opens the private copy read-write, so SQLite
+/// rebuilds the index and replays the log there (H-12). The live `-shm` index is never copied: it belongs to Apple's
+/// open connections and may not match the copied log. Apple's own files are never opened or locked.
 fn open_copy(db: &Path, tmp: &Path) -> Result<rusqlite::Connection, String> {
     history::private_dir(tmp).map_err(|e| format!("tmp:{:?}", e.kind()))?;
     let name = db.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     fs::copy(db, tmp.join(&name)).map_err(|e| format!("copy:{:?}", e.kind()))?;
-    for ext in ["-wal", "-shm"] {
-        let side = PathBuf::from(format!("{}{ext}", db.display()));
-        if side.exists() {
-            let _ = fs::copy(&side, tmp.join(format!("{name}{ext}")));
-        }
+    let wal = PathBuf::from(format!("{}-wal", db.display()));
+    if wal.exists() {
+        fs::copy(&wal, tmp.join(format!("{name}-wal"))).map_err(|e| format!("copy:{:?}", e.kind()))?;
     }
-    rusqlite::Connection::open_with_flags(tmp.join(&name), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|_| "open".to_string())
+    rusqlite::Connection::open_with_flags(tmp.join(&name), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(|_| "open".to_string())
 }
 
-/// Calendar items of every calendar but holiday ones: the title, the date and the place.
-pub fn calendar_part(db: &Path, tmp: &Path) -> Result<Part, String> {
+/// Calendar items of every calendar but holiday ones: the title, the date and the place. The date is local
+/// (`offset`: seconds east of UTC at a unix time), so an evening event is not dated the next day (H-16).
+pub fn calendar_part(db: &Path, tmp: &Path, offset: impl Fn(i64) -> i64) -> Result<Part, String> {
     let c = open_copy(db, tmp)?;
     let mut st = c
         .prepare(
@@ -561,7 +572,7 @@ pub fn calendar_part(db: &Path, tmp: &Path) -> Result<Part, String> {
     let mut part = Part::default();
     let mut seen = HashSet::new();
     for (summary, start, loc) in rows.flatten() {
-        let date = start.map(|s| crate::contacts::date(s as i64 + 978_307_200));
+        let date = start.map(|s| s as i64 + 978_307_200).map(|t| crate::contacts::date(t + offset(t)));
         if !seen.insert((summary.clone(), date.clone())) {
             continue;
         }
@@ -828,6 +839,7 @@ pub fn run_oa(oa: &Path, run: &Path, shim_cache: &Path, notes: &[(String, String
         .env("SHIM_PORT_FILE", &port_file)
         .env("SHIM_CACHE", shim_cache)
         .env("SHIM_CWD", run)
+        .env("SHIM_MODEL", MODEL)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null()),
@@ -849,7 +861,7 @@ pub fn run_oa(oa: &Path, run: &Path, shim_cache: &Path, notes: &[(String, String
         "[limits]\nmax_concurrent_ai_calls = 3\nmax_concurrent_requests = 3\nmax_concurrent_jobs = 3\n\n[provider]\ndefault_provider = \"shim\"\n\n\
          [provider.openrouter]\nbase_url = \"http://127.0.0.1:9/disabled\"\napi_key_env = \"OA_NO_OPENROUTER_KEY\"\ndecisions_enabled = false\n\n\
          [[providers]]\nname = \"shim\"\nkind = \"openai_compatible\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\napi_key_env = \"SHIM_TOKEN\"\n\
-         text_model = \"gpt-6.1-terra\"\ntimeout_secs = 300\nmax_retries = 1\n"
+         text_model = \"{MODEL}\"\ntimeout_secs = 300\nmax_retries = 1\n"
     );
     if write_private(&run.join("oa.toml"), toml.as_bytes()).is_err() {
         return fail("run_dir");
@@ -1054,10 +1066,10 @@ pub fn refresh(paths: &Paths, cfg: &Config, extract: &mut Extract) -> Result<Val
     };
     add("git", source(&paths.cache, "git", git_part(&cfg.repos)), &mut parts);
     let cal = paths.home.join("Library/Group Containers/group.com.apple.calendar/Calendar.sqlitedb");
-    add("calendar", source(&paths.cache, "calendar", calendar_part(&cal, &tmp.join("cal"))), &mut parts);
+    add("calendar", source(&paths.cache, "calendar", calendar_part(&cal, &tmp.join("cal"), |t| crate::proactive::local_offset_secs(t) as i64)), &mut parts);
     add("contacts", source(&paths.cache, "contacts", contacts_part(&paths.home.join("Library/Application Support/AddressBook"), &tmp.join("ab"))), &mut parts);
     let _ = fs::remove_dir_all(&tmp);
-    let salt = format!("{}|{}", OA_COMMIT.trim(), sha(&[SCHEMA]));
+    let salt = salt();
     // Hex: titles, times and attendees offline; the text only with `hex: model`.
     let mut hex_stats = None;
     match find_hex() {
@@ -1124,6 +1136,18 @@ pub fn read_status(out: &Path) -> Option<Value> {
 /// The refresh card's estimate: the last run's length in whole minutes (at least 1), or None before the first run.
 pub fn eta_min(out: &Path) -> Option<u64> {
     read_status(out).and_then(|s| s["ms"].as_u64()).map(|ms| ms.div_ceil(60_000).max(1))
+}
+
+/// Writes the launchd agent's plist and creates `~/Robin/history` (0700) first, where launchd opens its log: a missing
+/// folder would fail every run (H-13). Returns the plist's path.
+pub fn write_agent(home: &Path, exe: &Path, path_env: &str) -> std::io::Result<PathBuf> {
+    history::private_dir(&Paths::for_home(home).out)?;
+    let dest = home.join("Library/LaunchAgents").join(format!("{LABEL}.plist"));
+    if let Some(d) = dest.parent() {
+        fs::create_dir_all(d)?;
+    }
+    fs::write(&dest, plist(exe, home, path_env))?;
+    Ok(dest)
 }
 
 /// The launchd agent: 03:30 daily, never at login, low priority.
@@ -1412,6 +1436,61 @@ mod tests {
             assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 128 + libc::SIGTERM, "{status}");
             assert!(gone(g), "the child group died with it");
         }
+    }
+
+    #[test]
+    fn calendar_reads_the_log_from_a_private_copy_and_dates_are_local() {
+        let d = tempfile::tempdir().unwrap();
+        let live = d.path().join("live");
+        fs::create_dir_all(&live).unwrap();
+        let db = live.join("Calendar.sqlitedb");
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute_batch(
+            "pragma journal_mode=wal; pragma wal_autocheckpoint=0;
+             create table Calendar (title text); create table Location (title text);
+             create table CalendarItem (summary text, start_date real, calendar_id integer, location_id integer);
+             insert into Calendar (rowid, title) values (1, 'Work'), (2, 'Indian Holidays');
+             insert into Location (rowid, title) values (1, 'Procys office');",
+        )
+        .unwrap();
+        // 2026-12-21 20:00 UTC is 2026-12-22 01:30 in India: still uncheckpointed, so only in the log.
+        c.execute_batch("insert into CalendarItem values ('Planning', 819576000, 1, 1), ('Christmas', 819576000, 2, null);").unwrap();
+        // The copy Robin sees: the file and its log, then Apple writes again before the index is copied, so the index
+        // describes a longer log than the one copied.
+        let src = d.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::copy(&db, src.join("Calendar.sqlitedb")).unwrap();
+        fs::copy(live.join("Calendar.sqlitedb-wal"), src.join("Calendar.sqlitedb-wal")).unwrap();
+        for i in 0..50 {
+            c.execute("insert into CalendarItem values (?1, 819576000, 1, null)", [format!("Later {i}")]).unwrap();
+        }
+        let newer_shm = fs::read(live.join("Calendar.sqlitedb-shm")).unwrap();
+        fs::write(src.join("Calendar.sqlitedb-shm"), &newer_shm).unwrap();
+        drop(c);
+        let ist = |_: i64| 19_800;
+        let p = calendar_part(&src.join("Calendar.sqlitedb"), &d.path().join("tmp"), ist).unwrap();
+        let ev: Vec<(&str, Option<&str>)> = p.graph.entities.iter().filter(|e| e.kind == "Event").map(|e| (e.name.as_str(), e.properties.get("date").and_then(Value::as_str))).collect();
+        assert_eq!(ev, vec![("Planning", Some("2026-12-22"))], "holidays skipped, the local date");
+        assert!(p.graph.entities.iter().any(|e| e.kind == "Place" && e.name == "Procys office"));
+        assert_eq!(fs::read(src.join("Calendar.sqlitedb-shm")).unwrap(), newer_shm, "the source is never touched");
+    }
+
+    #[test]
+    fn install_creates_the_private_history_folder_first() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let dest = write_agent(d.path(), Path::new("/Applications/Robin.app/Contents/MacOS/robin-history"), "/usr/bin:/bin").unwrap();
+        assert_eq!(dest, d.path().join("Library/LaunchAgents/com.robin.history.plist"));
+        let out = d.path().join("Robin/history");
+        assert_eq!(fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(fs::read_to_string(&dest).unwrap().contains(&out.join("refresh.log").display().to_string()), "launchd logs there");
+    }
+
+    #[test]
+    fn the_cache_key_changes_with_the_conversion_and_the_model() {
+        let s = salt();
+        assert!(s.starts_with(OA_COMMIT.trim()));
+        assert!(s.contains(&format!("convert{CONVERT}")) && s.ends_with(MODEL), "{s}");
     }
 
     #[test]

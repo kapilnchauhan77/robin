@@ -79,10 +79,7 @@ fn install(dry: bool) -> ExitCode {
         println!("Would write {}:\n{plist}\nThen run:\n  launchctl bootout {}/{} (if loaded)\n  {bootstrap}", dest.display(), domain(), hb::LABEL);
         return ExitCode::SUCCESS;
     }
-    if let Some(d) = dest.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    if let Err(e) = std::fs::write(&dest, plist) {
+    if let Err(e) = hb::write_agent(&h, &exe, &path_env) {
         eprintln!("robin-history: cannot write the plist ({:?})", e.kind());
         return ExitCode::from(1);
     }

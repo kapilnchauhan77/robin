@@ -755,11 +755,48 @@ pub fn front_root(doc: Option<&str>, title: Option<&str>, folders: &[(PathBuf, b
     found
 }
 
-/// The project a heavy request's words name ("explain how notchling works"): the longest run of 1 to 3 of its words
-/// that is a project folder's name ([`candidates`]). None: the project in front.
-pub fn named_in(goal: &str, folders: &[(PathBuf, bool)], home: &Path) -> Option<String> {
-    let w: Vec<String> = folder_words(goal).into_iter().filter(|w| !matches!(w.as_str(), "the" | "my" | "code" | "project" | "repo" | "codebase")).collect();
-    (1..=3.min(w.len())).rev().find_map(|n| w.windows(n).map(|p| p.join(" ")).find(|name| !candidates(name, folders, home).is_empty()))
+/// Words that are also common folder names: alone and not framed as a name, they are asked about.
+const COMMON: &[&str] = &[
+    "work", "app", "apps", "api", "test", "tests", "notes", "docs", "web", "site", "server", "client", "data", "core", "main", "tools",
+    "utils", "lib", "demo", "scripts", "config", "home", "old", "new", "backend", "frontend", "mobile", "admin", "dashboard", "blog",
+    "website", "bot", "cli", "ui", "src", "code", "projects", "stuff", "misc", "temp", "tmp", "archive", "play", "playground", "sandbox",
+];
+
+/// The project a heavy request's words name: the longest run of 1 to 3 of its words that is a project folder's name
+/// ([`candidates`]). Sure (`true`) when framed as a name ("the X code / project / repo", "X project", "how X works",
+/// "how does X work", "X's code") or not a common word; a lone common word ("work", "api", "notes") otherwise is not
+/// sure, and the caller asks. None: the project in front.
+pub fn named_in(goal: &str, folders: &[(PathBuf, bool)], home: &Path) -> Option<(String, bool)> {
+    const FILLER: &[&str] = &["the", "my", "code", "project", "repo", "codebase"];
+    let w = folder_words(goal);
+    let at = |i: usize| w.get(i).map(String::as_str).unwrap_or("");
+    let mut unframed: Option<(String, bool)> = None;
+    for n in (1..=3.min(w.len())).rev() {
+        for i in 0..=w.len() - n {
+            let part = &w[i..i + n];
+            if part.iter().any(|x| FILLER.contains(&x.as_str())) {
+                continue;
+            }
+            let name = part.join(" ");
+            if candidates(&name, folders, home).is_empty() {
+                continue;
+            }
+            let (before, before2, next, next2) = (if i > 0 { at(i - 1) } else { "" }, if i > 1 { at(i - 2) } else { "" }, at(i + n), at(i + n + 1));
+            let framed = (matches!(before, "the" | "my") && matches!(next, "code" | "project" | "repo" | "codebase"))
+                || matches!(next, "project" | "repo" | "codebase")
+                || (before == "how" && matches!(next, "works" | "work"))
+                || (before2 == "how" && matches!(before, "does" | "do") && matches!(next, "work" | "works"))
+                || (next == "s" && next2 == "code");
+            if framed {
+                return Some((name, true));
+            }
+            if unframed.is_none() {
+                let common = n == 1 && COMMON.contains(&name.as_str());
+                unframed = Some((name, !common));
+            }
+        }
+    }
+    unframed
 }
 
 /// A folder holds this many files at most to be mapped as one project when it is not a git repository.
@@ -1037,10 +1074,20 @@ mod tests {
     #[test]
     fn a_heavy_requests_words_name_a_project_or_none() {
         let home = Path::new("/h");
-        let folders = vec![(PathBuf::from("/h/Desktop/notchling-web"), true), (PathBuf::from("/h/Desktop/notchling"), true), (PathBuf::from("/h/code/api"), true)];
-        assert_eq!(named_in("explain how notchling web works", &folders, home).as_deref(), Some("notchling web"));
-        assert_eq!(named_in("Map the notchling codebase for me", &folders, home).as_deref(), Some("notchling"));
+        let f = |p: &str| (PathBuf::from(p), true);
+        let folders = vec![f("/h/Desktop/notchling-web"), f("/h/Desktop/notchling"), f("/h/code/api"), f("/h/Desktop/work"), f("/h/Documents/notes")];
+        let sure = |n: &str| Some((n.to_string(), true));
+        assert_eq!(named_in("explain how notchling web works", &folders, home), sure("notchling web"));
+        assert_eq!(named_in("Map the notchling codebase for me", &folders, home), sure("notchling"));
+        assert_eq!(named_in("summarise everything in notchling", &folders, home), sure("notchling"), "not a common word");
         assert_eq!(named_in("understand this whole repository", &folders, home), None);
+        // Common words count only when framed as a name.
+        assert_eq!(named_in("explain the work code", &folders, home), sure("work"));
+        assert_eq!(named_in("how does api work", &folders, home), sure("api"));
+        assert_eq!(named_in("walk me through the api project", &folders, home), sure("api"));
+        assert_eq!(named_in("explain work's code", &folders, home), sure("work"));
+        assert_eq!(named_in("explain how all this work fits together", &folders, home), Some(("work".into(), false)));
+        assert_eq!(named_in("summarise my notes on the api", &folders, home), Some(("notes".into(), false)));
     }
 
     #[test]

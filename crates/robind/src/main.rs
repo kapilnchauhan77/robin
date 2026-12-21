@@ -312,14 +312,23 @@ impl Brains {
                 JOut::Continue(jobs::Then::Tour { root, name, doc }) => self.explain_prepare(root, name, doc),
                 JOut::Continue(jobs::Then::Agents) | JOut::Discard(jobs::Then::Agents) => {}
                 JOut::Discard(jobs::Then::Tour { root, doc, .. }) => self.recent.forget(&doc.map_or(root.clone(), |d| root.join(d))),
-                // The project the words name, else the one in front.
+                // The project the words name, else the one in front. A lone common word ("work") asks first: that
+                // project or the one in front (an empty path on the card).
                 JOut::StartHeavy { goal, kind } => match kind {
                     jobs::Kind::Codemap => {
                         if self.folders.is_empty() {
                             self.folders = project_folders(&home_dir());
                         }
-                        let target = codemap::named_in(&goal, &self.folders, &home_dir()).map_or(teach::Target::Front, teach::Target::Named);
-                        res.push(Out::Teach(teach::Hook::Explain { target }));
+                        match codemap::named_in(&goal, &self.folders, &home_dir()) {
+                            Some((name, true)) => res.push(Out::Teach(teach::Hook::Explain { target: teach::Target::Named(name) })),
+                            Some((name, false)) => {
+                                let mut paths: Vec<PathBuf> = codemap::candidates(&name, &self.folders, &home_dir()).into_iter().take(3).collect();
+                                paths.push(PathBuf::new());
+                                let (t, _) = self.explain_found(now_ms(), Ok(Found::Choose(paths, false)));
+                                res.extend(t.into_iter().filter_map(|o| if let TOut::Send(m) = o { Some(Out::Send(m)) } else { None }));
+                            }
+                            None => res.push(Out::Teach(teach::Hook::Explain { target: teach::Target::Front })),
+                        }
                     }
                     _ => {
                         let r = self.agents.research(now_ms(), goal);
@@ -453,7 +462,11 @@ impl Brains {
                 let id = format!("ex.c{}", self.next_job);
                 let options: Vec<String> = paths
                     .iter()
-                    .map(|p| if doc { codemap::doc_title(&folder_name(p)).chars().take(20).collect() } else { agents::short_path(p, &home_dir()) })
+                    .map(|p| match (doc, p.as_os_str().is_empty()) {
+                        (true, _) => codemap::doc_title(&folder_name(p)).chars().take(20).collect(),
+                        (false, true) => "The one in front".into(),
+                        (false, false) => agents::short_path(p, &home_dir()),
+                    })
                     .collect();
                 let mut t = vec![];
                 if let Some((old, _, _)) = self.explain_card.replace((id.clone(), paths, doc)) {
@@ -2201,17 +2214,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     _ if b.explain_card.as_ref().is_some_and(|c| c.0 == id) => {
                                         let (_, paths, doc) = b.explain_card.take().unwrap_or_default();
                                         match option.filter(|_| ok).and_then(|i| paths.get(i)) {
+                                            Some(p) if p.as_os_str().is_empty() => vec![Out::Teach(teach::Hook::Explain { target: teach::Target::Front })],
                                             Some(p) if doc => {
                                                 let (dir, file) = (p.parent().map(PathBuf::from).unwrap_or_default(), folder_name(p));
                                                 b.explain_prepare(dir, codemap::doc_title(&file), Some(file));
+                                                vec![]
                                             }
                                             Some(p) => {
                                                 let name = folder_name(p);
                                                 b.explain_prepare(p.clone(), name, None);
+                                                vec![]
                                             }
-                                            None => {}
+                                            None => vec![],
                                         }
-                                        vec![]
                                     }
                                     _ if b.teach.owns(&id) => {
                                         let r = b.teach.on_choice(now, &id, ok, option, text.as_deref(), why.as_deref());

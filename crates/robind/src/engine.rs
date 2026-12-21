@@ -1813,6 +1813,16 @@ mod tests {
         e.set_known_names(vec!["prashant".into()]);
         let o = e.on_transcript(80_000.0, &tr(8, "Robin, what do you know about Prashant?", true, Some(80_000.0), 80_000.0));
         assert_eq!(hist(&o), Some(HH::Ask { name: "Prashant".into() }));
+        // Beside main's hooks: a project tour and job status keep their words, a project's history is history's.
+        e.set_project_names(vec!["notchling".into()]);
+        e.set_history_names(vec!["notchling".into()]);
+        e.set_jobs(true);
+        let o = e.on_transcript(90_000.0, &tr(9, "Robin, how does Notchling work?", true, Some(90_000.0), 90_000.0));
+        assert!(hist(&o).is_none() && o.iter().any(|x| matches!(x, Out::Teach(crate::teach::Hook::Explain { .. }))), "{o:?}");
+        let o = e.on_transcript(100_000.0, &tr(10, "Robin, how's the job going?", true, Some(100_000.0), 100_000.0));
+        assert!(hist(&o).is_none() && o.iter().any(|x| matches!(x, Out::Jobs(_))), "{o:?}");
+        let o = e.on_transcript(110_000.0, &tr(11, "Robin, what do you know about Notchling?", true, Some(110_000.0), 110_000.0));
+        assert_eq!(hist(&o), Some(HH::Ask { name: "Notchling".into() }));
     }
 
     #[test]

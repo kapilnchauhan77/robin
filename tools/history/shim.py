@@ -274,6 +274,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if os.path.exists(path):
             with STATS_LOCK:
                 STATS["cache_hits"] += 1
+            # Marks the answer as used in this run: robin-history keeps only those (history_build.rs prune_unused).
+            os.utime(path)
             with open(path) as f:
                 answer = json.load(f)["answer"]
         else:

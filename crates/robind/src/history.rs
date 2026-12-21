@@ -362,12 +362,33 @@ pub fn cleanup(g: &mut Graph, me: &Me) -> Value {
     serde_json::json!({"user_aliases": user_aliases, "cross_type_merged": merged, "topics_dropped": drop.len()})
 }
 
-/// Removes every entity whose name or alias is forgotten, and the relations that touch it. Returns how many went.
+/// An entity's names for forgetting: its keys and its e-mail address (normalised).
+fn forget_keys(e: &Entity) -> Vec<String> {
+    let mut k = e.keys();
+    k.extend(e.properties.get("email").and_then(Value::as_str).map(normalize));
+    k
+}
+
+/// Removes every entity whose name, alias or e-mail address is forgotten, every Person named only by the first word of
+/// a forgotten full name ("Akshay" for Akshay Rao), and the relations that touch them. Returns how many went.
 pub fn apply_forgotten(g: &mut Graph, forgotten: &[String]) -> usize {
-    let gone: HashSet<String> = g.entities.iter().filter(|e| e.keys().iter().any(|k| forgotten.contains(k))).map(|e| e.id.clone()).collect();
+    let firsts: HashSet<&str> = forgotten.iter().filter(|f| f.split_whitespace().count() >= 2).filter_map(|f| f.split_whitespace().next()).collect();
+    let gone: HashSet<String> = g
+        .entities
+        .iter()
+        .filter(|e| forget_keys(e).iter().any(|k| forgotten.contains(k)) || (e.kind == "Person" && firsts.contains(normalize(&e.name).as_str())))
+        .map(|e| e.id.clone())
+        .collect();
     g.entities.retain(|e| !gone.contains(&e.id));
     g.relations.retain(|r| !gone.contains(&r.source_id) && !gone.contains(&r.target_id));
     gone.len()
+}
+
+/// Whether a held-back item (`held.json`) names a forgotten key, as whole words.
+fn names_any(v: &Value, forgotten: &[String]) -> bool {
+    let t: String = v.to_string().to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+    let t = format!(" {} ", t.split_whitespace().collect::<Vec<_>>().join(" "));
+    forgotten.iter().any(|k| !k.is_empty() && t.contains(&format!(" {k} ")))
 }
 
 /// A relation as words: "works at", "made 35 commits to".
@@ -682,22 +703,75 @@ impl History {
         Some(s)
     }
 
-    /// "Forget X" was confirmed: `forgotten.json` gets the name, and the graph in memory loses it now. Returns how many
-    /// entities went.
-    pub fn forget(&mut self, name: &str) -> std::io::Result<usize> {
-        self.forgotten = add_forgotten(&self.dir, name)?;
+    /// "Forget X" was confirmed: `forgotten.json` gets the name as said and every name, alias and e-mail address of the
+    /// entity it means, the graph in memory loses them now, and so do the files on disk (H-4): `graph.json` is written
+    /// without them, `held.json` without the items naming them, `graph.mermaid` and `SUMMARY.md` again, and
+    /// `graph.prev.json` is deleted. Returns how many entities went.
+    pub fn forget(&mut self, said: &str) -> std::io::Result<usize> {
+        let mut keys = vec![normalize(said)];
+        if let Some(i) = self.find(said) {
+            keys.extend(forget_keys(&self.graph.entities[i]));
+        }
+        for k in keys {
+            self.forgotten = add_forgotten(&self.dir, &k)?;
+        }
         let n = apply_forgotten(&mut self.graph, &self.forgotten);
         self.reindex();
+        self.scrub()?;
         Ok(n)
     }
 
-    /// The number of facts the forget card mentions (0 when the name is unknown here).
-    pub fn known_facts(&self, name: &str) -> usize {
-        self.find(name).filter(|&i| normalize(&self.graph.entities[i].name) == normalize(name) || self.graph.entities[i].keys().contains(&normalize(name))).map_or(0, |i| {
-            let id = &self.graph.entities[i].id;
-            1 + self.graph.relations.iter().filter(|r| r.source_id == *id || r.target_id == *id).count()
-        })
+    fn scrub(&mut self) -> std::io::Result<()> {
+        let path = self.path();
+        if let Some(mut g) = fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Graph>(&t).ok()) {
+            apply_forgotten(&mut g, &self.forgotten);
+            write_private(&path, serde_json::to_string_pretty(&g).unwrap_or_default().as_bytes())?;
+            self.mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
+            if self.dir.join("graph.mermaid").exists() {
+                write_private(&self.dir.join("graph.mermaid"), crate::history_build::mermaid(&g).as_bytes())?;
+            }
+            match crate::history_build::read_status(&self.dir) {
+                Some(st) => write_private(&self.dir.join("SUMMARY.md"), crate::history_build::summary(&st, &g).as_bytes())?,
+                None => {
+                    let _ = fs::remove_file(self.dir.join("SUMMARY.md"));
+                }
+            }
+        }
+        let held = self.dir.join("held.json");
+        if let Some(list) = fs::read_to_string(&held).ok().and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok()) {
+            let keep: Vec<Value> = list.into_iter().filter(|h| !names_any(h, &self.forgotten)).collect();
+            write_private(&held, serde_json::to_string_pretty(&keep).unwrap_or_default().as_bytes())?;
+        }
+        match fs::remove_file(self.dir.join("graph.prev.json")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
     }
+
+    /// The entity "forget X" means (H-3, the same lookup as a question): its name and how many facts (itself and its
+    /// relations) the card mentions. None when the graph does not know it.
+    pub fn resolve(&self, said: &str) -> Option<(String, usize)> {
+        let i = self.find(said)?;
+        let e = &self.graph.entities[i];
+        Some((e.name.clone(), 1 + self.graph.relations.iter().filter(|r| r.source_id == e.id || r.target_id == e.id).count()))
+    }
+}
+
+/// The forget card: the name it shows (the history entity's when the graph knows it) and its text, from what contacts
+/// found (`contact`: name, where seen) and what the graph resolved. None when neither knows the name.
+pub fn forget_card(contact: Option<(String, String)>, graph: Option<(String, usize)>) -> Option<(String, String)> {
+    let (name, from) = match (contact, graph) {
+        (None, None) => return None,
+        (Some(c), None) => c,
+        (None, Some((n, k))) => (n, format!("{k} facts in your history graph")),
+        (Some((c, from)), Some((n, k))) => {
+            let as_ = if normalize(&c) != normalize(&n) { format!(" as {}", one_line(&c, 40)) } else { String::new() };
+            (n, format!("{from}{as_}, and {k} facts in your history graph"))
+        }
+    };
+    let name = one_line(&name, 60);
+    let text = format!("Forget {name} ({from})? Robin will no longer know when you talked or what your notes say about them.");
+    Some((name, text))
 }
 
 #[cfg(test)]
@@ -881,7 +955,7 @@ mod tests {
         let (d, mut h) = hist(&sample());
         let dir = d.path().join("h");
         assert!(h.find("akshay rao").is_some());
-        assert_eq!(h.known_facts("Akshay Rao"), 4);
+        assert_eq!(h.resolve("Akshay Rao"), Some(("Akshay Rao".to_string(), 4)));
         assert_eq!(h.forget("Akshay Rao").unwrap(), 1);
         assert!(h.find("akshay rao").is_none() && h.context("ask Akshay Rao").is_none());
         assert!(!h.names().contains(&"akshay rao".to_string()));
@@ -901,6 +975,64 @@ mod tests {
         assert_eq!(fs::metadata(dir.join("forgotten.json")).unwrap().permissions().mode() & 0o777, 0o600);
         // An eval run has no history.
         assert!(History::start(false, Some(dir)).is_none());
+    }
+
+    #[test]
+    fn forget_resolves_like_a_question_and_takes_every_name() {
+        let mut g = sample();
+        g.entities[1].aliases.push("Akshay R".into());
+        g.entities[1].properties.insert("email".into(), json!("akshay.rao@procys.com"));
+        let (d, mut h) = hist(&g);
+        let dir = d.path().join("h");
+        // "Forget Akshay": the card names the entity the graph means.
+        assert_eq!(h.resolve("akshay"), Some(("Akshay Rao".to_string(), 4)));
+        let (shown, text) = forget_card(None, h.resolve("akshay")).unwrap();
+        assert_eq!(shown, "Akshay Rao");
+        assert!(text.starts_with("Forget Akshay Rao (4 facts in your history graph)?"), "{text}");
+        let (_, text) = forget_card(Some(("Akshay".into(), "seen in Slack".into())), h.resolve("akshay")).unwrap();
+        assert!(text.starts_with("Forget Akshay Rao (seen in Slack as Akshay, and 4 facts"), "{text}");
+        assert_eq!(forget_card(None, None), None);
+        h.forget("akshay").unwrap();
+        let f = read_forgotten(&dir);
+        for k in ["akshay", "akshay rao", "akshay r", "akshayraoprocyscom"] {
+            assert!(f.contains(&k.to_string()), "{k} in {f:?}");
+        }
+        // A later graph that has him under his alias, his address or his first name alone keeps none of them.
+        let mut g2 = sample();
+        g2.entities[1].name = "Akshay R".into();
+        g2.entities.push(ent("a2", "Person", "Akshay", "obsidian/Standup.md"));
+        let mut a3 = ent("a3", "Person", "A. Rao", "macOS Contacts");
+        a3.properties.insert("email".into(), json!("akshay.rao@procys.com"));
+        g2.entities.push(a3);
+        g2.entities.push(ent("a4", "Organisation", "Akshay", "obsidian/x.md"));
+        let gone = apply_forgotten(&mut g2, &f);
+        assert_eq!(gone, 4, "alias, address, first name and the name as said (the Organisation 'Akshay')");
+    }
+
+    #[test]
+    fn forget_rewrites_the_files_on_disk() {
+        let mut g = sample();
+        g.entities.push(ent("a2", "Person", "Akshay", "obsidian/Standup.md"));
+        g.relations.push(rel("r9", "KNOWS", "me", "a2", "obsidian/Standup.md"));
+        let (d, mut h) = hist(&g);
+        let dir = d.path().join("h");
+        let held = json!([{"reason": "evidence_not_found", "candidate": {"name": "Akshay Rao"}}, {"reason": "evidence_not_found", "candidate": {"name": "Procys"}}]);
+        write_private(&dir.join("held.json"), held.to_string().as_bytes()).unwrap();
+        write_private(&dir.join("graph.prev.json"), serde_json::to_string(&g).unwrap().as_bytes()).unwrap();
+        write_private(&dir.join("graph.mermaid"), crate::history_build::mermaid(&g).as_bytes()).unwrap();
+        write_private(&dir.join("status.json"), br#"{"finished": "2026-12-21T03:30:00+05:30", "ok": true}"#).unwrap();
+        write_private(&dir.join("SUMMARY.md"), crate::history_build::summary(&json!({}), &g).as_bytes()).unwrap();
+        assert_eq!(h.forget("Akshay Rao").unwrap(), 2, "Akshay Rao and the first-name-only Akshay");
+        for f in ["graph.json", "held.json", "graph.mermaid", "SUMMARY.md"] {
+            let t = fs::read_to_string(dir.join(f)).unwrap();
+            assert!(!t.to_lowercase().contains("akshay"), "{f}: {t}");
+        }
+        assert!(fs::read_to_string(dir.join("held.json")).unwrap().contains("Procys"));
+        assert!(fs::read_to_string(dir.join("graph.json")).unwrap().contains("CrossCheck"));
+        assert!(!dir.join("graph.prev.json").exists());
+        // Its own write is not a change to reload.
+        assert!(!h.reload_if_changed(1.0, true));
+        assert!(h.find("crosscheck").is_some());
     }
 
     #[test]

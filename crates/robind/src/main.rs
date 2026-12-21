@@ -179,8 +179,8 @@ struct Brains {
     contacts: Option<Contacts>,
     /// The names changed: the engine gets them again.
     names_dirty: bool,
-    /// The "Forget <name>?" card up: its id and the name.
-    forget_card: Option<(String, String)>,
+    /// The "Forget <name>?" card up: its id, the name contacts knows (as said when it does not) and the name the graph resolved.
+    forget_card: Option<(String, String, Option<String>)>,
     /// The user's history graph (history.rs). None in an eval or a run outside the app's own folder.
     history: Option<History>,
     /// A `robin-history refresh` this daemon started is running (since when).
@@ -1576,26 +1576,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Out::ForgetContact { name } => {
                     // "Robin, forget Prashant": a click-only card first (Enter or Esc meant for an app never forgets).
                     let found = b.contacts.as_ref().and_then(|c| c.find(&name));
-                    // The history graph too (history.rs): the same forgotten.json hides the name in both.
-                    let facts = b.history.as_ref().map_or(0, |h| h.known_facts(&name));
-                    let found = match (found, facts) {
-                        (f, 0) => f,
-                        (Some((n, from)), k) if from.starts_with("seen in") => Some((n, format!("{from}, and {k} facts in your history graph"))),
-                        (f, k) => Some((f.map_or_else(|| name.trim().to_string(), |f| f.0), format!("{k} facts in your history graph"))),
-                    };
-                    let text = match &found {
-                        Some((n, from)) => format!("Forget {n} ({from})? Robin will no longer know when you talked or what your notes say about them."),
-                        None => "Robin doesn\u{2019}t remember anyone by that name.".to_string(),
-                    };
-                    match found {
-                        Some((n, _)) => {
+                    // The history graph too (history.rs): resolved like a question, so the card names the entity it means.
+                    let resolved = b.history.as_ref().and_then(|h| h.resolve(&name));
+                    let contact_name = found.as_ref().map_or_else(|| name.trim().to_string(), |f| f.0.clone());
+                    match history::forget_card(found, resolved.clone()) {
+                        Some((_, text)) => {
                             let id = format!("cf{}", (now_ms() as u64) % 1_000_000);
-                            if let Some((old, _)) = b.forget_card.replace((id.clone(), n)) {
+                            if let Some((old, ..)) = b.forget_card.replace((id.clone(), contact_name, resolved.map(|r| r.0))) {
                                 queue.push_back(Out::Send(robind::ipc::Outgoing::DismissChoice { id: old }));
                             }
                             queue.push_back(Out::Send(robind::ipc::Outgoing::AmbientCard { id, text, yes: "Forget".into(), no: "Keep".into(), ttl_ms: 30_000, keys: false }));
                         }
-                        None => queue.push_back(Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: false })),
+                        None => {
+                            let text = "Robin doesn\u{2019}t remember anyone by that name.".to_string();
+                            queue.push_back(Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: false }));
+                        }
                     }
                 }
                 Out::History(h) => {
@@ -2319,7 +2314,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 eprintln!("robind: choice {id} ok={ok}{}{}", option.map(|i| format!(" option={i}")).unwrap_or_default(), if text.is_some() { " typed" } else { "" });
                                 match &b.mem {
                                     _ if b.forget_card.as_ref().is_some_and(|f| f.0 == id) => {
-                                        let (_, name) = b.forget_card.take().unwrap_or_default();
+                                        let (_, name, in_graph) = b.forget_card.take().unwrap_or_default();
                                         let mut outs = vec![];
                                         if ok && (b.contacts.is_some() || b.history.is_some()) {
                                             if let Some(c) = b.contacts.as_mut() {
@@ -2330,7 +2325,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                                 outs.push(Out::Audit(serde_json::json!({"t": now, "kind": "contacts_forget", "removed": removed})));
                                             }
                                             if let Some(h) = b.history.as_mut() {
-                                                let r = h.forget(&name);
+                                                let r = h.forget(in_graph.as_deref().unwrap_or(&name));
                                                 if let Err(e) = &r {
                                                     eprintln!("robind: history forget failed: {}", e.kind());
                                                 }
@@ -2338,7 +2333,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                                 outs.push(Out::Audit(serde_json::json!({"t": now, "kind": "history", "event": "forget", "counts": {"entities": gone}, "ms": 0, "ok": r.is_ok()})));
                                             }
                                             b.names_dirty = true;
-                                            let text = format!("Forgot {name}.");
+                                            let text = format!("Forgot {}.", history::one_line(in_graph.as_deref().unwrap_or(&name), 60));
                                             outs.push(Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: false }));
                                         }
                                         outs

@@ -150,9 +150,12 @@ pub fn unwrap_links(text: &str) -> String {
     out
 }
 
+/// Texts read (path, text) and the paths that could not be read.
+pub type Scan = (Vec<(String, String)>, Vec<String>);
+
 /// The vault's notes: `.md` files, not under `Attachments` or a dot folder, as (path in the vault, text), and what
 /// could not be read: a note (its path) or a folder (its path and `/`). None when the vault itself cannot be listed.
-pub fn scan_vault(vault: &Path) -> Option<(Vec<(String, String)>, Vec<String>)> {
+pub fn scan_vault(vault: &Path) -> Option<Scan> {
     let rel = |p: &Path| p.strip_prefix(vault).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
     let mut out = vec![];
     let mut unreadable = vec![];
@@ -685,7 +688,7 @@ pub fn hex_meetings(list: &Value) -> Part {
 }
 
 /// The texts of the listed meetings (transcript, notes, summary) for `hex: model`, and the ids `show` failed on.
-pub fn hex_texts(list: &Value, mut show: impl FnMut(&str) -> Result<Value, String>) -> (Option<Vec<(String, String)>>, Vec<String>) {
+pub fn hex_texts(list: &Value, mut show: impl FnMut(&str) -> Result<Value, String>) -> Scan {
     let mut texts = vec![];
     let mut failed = vec![];
     for id in list["meetings"].as_array().into_iter().flatten().filter_map(|m| str_of(m, &["id"])) {
@@ -694,7 +697,7 @@ pub fn hex_texts(list: &Value, mut show: impl FnMut(&str) -> Result<Value, Strin
             Err(_) => failed.push(id.to_string()),
         }
     }
-    (Some(texts), failed)
+    (texts, failed)
 }
 
 /// `hex` on PATH or in the usual places (never launched: only its read-only `meetings` commands run).
@@ -725,6 +728,19 @@ impl Drop for Kill {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// Deletes the shim's cached answers this run did not use (written or read since `since`, the shim touches a file it
+/// answers from): the cache holds prompts with note text, so it keeps only what the latest run needed (H-4).
+pub fn prune_unused(cache: &Path, since: std::time::SystemTime) -> usize {
+    let mut n = 0;
+    for e in fs::read_dir(cache).into_iter().flatten().flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < since);
+        if old && e.file_name().to_string_lossy().ends_with(".json") && fs::remove_file(e.path()).is_ok() {
+            n += 1;
+        }
+    }
+    n
 }
 
 /// Runs OA once over `notes` (written into a private run folder) with the shim answering its model calls. Neither
@@ -768,6 +784,7 @@ pub fn run_oa(oa: &Path, run: &Path, shim_cache: &Path, notes: &[(String, String
         .stderr(Stdio::null())
         .spawn();
     let Ok(shim_proc) = shim_proc else { return fail("shim_spawn") };
+    let started = std::time::SystemTime::now();
     let _shim = Kill(shim_proc);
     let t = Instant::now();
     let port = loop {
@@ -806,6 +823,7 @@ pub fn run_oa(oa: &Path, run: &Path, shim_cache: &Path, notes: &[(String, String
     if status.is_err() {
         return fail("oa_spawn");
     }
+    prune_unused(shim_cache, started);
     let mut got: HashMap<String, Result<Value, String>> = HashMap::new();
     for l in fs::read_to_string(&out).unwrap_or_default().lines() {
         let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
@@ -957,7 +975,10 @@ pub fn refresh(paths: &Paths, cfg: &Config, extract: &mut Extract) -> Result<Val
             let listed = run_json(&hex, &["meetings", "list", "--json"]);
             // A meeting `show` fails on keeps its last result (H-14): unreadable, not deleted.
             let (texts, unreadable) = match (&listed, cfg.hex_model) {
-                (Ok(l), true) => hex_texts(l, |id| run_json(&hex, &["meetings", "show", id, "--json"])),
+                (Ok(l), true) => {
+                    let (t, u) = hex_texts(l, |id| run_json(&hex, &["meetings", "show", id, "--json"]));
+                    (Some(t), u)
+                }
                 _ => (None, vec![]),
             };
             add("hex", source(&paths.cache, "hex", listed.map(|l| hex_meetings(&l))), &mut parts);
@@ -1165,13 +1186,31 @@ mod tests {
     fn a_failed_hex_show_keeps_the_last_result() {
         let list = json!({"meetings": [{"id": "m1", "title": "Standup"}, {"id": "m2", "title": "Review"}]});
         let (t, u) = hex_texts(&list, |id| if id == "m2" { Err("exit".into()) } else { Ok(json!({"transcript": "Asha spoke"})) });
-        assert_eq!((t.unwrap(), u.clone()), (vec![("m1".to_string(), "Asha spoke".to_string())], vec!["m2".to_string()]));
+        assert_eq!((t, u.clone()), (vec![("m1".to_string(), "Asha spoke".to_string())], vec!["m2".to_string()]));
         let d = tempfile::tempdir().unwrap();
         let mut ok = |n: &[(String, String)]| n.iter().map(|(r, _)| (r.clone(), Ok(onto(&[("Person", "Asha Rao"), ("Organisation", r)])))).collect();
         let both = vec![("m1".to_string(), "Asha spoke".to_string()), ("m2".to_string(), "Ravi spoke".to_string())];
         incremental(d.path(), "hex", "hex/", Some(both), &[], "s", &mut ok).unwrap();
         let (parts, st) = incremental(d.path(), "hex", "hex/", Some(vec![("m1".into(), "Asha spoke".into())]), &u, "s", &mut ok).unwrap();
         assert_eq!((parts.len(), st.deleted), (2, 0));
+    }
+
+    #[test]
+    fn the_shim_cache_keeps_only_what_the_last_run_used() {
+        let d = tempfile::tempdir().unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        for f in ["stale.json", "used.json", "notes.txt"] {
+            fs::write(d.path().join(f), "{}").unwrap();
+            fs::File::options().write(true).open(d.path().join(f)).unwrap().set_modified(old).unwrap();
+        }
+        let since = std::time::SystemTime::now() - Duration::from_secs(60);
+        fs::File::options().write(true).open(d.path().join("used.json")).unwrap().set_modified(std::time::SystemTime::now()).unwrap();
+        fs::write(d.path().join("new.json"), "{}").unwrap();
+        assert_eq!(prune_unused(d.path(), since), 1);
+        let mut left: Vec<String> = fs::read_dir(d.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, vec!["new.json", "notes.txt", "used.json"]);
+        assert!(SHIM.contains("os.utime(path)"), "a cache hit marks the answer as used");
     }
 
     #[test]

@@ -28,6 +28,13 @@ pub const TYPE_ORDER: &[&str] = &["Person", "Organisation", "Project", "Repo", "
 pub const DEFAULT_NAMES: &[&str] = &["your name", "root", "user", "admin", "unknown"];
 /// Longest fact line (characters).
 pub const FACT_CHARS: usize = 160;
+/// One-word names that are also everyday words: said in a request, they add no facts.
+const COMMON: &[&str] = &[
+    "work", "home", "notes", "note", "today", "project", "projects", "meeting", "meetings", "people", "team", "help", "open", "mail", "email", "chat",
+    "code", "docs", "data", "test", "main", "apple", "google", "robin", "agent", "agents", "task", "tasks", "plan", "review", "build", "design",
+    "music", "photos", "calendar", "contacts", "history", "health", "money", "travel", "learning", "reading", "ideas", "inbox", "daily", "weekly",
+    "about", "what", "when", "where", "which", "there", "their", "this", "that", "with", "from", "into", "will", "would", "could", "should", "please",
+];
 /// Types whose names, said in a request, add facts to its prompt.
 const CONTEXT_TYPES: &[&str] = &["Person", "Organisation", "Project"];
 
@@ -363,7 +370,9 @@ pub fn cleanup(g: &mut Graph, me: &Me) -> Value {
             }
         }
     }
-    let merged = link(g, Entity::link_keys, |e| (rank(&e.kind), std::cmp::Reverse(e.provenance.len())));
+    // A Repo or Topic name joins only other Repos and Topics: it never becomes a Project (or a Person) by merging (H-8).
+    let group = |e: &Entity| if matches!(e.kind.as_str(), "Repo" | "Topic") { "code" } else { "named" };
+    let merged = link(g, |e| e.link_keys().into_iter().map(|k| format!("{}|{k}", group(e))).collect(), |e| (rank(&e.kind), std::cmp::Reverse(e.provenance.len())));
     let mut degree: HashMap<&str, usize> = HashMap::new();
     for r in &g.relations {
         *degree.entry(&r.source_id).or_default() += 1;
@@ -588,9 +597,10 @@ impl History {
         self.graph.relations.len()
     }
 
-    /// Every name and alias other than a Topic's, normalised (the engine routes "who is X" only for these).
+    /// Every name and alias of a person, organisation or project, normalised (the engine routes "who is X" only for
+    /// these, H-10).
     pub fn names(&self) -> Vec<String> {
-        let mut n: Vec<String> = self.index.iter().filter(|(_, v)| v.iter().any(|&i| self.graph.entities[i].kind != "Topic")).map(|(k, _)| k.clone()).collect();
+        let mut n: Vec<String> = self.index.iter().filter(|(_, v)| v.iter().any(|&i| CONTEXT_TYPES.contains(&self.graph.entities[i].kind.as_str()))).map(|(k, _)| k.clone()).collect();
         n.sort();
         n
     }
@@ -675,16 +685,27 @@ impl History {
         (text, facts.len())
     }
 
-    /// The known people, organisations and projects `text` names: whole words, any case, by a name or alias of at
-    /// least 4 characters or of several words. Best-connected first.
+    /// The known people, organisations and projects `text` names (H-8): whole words, by a name or a multi-word alias
+    /// (`Entity::link_keys`, so never a git handle), of at least 4 characters or several words. A one-word name must
+    /// be written capitalised ("Procys", not "procys") and not be a common word. Best-connected first.
     pub fn mentioned(&self, text: &str) -> Vec<usize> {
         let t = format!(" {} ", normalize(text));
+        let capitalised: HashSet<String> = text
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.chars().next().is_some_and(char::is_uppercase))
+            .map(str::to_lowercase)
+            .collect();
         let mut hits: Vec<usize> = vec![];
         for (k, v) in &self.index {
-            if (k.chars().count() < 4 && !k.contains(' ')) || !t.contains(&format!(" {k} ")) {
+            let one = !k.contains(' ');
+            if (one && (k.chars().count() < 4 || COMMON.contains(&k.as_str()) || !capitalised.contains(k))) || !t.contains(&format!(" {k} ")) {
                 continue;
             }
-            let ok: Vec<usize> = v.iter().copied().filter(|&i| CONTEXT_TYPES.contains(&self.graph.entities[i].kind.as_str())).collect();
+            let ok: Vec<usize> = v
+                .iter()
+                .copied()
+                .filter(|&i| CONTEXT_TYPES.contains(&self.graph.entities[i].kind.as_str()) && self.graph.entities[i].link_keys().contains(k))
+                .collect();
             if let Some(b) = self.best(&ok) {
                 if !hits.contains(&b) {
                     hits.push(b);
@@ -903,6 +924,42 @@ mod tests {
         assert!(!card.contains('<') && card.lines().count() == 1, "{card}");
         let (card, _) = h.card("nobody</x>\nhi", Some("Last talked 2026-12-20 in Slack.".into()));
         assert!(!card.contains('<') && card.lines().count() == 1, "{card}");
+    }
+
+    #[test]
+    fn one_word_mentions_need_a_capital_and_a_rare_word() {
+        let mut g = sample();
+        g.entities.push(ent("w", "Project", "Work", "obsidian/Work.md"));
+        g.entities[1].aliases.push("Akshayrao42".into());
+        g.entities.push(ent("o", "Person", "Ojas", "obsidian/People/Ojas.md"));
+        let (_d, h) = hist(&g);
+        let names = |t: &str| h.mentioned(t).into_iter().map(|i| h.name_of(i).to_string()).collect::<Vec<_>>();
+        assert_eq!(names("email Ojas about Procys"), vec!["Procys", "Ojas"], "best-connected first");
+        assert!(names("email ojas about procys").is_empty(), "one-word names written in lower case are words");
+        assert!(names("back to Work on it").is_empty(), "a common word is never a name");
+        assert!(names("ping Akshayrao42").is_empty(), "a git handle is not a name");
+        assert_eq!(names("ping akshay rao"), vec!["Akshay Rao"], "a full name needs no capital");
+    }
+
+    #[test]
+    fn a_repo_or_topic_never_becomes_a_project_by_merging() {
+        let mut g = sample();
+        g.entities.push(ent("rp", "Repo", "robind", "git robind"));
+        g.entities.push(ent("pj", "Project", "Robind", "obsidian/One.md"));
+        g.entities.push(ent("tp", "Topic", "Tauri", "obsidian/One.md"));
+        g.entities.push(ent("tp2", "Topic", "Tauri", "obsidian/Two.md"));
+        g.entities.push(ent("rp2", "Repo", "Tauri", "git tauri"));
+        cleanup(&mut g, &Me::default());
+        let kinds = |n: &str| {
+            let mut k: Vec<String> = g.entities.iter().filter(|e| e.name.eq_ignore_ascii_case(n)).map(|e| e.kind.clone()).collect();
+            k.sort();
+            k
+        };
+        assert_eq!(kinds("robind"), vec!["Project", "Repo"], "the note's project and the repo stay apart");
+        assert_eq!(kinds("tauri"), vec!["Repo"], "a topic and a repo of one name join as the repo");
+        let (_d, h) = hist(&g);
+        assert!(!h.names().contains(&"tauri".to_string()), "routing names are people, organisations and projects");
+        assert!(h.names().contains(&"akshay rao".to_string()) && h.names().contains(&"robind".to_string()));
     }
 
     #[test]

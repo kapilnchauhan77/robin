@@ -272,9 +272,13 @@ impl Board {
         }
     }
 
-    /// Forgets the lesson messages (the lesson ended).
+    /// The lesson ended: open pages close the code panel and the callout, and later pages get neither.
     pub fn clear_sticky(&self) {
-        self.shared.lock().unwrap().sticky.clear();
+        let mut s = self.shared.lock().unwrap();
+        for m in [r#"{"type":"code","path":null}"#, r#"{"type":"callout","node":null,"text":""}"#] {
+            s.clients.retain(|c| c.tx.try_send(Message::text(m)).is_ok());
+        }
+        s.sticky.clear();
     }
 
     pub fn page_count(&self) -> usize {
@@ -547,6 +551,8 @@ mod tests {
         assert!(next(&mut late).await.unwrap().contains("Stores rows"));
         assert_eq!(next(&mut late).await, None);
         board.clear_sticky();
+        assert_eq!(next(&mut late).await.unwrap(), r#"{"type":"code","path":null}"#, "an open page closes the panel");
+        assert_eq!(next(&mut late).await.unwrap(), r#"{"type":"callout","node":null,"text":""}"#, "and the callout");
         let mut last = connect(board.clone(), token, tx).await;
         assert_eq!(next(&mut last).await.unwrap(), r#"{"type":"graph"}"#);
         assert_eq!(next(&mut last).await, None);

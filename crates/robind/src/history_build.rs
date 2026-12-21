@@ -150,15 +150,22 @@ pub fn unwrap_links(text: &str) -> String {
     out
 }
 
-/// The vault's notes: `.md` files, not under `Attachments` or a dot folder, as (path in the vault, text).
-pub fn scan_vault(vault: &Path) -> Option<Vec<(String, String)>> {
-    if !vault.is_dir() {
-        return None;
-    }
+/// The vault's notes: `.md` files, not under `Attachments` or a dot folder, as (path in the vault, text), and what
+/// could not be read: a note (its path) or a folder (its path and `/`). None when the vault itself cannot be listed.
+pub fn scan_vault(vault: &Path) -> Option<(Vec<(String, String)>, Vec<String>)> {
+    let rel = |p: &Path| p.strip_prefix(vault).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
     let mut out = vec![];
+    let mut unreadable = vec![];
     let mut stack = vec![vault.to_path_buf()];
     while let Some(d) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&d) else { continue };
+        let rd = match fs::read_dir(&d) {
+            Ok(rd) => rd,
+            Err(_) if d == vault => return None,
+            Err(_) => {
+                unreadable.push(format!("{}/", rel(&d)));
+                continue;
+            }
+        };
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let Ok(ft) = e.file_type() else { continue };
@@ -171,14 +178,15 @@ pub fn scan_vault(vault: &Path) -> Option<Vec<(String, String)>> {
                     stack.push(p);
                 }
             } else if name.ends_with(".md") {
-                if let (Ok(t), Ok(rel)) = (fs::read_to_string(&p), p.strip_prefix(vault)) {
-                    out.push((rel.to_string_lossy().into_owned(), t));
+                match fs::read_to_string(&p) {
+                    Ok(t) => out.push((rel(&p), t)),
+                    Err(_) => unreadable.push(rel(&p)),
                 }
             }
         }
     }
     out.sort();
-    Some(out)
+    Some((out, unreadable))
 }
 
 fn line_of(text: &str, char_start: u64) -> u64 {
@@ -266,17 +274,18 @@ fn read_json<T: for<'de> Deserialize<'de>>(p: &Path) -> Option<T> {
     fs::read_to_string(p).ok().and_then(|t| serde_json::from_str(&t).ok())
 }
 
-/// The incremental step for one set of texts (`name`: `notes` or `hex`). `texts` None: the folder is not there, so
-/// the last results stand. Otherwise a text whose key (`salt`, path and text) has a cached result reuses it, the rest go
+/// The incremental step for one set of texts (`name`: `notes` or `hex`). `texts` None, or none at all where the last
+/// run had some: the folder is not there (or not readable), so the last results stand. A path in `unreadable` (or under
+/// a folder there, ending in `/`) keeps its last result too: an error is never a deletion. Otherwise a text whose key (`salt`, path and text) has a cached result reuses it, the rest go
 /// to `extract` in one batch, a path that is gone drops out, and cached results no path uses are deleted.
-pub fn incremental(cache: &Path, name: &str, prefix: &str, texts: Option<Vec<(String, String)>>, salt: &str, extract: &mut Extract) -> std::io::Result<(Vec<Part>, NoteStats)> {
+pub fn incremental(cache: &Path, name: &str, prefix: &str, texts: Option<Vec<(String, String)>>, unreadable: &[String], salt: &str, extract: &mut Extract) -> std::io::Result<(Vec<Part>, NoteStats)> {
     let dir = cache.join(name);
     history::private_dir(&dir)?;
     let manifest_path = cache.join(format!("{name}.json"));
     let prev: BTreeMap<String, String> = read_json(&manifest_path).unwrap_or_default();
     let load = |key: &str| read_json::<Part>(&dir.join(format!("{key}.json")));
     let mut st = NoteStats::default();
-    let Some(texts) = texts else {
+    let Some(texts) = texts.filter(|t| !t.is_empty() || !unreadable.is_empty() || prev.is_empty()) else {
         st.unavailable = true;
         let parts: Vec<Part> = prev.values().filter_map(|k| load(k)).collect();
         st.total = parts.len();
@@ -335,7 +344,17 @@ pub fn incremental(cache: &Path, name: &str, prefix: &str, texts: Option<Vec<(St
         }
     }
     let now: HashSet<&String> = texts.iter().map(|(r, _)| r).collect();
-    st.deleted = prev.keys().filter(|r| !now.contains(r)).count();
+    let unread = |r: &str| unreadable.iter().any(|u| u == r || (u.ends_with('/') && r.starts_with(u.as_str())));
+    for (rel, k) in prev.iter().filter(|(r, _)| !now.contains(r)) {
+        if !unread(rel) {
+            st.deleted += 1;
+        } else if let Some(p) = load(k) {
+            st.total += 1;
+            st.reused += 1;
+            parts.push(p);
+            manifest.insert(rel.clone(), k.clone());
+        }
+    }
     write_private(&manifest_path, serde_json::to_string_pretty(&manifest).unwrap_or_default().as_bytes())?;
     let used: HashSet<String> = manifest.values().map(|k| format!("{k}.json")).collect();
     for e in fs::read_dir(&dir)?.flatten() {
@@ -665,6 +684,19 @@ pub fn hex_meetings(list: &Value) -> Part {
     part
 }
 
+/// The texts of the listed meetings (transcript, notes, summary) for `hex: model`, and the ids `show` failed on.
+pub fn hex_texts(list: &Value, mut show: impl FnMut(&str) -> Result<Value, String>) -> (Option<Vec<(String, String)>>, Vec<String>) {
+    let mut texts = vec![];
+    let mut failed = vec![];
+    for id in list["meetings"].as_array().into_iter().flatten().filter_map(|m| str_of(m, &["id"])) {
+        match show(id) {
+            Ok(v) => texts.push((id.to_string(), ["transcript", "notes", "summary"].iter().filter_map(|k| str_of(&v, &[k])).collect::<Vec<_>>().join("\n\n"))),
+            Err(_) => failed.push(id.to_string()),
+        }
+    }
+    (Some(texts), failed)
+}
+
 /// `hex` on PATH or in the usual places (never launched: only its read-only `meetings` commands run).
 pub fn find_hex() -> Option<PathBuf> {
     let dirs = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();
@@ -923,31 +955,23 @@ pub fn refresh(paths: &Paths, cfg: &Config, extract: &mut Extract) -> Result<Val
         None => add("hex", (Part::default(), "absent".into()), &mut parts),
         Some(hex) => {
             let listed = run_json(&hex, &["meetings", "list", "--json"]);
-            let texts = match (&listed, cfg.hex_model) {
-                (Ok(l), true) => Some(
-                    l["meetings"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|m| {
-                            let id = str_of(m, &["id"])?;
-                            let v = run_json(&hex, &["meetings", "show", id, "--json"]).ok()?;
-                            let text = ["transcript", "notes", "summary"].iter().filter_map(|k| str_of(&v, &[k])).collect::<Vec<_>>().join("\n\n");
-                            Some((id.to_string(), text))
-                        })
-                        .collect(),
-                ),
-                _ => None,
+            // A meeting `show` fails on keeps its last result (H-14): unreadable, not deleted.
+            let (texts, unreadable) = match (&listed, cfg.hex_model) {
+                (Ok(l), true) => hex_texts(l, |id| run_json(&hex, &["meetings", "show", id, "--json"])),
+                _ => (None, vec![]),
             };
             add("hex", source(&paths.cache, "hex", listed.map(|l| hex_meetings(&l))), &mut parts);
             if cfg.hex_model {
-                let (p, st) = incremental(&paths.cache, "hex", "hex/", texts, &salt, extract).map_err(|e| format!("hex_cache:{:?}", e.kind()))?;
+                let (p, st) = incremental(&paths.cache, "hex", "hex/", texts, &unreadable, &salt, extract).map_err(|e| format!("hex_cache:{:?}", e.kind()))?;
                 parts.extend(p);
                 hex_stats = Some(st);
             }
         }
     }
-    let (note_parts, notes) = incremental(&paths.cache, "notes", "obsidian/", scan_vault(&cfg.vault), &salt, extract).map_err(|e| format!("notes_cache:{:?}", e.kind()))?;
+    let (note_parts, notes) = {
+        let (texts, unreadable) = scan_vault(&cfg.vault).map_or((None, vec![]), |(t, u)| (Some(t), u));
+        incremental(&paths.cache, "notes", "obsidian/", texts, &unreadable, &salt, extract)
+    }.map_err(|e| format!("notes_cache:{:?}", e.kind()))?;
     sources.insert("notes".into(), json!({"state": if notes.unavailable { "vault not mounted: kept last results" } else { "ok" }, "items": notes.total}));
     parts.extend(note_parts);
     let (mut g, held) = combine(parts);
@@ -1056,29 +1080,29 @@ mod tests {
             notes.iter().map(|(r, t)| (r.clone(), if t.contains("FAIL") { Err("model".to_string()) } else { Ok(onto(&[("Person", "Asha Rao"), ("Organisation", r)])) })).collect()
         };
         let v1 = vec![("a.md".to_string(), "# A\n\nAsha works at A".to_string()), ("b.md".into(), "# B\n\nAsha works at B".into()), ("empty.md".into(), "  \n".into())];
-        let (parts, st) = incremental(&cache, "notes", "obsidian/", Some(v1.clone()), "s", &mut fake).unwrap();
+        let (parts, st) = incremental(&cache, "notes", "obsidian/", Some(v1.clone()), &[], "s", &mut fake).unwrap();
         assert_eq!((st.total, st.to_model, st.reused, st.failed, st.ai_calls), (3, 2, 0, 0, 4));
         assert_eq!(parts.len(), 3);
         let a = parts.iter().find(|p| p.graph.entities.iter().any(|e| e.provenance.iter().any(|p| p.source == "obsidian/a.md"))).unwrap();
         assert_eq!(a.graph.entities[0].provenance[0], Prov { source: "obsidian/a.md".into(), line: Some(3), evidence: Some("Asha Rao".into()) });
         // Nothing changed: no model call at all.
-        let (_, st) = incremental(&cache, "notes", "obsidian/", Some(v1.clone()), "s", &mut fake).unwrap();
+        let (_, st) = incremental(&cache, "notes", "obsidian/", Some(v1.clone()), &[], "s", &mut fake).unwrap();
         assert_eq!((st.to_model, st.reused), (0, 3));
         // b changes, a is deleted, c is new, d fails: only b, c and d go to the model.
         let v2 = vec![("b.md".to_string(), "# B\n\nAsha works at B now".to_string()), ("c.md".into(), "# C".into()), ("empty.md".into(), "  \n".into()), ("d.md".into(), "FAIL".into())];
-        let (parts, st) = incremental(&cache, "notes", "obsidian/", Some(v2.clone()), "s", &mut fake).unwrap();
+        let (parts, st) = incremental(&cache, "notes", "obsidian/", Some(v2.clone()), &[], "s", &mut fake).unwrap();
         assert_eq!((st.to_model, st.reused, st.failed, st.deleted), (2, 1, 1, 1));
         assert!(!parts.iter().any(|p| p.graph.entities.iter().any(|e| e.provenance.iter().any(|p| p.source == "obsidian/a.md"))), "a's facts are gone");
         assert_eq!(calls.borrow().len(), 2);
         assert_eq!(calls.borrow()[1], vec!["b.md", "c.md", "d.md"]);
         // The vault is unmounted: the last results stand, nothing is sent.
-        let (parts, st) = incremental(&cache, "notes", "obsidian/", None, "s", &mut fake).unwrap();
+        let (parts, st) = incremental(&cache, "notes", "obsidian/", None, &[], "s", &mut fake).unwrap();
         assert!(st.unavailable && st.to_model == 0);
         assert_eq!(parts.len(), 3, "b, c and the empty note");
         // d still fails; a changed salt (new OA or schema) re-extracts everything.
-        let (_, st) = incremental(&cache, "notes", "obsidian/", Some(v2.clone()), "s", &mut fake).unwrap();
+        let (_, st) = incremental(&cache, "notes", "obsidian/", Some(v2.clone()), &[], "s", &mut fake).unwrap();
         assert_eq!(st.failed, 1);
-        let (_, st) = incremental(&cache, "notes", "obsidian/", Some(v2), "s2", &mut fake).unwrap();
+        let (_, st) = incremental(&cache, "notes", "obsidian/", Some(v2), &[], "s2", &mut fake).unwrap();
         assert_eq!(st.to_model, 2, "b and c again (d still fails, the empty note needs no model)");
         // Unused cached results are deleted.
         let n = fs::read_dir(cache.join("notes")).unwrap().count();
@@ -1090,11 +1114,64 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let cache = d.path().join("cache");
         let mut ok = |n: &[(String, String)]| n.iter().map(|(r, _)| (r.clone(), Ok(onto(&[("Person", "Asha Rao"), ("Organisation", "Procys")])))).collect();
-        incremental(&cache, "notes", "obsidian/", Some(vec![("a.md".into(), "v1".into())]), "s", &mut ok).unwrap();
+        incremental(&cache, "notes", "obsidian/", Some(vec![("a.md".into(), "v1".into())]), &[], "s", &mut ok).unwrap();
         let mut bad = |n: &[(String, String)]| n.iter().map(|(r, _)| (r.clone(), Err("codex_limit".to_string()))).collect();
-        let (parts, st) = incremental(&cache, "notes", "obsidian/", Some(vec![("a.md".into(), "v2".into())]), "s", &mut bad).unwrap();
+        let (parts, st) = incremental(&cache, "notes", "obsidian/", Some(vec![("a.md".into(), "v2".into())]), &[], "s", &mut bad).unwrap();
         assert_eq!((st.failed, parts.len()), (1, 1));
         assert_eq!(parts[0].graph.entities[0].name, "Asha Rao");
+    }
+
+    #[test]
+    fn read_errors_and_an_empty_scan_never_delete() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let v = d.path().join("vault");
+        fs::create_dir_all(v.join("sub")).unwrap();
+        fs::write(v.join("a.md"), "# A\n\nAsha").unwrap();
+        fs::write(v.join("sub/b.md"), "# B").unwrap();
+        fs::write(v.join("bad.md"), [0xffu8, 0xfe, 0x00]).unwrap();
+        let (t, u) = scan_vault(&v).unwrap();
+        assert_eq!(t.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(), vec!["a.md", "sub/b.md"]);
+        assert_eq!(u, vec!["bad.md"], "a note that is not UTF-8 is unreadable, not gone");
+        let mode = |p: &Path, m: u32| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        mode(&v.join("sub"), 0o000);
+        let sub = scan_vault(&v).map(|(_, u)| u);
+        mode(&v.join("sub"), 0o755);
+        assert_eq!(sub, Some(vec!["bad.md".to_string(), "sub/".to_string()]));
+        mode(&v, 0o000);
+        let root = scan_vault(&v);
+        mode(&v, 0o755);
+        assert!(root.is_none(), "an unreadable vault is not an empty one");
+
+        let cache = d.path().join("cache");
+        let mut ok = |n: &[(String, String)]| n.iter().map(|(r, _)| (r.clone(), Ok(onto(&[("Person", "Asha Rao"), ("Organisation", r)])))).collect();
+        let both = vec![("a.md".to_string(), "A".to_string()), ("sub/b.md".to_string(), "B".to_string())];
+        incremental(&cache, "notes", "obsidian/", Some(both), &[], "s", &mut ok).unwrap();
+        let only_a = || Some(vec![("a.md".to_string(), "A".to_string())]);
+        // An empty scan where the last run had notes: the last results stand.
+        let (parts, st) = incremental(&cache, "notes", "obsidian/", Some(vec![]), &[], "s", &mut ok).unwrap();
+        assert!(st.unavailable && st.deleted == 0 && parts.len() == 2);
+        // b could not be read, or its folder could not be listed: kept.
+        for u in ["sub/b.md", "sub/"] {
+            let (parts, st) = incremental(&cache, "notes", "obsidian/", only_a(), &[u.to_string()], "s", &mut ok).unwrap();
+            assert_eq!((parts.len(), st.deleted, st.reused), (2, 0, 2), "{u}");
+        }
+        // b is really gone.
+        let (parts, st) = incremental(&cache, "notes", "obsidian/", only_a(), &[], "s", &mut ok).unwrap();
+        assert_eq!((parts.len(), st.deleted), (1, 1));
+    }
+
+    #[test]
+    fn a_failed_hex_show_keeps_the_last_result() {
+        let list = json!({"meetings": [{"id": "m1", "title": "Standup"}, {"id": "m2", "title": "Review"}]});
+        let (t, u) = hex_texts(&list, |id| if id == "m2" { Err("exit".into()) } else { Ok(json!({"transcript": "Asha spoke"})) });
+        assert_eq!((t.unwrap(), u.clone()), (vec![("m1".to_string(), "Asha spoke".to_string())], vec!["m2".to_string()]));
+        let d = tempfile::tempdir().unwrap();
+        let mut ok = |n: &[(String, String)]| n.iter().map(|(r, _)| (r.clone(), Ok(onto(&[("Person", "Asha Rao"), ("Organisation", r)])))).collect();
+        let both = vec![("m1".to_string(), "Asha spoke".to_string()), ("m2".to_string(), "Ravi spoke".to_string())];
+        incremental(d.path(), "hex", "hex/", Some(both), &[], "s", &mut ok).unwrap();
+        let (parts, st) = incremental(d.path(), "hex", "hex/", Some(vec![("m1".into(), "Asha spoke".into())]), &u, "s", &mut ok).unwrap();
+        assert_eq!((parts.len(), st.deleted), (2, 0));
     }
 
     #[test]

@@ -297,11 +297,16 @@ fn build(v: &Value, root: Option<&Path>, snap_keys: bool) -> Result<(Map, Stats)
                 let found = file(&text(k, "file", 300)).and_then(|(rel, t)| {
                     let n = t.len();
                     let ok = line >= 1 && (line as usize) <= n && (end == 0 || (end >= line && (end as usize) <= n));
-                    let line = if snap_keys { snap(&t, &symbol, line)? } else { line };
-                    ok.then_some((rel, line))
+                    if !ok {
+                        return None;
+                    }
+                    // A moved line moves its range's end with it, still inside the file.
+                    let at = if snap_keys { snap(&t, &symbol, line)? } else { line };
+                    let end = if end == 0 { 0 } else { (end + at).checked_sub(line)? };
+                    (end == 0 || (end >= at && (end as usize) <= n)).then_some((rel, at, end))
                 });
                 match found {
-                    Some((rel, line)) if keys.len() < MAX_KEYS => {
+                    Some((rel, line, end)) if keys.len() < MAX_KEYS => {
                         let end = if end == 0 { 0 } else { end.min(line + MAX_PASSAGE - 1) };
                         keys.push(Key { symbol, file: rel, line, end, why: text(k, "why", 120) });
                         st.keys += 1;
@@ -1017,6 +1022,14 @@ mod tests {
         assert_eq!((m.components[0].key[0].line, m.components[1].key[0].line), (2, 50));
         let (m, _) = verify(d.path(), &raw(1)).unwrap();
         assert_eq!(m.components[0].key[0].line, 2);
+        // A range moves with its line, and must still fit in the file.
+        let ranged = |line: u32, end: u32| json!({"components": [
+            {"id": "a", "name": "Entry", "files": ["src/main.rs"], "key": [{"symbol": "run", "file": "src/main.rs", "line": line, "end": end, "why": "x"}]},
+            {"id": "b", "name": "Net", "files": ["src/net/ws.rs"]}]}).to_string();
+        let (m, _) = verify(d.path(), &ranged(1, 2)).unwrap();
+        assert_eq!((m.components[0].key[0].line, m.components[0].key[0].end), (2, 3));
+        let (m, _) = verify(d.path(), &ranged(1, 4)).unwrap();
+        assert!(m.components[0].key.is_empty(), "moved past the end of the file");
         // Not within 3 lines: a guess, dropped.
         std::fs::write(d.path().join("src/main.rs"), format!("{}fn run() {{}}\n", "// x\n".repeat(20))).unwrap();
         let (m, st2) = verify(d.path(), &raw(1)).unwrap_or_else(|e| panic!("{e}"));

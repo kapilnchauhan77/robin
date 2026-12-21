@@ -231,9 +231,9 @@ pub fn speech_text(s: &str) -> String {
     let mut out: Vec<String> = vec![];
     // The word before was a "Robin" that became "I": its verb agrees ("Robin reads" is "I read").
     let mut subject = false;
-    for w in s.split(' ') {
+    for w in s.split_whitespace() {
         if std::mem::take(&mut subject) {
-            out.push(first_person(w));
+            out.push(inner_robin(&first_person(w)));
             continue;
         }
         // "robin-daemon", "robin_repo": the name inside a joined word is "my" ("the robin-app" is "my app").
@@ -247,7 +247,7 @@ pub fn speech_text(s: &str) -> String {
                 .filter(|p| !p.is_empty())
                 .map(|p| {
                     if !robin(p) {
-                        return p.to_string();
+                        return inner_robin(p);
                     }
                     let start = p.find(|c: char| c.is_alphanumeric()).unwrap_or(0);
                     let end = p.rfind(|c: char| c.is_alphanumeric()).map_or(p.len(), |i| i + 1);
@@ -264,6 +264,11 @@ pub fn speech_text(s: &str) -> String {
             let end = w.rfind(|c: char| c.is_alphanumeric()).map(|i| i + w[i..].chars().next().map_or(1, char::len_utf8)).unwrap_or(w.len());
             (&w[..start], &w[end.min(w.len())..])
         };
+        // A path ("~/code/robin", "/robin/"): no grammar, the name is "my".
+        if lead.contains(['/', '~', '@', '\\']) || trail.contains(['/', '\\']) {
+            out.push(inner_robin(w));
+            continue;
+        }
         let prev = out.last().map(|p| p.to_lowercase().trim_matches(|c: char| !c.is_alphanumeric()).to_string()).unwrap_or_default();
         // "the robin code" is "my code".
         if core == "robin" && prev == "the" {
@@ -283,10 +288,36 @@ pub fn speech_text(s: &str) -> String {
                 subject = r == "I" && trail.is_empty();
                 out.push(format!("{lead}{r}{trail}"));
             }
-            None => out.push(w.to_string()),
+            None => out.push(inner_robin(w)),
         }
     }
     out.join(" ")
+}
+
+/// Every "robin" or "robins" inside a word that is not part of a longer name ("robin.app", "~/code/robin/Sources",
+/// "Robin2"; not "robind") becomes "my", in any case.
+fn inner_robin(w: &str) -> String {
+    let lower = w.to_ascii_lowercase();
+    let mut out = String::with_capacity(w.len());
+    let mut i = 0;
+    while i < w.len() {
+        if lower[i..].starts_with("robin") && w[..i].chars().next_back().is_none_or(|c| !c.is_alphanumeric()) {
+            let mut j = i + 5;
+            if lower[j..].starts_with('s') && lower[j + 1..].chars().next().is_none_or(|c| !c.is_alphanumeric()) {
+                j += 1;
+            }
+            j += lower[j..].chars().take_while(char::is_ascii_digit).count();
+            if lower[j..].chars().next().is_none_or(|c| !c.is_alphanumeric()) {
+                out.push_str("my");
+                i = j;
+                continue;
+            }
+        }
+        let c = w[i..].chars().next().unwrap_or(' ');
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
 }
 
 /// A third-person verb after "I": "reads" is "read", "watches" "watch", "tries" "try", "is" "am", "has" "have".
@@ -1051,6 +1082,20 @@ mod tests {
         assert_eq!(speech_text("Reading the robin-daemon code in robin_repo."), "Reading my daemon code in my repo.");
         assert_eq!(speech_text("See (Robin-App), then ROBIN_HOME."), "See (my App), then my HOME.");
         assert_eq!(speech_text("the robind binary"), "the robind binary");
+        assert_eq!(speech_text("Open robin.app in ~/code/robin/Sources."), "Open my.app in ~/code/my/Sources.");
+        assert_eq!(speech_text("Robin2 and\nRobin reads it"), "my and I read it");
+        // Any shape of the name in a path or a word, anywhere in a sentence: never said.
+        let shapes = [
+            "robin", "Robin", "ROBIN", "robins", "Robin's", "robin.app", "Robin.app/Contents", "~/robin", "~/Desktop/open/robin/native",
+            "/Users/k/robin/", "robin/Sources", "./robin", "Robin2", "robin3.rs", "robin-daemon", "ROBIN_HOME", "x_robin_y", "(robin)",
+            "\"robin\"", "robin:", "robin,", "@robin", "robin@host", "robin.", "C:\\robin\\bin", "a/b/robins/c",
+        ];
+        for s in shapes {
+            for line in [s.to_string(), format!("Open {s} now."), format!("the {s} code"), format!("Ask {s}"), format!("line\n{s} reads")] {
+                let said = speech_text(&line);
+                assert!(!said.to_lowercase().contains("robin"), "{line:?} -> {said:?}");
+            }
+        }
     }
 
     #[test]

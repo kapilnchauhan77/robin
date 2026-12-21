@@ -39,13 +39,14 @@ fn refresh(scheduled: bool) -> ExitCode {
         println!("robin-history: skipped, on battery power");
         return ExitCode::SUCCESS;
     }
+    hb::kill_children_on_signal();
     let h = home();
     let paths = Paths::for_home(&h);
     let cfg = config(&paths);
     let (oa, run, shim_cache) = (paths.oa.clone(), paths.cache.join("run"), paths.cache.join("shim"));
     let mut extract = |notes: &[(String, String)]| {
         eprintln!("robin-history: {} note(s) to the model", notes.len());
-        hb::run_oa(&oa, &run, &shim_cache, notes)
+        hb::run_oa(&oa, &run, &shim_cache, notes, hb::OA_TIMEOUT)
     };
     let r = hb::refresh(&paths, &cfg, &mut extract);
     match &r {

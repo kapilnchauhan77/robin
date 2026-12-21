@@ -722,11 +722,59 @@ fn find_python() -> PathBuf {
     dirs.into_iter().map(|d| d.join("python3")).find(|p| p.is_file()).unwrap_or_else(|| "/usr/bin/python3".into())
 }
 
+/// The longest one OA run may take (the first full run took 51 minutes): then it and the shim are killed, and the
+/// notes it did not finish are tried again next run.
+pub const OA_TIMEOUT: Duration = Duration::from_secs(2 * 3600);
+
+/// Process groups of this run's children (the shim and its Codex, OA): killed when the run ends, however it ends, and
+/// when robin-history is told to stop (H-11).
+static GROUPS: [std::sync::atomic::AtomicI32; 4] = [const { std::sync::atomic::AtomicI32::new(0) }; 4];
+
+fn track(pg: i32, on: bool) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (from, to) = if on { (0, pg) } else { (pg, 0) };
+    GROUPS.iter().any(|s| s.compare_exchange(from, to, SeqCst, SeqCst).is_ok());
+}
+
+extern "C" fn on_signal(sig: libc::c_int) {
+    for s in &GROUPS {
+        let pg = s.load(std::sync::atomic::Ordering::SeqCst);
+        if pg > 0 {
+            // SAFETY: kill and _exit are async-signal-safe; nothing here allocates or locks.
+            unsafe { libc::kill(-pg, libc::SIGKILL) };
+        }
+    }
+    // SAFETY: as above.
+    unsafe { libc::_exit(128 + sig) };
+}
+
+/// SIGTERM (launchd, robind), SIGINT and SIGHUP kill the children's process groups before robin-history exits.
+pub fn kill_children_on_signal() {
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: installs a handler that only calls async-signal-safe functions.
+        unsafe { libc::signal(sig, on_signal as *const () as libc::sighandler_t) };
+    }
+}
+
+/// A child started in its own process group: the whole group (a child's children too) is killed when this drops.
 struct Kill(std::process::Child);
+
+impl Kill {
+    fn spawn(cmd: &mut Command) -> std::io::Result<Kill> {
+        use std::os::unix::process::CommandExt;
+        let c = cmd.process_group(0).spawn()?;
+        track(c.id() as i32, true);
+        Ok(Kill(c))
+    }
+}
+
 impl Drop for Kill {
     fn drop(&mut self) {
-        let _ = self.0.kill();
+        let pg = self.0.id() as i32;
+        // SAFETY: signals the group this child leads; no memory is touched.
+        unsafe { libc::kill(-pg, libc::SIGKILL) };
         let _ = self.0.wait();
+        track(pg, false);
     }
 }
 
@@ -745,7 +793,7 @@ pub fn prune_unused(cache: &Path, since: std::time::SystemTime) -> usize {
 
 /// Runs OA once over `notes` (written into a private run folder) with the shim answering its model calls. Neither
 /// OA's nor the shim's output is kept: only results and error codes come back.
-pub fn run_oa(oa: &Path, run: &Path, shim_cache: &Path, notes: &[(String, String)]) -> Vec<(String, Result<Value, String>)> {
+pub fn run_oa(oa: &Path, run: &Path, shim_cache: &Path, notes: &[(String, String)], timeout: Duration) -> Vec<(String, Result<Value, String>)> {
     let fail = |e: &str| notes.iter().map(|(r, _)| (r.clone(), Err(e.to_string()))).collect::<Vec<_>>();
     if !oa.is_file() {
         return fail("oa_missing");
@@ -772,7 +820,8 @@ pub fn run_oa(oa: &Path, run: &Path, shim_cache: &Path, notes: &[(String, String
     if write_private(&shim, SHIM.as_bytes()).is_err() || write_private(&schema, SCHEMA.as_bytes()).is_err() {
         return fail("run_dir");
     }
-    let shim_proc = Command::new(find_python())
+    let shim_proc = Kill::spawn(
+        Command::new(find_python())
         .arg("-I")
         .arg(&shim)
         .env("SHIM_TOKEN", &token)
@@ -781,11 +830,11 @@ pub fn run_oa(oa: &Path, run: &Path, shim_cache: &Path, notes: &[(String, String
         .env("SHIM_CWD", run)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+        .stderr(Stdio::null()),
+    );
     let Ok(shim_proc) = shim_proc else { return fail("shim_spawn") };
     let started = std::time::SystemTime::now();
-    let _shim = Kill(shim_proc);
+    let _shim = shim_proc;
     let t = Instant::now();
     let port = loop {
         if let Some(p) = fs::read_to_string(&port_file).ok().and_then(|s| s.trim().parse::<u16>().ok()) {
@@ -805,7 +854,8 @@ pub fn run_oa(oa: &Path, run: &Path, shim_cache: &Path, notes: &[(String, String
     if write_private(&run.join("oa.toml"), toml.as_bytes()).is_err() {
         return fail("run_dir");
     }
-    let status = Command::new(oa)
+    let proc = Kill::spawn(
+        Command::new(oa)
         .args(["extract"])
         .arg(&dir)
         .arg("-s")
@@ -818,12 +868,22 @@ pub fn run_oa(oa: &Path, run: &Path, shim_cache: &Path, notes: &[(String, String
         .current_dir(run)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    if status.is_err() {
-        return fail("oa_spawn");
+        .stderr(Stdio::null()),
+    );
+    let Ok(mut proc) = proc else { return fail("oa_spawn") };
+    let deadline = Instant::now() + timeout;
+    let timed_out = loop {
+        match proc.0.try_wait() {
+            Ok(Some(_)) => break false,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(200)),
+            _ => break true,
+        }
+    };
+    drop(proc);
+    if !timed_out {
+        prune_unused(shim_cache, started);
     }
-    prune_unused(shim_cache, started);
+    let missing = if timed_out { "oa_timeout" } else { "no_result" };
     let mut got: HashMap<String, Result<Value, String>> = HashMap::new();
     for l in fs::read_to_string(&out).unwrap_or_default().lines() {
         let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
@@ -834,7 +894,7 @@ pub fn run_oa(oa: &Path, run: &Path, shim_cache: &Path, notes: &[(String, String
     }
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_file(&out);
-    notes.iter().map(|(rel, _)| (rel.clone(), got.remove(rel).unwrap_or_else(|| Err("no_result".into())))).collect()
+    notes.iter().map(|(rel, _)| (rel.clone(), got.remove(rel).unwrap_or_else(|| Err(missing.into())))).collect()
 }
 
 // ---- the run ----
@@ -1287,6 +1347,71 @@ mod tests {
         assert!(names.contains(&"Akshay Kumar") && names.contains(&"Souravdey777"));
         let (e, _) = git_authors("r", "Your Name\tyou@example.com\t2026-12-01\nroot\troot@host\t2026-12-02\n");
         assert!(e.is_empty(), "placeholder authors are left out");
+    }
+
+    fn gone(pid: i32) -> bool {
+        // SAFETY: signal 0 only checks that the process exists.
+        (0..50).any(|_| {
+            let dead = unsafe { libc::kill(pid, 0) } != 0;
+            if !dead {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            dead
+        })
+    }
+
+    #[test]
+    fn a_slow_oa_is_killed_with_its_children_at_the_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let pidf = d.path().join("grandchild.pid");
+        let oa = d.path().join("oa");
+        fs::write(&oa, format!("#!/bin/sh\nsleep 300 &\necho $! > '{}'\nsleep 300\n", pidf.display())).unwrap();
+        fs::set_permissions(&oa, fs::Permissions::from_mode(0o755)).unwrap();
+        let t = Instant::now();
+        let r = run_oa(&oa, &d.path().join("run"), &d.path().join("shim"), &[("a.md".into(), "Asha".into())], Duration::from_secs(2));
+        assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+        assert_eq!(r, vec![("a.md".to_string(), Err("oa_timeout".to_string()))]);
+        let pid: i32 = fs::read_to_string(&pidf).unwrap().trim().parse().unwrap();
+        assert!(gone(pid), "OA's own child is killed with it");
+        assert!(GROUPS.iter().all(|g| g.load(std::sync::atomic::Ordering::SeqCst) == 0), "no group left tracked");
+    }
+
+    #[test]
+    fn a_stop_signal_kills_the_children_first() {
+        // A forked copy of this test installs the handler, starts a child group and waits; SIGTERM must take the
+        // child down too. The fork only calls async-signal-safe functions until it execs or exits.
+        let mut fds = [0i32; 2];
+        // SAFETY: plain pipe/fork/exec/kill/waitpid calls on descriptors and pids this test owns.
+        unsafe {
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+            let pid = libc::fork();
+            if pid == 0 {
+                kill_children_on_signal();
+                let g = libc::fork();
+                if g == 0 {
+                    libc::setpgid(0, 0);
+                    let sleep = c"/bin/sleep";
+                    let args = [sleep.as_ptr(), c"300".as_ptr(), std::ptr::null()];
+                    libc::execv(sleep.as_ptr(), args.as_ptr());
+                    libc::_exit(127);
+                }
+                libc::setpgid(g, g);
+                GROUPS[0].store(g, std::sync::atomic::Ordering::SeqCst);
+                libc::write(fds[1], (&g as *const i32).cast(), 4);
+                loop {
+                    libc::pause();
+                }
+            }
+            let mut g = 0i32;
+            assert_eq!(libc::read(fds[0], (&mut g as *mut i32).cast(), 4), 4);
+            std::thread::sleep(Duration::from_millis(200));
+            libc::kill(pid, libc::SIGTERM);
+            let mut status = 0;
+            libc::waitpid(pid, &mut status, 0);
+            assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 128 + libc::SIGTERM, "{status}");
+            assert!(gone(g), "the child group died with it");
+        }
     }
 
     #[test]

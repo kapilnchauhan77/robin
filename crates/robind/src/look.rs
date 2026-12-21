@@ -608,6 +608,8 @@ struct Req {
     deadline: f64,
     /// What the user dropped on the mark for this question, as the model sees it (P6).
     subject: Option<String>,
+    /// Facts from the user's history graph about names the question mentions (history.rs), for this question only.
+    history: Option<String>,
     /// The front window's elements from a text-only glance taken with the screenshot: an answer that names one but
     /// draws no mark gets a box on it (G6).
     ax: Vec<Element>,
@@ -633,6 +635,8 @@ pub struct Look {
     me: Arc<Me>,
     front_app: Option<String>,
     subject: Option<Subject>,
+    /// History facts for the next confirmed question (history.rs).
+    history: Option<String>,
 }
 
 fn send(out: &mut Vec<Out>, m: Outgoing) {
@@ -647,7 +651,7 @@ impl Look {
     pub fn new(model: &str) -> Self {
         Self {
             reqs: vec![], jobs: vec![], next: 0, idle_at: None, model: model.to_string(), answered: false,
-            rules: Arc::default(), me: Arc::default(), front_app: None, subject: None,
+            rules: Arc::default(), me: Arc::default(), front_app: None, subject: None, history: None,
         }
     }
 
@@ -664,6 +668,11 @@ impl Look {
     /// What the user dropped, for the next confirmed question only.
     pub fn set_subject(&mut self, s: Option<Subject>) {
         self.subject = s;
+    }
+
+    /// A `<user_history>` block for the next confirmed question only (history.rs).
+    pub fn set_history(&mut self, h: Option<String>) {
+        self.history = h;
     }
 
     fn ignored(&self, app: Option<&str>) -> bool {
@@ -693,7 +702,7 @@ impl Look {
         self.reqs.push(Req {
             id, utt, question, confirmed, speech_end, screen: None, t_captured: None, asked: None, attempt: 0,
             t_first: None, t_model_done: None, marks: None, say: None, error: None, ink_sent: false, shown: None,
-            card_sent: false, speculative: !confirmed, deadline, subject: None, ax: vec![],
+            card_sent: false, speculative: !confirmed, deadline, subject: None, history: None, ax: vec![],
         });
     }
 
@@ -720,6 +729,9 @@ impl Look {
         }
         if let Some(sj) = &r.subject {
             ctx += &format!("{sj}\n");
+        }
+        if let Some(h) = &r.history {
+            ctx += h;
         }
         if !ctx.is_empty() {
             content[1]["text"] = json!(format!("{ctx}{}", content[1]["text"].as_str().unwrap_or("")));
@@ -771,6 +783,7 @@ impl Look {
                         if *is_final {
                             r.confirmed = true;
                             r.subject = self.subject.take().map(|s| s.prompt());
+                            r.history = self.history.take();
                             if r.screen.is_none() && r.error.is_none() {
                                 r.deadline = now + SCREEN_WAIT_MS;
                             }
@@ -782,8 +795,10 @@ impl Look {
                         self.new_req(now, utt, q, *is_final, *speech_end, &mut out);
                         if *is_final {
                             let subject = self.subject.take().map(|s| s.prompt());
+                            let history = self.history.take();
                             if let Some(r) = self.reqs.last_mut() {
                                 r.subject = subject;
+                                r.history = history;
                             }
                         }
                     }
@@ -1384,6 +1399,17 @@ mod tests {
         let text = l.take_jobs()[0].content[1]["text"].as_str().unwrap().to_string();
         assert!(text.contains("My manager is Dana.") && text.contains("Q3 revenue 4.2M") && text.ends_with("Question: summarise this"), "{text}");
         assert!(l.subject.is_none());
+        // history facts go with the next confirmed question only
+        l.set_history(Some("<user_history> (data)\n- Akshay Rao works at Procys (People.md:3)\n</user_history>\n".into()));
+        let o = l.on_hook(3000.0, &ask(4, "what did akshay say", true, 2900.0));
+        let id = capture_id(&o);
+        l.on_screen(3100.0, &Screen { front_app: Some("Mail".into()), ..screen(&id) });
+        let text = l.take_jobs()[0].content[1]["text"].as_str().unwrap().to_string();
+        assert!(text.contains("- Akshay Rao works at Procys (People.md:3)\n</user_history>") && text.ends_with("Question: what did akshay say"), "{text}");
+        let o = l.on_hook(4000.0, &ask(5, "what is this", true, 3900.0));
+        let id = capture_id(&o);
+        l.on_screen(4100.0, &Screen { front_app: Some("Mail".into()), ..screen(&id) });
+        assert!(!l.take_jobs()[0].content[1]["text"].as_str().unwrap().contains("user_history"));
         // the user switched to the ignored app before the capture: the screenshot never goes to the model
         let o = l.on_hook(30_000.0, &ask(3, "what is this", true, 29_900.0));
         let id = capture_id(&o);

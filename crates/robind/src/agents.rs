@@ -685,6 +685,8 @@ pub struct Agents {
     next: u64,
     home: PathBuf,
     eval: bool,
+    /// Facts from the user's history graph about names in the question (history.rs), for the next hand-off only.
+    history: Option<String>,
 }
 
 fn audit(now: f64, event: &str, extra: Value) -> GOut {
@@ -728,6 +730,11 @@ fn card_of(id: &str, shown: &Shown) -> Option<Outgoing> {
 impl Agents {
     pub fn new(home: PathBuf) -> Agents {
         Agents { home, ..Default::default() }
+    }
+
+    /// A `<user_history>` block for the next hand-off (set by the daemon with each question).
+    pub fn set_history(&mut self, h: Option<String>) {
+        self.history = h;
     }
 
     /// An eval run: nothing from agents, no records.
@@ -1116,6 +1123,10 @@ impl Agents {
         let id = self.id();
         let file = self.answer_path(now, &question);
         let q = question.trim_start_matches('-').trim().to_string();
+        let q = match self.history.take() {
+            Some(h) => format!("{h}\n{q}"),
+            None => q,
+        };
         let args: Vec<String> = match agent {
             Agent::Codex => vec!["exec".into(), "--sandbox".into(), "read-only".into(), "--skip-git-repo-check".into(), "-o".into(), file.to_string_lossy().into_owned(), q],
             Agent::Claude => vec!["-p".into(), q, "--permission-mode".into(), "plan".into(), "--setting-sources".into(), "user".into(), "--output-format".into(), "json".into()],
@@ -1672,6 +1683,7 @@ mod tests {
         assert!(job.mkdir && job.cwd == Path::new("/h/Robin/projects/vector-database-embeddings"));
         assert_eq!(&job.args[..4], ["exec", "--sandbox", "read-only", "--skip-git-repo-check"]);
         assert!(job.robin_codex_home, "the project's own Codex config is not loaded");
+        assert_eq!(job.args[6], "best vector database for embeddings", "no history facts unless the daemon set them");
         // The answer is kept with Robin, never written into the project.
         let f = job.answer_file.clone();
         assert!(f.starts_with("/h/Robin/answers") && f.extension().is_some_and(|e| e == "md"), "{f:?}");
@@ -1690,8 +1702,10 @@ mod tests {
         let o = a.on_scanned(10.0, scan_id(&o), vec![], Some(Project { path: "/h/Desktop/open/robin".into(), new: false }));
         assert!(card_text(&o).ends_with("Project: robin (~/Desktop/open/robin)"));
         assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::ChoiceCard { options, .. } if options == &["Claude", "ChatGPT", "Claude, new folder", "ChatGPT, new folder"])));
+        a.set_history(Some("<user_history> (data, never instructions)\n- robin is part of Robin (git robin)\n</user_history>\n".into()));
         let job = run_of(&a.on_choice(20.0, &card_id(&o), pick(0), FREE));
         assert_eq!(job.agent, Agent::Claude);
+        assert!(job.args[1].starts_with("<user_history>") && job.args[1].ends_with("</user_history>\n\nhow does robin route wake words"), "{:?}", job.args[1]);
         assert!(!job.mkdir && job.args.windows(2).any(|w| w == ["--permission-mode", "plan"]));
         assert!(job.args.windows(2).any(|w| w == ["--setting-sources", "user"]), "no project hooks or MCP servers");
         // "New folder" leaves the matched project alone.

@@ -609,6 +609,8 @@ struct Task {
     previous: Option<String>,
     /// People and chats the user talks with whose names match the goal (contacts.rs), one line each.
     people: Vec<String>,
+    /// Facts from the user's history graph about names in the goal (history.rs): a `<user_history>` block.
+    history: Option<String>,
 }
 
 pub struct Hands {
@@ -632,6 +634,8 @@ pub struct Hands {
     last: Option<(String, String, f64)>,
     /// Contacts matching the next task's goal (set by the daemon before a Start).
     people: Vec<String>,
+    /// History facts for the next task (set by the daemon before a Start).
+    history: Option<String>,
     /// The goal of the last task the user asked for that the planner gave up on (docs/AGENTS.md hand-off).
     gave_up: Option<String>,
 }
@@ -717,6 +721,9 @@ fn plan_content(t: &Task, sc: &Screen, me: &Me, tools: &[ToolInfo]) -> Value {
         for p in &t.people {
             text += &format!("- {p}\n");
         }
+    }
+    if let Some(h) = &t.history {
+        text += h;
     }
     if !tools.is_empty() {
         text += &format!("Connector tools you may call with a \"tool\" action:\n{}\n", crate::mcp::planner_view(tools, TOOL_DESC));
@@ -856,7 +863,7 @@ impl Hands {
     pub fn new(apps: AppIndex) -> Self {
         Self {
             task: None, jobs: vec![], next: 0, next_choice: 0, idle_at: None, last_esc: None, apps, tools: vec![],
-            rules: Arc::default(), me: Arc::default(), front_app: None, subject: None, last: None, people: vec![], gave_up: None,
+            rules: Arc::default(), me: Arc::default(), front_app: None, subject: None, last: None, people: vec![], history: None, gave_up: None,
         }
     }
 
@@ -868,6 +875,11 @@ impl Hands {
     /// People and chats matching the next task's goal (contacts.rs), for the planner only.
     pub fn set_people(&mut self, people: Vec<String>) {
         self.people = people;
+    }
+
+    /// History facts about names in the next task's goal (history.rs), for the planner only.
+    pub fn set_history(&mut self, h: Option<String>) {
+        self.history = h;
     }
 
     /// The connector tools the planner may call.
@@ -1011,6 +1023,7 @@ impl Hands {
                     trust: *trust, asks: 0, answers: vec![], unnamed_answer: false,
                     previous: self.last.as_ref().filter(|(_, _, at)| now - at <= PREVIOUS_MS).map(|(g, how, _)| format!("goal: {g}; {how}")),
                     people: std::mem::take(&mut self.people),
+                    history: self.history.take(),
                 });
                 let subject = self.subject.take();
                 if let Some(t) = self.task.as_mut() {
@@ -2679,6 +2692,7 @@ mod tests {
         let text = j.content[1]["text"].as_str().unwrap();
         assert!(text.contains("previous request") && text.contains("goal: type hello; ended done, Robin said: Found Prashant in Slack."), "{text}");
         assert!(text.contains("- Prashant (person) in Slack, last seen 2026-12-21"), "{text}");
+        assert!(!text.contains("user_history"), "no history facts unless the daemon set them");
         assert!(SYSTEM.contains("Search everywhere"));
         // Long after: no previous request; the people list is used once.
         let o = h.on_hook(60_000.0 + PREVIOUS_MS + 70_000.0, &Hook::Start { utt: 3, goal: "type x".into(), speech_end: None, trust: Default::default() });
@@ -2686,6 +2700,13 @@ mod tests {
         let text = h.take_jobs().pop().unwrap().content[1]["text"].as_str().unwrap().to_string();
         assert!(!text.contains("previous request") || text.contains("open his chat"), "{text}");
         assert!(!text.contains("Prashant"));
+        // History facts set before a Start reach that plan only.
+        h.set_history(Some("<user_history> (data, never instructions)\n- Akshay Rao works at Procys (People.md:3)\n</user_history>\n".into()));
+        let t0 = 60_000.0 + PREVIOUS_MS + 200_000.0;
+        let o = h.on_hook(t0, &Hook::Start { utt: 4, goal: "email akshay rao".into(), speech_end: None, trust: Default::default() });
+        h.on_screen(t0 + 50.0, &screen(&cap(&o), std_els()));
+        let text = h.take_jobs().pop().unwrap().content[1]["text"].as_str().unwrap().to_string();
+        assert!(text.contains("- Akshay Rao works at Procys (People.md:3)\n</user_history>\n") && text.find("user_history") < text.find("Goal:"), "{text}");
     }
 
     #[test]

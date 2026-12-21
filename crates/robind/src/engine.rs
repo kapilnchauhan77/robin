@@ -67,6 +67,8 @@ pub enum Out {
     Timeline { kind: &'static str, app: String, detail_hash: String },
     /// "Robin, forget Prashant": the name as said, for a confirmation card (contacts.rs).
     ForgetContact { name: String },
+    /// "Robin, what do you know about X?" / "refresh my history" (history.rs).
+    History(crate::history::Hook),
 }
 
 struct Utt {
@@ -146,6 +148,8 @@ pub struct Engine {
     teach: crate::teach::Mode,
     /// People and chats the user talks with (contacts.rs), normalised: "open Prashant" is a chat, not an app.
     known_names: Vec<String>,
+    /// Names in the history graph (history.rs), normalised: "Robin, who is X" asks it only for these.
+    history_names: Vec<String>,
     /// When the last task ended (hands.rs): a correction ("no, it's right there") soon after goes to a new plan (G4).
     last_task_end: Option<f64>,
     /// A dismissal ("thanks", "stop it") since the last task: no correction without the wake word.
@@ -323,7 +327,7 @@ impl Engine {
             index, utt: None, max_utt: None, follow: Follow::default(), idle_at: None, pending: HashMap::new(),
             finished: Vec::new(), next_id: 0, wake_follow_until: None, look_busy: false, drawing: false,
             board_labels: Vec::new(), talk_chain: 0, hands: crate::hands::Mode::Idle,
-            notify_follow: false, guide: crate::guide::Mode::Idle, teach: crate::teach::Mode::Idle, known_names: vec![], last_task_end: None, dismissed: false, front_chat: false,
+            notify_follow: false, guide: crate::guide::Mode::Idle, teach: crate::teach::Mode::Idle, known_names: vec![], history_names: vec![], last_task_end: None, dismissed: false, front_chat: false,
         }
     }
 
@@ -355,6 +359,10 @@ impl Engine {
     /// The names of people and chats the user talks with (normalised), from contacts.rs.
     pub fn set_known_names(&mut self, names: Vec<String>) {
         self.known_names = names;
+    }
+
+    pub fn set_history_names(&mut self, names: Vec<String>) {
+        self.history_names = names;
     }
 
     /// What the lesson is doing: while it is not idle or paused, the next final utterance is the learner's answer.
@@ -651,6 +659,25 @@ impl Engine {
                 u.final_seen = true;
                 self.idle_at = None;
                 out.push(Out::ForgetContact { name: crate::hands::raw_goal(&t.text, &name) });
+                self.close_utt(now, &mut out);
+                return out;
+            }
+        }
+        // History (history.rs): "Robin, what do you know about X", "who is X" (a known name only), "refresh my history".
+        // Never while a task waits for an OK or an answer.
+        let hands_free = !matches!(self.hands, crate::hands::Mode::Waiting | crate::hands::Mode::Asking);
+        if t.is_final && !u.acted && !u.about_robin && !self.drawing && self.teach == crate::teach::Mode::Idle && hands_free && wake_rest.is_some() {
+            let cmd = wake_rest.as_deref().unwrap_or("");
+            let hook = match crate::history::ask(cmd, &self.history_names) {
+                Some(name) => Some(crate::history::Hook::Ask { name: crate::hands::raw_goal(&t.text, &name) }),
+                None => crate::history::is_refresh(cmd).then_some(crate::history::Hook::Refresh),
+            };
+            if let Some(h) = hook {
+                u.acted = true;
+                u.for_robin = true;
+                u.final_seen = true;
+                self.idle_at = None;
+                out.push(Out::History(h));
                 self.close_utt(now, &mut out);
                 return out;
             }
@@ -1526,6 +1553,29 @@ mod tests {
         assert!(audits(&o).iter().all(|v| !v.to_string().to_lowercase().contains("prashant")), "no names in audit");
         let o = e.on_transcript(1000.0, &tr(2, "Robin, forget my progress on Rust.", true, Some(1000.0), 1000.0));
         assert!(!o.iter().any(|x| matches!(x, Out::ForgetContact { .. })));
+    }
+
+    #[test]
+    fn history_questions_go_to_the_daemon_and_who_is_only_for_known_names() {
+        use crate::history::Hook as HH;
+        let hist = |o: &[Out]| o.iter().find_map(|x| if let Out::History(h) = x { Some(h.clone()) } else { None });
+        let mut e = eng();
+        e.set_history_names(vec!["akshay rao".into()]);
+        let o = e.on_transcript(0.0, &tr(1, "Robin, what do you know about Akshay Rao?", true, Some(0.0), 0.0));
+        assert_eq!(hist(&o), Some(HH::Ask { name: "Akshay Rao".into() }), "{o:?}");
+        assert!(o.iter().all(|x| !matches!(x, Out::Hands(_) | Out::Look(_))));
+        assert!(audits(&o).iter().all(|v| !v.to_string().to_lowercase().contains("akshay")), "no names in audit");
+        let o = e.on_transcript(1000.0, &tr(2, "Robin, who is Akshay?", true, Some(1000.0), 1000.0));
+        assert_eq!(hist(&o), Some(HH::Ask { name: "Akshay".into() }));
+        let o = e.on_transcript(2000.0, &tr(3, "Robin, refresh my history.", true, Some(2000.0), 2000.0));
+        assert_eq!(hist(&o), Some(HH::Refresh));
+        // An unknown name and "who is this" stay questions about the screen; no wake word, nothing.
+        let o = e.on_transcript(3000.0, &tr(4, "Robin, who is this?", true, Some(3000.0), 3000.0));
+        assert_eq!(hist(&o), None);
+        let o = e.on_transcript(4000.0, &tr(5, "Robin, who is calling?", true, Some(4000.0), 4000.0));
+        assert_eq!(hist(&o), None);
+        let o = e.on_transcript(60_000.0, &tr(6, "what do you know about Akshay Rao", true, Some(60_000.0), 60_000.0));
+        assert_eq!(hist(&o), None);
     }
 
     #[test]

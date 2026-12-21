@@ -9,6 +9,8 @@ use robind::engine::{Engine, Out};
 use robind::guide::{self, Guides};
 use robind::teach::{self, TOut, Teach};
 use robind::contacts::{self, Contacts};
+use robind::history::{self, History};
+use robind::history_build;
 use robind::agents::{self, Agents, GOut};
 use robind::ipc::{read_frame, write_frame, Incoming};
 use robind::dropped::{Inbox, Subject};
@@ -81,6 +83,8 @@ enum Ev {
     AgentEventLive(agents::Event, bool),
     AgentsScanned(u64, Vec<agents::Session>, Option<agents::Project>),
     AgentJobDone(String, Result<agents::Done, String>),
+    /// `robin-history refresh` ended: its exit code and when it started.
+    HistoryDone(Option<i32>, f64),
 }
 
 /// The model-backed parts: Look and its pool, Hands and its two tiers (the strong one started on first use),
@@ -136,6 +140,10 @@ struct Brains {
     names_dirty: bool,
     /// The "Forget <name>?" card up: its id and the name.
     forget_card: Option<(String, String)>,
+    /// The user's history graph (history.rs). None in an eval or a run outside the app's own folder.
+    history: Option<History>,
+    /// A `robin-history refresh` this daemon started is running (since when).
+    history_job: Option<f64>,
 }
 
 impl Brains {
@@ -159,6 +167,19 @@ impl Brains {
     /// A busy Robin or another unasked card: `me` must not show its card now.
     fn held_back(&self, me: Unasked) -> bool {
         self.busy() || self.cards_up().besides(me)
+    }
+
+    /// History facts for a model prompt that names known people, organisations or projects (history.rs), and the
+    /// audit record of how many (never which).
+    fn history_context(&mut self, text: &str, queue: &mut std::collections::VecDeque<Out>) -> Option<String> {
+        let h = self.history.as_mut()?;
+        let now = now_ms();
+        self.names_dirty |= h.reload_if_changed(now, false);
+        let c = h.context(text)?;
+        let n = c.lines().filter(|l| l.starts_with("- ")).count();
+        eprintln!("robind: history context facts={n}");
+        queue.push_back(Out::Audit(serde_json::json!({"t": now, "kind": "history", "event": "context", "counts": {"facts": n}, "ms": 0, "ok": true})));
+        Some(c)
     }
 
     /// A Hands task or its approval is up: a demo Run must not replace it.
@@ -713,9 +734,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, tool_call: None, ambient_job: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![],
         notify: Notify::new(), notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, agents: Agents::new(home_dir()), ev_tx: ev_tx.clone(),
         contacts: Contacts::start(home_run, Contacts::default_dir()), names_dirty: true, forget_card: None,
+        history: History::start(home_run, history::default_dir()), history_job: None,
         agent_runs: Vec::new(),
     };
     eprintln!("robind: contacts {}", b.contacts.as_ref().map_or(0, Contacts::len));
+    eprintln!("robind: history {}", b.history.as_ref().map_or(0, History::len));
     // An eval drives the desktop alone: no demo Run card, no guide over the socket.
     b.guide.set_eval(eval_mode);
     b.teach.set_eval(eval_mode);
@@ -1007,6 +1030,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     // A task the user asked for that the planner could not do: offer to ask ChatGPT (docs/AGENTS.md).
                     if v["kind"] == "task" && v["why"] == "gave_up" {
                         if let Some(goal) = b.hands.take_gave_up() {
+                            let hc = b.history_context(&goal, &mut queue);
+                            b.agents.set_history(hc);
                             let r = b.agents.offer(now_ms(), goal);
                             queue.extend(b.agents_outs(r));
                         }
@@ -1135,8 +1160,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Out::ForgetContact { name } => {
                     // "Robin, forget Prashant": a click-only card first (Enter or Esc meant for an app never forgets).
                     let found = b.contacts.as_ref().and_then(|c| c.find(&name));
+                    // The history graph too (history.rs): the same forgotten.json hides the name in both.
+                    let facts = b.history.as_ref().map_or(0, |h| h.known_facts(&name));
+                    let found = match (found, facts) {
+                        (f, 0) => f,
+                        (Some((n, from)), k) if from.starts_with("seen in") => Some((n, format!("{from}, and {k} facts in your history graph"))),
+                        (f, k) => Some((f.map_or_else(|| name.trim().to_string(), |f| f.0), format!("{k} facts in your history graph"))),
+                    };
                     let text = match &found {
-                        Some((n, from)) => format!("Forget {n} ({from})? Robin will no longer know when you talked."),
+                        Some((n, from)) => format!("Forget {n} ({from})? Robin will no longer know when you talked or what your notes say about them."),
                         None => "Robin doesn\u{2019}t remember anyone by that name.".to_string(),
                     };
                     match found {
@@ -1149,6 +1181,53 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         None => queue.push_back(Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: false })),
                     }
+                }
+                Out::History(h) => {
+                    let now = now_ms();
+                    let text = match (h, b.history.as_mut()) {
+                        (_, None) => "Your history is not available in this run.".to_string(),
+                        (history::Hook::Ask { name }, Some(hi)) => {
+                            b.names_dirty |= hi.reload_if_changed(now, false);
+                            let talked = b.contacts.as_ref().and_then(|c| c.last_talked(&name));
+                            let (text, facts) = hi.card(&name, talked);
+                            eprintln!("robind: history ask facts={facts}");
+                            queue.push_back(Out::Audit(serde_json::json!({"t": now, "kind": "history", "event": "ask", "counts": {"facts": facts}, "ms": (now_ms() - now).round(), "ok": facts > 0})));
+                            text
+                        }
+                        (history::Hook::Refresh, Some(hi)) => {
+                            // A plain child process (it outlives robind and holds its own lock); the done card comes
+                            // from Ev::HistoryDone.
+                            let exe = std::env::current_exe().ok().map(|p| p.with_file_name("robin-history")).filter(|p| p.is_file());
+                            let ok = b.history_job.is_none() && exe.is_some();
+                            queue.push_back(Out::Audit(serde_json::json!({"t": now, "kind": "history", "event": "refresh_start", "counts": {}, "ms": 0, "ok": ok})));
+                            match (b.history_job, exe) {
+                                (Some(_), _) => "Already updating your history.".to_string(),
+                                (None, None) => "robin-history is not installed next to robind.".to_string(),
+                                (None, Some(exe)) => {
+                                    eprintln!("robind: history refresh start");
+                                    let tx = b.ev_tx.clone();
+                                    b.history_job = Some(now);
+                                    tokio::spawn(async move {
+                                        let code = tokio::process::Command::new(exe)
+                                            .arg("refresh")
+                                            .stdin(std::process::Stdio::null())
+                                            .stdout(std::process::Stdio::null())
+                                            .stderr(std::process::Stdio::null())
+                                            .status()
+                                            .await
+                                            .ok()
+                                            .and_then(|s| s.code());
+                                        let _ = tx.send(Ev::HistoryDone(code, now));
+                                    });
+                                    match history_build::eta_min(hi.dir()) {
+                                        Some(n) => format!("Updating your history, about {n} min."),
+                                        None => "Updating your history. The first run can take most of an hour.".to_string(),
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    queue.push_back(Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: false }));
                 }
                 Out::Guide(h) => {
                     eprintln!("robind: guide {h:?}");
@@ -1168,6 +1247,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 .collect();
                             let socratic = socratic || (kind == teach::Kind::Interview && interview_socratic_setting());
                             let front = b.front.clone();
+                            let hc = b.history_context(&topic, &mut queue);
+                            b.teach.set_history(hc);
                             b.teach.start(now, kind, &topic, socratic, prior, front)
                         }
                         teach::Hook::Review => {
@@ -1204,6 +1285,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         agents::Hook::Tell { .. } => "message",
                         agents::Hook::Ask { .. } => "ask",
                     });
+                    if let agents::Hook::Ask { question, .. } = &h {
+                        let hc = b.history_context(question, &mut queue);
+                        b.agents.set_history(hc);
+                    }
                     let r = b.agents.on_hook(now_ms(), h);
                     queue.extend(b.agents_outs(r));
                 }
@@ -1230,9 +1315,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Out::Look(h) => {
                     // P6: what was dropped goes with the next confirmed question.
-                    if matches!(&h, look::Hook::Ask { question: Some(_), is_final: true, .. }) {
+                    if let look::Hook::Ask { question: Some(q), is_final: true, .. } = &h {
                         let sj = b.inbox.take(now_ms());
                         b.look.set_subject(sj);
+                        let hc = b.history_context(q, &mut queue);
+                        b.look.set_history(hc);
                     }
                     queue.extend(b.look.on_hook(now_ms(), &h))
                 }
@@ -1251,6 +1338,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let people = b.contacts.as_ref().map(|c| c.lookup(goal)).unwrap_or_default();
                         eprintln!("robind: contacts matched={}", people.len());
                         b.hands.set_people(people);
+                        let hc = b.history_context(goal, &mut queue);
+                        b.hands.set_history(hc);
                     }
                     queue.extend(b.hands.on_hook(now_ms(), &h));
                 }
@@ -1321,8 +1410,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         engine.set_teach(b.teach.mode());
         engine.set_last_task_end(b.hands.last_ended_at());
         engine.set_front_app(b.front.as_deref());
+        // The history graph is reloaded when a refresh replaced it (its mtime, checked at most once a minute).
+        if let Some(h) = b.history.as_mut() {
+            b.names_dirty |= h.reload_if_changed(now_ms(), false);
+        }
         if std::mem::take(&mut b.names_dirty) {
             engine.set_known_names(b.contacts.as_ref().map(Contacts::names).unwrap_or_default());
+            engine.set_history_names(b.history.as_ref().map(History::names).unwrap_or_default());
         }
         let alone_at = alone_since.map(|t| t + ALONE_EXIT_MS);
         let strong_idle = b.strong.as_ref().and_then(Pool::idle_deadline);
@@ -1562,6 +1656,31 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             let _ = tx.send(Ev::AgentEventLive(e, live));
                         });
                     }
+                    Ev::HistoryDone(code, t0) => {
+                        b.history_job = None;
+                        let now = now_ms();
+                        let st = b.history.as_ref().and_then(|h| history_build::read_status(h.dir()));
+                        let failed = st.as_ref().and_then(|s| s["notes"]["failed"].as_u64()).unwrap_or(0);
+                        let text = match (b.history.as_mut(), code) {
+                            (Some(h), Some(0 | 1)) => {
+                                b.names_dirty |= h.reload_if_changed(now, true);
+                                let mut t = format!("History updated: {} entities, {} relations.", h.len(), h.relations());
+                                if failed > 0 {
+                                    t += &format!(" {failed} note{} could not be read and kept their last facts.", if failed == 1 { "" } else { "s" });
+                                }
+                                t
+                            }
+                            (_, Some(75)) => "A history update is already running.".to_string(),
+                            _ => "The history update failed. robin-history status says more.".to_string(),
+                        };
+                        eprintln!("robind: history refresh done code={code:?}");
+                        let counts = st.as_ref().map(|s| serde_json::json!({"entities": s["after"]["entities"], "relations": s["after"]["relations"], "to_model": s["notes"]["to_model"], "failed": failed})).unwrap_or_default();
+                        let outs = vec![
+                            Out::Audit(serde_json::json!({"t": now, "kind": "history", "event": "refresh_done", "counts": counts, "ms": (now - t0).round(), "ok": code == Some(0)})),
+                            Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: false }),
+                        ];
+                        flush(outs, &client, &mut audit, &mut b, &dg);
+                    }
                     Ev::AgentEventLive(e, live) => {
                         eprintln!("robind: agents event {} {} {} live={live}", e.agent.as_str(), if e.kind == agents::EventKind::NeedsInput { "needs_input" } else { "done" }, e.session);
                         let g = b.agents_gate(now_ms());
@@ -1697,13 +1816,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     _ if b.forget_card.as_ref().is_some_and(|f| f.0 == id) => {
                                         let (_, name) = b.forget_card.take().unwrap_or_default();
                                         let mut outs = vec![];
-                                        if let (true, Some(c)) = (ok, b.contacts.as_mut()) {
-                                            let removed = c.forget(now, &name).unwrap_or_else(|e| {
-                                                eprintln!("robind: contacts forget failed: {}", e.kind());
-                                                0
-                                            });
+                                        if ok && (b.contacts.is_some() || b.history.is_some()) {
+                                            if let Some(c) = b.contacts.as_mut() {
+                                                let removed = c.forget(now, &name).unwrap_or_else(|e| {
+                                                    eprintln!("robind: contacts forget failed: {}", e.kind());
+                                                    0
+                                                });
+                                                outs.push(Out::Audit(serde_json::json!({"t": now, "kind": "contacts_forget", "removed": removed})));
+                                            }
+                                            if let Some(h) = b.history.as_mut() {
+                                                let r = h.forget(&name);
+                                                if let Err(e) = &r {
+                                                    eprintln!("robind: history forget failed: {}", e.kind());
+                                                }
+                                                let gone = r.as_ref().map_or(0, |n| *n);
+                                                outs.push(Out::Audit(serde_json::json!({"t": now, "kind": "history", "event": "forget", "counts": {"entities": gone}, "ms": 0, "ok": r.is_ok()})));
+                                            }
                                             b.names_dirty = true;
-                                            outs.push(Out::Audit(serde_json::json!({"t": now, "kind": "contacts_forget", "removed": removed})));
                                             let text = format!("Forgot {name}.");
                                             outs.push(Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: false }));
                                         }

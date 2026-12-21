@@ -87,8 +87,8 @@ enum Ev {
     ExplainFound(Result<Found, String>),
     /// A code map job (docs/JOBS.md): Codex's events so far, then its verified map (or why not).
     JobSteps(String, u32),
-    /// A map job ended: the map's key (repository or document path), the cache path it was made for, the map.
-    CodemapDone(String, Result<(PathBuf, Option<PathBuf>, codemap::Map, codemap::Stats), String>),
+    /// A map job ended: the map's key (repository or document path), what it was made for (`codemap::ident`), the map.
+    CodemapDone(String, Result<(PathBuf, String, codemap::Map, codemap::Stats), String>),
     /// The user's project folders, for "Robin, how does <name> work".
     Projects(Vec<(PathBuf, bool)>),
 }
@@ -446,7 +446,9 @@ impl Brains {
                 None => explain_found(&home_dir(), root, name),
             };
             let found = match (found, recent) {
-                (Ok(Found::NeedsMap { root, name, cache, doc, .. }), Some((made, map))) if codemap::fresh(made.as_deref(), cache.as_deref()) => Ok(Found::Ready { root, name, map, doc }),
+                (Ok(Found::NeedsMap { root, name, cache, doc, .. }), Some((made, map))) if codemap::fresh(&made, &codemap::ident(cache.as_deref(), &root)) => {
+                    Ok(Found::Ready { root, name, map, doc })
+                }
                 (f, _) => f,
             };
             let _ = tx.send(Ev::ExplainFound(found));
@@ -518,6 +520,11 @@ impl Brains {
         let jid = id.clone();
         let h = tokio::task::spawn_local(async move {
             let _guard = guard;
+            // What the map is made for, taken before Codex reads (a folder outside git: its files now).
+            let made = {
+                let (c, r) = (cache.clone(), root.clone());
+                tokio::task::spawn_blocking(move || codemap::ident(c.as_deref(), &r)).await.unwrap_or_default()
+            };
             let (steps_tx, sid) = (tx.clone(), jid.clone());
             let mut told = 0;
             let r = run_agent_job_counting(job, move |n| {
@@ -543,7 +550,7 @@ impl Brains {
                             eprintln!("robind: codemap not cached ({})", e.kind());
                         }
                     }
-                    v.map(|(m, st)| (key, cache, m, st))
+                    v.map(|(m, st)| (key, made, m, st))
                 })
                 .await
                 .unwrap_or_else(|_| Err("it could not be checked".into())),

@@ -845,13 +845,13 @@ pub fn broad_folder(root: &Path) -> Option<Vec<PathBuf>> {
     (repos.len() >= 2 || files > MAX_PLAIN_FILES).then(|| repos.into_iter().take(4).collect())
 }
 
-/// Maps just made, by repository (or document) path, with the cache path they were made for (its commit, or the
-/// document's content; None outside git), for the tour that waits on them. At most 4.
+/// Maps just made, by repository (or document) path, with what they were made for ([`ident`]), for the tour that
+/// waits on them. At most 4.
 #[derive(Default)]
-pub struct Recent(Vec<(PathBuf, Option<PathBuf>, Map)>);
+pub struct Recent(Vec<(PathBuf, String, Map)>);
 
 impl Recent {
-    pub fn put(&mut self, key: PathBuf, made: Option<PathBuf>, map: Map) {
+    pub fn put(&mut self, key: PathBuf, made: String, map: Map) {
         self.0.retain(|e| e.0 != key);
         self.0.push((key, made, map));
         if self.0.len() > 4 {
@@ -859,7 +859,7 @@ impl Recent {
         }
     }
 
-    pub fn take(&mut self, key: &Path) -> Option<(Option<PathBuf>, Map)> {
+    pub fn take(&mut self, key: &Path) -> Option<(String, Map)> {
         let i = self.0.iter().position(|e| e.0 == key)?;
         let (_, made, map) = self.0.remove(i);
         Some((made, map))
@@ -870,9 +870,33 @@ impl Recent {
     }
 }
 
-/// A map made for the cache path `made` still fits the files when they give the same cache path `now` (the same
-/// commit, or the same document content).
-pub fn fresh(made: Option<&Path>, now: Option<&Path>) -> bool {
+/// What a map is made for: its cache path (the commit, or the document's content), else, outside git, the folder's
+/// files: how many and the newest change. Blocking.
+pub fn ident(cache: Option<&Path>, root: &Path) -> String {
+    if let Some(c) = cache {
+        return format!("cache:{}", c.display());
+    }
+    let (mut files, mut newest) = (0u64, 0u128);
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let hidden = e.file_name().to_string_lossy().starts_with('.');
+            match e.metadata() {
+                Ok(m) if m.is_dir() && !hidden => stack.push(e.path()),
+                Ok(m) if m.is_file() => {
+                    files += 1;
+                    let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+                    newest = newest.max(t);
+                }
+                _ => {}
+            }
+        }
+    }
+    format!("files:{files}:{newest}")
+}
+
+/// A map made for `made` still fits the files when they give the same [`ident`] `now`.
+pub fn fresh(made: &str, now: &str) -> bool {
     made == now
 }
 
@@ -1109,20 +1133,35 @@ mod tests {
         let (m, _) = verify(d.path(), &answer()).unwrap();
         let mut r = Recent::default();
         let (a, b) = (PathBuf::from("/h/a"), PathBuf::from("/h/b"));
-        r.put(a.clone(), Some("/c/a-1.json".into()), m.clone());
-        r.put(b.clone(), None, m.clone());
+        let id1 = ident(Some(Path::new("/c/a-1.json")), Path::new("/h/a"));
+        r.put(a.clone(), id1.clone(), m.clone());
+        r.put(b.clone(), "x".into(), m.clone());
         assert!(r.take(Path::new("/h/c")).is_none());
         let (made, _) = r.take(&a).unwrap();
         assert!(r.take(&a).is_none(), "taken once");
-        assert!(fresh(made.as_deref(), Some(Path::new("/c/a-1.json"))));
-        assert!(!fresh(made.as_deref(), Some(Path::new("/c/a-2.json"))), "another commit");
-        assert!(!fresh(made.as_deref(), None));
+        assert!(fresh(&made, &id1));
+        assert!(!fresh(&made, &ident(Some(Path::new("/c/a-2.json")), Path::new("/h/a"))), "another commit");
         r.forget(&b);
         assert!(r.take(&b).is_none());
         for i in 0..6 {
-            r.put(PathBuf::from(format!("/h/{i}")), None, m.clone());
+            r.put(PathBuf::from(format!("/h/{i}")), String::new(), m.clone());
         }
         assert!(r.take(Path::new("/h/0")).is_none() && r.take(Path::new("/h/5")).is_some(), "at most 4");
+    }
+
+    #[test]
+    fn a_folder_outside_git_is_told_by_its_files() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("src")).unwrap();
+        std::fs::write(d.path().join("src/a.py"), "x").unwrap();
+        let made = ident(None, d.path());
+        assert!(fresh(&made, &ident(None, d.path())), "unchanged");
+        std::fs::write(d.path().join("src/b.py"), "y").unwrap();
+        let two = ident(None, d.path());
+        assert!(!fresh(&made, &two), "a file added");
+        let f = std::fs::OpenOptions::new().write(true).open(d.path().join("src/a.py")).unwrap();
+        f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60)).unwrap();
+        assert!(!fresh(&two, &ident(None, d.path())), "a file changed");
     }
 
     #[test]

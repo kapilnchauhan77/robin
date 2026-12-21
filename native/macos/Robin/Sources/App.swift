@@ -35,6 +35,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var choice: ChoiceCard!
     private var userInput: UserInputMonitor!
     private var notifications: NotificationWatcher!
+    private var voice: Voice!
     private let screenItem = NSMenuItem(title: "Allow Screen Recording (to ask about the screen)\u{2026}", action: #selector(openScreenSettings), keyEquivalent: "")
     private let axItem = NSMenuItem(title: "Allow Accessibility (exact pointing)\u{2026}", action: #selector(askAccessibility), keyEquivalent: "")
     private var axHintShown = false
@@ -49,6 +50,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ink = InkOverlay()
         hands = Hands(daemon: daemon, actions: actions)
         choice = ChoiceCard(daemon: daemon)
+        voice = Voice(daemon: daemon, silent: flags.audioFile != nil)
         choice.screen = { [weak self] in self?.presence.currentScreen }
         userInput = UserInputMonitor(daemon: daemon)
         userInput.start()
@@ -78,6 +80,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             self.front.report()
             self.daemon.send(["type": "ambient", "on": self.ambientOn])
+            self.voice.stop()  // a new robind knows nothing of what the old one queued
         }
         presence.setAmbient(ambientOn)
         daemon.onStuck = { [weak self] text in
@@ -157,6 +160,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             choice.show(id: id, text: t, yes: m["yes"] as? String ?? "Yes", no: m["no"] as? String ?? "No",
                         ttlMs: m["ttl_ms"] as? Double ?? 60000, keys: m["keys"] as? Bool ?? true,
                         options: m["options"] as? [String] ?? [], input: m["input"] as? Bool ?? false)
+        case "speak":
+            guard let id = m["id"] as? String, let t = m["text"] as? String else { return }
+            voice.speak(id: id, text: t)
+        case "speak_stop":
+            voice.stop()
         case "clear_ink":
             ink.clear()  // a choice card stays: only its own `dismiss_choice` takes it down
         case "dismiss_choice":

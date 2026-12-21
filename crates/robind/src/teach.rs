@@ -2131,6 +2131,8 @@ struct Tour {
     window: Option<Window>,
     /// A document's lines an answer rests on, shown over the tour's own window until the next step or answer.
     overlay: Option<Window>,
+    /// The last code panel message of the tour's own window (with its notes), sent again when the overlay goes.
+    panel: Option<Value>,
     /// The last explanation and its question card, for "repeat".
     say: String,
     last_card: Option<String>,
@@ -2152,7 +2154,7 @@ impl Tour {
         }
         match &self.window {
             Some(w) => {
-                out.push(TOut::BoardMsg(code_msg(w, &[], self.doc)));
+                out.push(TOut::BoardMsg(self.panel.clone().unwrap_or_else(|| code_msg(w, &[], self.doc))));
                 self.shown = Some(w.path.clone());
             }
             None => {
@@ -2360,7 +2362,7 @@ impl Teach {
         l.editor = front.filter(|f| EDITORS.iter().any(|e| e.eq_ignore_ascii_case(f)));
         let mut tour = Tour {
             map: None, root, name, doc, level: Level::Arch, pos: 0, deep: 0, recap: 0, recap_n: 0, tries: 0, drawn: vec![], muted: !voice,
-            shown: None, window: None, overlay: None, say: String::new(), last_card: None, pending: None, recall_retry: false, spoken: 0,
+            shown: None, window: None, overlay: None, panel: None, say: String::new(), last_card: None, pending: None, recall_retry: false, spoken: 0,
         };
         let components = map.as_ref().map_or(0, |m| m.components.len());
         out.push(TOut::Audit(json!({"t": now, "kind": "teach", "event": "tour_start", "lesson": l.id, "source": if doc { "doc" } else if tour.root.is_some() { "code" } else { "topic" }, "components": components, "cached": cached, "voice": voice})));
@@ -2449,7 +2451,9 @@ impl Teach {
                 t.window = t.root.as_deref().and_then(|r| read_window(r, &file, line, end));
                 if let Some(w) = &t.window {
                     let notes: Vec<(u32, String)> = c.key.iter().filter(|k| k.file == w.path).map(|k| (k.line, k.why.clone())).collect();
-                    msgs.push(code_msg(w, &valid_notes(w, &notes), t.doc));
+                    let m = code_msg(w, &valid_notes(w, &notes), t.doc);
+                    t.panel = Some(m.clone());
+                    msgs.push(m);
                     t.shown = Some(w.path.clone());
                 }
             }
@@ -2462,7 +2466,9 @@ impl Teach {
                 };
                 match &t.window {
                     Some(w) => {
-                        msgs.push(code_msg(w, &[], t.doc));
+                        let m = code_msg(w, &[], t.doc);
+                        t.panel = Some(m.clone());
+                        msgs.push(m);
                         t.shown = Some(w.path.clone());
                     }
                     None => {
@@ -2566,7 +2572,9 @@ impl Teach {
             (Level::Code | Level::Deeper, Some(w)) => {
                 let notes = valid_notes(w, notes);
                 if !notes.is_empty() {
-                    out.push(TOut::BoardMsg(code_msg(w, &notes, tour.doc)));
+                    let m = code_msg(w, &notes, tour.doc);
+                    tour.panel = Some(m.clone());
+                    out.push(TOut::BoardMsg(m));
                 }
             }
             _ => {}
@@ -3863,7 +3871,8 @@ mod tests {
         turn(&mut t, 1.0, &job_id(&o), r#"{"say":"It starts here.","question":"Why here?","expect":"x y z"}"#);
         let o = t.on_hook(2.0, &Hook::Nav(Nav::Deeper));
         assert_eq!(msgs(&o)[0]["path"], "src/main.rs");
-        turn(&mut t, 3.0, &job_id(&o), r#"{"say":"run is separate.","question":"Why separate?","expect":"x y z"}"#);
+        let o = turn(&mut t, 3.0, &job_id(&o), r#"{"say":"run is separate.","notes":[{"line":4,"text":"its own fn"}],"question":"Why separate?","expect":"x y z"}"#);
+        assert_eq!(msgs(&o)[0]["notes"], json!([{"line": 4, "text": "its own fn"}]));
         let docs = tempfile::tempdir().unwrap();
         std::fs::write(docs.path().join("rcm.md"), (1..=30).map(|i| format!("Line {i}\n")).collect::<String>()).unwrap();
         let root = std::fs::canonicalize(docs.path()).unwrap();
@@ -3871,6 +3880,7 @@ mod tests {
         // The next answer: the tour's code is back in the panel, and its turn reads that code, not the document.
         let o = t.on_hook(4.0, &Hook::Answer { text: "to test it".into() });
         assert_eq!(msgs(&o)[0]["path"], "src/main.rs", "{o:?}");
+        assert_eq!(msgs(&o)[0]["notes"], json!([{"line": 4, "text": "its own fn"}]), "with the step's notes");
         assert!(job_text(&o).contains("<code_content> src/main.rs") && !job_text(&o).contains("rcm.md"));
         assert!(t.on_hook(6.0, &Hook::OpenInEditor { path: "rcm.md".into(), line: 5 }).is_empty(), "the document is not shown any more");
     }

@@ -169,6 +169,39 @@ pub struct Engine {
 
 /// Utterance ids remembered as Robin's own voice.
 const ECHO_KEEP: usize = 16;
+/// Shown when an utterance dropped as Robin's echo ended after its speech while a question is open.
+pub const SAY_AGAIN: &str = "Didn\u{2019}t catch that, say it again.";
+
+/// What a transcript is ([`Engine::heard`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Heard {
+    /// Robin's own voice: only its wake-word controls count.
+    Own,
+    /// The user's words (the leading echo of Robin's speech removed).
+    User(Transcript),
+}
+
+/// What each speech still playing says, by id: the daemon records each `speak` as it goes out, and on `spoke` the
+/// engine gets the text ([`Engine::spoke`]) to tell a late echo from the user.
+#[derive(Debug, Default)]
+pub struct Speech(Vec<(String, String)>);
+
+impl Speech {
+    pub fn sent(&mut self, m: &Outgoing) {
+        if let Outgoing::Speak { id, text } = m {
+            self.0.push((id.clone(), text.clone()));
+            if self.0.len() > 32 {
+                self.0.remove(0);
+            }
+        }
+    }
+
+    /// Speech `id` ended: its text, once.
+    pub fn done(&mut self, id: &str) -> Option<String> {
+        let i = self.0.iter().position(|(s, _)| s == id)?;
+        Some(self.0.remove(i).1)
+    }
+}
 /// After a speech ends, a final that repeats it is its echo for this long.
 const ECHO_MS: f64 = 3000.0;
 /// A final whose word pairs are at least this share of the last speech's is its echo.
@@ -510,31 +543,39 @@ impl Engine {
             return out;
         }
         self.max_utt = Some(t.utterance);
-        if t.speaking && !self.echo_utts.contains(&t.utterance) {
-            self.echo_utts.push(t.utterance);
-            if self.echo_utts.len() > ECHO_KEEP {
-                self.echo_utts.remove(0);
-            }
+        if t.speaking {
+            self.remember_echo(t.utterance);
         }
-        // A final that repeats what Robin just said is its echo, finalised after the speech ended.
-        if !t.speaking && t.is_final && self.is_echo(now, &t.text) {
-            eprintln!("robind: echo of own speech dropped utt={}", t.utterance);
-            self.echo_utts.push(t.utterance);
-            if self.utt.as_ref().is_some_and(|u| u.id == t.utterance) {
-                self.utt = None;
+        // Heard while Robin speaks (C4), later parts of an utterance that began then, or a final that repeats what
+        // Robin just said: its own voice. Only "Robin, stop / quiet / pause / skip / next" count; nothing else of it
+        // is a command, an answer or talk.
+        let user;
+        let t = match self.heard(now, t) {
+            Heard::User(u) => {
+                user = u;
+                &user
             }
-            return out;
-        }
-        // Heard while Robin speaks (C4), or later parts of an utterance that began then: mostly its own voice. Only
-        // "Robin, stop / quiet / pause / skip / next" count; nothing else of it is a command, an answer or talk.
-        if t.speaking || self.echo_utts.contains(&t.utterance) {
-            if t.is_final {
-                if let Some(o) = find_wake(&t.text).and_then(|r| speaking_control(&r, self.teach, self.tour)) {
-                    out.extend(o);
+            Heard::Own => {
+                if !t.speaking && t.is_final && !self.echo_utts.contains(&t.utterance) {
+                    eprintln!("robind: echo of own speech dropped utt={}", t.utterance);
+                    self.remember_echo(t.utterance);
+                    if self.utt.as_ref().is_some_and(|u| u.id == t.utterance) {
+                        self.utt = None;
+                    }
                 }
+                if t.is_final {
+                    match find_wake(&t.text).and_then(|r| speaking_control(&r, self.teach, self.tour)) {
+                        Some(o) => out.extend(o),
+                        // The learner may have answered over the end of the speech: ask again rather than say nothing.
+                        None if !t.speaking && self.teach == crate::teach::Mode::Waiting && self.spoke_before(t.t_speech_end) => {
+                            out.push(Out::Send(Outgoing::Card { text: SAY_AGAIN.into(), ttl_ms: 4000, error: false }));
+                        }
+                        None => {}
+                    }
+                }
+                return out;
             }
-            return out;
-        }
+        };
         if self.utt.as_ref().map(|u| u.id) != Some(t.utterance) {
             self.close_utt(now, &mut out);
             self.utt = Some(Utt {
@@ -1242,6 +1283,55 @@ impl Engine {
     /// Robin finished saying `text` (`spoke`): a final repeating it within 3 s is its echo, not the user.
     pub fn spoke(&mut self, now: f64, text: &str) {
         self.spoken = Some((word_pairs(text), now));
+    }
+
+    fn remember_echo(&mut self, utt: i64) {
+        if !self.echo_utts.contains(&utt) {
+            self.echo_utts.push(utt);
+            if self.echo_utts.len() > ECHO_KEEP {
+                self.echo_utts.remove(0);
+            }
+        }
+    }
+
+    /// The speaker went quiet more than 300 ms after Robin's last speech ended.
+    fn spoke_before(&self, speech_end: Option<f64>) -> bool {
+        matches!((&self.spoken, speech_end), (Some((_, at)), Some(e)) if e > at + 300.0)
+    }
+
+    /// Whether `t` is Robin's own voice (nothing but the engine's wake-word controls may hear it: not ambient help,
+    /// the monitor or the drawing) or the user's. A final of an utterance that began while Robin spoke is the user's
+    /// when 3 words or more are left after its leading echo (the word pairs of the last speech).
+    pub fn heard(&self, now: f64, t: &Transcript) -> Heard {
+        if t.speaking {
+            return Heard::Own;
+        }
+        if self.echo_utts.contains(&t.utterance) {
+            if !t.is_final || find_wake(&t.text).is_some() {
+                return Heard::Own;
+            }
+            return match self.after_echo(&t.text).filter(|rest| !self.is_echo(now, rest)) {
+                Some(rest) => Heard::User(Transcript { text: rest, ..t.clone() }),
+                None => Heard::Own,
+            };
+        }
+        if t.is_final && self.is_echo(now, &t.text) {
+            return Heard::Own;
+        }
+        Heard::User(t.clone())
+    }
+
+    /// The words left after the leading run of the last speech's word pairs, when 3 or more.
+    fn after_echo(&self, text: &str) -> Option<String> {
+        let said = &self.spoken.as_ref()?.0;
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let norm: Vec<String> = words.iter().map(|w| normalize(w)).collect();
+        let mut k = 0;
+        while k + 1 < words.len() && said.contains(&(norm[k].clone(), norm[k + 1].clone())) {
+            k += 1;
+        }
+        let rest = if k == 0 { &words[..] } else { &words[k + 1..] };
+        (rest.len() >= 3).then(|| rest.join(" "))
     }
 
     /// At least 3 words, most of whose word pairs are in the speech that ended up to 3 s ago. A wake word is never
@@ -2801,6 +2891,56 @@ mod tests {
         assert_eq!(e.on_transcript(4900.0, &tr(8, "Robin, stop.", true, Some(4800.0), 4900.0)), vec![Out::Send(Outgoing::SpeakStop)]);
         // The user's own answer, later: heard.
         assert_eq!(answers(&e.on_transcript(9000.0, &tr(9, "The entry point calls run first.", true, Some(9000.0), 9000.0))), 1);
+    }
+
+    #[test]
+    fn an_answer_over_the_end_of_the_speech_is_kept_or_asked_again() {
+        use crate::teach::{Hook as T, Mode};
+        let answer = |o: &[Out]| teach_hooks(o).into_iter().find_map(|h| if let T::Answer { text } = h { Some(text.clone()) } else { None });
+        let mut e = eng();
+        e.set_teach(Mode::Waiting);
+        e.set_tour(true);
+        let said = "The loop reads each message from the socket.";
+        // The daemon records the speech as it goes out and hands its text to the engine on `spoke`.
+        let mut speech = Speech::default();
+        speech.sent(&Outgoing::Speak { id: "l1.s1".into(), text: said.into() });
+        e.on_transcript(100.0, &Transcript { speaking: true, ..tr(3, "the loop reads", false, None, 100.0) });
+        e.spoke(1000.0, &speech.done("l1.s1").unwrap());
+        assert_eq!(speech.done("l1.s1"), None, "once");
+        // The learner starts answering before the app's flag ends: the echo is cut off, the rest is the answer.
+        let t = tr(3, "The loop reads each message, I think it retries", true, Some(2400.0), 2500.0);
+        assert!(matches!(e.heard(2500.0, &t), Heard::User(ref u) if u.text == "I think it retries"));
+        assert_eq!(answer(&e.on_transcript(2500.0, &t)).as_deref(), Some("I think it retries"));
+        // Too short to tell from the echo, said after the speech ended: dropped, and Robin asks again.
+        e.set_teach(Mode::Waiting);
+        e.spoke(5000.0, said);
+        e.on_transcript(4800.0, &Transcript { speaking: true, ..tr(4, "the loop", false, None, 4800.0) });
+        let t = tr(4, "the loop reads yes", true, Some(6000.0), 6100.0);
+        assert_eq!(e.heard(6100.0, &t), Heard::Own);
+        assert_eq!(e.on_transcript(6100.0, &t), vec![Out::Send(Outgoing::Card { text: SAY_AGAIN.into(), ttl_ms: 4000, error: false })]);
+        // Robin's own echo, ended with the speech: dropped without a card.
+        e.on_transcript(6200.0, &Transcript { speaking: true, ..tr(5, "the", false, None, 6200.0) });
+        e.spoke(7000.0, said);
+        assert!(e.on_transcript(7600.0, &tr(5, "the loop reads each message", true, Some(7100.0), 7600.0)).is_empty());
+    }
+
+    #[test]
+    fn own_voice_is_told_apart_before_anyone_else_hears_it_and_its_ids_stay_bounded() {
+        let mut e = eng();
+        let said = "The entry point calls run, then the loop reads each message from the socket.";
+        e.spoke(0.0, said);
+        assert_eq!(e.heard(500.0, &tr(1, "then the loop reads each message", true, Some(400.0), 500.0)), Heard::Own);
+        assert!(matches!(e.heard(500.0, &tr(2, "open the notes app please", true, Some(400.0), 500.0)), Heard::User(_)));
+        for u in 10..40 {
+            e.on_transcript(600.0 + u as f64, &tr(u, "then the loop reads each message", true, Some(600.0), 600.0 + u as f64));
+        }
+        assert!(e.echo_utts.len() <= ECHO_KEEP, "{}", e.echo_utts.len());
+        let mut s = Speech::default();
+        for i in 0..40 {
+            s.sent(&Outgoing::Speak { id: format!("s{i}"), text: "x".into() });
+        }
+        s.sent(&Outgoing::SpeakStop);
+        assert_eq!((s.done("s0"), s.done("s39").as_deref()), (None, Some("x")), "the oldest go first");
     }
 
     #[test]

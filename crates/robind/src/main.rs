@@ -160,7 +160,7 @@ struct Brains {
     job_runs: Vec<(String, tokio::task::AbortHandle)>,
     recent: codemap::Recent,
     /// What each speech still playing says, by id: when it ends the engine checks finals against it (echo, C4).
-    speech: Vec<(String, String)>,
+    speech: robind::engine::Speech,
     next_job: u64,
     /// Explain tours: the glance that finds the project in front (its id and deadline), the "which project?" card,
     /// the user's project folders. `eval`: no tours that need code, no jobs.
@@ -1071,7 +1071,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         notify: Notify::new(), notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, agents: Agents::new(home_dir()), ev_tx: ev_tx.clone(),
         contacts: Contacts::start(home_run, Contacts::default_dir()), names_dirty: true, forget_card: None,
         agent_runs: Vec::new(),
-        jobs: Jobs::new(Some(jobs::history_path(&home_dir()))), job_runs: Vec::new(), recent: codemap::Recent::default(), speech: Vec::new(), next_job: 0,
+        jobs: Jobs::new(Some(jobs::history_path(&home_dir()))), job_runs: Vec::new(), recent: codemap::Recent::default(), speech: Default::default(), next_job: 0,
         explain_glance: None, explain_card: None, folders: vec![], eval: eval_mode,
     };
     eprintln!("robind: contacts {}", b.contacts.as_ref().map_or(0, Contacts::len));
@@ -1453,12 +1453,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let _ = dg.tx.send(DgIn::Request { text, speech_end });
                 }
                 Out::Send(m) => {
-                    if let robind::ipc::Outgoing::Speak { id, text } = &m {
-                        b.speech.push((id.clone(), text.clone()));
-                        if b.speech.len() > 32 {
-                            b.speech.remove(0);
-                        }
-                    }
+                    b.speech.sent(&m);
                     if let Some(kind) = look_kind(&m) {
                         eprintln!("robind: {kind}");
                     }
@@ -2084,14 +2079,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             Incoming::Spoke { id, ok } => {
                                 eprintln!("robind: spoke {id} ok={ok}");
-                                if let Some(i) = b.speech.iter().position(|(s, _)| *s == id) {
-                                    let (_, text) = b.speech.remove(i);
+                                if let Some(text) = b.speech.done(&id) {
                                     engine.spoke(now, &text);
                                 }
                                 let r = b.teach.on_spoke(now, &id);
                                 teach_outs(&mut b, r, &dg)
                             }
-                            Incoming::Transcript(t) => {
+                            Incoming::Transcript(t) => 'heard: {
                                 eprintln!("robind: transcript utt={} words={} final={}", t.utterance, t.text.split_whitespace().count(), t.is_final);
                                 engine.set_drawing(dg.active.load(std::sync::atomic::Ordering::SeqCst));
                                 engine.set_board_labels(&dg.board_labels());
@@ -2104,9 +2098,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 engine.set_teach(b.teach.mode());
         engine.set_tour(b.teach.touring());
         engine.set_jobs(b.jobs.running() > 0);
+                                // Robin's own voice (a late echo) goes to the engine only, for its wake-word controls;
+                                // the rest hears the user's words without the echo before them.
+                                let heard = engine.heard(now, &t);
+                                let outs = engine.on_transcript(now, &t);
+                                let robind::engine::Heard::User(t) = heard else { break 'heard outs };
                                 // P5 ambient help hears room talk too (RAM only, never logged).
                                 b.ambient.on_transcript(now, t.utterance, &t.text, t.is_final);
-                                let outs = engine.on_transcript(now, &t);
                                 let robin = engine.addressed(t.utterance);
                                 b.monitor.on_transcript(&t.text, t.is_final, robin);
                                 // During a lesson the learner's answers are not talk for a board the lesson draws on.

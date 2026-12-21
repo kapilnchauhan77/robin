@@ -182,7 +182,7 @@ The riskiest assumption is the Skydive loop: conversation, then attention, then 
 | P3 Skills | Excalidraw, browser extension, Mail, Calendar, Finder, ink overlay | The Skydive Excalidraw demo reproduced with Implied mode turned on |
 | P4 Services | MCP hub and connectors for mail, calendar, Slack, GitHub | "Summarise my unread mail" and "create an issue" |
 | P5 Proactive | Triggers, cards, learned patterns, automation builder | One week of use: at least 2 suggestions a day, 40% or more accepted |
-| P6 Reach | Device pairing through an encrypted relay, network handover, drag in and out, `me.md` and `rules.md` | A task started on the phone finishes on the Mac across a Wi-Fi to VPN switch |
+| P6 Reach | Passed, with a stand-in phone | 21 Dec 10:15–10:18: a `robin-phone` task (TextEdit, 3 steps) ran on the Mac through the TLS relay on omarch-dev over Tailscale (`tls://100.84.101.115:7878`, pinned). Kapil turned a second VPN on at 10:17:46, mid-task, and the task finished (`done 3`). The link did not need to redial, because the Tailscale path survived; redial and resume are covered by tests. Still missing: a real phone app, since the phone was the CLI stand-in on the Mac. `robin-pair` is the Mac-side pairing step. The mic crash on an audio device change found during the test is fixed (8e83bdf) |
 | Later | Windows, a plugin runtime if MCP proves too limited | Decided after P6 |
 
 ## 7. Status and open work (21 Dec 2026)

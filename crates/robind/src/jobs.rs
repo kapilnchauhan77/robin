@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 pub const MAX_JOBS: usize = 2;
 /// Finished durations kept per kind and size (the ETA is their median).
 const HISTORY_KEEP: usize = 10;
-/// A late job gets a new ETA at most this many times (one card each).
-const MAX_LATE: u32 = 3;
+/// A late job gets a new ETA, and a card, at most this often (until the daemon's time limit ends it).
+const LATE_EVERY_MS: f64 = 180_000.0;
 const CARD_TTL_MS: u64 = 8000;
 const STATUS_TTL_MS: u64 = 15_000;
 /// The "Start now?" and the cancel cards wait this long for a click.
@@ -55,6 +55,14 @@ impl Kind {
             "docmap" => Some(Kind::Docmap),
             "docask" => Some(Kind::Docask),
             _ => None,
+        }
+    }
+
+    /// The job only reads: a code or document map, a question on a document, research or a hand-off in a read-only
+    /// sandbox (Codex) or plan mode (Claude). A heavy request of such a kind starts without asking.
+    pub fn read_only(self) -> bool {
+        match self {
+            Kind::Codemap | Kind::Docmap | Kind::Docask | Kind::Research | Kind::Handoff => true,
         }
     }
 }
@@ -163,6 +171,8 @@ pub enum JOut {
     StartHeavy { goal: String, kind: Kind },
     /// "Do it here" on a heavy offer.
     DoHere(Here),
+    /// The map a "ready" card offered will not be used (Later, expired, replaced): the daemon forgets it.
+    Discard(Then),
 }
 
 /// A size bucket for the ETA history: by files for a code map, by lines for a document, one bucket for the rest.
@@ -196,6 +206,15 @@ pub fn minutes(ms: f64) -> u64 {
     ((ms.max(0.0) / 60_000.0).ceil() as u64).max(1)
 }
 
+/// What is left of a job: "about 2 min left", or past its ETA "running 7 min, past my estimate".
+fn left_text(elapsed: f64, left: f64) -> String {
+    if left > 0.0 {
+        format!("about {} min left", minutes(left))
+    } else {
+        format!("running {} min, past my estimate", ((elapsed / 60_000.0).floor() as u64).max(1))
+    }
+}
+
 fn clock(ms: f64) -> String {
     let s = (ms.max(0.0) / 1000.0).round() as u64;
     if s < 60 {
@@ -215,6 +234,27 @@ pub fn speech_text(s: &str) -> String {
     for w in s.split(' ') {
         if std::mem::take(&mut subject) {
             out.push(first_person(w));
+            continue;
+        }
+        // "robin-daemon", "robin_repo": the name inside a joined word is "my" ("the robin-app" is "my app").
+        let robin = |p: &str| matches!(p.to_lowercase().trim_matches(|c: char| !c.is_alphanumeric()), "robin" | "robins");
+        if w.contains(['-', '_']) && w.split(['-', '_']).any(robin) {
+            if out.last().is_some_and(|p| p.eq_ignore_ascii_case("the")) {
+                out.pop();
+            }
+            let parts: Vec<String> = w
+                .split(['-', '_'])
+                .filter(|p| !p.is_empty())
+                .map(|p| {
+                    if !robin(p) {
+                        return p.to_string();
+                    }
+                    let start = p.find(|c: char| c.is_alphanumeric()).unwrap_or(0);
+                    let end = p.rfind(|c: char| c.is_alphanumeric()).map_or(p.len(), |i| i + 1);
+                    format!("{}my{}", &p[..start], &p[end..])
+                })
+                .collect();
+            out.push(parts.join(" "));
             continue;
         }
         let lower = w.to_lowercase();
@@ -289,13 +329,15 @@ pub struct Jobs {
     cancel: Option<(String, Vec<String>)>,
     /// A heavy offer: its card, the goal, the kind of job and what "Do it here" means.
     offer: Option<(String, String, Kind, Here)>,
+    /// A lesson or tour runs: its voice owns the speech queue, so job news is on cards only.
+    lesson: bool,
 }
 
 impl Jobs {
     /// `path`: the history file (None in tests): read now, written after each finished job.
     pub fn new(path: Option<PathBuf>) -> Jobs {
         let history = path.as_deref().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| parse_history(&t)).unwrap_or_default();
-        Jobs { jobs: vec![], history, path, eval: false, voice: true, next: 0, ready: None, cancel: None, offer: None }
+        Jobs { jobs: vec![], history, path, eval: false, voice: true, next: 0, ready: None, cancel: None, offer: None, lesson: false }
     }
 
     /// An eval run: no jobs, no speech.
@@ -306,6 +348,11 @@ impl Jobs {
     /// `voice: off` in `~/Robin/teach.md`: cards only.
     pub fn set_voice(&mut self, on: bool) {
         self.voice = on;
+    }
+
+    /// A lesson or tour runs (set by the caller): nothing is said aloud, cards only.
+    pub fn set_lesson(&mut self, on: bool) {
+        self.lesson = on;
     }
 
     pub fn owns(&self, id: &str) -> bool {
@@ -349,14 +396,14 @@ impl Jobs {
     }
 
     fn speak(&mut self, out: &mut Vec<JOut>, text: &str) {
-        if self.voice && !self.eval {
+        if self.voice && !self.eval && !self.lesson {
             self.next += 1;
             out.push(JOut::Send(Outgoing::Speak { id: format!("jb.s{}", self.next), text: speech_text(text) }));
         }
     }
 
     /// Starts tracking job `id` (its run is started by the daemon). `files`: the repository's file count for a code
-    /// map (sets the size and the default ETA). Says so on a card and aloud.
+    /// map (sets the size and the default ETA). Says so aloud and on a card with a Cancel button.
     #[allow(clippy::too_many_arguments)]
     pub fn start(&mut self, now: f64, id: &str, kind: Kind, label: &str, files: u32, then: Then, key: Option<String>) -> Vec<JOut> {
         let mut out = vec![];
@@ -370,7 +417,13 @@ impl Jobs {
         let label: String = label.chars().take(60).collect();
         self.jobs.push(Job { id: id.into(), kind, label: label.clone(), started: now, eta_ms: eta, steps: 0, state: State::Running, size: size_bucket(kind, files), then, key, half_told: false, late: 0 });
         let text = format!("This needs a deeper look, so I\u{2019}ve started a job: {label}. About {} min.", minutes(eta));
-        out.push(JOut::Send(Outgoing::Card { text: text.clone(), ttl_ms: CARD_TTL_MS, error: false }));
+        self.next += 1;
+        let cid = format!("jb.c{}", self.next);
+        if let Some((old, _)) = self.cancel.replace((cid.clone(), vec![id.to_string()])) {
+            out.push(JOut::Send(Outgoing::DismissChoice { id: old }));
+        }
+        // Click only: a key meant for another app never cancels a job.
+        out.push(JOut::Send(Outgoing::LessonCard { id: cid, text: text.clone(), yes: "Cancel job".into(), no: "OK".into(), ttl_ms: STATUS_TTL_MS, keys: false, input: false, options: vec![] }));
         self.speak(&mut out, &text);
         out.push(JOut::Audit(json!({"t": now, "kind": "jobs", "event": "start", "job": id, "job_kind": kind.as_str(), "eta_ms": eta.round(), "running": self.jobs.len()})));
         out
@@ -405,7 +458,10 @@ impl Jobs {
                 self.next += 1;
                 let cid = format!("jb.r{}", self.next);
                 let text = if doc.is_some() { format!("The map of {name} is ready. Start now?") } else { format!("The code map of {name} is ready. Start now?") };
-                self.ready = Some((cid.clone(), Then::Tour { root, name, doc }));
+                if let Some((old, then)) = self.ready.replace((cid.clone(), Then::Tour { root, name, doc })) {
+                    out.push(JOut::Send(Outgoing::DismissChoice { id: old }));
+                    out.push(JOut::Discard(then));
+                }
                 out.push(JOut::Send(Outgoing::AmbientCard { id: cid, text, yes: "Start".into(), no: "Later".into(), ttl_ms: ASK_TTL_MS, keys: false }));
             }
             (true, then @ Then::Tour { .. }) => out.push(JOut::Continue(then)),
@@ -420,19 +476,20 @@ impl Jobs {
         out
     }
 
-    /// Half way through the ETA a short card says it still runs; past the ETA, a new ETA. `busy`: a lesson or task
-    /// owns the screen, so the card is skipped (the news is still there when asked).
+    /// Half way through the ETA a short card says it still runs; past the ETA, a new ETA of at least 3 min, again
+    /// each time it runs late, until the daemon's time limit ends the job. `busy`: a lesson or task owns the screen,
+    /// so the card is skipped (the news is still there when asked).
     pub fn tick(&mut self, now: f64, busy: bool) -> Vec<JOut> {
         let mut out = vec![];
         let mut say = vec![];
         for j in self.jobs.iter_mut() {
             let elapsed = now - j.started;
-            if j.late < MAX_LATE && elapsed >= j.eta_ms {
+            if elapsed >= j.eta_ms {
                 j.late += 1;
                 j.half_told = true;
-                let left = (j.eta_ms * 0.5).max(60_000.0);
+                let left = (j.eta_ms * 0.5).max(LATE_EVERY_MS);
                 j.eta_ms = elapsed + left;
-                out.push(JOut::Audit(json!({"t": now, "kind": "jobs", "event": "late", "job": j.id, "job_kind": j.kind.as_str(), "ms": elapsed.round(), "eta_ms": j.eta_ms.round()})));
+                out.push(JOut::Audit(json!({"t": now, "kind": "jobs", "event": "late", "job": j.id, "job_kind": j.kind.as_str(), "ms": elapsed.round(), "eta_ms": j.eta_ms.round(), "late": j.late})));
                 if !busy {
                     let text = format!("{}: taking longer than expected, now about {} min.", capital(&j.label), minutes(left));
                     out.push(JOut::Send(Outgoing::Card { text: text.clone(), ttl_ms: CARD_TTL_MS, error: false }));
@@ -441,7 +498,7 @@ impl Jobs {
             } else if !j.half_told && elapsed >= j.eta_ms / 2.0 {
                 j.half_told = true;
                 if !busy {
-                    let text = format!("Still working on {}: about {} min left.", j.label, minutes(j.eta_ms - elapsed));
+                    let text = format!("Still working on {}: {}.", j.label, left_text(elapsed, j.eta_ms - elapsed));
                     out.push(JOut::Send(Outgoing::Card { text, ttl_ms: CARD_TTL_MS, error: false }));
                 }
             }
@@ -455,8 +512,7 @@ impl Jobs {
     pub fn next_deadline(&self) -> Option<f64> {
         self.jobs
             .iter()
-            .map(|j| if !j.half_told { j.started + j.eta_ms / 2.0 } else if j.late < MAX_LATE { j.started + j.eta_ms } else { f64::INFINITY })
-            .filter(|d| d.is_finite())
+            .map(|j| if !j.half_told { j.started + j.eta_ms / 2.0 } else { j.started + j.eta_ms })
             .reduce(f64::min)
     }
 
@@ -469,7 +525,7 @@ impl Jobs {
             let elapsed = now - j.started;
             let left = j.eta_ms - elapsed;
             let steps = if j.steps > 0 { format!(" \u{b7} {} steps", j.steps) } else { String::new() };
-            lines.push(format!("\u{2022} {} \u{b7} {} so far \u{b7} about {} min left{steps}", capital(&j.label), clock(elapsed), minutes(left)));
+            lines.push(format!("\u{2022} {} \u{b7} {} so far \u{b7} {}{steps}", capital(&j.label), clock(elapsed), left_text(elapsed, left)));
         }
         lines.join("\n")
     }
@@ -485,7 +541,7 @@ impl Jobs {
                 out.push(JOut::Send(Outgoing::Card { text: text.clone(), ttl_ms: STATUS_TTL_MS, error: false }));
                 if let Some(j) = self.jobs.first().cloned() {
                     let more = if self.jobs.len() > 1 { format!(" and {} more", self.jobs.len() - 1) } else { String::new() };
-                    self.speak(&mut out, &format!("{}{more}: about {} min left.", capital(&j.label), minutes(j.eta_ms - (now - j.started))));
+                    self.speak(&mut out, &format!("{}{more}: {}.", capital(&j.label), left_text(now - j.started, j.eta_ms - (now - j.started))));
                 }
                 out.push(JOut::Audit(json!({"t": now, "kind": "jobs", "event": "status", "running": self.jobs.len()})));
             }
@@ -513,8 +569,20 @@ impl Jobs {
         out
     }
 
-    /// A heavy request (Hands or Look): offer a job on a click-only card.
-    pub fn offer(&mut self, now: f64, goal: &str, kind: Kind, why: &str, here: Here) -> Vec<JOut> {
+    /// A heavy request (Hands or Look). A read-only kind starts at once (docs/JOBS.md): its start card says so, with a
+    /// Cancel button. A kind that could write is offered on a click-only card first.
+    pub fn heavy(&mut self, now: f64, goal: &str, kind: Kind, why: &str, here: Here) -> Vec<JOut> {
+        if self.eval {
+            return vec![];
+        }
+        if !kind.read_only() {
+            return self.offer(now, goal, kind, why, here);
+        }
+        vec![JOut::StartHeavy { goal: goal.to_string(), kind }, JOut::Audit(json!({"t": now, "kind": "jobs", "event": "auto_start", "job_kind": kind.as_str()}))]
+    }
+
+    /// Offers a heavy job on a click-only card.
+    fn offer(&mut self, now: f64, goal: &str, kind: Kind, why: &str, here: Here) -> Vec<JOut> {
         let mut out = vec![];
         if self.eval {
             return out;
@@ -539,9 +607,7 @@ impl Jobs {
         let mut out = vec![];
         if self.ready.as_ref().is_some_and(|r| r.0 == id) {
             let (_, then) = self.ready.take().unwrap();
-            if ok {
-                out.push(JOut::Continue(then));
-            }
+            out.push(if ok { JOut::Continue(then) } else { JOut::Discard(then) });
             return out;
         }
         if self.offer.as_ref().is_some_and(|o| o.0 == id) {
@@ -755,17 +821,17 @@ mod tests {
         assert!(j.tick(60_000.0, false).is_empty(), "once");
         assert_eq!(j.next_deadline(), Some(90_000.0));
         let o = j.tick(90_000.0, false);
-        assert_eq!(cards(&o), vec!["Reading robin: taking longer than expected, now about 1 min."]);
+        assert_eq!(cards(&o), vec!["Reading robin: taking longer than expected, now about 3 min."]);
         assert_eq!(spoken(&o).len(), 1);
-        assert_eq!(j.get("cm1").unwrap().eta_ms, 150_000.0);
+        assert_eq!(j.get("cm1").unwrap().eta_ms, 270_000.0);
         // A lesson owns the screen: no card, but the ETA still moves.
-        let o = j.tick(150_000.0, true);
-        assert!(cards(&o).is_empty() && j.get("cm1").unwrap().eta_ms > 150_000.0);
+        let o = j.tick(270_000.0, true);
+        assert!(cards(&o).is_empty() && j.get("cm1").unwrap().eta_ms > 270_000.0);
         // Done with nothing else going on: the tour starts.
-        let o = j.finish(160_000.0, "cm1", true, None, false);
+        let o = j.finish(280_000.0, "cm1", true, None, false);
         assert!(o.contains(&JOut::Continue(tour())));
         let rec = o.iter().find_map(|x| if let JOut::Audit(v) = x { Some(v.clone()) } else { None }).unwrap();
-        assert_eq!((rec["event"].as_str(), rec["ms"].as_f64(), rec["ok"].as_bool()), (Some("done"), Some(160_000.0), Some(true)));
+        assert_eq!((rec["event"].as_str(), rec["ms"].as_f64(), rec["ok"].as_bool()), (Some("done"), Some(280_000.0), Some(true)));
         assert_eq!(j.next_deadline(), None);
     }
 
@@ -779,10 +845,10 @@ mod tests {
         let id = card_id(&o);
         assert!(j.owns(&id));
         assert_eq!(j.on_choice(20.0, &id, true, None), vec![JOut::Continue(tour())]);
-        // "Later" runs nothing.
+        // "Later" (or the card's time running out) runs nothing and lets the map go.
         j.start(30.0, "cm2", Kind::Codemap, "reading robin", 0, tour(), None);
         let o = j.finish(40.0, "cm2", true, None, true);
-        assert!(j.on_choice(50.0, &card_id(&o), false, None).is_empty());
+        assert_eq!(j.on_choice(50.0, &card_id(&o), false, None), vec![JOut::Discard(tour())]);
         // A failed map says so.
         j.start(60.0, "cm3", Kind::Codemap, "reading robin", 0, tour(), None);
         let o = j.finish(70.0, "cm3", false, Some("the map was not usable"), false);
@@ -818,6 +884,71 @@ mod tests {
     }
 
     #[test]
+    fn a_second_ready_card_takes_the_first_ones_place() {
+        let notch = Then::Tour { root: "/r/notchling".into(), name: "notchling".into(), doc: None };
+        let mut j = Jobs::new(None);
+        j.start(0.0, "cm1", Kind::Codemap, "reading robin", 0, tour(), Some("robin".into()));
+        j.start(0.0, "cm2", Kind::Codemap, "reading notchling", 0, notch.clone(), Some("notchling".into()));
+        let first = card_id(&j.finish(10.0, "cm1", true, None, true));
+        let o = j.finish(20.0, "cm2", true, None, true);
+        assert!(o.contains(&JOut::Send(Outgoing::DismissChoice { id: first.clone() })), "{o:?}");
+        assert!(o.contains(&JOut::Discard(tour())));
+        assert!(!j.owns(&first));
+        assert_eq!(j.on_choice(30.0, &card_id(&o), true, None), vec![JOut::Continue(notch)]);
+    }
+
+    #[test]
+    fn a_late_job_keeps_its_eta_current_every_3_min_and_says_when_it_is_past_it() {
+        let mut j = Jobs::new(None);
+        j.start(0.0, "r1", Kind::Research, "researching vector stores", 0, Then::Agents, None);
+        j.tick(90_000.0, false);
+        // Asked between updates, past the ETA: never "about 1 min left".
+        let o = j.on_hook(181_000.0, &Hook::Status);
+        assert!(cards(&o)[0].ends_with("3 min 1 s so far \u{b7} running 3 min, past my estimate"), "{o:?}");
+        assert_eq!(spoken(&o), vec!["Researching vector stores: running 3 min, past my estimate."]);
+        let mut late_at = vec![];
+        let mut t = 180_000.0;
+        while t < 1_500_000.0 {
+            if !cards(&j.tick(t, false)).is_empty() {
+                late_at.push(t);
+            }
+            t += 10_000.0;
+        }
+        assert!(late_at.len() >= 5, "it goes on past 3 late cards: {late_at:?}");
+        assert!(late_at.windows(2).all(|w| w[1] - w[0] >= 180_000.0), "{late_at:?}");
+        assert!(j.next_deadline().is_some());
+    }
+
+    #[test]
+    fn a_read_only_heavy_request_starts_at_once_with_a_cancel_button() {
+        let mut j = Jobs::new(None);
+        for k in [Kind::Codemap, Kind::Research, Kind::Handoff, Kind::Docmap, Kind::Docask] {
+            assert!(k.read_only());
+        }
+        let o = j.heavy(0.0, "explain how notchling works", Kind::Codemap, "reads a whole repository", Here::Hands { goal: "g".into() });
+        assert_eq!(o[0], JOut::StartHeavy { goal: "explain how notchling works".into(), kind: Kind::Codemap });
+        assert!(cards(&o).is_empty(), "no offer card");
+        // The job's start card says it started and has the Cancel button.
+        let o = j.start(1.0, "cm1", Kind::Codemap, "reading the notchling code", 0, tour(), None);
+        assert!(o.iter().any(|x| matches!(x, JOut::Send(Outgoing::LessonCard { yes, keys: false, text, .. }) if yes == "Cancel job" && text.contains("started a job"))));
+        assert_eq!(spoken(&o).len(), 1);
+        let o = j.on_choice(2.0, &card_id(&o), true, None);
+        assert!(o.contains(&JOut::Kill { id: "cm1".into() }));
+    }
+
+    #[test]
+    fn no_job_speech_while_a_lesson_or_tour_runs() {
+        let mut j = Jobs::new(None);
+        j.set_lesson(true);
+        let o = j.start(0.0, "r1", Kind::Research, "researching vector stores", 0, Then::Agents, None);
+        assert_eq!((cards(&o).len(), spoken(&o).len()), (1, 0));
+        assert!(spoken(&j.tick(180_000.0, false)).is_empty());
+        assert!(spoken(&j.on_hook(181_000.0, &Hook::Status)).is_empty());
+        j.set_lesson(false);
+        assert_eq!(spoken(&j.on_hook(182_000.0, &Hook::Status)).len(), 1);
+    }
+
+    #[test]
     fn heavy_offer_starts_the_job_or_goes_back() {
         let mut j = Jobs::new(None);
         let o = j.offer(0.0, "compare all the vector databases", Kind::Research, "it needs many pages", Here::Hands { goal: "compare".into() });
@@ -840,6 +971,9 @@ mod tests {
         assert_eq!(speech_text("Robin reads the screen, then Robin watches it and Robin is done."), "I read the screen, then I watch it and I am done.");
         assert_eq!(speech_text("Robin tries, Robin has a plan."), "I try, I have a plan.");
         assert!(!speech_text("Ask Robin, then ROBIN answers").to_lowercase().contains("robin"));
+        assert_eq!(speech_text("Reading the robin-daemon code in robin_repo."), "Reading my daemon code in my repo.");
+        assert_eq!(speech_text("See (Robin-App), then ROBIN_HOME."), "See (my App), then my HOME.");
+        assert_eq!(speech_text("the robind binary"), "the robind binary");
     }
 
     #[test]

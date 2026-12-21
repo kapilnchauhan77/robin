@@ -87,7 +87,8 @@ enum Ev {
     ExplainFound(Result<Found, String>),
     /// A code map job (docs/JOBS.md): Codex's events so far, then its verified map (or why not).
     JobSteps(String, u32),
-    CodemapDone(String, Result<(PathBuf, String, codemap::Map, codemap::Stats), String>),
+    /// A map job ended: the map's key (repository or document path), the cache path it was made for, the map.
+    CodemapDone(String, Result<(PathBuf, Option<PathBuf>, codemap::Map, codemap::Stats), String>),
     /// The user's project folders, for "Robin, how does <name> work".
     Projects(Vec<(PathBuf, bool)>),
 }
@@ -154,10 +155,10 @@ struct Brains {
     agents: Agents,
     /// Agent runs in flight by job id, aborted when cancelled and at shutdown (which kills each run's process group).
     agent_runs: Vec<(String, tokio::task::AbortHandle)>,
-    /// Background jobs (docs/JOBS.md), their code map runs, and the last map made (for the tour that waits on it).
+    /// Background jobs (docs/JOBS.md), their code map runs, and the maps just made (for the tours that wait on them).
     jobs: Jobs,
     job_runs: Vec<(String, tokio::task::AbortHandle)>,
-    last_map: Option<(PathBuf, codemap::Map)>,
+    recent: codemap::Recent,
     /// What each speech still playing says, by id: when it ends the engine checks finals against it (echo, C4).
     speech: Vec<(String, String)>,
     next_job: u64,
@@ -307,9 +308,17 @@ impl Brains {
                     }
                 }
                 JOut::Continue(jobs::Then::Tour { root, name, doc }) => self.explain_prepare(root, name, doc),
-                JOut::Continue(jobs::Then::Agents) => {}
+                JOut::Continue(jobs::Then::Agents) | JOut::Discard(jobs::Then::Agents) => {}
+                JOut::Discard(jobs::Then::Tour { root, doc, .. }) => self.recent.forget(&doc.map_or(root.clone(), |d| root.join(d))),
+                // The project the words name, else the one in front.
                 JOut::StartHeavy { goal, kind } => match kind {
-                    jobs::Kind::Codemap => res.push(Out::Teach(teach::Hook::Explain { target: teach::Target::Front })),
+                    jobs::Kind::Codemap => {
+                        if self.folders.is_empty() {
+                            self.folders = project_folders(&home_dir());
+                        }
+                        let target = codemap::named_in(&goal, &self.folders, &home_dir()).map_or(teach::Target::Front, teach::Target::Named);
+                        res.push(Out::Teach(teach::Hook::Explain { target }));
+                    }
                     _ => {
                         let r = self.agents.research(now_ms(), goal);
                         res.extend(self.agents_outs(r));
@@ -367,7 +376,7 @@ impl Brains {
                     let folders = project_folders(&home);
                     let found = match codemap::candidates(&name, &folders, &home).as_slice() {
                         [] => Err(format!("I couldn\u{2019}t find a project called {name}.")),
-                        [one] => Ok(explain_found(&home, one.clone(), folder_name(one))),
+                        [one] => explain_found(&home, one.clone(), folder_name(one)),
                         many => Ok(Found::Choose(many.to_vec(), false)),
                     };
                     let _ = tx.send(Ev::Projects(folders));
@@ -407,28 +416,29 @@ impl Brains {
             let folders = if folders.is_empty() { project_folders(&home) } else { folders };
             let found = match codemap::front_root(doc.as_deref(), title.as_deref(), &folders, &home).as_slice() {
                 [] => Err("Which project? Open one of its files, or say \u{201c}Robin, explain the <name> code\u{201d}.".to_string()),
-                [one] => Ok(explain_found(&home, one.clone(), folder_name(one))),
+                [one] => explain_found(&home, one.clone(), folder_name(one)),
                 many => Ok(Found::Choose(many.to_vec(), false)),
             };
             let _ = tx.send(Ev::ExplainFound(found));
         });
     }
 
-    /// Looks for the cached map of `root` (or of the document `doc` in it) off the loop (the map just made, if it is
-    /// that one).
+    /// Looks for the cached map of `root` (or of the document `doc` in it) off the loop. Not cached (outside git, or
+    /// not saved): the map just made for it, if it was made for the same commit or document content.
     fn explain_prepare(&mut self, root: PathBuf, name: String, doc: Option<String>) {
         let key = doc.as_ref().map_or_else(|| root.clone(), |d| root.join(d));
-        if let Some((_, map)) = self.last_map.take_if(|(r, _)| *r == key) {
-            let _ = self.ev_tx.send(Ev::ExplainFound(Ok(Found::Ready { root, name, map, doc })));
-            return;
-        }
+        let recent = self.recent.take(&key);
         let tx = self.ev_tx.clone();
         tokio::task::spawn_blocking(move || {
             let found = match doc {
-                Some(d) => doc_found(&home_dir(), &root, &d),
+                Some(d) => Ok(doc_found(&home_dir(), &root, &d)),
                 None => explain_found(&home_dir(), root, name),
             };
-            let _ = tx.send(Ev::ExplainFound(Ok(found)));
+            let found = match (found, recent) {
+                (Ok(Found::NeedsMap { root, name, cache, doc, .. }), Some((made, map))) if codemap::fresh(made.as_deref(), cache.as_deref()) => Ok(Found::Ready { root, name, map, doc }),
+                (f, _) => f,
+            };
+            let _ = tx.send(Ev::ExplainFound(found));
         });
     }
 
@@ -481,6 +491,8 @@ impl Brains {
         }
         eprintln!("robind: codemap {id} start kind={} size={files}", kind.as_str());
         let raw = codemap::cache_dir(&home_dir()).join(format!("{id}-{}.raw", now as u64));
+        // Removed however the job ends, a cancel (its task dropped) included.
+        let guard = codemap::RawFile(raw.clone());
         let prompt = doc.as_deref().map_or_else(codemap::prompt, codemap::doc_prompt);
         let job = agents::Job {
             id: id.clone(), agent: agents::Agent::Codex, args: codemap::codex_args(&raw, prompt), cwd: root.clone(), mkdir: false, answer_file: raw.clone(),
@@ -489,6 +501,7 @@ impl Brains {
         let tx = self.ev_tx.clone();
         let jid = id.clone();
         let h = tokio::task::spawn_local(async move {
+            let _guard = guard;
             let (steps_tx, sid) = (tx.clone(), jid.clone());
             let mut told = 0;
             let r = run_agent_job_counting(job, move |n| {
@@ -504,25 +517,21 @@ impl Brains {
                         Some(d) => codemap::verify_doc(&root, d, &done.text),
                         None => codemap::verify(&root, &done.text),
                     };
-                    let _ = std::fs::remove_file(&raw);
                     if let (Ok((m, _)), Some(c)) = (&v, &cache) {
-                        // A document's map is cached as Codex wrote it and checked again on load.
+                        // A document's map is cached as Codex wrote it (secret shapes removed) and checked again on load.
                         let saved = match &doc {
-                            Some(_) => codemap::first_object(&done.text).map_or(Ok(()), |o| codemap::save(c, &o)),
+                            Some(_) => codemap::doc_cache_object(&done.text).map_or(Ok(()), |o| codemap::save(c, &o)),
                             None => codemap::save(c, m),
                         };
                         if let Err(e) = saved {
                             eprintln!("robind: codemap not cached ({})", e.kind());
                         }
                     }
-                    v.map(|(m, st)| (key, name, m, st))
+                    v.map(|(m, st)| (key, cache, m, st))
                 })
                 .await
                 .unwrap_or_else(|_| Err("it could not be checked".into())),
-                Err(e) => {
-                    let _ = std::fs::remove_file(&raw);
-                    Err(e)
-                }
+                Err(e) => Err(e),
             };
             let _ = tx.send(Ev::CodemapDone(jid, res));
         });
@@ -734,15 +743,23 @@ fn folder_name(p: &std::path::Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "this".into())
 }
 
-/// Blocking: the map of `root` cached for its commit, else what a map job needs.
-fn explain_found(home: &std::path::Path, root: PathBuf, name: String) -> Found {
+/// Blocking: the map of `root` cached for its commit, else what a map job needs. A folder that is not one project
+/// (several repositories in it, or over 2000 files outside git): the repositories in it to pick from, never a map of
+/// all of it.
+fn explain_found(home: &std::path::Path, root: PathBuf, name: String) -> Result<Found, String> {
+    if let Some(repos) = codemap::broad_folder(&root) {
+        return match repos.len() {
+            0 => Err(format!("{name} is a big folder, not one project. Open a project in it, or say \u{201c}Robin, explain the <name> code\u{201d}.")),
+            _ => Ok(Found::Choose(repos, false)),
+        };
+    }
     let head = codemap::head(&root);
     let cache = head.as_deref().map(|h| codemap::cache_path(home, &root, h));
     if let Some(map) = cache.as_deref().and_then(|c| codemap::load(c, &root)) {
-        return Found::Ready { root, name, map, doc: None };
+        return Ok(Found::Ready { root, name, map, doc: None });
     }
     let files = codemap::count_files(&root);
-    Found::NeedsMap { root, name, files, cache, doc: None }
+    Ok(Found::NeedsMap { root, name, files, cache, doc: None })
 }
 
 /// Blocking: the map of the document `file` in `dir` (~/Robin/docs) cached for its name and content, else what a
@@ -1043,13 +1060,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => None,
     };
+    // Answer files of map jobs a stopped daemon left behind.
+    let swept = codemap::sweep_raw(&home_dir());
+    if swept > 0 {
+        eprintln!("robind: removed {swept} stale code map answer file(s)");
+    }
     let mut b = Brains {
         look, pool, hands, fast, strong: None, strong_model, hands_brain, hub, tools_asked: false, mem, offers: Offers::new(),
         rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, tool_call: None, ambient_job: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![],
         notify: Notify::new(), notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, agents: Agents::new(home_dir()), ev_tx: ev_tx.clone(),
         contacts: Contacts::start(home_run, Contacts::default_dir()), names_dirty: true, forget_card: None,
         agent_runs: Vec::new(),
-        jobs: Jobs::new(Some(jobs::history_path(&home_dir()))), job_runs: Vec::new(), last_map: None, speech: Vec::new(), next_job: 0,
+        jobs: Jobs::new(Some(jobs::history_path(&home_dir()))), job_runs: Vec::new(), recent: codemap::Recent::default(), speech: Vec::new(), next_job: 0,
         explain_glance: None, explain_card: None, folders: vec![], eval: eval_mode,
     };
     eprintln!("robind: contacts {}", b.contacts.as_ref().map_or(0, Contacts::len));
@@ -1369,13 +1391,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     // A task or a question the planner said needs a long job: offer one (docs/JOBS.md).
                     if v["kind"] == "task" && v["why"] == "heavy" {
                         if let Some((goal, why, kind)) = b.hands.take_heavy() {
-                            let r = b.jobs.offer(now_ms(), &goal, kind, &why, jobs::Here::Hands { goal: goal.clone() });
+                            let r = b.jobs.heavy(now_ms(), &goal, kind, &why, jobs::Here::Hands { goal: goal.clone() });
                             queue.extend(b.jobs_outs(r));
                         }
                     }
                     if v["kind"] == "look" {
                         if let Some((q, why, kind, say)) = b.look.take_heavy() {
-                            let r = b.jobs.offer(now_ms(), &q, kind, &why, jobs::Here::Look { say });
+                            let r = b.jobs.heavy(now_ms(), &q, kind, &why, jobs::Here::Look { say });
                             queue.extend(b.jobs_outs(r));
                         }
                     }
@@ -1714,6 +1736,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         engine.set_teach(b.teach.mode());
         engine.set_tour(b.teach.touring());
         engine.set_jobs(b.jobs.running() > 0);
+        b.jobs.set_lesson(b.teach.active());
         engine.set_last_task_end(b.hands.last_ended_at());
         engine.set_front_app(b.front.as_deref());
         if std::mem::take(&mut b.names_dirty) {
@@ -2011,8 +2034,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 Some(e.clone())
                             }
                         };
-                        if let Ok((root, _, map, _)) = res {
-                            b.last_map = Some((root, map));
+                        if let Ok((key, made, map, _)) = res {
+                            b.recent.put(key, made, map);
                         }
                         let busy = b.busy();
                         let r = b.jobs.finish(now_ms(), &id, why.is_none(), why.as_deref(), busy);

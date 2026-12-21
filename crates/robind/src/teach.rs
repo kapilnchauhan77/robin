@@ -3617,7 +3617,7 @@ mod tests {
         std::fs::create_dir_all(r.join(".git")).unwrap();
         std::fs::create_dir_all(r.join("src/net")).unwrap();
         std::fs::write(r.join("src/main.rs"), "fn main() {\n    run();\n}\nfn run() {}\n").unwrap();
-        std::fs::write(r.join("src/net/ws.rs"), (1..=1000).map(|i| format!("// line {i}\n")).collect::<String>()).unwrap();
+        std::fs::write(r.join("src/net/ws.rs"), (1..=1000).map(|i| if i == 900 { "pub fn connect() {}\n".to_string() } else { format!("// line {i}\n") }).collect::<String>()).unwrap();
         let raw = json!({
             "summary": "A small daemon.",
             "components": [

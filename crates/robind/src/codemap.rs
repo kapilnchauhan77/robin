@@ -112,7 +112,88 @@ fn cut(s: &str, n: usize) -> String {
 }
 
 fn text(v: &Value, k: &str, n: usize) -> String {
-    v.get(k).and_then(Value::as_str).map(|s| cut(s, n)).unwrap_or_default()
+    v.get(k).and_then(Value::as_str).map(|s| cut(&redact(s), n)).unwrap_or_default()
+}
+
+const SECRET: &str = "[secret]";
+
+/// A character of a token: letters, digits and `- _ + / = .`.
+fn tok(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '/' | '=' | '.')
+}
+
+/// An API token by its shape: `sk-…`, GitHub (`ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_`, `github_pat_`), Slack
+/// (`xoxb-` and the other `xox?-`), AWS (`AKIA` and 16 capitals or digits).
+fn secret_token(w: &str) -> bool {
+    const PREFIX: &[&str] = &["sk-", "ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-"];
+    if let Some(rest) = w.strip_prefix("AKIA") {
+        return rest.len() >= 16 && rest[..16].chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+    }
+    PREFIX.iter().any(|p| w.strip_prefix(p).is_some_and(|r| r.len() >= 16))
+}
+
+/// Model text (a map's fields, an answer on a document) with secret shapes replaced by "[secret]" before it is shown,
+/// spoken, cached or saved: PEM blocks, API tokens ([`secret_token`]) and hex or base64 values of 32 characters or
+/// more after `key=`, `token=`, `secret=` or `password=`. Shapes only: a secret written any other way passes.
+pub fn redact(s: &str) -> String {
+    let mut text = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("-----BEGIN ") {
+        text.push_str(&rest[..i]);
+        text.push_str(SECRET);
+        let block = &rest[i..];
+        rest = match block.find("-----END ").and_then(|e| block[e + 9..].find("-----").map(|f| e + 9 + f + 5)) {
+            Some(end) => &block[end..],
+            None => "",
+        };
+    }
+    text.push_str(rest);
+    const KEYS: &[&str] = &["key=", "token=", "secret=", "password="];
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let r = &text[i..];
+        let n = r.find(|c: char| !tok(c)).unwrap_or(r.len());
+        if n == 0 {
+            let c = r.chars().next().unwrap_or(' ');
+            out.push(c);
+            i += c.len_utf8();
+            continue;
+        }
+        let word = &r[..n];
+        i += n;
+        let core = word.trim_end_matches('.');
+        if secret_token(core) {
+            out.push_str(SECRET);
+            out.push_str(&word[core.len()..]);
+            continue;
+        }
+        let lower = word.to_ascii_lowercase();
+        let value_at = KEYS.iter().filter_map(|k| lower.find(k).map(|p| p + k.len())).min();
+        if let Some(at) = value_at {
+            let v = core.get(at..).unwrap_or("");
+            let hex = v.chars().all(|c| c.is_ascii_hexdigit());
+            let b64 = v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_'));
+            if v.len() >= 32 && (hex || b64) {
+                out.push_str(&word[..at]);
+                out.push_str(SECRET);
+                out.push_str(&word[core.len()..]);
+                continue;
+            }
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+/// [`redact`] on every string in a JSON value (a document map cached as Codex wrote it).
+pub fn redact_value(v: &mut Value) {
+    match v {
+        Value::String(s) => *s = redact(s),
+        Value::Array(a) => a.iter_mut().for_each(redact_value),
+        Value::Object(o) => o.values_mut().for_each(redact_value),
+        _ => {}
+    }
 }
 
 fn num(v: &Value, k: &str) -> u32 {
@@ -143,8 +224,18 @@ pub fn repo_file(root: &Path, rel: &str) -> Option<PathBuf> {
     (ok(below) && m.is_file() && m.len() <= MAX_FILE_BYTES).then_some(c)
 }
 
-fn lines_in(path: &Path) -> usize {
-    std::fs::read(path).map(|b| String::from_utf8_lossy(&b).lines().count()).unwrap_or(0)
+fn lines_of(path: &Path) -> Vec<String> {
+    std::fs::read(path).map(|b| String::from_utf8_lossy(&b).lines().map(String::from).collect()).unwrap_or_default()
+}
+
+/// A key symbol's line: where `symbol` (its last name, "Engine::on_transcript" is `on_transcript`) is written within
+/// 3 lines of `line`, the nearest first. None: it is not there, so the line is a guess and the key is dropped.
+fn snap(lines: &[String], symbol: &str, line: u32) -> Option<u32> {
+    let head = symbol.split('(').next().unwrap_or("");
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let name = head.split(|c: char| !ident(c)).rfind(|w| !w.is_empty())?;
+    let has = |l: &str| l.match_indices(name).any(|(i, _)| !l[..i].ends_with(ident) && !l[i + name.len()..].starts_with(ident));
+    [0i64, -1, 1, -2, 2, -3, 3].iter().map(|d| line as i64 + d).find(|n| *n >= 1 && lines.get(*n as usize - 1).is_some_and(|l| has(l))).map(|n| n as u32)
 }
 
 /// Ids as the board takes them (lower case letters, digits, `-` and `_`), unique.
@@ -160,21 +251,22 @@ fn unique_id(raw: &str, name: &str, taken: &[String]) -> String {
     id
 }
 
-/// Builds a map from the model's JSON. `check`: for a code map, the file and line rules against `root` (None for a
-/// topic map, whose components have no files). Err when fewer than 2 components are left.
-fn build(v: &Value, root: Option<&Path>) -> Result<(Map, Stats), String> {
+/// Builds a map from the model's JSON. `root`: for a code or document map, the file and line rules against it (None
+/// for a topic map, whose components have no files). `snap`: a code map's key lines must name their symbol (within
+/// 3 lines, moved to it). Err when fewer than 2 components are left.
+fn build(v: &Value, root: Option<&Path>, snap_keys: bool) -> Result<(Map, Stats), String> {
     let mut st = Stats::default();
-    let mut lines: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut file = |rel: &str| -> Option<(String, usize)> {
+    let mut texts: std::collections::HashMap<String, std::rc::Rc<Vec<String>>> = std::collections::HashMap::new();
+    let mut file = |rel: &str| -> Option<(String, std::rc::Rc<Vec<String>>)> {
         let root = root?;
         let rel = rel.trim().trim_start_matches("./").to_string();
-        if let Some(n) = lines.get(&rel) {
-            return Some((rel, *n));
+        if let Some(t) = texts.get(&rel) {
+            return Some((rel, t.clone()));
         }
         let p = repo_file(root, &rel)?;
-        let n = lines_in(&p);
-        lines.insert(rel.clone(), n);
-        Some((rel, n))
+        let t = std::rc::Rc::new(lines_of(&p));
+        texts.insert(rel.clone(), t.clone());
+        Some((rel, t))
     };
     let mut comps: Vec<Component> = vec![];
     // Raw id as the model wrote it -> the id kept.
@@ -201,10 +293,17 @@ fn build(v: &Value, root: Option<&Path>) -> Result<(Map, Stats), String> {
             }
             for k in arr(c, "key").iter().take(MAX_KEYS * 2) {
                 let (line, end) = (num(k, "line"), num(k, "end"));
-                match file(&text(k, "file", 300)) {
-                    Some((rel, n)) if line >= 1 && (line as usize) <= n && (end == 0 || (end >= line && (end as usize) <= n)) && keys.len() < MAX_KEYS => {
+                let symbol = text(k, "symbol", 80);
+                let found = file(&text(k, "file", 300)).and_then(|(rel, t)| {
+                    let n = t.len();
+                    let ok = line >= 1 && (line as usize) <= n && (end == 0 || (end >= line && (end as usize) <= n));
+                    let line = if snap_keys { snap(&t, &symbol, line)? } else { line };
+                    ok.then_some((rel, line))
+                });
+                match found {
+                    Some((rel, line)) if keys.len() < MAX_KEYS => {
                         let end = if end == 0 { 0 } else { end.min(line + MAX_PASSAGE - 1) };
-                        keys.push(Key { symbol: text(k, "symbol", 80), file: rel, line, end, why: text(k, "why", 120) });
+                        keys.push(Key { symbol, file: rel, line, end, why: text(k, "why", 120) });
                         st.keys += 1;
                     }
                     _ => st.dropped_keys += 1,
@@ -214,7 +313,7 @@ fn build(v: &Value, root: Option<&Path>) -> Result<(Map, Stats), String> {
                 let (start, end) = (num(d, "start"), num(d, "end"));
                 let title = text(d, "title", 80);
                 match file(&text(d, "file", 300)) {
-                    Some((rel, n)) if !title.is_empty() && start >= 1 && start <= end && (end as usize) <= n && deeper.len() < MAX_DEEPER => {
+                    Some((rel, t)) if !title.is_empty() && start >= 1 && start <= end && (end as usize) <= t.len() && deeper.len() < MAX_DEEPER => {
                         deeper.push(Deeper { title, file: Some(rel), start, end, explain: text(d, "explain", 200) });
                         st.deeper += 1;
                     }
@@ -290,15 +389,16 @@ fn build(v: &Value, root: Option<&Path>) -> Result<(Map, Stats), String> {
     Ok((Map { summary: text(v, "summary", 300), components: comps, flows, order, questions }, st))
 }
 
-/// A code map from Codex's answer, verified against the files under `root`.
+/// A code map from Codex's answer, verified against the files under `root`: each key line moved to its symbol
+/// (so a cached map still fits a worktree edited since its commit).
 pub fn verify(root: &Path, answer: &str) -> Result<(Map, Stats), String> {
     let v = first_object(answer).ok_or("no JSON in the answer")?;
-    build(&v, Some(root))
+    build(&v, Some(root), true)
 }
 
 /// A topic tour's concept map (no files): problem, core idea, mechanism, example.
 pub fn topic_map(v: &Value) -> Option<Map> {
-    build(v, None).ok().map(|(m, _)| m)
+    build(v, None, false).ok().map(|(m, _)| m)
 }
 
 /// What Codex is asked (read-only, in the repository).
@@ -339,7 +439,8 @@ pub fn cache_dir(home: &Path) -> PathBuf {
     home.join("Library/Caches/Robin/codemaps")
 }
 
-/// The cached map of `root` at commit `head`: `<sha256(root)>-<head>.json`. A dirty worktree uses its HEAD's map.
+/// The cached map of `root` at commit `head`: `<sha256(root)>-<head>.json`. A dirty worktree uses its HEAD's map,
+/// whose key lines move to their symbols again on load ([`verify`]).
 pub fn cache_path(home: &Path, root: &Path, head: &str) -> PathBuf {
     use sha2::Digest;
     let h = hex(&sha2::Sha256::digest(root.to_string_lossy().as_bytes()));
@@ -477,7 +578,14 @@ fn doc_json(v: &Value, file: &str) -> Value {
 /// are not in the file is dropped.
 pub fn verify_doc(root: &Path, file: &str, answer: &str) -> Result<(Map, Stats), String> {
     let v = first_object(answer).ok_or("no JSON in the answer")?;
-    build(&doc_json(&v, file), Some(root))
+    build(&doc_json(&v, file), Some(root), false)
+}
+
+/// A document map's object as it is cached: the model's, with secret shapes removed ([`redact`]).
+pub fn doc_cache_object(answer: &str) -> Option<Value> {
+    let mut v = first_object(answer)?;
+    redact_value(&mut v);
+    Some(v)
 }
 
 /// A cached document map (the model's object, saved as it came), checked again against the file.
@@ -567,7 +675,7 @@ pub fn git_root(path: &Path, home: &Path) -> Option<PathBuf> {
 }
 
 /// Robin's own repository: `ROBIN_REPO`, else `robin_repo:` in `~/Robin/teach.md`, else up from the daemon's own
-/// binary to a folder with `.git` and `crates/robind`.
+/// binary to a folder with `.git` and `crates/robind`. A named folder must be that too, and under home.
 pub fn robin_repo(env: Option<&str>, teach_md: Option<&str>, exe: Option<&Path>, home: &Path) -> Option<PathBuf> {
     let expand = |s: &str| -> PathBuf {
         let s = s.trim().trim_matches('`').trim_matches('"');
@@ -577,8 +685,14 @@ pub fn robin_repo(env: Option<&str>, teach_md: Option<&str>, exe: Option<&Path>,
         }
     };
     let is_repo = |p: &Path| p.join(".git").exists() && p.join("crates/robind").is_dir();
-    if let Some(p) = env.filter(|e| !e.trim().is_empty()).map(expand).filter(|p| p.is_dir()) {
-        return std::fs::canonicalize(p).ok();
+    // A folder the user named: Robin's repository under home, as for the binary's own.
+    let named = |p: PathBuf| -> Option<PathBuf> {
+        let c = std::fs::canonicalize(p).ok()?;
+        let home = std::fs::canonicalize(home).ok()?;
+        (c.starts_with(&home) && c != home && is_repo(&c)).then_some(c)
+    };
+    if let Some(p) = env.filter(|e| !e.trim().is_empty()).map(expand).and_then(named) {
+        return Some(p);
     }
     let from_md = teach_md.and_then(|md| {
         md.lines().find_map(|l| {
@@ -586,8 +700,8 @@ pub fn robin_repo(env: Option<&str>, teach_md: Option<&str>, exe: Option<&Path>,
             l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case("robin_repo")).map(|(_, v)| expand(v))
         })
     });
-    if let Some(p) = from_md.filter(|p| p.is_dir()) {
-        return std::fs::canonicalize(p).ok();
+    if let Some(p) = from_md.and_then(named) {
+        return Some(p);
     }
     let exe = std::fs::canonicalize(exe?).ok()?;
     exe.ancestors().find(|a| is_repo(a)).map(Path::to_path_buf)
@@ -641,6 +755,101 @@ pub fn front_root(doc: Option<&str>, title: Option<&str>, folders: &[(PathBuf, b
     found
 }
 
+/// The project a heavy request's words name ("explain how notchling works"): the longest run of 1 to 3 of its words
+/// that is a project folder's name ([`candidates`]). None: the project in front.
+pub fn named_in(goal: &str, folders: &[(PathBuf, bool)], home: &Path) -> Option<String> {
+    let w: Vec<String> = folder_words(goal).into_iter().filter(|w| !matches!(w.as_str(), "the" | "my" | "code" | "project" | "repo" | "codebase")).collect();
+    (1..=3.min(w.len())).rev().find_map(|n| w.windows(n).map(|p| p.join(" ")).find(|name| !candidates(name, folders, home).is_empty()))
+}
+
+/// A folder holds this many files at most to be mapped as one project when it is not a git repository.
+pub const MAX_PLAIN_FILES: usize = 2000;
+
+/// A named folder too broad to map as one project: not a git repository and more than 2000 files, or with several git
+/// repositories inside (2 levels down). Some: the repositories to choose from (at most 4, maybe none). Blocking.
+pub fn broad_folder(root: &Path) -> Option<Vec<PathBuf>> {
+    if root.join(".git").exists() {
+        return None;
+    }
+    let hidden = |p: &Path| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'));
+    let dirs = |p: &Path| -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(p).map(|r| r.flatten().map(|e| e.path()).filter(|p| p.is_dir() && !p.is_symlink() && !hidden(p)).collect()).unwrap_or_default();
+        v.sort();
+        v
+    };
+    let mut repos = vec![];
+    for a in dirs(root) {
+        if a.join(".git").exists() {
+            repos.push(a);
+            continue;
+        }
+        repos.extend(dirs(&a).into_iter().filter(|b| b.join(".git").exists()));
+    }
+    let mut files = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        if files > MAX_PLAIN_FILES {
+            break;
+        }
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            match e.file_type() {
+                Ok(t) if t.is_dir() && !hidden(&p) => stack.push(p),
+                Ok(t) if t.is_file() => files += 1,
+                _ => {}
+            }
+        }
+    }
+    (repos.len() >= 2 || files > MAX_PLAIN_FILES).then(|| repos.into_iter().take(4).collect())
+}
+
+/// Maps just made, by repository (or document) path, with the cache path they were made for (its commit, or the
+/// document's content; None outside git), for the tour that waits on them. At most 4.
+#[derive(Default)]
+pub struct Recent(Vec<(PathBuf, Option<PathBuf>, Map)>);
+
+impl Recent {
+    pub fn put(&mut self, key: PathBuf, made: Option<PathBuf>, map: Map) {
+        self.0.retain(|e| e.0 != key);
+        self.0.push((key, made, map));
+        if self.0.len() > 4 {
+            self.0.remove(0);
+        }
+    }
+
+    pub fn take(&mut self, key: &Path) -> Option<(Option<PathBuf>, Map)> {
+        let i = self.0.iter().position(|e| e.0 == key)?;
+        let (_, made, map) = self.0.remove(i);
+        Some((made, map))
+    }
+
+    pub fn forget(&mut self, key: &Path) {
+        self.0.retain(|e| e.0 != key);
+    }
+}
+
+/// A map made for the cache path `made` still fits the files when they give the same cache path `now` (the same
+/// commit, or the same document content).
+pub fn fresh(made: Option<&Path>, now: Option<&Path>) -> bool {
+    made == now
+}
+
+/// The file a map job's Codex writes its answer to: removed when the job ends, however it ends (a cancelled job's
+/// task is dropped).
+pub struct RawFile(pub PathBuf);
+
+impl Drop for RawFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Removes answer files left in the code map folder by a daemon that stopped mid-job. At startup.
+pub fn sweep_raw(home: &Path) -> usize {
+    let Ok(rd) = std::fs::read_dir(cache_dir(home)) else { return 0 };
+    rd.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "raw") && std::fs::remove_file(e.path()).is_ok()).count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -652,7 +861,7 @@ mod tests {
         std::fs::create_dir_all(r.join(".git")).unwrap();
         std::fs::create_dir_all(r.join("src/net")).unwrap();
         std::fs::write(r.join("src/main.rs"), "fn main() {\n    run();\n}\nfn run() {}\n").unwrap();
-        std::fs::write(r.join("src/net/ws.rs"), (1..=50).map(|i| format!("// line {i}\n")).collect::<String>()).unwrap();
+        std::fs::write(r.join("src/net/ws.rs"), (1..=49).map(|i| format!("// line {i}\n")).collect::<String>() + "pub fn connect() {}\n").unwrap();
         std::fs::write(r.join("src/secret_keys.rs"), "x\n").unwrap();
         std::fs::write(r.join(".env"), "TOKEN=1\n").unwrap();
         d
@@ -739,12 +948,136 @@ mod tests {
         std::fs::create_dir_all(r.join("target/debug")).unwrap();
         std::fs::write(r.join("target/debug/robind"), "").unwrap();
         let other = home.path().join("other");
-        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(other.join(".git")).unwrap();
+        std::fs::create_dir_all(other.join("crates/robind")).unwrap();
         let c = |p: &Path| std::fs::canonicalize(p).unwrap();
         assert_eq!(robin_repo(Some(other.to_str().unwrap()), None, None, home.path()), Some(c(&other)));
         assert_eq!(robin_repo(None, Some("voice: on\nrobin_repo: ~/other\n"), None, home.path()), Some(c(&other)));
         assert_eq!(robin_repo(Some(""), Some("x: y"), Some(&r.join("target/debug/robind")), home.path()), Some(c(&r)));
-        assert_eq!(robin_repo(None, None, Some(&other), home.path()), None);
+        assert_eq!(robin_repo(None, None, Some(&home.path().join("code")), home.path()), None);
+        // A named folder that is not Robin's repository, or not under home, is not used: the binary's own is.
+        let plain = home.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(outside.path().join(".git")).unwrap();
+        std::fs::create_dir_all(outside.path().join("crates/robind")).unwrap();
+        let exe = r.join("target/debug/robind");
+        assert_eq!(robin_repo(Some(plain.to_str().unwrap()), None, Some(&exe), home.path()), Some(c(&r)));
+        assert_eq!(robin_repo(None, Some("robin_repo: ~/plain"), None, home.path()), None);
+        assert_eq!(robin_repo(Some(outside.path().to_str().unwrap()), Some(&format!("robin_repo: {}", outside.path().display())), None, home.path()), None);
+        assert_eq!(robin_repo(Some(home.path().to_str().unwrap()), None, None, home.path()), None);
+    }
+
+    #[test]
+    fn key_lines_must_name_their_symbol_and_move_to_it_again_on_load() {
+        let d = repo();
+        let home = tempfile::tempdir().unwrap();
+        let raw = |line: u32| json!({"components": [
+            {"id": "a", "name": "Entry", "files": ["src/main.rs"], "key": [{"symbol": "Engine::run()", "file": "src/main.rs", "line": line, "why": "x"}]},
+            {"id": "b", "name": "Net", "files": ["src/net/ws.rs"], "key": [{"symbol": "fn connect", "file": "src/net/ws.rs", "line": 48, "why": "y"}]}]}).to_string();
+        let (m, st) = verify(d.path(), &raw(2)).unwrap();
+        // "run" is called on line 2 and defined on line 4: the nearest is taken; 48 moves to 50.
+        assert_eq!((m.components[0].key[0].line, m.components[1].key[0].line), (2, 50));
+        let (m, _) = verify(d.path(), &raw(1)).unwrap();
+        assert_eq!(m.components[0].key[0].line, 2);
+        // Not within 3 lines: a guess, dropped.
+        std::fs::write(d.path().join("src/main.rs"), format!("{}fn run() {{}}\n", "// x\n".repeat(20))).unwrap();
+        let (m, st2) = verify(d.path(), &raw(1)).unwrap_or_else(|e| panic!("{e}"));
+        assert!(m.components[0].key.is_empty() && st2.dropped_keys == st.dropped_keys + 1);
+        // A cached map on a worktree edited since its commit: the key line follows the symbol.
+        std::fs::write(d.path().join("src/main.rs"), "fn main() {\n    run();\n}\nfn run() {}\n").unwrap();
+        let (m, _) = verify(d.path(), &raw(4)).unwrap();
+        assert_eq!(m.components[0].key[0].line, 4);
+        let p = cache_path(home.path(), d.path(), "0123456789abcdef0123456789abcdef01234567");
+        save(&p, &m).unwrap();
+        std::fs::write(d.path().join("src/main.rs"), "fn main() {\n    // new\n    // lines\n    go();\n}\nfn run() {}\n").unwrap();
+        assert_eq!(load(&p, d.path()).unwrap().components[0].key[0].line, 6);
+    }
+
+    #[test]
+    fn secret_shapes_never_reach_a_map_or_its_cache() {
+        let pem = "-----BEGIN PRIVATE KEY-----\nMIIEv\n-----END PRIVATE KEY-----";
+        assert_eq!(redact(&format!("Loads {pem} at start.")), "Loads [secret] at start.");
+        assert_eq!(redact("uses sk-proj-abcdefghijklmnop1234 and ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345."), "uses [secret] and [secret].");
+        assert_eq!(redact("xoxb-1234567890-abcdefghijkl AKIAABCDEFGHIJKLMNOP"), "[secret] [secret]");
+        assert_eq!(redact("api_key=0123456789abcdef0123456789abcdef, token=c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0"), "api_key=[secret], token=[secret]");
+        let plain = "The sk- prefix, key=short and the AKIA rule stay.";
+        assert_eq!(redact(plain), plain);
+        let d = repo();
+        let raw = json!({"summary": "Reads ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345 at start", "components": [
+            {"id": "a", "name": "Entry", "role": "password=0123456789abcdef0123456789abcdef", "files": ["src/main.rs"]},
+            {"id": "b", "name": "Net", "role": pem, "files": ["src/net/ws.rs"]}]});
+        let (m, _) = verify(d.path(), &raw.to_string()).unwrap();
+        let all = serde_json::to_string(&m).unwrap();
+        assert!(!all.contains("ghp_") && !all.contains("0123456789abcdef0123") && !all.contains("MIIEv"), "{all}");
+        let mut v = raw.clone();
+        redact_value(&mut v);
+        assert!(!v.to_string().contains("ghp_") && !v.to_string().contains("MIIEv"));
+    }
+
+    #[test]
+    fn a_named_folder_with_several_repos_or_too_many_files_is_not_one_project() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        std::fs::create_dir_all(r.join("a/.git")).unwrap();
+        std::fs::create_dir_all(r.join("group/b/.git")).unwrap();
+        std::fs::create_dir_all(r.join(".hidden/c/.git")).unwrap();
+        assert_eq!(broad_folder(r), Some(vec![r.join("a"), r.join("group/b")]));
+        assert_eq!(broad_folder(&r.join("a")), None, "a git repository is one project");
+        let big = r.join("group");
+        std::fs::create_dir_all(big.join("data")).unwrap();
+        assert_eq!(broad_folder(&big.join("data")), None, "small and plain: mapped");
+        for i in 0..=MAX_PLAIN_FILES {
+            std::fs::write(big.join(format!("data/{i}.txt")), "").unwrap();
+        }
+        assert_eq!(broad_folder(&big.join("data")), Some(vec![]));
+        assert_eq!(broad_folder(&big), Some(vec![big.join("b")]), "one repo inside a big folder: that one to pick");
+    }
+
+    #[test]
+    fn a_heavy_requests_words_name_a_project_or_none() {
+        let home = Path::new("/h");
+        let folders = vec![(PathBuf::from("/h/Desktop/notchling-web"), true), (PathBuf::from("/h/Desktop/notchling"), true), (PathBuf::from("/h/code/api"), true)];
+        assert_eq!(named_in("explain how notchling web works", &folders, home).as_deref(), Some("notchling web"));
+        assert_eq!(named_in("Map the notchling codebase for me", &folders, home).as_deref(), Some("notchling"));
+        assert_eq!(named_in("understand this whole repository", &folders, home), None);
+    }
+
+    #[test]
+    fn recent_maps_are_kept_per_path_and_only_fit_the_same_commit_or_content() {
+        let d = repo();
+        let (m, _) = verify(d.path(), &answer()).unwrap();
+        let mut r = Recent::default();
+        let (a, b) = (PathBuf::from("/h/a"), PathBuf::from("/h/b"));
+        r.put(a.clone(), Some("/c/a-1.json".into()), m.clone());
+        r.put(b.clone(), None, m.clone());
+        assert!(r.take(Path::new("/h/c")).is_none());
+        let (made, _) = r.take(&a).unwrap();
+        assert!(r.take(&a).is_none(), "taken once");
+        assert!(fresh(made.as_deref(), Some(Path::new("/c/a-1.json"))));
+        assert!(!fresh(made.as_deref(), Some(Path::new("/c/a-2.json"))), "another commit");
+        assert!(!fresh(made.as_deref(), None));
+        r.forget(&b);
+        assert!(r.take(&b).is_none());
+        for i in 0..6 {
+            r.put(PathBuf::from(format!("/h/{i}")), None, m.clone());
+        }
+        assert!(r.take(Path::new("/h/0")).is_none() && r.take(Path::new("/h/5")).is_some(), "at most 4");
+    }
+
+    #[test]
+    fn a_map_jobs_answer_file_goes_when_the_job_does_and_at_startup() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = cache_dir(home.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = dir.join("cm1-5.raw");
+        std::fs::write(&raw, "x").unwrap();
+        drop(RawFile(raw.clone()));
+        assert!(!raw.exists());
+        std::fs::write(dir.join("cm2-6.raw"), "x").unwrap();
+        std::fs::write(dir.join("keep.json"), "{}").unwrap();
+        assert_eq!(sweep_raw(home.path()), 1);
+        assert!(dir.join("keep.json").exists());
     }
 
     #[test]
@@ -887,7 +1220,7 @@ mod tests {
         assert_ne!(p, doc_cache_path(home.path(), "other.txt", &body));
         assert!(p.file_name().unwrap().to_string_lossy().starts_with("doc-"));
         let (m, _) = verify_doc(&r, "alfredx-rcm-handover.txt", &doc_answer()).unwrap();
-        save(&p, &first_object(&doc_answer()).unwrap()).unwrap();
+        save(&p, &doc_cache_object(&doc_answer()).unwrap()).unwrap();
         assert_eq!(load_doc(&p, &r, "alfredx-rcm-handover.txt"), Some(m));
         std::fs::write(r.join("alfredx-rcm-handover.txt"), "short now\n").unwrap();
         assert_eq!(load_doc(&p, &r, "alfredx-rcm-handover.txt"), None, "lines no longer in the file: not used");

@@ -1265,6 +1265,20 @@ impl Agents {
     pub fn on_job_done(&mut self, now: f64, id: &str, res: Result<Done, String>, gate: Gate) -> Vec<GOut> {
         let Some(i) = self.jobs.iter().position(|j| j.id == id) else { return vec![] };
         let j = self.jobs.remove(i);
+        // An answer from a document: secret shapes in it are not shown, spoken or kept in the saved answer.
+        let res = match res {
+            Ok(mut d) if j.doc.is_some() => {
+                let clean = crate::codemap::redact(&d.text);
+                if clean != d.text {
+                    if let Some(f) = &d.file {
+                        let _ = std::fs::write(f, &clean);
+                    }
+                    d.text = clean;
+                }
+                Ok(d)
+            }
+            r => r,
+        };
         let place = folder_name(&j.cwd);
         let name = match (&j.doc, j.session.is_some(), j.agent) {
             (Some(d), _, a) => format!("{} on {}", who(a), crate::codemap::doc_title(d)),
@@ -2102,6 +2116,19 @@ mod tests {
         assert!(card.0.starts_with("ChatGPT on alfredx rcm handover answered:") && card.0.chars().count() <= 400 + 60, "{}", card.0);
         assert_eq!(card.1, "Open full answer");
         assert!(o.contains(&GOut::DocLines { root: h.path().join("Robin/docs"), file: "alfredx-rcm-handover.txt".into(), start: 4, end: 6 }));
+    }
+
+    #[test]
+    fn a_document_answer_loses_its_secret_shapes_on_the_card_and_in_the_saved_file() {
+        let h = docs_home();
+        let mut a = Agents::new(h.path().to_path_buf());
+        let job = run_of(&a.on_hook(0.0, Hook::DocAsk { doc: "handover guide".into(), question: "Which key?".into() }, Gate::default()));
+        std::fs::create_dir_all(job.answer_file.parent().unwrap()).unwrap();
+        let text = "Use token=0123456789abcdef0123456789abcdef0123 and ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345.\nLines: 1-2";
+        std::fs::write(&job.answer_file, text).unwrap();
+        let o = a.on_job_done(9.0, &job.id, Ok(Done { text: text.into(), file: Some(job.answer_file.clone()), denied: 0 }), FREE);
+        let all = format!("{o:?}") + &std::fs::read_to_string(&job.answer_file).unwrap();
+        assert!(!all.contains("0123456789abcdef0123") && !all.contains("ghp_") && all.contains("[secret]"), "{all}");
     }
 
     #[test]

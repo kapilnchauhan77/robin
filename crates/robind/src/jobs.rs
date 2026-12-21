@@ -331,13 +331,50 @@ pub struct Jobs {
     offer: Option<(String, String, Kind, Here)>,
     /// A lesson or tour runs: its voice owns the speech queue, so job news is on cards only.
     lesson: bool,
+    /// Nothing is on screen that a choice card would replace ([`Screen`]): the start card can have its Cancel button.
+    screen_free: bool,
+}
+
+/// What robind last put on screen, so a job's start card does not replace it: a choice card (in the app a new one
+/// replaces it and clears the ink) until it is answered, dismissed or expires, and an answer card or ink until its
+/// time runs out or `clear_ink`.
+#[derive(Debug, Default)]
+pub struct Screen {
+    choice: Option<(String, f64)>,
+    shown_until: f64,
+}
+
+impl Screen {
+    pub fn sent(&mut self, now: f64, m: &Outgoing) {
+        match m {
+            Outgoing::ChoiceCard { id, ttl_ms, .. } | Outgoing::LessonCard { id, ttl_ms, .. } | Outgoing::AmbientCard { id, ttl_ms, .. } => {
+                self.choice = Some((id.clone(), now + *ttl_ms as f64));
+                self.shown_until = 0.0;
+            }
+            Outgoing::Card { ttl_ms, .. } | Outgoing::Ink { ttl_ms, .. } => self.shown_until = self.shown_until.max(now + *ttl_ms as f64),
+            Outgoing::ClearInk => self.shown_until = 0.0,
+            Outgoing::DismissChoice { id } => self.answered(id),
+            _ => {}
+        }
+    }
+
+    /// The app answered choice card `id` (or it was dismissed): it is gone.
+    pub fn answered(&mut self, id: &str) {
+        if self.choice.as_ref().is_some_and(|c| c.0 == id) {
+            self.choice = None;
+        }
+    }
+
+    pub fn free(&self, now: f64) -> bool {
+        self.choice.as_ref().is_none_or(|c| c.1 <= now) && now >= self.shown_until
+    }
 }
 
 impl Jobs {
     /// `path`: the history file (None in tests): read now, written after each finished job.
     pub fn new(path: Option<PathBuf>) -> Jobs {
         let history = path.as_deref().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| parse_history(&t)).unwrap_or_default();
-        Jobs { jobs: vec![], history, path, eval: false, voice: true, next: 0, ready: None, cancel: None, offer: None, lesson: false }
+        Jobs { jobs: vec![], history, path, eval: false, voice: true, next: 0, ready: None, cancel: None, offer: None, lesson: false, screen_free: true }
     }
 
     /// An eval run: no jobs, no speech.
@@ -348,6 +385,12 @@ impl Jobs {
     /// `voice: off` in `~/Robin/teach.md`: cards only.
     pub fn set_voice(&mut self, on: bool) {
         self.voice = on;
+    }
+
+    /// Whether the start card may be a choice card with a Cancel button (set by the caller before `start`): not while
+    /// a lesson, a task or a demo runs or something is on screen ([`Screen`]).
+    pub fn set_screen_free(&mut self, free: bool) {
+        self.screen_free = free;
     }
 
     /// A lesson or tour runs (set by the caller): nothing is said aloud, cards only.
@@ -417,13 +460,19 @@ impl Jobs {
         let label: String = label.chars().take(60).collect();
         self.jobs.push(Job { id: id.into(), kind, label: label.clone(), started: now, eta_ms: eta, steps: 0, state: State::Running, size: size_bucket(kind, files), then, key, half_told: false, late: 0 });
         let text = format!("This needs a deeper look, so I\u{2019}ve started a job: {label}. About {} min.", minutes(eta));
-        self.next += 1;
-        let cid = format!("jb.c{}", self.next);
-        if let Some((old, _)) = self.cancel.replace((cid.clone(), vec![id.to_string()])) {
-            out.push(JOut::Send(Outgoing::DismissChoice { id: old }));
+        if self.screen_free {
+            self.next += 1;
+            let cid = format!("jb.c{}", self.next);
+            if let Some((old, _)) = self.cancel.replace((cid.clone(), vec![id.to_string()])) {
+                out.push(JOut::Send(Outgoing::DismissChoice { id: old }));
+            }
+            // Click only: a key meant for another app never cancels a job.
+            out.push(JOut::Send(Outgoing::LessonCard { id: cid, text: text.clone(), yes: "Cancel job".into(), no: "OK".into(), ttl_ms: STATUS_TTL_MS, keys: false, input: false, options: vec![] }));
+        } else {
+            // A choice card would replace the card or answer on screen: a plain card instead.
+            let card = format!("{text} Say \u{201c}Robin, cancel the job\u{201d} to stop it.");
+            out.push(JOut::Send(Outgoing::Card { text: card, ttl_ms: CARD_TTL_MS, error: false }));
         }
-        // Click only: a key meant for another app never cancels a job.
-        out.push(JOut::Send(Outgoing::LessonCard { id: cid, text: text.clone(), yes: "Cancel job".into(), no: "OK".into(), ttl_ms: STATUS_TTL_MS, keys: false, input: false, options: vec![] }));
         self.speak(&mut out, &text);
         out.push(JOut::Audit(json!({"t": now, "kind": "jobs", "event": "start", "job": id, "job_kind": kind.as_str(), "eta_ms": eta.round(), "running": self.jobs.len()})));
         out
@@ -934,6 +983,34 @@ mod tests {
         assert_eq!(spoken(&o).len(), 1);
         let o = j.on_choice(2.0, &card_id(&o), true, None);
         assert!(o.contains(&JOut::Kill { id: "cm1".into() }));
+    }
+
+    #[test]
+    fn a_job_starting_over_a_card_or_an_answer_does_not_replace_it() {
+        let q = |id: &str| Outgoing::LessonCard { id: id.into(), text: "Why a socket?".into(), yes: String::new(), no: "Stop".into(), ttl_ms: 600_000, keys: false, input: true, options: vec![] };
+        let mut s = Screen::default();
+        assert!(s.free(0.0));
+        // A tour's question card: not free until answered.
+        s.sent(0.0, &q("l1.q1"));
+        assert!(!s.free(1000.0));
+        s.answered("l1.q1");
+        assert!(s.free(1000.0));
+        // A Look answer: its card and ink until they expire.
+        s.sent(2000.0, &Outgoing::Card { text: "It is the Export button.".into(), ttl_ms: 8000, error: false });
+        assert!(!s.free(9000.0) && s.free(10_000.0));
+        // A Hands approval: until dismissed.
+        s.sent(11_000.0, &Outgoing::ChoiceCard { id: "h1".into(), text: "Press Send?".into(), yes: "Send".into(), no: "Cancel".into(), ttl_ms: 60_000, options: vec![] });
+        assert!(!s.free(12_000.0));
+        s.sent(13_000.0, &Outgoing::DismissChoice { id: "h1".into() });
+        assert!(s.free(13_000.0));
+        let mut j = Jobs::new(None);
+        j.set_screen_free(false);
+        let o = j.start(0.0, "d1", Kind::Docask, "reading rcm for your question", 0, Then::Agents, None);
+        assert!(!o.iter().any(|x| matches!(x, JOut::Send(Outgoing::LessonCard { .. } | Outgoing::ChoiceCard { .. } | Outgoing::DismissChoice { .. }))), "{o:?}");
+        assert!(cards(&o)[0].ends_with("Say \u{201c}Robin, cancel the job\u{201d} to stop it."));
+        j.set_screen_free(true);
+        let o = j.start(1.0, "d2", Kind::Docask, "reading rcm again", 0, Then::Agents, None);
+        assert!(o.iter().any(|x| matches!(x, JOut::Send(Outgoing::LessonCard { yes, .. }) if yes == "Cancel job")));
     }
 
     #[test]

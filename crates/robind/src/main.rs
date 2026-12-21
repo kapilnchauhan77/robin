@@ -161,6 +161,8 @@ struct Brains {
     recent: codemap::Recent,
     /// What each speech still playing says, by id: when it ends the engine checks finals against it (echo, C4).
     speech: robind::engine::Speech,
+    /// What is on screen, so a job's start card does not replace it.
+    screen: jobs::Screen,
     next_job: u64,
     /// Explain tours: the glance that finds the project in front (its id and deadline), the "which project?" card,
     /// the user's project folders. `eval`: no tours that need code, no jobs.
@@ -483,6 +485,7 @@ impl Brains {
             None => (jobs::Kind::Codemap, format!("reading the {name} code")),
         };
         let then = jobs::Then::Tour { root: root.clone(), name: name.clone(), doc: doc.clone() };
+        self.jobs.set_screen_free(!self.busy() && self.screen.free(now));
         let r = self.jobs.start(now, &id, kind, &label, files, then, Some(key.to_string_lossy().into_owned()));
         let started = self.jobs.get(&id).is_some();
         let res = self.jobs_outs(r);
@@ -608,6 +611,7 @@ impl Brains {
                     eprintln!("robind: agents run {} {}", job.id, job.agent.as_str());
                     // A hand-off is a job (docs/JOBS.md): its card, ETA and status come from jobs.rs.
                     if let Some((kind, label)) = &job.track {
+                        self.jobs.set_screen_free(!self.busy() && self.screen.free(now_ms()));
                         let r = self.jobs.start(now_ms(), &job.id, *kind, label, 0, jobs::Then::Agents, None);
                         res.extend(self.jobs_outs(r));
                         // jobs.rs refused it (no room): it never runs.
@@ -1071,7 +1075,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         notify: Notify::new(), notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, agents: Agents::new(home_dir()), ev_tx: ev_tx.clone(),
         contacts: Contacts::start(home_run, Contacts::default_dir()), names_dirty: true, forget_card: None,
         agent_runs: Vec::new(),
-        jobs: Jobs::new(Some(jobs::history_path(&home_dir()))), job_runs: Vec::new(), recent: codemap::Recent::default(), speech: Default::default(), next_job: 0,
+        jobs: Jobs::new(Some(jobs::history_path(&home_dir()))), job_runs: Vec::new(), recent: codemap::Recent::default(), speech: Default::default(), screen: Default::default(), next_job: 0,
         explain_glance: None, explain_card: None, folders: vec![], eval: eval_mode,
     };
     eprintln!("robind: contacts {}", b.contacts.as_ref().map_or(0, Contacts::len));
@@ -1454,6 +1458,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Out::Send(m) => {
                     b.speech.sent(&m);
+                    b.screen.sent(now_ms(), &m);
                     if let Some(kind) = look_kind(&m) {
                         eprintln!("robind: {kind}");
                     }
@@ -2171,6 +2176,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 o
                             }
                             Incoming::Choice { id, ok, option, text, why } => {
+                                b.screen.answered(&id);
                                 eprintln!("robind: choice {id} ok={ok}{}{}", option.map(|i| format!(" option={i}")).unwrap_or_default(), if text.is_some() { " typed" } else { "" });
                                 match &b.mem {
                                     _ if b.forget_card.as_ref().is_some_and(|f| f.0 == id) => {

@@ -2102,8 +2102,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let now = now_ms();
                         let st = b.history.as_ref().and_then(|h| history_build::read_status(h.dir()));
                         let failed = st.as_ref().and_then(|s| s["notes"]["failed"].as_u64()).unwrap_or(0);
-                        let text = match (b.history.as_mut(), code) {
-                            (Some(h), Some(0 | 1)) => {
+                        let done = history_build::Done::from_code(code);
+                        let text = match (b.history.as_mut(), done) {
+                            (Some(h), history_build::Done::Ok | history_build::Done::Partial) => {
                                 b.names_dirty |= h.reload_if_changed(now, true);
                                 let mut t = format!("History updated: {} entities, {} relations.", h.len(), h.relations());
                                 if failed > 0 {
@@ -2111,14 +2112,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 t
                             }
-                            (_, Some(75)) => "A history update is already running.".to_string(),
+                            (_, history_build::Done::Busy) => "A history update is already running.".to_string(),
                             _ => "The history update failed. robin-history status says more.".to_string(),
                         };
                         eprintln!("robind: history refresh done code={code:?}");
                         let counts = st.as_ref().map(|s| serde_json::json!({"entities": s["after"]["entities"], "relations": s["after"]["relations"], "to_model": s["notes"]["to_model"], "failed": failed})).unwrap_or_default();
                         let outs = vec![
-                            Out::Audit(serde_json::json!({"t": now, "kind": "history", "event": "refresh_done", "counts": counts, "ms": (now - t0).round(), "ok": code == Some(0)})),
-                            Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: false }),
+                            Out::Audit(serde_json::json!({"t": now, "kind": "history", "event": "refresh_done", "counts": counts, "ms": (now - t0).round(), "ok": done == history_build::Done::Ok})),
+                            Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: done == history_build::Done::Failed }),
                         ];
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }

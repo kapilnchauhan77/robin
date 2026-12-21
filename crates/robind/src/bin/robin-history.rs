@@ -47,29 +47,19 @@ fn refresh(scheduled: bool) -> ExitCode {
         eprintln!("robin-history: {} note(s) to the model", notes.len());
         hb::run_oa(&oa, &run, &shim_cache, notes)
     };
-    match hb::refresh(&paths, &cfg, &mut extract) {
-        Ok(s) => {
-            println!(
-                "robin-history: {} ok={} ms={} entities={} relations={} notes={} to_model={} reused={} failed={} deleted={} model_calls={}",
-                s["finished"].as_str().unwrap_or(""),
-                s["ok"], s["ms"], s["after"]["entities"], s["after"]["relations"], s["notes"]["total"], s["notes"]["to_model"],
-                s["notes"]["reused"], s["notes"]["failed"], s["notes"]["deleted"], s["notes"]["ai_calls"],
-            );
-            if s["ok"] == true {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(1)
-            }
-        }
-        Err(e) if e == "already_running" => {
-            eprintln!("robin-history: another refresh is running");
-            ExitCode::from(75)
-        }
-        Err(e) => {
-            eprintln!("robin-history: refresh failed ({e})");
-            ExitCode::from(1)
-        }
+    let r = hb::refresh(&paths, &cfg, &mut extract);
+    match &r {
+        Ok(s) => println!(
+            "robin-history: {} ok={} ms={} entities={} relations={} notes={} to_model={} reused={} failed={} deleted={} model_calls={}",
+            s["finished"].as_str().unwrap_or(""),
+            s["ok"], s["ms"], s["after"]["entities"], s["after"]["relations"], s["notes"]["total"], s["notes"]["to_model"],
+            s["notes"]["reused"], s["notes"]["failed"], s["notes"]["deleted"], s["notes"]["ai_calls"],
+        ),
+        Err(e) if e == "already_running" => eprintln!("robin-history: another refresh is running"),
+        Err(e) => eprintln!("robin-history: refresh failed ({e})"),
     }
+    // 0 ok, 3 written with some notes failed, 1 failed, 75 busy (docs/HISTORY.md).
+    ExitCode::from(hb::Done::of(&r) as u8)
 }
 
 fn config(p: &Paths) -> Config {

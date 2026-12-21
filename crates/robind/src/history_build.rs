@@ -945,6 +945,37 @@ pub fn next_run(now: i64) -> i64 {
     (if at > local { at } else { at + 86_400 }) - off
 }
 
+/// How a `robin-history refresh` ended (H-5), as its exit code: 0 every source and note read, 3 the graph was written
+/// but some note or meeting failed (it kept its last facts), 1 nothing was written, 75 another run holds the lock.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Done {
+    Ok = 0,
+    Failed = 1,
+    Partial = 3,
+    Busy = 75,
+}
+
+impl Done {
+    pub fn of(r: &Result<Value, String>) -> Done {
+        match r {
+            Ok(s) if s["ok"] == true => Done::Ok,
+            Ok(_) => Done::Partial,
+            Err(e) if e == "already_running" => Done::Busy,
+            Err(_) => Done::Failed,
+        }
+    }
+
+    /// From the child's exit code (None: killed by a signal).
+    pub fn from_code(code: Option<i32>) -> Done {
+        match code {
+            Some(0) => Done::Ok,
+            Some(3) => Done::Partial,
+            Some(75) => Done::Busy,
+            _ => Done::Failed,
+        }
+    }
+}
+
 /// A full run. Returns the status written to status.json.
 pub fn refresh(paths: &Paths, cfg: &Config, extract: &mut Extract) -> Result<Value, String> {
     let t0 = Instant::now();
@@ -1211,6 +1242,20 @@ mod tests {
         left.sort();
         assert_eq!(left, vec!["new.json", "notes.txt", "used.json"]);
         assert!(SHIM.contains("os.utime(path)"), "a cache hit marks the answer as used");
+    }
+
+    #[test]
+    fn exit_codes_tell_ok_partial_failed_and_busy_apart() {
+        let codes: Vec<u8> = [Ok(json!({"ok": true})), Ok(json!({"ok": false})), Err("notes_cache:Other".to_string()), Err("already_running".to_string())]
+            .iter()
+            .map(|r| Done::of(r) as u8)
+            .collect();
+        assert_eq!(codes, vec![0, 3, 1, 75]);
+        for c in [0, 3, 1, 75] {
+            assert_eq!(Done::from_code(Some(c)) as i32, c);
+        }
+        assert_eq!(Done::from_code(None), Done::Failed, "killed");
+        assert_eq!(Done::from_code(Some(2)), Done::Failed, "usage error");
     }
 
     #[test]

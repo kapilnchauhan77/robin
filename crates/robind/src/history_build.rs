@@ -33,7 +33,7 @@ pub const LABEL: &str = "com.robin.history";
 pub const MODEL: &str = "gpt-6.1-terra";
 /// The version of how an OA result becomes a cached part (`oa_part`): raise it when that changes, and every note is
 /// extracted again.
-pub const CONVERT: u32 = 2;
+pub const CONVERT: u32 = 1;
 
 /// What a cached note result depends on besides its text (H-15): OA's commit, the schema, the conversion and the model.
 pub fn salt() -> String {
@@ -275,7 +275,8 @@ pub struct NoteStats {
     /// The model failed on them: the last result is kept when there is one, and they are tried again next run.
     pub failed: usize,
     pub deleted: usize,
-    /// The folder was not there (an unmounted disk): every last result is kept.
+    /// The folder could not be listed (an unmounted disk, no access) or held no notes where the last run had some: every
+    /// last result is kept.
     pub unavailable: bool,
     pub ai_calls: u64,
 }
@@ -1096,7 +1097,7 @@ pub fn refresh(paths: &Paths, cfg: &Config, extract: &mut Extract) -> Result<Val
         let (texts, unreadable) = scan_vault(&cfg.vault).map_or((None, vec![]), |(t, u)| (Some(t), u));
         incremental(&paths.cache, "notes", "obsidian/", texts, &unreadable, &salt, extract)
     }.map_err(|e| format!("notes_cache:{:?}", e.kind()))?;
-    sources.insert("notes".into(), json!({"state": if notes.unavailable { "vault not mounted: kept last results" } else { "ok" }, "items": notes.total}));
+    sources.insert("notes".into(), json!({"state": if notes.unavailable { "vault not readable (not mounted or no access): kept last results" } else { "ok" }, "items": notes.total}));
     parts.extend(note_parts);
     let (mut g, held) = combine(parts);
     let before = counts(&g);

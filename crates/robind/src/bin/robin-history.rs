@@ -116,7 +116,7 @@ fn status() -> ExitCode {
             println!(
                 "Notes: {} in the vault, {} sent to the model, {} reused, {} failed, {} deleted{}",
                 s["notes"]["total"], s["notes"]["to_model"], s["notes"]["reused"], s["notes"]["failed"], s["notes"]["deleted"],
-                if s["notes"]["unavailable"] == true { " (vault not mounted: last results kept)" } else { "" }
+                if s["notes"]["unavailable"] == true { " (vault not readable: not mounted or no access, last results kept)" } else { "" }
             );
             for (k, v) in s["sources"].as_object().into_iter().flatten() {
                 println!("  {k}: {} ({} items)", v["state"].as_str().unwrap_or("?"), v["items"]);

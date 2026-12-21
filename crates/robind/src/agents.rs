@@ -305,7 +305,7 @@ pub fn resolve<'a>(target: &str, sessions: &'a [Session]) -> Vec<&'a Session> {
 }
 
 /// A folder name as words: "notchling-web_app" is "notchling web app".
-fn folder_words(name: &str) -> Vec<String> {
+pub(crate) fn folder_words(name: &str) -> Vec<String> {
     let spaced: String = name.chars().map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { ' ' }).collect();
     spaced.split_whitespace().map(String::from).collect()
 }

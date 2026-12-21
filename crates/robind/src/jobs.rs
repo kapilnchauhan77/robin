@@ -1,0 +1,785 @@
+//! Heavy jobs (docs/JOBS.md): work that takes minutes runs in the background while Robin stays usable. A code map
+//! for an explain tour, a research question or a hand-off to ChatGPT or Claude. Robin says that it started a job and
+//! about how long it takes, tells how it goes when asked and on its own (half way, when it runs late, when it is
+//! done), and then goes on with what the job was for.
+//!
+//! Pure state machine like teach.rs: time comes in, output goes out ([`JOut`]). The daemon runs the jobs (agents.rs
+//! `run`, in their own process groups), kills them on cancel and writes the history file this module asks for.
+//!
+//! Records and logs carry kinds, ids, durations and outcomes, never a label, a question, a path or an answer.
+use crate::apps::normalize;
+use crate::ipc::Outgoing;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+/// Jobs at once.
+pub const MAX_JOBS: usize = 2;
+/// Finished durations kept per kind and size (the ETA is their median).
+const HISTORY_KEEP: usize = 10;
+/// A late job gets a new ETA at most this many times (one card each).
+const MAX_LATE: u32 = 3;
+const CARD_TTL_MS: u64 = 8000;
+const STATUS_TTL_MS: u64 = 15_000;
+/// The "Start now?" and the cancel cards wait this long for a click.
+const ASK_TTL_MS: u64 = 60_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Kind {
+    /// Codex reads a repository and returns its map (codemap.rs).
+    Codemap,
+    /// A question with no agent named ("research …", a task Hands gave up on, a heavy request).
+    Research,
+    /// "Ask ChatGPT …", "ask Claude …".
+    Handoff,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Codemap => "codemap",
+            Kind::Research => "research",
+            Kind::Handoff => "handoff",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Kind> {
+        match s {
+            "codemap" => Some(Kind::Codemap),
+            "research" => Some(Kind::Research),
+            "handoff" => Some(Kind::Handoff),
+            _ => None,
+        }
+    }
+}
+
+/// What happens when a job is done.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Then {
+    /// Start the explain tour of this repository (its map is in the cache now). `name`: the repo as the card says it.
+    Tour { root: PathBuf, name: String },
+    /// A hand-off: agents.rs shows the answer on its own card.
+    Agents,
+}
+
+/// What "Do it here" on a heavy offer goes back to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Here {
+    /// Run the task in Hands after all, with no heavy offer this time.
+    Hands { goal: String },
+    /// Show Look's answer.
+    Look { say: String },
+}
+
+/// Voice: "Robin, how's the job going?", "Robin, cancel the job" (wake word needed, the engine checks).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Hook {
+    Status,
+    Cancel,
+}
+
+const STATUS: &[&str] = &[
+    "hows the job going", "how is the job going", "hows the job", "how is the job", "hows my job going", "how is my job going", "job status",
+    "status", "whats the status", "whats the status of the job", "what are you working on", "what are you doing", "is the job done",
+    "is the job finished", "how long will the job take", "how much longer", "hows it going with the job", "how are the jobs going",
+    "any news on the job", "what jobs are running", "status of the job",
+];
+const CANCEL: &[&str] = &[
+    "cancel the job", "cancel job", "stop the job", "kill the job", "cancel the jobs", "stop the jobs", "cancel my job", "abort the job",
+    "cancel that job", "stop that job",
+];
+
+/// A jobs phrase. `cmd`: normalised words after the wake word.
+pub fn hook(cmd: &str) -> Option<Hook> {
+    let c = normalize(cmd);
+    let c = c.trim().strip_prefix("please ").unwrap_or(c.trim()).trim_end_matches(" please").trim();
+    if STATUS.contains(&c) {
+        return Some(Hook::Status);
+    }
+    CANCEL.contains(&c).then_some(Hook::Cancel)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl State {
+    fn as_str(self) -> &'static str {
+        match self {
+            State::Running => "running",
+            State::Done => "done",
+            State::Failed => "failed",
+            State::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Job {
+    pub id: String,
+    pub kind: Kind,
+    /// Short, shown on cards and spoken; never logged.
+    pub label: String,
+    pub started: f64,
+    pub eta_ms: f64,
+    /// Events the job reported so far (Codex `--json` lines).
+    pub steps: u32,
+    pub state: State,
+    size: u8,
+    then: Then,
+    /// One codemap per repository: the repository's key.
+    key: Option<String>,
+    half_told: bool,
+    late: u32,
+}
+
+impl Job {
+    /// From 0 to 1 by time against the ETA (never 1 before it is done).
+    pub fn progress(&self, now: f64) -> f64 {
+        ((now - self.started) / self.eta_ms.max(1.0)).clamp(0.0, 0.95)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum JOut {
+    Send(Outgoing),
+    Audit(Value),
+    /// Kill the run of job `id` (its whole process group).
+    Kill { id: String },
+    /// A job is done: run what it was for.
+    Continue(Then),
+    /// "Start job" on a heavy offer: `kind` research or codemap, `goal` the user's words.
+    StartHeavy { goal: String, kind: Kind },
+    /// "Do it here" on a heavy offer.
+    DoHere(Here),
+}
+
+/// A size bucket for the ETA history: by files for a code map, one bucket for the rest.
+pub fn size_bucket(kind: Kind, files: u32) -> u8 {
+    match (kind, files) {
+        (Kind::Codemap, 0..=99) => 0,
+        (Kind::Codemap, 100..=499) => 1,
+        (Kind::Codemap, 500..=1999) => 2,
+        (Kind::Codemap, _) => 3,
+        _ => 0,
+    }
+}
+
+/// The ETA with no history: a code map takes 90 s plus 15 s per 100 files, at most 10 minutes.
+pub fn default_eta_ms(kind: Kind, files: u32) -> f64 {
+    match kind {
+        Kind::Codemap => (90_000.0 + 15_000.0 * (files as f64 / 100.0)).min(600_000.0),
+        Kind::Research => 180_000.0,
+        Kind::Handoff => 120_000.0,
+    }
+}
+
+/// "About 3 min", rounded up, at least 1.
+pub fn minutes(ms: f64) -> u64 {
+    ((ms.max(0.0) / 60_000.0).ceil() as u64).max(1)
+}
+
+fn clock(ms: f64) -> String {
+    let s = (ms.max(0.0) / 1000.0).round() as u64;
+    if s < 60 {
+        format!("{s} s")
+    } else {
+        format!("{} min {} s", s / 60, s % 60)
+    }
+}
+
+/// Text for speech: never the word "Robin" (the app's voice is Robin): "Robin's" is "my", after a preposition "me",
+/// otherwise "I".
+pub fn speech_text(s: &str) -> String {
+    const PREP: &[&str] = &["to", "for", "with", "at", "from", "by", "about", "of", "ask", "tell", "let"];
+    let mut out: Vec<String> = vec![];
+    for w in s.split(' ') {
+        let lower = w.to_lowercase();
+        let core = lower.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '\u{2019}');
+        let (lead, trail) = {
+            let start = w.find(|c: char| c.is_alphanumeric()).unwrap_or(0);
+            let end = w.rfind(|c: char| c.is_alphanumeric()).map(|i| i + w[i..].chars().next().map_or(1, char::len_utf8)).unwrap_or(w.len());
+            (&w[..start], &w[end.min(w.len())..])
+        };
+        let prev = out.last().map(|p| p.to_lowercase().trim_matches(|c: char| !c.is_alphanumeric()).to_string()).unwrap_or_default();
+        // "the robin code" is "my code".
+        if core == "robin" && prev == "the" {
+            out.pop();
+            out.push(format!("{lead}my{trail}"));
+            continue;
+        }
+        let rep = match core {
+            "robin's" | "robin\u{2019}s" | "robins" => Some("my"),
+            "robin" if PREP.contains(&prev.as_str()) || prev.ends_with("ing") => Some("me"),
+            "robin" => Some("I"),
+            _ => None,
+        };
+        match rep {
+            Some(r) => {
+                let trail = trail.trim_start_matches(['\'', '\u{2019}', 's']);
+                out.push(format!("{lead}{r}{trail}"));
+            }
+            None => out.push(w.to_string()),
+        }
+    }
+    out.join(" ")
+}
+
+/// The ETA history file: `[{"kind","size","ms"}]`, durations only.
+pub fn history_path(home: &Path) -> PathBuf {
+    home.join("Library/Application Support/Robin/jobs.json")
+}
+
+pub struct Jobs {
+    jobs: Vec<Job>,
+    history: Vec<(Kind, u8, f64)>,
+    path: Option<PathBuf>,
+    eval: bool,
+    voice: bool,
+    next: u64,
+    /// "The code map is ready. Start now?": its card and what to run.
+    ready: Option<(String, Then)>,
+    /// The cancel card: its id and the jobs it offers, in option order.
+    cancel: Option<(String, Vec<String>)>,
+    /// A heavy offer: its card, the goal, the kind of job and what "Do it here" means.
+    offer: Option<(String, String, Kind, Here)>,
+}
+
+impl Jobs {
+    /// `path`: the history file (None in tests): read now, written after each finished job.
+    pub fn new(path: Option<PathBuf>) -> Jobs {
+        let history = path.as_deref().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| parse_history(&t)).unwrap_or_default();
+        Jobs { jobs: vec![], history, path, eval: false, voice: true, next: 0, ready: None, cancel: None, offer: None }
+    }
+
+    /// An eval run: no jobs, no speech.
+    pub fn set_eval(&mut self, on: bool) {
+        self.eval = on;
+    }
+
+    /// `voice: off` in `~/Robin/teach.md`: cards only.
+    pub fn set_voice(&mut self, on: bool) {
+        self.voice = on;
+    }
+
+    pub fn owns(&self, id: &str) -> bool {
+        [self.ready.as_ref().map(|r| &r.0), self.cancel.as_ref().map(|c| &c.0), self.offer.as_ref().map(|o| &o.0)].into_iter().flatten().any(|c| c == id)
+    }
+
+    pub fn running(&self) -> usize {
+        self.jobs.len()
+    }
+
+    /// Room for one more job.
+    pub fn room(&self) -> bool {
+        !self.eval && self.jobs.len() < MAX_JOBS
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Job> {
+        self.jobs.iter().find(|j| j.id == id)
+    }
+
+    /// The ETA for a new job: the median of the last finished ones of that kind and size, else the default.
+    pub fn eta(&self, kind: Kind, files: u32) -> f64 {
+        let size = size_bucket(kind, files);
+        let mut ms: Vec<f64> = self.history.iter().filter(|(k, s, _)| *k == kind && *s == size).map(|h| h.2).collect();
+        if ms.is_empty() {
+            return default_eta_ms(kind, files);
+        }
+        ms.sort_by(f64::total_cmp);
+        ms[ms.len() / 2]
+    }
+
+    /// Why a job of `kind` (for repository `key`) cannot start now, as a card. None: it can.
+    pub fn refuse(&self, kind: Kind, key: Option<&str>) -> Option<String> {
+        if self.eval {
+            return Some("Jobs are off during an eval run.".into());
+        }
+        if kind == Kind::Codemap && key.is_some() && self.jobs.iter().any(|j| j.kind == Kind::Codemap && j.key.as_deref() == key) {
+            return Some("I\u{2019}m already reading that code. Say \u{201c}Robin, how\u{2019}s the job going?\u{201d}".into());
+        }
+        (self.jobs.len() >= MAX_JOBS).then(|| format!("I\u{2019}m already running {MAX_JOBS} jobs. Say \u{201c}Robin, how\u{2019}s the job going?\u{201d} or wait for one to finish."))
+    }
+
+    fn speak(&mut self, out: &mut Vec<JOut>, text: &str) {
+        if self.voice && !self.eval {
+            self.next += 1;
+            out.push(JOut::Send(Outgoing::Speak { id: format!("jb.s{}", self.next), text: speech_text(text) }));
+        }
+    }
+
+    /// Starts tracking job `id` (its run is started by the daemon). `files`: the repository's file count for a code
+    /// map (sets the size and the default ETA). Says so on a card and aloud.
+    pub fn start(&mut self, now: f64, id: &str, kind: Kind, label: &str, files: u32, then: Then, key: Option<String>) -> Vec<JOut> {
+        let mut out = vec![];
+        if let Some(why) = self.refuse(kind, key.as_deref()) {
+            if !self.eval {
+                out.push(JOut::Send(Outgoing::Card { text: why, ttl_ms: CARD_TTL_MS, error: true }));
+            }
+            return out;
+        }
+        let eta = self.eta(kind, files);
+        let label: String = label.chars().take(60).collect();
+        self.jobs.push(Job { id: id.into(), kind, label: label.clone(), started: now, eta_ms: eta, steps: 0, state: State::Running, size: size_bucket(kind, files), then, key, half_told: false, late: 0 });
+        let text = format!("This needs a deeper look, so I\u{2019}ve started a job: {label}. About {} min.", minutes(eta));
+        out.push(JOut::Send(Outgoing::Card { text: text.clone(), ttl_ms: CARD_TTL_MS, error: false }));
+        self.speak(&mut out, &text);
+        out.push(JOut::Audit(json!({"t": now, "kind": "jobs", "event": "start", "job": id, "job_kind": kind.as_str(), "eta_ms": eta.round(), "running": self.jobs.len()})));
+        out
+    }
+
+    /// The job reported `steps` events so far.
+    pub fn progress(&mut self, id: &str, steps: u32) {
+        if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
+            j.steps = j.steps.max(steps);
+        }
+    }
+
+    /// Job `id` ended. `busy`: the user started something else meanwhile (a lesson, a task, a demo), so a tour waits
+    /// for a click instead of starting. `why`: a short reason on failure (shown, never logged).
+    pub fn finish(&mut self, now: f64, id: &str, ok: bool, why: Option<&str>, busy: bool) -> Vec<JOut> {
+        let mut out = vec![];
+        let Some(i) = self.jobs.iter().position(|j| j.id == id) else { return out };
+        let mut j = self.jobs.remove(i);
+        j.state = if ok { State::Done } else { State::Failed };
+        let ms = (now - j.started).max(0.0);
+        out.push(JOut::Audit(json!({"t": now, "kind": "jobs", "event": j.state.as_str(), "job": id, "job_kind": j.kind.as_str(), "ms": ms.round(), "eta_ms": j.eta_ms.round(), "ok": ok, "steps": j.steps})));
+        if ok {
+            self.history.push((j.kind, j.size, ms));
+            let same: Vec<usize> = self.history.iter().enumerate().filter(|(_, h)| h.0 == j.kind && h.1 == j.size).map(|(i, _)| i).collect();
+            if same.len() > HISTORY_KEEP {
+                self.history.remove(same[0]);
+            }
+            self.save();
+        }
+        match (ok, j.then) {
+            (true, Then::Tour { root, name }) if busy => {
+                self.next += 1;
+                let cid = format!("jb.r{}", self.next);
+                let text = format!("The code map of {name} is ready. Start now?");
+                self.ready = Some((cid.clone(), Then::Tour { root, name }));
+                out.push(JOut::Send(Outgoing::AmbientCard { id: cid, text, yes: "Start".into(), no: "Later".into(), ttl_ms: ASK_TTL_MS, keys: false }));
+            }
+            (true, then @ Then::Tour { .. }) => out.push(JOut::Continue(then)),
+            // A hand-off's answer comes on agents.rs's own card.
+            (_, Then::Agents) => {}
+            (false, Then::Tour { .. }) => {
+                let text = format!("The job {} did not work: {}.", j.label, why.unwrap_or("it stopped"));
+                out.push(JOut::Send(Outgoing::Card { text: text.clone(), ttl_ms: CARD_TTL_MS, error: true }));
+                self.speak(&mut out, &format!("The job {} did not work.", j.label));
+            }
+        }
+        out
+    }
+
+    /// Half way through the ETA a short card says it still runs; past the ETA, a new ETA. `busy`: a lesson or task
+    /// owns the screen, so the card is skipped (the news is still there when asked).
+    pub fn tick(&mut self, now: f64, busy: bool) -> Vec<JOut> {
+        let mut out = vec![];
+        let mut say = vec![];
+        for j in self.jobs.iter_mut() {
+            let elapsed = now - j.started;
+            if j.late < MAX_LATE && elapsed >= j.eta_ms {
+                j.late += 1;
+                j.half_told = true;
+                let left = (j.eta_ms * 0.5).max(60_000.0);
+                j.eta_ms = elapsed + left;
+                out.push(JOut::Audit(json!({"t": now, "kind": "jobs", "event": "late", "job": j.id, "job_kind": j.kind.as_str(), "ms": elapsed.round(), "eta_ms": j.eta_ms.round()})));
+                if !busy {
+                    let text = format!("{}: taking longer than expected, now about {} min.", capital(&j.label), minutes(left));
+                    out.push(JOut::Send(Outgoing::Card { text: text.clone(), ttl_ms: CARD_TTL_MS, error: false }));
+                    say.push(text);
+                }
+            } else if !j.half_told && elapsed >= j.eta_ms / 2.0 {
+                j.half_told = true;
+                if !busy {
+                    let text = format!("Still working on {}: about {} min left.", j.label, minutes(j.eta_ms - elapsed));
+                    out.push(JOut::Send(Outgoing::Card { text, ttl_ms: CARD_TTL_MS, error: false }));
+                }
+            }
+        }
+        for s in say {
+            self.speak(&mut out, &s);
+        }
+        out
+    }
+
+    pub fn next_deadline(&self) -> Option<f64> {
+        self.jobs
+            .iter()
+            .map(|j| if !j.half_told { j.started + j.eta_ms / 2.0 } else if j.late < MAX_LATE { j.started + j.eta_ms } else { f64::INFINITY })
+            .filter(|d| d.is_finite())
+            .reduce(f64::min)
+    }
+
+    pub fn status_text(&self, now: f64) -> String {
+        if self.jobs.is_empty() {
+            return "No jobs are running.".into();
+        }
+        let mut lines = vec![if self.jobs.len() == 1 { "Working on one job:".to_string() } else { format!("Working on {} jobs:", self.jobs.len()) }];
+        for j in &self.jobs {
+            let elapsed = now - j.started;
+            let left = j.eta_ms - elapsed;
+            let steps = if j.steps > 0 { format!(" \u{b7} {} steps", j.steps) } else { String::new() };
+            lines.push(format!("\u{2022} {} \u{b7} {} so far \u{b7} about {} min left{steps}", capital(&j.label), clock(elapsed), minutes(left)));
+        }
+        lines.join("\n")
+    }
+
+    pub fn on_hook(&mut self, now: f64, h: &Hook) -> Vec<JOut> {
+        let mut out = vec![];
+        if self.eval {
+            return out;
+        }
+        match h {
+            Hook::Status => {
+                let text = self.status_text(now);
+                out.push(JOut::Send(Outgoing::Card { text: text.clone(), ttl_ms: STATUS_TTL_MS, error: false }));
+                if let Some(j) = self.jobs.first().cloned() {
+                    let more = if self.jobs.len() > 1 { format!(" and {} more", self.jobs.len() - 1) } else { String::new() };
+                    self.speak(&mut out, &format!("{}{more}: about {} min left.", capital(&j.label), minutes(j.eta_ms - (now - j.started))));
+                }
+                out.push(JOut::Audit(json!({"t": now, "kind": "jobs", "event": "status", "running": self.jobs.len()})));
+            }
+            Hook::Cancel => {
+                if self.jobs.is_empty() {
+                    out.push(JOut::Send(Outgoing::Card { text: "No job is running.".into(), ttl_ms: 5000, error: false }));
+                    return out;
+                }
+                self.next += 1;
+                let cid = format!("jb.c{}", self.next);
+                let ids: Vec<String> = self.jobs.iter().map(|j| j.id.clone()).collect();
+                // Click only: a key meant for another app never cancels a job.
+                let m = if self.jobs.len() == 1 {
+                    Outgoing::LessonCard { id: cid.clone(), text: format!("Cancel the job: {}?", self.jobs[0].label), yes: "Cancel job".into(), no: "Keep".into(), ttl_ms: ASK_TTL_MS, keys: false, input: false, options: vec![] }
+                } else {
+                    let options = self.jobs.iter().map(|j| j.label.chars().take(20).collect()).collect();
+                    Outgoing::LessonCard { id: cid.clone(), text: "Which job should I cancel?".into(), yes: String::new(), no: "Keep".into(), ttl_ms: ASK_TTL_MS, keys: false, input: false, options }
+                };
+                if let Some((old, _)) = self.cancel.replace((cid, ids)) {
+                    out.push(JOut::Send(Outgoing::DismissChoice { id: old }));
+                }
+                out.push(JOut::Send(m));
+            }
+        }
+        out
+    }
+
+    /// A heavy request (Hands or Look): offer a job on a click-only card.
+    pub fn offer(&mut self, now: f64, goal: &str, kind: Kind, why: &str, here: Here) -> Vec<JOut> {
+        let mut out = vec![];
+        if self.eval {
+            return out;
+        }
+        self.next += 1;
+        let cid = format!("jb.o{}", self.next);
+        let why = why.trim().trim_end_matches('.');
+        let text = if why.is_empty() {
+            "This needs a deeper look than I can give on screen. Start a background job?".to_string()
+        } else {
+            format!("This needs a deeper look ({}). Start a background job?", why.chars().take(120).collect::<String>())
+        };
+        if let Some((old, ..)) = self.offer.replace((cid.clone(), goal.to_string(), kind, here)) {
+            out.push(JOut::Send(Outgoing::DismissChoice { id: old }));
+        }
+        out.push(JOut::Send(Outgoing::LessonCard { id: cid, text, yes: String::new(), no: "Cancel".into(), ttl_ms: ASK_TTL_MS, keys: false, input: false, options: vec!["Start job".into(), "Do it here".into()] }));
+        out.push(JOut::Audit(json!({"t": now, "kind": "jobs", "event": "offer", "job_kind": kind.as_str()})));
+        out
+    }
+
+    pub fn on_choice(&mut self, now: f64, id: &str, ok: bool, option: Option<usize>) -> Vec<JOut> {
+        let mut out = vec![];
+        if self.ready.as_ref().is_some_and(|r| r.0 == id) {
+            let (_, then) = self.ready.take().unwrap();
+            if ok {
+                out.push(JOut::Continue(then));
+            }
+            return out;
+        }
+        if self.offer.as_ref().is_some_and(|o| o.0 == id) {
+            let (_, goal, kind, here) = self.offer.take().unwrap();
+            match option.filter(|_| ok) {
+                Some(0) => out.push(JOut::StartHeavy { goal, kind }),
+                Some(1) => out.push(JOut::DoHere(here)),
+                _ => {}
+            }
+            out.push(JOut::Audit(json!({"t": now, "kind": "jobs", "event": "offer_answer", "option": option.filter(|_| ok)})));
+            return out;
+        }
+        if self.cancel.as_ref().is_some_and(|c| c.0 == id) {
+            let (_, ids) = self.cancel.take().unwrap();
+            let pick = match (ok, option, ids.len()) {
+                (true, None, 1) => ids.first().cloned(),
+                (true, Some(i), _) => ids.get(i).cloned(),
+                _ => None,
+            };
+            if let Some(i) = pick.and_then(|p| self.jobs.iter().position(|j| j.id == p)) {
+                let j = self.jobs.remove(i);
+                out.push(JOut::Kill { id: j.id.clone() });
+                out.push(JOut::Send(Outgoing::Card { text: format!("Cancelled the job: {}.", j.label), ttl_ms: 5000, error: false }));
+                out.push(JOut::Audit(json!({"t": now, "kind": "jobs", "event": State::Cancelled.as_str(), "job": j.id, "job_kind": j.kind.as_str(), "ms": (now - j.started).max(0.0).round(), "eta_ms": j.eta_ms.round(), "ok": false})));
+            }
+        }
+        out
+    }
+
+    /// The daemon is going away: every run is killed with it.
+    pub fn ids(&self) -> Vec<String> {
+        self.jobs.iter().map(|j| j.id.clone()).collect()
+    }
+
+    fn save(&self) {
+        let Some(p) = &self.path else { return };
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let v: Vec<Value> = self.history.iter().map(|(k, s, ms)| json!({"kind": k.as_str(), "size": s, "ms": ms.round()})).collect();
+        let Some(dir) = p.parent() else { return };
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        let tmp = p.with_extension("json.tmp");
+        let ok = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, Value::Array(v).to_string().as_bytes()))
+            .and_then(|_| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)))
+            .and_then(|_| std::fs::rename(&tmp, p));
+        if ok.is_err() {
+            eprintln!("robind: jobs history not saved");
+        }
+    }
+}
+
+fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
+fn parse_history(text: &str) -> Vec<(Kind, u8, f64)> {
+    let Ok(Value::Array(a)) = serde_json::from_str::<Value>(text) else { return vec![] };
+    a.iter()
+        .filter_map(|v| {
+            let k = Kind::parse(v["kind"].as_str()?)?;
+            let s = v["size"].as_u64().filter(|s| *s <= 3)? as u8;
+            let ms = v["ms"].as_f64().filter(|m| m.is_finite() && *m > 0.0 && *m < 86_400_000.0)?;
+            Some((k, s, ms))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cards(o: &[JOut]) -> Vec<String> {
+        o.iter()
+            .filter_map(|x| match x {
+                JOut::Send(Outgoing::Card { text, .. } | Outgoing::AmbientCard { text, .. } | Outgoing::LessonCard { text, .. }) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn spoken(o: &[JOut]) -> Vec<String> {
+        o.iter().filter_map(|x| if let JOut::Send(Outgoing::Speak { text, .. }) = x { Some(text.clone()) } else { None }).collect()
+    }
+
+    fn card_id(o: &[JOut]) -> String {
+        o.iter()
+            .find_map(|x| match x {
+                JOut::Send(Outgoing::AmbientCard { id, .. } | Outgoing::LessonCard { id, .. }) => Some(id.clone()),
+                _ => None,
+            })
+            .expect("a card")
+    }
+
+    fn tour() -> Then {
+        Then::Tour { root: "/r/robin".into(), name: "robin".into() }
+    }
+
+    #[test]
+    fn phrases() {
+        assert_eq!(hook("hows the job going"), Some(Hook::Status));
+        assert_eq!(hook("what are you working on"), Some(Hook::Status));
+        assert_eq!(hook("status"), Some(Hook::Status));
+        assert_eq!(hook("cancel the job"), Some(Hook::Cancel));
+        assert_eq!(hook("please stop the job"), Some(Hook::Cancel));
+        assert_eq!(hook("cancel"), None);
+        assert_eq!(hook("whats the weather"), None);
+    }
+
+    #[test]
+    fn eta_defaults_then_learns_the_median_by_kind_and_size() {
+        let mut j = Jobs::new(None);
+        assert_eq!(j.eta(Kind::Codemap, 0), 90_000.0);
+        assert_eq!(j.eta(Kind::Codemap, 400), 150_000.0);
+        assert_eq!(j.eta(Kind::Codemap, 100_000), 600_000.0, "capped at 10 min");
+        for (i, ms) in [100_000.0, 300_000.0, 200_000.0].iter().enumerate() {
+            let id = format!("cm{i}");
+            j.start(0.0, &id, Kind::Codemap, "reading the robin code", 400, Then::Agents, None);
+            j.finish(*ms, &id, true, None, false);
+        }
+        assert_eq!(j.eta(Kind::Codemap, 450), 200_000.0, "median of the same bucket");
+        assert_eq!(j.eta(Kind::Codemap, 50), 90_000.0 + 7_500.0, "another bucket keeps the default");
+        assert_eq!(j.eta(Kind::Handoff, 0), 120_000.0);
+        // A failed job teaches nothing.
+        j.start(0.0, "x", Kind::Handoff, "asking ChatGPT", 0, Then::Agents, None);
+        j.finish(10.0, "x", false, Some("no"), false);
+        assert_eq!(j.eta(Kind::Handoff, 0), 120_000.0);
+    }
+
+    #[test]
+    fn history_persists_durations_only_in_a_private_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = history_path(d.path());
+        let mut j = Jobs::new(Some(p.clone()));
+        j.start(0.0, "cm1", Kind::Codemap, "reading the secret-project code", 10, tour(), Some("k".into()));
+        j.finish(80_000.0, "cm1", true, None, false);
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), json!([{"kind": "codemap", "size": 0, "ms": 80000.0}]));
+        assert!(!text.contains("secret") && !text.contains("/r/robin"));
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(Jobs::new(Some(p)).eta(Kind::Codemap, 10), 80_000.0, "read back at start");
+    }
+
+    #[test]
+    fn start_says_so_on_a_card_and_aloud_with_the_eta() {
+        let mut j = Jobs::new(None);
+        let o = j.start(0.0, "cm1", Kind::Codemap, "reading Robin's code", 400, tour(), Some("k".into()));
+        assert_eq!(cards(&o), vec!["This needs a deeper look, so I\u{2019}ve started a job: reading Robin's code. About 3 min."]);
+        assert_eq!(spoken(&o), vec!["This needs a deeper look, so I\u{2019}ve started a job: reading my code. About 3 min."]);
+        let rec = o.iter().find_map(|x| if let JOut::Audit(v) = x { Some(v.clone()) } else { None }).unwrap();
+        assert_eq!((rec["kind"].as_str(), rec["event"].as_str(), rec["job_kind"].as_str()), (Some("jobs"), Some("start"), Some("codemap")));
+        assert!(!rec.to_string().contains("reading"), "no label in records");
+        j.set_voice(false);
+        assert!(spoken(&j.start(0.0, "h1", Kind::Handoff, "asking ChatGPT", 0, Then::Agents, None)).is_empty(), "voice: off");
+    }
+
+    #[test]
+    fn at_most_two_jobs_and_one_codemap_per_repo() {
+        let mut j = Jobs::new(None);
+        j.start(0.0, "cm1", Kind::Codemap, "reading robin", 10, tour(), Some("robin".into()));
+        let o = j.start(1.0, "cm2", Kind::Codemap, "reading robin", 10, tour(), Some("robin".into()));
+        assert!(cards(&o)[0].starts_with("I\u{2019}m already reading that code"), "{o:?}");
+        assert_eq!(j.running(), 1);
+        j.start(2.0, "cm3", Kind::Codemap, "reading notchling", 10, tour(), Some("notchling".into()));
+        assert!(!j.room());
+        let o = j.start(3.0, "h1", Kind::Handoff, "asking ChatGPT", 0, Then::Agents, None);
+        assert!(cards(&o)[0].contains("already running 2 jobs"));
+        assert_eq!(j.running(), 2);
+    }
+
+    #[test]
+    fn proactive_updates_at_half_time_late_and_done() {
+        let mut j = Jobs::new(None);
+        j.start(0.0, "cm1", Kind::Codemap, "reading robin", 0, tour(), None);
+        assert_eq!(j.next_deadline(), Some(45_000.0));
+        assert!(j.tick(44_000.0, false).is_empty());
+        let o = j.tick(45_000.0, false);
+        assert_eq!(cards(&o), vec!["Still working on reading robin: about 1 min left."]);
+        assert!(j.tick(60_000.0, false).is_empty(), "once");
+        assert_eq!(j.next_deadline(), Some(90_000.0));
+        let o = j.tick(90_000.0, false);
+        assert_eq!(cards(&o), vec!["Reading robin: taking longer than expected, now about 1 min."]);
+        assert_eq!(spoken(&o).len(), 1);
+        assert_eq!(j.get("cm1").unwrap().eta_ms, 150_000.0);
+        // A lesson owns the screen: no card, but the ETA still moves.
+        let o = j.tick(150_000.0, true);
+        assert!(cards(&o).is_empty() && j.get("cm1").unwrap().eta_ms > 150_000.0);
+        // Done with nothing else going on: the tour starts.
+        let o = j.finish(160_000.0, "cm1", true, None, false);
+        assert!(o.contains(&JOut::Continue(tour())));
+        let rec = o.iter().find_map(|x| if let JOut::Audit(v) = x { Some(v.clone()) } else { None }).unwrap();
+        assert_eq!((rec["event"].as_str(), rec["ms"].as_f64(), rec["ok"].as_bool()), (Some("done"), Some(160_000.0), Some(true)));
+        assert_eq!(j.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_map_ready_while_busy_asks_before_the_tour() {
+        let mut j = Jobs::new(None);
+        j.start(0.0, "cm1", Kind::Codemap, "reading robin", 0, tour(), None);
+        let o = j.finish(10.0, "cm1", true, None, true);
+        assert!(!o.iter().any(|x| matches!(x, JOut::Continue(_))));
+        assert_eq!(cards(&o), vec!["The code map of robin is ready. Start now?"]);
+        let id = card_id(&o);
+        assert!(j.owns(&id));
+        assert_eq!(j.on_choice(20.0, &id, true, None), vec![JOut::Continue(tour())]);
+        // "Later" runs nothing.
+        j.start(30.0, "cm2", Kind::Codemap, "reading robin", 0, tour(), None);
+        let o = j.finish(40.0, "cm2", true, None, true);
+        assert!(j.on_choice(50.0, &card_id(&o), false, None).is_empty());
+        // A failed map says so.
+        j.start(60.0, "cm3", Kind::Codemap, "reading robin", 0, tour(), None);
+        let o = j.finish(70.0, "cm3", false, Some("the map was not usable"), false);
+        assert_eq!(cards(&o), vec!["The job reading robin did not work: the map was not usable."]);
+    }
+
+    #[test]
+    fn status_lists_elapsed_and_eta_and_cancel_asks_by_click() {
+        let mut j = Jobs::new(None);
+        assert_eq!(cards(&j.on_hook(0.0, &Hook::Status)), vec!["No jobs are running."]);
+        j.start(0.0, "cm1", Kind::Codemap, "reading the robin code", 0, tour(), None);
+        j.progress("cm1", 12);
+        let o = j.on_hook(30_000.0, &Hook::Status);
+        assert_eq!(cards(&o), vec!["Working on one job:\n\u{2022} Reading the robin code \u{b7} 30 s so far \u{b7} about 1 min left \u{b7} 12 steps"]);
+        assert_eq!(spoken(&o), vec!["Reading my code: about 1 min left."]);
+        let o = j.on_hook(31_000.0, &Hook::Cancel);
+        assert!(o.iter().any(|x| matches!(x, JOut::Send(Outgoing::LessonCard { keys: false, yes, .. }) if yes == "Cancel job")));
+        let id = card_id(&o);
+        assert!(j.on_choice(32_000.0, &id, false, None).is_empty(), "Keep");
+        assert_eq!(j.running(), 1);
+        let o = j.on_hook(33_000.0, &Hook::Cancel);
+        let o = j.on_choice(34_000.0, &card_id(&o), true, None);
+        assert!(o.contains(&JOut::Kill { id: "cm1".into() }));
+        assert_eq!(j.running(), 0);
+        // Two jobs: pick one.
+        j.start(0.0, "a", Kind::Handoff, "asking ChatGPT", 0, Then::Agents, None);
+        j.start(0.0, "b", Kind::Research, "researching vector stores", 0, Then::Agents, None);
+        let o = j.on_hook(1.0, &Hook::Cancel);
+        assert!(o.iter().any(|x| matches!(x, JOut::Send(Outgoing::LessonCard { options, .. }) if options.len() == 2)));
+        let o = j.on_choice(2.0, &card_id(&o), true, Some(1));
+        assert!(o.contains(&JOut::Kill { id: "b".into() }));
+        assert_eq!(j.ids(), vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn heavy_offer_starts_the_job_or_goes_back() {
+        let mut j = Jobs::new(None);
+        let o = j.offer(0.0, "compare all the vector databases", Kind::Research, "it needs many pages", Here::Hands { goal: "compare".into() });
+        assert_eq!(cards(&o), vec!["This needs a deeper look (it needs many pages). Start a background job?"]);
+        assert!(o.iter().any(|x| matches!(x, JOut::Send(Outgoing::LessonCard { keys: false, options, no, .. }) if options == &["Start job", "Do it here"] && no == "Cancel")));
+        let id = card_id(&o);
+        assert_eq!(j.on_choice(1.0, &id, true, Some(0))[0], JOut::StartHeavy { goal: "compare all the vector databases".into(), kind: Kind::Research });
+        let o = j.offer(2.0, "g", Kind::Research, "", Here::Look { say: "It is X.".into() });
+        assert_eq!(j.on_choice(3.0, &card_id(&o), true, Some(1))[0], JOut::DoHere(Here::Look { say: "It is X.".into() }));
+        let o = j.offer(4.0, "g", Kind::Research, "", Here::Look { say: "x".into() });
+        assert!(!j.on_choice(5.0, &card_id(&o), false, None).iter().any(|x| matches!(x, JOut::StartHeavy { .. } | JOut::DoHere(_))));
+    }
+
+    #[test]
+    fn speech_never_says_robin() {
+        assert_eq!(speech_text("Robin opened the file for Robin."), "I opened the file for me.");
+        assert_eq!(speech_text("This is Robin's engine."), "This is my engine.");
+        assert_eq!(speech_text("robin reads it"), "I reads it");
+        assert_eq!(speech_text("Reading the robin code: about 1 min left."), "Reading my code: about 1 min left.");
+        assert!(!speech_text("Ask Robin, then ROBIN answers").to_lowercase().contains("robin"));
+    }
+
+    #[test]
+    fn eval_mode_runs_no_jobs() {
+        let mut j = Jobs::new(None);
+        j.set_eval(true);
+        assert!(cards(&j.start(0.0, "cm1", Kind::Codemap, "x", 0, tour(), None)).is_empty());
+        assert_eq!(j.running(), 0);
+        assert!(j.on_hook(0.0, &Hook::Status).is_empty());
+        assert!(j.offer(0.0, "g", Kind::Research, "", Here::Look { say: "x".into() }).is_empty());
+    }
+}

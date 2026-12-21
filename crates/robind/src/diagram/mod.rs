@@ -1607,7 +1607,7 @@ mod tests {
     use super::*;
 
     fn tr(u: i64, text: &str, fin: bool, se: Option<f64>) -> Transcript {
-        Transcript { utterance: u, text: text.into(), is_final: fin, t_speech_end: se, t_heard: 0.0 }
+        Transcript { utterance: u, text: text.into(), is_final: fin, t_speech_end: se, t_heard: 0.0, speaking: false }
     }
 
     #[test]

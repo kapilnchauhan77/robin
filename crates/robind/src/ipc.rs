@@ -48,6 +48,9 @@ pub struct Transcript {
     pub t_speech_end: Option<f64>,
     #[serde(default)]
     pub t_heard: f64,
+    /// Heard while Robin itself was speaking (C4): only wake-word control phrases count.
+    #[serde(default)]
+    pub speaking: bool,
 }
 
 #[derive(Deserialize, Debug, Clone, PartialEq)]
@@ -157,6 +160,12 @@ pub enum Incoming {
         body: String,
         #[serde(default)]
         t: f64,
+    },
+    /// Speech `id` finished (`ok: false`: it could not be spoken or was cut off) (C4).
+    Spoke {
+        id: String,
+        #[serde(default)]
+        ok: bool,
     },
     #[serde(other)]
     Unknown,
@@ -278,6 +287,13 @@ pub enum Outgoing {
     DismissChoice {
         id: String,
     },
+    /// Say `text` aloud (C4). Never contains the word "Robin". The app answers with `spoke`.
+    Speak {
+        id: String,
+        text: String,
+    },
+    /// Stop speaking now (C4).
+    SpeakStop,
 }
 
 #[cfg(test)]
@@ -364,6 +380,19 @@ mod tests {
         assert_eq!(v["options"], serde_json::json!(["robin", "notchling"]));
         let m: Incoming = serde_json::from_str(r#"{"type":"choice","id":"c2","ok":true,"option":1}"#).unwrap();
         assert_eq!(m, Incoming::Choice { id: "c2".into(), ok: true, option: Some(1), text: None, why: None });
+    }
+
+    #[test]
+    fn speech_messages() {
+        let v = serde_json::to_value(Outgoing::Speak { id: "l1.s3".into(), text: "I read the code.".into() }).unwrap();
+        assert_eq!(v, serde_json::json!({"type": "speak", "id": "l1.s3", "text": "I read the code."}));
+        assert_eq!(serde_json::to_value(Outgoing::SpeakStop).unwrap(), serde_json::json!({"type": "speak_stop"}));
+        let m: Incoming = serde_json::from_str(r#"{"type":"spoke","id":"l1.s3","ok":true}"#).unwrap();
+        assert_eq!(m, Incoming::Spoke { id: "l1.s3".into(), ok: true });
+        let m: Incoming = serde_json::from_str(r#"{"type":"transcript","utterance":4,"text":"Robin, quiet","final":true,"speaking":true}"#).unwrap();
+        assert!(matches!(m, Incoming::Transcript(t) if t.speaking));
+        let m: Incoming = serde_json::from_str(r#"{"type":"transcript","utterance":4,"text":"hi","final":true}"#).unwrap();
+        assert!(matches!(m, Incoming::Transcript(t) if !t.speaking), "speaking defaults to false");
     }
 
     #[test]

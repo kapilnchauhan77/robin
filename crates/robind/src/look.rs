@@ -1019,7 +1019,7 @@ mod tests {
     use super::*;
 
     fn tr(text: &str, fin: bool, se: Option<f64>) -> Transcript {
-        Transcript { utterance: 1, text: text.into(), is_final: fin, t_speech_end: se, t_heard: 0.0 }
+        Transcript { utterance: 1, text: text.into(), is_final: fin, t_speech_end: se, t_heard: 0.0, speaking: false }
     }
 
     #[test]

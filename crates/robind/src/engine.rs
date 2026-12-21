@@ -1015,7 +1015,7 @@ impl Engine {
         self.close_utt(now, &mut out);
         let saved = self.max_utt;
         let id = saved.unwrap_or(0) + 1;
-        let t = Transcript { utterance: id, text: text.to_string(), is_final: true, t_speech_end: Some(now), t_heard: now };
+        let t = Transcript { utterance: id, text: text.to_string(), is_final: true, t_speech_end: Some(now), t_heard: now, speaking: false };
         out.extend(self.on_transcript(now, &t));
         self.max_utt = saved;
         self.utt = None;
@@ -1196,7 +1196,7 @@ mod tests {
     }
 
     fn tr(u: i64, text: &str, fin: bool, se: Option<f64>, heard: f64) -> Transcript {
-        Transcript { utterance: u, text: text.into(), is_final: fin, t_speech_end: se, t_heard: heard }
+        Transcript { utterance: u, text: text.into(), is_final: fin, t_speech_end: se, t_heard: heard, speaking: false }
     }
 
     fn actions(o: &[Out]) -> Vec<&Outgoing> {

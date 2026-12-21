@@ -463,7 +463,7 @@ pub fn url_host(url: &str) -> Option<String> {
     (!host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')).then_some(host)
 }
 
-fn pct_decode(s: &str) -> String {
+pub(crate) fn pct_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -582,14 +582,14 @@ fn shown_url(url: &str) -> String {
 }
 
 /// A file name that may hold a secret: never opened by a lesson.
-fn secret_name(p: &std::path::Path) -> bool {
+pub(crate) fn secret_name(p: &std::path::Path) -> bool {
     let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
     n.starts_with(".env") || n.starts_with("id_") || n.starts_with("credentials") || n.contains("secret")
         || [".pem", ".key", ".p12"].iter().any(|e| n.ends_with(e))
 }
 
 /// No hidden part (a name starting with '.', so no `..`, `.ssh`, `.git`, `.env`) and only plain names.
-fn plain_path(p: &std::path::Path) -> bool {
+pub(crate) fn plain_path(p: &std::path::Path) -> bool {
     use std::path::Component;
     p.components().all(|c| match c {
         Component::RootDir => true,
@@ -598,7 +598,7 @@ fn plain_path(p: &std::path::Path) -> bool {
     })
 }
 
-fn code_ext(p: &std::path::Path) -> bool {
+pub(crate) fn code_ext(p: &std::path::Path) -> bool {
     let ext = p.extension().and_then(|e| e.to_str()).map(str::to_lowercase).unwrap_or_default();
     CODE_EXT.contains(&ext.as_str())
 }

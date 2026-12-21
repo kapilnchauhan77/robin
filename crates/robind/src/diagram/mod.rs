@@ -81,6 +81,9 @@ pub enum DgIn {
     LessonOps(Vec<Value>),
     /// The lesson ended: its board closes. A drawing of the user's is left alone.
     LessonEnd,
+    /// A message for the lesson board page (teach.rs tours): a callout (C1) or the code panel (C2). Kept for pages
+    /// that connect later. Dropped when no lesson board is up.
+    LessonMsg(Value),
     /// The app connected or went away: its utterance numbers start again. What was heard so far goes to the model.
     Reset,
     Shutdown,
@@ -736,6 +739,7 @@ async fn run(
                 }
                 Some(DgIn::LessonOps(ops)) => c.lesson_ops(&ops).await,
                 Some(DgIn::LessonEnd) => c.end_lesson(),
+                Some(DgIn::LessonMsg(m)) => c.lesson_msg(&m).await,
                 Some(DgIn::Shutdown) | None => {
                     c.stop("shutdown", None);
                     if c.save.due.is_some() { c.save.write(&c.saver); }
@@ -1406,6 +1410,21 @@ impl Ctl {
         eprintln!("robind: diagram lesson ops={} changed={changed:?}", ops.len());
     }
 
+    /// A tour's callout or code panel. The code panel opens the lesson board when it is not up yet; a callout or a
+    /// close needs one.
+    async fn lesson_msg(&mut self, m: &Value) {
+        let opens = m.get("type").and_then(Value::as_str) == Some("code") && !m.get("path").is_some_and(Value::is_null);
+        if self.st.is_none() && !(opens && self.start_lesson().await) {
+            return;
+        }
+        if !self.st.as_ref().is_some_and(|st| st.lesson) {
+            return;
+        }
+        if let Some(b) = &self.board {
+            b.broadcast_sticky(m);
+        }
+    }
+
     /// Applies ops to the lesson board and updates the page. Nothing is saved. None: no lesson board is up.
     fn apply_lesson_ops(&mut self, ops: &[Value]) -> Option<usize> {
         let st = self.st.as_mut().filter(|st| st.lesson)?;
@@ -1449,6 +1468,7 @@ impl Ctl {
             l.clear();
         }
         if let Some(b) = &self.board {
+            b.clear_sticky();
             b.broadcast(json!({"type": "status", "text": "Lesson ended"}).to_string(), false);
         }
     }
@@ -1495,6 +1515,12 @@ impl Ctl {
                     }
                 }
                 self.flush_turns(now);
+            }
+            BoardEvent::OpenInEditor { path, line } => {
+                // Only from the lesson board: teach.rs checks it is the file its panel shows.
+                if self.st.as_ref().is_some_and(|st| st.lesson) {
+                    let _ = self.out.send(Out::Teach(crate::teach::Hook::OpenInEditor { path, line }));
+                }
             }
             BoardEvent::Scene(s) => {
                 self.save.scene = Some(s.into());
@@ -1607,7 +1633,7 @@ mod tests {
     use super::*;
 
     fn tr(u: i64, text: &str, fin: bool, se: Option<f64>) -> Transcript {
-        Transcript { utterance: u, text: text.into(), is_final: fin, t_speech_end: se, t_heard: 0.0 }
+        Transcript { utterance: u, text: text.into(), is_final: fin, t_speech_end: se, t_heard: 0.0, speaking: false }
     }
 
     #[test]

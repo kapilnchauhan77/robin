@@ -12,6 +12,8 @@ use robind::contacts::{self, Contacts};
 use robind::history::{self, History};
 use robind::history_build;
 use robind::agents::{self, Agents, GOut};
+use robind::codemap;
+use robind::jobs::{self, JOut, Jobs};
 use robind::ipc::{read_frame, write_frame, Incoming};
 use robind::dropped::{Inbox, Subject};
 use robind::mcp::{self, Hub, ToolInfo};
@@ -85,7 +87,31 @@ enum Ev {
     AgentJobDone(String, Result<agents::Done, String>),
     /// `robin-history refresh` ended: its exit code and when it started.
     HistoryDone(Option<i32>, f64),
+    /// Explain tours (docs/TEACH.md section 9): the code to explain, found off the loop.
+    ExplainFound(Result<Found, String>),
+    /// A code map job (docs/JOBS.md): Codex's events so far, then its verified map (or why not).
+    JobSteps(String, u32),
+    /// A map job ended: the map's key (repository or document path), what it was made for (`codemap::ident`), the map.
+    CodemapDone(String, Result<(PathBuf, String, codemap::Map, codemap::Stats), String>),
+    /// The user's project folders, for "Robin, how does <name> work".
+    Projects(Vec<(PathBuf, bool)>),
 }
+
+/// The code an explain tour is about.
+enum Found {
+    /// Its map is cached for this commit (or, for a document, this content). `doc`: a document's file name in `root`.
+    Ready { root: PathBuf, name: String, map: codemap::Map, doc: Option<String> },
+    /// No map yet: a job makes one. `files`: the job's size (a document's lines); `cache`: where the map goes (None
+    /// outside git).
+    NeedsMap { root: PathBuf, name: String, files: u32, cache: Option<PathBuf>, doc: Option<String> },
+    /// The words fit several projects (or documents, `true`): the user picks.
+    Choose(Vec<PathBuf>, bool),
+}
+
+/// A code map takes at most this long.
+const CODEMAP_TIMEOUT_MS: f64 = 15.0 * 60_000.0;
+/// The front window is asked for its document this long before Robin asks which project.
+const EXPLAIN_GLANCE_MS: f64 = 3000.0;
 
 /// The model-backed parts: Look and its pool, Hands and its two tiers (the strong one started on first use),
 /// and what P4 to P6 add around them.
@@ -131,8 +157,23 @@ struct Brains {
     teach_job: Option<(String, tokio::task::AbortHandle)>,
     /// The user's Claude Code and Codex sessions.
     agents: Agents,
-    /// Agent runs in flight, aborted at shutdown (which kills each run's process group).
-    agent_runs: Vec<tokio::task::AbortHandle>,
+    /// Agent runs in flight by job id, aborted when cancelled and at shutdown (which kills each run's process group).
+    agent_runs: Vec<(String, tokio::task::AbortHandle)>,
+    /// Background jobs (docs/JOBS.md), their code map runs, and the maps just made (for the tours that wait on them).
+    jobs: Jobs,
+    job_runs: Vec<(String, tokio::task::AbortHandle)>,
+    recent: codemap::Recent,
+    /// What each speech still playing says, by id: when it ends the engine checks finals against it (echo, C4).
+    speech: robind::engine::Speech,
+    /// What is on screen, so a job's start card does not replace it.
+    screen: jobs::Screen,
+    next_job: u64,
+    /// Explain tours: the glance that finds the project in front (its id and deadline), the "which project?" card,
+    /// the user's project folders. `eval`: no tours that need code, no jobs.
+    explain_glance: Option<(String, f64)>,
+    explain_card: Option<(String, Vec<PathBuf>, bool)>,
+    folders: Vec<(PathBuf, bool)>,
+    eval: bool,
     ev_tx: mpsc::UnboundedSender<Ev>,
     /// Whom the user talks with (G2), in ~/Robin/history. None in an eval or a run outside the app's own folder.
     contacts: Option<Contacts>,
@@ -272,6 +313,276 @@ impl Brains {
         }
     }
 
+    /// Jobs output (docs/JOBS.md). Ids and counts are logged, never a label, a goal or a path.
+    fn jobs_outs(&mut self, outs: Vec<JOut>) -> Vec<Out> {
+        let mut res = vec![];
+        for o in outs {
+            match o {
+                JOut::Send(m) => res.push(Out::Send(m)),
+                JOut::Audit(v) => res.push(Out::Audit(v)),
+                JOut::Kill { id } => {
+                    eprintln!("robind: jobs kill {id}");
+                    if let Some(i) = self.job_runs.iter().position(|(j, _)| *j == id) {
+                        self.job_runs.remove(i).1.abort();
+                    }
+                    if let Some(i) = self.agent_runs.iter().position(|(j, _)| *j == id) {
+                        self.agent_runs.remove(i).1.abort();
+                        self.agents.cancelled(&id);
+                    }
+                }
+                JOut::Continue(jobs::Then::Tour { root, name, doc }) => self.explain_prepare(root, name, doc),
+                JOut::Continue(jobs::Then::Agents) | JOut::Discard(jobs::Then::Agents) => {}
+                JOut::Discard(jobs::Then::Tour { root, doc, .. }) => self.recent.forget(&doc.map_or(root.clone(), |d| root.join(d))),
+                // The project the words name, else the one in front. A lone common word ("work") asks first: that
+                // project or the one in front (an empty path on the card).
+                JOut::StartHeavy { goal, kind } => match kind {
+                    jobs::Kind::Codemap => {
+                        if self.folders.is_empty() {
+                            self.folders = project_folders(&home_dir());
+                        }
+                        match codemap::named_in(&goal, &self.folders, &home_dir()) {
+                            Some((name, true)) => res.push(Out::Teach(teach::Hook::Explain { target: teach::Target::Named(name) })),
+                            Some((name, false)) => {
+                                let mut paths: Vec<PathBuf> = codemap::candidates(&name, &self.folders, &home_dir()).into_iter().take(3).collect();
+                                paths.push(PathBuf::new());
+                                let (t, _) = self.explain_found(now_ms(), Ok(Found::Choose(paths, false)));
+                                res.extend(t.into_iter().filter_map(|o| if let TOut::Send(m) = o { Some(Out::Send(m)) } else { None }));
+                            }
+                            None => res.push(Out::Teach(teach::Hook::Explain { target: teach::Target::Front })),
+                        }
+                    }
+                    _ => {
+                        let r = self.agents.research(now_ms(), goal);
+                        res.extend(self.agents_outs(r));
+                    }
+                },
+                JOut::DoHere(jobs::Here::Hands { goal }) => {
+                    self.hands.set_no_heavy();
+                    res.push(Out::Hands(hands::Hook::Start { utt: 0, goal, speech_end: None, trust: Default::default() }));
+                }
+                JOut::DoHere(jobs::Here::Look { say }) => {
+                    if !say.is_empty() {
+                        res.push(Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&say), text: say, error: false }));
+                    }
+                }
+            }
+        }
+        res
+    }
+
+    /// What memory.db knows of a lesson topic.
+    fn prior(&self, key: &str, now: f64) -> Vec<teach::Prior> {
+        let s = (now / 1000.0) as i64;
+        self.mem.as_ref().and_then(|m| m.lesson_concepts(key).ok()).unwrap_or_default().into_iter()
+            .map(|r| teach::Prior { status: teach::Status::parse(&r.status), due: r.due.is_some_and(|d| d <= s), concept: r.concept })
+            .collect()
+    }
+
+    /// "Explain your code / this project / the <name> code / <topic> to me". A topic starts now; code is found off
+    /// the loop (Ev::ExplainFound), the project in front through a glance at its window.
+    fn explain(&mut self, now: f64, target: teach::Target) -> Vec<TOut> {
+        let voice = !std::fs::read_to_string(home_dir().join("Robin/teach.md")).is_ok_and(|t| teach::voice_off(&t));
+        if self.eval && !matches!(target, teach::Target::Topic(_)) {
+            return vec![TOut::Send(robind::ipc::Outgoing::Card { text: "Lessons are off during an eval run.".into(), ttl_ms: 6000, error: false })];
+        }
+        match target {
+            teach::Target::Topic(topic) => {
+                let prior = self.prior(&teach::topic_key(&topic), now);
+                self.teach.start_tour(now, teach::TourSrc::Topic { topic }, prior, self.front.clone(), voice)
+            }
+            teach::Target::Robin => {
+                let home = home_dir();
+                let md = std::fs::read_to_string(home.join("Robin/teach.md")).ok();
+                match codemap::robin_repo(std::env::var("ROBIN_REPO").ok().as_deref(), md.as_deref(), std::env::current_exe().ok().as_deref(), &home) {
+                    Some(root) => {
+                        self.explain_prepare(root, "robin".into(), None);
+                        vec![]
+                    }
+                    None => vec![TOut::Send(robind::ipc::Outgoing::Card { text: "I couldn\u{2019}t find my own code. Add robin_repo: <folder> to ~/Robin/teach.md.".into(), ttl_ms: 8000, error: true })],
+                }
+            }
+            teach::Target::Named(name) => {
+                let tx = self.ev_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let home = home_dir();
+                    let folders = project_folders(&home);
+                    let found = match codemap::candidates(&name, &folders, &home).as_slice() {
+                        [] => Err(format!("I couldn\u{2019}t find a project called {name}.")),
+                        [one] => explain_found(&home, one.clone(), folder_name(one)),
+                        many => Ok(Found::Choose(many.to_vec(), false)),
+                    };
+                    let _ = tx.send(Ev::Projects(folders));
+                    let _ = tx.send(Ev::ExplainFound(found));
+                });
+                vec![]
+            }
+            teach::Target::Doc(words) => {
+                let tx = self.ev_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let dir = codemap::docs_dir(&home_dir());
+                    let files = codemap::doc_files(&dir);
+                    let found = match codemap::doc_match(&words, &files).as_slice() {
+                        [] if files.is_empty() => Err("There are no documents in ~/Robin/docs yet. Put a .md or .txt file there.".to_string()),
+                        [] => Err(format!("No document in ~/Robin/docs matches \u{201c}{words}\u{201d}.")),
+                        [one] => Ok(doc_found(&home_dir(), &dir, one)),
+                        many => Ok(Found::Choose(many.iter().map(|f| dir.join(f)).collect(), true)),
+                    };
+                    let _ = tx.send(Ev::ExplainFound(found));
+                });
+                vec![]
+            }
+            teach::Target::Front => {
+                self.next_job += 1;
+                let id = format!("ex{}", self.next_job);
+                self.explain_glance = Some((id.clone(), now + EXPLAIN_GLANCE_MS));
+                vec![TOut::Send(robind::ipc::Outgoing::Glance { id, ax: true, ax_only: true })]
+            }
+        }
+    }
+
+    /// The project in front, from its window's document or title (`None`: the glance did not come back).
+    fn explain_front(&mut self, doc: Option<String>, title: Option<String>) {
+        let (tx, folders) = (self.ev_tx.clone(), self.folders.clone());
+        tokio::task::spawn_blocking(move || {
+            let home = home_dir();
+            let folders = if folders.is_empty() { project_folders(&home) } else { folders };
+            let found = match codemap::front_root(doc.as_deref(), title.as_deref(), &folders, &home).as_slice() {
+                [] => Err("Which project? Open one of its files, or say \u{201c}Robin, explain the <name> code\u{201d}.".to_string()),
+                [one] => explain_found(&home, one.clone(), folder_name(one)),
+                many => Ok(Found::Choose(many.to_vec(), false)),
+            };
+            let _ = tx.send(Ev::ExplainFound(found));
+        });
+    }
+
+    /// Looks for the cached map of `root` (or of the document `doc` in it) off the loop. Not cached (outside git, or
+    /// not saved): the map just made for it, if it was made for the same commit or document content.
+    fn explain_prepare(&mut self, root: PathBuf, name: String, doc: Option<String>) {
+        let key = doc.as_ref().map_or_else(|| root.clone(), |d| root.join(d));
+        let recent = self.recent.take(&key);
+        let tx = self.ev_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let found = match doc {
+                Some(d) => Ok(doc_found(&home_dir(), &root, &d)),
+                None => explain_found(&home_dir(), root, name),
+            };
+            let found = match (found, recent) {
+                (Ok(Found::NeedsMap { root, name, cache, doc, .. }), Some((made, map))) if codemap::fresh(&made, &codemap::ident(cache.as_deref(), &root)) => {
+                    Ok(Found::Ready { root, name, map, doc })
+                }
+                (f, _) => f,
+            };
+            let _ = tx.send(Ev::ExplainFound(found));
+        });
+    }
+
+    /// The code was found: a tour now (map cached), a job for the map, or a card to pick the project.
+    fn explain_found(&mut self, now: f64, found: Result<Found, String>) -> (Vec<TOut>, Vec<Out>) {
+        match found {
+            Err(text) => (vec![TOut::Send(robind::ipc::Outgoing::Card { text, ttl_ms: 8000, error: false })], vec![]),
+            Ok(Found::Choose(paths, doc)) => {
+                self.next_job += 1;
+                let id = format!("ex.c{}", self.next_job);
+                let options: Vec<String> = paths
+                    .iter()
+                    .map(|p| match (doc, p.as_os_str().is_empty()) {
+                        (true, _) => codemap::doc_title(&folder_name(p)).chars().take(20).collect(),
+                        (false, true) => "The one in front".into(),
+                        (false, false) => agents::short_path(p, &home_dir()),
+                    })
+                    .collect();
+                let mut t = vec![];
+                if let Some((old, _, _)) = self.explain_card.replace((id.clone(), paths, doc)) {
+                    t.push(TOut::Send(robind::ipc::Outgoing::DismissChoice { id: old }));
+                }
+                let text = if doc { "Which document should I explain?" } else { "Which project should I explain?" };
+                t.push(TOut::Send(robind::ipc::Outgoing::LessonCard { id, text: text.into(), yes: String::new(), no: "Cancel".into(), ttl_ms: 60_000, keys: false, input: false, options }));
+                (t, vec![])
+            }
+            Ok(Found::Ready { root, name, map, doc }) => {
+                eprintln!("robind: explain map cached components={} doc={}", map.components.len(), doc.is_some());
+                let voice = !std::fs::read_to_string(home_dir().join("Robin/teach.md")).is_ok_and(|t| teach::voice_off(&t));
+                let topic = if doc.is_some() { format!("the {name}") } else { format!("the {name} code") };
+                let prior = self.prior(&teach::topic_key(&topic), now);
+                (self.teach.start_tour(now, teach::TourSrc::Code { root, name, map, cached: true, doc: doc.is_some() }, prior, self.front.clone(), voice), vec![])
+            }
+            Ok(Found::NeedsMap { root, name, files, cache, doc }) => (vec![], self.codemap_job(now, root, name, files, cache, doc)),
+        }
+    }
+
+    /// Starts a code map job: Codex reads the repository read-only; its map is verified, cached, then the tour starts.
+    /// With `doc`, a document map: Codex reads that one file in `root` (~/Robin/docs).
+    fn codemap_job(&mut self, now: f64, root: PathBuf, name: String, files: u32, cache: Option<PathBuf>, doc: Option<String>) -> Vec<Out> {
+        self.next_job += 1;
+        let id = format!("cm{}", self.next_job);
+        let key = doc.as_ref().map_or_else(|| root.clone(), |d| root.join(d));
+        let (kind, label) = match &doc {
+            Some(_) => (jobs::Kind::Docmap, format!("reading {name}")),
+            None => (jobs::Kind::Codemap, format!("reading the {name} code")),
+        };
+        let then = jobs::Then::Tour { root: root.clone(), name: name.clone(), doc: doc.clone() };
+        self.jobs.set_screen_free(!self.busy() && self.screen.free(now));
+        let r = self.jobs.start(now, &id, kind, &label, files, then, Some(key.to_string_lossy().into_owned()));
+        let started = self.jobs.get(&id).is_some();
+        let res = self.jobs_outs(r);
+        if !started {
+            return res;
+        }
+        eprintln!("robind: codemap {id} start kind={} size={files}", kind.as_str());
+        let raw = codemap::cache_dir(&home_dir()).join(format!("{id}-{}.raw", now as u64));
+        // Removed however the job ends, a cancel (its task dropped) included.
+        let guard = codemap::RawFile(raw.clone());
+        let prompt = doc.as_deref().map_or_else(codemap::prompt, codemap::doc_prompt);
+        let job = agents::Job {
+            id: id.clone(), agent: agents::Agent::Codex, args: codemap::codex_args(&raw, prompt), cwd: root.clone(), mkdir: false, answer_file: raw.clone(),
+            robin_codex_home: true, claude_json: false, timeout_ms: CODEMAP_TIMEOUT_MS, track: None,
+        };
+        let tx = self.ev_tx.clone();
+        let jid = id.clone();
+        let h = tokio::task::spawn_local(async move {
+            let _guard = guard;
+            // What the map is made for, taken before Codex reads (a folder outside git: its files now).
+            let made = {
+                let (c, r) = (cache.clone(), root.clone());
+                tokio::task::spawn_blocking(move || codemap::ident(c.as_deref(), &r)).await.unwrap_or_default()
+            };
+            let (steps_tx, sid) = (tx.clone(), jid.clone());
+            let mut told = 0;
+            let r = run_agent_job_counting(job, move |n| {
+                if n >= told + 5 {
+                    told = n;
+                    let _ = steps_tx.send(Ev::JobSteps(sid.clone(), n));
+                }
+            })
+            .await;
+            let res = match r {
+                Ok(done) => tokio::task::spawn_blocking(move || {
+                    let v = match &doc {
+                        Some(d) => codemap::verify_doc(&root, d, &done.text),
+                        None => codemap::verify(&root, &done.text),
+                    };
+                    if let (Ok((m, _)), Some(c)) = (&v, &cache) {
+                        // A document's map is cached as Codex wrote it (secret shapes removed) and checked again on load.
+                        let saved = match &doc {
+                            Some(_) => codemap::doc_cache_object(&done.text).map_or(Ok(()), |o| codemap::save(c, &o)),
+                            None => codemap::save(c, m),
+                        };
+                        if let Err(e) = saved {
+                            eprintln!("robind: codemap not cached ({})", e.kind());
+                        }
+                    }
+                    v.map(|(m, st)| (key, made, m, st))
+                })
+                .await
+                .unwrap_or_else(|_| Err("it could not be checked".into())),
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(Ev::CodemapDone(jid, res));
+        });
+        self.job_runs.push((id, h.abort_handle()));
+        res
+    }
+
     /// Notification summary output. The decision runs off the loop; notification text is never logged. A task from
     /// "do it" carries the notification as untrusted content (any text it passes on needs the OK).
     fn notify_outs(&mut self, outs: Vec<NOut>) -> Vec<Out> {
@@ -306,6 +617,7 @@ impl Brains {
             busy: self.busy(),
             card_up: self.cards_up().besides(Unasked::Agents),
             quiet: proactive::in_quiet_hours(&self.rules.get(), s, proactive::local_offset_secs(s)),
+            jobs_full: self.jobs.running() >= jobs::MAX_JOBS,
         }
     }
 
@@ -338,14 +650,27 @@ impl Brains {
                 }
                 GOut::Run(job) => {
                     eprintln!("robind: agents run {} {}", job.id, job.agent.as_str());
+                    // A hand-off is a job (docs/JOBS.md): its card, ETA and status come from jobs.rs.
+                    if let Some((kind, label)) = &job.track {
+                        self.jobs.set_screen_free(!self.busy() && self.screen.free(now_ms()));
+                        let r = self.jobs.start(now_ms(), &job.id, *kind, label, 0, jobs::Then::Agents, None);
+                        res.extend(self.jobs_outs(r));
+                        // jobs.rs refused it (no room): it never runs.
+                        if self.jobs.get(&job.id).is_none() {
+                            eprintln!("robind: agents run {} refused", job.id);
+                            self.agents.cancelled(&job.id);
+                            continue;
+                        }
+                    }
                     let tx = self.ev_tx.clone();
-                    self.agent_runs.retain(|h| !h.is_finished());
+                    self.agent_runs.retain(|(_, h)| !h.is_finished());
+                    let id = job.id.clone();
                     let h = tokio::task::spawn_local(async move {
                         let id = job.id.clone();
                         let r = run_agent_job(job).await;
                         let _ = tx.send(Ev::AgentJobDone(id, r));
                     });
-                    self.agent_runs.push(h.abort_handle());
+                    self.agent_runs.push((id, h.abort_handle()));
                 }
                 GOut::OpenSession { session } => {
                     tokio::task::spawn_blocking(move || {
@@ -356,6 +681,7 @@ impl Brains {
                         }
                     });
                 }
+                GOut::DocLines { root, file, start, end } => res.push(Out::Teach(teach::Hook::ShowLines { root, file, start, end })),
                 GOut::OpenFile(p) => {
                     let ok = p.is_file();
                     eprintln!("robind: agents open answer ok={ok}");
@@ -427,6 +753,11 @@ fn ps_parent(pid: i32) -> Option<(i32, String)> {
 /// stay quiet, the usual tool folders on PATH (a login item gets a bare one), killed at the time limit. The answer:
 /// Codex's `-o` file or the standard output, saved to the answer file when there is one. Untrusted: shown only.
 async fn run_agent_job(job: agents::Job) -> Result<agents::Done, String> {
+    run_agent_job_counting(job, |_| {}).await
+}
+
+/// [`run_agent_job`], counting the output lines (Codex `--json` events) as the job's progress.
+async fn run_agent_job_counting(job: agents::Job, on_line: impl FnMut(u32)) -> Result<agents::Done, String> {
     let bin = match job.agent {
         agents::Agent::Claude => robind::brain::find_claude(),
         agents::Agent::Codex => robind::codex::find_codex(),
@@ -442,7 +773,52 @@ async fn run_agent_job(job: agents::Job) -> Result<agents::Done, String> {
         robind::codex::link_auth(&dir.join("auth.json"), &robind::codex::user_auth()).map_err(|e| agents::auth_error(&e))?;
         env.push(("CODEX_HOME", dir.into_os_string()));
     }
-    agents::run(&job, &bin, &env).await
+    agents::run_counting(&job, &bin, &env, on_line).await
+}
+
+/// The folders a project can be in (agents.rs roots), with whether each is a git repository.
+fn project_folders(home: &std::path::Path) -> Vec<(PathBuf, bool)> {
+    agents::list_folders(&agents::project_roots(home)).into_iter().map(|p| {
+        let git = p.join(".git").exists();
+        (p, git)
+    }).collect()
+}
+
+fn folder_name(p: &std::path::Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "this".into())
+}
+
+/// Blocking: the map of `root` cached for its commit, else what a map job needs. A folder that is not one project
+/// (several repositories in it, or over 2000 files outside git): the repositories in it to pick from, never a map of
+/// all of it.
+fn explain_found(home: &std::path::Path, root: PathBuf, name: String) -> Result<Found, String> {
+    if let Some(repos) = codemap::broad_folder(&root) {
+        return match repos.len() {
+            0 => Err(format!("{name} is a big folder, not one project. Open a project in it, or say \u{201c}Robin, explain the <name> code\u{201d}.")),
+            _ => Ok(Found::Choose(repos, false)),
+        };
+    }
+    let head = codemap::head(&root);
+    let cache = head.as_deref().map(|h| codemap::cache_path(home, &root, h));
+    if let Some(map) = cache.as_deref().and_then(|c| codemap::load(c, &root)) {
+        return Ok(Found::Ready { root, name, map, doc: None });
+    }
+    let files = codemap::count_files(&root);
+    Ok(Found::NeedsMap { root, name, files, cache, doc: None })
+}
+
+/// Blocking: the map of the document `file` in `dir` (~/Robin/docs) cached for its name and content, else what a
+/// document map job needs (its size in lines).
+fn doc_found(home: &std::path::Path, dir: &std::path::Path, file: &str) -> Found {
+    let root = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let body = codemap::repo_file(&root, file).and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+    let cache = codemap::doc_cache_path(home, file, &body);
+    let name = codemap::doc_title(file);
+    if let Some(map) = codemap::load_doc(&cache, &root, file) {
+        return Found::Ready { root, name, map, doc: Some(file.to_string()) };
+    }
+    let lines = String::from_utf8_lossy(&body).lines().count() as u32;
+    Found::NeedsMap { root, name, files: lines, cache: Some(cache), doc: Some(file.to_string()) }
 }
 
 /// One `robin-hook` connection on the agents socket (`agents::read_events`).
@@ -729,6 +1105,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => None,
     };
+    // Answer files of map jobs a stopped daemon left behind.
+    let swept = codemap::sweep_raw(&home_dir());
+    if swept > 0 {
+        eprintln!("robind: removed {swept} stale code map answer file(s)");
+    }
     let mut b = Brains {
         look, pool, hands, fast, strong: None, strong_model, hands_brain, hub, tools_asked: false, mem, offers: Offers::new(),
         rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, tool_call: None, ambient_job: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![],
@@ -736,6 +1117,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         contacts: Contacts::start(home_run, Contacts::default_dir()), names_dirty: true, forget_card: None,
         history: History::start(home_run, history::default_dir()), history_job: None,
         agent_runs: Vec::new(),
+        jobs: Jobs::new(Some(jobs::history_path(&home_dir()))), job_runs: Vec::new(), recent: codemap::Recent::default(), speech: Default::default(), screen: Default::default(), next_job: 0,
+        explain_glance: None, explain_card: None, folders: vec![], eval: eval_mode,
     };
     eprintln!("robind: contacts {}", b.contacts.as_ref().map_or(0, Contacts::len));
     eprintln!("robind: history {}", b.history.as_ref().map_or(0, History::len));
@@ -743,6 +1126,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     b.guide.set_eval(eval_mode);
     b.teach.set_eval(eval_mode);
     b.agents.set_eval(eval_mode);
+    b.jobs.set_eval(eval_mode);
+    b.jobs.set_voice(!std::fs::read_to_string(home_dir().join("Robin/teach.md")).is_ok_and(|t| teach::voice_off(&t)));
+    // The project folders, for "Robin, how does <name> work" (names only reach the engine, nothing is logged).
+    {
+        let tx = ev_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = tx.send(Ev::Projects(project_folders(&home_dir())));
+        });
+    }
     // Eval only: a second socket that takes `inject_transcript`, so hands-eval can speak while the app stays connected.
     let eval_path = eval_mode.then(|| {
         let mut p = socket_path.clone().into_os_string();
@@ -936,14 +1328,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             match o {
                 TOut::Send(m) => res.push(Out::Send(m)),
                 TOut::Audit(v) => res.push(Out::Audit(v)),
-                TOut::Job { id, content } => {
+                TOut::Job { id, content, system } => {
                     eprintln!("robind: teach job {id}");
                     let tx = b.ev_tx.clone();
                     let model = teach_model();
                     let jid = id.clone();
                     let h = tokio::task::spawn_local(async move {
                         let run = async {
-                            let mut s = Session::open(&model, teach::SYSTEM, "medium").await?;
+                            let mut s = Session::open(&model, system, "medium").await?;
                             s.turn(content, |_| {}).await
                         };
                         let r = tokio::time::timeout(Duration::from_secs_f64(teach::MODEL_WAIT_MS / 1000.0), run).await.unwrap_or_else(|_| Err("model_timeout".into()));
@@ -968,6 +1360,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         b.teach.board_busy();
                     } else {
                         let _ = dg.tx.send(DgIn::LessonOps(ops));
+                    }
+                }
+                // A tour's callout (C1) or code panel (C2): on the lesson board only, never on the user's drawing.
+                TOut::BoardMsg(m) => {
+                    if dg.active.load(std::sync::atomic::Ordering::SeqCst) {
+                        eprintln!("robind: teach board message dropped (drawing)");
+                    } else {
+                        let _ = dg.tx.send(DgIn::LessonMsg(m));
                     }
                 }
                 TOut::StartTopic { topic } => res.push(Out::Teach(teach::Hook::Start { kind: teach::Kind::Topic, topic, socratic: false })),
@@ -1032,8 +1432,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         if let Some(goal) = b.hands.take_gave_up() {
                             let hc = b.history_context(&goal, &mut queue);
                             b.agents.set_history(hc);
-                            let r = b.agents.offer(now_ms(), goal);
+                            let g = b.agents_gate(now_ms());
+                            let r = b.agents.offer(now_ms(), goal, g);
                             queue.extend(b.agents_outs(r));
+                        }
+                    }
+                    // A task or a question the planner said needs a long job: offer one (docs/JOBS.md).
+                    if v["kind"] == "task" && v["why"] == "heavy" {
+                        if let Some((goal, why, kind)) = b.hands.take_heavy() {
+                            let r = b.jobs.heavy(now_ms(), &goal, kind, &why, jobs::Here::Hands { goal: goal.clone() });
+                            queue.extend(b.jobs_outs(r));
+                        }
+                    }
+                    if v["kind"] == "look" {
+                        if let Some((q, why, kind, say)) = b.look.take_heavy() {
+                            let r = b.jobs.heavy(now_ms(), &q, kind, &why, jobs::Here::Look { say });
+                            queue.extend(b.jobs_outs(r));
                         }
                     }
                     // P6: a phone task's steps and end go back to the phone.
@@ -1088,6 +1502,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let _ = dg.tx.send(DgIn::Request { text, speech_end });
                 }
                 Out::Send(m) => {
+                    b.speech.sent(&m);
+                    b.screen.sent(now_ms(), &m);
                     if let Some(kind) = look_kind(&m) {
                         eprintln!("robind: {kind}");
                     }
@@ -1251,6 +1667,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             b.teach.set_history(hc);
                             b.teach.start(now, kind, &topic, socratic, prior, front)
                         }
+                        teach::Hook::Explain { target } => {
+                            eprintln!("robind: teach explain {}", match &target {
+                                teach::Target::Robin => "robin",
+                                teach::Target::Front => "front",
+                                teach::Target::Named(_) => "named",
+                                teach::Target::Topic(_) => "topic",
+                                teach::Target::Doc(_) => "doc",
+                            });
+                            b.explain(now, target)
+                        }
                         teach::Hook::Review => {
                             eprintln!("robind: teach review");
                             let text = match &b.mem {
@@ -1263,6 +1689,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             eprintln!("robind: teach {}", match &h {
                                 teach::Hook::Answer { text } => format!("answer words={}", text.split_whitespace().count()),
                                 teach::Hook::Forget { .. } => "forget".into(),
+                                teach::Hook::OpenInEditor { .. } => "open in editor".into(),
+                                teach::Hook::ShowLines { .. } => "show lines".into(),
                                 other => format!("{other:?}").to_lowercase(),
                             });
                             b.teach.on_hook(now, &h)
@@ -1284,13 +1712,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         agents::Hook::Status => "status",
                         agents::Hook::Tell { .. } => "message",
                         agents::Hook::Ask { .. } => "ask",
+                        agents::Hook::DocAsk { .. } => "doc question",
                     });
                     if let agents::Hook::Ask { question, .. } = &h {
                         let hc = b.history_context(question, &mut queue);
                         b.agents.set_history(hc);
                     }
-                    let r = b.agents.on_hook(now_ms(), h);
+                    let g = b.agents_gate(now_ms());
+                    let r = b.agents.on_hook(now_ms(), h, g);
                     queue.extend(b.agents_outs(r));
+                }
+                Out::Jobs(h) => {
+                    eprintln!("robind: jobs {}", if h == jobs::Hook::Status { "status" } else { "cancel" });
+                    let r = b.jobs.on_hook(now_ms(), &h);
+                    queue.extend(b.jobs_outs(r));
                 }
                 Out::WhatNext => {
                     eprintln!("robind: monitor ask");
@@ -1408,6 +1843,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         engine.set_notify_follow(b.notify.follow_open(now_ms()));
         engine.set_guide(b.guide.mode());
         engine.set_teach(b.teach.mode());
+        engine.set_tour(b.teach.touring());
+        engine.set_jobs(b.jobs.running() > 0);
+        b.jobs.set_lesson(b.teach.active());
         engine.set_last_task_end(b.hands.last_ended_at());
         engine.set_front_app(b.front.as_deref());
         // The history graph is reloaded when a refresh replaced it (its mtime, checked at most once a minute).
@@ -1421,7 +1859,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let alone_at = alone_since.map(|t| t + ALONE_EXIT_MS);
         let strong_idle = b.strong.as_ref().and_then(Pool::idle_deadline);
         let offers_at = b.mem.as_ref().and(b.offers.next_deadline());
-        let deadline = [engine.next_deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at, offers_at, b.inbox.next_deadline(), b.ambient.next_deadline(), b.monitor.next_deadline(), b.notify.next_deadline(), b.guide.next_deadline(), b.teach.next_deadline(), b.agents.next_deadline(now_ms())]
+        let deadline = [engine.next_deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at, offers_at, b.inbox.next_deadline(), b.ambient.next_deadline(), b.monitor.next_deadline(), b.notify.next_deadline(), b.guide.next_deadline(), b.teach.next_deadline(), b.agents.next_deadline(now_ms()), b.jobs.next_deadline(), b.explain_glance.as_ref().map(|g| g.1)]
             .into_iter()
             .flatten()
             .reduce(f64::min);
@@ -1481,6 +1919,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let g = b.agents_gate(now_ms());
                 let r = b.agents.tick(now_ms(), g);
                 outs.extend(b.agents_outs(r));
+                let busy = b.busy();
+                let r = b.jobs.tick(now_ms(), busy);
+                outs.extend(b.jobs_outs(r));
+                // The front window never answered: ask which project.
+                if b.explain_glance.as_ref().is_some_and(|g| now_ms() + 0.5 >= g.1) {
+                    b.explain_glance = None;
+                    b.explain_front(None, None);
+                }
                 flush(outs, &client, &mut audit, &mut b, &dg);
             }
             ev = ev_rx.recv() => {
@@ -1689,15 +2135,50 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                     Ev::AgentsScanned(id, sessions, project) => {
-                        let r = b.agents.on_scanned(now_ms(), id, sessions, project);
+                        let g = b.agents_gate(now_ms());
+                        let r = b.agents.on_scanned(now_ms(), id, sessions, project, g);
                         let outs = b.agents_outs(r);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                     Ev::AgentJobDone(id, res) => {
                         eprintln!("robind: agents run {id} ok={}", res.is_ok());
+                        b.agent_runs.retain(|(j, _)| *j != id);
+                        let busy = b.busy();
+                        let r = b.jobs.finish(now_ms(), &id, res.is_ok(), None, busy);
+                        let mut outs = b.jobs_outs(r);
                         let g = b.agents_gate(now_ms());
                         let r = b.agents.on_job_done(now_ms(), &id, res, g);
-                        let outs = b.agents_outs(r);
+                        outs.extend(b.agents_outs(r));
+                        flush(outs, &client, &mut audit, &mut b, &dg);
+                    }
+                    Ev::Projects(folders) => {
+                        engine.set_project_names(folders.iter().filter(|(_, git)| *git).filter_map(|(p, _)| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect());
+                        b.folders = folders;
+                    }
+                    Ev::ExplainFound(found) => {
+                        let (t, mut outs) = b.explain_found(now_ms(), found);
+                        outs.extend(teach_outs(&mut b, t, &dg));
+                        flush(outs, &client, &mut audit, &mut b, &dg);
+                    }
+                    Ev::JobSteps(id, n) => b.jobs.progress(&id, n),
+                    Ev::CodemapDone(id, res) => {
+                        b.job_runs.retain(|(j, _)| *j != id);
+                        let why = match &res {
+                            Ok((_, _, _, st)) => {
+                                eprintln!("robind: codemap {id} components={} kept_files={} dropped={}", st.components, st.files, st.dropped());
+                                None
+                            }
+                            Err(e) => {
+                                eprintln!("robind: codemap {id} failed");
+                                Some(e.clone())
+                            }
+                        };
+                        if let Ok((key, made, map, _)) = res {
+                            b.recent.put(key, made, map);
+                        }
+                        let busy = b.busy();
+                        let r = b.jobs.finish(now_ms(), &id, why.is_none(), why.as_deref(), busy);
+                        let outs = b.jobs_outs(r);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                     Ev::NotifyDecided(id, res) => {
@@ -1714,6 +2195,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         engine.set_notify_follow(b.notify.follow_open(now_ms()));
                         engine.set_guide(b.guide.mode());
                         engine.set_teach(b.teach.mode());
+        engine.set_tour(b.teach.touring());
+        engine.set_jobs(b.jobs.running() > 0);
                         let outs = engine.on_injected(now_ms(), &text);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
@@ -1731,7 +2214,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 vec![]
                             }
-                            Incoming::Transcript(t) => {
+                            // Heard while Robin speaks: only its wake-word controls count (engine.rs), nothing else hears it.
+                            Incoming::Transcript(t) if t.speaking => {
+                                eprintln!("robind: transcript utt={} words={} final={} speaking", t.utterance, t.text.split_whitespace().count(), t.is_final);
+                                engine.set_teach(b.teach.mode());
+                                engine.set_tour(b.teach.touring());
+                                engine.on_transcript(now, &t)
+                            }
+                            Incoming::Spoke { id, ok } => {
+                                eprintln!("robind: spoke {id} ok={ok}");
+                                if let Some(text) = b.speech.done(&id) {
+                                    engine.spoke(now, &text);
+                                }
+                                let r = b.teach.on_spoke(now, &id);
+                                teach_outs(&mut b, r, &dg)
+                            }
+                            Incoming::Transcript(t) => 'heard: {
                                 eprintln!("robind: transcript utt={} words={} final={}", t.utterance, t.text.split_whitespace().count(), t.is_final);
                                 engine.set_drawing(dg.active.load(std::sync::atomic::Ordering::SeqCst));
                                 engine.set_board_labels(&dg.board_labels());
@@ -1742,9 +2240,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 engine.set_notify_follow(b.notify.follow_open(now));
                                 engine.set_guide(b.guide.mode());
                                 engine.set_teach(b.teach.mode());
+        engine.set_tour(b.teach.touring());
+        engine.set_jobs(b.jobs.running() > 0);
+                                // Robin's own voice (a late echo) goes to the engine only, for its wake-word controls;
+                                // the rest hears the user's words without the echo before them.
+                                let heard = engine.heard(now, &t);
+                                let outs = engine.on_transcript(now, &t);
+                                let robind::engine::Heard::User(t) = heard else { break 'heard outs };
                                 // P5 ambient help hears room talk too (RAM only, never logged).
                                 b.ambient.on_transcript(now, t.utterance, &t.text, t.is_final);
-                                let outs = engine.on_transcript(now, &t);
                                 let robin = engine.addressed(t.utterance);
                                 b.monitor.on_transcript(&t.text, t.is_final, robin);
                                 // During a lesson the learner's answers are not talk for a board the lesson draws on.
@@ -1811,6 +2315,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 o
                             }
                             Incoming::Choice { id, ok, option, text, why } => {
+                                b.screen.answered(&id);
                                 eprintln!("robind: choice {id} ok={ok}{}{}", option.map(|i| format!(" option={i}")).unwrap_or_default(), if text.is_some() { " typed" } else { "" });
                                 match &b.mem {
                                     _ if b.forget_card.as_ref().is_some_and(|f| f.0 == id) => {
@@ -1837,6 +2342,27 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                             outs.push(Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: false }));
                                         }
                                         outs
+                                    }
+                                    _ if b.jobs.owns(&id) => {
+                                        let r = b.jobs.on_choice(now, &id, ok, option);
+                                        b.jobs_outs(r)
+                                    }
+                                    _ if b.explain_card.as_ref().is_some_and(|c| c.0 == id) => {
+                                        let (_, paths, doc) = b.explain_card.take().unwrap_or_default();
+                                        match option.filter(|_| ok).and_then(|i| paths.get(i)) {
+                                            Some(p) if p.as_os_str().is_empty() => vec![Out::Teach(teach::Hook::Explain { target: teach::Target::Front })],
+                                            Some(p) if doc => {
+                                                let (dir, file) = (p.parent().map(PathBuf::from).unwrap_or_default(), folder_name(p));
+                                                b.explain_prepare(dir, codemap::doc_title(&file), Some(file));
+                                                vec![]
+                                            }
+                                            Some(p) => {
+                                                let name = folder_name(p);
+                                                b.explain_prepare(p.clone(), name, None);
+                                                vec![]
+                                            }
+                                            None => vec![],
+                                        }
                                     }
                                     _ if b.teach.owns(&id) => {
                                         let r = b.teach.on_choice(now, &id, ok, option, text.as_deref(), why.as_deref());
@@ -1918,7 +2444,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         eprintln!("robind: contacts {}", c.len());
                                     }
                                 }
-                                if b.teach.owns_screen(&sc.id) {
+                                if b.explain_glance.as_ref().is_some_and(|g| g.0 == sc.id) {
+                                    // Only the document and the title are used, to find the project in front.
+                                    b.explain_glance = None;
+                                    b.explain_front(sc.document.clone(), sc.window_title.clone());
+                                    vec![]
+                                } else if b.teach.owns_screen(&sc.id) {
                                     // An ignored app's screen is never shown to the lesson model.
                                     let ignored = sc.front_app.as_deref().is_some_and(|a| b.rules.get().ignores_app(a));
                                     let r = b.teach.on_screen(now, &sc, ignored);
@@ -1998,7 +2529,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         g.abort();
         let _ = std::fs::remove_file(&guide_path);
     }
-    for h in b.agent_runs.drain(..) {
+    for (_, h) in b.agent_runs.drain(..).chain(b.job_runs.drain(..)) {
         h.abort();
     }
     if let Some(a) = agents_accept {

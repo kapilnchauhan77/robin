@@ -1,11 +1,13 @@
 // Robin's board: robind pushes the diagram as a graph over a WebSocket; this page lays it out with ELK and draws it
 // with Excalidraw. Each rendered revision is acknowledged with a timestamp so robind can measure speech end -> drawn.
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Excalidraw, CaptureUpdateAction, restoreElements, serializeAsJSON } from '@excalidraw/excalidraw';
 import '@excalidraw/excalidraw/index.css';
 import { layoutToFit } from './layout.js';
-import { buildElements, bounds, isRobin, tween } from './scene.js';
+import { buildElements, bounds, ids, isRobin, tween } from './scene.js';
+import { normalizeCallout, normalizeCode } from './code.js';
+import { Callout, CodePanel, panelCss } from './panel.jsx';
 
 const TWEEN_MS = 280;
 const SAVE_DEBOUNCE_MS = 800;
@@ -19,6 +21,9 @@ let ws = null;
 let statusText = 'Connecting';
 let setStatusView = () => {};
 const setStatus = (t) => { statusText = t; setStatusView(t); };
+// The callout and the code panel a lesson shows (App sets these).
+let showCallout = () => {};
+let showCode = () => {};
 
 let latest = null; // {rev, graph} not yet drawn
 let busy = false;
@@ -34,6 +39,8 @@ let lastSaved = '';
 
 const send = (m) => { if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(m)); };
 const frame = () => new Promise((r) => requestAnimationFrame(() => r()));
+/** The drawing's width: the window's, less the code panel while it is open. */
+const paneWidth = () => document.getElementById('robin-board')?.clientWidth || window.innerWidth;
 
 function scheduleSave() {
   clearTimeout(saveTimer);
@@ -103,12 +110,12 @@ function withLocalEdits(graph) {
   };
 }
 
-/** Zoom and scroll so the whole drawing fits, unless the user moved the view recently. */
-function fitView(els) {
-  if (Date.now() - userViewAt < USER_VIEW_HOLD_MS) return {};
+/** Zoom and scroll so the whole drawing fits, unless the user moved the view recently (or `force`). */
+function fitView(els, force = false) {
+  if (!force && Date.now() - userViewAt < USER_VIEW_HOLD_MS) return {};
   const b = bounds(els);
   if (!b) return {};
-  const w = window.innerWidth, h = window.innerHeight - 70;
+  const w = paneWidth(), h = window.innerHeight - 70;
   const zoom = Math.max(0.3, Math.min(1.1, (w * 0.88) / b.w, (h * 0.82) / b.h));
   return { zoom: { value: zoom }, scrollX: w / (2 * zoom) - (b.x + b.w / 2), scrollY: (h / 2 + 50) / zoom - (b.y + b.h / 2) };
 }
@@ -148,7 +155,7 @@ async function draw() {
       const { rev } = latest;
       const graph = withLocalEdits(latest.graph);
       latest = null;
-      const lay = await layoutToFit(graph, window.innerWidth, window.innerHeight - 70);
+      const lay = await layoutToFit(graph, paneWidth(), window.innerHeight - 70);
       const target = restoreElements(buildElements(graph, lay, shown), null, { refreshDimensions: false, repairBindings: false });
       const from = new Map([...shown].map(([k, v]) => [k, v]));
       const view = fitView(target);
@@ -186,6 +193,15 @@ async function draw() {
   }
 }
 
+/** The code panel opened or closed and the board changed width: fit the drawing to what is left. */
+async function refit() {
+  await frame();
+  await frame();
+  if (api && shown.size) api.updateScene({ appState: fitView([...shown.values()], true), captureUpdate: CaptureUpdateAction.NEVER });
+}
+
+const openInEditor = (path, line) => send({ type: 'open_in_editor', path, line });
+
 function connect() {
   const url = `ws://${location.host}${base.pathname}ws`;
   ws = new WebSocket(url);
@@ -198,6 +214,11 @@ function connect() {
       draw();
     } else if (m.type === 'status') {
       setStatus(m.text);
+    } else if (m.type === 'callout') {
+      showCallout(normalizeCallout(m));
+    } else if (m.type === 'code') {
+      const c = m.path === null ? null : normalizeCode(m);
+      if (c || m.path === null) showCode(c);
     }
   };
   ws.onclose = (ev) => {
@@ -217,9 +238,19 @@ function Status() {
 }
 
 function App() {
+  const [callout, setCallout] = useState(null);
+  const [code, setCode] = useState(null);
+  const codeOpen = code !== null;
+  const wasOpen = useRef(false);
   useEffect(() => {
+    if (codeOpen !== wasOpen.current) { wasOpen.current = codeOpen; refit(); }
+  }, [codeOpen]);
+  useEffect(() => {
+    showCallout = setCallout;
+    showCode = setCode;
     const touched = () => { userViewAt = Date.now(); };
-    window.addEventListener('wheel', touched, { passive: true });
+    // Scrolling the code is not moving the board.
+    window.addEventListener('wheel', (e) => { if (!e.target.closest?.('#robin-code')) touched(); }, { passive: true });
     window.addEventListener('pointerdown', (e) => {
       pointerDown = true;
       if (api) atPointerDown = shapePositions();
@@ -233,17 +264,21 @@ function App() {
     connect();
   }, []);
   return (
-    <div style={{ height: '100%' }}>
-      <Excalidraw
-        excalidrawAPI={(a) => { api = a; draw(); }}
-        initialData={{ appState: { viewBackgroundColor: '#ffffff', currentItemFontFamily: 6, name: 'Robin board' } }}
-        onChange={() => {
-          scheduleSave();
-          clearTimeout(editTimer);
-          editTimer = setTimeout(findEdits, EDIT_DEBOUNCE_MS);
-        }}
-        renderTopRightUI={() => <Status />}
-      />
+    <div id="robin-split" className={codeOpen ? 'with-code' : undefined}>
+      <div id="robin-board">
+        <Excalidraw
+          excalidrawAPI={(a) => { api = a; draw(); }}
+          initialData={{ appState: { viewBackgroundColor: '#ffffff', currentItemFontFamily: 6, name: 'Robin board' } }}
+          onChange={() => {
+            scheduleSave();
+            clearTimeout(editTimer);
+            editTimer = setTimeout(findEdits, EDIT_DEBOUNCE_MS);
+          }}
+          renderTopRightUI={() => <Status />}
+        />
+        <Callout callout={callout} boxOf={calloutBox} />
+      </div>
+      {code && <div id="robin-code"><CodePanel code={code} onOpen={openInEditor} /></div>}
     </div>
   );
 }
@@ -251,14 +286,17 @@ function App() {
 // Draws a graph without robind (board/test/preview.mjs).
 window.__robinShow = (graph) => { latest = { rev: -1, graph }; draw(); };
 
-// Where a shape is on screen, for the P0 test's mouse edits (board/test/p0-run.mjs --edit-at).
-window.__robinScreenBox = (id) => {
+// Where a shape is on screen (window coordinates): the callout is placed from it, and the P0 test's mouse edits use it
+// (board/test/p0-run.mjs --edit-at).
+const screenBox = (id) => {
   const el = api?.getSceneElements().find((e) => e.id === id);
   if (!el) return null;
   const { zoom, scrollX, scrollY, offsetLeft, offsetTop } = api.getAppState();
   const z = zoom.value;
   return { x: (el.x + scrollX) * z + offsetLeft, y: (el.y + scrollY) * z + offsetTop, w: el.width * z, h: el.height * z };
 };
+window.__robinScreenBox = screenBox;
+const calloutBox = (node) => screenBox(ids.node(node));
 
 // Layout check used by the P0 test (board/test/p0-run.mjs): arrows crossing boxes and overlapping labels.
 window.__robinCheck = () => {
@@ -295,6 +333,6 @@ window.__robinCheck = () => {
 };
 
 const css = document.createElement('style');
-css.textContent = '.robin-status{font:500 13px system-ui,sans-serif;color:#495057;background:#f1f3f5;border-radius:8px;padding:8px 12px;white-space:nowrap}';
+css.textContent = `.robin-status{font:500 13px system-ui,sans-serif;color:#495057;background:#f1f3f5;border-radius:8px;padding:8px 12px;white-space:nowrap}${panelCss}`;
 document.head.appendChild(css);
 createRoot(document.getElementById('root')).render(<App />);

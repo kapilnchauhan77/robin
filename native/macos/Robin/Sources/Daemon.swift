@@ -24,6 +24,7 @@ final class Daemon: @unchecked Sendable {
     private var dropped = 0                   // frames dropped because the socket was down or the queue was full
     private var spawned = false               // this app starts robind (not --no-daemon)
     private var failures = 0                  // robind starts in a row that ended within 10 s (guarded by lock)
+    private var speakingUntil = 0.0           // ms: Robin's voice is playing, or stopped less than 1500 ms ago (guarded by lock)
     private let supervise = DispatchQueue(label: "robin.daemon.supervise")
     /// robind writes its pid here once it holds the lock.
     private var lockPath: String { (path as NSString).deletingLastPathComponent + "/robind.lock" }
@@ -206,10 +207,22 @@ final class Daemon: @unchecked Sendable {
         }
     }
 
+    /// Robin's voice started (`on`) or ended: transcripts carry `speaking: true` while it plays and for 1500 ms after.
+    /// The recogniser finalises an utterance 400 to 1000 ms after quiet, plus its own latency, so the tail covers the
+    /// final of an echo that began during the speech (robind also drops later parts of a flagged utterance).
+    func setSpeaking(_ on: Bool) {
+        lock.lock(); speakingUntil = on ? .infinity : nowMs() + 1500; lock.unlock()
+    }
+
     /// Thread-safe and never blocks the caller: encodes here, writes on a private serial queue.
     /// Dropped (and counted) when the socket is down or the backlog is large.
-    func send(_ obj: [String: Any]) {
-        if obj["type"] as? String == "transcript", let t = obj["text"] as? String { onTranscriptSent?(t) }
+    func send(_ message: [String: Any]) {
+        var obj = message
+        if obj["type"] as? String == "transcript" {
+            if let t = obj["text"] as? String { onTranscriptSent?(t) }
+            lock.lock(); let speaking = nowMs() < speakingUntil; lock.unlock()
+            if speaking { obj["speaking"] = true }
+        }
         guard let body = try? JSONSerialization.data(withJSONObject: obj) else { return }
         var out = Data()
         let n = UInt32(body.count)

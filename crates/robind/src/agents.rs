@@ -715,9 +715,9 @@ pub struct Agents {
     quiet: HashMap<String, EventKind>,
     card: Option<(String, Shown)>,
     want: Option<(u64, Hook)>,
-    /// A scan for a heavy job the user already said yes to (its scan id and question): hand off to Codex without
-    /// asking again. Its own slot, so a later request does not lose it.
-    direct: Option<(u64, String)>,
+    /// Scans for heavy jobs the user already started (scan id and question): hand off to Codex without asking
+    /// again. Their own list, so a later request or another started job does not lose one. At most 4.
+    direct: Vec<(u64, String)>,
     scans: u64,
     jobs: Vec<Running>,
     next: u64,
@@ -953,7 +953,10 @@ impl Agents {
         }
         self.scans += 1;
         let id = self.scans;
-        self.direct = Some((id, question.clone()));
+        self.direct.push((id, question.clone()));
+        if self.direct.len() > 4 {
+            self.direct.remove(0);
+        }
         vec![GOut::Scan { id, question: Some(question) }, audit(now, "asked", json!({}))]
     }
 
@@ -1021,7 +1024,7 @@ impl Agents {
 
     /// The fresh list (and the project for a question): the asked-for card. A listing for an older request is dropped.
     pub fn on_scanned(&mut self, now: f64, id: u64, sessions: Vec<Session>, project: Option<Project>, gate: Gate) -> Vec<GOut> {
-        if let Some((_, question)) = self.direct.take_if(|(d, _)| *d == id) {
+        if let Some((_, question)) = self.direct.iter().position(|(d, _)| *d == id).map(|i| self.direct.remove(i)) {
             self.sessions = sessions;
             self.scanned_at = Some(now);
             let project = project.unwrap_or_else(|| Project { path: self.new_folder(&question), new: true });
@@ -2168,11 +2171,14 @@ mod tests {
         let full = Gate { jobs_full: true, ..Gate::default() };
         let mut a = Agents::new(PathBuf::from("/h"));
         let r = scan_id(&a.research(0.0, "compare every vector database".into()));
-        // Another request comes before the research scan is back.
+        // Another request and another started job come before the research scan is back.
         let s = scan_id(&a.on_hook(1.0, Hook::Status, Gate::default()));
+        let r2 = scan_id(&a.research(1.5, "summarise every changelog".into()));
         a.on_scanned(2.0, s, vec![], None, Gate::default());
         let o = a.on_scanned(3.0, r, vec![], None, Gate::default());
         assert_eq!(run_of(&o).track.map(|t| t.0), Some(crate::jobs::Kind::Research));
+        let o = a.on_scanned(3.5, r2, vec![], None, Gate::default());
+        assert!(run_of(&o).args.iter().any(|x| x.contains("changelog")));
         // No room in jobs.rs: no run, the busy card.
         let r = scan_id(&a.research(4.0, "another heavy question".into()));
         let o = a.on_scanned(5.0, r, vec![], None, full);

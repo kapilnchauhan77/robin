@@ -188,6 +188,30 @@ pub enum Hook {
     Tell { target: String, msg: String },
     /// "Robin, ask ChatGPT …", "Robin, ask Claude …", "Robin, research …".
     Ask { agent: Option<Agent>, question: String },
+    /// "Robin, what does the RCM guide say about …", "according to the handover guide, …": `doc` the words that name a
+    /// document in ~/Robin/docs, `question` in the user's spelling.
+    DocAsk { doc: String, question: String },
+}
+
+/// Words a document's name ends with when the user asks about it.
+const DOC_NOUNS: &[&str] = &["doc", "docs", "document", "guide", "handbook", "manual"];
+
+/// A question about one of the user's documents: the words naming it (ending with doc, document, guide, handbook or
+/// manual) and the question. "what does the RCM guide say about denials" asks the whole sentence; "according to the
+/// handover guide how do I close the month" asks what follows the name.
+pub fn doc_ask(cmd: &str) -> Option<(String, String)> {
+    let c = cmd.trim().strip_prefix("please ").unwrap_or(cmd.trim());
+    let named = |words: &[&str]| words.len() <= 6 && words.last().is_some_and(|w| DOC_NOUNS.contains(w));
+    if let Some(rest) = c.strip_prefix("what does the ").or_else(|| c.strip_prefix("what does my ")) {
+        let (doc, about) = rest.split_once(" say ")?;
+        let words: Vec<&str> = doc.split_whitespace().collect();
+        return (named(&words) && about.split_whitespace().count() >= 2).then(|| (doc.to_string(), c.to_string()));
+    }
+    let rest = c.strip_prefix("according to the ").or_else(|| c.strip_prefix("according to my "))?;
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    let end = words.iter().take(6).position(|w| DOC_NOUNS.contains(w))?;
+    let question = words[end + 1..].join(" ");
+    (question.split_whitespace().count() >= 2).then(|| (words[..=end].join(" "), question))
 }
 
 const STATUS: &[&str] = &[
@@ -630,6 +654,8 @@ pub enum GOut {
     /// this id. A listing for an older request is dropped.
     Scan { id: u64, question: Option<String> },
     Run(Job),
+    /// The lines of a document an answer rests on (`root` ~/Robin/docs): the code panel shows them while a tour runs.
+    DocLines { root: PathBuf, file: String, start: u32, end: u32 },
     /// Bring the app hosting this Claude session to the front.
     OpenSession { session: String },
     /// Open a saved answer.
@@ -648,6 +674,8 @@ enum Shown {
     /// `research`: no agent was named ("research …", a task Hands gave up on).
     Handoff { question: String, order: [Agent; 2], project: PathBuf, new: bool, research: bool },
     Result { text: String, file: Option<PathBuf>, retried: bool },
+    /// Several documents fit the words: one button each.
+    DocPick { dir: PathBuf, files: Vec<String>, question: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -665,6 +693,8 @@ struct Running {
     cwd: String,
     t: f64,
     project: Option<PathBuf>,
+    /// A question on this document (a file name in `cwd`, ~/Robin/docs).
+    doc: Option<String>,
 }
 
 /// The project a question goes to.
@@ -893,6 +923,9 @@ impl Agents {
         if self.eval {
             return vec![];
         }
+        if let Hook::DocAsk { doc, question } = h {
+            return self.doc_ask(now, &doc, question);
+        }
         let question = match &h {
             Hook::Ask { question, .. } => Some(question.clone()),
             _ => None,
@@ -920,6 +953,59 @@ impl Agents {
         out
     }
 
+    /// "What does the RCM guide say about …": the document in ~/Robin/docs the words name (a card asks when several
+    /// fit), then a read-only Codex run on it. The folder is small: read here.
+    fn doc_ask(&mut self, now: f64, said: &str, question: String) -> Vec<GOut> {
+        let dir = crate::codemap::docs_dir(&self.home);
+        let files = crate::codemap::doc_files(&dir);
+        let found = crate::codemap::doc_match(said, &files);
+        let rec = audit(now, "doc_question", json!({"found": found.len()}));
+        match found.as_slice() {
+            [] => {
+                let text = if files.is_empty() {
+                    "There are no documents in ~/Robin/docs yet. Put a .md or .txt file there.".to_string()
+                } else {
+                    format!("No document in ~/Robin/docs matches {}.", quote(said, 40))
+                };
+                vec![GOut::Send(Outgoing::Card { text, ttl_ms: 6000, error: true }), rec]
+            }
+            [one] => {
+                let mut out = vec![rec];
+                out.extend(self.doc_run(now, dir, one.clone(), question, Gate::default()));
+                out
+            }
+            many => {
+                let files: Vec<String> = many.iter().take(4).cloned().collect();
+                let options = files.iter().map(|f| crate::codemap::doc_title(f).chars().take(20).collect()).collect();
+                let id = self.id();
+                let text = format!("Which document?\n{}", quote(&question, 200));
+                self.set_card(id.clone(), Shown::DocPick { dir, files, question });
+                vec![GOut::Send(Outgoing::ChoiceCard { id, text, yes: String::new(), no: "Cancel".into(), ttl_ms: ASK_TTL_MS, options }), rec]
+            }
+        }
+    }
+
+    /// A question on one document, as a job (docs/JOBS.md): `codex exec` read-only in the documents folder, Robin's
+    /// own Codex home, only that file named; the answer saved in ~/Robin/answers like a hand-off's.
+    fn doc_run(&mut self, now: f64, dir: PathBuf, file: String, question: String, gate: Gate) -> Vec<GOut> {
+        if let Some(o) = self.busy_jobs(now, gate) {
+            return o;
+        }
+        let id = self.id();
+        let answer = self.answer_path(now, &question);
+        let args = vec![
+            "exec".into(), "--sandbox".into(), "read-only".into(), "--skip-git-repo-check".into(), "-o".into(), answer.to_string_lossy().into_owned(),
+            crate::codemap::ask_prompt(&file, &question),
+        ];
+        let label = format!("reading {} for your question", crate::codemap::doc_title(&file));
+        let job = Job {
+            id: id.clone(), agent: Agent::Codex, args, cwd: dir.clone(), mkdir: false, answer_file: answer, robin_codex_home: true, claude_json: false,
+            timeout_ms: JOB_TIMEOUT_MS, track: Some((crate::jobs::Kind::Docask, label)),
+        };
+        self.jobs.push(Running { id, agent: Agent::Codex, session: None, cwd: dir.to_string_lossy().into_owned(), t: now, project: None, doc: Some(file) });
+        vec![GOut::Run(job)]
+    }
+
     /// A job's run was cancelled (jobs.rs killed it): forget it, no card.
     pub fn cancelled(&mut self, id: &str) {
         self.jobs.retain(|j| j.id != id);
@@ -938,6 +1024,8 @@ impl Agents {
         self.scanned_at = Some(now);
         let Some((_, want)) = self.want.take() else { return vec![] };
         match want {
+            // Never scanned for (on_hook answers it at once).
+            Hook::DocAsk { .. } => vec![],
             Hook::Status => {
                 let text = self.status_text(now);
                 vec![GOut::Send(Outgoing::Card { text, ttl_ms: LIST_TTL_MS, error: false }), audit(now, "status", self.counts())]
@@ -1065,6 +1153,10 @@ impl Agents {
                 vec![]
             }
             Shown::Result { .. } => vec![],
+            Shown::DocPick { dir, files, question } => match r.option.filter(|_| r.ok).and_then(|i| files.get(i)) {
+                Some(f) => self.doc_run(now, dir, f.clone(), question, gate),
+                None => vec![],
+            },
         };
         out.extend(self.pump(now, gate));
         out
@@ -1133,7 +1225,7 @@ impl Agents {
         let job = Job { id: id.clone(), agent: s.agent, args, cwd: PathBuf::from(&s.cwd), mkdir: false, answer_file: file, robin_codex_home: false, claude_json: s.agent == Agent::Claude, timeout_ms: JOB_TIMEOUT_MS, track: None };
         let text = format!("Sent to {} in {}. I\u{2019}ll show the reply.", s.agent.name(), s.folder());
         let rec = audit(now, "message_sent", json!({"agent": s.agent.as_str(), "fork": fork, "folder": detail_hash(&s.cwd)}));
-        self.jobs.push(Running { id, agent: s.agent, session: Some(s.id.clone()), cwd: s.cwd.clone(), t: now, project: None });
+        self.jobs.push(Running { id, agent: s.agent, session: Some(s.id.clone()), cwd: s.cwd.clone(), t: now, project: None, doc: None });
         vec![GOut::Run(job), GOut::Send(Outgoing::Card { text, ttl_ms: 4000, error: false }), rec]
     }
 
@@ -1157,7 +1249,7 @@ impl Agents {
         let job = Job { id: id.clone(), agent, args, cwd: project.clone(), mkdir: new, answer_file: file, robin_codex_home: agent == Agent::Codex, claude_json: agent == Agent::Claude, timeout_ms: JOB_TIMEOUT_MS, track: Some((kind, label)) };
         let rec = audit(now, "handoff", json!({"agent": agent.as_str(), "new_project": new, "folder": detail_hash(&project.to_string_lossy())}));
         let cwd = project.to_string_lossy().into_owned();
-        self.jobs.push(Running { id, agent, session: None, cwd, t: now, project: Some(project) });
+        self.jobs.push(Running { id, agent, session: None, cwd, t: now, project: Some(project), doc: None });
         vec![GOut::Run(job), rec]
     }
 
@@ -1167,9 +1259,10 @@ impl Agents {
         let Some(i) = self.jobs.iter().position(|j| j.id == id) else { return vec![] };
         let j = self.jobs.remove(i);
         let place = folder_name(&j.cwd);
-        let name = match (j.session.is_some(), j.agent) {
-            (true, a) => format!("{} in {place}", a.name()),
-            (false, a) => format!("{} ({place})", who(a)),
+        let name = match (&j.doc, j.session.is_some(), j.agent) {
+            (Some(d), _, a) => format!("{} on {}", who(a), crate::codemap::doc_title(d)),
+            (None, true, a) => format!("{} in {place}", a.name()),
+            (None, false, a) => format!("{} ({place})", who(a)),
         };
         let ok = res.as_ref().is_ok_and(|d| !d.text.trim().is_empty());
         let (mut text, file) = match &res {
@@ -1184,7 +1277,12 @@ impl Agents {
         if let Some(p) = &j.project {
             text += &format!("\nProject: {}", short_path(p, &self.home));
         }
-        let mut out = vec![audit(now, "result", json!({"agent": j.agent.as_str(), "ok": ok, "denied": denied, "latency_ms": (now - j.t).round(), "handoff": j.session.is_none()}))];
+        let mut out = vec![audit(now, "result", json!({"agent": j.agent.as_str(), "ok": ok, "denied": denied, "latency_ms": (now - j.t).round(), "handoff": j.session.is_none(), "doc": j.doc.is_some()}))];
+        if let (true, Some(d), Ok(done)) = (ok, &j.doc, &res) {
+            if let Some((start, end)) = crate::codemap::cited_lines(&done.text) {
+                out.push(GOut::DocLines { root: PathBuf::from(&j.cwd), file: d.clone(), start, end });
+            }
+        }
         self.pending.push(Pending::Result { text, file, retried: false });
         out.extend(self.pump(now, gate));
         out
@@ -1953,6 +2051,67 @@ mod tests {
         // A cancelled run is forgotten: its end shows nothing.
         a.cancelled(&job.id);
         assert!(a.on_job_done(9.0, &job.id, Err("killed".into()), FREE).is_empty());
+    }
+
+    #[test]
+    fn document_questions_name_a_document_and_ask_the_rest() {
+        assert_eq!(doc_ask("what does the rcm guide say about claim denials"), Some(("rcm guide".into(), "what does the rcm guide say about claim denials".into())));
+        assert_eq!(doc_ask("according to the handover guide how do i close the month"), Some(("handover guide".into(), "how do i close the month".into())));
+        assert_eq!(doc_ask("according to my onboarding doc who approves leave"), Some(("onboarding doc".into(), "who approves leave".into())));
+        assert_eq!(doc_ask("what does the error say about permissions"), None, "no document word: Look's question");
+        assert_eq!(doc_ask("what does the rcm guide say"), None);
+        assert_eq!(doc_ask("according to the weather it will rain"), None);
+    }
+
+    /// A home with `~/Robin/docs` holding two RCM documents and an onboarding guide (fixtures, not real files).
+    fn docs_home() -> tempfile::TempDir {
+        let h = tempfile::tempdir().unwrap();
+        let d = h.path().join("Robin/docs");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("alfredx-rcm-handover.txt"), (1..=30).map(|i| format!("Line {i}.\n")).collect::<String>()).unwrap();
+        std::fs::write(d.join("rcm-glossary.md"), "Terms.\n").unwrap();
+        std::fs::write(d.join("onboarding_guide.md"), "Step one.\n").unwrap();
+        h
+    }
+
+    #[test]
+    fn a_document_question_is_a_read_only_job_on_that_one_file() {
+        let h = docs_home();
+        let mut a = Agents::new(h.path().to_path_buf());
+        let o = a.on_hook(0.0, Hook::DocAsk { doc: "handover guide".into(), question: "How are denials handled?".into() });
+        let job = run_of(&o);
+        assert_eq!((job.agent, job.cwd.clone(), job.robin_codex_home, job.mkdir), (Agent::Codex, h.path().join("Robin/docs"), true, false));
+        assert_eq!(&job.args[..4], ["exec", "--sandbox", "read-only", "--skip-git-repo-check"]);
+        let prompt = job.args.last().unwrap();
+        assert!(prompt.contains("./alfredx-rcm-handover.txt") && !prompt.contains("rcm-glossary") && prompt.ends_with("Question: How are denials handled?"));
+        assert!(job.answer_file.starts_with(h.path().join("Robin/answers")));
+        assert_eq!(job.track, Some((crate::jobs::Kind::Docask, "reading alfredx rcm handover for your question".into())));
+        let rec = o.iter().find_map(|x| if let GOut::Audit(v) = x { Some(v.to_string()) } else { None }).unwrap();
+        assert!(!rec.contains("handover") && !rec.contains("denials"), "no document or question in records: {rec}");
+        // The answer: a card of at most 400 characters with the full answer to open, and the lines it rests on.
+        let long = format!("{}\nLines: 4-6", "Appeal within 30 days. ".repeat(40));
+        let o = a.on_job_done(9.0, &job.id, Ok(Done { text: long, file: Some(job.answer_file.clone()), denied: 0 }), FREE);
+        let card = sends(&o).into_iter().find_map(|m| if let Outgoing::AmbientCard { text, yes, .. } = m { Some((text, yes)) } else { None }).unwrap();
+        assert!(card.0.starts_with("ChatGPT on alfredx rcm handover answered:") && card.0.chars().count() <= 400 + 60, "{}", card.0);
+        assert_eq!(card.1, "Open full answer");
+        assert!(o.contains(&GOut::DocLines { root: h.path().join("Robin/docs"), file: "alfredx-rcm-handover.txt".into(), start: 4, end: 6 }));
+    }
+
+    #[test]
+    fn a_document_question_asks_which_document_when_several_fit_and_says_when_none_does() {
+        let h = docs_home();
+        let mut a = Agents::new(h.path().to_path_buf());
+        let o = a.on_hook(0.0, Hook::DocAsk { doc: "rcm guide".into(), question: "What is a denial?".into() });
+        assert!(!o.iter().any(|x| matches!(x, GOut::Run(_))));
+        let (id, options) = sends(&o).into_iter().find_map(|m| if let Outgoing::ChoiceCard { id, options, .. } = m { Some((id.clone(), options.clone())) } else { None }).unwrap();
+        assert_eq!(options, vec!["alfredx rcm handover".to_string(), "rcm glossary".to_string()]);
+        let job = run_of(&a.on_choice(1.0, &id, pick(1), FREE));
+        assert!(job.args.last().unwrap().contains("./rcm-glossary.md"));
+        let o = a.on_hook(2.0, Hook::DocAsk { doc: "payroll guide".into(), question: "When is payday?".into() });
+        assert!(card_text(&o).starts_with("No document in ~/Robin/docs matches"));
+        let empty = tempfile::tempdir().unwrap();
+        let o = Agents::new(empty.path().to_path_buf()).on_hook(3.0, Hook::DocAsk { doc: "rcm guide".into(), question: "What is a denial?".into() });
+        assert!(card_text(&o).starts_with("There are no documents in ~/Robin/docs yet"));
     }
 
     #[test]

@@ -642,6 +642,20 @@ impl Engine {
                 return out;
             }
         }
+        // A question on one of the user's documents (agents.rs `doc_ask`, docs/JOBS.md): "Robin, what does the RCM guide
+        // say about …". With the wake word, also during a lesson, whose code panel then shows the lines it rests on.
+        if t.is_final && !u.acted && !u.about_robin && (wake_rest.is_some() || u.wake_follow) {
+            let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
+            if let Some((doc, q)) = crate::agents::doc_ask(&cmd) {
+                u.acted = true;
+                u.for_robin = true;
+                u.final_seen = true;
+                self.idle_at = None;
+                out.push(Out::Agents(crate::agents::Hook::DocAsk { doc, question: crate::hands::raw_goal(&t.text, &q) }));
+                self.close_utt(now, &mut out);
+                return out;
+            }
+        }
         // Teaching mode (teach.rs, docs/TEACH.md): "Robin, teach me …", "quiz me on …", "mock interview for …", "teach me
         // this code", "what should I review?", "forget my progress on …" (wake word). While a lesson runs and is not
         // paused, the next final utterance is the learner's answer, wake word or not, like a task's question; lesson
@@ -2722,6 +2736,19 @@ mod tests {
         e.set_jobs(true);
         assert_eq!(jobs(&e.on_transcript(4000.0, &tr(5, "Robin, what are you working on?", true, Some(4000.0), 4000.0))), vec![J::Status]);
         assert_eq!(jobs(&e.on_transcript(5000.0, &tr(6, "Robin, status.", true, Some(5000.0), 5000.0))), vec![J::Status]);
+    }
+
+    #[test]
+    fn a_question_on_a_document_needs_the_wake_word_and_works_in_a_lesson() {
+        let docq = |o: &[Out]| o.iter().find_map(|x| if let Out::Agents(crate::agents::Hook::DocAsk { doc, question }) = x { Some((doc.clone(), question.clone())) } else { None });
+        let mut e = eng();
+        e.set_teach(crate::teach::Mode::Waiting);
+        let (doc, q) = docq(&e.on_transcript(0.0, &tr(1, "Robin, what does the RCM guide say about claim denials?", true, Some(0.0), 0.0))).expect("a document question");
+        assert_eq!(doc, "rcm guide");
+        assert!(q.contains("RCM guide say about claim denials"), "{q}");
+        let o = e.on_transcript(1000.0, &tr(2, "What does the RCM guide say about claim denials?", true, Some(1000.0), 1000.0));
+        assert!(docq(&o).is_none(), "without the wake word it is the lesson's answer");
+        assert!(teach_hooks(&o).iter().any(|h| matches!(h, crate::teach::Hook::Answer { .. })));
     }
 
     #[test]

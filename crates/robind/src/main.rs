@@ -94,12 +94,13 @@ enum Ev {
 
 /// The code an explain tour is about.
 enum Found {
-    /// Its map is cached for this commit.
-    Ready { root: PathBuf, name: String, map: codemap::Map },
-    /// No map yet: a job makes one. `files`: the job's size; `cache`: where the map goes (None outside git).
-    NeedsMap { root: PathBuf, name: String, files: u32, cache: Option<PathBuf> },
-    /// The words fit several projects: the user picks.
-    Choose(Vec<PathBuf>),
+    /// Its map is cached for this commit (or, for a document, this content). `doc`: a document's file name in `root`.
+    Ready { root: PathBuf, name: String, map: codemap::Map, doc: Option<String> },
+    /// No map yet: a job makes one. `files`: the job's size (a document's lines); `cache`: where the map goes (None
+    /// outside git).
+    NeedsMap { root: PathBuf, name: String, files: u32, cache: Option<PathBuf>, doc: Option<String> },
+    /// The words fit several projects (or documents, `true`): the user picks.
+    Choose(Vec<PathBuf>, bool),
 }
 
 /// A code map takes at most this long.
@@ -161,7 +162,7 @@ struct Brains {
     /// Explain tours: the glance that finds the project in front (its id and deadline), the "which project?" card,
     /// the user's project folders. `eval`: no tours that need code, no jobs.
     explain_glance: Option<(String, f64)>,
-    explain_card: Option<(String, Vec<PathBuf>)>,
+    explain_card: Option<(String, Vec<PathBuf>, bool)>,
     folders: Vec<(PathBuf, bool)>,
     eval: bool,
     ev_tx: mpsc::UnboundedSender<Ev>,
@@ -303,7 +304,7 @@ impl Brains {
                         self.agents.cancelled(&id);
                     }
                 }
-                JOut::Continue(jobs::Then::Tour { root, name }) => self.explain_prepare(root, name),
+                JOut::Continue(jobs::Then::Tour { root, name, doc }) => self.explain_prepare(root, name, doc),
                 JOut::Continue(jobs::Then::Agents) => {}
                 JOut::StartHeavy { goal, kind } => match kind {
                     jobs::Kind::Codemap => res.push(Out::Teach(teach::Hook::Explain { target: teach::Target::Front })),
@@ -351,7 +352,7 @@ impl Brains {
                 let md = std::fs::read_to_string(home.join("Robin/teach.md")).ok();
                 match codemap::robin_repo(std::env::var("ROBIN_REPO").ok().as_deref(), md.as_deref(), std::env::current_exe().ok().as_deref(), &home) {
                     Some(root) => {
-                        self.explain_prepare(root, "robin".into());
+                        self.explain_prepare(root, "robin".into(), None);
                         vec![]
                     }
                     None => vec![TOut::Send(robind::ipc::Outgoing::Card { text: "I couldn\u{2019}t find my own code. Add robin_repo: <folder> to ~/Robin/teach.md.".into(), ttl_ms: 8000, error: true })],
@@ -365,9 +366,24 @@ impl Brains {
                     let found = match codemap::candidates(&name, &folders, &home).as_slice() {
                         [] => Err(format!("I couldn\u{2019}t find a project called {name}.")),
                         [one] => Ok(explain_found(&home, one.clone(), folder_name(one))),
-                        many => Ok(Found::Choose(many.to_vec())),
+                        many => Ok(Found::Choose(many.to_vec(), false)),
                     };
                     let _ = tx.send(Ev::Projects(folders));
+                    let _ = tx.send(Ev::ExplainFound(found));
+                });
+                vec![]
+            }
+            teach::Target::Doc(words) => {
+                let tx = self.ev_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let dir = codemap::docs_dir(&home_dir());
+                    let files = codemap::doc_files(&dir);
+                    let found = match codemap::doc_match(&words, &files).as_slice() {
+                        [] if files.is_empty() => Err("There are no documents in ~/Robin/docs yet. Put a .md or .txt file there.".to_string()),
+                        [] => Err(format!("No document in ~/Robin/docs matches \u{201c}{words}\u{201d}.")),
+                        [one] => Ok(doc_found(&home_dir(), &dir, one)),
+                        many => Ok(Found::Choose(many.iter().map(|f| dir.join(f)).collect(), true)),
+                    };
                     let _ = tx.send(Ev::ExplainFound(found));
                 });
                 vec![]
@@ -390,21 +406,27 @@ impl Brains {
             let found = match codemap::front_root(doc.as_deref(), title.as_deref(), &folders, &home).as_slice() {
                 [] => Err("Which project? Open one of its files, or say \u{201c}Robin, explain the <name> code\u{201d}.".to_string()),
                 [one] => Ok(explain_found(&home, one.clone(), folder_name(one))),
-                many => Ok(Found::Choose(many.to_vec())),
+                many => Ok(Found::Choose(many.to_vec(), false)),
             };
             let _ = tx.send(Ev::ExplainFound(found));
         });
     }
 
-    /// Looks for the cached map of `root` off the loop (the map just made, if it is that one).
-    fn explain_prepare(&mut self, root: PathBuf, name: String) {
-        if let Some((_, map)) = self.last_map.take_if(|(r, _)| *r == root) {
-            let _ = self.ev_tx.send(Ev::ExplainFound(Ok(Found::Ready { root, name, map })));
+    /// Looks for the cached map of `root` (or of the document `doc` in it) off the loop (the map just made, if it is
+    /// that one).
+    fn explain_prepare(&mut self, root: PathBuf, name: String, doc: Option<String>) {
+        let key = doc.as_ref().map_or_else(|| root.clone(), |d| root.join(d));
+        if let Some((_, map)) = self.last_map.take_if(|(r, _)| *r == key) {
+            let _ = self.ev_tx.send(Ev::ExplainFound(Ok(Found::Ready { root, name, map, doc })));
             return;
         }
         let tx = self.ev_tx.clone();
         tokio::task::spawn_blocking(move || {
-            let _ = tx.send(Ev::ExplainFound(Ok(explain_found(&home_dir(), root, name))));
+            let found = match doc {
+                Some(d) => doc_found(&home_dir(), &root, &d),
+                None => explain_found(&home_dir(), root, name),
+            };
+            let _ = tx.send(Ev::ExplainFound(Ok(found)));
         });
     }
 
@@ -412,42 +434,54 @@ impl Brains {
     fn explain_found(&mut self, now: f64, found: Result<Found, String>) -> (Vec<TOut>, Vec<Out>) {
         match found {
             Err(text) => (vec![TOut::Send(robind::ipc::Outgoing::Card { text, ttl_ms: 8000, error: false })], vec![]),
-            Ok(Found::Choose(paths)) => {
+            Ok(Found::Choose(paths, doc)) => {
                 self.next_job += 1;
                 let id = format!("ex.c{}", self.next_job);
-                let options: Vec<String> = paths.iter().map(|p| agents::short_path(p, &home_dir())).collect();
+                let options: Vec<String> = paths
+                    .iter()
+                    .map(|p| if doc { codemap::doc_title(&folder_name(p)).chars().take(20).collect() } else { agents::short_path(p, &home_dir()) })
+                    .collect();
                 let mut t = vec![];
-                if let Some((old, _)) = self.explain_card.replace((id.clone(), paths)) {
+                if let Some((old, _, _)) = self.explain_card.replace((id.clone(), paths, doc)) {
                     t.push(TOut::Send(robind::ipc::Outgoing::DismissChoice { id: old }));
                 }
-                t.push(TOut::Send(robind::ipc::Outgoing::LessonCard { id, text: "Which project should I explain?".into(), yes: String::new(), no: "Cancel".into(), ttl_ms: 60_000, keys: false, input: false, options }));
+                let text = if doc { "Which document should I explain?" } else { "Which project should I explain?" };
+                t.push(TOut::Send(robind::ipc::Outgoing::LessonCard { id, text: text.into(), yes: String::new(), no: "Cancel".into(), ttl_ms: 60_000, keys: false, input: false, options }));
                 (t, vec![])
             }
-            Ok(Found::Ready { root, name, map }) => {
-                eprintln!("robind: explain map cached components={}", map.components.len());
+            Ok(Found::Ready { root, name, map, doc }) => {
+                eprintln!("robind: explain map cached components={} doc={}", map.components.len(), doc.is_some());
                 let voice = !std::fs::read_to_string(home_dir().join("Robin/teach.md")).is_ok_and(|t| teach::voice_off(&t));
-                let prior = self.prior(&teach::topic_key(&format!("the {name} code")), now);
-                (self.teach.start_tour(now, teach::TourSrc::Code { root, name, map, cached: true }, prior, self.front.clone(), voice), vec![])
+                let topic = if doc.is_some() { format!("the {name}") } else { format!("the {name} code") };
+                let prior = self.prior(&teach::topic_key(&topic), now);
+                (self.teach.start_tour(now, teach::TourSrc::Code { root, name, map, cached: true, doc: doc.is_some() }, prior, self.front.clone(), voice), vec![])
             }
-            Ok(Found::NeedsMap { root, name, files, cache }) => (vec![], self.codemap_job(now, root, name, files, cache)),
+            Ok(Found::NeedsMap { root, name, files, cache, doc }) => (vec![], self.codemap_job(now, root, name, files, cache, doc)),
         }
     }
 
     /// Starts a code map job: Codex reads the repository read-only; its map is verified, cached, then the tour starts.
-    fn codemap_job(&mut self, now: f64, root: PathBuf, name: String, files: u32, cache: Option<PathBuf>) -> Vec<Out> {
+    /// With `doc`, a document map: Codex reads that one file in `root` (~/Robin/docs).
+    fn codemap_job(&mut self, now: f64, root: PathBuf, name: String, files: u32, cache: Option<PathBuf>, doc: Option<String>) -> Vec<Out> {
         self.next_job += 1;
         let id = format!("cm{}", self.next_job);
-        let then = jobs::Then::Tour { root: root.clone(), name: name.clone() };
-        let r = self.jobs.start(now, &id, jobs::Kind::Codemap, &format!("reading the {name} code"), files, then, Some(root.to_string_lossy().into_owned()));
+        let key = doc.as_ref().map_or_else(|| root.clone(), |d| root.join(d));
+        let (kind, label) = match &doc {
+            Some(_) => (jobs::Kind::Docmap, format!("reading {name}")),
+            None => (jobs::Kind::Codemap, format!("reading the {name} code")),
+        };
+        let then = jobs::Then::Tour { root: root.clone(), name: name.clone(), doc: doc.clone() };
+        let r = self.jobs.start(now, &id, kind, &label, files, then, Some(key.to_string_lossy().into_owned()));
         let started = self.jobs.get(&id).is_some();
         let res = self.jobs_outs(r);
         if !started {
             return res;
         }
-        eprintln!("robind: codemap {id} start files={files}");
+        eprintln!("robind: codemap {id} start kind={} size={files}", kind.as_str());
         let raw = codemap::cache_dir(&home_dir()).join(format!("{id}-{}.raw", now as u64));
+        let prompt = doc.as_deref().map_or_else(codemap::prompt, codemap::doc_prompt);
         let job = agents::Job {
-            id: id.clone(), agent: agents::Agent::Codex, args: codemap::codex_args(&raw), cwd: root.clone(), mkdir: false, answer_file: raw.clone(),
+            id: id.clone(), agent: agents::Agent::Codex, args: codemap::codex_args(&raw, prompt), cwd: root.clone(), mkdir: false, answer_file: raw.clone(),
             robin_codex_home: true, claude_json: false, timeout_ms: CODEMAP_TIMEOUT_MS, track: None,
         };
         let tx = self.ev_tx.clone();
@@ -464,14 +498,22 @@ impl Brains {
             .await;
             let res = match r {
                 Ok(done) => tokio::task::spawn_blocking(move || {
-                    let v = codemap::verify(&root, &done.text);
+                    let v = match &doc {
+                        Some(d) => codemap::verify_doc(&root, d, &done.text),
+                        None => codemap::verify(&root, &done.text),
+                    };
                     let _ = std::fs::remove_file(&raw);
                     if let (Ok((m, _)), Some(c)) = (&v, &cache) {
-                        if let Err(e) = codemap::save(c, m) {
+                        // A document's map is cached as Codex wrote it and checked again on load.
+                        let saved = match &doc {
+                            Some(_) => codemap::first_object(&done.text).map_or(Ok(()), |o| codemap::save(c, &o)),
+                            None => codemap::save(c, m),
+                        };
+                        if let Err(e) = saved {
                             eprintln!("robind: codemap not cached ({})", e.kind());
                         }
                     }
-                    v.map(|(m, st)| (root, name, m, st))
+                    v.map(|(m, st)| (key, name, m, st))
                 })
                 .await
                 .unwrap_or_else(|_| Err("it could not be checked".into())),
@@ -577,6 +619,7 @@ impl Brains {
                         }
                     });
                 }
+                GOut::DocLines { root, file, start, end } => res.push(Out::Teach(teach::Hook::ShowLines { root, file, start, end })),
                 GOut::OpenFile(p) => {
                     let ok = p.is_file();
                     eprintln!("robind: agents open answer ok={ok}");
@@ -688,10 +731,24 @@ fn explain_found(home: &std::path::Path, root: PathBuf, name: String) -> Found {
     let head = codemap::head(&root);
     let cache = head.as_deref().map(|h| codemap::cache_path(home, &root, h));
     if let Some(map) = cache.as_deref().and_then(|c| codemap::load(c, &root)) {
-        return Found::Ready { root, name, map };
+        return Found::Ready { root, name, map, doc: None };
     }
     let files = codemap::count_files(&root);
-    Found::NeedsMap { root, name, files, cache }
+    Found::NeedsMap { root, name, files, cache, doc: None }
+}
+
+/// Blocking: the map of the document `file` in `dir` (~/Robin/docs) cached for its name and content, else what a
+/// document map job needs (its size in lines).
+fn doc_found(home: &std::path::Path, dir: &std::path::Path, file: &str) -> Found {
+    let root = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let body = codemap::repo_file(&root, file).and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+    let cache = codemap::doc_cache_path(home, file, &body);
+    let name = codemap::doc_title(file);
+    if let Some(map) = codemap::load_doc(&cache, &root, file) {
+        return Found::Ready { root, name, map, doc: Some(file.to_string()) };
+    }
+    let lines = String::from_utf8_lossy(&body).lines().count() as u32;
+    Found::NeedsMap { root, name, files: lines, cache: Some(cache), doc: Some(file.to_string()) }
 }
 
 /// One `robin-hook` connection on the agents socket (`agents::read_events`).
@@ -1478,6 +1535,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 teach::Target::Front => "front",
                                 teach::Target::Named(_) => "named",
                                 teach::Target::Topic(_) => "topic",
+                                teach::Target::Doc(_) => "doc",
                             });
                             b.explain(now, target)
                         }
@@ -1494,6 +1552,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 teach::Hook::Answer { text } => format!("answer words={}", text.split_whitespace().count()),
                                 teach::Hook::Forget { .. } => "forget".into(),
                                 teach::Hook::OpenInEditor { .. } => "open in editor".into(),
+                                teach::Hook::ShowLines { .. } => "show lines".into(),
                                 other => format!("{other:?}").to_lowercase(),
                             });
                             b.teach.on_hook(now, &h)
@@ -1515,6 +1574,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         agents::Hook::Status => "status",
                         agents::Hook::Tell { .. } => "message",
                         agents::Hook::Ask { .. } => "ask",
+                        agents::Hook::DocAsk { .. } => "doc question",
                     });
                     let r = b.agents.on_hook(now_ms(), h);
                     queue.extend(b.agents_outs(r));
@@ -2091,10 +2151,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         b.jobs_outs(r)
                                     }
                                     _ if b.explain_card.as_ref().is_some_and(|c| c.0 == id) => {
-                                        let (_, paths) = b.explain_card.take().unwrap_or_default();
-                                        if let Some(p) = option.filter(|_| ok).and_then(|i| paths.get(i)) {
-                                            let name = folder_name(p);
-                                            b.explain_prepare(p.clone(), name);
+                                        let (_, paths, doc) = b.explain_card.take().unwrap_or_default();
+                                        match option.filter(|_| ok).and_then(|i| paths.get(i)) {
+                                            Some(p) if doc => {
+                                                let (dir, file) = (p.parent().map(PathBuf::from).unwrap_or_default(), folder_name(p));
+                                                b.explain_prepare(dir, codemap::doc_title(&file), Some(file));
+                                            }
+                                            Some(p) => {
+                                                let name = folder_name(p);
+                                                b.explain_prepare(p.clone(), name, None);
+                                            }
+                                            None => {}
                                         }
                                         vec![]
                                     }

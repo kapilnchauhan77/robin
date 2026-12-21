@@ -31,6 +31,10 @@ pub enum Kind {
     Research,
     /// "Ask ChatGPT …", "ask Claude …".
     Handoff,
+    /// Codex reads one document in ~/Robin/docs and returns its map (codemap.rs `doc_prompt`).
+    Docmap,
+    /// "What does the RCM guide say about …": Codex answers from one document.
+    Docask,
 }
 
 impl Kind {
@@ -39,6 +43,8 @@ impl Kind {
             Kind::Codemap => "codemap",
             Kind::Research => "research",
             Kind::Handoff => "handoff",
+            Kind::Docmap => "docmap",
+            Kind::Docask => "docask",
         }
     }
     pub fn parse(s: &str) -> Option<Kind> {
@@ -46,6 +52,8 @@ impl Kind {
             "codemap" => Some(Kind::Codemap),
             "research" => Some(Kind::Research),
             "handoff" => Some(Kind::Handoff),
+            "docmap" => Some(Kind::Docmap),
+            "docask" => Some(Kind::Docask),
             _ => None,
         }
     }
@@ -55,7 +63,8 @@ impl Kind {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Then {
     /// Start the explain tour of this repository (its map is in the cache now). `name`: the repo as the card says it.
-    Tour { root: PathBuf, name: String },
+    /// `doc`: a document's file name in `root` (~/Robin/docs) for a document tour.
+    Tour { root: PathBuf, name: String, doc: Option<String> },
     /// A hand-off: agents.rs shows the answer on its own card.
     Agents,
 }
@@ -156,23 +165,29 @@ pub enum JOut {
     DoHere(Here),
 }
 
-/// A size bucket for the ETA history: by files for a code map, one bucket for the rest.
+/// A size bucket for the ETA history: by files for a code map, by lines for a document, one bucket for the rest.
 pub fn size_bucket(kind: Kind, files: u32) -> u8 {
     match (kind, files) {
         (Kind::Codemap, 0..=99) => 0,
         (Kind::Codemap, 100..=499) => 1,
         (Kind::Codemap, 500..=1999) => 2,
         (Kind::Codemap, _) => 3,
+        (Kind::Docmap | Kind::Docask, 0..=299) => 0,
+        (Kind::Docmap | Kind::Docask, 300..=999) => 1,
+        (Kind::Docmap | Kind::Docask, _) => 2,
         _ => 0,
     }
 }
 
-/// The ETA with no history: a code map takes 90 s plus 15 s per 100 files, at most 10 minutes.
+/// The ETA with no history: a code map takes 90 s plus 15 s per 100 files, at most 10 minutes; a document map 60 s
+/// plus 10 s per 100 lines, at most 5 minutes; a question on a document 40 s plus 3 s per 100 lines, at most 2.
 pub fn default_eta_ms(kind: Kind, files: u32) -> f64 {
     match kind {
         Kind::Codemap => (90_000.0 + 15_000.0 * (files as f64 / 100.0)).min(600_000.0),
         Kind::Research => 180_000.0,
         Kind::Handoff => 120_000.0,
+        Kind::Docmap => (60_000.0 + 10_000.0 * (files as f64 / 100.0)).min(300_000.0),
+        Kind::Docask => (40_000.0 + 3_000.0 * (files as f64 / 100.0)).min(120_000.0),
     }
 }
 
@@ -326,8 +341,9 @@ impl Jobs {
         if self.eval {
             return Some("Jobs are off during an eval run.".into());
         }
-        if kind == Kind::Codemap && key.is_some() && self.jobs.iter().any(|j| j.kind == Kind::Codemap && j.key.as_deref() == key) {
-            return Some("I\u{2019}m already reading that code. Say \u{201c}Robin, how\u{2019}s the job going?\u{201d}".into());
+        if matches!(kind, Kind::Codemap | Kind::Docmap) && key.is_some() && self.jobs.iter().any(|j| j.kind == kind && j.key.as_deref() == key) {
+            let what = if kind == Kind::Docmap { "document" } else { "code" };
+            return Some(format!("I\u{2019}m already reading that {what}. Say \u{201c}Robin, how\u{2019}s the job going?\u{201d}"));
         }
         (self.jobs.len() >= MAX_JOBS).then(|| format!("I\u{2019}m already running {MAX_JOBS} jobs. Say \u{201c}Robin, how\u{2019}s the job going?\u{201d} or wait for one to finish."))
     }
@@ -385,11 +401,11 @@ impl Jobs {
             self.save();
         }
         match (ok, j.then) {
-            (true, Then::Tour { root, name }) if busy => {
+            (true, Then::Tour { root, name, doc }) if busy => {
                 self.next += 1;
                 let cid = format!("jb.r{}", self.next);
-                let text = format!("The code map of {name} is ready. Start now?");
-                self.ready = Some((cid.clone(), Then::Tour { root, name }));
+                let text = if doc.is_some() { format!("The map of {name} is ready. Start now?") } else { format!("The code map of {name} is ready. Start now?") };
+                self.ready = Some((cid.clone(), Then::Tour { root, name, doc }));
                 out.push(JOut::Send(Outgoing::AmbientCard { id: cid, text, yes: "Start".into(), no: "Later".into(), ttl_ms: ASK_TTL_MS, keys: false }));
             }
             (true, then @ Then::Tour { .. }) => out.push(JOut::Continue(then)),
@@ -631,7 +647,7 @@ mod tests {
     }
 
     fn tour() -> Then {
-        Then::Tour { root: "/r/robin".into(), name: "robin".into() }
+        Then::Tour { root: "/r/robin".into(), name: "robin".into(), doc: None }
     }
 
     #[test]
@@ -663,6 +679,27 @@ mod tests {
         j.start(0.0, "x", Kind::Handoff, "asking ChatGPT", 0, Then::Agents, None);
         j.finish(10.0, "x", false, Some("no"), false);
         assert_eq!(j.eta(Kind::Handoff, 0), 120_000.0);
+    }
+
+    #[test]
+    fn document_jobs_have_their_own_eta_ready_card_and_one_map_per_document() {
+        let mut j = Jobs::new(None);
+        assert_eq!(j.eta(Kind::Docmap, 0), 60_000.0);
+        assert_eq!(j.eta(Kind::Docmap, 600), 120_000.0, "60 s plus 10 s per 100 lines");
+        assert_eq!(j.eta(Kind::Docmap, 100_000), 300_000.0, "capped at 5 min");
+        assert_eq!(j.eta(Kind::Docask, 600), 58_000.0);
+        assert_eq!(j.eta(Kind::Docask, 100_000), 120_000.0, "capped at 2 min");
+        assert_eq!((size_bucket(Kind::Docmap, 250), size_bucket(Kind::Docmap, 600), size_bucket(Kind::Docask, 5000)), (0, 1, 2));
+        assert_eq!(Kind::parse(Kind::Docmap.as_str()), Some(Kind::Docmap));
+        assert_eq!(Kind::parse(Kind::Docask.as_str()), Some(Kind::Docask));
+        let doc = Then::Tour { root: "/h/Robin/docs".into(), name: "alfredx rcm handover".into(), doc: Some("alfredx-rcm-handover.txt".into()) };
+        let o = j.start(0.0, "dm1", Kind::Docmap, "reading alfredx rcm handover", 400, doc.clone(), Some("/h/Robin/docs/alfredx-rcm-handover.txt".into()));
+        assert_eq!(cards(&o), vec!["This needs a deeper look, so I\u{2019}ve started a job: reading alfredx rcm handover. About 2 min."]);
+        let o = j.start(1.0, "dm2", Kind::Docmap, "reading alfredx rcm handover", 400, doc.clone(), Some("/h/Robin/docs/alfredx-rcm-handover.txt".into()));
+        assert_eq!(cards(&o), vec!["I\u{2019}m already reading that document. Say \u{201c}Robin, how\u{2019}s the job going?\u{201d}"]);
+        let o = j.finish(10.0, "dm1", true, None, true);
+        assert_eq!(cards(&o), vec!["The map of alfredx rcm handover is ready. Start now?"]);
+        assert_eq!(j.on_choice(20.0, &card_id(&o), true, None), vec![JOut::Continue(doc)]);
     }
 
     #[test]

@@ -1,0 +1,106 @@
+# Personal history schema for robin-history (docs/HISTORY.md). Every fact OA keeps carries its source.
+entity_types:
+  - name: Agent
+    description: A person or an organisation (abstract parent).
+    properties:
+      name: { type: string, required: true }
+    keys: [name]
+  - name: Work
+    description: A project or a repository (abstract parent).
+    properties:
+      name: { type: string, required: true }
+    keys: [name]
+  - name: Happening
+    description: A meeting or an event at a point in time (abstract parent).
+    properties:
+      name: { type: string, required: true }
+      date: { type: date }
+    keys: [name]
+  - name: Person
+    subclass_of: Agent
+    description: A human being the user knows, works with, or writes about, including the user.
+    properties:
+      name: { type: string, required: true }
+      email: { type: string }
+      role: { type: string }
+    keys: [name]
+  - name: Organisation
+    subclass_of: Agent
+    description: A company, employer, client, school, team or community.
+    synonyms: [Organization, Company, Employer, Client]
+    properties:
+      name: { type: string, required: true }
+      kind: { type: string }
+    keys: [name]
+  - name: Project
+    subclass_of: Work
+    description: A piece of work, product, initiative or side project with a goal.
+    synonyms: [Product, Initiative]
+    properties:
+      name: { type: string, required: true }
+      status: { type: string }
+      summary: { type: string }
+    keys: [name]
+  - name: Repo
+    subclass_of: Work
+    description: A git repository.
+    synonyms: [Repository]
+    properties:
+      name: { type: string, required: true }
+      remote_url: { type: string }
+      default_branch: { type: string }
+      branches: { type: string }
+      first_commit: { type: date }
+      last_commit: { type: date }
+      commit_count: { type: integer }
+    keys: [name]
+  - name: Meeting
+    subclass_of: Happening
+    description: A meeting, call or conversation held at a specific time.
+    properties:
+      name: { type: string, required: true }
+      date: { type: date }
+    keys: [name]
+  - name: Event
+    subclass_of: Happening
+    description: Something that happened or is scheduled on a date (milestone, launch, move, birthday, reminder).
+    synonyms: [Milestone]
+    properties:
+      name: { type: string, required: true }
+      date: { type: date }
+    keys: [name]
+  - name: Place
+    description: A city, country, office or other location.
+    synonyms: [Location, City]
+    properties:
+      name: { type: string, required: true }
+    keys: [name]
+  - name: Topic
+    description: A subject, skill, technology, language or field of knowledge.
+    synonyms: [Skill, Technology, Interest]
+    properties:
+      name: { type: string, required: true }
+    keys: [name]
+relation_types:
+  - { name: WORKS_WITH, source: Person, target: Person, cardinality: many_to_many, description: "Colleagues or collaborators on the same work." }
+  - { name: KNOWS, source: Person, target: Person, cardinality: many_to_many, description: "Personal acquaintance, friend or family." }
+  - { name: WORKS_AT, source: Person, target: Organisation, cardinality: many_to_many, description: "Employment, contract or membership." }
+  - { name: OWNS, source: Agent, target: Work, cardinality: many_to_many, description: "Founded, leads or owns a project or repo." }
+  - { name: CONTRIBUTES_TO, source: Person, target: Project, cardinality: many_to_many, description: "Works on a project." }
+  - name: COMMITS_TO
+    source: Person
+    target: Repo
+    cardinality: many_to_many
+    description: Authored commits in a git repo.
+    properties:
+      commits: { type: integer }
+      since: { type: date }
+      until: { type: date }
+  - { name: ATTENDED, source: Person, target: Happening, cardinality: many_to_many }
+  - { name: ABOUT, source: Happening, target: Work, cardinality: many_to_many, description: "A meeting or event concerns a project or repo." }
+  - { name: PART_OF, source: Repo, target: Project, cardinality: many_to_many, description: "The repo holds code of the project." }
+  - { name: USES, source: Work, target: Topic, cardinality: many_to_many, description: "A project or repo uses a technology or concerns a topic." }
+  - { name: HAPPENED_AT, source: Happening, target: Place, cardinality: many_to_many }
+  - { name: LIVES_IN, source: Person, target: Place, cardinality: many_to_many }
+  - { name: INTERESTED_IN, source: Person, target: Topic, cardinality: many_to_many }
+  - { name: LEARNING, source: Person, target: Topic, cardinality: many_to_many }

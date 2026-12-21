@@ -27,6 +27,8 @@ pub mod monitor;
 pub mod guide;
 pub mod teach;
 pub mod contacts;
+pub mod history;
+pub mod history_build;
 pub mod agents;
 pub mod agent_hooks;
 pub mod remote;

@@ -159,7 +159,7 @@ fn key(name: &str, app: &str) -> (String, String) {
     (normalize(name), app.to_string())
 }
 
-fn date(t: i64) -> String {
+pub(crate) fn date(t: i64) -> String {
     // Days since 1970-01-01 to a civil date (UTC), Howard Hinnant's algorithm.
     let z = day(t) + 719_468;
     let era = z.div_euclid(146_097);
@@ -233,9 +233,7 @@ impl Contacts {
     /// `graph.json`'s Person names. A missing or broken file reads as empty.
     pub fn open(dir: PathBuf) -> Self {
         let mut c = Contacts { dir, rows: BTreeMap::new(), known: vec![], forgotten: vec![], dirty: false, last_write: None };
-        if let Ok(f) = fs::read_to_string(c.dir.join("forgotten.json")) {
-            c.forgotten = serde_json::from_str(&f).unwrap_or_default();
-        }
+        c.forgotten = crate::history::read_forgotten(&c.dir);
         if let Ok(text) = fs::read_to_string(c.dir.join("interactions.jsonl")) {
             for v in text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
                 let (Some(name), Some(kind), Some(app), Some(t)) =
@@ -391,6 +389,13 @@ impl Contacts {
         out
     }
 
+    /// When the user last talked with `name`, for the history card: "Last talked 2026-12-21 in Slack."
+    pub fn last_talked(&self, name: &str) -> Option<String> {
+        let n = normalize(name);
+        let r = self.rows.values().filter(|r| normalize(&r.name) == n || normalize(&r.name).split_whitespace().next() == Some(n.as_str())).max_by_key(|r| r.last_seen)?;
+        Some(format!("Last talked {} in {}.", date(r.last_seen), r.app))
+    }
+
     /// A remembered name for the forget card: its stored spelling and where it came from ("seen in Slack and
     /// WhatsApp", "from your notes in graph.json").
     pub fn find(&self, name: &str) -> Option<(String, String)> {
@@ -416,17 +421,7 @@ impl Contacts {
         self.rows.retain(|(k, _), _| *k != n);
         let removed = before - self.rows.len();
         self.known.retain(|k| *k != n);
-        if !self.forgotten.contains(&n) {
-            self.forgotten.push(n.clone());
-        }
-        private_dir(&self.dir)?;
-        let tmp = self.dir.join(".forgotten.json.tmp");
-        {
-            let mut f = open_private(&tmp, false)?;
-            f.write_all(serde_json::to_string(&self.forgotten).unwrap_or_default().as_bytes())?;
-            f.sync_all()?;
-        }
-        fs::rename(&tmp, self.dir.join("forgotten.json"))?;
+        self.forgotten = crate::history::add_forgotten(&self.dir, &n)?;
         let path = self.dir.join("interactions.jsonl");
         if let Ok(text) = fs::read_to_string(&path) {
             let keep: String = text
@@ -533,6 +528,8 @@ mod tests {
         assert_eq!(l.len(), 2);
         assert!(l[0].starts_with("Prashant (person) in Slack") && l[0].contains("on 2 days"), "{l:?}");
         assert!(c2.names().contains(&"prashant".to_string()));
+        assert!(c2.last_talked("Prashant").is_some_and(|l| l.starts_with("Last talked 2025-12-22 in WhatsApp")), "{:?}", c2.last_talked("prashant"));
+        assert_eq!(c2.last_talked("Kunal"), None);
         // Private: the folder 0700, the files 0600.
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);

@@ -1,0 +1,1190 @@
+//! `robin-history refresh` (docs/HISTORY.md): rebuilds `~/Robin/history/graph.json` from the user's sources.
+//!
+//! - Obsidian notes (`vault`, default `/Volumes/Elements/OBSIDIAN`; `Attachments` and dot folders skipped) go through
+//!   Ontology Anything (OA, pinned in `tools/history/OA_COMMIT`, built by `tools/history/setup.sh`) and the local shim
+//!   (`tools/history/shim.py`) to gpt-6.1-terra on the user's Codex sign-in. Each note's result is cached by a hash
+//!   of its text, so only new and changed notes reach the model. A deleted note drops its facts. An unmounted vault
+//!   keeps the last results.
+//! - Calendar (holiday calendars skipped), Contacts (names, organisations, titles and e-mail, never phone numbers),
+//!   git repos under `repos` (names, remotes without credentials, branches, authors, dates and commit counts) and Hex
+//!   meeting titles, times and attendees are read here, offline: they never reach a model. Hex text reaches the model
+//!   only when `~/Robin/history.md` says `hex: model`. A source that cannot be read keeps its last result.
+//!
+//! One run at a time (a lock file). Output is written whole and renamed into place: graph.json (0600, the previous one
+//! kept as graph.prev.json), held.json, graph.mermaid, SUMMARY.md and status.json (counts only).
+use crate::history::{self, apply_forgotten, cleanup, counts, link, write_private, Entity, Graph, Me, Prov, Relation};
+use crate::apps::normalize;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// The OA schema and the shim, built into the binary (written to a private run folder for each run).
+pub const SCHEMA: &str = include_str!("../../../tools/history/history.schema.yaml");
+pub const SHIM: &str = include_str!("../../../tools/history/shim.py");
+/// The OA commit `tools/history/setup.sh` builds; part of each note's cache key.
+pub const OA_COMMIT: &str = include_str!("../../../tools/history/OA_COMMIT");
+pub const LABEL: &str = "com.robin.history";
+/// The nightly run: 03:30 local time.
+pub const AT: (i64, i64) = (3, 30);
+
+/// Where things live.
+#[derive(Debug, Clone)]
+pub struct Paths {
+    /// `~/Robin/history`: the outputs.
+    pub out: PathBuf,
+    /// `~/Robin/history/cache`: per-note results and the last result of each source.
+    pub cache: PathBuf,
+    /// `~/Robin/history.md`: the settings.
+    pub config: PathBuf,
+    /// `~/Library/Application Support/Robin/bin/oa`.
+    pub oa: PathBuf,
+    pub home: PathBuf,
+}
+
+impl Paths {
+    pub fn for_home(home: &Path) -> Paths {
+        let out = home.join("Robin/history");
+        Paths { cache: out.join("cache"), out, config: home.join("Robin/history.md"), oa: home.join("Library/Application Support/Robin/bin/oa"), home: home.to_path_buf() }
+    }
+}
+
+/// `~/Robin/history.md`, one `key: value` per line (any other line is ignored).
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub vault: PathBuf,
+    pub repos: PathBuf,
+    /// `hex: model`: meeting text goes to the model. Default off: titles, times and attendees only, offline.
+    pub hex_model: bool,
+    pub me: Me,
+}
+
+pub fn read_config(text: &str, home: &Path, git_name: Option<String>, git_email: Option<String>) -> Config {
+    let mut kv = HashMap::new();
+    for l in text.lines() {
+        let l = l.trim().trim_start_matches(['-', '*']).trim();
+        if let Some((k, v)) = l.split_once(':') {
+            kv.insert(k.trim().to_lowercase(), v.trim().to_string());
+        }
+    }
+    let path = |k: &str, d: &str| {
+        let v = kv.get(k).filter(|v| !v.is_empty()).cloned().unwrap_or_else(|| d.to_string());
+        match v.strip_prefix("~/") {
+            Some(rest) => home.join(rest),
+            None => PathBuf::from(v),
+        }
+    };
+    let mut emails: Vec<String> = kv.get("emails").map(|v| v.split([',', ' ']).filter(|e| e.contains('@')).map(|e| e.trim().to_lowercase()).collect()).unwrap_or_default();
+    if let Some(e) = git_email.filter(|e| e.contains('@')) {
+        if !emails.contains(&e.to_lowercase()) {
+            emails.push(e.to_lowercase());
+        }
+    }
+    Config {
+        vault: path("vault", "/Volumes/Elements/OBSIDIAN"),
+        repos: path("repos", "~/Desktop/open"),
+        hex_model: kv.get("hex").is_some_and(|v| v.eq_ignore_ascii_case("model")),
+        me: Me { name: kv.get("me").cloned().or(git_name).unwrap_or_default(), emails },
+    }
+}
+
+/// One source's result: entities, relations and what OA held back.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Part {
+    pub graph: Graph,
+    #[serde(default)]
+    pub held: Vec<Value>,
+    /// Items read (notes, repos, events, cards, meetings).
+    #[serde(default)]
+    pub items: usize,
+    /// Model calls this part cost when it was made.
+    #[serde(default)]
+    pub ai_calls: u64,
+}
+
+/// The run lock: held while the value lives (flock on an open file, released when the process ends however it ends).
+pub struct Lock(#[allow(dead_code)] fs::File);
+
+/// Takes the lock at `path`, or None when another run holds it.
+pub fn lock(path: &Path) -> std::io::Result<Option<Lock>> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(path)?;
+    // SAFETY: flock on a descriptor we own; it changes no memory.
+    let r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    Ok((r == 0).then_some(Lock(f)))
+}
+
+fn sha(parts: &[&str]) -> String {
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update(p.as_bytes());
+        h.update([0u8]);
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `[[Note|shown]]` reads as `shown`, `[[Note]]` and `![[Note]]` as `Note`. Lines stay where they were.
+pub fn unwrap_links(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("[[") {
+        let Some(j) = rest[i + 2..].find("]]") else { break };
+        let inner = &rest[i + 2..i + 2 + j];
+        if inner.contains('\n') {
+            out.push_str(&rest[..i + 2]);
+            rest = &rest[i + 2..];
+            continue;
+        }
+        let head = rest[..i].strip_suffix('!').unwrap_or(&rest[..i]);
+        out.push_str(head);
+        let shown = inner.rsplit('|').next().unwrap_or(inner);
+        out.push_str(shown.split('#').next().filter(|s| !s.is_empty()).unwrap_or(shown));
+        rest = &rest[i + 2 + j + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The vault's notes: `.md` files, not under `Attachments` or a dot folder, as (path in the vault, text).
+pub fn scan_vault(vault: &Path) -> Option<Vec<(String, String)>> {
+    if !vault.is_dir() {
+        return None;
+    }
+    let mut out = vec![];
+    let mut stack = vec![vault.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Ok(ft) = e.file_type() else { continue };
+            if name.starts_with('.') || ft.is_symlink() {
+                continue;
+            }
+            let p = e.path();
+            if ft.is_dir() {
+                if !(d == vault && name == "Attachments") {
+                    stack.push(p);
+                }
+            } else if name.ends_with(".md") {
+                if let (Ok(t), Ok(rel)) = (fs::read_to_string(&p), p.strip_prefix(vault)) {
+                    out.push((rel.to_string_lossy().into_owned(), t));
+                }
+            }
+        }
+    }
+    out.sort();
+    Some(out)
+}
+
+fn line_of(text: &str, char_start: u64) -> u64 {
+    text.chars().take(char_start as usize).filter(|c| *c == '\n').count() as u64 + 1
+}
+
+fn provs(v: &Value, label: &str, text: &str) -> Vec<Prov> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| Prov {
+            source: label.to_string(),
+            line: p["line"].as_u64().or_else(|| p["char_start"].as_u64().map(|c| line_of(text, c))),
+            evidence: p["evidence"].as_str().map(|e| e.chars().take(300).collect()),
+        })
+        .collect()
+}
+
+/// One file's OA `property_graph` as a part: ids made unique by `label`, provenance as `label` and a line.
+pub fn oa_part(label: &str, text: &str, onto: &Value) -> Part {
+    let mut g = Graph::default();
+    let pid = |id: &str| format!("{label}#{id}");
+    for e in onto["entities"].as_array().into_iter().flatten() {
+        let props = e["properties"].as_object().cloned().unwrap_or_default();
+        let name = match &props.get("name") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(a)) => a.first().and_then(Value::as_str).unwrap_or_default().to_string(),
+            _ => e["id"].as_str().unwrap_or_default().to_string(),
+        };
+        g.entities.push(Entity {
+            id: pid(e["id"].as_str().unwrap_or_default()),
+            kind: e["type"].as_str().unwrap_or_default().to_string(),
+            name,
+            properties: props.into_iter().filter(|(k, _)| k != "name").collect(),
+            aliases: e["aliases"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect(),
+            origins: vec!["notes".into()],
+            provenance: provs(&e["provenance"], label, text),
+        });
+    }
+    for r in onto["relations"].as_array().into_iter().flatten() {
+        g.relations.push(Relation {
+            id: pid(r["id"].as_str().unwrap_or_default()),
+            kind: r["type"].as_str().unwrap_or_default().to_string(),
+            source_id: pid(r["source_id"].as_str().unwrap_or_default()),
+            target_id: pid(r["target_id"].as_str().unwrap_or_default()),
+            properties: r["properties"].as_object().cloned().unwrap_or_default(),
+            provenance: provs(&r["provenance"], label, text),
+        });
+    }
+    let held = onto["held"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|h| {
+            let mut h = h.clone();
+            if let Some(cs) = h["provenance"]["char_start"].as_u64() {
+                h["provenance"]["line"] = line_of(text, cs).into();
+            }
+            h["provenance"]["file"] = label.into();
+            h
+        })
+        .collect();
+    Part { graph: g, held, items: 1, ai_calls: onto["meta"]["ai_calls"].as_u64().unwrap_or(0) }
+}
+
+/// What happened to the notes (or Hex texts) in one run.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct NoteStats {
+    pub total: usize,
+    /// Sent to the model this run (new or changed, and extracted).
+    pub to_model: usize,
+    pub reused: usize,
+    /// The model failed on them: the last result is kept when there is one, and they are tried again next run.
+    pub failed: usize,
+    pub deleted: usize,
+    /// The folder was not there (an unmounted disk): every last result is kept.
+    pub unavailable: bool,
+    pub ai_calls: u64,
+}
+
+/// Extracts notes: (path, text) in, (path, OA graph or error) out.
+pub type Extract<'a> = dyn FnMut(&[(String, String)]) -> Vec<(String, Result<Value, String>)> + 'a;
+
+fn read_json<T: for<'de> Deserialize<'de>>(p: &Path) -> Option<T> {
+    fs::read_to_string(p).ok().and_then(|t| serde_json::from_str(&t).ok())
+}
+
+/// The incremental step for one set of texts (`name`: `notes` or `hex`). `texts` None: the folder is not there, so
+/// the last results stand. Otherwise a text whose key (`salt`, path and text) has a cached result reuses it, the rest go
+/// to `extract` in one batch, a path that is gone drops out, and cached results no path uses are deleted.
+pub fn incremental(cache: &Path, name: &str, prefix: &str, texts: Option<Vec<(String, String)>>, salt: &str, extract: &mut Extract) -> std::io::Result<(Vec<Part>, NoteStats)> {
+    let dir = cache.join(name);
+    history::private_dir(&dir)?;
+    let manifest_path = cache.join(format!("{name}.json"));
+    let prev: BTreeMap<String, String> = read_json(&manifest_path).unwrap_or_default();
+    let load = |key: &str| read_json::<Part>(&dir.join(format!("{key}.json")));
+    let mut st = NoteStats::default();
+    let Some(texts) = texts else {
+        st.unavailable = true;
+        let parts: Vec<Part> = prev.values().filter_map(|k| load(k)).collect();
+        st.total = parts.len();
+        st.reused = parts.len();
+        return Ok((parts, st));
+    };
+    st.total = texts.len();
+    let mut manifest = BTreeMap::new();
+    let mut parts = vec![];
+    let mut todo = vec![];
+    let mut keys = HashMap::new();
+    for (rel, raw) in &texts {
+        let text = unwrap_links(raw);
+        let key = sha(&[salt, rel, &text]);
+        if let Some(p) = load(&key) {
+            st.reused += 1;
+            parts.push(p);
+            manifest.insert(rel.clone(), key);
+        } else if text.trim().is_empty() {
+            let p = Part { items: 1, ..Default::default() };
+            write_private(&dir.join(format!("{key}.json")), serde_json::to_string(&p).unwrap_or_default().as_bytes())?;
+            parts.push(p);
+            manifest.insert(rel.clone(), key);
+        } else {
+            keys.insert(rel.clone(), (key, text.clone()));
+            todo.push((rel.clone(), text));
+        }
+    }
+    let results = if todo.is_empty() { vec![] } else { extract(&todo) };
+    let mut answered = HashSet::new();
+    for (rel, res) in results {
+        let Some((key, text)) = keys.get(&rel) else { continue };
+        answered.insert(rel.clone());
+        match res {
+            Ok(onto) => {
+                let p = oa_part(&format!("{prefix}{rel}"), text, &onto);
+                st.to_model += 1;
+                st.ai_calls += p.ai_calls;
+                write_private(&dir.join(format!("{key}.json")), serde_json::to_string(&p).unwrap_or_default().as_bytes())?;
+                parts.push(p);
+                manifest.insert(rel, key.clone());
+            }
+            Err(_) => {
+                answered.remove(&rel);
+            }
+        }
+    }
+    for (rel, _) in &todo {
+        if answered.contains(rel) {
+            continue;
+        }
+        st.failed += 1;
+        if let Some((k, p)) = prev.get(rel).and_then(|k| load(k).map(|p| (k.clone(), p))) {
+            parts.push(p);
+            manifest.insert(rel.clone(), k);
+        }
+    }
+    let now: HashSet<&String> = texts.iter().map(|(r, _)| r).collect();
+    st.deleted = prev.keys().filter(|r| !now.contains(r)).count();
+    write_private(&manifest_path, serde_json::to_string_pretty(&manifest).unwrap_or_default().as_bytes())?;
+    let used: HashSet<String> = manifest.values().map(|k| format!("{k}.json")).collect();
+    for e in fs::read_dir(&dir)?.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.ends_with(".json") && !used.contains(&n) {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+    Ok((parts, st))
+}
+
+/// Joins every part into one graph: ids stay unique, and entities of one type that share a name, an alias or (for
+/// people) an e-mail address become one. Offline sources sort first, so their name and properties win.
+pub fn combine(parts: Vec<Part>) -> (Graph, Vec<Value>) {
+    let mut g = Graph::default();
+    let mut held = vec![];
+    for (i, p) in parts.into_iter().enumerate() {
+        let pre = |id: &str| format!("{i}:{id}");
+        // One source may give one id twice (a place two events share, an author in two repos): one entity.
+        let mut at: HashMap<String, usize> = HashMap::new();
+        for mut e in p.graph.entities {
+            e.id = pre(&e.id);
+            match at.get(&e.id) {
+                Some(&k) => {
+                    let first = &mut g.entities[k];
+                    for a in e.aliases.into_iter().chain((e.name != first.name).then_some(e.name)) {
+                        if !first.aliases.contains(&a) {
+                            first.aliases.push(a);
+                        }
+                    }
+                    for pr in e.provenance {
+                        if !first.provenance.contains(&pr) {
+                            first.provenance.push(pr);
+                        }
+                    }
+                }
+                None => {
+                    at.insert(e.id.clone(), g.entities.len());
+                    g.entities.push(e);
+                }
+            }
+        }
+        for mut r in p.graph.relations {
+            r.id = pre(&r.id);
+            r.source_id = pre(&r.source_id);
+            r.target_id = pre(&r.target_id);
+            g.relations.push(r);
+        }
+        held.extend(p.held);
+    }
+    let key = |e: &Entity| {
+        let mut k: Vec<String> = e.keys().into_iter().map(|n| format!("{}|{n}", e.kind)).collect();
+        if let Some(m) = e.properties.get("email").and_then(Value::as_str).filter(|_| e.kind == "Person") {
+            k.push(format!("email|{}", m.to_lowercase()));
+        }
+        k
+    };
+    link(&mut g, key, |e| (!e.origins.iter().any(|o| o == "structured"), std::cmp::Reverse(e.provenance.len())));
+    // Short ids, stable within a run.
+    let ids: HashMap<String, String> = g.entities.iter().enumerate().map(|(i, e)| (e.id.clone(), format!("n{i}"))).collect();
+    for e in g.entities.iter_mut() {
+        e.id = ids[&e.id].clone();
+    }
+    g.relations.retain(|r| ids.contains_key(&r.source_id) && ids.contains_key(&r.target_id));
+    for (i, r) in g.relations.iter_mut().enumerate() {
+        r.id = format!("e{i}");
+        r.source_id = ids[&r.source_id].clone();
+        r.target_id = ids[&r.target_id].clone();
+    }
+    (g, held)
+}
+
+// ---- offline sources ----
+
+fn structured(kind: &str, name: &str, source: &str, evidence: &str) -> Entity {
+    Entity {
+        id: format!("{kind}:{}", normalize(name)),
+        kind: kind.into(),
+        name: name.trim().to_string(),
+        origins: vec!["structured".into()],
+        provenance: vec![Prov { source: source.into(), line: None, evidence: Some(evidence.chars().take(200).collect()) }],
+        ..Default::default()
+    }
+}
+
+fn props(v: Value) -> Map<String, Value> {
+    v.as_object().cloned().unwrap_or_default()
+}
+
+/// `https://user:token@host/x` reads as `https://host/x`.
+pub fn strip_userinfo(url: &str) -> String {
+    match (url.find("://"), url.find('@')) {
+        (Some(s), Some(a)) if a > s && !url[s + 3..a].contains('/') => format!("{}{}", &url[..s + 3], &url[a + 1..]),
+        _ => url.to_string(),
+    }
+}
+
+/// One repo's authors from `git log` lines (`name\temail\tYYYY-MM-DD`): one Person per e-mail address (named as most
+/// of its commits are), with every commit counted. Bots are left out.
+pub fn git_authors(repo: &str, log: &str) -> (Vec<Entity>, Vec<Relation>) {
+    let mut by: BTreeMap<String, (HashMap<String, usize>, Vec<String>)> = BTreeMap::new();
+    for l in log.lines() {
+        let mut f = l.split('\t');
+        let (Some(n), Some(e), Some(d)) = (f.next(), f.next(), f.next()) else { continue };
+        if n.to_lowercase().contains("bot") || e.to_lowercase().contains("bot") || n.trim().is_empty() {
+            continue;
+        }
+        let a = by.entry(e.trim().to_lowercase()).or_default();
+        *a.0.entry(n.trim().to_string()).or_default() += 1;
+        a.1.push(d.trim().to_string());
+    }
+    let src = format!("git {repo}");
+    let mut ents = vec![];
+    let mut rels = vec![];
+    for (email, (names, mut dates)) in by {
+        let mut ns: Vec<(&String, &usize)> = names.iter().collect();
+        // A full name ("Sourav Dey") over a handle ("Souravdey777"), then the one most commits use.
+        ns.sort_by(|a, b| b.0.contains(' ').cmp(&a.0.contains(' ')).then(b.1.cmp(a.1)).then(a.0.cmp(b.0)));
+        let name = ns[0].0.clone();
+        dates.sort();
+        let mut p = structured("Person", &name, &src, &format!("author {name}"));
+        p.id = format!("Person:{email}");
+        p.properties = props(json!({"email": email}));
+        p.aliases = ns.iter().skip(1).map(|(n, _)| (*n).clone()).collect();
+        rels.push(Relation {
+            id: format!("commits:{email}:{repo}"),
+            kind: "COMMITS_TO".into(),
+            source_id: p.id.clone(),
+            target_id: format!("Repo:{}", normalize(repo)),
+            properties: props(json!({"commits": dates.len(), "since": dates[0], "until": dates[dates.len() - 1]})),
+            provenance: vec![Prov { source: src.clone(), line: None, evidence: Some(format!("{name}: {} commits", dates.len())) }],
+        });
+        ents.push(p);
+    }
+    (ents, rels)
+}
+
+fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    let o = Command::new("git").arg("-C").arg(dir).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// Every git repo directly under `root`: structure and authors only, never file contents or diffs.
+pub fn git_part(root: &Path) -> Result<Part, String> {
+    let rd = fs::read_dir(root).map_err(|e| format!("repos_unreadable:{:?}", e.kind()))?;
+    let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.join(".git").exists()).collect();
+    dirs.sort();
+    let mut part = Part::default();
+    for d in dirs {
+        let name = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let Some(log) = git(&d, &["log", "--all", "--format=%an%x09%ae%x09%ad", "--date=short"]) else { continue };
+        let mut dates: Vec<&str> = log.lines().filter_map(|l| l.rsplit('\t').next()).collect();
+        dates.sort();
+        let remotes: Vec<String> = {
+            let mut r: Vec<String> = git(&d, &["remote", "-v"]).unwrap_or_default().lines().filter_map(|l| l.split_whitespace().nth(1)).map(strip_userinfo).collect();
+            r.sort();
+            r.dedup();
+            r
+        };
+        let branches = git(&d, &["branch", "--format=%(refname:short)"]).unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut repo = structured("Repo", &name, &format!("git {name}"), &format!("repo {name}"));
+        repo.properties = props(json!({
+            "remote_url": remotes.join(" "), "default_branch": git(&d, &["symbolic-ref", "--short", "HEAD"]).unwrap_or_default().trim(),
+            "branches": branches, "first_commit": dates.first(), "last_commit": dates.last(), "commit_count": dates.len(),
+        }));
+        let (ents, rels) = git_authors(&name, &log);
+        part.graph.entities.push(repo);
+        part.graph.entities.extend(ents);
+        part.graph.relations.extend(rels);
+        part.items += 1;
+    }
+    Ok(part)
+}
+
+/// Copies a SQLite database and its WAL files into `tmp` and opens the copy read-only (Apple's file is never locked).
+fn open_copy(db: &Path, tmp: &Path) -> Result<rusqlite::Connection, String> {
+    history::private_dir(tmp).map_err(|e| format!("tmp:{:?}", e.kind()))?;
+    let name = db.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    fs::copy(db, tmp.join(&name)).map_err(|e| format!("copy:{:?}", e.kind()))?;
+    for ext in ["-wal", "-shm"] {
+        let side = PathBuf::from(format!("{}{ext}", db.display()));
+        if side.exists() {
+            let _ = fs::copy(&side, tmp.join(format!("{name}{ext}")));
+        }
+    }
+    rusqlite::Connection::open_with_flags(tmp.join(&name), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|_| "open".to_string())
+}
+
+/// Calendar items of every calendar but holiday ones: the title, the date and the place.
+pub fn calendar_part(db: &Path, tmp: &Path) -> Result<Part, String> {
+    let c = open_copy(db, tmp)?;
+    let mut st = c
+        .prepare(
+            "select i.summary, i.start_date, l.title from CalendarItem i join Calendar c on i.calendar_id=c.ROWID left join Location l on i.location_id=l.ROWID
+             where c.title not like '%Holiday%' and coalesce(trim(i.summary),'')!='' and i.summary!='New Event'",
+        )
+        .map_err(|_| "calendar_query".to_string())?;
+    let rows = st
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?, r.get::<_, Option<String>>(2)?)))
+        .map_err(|_| "calendar_query".to_string())?;
+    let mut part = Part::default();
+    let mut seen = HashSet::new();
+    for (summary, start, loc) in rows.flatten() {
+        let date = start.map(|s| crate::contacts::date(s as i64 + 978_307_200));
+        if !seen.insert((summary.clone(), date.clone())) {
+            continue;
+        }
+        let mut e = structured("Event", &summary, "macOS Calendar", &summary);
+        e.id = format!("Event:{}:{}", normalize(&summary), date.clone().unwrap_or_default());
+        if let Some(d) = &date {
+            e.properties = props(json!({"date": d}));
+        }
+        if let Some(l) = loc.filter(|l| !l.trim().is_empty() && l.chars().count() <= 80) {
+            let pl = structured("Place", &l, "macOS Calendar", &l);
+            part.graph.relations.push(Relation {
+                id: format!("at:{}", e.id),
+                kind: "HAPPENED_AT".into(),
+                source_id: e.id.clone(),
+                target_id: pl.id.clone(),
+                properties: Map::new(),
+                provenance: vec![Prov { source: "macOS Calendar".into(), line: None, evidence: Some(format!("{summary} at {l}")) }],
+            });
+            part.graph.entities.push(pl);
+        }
+        part.graph.entities.push(e);
+        part.items += 1;
+    }
+    Ok(part)
+}
+
+/// Contact cards: the name, organisation, job title and e-mail addresses. Never phone numbers or anything else.
+pub fn contacts_part(base: &Path, tmp: &Path) -> Result<Part, String> {
+    let mut dbs = vec![base.join("AddressBook-v22.abcddb")];
+    if let Ok(rd) = fs::read_dir(base.join("Sources")) {
+        dbs.extend(rd.flatten().map(|e| e.path().join("AddressBook-v22.abcddb")).filter(|p| p.exists()));
+    }
+    let mut part = Part::default();
+    let mut seen = HashSet::new();
+    let mut opened = 0;
+    for (i, db) in dbs.iter().enumerate() {
+        let Ok(c) = open_copy(db, &tmp.join(format!("ab{i}"))) else { continue };
+        opened += 1;
+        let Ok(mut st) = c.prepare("select Z_PK, ZFIRSTNAME, ZLASTNAME, ZORGANIZATION, ZJOBTITLE from ZABCDRECORD where ZFIRSTNAME is not null or ZLASTNAME is not null or ZORGANIZATION is not null") else { continue };
+        let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?))) else { continue };
+        for (pk, first, last, org, title) in rows.flatten() {
+            let full = [first, last].into_iter().flatten().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+            if !seen.insert((full.clone(), org.clone())) {
+                continue;
+            }
+            let emails: Vec<String> = c
+                .prepare("select ZADDRESS from ZABCDEMAILADDRESS where ZOWNER=?")
+                .and_then(|mut s| s.query_map([pk], |r| r.get::<_, Option<String>>(0)).map(|r| r.flatten().flatten().map(|e| e.to_lowercase()).collect()))
+                .unwrap_or_default();
+            let org = org.filter(|o| !o.trim().is_empty());
+            let org_e = org.as_ref().map(|o| structured("Organisation", o, "macOS Contacts", &format!("ORG:{o}")));
+            if full.is_empty() {
+                if let Some(o) = org_e {
+                    part.graph.entities.push(o);
+                    part.items += 1;
+                }
+                continue;
+            }
+            let mut p = structured("Person", &full, "macOS Contacts", &format!("FN:{full}"));
+            p.id = format!("Person:card:{i}:{pk}");
+            let mut pr = Map::new();
+            if let Some(e) = emails.first() {
+                pr.insert("email".into(), e.clone().into());
+            }
+            if let Some(t) = title.filter(|t| !t.trim().is_empty()) {
+                pr.insert("role".into(), t.into());
+            }
+            p.properties = pr;
+            p.aliases = emails.iter().skip(1).cloned().collect();
+            if let Some(o) = org_e {
+                part.graph.relations.push(Relation {
+                    id: format!("works:{}", p.id),
+                    kind: "WORKS_AT".into(),
+                    source_id: p.id.clone(),
+                    target_id: o.id.clone(),
+                    properties: Map::new(),
+                    provenance: vec![Prov { source: "macOS Contacts".into(), line: None, evidence: Some(format!("FN:{full} ORG:{}", o.name)) }],
+                });
+                part.graph.entities.push(o);
+            }
+            part.graph.entities.push(p);
+            part.items += 1;
+        }
+    }
+    if opened == 0 {
+        return Err("contacts_unreadable".into());
+    }
+    Ok(part)
+}
+
+fn str_of<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| v.get(*k).and_then(Value::as_str)).filter(|s| !s.trim().is_empty())
+}
+
+/// Hex meetings from `hex meetings list --json`: each a Meeting (title and date) and its attendees, offline.
+pub fn hex_meetings(list: &Value) -> Part {
+    let mut part = Part::default();
+    for m in list["meetings"].as_array().into_iter().flatten() {
+        let Some(title) = str_of(m, &["title", "name"]) else { continue };
+        let date = str_of(m, &["started_at", "start", "date", "created_at"]).map(|d| d.chars().take(10).collect::<String>());
+        let id = str_of(m, &["id"]).unwrap_or(title);
+        let mut e = structured("Meeting", title, "Hex meetings", title);
+        e.id = format!("Meeting:hex:{id}");
+        if let Some(d) = &date {
+            e.properties = props(json!({"date": d}));
+        }
+        for a in m.get("attendees").or_else(|| m.get("participants")).and_then(Value::as_array).into_iter().flatten() {
+            let Some(n) = a.as_str().or_else(|| str_of(a, &["name"])) else { continue };
+            let p = structured("Person", n, "Hex meetings", &format!("{title}: {n}"));
+            part.graph.relations.push(Relation {
+                id: format!("att:{id}:{}", p.id),
+                kind: "ATTENDED".into(),
+                source_id: p.id.clone(),
+                target_id: e.id.clone(),
+                properties: Map::new(),
+                provenance: vec![Prov { source: "Hex meetings".into(), line: None, evidence: Some(format!("{title}: {n}")) }],
+            });
+            part.graph.entities.push(p);
+        }
+        part.graph.entities.push(e);
+        part.items += 1;
+    }
+    part
+}
+
+/// `hex` on PATH or in the usual places (never launched: only its read-only `meetings` commands run).
+pub fn find_hex() -> Option<PathBuf> {
+    let dirs = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();
+    dirs.into_iter().chain(["/opt/homebrew/bin".into(), "/usr/local/bin".into()]).map(|d| d.join("hex")).find(|p| p.is_file())
+}
+
+fn run_json(bin: &Path, args: &[&str]) -> Result<Value, String> {
+    let o = Command::new(bin).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().map_err(|e| format!("spawn:{:?}", e.kind()))?;
+    if !o.status.success() {
+        return Err("exit".into());
+    }
+    serde_json::from_slice(&o.stdout).map_err(|_| "json".into())
+}
+
+// ---- the model step: OA through the shim ----
+
+/// `python3` on PATH, else the system one.
+fn find_python() -> PathBuf {
+    let dirs = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();
+    dirs.into_iter().map(|d| d.join("python3")).find(|p| p.is_file()).unwrap_or_else(|| "/usr/bin/python3".into())
+}
+
+struct Kill(std::process::Child);
+impl Drop for Kill {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Runs OA once over `notes` (written into a private run folder) with the shim answering its model calls. Neither
+/// OA's nor the shim's output is kept: only results and error codes come back.
+pub fn run_oa(oa: &Path, run: &Path, shim_cache: &Path, notes: &[(String, String)]) -> Vec<(String, Result<Value, String>)> {
+    let fail = |e: &str| notes.iter().map(|(r, _)| (r.clone(), Err(e.to_string()))).collect::<Vec<_>>();
+    if !oa.is_file() {
+        return fail("oa_missing");
+    }
+    let _ = fs::remove_dir_all(run);
+    let dir = run.join("in");
+    if history::private_dir(&dir).is_err() || history::private_dir(shim_cache).is_err() {
+        return fail("run_dir");
+    }
+    let mut names = HashMap::new();
+    for (i, (rel, text)) in notes.iter().enumerate() {
+        let f = format!("n{i:05}.txt");
+        if write_private(&dir.join(&f), text.as_bytes()).is_err() {
+            return fail("run_dir");
+        }
+        names.insert(f, rel.clone());
+    }
+    let mut tok = [0u8; 24];
+    if getrandom::fill(&mut tok).is_err() {
+        return fail("random");
+    }
+    let token: String = tok.iter().map(|b| format!("{b:02x}")).collect();
+    let (shim, schema, port_file, out) = (run.join("shim.py"), run.join("history.schema.yaml"), run.join("port"), run.join("out.jsonl"));
+    if write_private(&shim, SHIM.as_bytes()).is_err() || write_private(&schema, SCHEMA.as_bytes()).is_err() {
+        return fail("run_dir");
+    }
+    let shim_proc = Command::new(find_python())
+        .arg("-I")
+        .arg(&shim)
+        .env("SHIM_TOKEN", &token)
+        .env("SHIM_PORT_FILE", &port_file)
+        .env("SHIM_CACHE", shim_cache)
+        .env("SHIM_CWD", run)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(shim_proc) = shim_proc else { return fail("shim_spawn") };
+    let _shim = Kill(shim_proc);
+    let t = Instant::now();
+    let port = loop {
+        if let Some(p) = fs::read_to_string(&port_file).ok().and_then(|s| s.trim().parse::<u16>().ok()) {
+            break p;
+        }
+        if t.elapsed() > Duration::from_secs(20) {
+            return fail("shim_start");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let toml = format!(
+        "[limits]\nmax_concurrent_ai_calls = 3\nmax_concurrent_requests = 3\nmax_concurrent_jobs = 3\n\n[provider]\ndefault_provider = \"shim\"\n\n\
+         [provider.openrouter]\nbase_url = \"http://127.0.0.1:9/disabled\"\napi_key_env = \"OA_NO_OPENROUTER_KEY\"\ndecisions_enabled = false\n\n\
+         [[providers]]\nname = \"shim\"\nkind = \"openai_compatible\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\napi_key_env = \"SHIM_TOKEN\"\n\
+         text_model = \"gpt-6.1-terra\"\ntimeout_secs = 300\nmax_retries = 1\n"
+    );
+    if write_private(&run.join("oa.toml"), toml.as_bytes()).is_err() {
+        return fail("run_dir");
+    }
+    let status = Command::new(oa)
+        .args(["extract"])
+        .arg(&dir)
+        .arg("-s")
+        .arg(&schema)
+        .args(["-m", "strict", "--provider", "shim", "-o"])
+        .arg(&out)
+        .env("ONTOLOGY_CONFIG", run.join("oa.toml"))
+        .env("SHIM_TOKEN", &token)
+        .env_remove("OPENROUTER_API_KEY")
+        .current_dir(run)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if status.is_err() {
+        return fail("oa_spawn");
+    }
+    let mut got: HashMap<String, Result<Value, String>> = HashMap::new();
+    for l in fs::read_to_string(&out).unwrap_or_default().lines() {
+        let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
+        let file = v["file"].as_str().unwrap_or_default().rsplit('/').next().unwrap_or_default().to_string();
+        let Some(rel) = names.get(&file) else { continue };
+        let r = if v["ontology"].is_object() { Ok(v["ontology"].clone()) } else { Err("oa_error".to_string()) };
+        got.insert(rel.clone(), r);
+    }
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_file(&out);
+    notes.iter().map(|(rel, _)| (rel.clone(), got.remove(rel).unwrap_or_else(|| Err("no_result".into())))).collect()
+}
+
+// ---- the run ----
+
+/// One source's state in a run.
+fn source(cache: &Path, name: &str, r: Result<Part, String>) -> (Part, String) {
+    let path = cache.join(format!("source-{name}.json"));
+    match r {
+        Ok(p) => {
+            let _ = write_private(&path, serde_json::to_string(&p).unwrap_or_default().as_bytes());
+            (p, "ok".into())
+        }
+        Err(e) => match read_json::<Part>(&path) {
+            Some(p) => (p, format!("kept last ({e})")),
+            None => (Part::default(), format!("failed ({e})")),
+        },
+    }
+}
+
+fn degree(g: &Graph) -> HashMap<&str, usize> {
+    let mut d = HashMap::new();
+    for r in &g.relations {
+        *d.entry(r.source_id.as_str()).or_default() += 1;
+        *d.entry(r.target_id.as_str()).or_default() += 1;
+    }
+    d
+}
+
+/// The 40 best-connected nodes and the relations between them.
+pub fn mermaid(g: &Graph) -> String {
+    let d = degree(g);
+    let mut top: Vec<&Entity> = g.entities.iter().filter(|e| d.contains_key(e.id.as_str())).collect();
+    top.sort_by_key(|e| (std::cmp::Reverse(d[e.id.as_str()]), e.id.clone()));
+    top.truncate(40);
+    let ids: HashSet<&str> = top.iter().map(|e| e.id.as_str()).collect();
+    let esc = |s: &str| s.replace('"', "'");
+    let mut s = String::from("graph LR\n");
+    for e in &top {
+        s += &format!("  {}[\"{}<br/><i>{}</i>\"]\n", e.id, esc(&e.name), e.kind);
+    }
+    for r in g.relations.iter().filter(|r| ids.contains(r.source_id.as_str()) && ids.contains(r.target_id.as_str())) {
+        s += &format!("  {} -->|\"{}\"| {}\n", r.source_id, r.kind, r.target_id);
+    }
+    s
+}
+
+fn fmt_types(v: &Value) -> String {
+    let mut t: Vec<(String, i64)> = v["types"].as_object().into_iter().flatten().map(|(k, n)| (k.clone(), n.as_i64().unwrap_or(0))).collect();
+    t.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    t.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", ")
+}
+
+/// SUMMARY.md from the run's status and the graph.
+pub fn summary(status: &Value, g: &Graph) -> String {
+    let d = degree(g);
+    let top = |t: &str| {
+        let mut v: Vec<&Entity> = g.entities.iter().filter(|e| e.kind == t && d.contains_key(e.id.as_str())).collect();
+        v.sort_by_key(|e| (std::cmp::Reverse(d[e.id.as_str()]), e.name.clone()));
+        v.iter().take(8).map(|e| format!("{} ({})", e.name, d[e.id.as_str()])).collect::<Vec<_>>().join(", ")
+    };
+    let mut rt: BTreeMap<&str, usize> = BTreeMap::new();
+    for r in &g.relations {
+        *rt.entry(r.kind.as_str()).or_default() += 1;
+    }
+    let mut rts: Vec<(&str, usize)> = rt.into_iter().collect();
+    rts.sort_by_key(|r| std::cmp::Reverse(r.1));
+    let iso = g.entities.iter().filter(|e| !d.contains_key(e.id.as_str())).count();
+    let s = &status["sources"];
+    let n = &status["notes"];
+    let row = |name: &str, how: &str, k: &str| format!("| {name} | {how} | {} | {} |\n", s[k]["state"].as_str().unwrap_or("-"), s[k]["items"]);
+    format!(
+        "# History graph\n\nBuilt by `robin-history refresh` on {} in {} s ({}). Every entity and relation in `graph.json` carries its source and line. \
+         `held.json` lists what Ontology Anything refused to keep. `graph.mermaid` draws the 40 best-connected nodes. Details: docs/HISTORY.md in the Robin repo.\n\n\
+         ## Sources\n\n| Source | Read by | State | Items |\n| --- | --- | --- | --- |\n{}{}{}{}{}\n\
+         Notes this run: {} in the vault, {} sent to the model ({} model calls), {} reused from the cache, {} failed (kept their last result), {} deleted.\n\n\
+         ## Counts\n\n- Before cleanup: {} entities, {} relations.\n- After cleanup: {} entities ({}), {} relations ({}).\n- Cleanup: {} of the user's own addresses and names joined the user, {} names under two types merged, {} one-note topics with no relation dropped, {} forgotten names removed.\n\
+         - Held back: {}.\n- Entities with no relation: {} of {}.\n\n## Top nodes by degree\n\n- People: {}\n- Organisations: {}\n- Projects: {}\n- Repos: {}\n",
+        status["finished"].as_str().unwrap_or(""),
+        status["ms"].as_u64().unwrap_or(0) / 1000,
+        if status["ok"] == true { "ok" } else { "with failures" },
+        row("Obsidian vault", "gpt-6.1-terra through Codex (changed notes only)", "notes"),
+        row("Git repos", "offline", "git"),
+        row("macOS Calendar", "offline", "calendar"),
+        row("macOS Contacts", "offline", "contacts"),
+        row("Hex meetings", if status["hex_model"] == true { "titles offline, text through the model" } else { "offline (titles, times, attendees)" }, "hex"),
+        n["total"], n["to_model"], n["ai_calls"], n["reused"], n["failed"], n["deleted"],
+        status["before"]["entities"], status["before"]["relations"],
+        g.entities.len(), fmt_types(&counts(g)), g.relations.len(), rts.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", "),
+        status["cleanup"]["user_aliases"], status["cleanup"]["cross_type_merged"], status["cleanup"]["topics_dropped"], status["forgotten"],
+        status["held"], iso, g.entities.len(),
+        top("Person"), top("Organisation"), top("Project"), top("Repo"),
+    )
+}
+
+/// The ISO time (local, with its offset) of unix seconds `t`.
+pub fn iso(t: i64) -> String {
+    let off = crate::proactive::local_offset_secs(t) as i64;
+    let l = t + off;
+    let (h, m, s) = (l.rem_euclid(86_400) / 3600, l.rem_euclid(3600) / 60, l.rem_euclid(60));
+    format!("{}T{h:02}:{m:02}:{s:02}{}{:02}:{:02}", crate::contacts::date(l), if off < 0 { '-' } else { '+' }, off.abs() / 3600, off.abs() % 3600 / 60)
+}
+
+/// The next 03:30 local time after unix seconds `now`.
+pub fn next_run(now: i64) -> i64 {
+    let off = crate::proactive::local_offset_secs(now) as i64;
+    let local = now + off;
+    let at = local - local.rem_euclid(86_400) + AT.0 * 3600 + AT.1 * 60;
+    (if at > local { at } else { at + 86_400 }) - off
+}
+
+/// A full run. Returns the status written to status.json.
+pub fn refresh(paths: &Paths, cfg: &Config, extract: &mut Extract) -> Result<Value, String> {
+    let t0 = Instant::now();
+    let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    history::private_dir(&paths.out).map_err(|e| format!("out_dir:{:?}", e.kind()))?;
+    history::private_dir(&paths.cache).map_err(|e| format!("cache_dir:{:?}", e.kind()))?;
+    let Some(_lock) = lock(&paths.out.join(".refresh.lock")).map_err(|e| format!("lock:{:?}", e.kind()))? else {
+        return Err("already_running".into());
+    };
+    let tmp = paths.cache.join("tmp");
+    let mut parts = vec![];
+    let mut sources = Map::new();
+    let mut add = |name: &str, (p, state): (Part, String), parts: &mut Vec<Part>| {
+        sources.insert(name.into(), json!({"state": state, "items": p.items}));
+        parts.push(p);
+    };
+    add("git", source(&paths.cache, "git", git_part(&cfg.repos)), &mut parts);
+    let cal = paths.home.join("Library/Group Containers/group.com.apple.calendar/Calendar.sqlitedb");
+    add("calendar", source(&paths.cache, "calendar", calendar_part(&cal, &tmp.join("cal"))), &mut parts);
+    add("contacts", source(&paths.cache, "contacts", contacts_part(&paths.home.join("Library/Application Support/AddressBook"), &tmp.join("ab"))), &mut parts);
+    let _ = fs::remove_dir_all(&tmp);
+    let salt = format!("{}|{}", OA_COMMIT.trim(), sha(&[SCHEMA]));
+    // Hex: titles, times and attendees offline; the text only with `hex: model`.
+    let mut hex_stats = None;
+    match find_hex() {
+        None => add("hex", (Part::default(), "absent".into()), &mut parts),
+        Some(hex) => {
+            let listed = run_json(&hex, &["meetings", "list", "--json"]);
+            let texts = match (&listed, cfg.hex_model) {
+                (Ok(l), true) => Some(
+                    l["meetings"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|m| {
+                            let id = str_of(m, &["id"])?;
+                            let v = run_json(&hex, &["meetings", "show", id, "--json"]).ok()?;
+                            let text = ["transcript", "notes", "summary"].iter().filter_map(|k| str_of(&v, &[k])).collect::<Vec<_>>().join("\n\n");
+                            Some((id.to_string(), text))
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            };
+            add("hex", source(&paths.cache, "hex", listed.map(|l| hex_meetings(&l))), &mut parts);
+            if cfg.hex_model {
+                let (p, st) = incremental(&paths.cache, "hex", "hex/", texts, &salt, extract).map_err(|e| format!("hex_cache:{:?}", e.kind()))?;
+                parts.extend(p);
+                hex_stats = Some(st);
+            }
+        }
+    }
+    let (note_parts, notes) = incremental(&paths.cache, "notes", "obsidian/", scan_vault(&cfg.vault), &salt, extract).map_err(|e| format!("notes_cache:{:?}", e.kind()))?;
+    sources.insert("notes".into(), json!({"state": if notes.unavailable { "vault not mounted: kept last results" } else { "ok" }, "items": notes.total}));
+    parts.extend(note_parts);
+    let (mut g, held) = combine(parts);
+    let before = counts(&g);
+    let cleaned = cleanup(&mut g, &cfg.me);
+    let forgotten = apply_forgotten(&mut g, &history::read_forgotten(&paths.out));
+    g.meta = json!({"contract": "robin-history/1", "built_by": format!("robin-history, ontology-anything {} (grounded_v17, strict)", OA_COMMIT.trim().chars().take(12).collect::<String>()), "schema": "history.schema.yaml"});
+    let mut by_reason: BTreeMap<String, usize> = BTreeMap::new();
+    for h in &held {
+        *by_reason.entry(h["reason"].as_str().unwrap_or("other").to_string()).or_default() += 1;
+    }
+    let finished = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let failed = notes.failed + hex_stats.as_ref().map_or(0, |h| h.failed);
+    let status = json!({
+        "started": iso(started), "finished": iso(finished), "started_unix": started, "ms": t0.elapsed().as_millis() as u64,
+        "ok": failed == 0, "sources": sources, "notes": notes, "hex": hex_stats, "hex_model": cfg.hex_model,
+        "before": before, "after": counts(&g), "cleanup": cleaned, "forgotten": forgotten, "held": held.len(),
+    });
+    // Outputs: the previous graph is kept, then each file is written whole and renamed in; graph.json last.
+    let gp = paths.out.join("graph.json");
+    if let Ok(prev) = fs::read(&gp) {
+        write_private(&paths.out.join("graph.prev.json"), &prev).map_err(|e| format!("write:{:?}", e.kind()))?;
+    }
+    let w = |name: &str, bytes: &[u8]| write_private(&paths.out.join(name), bytes).map_err(|e| format!("write:{:?}", e.kind()));
+    w("held.json", serde_json::to_string_pretty(&json!({"count": held.len(), "by_reason": by_reason, "held": held})).unwrap_or_default().as_bytes())?;
+    w("graph.mermaid", mermaid(&g).as_bytes())?;
+    w("SUMMARY.md", summary(&status, &g).as_bytes())?;
+    w("graph.json", serde_json::to_string_pretty(&g).unwrap_or_default().as_bytes())?;
+    w("status.json", serde_json::to_string_pretty(&status).unwrap_or_default().as_bytes())?;
+    Ok(status)
+}
+
+/// The last run's status (status.json), if any.
+pub fn read_status(out: &Path) -> Option<Value> {
+    read_json(&out.join("status.json"))
+}
+
+/// The refresh card's estimate: the last run's length in whole minutes (at least 1), or None before the first run.
+pub fn eta_min(out: &Path) -> Option<u64> {
+    read_status(out).and_then(|s| s["ms"].as_u64()).map(|ms| ms.div_ceil(60_000).max(1))
+}
+
+/// The launchd agent: 03:30 daily, never at login, low priority.
+pub fn plist(exe: &Path, home: &Path, path_env: &str) -> String {
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let log = home.join("Robin/history/refresh.log");
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{LABEL}</string>
+  <key>ProgramArguments</key>
+  <array><string>{}</string><string>refresh</string><string>--scheduled</string></array>
+  <key>StartCalendarInterval</key>
+  <dict><key>Hour</key><integer>{}</integer><key>Minute</key><integer>{}</integer></dict>
+  <key>RunAtLoad</key><false/>
+  <key>Nice</key><integer>10</integer>
+  <key>ProcessType</key><string>Background</string>
+  <key>LowPriorityIO</key><true/>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>{}</string><key>HOME</key><string>{}</string></dict>
+  <key>StandardOutPath</key><string>{}</string>
+  <key>StandardErrorPath</key><string>{}</string>
+</dict>
+</plist>
+"#,
+        esc(&exe.to_string_lossy()),
+        AT.0,
+        AT.1,
+        esc(path_env),
+        esc(&home.to_string_lossy()),
+        esc(&log.to_string_lossy()),
+        esc(&log.to_string_lossy()),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn onto(names: &[(&str, &str)]) -> Value {
+        json!({
+            "entities": names.iter().enumerate().map(|(i, (t, n))| json!({"id": format!("e{i}"), "type": t, "properties": {"name": n},
+                "provenance": [{"char_start": 8, "evidence": n}]})).collect::<Vec<_>>(),
+            "relations": [{"id": "r0", "type": "WORKS_AT", "source_id": "e0", "target_id": "e1", "provenance": [{"char_start": 8}]}],
+            "held": [{"reason": "evidence_not_found", "provenance": {"char_start": 0}}],
+            "meta": {"ai_calls": 2},
+        })
+    }
+
+    #[test]
+    fn links_unwrap_and_lines_stay() {
+        assert_eq!(unwrap_links("see [[People/Asha Rao|Asha]] and [[Procys]]\n![[pic.png]] [[Note#Part]]"), "see Asha and Procys\npic.png Note");
+        assert_eq!(unwrap_links("a [[broken\nlink]] b"), "a [[broken\nlink]] b");
+        assert_eq!(line_of("# T\n\nAsha", 5), 3);
+    }
+
+    #[test]
+    fn only_new_and_changed_notes_reach_the_model_and_deleted_ones_drop() {
+        let d = tempfile::tempdir().unwrap();
+        let cache = d.path().join("cache");
+        let calls: std::cell::RefCell<Vec<Vec<String>>> = Default::default();
+        let mut fake = |notes: &[(String, String)]| {
+            calls.borrow_mut().push(notes.iter().map(|(r, _)| r.clone()).collect());
+            notes.iter().map(|(r, t)| (r.clone(), if t.contains("FAIL") { Err("model".to_string()) } else { Ok(onto(&[("Person", "Asha Rao"), ("Organisation", r)])) })).collect()
+        };
+        let v1 = vec![("a.md".to_string(), "# A\n\nAsha works at A".to_string()), ("b.md".into(), "# B\n\nAsha works at B".into()), ("empty.md".into(), "  \n".into())];
+        let (parts, st) = incremental(&cache, "notes", "obsidian/", Some(v1.clone()), "s", &mut fake).unwrap();
+        assert_eq!((st.total, st.to_model, st.reused, st.failed, st.ai_calls), (3, 2, 0, 0, 4));
+        assert_eq!(parts.len(), 3);
+        let a = parts.iter().find(|p| p.graph.entities.iter().any(|e| e.provenance.iter().any(|p| p.source == "obsidian/a.md"))).unwrap();
+        assert_eq!(a.graph.entities[0].provenance[0], Prov { source: "obsidian/a.md".into(), line: Some(3), evidence: Some("Asha Rao".into()) });
+        // Nothing changed: no model call at all.
+        let (_, st) = incremental(&cache, "notes", "obsidian/", Some(v1.clone()), "s", &mut fake).unwrap();
+        assert_eq!((st.to_model, st.reused), (0, 3));
+        // b changes, a is deleted, c is new, d fails: only b, c and d go to the model.
+        let v2 = vec![("b.md".to_string(), "# B\n\nAsha works at B now".to_string()), ("c.md".into(), "# C".into()), ("empty.md".into(), "  \n".into()), ("d.md".into(), "FAIL".into())];
+        let (parts, st) = incremental(&cache, "notes", "obsidian/", Some(v2.clone()), "s", &mut fake).unwrap();
+        assert_eq!((st.to_model, st.reused, st.failed, st.deleted), (2, 1, 1, 1));
+        assert!(!parts.iter().any(|p| p.graph.entities.iter().any(|e| e.provenance.iter().any(|p| p.source == "obsidian/a.md"))), "a's facts are gone");
+        assert_eq!(calls.borrow().len(), 2);
+        assert_eq!(calls.borrow()[1], vec!["b.md", "c.md", "d.md"]);
+        // The vault is unmounted: the last results stand, nothing is sent.
+        let (parts, st) = incremental(&cache, "notes", "obsidian/", None, "s", &mut fake).unwrap();
+        assert!(st.unavailable && st.to_model == 0);
+        assert_eq!(parts.len(), 3, "b, c and the empty note");
+        // d still fails; a changed salt (new OA or schema) re-extracts everything.
+        let (_, st) = incremental(&cache, "notes", "obsidian/", Some(v2.clone()), "s", &mut fake).unwrap();
+        assert_eq!(st.failed, 1);
+        let (_, st) = incremental(&cache, "notes", "obsidian/", Some(v2), "s2", &mut fake).unwrap();
+        assert_eq!(st.to_model, 2, "b and c again (d still fails, the empty note needs no model)");
+        // Unused cached results are deleted.
+        let n = fs::read_dir(cache.join("notes")).unwrap().count();
+        assert_eq!(n, 3, "b, c and the empty note");
+    }
+
+    #[test]
+    fn a_failed_note_keeps_its_last_result() {
+        let d = tempfile::tempdir().unwrap();
+        let cache = d.path().join("cache");
+        let mut ok = |n: &[(String, String)]| n.iter().map(|(r, _)| (r.clone(), Ok(onto(&[("Person", "Asha Rao"), ("Organisation", "Procys")])))).collect();
+        incremental(&cache, "notes", "obsidian/", Some(vec![("a.md".into(), "v1".into())]), "s", &mut ok).unwrap();
+        let mut bad = |n: &[(String, String)]| n.iter().map(|(r, _)| (r.clone(), Err("codex_limit".to_string()))).collect();
+        let (parts, st) = incremental(&cache, "notes", "obsidian/", Some(vec![("a.md".into(), "v2".into())]), "s", &mut bad).unwrap();
+        assert_eq!((st.failed, parts.len()), (1, 1));
+        assert_eq!(parts[0].graph.entities[0].name, "Asha Rao");
+    }
+
+    #[test]
+    fn git_authors_merge_by_email_and_sum() {
+        let log = "Souravdey777\tsd@x.com\t2026-12-16\nSourav Dey\tSD@x.com\t2026-12-18\nSouravdey777\tsd@x.com\t2026-12-19\nKapil Chauhan\tk@y.com\t2026-12-19\ndependabot[bot]\tb@gh\t2026-12-01\n";
+        let (e, r) = git_authors("notchling", log);
+        assert_eq!(e.len(), 2);
+        let s = e.iter().find(|e| e.name == "Sourav Dey").unwrap();
+        assert_eq!(s.aliases, vec!["Souravdey777"]);
+        let c = r.iter().find(|r| r.source_id == s.id).unwrap();
+        assert_eq!((c.properties["commits"].as_u64(), c.properties["since"].as_str(), c.properties["until"].as_str()), (Some(3), Some("2026-12-16"), Some("2026-12-19")));
+        assert_eq!(strip_userinfo("https://u:tok@github.com/a/b.git"), "https://github.com/a/b.git");
+        assert_eq!(strip_userinfo("git@github.com:a/b.git"), "git@github.com:a/b.git");
+    }
+
+    #[test]
+    fn combine_links_one_type_and_email_across_sources() {
+        let mut gitp = Part::default();
+        let (e, r) = git_authors("robin", "Kapil Chauhan\tk@y.com\t2026-12-19\n");
+        gitp.graph.entities.extend(e);
+        gitp.graph.entities.push(structured("Repo", "robin", "git robin", "robin"));
+        gitp.graph.relations.extend(r);
+        let mut card = Part::default();
+        let mut p = structured("Person", "K. Chauhan", "macOS Contacts", "FN");
+        p.properties = props(json!({"email": "K@y.com", "role": "MD"}));
+        card.graph.entities.push(p);
+        let notes = oa_part("obsidian/a.md", "# A\n\nKapil Chauhan works at Procys", &onto(&[("Person", "Kapil Chauhan"), ("Organisation", "Procys")]));
+        // The same author in a second repo: the same id twice in one part.
+        let (e2, r2) = git_authors("notchling", "Kapil Chauhan\tk@y.com\t2026-12-18\n");
+        gitp.graph.entities.extend(e2);
+        gitp.graph.entities.push(structured("Repo", "notchling", "git notchling", "notchling"));
+        gitp.graph.relations.extend(r2);
+        let (g, held) = combine(vec![gitp, card, notes]);
+        let ids: HashSet<&str> = g.entities.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids.len(), g.entities.len(), "ids are unique");
+        assert_eq!(held.len(), 1);
+        let k: Vec<&Entity> = g.entities.iter().filter(|e| e.kind == "Person").collect();
+        assert_eq!(k.len(), 1, "{k:?}");
+        assert_eq!(k[0].name, "Kapil Chauhan");
+        assert_eq!(k[0].properties["role"], "MD");
+        assert!(g.relations.iter().all(|r| g.entities.iter().any(|e| e.id == r.source_id) && g.entities.iter().any(|e| e.id == r.target_id)));
+        assert_eq!(g.relations.len(), 3);
+        assert_eq!(g.relations.iter().filter(|r| r.kind == "COMMITS_TO").count(), 2, "one per repo");
+    }
+
+    #[test]
+    fn hex_meetings_are_titles_dates_and_attendees() {
+        let p = hex_meetings(&json!({"meetings": [{"id": "m1", "title": "Weekly sync", "started_at": "2026-12-20T10:00:00Z", "attendees": ["Asha Rao", {"name": "Kunal"}], "transcript": "secret"}]}));
+        assert_eq!(p.items, 1);
+        assert!(p.graph.entities.iter().any(|e| e.kind == "Meeting" && e.properties["date"] == "2026-12-20"));
+        assert_eq!(p.graph.relations.iter().filter(|r| r.kind == "ATTENDED").count(), 2);
+        assert!(!serde_json::to_string(&p).unwrap().contains("secret"), "text never comes in offline");
+    }
+
+    #[test]
+    fn one_run_at_a_time() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(".refresh.lock");
+        let a = lock(&p).unwrap();
+        assert!(a.is_some());
+        assert!(lock(&p).unwrap().is_none(), "a second run is refused while the first holds the lock");
+        drop(a);
+        assert!(lock(&p).unwrap().is_some());
+    }
+
+    #[test]
+    fn config_defaults_and_overrides() {
+        let home = Path::new("/Users/x");
+        let c = read_config("", home, Some("Kapil Chauhan".into()), Some("K@Y.com".into()));
+        assert_eq!(c.vault, PathBuf::from("/Volumes/Elements/OBSIDIAN"));
+        assert_eq!(c.repos, PathBuf::from("/Users/x/Desktop/open"));
+        assert!(!c.hex_model);
+        assert_eq!((c.me.name.as_str(), c.me.emails.clone()), ("Kapil Chauhan", vec!["k@y.com".to_string()]));
+        let c = read_config("# History\n- hex: model\n- vault: ~/Notes\nemails: a@b.com, c@d.com\nme: K C", home, None, None);
+        assert!(c.hex_model);
+        assert_eq!(c.vault, PathBuf::from("/Users/x/Notes"));
+        assert_eq!(c.me.emails, vec!["a@b.com", "c@d.com"]);
+        assert_eq!(c.me.name, "K C");
+    }
+
+    #[test]
+    fn the_agent_runs_at_half_past_three_and_never_at_login() {
+        let p = plist(Path::new("/Applications/Robin.app/Contents/MacOS/robin-history"), Path::new("/Users/x"), "/usr/bin:/bin");
+        assert!(p.contains("<key>Hour</key><integer>3</integer><key>Minute</key><integer>30</integer>"));
+        assert!(p.contains("<key>RunAtLoad</key><false/>") && p.contains("<key>Nice</key><integer>10</integer>"));
+        assert!(p.contains("<string>refresh</string><string>--scheduled</string>"));
+        let now = 1_766_300_000;
+        let n = next_run(now);
+        assert!(n > now && n - now <= 86_400);
+        let off = crate::proactive::local_offset_secs(n) as i64;
+        assert_eq!((n + off).rem_euclid(86_400), 3 * 3600 + 30 * 60);
+    }
+}

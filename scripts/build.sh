@@ -21,6 +21,9 @@ cp native/macos/Robin/Info.plist "$APP/Contents/Info.plist"
 [ -f target/release/robin-hook ] && cp target/release/robin-hook "$MACOS/robin-hook"
 # P3: Chrome native messaging host (installed for the user by scripts/install-browser-host.sh, never automatically).
 [ -f target/release/robin-native-host ] && cp target/release/robin-native-host "$MACOS/robin-native-host"
+# History graph refresh (docs/HISTORY.md): robind runs it on "refresh my history"; the nightly launchd agent is installed
+# by `robin-history install`, never automatically.
+[ -f target/release/robin-history ] && cp target/release/robin-history "$MACOS/robin-history"
 
 # P0 board page (Excalidraw + ELK), served by robind from Contents/Resources/board.
 if [ -f board/package.json ]; then

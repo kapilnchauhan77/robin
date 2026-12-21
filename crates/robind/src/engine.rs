@@ -810,7 +810,9 @@ impl Engine {
         let hands_free = !matches!(self.hands, crate::hands::Mode::Waiting | crate::hands::Mode::Asking);
         if t.is_final && !u.acted && !u.about_robin && !self.drawing && self.teach == crate::teach::Mode::Idle && hands_free && wake_rest.is_some() {
             let cmd = wake_rest.as_deref().unwrap_or("");
-            let hook = match crate::history::ask(cmd, &self.history_names) {
+            // Only names the graph or contacts know (H-7): anything else falls through to Look as before.
+            let known: Vec<String> = self.history_names.iter().chain(&self.known_names).cloned().collect();
+            let hook = match crate::history::ask(cmd, &known) {
                 Some(name) => Some(crate::history::Hook::Ask { name: crate::hands::raw_goal(&t.text, &name) }),
                 None => crate::history::is_refresh(cmd).then_some(crate::history::Hook::Refresh),
             };
@@ -1804,6 +1806,13 @@ mod tests {
         assert_eq!(hist(&o), None);
         let o = e.on_transcript(60_000.0, &tr(6, "what do you know about Akshay Rao", true, Some(60_000.0), 60_000.0));
         assert_eq!(hist(&o), None);
+        // A name neither the graph nor contacts knows is a question for Look; one contacts knows is history's.
+        let o = e.on_transcript(70_000.0, &tr(7, "Robin, what do you know about quantum computing?", true, Some(70_000.0), 70_000.0));
+        assert_eq!(hist(&o), None);
+        assert!(o.iter().any(|x| matches!(x, Out::Look(_))), "{o:?}");
+        e.set_known_names(vec!["prashant".into()]);
+        let o = e.on_transcript(80_000.0, &tr(8, "Robin, what do you know about Prashant?", true, Some(80_000.0), 80_000.0));
+        assert_eq!(hist(&o), Some(HH::Ask { name: "Prashant".into() }));
     }
 
     #[test]

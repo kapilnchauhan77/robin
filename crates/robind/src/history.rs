@@ -468,9 +468,9 @@ const REL_ORDER: &[&str] = &["WORKS_AT", "LIVES_IN", "OWNS", "CONTRIBUTES_TO", "
 /// Properties worth a line of their own.
 const PROPS: &[&str] = &["role", "kind", "status", "summary", "date", "last_commit"];
 
-/// "Robin, what do you know about X?", "what's my history with X?", and "who is X?" when X is a known name
-/// (`known`, normalised): the name as said (normalised). "Who is this" and "what do you know about this error" stay
-/// questions about the screen.
+/// "Robin, what do you know about X?", "what's my history with X?" and "who is X?", only when X is a known name
+/// (`known`, normalised: the graph's and contacts' names) or the first word of one (H-7): the name as said
+/// (normalised). Anything else ("who is this", "what do you know about quantum computing") stays a question for Look.
 pub fn ask(cmd: &str, known: &[String]) -> Option<String> {
     const ALWAYS: &[&str] = &[
         "what do you know about ", "what do you know of ", "whats my history with ", "what is my history with ", "tell me my history with ",
@@ -485,10 +485,7 @@ pub fn ask(cmd: &str, known: &[String]) -> Option<String> {
         let first = r.split_whitespace().next().unwrap_or("");
         (!r.is_empty() && r.split_whitespace().count() <= 5 && !PRONOUNS.contains(&first)).then(|| r.to_string())
     };
-    if let Some(n) = ALWAYS.iter().find_map(|p| c.strip_prefix(p)).and_then(name) {
-        return Some(n);
-    }
-    let rest = c.strip_prefix("who is ").or_else(|| c.strip_prefix("whos "))?;
+    let rest = ALWAYS.iter().find_map(|p| c.strip_prefix(p)).or_else(|| c.strip_prefix("who is ")).or_else(|| c.strip_prefix("whos "))?;
     let n = name(rest)?;
     let hit = known.iter().any(|k| *k == n || k.split_whitespace().next() == Some(n.as_str()));
     hit.then_some(n)
@@ -857,7 +854,9 @@ mod tests {
         assert_eq!(ask("what do you know about akshay rao", &known).as_deref(), Some("akshay rao"));
         assert_eq!(ask("whats my history with procys", &known).as_deref(), Some("procys"));
         assert_eq!(ask("what do you know about the unknown thing", &known), None, "starts with a pronoun or article");
-        assert_eq!(ask("what do you know about zed", &known).as_deref(), Some("zed"), "always a history question");
+        assert_eq!(ask("what do you know about zed", &known), None, "an unknown name stays a question for Look");
+        assert_eq!(ask("what do you know about quantum computing", &known), None);
+        assert_eq!(ask("what do you know about akshay", &known).as_deref(), Some("akshay"), "first word of a known name");
         assert_eq!(ask("who is akshay", &known).as_deref(), Some("akshay"), "first word of a known name");
         assert_eq!(ask("who is akshay rao", &known).as_deref(), Some("akshay rao"));
         assert_eq!(ask("who is this", &known), None);

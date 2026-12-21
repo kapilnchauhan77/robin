@@ -456,7 +456,14 @@ final class Ears: @unchecked Sendable {
         lock.lock(); flowing = false; lock.unlock()
         micQueue.async { [self] in
             onStatus?("Switching microphone")
-            installTapAndStart()
+            // A new device: tear the old engine down and build a fresh one, so the tap is installed with the new
+            // device's format. Reusing the engine can report a stale format, and a tap with the wrong format throws
+            // an Objective-C exception that ends the app.
+            if let old = engine {
+                old.inputNode.removeTap(onBus: 0)
+                old.stop()
+            }
+            startMic()
         }
     }
 
@@ -492,6 +499,14 @@ final class Ears: @unchecked Sendable {
             }
         }
         let inFmt = input.outputFormat(forBus: 0)
+        // The tap format must match the device. Right after a device change the node can still report the old
+        // format, and installTap would throw (uncatchable): wait and try again instead.
+        let hw = input.inputFormat(forBus: 0)
+        if hw.sampleRate != inFmt.sampleRate || (!input.isVoiceProcessingEnabled && hw.channelCount != inFmt.channelCount) {
+            log("mic format not settled (\(Int(hw.sampleRate)) Hz \(hw.channelCount) ch vs \(Int(inFmt.sampleRate)) Hz \(inFmt.channelCount) ch), retrying")
+            onStatus?("Switching microphone")
+            retryMic(gen); return
+        }
         lock.lock(); let f = format; lock.unlock()
         guard inFmt.sampleRate > 0, inFmt.channelCount > 0, let f, let conv = AVAudioConverter(from: inFmt, to: f) else {
             log("no usable input device"); onStatus?("No microphone")

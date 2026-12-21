@@ -160,6 +160,23 @@ pub struct Engine {
     dismissed: bool,
     /// The front app is a chat app (Slack, Teams, WhatsApp…): "open X" with an unknown X is a chat there.
     front_chat: bool,
+    /// Utterances heard while Robin spoke (C4): their later partials and finals are its own voice too, even after
+    /// the app's `speaking` flag ended (the recogniser finalises well after the speech).
+    echo_utts: Vec<i64>,
+    /// The word pairs of what Robin said last and when that speech ended (C4 echo check).
+    spoken: Option<(Vec<(String, String)>, f64)>,
+}
+
+/// Utterance ids remembered as Robin's own voice.
+const ECHO_KEEP: usize = 16;
+/// After a speech ends, a final that repeats it is its echo for this long.
+const ECHO_MS: f64 = 3000.0;
+/// A final whose word pairs are at least this share of the last speech's is its echo.
+const ECHO_SHARE: f64 = 0.6;
+
+fn word_pairs(text: &str) -> Vec<(String, String)> {
+    let w: Vec<String> = normalize(text).split_whitespace().map(String::from).collect();
+    w.windows(2).map(|p| (p[0].clone(), p[1].clone())).collect()
 }
 
 /// What Robin can do now: said when a final text for Robin asks for nothing it knows.
@@ -332,6 +349,7 @@ impl Engine {
             finished: Vec::new(), next_id: 0, wake_follow_until: None, look_busy: false, drawing: false,
             board_labels: Vec::new(), talk_chain: 0, hands: crate::hands::Mode::Idle,
             notify_follow: false, guide: crate::guide::Mode::Idle, teach: crate::teach::Mode::Idle, tour: false, jobs_on: false, projects: vec![], known_names: vec![], last_task_end: None, dismissed: false, front_chat: false,
+            echo_utts: vec![], spoken: None,
         }
     }
 
@@ -492,9 +510,24 @@ impl Engine {
             return out;
         }
         self.max_utt = Some(t.utterance);
-        // Heard while Robin speaks (C4): mostly its own voice. Only "Robin, stop / quiet / pause / skip / next" count;
-        // nothing else of it is a command, an answer or talk.
-        if t.speaking {
+        if t.speaking && !self.echo_utts.contains(&t.utterance) {
+            self.echo_utts.push(t.utterance);
+            if self.echo_utts.len() > ECHO_KEEP {
+                self.echo_utts.remove(0);
+            }
+        }
+        // A final that repeats what Robin just said is its echo, finalised after the speech ended.
+        if !t.speaking && t.is_final && self.is_echo(now, &t.text) {
+            eprintln!("robind: echo of own speech dropped utt={}", t.utterance);
+            self.echo_utts.push(t.utterance);
+            if self.utt.as_ref().is_some_and(|u| u.id == t.utterance) {
+                self.utt = None;
+            }
+            return out;
+        }
+        // Heard while Robin speaks (C4), or later parts of an utterance that began then: mostly its own voice. Only
+        // "Robin, stop / quiet / pause / skip / next" count; nothing else of it is a command, an answer or talk.
+        if t.speaking || self.echo_utts.contains(&t.utterance) {
             if t.is_final {
                 if let Some(o) = find_wake(&t.text).and_then(|r| speaking_control(&r, self.teach, self.tour)) {
                     out.extend(o);
@@ -1206,11 +1239,32 @@ impl Engine {
         out
     }
 
+    /// Robin finished saying `text` (`spoke`): a final repeating it within 3 s is its echo, not the user.
+    pub fn spoke(&mut self, now: f64, text: &str) {
+        self.spoken = Some((word_pairs(text), now));
+    }
+
+    /// At least 3 words, most of whose word pairs are in the speech that ended up to 3 s ago. A wake word is never
+    /// an echo (speech never says it).
+    fn is_echo(&self, now: f64, text: &str) -> bool {
+        let Some((said, at)) = &self.spoken else { return false };
+        if now - at > ECHO_MS || find_wake(text).is_some() {
+            return false;
+        }
+        let pairs = word_pairs(text);
+        if pairs.len() < 2 {
+            return false;
+        }
+        let hits = pairs.iter().filter(|p| said.contains(p)).count();
+        hits as f64 >= ECHO_SHARE * pairs.len() as f64
+    }
+
     /// The app connection went away: unfinished actions are recorded as failed.
     pub fn on_disconnect(&mut self, now: f64) -> Vec<Out> {
         let out = self.drain(now, "disconnected");
         self.utt = None;
         self.max_utt = None; // a new app session numbers its utterances from the start
+        self.echo_utts.clear();
         self.idle_at = None;
         out
     }
@@ -2722,6 +2776,31 @@ mod tests {
         assert_eq!(e.on_transcript(600.0, &sp(7, "Robin, pause.", 600.0))[1], Out::Teach(T::Pause));
         // Not speaking any more: heard as usual.
         assert!(!e.on_transcript(700.0, &tr(8, "Robin, open Notes.", true, Some(700.0), 700.0)).is_empty());
+    }
+
+    #[test]
+    fn the_echo_of_robins_speech_finalised_after_it_ended_is_not_an_answer() {
+        use crate::teach::{Hook as T, Mode};
+        let answers = |o: &[Out]| teach_hooks(o).into_iter().filter(|h| matches!(h, T::Answer { .. })).count();
+        let mut e = eng();
+        e.set_teach(Mode::Waiting);
+        e.set_tour(true);
+        let said = "The entry point calls run, then the loop reads each message from the socket.";
+        // While it speaks the app flags what it hears; the speech ends at 2000 ms, the app's flag 400 ms later.
+        assert!(e.on_transcript(500.0, &Transcript { speaking: true, ..tr(5, "the entry point calls", false, None, 500.0) }).is_empty());
+        e.spoke(2000.0, said);
+        // The recogniser goes on with the same utterance, unflagged, and finalises after 600 ms of quiet.
+        assert!(e.on_transcript(2500.0, &tr(5, "the entry point calls run then the loop", false, None, 2500.0)).is_empty());
+        assert!(e.on_transcript(3100.0, &tr(5, "The entry point calls run, then the loop reads each message.", true, Some(2000.0), 3100.0)).is_empty());
+        // A later utterance of the same echo, never flagged: most of its word pairs were just said.
+        assert_eq!(answers(&e.on_transcript(3600.0, &tr(6, "reads each message from the socket", true, Some(3500.0), 3600.0))), 0);
+        // A short reply is never taken for an echo; a wake-word control in an echo utterance still works.
+        assert_eq!(answers(&e.on_transcript(4000.0, &tr(7, "Yes.", true, Some(4000.0), 4000.0))), 1);
+        e.set_teach(Mode::Waiting);
+        assert_eq!(e.on_transcript(4200.0, &Transcript { speaking: true, ..tr(8, "the loop", false, None, 4200.0) }), vec![]);
+        assert_eq!(e.on_transcript(4900.0, &tr(8, "Robin, stop.", true, Some(4800.0), 4900.0)), vec![Out::Send(Outgoing::SpeakStop)]);
+        // The user's own answer, later: heard.
+        assert_eq!(answers(&e.on_transcript(9000.0, &tr(9, "The entry point calls run first.", true, Some(9000.0), 9000.0))), 1);
     }
 
     #[test]

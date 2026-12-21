@@ -158,6 +158,8 @@ struct Brains {
     jobs: Jobs,
     job_runs: Vec<(String, tokio::task::AbortHandle)>,
     last_map: Option<(PathBuf, codemap::Map)>,
+    /// What each speech still playing says, by id: when it ends the engine checks finals against it (echo, C4).
+    speech: Vec<(String, String)>,
     next_job: u64,
     /// Explain tours: the glance that finds the project in front (its id and deadline), the "which project?" card,
     /// the user's project folders. `eval`: no tours that need code, no jobs.
@@ -1041,7 +1043,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         notify: Notify::new(), notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, agents: Agents::new(home_dir()), ev_tx: ev_tx.clone(),
         contacts: Contacts::start(home_run, Contacts::default_dir()), names_dirty: true, forget_card: None,
         agent_runs: Vec::new(),
-        jobs: Jobs::new(Some(jobs::history_path(&home_dir()))), job_runs: Vec::new(), last_map: None, next_job: 0,
+        jobs: Jobs::new(Some(jobs::history_path(&home_dir()))), job_runs: Vec::new(), last_map: None, speech: Vec::new(), next_job: 0,
         explain_glance: None, explain_card: None, folders: vec![], eval: eval_mode,
     };
     eprintln!("robind: contacts {}", b.contacts.as_ref().map_or(0, Contacts::len));
@@ -1422,6 +1424,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let _ = dg.tx.send(DgIn::Request { text, speech_end });
                 }
                 Out::Send(m) => {
+                    if let robind::ipc::Outgoing::Speak { id, text } = &m {
+                        b.speech.push((id.clone(), text.clone()));
+                        if b.speech.len() > 32 {
+                            b.speech.remove(0);
+                        }
+                    }
                     if let Some(kind) = look_kind(&m) {
                         eprintln!("robind: {kind}");
                     }
@@ -2044,6 +2052,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             Incoming::Spoke { id, ok } => {
                                 eprintln!("robind: spoke {id} ok={ok}");
+                                if let Some(i) = b.speech.iter().position(|(s, _)| *s == id) {
+                                    let (_, text) = b.speech.remove(i);
+                                    engine.spoke(now, &text);
+                                }
                                 let r = b.teach.on_spoke(now, &id);
                                 teach_outs(&mut b, r, &dg)
                             }

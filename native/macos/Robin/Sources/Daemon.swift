@@ -24,7 +24,7 @@ final class Daemon: @unchecked Sendable {
     private var dropped = 0                   // frames dropped because the socket was down or the queue was full
     private var spawned = false               // this app starts robind (not --no-daemon)
     private var failures = 0                  // robind starts in a row that ended within 10 s (guarded by lock)
-    private var speakingUntil = 0.0           // ms: Robin's voice is playing, or stopped less than 400 ms ago (guarded by lock)
+    private var speakingUntil = 0.0           // ms: Robin's voice is playing, or stopped less than 1500 ms ago (guarded by lock)
     private let supervise = DispatchQueue(label: "robin.daemon.supervise")
     /// robind writes its pid here once it holds the lock.
     private var lockPath: String { (path as NSString).deletingLastPathComponent + "/robind.lock" }
@@ -207,9 +207,11 @@ final class Daemon: @unchecked Sendable {
         }
     }
 
-    /// Robin's voice started (`on`) or ended: transcripts carry `speaking: true` while it plays and for 400 ms after.
+    /// Robin's voice started (`on`) or ended: transcripts carry `speaking: true` while it plays and for 1500 ms after.
+    /// The recogniser finalises an utterance 400 to 1000 ms after quiet, plus its own latency, so the tail covers the
+    /// final of an echo that began during the speech (robind also drops later parts of a flagged utterance).
     func setSpeaking(_ on: Bool) {
-        lock.lock(); speakingUntil = on ? .infinity : nowMs() + 400; lock.unlock()
+        lock.lock(); speakingUntil = on ? .infinity : nowMs() + 1500; lock.unlock()
     }
 
     /// Thread-safe and never blocks the caller: encodes here, writes on a private serial queue.

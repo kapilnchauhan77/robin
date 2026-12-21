@@ -409,7 +409,7 @@ pub fn combine(parts: Vec<Part>) -> (Graph, Vec<Value>) {
         held.extend(p.held);
     }
     let key = |e: &Entity| {
-        let mut k: Vec<String> = e.keys().into_iter().map(|n| format!("{}|{n}", e.kind)).collect();
+        let mut k: Vec<String> = e.link_keys().into_iter().map(|n| format!("{}|{n}", e.kind)).collect();
         if let Some(m) = e.properties.get("email").and_then(Value::as_str).filter(|_| e.kind == "Person") {
             k.push(format!("email|{}", m.to_lowercase()));
         }
@@ -462,7 +462,7 @@ pub fn git_authors(repo: &str, log: &str) -> (Vec<Entity>, Vec<Relation>) {
     for l in log.lines() {
         let mut f = l.split('\t');
         let (Some(n), Some(e), Some(d)) = (f.next(), f.next(), f.next()) else { continue };
-        if n.to_lowercase().contains("bot") || e.to_lowercase().contains("bot") || n.trim().is_empty() {
+        if n.to_lowercase().contains("bot") || e.to_lowercase().contains("bot") || n.trim().is_empty() || history::DEFAULT_NAMES.contains(&normalize(n).as_str()) {
             continue;
         }
         let a = by.entry(e.trim().to_lowercase()).or_default();
@@ -1256,6 +1256,37 @@ mod tests {
         }
         assert_eq!(Done::from_code(None), Done::Failed, "killed");
         assert_eq!(Done::from_code(Some(2)), Done::Failed, "usage error");
+    }
+
+    #[test]
+    fn linking_never_joins_by_a_first_name_a_handle_or_a_placeholder() {
+        let p = |id: &str, name: &str, aliases: &[&str], email: Option<&str>| {
+            let mut e = structured("Person", name, "git x", name);
+            e.id = id.into();
+            e.aliases = aliases.iter().map(|a| a.to_string()).collect();
+            if let Some(m) = email {
+                e.properties = props(json!({"email": m}));
+            }
+            e
+        };
+        let mut part = Part::default();
+        part.graph.entities = vec![
+            p("1", "Akshay Rao", &["Akshay", "akshay@procys.com"], None),
+            p("2", "Akshay Kumar", &["Akshay"], None),
+            p("3", "Sourav Dey", &["Souravdey777"], None),
+            p("4", "Souravdey777", &[], None),
+            p("5", "Your Name", &[], Some("a@x.com")),
+            p("6", "Your Name", &[], Some("b@y.com")),
+            p("7", "A. Rao", &["akshay@procys.com"], None),
+            p("8", "Akshay Rao", &[], None),
+        ];
+        let (g, _) = combine(vec![part]);
+        let names: Vec<&str> = g.entities.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(g.entities.len(), 6, "{names:?}: only the full name and the address joined");
+        assert_eq!(names.iter().filter(|n| **n == "Your Name").count(), 2);
+        assert!(names.contains(&"Akshay Kumar") && names.contains(&"Souravdey777"));
+        let (e, _) = git_authors("r", "Your Name\tyou@example.com\t2026-12-01\nroot\troot@host\t2026-12-02\n");
+        assert!(e.is_empty(), "placeholder authors are left out");
     }
 
     #[test]

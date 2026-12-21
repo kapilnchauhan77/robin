@@ -24,6 +24,8 @@ pub const CONTEXT_FACTS: usize = 5;
 pub const POLL_MS: f64 = 60_000.0;
 /// Types merged by name, highest first: a name that is a Person and a Project becomes the Person.
 pub const TYPE_ORDER: &[&str] = &["Person", "Organisation", "Project", "Repo", "Topic", "Place", "Meeting", "Event", "Agent", "Work", "Happening"];
+/// Names git uses when none was set: never a person's name.
+pub const DEFAULT_NAMES: &[&str] = &["your name", "root", "user", "admin", "unknown"];
 /// Longest fact line (characters).
 pub const FACT_CHARS: usize = 160;
 /// Types whose names, said in a request, add facts to its prompt.
@@ -71,6 +73,21 @@ impl Entity {
     /// The normalised name and aliases.
     pub fn keys(&self) -> Vec<String> {
         let mut k: Vec<String> = std::iter::once(&self.name).chain(&self.aliases).map(|n| normalize(n)).filter(|n| !n.is_empty()).collect();
+        k.dedup();
+        k
+    }
+    /// The keys entities are joined by (H-6): the full name, multi-word aliases and e-mail addresses. A multi-word
+    /// name's one-word aliases (a first name, a git handle) never join it to anything, and git's placeholder names
+    /// (`DEFAULT_NAMES`) join nothing.
+    pub fn link_keys(&self) -> Vec<String> {
+        let multi = normalize(&self.name).contains(' ');
+        let mut k: Vec<String> = std::iter::once(&self.name)
+            .chain(&self.aliases)
+            .filter(|a| a.contains('@') || !multi || normalize(a).contains(' '))
+            .map(|a| normalize(a))
+            .filter(|n| !n.is_empty() && !DEFAULT_NAMES.contains(&n.as_str()))
+            .collect();
+        k.sort();
         k.dedup();
         k
     }
@@ -346,7 +363,7 @@ pub fn cleanup(g: &mut Graph, me: &Me) -> Value {
             }
         }
     }
-    let merged = link(g, Entity::keys, |e| (rank(&e.kind), std::cmp::Reverse(e.provenance.len())));
+    let merged = link(g, Entity::link_keys, |e| (rank(&e.kind), std::cmp::Reverse(e.provenance.len())));
     let mut degree: HashMap<&str, usize> = HashMap::new();
     for r in &g.relations {
         *degree.entry(&r.source_id).or_default() += 1;

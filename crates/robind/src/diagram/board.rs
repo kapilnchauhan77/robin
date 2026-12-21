@@ -35,6 +35,16 @@ pub enum BoardEvent {
     Scene(String),
     /// The user moved, renamed or deleted one of Robin's shapes.
     Edit(super::graph::UserEdit),
+    /// "Open in editor" on the lesson's code panel (C3): a repo-relative path and a line, checked by teach.rs.
+    OpenInEditor { path: String, line: u32 },
+}
+
+/// `{"type":"open_in_editor","path":"<repo-relative>","line":n}` -> the path and line (shape only: teach.rs checks the
+/// path is the file the panel shows).
+pub fn parse_open(v: &serde_json::Value) -> Option<(String, u32)> {
+    let path = v.get("path")?.as_str()?.trim();
+    let line = v.get("line").and_then(|x| x.as_u64()).unwrap_or(1);
+    (!path.is_empty() && path.len() <= 400 && (1..=10_000_000).contains(&line)).then(|| (path.to_string(), line as u32))
 }
 
 /// `{"type":"edit","id":..,"x":..,"y":..}` / `{.., "label":..}` / `{.., "deleted":true}` -> the edit.
@@ -61,6 +71,9 @@ struct Shared {
     clients: Vec<Client>,
     /// Sent to every page as it connects.
     last_graph: Option<String>,
+    /// The lesson's current callout (C1) and code panel (C2), by type: sent after the graph to pages that connect
+    /// later (the page keeps no copy).
+    sticky: Vec<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -231,6 +244,7 @@ impl Board {
             let _ = c.tx.try_send(Message::Close(Some(CloseFrame { code: CloseCode::from(CLOSE_REPLACED), reason: "replaced".into() })));
         }
         s.last_graph = None;
+        s.sticky.clear();
         s.token = token.clone();
         format!("http://127.0.0.1:{}/{token}/", self.port)
     }
@@ -242,6 +256,25 @@ impl Board {
         if keep {
             s.last_graph = Some(msg);
         }
+    }
+
+    /// Sends a lesson message (callout, code panel) to every page and keeps the latest of its type for pages that
+    /// connect later. A message that clears (`"node": null`, `"path": null`) forgets its type.
+    pub fn broadcast_sticky(&self, msg: &serde_json::Value) {
+        let kind = msg.get("type").and_then(|t| t.as_str()).unwrap_or("").to_string();
+        let text = msg.to_string();
+        let mut s = self.shared.lock().unwrap();
+        s.clients.retain(|c| c.tx.try_send(Message::text(text.clone())).is_ok());
+        let clears = msg.get("node").is_some_and(|n| n.is_null()) || msg.get("path").is_some_and(|p| p.is_null());
+        s.sticky.retain(|(k, _)| *k != kind);
+        if !clears && !kind.is_empty() {
+            s.sticky.push((kind, text));
+        }
+    }
+
+    /// Forgets the lesson messages (the lesson ended).
+    pub fn clear_sticky(&self) {
+        self.shared.lock().unwrap().sticky.clear();
     }
 
     pub fn page_count(&self) -> usize {
@@ -314,6 +347,9 @@ impl Board {
             if let Some(g) = &s.last_graph {
                 let _ = tx.try_send(Message::text(g.clone()));
             }
+            for (_, m) in &s.sticky {
+                let _ = tx.try_send(Message::text(m.clone()));
+            }
             s.clients.push(Client { tx });
         }
         let writer = tokio::spawn(async move {
@@ -344,6 +380,13 @@ impl Board {
                     if let Some(e) = parse_edit(&v) {
                         if self.shared.lock().unwrap().token == token {
                             let _ = events.try_send(BoardEvent::Edit(e));
+                        }
+                    }
+                }
+                Some("open_in_editor") => {
+                    if let Some((path, line)) = parse_open(&v) {
+                        if self.shared.lock().unwrap().token == token {
+                            let _ = events.try_send(BoardEvent::OpenInEditor { path, line });
                         }
                     }
                 }
@@ -466,6 +509,50 @@ mod tests {
         assert!(token_eq(&a, &a.clone()));
         assert!(!token_eq(&a, &b));
         assert!(!token_eq("ab", "abc"));
+    }
+
+    #[tokio::test]
+    async fn a_page_that_connects_late_gets_the_lessons_callout_and_code_and_can_ask_to_open_it() {
+        let dir = std::env::temp_dir().join(format!("robin-board-test-{}", random_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, mut rx) = mpsc::channel(EVENTS_QUEUE);
+        let board = Board::start(dir.canonicalize().unwrap(), tx.clone()).await.unwrap();
+        board.reset();
+        let token = board.shared.lock().unwrap().token.clone();
+        let connect = |board: Board, token: String, tx: Sender<BoardEvent>| async move {
+            let (a, b) = tokio::io::duplex(1 << 16);
+            let server = WebSocketStream::from_raw_socket(a, Role::Server, None).await;
+            tokio::spawn(async move { board.socket(server, token, tx).await });
+            WebSocketStream::from_raw_socket(b, Role::Client, None).await
+        };
+        async fn next(c: &mut WebSocketStream<tokio::io::DuplexStream>) -> Option<String> {
+            tokio::time::timeout(std::time::Duration::from_millis(300), c.next()).await.ok().flatten().and_then(Result::ok).map(|m| m.into_text().unwrap().to_string())
+        }
+        board.broadcast(r#"{"type":"graph"}"#.into(), true);
+        board.broadcast_sticky(&serde_json::json!({"type": "callout", "node": "api", "text": "Takes requests"}));
+        board.broadcast_sticky(&serde_json::json!({"type": "code", "path": "src/a.rs", "start": 1, "lines": ["x"]}));
+        board.broadcast_sticky(&serde_json::json!({"type": "callout", "node": "db", "text": "Stores rows"}));
+        let mut page = connect(board.clone(), token.clone(), tx.clone()).await;
+        assert_eq!(next(&mut page).await.unwrap(), r#"{"type":"graph"}"#);
+        assert!(next(&mut page).await.unwrap().contains("src/a.rs"));
+        assert!(next(&mut page).await.unwrap().contains("Stores rows"), "only the latest callout");
+        assert_eq!(next(&mut page).await, None);
+        page.send(Message::text(r#"{"type":"open_in_editor","path":"src/a.rs","line":12}"#)).await.unwrap();
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(ev, BoardEvent::OpenInEditor { ref path, line: 12 } if path == "src/a.rs"), "{ev:?}");
+        // The panel closed: a new page gets no code; the lesson ended: no callout either.
+        board.broadcast_sticky(&serde_json::json!({"type": "code", "path": null}));
+        let mut late = connect(board.clone(), token.clone(), tx.clone()).await;
+        assert_eq!(next(&mut late).await.unwrap(), r#"{"type":"graph"}"#);
+        assert!(next(&mut late).await.unwrap().contains("Stores rows"));
+        assert_eq!(next(&mut late).await, None);
+        board.clear_sticky();
+        let mut last = connect(board.clone(), token, tx).await;
+        assert_eq!(next(&mut last).await.unwrap(), r#"{"type":"graph"}"#);
+        assert_eq!(next(&mut last).await, None);
+        assert_eq!(parse_open(&serde_json::json!({"type": "open_in_editor", "path": "", "line": 3})), None);
+        assert_eq!(parse_open(&serde_json::json!({"type": "open_in_editor", "path": "a.rs", "line": 0})), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

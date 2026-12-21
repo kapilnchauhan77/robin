@@ -67,6 +67,8 @@ pub enum Out {
     Timeline { kind: &'static str, app: String, detail_hash: String },
     /// "Robin, forget Prashant": the name as said, for a confirmation card (contacts.rs).
     ForgetContact { name: String },
+    /// Jobs (jobs.rs): "Robin, how's the job going?", "Robin, cancel the job".
+    Jobs(crate::jobs::Hook),
 }
 
 struct Utt {
@@ -144,6 +146,12 @@ pub struct Engine {
     guide: crate::guide::Mode,
     /// A lesson runs (teach.rs): its answers need no wake word.
     teach: crate::teach::Mode,
+    /// An explain tour runs: its navigation ("next", "go deeper", "why") needs no wake word.
+    tour: bool,
+    /// A job runs: "Robin, status" and "what are you working on" are about it.
+    jobs_on: bool,
+    /// The user's project folder names (normalised), for "how does <name> work".
+    projects: Vec<String>,
     /// People and chats the user talks with (contacts.rs), normalised: "open Prashant" is a chat, not an app.
     known_names: Vec<String>,
     /// When the last task ended (hands.rs): a correction ("no, it's right there") soon after goes to a new plan (G4).
@@ -323,7 +331,7 @@ impl Engine {
             index, utt: None, max_utt: None, follow: Follow::default(), idle_at: None, pending: HashMap::new(),
             finished: Vec::new(), next_id: 0, wake_follow_until: None, look_busy: false, drawing: false,
             board_labels: Vec::new(), talk_chain: 0, hands: crate::hands::Mode::Idle,
-            notify_follow: false, guide: crate::guide::Mode::Idle, teach: crate::teach::Mode::Idle, known_names: vec![], last_task_end: None, dismissed: false, front_chat: false,
+            notify_follow: false, guide: crate::guide::Mode::Idle, teach: crate::teach::Mode::Idle, tour: false, jobs_on: false, projects: vec![], known_names: vec![], last_task_end: None, dismissed: false, front_chat: false,
         }
     }
 
@@ -360,6 +368,21 @@ impl Engine {
     /// What the lesson is doing: while it is not idle or paused, the next final utterance is the learner's answer.
     pub fn set_teach(&mut self, mode: crate::teach::Mode) {
         self.teach = mode;
+    }
+
+    /// An explain tour runs (teach.rs `touring`).
+    pub fn set_tour(&mut self, on: bool) {
+        self.tour = on;
+    }
+
+    /// A job runs (jobs.rs).
+    pub fn set_jobs(&mut self, on: bool) {
+        self.jobs_on = on;
+    }
+
+    /// The user's project folder names, for "Robin, how does <name> work".
+    pub fn set_project_names(&mut self, names: Vec<String>) {
+        self.projects = names.iter().map(|n| normalize(n)).filter(|n| !n.is_empty()).collect();
     }
 
     /// A notification summary is on screen or was just shown (notify.rs `follow_open`).
@@ -469,6 +492,16 @@ impl Engine {
             return out;
         }
         self.max_utt = Some(t.utterance);
+        // Heard while Robin speaks (C4): mostly its own voice. Only "Robin, stop / quiet / pause / skip / next" count;
+        // nothing else of it is a command, an answer or talk.
+        if t.speaking {
+            if t.is_final {
+                if let Some(o) = find_wake(&t.text).and_then(|r| speaking_control(&r, self.teach, self.tour)) {
+                    out.extend(o);
+                }
+            }
+            return out;
+        }
         if self.utt.as_ref().map(|u| u.id) != Some(t.utterance) {
             self.close_utt(now, &mut out);
             self.utt = Some(Utt {
@@ -595,6 +628,20 @@ impl Engine {
         if u.closed {
             return out;
         }
+        // Jobs (jobs.rs, docs/JOBS.md): "Robin, how's the job going?", "Robin, cancel the job". With the wake word; the
+        // general ones ("status", "what are you working on") only while a job runs.
+        if t.is_final && !u.acted && !u.about_robin && (wake_rest.is_some() || u.wake_follow) {
+            let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
+            if let Some(h) = crate::jobs::hook(&cmd).filter(|_| self.jobs_on || cmd.contains("job")) {
+                u.acted = true;
+                u.for_robin = true;
+                u.final_seen = true;
+                self.idle_at = None;
+                out.push(Out::Jobs(h));
+                self.close_utt(now, &mut out);
+                return out;
+            }
+        }
         // Teaching mode (teach.rs, docs/TEACH.md): "Robin, teach me …", "quiz me on …", "mock interview for …", "teach me
         // this code", "what should I review?", "forget my progress on …" (wake word). While a lesson runs and is not
         // paused, the next final utterance is the learner's answer, wake word or not, like a task's question; lesson
@@ -608,8 +655,13 @@ impl Engine {
             let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
             let own = |c: &str| crate::hands::raw_goal(&t.text, c);
             let busy = self.hands != crate::hands::Mode::Idle || self.guide != crate::guide::Mode::Idle;
-            let hook = match (named, teach::start(&cmd)) {
-                (true, Some(TH::Start { .. } | TH::AskTopic)) if busy => {
+            // An explain tour's navigation first: "next", "go deeper", "why" (and with the wake word "quiet", "speak").
+            let nav = teach::tour_control(&cmd, named).filter(|_| self.tour);
+            let how = teach::how_does(&cmd).filter(|n| named && self.projects.iter().any(|p| p == n || p.replace(' ', "") == n.replace(' ', "")));
+            let start = nav.clone().or(how.map(|n| TH::Explain { target: teach::Target::Named(n) })).or_else(|| teach::start(&cmd));
+            let hook = match (named, start) {
+                (_, Some(h @ TH::Nav(_))) => Some(h),
+                (true, Some(TH::Start { .. } | TH::AskTopic | TH::Explain { .. })) if busy => {
                     u.acted = true;
                     u.for_robin = true;
                     u.final_seen = true;
@@ -622,6 +674,8 @@ impl Engine {
                     Some(TH::Start { kind, topic, socratic })
                 }
                 (true, Some(TH::AskTopic)) => Some(TH::AskTopic),
+                (true, Some(TH::Explain { target: teach::Target::Topic(topic) })) => Some(TH::Explain { target: teach::Target::Topic(own(&topic)) }),
+                (true, Some(h @ TH::Explain { .. })) => Some(h),
                 _ if named && teach::is_review(&cmd) => Some(TH::Review),
                 _ => match teach::forget(&cmd).filter(|_| named) {
                     Some(topic) => Some(TH::Forget { topic: own(&topic) }),
@@ -1171,6 +1225,22 @@ impl Engine {
         }
         d
     }
+}
+
+/// Said with the wake word while Robin speaks: "stop" and "quiet" stop the speech ("quiet" mutes the tour), "pause",
+/// "skip" and "next" also stop it and act on the lesson. Anything else: None (ignored).
+fn speaking_control(rest: &str, mode: crate::teach::Mode, tour: bool) -> Option<Vec<Out>> {
+    use crate::teach::{Hook as TH, Mode as TM, Nav};
+    let lesson = mode != TM::Idle;
+    let then = match normalize(rest).as_str() {
+        "stop" | "stop talking" | "stop it" => None,
+        "quiet" | "be quiet" | "shush" | "silence" | "mute" => tour.then_some(TH::Nav(Nav::Quiet)),
+        "pause" | "pause the lesson" => lesson.then_some(TH::Pause),
+        "skip" | "skip this" | "skip it" => lesson.then_some(TH::Skip),
+        "next" | "next part" => (lesson && tour).then_some(TH::Nav(Nav::Next)).or(lesson.then_some(TH::Skip)),
+        _ => return None,
+    };
+    Some(std::iter::once(Out::Send(Outgoing::SpeakStop)).chain(then.map(Out::Teach)).collect())
 }
 
 #[cfg(test)]
@@ -2579,7 +2649,79 @@ mod tests {
         }
         let mut e = eng();
         let o = e.on_transcript(0.0, &tr(1, "Robin, explain recursion to me.", true, Some(0.0), 0.0));
-        assert_eq!(teach_hooks(&o), vec![&T::Start { kind: Kind::Topic, topic: "recursion".into(), socratic: false }]);
+        assert_eq!(teach_hooks(&o), vec![&T::Explain { target: crate::teach::Target::Topic("recursion".into()) }], "a topic tour");
+        let o = e.on_transcript(1000.0, &tr(2, "Robin, explain this code.", true, Some(1000.0), 1000.0));
+        assert!(matches!(teach_hooks(&o)[..], [T::Start { kind: Kind::Code, .. }]), "the code on screen stays a screen lesson");
+    }
+
+    #[test]
+    fn explain_your_code_and_project_tours_and_their_navigation() {
+        use crate::teach::{Hook as T, Nav, Target};
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "Robin, explain your code to me.", true, Some(0.0), 0.0));
+        assert_eq!(teach_hooks(&o), vec![&T::Explain { target: Target::Robin }]);
+        let o = e.on_transcript(1000.0, &tr(2, "Robin, explain this project.", true, Some(1000.0), 1000.0));
+        assert_eq!(teach_hooks(&o), vec![&T::Explain { target: Target::Front }]);
+        let o = e.on_transcript(2000.0, &tr(3, "Robin, explain the Notchling code.", true, Some(2000.0), 2000.0));
+        assert_eq!(teach_hooks(&o), vec![&T::Explain { target: Target::Named("notchling".into()) }]);
+        // "How does <name> work": a tour only for a known project; otherwise as before.
+        let o = e.on_transcript(3000.0, &tr(4, "Robin, how does notchling work?", true, Some(3000.0), 3000.0));
+        assert!(teach_hooks(&o).is_empty());
+        e.set_project_names(vec!["notchling".into(), "notchling-web".into()]);
+        let o = e.on_transcript(4000.0, &tr(5, "Robin, how does Notchling work?", true, Some(4000.0), 4000.0));
+        assert_eq!(teach_hooks(&o), vec![&T::Explain { target: Target::Named("notchling".into()) }]);
+        // Busy with a task: not now.
+        e.set_hands(crate::hands::Mode::Running);
+        let o = e.on_transcript(5000.0, &tr(6, "Robin, explain your code.", true, Some(5000.0), 5000.0));
+        assert!(teach_hooks(&o).is_empty());
+        assert!(o.iter().any(|x| matches!(x, Out::Send(Outgoing::Card { text, .. }) if text == crate::teach::BUSY)));
+        e.set_hands(crate::hands::Mode::Idle);
+        // During a tour: navigation without the wake word; "quiet" needs it.
+        e.set_teach(crate::teach::Mode::Waiting);
+        e.set_tour(true);
+        assert_eq!(teach_hooks(&e.on_transcript(6000.0, &tr(7, "Go deeper.", true, Some(6000.0), 6000.0))), vec![&T::Nav(Nav::Deeper)]);
+        assert_eq!(teach_hooks(&e.on_transcript(7000.0, &tr(8, "Why?", true, Some(7000.0), 7000.0))), vec![&T::Nav(Nav::Why)]);
+        assert_eq!(teach_hooks(&e.on_transcript(8000.0, &tr(9, "Next.", true, Some(8000.0), 8000.0))), vec![&T::Nav(Nav::Next)]);
+        assert_eq!(teach_hooks(&e.on_transcript(9000.0, &tr(10, "Quiet.", true, Some(9000.0), 9000.0))), vec![&T::Answer { text: "Quiet".into() }]);
+        assert_eq!(teach_hooks(&e.on_transcript(10_000.0, &tr(11, "Robin, quiet.", true, Some(10_000.0), 10_000.0))), vec![&T::Nav(Nav::Quiet)]);
+        // Not touring: "next" is an answer.
+        e.set_tour(false);
+        assert!(matches!(teach_hooks(&e.on_transcript(11_000.0, &tr(12, "Next.", true, Some(11_000.0), 11_000.0)))[..], [T::Answer { .. }]));
+    }
+
+    #[test]
+    fn while_robin_speaks_only_wake_word_controls_count() {
+        use crate::teach::{Hook as T, Mode, Nav};
+        let sp = |u: i64, text: &str, t: f64| Transcript { speaking: true, ..tr(u, text, true, Some(t), t) };
+        let mut e = eng();
+        e.set_teach(Mode::Thinking);
+        e.set_tour(true);
+        // Its own voice: nothing, not even an answer or a task.
+        assert!(e.on_transcript(0.0, &sp(1, "The entry point calls run.", 0.0)).is_empty());
+        assert!(e.on_transcript(100.0, &sp(2, "Robin, open Notes.", 100.0)).is_empty());
+        assert!(e.on_transcript(200.0, &sp(3, "Next.", 200.0)).is_empty());
+        let o = e.on_transcript(300.0, &sp(4, "Robin, quiet.", 300.0));
+        assert_eq!(o, vec![Out::Send(Outgoing::SpeakStop), Out::Teach(T::Nav(Nav::Quiet))]);
+        let o = e.on_transcript(400.0, &sp(5, "Robin, stop.", 400.0));
+        assert_eq!(o, vec![Out::Send(Outgoing::SpeakStop)], "stops the speech, not the lesson");
+        assert_eq!(e.on_transcript(500.0, &sp(6, "Robin, next.", 500.0))[1], Out::Teach(T::Nav(Nav::Next)));
+        assert_eq!(e.on_transcript(600.0, &sp(7, "Robin, pause.", 600.0))[1], Out::Teach(T::Pause));
+        // Not speaking any more: heard as usual.
+        assert!(!e.on_transcript(700.0, &tr(8, "Robin, open Notes.", true, Some(700.0), 700.0)).is_empty());
+    }
+
+    #[test]
+    fn job_status_and_cancel_need_the_wake_word_and_a_job_for_the_general_phrases() {
+        use crate::jobs::Hook as J;
+        let jobs = |o: &[Out]| o.iter().filter_map(|x| if let Out::Jobs(h) = x { Some(*h) } else { None }).collect::<Vec<_>>();
+        let mut e = eng();
+        assert_eq!(jobs(&e.on_transcript(0.0, &tr(1, "Robin, how's the job going?", true, Some(0.0), 0.0))), vec![J::Status]);
+        assert_eq!(jobs(&e.on_transcript(1000.0, &tr(2, "Robin, cancel the job.", true, Some(1000.0), 1000.0))), vec![J::Cancel]);
+        assert!(jobs(&e.on_transcript(2000.0, &tr(3, "Robin, what are you working on?", true, Some(2000.0), 2000.0))).is_empty());
+        assert!(jobs(&e.on_transcript(3000.0, &tr(4, "how's the job going", true, Some(3000.0), 3000.0))).is_empty());
+        e.set_jobs(true);
+        assert_eq!(jobs(&e.on_transcript(4000.0, &tr(5, "Robin, what are you working on?", true, Some(4000.0), 4000.0))), vec![J::Status]);
+        assert_eq!(jobs(&e.on_transcript(5000.0, &tr(6, "Robin, status.", true, Some(5000.0), 5000.0))), vec![J::Status]);
     }
 
     #[test]

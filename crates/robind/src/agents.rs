@@ -576,6 +576,8 @@ pub struct Gate {
     pub busy: bool,
     pub card_up: bool,
     pub quiet: bool,
+    /// jobs.rs has no room for another job: a hand-off waits (docs/JOBS.md).
+    pub jobs_full: bool,
 }
 
 /// One agent run Robin starts: the agent's own CLI, non-interactive, in `cwd`, with `JOB_ENV` set, in its own
@@ -597,6 +599,8 @@ pub struct Job {
     /// Claude prints JSON (`--output-format json`): the answer and the tool uses it was refused.
     pub claude_json: bool,
     pub timeout_ms: f64,
+    /// A hand-off is a job (jobs.rs): its kind and the label its cards show. None for a message to a session.
+    pub track: Option<(crate::jobs::Kind, String)>,
 }
 
 /// What a finished run gave back. `denied`: tool uses refused because they needed the user's OK.
@@ -641,7 +645,8 @@ enum Shown {
     Confirm { s: Session, msg: String, fork: bool },
     Pick { cands: Vec<Session>, msg: String },
     /// `options` index 2 and 3: the same agents in a new folder.
-    Handoff { question: String, order: [Agent; 2], project: PathBuf, new: bool },
+    /// `research`: no agent was named ("research …", a task Hands gave up on).
+    Handoff { question: String, order: [Agent; 2], project: PathBuf, new: bool, research: bool },
     Result { text: String, file: Option<PathBuf>, retried: bool },
 }
 
@@ -680,6 +685,8 @@ pub struct Agents {
     quiet: HashMap<String, EventKind>,
     card: Option<(String, Shown)>,
     want: Option<(u64, Hook)>,
+    /// The pending scan is for a heavy job the user already said yes to: hand off to Codex without asking again.
+    direct: bool,
     scans: u64,
     jobs: Vec<Running>,
     next: u64,
@@ -893,6 +900,7 @@ impl Agents {
         self.scans += 1;
         let id = self.scans;
         self.want = Some((id, h));
+        self.direct = false;
         let mut out = vec![audit(now, "asked", json!({}))];
         if question.is_none() && self.scanned_at.is_some_and(|t| now - t < CACHE_MS) {
             let s = self.sessions.clone();
@@ -904,6 +912,19 @@ impl Agents {
     }
 
     /// Hands gave up on a task the user asked for: offer to ask ChatGPT instead.
+    /// "Start job" on a heavy offer (jobs.rs): a research question goes to ChatGPT in the best matching project, or a
+    /// new folder, without another card.
+    pub fn research(&mut self, now: f64, question: String) -> Vec<GOut> {
+        let out = self.on_hook(now, Hook::Ask { agent: None, question });
+        self.direct = true;
+        out
+    }
+
+    /// A job's run was cancelled (jobs.rs killed it): forget it, no card.
+    pub fn cancelled(&mut self, id: &str) {
+        self.jobs.retain(|j| j.id != id);
+    }
+
     pub fn offer(&mut self, now: f64, goal: String) -> Vec<GOut> {
         self.on_hook(now, Hook::Ask { agent: None, question: goal })
     }
@@ -942,6 +963,9 @@ impl Agents {
             }
             Hook::Ask { agent, question } => {
                 let project = project.unwrap_or_else(|| Project { path: self.new_folder(&question), new: true });
+                if std::mem::take(&mut self.direct) {
+                    return self.hand_off(now, Agent::Codex, question, project.path, project.new, true, Gate::default());
+                }
                 let order = if agent == Some(Agent::Claude) { [Agent::Claude, Agent::Codex] } else { [Agent::Codex, Agent::Claude] };
                 let place = if project.new {
                     format!("New project: {}", short_path(&project.path, &self.home))
@@ -955,7 +979,7 @@ impl Agents {
                 let id = self.id();
                 let text = format!("Ask {} about this?\n{}\n{place}", who(order[0]), quote(&question, 200));
                 let rec = audit(now, "handoff_offer", json!({"new_project": project.new}));
-                self.set_card(id.clone(), Shown::Handoff { question, order, project: project.path, new: project.new });
+                self.set_card(id.clone(), Shown::Handoff { question, order, project: project.path, new: project.new, research: agent.is_none() });
                 vec![GOut::Send(Outgoing::ChoiceCard { id, text, yes: String::new(), no: "Cancel".into(), ttl_ms: ASK_TTL_MS, options }), rec]
             }
         }
@@ -1026,11 +1050,11 @@ impl Agents {
                 Some(s) => self.confirm(now, &s.clone(), msg),
                 None => vec![],
             },
-            Shown::Handoff { question, order, project, new } => match r.option.filter(|_| r.ok) {
-                Some(i @ 0..=1) => self.hand_off(now, order[i], question, project, new),
+            Shown::Handoff { question, order, project, new, research } => match r.option.filter(|_| r.ok) {
+                Some(i @ 0..=1) => self.hand_off(now, order[i], question, project, new, research, gate),
                 Some(i @ 2..=3) if !new => {
                     let p = self.new_folder(&question);
-                    self.hand_off(now, order[i - 2], question, p, true)
+                    self.hand_off(now, order[i - 2], question, p, true, research, gate)
                 }
                 _ => vec![audit(now, "handoff_cancelled", json!({}))],
             },
@@ -1046,7 +1070,13 @@ impl Agents {
         out
     }
 
-    fn busy_jobs(&self, now: f64) -> Option<Vec<GOut>> {
+    fn busy_jobs(&self, now: f64, gate: Gate) -> Option<Vec<GOut>> {
+        if gate.jobs_full {
+            return Some(vec![
+                GOut::Send(Outgoing::Card { text: format!("I\u{2019}m already running {} jobs. Say \u{201c}Robin, how\u{2019}s the job going?\u{201d} or wait for one to finish.", crate::jobs::MAX_JOBS), ttl_ms: 6000, error: true }),
+                audit(now, "busy", json!({"jobs": self.jobs.len()})),
+            ]);
+        }
         (self.jobs.len() >= MAX_JOBS).then(|| {
             vec![
                 GOut::Send(Outgoing::Card { text: format!("I\u{2019}m already waiting on {MAX_JOBS} agent replies. Try again when one is back."), ttl_ms: 6000, error: true }),
@@ -1059,7 +1089,7 @@ impl Agents {
     /// (non-interactive, so a tool that needs an OK is refused and the card says so), Codex sandboxed to its folder
     /// with no approvals to wait for.
     fn send_message(&mut self, now: f64, s: &Session, msg: String, fork: bool) -> Vec<GOut> {
-        if let Some(o) = self.busy_jobs(now) {
+        if let Some(o) = self.busy_jobs(now, Gate::default()) {
             return o;
         }
         let id = self.id();
@@ -1100,7 +1130,7 @@ impl Agents {
                 msg,
             ],
         };
-        let job = Job { id: id.clone(), agent: s.agent, args, cwd: PathBuf::from(&s.cwd), mkdir: false, answer_file: file, robin_codex_home: false, claude_json: s.agent == Agent::Claude, timeout_ms: JOB_TIMEOUT_MS };
+        let job = Job { id: id.clone(), agent: s.agent, args, cwd: PathBuf::from(&s.cwd), mkdir: false, answer_file: file, robin_codex_home: false, claude_json: s.agent == Agent::Claude, timeout_ms: JOB_TIMEOUT_MS, track: None };
         let text = format!("Sent to {} in {}. I\u{2019}ll show the reply.", s.agent.name(), s.folder());
         let rec = audit(now, "message_sent", json!({"agent": s.agent.as_str(), "fork": fork, "folder": detail_hash(&s.cwd)}));
         self.jobs.push(Running { id, agent: s.agent, session: Some(s.id.clone()), cwd: s.cwd.clone(), t: now, project: None });
@@ -1109,8 +1139,10 @@ impl Agents {
 
     /// Asks the question read-only in the folder. Claude loads only the user's own settings (no project hooks or MCP
     /// servers); Codex runs in Robin's Codex home, which trusts no project, so no project config loads either.
-    fn hand_off(&mut self, now: f64, agent: Agent, question: String, project: PathBuf, new: bool) -> Vec<GOut> {
-        if let Some(o) = self.busy_jobs(now) {
+    /// A hand-off is a job (jobs.rs): its start card, ETA and status come from there, so no card here.
+    #[allow(clippy::too_many_arguments)]
+    fn hand_off(&mut self, now: f64, agent: Agent, question: String, project: PathBuf, new: bool, research: bool, gate: Gate) -> Vec<GOut> {
+        if let Some(o) = self.busy_jobs(now, gate) {
             return o;
         }
         let id = self.id();
@@ -1120,11 +1152,13 @@ impl Agents {
             Agent::Codex => vec!["exec".into(), "--sandbox".into(), "read-only".into(), "--skip-git-repo-check".into(), "-o".into(), file.to_string_lossy().into_owned(), q],
             Agent::Claude => vec!["-p".into(), q, "--permission-mode".into(), "plan".into(), "--setting-sources".into(), "user".into(), "--output-format".into(), "json".into()],
         };
-        let job = Job { id: id.clone(), agent, args, cwd: project.clone(), mkdir: new, answer_file: file, robin_codex_home: agent == Agent::Codex, claude_json: agent == Agent::Claude, timeout_ms: JOB_TIMEOUT_MS };
+        let kind = if research { crate::jobs::Kind::Research } else { crate::jobs::Kind::Handoff };
+        let label = format!("asking {} {}", who(agent), quote(&question, 40));
+        let job = Job { id: id.clone(), agent, args, cwd: project.clone(), mkdir: new, answer_file: file, robin_codex_home: agent == Agent::Codex, claude_json: agent == Agent::Claude, timeout_ms: JOB_TIMEOUT_MS, track: Some((kind, label)) };
         let rec = audit(now, "handoff", json!({"agent": agent.as_str(), "new_project": new, "folder": detail_hash(&project.to_string_lossy())}));
         let cwd = project.to_string_lossy().into_owned();
         self.jobs.push(Running { id, agent, session: None, cwd, t: now, project: Some(project) });
-        vec![GOut::Run(job), GOut::Send(Outgoing::Card { text: format!("Asked {}. I\u{2019}ll show the answer when it is back.", who(agent)), ttl_ms: 4000, error: false }), rec]
+        vec![GOut::Run(job), rec]
     }
 
     /// A run ended: its answer (untrusted, shown only, saved in `~/Robin/answers`) or an error. The result card waits
@@ -1238,7 +1272,14 @@ pub const HANDOFF_CODEX_CONFIG: &str = "# Written by Robin for hand-offs: no MCP
 /// shell, a test run) end with it. `env`: more variables (PATH, a Codex home). Returns the answer, saved 0600 in a
 /// 0700 folder.
 pub async fn run(job: &Job, bin: &Path, env: &[(&str, std::ffi::OsString)]) -> Result<Done, String> {
+    run_counting(job, bin, env, |_| {}).await
+}
+
+/// [`run`], calling `on_line` with the number of output lines so far as they come (Codex `--json` events: a job's
+/// progress, docs/JOBS.md). Nothing of the lines is passed on.
+pub async fn run_counting(job: &Job, bin: &Path, env: &[(&str, std::ffi::OsString)], mut on_line: impl FnMut(u32)) -> Result<Done, String> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use tokio::io::AsyncBufReadExt;
     if job.mkdir && std::fs::create_dir_all(&job.cwd).is_err() {
         return Err("cannot create the folder".into());
     }
@@ -1261,20 +1302,38 @@ pub async fn run(job: &Job, bin: &Path, env: &[(&str, std::ffi::OsString)]) -> R
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let child = cmd.spawn().map_err(|_| "could not start".to_string())?;
+    let mut child = cmd.spawn().map_err(|_| "could not start".to_string())?;
     let mut group = Group(child.id().and_then(|p| i32::try_from(p).ok()));
-    let out = match tokio::time::timeout(std::time::Duration::from_secs_f64(job.timeout_ms / 1000.0), child.wait_with_output()).await {
+    let stdout = child.stdout.take().ok_or("could not run")?;
+    let work = async {
+        let mut r = tokio::io::BufReader::new(stdout);
+        let (mut buf, mut line, mut n) = (Vec::new(), Vec::new(), 0u32);
+        loop {
+            line.clear();
+            if r.read_until(b'\n', &mut line).await? == 0 {
+                break;
+            }
+            n += 1;
+            on_line(n);
+            if buf.len() < 1 << 20 {
+                buf.extend_from_slice(&line);
+            }
+        }
+        let status = child.wait().await?;
+        Ok::<_, std::io::Error>((buf, status))
+    };
+    let (stdout, status) = match tokio::time::timeout(std::time::Duration::from_secs_f64(job.timeout_ms / 1000.0), work).await {
         Err(_) => return Err(format!("no answer in {} minutes", (job.timeout_ms / 60_000.0).round())),
         Ok(Err(_)) => return Err("could not run".into()),
         Ok(Ok(o)) => o,
     };
     // Ended by itself: whatever it left running in its group is its own business.
     group.0 = None;
-    let stdout: String = String::from_utf8_lossy(&out.stdout).chars().take(1 << 20).collect();
+    let stdout: String = String::from_utf8_lossy(&stdout).chars().take(1 << 20).collect();
     let (text, denied) = if job.claude_json { claude_result(&stdout) } else { (stdout, 0) };
     let text = std::fs::read_to_string(&job.answer_file).ok().filter(|t| !t.trim().is_empty() && !job.claude_json).unwrap_or(text);
-    if text.trim().is_empty() && !out.status.success() {
-        return Err(format!("it stopped with code {}", out.status.code().unwrap_or(-1)));
+    if text.trim().is_empty() && !status.success() {
+        return Err(format!("it stopped with code {}", status.code().unwrap_or(-1)));
     }
     let saved = std::fs::OpenOptions::new()
         .write(true)
@@ -1333,7 +1392,7 @@ mod tests {
         Event { agent: Agent::Claude, session: session.into(), cwd: cwd.into(), kind }
     }
 
-    const FREE: Gate = Gate { busy: false, card_up: false, quiet: false };
+    const FREE: Gate = Gate { busy: false, card_up: false, quiet: false, jobs_full: false };
 
     fn yes() -> Reply<'static> {
         Reply { ok: true, ..Default::default() }
@@ -1826,7 +1885,7 @@ mod tests {
         let pidf = d.path().join("child.pid");
         std::fs::write(&bin, format!("#!/bin/sh\nsleep 30 &\necho $! > '{}'\nsleep 30\n", pidf.display())).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let job = Job { id: "j".into(), agent: Agent::Claude, args: vec![], cwd: d.path().into(), mkdir: false, answer_file: d.path().join("answers/a.md"), robin_codex_home: false, claude_json: false, timeout_ms: 3000.0 };
+        let job = Job { id: "j".into(), agent: Agent::Claude, args: vec![], cwd: d.path().into(), mkdir: false, answer_file: d.path().join("answers/a.md"), robin_codex_home: false, claude_json: false, timeout_ms: 3000.0, track: None };
         assert!(run(&job, &bin, &[]).await.unwrap_err().starts_with("no answer"));
         let child: i32 = std::fs::read_to_string(&pidf).unwrap().trim().parse().unwrap();
         // The killed child is reaped by launchd, not at once on a loaded machine: wait up to 5 s (it would sleep 30).
@@ -1850,12 +1909,65 @@ mod tests {
         std::fs::write(&bin, "#!/bin/sh\n[ \"$ROBIN_AGENT_JOB\" = 1 ] && echo '{\"result\":\"hi\",\"permission_denials\":[{}]}'\n").unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let f = d.path().join("Robin/answers/1-x.md");
-        let job = Job { id: "j".into(), agent: Agent::Claude, args: vec![], cwd: d.path().into(), mkdir: false, answer_file: f.clone(), robin_codex_home: false, claude_json: true, timeout_ms: 5000.0 };
+        let job = Job { id: "j".into(), agent: Agent::Claude, args: vec![], cwd: d.path().into(), mkdir: false, answer_file: f.clone(), robin_codex_home: false, claude_json: true, timeout_ms: 5000.0, track: None };
         let r = run(&job, &bin, &[]).await.unwrap();
         assert_eq!(r, Done { text: "hi".into(), file: Some(f.clone()), denied: 1 });
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "hi");
         assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::metadata(f.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    #[tokio::test]
+    async fn a_run_counts_its_output_lines_as_progress() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("fake-codex");
+        let f = d.path().join("c/x.raw");
+        std::fs::write(&bin, format!("#!/bin/sh\necho '{{\"type\":\"a\"}}'\necho '{{\"type\":\"b\"}}'\necho '{{\"type\":\"c\"}}'\nprintf '{{\"summary\":\"s\"}}' > '{}'\n", f.display())).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let job = Job { id: "cm1".into(), agent: Agent::Codex, args: vec![], cwd: d.path().into(), mkdir: false, answer_file: f.clone(), robin_codex_home: false, claude_json: false, timeout_ms: 5000.0, track: None };
+        let mut seen = vec![];
+        let r = run_counting(&job, &bin, &[], |n| seen.push(n)).await.unwrap();
+        assert_eq!(seen, vec![1, 2, 3]);
+        assert_eq!(r.text, "{\"summary\":\"s\"}", "the -o file is the answer, not the event stream");
+    }
+
+    #[test]
+    fn handoffs_are_jobs_with_a_kind_and_label_and_wait_for_room() {
+        let mut a = Agents::new(PathBuf::from("/h"));
+        let o = a.on_hook(0.0, Hook::Ask { agent: None, question: "best vector database for embeddings".into() });
+        let o = a.on_scanned(1.0, scan_id(&o), vec![], None);
+        let o = a.on_choice(2.0, &card_id(&o), pick(0), FREE);
+        let job = run_of(&o);
+        assert_eq!(job.track, Some((crate::jobs::Kind::Research, "asking ChatGPT \u{201c}best vector database for embeddings\u{201d}".into())));
+        assert!(sends(&o).is_empty(), "the job's own card says it started");
+        let o = a.on_hook(3.0, Hook::Ask { agent: Some(Agent::Codex), question: "how do lifetimes work".into() });
+        let o = a.on_scanned(4.0, scan_id(&o), vec![], None);
+        assert_eq!(run_of(&a.on_choice(5.0, &card_id(&o), pick(0), FREE)).track.map(|t| t.0), Some(crate::jobs::Kind::Handoff));
+        // No room for another job: nothing runs.
+        let o = a.on_hook(6.0, Hook::Ask { agent: None, question: "another long question".into() });
+        let o = a.on_scanned(7.0, scan_id(&o), vec![], None);
+        let o = a.on_choice(8.0, &card_id(&o), pick(0), Gate { jobs_full: true, ..FREE });
+        assert!(!o.iter().any(|x| matches!(x, GOut::Run(_))));
+        assert!(card_text(&o).contains("already running 2 jobs"));
+        // A cancelled run is forgotten: its end shows nothing.
+        a.cancelled(&job.id);
+        assert!(a.on_job_done(9.0, &job.id, Err("killed".into()), FREE).is_empty());
+    }
+
+    #[test]
+    fn a_heavy_job_the_user_started_goes_to_chatgpt_without_another_card() {
+        let mut a = Agents::new(PathBuf::from("/h"));
+        let o = a.research(0.0, "compare every vector database".into());
+        let o = a.on_scanned(1.0, scan_id(&o), vec![], Some(Project { path: "/h/Desktop/open/robin".into(), new: false }));
+        let job = run_of(&o);
+        assert_eq!((job.agent, job.cwd.clone(), job.track.as_ref().map(|t| t.0)), (Agent::Codex, PathBuf::from("/h/Desktop/open/robin"), Some(crate::jobs::Kind::Research)));
+        assert!(job.args.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+        assert!(!sends(&o).iter().any(|m| matches!(m, Outgoing::ChoiceCard { .. })));
+        // The next question asks as before.
+        let o = a.on_hook(2.0, Hook::Ask { agent: None, question: "something else to ask".into() });
+        let o = a.on_scanned(3.0, scan_id(&o), vec![], None);
+        assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::ChoiceCard { .. })));
     }
 
     #[tokio::test]

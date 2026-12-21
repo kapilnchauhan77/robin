@@ -70,7 +70,7 @@ pub enum Here {
 }
 
 /// Voice: "Robin, how's the job going?", "Robin, cancel the job" (wake word needed, the engine checks).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hook {
     Status,
     Cancel,
@@ -195,7 +195,13 @@ fn clock(ms: f64) -> String {
 pub fn speech_text(s: &str) -> String {
     const PREP: &[&str] = &["to", "for", "with", "at", "from", "by", "about", "of", "ask", "tell", "let"];
     let mut out: Vec<String> = vec![];
+    // The word before was a "Robin" that became "I": its verb agrees ("Robin reads" is "I read").
+    let mut subject = false;
     for w in s.split(' ') {
+        if std::mem::take(&mut subject) {
+            out.push(first_person(w));
+            continue;
+        }
         let lower = w.to_lowercase();
         let core = lower.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '\u{2019}');
         let (lead, trail) = {
@@ -219,12 +225,35 @@ pub fn speech_text(s: &str) -> String {
         match rep {
             Some(r) => {
                 let trail = trail.trim_start_matches(['\'', '\u{2019}', 's']);
+                subject = r == "I" && trail.is_empty();
                 out.push(format!("{lead}{r}{trail}"));
             }
             None => out.push(w.to_string()),
         }
     }
     out.join(" ")
+}
+
+/// A third-person verb after "I": "reads" is "read", "watches" "watch", "tries" "try", "is" "am", "has" "have".
+fn first_person(w: &str) -> String {
+    let end = w.find(|c: char| !c.is_alphabetic()).unwrap_or(w.len());
+    let (word, rest) = w.split_at(end);
+    let lower = word.to_lowercase();
+    let base = match lower.as_str() {
+        "is" => "am".to_string(),
+        "has" => "have".into(),
+        "does" => "do".into(),
+        "goes" => "go".into(),
+        "was" | "this" | "always" | "also" | "just" | "thus" => lower.clone(),
+        l if l.len() > 4 && l.ends_with("ies") => format!("{}y", &l[..l.len() - 3]),
+        l if ["ches", "shes", "sses", "xes", "zes"].iter().any(|e| l.ends_with(e)) => l[..l.len() - 2].to_string(),
+        l if l.len() > 2 && l.ends_with('s') && !l.ends_with("ss") && !l.ends_with("us") => l[..l.len() - 1].to_string(),
+        _ => lower.clone(),
+    };
+    if base == lower {
+        return w.to_string();
+    }
+    format!("{base}{rest}")
 }
 
 /// The ETA history file: `[{"kind","size","ms"}]`, durations only.
@@ -312,6 +341,7 @@ impl Jobs {
 
     /// Starts tracking job `id` (its run is started by the daemon). `files`: the repository's file count for a code
     /// map (sets the size and the default ETA). Says so on a card and aloud.
+    #[allow(clippy::too_many_arguments)]
     pub fn start(&mut self, now: f64, id: &str, kind: Kind, label: &str, files: u32, then: Then, key: Option<String>) -> Vec<JOut> {
         let mut out = vec![];
         if let Some(why) = self.refuse(kind, key.as_deref()) {
@@ -768,8 +798,10 @@ mod tests {
     fn speech_never_says_robin() {
         assert_eq!(speech_text("Robin opened the file for Robin."), "I opened the file for me.");
         assert_eq!(speech_text("This is Robin's engine."), "This is my engine.");
-        assert_eq!(speech_text("robin reads it"), "I reads it");
+        assert_eq!(speech_text("robin reads it"), "I read it");
         assert_eq!(speech_text("Reading the robin code: about 1 min left."), "Reading my code: about 1 min left.");
+        assert_eq!(speech_text("Robin reads the screen, then Robin watches it and Robin is done."), "I read the screen, then I watch it and I am done.");
+        assert_eq!(speech_text("Robin tries, Robin has a plan."), "I try, I have a plan.");
         assert!(!speech_text("Ask Robin, then ROBIN answers").to_lowercase().contains("robin"));
     }
 

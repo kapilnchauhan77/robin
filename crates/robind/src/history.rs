@@ -582,7 +582,7 @@ impl History {
         for p in PROPS {
             if let Some(v) = e.properties.get(*p).and_then(|v| v.as_str().map(String::from).or_else(|| v.as_i64().map(|n| n.to_string()))) {
                 let v: String = v.chars().take(120).collect();
-                out.push(format!("{}: {v}{}", p.replace('_', " "), src(&e.provenance)));
+                out.push(format!("{}, {}: {v}{}", e.name, p.replace('_', " "), src(&e.provenance)));
             }
         }
         let mut rels: Vec<&Relation> = self.graph.relations.iter().filter(|r| r.source_id == e.id || r.target_id == e.id).collect();
@@ -752,7 +752,7 @@ mod tests {
         let (text, n) = h.card("Akshay", Some("Last talked 2026-12-20 in Slack.".into()));
         assert_eq!(n, CARD_FACTS);
         assert!(text.starts_with("Akshay Rao (Person)"), "{text}");
-        assert!(text.contains("\u{2022} role: Team lead (People index.md:3)"), "{text}");
+        assert!(text.contains("\u{2022} Akshay Rao, role: Team lead (People index.md:3)"), "{text}");
         assert!(text.contains("\u{2022} Akshay Rao works at Procys (People index.md:7)"), "{text}");
         assert!(text.ends_with("Last talked 2026-12-20 in Slack."), "{text}");
         assert_eq!(text.matches('\u{2022}').count(), 6);

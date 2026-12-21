@@ -1,0 +1,46 @@
+# Jobs
+
+Work that takes minutes runs as a background job: Robin says it started one, gives an ETA, answers "how's the job going?", says when it is late, and goes on with the result when it is done. Code: `crates/robind/src/jobs.rs` (a pure state machine), wired in `main.rs`, routed in `engine.rs`.
+
+## 1. What is a job
+
+| Job | Kind | Started by |
+|---|---|---|
+| Reading a repository for an explain tour (TEACH.md section 9) | `codemap` | "Robin, explain your code / this project / the <name> code" when no map is cached for that commit |
+| "Robin, ask ChatGPT …", "Robin, research …" | `research` | the hand-off card (AGENTS.md 4) |
+| "Robin, ask Claude …" | `handoff` | the hand-off card |
+| A task or question the planner says is not for the screen | `research` or `codemap` | "Start job" on the offer card (section 4) |
+| Reading a document for a tour (TEACH.md section 9) | `docmap` | "Robin, explain the RCM guide" when no map is cached for that document |
+| "Robin, what does the RCM guide say about …", "Robin, according to the handover guide, …" | `docask` | the question (section 4) |
+
+GUI tasks stay with Hands. At most 2 jobs run at once, at most one code map per repository and one map per document. Lessons and Hands tasks go on while a job runs.
+
+## 2. Start, ETA and updates
+
+- On start, a card and speech: "This needs a deeper look, so I've started a job: <label>. About <N> min." Speech never says "Robin" ("reading the robin code" is spoken "reading my code").
+- ETA: the median duration of the last 10 finished jobs of the same kind and size (a code map's size bucket: under 100, 100 to 499, 500 to 1999, 2000 or more tracked files; a document's: under 300, 300 to 999, 1000 or more lines). With no history: a code map 90 s plus 15 s per 100 files (at most 10 min), a document map 60 s plus 10 s per 100 lines (at most 5 min), a question on a document 40 s plus 3 s per 100 lines (at most 2 min), research 3 min, a hand-off 2 min. Durations only are kept in `~/Library/Application Support/Robin/jobs.json` (mode 0600, written whole then renamed): kind, size bucket, milliseconds.
+- Half way through the ETA, if it still runs: "Still working on <label>: about N min left." Past the ETA: "<label>: taking longer than expected, now about N min." (the new ETA is the time so far plus half the old ETA, at least 1 min; at most 3 times). Neither card shows while a lesson, a task or a demo runs.
+- Progress: a code map counts Codex's `--json` events (one line each). The status card shows the count; nothing of the events is kept.
+
+## 3. Voice
+
+Wake word needed.
+
+- "Robin, how's the job going?", "job status", "is the job done", "how much longer": a card and speech listing each job with time so far, time left and steps. "Robin, status", "what are you working on", "what are you doing" count only while a job runs.
+- "Robin, cancel the job" (also "stop the job", "kill the job"): a click-only card "Cancel the job: <label>?" (**Cancel job** / **Keep**, `keys: false`), or one button per job when 2 run. Cancel kills the run's whole process group and says "Cancelled the job: <label>."
+
+## 4. When it is done
+
+- A code map starts its tour at once, unless the user started a lesson, a task or a demo meanwhile: then an unasked card "The code map of <name> is ready. Start now?" (**Start** / **Later**). A document map the same, with "The map of <name> is ready. Start now?".
+- A hand-off's answer shows on the agents card as before (AGENTS.md 4).
+- Questions on a document. "Robin, what does the RCM guide say about claim denials?" or "Robin, according to the handover guide, how do I close the month?" (wake word; the name ends with doc, document, guide, handbook or manual; also during a lesson). The document is found as for a document tour (TEACH.md section 9): a card asks when several fit and says so when none does. Codex answers from that file only: `codex exec --sandbox read-only --skip-git-repo-check -o <answer file>` in `~/Robin/docs` with Robin's own Codex home, the prompt naming only that file and asking for a last line `Lines: <first>-<last>`. The answer is saved in `~/Robin/answers` (0600) and shown like a hand-off's: "ChatGPT on <document> answered: …" (at most 400 characters) with **Open full answer** and **Dismiss**; it waits while a lesson or a task runs, as hand-off answers do. While an explain tour runs, the lines it rests on show at once in the board's code panel (only when they are inside the file), and Open in editor opens the document at the line.
+- A failed job says so on a card and aloud: "The job <label> did not work: <reason>."
+- Heavy offers. The Hands planner may answer `{"heavy":{"why","kind"}}` instead of an action, and Look may add `"heavy"` next to its short answer. For a task the user asked for, Robin offers a job on a click-only card "This needs a deeper look (<why>). Start a background job?" with **Start job** / **Do it here** / **Cancel**. Start job: research goes to ChatGPT in the best matching project (or a new folder) without the hand-off card; codemap starts an explain tour of the project in front. Do it here: the task runs again and is not offered a job a second time; for Look the short answer shows again. A goal Robin read (a notification, a suggestion) is never offered a job.
+
+## 5. Records
+
+`audit.jsonl`: `{kind:"jobs", event, job, job_kind, ...}`. Events: `start` (`eta_ms`, `running`), `done` and `failed` (`ms`, `eta_ms`, `ok`, `steps`), `late` (`eta_ms`), `status` (`running`), `cancelled`, `offer`. Ids and counts only: never a label, goal, question, path, document name or answer. A question on a document also writes `{kind:"agents", event:"doc_question", found}` (how many documents fit) and its `result` carries `doc: true`. Logs say `codemap <id> components=<n> kept_files=<n> dropped=<n>`. Eval runs (`ROBIN_EVAL=1`) start no jobs, speak nothing and write no job records.
+
+## 6. Not verified live
+
+Unit tests cover the phrases, ETA defaults and median, the history file's mode and contents, the start card and speech, the limits, the half-way and late cards, the ready card while busy, status, cancel, heavy offers and eval mode, and for documents the phrases, matching, the job's arguments, the answer card and the cited lines, on fixture files. One real code map ran on this repository (see the handover); no real document map or document question has run. Not yet run through the app: the speech, the cards and a real cancel.

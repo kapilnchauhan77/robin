@@ -28,5 +28,7 @@ pub mod guide;
 pub mod teach;
 pub mod contacts;
 pub mod agents;
+pub mod jobs;
+pub mod codemap;
 pub mod agent_hooks;
 pub mod remote;

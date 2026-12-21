@@ -601,6 +601,12 @@ impl Brains {
                     if let Some((kind, label)) = &job.track {
                         let r = self.jobs.start(now_ms(), &job.id, *kind, label, 0, jobs::Then::Agents, None);
                         res.extend(self.jobs_outs(r));
+                        // jobs.rs refused it (no room): it never runs.
+                        if self.jobs.get(&job.id).is_none() {
+                            eprintln!("robind: agents run {} refused", job.id);
+                            self.agents.cancelled(&job.id);
+                            continue;
+                        }
                     }
                     let tx = self.ev_tx.clone();
                     self.agent_runs.retain(|(_, h)| !h.is_finished());
@@ -1355,7 +1361,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     // A task the user asked for that the planner could not do: offer to ask ChatGPT (docs/AGENTS.md).
                     if v["kind"] == "task" && v["why"] == "gave_up" {
                         if let Some(goal) = b.hands.take_gave_up() {
-                            let r = b.agents.offer(now_ms(), goal);
+                            let g = b.agents_gate(now_ms());
+                            let r = b.agents.offer(now_ms(), goal, g);
                             queue.extend(b.agents_outs(r));
                         }
                     }
@@ -1584,7 +1591,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         agents::Hook::Ask { .. } => "ask",
                         agents::Hook::DocAsk { .. } => "doc question",
                     });
-                    let r = b.agents.on_hook(now_ms(), h);
+                    let g = b.agents_gate(now_ms());
+                    let r = b.agents.on_hook(now_ms(), h, g);
                     queue.extend(b.agents_outs(r));
                 }
                 Out::Jobs(h) => {
@@ -1965,7 +1973,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                     Ev::AgentsScanned(id, sessions, project) => {
-                        let r = b.agents.on_scanned(now_ms(), id, sessions, project);
+                        let g = b.agents_gate(now_ms());
+                        let r = b.agents.on_scanned(now_ms(), id, sessions, project, g);
                         let outs = b.agents_outs(r);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }

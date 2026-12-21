@@ -715,8 +715,9 @@ pub struct Agents {
     quiet: HashMap<String, EventKind>,
     card: Option<(String, Shown)>,
     want: Option<(u64, Hook)>,
-    /// The pending scan is for a heavy job the user already said yes to: hand off to Codex without asking again.
-    direct: bool,
+    /// A scan for a heavy job the user already said yes to (its scan id and question): hand off to Codex without
+    /// asking again. Its own slot, so a later request does not lose it.
+    direct: Option<(u64, String)>,
     scans: u64,
     jobs: Vec<Running>,
     next: u64,
@@ -919,12 +920,12 @@ impl Agents {
 
     /// What the user asked for by voice. A question always lists afresh (it also looks for a project); the list and a
     /// message use a listing up to 5 s old.
-    pub fn on_hook(&mut self, now: f64, h: Hook) -> Vec<GOut> {
+    pub fn on_hook(&mut self, now: f64, h: Hook, gate: Gate) -> Vec<GOut> {
         if self.eval {
             return vec![];
         }
         if let Hook::DocAsk { doc, question } = h {
-            return self.doc_ask(now, &doc, question);
+            return self.doc_ask(now, &doc, question, gate);
         }
         let question = match &h {
             Hook::Ask { question, .. } => Some(question.clone()),
@@ -933,11 +934,10 @@ impl Agents {
         self.scans += 1;
         let id = self.scans;
         self.want = Some((id, h));
-        self.direct = false;
         let mut out = vec![audit(now, "asked", json!({}))];
         if question.is_none() && self.scanned_at.is_some_and(|t| now - t < CACHE_MS) {
             let s = self.sessions.clone();
-            out.extend(self.on_scanned(now, id, s, None));
+            out.extend(self.on_scanned(now, id, s, None, gate));
         } else {
             out.insert(0, GOut::Scan { id, question });
         }
@@ -948,14 +948,18 @@ impl Agents {
     /// "Start job" on a heavy offer (jobs.rs): a research question goes to ChatGPT in the best matching project, or a
     /// new folder, without another card.
     pub fn research(&mut self, now: f64, question: String) -> Vec<GOut> {
-        let out = self.on_hook(now, Hook::Ask { agent: None, question });
-        self.direct = true;
-        out
+        if self.eval {
+            return vec![];
+        }
+        self.scans += 1;
+        let id = self.scans;
+        self.direct = Some((id, question.clone()));
+        vec![GOut::Scan { id, question: Some(question) }, audit(now, "asked", json!({}))]
     }
 
     /// "What does the RCM guide say about …": the document in ~/Robin/docs the words name (a card asks when several
     /// fit), then a read-only Codex run on it. The folder is small: read here.
-    fn doc_ask(&mut self, now: f64, said: &str, question: String) -> Vec<GOut> {
+    fn doc_ask(&mut self, now: f64, said: &str, question: String, gate: Gate) -> Vec<GOut> {
         let dir = crate::codemap::docs_dir(&self.home);
         let files = crate::codemap::doc_files(&dir);
         let found = crate::codemap::doc_match(said, &files);
@@ -971,7 +975,7 @@ impl Agents {
             }
             [one] => {
                 let mut out = vec![rec];
-                out.extend(self.doc_run(now, dir, one.clone(), question, Gate::default()));
+                out.extend(self.doc_run(now, dir, one.clone(), question, gate));
                 out
             }
             many => {
@@ -1011,12 +1015,18 @@ impl Agents {
         self.jobs.retain(|j| j.id != id);
     }
 
-    pub fn offer(&mut self, now: f64, goal: String) -> Vec<GOut> {
-        self.on_hook(now, Hook::Ask { agent: None, question: goal })
+    pub fn offer(&mut self, now: f64, goal: String, gate: Gate) -> Vec<GOut> {
+        self.on_hook(now, Hook::Ask { agent: None, question: goal }, gate)
     }
 
     /// The fresh list (and the project for a question): the asked-for card. A listing for an older request is dropped.
-    pub fn on_scanned(&mut self, now: f64, id: u64, sessions: Vec<Session>, project: Option<Project>) -> Vec<GOut> {
+    pub fn on_scanned(&mut self, now: f64, id: u64, sessions: Vec<Session>, project: Option<Project>, gate: Gate) -> Vec<GOut> {
+        if let Some((_, question)) = self.direct.take_if(|(d, _)| *d == id) {
+            self.sessions = sessions;
+            self.scanned_at = Some(now);
+            let project = project.unwrap_or_else(|| Project { path: self.new_folder(&question), new: true });
+            return self.hand_off(now, Agent::Codex, question, project.path, project.new, true, gate);
+        }
         if self.want.as_ref().is_none_or(|(w, _)| *w != id) {
             return vec![];
         }
@@ -1051,9 +1061,6 @@ impl Agents {
             }
             Hook::Ask { agent, question } => {
                 let project = project.unwrap_or_else(|| Project { path: self.new_folder(&question), new: true });
-                if std::mem::take(&mut self.direct) {
-                    return self.hand_off(now, Agent::Codex, question, project.path, project.new, true, Gate::default());
-                }
                 let order = if agent == Some(Agent::Claude) { [Agent::Claude, Agent::Codex] } else { [Agent::Codex, Agent::Claude] };
                 let place = if project.new {
                     format!("New project: {}", short_path(&project.path, &self.home))
@@ -1130,7 +1137,7 @@ impl Agents {
                 (true, None) if live && ev.agent == Agent::Claude => vec![GOut::OpenSession { session: ev.session }],
                 _ => vec![],
             },
-            Shown::Summary if r.ok => self.on_hook(now, Hook::Status),
+            Shown::Summary if r.ok => self.on_hook(now, Hook::Status, gate),
             Shown::Summary => vec![],
             Shown::Confirm { s, msg, fork } if r.ok => self.send_message(now, &s, msg, fork),
             Shown::Confirm { s, .. } => vec![audit(now, "message_cancelled", json!({"agent": s.agent.as_str()}))],
@@ -1662,8 +1669,8 @@ mod tests {
     #[test]
     fn a_message_to_a_running_claude_goes_to_a_fork() {
         let mut a = Agents::new(PathBuf::from("/h"));
-        let o = a.on_hook(0.0, Hook::Tell { target: "robin".into(), msg: "run the tests".into() });
-        let o = a.on_scanned(10.0, scan_id(&o), vec![sess(Agent::Claude, "c1", "/h/robin", 5.0, true, false)], None);
+        let o = a.on_hook(0.0, Hook::Tell { target: "robin".into(), msg: "run the tests".into() }, Gate::default());
+        let o = a.on_scanned(10.0, scan_id(&o), vec![sess(Agent::Claude, "c1", "/h/robin", 5.0, true, false)], None, Gate::default());
         assert!(card_text(&o).ends_with("It is open in a terminal: this goes to a copy of the session, and the reply comes from the copy."));
         let job = run_of(&a.on_choice(20.0, &card_id(&o), yes(), FREE));
         assert_eq!(&job.args[..3], ["--resume", "c1", "--fork-session"]);
@@ -1674,8 +1681,8 @@ mod tests {
         let now = 1_000_000.0;
         for s in [sess(Agent::Codex, "x1", "/h/api", now - 1000.0, false, false), sess(Agent::Codex, "x1", "/h/api", now - 500_000.0, true, true)] {
             let mut a = Agents::new(PathBuf::from("/h"));
-            let o = a.on_hook(now, Hook::Tell { target: "api".into(), msg: "rebase".into() });
-            let o = a.on_scanned(now, scan_id(&o), vec![s], None);
+            let o = a.on_hook(now, Hook::Tell { target: "api".into(), msg: "rebase".into() }, Gate::default());
+            let o = a.on_scanned(now, scan_id(&o), vec![s], None, Gate::default());
             assert_eq!(card_text(&o), "Codex in api is working now. I won\u{2019}t resume it while it runs: ask again when it has finished.");
             assert!(!o.iter().any(|x| matches!(x, GOut::Run(_))) && a.card.is_none());
         }
@@ -1709,8 +1716,8 @@ mod tests {
         let o = a.tick(40.0, FREE);
         assert_eq!(card_text(&o), "Claude in r is waiting for you.");
         // Covered by a card of ours (the list asked for by voice): it comes back too.
-        let o = a.on_hook(50.0, Hook::Tell { target: "x".into(), msg: "y".into() });
-        a.on_scanned(60.0, scan_id(&o), vec![sess(Agent::Claude, "a", "/h/x", 1.0, false, false), sess(Agent::Claude, "b", "/h/x", 2.0, false, false)], None);
+        let o = a.on_hook(50.0, Hook::Tell { target: "x".into(), msg: "y".into() }, Gate::default());
+        a.on_scanned(60.0, scan_id(&o), vec![sess(Agent::Claude, "a", "/h/x", 1.0, false, false), sess(Agent::Claude, "b", "/h/x", 2.0, false, false)], None, Gate::default());
         let ours = a.card.as_ref().unwrap().0.clone();
         assert_eq!(card_text(&a.on_choice(70.0, &ours, no(), FREE)), "Claude in r is waiting for you.");
     }
@@ -1731,8 +1738,8 @@ mod tests {
     #[test]
     fn a_split_sign_in_says_so() {
         let mut a = Agents::new(PathBuf::from("/h"));
-        let o = a.on_hook(0.0, Hook::Ask { agent: None, question: "a long enough question".into() });
-        let o = a.on_scanned(1.0, scan_id(&o), vec![], None);
+        let o = a.on_hook(0.0, Hook::Ask { agent: None, question: "a long enough question".into() }, Gate::default());
+        let o = a.on_scanned(1.0, scan_id(&o), vec![], None, Gate::default());
         let job = run_of(&a.on_choice(2.0, &card_id(&o), pick(0), FREE));
         let o = a.on_job_done(3.0, &job.id, Err(auth_error("codex_auth_split")), FREE);
         assert!(card_text(&o).starts_with("ChatGPT (long-enough-question) did not answer (Robin\u{2019}s ChatGPT sign-in is out of sync; open Codex once to refresh)."), "{}", card_text(&o));
@@ -1742,8 +1749,8 @@ mod tests {
     #[test]
     fn a_result_is_shown_again_once_when_missed() {
         let mut a = Agents::new(PathBuf::from("/h"));
-        let o = a.on_hook(0.0, Hook::Ask { agent: None, question: "a long enough question".into() });
-        let o = a.on_scanned(1.0, scan_id(&o), vec![], None);
+        let o = a.on_hook(0.0, Hook::Ask { agent: None, question: "a long enough question".into() }, Gate::default());
+        let o = a.on_scanned(1.0, scan_id(&o), vec![], None, Gate::default());
         let job = run_of(&a.on_choice(2.0, &card_id(&o), pick(0), FREE));
         let o = a.on_job_done(3.0, &job.id, done("forty two"), FREE);
         let id = card_id(&o);
@@ -1754,8 +1761,8 @@ mod tests {
         assert!(a.on_choice(5.0, &id, Reply { why: Some("timeout"), ..no() }, FREE).is_empty());
         assert!(a.tick(6.0, FREE).is_empty());
         // Replaced by someone else's card: back once too; dismissed: gone.
-        let o = a.on_hook(10.0, Hook::Ask { agent: None, question: "another long question".into() });
-        let o = a.on_scanned(11.0, scan_id(&o), vec![], None);
+        let o = a.on_hook(10.0, Hook::Ask { agent: None, question: "another long question".into() }, Gate::default());
+        let o = a.on_scanned(11.0, scan_id(&o), vec![], None, Gate::default());
         let job = run_of(&a.on_choice(12.0, &card_id(&o), pick(0), FREE));
         a.on_job_done(13.0, &job.id, done("answer two"), FREE);
         a.replaced();
@@ -1792,9 +1799,9 @@ mod tests {
     fn tell_resolves_or_asks_which() {
         let mut a = Agents::new(PathBuf::from("/h"));
         let s = vec![sess(Agent::Claude, "a", "/x/web-app", 2.0, false, false), sess(Agent::Codex, "b", "/y/web-site", 1.0, false, false)];
-        let o = a.on_hook(0.0, Hook::Tell { target: "web".into(), msg: "rebase".into() });
+        let o = a.on_hook(0.0, Hook::Tell { target: "web".into(), msg: "rebase".into() }, Gate::default());
         assert!(matches!(o[0], GOut::Scan { question: None, .. }));
-        let o = a.on_scanned(200_000.0, scan_id(&o), s.clone(), None);
+        let o = a.on_scanned(200_000.0, scan_id(&o), s.clone(), None, Gate::default());
         let (id, options) = sends(&o).iter().find_map(|m| if let Outgoing::ChoiceCard { id, options, .. } = m { Some((id.clone(), options.clone())) } else { None }).unwrap();
         assert_eq!(options, ["Claude \u{b7} web-app", "Codex \u{b7} web-site"]);
         let o = a.on_choice(200_010.0, &id, pick(1), FREE);
@@ -1812,7 +1819,7 @@ mod tests {
         assert_eq!(job.args, want);
         assert!(!job.args.iter().any(|x| x.contains("danger") || x.contains("bypass")));
         // Nobody by that name. The listing is reused (under 5 s old): no second scan.
-        let o = a.on_hook(200_030.0, Hook::Tell { target: "payments".into(), msg: "x".into() });
+        let o = a.on_hook(200_030.0, Hook::Tell { target: "payments".into(), msg: "x".into() }, Gate::default());
         assert!(!o.iter().any(|x| matches!(x, GOut::Scan { .. })));
         assert!(card_text(&o).starts_with("I can\u{2019}t find an agent for"));
     }
@@ -1820,9 +1827,9 @@ mod tests {
     #[test]
     fn handoff_defaults_to_chatgpt_in_a_new_project() {
         let mut a = Agents::new(PathBuf::from("/h"));
-        let o = a.on_hook(0.0, Hook::Ask { agent: None, question: "best vector database for embeddings".into() });
+        let o = a.on_hook(0.0, Hook::Ask { agent: None, question: "best vector database for embeddings".into() }, Gate::default());
         assert!(matches!(&o[0], GOut::Scan { question: Some(q), .. } if q == "best vector database for embeddings"));
-        let o = a.on_scanned(10.0, scan_id(&o), vec![], None);
+        let o = a.on_scanned(10.0, scan_id(&o), vec![], None, Gate::default());
         assert_eq!(card_text(&o), "Ask ChatGPT about this?\n\u{201c}best vector database for embeddings\u{201d}\nNew project: ~/Robin/projects/vector-database-embeddings");
         assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::ChoiceCard { options, .. } if options == &["ChatGPT", "Claude"])));
         let job = run_of(&a.on_choice(20.0, &card_id(&o), pick(0), FREE));
@@ -1843,8 +1850,8 @@ mod tests {
     #[test]
     fn handoff_to_claude_in_an_existing_project_is_read_only() {
         let mut a = Agents::new(PathBuf::from("/h"));
-        let o = a.on_hook(0.0, Hook::Ask { agent: Some(Agent::Claude), question: "how does robin route wake words".into() });
-        let o = a.on_scanned(10.0, scan_id(&o), vec![], Some(Project { path: "/h/Desktop/open/robin".into(), new: false }));
+        let o = a.on_hook(0.0, Hook::Ask { agent: Some(Agent::Claude), question: "how does robin route wake words".into() }, Gate::default());
+        let o = a.on_scanned(10.0, scan_id(&o), vec![], Some(Project { path: "/h/Desktop/open/robin".into(), new: false }), Gate::default());
         assert!(card_text(&o).ends_with("Project: robin (~/Desktop/open/robin)"));
         assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::ChoiceCard { options, .. } if options == &["Claude", "ChatGPT", "Claude, new folder", "ChatGPT, new folder"])));
         let job = run_of(&a.on_choice(20.0, &card_id(&o), pick(0), FREE));
@@ -1852,13 +1859,13 @@ mod tests {
         assert!(!job.mkdir && job.args.windows(2).any(|w| w == ["--permission-mode", "plan"]));
         assert!(job.args.windows(2).any(|w| w == ["--setting-sources", "user"]), "no project hooks or MCP servers");
         // "New folder" leaves the matched project alone.
-        let o = a.on_hook(25.0, Hook::Ask { agent: Some(Agent::Claude), question: "how does robin route wake words".into() });
-        let o = a.on_scanned(26.0, scan_id(&o), vec![], Some(Project { path: "/h/Desktop/open/robin".into(), new: false }));
+        let o = a.on_hook(25.0, Hook::Ask { agent: Some(Agent::Claude), question: "how does robin route wake words".into() }, Gate::default());
+        let o = a.on_scanned(26.0, scan_id(&o), vec![], Some(Project { path: "/h/Desktop/open/robin".into(), new: false }), Gate::default());
         let job = run_of(&a.on_choice(27.0, &card_id(&o), pick(3), FREE));
         assert_eq!((job.agent, job.mkdir, job.cwd), (Agent::Codex, true, PathBuf::from("/h/Robin/projects/robin-route-wake-words")));
         // Cancel runs nothing.
-        let o = a.on_hook(30.0, Hook::Ask { agent: None, question: "something else entirely".into() });
-        let o = a.on_scanned(40.0, scan_id(&o), vec![], None);
+        let o = a.on_hook(30.0, Hook::Ask { agent: None, question: "something else entirely".into() }, Gate::default());
+        let o = a.on_scanned(40.0, scan_id(&o), vec![], None, Gate::default());
         let o = a.on_choice(50.0, &card_id(&o), no(), FREE);
         assert!(!o.iter().any(|x| matches!(x, GOut::Run(_))));
     }
@@ -1866,8 +1873,8 @@ mod tests {
     #[test]
     fn results_wait_for_a_free_moment_and_failures_say_so() {
         let mut a = Agents::new(PathBuf::from("/h"));
-        let o = a.on_hook(0.0, Hook::Ask { agent: None, question: "a long enough question".into() });
-        let o = a.on_scanned(1.0, scan_id(&o), vec![], None);
+        let o = a.on_hook(0.0, Hook::Ask { agent: None, question: "a long enough question".into() }, Gate::default());
+        let o = a.on_scanned(1.0, scan_id(&o), vec![], None, Gate::default());
         let job = run_of(&a.on_choice(2.0, &card_id(&o), pick(0), FREE));
         let o = a.on_job_done(3.0, &job.id, Err("timeout".into()), Gate { card_up: true, ..FREE });
         assert!(sends(&o).is_empty());
@@ -1880,16 +1887,16 @@ mod tests {
     fn status_lists_waiting_first() {
         let mut a = Agents::new(PathBuf::from("/h"));
         a.on_event(100_000.0, ev(EventKind::NeedsInput, "w", "/h/api"), true, Gate { busy: true, ..FREE });
-        let o = a.on_hook(0.0, Hook::Status);
+        let o = a.on_hook(0.0, Hook::Status, Gate::default());
         let s = vec![sess(Agent::Codex, "k", "/h/web", 200_000.0, true, true), sess(Agent::Claude, "w", "/h/api", 100_000.0, true, false), sess(Agent::Claude, "o", "/h/old", 0.0, false, false)];
-        let o = a.on_scanned(260_000.0, scan_id(&o), s, None);
+        let o = a.on_scanned(260_000.0, scan_id(&o), s, None, Gate::default());
         assert_eq!(card_text(&o), "Your agents:\nClaude \u{b7} api \u{b7} waiting for you \u{b7} 2 min ago\nCodex \u{b7} web \u{b7} working \u{b7} 1 min ago\nClaude \u{b7} old \u{b7} idle \u{b7} 4 min ago");
         assert!(o.iter().any(|x| matches!(x, GOut::Audit(v) if v["event"] == "status" && v["waiting"] == 1 && v["working"] == 1)));
         // A listing for an older request is dropped.
-        let old = scan_id(&a.on_hook(300_000.0, Hook::Status));
-        let new = scan_id(&a.on_hook(300_001.0, Hook::Status));
-        assert!(a.on_scanned(300_002.0, old, vec![], None).is_empty());
-        assert_eq!(card_text(&a.on_scanned(300_003.0, new, vec![], None)), "No Claude Code or Codex sessions in the last 48 hours.");
+        let old = scan_id(&a.on_hook(300_000.0, Hook::Status, Gate::default()));
+        let new = scan_id(&a.on_hook(300_001.0, Hook::Status, Gate::default()));
+        assert!(a.on_scanned(300_002.0, old, vec![], None, Gate::default()).is_empty());
+        assert_eq!(card_text(&a.on_scanned(300_003.0, new, vec![], None, Gate::default())), "No Claude Code or Codex sessions in the last 48 hours.");
     }
 
     #[test]
@@ -1897,7 +1904,7 @@ mod tests {
         let mut a = Agents::new(PathBuf::from("/h"));
         a.set_eval(true);
         assert!(a.on_event(0.0, ev(EventKind::NeedsInput, "s", "/h/r"), true, FREE).is_empty());
-        assert!(a.on_hook(0.0, Hook::Status).is_empty());
+        assert!(a.on_hook(0.0, Hook::Status, Gate::default()).is_empty());
     }
 
     #[test]
@@ -2033,18 +2040,18 @@ mod tests {
     #[test]
     fn handoffs_are_jobs_with_a_kind_and_label_and_wait_for_room() {
         let mut a = Agents::new(PathBuf::from("/h"));
-        let o = a.on_hook(0.0, Hook::Ask { agent: None, question: "best vector database for embeddings".into() });
-        let o = a.on_scanned(1.0, scan_id(&o), vec![], None);
+        let o = a.on_hook(0.0, Hook::Ask { agent: None, question: "best vector database for embeddings".into() }, Gate::default());
+        let o = a.on_scanned(1.0, scan_id(&o), vec![], None, Gate::default());
         let o = a.on_choice(2.0, &card_id(&o), pick(0), FREE);
         let job = run_of(&o);
         assert_eq!(job.track, Some((crate::jobs::Kind::Research, "asking ChatGPT \u{201c}best vector database for embeddings\u{201d}".into())));
         assert!(sends(&o).is_empty(), "the job's own card says it started");
-        let o = a.on_hook(3.0, Hook::Ask { agent: Some(Agent::Codex), question: "how do lifetimes work".into() });
-        let o = a.on_scanned(4.0, scan_id(&o), vec![], None);
+        let o = a.on_hook(3.0, Hook::Ask { agent: Some(Agent::Codex), question: "how do lifetimes work".into() }, Gate::default());
+        let o = a.on_scanned(4.0, scan_id(&o), vec![], None, Gate::default());
         assert_eq!(run_of(&a.on_choice(5.0, &card_id(&o), pick(0), FREE)).track.map(|t| t.0), Some(crate::jobs::Kind::Handoff));
         // No room for another job: nothing runs.
-        let o = a.on_hook(6.0, Hook::Ask { agent: None, question: "another long question".into() });
-        let o = a.on_scanned(7.0, scan_id(&o), vec![], None);
+        let o = a.on_hook(6.0, Hook::Ask { agent: None, question: "another long question".into() }, Gate::default());
+        let o = a.on_scanned(7.0, scan_id(&o), vec![], None, Gate::default());
         let o = a.on_choice(8.0, &card_id(&o), pick(0), Gate { jobs_full: true, ..FREE });
         assert!(!o.iter().any(|x| matches!(x, GOut::Run(_))));
         assert!(card_text(&o).contains("already running 2 jobs"));
@@ -2078,7 +2085,7 @@ mod tests {
     fn a_document_question_is_a_read_only_job_on_that_one_file() {
         let h = docs_home();
         let mut a = Agents::new(h.path().to_path_buf());
-        let o = a.on_hook(0.0, Hook::DocAsk { doc: "handover guide".into(), question: "How are denials handled?".into() });
+        let o = a.on_hook(0.0, Hook::DocAsk { doc: "handover guide".into(), question: "How are denials handled?".into() }, Gate::default());
         let job = run_of(&o);
         assert_eq!((job.agent, job.cwd.clone(), job.robin_codex_home, job.mkdir), (Agent::Codex, h.path().join("Robin/docs"), true, false));
         assert_eq!(&job.args[..4], ["exec", "--sandbox", "read-only", "--skip-git-repo-check"]);
@@ -2101,16 +2108,16 @@ mod tests {
     fn a_document_question_asks_which_document_when_several_fit_and_says_when_none_does() {
         let h = docs_home();
         let mut a = Agents::new(h.path().to_path_buf());
-        let o = a.on_hook(0.0, Hook::DocAsk { doc: "rcm guide".into(), question: "What is a denial?".into() });
+        let o = a.on_hook(0.0, Hook::DocAsk { doc: "rcm guide".into(), question: "What is a denial?".into() }, Gate::default());
         assert!(!o.iter().any(|x| matches!(x, GOut::Run(_))));
         let (id, options) = sends(&o).into_iter().find_map(|m| if let Outgoing::ChoiceCard { id, options, .. } = m { Some((id.clone(), options.clone())) } else { None }).unwrap();
         assert_eq!(options, vec!["alfredx rcm handover".to_string(), "rcm glossary".to_string()]);
         let job = run_of(&a.on_choice(1.0, &id, pick(1), FREE));
         assert!(job.args.last().unwrap().contains("./rcm-glossary.md"));
-        let o = a.on_hook(2.0, Hook::DocAsk { doc: "payroll guide".into(), question: "When is payday?".into() });
+        let o = a.on_hook(2.0, Hook::DocAsk { doc: "payroll guide".into(), question: "When is payday?".into() }, Gate::default());
         assert!(card_text(&o).starts_with("No document in ~/Robin/docs matches"));
         let empty = tempfile::tempdir().unwrap();
-        let o = Agents::new(empty.path().to_path_buf()).on_hook(3.0, Hook::DocAsk { doc: "rcm guide".into(), question: "What is a denial?".into() });
+        let o = Agents::new(empty.path().to_path_buf()).on_hook(3.0, Hook::DocAsk { doc: "rcm guide".into(), question: "What is a denial?".into() }, Gate::default());
         assert!(card_text(&o).starts_with("There are no documents in ~/Robin/docs yet"));
     }
 
@@ -2118,15 +2125,35 @@ mod tests {
     fn a_heavy_job_the_user_started_goes_to_chatgpt_without_another_card() {
         let mut a = Agents::new(PathBuf::from("/h"));
         let o = a.research(0.0, "compare every vector database".into());
-        let o = a.on_scanned(1.0, scan_id(&o), vec![], Some(Project { path: "/h/Desktop/open/robin".into(), new: false }));
+        let o = a.on_scanned(1.0, scan_id(&o), vec![], Some(Project { path: "/h/Desktop/open/robin".into(), new: false }), Gate::default());
         let job = run_of(&o);
         assert_eq!((job.agent, job.cwd.clone(), job.track.as_ref().map(|t| t.0)), (Agent::Codex, PathBuf::from("/h/Desktop/open/robin"), Some(crate::jobs::Kind::Research)));
         assert!(job.args.windows(2).any(|w| w == ["--sandbox", "read-only"]));
         assert!(!sends(&o).iter().any(|m| matches!(m, Outgoing::ChoiceCard { .. })));
         // The next question asks as before.
-        let o = a.on_hook(2.0, Hook::Ask { agent: None, question: "something else to ask".into() });
-        let o = a.on_scanned(3.0, scan_id(&o), vec![], None);
+        let o = a.on_hook(2.0, Hook::Ask { agent: None, question: "something else to ask".into() }, Gate::default());
+        let o = a.on_scanned(3.0, scan_id(&o), vec![], None, Gate::default());
         assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::ChoiceCard { .. })));
+    }
+
+    #[test]
+    fn a_started_heavy_job_survives_a_later_request_and_jobs_full_refuses_every_tracked_job() {
+        let full = Gate { jobs_full: true, ..Gate::default() };
+        let mut a = Agents::new(PathBuf::from("/h"));
+        let r = scan_id(&a.research(0.0, "compare every vector database".into()));
+        // Another request comes before the research scan is back.
+        let s = scan_id(&a.on_hook(1.0, Hook::Status, Gate::default()));
+        a.on_scanned(2.0, s, vec![], None, Gate::default());
+        let o = a.on_scanned(3.0, r, vec![], None, Gate::default());
+        assert_eq!(run_of(&o).track.map(|t| t.0), Some(crate::jobs::Kind::Research));
+        // No room in jobs.rs: no run, the busy card.
+        let r = scan_id(&a.research(4.0, "another heavy question".into()));
+        let o = a.on_scanned(5.0, r, vec![], None, full);
+        assert!(!o.iter().any(|x| matches!(x, GOut::Run(_))) && card_text(&o).starts_with("I\u{2019}m already running"), "{o:?}");
+        let h = docs_home();
+        let mut a = Agents::new(h.path().to_path_buf());
+        let o = a.on_hook(6.0, Hook::DocAsk { doc: "handover guide".into(), question: "How are denials handled?".into() }, full);
+        assert!(!o.iter().any(|x| matches!(x, GOut::Run(_))) && card_text(&o).starts_with("I\u{2019}m already running"), "{o:?}");
     }
 
     #[tokio::test]

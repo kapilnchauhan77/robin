@@ -1748,8 +1748,9 @@ impl Teach {
                 format!("Not done yet: these are not solid: {}.", if open.is_empty() { "no concepts planned".to_string() } else { open.join(", ") })
             });
         }
-        // The page or file opened over a question: it is asked again unless the model asks another.
-        if matches!(event, Event::Opened) && t.question.is_none() && !t.done && t.open.is_none() {
+        // The page or file opened over a question (or the learner chose not to open it): it is asked again unless the
+        // model asks another. Also when this turn opens something more: that may be refused, and then the question stays.
+        if matches!(event, Event::Opened | Event::Continue) && t.question.is_none() && !t.done {
             if let Some(q) = l.question.as_ref().filter(|q| q.attempts == 0) {
                 (t.question, t.expect, t.key, t.ask, t.options) = (Some(q.text.clone()), q.expect.clone(), q.key.clone(), Some(q.ask), q.options.clone());
             }
@@ -1781,8 +1782,16 @@ impl Teach {
             let concept = l.current.map(|i| l.concepts[i].name.clone());
             l.question = Some(Question { text: q.clone(), expect: t.expect.take(), key: std::mem::take(&mut t.key), ask, options: t.options.clone(), attempts: 0, concept });
             let hint = if t.options.is_empty() { "Answer aloud or type below." } else { "Answer aloud, pick one or type below." };
-            let ask = format!("{}\n{hint}", with_options(&q, &t.options));
-            // Long options must stay readable (the app cuts what is past the card's last line): the say is cut instead.
+            // Long options must stay readable (the app cuts what is past the card's last line): the say is cut, and
+            // the longest options when the question and the options alone are too long.
+            let mut shown = t.options.clone();
+            let mut ask = format!("{}\n{hint}", with_options(&q, &shown));
+            let mut longest = shown.iter().map(|o| o.chars().count()).max().unwrap_or(0);
+            while lettered(&t.options) && longest > 20 && !fits_card(&ask) {
+                longest -= 1;
+                shown = t.options.iter().map(|o| cut(o, longest)).collect();
+                ask = format!("{}\n{hint}", with_options(&q, &shown));
+            }
             let mut lead = said.clone();
             while lettered(&t.options) && !lead.is_empty() && !fits_card(&format!("{lead}\n\n{ask}")) {
                 lead = if lead.chars().count() > 60 { cut(&lead, lead.chars().count() - 30) } else { String::new() };
@@ -2737,9 +2746,11 @@ impl Teach {
             return self.begin(now, Event::Explain, out);
         }
         let comp = tour.comp().cloned();
+        // An explain-back counts only on a part answered right before; until then a deeper question is a plain one.
+        let earned = comp.as_ref().and_then(|c| l.concepts.iter().find(|k| normalize(&k.name) == normalize(&c.name))).is_some_and(|k| k.correct_seen || k.was_solid);
         let ask = match tour.level {
             // A topic tour has no code level: its deeper items ask for the explain-back.
-            Level::Deeper if tour.root.is_none() => AskKind::ExplainBack,
+            Level::Deeper if tour.root.is_none() && earned => AskKind::ExplainBack,
             Level::Arch | Level::Deeper => AskKind::Question,
             Level::Recap => AskKind::Quiz,
             Level::Code => AskKind::ExplainBack,
@@ -4295,6 +4306,25 @@ mod tests {
     }
 
     #[test]
+    fn a_skipped_concept_does_not_keep_the_final_quiz_from_counting() {
+        let mut t = Teach::new();
+        let (_, j) = started(&mut t, Kind::Topic);
+        turn(&mut t, 100.0, &j, r#"{"say":"Hi.","plan":["owner","borrowing"],"question":"What owns it?"}"#);
+        let o = t.on_hook(200.0, &Hook::Skip);
+        let j = job_id(&t.on_screen(210.0, &sc(&capture_id(&o)), false));
+        turn(&mut t, 300.0, &j, r#"{"say":"Next.","next_concept":"borrowing","question":"What is a borrow?"}"#);
+        let j = answer(&mut t, 400.0, "a reference");
+        turn(&mut t, 500.0, &j, r#"{"say":"Yes.","check":{"concept":"borrowing","verdict":"correct"},"question":"Say it back.","ask":"explain_back"}"#);
+        let j = answer(&mut t, 600.0, "using without owning");
+        turn(&mut t, 700.0, &j, r#"{"say":"Right.","check":{"concept":"borrowing","verdict":"correct"},"question":"Which one frees?","ask":"quiz"}"#);
+        assert_eq!((status(&t, "owner"), status(&t, "borrowing")), (Status::Unknown, Status::Solid));
+        let j = answer(&mut t, 800.0, "the owner");
+        let o = turn(&mut t, 900.0, &j, r#"{"say":"Good.","check":{"concept":"borrowing","verdict":"correct"},"done":true}"#);
+        assert!(!t.active());
+        assert!(plain_cards(&o).last().unwrap().contains("Lesson done: 1 of 2"), "{o:?}");
+    }
+
+    #[test]
     fn the_final_words_of_a_tour_are_said_to_the_end_but_a_skip_stops_speech() {
         let (mut t, o, _d) = tour(true);
         turn(&mut t, 1.0, &job_id(&o), TOUR_ASK);
@@ -4356,6 +4386,19 @@ mod tests {
         }
         assert!(o.iter().any(|x| matches!(x, TOut::Progress { solid: true, concept, .. } if concept == "The problem")), "{o:?}");
         assert!(plain_cards(&o).last().unwrap().contains("Tour done: 2 of 2 parts answered right."));
+    }
+
+    #[test]
+    fn a_right_deeper_answer_counts_without_an_earlier_right_answer() {
+        let mut t = Teach::new();
+        let o = t.start_tour(0.0, TourSrc::Topic { topic: "recursion".into() }, vec![], None, false);
+        let o = turn(&mut t, 1.0, &job_id(&o), TOPIC_MAP);
+        turn(&mut t, 2.0, &job_id(&o), TOUR_ASK);
+        let o = t.on_hook(3.0, &Hook::Nav(Nav::Deeper));
+        turn(&mut t, 4.0, &job_id(&o), TOUR_ASK);
+        let o = judged(&mut t, 5.0, "because", r#"{"check":{"verdict":"correct"},"say":"Yes."}"#);
+        assert!(!t.active());
+        assert!(plain_cards(&o).last().unwrap().contains("Tour done: 1 of 2 parts answered right."), "{o:?}");
     }
 
     #[test]
@@ -4435,6 +4478,22 @@ mod tests {
     }
 
     #[test]
+    fn options_too_long_for_the_card_are_shortened_on_it_only() {
+        let mut t = Teach::new();
+        let (_, j) = started(&mut t, Kind::Facts);
+        let options: Vec<String> = ["w", "x", "y", "z"].iter().map(|c| c.repeat(120)).collect();
+        let o = turn(&mut t, 100.0, &j, &json!({"say": "Think.", "question": "q".repeat(300), "options": options}).to_string());
+        let (id, text) = lesson_card(&o).unwrap();
+        assert!(fits_card(&text), "{text}");
+        for l in ["A. wwwwwwwwww", "B. xxxxxxxxxx", "C. yyyyyyyyyy", "D. zzzzzzzzzz", "Answer aloud"] {
+            assert!(text.contains(l), "{l}: {text}");
+        }
+        let o = t.on_choice(200.0, &id, true, Some(3), None, None);
+        let o = t.on_screen(210.0, &sc(&capture_id(&o)), false);
+        assert!(job_text(&o).contains(&format!("Learner: {}", options[3])), "the model gets the whole option");
+    }
+
+    #[test]
     fn a_documents_long_paragraph_is_whole_and_a_cut_line_says_so() {
         let (mut t, _o, _d) = tour(false);
         let docs = tempfile::tempdir().unwrap();
@@ -4489,6 +4548,28 @@ mod tests {
         let j = job_id(&t.on_screen(5000.0, &sc(&capture_id(&o)), false));
         let o = turn(&mut t, 6000.0, &j, r#"{"say":"Here it is."}"#);
         assert!(lesson_card(&o).unwrap().1.contains("Who frees it?"));
+    }
+
+    #[test]
+    fn a_question_comes_back_when_the_next_page_is_refused_or_declined() {
+        for (url, declined) in [("https://evil.example/redirect/x", false), ("https://example.org/ownership", true)] {
+            let mut t = Teach::new();
+            let (_, j) = started(&mut t, Kind::Topic);
+            turn(&mut t, 100.0, &j, r#"{"say":"Read this.","question":"Who frees it?","open":{"url":"https://doc.rust-lang.org/book/"}}"#);
+            let o = t.tick(t.next_deadline().unwrap());
+            let j = job_id(&t.on_screen(5000.0, &sc(&capture_id(&o)), false));
+            let mut o = turn(&mut t, 6000.0, &j, &json!({"say": "Here it is.", "open": {"url": url}}).to_string());
+            if declined {
+                let id = t.lesson.as_ref().unwrap().card.clone().unwrap();
+                assert!(id.contains(".h"), "the open card is up: {id}");
+                let o2 = t.on_choice(7000.0, &id, false, None, None, None);
+                let j = job_id(&t.on_screen(7100.0, &sc(&capture_id(&o2)), false));
+                o = turn(&mut t, 8000.0, &j, r#"{"say":"Fine, without it."}"#);
+            }
+            assert_eq!(t.mode(), Mode::Waiting, "{url}");
+            let (id, text) = lesson_card(&o).unwrap();
+            assert!(text.contains("Who frees it?") && t.lesson.as_ref().unwrap().card.as_deref() == Some(id.as_str()), "{text}");
+        }
     }
 
     #[test]

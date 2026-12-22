@@ -1994,6 +1994,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut split = Splitter::default();
     // The rules last checked for lines Robin cannot follow.
     let mut rules_told: std::sync::Weak<rules::Rules> = Default::default();
+    // Not before: startup may wait for a Keychain prompt.
+    robind::watchdog::start(robind::watchdog::EVERY, robind::watchdog::MISSED, robind::watchdog::exit);
     loop {
         // A queued demo Run card, once Robin is idle and no other card is up.
         let busy = b.held_back(Unasked::Guide);

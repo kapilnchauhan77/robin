@@ -175,7 +175,7 @@ if (page) {
   geometry = await page.evaluate(() => window.__robinCheck?.());
 }
 daemon.kill('SIGTERM');
-await new Promise((r) => daemon.on('exit', r));
+if (daemon.exitCode === null && daemon.signalCode === null) await new Promise((r) => daemon.on('exit', r)); // it ends by itself after the app
 await browser?.close();
 
 // Report from the audit log (numbers and flags only: it never holds text).

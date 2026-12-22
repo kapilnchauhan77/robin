@@ -402,14 +402,15 @@ pub fn how_does(cmd: &str) -> Option<String> {
 
 /// Tour navigation, said without the wake word while a tour runs; "quiet" and "speak" need it.
 pub fn tour_control(cmd: &str, named: bool) -> Option<Hook> {
-    let n = match strip_lead(cmd) {
+    let c = strip_lead(cmd);
+    let n = match c {
         "next" | "next part" | "next one" | "move on" | "go on to the next part" => Nav::Next,
         "go deeper" | "deeper" | "dig deeper" | "more detail" | "go a level deeper" | "zoom in" => Nav::Deeper,
         "back" | "go back" | "up a level" | "go up a level" | "up one level" | "zoom out" => Nav::Up,
-        "repeat" | "repeat that" | "say that again" | "come again" | "once more" => Nav::Repeat,
+        "repeat" | "repeat that" | "say that again" | "come again" | "once more" | "repeat the question" | "what was the question" => Nav::Repeat,
         "why" | "why is that" | "but why" | "why is it like that" => Nav::Why,
         "slower" | "slow down" | "go slower" | "more slowly" | "slower please" => Nav::Slower,
-        "quiet" | "be quiet" | "stop talking" | "mute" | "silence" | "shush" if named => Nav::Quiet,
+        _ if named && crate::engine::is_quiet(c) => Nav::Quiet,
         "speak" | "talk" | "speak again" | "unmute" | "talk to me" | "read it out" if named => Nav::Speak,
         _ => return None,
     };
@@ -461,17 +462,22 @@ pub fn control(cmd: &str, named: bool, mode: Mode) -> Option<Hook> {
     let c = strip_lead(cmd);
     const STOP: &[&str] = &[
         "stop the lesson", "end the lesson", "stop lesson", "end lesson", "stop teaching", "stop the quiz", "end the quiz", "stop the interview",
-        "end the interview", "finish the lesson", "quit the lesson", "cancel the lesson", "stop teaching me",
+        "end the interview", "finish the lesson", "quit the lesson", "cancel the lesson", "stop teaching me", "stop the tour", "end the tour",
+        "finish the tour", "quit the tour", "cancel the tour",
     ];
     if STOP.contains(&c) || (named && matches!(c, "stop" | "stop it" | "cancel" | "never mind" | "thats enough")) {
         return Some(Hook::Stop);
     }
-    if matches!(c, "pause" | "pause the lesson" | "pause lesson" | "pause the quiz" | "pause the interview") {
+    if matches!(c, "pause" | "pause the lesson" | "pause lesson" | "pause the quiz" | "pause the interview" | "pause the tour") {
         return (mode != Mode::Paused).then_some(Hook::Pause);
     }
     if mode == Mode::Paused {
-        return matches!(c, "resume" | "go on" | "continue" | "carry on" | "keep going" | "resume the lesson" | "continue the lesson" | "back to the lesson")
-            .then_some(Hook::Resume);
+        return matches!(
+            c,
+            "resume" | "go on" | "continue" | "carry on" | "keep going" | "resume the lesson" | "continue the lesson" | "back to the lesson"
+                | "resume the tour" | "continue the tour" | "back to the tour"
+        )
+        .then_some(Hook::Resume);
     }
     matches!(c, "skip" | "skip this" | "skip it" | "skip that" | "next question" | "skip this question" | "skip the question").then_some(Hook::Skip)
 }
@@ -880,6 +886,18 @@ fn with_options(question: &str, options: &[String]) -> String {
     s
 }
 
+/// A card's text and its buttons for picking one of `options`, each in full: the app cuts a button at 20 characters,
+/// and two names can start the same.
+pub fn pick_card(question: &str, options: Vec<String>) -> (String, Vec<String>) {
+    let text = with_options(question, &options);
+    (text, buttons(options))
+}
+
+/// The options, or their letters when one is long.
+fn buttons(options: Vec<String>) -> Vec<String> {
+    if lettered(&options) { ('A'..).zip(options).map(|(c, _)| c.to_string()).collect() } else { options }
+}
+
 /// The app's card shows 10 lines of about 65 characters.
 fn fits_card(text: &str) -> bool {
     text.lines().map(|l| l.chars().count() / 65 + 1).sum::<usize>() <= 10
@@ -1107,7 +1125,7 @@ impl Lesson {
     /// Puts a question card up (its buttons are the options, or their letters when one is long).
     fn ask(&mut self, now: f64, text: String, options: &[String], out: &mut Vec<TOut>) {
         let id = format!("{}.q{}", self.id, self.turns);
-        let options = if lettered(options) { ('A'..).zip(options).map(|(c, _)| c.to_string()).collect() } else { options.to_vec() };
+        let options = buttons(options.to_vec());
         if let Some(old) = self.card.take() {
             out.push(TOut::Send(Outgoing::DismissChoice { id: old }));
         }
@@ -3230,6 +3248,11 @@ mod tests {
         assert_eq!(control("stop", true, Mode::Waiting), Some(Hook::Stop));
         assert_eq!(control("pause", false, Mode::Thinking), Some(Hook::Pause));
         assert_eq!(control("resume", false, Mode::Paused), Some(Hook::Resume));
+        // A tour by its own name.
+        assert_eq!(control("stop the tour", false, Mode::Waiting), Some(Hook::Stop));
+        assert_eq!(control("end the tour", false, Mode::Paused), Some(Hook::Stop));
+        assert_eq!(control("pause the tour", false, Mode::Waiting), Some(Hook::Pause));
+        assert_eq!(control("back to the tour", false, Mode::Paused), Some(Hook::Resume));
         assert_eq!(control("go on", false, Mode::Waiting), None, "only a paused lesson resumes");
         assert_eq!(control("skip this", false, Mode::Waiting), Some(Hook::Skip));
         assert_eq!(control("stop the lesson", false, Mode::Idle), None);
@@ -3962,9 +3985,12 @@ mod tests {
         assert_eq!(how_does("how are you"), None);
         assert_eq!(tour_control("go deeper", false), Some(Hook::Nav(Nav::Deeper)));
         assert_eq!(tour_control("up a level", false), Some(Hook::Nav(Nav::Up)));
+        assert_eq!(tour_control("what was the question", false), Some(Hook::Nav(Nav::Repeat)));
         assert_eq!(tour_control("why", false), Some(Hook::Nav(Nav::Why)));
         assert_eq!(tour_control("quiet", false), None, "quiet needs the wake word");
-        assert_eq!(tour_control("quiet", true), Some(Hook::Nav(Nav::Quiet)));
+        for c in ["quiet", "shut up", "be quiet please"] {
+            assert_eq!(tour_control(c, true), Some(Hook::Nav(Nav::Quiet)), "{c}");
+        }
         assert_eq!(tour_control("next week we ship", false), None);
         assert!(voice_off("- voice: off\n") && !voice_off("voice: on"));
     }

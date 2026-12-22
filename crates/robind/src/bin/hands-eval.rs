@@ -8,6 +8,7 @@
 //! For each task: run `setup`, say "Robin, <goal>" through robind's eval socket (`<socket>.eval`), wait for the
 //! task's audit record, run `check` (exit 0 passes), then `cleanup`. Prints one JSON line per task and a summary
 //! with the pass rate and the median time.
+use robind::eprintln;
 use robind::hands_eval::{self, EvalTask};
 use serde_json::json;
 use std::io::{Read, Seek, SeekFrom, Write};

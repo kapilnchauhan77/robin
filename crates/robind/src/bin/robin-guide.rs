@@ -6,6 +6,7 @@
 //! Talks to robind over `~/Library/Application Support/Robin/guide.sock` (mode 0600, same user only; robind checks
 //! the peer's uid). `ROBIN_GUIDE_SOCK` overrides the path. Prints robind's answer: the guide id, title and step count,
 //! or why it was refused. The guide text is checked by robind; nothing here runs it.
+use robind::eprintln;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;

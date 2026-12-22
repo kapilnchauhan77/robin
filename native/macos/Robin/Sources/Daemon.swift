@@ -63,7 +63,7 @@ final class Daemon: @unchecked Sendable {
     }
 
     /// Runs on `supervise`. Status 2: another robind holds the lock (an old one that outlived its app). It is stopped
-    /// and ours starts. Any exit is retried with a growing pause, at most 3 times in a row.
+    /// and ours starts. Any exit is retried with a growing pause, and once a minute after 3 failures in a row.
     private func daemonExited(status: Int32, ran: TimeInterval) {
         lock.lock()
         let q = quitting
@@ -75,8 +75,10 @@ final class Daemon: @unchecked Sendable {
         log("robind exited (\(status))")
         if q { return }
         if n > 3 {
-            log("robind keeps failing, giving up")
+            // Keep trying slowly: a full disk or a stuck Keychain can clear on its own.
+            log("robind keeps failing, next try in 60 s")
             DispatchQueue.main.async { self.onStuck?(Daemon.stuckText) }
+            supervise.asyncAfter(deadline: .now() + 60) { [self] in spawnDaemon() }
             return
         }
         if status == 2 { stopOtherDaemons(except: nil) }

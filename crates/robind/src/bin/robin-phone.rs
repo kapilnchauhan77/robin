@@ -8,6 +8,7 @@
 //! Output lines: `paired`, `linked`, `step N text`, `done N`, `failed N reason`, `lost`.
 //! The relay address comes from the QR payload: `tls://host:port#sha256=<hex>`, `tls://host:port` or loopback `tcp://`
 //! (`reach::transport`). A pin mismatch ends `pair` with `pairing failed: TlsPin` and is printed once during `run`.
+use robind::eprintln;
 use robind::reach::endpoint::{phone_pair, run_forever, Inbound};
 use robind::reach::{Msg, Outcome, PairingOffer, PhoneEvent, PhoneTasks, Peer};
 use serde::{Deserialize, Serialize};

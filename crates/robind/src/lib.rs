@@ -1,4 +1,19 @@
 //! robind: the Robin background daemon.
+
+/// A log line on stderr, in place of std's: std's panics when the write fails (full disk, closed file), and robind
+/// aborts on a panic. A line that cannot be written is lost, nothing more.
+#[macro_export]
+macro_rules! eprintln {
+    ($($arg:tt)*) => {
+        $crate::log_line(format!($($arg)*))
+    };
+}
+
+pub fn log_line(mut line: String) {
+    line.push('\n');
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+}
+
 pub mod ambient;
 pub mod apps;
 pub mod attention;
@@ -33,4 +48,5 @@ pub mod agents;
 pub mod jobs;
 pub mod codemap;
 pub mod agent_hooks;
+pub mod relaunch;
 pub mod remote;

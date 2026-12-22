@@ -4,6 +4,7 @@
 //! writes `~/Robin/reach.json` (`{"relay", "peer"}`, mode 0600, written whole). It refuses to replace an existing file.
 //! The relay address is `tls://host:port#sha256=<hex>`, `tls://host:port` or loopback `tcp://` (`reach::transport`).
 //! Restart Robin afterwards so robind dials the relay.
+use robind::eprintln;
 use robind::reach::endpoint::mac_pair;
 use robind::reach::MacPairing;
 use std::io::Write;

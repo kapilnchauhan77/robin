@@ -7,6 +7,7 @@
 //! - `robin-history uninstall`, `robin-history status`.
 //!
 //! Output is counts and error codes only: never names, facts or note text.
+use robind::eprintln;
 use robind::history_build::{self as hb, Config, Paths};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};

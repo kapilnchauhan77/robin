@@ -9,7 +9,9 @@ private let logClock: DateFormatter = {
 }()
 
 func log(_ s: String) {
-    FileHandle.standardError.write(Data(("\(logClock.string(from: Date())) [robin] " + s + "\n").utf8))
+    let line = Array("\(logClock.string(from: Date())) [robin] \(s)\n".utf8)
+    // Not FileHandle: its write raises an exception when the disk is full, which ends the app. A lost line does not.
+    _ = Darwin.write(STDERR_FILENO, line, line.count)
 }
 
 /// Started from Finder or `open`, stderr goes nowhere. Then it goes (ours, and robind's, which inherits it) to

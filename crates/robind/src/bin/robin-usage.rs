@@ -4,6 +4,7 @@
 //!   robin-usage backtest [--db PATH] [--days N]
 //!
 //! Reads only the `/app/usage` stream of knowledgeC (from a copy). Prints counts and dates, never app names.
+use robind::eprintln;
 use robind::memory::{default_db_path, KeychainKey, Memory};
 use robind::proactive::local_offset_secs;
 use robind::usage::*;

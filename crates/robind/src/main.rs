@@ -1,3 +1,4 @@
+use robind::eprintln;
 use robind::ambient::{self, AOut, Ambient, Gate};
 use robind::apps::{default_roots, AppIndex};
 use robind::audit::Audit;
@@ -1026,8 +1027,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // The app reads this to stop a daemon it did not start (an older one still holding the lock).
     {
         use std::io::Write;
-        lock.set_len(0)?;
-        (&lock).write_all(format!("{}\n", std::process::id()).as_bytes())?;
+        // On a full disk the pid is missing and the app finds the holder with lsof.
+        let _ = lock.set_len(0);
+        let _ = (&lock).write_all(format!("{}\n", std::process::id()).as_bytes());
     }
 
     let mut audit = Audit::open(&audit_path)?;
@@ -1283,6 +1285,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut client: Option<Client> = None;
     // Since when no app is connected (after one was), and the pid the connected app gave in its hello.
     let mut alone_since: Option<f64> = None;
+    // When the app went away without stopping robind first, as in a crash.
+    let mut app_gone: Option<SystemTime> = None;
     let mut app_pid: Option<i32> = None;
     let mut pid_check_at: Option<f64> = None;
 
@@ -1920,11 +1924,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let now = now_ms();
                 if alone_at.is_some_and(|t| now + 0.5 >= t) {
                     eprintln!("robind: no app for {} s, exiting", ALONE_EXIT_MS / 1000.0);
+                    app_gone = alone_since.map(|t| UNIX_EPOCH + Duration::from_millis(t as u64));
                     break;
                 }
                 if pid_check_at.is_some_and(|t| now + 0.5 >= t) {
                     if app_pid.is_some_and(pid_gone) {
                         eprintln!("robind: the app (pid {}) is gone, exiting", app_pid.unwrap_or(0));
+                        app_gone = Some(alone_since.map_or_else(SystemTime::now, |t| UNIX_EPOCH + Duration::from_millis(t as u64)));
                         break;
                     }
                     pid_check_at = Some(now + PID_CHECK_MS);
@@ -2603,6 +2609,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let _ = std::fs::remove_file(&socket_path);
     drop(lock);
+    if let Some(t) = app_gone.filter(|_| home_run) {
+        robind::relaunch::reopen_after_crash(t).await;
+    }
     Ok(())
 }
 

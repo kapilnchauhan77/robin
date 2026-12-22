@@ -8,6 +8,7 @@
 //!
 //! As a hook it sends only the agent, the session id, the folder and the event kind to robind's agents socket, and
 //! always exits 0 at once: a missing Robin or a bad payload never holds up or fails the agent.
+use robind::eprintln;
 use robind::agent_hooks::{self as ah, Edit};
 use std::io::Read;
 use std::path::PathBuf;

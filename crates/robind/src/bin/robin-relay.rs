@@ -8,6 +8,7 @@
 //! clients pin with `tls://host:port#sha256=<hex>`. With TLS the relay prints that fingerprint after the `listening` line.
 //! Frames are end-to-end encrypted either way. TLS hides room ids and traffic from the network. The relay still cannot
 //! authenticate a join (it never sees the pairing key), so it limits joins per room and rooms per IP.
+use robind::eprintln;
 use robind::reach::relay::Relay;
 use robind::reach::transport::{generate_cert, server_config};
 use std::net::SocketAddr;

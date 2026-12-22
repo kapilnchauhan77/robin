@@ -230,7 +230,7 @@ impl Brains {
         self.hands.mode() != hands::Mode::Idle || self.look.busy() || self.guide.active() || self.teach.active()
     }
 
-    /// The unasked cards on screen now.
+    /// The cards on screen now that an unasked card must not replace.
     fn cards_up(&self) -> CardsUp {
         CardsUp {
             suggestion: self.offers.showing(),
@@ -239,6 +239,7 @@ impl Brains {
             guide: self.guide.showing(),
             monitor: self.monitor.showing(),
             agents: self.agents.showing(),
+            asked: self.jobs.asked_card_up(&self.screen, now_ms(), [self.forget_card.as_ref().map(|f| f.0.as_str()), self.explain_card.as_ref().map(|c| c.0.as_str())]),
         }
     }
 
@@ -527,15 +528,19 @@ impl Brains {
 
     /// The code was found: a tour now (map cached), a job for the map, or a card to pick the project.
     fn explain_found(&mut self, now: f64, found: Result<Found, String>) -> (Vec<TOut>, Vec<Out>) {
+        if !matches!(found, Ok(Found::NeedsMap { .. })) {
+            self.jobs.drop_answer();
+        }
         match found {
             Err(text) => (vec![TOut::Send(robind::ipc::Outgoing::Card { text, ttl_ms: 8000, error: false })], vec![]),
-            Ok(Found::Choose(paths, doc)) => {
+            Ok(Found::Choose(mut paths, doc)) => {
+                paths.truncate(4); // the app shows 4 buttons
                 self.next_job += 1;
                 let id = format!("ex.c{}", self.next_job);
-                let options: Vec<String> = paths
+                let names: Vec<String> = paths
                     .iter()
                     .map(|p| match (doc, p.as_os_str().is_empty()) {
-                        (true, _) => codemap::doc_title(&folder_name(p)).chars().take(20).collect(),
+                        (true, _) => codemap::doc_title(&folder_name(p)),
                         (false, true) => "The one in front".into(),
                         (false, false) => agents::short_path(p, &home_dir()),
                     })
@@ -545,7 +550,8 @@ impl Brains {
                     t.push(TOut::Send(robind::ipc::Outgoing::DismissChoice { id: old }));
                 }
                 let text = if doc { "Which document should I explain?" } else { "Which project should I explain?" };
-                t.push(TOut::Send(robind::ipc::Outgoing::LessonCard { id, text: text.into(), yes: String::new(), no: "Cancel".into(), ttl_ms: 60_000, keys: false, input: false, options }));
+                let (text, options) = teach::pick_card(text, names);
+                t.push(TOut::Send(robind::ipc::Outgoing::LessonCard { id, text, yes: String::new(), no: "Cancel".into(), ttl_ms: 60_000, keys: false, input: false, options }));
                 (t, vec![])
             }
             Ok(Found::Ready { root, name, map, doc }) => {
@@ -2073,6 +2079,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let r = b.agents.tick(now_ms(), g);
                 outs.extend(b.agents_outs(r));
                 let busy = b.busy();
+                // With what this round is about to send.
+                let mut screen = b.screen.clone();
+                for o in &outs {
+                    if let Out::Send(m) = o {
+                        screen.sent(now_ms(), m);
+                    }
+                }
+                b.jobs.set_screen_free(screen.free(now_ms()));
                 let r = b.jobs.tick(now_ms(), busy);
                 outs.extend(b.jobs_outs(r));
                 // The front window never answered: ask which project.
@@ -2356,7 +2370,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         if let Ok((key, made, map, _)) = res {
                             b.recent.put(key, made, map);
                         }
-                        let busy = b.busy();
+                        // Nor over the user's own drawing: the tour would take every word said to it.
+                        let busy = b.busy() || dg.active.load(std::sync::atomic::Ordering::SeqCst);
                         let r = b.jobs.finish(now_ms(), &id, why.is_none(), why.as_deref(), busy);
                         let outs = b.jobs_outs(r);
                         flush(outs, &client, &mut audit, &mut b, &dg);

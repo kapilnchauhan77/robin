@@ -20,6 +20,10 @@ const HISTORY_KEEP: usize = 10;
 const LATE_EVERY_MS: f64 = 180_000.0;
 const CARD_TTL_MS: u64 = 8000;
 const STATUS_TTL_MS: u64 = 15_000;
+/// How often a map waiting for its card looks whether the screen is free.
+const READY_RETRY_MS: f64 = 1000.0;
+/// The project is found and the job starts well within this after the short answer.
+const ANSWER_KEEP_MS: f64 = 30_000.0;
 /// The "Start now?" and the cancel cards wait this long for a click.
 const ASK_TTL_MS: u64 = 60_000;
 
@@ -367,6 +371,11 @@ pub struct Jobs {
     eval: bool,
     voice: bool,
     next: u64,
+    /// A map made while the user was busy: its tour, and when to look again whether its card can show.
+    pending: Option<(Then, f64)>,
+    /// Look's short answer to the question whose job is about to start, and when it came: the job's plain start card
+    /// takes that answer's place, so it repeats it.
+    answer: Option<(String, f64)>,
     /// "The code map is ready. Start now?": its card and what to run.
     ready: Option<(String, Then)>,
     /// The cancel card: its id and the jobs it offers, in option order.
@@ -382,7 +391,7 @@ pub struct Jobs {
 /// What robind last put on screen, so a job's start card does not replace it: a choice card (in the app a new one
 /// replaces it and clears the ink) until it is answered, dismissed or expires, and an answer card or ink until its
 /// time runs out or `clear_ink`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Screen {
     choice: Option<(String, f64)>,
     shown_until: f64,
@@ -409,6 +418,11 @@ impl Screen {
         }
     }
 
+    /// The choice card on screen that still waits for an answer.
+    fn waiting(&self, now: f64) -> Option<&str> {
+        self.choice.as_ref().filter(|c| c.1 > now).map(|c| c.0.as_str())
+    }
+
     pub fn free(&self, now: f64) -> bool {
         self.choice.as_ref().is_none_or(|c| c.1 <= now) && now >= self.shown_until
     }
@@ -418,7 +432,7 @@ impl Jobs {
     /// `path`: the history file (None in tests): read now, written after each finished job.
     pub fn new(path: Option<PathBuf>) -> Jobs {
         let history = path.as_deref().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| parse_history(&t)).unwrap_or_default();
-        Jobs { jobs: vec![], history, path, eval: false, voice: true, next: 0, ready: None, cancel: None, offer: None, lesson: false, screen_free: true }
+        Jobs { jobs: vec![], history, path, eval: false, voice: true, next: 0, pending: None, answer: None, ready: None, cancel: None, offer: None, lesson: false, screen_free: true }
     }
 
     /// An eval run: no jobs, no speech.
@@ -431,7 +445,20 @@ impl Jobs {
         self.voice = on;
     }
 
-    /// Whether the start card may be a choice card with a Cancel button (set by the caller before `start`): not while
+    /// A card the user asked for is on screen and unanswered: one of the jobs' cards or one of `others` ("Forget X?",
+    /// "Which project?"). No unasked card replaces it. Read from the screen, as an id kept for a card that the app never
+    /// answered would hold every unasked card back.
+    pub fn asked_card_up(&self, screen: &Screen, now: f64, others: [Option<&str>; 2]) -> bool {
+        screen.waiting(now).is_some_and(|id| self.owns(id) || others.contains(&Some(id)))
+    }
+
+    /// No job starts for the last heavy question after all.
+    pub fn drop_answer(&mut self) {
+        self.answer = None;
+    }
+
+    /// Whether the start card may be a choice card with a Cancel button, and a waiting map's card may show (set by the
+    /// caller before `start` and `tick`): not while
     /// a lesson, a task or a demo runs or something is on screen ([`Screen`]).
     pub fn set_screen_free(&mut self, free: bool) {
         self.screen_free = free;
@@ -494,6 +521,7 @@ impl Jobs {
     #[allow(clippy::too_many_arguments)]
     pub fn start(&mut self, now: f64, id: &str, kind: Kind, label: &str, files: u32, then: Then, key: Option<String>) -> Vec<JOut> {
         let mut out = vec![];
+        let answer = self.answer.take().filter(|a| now - a.1 < ANSWER_KEEP_MS);
         if let Some(why) = self.refuse(kind, key.as_deref()) {
             if !self.eval {
                 out.push(JOut::Send(Outgoing::Card { text: why, ttl_ms: CARD_TTL_MS, error: true }));
@@ -515,8 +543,13 @@ impl Jobs {
             out.push(JOut::Send(Outgoing::LessonCard { id: cid, text: text.clone(), yes: "Cancel job".into(), no: "OK".into(), ttl_ms: STATUS_TTL_MS, keys: false, input: false, options: vec![] }));
         } else {
             // A choice card would replace the card or answer on screen: a plain card instead.
-            let card = format!("{text} Say \u{201c}Robin, cancel the job\u{201d} to stop it.");
-            out.push(JOut::Send(Outgoing::Card { text: card, ttl_ms: CARD_TTL_MS, error: false }));
+            let mut card = format!("{text} Say \u{201c}Robin, cancel the job\u{201d} to stop it.");
+            let mut ttl_ms = CARD_TTL_MS;
+            if let Some((say, _)) = answer {
+                card = format!("{say}\n\n{card}");
+                ttl_ms = crate::look::card_ttl(&card);
+            }
+            out.push(JOut::Send(Outgoing::Card { text: card, ttl_ms, error: false }));
         }
         self.speak(&mut out, &text);
         out.push(JOut::Audit(json!({"t": now, "kind": "jobs", "event": "start", "job": id, "job_kind": kind.as_str(), "eta_ms": eta.round(), "running": self.jobs.len()})));
@@ -531,7 +564,7 @@ impl Jobs {
     }
 
     /// Job `id` ended. `busy`: the user started something else meanwhile (a lesson, a task, a demo), so a tour waits
-    /// for a click instead of starting. `why`: a short reason on failure (shown, never logged).
+    /// for a click instead of starting, on a card that `tick` shows once nothing else is going on. `why`: a short reason on failure (shown, never logged).
     pub fn finish(&mut self, now: f64, id: &str, ok: bool, why: Option<&str>, busy: bool) -> Vec<JOut> {
         let mut out = vec![];
         let Some(i) = self.jobs.iter().position(|j| j.id == id) else { return out };
@@ -552,15 +585,11 @@ impl Jobs {
             out.push(JOut::Send(Outgoing::DismissChoice { id: cid }));
         }
         match (ok, j.then) {
-            (true, Then::Tour { root, name, doc }) if busy => {
-                self.next += 1;
-                let cid = format!("jb.r{}", self.next);
-                let text = if doc.is_some() { format!("The map of {name} is ready. Start now?") } else { format!("The code map of {name} is ready. Start now?") };
-                if let Some((old, then)) = self.ready.replace((cid.clone(), Then::Tour { root, name, doc })) {
-                    out.push(JOut::Send(Outgoing::DismissChoice { id: old }));
-                    out.push(JOut::Discard(then));
+            (true, then @ Then::Tour { .. }) if busy => {
+                // A map made again for the same code is the one to keep.
+                if let Some((old, _)) = self.pending.replace((then.clone(), now + READY_RETRY_MS)).filter(|old| old.0 != then) {
+                    out.push(JOut::Discard(old));
                 }
-                out.push(JOut::Send(Outgoing::AmbientCard { id: cid, text, yes: "Start".into(), no: "Later".into(), ttl_ms: ASK_TTL_MS, keys: false }));
             }
             (true, then @ Then::Tour { .. }) => out.push(JOut::Continue(then)),
             // A hand-off's answer comes on agents.rs's own card.
@@ -604,13 +633,36 @@ impl Jobs {
         for s in say {
             self.speak(&mut out, &s);
         }
+        // A card would end a task that waits for an OK and take a lesson's question away: it waits for a free screen.
+        if busy || !self.screen_free || out.iter().any(|o| matches!(o, JOut::Send(_))) {
+            if let Some(p) = self.pending.as_mut().filter(|p| now >= p.1) {
+                p.1 = now + READY_RETRY_MS;
+            }
+        } else if let Some((then, _)) = self.pending.take() {
+            self.ready_card(then, &mut out);
+        }
         out
+    }
+
+    fn ready_card(&mut self, then: Then, out: &mut Vec<JOut>) {
+        let Then::Tour { name, doc, .. } = &then else { return };
+        self.next += 1;
+        let cid = format!("jb.r{}", self.next);
+        let text = if doc.is_some() { format!("The map of {name} is ready. Start now?") } else { format!("The code map of {name} is ready. Start now?") };
+        if let Some((old, before)) = self.ready.replace((cid.clone(), then.clone())) {
+            out.push(JOut::Send(Outgoing::DismissChoice { id: old }));
+            if before != then {
+                out.push(JOut::Discard(before));
+            }
+        }
+        out.push(JOut::Send(Outgoing::AmbientCard { id: cid, text, yes: "Start".into(), no: "Later".into(), ttl_ms: ASK_TTL_MS, keys: false }));
     }
 
     pub fn next_deadline(&self) -> Option<f64> {
         self.jobs
             .iter()
             .map(|j| if !j.half_told { j.started + j.eta_ms / 2.0 } else { j.started + j.eta_ms })
+            .chain(self.pending.as_ref().map(|p| p.1))
             .reduce(f64::min)
     }
 
@@ -684,6 +736,10 @@ impl Jobs {
         if !kind.read_only() {
             return self.offer(now, goal, kind, why, here);
         }
+        self.answer = match here {
+            Here::Look { say } if !say.is_empty() => Some((say, now)),
+            _ => None,
+        };
         vec![JOut::StartHeavy { goal: goal.to_string(), kind }, JOut::Audit(json!({"t": now, "kind": "jobs", "event": "auto_start", "job_kind": kind.as_str()}))]
     }
 
@@ -885,7 +941,8 @@ mod tests {
         assert_eq!(cards(&o), vec!["This needs a deeper look, so I\u{2019}ve started a job: reading alfredx rcm handover. About 2 min."]);
         let o = j.start(1.0, "dm2", Kind::Docmap, "reading alfredx rcm handover", 400, doc.clone(), Some("/h/Robin/docs/alfredx-rcm-handover.txt".into()));
         assert_eq!(cards(&o), vec!["I\u{2019}m already reading that document. Say \u{201c}Robin, how\u{2019}s the job going?\u{201d}"]);
-        let o = j.finish(10.0, "dm1", true, None, true);
+        j.finish(10.0, "dm1", true, None, true);
+        let o = j.tick(11.0, false);
         assert_eq!(cards(&o), vec!["The map of alfredx rcm handover is ready. Start now?"]);
         assert_eq!(j.on_choice(20.0, &card_id(&o), true, None), vec![JOut::Continue(doc)]);
     }
@@ -961,15 +1018,26 @@ mod tests {
     fn a_map_ready_while_busy_asks_before_the_tour() {
         let mut j = Jobs::new(None);
         j.start(0.0, "cm1", Kind::Codemap, "reading robin", 0, tour(), None);
+        // A task waits for an OK or a lesson for an answer: a card now would take its place.
         let o = j.finish(10.0, "cm1", true, None, true);
-        assert!(!o.iter().any(|x| matches!(x, JOut::Continue(_))));
+        assert!(cards(&o).is_empty() && !o.iter().any(|x| matches!(x, JOut::Continue(_))), "{o:?}");
+        assert_eq!(j.next_deadline(), Some(1010.0));
+        assert!(j.tick(1010.0, true).is_empty());
+        assert_eq!(j.next_deadline(), Some(2010.0), "it looks again");
+        // The task is over and its last card is still up.
+        j.set_screen_free(false);
+        assert!(j.tick(2010.0, false).is_empty());
+        j.set_screen_free(true);
+        let o = j.tick(3010.0, false);
         assert_eq!(cards(&o), vec!["The code map of robin is ready. Start now?"]);
+        assert_eq!(j.next_deadline(), None);
         let id = card_id(&o);
         assert!(j.owns(&id));
         assert_eq!(j.on_choice(20.0, &id, true, None), vec![JOut::Continue(tour())]);
         // "Later" (or the card's time running out) runs nothing and lets the map go.
         j.start(30.0, "cm2", Kind::Codemap, "reading robin", 0, tour(), None);
-        let o = j.finish(40.0, "cm2", true, None, true);
+        j.finish(40.0, "cm2", true, None, true);
+        let o = j.tick(41.0, false);
         assert_eq!(j.on_choice(50.0, &card_id(&o), false, None), vec![JOut::Discard(tour())]);
         // A failed map says so.
         j.start(60.0, "cm3", Kind::Codemap, "reading robin", 0, tour(), None);
@@ -1031,12 +1099,64 @@ mod tests {
         let mut j = Jobs::new(None);
         j.start(0.0, "cm1", Kind::Codemap, "reading robin", 0, tour(), Some("robin".into()));
         j.start(0.0, "cm2", Kind::Codemap, "reading notchling", 0, notch.clone(), Some("notchling".into()));
-        let first = card_id(&j.finish(10.0, "cm1", true, None, true));
-        let o = j.finish(20.0, "cm2", true, None, true);
+        j.finish(10.0, "cm1", true, None, true);
+        let first = card_id(&j.tick(11.0, false));
+        j.finish(20.0, "cm2", true, None, true);
+        let o = j.tick(21.0, false);
         assert!(o.contains(&JOut::Send(Outgoing::DismissChoice { id: first.clone() })), "{o:?}");
         assert!(o.contains(&JOut::Discard(tour())));
         assert!(!j.owns(&first));
-        assert_eq!(j.on_choice(30.0, &card_id(&o), true, None), vec![JOut::Continue(notch)]);
+        assert_eq!(j.on_choice(30.0, &card_id(&o), true, None), vec![JOut::Continue(notch.clone())]);
+        // Two maps ready while busy: the newer one asks, the older one is let go.
+        j.start(40.0, "cm3", Kind::Codemap, "reading robin", 0, tour(), Some("robin".into()));
+        j.start(40.0, "cm4", Kind::Codemap, "reading notchling", 0, notch.clone(), Some("notchling".into()));
+        j.finish(50.0, "cm3", true, None, true);
+        assert!(j.finish(60.0, "cm4", true, None, true).contains(&JOut::Discard(tour())));
+        assert_eq!(cards(&j.tick(61.0, false)), vec!["The code map of notchling is ready. Start now?"]);
+    }
+
+    #[test]
+    fn a_card_the_user_asked_for_counts_until_it_is_answered_or_expires() {
+        let ask = |id: &str| Outgoing::LessonCard { id: id.into(), text: "?".into(), yes: String::new(), no: "Cancel".into(), ttl_ms: 1000, keys: false, input: false, options: vec![] };
+        let mut j = Jobs::new(None);
+        j.start(0.0, "cm1", Kind::Codemap, "reading robin", 0, tour(), None);
+        let offer = card_id(&j.offer(0.0, "g", Kind::Research, "", Here::Look { say: "x".into() }));
+        j.start(0.0, "cm2", Kind::Codemap, "reading robin", 0, tour(), None);
+        j.finish(1.0, "cm2", true, None, true);
+        let ready = card_id(&j.tick(2.0, false));
+        let cancel = card_id(&j.on_hook(3.0, &Hook::Cancel));
+        let others = [Some("cf1"), Some("ex.c1")];
+        for id in ["cf1", "ex.c1", &cancel, &offer, &ready] {
+            let mut s = Screen::default();
+            s.sent(0.0, &ask(id));
+            assert!(j.asked_card_up(&s, 10.0, others), "{id}");
+            assert!(!j.asked_card_up(&s, 1000.0, others), "{id} expired");
+            s.answered(id);
+            assert!(!j.asked_card_up(&s, 10.0, others), "{id} answered");
+        }
+        let mut s = Screen::default();
+        s.sent(0.0, &ask("am1"));
+        assert!(!j.asked_card_up(&s, 10.0, others), "an unasked card is not one of these");
+    }
+
+    #[test]
+    fn a_job_started_by_an_answer_keeps_the_answer_on_its_card() {
+        let look = || Here::Look { say: "It is a Rust daemon.".into() };
+        let mut j = Jobs::new(None);
+        j.set_screen_free(false);
+        j.heavy(0.0, "what does this do", Kind::Research, "", look());
+        let o = j.start(500.0, "r1", Kind::Research, "researching it", 0, Then::Agents, None);
+        assert!(cards(&o)[0].starts_with("It is a Rust daemon.\n\nThis needs a deeper look"), "{o:?}");
+        assert!(!spoken(&o)[0].contains("daemon"), "Look says it itself");
+        // Never on another job's card.
+        let o = j.start(600.0, "r2", Kind::Research, "researching more", 0, Then::Agents, None);
+        assert!(!cards(&o)[0].contains("daemon"), "{o:?}");
+        let mut j = Jobs::new(None);
+        j.set_screen_free(false);
+        j.heavy(0.0, "what does this do", Kind::Codemap, "", look());
+        j.drop_answer();
+        let o = j.start(500.0, "r3", Kind::Research, "researching more", 0, Then::Agents, None);
+        assert!(!cards(&o)[0].contains("daemon"), "{o:?}");
     }
 
     #[test]

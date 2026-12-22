@@ -1074,9 +1074,9 @@ impl Agents {
             }
             many => {
                 let files: Vec<String> = many.iter().take(4).cloned().collect();
-                let options = files.iter().map(|f| crate::codemap::doc_title(f).chars().take(20).collect()).collect();
+                let names = files.iter().map(|f| crate::codemap::doc_title(f)).collect();
                 let id = self.id();
-                let text = format!("Which document?\n{}", quote(&question, 200));
+                let (text, options) = crate::teach::pick_card(&format!("Which document?\n{}", quote(&question, 200)), names);
                 self.set_card(now, id.clone(), Shown::DocPick { dir, files, question });
                 vec![GOut::Send(Outgoing::ChoiceCard { id, text, yes: String::new(), no: "Cancel".into(), ttl_ms: ASK_TTL_MS, options }), rec]
             }
@@ -2494,6 +2494,14 @@ mod tests {
         assert!(job.stdin.unwrap().contains("./rcm-glossary.md"));
         let o = a.on_hook(2.0, Hook::DocAsk { doc: "payroll guide".into(), question: "When is payday?".into() }, Gate::default());
         assert!(card_text(&o).starts_with("No document in ~/Robin/docs matches"));
+        // Names a button would cut to the same words are listed in full, and the buttons are their letters.
+        for year in ["2025", "2026"] {
+            std::fs::write(h.path().join(format!("Robin/docs/payer contract terms {year}.md")), "x").unwrap();
+        }
+        let o = a.on_hook(2.5, Hook::DocAsk { doc: "contract guide".into(), question: "What is the term?".into() }, Gate::default());
+        let (text, options) = sends(&o).into_iter().find_map(|m| if let Outgoing::ChoiceCard { text, options, .. } = m { Some((text.clone(), options.clone())) } else { None }).unwrap();
+        assert_eq!(options, ["A", "B"]);
+        assert!(text.ends_with("\nA. payer contract terms 2025\nB. payer contract terms 2026"), "{text}");
         let empty = tempfile::tempdir().unwrap();
         let o = Agents::new(empty.path().to_path_buf()).on_hook(3.0, Hook::DocAsk { doc: "rcm guide".into(), question: "What is a denial?".into() }, Gate::default());
         assert!(card_text(&o).starts_with("There are no documents in ~/Robin/docs yet"));

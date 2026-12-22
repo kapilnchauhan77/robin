@@ -87,12 +87,16 @@ pub struct CardsUp {
     pub guide: bool,
     pub monitor: bool,
     pub agents: bool,
+    /// A card the user asked for: "Forget X?", "Which project?", a job's cards ([`crate::jobs::Jobs::asked_card_up`]).
+    pub asked: bool,
 }
 
 impl CardsUp {
-    /// An unasked card other than `me`'s is up, so `me` waits: no unasked card ever replaces another.
+    /// An unasked card other than `me`'s, or one the user asked for, is up, so `me` waits: no unasked card ever
+    /// replaces another.
     pub fn besides(&self, me: Unasked) -> bool {
-        (self.suggestion && me != Unasked::Suggestion)
+        self.asked
+            || (self.suggestion && me != Unasked::Suggestion)
             || (self.ambient && me != Unasked::Ambient)
             || (self.notify && me != Unasked::Notify)
             || (self.guide && me != Unasked::Guide)
@@ -282,6 +286,8 @@ mod tests {
             assert!(!none.besides(me));
         }
         // A suggestion waits for an ambient card, a notification summary or a guide's Run card.
+        // Every one of them waits for a card the user asked for.
+        assert!([Unasked::Suggestion, Unasked::Ambient, Unasked::Notify, Unasked::Guide, Unasked::Monitor, Unasked::Agents].into_iter().all(|me| CardsUp { asked: true, ..none }.besides(me)));
         for up in [CardsUp { ambient: true, ..none }, CardsUp { notify: true, ..none }, CardsUp { guide: true, ..none }] {
             assert!(up.besides(Unasked::Suggestion), "{up:?}");
         }

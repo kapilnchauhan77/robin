@@ -418,32 +418,63 @@ fn forget_keys(e: &Entity) -> Vec<String> {
 }
 
 /// Removes every entity whose name, multi-word alias or e-mail address is forgotten, every Person named only by the first word of
-/// a forgotten full name ("Akshay" for Akshay Rao), and the relations that touch them. Returns how many went.
+/// a forgotten full name ("Akshay" for Akshay Rao), every meeting, event or topic whose name has a forgotten full name or
+/// address in it, and the relations that touch them. What stays loses the properties, aliases and sources that name one.
+/// Returns how many entities went.
 pub fn apply_forgotten(g: &mut Graph, forgotten: &[String]) -> usize {
     let firsts: HashSet<&str> = forgotten.iter().filter(|f| f.split_whitespace().count() >= 2).filter_map(|f| f.split_whitespace().next()).collect();
+    let named = |e: &Entity| matches!(e.kind.as_str(), "Meeting" | "Event" | "Topic") && mentions(&e.name, forgotten);
     let gone: HashSet<String> = g
         .entities
         .iter()
-        .filter(|e| forget_keys(e).iter().any(|k| forgotten.contains(k)) || (e.kind == "Person" && firsts.contains(normalize(&e.name).as_str())))
+        .filter(|e| named(e) || forget_keys(e).iter().any(|k| forgotten.contains(k)) || (e.kind == "Person" && firsts.contains(normalize(&e.name).as_str())))
         .map(|e| e.id.clone())
         .collect();
     g.entities.retain(|e| !gone.contains(&e.id));
     g.relations.retain(|r| !gone.contains(&r.source_id) && !gone.contains(&r.target_id));
+    let clean = |props: &mut Map<String, Value>, prov: &mut Vec<Prov>| {
+        props.retain(|_, v| !any_text(v, &|s| mentions(s, forgotten)));
+        prov.retain(|p| !mentions(&p.source, forgotten) && !p.evidence.as_deref().is_some_and(|e| mentions(e, forgotten)));
+    };
+    for e in &mut g.entities {
+        e.aliases.retain(|a| !mentions(a, forgotten));
+        clean(&mut e.properties, &mut e.provenance);
+    }
+    for r in &mut g.relations {
+        clean(&mut r.properties, &mut r.provenance);
+    }
     gone.len()
 }
 
-/// Whether a held-back item (`held.json`) names a forgotten key, as whole words: in any of its texts, with punctuation
-/// read as spaces or dropped (as in the keys: "Jean-Luc", an e-mail address).
-fn names_any(v: &Value, forgotten: &[String]) -> bool {
+/// Whether `text` holds a forgotten full name, or a forgotten e-mail address. Not a forgotten one-word name: other
+/// people and things may share it.
+fn mentions(text: &str, forgotten: &[String]) -> bool {
+    let mail = |w: &str| w.contains('@') && forgotten.contains(&normalize(w));
+    text_names(text, forgotten.iter().filter(|k| k.contains(' ')))
+        || text.split(|c: char| c.is_whitespace() || "<>()[],;:/\"'".contains(c)).any(mail)
+}
+
+/// `text` has one of `keys` in it as whole words, with punctuation read as spaces or dropped (as in the keys:
+/// "Jean-Luc", an e-mail address).
+fn text_names<'a>(text: &str, mut keys: impl Iterator<Item = &'a String>) -> bool {
+    let spaced: String = text.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+    let read = [normalize(&spaced), normalize(text)].map(|t| format!(" {t} "));
+    keys.any(|k| !k.is_empty() && read.iter().any(|t| t.contains(&format!(" {k} "))))
+}
+
+/// Whether `f` holds for any text in `v`.
+fn any_text(v: &Value, f: &dyn Fn(&str) -> bool) -> bool {
     match v {
-        Value::String(s) => {
-            let spaced: String = s.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
-            [normalize(&spaced), normalize(s)].iter().any(|t| forgotten.iter().any(|k| !k.is_empty() && format!(" {t} ").contains(&format!(" {k} "))))
-        }
-        Value::Array(a) => a.iter().any(|x| names_any(x, forgotten)),
-        Value::Object(o) => o.values().any(|x| names_any(x, forgotten)),
+        Value::String(s) => f(s),
+        Value::Array(a) => a.iter().any(|x| any_text(x, f)),
+        Value::Object(o) => o.values().any(|x| any_text(x, f)),
         _ => false,
     }
+}
+
+/// Whether a held-back item (`held.json`) names a forgotten key in any of its texts.
+fn names_any(v: &Value, forgotten: &[String]) -> bool {
+    any_text(v, &|s| text_names(s, forgotten.iter()))
 }
 
 /// `held.json` (what OA refused, with reasons) without the items that name a forgotten key.
@@ -917,6 +948,15 @@ impl History {
         Some(s)
     }
 
+    /// [`Self::forget`], and the people contacts.rs has from the graph lose whoever went with the names (a first name).
+    pub fn forget_people(&mut self, names: &[String], contacts: Option<&mut Contacts>) -> std::io::Result<usize> {
+        let r = self.forget(names);
+        if let Some(c) = contacts {
+            c.set_known(self.people());
+        }
+        r
+    }
+
     /// "Forget X" was confirmed: `names` (`forget_ask`) go into `forgotten.json`, the files on disk lose them (H-4:
     /// `graph.json` is written without them, `held.json` without the items naming them, `graph.mermaid` and `SUMMARY.md`
     /// again, and `graph.prev.json` is deleted), and then the graph in memory does. Returns how many entities went. On an
@@ -1356,6 +1396,14 @@ mod tests {
         let mut g = sample();
         g.entities.push(ent("a2", "Person", "Akshay", "obsidian/Standup.md"));
         g.relations.push(rel("r9", "KNOWS", "me", "a2", "obsidian/Standup.md"));
+        // Named in what others' facts say, and in the notes they come from.
+        g.entities.push(ent("m", "Meeting", "Exit talk with Akshay Rao", "obsidian/Standup.md"));
+        g.relations.push(rel("r10", "ABOUT", "m", "x", "obsidian/People/Akshay Rao.md"));
+        g.relations[3].provenance[0].source = "obsidian/People/Akshay Rao.md".into();
+        g.entities[3].properties.insert("summary".into(), json!("Matching tool run by Akshay Rao, who is leaving"));
+        g.entities[3].properties.insert("status".into(), json!("active"));
+        g.entities[3].properties.insert("owners".into(), json!(["Lead <akshay.rao@procys.com>"]));
+        g.entities[1].properties.insert("email".into(), json!("akshay.rao@procys.com"));
         let (d, mut h) = hist(&g);
         let dir = d.path().join("h");
         let item = |r: &str, n: &str| json!({"reason": r, "candidate": {"name": n}});
@@ -1365,7 +1413,17 @@ mod tests {
         write_private(&dir.join("graph.mermaid"), crate::history_build::mermaid(&g).as_bytes()).unwrap();
         write_private(&dir.join("status.json"), br#"{"finished": "2026-12-21T03:30:00+05:30", "ok": true}"#).unwrap();
         write_private(&dir.join("SUMMARY.md"), crate::history_build::summary(&json!({}), &g).as_bytes()).unwrap();
-        assert_eq!(forget(&mut h, "Akshay Rao"), 2, "Akshay Rao and the first-name-only Akshay");
+        assert!(h.context("draft a note about CrossCheck").unwrap().contains("Akshay Rao"));
+        let mut c = Contacts::open(d.path().join("c"));
+        c.set_known(h.people());
+        assert!(!c.lookup("message Akshay").is_empty());
+        let (_, names, _) = forget_ask(Some(&h), None, "Akshay Rao").unwrap();
+        assert_eq!(h.forget_people(&names, Some(&mut c)).unwrap(), 3, "Akshay Rao, the first-name-only Akshay and the meeting");
+        assert!(c.lookup("message Akshay").is_empty(), "nor does the planner hear of him");
+        let context = h.context("draft a note about CrossCheck").unwrap();
+        assert!(!context.contains("Akshay") && context.contains("active") && context.contains("Rust"), "{context}");
+        let card = answer(&h, None, "CrossCheck").0;
+        assert!(!card.contains("Akshay") && card.contains("Rust"), "{card}");
         for f in ["graph.json", "held.json", "graph.mermaid", "SUMMARY.md"] {
             let t = fs::read_to_string(dir.join(f)).unwrap();
             assert!(!t.to_lowercase().contains("akshay"), "{f}: {t}");

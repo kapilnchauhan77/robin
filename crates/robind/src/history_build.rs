@@ -470,10 +470,10 @@ fn props(v: Value) -> Map<String, Value> {
 
 /// `https://user:token@host/x` reads as `https://host/x`.
 pub fn strip_userinfo(url: &str) -> String {
-    match (url.find("://"), url.find('@')) {
-        (Some(s), Some(a)) if a > s && !url[s + 3..a].contains('/') => format!("{}{}", &url[..s + 3], &url[a + 1..]),
-        _ => url.to_string(),
-    }
+    let Some((scheme, rest)) = url.split_once("://") else { return url.to_string() };
+    // A password or a user name may hold an "@" itself: the host starts after the last one.
+    let host = rest.split('/').next().and_then(|a| a.rfind('@')).map_or(0, |a| a + 1);
+    format!("{scheme}://{}", &rest[host..])
 }
 
 /// A bot by the name or the address's local part: `[bot]`, or `bot` as a word of its own ("Abbott" is a person).
@@ -1602,6 +1602,8 @@ mod tests {
         let c = r.iter().find(|r| r.source_id == s.id).unwrap();
         assert_eq!((c.properties["commits"].as_u64(), c.properties["since"].as_str(), c.properties["until"].as_str()), (Some(3), Some("2026-12-16"), Some("2026-12-19")));
         assert_eq!(strip_userinfo("https://u:tok@github.com/a/b.git"), "https://github.com/a/b.git");
+        assert_eq!(strip_userinfo("https://user:p@ssw0rd@host/x.git"), "https://host/x.git");
+        assert_eq!(strip_userinfo("https://me@work.com:tok@github.com/a/b.git"), "https://github.com/a/b.git");
         assert_eq!(strip_userinfo("git@github.com:a/b.git"), "git@github.com:a/b.git");
     }
 

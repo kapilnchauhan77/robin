@@ -2533,7 +2533,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                             }
                                             // Also after a failure above: contacts.rs tries its files again by itself.
                                             if let Some(h) = b.history.as_mut() {
-                                                let r = h.forget(&names);
+                                                let r = h.forget_people(&names, b.contacts.as_mut());
                                                 if let Err(e) = &r {
                                                     failed = true;
                                                     eprintln!("robind: history forget failed: {}", e.kind());

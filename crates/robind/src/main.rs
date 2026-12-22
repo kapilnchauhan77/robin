@@ -1983,7 +1983,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         let answered = b.look.take_answered();
         engine.set_look_busy(now_ms(), b.look.busy(), answered);
-        engine.set_hands(b.hands.mode());
+        engine.set_hands(now_ms(), b.hands.mode());
         // P6: a phone task that now waits for someone at the Mac says so on the phone.
         if let Some((r, tx)) = b.remote.as_mut() {
             if let Some(m) = r.on_mode(b.hands.mode()) {
@@ -2371,7 +2371,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Ev::Inject(text) => {
                         eprintln!("robind: injected transcript words={}", text.split_whitespace().count());
                         engine.set_drawing(dg.active.load(std::sync::atomic::Ordering::SeqCst));
-                        engine.set_hands(b.hands.mode());
+                        engine.set_hands(now_ms(), b.hands.mode());
                         engine.set_notify_follow(b.notify.follow_who(now_ms()));
                         engine.set_guide(b.guide.mode());
                         engine.set_teach(b.teach.mode());
@@ -2425,7 +2425,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 // An answer that just went out opens the conversation before this text is judged.
                                 let answered = b.look.take_answered();
                                 engine.set_look_busy(now, b.look.busy(), answered);
-                                engine.set_hands(b.hands.mode());
+                                engine.set_hands(now, b.hands.mode());
                                 engine.set_notify_follow(b.notify.follow_who(now));
                                 engine.set_guide(b.guide.mode());
                                 engine.set_teach(b.teach.mode());

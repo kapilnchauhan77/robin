@@ -50,6 +50,10 @@ pub struct Target<'a> {
     pub role: &'a str,
     pub label: &'a str,
     pub secure: bool,
+    /// Consequential text beside it (see `asks`): what a dialog inside a page asks, which the window title does not say.
+    pub near: &'a str,
+    /// A text field on the screen that is no search field holds text: "Reply" may post it.
+    pub draft: bool,
 }
 
 /// What the action is, for the rules.
@@ -104,10 +108,18 @@ pub enum Verdict {
 /// Words in a label or window title that mean the action is consequential.
 const RISK_WORDS: &[&str] = &[
     "send", "submit", "post", "publish", "pay", "payment", "buy", "order", "purchase", "checkout", "delete", "remove", "erase",
-    "trash", "transfer", "sell", "unsubscribe", "discard", "replace", "overwrite", "reset", "uninstall",
+    "trash", "transfer", "sell", "unsubscribe", "discard", "replace", "overwrite", "reset", "uninstall", "comment", "tweet",
+    "merge", "book", "booking", "reserve", "subscribe", "donate", "withdraw", "deactivate",
 ];
 const RISK_PHRASES: &[&str] = &[
     "empty trash", "sign out", "log out", "check out", "move to trash", "place order", "move to bin", "empty bin", "dont save",
+    "close account", "accept invitation",
+];
+/// Whole labels that only show something, though a word in them is a risk word.
+const HARMLESS_LABELS: &[&str] = &[
+    "sort order", "order history", "your orders", "blog posts", "reset zoom", "payment methods", "remove filter", "post title",
+    "comments", "view comments", "show comments", "hide comments", "books", "book details", "address book", "bookings", "my bookings",
+    "your bookings", "merge requests",
 ];
 /// A button that confirms whatever the window asks: consequential when the window title is.
 const CONFIRM_WORDS: &[&str] = &["ok", "yes", "confirm", "continue", "done", "allow", "agree", "accept", "proceed", "apply"];
@@ -135,9 +147,25 @@ fn words_risky(text: &str) -> bool {
         || RISK_PHRASES.iter().any(|p| padded.contains(&format!(" {p} ")))
 }
 
+/// As `words_risky`, for the label of a control (never a window title).
+fn label_risky(label: &str) -> bool {
+    !HARMLESS_LABELS.contains(&risk_text(label).as_str()) && words_risky(label)
+}
+
+/// Text on the screen that makes the confirm button beside it consequential ("Delete this repository?").
+pub fn asks(text: &str) -> bool {
+    words_risky(&risk_text(text).replace("in order to", " "))
+}
+
+/// "OK", "Yes", "Confirm and continue".
 fn confirm_label(label: &str) -> bool {
     let n = normalize(label);
-    !n.is_empty() && n.split_whitespace().all(|w| CONFIRM_WORDS.contains(&w))
+    n.split_whitespace().any(|w| CONFIRM_WORDS.contains(&w)) && n.split_whitespace().all(|w| w == "and" || CONFIRM_WORDS.contains(&w))
+}
+
+/// "Reply" posts what was typed on a web page, but only opens a draft in Mail.
+fn posts_reply(t: &Target) -> bool {
+    t.draft && normalize(t.label).split_whitespace().any(|w| w == "reply")
 }
 
 /// Pressing this element sends, pays, deletes or confirms one of those.
@@ -146,31 +174,36 @@ pub fn consequential(t: &Target, window: &str) -> bool {
         return false;
     }
     // A sheet or alert often has no title: then nothing says what its OK confirms.
-    words_risky(t.label) || (confirm_label(t.label) && (window.trim().is_empty() || words_risky(window)))
+    label_risky(t.label) || posts_reply(t) || (confirm_label(t.label) && (window.trim().is_empty() || words_risky(window) || asks(t.near)))
 }
 
 /// The class of what pressing this does (`send`, `delete`, `pay`), from the words that make it consequential, for the
-/// user's rules.md lines. None when nothing in the label (or, for a confirm button, the window title) says.
+/// user's rules.md lines. None when nothing in the label (or, for a confirm button, the window title or the
+/// text beside it) says.
 pub fn press_class(t: &Target, window: &str) -> Option<&'static str> {
     if PASSIVE_ROLES.contains(&t.role) {
         return None;
     }
-    let from = if words_risky(t.label) {
+    let from = if label_risky(t.label) {
         t.label
+    } else if posts_reply(t) {
+        return Some("send");
     } else if confirm_label(t.label) && words_risky(window) {
         window
+    } else if confirm_label(t.label) && asks(t.near) {
+        t.near
     } else {
         return None;
     };
     class_of(from)
 }
 
-/// The class of keys that send or delete wherever they are pressed.
-pub fn key_class(keys: &str) -> Option<&'static str> {
-    if !risky_keys(keys) {
-        return None;
+/// The class of keys that send or delete when pressed in `focused`.
+pub fn key_class(keys: &str, focused: Option<Target>) -> Option<&'static str> {
+    if deletes(keys, focused) {
+        return Some("delete");
     }
-    Some(if DELETE_KEYS.contains(&split_keys(keys).1.as_str()) { "delete" } else { "send" })
+    risky_keys(keys).then_some("send")
 }
 
 fn class_of(text: &str) -> Option<&'static str> {
@@ -179,19 +212,20 @@ fn class_of(text: &str) -> Option<&'static str> {
     for w in n.split_whitespace() {
         let w = w.strip_suffix('s').filter(|b| RISK_WORDS.contains(b)).unwrap_or(w);
         match w {
-            "send" | "submit" | "post" | "publish" | "unsubscribe" => return Some("send"),
-            "delete" | "remove" | "erase" | "trash" | "discard" | "replace" | "overwrite" | "reset" | "uninstall" => return Some("delete"),
-            "pay" | "payment" | "buy" | "order" | "purchase" | "checkout" | "transfer" | "sell" => return Some("pay"),
+            "send" | "submit" | "post" | "publish" | "unsubscribe" | "comment" | "tweet" | "merge" => return Some("send"),
+            "delete" | "remove" | "erase" | "trash" | "discard" | "replace" | "overwrite" | "reset" | "uninstall" | "deactivate" => return Some("delete"),
+            "pay" | "payment" | "buy" | "order" | "purchase" | "checkout" | "transfer" | "sell" | "book" | "booking" | "reserve" | "subscribe"
+            | "donate" | "withdraw" => return Some("pay"),
             _ => {}
         }
     }
-    if ["empty trash", "move to trash", "empty bin", "move to bin", "dont save"].iter().any(|p| padded.contains(&format!(" {p} "))) {
+    if ["empty trash", "move to trash", "empty bin", "move to bin", "dont save", "close account"].iter().any(|p| padded.contains(&format!(" {p} "))) {
         return Some("delete");
     }
     if ["check out", "place order"].iter().any(|p| padded.contains(&format!(" {p} "))) {
         return Some("pay");
     }
-    None
+    padded.contains(" accept invitation ").then_some("send")
 }
 
 /// L17: a search field or an address bar. Typing there and pressing Return needs no OK.
@@ -228,6 +262,13 @@ fn risky_keys(keys: &str) -> bool {
     let cmd = mods.iter().any(|p| matches!(p.as_str(), "cmd" | "command" | "meta"));
     let shift = mods.iter().any(|p| p == "shift");
     cmd && (RETURN_KEYS.contains(&key.as_str()) || DELETE_KEYS.contains(&key.as_str()) || (shift && key == "d"))
+}
+
+/// A delete key takes a letter in a text field. Anywhere else, or when the focus is unknown, it deletes what is selected
+/// (a message, an event, a file); with Cmd it always may.
+fn deletes(keys: &str, focused: Option<Target>) -> bool {
+    let in_text = focused.is_some_and(|t| matches!(t.role, "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox"));
+    DELETE_KEYS.contains(&split_keys(keys).1.as_str()) && (!in_text || risky_keys(keys))
 }
 
 /// Return pressed in `focused`: it submits or sends unless the focus is a search field, the text of a local editor or a
@@ -268,7 +309,7 @@ pub fn judge(c: &Check) -> Verdict {
         },
         Check::Key { keys, focused, window, app } => {
             let (_, key) = split_keys(keys);
-            if risky_keys(keys) {
+            if risky_keys(keys) || deletes(keys, focused) {
                 return Verdict::Ask(Why::Consequential);
             }
             if RETURN_KEYS.contains(&key.as_str()) {
@@ -335,15 +376,15 @@ mod tests {
     }
 
     fn t<'a>(role: &'a str, label: &'a str) -> Option<Target<'a>> {
-        Some(Target { role, label, secure: false })
+        Some(Target { role, label, ..Default::default() })
     }
 
     #[test]
     fn pressing_send_pay_delete_needs_ok() {
-        for label in ["Send", "Send Now", "Pay $12.00", "Buy now", "Place Order", "Delete…", "Move to Trash", "Empty Trash", "Sign Out", "Submit", "Post", "Remove", "Transfer", "Don\u{2019}t Save", "Discard changes", "Replace", "Move to Bin", "Delete/Hide", "Log-out"] {
+        for label in ["Send", "Send Now", "Pay $12.00", "Buy now", "Place Order", "Delete…", "Move to Trash", "Empty Trash", "Sign Out", "Submit", "Post", "Remove", "Transfer", "Don\u{2019}t Save", "Discard changes", "Replace", "Move to Bin", "Delete/Hide", "Log-out", "Comment", "Tweet", "Merge pull request", "Book now", "Reserve", "Confirm booking", "Subscribe", "Donate", "Withdraw", "Deactivate account", "Close account", "Accept invitation", "Place orders"] {
             assert_eq!(judge(&Check::Press { target: t("AXButton", label), window: "Untitled" }), Verdict::Ask(Why::Consequential), "{label}");
         }
-        for label in ["New", "Bold", "Reply", "Cancel", "Postgres", "Settings", "Ordinal"] {
+        for label in ["New", "Bold", "Reply", "Cancel", "Postgres", "Settings", "Ordinal", "Sort order", "Order history", "Blog posts", "Reset zoom", "Payment methods", "Remove filter", "Post title", "Comments", "Book details"] {
             assert_eq!(judge(&Check::Press { target: t("AXButton", label), window: "Untitled" }), Verdict::Allow, "{label}");
         }
         // a page's button may be plain text, and one without a name says nothing
@@ -361,8 +402,22 @@ mod tests {
         assert_eq!(judge(&Check::Press { target: t("AXButton", "OK"), window: "Font" }), Verdict::Allow);
         // an alert without a title does not say what its OK confirms
         assert_eq!(judge(&Check::Press { target: t("AXButton", "OK"), window: "" }), Verdict::Ask(Why::Consequential));
+        // a dialog inside a page asks in its own text, and the title is the page's
+        let yes = |label, near| judge(&Check::Press { target: Some(Target { role: "AXButton", label, near, ..Default::default() }), window: "acme/site - Google Chrome" });
+        assert_eq!(yes("Yes", "Delete this repository?"), ASK);
+        assert_eq!(yes("Confirm and continue", "Transfer $500?"), ASK);
+        assert_eq!(yes("Accept", "We use cookies in order to improve this site"), Verdict::Allow);
+        assert_eq!(yes("Bold", "Delete this repository?"), Verdict::Allow, "only a confirm button answers the text");
         // the model cannot talk its way past: a click with no known element asks in any window
         assert_eq!(judge(&Check::Press { target: None, window: "Untitled" }), Verdict::Ask(Why::Consequential));
+    }
+
+    #[test]
+    fn reply_asks_only_when_something_is_typed() {
+        let reply = |draft| Target { role: "AXButton", label: "Reply", draft, ..Default::default() };
+        assert_eq!(judge(&Check::Press { target: Some(reply(true)), window: "Post / X" }), ASK);
+        assert_eq!(press_class(&reply(true), "Post / X"), Some("send"));
+        assert_eq!(judge(&Check::Press { target: Some(reply(false)), window: "Inbox" }), Verdict::Allow);
     }
 
     fn key<'a>(keys: &'a str, focused: Option<Target<'a>>, window: &'a str, app: &'a str) -> Verdict {
@@ -397,8 +452,14 @@ mod tests {
         // space presses the focused control
         assert_eq!(key("space", t("AXButton", "Send"), w, "Mail"), ASK);
         assert_eq!(key("space", t("AXTextArea", "Body"), w, "Mail"), Verdict::Allow);
-        for k in ["cmd+n", "cmd+d", "shift+d", "delete"] {
+        for k in ["cmd+n", "cmd+d", "shift+d"] {
             assert_eq!(key(k, None, w, "Mail"), Verdict::Allow, "{k}");
+        }
+        // a delete key takes a letter in a text field, and the selected message in a list
+        for k in ["delete", "backspace", "forwarddelete", "alt+delete"] {
+            assert_eq!(key(k, t("AXTextArea", "Body"), w, "Mail"), Verdict::Allow, "{k}");
+            assert_eq!(key(k, t("AXRow", "Dana"), "Inbox", "Mail"), ASK, "{k}");
+            assert_eq!(key(k, None, "Inbox", "Mail"), ASK, "{k}");
         }
     }
 
@@ -445,7 +506,7 @@ mod tests {
 
     #[test]
     fn secure_fields_are_refused() {
-        let pw = Some(Target { role: "AXTextField", label: "Password", secure: true });
+        let pw = Some(Target { role: "AXTextField", label: "Password", secure: true, ..Default::default() });
         assert_eq!(judge(&Check::Text { src: Src::User, target: pw, text: "x", window: "", app: "" }), Verdict::Refuse(Why::Secure));
         assert_eq!(judge(&Check::Text { src: Src::User, target: t("AXSecureTextField", ""), text: "x", window: "", app: "" }), Verdict::Refuse(Why::Secure));
     }
@@ -473,11 +534,17 @@ mod tests {
         assert_eq!(press_class(&t("AXButton", "OK").unwrap(), "Delete 3 items?"), Some("delete"));
         assert_eq!(press_class(&t("AXButton", "Bold").unwrap(), "Send money"), None);
         assert_eq!(press_class(&t("AXTextField", "Send to").unwrap(), "Mail"), None);
-        assert_eq!(key_class("cmd+return"), Some("send"));
-        assert_eq!(key_class("cmd+delete"), Some("delete"));
-        assert_eq!(key_class("cmd+del"), Some("delete"));
-        assert_eq!(key_class("cmd+shift+d"), Some("send"));
+        assert_eq!(press_class(&t("AXButton", "Donate").unwrap(), "Shop"), Some("pay"));
+        assert_eq!(press_class(&t("AXButton", "Close account").unwrap(), "Shop"), Some("delete"));
+        assert_eq!(press_class(&Target { role: "AXButton", label: "Yes", near: "Delete this repository?", ..Default::default() }, "acme/site"), Some("delete"));
+        let body = t("AXTextArea", "Body");
+        assert_eq!(key_class("cmd+return", body), Some("send"));
+        assert_eq!(key_class("cmd+delete", body), Some("delete"));
+        assert_eq!(key_class("cmd+del", body), Some("delete"));
+        assert_eq!(key_class("delete", None), Some("delete"));
+        assert_eq!(key_class("delete", body), None);
+        assert_eq!(key_class("cmd+shift+d", body), Some("send"));
         assert_eq!(press_class(&t("AXButton", "Don't Save").unwrap(), "Untitled"), Some("delete"));
-        assert_eq!(key_class("cmd+n"), None);
+        assert_eq!(key_class("cmd+n", None), None);
     }
 }

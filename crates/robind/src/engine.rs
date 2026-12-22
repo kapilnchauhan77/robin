@@ -109,6 +109,10 @@ struct Utt {
     talking: bool,
     /// Talk about Robin ("Robin said…"): never for Robin, whatever window is open.
     about_robin: bool,
+    /// When its first transcript message arrived.
+    first: f64,
+    /// Started right after Robin opened an app or site: a leading "and" goes on with that order.
+    after_open: bool,
     /// The command that ran on a partial of this utterance: the final may go on with "and …" (see `chained_order`).
     early: Option<String>,
 }
@@ -146,6 +150,10 @@ pub struct Engine {
     board_labels: Vec<String>,
     /// What the running task is doing (set by the caller from hands.rs).
     hands: crate::hands::Mode,
+    /// When the task began to wait for the OK it waits for now: its card came up then.
+    waiting_since: Option<f64>,
+    /// When Robin last opened an app or site for a command, until it answers a question.
+    opened_at: Option<f64>,
     /// A notification summary was just shown: "do it" / "reply to her" are for it.
     notify_follow: Option<String>,
     /// A demo guide runs, waits for "next" or is paused.
@@ -402,6 +410,10 @@ fn diagram_talk(cmd: &str) -> bool {
         && (matches!(first, "draw" | "erase" | "unlink" | "disconnect" | "highlight") || cmd.split_whitespace().any(|w| BOARD_NOUNS.contains(&w)))
 }
 
+/// "Robin, open Notes" … "and make a new note": the rest needs no wake word when it begins this soon after the open.
+const AND_MS: f64 = 3000.0;
+/// A "yes" begun sooner than this after the OK card came up was not said to the card.
+const CARD_SEEN_MS: f64 = 500.0;
 /// How long a finished action's audit record may wait for its utterance's speech-end time.
 const FINISH_WAIT_MS: f64 = 2000.0;
 
@@ -428,14 +440,17 @@ impl Engine {
         Self {
             index, utt: None, max_utt: None, follow: Follow::default(), idle_at: None, pending: HashMap::new(),
             finished: Vec::new(), next_id: 0, wake_follow_until: None, look_busy: false, drawing: false,
-            board_labels: Vec::new(), talk_chain: 0, hands: crate::hands::Mode::Idle,
+            board_labels: Vec::new(), talk_chain: 0, hands: crate::hands::Mode::Idle, waiting_since: None, opened_at: None,
             notify_follow: None, guide: crate::guide::Mode::Idle, teach: crate::teach::Mode::Idle, tour: false, jobs_on: false, projects: vec![], known_names: vec![], history_names: vec![], last_task_end: None, dismissed: false, front_chat: false,
             echo_utts: vec![], spoken: None,
         }
     }
 
     /// A task runs, waits for an OK or is paused: short replies ("yes", "go on", "stop") are for it.
-    pub fn set_hands(&mut self, mode: crate::hands::Mode) {
+    pub fn set_hands(&mut self, now: f64, mode: crate::hands::Mode) {
+        if mode != self.hands {
+            self.waiting_since = (mode == crate::hands::Mode::Waiting).then_some(now);
+        }
         self.hands = mode;
     }
 
@@ -501,6 +516,9 @@ impl Engine {
     pub fn set_look_busy(&mut self, now: f64, busy: bool, answered: bool) {
         if answered && self.talk_chain < 3 {
             self.follow.converse(now);
+        }
+        if answered {
+            self.opened_at = None;
         }
         self.look_busy = busy;
     }
@@ -664,6 +682,8 @@ impl Engine {
                 follow_guess: false,
                 talking: self.follow.is_talking(now),
                 about_robin: false,
+                first: now,
+                after_open: self.opened_at.is_some_and(|o| now - o <= AND_MS),
                 early: None,
             });
         }
@@ -734,8 +754,10 @@ impl Engine {
         let mut untrusted = false;
         let task = {
             let u = self.utt.as_ref().unwrap();
-            let cmd = strip_then(wake_rest.as_ref().unwrap_or(&norm)).to_string();
             let named = wake_rest.is_some() || u.wake_follow;
+            // Room talk often begins with "and": without the wake word it counts only right after an open.
+            let cmd = wake_rest.as_ref().unwrap_or(&norm);
+            let cmd = if named || u.after_open { strip_then(cmd) } else { cmd }.to_string();
             let window = (u.follow_ok || u.talking) && !self.look_busy && crate::hands::task_goal(&cmd, false).is_some_and(|g| cmd.starts_with(&g));
             let first = crate::hands::task_goal(&cmd, named).and_then(|g| g.split_whitespace().next().map(String::from)).unwrap_or_default();
             let question = crate::look::question_shaped(&cmd, t.text.contains('?')) && first != "find" && !(named && crate::look::beyond_screen(&cmd));
@@ -985,6 +1007,13 @@ impl Engine {
                 u.acted = true;
                 u.for_robin = true;
                 u.final_seen = true;
+                // "Yes" to someone else as the card came up: no approval, and no other order either.
+                let began = t.t_speech_end.map_or(u.first, |e| e.min(u.first));
+                if h == crate::hands::Hook::Approve && wake_rest.is_none() && self.waiting_since.is_some_and(|w| began < w + CARD_SEEN_MS) {
+                    eprintln!("robind: approval begun before its card dropped utt={}", u.id);
+                    self.close_utt(now, &mut out);
+                    return out;
+                }
                 out.push(Out::Hands(h));
                 self.close_utt(now, &mut out);
                 return out;
@@ -1340,6 +1369,9 @@ impl Engine {
         };
         self.follow.touch(now);
         let kind = cand.kind();
+        if matches!(kind, "open_app" | "open_url") {
+            self.opened_at = Some(now);
+        }
         let target = cand.target().to_string();
         let label = cand.label();
         let built: Result<Action, String> = match &cand {
@@ -3055,24 +3087,51 @@ mod tests {
     fn replies_to_a_task_need_no_wake_word_while_it_waits_or_is_paused() {
         use crate::hands::{Hook as H, Mode};
         let mut e = eng();
-        e.set_hands(Mode::Waiting);
+        e.set_hands(-1000.0, Mode::Waiting);
         assert_eq!(hands_hooks(&e.on_transcript(0.0, &tr(1, "Yes.", true, Some(0.0), 0.0))), vec![&H::Approve]);
         assert_eq!(hands_hooks(&e.on_transcript(1000.0, &tr(2, "No, I meant the other one.", true, Some(0.0), 1000.0))).len(), 0, "not an exact reply");
         assert_eq!(hands_hooks(&e.on_transcript(2000.0, &tr(3, "Robin, no.", true, Some(0.0), 2000.0))), vec![&H::Deny]);
         assert!(hands_hooks(&e.on_transcript(3000.0, &tr(4, "yes I think so", true, Some(0.0), 3000.0))).is_empty());
-        e.set_hands(Mode::Paused);
+        e.set_hands(-1000.0, Mode::Paused);
         assert_eq!(hands_hooks(&e.on_transcript(4000.0, &tr(5, "Go on.", true, Some(0.0), 4000.0))), vec![&H::Resume]);
         assert_eq!(hands_hooks(&e.on_transcript(5000.0, &tr(6, "stop", true, Some(0.0), 5000.0))), vec![&H::Stop]);
         // while it runs, stop needs the name, and the dismissal clears nothing else
-        e.set_hands(Mode::Running);
+        e.set_hands(-1000.0, Mode::Running);
         assert!(hands_hooks(&e.on_transcript(6000.0, &tr(7, "stop", true, Some(0.0), 6000.0))).is_empty());
         let o = e.on_transcript(7000.0, &tr(8, "Robin, stop.", true, Some(0.0), 7000.0));
         assert_eq!(hands_hooks(&o), vec![&H::Stop]);
         assert!(looks(&o).is_empty() && audits(&o).is_empty());
         // with no task, "yes" is room talk and "Robin, go on" is not a resume
-        e.set_hands(Mode::Idle);
+        e.set_hands(-1000.0, Mode::Idle);
         assert!(hands_hooks(&e.on_transcript(8000.0, &tr(9, "yes", true, Some(0.0), 8000.0))).is_empty());
         assert!(hands_hooks(&e.on_transcript(9000.0, &tr(10, "Robin, go on", true, Some(0.0), 9000.0))).is_empty());
+    }
+
+    #[test]
+    fn a_yes_begun_before_the_card_came_up_approves_nothing() {
+        use crate::hands::{Hook as H, Mode};
+        let waiting = |text: &str, partial: bool| {
+            let mut e = eng();
+            // The follow-up window is open, so "send it" could also start a task.
+            e.on_transcript(0.0, &tr(1, "Robin, open Notes.", true, Some(0.0), 0.0));
+            e.set_hands(100.0, Mode::Running);
+            if partial {
+                e.on_transcript(1000.0, &tr(2, text, false, None, 1000.0));
+            }
+            e.set_hands(1200.0, Mode::Waiting);
+            e.on_transcript(1700.0, &tr(2, text, true, Some(1100.0), 1700.0)).into_iter().filter_map(|x| if let Out::Hands(h) = x { Some(h) } else { None }).collect::<Vec<_>>()
+        };
+        for partial in [true, false] {
+            assert!(waiting("Yes.", partial).is_empty());
+            assert!(waiting("Send it.", partial).is_empty(), "no new task either");
+            assert_eq!(waiting("No.", partial), vec![H::Deny]);
+        }
+        assert_eq!(waiting("Robin, yes.", true), vec![H::Approve]);
+        // The same wait, set again by the main loop, keeps its time.
+        let mut e = eng();
+        e.set_hands(1200.0, Mode::Waiting);
+        e.set_hands(1900.0, Mode::Waiting);
+        assert_eq!(hands_hooks(&e.on_transcript(2100.0, &tr(1, "Yes.", true, Some(2000.0), 2100.0))), vec![&H::Approve]);
     }
 
     fn teach_hooks(o: &[Out]) -> Vec<&crate::teach::Hook> {
@@ -3163,11 +3222,11 @@ mod tests {
         let o = e.on_transcript(4000.0, &tr(5, "Robin, how does Notchling work?", true, Some(4000.0), 4000.0));
         assert_eq!(teach_hooks(&o), vec![&T::Explain { target: Target::Named("notchling".into()) }]);
         // Busy with a task: not now.
-        e.set_hands(crate::hands::Mode::Running);
+        e.set_hands(-1000.0, crate::hands::Mode::Running);
         let o = e.on_transcript(5000.0, &tr(6, "Robin, explain your code.", true, Some(5000.0), 5000.0));
         assert!(teach_hooks(&o).is_empty());
         assert!(o.iter().any(|x| matches!(x, Out::Send(Outgoing::Card { text, .. }) if text == crate::teach::BUSY)));
-        e.set_hands(crate::hands::Mode::Idle);
+        e.set_hands(-1000.0, crate::hands::Mode::Idle);
         // During a tour: navigation without the wake word; "quiet" needs it.
         e.set_teach(crate::teach::Mode::Waiting);
         e.set_tour(true);
@@ -3239,7 +3298,7 @@ mod tests {
         assert!(!help(&eng().on_transcript(0.0, &tr(1, "Help.", true, Some(0.0), 0.0))), "room talk");
         // Never on top of a task's open question.
         let mut e = eng();
-        e.set_hands(crate::hands::Mode::Asking);
+        e.set_hands(-1000.0, crate::hands::Mode::Asking);
         assert!(!help(&e.on_transcript(0.0, &tr(1, "Robin, help.", true, Some(0.0), 0.0))));
     }
 
@@ -3294,6 +3353,26 @@ mod tests {
     }
 
     #[test]
+    fn and_with_a_verb_is_room_talk_unless_it_follows_an_open_at_once() {
+        for line in ["and send the report to Bob", "then go home and relax", "and turn left at the lights", "and book the table for eight"] {
+            // Later in the follow-up window after an open.
+            let mut e = eng();
+            e.on_transcript(0.0, &tr(1, "Robin, open Notes.", true, Some(0.0), 0.0));
+            assert!(goal(&e.on_transcript(6000.0, &tr(2, line, true, Some(6000.0), 6000.0))).is_none(), "{line}");
+            // In the conversation after an answer, also one right after an open.
+            let mut e = eng();
+            e.on_transcript(0.0, &tr(1, "Robin, open Notes.", true, Some(0.0), 0.0));
+            e.set_look_busy(1000.0, false, true);
+            assert!(goal(&e.on_transcript(2000.0, &tr(2, line, true, Some(2000.0), 2000.0))).is_none(), "{line}");
+        }
+        // A long sentence that began in time still counts.
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "Robin, open Notes.", true, Some(0.0), 0.0));
+        e.on_transcript(2000.0, &tr(2, "and make a", false, None, 2000.0));
+        assert!(goal(&e.on_transcript(5000.0, &tr(2, "and make a new note that says milk and eggs", true, Some(5000.0), 5000.0))).is_some());
+    }
+
+    #[test]
     fn open_with_no_app_in_it_goes_to_a_task() {
         for line in ["Robin, open a new tab.", "Robin, open my Downloads folder.", "Robin, start a timer for five minutes.", "Robin, open that link.", "Robin, open Safari and search for flights."] {
             let o = eng().on_transcript(0.0, &tr(1, line, true, Some(0.0), 0.0));
@@ -3311,7 +3390,7 @@ mod tests {
     fn a_finished_open_leaves_a_running_tasks_label_alone() {
         let mut e = eng();
         let id = action_id(&e.on_transcript(0.0, &tr(1, "Robin, open Notes.", true, Some(0.0), 0.0)));
-        e.set_hands(crate::hands::Mode::Running);
+        e.set_hands(-1000.0, crate::hands::Mode::Running);
         assert!(states(&e.on_action_result(100.0, &id, true, None, 90.0)).is_empty());
         assert!(states(&e.tick(5000.0)).is_empty());
     }
@@ -3366,7 +3445,7 @@ mod tests {
         let sp = |u: i64, text: &str| Transcript { speaking: true, ..tr(u, text, true, Some(0.0), 0.0) };
         let hooks = |mode: Mode, text: &str| {
             let mut e = eng();
-            e.set_hands(mode);
+            e.set_hands(-1000.0, mode);
             let o = e.on_transcript(0.0, &sp(1, text));
             assert_eq!(o[0], Out::Send(Outgoing::SpeakStop), "{text}");
             o.into_iter().filter_map(|x| if let Out::Hands(h) = x { Some(h) } else { None }).collect::<Vec<_>>()
@@ -3511,7 +3590,7 @@ mod tests {
         // A task or a demo runs: no lesson, a card says why.
         let cases = [(HM::Running, crate::guide::Mode::Idle), (HM::Paused, crate::guide::Mode::Idle), (HM::Idle, crate::guide::Mode::Waiting)];
         for (n, (hm, gm)) in cases.into_iter().enumerate() {
-            e.set_hands(hm);
+            e.set_hands(-1000.0, hm);
             e.set_guide(gm);
             let at = n as f64 * 100.0;
             let o = e.on_transcript(at, &tr(n as i64 + 1, "Robin, teach me Rust.", true, Some(at), at));
@@ -3520,14 +3599,14 @@ mod tests {
         }
         // A task asks while a lesson waits: the answer is the task's, and says whether the wake word named Robin.
         e.set_guide(crate::guide::Mode::Idle);
-        e.set_hands(HM::Asking);
+        e.set_hands(-1000.0, HM::Asking);
         e.set_teach(crate::teach::Mode::Waiting);
         let o = e.on_transcript(1000.0, &tr(12, "The robin repo.", true, Some(1000.0), 1000.0));
         assert!(teach_hooks(&o).is_empty());
         assert_eq!(hands_hooks(&o), vec![&H::Answer { text: "The robin repo".into(), named: false }]);
         let o = e.on_transcript(2000.0, &tr(13, "Robin, the robin repo.", true, Some(2000.0), 2000.0));
         assert!(matches!(hands_hooks(&o)[..], [H::Answer { named: true, .. }]));
-        e.set_hands(HM::Waiting);
+        e.set_hands(2000.0, HM::Waiting);
         assert_eq!(hands_hooks(&e.on_transcript(3000.0, &tr(14, "Yes.", true, Some(3000.0), 3000.0))), vec![&H::Approve]);
     }
 
@@ -3536,7 +3615,7 @@ mod tests {
         use crate::hands::{Hook as H, Mode};
         let answer = |o: &[Out]| hands_hooks(o).iter().find_map(|h| if let H::Answer { text, .. } = h { Some(text.clone()) } else { None });
         let mut e = eng();
-        e.set_hands(Mode::Asking);
+        e.set_hands(-1000.0, Mode::Asking);
         // no wake word needed, the user's spelling kept; never on a partial
         assert!(hands_hooks(&e.on_transcript(0.0, &tr(1, "The Robin repo", false, None, 0.0))).is_empty());
         let o = e.on_transcript(100.0, &tr(1, "The Robin repo.", true, Some(100.0), 100.0));
@@ -3557,9 +3636,9 @@ mod tests {
         assert!(!o.iter().any(|x| matches!(x, Out::Guide(_))));
         e.set_guide(crate::guide::Mode::Idle);
         // with no question, the same words are room talk
-        e.set_hands(Mode::Running);
+        e.set_hands(-1000.0, Mode::Running);
         assert!(answer(&e.on_transcript(5000.0, &tr(6, "The Robin repo.", true, Some(5000.0), 5000.0))).is_none());
-        e.set_hands(Mode::Idle);
+        e.set_hands(-1000.0, Mode::Idle);
         assert!(hands_hooks(&e.on_transcript(6000.0, &tr(7, "The Robin repo.", true, Some(6000.0), 6000.0))).is_empty());
     }
 
@@ -3622,7 +3701,7 @@ mod tests {
         // A long sentence without the wake word is room talk.
         assert_eq!(notify_hook(&e.on_transcript(6000.0, &tr(11, "reply to him later when you get the numbers", true, Some(5990.0), 6000.0))), None);
         // While a task waits for an OK, "do it" approves it.
-        e.set_hands(crate::hands::Mode::Waiting);
+        e.set_hands(6000.0, crate::hands::Mode::Waiting);
         let o = e.on_transcript(7000.0, &tr(12, "Do it.", true, Some(6990.0), 7000.0));
         assert_eq!(notify_hook(&o), None);
         assert!(o.contains(&Out::Hands(crate::hands::Hook::Approve)));
@@ -3657,7 +3736,7 @@ mod tests {
         assert_eq!(guide_hook(&e.on_transcript(5000.0, &tr(5, "Next.", true, Some(4990.0), 5000.0))), Some(G::Next));
         // A task waiting for an OK keeps "yes" and "no"; "stop" ends the demo.
         e.set_guide(M::Running);
-        e.set_hands(crate::hands::Mode::Waiting);
+        e.set_hands(-1000.0, crate::hands::Mode::Waiting);
         let o = e.on_transcript(6000.0, &tr(6, "No.", true, Some(5990.0), 6000.0));
         assert!(o.contains(&Out::Hands(crate::hands::Hook::Deny)) && guide_hook(&o).is_none());
         assert_eq!(guide_hook(&e.on_transcript(7000.0, &tr(7, "Robin, stop.", true, Some(6990.0), 7000.0))), Some(G::Stop));

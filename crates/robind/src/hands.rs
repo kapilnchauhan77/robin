@@ -823,12 +823,24 @@ fn is_control(role: &str) -> bool {
 }
 
 fn target(e: &Element) -> Target<'_> {
-    Target { role: &e.role, label: &e.label, secure: e.secure }
+    Target { role: &e.role, label: &e.label, secure: e.secure, ..Default::default() }
 }
+
+/// How far (points) a dialog's text may be from the button that answers it.
+const DIALOG_REACH: f64 = 300.0;
 
 impl Task {
     fn element(&self, id: &str) -> Option<&Element> {
         self.screen.as_ref()?.elements.iter().find(|e| e.id == id)
+    }
+    /// `e` with what is around it: the text of the dialog it may answer (above or beside it) and whether something is typed.
+    fn target<'a>(&'a self, e: &'a Element) -> Target<'a> {
+        let all = self.screen.as_ref().map_or(&[][..], |s| &s.elements[..]);
+        let (b, reach) = (e.frame, DIALOG_REACH);
+        let beside = |f: Rect| f.y <= b.y + b.h && b.y - (f.y + f.h) <= reach && f.x - (b.x + b.w) <= reach && b.x - (f.x + f.w) <= reach;
+        let near = all.iter().find(|x| x.role == "AXStaticText" && beside(x.frame) && safety::asks(&x.label));
+        let typed = |x: &Element| matches!(x.role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox") && x.value.as_deref().is_some_and(|v| !v.trim().is_empty());
+        Target { near: near.map_or("", |x| &x.label), draft: all.iter().any(|x| typed(x) && !safety::is_search_field(&target(x))), ..target(e) }
     }
     fn focused(&self) -> Option<&Element> {
         self.screen.as_ref()?.elements.iter().find(|e| e.focused)
@@ -1315,12 +1327,17 @@ impl Hands {
         t.approvals += 1;
         t.budget_end += now - since;
         send(out, Outgoing::DismissChoice { id: choice });
-        // The OK was for the screen the card was about. Keys and clicks land wherever the focus is now: after the user
+        // The OK was for the screen the card was about. Keys and clicks land wherever the focus is now, a button ("Delete",
+        // "Send") acts on what is selected now, and a browser click without a tab on the tab in front now: after the user
         // worked in an app or switched to another one, Robin looks again and asks again.
-        let lands_on_focus = matches!(planned.action, Action::Key { .. } | Action::Type { .. } | Action::SetValue { .. } | Action::Click { .. });
+        let on_screen_now = match &planned.action {
+            Action::Key { .. } | Action::Type { .. } | Action::SetValue { .. } | Action::Click { .. } | Action::Press { .. } => true,
+            Action::Skill { name, args } => matches!(name.as_str(), "browser.click" | "browser.fill") && !args["tab"].is_i64(),
+            _ => false,
+        };
         let seen = t.screen.as_ref().and_then(|s| s.front_app.as_deref());
         let switched = matches!((seen, self.front_app.as_deref()), (Some(a), Some(b)) if a != b);
-        if lands_on_focus && (switched || touched.is_some_and(|x| now - x > own_key_ms)) {
+        if on_screen_now && (switched || touched.is_some_and(|x| now - x > own_key_ms)) {
             t.last_sig = None; // the same action again is not a loop
             t.repeats = 0;
             presence(out, PresenceState::Acting, WORKING);
@@ -1546,14 +1563,14 @@ impl Hands {
         }
         let verdict = match &action {
             Action::Press { .. } => {
-                class = el.and_then(|e| safety::press_class(&target(e), &window));
-                safety::judge(&Check::Press { target: el.map(target), window: &window })
+                class = el.and_then(|e| safety::press_class(&t.target(e), &window));
+                safety::judge(&Check::Press { target: el.map(|e| t.target(e)), window: &window })
             }
             Action::Focus { .. } | Action::Wait { .. } => Verdict::Allow,
             Action::SetValue { text, src, .. } => {
                 class = Some("write");
                 wire["text"] = json!(text);
-                safety::judge(&Check::Text { src: t.text_src(*src, el, text), target: el.map(target), text, window: &window, app })
+                safety::judge(&Check::Text { src: t.text_src(*src, el, text), target: el.map(|e| t.target(e)), text, window: &window, app })
             }
             Action::Type { text, src } => {
                 class = Some("write");
@@ -1562,12 +1579,12 @@ impl Hands {
                 if let Some(f) = f {
                     label = f.label.clone();
                 }
-                safety::judge(&Check::Text { src: t.text_src(*src, f, text), target: f.map(target), text, window: &window, app })
+                safety::judge(&Check::Text { src: t.text_src(*src, f, text), target: f.map(|e| t.target(e)), text, window: &window, app })
             }
             Action::Key { keys } => {
                 wire["keys"] = json!(keys);
-                class = safety::key_class(keys).or_else(|| t.focused().and_then(|f| safety::press_class(&target(f), &window)));
-                safety::judge(&Check::Key { keys, focused: t.focused().map(target), window: &window, app })
+                class = safety::key_class(keys, t.focused().map(target)).or_else(|| t.focused().and_then(|f| safety::press_class(&t.target(f), &window)));
+                safety::judge(&Check::Key { keys, focused: t.focused().map(|e| t.target(e)), window: &window, app })
             }
             Action::Click { x, y, .. } => {
                 let (mut gx, mut gy) = to_global(*x, *y, sc.width, sc.height, d);
@@ -1585,13 +1602,13 @@ impl Hands {
                 }
                 // The model may name a row or group around the button it hits: the riskier of the two decides.
                 let under = t.element_at(gx, gy);
-                let judged = |h: Option<&Element>| safety::judge(&Check::Press { target: h.map(target), window: &window });
+                let judged = |h: Option<&Element>| safety::judge(&Check::Press { target: h.map(|e| t.target(e)), window: &window });
                 let hit = if el.is_none() || under.is_some() && judged(under) != Verdict::Allow { under } else { el };
                 if let Some(h) = hit {
                     label = h.label.clone();
                 }
                 control = hit.is_some_and(|h| is_control(&h.role)) && under.is_none_or(|u| hit.is_some_and(|h| h.id == u.id) || !is_control(&u.role));
-                class = hit.and_then(|h| safety::press_class(&target(h), &window));
+                class = hit.and_then(|h| safety::press_class(&t.target(h), &window));
                 at = Some((gx, gy));
                 wire["x"] = json!((gx * 10.0).round() / 10.0);
                 wire["y"] = json!((gy * 10.0).round() / 10.0);
@@ -2294,10 +2311,20 @@ mod tests {
         let (mut h, id) = waiting(ret);
         h.on_user_input(1995.0, "key", None);
         assert!(act(&h.on_choice(2000.0, &id, true, None)).is_some());
-        // a press goes to its own element, wherever the focus is
-        let (mut h, _) = waiting(r#"{"action":{"kind":"press","el":"e1"}}"#);
-        h.on_user_input(1000.0, "click", None);
-        assert!(act(&h.on_hook(2000.0, &Hook::Approve)).is_some());
+        // a press ("Delete", "Send") acts on what is selected now, a browser click without a tab on the tab in front
+        let press = r#"{"action":{"kind":"press","el":"e1"}}"#;
+        let click = |args: &str| format!(r#"{{"action":{{"kind":"skill","name":"browser.click","args":{args}}}}}"#);
+        for (answer, at_once) in [(press, false), (&click(r#"{"text":"Send"}"#), false), (&click(r#"{"text":"Send","tab":7}"#), true)] {
+            let (mut h, _) = waiting(answer);
+            h.on_user_input(1000.0, "click", None);
+            let o = h.on_hook(2000.0, &Hook::Approve);
+            assert_eq!(act(&o).is_some(), at_once, "{answer}");
+            if !at_once {
+                cap(&o);
+            }
+        }
+        let (mut h, _) = waiting(press);
+        assert!(act(&h.on_hook(2000.0, &Hook::Approve)).is_some(), "nothing touched");
     }
 
     #[test]
@@ -2330,6 +2357,30 @@ mod tests {
         let j = started(&mut h, 0.0);
         h.on_model_done(0.0, &j.id, j.attempt, Ok(TYPE_USER.into()));
         assert_eq!(audits(&h.tick(ACT_WAIT_MS))[0]["unknown"], true);
+    }
+
+    #[test]
+    fn a_yes_in_a_page_dialog_and_a_typed_reply_ask() {
+        let press = |els: Vec<Element>| {
+            let mut h = hands();
+            let o = h.on_hook(0.0, &Hook::Start { utt: 1, goal: "do it".into(), speech_end: None, trust: Default::default() });
+            h.on_screen(10.0, &screen(&cap(&o), els));
+            let j = h.take_jobs().pop().unwrap();
+            let o = h.on_model_done(20.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"press","el":"e1"}}"#.into()));
+            act(&o).is_some()
+        };
+        let yes = || el("e1", "AXButton", "Yes", 400.0, 300.0);
+        // The text is above the button and to its left, as in most dialogs.
+        assert!(!press(vec![yes(), el("e2", "AXStaticText", "Delete this repository?", 150.0, 200.0)]));
+        assert!(press(vec![yes(), el("e2", "AXStaticText", "Show the sidebar?", 150.0, 200.0)]));
+        assert!(press(vec![yes(), el("e2", "AXStaticText", "Delete this repository?", 150.0, 340.0)]), "below it");
+        let reply = |role: &str, value: &str| {
+            let mut f = el("e2", role, "", 150.0, 200.0);
+            f.value = Some(value.into());
+            press(vec![el("e1", "AXButton", "Reply", 400.0, 300.0), f])
+        };
+        assert!(!reply("AXTextArea", "Nice work"));
+        assert!(reply("AXTextArea", "") && reply("AXSearchField", "dana"));
     }
 
     #[test]
@@ -2938,7 +2989,7 @@ mod tests {
         let mut h = hands();
         h.set_front_app(0.0, Some("Mail".into()));
         let j = started(&mut h, 0.0);
-        let cid = choice_id(&h.on_model_done(10.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"press","el":"e1"}}"#.into()))).unwrap();
+        let cid = choice_id(&h.on_model_done(10.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"skill","name":"finder.new_folder","args":{"name":"Trips"}}}"#.into()))).unwrap();
         assert!(h.set_front_app(20.0, Some("1Password".into())).is_empty(), "not ignored yet");
         h.set_context(rules, Arc::default());
         let o = h.on_choice(30.0, &cid, true, None);

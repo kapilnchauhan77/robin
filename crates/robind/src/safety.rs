@@ -108,8 +108,25 @@ pub enum Verdict {
 /// Words in a label or window title that mean the action is consequential.
 const RISK_WORDS: &[&str] = &[
     "send", "submit", "post", "publish", "pay", "payment", "buy", "order", "purchase", "checkout", "delete", "remove", "erase",
-    "trash", "transfer", "sell", "unsubscribe", "discard", "replace", "overwrite", "reset", "uninstall", "comment", "tweet",
-    "merge", "book", "booking", "reserve", "subscribe", "donate", "withdraw", "deactivate",
+    "trash", "transfer", "sell", "unsubscribe", "discard", "replace", "overwrite", "reset", "uninstall", "tweet",
+    "reserve", "subscribe", "donate", "withdraw", "deactivate",
+];
+/// Verbs that are as often a noun ("145 comments", "The Jungle Book"): see `noun_or_verb`.
+const NOUN_VERBS: &[&str] = &["comment", "merge", "book", "booking"];
+/// After one of them at the start of a label: it is the noun.
+const NOUN_NEXT: &[&str] = &[
+    "review", "reviews", "detail", "details", "club", "clubs", "list", "lists", "cover", "covers", "title", "titles", "summary", "store", "shop", "conflict",
+    "conflicts", "request", "requests", "commit", "commits", "history", "guidelines", "policy", "section", "count", "thread", "com",
+];
+/// What a verb did or will do, in a dialog's text: the verb, and whether the form also tells of the past ("Posted 3 hours
+/// ago") and so counts only with "be" or "are you sure".
+const INFLECTED: &[(&str, &str, bool)] = &[
+    ("deleted", "delete", false), ("deleting", "delete", false), ("removed", "remove", false), ("removing", "remove", false), ("erased", "erase", false),
+    ("erasing", "erase", false), ("discarded", "discard", false), ("overwritten", "overwrite", false), ("cancelled", "cancel", false), ("canceled", "cancel", false),
+    ("charged", "pay", false), ("replaced", "replace", true), ("sent", "send", true), ("submitted", "submit", true), ("posted", "post", true),
+    ("published", "publish", true), ("merged", "merge", true), ("paid", "pay", true), ("purchased", "purchase", true), ("ordered", "order", true),
+    ("booked", "book", true), ("transferred", "transfer", true), ("sold", "sell", true), ("unsubscribed", "unsubscribe", true), ("uninstalled", "uninstall", true),
+    ("deactivated", "deactivate", true),
 ];
 const RISK_PHRASES: &[&str] = &[
     "empty trash", "sign out", "log out", "check out", "move to trash", "place order", "move to bin", "empty bin", "dont save",
@@ -118,8 +135,6 @@ const RISK_PHRASES: &[&str] = &[
 /// Whole labels that only show something, though a word in them is a risk word.
 const HARMLESS_LABELS: &[&str] = &[
     "sort order", "order history", "your orders", "blog posts", "reset zoom", "payment methods", "remove filter", "post title",
-    "comments", "view comments", "show comments", "hide comments", "books", "book details", "address book", "bookings", "my bookings",
-    "your bookings", "merge requests",
 ];
 /// A button that confirms whatever the window asks: consequential when the window title is.
 const CONFIRM_WORDS: &[&str] = &["ok", "yes", "confirm", "continue", "done", "allow", "agree", "accept", "proceed", "apply"];
@@ -143,18 +158,40 @@ fn risk_text(text: &str) -> String {
 fn words_risky(text: &str) -> bool {
     let n = risk_text(text);
     let padded = format!(" {n} ");
-    n.split_whitespace().any(|w| RISK_WORDS.contains(&w) || RISK_WORDS.iter().any(|r| w.strip_suffix('s') == Some(r)))
-        || RISK_PHRASES.iter().any(|p| padded.contains(&format!(" {p} ")))
+    let has = |l: &[&str]| n.split_whitespace().any(|w| l.contains(&w) || w.strip_suffix('s').is_some_and(|b| l.contains(&b)));
+    has(RISK_WORDS) || has(&["confirm"]) && has(NOUN_VERBS) || RISK_PHRASES.iter().any(|p| padded.contains(&format!(" {p} ")))
+}
+
+/// A label or question that comments, merges or books: the word starts it ("Book now", not "Book reviews") or ends it
+/// ("Squash and merge", "Add comment"; "Review and book", not "The Jungle Book").
+fn noun_or_verb(text: &str) -> bool {
+    let n = risk_text(text);
+    let w: Vec<&str> = n.split_whitespace().collect();
+    match w[..] {
+        [] => false,
+        [one] => NOUN_VERBS.contains(&one),
+        [first, next, ..] if NOUN_VERBS.contains(&first) && !NOUN_NEXT.contains(&next) => true,
+        [.., before, "book"] => matches!(before, "to" | "and"),
+        [.., last] => NOUN_VERBS.contains(&last),
+    }
+}
+
+/// The verb of a dialog's sentence: "This event will be deleted" gives "delete".
+fn inflected(n: &str) -> Option<&'static str> {
+    let ahead = n.split_whitespace().any(|w| w == "be") || n.contains("are you sure");
+    n.split_whitespace().find_map(|w| INFLECTED.iter().find(|(form, _, past)| *form == w && (ahead || !past)).map(|(_, verb, _)| *verb))
 }
 
 /// As `words_risky`, for the label of a control (never a window title).
 fn label_risky(label: &str) -> bool {
-    !HARMLESS_LABELS.contains(&risk_text(label).as_str()) && words_risky(label)
+    !HARMLESS_LABELS.contains(&risk_text(label).as_str()) && (words_risky(label) || noun_or_verb(label))
 }
 
-/// Text on the screen that makes the confirm button beside it consequential ("Delete this repository?").
+/// Text on the screen that makes the confirm button beside it consequential ("Delete this repository?", "All files will
+/// be permanently deleted").
 pub fn asks(text: &str) -> bool {
-    words_risky(&risk_text(text).replace("in order to", " "))
+    let n = risk_text(text).replace("in order to", " ");
+    words_risky(&n) || noun_or_verb(&n) || inflected(&n).is_some() || ["cannot be undone", "cant be undone", "can not be undone", "permanently"].iter().any(|p| n.contains(p))
 }
 
 /// "OK", "Yes", "Confirm and continue".
@@ -225,7 +262,10 @@ fn class_of(text: &str) -> Option<&'static str> {
     if ["check out", "place order"].iter().any(|p| padded.contains(&format!(" {p} "))) {
         return Some("pay");
     }
-    padded.contains(" accept invitation ").then_some("send")
+    if padded.contains(" accept invitation ") {
+        return Some("send");
+    }
+    inflected(&n).and_then(class_of)
 }
 
 /// L17: a search field or an address bar. Typing there and pressing Return needs no OK.
@@ -381,10 +421,12 @@ mod tests {
 
     #[test]
     fn pressing_send_pay_delete_needs_ok() {
-        for label in ["Send", "Send Now", "Pay $12.00", "Buy now", "Place Order", "Delete…", "Move to Trash", "Empty Trash", "Sign Out", "Submit", "Post", "Remove", "Transfer", "Don\u{2019}t Save", "Discard changes", "Replace", "Move to Bin", "Delete/Hide", "Log-out", "Comment", "Tweet", "Merge pull request", "Book now", "Reserve", "Confirm booking", "Subscribe", "Donate", "Withdraw", "Deactivate account", "Close account", "Accept invitation", "Place orders"] {
+        for label in ["Send", "Send Now", "Pay $12.00", "Buy now", "Place Order", "Delete…", "Move to Trash", "Empty Trash", "Sign Out", "Submit", "Post", "Remove", "Transfer", "Don\u{2019}t Save", "Discard changes", "Replace", "Move to Bin", "Delete/Hide", "Log-out", "Comment", "Tweet", "Merge pull request", "Book now", "Reserve", "Confirm booking", "Subscribe", "Donate", "Withdraw", "Deactivate account", "Close account", "Accept invitation", "Place orders",
+            "Book a table", "Review and book", "Complete booking", "Squash and merge", "Add comment", "Close with comment", "Comment on this post"] {
             assert_eq!(judge(&Check::Press { target: t("AXButton", label), window: "Untitled" }), Verdict::Ask(Why::Consequential), "{label}");
         }
-        for label in ["New", "Bold", "Reply", "Cancel", "Postgres", "Settings", "Ordinal", "Sort order", "Order history", "Blog posts", "Reset zoom", "Payment methods", "Remove filter", "Post title", "Comments", "Book details"] {
+        for label in ["New", "Bold", "Reply", "Cancel", "Postgres", "Settings", "Ordinal", "Sort order", "Order history", "Blog posts", "Reset zoom", "Payment methods", "Remove filter", "Post title", "Comments", "Book details",
+            "145 comments", "Read 3 comments", "The Jungle Book", "Book reviews", "Merge conflicts", "Address book", "Your bookings", "Merge requests"] {
             assert_eq!(judge(&Check::Press { target: t("AXButton", label), window: "Untitled" }), Verdict::Allow, "{label}");
         }
         // a page's button may be plain text, and one without a name says nothing
@@ -407,6 +449,17 @@ mod tests {
         assert_eq!(yes("Yes", "Delete this repository?"), ASK);
         assert_eq!(yes("Confirm and continue", "Transfer $500?"), ASK);
         assert_eq!(yes("Accept", "We use cookies in order to improve this site"), Verdict::Allow);
+        for near in ["This event will be deleted.", "All files will be permanently deleted", "Your message will be sent to 400 people", "Your card will be charged $40", "Deleting this project can\u{2019}t be undone", "This cannot be undone", "Merge this pull request?"] {
+            assert_eq!(yes("Yes", near), ASK, "{near}");
+        }
+        for near in ["Posted 3 hours ago", "Sent from my iPhone", "145 comments"] {
+            assert_eq!(yes("Accept", near), Verdict::Allow, "{near}");
+        }
+        // A site or file whose name has "book" or "comment" in it makes nothing consequential.
+        for label in ["Accept", "Done", "Apply"] {
+            assert_eq!(judge(&Check::Press { target: t("AXButton", label), window: "Booking.com | Official site" }), Verdict::Allow, "{label}");
+        }
+        assert_eq!(judge(&Check::Press { target: t("AXButton", "OK"), window: "Confirm booking" }), ASK);
         assert_eq!(yes("Bold", "Delete this repository?"), Verdict::Allow, "only a confirm button answers the text");
         // the model cannot talk its way past: a click with no known element asks in any window
         assert_eq!(judge(&Check::Press { target: None, window: "Untitled" }), Verdict::Ask(Why::Consequential));
@@ -438,6 +491,9 @@ mod tests {
         // a chat box sends on Return, with a modifier too
         for k in ["return", "enter", "ctrl+return", "alt+enter"] {
             assert_eq!(key(k, t("AXTextArea", "Message #general"), "general", "Slack"), ASK, "{k}");
+        }
+        for w in ["book list.txt", "Comments.txt"] {
+            assert_eq!(key("return", t("AXTextArea", ""), w, "TextEdit"), Verdict::Allow, "{w}");
         }
         assert_eq!(key("return", None, "Untitled", "TextEdit"), ASK, "a sheet's default button may have it");
         assert_eq!(key("return", t("AXTextArea", ""), "Untitled", "TextEdit"), Verdict::Allow, "a new line in a local editor");
@@ -537,6 +593,11 @@ mod tests {
         assert_eq!(press_class(&t("AXButton", "Donate").unwrap(), "Shop"), Some("pay"));
         assert_eq!(press_class(&t("AXButton", "Close account").unwrap(), "Shop"), Some("delete"));
         assert_eq!(press_class(&Target { role: "AXButton", label: "Yes", near: "Delete this repository?", ..Default::default() }, "acme/site"), Some("delete"));
+        for (near, class) in [("All files will be permanently deleted", "delete"), ("Your message will be sent to 400 people", "send"), ("Your card will be charged $40", "pay"), ("Merge this pull request?", "send")] {
+            assert_eq!(press_class(&Target { role: "AXButton", label: "Yes", near, ..Default::default() }, "acme/site"), Some(class), "{near}");
+        }
+        assert_eq!(press_class(&t("AXButton", "Book now").unwrap(), "Shop"), Some("pay"));
+        assert_eq!(press_class(&t("AXButton", "Delete 3 comments").unwrap(), "Blog"), Some("delete"));
         let body = t("AXTextArea", "Body");
         assert_eq!(key_class("cmd+return", body), Some("send"));
         assert_eq!(key_class("cmd+delete", body), Some("delete"));

@@ -38,14 +38,14 @@ const NO_TOPIC: &[&str] = &["this", "that", "it", "mode", "the board", "board"];
 const START_TOPIC_BARE: &[&str] = &["start drawing", "diagram"];
 const TOPIC_PREP: &[&str] = &["of", "about", "for", "on"];
 
-/// `lets`: "let's" is a filler too. Not for words that may be said to the room: there "let's finish the diagram" means
-/// complete it.
+/// `lets`: "let's" and "you can" are fillers too. Not for words that may be said to the room: there "let's finish the
+/// diagram" means complete it, and "you can stop drawing" is said to a person.
 fn strip_fillers(norm: &str, lets: bool) -> Vec<&str> {
     let mut w: Vec<&str> = norm.split_whitespace().collect();
     loop {
         let before = w.len();
-        for pre in [&["lets"][..], &["let", "us"], &["please"], &["can", "you"], &["could", "you"], &["would", "you"], &["now"], &["ok"], &["okay"]] {
-            if w.starts_with(pre) && (lets || !pre[0].starts_with("let")) {
+        for pre in [&["lets"][..], &["let", "us"], &["please"], &["can", "you"], &["could", "you"], &["would", "you"], &["you", "can"], &["now"], &["ok"], &["okay"]] {
+            if w.starts_with(pre) && (lets || !pre[0].starts_with("let") && *pre != ["you", "can"]) {
                 w.drain(..pre.len());
             }
         }
@@ -117,6 +117,15 @@ pub fn parse(norm: &str) -> Option<DiagramCmd> {
     } else {
         topic(&w).map(|topic| DiagramCmd::Start { topic })
     }
+}
+
+/// A start phrase that can mean nothing else, whatever follows it. "Draw this" and "open the board" may go on as another
+/// command ("draw this box bigger", "open the board meeting notes").
+pub fn is_full_start(norm: &str) -> bool {
+    let s = strip_fillers(norm, true).join(" ");
+    let named = s.contains(" diagram") || s.contains("drawing mode") || s.starts_with("start drawing");
+    let talk = ["started ", "starts ", "starting ", "starter "].iter().any(|p| s.starts_with(p));
+    named && !talk && matches!(parse(norm), Some(DiagramCmd::Start { .. }))
 }
 
 /// Outside drawing mode, "Robin, draw the checkout flow": what to draw at once when the board opens.

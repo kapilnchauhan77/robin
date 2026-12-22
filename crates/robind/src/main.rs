@@ -2167,8 +2167,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         app_pid = None;
                         pid_check_at = None;
                         // A new app numbers its utterances from the start: what the drawing heard so far goes now.
+                        let held = split.reset();
+                        hear(now_ms(), held, &mut engine, &client, &mut audit, &mut b, &dg);
                         let _ = dg.tx.send(DgIn::Reset);
-                        split.reset();
                         // The app forgot the mark when it went away: while drawing, show its drawing label again.
                         if dg.active.load(std::sync::atomic::Ordering::SeqCst) {
                             let p = robind::ipc::Outgoing::Presence {
@@ -2188,8 +2189,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             if let Some(c) = client.take() { c.kill(); }
                             // The app's pid stays watched: if it died, there is no need to wait the 5 s.
                             alone_since = Some(now_ms());
+                            let held = split.reset();
+                            hear(now_ms(), held, &mut engine, &client, &mut audit, &mut b, &dg);
                             let _ = dg.tx.send(DgIn::Reset);
-                            split.reset();
                             let mut outs = engine.on_disconnect(now_ms());
                             outs.extend(b.look.on_disconnect(now_ms()));
                             outs.extend(b.hands.on_disconnect(now_ms()));

@@ -30,8 +30,82 @@ fn letters(w: &str) -> Vec<char> {
     }
 }
 
+/// The value of a word as part of a number: "twenty", "third", "hundred", "23rd".
+fn value(w: &str) -> Option<u64> {
+    const ORDINALS: &[(&str, u64)] = &[
+        ("first", 1), ("second", 2), ("third", 3), ("fifth", 5), ("eighth", 8), ("ninth", 9), ("twelfth", 12), ("twentieth", 20), ("thirtieth", 30),
+        ("hundred", 100), ("thousand", 1000), ("million", 1_000_000),
+    ];
+    if let Some(o) = ORDINALS.iter().find(|o| o.0 == w) {
+        return Some(o.1);
+    }
+    let digits = |w: &str| letters(w).iter().collect::<String>().parse().ok();
+    digits(w).or_else(|| digits(["st", "nd", "rd", "th"].iter().find_map(|e| w.strip_suffix(e))?))
+}
+
+/// `words` with each number in digits as one word ("twenty third", "23rd": "23"), and after how many words each ends.
+fn numbers(words: &[String]) -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let Some(mut sum) = value(&words[i]).filter(|_| !words[i].starts_with(|c: char| c.is_ascii_digit())) else {
+            let own = value(&words[i]).map_or_else(|| words[i].clone(), |v| v.to_string());
+            i += 1;
+            out.push((own, i));
+            continue;
+        };
+        // Whole thousands so far, and the part below them.
+        let (mut whole, mut last) = (0, sum);
+        i += 1;
+        while i < words.len() {
+            let and = words[i] == "and" && last >= 100;
+            let Some(v) = words.get(i + and as usize).and_then(|w| value(w)) else { break };
+            match v {
+                1000 | 1_000_000 if !and => (whole, sum) = (whole + sum * v, 0),
+                100 if !and && sum < 100 => sum *= 100,
+                1..=99 if last >= 100 || last >= 20 && last % 10 == 0 && v < 10 => sum += v,
+                _ => break,
+            }
+            last = v;
+            i += 1 + and as usize;
+        }
+        out.push(((whole + sum).to_string(), i));
+    }
+    out
+}
+
 /// After how many words of `text` the `used` words end, and how many letters do not fit.
 fn end_of(text: &[String], used: &[String]) -> (usize, usize) {
+    let plain = end_as_written(text, used);
+    if plain.1 == 0 {
+        return plain;
+    }
+    let (t, u) = (numbers(text), numbers(used));
+    let only = |x: &[(String, usize)]| x.iter().map(|x| x.0.clone()).collect::<Vec<_>>();
+    let (tw, uw) = (only(&t), only(&u));
+    let (mut end, cost) = end_as_written(&tw, &uw);
+    if cost >= plain.1 {
+        return plain;
+    }
+    // "The twenty third of march" became "March 23rd": a number that moved behind the end was used too.
+    let near = |w: &[String], to: usize| w[to.saturating_sub(6)..to].to_vec();
+    if tw.get(end).is_some_and(|w| w.parse::<u64>().is_ok() && near(&uw, uw.len()).contains(w) && !near(&tw, end).contains(w)) {
+        end += 1;
+    }
+    (end.checked_sub(1).map_or(0, |i| t[i].1), cost)
+}
+
+/// The letters in the last of the words, as many as are compared.
+fn size(w: &[String]) -> usize {
+    w[w.len().saturating_sub(TAIL_WORDS)..].iter().map(|w| letters(w).len()).sum()
+}
+
+/// The used words are in `text`, give or take a few letters.
+pub fn found(text: &str, used: &[String]) -> bool {
+    end_of(&words(text), used).1 * 4 <= size(used)
+}
+
+fn end_as_written(text: &[String], used: &[String]) -> (usize, usize) {
     let n = used.len();
     if n == 0 || text.is_empty() {
         return (0, used.iter().map(|w| w.len()).sum());
@@ -47,7 +121,7 @@ fn end_of(text: &[String], used: &[String]) -> (usize, usize) {
     // The last word was heard as another one ("cue", "queue"): the word in its place is that word, not a new one.
     let last = &used[n - 1];
     let place = text.get(end).filter(|w| cost >= letters(last).len() && alike(last, w));
-    if place.is_some() && end_of(text, &used[..n - 1]).0 == end { (end + 1, cost) } else { (end, cost) }
+    if place.is_some() && end_as_written(text, &used[..n - 1]).0 == end { (end + 1, cost) } else { (end, cost) }
 }
 
 /// Where `tail` ends in `text`, in words, and how many letters do not fit. It is looked for up to `slack` letters away
@@ -109,7 +183,9 @@ pub fn left_over(used: &[String], text: &str) -> Vec<String> {
     if !text[after(text, used)..].trim().is_empty() {
         return Vec::new();
     }
-    used[end_of(used, &words(text)).0..].to_vec()
+    let left = used[end_of(used, &words(text)).0..].to_vec();
+    // A word or two is as likely the start of something new.
+    if left.len() < 3 || size(&left) < 8 { Vec::new() } else { left }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -124,12 +200,11 @@ pub enum Again {
 /// Whether `text` begins with words used before. `done`: its last word is whole.
 pub fn again(text: &str, used: &[String], done: bool) -> Again {
     let w = words(text);
-    let size = |w: &[String]| w.iter().map(|w| letters(w).len()).sum::<usize>();
     let fits = |cost: usize, size: usize| cost * 4 <= size;
     if used.is_empty() || w.is_empty() {
         return Again::No;
     }
-    if fits(end_of(&w, used).1, size(&used[used.len().saturating_sub(TAIL_WORDS)..])) {
+    if fits(end_of(&w, used).1, size(used)) {
         return Again::All;
     }
     let known = if done { &w[..] } else { &w[..w.len() - 1] };

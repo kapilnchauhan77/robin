@@ -155,6 +155,11 @@ pub fn asked_whole(text: &str, names: &Names) -> bool {
     targets(text, names).is_some_and(|t| t.iter().all(|(_, whole)| *whole))
 }
 
+/// Words that may follow the shapes of an order ("for me", "on the board").
+pub fn is_end(rest: &str) -> bool {
+    ENDS.iter().any(|e| e.trim_start() == rest)
+}
+
 /// An order to point that was misheard ("coins at the gateway", "I like the gateway"), as it was meant. Only when the
 /// rest of it names exactly one shape.
 pub fn misheard(cmd: &str, names: &Names) -> Option<String> {

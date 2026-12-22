@@ -15,7 +15,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
 const MAX_HEAD: usize = 16 * 1024;
-const MAX_WS_MESSAGE: usize = 4 << 20;
+/// A scene holds the images pasted onto the board.
+const MAX_WS_MESSAGE: usize = 64 << 20;
 /// Open connections at once (pages and file requests). More are refused.
 const MAX_CONNECTIONS: usize = 8;
 /// Messages waiting for one page. A page this far behind is dropped; it reconnects and gets the latest graph.
@@ -33,7 +34,7 @@ pub enum BoardEvent {
     Drawn { rev: u64, t: f64 },
     /// The page's whole scene as .excalidraw JSON, sent after changes (Robin's or the user's).
     Scene(String),
-    /// The user moved, renamed or deleted one of Robin's shapes.
+    /// The user changed one of Robin's shapes or arrows, or the title.
     Edit(super::graph::UserEdit),
     /// "Open in editor" on the lesson's code panel (C3): a repo-relative path and a line, checked by teach.rs.
     OpenInEditor { path: String, line: u32 },
@@ -47,14 +48,32 @@ pub fn parse_open(v: &serde_json::Value) -> Option<(String, u32)> {
     (!path.is_empty() && path.len() <= 400 && (1..=10_000_000).contains(&line)).then(|| (path.to_string(), line as u32))
 }
 
-/// `{"type":"edit","id":..,"x":..,"y":..}` / `{.., "label":..}` / `{.., "deleted":true}` -> the edit.
+/// `{"type":"edit","id":..,"x":..,"y":..}` / `{.., "label":..}` / `{.., "deleted":true}` -> the edit. An arrow has
+/// `from` and `to` instead of `id` (an empty label removes it, `"deleted":false` undoes its deletion), the title
+/// `"title":true`.
 pub fn parse_edit(v: &serde_json::Value) -> Option<super::graph::UserEdit> {
     use super::graph::{clean_id, UserEdit};
+    let undeleted = v.get("deleted").and_then(|x| x.as_bool()) == Some(false);
+    let deleted = v.get("deleted").and_then(|x| x.as_bool()) == Some(true);
+    let label = v.get("label").and_then(|x| x.as_str());
+    if v.get("title").and_then(|x| x.as_bool()) == Some(true) {
+        return Some(UserEdit::Titled { label: label?.to_string() });
+    }
+    if let Some(from) = v.get("from") {
+        let (from, to) = (clean_id(from.as_str()?).ok()?, clean_id(v.get("to")?.as_str()?).ok()?);
+        if deleted {
+            return Some(UserEdit::EdgeDeleted { from, to });
+        }
+        if undeleted {
+            return Some(UserEdit::EdgeRestored { from, to });
+        }
+        return Some(UserEdit::EdgeLabelled { from, to, label: Some(label?.to_string()) });
+    }
     let id = clean_id(v.get("id")?.as_str()?).ok()?;
-    if v.get("deleted").and_then(|x| x.as_bool()) == Some(true) {
+    if deleted {
         return Some(UserEdit::Deleted { id });
     }
-    if let Some(l) = v.get("label").and_then(|x| x.as_str()) {
+    if let Some(l) = label {
         return Some(UserEdit::Renamed { id, label: l.to_string() });
     }
     let (x, y) = (v.get("x")?.as_f64()?, v.get("y")?.as_f64()?);
@@ -220,7 +239,11 @@ impl Board {
         let b = board.clone();
         tokio::spawn(async move {
             loop {
-                let Ok((stream, peer)) = listener.accept().await else { continue };
+                let Ok((stream, peer)) = listener.accept().await else {
+                    // Out of file descriptors: the connection stays waiting, so do not spin on it.
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    continue;
+                };
                 if !peer.ip().is_loopback() || b.open.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
                     continue;
                 }
@@ -282,7 +305,9 @@ impl Board {
     }
 
     pub fn page_count(&self) -> usize {
-        self.shared.lock().unwrap().clients.len()
+        let mut s = self.shared.lock().unwrap();
+        s.clients.retain(|c| !c.tx.is_closed());
+        s.clients.len()
     }
 
     async fn serve(&self, stream: TcpStream, events: Sender<BoardEvent>) -> std::io::Result<()> {
@@ -356,15 +381,33 @@ impl Board {
             }
             s.clients.push(Client { tx });
         }
-        let writer = tokio::spawn(async move {
+        // Ends true once it sent a Close: the page still answers that.
+        let mut writer = tokio::spawn(async move {
             while let Some(m) = rx.recv().await {
                 let close = matches!(m, Message::Close(_));
-                if sink.send(m).await.is_err() || close {
-                    break;
+                if sink.send(m).await.is_err() {
+                    return false;
+                }
+                if close {
+                    return true;
                 }
             }
+            false
         });
-        while let Some(Ok(m)) = stream.next().await {
+        let mut writing = true;
+        loop {
+            let m = tokio::select! {
+                closing = &mut writer, if writing => {
+                    writing = false;
+                    if matches!(closing, Ok(true)) {
+                        continue;
+                    }
+                    // Dropped for being behind: close the socket, so the page connects again.
+                    break;
+                }
+                m = stream.next() => m,
+            };
+            let Some(Ok(m)) = m else { break };
             let Message::Text(t) = m else {
                 continue;
             };
@@ -449,6 +492,11 @@ mod tests {
         assert_eq!(e(r#"{"type":"edit","id":"api","x":10.5,"y":-3}"#), Some(UserEdit::Moved { id: "api".into(), x: 10.5, y: -3.0 }));
         assert_eq!(e(r#"{"type":"edit","id":"api","label":"Gateway"}"#), Some(UserEdit::Renamed { id: "api".into(), label: "Gateway".into() }));
         assert_eq!(e(r#"{"type":"edit","id":"api","deleted":true}"#), Some(UserEdit::Deleted { id: "api".into() }));
+        assert_eq!(e(r#"{"type":"edit","from":"api","to":"db","deleted":true}"#), Some(UserEdit::EdgeDeleted { from: "api".into(), to: "db".into() }));
+        assert_eq!(e(r#"{"type":"edit","from":"api","to":"db","deleted":false}"#), Some(UserEdit::EdgeRestored { from: "api".into(), to: "db".into() }));
+        assert_eq!(e(r#"{"type":"edit","from":"api","to":"db","label":"reads"}"#), Some(UserEdit::EdgeLabelled { from: "api".into(), to: "db".into(), label: Some("reads".into()) }));
+        assert_eq!(e(r#"{"type":"edit","title":true,"label":"Shop"}"#), Some(UserEdit::Titled { label: "Shop".into() }));
+        assert_eq!(e(r#"{"type":"edit","from":"api","to":"db"}"#), None);
         assert_eq!(e(r#"{"type":"edit","id":"api"}"#), None);
         assert_eq!(e(r#"{"type":"edit","id":"api","x":1e9,"y":0}"#), None);
         assert_eq!(e(r#"{"type":"edit","x":1,"y":2}"#), None);
@@ -559,6 +607,35 @@ mod tests {
         assert_eq!(parse_open(&serde_json::json!({"type": "open_in_editor", "path": "", "line": 3})), None);
         assert_eq!(parse_open(&serde_json::json!({"type": "open_in_editor", "path": "a.rs", "line": 0})), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_closed_page_does_not_count_and_a_page_that_fell_behind_is_closed() {
+        let (tx, _rx) = mpsc::channel(EVENTS_QUEUE);
+        let board = Board::start(std::env::temp_dir(), tx.clone()).await.unwrap();
+        board.reset();
+        let token = board.shared.lock().unwrap().token.clone();
+        let connect = || {
+            let (a, b) = tokio::io::duplex(256);
+            let (board, token, tx) = (board.clone(), token.clone(), tx.clone());
+            tokio::spawn(async move { board.socket(WebSocketStream::from_raw_socket(a, Role::Server, None).await, token, tx).await });
+            WebSocketStream::from_raw_socket(b, Role::Client, None)
+        };
+        let settle = || tokio::time::sleep(std::time::Duration::from_millis(30));
+        let page = connect().await;
+        settle().await;
+        assert_eq!(board.page_count(), 1);
+        drop(page);
+        settle().await;
+        assert_eq!(board.page_count(), 0);
+        // This page stops reading: its queue fills and it is dropped. Once it reads again, its socket ends.
+        let mut slow = connect().await;
+        settle().await;
+        for _ in 0..PAGE_QUEUE + 2 {
+            board.broadcast("x".repeat(300), false);
+        }
+        let end = tokio::time::timeout(std::time::Duration::from_secs(2), async { while let Some(Ok(_)) = slow.next().await {} }).await;
+        assert!(end.is_ok(), "still open");
     }
 
     #[tokio::test]

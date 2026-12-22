@@ -36,8 +36,13 @@ const WARM_TIMEOUT_MS: f64 = 45_000.0;
 /// How long a finished turn's audit record waits for the page to report the drawing.
 const DRAWN_WAIT_MS: f64 = 4000.0;
 const SAVED_LABEL_MS: f64 = 2500.0;
-/// No page connected this long after the board was opened: say where it is.
+/// A board file that could not be written is tried again after this long.
+const SAVE_RETRY_MS: f64 = 10_000.0;
+/// No page connected this long after the board was opened: say so.
 const PAGE_WAIT_MS: f64 = 5000.0;
+const NO_PAGE_LABEL: &str = "No board page. Say “start a diagram”";
+/// The same for a lesson's board, which "start a diagram" would close.
+const NO_LESSON_PAGE_LABEL: &str = "The board page did not open";
 /// "Stop drawing" lets the turn in flight and what is queued finish, for at most this long.
 pub const STOP_FINISH_MS: f64 = 5000.0;
 pub const STOPPED_LABEL: &str = "Drawing stopped";
@@ -520,6 +525,8 @@ struct Turn {
     done: Option<f64>,
     drawn: Option<f64>,
     failed: Option<&'static str>,
+    /// The board was cleared while it ran: the rest of its ops belong to what is gone.
+    cleared: bool,
 }
 
 fn ms(a: Option<f64>, b: Option<f64>) -> Value {
@@ -561,6 +568,8 @@ struct Active {
     /// The board page, and when to check that one is open.
     url: String,
     page_check_at: Option<f64>,
+    /// The mark says no page opened, until one draws.
+    no_page: bool,
     failures: u32,
     turns: u32,
     skipped: u32,
@@ -591,6 +600,7 @@ impl Active {
             lines: LineBuf::default(),
             url,
             page_check_at: Some(now + PAGE_WAIT_MS),
+            no_page: false,
             failures: 0,
             turns: 0,
             skipped: 0,
@@ -609,9 +619,31 @@ struct Saver {
     scene: Option<Arc<str>>,
     graph: Value,
     due: Option<f64>,
+    /// The user was told that this file could not be written.
+    told: bool,
 }
 
-type SaveJob = (PathBuf, Option<Arc<str>>, Value);
+struct SaveJob {
+    file: PathBuf,
+    scene: Option<Arc<str>>,
+    graph: Value,
+    /// The save that ends a drawing: the mark says "Diagram saved" once it is written.
+    last: bool,
+}
+
+/// What became of a save job.
+struct Saved {
+    file: PathBuf,
+    last: bool,
+    ok: bool,
+}
+
+impl SaveJob {
+    fn run(self) -> Saved {
+        let ok = save_doc(&self.file, self.scene.as_deref(), self.graph);
+        Saved { file: self.file, last: self.last, ok }
+    }
+}
 
 impl Saver {
     fn mark(&mut self, now: f64) {
@@ -620,24 +652,27 @@ impl Saver {
         }
     }
 
-    fn write(&mut self, to: &std::sync::mpsc::Sender<SaveJob>) {
+    fn write(&mut self, to: &std::sync::mpsc::Sender<SaveJob>, last: bool) {
         self.due = None;
         if let Some(file) = &self.file {
-            let _ = to.send((file.clone(), self.scene.clone(), self.graph.clone()));
+            let _ = to.send(SaveJob { file: file.clone(), scene: self.scene.clone(), graph: self.graph.clone(), last });
         }
     }
 }
 
-fn save_doc(file: &std::path::Path, scene: Option<&str>, graph: Value) {
+/// False when the file could not be written.
+fn save_doc(file: &std::path::Path, scene: Option<&str>, graph: Value) -> bool {
     let mut doc: Value = scene.and_then(|s| serde_json::from_str(s).ok()).unwrap_or_else(|| {
         json!({"type": "excalidraw", "version": 2, "source": "robin", "elements": [], "appState": {"viewBackgroundColor": "#ffffff"}, "files": {}})
     });
     if let Some(o) = doc.as_object_mut() {
         o.insert("robin".into(), json!({ "graph": graph }));
     }
-    if let Err(e) = write_private(file, doc.to_string().as_bytes()) {
+    let r = write_private(file, doc.to_string().as_bytes());
+    if let Err(e) = &r {
         eprintln!("robind: board save failed: {e}");
     }
+    r.is_ok()
 }
 
 /// Write then rename: a crash leaves the old file or the new one, never half of one.
@@ -700,9 +735,10 @@ async fn run(
     let (board_tx, mut board_rx) = mpsc::channel(board::EVENTS_QUEUE);
     let (opened_tx, mut opened_rx) = mpsc::unbounded_channel();
     let (saver, jobs) = std::sync::mpsc::channel::<SaveJob>();
+    let (saved_tx, mut saved_rx) = mpsc::unbounded_channel();
     let writer = std::thread::spawn(move || {
-        for (file, scene, graph) in jobs {
-            save_doc(&file, scene.as_deref(), graph);
+        for job in jobs {
+            let _ = saved_tx.send(job.run());
         }
     });
     let cwd = std::env::temp_dir().join("robin-diagram");
@@ -742,13 +778,14 @@ async fn run(
                 Some(DgIn::LessonMsg(m)) => c.lesson_msg(&m).await,
                 Some(DgIn::Shutdown) | None => {
                     c.stop("shutdown", None);
-                    if c.save.due.is_some() { c.save.write(&c.saver); }
+                    if c.save.due.is_some() { c.save.write(&c.saver, false); }
                     break;
                 }
             },
             Some((sid, ev)) = sess_rx.recv() => c.on_session(sid, ev).await,
             Some(ev) = board_rx.recv() => c.on_board(ev),
             Some((url, ok)) = opened_rx.recv() => c.on_opened(&url, ok),
+            Some(s) = saved_rx.recv() => c.on_saved(s),
             _ = tokio::time::sleep(sleep) => c.tick().await,
         }
     }
@@ -894,14 +931,14 @@ impl Ctl {
         let dir = match std::fs::create_dir_all(&self.cfg.boards_dir).and_then(|_| std::fs::canonicalize(&self.cfg.boards_dir)) {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("robind: boards folder {}: {e}", self.cfg.boards_dir.display());
+                eprintln!("robind: boards folder failed kind={:?}", e.kind());
                 self.fail_start("boards_dir", "Cannot save boards");
                 return;
             }
         };
         let url = self.board.as_ref().unwrap().reset();
         if self.save.due.is_some() {
-            self.save.write(&self.saver);
+            self.save.write(&self.saver, false);
         }
         let file = new_board_file(&dir, self.save.file.as_deref());
         self.save = Saver { file: Some(file), ..Default::default() };
@@ -1012,7 +1049,14 @@ impl Ctl {
         eprintln!("robind: could not open the board");
         st.page_check_at = None;
         self.audit(json!({"t": now_ms(), "kind": "diagram_error", "error": "board_open"}));
-        self.presence(PresenceState::Error, Some(&format!("Open the board: {url}")));
+        self.say_no_page();
+    }
+
+    fn say_no_page(&mut self) {
+        let Some(st) = self.st.as_mut() else { return };
+        st.no_page = !st.lesson;
+        let label = if st.lesson { NO_LESSON_PAGE_LABEL } else { NO_PAGE_LABEL };
+        self.presence(PresenceState::Error, Some(label));
     }
 
     fn fail_start(&mut self, code: &str, label: &str) {
@@ -1028,6 +1072,11 @@ impl Ctl {
     /// STOP_FINISH_MS), then the drawing ends.
     async fn ask_stop(&mut self) {
         let now = now_ms();
+        if self.st.as_ref().is_some_and(|st| st.lesson) {
+            self.end_lesson();
+            self.presence(PresenceState::Idle, None);
+            return;
+        }
         let Some(st) = self.st.as_mut() else { return };
         if st.stopping.is_some() {
             return;
@@ -1062,6 +1111,13 @@ impl Ctl {
         if st.stopping.is_some() {
             return;
         }
+        // What was said before goes too: talk not sent yet, and the rest of the turn in flight.
+        st.tracker.drain(now);
+        st.queue.clear();
+        st.recent.clear();
+        if let Some(t) = st.turn.as_mut() {
+            t.cleared = true;
+        }
         st.graph.clear();
         st.notes.push("The user cleared the board: it is empty now. Start again from what is said next.".into());
         if let Some(c) = st.cur.as_mut() {
@@ -1075,7 +1131,7 @@ impl Ctl {
         self.presence(PresenceState::Drawing, Some("Board cleared"));
     }
 
-    /// Ends the drawing: sessions stop, the board is saved, the pill says so.
+    /// Ends the drawing: sessions stop, the board is saved, the pill says so (on_saved, once it is written).
     fn stop(&mut self, reason: &str, error: Option<&str>) {
         if self.st.as_ref().is_some_and(|st| st.lesson) {
             return self.end_lesson();
@@ -1098,19 +1154,44 @@ impl Ctl {
             s.s.kill();
         }
         self.save.graph = st.graph.to_json();
-        self.save.write(&self.saver);
-        if let Some(b) = &self.board {
-            b.broadcast(json!({"type": "status", "text": "Saved"}).to_string(), false);
-        }
+        self.save.write(&self.saver, error.is_none());
         self.audit(json!({
             "t": now, "kind": "diagram_end", "reason": reason, "error": error,
             "turns": st.turns, "skipped": st.skipped, "sessions": st.sessions,
             "nodes": st.graph.nodes.len(), "edges": st.graph.edges.len(), "groups": st.graph.groups.len(),
             "ms_total": audit::diff(Some(st.started), Some(now)),
         }));
-        match error {
-            Some(e) => self.presence(PresenceState::Error, Some(e)),
-            None => self.presence(PresenceState::Done, Some("Diagram saved")),
+        if let Some(e) = error {
+            self.presence(PresenceState::Error, Some(e));
+        }
+        self.idle_at = Some(now + SAVED_LABEL_MS);
+    }
+
+    /// The writer thread finished a save. A failed one is tried again while its board is the current one.
+    fn on_saved(&mut self, s: Saved) {
+        let now = now_ms();
+        let current = self.save.file.as_ref() == Some(&s.file);
+        if current && !s.ok {
+            self.save.due.get_or_insert(now + SAVE_RETRY_MS);
+        }
+        if self.st.is_some() {
+            return;
+        }
+        if let Some(b) = self.board.as_ref().filter(|_| current) {
+            b.broadcast(json!({"type": "status", "text": if s.ok { "Saved" } else { "Not saved" }}).to_string(), false);
+        }
+        if s.ok {
+            // Said too when an earlier try failed and the user was told.
+            let told = current && std::mem::take(&mut self.save.told);
+            if !s.last && !told {
+                return;
+            }
+            self.presence(PresenceState::Done, Some("Diagram saved"));
+        } else {
+            if current && std::mem::replace(&mut self.save.told, true) {
+                return;
+            }
+            self.presence(PresenceState::Error, Some("Could not save the diagram"));
         }
         self.idle_at = Some(now + SAVED_LABEL_MS);
     }
@@ -1204,6 +1285,7 @@ impl Ctl {
             done: None,
             drawn: None,
             failed: None,
+            cleared: false,
         });
         if let Err(e) = cur.s.send(&text).await {
             eprintln!("robind: diagram session write failed: {e}");
@@ -1261,7 +1343,7 @@ impl Ctl {
                 Err(p) => {
                     eprintln!("robind: claude account not usable ({}): refusing", if p.is_some() { "signed out" } else { "API key or other provider" });
                     match p {
-                        Some(p) => self.stop("sign_in", Some(p.label())),
+                        Some(p) => self.stop("sign_in", Some(p.label(false))),
                         None => self.stop("api_key", Some("Claude must use your subscription")),
                     }
                 }
@@ -1269,8 +1351,21 @@ impl Ctl {
             Event::Result { is_error, problem } => {
                 if let Some(p) = problem {
                     // Logged out or over the limit: no retry fixes it, the user has to.
-                    eprintln!("robind: claude error: {p:?}");
-                    self.stop(if p == Problem::SignIn { "sign_in" } else { "limit" }, Some(p.label()));
+                    let codex = slot.s.is_codex();
+                    eprintln!("robind: {} error: {p:?}", if codex { "codex" } else { "claude" });
+                    let why = if p == Problem::SignIn { "sign_in" } else { "limit" };
+                    if codex && self.cfg.claude.is_some() {
+                        // Claude may still work: it takes over.
+                        self.codex_off_until = now + CODEX_OFF_MS;
+                        if let Some(n) = st.next.take_if(|n| n.s.is_codex()) {
+                            n.s.kill();
+                        }
+                        if is_cur {
+                            self.session_failed(now, why).await;
+                        }
+                        return;
+                    }
+                    self.stop(why, Some(p.label(codex)));
                     return;
                 }
                 if !slot.ready {
@@ -1325,9 +1420,11 @@ impl Ctl {
                     st.skipped += u32::from(turn.failed.is_none());
                 }
                 st.failures = 0;
-                let changed = turn.changed;
+                let (changed, cleared) = (turn.changed, turn.cleared);
                 st.drawing.push(turn);
-                self.turn_label(now, changed);
+                if !cleared {
+                    self.turn_label(now, changed);
+                }
                 let st = self.st.as_mut().unwrap();
                 let cur = st.cur.as_mut().unwrap();
                 let prewarm = st.stopping.is_none() && st.next.is_none() && should_prewarm(cur.turns, &cur.first_token_ms);
@@ -1367,7 +1464,7 @@ impl Ctl {
         if let Some(mut t) = st.turn.take() {
             t.failed = Some(why);
             t.done = Some(now);
-            let mut retry = t.pieces.clone();
+            let mut retry = if t.cleared { Vec::new() } else { t.pieces.clone() };
             retry.append(&mut st.queue);
             st.queue = retry;
             st.drawing.push(t);
@@ -1450,7 +1547,7 @@ impl Ctl {
         let url = self.board.as_ref().unwrap().reset();
         // The last drawing's pending save goes first; then nothing the lesson board shows is written.
         if self.save.due.is_some() {
-            self.save.write(&self.saver);
+            self.save.write(&self.saver, false);
         }
         self.save = Saver::default();
         self.st = Some(Active::new(now_ms(), url.clone(), true));
@@ -1476,6 +1573,9 @@ impl Ctl {
     fn on_line(&mut self, now: f64, line: &str) {
         let Some(st) = self.st.as_mut() else { return };
         let Some(turn) = st.turn.as_mut() else { return };
+        if turn.cleared {
+            return;
+        }
         let op = match parse_line(line) {
             None => return,
             Some(Err(_)) => {
@@ -1488,6 +1588,9 @@ impl Ctl {
             return;
         }
         turn.ops += 1;
+        if turn.pieces.iter().any(|p| p.request) {
+            st.graph.allow(&op);
+        }
         match st.graph.apply(&op) {
             Ok(true) => {
                 turn.changed += 1;
@@ -1515,6 +1618,10 @@ impl Ctl {
                     }
                 }
                 self.flush_turns(now);
+                if self.st.as_mut().is_some_and(|st| std::mem::take(&mut st.no_page) && st.stopping.is_none()) {
+                    let label = self.resting_label();
+                    self.presence(PresenceState::Drawing, Some(&label));
+                }
             }
             BoardEvent::OpenInEditor { path, line } => {
                 // Only from the lesson board: teach.rs checks it is the file its panel shows.
@@ -1570,7 +1677,7 @@ impl Ctl {
     async fn tick(&mut self) {
         let now = now_ms();
         if self.save.due.is_some_and(|d| now + 0.5 >= d) {
-            self.save.write(&self.saver);
+            self.save.write(&self.saver, false);
         }
         if self.idle_at.is_some_and(|t| now + 0.5 >= t) {
             self.idle_at = None;
@@ -1598,10 +1705,9 @@ impl Ctl {
         if st.page_check_at.is_some_and(|t| now + 0.5 >= t) {
             st.page_check_at = None;
             if self.board.as_ref().is_some_and(|b| b.page_count() == 0) {
-                let url = st.url.clone();
                 eprintln!("robind: no board page connected");
                 self.audit(json!({"t": now, "kind": "diagram_error", "error": "no_page"}));
-                self.presence(PresenceState::Error, Some(&format!("Open the board: {url}")));
+                self.say_no_page();
             }
         }
         let Some(st) = self.st.as_mut() else { return };
@@ -1876,17 +1982,162 @@ mod tests {
     }
 
     fn ctl() -> Ctl {
-        let (out, _) = mpsc::unbounded_channel();
+        ctl_out().0
+    }
+
+    fn ctl_out() -> (Ctl, UnboundedReceiver<Out>) {
+        let (out, seen) = mpsc::unbounded_channel();
         let (sess_tx, _) = mpsc::unbounded_channel();
         let (board_tx, _) = mpsc::channel(4);
         let (opened_tx, _) = mpsc::unbounded_channel();
         let (saver, _) = std::sync::mpsc::channel::<SaveJob>();
         let cfg = Config { claude: None, codex: None, model: "haiku".into(), boards_dir: std::env::temp_dir(), assets: None, no_open: true };
-        Ctl {
+        let c = Ctl {
             cfg, out, active: Arc::new(AtomicBool::new(false)), label: Arc::new(std::sync::Mutex::new(String::new())),
             labels: Arc::new(std::sync::Mutex::new(vec![])), sess_tx, board_tx, board: None, st: None, save: Saver::default(), saver,
             opened_tx, next_sid: 0, idle_at: None, cwd: std::env::temp_dir(), codex_off_until: 0.0,
+        };
+        (c, seen)
+    }
+
+    /// The marks shown since the last call: state and label.
+    fn marks(seen: &mut UnboundedReceiver<Out>) -> Vec<(PresenceState, Option<String>)> {
+        std::iter::from_fn(|| seen.try_recv().ok())
+            .filter_map(|o| match o {
+                Out::Send(Outgoing::Presence { state, label }) => Some((state, label)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn turn(pieces: Vec<Piece>) -> Turn {
+        Turn {
+            sid: 1, n: 1, sent: now_ms(), speech_end: None, pieces, first_token: None, first_op: None, first_rev: None, ops: 0, changed: 0,
+            bad_lines: 0, done: None, drawn: None, failed: None, cleared: false,
         }
+    }
+
+    fn piece(text: &str, request: bool) -> Piece {
+        Piece { text: text.into(), speech_end: None, words: 1, request }
+    }
+
+    #[test]
+    fn a_drawing_is_called_saved_only_once_its_file_is_written() {
+        let dir = std::env::temp_dir().join(format!("robin-save-{}", board::random_token()));
+        let (mut c, mut seen) = ctl_out();
+        let (saver, jobs) = std::sync::mpsc::channel();
+        c.saver = saver;
+        c.st = Some(Active::new(0.0, "u".into(), false));
+        c.save = Saver { file: Some(dir.join("x.excalidraw")), ..Default::default() };
+        c.stop("asked", None);
+        assert!(marks(&mut seen).is_empty(), "nothing is known yet");
+        // The folder is not there: the write fails, the user is told once, and it is tried again.
+        c.on_saved(jobs.recv().unwrap().run());
+        assert_eq!(marks(&mut seen), vec![(PresenceState::Error, Some("Could not save the diagram".into()))]);
+        assert!(c.save.due.is_some());
+        c.save.write(&c.saver, false);
+        c.on_saved(jobs.recv().unwrap().run());
+        assert!(marks(&mut seen).is_empty() && c.save.due.is_some());
+        std::fs::create_dir_all(&dir).unwrap();
+        c.save.write(&c.saver, false);
+        c.on_saved(jobs.recv().unwrap().run());
+        assert_eq!(marks(&mut seen), vec![(PresenceState::Done, Some("Diagram saved".into()))]);
+        assert!(c.save.due.is_none() && dir.join("x.excalidraw").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn clearing_the_board_drops_what_was_said_before_it() {
+        let mut c = ctl();
+        let mut st = Active::new(now_ms(), "u".into(), false);
+        st.turn = Some(turn(vec![piece("the web app calls the api", false)]));
+        st.tracker.on_transcript(0.0, &tr(1, "and the api calls the queue", true, Some(0.0)), false);
+        c.st = Some(st);
+        c.enqueue_pieces(vec![piece("the queue feeds the workers", false)]);
+        c.on_line(1.0, r#"{"node":{"id":"web"}}"#);
+        c.clear_board();
+        c.on_line(2.0, r#"{"node":{"id":"api"}}"#);
+        let st = c.st.as_mut().unwrap();
+        assert!(st.graph.nodes.is_empty() && st.queue.is_empty() && st.recent.is_empty());
+        assert!(st.tracker.tick(now_ms()).is_empty());
+        // Its session dies: the turn is not sent again.
+        c.cfg.claude = Some("/usr/bin/true".into());
+        c.session_failed(now_ms(), "exited").await;
+        assert!(c.st.as_ref().is_none_or(|st| st.queue.is_empty()));
+    }
+
+    #[test]
+    fn a_shape_deleted_by_hand_comes_back_only_for_a_request() {
+        let mut c = ctl();
+        let mut st = Active::new(now_ms(), "u".into(), false);
+        let line = r#"{"node":{"id":"payments","label":"Payments"}}"#;
+        st.graph.apply(&parse_line(line).unwrap().unwrap()).unwrap();
+        st.turn = Some(turn(vec![piece("payments are slow", false)]));
+        c.st = Some(st);
+        c.on_board(BoardEvent::Edit(graph::UserEdit::Deleted { id: "payments".into() }));
+        c.on_line(1.0, line);
+        assert!(!c.st.as_ref().unwrap().graph.has_node("payments"));
+        c.st.as_mut().unwrap().turn = Some(turn(vec![piece("add payments", true)]));
+        c.on_line(2.0, line);
+        assert!(c.st.as_ref().unwrap().graph.has_node("payments"));
+    }
+
+    #[tokio::test]
+    async fn a_codex_limit_moves_the_turn_to_claude() {
+        let dir = std::env::temp_dir().join(format!("robin-claude-{}", board::random_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cli = dir.join("claude");
+        std::fs::write(&cli, "#!/bin/sh\nexec /bin/cat >/dev/null\n").unwrap();
+        std::fs::set_permissions(&cli, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let f = crate::codex::fake::Fake::new();
+        let codex = crate::codex::Codex::with_backoff(f.launch(), std::env::temp_dir(), "m", "low", Duration::from_millis(40));
+        let limit = || Event::Result { is_error: true, problem: Some(Problem::Limit) };
+        let slot = |id| Slot {
+            s: Session::spawn_codex(id, codex.clone(), mpsc::unbounded_channel().0), ready: true, init_ok: true, started: now_ms(), turns: 1,
+            first_token_ms: vec![], seed_rev: 0, warm_left: 0, first: None,
+        };
+        let (mut c, mut seen) = ctl_out();
+        c.next_sid = 1;
+        c.cfg.codex = Some(codex.clone());
+        c.cfg.claude = Some(cli);
+        c.st = Some(Active::new(now_ms(), "u".into(), false));
+        let st = c.st.as_mut().unwrap();
+        st.cur = Some(slot(1));
+        st.turn = Some(turn(vec![piece("the web app calls the api", false)]));
+        c.on_session(1, limit()).await;
+        let st = c.st.as_mut().expect("still drawing");
+        assert!(!st.cur.as_ref().unwrap().s.is_codex());
+        assert_eq!(texts(&st.queue), vec!["the web app calls the api"]);
+        assert!(marks(&mut seen).is_empty());
+        // With no Claude CLI the drawing ends and names Codex.
+        c.cfg.claude = None;
+        c.st.as_mut().unwrap().cur = Some(slot(9));
+        c.on_session(9, limit()).await;
+        assert!(c.st.is_none());
+        assert_eq!(marks(&mut seen), vec![(PresenceState::Error, Some("Codex limit reached".into()))]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stop_drawing_in_a_lesson_closes_its_board_and_rests_the_mark() {
+        let (mut c, mut seen) = ctl_out();
+        c.st = Some(Active::new(now_ms(), "l".into(), true));
+        c.ask_stop().await;
+        assert!(c.st.is_none());
+        assert_eq!(marks(&mut seen), vec![(PresenceState::Idle, None)]);
+    }
+
+    #[test]
+    fn a_page_that_did_not_open_is_said_in_full_and_forgotten_once_it_draws() {
+        let (mut c, mut seen) = ctl_out();
+        c.st = Some(Active::new(now_ms(), "u".into(), false));
+        c.on_opened("u", false);
+        let m = marks(&mut seen);
+        assert_eq!(m[0].0, PresenceState::Error);
+        assert!(m[0].1.as_ref().unwrap().chars().count() <= 40, "the app cuts longer labels");
+        c.on_board(BoardEvent::Drawn { rev: 0, t: 0.0 });
+        c.on_board(BoardEvent::Drawn { rev: 0, t: 0.0 });
+        assert_eq!(marks(&mut seen), vec![(PresenceState::Drawing, Some(DRAWING_LABEL.into()))]);
     }
 
     #[test]

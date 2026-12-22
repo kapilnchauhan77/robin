@@ -252,6 +252,12 @@ fn label_words(label: &str) -> Vec<String> {
         .collect()
 }
 
+/// The same words, whatever their order and spelling variants.
+fn same_words(a: &str, b: &str) -> bool {
+    let set = |l: &str| label_words(l).into_iter().collect::<HashSet<_>>();
+    set(a) == set(b)
+}
+
 /// True when two labels name the same thing: the same words, or one adds only generic words to the other.
 pub fn same_thing(a: &str, b: &str) -> bool {
     let (wa, wb) = (label_words(a), label_words(b));
@@ -279,6 +285,21 @@ pub enum UserEdit {
     Moved { id: String, x: f64, y: f64 },
     Renamed { id: String, label: String },
     Deleted { id: String },
+    EdgeDeleted { from: String, to: String },
+    /// The user undid the deletion of the arrow.
+    EdgeRestored { from: String, to: String },
+    /// `None`: the label was removed.
+    EdgeLabelled { from: String, to: String, label: Option<String> },
+    Titled { label: String },
+}
+
+/// What the user did by hand to an arrow.
+#[derive(Debug, Clone)]
+enum HandEdge {
+    /// The model's labels no longer apply.
+    Labelled,
+    /// The model may not bring it back. Kept as it was, for an undo.
+    Deleted { label: Option<String>, labelled: bool },
 }
 
 #[derive(Debug, Default, Clone)]
@@ -293,6 +314,10 @@ pub struct Graph {
     alias: HashMap<String, String>,
     /// Nodes the user deleted on the board: the model may not bring them back.
     user_deleted: HashSet<String>,
+    /// Arrows (from, to) the user deleted or relabelled on the board.
+    user_edges: HashMap<(String, String), HandEdge>,
+    /// The user edited the title on the board: the model's titles no longer apply.
+    user_title: bool,
     /// Increases on every change.
     pub rev: u64,
 }
@@ -314,6 +339,24 @@ impl Graph {
     pub fn clear(&mut self) {
         let rev = self.rev + 1;
         *self = Graph { rev, ..Graph::default() };
+    }
+
+    /// The user asked Robin for this change: it may undo what they did by hand on the board.
+    pub fn allow(&mut self, op: &Op) {
+        match op {
+            Op::Node { id, .. } => {
+                if let Some(id) = self.resolve(id) {
+                    self.user_deleted.remove(&id);
+                }
+            }
+            Op::Edge { from, to, .. } => {
+                if let (Some(from), Some(to)) = (self.resolve(from), self.resolve(to)) {
+                    self.user_edges.remove(&(from, to));
+                }
+            }
+            Op::Title { .. } => self.user_title = false,
+            _ => {}
+        }
     }
 
     pub fn has_node(&self, id: &str) -> bool {
@@ -356,7 +399,11 @@ impl Graph {
                         self.alias.insert(id, String::new());
                         return Ok(false);
                     }
-                    if let Some(n) = self.nodes.iter().find(|n| same_thing(&n.label, &l)) {
+                    // "User" (a person) and "User Service" (a box) are two things: a different kind folds only under
+                    // the same name.
+                    let same = |n: &&Node| same_thing(&n.label, &l) && (kind.is_none_or(|k| k == n.kind) || same_words(&n.label, &l));
+                    let exact = |n: &&Node| same(n) && same_words(&n.label, &l);
+                    if let Some(n) = self.nodes.iter().find(exact).or_else(|| self.nodes.iter().find(same)) {
                         // A second name for something already drawn: changes go to that node.
                         let to = n.id.clone();
                         self.alias.insert(id, to.clone());
@@ -417,8 +464,12 @@ impl Graph {
                 if from == to {
                     return Err("edge to itself".into());
                 }
+                let by_user = self.user_edges.get(&(from.clone(), to.clone()));
+                if matches!(by_user, Some(HandEdge::Deleted { .. })) {
+                    return Ok(false);
+                }
                 if let Some(e) = self.edges.iter_mut().find(|e| e.from == *from && e.to == *to) {
-                    if label.is_some() && e.label != *label {
+                    if label.is_some() && e.label != *label && by_user.is_none() {
                         e.label = label.clone();
                         return Ok(true);
                     }
@@ -479,10 +530,10 @@ impl Graph {
                 Ok(changed)
             }
             Op::Title { label } => {
-                if self.title.as_deref() == Some(label.as_str()) {
+                if self.user_title || self.title.as_deref() == Some(label.as_str()) {
                     return Ok(false);
                 }
-                self.title = Some(label.clone());
+                self.set_title(label);
                 // A node drawn earlier for the whole system goes: the title names it now.
                 let gone: Vec<String> = self.nodes.iter().filter(|n| !n.user_label && names_title(&n.label, label)).map(|n| n.id.clone()).collect();
                 for id in gone {
@@ -521,11 +572,60 @@ impl Graph {
                 self.nodes.retain(|n| n.id != *id);
                 self.edges.retain(|e| e.from != *id && e.to != *id);
                 self.user_deleted.insert(id.clone());
-                Some(format!("The user deleted {id} (\"{label}\") from the board. Do not draw it again."))
+                Some(format!("The user deleted {id} (\"{label}\") from the board. Do not draw it again unless a Request asks for it."))
+            }
+            UserEdit::EdgeDeleted { from, to } => {
+                let at = self.edges.iter().position(|e| e.from == *from && e.to == *to)?;
+                let label = self.edges.remove(at).label;
+                let key = (from.clone(), to.clone());
+                let labelled = matches!(self.user_edges.get(&key), Some(HandEdge::Labelled));
+                self.user_edges.insert(key, HandEdge::Deleted { label, labelled });
+                Some(format!("The user deleted the arrow from {from} to {to} on the board. Do not draw it again unless a Request asks for it."))
+            }
+            UserEdit::EdgeRestored { from, to } => {
+                let key = (from.clone(), to.clone());
+                let Some(HandEdge::Deleted { label, labelled }) = self.user_edges.get(&key).cloned() else { return None };
+                if !self.has_node(from) || !self.has_node(to) || self.edges.len() >= MAX_EDGES {
+                    return None;
+                }
+                self.user_edges.remove(&key);
+                if labelled {
+                    self.user_edges.insert(key, HandEdge::Labelled);
+                }
+                self.edges.push(Edge { from: from.clone(), to: to.clone(), label });
+                Some(format!("The user put the arrow from {from} to {to} back on the board."))
+            }
+            UserEdit::EdgeLabelled { from, to, label } => {
+                let label = label.as_deref().and_then(clean_label);
+                let e = self.edges.iter_mut().find(|e| e.from == *from && e.to == *to)?;
+                if e.label == label {
+                    return None;
+                }
+                e.label = label.clone();
+                self.user_edges.insert((from.clone(), to.clone()), HandEdge::Labelled);
+                Some(match label {
+                    Some(l) => format!("The user labelled the arrow from {from} to {to} \"{l}\" on the board."),
+                    None => format!("The user removed the label of the arrow from {from} to {to} on the board."),
+                })
+            }
+            UserEdit::Titled { label } => {
+                let label = clean_label(label)?;
+                if self.title.as_ref() == Some(&label) {
+                    return None;
+                }
+                self.set_title(&label);
+                self.user_title = true;
+                Some(format!("The user changed the title to \"{label}\" on the board."))
             }
         };
         self.rev += 1;
         note
+    }
+
+    fn set_title(&mut self, label: &str) {
+        self.title = Some(label.to_string());
+        // What stood for the old title is a part like any other now.
+        self.alias.retain(|_, to| !to.is_empty());
     }
 
     fn release_waiting(&mut self) {
@@ -747,8 +847,97 @@ mod tests {
         assert!(g.edges.is_empty());
         assert!(!g.apply(&op(r#"{"node":{"id":"db","label":"Database"}}"#)).unwrap());
         assert!(!g.has_node("db"));
+        // unless they ask Robin for it
+        let again = op(r#"{"node":{"id":"db","label":"Database"}}"#);
+        g.allow(&again);
+        assert!(g.apply(&again).unwrap());
         // edits to unknown nodes do nothing
         assert_eq!(g.user_edit(&UserEdit::Deleted { id: "nope".into() }), None);
+    }
+
+    #[test]
+    fn hand_edits_of_arrows_and_the_title_win_until_the_user_asks() {
+        let mut g = Graph::default();
+        for l in [r#"{"node":{"id":"a"}}"#, r#"{"node":{"id":"b"}}"#, r#"{"node":{"id":"c"}}"#, r#"{"edge":{"from":"a","to":"b","label":"reads"}}"#, r#"{"edge":{"from":"b","to":"c"}}"#, r#"{"title":"Old"}"#] {
+            g.apply(&op(l)).unwrap();
+        }
+        let label = |g: &Graph| g.edges[0].label.clone();
+        assert!(g.user_edit(&UserEdit::EdgeLabelled { from: "a".into(), to: "b".into(), label: Some("writes".into()) }).unwrap().contains("\"writes\""));
+        assert!(!g.apply(&op(r#"{"edge":{"from":"a","to":"b","label":"reads"}}"#)).unwrap());
+        assert_eq!(label(&g).as_deref(), Some("writes"));
+        g.user_edit(&UserEdit::EdgeLabelled { from: "a".into(), to: "b".into(), label: None }).unwrap();
+        assert_eq!(label(&g), None);
+        assert!(g.user_edit(&UserEdit::EdgeDeleted { from: "b".into(), to: "c".into() }).is_some());
+        let edge = op(r#"{"edge":{"from":"b","to":"c"}}"#);
+        assert!(!g.apply(&edge).unwrap());
+        g.user_edit(&UserEdit::Titled { label: "Mine".into() }).unwrap();
+        let t = op(r#"{"title":"Old"}"#);
+        assert!(!g.apply(&t).unwrap());
+        assert_eq!(g.title.as_deref(), Some("Mine"));
+        for o in [&edge, &t] {
+            g.allow(o);
+            assert!(g.apply(o).unwrap(), "{o:?}");
+        }
+    }
+
+    #[test]
+    fn a_part_of_another_kind_is_not_folded_into_a_shorter_name() {
+        let mut g = Graph::default();
+        for l in [
+            r#"{"node":{"id":"user","label":"User","kind":"actor"}}"#, r#"{"node":{"id":"user_svc","label":"User Service","kind":"box"}}"#,
+            r#"{"node":{"id":"users_db","label":"Users Database","kind":"store"}}"#, r#"{"edge":{"from":"user","to":"user_svc"}}"#,
+        ] {
+            assert!(g.apply(&op(l)).unwrap(), "{l}");
+        }
+        assert_eq!(g.nodes.iter().map(|n| n.kind).collect::<Vec<_>>(), vec![Kind::Actor, Kind::Box, Kind::Store]);
+        // without a kind, the node with exactly that name is meant, not the first one like it
+        g.apply(&op(r#"{"node":{"id":"user_service","label":"User Service"}}"#)).unwrap();
+        g.apply(&op(r#"{"edge":{"from":"user_service","to":"users_db"}}"#)).unwrap();
+        assert_eq!((g.nodes.len(), g.edges[1].from.as_str()), (3, "user_svc"));
+        // the same name with another kind is the same thing
+        g.apply(&op(r#"{"node":{"id":"u2","label":"Users","kind":"box"}}"#)).unwrap();
+        assert_eq!(g.nodes.len(), 3);
+    }
+
+    #[test]
+    fn a_node_hidden_as_the_title_can_be_drawn_after_a_rename() {
+        let mut g = Graph::default();
+        g.apply(&op(r#"{"title":"Checkout"}"#)).unwrap();
+        let n = op(r#"{"node":{"id":"checkout","label":"Checkout Service"}}"#);
+        assert!(!g.apply(&n).unwrap());
+        let mut by_hand = g.clone();
+        g.apply(&op(r#"{"title":"Order Flow"}"#)).unwrap();
+        assert!(g.apply(&n).unwrap());
+        by_hand.user_edit(&UserEdit::Titled { label: "Order Flow".into() }).unwrap();
+        assert!(by_hand.apply(&n).unwrap());
+    }
+
+    #[test]
+    fn an_undone_arrow_deletion_puts_the_arrow_back_as_it_was() {
+        let mut g = Graph::default();
+        for l in [r#"{"node":{"id":"a"}}"#, r#"{"node":{"id":"b"}}"#, r#"{"edge":{"from":"a","to":"b","label":"reads"}}"#] {
+            g.apply(&op(l)).unwrap();
+        }
+        let (from, to) = ("a".to_string(), "b".to_string());
+        let deleted = UserEdit::EdgeDeleted { from: from.clone(), to: to.clone() };
+        let restored = UserEdit::EdgeRestored { from: from.clone(), to: to.clone() };
+        assert_eq!(g.user_edit(&restored), None); // nothing was deleted
+        g.user_edit(&deleted).unwrap();
+        assert!(g.user_edit(&restored).is_some());
+        assert_eq!(g.edges, vec![Edge { from: from.clone(), to: to.clone(), label: Some("reads".into()) }]);
+        // the model may change it again
+        assert!(g.apply(&op(r#"{"edge":{"from":"a","to":"b","label":"writes"}}"#)).unwrap());
+        // but not a label the user wrote before deleting it
+        g.user_edit(&UserEdit::EdgeLabelled { from, to, label: Some("mine".into()) }).unwrap();
+        g.user_edit(&deleted).unwrap();
+        g.user_edit(&restored).unwrap();
+        assert!(!g.apply(&op(r#"{"edge":{"from":"a","to":"b","label":"reads"}}"#)).unwrap());
+        assert_eq!(g.edges[0].label.as_deref(), Some("mine"));
+        // an arrow needs both its ends
+        g.user_edit(&deleted).unwrap();
+        g.user_edit(&UserEdit::Deleted { id: "b".into() }).unwrap();
+        assert_eq!(g.user_edit(&restored), None);
+        assert!(g.edges.is_empty());
     }
 
     #[test]

@@ -24,6 +24,8 @@ const START_TOPIC: &[&str] = &[
     "start a diagram", "start the diagram", "start diagram", "start a new diagram", "draw a diagram", "make a diagram",
     "start drawing", "draw a map", "make a map", "draw a flowchart", "make a flowchart", "start a flowchart",
 ];
+/// Words after a start phrase that name no topic: "draw a flowchart of this", "start drawing on the board".
+const NO_TOPIC: &[&str] = &["this", "that", "it", "mode", "the board", "board"];
 /// These also take a topic straight after them: "start drawing our onboarding flow", "diagram the trip".
 const START_TOPIC_BARE: &[&str] = &["start drawing", "diagram"];
 const TOPIC_PREP: &[&str] = &["of", "about", "for", "on"];
@@ -48,7 +50,12 @@ fn strip_fillers(norm: &str) -> Vec<&str> {
     w
 }
 
-fn topic(w: &[&str]) -> Option<String> {
+/// What a start phrase says to draw. `Some(None)`: a start phrase that names no topic.
+fn topic(w: &[&str]) -> Option<Option<String>> {
+    let named = |rest: &[&str]| {
+        let t = rest.join(" ");
+        Some((!NO_TOPIC.contains(&t.as_str())).then_some(t))
+    };
     for p in START_TOPIC {
         let pw: Vec<&str> = p.split(' ').collect();
         if w.len() <= pw.len() || w[..pw.len()] != pw[..] {
@@ -60,13 +67,13 @@ fn topic(w: &[&str]) -> Option<String> {
             _ if START_TOPIC_BARE.contains(p) => rest,
             _ => continue,
         };
-        if !rest.is_empty() && rest != ["this"] && rest != ["that"] && rest != ["it"] {
-            return Some(rest.join(" "));
+        if !rest.is_empty() {
+            return named(rest);
         }
     }
     // "diagram our onboarding flow"
     if w.len() >= 2 && w[0] == "diagram" && !["this", "that", "it"].contains(&w[1]) {
-        return Some(w[1..].join(" "));
+        return named(&w[1..]);
     }
     None
 }
@@ -91,14 +98,14 @@ pub fn parse(norm: &str) -> Option<DiagramCmd> {
         None => false,
     };
     let s = w.join(" ");
-    if START.contains(&s.as_str()) {
+    if START.contains(&s.as_str()) || START_TOPIC.contains(&s.as_str()) {
         Some(DiagramCmd::Start { topic: None })
     } else if STOP.contains(&s.as_str()) || is_exit(&s) {
         Some(DiagramCmd::Stop)
     } else if misheard {
         None
     } else {
-        topic(&w).map(|t| DiagramCmd::Start { topic: Some(t) })
+        topic(&w).map(|topic| DiagramCmd::Start { topic })
     }
 }
 
@@ -194,6 +201,11 @@ mod tests {
         assert_eq!(cmd("Robin, make a flowchart for hiring, please"), start(Some("hiring")));
         assert_eq!(cmd("Robin, diagram our release process"), start(Some("our release process")));
         assert_eq!(cmd("Robin, make a diagram of this"), start(None));
+        // words that name no topic
+        for t in ["start drawing mode", "start drawing on the board", "draw a flowchart", "draw a diagram of this", "make a map for us"] {
+            assert_eq!(parse(t), start(None), "{t}");
+        }
+        assert_eq!(parse("started drawing it"), None, "talk about Robin");
     }
 
     #[test]

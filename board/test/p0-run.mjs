@@ -28,6 +28,7 @@ const daemon = spawn(robindBin, ['--socket', sock, '--audit', auditPath], {
   stdio: ['ignore', 'ignore', 'pipe'],
 });
 let page, browser;
+const points = []; // the ring's messages: {t, node, show}
 const boardUrl = new Promise((ok) => {
   let buf = '';
   daemon.stderr.on('data', (d) => {
@@ -45,6 +46,10 @@ const boardUrl = new Promise((ok) => {
 boardUrl.then(async (url) => {
   browser = await chromium.launch({ executablePath: chrome, headless: true });
   page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  page.on('websocket', (ws) => ws.on('framereceived', ({ payload }) => {
+    const m = JSON.parse(payload);
+    if (m.type === 'point') points.push({ t: Date.now(), node: m.node, show: m.show });
+  }));
   page.on('console', (m) => { if (m.text().startsWith('robin edit')) log(m.text()); if (m.type() === 'error' && !m.text().includes('esm.sh')) log('page error:', m.text().slice(0, 200)); });
   let blocked = 0;
   page.on('request', (r) => { if (!r.url().startsWith('http://127.0.0.1') && !r.url().startsWith('data:') && blocked++ < 3) log('request to another host:', r.url().slice(0, 140)); });
@@ -112,7 +117,10 @@ if (args.wav) {
   await new Promise((r) => app.on('exit', r));
   log('app exited');
 } else {
-  // Transcript mode: each line becomes a partial (with a pause) and then a final, like the app sends them.
+  // Transcript mode: each line becomes a partial (with a pause) and then a final, like the app sends them. A line that
+  // is a list is one utterance the app keeps open over the pauses between its parts (--pause ms, default 2500), as in a
+  // meeting. --pace: ms for three words (default 180; people speak at about 1100).
+  const pace = Number(args.pace ?? 180);
   const script = JSON.parse(readFileSync(args.text, 'utf8'));
   const c = net.createConnection(sock);
   await new Promise((r) => c.on('connect', r));
@@ -120,10 +128,28 @@ if (args.wav) {
   send({ type: 'hello', version: 'p0-test', pid: process.pid });
   let u = 1;
   for (const line of script) {
+    if (Array.isArray(line)) {
+      let text = '';
+      for (const [k, part] of line.entries()) {
+        const ws = part.split(' ');
+        for (let i = 3; i < ws.length + 3; i += 3) {
+          send({ type: 'transcript', utterance: u, text: `${text} ${ws.slice(0, i).join(' ')}`.trim(), final: false, t_speech_end: null, t_heard: Date.now() });
+          await new Promise((r) => setTimeout(r, pace));
+        }
+        text = `${text} ${part}`.trim();
+        const end = Date.now();
+        await new Promise((r) => setTimeout(r, 120));
+        send({ type: 'transcript', utterance: u, text, final: false, t_speech_end: end, t_heard: Date.now() });
+        await new Promise((r) => setTimeout(r, Number(args.pause ?? 2500)));
+        if (k === line.length - 1) send({ type: 'transcript', utterance: u, text, final: true, t_speech_end: end, t_heard: Date.now() });
+      }
+      u++;
+      continue;
+    }
     const words = line.split(' ');
     for (let i = 1; i <= words.length; i += 3) {
       send({ type: 'transcript', utterance: u, text: words.slice(0, i).join(' '), final: false, t_speech_end: null, t_heard: Date.now() });
-      await new Promise((r) => setTimeout(r, 180));
+      await new Promise((r) => setTimeout(r, pace));
     }
     const end = Date.now();
     await new Promise((r) => setTimeout(r, 120));
@@ -142,7 +168,9 @@ const shot = args.shot ? resolve(args.shot) : join(tmp, 'board.png');
 let geometry = null;
 if (page) {
   mkdirSync(dirname(shot), { recursive: true });
+  const ringed = await page.evaluate(() => Boolean(document.querySelector('.robin-ring')));
   await page.screenshot({ path: shot });
+  if (ringed) log('the ring is on in the screenshot');
   log('screenshot', shot);
   geometry = await page.evaluate(() => window.__robinCheck?.());
 }
@@ -189,6 +217,8 @@ if (geometry) console.log('geometry:', JSON.stringify(geometry));
     console.log('  edges:', g.edges.map((e) => `${name[e.from]} -> ${name[e.to]}${e.label ? ` (${e.label})` : ''}`).join(' | '));
   }
 }
+const ended = recs.find((r) => r.kind === 'diagram_end');
+if (ended) console.log(`words heard ${ended.heard_words}, sent ${ended.sent_words}; pointed on request ${ended.pointed}; ring moved ${points.filter((p, i) => p.node !== points[i - 1]?.node).length} times over ${new Set(points.map((p) => p.node)).size} shapes`);
 const reqs = recs.filter((r) => r.kind === 'diagram_turn' && r.requests > 0);
 if (reqs.length) console.log(`turns with a request: ${reqs.length}, of which drew: ${reqs.filter((t) => t.changed > 0).length}`);
 if (edits) {

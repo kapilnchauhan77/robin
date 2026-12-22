@@ -5,7 +5,7 @@ import http from 'node:http';
 import { readFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join, resolve, dirname, extname } from 'node:path';
 import { chromium } from 'playwright-core';
-import { highlight, normalizeCode, normalizeCallout } from '../src/code.js';
+import { highlight, normalizeCode, normalizeCallout, normalizePoint } from '../src/code.js';
 
 const here = dirname(new URL(import.meta.url).pathname);
 const root = resolve(here, '../..');
@@ -104,6 +104,35 @@ check('C1 one callout at a time', (await page.locator('.robin-callout').count())
 await feed({ type: 'callout', node: null, text: '' });
 await page.waitForTimeout(100);
 check('C1 null node removes it', (await page.locator('.robin-callout').count()) === 0);
+
+// The ring on the node being talked about ---------------------------------------------------------------------------
+await feed({ type: 'point', node: 'robind', show: false });
+await page.waitForFunction(() => document.querySelector('.robin-ring')?.style.opacity === '1');
+await page.waitForTimeout(250);
+const around = (r, n) => r.x < n.x && r.y < n.y && r.r > n.x + n.w && r.b > n.y + n.h && r.w - n.w < 20;
+check('ring is around the node', around(await box('.robin-ring'), await node('robind')));
+await page.screenshot({ path: join(out, 'ring.png') });
+await page.waitForTimeout(2500);
+await feed({ type: 'point', node: 'mem', show: false });
+await page.waitForTimeout(2500);
+check('ring moves to the next node, one at a time, and naming a node starts its time again', (await page.locator('.robin-ring').count()) === 1 && around(await box('.robin-ring'), await node('mem')));
+await page.waitForTimeout(2000);
+check('ring goes away by itself', (await page.locator('.robin-ring').count()) === 0);
+await feed({ type: 'point', node: 'gone', show: true });
+await page.waitForTimeout(200);
+check('ring on a node that is not there shows nothing', (await page.evaluate(() => document.querySelector('.robin-ring')?.style.opacity)) !== '1');
+await page.mouse.move(700, 500);
+for (let i = 0; i < 6; i++) await page.mouse.wheel(0, 900);
+await page.waitForTimeout(300);
+const away = await node('brain');
+await feed({ type: 'point', node: 'brain', show: false });
+await page.waitForTimeout(300);
+const still = await node('brain');
+await feed({ type: 'point', node: 'brain', show: true });
+await page.waitForTimeout(500);
+const back = await node('brain');
+check('asked for: a node off screen comes into view; following the talk never moves the view', away.y + away.h < 0 && still.y === away.y && back.y > 0 && back.y + back.h < 900, `${away.y.toFixed(0)} -> ${back.y.toFixed(0)}`);
+check('a point without a node is ignored', normalizePoint({ node: null }) === null && normalizePoint({}) === null);
 
 // C2: code panel ---------------------------------------------------------------------------------------------------
 const src = readFileSync(join(root, 'native/macos/Robin/Sources/Daemon.swift'), 'utf8').split('\n');

@@ -56,6 +56,35 @@ export function Callout({ callout, boxOf }) {
   );
 }
 
+const RING_GAP = 6;
+export const RING_MS = 4000; // the ring stays this long after the last time its node was named
+
+/** A blue ring around the node being talked about. Placed every frame, like the callout, and gone after RING_MS. */
+export function Ring({ point, boxOf, onDone }) {
+  const layer = useRef(null);
+  const ring = useRef(null);
+  useEffect(() => {
+    if (!point) return undefined;
+    let raf = 0;
+    const place = () => {
+      raf = requestAnimationFrame(place);
+      const el = ring.current;
+      const L = layer.current?.getBoundingClientRect();
+      if (!el || !L) return;
+      const b = boxOf(point.node);
+      el.style.opacity = b ? '1' : '0';
+      if (!b) return;
+      el.style.transform = `translate(${b.x - L.left - RING_GAP}px, ${b.y - L.top - RING_GAP}px)`;
+      el.style.width = `${b.w + 2 * RING_GAP}px`;
+      el.style.height = `${b.h + 2 * RING_GAP}px`;
+    };
+    place();
+    const timer = setTimeout(onDone, RING_MS);
+    return () => { cancelAnimationFrame(raf); clearTimeout(timer); };
+  }, [point, boxOf, onDone]);
+  return <div className="robin-callout-layer" ref={layer}>{point && <div className="robin-ring" ref={ring} />}</div>;
+}
+
 /**
  * The code, one row per line with its number, the focus lines marked and each note in its own row right above its
  * line: the notes take room in the column, so they never sit on any code. The focus scrolls into view smoothly.
@@ -142,6 +171,7 @@ export const panelCss = `
 .tk-kw{color:#6741d9}.tk-str{color:#2f9e44}.tk-com{color:#868e96;font-style:italic}.tk-num{color:#e8590c}.tk-ty{color:#1971c2}
 #robin-split.with-code .layer-ui__wrapper__top-right{position:absolute;top:72px;right:12px}
 .robin-callout-layer{position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:6}
+.robin-ring{position:absolute;left:0;top:0;box-sizing:border-box;opacity:0;transition:opacity .15s;border:3px solid #1971c2;border-radius:12px;box-shadow:0 0 0 4px rgba(25,113,194,.2)}
 .robin-callout{position:absolute;left:0;top:0;width:max-content;max-width:280px;opacity:0;transition:opacity .15s;font:500 13px/1.35 system-ui,sans-serif;color:#343a40;background:#fff9db;border:1px solid #e0b400;border-radius:8px;padding:8px 12px}
 .robin-callout::after{content:'';position:absolute;left:calc(var(--tail,20px) - 5px);width:9px;height:9px;background:#fff9db;border:solid #e0b400;border-width:0 1px 1px 0}
 .robin-callout[data-side=above]::after{bottom:-6px;transform:rotate(45deg)}

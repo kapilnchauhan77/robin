@@ -14,6 +14,14 @@ const START: &[&str] = &[
     "draw this", "draw that", "draw it", "draw a diagram", "draw this out",
     "diagram this", "diagram that", "diagram it",
     "make a diagram", "make a diagram of this",
+    "drawing mode", "start drawing mode", "enter drawing mode", "go to drawing mode", "go into drawing mode",
+    "switch to drawing mode", "turn on drawing mode", "drawing mode on", "start a drawing", "start the drawing",
+    "draw", "draw something", "draw along", "draw what i say", "draw what im saying", "draw what i explain",
+    "draw what im explaining", "draw as i talk", "draw while i talk", "draw as i explain", "draw while i explain",
+    "open the board", "open a board", "open the drawing board", "open the whiteboard", "open a whiteboard",
+    "start the board", "start a board", "start a whiteboard", "start the whiteboard", "bring up the board",
+    "bring up the whiteboard", "show the board", "show the whiteboard", "sketch this", "sketch this out", "sketch it",
+    "map this out", "map it out",
 ];
 const STOP: &[&str] = &[
     "stop drawing", "stop the diagram", "stop diagram", "stop diagramming", "end the diagram", "end diagram",
@@ -34,7 +42,7 @@ fn strip_fillers(norm: &str) -> Vec<&str> {
     let mut w: Vec<&str> = norm.split_whitespace().collect();
     loop {
         let before = w.len();
-        for pre in [&["please"][..], &["can", "you"], &["could", "you"], &["would", "you"], &["now"], &["ok"], &["okay"]] {
+        for pre in [&["please"][..], &["can", "you"], &["could", "you"], &["would", "you"], &["now"], &["ok"], &["okay"], &["lets"], &["let", "us"]] {
             if w.starts_with(pre) {
                 w.drain(..pre.len());
             }
@@ -107,6 +115,15 @@ pub fn parse(norm: &str) -> Option<DiagramCmd> {
     } else {
         topic(&w).map(|topic| DiagramCmd::Start { topic })
     }
+}
+
+/// Outside drawing mode, "Robin, draw the checkout flow": what to draw at once when the board opens.
+pub fn first_order(norm: &str) -> Option<String> {
+    let w = strip_fillers(norm);
+    // "Draw up a contract", "draw on the budget": not a picture. "Draw this box bigger" is about a board.
+    let ok = matches!(w.first(), Some(&"draw" | &"sketch"))
+        && w.get(1).is_some_and(|x| !["up", "on", "upon", "from", "down", "back", "near", "this", "that", "it"].contains(x));
+    ok.then(|| w.join(" "))
 }
 
 /// Ways out of drawing mode besides STOP: "get out of drawing mode", "exit drawing", "turn off drawing mode", "we're
@@ -217,6 +234,18 @@ mod tests {
         assert_eq!(cmd("Robin, stop"), None);
         assert_eq!(cmd("Robin, start a diagram box"), None);
         assert_eq!(parse(""), None);
+    }
+
+    #[test]
+    fn starts_the_way_people_ask() {
+        for t in ["Robin, drawing mode.", "Robin, let's draw", "Robin, can you draw something for me?", "Robin, open the whiteboard", "Robin, draw what I'm saying", "Robin, map this out please"] {
+            assert_eq!(cmd(t), start(None), "{t}");
+        }
+        assert_eq!(first_order("draw the checkout flow please"), Some("draw the checkout flow".into()));
+        assert_eq!(first_order("lets sketch a login page"), Some("sketch a login page".into()));
+        for t in ["draw up a contract", "draw this box bigger", "draw", "the draw is on friday"] {
+            assert_eq!(first_order(t), None, "{t}");
+        }
     }
 
     #[test]

@@ -6,8 +6,8 @@ import { Excalidraw, CaptureUpdateAction, restoreElements, serializeAsJSON } fro
 import '@excalidraw/excalidraw/index.css';
 import { layoutToFit } from './layout.js';
 import { buildElements, bounds, ids, isRobin, tween } from './scene.js';
-import { normalizeCallout, normalizeCode } from './code.js';
-import { Callout, CodePanel, panelCss } from './panel.jsx';
+import { normalizeCallout, normalizeCode, normalizePoint } from './code.js';
+import { Callout, CodePanel, Ring, panelCss } from './panel.jsx';
 
 const TWEEN_MS = 280;
 const SAVE_DEBOUNCE_MS = 800;
@@ -26,6 +26,7 @@ let setStatusView = () => {};
 const setStatus = (t) => { statusText = t; setStatusView(t); };
 // The callout and the code panel a lesson shows (App sets these).
 let showCallout = () => {};
+let showPoint = () => {};
 let showCode = () => {};
 
 let latest = null; // {rev, graph} not yet drawn
@@ -267,6 +268,12 @@ async function refit() {
   if (api && shown.size) api.updateScene({ appState: fitView([...shown.values()], true), captureUpdate: CaptureUpdateAction.NEVER });
 }
 
+/** The user asked for this node: when it is off screen, the whole drawing comes back into view. */
+function bringIntoView(node) {
+  const b = calloutBox(node);
+  if (b && (b.x < 0 || b.y < 0 || b.x + b.w > paneWidth() || b.y + b.h > window.innerHeight)) refit();
+}
+
 const openInEditor = (path, line) => send({ type: 'open_in_editor', path, line });
 
 function connect() {
@@ -289,6 +296,10 @@ function connect() {
       setStatus(m.text);
     } else if (m.type === 'callout') {
       showCallout(normalizeCallout(m));
+    } else if (m.type === 'point') {
+      const p = normalizePoint(m);
+      if (p?.show) bringIntoView(p.node);
+      showPoint(p);
     } else if (m.type === 'code') {
       const c = m.path === null ? null : normalizeCode(m);
       if (c || m.path === null) showCode(c);
@@ -310,8 +321,11 @@ function Status() {
   return <div className="robin-status" title="Robin">Robin · {s}</div>;
 }
 
+const clearPoint = () => showPoint(null);
+
 function App() {
   const [callout, setCallout] = useState(null);
+  const [point, setPoint] = useState(null);
   const [code, setCode] = useState(null);
   const codeOpen = code !== null;
   const wasOpen = useRef(false);
@@ -320,6 +334,7 @@ function App() {
   }, [codeOpen]);
   useEffect(() => {
     showCallout = setCallout;
+    showPoint = setPoint;
     showCode = setCode;
     const touched = () => { userViewAt = Date.now(); };
     // Scrolling the code is not moving the board.
@@ -359,6 +374,7 @@ function App() {
           }}
           renderTopRightUI={() => <Status />}
         />
+        <Ring point={point} boxOf={calloutBox} onDone={clearPoint} />
         <Callout callout={callout} boxOf={calloutBox} />
       </div>
       {code && <div id="robin-code"><CodePanel code={code} onOpen={openInEditor} /></div>}

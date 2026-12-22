@@ -101,6 +101,8 @@ struct Utt {
     /// for COMMIT_LATE_MS after it, the drawing already took the text as talk.
     talk_text: String,
     talk_se: Option<f64>,
+    /// The drawing took some of this utterance as talk.
+    talk_taken: bool,
     /// A question asked in the follow-up window without the wake word: it does not keep the window open.
     no_touch: bool,
     /// A partial of this utterance looked like a follow-up question (a screenshot may be waiting for it).
@@ -361,6 +363,13 @@ fn board_intent(cmd: &str, labels: &[String]) -> Option<BoardIntent> {
         return Some(BoardIntent::Clear);
     }
     let c = strip_lead(cmd);
+    // "Point at the gateway", "where is the orders database": about the board when they name a shape on it.
+    let points = ["point to ", "point at ", "point out ", "where is ", "where are ", "wheres "].iter().find_map(|p| c.strip_prefix(p));
+    if let Some(what) = points {
+        let ui = what.split_whitespace().any(|w| UI_NOUNS.contains(&w) || matches!(w, "screen" | "page"));
+        let that = c.starts_with("point") && REFS.contains(&what.trim());
+        return (!ui && (names_label_word(what, labels) || that)).then_some(BoardIntent::Draw);
+    }
     if SCREEN_QUESTIONS.iter().any(|q| c == *q || c.starts_with(&format!("{q} "))) {
         return None;
     }
@@ -708,6 +717,7 @@ impl Engine {
                 heard_label: None,
                 talk_text: String::new(),
                 talk_se: None,
+                talk_taken: false,
                 no_touch: false,
                 follow_guess: false,
                 talking: self.follow.is_talking(now),
@@ -1132,7 +1142,9 @@ impl Engine {
             }
         }
         // The drawing took this text as talk already (no final came in time): an order in it must not be drawn twice.
-        let late_talk = u.talk_se.is_some_and(|se| now + 100.0 >= se + crate::diagram::COMMIT_LATE_MS);
+        u.talk_taken |= u.talk_se.is_some_and(|se| now + 100.0 >= se + crate::diagram::COMMIT_LATE_MS)
+            || crate::diagram::settled_words(&u.talk_text).is_some();
+        let late_talk = u.talk_taken;
         if t.text != u.talk_text {
             u.talk_text = t.text.clone();
             u.talk_se = t.t_speech_end;
@@ -1268,6 +1280,11 @@ impl Engine {
                 // The text did not change and the speaker went quiet after it: that is the pause we wait for.
                 u.cand_se = t.t_speech_end;
             }
+            // "Robin, draw the checkout flow" outside drawing mode: open the board and draw that first.
+            let first_order = (woke || u.wake_follow) && t.is_final && !self.drawing && diagram.is_none() && !u.acted;
+            let first_order = if first_order { crate::diagram::trigger::first_order(&cmd) } else { None };
+            let diagram = diagram.or(first_order.is_some().then_some(crate::diagram::DiagramCmd::Start { topic: None }));
+            request = first_order;
             let is_diagram = diagram.is_some();
             if let (true, Some(c)) = (t.is_final, diagram) {
                 u.acted = true;
@@ -2999,6 +3016,50 @@ mod tests {
     }
 
     #[test]
+    fn a_first_draw_order_opens_the_board_and_is_drawn() {
+        let mut e = eng();
+        let partial = e.on_transcript(0.0, &tr(1, "Robin, draw the checkout", false, None, 0.0));
+        assert!(requests(&partial).is_empty() && !partial.iter().any(|x| matches!(x, Out::Diagram(_))));
+        let o = e.on_transcript(400.0, &tr(1, "Robin, draw the checkout flow.", true, Some(300.0), 400.0));
+        let start = o.iter().position(|x| *x == Out::Diagram(crate::diagram::DiagramCmd::Start { topic: None }));
+        let order = o.iter().position(|x| matches!(x, Out::DiagramRequest { .. }));
+        assert!(start.is_some() && start < order, "{o:?}");
+        assert_eq!(requests(&o), vec!["draw the checkout flow"]);
+        assert!(looks(&o).iter().all(|h| !matches!(h, crate::look::Hook::Ask { question: Some(_), .. })));
+        // without Robin's name it is talk
+        let o = eng().on_transcript(400.0, &tr(1, "Draw the checkout flow.", true, Some(300.0), 400.0));
+        assert!(requests(&o).is_empty());
+    }
+
+    #[test]
+    fn while_drawing_pointing_at_a_shape_goes_to_the_board() {
+        use crate::look::Hook;
+        let asks = |o: &[Out]| looks(o).iter().any(|h| matches!(h, Hook::Ask { question: Some(_), .. }));
+        for (text, board) in [
+            ("Robin, point at the gateway.", true), ("Robin, where is the orders database?", true), ("Robin, point at that.", true),
+            ("Robin, point at the login button.", false), ("Robin, where is the export menu?", false), ("Robin, point to the wifi icon.", false),
+        ] {
+            let mut e = eng();
+            e.set_drawing(true);
+            e.set_board_labels(&["API Gateway".into(), "Orders Database".into(), "Login Page".into()]);
+            let o = e.on_transcript(0.0, &tr(1, text, true, Some(0.0), 0.0));
+            assert_eq!((requests(&o).len() == 1, asks(&o)), (board, !board), "{text} {o:?}");
+        }
+    }
+
+    #[test]
+    fn an_order_the_drawing_took_in_part_is_not_drawn_twice() {
+        let mut e = eng();
+        e.set_drawing(true);
+        e.on_transcript(0.0, &tr(1, "Draw a square", false, Some(0.0), 0.0));
+        // after a pause the same utterance goes on
+        e.on_transcript(3000.0, &tr(1, "Draw a square and then", false, None, 3000.0));
+        let o = e.on_transcript(5000.0, &tr(1, "Draw a square and then a circle.", true, Some(4500.0), 5000.0));
+        assert!(requests(&o).is_empty(), "{o:?}");
+        assert!(!e.addressed(1), "the rest still reaches the drawing as talk");
+    }
+
+    #[test]
     fn restart_needs_the_wake_word_and_the_final_text() {
         let mut e = eng();
         let o = e.on_transcript(0.0, &tr(1, "Robin, restart", false, Some(0.0), 0.0));
@@ -3077,10 +3138,10 @@ mod tests {
             assert_eq!(requests(&o).len(), 1, "{text}: {o:?}");
             assert!(looks(&o).is_empty(), "{text}");
         }
-        // questions about the screen stay with Look
+        // a shape on the board is pointed at there; other questions about the screen stay with Look
         let o = e.on_transcript(300_000.0, &tr(20, "Robin, where is the Payments box?", true, Some(299_900.0), 300_000.0));
-        assert!(requests(&o).is_empty());
-        assert!(matches!(looks(&o)[..], [crate::look::Hook::Ask { question: Some(_), .. }]));
+        assert_eq!(requests(&o), vec!["where is the payments box"]);
+        assert!(looks(&o).is_empty());
         let o = e.on_transcript(320_000.0, &tr(21, "Robin, show me the export button.", true, Some(319_900.0), 320_000.0));
         assert!(requests(&o).is_empty());
         assert!(matches!(looks(&o)[..], [crate::look::Hook::Ask { question: Some(_), .. }]));

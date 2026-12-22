@@ -1,0 +1,6 @@
+[
+  "Robin, start a diagram.",
+  ["So let me explain how an order goes through the system because it came up last week", "the customer places the order in the web shop and the web shop sends it to the order service", "and the order service first checks the stock in the inventory database and if something is missing it goes to the back order queue", "otherwise it calls the payment gateway and once that is approved we tell the warehouse to pack it"],
+  ["now the part that is slow is really the payment gateway because it waits for the bank and the order service is blocked all that time so what we want is a payment queue between the order service and the payment gateway so that the order service can answer right away and then a worker reads from the payment queue and talks to the bank and when it is done it writes the result to the orders database and sends the customer an email", "any questions so far"],
+  "Robin, point at the payment gateway."
+]

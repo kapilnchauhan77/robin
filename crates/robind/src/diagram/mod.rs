@@ -7,6 +7,7 @@
 //! word counts and timings. Every change is saved to ~/Robin/boards/<date-time>.excalidraw.
 pub mod board;
 pub mod graph;
+mod point;
 pub mod session;
 pub mod trigger;
 
@@ -159,7 +160,9 @@ pub fn spawn(cfg: Config, out: UnboundedSender<Out>) -> Handle {
 // - a finished sentence (ends with . ? ! and not with "and", "the", ...) and 500 ms of quiet, or
 // - 25 words or more (BOUNDARY_WORDS), at once.
 // Speech that starts again before the boundary (a `voice` message from the app, or new words) holds the buffer
-// until that utterance ends, so "and" + "then the API" go together. Requests to Robin ("Robin, add a box called
+// until that utterance ends, so "and" + "then the API" go together. An utterance can also go on for minutes (the app
+// keeps it open over short pauses): its text is taken in parts, after a pause (COMMIT_LATE_MS), at a finished
+// sentence, or every LONG_WORDS words, and what comes later is the next part. Requests to Robin ("Robin, add a box called
 // Payments") go at once, after whatever was said before them.
 
 #[derive(Debug, Clone, PartialEq)]
@@ -188,6 +191,14 @@ pub const VOICE_HOLD_MS: f64 = 1500.0;
 pub const MAX_HOLD_MS: f64 = 6000.0;
 /// Without a final, an utterance's text counts as finished after this much quiet.
 pub const COMMIT_LATE_MS: f64 = 1500.0;
+/// An utterance still being spoken with this many words not sent yet is sent in part.
+pub const LONG_WORDS: usize = 30;
+/// The newest words of an utterance still being spoken stay back: the recogniser may still change them.
+const HOLD_BACK_WORDS: usize = 5;
+/// A finished sentence this long is sent while the speaker goes on.
+const SENTENCE_WORDS: usize = 8;
+/// How far the words already sent may have moved in a revised text.
+const REVISED_WORDS: usize = 4;
 
 #[derive(Debug)]
 struct Heard {
@@ -196,6 +207,44 @@ struct Heard {
     speech_end: Option<f64>,
     robin: bool,
     closed: bool,
+    /// The words of this utterance taken so far, normalised.
+    taken: Vec<String>,
+}
+
+/// Where the words after `taken` start in `text`. The recogniser may have changed the earlier words since they were
+/// taken, so the last ones are looked for near where they were.
+fn after_taken(text: &str, taken: &[String]) -> usize {
+    if taken.is_empty() {
+        return 0;
+    }
+    let words: Vec<(usize, String)> = text.split_whitespace().map(|w| (w.as_ptr() as usize - text.as_ptr() as usize + w.len(), normalize(w))).collect();
+    let n = taken.len();
+    let mut at = n.min(words.len());
+    'found: for k in (1..=n.min(3)).rev() {
+        let last = &taken[n - k..];
+        // One short word ("the") is found anywhere: only a longer one is looked for further away.
+        let reach = if k == 1 && last[0].len() < 4 { 1 } else { REVISED_WORDS };
+        for d in 0..=reach {
+            for e in [n + d, n.saturating_sub(d)] {
+                if e >= k && e <= words.len() && words[e - k..e].iter().map(|w| &w.1).eq(last) {
+                    at = e;
+                    break 'found;
+                }
+            }
+        }
+    }
+    if at == 0 { 0 } else { words[at - 1].0 }
+}
+
+/// How many words of an unfinished text can go now: up to its last finished sentence, or a long stretch without one.
+pub fn settled_words(rest: &str) -> Option<usize> {
+    let w: Vec<&str> = rest.split_whitespace().collect();
+    let limit = w.len().checked_sub(HOLD_BACK_WORDS)?;
+    if let Some(n) = (SENTENCE_WORDS..=limit).rev().find(|&n| ends_sentence(w[n - 1])) {
+        return Some(n);
+    }
+    // No sentence end: stop on a word that can end a phrase, when one is near.
+    (w.len() >= LONG_WORDS).then(|| (limit - HOLD_BACK_WORDS..=limit).rev().find(|&n| !ends_open(w[n - 1])).unwrap_or(limit))
 }
 
 /// Turns transcript messages into pieces. Utterances for Robin (wake word, or a command the engine ran) are never
@@ -211,6 +260,9 @@ pub struct Tracker {
     buf_first_end: Option<f64>,
     /// The speaker started talking again at this time (from the app's `voice` message).
     voice: Option<f64>,
+    /// Words of finished talk, and words of talk handed on. The audit shows both, so lost talk is seen.
+    pub heard_words: usize,
+    pub sent_words: usize,
 }
 
 fn norm_words(s: &str) -> Vec<String> {
@@ -270,20 +322,39 @@ impl Tracker {
         let speech_end = self.buf_end.take();
         self.buf_first_end = None;
         self.voice = None;
+        self.sent_words += words;
         Some(Piece { text, speech_end, words, request: false })
     }
 
-    /// The current utterance ended: its text joins the buffer.
+    /// The current utterance ended: the rest of its text joins the buffer.
     fn close_cur(&mut self, now: f64) {
-        let Some(h) = self.cur.as_mut() else { return };
-        if h.closed {
+        if self.cur.as_ref().is_none_or(|h| h.closed) {
             return;
         }
+        self.take(now, None);
+        let h = self.cur.as_mut().unwrap();
         h.closed = true;
+        self.heard_words += h.taken.len();
+    }
+
+    /// The part of the current utterance not taken yet joins the buffer: its first `words` words, or all of it.
+    fn take(&mut self, now: f64, words: Option<usize>) {
+        let Some(h) = self.cur.as_mut() else { return };
         // Said to Robin: only the talk before the wake word is talk ("The API writes to Postgres. Robin, add that.").
-        let text = if h.robin { split_wake(&h.text).map(|(pre, _)| pre).unwrap_or_default() } else { h.text.trim().to_string() };
+        let all = if h.robin { split_wake(&h.text).map(|(pre, _)| pre).unwrap_or_default() } else { h.text.trim().to_string() };
+        let from = after_taken(&all, &h.taken);
+        let rest = all[from..].trim();
+        let text = match words {
+            Some(n) => rest.split_whitespace().take(n).collect::<Vec<_>>().join(" "),
+            None => rest.to_string(),
+        };
+        if text.is_empty() {
+            return;
+        }
+        h.taken = all[..from].split_whitespace().chain(text.split_whitespace()).map(normalize).collect();
         // A filler alone is dropped. After other words it stays: "and" joins the sentence it continues.
-        if text.is_empty() || (is_filler(&text) && self.buf.is_empty()) {
+        if is_filler(&text) && self.buf.is_empty() {
+            self.sent_words += text.split_whitespace().count();
             return;
         }
         let end = h.speech_end.unwrap_or(now);
@@ -294,9 +365,17 @@ impl Tracker {
         self.voice = None;
     }
 
-    /// An utterance is still being spoken (words came, no final yet).
+    /// The words of an utterance still being spoken that were not taken yet.
+    fn open_text(&self) -> &str {
+        match &self.cur {
+            Some(h) if !h.closed && !h.robin => h.text[after_taken(&h.text, &h.taken)..].trim(),
+            _ => "",
+        }
+    }
+
+    /// An utterance is still being spoken (words came that are not taken yet, no final).
     fn talking(&self) -> bool {
-        self.cur.as_ref().is_some_and(|h| !h.closed && !h.robin && !h.text.trim().is_empty())
+        !self.open_text().is_empty()
     }
 
     pub fn on_transcript(&mut self, now: f64, t: &Transcript, robin: bool) -> Vec<Piece> {
@@ -307,7 +386,7 @@ impl Tracker {
         self.max_id = Some(t.utterance);
         if self.cur.as_ref().map(|h| h.id) != Some(t.utterance) {
             self.close_cur(now);
-            self.cur = Some(Heard { id: t.utterance, text: String::new(), speech_end: None, robin: false, closed: false });
+            self.cur = Some(Heard { id: t.utterance, text: String::new(), speech_end: None, robin: false, closed: false, taken: Vec::new() });
         }
         let h = self.cur.as_mut().unwrap();
         if h.closed {
@@ -340,6 +419,10 @@ impl Tracker {
             if self.buf_words() >= BOUNDARY_WORDS {
                 out.extend(self.flush());
             }
+        } else if let Some(n) = settled_words(self.open_text()) {
+            // Someone explaining does not stop for the drawing: what is settled goes while they talk.
+            self.take(now, Some(n));
+            out.extend(self.flush());
         }
         out
     }
@@ -392,7 +475,7 @@ impl Tracker {
     /// When the buffer may be sent (or an unfinished utterance closed).
     pub fn deadline(&self) -> Option<f64> {
         let late = match &self.cur {
-            Some(h) if !h.closed && !h.robin => h.speech_end.map(|se| se + COMMIT_LATE_MS),
+            Some(h) if self.talking() => h.speech_end.map(|se| se + COMMIT_LATE_MS),
             _ => None,
         };
         let Some(end) = self.buf_end else { return late };
@@ -409,11 +492,10 @@ impl Tracker {
 
     pub fn tick(&mut self, now: f64) -> Vec<Piece> {
         let due = |t: f64| now + 0.5 >= t;
-        // Quiet for long without a final: the recogniser missed the end. Take its text as finished.
-        if let Some(h) = &self.cur {
-            if !h.closed && !h.robin && h.speech_end.is_some_and(|se| due(se + COMMIT_LATE_MS)) {
-                self.close_cur(now);
-            }
+        // Quiet for long without a final: a pause, or the recogniser missed the end. Take the text so far. The
+        // utterance stays open: more words of it may come.
+        if self.talking() && self.cur.as_ref().and_then(|h| h.speech_end).is_some_and(|se| due(se + COMMIT_LATE_MS)) {
+            self.take(now, None);
         }
         let Some(end) = self.buf_end else { return Vec::new() };
         let capped = due(self.buf_first_end.unwrap_or(end) + MAX_HOLD_MS);
@@ -580,6 +662,10 @@ struct Active {
     stopping: Option<f64>,
     /// A lesson's board (teach.rs): no model session, no talk, not saved, not drawing mode.
     lesson: bool,
+    /// The text the ring on the board was last placed from.
+    pointed_text: String,
+    /// Orders to point answered without the model.
+    pointed: u32,
 }
 
 impl Active {
@@ -597,6 +683,8 @@ impl Active {
             last_speech: now,
             recent: VecDeque::new(),
             notes: Vec::new(),
+            pointed_text: String::new(),
+            pointed: 0,
             lines: LineBuf::default(),
             url,
             page_check_at: Some(now + PAGE_WAIT_MS),
@@ -1017,8 +1105,36 @@ impl Ctl {
             eprintln!("robind: [debug] request {text:?}");
         }
         st.last_speech = now_ms();
+        if let Some(ids) = point::asked(text, &st.graph.nodes) {
+            self.point_at(ids, speech_end);
+            return;
+        }
         let pieces = st.tracker.request(text, speech_end);
         self.enqueue(pieces).await;
+    }
+
+    /// "Robin, point at the gateway": the shapes are on the board, so they light up now, without a model turn.
+    fn point_at(&mut self, ids: Vec<String>, speech_end: Option<f64>) {
+        let now = now_ms();
+        let Some(st) = self.st.as_mut() else { return };
+        st.pointed += 1;
+        st.notes.push(format!("Highlighted now, as asked: {}", ids.join(", ")));
+        let first = ids[0].clone();
+        if st.graph.apply(&graph::Op::Highlight { ids }).unwrap_or(false) {
+            self.push_graph();
+            self.save.mark(now);
+        }
+        self.ring(&first, true);
+        eprintln!("robind: diagram pointed ms={}", audit::diff(speech_end, Some(now)));
+        let label = self.resting_label();
+        self.presence(PresenceState::Drawing, Some(&label));
+    }
+
+    /// The ring around one shape. The page takes it off by itself. `show`: bring the shape into view.
+    fn ring(&self, node: &str, show: bool) {
+        if let Some(b) = &self.board {
+            b.broadcast(json!({"type": "point", "node": node, "show": show}).to_string(), false);
+        }
     }
 
     /// Opens the board in the default browser. robind opens it itself: the app only opens https links.
@@ -1159,6 +1275,7 @@ impl Ctl {
             "t": now, "kind": "diagram_end", "reason": reason, "error": error,
             "turns": st.turns, "skipped": st.skipped, "sessions": st.sessions,
             "nodes": st.graph.nodes.len(), "edges": st.graph.edges.len(), "groups": st.graph.groups.len(),
+            "heard_words": st.tracker.heard_words, "sent_words": st.tracker.sent_words, "pointed": st.pointed,
             "ms_total": audit::diff(Some(st.started), Some(now)),
         }));
         if let Some(e) = error {
@@ -1220,6 +1337,13 @@ impl Ctl {
             eprintln!("robind: [debug] heard u{} final={} robin={robin} quiet={:?} {:?}", t.utterance, t.is_final, t.t_speech_end.map(|x| (now - x).round()), t.text);
         }
         let pieces = st.tracker.on_transcript(now, t, robin);
+        // The ring follows what is being explained, on every partial text: no model turn could keep up.
+        if !robin && st.pointed_text != t.text {
+            st.pointed_text.clone_from(&t.text);
+            if let Some(id) = point::talked_about(&t.text, &st.graph.nodes) {
+                self.ring(&id, false);
+            }
+        }
         self.enqueue(pieces).await;
     }
 
@@ -1878,6 +2002,68 @@ mod tests {
         assert_eq!(texts(&k.tick(COMMIT_LATE_MS)), vec!["Add a Redis cache."]);
         assert!(k.tick(COMMIT_LATE_MS * 3.0).is_empty());
         assert!(k.on_transcript(5000.0, &tr(1, "Add a Redis cache.", true, Some(0.0)), false).is_empty());
+    }
+
+    /// `n` numbered words: "w1 w2 ...".
+    fn run_of(from: usize, to: usize) -> String {
+        (from..=to).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn talk_after_a_pause_in_one_utterance_is_not_lost() {
+        // The meeting of 22 Dec: 27 words, a pause longer than COMMIT_LATE_MS, then the same utterance grew to 73.
+        let mut k = Tracker::new();
+        k.on_transcript(0.0, &tr(1, &run_of(1, 27), false, Some(0.0)), false);
+        let mut got = k.tick(COMMIT_LATE_MS);
+        assert_eq!(texts(&got), vec![run_of(1, 27)]);
+        assert_eq!(k.deadline(), None, "nothing left to wait for");
+        assert!(k.on_transcript(1600.0, &tr(1, &run_of(1, 27), false, None), false).is_empty());
+        got.extend(k.on_transcript(2000.0, &tr(1, &run_of(1, 40), false, None), false));
+        got.extend(k.on_transcript(9000.0, &tr(1, &run_of(1, 73), true, Some(8800.0)), false));
+        got.extend(k.tick(20_000.0));
+        assert_eq!(texts(&got).join(" "), run_of(1, 73));
+        assert_eq!((k.heard_words, k.sent_words), (73, 73));
+    }
+
+    #[test]
+    fn a_revised_text_repeats_nothing_and_loses_nothing() {
+        let mut k = Tracker::new();
+        k.on_transcript(0.0, &tr(1, "the web app calls the a p i gateway", false, Some(0.0)), false);
+        assert_eq!(texts(&k.tick(1500.0)), vec!["the web app calls the a p i gateway"]);
+        // two words fewer, and punctuation
+        k.on_transcript(4000.0, &tr(1, "The web app calls the API gateway, and it writes to Postgres.", true, Some(3500.0)), false);
+        assert_eq!(texts(&k.tick(4400.0)), vec!["and it writes to Postgres."]);
+        // a final with nothing new sends nothing
+        k.on_transcript(5000.0, &tr(2, "orders go to the queue", false, Some(5000.0)), false);
+        assert_eq!(k.tick(6500.0).len(), 1);
+        assert!(k.on_transcript(7000.0, &tr(2, "Orders go to the queue.", true, Some(5000.0)), false).is_empty());
+        assert!(k.tick(20_000.0).is_empty());
+    }
+
+    #[test]
+    fn long_talk_is_sent_while_it_goes_on() {
+        let mut k = Tracker::new();
+        assert!(k.on_transcript(0.0, &tr(1, &run_of(1, 29), false, None), false).is_empty());
+        let p = k.on_transcript(100.0, &tr(1, &run_of(1, 30), false, None), false);
+        assert_eq!(texts(&p), vec![run_of(1, 25)]);
+        // a finished sentence goes as soon as the speaker is well into the next
+        let mut k = Tracker::new();
+        let s = "The web app sends every order to the API.";
+        assert!(k.on_transcript(0.0, &tr(1, &format!("{s} Then the API checks"), false, None), false).is_empty());
+        let p = k.on_transcript(100.0, &tr(1, &format!("{s} Then the API checks the"), false, None), false);
+        assert_eq!(texts(&p), vec![s]);
+        let mut p = k.on_transcript(3000.0, &tr(1, &format!("{s} Then the API checks the stock."), true, Some(2900.0)), false);
+        p.extend(k.tick(3400.0));
+        assert_eq!(texts(&p), vec!["Then the API checks the stock."]);
+    }
+
+    #[test]
+    fn a_request_in_an_utterance_sent_in_part_repeats_no_talk() {
+        let mut k = Tracker::new();
+        k.on_transcript(0.0, &tr(1, "The API writes to the orders database.", false, Some(0.0)), false);
+        assert_eq!(k.tick(1500.0).len(), 1);
+        k.on_transcript(3000.0, &tr(1, "The API writes to the orders database. Robin, highlight the API.", true, Some(2900.0)), true);
+        assert!(k.tick(20_000.0).is_empty());
     }
 
     #[test]

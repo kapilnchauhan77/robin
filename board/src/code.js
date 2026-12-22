@@ -17,6 +17,11 @@ export function normalizeCallout(m) {
   return typeof m.node === 'string' && m.node && text ? { node: m.node, text } : null;
 }
 
+/** `{"type":"point","node","show"}` -> {node, show}, or null when it names no node. */
+export function normalizePoint(m) {
+  return typeof m.node === 'string' && m.node ? { node: m.node, show: m.show === true } : null;
+}
+
 /**
  * `{"type":"code",...}` -> what the panel draws, or null when the message is unusable. Focus and notes are line
  * numbers of the file (the numbers the panel shows); a note on a line that is not shown is dropped.

@@ -1,7 +1,7 @@
 //! One warm, streaming `claude -p` process on the user's subscription. Each turn goes in as a stream-json user
 //! message. Text deltas come back as events, tagged with the session number.
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -190,23 +190,7 @@ pub fn user_message(text: &str) -> String {
     json!({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": text}]}}).to_string() + "\n"
 }
 
-/// Finds the `claude` CLI: $ROBIN_CLAUDE, the usual install places, then PATH.
-pub fn find_claude() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("ROBIN_CLAUDE") {
-        return Some(PathBuf::from(p));
-    }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    let mut cands = vec![
-        home.join(".local/bin/claude"),
-        home.join(".claude/local/claude"),
-        PathBuf::from("/opt/homebrew/bin/claude"),
-        PathBuf::from("/usr/local/bin/claude"),
-    ];
-    if let Some(path) = std::env::var_os("PATH") {
-        cands.extend(std::env::split_paths(&path).map(|d| d.join("claude")));
-    }
-    cands.into_iter().find(|p| p.is_file())
-}
+pub use crate::brain::find_claude;
 
 pub struct Session {
     pub id: u64,
@@ -239,9 +223,7 @@ impl Session {
         // Haiku sometimes thinks before a correction, which adds 0.5 to 1.5 s to that turn. Small graph edits do
         // not need it: with thinking off, first tokens stay under about 0.75 s.
         cmd.env("MAX_THINKING_TOKENS", "0");
-        let home = std::env::var("HOME").unwrap_or_default();
-        let path = std::env::var("PATH").unwrap_or_default();
-        cmd.env("PATH", format!("{path}:{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"));
+        cmd.env("PATH", crate::brain::claude_path(claude));
         let mut child = cmd.spawn()?;
         let stdin = child.stdin.take().ok_or_else(|| std::io::Error::other("no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| std::io::Error::other("no stdout"))?;
@@ -356,6 +338,23 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    /// An npm `claude` is a script, and its `node` may be only in its own folder.
+    #[tokio::test]
+    async fn a_claude_script_finds_the_interpreter_next_to_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let reply = r#"{"type":"result","is_error":false}"#;
+        for (name, body) in [("claude", "#!/usr/bin/env robin-test-node\n".to_string()), ("robin-test-node", format!("#!/bin/sh\necho '{reply}'\n"))] {
+            std::fs::write(d.path().join(name), body).unwrap();
+            std::fs::set_permissions(d.path().join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _s = Session::spawn(1, &d.path().join("claude"), "m", d.path(), tx).unwrap();
+        let (_, ev) = rx.recv().await.unwrap();
+        assert!(matches!(ev, Event::Result { is_error: false, .. }), "{ev:?}");
+    }
 
     #[tokio::test]
     async fn a_codex_session_reports_its_account_and_streams_each_reply() {

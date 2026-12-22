@@ -379,7 +379,7 @@ pub const OFFLINE_RETRIES: u32 = 2;
 
 /// The PATH `claude` gets: its own folder, Robin's PATH, then the usual places. An npm `claude` is a node script, and
 /// an app opened from Finder has a PATH without node.
-fn claude_path(claude: &Path) -> String {
+pub(crate) fn claude_path(claude: &Path) -> String {
     let dir = claude.parent().map(|d| d.display().to_string()).unwrap_or_default();
     let home = std::env::var("HOME").unwrap_or_default();
     let path = std::env::var("PATH").unwrap_or_default();

@@ -100,7 +100,7 @@ struct Order {
     /// Not complete: a pause must be longer to end it.
     slow: bool,
     state: State,
-    /// How the engine hears it, when it was said in a way only this file knows: "um Robin, uh stop drawing, yeah".
+    /// How the engine hears it, when it was said in a way only this file knows: "uh Robin, um stop the drawing".
     say: Option<String>,
 }
 
@@ -1806,7 +1806,7 @@ mod tests {
             (true, Asks, "Robin, there should be an arrow from the shop to shipping.| It is slow today."),
             (true, Asks, "Robin, we also need a node called Shipping.| It is slow today."),
             // Politeness and fillers before a stop, and a goodbye, a reason or the name after it.
-            (true, Stops, "The queue feeds the workers. ^um Robin, uh stop drawing.| Next is hiring."),
+            (true, Stops, "The queue feeds the workers. ^uh Robin, um stop the drawing.| Next is hiring."),
             (true, Stops, "^okay so robin please stop the diagram"),
             (true, Stops, "^Robin, I think we are done with the drawing,| yeah. Next is hiring."),
             (true, Stops, "^robin alright that's enough you can end the diagram now"),

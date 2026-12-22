@@ -278,6 +278,14 @@ pub fn looks_like_guide(path: &str, head: &str) -> bool {
     matches!(ext.as_str(), "md" | "markdown" | "json") && (name.contains("guide") || head.contains("robin-guide") || head.contains("robin_guide"))
 }
 
+/// The title of a guide that may not parse.
+fn title_of(text: &str) -> Option<String> {
+    if text.trim_start().starts_with('{') {
+        return serde_json::from_str::<Value>(text).ok()?["title"].as_str().map(|t| t.trim().to_string());
+    }
+    text.lines().find_map(|l| l.trim().strip_prefix("# ").or_else(|| l.trim().strip_prefix("title:"))).map(|t| t.trim().to_string())
+}
+
 // MARK: phrases
 
 /// "Robin, run this demo" and close variants.
@@ -382,6 +390,8 @@ struct Run {
 pub struct Guides {
     /// The most recent guide given (dropped, or from `robin-guide`).
     latest: Option<Guide>,
+    /// The file the latest guide was dropped as.
+    latest_path: Option<String>,
     run: Option<Run>,
     /// The Run card on screen: its id, when it showed and the id of the guide it offers.
     offer: Option<(String, f64, String)>,
@@ -432,7 +442,7 @@ fn reason(why: &str) -> &'static str {
 
 impl Guides {
     pub fn new() -> Self {
-        Guides { latest: None, run: None, offer: None, queued: None, hold_until: 0.0, eval: false, next: 0, last_esc: None }
+        Guides { latest: None, latest_path: None, run: None, offer: None, queued: None, hold_until: 0.0, eval: false, next: 0, last_esc: None }
     }
 
     /// Eval mode (ROBIN_EVAL=1): guides from the socket are refused and a dropped guide shows no card.
@@ -506,6 +516,29 @@ impl Guides {
         out
     }
 
+    /// The demo guide in a drop of `files` (path and text): the first that parses, else why it is refused. A file that
+    /// only has "guide" in its name (brand-guide.md) and does not parse is no demo guide: None. One is meant as a demo
+    /// guide with the marker, a name that says demo, or the path or title of the latest guide.
+    pub fn dropped(&mut self, files: &[(String, String)]) -> Option<Result<Guide, String>> {
+        let mut refused = None;
+        for (path, text) in files.iter().filter(|(p, t)| looks_like_guide(p, t)) {
+            match parse(text) {
+                Ok(g) => {
+                    self.latest_path = Some(path.clone());
+                    return Some(Ok(g));
+                }
+                Err(e) => {
+                    let name = std::path::Path::new(path).file_stem().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
+                    let same = self.latest.as_ref().is_some_and(|g| self.latest_path.as_ref() == Some(path) || title_of(text).is_some_and(|t| t == g.title));
+                    if !name.contains("guide") || name.contains("demo") || same || looks_like_guide("x.md", text) {
+                        refused.get_or_insert(e);
+                    }
+                }
+            }
+        }
+        refused.map(Err)
+    }
+
     /// A dropped guide could not be read: says why (parse errors never quote the guide). "Run the demo" then has no guide,
     /// rather than the one before.
     pub fn refuse(&mut self, why: &str) -> Vec<Out> {
@@ -557,6 +590,7 @@ impl Guides {
         }
         match parse(text) {
             Ok(g) => {
+                self.latest_path = None;
                 let ans = json!({"type": "guide_ok", "id": g.id, "title": g.title, "steps": g.steps.len(), "asked": run});
                 (ans, self.load(now, g, run, busy))
             }
@@ -1114,6 +1148,26 @@ mod tests {
         assert_eq!(cards(&o), vec!["That guide was not loaded: line 3: not a step, say, highlight or wait"]);
         assert!(gd.show_queued(1.0, false).is_empty(), "the old guide's Run card is gone");
         assert!(goal(&gd.on_hook(2.0, &Hook::Run, false, "h1")).is_none());
+    }
+
+    #[test]
+    fn a_drop_takes_the_file_that_parses_and_refuses_only_a_demo_guide() {
+        let good = "# Tour\n1. Click A\n";
+        let bad = "# House style\n1. Be brief\nUse short words.\n";
+        let drop = |gd: &mut Guides, files: &[(&str, &str)]| gd.dropped(&files.iter().map(|(p, t)| (p.to_string(), t.to_string())).collect::<Vec<_>>());
+        let mut gd = Guides::new();
+        let g = drop(&mut gd, &[("/x/style-guide.md", bad), ("/x/tour-guide.md", good)]).unwrap().unwrap();
+        assert_eq!(g.title, "Tour");
+        gd.load(0.0, g, false, false);
+        // Another kind of guide is left alone.
+        assert!(drop(&mut gd, &[("/x/brand-guide.md", bad)]).is_none());
+        assert!(drop(&mut gd, &[("/x/notes.md", bad)]).is_none());
+        // The same file or title edited into a mistake, a marked one, one named demo, one too large.
+        let marked = format!("---\nrobin-guide: 1\n---\n{bad}");
+        let large = format!("---\nrobin-guide: 1\n---\n{}", "x".repeat(MAX_BYTES));
+        for (p, t) in [("/x/tour-guide.md", bad), ("/y/a-guide.md", "# Tour\n1. Click A\nx\n"), ("/x/t.md", &marked), ("/x/demo-guide.md", bad), ("/x/t.md", &large)] {
+            assert!(matches!(drop(&mut gd, &[(p, t)]), Some(Err(_))), "{p}");
+        }
     }
 
     #[test]

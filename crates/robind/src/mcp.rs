@@ -22,7 +22,7 @@ pub const IDLE_STOP: Duration = Duration::from_secs(600);
 pub const RESULT_CAP: usize = 8 * 1024;
 /// A server that did not list its tools is asked again after this long.
 const LIST_RETRY: Duration = Duration::from_secs(60);
-/// Tool schemas in one planner message. Tools past it are listed by name and a short description.
+/// Full tool entries in one planner message. Tools past it have a short description and their argument names only.
 const VIEW_CAP: usize = 12 * 1024;
 const SHORT_DESC: usize = 80;
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -105,6 +105,25 @@ pub struct ToolInfo {
 /// `readOnlyHint`). Otherwise `read` when `readOnlyHint` is set, `delete` on `destructiveHint`, else `write`. Names are split on `_`, `-`, spaces and camelCase.
 pub fn classify(name: &str, annotations: Option<&Value>) -> ToolRisk {
     let hint = |k: &str| annotations.and_then(|a| a.get(k)).and_then(|v| v.as_bool()).unwrap_or(false);
+    let words = name_words(name);
+    let any = |set: &[&str]| words.iter().any(|w| set.contains(&w.as_str()));
+    let name_delete = any(&["delete", "remove", "trash", "destroy", "erase", "drop", "purge", "clear"]);
+    let name_send = any(&["send", "post", "publish", "reply", "forward", "email", "tweet", "broadcast", "notify", "pay", "purchase", "buy", "transfer"]);
+    if name_delete {
+        ToolRisk::Delete
+    } else if name_send {
+        ToolRisk::Send
+    } else if hint("readOnlyHint") {
+        ToolRisk::Read
+    } else if hint("destructiveHint") {
+        ToolRisk::Delete
+    } else {
+        ToolRisk::Write
+    }
+}
+
+/// The words of a tool name, lower case: `send_mail`, `send-mail` and `sendMail` are "send", "mail".
+fn name_words(name: &str) -> Vec<String> {
     let mut words: Vec<String> = Vec::new();
     let mut cur = String::new();
     for c in name.chars() {
@@ -122,20 +141,24 @@ pub fn classify(name: &str, annotations: Option<&Value>) -> ToolRisk {
     if !cur.is_empty() {
         words.push(cur.to_lowercase());
     }
-    let any = |set: &[&str]| words.iter().any(|w| set.contains(&w.as_str()));
-    let name_delete = any(&["delete", "remove", "trash", "destroy", "erase", "drop", "purge", "clear"]);
-    let name_send = any(&["send", "post", "publish", "reply", "forward", "email", "tweet", "broadcast", "notify", "pay", "purchase", "buy", "transfer"]);
-    if name_delete {
-        ToolRisk::Delete
-    } else if name_send {
-        ToolRisk::Send
-    } else if hint("readOnlyHint") {
-        ToolRisk::Read
-    } else if hint("destructiveHint") {
-        ToolRisk::Delete
-    } else {
-        ToolRisk::Write
-    }
+    words
+}
+
+/// The tool name says it moves money. Whole words only: a webhook payload is no payment, nor is a transferred issue.
+pub fn moves_money(name: &str) -> bool {
+    const READS: &[&str] = &["list", "get", "search", "find", "read", "fetch", "show", "count"];
+    const THINGS: &[&str] = &[
+        "issue", "issues", "repo", "repository", "ownership", "owner", "project", "file", "files", "document", "data", "call", "chat", "ticket",
+        "conversation", "task", "domain",
+    ];
+    let w = name_words(name);
+    let reads = w.first().is_some_and(|f| READS.contains(&f.as_str()));
+    w.iter().enumerate().any(|(i, x)| match x.as_str() {
+        "pay" | "purchase" | "buy" => true,
+        "payment" | "payments" => !reads,
+        "transfer" => !reads && !w.get(i + 1).is_some_and(|n| THINGS.contains(&n.as_str())),
+        _ => false,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -515,16 +538,34 @@ impl Hub {
     }
 }
 
-/// A schema as the planner needs it: property names, types, enums and what is required, without the prose.
+/// How many `$ref`s inside each other [`slim`] follows.
+const MAX_REFS: usize = 4;
+
+/// A schema as the planner needs it: property names, types, enums and what is required, without the prose. Local
+/// `$ref`s are replaced by what they point at.
 fn slim(schema: &Value) -> Value {
+    slim_in(schema, schema, &mut vec![])
+}
+
+/// `refs`: the `$ref`s being followed. One inside itself, or one too deep, ends as `{}`.
+fn slim_in<'a>(root: &'a Value, schema: &'a Value, refs: &mut Vec<&'a str>) -> Value {
     let Some(o) = schema.as_object() else { return schema.clone() };
     let mut out = serde_json::Map::new();
+    if let Some(r) = o.get("$ref").and_then(Value::as_str) {
+        if let Some(target) = r.strip_prefix('#').and_then(|p| root.pointer(p)).filter(|_| refs.len() < MAX_REFS && !refs.contains(&r)) {
+            refs.push(r);
+            if let Value::Object(t) = slim_in(root, target, refs) {
+                out = t;
+            }
+            refs.pop();
+        }
+    }
     for (k, v) in o {
         let v = match k.as_str() {
             "type" | "enum" | "const" | "required" => v.clone(),
-            "items" => slim(v),
-            "properties" => Value::Object(v.as_object().into_iter().flatten().map(|(n, p)| (n.clone(), slim(p))).collect()),
-            "anyOf" | "oneOf" | "allOf" => Value::Array(v.as_array().into_iter().flatten().map(slim).collect()),
+            "items" => slim_in(root, v, refs),
+            "properties" => Value::Object(v.as_object().into_iter().flatten().map(|(n, p)| (n.clone(), slim_in(root, p, refs))).collect()),
+            "anyOf" | "oneOf" | "allOf" => Value::Array(v.as_array().into_iter().flatten().map(|x| slim_in(root, x, refs)).collect()),
             _ => continue,
         };
         out.insert(k.clone(), v);
@@ -532,24 +573,74 @@ fn slim(schema: &Value) -> Value {
     Value::Object(out)
 }
 
-/// The tool list as the planner sees it: name, description and schema, each trimmed. Every plan carries it, so past
-/// [`VIEW_CAP`] a tool has only its name, risk and a short description.
-pub fn planner_view(tools: &[ToolInfo], desc_cap: usize) -> Value {
-    let mut size = 0;
-    Value::Array(
-        tools
-            .iter()
-            .map(|t| {
-                let full = json!({"server": t.server, "name": t.name, "description": truncate_bytes(&t.description, desc_cap), "risk": t.risk.as_str(), "schema": slim(&t.schema)});
-                let len = full.to_string().len();
-                if size + len <= VIEW_CAP {
-                    size += len;
-                    return full;
+/// A slim schema cut to what a call cannot do without: the required arguments with their types, and the names of the
+/// others under `optional`.
+fn brief(slim: &Value) -> Value {
+    let Some(o) = slim.as_object() else { return slim.clone() };
+    let required: Vec<&str> = o.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+    let mut out = serde_json::Map::new();
+    for (k, v) in o {
+        let v = match k.as_str() {
+            "type" | "const" | "required" => v.clone(),
+            "enum" if !o.contains_key("type") => v.clone(),
+            "items" => brief(v),
+            "anyOf" | "oneOf" | "allOf" => Value::Array(v.as_array().into_iter().flatten().map(brief).collect()),
+            "properties" => {
+                let (need, rest): (Vec<_>, Vec<_>) = v.as_object().into_iter().flatten().partition(|(n, _)| required.contains(&n.as_str()));
+                if !rest.is_empty() {
+                    out.insert("optional".into(), rest.into_iter().map(|(n, _)| n.as_str()).collect());
                 }
-                json!({"server": t.server, "name": t.name, "description": truncate_bytes(&t.description, desc_cap.min(SHORT_DESC)), "risk": t.risk.as_str()})
-            })
-            .collect(),
-    )
+                if need.is_empty() {
+                    continue;
+                }
+                Value::Object(need.into_iter().map(|(n, p)| (n.clone(), brief(p))).collect())
+            }
+            _ => continue,
+        };
+        out.insert(k.clone(), v);
+    }
+    Value::Object(out)
+}
+
+/// Lower-case words of `text` for [`relevance`], without a plural "s" and without the short and common ones.
+fn topic_words(text: &str) -> std::collections::HashSet<String> {
+    const COMMON: &[&str] = &["the", "and", "for", "with", "from", "that", "thi", "you", "please", "robin", "can", "into", "all", "tool"];
+    name_words(text).into_iter().map(|w| w.strip_suffix('s').map(str::to_string).unwrap_or(w)).filter(|w| w.chars().count() > 2 && !COMMON.contains(&w.as_str())).collect()
+}
+
+/// How well a tool fits the goal: its server counts most, then its name, then its description.
+fn relevance(t: &ToolInfo, goal: &std::collections::HashSet<String>) -> usize {
+    let hits = |s: &str| topic_words(s).intersection(goal).count();
+    if goal.is_empty() {
+        return 0;
+    }
+    8 * hits(&t.server) + 4 * hits(&t.name) + hits(&t.description).min(3)
+}
+
+/// The tool list as the planner sees it: name, description and schema, each trimmed. Every plan carries it, so only
+/// [`VIEW_CAP`] of it is in full, for the tools that fit `goal` best. The others have a short description and their
+/// [`brief`] schema.
+pub fn planner_view(tools: &[ToolInfo], desc_cap: usize, goal: &str) -> Value {
+    let goal = topic_words(goal);
+    let mut order: Vec<usize> = (0..tools.len()).collect();
+    order.sort_by_cached_key(|&i| std::cmp::Reverse(relevance(&tools[i], &goal)));
+    let mut size = 0;
+    let mut view = vec![Value::Null; tools.len()];
+    for i in order {
+        let t = &tools[i];
+        let entry = |cap: usize, schema: Value| json!({"server": t.server, "name": t.name, "description": truncate_bytes(&t.description, cap), "risk": t.risk.as_str(), "schema": schema});
+        let schema = slim(&t.schema);
+        let short = brief(&schema);
+        let full = entry(desc_cap, schema);
+        let len = full.to_string().len();
+        view[i] = if size + len <= VIEW_CAP {
+            size += len;
+            full
+        } else {
+            entry(desc_cap.min(SHORT_DESC), short)
+        };
+    }
+    Value::Array(view)
 }
 
 #[cfg(test)]
@@ -636,7 +727,7 @@ mod tests {
         assert_eq!(by("echo").schema["type"], "object");
         assert_eq!(hub.running().await, vec!["fake"]);
         assert_eq!(starts(&cf), 1);
-        let v = planner_view(&tools, 20);
+        let v = planner_view(&tools, 20, "");
         assert_eq!(v.as_array().unwrap().len(), tools.len());
     }
 
@@ -808,16 +899,60 @@ mod tests {
             risk: ToolRisk::Write,
         };
         assert_eq!(
-            planner_view(&[tool(0)], 300)[0]["schema"],
+            planner_view(&[tool(0)], 300, "")[0]["schema"],
             json!({"type": "object", "required": ["description"], "properties": {
                 "description": {"type": "string"}, "state": {"enum": ["open", "closed"]}, "labels": {"type": "array", "items": {"type": "string"}},
             }})
         );
-        let v = planner_view(&(0..100).map(tool).collect::<Vec<_>>(), 300);
+        let v = planner_view(&(0..100).map(tool).collect::<Vec<_>>(), 300, "");
         let last = &v[99];
         assert_eq!((last["name"].as_str(), last["risk"].as_str()), (Some("tool_99"), Some("write")), "every tool is still named");
-        assert!(last["schema"].is_null() && last["description"].as_str().unwrap().len() == SHORT_DESC);
-        assert!(v.to_string().len() < 30_000, "{}", v.to_string().len());
+        assert_eq!(last["schema"], json!({"type": "object", "required": ["description"], "properties": {"description": {"type": "string"}}, "optional": ["labels", "state"]}));
+        assert_eq!(last["description"].as_str().unwrap().len(), SHORT_DESC);
+        assert!(v.to_string().len() < 40_000, "{}", v.to_string().len());
+    }
+
+    #[test]
+    fn the_tools_that_fit_the_goal_keep_their_full_schema() {
+        let tool = |server: &str, name: &str| ToolInfo {
+            server: server.into(),
+            name: name.into(),
+            description: "d".repeat(300),
+            schema: json!({"type": "object", "required": ["channel_id"], "properties": {"channel_id": {"type": "string"}, "text": {"type": "string"}}}),
+            risk: ToolRisk::Write,
+        };
+        let mut tools: Vec<ToolInfo> = (0..60).map(|n| tool("github", &format!("tool_{n}"))).collect();
+        tools.push(tool("slack", "post_message"));
+        let props = |goal: &str| planner_view(&tools, 300, goal)[60]["schema"]["properties"].as_object().unwrap().len();
+        assert_eq!(props("open the repo on github"), 1, "past the cap: what is required");
+        assert_eq!(props("post the summary to the team channel on Slack"), 2);
+        assert_eq!(planner_view(&tools, 300, "slack")[0]["name"], "tool_0", "the order stays");
+    }
+
+    #[test]
+    fn a_referenced_argument_keeps_its_fields() {
+        let s = json!({
+            "type": "object", "required": ["issue"],
+            "properties": {"issue": {"$ref": "#/$defs/Issue", "description": "x"}, "far": {"$ref": "https://example.com/x"}},
+            "$defs": {"Issue": {"type": "object", "title": "Issue", "required": ["title"], "properties": {
+                "title": {"type": "string"}, "state": {"$ref": "#/$defs/State"}, "parent": {"$ref": "#/$defs/Issue"},
+            }}, "State": {"enum": ["open", "closed"]}},
+        });
+        assert_eq!(slim(&s), json!({"type": "object", "required": ["issue"], "properties": {
+            "issue": {"type": "object", "required": ["title"], "properties": {"title": {"type": "string"}, "state": {"enum": ["open", "closed"]}, "parent": {}}},
+            "far": {},
+        }}));
+        assert_eq!(brief(&slim(&s))["properties"]["issue"]["properties"], json!({"title": {"type": "string"}}));
+    }
+
+    #[test]
+    fn only_a_tool_that_pays_moves_money() {
+        for n in ["pay_invoice", "send_payment", "createPayment", "buy", "transfer_funds", "create-transfer", "make.purchase"] {
+            assert!(moves_money(n), "{n}");
+        }
+        for n in ["list_payments", "get_payment", "get_webhook_payload", "transfer_issue", "transferRepository", "list_transfers", "payroll_report"] {
+            assert!(!moves_money(n), "{n}");
+        }
     }
 
     #[tokio::test]

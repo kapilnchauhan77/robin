@@ -355,8 +355,9 @@ impl Held {
 
     /// Nothing while quiet hours are on. Afterwards: drops triggers older than [`HOLD_MAX_SECS`], re-evaluates the
     /// rest against the current history (so cooldowns and scores still apply) and returns the best suggestion, for the
-    /// caller to show. Its trigger is done. The others that still have a suggestion wait for the next call.
-    pub fn release(&mut self, ctx: &Ctx) -> Option<Suggestion> {
+    /// caller to show, with its trigger. The clock times left that still have a suggestion wait for the next call, since
+    /// they do not come again that day. Any other trigger left is dropped: an app opened hours ago is old news.
+    pub fn release(&mut self, ctx: &Ctx) -> Option<(Trigger, Suggestion)> {
         if self.triggers.is_empty() || in_quiet_hours(ctx.rules, ctx.now, ctx.tz_offset) {
             return None;
         }
@@ -372,9 +373,9 @@ impl Held {
             }
         }
         let top = (0..found.len()).reduce(|a, b| if found[b].1.score > found[a].1.score { b } else { a })?;
-        let (_, s) = found.remove(top);
-        self.triggers = found.into_iter().map(|(t, _)| t).collect();
-        Some(s)
+        let best = found.remove(top);
+        self.triggers = found.into_iter().map(|(t, _)| t).filter(|t| t.kind == TriggerKind::Time).collect();
+        Some(best)
     }
 }
 
@@ -687,7 +688,7 @@ mod tests {
         let mut held2 = Held::default();
         held2.hold(Trigger { kind: TriggerKind::MeetingSoon, name: "e".into(), t: morning - 1800 });
         let out = held2.release(&ctx(morning, &rules, &[], &[]));
-        assert_eq!(out.unwrap().action, "open the notes doc");
+        assert_eq!(out.unwrap().1.action, "open the notes doc");
         assert!(held2.is_empty());
     }
 

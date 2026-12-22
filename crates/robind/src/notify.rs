@@ -248,7 +248,8 @@ pub fn is_ask(cmd: &str) -> bool {
     ];
     const TAILS: &[&str] = &[
         "today", "this morning", "this afternoon", "this evening", "while i was away", "while i was out", "while i was gone", "since lunch", "so far",
-        "please", "robin",
+        "please", "robin", "overnight", "last night", "yesterday", "tonight", "right now", "now", "yet", "important", "urgent",
+        "since yesterday", "since this morning",
     ];
     let c = cmd.trim();
     let c = c.strip_prefix("so ").unwrap_or(c);
@@ -256,34 +257,80 @@ pub fn is_ask(cmd: &str) -> bool {
         while let Some(r) = TAILS.iter().find_map(|t| rest.strip_prefix(' ')?.strip_prefix(t)) {
             rest = r;
         }
-        rest.is_empty()
+        rest.is_empty() || is_span(rest)
     })
 }
 
-/// The words after "reply", "text" and so on point back at the notification: none, "to her", "it to Bob", "saying yes".
-/// "text Mum" and "draft an email to Sam" do not.
-fn points_back(rest: &str) -> bool {
+/// "in the last hour", "in the past 20 minutes", "in the last couple of hours".
+fn is_span(rest: &str) -> bool {
+    const AMOUNTS: &[&str] = &["few", "couple", "of", "half", "an", "two", "three", "four", "five", "ten", "fifteen", "twenty", "thirty"];
     let w: Vec<&str> = rest.split_whitespace().collect();
-    let w = if w.first() == Some(&"to") { &w[1..] } else { &w[..] };
-    match w {
-        [] => true,
-        ["her" | "him" | "them" | "back" | "saying" | "with", ..] => true,
-        ["it" | "this" | "that"] => true,
-        ["it" | "this" | "that", next, ..] => ["to", "back", "with", "saying", "one", "email", "mail", "message", "notification"].contains(next),
+    match w.as_slice() {
+        ["in" | "over", "the", "last" | "past", amount @ .., "hour" | "hours" | "minute" | "minutes" | "day"] => amount.iter().all(|a| AMOUNTS.contains(a) || a.parse::<u32>().is_ok()),
         _ => false,
     }
 }
 
+const MESSAGE: &[&str] = &["email", "mail", "message", "text", "notification"];
+
+/// `word` is part of the sender's name `who` ("dana", "danas" for "Dana Lee").
+fn is_sender(word: &str, who: &str) -> bool {
+    const SMALL: &[&str] = &["the", "from", "and", "via", "for"];
+    let who = crate::apps::normalize(who);
+    let mut names = who.split_whitespace().filter(|n| n.chars().count() > 2 && !SMALL.contains(n));
+    names.any(|n| word == n || word.strip_suffix('s') == Some(n))
+}
+
+/// The words after "text", "email", "message" or "draft" point back at the notification from `who`: none, "to her",
+/// "it to Bob", "saying yes", the sender. "text Mum" and "draft an email to Sam" do not.
+fn points_back(rest: &[&str], who: &str) -> bool {
+    match rest {
+        ["a" | "an" | "the", "reply" | "response" | "answer", tail @ ..] => return replies(tail, who),
+        ["a" | "an", n, "to", tail @ ..] if MESSAGE.contains(n) => return tail.first().is_some_and(|w| ["her", "him", "them"].contains(w) || is_sender(w, who)),
+        _ => {}
+    }
+    match rest.strip_prefix(&["to"]).unwrap_or(rest) {
+        [] => true,
+        ["her" | "him" | "them" | "back" | "saying" | "with", ..] => true,
+        ["it" | "this" | "that"] => true,
+        ["it" | "this" | "that", next, ..] => ["to", "back", "with", "saying", "one"].contains(next) || MESSAGE.contains(next),
+        [w, ..] => is_sender(w, who),
+    }
+}
+
+/// The words after "reply", "respond", "answer" or "write back": they point back, whatever the reply says, unless they
+/// name someone else ("to Sam") or something to answer that is no message ("the phone", "question three").
+fn replies(rest: &[&str], who: &str) -> bool {
+    const ELSE: &[&str] = &["question", "questions", "phone", "call", "door", "quiz", "form", "survey"];
+    let to = rest.first() == Some(&"to");
+    let object = if to { &rest[1..] } else { rest };
+    match object {
+        [] => true,
+        ["her" | "him" | "them" | "his" | "their" | "it" | "everyone" | "all", ..] => true,
+        ["the", next, ..] if to => MESSAGE.contains(next) || ["first", "top", "latest"].contains(next) || is_sender(next, who),
+        [w, ..] if is_sender(w, who) => true,
+        _ if object.iter().take(3).any(|w| ELSE.contains(w)) => false,
+        [w, ..] if to => ["this", "that"].contains(w),
+        // "Sam's email".
+        [w, next, ..] if w.ends_with('s') && MESSAGE.contains(next) => ["yes", "this"].contains(w),
+        _ => true,
+    }
+}
+
 /// "Do it", "reply to her" and similar, right after a summary. The goal keeps the user's words when they said more
-/// than "do it".
-pub fn act_goal(cmd: &str) -> Option<ActWords> {
+/// than "do it". `who`: the sender of the summary's top item.
+pub fn act_goal(cmd: &str, who: &str) -> Option<ActWords> {
     let c = cmd.trim().trim_start_matches("please ").trim_end_matches(" please").trim();
     const GO: &[&str] = &["do it", "yes do it", "ok do it", "okay do it", "do that", "go ahead and do it", "please do", "handle it", "take care of it"];
-    const VERBS: &[&str] = &["reply", "respond", "answer", "write back", "email", "message", "text", "draft"];
+    const REPLY: &[&str] = &["reply", "respond", "answer", "write back"];
+    const WRITE: &[&str] = &["email", "message", "text", "draft"];
     if GO.contains(&c) {
         return Some(ActWords::NextStep);
     }
-    VERBS.iter().filter_map(|v| c.strip_prefix(v)).any(|rest| (rest.is_empty() || rest.starts_with(' ')) && points_back(rest)).then(|| ActWords::Own(c.to_string()))
+    let w: Vec<&str> = c.split_whitespace().collect();
+    let after = |verbs: &[&str], back: fn(&[&str], &str) -> bool| verbs.iter().filter_map(|v| w.strip_prefix(v.split(' ').collect::<Vec<_>>().as_slice())).any(|rest| back(rest, who));
+    let back = after(REPLY, replies) || after(WRITE, points_back);
+    back.then(|| ActWords::Own(c.to_string()))
 }
 
 /// From the engine: the user asked, or said "do it" after a summary.
@@ -318,6 +365,8 @@ struct Entry {
     state: State,
     /// Shown on a card already.
     told: bool,
+    /// A card with it ended unseen, so it was shown again. That happens once.
+    unseen: bool,
 }
 
 struct Job {
@@ -330,6 +379,9 @@ struct Job {
 struct Card {
     id: String,
     shown: f64,
+    /// Its items, shown again when it ends unseen, with its headline.
+    ids: Vec<u64>,
+    headline: String,
 }
 
 pub struct Notify {
@@ -349,6 +401,8 @@ pub struct Notify {
     card: Option<Card>,
     next_card: u64,
     last_unasked: Option<f64>,
+    /// When a card ended with no input since it showed: nobody was there, so the next waits for an input after this.
+    unseen_at: Option<f64>,
     /// The top item of the last summary shown, and until when "do it" counts.
     follow: Option<(u64, f64)>,
     /// An on-demand question waiting for a job that runs, with when it was asked.
@@ -377,7 +431,7 @@ impl Notify {
     pub fn new() -> Self {
         Notify {
             buf: vec![], next_id: 0, next_job: 0, job: None, batch_from: None, last_input: 0.0, hold_until: 0.0, queued: vec![],
-            headline: String::new(), card: None, next_card: 0, last_unasked: None, follow: None, asked: None,
+            headline: String::new(), card: None, next_card: 0, last_unasked: None, unseen_at: None, follow: None, asked: None,
             checking: false, recheck: None,
         }
     }
@@ -403,6 +457,12 @@ impl Notify {
     /// "Do it" would start a task now.
     pub fn follow_open(&self, now: f64) -> bool {
         self.follow.is_some_and(|(_, until)| now <= until)
+    }
+
+    /// Who the top item of the last summary is from, while "do it" and "reply to her" count.
+    pub fn follow_who(&self, now: f64) -> Option<String> {
+        let (id, _) = self.follow.filter(|_| self.follow_open(now))?;
+        Some(self.item(id).map(|(_, i)| i.who.clone()).unwrap_or_default())
     }
 
     pub fn on_user_input(&mut self, now: f64) {
@@ -448,7 +508,7 @@ impl Notify {
             return vec![];
         }
         self.next_id += 1;
-        self.buf.push(Entry { note: Note { id: self.next_id, app, title, body, t: now }, state: State::New, told: false });
+        self.buf.push(Entry { note: Note { id: self.next_id, app, title, body, t: now }, state: State::New, told: false, unseen: false });
         self.batch_from.get_or_insert(now);
         self.prune(now);
         self.tick(now, gate)
@@ -507,7 +567,7 @@ impl Notify {
     }
 
     fn may_show(&self, now: f64, gate: &Gate) -> bool {
-        let present = now - self.last_input < PRESENT_MS;
+        let present = now - self.last_input < PRESENT_MS && self.unseen_at.is_none_or(|t| self.last_input > t);
         present && !gate.busy && !gate.card_up && !gate.quiet && self.card.is_none() && self.last_unasked.is_none_or(|t| now - t >= CARD_GAP_MS)
     }
 
@@ -558,12 +618,14 @@ impl Notify {
         self.mark_told(&ids);
         self.next_card += 1;
         let id = format!("n{}", self.next_card);
-        self.card = Some(Card { id: id.clone(), shown: now });
         self.last_unasked = Some(now);
+        self.unseen_at = None;
         self.follow = Some((ids[0], now + FOLLOW_MS));
+        let items = ids.len();
+        self.card = Some(Card { id: id.clone(), shown: now, ids, headline: self.headline.clone() });
         vec![
             NOut::Send(Outgoing::AmbientCard { id, text, yes: "Got it".into(), no: "Dismiss".into(), ttl_ms: CARD_TTL_MS, keys: false }),
-            audit("card", json!({"items": ids.len()})),
+            audit("card", json!({"items": items})),
         ]
     }
 
@@ -656,12 +718,21 @@ impl Notify {
         }
         self.mark_told(&ids);
         self.queued.retain(|id| !ids.contains(id));
+        self.seen();
         self.follow = ids.first().map(|&id| (id, now + FOLLOW_MS));
         let ttl = (8000 + 60 * text.chars().count() as u64).min(40_000);
         vec![
             NOut::Send(Outgoing::Card { text, ttl_ms: ttl, error: false }),
             audit("ask", json!({"items": ids.len(), "buffered": self.buf.len(), "latency_ms": (now - asked).round()})),
         ]
+    }
+
+    /// The user spoke about the summary: the card on screen is not shown again, and they are at the Mac.
+    fn seen(&mut self) {
+        self.unseen_at = None;
+        if let Some(c) = &mut self.card {
+            c.ids.clear();
+        }
     }
 
     /// "Do it" / "reply to her" while [`Notify::follow_open`]: a Hands task built from the top item. The goal is the
@@ -675,6 +746,8 @@ impl Notify {
         };
         let content = format!("A {} notification.\nTitle: {}\nText: {}", app_name(&n.app), n.title, n.body);
         self.follow = None;
+        self.queued.retain(|q| *q != id);
+        self.seen();
         vec![NOut::Task { goal, content }, audit("act", json!({}))]
     }
 
@@ -704,6 +777,21 @@ impl Notify {
 
     fn finish(&mut self, now: f64, outcome: &str) -> Vec<NOut> {
         let Some(c) = self.card.take() else { return vec![] };
+        // Nobody touched the Mac while it was up: its items show again when someone does.
+        if outcome == "expired" && self.last_input < c.shown {
+            let mut again = vec![];
+            for e in self.buf.iter_mut().filter(|e| c.ids.contains(&e.note.id) && !e.unseen) {
+                e.unseen = true;
+                again.push(e.note.id);
+            }
+            if !again.is_empty() {
+                self.headline = if self.queued.is_empty() { c.headline } else { String::new() };
+                self.queued.extend(again);
+                self.last_unasked = None;
+                self.unseen_at = Some(now);
+                self.set_recheck(now);
+            }
+        }
         vec![audit("card_end", json!({"outcome": outcome, "ms": (now - c.shown).round()}))]
     }
 }
@@ -906,6 +994,44 @@ mod tests {
     }
 
     #[test]
+    fn a_card_that_expires_at_an_empty_desk_shows_again_when_the_user_is_back() {
+        let r = rules("");
+        let mut nf = Notify::new();
+        // The user leaves at T0. The note comes 20 s later and is decided while they still count as present.
+        nf.on_user_input(T0);
+        nf.on_note(T0 + 20_000.0, "Slack", "Sam", "prod is down", &r, &free());
+        let (id, notes) = decide(&nf.tick(T0 + 30_000.0, &free())).unwrap();
+        let shown = T0 + 40_000.0;
+        let (cid, text) = card(&nf.on_decided(shown, id, Ok(reply(&[(notes[0].id, "now")])), &free())).unwrap();
+        // The app's own timeout.
+        let end = shown + CARD_TTL_MS as f64;
+        nf.on_choice(end, &cid, false);
+        assert!(card(&nf.tick(end + 5000.0, &free())).is_none(), "still nobody there");
+        let back = T0 + 900_000.0;
+        nf.on_user_input(back);
+        assert!(nf.next_deadline().unwrap() <= back + 5000.0);
+        let (cid, again) = card(&nf.tick(back + 1000.0, &free())).expect("shown again");
+        assert_eq!(again, text);
+        // Read without touching anything: that was it.
+        nf.on_choice(back + 1000.0 + CARD_TTL_MS as f64, &cid, false);
+        assert!(card(&tick_present(&mut nf, back + 2.0 * CARD_GAP_MS, &free())).is_none());
+
+        // Someone was there (an input, "do it" or "what did I miss"): not shown again.
+        for by in 0..3 {
+            let mut nf = Notify::new();
+            let (cid, _) = card(&decided(&mut nf, &["now"], &free())).unwrap();
+            let t = T0 + BATCH_WAIT_MS + 3000.0;
+            match by {
+                0 => nf.on_user_input(t + 1000.0),
+                1 => assert!(!nf.act(t + 1000.0, &ActWords::NextStep).is_empty()),
+                _ => assert!(answer(&nf.ask(t + 1000.0, false)).is_some()),
+            }
+            nf.on_choice(t + CARD_TTL_MS as f64, &cid, false);
+            assert!(card(&tick_present(&mut nf, t + 2.0 * CARD_GAP_MS, &free())).is_none(), "{by}");
+        }
+    }
+
+    #[test]
     fn a_card_for_several_batches_counts_instead_of_quoting_one() {
         let r = rules("");
         let mut nf = Notify::new();
@@ -1073,21 +1199,26 @@ mod tests {
 
     #[test]
     fn phrases() {
-        for c in ["what did i miss", "what have i missed today", "did i miss anything", "whats new", "catch me up", "what needs me", "so what did i miss while i was away please"] {
+        for c in ["what did i miss", "what have i missed today", "did i miss anything", "whats new", "catch me up", "what needs me", "so what did i miss while i was away please",
+            "what did i miss overnight", "what did i miss last night", "what did i miss in the last hour", "what have i missed in the past 20 minutes", "what did i miss in the last couple of hours",
+            "anything urgent right now", "did i miss anything important", "did i miss anything yet"] {
             assert!(is_ask(c), "{c}");
         }
-        for c in ["what did she say", "i missed the bus", "whats this", "whats new in swift 7", "so whats new in rust", "what did i miss in chapter two", "whats newer"] {
+        for c in ["what did she say", "i missed the bus", "whats this", "whats new in swift 7", "so whats new in rust", "what did i miss in chapter two", "what did i miss in the last chapter", "what did i miss in the last episode this hour", "whats newer"] {
             assert!(!is_ask(c), "{c}");
         }
-        assert_eq!(act_goal("do it"), Some(ActWords::NextStep));
-        assert_eq!(act_goal("please reply to her"), Some(ActWords::Own("reply to her".into())));
-        for c in ["reply", "text him im late", "reply saying yes", "write back to them", "email this to sam", "answer that message"] {
-            assert_eq!(act_goal(c), Some(ActWords::Own(c.into())), "{c}");
+        assert_eq!(act_goal("do it", "Dana Lee"), Some(ActWords::NextStep));
+        assert_eq!(act_goal("please reply to her", "Dana Lee"), Some(ActWords::Own("reply to her".into())));
+        for c in ["reply", "text him im late", "reply saying yes", "write back to them", "email this to sam", "answer that message",
+            "reply to dana", "reply yes ill be there", "reply that im running late", "text dana ill be ten minutes", "answer yes", "respond to danas email", "draft a reply",
+            "draft an email to dana", "answer her question", "reply to the message", "write back that its done"] {
+            assert_eq!(act_goal(c, "Dana Lee"), Some(ActWords::Own(c.into())), "{c}");
         }
-        for c in ["text mum", "draft an email to sam", "email this weeks numbers to bob", "message the team"] {
-            assert_eq!(act_goal(c), None, "{c}: a task of its own");
+        for c in ["text mum", "draft an email to sam", "email this weeks numbers to bob", "message the team",
+            "reply to sam", "reply to sams email saying yes", "respond to the survey", "answer the phone", "answer question three", "answer sams email", "draft a reply to sam", "draft an email", "text danny"] {
+            assert_eq!(act_goal(c, "Dana Lee"), None, "{c}: a task of its own");
         }
-        assert_eq!(act_goal("open notes"), None);
-        assert_eq!(act_goal("replying is hard"), None);
+        assert_eq!(act_goal("open notes", "Dana Lee"), None);
+        assert_eq!(act_goal("replying is hard", "Dana Lee"), None);
     }
 }

@@ -740,7 +740,7 @@ fn plan_content(t: &Task, sc: &Screen, me: &Me, tools: &[ToolInfo]) -> Value {
         text += h;
     }
     if !tools.is_empty() {
-        text += &format!("Connector tools you may call with a \"tool\" action:\n{}\n", crate::mcp::planner_view(tools, TOOL_DESC));
+        text += &format!("Connector tools you may call with a \"tool\" action:\n{}\n", crate::mcp::planner_view(tools, TOOL_DESC, &t.goal));
     }
     text += &format!("Goal: {}\nScreenshot: {}x{} px.", t.goal, w.round(), h.round());
     if let Some(a) = sc.front_app.as_deref().filter(|a| !a.is_empty()) {
@@ -855,8 +855,7 @@ fn rule_words(p: &Planned, app: &str, window: &str, risk: Option<&str>) -> Strin
         Action::Wait { .. } => String::new(),
     };
     // The words people write in a rule for what these do: "send money", "delete files outside Downloads".
-    let pays = |s: &str| ["pay", "purchase", "buy", "transfer"].iter().any(|w| s.to_lowercase().contains(w));
-    if risk == Some("pay") || matches!(&p.action, Action::Tool { name, .. } if pays(name)) {
+    if risk == Some("pay") || matches!(&p.action, Action::Tool { name, .. } if risk != Some("read") && crate::mcp::moves_money(name)) {
         what += " send money";
     }
     if let Action::Skill { name, args } = &p.action {
@@ -2264,6 +2263,17 @@ mod tests {
         assert!(trash(r#""~/Documents/a.pdf""#));
         assert!(trash(r#""~/Downloads/a.pdf","~/Downloads/../Documents/b.pdf""#));
         assert!(!trash(r#""~/Downloads/a.pdf""#), "in Downloads it only asks");
+        // A connector tool that pays is refused. One that only reads about payments is not.
+        use crate::mcp::ToolRisk;
+        let call = |name: &str, risk| {
+            let mut h = hands();
+            h.set_context(Arc::new(rules.clone()), Arc::new(Me::default()));
+            h.set_tools(vec![tool(name, risk)]);
+            let j = started(&mut h, 0.0);
+            h.on_model_done(10.0, &j.id, j.attempt, Ok(format!(r#"{{"action":{{"kind":"tool","server":"gh","name":"{name}","args":{{}}}}}}"#)))
+        };
+        assert_eq!(card(&call("send_payment", ToolRisk::Send)).as_deref(), Some(ERR_RULE));
+        assert_eq!(card(&call("payment_status", ToolRisk::Read)), None);
     }
 
     #[test]

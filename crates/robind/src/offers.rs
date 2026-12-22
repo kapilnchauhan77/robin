@@ -10,7 +10,7 @@
 use crate::engine::Out;
 use crate::hands::Hook;
 use crate::ipc::Outgoing;
-use crate::memory::{Memory, Outcome};
+use crate::memory::{Memory, Outcome, SuggestionRec};
 use crate::proactive::{self, Ctx, Held, Suggestion, Trigger, TriggerKind};
 use crate::rules::Rules;
 
@@ -37,6 +37,8 @@ struct Card {
     /// The suggestion row in memory.
     rec: Option<i64>,
     kind: TriggerKind,
+    /// What fired it.
+    trig: Trigger,
     /// What Hands does on Accept.
     action: String,
     shown: f64,
@@ -52,6 +54,8 @@ pub struct Offers {
     /// Triggers that fired in quiet hours, and clock times that came while Robin was busy or a card was up. A tick
     /// offers them one at a time once nothing is in the way.
     held: Held,
+    /// Suggestion rows of cards that Robin's own work took down: they are offered again, so they start no cool-down.
+    withdrawn: Vec<i64>,
     /// When each app was last in front.
     left: std::collections::HashMap<String, f64>,
     /// Tests fix the time zone; the daemon uses the Mac's.
@@ -105,7 +109,7 @@ impl Default for Offers {
 
 impl Offers {
     pub fn new() -> Self {
-        Offers { card: None, next: 0, last_check: None, next_timer: 0.0, pruned_day: None, held: Held::default(), left: Default::default(), tz_override: None }
+        Offers { card: None, next: 0, last_check: None, next_timer: 0.0, pruned_day: None, held: Held::default(), withdrawn: vec![], left: Default::default(), tz_override: None }
     }
 
     fn tz(&self, s: i64) -> i32 {
@@ -156,20 +160,28 @@ impl Offers {
             return vec![];
         }
         let timeline = mem.timeline_since(s - WEEK_SECS).unwrap_or_default();
-        let history = mem.suggestions_since(s - WEEK_SECS).unwrap_or_default();
+        let history = self.history(s, mem);
         let ctx = Ctx { now: s, tz_offset: tz, rules, timeline: &timeline, history: &history };
         let mut found = proactive::suggest(&ctx, trig);
         // Highest score first; on a tie the user's own rule before a learned pattern (suggest lists rules first).
         found.sort_by(|a, b| b.score.total_cmp(&a.score));
-        found.into_iter().next().map(|top| self.show(now, top, mem)).unwrap_or_default()
+        found.into_iter().next().map(|top| self.show(now, trig.clone(), top, mem)).unwrap_or_default()
     }
 
-    /// Shows `top` as the suggestion card.
-    fn show(&mut self, now: f64, top: Suggestion, mem: &Memory) -> Vec<Out> {
+    /// The suggestions of the last week that the user could answer.
+    fn history(&mut self, s: i64, mem: &Memory) -> Vec<SuggestionRec> {
+        let mut h = mem.suggestions_since(s - WEEK_SECS).unwrap_or_default();
+        self.withdrawn.retain(|id| h.iter().any(|r| r.id == *id));
+        h.retain(|r| !self.withdrawn.contains(&r.id));
+        h
+    }
+
+    /// Shows `top`, which `trig` fired, as the suggestion card.
+    fn show(&mut self, now: f64, trig: Trigger, top: Suggestion, mem: &Memory) -> Vec<Out> {
         let rec = mem.add_suggestion(&top.key, secs(now)).ok();
         self.next += 1;
         let id = format!("p{}", self.next);
-        self.card = Some(Card { id: id.clone(), rec, kind: top.kind, action: top.action, shown: now });
+        self.card = Some(Card { id: id.clone(), rec, kind: top.kind, trig, action: top.action, shown: now });
         // Not asked for: Enter and Esc stay with the user's app, only a click answers it.
         vec![Out::Send(Outgoing::AmbientCard { id, text: top.text, yes: "Accept".into(), no: "Dismiss".into(), ttl_ms: CARD_TTL_MS, keys: false })]
     }
@@ -192,9 +204,14 @@ impl Offers {
     }
 
     /// Robin became busy (a task, a question, a demo): the card goes, so a late Accept cannot replace that work.
+    /// A clock time does not come again that day, so its card comes back after the work.
     pub fn on_busy(&mut self, now: f64, busy: bool, mem: &Memory) -> Vec<Out> {
-        let Some(id) = self.card.as_ref().filter(|_| busy).map(|c| c.id.clone()) else { return vec![] };
-        let mut out = vec![Out::Send(Outgoing::DismissChoice { id })];
+        let Some(c) = self.card.as_ref().filter(|_| busy) else { return vec![] };
+        let mut out = vec![Out::Send(Outgoing::DismissChoice { id: c.id.clone() })];
+        if c.trig.kind == TriggerKind::Time {
+            self.held.hold(c.trig.clone());
+            self.withdrawn.extend(c.rec);
+        }
         out.extend(self.finish(now, Outcome::Expired, mem));
         out
     }
@@ -244,10 +261,10 @@ impl Offers {
         // The best of what was held, once quiet hours are over and nothing else is up. The rest waits for its turn.
         if !busy && self.card.is_none() && !self.held.is_empty() {
             let timeline = mem.timeline_since(s - WEEK_SECS).unwrap_or_default();
-            let history = mem.suggestions_since(s - WEEK_SECS).unwrap_or_default();
+            let history = self.history(s, mem);
             let ctx = Ctx { now: s, tz_offset: tz, rules, timeline: &timeline, history: &history };
-            if let Some(top) = self.held.release(&ctx) {
-                out.extend(self.show(now, top, mem));
+            if let Some((trig, top)) = self.held.release(&ctx) {
+                out.extend(self.show(now, trig, top, mem));
             }
         }
         out
@@ -460,6 +477,51 @@ mod tests {
         of.on_choice(NINE + 151_000.0, &id, false, false, &m);
         assert_eq!(card(&of.tick(NINE + 180_000.0, &r, &m, false)).unwrap().1, "When at 09:02, open Mail?");
         assert_eq!(of.held(), 0);
+    }
+
+    #[test]
+    fn a_clock_rule_whose_card_a_question_took_down_comes_back() {
+        let d = tempfile::tempdir().unwrap();
+        let m = mem(&d);
+        let r = rules("## When\n- at 09:01, open Mail\n- when I open Zoom, mute Slack\n");
+        let mut of = offers();
+        of.tick(NINE, &r, &m, false);
+        assert!(card(&of.tick(NINE + 60_000.0, &r, &m, false)).is_some());
+        of.on_busy(NINE + 65_000.0, true, &m);
+        assert!(card(&of.tick(NINE + 90_000.0, &r, &m, true)).is_none());
+        let (id, text) = card(&of.tick(NINE + 120_000.0, &r, &m, false)).expect("back once the question is over");
+        assert_eq!(text, "When at 09:01, open Mail?");
+        // Answered: that is the end of it.
+        of.on_choice(NINE + 125_000.0, &id, false, false, &m);
+        assert!(card(&of.tick(NINE + 150_000.0, &r, &m, false)).is_none());
+        // An app's card does not come back.
+        let t = NINE + 160_000.0;
+        assert!(card(&of.on_trigger(t, &opened("Zoom", t), &r, &m, false)).is_some());
+        of.on_busy(t + 1000.0, true, &m);
+        assert_eq!(of.held(), 0);
+    }
+
+    #[test]
+    fn after_quiet_hours_one_opened_app_is_offered_and_the_others_are_dropped() {
+        let d = tempfile::tempdir().unwrap();
+        let m = mem(&d);
+        let r = rules("## When\n- when I open Zoom, mute Slack\n- when I open Mail, open Calendar\n- at 09:10, open Notes\n## Quiet hours\n- 08:00-09:30\n");
+        let mut of = offers();
+        of.tick(NINE, &r, &m, false);
+        of.on_trigger(NINE, &opened("Zoom", NINE), &r, &m, false);
+        of.on_trigger(NINE, &opened("Mail", NINE), &r, &m, false);
+        of.tick(NINE + 600_000.0, &r, &m, false);
+        assert_eq!(of.held(), 3);
+        let mut t = NINE + 31.0 * 60_000.0;
+        let mut texts = vec![];
+        for _ in 0..4 {
+            if let Some((id, text)) = card(&of.tick(t, &r, &m, false)) {
+                texts.push(text);
+                of.on_choice(t + 1000.0, &id, false, false, &m);
+            }
+            t += TIMER_MS;
+        }
+        assert_eq!(texts, ["When I open Zoom, mute Slack?", "When at 09:10, open Notes?"], "the clock time still gets its turn");
     }
 
     #[test]

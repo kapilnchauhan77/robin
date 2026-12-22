@@ -923,18 +923,17 @@ async fn ambient_answer(content: String, tools: Vec<ToolInfo>, hub: Option<Hub>)
     tokio::time::timeout(AMBIENT_ANSWER_WAIT, run).await.map_err(|_| "model_timeout".to_string())?
 }
 
-/// A dropped file that is a demo guide (named `*guide*` or marked `robin-guide`, at most 64 KB), parsed, or why it is
-/// refused.
-fn dropped_guide(path: &str) -> Option<Result<guide::Guide, String>> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() {
+/// A dropped file's path and text for [`guide::Guides::dropped`]. Of a larger one only a little more than a guide may
+/// have, which is refused as too large.
+fn dropped_text(path: &str) -> Option<(String, String)> {
+    use std::io::Read;
+    if !guide::looks_like_guide(path, "robin-guide") || !std::fs::metadata(path).ok()?.is_file() {
         return None;
     }
-    if meta.len() as usize > guide::MAX_BYTES {
-        return guide::looks_like_guide(path, "").then(|| Err("the guide is larger than 64 KB".into()));
-    }
-    let text = std::fs::read_to_string(path).ok()?;
-    guide::looks_like_guide(path, &text).then(|| guide::parse(&text))
+    let mut buf = vec![];
+    std::fs::File::open(path).ok()?.take(guide::MAX_BYTES as u64 + 1).read_to_end(&mut buf).ok()?;
+    let text = if buf.len() > guide::MAX_BYTES { String::from_utf8_lossy(&buf).into_owned() } else { String::from_utf8(buf).ok()? };
+    Some((path.to_string(), text))
 }
 
 /// One `robin-guide` connection: `{"type":"guide","text","run"}` frames, each answered with `guide_ok` or `guide_error`.
@@ -1907,7 +1906,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let answered = b.look.take_answered();
         engine.set_look_busy(now_ms(), b.look.busy(), answered);
         engine.set_hands(b.hands.mode());
-        engine.set_notify_follow(b.notify.follow_open(now_ms()));
+        engine.set_notify_follow(b.notify.follow_who(now_ms()));
         engine.set_guide(b.guide.mode());
         engine.set_teach(b.teach.mode());
         engine.set_tour(b.teach.touring());
@@ -2276,7 +2275,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         eprintln!("robind: injected transcript words={}", text.split_whitespace().count());
                         engine.set_drawing(dg.active.load(std::sync::atomic::Ordering::SeqCst));
                         engine.set_hands(b.hands.mode());
-                        engine.set_notify_follow(b.notify.follow_open(now_ms()));
+                        engine.set_notify_follow(b.notify.follow_who(now_ms()));
                         engine.set_guide(b.guide.mode());
                         engine.set_teach(b.teach.mode());
         engine.set_tour(b.teach.touring());
@@ -2325,7 +2324,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 let answered = b.look.take_answered();
                                 engine.set_look_busy(now, b.look.busy(), answered);
                                 engine.set_hands(b.hands.mode());
-                                engine.set_notify_follow(b.notify.follow_open(now));
+                                engine.set_notify_follow(b.notify.follow_who(now));
                                 engine.set_guide(b.guide.mode());
                                 engine.set_teach(b.teach.mode());
         engine.set_tour(b.teach.touring());
@@ -2378,7 +2377,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         eprintln!("robind: dropped kind={} count={}", sj.kind(), sj.count());
                                         // P6: a dropped demo guide becomes the latest guide, offered on a card.
                                         if let Subject::Files(ps) = &sj {
-                                            match ps.iter().find_map(|p| dropped_guide(p)) {
+                                            match b.guide.dropped(&ps.iter().filter_map(|p| dropped_text(p)).collect::<Vec<_>>()) {
                                                 Some(Ok(g)) => {
                                                     eprintln!("robind: dropped guide steps={}", g.steps.len());
                                                     let busy = b.held_back(Unasked::Guide);

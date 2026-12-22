@@ -556,7 +556,7 @@ pub fn tools_note(tools: &[ToolInfo]) -> String {
     if tools.is_empty() {
         return "No tools are available: answer from what you know.".into();
     }
-    format!("Read-only tools you may call:\n{}", crate::mcp::planner_view(tools, 300))
+    format!("Read-only tools you may call:\n{}", crate::mcp::planner_view(tools, 300, ""))
 }
 
 /// A tool result for the model, marked as untrusted content.

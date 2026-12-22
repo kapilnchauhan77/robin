@@ -147,7 +147,7 @@ pub struct Engine {
     /// What the running task is doing (set by the caller from hands.rs).
     hands: crate::hands::Mode,
     /// A notification summary was just shown: "do it" / "reply to her" are for it.
-    notify_follow: bool,
+    notify_follow: Option<String>,
     /// A demo guide runs, waits for "next" or is paused.
     guide: crate::guide::Mode,
     /// A lesson runs (teach.rs): its answers need no wake word.
@@ -429,7 +429,7 @@ impl Engine {
             index, utt: None, max_utt: None, follow: Follow::default(), idle_at: None, pending: HashMap::new(),
             finished: Vec::new(), next_id: 0, wake_follow_until: None, look_busy: false, drawing: false,
             board_labels: Vec::new(), talk_chain: 0, hands: crate::hands::Mode::Idle,
-            notify_follow: false, guide: crate::guide::Mode::Idle, teach: crate::teach::Mode::Idle, tour: false, jobs_on: false, projects: vec![], known_names: vec![], history_names: vec![], last_task_end: None, dismissed: false, front_chat: false,
+            notify_follow: None, guide: crate::guide::Mode::Idle, teach: crate::teach::Mode::Idle, tour: false, jobs_on: false, projects: vec![], known_names: vec![], history_names: vec![], last_task_end: None, dismissed: false, front_chat: false,
             echo_utts: vec![], spoken: None,
         }
     }
@@ -488,9 +488,9 @@ impl Engine {
         self.projects = names.iter().map(|n| normalize(n)).filter(|n| !n.is_empty()).collect();
     }
 
-    /// A notification summary is on screen or was just shown (notify.rs `follow_open`).
-    pub fn set_notify_follow(&mut self, open: bool) {
-        self.notify_follow = open;
+    /// A notification summary is on screen or was just shown: who its top item is from (notify.rs `follow_who`).
+    pub fn set_notify_follow(&mut self, who: Option<String>) {
+        self.notify_follow = who;
     }
 
     /// While a question about the screen runs, utterances without the wake word leave the presence mark alone.
@@ -1031,8 +1031,8 @@ impl Engine {
             }
             let hook = if named && crate::notify::is_ask(&cmd) {
                 Some(crate::notify::Hook::Ask)
-            } else if self.notify_follow && self.hands == crate::hands::Mode::Idle {
-                crate::notify::act_goal(&cmd)
+            } else if let Some(who) = self.notify_follow.as_deref().filter(|_| self.hands == crate::hands::Mode::Idle) {
+                crate::notify::act_goal(&cmd, who)
                     .filter(|_| named)
                     .map(|w| match w {
                         // The user's own spelling ("I'm", "Q3"), as for a task goal.
@@ -3609,7 +3609,7 @@ mod tests {
         assert_eq!(notify_hook(&e.on_transcript(2000.0, &tr(2, "What did I miss?", true, Some(1990.0), 2000.0))), None);
         // "Do it" counts only right after a summary.
         assert_eq!(notify_hook(&e.on_transcript(3000.0, &tr(3, "Do it.", true, Some(2990.0), 3000.0))), None);
-        e.set_notify_follow(true);
+        e.set_notify_follow(Some("Dana".into()));
         // Right after a summary still only with the wake word: "do it" or "reply" said in the room starts nothing.
         assert_eq!(notify_hook(&e.on_transcript(3500.0, &tr(4, "Do it.", true, Some(3490.0), 3500.0))), None);
         assert_eq!(notify_hook(&e.on_transcript(3600.0, &tr(5, "Reply to her.", true, Some(3590.0), 3600.0))), None);
@@ -3617,11 +3617,13 @@ mod tests {
         let o = e.on_transcript(5000.0, &tr(7, "Robin, reply to her and say I'm on it.", true, Some(4990.0), 5000.0));
         assert_eq!(notify_hook(&o), Some(N::Act(ActWords::Own("reply to her and say I'm on it".into()))));
         assert!(!o.iter().any(|x| matches!(x, Out::Hands(_))), "not a plain task without the notification");
+        let o = e.on_transcript(5500.0, &tr(10, "Robin, reply to Dana that I'm running late.", true, Some(5490.0), 5500.0));
+        assert_eq!(notify_hook(&o), Some(N::Act(ActWords::Own("reply to Dana that I'm running late".into()))));
         // A long sentence without the wake word is room talk.
-        assert_eq!(notify_hook(&e.on_transcript(6000.0, &tr(8, "reply to him later when you get the numbers", true, Some(5990.0), 6000.0))), None);
+        assert_eq!(notify_hook(&e.on_transcript(6000.0, &tr(11, "reply to him later when you get the numbers", true, Some(5990.0), 6000.0))), None);
         // While a task waits for an OK, "do it" approves it.
         e.set_hands(crate::hands::Mode::Waiting);
-        let o = e.on_transcript(7000.0, &tr(9, "Do it.", true, Some(6990.0), 7000.0));
+        let o = e.on_transcript(7000.0, &tr(12, "Do it.", true, Some(6990.0), 7000.0));
         assert_eq!(notify_hook(&o), None);
         assert!(o.contains(&Out::Hands(crate::hands::Hook::Approve)));
     }

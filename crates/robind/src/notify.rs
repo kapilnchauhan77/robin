@@ -8,7 +8,7 @@
 //!
 //! Pure: time is passed in (epoch ms), output is returned. Model jobs come out as [`NOut::Decide`] and their answers
 //! go back in through [`Notify::on_decided`].
-use crate::ipc::Outgoing;
+use crate::ipc::{Outgoing, PresenceState};
 use crate::rules::Rules;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -28,6 +28,14 @@ pub const BATCH_MAX: usize = 5;
 /// ... or when the user has not touched the Mac for this long (and the batch is at least [`BATCH_MIN_MS`] old).
 pub const IDLE_MS: f64 = 30_000.0;
 pub const BATCH_MIN_MS: f64 = 5_000.0;
+/// With no input for this long the user is away. New notifications then wait for them to come back, as they do in quiet
+/// hours, unless there are [`JOB_MAX`] of them.
+pub const AWAY_MS: f64 = 300_000.0;
+/// A batch held back is looked at again after this long.
+const HOLD_MS: f64 = 60_000.0;
+/// An unasked card shows only to a user who touched the Mac this recently.
+pub const PRESENT_MS: f64 = 120_000.0;
+pub const CHECKING: &str = "Checking your notifications\u{2026}";
 /// At most this many notifications go to one decision.
 pub const JOB_MAX: usize = 20;
 /// At most one unasked summary card in this time.
@@ -190,6 +198,10 @@ pub fn decide_input(notes: &[Note], me: &str) -> String {
     )
 }
 
+fn count(k: usize) -> String {
+    if k == 1 { "1 thing needs you".into() } else { format!("{k} things need you") }
+}
+
 fn cut(s: &str, n: usize) -> String {
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if s.chars().count() <= n {
@@ -225,7 +237,8 @@ pub fn parse_summary(text: &str, ids: &[u64]) -> Option<Summary> {
 
 // MARK: phrases (normalised words, as the engine has them)
 
-/// "Robin, what did I miss?" and close variants.
+/// "Robin, what did I miss?" and close variants. Anything more than a time after the phrase is another question
+/// ("what's new in Swift").
 pub fn is_ask(cmd: &str) -> bool {
     const ASKS: &[&str] = &[
         "what did i miss", "what have i missed", "what did i just miss", "did i miss anything", "have i missed anything",
@@ -233,20 +246,91 @@ pub fn is_ask(cmd: &str) -> bool {
         "anything need me", "anything needs me", "anything urgent", "catch me up", "any notifications",
         "what are my notifications", "summarise my notifications", "summarize my notifications", "whats new",
     ];
+    const TAILS: &[&str] = &[
+        "today", "this morning", "this afternoon", "this evening", "while i was away", "while i was out", "while i was gone", "since lunch", "so far",
+        "please", "robin", "overnight", "last night", "yesterday", "tonight", "right now", "now", "yet", "important", "urgent",
+        "since yesterday", "since this morning",
+    ];
     let c = cmd.trim();
-    ASKS.iter().any(|a| c == *a || c.starts_with(&format!("{a} ")) || c.strip_prefix("so ").is_some_and(|r| r.starts_with(a)))
+    let c = c.strip_prefix("so ").unwrap_or(c);
+    ASKS.iter().filter_map(|a| c.strip_prefix(a)).any(|mut rest| {
+        while let Some(r) = TAILS.iter().find_map(|t| rest.strip_prefix(' ')?.strip_prefix(t)) {
+            rest = r;
+        }
+        rest.is_empty() || is_span(rest)
+    })
+}
+
+/// "in the last hour", "in the past 20 minutes", "in the last couple of hours".
+fn is_span(rest: &str) -> bool {
+    const AMOUNTS: &[&str] = &["few", "couple", "of", "half", "an", "two", "three", "four", "five", "ten", "fifteen", "twenty", "thirty"];
+    let w: Vec<&str> = rest.split_whitespace().collect();
+    match w.as_slice() {
+        ["in" | "over", "the", "last" | "past", amount @ .., "hour" | "hours" | "minute" | "minutes" | "day"] => amount.iter().all(|a| AMOUNTS.contains(a) || a.parse::<u32>().is_ok()),
+        _ => false,
+    }
+}
+
+const MESSAGE: &[&str] = &["email", "mail", "message", "text", "notification"];
+
+/// `word` is part of the sender's name `who` ("dana", "danas" for "Dana Lee").
+fn is_sender(word: &str, who: &str) -> bool {
+    const SMALL: &[&str] = &["the", "from", "and", "via", "for"];
+    let who = crate::apps::normalize(who);
+    let mut names = who.split_whitespace().filter(|n| n.chars().count() > 2 && !SMALL.contains(n));
+    names.any(|n| word == n || word.strip_suffix('s') == Some(n))
+}
+
+/// The words after "text", "email", "message" or "draft" point back at the notification from `who`: none, "to her",
+/// "it to Bob", "saying yes", the sender. "text Mum" and "draft an email to Sam" do not.
+fn points_back(rest: &[&str], who: &str) -> bool {
+    match rest {
+        ["a" | "an" | "the", "reply" | "response" | "answer", tail @ ..] => return replies(tail, who),
+        ["a" | "an", n, "to", tail @ ..] if MESSAGE.contains(n) => return tail.first().is_some_and(|w| ["her", "him", "them"].contains(w) || is_sender(w, who)),
+        _ => {}
+    }
+    match rest.strip_prefix(&["to"]).unwrap_or(rest) {
+        [] => true,
+        ["her" | "him" | "them" | "back" | "saying" | "with", ..] => true,
+        ["it" | "this" | "that"] => true,
+        ["it" | "this" | "that", next, ..] => ["to", "back", "with", "saying", "one"].contains(next) || MESSAGE.contains(next),
+        [w, ..] => is_sender(w, who),
+    }
+}
+
+/// The words after "reply", "respond", "answer" or "write back": they point back, whatever the reply says, unless they
+/// name someone else ("to Sam") or something to answer that is no message ("the phone", "question three").
+fn replies(rest: &[&str], who: &str) -> bool {
+    const ELSE: &[&str] = &["question", "questions", "phone", "call", "door", "quiz", "form", "survey"];
+    let to = rest.first() == Some(&"to");
+    let object = if to { &rest[1..] } else { rest };
+    match object {
+        [] => true,
+        ["her" | "him" | "them" | "his" | "their" | "it" | "everyone" | "all", ..] => true,
+        ["the", next, ..] if to => MESSAGE.contains(next) || ["first", "top", "latest"].contains(next) || is_sender(next, who),
+        [w, ..] if is_sender(w, who) => true,
+        _ if object.iter().take(3).any(|w| ELSE.contains(w)) => false,
+        [w, ..] if to => ["this", "that"].contains(w),
+        // "Sam's email".
+        [w, next, ..] if w.ends_with('s') && MESSAGE.contains(next) => ["yes", "this"].contains(w),
+        _ => true,
+    }
 }
 
 /// "Do it", "reply to her" and similar, right after a summary. The goal keeps the user's words when they said more
-/// than "do it".
-pub fn act_goal(cmd: &str) -> Option<ActWords> {
+/// than "do it". `who`: the sender of the summary's top item.
+pub fn act_goal(cmd: &str, who: &str) -> Option<ActWords> {
     let c = cmd.trim().trim_start_matches("please ").trim_end_matches(" please").trim();
     const GO: &[&str] = &["do it", "yes do it", "ok do it", "okay do it", "do that", "go ahead and do it", "please do", "handle it", "take care of it"];
-    const VERBS: &[&str] = &["reply", "respond", "answer", "write back", "email", "message", "text", "draft"];
+    const REPLY: &[&str] = &["reply", "respond", "answer", "write back"];
+    const WRITE: &[&str] = &["email", "message", "text", "draft"];
     if GO.contains(&c) {
         return Some(ActWords::NextStep);
     }
-    VERBS.iter().any(|v| c == *v || c.starts_with(&format!("{v} "))).then(|| ActWords::Own(c.to_string()))
+    let w: Vec<&str> = c.split_whitespace().collect();
+    let after = |verbs: &[&str], back: fn(&[&str], &str) -> bool| verbs.iter().filter_map(|v| w.strip_prefix(v.split(' ').collect::<Vec<_>>().as_slice())).any(|rest| back(rest, who));
+    let back = after(REPLY, replies) || after(WRITE, points_back);
+    back.then(|| ActWords::Own(c.to_string()))
 }
 
 /// From the engine: the user asked, or said "do it" after a summary.
@@ -281,6 +365,8 @@ struct Entry {
     state: State,
     /// Shown on a card already.
     told: bool,
+    /// A card with it ended unseen, so it was shown again. That happens once.
+    unseen: bool,
 }
 
 struct Job {
@@ -293,6 +379,9 @@ struct Job {
 struct Card {
     id: String,
     shown: f64,
+    /// Its items, shown again when it ends unseen, with its headline.
+    ids: Vec<u64>,
+    headline: String,
 }
 
 pub struct Notify {
@@ -303,16 +392,23 @@ pub struct Notify {
     /// When the oldest undecided new notification came.
     batch_from: Option<f64>,
     last_input: f64,
+    /// The batch waits for the user (away, quiet hours): look again then, or at the next input.
+    hold_until: f64,
     /// Decided ids waiting for a card (held by busy, a card, quiet hours or the rate limit).
     queued: Vec<u64>,
+    /// The headline of the one batch in `queued`. Empty when it holds several: the card then counts.
     headline: String,
     card: Option<Card>,
     next_card: u64,
     last_unasked: Option<f64>,
+    /// When a card ended with no input since it showed: nobody was there, so the next waits for an input after this.
+    unseen_at: Option<f64>,
     /// The top item of the last summary shown, and until when "do it" counts.
     follow: Option<(u64, f64)>,
     /// An on-demand question waiting for a job that runs, with when it was asked.
     asked: Option<f64>,
+    /// The mark says [`CHECKING`].
+    checking: bool,
     /// A queued card waits on a gate that changes without telling this module: look again then.
     recheck: Option<f64>,
 }
@@ -334,9 +430,9 @@ fn audit(event: &str, extra: Value) -> NOut {
 impl Notify {
     pub fn new() -> Self {
         Notify {
-            buf: vec![], next_id: 0, next_job: 0, job: None, batch_from: None, last_input: 0.0, queued: vec![],
-            headline: String::new(), card: None, next_card: 0, last_unasked: None, follow: None, asked: None,
-            recheck: None,
+            buf: vec![], next_id: 0, next_job: 0, job: None, batch_from: None, last_input: 0.0, hold_until: 0.0, queued: vec![],
+            headline: String::new(), card: None, next_card: 0, last_unasked: None, unseen_at: None, follow: None, asked: None,
+            checking: false, recheck: None,
         }
     }
 
@@ -363,12 +459,22 @@ impl Notify {
         self.follow.is_some_and(|(_, until)| now <= until)
     }
 
+    /// Who the top item of the last summary is from, while "do it" and "reply to her" count.
+    pub fn follow_who(&self, now: f64) -> Option<String> {
+        let (id, _) = self.follow.filter(|_| self.follow_open(now))?;
+        Some(self.item(id).map(|(_, i)| i.who.clone()).unwrap_or_default())
+    }
+
     pub fn on_user_input(&mut self, now: f64) {
+        // Back again: a held batch goes now.
+        if now - self.last_input >= AWAY_MS {
+            self.hold_until = 0.0;
+        }
         self.last_input = now;
     }
 
     pub fn next_deadline(&self) -> Option<f64> {
-        let batch = self.batch_from.filter(|_| self.job.is_none()).map(|t| (t + BATCH_WAIT_MS).min((t + BATCH_MIN_MS).max(self.last_input + IDLE_MS)));
+        let batch = self.batch_from.filter(|_| self.job.is_none()).map(|t| (t + BATCH_WAIT_MS).min((t + BATCH_MIN_MS).max(self.last_input + IDLE_MS)).max(self.hold_until));
         let card = self.card.as_ref().map(|c| c.shown + CARD_TTL_MS as f64 + 2000.0);
         [batch, card, self.recheck].into_iter().flatten().reduce(f64::min)
     }
@@ -402,7 +508,7 @@ impl Notify {
             return vec![];
         }
         self.next_id += 1;
-        self.buf.push(Entry { note: Note { id: self.next_id, app, title, body, t: now }, state: State::New, told: false });
+        self.buf.push(Entry { note: Note { id: self.next_id, app, title, body, t: now }, state: State::New, told: false, unseen: false });
         self.batch_from.get_or_insert(now);
         self.prune(now);
         self.tick(now, gate)
@@ -441,7 +547,12 @@ impl Notify {
             if let Some(from) = self.batch_from {
                 let n = self.buf.iter().filter(|e| e.state == State::New).count();
                 let idle = now - self.last_input >= IDLE_MS && now - from >= BATCH_MIN_MS;
-                if n >= BATCH_MAX || now - from >= BATCH_WAIT_MS || idle {
+                let due = n >= BATCH_MAX || now - from >= BATCH_WAIT_MS || idle;
+                // Each decision is a model turn, and nobody would see its card now: one per JOB_MAX, not per banner.
+                let hold = (gate.quiet || now - self.last_input >= AWAY_MS) && n < JOB_MAX;
+                if due && hold {
+                    self.hold_until = now + HOLD_MS;
+                } else if due {
                     out.extend(self.start_job(now, None, false));
                 }
             }
@@ -456,7 +567,8 @@ impl Notify {
     }
 
     fn may_show(&self, now: f64, gate: &Gate) -> bool {
-        !gate.busy && !gate.card_up && !gate.quiet && self.card.is_none() && self.last_unasked.is_none_or(|t| now - t >= CARD_GAP_MS)
+        let present = now - self.last_input < PRESENT_MS && self.unseen_at.is_none_or(|t| self.last_input > t);
+        present && !gate.busy && !gate.card_up && !gate.quiet && self.card.is_none() && self.last_unasked.is_none_or(|t| now - t >= CARD_GAP_MS)
     }
 
     fn item(&self, id: u64) -> Option<(&Note, &Item)> {
@@ -495,8 +607,8 @@ impl Notify {
             return vec![];
         }
         let more = ids.len().saturating_sub(CARD_LINES);
-        let mut text = self.headline.clone();
-        if more > 0 {
+        let mut text = if self.headline.is_empty() { count(ids.len()) } else { self.headline.clone() };
+        if more > 0 && !self.headline.is_empty() {
             text.push_str(&format!(" (+{more} more)"));
         }
         for l in self.lines(&ids) {
@@ -506,12 +618,14 @@ impl Notify {
         self.mark_told(&ids);
         self.next_card += 1;
         let id = format!("n{}", self.next_card);
-        self.card = Some(Card { id: id.clone(), shown: now });
         self.last_unasked = Some(now);
+        self.unseen_at = None;
         self.follow = Some((ids[0], now + FOLLOW_MS));
+        let items = ids.len();
+        self.card = Some(Card { id: id.clone(), shown: now, ids, headline: self.headline.clone() });
         vec![
             NOut::Send(Outgoing::AmbientCard { id, text, yes: "Got it".into(), no: "Dismiss".into(), ttl_ms: CARD_TTL_MS, keys: false }),
-            audit("card", json!({"items": ids.len()})),
+            audit("card", json!({"items": items})),
         ]
     }
 
@@ -538,9 +652,13 @@ impl Notify {
         if let Some(s) = &summary {
             let fresh: Vec<u64> = s.items.iter().filter(|i| i.priority.needs_user()).map(|i| i.id).collect();
             if !fresh.is_empty() {
-                self.headline = s.headline.clone();
+                // One batch's headline does not speak for another's items.
+                self.headline = if self.queued.is_empty() { s.headline.clone() } else { String::new() };
                 self.queued.extend(fresh);
             }
+        }
+        if std::mem::take(&mut self.checking) && !gate.busy {
+            out.push(NOut::Send(Outgoing::Presence { state: PresenceState::Idle, label: None }));
         }
         let asked = job.asked.or(self.asked.take());
         if let Some(t) = asked {
@@ -552,18 +670,24 @@ impl Notify {
     }
 
     /// "Robin, what did I miss?": always answers, with a card, also in quiet hours and also when nothing needs the user.
-    pub fn ask(&mut self, now: f64) -> Vec<NOut> {
+    /// While the model decides the mark says so, unless a task or question (`busy`) has it.
+    pub fn ask(&mut self, now: f64, busy: bool) -> Vec<NOut> {
         self.prune(now);
         let waiting = self.buf.iter().any(|e| matches!(e.state, State::New | State::Undecided));
-        match (&mut self.job, waiting) {
+        let mut out = match (&mut self.job, waiting) {
             (Some(j), _) => {
                 // The running job answers; what came after it is decided right after.
                 j.asked.get_or_insert(now);
                 vec![]
             }
             (None, true) => self.start_job(now, Some(now), true),
-            (None, false) => self.answer(now, now),
+            (None, false) => return self.answer(now, now),
+        };
+        if !busy {
+            self.checking = true;
+            out.push(NOut::Send(Outgoing::Presence { state: PresenceState::Acting, label: Some(CHECKING.into()) }));
         }
+        out
     }
 
     fn answer(&mut self, now: f64, asked: f64) -> Vec<NOut> {
@@ -571,26 +695,44 @@ impl Notify {
         let ids = self.ranked(&all);
         let undecided = self.buf.iter().filter(|e| matches!(e.state, State::Undecided)).count();
         let mut text = match (ids.len(), self.buf.len()) {
+            // Not judged, so never "nothing needs you": which ones, instead.
+            (0, n) if undecided > 0 => {
+                let of = if undecided == n { String::new() } else { format!("{undecided} of ") };
+                let mut t = format!("I couldn\u{2019}t check {of}your {}. Ask again to retry.", if n == 1 { "notification".into() } else { format!("{n} notifications") });
+                for e in self.buf.iter().rev().filter(|e| e.state == State::Undecided).take(CARD_LINES) {
+                    let what = if e.note.title.is_empty() { &e.note.body } else { &e.note.title };
+                    t.push_str(&format!("\n{}: {}", if e.note.app.is_empty() { "Unknown app" } else { &e.note.app }, cut(what, 80)));
+                }
+                t
+            }
             (0, 0) => "Nothing needs you. No notifications since Robin started.".to_string(),
             (0, n) => format!("Nothing needs you. {n} notification{} today, none urgent.", if n == 1 { "" } else { "s" }),
-            (1, _) => "1 thing needs you.".to_string(),
-            (k, _) => format!("{k} things need you."),
+            (k, _) => format!("{}.", count(k)),
         };
         for l in self.lines(&ids) {
             text.push('\n');
             text.push_str(&l);
         }
-        if undecided > 0 {
+        if undecided > 0 && !ids.is_empty() {
             text.push_str(&format!("\nI couldn\u{2019}t sort {undecided} of them."));
         }
         self.mark_told(&ids);
         self.queued.retain(|id| !ids.contains(id));
+        self.seen();
         self.follow = ids.first().map(|&id| (id, now + FOLLOW_MS));
         let ttl = (8000 + 60 * text.chars().count() as u64).min(40_000);
         vec![
             NOut::Send(Outgoing::Card { text, ttl_ms: ttl, error: false }),
             audit("ask", json!({"items": ids.len(), "buffered": self.buf.len(), "latency_ms": (now - asked).round()})),
         ]
+    }
+
+    /// The user spoke about the summary: the card on screen is not shown again, and they are at the Mac.
+    fn seen(&mut self) {
+        self.unseen_at = None;
+        if let Some(c) = &mut self.card {
+            c.ids.clear();
+        }
     }
 
     /// "Do it" / "reply to her" while [`Notify::follow_open`]: a Hands task built from the top item. The goal is the
@@ -604,6 +746,8 @@ impl Notify {
         };
         let content = format!("A {} notification.\nTitle: {}\nText: {}", app_name(&n.app), n.title, n.body);
         self.follow = None;
+        self.queued.retain(|q| *q != id);
+        self.seen();
         vec![NOut::Task { goal, content }, audit("act", json!({}))]
     }
 
@@ -633,6 +777,21 @@ impl Notify {
 
     fn finish(&mut self, now: f64, outcome: &str) -> Vec<NOut> {
         let Some(c) = self.card.take() else { return vec![] };
+        // Nobody touched the Mac while it was up: its items show again when someone does.
+        if outcome == "expired" && self.last_input < c.shown {
+            let mut again = vec![];
+            for e in self.buf.iter_mut().filter(|e| c.ids.contains(&e.note.id) && !e.unseen) {
+                e.unseen = true;
+                again.push(e.note.id);
+            }
+            if !again.is_empty() {
+                self.headline = if self.queued.is_empty() { c.headline } else { String::new() };
+                self.queued.extend(again);
+                self.last_unasked = None;
+                self.unseen_at = Some(now);
+                self.set_recheck(now);
+            }
+        }
         vec![audit("card_end", json!({"outcome": outcome, "ms": (now - c.shown).round()}))]
     }
 }
@@ -674,14 +833,20 @@ mod tests {
     /// A notifier with one decided batch of `n` notes, priorities as given. Returns the decision output.
     fn decided(nf: &mut Notify, prios: &[&str], gate: &Gate) -> Vec<NOut> {
         let r = rules("");
+        nf.on_user_input(T0);
         let mut job = None;
         for (k, _) in prios.iter().enumerate() {
             let o = nf.on_note(T0 + k as f64, "Mail", &format!("Subject {k}"), "Body text", &r, gate);
             job = job.or(decide(&o));
         }
-        let (id, notes) = job.or_else(|| decide(&nf.tick(T0 + BATCH_WAIT_MS, gate))).expect("a job");
+        let (id, notes) = job.or_else(|| decide(&nf.tick(T0 + BATCH_WAIT_MS, &Gate { quiet: false, ..*gate }))).expect("a job");
         let items: Vec<(u64, &str)> = notes.iter().zip(prios).map(|(n, p)| (n.id, *p)).collect();
         nf.on_decided(T0 + BATCH_WAIT_MS + 3000.0, id, Ok(reply(&items)), gate)
+    }
+    /// The user touched the Mac just now, then the tick.
+    fn tick_present(nf: &mut Notify, now: f64, gate: &Gate) -> Vec<NOut> {
+        nf.on_user_input(now);
+        nf.tick(now, gate)
     }
 
     #[test]
@@ -708,9 +873,44 @@ mod tests {
 
         // An idle user: after 5 s.
         let mut nf = Notify::new();
+        nf.on_user_input(T0 - IDLE_MS);
         nf.on_note(T0, "Mail", "m", "b", &r, &free());
         assert!(decide(&nf.tick(T0 + 4000.0, &free())).is_none());
         assert!(decide(&nf.tick(T0 + BATCH_MIN_MS, &free())).is_some());
+    }
+
+    #[test]
+    fn while_the_user_is_away_or_in_quiet_hours_banners_wait_for_one_decision() {
+        let r = rules("");
+        let quiet = Gate { quiet: true, ..Gate::default() };
+        for (gate, present) in [(free(), false), (quiet, true)] {
+            let mut nf = Notify::new();
+            let mut turns = 0;
+            // A banner every ten minutes, with the loop waking at each deadline.
+            for k in 0..JOB_MAX - 1 {
+                let t = T0 + k as f64 * 600_000.0;
+                turns += decide(&nf.on_note(t, "Mail", &format!("m{k}"), "b", &r, &gate)).iter().count();
+                for _ in 0..5 {
+                    let at = nf.next_deadline().expect("a batch waits");
+                    if present {
+                        nf.on_user_input(at);
+                    }
+                    turns += decide(&nf.tick(at, &gate)).iter().count();
+                    assert!(nf.next_deadline().unwrap() > at, "never a deadline in the past");
+                }
+            }
+            assert_eq!(turns, 0);
+            let t = T0 + JOB_MAX as f64 * 600_000.0;
+            if !present {
+                // Back at the Mac: everything at once, at the next look.
+                nf.on_user_input(t);
+                assert!(nf.next_deadline().unwrap() <= t);
+                assert_eq!(decide(&nf.tick(t, &gate)).unwrap().1.len(), JOB_MAX - 1);
+            } else {
+                // A full batch does not wait for the end of quiet hours.
+                assert_eq!(decide(&nf.on_note(t, "Mail", "last", "b", &r, &gate)).unwrap().1.len(), JOB_MAX);
+            }
+        }
     }
 
     #[test]
@@ -783,12 +983,75 @@ mod tests {
     }
 
     #[test]
+    fn a_card_waits_for_the_user_to_come_back() {
+        let mut nf = Notify::new();
+        let busy = Gate { busy: true, ..Gate::default() };
+        decided(&mut nf, &["now"], &busy);
+        let away = T0 + PRESENT_MS + 1000.0;
+        assert!(card(&nf.tick(away, &free())).is_none());
+        assert!(nf.next_deadline().is_some_and(|d| d > away));
+        assert!(card(&tick_present(&mut nf, away + 3_600_000.0, &free())).is_some());
+    }
+
+    #[test]
+    fn a_card_that_expires_at_an_empty_desk_shows_again_when_the_user_is_back() {
+        let r = rules("");
+        let mut nf = Notify::new();
+        // The user leaves at T0. The note comes 20 s later and is decided while they still count as present.
+        nf.on_user_input(T0);
+        nf.on_note(T0 + 20_000.0, "Slack", "Sam", "prod is down", &r, &free());
+        let (id, notes) = decide(&nf.tick(T0 + 30_000.0, &free())).unwrap();
+        let shown = T0 + 40_000.0;
+        let (cid, text) = card(&nf.on_decided(shown, id, Ok(reply(&[(notes[0].id, "now")])), &free())).unwrap();
+        // The app's own timeout.
+        let end = shown + CARD_TTL_MS as f64;
+        nf.on_choice(end, &cid, false);
+        assert!(card(&nf.tick(end + 5000.0, &free())).is_none(), "still nobody there");
+        let back = T0 + 900_000.0;
+        nf.on_user_input(back);
+        assert!(nf.next_deadline().unwrap() <= back + 5000.0);
+        let (cid, again) = card(&nf.tick(back + 1000.0, &free())).expect("shown again");
+        assert_eq!(again, text);
+        // Read without touching anything: that was it.
+        nf.on_choice(back + 1000.0 + CARD_TTL_MS as f64, &cid, false);
+        assert!(card(&tick_present(&mut nf, back + 2.0 * CARD_GAP_MS, &free())).is_none());
+
+        // Someone was there (an input, "do it" or "what did I miss"): not shown again.
+        for by in 0..3 {
+            let mut nf = Notify::new();
+            let (cid, _) = card(&decided(&mut nf, &["now"], &free())).unwrap();
+            let t = T0 + BATCH_WAIT_MS + 3000.0;
+            match by {
+                0 => nf.on_user_input(t + 1000.0),
+                1 => assert!(!nf.act(t + 1000.0, &ActWords::NextStep).is_empty()),
+                _ => assert!(answer(&nf.ask(t + 1000.0, false)).is_some()),
+            }
+            nf.on_choice(t + CARD_TTL_MS as f64, &cid, false);
+            assert!(card(&tick_present(&mut nf, t + 2.0 * CARD_GAP_MS, &free())).is_none(), "{by}");
+        }
+    }
+
+    #[test]
+    fn a_card_for_several_batches_counts_instead_of_quoting_one() {
+        let r = rules("");
+        let mut nf = Notify::new();
+        let busy = Gate { busy: true, ..Gate::default() };
+        decided(&mut nf, &["today"], &busy);
+        let t = T0 + 100_000.0;
+        nf.on_user_input(t);
+        nf.on_note(t, "Slack", "Sam", "prod is down", &r, &busy);
+        let (id, notes) = decide(&nf.tick(t + BATCH_WAIT_MS, &busy)).unwrap();
+        let o = nf.on_decided(t + BATCH_WAIT_MS + 1000.0, id, Ok(reply(&[(notes[0].id, "now")])), &free());
+        assert_eq!(card(&o).unwrap().1.lines().next(), Some("2 things need you"));
+    }
+
+    #[test]
     fn quiet_hours_hold_the_card_until_they_end() {
         let mut nf = Notify::new();
         let quiet = Gate { quiet: true, ..Gate::default() };
         assert!(card(&decided(&mut nf, &["now"], &quiet)).is_none());
         assert!(card(&nf.tick(T0 + 3_600_000.0, &quiet)).is_none());
-        assert!(card(&nf.tick(T0 + 3_700_000.0, &free())).is_some());
+        assert!(card(&tick_present(&mut nf, T0 + 3_700_000.0, &free())).is_some());
     }
 
     #[test]
@@ -802,40 +1065,62 @@ mod tests {
         let (jid, notes) = decide(&o).or_else(|| decide(&nf.tick(t1 + 2000.0 + BATCH_WAIT_MS, &free()))).unwrap();
         let t2 = t1 + 2000.0 + BATCH_WAIT_MS + 1000.0;
         assert!(card(&nf.on_decided(t2, jid, Ok(reply(&[(notes[0].id, "now")])), &free())).is_none(), "rate limited");
-        assert!(card(&nf.tick(t1 + CARD_GAP_MS - 1.0, &free())).is_none());
-        assert!(card(&nf.tick(t1 + CARD_GAP_MS, &free())).is_some(), "shown when the 10 minutes are up");
+        assert!(card(&tick_present(&mut nf, t1 + CARD_GAP_MS - 1.0, &free())).is_none());
+        assert!(card(&tick_present(&mut nf, t1 + CARD_GAP_MS, &free())).is_some(), "shown when the 10 minutes are up");
     }
 
     #[test]
     fn on_demand_always_answers() {
         // Nothing at all.
         let mut nf = Notify::new();
-        assert_eq!(answer(&nf.ask(T0)).unwrap(), "Nothing needs you. No notifications since Robin started.");
+        assert_eq!(answer(&nf.ask(T0, false)).unwrap(), "Nothing needs you. No notifications since Robin started.");
         // Only noise, already decided: answered at once, even busy or quiet (ask takes no gate).
         let mut nf = Notify::new();
         decided(&mut nf, &["later", "ignore"], &free());
-        assert_eq!(answer(&nf.ask(T0 + 100_000.0)).unwrap(), "Nothing needs you. 2 notifications today, none urgent.");
+        assert_eq!(answer(&nf.ask(T0 + 100_000.0, false)).unwrap(), "Nothing needs you. 2 notifications today, none urgent.");
         // New ones not decided yet: a job, and its end answers, even with nothing urgent.
         let r = rules("");
         let mut nf = Notify::new();
         nf.on_user_input(T0);
         nf.on_note(T0, "Mail", "Newsletter", "deals", &r, &free());
-        let (id, notes) = decide(&nf.ask(T0 + 1000.0)).expect("decided on demand");
+        let (id, notes) = decide(&nf.ask(T0 + 1000.0, false)).expect("decided on demand");
         let o = nf.on_decided(T0 + 4000.0, id, Ok(reply(&[(notes[0].id, "ignore")])), &free());
         assert!(answer(&o).unwrap().starts_with("Nothing needs you"));
         // A failed decision still answers.
         nf.on_note(T0 + 5000.0, "Mail", "x", "y", &r, &free());
-        let (id, _) = decide(&nf.ask(T0 + 6000.0)).unwrap();
+        let (id, _) = decide(&nf.ask(T0 + 6000.0, false)).unwrap();
         let o = nf.on_decided(T0 + 9000.0, id, Err("model_timeout".into()), &free());
-        assert!(answer(&o).unwrap().contains("couldn\u{2019}t sort 1"));
+        assert_eq!(answer(&o).unwrap(), "I couldn\u{2019}t check 1 of your 2 notifications. Ask again to retry.\nMail: x");
         // Asked while a batch runs: that batch's end answers.
         let mut nf = Notify::new();
+        nf.on_user_input(T0);
         nf.on_note(T0, "Mail", "x", "y", &r, &free());
         let (id, notes) = decide(&nf.tick(T0 + BATCH_WAIT_MS, &free())).unwrap();
-        assert!(nf.ask(T0 + BATCH_WAIT_MS + 10.0).is_empty());
+        let o = nf.ask(T0 + BATCH_WAIT_MS + 10.0, false);
+        assert!(decide(&o).is_none() && answer(&o).is_none());
         let o = nf.on_decided(T0 + BATCH_WAIT_MS + 900.0, id, Ok(reply(&[(notes[0].id, "now")])), &Gate { busy: true, ..Gate::default() });
         assert!(answer(&o).unwrap().starts_with("1 thing needs you.\nDana:"));
         assert!(card(&o).is_none(), "answered, so not shown again unasked");
+    }
+
+    #[test]
+    fn an_ask_that_takes_a_while_shows_on_the_mark_until_it_is_answered() {
+        let r = rules("");
+        let mark = |o: &[NOut]| o.iter().find_map(|x| if let NOut::Send(Outgoing::Presence { state, label }) = x { Some((*state, label.clone())) } else { None });
+        let checking = Some((PresenceState::Acting, Some(CHECKING.to_string())));
+        let mut nf = Notify::new();
+        nf.on_note(T0, "Mail", "x", "y", &r, &free());
+        let o = nf.ask(T0 + 10.0, false);
+        assert_eq!(mark(&o), checking);
+        let (id, _) = decide(&o).unwrap();
+        assert_eq!(mark(&nf.ask(T0 + 20.0, false)), checking, "asked again while it runs");
+        let o = nf.on_decided(T0 + 900.0, id, Err("model_timeout".into()), &free());
+        assert_eq!(mark(&o), Some((PresenceState::Idle, None)));
+        // A task has the mark: left alone at both ends.
+        let busy = Gate { busy: true, ..Gate::default() };
+        let o = nf.ask(T0 + 2000.0, true);
+        assert_eq!(mark(&o), None);
+        assert_eq!(mark(&nf.on_decided(T0 + 3000.0, decide(&o).unwrap().0, Err("x".into()), &busy)), None);
     }
 
     #[test]
@@ -853,6 +1138,7 @@ mod tests {
     fn nothing_content_bearing_in_the_audit() {
         let r = rules("");
         let mut nf = Notify::new();
+        nf.on_user_input(T0);
         let mut all = vec![];
         for k in 0..5 {
             all.extend(nf.on_note(T0 + k as f64, "Slack", "SECRET-TITLE", &format!("SECRET-BODY {k}"), &r, &free()));
@@ -860,10 +1146,11 @@ mod tests {
         let (id, notes) = decide(&all).unwrap();
         let items: Vec<Value> = notes.iter().map(|n| json!({"id": n.id, "priority": "now", "who": "SECRET-WHO", "what": "SECRET-WHAT", "next_step": "SECRET-STEP"})).collect();
         let t = T0 + 2000.0;
+        nf.on_user_input(t);
         all.extend(nf.on_decided(t, id, Ok(json!({"items": items, "headline": "SECRET-HEAD"}).to_string()), &free()));
         let (cid, _) = card(&all).unwrap();
         all.extend(nf.on_choice(t + 1000.0, &cid, false));
-        all.extend(nf.ask(t + 2000.0));
+        all.extend(nf.ask(t + 2000.0, false));
         all.extend(nf.act(t + 3000.0, &ActWords::NextStep));
         let a = audits(&all);
         assert!(a.len() >= 4);
@@ -876,6 +1163,7 @@ mod tests {
     fn the_audit_names_only_known_apps() {
         let r = rules("");
         let mut nf = Notify::new();
+        nf.on_user_input(T0);
         let mut all = vec![];
         for (k, app) in ["Mail", "PrivateBankApp", "", "slack", "Microsoft Teams"].iter().enumerate() {
             all.extend(nf.on_note(T0 + k as f64, app, &format!("t{k}"), "b", &r, &free()));
@@ -911,16 +1199,26 @@ mod tests {
 
     #[test]
     fn phrases() {
-        for c in ["what did i miss", "what have i missed today", "did i miss anything", "whats new", "catch me up", "what needs me"] {
+        for c in ["what did i miss", "what have i missed today", "did i miss anything", "whats new", "catch me up", "what needs me", "so what did i miss while i was away please",
+            "what did i miss overnight", "what did i miss last night", "what did i miss in the last hour", "what have i missed in the past 20 minutes", "what did i miss in the last couple of hours",
+            "anything urgent right now", "did i miss anything important", "did i miss anything yet"] {
             assert!(is_ask(c), "{c}");
         }
-        for c in ["what did she say", "i missed the bus", "whats this"] {
+        for c in ["what did she say", "i missed the bus", "whats this", "whats new in swift 7", "so whats new in rust", "what did i miss in chapter two", "what did i miss in the last chapter", "what did i miss in the last episode this hour", "whats newer"] {
             assert!(!is_ask(c), "{c}");
         }
-        assert_eq!(act_goal("do it"), Some(ActWords::NextStep));
-        assert_eq!(act_goal("please reply to her"), Some(ActWords::Own("reply to her".into())));
-        assert_eq!(act_goal("reply"), Some(ActWords::Own("reply".into())));
-        assert_eq!(act_goal("open notes"), None);
-        assert_eq!(act_goal("replying is hard"), None);
+        assert_eq!(act_goal("do it", "Dana Lee"), Some(ActWords::NextStep));
+        assert_eq!(act_goal("please reply to her", "Dana Lee"), Some(ActWords::Own("reply to her".into())));
+        for c in ["reply", "text him im late", "reply saying yes", "write back to them", "email this to sam", "answer that message",
+            "reply to dana", "reply yes ill be there", "reply that im running late", "text dana ill be ten minutes", "answer yes", "respond to danas email", "draft a reply",
+            "draft an email to dana", "answer her question", "reply to the message", "write back that its done"] {
+            assert_eq!(act_goal(c, "Dana Lee"), Some(ActWords::Own(c.into())), "{c}");
+        }
+        for c in ["text mum", "draft an email to sam", "email this weeks numbers to bob", "message the team",
+            "reply to sam", "reply to sams email saying yes", "respond to the survey", "answer the phone", "answer question three", "answer sams email", "draft a reply to sam", "draft an email", "text danny"] {
+            assert_eq!(act_goal(c, "Dana Lee"), None, "{c}: a task of its own");
+        }
+        assert_eq!(act_goal("open notes", "Dana Lee"), None);
+        assert_eq!(act_goal("replying is hard", "Dana Lee"), None);
     }
 }

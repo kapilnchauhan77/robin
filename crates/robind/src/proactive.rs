@@ -5,13 +5,14 @@
 //! as a `choice_card`, then stores the outcome with `memory::Memory::set_outcome`.
 //!
 //! Scores are tracked per suggestion key (`<trigger pattern key>|<offer id>`): a dismissal halves the score,
-//! an acceptance doubles it back up to 1.0, and a suggestion whose score is below [`MIN_SCORE`] is held back.
+//! an acceptance doubles it back up to 1.0, and a learned suggestion whose score is below [`MIN_SCORE`] is held back.
 use crate::memory::{detail_hash, Outcome, SuggestionRec, TimelineRow};
 use crate::rules::{in_window, parse_clock, Minutes, Rules};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-/// Suggestions scoring under this are not shown. Two dismissals in a row (1.0 to 0.25) silence an offer.
+/// Learned suggestions scoring under this are not shown. Two dismissals in a row (1.0 to 0.25) silence one. A rule the
+/// user wrote is never silenced.
 pub const MIN_SCORE: f32 = 0.3;
 /// Steps after a trigger count as its sequence for this long.
 pub const PATTERN_WINDOW_SECS: i64 = 600;
@@ -92,6 +93,9 @@ impl TriggerSpec {
     }
 }
 
+/// The words a clock rule may have around its time.
+const DAILY: &[&str] = &["am", "pm", "at", "when", "it", "is", "it's", "the", "time", "clock", "o'clock", "every", "each", "day", "daily", "morning", "afternoon", "evening", "night"];
+
 /// Reads the trigger half of a `When` line: "a meeting starts", "app opened Zoom", "I open Zoom", "at 09:00", "the build fails".
 pub fn parse_trigger(text: &str) -> Option<TriggerSpec> {
     let lower = text.to_lowercase();
@@ -106,7 +110,9 @@ pub fn parse_trigger(text: &str) -> Option<TriggerSpec> {
     for (i, tok) in toks.iter().enumerate() {
         if matches!(tok.to_lowercase().as_str(), "at" | "time") {
             if let Some(m) = toks.get(i + 1).and_then(|n| parse_clock_with_suffix(n, toks.get(i + 2).copied())) {
-                return Some(TriggerSpec::Time(m));
+                // A clock rule runs every day. One that says more ("on Mondays") is not read as something else.
+                let rest = toks.iter().enumerate().filter(|(j, _)| *j != i && *j != i + 1);
+                return rest.map(|(_, t)| t.to_lowercase()).all(|t| DAILY.contains(&t.as_str())).then_some(TriggerSpec::Time(m));
             }
         }
     }
@@ -141,7 +147,7 @@ pub struct Suggestion {
     pub text: String,
     /// For `Rule`, the action as the user wrote it. For `Learned`, the steps joined with `; `.
     pub action: String,
-    /// For `Learned`, the recorded steps (`app:Notes`, `action:press:<hash>`).
+    /// For `Learned`, the recorded steps (`app:Notes`).
     pub steps: Vec<String>,
     pub score: f32,
 }
@@ -214,19 +220,24 @@ pub fn due_time_triggers(rules: &Rules, last_check: i64, now: i64, tz_offset: i3
 fn step_label(r: &TimelineRow) -> Option<String> {
     match r.kind.as_str() {
         "app" => Some(format!("app:{}", r.app)),
-        "action" => Some(format!("action:{}:{}", r.app, r.detail_hash)),
         _ => None,
     }
 }
 
-/// Finds sequences of at least two steps (app switches or task actions) that followed the same trigger within
-/// 10 minutes on at least 3 different local days. A sequence that is the start of a longer one seen on as many days is dropped.
+/// Finds sequences of at least two app switches that followed the same trigger within 10 minutes on at least 3
+/// different local days. A sequence that is the start of a longer one seen on as many days is dropped. Task actions do
+/// not count: the timeline has only a hash of what they pressed, which nobody can do again.
 pub fn detect_patterns(timeline: &[TimelineRow], tz_offset: i32) -> Vec<Pattern> {
+    patterns_after(timeline, tz_offset, None)
+}
+
+/// [`detect_patterns`], for one trigger key only when `key` names it.
+fn patterns_after(timeline: &[TimelineRow], tz_offset: i32, key: Option<&str>) -> Vec<Pattern> {
     let mut rows: Vec<&TimelineRow> = timeline.iter().collect();
     rows.sort_by_key(|r| r.t);
     // (trigger key, sequence prefix) -> days it was seen on
     let mut seen: BTreeMap<(String, Vec<String>), BTreeSet<i64>> = BTreeMap::new();
-    for (i, trig) in rows.iter().enumerate().filter(|(_, r)| r.kind == "trigger") {
+    for (i, trig) in rows.iter().enumerate().filter(|(_, r)| r.kind == "trigger" && key.is_none_or(|k| r.app == k)) {
         let own_app = trig.app.strip_prefix("app_opened:").map(|n| format!("app:{n}"));
         let mut labels: Vec<String> = Vec::new();
         for r in rows[i + 1..].iter().take_while(|r| r.t <= trig.t + PATTERN_WINDOW_SECS) {
@@ -295,7 +306,6 @@ fn describe_trigger(key: &str) -> String {
 fn describe_step(label: &str) -> String {
     match label.split(':').collect::<Vec<_>>().as_slice() {
         ["app", name @ ..] => format!("open {}", name.join(":")),
-        ["action", kind, ..] => format!("do a {kind} step"),
         _ => label.into(),
     }
 }
@@ -305,7 +315,7 @@ fn offer_id(s: &str) -> String {
 }
 
 /// Suggestions to show now that `trigger` fired. Empty in quiet hours, for offers shown within the last 10 minutes,
-/// for offers whose score fell under [`MIN_SCORE`] and for learned patterns the user already accepted.
+/// and for learned offers whose score fell under [`MIN_SCORE`].
 pub fn suggest(ctx: &Ctx, trigger: &Trigger) -> Vec<Suggestion> {
     if in_quiet_hours(ctx.rules, ctx.now, ctx.tz_offset) {
         return Vec::new();
@@ -317,7 +327,8 @@ pub fn suggest(ctx: &Ctx, trigger: &Trigger) -> Vec<Suggestion> {
 pub const HOLD_MAX_SECS: i64 = 2 * 3600;
 const HOLD_MAX_ENTRIES: usize = 16;
 
-/// Triggers that fired during quiet hours. Quiet hours hold cards (docs/HANDS.md section 4): the caller calls
+/// Triggers waiting for a card: those that fired during quiet hours, and clock times that came while Robin was busy or
+/// another card was up (docs/HANDS.md section 4): the caller calls
 /// [`Held::hold`] instead of dropping the trigger, and [`Held::release`] on its periodic tick.
 #[derive(Debug, Default)]
 pub struct Held {
@@ -333,7 +344,7 @@ impl Held {
         self.triggers.is_empty()
     }
 
-    /// Keeps `trigger` until quiet hours end. A repeat of the same trigger replaces the older one. At most 16 are kept.
+    /// Keeps `trigger` until a card may show. A repeat of the same trigger replaces the older one. At most 16 are kept.
     pub fn hold(&mut self, trigger: Trigger) {
         self.triggers.retain(|t| t.pattern_key() != trigger.pattern_key() || t.name != trigger.name);
         self.triggers.push(trigger);
@@ -343,26 +354,28 @@ impl Held {
     }
 
     /// Nothing while quiet hours are on. Afterwards: drops triggers older than [`HOLD_MAX_SECS`], re-evaluates the
-    /// rest against the current history (so cooldowns, scores and accepted patterns still apply) and returns the
-    /// suggestions best score first. The caller shows the first one. All held triggers are cleared on release,
-    /// so only the best card is offered.
-    pub fn release(&mut self, ctx: &Ctx) -> Vec<Suggestion> {
+    /// rest against the current history (so cooldowns and scores still apply) and returns the best suggestion, for the
+    /// caller to show, with its trigger. The clock times left that still have a suggestion wait for the next call, since
+    /// they do not come again that day. Any other trigger left is dropped: an app opened hours ago is old news.
+    pub fn release(&mut self, ctx: &Ctx) -> Option<(Trigger, Suggestion)> {
         if self.triggers.is_empty() || in_quiet_hours(ctx.rules, ctx.now, ctx.tz_offset) {
-            return Vec::new();
+            return None;
         }
-        let mut out: Vec<Suggestion> = Vec::new();
+        let mut found: Vec<(Trigger, Suggestion)> = Vec::new();
         for t in std::mem::take(&mut self.triggers) {
             if ctx.now - t.t > HOLD_MAX_SECS {
                 continue;
             }
-            for s in suggest_ignoring_quiet(ctx, &t) {
-                if !out.iter().any(|o| o.key == s.key) {
-                    out.push(s);
-                }
+            // Highest score first; on a tie the user's own rule, which comes first.
+            let best = suggest_ignoring_quiet(ctx, &t).into_iter().reduce(|a, b| if b.score > a.score { b } else { a });
+            if let Some(s) = best {
+                found.push((t, s));
             }
         }
-        out.sort_by(|a, b| b.score.total_cmp(&a.score));
-        out
+        let top = (0..found.len()).reduce(|a, b| if found[b].1.score > found[a].1.score { b } else { a })?;
+        let best = found.remove(top);
+        self.triggers = found.into_iter().map(|(t, _)| t).filter(|t| t.kind == TriggerKind::Time).collect();
+        Some(best)
     }
 }
 
@@ -383,19 +396,16 @@ fn suggest_ignoring_quiet(ctx: &Ctx, trigger: &Trigger) -> Vec<Suggestion> {
         }
     }
     // One learned offer per firing: the best supported pattern, the longer one on a tie.
-    let mut learned: Vec<Pattern> = detect_patterns(ctx.timeline, ctx.tz_offset).into_iter().filter(|p| p.trigger_key == pkey).collect();
+    let mut learned = patterns_after(ctx.timeline, ctx.tz_offset, Some(&pkey));
     learned.sort_by_key(|p| std::cmp::Reverse((p.days, p.steps.len())));
     for p in learned.into_iter().take(1) {
         let key = format!("{pkey}|l:{}", offer_id(&p.steps.join(";")));
-        if ctx.history.iter().any(|r| r.trigger == key && r.outcome == Some(Outcome::Accepted)) {
-            continue;
-        }
         let todo: Vec<String> = p.steps.iter().map(|s| describe_step(s)).collect();
         out.push(Suggestion {
             key,
             kind: TriggerKind::RepeatedSequence,
             source: Source::Learned,
-            text: format!("Each time {} you {}. Take it over?", describe_trigger(&pkey), todo.join(", then ")),
+            text: format!("Each time {} you {}. Do it now?", describe_trigger(&pkey), todo.join(", then ")),
             action: todo.join("; "),
             steps: p.steps,
             score: 1.0,
@@ -404,7 +414,7 @@ fn suggest_ignoring_quiet(ctx: &Ctx, trigger: &Trigger) -> Vec<Suggestion> {
     out.retain_mut(|s| {
         s.score = score(ctx.history, &s.key);
         let cooling = ctx.history.iter().any(|r| r.trigger == s.key && ctx.now - r.t < COOLDOWN_SECS);
-        s.score >= MIN_SCORE && !cooling
+        (s.source == Source::Rule || s.score >= MIN_SCORE) && !cooling
     });
     out
 }
@@ -525,19 +535,21 @@ mod tests {
     }
 
     #[test]
-    fn actions_and_repeated_switches() {
-        let mut rows = Vec::new();
-        for d in 1..=3 {
-            let t0 = d * DAY + 9 * H;
-            rows.push(row(t0, "trigger", "meeting_soon", "evt"));
-            rows.push(row(t0 + 5, "app", "Notes", ""));
-            rows.push(row(t0 + 6, "app", "Notes", "")); // collapsed
-            rows.push(row(t0 + 20, "action", "press", "abc123"));
-            rows.push(row(t0 + 30, "task", "done", ""));
-        }
-        let p = pat(&rows);
+    fn task_actions_are_no_steps_and_repeated_switches_count_once() {
+        let rows = |last: &str| -> Vec<TimelineRow> {
+            (1..=3)
+                .flat_map(|d| {
+                    let t0 = d * DAY + 9 * H;
+                    let app = |o, a| row(t0 + o, "app", a, "");
+                    vec![row(t0, "trigger", "meeting_soon", "evt"), app(5, "Notes"), app(6, "Notes"), row(t0 + 20, "action", "press", "abc123"), app(30, last)]
+                })
+                .collect()
+        };
+        let p = pat(&rows("Slack"));
         assert_eq!(p.len(), 1);
-        assert_eq!(p[0].steps, vec!["app:Notes", "action:press:abc123"]);
+        assert_eq!(p[0].steps, vec!["app:Notes", "app:Slack"]);
+        // "open Notes; do a press step" would be a task nobody can do.
+        assert!(pat(&rows("Notes")).is_empty());
     }
 
     #[test]
@@ -581,6 +593,10 @@ mod tests {
         assert_eq!(parse_trigger("I open Visual Studio Code"), Some(TriggerSpec::AppOpened("Visual Studio Code".into())));
         assert_eq!(parse_trigger("Zoom opens"), Some(TriggerSpec::AppOpened("Zoom".into())));
         assert_eq!(parse_trigger("it rains"), None);
+        assert_eq!(parse_trigger("every morning at 9"), Some(TriggerSpec::Time(540)));
+        for only_some_days in ["at 09:00 on Mondays", "every weekday at 9 am", "on Friday at 17:00"] {
+            assert_eq!(parse_trigger(only_some_days), None, "{only_some_days}: never read as every day");
+        }
     }
 
     #[test]
@@ -666,14 +682,13 @@ mod tests {
         let mut held = Held::default();
         assert!(suggest(&ctx(night, &rules, &[], &[]), &trig).is_empty());
         held.hold(trig);
-        assert!(held.release(&ctx(night + H, &rules, &[], &[])).is_empty(), "still quiet");
+        assert!(held.release(&ctx(night + H, &rules, &[], &[])).is_none(), "still quiet");
         assert_eq!(held.len(), 1);
         let morning = 51 * DAY + 7 * H + 60;
         let mut held2 = Held::default();
         held2.hold(Trigger { kind: TriggerKind::MeetingSoon, name: "e".into(), t: morning - 1800 });
         let out = held2.release(&ctx(morning, &rules, &[], &[]));
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].action, "open the notes doc");
+        assert_eq!(out.unwrap().1.action, "open the notes doc");
         assert!(held2.is_empty());
     }
 
@@ -683,12 +698,12 @@ mod tests {
         let t0 = 50 * DAY + 3 * H;
         let mut held = Held::default();
         held.hold(Trigger { kind: TriggerKind::MeetingSoon, name: "e".into(), t: t0 });
-        assert!(held.release(&ctx(t0 + HOLD_MAX_SECS + 1, &rules, &[], &[])).is_empty());
+        assert!(held.release(&ctx(t0 + HOLD_MAX_SECS + 1, &rules, &[], &[])).is_none());
         assert!(held.is_empty());
     }
 
     #[test]
-    fn dismissals_silence_an_offer_and_cooldown_blocks_repeats() {
+    fn dismissals_never_silence_the_users_own_rule_and_cooldown_blocks_repeats() {
         let rules = Rules::parse("## When\n- a meeting starts, open the notes doc\n");
         let now = 50 * DAY + 10 * H;
         let trig = Trigger { kind: TriggerKind::MeetingSoon, name: "e".into(), t: now };
@@ -701,13 +716,13 @@ mod tests {
         let s = suggest(&ctx(now, &rules, &[], &one), &trig);
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].score, 0.5);
-        // Two dismissals: silenced.
+        // Two dismissals: the user wrote the rule, so it still runs.
         let two = [rec(1, now - 3 * DAY, Some(Outcome::Dismissed)), rec(2, now - 2 * DAY, Some(Outcome::Dismissed))];
-        assert!(suggest(&ctx(now, &rules, &[], &two), &trig).is_empty());
+        assert_eq!(suggest(&ctx(now, &rules, &[], &two), &trig).len(), 1);
     }
 
     #[test]
-    fn learned_pattern_is_offered_after_the_trigger_and_not_after_accept() {
+    fn learned_pattern_is_offered_after_the_trigger_until_dismissed_twice() {
         let rules = Rules::default();
         let mut tl = Vec::new();
         for d in 1..=3 {
@@ -724,9 +739,10 @@ mod tests {
         // A different trigger gets nothing.
         let other = Trigger { kind: TriggerKind::AppOpened, name: "Teams".into(), t: now };
         assert!(suggest(&ctx(now, &rules, &tl, &[]), &other).is_empty());
-        // After accepting it is not offered again.
-        let acc = [SuggestionRec { id: 1, trigger: s[0].key.clone(), t: now - 3 * DAY, outcome: Some(Outcome::Accepted) }];
-        assert!(suggest(&ctx(now, &rules, &tl, &acc), &trig).is_empty());
+        // Accepting it ran the steps once, so it is offered the next time too. Two dismissals silence it.
+        let past = |outcome| [2, 3].map(|d| SuggestionRec { id: -d, trigger: s[0].key.clone(), t: now - d * DAY, outcome: Some(outcome) });
+        assert_eq!(suggest(&ctx(now, &rules, &tl, &past(Outcome::Accepted)), &trig).len(), 1);
+        assert!(suggest(&ctx(now, &rules, &tl, &past(Outcome::Dismissed)), &trig).is_empty());
     }
 
     #[test]

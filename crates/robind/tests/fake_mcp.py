@@ -2,6 +2,7 @@
 """A tiny MCP server over stdio for robind tests. Newline-delimited JSON-RPC 2.0."""
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -70,6 +71,14 @@ for line in sys.stdin:
         elif name == "sleep":
             time.sleep(float(args.get("secs", 1)))
             reply(id_, text("slept"))
+        elif name == "path":
+            reply(id_, text(os.environ.get("PATH", "")))
+        elif name == "spawn_child":
+            # Like npx: the real work is in a child that does not watch our stdin.
+            reply(id_, text(str(subprocess.Popen(["sleep", "300"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL).pid)))
+        elif name == "stop_reading":
+            reply(id_, text("ok"))
+            time.sleep(60)
         elif name == "exit_after_reply":
             reply(id_, text("bye"))
             sys.exit(0)

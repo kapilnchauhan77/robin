@@ -268,10 +268,27 @@ async function refit() {
   if (api && shown.size) api.updateScene({ appState: fitView([...shown.values()], true), captureUpdate: CaptureUpdateAction.NEVER });
 }
 
-/** The user asked for this node: when it is off screen, the whole drawing comes back into view. */
+const READABLE_ZOOM = 0.7; // a shape's label is still readable
+let pointed = null; // the node of the newest point
+
+/** The user asked for this node: when it is off screen or too small to read, the view goes to it. */
 function bringIntoView(node) {
+  if (node !== pointed) return;
+  // Moving the board under a drag would move what is dragged.
+  if (userBusy()) {
+    setTimeout(bringIntoView, 200, node);
+    return;
+  }
   const b = calloutBox(node);
-  if (b && (b.x < 0 || b.y < 0 || b.x + b.w > paneWidth() || b.y + b.h > window.innerHeight)) refit();
+  if (!b) return;
+  const zoom = api.getAppState().zoom.value;
+  if (zoom >= READABLE_ZOOM && b.x >= 0 && b.y >= 0 && b.x + b.w <= paneWidth() && b.y + b.h <= window.innerHeight) return;
+  const el = api.getSceneElements().find((e) => e.id === ids.node(node));
+  const z = Math.max(zoom, READABLE_ZOOM);
+  api.updateScene({
+    appState: { zoom: { value: z }, scrollX: paneWidth() / (2 * z) - (el.x + el.width / 2), scrollY: window.innerHeight / (2 * z) - (el.y + el.height / 2) },
+    captureUpdate: CaptureUpdateAction.NEVER,
+  });
 }
 
 const openInEditor = (path, line) => send({ type: 'open_in_editor', path, line });
@@ -298,7 +315,8 @@ function connect() {
       showCallout(normalizeCallout(m));
     } else if (m.type === 'point') {
       const p = normalizePoint(m);
-      if (p?.show) bringIntoView(p.node);
+      pointed = p?.node ?? null;
+      if (p?.show) bringIntoView(pointed);
       showPoint(p);
     } else if (m.type === 'code') {
       const c = m.path === null ? null : normalizeCode(m);

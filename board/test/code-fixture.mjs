@@ -229,6 +229,50 @@ await feed({ type: 'code', path: null });
 await page.waitForTimeout(500);
 const closed = await box('#robin-board');
 check('C2 path null closes the panel and the board is full width again', (await page.locator('#robin-code').count()) === 0 && Math.abs(closed.w - 1440) < 2);
+// Pointing on a drawing larger than the window, even at the smallest zoom (fresh page: no view the user chose) ----
+await page.reload();
+await page.waitForFunction(() => window.__feed && window.__robinCheck);
+const ids = Array.from({ length: 120 }, (_, i) => `s${i}`);
+await feed({ type: 'graph', rev: 1, graph: {
+  title: 'Large', groups: [],
+  nodes: ids.map((id, i) => ({ id, label: `Service number ${i}`, kind: 'box' })),
+  edges: ids.slice(1).map((id, i) => ({ from: ids[Math.floor(i / 3)], to: id })),
+} });
+await page.waitForFunction(() => window.__robinCheck().shapes === 120, null, { timeout: 90000 });
+await page.waitForTimeout(2000);
+const boxes = () => page.evaluate((list) => list.map((id) => ({ id, ...window.__robinScreenBox(`rb-n-${id}`) })), ids);
+const inside = (b) => b.x >= 0 && b.y >= 0 && b.x + b.w <= 1440 && b.y + b.h <= 900;
+const fromMiddle = (b) => Math.hypot(b.x + b.w / 2 - 720, b.y + b.h / 2 - 450);
+const furthest = async () => (await boxes()).sort((a, b) => fromMiddle(b) - fromMiddle(a))[0];
+const zoomOf = (b, was) => (0.3 * b.w) / was.w; // the fitted view is at the smallest zoom, 0.3
+const far = await furthest();
+await feed({ type: 'point', node: far.id, show: true });
+await page.waitForTimeout(600);
+const found = await node(far.id);
+check('large drawing: the pointed shape ends up in the window at a readable zoom', !inside(far) && inside(found) && zoomOf(found, far) >= 0.69, `${far.x.toFixed(0)},${far.y.toFixed(0)} -> ${found.x.toFixed(0)},${found.y.toFixed(0)} zoom ${zoomOf(found, far).toFixed(2)}`);
+await page.screenshot({ path: join(out, 'point-large.png') });
+await feed({ type: 'point', node: far.id, show: true });
+await page.waitForTimeout(400);
+const again = await node(far.id);
+check('a shape visible at a readable size does not move the view', inside(again) && again.x === found.x && again.y === found.y && again.w === found.w);
+
+// A point while the user drags a shape waits for the drop.
+await page.mouse.move(700, 500);
+await page.mouse.wheel(100, 100);
+await page.waitForTimeout(400);
+const held = (await boxes()).find((b) => b.x > 100 && b.x + b.w < 1300 && b.y > 150 && b.y + b.h < 800);
+const target = await furthest();
+await page.mouse.move(held.x + held.w / 2, held.y + held.h / 2);
+await page.mouse.down();
+await page.mouse.move(held.x + held.w / 2 + 40, held.y + held.h / 2 + 30, { steps: 5 });
+await feed({ type: 'point', node: target.id, show: true });
+await page.waitForTimeout(700);
+const during = await node(target.id);
+await page.mouse.up();
+await page.waitForTimeout(700);
+const after = await node(target.id);
+check('a point during a drag waits for the drop, then shows the shape', !inside(target) && during.x === target.x && during.y === target.y && during.w === target.w && inside(after), `target held at ${during.x.toFixed(0)},${during.y.toFixed(0)} (was ${target.x.toFixed(0)},${target.y.toFixed(0)}) -> ${after.x.toFixed(0)},${after.y.toFixed(0)}`);
+
 check('page had no errors', errors.length === 0, errors.slice(0, 3).join(' | '));
 check('page made no request to another host', otherHosts.length === 0, otherHosts.slice(0, 3).join(' | '));
 

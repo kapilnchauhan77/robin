@@ -75,7 +75,14 @@ fn install(add: bool, args: &[String]) -> i32 {
     }
     let mut code = 0;
     for (path, is_claude) in [(claude, true), (codex, false)] {
-        let before = std::fs::read_to_string(&path).unwrap_or_default();
+        let before = match ah::read_file(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                println!("{}: skipped (cannot read it: {e})", path.display());
+                code = 1;
+                continue;
+            }
+        };
         let edit = match (add, is_claude) {
             (true, true) => ah::claude_install(&before, &hook),
             (false, true) => ah::claude_uninstall(&before),

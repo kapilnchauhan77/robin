@@ -35,6 +35,8 @@ pub enum Kind {
     Docmap,
     /// "What does the RCM guide say about …": Codex answers from one document.
     Docask,
+    /// "Tell the robin agent to …": a message to a Claude or Codex session.
+    Message,
 }
 
 impl Kind {
@@ -45,8 +47,10 @@ impl Kind {
             Kind::Handoff => "handoff",
             Kind::Docmap => "docmap",
             Kind::Docask => "docask",
+            Kind::Message => "message",
         }
     }
+    /// A kind a model may name for a heavy request. Never `Message`: that job can edit files and needs its Send card.
     pub fn parse(s: &str) -> Option<Kind> {
         match s {
             "codemap" => Some(Kind::Codemap),
@@ -63,6 +67,7 @@ impl Kind {
     pub fn read_only(self) -> bool {
         match self {
             Kind::Codemap | Kind::Docmap | Kind::Docask | Kind::Research | Kind::Handoff => true,
+            Kind::Message => false,
         }
     }
 }
@@ -195,7 +200,7 @@ pub fn default_eta_ms(kind: Kind, files: u32) -> f64 {
     match kind {
         Kind::Codemap => (90_000.0 + 15_000.0 * (files as f64 / 100.0)).min(600_000.0),
         Kind::Research => 180_000.0,
-        Kind::Handoff => 120_000.0,
+        Kind::Handoff | Kind::Message => 120_000.0,
         Kind::Docmap => (60_000.0 + 10_000.0 * (files as f64 / 100.0)).min(300_000.0),
         Kind::Docask => (40_000.0 + 3_000.0 * (files as f64 / 100.0)).min(120_000.0),
     }
@@ -490,7 +495,8 @@ impl Jobs {
         let eta = self.eta(kind, files);
         let label: String = label.chars().take(60).collect();
         self.jobs.push(Job { id: id.into(), kind, label: label.clone(), started: now, eta_ms: eta, steps: 0, state: State::Running, size: size_bucket(kind, files), then, key, half_told: false, late: 0 });
-        let text = format!("This needs a deeper look, so I\u{2019}ve started a job: {label}. About {} min.", minutes(eta));
+        let lead = if kind == Kind::Message { "I\u{2019}ve started a job" } else { "This needs a deeper look, so I\u{2019}ve started a job" };
+        let text = format!("{lead}: {label}. About {} min.", minutes(eta));
         if self.screen_free {
             self.next += 1;
             let cid = format!("jb.c{}", self.next);
@@ -758,7 +764,8 @@ fn parse_history(text: &str) -> Vec<(Kind, u8, f64)> {
     let Ok(Value::Array(a)) = serde_json::from_str::<Value>(text) else { return vec![] };
     a.iter()
         .filter_map(|v| {
-            let k = Kind::parse(v["kind"].as_str()?)?;
+            let k = v["kind"].as_str()?;
+            let k = if k == Kind::Message.as_str() { Kind::Message } else { Kind::parse(k)? };
             let s = v["size"].as_u64().filter(|s| *s <= 3)? as u8;
             let ms = v["ms"].as_f64().filter(|m| m.is_finite() && *m > 0.0 && *m < 86_400_000.0)?;
             Some((k, s, ms))
@@ -794,6 +801,16 @@ mod tests {
 
     fn tour() -> Then {
         Then::Tour { root: "/r/robin".into(), name: "robin".into(), doc: None }
+    }
+
+    #[test]
+    fn a_message_job_says_what_it_is_keeps_its_eta_and_is_never_a_models_choice() {
+        let mut j = Jobs::new(None);
+        let o = j.start(0.0, "m1", Kind::Message, "messaging Claude", 0, Then::Agents, None);
+        assert_eq!(cards(&o), ["I\u{2019}ve started a job: messaging Claude. About 2 min."]);
+        assert_eq!(parse_history(r#"[{"kind":"message","size":0,"ms":5000}]"#), vec![(Kind::Message, 0, 5000.0)]);
+        // A heavy request names its kind with `parse`: a job that can edit files is not one of them.
+        assert_eq!(Kind::parse("message"), None);
     }
 
     #[test]

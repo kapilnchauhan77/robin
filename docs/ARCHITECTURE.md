@@ -182,12 +182,12 @@ The riskiest assumption is the Skydive loop: conversation, then attention, then 
 | P3 Skills | Excalidraw, browser extension, Mail, Calendar, Finder, ink overlay | The Skydive Excalidraw demo reproduced with Implied mode turned on |
 | P4 Services | MCP hub and connectors for mail, calendar, Slack, GitHub | "Summarise my unread mail" and "create an issue" |
 | P5 Proactive | Triggers, cards, learned patterns, automation builder | One week of use: at least 2 suggestions a day, 40% or more accepted |
-| P6 Reach | Passed, with a stand-in phone | 21 Dec 10:15–10:18: a `robin-phone` task (TextEdit, 3 steps) ran on the Mac through the TLS relay on omarch-dev over Tailscale (`tls://100.84.101.115:7878`, pinned). Kapil turned a second VPN on at 10:17:46, mid-task, and the task finished (`done 3`). The link did not need to redial, because the Tailscale path survived; redial and resume are covered by tests. Still missing: a real phone app, since the phone was the CLI stand-in on the Mac. `robin-pair` is the Mac-side pairing step. The mic crash on an audio device change found during the test is fixed (8e83bdf) |
+| P6 Reach | Passed, with a stand-in phone | 21 Dec 10:15–10:18: a `robin-phone` task (TextEdit, 3 steps) ran on the Mac through the TLS relay on omarch-dev over Tailscale (pinned certificate). Kapil turned a second VPN on at 10:17:46, mid-task, and the task finished (`done 3`). The link did not need to redial, because the Tailscale path survived; redial and resume are covered by tests. Still missing: a real phone app, since the phone was the CLI stand-in on the Mac. `robin-pair` is the Mac-side pairing step. The mic crash on an audio device change found during the test is fixed (8e83bdf) |
 | Later | Windows, a plugin runtime if MCP proves too limited | Decided after P6 |
 
-## 7. Status and open work (21 Dec 2026)
+## 7. Status and open work (22 Dec 2026)
 
-This section keeps track of what is done, what is being built and what waits on someone, so nothing is lost between sessions.
+This section keeps track of what is done, what is being built and what waits on someone, so nothing is lost between sessions. The code audit of 22 Dec, with every function, its bottleneck and its issues, is in [audit/](audit/README.md).
 
 ### 7.1 Exit tests
 
@@ -198,7 +198,7 @@ This section keeps track of what is done, what is being built and what waits on 
 | P3 Skills | Not run | Kapil runs the Skydive demo with Implied mode on ("Robin, start a diagram of …", 2 minutes of talk, "Robin, stop drawing"). Then measure speech to first shape and to each batch from the logs |
 | P4 Services | Passed | "Summarise my unread mail" (Gmail connector, 5.8 s) and "create an issue" (GitHub connector, issue #1) |
 | P5 Proactive | Running | One week of use. The count runs automatically on 28 Dec 2026 from `audit.jsonl` |
-| P6 Reach | Blocked | The TLS relay is built for Linux. It waits until omarch-dev is reachable. Then rebuild the relay at the current main, deploy it, pair the phone, and switch Wi-Fi to VPN. A Mac-side pairing step that writes `reach.json` is still missing |
+| P6 Reach | Passed, with a stand-in phone | See the phase table in section 6. A real phone app is still missing |
 
 ### 7.2 Features beyond the roadmap
 
@@ -206,13 +206,13 @@ This section keeps track of what is done, what is being built and what waits on 
 |---|---|---|
 | Warm Codex brain (gpt-6.1-terra) for Look, ambient, monitor, notify, diagram and teach | Done | Hands stays on Claude because terra scored 14 of 20 |
 | Live monitor and guide ("Robin, what next?", stuck cards) | Done | |
-| Clarifying questions (Hands asks on a card) | Done, fixes in progress | See 7.3 |
-| Teaching mode (`docs/TEACH.md`) | Built, not usable yet | It starts only on "teach me …". "Start teaching mode" started the drawing board instead. Start phrases and the security fixes are in 7.3 |
-| Agent hub: list Claude and Codex sessions, show a card when one waits for Kapil, pass a message after an OK, hand complex questions to ChatGPT (default) or Claude in a project folder (an existing one, or a new `~/Robin/projects/<name>`), report the result on a card | Built and merged, hooks not installed | `docs/AGENTS.md`. Resumed runs are limited to their folder (Codex workspace-write, checked with a real resume). Install with `Robin.app/Contents/MacOS/robin-hook install` only after Kapil OKs the exact lines from `--dry-run` |
-| Explain tour and heavy jobs (Kapil, 21 Dec) | Being built | "Explain your code": a Codex job reads the repo into a checked code map (cached per commit). Robin draws the architecture one part at a time, with a callout and spoken explanation, then asks one question per part and re-explains on a wrong answer. Next it shows each part's code in its own code panel, with notes above the lines and "Open in editor", then goes deeper. Heavy tasks become Codex jobs: Robin says it started one, gives an ETA, updates on request and on its own, and continues when the job is done. Robin speaks explanations aloud, and "quiet" mutes it |
+| Clarifying questions (Hands asks on a card) | Done | See 7.3 |
+| Teaching mode (`docs/TEACH.md`) | Done | Starts on "teach me …", "start teaching mode", "lesson on …" and similar phrases |
+| Agent hub: list Claude and Codex sessions, show a card when one waits for Kapil, pass a message after an OK, hand complex questions to ChatGPT (default) or Claude in a project folder (an existing one, or a new `~/Robin/projects/<name>`), report the result on a card | Done, hooks installed | `docs/AGENTS.md`. Resumed runs are limited to their folder (Codex workspace-write, checked with a real resume). `Robin.app/Contents/MacOS/robin-hook install --dry-run` shows the lines it adds |
+| Explain tour and heavy jobs (Kapil, 21 Dec) | Built, not yet tried live by Kapil | "Explain your code": a Codex job reads the repo into a checked code map (cached per commit). Robin draws the architecture one part at a time, with a callout and spoken explanation, then asks one question per part and re-explains on a wrong answer. Next it shows each part's code in its own code panel, with notes above the lines and "Open in editor", then goes deeper. Heavy tasks become Codex jobs: Robin says it started one, gives an ETA, updates on request and on its own, and continues when the job is done. Robin speaks explanations aloud, and "quiet" mutes it |
 | History graph of the user (`docs/HISTORY.md`) | Built, nightly job not installed | `robin-history refresh` rebuilds `~/Robin/history/graph.json` incrementally: only new and changed notes go to terra through Ontology Anything (pinned commit, `tools/history/setup.sh`). Calendar, Contacts, git and Hex stay offline. Cleanup merges one name under several types, joins the user's own addresses to the user, drops one-note topics and sums commit counts per e-mail. Robin answers "what do you know about X" from the graph (no model), adds up to 5 facts to Look, Hands, lesson and hand-off prompts that name a known person, organisation or project, refreshes on request and forgets on a click. Install the 03:30 launchd agent with `robin-history install` after review. The scheduled run does not get Robin.app's Calendar, Contacts or removable-volume access and keeps those sources' last results until `robin-history` is given access (`docs/HISTORY.md` section 1) |
 
-### 7.3 Fixes in progress
+### 7.3 Fixes from earlier reviews
 
 From the review of clarifying questions and teaching mode:
 
@@ -253,9 +253,8 @@ From the final review of the F and G fixes:
 
 - [x] Re-run the stale 100x checks (`codex-no-tools`, `codex-lifecycle`, `brain-fallback`)
 - [x] Opus review of the fixes and the agent hub, at most 2 fix rounds
-- [ ] Merge the agent hub branch, rebuild, push to `origin/main` (local main is ahead of the 271f4f3 already pushed)
-- [ ] Kapil OKs the hook lines, then they are installed
-- [ ] Kapil retries "open Prashant", a lesson and an annotated question
+- [x] Agent hub merged and its hooks installed
+- [ ] Kapil retries opening a chat by name, a lesson and an annotated question
 
 ### 7.5 Known open risks
 

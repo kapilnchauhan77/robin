@@ -242,3 +242,43 @@ fn robind_never_outlives_its_app() {
     let _s = connect(&d, std::process::id());
     assert!(exits_within(&mut d, 6.0).is_none(), "exited with an app connected");
 }
+
+#[test]
+fn orders_inside_one_long_utterance_run_once_and_the_talk_around_them_is_drawn_once() {
+    let d = start(dir("long"), 0.0);
+    let mut s = connect(&d, std::process::id());
+    let mut got = vec![];
+    // One utterance all along: every message has the whole text so far and only the last is final.
+    let mut text = String::new();
+    let mut say = |s: &mut UnixStream, more: &str, quiet: bool, fin: bool| {
+        for w in more.split_whitespace() {
+            text = format!("{text} {w}").trim().to_string();
+            send(s, json!({"type":"transcript","utterance":1,"text":text,"final":false,"t_speech_end":null,"t_heard":now_ms()}));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if quiet || fin {
+            send(s, json!({"type":"transcript","utterance":1,"text":text,"final":fin,"t_speech_end":now_ms(),"t_heard":now_ms()}));
+        }
+    };
+    say(&mut s, "Robin, start a diagram. Payments use the gateway for every single card order.", true, false);
+    let drew = |g: &[Value], n: usize| labels(g).iter().filter(|l| l.starts_with("Drew ")).count() >= n;
+    assert!(wait_for(&mut s, &mut got, 15.0, |g| drew(g, 1)), "{:?} {:?}", labels(&got), model_saw(&d));
+    // The order is the last thing said: a pause ends it.
+    say(&mut s, "Robin, point at the gateway.", true, false);
+    std::thread::sleep(Duration::from_millis(1600));
+    say(&mut s, "Yes. Robin, open Calculator. Invoices land in the ledger every single night.", true, false);
+    assert!(wait_for(&mut s, &mut got, 10.0, |g| drew(g, 2)), "{:?} {:?}", labels(&got), model_saw(&d));
+    say(&mut s, "Robin, stop drawing. Lunch is at noon today.", false, true);
+    assert!(wait_for(&mut s, &mut got, 10.0, |g| labels(g).iter().any(|l| l == "Diagram saved")), "{:?}", labels(&got));
+
+    let saw = model_saw(&d).join("\n");
+    for (words, times) in [("card order", 1), ("Invoices land in the ledger", 1), ("Lunch", 0), ("Calculator", 0), ("start a diagram", 0)] {
+        assert_eq!(saw.matches(words).count(), times, "{words}: {saw}");
+    }
+    assert!(!got.iter().any(|m| m["type"] == "action"), "{got:?}");
+    let audit = std::fs::read_to_string(d.dir.join("audit.jsonl")).unwrap();
+    let ends: Vec<Value> = audit.lines().filter_map(|l| serde_json::from_str(l).ok()).filter(|v: &Value| v["kind"] == "diagram_end").collect();
+    assert_eq!(ends.len(), 1, "{audit}");
+    assert_eq!(ends[0]["pointed"], 1, "{}", ends[0]);
+    assert!(!audit.contains("gateway") && !audit.contains("Invoices"), "what was said is in the audit");
+}

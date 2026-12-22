@@ -310,10 +310,22 @@ fn replies(rest: &[&str], who: &str) -> bool {
         ["the", next, ..] if to => MESSAGE.contains(next) || ["first", "top", "latest"].contains(next) || is_sender(next, who),
         [w, ..] if is_sender(w, who) => true,
         _ if object.iter().take(3).any(|w| ELSE.contains(w)) => false,
+        _ if !to && ends_with_other(object, who) => false,
         [w, ..] if to => ["this", "that"].contains(w),
         // "Sam's email".
         [w, next, ..] if w.ends_with('s') && MESSAGE.contains(next) => ["yes", "this"].contains(w),
         _ => true,
+    }
+}
+
+/// A short reply whose last words name someone else: "yes to Sam", "on Slack to Sam saying yes". Only up to four words:
+/// a longer one is more likely the reply's own text ("ill send it to Sam").
+fn ends_with_other(rest: &[&str], who: &str) -> bool {
+    const SAME: &[&str] = &["her", "him", "them", "everyone", "all", "this", "that", "it", "me", "us", "you"];
+    let n = rest.iter().position(|w| ["that", "saying"].contains(w)).unwrap_or(rest.len());
+    match &rest[..n] {
+        [head @ .., "to", w] => head.len() <= 2 && !SAME.contains(w) && !MESSAGE.contains(w) && !is_sender(w, who),
+        _ => false,
     }
 }
 
@@ -1211,11 +1223,13 @@ mod tests {
         assert_eq!(act_goal("please reply to her", "Dana Lee"), Some(ActWords::Own("reply to her".into())));
         for c in ["reply", "text him im late", "reply saying yes", "write back to them", "email this to sam", "answer that message",
             "reply to dana", "reply yes ill be there", "reply that im running late", "text dana ill be ten minutes", "answer yes", "respond to danas email", "draft a reply",
-            "draft an email to dana", "answer her question", "reply to the message", "write back that its done"] {
+            "draft an email to dana", "answer her question", "reply to the message", "write back that its done",
+            "reply yes to dana", "reply that i will talk to sam", "reply ill send it to sam", "reply send it to me"] {
             assert_eq!(act_goal(c, "Dana Lee"), Some(ActWords::Own(c.into())), "{c}");
         }
         for c in ["text mum", "draft an email to sam", "email this weeks numbers to bob", "message the team",
-            "reply to sam", "reply to sams email saying yes", "respond to the survey", "answer the phone", "answer question three", "answer sams email", "draft a reply to sam", "draft an email", "text danny"] {
+            "reply to sam", "reply to sams email saying yes", "respond to the survey", "answer the phone", "answer question three", "answer sams email", "draft a reply to sam", "draft an email", "text danny",
+            "reply yes to sam", "reply on slack to sam", "reply on slack to sam saying yes"] {
             assert_eq!(act_goal(c, "Dana Lee"), None, "{c}: a task of its own");
         }
         assert_eq!(act_goal("open notes", "Dana Lee"), None);

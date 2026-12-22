@@ -47,6 +47,12 @@ fn refresh(scheduled: bool) -> ExitCode {
     let (oa, run, shim_cache) = (paths.oa.clone(), paths.cache.join("run"), paths.cache.join("shim"));
     let mut extract = |notes: &[(String, String)]| {
         eprintln!("robin-history: {} note(s) to the model", notes.len());
+        // Without OA there is nothing to run: run_oa says so.
+        let ready = if oa.is_file() { robind::codex::ready_home(&h, &robind::codex::user_auth()) } else { Ok(()) };
+        if let Err(e) = ready {
+            eprintln!("robin-history: Codex is not ready ({e})");
+            return notes.iter().map(|(rel, _)| (rel.clone(), Err(e.clone()))).collect();
+        }
         hb::run_oa(&oa, &run, &shim_cache, notes, hb::OA_TIMEOUT)
     };
     let r = hb::refresh(&paths, &cfg, &mut extract);

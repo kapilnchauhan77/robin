@@ -90,11 +90,32 @@ pub fn find_codex() -> Option<PathBuf> {
 /// tool feature off. The directory is 0700 and every file in it 0600 (the app-server also runs with umask 077).
 pub fn robin_home() -> std::io::Result<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME").ok_or_else(|| std::io::Error::other("HOME"))?);
-    let dir = home.join("Library/Caches/Robin/codex");
-    std::fs::create_dir_all(&dir)?;
-    lock_down(&dir)?;
-    write_private(&dir.join("config.toml"), &config_toml())?;
+    let dir = home.join(HOME_DIR);
+    set_up(&dir)?;
     Ok(dir)
+}
+
+const HOME_DIR: &str = "Library/Caches/Robin/codex";
+
+fn set_up(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    lock_down(dir)?;
+    write_private(&dir.join("config.toml"), &config_toml())
+}
+
+/// Robin's Codex home under `user_home`, ready for the history shim's app-server when robind never set it up or its
+/// cache was cleared. robind may be running on it, so a home and a link that are there stay as they are. `auth`: the
+/// user's sign-in. Errors are codes, as in [`link_auth`].
+pub fn ready_home(user_home: &Path, auth: &Path) -> Result<(), String> {
+    let dir = user_home.join(HOME_DIR);
+    if std::fs::read_to_string(dir.join("config.toml")).ok() != Some(config_toml()) {
+        set_up(&dir).map_err(|_| "codex_home".to_string())?;
+    }
+    let link = dir.join("auth.json");
+    if link.is_symlink() {
+        return Ok(());
+    }
+    link_auth(&link, auth)
 }
 
 /// Robin's `config.toml`.
@@ -1244,6 +1265,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn a_history_run_sets_up_a_missing_codex_home_and_keeps_a_link_that_is_there() {
+        let home = scratch("ready");
+        let dir = home.join("Library/Caches/Robin/codex");
+        let (auth, other) = (home.join("auth.json"), home.join("other.json"));
+        ready_home(&home, &auth).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("config.toml")).unwrap(), config_toml());
+        assert_eq!(std::fs::read_link(dir.join("auth.json")).unwrap(), auth);
+        // launchd may not have the CODEX_HOME that robind linked to.
+        ready_home(&home, &other).unwrap();
+        assert_eq!(std::fs::read_link(dir.join("auth.json")).unwrap(), auth);
+        std::fs::remove_file(dir.join("auth.json")).unwrap();
+        std::fs::write(dir.join("auth.json"), "{}").unwrap();
+        assert_eq!(ready_home(&home, &auth).unwrap_err(), "codex_auth_split");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

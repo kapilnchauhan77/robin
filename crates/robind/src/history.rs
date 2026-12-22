@@ -454,12 +454,22 @@ fn mentions(text: &str, forgotten: &[String]) -> bool {
         || text.split(|c: char| c.is_whitespace() || "<>()[],;:/\"'".contains(c)).any(mail)
 }
 
-/// `text` has one of `keys` in it as whole words, with punctuation read as spaces or dropped (as in the keys:
-/// "Jean-Luc", an e-mail address).
+/// `text` has one of `keys` in it as whole words. The keys have lost their punctuation ("jeanluc picard", an e-mail
+/// address), so a word of a key may be several words of the text ("Jean-Luc Picard's"), never the other way round.
 fn text_names<'a>(text: &str, mut keys: impl Iterator<Item = &'a String>) -> bool {
-    let spaced: String = text.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
-    let read = [normalize(&spaced), normalize(text)].map(|t| format!(" {t} "));
-    keys.any(|k| !k.is_empty() && read.iter().any(|t| t.contains(&format!(" {k} "))))
+    fn starts(mut words: &[&str], key: &str) -> Option<()> {
+        for k in key.split(' ') {
+            let mut left = k;
+            while !left.is_empty() {
+                left = left.strip_prefix(*words.first()?)?;
+                words = &words[1..];
+            }
+        }
+        Some(())
+    }
+    let text = text.to_lowercase();
+    let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    keys.any(|k| !k.is_empty() && (0..words.len()).any(|i| starts(&words[i..], k).is_some()))
 }
 
 /// Whether `f` holds for any text in `v`.
@@ -1435,6 +1445,24 @@ mod tests {
         // Its own write is not a change to reload.
         assert!(!reload(&mut h, 1.0, true));
         assert!(h.find("crosscheck").is_some());
+        // A name with punctuation inside goes too, also as a possessive and in a note's path.
+        for (name, last) in [("Jean-Luc Picard", "picard"), ("Sean O'Brien", "brien"), ("Sean O\u{2019}Brien", "brien")] {
+            let mut g = sample();
+            let note = format!("obsidian/People/{name}.md");
+            g.entities.push(ent("p", "Person", name, &note));
+            g.entities.push(ent("m", "Meeting", &format!("{name}'s exit talk"), "obsidian/Standup.md"));
+            g.relations.push(rel("r9", "ABOUT", "m", "x", "obsidian/Standup.md"));
+            g.relations[3].provenance[0].source = note;
+            g.entities[3].properties.insert("summary".into(), json!(format!("Matching tool, {name}'s last project")));
+            let (d, mut h) = hist(&g);
+            assert_eq!(forget(&mut h, name), 2, "{name} and the meeting");
+            let graph = fs::read_to_string(d.path().join("h/graph.json")).unwrap();
+            for t in [graph, h.context("draft a note about CrossCheck").unwrap(), answer(&h, None, "CrossCheck").0] {
+                assert!(!t.to_lowercase().contains(last) && t.contains("CrossCheck"), "{name}: {t}");
+            }
+        }
+        // The spaces of a name are ends of words: "Ann A" is not in "Anna".
+        assert!(!mentions("Anna went", &["ann a".into()]) && mentions("Ann A. went", &["ann a".into()]));
     }
 
     #[test]

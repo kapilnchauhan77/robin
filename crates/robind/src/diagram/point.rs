@@ -160,12 +160,21 @@ pub fn is_end(rest: &str) -> bool {
     ENDS.iter().any(|e| e.trim_start() == rest)
 }
 
-/// An order to point that was misheard ("coins at the gateway", "I like the gateway"), as it was meant. Only when the
-/// rest of it names exactly one shape.
+/// An order to point said another way than it is known by, as it was meant: misheard ("coins at the gateway", "I like the
+/// gateway") when the rest of it names exactly one shape, or with a word before it ("just point at the gateway").
 pub fn misheard(cmd: &str, names: &Names) -> Option<String> {
-    let rest = MISHEARD.iter().find_map(|m| cmd.strip_prefix(m)?.strip_prefix(' '))?;
+    let mut c = cmd;
+    while let Some(r) = ["just ", "kindly ", "then ", "next "].iter().find_map(|p| c.strip_prefix(p)) {
+        c = r;
+    }
+    if c.len() < cmd.len() && asked(c, names).is_some() {
+        return Some(c.to_string());
+    }
+    // "Going to have the payment gateway", in a recording. These are common words, so only with the whole name.
+    let whole = c.strip_prefix("going to have ").filter(|r| r.starts_with("the "));
+    let rest = whole.or_else(|| MISHEARD.iter().find_map(|m| c.strip_prefix(m)?.strip_prefix(' ')))?;
     let order = format!("point at {rest}");
-    asked(&order, names).filter(|t| t.len() == 1).map(|_| order)
+    asked(&order, names).filter(|t| t.len() == 1 && (whole.is_none() || asked_whole(&order, names))).map(|_| order)
 }
 
 #[cfg(test)]

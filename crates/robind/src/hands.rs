@@ -244,20 +244,29 @@ pub fn raw_goal(text: &str, goal: &str) -> String {
 
 /// A short reply while a task waits for an OK, is paused, or runs. `cmd`: normalised words after any wake word.
 pub fn reply(cmd: &str, mode: Mode) -> Option<Hook> {
-    let c = cmd.trim();
-    let c = c.strip_suffix(" please").unwrap_or(c).trim();
-    let c = c.strip_suffix(" robin").unwrap_or(c).trim();
-    const STOP: &[&str] = &["stop", "stop it", "stop that", "cancel", "cancel that", "cancel it", "never mind", "nevermind", "forget it", "abort"];
+    let c = bare(cmd);
     const APPROVE: &[&str] = &["yes", "yeah", "yep", "yes do it", "do it", "go ahead", "send it", "ok", "okay", "sure", "confirm", "approve", "yes go ahead", "ok do it", "okay do it", "yes send it", "yeah do it", "yep do it", "yeah send it", "yep send it", "yes please do"];
     const DENY: &[&str] = &["no", "nope", "dont", "dont do it", "no dont", "no thanks", "cancel", "cancel that", "cancel it", "stop", "never mind", "nevermind", "dont send it", "no dont do it", "no dont send it", "wait", "not yet"];
     const RESUME: &[&str] = &["go on", "continue", "carry on", "resume", "keep going", "go ahead"];
     match mode {
         Mode::Waiting if APPROVE.contains(&c) => Some(Hook::Approve),
-        Mode::Waiting if DENY.contains(&c) || STOP.contains(&c) => Some(Hook::Deny),
+        Mode::Waiting if DENY.contains(&c) || is_stop(c) => Some(Hook::Deny),
         Mode::Paused if RESUME.contains(&c) => Some(Hook::Resume),
-        Mode::Paused | Mode::Running | Mode::Asking if STOP.contains(&c) => Some(Hook::Stop),
+        Mode::Paused | Mode::Running | Mode::Asking if is_stop(c) => Some(Hook::Stop),
         _ => None,
     }
+}
+
+/// Without a "please" or "Robin" at the end.
+fn bare(cmd: &str) -> &str {
+    let c = cmd.trim();
+    let c = c.strip_suffix(" please").unwrap_or(c).trim();
+    c.strip_suffix(" robin").unwrap_or(c).trim()
+}
+
+/// The whole utterance only says to stop: a task, and with the wake word also a demo or a lesson.
+pub(crate) fn is_stop(cmd: &str) -> bool {
+    matches!(bare(cmd), "stop" | "stop it" | "stop that" | "cancel" | "cancel that" | "cancel it" | "never mind" | "nevermind" | "forget it" | "abort")
 }
 
 /// Sounds that answer nothing: room noise while a task asks a question.

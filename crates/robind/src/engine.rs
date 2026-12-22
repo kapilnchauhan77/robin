@@ -738,13 +738,13 @@ impl Engine {
                     || (t.text.contains('?') && crate::look::question_shaped(r, true))
                     || (r.split_whitespace().count() >= 3 && !points_back(r) && crate::hands::task_goal(r, true).is_some())
                     || crate::diagram::trigger::parse(r).is_some() || is_restart(r) || voice_cmd(r).is_some()
-                    || (self.drawing && (matches!(r.as_str(), "stop" | "stop it") || talk_request(r, &self.board_labels).is_some()))
+                    || (self.drawing && (stops_drawing(r) || talk_request(r, &self.board_labels).is_some()))
                     || crate::jobs::hook(r).is_some_and(|_| self.jobs_on || r.contains("job"))
                     || crate::monitor::is_ask(r) || crate::notify::is_ask(r)
                     || crate::agents::ask(r).is_some() || crate::agents::tell(r).is_some() || crate::agents::is_status(r) || crate::agents::doc_ask(r).is_some()
                     || crate::teach::control(r, true, self.teach).is_some() || crate::teach::is_review(r)
                     || crate::guide::is_run(r) || crate::history::is_refresh(r)
-                    || (self.guide != crate::guide::Mode::Idle && crate::guide::reply(r, self.guide, self.hands).is_some())
+                    || (self.guide != crate::guide::Mode::Idle && crate::guide::named_reply(r, self.guide, self.hands).is_some())
             };
             let c = crate::look::after_dismissal(&c).filter(request).unwrap_or(c);
             // "Robin, stop everything" while something runs is "Robin, stop"; so is "stop the task" while a task runs.
@@ -783,7 +783,7 @@ impl Engine {
             let u = self.utt.as_ref().unwrap();
             let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
             let addressed = wake_rest.is_some() || u.wake_follow;
-            let own = crate::diagram::trigger::parse(&cmd).is_some() || is_restart(&cmd) || matches!(cmd.as_str(), "stop" | "stop it" | "thats enough");
+            let own = crate::diagram::trigger::parse(&cmd).is_some() || is_restart(&cmd) || stops_drawing(&cmd);
             match (self.drawing && addressed && !own && !u.acted).then(|| board_intent(&cmd, &self.board_labels)).flatten() {
                 Some(BoardIntent::Draw) if grammar::parse(&cmd).and_then(|p| grammar::resolve(&p, &mut self.index)).is_some_and(|r| r.is_exact()) => None,
                 b => b,
@@ -1025,8 +1025,10 @@ impl Engine {
             let quiet_ok = matches!(self.guide, crate::guide::Mode::Waiting | crate::guide::Mode::Paused);
             let hook = if named && crate::guide::is_run(&cmd) {
                 Some(crate::guide::Hook::Run)
+            } else if named {
+                crate::guide::named_reply(&cmd, self.guide, self.hands)
             } else {
-                crate::guide::reply(&cmd, self.guide, self.hands).filter(|_| named || quiet_ok)
+                crate::guide::reply(&cmd, self.guide, self.hands).filter(|_| quiet_ok)
             };
             if let Some(h) = hook {
                 u.acted = true;
@@ -1220,7 +1222,7 @@ impl Engine {
             // "Robin, stop" alone stops it too.
             let diagram = if woke || u.wake_follow {
                 crate::diagram::trigger::parse(&cmd)
-                    .or_else(|| (self.drawing && matches!(cmd.as_str(), "stop" | "stop it" | "thats enough")).then_some(crate::diagram::DiagramCmd::Stop))
+                    .or_else(|| (self.drawing && stops_drawing(&cmd)).then_some(crate::diagram::DiagramCmd::Stop))
                     .or_else(|| (board == Some(BoardIntent::Clear)).then_some(crate::diagram::DiagramCmd::Clear))
             } else if self.drawing && crate::diagram::trigger::is_exit(&cmd) {
                 // In the follow-up window after a command, a way out still ends the drawing.
@@ -1708,6 +1710,11 @@ fn failure_label(p: &Pending, error: Option<&str>) -> String {
         "restart_app" => format!("Couldn\u{2019}t restart {}", p.target),
         _ => format!("Couldn\u{2019}t open {}", p.target),
     }
+}
+
+/// Said to Robin while drawing: ends the drawing. "Never mind" and "forget it" only clear the ink.
+fn stops_drawing(cmd: &str) -> bool {
+    matches!(cmd, "stop" | "stop it" | "stop that" | "cancel" | "cancel that" | "cancel it" | "thats enough")
 }
 
 /// Said with the wake word while Robin speaks: "stop" and "quiet" stop the speech ("quiet" mutes the tour), "pause",
@@ -2971,9 +2978,12 @@ mod tests {
         let o = e.on_transcript(65_000.0, &tr(62_400, "Get out of drawing mode.", true, Some(64_900.0), 65_000.0));
         assert!(o.contains(&Out::Diagram(crate::diagram::DiagramCmd::Stop)));
         assert!(requests(&o).is_empty());
-        // "Robin, stop" alone stops the drawing; fillers ask nothing
-        let o = e.on_transcript(70_000.0, &tr(70_000, "Robin, stop.", true, Some(69_900.0), 70_000.0));
-        assert!(o.contains(&Out::Diagram(crate::diagram::DiagramCmd::Stop)));
+        // "Robin, stop" alone stops the drawing, "never mind" only clears the ink; fillers ask nothing
+        for (i, (t, stops)) in [("Robin, stop.", true), ("Robin, stop that.", true), ("Robin, cancel.", true), ("Robin, cancel that.", true), ("Robin, never mind.", false)].iter().enumerate() {
+            let at = 70_000.0 + i as f64 * 1000.0;
+            let o = e.on_transcript(at, &tr(70_000 + i as i64, t, true, Some(at - 100.0), at));
+            assert_eq!(o.contains(&Out::Diagram(crate::diagram::DiagramCmd::Stop)), *stops, "{t}");
+        }
         let o = e.on_transcript(80_000.0, &tr(80_000, "Robin, um.", true, Some(79_900.0), 80_000.0));
         assert!(requests(&o).is_empty());
     }
@@ -3907,5 +3917,18 @@ mod tests {
         let o = e.on_transcript(6000.0, &tr(6, "No.", true, Some(5990.0), 6000.0));
         assert!(o.contains(&Out::Hands(crate::hands::Hook::Deny)) && guide_hook(&o).is_none());
         assert_eq!(guide_hook(&e.on_transcript(7000.0, &tr(7, "Robin, stop.", true, Some(6990.0), 7000.0))), Some(G::Stop));
+        // "Cancel" is the task's own answer. With no task it ends the demo, and only with the wake word.
+        let o = e.on_transcript(8000.0, &tr(8, "Robin, cancel.", true, Some(7990.0), 8000.0));
+        assert!(o.contains(&Out::Hands(crate::hands::Hook::Deny)) && guide_hook(&o).is_none());
+        for m in [M::Running, M::Waiting, M::Paused] {
+            for t in ["Robin, stop it.", "Robin, stop that.", "Robin, cancel.", "Robin, cancel that.", "Robin, never mind.", "Robin, forget it."] {
+                let mut e = eng();
+                e.set_guide(m);
+                assert_eq!(guide_hook(&e.on_transcript(1000.0, &tr(1, t, true, Some(990.0), 1000.0))), Some(G::Stop), "{m:?} {t}");
+            }
+        }
+        let mut e = eng();
+        e.set_guide(M::Waiting);
+        assert_eq!(guide_hook(&e.on_transcript(1000.0, &tr(1, "Cancel that.", true, Some(990.0), 1000.0))), None, "room talk");
     }
 }

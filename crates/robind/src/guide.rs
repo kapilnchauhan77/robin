@@ -353,6 +353,12 @@ pub fn reply(cmd: &str, mode: Mode, hands: crate::hands::Mode) -> Option<Hook> {
     Some(h)
 }
 
+/// [`reply`] to words said to Robin: "stop it", "cancel" and the like end the demo too. A task keeps them for itself.
+pub fn named_reply(cmd: &str, mode: Mode, hands: crate::hands::Mode) -> Option<Hook> {
+    let stop = mode != Mode::Idle && hands == crate::hands::Mode::Idle && crate::hands::is_stop(cmd);
+    reply(cmd, mode, hands).or(stop.then_some(Hook::Stop))
+}
+
 // MARK: runner
 
 #[derive(Debug, Clone, PartialEq)]

@@ -465,7 +465,7 @@ pub fn control(cmd: &str, named: bool, mode: Mode) -> Option<Hook> {
         "end the interview", "finish the lesson", "quit the lesson", "cancel the lesson", "stop teaching me", "stop the tour", "end the tour",
         "finish the tour", "quit the tour", "cancel the tour",
     ];
-    if STOP.contains(&c) || (named && matches!(c, "stop" | "stop it" | "cancel" | "never mind" | "thats enough")) {
+    if STOP.contains(&c) || (named && (crate::hands::is_stop(c) || c == "thats enough")) {
         return Some(Hook::Stop);
     }
     if matches!(c, "pause" | "pause the lesson" | "pause lesson" | "pause the quiz" | "pause the interview" | "pause the tour") {
@@ -3245,7 +3245,9 @@ mod tests {
     fn controls_review_and_forget() {
         assert_eq!(control("stop the lesson", false, Mode::Waiting), Some(Hook::Stop));
         assert_eq!(control("stop", false, Mode::Waiting), None, "a bare stop without the wake word may be an answer");
-        assert_eq!(control("stop", true, Mode::Waiting), Some(Hook::Stop));
+        for c in ["stop", "stop that", "cancel that", "cancel it", "forget it", "thats enough"] {
+            assert_eq!(control(c, true, Mode::Waiting), Some(Hook::Stop), "{c}");
+        }
         assert_eq!(control("pause", false, Mode::Thinking), Some(Hook::Pause));
         assert_eq!(control("resume", false, Mode::Paused), Some(Hook::Resume));
         // A tour by its own name.

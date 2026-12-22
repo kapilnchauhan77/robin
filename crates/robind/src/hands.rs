@@ -78,6 +78,8 @@ pub const ERR_TIME: &str = "That took too long, so I stopped.";
 pub const ERR_MODEL: &str = "I couldn\u{2019}t work out the next step. Try again.";
 pub const STOPPED: &str = "Stopped.";
 pub const DENIED: &str = "OK, I didn\u{2019}t do that.";
+/// Another card took the place of the OK card. Fits the presence label.
+pub const COVERED: &str = "Another card came up: not done";
 pub const NO_ANSWER: &str = "No answer, so I didn\u{2019}t do it.";
 pub const NO_REPLY: &str = "No answer, so I stopped.";
 pub const PAUSE_ENDED: &str = "I stopped the paused task. Ask again to restart it.";
@@ -1304,10 +1306,19 @@ impl Hands {
     }
 
     /// The app answered `choice_card{id}`. No (a button, Esc) stops a task's question or denies its OK. A card that
-    /// went because another took its place (`why: replaced`) or timed out in the app (`timeout`) is not an answer: the
-    /// task keeps waiting (by voice) until its own time limit.
+    /// timed out in the app (`why: timeout`) is not an answer: the task keeps waiting (by voice) until its own time
+    /// limit. A card that another card replaced (`replaced`) ends the task: a "yes" to the card now on screen must
+    /// never run an action or answer a question the user no longer sees.
     pub fn on_choice(&mut self, now: f64, id: &str, ok: bool, why: Option<&str>) -> Vec<Out> {
         let mut out = vec![];
+        let own = matches!(self.task.as_ref().map(|t| &t.phase), Some(Phase::Approve { choice, .. } | Phase::Ask { choice, .. }) if choice == id);
+        if !ok && why == Some("replaced") && own {
+            // On the presence mark, not a card: an answer card would sit on the new card's buttons.
+            self.end(now, "stopped", "covered", None, &mut out);
+            presence(&mut out, PresenceState::Error, COVERED);
+            self.idle_at = Some(now + 2500.0); // long enough to read
+            return out;
+        }
         if !ok && matches!(why, Some("replaced" | "timeout")) {
             return out;
         }
@@ -3233,23 +3244,32 @@ mod tests {
     }
 
     #[test]
-    fn a_replaced_or_timed_out_card_is_not_an_answer() {
+    fn a_timed_out_card_is_not_an_answer_and_a_replaced_card_ends_the_task() {
         let send_it = r#"{"say":"Sending","action":{"kind":"press","el":"e1"}}"#;
         let mut h = hands();
         let j = started(&mut h, 0.0);
         let o = h.on_model_done(10.0, &j.id, j.attempt, Ok(send_it.into()));
         let cid = sends(&o).iter().find_map(|m| if let Outgoing::ChoiceCard { id, .. } = m { Some(id.clone()) } else { None }).unwrap();
-        assert!(h.on_choice(20.0, &cid, false, Some("replaced")).is_empty());
         assert!(h.on_choice(20.0, &cid, false, Some("timeout")).is_empty());
         assert_eq!(h.mode(), Mode::Waiting, "the OK is still asked for");
-        assert!(act(&h.on_hook(30.0, &Hook::Approve)).is_some());
-        // a question card: the same, and its own 60 s still ends it
+        // Another card's replacement is not about this one; its own ends the task, so a later "yes" sends nothing.
+        assert!(h.on_choice(25.0, "c99", false, Some("replaced")).is_empty());
+        let o = h.on_choice(30.0, &cid, false, Some("replaced"));
+        assert_eq!(task_rec(&o).unwrap()["why"], "covered");
+        assert!(matches!(sends(&o).last(), Some(Outgoing::Presence { label: Some(l), .. }) if l == COVERED), "{o:?}");
+        assert!(act(&h.on_hook(40.0, &Hook::Approve)).is_none());
+        // the same for a question: a timed-out card keeps waiting until its own 60 s, a replaced one ends the task
         let mut h = hands();
         let j = started(&mut h, 0.0);
         let (cid, ..) = ask_card(&h.on_model_done(10.0, &j.id, j.attempt, Ok(ASK_REPO.into()))).unwrap();
-        assert!(h.on_choice(20.0, &cid, false, Some("replaced")).is_empty());
+        assert!(h.on_choice(20.0, &cid, false, Some("timeout")).is_empty());
         assert_eq!(h.mode(), Mode::Asking);
         assert_eq!(task_rec(&h.tick(10.0 + ASK_MS)).unwrap()["why"], "no_answer");
+        let mut h = hands();
+        let j = started(&mut h, 0.0);
+        let (cid, ..) = ask_card(&h.on_model_done(10.0, &j.id, j.attempt, Ok(ASK_REPO.into()))).unwrap();
+        assert_eq!(task_rec(&h.on_choice(20.0, &cid, false, Some("replaced"))).unwrap()["why"], "covered");
+        assert!(h.on_hook(30.0, &Hook::Answer { text: "Yes".into(), named: false }).is_empty());
     }
 
     #[test]

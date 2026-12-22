@@ -1,24 +1,51 @@
-//! Append-only JSONL audit. Never contains transcript text.
+//! Append-only JSONL audit. Never contains transcript text. Past [`MAX_BYTES`] the file is moved to `audit.1.jsonl`
+//! (replacing an older one) and a new one is started.
 use serde_json::{json, Value};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+const MAX_BYTES: u64 = 20_000_000;
 
 pub struct Audit {
     file: File,
+    path: PathBuf,
+    size: u64,
+    max: u64,
+}
+
+fn append(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new().create(true).append(true).mode(0o600).open(path)
 }
 
 impl Audit {
     pub fn open(path: &Path) -> std::io::Result<Self> {
-        let file = OpenOptions::new().create(true).append(true).mode(0o600).open(path)?;
-        Ok(Self { file })
+        let file = append(path)?;
+        let size = file.metadata()?.len();
+        Ok(Self { file, path: path.to_path_buf(), size, max: MAX_BYTES })
     }
     pub fn write(&mut self, rec: &Value) {
         let mut line = rec.to_string();
         line.push('\n');
+        if self.size >= self.max {
+            self.rotate();
+        }
+        self.size += line.len() as u64;
         if let Err(e) = self.file.write_all(line.as_bytes()) {
             eprintln!("robind: audit write failed: {e}");
+        }
+    }
+
+    /// On any failure the records keep going to the file already open.
+    fn rotate(&mut self) {
+        // Only a plain file is moved: `--audit /dev/null` stays what it is.
+        if !self.file.metadata().is_ok_and(|m| m.is_file()) {
+            return;
+        }
+        match std::fs::rename(&self.path, self.path.with_extension("1.jsonl")).and_then(|_| append(&self.path)) {
+            Ok(f) => (self.file, self.size) = (f, 0),
+            Err(e) => eprintln!("robind: audit rotate failed kind={:?}", e.kind()),
         }
     }
 }
@@ -67,6 +94,20 @@ pub fn action(t: f64, kind: &str, target: &str, ok: bool, error: Option<&str>, t
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_audit_file_is_moved_aside_and_nothing_is_lost() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("audit.jsonl");
+        std::fs::write(&p, "old\n").unwrap();
+        let mut a = Audit::open(&p).unwrap();
+        a.max = 4;
+        a.write(&json!({"n": 1}));
+        a.write(&json!({"n": 2}));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"n\":2}\n");
+        assert_eq!(std::fs::read_to_string(d.path().join("audit.1.jsonl")).unwrap(), "{\"n\":1}\n");
+    }
+
     #[test]
     fn shape() {
         let v = action(

@@ -894,7 +894,7 @@ impl Ctl {
         let dir = match std::fs::create_dir_all(&self.cfg.boards_dir).and_then(|_| std::fs::canonicalize(&self.cfg.boards_dir)) {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("robind: boards folder {}: {e}", self.cfg.boards_dir.display());
+                eprintln!("robind: boards folder failed kind={:?}", e.kind());
                 self.fail_start("boards_dir", "Cannot save boards");
                 return;
             }

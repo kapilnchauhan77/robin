@@ -15,24 +15,37 @@ func log(_ s: String) {
 }
 
 /// Started from Finder or `open`, stderr goes nowhere. Then it goes (ours, and robind's, which inherits it) to
-/// ~/Library/Logs/Robin/robin.log, kept under 5 MB by moving it to robin.1.log at launch. Lines carry counts and
-/// timings, never what was said (only the ROBIN_TRACE flags print text).
+/// ~/Library/Logs/Robin/robin.log, kept near 5 MB: at launch and every hour a larger file is copied to robin.1.log and
+/// emptied. Lines carry counts and timings, never what was said (only the ROBIN_TRACE flags print text).
 enum LogFile {
+    nonisolated(unsafe) private static var timer: DispatchSourceTimer?
+
+    /// Copy and empty, never rename: robind holds the same file open in append mode and keeps writing to it.
+    static func trim(_ url: URL, over limit: Int = 5_000_000) {
+        let fm = FileManager.default
+        guard let size = (try? fm.attributesOfItem(atPath: url.path))?[.size] as? Int, size > limit else { return }
+        let old = url.deletingLastPathComponent().appendingPathComponent("robin.1.log")
+        try? fm.removeItem(at: old)
+        try? fm.copyItem(at: url, to: old)
+        _ = Darwin.truncate(url.path, 0)
+    }
+
     static func redirectStderr() {
         guard isatty(STDERR_FILENO) == 0 else { return }
         let fm = FileManager.default
         let dir = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Robin")
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         let url = dir.appendingPathComponent("robin.log")
-        if let size = (try? fm.attributesOfItem(atPath: url.path))?[.size] as? Int, size > 5_000_000 {
-            let old = dir.appendingPathComponent("robin.1.log")
-            try? fm.removeItem(at: old)
-            try? fm.moveItem(at: url, to: old)
-        }
+        trim(url)
         let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_APPEND, 0o600)
         guard fd >= 0 else { return }
         dup2(fd, STDERR_FILENO)
         close(fd)
+        let hourly = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        hourly.schedule(deadline: .now() + 3600, repeating: 3600)
+        hourly.setEventHandler { @Sendable in trim(url) }
+        hourly.resume()
+        timer = hourly
         log("Robin started")
     }
 }

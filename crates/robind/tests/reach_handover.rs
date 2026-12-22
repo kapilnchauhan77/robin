@@ -177,3 +177,26 @@ async fn handover(addr: String) {
     assert_eq!(*executed.lock().unwrap(), (1..=STEPS).collect::<Vec<_>>(), "every step ran once on the Mac");
     assert_eq!(tasks.lock().unwrap().state("t-1"), Some(&TaskState::Done));
 }
+
+/// A goal too long to send is refused at once, and a timeout names the task so it is not started twice.
+#[tokio::test]
+async fn robin_phone_refuses_a_huge_goal_and_names_its_task() {
+    let d = tempfile::tempdir().unwrap();
+    let state = d.path().join("phone.json");
+    let mut mac = robind::reach::MacPairing::new("tcp://127.0.0.1:1");
+    let (st, pair) = robind::reach::PhonePairing::start(mac.offer()).unwrap();
+    let (_, _, ack) = mac.accept(&pair).unwrap();
+    let peer = st.finish(&ack).unwrap().0;
+    std::fs::write(&state, serde_json::json!({"relay": "tcp://127.0.0.1:1", "peer": peer.to_json()}).to_string()).unwrap();
+    let run = |goal: String| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_robin-phone"));
+        c.args(["run", &goal, "--timeout", "1", "--task", "t42", "--state"]).arg(&state).kill_on_drop(true);
+        async move { tokio::time::timeout(Duration::from_secs(10), c.output()).await.unwrap().unwrap() }
+    };
+    let out = run("x".repeat(20_000)).await;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("goal too long"), "{out:?}");
+    let out = run("make a note".into()).await;
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().next(), Some("task t42"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("timed out, never linked"), "{out:?}");
+}

@@ -6,6 +6,7 @@ use robind::brain::{hands_on_claude, Brain, Pool, Session, TurnEv};
 use robind::hands::{self, Hands, Tier};
 use robind::look::{self, Look};
 use robind::diagram::{self, DgIn};
+use robind::diagram::split::{Part, Splitter};
 use robind::engine::{Engine, Out};
 use robind::guide::{self, Guides};
 use robind::teach::{self, TOut, Teach};
@@ -1950,6 +1951,47 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    fn log_outs(outs: &[Out]) {
+        for o in outs {
+            match o {
+                Out::Send(robind::ipc::Outgoing::Action { id, action }) => {
+                    eprintln!("robind: dispatch {id} {}", serde_json::to_value(action).ok().and_then(|v| v["kind"].as_str().map(String::from)).unwrap_or_default());
+                }
+                Out::Send(robind::ipc::Outgoing::Presence { state, .. }) => {
+                    eprintln!("robind: presence {state:?}");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The parts of what was said (diagram/split.rs), one after the other: what an order changes, such as drawing being
+    /// on, counts for the words after it.
+    fn hear(now: f64, parts: Vec<Part>, engine: &mut Engine, client: &Option<Client>, audit: &mut Audit, b: &mut Brains, dg: &diagram::Handle) {
+        for p in parts {
+            if p.cut && p.t.is_final {
+                eprintln!("robind: part utt={} words={}", p.t.utterance, p.t.text.split_whitespace().count());
+            }
+            engine.set_drawing(dg.active.load(std::sync::atomic::Ordering::SeqCst));
+            engine.set_board(&dg.board_names());
+            engine.set_hands(now, b.hands.mode());
+            // Robin's own voice (a late echo) goes to the engine only, for its wake-word controls; the rest hears the
+            // user's words without the echo before them.
+            let (outs, heard) = engine.hear(now, &p);
+            if let Some((t, robin)) = heard {
+                // P5 ambient help hears room talk too (RAM only, never logged).
+                b.ambient.on_transcript(now, t.utterance, &t.text, t.is_final);
+                b.monitor.on_transcript(&t.text, t.is_final, robin);
+                // During a lesson the learner's answers are not talk for a board the lesson draws on.
+                let lesson = matches!(b.teach.mode(), teach::Mode::Waiting | teach::Mode::Thinking);
+                let _ = dg.tx.send(DgIn::Transcript { t, robin: robin || lesson });
+            }
+            log_outs(&outs);
+            flush(outs, client, audit, b, dg);
+        }
+    }
+
+    let mut split = Splitter::default();
     // The rules last checked for lines Robin cannot follow.
     let mut rules_told: std::sync::Weak<rules::Rules> = Default::default();
     loop {
@@ -2015,7 +2057,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let alone_at = alone_since.map(|t| t + ALONE_EXIT_MS);
         let strong_idle = b.strong.as_ref().and_then(Pool::idle_deadline);
         let offers_at = b.mem.as_ref().and(b.offers.next_deadline());
-        let deadline = [engine.next_deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at, offers_at, b.inbox.next_deadline(), b.ambient.next_deadline(), b.monitor.next_deadline(), b.notify.next_deadline(), b.guide.next_deadline(), b.teach.next_deadline(), b.agents.next_deadline(now_ms()), b.jobs.next_deadline(), b.explain_glance.as_ref().map(|g| g.1)]
+        let deadline = [engine.next_deadline(), split.deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at, offers_at, b.inbox.next_deadline(), b.ambient.next_deadline(), b.monitor.next_deadline(), b.notify.next_deadline(), b.guide.next_deadline(), b.teach.next_deadline(), b.agents.next_deadline(now_ms()), b.jobs.next_deadline(), b.explain_glance.as_ref().map(|g| g.1)]
             .into_iter()
             .flatten()
             .reduce(f64::min);
@@ -2054,6 +2096,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 b.fast.sleep_if_idle(now_ms());
                 if let Some(p) = &b.strong {
                     p.sleep_if_idle(now_ms());
+                }
+                // An order in the middle of talk, once a pause ends it.
+                if split.deadline().is_some_and(|t| now + 0.5 >= t) {
+                    engine.set_drawing(dg.active.load(std::sync::atomic::Ordering::SeqCst));
+                    engine.set_board(&dg.board_names());
+                    let parts = split.tick(now, |t| engine.takes_part(now, t));
+                    hear(now, parts, &mut engine, &client, &mut audit, &mut b, &dg);
                 }
                 let mut outs = engine.tick(now_ms());
                 outs.extend(b.look.tick(now_ms()));
@@ -2119,6 +2168,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         pid_check_at = None;
                         // A new app numbers its utterances from the start: what the drawing heard so far goes now.
                         let _ = dg.tx.send(DgIn::Reset);
+                        split.reset();
                         // The app forgot the mark when it went away: while drawing, show its drawing label again.
                         if dg.active.load(std::sync::atomic::Ordering::SeqCst) {
                             let p = robind::ipc::Outgoing::Presence {
@@ -2139,6 +2189,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             // The app's pid stays watched: if it died, there is no need to wait the 5 s.
                             alone_since = Some(now_ms());
                             let _ = dg.tx.send(DgIn::Reset);
+                            split.reset();
                             let mut outs = engine.on_disconnect(now_ms());
                             outs.extend(b.look.on_disconnect(now_ms()));
                             outs.extend(b.hands.on_disconnect(now_ms()));
@@ -2409,15 +2460,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 vec![]
                             }
-                            // Heard while Robin speaks: only its wake-word controls count (engine.rs), nothing else hears it.
-                            Incoming::Transcript(t) if t.speaking => {
-                                if t.is_final {
-                                    eprintln!("robind: transcript utt={} words={} final=true speaking", t.utterance, t.text.split_whitespace().count());
-                                }
-                                engine.set_teach(b.teach.mode());
-                                engine.set_tour(b.teach.touring());
-                                engine.on_transcript(now, &t)
-                            }
                             Incoming::Spoke { id, ok } => {
                                 eprintln!("robind: spoke {id} ok={ok}");
                                 if let Some(text) = b.speech.done(&id) {
@@ -2430,35 +2472,25 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 let r = b.teach.on_spoke(now, &id);
                                 teach_outs(&mut b, r, &dg)
                             }
-                            Incoming::Transcript(t) => 'heard: {
+                            Incoming::Transcript(t) => {
                                 // Partials arrive many times a second: only the final text is logged.
                                 if t.is_final {
-                                    eprintln!("robind: transcript utt={} words={} final=true", t.utterance, t.text.split_whitespace().count());
+                                    let own = if t.speaking { " speaking" } else { "" };
+                                    eprintln!("robind: transcript utt={} words={} final=true{own}", t.utterance, t.text.split_whitespace().count());
                                 }
                                 engine.set_drawing(dg.active.load(std::sync::atomic::Ordering::SeqCst));
                                 engine.set_board(&dg.board_names());
                                 // An answer that just went out opens the conversation before this text is judged.
                                 let answered = b.look.take_answered();
                                 engine.set_look_busy(now, b.look.busy(), answered);
-                                engine.set_hands(now, b.hands.mode());
                                 engine.set_notify_follow(b.notify.follow_who(now));
                                 engine.set_guide(b.guide.mode());
                                 engine.set_teach(b.teach.mode());
-        engine.set_tour(b.teach.touring());
-        engine.set_jobs(b.jobs.running() > 0);
-                                // Robin's own voice (a late echo) goes to the engine only, for its wake-word controls;
-                                // the rest hears the user's words without the echo before them.
-                                let heard = engine.heard(now, &t);
-                                let outs = engine.on_transcript(now, &t);
-                                let robind::engine::Heard::User(t) = heard else { break 'heard outs };
-                                // P5 ambient help hears room talk too (RAM only, never logged).
-                                b.ambient.on_transcript(now, t.utterance, &t.text, t.is_final);
-                                let robin = engine.addressed(t.utterance);
-                                b.monitor.on_transcript(&t.text, t.is_final, robin);
-                                // During a lesson the learner's answers are not talk for a board the lesson draws on.
-                                let lesson = matches!(b.teach.mode(), teach::Mode::Waiting | teach::Mode::Thinking);
-                                let _ = dg.tx.send(DgIn::Transcript { t, robin: robin || lesson });
-                                outs
+                                engine.set_tour(b.teach.touring());
+                                engine.set_jobs(b.jobs.running() > 0);
+                                let parts = split.on_transcript(now, &t, engine.view(now));
+                                hear(now, parts, &mut engine, &client, &mut audit, &mut b, &dg);
+                                vec![]
                             }
                             Incoming::Voice { t } => {
                                 let _ = dg.tx.send(DgIn::Voice { t });
@@ -2698,17 +2730,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             Incoming::Unknown => vec![],
                         };
-                        for o in &outs {
-                            match o {
-                                Out::Send(robind::ipc::Outgoing::Action { id, action }) => {
-                                    eprintln!("robind: dispatch {id} {}", serde_json::to_value(action).ok().and_then(|v| v["kind"].as_str().map(String::from)).unwrap_or_default());
-                                }
-                                Out::Send(robind::ipc::Outgoing::Presence { state, .. }) => {
-                                    eprintln!("robind: presence {state:?}");
-                                }
-                                _ => {}
-                            }
-                        }
+                        log_outs(&outs);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                 }

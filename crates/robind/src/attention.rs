@@ -86,12 +86,36 @@ pub fn tells_about_robin(text: &str) -> bool {
 /// Words that also open a question to Robin ("Robin, did I miss anything?", "Robin, was that the right file?").
 const AUXILIARIES: &[&str] = &["did", "was", "were", "had", "cant", "isnt", "doesnt", "didnt", "wont"];
 
-/// `is_room_talk`, unless it is asked of Robin: an auxiliary after "Robin," or in a sentence that ends with "?".
+/// The sentence ends in a tag question ("…, right", "… wasn't he"): its "?" asks a person about Robin, not Robin.
+fn ends_in_tag(sentence: &str) -> bool {
+    let tag = |s: &str| {
+        let s = normalize(s);
+        let w: Vec<&str> = s.split_whitespace().collect();
+        let person = |p: &str| matches!(p, "he" | "she" | "it" | "they" | "you" | "we" | "i");
+        match w.as_slice() {
+            [.., a, p] if person(p) => matches!(
+                *a, "wasnt" | "werent" | "didnt" | "isnt" | "arent" | "hasnt" | "hadnt" | "doesnt" | "dont" | "wont" | "cant" | "couldnt" | "wouldnt"
+            ),
+            _ => false,
+        }
+    };
+    let short = |s: &str| {
+        matches!(
+            normalize(s).as_str(),
+            "right" | "correct" | "yeah" | "huh" | "eh" | "no" | "dont you think" | "was he" | "was it" | "did he" | "did it" | "can he" | "can it"
+                | "will he" | "will it" | "does he" | "does it" | "is he" | "is it"
+        )
+    };
+    tag(sentence) || sentence.rsplit_once(',').is_some_and(|(_, last)| short(last))
+}
+
+/// `is_room_talk`, unless it is asked of Robin: an auxiliary after "Robin," or in a sentence that ends with "?" and
+/// not with a tag.
 /// `wake`: the raw text from the wake sentence on.
 fn tells(rest: &str, wake: &str) -> bool {
     let asked = || {
         let end = wake.find(['.', '?', '!']).unwrap_or(wake.len());
-        wake[end..].starts_with('?') || wake_with_comma(&wake[..end])
+        wake_with_comma(&wake[..end]) || (wake[end..].starts_with('?') && !ends_in_tag(&wake[..end]))
     };
     is_room_talk(rest) && !(rest.split_whitespace().next().is_some_and(|w| AUXILIARIES.contains(&w)) && asked())
 }
@@ -251,6 +275,12 @@ mod tests {
         for told in ["Robin did the deck yesterday.", "Robin did the deck. Right?", "Robin, said the API is slow?"] {
             assert_eq!(find_wake(told), None, "{told}");
         }
+        // a tag question is asked of a person; "right" without a comma before it is part of a question to Robin
+        for told in ["Robin was great today, wasn't he?", "Robin was great today wasn\u{2019}t he?", "Robin did the deck, right?", "Robin can't hear me, can he?"] {
+            assert_eq!(find_wake(told), None, "{told}");
+        }
+        assert_eq!(find_wake("Robin was that right?").as_deref(), Some("was that right"));
+        assert_eq!(find_wake("Robin did Dana reply?").as_deref(), Some("did dana reply"));
         // the exact misheard commands still count
         assert_eq!(find_wake("Robin, started a diagram."), Some("started a diagram".into()));
         assert_eq!(find_wake("Robin stopped drawing."), Some("stopped drawing".into()));

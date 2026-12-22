@@ -246,13 +246,22 @@ fn strip_then(cmd: &str) -> &str {
     c
 }
 
-/// `c` goes on with a second order after "and" or "then": "slack and message dana", "safari then open youtube".
+/// `c` goes on with a second order after "and" or "then": "slack and message dana", "safari then open youtube", "slack
+/// and read the last message".
 fn chained_order(c: &str) -> bool {
     let w: Vec<&str> = c.split_whitespace().collect();
     (0..w.len()).filter(|&i| matches!(w[i], "and" | "then")).any(|i| {
         let r = w[i + 1..].join(" ");
         crate::hands::task_goal(&r, true).is_some() || grammar::parse(&r).is_some_and(|p| p.verb == grammar::Verb::Open)
+            || crate::look::question_shaped(&r, false) || grammar::names_conversation(&r)
     })
+}
+
+/// `c` goes on with "and" or "then" and words that are not only fillers or a dismissal.
+fn goes_on(c: &str) -> bool {
+    let w: Vec<&str> = c.split_whitespace().skip_while(|w| !matches!(*w, "and" | "then")).skip_while(|w| matches!(*w, "and" | "then")).collect();
+    let r = w.join(" ");
+    !asks_nothing(&r) && !crate::look::is_dismissal(&r)
 }
 
 /// Words after "open" or "start" that name no app: "a new tab", "my Downloads folder", "that link".
@@ -616,7 +625,7 @@ impl Engine {
                         Some(o) => out.extend(o),
                         // Said to Robin over its own voice (which never says the name): the words may be mixed with the
                         // speech, so stop and ask again rather than guess or say nothing.
-                        None if t.speaking && rest.as_deref().is_some_and(|r| !r.is_empty()) => {
+                        None if rest.as_deref().is_some_and(|r| !r.is_empty()) => {
                             out.push(Out::Send(Outgoing::SpeakStop));
                             out.push(Out::Send(Outgoing::Card { text: SAY_AGAIN.into(), ttl_ms: 4000, error: false }));
                         }
@@ -1191,13 +1200,17 @@ impl Engine {
             self.follow.touch(now);
             // The command ran on a pause ("open Notes" … "and make a new note that says milk"): the rest is a task. The
             // goal is the whole sentence, as the app may not be in front yet.
-            let more = |e: String| said.strip_prefix(&e).is_some_and(|r| r.starts_with(' ') && chained_order(r));
-            if t.is_final && !self.drawing && self.teach == crate::teach::Mode::Idle && !u.about_robin && u.early.take().is_some_and(more) {
+            // Anything else after "and" is not run: say so.
+            let early = if t.is_final && !u.about_robin { u.early.take() } else { None };
+            let more = early.and_then(|e| said.strip_prefix(&e).filter(|r| r.starts_with(' ') && goes_on(r)));
+            if more.is_some_and(|r| !self.drawing && self.teach == crate::teach::Mode::Idle && chained_order(r)) {
                 self.talk_chain = 0;
                 self.dismissed = false;
                 self.idle_at = None;
                 let goal = crate::hands::raw_goal(&t.text, &said);
                 out.push(Out::Hands(crate::hands::Hook::Start { utt: u.id, goal, speech_end: t.t_speech_end, trust: crate::hands::Trust::User }));
+            } else if more.is_some() {
+                out.push(Out::Send(Outgoing::Card { text: SAY_AGAIN.into(), ttl_ms: 4000, error: false }));
             }
         } else if self.drawing && t.is_final && !u.acted {
             // Not said to Robin, while drawing. A clear way out ends the drawing ("get out of drawing mode"), and an
@@ -1447,8 +1460,8 @@ impl Engine {
 
     /// Whether `t` is Robin's own voice (nothing but the engine's wake-word controls may hear it: not ambient help,
     /// the monitor or the drawing) or the user's. A final of an utterance that began while Robin spoke is the user's
-    /// when it carries the wake word (Robin's voice never says it) and is no control, or when 3 words or more are left
-    /// after its leading echo (the word pairs of the last speech).
+    /// when it carries the wake word (Robin's voice never says it), is no control and has none of the speech mixed in
+    /// after the name, or when 3 words or more are left after its leading echo (the word pairs of the last speech).
     pub fn heard(&self, now: f64, t: &Transcript) -> Heard {
         if t.speaking {
             return Heard::Own;
@@ -1460,6 +1473,7 @@ impl Engine {
             if let (Some(rest), Some(wake)) = (find_wake(&t.text), crate::attention::from_wake(&t.text)) {
                 return match speaking_control(&rest, self.teach, self.tour, self.hands) {
                     Some(_) => Heard::Own,
+                    None if self.quotes_speech(&rest) => Heard::Own,
                     None => Heard::User(Transcript { text: wake.to_string(), ..t.clone() }),
                 };
             }
@@ -1472,6 +1486,12 @@ impl Engine {
             return Heard::Own;
         }
         Heard::User(t.clone())
+    }
+
+    /// 3 words in a row of the last speech are in `text`: its echo may be mixed in. Two are too common ("the page").
+    fn quotes_speech(&self, text: &str) -> bool {
+        let Some((said, _)) = &self.spoken else { return false };
+        word_pairs(text).windows(2).any(|p| said.contains(&p[0]) && said.contains(&p[1]))
     }
 
     /// The words left after the leading run of the last speech's word pairs, when 3 or more.
@@ -3190,9 +3210,19 @@ mod tests {
         let o = e.on_transcript(2000.0, &tr(1, "Robin, open Notes and make a new note that says Milk.", true, Some(1900.0), 2000.0));
         assert_eq!(goal(&o).as_deref(), Some("open Notes and make a new note that says Milk"));
         assert!(actions(&o).is_empty(), "not opened twice");
-        // Nothing more said, or no order in it: only the open.
-        assert_eq!(goal(&early().on_transcript(400.0, &tr(1, "Robin, open Notes.", true, Some(0.0), 400.0))), None);
-        assert_eq!(goal(&early().on_transcript(900.0, &tr(1, "Robin, open Notes and thanks.", true, Some(800.0), 900.0))), None);
+        for line in ["Robin, open Notes and read the last message.", "Robin, open Notes and tell me who messaged me."] {
+            let o = early().on_transcript(2000.0, &tr(1, line, true, Some(1900.0), 2000.0));
+            assert_eq!(goal(&o).as_deref(), Some(&line["Robin, ".len()..line.len() - 1]));
+        }
+        // More than Robin can take on: it says so.
+        let card = Out::Send(Outgoing::Card { text: SAY_AGAIN.into(), ttl_ms: 4000, error: false });
+        let o = early().on_transcript(900.0, &tr(1, "Robin, open Notes and quit Calculator.", true, Some(800.0), 900.0));
+        assert!(goal(&o).is_none() && o.contains(&card), "{o:?}");
+        // Nothing more said, or only a thank-you: only the open.
+        for line in ["Robin, open Notes.", "Robin, open Notes and thanks.", "Robin, open Notes and then never mind.", "Robin, open Notes and"] {
+            let o = early().on_transcript(900.0, &tr(1, line, true, Some(800.0), 900.0));
+            assert!(goal(&o).is_none() && !o.contains(&card), "{line}: {o:?}");
+        }
         // The app closed the utterance at the pause: the rest comes on its own, without the name.
         let mut e = early();
         e.on_transcript(400.0, &tr(1, "Robin, open Notes.", true, Some(0.0), 400.0));
@@ -3254,6 +3284,17 @@ mod tests {
         // The app's flag has ended: the echo before the name is cut off.
         let o = e.on_transcript(2500.0, &tr(1, "Two of them. Robin, open Notes.", true, Some(2400.0), 2500.0));
         assert_eq!(actions(&o).len(), 1, "{o:?}");
+        // The speech mixed in after the name must not become part of the goal: ask again.
+        let mut e = eng();
+        e.on_transcript(100.0, &Transcript { speaking: true, ..tr(1, "Robin", false, None, 100.0) });
+        e.spoke(500.0, "Dana says please send the contract to Bob today.");
+        let t = tr(1, "Robin, make a note please send the contract to Bob today.", true, Some(2400.0), 2500.0);
+        assert_eq!(e.heard(2500.0, &t), Heard::Own, "nobody else hears it either");
+        let o = e.on_transcript(2500.0, &t);
+        assert_eq!(o, vec![Out::Send(Outgoing::SpeakStop), Out::Send(Outgoing::Card { text: SAY_AGAIN.into(), ttl_ms: 4000, error: false })]);
+        // Two words of it are the user's own.
+        e.on_transcript(2600.0, &Transcript { speaking: true, ..tr(2, "Robin", false, None, 2600.0) });
+        assert_eq!(goal(&e.on_transcript(4500.0, &tr(2, "Robin, rename the contract.", true, Some(4400.0), 4500.0))).as_deref(), Some("rename the contract"));
     }
 
     #[test]

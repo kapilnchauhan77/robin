@@ -132,7 +132,7 @@ fn try_target(verb: Verb, target: &str, index: &AppIndex) -> Option<Resolved> {
         return None;
     }
     // Quitting Finder takes the desktop with it: "close Finder" is a task (its window), not a quit.
-    if verb == Verb::Quit && target == "finder" {
+    if verb == Verb::Quit && target.replace(' ', "") == "finder" {
         return None;
     }
     if let Some(e) = index.exact(&target) {
@@ -296,6 +296,7 @@ mod tests {
         let mut r = |s: &str| parse(s).and_then(|p| resolve(&p, &mut i));
         assert!(r("open finder").is_some());
         assert!(r("close finder").is_none() && r("quit finder").is_none());
+        assert!(r("quit find er").is_none(), "nor a split spelling of it");
     }
 
     #[test]

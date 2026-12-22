@@ -12,6 +12,8 @@ Robin lists sessions active in the last 48 hours, newest first, at most 30. It r
 | Claude Code, recent | `~/.claude/projects/*/<id>.jsonl` | every file's mtime, and for the 200 newest the `"cwd":"…"` value found as text in the first 64 lines |
 | Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`, the 3 newest day folders | mtime, and `payload.id` and `payload.cwd` of the first line |
 
+A headless Claude run (`"entrypoint":"sdk-cli"`, Robin's own runs included) is not an open session: it is listed by its transcript only, as working while busy, and not at all when it saves none.
+
 A listing is reused for 5 seconds by the list and by messages. A question always lists afresh. Each listing carries a request id: one that comes back after a newer request is dropped. Robin never opens Codex's history database. States: **waiting for you** (a "needs input" event with no activity after it), **working** (Claude says busy, or a Codex rollout written in the last 2 minutes), **done** (a "done" event, or a Claude process idle at its prompt), **idle** (anything else).
 
 ## 2. Hooks
@@ -43,7 +45,7 @@ robin-hook uninstall [--dry-run] # removes Robin's entries only
 
 ## 3. Cards
 
-- **needs input**, session still running: "Claude in robin is waiting for you." **Open** brings the app hosting the session to the front (the first ancestor of its process inside a `.app`, found with `ps`; Claude only, as Codex sessions have no pid on disk; with none, as in a detached tmux, a card says "I can't find its window. It runs in <folder>.") and **Dismiss**. No typed reply: a running session is answered in its own window, never through a second copy. Shown 2 minutes.
+- **needs input**, session still running: "Claude in robin is waiting for you." **Open** brings the app hosting the session to the front (the first ancestor of its process inside a `.app`, found with `ps`; Claude only, as Codex sessions have no pid on disk; with none, as in a detached tmux, a card says "I can't find its window. It runs in <folder>.", and once the session has ended "That session has ended. It ran in <folder>.") and **Dismiss**. No typed reply: a running session is answered in its own window, never through a second copy. Shown 2 minutes.
 - **needs input**, session no longer running (its Claude process has exited): "… is waiting for you. Type a reply to send it." with a text field and **Dismiss**. A typed reply goes to the confirmation card below.
 - Running is checked when the event arrives: for Claude, the pid in `~/.claude/sessions` is alive. A Codex event always counts as running (Codex sends it from a running process).
 - **done**: "Codex in api finished." Open (Claude) and Dismiss, 20 seconds.
@@ -64,7 +66,7 @@ All need the wake word and run on the final text. Not while drawing or in a less
 
 ### Messages
 
-1. The target is matched on the folder name ("robin", "api server" matches `api_server`), filtered by "Claude", "Codex" or "ChatGPT" when said. One session per agent and folder counts: a running one first, then the newest. With no folder named, a lone running session of that agent is the one meant. Several equal matches: a card with up to 4 buttons ("Claude · web-app") asks which. No match: a card says so.
+1. The target is matched on the folder name ("robin", "api server" matches `api_server`), filtered by "Claude", "Codex" or "ChatGPT" when said. One session per agent and folder counts: a running one first, then the newest. With no folder named, a lone running session of that agent is the one meant. A name before "agent" with "me", "to", "that", "what", "when", "about", "this", "a" or "an" in it is not taken as one ("send an email to my travel agent"). Several equal matches: a card with up to 4 buttons ("Claude · web-app") asks which. No match: a card says so.
 2. The confirmation card shows the agent, the folder, the message and "Runs in <folder>, can edit files there.": **Send** / **Cancel**. For Codex it adds "If it is still open in a terminal, close it there first.", since an idle one cannot be told from an ended one. Nothing runs before Send.
 3. A Claude session still open in a terminal gets `--fork-session`: the message goes to a copy of the session, never a second writer on its history, and the card says the reply comes from the copy. This is checked again on a typed reply and on Send: a session opened since then gets a new confirmation card. A Codex session that is running or wrote in the last 2 minutes is not resumed: a card says to ask again when it has finished.
 4. On Send, in the session's folder, with the message on standard input (never an argument, which every process list shows), with `ROBIN_AGENT_JOB=1`, in its own process group (the whole group is killed after 10 minutes, when the run is cancelled and when robind shuts down):

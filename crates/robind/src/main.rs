@@ -87,7 +87,7 @@ enum Ev {
     AgentsScanned(u64, Vec<agents::Session>, Option<agents::Project>),
     AgentJobDone(String, Result<agents::Done, String>),
     /// "Open" found no app for the session in this folder.
-    AgentNoWindow(String),
+    AgentNoWindow(Option<i32>, String),
     /// `robin-history refresh` ended: its exit code and when it started.
     HistoryDone(Option<i32>, f64),
     /// `graph.json` read and parsed on a worker thread (None: unreadable, the loaded graph stays).
@@ -693,12 +693,13 @@ impl Brains {
                 GOut::OpenSession { session, cwd } => {
                     let tx = self.ev_tx.clone();
                     tokio::task::spawn_blocking(move || {
-                        let app = agents::claude_pid(&home_dir(), &session, &|p| !pid_gone(p)).and_then(|pid| agents::host_app(pid, &ps_parent));
+                        let pid = agents::claude_pid(&home_dir(), &session, &|p| !pid_gone(p));
+                        let app = pid.and_then(|pid| agents::host_app(pid, &ps_parent));
                         eprintln!("robind: agents open found={}", app.is_some());
                         if let Some(app) = app {
                             let _ = std::process::Command::new("/usr/bin/open").args(["-a", &app]).stdin(std::process::Stdio::null()).status();
                         } else {
-                            let _ = tx.send(Ev::AgentNoWindow(cwd));
+                            let _ = tx.send(Ev::AgentNoWindow(pid, cwd));
                         }
                     });
                 }
@@ -2220,8 +2221,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         outs.extend(b.agents_outs(r));
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
-                    Ev::AgentNoWindow(cwd) => {
-                        let text = format!("I can\u{2019}t find its window. It runs in {}.", agents::short_path(std::path::Path::new(&cwd), &home_dir()));
+                    Ev::AgentNoWindow(pid, cwd) => {
+                        let text = agents::no_window_text(pid, &cwd, &home_dir());
                         flush(vec![Out::Send(robind::ipc::Outgoing::Card { text, ttl_ms: 6000, error: true })], &client, &mut audit, &mut b, &dg);
                     }
                     Ev::Projects(folders) => {

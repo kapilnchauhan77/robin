@@ -237,7 +237,7 @@ pub fn tell(cmd: &str) -> Option<(String, String)> {
     let words: Vec<&str> = rest.split_whitespace().collect();
     // "<target> agent [to|that] M". Not "send an email to my travel agent" or "tell me what this session is about":
     // those words before it are no agent's name.
-    const NOT_A_NAME: &[&str] = &["me", "to", "that", "what", "when", "about", "email", "mail", "this", "a", "an"];
+    const NOT_A_NAME: &[&str] = &["me", "to", "that", "what", "when", "about", "this", "a", "an"];
     let named = words.iter().position(|w| *w == "agent" || *w == "session").filter(|i| *i <= 4 && !words[..*i].iter().any(|w| NOT_A_NAME.contains(w)));
     if let Some(i) = named {
         let target = words[..i].iter().filter(|w| !matches!(**w, "the" | "my")).copied().collect::<Vec<_>>().join(" ");
@@ -462,10 +462,12 @@ fn mtime_ms(p: &Path) -> Option<f64> {
 /// Claude Code and Codex sessions active in the last 48 hours, newest first, at most 30. `alive` says whether a pid
 /// runs. Reads `~/.claude/sessions/*.json` (pid, id, folder, busy or idle), the mtimes of
 /// `~/.claude/projects/*/*.jsonl`, and the first line of recent `~/.codex/sessions/**/rollout-*.jsonl` (id, folder).
-/// Never Codex's history database.
+/// Never Codex's history database. A headless Claude run (`claude -p`, Robin's own included) is not an open session:
+/// it is listed by its transcript like a closed one, so one that saves none is not listed.
 pub fn discover(home: &Path, now: f64, alive: &dyn Fn(i32) -> bool) -> Vec<Session> {
     let mut out: Vec<Session> = vec![];
     let since = now - RECENT_MS;
+    let mut headless_busy: Vec<String> = vec![];
     if let Ok(rd) = std::fs::read_dir(home.join(".claude/sessions")) {
         for e in rd.flatten() {
             let p = e.path();
@@ -477,6 +479,12 @@ pub fn discover(home: &Path, now: f64, alive: &dyn Fn(i32) -> bool) -> Vec<Sessi
             let (Some(pid), Some(id), Some(cwd)) = (v["pid"].as_i64(), v["sessionId"].as_str(), v["cwd"].as_str()) else { continue };
             let Ok(pid) = i32::try_from(pid) else { continue };
             if !alive(pid) {
+                continue;
+            }
+            if v["entrypoint"] == "sdk-cli" {
+                if v["status"] == "busy" {
+                    headless_busy.push(id.into());
+                }
                 continue;
             }
             let last = v["updatedAt"].as_f64().or_else(|| mtime_ms(&p)).unwrap_or(now);
@@ -504,7 +512,8 @@ pub fn discover(home: &Path, now: f64, alive: &dyn Fn(i32) -> bool) -> Vec<Sessi
     recent.sort_by(|a, b| b.0.total_cmp(&a.0));
     for (m, id, p) in recent.into_iter().take(MAX_STAT) {
         let Some(cwd) = claude_cwd(&p) else { continue };
-        out.push(Session { agent: Agent::Claude, id, cwd, last: m, pid: None, running: false, busy: false });
+        let busy = headless_busy.contains(&id);
+        out.push(Session { agent: Agent::Claude, id, cwd, last: m, pid: None, running: false, busy });
     }
     // Codex: ~/.codex/sessions/YYYY/MM/DD, newest three day folders.
     let sorted = |p: &Path| -> Vec<PathBuf> {
@@ -574,6 +583,15 @@ pub fn claude_pid(home: &Path, session: &str, alive: &dyn Fn(i32) -> bool) -> Op
         }
     }
     None
+}
+
+/// The card when Open finds no app to bring to the front: `pid` is the session's live process, if any.
+pub fn no_window_text(pid: Option<i32>, cwd: &str, home: &Path) -> String {
+    let folder = short_path(Path::new(cwd), home);
+    match pid {
+        Some(_) => format!("I can\u{2019}t find its window. It runs in {folder}."),
+        None => format!("That session has ended. It ran in {folder}."),
+    }
 }
 
 /// The process exists (someone else's counts too).
@@ -1173,7 +1191,7 @@ impl Agents {
                 audit(now, "message", json!({"refused": "live"})),
             ];
         }
-        let fork = s.agent == Agent::Claude && s.running;
+        let fork = s.agent == Agent::Claude && (s.running || self.claude_open(&s.id));
         let id = self.id();
         let mut text = format!("Send this to {} in {}?\n{}\nRuns in {}, can edit files there.", s.agent.name(), s.folder(), quote(&msg, 300), short_path(Path::new(&s.cwd), &self.home));
         if fork {
@@ -1674,6 +1692,7 @@ mod tests {
         assert_eq!(tell("tell my notchling web agent that the build is fixed"), Some(("notchling web".into(), "the build is fixed".into())));
         assert_eq!(tell("tell claude in robin to commit"), Some(("claude robin".into(), "commit".into())));
         assert_eq!(tell("ask the api agent to add a test"), Some(("api".into(), "add a test".into())));
+        assert_eq!(tell("tell the email service agent to run the tests"), Some(("email service".into(), "run the tests".into())));
         assert_eq!(tell("tell me a joke"), None);
         assert_eq!(tell("tell the robin agent"), None, "no message");
         for other in ["send an email to my travel agent about the refund", "message priya that the session is moved", "tell me what this session is about"] {
@@ -2209,6 +2228,41 @@ mod tests {
         }
         assert_eq!(claude_pid(h, "live-1", &|pid| pid == 77), Some(77));
         assert_eq!(claude_pid(h, "dead-1", &|pid| pid == 77), None);
+        // Open on a session with no window to show: still running, or ended since its card went up.
+        let text = |id: &str| no_window_text(claude_pid(h, id, &|pid| pid == 77), "/w/robin", h);
+        assert_eq!(text("live-1"), "I can\u{2019}t find its window. It runs in /w/robin.");
+        assert_eq!(text("dead-1"), "That session has ended. It ran in /w/robin.");
+    }
+
+    #[test]
+    fn a_headless_run_is_not_the_open_session() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() * 1000.0;
+        let reg = h.join(".claude/sessions");
+        std::fs::create_dir_all(&reg).unwrap();
+        let me = std::process::id();
+        let put = |file: &str, id: &str, entry: &str, status: &str, cwd: &str, at: f64| {
+            std::fs::write(reg.join(file), json!({"pid": me, "sessionId": id, "cwd": cwd, "entrypoint": entry, "status": status, "updatedAt": at}).to_string()).unwrap();
+        };
+        put("1.json", "mine", "cli", "idle", "/w/robin", now - 60_000.0);
+        put("2.json", "handoff", "sdk-cli", "busy", "/w/robin", now);
+        put("3.json", "copy", "sdk-cli", "busy", "/w/robin", now);
+        // A closed session Robin's message is resuming: still a target.
+        put("4.json", "resumed", "sdk-cli", "busy", "/w/api", now);
+        let p = h.join(".claude/projects/-w");
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("copy.jsonl"), "{\"cwd\":\"/w/robin\"}\n").unwrap();
+        std::fs::write(p.join("resumed.jsonl"), "{\"cwd\":\"/w/api\"}\n").unwrap();
+        let s = discover(h, now, &|_| true);
+        assert!(!s.iter().any(|x| x.id == "handoff"), "it saves nothing to resume");
+        assert_eq!(resolve("robin", &s).iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["mine"]);
+        let api = resolve("api", &s)[0].clone();
+        assert_eq!((api.id.as_str(), api.running, state(&api, None)), ("resumed", false, State::Working));
+        // Its first Send card already says copy: a process is writing the session.
+        let mut a = Agents::new(h.to_path_buf());
+        let o = a.confirm(now, &api, "run the tests".into());
+        assert!(card_text(&o).contains("this goes to a copy of the session"));
     }
 
     #[test]

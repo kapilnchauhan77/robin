@@ -268,11 +268,16 @@ fn orders_inside_one_long_utterance_run_once_and_the_talk_around_them_is_drawn_o
     std::thread::sleep(Duration::from_millis(1600));
     say(&mut s, "Yes. Robin, open Calculator. Invoices land in the ledger every single night.", true, false);
     assert!(wait_for(&mut s, &mut got, 10.0, |g| drew(g, 2)), "{:?} {:?}", labels(&got), model_saw(&d));
+    // The connection drops while words after "robin" wait to see whether they are an order: they are drawn all the same.
+    say(&mut s, "We also sold robin show tickets", false, false);
+    std::thread::sleep(Duration::from_millis(200));
+    drop(s);
+    let mut s = connect(&d, std::process::id());
     say(&mut s, "Robin, stop drawing. Lunch is at noon today.", false, true);
     assert!(wait_for(&mut s, &mut got, 10.0, |g| labels(g).iter().any(|l| l == "Diagram saved")), "{:?}", labels(&got));
 
     let saw = model_saw(&d).join("\n");
-    for (words, times) in [("card order", 1), ("Invoices land in the ledger", 1), ("Lunch", 0), ("Calculator", 0), ("start a diagram", 0)] {
+    for (words, times) in [("card order", 1), ("Invoices land in the ledger", 1), ("robin show tickets", 1), ("Lunch", 0), ("Calculator", 0), ("start a diagram", 0)] {
         assert_eq!(saw.matches(words).count(), times, "{words}: {saw}");
     }
     assert!(!got.iter().any(|m| m["type"] == "action"), "{got:?}");

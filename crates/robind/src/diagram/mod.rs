@@ -610,6 +610,8 @@ struct Turn {
     failed: Option<&'static str>,
     /// The board was cleared while it ran: the rest of its ops belong to what is gone.
     cleared: bool,
+    /// The user pointed at something after these words: its highlights are out of date.
+    no_mark: bool,
 }
 
 fn ms(a: Option<f64>, b: Option<f64>) -> Value {
@@ -667,6 +669,8 @@ struct Active {
     pointed_text: String,
     /// Orders to point answered without the model.
     pointed: u32,
+    /// How many of the queued pieces were said before the last order to point.
+    before_point: usize,
 }
 
 impl Active {
@@ -686,6 +690,7 @@ impl Active {
             notes: Vec::new(),
             pointed_text: String::new(),
             pointed: 0,
+            before_point: 0,
             lines: LineBuf::default(),
             url,
             page_check_at: Some(now + PAGE_WAIT_MS),
@@ -1120,6 +1125,10 @@ impl Ctl {
         let now = now_ms();
         let Some(st) = self.st.as_mut() else { return };
         st.pointed += 1;
+        st.before_point = st.queue.len();
+        if let Some(t) = st.turn.as_mut() {
+            t.no_mark = true;
+        }
         st.notes.push(format!("Highlighted now, as asked: {}", ids.join(", ")));
         let first = ids[0].clone();
         if st.graph.apply(&graph::Op::Highlight { ids }).unwrap_or(false) {
@@ -1232,6 +1241,7 @@ impl Ctl {
         // What was said before goes too: talk not sent yet, and the rest of the turn in flight.
         st.tracker.drain(now);
         st.queue.clear();
+        st.before_point = 0;
         st.recent.clear();
         if let Some(t) = st.turn.as_mut() {
             t.cleared = true;
@@ -1386,6 +1396,8 @@ impl Ctl {
             return;
         }
         let pieces = std::mem::take(&mut st.queue);
+        let old = std::mem::take(&mut st.before_point);
+        let no_mark = old > 0 && !pieces[old..].iter().any(|p| p.request);
         let note = (st.graph.rev != cur.seed_rev).then_some(&st.graph);
         let notes = std::mem::take(&mut st.notes);
         let text = turn_message(&pieces, note, &notes);
@@ -1413,6 +1425,7 @@ impl Ctl {
             drawn: None,
             failed: None,
             cleared: false,
+            no_mark,
         });
         if let Err(e) = cur.s.send(&text).await {
             eprintln!("robind: diagram session write failed: {e}");
@@ -1592,6 +1605,9 @@ impl Ctl {
             t.failed = Some(why);
             t.done = Some(now);
             let mut retry = if t.cleared { Vec::new() } else { t.pieces.clone() };
+            if t.no_mark || st.before_point > 0 {
+                st.before_point += retry.len();
+            }
             retry.append(&mut st.queue);
             st.queue = retry;
             st.drawing.push(t);
@@ -1715,6 +1731,9 @@ impl Ctl {
             return;
         }
         turn.ops += 1;
+        if turn.no_mark && matches!(op, Op::Highlight { .. }) {
+            return;
+        }
         if turn.pieces.iter().any(|p| p.request) {
             st.graph.allow(&op);
         }
@@ -2202,7 +2221,7 @@ mod tests {
     fn turn(pieces: Vec<Piece>) -> Turn {
         Turn {
             sid: 1, n: 1, sent: now_ms(), speech_end: None, pieces, first_token: None, first_op: None, first_rev: None, ops: 0, changed: 0,
-            bad_lines: 0, done: None, drawn: None, failed: None, cleared: false,
+            bad_lines: 0, done: None, drawn: None, failed: None, cleared: false, no_mark: false,
         }
     }
 
@@ -2253,6 +2272,40 @@ mod tests {
         c.cfg.claude = Some("/usr/bin/true".into());
         c.session_failed(now_ms(), "exited").await;
         assert!(c.st.as_ref().is_none_or(|st| st.queue.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn an_answer_to_older_words_does_not_move_the_highlight_off_what_was_pointed_at() {
+        const DB: &str = r#"{"highlight":["db"]}"#;
+        let lit = |c: &Ctl| c.st.as_ref().unwrap().graph.nodes.iter().filter(|n| n.highlight).map(|n| n.id.clone()).collect::<Vec<_>>();
+        // A session that takes turns: `on_line` stands in for its answer.
+        let f = crate::codex::fake::Fake::new();
+        let codex = crate::codex::Codex::with_backoff(f.launch(), std::env::temp_dir(), "m", "low", Duration::from_millis(40));
+        let mut c = ctl();
+        let mut st = Active::new(now_ms(), "u".into(), false);
+        for l in ["gateway", "db"] {
+            st.graph.apply(&parse_line(&format!(r#"{{"node":{{"id":"{l}","label":"{l}"}}}}"#)).unwrap().unwrap()).unwrap();
+        }
+        st.cur = Some(Slot {
+            s: Session::spawn_codex(1, codex, mpsc::unbounded_channel().0), ready: true, init_ok: true, started: now_ms(), turns: 1,
+            first_token_ms: vec![], seed_rev: 0, warm_left: 0, first: None,
+        });
+        st.turn = Some(turn(vec![piece("the db is slow", false)]));
+        c.st = Some(st);
+        c.enqueue_pieces(vec![piece("the db keeps orders", false)]);
+        c.on_request("point at the gateway", None).await;
+        assert_eq!(lit(&c), ["gateway"]);
+        // the turn that was running, and the next one, whose words were said before the order too
+        for _ in 0..2 {
+            c.on_line(1.0, DB);
+            assert_eq!(lit(&c), ["gateway"]);
+            c.st.as_mut().unwrap().turn = None;
+            c.send_next().await;
+        }
+        // words said after it may move the highlight again
+        c.enqueue(vec![piece("mark the slow one", true)]).await;
+        c.on_line(2.0, DB);
+        assert_eq!(lit(&c), ["db"]);
     }
 
     #[test]

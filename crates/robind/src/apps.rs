@@ -40,6 +40,8 @@ pub fn default_roots() -> Vec<PathBuf> {
         PathBuf::from("/Applications"),
         PathBuf::from("/System/Applications"),
         PathBuf::from("/System/Applications/Utilities"),
+        // One app, not the folder: the rest of CoreServices is not for the user.
+        PathBuf::from("/System/Library/CoreServices/Finder.app"),
     ];
     if let Some(h) = std::env::var_os("HOME") {
         v.push(PathBuf::from(h).join("Applications"));
@@ -88,6 +90,10 @@ impl AppIndex {
     fn rescan(&mut self) {
         let mut paths = Vec::new();
         for r in &self.roots {
+            if r.extension().is_some_and(|x| x == "app") {
+                paths.extend(r.exists().then(|| r.clone()));
+                continue;
+            }
             apps_in(r, &mut paths);
             // "/Applications/*/": one level of subfolders (only for /Applications and ~/Applications)
             if r.ends_with("Applications") && !r.starts_with("/System") {
@@ -129,20 +135,21 @@ impl AppIndex {
         self.entries.iter().find(|e| e.norm == norm)
     }
 
-    /// Unique app whose name words start with the target words (whole words).
+    /// Unique app whose name words start with the target words (whole words). When none does, the unique one whose
+    /// name ends with them ("chrome" is Google Chrome, "settings" is System Settings).
     pub fn loose(&self, norm: &str) -> Option<&AppEntry> {
-        let tw: Vec<&str> = norm.split(' ').collect();
-        let mut hit = None;
-        for e in &self.entries {
-            let ew: Vec<&str> = e.norm.split(' ').collect();
-            if ew.len() > tw.len() && ew[..tw.len()] == tw[..] {
-                if hit.is_some() {
-                    return None;
-                }
-                hit = Some(e);
+        // Zoom's bundle is "zoom.us.app".
+        if norm == "zoom" {
+            if let Some(e) = self.exact("zoomus") {
+                return Some(e);
             }
         }
-        hit
+        let mut starts = self.entries.iter().filter(|e| e.norm.starts_with(&format!("{norm} ")));
+        if let Some(e) = starts.next() {
+            return starts.next().is_none().then_some(e);
+        }
+        let mut ends = self.entries.iter().filter(|e| e.norm.ends_with(&format!(" {norm}")));
+        ends.next().filter(|_| ends.next().is_none())
     }
 
     pub fn bundle_id(&mut self, path: &Path) -> Option<String> {
@@ -213,6 +220,26 @@ mod tests {
         assert!(i.loose("google").is_some());
         assert!(i.loose("system").is_none());
         assert!(i.loose("system settings").is_none()); // exact only, not loose
+        // the last words of a name, when only one app has them
+        assert_eq!(i.loose("chrome").unwrap().name, "Google Chrome");
+        assert_eq!(i.loose("settings").unwrap().name, "System Settings");
+        assert!(i.loose("hrome").is_none());
+        let i = AppIndex::from_entries(vec![
+            AppEntry::new("/A/Microsoft Word.app".into(), None),
+            AppEntry::new("/A/Other Word.app".into(), None),
+            AppEntry::new("/A/zoom.us.app".into(), None),
+        ]);
+        assert!(i.loose("word").is_none(), "two apps");
+        assert_eq!(i.loose("zoom").unwrap().name, "zoom.us");
+    }
+
+    #[test]
+    fn finder_is_indexed_without_the_rest_of_its_folder() {
+        let finder = default_roots().into_iter().find(|r| r.ends_with("Finder.app")).unwrap();
+        if finder.exists() {
+            let i = AppIndex::scan(vec![finder, "/nowhere/Gone.app".into()]);
+            assert_eq!(i.entries().iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["Finder"]);
+        }
     }
 
     #[test]

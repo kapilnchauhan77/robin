@@ -109,6 +109,8 @@ struct Utt {
     talking: bool,
     /// Talk about Robin ("Robin said…"): never for Robin, whatever window is open.
     about_robin: bool,
+    /// The command that ran on a partial of this utterance: the final may go on with "and …" (see `chained_order`).
+    early: Option<String>,
 }
 
 struct Pending {
@@ -220,12 +222,43 @@ fn word_pairs(text: &str) -> Vec<(String, String)> {
 
 /// What Robin can do now: said when a final text for Robin asks for nothing it knows.
 pub const CAN_DO: &str = "Didn\u{2019}t catch that. Try again.";
+/// "Robin, help": what to say to it.
+pub const HELP: &str = "You can say:\n\u{201C}Robin, open Calculator\u{201D}\n\u{201C}Robin, where is the search box?\u{201D}\n\u{201C}Robin, summarize this page\u{201D}\n\u{201C}Robin, make a new note that says milk\u{201D}\n\u{201C}Robin, start a diagram\u{201D}\n\u{201C}Robin, teach me photosynthesis\u{201D}\n\u{201C}Robin, what did I miss?\u{201D}\n\u{201C}Robin, stop\u{201D}";
 /// Shown while a request goes to the drawing model.
 pub const DRAWING_REQUEST: &str = "Drawing that\u{2026}";
 
 /// "Robin, restart": relaunch the app (and with it robind). Used after granting Screen Recording.
 pub fn is_restart(cmd: &str) -> bool {
     matches!(cmd, "restart" | "restart yourself" | "restart robin" | "relaunch" | "relaunch yourself" | "reload" | "reload yourself" | "restart the app")
+}
+
+/// "Robin, help", "Robin, what can you do?".
+fn is_help(cmd: &str) -> bool {
+    matches!(strip_lead(cmd), "help" | "what can you do" | "what can i say")
+}
+
+/// Without a leading "and" or "then": the rest of a sentence after a pause ("open Notes" … "and make a new note").
+fn strip_then(cmd: &str) -> &str {
+    let mut c = cmd;
+    while let Some(r) = c.strip_prefix("and ").or_else(|| c.strip_prefix("then ")) {
+        c = r;
+    }
+    c
+}
+
+/// `c` goes on with a second order after "and" or "then": "slack and message dana", "safari then open youtube".
+fn chained_order(c: &str) -> bool {
+    let w: Vec<&str> = c.split_whitespace().collect();
+    (0..w.len()).filter(|&i| matches!(w[i], "and" | "then")).any(|i| {
+        let r = w[i + 1..].join(" ");
+        crate::hands::task_goal(&r, true).is_some() || grammar::parse(&r).is_some_and(|p| p.verb == grammar::Verb::Open)
+    })
+}
+
+/// Words after "open" or "start" that name no app: "a new tab", "my Downloads folder", "that link".
+fn describes_target(target: &str) -> bool {
+    let (first, more) = target.split_once(' ').unwrap_or((target, ""));
+    matches!(first, "that" | "this") || (matches!(first, "a" | "an" | "my" | "new") && !more.is_empty())
 }
 
 /// Fillers after the wake word that ask nothing ("Robin, um."): not a request for the drawing.
@@ -494,6 +527,10 @@ impl Engine {
             return;
         }
         u.closed = true;
+        // A bare "Robin." covers one utterance: what is said after it falls under the ordinary follow-up window.
+        if u.wake_follow && (u.acted || u.words >= 2) {
+            self.wake_follow_until = None;
+        }
         if !u.acted {
             // Not for Robin, or for Robin but no command came of it: counted, never stored.
             let reason = if !u.for_robin {
@@ -502,7 +539,7 @@ impl Engine {
                 "wake_only"
             } else if !u.final_seen {
                 "no_final"
-            } else if u.last_cmd.as_deref().and_then(grammar::parse).is_some() {
+            } else if u.last_cmd.as_deref().and_then(|c| grammar::command(c, &mut self.index)).is_some() {
                 "no_app"
             } else if u.woke || u.wake_follow {
                 "not_understood"
@@ -521,7 +558,7 @@ impl Engine {
                     self.wake_follow_until = Some(now + FOLLOW_MS);
                 } else if u.final_seen && (u.woke || u.wake_follow) {
                     // Addressed to Robin on the final text, but nothing to run: say so. Follow-up room talk stays silent.
-                    let label = match u.last_cmd.as_deref().and_then(grammar::parse) {
+                    let label = match u.last_cmd.as_deref().and_then(|c| grammar::command(c, &mut self.index)) {
                         Some(p) => format!("No app called {}", title_case(&p.targets[0])),
                         None => CAN_DO.to_string(),
                     };
@@ -574,8 +611,15 @@ impl Engine {
                     }
                 }
                 if t.is_final {
-                    match find_wake(&t.text).and_then(|r| speaking_control(&r, self.teach, self.tour)) {
+                    let rest = find_wake(&t.text);
+                    match rest.as_deref().and_then(|r| speaking_control(r, self.teach, self.tour, self.hands)) {
                         Some(o) => out.extend(o),
+                        // Said to Robin over its own voice (which never says the name): the words may be mixed with the
+                        // speech, so stop and ask again rather than guess or say nothing.
+                        None if t.speaking && rest.as_deref().is_some_and(|r| !r.is_empty()) => {
+                            out.push(Out::Send(Outgoing::SpeakStop));
+                            out.push(Out::Send(Outgoing::Card { text: SAY_AGAIN.into(), ttl_ms: 4000, error: false }));
+                        }
                         // The learner may have answered over the end of the speech: ask again rather than say nothing.
                         None if !t.speaking && self.teach == crate::teach::Mode::Waiting && self.spoke_before(t.t_speech_end) => {
                             out.push(Out::Send(Outgoing::Card { text: SAY_AGAIN.into(), ttl_ms: 4000, error: false }));
@@ -611,6 +655,7 @@ impl Engine {
                 follow_guess: false,
                 talking: self.follow.is_talking(now),
                 about_robin: false,
+                early: None,
             });
         }
         let norm = normalize(&t.text);
@@ -624,19 +669,21 @@ impl Engine {
         // The window may open while the speaker is already talking (Robin answered mid-sentence): an utterance that
         // overlaps it counts as in it.
         let (open_now, talking_now) = (self.follow.is_open(now), self.follow.is_talking(now));
+        let about = tells_about_robin(&t.text);
         if let Some(u) = self.utt.as_mut() {
-            if !u.about_robin {
+            // A partial may read as talk about Robin until its "?" arrives ("Robin did I miss anything").
+            u.about_robin = about;
+            if !about {
                 u.follow_ok |= open_now;
                 u.talking |= talking_now;
             }
         }
-        if tells_about_robin(&t.text) {
+        if about {
             // "Robin said the API is slow": talk about Robin, even in a follow-up window.
             if let Some(u) = self.utt.as_mut() {
                 u.follow_ok = false;
                 u.wake_follow = false;
                 u.talking = false;
-                u.about_robin = true;
             }
         }
         // While drawing, a request about the board goes to the drawing, not to Look or an app. An exact app or site
@@ -658,7 +705,7 @@ impl Engine {
         let mut untrusted = false;
         let task = {
             let u = self.utt.as_ref().unwrap();
-            let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
+            let cmd = strip_then(wake_rest.as_ref().unwrap_or(&norm)).to_string();
             let named = wake_rest.is_some() || u.wake_follow;
             let window = (u.follow_ok || u.talking) && !self.look_busy && crate::hands::task_goal(&cmd, false).is_some_and(|g| cmd.starts_with(&g));
             let first = crate::hands::task_goal(&cmd, named).and_then(|g| g.split_whitespace().next().map(String::from)).unwrap_or_default();
@@ -671,7 +718,8 @@ impl Engine {
                 g => g,
             };
             // "Robin, open the Tako Mexican chat", "Robin, open Prashant": not an app, so a task finds it (G1). Only a
-            // target that names a chat, a remembered person or chat, or any name while a chat app is in front; "open
+            // target that names a chat, a remembered person or chat, or any name while a chat app is in front, words
+            // that describe a thing ("open a new tab"), or a second order ("open Slack and message Dana"); "open
             // Frobnicator" elsewhere keeps the "No app called" card. A loose app match gives way only to a remembered name.
             let known = |t: &str| {
                 t.split_whitespace().filter(|w| w.len() >= 3 && *w != "the").any(|w| self.known_names.iter().any(|n| n.split_whitespace().any(|x| x == w)))
@@ -681,7 +729,10 @@ impl Engine {
                 && grammar::parse(&cmd).is_some_and(|p| {
                     p.verb == grammar::Verb::Open
                         && match grammar::resolve(&p, &mut self.index) {
-                            None => self.front_chat || p.targets.iter().any(|t| grammar::names_conversation(t) || known(t)),
+                            None => {
+                                self.front_chat || describes_target(&p.targets[0]) || chained_order(&p.targets[0])
+                                    || p.targets.iter().any(|t| grammar::names_conversation(t) || known(t))
+                            }
                             Some(r) => !r.is_exact() && p.targets.iter().any(|t| known(t)),
                         }
                 });
@@ -724,6 +775,22 @@ impl Engine {
                     out.push(Out::Send(Outgoing::SpeakStop));
                 }
                 out.push(Out::Voice(on));
+                self.close_utt(now, &mut out);
+                return out;
+            }
+        }
+        // "Robin, help" / "Robin, what can you do?": example phrases. Not while a task waits for an OK or an answer, or
+        // in a lesson (there it is an answer to the question).
+        if t.is_final && !u.acted && !u.about_robin && self.teach == crate::teach::Mode::Idle
+            && !matches!(self.hands, crate::hands::Mode::Waiting | crate::hands::Mode::Asking)
+        {
+            let said = wake_rest.clone().or_else(|| u.wake_follow.then(|| norm.clone()));
+            if said.as_deref().is_some_and(is_help) {
+                u.acted = true;
+                u.for_robin = true;
+                u.final_seen = true;
+                presence(&mut out, &mut self.idle_at, PresenceState::Idle, None);
+                out.push(Out::Send(Outgoing::Card { text: HELP.into(), ttl_ms: crate::look::card_ttl(HELP), error: false }));
                 self.close_utt(now, &mut out);
                 return out;
             }
@@ -844,6 +911,9 @@ impl Engine {
                 u.for_robin = true;
                 u.final_seen = true;
                 self.idle_at = None;
+                if wake_rest.is_some() {
+                    self.talk_chain = 0;
+                }
                 out.push(Out::History(h));
                 self.close_utt(now, &mut out);
                 return out;
@@ -1119,6 +1189,16 @@ impl Engine {
             }
         } else if u.for_robin && u.acted && !u.no_touch {
             self.follow.touch(now);
+            // The command ran on a pause ("open Notes" … "and make a new note that says milk"): the rest is a task. The
+            // goal is the whole sentence, as the app may not be in front yet.
+            let more = |e: String| said.strip_prefix(&e).is_some_and(|r| r.starts_with(' ') && chained_order(r));
+            if t.is_final && !self.drawing && self.teach == crate::teach::Mode::Idle && !u.about_robin && u.early.take().is_some_and(more) {
+                self.talk_chain = 0;
+                self.dismissed = false;
+                self.idle_at = None;
+                let goal = crate::hands::raw_goal(&t.text, &said);
+                out.push(Out::Hands(crate::hands::Hook::Start { utt: u.id, goal, speech_end: t.t_speech_end, trust: crate::hands::Trust::User }));
+            }
         } else if self.drawing && t.is_final && !u.acted {
             // Not said to Robin, while drawing. A clear way out ends the drawing ("get out of drawing mode"), and an
             // order that starts with a drawing verb is a request ("draw a circle", "let's add a box for payments").
@@ -1160,7 +1240,7 @@ impl Engine {
             && (crate::look::question_shaped(&said, t.text.contains('?')) || u.wake_follow || u.follow_ok || u.talking
                 || crate::attention::wake_with_comma(&t.text))
             && said.split_whitespace().count() >= 2
-            && grammar::parse(&said).is_none()
+            && grammar::command(&said, &mut self.index).is_none()
             // A drawing order outside drawing mode ("Robin, add a box") is not a question.
             && talk_request(&said, &[]).is_none()
         {
@@ -1264,16 +1344,19 @@ impl Engine {
         let Some(p) = self.pending.remove(id) else { return out };
         let utt = p.utt;
         let closed = self.utt.as_ref().is_none_or(|u| u.id != utt || u.closed);
+        let label = failure_label(&p, error);
         self.finished.push((p, ok, if ok { None } else { Some(error.unwrap_or("failed").to_string()) }, t_done));
         if closed {
             self.flush_finished(now, Some(utt), &mut out);
         }
-        if ok {
+        if !ok {
+            presence(&mut out, &mut self.idle_at, PresenceState::Error, Some(label));
+            self.idle_at = Some(now + ERROR_MS);
+        } else if self.hands != crate::hands::Mode::Running {
+            // A task that runs now ("open Notes and make a new note") keeps its own label.
             presence(&mut out, &mut self.idle_at, PresenceState::Done, None);
-        } else {
-            presence(&mut out, &mut self.idle_at, PresenceState::Error, Some(error.unwrap_or("Failed").to_string()));
+            self.idle_at = Some(now + IDLE_MS);
         }
-        self.idle_at = Some(now + IDLE_MS);
         out
     }
 
@@ -1293,6 +1376,9 @@ impl Engine {
         let mut out = Vec::new();
         if self.utt.as_ref().is_some_and(|u| Self::partial_ready(u, now)) {
             self.dispatch(now, &mut out);
+            if let Some(u) = self.utt.as_mut() {
+                u.early = u.last_cmd.clone();
+            }
         }
         self.flush_finished(now, None, &mut out);
         if self.idle_at.is_some_and(|t| now + EPS >= t) {
@@ -1315,8 +1401,8 @@ impl Engine {
         if let Some(p) = self.pending.remove(id) {
             let tm = Timing { speech_end: p.speech_end, heard: Some(p.t_heard), dispatch: Some(p.t_dispatch), done: None };
             out.push(Out::Audit(audit::action(now, p.kind, &p.target, false, Some(why), &tm)));
-            presence(&mut out, &mut self.idle_at, PresenceState::Error, Some(why.to_string()));
-            self.idle_at = Some(now + IDLE_MS);
+            presence(&mut out, &mut self.idle_at, PresenceState::Error, Some(failure_label(&p, Some(why))));
+            self.idle_at = Some(now + ERROR_MS);
         }
         out
     }
@@ -1337,9 +1423,12 @@ impl Engine {
         self.spoken = Some((word_pairs(text), now));
     }
 
-    /// A spoken answer ended: the follow-up window ("and the other one?") runs from now.
+    /// A spoken answer ended: the follow-up window ("and the other one?") runs from now, unless three answers in a row
+    /// came without the wake word (`set_look_busy`).
     pub fn answer_spoken(&mut self, now: f64) {
-        self.follow.touch(now);
+        if self.talk_chain < 3 {
+            self.follow.touch(now);
+        }
     }
 
     fn remember_echo(&mut self, utt: i64) {
@@ -1358,14 +1447,21 @@ impl Engine {
 
     /// Whether `t` is Robin's own voice (nothing but the engine's wake-word controls may hear it: not ambient help,
     /// the monitor or the drawing) or the user's. A final of an utterance that began while Robin spoke is the user's
-    /// when 3 words or more are left after its leading echo (the word pairs of the last speech).
+    /// when it carries the wake word (Robin's voice never says it) and is no control, or when 3 words or more are left
+    /// after its leading echo (the word pairs of the last speech).
     pub fn heard(&self, now: f64, t: &Transcript) -> Heard {
         if t.speaking {
             return Heard::Own;
         }
         if self.echo_utts.contains(&t.utterance) {
-            if !t.is_final || find_wake(&t.text).is_some() {
+            if !t.is_final {
                 return Heard::Own;
+            }
+            if let (Some(rest), Some(wake)) = (find_wake(&t.text), crate::attention::from_wake(&t.text)) {
+                return match speaking_control(&rest, self.teach, self.tour, self.hands) {
+                    Some(_) => Heard::Own,
+                    None => Heard::User(Transcript { text: wake.to_string(), ..t.clone() }),
+                };
             }
             return match self.after_echo(&t.text).filter(|rest| !self.is_echo(now, rest)) {
                 Some(rest) => Heard::User(Transcript { text: rest, ..t.clone() }),
@@ -1453,9 +1549,21 @@ pub fn voice_cmd(rest: &str) -> Option<bool> {
     }
 }
 
+/// The presence label for an action that failed: what did not happen, never the raw code.
+fn failure_label(p: &Pending, error: Option<&str>) -> String {
+    match p.kind {
+        "quit_app" if error == Some("not running") => format!("{} isn\u{2019}t open", p.target),
+        "quit_app" => format!("Couldn\u{2019}t quit {}", p.target),
+        "restart_app" => format!("Couldn\u{2019}t restart {}", p.target),
+        _ => format!("Couldn\u{2019}t open {}", p.target),
+    }
+}
+
 /// Said with the wake word while Robin speaks: "stop" and "quiet" stop the speech ("quiet" mutes the tour), "pause",
-/// "skip" and "next" also stop it and act on the lesson. Anything else: None (ignored).
-fn speaking_control(rest: &str, mode: crate::teach::Mode, tour: bool) -> Option<Vec<Out>> {
+/// "skip" and "next" also stop it and act on the lesson. "Stop" and "cancel" also stop a running task, or refuse the
+/// OK it waits for. Anything else: None.
+fn speaking_control(rest: &str, mode: crate::teach::Mode, tour: bool, hands: crate::hands::Mode) -> Option<Vec<Out>> {
+    use crate::hands::{Hook as HH, Mode as HM};
     use crate::teach::{Hook as TH, Mode as TM, Nav};
     let lesson = mode != TM::Idle;
     let cmd = normalize(rest);
@@ -1463,8 +1571,18 @@ fn speaking_control(rest: &str, mode: crate::teach::Mode, tour: bool) -> Option<
     if !tour && voice_cmd(&cmd) == Some(false) {
         return Some(vec![Out::Send(Outgoing::SpeakStop), Out::Voice(false)]);
     }
+    if matches!(cmd.as_str(), "stop" | "stop it" | "stop that" | "cancel" | "cancel that" | "cancel it" | "never mind" | "nevermind" | "forget it") {
+        let task = match hands {
+            HM::Idle => None,
+            HM::Waiting => Some(HH::Deny),
+            HM::Running | HM::Paused | HM::Asking => Some(HH::Stop),
+        };
+        return Some(std::iter::once(Out::Send(Outgoing::SpeakStop)).chain(task.map(Out::Hands)).collect());
+    }
     let then = match cmd.as_str() {
-        "stop" | "stop talking" | "stop it" => None,
+        "stop talking" => None,
+        // "Robin, thanks": enough said.
+        c if crate::look::is_dismissal(c) => None,
         "quiet" | "be quiet" | "shush" | "silence" | "mute" => tour.then_some(TH::Nav(Nav::Quiet)),
         "pause" | "pause the lesson" => lesson.then_some(TH::Pause),
         "skip" | "skip this" | "skip it" => lesson.then_some(TH::Skip),
@@ -2385,11 +2503,15 @@ mod tests {
         let o = e.on_transcript(0.0, &tr(1, "robin open calculator", true, None, 0.0));
         let id = action_id(&o);
         let o = e.on_action_result(10.0, &id, false, Some("not found"), 9.0);
-        assert_eq!(states(&o), vec![PresenceState::Error]);
+        assert_eq!(last_presence(&o), (PresenceState::Error, Some("Couldn\u{2019}t open Calculator".into())));
+        assert!(states(&e.tick(2000.0)).is_empty(), "long enough to read");
         let v = audits(&o)[0];
         assert_eq!(v["ok"], false);
         assert_eq!(v["error"], "not found");
         assert!(v["ms"]["speech_end_to_heard"].is_null()); // no speech end known
+        let id = action_id(&e.on_transcript(5000.0, &tr(2, "robin quit notes", true, None, 5000.0)));
+        let o = e.on_action_result(5010.0, &id, false, Some("not running"), 5009.0);
+        assert_eq!(last_presence(&o).1.as_deref(), Some("Notes isn\u{2019}t open"));
     }
 
     #[test]
@@ -2499,6 +2621,7 @@ mod tests {
         assert!(e.tick(29_000.0).is_empty());
         let o = e.tick(30_000.0);
         assert_eq!(audits(&o)[0]["error"], "timeout");
+        assert_eq!(last_presence(&o).1.as_deref(), Some("Couldn\u{2019}t open Calculator"));
     }
 
     fn looks(o: &[Out]) -> Vec<&crate::look::Hook> {
@@ -3012,6 +3135,92 @@ mod tests {
         e.answer_spoken(50_000.0);
         assert!(e.follow.is_open(57_000.0));
         assert!(!e.follow.is_open(59_000.0));
+        // Not after three answers in a row without the wake word, until a named question.
+        let mut e = eng();
+        e.set_history_names(vec!["prashant".into()]);
+        e.talk_chain = 3;
+        e.answer_spoken(50_000.0);
+        assert!(!e.follow.is_open(50_100.0));
+        e.on_transcript(60_000.0, &tr(1, "Robin, who is Prashant?", true, Some(60_000.0), 60_000.0));
+        e.answer_spoken(64_000.0);
+        assert!(e.follow.is_open(64_100.0));
+    }
+
+    #[test]
+    fn help_shows_what_to_say() {
+        let help = |o: &[Out]| o.iter().any(|x| matches!(x, Out::Send(Outgoing::Card { text, error: false, .. }) if text == HELP));
+        for line in ["Robin, help.", "Robin, what can you do?", "Robin, what can I say?"] {
+            let o = eng().on_transcript(0.0, &tr(1, line, true, Some(0.0), 0.0));
+            assert!(help(&o) && looks(&o).is_empty(), "{line}: {o:?}");
+        }
+        assert!(!help(&eng().on_transcript(0.0, &tr(1, "Help.", true, Some(0.0), 0.0))), "room talk");
+        // Never on top of a task's open question.
+        let mut e = eng();
+        e.set_hands(crate::hands::Mode::Asking);
+        assert!(!help(&e.on_transcript(0.0, &tr(1, "Robin, help.", true, Some(0.0), 0.0))));
+    }
+
+    #[test]
+    fn a_question_about_the_past_with_the_name_is_answered() {
+        // The partial has no question mark yet and reads as talk about Robin: the final still counts.
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "Robin did I miss anything", false, None, 0.0));
+        let o = e.on_transcript(500.0, &tr(1, "Robin did I miss anything?", true, Some(400.0), 500.0));
+        assert!(o.contains(&Out::Notify(crate::notify::Hook::Ask)), "{o:?}");
+    }
+
+    #[test]
+    fn a_bare_name_covers_one_utterance() {
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "Robin.", true, Some(0.0), 0.0));
+        assert_eq!(actions(&e.on_transcript(1000.0, &tr(2, "open Notes", true, Some(1000.0), 1000.0))).len(), 1);
+        let o = e.on_transcript(3000.0, &tr(3, "we should get lunch soon", true, Some(3000.0), 3000.0));
+        assert!(!e.addressed(3) && looks(&o).is_empty(), "{o:?}");
+    }
+
+    #[test]
+    fn what_follows_an_early_open_becomes_a_task() {
+        let early = || {
+            let mut e = eng();
+            e.on_transcript(0.0, &tr(1, "Robin, open Notes", false, Some(0.0), 0.0));
+            assert_eq!(actions(&e.tick(150.0)).len(), 1, "opened on the pause");
+            e
+        };
+        let mut e = early();
+        let o = e.on_transcript(2000.0, &tr(1, "Robin, open Notes and make a new note that says Milk.", true, Some(1900.0), 2000.0));
+        assert_eq!(goal(&o).as_deref(), Some("open Notes and make a new note that says Milk"));
+        assert!(actions(&o).is_empty(), "not opened twice");
+        // Nothing more said, or no order in it: only the open.
+        assert_eq!(goal(&early().on_transcript(400.0, &tr(1, "Robin, open Notes.", true, Some(0.0), 400.0))), None);
+        assert_eq!(goal(&early().on_transcript(900.0, &tr(1, "Robin, open Notes and thanks.", true, Some(800.0), 900.0))), None);
+        // The app closed the utterance at the pause: the rest comes on its own, without the name.
+        let mut e = early();
+        e.on_transcript(400.0, &tr(1, "Robin, open Notes.", true, Some(0.0), 400.0));
+        let o = e.on_transcript(2000.0, &tr(2, "and make a new note", true, Some(1900.0), 2000.0));
+        assert_eq!(goal(&o).as_deref(), Some("make a new note"));
+    }
+
+    #[test]
+    fn open_with_no_app_in_it_goes_to_a_task() {
+        for line in ["Robin, open a new tab.", "Robin, open my Downloads folder.", "Robin, start a timer for five minutes.", "Robin, open that link.", "Robin, open Safari and search for flights."] {
+            let o = eng().on_transcript(0.0, &tr(1, line, true, Some(0.0), 0.0));
+            assert!(goal(&o).is_some() && !states(&o).contains(&PresenceState::Error), "{line}: {o:?}");
+        }
+        // More words alone are no reason: a misheard app name keeps its card.
+        assert!(goal(&eng().on_transcript(0.0, &tr(1, "Robin, open final cut prone.", true, Some(0.0), 0.0))).is_none());
+        // "quick" is "quit" only with an app after it.
+        let o = eng().on_transcript(0.0, &tr(1, "Robin, quick question, what's this icon?", true, Some(0.0), 0.0));
+        assert!(looks(&o).iter().any(|h| matches!(h, crate::look::Hook::Ask { question: Some(q), .. } if q.contains("icon"))), "{o:?}");
+        assert!(!states(&o).contains(&PresenceState::Error), "{o:?}");
+    }
+
+    #[test]
+    fn a_finished_open_leaves_a_running_tasks_label_alone() {
+        let mut e = eng();
+        let id = action_id(&e.on_transcript(0.0, &tr(1, "Robin, open Notes.", true, Some(0.0), 0.0)));
+        e.set_hands(crate::hands::Mode::Running);
+        assert!(states(&e.on_action_result(100.0, &id, true, None, 90.0)).is_empty());
+        assert!(states(&e.tick(5000.0)).is_empty());
     }
 
     #[test]
@@ -3023,7 +3232,9 @@ mod tests {
         e.set_tour(true);
         // Its own voice: nothing, not even an answer or a task.
         assert!(e.on_transcript(0.0, &sp(1, "The entry point calls run.", 0.0)).is_empty());
-        assert!(e.on_transcript(100.0, &sp(2, "Robin, open Notes.", 100.0)).is_empty());
+        // A command said over it does not run, but Robin stops and asks for it again.
+        let o = e.on_transcript(100.0, &sp(2, "Robin, open Notes.", 100.0));
+        assert_eq!(o, vec![Out::Send(Outgoing::SpeakStop), Out::Send(Outgoing::Card { text: SAY_AGAIN.into(), ttl_ms: 4000, error: false })]);
         assert!(e.on_transcript(200.0, &sp(3, "Next.", 200.0)).is_empty());
         let o = e.on_transcript(300.0, &sp(4, "Robin, quiet.", 300.0));
         assert_eq!(o, vec![Out::Send(Outgoing::SpeakStop), Out::Teach(T::Nav(Nav::Quiet))]);
@@ -3033,6 +3244,34 @@ mod tests {
         assert_eq!(e.on_transcript(600.0, &sp(7, "Robin, pause.", 600.0))[1], Out::Teach(T::Pause));
         // Not speaking any more: heard as usual.
         assert!(!e.on_transcript(700.0, &tr(8, "Robin, open Notes.", true, Some(700.0), 700.0)).is_empty());
+    }
+
+    #[test]
+    fn a_named_command_that_began_over_the_speech_runs_on_its_final() {
+        let mut e = eng();
+        e.on_transcript(100.0, &Transcript { speaking: true, ..tr(1, "one of them", false, None, 100.0) });
+        e.spoke(500.0, "There are two of them.");
+        // The app's flag has ended: the echo before the name is cut off.
+        let o = e.on_transcript(2500.0, &tr(1, "Two of them. Robin, open Notes.", true, Some(2400.0), 2500.0));
+        assert_eq!(actions(&o).len(), 1, "{o:?}");
+    }
+
+    #[test]
+    fn stop_said_while_robin_speaks_also_stops_the_task() {
+        use crate::hands::{Hook, Mode};
+        let sp = |u: i64, text: &str| Transcript { speaking: true, ..tr(u, text, true, Some(0.0), 0.0) };
+        let hooks = |mode: Mode, text: &str| {
+            let mut e = eng();
+            e.set_hands(mode);
+            let o = e.on_transcript(0.0, &sp(1, text));
+            assert_eq!(o[0], Out::Send(Outgoing::SpeakStop), "{text}");
+            o.into_iter().filter_map(|x| if let Out::Hands(h) = x { Some(h) } else { None }).collect::<Vec<_>>()
+        };
+        assert_eq!(hooks(Mode::Running, "Robin, stop."), [Hook::Stop]);
+        assert_eq!(hooks(Mode::Asking, "Robin, never mind."), [Hook::Stop]);
+        assert_eq!(hooks(Mode::Waiting, "Robin, cancel."), [Hook::Deny]);
+        assert_eq!(hooks(Mode::Running, "Robin, stop talking."), [], "only the speech");
+        assert_eq!(hooks(Mode::Waiting, "Robin, yes."), [], "words over the speech never approve");
     }
 
     #[test]

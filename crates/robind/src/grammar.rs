@@ -14,6 +14,8 @@ pub struct Parsed {
     pub verb: Verb,
     /// Candidate target phrases (normalised), most specific first.
     pub targets: Vec<String>,
+    /// "quick" or "quiz", taken for "quit": a command only when it names an app ([`command`]).
+    pub misheard: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,7 +95,13 @@ pub fn parse(norm: &str) -> Option<Parsed> {
     if matches!(r.last(), Some(&"app" | &"application")) && r.len() > 1 {
         targets.push(r[..r.len() - 1].join(" "));
     }
-    Some(Parsed { verb, targets })
+    Some(Parsed { verb, targets, misheard: matches!(t[0], "quick" | "quiz") })
+}
+
+/// [`parse`], but "quick …" and "quiz …" count only when they name an app: "quick question, what's this?" is no
+/// command.
+pub fn command(norm: &str, index: &mut AppIndex) -> Option<Parsed> {
+    parse(norm).filter(|p| !p.misheard || resolve(p, index).is_some())
 }
 
 /// Recogniser mishearings of app names seen in recordings, normalised, mapped to the normalised app name. Used only
@@ -121,6 +129,10 @@ fn entry_resolved(verb: Verb, e: &crate::apps::AppEntry, exact: bool) -> Resolve
 fn try_target(verb: Verb, target: &str, index: &AppIndex) -> Option<Resolved> {
     let target = normalize(target);
     if target.is_empty() {
+        return None;
+    }
+    // Quitting Finder takes the desktop with it: "close Finder" is a task (its window), not a quit.
+    if verb == Verb::Quit && target == "finder" {
         return None;
     }
     if let Some(e) = index.exact(&target) {
@@ -272,8 +284,18 @@ mod tests {
         assert!(matches!(run("close the calculator"), Some(Resolved::QuitApp { .. })));
         assert!(matches!(run("quick calculator"), Some(Resolved::QuitApp { .. })));
         assert!(run("quick calculation").is_none());
-        assert!(run("open chrome").is_none()); // not a whole-name prefix: "google chrome"
+        // the last words of a name open the app, but never on a partial and never for quit
+        assert!(matches!(run("open chrome"), Some(Resolved::OpenApp { name, exact: false, .. }) if name == "Google Chrome"));
+        assert!(run("quit chrome").is_none());
         assert!(matches!(run("open google"), Some(Resolved::OpenApp { .. })));
+    }
+
+    #[test]
+    fn finder_opens_but_is_never_quit() {
+        let mut i = AppIndex::from_entries(vec![AppEntry::new("/System/Library/CoreServices/Finder.app".into(), None)]);
+        let mut r = |s: &str| parse(s).and_then(|p| resolve(&p, &mut i));
+        assert!(r("open finder").is_some());
+        assert!(r("close finder").is_none() && r("quit finder").is_none());
     }
 
     #[test]

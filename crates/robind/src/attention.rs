@@ -75,19 +75,34 @@ const DESCRIBES: &[&str] = &[
 /// sentence ("" when the wake word starts the utterance) and the normalised words after the wake word. Room talk
 /// about Robin ("Robin said the API is slow") is not a wake.
 pub fn split_wake(text: &str) -> Option<(String, String)> {
-    split_any(text).filter(|(_, rest)| !is_room_talk(rest))
+    split_any(text).filter(|(_, rest, wake)| !tells(rest, wake)).map(|(pre, rest, _)| (pre, rest))
 }
 
 /// The utterance names Robin where a wake word would be, but tells about it ("Robin said the API is slow").
 pub fn tells_about_robin(text: &str) -> bool {
-    split_any(text).is_some_and(|(_, rest)| is_room_talk(&rest))
+    split_any(text).is_some_and(|(_, rest, wake)| tells(&rest, wake))
 }
 
-fn split_any(text: &str) -> Option<(String, String)> {
+/// Words that also open a question to Robin ("Robin, did I miss anything?", "Robin, was that the right file?").
+const AUXILIARIES: &[&str] = &["did", "was", "were", "had", "cant", "isnt", "doesnt", "didnt", "wont"];
+
+/// `is_room_talk`, unless it is asked of Robin: an auxiliary after "Robin," or in a sentence that ends with "?".
+/// `wake`: the raw text from the wake sentence on.
+fn tells(rest: &str, wake: &str) -> bool {
+    let asked = || {
+        let end = wake.find(['.', '?', '!']).unwrap_or(wake.len());
+        wake[end..].starts_with('?') || wake_with_comma(&wake[..end])
+    };
+    is_room_talk(rest) && !(rest.split_whitespace().next().is_some_and(|w| AUXILIARIES.contains(&w)) && asked())
+}
+
+/// The raw text before the wake sentence, the normalised words after the wake word, and the raw text from the wake
+/// sentence on.
+fn split_any(text: &str) -> Option<(String, String, &str)> {
     // The wake word must sit inside the first sentence: "Okay. Robin said ..." is not "okay Robin".
     let first = text.split(['.', '?', '!']).next().unwrap_or("");
-    let (pre, rest) = if strip_wake_raw(first).is_some() {
-        (String::new(), strip_wake_raw(text)?)
+    Some(if strip_wake_raw(first).is_some() {
+        (String::new(), strip_wake_raw(text)?, text)
     } else {
         let mut last = 0;
         let mut start = 0;
@@ -102,9 +117,13 @@ fn split_any(text: &str) -> Option<(String, String)> {
         if !normalize(&text[start..]).is_empty() {
             last = start;
         }
-        (text[..last].trim().to_string(), strip_wake_raw(&text[last..])?)
-    };
-    Some((pre, rest))
+        (text[..last].trim().to_string(), strip_wake_raw(&text[last..])?, &text[last..])
+    })
+}
+
+/// The raw text from the wake sentence on, when the utterance is for Robin.
+pub fn from_wake(text: &str) -> Option<&str> {
+    split_any(text).filter(|(_, rest, wake)| !tells(rest, wake)).map(|(_, _, wake)| wake.trim_start())
 }
 
 /// The name at the end, or a restart after it: "open his chat, Robin" gives "open his chat", "open his chat Robin, open
@@ -225,6 +244,13 @@ mod tests {
         assert_eq!(find_wake("Robin was great today."), None);
         assert_eq!(find_wake("Robin stopped working again."), None);
         assert_eq!(find_wake("The API is slow. Robin said so."), None);
+        // an auxiliary asks Robin only with a comma after the name or a question mark
+        for (asked, rest) in [("Robin, did I miss anything?", "did i miss anything"), ("Robin did I miss anything?", "did i miss anything"), ("Okay then. Robin, was that the right file", "was that the right file")] {
+            assert_eq!(find_wake(asked).as_deref(), Some(rest));
+        }
+        for told in ["Robin did the deck yesterday.", "Robin did the deck. Right?", "Robin, said the API is slow?"] {
+            assert_eq!(find_wake(told), None, "{told}");
+        }
         // the exact misheard commands still count
         assert_eq!(find_wake("Robin, started a diagram."), Some("started a diagram".into()));
         assert_eq!(find_wake("Robin stopped drawing."), Some("stopped drawing".into()));

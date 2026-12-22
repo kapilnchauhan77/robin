@@ -154,7 +154,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // An ambient glance reads text only: no screenshot, and it must not make a question's ink stale.
             if m["ax_only"] as? Bool ?? false { screenLook.capture(id: id, ax: true, axOnly: true); return }
             ink.newRequest()
-            screenLook.capture(id: id, ax: m["ax"] as? Bool ?? false)
+            screenLook.capture(id: id, ax: m["ax"] as? Bool ?? false, exclude: m["exclude"] as? [String] ?? [])
         case "ink":
             guard let id = m["id"] as? String, let marks = m["marks"] as? [[String: Any]] else { return }
             let ttl = m["ttl_ms"] as? Double ?? 8000

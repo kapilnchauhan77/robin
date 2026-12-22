@@ -1423,7 +1423,7 @@ impl Hands {
         self.plan(now);
     }
 
-    /// The model finished a plan: its whole text, or an error code (`no_claude`, `api_key`, `model`, `model_timeout`).
+    /// The model finished a plan: its whole text, or an error code (see [`look::model_down`], `model`, `model_timeout`).
     pub fn on_model_done(&mut self, now: f64, id: &str, attempt: u32, result: Result<String, String>) -> Vec<Out> {
         let mut out = vec![];
         let Some(t) = self.task.as_mut() else { return out };
@@ -1431,11 +1431,13 @@ impl Hands {
             return out;
         }
         let answer = match result {
-            Err(e) if matches!(e.as_str(), "no_claude" | "api_key") => {
-                self.end(now, "failed", "no_model", Some((look::ERR_NO_CLAUDE, true)), &mut out);
-                return out;
+            Err(e) => {
+                if let Some(text) = look::model_down(&e) {
+                    self.end(now, "failed", "no_model", Some((text, true)), &mut out);
+                    return out;
+                }
+                Err("no answer".to_string())
             }
-            Err(_) => Err("no answer".to_string()),
             Ok(text) => parse_answer(&text),
         };
         match answer {
@@ -2134,8 +2136,8 @@ mod tests {
         // no model at all: a card that says so, no retries
         let mut h = hands();
         let j = started(&mut h, 0.0);
-        let o = h.on_model_done(10.0, &j.id, j.attempt, Err("no_claude".into()));
-        assert_eq!(card(&o).as_deref(), Some(look::ERR_NO_CLAUDE));
+        let o = h.on_model_done(10.0, &j.id, j.attempt, Err("claude_limit".into()));
+        assert_eq!(card(&o).as_deref(), Some(look::ERR_CLAUDE_LIMIT), "ends at once, with the reason");
         assert!(h.take_jobs().is_empty());
     }
 

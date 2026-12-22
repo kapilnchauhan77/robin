@@ -143,6 +143,8 @@ struct Brains {
     tool_call: Option<(String, tokio::task::AbortHandle)>,
     /// The ambient answer job running now, to abort when ambient help is turned off.
     ambient_job: Option<(u64, tokio::task::AbortHandle)>,
+    /// The ambient need check running now, aborted the same way.
+    ambient_check: Option<(u64, tokio::task::AbortHandle)>,
     /// P5 ambient help (off until the app's toggle turns it on).
     ambient: Ambient,
     /// P5 running user monitor (follows the Ambient help toggle), and its model jobs in flight.
@@ -721,10 +723,11 @@ impl Brains {
                 AOut::Detect { id, content } => {
                     eprintln!("robind: ambient check {id}");
                     let tx = self.ev_tx.clone();
-                    tokio::task::spawn_local(async move {
+                    let h = tokio::task::spawn_local(async move {
                         let r = ambient_detect(content).await;
                         let _ = tx.send(Ev::AmbientDetect(id, r));
                     });
+                    self.ambient_check = Some((id, h.abort_handle()));
                 }
                 AOut::Answer { id, content, tools } => {
                     eprintln!("robind: ambient answer {id} tools={}", tools.len());
@@ -737,6 +740,10 @@ impl Brains {
                 }
                 // Dropping the job's future kills its model process (kill_on_drop) and any tool call in it.
                 AOut::Cancel { id } => {
+                    if let Some((_, h)) = self.ambient_check.take_if(|(jid, _)| *jid == id) {
+                        eprintln!("robind: ambient check {id} cancelled");
+                        h.abort();
+                    }
                     if let Some((jid, h)) = self.ambient_job.take() {
                         if jid == id {
                             eprintln!("robind: ambient answer {id} cancelled");
@@ -1146,7 +1153,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut b = Brains {
         look, pool, hands, fast, strong: None, strong_model, hands_brain, hub, tools_asked: false, mem, offers: Offers::new(),
-        rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, tool_call: None, ambient_job: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![],
+        rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, tool_call: None, ambient_job: None, ambient_check: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![],
         notify: Notify::new(), notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, agents: Agents::new(home_dir()), ev_tx: ev_tx.clone(),
         contacts: Contacts::start(home_run, Contacts::default_dir()), names_dirty: true, forget_card: None,
         history: History::start(home_run, history::default_dir()), history_job: None,
@@ -1621,7 +1628,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if let robind::ipc::Outgoing::Card { ttl_ms, .. } = &m {
                         b.guide.hold(now_ms(), *ttl_ms);
                     }
-                    if let (Some(c), Ok(buf)) = (client, serde_json::to_vec(&m)) {
+                    if let (Some(c), Ok(buf)) = (client, look::frame(&m, &b.rules.get())) {
                         let _ = c.tx.send(buf);
                     }
                 }

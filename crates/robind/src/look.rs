@@ -39,7 +39,37 @@ pub const ERR_AX_DENIED: &str = "Robin needs Accessibility for that. Allow it in
 pub const ERR_NO_DISPLAY: &str = "I can't find the display under the pointer. Try again.";
 pub const ERR_ENCODE: &str = "I couldn't read the screenshot. Try again.";
 pub const ERR_MODEL: &str = "I couldn't work that out. Try again.";
-pub const ERR_NO_CLAUDE: &str = "I can't reach the model. Is Claude Code installed and signed in?";
+pub const ERR_NO_CLAUDE: &str = "I can't reach the model. Is Codex or Claude Code installed and signed in?";
+pub const ERR_CLAUDE_LIMIT: &str = "Claude's usage limit is reached. Try again later.";
+pub const ERR_CODEX_LIMIT: &str = "Codex's usage limit is reached. Try again later.";
+pub const ERR_CLAUDE_SIGNED_OUT: &str = "Claude Code is signed out. Sign in to Claude Code, then try again.";
+pub const ERR_CODEX_SIGNED_OUT: &str = "Codex is signed out. Sign in to Codex, then try again.";
+pub const ERR_OFFLINE: &str = "I can't reach the model. Check your internet connection, then try again.";
+
+/// The card for a model error that asking again now does not fix (codes from brain.rs and codex.rs). `None` for the
+/// rest.
+pub fn model_down(code: &str) -> Option<&'static str> {
+    match code {
+        "no_claude" | "api_key" => Some(ERR_NO_CLAUDE),
+        "claude_limit" => Some(ERR_CLAUDE_LIMIT),
+        "codex_limit" => Some(ERR_CODEX_LIMIT),
+        "claude_signed_out" => Some(ERR_CLAUDE_SIGNED_OUT),
+        "codex_signed_out" => Some(ERR_CODEX_SIGNED_OUT),
+        "claude_offline" | "codex_offline" => Some(ERR_OFFLINE),
+        _ => None,
+    }
+}
+
+/// The frame for the app. `capture_screen` also names the ignored apps (`exclude`): the app leaves their windows out of
+/// the screenshot, also when they are visible behind the front one.
+pub fn frame(m: &Outgoing, rules: &Rules) -> serde_json::Result<Vec<u8>> {
+    if !matches!(m, Outgoing::CaptureScreen { .. }) || rules.ignore_apps.is_empty() {
+        return serde_json::to_vec(m);
+    }
+    let mut v = serde_json::to_value(m)?;
+    v["exclude"] = json!(rules.ignore_apps);
+    serde_json::to_vec(&v)
+}
 
 // MARK: wire types
 
@@ -130,6 +160,9 @@ pub struct Element {
     pub label: String,
     #[serde(default)]
     pub value: Option<String>,
+    /// The whole value's length (`value` is cut at 200 characters).
+    #[serde(default)]
+    pub value_len: u64,
     #[serde(default)]
     pub frame: Rect,
     #[serde(default = "yes")]
@@ -298,22 +331,36 @@ pub fn conversation_question(cmd: &str, asked: bool) -> Option<String> {
     while let Some(r) = ["and ", "also ", "okay ", "ok ", "now ", "then ", "but "].iter().find_map(|p| c.strip_prefix(p)) {
         c = strip_filler(r);
     }
-    let mut w = c.split_whitespace();
-    let (first, second) = (w.next().unwrap_or(""), w.next().unwrap_or(""));
     // A correction or a nudge to what Robin just said: "no, the one on the left", "I meant the speaker", "more".
     const NUDGES: &[&str] = &[
-        "no", "nope", "not", "wrong", "actually", "i meant", "i mean", "thats wrong", "thats not", "its not", "the other",
-        "try again", "again", "more", "another", "next one", "go on", "continue", "keep going", "the one", "what about",
+        "i meant", "i mean", "thats wrong", "thats not", "its not", "the other", "try again", "next one", "go on",
+        "keep going", "the one", "what about",
     ];
     if NUDGES.iter().any(|p| starts_with_words(c, p)) {
         return Some(c.to_string());
     }
+    // These also start plain room talk ("No, I'll do that tomorrow", "Actually, let's go for lunch"): they count when
+    // short, when they point at something, or before a question to Robin ("no, what does the other one say").
+    const WEAK: &[&str] = &["no", "nope", "not", "wrong", "actually", "again", "more", "another", "continue"];
+    const POINTS: &[&str] = &["the one", "this one", "that one", "the other", "the left", "the right", "the top", "the bottom", "i meant", "i mean"];
+    if let Some(p) = WEAK.iter().find(|p| starts_with_words(c, p)) {
+        let points = POINTS.iter().any(|x| format!(" {c} ").contains(&format!(" {x} ")));
+        let ok = c.split_whitespace().count() <= 3 || points || crate::attention::is_correction(c) || asks_robin(c[p.len()..].trim(), asked);
+        return (ok && !is_dismissal(c)).then(|| c.to_string());
+    }
+    asks_robin(c, asked).then(|| c.to_string())
+}
+
+/// A question that is not aimed at a person in the room.
+fn asks_robin(c: &str, asked: bool) -> bool {
+    let mut w = c.split_whitespace();
+    let (first, second) = (w.next().unwrap_or(""), w.next().unwrap_or(""));
     if second.is_empty() || matches!(first, "tell" | "help" | "look" | "check" | "give" | "any") {
-        return None;
+        return false;
     }
     let to_person = matches!(second, "you" | "we" | "he" | "she" | "they" | "u") && !matches!(first, "how" | "where" | "what" | "whats" | "which");
     let about_you = matches!(c, "what do you think" | "what about you" | "how are you" | "how was your weekend") || c.contains(" your ");
-    (question_shaped(c, asked) && !to_person && !about_you).then(|| c.to_string())
+    question_shaped(c, asked) && !to_person && !about_you
 }
 
 /// Shaped like a question or a request about something ("what…", "is there…", "read…", "summarize…"), not a
@@ -346,14 +393,26 @@ pub fn pointing_question(cmd: &str) -> Option<String> {
     POINTING_PREFIXES.iter().any(|p| starts_with_words(c, p)).then(|| c.to_string())
 }
 
+/// Openings that dismiss, whatever follows ("thanks for the help").
+const DISMISS_START: &[&str] = &["thank you", "thanks", "go away", "good job", "nice job", "well done", "great job", "never mind", "nevermind", "forget it", "no thanks", "ok thanks", "okay thanks", "ok thank you", "okay thank you", "cool thanks"];
+
+/// What follows a thank-you or a dismissal: "never mind, open Notes" gives "open notes". The caller uses it only when
+/// it is a request.
+pub fn after_dismissal(cmd: &str) -> Option<String> {
+    let c = strip_filler(cmd);
+    let p = DISMISS_START.iter().find(|p| starts_with_words(c, p))?;
+    let rest = strip_filler(&c[p.len()..]);
+    let rest = strip_filler(rest.strip_prefix("now ").unwrap_or(rest));
+    (!rest.is_empty()).then(|| rest.to_string())
+}
+
 /// Said to Robin but asks nothing: a thank-you or a dismissal. It clears the screen, and no screenshot is taken.
 pub fn is_dismissal(cmd: &str) -> bool {
     let c = strip_filler(cmd);
     let c = c.strip_suffix(" please").unwrap_or(c);
     // Whole utterance only: "stop highlighting" and "cancel the order" are requests.
     const EXACT: &[&str] = &["stop", "stop it", "stop that", "cancel", "cancel that", "cancel it", "thats all", "thats it", "nice", "nice one", "perfect", "awesome", "cool", "got it", "great"];
-    const START: &[&str] = &["thank you", "thanks", "go away", "good job", "nice job", "well done", "great job", "never mind", "nevermind", "forget it", "no thanks", "ok thanks", "okay thanks", "ok thank you", "okay thank you", "cool thanks"];
-    EXACT.contains(&c) || START.iter().any(|p| starts_with_words(c, p))
+    EXACT.contains(&c) || DISMISS_START.iter().any(|p| starts_with_words(c, p))
 }
 
 pub fn is_clear(cmd: &str) -> bool {
@@ -781,7 +840,7 @@ impl Look {
                     }
                     return out;
                 }
-                if *is_final && self.reqs.iter().any(|r| r.confirmed) {
+                if *is_final {
                     // A new question replaces whatever was on screen or still running.
                     self.reqs.retain(|r| !r.confirmed);
                     send(&mut out, Outgoing::ClearInk);
@@ -884,7 +943,7 @@ impl Look {
         out
     }
 
-    /// The model finished: its whole text, or an error code (`no_claude`, `api_key`, `model`, `model_timeout`).
+    /// The model finished: its whole text, or an error code (see [`model_down`], `model`, `model_timeout`).
     pub fn on_model_done(&mut self, now: f64, id: &str, attempt: u32, result: Result<String, String>) -> Vec<Out> {
         let mut out = vec![];
         let Some(i) = self.current(id, attempt) else { return out };
@@ -958,10 +1017,9 @@ impl Look {
                 "no_display" => ERR_NO_DISPLAY,
                 "encode_failed" => ERR_ENCODE,
                 "capture_failed" | "bad_screen" | "screen_timeout" => ERR_CAPTURE,
-                "no_claude" | "api_key" => ERR_NO_CLAUDE,
                 "ignored_app" => ERR_IGNORED,
                 "ax_denied" => ERR_AX_DENIED,
-                _ => ERR_MODEL,
+                e => model_down(e).unwrap_or(ERR_MODEL),
             };
             send(out, Outgoing::Card { text: text.into(), ttl_ms: INK_TTL_MS, error: true });
             let screen_err = matches!(e.as_str(), "no_screen" | "restart_needed" | "no_display" | "encode_failed" | "capture_failed" | "bad_screen" | "screen_timeout");
@@ -1015,6 +1073,12 @@ impl Look {
                 // Ink went out but the app never said it showed it.
                 let r = self.reqs.remove(i);
                 out.push(Out::Audit(self.record(now, &r, Some("ink_not_shown"))));
+                continue;
+            }
+            if r.ink_sent {
+                // The mark is up: keep it, without a card, as when the model fails after drawing.
+                self.reqs[i].say = Some(String::new());
+                self.deliver(now, i, &mut out);
                 continue;
             }
             let why = if r.screen.is_none() { "screen_timeout" } else { "model_timeout" };
@@ -1416,6 +1480,68 @@ mod tests {
         // disconnect records running requests
         asked(&mut l, 4, "where is q", 6000.0);
         assert_eq!(audits(&l.on_disconnect(6100.0))[0]["error"], "disconnected");
+    }
+
+    #[test]
+    fn every_capture_names_the_ignored_apps() {
+        let r = Rules::parse("## Ignore apps\n- Signal\n- 1Password\n");
+        let v = |m: &Outgoing, r: &Rules| serde_json::from_slice::<Value>(&frame(m, r).unwrap()).unwrap();
+        for ax in [false, true] {
+            let m = Outgoing::CaptureScreen { id: "l1".into(), ax };
+            let f = v(&m, &r);
+            assert_eq!((&f["type"], &f["id"], &f["exclude"]), (&json!("capture_screen"), &json!("l1"), &json!(["Signal", "1Password"])));
+            assert!(v(&m, &Rules::default()).get("exclude").is_none());
+        }
+        assert!(v(&Outgoing::ClearInk, &r).get("exclude").is_none());
+    }
+
+    #[test]
+    fn room_talk_that_starts_like_a_nudge_is_not_a_question() {
+        for c in ["no ill do that tomorrow", "actually lets go for lunch", "not sure about that meeting", "more people are coming tonight", "no did you see the game", "again we lost the match", "no thanks"] {
+            assert_eq!(conversation_question(c, false), None, "{c}");
+        }
+        for c in ["no", "more", "another one please", "no the one on the left", "wrong i meant the speaker", "no what does the second one say", "actually where is the volume button", "try again with the other tab"] {
+            assert_eq!(conversation_question(c, false).as_deref(), Some(c));
+        }
+    }
+
+    #[test]
+    fn a_new_question_clears_the_answer_before_it() {
+        let mut l = Look::new("haiku");
+        let id = asked(&mut l, 1, "where is x", 0.0);
+        l.on_model_done(900.0, &id, 1, Ok(ANSWER.into()));
+        l.on_ink_shown(950.0, &id, 940.0, 1);
+        // Nothing runs any more, but the mark and the card are still up. A guess does not clear them, the final does.
+        let o = l.on_hook(2000.0, &ask(2, "where is y", false, 1900.0));
+        assert!(!sends(&o).contains(&&Outgoing::ClearInk));
+        let o = l.on_hook(2100.0, &ask(2, "where is y", true, 1900.0));
+        assert!(sends(&o).contains(&&Outgoing::ClearInk));
+        assert!(l.busy(), "the guess's capture goes on");
+    }
+
+    #[test]
+    fn a_model_that_stops_after_the_mark_keeps_the_mark_without_an_error() {
+        let mut l = Look::new("haiku");
+        let id = asked(&mut l, 1, "where is x", 0.0);
+        l.on_marks(600.0, &id, 1, "[{\"kind\":\"box\",\"x\":1,\"y\":1,\"w\":5,\"h\":5}]");
+        l.on_ink_shown(650.0, &id, 640.0, 0);
+        let o = l.tick(10.0 + MODEL_WAIT_MS);
+        assert!(!sends(&o).iter().any(|m| matches!(m, Outgoing::Card { .. })), "{o:?}");
+        assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Presence { state: PresenceState::Done, .. })));
+        assert!(!l.busy() && !l.is_live(&id));
+    }
+
+    #[test]
+    fn a_limit_a_sign_in_and_no_network_each_have_their_card() {
+        for (code, text) in [
+            ("claude_limit", ERR_CLAUDE_LIMIT), ("codex_limit", ERR_CODEX_LIMIT), ("claude_signed_out", ERR_CLAUDE_SIGNED_OUT),
+            ("codex_signed_out", ERR_CODEX_SIGNED_OUT), ("claude_offline", ERR_OFFLINE), ("codex_offline", ERR_OFFLINE),
+        ] {
+            let mut l = Look::new("haiku");
+            let id = asked(&mut l, 1, "whats this", 0.0);
+            let o = l.on_model_done(900.0, &id, 1, Err(code.into()));
+            assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Card { text: t, error: true, .. } if t == text)), "{code}");
+        }
     }
 
     #[test]

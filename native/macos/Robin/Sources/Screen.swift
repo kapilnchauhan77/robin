@@ -74,7 +74,7 @@ final class ScreenLook {
         return NSScreen.screens.filter { area($0) > 0 }.max { area($0) < area($1) }
     }
 
-    func capture(id: String, ax: Bool = false, axOnly: Bool = false) {
+    func capture(id: String, ax: Bool = false, axOnly: Bool = false, exclude: [String] = []) {
         let pointer = NSEvent.mouseLocation
         // A task (ax) looks at the display with the front app's window, where it acts and where the element walk reads;
         // a question looks at the display the pointer is on.
@@ -137,7 +137,11 @@ final class ScreenLook {
                 guard let display = content.displays.first(where: { $0.displayID == did }) else {
                     return self.fail(id, "no_display", base)
                 }
-                let me = content.applications.filter { $0.processID == getpid() }
+                // Robin itself and the user's ignored apps, also when they are only visible behind the front one.
+                let hidden = content.applications.filter { app in
+                    let names = [app.applicationName, NSRunningApplication(processIdentifier: app.processID)?.localizedName]
+                    return app.processID == getpid() || names.contains { n in exclude.contains { $0.caseInsensitiveCompare(n ?? "") == .orderedSame } }
+                }
                 // Granted after launch, macOS still gives this process the wallpaper only, with no windows in its
                 // list. robind compares the two counts and asks for a restart instead of asking the model.
                 let df = display.frame
@@ -146,7 +150,7 @@ final class ScreenLook {
                         && $0.frame.width > 40 && $0.frame.height > 40 && $0.frame.intersects(df)
                 }.count
                 base["cg_windows"] = ScreenLook.otherWindows(on: bounds)
-                let filter = SCContentFilter(display: display, excludingApplications: me, exceptingWindows: [])
+                let filter = SCContentFilter(display: display, excludingApplications: hidden, exceptingWindows: [])
                 let cfg = SCStreamConfiguration()
                 let w = min(ScreenLook.maxWidth, pxW)
                 cfg.width = w

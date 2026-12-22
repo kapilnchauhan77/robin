@@ -43,10 +43,15 @@ impl Audit {
         if !self.file.metadata().is_ok_and(|m| m.is_file()) {
             return;
         }
-        match std::fs::rename(&self.path, self.path.with_extension("1.jsonl")).and_then(|_| append(&self.path)) {
-            Ok(f) => (self.file, self.size) = (f, 0),
-            Err(e) => eprintln!("robind: audit rotate failed kind={:?}", e.kind()),
+        match std::fs::rename(&self.path, self.path.with_extension("1.jsonl")) {
+            // Already gone, for example moved by a rotation whose new file did not open: start a new one.
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => append(&self.path),
         }
+        .map_or_else(
+            |e| eprintln!("robind: audit rotate failed kind={:?}", e.kind()),
+            |f| (self.file, self.size) = (f, 0),
+        );
     }
 }
 
@@ -106,6 +111,20 @@ mod tests {
         a.write(&json!({"n": 2}));
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"n\":2}\n");
         assert_eq!(std::fs::read_to_string(d.path().join("audit.1.jsonl")).unwrap(), "{\"n\":1}\n");
+    }
+
+    #[test]
+    fn a_missing_audit_file_is_created_again_at_rotation() {
+        // The state a rotation leaves when the rename worked and opening the new file did not.
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("audit.jsonl");
+        std::fs::write(&p, "old\n").unwrap();
+        let mut a = Audit::open(&p).unwrap();
+        a.max = 4;
+        std::fs::rename(&p, d.path().join("audit.1.jsonl")).unwrap();
+        a.write(&json!({"n": 1}));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"n\":1}\n");
+        assert_eq!(std::fs::read_to_string(d.path().join("audit.1.jsonl")).unwrap(), "old\n");
     }
 
     #[test]

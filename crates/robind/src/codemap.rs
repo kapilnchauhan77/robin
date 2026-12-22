@@ -115,6 +115,12 @@ fn text(v: &Value, k: &str, n: usize) -> String {
     v.get(k).and_then(Value::as_str).map(|s| cut(&redact(s), n)).unwrap_or_default()
 }
 
+/// An entry's `file` as written, not [`redact`]ed: a folder named `sk-…` is no secret, and [`repo_file`] lets only
+/// real files of the repository through.
+fn path(v: &Value) -> &str {
+    v.get("file").and_then(Value::as_str).unwrap_or("")
+}
+
 const SECRET: &str = "[secret]";
 
 /// A character of a token: letters, digits and `- _ + / = .`.
@@ -130,6 +136,16 @@ fn secret_token(w: &str) -> bool {
         return rest.len() >= 16 && rest[..16].chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
     }
     PREFIX.iter().any(|p| w.strip_prefix(p).is_some_and(|r| r.len() >= 16))
+}
+
+/// `word` with every part between `=` and `/` that is a token by its shape replaced (`aws_access_key_id=AKIA…`).
+fn redact_parts(word: &str) -> String {
+    word.split_inclusive(['=', '/'])
+        .map(|p| {
+            let body = p.trim_end_matches(['=', '/', '.']);
+            if secret_token(body) { format!("{SECRET}{}", &p[body.len()..]) } else { p.to_string() }
+        })
+        .collect()
 }
 
 /// Model text (a map's fields, an answer on a document) with secret shapes replaced by "[secret]" before it is shown,
@@ -175,13 +191,13 @@ pub fn redact(s: &str) -> String {
             let hex = v.chars().all(|c| c.is_ascii_hexdigit());
             let b64 = v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_'));
             if v.len() >= 32 && (hex || b64) {
-                out.push_str(&word[..at]);
+                out.push_str(&redact_parts(&word[..at]));
                 out.push_str(SECRET);
                 out.push_str(&word[core.len()..]);
                 continue;
             }
         }
-        out.push_str(word);
+        out.push_str(&redact_parts(word));
     }
     out
 }
@@ -294,7 +310,7 @@ fn build(v: &Value, root: Option<&Path>, snap_keys: bool) -> Result<(Map, Stats)
             for k in arr(c, "key").iter().take(MAX_KEYS * 2) {
                 let (line, end) = (num(k, "line"), num(k, "end"));
                 let symbol = text(k, "symbol", 80);
-                let found = file(&text(k, "file", 300)).and_then(|(rel, t)| {
+                let found = file(path(k)).and_then(|(rel, t)| {
                     let n = t.len();
                     let ok = line >= 1 && (line as usize) <= n && (end == 0 || (end >= line && (end as usize) <= n));
                     if !ok {
@@ -317,7 +333,7 @@ fn build(v: &Value, root: Option<&Path>, snap_keys: bool) -> Result<(Map, Stats)
             for d in arr(c, "deeper").iter().take(MAX_DEEPER * 2) {
                 let (start, end) = (num(d, "start"), num(d, "end"));
                 let title = text(d, "title", 80);
-                match file(&text(d, "file", 300)) {
+                match file(path(d)) {
                     Some((rel, t)) if !title.is_empty() && start >= 1 && start <= end && (end as usize) <= t.len() && deeper.len() < MAX_DEEPER => {
                         deeper.push(Deeper { title, file: Some(rel), start, end, explain: text(d, "explain", 200) });
                         st.deeper += 1;
@@ -900,6 +916,19 @@ pub fn fresh(made: &str, now: &str) -> bool {
     made == now
 }
 
+/// The map just made for `made`, when it still fits the files: unchanged, or for code checked again against them (a
+/// commit or an edit while Codex read), as [`load`] does for a cached one. A document's map names passages by line
+/// only, so after an edit it could show the wrong ones: it never fits a changed document.
+pub fn still_fits(made: &str, map: Map, cache: Option<&Path>, root: &Path, doc: bool) -> Option<Map> {
+    if fresh(made, &ident(cache, root)) {
+        return Some(map);
+    }
+    if doc {
+        return None;
+    }
+    verify(root, &serde_json::to_string(&map).ok()?).ok().map(|(m, _)| m)
+}
+
 /// The file a map job's Codex writes its answer to: removed when the job ends, however it ends (a cancelled job's
 /// task is dropped).
 pub struct RawFile(pub PathBuf);
@@ -1075,6 +1104,8 @@ mod tests {
         assert_eq!(redact("uses sk-proj-abcdefghijklmnop1234 and ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345."), "uses [secret] and [secret].");
         assert_eq!(redact("xoxb-1234567890-abcdefghijkl AKIAABCDEFGHIJKLMNOP"), "[secret] [secret]");
         assert_eq!(redact("api_key=0123456789abcdef0123456789abcdef, token=c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0"), "api_key=[secret], token=[secret]");
+        assert_eq!(redact("aws_access_key_id=AKIAABCDEFGHIJKLMNOP."), "aws_access_key_id=[secret].");
+        assert_eq!(redact("t=xoxb-1234567890-abcdefghijkl/key=0123456789abcdef0123456789abcdef"), "t=[secret]/key=[secret]");
         let plain = "The sk- prefix, key=short and the AKIA rule stay.";
         assert_eq!(redact(plain), plain);
         let d = repo();
@@ -1087,6 +1118,21 @@ mod tests {
         let mut v = raw.clone();
         redact_value(&mut v);
         assert!(!v.to_string().contains("ghp_") && !v.to_string().contains("MIIEv"));
+    }
+
+    #[test]
+    fn a_folder_named_like_a_token_keeps_its_code_stops() {
+        let d = repo();
+        let rel = "packages/sk-form-validation-utils/index.ts";
+        std::fs::create_dir_all(d.path().join(rel).parent().unwrap()).unwrap();
+        std::fs::write(d.path().join(rel), "export function check() {}\n").unwrap();
+        let raw = json!({"components": [
+            {"id": "a", "name": "Forms", "files": [], "key": [{"symbol": "check", "file": rel, "line": 1, "why": "x"}],
+             "deeper": [{"title": "check", "file": rel, "start": 1, "end": 1, "explain": "x"}]},
+            {"id": "b", "name": "Net", "files": ["src/net/ws.rs"]}]});
+        let (m, st) = verify(d.path(), &raw.to_string()).unwrap();
+        assert_eq!((m.components[0].key[0].file.as_str(), m.components[0].deeper[0].file.as_deref()), (rel, Some(rel)));
+        assert_eq!(st.dropped(), 0);
     }
 
     #[test]
@@ -1147,6 +1193,20 @@ mod tests {
             r.put(PathBuf::from(format!("/h/{i}")), String::new(), m.clone());
         }
         assert!(r.take(Path::new("/h/0")).is_none() && r.take(Path::new("/h/5")).is_some(), "at most 4");
+    }
+
+    #[test]
+    fn a_map_made_before_a_commit_is_checked_again_instead_of_thrown_away() {
+        let d = repo();
+        let (m, _) = verify(d.path(), &answer()).unwrap();
+        let made = ident(Some(Path::new("/c/a-1.json")), d.path());
+        let now = Some(Path::new("/c/a-2.json"));
+        std::fs::write(d.path().join("src/main.rs"), "// new\n// lines\nfn main() {\n    run();\n}\nfn run() {}\n").unwrap();
+        let again = still_fits(&made, m.clone(), now, d.path(), false).expect("still fits");
+        assert_eq!(again.components[0].key[0].line, 3, "on the moved line");
+        assert!(still_fits(&made, m.clone(), now, d.path(), true).is_none(), "a document is told by its content");
+        std::fs::remove_dir_all(d.path().join("src")).unwrap();
+        assert!(still_fits(&made, m, now, d.path(), false).is_none(), "its files are gone");
     }
 
     #[test]

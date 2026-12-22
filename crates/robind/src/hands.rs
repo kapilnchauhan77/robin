@@ -1125,6 +1125,16 @@ impl Hands {
         }
     }
 
+    /// The task still waits for this model answer (the daemon aborts a turn nobody waits for).
+    pub fn wants(&self, id: &str, attempt: u32) -> bool {
+        self.task.as_ref().is_some_and(|t| t.id == id && t.attempt == attempt && matches!(t.phase, Phase::Plan))
+    }
+
+    /// The strong tier may take over soon, so it is worth warming.
+    pub fn near_strong(&self) -> bool {
+        self.task.as_ref().is_some_and(|t| t.actions + 2 >= STRONG_AFTER || t.bad > 0)
+    }
+
     /// The screen `id` was asked for by a task.
     pub fn owns_screen(&self, id: &str) -> bool {
         matches!(self.task.as_ref().map(|t| &t.phase), Some(Phase::Look { cap }) if cap == id)
@@ -2129,6 +2139,7 @@ mod tests {
         let mut j = started(&mut h, 0.0);
         for (i, el) in ["e1", "e2", "e3", "e4"].iter().enumerate() {
             assert_eq!(j.tier, Tier::Fast, "step {i}");
+            assert_eq!(h.near_strong(), i >= 2, "warmed two steps before it is needed, step {i}");
             let ans = format!(r#"{{"action":{{"kind":"focus","el":"{el}"}}}}"#);
             j = step(&mut h, 1000.0 * (i as f64 + 1.0), &j, &ans).1.unwrap();
         }
@@ -2139,6 +2150,18 @@ mod tests {
         let o = h.on_model_done(10.0, &j.id, j.attempt, Err("claude_limit".into()));
         assert_eq!(card(&o).as_deref(), Some(look::ERR_CLAUDE_LIMIT), "ends at once, with the reason");
         assert!(h.take_jobs().is_empty());
+    }
+
+    #[test]
+    fn a_stopped_or_replaced_task_no_longer_wants_its_model_answer() {
+        let mut h = hands();
+        let j = started(&mut h, 0.0);
+        assert!(h.wants(&j.id, j.attempt));
+        assert!(!h.wants(&j.id, j.attempt + 1));
+        h.on_hook(10.0, &Hook::Stop);
+        assert!(!h.wants(&j.id, j.attempt), "stopped");
+        let k = started(&mut h, 20.0);
+        assert!(h.wants(&k.id, k.attempt) && !h.wants(&j.id, j.attempt), "a new task");
     }
 
     #[test]

@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::rc::Rc;
@@ -59,7 +59,7 @@ pub trait Backend {
 /// One conversation with a backend.
 pub trait Conversation {
     fn turn<'a>(&'a mut self, content: Value, on: &'a mut dyn FnMut(TurnEv)) -> LocalFut<'a, Result<String, String>>;
-    /// False when it can no longer answer (its Codex app-server ended).
+    /// False when it can no longer answer (its process ended, or Codex is paused).
     fn alive(&self) -> bool {
         true
     }
@@ -130,19 +130,20 @@ pub fn hands_on_claude(v: Option<&str>) -> bool {
     !v.is_some_and(|v| v.trim().eq_ignore_ascii_case("codex"))
 }
 
-/// The fallback note for the log: the backend and a reason code only.
-pub fn fallback_note(reason: &str) -> String {
+/// The fallback note for the log: the backends and a reason code only.
+pub fn fallback_note(from: &str, reason: &str, to: &str) -> String {
     let code: String = reason.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').take(40).collect();
-    format!("robind: brain codex unavailable ({code}), using claude")
+    format!("robind: brain {from} unavailable ({code}), using {to}")
 }
 
-/// Picks the backend for each conversation: the primary (Codex) when it works, Claude otherwise.
+/// Picks the backend for each conversation: the primary (Codex, or Claude for Hands) when it works, the other otherwise.
 #[derive(Clone)]
 pub struct Brain {
     primary: Option<Rc<dyn Backend>>,
     /// The Codex app-server itself, for the live diagram (it runs its own sessions).
     codex: Option<Codex>,
-    claude: Rc<dyn Backend>,
+    fallback: Rc<dyn Backend>,
+    /// `claude` is installed.
     claude_ok: bool,
     /// Why the primary failed last (None while it works), so the log says it once per outage.
     down: Rc<RefCell<Option<String>>>,
@@ -154,7 +155,7 @@ thread_local! {
 
 impl Brain {
     pub fn new(primary: Option<Rc<dyn Backend>>, claude: Rc<dyn Backend>, claude_ok: bool) -> Brain {
-        Brain { primary, codex: None, claude, claude_ok, down: Rc::default() }
+        Brain { primary, codex: None, fallback: claude, claude_ok, down: Rc::default() }
     }
 
     /// Claude only (tests, evals that ask for it, and the default before `install`).
@@ -178,26 +179,32 @@ impl Brain {
                 let c = Codex::new(codex::launcher(bin, home.clone()), home, &model, &effort);
                 c.warm();
                 eprintln!("robind: brain codex {model} effort {effort}, warm app-server starting");
-                b.codex = Some(c.clone());
-                b.primary = Some(Rc::new(c));
+                b = b.with_codex(c);
             }
-            (None, _) => eprintln!("{}", fallback_note("codex_missing")),
-            (_, Err(_)) => eprintln!("{}", fallback_note("codex_home")),
+            (None, _) => eprintln!("{}", fallback_note("codex", "codex_missing", "claude")),
+            (_, Err(_)) => eprintln!("{}", fallback_note("codex", "codex_home", "claude")),
         }
         b
     }
 
-    /// The brain Hands uses. On Claude (`claude` true) its conversations open on `claude -p` and Codex is not asked.
-    /// When `claude` is not installed, or this brain has no Codex to differ from, Hands keeps this brain.
+    /// Codex first, and told whether Claude can take over a slow turn.
+    fn with_codex(mut self, c: Codex) -> Brain {
+        c.set_fallback(self.claude_ok);
+        self.codex = Some(c.clone());
+        self.primary = Some(Rc::new(c));
+        self
+    }
+
+    /// The brain Hands uses. On Claude (`claude` true) its conversations open on `claude -p`, and on Codex only when
+    /// that fails (signed out, at its limit). When `claude` is not installed, or this brain has no Codex to differ
+    /// from, Hands keeps this brain.
     pub fn for_hands(&self, claude: bool) -> Brain {
-        if !claude || self.primary.is_none() {
-            return self.clone();
-        }
+        let Some(codex) = self.primary.clone().filter(|_| claude) else { return self.clone() };
         if !self.claude_ok {
             eprintln!("robind: hands claude unavailable (no_claude), using codex");
             return self.clone();
         }
-        Brain { primary: None, codex: None, ..self.clone() }
+        Brain { primary: Some(self.fallback.clone()), codex: None, fallback: codex, claude_ok: true, down: Rc::default() }
     }
 
     /// Makes this the brain every `Pool` and `Session::open` on this thread uses.
@@ -222,34 +229,39 @@ impl Brain {
     pub fn active(&self, asked: &str) -> (&'static str, String) {
         match &self.primary {
             Some(p) if self.down.borrow().is_none() => (p.name(), p.model(asked)),
-            _ => (self.claude.name(), self.claude.model(asked)),
+            _ => (self.fallback.name(), self.fallback.model(asked)),
         }
+    }
+
+    fn primary_name(&self) -> &'static str {
+        self.primary.as_ref().map_or("codex", |p| p.name())
     }
 
     fn primary_failed(&self, reason: &str) {
         let mut d = self.down.borrow_mut();
         if d.as_deref() != Some(reason) {
-            eprintln!("{}", fallback_note(reason));
+            eprintln!("{}", fallback_note(self.primary_name(), reason, self.fallback.name()));
             *d = Some(reason.to_string());
         }
     }
 
     fn primary_ok(&self) {
         if self.down.borrow_mut().take().is_some() {
-            eprintln!("robind: brain codex back");
+            eprintln!("robind: brain {} back", self.primary_name());
         }
     }
 
-    /// A Claude conversation after the primary failed with `why`. Without Claude Code the primary's limit, sign-in
-    /// or missing network is what the user can fix, so that code stays.
-    async fn open_claude(&self, model: &str, system: &str, effort: &str, warm: Option<&str>, why: Option<&str>) -> Result<Box<dyn Conversation>, String> {
-        self.claude.open(model, system, effort, warm).await.map_err(|e| match why {
-            Some(w @ ("codex_limit" | "codex_signed_out" | "codex_offline")) if e == "no_claude" => w.to_string(),
+    /// A conversation on the fallback after the primary failed with `why`. When the fallback fails with nothing the
+    /// user can fix (it is not installed, say), the primary's limit, sign-in or missing network stays the reason.
+    async fn open_fallback(&self, model: &str, system: &str, effort: &str, warm: Option<&str>, why: Option<&str>) -> Result<Box<dyn Conversation>, String> {
+        let fixable = |c: &str| ["_limit", "_signed_out", "_offline"].iter().any(|k| c.ends_with(k));
+        self.fallback.open(model, system, effort, warm).await.map_err(|e| match why {
+            Some(w) if fixable(w) && !fixable(&e) => w.to_string(),
             _ => e,
         })
     }
 
-    /// A new conversation: the primary's when it opens, Claude's otherwise.
+    /// A new conversation: the primary's when it opens, the fallback's otherwise.
     pub async fn open(&self, model: &str, system: &str, effort: &str, warm: Option<&str>) -> Result<Session, String> {
         let mut why = None;
         if let Some(p) = &self.primary {
@@ -264,12 +276,12 @@ impl Brain {
                 }
             }
         }
-        let conv = self.open_claude(model, system, effort, warm, why.as_deref()).await?;
-        Ok(Session { conv, backend: self.claude.name(), turns: 0, retry: None })
+        let conv = self.open_fallback(model, system, effort, warm, why.as_deref()).await?;
+        Ok(Session { conv, backend: self.fallback.name(), turns: 0, retry: None })
     }
 }
 
-/// What a primary conversation needs to start again on Claude.
+/// What a primary conversation needs to start again on the fallback.
 struct Retry {
     brain: Brain,
     model: String,
@@ -299,9 +311,9 @@ impl Session {
         self.conv.alive()
     }
 
-    /// Sends one user message and streams the reply. Returns the whole text. When the first turn of a Codex
-    /// conversation fails (the process died, signed out, a refused tool), it is asked once more on Claude. A later
-    /// turn is not: Claude would not have the conversation so far.
+    /// Sends one user message and streams the reply. Returns the whole text. When the first turn of a primary
+    /// conversation fails (the process died, signed out, a refused tool), it is asked once more on the fallback. A
+    /// later turn is not: the fallback would not have the conversation so far.
     pub async fn turn(&mut self, content: Value, mut on: impl FnMut(TurnEv)) -> Result<String, String> {
         let first = self.turns == 0;
         self.turns += 1;
@@ -326,8 +338,8 @@ impl Session {
                     }
                 }
                 rt.brain.primary_failed(&e);
-                self.conv = rt.brain.open_claude(&rt.model, &rt.system, &rt.effort, None, Some(&e)).await?;
-                self.backend = rt.brain.claude.name();
+                self.conv = rt.brain.open_fallback(&rt.model, &rt.system, &rt.effort, None, Some(&e)).await?;
+                self.backend = rt.brain.fallback.name();
                 self.conv.turn(content, &mut on).await
             }
             Err(e) => Err(e),
@@ -365,15 +377,24 @@ fn claude_error(code: Option<&str>, text: &str) -> &'static str {
 /// Failed connections in one turn after which it ends as offline. Both CLIs retry for longer than the callers wait.
 pub const OFFLINE_RETRIES: u32 = 2;
 
+/// The PATH `claude` gets: its own folder, Robin's PATH, then the usual places. An npm `claude` is a node script, and
+/// an app opened from Finder has a PATH without node.
+fn claude_path(claude: &Path) -> String {
+    let dir = claude.parent().map(|d| d.display().to_string()).unwrap_or_default();
+    let home = std::env::var("HOME").unwrap_or_default();
+    let path = std::env::var("PATH").unwrap_or_default();
+    format!("{dir}:{path}:{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+}
+
 /// One `claude -p` process.
 struct ClaudeProc {
-    _child: Child,
+    child: RefCell<Child>,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
 }
 
 impl ClaudeProc {
-    async fn spawn(claude: &PathBuf, model: &str, system: &str, effort: &str) -> Result<ClaudeProc, String> {
+    async fn spawn(claude: &Path, model: &str, system: &str, effort: &str) -> Result<ClaudeProc, String> {
         let mut cmd = Command::new(claude);
         cmd.args(["-p", "--model", model, "--effort", effort, "--system-prompt", system, "--tools", ""])
             .args(["--settings", "{\"disableAllHooks\":true}", "--strict-mcp-config", "--disable-slash-commands"])
@@ -381,6 +402,7 @@ impl ClaudeProc {
             .args(["--include-partial-messages", "--verbose"])
             // No CLAUDE.md or project context: only the system prompt, the image and the question.
             .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1")
+            .env("PATH", claude_path(claude))
             .current_dir(std::env::temp_dir())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -392,7 +414,7 @@ impl ClaudeProc {
         let mut child = cmd.spawn().map_err(|_| "no_claude".to_string())?;
         let stdin = child.stdin.take().ok_or("no_claude")?;
         let stdout = child.stdout.take().ok_or("no_claude")?;
-        Ok(ClaudeProc { _child: child, stdin, lines: BufReader::new(stdout).lines() })
+        Ok(ClaudeProc { child: RefCell::new(child), stdin, lines: BufReader::new(stdout).lines() })
     }
 
     async fn turn(&mut self, content: Value, on: &mut dyn FnMut(TurnEv)) -> Result<String, String> {
@@ -455,6 +477,10 @@ impl Conversation for ClaudeProc {
     fn turn<'a>(&'a mut self, content: Value, on: &'a mut dyn FnMut(TurnEv)) -> LocalFut<'a, Result<String, String>> {
         Box::pin(ClaudeProc::turn(self, content, on))
     }
+
+    fn alive(&self) -> bool {
+        matches!(self.child.borrow_mut().try_wait(), Ok(None))
+    }
 }
 
 pub const LOOK_WARM: &str = "Warm-up, no screenshot yet. Reply {\"marks\":[],\"say\":\"ok\"}";
@@ -462,6 +488,9 @@ pub const LOOK_WARM: &str = "Warm-up, no screenshot yet. Reply {\"marks\":[],\"s
 /// After this long without a question or a wake word the warm conversations are stopped (a Claude process is about
 /// 150 MB; the Codex app-server itself stays up).
 pub const IDLE_SLEEP_MS: f64 = 600_000.0;
+
+/// How long one warm-up may take.
+const WARM_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Keeps `spares` warmed sessions ready. Single-threaded (robind runs a current-thread runtime).
 /// Sleeps (stops them) after IDLE_SLEEP_MS without use, and warms again on the wake word.
@@ -572,7 +601,8 @@ impl Pool {
             let me = self.clone();
             let (b, m, s, e, w) = (brain.clone(), model.clone(), system.clone(), effort.clone(), warm.clone());
             tokio::task::spawn_local(async move {
-                let r = b.open(&m, &s, &e, Some(&w)).await;
+                // A warm-up that never answers must not hold its place: dropping it kills its process.
+                let r = tokio::time::timeout(WARM_WAIT, b.open(&m, &s, &e, Some(&w))).await.unwrap_or_else(|_| Err("model_timeout".into()));
                 let mut i = me.inner.borrow_mut();
                 i.warming -= 1;
                 match r {
@@ -585,7 +615,7 @@ impl Pool {
     }
 
     /// A warmed session if one is ready, otherwise a fresh one (slower). Refills in the background. A warmed session
-    /// whose Codex app-server ended is dropped: its turn would fail and leave no time for Claude.
+    /// whose process ended is dropped: its turn would fail and leave no time for the fallback.
     pub async fn take(&self, now: f64) -> Result<Session, String> {
         let ready = {
             let mut i = self.inner.borrow_mut();
@@ -694,7 +724,7 @@ mod tests {
         let mut s = pool.take(1.0).await.unwrap();
         assert_eq!(s.backend(), "claude");
         assert_eq!(s.turn(text("q"), |_| {}).await.unwrap(), "claude:q");
-        assert_eq!(codex.opened.get(), 0, "Hands never touch Codex");
+        assert_eq!(codex.opened.get(), 0, "Codex is not asked while Claude works");
         let o = base.open("haiku", "sys", "low", None).await.unwrap();
         assert_eq!(o.backend(), "codex", "Look and ambient stay on Codex");
         assert_eq!(base.active("haiku"), ("codex", "terra".into()));
@@ -713,6 +743,69 @@ mod tests {
         let b = Brain::new(Some(fake("codex", false, 0)), fake("claude", false, 0), false).for_hands(true);
         assert_eq!(b.active("haiku"), ("codex", "terra".into()));
         assert_eq!(b.open("haiku", "sys", "low", None).await.unwrap().backend(), "codex");
+    }
+
+    #[tokio::test]
+    async fn hands_move_to_codex_when_claude_fails_and_leave_the_others_alone() {
+        let base = Brain::new(Some(fake("codex", false, 0)), fake("claude", false, 1), true);
+        let hands = base.for_hands(true);
+        let mut s = hands.open("haiku", "sys", "low", None).await.unwrap();
+        assert_eq!(s.turn(text("q"), |_| {}).await.unwrap(), "codex:q", "signed out or at the limit: asked on Codex");
+        assert_eq!(hands.active("haiku"), ("codex", "terra".into()));
+        assert_eq!(base.active("haiku"), ("codex", "terra".into()));
+        assert!(base.down.borrow().is_none(), "Look does not think Codex is down");
+        let mut s = hands.open("haiku", "sys", "low", None).await.unwrap();
+        assert_eq!(s.turn(text("q"), |_| {}).await.unwrap(), "claude:q", "Claude is tried again");
+        assert_eq!(hands.active("haiku"), ("claude", "haiku".into()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_warm_up_that_never_answers_gives_its_place_back() {
+        struct Hangs;
+        impl Backend for Hangs {
+            fn name(&self) -> &'static str {
+                "claude"
+            }
+            fn model(&self, a: &str) -> String {
+                a.into()
+            }
+            fn open(&self, _m: &str, _s: &str, _e: &str, _w: Option<&str>) -> LocalFut<'static, Result<Box<dyn Conversation>, String>> {
+                Box::pin(std::future::pending())
+            }
+        }
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let p = Pool::with_brain(Brain::new(None, Rc::new(Hangs), true), "haiku", "sys", 1, 0.0);
+                p.fill();
+                assert_eq!(p.ready_or_warming(), 1);
+                tokio::time::sleep(WARM_WAIT * 2).await;
+                assert_eq!(p.ready_or_warming(), 0, "the next fill starts a new one");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_warm_claude_process_that_ended_is_not_alive() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("claude");
+        // Answers the warm-up, then ends when told to. `helper` is only on the PATH through claude's own folder.
+        std::fs::write(d.path().join("helper"), "#!/bin/sh\necho '{\"type\":\"result\",\"result\":\"ok\"}'\n").unwrap();
+        std::fs::write(&bin, "#!/bin/sh\nread l\nhelper\nread l\n").unwrap();
+        for f in ["helper", "claude"] {
+            std::fs::set_permissions(d.path().join(f), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut p = ClaudeProc::spawn(&bin, "haiku", "sys", "low").await.unwrap();
+        assert_eq!(p.turn(text("warm"), &mut |_| {}).await.unwrap(), "ok");
+        assert!(Conversation::alive(&p));
+        p.stdin.write_all(b"end\n").await.unwrap();
+        for _ in 0..100 {
+            if !Conversation::alive(&p) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("still counts as alive");
     }
 
     #[tokio::test]
@@ -813,6 +906,23 @@ mod tests {
         assert_eq!(s.turn(text("one"), |_| {}).await.unwrap(), "codex:one");
         codex.fail_turns.set(1);
         assert_eq!(s.turn(text("two"), |_| {}).await.unwrap_err(), "codex_down", "Claude would not have turn one");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_codex_turn_goes_to_claude_and_without_claude_leaves_codex_in_use() {
+        use std::time::Duration;
+        for claude_ok in [true, false] {
+            let f = codex::fake::Fake::new();
+            let c = Codex::with_backoff(f.launch(), PathBuf::from("/tmp"), "m", "low", Duration::from_secs(1));
+            let claude: Rc<dyn Backend> = if claude_ok { fake("claude", false, 0) } else { Rc::new(ClaudeBackend { claude: None }) };
+            let b = Brain::new(None, claude, claude_ok).with_codex(c);
+            let mut s = b.open("haiku", "sys", "low", None).await.unwrap();
+            let r = tokio::time::timeout(Duration::from_secs(20), s.turn(text("stall"), |_| {})).await;
+            assert_eq!(r.ok(), claude_ok.then(|| Ok("claude:stall".to_string())), "without Claude only the caller's timeout ends it");
+            let mut s = b.open("haiku", "sys", "low", None).await.expect("the next question is answered");
+            let want = if claude_ok { "claude:q" } else { "re:q" };
+            assert_eq!(s.turn(text("q"), |_| {}).await.unwrap(), want);
+        }
     }
 
     #[tokio::test]
@@ -928,7 +1038,7 @@ mod tests {
 
     #[test]
     fn the_fallback_note_carries_a_code_only() {
-        let n = fallback_note("codex_down: user said \"my password is hunter2\"");
+        let n = fallback_note("codex", "codex_down: user said \"my password is hunter2\"", "claude");
         assert_eq!(n, "robind: brain codex unavailable (codex_down), using claude");
     }
 

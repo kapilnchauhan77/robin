@@ -1269,6 +1269,9 @@ impl Engine {
             self.follow.end_talk();
             presence(&mut out, &mut self.idle_at, PresenceState::Idle, None);
             out.push(Out::Look(crate::look::Hook::Clear));
+            if self.jobs_on && crate::jobs::stop_word(&said) {
+                out.push(Out::Jobs(crate::jobs::Hook::Stopped));
+            }
         } else if open && !self.drawing
             && (crate::look::question_shaped(&said, t.text.contains('?')) || u.wake_follow || u.follow_ok || u.talking
                 || crate::attention::wake_with_comma(&t.text))
@@ -3462,6 +3465,12 @@ mod tests {
         e.set_jobs(true);
         assert_eq!(jobs(&e.on_transcript(4000.0, &tr(5, "Robin, what are you working on?", true, Some(4000.0), 4000.0))), vec![J::Status]);
         assert_eq!(jobs(&e.on_transcript(5000.0, &tr(6, "Robin, status.", true, Some(5000.0), 5000.0))), vec![J::Status]);
+        // "Stop" clears the screen, then says the job goes on. A thank-you does not.
+        let o = e.on_transcript(6000.0, &tr(7, "Robin, stop.", true, Some(6000.0), 6000.0));
+        assert!(matches!(&o[..], [.., Out::Look(crate::look::Hook::Clear), Out::Jobs(J::Stopped)]), "{o:?}");
+        assert!(jobs(&e.on_transcript(7000.0, &tr(8, "Robin, thanks.", true, Some(7000.0), 7000.0))).is_empty());
+        e.set_jobs(false);
+        assert!(jobs(&e.on_transcript(8000.0, &tr(9, "Robin, stop.", true, Some(8000.0), 8000.0))).is_empty());
     }
 
     #[test]

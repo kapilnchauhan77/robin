@@ -91,17 +91,19 @@ pub enum Here {
 pub enum Hook {
     Status,
     Cancel,
+    /// "Robin, stop" cleared the screen while a job runs: say that the job goes on.
+    Stopped,
 }
 
 const STATUS: &[&str] = &[
     "hows the job going", "how is the job going", "hows the job", "how is the job", "hows my job going", "how is my job going", "job status",
     "status", "whats the status", "whats the status of the job", "what are you working on", "what are you doing", "is the job done",
     "is the job finished", "how long will the job take", "how much longer", "hows it going with the job", "how are the jobs going",
-    "any news on the job", "what jobs are running", "status of the job",
+    "any news on the job", "what jobs are running", "status of the job", "how long will it take", "are you done",
 ];
 const CANCEL: &[&str] = &[
     "cancel the job", "cancel job", "stop the job", "kill the job", "cancel the jobs", "stop the jobs", "cancel my job", "abort the job",
-    "cancel that job", "stop that job",
+    "cancel that job", "stop that job", "stop the research", "cancel the research",
 ];
 
 /// A jobs phrase. `cmd`: normalised words after the wake word.
@@ -112,6 +114,12 @@ pub fn hook(cmd: &str) -> Option<Hook> {
         return Some(Hook::Status);
     }
     CANCEL.contains(&c).then_some(Hook::Cancel)
+}
+
+/// A dismissal that may have meant the job ("Robin, stop"), not a thank-you. `cmd`: normalised words.
+pub fn stop_word(cmd: &str) -> bool {
+    let c = cmd.trim().strip_prefix("please ").unwrap_or(cmd.trim()).trim_end_matches(" please").trim();
+    matches!(c, "stop" | "stop it" | "stop that" | "cancel" | "cancel it" | "cancel that")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -533,6 +541,10 @@ impl Jobs {
             }
             self.save();
         }
+        // A cancel card for jobs that all ended has nothing left to cancel.
+        if let Some((cid, _)) = self.cancel.take_if(|(_, ids)| !self.jobs.iter().any(|j| ids.contains(&j.id))) {
+            out.push(JOut::Send(Outgoing::DismissChoice { id: cid }));
+        }
         match (ok, j.then) {
             (true, Then::Tour { root, name, doc }) if busy => {
                 self.next += 1;
@@ -637,13 +649,21 @@ impl Jobs {
                 let m = if self.jobs.len() == 1 {
                     Outgoing::LessonCard { id: cid.clone(), text: format!("Cancel the job: {}?", self.jobs[0].label), yes: "Cancel job".into(), no: "Keep".into(), ttl_ms: ASK_TTL_MS, keys: false, input: false, options: vec![] }
                 } else {
-                    let options = self.jobs.iter().map(|j| j.label.chars().take(20).collect()).collect();
-                    Outgoing::LessonCard { id: cid.clone(), text: "Which job should I cancel?".into(), yes: String::new(), no: "Keep".into(), ttl_ms: ASK_TTL_MS, keys: false, input: false, options }
+                    // Two labels can start the same: numbered buttons, the full labels in the text.
+                    let options = (1..=self.jobs.len()).map(|n| format!("Job {n}")).collect();
+                    let list: String = self.jobs.iter().enumerate().map(|(i, j)| format!("\nJob {}: {}", i + 1, j.label)).collect();
+                    Outgoing::LessonCard { id: cid.clone(), text: format!("Which job should I cancel?{list}"), yes: String::new(), no: "Keep".into(), ttl_ms: ASK_TTL_MS, keys: false, input: false, options }
                 };
                 if let Some((old, _)) = self.cancel.replace((cid, ids)) {
                     out.push(JOut::Send(Outgoing::DismissChoice { id: old }));
                 }
                 out.push(JOut::Send(m));
+            }
+            Hook::Stopped => {
+                if !self.jobs.is_empty() {
+                    let text = "A job is still running. Say \u{201c}Robin, cancel the job\u{201d} to stop it.";
+                    out.push(JOut::Send(Outgoing::Card { text: text.into(), ttl_ms: 5000, error: false }));
+                }
             }
         }
         out
@@ -707,12 +727,15 @@ impl Jobs {
                 (true, Some(i), _) => ids.get(i).cloned(),
                 _ => None,
             };
-            if let Some(i) = pick.and_then(|p| self.jobs.iter().position(|j| j.id == p)) {
-                let j = self.jobs.remove(i);
-                out.push(JOut::Kill { id: j.id.clone() });
-                out.push(JOut::Send(Outgoing::Card { text: format!("Cancelled the job: {}.", j.label), ttl_ms: 5000, error: false }));
-                out.push(JOut::Audit(json!({"t": now, "kind": "jobs", "event": State::Cancelled.as_str(), "job": j.id, "job_kind": j.kind.as_str(), "ms": (now - j.started).max(0.0).round(), "eta_ms": j.eta_ms.round(), "ok": false})));
-            }
+            let Some(pick) = pick else { return out };
+            let Some(i) = self.jobs.iter().position(|j| j.id == pick) else {
+                out.push(JOut::Send(Outgoing::Card { text: "That job already finished.".into(), ttl_ms: 5000, error: false }));
+                return out;
+            };
+            let j = self.jobs.remove(i);
+            out.push(JOut::Kill { id: j.id.clone() });
+            out.push(JOut::Send(Outgoing::Card { text: format!("Cancelled the job: {}.", j.label), ttl_ms: 5000, error: false }));
+            out.push(JOut::Audit(json!({"t": now, "kind": "jobs", "event": State::Cancelled.as_str(), "job": j.id, "job_kind": j.kind.as_str(), "ms": (now - j.started).max(0.0).round(), "eta_ms": j.eta_ms.round(), "ok": false})));
         }
         out
     }
@@ -804,6 +827,8 @@ mod tests {
         assert_eq!(hook("cancel the job"), Some(Hook::Cancel));
         assert_eq!(hook("please stop the job"), Some(Hook::Cancel));
         assert_eq!(hook("cancel"), None);
+        assert_eq!(hook("how long will it take"), Some(Hook::Status));
+        assert_eq!(hook("stop the research"), Some(Hook::Cancel));
         assert_eq!(hook("whats the weather"), None);
     }
 
@@ -954,13 +979,33 @@ mod tests {
         assert!(o.contains(&JOut::Kill { id: "cm1".into() }));
         assert_eq!(j.running(), 0);
         // Two jobs: pick one.
-        j.start(0.0, "a", Kind::Handoff, "asking ChatGPT", 0, Then::Agents, None);
-        j.start(0.0, "b", Kind::Research, "researching vector stores", 0, Then::Agents, None);
+        j.start(0.0, "a", Kind::Research, "researching vector stores for search", 0, Then::Agents, None);
+        j.start(0.0, "b", Kind::Research, "researching vector stores for images", 0, Then::Agents, None);
         let o = j.on_hook(1.0, &Hook::Cancel);
-        assert!(o.iter().any(|x| matches!(x, JOut::Send(Outgoing::LessonCard { options, .. }) if options.len() == 2)));
+        assert!(o.iter().any(|x| matches!(x, JOut::Send(Outgoing::LessonCard { options, .. }) if options == &["Job 1", "Job 2"])));
+        assert_eq!(cards(&o), vec!["Which job should I cancel?\nJob 1: researching vector stores for search\nJob 2: researching vector stores for images"]);
         let o = j.on_choice(2.0, &card_id(&o), true, Some(1));
         assert!(o.contains(&JOut::Kill { id: "b".into() }));
         assert_eq!(j.ids(), vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn a_cancel_card_goes_with_its_job_and_a_late_pick_says_so() {
+        let dismissed = |o: &[JOut]| o.iter().any(|x| matches!(x, JOut::Send(Outgoing::DismissChoice { .. })));
+        let mut j = Jobs::new(None);
+        j.start(0.0, "a", Kind::Handoff, "asking ChatGPT", 0, Then::Agents, None);
+        let id = card_id(&j.on_hook(1.0, &Hook::Cancel));
+        assert!(j.finish(2.0, "a", true, None, false).contains(&JOut::Send(Outgoing::DismissChoice { id: id.clone() })));
+        assert!(!j.owns(&id));
+        // Of two jobs one ends while the card is up: the other can still be picked, the ended one says so.
+        for id in ["b", "c"] {
+            j.start(3.0, id, Kind::Handoff, "asking ChatGPT", 0, Then::Agents, None);
+        }
+        let id = card_id(&j.on_hook(4.0, &Hook::Cancel));
+        assert!(!dismissed(&j.finish(5.0, "b", true, None, false)));
+        let o = j.on_choice(6.0, &id, true, Some(0));
+        assert_eq!(cards(&o), vec!["That job already finished."]);
+        assert_eq!(j.ids(), vec!["c".to_string()], "the other job goes on");
     }
 
     #[test]

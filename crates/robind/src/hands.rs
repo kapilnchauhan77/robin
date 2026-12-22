@@ -210,6 +210,10 @@ pub fn task_goal(cmd: &str, named: bool) -> Option<String> {
     let w: Vec<&str> = c.split_whitespace().collect();
     let first = *w.first()?;
     let source = named && crate::look::beyond_screen(c) && REQUEST_STARTS.iter().any(|p| c == *p || c.starts_with(&format!("{p} ")));
+    // Room talk where the verb is a noun: "email is down again", "message from Dana just came in".
+    if !named && w.get(1).is_some_and(|x| matches!(*x, "is" | "are" | "was" | "were" | "from" | "of" | "goes" | "went")) {
+        return None;
+    }
     // Replies and nudges, not tasks.
     if w.len() < 2 || !(TASK_VERBS.contains(&first) || source) || matches!(c, "go on" | "go ahead" | "go away") {
         return None;
@@ -242,17 +246,21 @@ pub fn raw_goal(text: &str, goal: &str) -> String {
     }
 }
 
-/// A short reply while a task waits for an OK, is paused, or runs. `cmd`: normalised words after any wake word.
+/// A short reply while a task waits for an OK, is paused, or runs. `cmd`: normalised words after any wake word. An
+/// approval is one of a few whole phrases and nothing else ("no, send it" is none). A no or a stop may have more around it.
 pub fn reply(cmd: &str, mode: Mode) -> Option<Hook> {
     let c = bare(cmd);
     const APPROVE: &[&str] = &["yes", "yeah", "yep", "yes do it", "do it", "go ahead", "send it", "ok", "okay", "sure", "confirm", "approve", "yes go ahead", "ok do it", "okay do it", "yes send it", "yeah do it", "yep do it", "yeah send it", "yep send it", "yes please do"];
-    const DENY: &[&str] = &["no", "nope", "dont", "dont do it", "no dont", "no thanks", "cancel", "cancel that", "cancel it", "stop", "never mind", "nevermind", "dont send it", "no dont do it", "no dont send it", "wait", "not yet"];
+    const DENY: &[&str] = &["no", "nope", "nah", "no thanks", "no way", "not yet", "not now", "wait", "hold on", "leave it"];
     const RESUME: &[&str] = &["go on", "continue", "carry on", "resume", "keep going", "go ahead"];
+    const STOP_TASK: &[&str] = &["stop", "stop everything", "cancel everything", "stop the task", "cancel the task", "end the task"];
+    let stop = || is_stop(c) || only_says(c, STOP_TASK);
     match mode {
         Mode::Waiting if APPROVE.contains(&c) => Some(Hook::Approve),
-        Mode::Waiting if DENY.contains(&c) || is_stop(c) => Some(Hook::Deny),
+        Mode::Waiting if only_says(c, DENY) || stop() || says_dont(c) => Some(Hook::Deny),
         Mode::Paused if RESUME.contains(&c) => Some(Hook::Resume),
-        Mode::Paused | Mode::Running | Mode::Asking if is_stop(c) => Some(Hook::Stop),
+        Mode::Paused | Mode::Running if stop() || says_dont(c) => Some(Hook::Stop),
+        Mode::Asking if stop() => Some(Hook::Stop),
         _ => None,
     }
 }
@@ -264,9 +272,46 @@ fn bare(cmd: &str) -> &str {
     c.strip_suffix(" robin").unwrap_or(c).trim()
 }
 
+/// Words that may stand around a stop or a no. Never dropped before an approval is matched.
+const AROUND_STOP: &[&str] = &[
+    "please", "can you", "could you", "would you", "will you", "you can", "i said", "okay", "ok", "alright", "no", "nope", "um", "uh", "oh", "hey",
+    "so", "just", "now", "right now", "actually", "wait", "hold on", "and", "then", "robin", "thanks", "thank you",
+];
+const STOP: &[&str] = &[
+    "stop", "stop it", "stop that", "stop this", "stop there", "stop right there", "stop doing that", "cancel", "cancel that", "cancel it", "cancel this",
+    "never mind", "nevermind", "forget it", "forget that", "abort", "thats enough", "enough", "halt",
+];
+
+/// What is left of `cmd` after the leading `phrases` and the words around them, and whether one of `phrases` was there.
+fn after<'a>(cmd: &'a str, phrases: &[&str]) -> (&'a str, bool) {
+    let longest = |c: &str, l: &[&str]| l.iter().filter(|p| c.strip_prefix(**p).is_some_and(|r| r.is_empty() || r.starts_with(' '))).map(|p| p.len()).max();
+    let (mut c, mut said) = (cmd.trim(), false);
+    loop {
+        let (phrase, around) = (longest(c, phrases), longest(c, AROUND_STOP));
+        let Some(n) = phrase.max(around) else { return (c, said) };
+        said |= phrase == Some(n);
+        c = c[n..].trim_start();
+    }
+}
+
+/// The whole utterance is one or more of `phrases`, said politely or in a hurry: "okay please stop now", "stop, stop".
+pub(crate) fn only_says(cmd: &str, phrases: &[&str]) -> bool {
+    after(cmd, phrases) == ("", true)
+}
+
 /// The whole utterance only says to stop: a task, and with the wake word also a demo or a lesson.
 pub(crate) fn is_stop(cmd: &str) -> bool {
-    matches!(bare(cmd), "stop" | "stop it" | "stop that" | "cancel" | "cancel that" | "cancel it" | "never mind" | "nevermind" | "forget it" | "abort")
+    only_says(cmd, STOP)
+}
+
+/// "Please don't send it", "stop, do not press that". Not "don't stop", nor a correction ("no, don't open that one"),
+/// which is a new plan.
+fn says_dont(cmd: &str) -> bool {
+    let c = cmd.replace("do not", "dont");
+    let Some(rest) = after(&c, STOP).0.strip_prefix("dont").filter(|r| r.is_empty() || r.starts_with(' ')) else { return false };
+    let (rest, _) = after(rest, &[]);
+    let verb = rest.split(' ').next().is_some_and(|w| TASK_VERBS.contains(&w) || matches!(w, "do" | "post" | "submit" | "pay" | "buy" | "run" | "open" | "use" | "touch"));
+    (rest.is_empty() || verb) && !crate::attention::is_correction(cmd)
 }
 
 /// Sounds that answer nothing: room noise while a task asks a question.
@@ -1336,11 +1381,11 @@ impl Hands {
         t.budget_end += now - since;
         send(out, Outgoing::DismissChoice { id: choice });
         // The OK was for the screen the card was about. Keys and clicks land wherever the focus is now, a button ("Delete",
-        // "Send") acts on what is selected now, and a browser click without a tab on the tab in front now: after the user
-        // worked in an app or switched to another one, Robin looks again and asks again.
+        // "Send") acts on what is selected now, and a browser click on what the page shows now: after the user worked in an app
+        // or switched to another one, Robin looks again and asks again.
         let on_screen_now = match &planned.action {
             Action::Key { .. } | Action::Type { .. } | Action::SetValue { .. } | Action::Click { .. } | Action::Press { .. } => true,
-            Action::Skill { name, args } => matches!(name.as_str(), "browser.click" | "browser.fill") && !args["tab"].is_i64(),
+            Action::Skill { name, .. } => matches!(name.as_str(), "browser.click" | "browser.fill"),
             _ => false,
         };
         let seen = t.screen.as_ref().and_then(|s| s.front_app.as_deref());
@@ -1880,8 +1925,9 @@ impl Hands {
                 t.deadline = now + PAUSE_MAX_MS;
                 presence(&mut out, PresenceState::Heard, PAUSED);
             }
-            Phase::Approve { ref mut touched, .. } => {
-                if matches!(kind, "click" | "key") {
+            Phase::Approve { ref planned, ref mut touched, .. } => {
+                // A scroll moves something else under the point of a click.
+                if matches!(kind, "click" | "key") || kind == "scroll" && matches!(planned.action, Action::Click { .. }) {
                     touched.get_or_insert(now);
                 }
             }
@@ -2319,14 +2365,16 @@ mod tests {
         let (mut h, id) = waiting(ret);
         h.on_user_input(1995.0, "key", None);
         assert!(act(&h.on_choice(2000.0, &id, true, None)).is_some());
-        // a press ("Delete", "Send") acts on what is selected now, a browser click without a tab on the tab in front
+        // a press ("Delete", "Send") acts on what is selected now, a browser click on what the page shows now
         let press = r#"{"action":{"kind":"press","el":"e1"}}"#;
         let click = |args: &str| format!(r#"{{"action":{{"kind":"skill","name":"browser.click","args":{args}}}}}"#);
-        for (answer, at_once) in [(press, false), (&click(r#"{"text":"Send"}"#), false), (&click(r#"{"text":"Send","tab":7}"#), true)] {
+        let point = r#"{"action":{"kind":"click","x":400,"y":400}}"#;
+        for (answer, input, at_once) in [(press, "click", false), (&click(r#"{"text":"Send"}"#), "click", false), (&click(r#"{"text":"Send","tab":7}"#), "click", false),
+            (point, "scroll", false), (press, "scroll", true)] {
             let (mut h, _) = waiting(answer);
-            h.on_user_input(1000.0, "click", None);
+            h.on_user_input(1000.0, input, None);
             let o = h.on_hook(2000.0, &Hook::Approve);
-            assert_eq!(act(&o).is_some(), at_once, "{answer}");
+            assert_eq!(act(&o).is_some(), at_once, "{answer} {input}");
             if !at_once {
                 cap(&o);
             }

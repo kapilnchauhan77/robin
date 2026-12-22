@@ -658,7 +658,8 @@ impl Guides {
                 self.begin(now, 0, next_task, &mut out);
             }
             Hook::Stop => {
-                if let Some(Phase::Acting { .. }) = self.run.as_ref().map(|r| &r.phase) {
+                // The step's own task, or one the user asked for during the demo.
+                if hands_busy || matches!(self.run.as_ref().map(|r| &r.phase), Some(Phase::Acting { .. })) {
                     out.push(Out::Hands(HandsHook::Stop));
                 }
                 if self.end(now, "stopped", &mut out) {
@@ -1143,6 +1144,24 @@ mod tests {
         assert_eq!(cards(&o), vec!["Robin is still doing your request. Say next when it is done."]);
         assert!(!o.iter().any(|x| matches!(x, Out::Hands(_))) && gd.active());
         assert_eq!(goal(&gd.on_hook(3000.0, &Hook::Next, false, "h3")).as_deref(), Some("Click B"));
+    }
+
+    #[test]
+    fn stop_also_stops_the_task_the_user_asked_for_during_a_demo() {
+        let stops = |o: &[Out]| o.iter().any(|x| matches!(x, Out::Hands(HandsHook::Stop)));
+        for pause in [true, false] {
+            let (mut gd, _) = start("# T\n1. Click A\n   wait: next\n2. Click B\n");
+            gd.on_audit(1000.0, &done("h1"), "h2");
+            if pause {
+                gd.on_hook(1500.0, &Hook::Pause, false, "h2");
+            }
+            let o = gd.on_hook(2000.0, &Hook::Stop, true, "h3");
+            assert!(stops(&o) && !gd.active(), "{o:?}");
+            assert_eq!(cards(&o), vec!["Demo stopped."]);
+        }
+        let (mut gd, _) = start("# T\n1. Click A\n   wait: next\n2. Click B\n");
+        gd.on_audit(1000.0, &done("h1"), "h2");
+        assert!(!stops(&gd.on_hook(2000.0, &Hook::Stop, false, "h2")), "no task runs");
     }
 
     #[test]

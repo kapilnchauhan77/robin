@@ -281,11 +281,14 @@ fn is_sender(word: &str, who: &str) -> bool {
     names.any(|n| word == n || word.strip_suffix('s') == Some(n))
 }
 
+/// Whether a word names someone.
+type IsPerson<'a> = &'a dyn Fn(&str) -> bool;
+
 /// The words after "text", "email", "message" or "draft" point back at the notification from `who`: none, "to her",
 /// "it to Bob", "saying yes", the sender. "text Mum" and "draft an email to Sam" do not.
-fn points_back(rest: &[&str], who: &str) -> bool {
+fn points_back(rest: &[&str], who: &str, person: IsPerson) -> bool {
     match rest {
-        ["a" | "an" | "the", "reply" | "response" | "answer", tail @ ..] => return replies(tail, who),
+        ["a" | "an" | "the", "reply" | "response" | "answer", tail @ ..] => return replies(tail, who, person),
         ["a" | "an", n, "to", tail @ ..] if MESSAGE.contains(n) => return tail.first().is_some_and(|w| ["her", "him", "them"].contains(w) || is_sender(w, who)),
         _ => {}
     }
@@ -300,7 +303,7 @@ fn points_back(rest: &[&str], who: &str) -> bool {
 
 /// The words after "reply", "respond", "answer" or "write back": they point back, whatever the reply says, unless they
 /// name someone else ("to Sam") or something to answer that is no message ("the phone", "question three").
-fn replies(rest: &[&str], who: &str) -> bool {
+fn replies(rest: &[&str], who: &str, person: IsPerson) -> bool {
     const ELSE: &[&str] = &["question", "questions", "phone", "call", "door", "quiz", "form", "survey"];
     let to = rest.first() == Some(&"to");
     let object = if to { &rest[1..] } else { rest };
@@ -310,7 +313,7 @@ fn replies(rest: &[&str], who: &str) -> bool {
         ["the", next, ..] if to => MESSAGE.contains(next) || ["first", "top", "latest"].contains(next) || is_sender(next, who),
         [w, ..] if is_sender(w, who) => true,
         _ if object.iter().take(3).any(|w| ELSE.contains(w)) => false,
-        _ if !to && ends_with_other(object, who) => false,
+        _ if !to && ends_with_other(object, who, person) => false,
         [w, ..] if to => ["this", "that"].contains(w),
         // "Sam's email".
         [w, next, ..] if w.ends_with('s') && MESSAGE.contains(next) => ["yes", "this"].contains(w),
@@ -319,19 +322,19 @@ fn replies(rest: &[&str], who: &str) -> bool {
 }
 
 /// A short reply whose last words name someone else: "yes to Sam", "on Slack to Sam saying yes". Only up to four words:
-/// a longer one is more likely the reply's own text ("ill send it to Sam").
-fn ends_with_other(rest: &[&str], who: &str) -> bool {
+/// a longer one is more likely the reply's own text ("ill send it to Sam"). "Yes to lunch" names no `person`.
+fn ends_with_other(rest: &[&str], who: &str, person: IsPerson) -> bool {
     const SAME: &[&str] = &["her", "him", "them", "everyone", "all", "this", "that", "it", "me", "us", "you"];
     let n = rest.iter().position(|w| ["that", "saying"].contains(w)).unwrap_or(rest.len());
     match &rest[..n] {
-        [head @ .., "to", w] => head.len() <= 2 && !SAME.contains(w) && !MESSAGE.contains(w) && !is_sender(w, who),
+        [head @ .., "to", w] => head.len() <= 2 && person(w) && !SAME.contains(w) && !MESSAGE.contains(w) && !is_sender(w, who),
         _ => false,
     }
 }
 
 /// "Do it", "reply to her" and similar, right after a summary. The goal keeps the user's words when they said more
-/// than "do it". `who`: the sender of the summary's top item.
-pub fn act_goal(cmd: &str, who: &str) -> Option<ActWords> {
+/// than "do it". `who`: the sender of the summary's top item. `person`: whether a word names someone.
+pub fn act_goal(cmd: &str, who: &str, person: IsPerson) -> Option<ActWords> {
     let c = cmd.trim().trim_start_matches("please ").trim_end_matches(" please").trim();
     const GO: &[&str] = &["do it", "yes do it", "ok do it", "okay do it", "do that", "go ahead and do it", "please do", "handle it", "take care of it"];
     const REPLY: &[&str] = &["reply", "respond", "answer", "write back"];
@@ -340,7 +343,7 @@ pub fn act_goal(cmd: &str, who: &str) -> Option<ActWords> {
         return Some(ActWords::NextStep);
     }
     let w: Vec<&str> = c.split_whitespace().collect();
-    let after = |verbs: &[&str], back: fn(&[&str], &str) -> bool| verbs.iter().filter_map(|v| w.strip_prefix(v.split(' ').collect::<Vec<_>>().as_slice())).any(|rest| back(rest, who));
+    let after = |verbs: &[&str], back: fn(&[&str], &str, IsPerson) -> bool| verbs.iter().filter_map(|v| w.strip_prefix(v.split(' ').collect::<Vec<_>>().as_slice())).any(|rest| back(rest, who, person));
     let back = after(REPLY, replies) || after(WRITE, points_back);
     back.then(|| ActWords::Own(c.to_string()))
 }
@@ -1219,6 +1222,7 @@ mod tests {
         for c in ["what did she say", "i missed the bus", "whats this", "whats new in swift 7", "so whats new in rust", "what did i miss in chapter two", "what did i miss in the last chapter", "what did i miss in the last episode this hour", "whats newer"] {
             assert!(!is_ask(c), "{c}");
         }
+        let act_goal = |c: &str, who: &str| act_goal(c, who, &|w| w == "sam");
         assert_eq!(act_goal("do it", "Dana Lee"), Some(ActWords::NextStep));
         assert_eq!(act_goal("please reply to her", "Dana Lee"), Some(ActWords::Own("reply to her".into())));
         for c in ["reply", "text him im late", "reply saying yes", "write back to them", "email this to sam", "answer that message",

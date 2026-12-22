@@ -465,7 +465,7 @@ pub fn control(cmd: &str, named: bool, mode: Mode) -> Option<Hook> {
         "end the interview", "finish the lesson", "quit the lesson", "cancel the lesson", "stop teaching me", "stop the tour", "end the tour",
         "finish the tour", "quit the tour", "cancel the tour",
     ];
-    if STOP.contains(&c) || (named && (crate::hands::is_stop(c) || c == "thats enough")) {
+    if STOP.contains(&c) || (named && crate::hands::is_stop(c)) {
         return Some(Hook::Stop);
     }
     if matches!(c, "pause" | "pause the lesson" | "pause lesson" | "pause the quiz" | "pause the interview" | "pause the tour") {

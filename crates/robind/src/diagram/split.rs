@@ -3,11 +3,12 @@
 //! the end of an order is one utterance for them, what follows is the next. Only while drawing, or for an order that
 //! starts it. Everything else goes on as it came, except for its number: utterances are numbered anew, from 1, and the
 //! numbers never start again.
+use super::phrase::{self, is_speaker, is_um};
 use super::point::{self, Names};
 use super::trigger::{self, DiagramCmd};
 use super::{align, ends_open, is_filler};
 use crate::apps::normalize;
-use crate::attention::find_wake;
+use crate::attention::{about_person, find_wake};
 use crate::ipc::Transcript;
 
 /// Quiet after an order that ends it, and how long its text must have stood.
@@ -24,6 +25,8 @@ const LONG_ORDER: usize = 30;
 const INSIDE_WORDS: usize = 10;
 /// At most this many words after a list of shapes still say how: "in red", "with a thick line".
 const LIST_MORE: usize = 4;
+/// A reason of this many words after an order to point belongs to it.
+const PURPOSE_WORDS: usize = 8;
 /// Talk held back because an order may begin in it goes on after this much quiet.
 const HELD_MS: f64 = 1500.0;
 /// Quiet after an order that is plainly not complete ("connect the gateway", "add a box") before it runs as it is.
@@ -97,6 +100,8 @@ struct Order {
     /// Not complete: a pause must be longer to end it.
     slow: bool,
     state: State,
+    /// How the engine hears it, when it was said in a way only this file knows: "um Robin, uh stop drawing, yeah".
+    say: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -128,9 +133,16 @@ fn spans(text: &str) -> Vec<(usize, usize)> {
     text.split_whitespace().map(|w| w.as_ptr() as usize - text.as_ptr() as usize).zip(text.split_whitespace()).map(|(a, w)| (a, a + w.len())).collect()
 }
 
+/// The words of `text` as they are compared, without "um".
+fn words_of(text: &str) -> Vec<String> {
+    text.split_whitespace().map(normalize).filter(|w| !w.is_empty() && !is_um(w)).collect()
+}
+
 /// More must follow: "point at the", "add a box called".
 fn unfinished(text: &str) -> bool {
-    ends_open(text) && !normalize(text).ends_with("thank you") || normalize(text).split_whitespace().last().is_some_and(|w| matches!(w, "called" | "named" | "titled" | "labelled" | "labeled" | "saying"))
+    // "Show me where the gateway is."
+    let whole = normalize(text).split_once(" where ").is_some_and(|(_, r)| r.split(' ').count() > 2 && (r.ends_with(" is") || r.ends_with(" are")));
+    ends_open(text) && !whole && !normalize(text).ends_with("thank you") || normalize(text).split_whitespace().last().is_some_and(|w| matches!(w, "called" | "named" | "titled" | "labelled" | "labeled" | "saying"))
 }
 
 /// `next` begins a new clause after an order to point, or after the topic of a new drawing ("… and then it calls").
@@ -142,11 +154,6 @@ fn new_clause(next: &str, then: &str, topic: bool) -> bool {
         "which" | "this" | "it" | "now" | "when" => !topic,
         _ => false,
     }
-}
-
-/// The people talking, as the subject of a clause: "we go on", "let's look".
-fn is_speaker(w: &str) -> bool {
-    matches!(w, "we" | "i" | "ill" | "im" | "ive" | "id" | "well" | "were" | "weve" | "wed" | "let" | "lets")
 }
 
 /// What an order to Robin about the drawing begins with, also the second one in a sentence ("… and make it red").
@@ -194,35 +201,56 @@ enum Kind {
 enum Clear {
     /// `full`: it can mean nothing else, whatever follows. `topic`: what to draw is named, and may go on.
     Start { full: bool, topic: bool },
-    Stop,
+    Stop(phrase::Stop),
     Point(Vec<usize>),
 }
 
-/// The first word that is not only polite.
-fn first_word(cmd: &str) -> Option<&str> {
-    cmd.split_whitespace().find(|w| !matches!(*w, "please" | "now" | "can" | "could" | "would" | "you" | "just" | "ok" | "okay"))
-}
-
-/// `cmd` is a clear order by itself.
-fn clear(cmd: &str, kind: Kind, v: &View) -> Option<Clear> {
+/// `w` is a clear order by itself.
+fn clear(w: &[String], kind: Kind, v: &View) -> Option<Clear> {
+    let cmd = w.join(" ");
+    let cmd = cmd.trim();
+    if !v.drawing {
+        let known = phrase::start(w);
+        let plain = w[phrase::leads(w)..].join(" ");
+        let order = known.as_deref().unwrap_or(&plain);
+        return match trigger::parse(order) {
+            Some(DiagramCmd::Start { topic }) => {
+                let full = trigger::is_full_start(order);
+                (full || kind == Kind::Named).then_some(Clear::Start { full, topic: topic.is_some() })
+            }
+            _ => (kind == Kind::Named && trigger::first_order(&plain).is_some()).then_some(Clear::Start { full: false, topic: true }),
+        };
+    }
+    if let Some(s) = phrase::stop(w) {
+        return Some(Clear::Stop(s));
+    }
     match trigger::parse(cmd) {
         Some(DiagramCmd::Start { topic }) if kind == Kind::Named => {
             return Some(Clear::Start { full: trigger::is_full_start(cmd), topic: topic.is_some() });
         }
-        _ if !v.drawing => {
-            return (kind == Kind::Named && trigger::first_order(cmd).is_some()).then_some(Clear::Start { full: false, topic: true });
-        }
-        // "We are done drawing" about Robin is no order.
-        Some(DiagramCmd::Stop) if kind == Kind::Named || matches!(first_word(cmd), Some("stop" | "end" | "finish")) => return Some(Clear::Stop),
+        Some(DiagramCmd::Stop) if kind == Kind::Named => return Some(Clear::Stop(phrase::Stop::Plain)),
         _ => {}
     }
     let meant = (kind == Kind::Named).then(|| point::misheard(cmd, &v.names)).flatten();
-    point::asked(meant.as_deref().unwrap_or(cmd), &v.names).map(Clear::Point)
+    let plain = w[phrase::leads(w)..].join(" ");
+    point::asked(meant.as_deref().unwrap_or(&plain), &v.names).map(Clear::Point)
+}
+
+/// The words begin an order to point at a shape or to stop. Which one, and whether it is one, the next words say.
+fn may_begin(w: &[String]) -> bool {
+    let first = w.get(phrase::leads(w)).map_or("", String::as_str);
+    matches!(first, "point" | "highlight" | "circle" | "select" | "show" | "find" | "where" | "wheres" | "which" | "put" | "draw") || stops(w)
+}
+
+/// The words begin with a way to end the drawing.
+fn stops(w: &[String]) -> bool {
+    (1..=w.len().min(phrase::leads(w) + 7)).any(|k| phrase::stop(&w[..k]).is_some())
+        || matches!(w.get(phrase::leads(w)).map(String::as_str), Some("stop" | "end" | "finish"))
 }
 
 /// "robin" at `w[p]`, inside a sentence, may be spoken to. Not when it is a person in the sentence ("Dana and Robin
 /// finish it", "did Robin stop"), or the words are only quoted ("just say Robin, stop drawing").
-fn may_order(text: &str, w: &[(usize, usize)], p: usize) -> bool {
+fn may_order(text: &str, w: &[(usize, usize)], p: usize, v: &View) -> bool {
     const QUOTES: &[&str] = &[
         "say", "says", "said", "saying", "tell", "tells", "told", "telling", "ask", "asks", "asked", "asking", "shout", "type", "mention",
         "word", "words", "phrase", "command", "sentence",
@@ -239,12 +267,12 @@ fn may_order(text: &str, w: &[(usize, usize)], p: usize) -> bool {
     ];
     let word = |k: usize| normalize(&text[w[k].0..w[k].1]);
     let raw = |k: usize| &text[w[k].0..w[k].1];
-    let rest = normalize(&text[w[p].1..]);
-    let first = first_word(&rest);
-    let stops = matches!(first, Some("stop" | "end" | "finish"));
-    if !stops && first.is_some_and(|w| !matches!(w, "point" | "highlight" | "circle" | "select" | "show" | "find" | "where" | "wheres")) {
+    let rest = words_of(&text[w[p].1..]);
+    if v.drawing && !rest.is_empty() && !may_begin(&rest) {
         return false;
     }
+    // Only a shape that lights up does no harm when it was talk.
+    let strict = !v.drawing || stops(&rest);
     let quote = (0..p).rev().map(word).find(|x| !QUOTED.contains(&x.as_str()));
     if quote.is_some_and(|x| QUOTES.contains(&x.as_str())) {
         return false;
@@ -259,7 +287,7 @@ fn may_order(text: &str, w: &[(usize, usize)], p: usize) -> bool {
             let x = raw(p - 2);
             x.starts_with(char::is_uppercase) && x.chars().any(char::is_lowercase) || matches!(word(p - 2).as_str(), "he" | "she" | "you" | "me" | "him" | "her" | "i")
         };
-        return !person && (!stops || raw(p).ends_with(','));
+        return !person && (!strict || raw(p).ends_with(','));
     }
     !PART.contains(&before.as_str())
 }
@@ -277,27 +305,46 @@ enum Next {
     One,
 }
 
-/// The words of an order: `w` where they are in `text`, the first `skip` before the order itself.
+/// The words of an order: `w` where they are in `text`, `n` as they are compared, the first `skip` before the order
+/// itself. "Um" is left out.
 struct Said<'a> {
     text: &'a str,
     w: Vec<(usize, usize)>,
+    n: Vec<String>,
     skip: usize,
     kind: Kind,
     v: &'a View,
 }
 
-impl Said<'_> {
-    fn word(&self, k: usize) -> String {
-        self.w.get(k).map_or(String::new(), |x| normalize(&self.text[x.0..x.1]))
+impl<'a> Said<'a> {
+    fn new(text: &'a str, skip: usize, kind: Kind, v: &'a View) -> Said<'a> {
+        let all = spans(text).into_iter().enumerate().map(|(i, x)| (i, x, normalize(&text[x.0..x.1])));
+        let (w, n) = all.filter(|(i, _, n)| *i < skip || !is_um(n)).map(|(_, x, n)| (x, n)).unzip();
+        Said { text, w, n, skip, kind, v }
+    }
+
+    fn word(&self, k: usize) -> &str {
+        self.n.get(k).map_or("", String::as_str)
+    }
+
+    /// The words of the order, up to the first `k` of all.
+    fn cmd(&self, k: usize) -> &[String] {
+        &self.n[self.skip.min(k)..k]
     }
 
     /// The first `k` words as an order.
     fn clear(&self, k: usize) -> Option<Clear> {
         // "The gateway the": the last word belongs to what follows.
-        if k <= self.skip || k > self.w.len() || ends_open(&self.word(k - 1)) {
+        if k <= self.skip || k > self.w.len() || ends_open(self.word(k - 1)) && !(self.word(k - 1) == "on" && self.word(k - 2) == "drawing") {
             return None;
         }
-        clear(&normalize(&self.text[self.w[self.skip].0..self.w[k - 1].1]), self.kind, self.v)
+        clear(self.cmd(k), self.kind, self.v)
+    }
+
+    /// The words from `k` on name a shape on the board.
+    fn names_shape(&self, from: usize) -> bool {
+        let said = format!(" {} ", self.n[from.min(self.n.len())..].join(" "));
+        self.v.names.shapes.iter().map(|l| normalize(l)).any(|l| l.len() >= 3 && said.contains(&format!(" {l} ")))
     }
 
     fn comma(&self, k: usize) -> bool {
@@ -305,7 +352,7 @@ impl Said<'_> {
     }
 
     fn joins(&self, k: usize) -> bool {
-        matches!(self.word(k).as_str(), "in" | "and" | "with" | "as" | "to" | "on" | "or" | "from")
+        matches!(self.word(k), "in" | "and" | "with" | "as" | "to" | "on" | "or" | "from")
     }
 
     /// After how many words the order is clear, and what follows it. `over`: the sentence ended and more was said.
@@ -316,15 +363,26 @@ impl Said<'_> {
         let (first, order) = (self.skip + 1..=most).find_map(|k| Some((k, self.clear(k)?)))?;
         match order {
             Clear::Start { .. } => self.start_end(first, most, over || last),
-            Clear::Stop => {
-                let (k, next) = self.stop_end(first, over || last);
+            Clear::Stop(sure) => {
+                // "That's it" + "for the drawing".
+                let first = (first..=most.min(first + 4)).rev().find(|&k| matches!(self.clear(k), Some(Clear::Stop(_)))).unwrap_or(first);
+                let (k, next) = self.stop_end(first, sure, over || last);
                 Some((k, next, order))
             }
             Clear::Point(_) => {
-                let k = self.grow(first);
+                let mut k = self.grow(first);
+                // "The job, sorry, the worker": the model sorts it out.
+                if matches!(self.word(k), "sorry" | "no" | "actually" | "rather" | "wait") || self.word(k) == "i" && self.word(k + 1) == "mean" {
+                    return Some((k, Next::One, order));
+                }
+                // "Show me where the gateway is".
+                if matches!(self.word(k), "is" | "are") && self.cmd(k).iter().skip(1).any(|w| w == "where") {
+                    k += 1;
+                    return Some((k, if over || last || n >= k + 2 { Next::Other } else { Next::Open }, order));
+                }
                 let Some(Clear::Point(at)) = self.clear(k) else { return None };
                 // "Going to have the gateway" is "point at the gateway" only when nothing goes with it.
-                let weak = normalize(&self.text[self.w[self.skip].0..]).starts_with("going to have ");
+                let weak = self.n[self.skip..].join(" ").starts_with("going to have ");
                 if weak && k < n && !self.comma(k) && self.word(k) != "and" && !self.clause(k) {
                     return None;
                 }
@@ -335,21 +393,30 @@ impl Said<'_> {
     }
 
     fn clause(&self, k: usize) -> bool {
-        k + 1 < self.w.len() && new_clause(&self.word(k), &self.word(k + 1), false)
+        k + 1 < self.w.len() && new_clause(self.word(k), self.word(k + 1), false)
     }
 
     /// A second order begins at `k`: "and make it red", "then rename it". `None`: not known yet ("and then").
     fn second(&self, k: usize) -> Option<bool> {
-        let j = (k..self.w.len()).find(|&j| !BETWEEN.contains(&self.word(j).as_str()))?;
+        let j = (k..self.w.len()).find(|&j| !BETWEEN.contains(&self.word(j)))?;
+        // "And tell me if you can see it" is said to the room.
+        if self.word(j) == "tell" {
+            if j + 2 >= self.w.len() {
+                return None;
+            }
+            if matches!(self.word(j + 1), "me" | "us") && matches!(self.word(j + 2), "if" | "whether" | "when") {
+                return Some(false);
+            }
+        }
         // "And Mark checks it" is about a person.
         let name = self.text[self.w[j].0..].starts_with(char::is_uppercase);
-        Some(!name && ORDER_VERBS.contains(&self.word(j).as_str()))
+        Some(!name && ORDER_VERBS.contains(&self.word(j)))
     }
 
     /// The people talking go on about themselves at `k`: "and we", "so I", "now let's".
     fn speakers(&self, k: usize) -> bool {
-        let j = (k..self.w.len()).find(|&j| !matches!(self.word(j).as_str(), "and" | "so" | "then" | "now")).unwrap_or(k);
-        j > k && is_speaker(&self.word(j))
+        let j = (k..self.w.len()).find(|&j| !matches!(self.word(j), "and" | "so" | "then" | "now")).unwrap_or(k);
+        j > k && is_speaker(self.word(j))
     }
 
     /// A clause can begin at `k`: "the web app calls", "first we", "here is".
@@ -359,7 +426,7 @@ impl Said<'_> {
             "because", "first", "next", "today", "ok", "okay", "when", "if", "our", "my", "each", "every", "he", "she", "they", "what", "let",
         ];
         let w = self.word(k);
-        k + 1 < self.w.len() && (is_speaker(&w) || OPENERS.contains(&w.as_str()))
+        k + 1 < self.w.len() && (is_speaker(w) || OPENERS.contains(&w))
     }
 
     /// Where words that only close the talk end: "thank you everyone", "that's all for today". `plain`: they are a clause
@@ -368,7 +435,8 @@ impl Said<'_> {
         const PLAIN: &[&str] = &["thats all", "that is all", "thats it", "that is it", "thats enough", "that will be all", "we are done", "were done", "i am done", "im done"];
         const WORDS: &[&str] = &[
             "thank you very much", "thank you so much", "thanks so much", "thanks a lot", "thank you all", "thanks all", "thank you", "thanks", "everyone",
-            "everybody", "guys", "folks", "team", "please", "now", "ok", "okay", "robin", "for now", "for today", "for the day", "here for today",
+            "everybody", "guys", "folks", "team", "please", "now", "ok", "okay", "robin", "for now", "for today", "for the day", "here for today", "here",
+            "yeah", "yes", "yep", "right", "alright", "bye", "goodbye", "cheers", "great", "perfect", "for a moment", "for a minute", "for a bit",
         ];
         let mut plain = false;
         loop {
@@ -376,8 +444,8 @@ impl Said<'_> {
             let and = (self.word(k) == "and") as usize;
             let says = |p: &&&str| p.split(' ').enumerate().all(|(i, x)| self.word(k + and + i) == x);
             let own = PLAIN.iter().find(says);
-            let Some(p) = own.or_else(|| WORDS.iter().find(says).filter(|p| and == 0 || p.starts_with("thank"))) else { return (k, plain) };
-            plain |= own.is_some();
+            let Some(p) = own.or_else(|| WORDS.iter().find(says).filter(|p| and == 0 || p.starts_with("thank") || p.ends_with("bye"))) else { return (k, plain) };
+            plain |= own.is_some() || p.starts_with("thank") || matches!(*p, "bye" | "goodbye" | "cheers");
             k += and + p.split(' ').count();
         }
     }
@@ -385,24 +453,31 @@ impl Said<'_> {
     /// Where "stop drawing", clear after `first` words, ends. A false stop loses the talk after it, a late one only
     /// waits: whatever is not plainly a break makes the whole sentence one order, judged at its end ("stop drawing so
     /// many boxes"). `ends`: nothing more comes in the sentence.
-    fn stop_end(&self, first: usize, ends: bool) -> (usize, Next) {
+    fn stop_end(&self, first: usize, sure: phrase::Stop, ends: bool) -> (usize, Next) {
         let n = self.w.len();
         // "Robin stopped drawing" is an order only as a whole.
-        let told = (self.skip..first).any(|i| matches!(self.word(i).as_str(), "stopped" | "stops" | "stopping"));
+        let told = (self.skip..first).any(|i| matches!(self.word(i), "stopped" | "stops" | "stopping"));
         if first == n || told {
             return (first, Next::Open);
         }
-        // "Stop drawing, we have enough". Not "finish the diagram, we need the queue in it".
-        let bare = self.comma(first) && is_speaker(&self.word(first)) && n > first + 1 && (self.skip..first).any(|i| self.word(i) == "stop");
-        if self.speakers(first) || bare {
-            return (first, Next::Other);
+        // "Stop drawing, I want boxes instead" is about how to draw: that shows only when the clause is known.
+        let about = |k: usize| phrase::about_drawing(&self.n[k..]) || self.names_shape(k);
+        let next = if ends || n >= first + TALK_WORDS { Next::Other } else { Next::Maybe };
+        let plain = sure == phrase::Stop::Plain;
+        // "Stop drawing, we have enough". "Finish the diagram, we need the queue in it" is for the model to tell.
+        let goes_on = self.speakers(first)
+            || plain && n > first + 1 && is_speaker(self.word(first))
+            || plain && (matches!(self.word(first), "because" | "since") || self.comma(first) && phrase::clause(&self.n, first));
+        if goes_on {
+            return (first, if about(first) { Next::Open } else { next });
         }
-        let (m, plain) = self.closing(first);
+        let (m, closed) = self.closing(first);
         if m == first {
             return (first, Next::Open);
         }
-        let k = (first..=m).rev().find(|&k| matches!(self.clear(k), Some(Clear::Stop))).unwrap_or(first);
-        let more = m < n && self.second(m) != Some(true) && (plain || self.comma(m) || self.speakers(m) || self.opens(m));
+        let k = (first..=m).rev().find(|&k| matches!(self.clear(k), Some(Clear::Stop(_)))).unwrap_or(first);
+        let clause = self.comma(m) || self.speakers(m) || m + 1 < n && is_speaker(self.word(m)) || phrase::clause(&self.n, m);
+        let more = m < n && self.second(m) != Some(true) && (closed || clause && !about(m));
         (k, if more || m == n && ends { Next::Other } else if m == n { Next::Maybe } else { Next::Open })
     }
 
@@ -434,7 +509,7 @@ impl Said<'_> {
         // Nobody gives a command this long: it is the explanation.
         let (k, _, order) = found?;
         let long = n >= LONG_ORDER && k < n && matches!(order, Clear::Start { full: true, .. }) && self.word(k - 1) != "it";
-        let start = (self.skip..k).any(|i| matches!(self.word(i).as_str(), "start" | "mode"));
+        let start = (self.skip..k).any(|i| matches!(self.word(i), "start" | "mode"));
         Some((k, if long && start { Next::Other } else { Next::Open }, order))
     }
 
@@ -444,14 +519,18 @@ impl Said<'_> {
         let (next, then) = (self.word(k), self.word(k + 1));
         let more = k + 1 < n;
         if topic {
-            return if more && (new_clause(&next, &then, true) || next == "while") { Next::Other } else { Next::Open };
+            return if more && (new_clause(next, then, true) || next == "while" || phrase::clause(&self.n, k)) { Next::Other } else { Next::Open };
+        }
+        // "Draw along" + "while I explain".
+        if matches!(next, "while" | "as") && (n < k + 3 && !ends || (k + 2..=k + 3).any(|j| self.clear(j).is_some())) {
+            return Next::Open;
         }
         // "Please", or a topic: the phrase goes on.
-        if self.clear(k + 1).is_some() || matches!(next.as_str(), "of" | "about" | "for" | "on") {
+        if matches!(self.clear(k + 1), Some(Clear::Start { full: true, .. })) || matches!(next, "of" | "about" | "for" | "on") {
             return Next::Open;
         }
         // "Start drawing the checkout" names what to draw.
-        let bare = self.word(k - 1) == "drawing" && matches!(next.as_str(), "the" | "a" | "an" | "our" | "my" | "this" | "these" | "those" | "each" | "every");
+        let bare = self.word(k - 1) == "drawing" && matches!(next, "the" | "a" | "an" | "our" | "my" | "this" | "these" | "those" | "each" | "every");
         if self.comma(k) || !bare && self.opens(k) {
             return if more { Next::Other } else { Next::Open };
         }
@@ -474,10 +553,10 @@ impl Said<'_> {
             None if !over && !last => return (k, Next::Maybe),
             _ => {}
         }
-        if self.clause(k) {
+        if self.clause(k) && next != "so" {
             return (k, Next::Other);
         }
-        let told = |from: usize| (from..n).filter(|&i| !matches!(self.word(i).as_str(), "the" | "a" | "an" | "our" | "")).count();
+        let told = |from: usize| (from..n).filter(|&i| !matches!(self.word(i), "the" | "a" | "an" | "our" | "")).count();
         if next == "and" {
             // "The gateway and the orders database": as many of the words as name other shapes.
             let more = |m: &usize| match self.clear(*m) {
@@ -509,6 +588,10 @@ impl Said<'_> {
             }
             return (k, if over || last || told(k) >= 2 { Next::Other } else { Next::Maybe });
         }
+        // "For the new people", "so everybody sees it": why, which belongs to it.
+        if matches!(next, "for" | "so") && (over || last) && n <= k + PURPOSE_WORDS {
+            return (n, Next::Other);
+        }
         let short = over && n >= k + 2 && !self.joins(k);
         (k, if short || n >= k + TALK_WORDS { Next::Other } else { Next::Open })
     }
@@ -529,20 +612,83 @@ fn next_order(text: &str, v: &View, window: bool, last: bool) -> Option<Order> {
         let sp = spans(s);
         let robin = |w: &(usize, usize)| matches!(normalize(&s[w.0..w.1]).as_str(), "robin" | "robyn");
         // Where it starts, and how many of its words come before the order itself.
-        if find_wake(s).is_some() {
+        let person = v.drawing && about_person(s);
+        if find_wake(s).is_some() && !person {
             return order_from(text, &all, i, (Kind::Named, a, sp.iter().position(robin).map_or(0, |p| p + 1)), v, last);
         }
         if window && i == 0 {
             return order_from(text, &all, i, (Kind::Named, a, 0), v, last);
         }
-        if !v.drawing {
-            return None;
-        }
-        let inside = (1..sp.len()).filter(|&p| robin(&sp[p]) && may_order(s, &sp, p));
-        inside.map(|p| (Kind::Inside, a + sp[p].0, 1)).find_map(|at| order_from(text, &all, i, at, v, last)).or_else(|| {
-            (v.follow && point::asked(&normalize(s), &v.names).is_some()).then(|| order_from(text, &all, i, (Kind::Unnamed, a, 0), v, last))?
+        let inside = |p: usize| {
+            // "Um so Robin": the words before the name are no talk.
+            let lead = phrase::is_lead(&words_of(&s[..sp[p].0])) && (!v.drawing || may_begin(&words_of(&s[sp[p].1..])));
+            let at = if lead { (if v.drawing { Kind::Inside } else { Kind::Named }, a, p + 1) } else { (Kind::Inside, a + sp[p].0, 1) };
+            (lead || may_order(s, &sp, p, v)).then(|| order_from(text, &all, i, at, v, last))?
+        };
+        let named = (1..sp.len()).filter(|&p| robin(&sp[p])).find_map(|p| name_last(text, a, b, &sp, p, v, last).or_else(|| inside(p)));
+        named.or_else(|| {
+            (v.drawing && v.follow && point::asked(&normalize(s), &v.names).is_some()).then(|| order_from(text, &all, i, (Kind::Unnamed, a, 0), v, last))?
         })
     })
+}
+
+/// "Stop drawing, Robin.": the sentence `text[a..b]` is an order that ends with the name, the word `sp[p]`.
+fn name_last(text: &str, a: usize, b: usize, sp: &[(usize, usize)], p: usize, v: &View, last: bool) -> Option<Order> {
+    let s = &text[a..b];
+    let raw = |k: usize| &s[sp[k].0..sp[k].1];
+    let rest = words_of(&s[sp[p].1..]);
+    let ends = rest.is_empty() || raw(p).ends_with([',', ';', ':']);
+    // "For Robin", "Mara and Robin": a part of the sentence. "… robin point at": the name belongs to what follows.
+    if phrase::takes(&normalize(raw(p - 1))) && !raw(p - 1).ends_with(',') || !ends && may_begin(&rest) {
+        return None;
+    }
+    // From the start of the sentence, or after a comma: "the team will stop drawing Robin" is for the model to tell.
+    let from = (p.saturating_sub(INSIDE_WORDS)..p).filter(|&k| k == 0 || raw(k - 1).ends_with([',', ';', ':']));
+    let after = Said::new(&s[sp[p].1..], 0, Kind::Named, v);
+    let goes_on = ends || after.closing(0).0 > 0 || after.speakers(0) || after.n.len() > 1 && is_speaker(after.word(0)) || phrase::clause(&words_of(&s[sp[p].0..]), 1);
+    let (k, said) = from.into_iter().find_map(|k| {
+        let mut w = words_of(&s[sp[k].0..sp[p - 1].1]);
+        while w.len() > 2 && matches!(w[w.len() - 1].as_str(), "please" | "now" | "here" | "thanks") {
+            w.pop();
+        }
+        let quoted = k > 0 && words_of(&s[sp[k.saturating_sub(3)].0..sp[k - 1].1]).iter().any(|x| matches!(x.as_str(), "say" | "says" | "said" | "saying" | "tell" | "told"));
+        let order = clear(&w, if v.drawing { Kind::Inside } else { Kind::Named }, v).filter(|_| !quoted && w.len() > 1)?;
+        let ok = match order {
+            Clear::Start { full, .. } => k == 0 && (ends || full && goes_on),
+            _ => goes_on,
+        };
+        ok.then(|| Some((k, in_known_words(&order, &w, v)?)))?
+    })?;
+    let follows = !rest.is_empty() || !text[b..].trim().is_empty();
+    let state = if follows || last { State::Over } else { State::Whole };
+    Some(Order { start: a + sp[k].0, end: a + sp[p].1, apart: a + sp[k].0 > 0, inside: false, slow: false, state, say: Some(said) })
+}
+
+/// The order `w` as the engine knows it.
+fn in_known_words(order: &Clear, w: &[String], v: &View) -> Option<String> {
+    let said = match order {
+        Clear::Stop(_) => "stop drawing.".into(),
+        Clear::Start { .. } => phrase::start(w).unwrap_or_else(|| w[phrase::leads(w)..].join(" ")),
+        Clear::Point(at) => format!("point at the {}", at.iter().map(|&i| v.names.shapes[i].as_str()).collect::<Vec<_>>().join(" and the ")),
+    };
+    Some(format!("Robin, {said}")).filter(|s| !matches!(order, Clear::Point(at) if point::asked(&normalize(&s[7..]), &v.names).as_ref() != Some(at)))
+}
+
+/// The order `said[..k]` in words the engine knows, when it does not know them as they are.
+fn known(said: &Said, k: usize, v: &View) -> Option<String> {
+    if said.kind == Kind::Unnamed || said.skip == 0 {
+        return None;
+    }
+    let raw = &said.text[..said.w[k - 1].1];
+    let heard = find_wake(raw);
+    // With what may follow it: "point at the gateway so everybody sees it".
+    let (order, w) = (said.skip + 1..=k).rev().find_map(|m| Some((said.clear(m)?, said.cmd(m))))?;
+    let same = heard.is_some_and(|h| match &order {
+        Clear::Stop(_) => trigger::parse(&h) == Some(DiagramCmd::Stop),
+        Clear::Start { .. } => trigger::parse(&h).is_some() || trigger::first_order(&h).is_some(),
+        Clear::Point(at) => point::asked(point::misheard(&h, &v.names).as_deref().unwrap_or(&h), &v.names).as_ref() == Some(at),
+    });
+    if same { None } else { in_known_words(&order, w, v) }
 }
 
 /// The order that starts in the sentence `all[i]`, if it is one.
@@ -555,15 +701,27 @@ fn order_from(text: &str, all: &[(usize, usize)], i: usize, (kind, start, skip):
         e += 1;
     }
     let end = all[e].1;
-    let said = Said { text: &text[start..end], w: spans(&text[start..end]), skip, kind, v };
+    let said = Said::new(&text[start..end], skip, kind, v);
     let n = said.w.len();
     let follows = text[end..].split_whitespace().count();
     let over = follows >= 2 || last && follows >= 1;
     let newest = e + 1 == all.len();
     let found = said.end(over, last);
-    let apart = start > 0 && (kind != Kind::Named || e > i);
+    // What names Robin before it is talk about somebody.
+    let apart = start > 0 && (kind != Kind::Named || e > i || find_wake(&text[..start]).is_some());
     let slow = v.drawing && wants_more(&cmd(e));
-    let at = |end: usize, state: State| Some(Order { start, end, apart, inside: kind == Kind::Inside, slow, state });
+    // Only words that are nothing but the order are said in another way: "stop drawing so many boxes" stays as it is.
+    let whole = |k: usize| found.as_ref().is_some_and(|f| f.0 == k && f.1 != Next::One);
+    let at = |end: usize, state: State| {
+        let k = said.w.iter().take_while(|w| start + w.1 <= end).count();
+        let say = if state == State::Growing && !last || k <= skip || !whole(k) { None } else { known(&said, k, v) };
+        // Nothing more comes, and the engine would not know the words as they are.
+        let state = if last && say.is_some() { State::Over } else { state };
+        // "The queue is slow, Robin, uh stop drawing": in other words the order goes alone, so the talk is a part of its own.
+        let talk = say.is_some() && skip > 1 && !phrase::is_lead(&said.n[..skip - 1]);
+        let start = if talk { start + said.w[skip - 1].0 } else { start };
+        Some(Order { start, end, apart: apart || talk, inside: kind == Kind::Inside, slow, state, say })
+    };
     // How it stands when only a pause can end it.
     let open = if goes_on(e) { State::Growing } else { State::Whole };
     match &found {
@@ -576,7 +734,7 @@ fn order_from(text: &str, all: &[(usize, usize)], i: usize, (kind, start, skip):
         None if kind == Kind::Inside && (last || !newest || n > INSIDE_WORDS) => return None,
         None if kind == Kind::Inside => return at(end, State::Growing),
         // "Robin finish the diagram by Friday": about somebody.
-        Some((k, _, Clear::Stop)) if kind == Kind::Inside && *k < n => return None,
+        Some((k, _, Clear::Stop(_))) if kind == Kind::Inside && *k < n => return None,
         Some((k, Next::Open, _)) if kind == Kind::Inside && *k < n => return at(start + said.w[k - 1].1, if over || last { State::Over } else { open }),
         _ => {}
     }
@@ -756,11 +914,18 @@ impl Splitter {
         let mut to = order.start;
         if over {
             if !ran {
-                give(o, &rest[if order.apart { order.start } else { 0 }..order.end]);
+                let own = &rest[if order.apart { order.start } else { 0 }..order.end];
+                match &order.say {
+                    // The talk before it in the same part goes with it.
+                    Some(say) if !order.apart => give(o, &format!("{} {say}", &rest[..order.start])),
+                    Some(say) => give(o, say),
+                    None => give(o, own),
+                }
                 o.ran.push(key);
             }
             to = order.end;
             // What the order changed counts for the words after it.
+            let said = order.say.as_deref().unwrap_or(said);
             let first = said.split_once(char::is_whitespace).map_or("", |x| x.1);
             match find_wake(said).as_deref().or(Some(normalize(first).as_str())).and_then(trigger::parse) {
                 Some(DiagramCmd::Stop) => o.view.drawing = false,
@@ -789,7 +954,11 @@ impl Splitter {
             o.due = None;
             if let Some(order) = self.order(&o).filter(|x| x.state == State::Whole) {
                 let from = if order.apart { order.start } else { 0 };
-                let text = Self::rest(&o)[from..order.end].trim().to_string();
+                let text = match &order.say {
+                    Some(say) => format!("{} {say}", &Self::rest(&o)[from..order.start]),
+                    None => Self::rest(&o)[from..order.end].to_string(),
+                };
+                let text = text.trim().to_string();
                 if takes(&Transcript { utterance: if order.apart { o.number + 1 } else { o.number }, text, is_final: true, ..o.last.clone() }) {
                     self.cut(&mut o, &order, &mut parts);
                 }
@@ -853,6 +1022,8 @@ mod tests {
         /// Talk handed to the model, and orders carried out ("ring <label>" or the request), in order.
         talk: Vec<String>,
         orders: Vec<String>,
+        /// The talk that may hold a request.
+        maybe: Vec<String>,
         outs: Vec<Out>,
         /// The most parts that came of one text.
         most: usize,
@@ -864,11 +1035,14 @@ mod tests {
                 AppEntry::new("/System/Applications/Notes.app".into(), Some("com.apple.Notes")),
             ]));
             let names = Names { shapes: shapes.iter().map(|s| s.to_string()).collect(), others: vec![] };
-            Rig { split: Splitter::default(), engine, tracker: Tracker::new(), names, drawing: true, talk: vec![], orders: vec![], outs: vec![], most: 0 }
+            Rig { split: Splitter::default(), engine, tracker: Tracker::new(), names, drawing: true, talk: vec![], orders: vec![], maybe: vec![], outs: vec![], most: 0 }
         }
 
         fn pieces(&mut self, p: Vec<Piece>) {
             for p in p {
+                if p.maybe {
+                    self.maybe.push(p.text.clone());
+                }
                 if p.request { self.orders.push(p.text) } else { self.talk.push(p.text) }
             }
         }
@@ -1555,10 +1729,11 @@ mod tests {
         r.outs.iter().any(|o| matches!(o, Out::Send(Outgoing::Card { text, .. }) if text == crate::engine::SAY_AGAIN))
     }
 
-    /// Many ways to say it, one partial for every word. `|` is where an order ends and the talk goes on.
+    /// Many ways to say it, one partial for every word. `|` is where an order ends and the talk goes on, `^` where it
+    /// begins when that is not at the name. `Model`: talk that goes on marked as maybe a request.
     #[test]
     fn varied_sentences_do_what_was_meant() {
-        enum Want { Stops, Starts, Rings, Asks, Talk, Nothing }
+        enum Want { Stops, Starts, Rings, Asks, Model, Talk, Nothing }
         use Want::*;
         let table: &[(bool, Want, &str)] = &[
             // The drawing ends.
@@ -1599,7 +1774,7 @@ mod tests {
             (false, Starts, "Robin, start a diagram| so the shop sends orders to the queue."),
             (false, Starts, "robin start a diagram| the shop sends orders to the queue every night"),
             (false, Starts, "Robin, make a diagram,| first the shop sends orders to the queue."),
-            (false, Starts, "robin make a diagram| here the shop sends orders to the queue"),
+            (false, Starts, "robin make a diagram here| the shop sends orders to the queue"),
             (false, Starts, "Robin, start drawing| and customers place orders in the shop."),
             (false, Starts, "robin drawing mode| it all begins with the shop and the queue"),
             (false, Starts, "Robin, can you start a diagram please,| I want to show you the shop."),
@@ -1630,26 +1805,118 @@ mod tests {
             (true, Asks, "Robin, kindly remove the audit log.| It is slow today."),
             (true, Asks, "Robin, there should be an arrow from the shop to shipping.| It is slow today."),
             (true, Asks, "Robin, we also need a node called Shipping.| It is slow today."),
+            // Politeness and fillers before a stop, and a goodbye, a reason or the name after it.
+            (true, Stops, "The queue feeds the workers. ^um Robin, uh stop drawing.| Next is hiring."),
+            (true, Stops, "^okay so robin please stop the diagram"),
+            (true, Stops, "^Robin, I think we are done with the drawing,| yeah. Next is hiring."),
+            (true, Stops, "^robin alright that's enough you can end the diagram now"),
+            (true, Stops, "^Robin, would you kindly finish the diagram| and thanks to everyone who came."),
+            (true, Stops, "^robin stop drawing| i will send the picture around tonight"),
+            (true, Stops, "^Robin, stop drawing| because we are out of time for today."),
+            (true, Stops, "^robin we're done with the diagram| we'll go on after the break"),
+            (true, Asks, "Robin, finish the diagram, we will pick it up again on Monday."),
+            (true, Stops, "the queue feeds the workers ^robin we are done drawing| thanks a lot everyone"),
+            (true, Stops, "^Robin, you should stop drawing now.| Bye everybody, see you soon."),
+            (true, Stops, "^Please stop the diagram, Robin.| Next is hiring."),
+            (true, Model, "the queue feeds the workers stop drawing robin thank you"),
+            (true, Stops, "^I think we're done with the diagram, Robin.| Next is hiring."),
+            (true, Stops, "^Robin, that's it for the drawing.| Next is hiring."),
+            // Near it, but not over.
+            (true, Asks, "Robin, um stop drawing the arrows twice.| The queue feeds the workers."),
+            (true, Asks, "Robin, please stop drawing, I want boxes instead of circles.| The queue feeds the workers."),
+            (true, Asks, "Robin, finish the diagram, we need the refunds in it.| The queue feeds the workers."),
+            (true, Asks, "robin stop drawing because the arrows point the wrong way"),
+            (true, Talk, "I hope we never stop drawing, Robin is good at it. The queue feeds the workers."),
+            (true, Talk, "so mara asked when we stop drawing robin and nobody knew the answer"),
+            (true, Stops, "^Robin, switch the drawing off.| Next is hiring."),
+            (true, Stops, "^End the diagram please, Robin,| we need the room."),
+            (true, Stops, "^Robin, that's enough drawing.| Next is hiring."),
+            // For the model to tell: an order in the middle of talk, or talk about somebody.
+            (true, Model, "the shop takes the card first robin paint the audit log red and the queue is full by noon"),
+            (true, Model, "and then there is the refund part robin add a box called refunds and then the shop sends the money back"),
+            (true, Model, "The shop takes the card first Robin remove the audit log. It is slow today."),
+            (true, Model, "I guess that will do for the picture, Robin, we have what we need."),
+            (true, Asks, "^Connect the shop to the audit log, Robin. It is slow today."),
+            (true, Model, "mara said robin add the numbers up and send them to me"),
+            (true, Model, "yesterday mara and robin draw on the wall all day and it looks good"),
+            (true, Model, "We asked Robin to rename the audit log. The queue feeds the workers."),
+            (true, Model, "then robin put the kettle on and we all had tea"),
+            (true, Asks, "robin rename the audit log to history the workers read it at night"),
+            // The name last.
+            (true, Rings, "^Highlight the payment gateway, Robin.| It is slow today."),
+            (true, Rings, "^point at the payment gateway robin| it is slow today and nobody knows why"),
+            (false, Starts, "^Start drawing, Robin.| The shop sends orders to the queue."),
+            (false, Starts, "^please make a diagram robin| the shop sends orders to the queue"),
+            (true, Asks, "^Add a box for Robin. The queue feeds the workers."),
+            (true, Talk, "We should point at the problem with Robin. The queue feeds the workers."),
+            // A start that goes straight on with the talk.
+            (false, Starts, "^okay so robin can you make a diagram for us| the shop sends orders to the queue"),
+            (false, Starts, "^Robin, please create a flowchart for this.| The shop sends orders to the queue."),
+            (false, Starts, "^robin let's do a diagram| we have a shop and a queue and some workers"),
+            (false, Starts, "^um robin draw one diagram| there are three shops and they share a queue"),
+            (false, Starts, "^Robin, create a new diagram,| orders come in all day and the queue holds them."),
+            (false, Nothing, "Robin, create a diagram export for Mara. She needs it on Tuesday."),
+            (false, Nothing, "Mara and Robin make a diagram every Friday. It takes them an hour."),
+            (false, Starts, "^Robin, could you maybe sketch us a small picture of the checkout.| The shop sends orders to the queue."),
+            (false, Starts, "^robin we need a system diagram here"),
+            (false, Starts, "^Robin, let's get a flowchart going.| The shop sends orders to the queue."),
+            (false, Starts, "^Sketch the refund flow for us, Robin.| The shop sends orders to the queue."),
+            (false, Nothing, "Robin, put a picture of the team on the last slide. It is for Tuesday."),
+            (false, Nothing, "Robin, make a drawing file for Mara in the shared folder. She needs it."),
+            (false, Nothing, "Robin, do not start a diagram yet. We wait for Mara."),
+            (false, Nothing, "Did you make a diagram yesterday, Robin? Mara asked for it."),
+            (false, Nothing, "We need to talk about the drawing with Robin. It is late."),
+            (false, Starts, "^Robin, it's time to draw.| We have three regions."),
+            (false, Starts, "^robin we're ready to start the diagram| we have three regions"),
+            (false, Starts, "^Robin, pull up a blank canvas.| We have three regions."),
+            (false, Starts, "^Robin, switch the drawing on please.| We have three regions."),
+            (false, Starts, "^Robin, would you mind drawing this?| We have three regions."),
+            (false, Starts, "^robin i need you to draw along while i explain| we have three regions"),
+            (false, Starts, "^We want a diagram of this, Robin.| We have three regions."),
+            (false, Starts, "^Robin, turn this into a flowchart.| We have three regions."),
+            (false, Nothing, "Robin, get the diagram from Mara. She has it."),
+            (false, Nothing, "Robin, open the drawing from Tuesday. Mara wants to see it."),
+            (false, Nothing, "Robin, get a picture of the lunch menu. Mara is hungry."),
+            (false, Nothing, "Robin, make the diagram bigger. Mara can not read it."),
+            // Somebody called Robin.
+            (true, Model, "Robin is on holiday until Monday. The queue feeds the workers."),
+            (true, Model, "robin will add the numbers later and the queue feeds the workers"),
+            (true, Model, "Robin from support reads the audit log every morning. The queue feeds the workers."),
+            (true, Model, "Robin has a better picture of the shop than me. The queue feeds the workers."),
+            (true, Model, "robin owns the audit log and mara owns the queue"),
+            (true, Asks, "Robin, is the shop on the left?| It is slow today."),
+            // A shape, with a filler in its name, or a word to the room after it.
+            (true, Rings, "^Robin, highlight the um payment gateway.| It is slow today."),
+            (true, Rings, "^robin point to the payment gateway| and tell me if that is the slow one"),
+            (true, Rings, "It is charged there. ^Robin, show us where the payment gateway is.| It is slow today."),
+            (true, Rings, "^so robin uh point at the uh payment gateway| this is where the card is charged"),
+            (true, Asks, "Robin, highlight the payment gateway and tell us what it does.| It is slow today."),
+            (true, Rings, "^Robin, put a ring around the audit log.| It is slow today."),
+            (true, Rings, "^Robin, highlight the gateway so everybody can see it.| It is slow today."),
+            (true, Rings, "^robin which one is the audit log| because we talked about it before"),
+            (true, Asks, "Robin, point at the audit log, sorry, the payment gateway.| It is slow today."),
             // Not the exact name of a shape.
             (true, Talk, "We are going to have the payment gateway checked. It is slow today."),
         ];
         let mut wrong = vec![];
         for (drawing, want, line) in table {
-            let said = line.replace('|', "");
+            let said = line.replace(['|', '^'], "");
             let r = heard(*drawing, &said);
             let (order, rest) = line.split_once('|').unwrap_or((line, ""));
             // What comes before "Robin" in it is talk too.
             let before = order.to_lowercase().rfind("robin").filter(|_| matches!(want, Stops | Rings | Asks)).map_or("", |p| order[..p].trim());
+            let (before, order) = order.split_once('^').map_or((before, order), |(a, b)| (a.trim(), b));
             let talk = |rest: &str| format!("{before} {}", rest.trim()).trim().to_string();
             let orders: Vec<&str> = r.orders.iter().map(String::as_str).collect();
             let ok = match want {
                 Stops => orders == ["stop"] && r.talk() == talk(""),
-                Starts => orders == ["start"] && r.talk() == rest.trim() && r.drawing,
-                Rings => orders == ["ring Payment Gateway"] && r.talk() == talk(rest),
+                Starts => orders.first().is_some_and(|o| o.starts_with("start")) && r.talk() == rest.trim() && r.drawing,
+                Rings => matches!(orders[..], [o] if o.strip_prefix("ring ").is_some_and(|l| normalize(order).contains(normalize(l).split(' ').next_back().unwrap()))) && r.talk() == talk(rest),
                 Asks => {
                     let whole = normalize(order);
-                    orders == [whole.trim_start_matches("robin ")] && r.talk() == rest.trim() && r.drawing
+                    orders == [whole.trim_start_matches("robin ")] && r.talk() == talk(rest) && r.drawing
                 }
+                Model => orders.is_empty() && r.talk() == said && r.maybe.iter().any(|m| normalize(m).contains("robin")),
                 Talk => orders.is_empty() && r.talk() == said,
                 Nothing => {
                     let mut alone = Rig::off().engine;
@@ -1852,10 +2119,12 @@ mod tests {
             "stop drawing", "finish the diagram", "point at the", "highlight", "point at the gateway", "show me the audit log", "going to have the",
             "start a diagram", "start a diagram of", "start drawing", "add a box", "add a box called", "connect the gateway", "rename the queue to",
             "make it red", "clear the board", "open Notes", "quit Notes", "yes", "approve it", "restart yourself", "send it", "stop", "undo that",
+            "we can wrap this up", "we're done with the diagram", "show me where", "put a ring around the gateway", "make a diagram for us",
         ];
         const REST: &[&str] = &[
             "the gateway", "audit log", "orders database", "the", "and", "and then", "so", "then", "um", "uh", "please", "thank you", "we are done", "called",
             "to", "with", "it calls the queue", "now we", "that's all", "every day", "twenty three", "$1,250", "in red", "say", "Dana and", "because", "-", "...",
+            "so everybody can see it", "is on leave", "from support", "here", "sorry",
         ];
         let mut out = plain.to_vec();
         for _ in 0..1 + d.below(4) {
@@ -1978,6 +2247,17 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong[..wrong.len().min(8)].join("\n"));
+    }
+
+    #[test]
+    fn talk_before_the_name_is_kept_when_the_order_is_put_in_other_words() {
+        for text in ["the ledger feeds the report, Robin, uh point at the gateway.", "the ledger feeds the report okay Robin, uh point at the gateway we go on ..., Robin uh uh Robin"] {
+            let mut r = Rig::new(&["Payment Gateway"]);
+            r.say(0.0, 1, text, true, Some(0.0));
+            r.wait(20_000.0);
+            assert_eq!(r.talk().matches("ledger feeds the report").count(), 1, "{text}: {}", r.talk());
+            assert!(r.orders.contains(&"ring Payment Gateway".to_string()), "{text}: {:?}", r.orders);
+        }
     }
 
     #[test]

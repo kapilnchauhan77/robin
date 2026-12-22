@@ -184,6 +184,15 @@ pub fn is_exit(norm: &str) -> bool {
     VERBS.iter().any(|v| s.strip_prefix(v).and_then(|r| r.strip_prefix(' ')).is_some_and(|r| THINGS.contains(&r)))
 }
 
+/// Words on -s that begin something said to Robin: "that's enough", "let's stop", "notes", "coins at the gateway".
+pub fn is_known_s(w: &str) -> bool {
+    const KNOWN: &[&str] = &[
+        "lets", "thats", "whats", "wheres", "heres", "theres", "whos", "hows", "this", "always", "thanks", "perhaps", "coins", "starts", "stops", "boxes", "arrows",
+        "lines", "labels", "notes", "shapes", "nodes", "messages", "settings", "photos", "maps", "slides", "sometimes",
+    ];
+    KNOWN.contains(&w)
+}
+
 /// While drawing: words that clear the board ("Robin, clear the board", "Robin, clear it", "Robin, clear").
 pub fn is_board_clear(norm: &str) -> bool {
     let s = strip_fillers(norm, true).join(" ");

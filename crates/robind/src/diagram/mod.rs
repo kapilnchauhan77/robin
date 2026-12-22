@@ -8,13 +8,14 @@
 pub mod board;
 pub mod graph;
 mod align;
+pub mod phrase;
 pub mod point;
 pub mod session;
 pub mod split;
 pub mod trigger;
 
 use crate::apps::normalize;
-use crate::attention::{find_wake, split_wake, talk_before_name};
+use crate::attention::{about_person, find_wake, split_wake, talk_before_name};
 use crate::audit;
 use crate::engine::Out;
 use crate::ipc::{Outgoing, PresenceState, Transcript};
@@ -176,6 +177,18 @@ pub struct Piece {
     pub words: usize,
     /// Said to Robin directly: the model must do exactly this.
     pub request: bool,
+    /// Talk with Robin's name in it: a part of it may be meant for Robin. The model tells.
+    pub maybe: bool,
+    /// The model may end the drawing over this: it can be for Robin, and speaks of an end (`phrase::asks_end`).
+    pub may_end: bool,
+}
+
+impl Piece {
+    fn new(text: String, speech_end: Option<f64>, request: bool) -> Piece {
+        let maybe = !request && norm_words(&text).iter().any(|w| phrase::is_name(w));
+        let may_end = (request || maybe) && phrase::asks_end(&text, maybe);
+        Piece { words: text.split_whitespace().count(), text, speech_end, request, maybe, may_end }
+    }
 }
 
 /// Quiet after speech that ends a piece.
@@ -200,6 +213,9 @@ pub const LONG_WORDS: usize = 30;
 const HOLD_BACK_WORDS: usize = 5;
 /// A finished sentence this long is sent while the speaker goes on.
 const SENTENCE_WORDS: usize = 8;
+/// So many words after Robin's name, and before it, go to the model in one piece: they may be a request.
+const NAME_WORDS: usize = 15;
+const BEFORE_NAME: usize = 8;
 
 #[derive(Debug)]
 struct Heard {
@@ -217,12 +233,18 @@ struct Heard {
 /// How many words of an unfinished text can go now: up to its last finished sentence, or a long stretch without one.
 pub fn settled_words(rest: &str) -> Option<usize> {
     let w: Vec<&str> = rest.split_whitespace().collect();
-    let limit = w.len().checked_sub(HOLD_BACK_WORDS)?;
+    let mut limit = w.len().checked_sub(HOLD_BACK_WORDS)?;
+    // What is said to or about Robin is not cut in two while it is being said.
+    if let Some(i) = w[..limit].iter().rposition(|x| phrase::is_name(&normalize(x))) {
+        if limit < i + NAME_WORDS && !w[i..limit].iter().any(|x| ends_sentence(x)) {
+            limit = i.saturating_sub(BEFORE_NAME);
+        }
+    }
     if let Some(n) = (SENTENCE_WORDS..=limit).rev().find(|&n| ends_sentence(w[n - 1])) {
         return Some(n);
     }
     // No sentence end: stop on a word that can end a phrase, when one is near.
-    (w.len() >= LONG_WORDS).then(|| (limit - HOLD_BACK_WORDS..=limit).rev().find(|&n| !ends_open(w[n - 1])).unwrap_or(limit))
+    (w.len() >= LONG_WORDS && limit >= SENTENCE_WORDS).then(|| (limit - HOLD_BACK_WORDS..=limit).rev().find(|&n| !ends_open(w[n - 1])).unwrap_or(limit))
 }
 
 /// Turns transcript messages into pieces. Utterances for Robin (wake word, or a command the engine ran) are never
@@ -310,7 +332,7 @@ impl Tracker {
         self.buf_first_end = None;
         self.voice = None;
         self.sent_words += words;
-        Some(Piece { text, speech_end, words, request: false })
+        Some(Piece::new(text, speech_end, false))
     }
 
     /// The current utterance ended: the rest of its text joins the buffer.
@@ -399,7 +421,7 @@ impl Tracker {
         let was_robin = h.robin;
         // Follows the latest text: "Robin" alone, then "Robin said the API is slow", is talk. `robin` (the engine's
         // view) stays true once the engine acted on the utterance.
-        h.robin = robin || find_wake(&t.text).is_some();
+        h.robin = robin || find_wake(&t.text).is_some() && !about_person(&t.text);
         if h.robin && !was_robin {
             // Said to Robin: what was said before goes first, so a request comes after the talk it refers to.
             h.text = t.text.clone();
@@ -464,7 +486,7 @@ impl Tracker {
         let mut out: Vec<Piece> = self.flush().into_iter().collect();
         let text = text.trim();
         if !text.is_empty() {
-            out.push(Piece { text: text.to_string(), speech_end, words: text.split_whitespace().count(), request: true });
+            out.push(Piece::new(text.to_string(), speech_end, true));
         }
         out
     }
@@ -558,8 +580,12 @@ pub fn seed_message(graph: &Graph, recent: &[String]) -> String {
     )
 }
 
+/// Before talk that may hold a request. The system prompt says what to do with it.
+pub const MAYBE: &str = "Heard, may hold a request to you: ";
+
 /// The user message for one turn. `graph_note`: the diagram, when it changed since this session was seeded.
-/// Talk goes as "Heard: …", requests to Robin as "Request: …", in the order they came.
+/// Talk goes as "Heard: …", requests to Robin as "Request: …", in the order they came. Talk with Robin's name in it is
+/// marked, as a part of it may be a request.
 pub fn turn_message(pieces: &[Piece], graph_note: Option<&Graph>, user_notes: &[String]) -> String {
     let mut lines: Vec<String> = Vec::new();
     if let Some(g) = graph_note {
@@ -569,20 +595,22 @@ pub fn turn_message(pieces: &[Piece], graph_note: Option<&Graph>, user_notes: &[
         lines.push(format!("({n})"));
     }
     let mut heard: Vec<&str> = Vec::new();
+    let mut talk = |heard: &mut Vec<&str>, next: Option<String>| {
+        if !heard.is_empty() {
+            lines.push(format!("Heard: {}", std::mem::take(heard).join(" ")));
+        }
+        lines.extend(next);
+    };
     for p in pieces {
         if p.request {
-            if !heard.is_empty() {
-                lines.push(format!("Heard: {}", heard.join(" ")));
-                heard.clear();
-            }
-            lines.push(format!("Request: {}", p.text));
+            talk(&mut heard, Some(format!("Request: {}", p.text)));
+        } else if p.maybe {
+            talk(&mut heard, Some(format!("{MAYBE}{}", p.text)));
         } else {
             heard.push(&p.text);
         }
     }
-    if !heard.is_empty() {
-        lines.push(format!("Heard: {}", heard.join(" ")));
-    }
+    talk(&mut heard, None);
     lines.join("\n")
 }
 
@@ -620,6 +648,8 @@ struct Turn {
     cleared: bool,
     /// The user pointed at something after these words: its highlights are out of date.
     no_mark: bool,
+    /// The model says that the drawing is over.
+    end: bool,
 }
 
 fn ms(a: Option<f64>, b: Option<f64>) -> Value {
@@ -627,6 +657,12 @@ fn ms(a: Option<f64>, b: Option<f64>) -> Value {
 }
 
 impl Turn {
+    /// The model may end the drawing: its words ask for that, and nothing was asked for after them.
+    fn may_end(&self) -> bool {
+        let last = |f: fn(&Piece) -> bool| self.pieces.iter().rposition(f);
+        last(|p| p.may_end).is_some_and(|e| last(|p| p.request).is_none_or(|r| r <= e))
+    }
+
     fn record(&self, now: f64) -> Value {
         json!({
             "t": now, "kind": "diagram_turn", "session": self.sid, "turn": self.n, "speech_end": self.speech_end,
@@ -1024,6 +1060,10 @@ impl Ctl {
                 self.enqueue(pieces).await;
             }
             let Some(st) = self.st.as_mut() else { return };
+            // The user wants to draw: no answer to what was said before this ends it.
+            for p in st.queue.iter_mut().chain(st.turn.iter_mut().flat_map(|t| &mut t.pieces)) {
+                p.may_end = false;
+            }
             // Already drawing. If the page was closed, open it again.
             let url = st.url.clone();
             let closed = self.board.as_ref().is_some_and(|b| b.page_count() == 0);
@@ -1432,7 +1472,7 @@ impl Ctl {
         }
         let pieces = std::mem::take(&mut st.queue);
         let old = std::mem::take(&mut st.before_point);
-        let no_mark = old > 0 && !pieces[old..].iter().any(|p| p.request);
+        let no_mark = old > 0 && !pieces[old..].iter().any(|p| p.request || p.maybe);
         let note = (st.graph.rev != cur.seed_rev).then_some(&st.graph);
         let notes = std::mem::take(&mut st.notes);
         let text = turn_message(&pieces, note, &notes);
@@ -1461,6 +1501,7 @@ impl Ctl {
             failed: None,
             cleared: false,
             no_mark,
+            end: false,
         });
         if let Err(e) = cur.s.send(&text).await {
             eprintln!("robind: diagram session write failed: {e}");
@@ -1596,7 +1637,18 @@ impl Ctl {
                 }
                 st.failures = 0;
                 let (changed, cleared) = (turn.changed, turn.cleared);
+                // Asked again whether it still holds: the user may have said more since.
+                let end = turn.end && turn.may_end() && !cleared && st.stopping.is_none();
                 st.drawing.push(turn);
+                if end {
+                    let later = st.tracker.drain(now);
+                    if !st.queue.iter().chain(&later).any(|p| p.request || p.maybe && phrase::goes_on(&p.text)) {
+                        // As after "stop drawing": what was said before it is drawn, and what came after is for the room.
+                        self.stop("asked", None);
+                        return;
+                    }
+                    self.enqueue_pieces(later);
+                }
                 if !cleared {
                     self.turn_label(now, changed);
                 }
@@ -1766,6 +1818,10 @@ impl Ctl {
             return;
         }
         turn.ops += 1;
+        if op == Op::End {
+            turn.end |= turn.may_end();
+            return;
+        }
         if turn.no_mark && matches!(op, Op::Highlight { .. }) {
             return;
         }
@@ -2133,7 +2189,7 @@ mod tests {
         assert!(k.on_transcript(900.0, &tr(2, "Robin, add a box called Payments.", true, Some(800.0)), false).is_empty());
         assert!(k.tick(10_000.0).is_empty());
         let p = k.request("add a box called payments", Some(800.0));
-        assert_eq!(p, vec![Piece { text: "add a box called payments".into(), speech_end: Some(800.0), words: 5, request: true }]);
+        assert_eq!(p, vec![Piece::new("add a box called payments".into(), Some(800.0), true)]);
         // a command the engine ran (no wake word, follow-up window): flagged by the caller
         assert!(k.on_transcript(6000.0, &tr(3, "Open Notes.", true, Some(5900.0)), true).is_empty());
         assert!(k.tick(20_000.0).is_empty());
@@ -2180,8 +2236,8 @@ mod tests {
         assert!(s.contains(r#""id":"api""#));
         assert!(s.contains("we have an API"));
         assert!(s.ends_with(r#"Reply {"skip":true} now."#));
-        let p = |t: &str| Piece { text: t.into(), speech_end: None, words: 1, request: false };
-        let r = |t: &str| Piece { text: t.into(), speech_end: None, words: 1, request: true };
+        let p = |t: &str| Piece::new(t.into(), None, false);
+        let r = |t: &str| Piece::new(t.into(), None, true);
         assert_eq!(turn_message(&[p("a b"), p("c")], None, &[]), "Heard: a b c");
         assert_eq!(turn_message(&[p("a"), r("add a box called x"), p("c")], None, &[]), "Heard: a\nRequest: add a box called x\nHeard: c");
         assert!(turn_message(&[p("a")], Some(&g), &[]).starts_with("(Diagram now: {"));
@@ -2256,12 +2312,12 @@ mod tests {
     fn turn(pieces: Vec<Piece>) -> Turn {
         Turn {
             sid: 1, n: 1, sent: now_ms(), speech_end: None, pieces, first_token: None, first_op: None, first_rev: None, ops: 0, changed: 0,
-            bad_lines: 0, done: None, drawn: None, failed: None, cleared: false, no_mark: false,
+            bad_lines: 0, done: None, drawn: None, failed: None, cleared: false, no_mark: false, end: false,
         }
     }
 
     fn piece(text: &str, request: bool) -> Piece {
-        Piece { text: text.into(), speech_end: None, words: 1, request }
+        Piece::new(text.into(), None, request)
     }
 
     #[test]
@@ -2402,6 +2458,94 @@ mod tests {
         c.ask_stop().await;
         assert!(c.st.is_none());
         assert_eq!(marks(&mut seen), vec![(PresenceState::Idle, None)]);
+    }
+
+    /// A drawing whose session has the turn `pieces`. Its answers come as the tests send them.
+    fn asked(pieces: Vec<Piece>) -> (Ctl, UnboundedReceiver<Out>) {
+        let codex = crate::codex::Codex::with_backoff(crate::codex::fake::Fake::new().launch(), std::env::temp_dir(), "m", "low", Duration::from_millis(40));
+        let (mut c, seen) = ctl_out();
+        let mut st = Active::new(now_ms(), "u".into(), false);
+        st.cur = Some(Slot {
+            s: Session::spawn_codex(1, codex, mpsc::unbounded_channel().0), ready: true, init_ok: true, started: now_ms(), turns: 1,
+            first_token_ms: vec![], seed_rev: 0, warm_left: 0, first: None,
+        });
+        st.turn = Some(turn(pieces));
+        c.st = Some(st);
+        (c, seen)
+    }
+
+    /// The model answers the turn with `ops`.
+    async fn answer(c: &mut Ctl, sid: u64, ops: &str) {
+        c.on_session(sid, Event::Delta(format!("{ops}\n"))).await;
+        c.on_session(sid, Event::Result { is_error: false, problem: None }).await;
+    }
+
+    const END: &str = r#"{"end":true}"#;
+
+    #[tokio::test]
+    async fn the_model_ends_a_drawing_only_over_words_that_ask_for_it() {
+        for (text, request, ends) in [
+            ("i think we can wrap this up", true, true),
+            ("The cron job reads the ledger. That is all for the picture, Robin, thank you.", false, true),
+            ("add a box called refunds", true, false),
+            ("we are not finished, go on", true, false),
+            ("Robin from support reads the ledger", false, false),
+            // Talk without the name is never a request, whatever it speaks of.
+            ("we can stop drawing now", false, false),
+        ] {
+            let (mut c, _seen) = asked(vec![piece("The ledger feeds the mailer.", false), piece(text, request)]);
+            answer(&mut c, 1, &format!("{}\n{END}", r#"{"node":{"id":"a","label":"Ledger"}}"#)).await;
+            assert_eq!(c.st.is_none(), ends, "{text}");
+            assert_eq!(c.save.graph["nodes"].as_array().map_or(0, Vec::len), 1, "{text}: what was said is drawn");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_end_that_no_longer_holds_does_not_end_the_drawing() {
+        let enough = || vec![piece("that is enough for now", true)];
+        // Asked for something else since, or taken back.
+        for (later, request) in [("add a box called refunds", true), ("wait Robin we have one more part", false)] {
+            let (mut c, _seen) = asked(enough());
+            c.st.as_mut().unwrap().queue.push(piece(later, request));
+            answer(&mut c, 1, END).await;
+            let st = c.st.as_ref().expect(later);
+            assert!(st.turn.iter().flat_map(|t| &t.pieces).chain(&st.queue).any(|p| p.text == later), "{later} goes on to the model");
+        }
+        // Only talk came after it: that is for the room.
+        let (mut c, _seen) = asked(enough());
+        c.st.as_mut().unwrap().queue.push(piece("See you all on Monday.", false));
+        answer(&mut c, 1, END).await;
+        assert!(c.st.is_none());
+        // "Start a diagram" while the model still thinks: the user wants to go on.
+        let (mut c, _seen) = asked(enough());
+        c.start(None).await;
+        answer(&mut c, 1, END).await;
+        assert!(c.st.is_some());
+        // The answer comes from the session of a drawing that is over: the new one stays.
+        let (mut c, _seen) = asked(vec![]);
+        c.st.as_mut().unwrap().turn = Some(turn(enough()));
+        c.on_session(7, Event::Delta(format!("{END}\n"))).await;
+        c.on_session(7, Event::Result { is_error: false, problem: None }).await;
+        assert!(c.st.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_end_counts_once_its_turn_was_answered_not_when_the_session_broke() {
+        let (mut c, _seen) = asked(vec![piece("that is enough for now", true)]);
+        // Something that starts, for the next session.
+        c.cfg.claude = Some("/bin/cat".into());
+        c.on_session(1, Event::Delta(format!("{END}\n"))).await;
+        c.on_session(1, Event::Exited).await;
+        let st = c.st.as_ref().expect("still drawing");
+        let again: Vec<&Piece> = st.queue.iter().chain(st.turn.iter().flat_map(|t| &t.pieces)).collect();
+        assert!(again.iter().any(|p| p.may_end), "the request is asked again on the next session: {again:?}");
+    }
+
+    #[test]
+    fn talk_with_the_name_goes_marked_in_its_place() {
+        let p = [piece("The shop calls the bank.", false), piece("Robin likes it.", false), piece("Then it ships.", false), piece("add a queue", true)];
+        let want = format!("Heard: The shop calls the bank.\n{MAYBE}Robin likes it.\nHeard: Then it ships.\nRequest: add a queue");
+        assert_eq!(turn_message(&p, None, &[]), want);
     }
 
     #[test]

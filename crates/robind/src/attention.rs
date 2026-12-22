@@ -117,7 +117,9 @@ fn tells(rest: &str, wake: &str) -> bool {
         let end = wake.find(['.', '?', '!']).unwrap_or(wake.len());
         wake_with_comma(&wake[..end]) || (wake[end..].starts_with('?') && !ends_in_tag(&wake[..end]))
     };
-    is_room_talk(rest) && !(rest.split_whitespace().next().is_some_and(|w| AUXILIARIES.contains(&w)) && asked())
+    // "Robin we're done": not "Robin were".
+    let we_are = rest.starts_with("were ") && wake.to_lowercase().replace('\u{2019}', "'").contains(" we're ");
+    is_room_talk(rest) && !we_are && !(rest.split_whitespace().next().is_some_and(|w| AUXILIARIES.contains(&w)) && asked())
 }
 
 /// The raw text before the wake sentence, the normalised words after the wake word, and the raw text from the wake
@@ -143,6 +145,29 @@ fn split_any(text: &str) -> Option<(String, String, &str)> {
         }
         (text[..last].trim().to_string(), strip_wake_raw(&text[last..])?, &text[last..])
     })
+}
+
+/// While drawing: the sentence that begins with the name tells about somebody ("Robin is on leave", "Robin from support
+/// reads it", "Robin owns the queue"). With a comma after the name, or a "?", it is said to Robin.
+pub fn about_person(text: &str) -> bool {
+    let Some((_, rest, wake)) = split_any(text) else { return false };
+    let end = wake.find(['.', '?', '!']).unwrap_or(wake.len());
+    if wake_with_comma(&wake[..end]) || wake[end..].starts_with('?') || crate::diagram::trigger::parse(&rest).is_some() {
+        return false;
+    }
+    let mut w = rest.split_whitespace();
+    let (Some(first), Some(next)) = (w.next(), w.next()) else { return false };
+    // "Robin can you", "robin did we": asked.
+    let asks = matches!(next, "you" | "we" | "i" | "it" | "this" | "that" | "the");
+    let is = matches!(
+        first,
+        "is" | "was" | "has" | "had" | "will" | "would" | "does" | "did" | "can" | "could" | "should" | "might" | "may" | "must" | "from" | "and" | "or" | "who"
+            | "with" | "never" | "himself" | "herself"
+    );
+    let asks = asks && !matches!(first, "from" | "and" | "or" | "who" | "with" | "never");
+    // "Robin owns the queue": a verb, as nothing Robin is told to do begins with one that ends like this.
+    let does = first.len() > 3 && first.ends_with('s') && !first.ends_with("ss") && !crate::diagram::trigger::is_known_s(first);
+    is && !asks || does
 }
 
 /// The raw text from the wake sentence on, when the utterance is for Robin.

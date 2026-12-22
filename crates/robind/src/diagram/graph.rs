@@ -91,6 +91,8 @@ pub enum Op {
     Title { label: String },
     /// Exactly these nodes are highlighted afterwards. Empty: no highlight.
     Highlight { ids: Vec<String> },
+    /// The drawing is over. Only a turn that holds such a request may say so (mod.rs).
+    End,
     Skip,
 }
 
@@ -116,6 +118,9 @@ pub fn parse_op(v: &Value) -> Result<Op, String> {
     let obj = v.as_object().ok_or("not an object")?;
     if obj.get("skip").is_some() {
         return Ok(Op::Skip);
+    }
+    if obj.get("end") == Some(&Value::Bool(true)) {
+        return Ok(Op::End);
     }
     if let Some(n) = obj.get("node").or_else(|| obj.get("add")).or_else(|| obj.get("update")) {
         let id = clean_id(&s(n, "id").ok_or("node without id")?)?;
@@ -386,7 +391,7 @@ impl Graph {
 
     fn apply_inner(&mut self, op: &Op) -> Result<bool, String> {
         match op {
-            Op::Skip => Ok(false),
+            Op::End | Op::Skip => Ok(false),
             Op::Node { id, label, kind, group } => {
                 let Some(mut id) = self.resolve(id) else { return Ok(false) };
                 if self.user_deleted.contains(&id) {

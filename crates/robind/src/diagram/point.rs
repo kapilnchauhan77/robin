@@ -41,7 +41,8 @@ const MISHEARD: &[&str] = &[
 ];
 /// Openings of an order to point at a shape.
 const VERBS: &[&str] = &[
-    "point to", "point at", "point out", "highlight", "circle", "select", "show me", "show", "find", "where is", "where are", "wheres",
+    "point to", "point at", "point out", "put a ring around", "draw a ring around", "highlight", "circle", "select",
+    "show me where", "show us where", "show where", "show me", "show us", "show", "which one is", "which is", "find", "where is", "where are", "wheres",
 ];
 const LEADS: &[&str] = &["please ", "can you ", "could you ", "would you ", "will you ", "now ", "okay ", "ok ", "so ", "and ", "also "];
 const ENDS: &[&str] = &[

@@ -170,6 +170,23 @@ fn stop_drawing_finishes_the_turn_in_flight_and_talk_before_the_wake_word_is_dra
 }
 
 #[test]
+fn an_end_in_other_words_saves_the_drawing_and_a_new_one_can_start() {
+    let d = start(dir("model-end"), 0.3);
+    let mut s = connect(&d, std::process::id());
+    let mut got = Vec::new();
+    start_drawing(&d, &mut s, &mut got);
+    send(&mut s, said(2, "The warehouse ships the orders. I believe we are finished with this one Robin so thank you."));
+    assert!(wait_for(&mut s, &mut got, 8.0, |g| labels(g).iter().any(|l| l == "Diagram saved")), "{:?}", labels(&got));
+    assert!(saved_labels(&d).iter().any(|n| n == "The Warehouse Ships The"), "{:?}", saved_labels(&d));
+    let before = got.len();
+    send(&mut s, said(3, "Robin, start a diagram of payroll. Payroll reads the timesheets."));
+    assert!(wait_model(&d, 10.0, |m| m.iter().any(|t| t.contains("Payroll reads the timesheets."))), "{:?}", model_saw(&d));
+    send(&mut s, said(4, "Robin, stop drawing."));
+    assert!(wait_for(&mut s, &mut got, 8.0, |g| labels(&g[before..]).iter().any(|l| l == "Diagram saved")), "{:?}", labels(&got));
+    assert_eq!(saved_boards(&d).len(), 2);
+}
+
+#[test]
 fn a_new_drawing_waits_until_the_last_one_has_its_last_turn() {
     let d = start(dir("again"), 1.0);
     let mut s = connect(&d, std::process::id());
@@ -221,11 +238,11 @@ fn utterances_after_the_app_reconnects_are_heard() {
     // the new app numbers its utterances from 1 again
     send(&mut s, said(1, "The gateway sends uploads to storage."));
     assert!(wait_model(&d, 4.0, |m| m.iter().any(|t| t.contains("The gateway sends uploads to storage."))), "{:?}", model_saw(&d));
-    // talk about Robin is talk, even when its first partial was only "Robin"
+    // talk about Robin is talk that the model looks at, even when its first partial was only "Robin"
     send(&mut s, json!({"type":"transcript","utterance":2,"text":"Robin","final":false,"t_speech_end":null,"t_heard":now_ms()}));
     std::thread::sleep(Duration::from_millis(100));
     send(&mut s, said(2, "Robin said the API is slow."));
-    assert!(wait_model(&d, 4.0, |m| m.iter().any(|t| t.contains("Heard: Robin said the API is slow."))), "{:?}", model_saw(&d));
+    assert!(wait_model(&d, 4.0, |m| m.iter().any(|t| t.contains("Heard, may hold a request to you: Robin said the API is slow."))), "{:?}", model_saw(&d));
     assert!(!model_saw(&d).iter().any(|t| t.contains("Request: said")));
 }
 

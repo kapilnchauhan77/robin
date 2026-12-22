@@ -2,7 +2,7 @@
 //!
 //! Rule that governs everything here: Robin never acts when the user did not ask. A slower action is fine.
 use crate::apps::{normalize, AppIndex};
-use crate::attention::{find_wake, tells_about_robin, Follow, FOLLOW_MS};
+use crate::attention::{about_person, find_wake, tells_about_robin, Follow, FOLLOW_MS};
 use crate::audit::{self, Timing};
 use crate::diagram::point::{self, Names};
 use crate::diagram::split::{Part, View};
@@ -765,7 +765,7 @@ impl Engine {
         // A stop, or a no to the OK it waits for, while a task is up.
         let ends_task = |r: &str| matches!(crate::hands::reply(r, self.hands), Some(crate::hands::Hook::Stop | crate::hands::Hook::Deny));
         // "Open his chat, Robin": the name at the end counts when the rest is a command, a correction (G4) or a stop.
-        let wake_rest = find_wake(&t.text).or_else(|| {
+        let wake_rest = self.named(&t.text).or_else(|| {
             let r = crate::attention::trailing_wake(&t.text).filter(|_| t.is_final && !tells_about_robin(&t.text))?;
             let ok = grammar::parse(&r).is_some() || crate::hands::task_goal(&r, true).is_some() || crate::teach::start(&r).is_some() || ends_task(&r)
                 || (crate::attention::is_correction(&r) && !crate::look::is_dismissal(&r) && self.task_recent(now, CORRECTION_MS));
@@ -812,7 +812,7 @@ impl Engine {
         // The window may open while the speaker is already talking (Robin answered mid-sentence): an utterance that
         // overlaps it counts as in it.
         let (open_now, talking_now) = (self.follow.is_open(now), self.follow.is_talking(now));
-        let about = tells_about_robin(&t.text);
+        let about = tells_about_robin(&t.text) || self.drawing && about_person(&t.text);
         if let Some(u) = self.utt.as_mut() {
             // A partial may read as talk about Robin until its "?" arrives ("Robin did I miss anything").
             u.about_robin = about;
@@ -1736,6 +1736,11 @@ impl Engine {
         hits as f64 >= ECHO_SHARE * pairs.len() as f64
     }
 
+    /// The words after the name, when it is said to Robin.
+    fn named(&self, text: &str) -> Option<String> {
+        find_wake(text).filter(|_| !(self.drawing && about_person(text)))
+    }
+
     /// What decides where an utterance is cut (diagram/split.rs).
     pub fn view(&self, now: f64) -> View {
         let ran = self.utt.as_ref().filter(|u| u.early.is_some() && !u.closed).map(|u| u.id);
@@ -1754,7 +1759,7 @@ impl Engine {
             let mut out = self.on_transcript(now, &Transcript { is_final: false, t_speech_end: None, ..p.t.clone() });
             let to_robin = self.utt.as_ref().is_some_and(|u| (u.woke || u.wake_follow) && !u.acted);
             self.close_utt(now, &mut out);
-            let cmd = find_wake(&p.t.text).unwrap_or_else(|| normalize(&p.t.text));
+            let cmd = self.named(&p.t.text).unwrap_or_else(|| normalize(&p.t.text));
             if to_robin && !asks_nothing(&cmd) && (!crate::look::is_dismissal(&cmd) || self.starts_something(&cmd)) {
                 out.push(Out::Send(Outgoing::Card { text: SAY_AGAIN.into(), ttl_ms: 4000, error: false }));
             }
@@ -1780,7 +1785,7 @@ impl Engine {
     /// and help. Not an answer to a task or a lesson, and nothing that opens, quits, sends or starts anything else.
     pub fn takes_part(&mut self, now: f64, t: &Transcript) -> bool {
         use crate::diagram::{trigger, DiagramCmd};
-        let named = find_wake(&t.text);
+        let named = self.named(&t.text);
         let (window, follow) = match self.utt.as_ref().filter(|u| u.id == t.utterance) {
             Some(u) => (u.wake_follow, u.follow_ok),
             None => (self.wake_follow_until.is_some_and(|t| now <= t), false),

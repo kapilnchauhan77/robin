@@ -174,7 +174,8 @@ pub fn parse_op(v: &Value) -> Result<Op, String> {
             Value::String(x) => x.clone(),
             _ => s(t, "label").ok_or("title without label")?,
         };
-        return Ok(Op::Title { label: clean_label(&raw).ok_or("empty title")? });
+        let label = clean_label(&raw).filter(|l| l.chars().any(char::is_alphanumeric)); // "…" is the example, copied
+        return Ok(Op::Title { label: label.ok_or("empty title")? });
     }
     if let Some(g) = obj.get("group") {
         let id = clean_id(&s(g, "id").ok_or("group without id")?)?;
@@ -710,6 +711,7 @@ mod tests {
         assert!(parse_line(r#"{"node":{"label":"x"}}"#).unwrap().is_err());
         assert!(parse_line(r#"{"node":{"id":"!!!"}}"#).unwrap().is_err());
         assert!(parse_line(r#"{"wat":1}"#).unwrap().is_err());
+        assert!(parse_line(r#"{"title":"…"}"#).unwrap().is_err());
         assert!(parse_line(r#"{"node": "#).unwrap().is_err());
         assert!(parse_line(r#"{"edge":{"from":"a"}}"#).unwrap().is_err());
     }

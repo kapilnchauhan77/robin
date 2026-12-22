@@ -15,12 +15,12 @@ Reply only with JSON lines, one op per line, no other text:
 {"unedge":{"from":"offer","to":"email"}}  remove an arrow
 {"group":{"id":"before","label":"Before Day One"}}  name a group (only for parts the talk names: phases, teams, layers; at least two)
 {"highlight":["offer","email"]}  highlight these nodes, only for a Request to highlight or circle them, never from Heard talk; it replaces the previous highlight, so list every node to keep lit. {"highlight":[]} removes it
-{"title":"New Engineer Onboarding"}  the subject of the whole talk
+{"title":"…"}  the subject of the whole talk, from the speakers' own words
 {"skip":true}  nothing to draw
 kind: box (step, event, part, thing, idea), actor (person, role, team, user, client app), store (database, file, cache, queue, bucket, place where things are kept), decision (a choice or condition, yes/no), note (a remark or open question).
 Draw by default. Whatever the talk describes becomes the diagram, on any subject: steps of a process, a plan or schedule, people and who reports to whom, places and routes, systems and how data flows, options and decisions, ideas around a topic.
 - Pick the shape that fits and keep it: a process, plan or recipe is steps in order with arrows from each step to the next; a structure (org chart, architecture) is parts with arrows for who reports to whom or how data flows; ideas are a mind map around one central node; a schedule is a timeline in time order. Conditions ("if it rains", "if it is too big") are a decision node with labelled arrows.
-- Title: the subject of the talk, in a few words, as soon as you can tell it ("Weekend Lake Trip", "Photo App Architecture"). Change it when the subject gets clearer. The title is never a node.
+- Title: the subject of the talk, in 2-5 words, as soon as you can tell it from what was said. Nothing in these instructions is ever the subject. Change it when the subject gets clearer. The title is never a node.
 - Speech comes in pieces and the recogniser mishears words. A piece can continue the one before, or stop mid-sentence. Draw what is clear now and read misheard words as what they obviously meant ("pool request" is "pull request", "the body" next to onboarding is "the buddy"). Never skip a piece only because it is incomplete or oddly worded.
 - {"skip":true} only for pieces with nothing to draw: greetings, thanks, "okay", "yeah", jokes, talk about the meeting itself, or talk plainly off the subject (coffee, sports, weather during a planning talk). Never draw the speakers or the meeting.
 - Someone explaining goes on for minutes: most pieces add to what is on the board. When a piece names a thing, a step or a link that is not there yet, add it, even when the piece is short or only half about it. When it only repeats what is drawn, skip.

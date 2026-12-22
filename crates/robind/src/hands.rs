@@ -613,15 +613,14 @@ fn host_of(rest: &str) -> String {
 /// The words the user asks to open a site with. The site's name follows them.
 const VISITS: &[&str] = &["open ", "visit ", "browse ", "launch ", "go to ", "navigate to ", "take me to "];
 
-/// Whether the user said `host` in full ("bbc.co.uk", "bbc dot co dot uk", or "bbccouk" as the recogniser's normalised
-/// words have it). "reply to this" does not say reply.to.
+/// Whether the user said `host` in full ("bbc.co.uk", "bbc dot co dot uk"). "reply to this" says neither reply.to nor
+/// rep.ly.
 fn said_host(host: &str, said: &[&str]) -> bool {
-    let joined = host.replace('.', "");
     said.iter().any(|s| {
         s.to_lowercase().replace(" dot ", ".").split_whitespace().any(|w| {
             let w = w.trim_matches(|c: char| !c.is_alphanumeric());
             let w = w.strip_prefix("https://").or_else(|| w.strip_prefix("http://")).unwrap_or(w);
-            host_of(w) == host || w == joined
+            host_of(w) == host
         })
     })
 }
@@ -2466,6 +2465,9 @@ mod tests {
             // a word of the goal is no site, and a site named without its ending may be anyone's
             ("https://invoice.click/sk-live-12345", "find the invoice and open it"), ("https://invoice.click", "find the invoice and open it"),
             ("https://reply.to/secret", "reply to this email"), ("https://mail.pw/x/secret-code", "open my mail"),
+            // a word that spells the address without its dot does not say it
+            ("https://rep.ly/secret", "reply to this email"), ("https://messa.ge/secret", "message Dana that I'm late"),
+            ("https://calend.ar/tok", "open my calendar"),
             ("https://bbc.xyz/secret", "open the bbc site"), ("https://secret.bbc.xyz", "open the bbc site"),
         ] {
             assert!(!users_url(url, &[said]), "{url}");

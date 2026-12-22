@@ -155,7 +155,7 @@ pub fn moves_money(name: &str) -> bool {
     let reads = w.first().is_some_and(|f| READS.contains(&f.as_str()));
     w.iter().enumerate().any(|(i, x)| match x.as_str() {
         "pay" | "purchase" | "buy" => true,
-        "payment" | "payments" => !reads,
+        "payment" | "payments" | "payout" | "payouts" | "repay" | "repayment" => !reads,
         "transfer" => !reads && !w.get(i + 1).is_some_and(|n| THINGS.contains(&n.as_str())),
         _ => false,
     })
@@ -947,10 +947,10 @@ mod tests {
 
     #[test]
     fn only_a_tool_that_pays_moves_money() {
-        for n in ["pay_invoice", "send_payment", "createPayment", "buy", "transfer_funds", "create-transfer", "make.purchase"] {
+        for n in ["pay_invoice", "send_payment", "createPayment", "buy", "transfer_funds", "create-transfer", "make.purchase", "create_payout", "createPayout"] {
             assert!(moves_money(n), "{n}");
         }
-        for n in ["list_payments", "get_payment", "get_webhook_payload", "transfer_issue", "transferRepository", "list_transfers", "payroll_report"] {
+        for n in ["list_payments", "get_payment", "get_webhook_payload", "transfer_issue", "transferRepository", "list_transfers", "payroll_report", "list_payouts"] {
             assert!(!moves_money(n), "{n}");
         }
     }

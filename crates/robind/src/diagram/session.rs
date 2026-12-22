@@ -86,10 +86,13 @@ pub enum Problem {
 }
 
 impl Problem {
-    pub fn label(self) -> &'static str {
-        match self {
-            Problem::SignIn => "Claude: sign in needed",
-            Problem::Limit => "Claude limit reached",
+    /// `codex`: the session that reported it ran on Codex.
+    pub fn label(self, codex: bool) -> &'static str {
+        match (self, codex) {
+            (Problem::SignIn, false) => "Claude: sign in needed",
+            (Problem::Limit, false) => "Claude limit reached",
+            (Problem::SignIn, true) => "Codex: sign in needed",
+            (Problem::Limit, true) => "Codex limit reached",
         }
     }
 
@@ -166,6 +169,20 @@ impl LineBuf {
         let s = std::mem::take(&mut self.buf);
         (!s.trim().is_empty()).then_some(s)
     }
+}
+
+/// What is new in a reply, given its text so far. `prev`: the text at the last call. A reply can hold several messages:
+/// a text that does not go on from `prev` is a new one, and starts on its own line.
+fn new_text(prev: &mut String, t: &str) -> Option<String> {
+    let new = match t.strip_prefix(prev.as_str()) {
+        Some(new) => new.to_string(),
+        None => {
+            prev.clear();
+            format!("\n{t}")
+        }
+    };
+    prev.push_str(&t[prev.len()..]);
+    (!new.is_empty()).then_some(new)
 }
 
 /// The user message for one turn.
@@ -277,16 +294,11 @@ impl Session {
                 if !std::mem::replace(&mut init, true) {
                     let _ = tx.send((id, Event::Init { api_key_source: "none".into() }));
                 }
-                let mut sent = 0usize;
+                let mut prev = String::new();
                 let r = th
                     .turn(crate::codex::input(&Value::String(text)), |t| {
-                        let Some(t) = t else { return };
-                        if t.len() < sent {
-                            sent = 0;
-                        }
-                        if t.len() > sent {
-                            let _ = tx.send((id, Event::Delta(t[sent..].to_string())));
-                            sent = t.len();
+                        if let Some(new) = t.and_then(|t| new_text(&mut prev, t)) {
+                            let _ = tx.send((id, Event::Delta(new)));
                         }
                     })
                     .await;
@@ -452,6 +464,16 @@ mod tests {
         assert_eq!(b.push(":true}\n{\"node\":{\"id\":\"a\"}}\n{\"del\""), vec!["{\"skip\":true}", "{\"node\":{\"id\":\"a\"}}"]);
         assert_eq!(b.finish().as_deref(), Some("{\"del\""));
         assert_eq!(b.finish(), None);
+    }
+
+    #[test]
+    fn a_second_message_in_one_reply_starts_on_its_own_line() {
+        let (mut b, mut prev, mut lines) = (LineBuf::default(), String::new(), vec![]);
+        for t in ["{\"del\":", "{\"del\":\"a\"}", "{\"del\":\"b\"}, \u{e9}", "{\"del\":\"b\"}, \u{e9}\u{e9}"] {
+            lines.extend(new_text(&mut prev, t).into_iter().flat_map(|d| b.push(&d)));
+        }
+        lines.extend(b.finish());
+        assert_eq!(lines, vec!["{\"del\":\"a\"}", "{\"del\":\"b\"}, \u{e9}\u{e9}"]);
     }
 
     #[test]

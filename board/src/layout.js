@@ -267,7 +267,7 @@ export async function layout(graph, direction = 'RIGHT', wrapAspect = 0, groupWi
   if (wrapAspect) placeLabels(edges, labelW, [...nodes.values()]);
   // Arrows routed here can run outside the blocks: the size covers them.
   if (byBlock) ({ width, height } = fitBounds(nodes, groups, edges));
-  pinNodes(graph, nodes, groups, edges);
+  pinNodes(graph, nodes, groups, edges, direction);
   return { nodes, groups, edges, width, height, direction, wrapped: wrapAspect > 0 };
 }
 
@@ -639,8 +639,11 @@ export function edgePoints(sections) {
 
 const GROUP_PAD = { top: 46, side: 26 };
 
-/** Nodes the user moved stay where they were put. Their arrows go straight there with one bend. */
-function pinNodes(graph, nodes, groups, edges) {
+/**
+ * Nodes the user moved stay where they were put. A node laid out under one of them moves on past it, along the
+ * drawing's direction. The arrows of all of these go straight there with one bend.
+ */
+function pinNodes(graph, nodes, groups, edges, direction) {
   const pinned = new Set();
   for (const n of graph.nodes) {
     const b = nodes.get(n.id);
@@ -650,8 +653,18 @@ function pinNodes(graph, nodes, groups, edges) {
     pinned.add(n.id);
   }
   if (!pinned.size) return;
+  const [at, size] = direction === 'DOWN' ? ['y', 'h'] : ['x', 'w'];
+  const placed = new Set(pinned);
+  const under = (b) => [...placed].map((id) => nodes.get(id)).find((o) => b.x < o.x + o.w && o.x < b.x + b.w && b.y < o.y + o.h && o.y < b.y + b.h);
+  const next = () => [...nodes].find(([id, b]) => !placed.has(id) && under(b));
+  // Every pass places one more node for good, clear of all those placed before it.
+  for (let n = next(); n; n = next()) {
+    const [id, b] = n;
+    for (let o = under(b); o; o = under(b)) b[at] = o[at] + o[size] + 2 * GUTTER;
+    placed.add(id);
+  }
   for (const e of edges) {
-    if (!pinned.has(e.from) && !pinned.has(e.to)) continue;
+    if (!placed.has(e.from) && !placed.has(e.to)) continue;
     e.points = elbow(nodes.get(e.from), nodes.get(e.to));
     if (e.labelBox) {
       const [a, b] = e.points.length > 2 ? [e.points[1], e.points[2]] : [e.points[0], e.points[1]];
@@ -662,7 +675,7 @@ function pinNodes(graph, nodes, groups, edges) {
   // A group still holds its members.
   for (const n of graph.nodes) {
     const g = n.group && groups.get(n.group);
-    if (!g || !pinned.has(n.id)) continue;
+    if (!g || !placed.has(n.id)) continue;
     const b = nodes.get(n.id);
     const x1 = Math.min(g.x, b.x - GROUP_PAD.side), y1 = Math.min(g.y, b.y - GROUP_PAD.top);
     const x2 = Math.max(g.x + g.w, b.x + b.w + GROUP_PAD.side), y2 = Math.max(g.y + g.h, b.y + b.h + GROUP_PAD.side);

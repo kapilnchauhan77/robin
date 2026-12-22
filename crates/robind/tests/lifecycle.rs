@@ -127,11 +127,18 @@ fn start_drawing(d: &Daemon, s: &mut UnixStream, got: &mut Vec<Value>) {
     std::thread::sleep(Duration::from_millis(300));
 }
 
+/// The labels on each saved board.
+fn saved_boards(d: &Daemon) -> Vec<Vec<String>> {
+    let files = std::fs::read_dir(d.dir.join("boards")).unwrap().filter_map(|e| e.ok()).map(|e| e.path());
+    let labels = |f: PathBuf| {
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap();
+        v["robin"]["graph"]["nodes"].as_array().unwrap().iter().map(|n| n["label"].as_str().unwrap().to_string()).collect()
+    };
+    files.filter(|p| p.extension().is_some_and(|x| x == "excalidraw")).map(labels).collect()
+}
+
 fn saved_labels(d: &Daemon) -> Vec<String> {
-    let boards = d.dir.join("boards");
-    let f = std::fs::read_dir(&boards).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "excalidraw")).unwrap();
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap();
-    v["robin"]["graph"]["nodes"].as_array().unwrap().iter().map(|n| n["label"].as_str().unwrap().to_string()).collect()
+    saved_boards(d).remove(0)
 }
 
 #[test]
@@ -160,6 +167,29 @@ fn stop_drawing_finishes_the_turn_in_flight_and_talk_before_the_wake_word_is_dra
         assert!(nodes.iter().any(|n| n == want), "{want} missing from {nodes:?}");
     }
     assert!(!nodes.iter().any(|n| n.starts_with("Connect")), "{nodes:?}");
+}
+
+#[test]
+fn a_new_drawing_waits_until_the_last_one_has_its_last_turn() {
+    let d = start(dir("again"), 1.0);
+    let mut s = connect(&d, std::process::id());
+    let mut got = Vec::new();
+    start_drawing(&d, &mut s, &mut got);
+    send(&mut s, said(2, "The warehouse ships the orders. Robin, stop drawing. Robin, start a diagram of payroll. Payroll reads the timesheets."));
+    // said while the first drawing still finishes: talk for the second one, not a command
+    std::thread::sleep(Duration::from_millis(200));
+    send(&mut s, said(3, "Robin, add a box called Wages."));
+    assert!(wait_model(&d, 12.0, |m| m.iter().any(|t| t.contains("add a box called wages"))), "{:?}", model_saw(&d));
+    std::thread::sleep(Duration::from_millis(1500));
+    send(&mut s, said(4, "Robin, stop drawing."));
+    assert!(wait_for(&mut s, &mut got, 8.0, |g| labels(g).iter().any(|l| l == "Diagram saved")), "{:?}", labels(&got));
+    let mut boards = saved_boards(&d);
+    boards.sort_by_key(|b| b.len());
+    assert_eq!(boards.len(), 2, "{boards:?}");
+    assert_eq!(boards[0], ["The Warehouse Ships The"]);
+    for want in ["Start A Diagram Of", "Payroll Reads The Timesheets", "Add A Box Called"] {
+        assert!(boards[1].iter().any(|n| n == want), "{want} missing from {boards:?}");
+    }
 }
 
 #[test]

@@ -169,6 +169,17 @@ pub fn trailing_wake(text: &str) -> Option<String> {
     (!rest.is_empty()).then_some(rest)
 }
 
+/// The talk before a command that follows "Robin," inside a sentence ("the queue feeds the workers, Robin, rename the
+/// queue"). Not when it is the command itself, said again after the name.
+pub fn talk_before_name(text: &str) -> Option<String> {
+    let rest = trailing_wake(text).filter(|r| r.split_whitespace().count() >= 2)?;
+    let raw: Vec<&str> = text.split_whitespace().collect();
+    let i = raw.iter().rposition(|w| is_robin(&normalize(w)))?;
+    let before = raw[..i].join(" ");
+    let last = raw[i + 1..].iter().all(|w| normalize(w).is_empty());
+    (!last && !rest.contains(&normalize(&before))).then_some(before)
+}
+
 /// Words that point at the target on screen, which a correction must have.
 const POINTS: &[&str] = &["its", "it is", "right there", "right here", "on the screen", "that one", "the other", "not that", "the one"];
 

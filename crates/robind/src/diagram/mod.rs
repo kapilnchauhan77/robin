@@ -14,7 +14,7 @@ pub mod split;
 pub mod trigger;
 
 use crate::apps::normalize;
-use crate::attention::{find_wake, split_wake};
+use crate::attention::{find_wake, split_wake, talk_before_name};
 use crate::audit;
 use crate::engine::Out;
 use crate::ipc::{Outgoing, PresenceState, Transcript};
@@ -285,6 +285,11 @@ pub fn ends_sentence(text: &str) -> bool {
     norm_words(t).last().is_some_and(|w| !OPEN_ENDS.contains(&w.as_str()))
 }
 
+/// The talk before the words said to Robin.
+fn before_robin(text: &str) -> Option<String> {
+    split_wake(text).map(|(pre, _)| pre).or_else(|| talk_before_name(text))
+}
+
 impl Tracker {
     pub fn new() -> Tracker {
         Tracker::default()
@@ -317,9 +322,9 @@ impl Tracker {
         let h = self.cur.as_mut().unwrap();
         h.closed = true;
         let all = h.text.split_whitespace().count();
-        let talk = match split_wake(&h.text) {
+        let talk = match before_robin(&h.text) {
             _ if !h.robin => all,
-            Some((pre, _)) => pre.split_whitespace().count(),
+            Some(pre) => pre.split_whitespace().count(),
             None => h.taken.len().min(all),
         };
         self.heard_words += talk;
@@ -331,7 +336,7 @@ impl Tracker {
     fn take(&mut self, now: f64, words: Option<usize>) {
         let Some(h) = self.cur.as_mut() else { return };
         // Said to Robin: only the talk before the wake word is talk ("The API writes to Postgres. Robin, add that.").
-        let all = if h.robin { split_wake(&h.text).map(|(pre, _)| pre).unwrap_or_default() } else { h.text.trim().to_string() };
+        let all = if h.robin { before_robin(&h.text).unwrap_or_default() } else { h.text.trim().to_string() };
         let from = align::after(&all, &h.taken);
         let rest = all[from..].trim();
         let text = match words {
@@ -452,6 +457,10 @@ impl Tracker {
 
     /// A request to Robin: whatever was said before it, then the request.
     pub fn request(&mut self, text: &str, speech_end: Option<f64>) -> Vec<Piece> {
+        // The request may have the words before it in it: they go once.
+        if self.buf.last().is_some_and(|b| text.starts_with(&normalize(b))) {
+            self.buf.pop();
+        }
         let mut out: Vec<Piece> = self.flush().into_iter().collect();
         let text = text.trim();
         if !text.is_empty() {
@@ -814,6 +823,8 @@ struct Ctl {
     idle_at: Option<f64>,
     cwd: PathBuf,
     codex_off_until: f64,
+    /// A new drawing asked for while the last one finishes, and everything after it: taken once that is saved.
+    waiting: Vec<DgIn>,
 }
 
 async fn run(
@@ -852,28 +863,18 @@ async fn run(
         idle_at: None,
         cwd,
         codex_off_until: 0.0,
+        waiting: Vec::new(),
     };
     loop {
         let sleep = c.deadline().map(|d| Duration::from_secs_f64(((d - now_ms()).max(0.0)) / 1000.0)).unwrap_or(Duration::from_secs(3600));
         tokio::select! {
             m = rx.recv() => match m {
-                Some(DgIn::Cmd(DiagramCmd::Start { topic })) => c.start(topic).await,
-                Some(DgIn::Cmd(DiagramCmd::Stop)) => c.ask_stop().await,
-                Some(DgIn::Cmd(DiagramCmd::Clear)) => c.clear_board(),
-                Some(DgIn::Reset) => c.reset().await,
-                Some(DgIn::Transcript { t, robin }) => c.on_transcript(&t, robin).await,
-                Some(DgIn::Request { text, speech_end }) => c.on_request(&text, speech_end).await,
-                Some(DgIn::Voice { t }) => {
-                    if let Some(st) = c.st.as_mut() { st.tracker.on_voice(t); }
-                }
-                Some(DgIn::LessonOps(ops)) => c.lesson_ops(&ops).await,
-                Some(DgIn::LessonEnd) => c.end_lesson(),
-                Some(DgIn::LessonMsg(m)) => c.lesson_msg(&m).await,
                 Some(DgIn::Shutdown) | None => {
                     c.stop("shutdown", None);
                     if c.save.due.is_some() { c.save.write(&c.saver, false); }
                     break;
                 }
+                Some(m) => c.take(m).await,
             },
             Some((sid, ev)) = sess_rx.recv() => c.on_session(sid, ev).await,
             Some(ev) = board_rx.recv() => c.on_board(ev),
@@ -881,6 +882,7 @@ async fn run(
             Some(s) = saved_rx.recv() => c.on_saved(s),
             _ = tokio::time::sleep(sleep) => c.tick().await,
         }
+        c.go_on().await;
     }
     // Let the last save finish.
     drop(c);
@@ -970,6 +972,43 @@ impl Ctl {
         }
     }
 
+    /// A message for the drawing. A new drawing waits until the last one is saved, and so does all that comes after it.
+    async fn take(&mut self, m: DgIn) {
+        let stopping = self.st.as_ref().is_some_and(|st| st.stopping.is_some());
+        if stopping && (!self.waiting.is_empty() || matches!(m, DgIn::Cmd(DiagramCmd::Start { .. }))) {
+            // The last drawing still gets what was said before its "stop drawing".
+            self.waiting.push(m);
+            return;
+        }
+        match m {
+            DgIn::Cmd(DiagramCmd::Start { topic }) => self.start(topic).await,
+            DgIn::Cmd(DiagramCmd::Stop) => self.ask_stop().await,
+            DgIn::Cmd(DiagramCmd::Clear) => self.clear_board(),
+            DgIn::Reset => self.reset().await,
+            DgIn::Transcript { t, robin } => self.on_transcript(&t, robin).await,
+            DgIn::Request { text, speech_end } => self.on_request(&text, speech_end).await,
+            DgIn::Voice { t } => {
+                if let Some(st) = self.st.as_mut() {
+                    st.tracker.on_voice(t);
+                }
+            }
+            DgIn::LessonOps(ops) => self.lesson_ops(&ops).await,
+            DgIn::LessonEnd => self.end_lesson(),
+            DgIn::LessonMsg(m) => self.lesson_msg(&m).await,
+            DgIn::Shutdown => self.stop("shutdown", None),
+        }
+    }
+
+    /// The last drawing has finished: what waited for that is taken, in order.
+    async fn go_on(&mut self) {
+        if self.waiting.is_empty() || self.st.as_ref().is_some_and(|st| st.stopping.is_some()) {
+            return;
+        }
+        for m in std::mem::take(&mut self.waiting) {
+            self.take(m).await;
+        }
+    }
+
     /// What to draw, from "Robin, start a diagram of our onboarding flow": a request the model obeys first.
     fn topic_request(topic: &str) -> String {
         format!("start a diagram of {topic}. Make that the title.")
@@ -979,10 +1018,6 @@ impl Ctl {
         let now = now_ms();
         // The user's own drawing takes the board from a lesson.
         self.end_lesson();
-        if self.st.as_ref().is_some_and(|st| st.stopping.is_some()) {
-            // Still finishing the last drawing: end it now and start a new one.
-            self.stop("asked", None);
-        }
         if let Some(st) = self.st.as_mut() {
             if let Some(t) = &topic {
                 let pieces = st.tracker.request(&Self::topic_request(t), None);
@@ -1265,7 +1300,8 @@ impl Ctl {
         }
         let Some(mut st) = self.st.take() else { return };
         let now = now_ms();
-        self.active.store(false, Ordering::SeqCst);
+        // A new drawing that waits for this one counts as drawing: the talk now is for it, not commands.
+        self.active.store(!self.waiting.is_empty(), Ordering::SeqCst);
         self.set_resting(DRAWING_LABEL);
         if let Ok(mut l) = self.names.lock() {
             *l = Names::default();
@@ -2202,7 +2238,7 @@ mod tests {
         let c = Ctl {
             cfg, out, active: Arc::new(AtomicBool::new(false)), label: Arc::new(std::sync::Mutex::new(String::new())),
             names: Arc::new(std::sync::Mutex::new(Names::default())), sess_tx, board_tx, board: None, st: None, save: Saver::default(), saver,
-            opened_tx, next_sid: 0, idle_at: None, cwd: std::env::temp_dir(), codex_off_until: 0.0,
+            opened_tx, next_sid: 0, idle_at: None, cwd: std::env::temp_dir(), codex_off_until: 0.0, waiting: Vec::new(),
         };
         (c, seen)
     }

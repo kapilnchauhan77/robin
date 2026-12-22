@@ -106,6 +106,14 @@ pub fn found(text: &str, used: &[String]) -> bool {
 }
 
 fn end_as_written(text: &[String], used: &[String]) -> (usize, usize) {
+    let (end, cost) = end_by_letters(text, used);
+    // The last word was heard as another one ("cue", "queue"): the word in its place is that word, not a new one.
+    let Some((last, others)) = used.split_last() else { return (end, cost) };
+    let place = text.get(end).filter(|w| cost >= letters(last).len() && alike(last, w));
+    if place.is_some() && end_by_letters(text, others).0 == end { (end + 1, cost) } else { (end, cost) }
+}
+
+fn end_by_letters(text: &[String], used: &[String]) -> (usize, usize) {
     let n = used.len();
     if n == 0 || text.is_empty() {
         return (0, used.iter().map(|w| w.len()).sum());
@@ -117,11 +125,7 @@ fn end_as_written(text: &[String], used: &[String]) -> (usize, usize) {
     let before: usize = used[..n.saturating_sub(TAIL_WORDS)].iter().map(|w| letters(w).len()).sum();
     let tail: Vec<char> = used[n.saturating_sub(TAIL_WORDS)..].iter().flat_map(|w| letters(w)).collect();
     let slack = (SLACK + (before + tail.len()) / 10).min(SLACK_MAX);
-    let (end, cost) = Some(near(text, &tail, before, slack)).filter(|x| x.1 * 2 <= tail.len()).unwrap_or_else(|| near(text, &tail, before, usize::MAX / 2));
-    // The last word was heard as another one ("cue", "queue"): the word in its place is that word, not a new one.
-    let last = &used[n - 1];
-    let place = text.get(end).filter(|w| cost >= letters(last).len() && alike(last, w));
-    if place.is_some() && end_as_written(text, &used[..n - 1]).0 == end { (end + 1, cost) } else { (end, cost) }
+    Some(near(text, &tail, before, slack)).filter(|x| x.1 * 2 <= tail.len()).unwrap_or_else(|| near(text, &tail, before, usize::MAX / 2))
 }
 
 /// Where `tail` ends in `text`, in words, and how many letters do not fit. It is looked for up to `slack` letters away

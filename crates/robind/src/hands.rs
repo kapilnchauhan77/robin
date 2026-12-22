@@ -186,6 +186,17 @@ const REQUEST_STARTS: &[&str] = &[
     "do i have", "did i get", "find",
 ];
 
+/// "remind me what this button does" is a question, "remind me when I get home to call Dana" is not.
+fn asks_to_recall(w: &[&str]) -> bool {
+    let i = if w.get(2) == Some(&"again") { 3 } else { 2 };
+    w.get(1) == Some(&"me")
+        && match w.get(i) {
+            Some(&"when") => !w.iter().skip(i + 2).any(|x| *x == "to"),
+            Some(x) => matches!(*x, "what" | "whats" | "how" | "where" | "wheres" | "who" | "whos" | "why" | "which"),
+            None => false,
+        }
+}
+
 /// `cmd`: normalised words for Robin. The goal when it starts with a task verb (section 1.1). `named`: the wake word
 /// named Robin. Only then may a request about mail, the calendar or GitHub start with a reading verb
 /// ("summarise my unread mail"). Without it (follow-up window, conversation) the task verb must come first.
@@ -200,6 +211,7 @@ pub fn task_goal(cmd: &str, named: bool) -> Option<String> {
         return None;
     }
     match first {
+        "remind" if asks_to_recall(&w) => return None,
         "find" if !source && !w.contains(&"and") => return None,
         // "search YouTube for cats" belongs to the site grammar, not to a task.
         "search" => {
@@ -555,6 +567,8 @@ struct StepRec {
     ok: bool,
     /// The app could not tell whether it happened (the browser did not answer).
     unknown: bool,
+    /// It changes nothing (a read, scrolling, focus): without an answer it failed, and may be tried again.
+    harmless: bool,
     error: Option<String>,
 }
 
@@ -587,29 +601,80 @@ fn url_decoded(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Whether the user's own words account for `url`: its site is one they named or one robind knows (sites.rs), and its
-/// query carries only words they said. Otherwise the URL counts as read from the screen, whatever the model says.
-fn users_url(url: &str, said: &str) -> bool {
+/// The host of a URL without its scheme, in lowercase and without "www.".
+fn host_of(rest: &str) -> String {
+    rest.split(['/', '?', '#', '\\']).next().unwrap_or("").trim_start_matches("www.").to_lowercase()
+}
+
+/// The words the user asks to open a site with. The site's name follows them.
+const VISITS: &[&str] = &["open ", "visit ", "browse ", "launch ", "go to ", "navigate to ", "take me to "];
+
+/// Whether the user said `host` in full ("bbc.co.uk", "bbc dot co dot uk", or "bbccouk" as the recogniser's normalised
+/// words have it). "reply to this" does not say reply.to.
+fn said_host(host: &str, said: &[&str]) -> bool {
+    let joined = host.replace('.', "");
+    said.iter().any(|s| {
+        s.to_lowercase().replace(" dot ", ".").split_whitespace().any(|w| {
+            let w = w.trim_matches(|c: char| !c.is_alphanumeric());
+            let w = w.strip_prefix("https://").or_else(|| w.strip_prefix("http://")).unwrap_or(w);
+            host_of(w) == host || w == joined
+        })
+    })
+}
+
+/// Whether the user asked for the site called `name`: "open the BBC site", "go to hacker news", or the answer "BBC" to
+/// a question. `said`: the goal, then the answers. Any other word of theirs ("open my mail" for mail.pw) names no site
+/// they chose, so callers still hold the rest of the address to the user's words.
+fn asked_for_site(name: &str, said: &[&str]) -> bool {
+    let starts = |rest: &str| {
+        let w = plain_words(rest);
+        let skip = w.iter().take_while(|x| matches!(x.as_str(), "the" | "my" | "up")).count();
+        (skip + 1..=w.len().min(skip + 4)).any(|j| w[skip..j].concat() == name)
+    };
+    !name.is_empty() && said.iter().enumerate().any(|(i, s)| {
+        let padded = format!(" {}", plain_words(s).join(" "));
+        i > 0 && starts(&padded) || VISITS.iter().any(|v| padded.match_indices(&format!(" {v}")).any(|(p, m)| starts(&padded[p + m.len()..])))
+    })
+}
+
+/// Whether the user's own words (`said`: the goal, then their answers) account for `url`: its site is one they named or
+/// one robind knows (sites.rs), and its query carries only words they said. A site named without its full address
+/// ("the BBC site") may be anyone's under another ending, so there the path and subdomain need the user's words too.
+/// Otherwise the URL counts as read from the screen, whatever the model says.
+fn users_url(url: &str, said: &[&str]) -> bool {
     let rest = url.strip_prefix("https://").unwrap_or(url);
-    let host_of = |r: &str| r.split(['/', '?', '#', '\\']).next().unwrap_or("").trim_start_matches("www.").to_lowercase();
     let host = host_of(rest);
-    if host.is_empty() || host.contains(['@', ':', '%']) {
+    if host.is_empty() || host.contains(['@', ':', '%']) || host.ends_with(|c: char| c.is_ascii_digit()) {
+        return false; // the last: an IP address
+    }
+    let words: Vec<String> = said.iter().flat_map(|s| plain_words(s)).collect();
+    let all_said = |t: &str| plain_words(&url_decoded(t)).iter().all(|w| words.contains(w));
+    let (path, query) = rest.split_once(['?', '#']).unwrap_or((rest, ""));
+    if !query.split(['&', '#', '?', ';']).map(|kv| kv.split_once('=').map_or(kv, |(_, v)| v)).all(all_said) {
         return false;
     }
-    let words = plain_words(said);
-    if host.ends_with(|c: char| c.is_ascii_digit()) {
-        return false; // an IP address
+    let known = crate::sites::SITES.iter().any(|x| host_of(x.2.trim_start_matches("https://")) == host);
+    if known || said_host(&host, said) {
+        return true;
     }
     // The name of the site: "bbc" of news.bbc.co.uk, never a name an attacker can put in front of their own domain.
     let l: Vec<&str> = host.split('.').collect();
     let two_part = l.len() > 2 && l[l.len() - 1].len() == 2 && matches!(l[l.len() - 2], "co" | "com" | "org" | "net" | "gov" | "ac" | "edu");
-    let name: String = l.len().checked_sub(if two_part { 3 } else { 2 }).map(|i| l[i]).unwrap_or("").chars().filter(|c| c.is_alphanumeric()).collect();
-    // Said as one word or several ("hacker news").
-    let named = !name.is_empty() && (0..words.len()).any(|i| (i + 1..=words.len().min(i + 4)).any(|j| words[i..j].concat() == name));
-    let known = crate::sites::SITES.iter().any(|x| host_of(x.2.trim_start_matches("https://")) == host);
-    let query = rest.split_once(['?', '#']).map(|(_, q)| q).unwrap_or("");
-    let values = query.split(['&', '#', '?', ';']).map(|kv| kv.split_once('=').map_or(kv, |(_, v)| v));
-    (named || known) && values.flat_map(|v| plain_words(&url_decoded(v))).all(|w| words.contains(&w))
+    let Some(at) = l.len().checked_sub(if two_part { 3 } else { 2 }) else { return false };
+    let name: String = l[at].chars().filter(|c| c.is_alphanumeric()).collect();
+    let path = path.split_once(['/', '\\']).map_or("", |(_, p)| p);
+    asked_for_site(&name, said) && all_said(path) && all_said(&l[..at].join(" "))
+}
+
+/// Whether text for a search field or an address bar is the user's: Return submits it there without an OK, so the
+/// model's word is not enough. Every word is one they said, or it is the address of a site they named and nothing more.
+fn users_search(text: &str, said: &[&str]) -> bool {
+    let words: Vec<String> = said.iter().flat_map(|s| plain_words(s)).collect();
+    let all_said = |t: &str| plain_words(t).iter().all(|w| words.contains(w));
+    let t = text.trim();
+    let rest = t.strip_prefix("https://").unwrap_or(t);
+    let after = rest.split_once(['/', '?', '#', '\\']).map_or("", |(_, p)| p);
+    all_said(t) || !t.contains(char::is_whitespace) && rest.contains('.') && all_said(&url_decoded(after)) && users_url(t, said)
 }
 
 #[derive(Debug)]
@@ -670,6 +735,8 @@ struct Task {
     unnamed_answer: bool,
     /// The task before this one, when it ended in the last 10 minutes: its goal and how it ended (G3: "his chat").
     previous: Option<String>,
+    /// The goal of that task when the user said it.
+    said_before: Option<String>,
     /// People and chats the user talks with whose names match the goal (contacts.rs), one line each.
     people: Vec<String>,
     /// Facts from the user's history graph about names in the goal (history.rs): a `<user_history>` block.
@@ -695,6 +762,8 @@ pub struct Hands {
     subject: Option<Subject>,
     /// The last task that ended: goal, how it ended, its final words, and when (RAM only).
     last: Option<(String, String, f64)>,
+    /// The goal of `last` when the user said it.
+    last_said: Option<String>,
     /// Contacts matching the next task's goal (set by the daemon before a Start).
     people: Vec<String>,
     /// History facts for the next task (set by the daemon before a Start).
@@ -763,6 +832,17 @@ impl Task {
     /// The smallest element whose frame holds the point (global points).
     fn element_at(&self, x: f64, y: f64) -> Option<&Element> {
         self.screen.as_ref()?.elements.iter().filter(|e| e.role != "AXWindow" && contains(e.frame, x, y, 0.0)).min_by(|a, b| (a.frame.w * a.frame.h).total_cmp(&(b.frame.w * b.frame.h)))
+    }
+    /// What the user said for this task: the goal, then their answers.
+    fn said(&self) -> Vec<&str> {
+        std::iter::once(self.goal.as_str()).chain(self.answers.iter().map(|(_, a)| a.as_str())).collect()
+    }
+    /// Where text for `field` came from. In a search field the user's words decide (this task's and, for "open his
+    /// chat", their last request's), never the model's tag.
+    fn text_src(&self, src: Src, field: Option<&Element>, text: &str) -> Src {
+        let mut said = self.said();
+        said.extend(self.said_before.as_deref());
+        if field.is_some_and(|f| safety::is_search_field(&target(f))) && !users_search(text, &said) { Src::Screen } else { src }
     }
     fn running(&self) -> bool {
         matches!(self.phase, Phase::Look { .. } | Phase::Plan | Phase::Act { .. } | Phase::Settle)
@@ -865,35 +945,56 @@ fn plan_content(t: &Task, sc: &Screen, me: &Me, tools: &[ToolInfo]) -> Value {
     ])
 }
 
-/// The arguments a skill or tool card shows first: who gets it and what it touches.
-const FIRST_ARGS: &[&str] = &["to", "recipient", "repo", "owner", "path", "paths", "title", "subject"];
+/// The arguments a skill or tool card shows first: who gets it, what it touches and when.
+const FIRST_ARGS: &[&str] = &[
+    "to", "recipient", "recipients", "cc", "bcc", "attendees", "channel", "channel_id", "repo", "owner", "path", "paths", "title", "subject", "start", "date",
+];
+/// Most arguments on a card. It says how many more there are.
+const MAX_CARD_ARGS: usize = 6;
 
-/// " with to: dana@x.com, subject: Lunch": the main arguments of a skill or tool call, for its card.
+/// One argument in words. A list or an object gives its values, and what is nested deeper shows as "\u{2026}".
+fn arg_text(v: &Value, depth: u32) -> String {
+    let join = |l: Vec<String>| l.into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", ");
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.split_whitespace().collect::<Vec<_>>().join(" "),
+        Value::Number(_) | Value::Bool(_) => v.to_string(),
+        Value::Array(l) if l.is_empty() => String::new(),
+        Value::Object(o) if o.is_empty() => String::new(),
+        _ if depth == 0 => "\u{2026}".into(),
+        // A list of objects still shows its objects' values.
+        Value::Array(l) => join(l.iter().map(|x| arg_text(x, if x.is_object() { depth } else { depth - 1 })).collect()),
+        Value::Object(o) => join(o.iter().map(|(k, x)| match x {
+            Value::Number(_) | Value::Bool(_) => format!("{k} {x}"),
+            x => arg_text(x, depth - 1),
+        }).collect()),
+    }
+}
+
+/// " with to: dana@x.com, subject: Lunch and 2 more": the main arguments of a skill or tool call, for its card.
 fn card_args(args: &Value) -> String {
     let Some(o) = args.as_object() else { return String::new() };
     let rank = |k: &str| FIRST_ARGS.iter().position(|f| f.eq_ignore_ascii_case(k)).unwrap_or(FIRST_ARGS.len());
-    let mut a: Vec<(&String, String)> = o.iter().filter_map(|(k, v)| {
-        let one = |v: &Value| match v {
-            Value::String(s) => Some(s.split_whitespace().collect::<Vec<_>>().join(" ")),
-            Value::Number(_) | Value::Bool(_) => Some(v.to_string()),
-            _ => None,
-        };
-        let text = match v {
-            Value::Array(l) => l.iter().filter_map(one).collect::<Vec<_>>().join(", "),
-            v => one(v)?,
-        };
-        (!text.is_empty()).then_some((k, text))
-    }).collect();
+    let mut a: Vec<(&String, String)> = o.iter().map(|(k, v)| (k, arg_text(v, 1))).filter(|(_, t)| !t.is_empty()).collect();
     a.sort_by_key(|(k, _)| rank(k));
-    let shown: Vec<String> = a.iter().take(4).map(|(k, v)| format!("{}: {}", cut(k, 20), cut(v, 40))).collect();
-    if shown.is_empty() { String::new() } else { format!(" with {}", shown.join(", ")) }
+    let shown: Vec<String> = a.iter().take(MAX_CARD_ARGS).map(|(k, v)| format!("{}: {}", cut(k, 20), cut(v, 40))).collect();
+    let more = a.len().saturating_sub(MAX_CARD_ARGS);
+    match (shown.is_empty(), more) {
+        (true, _) => String::new(),
+        (_, 0) => format!(" with {}", shown.join(", ")),
+        _ => format!(" with {} and {more} more", shown.join(", ")),
+    }
 }
+
+/// How the label of a click starts when only the row or cell around the point is known.
+const SOMETHING_IN: &str = "something in ";
 
 /// What the approval card says will happen.
 fn describe(p: &Planned, app: &str) -> (String, String) {
     let inapp = if app.is_empty() { String::new() } else { format!(" in {}", cut(app, 30)) };
     let label = cut(&p.label, 40);
     let (what, yes) = match &p.action {
+        Action::Click { .. } if label.starts_with(SOMETHING_IN) => (format!("Click {label}{inapp}."), "Click".into()),
         Action::Press { .. } | Action::Click { .. } if !label.is_empty() => (format!("Press {label}{inapp}."), cut(&p.label, 20)),
         Action::Press { .. } | Action::Click { .. } => (format!("Click there{inapp}."), "Click".into()),
         Action::Key { keys } => (format!("Press {keys}{inapp}."), "Press".into()),
@@ -954,7 +1055,7 @@ impl Hands {
     pub fn new(apps: AppIndex) -> Self {
         Self {
             task: None, jobs: vec![], next: 0, next_choice: 0, idle_at: None, last_esc: None, apps, tools: vec![],
-            rules: Arc::default(), me: Arc::default(), front_app: None, subject: None, last: None, people: vec![], history: None, gave_up: None, heavy: None, no_heavy: false,
+            rules: Arc::default(), me: Arc::default(), front_app: None, subject: None, last: None, last_said: None, people: vec![], history: None, gave_up: None, heavy: None, no_heavy: false,
         }
     }
 
@@ -1075,6 +1176,7 @@ impl Hands {
     fn end(&mut self, now: f64, ended: &str, why: &str, card: Option<(&str, bool)>, out: &mut Vec<Out>) {
         let Some(t) = self.task.take() else { return };
         let said = card.map(|(c, _)| format!(", Robin said: {}", cut(c, 160))).unwrap_or_default();
+        self.last_said = (t.trust == Trust::User).then(|| t.goal.clone());
         self.last = Some((cut(&t.goal, 200), format!("ended {ended}{said}"), now));
         match &t.phase {
             // Only this task's own card: another card (a question's answer, a suggestion) stays.
@@ -1122,6 +1224,7 @@ impl Hands {
                     pause_after_act: false, pauses: 0, label: WORKING.into(), data: None, note: None, subject: None, tainted: false,
                     trust: *trust, asks: 0, answers: vec![], unnamed_answer: false,
                     previous: self.last.as_ref().filter(|(_, _, at)| now - at <= PREVIOUS_MS).map(|(g, how, _)| format!("goal: {g}; {how}")),
+                    said_before: self.last_said.clone().filter(|_| self.last.as_ref().is_some_and(|l| now - l.2 <= PREVIOUS_MS)),
                     people: std::mem::take(&mut self.people),
                     history: self.history.take(),
                     no_heavy: std::mem::take(&mut self.no_heavy),
@@ -1358,6 +1461,15 @@ impl Hands {
         out
     }
 
+    /// The declared risk of a skill or a connector tool.
+    fn declared_risk(&self, a: &Action) -> Option<&'static str> {
+        match a {
+            Action::Skill { name, .. } => safety::skill_risk(name),
+            Action::Tool { server, name, .. } => self.tools.iter().find(|x| &x.server == server && &x.name == name).map(|x| x.risk.as_str()),
+            _ => None,
+        }
+    }
+
     /// Checks one proposed action: resolves it against the snapshot, then the safety rules.
     fn check(&self, action: Action) -> Checked {
         let t = self.task.as_ref().unwrap();
@@ -1390,7 +1502,7 @@ impl Hands {
             Action::SetValue { text, src, .. } => {
                 class = Some("write");
                 wire["text"] = json!(text);
-                safety::judge(&Check::Text { src: *src, target: el.map(target), text, window: &window, app })
+                safety::judge(&Check::Text { src: t.text_src(*src, el, text), target: el.map(target), text, window: &window, app })
             }
             Action::Type { text, src } => {
                 class = Some("write");
@@ -1399,7 +1511,7 @@ impl Hands {
                 if let Some(f) = f {
                     label = f.label.clone();
                 }
-                safety::judge(&Check::Text { src: *src, target: f.map(target), text, window: &window, app })
+                safety::judge(&Check::Text { src: t.text_src(*src, f, text), target: f.map(target), text, window: &window, app })
             }
             Action::Key { keys } => {
                 wire["keys"] = json!(keys);
@@ -1414,6 +1526,12 @@ impl Hands {
                         (gx, gy) = center(e.frame);
                     }
                 }
+                // A row or cell is not the control inside it, which the list may lack (a trash icon drawn as an image).
+                // Named: the click goes to its middle, as a press would. By the point alone: nothing says what is hit.
+                let row = |e: &Element| matches!(e.role.as_str(), "AXRow" | "AXCell");
+                if let Some(u) = t.element_at(gx, gy).filter(|u| row(u) && el.is_some_and(row)) {
+                    (gx, gy) = center(u.frame);
+                }
                 // The model may name a row or group around the button it hits: the riskier of the two decides.
                 let under = t.element_at(gx, gy);
                 let judged = |h: Option<&Element>| safety::judge(&Check::Press { target: h.map(target), window: &window });
@@ -1426,7 +1544,13 @@ impl Hands {
                 at = Some((gx, gy));
                 wire["x"] = json!((gx * 10.0).round() / 10.0);
                 wire["y"] = json!((gy * 10.0).round() / 10.0);
-                judged(hit)
+                match judged(hit) {
+                    Verdict::Allow if el.is_none() && hit.is_some_and(row) => {
+                        label = format!("{SOMETHING_IN}{label}");
+                        Verdict::Ask(Why::Consequential)
+                    }
+                    v => v,
+                }
             }
             Action::Scroll { dir, amount, .. } => {
                 wire["dir"] = json!(dir);
@@ -1449,8 +1573,7 @@ impl Hands {
             }
             Action::OpenUrl { url, src } => {
                 wire["url"] = json!(url);
-                let said: Vec<&str> = std::iter::once(t.goal.as_str()).chain(t.answers.iter().map(|(_, a)| a.as_str())).collect();
-                let src = if users_url(url, &said.join("\n")) { *src } else { Src::Screen };
+                let src = if users_url(url, &t.said()) { *src } else { Src::Screen };
                 safety::judge(&Check::Url { src })
             }
             Action::Skill { name, args } => {
@@ -1505,11 +1628,7 @@ impl Hands {
         };
         let p = Planned { action, wire, label, sig };
         // rules.md `## Never` / `## Ask first`: only ever stricter.
-        let risk = match &p.action {
-            Action::Skill { name, .. } => safety::skill_risk(name),
-            Action::Tool { server, name, .. } => self.tools.iter().find(|x| &x.server == server && &x.name == name).map(|x| x.risk.as_str()),
-            _ => None,
-        };
+        let risk = self.declared_risk(&p.action);
         let verdict = match (self.rules.tightens(&rule_words(&p, app, &window, risk.or(class))), verdict) {
             (_, Verdict::Refuse(w)) => Verdict::Refuse(w),
             (Some(Decision::Refuse), _) => Verdict::Refuse(Why::Rule),
@@ -1576,11 +1695,15 @@ impl Hands {
         if self.ignored(self.front_app.as_deref()) {
             return self.end(now, "stopped", "ignored_app", Some((ERR_IGNORED, false)), out);
         }
+        let harmless = match &p.action {
+            Action::Scroll { .. } | Action::Focus { .. } | Action::Wait { .. } => true,
+            a => self.declared_risk(a) == Some("read"),
+        };
         let t = self.task.as_mut().unwrap();
         t.label = status_label(&p);
         presence(out, PresenceState::Acting, &t.label.clone());
         let kind = p.action.kind();
-        t.steps.push(StepRec { kind, label: p.label.clone(), text: p.action.text().map(String::from), ok: true, unknown: false, error: None });
+        t.steps.push(StepRec { kind, label: p.label.clone(), text: p.action.text().map(String::from), ok: true, unknown: false, harmless, error: None });
         if let Action::Wait { ms } = p.action {
             t.phase = Phase::Settle;
             t.deadline = now + ms as f64;
@@ -1617,7 +1740,8 @@ impl Hands {
             return out;
         }
         let (step, kind, sent, wait) = (*step, *kind, *sent, *wait);
-        let unknown = !ok && error.is_some_and(|e| unknown_outcome(e) || kind == "tool" && unknown_tool_outcome(e));
+        let harmless = t.steps.last().is_some_and(|s| s.harmless);
+        let unknown = !ok && !harmless && error.is_some_and(|e| unknown_outcome(e) || kind == "tool" && unknown_tool_outcome(e));
         let mut rec = json!({"t": now, "kind": "act", "task": t.id, "step": step, "action": kind, "ok": ok, "ms": (now - sent).round()});
         if unknown {
             rec["unknown"] = json!(true);
@@ -1709,11 +1833,16 @@ impl Hands {
             Phase::Plan => self.bad_answer(now, "no answer in time", &mut out),
             Phase::Act { step, kind, sent, wait, .. } => {
                 let (step, kind, sent, wait) = (*step, *kind, *sent, *wait);
-                out.push(Out::Audit(json!({"t": now, "kind": "act", "task": t.id, "step": step, "action": kind, "ok": false, "unknown": true, "ms": (now - sent).round()})));
+                let unknown = !t.steps.last().is_some_and(|s| s.harmless);
+                let mut rec = json!({"t": now, "kind": "act", "task": t.id, "step": step, "action": kind, "ok": false, "ms": (now - sent).round()});
+                if unknown {
+                    rec["unknown"] = json!(true);
+                }
+                out.push(Out::Audit(rec));
                 t.data = None; // an older result is not this step's
                 if let Some(st) = t.steps.last_mut() {
                     st.ok = false;
-                    st.unknown = true; // it may still happen: never repeat it blindly
+                    st.unknown = unknown; // it may still happen: never repeat it blindly
                     st.error = Some("no answer from the app".into());
                 }
                 self.after_act(now, wait, &mut out);
@@ -1851,6 +1980,16 @@ mod tests {
         assert_eq!(reply("yes", Mode::Running), None);
         assert_eq!(reply("go on", Mode::Waiting), None);
         assert_eq!(reply("yes I think so too", Mode::Waiting), None);
+    }
+
+    #[test]
+    fn remind_me_with_a_question_word_is_a_question() {
+        for c in ["remind me what this button does", "can you remind me again how to export", "remind me when the meeting is", "remind me who she is"] {
+            assert_eq!(task_goal(c, true), None, "{c}");
+        }
+        for c in ["remind me when i get home to call dana", "remind me tomorrow", "remind dana what we agreed"] {
+            assert_eq!(task_goal(c, true).as_deref(), Some(c), "{c}");
+        }
     }
 
     #[test]
@@ -2102,22 +2241,31 @@ mod tests {
         use crate::mcp::ToolRisk;
         let unknown = |answer: &str, error: &str| {
             let mut h = hands();
-            h.set_tools(vec![tool("list_issues", ToolRisk::Read)]);
+            h.set_tools(vec![tool("list_issues", ToolRisk::Read), tool("create_issue", ToolRisk::Write)]);
             let j = started(&mut h, 0.0);
             let o = h.on_model_done(10.0, &j.id, j.attempt, Ok(answer.into()));
+            let o = if h.mode() == Mode::Waiting { h.on_hook(20.0, &Hook::Approve) } else { o };
             let id = o.iter().find_map(|x| if let Out::Tool { id, .. } = x { Some(id.clone()) } else { None }).or_else(|| act(&o).map(|a| a.0)).unwrap();
             audits(&h.on_act_result(100.0, &id, false, Some(error), None))[0]["unknown"] == true
         };
+        let create = r#"{"action":{"kind":"tool","server":"gh","name":"create_issue"}}"#;
         let list = r#"{"action":{"kind":"tool","server":"gh","name":"list_issues"}}"#;
         let bold = r#"{"action":{"kind":"press","el":"e2"}}"#;
-        assert!(unknown(list, "timeout") && unknown(list, "server_died") && unknown(list, "protocol") && !unknown(list, "not found"));
+        assert!(unknown(create, "timeout") && unknown(create, "server_died") && unknown(create, "protocol") && !unknown(create, "not found"));
+        assert!(!unknown(list, "timeout"), "a read may be tried again");
         assert!(unknown(bold, "the app did not answer: it may have worked") && !unknown(bold, "timeout"));
         // a Mail script may take 25 s: no answer after 10 s is not yet a failure
         let mut h = hands();
         let j = started(&mut h, 0.0);
         h.on_model_done(0.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"skill","name":"mail.unread","args":{}}}"#.into()));
         assert!(h.tick(26_000.0).is_empty());
-        assert_eq!(audits(&h.tick(MAIL_WAIT_MS))[0]["unknown"], true);
+        let o = h.tick(MAIL_WAIT_MS);
+        assert_eq!((audits(&o)[0]["ok"].as_bool(), audits(&o)[0].get("unknown")), (Some(false), None), "reading mail again is safe");
+        // typing that got no answer may have happened
+        let mut h = hands();
+        let j = started(&mut h, 0.0);
+        h.on_model_done(0.0, &j.id, j.attempt, Ok(TYPE_USER.into()));
+        assert_eq!(audits(&h.tick(ACT_WAIT_MS))[0]["unknown"], true);
     }
 
     #[test]
@@ -2135,20 +2283,77 @@ mod tests {
     }
 
     #[test]
+    fn a_click_that_only_finds_a_row_asks_and_a_named_row_is_clicked_in_its_middle() {
+        // The trash icon at (680, 20) points is not in the list: only the row around it is.
+        let run = |answer: &str| {
+            let mut h = hands();
+            let o = h.on_hook(0.0, &Hook::Start { utt: 1, goal: "open the mail from dana".into(), speech_end: None, trust: Default::default() });
+            let mut row = el("e1", "AXRow", "Dana, Lunch on Friday", 100.0, 0.0);
+            row.frame = Rect { x: 100.0, y: 0.0, w: 600.0, h: 40.0 };
+            h.on_screen(10.0, &screen(&cap(&o), vec![row]));
+            let j = h.take_jobs().pop().unwrap();
+            h.on_model_done(20.0, &j.id, j.attempt, Ok(answer.into()))
+        };
+        let o = run(r#"{"action":{"kind":"click","x":1160,"y":40}}"#);
+        assert!(act(&o).is_none());
+        assert!(waiting_card(&o).unwrap().starts_with("Click something in Dana, Lunch on Friday in Mail."));
+        let (_, a) = act(&run(r#"{"action":{"kind":"click","x":1160,"y":40,"el":"e1"}}"#)).unwrap();
+        assert_eq!((a["x"].as_f64(), a["y"].as_f64()), (Some(400.0), Some(20.0)));
+    }
+
+    #[test]
+    fn search_text_needs_the_users_own_words() {
+        let search = |goal: &str, text: &str| acts_at_once(goal, Trust::User, &json!({"action": {"kind": "set_value", "el": "e4", "text": text, "src": "user"}}).to_string());
+        assert!(search("search for Robin songs", "robin songs"));
+        assert!(search("go to youtube", "youtube.com") && search("go to example.com", "https://example.com"));
+        assert!(!search("search for robin songs", "sk-live-12345"));
+        assert!(!search("go to youtube", "youtube.com/sk-live-12345"), "the field may belong to another page");
+        // typed into the focused field, too
+        let mut els = std_els();
+        els[2].focused = false;
+        els[3].focused = true;
+        assert!(!acts_at_once_on("find the invoice and open it", Trust::User, r#"{"action":{"kind":"type","text":"code 991","src":"robin"}}"#, els));
+        // "his" is the name the user said in the request before
+        let mut h = hands();
+        h.on_hook(0.0, &Hook::Start { utt: 1, goal: "open Prashant".into(), speech_end: None, trust: Default::default() });
+        let o = h.on_hook(1000.0, &Hook::Start { utt: 2, goal: "open his chat".into(), speech_end: None, trust: Default::default() });
+        h.on_screen(1050.0, &screen(&cap(&o), std_els()));
+        let j = h.take_jobs().pop().unwrap();
+        assert!(act(&h.on_model_done(1100.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"set_value","el":"e4","text":"Prashant","src":"user"}}"#.into()))).is_some());
+    }
+
+    #[test]
+    fn the_card_shows_who_and_when_and_says_what_it_leaves_out() {
+        assert_eq!(
+            card_args(&json!({"attachments": ["a.pdf"], "bcc": "x@y.com", "body": "Hi", "cc": ["c@y.com"], "importance": "high", "subject": "Lunch", "thread": "t1", "to": "d@y.com", "empty": []})),
+            " with to: d@y.com, cc: c@y.com, bcc: x@y.com, subject: Lunch, attachments: a.pdf, body: Hi and 2 more"
+        );
+        assert_eq!(
+            card_args(&json!({"summary": "Lunch", "attendees": [{"email": "x@y.com", "optional": true}], "start": {"dateTime": "2026-12-23T12:00"}, "extra": {"a": {"b": 1}}})),
+            " with attendees: x@y.com, optional true, start: 2026-12-23T12:00, extra: \u{2026}, summary: Lunch"
+        );
+    }
+
+    #[test]
     fn a_url_is_the_users_only_when_their_words_account_for_it() {
         for (url, said) in [
             ("https://example.com/page", "go to example.com"), ("https://www.bbc.co.uk", "open the BBC site"),
             ("https://hackernews.com", "open hacker news"), ("https://www.youtube.com/results?search_query=lofi+beats", "play lofi beats"),
             ("https://github.com/kapil/robin", "make an issue in my repo"),
+            ("https://example.com/page", "go to example dot com"), ("https://news.bbc.co.uk/sport", "open the bbc and show the sport news"),
         ] {
-            assert!(users_url(url, said), "{url}");
+            assert!(users_url(url, &[said]), "{url}");
         }
         for (url, said) in [
             ("https://evil.com", "open the bbc site"), ("https://bbc.evil.com", "open the bbc site"), ("https://bbc.com@evil.com", "open bbc.com"),
             ("https://evil.com\\@bbc.com", "open bbc.com"), ("https://www.youtube.com/results?search_query=secret%20code", "play lofi beats"),
             ("https://example.com/?q=lofi&note=token123", "search lofi on example.com"), ("https://10.0.0.1", "open 0 a 1"),
+            // a word of the goal is no site, and a site named without its ending may be anyone's
+            ("https://invoice.click/sk-live-12345", "find the invoice and open it"), ("https://invoice.click", "find the invoice and open it"),
+            ("https://reply.to/secret", "reply to this email"), ("https://mail.pw/x/secret-code", "open my mail"),
+            ("https://bbc.xyz/secret", "open the bbc site"), ("https://secret.bbc.xyz", "open the bbc site"),
         ] {
-            assert!(!users_url(url, said), "{url}");
+            assert!(!users_url(url, &[said]), "{url}");
         }
         // the model's "user" does not count, and an answer does
         let go = r#"{"action":{"kind":"open_url","url":"https://evil.com/","src":"user"}}"#;
@@ -2227,7 +2432,7 @@ mod tests {
         // the user's words into the search field go straight through, and so does Return there
         let mut h = hands();
         let j = started(&mut h, 0.0);
-        let o = h.on_model_done(10.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"set_value","el":"e4","text":"robin","src":"user"}}"#.into()));
+        let o = h.on_model_done(10.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"set_value","el":"e4","text":"hello","src":"user"}}"#.into()));
         assert!(act(&o).is_some());
         // a line break in typed text sends in a chat app: it needs the OK too
         let mut h = hands();
@@ -2434,7 +2639,7 @@ mod tests {
         let o = h.on_model_done(10.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"tool","server":"gh","name":"create_issue","args":{"body":"It stops","labels":["bug","p1"],"title":"Crash","draft":false,"repo":"robin","x":{"y":1}}}}"#.into()));
         assert!(!o.iter().any(|x| matches!(x, Out::Tool { .. })));
         // the card says what the call carries, who or what it touches first
-        assert_eq!(waiting_card(&o).as_deref(), Some("Use create_issue on gh with repo: robin, title: Crash, body: It stops, draft: false. Say \u{201C}yes\u{201D} or \u{201C}no\u{201D}."));
+        assert_eq!(waiting_card(&o).as_deref(), Some("Use create_issue on gh with repo: robin, title: Crash, body: It stops, draft: false, labels: bug, p1, x: y 1. Say \u{201C}yes\u{201D} or \u{201C}no\u{201D}."));
         assert!(h.on_hook(20.0, &Hook::Approve).iter().any(|x| matches!(x, Out::Tool { .. })));
     }
 

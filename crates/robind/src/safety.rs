@@ -119,6 +119,9 @@ const ACTING_ROLES: &[&str] = &["AXButton", "AXLink", "AXMenuItem", "AXImage", "
 /// Apps that only edit text on this Mac: Return in their text is a new line and sends nothing.
 const LOCAL_EDITORS: &[&str] = &["notes", "textedit"];
 
+/// Apps whose one-line fields only hold a name on this Mac: Return commits it (a file's name, a reminder).
+const NAME_FIELDS: &[&str] = &["finder", "reminders"];
+
 /// The words of a label or title: "Don\u{2019}t Save" is "dont save", "Delete/Remove" is "delete remove".
 fn risk_text(text: &str) -> String {
     let t: String = text.chars().filter(|c| !matches!(c, '\'' | '\u{2019}')).map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
@@ -227,13 +230,18 @@ fn risky_keys(keys: &str) -> bool {
     cmd && (RETURN_KEYS.contains(&key.as_str()) || DELETE_KEYS.contains(&key.as_str()) || (shift && key == "d"))
 }
 
-/// Return pressed in `focused`: it submits or sends unless the focus is a search field or the text of a local editor.
+/// Return pressed in `focused`: it submits or sends unless the focus is a search field, the text of a local editor or a
+/// name in Finder or Reminders, or the app is Calculator, where Return is the equals key.
 fn judge_return(focused: Option<Target>, window: &str, app: &str) -> Verdict {
-    match focused {
-        Some(t) if is_search_field(&t) => Verdict::Allow,
-        Some(t) if matches!(t.role, "AXTextArea" | "AXTextField") && LOCAL_EDITORS.contains(&normalize(app).as_str()) && !words_risky(window) => Verdict::Allow,
-        _ => Verdict::Ask(Why::Consequential),
+    if focused.is_some_and(|t| is_search_field(&t)) {
+        return Verdict::Allow;
     }
+    let (app, role) = (normalize(app), focused.map_or("", |t| t.role));
+    // Finder's Connect to Server has a one-line field too, and Return there reaches another computer.
+    let local = app == "calculator"
+        || matches!(role, "AXTextArea" | "AXTextField") && LOCAL_EDITORS.contains(&app.as_str())
+        || role == "AXTextField" && NAME_FIELDS.contains(&app.as_str()) && !normalize(window).split_whitespace().any(|w| w == "connect");
+    if local && !words_risky(window) { Verdict::Allow } else { Verdict::Ask(Why::Consequential) }
 }
 
 /// Text that presses keys besides its letters: a line break is Return, a tab moves to the next field.
@@ -378,6 +386,14 @@ mod tests {
         }
         assert_eq!(key("return", None, "Untitled", "TextEdit"), ASK, "a sheet's default button may have it");
         assert_eq!(key("return", t("AXTextArea", ""), "Untitled", "TextEdit"), Verdict::Allow, "a new line in a local editor");
+        // a name in Finder or Reminders, and equals in Calculator
+        for (app, f) in [("Finder", t("AXTextField", "")), ("Reminders", t("AXTextField", "Title")), ("Calculator", None)] {
+            assert_eq!(key("return", f, "Reports", app), Verdict::Allow, "{app}");
+            assert_eq!(key("return", f, "Delete 3 items?", app), ASK, "{app}");
+        }
+        assert_eq!(key("return", t("AXButton", "Replace"), "Reports", "Finder"), ASK);
+        assert_eq!(key("return", None, "Reports", "Finder"), ASK);
+        assert_eq!(key("return", t("AXTextField", "Server"), "Connect to Server", "Finder"), ASK);
         // space presses the focused control
         assert_eq!(key("space", t("AXButton", "Send"), w, "Mail"), ASK);
         assert_eq!(key("space", t("AXTextArea", "Body"), w, "Mail"), Verdict::Allow);

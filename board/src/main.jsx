@@ -269,6 +269,7 @@ async function refit() {
 }
 
 const READABLE_ZOOM = 0.7; // a shape's label is still readable
+const TOOLBAR_BOTTOM = 64; // px: a shape above this is behind Excalidraw's toolbar
 let pointed = null; // the node of the newest point
 
 /** The user asked for this node: when it is off screen or too small to read, the view goes to it. */
@@ -282,7 +283,7 @@ function bringIntoView(node) {
   const b = calloutBox(node);
   if (!b) return;
   const zoom = api.getAppState().zoom.value;
-  if (zoom >= READABLE_ZOOM && b.x >= 0 && b.y >= 0 && b.x + b.w <= paneWidth() && b.y + b.h <= window.innerHeight) return;
+  if (zoom >= READABLE_ZOOM && b.x >= 0 && b.y >= TOOLBAR_BOTTOM && b.x + b.w <= paneWidth() && b.y + b.h <= window.innerHeight) return;
   const el = api.getSceneElements().find((e) => e.id === ids.node(node));
   const z = Math.max(zoom, READABLE_ZOOM);
   api.updateScene({

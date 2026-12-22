@@ -76,7 +76,7 @@ const cut = (label) => [...label].slice(0, MAX_LABEL).join('').trim();
 
 /**
  * Finds what the user changed on Robin's shapes since Robin drew them: a label or the title edited, a shape or an arrow
- * deleted (moves are found around each drag, by findMoves). robind keeps the change (moved shapes stay put, edited labels stay) and tells the model.
+ * deleted, the deletion of an arrow undone (moves are found around each drag, by findMoves). robind keeps the change (moved shapes stay put, edited labels stay) and tells the model.
  */
 function findEdits(force = false) {
   if ((busy && !force) || !settled || !api) return;
@@ -94,14 +94,16 @@ function findEdits(force = false) {
         edit(id === ids.title() ? { title: true } : { id: id.slice(6) }, { label });
         shown.set(id, el);
       }
-    } else if (edgeOf.has(id) && !was.isDeleted) {
+    } else if (edgeOf.has(id)) {
+      const undone = was.isDeleted && !gone(id);
+      if (was.isDeleted && !undone) continue;
       const { from, to } = edgeOf.get(id);
       const arrow = ids.edge(from, to);
       // An arrow goes with its shapes, and a label with its arrow.
       if (gone(ids.node(from)) || gone(ids.node(to)) || (id !== arrow && gone(arrow))) continue;
       if (id === arrow) {
-        if (gone(id)) edit({ from, to }, { deleted: true });
-      } else if (relabelled) edit({ from, to }, { label });
+        if (gone(id) || undone) edit({ from, to }, { deleted: !undone });
+      } else if (relabelled || undone) edit({ from, to }, { label });
       else continue;
       shown.set(id, gone(id) ? { ...was, isDeleted: true } : el);
     }
@@ -112,7 +114,7 @@ function edit(target, e) {
   send({ type: 'edit', ...target, ...e });
   const key = JSON.stringify(target);
   const l = { ...localEdits.get(key), target };
-  if (e.deleted) l.deleted = true;
+  if (e.deleted !== undefined) l.deleted = e.deleted;
   if (e.label !== undefined) l.label = e.label;
   if (e.x !== undefined) l.pin = [e.x, e.y];
   localEdits.set(key, l);
@@ -121,17 +123,19 @@ function edit(target, e) {
 /** Sends the edits robind has not confirmed again: they may have been lost with the connection. */
 function resendEdits() {
   for (const { target, label, pin, deleted } of localEdits.values()) {
+    if (deleted === false) send({ type: 'edit', ...target, deleted }); // before its label
     if (label !== undefined) send({ type: 'edit', ...target, label });
     if (pin) send({ type: 'edit', ...target, x: pin[0], y: pin[1] });
     if (deleted) send({ type: 'edit', ...target, deleted });
   }
 }
 
-/** The graph with the user's edits that robind has not confirmed yet. Confirmed ones are forgotten. */
-function withLocalEdits(graph) {
-  if (!localEdits.size) return graph;
-  const nodeKey = (id) => JSON.stringify({ id });
-  const edgeKey = ({ from, to }) => JSON.stringify({ from, to });
+const nodeKey = (id) => JSON.stringify({ id });
+const edgeKey = ({ from, to }) => JSON.stringify({ from, to });
+
+/** Forgets the user's edits that `graph` confirms. Every graph is checked as it arrives: the next may replace it
+ * before it is drawn. */
+function confirmEdits(graph) {
   const byKey = new Map([
     ...graph.nodes.map((n) => [nodeKey(n.id), n]),
     ...graph.edges.map((e) => [edgeKey(e), e]),
@@ -139,10 +143,16 @@ function withLocalEdits(graph) {
   ]);
   for (const [key, l] of localEdits) {
     const n = byKey.get(key);
+    // An arrow put back that is still on its way.
+    const coming = l.deleted === false && byKey.has(nodeKey(l.target.from)) && byKey.has(nodeKey(l.target.to));
     // Gone from the graph: deleted, or there is nothing left to edit.
     const done = !n || (!l.deleted && (l.label === undefined || (n.label ?? '') === l.label) && (!l.pin || (n.pin?.[0] === l.pin[0] && n.pin?.[1] === l.pin[1])));
-    if (done) localEdits.delete(key);
+    if (done && (n || !coming)) localEdits.delete(key);
   }
+}
+
+/** The graph with the user's edits that robind has not confirmed yet. */
+function withLocalEdits(graph) {
   if (!localEdits.size) return graph;
   const gone = (key) => localEdits.get(key)?.deleted;
   const edited = (key, n) => {
@@ -174,7 +184,8 @@ let atPointerDown = new Map(); // Robin's shapes -> [x, y] when the pointer went
 function shapePositions() {
   return new Map(api.getSceneElements().filter((e) => e.id.startsWith('rb-n-')).map((e) => [e.id, [e.x, e.y]]));
 }
-function findMoves() {
+/** `held`: the button may still be down, so the rest of the drag is found when it goes up. */
+function findMoves(held = false) {
   if (!api) return;
   const now = new Map(api.getSceneElements().filter((e) => e.id.startsWith('rb-n-')).map((e) => [e.id, e]));
   for (const [id, [x, y]] of atPointerDown) {
@@ -183,7 +194,7 @@ function findMoves() {
     edit({ id: id.slice(5) }, { x: Math.round(el.x), y: Math.round(el.y) });
     if (shown.has(id)) shown.set(id, { ...shown.get(id), x: el.x, y: el.y });
   }
-  atPointerDown = new Map();
+  atPointerDown = held ? shapePositions() : new Map();
 }
 /** The user is dragging or typing on the board: Robin's redraw waits until they finish. */
 const userBusy = () => pointerDown || Boolean(api?.getAppState().editingTextElement);
@@ -238,7 +249,8 @@ async function draw() {
           break;
         }
       }
-      shown = new Map(target.map((e) => [e.id, e]));
+      // A deleted arrow is remembered: the user may undo that.
+      shown = new Map([...[...shown].filter(([id, e]) => e.isDeleted && edgeOf.has(id)), ...target.map((e) => [e.id, e])]);
       scheduleSave();
     }
   } catch (e) {
@@ -270,6 +282,7 @@ function connect() {
     let m;
     try { m = JSON.parse(ev.data); } catch { return; }
     if (m.type === 'graph') {
+      confirmEdits(m.graph);
       latest = { rev: m.rev, graph: m.graph };
       draw();
     } else if (m.type === 'status') {
@@ -321,10 +334,16 @@ function App() {
       // After Excalidraw has handled the drop.
       setTimeout(findMoves, 0);
     };
+    // The window lost focus: the press may have ended elsewhere, or the drag goes on.
+    window.addEventListener('blur', () => {
+      if (!pointerDown) return;
+      pointerDown = false;
+      setTimeout(() => { if (!pointerDown && atPointerDown.size) findMoves(true); }, 0);
+    });
+    window.addEventListener('pointermove', (e) => { if (e.buttons && atPointerDown.size) pointerDown = true; }, true);
     window.addEventListener('pointerup', released, true);
-    // A press that ends elsewhere (a system gesture, another app) sends no pointerup.
+    // A press that a system gesture ends sends no pointerup.
     window.addEventListener('pointercancel', released, true);
-    window.addEventListener('blur', released);
     connect();
   }, []);
   return (

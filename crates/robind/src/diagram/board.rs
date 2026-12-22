@@ -49,9 +49,11 @@ pub fn parse_open(v: &serde_json::Value) -> Option<(String, u32)> {
 }
 
 /// `{"type":"edit","id":..,"x":..,"y":..}` / `{.., "label":..}` / `{.., "deleted":true}` -> the edit. An arrow has
-/// `from` and `to` instead of `id` (an empty label removes it), the title `"title":true`.
+/// `from` and `to` instead of `id` (an empty label removes it, `"deleted":false` undoes its deletion), the title
+/// `"title":true`.
 pub fn parse_edit(v: &serde_json::Value) -> Option<super::graph::UserEdit> {
     use super::graph::{clean_id, UserEdit};
+    let undeleted = v.get("deleted").and_then(|x| x.as_bool()) == Some(false);
     let deleted = v.get("deleted").and_then(|x| x.as_bool()) == Some(true);
     let label = v.get("label").and_then(|x| x.as_str());
     if v.get("title").and_then(|x| x.as_bool()) == Some(true) {
@@ -61,6 +63,9 @@ pub fn parse_edit(v: &serde_json::Value) -> Option<super::graph::UserEdit> {
         let (from, to) = (clean_id(from.as_str()?).ok()?, clean_id(v.get("to")?.as_str()?).ok()?);
         if deleted {
             return Some(UserEdit::EdgeDeleted { from, to });
+        }
+        if undeleted {
+            return Some(UserEdit::EdgeRestored { from, to });
         }
         return Some(UserEdit::EdgeLabelled { from, to, label: Some(label?.to_string()) });
     }
@@ -488,6 +493,7 @@ mod tests {
         assert_eq!(e(r#"{"type":"edit","id":"api","label":"Gateway"}"#), Some(UserEdit::Renamed { id: "api".into(), label: "Gateway".into() }));
         assert_eq!(e(r#"{"type":"edit","id":"api","deleted":true}"#), Some(UserEdit::Deleted { id: "api".into() }));
         assert_eq!(e(r#"{"type":"edit","from":"api","to":"db","deleted":true}"#), Some(UserEdit::EdgeDeleted { from: "api".into(), to: "db".into() }));
+        assert_eq!(e(r#"{"type":"edit","from":"api","to":"db","deleted":false}"#), Some(UserEdit::EdgeRestored { from: "api".into(), to: "db".into() }));
         assert_eq!(e(r#"{"type":"edit","from":"api","to":"db","label":"reads"}"#), Some(UserEdit::EdgeLabelled { from: "api".into(), to: "db".into(), label: Some("reads".into()) }));
         assert_eq!(e(r#"{"type":"edit","title":true,"label":"Shop"}"#), Some(UserEdit::Titled { label: "Shop".into() }));
         assert_eq!(e(r#"{"type":"edit","from":"api","to":"db"}"#), None);

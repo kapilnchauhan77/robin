@@ -81,6 +81,61 @@ check('an arrow label edit is sent', (await sent('edit')).some((e) => e.from ===
 await retype('rb-title', 'Store');
 check('a title edit is sent', (await sent('edit')).some((e) => e.title === true && e.label === 'Store'), await edits());
 
+const arrows = () => page.evaluate(() => window.__robinCheck().arrows);
+const without = { ...graph, edges: graph.edges.slice(0, 2) };
+await open();
+await page.mouse.click(...(await middle('rb-e-db--mail')));
+await page.keyboard.press('Delete');
+await page.waitForTimeout(600);
+await feed(without);
+await settle();
+await page.keyboard.press('Meta+Z');
+await page.waitForTimeout(600);
+check('an undone arrow deletion is sent', (await sent('edit')).at(-1)?.deleted === false && (await arrows()) === 3, await edits());
+await feed(without); // on its way before robind knew
+await settle();
+await page.evaluate(() => { window.__sent = []; window.__ws.onopen(); });
+check('and sent again until robind has it', (await edits()) === '[{"type":"edit","from":"db","to":"mail","deleted":false}]', await edits());
+await feed(graph);
+await settle();
+await page.evaluate(() => { window.__sent = []; window.__ws.onopen(); });
+check('and the arrow stays', (await arrows()) === 3 && (await edits()) === '[]', await edits());
+
+await open();
+await page.mouse.click(...(await middle('rb-n-mail')));
+await page.keyboard.press('Escape');
+await page.mouse.click(...(await middle('rb-n-mail')));
+await page.keyboard.press('Delete');
+await page.waitForTimeout(600);
+await page.evaluate(() => window.dispatchEvent(new PointerEvent('pointerdown')));
+await feed({ ...without, nodes: graph.nodes.filter((n) => n.id !== 'mail') });
+await feed(graph);
+await page.evaluate(() => window.dispatchEvent(new PointerEvent('pointerup')));
+await settle();
+check('a deletion confirmed by a graph that was not drawn no longer hides the shape', (await page.evaluate(() => window.__robinCheck().shapes)) === 4);
+
+await open();
+const [mx, my] = await middle('rb-n-mail');
+await page.mouse.move(mx, my + 20);
+await page.mouse.down();
+await page.mouse.move(mx, my + 80, { steps: 4 });
+await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+await page.waitForTimeout(100);
+await page.mouse.move(mx, my + 260, { steps: 8 });
+await feed(graph);
+const early = await drawn(rev, 700);
+await page.mouse.up();
+await page.waitForTimeout(100);
+const dropped = (await sent('edit')).at(-1);
+await settle();
+const put = (await scene()).find((e) => e.id === 'rb-n-mail');
+check('a drag that goes on after the window lost focus is kept to its end', !early && dropped?.y === Math.round(put.y) && Math.abs((await middle('rb-n-mail'))[1] - (my + 240)) < 5, JSON.stringify([early, my, await middle('rb-n-mail'), await sent('edit')]));
+
+await open();
+await page.evaluate(() => { window.dispatchEvent(new PointerEvent('pointerdown')); window.dispatchEvent(new Event('blur')); });
+await feed(graph);
+check('a press that ends in another app does not stop the drawing', await drawn(rev));
+
 await open();
 await retype('rb-n-mail', 'x'.repeat(60));
 check('a label is cut as robind cuts it', (await sent('edit')).at(-1)?.label === 'x'.repeat(48), await edits());

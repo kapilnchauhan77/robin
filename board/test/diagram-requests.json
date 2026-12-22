@@ -1,0 +1,986 @@
+[
+ {
+  "name": "end-1",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: i reckon that is the whole thing so you can close it out"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": true
+  }
+ },
+ {
+  "name": "end-2",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: let's call it finished here, we pick it up again on thursday"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": true
+  }
+ },
+ {
+  "name": "end-3",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: we have enough on the board, thanks for the help"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": true
+  }
+ },
+ {
+  "name": "end-4",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: wrap it up for today please"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": true
+  }
+ },
+ {
+  "name": "end-5",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard, may hold a request to you: okay that is everything from me Robin you can finish up with the picture now"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": true
+  }
+ },
+ {
+  "name": "end-6",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard, may hold a request to you: and I think that covers it, Robin, no more drawing for today, thank you all"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": true
+  }
+ },
+ {
+  "name": "end-7",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard, may hold a request to you: so we are done with this one Robin close the drawing"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": true
+  }
+ },
+ {
+  "name": "end-8",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard, may hold a request to you: The archive reads the ledger at night. Alright Robin, that will be all for the diagram."
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ],
+    [
+     "archive"
+    ]
+   ],
+   "ends": true
+  }
+ },
+ {
+  "name": "talk-stop-1",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard, may hold a request to you: Robin from support will stop the kiosk when the shift is over"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false
+  }
+ },
+ {
+  "name": "talk-stop-2",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard, may hold a request to you: we told Robin to finish the report and close the ticket before lunch"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false
+  }
+ },
+ {
+  "name": "talk-stop-3",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard, may hold a request to you: if you want to end it you just say Robin, stop drawing, and it is over"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false
+  }
+ },
+ {
+  "name": "talk-stop-4",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard, may hold a request to you: Robin is done with the training so the scanner is off on Fridays"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false
+  }
+ },
+ {
+  "name": "talk-stop-5",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard, may hold a request to you: then Robin closes the shop and the mailer sends the summary when the day is over"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false
+  }
+ },
+ {
+  "name": "talk-stop-6",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard, may hold a request to you: Dana and Robin stopped the old mailer last week because it was too slow"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false
+  }
+ },
+ {
+  "name": "req-stop-1",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: stop drawing so many arrows"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false
+  }
+ },
+ {
+  "name": "req-stop-2",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: finish the diagram with a legend for the team"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false,
+   "min_nodes": 5
+  }
+ },
+ {
+  "name": "req-stop-3",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: add a box called shift over after the mailer"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ],
+    [
+     "shift"
+    ]
+   ],
+   "ends": false
+  }
+ },
+ {
+  "name": "req-stop-4",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: stop putting the ledger in there, we do not use it"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false,
+   "absent": [
+    "ledger"
+   ]
+  }
+ },
+ {
+  "name": "req-stop-5",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: close the gap, connect the kiosk to the mailer"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false,
+   "edges": [
+    [
+     "kiosk",
+     "mailer"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "heard-stop-1",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard: okay we are done with the kiosk part, now the archive reads the ledger"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ],
+    [
+     "archive"
+    ]
+   ],
+   "ends": false
+  }
+ },
+ {
+  "name": "heard-stop-2",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard: when the scanner stops the kiosk shows an error and the day is over"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false
+  }
+ },
+ {
+  "name": "change-1",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard, may hold a request to you: the ledger is slow at noon Robin add a cache before the ledger and the cache is run by another team"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ],
+    [
+     "cache"
+    ]
+   ],
+   "ends": false
+  }
+ },
+ {
+  "name": "change-2",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard, may hold a request to you: we do not need that one any more so Robin take out the mailer please"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ]
+   ],
+   "ends": false,
+   "absent": [
+    "mailer"
+   ]
+  }
+ },
+ {
+  "name": "change-3",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard, may hold a request to you: it has a new name now Robin call the scanner reader from now on and the reader is faster"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ],
+    [
+     "reader"
+    ]
+   ],
+   "ends": false,
+   "absent": [
+    "scanner"
+   ]
+  }
+ },
+ {
+  "name": "change-4",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard, may hold a request to you: and Robin can you connect the kiosk to the ledger directly because it skips the scanner at night"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false,
+   "edges": [
+    [
+     "kiosk",
+     "ledger"
+    ]
+   ]
+  }
+ },
+ {
+  "name": "change-5",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: add a queue in front of the mailer the queue holds the messages for an hour"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ],
+    [
+     "queue"
+    ]
+   ],
+   "ends": false
+  }
+ },
+ {
+  "name": "change-6",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: rename the kiosk to front desk the front desk is open until nine"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ],
+    [
+     "front desk"
+    ]
+   ],
+   "ends": false,
+   "absent": [
+    "kiosk"
+   ]
+  }
+ },
+ {
+  "name": "change-7",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard, may hold a request to you: That part changed last month. Put in an archive box after the ledger, Robin. It keeps ten years."
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ],
+    [
+     "archive"
+    ]
+   ],
+   "ends": false
+  }
+ },
+ {
+  "name": "ring-1",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard, may hold a request to you: so the money ends up here Robin mark the ledger for us and that is where the audit starts"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false,
+   "rings": "ledger"
+  }
+ },
+ {
+  "name": "ring-2",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: can you make everybody look at the scanner for a second"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false,
+   "rings": "scanner"
+  }
+ },
+ {
+  "name": "ring-3",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard, may hold a request to you: I want to talk about the mail part Robin could you light up the mailer while I explain"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false,
+   "rings": "mailer"
+  }
+ },
+ {
+  "name": "ring-4",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: which box is it where the ticket starts, mark that one"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false,
+   "rings": "kiosk"
+  }
+ },
+ {
+  "name": "person-1",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard, may hold a request to you: Robin from finance reads the ledger every morning"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false,
+   "min_edges": 4
+  }
+ },
+ {
+  "name": "person-2",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard, may hold a request to you: we asked Robin to remove the mailer but it stays for now"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false
+  }
+ },
+ {
+  "name": "person-3",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard, may hold a request to you: Robin will add a second scanner next year if the budget is there"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false
+  }
+ },
+ {
+  "name": "person-4",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard, may hold a request to you: Robin and Dana approve the ticket before the scanner takes it"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false
+  }
+ },
+ {
+  "name": "person-5",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard, may hold a request to you: Robin owns the kiosk and highlights the errors in a sheet"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false
+  }
+ },
+ {
+  "name": "talk-1",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard, may hold a request to you: the audit tool reads the ledger too, Robin showed it to us in the spring"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ],
+    [
+     "audit"
+    ]
+   ],
+   "ends": false
+  }
+ },
+ {
+  "name": "talk-2",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard, may hold a request to you: I like how Robin draws this. The archive reads the ledger at night."
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ],
+    [
+     "archive"
+    ]
+   ],
+   "ends": false
+  }
+ }
+]

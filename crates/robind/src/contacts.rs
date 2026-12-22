@@ -199,8 +199,11 @@ pub struct Contacts {
     /// Person names from the history graph, normalised.
     known: Vec<String>,
     /// Names the user told Robin to forget (normalised, `forgotten.json`): never recorded or taken from the graph again.
-    forgotten: Vec<String>,
+    /// None while that file cannot be read: nothing is loaded or recorded then, and `ready` tries again.
+    forgotten: Option<Vec<String>>,
     dirty: bool,
+    /// `interactions.jsonl` may still name someone forgotten: the next write removes those lines too.
+    sweep: bool,
     last_write: Option<f64>,
 }
 
@@ -222,6 +225,11 @@ fn open_private(path: &Path, append: bool) -> std::io::Result<fs::File> {
     o.open(path)
 }
 
+/// Whether the forgotten names have `name` (normalised).
+fn is_in(forgotten: &Option<Vec<String>>, name: &str) -> bool {
+    forgotten.iter().flatten().any(|f| f == name)
+}
+
 impl Contacts {
     /// `~/Robin/history`.
     pub fn default_dir() -> Option<PathBuf> {
@@ -234,43 +242,65 @@ impl Contacts {
         dir.filter(|_| record).map(Contacts::open)
     }
 
-    /// Reads what is stored: the interactions (the source, without forgotten names), then `contacts.json` for later
-    /// `last_seen` times. A missing or broken file reads as empty.
+    /// Reads what is stored (`load`). Nothing while `forgotten.json` is damaged.
     pub fn open(dir: PathBuf) -> Self {
-        let mut c = Contacts { dir, rows: BTreeMap::new(), known: vec![], forgotten: vec![], dirty: false, last_write: None };
-        c.forgotten = crate::history::read_forgotten(&c.dir).unwrap_or_else(|e| {
+        let mut c = Contacts { dir, rows: BTreeMap::new(), known: vec![], forgotten: None, dirty: false, sweep: false, last_write: None };
+        if let Err(e) = c.ready() {
             eprintln!("robind: forgotten names not readable: {}", e.kind());
-            vec![]
-        });
-        if let Ok(text) = fs::read_to_string(c.dir.join("interactions.jsonl")) {
-            for v in text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
-                let (Some(name), Some(kind), Some(app), Some(t)) =
-                    (v["name"].as_str(), v["kind"].as_str().and_then(Kind::parse), v["app"].as_str(), v["t"].as_i64())
-                else {
-                    continue;
-                };
-                if c.forgotten.contains(&normalize(name)) {
-                    continue;
-                }
-                c.apply(&Seen { name: name.into(), kind, app: app.into() }, t);
-            }
-        }
-        if let Ok(g) = fs::read_to_string(c.dir.join("contacts.json")).map(|t| serde_json::from_str::<Value>(&t).unwrap_or_default()) {
-            for r in g["relations"].as_array().into_iter().flatten() {
-                let p = &r["properties"];
-                let (Some(name), Some(app), Some(last)) = (p["name"].as_str(), p["app"].as_str(), p["last_seen_unix"].as_i64()) else { continue };
-                if let Some(row) = c.rows.get_mut(&key(name, app)) {
-                    row.last_seen = row.last_seen.max(last);
-                }
-            }
         }
         c
     }
 
+    /// Loads the store once the forgotten names can be read.
+    fn ready(&mut self) -> std::io::Result<()> {
+        if self.forgotten.is_none() {
+            let forgotten = crate::history::read_forgotten(&self.dir)?;
+            self.load(&forgotten);
+            self.forgotten = Some(forgotten);
+            self.known.retain(|n| !is_in(&self.forgotten, n));
+            // A forgotten name is still on disk (a forget that could not finish, or an older version): it goes now.
+            if self.sweep {
+                if let Err(e) = self.write() {
+                    eprintln!("robind: contacts clean-up failed: {}", e.kind());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the interactions (the source, without forgotten names), then `contacts.json` for later `last_seen` times.
+    /// A missing or broken file reads as empty, a broken line is skipped.
+    fn load(&mut self, forgotten: &[String]) {
+        let bytes = fs::read(self.dir.join("interactions.jsonl")).unwrap_or_default();
+        for v in String::from_utf8_lossy(&bytes).lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
+            if v["name"].as_str().is_some_and(|n| forgotten.contains(&normalize(n))) {
+                self.sweep = true;
+                continue;
+            }
+            let (Some(name), Some(kind), Some(app), Some(t)) =
+                (v["name"].as_str(), v["kind"].as_str().and_then(Kind::parse), v["app"].as_str(), v["t"].as_i64())
+            else {
+                continue;
+            };
+            self.apply(&Seen { name: name.into(), kind, app: app.into() }, t);
+        }
+        if let Ok(g) = fs::read_to_string(self.dir.join("contacts.json")).map(|t| serde_json::from_str::<Value>(&t).unwrap_or_default()) {
+            for r in g["relations"].as_array().into_iter().flatten() {
+                let p = &r["properties"];
+                let (Some(name), Some(app), Some(last)) = (p["name"].as_str(), p["app"].as_str(), p["last_seen_unix"].as_i64()) else { continue };
+                self.sweep |= forgotten.contains(&normalize(name));
+                if let Some(row) = self.rows.get_mut(&key(name, app)) {
+                    row.last_seen = row.last_seen.max(last);
+                }
+            }
+        }
+    }
+
     /// The people in the history graph (normalised), when it was loaded or changed.
     pub fn set_known(&mut self, people: Vec<String>) {
+        let _ = self.ready();
         self.known = people;
-        self.known.retain(|n| !self.forgotten.contains(n));
+        self.known.retain(|n| !is_in(&self.forgotten, n));
     }
 
     /// Updates the row; true when this is the first sighting of the name in the app today (a line to append).
@@ -293,10 +323,14 @@ impl Contacts {
     }
 
     /// A conversation was on screen at `now` (unix ms). Appends the day's first sighting, and rewrites
-    /// `contacts.json` when a minute has passed since the last write. A forgotten name is never recorded again.
+    /// `contacts.json` when a minute has passed since the last write. A forgotten name is never recorded again,
+    /// and nothing is while the forgotten names cannot be read.
     pub fn record(&mut self, now: f64, s: &Seen) -> std::io::Result<()> {
-        if self.forgotten.contains(&normalize(&s.name)) {
+        if self.ready().is_err() {
             return Ok(());
+        }
+        if is_in(&self.forgotten, &normalize(&s.name)) {
+            return self.flush(now, false);
         }
         let t = (now / 1000.0) as i64;
         if self.apply(s, t) {
@@ -312,10 +346,35 @@ impl Contacts {
     /// Writes `contacts.json` (temporary file, then rename) if something changed and, unless `force`, a minute has
     /// passed since the last write.
     pub fn flush(&mut self, now: f64, force: bool) -> std::io::Result<()> {
-        if !self.dirty || (!force && self.last_write.is_some_and(|w| now - w < WRITE_EVERY_MS)) {
+        if !(self.dirty || self.sweep) || (!force && self.last_write.is_some_and(|w| now - w < WRITE_EVERY_MS)) {
             return Ok(());
         }
+        self.write()?;
+        self.last_write = Some(now);
+        Ok(())
+    }
+
+    /// Writes `contacts.json` and, after a forget, `interactions.jsonl` without the forgotten names. Their rows leave
+    /// memory only once both files are written, so a forget that failed finds them again.
+    fn write(&mut self) -> std::io::Result<()> {
         private_dir(&self.dir)?;
+        if self.sweep {
+            let path = self.dir.join("interactions.jsonl");
+            match fs::read(&path) {
+                Ok(bytes) => {
+                    // A broken line goes too: it may name anyone.
+                    let named = |l: &str| serde_json::from_str::<Value>(l).ok().and_then(|v| v["name"].as_str().map(normalize));
+                    let keep: String = String::from_utf8_lossy(&bytes)
+                        .lines()
+                        .filter(|l| named(l).is_some_and(|n| !is_in(&self.forgotten, &n)))
+                        .map(|l| format!("{l}\n"))
+                        .collect();
+                    crate::history::write_private(&path, keep.as_bytes())?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
         let tmp = self.dir.join(".contacts.json.tmp");
         {
             let mut f = open_private(&tmp, false)?;
@@ -323,8 +382,9 @@ impl Contacts {
             f.sync_all()?;
         }
         fs::rename(&tmp, self.dir.join("contacts.json"))?;
+        self.rows.retain(|(n, _), _| !is_in(&self.forgotten, n));
         self.dirty = false;
-        self.last_write = Some(now);
+        self.sweep = false;
         Ok(())
     }
 
@@ -333,7 +393,7 @@ impl Contacts {
         let mut entities = vec![json!({"id": "person_me", "type": "Person", "properties": {"name": "me"}})];
         let mut relations = vec![];
         let mut seen_ids = std::collections::BTreeSet::new();
-        for r in self.rows.values() {
+        for r in self.rows.iter().filter(|((n, _), _)| !is_in(&self.forgotten, n)).map(|(_, r)| r) {
             let other = id(&r.kind.entity().to_lowercase(), &normalize(&r.name));
             let app = id("app", &r.app);
             if seen_ids.insert(other.clone()) {
@@ -367,6 +427,11 @@ impl Contacts {
         n.sort();
         n.dedup();
         n
+    }
+
+    /// `~/Robin/history`.
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     pub fn len(&self) -> usize {
@@ -439,28 +504,15 @@ impl Contacts {
 
     /// Removes `names` (normalised) from `interactions.jsonl` and `contacts.json` (both rewritten) and adds them to
     /// `forgotten.json`. Returns the rows removed. On an error the rows stay in memory, so the name can be found and
-    /// forgotten again.
+    /// forgotten again, and the next write tries again too.
     pub fn forget(&mut self, now: f64, names: &[String]) -> std::io::Result<usize> {
-        let forgotten = crate::history::add_forgotten(&self.dir, names)?;
-        let path = self.dir.join("interactions.jsonl");
-        if path.exists() {
-            let keep: String = fs::read_to_string(&path)?
-                .lines()
-                .filter(|l| serde_json::from_str::<Value>(l).ok().and_then(|v| v["name"].as_str().map(normalize)).is_none_or(|x| !names.contains(&x)))
-                .map(|l| format!("{l}\n"))
-                .collect();
-            crate::history::write_private(&path, keep.as_bytes())?;
-        }
-        let before = self.rows.clone();
-        self.rows.retain(|(k, _), _| !names.contains(k));
-        self.dirty = true;
-        if let Err(e) = self.flush(now, true) {
-            self.rows = before;
-            return Err(e);
-        }
-        self.known.retain(|k| !names.contains(k));
-        self.forgotten = forgotten;
-        Ok(before.len() - self.rows.len())
+        self.ready()?;
+        self.forgotten = Some(crate::history::add_forgotten(&self.dir, names)?);
+        self.known.retain(|k| !is_in(&self.forgotten, k));
+        let before = self.rows.len();
+        self.sweep = true;
+        self.flush(now, true)?;
+        Ok(before - self.rows.len())
     }
 }
 
@@ -616,5 +668,83 @@ mod tests {
         assert!(Contacts::start(true, Some(d.path().join("h"))).is_some());
         assert_eq!(forget_cmd("forget it"), None);
         assert_eq!(forget_cmd("forget my progress on rust"), None);
+    }
+
+    #[test]
+    fn nothing_is_recorded_while_the_forgotten_names_cannot_be_read() {
+        let d = tmp();
+        let dir = d.path().join("h");
+        let mut c = Contacts::open(dir.clone());
+        c.record(DAY, &seen("Prashant", "Slack")).unwrap();
+        c.record(DAY, &seen("Kunal", "Slack")).unwrap();
+        c.forget(DAY, &["prashant".into()]).unwrap();
+        // A hand edit leaves a comma, and robind restarts.
+        fs::write(dir.join("forgotten.json"), r#"["prashant",]"#).unwrap();
+        let mut c = Contacts::open(dir.clone());
+        c.record(2.0 * DAY, &seen("Prashant", "Slack")).unwrap();
+        c.record(2.0 * DAY, &seen("Asha", "Slack")).unwrap();
+        c.flush(2.0 * DAY, true).unwrap();
+        assert!(c.names().is_empty() && c.lookup("open prashant").is_empty());
+        for f in ["interactions.jsonl", "contacts.json"] {
+            let t = fs::read_to_string(dir.join(f)).unwrap();
+            assert!(!t.contains("Prashant") && !t.contains("Asha") && t.contains("Kunal"), "{f}: {t}");
+        }
+        // Repaired: the next sighting loads what is stored, without a restart.
+        fs::write(dir.join("forgotten.json"), r#"["prashant"]"#).unwrap();
+        c.record(3.0 * DAY, &seen("Prashant", "Slack")).unwrap();
+        assert_eq!(c.names(), vec!["kunal"]);
+        c.record(3.0 * DAY, &seen("Asha", "Slack")).unwrap();
+        assert_eq!(c.names(), vec!["asha", "kunal"]);
+    }
+
+    #[test]
+    fn a_forgotten_name_left_on_disk_goes_at_the_next_start_or_write() {
+        let d = tmp();
+        let dir = d.path().join("h");
+        let mut c = Contacts::open(dir.clone());
+        c.record(DAY, &seen("Prashant", "Slack")).unwrap();
+        c.record(DAY, &seen("Kunal", "Slack")).unwrap();
+        c.flush(DAY, true).unwrap();
+        let clean = || ["interactions.jsonl", "contacts.json"].iter().all(|f| {
+            let t = fs::read_to_string(dir.join(f)).unwrap();
+            !t.contains("Prashant") && t.contains("Kunal")
+        });
+        // The rewrite fails (a folder is in the way of its temporary file): he can be forgotten again.
+        let block = dir.join(".interactions.jsonl.tmp");
+        fs::create_dir(&block).unwrap();
+        let p = ["prashant".to_string()];
+        assert!(c.forget(DAY, &p).is_err());
+        assert!(c.seen_in(&p, "Prashant").is_some() && !clean());
+        // Restarted while it still fails: not known, and still tried again.
+        let mut c2 = Contacts::open(dir.clone());
+        assert_eq!(c2.names(), vec!["kunal"]);
+        assert!(c2.record(DAY, &seen("Prashant", "Slack")).is_err() && !clean());
+        fs::remove_dir(&block).unwrap();
+        c2.record(DAY, &seen("Prashant", "Slack")).unwrap();
+        assert!(clean());
+        // A start alone cleans both files.
+        c.forgotten = Some(vec![]);
+        c.sweep = false;
+        c.record(3.0 * DAY, &seen("Prashant", "Slack")).unwrap();
+        c.flush(3.0 * DAY, true).unwrap();
+        assert!(!clean());
+        Contacts::open(dir.clone());
+        assert!(clean());
+    }
+
+    #[test]
+    fn a_line_cut_inside_a_character_does_not_stop_a_forget() {
+        let d = tmp();
+        let dir = d.path().join("h");
+        let mut c = Contacts::open(dir.clone());
+        c.record(DAY, &seen("Prashant", "Slack")).unwrap();
+        c.record(DAY, &seen("Kunal", "Slack")).unwrap();
+        let mut f = fs::OpenOptions::new().append(true).open(dir.join("interactions.jsonl")).unwrap();
+        f.write_all(b"{\"t\":1,\"name\":\"Zo\xc3").unwrap();
+        let mut c = Contacts::open(dir.clone());
+        assert_eq!(c.len(), 2, "the whole lines are read");
+        assert_eq!(c.forget(DAY, &["prashant".into()]).unwrap(), 1);
+        let t = fs::read_to_string(dir.join("interactions.jsonl")).unwrap();
+        assert!(t.contains("Kunal") && t.lines().count() == 1, "{t}");
     }
 }

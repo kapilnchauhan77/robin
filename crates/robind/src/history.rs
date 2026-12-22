@@ -163,6 +163,13 @@ pub fn read_forgotten(dir: &Path) -> std::io::Result<Vec<String>> {
     }
 }
 
+/// What to tell the user when `forgotten.json` in `dir` cannot be read: trying again does not help until it is repaired.
+pub fn forgotten_damaged(dir: &Path) -> Option<String> {
+    read_forgotten(dir).err().map(|_| {
+        "Robin can\u{2019}t read its list of forgotten names, so it isn\u{2019}t using your history or remembering conversations. Repair ~/Robin/history/forgotten.json (often an extra or missing comma).".to_string()
+    })
+}
+
 /// Adds `names` (normalised) to `forgotten.json`, each once, and returns the list.
 pub fn add_forgotten(dir: &Path, names: &[String]) -> std::io::Result<Vec<String>> {
     let mut list = read_forgotten(dir)?;
@@ -610,6 +617,8 @@ pub struct History {
     checked: Option<f64>,
     /// A `read` is under way on a worker thread.
     loading: bool,
+    /// The user was told why the graph does not load (`load_failed`).
+    told: bool,
 }
 
 /// `graph.json` as a worker thread read it, for `History::install`.
@@ -627,7 +636,7 @@ impl History {
     }
 
     fn empty(dir: PathBuf) -> Self {
-        History { dir, graph: Graph::default(), index: HashMap::new(), degree: HashMap::new(), forgotten: vec![], mtime: None, checked: None, loading: false }
+        History { dir, graph: Graph::default(), index: HashMap::new(), degree: HashMap::new(), forgotten: vec![], mtime: None, checked: None, loading: false, told: false }
     }
 
     /// Reads `graph.json` now (a missing or broken file is an empty graph), without the forgotten names.
@@ -655,6 +664,7 @@ impl History {
     /// Takes a graph `read` loaded: the forgotten names (also any forgotten since it was read) are left out.
     pub fn install(&mut self, l: Loaded) {
         self.loading = false;
+        self.told = false;
         // A forget that rewrote graph.json while this was read is newer, and already in this graph once applied.
         self.mtime = self.mtime.max(l.mtime);
         for f in l.forgotten {
@@ -667,9 +677,19 @@ impl History {
         self.reindex();
     }
 
-    /// A load ended without a graph: the next check may try again.
-    pub fn load_failed(&mut self) {
+    /// A load ended without a graph: the next check may try again. Returns the card for a damaged `forgotten.json`, once
+    /// until a load works; `app` is whether the app is there to show it.
+    pub fn load_failed(&mut self, app: bool) -> Option<String> {
         self.loading = false;
+        if self.told {
+            return None;
+        }
+        self.told = app;
+        match read_forgotten(&self.dir) {
+            Err(e) => eprintln!("robind: history not loaded: forgotten names not readable: {}", e.kind()),
+            Ok(_) => eprintln!("robind: history not loaded: graph not readable"),
+        }
+        forgotten_damaged(&self.dir).filter(|_| app)
     }
 
     fn reindex(&mut self) {
@@ -1002,9 +1022,16 @@ pub fn answer(h: &History, c: Option<&Contacts>, said: &str) -> (String, usize) 
 }
 
 /// "Forget X" before its click-only card: the name it shows, every name to forget (normalised) and the card's text. Err
-/// is the answer when nothing is known by that name, or several names fit.
+/// is the answer when nothing is known by that name, several names fit, or the forgotten names cannot be read.
 pub fn forget_ask(h: Option<&History>, c: Option<&Contacts>, said: &str) -> Result<(String, Vec<String>, String), String> {
+    if let Some(text) = h.map(History::dir).or(c.map(Contacts::dir)).and_then(forgotten_damaged) {
+        return Err(text);
+    }
     let (entity, names, several) = identify(h, c, said);
+    // Also when a chat has just that name: the card would name one of them and leave the others.
+    if !several.is_empty() {
+        return Err(which_one(&several));
+    }
     let graph = h.zip(entity).map(|(h, i)| {
         let e = &h.graph.entities[i];
         (e.name.clone(), 1 + h.graph.relations.iter().filter(|r| r.source_id == e.id || r.target_id == e.id).count())
@@ -1012,8 +1039,7 @@ pub fn forget_ask(h: Option<&History>, c: Option<&Contacts>, said: &str) -> Resu
     let name = graph.as_ref().map(|g| g.0.clone()).or_else(|| c.and_then(|c| c.stored(&names))).unwrap_or_default();
     let seen = c.and_then(|c| c.seen_in(&names, &name));
     let from = match (seen, graph) {
-        (None, None) if several.is_empty() => return Err("Robin doesn\u{2019}t remember anyone by that name.".into()),
-        (None, None) => return Err(which_one(&several)),
+        (None, None) => return Err("Robin doesn\u{2019}t remember anyone by that name.".into()),
         (Some(s), None) => s,
         (None, Some((_, k))) => format!("{k} facts in your history graph"),
         (Some(s), Some((_, k))) => format!("{s}, and {k} facts in your history graph"),
@@ -1058,7 +1084,9 @@ mod tests {
         let Some(d) = h.changed(now, force) else { return false };
         match History::read(&d) {
             Some(l) => h.install(l),
-            None => h.load_failed(),
+            None => {
+                h.load_failed(true);
+            }
         }
         true
     }
@@ -1362,9 +1390,13 @@ mod tests {
             if alias {
                 g.entities.iter_mut().filter(|e| e.name.starts_with("Akshay")).for_each(|e| e.aliases.push("Akshay".into()));
             }
-            let (_d, h) = hist(&g);
+            let (d, h) = hist(&g);
             assert_eq!(answer(&h, None, "Akshay"), (which.to_string(), 0));
             assert_eq!(forget_ask(Some(&h), None, "Akshay").unwrap_err(), which);
+            // A chat named just "Akshay" does not make it one of them.
+            let mut c = Contacts::open(d.path().join("c"));
+            c.record(0.0, &chat("Akshay", "WhatsApp")).unwrap();
+            assert_eq!(forget_ask(Some(&h), Some(&c), "Akshay").unwrap_err(), which);
             assert!(answer(&h, None, "Stripe").0.starts_with("Stripe Inc (Organisation)"));
         }
         // Forgetting one of them leaves the other, now and at the next refresh.
@@ -1414,9 +1446,16 @@ mod tests {
         assert!(h.find("Akshay Rao").is_some(), "not forgotten yet: it can be said again");
         assert!(History::read(&dir).is_none(), "a graph never loads without the names to leave out");
         let mut c = Contacts::open(dir.clone());
-        c.record(0.0, &chat("Akshay Rao", "Slack")).unwrap();
         assert!(c.forget(1.0, &["akshay rao".into()]).is_err());
-        assert_eq!(c.len(), 1);
+        // The user is told which file to repair: on "forget" each time, and once when the graph does not load.
+        assert!(forget_ask(Some(&h), Some(&c), "Akshay Rao").unwrap_err().contains("forgotten.json"));
+        assert!(forget_ask(None, Some(&c), "Akshay Rao").unwrap_err().contains("forgotten.json"));
+        assert_eq!(h.load_failed(false), None, "no app yet to show it");
+        assert!(h.load_failed(true).unwrap().contains("forgotten.json"));
+        assert_eq!(h.load_failed(true), None);
+        fs::write(dir.join("forgotten.json"), "[\"zara khan\"]").unwrap();
+        assert_eq!(forgotten_damaged(&dir), None);
+        assert!(forget_ask(Some(&h), Some(&c), "Akshay Rao").is_ok());
     }
 
     #[test]
@@ -1442,7 +1481,7 @@ mod tests {
         fs::File::options().write(true).open(dir.join("graph.json")).unwrap().set_modified(t).unwrap();
         let got = h.changed(3.0, true).unwrap();
         assert!(History::read(&got).is_none());
-        h.load_failed();
+        assert_eq!(h.load_failed(true), None, "nothing the user can repair by hand");
         assert!(h.find("akshay rao").is_some());
         assert!(h.changed(4.0, true).is_some());
     }

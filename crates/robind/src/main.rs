@@ -2160,7 +2160,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     b.names_dirty = true;
                                     eprintln!("robind: history loaded entities={} relations={}", h.len(), h.relations());
                                 }
-                                None => h.load_failed(),
+                                None => {
+                                    if let Some(text) = h.load_failed(client.is_some()) {
+                                        let card = Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: true });
+                                        flush(vec![card], &client, &mut audit, &mut b, &dg);
+                                    }
+                                }
                             }
                         }
                     }
@@ -2177,7 +2182,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 history_build::done_text(st.as_ref().unwrap_or(&serde_json::Value::Null))
                             }
                             (_, history_build::Done::Busy) => "A history update is already running.".to_string(),
-                            _ => "The history update failed. Say \u{201c}Robin, refresh my history\u{201d} to try again.".to_string(),
+                            _ => b.history.as_ref().and_then(|h| history::forgotten_damaged(h.dir())).unwrap_or_else(|| "The history update failed. Say \u{201c}Robin, refresh my history\u{201d} to try again.".to_string()),
                         };
                         eprintln!("robind: history refresh done code={code:?}");
                         let counts = st.as_ref().map(|s| serde_json::json!({"entities": s["after"]["entities"], "relations": s["after"]["relations"], "to_model": s["notes"]["to_model"], "failed": failed})).unwrap_or_default();
@@ -2395,8 +2400,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                                 });
                                                 outs.push(Out::Audit(serde_json::json!({"t": now, "kind": "contacts_forget", "removed": removed})));
                                             }
-                                            // After a failure the graph keeps the entity, so the next "forget" finds the same names.
-                                            if let (Some(h), false) = (b.history.as_mut(), failed) {
+                                            // Also after a failure above: contacts.rs tries its files again by itself.
+                                            if let Some(h) = b.history.as_mut() {
                                                 let r = h.forget(&names);
                                                 if let Err(e) = &r {
                                                     failed = true;

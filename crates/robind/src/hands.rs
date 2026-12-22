@@ -1871,7 +1871,7 @@ mod tests {
         let mut h = hands();
         let j = started(&mut h, 0.0);
         let o = h.on_model_done(10.0, &j.id, j.attempt, Err("claude_limit".into()));
-        assert_eq!(card(&o).as_deref(), Some(look::ERR_LIMIT), "ends at once, with the reason");
+        assert_eq!(card(&o).as_deref(), Some(look::ERR_CLAUDE_LIMIT), "ends at once, with the reason");
         assert!(h.take_jobs().is_empty());
     }
 

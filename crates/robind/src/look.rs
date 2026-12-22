@@ -40,8 +40,10 @@ pub const ERR_NO_DISPLAY: &str = "I can't find the display under the pointer. Tr
 pub const ERR_ENCODE: &str = "I couldn't read the screenshot. Try again.";
 pub const ERR_MODEL: &str = "I couldn't work that out. Try again.";
 pub const ERR_NO_CLAUDE: &str = "I can't reach the model. Is Codex or Claude Code installed and signed in?";
-pub const ERR_LIMIT: &str = "The model's usage limit is reached. Try again later.";
-pub const ERR_SIGNED_OUT: &str = "The model needs you to sign in. Sign in to Codex or Claude Code, then try again.";
+pub const ERR_CLAUDE_LIMIT: &str = "Claude's usage limit is reached. Try again later.";
+pub const ERR_CODEX_LIMIT: &str = "Codex's usage limit is reached. Try again later.";
+pub const ERR_CLAUDE_SIGNED_OUT: &str = "Claude Code is signed out. Sign in to Claude Code, then try again.";
+pub const ERR_CODEX_SIGNED_OUT: &str = "Codex is signed out. Sign in to Codex, then try again.";
 pub const ERR_OFFLINE: &str = "I can't reach the model. Check your internet connection, then try again.";
 
 /// The card for a model error that asking again now does not fix (codes from brain.rs and codex.rs). `None` for the
@@ -49,9 +51,11 @@ pub const ERR_OFFLINE: &str = "I can't reach the model. Check your internet conn
 pub fn model_down(code: &str) -> Option<&'static str> {
     match code {
         "no_claude" | "api_key" => Some(ERR_NO_CLAUDE),
-        "claude_limit" | "codex_limit" => Some(ERR_LIMIT),
-        "claude_signed_out" | "codex_signed_out" => Some(ERR_SIGNED_OUT),
-        "claude_offline" => Some(ERR_OFFLINE),
+        "claude_limit" => Some(ERR_CLAUDE_LIMIT),
+        "codex_limit" => Some(ERR_CODEX_LIMIT),
+        "claude_signed_out" => Some(ERR_CLAUDE_SIGNED_OUT),
+        "codex_signed_out" => Some(ERR_CODEX_SIGNED_OUT),
+        "claude_offline" | "codex_offline" => Some(ERR_OFFLINE),
         _ => None,
     }
 }
@@ -1529,7 +1533,10 @@ mod tests {
 
     #[test]
     fn a_limit_a_sign_in_and_no_network_each_have_their_card() {
-        for (code, text) in [("claude_limit", ERR_LIMIT), ("codex_limit", ERR_LIMIT), ("claude_signed_out", ERR_SIGNED_OUT), ("codex_signed_out", ERR_SIGNED_OUT), ("claude_offline", ERR_OFFLINE)] {
+        for (code, text) in [
+            ("claude_limit", ERR_CLAUDE_LIMIT), ("codex_limit", ERR_CODEX_LIMIT), ("claude_signed_out", ERR_CLAUDE_SIGNED_OUT),
+            ("codex_signed_out", ERR_CODEX_SIGNED_OUT), ("claude_offline", ERR_OFFLINE), ("codex_offline", ERR_OFFLINE),
+        ] {
             let mut l = Look::new("haiku");
             let id = asked(&mut l, 1, "whats this", 0.0);
             let o = l.on_model_done(900.0, &id, 1, Err(code.into()));

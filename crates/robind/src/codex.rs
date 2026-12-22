@@ -547,9 +547,17 @@ fn error_code(turn: &Value) -> String {
         "codex_limit".into()
     } else if info.contains("unauthorized") {
         "codex_signed_out".into()
+    } else if unconnected(&turn["error"]) {
+        "codex_offline".into()
     } else {
         "model".into()
     }
+}
+
+/// The connection itself failed: no HTTP status came back.
+fn unconnected(error: &Value) -> bool {
+    const KINDS: &[&str] = &["httpConnectionFailed", "responseStreamConnectionFailed", "responseStreamDisconnected", "responseTooManyFailedAttempts"];
+    error["codexErrorInfo"].as_object().is_some_and(|o| o.iter().any(|(k, v)| KINDS.contains(&k.as_str()) && v["httpStatusCode"].is_null()))
 }
 
 /// Interrupts the turn unless it completed: a dropped (aborted, timed out) turn stops on the server too. Armed before
@@ -615,6 +623,7 @@ impl Thread {
         let turn_id = r["turn"]["id"].as_str().ok_or("codex_error")?.to_string();
         guard.turn = Some(turn_id.clone());
         let (mut text, mut done_text, mut first) = (String::new(), None::<String>, true);
+        let mut offline = 0;
         loop {
             let Some(m) = self.rx.recv().await else { return Err("codex_down".into()) };
             let p = &m["params"];
@@ -624,6 +633,13 @@ impl Thread {
             }
             match m["method"].as_str().unwrap_or("") {
                 "robin/refused" => return Err("tool_refused".into()),
+                // The server still retries (`willRetry`), for longer than the caller waits.
+                "error" if unconnected(&p["error"]) => {
+                    offline += 1;
+                    if offline >= crate::brain::OFFLINE_RETRIES {
+                        return Err("codex_offline".into());
+                    }
+                }
                 "item/started" => {
                     let ty = p["item"]["type"].as_str().unwrap_or("");
                     if !ALLOWED_ITEMS.contains(&ty) {
@@ -755,6 +771,14 @@ pub(crate) mod fake {
                         "ask" => out.push(json!({"id": "srv1", "method": "item/commandExecution/requestApproval", "params": {"threadId": th}})),
                         "fail" => out.push(done("failed", json!({"message": "SECRET-CONTENT leaked", "codexErrorInfo": "other"}))),
                         "unauth" => out.push(done("failed", json!({"message": "token revoked", "codexErrorInfo": "unauthorized"}))),
+                        "offline" | "blip" => {
+                            let e = json!({"message": "SECRET-CONTENT", "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": null}}});
+                            let retry = n("error", json!({"turnId": tu, "willRetry": true, "error": e}));
+                            out.push(retry.clone());
+                            out.push(if text == "blip" { done("completed", Value::Null) } else { retry });
+                        }
+                        "unreachable" => out.push(done("failed", json!({"message": "x", "codexErrorInfo": {"responseTooManyFailedAttempts": {"httpStatusCode": null}}}))),
+                        "busy" => out.push(done("failed", json!({"message": "x", "codexErrorInfo": {"responseTooManyFailedAttempts": {"httpStatusCode": 503}}}))),
                         "compact" => {
                             out.push(n("item/started", json!({"turnId": tu, "item": {"type": "contextCompaction"}})));
                             out.push(n("item/completed", json!({"turnId": tu, "item": {"type": "agentMessage", "text": "re:compact"}})));
@@ -857,6 +881,19 @@ mod tests {
         let e = ask(&mut t, "fail").await.unwrap_err();
         assert_eq!(e, "model");
         assert!(!e.contains("SECRET"));
+    }
+
+    #[tokio::test]
+    async fn a_turn_without_a_connection_ends_as_offline_before_the_retries_do() {
+        let f = Fake::new();
+        let c = codex(&f);
+        for (say, want) in [("offline", Err("codex_offline")), ("unreachable", Err("codex_offline")), ("busy", Err("model")), ("blip", Ok(""))] {
+            let mut t = c.thread("sys", "low").await.unwrap();
+            let r = tokio::time::timeout(Duration::from_secs(2), ask(&mut t, say)).await.expect("ends");
+            assert_eq!(r.as_deref().map_err(String::as_str), want, "{say}");
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(f.methods().iter().filter(|m| *m == "turn/interrupt").count(), 1, "the retrying turn is stopped");
     }
 
     #[tokio::test]

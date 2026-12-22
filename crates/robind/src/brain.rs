@@ -240,11 +240,11 @@ impl Brain {
         }
     }
 
-    /// A Claude conversation after the primary failed with `why`. Without Claude Code the primary's limit or sign-in is
-    /// what the user can fix, so that code stays.
+    /// A Claude conversation after the primary failed with `why`. Without Claude Code the primary's limit, sign-in
+    /// or missing network is what the user can fix, so that code stays.
     async fn open_claude(&self, model: &str, system: &str, effort: &str, warm: Option<&str>, why: Option<&str>) -> Result<Box<dyn Conversation>, String> {
         self.claude.open(model, system, effort, warm).await.map_err(|e| match why {
-            Some(w @ ("codex_limit" | "codex_signed_out")) if e == "no_claude" => w.to_string(),
+            Some(w @ ("codex_limit" | "codex_signed_out" | "codex_offline")) if e == "no_claude" => w.to_string(),
             _ => e,
         })
     }
@@ -339,13 +339,31 @@ impl Session {
 fn claude_error(code: Option<&str>, text: &str) -> &'static str {
     use crate::diagram::session::Problem;
     let t = text.to_lowercase();
-    match Problem::of(code, text) {
-        Some(Problem::Limit) => "claude_limit",
+    let has = |k: &[&str]| k.iter().any(|k| t.contains(k));
+    // A busy server, sent with the same code as a usage limit: asking again works.
+    if has(&["not your usage limit", "temporarily limiting"]) {
+        return "model";
+    }
+    match Problem::of(code, "") {
+        Some(Problem::Limit) => return "claude_limit",
+        Some(Problem::SignIn) => return "claude_signed_out",
+        None => {}
+    }
+    if has(&["unable to connect", "connection error"]) {
+        return "claude_offline";
+    }
+    // "Context limit reached" and other limits are not the plan's.
+    if has(&["usage limit", "spend limit"]) || (has(&["hit your", "limit reached"]) && t.contains("limit") && !t.contains("context")) {
+        return "claude_limit";
+    }
+    match Problem::of(None, text) {
         Some(Problem::SignIn) => "claude_signed_out",
-        None if t.contains("unable to connect") || t.contains("connection error") => "claude_offline",
-        None => "model",
+        _ => "model",
     }
 }
+
+/// Failed connections in one turn after which it ends as offline. Both CLIs retry for longer than the callers wait.
+pub const OFFLINE_RETRIES: u32 = 2;
 
 /// One `claude -p` process.
 struct ClaudeProc {
@@ -386,12 +404,20 @@ impl ClaudeProc {
         let mut first = true;
         // The CLI's error code comes on the made-up reply before the result.
         let mut code: Option<String> = None;
+        let mut unconnected = 0;
         while let Some(line) = self.lines.next_line().await.map_err(|_| "model")? {
             let Ok(ev) = serde_json::from_str::<Value>(&line) else { continue };
             match ev["type"].as_str() {
                 Some("system") if ev["subtype"] == "init" => {
                     if ev["apiKeySource"] != "none" {
                         return Err("api_key".into());
+                    }
+                }
+                // No HTTP status: the connection itself failed.
+                Some("system") if ev["subtype"] == "api_retry" && ev["error_status"].is_null() => {
+                    unconnected += 1;
+                    if unconnected >= OFFLINE_RETRIES {
+                        return Err("claude_offline".into());
                     }
                 }
                 Some("stream_event") if ev["event"]["type"] == "content_block_delta" => {
@@ -731,6 +757,12 @@ mod tests {
             ("", "Not logged in", "claude_signed_out"),
             ("", "API Error: Unable to connect to API (ENOTFOUND)", "claude_offline"),
             ("", "API Error: 500", "model"),
+            ("", "API Error: Server is temporarily limiting requests (not your usage limit)", "model"),
+            (r#""error":"rate_limit","#, "API Error: Server is temporarily limiting requests (not your usage limit)", "model"),
+            ("", "Context limit reached", "model"),
+            ("", "input length and max_tokens exceed context limit", "model"),
+            ("", "You have hit your session limit", "claude_limit"),
+            ("", "5-hour limit reached", "claude_limit"),
         ].into_iter().enumerate() {
             let bin = dir.join(format!("claude{i}"));
             let sh = format!("#!/bin/sh\nread l\necho '{{\"type\":\"assistant\",{code}\"message\":{{}}}}'\necho '{{\"type\":\"result\",\"is_error\":true,\"result\":\"{reply}\"}}'\n");
@@ -738,6 +770,29 @@ mod tests {
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
             let mut s = Brain::new(None, Rc::new(ClaudeBackend { claude: Some(bin) }), true).open("haiku", "sys", "low", None).await.unwrap();
             assert_eq!(s.turn(text("q"), |_| {}).await.unwrap_err(), want);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_keeps_failing_to_connect_ends_as_offline_while_the_cli_still_retries() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("robin-offline-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let retry = |status: &str| format!("echo '{{\"type\":\"system\",\"subtype\":\"api_retry\",\"error_status\":{status}}}'\n");
+        let ok = "echo '{\"type\":\"result\",\"is_error\":false,\"result\":\"hi\"}'\n";
+        for (i, (lines, want)) in [
+            // Never a result: the CLI is still waiting for its next try.
+            (format!("{}{}exec sleep 30\n", retry("null"), retry("null")), Err("claude_offline".to_string())),
+            (format!("{}{ok}", retry("null")), Ok("hi".to_string())),
+            (format!("{}{}{ok}", retry("529"), retry("529")), Ok("hi".to_string())),
+        ].into_iter().enumerate() {
+            let bin = dir.join(format!("claude{i}"));
+            std::fs::write(&bin, format!("#!/bin/sh\nread l\n{lines}")).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut s = Brain::new(None, Rc::new(ClaudeBackend { claude: Some(bin) }), true).open("haiku", "sys", "low", None).await.unwrap();
+            let r = tokio::time::timeout(std::time::Duration::from_secs(10), s.turn(text("q"), |_| {})).await.expect("does not wait for the retries");
+            assert_eq!(r, want, "{i}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

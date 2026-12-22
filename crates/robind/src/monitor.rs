@@ -22,7 +22,7 @@ use crate::ipc::{Outgoing, PresenceState};
 use crate::look::{Element, Mark, MarkKind, Screen};
 use crate::rules::Rules;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 /// The running picture's length limit.
 pub const SUMMARY_MAX: usize = 600;
@@ -235,8 +235,9 @@ pub struct Monitor {
     card: Option<Card>,
     shown: VecDeque<f64>,
     topics: HashMap<u64, f64>,
-    /// Hashes of the error messages already raised, per app: coming back to the app does not raise them again.
-    errors_seen: HashSet<u64>,
+    /// Error messages a check already ran for (hash to app and when last on screen): coming back to the app does not
+    /// raise them again. Forgotten once gone from the app's window, or after TOPIC_MS unseen.
+    errors_seen: HashMap<u64, (String, f64)>,
     /// Per signal: 1.0 at first, halved by each Dismiss, doubled (up to 1.0) by Show me.
     weight: HashMap<Signal, f64>,
     next: u64,
@@ -249,7 +250,7 @@ impl Monitor {
             on: false, eval, glance: None, changed_text: String::new(), moved_at: f64::MIN, inputs: VecDeque::new(), undos: VecDeque::new(),
             switches: VecDeque::new(), robin: VecDeque::new(), pending: vec![], summary: String::new(), refreshed_at: f64::MIN,
             dirty: false, new_words: 0, refreshing: None, checking: None, last_check: f64::MIN, asked: None, card: None,
-            shown: VecDeque::new(), topics: HashMap::new(), errors_seen: HashSet::new(), weight: HashMap::new(), next: 0, next_tick: 0.0,
+            shown: VecDeque::new(), topics: HashMap::new(), errors_seen: HashMap::new(), weight: HashMap::new(), next: 0, next_tick: 0.0,
         }
     }
 
@@ -394,15 +395,21 @@ impl Monitor {
         let typed = s.elements.iter().filter(|e| !e.secure).map(|e| e.value_len).sum();
         let moved = changed || prev.is_none_or(|g| g.text != text || g.typed != typed);
         let errors = error_texts(s);
-        // New in this window; after another app, never raised before.
+        let hashes: Vec<u64> = errors.iter().map(|e| error_hash(&app, e)).collect();
+        self.errors_seen.retain(|h, (a, t)| {
+            let shown = hashes.contains(h);
+            let keep = now - *t < TOPIC_MS && (*a != app || shown);
+            if shown {
+                *t = now;
+            }
+            keep
+        });
+        // New in this window; after another app, not checked before.
         let new_error = errors.iter().any(|e| match prev.filter(|g| g.app == app) {
             Some(g) => !g.errors.contains(e),
-            None => !self.errors_seen.contains(&error_hash(&app, e)),
+            None => !self.errors_seen.contains_key(&error_hash(&app, e)),
         });
         let elements = s.elements.iter().filter(|e| !e.secure && e.frame.w > 0.0 && e.frame.h > 0.0).cloned().collect();
-        if self.on {
-            self.errors_seen.extend(errors.iter().map(|e| error_hash(&app, e)));
-        }
         self.glance = Some(Glanced { t: now, app, title, text, typed, errors, elements });
         if !self.on {
             return;
@@ -475,6 +482,9 @@ impl Monitor {
         if let Some(&s) = pending.first() {
             if self.may_show(gate) && self.checking.is_none() && now - self.last_check >= CHECK_GAP_MS {
                 self.last_check = now;
+                if let Some(g) = self.glance.as_ref().filter(|_| s == Signal::Error) {
+                    self.errors_seen.extend(g.errors.iter().map(|e| (error_hash(&g.app, e), (g.app.clone(), now))));
+                }
                 out.extend(self.start_check(now, s, now, false, gate));
             }
         }
@@ -1103,6 +1113,33 @@ mod tests {
         m.on_screen(T0 + 200_000.0, &screen("amb5", "Pages", "Report", &["The document couldn't be saved"]), &gate(&r));
         assert!(checks(&m.tick(T0 + 205_000.0, &gate(&r))).is_empty());
         assert!(error_texts(&screen("x", "Pages", "Report", &["All saved"])).is_empty());
+    }
+
+    #[test]
+    fn an_error_that_came_back_or_was_never_checked_is_a_signal_on_return() {
+        let r = rules();
+        let xcode = |id: &str, text: &str| screen(id, "Xcode", "App", &[text]);
+        let safari = |id: &str| screen(id, "Safari", "Home", &["Welcome to the site"]);
+        let mut m = on();
+        m.on_screen(T0, &xcode("a1", "Build failed"), &gate(&r));
+        assert_eq!(checks(&m.tick(T0 + 1000.0, &gate(&r))).len(), 1);
+        // Fixed, then broken again while the user is in Safari.
+        m.on_screen(T0 + 100_000.0, &xcode("a2", "Build done"), &gate(&r));
+        m.on_screen(T0 + 130_000.0, &safari("a3"), &gate(&r));
+        m.on_screen(T0 + 200_000.0, &xcode("a4", "Build failed"), &gate(&r));
+        assert_eq!(checks(&m.tick(T0 + 205_000.0, &gate(&r))).len(), 1, "a new failure");
+        // Fixed without a glance in between: counts as new after TOPIC_MS unseen.
+        m.on_screen(T0 + 230_000.0, &safari("a5"), &gate(&r));
+        let t = T0 + 230_000.0 + TOPIC_MS;
+        m.on_screen(t, &xcode("a6", "Build failed"), &gate(&r));
+        assert_eq!(checks(&m.tick(t + 5000.0, &gate(&r))).len(), 1);
+        // First seen in quiet hours: no check ran, so coming back raises it.
+        let mut m = on();
+        m.on_screen(T0, &xcode("b1", "Build failed"), &gate(&r));
+        assert!(checks(&m.tick(T0 + 1000.0, &Gate { quiet: true, ..gate(&r) })).is_empty());
+        m.on_screen(T0 + 30_000.0, &safari("b2"), &gate(&r));
+        m.on_screen(T0 + 60_000.0, &xcode("b3", "Build failed"), &gate(&r));
+        assert_eq!(checks(&m.tick(T0 + 65_000.0, &gate(&r))).len(), 1);
     }
 
     #[test]

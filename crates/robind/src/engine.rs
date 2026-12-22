@@ -621,15 +621,26 @@ impl Engine {
                 || (crate::attention::is_correction(&r) && !crate::look::is_dismissal(&r) && self.task_recent(now, CORRECTION_MS));
             ok.then_some(r)
         });
-        // "Robin, never mind, open Notes": the request after the thank-you or dismissal counts.
-        let wake_rest = wake_rest.map(|c| {
+        // "Robin, never mind, open Notes": the request after the thank-you or dismissal counts. So it does in the window a
+        // bare "Robin." opened.
+        let after = |c: String| {
             let request = |r: &String| {
                 grammar::parse(r).is_some() || crate::teach::start(r).is_some() || crate::look::question(r).is_some()
                     || (t.text.contains('?') && crate::look::question_shaped(r, true))
                     || (r.split_whitespace().count() >= 3 && crate::hands::task_goal(r, true).is_some())
+                    || crate::diagram::trigger::parse(r).is_some() || is_restart(r) || voice_cmd(r).is_some()
+                    || (self.drawing && (matches!(r.as_str(), "stop" | "stop it") || talk_request(r, &self.board_labels).is_some()))
+                    || crate::jobs::hook(r).is_some_and(|_| self.jobs_on || r.contains("job"))
+                    || crate::monitor::is_ask(r) || crate::notify::is_ask(r)
+                    || crate::agents::ask(r).is_some() || crate::agents::tell(r).is_some() || crate::agents::is_status(r) || crate::agents::doc_ask(r).is_some()
+                    || crate::teach::control(r, true, self.teach).is_some() || crate::teach::is_review(r)
+                    || crate::guide::is_run(r) || crate::history::is_refresh(r)
+                    || (self.guide != crate::guide::Mode::Idle && crate::guide::reply(r, self.guide, self.hands).is_some())
             };
             crate::look::after_dismissal(&c).filter(request).unwrap_or(c)
-        });
+        };
+        let named_window = wake_rest.is_none() && self.utt.as_ref().is_some_and(|u| u.wake_follow);
+        let (wake_rest, norm) = (wake_rest.map(after), if named_window { after(norm) } else { norm });
         // The window may open while the speaker is already talking (Robin answered mid-sentence): an utterance that
         // overlaps it counts as in it.
         let (open_now, talking_now) = (self.follow.is_open(now), self.follow.is_talking(now));
@@ -2126,6 +2137,31 @@ mod tests {
         let mut e = eng();
         let o = e.on_transcript(0.0, &tr(1, "Robin, thanks, type hello world", true, Some(0.0), 0.0));
         assert_eq!(goal(&o).as_deref(), Some("type hello world"));
+        // Robin's own commands too, whatever takes them
+        for (line, want) in [
+            ("Robin, thanks. Quiet.", "Voice(false)"), ("Robin, never mind, what next", "WhatNext"), ("Robin, thanks, what did I miss", "Notify(Ask)"),
+            ("Robin, never mind, cancel the job", "Jobs(Cancel)"), ("Robin, thanks, tell the api agent to run the tests", "Agents(Tell"),
+            ("Robin, thanks, start a diagram", "Diagram(Start"), ("Robin, never mind, restart", "RestartApp"),
+        ] {
+            let mut e = eng();
+            let o = e.on_transcript(0.0, &tr(1, line, true, Some(0.0), 0.0));
+            assert!(format!("{o:?}").contains(want), "{line}: {o:?}");
+        }
+        for (line, want) in [("Robin, thanks. Stop drawing.", "Diagram(Stop)"), ("Robin, thanks, add a box called Payments", "DiagramRequest")] {
+            let mut e = eng();
+            e.set_drawing(true);
+            let o = e.on_transcript(0.0, &tr(1, line, true, Some(0.0), 0.0));
+            assert!(format!("{o:?}").contains(want), "{line}: {o:?}");
+        }
+        // and in the window a bare "Robin." opened
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "Robin.", true, Some(0.0), 0.0));
+        let o = e.on_transcript(1500.0, &tr(2, "Never mind, open Notes.", true, Some(1400.0), 1500.0));
+        assert_eq!(actions(&o).len(), 1, "{o:?}");
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "Robin.", true, Some(0.0), 0.0));
+        let o = e.on_transcript(1500.0, &tr(2, "Never mind.", true, Some(1400.0), 1500.0));
+        assert!(looks(&o).contains(&&Hook::Clear), "{o:?}");
         for line in ["Robin, thanks for the help", "Robin, never mind what I said", "Robin, never mind, move on"] {
             let mut e = eng();
             let o = e.on_transcript(0.0, &tr(1, line, true, Some(0.0), 0.0));

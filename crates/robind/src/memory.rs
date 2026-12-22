@@ -12,6 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 pub const TIMELINE_DAYS: i64 = 7;
 pub const KEYCHAIN_SERVICE: &str = "Robin memory";
@@ -45,10 +46,20 @@ const SECURITY_NOT_FOUND: i32 = 44;
 /// Runs `/usr/bin/security` with `args` and optional stdin. Returns `(exit code, stdout)`.
 pub type SecurityRunner = fn(&[&str], Option<&str>) -> Result<(i32, String), String>;
 
+/// The longest one `security` call may take. It runs before robind reads the app's messages, and it waits for as long as
+/// a Keychain dialog is unanswered.
+const KEYCHAIN_WAIT: Duration = Duration::from_secs(10);
+
 fn run_security(args: &[&str], stdin: Option<&str>) -> Result<(i32, String), String> {
+    run_within("/usr/bin/security", args, stdin, KEYCHAIN_WAIT)
+}
+
+/// Runs `program` for at most `limit`, then kills it: `keychain_timeout`. Its output is one short line, so the pipe
+/// never fills.
+fn run_within(program: &str, args: &[&str], stdin: Option<&str>, limit: Duration) -> Result<(i32, String), String> {
     use std::io::Write;
     use std::process::Stdio;
-    let mut child = Command::new("/usr/bin/security")
+    let mut child = Command::new(program)
         .args(args)
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
@@ -58,8 +69,28 @@ fn run_security(args: &[&str], stdin: Option<&str>) -> Result<(i32, String), Str
     if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
         let _ = pipe.write_all(text.as_bytes());
     }
+    let deadline = Instant::now() + limit;
+    while matches!(child.try_wait(), Ok(None)) {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("keychain_timeout".into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let out = child.wait_with_output().map_err(|_| "security_missing".to_string())?;
     Ok((out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).trim().to_string()))
+}
+
+/// The card when memory could not open (`Memory::open`'s error), shown once when the app connects.
+pub fn off_text(error: &str) -> String {
+    let why = match error {
+        "keychain_key_missing" => "its key is missing from the Keychain",
+        "keychain_timeout" => "the Keychain did not answer in time",
+        e if e.starts_with("keychain_") || e == "security_missing" => "the Keychain did not give its key",
+        _ => "its database can\u{2019}t be opened",
+    };
+    format!("Memory is off: {why}. Suggestions and lesson progress are not kept.")
 }
 
 /// Fetches the key with `security find-generic-password`. A key is created only when the item does not exist
@@ -423,6 +454,14 @@ mod tests {
             assert_eq!(Memory::open(&p, &kc(missing)).err(), Some("keychain_key_missing".into()));
             assert_eq!(Memory::open(&p, &kc(found)).err(), Some("bad_key".into()));
         }
+    }
+
+    #[test]
+    fn a_keychain_that_never_answers_is_given_up_on() {
+        let t = Instant::now();
+        assert_eq!(run_within("/bin/sleep", &["60"], None, Duration::from_millis(200)), Err("keychain_timeout".into()));
+        assert!(t.elapsed() < Duration::from_secs(20));
+        assert_eq!(run_within("/bin/cat", &[], Some("key\n"), Duration::from_secs(20)), Ok((0, "key".into())));
     }
 
     fn open(dir: &Path) -> Memory {

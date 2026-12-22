@@ -9,6 +9,7 @@
 //! `forgotten.json` (names, normalised) is shared with contacts.rs: one implementation hides a forgotten name in
 //! contacts, in the loaded graph and in the next refresh's output.
 use crate::apps::normalize;
+use crate::contacts::Contacts;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -152,17 +153,30 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     fs::rename(&tmp, path)
 }
 
-/// The forgotten names (normalised). A missing or broken file reads as none.
-pub fn read_forgotten(dir: &Path) -> Vec<String> {
-    fs::read_to_string(dir.join("forgotten.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+/// The forgotten names (normalised). A missing file is none; a damaged one is an error, never an empty list, so no
+/// forgotten name comes back and no write replaces what the file held.
+pub fn read_forgotten(dir: &Path) -> std::io::Result<Vec<String>> {
+    match fs::read_to_string(dir.join("forgotten.json")) {
+        Ok(t) => Ok(serde_json::from_str(&t)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(e),
+    }
 }
 
-/// Adds `name` (normalised) to `forgotten.json` once, and returns the list.
-pub fn add_forgotten(dir: &Path, name: &str) -> std::io::Result<Vec<String>> {
-    let n = normalize(name);
-    let mut list = read_forgotten(dir);
-    if !n.is_empty() && !list.contains(&n) {
-        list.push(n);
+/// What to tell the user when `forgotten.json` in `dir` cannot be read: trying again does not help until it is repaired.
+pub fn forgotten_damaged(dir: &Path) -> Option<String> {
+    read_forgotten(dir).err().map(|_| {
+        "Robin can\u{2019}t read its list of forgotten names, so it isn\u{2019}t using your history or remembering conversations. Repair ~/Robin/history/forgotten.json (often an extra or missing comma).".to_string()
+    })
+}
+
+/// Adds `names` (normalised) to `forgotten.json`, each once, and returns the list.
+pub fn add_forgotten(dir: &Path, names: &[String]) -> std::io::Result<Vec<String>> {
+    let mut list = read_forgotten(dir)?;
+    for n in names.iter().map(|n| normalize(n)) {
+        if !n.is_empty() && !list.contains(&n) {
+            list.push(n);
+        }
     }
     private_dir(dir)?;
     write_private(&dir.join("forgotten.json"), serde_json::to_string(&list).unwrap_or_default().as_bytes())?;
@@ -234,7 +248,11 @@ pub fn apply_merges(g: &mut Graph, into: &HashMap<String, String>) {
     }
     for k in keep.iter_mut() {
         for m in gone.remove(&k.id).unwrap_or_default() {
-            for a in std::iter::once(m.name).chain(m.aliases) {
+            // A second e-mail address stays as an alias: `email` holds one.
+            let mail = m.properties.get("email").and_then(Value::as_str).map(String::from).filter(|a| {
+                k.properties.get("email").and_then(Value::as_str).is_some_and(|b| !b.eq_ignore_ascii_case(a))
+            });
+            for a in std::iter::once(m.name).chain(m.aliases).chain(mail) {
                 if normalize(&a) != normalize(&k.name) && !k.aliases.iter().any(|x| normalize(x) == normalize(&a)) && !a.is_empty() {
                     k.aliases.push(a);
                 }
@@ -355,7 +373,9 @@ pub fn cleanup(g: &mut Graph, me: &Me) -> Value {
         let mut into = HashMap::new();
         for e in &g.entities {
             let own = e.id != u
-                && (me.owns_email(&e.name) || (e.kind == "Person" && multi && normalize(&e.name) == first));
+                && (me.owns_email(&e.name)
+                    || (e.kind == "Person" && e.properties.get("email").and_then(Value::as_str).is_some_and(|m| me.owns_email(m)))
+                    || (e.kind == "Person" && multi && normalize(&e.name) == first));
             if own {
                 into.insert(e.id.clone(), u.clone());
                 user_aliases += 1;
@@ -388,14 +408,16 @@ pub fn cleanup(g: &mut Graph, me: &Me) -> Value {
     serde_json::json!({"user_aliases": user_aliases, "cross_type_merged": merged, "topics_dropped": drop.len()})
 }
 
-/// An entity's names for forgetting: its keys and its e-mail address (normalised).
+/// An entity's names for forgetting: its name, the names it is joined by (`link_keys`: never a one-word alias of a
+/// multi-word name, which other people may share) and its e-mail address (normalised).
 fn forget_keys(e: &Entity) -> Vec<String> {
-    let mut k = e.keys();
+    let mut k = vec![normalize(&e.name)];
+    k.extend(e.link_keys());
     k.extend(e.properties.get("email").and_then(Value::as_str).map(normalize));
     k
 }
 
-/// Removes every entity whose name, alias or e-mail address is forgotten, every Person named only by the first word of
+/// Removes every entity whose name, multi-word alias or e-mail address is forgotten, every Person named only by the first word of
 /// a forgotten full name ("Akshay" for Akshay Rao), and the relations that touch them. Returns how many went.
 pub fn apply_forgotten(g: &mut Graph, forgotten: &[String]) -> usize {
     let firsts: HashSet<&str> = forgotten.iter().filter(|f| f.split_whitespace().count() >= 2).filter_map(|f| f.split_whitespace().next()).collect();
@@ -410,11 +432,28 @@ pub fn apply_forgotten(g: &mut Graph, forgotten: &[String]) -> usize {
     gone.len()
 }
 
-/// Whether a held-back item (`held.json`) names a forgotten key, as whole words.
+/// Whether a held-back item (`held.json`) names a forgotten key, as whole words: in any of its texts, with punctuation
+/// read as spaces or dropped (as in the keys: "Jean-Luc", an e-mail address).
 fn names_any(v: &Value, forgotten: &[String]) -> bool {
-    let t: String = v.to_string().to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
-    let t = format!(" {} ", t.split_whitespace().collect::<Vec<_>>().join(" "));
-    forgotten.iter().any(|k| !k.is_empty() && t.contains(&format!(" {k} ")))
+    match v {
+        Value::String(s) => {
+            let spaced: String = s.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+            [normalize(&spaced), normalize(s)].iter().any(|t| forgotten.iter().any(|k| !k.is_empty() && format!(" {t} ").contains(&format!(" {k} "))))
+        }
+        Value::Array(a) => a.iter().any(|x| names_any(x, forgotten)),
+        Value::Object(o) => o.values().any(|x| names_any(x, forgotten)),
+        _ => false,
+    }
+}
+
+/// `held.json` (what OA refused, with reasons) without the items that name a forgotten key.
+pub fn held_file(mut held: Vec<Value>, forgotten: &[String]) -> Value {
+    held.retain(|h| !names_any(h, forgotten));
+    let mut by_reason: BTreeMap<String, usize> = BTreeMap::new();
+    for h in &held {
+        *by_reason.entry(h["reason"].as_str().unwrap_or("other").to_string()).or_default() += 1;
+    }
+    serde_json::json!({"count": held.len(), "by_reason": by_reason, "held": held})
 }
 
 /// A relation as words: "works at", "made 35 commits to".
@@ -578,6 +617,8 @@ pub struct History {
     checked: Option<f64>,
     /// A `read` is under way on a worker thread.
     loading: bool,
+    /// The user was told why the graph does not load (`load_failed`).
+    told: bool,
 }
 
 /// `graph.json` as a worker thread read it, for `History::install`.
@@ -595,7 +636,7 @@ impl History {
     }
 
     fn empty(dir: PathBuf) -> Self {
-        History { dir, graph: Graph::default(), index: HashMap::new(), degree: HashMap::new(), forgotten: vec![], mtime: None, checked: None, loading: false }
+        History { dir, graph: Graph::default(), index: HashMap::new(), degree: HashMap::new(), forgotten: vec![], mtime: None, checked: None, loading: false, told: false }
     }
 
     /// Reads `graph.json` now (a missing or broken file is an empty graph), without the forgotten names.
@@ -612,17 +653,18 @@ impl History {
     }
 
     /// Reads and parses `graph.json` and `forgotten.json` in `dir` (a worker thread runs this, never the main loop).
-    /// None when the graph cannot be read or parsed: what is loaded stays.
+    /// None when either cannot be read or parsed: what is loaded stays, and no forgotten name comes back.
     pub fn read(dir: &Path) -> Option<Loaded> {
         let path = dir.join("graph.json");
         let mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
         let graph = fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Graph>(&t).ok());
-        Some(Loaded { graph: graph?, forgotten: read_forgotten(dir), mtime })
+        Some(Loaded { graph: graph?, forgotten: read_forgotten(dir).ok()?, mtime })
     }
 
     /// Takes a graph `read` loaded: the forgotten names (also any forgotten since it was read) are left out.
     pub fn install(&mut self, l: Loaded) {
         self.loading = false;
+        self.told = false;
         // A forget that rewrote graph.json while this was read is newer, and already in this graph once applied.
         self.mtime = self.mtime.max(l.mtime);
         for f in l.forgotten {
@@ -635,9 +677,19 @@ impl History {
         self.reindex();
     }
 
-    /// A load ended without a graph: the next check may try again.
-    pub fn load_failed(&mut self) {
+    /// A load ended without a graph: the next check may try again. Returns the card for a damaged `forgotten.json`, once
+    /// until a load works; `app` is whether the app is there to show it.
+    pub fn load_failed(&mut self, app: bool) -> Option<String> {
         self.loading = false;
+        if self.told {
+            return None;
+        }
+        self.told = app;
+        match read_forgotten(&self.dir) {
+            Err(e) => eprintln!("robind: history not loaded: forgotten names not readable: {}", e.kind()),
+            Ok(_) => eprintln!("robind: history not loaded: graph not readable"),
+        }
+        forgotten_damaged(&self.dir).filter(|_| app)
     }
 
     fn reindex(&mut self) {
@@ -695,6 +747,11 @@ impl History {
         n
     }
 
+    /// The people's names, normalised (contacts.rs adds them to the names after "open").
+    pub fn people(&self) -> Vec<String> {
+        self.graph.entities.iter().filter(|e| e.kind == "Person").map(|e| normalize(&e.name)).filter(|n| !n.is_empty()).collect()
+    }
+
     fn best(&self, cands: &[usize]) -> Option<usize> {
         cands.iter().copied().min_by_key(|&i| {
             let e = &self.graph.entities[i];
@@ -702,30 +759,47 @@ impl History {
         })
     }
 
-    /// The entity the user means: its name or an alias, or else the one known name whose first word it is
-    /// ("Akshay" for Akshay Rao).
-    pub fn find(&self, said: &str) -> Option<usize> {
+    /// The entities the user may mean: one by its name or an alias, or else the known names whose first word it is
+    /// ("Akshay" for Akshay Rao; people before organisations and projects). Several when it is only a first word or a
+    /// one-word alias that more than one has: Robin then asks, never picks.
+    fn lookup(&self, said: &str) -> Vec<usize> {
         let n = normalize(said);
         if n.is_empty() {
-            return None;
+            return vec![];
         }
+        let kinds = |v: &[usize], k: &[&str]| -> Vec<usize> { v.iter().copied().filter(|&i| k.contains(&self.graph.entities[i].kind.as_str())).collect() };
         if let Some(c) = self.index.get(&n) {
-            return self.best(c);
+            let own: Vec<usize> = c.iter().copied().filter(|&i| self.graph.entities[i].link_keys().contains(&n)).collect();
+            let shared = kinds(c, CONTEXT_TYPES);
+            if own.is_empty() && shared.len() > 1 {
+                return self.one_name(shared);
+            }
+            return self.best(if own.is_empty() { c } else { &own }).into_iter().collect();
         }
         // "open provider" for Openprovider: one key equal with spaces and punctuation removed.
         let sq = squash(&n);
         let same: Vec<&Vec<usize>> = self.index.iter().filter(|(k, _)| squash(k) == sq).map(|(_, v)| v).collect();
         if same.len() == 1 {
-            return self.best(same[0]);
+            return self.best(same[0]).into_iter().collect();
         }
-        let firsts: HashSet<usize> = self
-            .index
-            .iter()
-            .filter(|(k, _)| k.split_whitespace().count() >= 2 && k.split_whitespace().next() == Some(n.as_str()))
-            .flat_map(|(_, v)| v.iter().copied())
-            .filter(|&i| self.graph.entities[i].kind == "Person")
-            .collect();
-        (firsts.len() == 1).then(|| firsts.into_iter().next()).flatten()
+        let mut firsts: Vec<usize> =
+            self.index.iter().filter(|(k, _)| k.contains(' ') && k.split_whitespace().next() == Some(n.as_str())).flat_map(|(_, v)| v.iter().copied()).collect();
+        firsts.sort();
+        firsts.dedup();
+        let people = kinds(&firsts, &["Person"]);
+        self.one_name(if people.is_empty() { kinds(&firsts, CONTEXT_TYPES) } else { people })
+    }
+
+    /// Several entities of one name are no choice for the user: the best one.
+    fn one_name(&self, v: Vec<usize>) -> Vec<usize> {
+        let names: HashSet<String> = v.iter().map(|&i| normalize(self.name_of(i))).collect();
+        if names.len() == 1 { self.best(&v).into_iter().collect() } else { v }
+    }
+
+    /// The one entity the user means (`lookup`). None when there is none, or several.
+    pub fn find(&self, said: &str) -> Option<usize> {
+        let l = self.lookup(said);
+        (l.len() == 1).then(|| l[0])
     }
 
     pub fn name_of(&self, i: usize) -> &str {
@@ -785,7 +859,13 @@ impl History {
     /// (`Entity::link_keys`, so never a git handle), of at least 4 characters or several words. A one-word name must
     /// be written capitalised ("Procys", not "procys") and not be a common word. Best-connected first.
     pub fn mentioned(&self, text: &str) -> Vec<usize> {
-        let t = format!(" {} ", normalize(text));
+        // "Akshay Rao's project" names Akshay Rao: the text also counts with each possessive ending dropped.
+        let owner = |w: &str| {
+            let w = w.trim_end_matches(|c: char| !c.is_alphanumeric());
+            w.strip_suffix("'s").or_else(|| w.strip_suffix("\u{2019}s")).unwrap_or(w).to_string()
+        };
+        let bare = text.split_whitespace().map(owner).collect::<Vec<_>>().join(" ");
+        let t = format!(" {} | {} ", normalize(text), normalize(&bare));
         let capitalised: HashSet<String> = text
             .split(|c: char| !c.is_alphanumeric())
             .filter(|w| w.chars().next().is_some_and(char::is_uppercase))
@@ -837,28 +917,27 @@ impl History {
         Some(s)
     }
 
-    /// "Forget X" was confirmed: `forgotten.json` gets the name as said and every name, alias and e-mail address of the
-    /// entity it means, the graph in memory loses them now, and so do the files on disk (H-4): `graph.json` is written
-    /// without them, `held.json` without the items naming them, `graph.mermaid` and `SUMMARY.md` again, and
-    /// `graph.prev.json` is deleted. Returns how many entities went.
-    pub fn forget(&mut self, said: &str) -> std::io::Result<usize> {
-        let mut keys = vec![normalize(said)];
-        if let Some(i) = self.find(said) {
-            keys.extend(forget_keys(&self.graph.entities[i]));
-        }
-        for k in keys {
-            self.forgotten = add_forgotten(&self.dir, &k)?;
-        }
+    /// "Forget X" was confirmed: `names` (`forget_ask`) go into `forgotten.json`, the files on disk lose them (H-4:
+    /// `graph.json` is written without them, `held.json` without the items naming them, `graph.mermaid` and `SUMMARY.md`
+    /// again, and `graph.prev.json` is deleted), and then the graph in memory does. Returns how many entities went. On an
+    /// error the graph in memory still has the name, so "forget X" can be said again.
+    pub fn forget(&mut self, names: &[String]) -> std::io::Result<usize> {
+        let list = add_forgotten(&self.dir, names)?;
+        self.scrub(&list)?;
+        self.forgotten = list;
         let n = apply_forgotten(&mut self.graph, &self.forgotten);
         self.reindex();
-        self.scrub()?;
         Ok(n)
     }
 
-    fn scrub(&mut self) -> std::io::Result<()> {
+    fn scrub(&mut self, forgotten: &[String]) -> std::io::Result<()> {
         let path = self.path();
-        if let Some(mut g) = fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Graph>(&t).ok()) {
-            apply_forgotten(&mut g, &self.forgotten);
+        let text = match fs::read_to_string(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            t => t.unwrap_or_default(),
+        };
+        if let Ok(mut g) = serde_json::from_str::<Graph>(&text) {
+            apply_forgotten(&mut g, forgotten);
             write_private(&path, serde_json::to_string_pretty(&g).unwrap_or_default().as_bytes())?;
             self.mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
             if self.dir.join("graph.mermaid").exists() {
@@ -872,40 +951,102 @@ impl History {
             }
         }
         let held = self.dir.join("held.json");
-        if let Some(list) = fs::read_to_string(&held).ok().and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok()) {
-            let keep: Vec<Value> = list.into_iter().filter(|h| !names_any(h, &self.forgotten)).collect();
-            write_private(&held, serde_json::to_string_pretty(&keep).unwrap_or_default().as_bytes())?;
+        match fs::read_to_string(&held) {
+            Ok(t) => match serde_json::from_str::<Value>(&t) {
+                Ok(v) => {
+                    let list = v["held"].as_array().cloned().unwrap_or_default();
+                    write_private(&held, serde_json::to_string_pretty(&held_file(list, forgotten)).unwrap_or_default().as_bytes())?;
+                }
+                // Damaged: it may name anyone, and the next refresh writes it again.
+                Err(_) => fs::remove_file(&held)?,
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
         match fs::remove_file(self.dir.join("graph.prev.json")) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         }
     }
-
-    /// The entity "forget X" means (H-3, the same lookup as a question): its name and how many facts (itself and its
-    /// relations) the card mentions. None when the graph does not know it.
-    pub fn resolve(&self, said: &str) -> Option<(String, usize)> {
-        let i = self.find(said)?;
-        let e = &self.graph.entities[i];
-        Some((e.name.clone(), 1 + self.graph.relations.iter().filter(|r| r.source_id == e.id || r.target_id == e.id).count()))
-    }
 }
 
-/// The forget card: the name it shows (the history entity's when the graph knows it) and its text, from what contacts
-/// found (`contact`: name, where seen) and what the graph resolved. None when neither knows the name.
-pub fn forget_card(contact: Option<(String, String)>, graph: Option<(String, usize)>) -> Option<(String, String)> {
-    let (name, from) = match (contact, graph) {
-        (None, None) => return None,
-        (Some(c), None) => c,
-        (None, Some((n, k))) => (n, format!("{k} facts in your history graph")),
-        (Some((c, from)), Some((n, k))) => {
-            let as_ = if normalize(&c) != normalize(&n) { format!(" as {}", one_line(&c, 40)) } else { String::new() };
-            (n, format!("{from}{as_}, and {k} facts in your history graph"))
+/// Whom the user means by `said`, in the graph and in contacts: the graph's entity, every name to look for (normalised)
+/// and, when several known names fit and none is meant, those names.
+fn identify(h: Option<&History>, c: Option<&Contacts>, said: &str) -> (Option<usize>, Vec<String>, Vec<String>) {
+    let mut names = vec![normalize(said)];
+    let hits = h.map(|h| h.lookup(said)).unwrap_or_default();
+    let mut several = vec![];
+    let mut entity = None;
+    if let Some(h) = h {
+        if hits.len() == 1 {
+            entity = Some(hits[0]);
+            names.extend(forget_keys(&h.graph.entities[hits[0]]));
+        } else {
+            several = hits.iter().map(|&i| h.name_of(i).to_string()).collect();
         }
+    }
+    if let (true, Some(c)) = (hits.is_empty(), c) {
+        if c.seen_in(&names, "").is_none() {
+            several = c.starting_with(&names[0]);
+            if several.len() == 1 {
+                names.push(normalize(&several.remove(0)));
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    several.sort();
+    several.dedup();
+    (entity, names, several)
+}
+
+/// "I know Akshay Kumar and Akshay Rao. Which one? Say it again with the full name."
+fn which_one(names: &[String]) -> String {
+    let mut n: Vec<String> = names.iter().take(5).map(|n| one_line(n, 40)).collect();
+    if names.len() > n.len() {
+        n.push(format!("{} more", names.len() - n.len()));
+    }
+    let last = n.pop().unwrap_or_default();
+    format!("I know {} and {last}. Which one? Say it again with the full name.", n.join(", "))
+}
+
+/// The answer to "what do you know about X" and the number of facts in it: the graph's card with when the user last
+/// talked with that person, or the names to choose from.
+pub fn answer(h: &History, c: Option<&Contacts>, said: &str) -> (String, usize) {
+    let (entity, names, several) = identify(Some(h), c, said);
+    if !several.is_empty() {
+        return (which_one(&several), 0);
+    }
+    let shown = entity.map_or(said, |i| h.name_of(i));
+    h.card(said, c.and_then(|c| c.last_talked(&names, shown)))
+}
+
+/// "Forget X" before its click-only card: the name it shows, every name to forget (normalised) and the card's text. Err
+/// is the answer when nothing is known by that name, several names fit, or the forgotten names cannot be read.
+pub fn forget_ask(h: Option<&History>, c: Option<&Contacts>, said: &str) -> Result<(String, Vec<String>, String), String> {
+    if let Some(text) = h.map(History::dir).or(c.map(Contacts::dir)).and_then(forgotten_damaged) {
+        return Err(text);
+    }
+    let (entity, names, several) = identify(h, c, said);
+    // Also when a chat has just that name: the card would name one of them and leave the others.
+    if !several.is_empty() {
+        return Err(which_one(&several));
+    }
+    let graph = h.zip(entity).map(|(h, i)| {
+        let e = &h.graph.entities[i];
+        (e.name.clone(), 1 + h.graph.relations.iter().filter(|r| r.source_id == e.id || r.target_id == e.id).count())
+    });
+    let name = graph.as_ref().map(|g| g.0.clone()).or_else(|| c.and_then(|c| c.stored(&names))).unwrap_or_default();
+    let seen = c.and_then(|c| c.seen_in(&names, &name));
+    let from = match (seen, graph) {
+        (None, None) => return Err("Robin doesn\u{2019}t remember anyone by that name.".into()),
+        (Some(s), None) => s,
+        (None, Some((_, k))) => format!("{k} facts in your history graph"),
+        (Some(s), Some((_, k))) => format!("{s}, and {k} facts in your history graph"),
     };
     let name = one_line(&name, 60);
     let text = format!("Forget {name} ({from})? Robin will no longer know when you talked or what your notes say about them.");
-    Some((name, text))
+    Ok((name, names, text))
 }
 
 #[cfg(test)]
@@ -943,7 +1084,9 @@ mod tests {
         let Some(d) = h.changed(now, force) else { return false };
         match History::read(&d) {
             Some(l) => h.install(l),
-            None => h.load_failed(),
+            None => {
+                h.load_failed(true);
+            }
         }
         true
     }
@@ -954,6 +1097,15 @@ mod tests {
         write_private(&dir.join("graph.json"), serde_json::to_string(g).unwrap().as_bytes()).unwrap();
         let h = History::open(dir);
         (d, h)
+    }
+
+    /// "Robin, forget X" and a click on Forget.
+    fn forget(h: &mut History, said: &str) -> usize {
+        let (_, names, _) = forget_ask(Some(h), None, said).unwrap();
+        h.forget(&names).unwrap()
+    }
+    fn chat(name: &str, app: &str) -> crate::contacts::Seen {
+        crate::contacts::Seen { name: name.into(), kind: crate::contacts::Kind::Person, app: app.into() }
     }
 
     #[test]
@@ -1008,6 +1160,7 @@ mod tests {
         let names = |t: &str| h.mentioned(t).into_iter().map(|i| h.name_of(i).to_string()).collect::<Vec<_>>();
         assert_eq!(names("email akshay rao about the CROSSCHECK demo"), vec!["Akshay Rao", "CrossCheck"]);
         assert!(names("open procysapp").is_empty(), "whole words only");
+        assert_eq!(names("summarise Akshay Rao's project for Procys\u{2019}s, please"), vec!["Akshay Rao", "Procys"], "possessives");
         assert!(names("learn rust").is_empty(), "topics add nothing");
         assert!(names("ask jo about it").is_empty(), "a short one-word name is too common");
         assert!(h.context("what is the weather").is_none(), "no names, no facts");
@@ -1095,6 +1248,9 @@ mod tests {
         g.entities.push(ent("p2", "Project", "Procys", "obsidian/Projects/Procys.md"));
         g.entities.push(ent("e1", "Person", "kapil.chauhan@procys.com", "obsidian/Now.md"));
         g.entities.push(ent("k1", "Person", "Kapil", "contacts"));
+        let mut kc = ent("k2", "Person", "kc-dev", "git robin");
+        kc.properties.insert("email".into(), json!("kapilnchauahn77@gmail.com"));
+        g.entities.push(kc);
         g.entities.push(ent("t2", "Topic", "Kubernetes", "obsidian/One.md"));
         let mut t3 = ent("t3", "Topic", "Docker", "obsidian/One.md");
         t3.provenance.push(Prov { source: "obsidian/Two.md".into(), line: Some(1), evidence: None });
@@ -1105,13 +1261,14 @@ mod tests {
         assert!(me.owns_email("kapil.chauhan@procys.com") && me.owns_email("KapilNChauahn77@gmail.com") && !me.owns_email("akshay.rao@procys.com"));
         let before = g.entities.len();
         let r = cleanup(&mut g, &me);
-        assert_eq!(r["user_aliases"], 2, "{r}");
+        assert_eq!(r["user_aliases"], 3, "{r}");
         assert_eq!(r["cross_type_merged"], 1, "{r}");
         assert_eq!(r["topics_dropped"], 1, "only the lonely one-note topic: {r}");
-        assert_eq!(g.entities.len(), before - 4);
+        assert_eq!(g.entities.len(), before - 5);
         let u = g.entities.iter().find(|e| e.name == "Kapil Chauhan").unwrap();
         assert!(u.aliases.contains(&"kapil.chauhan@procys.com".into()) && u.aliases.contains(&"Kapil".into()) && u.aliases.contains(&"kapilnchauahn77@gmail.com".into()));
         assert!(!g.entities.iter().any(|e| e.kind == "Person" && e.name.contains('@')));
+        assert!(!g.entities.iter().any(|e| e.name == "kc-dev"), "a git handle with the user's address is the user");
         // The user's work link moved to the user; Procys is one Organisation that owns CrossCheck.
         assert!(g.relations.iter().any(|r| r.kind == "WORKS_AT" && r.source_id == "me" && r.target_id == "p"));
         let p: Vec<_> = g.entities.iter().filter(|e| e.name == "Procys").collect();
@@ -1143,11 +1300,10 @@ mod tests {
         let (d, mut h) = hist(&sample());
         let dir = d.path().join("h");
         assert!(h.find("akshay rao").is_some());
-        assert_eq!(h.resolve("Akshay Rao"), Some(("Akshay Rao".to_string(), 4)));
-        assert_eq!(h.forget("Akshay Rao").unwrap(), 1);
+        assert_eq!(forget(&mut h, "Akshay Rao"), 1);
         assert!(h.find("akshay rao").is_none() && h.context("ask Akshay Rao").is_none());
         assert!(!h.names().contains(&"akshay rao".to_string()));
-        assert_eq!(read_forgotten(&dir), vec!["akshay rao".to_string()]);
+        assert_eq!(read_forgotten(&dir).unwrap(), vec!["akshay rao".to_string()]);
         // A new graph.json (a refresh) still hides it.
         let mut g = sample();
         g.entities.push(ent("z", "Person", "Zara Khan", "obsidian/z.md"));
@@ -1157,8 +1313,9 @@ mod tests {
         assert!(reload(&mut h, 1000.0, true));
         assert!(h.find("zara khan").is_some() && h.find("akshay rao").is_none());
         // Contacts reads the same list.
-        let c = crate::contacts::Contacts::open(dir.clone());
-        assert!(!c.names().contains(&"akshay rao".to_string()));
+        let mut c = Contacts::open(dir.clone());
+        c.set_known(vec!["akshay rao".into(), "zara khan".into()]);
+        assert!(c.names().contains(&"zara khan".to_string()) && !c.names().contains(&"akshay rao".to_string()));
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(fs::metadata(dir.join("forgotten.json")).unwrap().permissions().mode() & 0o777, 0o600);
         // An eval run has no history.
@@ -1173,15 +1330,12 @@ mod tests {
         let (d, mut h) = hist(&g);
         let dir = d.path().join("h");
         // "Forget Akshay": the card names the entity the graph means.
-        assert_eq!(h.resolve("akshay"), Some(("Akshay Rao".to_string(), 4)));
-        let (shown, text) = forget_card(None, h.resolve("akshay")).unwrap();
+        let (shown, _, text) = forget_ask(Some(&h), None, "akshay").unwrap();
         assert_eq!(shown, "Akshay Rao");
         assert!(text.starts_with("Forget Akshay Rao (4 facts in your history graph)?"), "{text}");
-        let (_, text) = forget_card(Some(("Akshay".into(), "seen in Slack".into())), h.resolve("akshay")).unwrap();
-        assert!(text.starts_with("Forget Akshay Rao (seen in Slack as Akshay, and 4 facts"), "{text}");
-        assert_eq!(forget_card(None, None), None);
-        h.forget("akshay").unwrap();
-        let f = read_forgotten(&dir);
+        assert!(forget_ask(Some(&h), None, "nobody").unwrap_err().contains("doesn\u{2019}t remember anyone"));
+        forget(&mut h, "akshay");
+        let f = read_forgotten(&dir).unwrap();
         for k in ["akshay", "akshay rao", "akshay r", "akshayraoprocyscom"] {
             assert!(f.contains(&k.to_string()), "{k} in {f:?}");
         }
@@ -1204,23 +1358,104 @@ mod tests {
         g.relations.push(rel("r9", "KNOWS", "me", "a2", "obsidian/Standup.md"));
         let (d, mut h) = hist(&g);
         let dir = d.path().join("h");
-        let held = json!([{"reason": "evidence_not_found", "candidate": {"name": "Akshay Rao"}}, {"reason": "evidence_not_found", "candidate": {"name": "Procys"}}]);
-        write_private(&dir.join("held.json"), held.to_string().as_bytes()).unwrap();
+        let item = |r: &str, n: &str| json!({"reason": r, "candidate": {"name": n}});
+        let held = vec![item("evidence_not_found", "Akshay Rao"), item("other", "akshay.rao@procys.com"), item("evidence_not_found", "Procys")];
+        write_private(&dir.join("held.json"), held_file(held, &[]).to_string().as_bytes()).unwrap();
         write_private(&dir.join("graph.prev.json"), serde_json::to_string(&g).unwrap().as_bytes()).unwrap();
         write_private(&dir.join("graph.mermaid"), crate::history_build::mermaid(&g).as_bytes()).unwrap();
         write_private(&dir.join("status.json"), br#"{"finished": "2026-12-21T03:30:00+05:30", "ok": true}"#).unwrap();
         write_private(&dir.join("SUMMARY.md"), crate::history_build::summary(&json!({}), &g).as_bytes()).unwrap();
-        assert_eq!(h.forget("Akshay Rao").unwrap(), 2, "Akshay Rao and the first-name-only Akshay");
+        assert_eq!(forget(&mut h, "Akshay Rao"), 2, "Akshay Rao and the first-name-only Akshay");
         for f in ["graph.json", "held.json", "graph.mermaid", "SUMMARY.md"] {
             let t = fs::read_to_string(dir.join(f)).unwrap();
             assert!(!t.to_lowercase().contains("akshay"), "{f}: {t}");
         }
-        assert!(fs::read_to_string(dir.join("held.json")).unwrap().contains("Procys"));
+        let held: Value = serde_json::from_str(&fs::read_to_string(dir.join("held.json")).unwrap()).unwrap();
+        assert_eq!(held, json!({"count": 1, "by_reason": {"evidence_not_found": 1}, "held": [item("evidence_not_found", "Procys")]}));
         assert!(fs::read_to_string(dir.join("graph.json")).unwrap().contains("CrossCheck"));
         assert!(!dir.join("graph.prev.json").exists());
         // Its own write is not a change to reload.
         assert!(!reload(&mut h, 1.0, true));
         assert!(h.find("crosscheck").is_some());
+    }
+
+    #[test]
+    fn a_name_several_people_share_is_asked_about_never_guessed() {
+        let mut g = sample();
+        g.entities.push(ent("k", "Person", "Akshay Kumar", "obsidian/x.md"));
+        g.entities.push(ent("s", "Organisation", "Stripe Inc", "obsidian/x.md"));
+        let which = "I know Akshay Kumar and Akshay Rao. Which one? Say it again with the full name.";
+        // By the first word of their names, and by a one-word alias both have.
+        for alias in [false, true] {
+            if alias {
+                g.entities.iter_mut().filter(|e| e.name.starts_with("Akshay")).for_each(|e| e.aliases.push("Akshay".into()));
+            }
+            let (d, h) = hist(&g);
+            assert_eq!(answer(&h, None, "Akshay"), (which.to_string(), 0));
+            assert_eq!(forget_ask(Some(&h), None, "Akshay").unwrap_err(), which);
+            // A chat named just "Akshay" does not make it one of them.
+            let mut c = Contacts::open(d.path().join("c"));
+            c.record(0.0, &chat("Akshay", "WhatsApp")).unwrap();
+            assert_eq!(forget_ask(Some(&h), Some(&c), "Akshay").unwrap_err(), which);
+            assert!(answer(&h, None, "Stripe").0.starts_with("Stripe Inc (Organisation)"));
+        }
+        // Forgetting one of them leaves the other, now and at the next refresh.
+        let (d, mut h) = hist(&g);
+        assert_eq!(forget(&mut h, "Akshay Rao"), 1);
+        assert!(h.find("Akshay Kumar").is_some());
+        apply_forgotten(&mut g, &read_forgotten(&d.path().join("h")).unwrap());
+        assert!(g.entities.iter().any(|e| e.name == "Akshay Kumar") && !g.entities.iter().any(|e| e.name == "Akshay Rao"));
+    }
+
+    #[test]
+    fn a_first_name_finds_the_chats_of_the_person_the_graph_means() {
+        let (d, mut h) = hist(&sample());
+        let dir = d.path().join("h");
+        let t = 1_766_300_000_000.0;
+        let mut c = Contacts::open(dir.clone());
+        c.record(t, &chat("Akshay Rao", "Slack")).unwrap();
+        c.record(t, &chat("Akshay", "WhatsApp")).unwrap();
+        c.record(t + 86_400_000.0, &chat("Akshay Kumar", "Slack")).unwrap();
+        c.record(t, &chat("Meera Shah", "Slack")).unwrap();
+        // The card never shows another Akshay's date.
+        let day = |t: f64| crate::history_build::iso((t / 1000.0) as i64)[..10].to_string();
+        let (text, _) = answer(&h, Some(&c), "Akshay Rao");
+        assert!(text.ends_with(&format!("Last talked {} in Slack.", day(t))), "{text}");
+        // "Forget Akshay" shows and removes his chats, on disk too, and he is not recorded again.
+        let (_, names, text) = forget_ask(Some(&h), Some(&c), "Akshay").unwrap();
+        assert!(text.starts_with("Forget Akshay Rao (seen in WhatsApp as Akshay and Slack, and 4 facts in your history graph)?"), "{text}");
+        assert_eq!(c.forget(t, &names).unwrap(), 2);
+        h.forget(&names).unwrap();
+        c.record(t + 172_800_000.0, &chat("Akshay Rao", "Slack")).unwrap();
+        for f in ["interactions.jsonl", "contacts.json"] {
+            let text = fs::read_to_string(dir.join(f)).unwrap();
+            assert!(!text.contains("Akshay Rao") && text.contains("Akshay Kumar"), "{f}: {text}");
+        }
+        // Only contacts knows her: her first name is enough, and the answer names the chat.
+        assert!(answer(&h, Some(&c), "Meera").0.ends_with(&format!("Last talked with Meera Shah {} in Slack.", day(t))));
+        assert!(forget_ask(Some(&h), Some(&c), "Meera").unwrap().1.contains(&"meera shah".to_string()));
+    }
+
+    #[test]
+    fn a_damaged_forgotten_list_is_never_replaced_or_ignored() {
+        let (d, mut h) = hist(&sample());
+        let dir = d.path().join("h");
+        fs::write(dir.join("forgotten.json"), "[\"zara khan\"").unwrap();
+        assert!(h.forget(&["akshay rao".into()]).is_err());
+        assert_eq!(fs::read_to_string(dir.join("forgotten.json")).unwrap(), "[\"zara khan\"");
+        assert!(h.find("Akshay Rao").is_some(), "not forgotten yet: it can be said again");
+        assert!(History::read(&dir).is_none(), "a graph never loads without the names to leave out");
+        let mut c = Contacts::open(dir.clone());
+        assert!(c.forget(1.0, &["akshay rao".into()]).is_err());
+        // The user is told which file to repair: on "forget" each time, and once when the graph does not load.
+        assert!(forget_ask(Some(&h), Some(&c), "Akshay Rao").unwrap_err().contains("forgotten.json"));
+        assert!(forget_ask(None, Some(&c), "Akshay Rao").unwrap_err().contains("forgotten.json"));
+        assert_eq!(h.load_failed(false), None, "no app yet to show it");
+        assert!(h.load_failed(true).unwrap().contains("forgotten.json"));
+        assert_eq!(h.load_failed(true), None);
+        fs::write(dir.join("forgotten.json"), "[\"zara khan\"]").unwrap();
+        assert_eq!(forgotten_damaged(&dir), None);
+        assert!(forget_ask(Some(&h), Some(&c), "Akshay Rao").is_ok());
     }
 
     #[test]
@@ -1235,7 +1470,7 @@ mod tests {
         assert!(h.changed(1.0, true).is_none(), "one load at a time");
         let l = History::read(&got).unwrap();
         // A name forgotten while the worker read the file stays forgotten.
-        h.forget("Procys").unwrap();
+        h.forget(&["procys".into()]).unwrap();
         h.install(l);
         assert_eq!(h.len(), sample().entities.len() - 1);
         assert!(h.find("procys").is_none() && h.find("akshay rao").is_some());
@@ -1246,7 +1481,7 @@ mod tests {
         fs::File::options().write(true).open(dir.join("graph.json")).unwrap().set_modified(t).unwrap();
         let got = h.changed(3.0, true).unwrap();
         assert!(History::read(&got).is_none());
-        h.load_failed();
+        assert_eq!(h.load_failed(true), None, "nothing the user can repair by hand");
         assert!(h.find("akshay rao").is_some());
         assert!(h.changed(4.0, true).is_some());
     }

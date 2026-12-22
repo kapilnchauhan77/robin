@@ -188,8 +188,8 @@ struct Brains {
     contacts: Option<Contacts>,
     /// The names changed: the engine gets them again.
     names_dirty: bool,
-    /// The "Forget <name>?" card up: its id, the name contacts knows (as said when it does not) and the name the graph resolved.
-    forget_card: Option<(String, String, Option<String>)>,
+    /// The "Forget <name>?" card up: its id, the name it shows and every name to forget (`history::forget_ask`).
+    forget_card: Option<(String, String, Vec<String>)>,
     /// The user's history graph (history.rs). None in an eval or a run outside the app's own folder.
     history: Option<History>,
     /// A `robin-history refresh` this daemon started is running (since when).
@@ -1112,6 +1112,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     // P5: memory, encrypted with a key in the Keychain. Without it Robin runs with no timeline and no suggestions.
+    let mut mem_off = None;
     let mem = if home_run {
         match Memory::open(&memory::default_db_path(), &KeychainKey::default()) {
             Ok(m) => {
@@ -1120,6 +1121,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             Err(e) => {
                 eprintln!("robind: memory off ({})", e.split(':').next().unwrap_or(""));
+                mem_off = Some(memory::off_text(&e));
                 None
             }
         }
@@ -1659,20 +1661,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Out::ForgetContact { name } => {
                     // "Robin, forget Prashant": a click-only card first (Enter or Esc meant for an app never forgets).
-                    let found = b.contacts.as_ref().and_then(|c| c.find(&name));
                     // The history graph too (history.rs): resolved like a question, so the card names the entity it means.
-                    let resolved = b.history.as_ref().and_then(|h| h.resolve(&name));
-                    let contact_name = found.as_ref().map_or_else(|| name.trim().to_string(), |f| f.0.clone());
-                    match history::forget_card(found, resolved.clone()) {
-                        Some((_, text)) => {
+                    match history::forget_ask(b.history.as_ref(), b.contacts.as_ref(), &name) {
+                        Ok((name, names, text)) => {
                             let id = format!("cf{}", (now_ms() as u64) % 1_000_000);
-                            if let Some((old, ..)) = b.forget_card.replace((id.clone(), contact_name, resolved.map(|r| r.0))) {
+                            if let Some((old, ..)) = b.forget_card.replace((id.clone(), name, names)) {
                                 queue.push_back(Out::Send(robind::ipc::Outgoing::DismissChoice { id: old }));
                             }
                             queue.push_back(Out::Send(robind::ipc::Outgoing::AmbientCard { id, text, yes: "Forget".into(), no: "Keep".into(), ttl_ms: 30_000, keys: false }));
                         }
-                        None => {
-                            let text = "Robin doesn\u{2019}t remember anyone by that name.".to_string();
+                        Err(text) => {
                             queue.push_back(Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: false }));
                         }
                     }
@@ -1683,8 +1681,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let text = match (h, b.history.as_mut()) {
                         (_, None) => "Your history is not available in this run.".to_string(),
                         (history::Hook::Ask { name }, Some(hi)) => {
-                            let talked = b.contacts.as_ref().and_then(|c| c.last_talked(&name));
-                            let (text, facts) = hi.card(&name, talked);
+                            let (text, facts) = history::answer(hi, b.contacts.as_ref(), &name);
                             eprintln!("robind: history ask facts={facts}");
                             if facts > 0 {
                                 queue.push_back(Out::Send(robind::ipc::Outgoing::Speak { id: format!("an.h{}", (now as u64) % 1_000_000), text: jobs::speech_text(&text) }));
@@ -2070,6 +2067,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             };
                             flush(vec![Out::Send(p)], &client, &mut audit, &mut b, &dg);
                         }
+                        // Memory did not open: said once, to the first app that connects.
+                        if let Some(text) = mem_off.take() {
+                            flush(vec![Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: true })], &client, &mut audit, &mut b, &dg);
+                        }
                     }
                     Ev::Closed(id) => {
                         if client.as_ref().is_some_and(|c| c.id == id) {
@@ -2218,10 +2219,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             match l {
                                 Some(l) => {
                                     h.install(l);
+                                    if let Some(c) = b.contacts.as_mut() {
+                                        c.set_known(h.people());
+                                    }
                                     b.names_dirty = true;
                                     eprintln!("robind: history loaded entities={} relations={}", h.len(), h.relations());
                                 }
-                                None => h.load_failed(),
+                                None => {
+                                    if let Some(text) = h.load_failed(client.is_some()) {
+                                        let card = Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: true });
+                                        flush(vec![card], &client, &mut audit, &mut b, &dg);
+                                    }
+                                }
                             }
                         }
                     }
@@ -2235,15 +2244,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             (true, history_build::Done::Ok | history_build::Done::Partial) => {
                                 // The new graph loads off the loop (Ev::HistoryLoaded); the card counts from status.json.
                                 b.history_poll(now, true);
-                                let n = |k: &str| st.as_ref().and_then(|s| s["after"][k].as_u64()).unwrap_or(0);
-                                let mut t = format!("History updated: {} entities, {} relations.", n("entities"), n("relations"));
-                                if failed > 0 {
-                                    t += &format!(" {failed} note{} could not be read and kept their last facts.", if failed == 1 { "" } else { "s" });
-                                }
-                                t
+                                history_build::done_text(st.as_ref().unwrap_or(&serde_json::Value::Null))
                             }
                             (_, history_build::Done::Busy) => "A history update is already running.".to_string(),
-                            _ => "The history update failed. robin-history status says more.".to_string(),
+                            _ => b.history.as_ref().and_then(|h| history::forgotten_damaged(h.dir())).unwrap_or_else(|| "The history update failed. Say \u{201c}Robin, refresh my history\u{201d} to try again.".to_string()),
                         };
                         eprintln!("robind: history refresh done code={code:?}");
                         let counts = st.as_ref().map(|s| serde_json::json!({"entities": s["after"]["entities"], "relations": s["after"]["relations"], "to_model": s["notes"]["to_model"], "failed": failed})).unwrap_or_default();
@@ -2459,27 +2463,31 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 eprintln!("robind: choice {id} ok={ok}{}{}", option.map(|i| format!(" option={i}")).unwrap_or_default(), if text.is_some() { " typed" } else { "" });
                                 match &b.mem {
                                     _ if b.forget_card.as_ref().is_some_and(|f| f.0 == id) => {
-                                        let (_, name, in_graph) = b.forget_card.take().unwrap_or_default();
+                                        let (_, name, names) = b.forget_card.take().unwrap_or_default();
                                         let mut outs = vec![];
+                                        let mut failed = false;
                                         if ok && (b.contacts.is_some() || b.history.is_some()) {
                                             if let Some(c) = b.contacts.as_mut() {
-                                                let removed = c.forget(now, &name).unwrap_or_else(|e| {
+                                                let removed = c.forget(now, &names).unwrap_or_else(|e| {
+                                                    failed = true;
                                                     eprintln!("robind: contacts forget failed: {}", e.kind());
                                                     0
                                                 });
                                                 outs.push(Out::Audit(serde_json::json!({"t": now, "kind": "contacts_forget", "removed": removed})));
                                             }
+                                            // Also after a failure above: contacts.rs tries its files again by itself.
                                             if let Some(h) = b.history.as_mut() {
-                                                let r = h.forget(in_graph.as_deref().unwrap_or(&name));
+                                                let r = h.forget(&names);
                                                 if let Err(e) = &r {
+                                                    failed = true;
                                                     eprintln!("robind: history forget failed: {}", e.kind());
                                                 }
                                                 let gone = r.as_ref().map_or(0, |n| *n);
                                                 outs.push(Out::Audit(serde_json::json!({"t": now, "kind": "history", "event": "forget", "counts": {"entities": gone}, "ms": 0, "ok": r.is_ok()})));
                                             }
                                             b.names_dirty = true;
-                                            let text = format!("Forgot {}.", history::one_line(in_graph.as_deref().unwrap_or(&name), 60));
-                                            outs.push(Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: false }));
+                                            let text = if failed { format!("Robin couldn\u{2019}t remove everything about {name}. Say it again to retry.") } else { format!("Forgot {name}.") };
+                                            outs.push(Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: failed }));
                                         }
                                         outs
                                     }

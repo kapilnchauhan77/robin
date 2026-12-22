@@ -14,6 +14,7 @@ CACHE = os.environ["SHIM_CACHE"]
 CODEX_HOME = os.path.expanduser("~/Library/Caches/Robin/codex")
 CWD = os.environ.get("SHIM_CWD", CACHE)
 ALLOWED = {"userMessage", "agentMessage", "reasoning", "plan", "contextCompaction"}
+SIGNED_OUT = "codex_signed_out_or_api_key"
 RECYCLE_AFTER = 25
 TURN_TIMEOUT = 240
 SLOTS = threading.BoundedSemaphore(int(os.environ.get("SHIM_CONCURRENCY", "3")))
@@ -47,11 +48,19 @@ class Conn:
         self.started = 0
         self.active = 0
         threading.Thread(target=self.reader, daemon=True).start()
+        try:
+            self.handshake()
+        except BaseException:
+            # Nobody else holds this connection: its Codex would stay until the run ends.
+            self.close()
+            raise
+
+    def handshake(self):
         self.call("initialize", {"clientInfo": {"name": "robin-history-shim", "title": "Robin history", "version": "0.1"}})
         self.send({"method": "initialized"})
         acct = self.call("account/read", {})
         if (acct.get("account") or {}).get("type") != "chatgpt":
-            raise RuntimeError("codex_signed_out_or_api_key")
+            raise RuntimeError(SIGNED_OUT)
 
     def alive(self):
         return self.p.poll() is None
@@ -102,6 +111,8 @@ class Conn:
                     q.put(m)
         for q in list(self.threads.values()):
             q.put({"method": "shim/down"})
+        for q in list(self.pending.values()):
+            q.put({"error": {}})
 
     def turn(self, system, text):
         r = self.call("thread/start", {"model": MODEL, "baseInstructions": system, "approvalPolicy": "never",
@@ -168,12 +179,20 @@ class Pool:
     def __init__(self):
         self.lock = threading.Lock()
         self.conn = None
+        self.signed_out = False
 
     def acquire(self):
         with self.lock:
+            # Signing in does not happen during a run: the other notes fail at once, without a Codex each.
+            if self.signed_out:
+                raise RuntimeError(SIGNED_OUT)
             if self.conn is None or not self.conn.alive() or self.conn.started >= RECYCLE_AFTER:
                 old = self.conn
-                self.conn = Conn()
+                try:
+                    self.conn = Conn()
+                except RuntimeError as e:
+                    self.signed_out = str(e) == SIGNED_OUT
+                    raise
                 if old and old.active == 0:
                     old.close()
             c = self.conn
@@ -221,6 +240,17 @@ def strip_fence(s):
         if t.rstrip().endswith("```"):
             t = t.rstrip()[:-3]
     return t.strip()
+
+
+def usable(body, answer):
+    """Whether the answer is what was asked for: JSON when the request has a response_format."""
+    if not body.get("response_format"):
+        return True
+    try:
+        json.loads(answer)
+        return True
+    except ValueError:
+        return False
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -271,18 +301,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         system, text = prompt_from(body)
         key = hashlib.sha256(json.dumps([MODEL, EFFORT, system, text]).encode()).hexdigest()
         path = os.path.join(CACHE, key + ".json")
+        answer = None
         if os.path.exists(path):
+            with open(path) as f:
+                answer = json.load(f)["answer"]
+        if answer is not None and usable(body, answer):
             with STATS_LOCK:
                 STATS["cache_hits"] += 1
             # Marks the answer as used in this run: robin-history keeps only those (history_build.rs prune_unused).
             os.utime(path)
-            with open(path) as f:
-                answer = json.load(f)["answer"]
         else:
             with SLOTS:
-                c = POOL.acquire()
+                c = None
                 t0 = time.time()
                 try:
+                    c = POOL.acquire()
                     answer = c.turn(system, text)
                 except PermissionError:
                     with STATS_LOCK:
@@ -297,13 +330,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     status = 429 if code == "codex_limit" else 502
                     return self.reply(status, {"error": {"message": code}})
                 finally:
-                    POOL.release(c)
+                    if c:
+                        POOL.release(c)
                 dt = time.time() - t0
             with STATS_LOCK:
                 STATS["calls"] += 1
                 STATS["secs"] += dt
             if body.get("response_format"):
                 answer = strip_fence(answer)
+            if not usable(body, answer):
+                # Never cached: the same prompt is asked again next run.
+                with STATS_LOCK:
+                    STATS["errors"] += 1
+                log("turn failed (bad_json)")
+                return self.reply(502, {"error": {"message": "bad_json"}})
             tmp = path + ".tmp"
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w") as f:

@@ -3555,7 +3555,7 @@ mod tests {
         for line in ["Robin, stop.", "Robin, please stop.", "Robin, please cancel that.", "Robin, can you stop?", "Robin, could you please stop that?", "Robin, never mind, stop.",
             "Robin, never mind, stop everything.", "Robin, stop now.", "Robin, stop, stop!", "Robin, stop stop stop.", "Robin, okay stop.", "Robin, ok, stop it now please.", "Robin, no stop.", "Robin, no, no, stop!",
             "Robin, that's enough.", "Robin, stop please, thanks.", "Robin, wait, stop.", "Robin, stop, that's enough.", "Robin, please stop everything.", "Robin, okay, stop the task now.", "Robin, stop right now.",
-            "Robin, just stop.", "Robin, thanks, stop.", "Stop, Robin."] {
+            "Robin, just stop.", "Robin, thanks, stop.", "Stop, Robin.", "Robin, yes, stop.", "Robin, yeah, stop it."] {
             assert_eq!(hooks(M::Running, line), [H::Stop], "running: {line}");
             assert_eq!(hooks(M::Paused, line), [H::Stop], "paused: {line}");
             assert_eq!(hooks(M::Asking, line), [H::Stop], "asking: {line}");

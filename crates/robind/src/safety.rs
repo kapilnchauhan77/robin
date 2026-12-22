@@ -187,6 +187,11 @@ fn label_risky(label: &str) -> bool {
     !HARMLESS_LABELS.contains(&risk_text(label).as_str()) && (words_risky(label) || noun_or_verb(label))
 }
 
+/// As `words_risky`, for the window a confirm button is in ("Book this flight?", not "Booking.com" or "The Jungle Book").
+fn title_risky(window: &str) -> bool {
+    words_risky(window) || noun_or_verb(window)
+}
+
 /// Text on the screen that makes the confirm button beside it consequential ("Delete this repository?", "All files will
 /// be permanently deleted").
 pub fn asks(text: &str) -> bool {
@@ -211,7 +216,7 @@ pub fn consequential(t: &Target, window: &str) -> bool {
         return false;
     }
     // A sheet or alert often has no title: then nothing says what its OK confirms.
-    label_risky(t.label) || posts_reply(t) || (confirm_label(t.label) && (window.trim().is_empty() || words_risky(window) || asks(t.near)))
+    label_risky(t.label) || posts_reply(t) || (confirm_label(t.label) && (window.trim().is_empty() || title_risky(window) || asks(t.near)))
 }
 
 /// The class of what pressing this does (`send`, `delete`, `pay`), from the words that make it consequential, for the
@@ -225,7 +230,7 @@ pub fn press_class(t: &Target, window: &str) -> Option<&'static str> {
         t.label
     } else if posts_reply(t) {
         return Some("send");
-    } else if confirm_label(t.label) && words_risky(window) {
+    } else if confirm_label(t.label) && title_risky(window) {
         window
     } else if confirm_label(t.label) && asks(t.near) {
         t.near
@@ -439,6 +444,11 @@ mod tests {
 
     #[test]
     fn confirm_buttons_follow_the_window_title() {
+        // A dialog that books, merges or comments: its title says so, and its OK needs one.
+        for title in ["Book this flight?", "Merge pull request?", "Book your stay | Hotel"] {
+            let ok = Target { role: "AXButton", label: "OK", ..Default::default() };
+            assert!(consequential(&ok, title) && press_class(&ok, title).is_some(), "{title}");
+        }
         assert_eq!(judge(&Check::Press { target: t("AXButton", "OK"), window: "Delete 3 items?" }), Verdict::Ask(Why::Consequential));
         assert_eq!(judge(&Check::Press { target: t("AXButton", "Continue"), window: "Confirm payment" }), Verdict::Ask(Why::Consequential));
         assert_eq!(judge(&Check::Press { target: t("AXButton", "OK"), window: "Font" }), Verdict::Allow);

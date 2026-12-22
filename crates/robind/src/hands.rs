@@ -274,7 +274,7 @@ fn bare(cmd: &str) -> &str {
 
 /// Words that may stand around a stop or a no. Never dropped before an approval is matched.
 const AROUND_STOP: &[&str] = &[
-    "please", "can you", "could you", "would you", "will you", "you can", "i said", "okay", "ok", "alright", "no", "nope", "um", "uh", "oh", "hey",
+    "yes", "yeah", "yep", "please", "can you", "could you", "would you", "will you", "you can", "i said", "okay", "ok", "alright", "no", "nope", "um", "uh", "oh", "hey",
     "so", "just", "now", "right now", "actually", "wait", "hold on", "and", "then", "robin", "thanks", "thank you",
 ];
 const STOP: &[&str] = &[

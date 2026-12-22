@@ -16,7 +16,7 @@ struct Banner: Sendable {
 final class NotificationWatcher {
     private let daemon: Daemon
     private var timer: Timer?
-    /// Banners already sent (app, title, body), with when: a banner stays up for seconds and is read many times.
+    /// Banners already sent (app, title, body), with when last on screen: a banner is read many times.
     private var seen: [String: Double] = [:]
     private let queue = DispatchQueue(label: "robin.notifications", qos: .utility)
     private var reading = false
@@ -46,17 +46,21 @@ final class NotificationWatcher {
     private func deliver(_ banners: [Banner]) {
         reading = false
         let now = nowMs()
-        seen = seen.filter { now - $0.value < 600_000 }
         var sent = 0
-        for b in banners {
-            let sig = b.app + "\u{1}" + b.title + "\u{1}" + b.body
-            if seen[sig] != nil { continue }
-            seen[sig] = now
+        for b in fresh(banners, now: now) {
             if b.app.caseInsensitiveCompare("Robin") == .orderedSame { continue }
             daemon.send(["type": "notification", "app": b.app, "title": b.title, "body": String(b.body.prefix(1000)), "t": now])
             sent += 1
         }
         if sent > 0 { log("notifications sent=\(sent)") }
+    }
+
+    /// The banners not seen in the last 10 minutes. One that stays on screen stays seen.
+    func fresh(_ banners: [Banner], now: Double) -> [Banner] {
+        seen = seen.filter { now - $0.value < 600_000 }
+        return banners.filter { b in
+            seen.updateValue(now, forKey: b.app + "\u{1}" + b.title + "\u{1}" + b.body) == nil
+        }
     }
 }
 

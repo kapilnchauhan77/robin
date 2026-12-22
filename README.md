@@ -12,7 +12,7 @@ scripts/build.sh                      # builds robind (Rust) and Robin.app (Swif
 open build/Robin.app                  # menu bar bird; say "Robin, open Calculator"
 ```
 
-`Robin --audio-file <wav>` feeds a recording at real-time pace instead of the microphone. `scripts/exit-test-report.py` summarises the audit log at `~/Library/Application Support/Robin/audit.jsonl`, which holds actions and timings, never what was said.
+`Robin --audio-file <wav>` feeds a recording at real-time pace instead of the microphone. `scripts/exit-test-report.py` summarises the audit log at `~/Library/Application Support/Robin/audit.jsonl`, which holds actions and timings, never what was said. `scripts/test-app.sh` runs the Swift app's logic tests.
 
 ## Diagrams while you talk (P0)
 

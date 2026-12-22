@@ -33,8 +33,14 @@ enum LogFile {
         guard fd >= 0 else { return }
         dup2(fd, STDERR_FILENO)
         close(fd)
-        log("Robin started")
+        log("Robin started version=\(appVersion())")
     }
+}
+
+/// "0.1.0 (412 27794fb)": the version, then the build number and git revision scripts/build.sh wrote.
+func appVersion() -> String {
+    func key(_ k: String) -> String { Bundle.main.object(forInfoDictionaryKey: k) as? String ?? "?" }
+    return "\(key("CFBundleShortVersionString")) (\(key("CFBundleVersion")) \(key("RobinRevision")))"
 }
 
 func wordCount(_ s: String) -> Int {

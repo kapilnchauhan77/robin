@@ -70,6 +70,11 @@ final class InkOverlay {
     private let esc = EscKey()
     private let card = Card()
     private var inkUp = false
+    private var inkId = ""
+    /// The card with buttons: this overlay's card keeps clear of it, and ink with its id goes when it goes.
+    weak var choice: ChoiceCard?
+    /// Esc went to the hot key, so no key monitor saw it.
+    var onEsc: (() -> Void)?
     /// Bumped by clear (Robin, clear / Esc) and by each new request: ink prepared for an older one is dropped.
     private(set) var requestGen = 0
     /// The screen the presence mark is on: the card goes there too.
@@ -83,7 +88,8 @@ final class InkOverlay {
     var afterDraw: (() -> Void)?
 
     init() {
-        esc.onPress = { [weak self] in self?.clear() }
+        esc.onPress = { [weak self] in self?.clear(); self?.onEsc?() }
+        card.keepClear = { [weak self] in self?.choice?.frame }
         card.onVisibility = { [weak self] in self?.syncEsc() }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.clear(); self?.panels.values.forEach { $0.orderOut(nil) }; self?.panels = [:] }
@@ -105,15 +111,24 @@ final class InkOverlay {
     /// A new question: whatever is still being prepared for an older one is stale.
     func newRequest() { requestGen += 1 }
 
-    /// Esc is registered exactly while ink or the card is visible.
+    /// Esc is registered while ink or the card is visible, but never while a choice card answers to Esc, nor for the
+    /// ink of a choice card that leaves Esc to the user's app.
     private func syncEsc() {
-        if inkUp || card.isShowing { esc.enable() } else { esc.disable() }
+        let inkTakes = inkUp && choice?.isUp(inkId) != true
+        if (inkTakes || card.isShowing) && choice?.takesKeys != true { esc.enable() } else { esc.disable() }
+    }
+
+    /// The choice card `id` went, by any route: so does the ink that came with it, and only that.
+    func choiceGone(_ id: String) {
+        if inkUp && inkId == id { card.avoid = []; removeInk(animated: true) }
+        syncEsc()
     }
 
     func show(id: String, marks: [[String: Any]], snapped: Int, ttlMs: Double) {
         removeInk(animated: false)
         gen += 1
         let g = gen
+        inkId = id
         // Where the ink is (AppKit global points, with room for the stroke and a label): the card keeps clear of it.
         card.avoid = marks.compactMap { m in
             guard let x = m["x"] as? Double, let y = m["y"] as? Double else { return nil }
@@ -316,6 +331,7 @@ final class Card {
     private let maxW: CGFloat = 520
     /// Areas the card must not cover (the marks).
     var avoid: [CGRect] = []
+    var keepClear: (() -> NSRect?)?
     private var current: (String, Bool)?
     private(set) var isShowing = false
     var onVisibility: (() -> Void)?
@@ -380,6 +396,7 @@ final class Card {
     private func place(_ w: CGFloat, _ h: CGFloat) {
         guard let (screen, topY) = top() else { return }
         var f = NSRect(x: (screen.frame.midX - w / 2).rounded(), y: topY - h, width: w, height: h)
+        let avoid = self.avoid + [keepClear?()].compactMap { $0 }
         if avoid.contains(where: { $0.intersects(f) }) {
             f.origin.y = screen.visibleFrame.minY + 28
             if avoid.contains(where: { $0.intersects(f) }) { f.origin.y = screen.visibleFrame.midY - h / 2 }
@@ -512,6 +529,15 @@ final class ChoiceCard {
     private let inputH: CGFloat = 26
     private var yesW: CGFloat = 64, noW: CGFloat = 64
     private var currentId: String?
+    private var lastId = ""
+    /// The card with this id went, by any route.
+    var onGone: ((String) -> Void)?
+    var frame: NSRect? { currentId == nil ? nil : card.panel.frame }
+    /// Enter and Esc answer the card that is up.
+    var takesKeys: Bool { globalMon != nil }
+    func isUp(_ id: String) -> Bool { currentId == id }
+    func isGone(_ id: String) -> Bool { currentId == nil && lastId == id }
+    func relayout() { if currentId != nil { card.relayout() } }
     private var gen = 0
     private var shownAt = Date.distantPast
     private var globalMon: Any?
@@ -536,6 +562,7 @@ final class ChoiceCard {
         gen += 1
         let g = gen
         currentId = id
+        lastId = id
         let yt = String(yes.prefix(20)), nt = String(no.prefix(20))
         yesW = yt.isEmpty ? 0 : ChoiceButton.width(yt)
         noW = ChoiceButton.width(nt)
@@ -633,6 +660,7 @@ final class ChoiceCard {
         inputPanel = nil
         optionPanels = []
         card.hide()
+        onGone?(lastId)
     }
 
     private func pick(_ id: String, _ index: Int) {
@@ -663,6 +691,14 @@ final class ChoiceCard {
         currentId = nil
         gen += 1
         takeDown()
+    }
+
+    /// robind restarted and knows no card: whatever is up goes, unanswered. True when it was one the user had asked for.
+    func dismissAll() -> Bool {
+        guard let id = currentId else { return false }
+        let asked = takesKeys
+        dismiss(id: id)
+        return asked
     }
 
     private func installKeys() {

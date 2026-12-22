@@ -7,7 +7,7 @@ Rules that hold for every part:
 - Logs and `audit.jsonl` never hold what was said, typed, read on screen, or returned by a service. Only kinds, ids, counts, timings and outcomes.
 - Robin never takes a consequential action without the user's OK (C10). The daemon enforces it, not the prompt.
 - Nothing new runs at login or listens on the network unless the user turned it on.
-- Every Rust part has unit tests in its module. `cargo test -q -p robind --lib` and `cargo clippy -q -p robind` stay clean.
+- Every Rust part has unit tests in its module. `cargo test -q -p robind --lib` and `cargo clippy -q -p robind` stay clean. The Swift parts that only compute are tested by `scripts/test-swift.sh`.
 
 ## 1. P2 Hands: tasks
 
@@ -18,7 +18,7 @@ Rules that hold for every part:
 - the command grammar did not take it (no known command),
 - it is not a screen question (Look takes those: `look::question_shaped`),
 - it is not a diagram request or drawing-mode talk,
-- it starts with a task verb after the wake word and filler: type, write, enter, fill, click, press, tap, select, choose, check, uncheck, toggle, turn, switch, set, change, rename, move, drag, scroll, close, minimise, maximise, create, make, add, new, delete, remove, clear, reply, send, forward, compose, email, message, schedule, book, save, export, copy, paste, find (when followed by "and"), go, navigate, sign, mute, unmute, play, pause, sort, search (when not a known site), plus "do", "can you", "could you", "please" before any of them,
+- it starts with a task verb after the wake word and filler: type, write, enter, fill, click, press, tap, select, choose, check, uncheck, toggle, turn, switch, set, change, rename, move, drag, scroll, close, minimise, maximise, create, make, add, new, delete, remove, clear, reply, send, forward, compose, email, message, schedule, book, save, export, copy, paste, find (when followed by "and"), go, navigate, sign, mute, unmute, play, pause, sort, remind, draft, download, share, undo, search (when not a known site), plus "do", "can you", "could you", "please" before any of them,
 - or, only when the wake word named Robin, it asks for mail, the calendar or GitHub (`look::beyond_screen`: "my mail", "my inbox", "my calendar", "any new mail", "create an issue", "open an issue", "file an issue", "an issue in", "issues in", "issues on", "pull request(s) in", or a mail or calendar noun after "my") with nothing pointing at the screen (this, that, here, these, screen) and starts like a request: summarise, summarize, read, list, show, check, open, get, give, tell, what, whats, any, find, "do I have", "did I get". "Robin, summarise my unread mail" and "Robin, do I have any new email" start a task. "Robin, what's the issue here" and "Robin, read my email here" stay with Look. "Robin, my email is slow" starts nothing.
 
 Without the wake word (follow-up window, conversation) the task verb must come first, so room talk such as "my email is so full today" or "the issue is the wifi" never starts a task.
@@ -46,7 +46,9 @@ Start ─► Look (capture_screen with ax=true) ─► Plan (model) ─► Act �
 
 - One action per model turn. After every action Robin looks again before the next plan, so "done" is always decided on a fresh look (L6). Opening an app or URL waits 1.5 s before the next look (L10). Keys, typing and presses wait 300 ms.
 - Model tiers (L5): Hands run on Claude by default (`ROBIN_HANDS_BRAIN=claude`, see [BRAINS.md](BRAINS.md)): T1 is `ROBIN_HANDS_FAST` (default `haiku`, the `claude` CLI alias, low effort) and T2 is `ROBIN_HANDS_STRONG` (default `sonnet`, medium effort). hands-eval scored 14/20 on Codex `gpt-6.1-terra` against 19/20 on Claude (20 Dec 2026), so Codex is opt-in with `ROBIN_HANDS_BRAIN=codex` (both tiers `ROBIN_CODEX_MODEL`, T1 at `ROBIN_CODEX_EFFORT`, T2 at medium), and is the fallback when `claude` is missing. T2 takes over when T1 returns a bad answer twice, repeats an action (L7), or the task passes 4 steps.
-- Loop (L7): the same action kind on the same element, or a pointer action within 30 px of the last one with the same text, counts as a repeat. Two repeats in a row end the task as failed.
+- Loop (L7): the same action kind on the same element, or a pointer action within 30 px of the last one with the same text, counts as a repeat. Scrolling never does, nor does a press, click or key that changed the elements on screen ("Next" in a wizard). Two repeats in a row end the task as failed.
+- Unknown outcome: an action the app did not confirm in time ("the app did not answer: it may have worked", a connector timeout) is told to the model as unknown, not as failed, so it looks before it tries again. Mail skills get 30 s, other actions 10 s.
+- What a skill or connector tool returned stays in the prompt until the next action, also when a plan fails and is made again.
 - Limits: 15 actions, 120 s. Either ends the task as failed with a card that says how far it got.
 - Speech: the model's `say` for the final step is shown as a card. Intermediate steps update the presence label ("Typing…", "Pressing Send…"), 40 characters at most.
 - One task at a time. A new Start while a task runs replaces it (the old one is recorded as stopped).
@@ -97,11 +99,17 @@ Questions. `{"action": {"kind": "ask", "question": "Which repo should the issue 
 An action needs the user's OK when any of these hold:
 
 - any text argument has `src: "screen"` (provenance rule, defends against planted instructions),
-- `press`, `click` or `key return` would send, submit, post, publish, pay, buy, order, delete, remove, erase, empty trash, sign out, transfer, or confirm one of those. The daemon decides this from the target element's label and role and the window title, not from the model's word,
+- `press`, `click` or `key return` would send, submit, post, publish, pay, buy, order, delete, remove, erase, empty trash, sign out, transfer, discard ("Don’t Save"), replace, overwrite, reset, uninstall, or confirm one of those. The daemon decides this from the target element's label and role and the window title, not from the model's word. A `click` is judged on the element the model named and on the one under the point,
+- a `press` or `click` on something unknown: no element under the point, a button, link, menu item, image, group, row or cell without a label, or an OK or Confirm button in a window without a title,
+- Return anywhere but a search field, an address bar or the text of Notes and TextEdit. A line break or a tab inside typed text counts as that key, and Space counts as pressing the focused control,
+- `cmd+return`, `cmd+delete` and `cmd+shift+d` (Mail's Send), under any name of the key,
+- an `open_url` whose address the user's own words do not account for: the model's word that it came from the user is not enough,
 - a `skill` or `tool` call whose declared risk is `write`, `send`, `delete` or `pay`,
 - typing into a secure text field (refused outright, never typed).
 
-Exempt (L17): typing into a search field, a URL bar or a field whose role is `AXSearchField`, and pressing Return there.
+Exempt (L17): typing into a search field or an address bar, and pressing Return there. That is a field whose role is `AXSearchField`, or a one-line field whose label has the word "search" or says "address bar". An email or shipping address field is not one.
+
+Typed line breaks go out as Shift+Return, so a chat gets a new line and does not send. Notes, TextEdit and one-line fields get a plain Return.
 
 Trust (`hands::Trust`, set by who wrote the goal) adds to these rules, never removes:
 
@@ -109,7 +117,7 @@ Trust (`hands::Trust`, set by who wrote the goal) adds to these rules, never rem
 - `untrusted`: a goal built from notification text ("Robin, do it" after a summary). Every action except `focus`, `scroll` and `wait` needs the OK.
 - `guide`: a demo guide step (docs/GUIDES.md), run only after the user said yes to the demo. A `press` or `click` on a control (button, menu item, checkbox, radio button, tab, link and the like, never a group, window or other container) whose label the goal names as whole words, and `open_app` of an app the goal names, run without the OK when the rules above allow them. Every other action except `focus`, `scroll` and `wait` needs the OK. A click by coordinates runs without the OK only when the smallest element under the point is such a control: when the real control is missing from the snapshot, the container under the point lends no name and the click waits for the OK.
 
-Approval: the presence mark shows "Waiting for your OK", and a card says exactly what will happen ("Press Send in Mail. Say “yes” or “no”."). The task waits 60 s, then stops. Approve or Deny comes by voice (section 1.1) or from the card's buttons (a `choice_card`, section 1.6).
+Approval: the presence mark shows "Waiting for your OK", and a card says exactly what will happen ("Press Send in Mail. Say “yes” or “no”."). For a connector tool it names the tool, the server and the main arguments. The task waits 60 s, then stops. Approve or Deny comes by voice (section 1.1) or from the card's buttons (a `choice_card`, section 1.6). When the user worked in another app or clicked or typed since the card appeared, a yes to a key, typing, value or click looks again first and asks again if the target changed.
 
 ### 1.5 Pause and take-over (C9, L11)
 
@@ -121,23 +129,23 @@ Daemon → app:
 
 - `capture_screen{id, ax: true}`: as today, plus `elements` in the answer.
 - `act{id, task, step, action}` where `action` is one row of the table above with `el` resolved to the snapshot id and `x, y` already in global screen points.
-- `choice_card{id, text, yes, no, ttl_ms}`: a card with two buttons ("Send" / "Cancel", "Accept" / "Dismiss"). Enter presses `yes` and Esc presses `no` while it shows. Used for approvals (P2), suggestions (P5) and memory proposals (P6). A task's question (section 1.3) sends `yes: ""`, `no: "Cancel"` and `options` (up to 4 buttons).
+- `choice_card{id, text, yes, no, ttl_ms}`: a card with two buttons ("Send" / "Cancel", "Accept" / "Dismiss"). Enter presses `yes` and Esc presses `no` while it shows. Enter is ignored in the first second and once any other key was pressed since the card appeared, since it then belongs to what the user types. Used for approvals (P2), suggestions (P5) and memory proposals (P6). A task's question (section 1.3) sends `yes: ""`, `no: "Cancel"` and `options` (up to 4 buttons).
 - `card{…}` as today.
 
 App → daemon:
 
 - `screen{…, elements: [{id, role, label, value?, frame{x,y,w,h}, enabled, focused, secure?}], snapshot}`: at most 200 elements from the front window, visible on screen, actionable roles first. `label` is the title, description, placeholder or help text, cut to 80 characters. `value` only for text fields, cut to 200. Never for secure fields.
-- `act_result{id, ok, error?, t_done}`.
+- `act_result{id, ok, error?, t_done}`. A press or a Mail script that did not answer in time says "the app did not answer: it may have worked".
 - `user_input{kind, t}`.
 - `choice{id, ok, option?}`: the answer to a `choice_card` (a button, Enter or Esc). No answer before `ttl_ms` counts as `no`. A click on a question's option `i` sends `ok: true, option: i`.
 
 ### 1.7 Audit records
 
-`{"kind":"task","id","steps","ended":"done|failed|stopped|timeout","tier_max":"fast|strong","approvals","asks","ms":{"total","first_action"}}` and one `{"kind":"act","task","step","action":"press","ok","ms"}` per action. No labels, text or values.
+`{"kind":"task","id","steps","ended":"done|failed|stopped|timeout","tier_max":"fast|strong","approvals","asks","ms":{"total","first_action"}}` and one `{"kind":"act","task","step","action":"press","ok","ms"}` per action, with `"unknown":true` when nobody knows whether it worked. No labels, text or values.
 
 ### 1.8 Exit test
 
-`crates/robind/src/bin/hands-eval.rs` runs 20 scripted tasks from `evals/hands/tasks.json` against the real app through the socket and reports the pass rate and the median time. Each task has a setup command, the goal, and a check command (AppleScript or a file check) that decides pass or fail. Target: 18 of 20 or better, median under 15 s.
+`crates/robind/src/bin/hands-eval.rs` runs 20 scripted tasks from `evals/hands/tasks.json` against the real app through the socket and reports the pass rate and the median time. Each task has a setup command, the goal, and a check command (AppleScript or a file check) that decides pass or fail. A setup or check command that runs longer than 30 s is stopped and counts as failed. Target: 18 of 20 or better, median under 15 s.
 
 ## 2. P3 Skills
 

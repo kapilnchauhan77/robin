@@ -324,6 +324,8 @@ final class Card {
     var extraBottom: CGFloat = 0
     var minWidth: CGFloat = 0
     var onPlaced: ((NSRect) -> Void)?
+    /// Dragging the text out ends an answer card. A choice card stays: its buttons still need their text.
+    var hideAfterDrag = true
 
     init() {
         panel = makePanel(NSRect(x: 0, y: 0, width: 300, height: 40), level: .statusBar)
@@ -349,7 +351,7 @@ final class Card {
         // P6 drag-out: the text can be dragged into another app. The card stays up while dragging.
         text.onDragStart = { [weak self] in self?.gen += 1 }
         text.onDragEnd = { [weak self] in
-            guard let self else { return }
+            guard let self, self.hideAfterDrag else { return }
             let g = self.gen
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { MainActor.assumeIsolated { if self.gen == g { self.hide() } } }
         }
@@ -499,6 +501,23 @@ private final class KeyPanel: NSPanel {
     override var canBecomeKey: Bool { true }
 }
 
+/// Which keys answer a choice card. Keys typed in any app reach the card too, so a Return right after it appeared, or
+/// after any other key since then, belongs to what the user is typing and approves nothing. A click or a spoken yes
+/// still does.
+struct ChoiceKeys {
+    enum Use { case yes, no, none }
+    private var typed = false
+
+    /// `plain`: without Cmd, Ctrl or Option. `age`: seconds since the card appeared.
+    mutating func press(_ code: UInt16, plain: Bool, repeated: Bool, age: TimeInterval) -> Use {
+        switch code {
+        case 36, 76: return plain && !repeated && !typed && age > 1 ? .yes : .none
+        case 53: return plain && !repeated && age > 0.25 ? .no : .none
+        default: typed = true; return .none
+        }
+    }
+}
+
 /// With `options` (a task's question, at most 4) each option is a button answered with `choice{ok:true, option}`.
 /// With `input` (a lesson's question, docs/TEACH.md) a text field above the buttons: Return sends `choice{ok:true, text}`.
 @MainActor
@@ -514,6 +533,7 @@ final class ChoiceCard {
     private var currentId: String?
     private var gen = 0
     private var shownAt = Date.distantPast
+    private var keys = ChoiceKeys()
     private var globalMon: Any?
     private var localMon: Any?
     private let buttonH: CGFloat = 28
@@ -526,6 +546,7 @@ final class ChoiceCard {
         self.daemon = daemon
         card.extraBottom = 42
         card.minWidth = 240
+        card.hideAfterDrag = false
         card.onPlaced = { [weak self] f in self?.placeButtons(f) }
     }
 
@@ -559,6 +580,7 @@ final class ChoiceCard {
             NSAnimationContext.runAnimationGroup { c in c.duration = 0.18; p.animator().alphaValue = 1 }
         }
         shownAt = Date()
+        self.keys = ChoiceKeys()
         if keys { installKeys() } else { removeKeys() }
         log("choice card \(id) shown chars=\(text.count) ttl=\(Int(ttlMs))ms")
         DispatchQueue.main.asyncAfter(deadline: .now() + ttlMs / 1000) { [weak self] in
@@ -683,17 +705,16 @@ final class ChoiceCard {
         localMon = nil
     }
 
-    /// True when the key was used. Robin's own synthetic keys and repeats never answer. A short grace after the card
-    /// appears keeps a Return the user was already typing from approving it.
+    /// True when the key was used. Robin's own synthetic keys never answer.
     private func key(_ e: NSEvent) -> Bool {
-        guard let id = currentId, !e.isARepeat, !e.isRobins, Date().timeIntervalSince(shownAt) > 0.25,
-              e.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
-        switch e.keyCode {
-        case 36, 76:
+        guard let id = currentId, !e.isRobins else { return false }
+        let plain = e.modifierFlags.intersection([.command, .control, .option]).isEmpty
+        switch keys.press(e.keyCode, plain: plain, repeated: e.isARepeat, age: Date().timeIntervalSince(shownAt)) {
+        case .yes:
             guard yesPanel != nil else { return false }
             answer(id, true); return true
-        case 53: answer(id, false); return true
-        default: return false
+        case .no: answer(id, false); return true
+        case .none: return false
         }
     }
 }

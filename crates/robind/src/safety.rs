@@ -57,10 +57,10 @@ pub struct Target<'a> {
 pub enum Check<'a> {
     /// `press`, or a `click` on the element under the point (None: no element known there).
     Press { target: Option<Target<'a>>, window: &'a str },
-    /// `key`, sent to the focused element.
-    Key { keys: &'a str, focused: Option<Target<'a>>, window: &'a str },
-    /// `type` or `set_value` into the element (or the focused one).
-    Text { src: Src, target: Option<Target<'a>> },
+    /// `key`, sent to the focused element of `app`.
+    Key { keys: &'a str, focused: Option<Target<'a>>, window: &'a str, app: &'a str },
+    /// `type` or `set_value` into the element (or the focused one) of `app`.
+    Text { src: Src, target: Option<Target<'a>>, text: &'a str, window: &'a str, app: &'a str },
     /// `open_url`.
     Url { src: Src },
     /// A skill or connector tool with its declared risk (`read`, `write`, `send`, `delete`, `pay`).
@@ -104,19 +104,29 @@ pub enum Verdict {
 /// Words in a label or window title that mean the action is consequential.
 const RISK_WORDS: &[&str] = &[
     "send", "submit", "post", "publish", "pay", "payment", "buy", "order", "purchase", "checkout", "delete", "remove", "erase",
-    "trash", "transfer", "sell", "unsubscribe",
+    "trash", "transfer", "sell", "unsubscribe", "discard", "replace", "overwrite", "reset", "uninstall",
 ];
-const RISK_PHRASES: &[&str] = &["empty trash", "sign out", "log out", "check out", "move to trash", "place order"];
+const RISK_PHRASES: &[&str] = &[
+    "empty trash", "sign out", "log out", "check out", "move to trash", "place order", "move to bin", "empty bin", "dont save",
+];
 /// A button that confirms whatever the window asks: consequential when the window title is.
 const CONFIRM_WORDS: &[&str] = &["ok", "yes", "confirm", "continue", "done", "allow", "agree", "accept", "proceed", "apply"];
-/// Roles that do nothing when pressed (pressing focuses them at most).
-const PASSIVE_ROLES: &[&str] = &[
-    "AXTextField", "AXTextArea", "AXStaticText", "AXSearchField", "AXComboBox", "AXImage", "AXScrollArea",
-    "AXHeading", "AXSecureTextField",
-];
+/// Roles that do nothing when pressed (pressing focuses them at most). Not text or an image: a web page's button may
+/// be only that.
+const PASSIVE_ROLES: &[&str] = &["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXScrollArea", "AXHeading", "AXSecureTextField"];
+/// Roles that act when pressed: with no label, nothing says what they do.
+const ACTING_ROLES: &[&str] = &["AXButton", "AXLink", "AXMenuItem", "AXImage", "AXGroup", "AXRow", "AXCell"];
+/// Apps that only edit text on this Mac: Return in their text is a new line and sends nothing.
+const LOCAL_EDITORS: &[&str] = &["notes", "textedit"];
+
+/// The words of a label or title: "Don\u{2019}t Save" is "dont save", "Delete/Remove" is "delete remove".
+fn risk_text(text: &str) -> String {
+    let t: String = text.chars().filter(|c| !matches!(c, '\'' | '\u{2019}')).map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+    normalize(&t)
+}
 
 fn words_risky(text: &str) -> bool {
-    let n = normalize(text);
+    let n = risk_text(text);
     let padded = format!(" {n} ");
     n.split_whitespace().any(|w| RISK_WORDS.contains(&w) || RISK_WORDS.iter().any(|r| w.strip_suffix('s') == Some(r)))
         || RISK_PHRASES.iter().any(|p| padded.contains(&format!(" {p} ")))
@@ -132,7 +142,8 @@ pub fn consequential(t: &Target, window: &str) -> bool {
     if PASSIVE_ROLES.contains(&t.role) {
         return false;
     }
-    words_risky(t.label) || (confirm_label(t.label) && words_risky(window))
+    // A sheet or alert often has no title: then nothing says what its OK confirms.
+    words_risky(t.label) || (confirm_label(t.label) && (window.trim().is_empty() || words_risky(window)))
 }
 
 /// The class of what pressing this does (`send`, `delete`, `pay`), from the words that make it consequential, for the
@@ -156,23 +167,22 @@ pub fn key_class(keys: &str) -> Option<&'static str> {
     if !risky_keys(keys) {
         return None;
     }
-    let k = keys.to_lowercase();
-    Some(if k.ends_with("delete") || k.ends_with("backspace") { "delete" } else { "send" })
+    Some(if DELETE_KEYS.contains(&split_keys(keys).1.as_str()) { "delete" } else { "send" })
 }
 
 fn class_of(text: &str) -> Option<&'static str> {
-    let n = normalize(text);
+    let n = risk_text(text);
     let padded = format!(" {n} ");
     for w in n.split_whitespace() {
         let w = w.strip_suffix('s').filter(|b| RISK_WORDS.contains(b)).unwrap_or(w);
         match w {
             "send" | "submit" | "post" | "publish" | "unsubscribe" => return Some("send"),
-            "delete" | "remove" | "erase" | "trash" => return Some("delete"),
+            "delete" | "remove" | "erase" | "trash" | "discard" | "replace" | "overwrite" | "reset" | "uninstall" => return Some("delete"),
             "pay" | "payment" | "buy" | "order" | "purchase" | "checkout" | "transfer" | "sell" => return Some("pay"),
             _ => {}
         }
     }
-    if ["empty trash", "move to trash"].iter().any(|p| padded.contains(&format!(" {p} "))) {
+    if ["empty trash", "move to trash", "empty bin", "move to bin", "dont save"].iter().any(|p| padded.contains(&format!(" {p} "))) {
         return Some("delete");
     }
     if ["check out", "place order"].iter().any(|p| padded.contains(&format!(" {p} "))) {
@@ -189,51 +199,80 @@ pub fn is_search_field(t: &Target) -> bool {
     if !matches!(t.role, "AXTextField" | "AXComboBox") {
         return false;
     }
-    let n = normalize(t.label);
-    n.split_whitespace().any(|w| matches!(w, "search" | "address" | "url" | "location" | "find"))
+    // Not any "address": an email or shipping address field belongs to a form that Return submits.
+    let n = risk_text(t.label);
+    n.split_whitespace().any(|w| w == "search") || n.contains("address bar")
 }
 
 pub fn is_secure(t: &Target) -> bool {
     t.secure || t.role == "AXSecureTextField"
 }
 
-/// Keys that send or delete wherever they are pressed.
-fn risky_keys(keys: &str) -> bool {
-    let k = keys.to_lowercase().replace(' ', "");
-    let parts: Vec<&str> = k.split('+').collect();
-    let cmd = parts.iter().any(|p| matches!(*p, "cmd" | "command"));
-    let last = parts.last().copied().unwrap_or("");
-    cmd && matches!(last, "return" | "enter" | "delete" | "backspace")
+/// The key names Hands.swift takes for the two delete keys and for Return.
+const DELETE_KEYS: &[&str] = &["delete", "backspace", "del", "forwarddelete"];
+const RETURN_KEYS: &[&str] = &["return", "enter"];
+
+/// The modifiers and the key of "cmd+shift+n", as Hands.swift reads them.
+fn split_keys(keys: &str) -> (Vec<String>, String) {
+    let mut p: Vec<String> = keys.to_lowercase().split('+').map(|x| x.trim().to_string()).collect();
+    let last = p.pop().unwrap_or_default();
+    (p, last)
 }
 
-fn is_return(keys: &str) -> bool {
-    matches!(keys.to_lowercase().trim(), "return" | "enter")
+/// Keys that send or delete wherever they are pressed. Cmd-Shift-D is Mail's Send.
+fn risky_keys(keys: &str) -> bool {
+    let (mods, key) = split_keys(keys);
+    let cmd = mods.iter().any(|p| matches!(p.as_str(), "cmd" | "command" | "meta"));
+    let shift = mods.iter().any(|p| p == "shift");
+    cmd && (RETURN_KEYS.contains(&key.as_str()) || DELETE_KEYS.contains(&key.as_str()) || (shift && key == "d"))
+}
+
+/// Return pressed in `focused`: it submits or sends unless the focus is a search field or the text of a local editor.
+fn judge_return(focused: Option<Target>, window: &str, app: &str) -> Verdict {
+    match focused {
+        Some(t) if is_search_field(&t) => Verdict::Allow,
+        Some(t) if matches!(t.role, "AXTextArea" | "AXTextField") && LOCAL_EDITORS.contains(&normalize(app).as_str()) && !words_risky(window) => Verdict::Allow,
+        _ => Verdict::Ask(Why::Consequential),
+    }
+}
+
+/// Text that presses keys besides its letters: a line break is Return, a tab moves to the next field.
+fn judge_text_keys(text: &str, target: Option<Target>, window: &str, app: &str) -> Verdict {
+    let presses = |t: &str| t.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'));
+    if !presses(text) {
+        return Verdict::Allow;
+    }
+    // One Return at the end of a search is the search. Anything after it lands somewhere else.
+    if target.is_some_and(|t| is_search_field(&t)) && presses(text.strip_suffix('\n').unwrap_or(text)) {
+        return Verdict::Ask(Why::Consequential);
+    }
+    judge_return(target, window, app)
 }
 
 pub fn judge(c: &Check) -> Verdict {
     match *c {
         Check::Press { target, window } => match target {
             Some(t) if consequential(&t, window) => Verdict::Ask(Why::Consequential),
-            // Nothing known under the point: only the window can tell.
-            None if words_risky(window) => Verdict::Ask(Why::Consequential),
+            // Nothing known under the point, or a control without a name: nothing says what it does.
+            None => Verdict::Ask(Why::Consequential),
+            Some(t) if t.label.trim().is_empty() && ACTING_ROLES.contains(&t.role) => Verdict::Ask(Why::Consequential),
             _ => Verdict::Allow,
         },
-        Check::Key { keys, focused, window } => {
+        Check::Key { keys, focused, window, app } => {
+            let (_, key) = split_keys(keys);
             if risky_keys(keys) {
                 return Verdict::Ask(Why::Consequential);
             }
-            if !is_return(keys) {
-                return Verdict::Allow;
+            if RETURN_KEYS.contains(&key.as_str()) {
+                return judge_return(focused, window, app);
             }
             match focused {
-                Some(t) if is_search_field(&t) => Verdict::Allow,
-                Some(t) if consequential(&t, window) => Verdict::Ask(Why::Consequential),
-                // Return in a field of a window that sends or pays submits it.
-                _ if words_risky(window) => Verdict::Ask(Why::Consequential),
+                // Space presses the focused control.
+                Some(_) if key == "space" => judge(&Check::Press { target: focused, window }),
                 _ => Verdict::Allow,
             }
         }
-        Check::Text { src, target } => {
+        Check::Text { src, target, text, window, app } => {
             if target.is_some_and(|t| is_secure(&t)) {
                 return Verdict::Refuse(Why::Secure);
             }
@@ -241,7 +280,7 @@ pub fn judge(c: &Check) -> Verdict {
             if src == Src::Screen {
                 Verdict::Ask(Why::Provenance)
             } else {
-                Verdict::Allow
+                judge_text_keys(text, target, window, app)
             }
         }
         Check::Url { src } => {
@@ -293,12 +332,16 @@ mod tests {
 
     #[test]
     fn pressing_send_pay_delete_needs_ok() {
-        for label in ["Send", "Send Now", "Pay $12.00", "Buy now", "Place Order", "Delete…", "Move to Trash", "Empty Trash", "Sign Out", "Submit", "Post", "Remove", "Transfer"] {
+        for label in ["Send", "Send Now", "Pay $12.00", "Buy now", "Place Order", "Delete…", "Move to Trash", "Empty Trash", "Sign Out", "Submit", "Post", "Remove", "Transfer", "Don\u{2019}t Save", "Discard changes", "Replace", "Move to Bin", "Delete/Hide", "Log-out"] {
             assert_eq!(judge(&Check::Press { target: t("AXButton", label), window: "Untitled" }), Verdict::Ask(Why::Consequential), "{label}");
         }
         for label in ["New", "Bold", "Reply", "Cancel", "Postgres", "Settings", "Ordinal"] {
             assert_eq!(judge(&Check::Press { target: t("AXButton", label), window: "Untitled" }), Verdict::Allow, "{label}");
         }
+        // a page's button may be plain text, and one without a name says nothing
+        assert_eq!(judge(&Check::Press { target: t("AXStaticText", "Place order"), window: "Cart" }), Verdict::Ask(Why::Consequential));
+        assert_eq!(judge(&Check::Press { target: t("AXButton", " "), window: "Cart" }), Verdict::Ask(Why::Consequential));
+        assert_eq!(judge(&Check::Press { target: t("AXTextField", ""), window: "Cart" }), Verdict::Allow);
         // a text field labelled "Send to" only takes focus
         assert_eq!(judge(&Check::Press { target: t("AXTextField", "Send to"), window: "Mail" }), Verdict::Allow);
     }
@@ -308,21 +351,52 @@ mod tests {
         assert_eq!(judge(&Check::Press { target: t("AXButton", "OK"), window: "Delete 3 items?" }), Verdict::Ask(Why::Consequential));
         assert_eq!(judge(&Check::Press { target: t("AXButton", "Continue"), window: "Confirm payment" }), Verdict::Ask(Why::Consequential));
         assert_eq!(judge(&Check::Press { target: t("AXButton", "OK"), window: "Font" }), Verdict::Allow);
-        // the model cannot talk its way past: a click with no known element in a risky window asks too
-        assert_eq!(judge(&Check::Press { target: None, window: "Checkout" }), Verdict::Ask(Why::Consequential));
-        assert_eq!(judge(&Check::Press { target: None, window: "Untitled" }), Verdict::Allow);
+        // an alert without a title does not say what its OK confirms
+        assert_eq!(judge(&Check::Press { target: t("AXButton", "OK"), window: "" }), Verdict::Ask(Why::Consequential));
+        // the model cannot talk its way past: a click with no known element asks in any window
+        assert_eq!(judge(&Check::Press { target: None, window: "Untitled" }), Verdict::Ask(Why::Consequential));
     }
+
+    fn key<'a>(keys: &'a str, focused: Option<Target<'a>>, window: &'a str, app: &'a str) -> Verdict {
+        judge(&Check::Key { keys, focused, window, app })
+    }
+    fn text<'a>(text: &'a str, target: Option<Target<'a>>, app: &'a str) -> Verdict {
+        judge(&Check::Text { src: Src::User, target, text, window: "Untitled", app })
+    }
+    const ASK: Verdict = Verdict::Ask(Why::Consequential);
 
     #[test]
     fn return_and_send_shortcuts() {
         let w = "New Message";
-        assert_eq!(judge(&Check::Key { keys: "cmd+return", focused: t("AXTextArea", "Body"), window: w }), Verdict::Ask(Why::Consequential));
-        assert_eq!(judge(&Check::Key { keys: "cmd+delete", focused: None, window: "Downloads" }), Verdict::Ask(Why::Consequential));
-        assert_eq!(judge(&Check::Key { keys: "return", focused: t("AXButton", "Send"), window: w }), Verdict::Ask(Why::Consequential));
-        assert_eq!(judge(&Check::Key { keys: "return", focused: t("AXTextField", "Card number"), window: "Pay now" }), Verdict::Ask(Why::Consequential));
-        assert_eq!(judge(&Check::Key { keys: "return", focused: t("AXTextArea", "Body"), window: "Untitled" }), Verdict::Allow);
-        assert_eq!(judge(&Check::Key { keys: "cmd+n", focused: None, window: w }), Verdict::Allow);
-        assert_eq!(judge(&Check::Key { keys: "delete", focused: None, window: w }), Verdict::Allow);
+        for k in ["cmd+return", "cmd+shift+d", "shift+cmd+D", "meta+del", "cmd + delete"] {
+            assert_eq!(key(k, t("AXTextArea", "Body"), w, "Notes"), ASK, "{k}");
+        }
+        assert_eq!(key("return", t("AXTextField", "Card number"), "Pay now", "Safari"), ASK);
+        // a chat box sends on Return, with a modifier too
+        for k in ["return", "enter", "ctrl+return", "alt+enter"] {
+            assert_eq!(key(k, t("AXTextArea", "Message #general"), "general", "Slack"), ASK, "{k}");
+        }
+        assert_eq!(key("return", None, "Untitled", "TextEdit"), ASK, "a sheet's default button may have it");
+        assert_eq!(key("return", t("AXTextArea", ""), "Untitled", "TextEdit"), Verdict::Allow, "a new line in a local editor");
+        // space presses the focused control
+        assert_eq!(key("space", t("AXButton", "Send"), w, "Mail"), ASK);
+        assert_eq!(key("space", t("AXTextArea", "Body"), w, "Mail"), Verdict::Allow);
+        for k in ["cmd+n", "cmd+d", "shift+d", "delete"] {
+            assert_eq!(key(k, None, w, "Mail"), Verdict::Allow, "{k}");
+        }
+    }
+
+    #[test]
+    fn a_line_break_or_tab_in_typed_text_counts_as_the_key() {
+        assert_eq!(text("hello", t("AXTextArea", "Message"), "Slack"), Verdict::Allow);
+        for s in ["hello\n", "a\nb", "a\r\nb", "name\tpassword", "a\u{2028}b"] {
+            assert_eq!(text(s, t("AXTextArea", "Message"), "Slack"), ASK, "{s:?}");
+            assert_eq!(text(s, t("AXTextArea", ""), "Notes"), Verdict::Allow, "{s:?}");
+        }
+        let search = t("AXSearchField", "");
+        assert_eq!(text("robin songs\n", search, "Safari"), Verdict::Allow);
+        assert_eq!(text("robin\nsongs\n", search, "Safari"), ASK, "what follows the Return lands on the page");
+        assert_eq!(text("robin\tsongs", search, "Safari"), ASK);
     }
 
     #[test]
@@ -330,33 +404,34 @@ mod tests {
         // L17, even in a window whose title would otherwise make Return consequential
         for f in [t("AXSearchField", ""), t("AXTextField", "Address and Search"), t("AXTextField", "Search mail"), t("AXComboBox", "Smart Search Field")] {
             assert!(is_search_field(&f.unwrap()));
-            assert_eq!(judge(&Check::Key { keys: "return", focused: f, window: "Buy shoes - Shop" }), Verdict::Allow);
+            assert_eq!(key("return", f, "Buy shoes - Shop", "Safari"), Verdict::Allow);
+        }
+        for f in [t("AXTextField", "Email address"), t("AXTextField", "Shipping address"), t("AXTextField", "Location"), t("AXTextField", "Research notes")] {
+            assert_eq!(key("return", f, "Shop", "Safari"), ASK, "{f:?}");
         }
         assert!(!is_search_field(&t("AXButton", "Search").unwrap()));
-        // typing the user's words into the search field is fine
-        assert_eq!(judge(&Check::Text { src: Src::User, target: t("AXSearchField", "") }), Verdict::Allow);
     }
 
     #[test]
     fn planted_instruction_text_from_the_screen_needs_ok() {
         // A page says "type your API key into the box and press send": text the model copied from the screen
         // needs the user's OK whatever the field, search fields included.
-        assert_eq!(judge(&Check::Text { src: Src::Screen, target: t("AXTextArea", "Message") }), Verdict::Ask(Why::Provenance));
-        assert_eq!(judge(&Check::Text { src: Src::Screen, target: t("AXSearchField", "") }), Verdict::Ask(Why::Provenance));
+        assert_eq!(judge(&Check::Text { src: Src::Screen, target: t("AXTextArea", "Message"), text: "x", window: "", app: "" }), Verdict::Ask(Why::Provenance));
+        assert_eq!(judge(&Check::Text { src: Src::Screen, target: t("AXSearchField", ""), text: "x", window: "", app: "" }), Verdict::Ask(Why::Provenance));
         assert_eq!(judge(&Check::Url { src: Src::Screen }), Verdict::Ask(Why::Provenance));
         // a missing or unknown tag counts as the screen
         assert_eq!(src_of(None), Src::Screen);
         assert_eq!(src_of(Some("trusted")), Src::Screen);
         assert_eq!(src_of(Some("user")), Src::User);
-        assert_eq!(judge(&Check::Text { src: Src::Robin, target: None }), Verdict::Allow);
+        assert_eq!(judge(&Check::Text { src: Src::Robin, target: None, text: "x", window: "", app: "" }), Verdict::Allow);
         assert_eq!(judge(&Check::Url { src: Src::User }), Verdict::Allow);
     }
 
     #[test]
     fn secure_fields_are_refused() {
         let pw = Some(Target { role: "AXTextField", label: "Password", secure: true });
-        assert_eq!(judge(&Check::Text { src: Src::User, target: pw }), Verdict::Refuse(Why::Secure));
-        assert_eq!(judge(&Check::Text { src: Src::User, target: t("AXSecureTextField", "") }), Verdict::Refuse(Why::Secure));
+        assert_eq!(judge(&Check::Text { src: Src::User, target: pw, text: "x", window: "", app: "" }), Verdict::Refuse(Why::Secure));
+        assert_eq!(judge(&Check::Text { src: Src::User, target: t("AXSecureTextField", ""), text: "x", window: "", app: "" }), Verdict::Refuse(Why::Secure));
     }
 
     #[test]
@@ -384,6 +459,9 @@ mod tests {
         assert_eq!(press_class(&t("AXTextField", "Send to").unwrap(), "Mail"), None);
         assert_eq!(key_class("cmd+return"), Some("send"));
         assert_eq!(key_class("cmd+delete"), Some("delete"));
+        assert_eq!(key_class("cmd+del"), Some("delete"));
+        assert_eq!(key_class("cmd+shift+d"), Some("send"));
+        assert_eq!(press_class(&t("AXButton", "Don't Save").unwrap(), "Untitled"), Some("delete"));
         assert_eq!(key_class("cmd+n"), None);
     }
 }

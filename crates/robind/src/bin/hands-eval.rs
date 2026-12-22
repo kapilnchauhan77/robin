@@ -14,7 +14,6 @@ use serde_json::json;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn now_ms() -> f64 {
@@ -22,7 +21,7 @@ fn now_ms() -> f64 {
 }
 
 fn sh(cmd: &str) -> Option<i32> {
-    Command::new("/bin/sh").arg("-c").arg(cmd).status().ok().and_then(|s| s.code())
+    hands_eval::shell(cmd, Duration::from_secs(30))
 }
 
 /// Reads audit lines appended after `offset` until a task record at or after `since` shows up.

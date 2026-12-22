@@ -42,6 +42,10 @@ const SCREEN_WAIT_MS: f64 = 5000.0;
 pub const MODEL_WAIT_MS: f64 = 30_000.0;
 /// How long the app may take to do one action.
 const ACT_WAIT_MS: f64 = 10_000.0;
+/// How long a Mail skill may take: its script gives up after 25 s.
+const MAIL_WAIT_MS: f64 = 30_000.0;
+/// The Return that answers an approval card is also reported as the user's input, about this long before the answer.
+const OWN_KEY_MS: f64 = 500.0;
 /// How long a connector tool may take: a server start and a call, each with the hub's 30 s limit.
 const TOOL_WAIT_MS: f64 = 65_000.0;
 /// A tool description is cut to this for the planner.
@@ -76,6 +80,7 @@ pub const STOPPED: &str = "Stopped.";
 pub const DENIED: &str = "OK, I didn\u{2019}t do that.";
 pub const NO_ANSWER: &str = "No answer, so I didn\u{2019}t do it.";
 pub const NO_REPLY: &str = "No answer, so I stopped.";
+pub const PAUSE_ENDED: &str = "I stopped the paused task. Ask again to restart it.";
 pub const ERR_ASKED: &str = "I still couldn\u{2019}t tell what you meant, so I stopped. Try again with the details.";
 pub const ERR_RULE: &str = "Your rules say never to do that, so I stopped.";
 pub const ERR_IGNORED: &str = "That app is on your ignore list in rules.md, so I didn\u{2019}t do anything.";
@@ -150,7 +155,7 @@ const TASK_VERBS: &[&str] = &[
     "switch", "set", "change", "rename", "move", "drag", "scroll", "close", "minimise", "minimize", "maximise",
     "maximize", "create", "make", "add", "new", "delete", "remove", "clear", "reply", "send", "forward", "compose",
     "email", "message", "schedule", "book", "save", "export", "copy", "paste", "find", "go", "navigate", "sign", "mute",
-    "unmute", "play", "pause", "sort", "search",
+    "unmute", "play", "pause", "sort", "search", "remind", "draft", "download", "share", "undo",
 ];
 
 fn strip_leads(cmd: &str) -> &str {
@@ -227,12 +232,12 @@ pub fn reply(cmd: &str, mode: Mode) -> Option<Hook> {
     let c = c.strip_suffix(" please").unwrap_or(c).trim();
     let c = c.strip_suffix(" robin").unwrap_or(c).trim();
     const STOP: &[&str] = &["stop", "stop it", "stop that", "cancel", "cancel that", "cancel it", "never mind", "nevermind", "forget it", "abort"];
-    const APPROVE: &[&str] = &["yes", "yeah", "yep", "yes do it", "do it", "go ahead", "send it", "ok", "okay", "sure", "confirm", "approve", "yes go ahead", "ok do it", "okay do it", "yes send it"];
-    const DENY: &[&str] = &["no", "nope", "dont", "dont do it", "no dont", "no thanks", "cancel", "cancel that", "cancel it", "stop", "never mind", "nevermind", "dont send it"];
+    const APPROVE: &[&str] = &["yes", "yeah", "yep", "yes do it", "do it", "go ahead", "send it", "ok", "okay", "sure", "confirm", "approve", "yes go ahead", "ok do it", "okay do it", "yes send it", "yeah do it", "yep do it", "yeah send it", "yep send it", "yes please do"];
+    const DENY: &[&str] = &["no", "nope", "dont", "dont do it", "no dont", "no thanks", "cancel", "cancel that", "cancel it", "stop", "never mind", "nevermind", "dont send it", "no dont do it", "no dont send it", "wait", "not yet"];
     const RESUME: &[&str] = &["go on", "continue", "carry on", "resume", "keep going", "go ahead"];
     match mode {
         Mode::Waiting if APPROVE.contains(&c) => Some(Hook::Approve),
-        Mode::Waiting if DENY.contains(&c) => Some(Hook::Deny),
+        Mode::Waiting if DENY.contains(&c) || STOP.contains(&c) => Some(Hook::Deny),
         Mode::Paused if RESUME.contains(&c) => Some(Hook::Resume),
         Mode::Paused | Mode::Running | Mode::Asking if STOP.contains(&c) => Some(Hook::Stop),
         _ => None,
@@ -555,7 +560,56 @@ struct StepRec {
 
 /// An `act_result` error that leaves the outcome open: the action may or may not have happened.
 pub fn unknown_outcome(error: &str) -> bool {
-    error.starts_with("the browser did not answer: it may")
+    error.starts_with("the browser did not answer: it may") || error.starts_with("the app did not answer: it may")
+}
+
+/// The connector errors (mcp.rs) after which the tool may have run: the call was sent and no usable answer came.
+fn unknown_tool_outcome(error: &str) -> bool {
+    matches!(error, "timeout" | "server_died" | "protocol")
+}
+
+/// The words of `text`, lowercase, split at everything that is not a letter or digit.
+fn plain_words(text: &str) -> Vec<String> {
+    text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
+}
+
+/// `%20` and `+` decoded, for reading the words of a URL query.
+fn url_decoded(s: &str) -> String {
+    let (b, mut out, mut i) = (s.as_bytes(), vec![], 0);
+    while i < b.len() {
+        let hex = (b[i] == b'%').then(|| b.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok())).flatten();
+        match hex {
+            Some(x) => out.push(x),
+            None => out.push(if b[i] == b'+' { b' ' } else { b[i] }),
+        }
+        i += if hex.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether the user's own words account for `url`: its site is one they named or one robind knows (sites.rs), and its
+/// query carries only words they said. Otherwise the URL counts as read from the screen, whatever the model says.
+fn users_url(url: &str, said: &str) -> bool {
+    let rest = url.strip_prefix("https://").unwrap_or(url);
+    let host_of = |r: &str| r.split(['/', '?', '#', '\\']).next().unwrap_or("").trim_start_matches("www.").to_lowercase();
+    let host = host_of(rest);
+    if host.is_empty() || host.contains(['@', ':', '%']) {
+        return false;
+    }
+    let words = plain_words(said);
+    if host.ends_with(|c: char| c.is_ascii_digit()) {
+        return false; // an IP address
+    }
+    // The name of the site: "bbc" of news.bbc.co.uk, never a name an attacker can put in front of their own domain.
+    let l: Vec<&str> = host.split('.').collect();
+    let two_part = l.len() > 2 && l[l.len() - 1].len() == 2 && matches!(l[l.len() - 2], "co" | "com" | "org" | "net" | "gov" | "ac" | "edu");
+    let name: String = l.len().checked_sub(if two_part { 3 } else { 2 }).map(|i| l[i]).unwrap_or("").chars().filter(|c| c.is_alphanumeric()).collect();
+    // Said as one word or several ("hacker news").
+    let named = !name.is_empty() && (0..words.len()).any(|i| (i + 1..=words.len().min(i + 4)).any(|j| words[i..j].concat() == name));
+    let known = crate::sites::SITES.iter().any(|x| host_of(x.2.trim_start_matches("https://")) == host);
+    let query = rest.split_once(['?', '#']).map(|(_, q)| q).unwrap_or("");
+    let values = query.split(['&', '#', '?', ';']).map(|kv| kv.split_once('=').map_or(kv, |(_, v)| v));
+    (named || known) && values.flat_map(|v| plain_words(&url_decoded(v))).all(|w| words.contains(&w))
 }
 
 #[derive(Debug)]
@@ -564,7 +618,8 @@ enum Phase {
     Plan,
     Act { act: String, step: u32, kind: &'static str, sent: f64, wait: f64 },
     Settle,
-    Approve { choice: String, planned: Box<Planned>, since: f64 },
+    /// `touched`: when the user first clicked or typed in an app since the card showed.
+    Approve { choice: String, planned: Box<Planned>, since: f64, touched: Option<f64> },
     Paused { since: f64 },
     /// A question is on a card: `question` as Robin asked it, `options` its buttons.
     Ask { choice: String, question: String, options: Vec<String>, since: f64 },
@@ -594,7 +649,7 @@ struct Task {
     /// Times user input paused the task (the audit's `pauses`: an eval run with pauses was not left alone).
     pauses: u32,
     label: String,
-    /// The last skill result, for the next plan only.
+    /// The last action's result, kept until the next action: a plan that has to be redone still sees it.
     data: Option<String>,
     /// Why the last answer could not be used, for the next plan only.
     note: Option<String>,
@@ -810,6 +865,30 @@ fn plan_content(t: &Task, sc: &Screen, me: &Me, tools: &[ToolInfo]) -> Value {
     ])
 }
 
+/// The arguments a skill or tool card shows first: who gets it and what it touches.
+const FIRST_ARGS: &[&str] = &["to", "recipient", "repo", "owner", "path", "paths", "title", "subject"];
+
+/// " with to: dana@x.com, subject: Lunch": the main arguments of a skill or tool call, for its card.
+fn card_args(args: &Value) -> String {
+    let Some(o) = args.as_object() else { return String::new() };
+    let rank = |k: &str| FIRST_ARGS.iter().position(|f| f.eq_ignore_ascii_case(k)).unwrap_or(FIRST_ARGS.len());
+    let mut a: Vec<(&String, String)> = o.iter().filter_map(|(k, v)| {
+        let one = |v: &Value| match v {
+            Value::String(s) => Some(s.split_whitespace().collect::<Vec<_>>().join(" ")),
+            Value::Number(_) | Value::Bool(_) => Some(v.to_string()),
+            _ => None,
+        };
+        let text = match v {
+            Value::Array(l) => l.iter().filter_map(one).collect::<Vec<_>>().join(", "),
+            v => one(v)?,
+        };
+        (!text.is_empty()).then_some((k, text))
+    }).collect();
+    a.sort_by_key(|(k, _)| rank(k));
+    let shown: Vec<String> = a.iter().take(4).map(|(k, v)| format!("{}: {}", cut(k, 20), cut(v, 40))).collect();
+    if shown.is_empty() { String::new() } else { format!(" with {}", shown.join(", ")) }
+}
+
 /// What the approval card says will happen.
 fn describe(p: &Planned, app: &str) -> (String, String) {
     let inapp = if app.is_empty() { String::new() } else { format!(" in {}", cut(app, 30)) };
@@ -823,8 +902,8 @@ fn describe(p: &Planned, app: &str) -> (String, String) {
             (format!("Type \u{201C}{}\u{201D} into {into}{inapp}.", cut(text, 60)), "Type it".into())
         }
         Action::OpenUrl { url, .. } => (format!("Open {}.", cut(url, 60)), "Open".into()),
-        Action::Skill { name, .. } => (format!("Run {name}."), "Do it".into()),
-        Action::Tool { server, name, .. } => (format!("Use {} on {}.", cut(name, 40), cut(server, 30)), "Do it".into()),
+        Action::Skill { name, args } => (format!("Run {name}{}.", card_args(args)), "Do it".into()),
+        Action::Tool { server, name, args } => (format!("Use {} on {}{}.", cut(name, 40), cut(server, 30), card_args(args)), "Do it".into()),
         a => (format!("{}{inapp}.", a.kind()), "Do it".into()),
     };
     (format!("{what} Say \u{201C}yes\u{201D} or \u{201C}no\u{201D}."), yes)
@@ -971,7 +1050,6 @@ impl Hands {
         t.tier_max = t.tier_max.max(t.tier);
         t.attempt += 1;
         let content = plan_content(t, sc, &self.me, &self.tools);
-        t.data = None;
         t.note = None;
         self.jobs.push(Job { id: t.id.clone(), attempt: t.attempt, tier: t.tier, content });
         t.phase = Phase::Plan;
@@ -1064,8 +1142,8 @@ impl Hands {
                 self.look(now, &mut out);
             }
             Hook::Stop => self.end(now, "stopped", "user", Some((STOPPED, false)), &mut out),
-            Hook::Approve => self.approve(now, true, &mut out),
-            Hook::Deny => self.approve(now, false, &mut out),
+            Hook::Approve => self.approve(now, true, 0.0, &mut out),
+            Hook::Deny => self.approve(now, false, 0.0, &mut out),
             Hook::Answer { text, named } => self.answer(now, text, *named, &mut out),
             Hook::Resume => {
                 if let Some(t) = self.task.as_mut() {
@@ -1080,7 +1158,8 @@ impl Hands {
         out
     }
 
-    fn approve(&mut self, now: f64, yes: bool, out: &mut Vec<Out>) {
+    /// `own_key_ms`: input this recent is the Return that answered the card, not work in an app.
+    fn approve(&mut self, now: f64, yes: bool, own_key_ms: f64, out: &mut Vec<Out>) {
         let Some(t) = self.task.as_mut() else { return };
         if !matches!(t.phase, Phase::Approve { .. }) {
             return;
@@ -1089,10 +1168,21 @@ impl Hands {
             self.end(now, "stopped", "denied", Some((DENIED, false)), out);
             return;
         }
-        let Phase::Approve { planned, since, choice } = std::mem::replace(&mut t.phase, Phase::Plan) else { unreachable!() };
+        let Phase::Approve { planned, since, choice, touched } = std::mem::replace(&mut t.phase, Phase::Plan) else { unreachable!() };
         t.approvals += 1;
         t.budget_end += now - since;
         send(out, Outgoing::DismissChoice { id: choice });
+        // The OK was for the screen the card was about. Keys and clicks land wherever the focus is now: after the user
+        // worked in an app or switched to another one, Robin looks again and asks again.
+        let lands_on_focus = matches!(planned.action, Action::Key { .. } | Action::Type { .. } | Action::SetValue { .. } | Action::Click { .. });
+        let seen = t.screen.as_ref().and_then(|s| s.front_app.as_deref());
+        let switched = matches!((seen, self.front_app.as_deref()), (Some(a), Some(b)) if a != b);
+        if lands_on_focus && (switched || touched.is_some_and(|x| now - x > own_key_ms)) {
+            t.last_sig = None; // the same action again is not a loop
+            t.repeats = 0;
+            presence(out, PresenceState::Acting, WORKING);
+            return self.look(now, out);
+        }
         self.execute(now, *planned, out);
     }
 
@@ -1119,7 +1209,7 @@ impl Hands {
             return out;
         }
         match self.task.as_ref().map(|t| &t.phase) {
-            Some(Phase::Approve { choice, .. }) if choice == id => self.approve(now, ok, &mut out),
+            Some(Phase::Approve { choice, .. }) if choice == id => self.approve(now, ok, OWN_KEY_MS, &mut out),
             Some(Phase::Ask { choice, .. }) if choice == id && !ok => self.end(now, "stopped", "user", Some((STOPPED, false)), &mut out),
             _ => {}
         }
@@ -1190,6 +1280,14 @@ impl Hands {
             return out;
         }
         if let Some(t) = self.task.as_mut() {
+            // A press that changed the screen is progress ("next" through a list), not a loop. Typing is not: it always
+            // changes its field.
+            let shows = |s: &Screen| s.elements.iter().map(|e| (e.role.clone(), e.label.clone(), e.value.clone(), e.frame)).collect::<Vec<_>>();
+            let pressed = t.last_sig.as_ref().is_some_and(|l| matches!(l.kind, "press" | "click" | "key"));
+            if pressed && t.screen.as_ref().is_some_and(|old| shows(old) != shows(sc)) {
+                t.last_sig = None;
+                t.repeats = 0;
+            }
             t.screen = Some(sc.clone());
         }
         self.plan(now);
@@ -1273,6 +1371,7 @@ impl Hands {
             },
             None => None,
         };
+        let app = sc.front_app.as_deref().or(self.front_app.as_deref()).unwrap_or("");
         let mut label = el.map(|e| e.label.clone()).unwrap_or_default();
         let mut control = el.is_some_and(|e| is_control(&e.role));
         let mut at = el.map(|e| center(e.frame));
@@ -1291,7 +1390,7 @@ impl Hands {
             Action::SetValue { text, src, .. } => {
                 class = Some("write");
                 wire["text"] = json!(text);
-                safety::judge(&Check::Text { src: *src, target: el.map(target) })
+                safety::judge(&Check::Text { src: *src, target: el.map(target), text, window: &window, app })
             }
             Action::Type { text, src } => {
                 class = Some("write");
@@ -1300,12 +1399,12 @@ impl Hands {
                 if let Some(f) = f {
                     label = f.label.clone();
                 }
-                safety::judge(&Check::Text { src: *src, target: f.map(target) })
+                safety::judge(&Check::Text { src: *src, target: f.map(target), text, window: &window, app })
             }
             Action::Key { keys } => {
                 wire["keys"] = json!(keys);
                 class = safety::key_class(keys).or_else(|| t.focused().and_then(|f| safety::press_class(&target(f), &window)));
-                safety::judge(&Check::Key { keys, focused: t.focused().map(target), window: &window })
+                safety::judge(&Check::Key { keys, focused: t.focused().map(target), window: &window, app })
             }
             Action::Click { x, y, .. } => {
                 let (mut gx, mut gy) = to_global(*x, *y, sc.width, sc.height, d);
@@ -1315,16 +1414,19 @@ impl Hands {
                         (gx, gy) = center(e.frame);
                     }
                 }
-                let hit = el.or_else(|| t.element_at(gx, gy));
+                // The model may name a row or group around the button it hits: the riskier of the two decides.
+                let under = t.element_at(gx, gy);
+                let judged = |h: Option<&Element>| safety::judge(&Check::Press { target: h.map(target), window: &window });
+                let hit = if el.is_none() || under.is_some() && judged(under) != Verdict::Allow { under } else { el };
                 if let Some(h) = hit {
                     label = h.label.clone();
                 }
-                control = hit.is_some_and(|h| is_control(&h.role));
+                control = hit.is_some_and(|h| is_control(&h.role)) && under.is_none_or(|u| hit.is_some_and(|h| h.id == u.id) || !is_control(&u.role));
                 class = hit.and_then(|h| safety::press_class(&target(h), &window));
                 at = Some((gx, gy));
                 wire["x"] = json!((gx * 10.0).round() / 10.0);
                 wire["y"] = json!((gy * 10.0).round() / 10.0);
-                safety::judge(&Check::Press { target: hit.map(target), window: &window })
+                judged(hit)
             }
             Action::Scroll { dir, amount, .. } => {
                 wire["dir"] = json!(dir);
@@ -1347,7 +1449,9 @@ impl Hands {
             }
             Action::OpenUrl { url, src } => {
                 wire["url"] = json!(url);
-                safety::judge(&Check::Url { src: *src })
+                let said: Vec<&str> = std::iter::once(t.goal.as_str()).chain(t.answers.iter().map(|(_, a)| a.as_str())).collect();
+                let src = if users_url(url, &said.join("\n")) { *src } else { Src::Screen };
+                safety::judge(&Check::Url { src })
             }
             Action::Skill { name, args } => {
                 let Some(risk) = safety::skill_risk(name) else { return Checked::Bad(format!("no skill {name}")) };
@@ -1383,7 +1487,7 @@ impl Hands {
             v => v,
         };
         let sig = match &action {
-            Action::Wait { .. } => None,
+            Action::Wait { .. } | Action::Scroll { .. } => None,
             Action::Key { keys } if nav_keys(keys) => None,
             a => Some(Sig {
                 kind: a.kind(),
@@ -1395,7 +1499,6 @@ impl Hands {
                     Action::OpenUrl { url, .. } => url.clone(),
                     Action::Skill { name, args } => format!("{name}{args}"),
                     Action::Tool { server, name, args } => format!("{server}.{name}{args}"),
-                    Action::Scroll { dir, .. } => dir.clone(),
                     a => a.text().unwrap_or("").to_string(),
                 },
             }),
@@ -1407,7 +1510,6 @@ impl Hands {
             Action::Tool { server, name, .. } => self.tools.iter().find(|x| &x.server == server && &x.name == name).map(|x| x.risk.as_str()),
             _ => None,
         };
-        let app = sc.front_app.as_deref().or(self.front_app.as_deref()).unwrap_or("");
         let verdict = match (self.rules.tightens(&rule_words(&p, app, &window, risk.or(class))), verdict) {
             (_, Verdict::Refuse(w)) => Verdict::Refuse(w),
             (Some(Decision::Refuse), _) => Verdict::Refuse(Why::Rule),
@@ -1462,7 +1564,7 @@ impl Hands {
                 let (text, yes) = describe(&p, &app);
                 presence(out, PresenceState::Acting, WAITING_OK);
                 send(out, Outgoing::ChoiceCard { id: choice.clone(), text, yes, no: "Cancel".into(), ttl_ms: APPROVAL_MS as u64, options: vec![] });
-                t.phase = Phase::Approve { choice, planned: Box::new(p), since: now };
+                t.phase = Phase::Approve { choice, planned: Box::new(p), since: now, touched: None };
                 t.deadline = now + APPROVAL_MS;
             }
         }
@@ -1496,10 +1598,10 @@ impl Hands {
                 out.push(Out::Tool { id: act.clone(), server, name, args });
                 TOOL_WAIT_MS
             }
-            _ => {
+            a => {
                 let snapshot = t.screen.as_ref().and_then(|s| s.snapshot.clone());
                 send(out, Outgoing::Act { id: act.clone(), task: t.id.clone(), step, snapshot, action: p.wire });
-                ACT_WAIT_MS
+                if matches!(a, Action::Skill { name, .. } if name.starts_with("mail.")) { MAIL_WAIT_MS } else { ACT_WAIT_MS }
             }
         };
         t.phase = Phase::Act { act, step, kind, sent: now, wait };
@@ -1515,7 +1617,7 @@ impl Hands {
             return out;
         }
         let (step, kind, sent, wait) = (*step, *kind, *sent, *wait);
-        let unknown = !ok && error.is_some_and(unknown_outcome);
+        let unknown = !ok && error.is_some_and(|e| unknown_outcome(e) || kind == "tool" && unknown_tool_outcome(e));
         let mut rec = json!({"t": now, "kind": "act", "task": t.id, "step": step, "action": kind, "ok": ok, "ms": (now - sent).round()});
         if unknown {
             rec["unknown"] = json!(true);
@@ -1578,7 +1680,12 @@ impl Hands {
                 t.deadline = now + PAUSE_MAX_MS;
                 presence(&mut out, PresenceState::Heard, PAUSED);
             }
-            Phase::Approve { .. } | Phase::Paused { .. } | Phase::Ask { .. } => {}
+            Phase::Approve { ref mut touched, .. } => {
+                if matches!(kind, "click" | "key") {
+                    touched.get_or_insert(now);
+                }
+            }
+            Phase::Paused { .. } | Phase::Ask { .. } => {}
         }
         out
     }
@@ -1602,16 +1709,18 @@ impl Hands {
             Phase::Plan => self.bad_answer(now, "no answer in time", &mut out),
             Phase::Act { step, kind, sent, wait, .. } => {
                 let (step, kind, sent, wait) = (*step, *kind, *sent, *wait);
-                out.push(Out::Audit(json!({"t": now, "kind": "act", "task": t.id, "step": step, "action": kind, "ok": false, "ms": (now - sent).round()})));
+                out.push(Out::Audit(json!({"t": now, "kind": "act", "task": t.id, "step": step, "action": kind, "ok": false, "unknown": true, "ms": (now - sent).round()})));
+                t.data = None; // an older result is not this step's
                 if let Some(st) = t.steps.last_mut() {
                     st.ok = false;
+                    st.unknown = true; // it may still happen: never repeat it blindly
                     st.error = Some("no answer from the app".into());
                 }
                 self.after_act(now, wait, &mut out);
             }
             Phase::Settle => self.look(now, &mut out),
             Phase::Approve { .. } => self.end(now, "stopped", "approval_timeout", Some((NO_ANSWER, false)), &mut out),
-            Phase::Paused { .. } => self.end(now, "stopped", "paused_too_long", None, &mut out),
+            Phase::Paused { .. } => self.end(now, "stopped", "paused_too_long", Some((PAUSE_ENDED, false)), &mut out),
             Phase::Ask { .. } => self.end(now, "stopped", "no_answer", Some((NO_REPLY, false)), &mut out),
         }
         out
@@ -1707,6 +1816,7 @@ mod tests {
             ("please send this to dana", "send this to dana"), ("could you turn on dark mode", "turn on dark mode"),
             ("find the invoice and open it", "find the invoice and open it"), ("search for robin bird", "search for robin bird"),
             ("do click the blue button", "click the blue button"), ("close this window", "close this window"),
+            ("remind me to call dana", "remind me to call dana"), ("draft a reply to this", "draft a reply to this"),
         ] {
             assert_eq!(task_goal(c, true).as_deref(), Some(g), "{c}");
         }
@@ -1727,6 +1837,12 @@ mod tests {
         assert_eq!(reply("send it", Mode::Waiting), Some(Hook::Approve));
         assert_eq!(reply("no", Mode::Waiting), Some(Hook::Deny));
         assert_eq!(reply("dont", Mode::Waiting), Some(Hook::Deny));
+        for c in ["yeah do it", "yes please do"] {
+            assert_eq!(reply(c, Mode::Waiting), Some(Hook::Approve), "{c}");
+        }
+        for c in ["stop it", "stop that", "forget it", "abort", "no dont send it", "wait", "not yet"] {
+            assert_eq!(reply(c, Mode::Waiting), Some(Hook::Deny), "{c}");
+        }
         assert_eq!(reply("go on", Mode::Paused), Some(Hook::Resume));
         assert_eq!(reply("carry on", Mode::Paused), Some(Hook::Resume));
         assert_eq!(reply("stop", Mode::Paused), Some(Hook::Stop));
@@ -1916,6 +2032,139 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_press_that_changes_the_screen_and_scrolls_are_not_loops() {
+        let run = |answer: &str, changes: bool| {
+            let mut h = hands();
+            let mut j = started(&mut h, 0.0);
+            for i in 0..4 {
+                let now = 1000.0 + i as f64 * 3000.0;
+                let o = h.on_model_done(now, &j.id, j.attempt, Ok(answer.into()));
+                if let Some((id, _)) = act(&o) {
+                    h.on_act_result(now + 100.0, &id, true, None, None);
+                    let c = cap(&h.tick(now + 100.0 + STEP_WAIT_MS));
+                    let mut els = std_els();
+                    if changes {
+                        els[2].value = Some(format!("page {i}"));
+                    }
+                    h.on_screen(now + 500.0, &screen(&c, els));
+                }
+                match h.take_jobs().pop() {
+                    Some(n) => j = n,
+                    None => return false,
+                }
+            }
+            true
+        };
+        let bold = r#"{"action":{"kind":"press","el":"e2"}}"#;
+        assert!(run(bold, true) && !run(bold, false));
+        assert!(run(r#"{"action":{"kind":"scroll","dir":"down"}}"#, false));
+        assert!(!run(TYPE_USER, true), "typing the same text again always changes its field");
+    }
+
+    #[test]
+    fn an_ok_given_after_the_user_worked_elsewhere_looks_and_asks_again() {
+        let ret = r#"{"action":{"kind":"key","keys":"return"}}"#;
+        let waiting = |answer: &str| {
+            let mut h = hands();
+            h.set_front_app(0.0, Some("Mail".into()));
+            let j = started(&mut h, 0.0);
+            let o = h.on_model_done(100.0, &j.id, j.attempt, Ok(answer.into()));
+            let id = sends(&o).iter().find_map(|m| if let Outgoing::ChoiceCard { id, .. } = m { Some(id.clone()) } else { None }).expect("a card");
+            (h, id)
+        };
+        // another app in front: nothing is pressed there
+        let (mut h, _) = waiting(ret);
+        h.set_front_app(1000.0, Some("Slack".into()));
+        let o = h.on_hook(2000.0, &Hook::Approve);
+        assert!(act(&o).is_none());
+        h.on_screen(2100.0, &screen(&cap(&o), std_els()));
+        let j = h.take_jobs().pop().unwrap();
+        let o = h.on_model_done(2200.0, &j.id, j.attempt, Ok(ret.into()));
+        assert!(act(&o).is_none() && waiting_card(&o).is_some(), "the same action asks again, it is not a loop");
+        // a click or typing in the same app may have moved the focus
+        for kind in ["click", "key"] {
+            let (mut h, id) = waiting(ret);
+            h.on_user_input(1000.0, kind, None);
+            assert!(act(&h.on_choice(2000.0, &id, true, None)).is_none(), "{kind}");
+        }
+        // the Return that answers the card is reported as input too: it does not count
+        let (mut h, id) = waiting(ret);
+        h.on_user_input(1995.0, "key", None);
+        assert!(act(&h.on_choice(2000.0, &id, true, None)).is_some());
+        // a press goes to its own element, wherever the focus is
+        let (mut h, _) = waiting(r#"{"action":{"kind":"press","el":"e1"}}"#);
+        h.on_user_input(1000.0, "click", None);
+        assert!(act(&h.on_hook(2000.0, &Hook::Approve)).is_some());
+    }
+
+    #[test]
+    fn a_call_or_press_without_an_answer_is_unknown_and_mail_gets_longer() {
+        use crate::mcp::ToolRisk;
+        let unknown = |answer: &str, error: &str| {
+            let mut h = hands();
+            h.set_tools(vec![tool("list_issues", ToolRisk::Read)]);
+            let j = started(&mut h, 0.0);
+            let o = h.on_model_done(10.0, &j.id, j.attempt, Ok(answer.into()));
+            let id = o.iter().find_map(|x| if let Out::Tool { id, .. } = x { Some(id.clone()) } else { None }).or_else(|| act(&o).map(|a| a.0)).unwrap();
+            audits(&h.on_act_result(100.0, &id, false, Some(error), None))[0]["unknown"] == true
+        };
+        let list = r#"{"action":{"kind":"tool","server":"gh","name":"list_issues"}}"#;
+        let bold = r#"{"action":{"kind":"press","el":"e2"}}"#;
+        assert!(unknown(list, "timeout") && unknown(list, "server_died") && unknown(list, "protocol") && !unknown(list, "not found"));
+        assert!(unknown(bold, "the app did not answer: it may have worked") && !unknown(bold, "timeout"));
+        // a Mail script may take 25 s: no answer after 10 s is not yet a failure
+        let mut h = hands();
+        let j = started(&mut h, 0.0);
+        h.on_model_done(0.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"skill","name":"mail.unread","args":{}}}"#.into()));
+        assert!(h.tick(26_000.0).is_empty());
+        assert_eq!(audits(&h.tick(MAIL_WAIT_MS))[0]["unknown"], true);
+    }
+
+    #[test]
+    fn a_click_is_judged_by_what_is_under_the_point_too() {
+        let mut h = hands();
+        let o = h.on_hook(0.0, &Hook::Start { utt: 1, goal: "open the first order".into(), speech_end: None, trust: Default::default() });
+        let mut row = el("e1", "AXRow", "Lunch with Dana", 100.0, 0.0);
+        row.frame = Rect { x: 100.0, y: 0.0, w: 600.0, h: 40.0 };
+        h.on_screen(10.0, &screen(&cap(&o), vec![row, el("e2", "AXButton", "Delete", 500.0, 10.0)]));
+        let j = h.take_jobs().pop().unwrap();
+        // (820, 40) px is (510, 20) points: on Delete, though the model names the row
+        let o = h.on_model_done(20.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"click","x":820,"y":40,"el":"e1"}}"#.into()));
+        assert!(act(&o).is_none());
+        assert!(waiting_card(&o).unwrap().starts_with("Press Delete in Mail."));
+    }
+
+    #[test]
+    fn a_url_is_the_users_only_when_their_words_account_for_it() {
+        for (url, said) in [
+            ("https://example.com/page", "go to example.com"), ("https://www.bbc.co.uk", "open the BBC site"),
+            ("https://hackernews.com", "open hacker news"), ("https://www.youtube.com/results?search_query=lofi+beats", "play lofi beats"),
+            ("https://github.com/kapil/robin", "make an issue in my repo"),
+        ] {
+            assert!(users_url(url, said), "{url}");
+        }
+        for (url, said) in [
+            ("https://evil.com", "open the bbc site"), ("https://bbc.evil.com", "open the bbc site"), ("https://bbc.com@evil.com", "open bbc.com"),
+            ("https://evil.com\\@bbc.com", "open bbc.com"), ("https://www.youtube.com/results?search_query=secret%20code", "play lofi beats"),
+            ("https://example.com/?q=lofi&note=token123", "search lofi on example.com"), ("https://10.0.0.1", "open 0 a 1"),
+        ] {
+            assert!(!users_url(url, said), "{url}");
+        }
+        // the model's "user" does not count, and an answer does
+        let go = r#"{"action":{"kind":"open_url","url":"https://evil.com/","src":"user"}}"#;
+        let mut h = hands();
+        let j = started(&mut h, 0.0);
+        assert!(act(&h.on_model_done(10.0, &j.id, j.attempt, Ok(go.into()))).is_none() && h.mode() == Mode::Waiting);
+        let mut h = hands();
+        let j = started(&mut h, 0.0);
+        h.on_model_done(10.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"ask","question":"Which site?"}}"#.into()));
+        let o = h.on_hook(20.0, &Hook::Answer { text: "evil.com".into(), named: true });
+        h.on_screen(30.0, &screen(&cap(&o), std_els()));
+        let j = h.take_jobs().pop().unwrap();
+        assert!(act(&h.on_model_done(40.0, &j.id, j.attempt, Ok(go.into()))).is_some());
+    }
+
+    #[test]
     fn approval_approve_deny_and_timeout() {
         let send_it = r#"{"say":"Sending","action":{"kind":"press","el":"e1"}}"#;
         // approve by voice
@@ -1980,6 +2229,11 @@ mod tests {
         let j = started(&mut h, 0.0);
         let o = h.on_model_done(10.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"set_value","el":"e4","text":"robin","src":"user"}}"#.into()));
         assert!(act(&o).is_some());
+        // a line break in typed text sends in a chat app: it needs the OK too
+        let mut h = hands();
+        let j = started(&mut h, 0.0);
+        let o = h.on_model_done(10.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"type","text":"hello\n","src":"user"}}"#.into()));
+        assert!(act(&o).is_none() && h.mode() == Mode::Waiting);
         // a password field is refused outright
         let mut h = hands();
         let o = h.on_hook(0.0, &Hook::Start { utt: 1, goal: "log in".into(), speech_end: None, trust: Default::default() });
@@ -2029,7 +2283,8 @@ mod tests {
         let mut h = hands();
         started(&mut h, 0.0);
         h.on_user_input(20.0, "scroll", None);
-        assert_eq!(task_rec(&h.tick(20.0 + PAUSE_MAX_MS)).unwrap()["why"], "paused_too_long");
+        let o = h.tick(20.0 + PAUSE_MAX_MS);
+        assert_eq!((task_rec(&o).unwrap()["why"].as_str(), card(&o).as_deref()), (Some("paused_too_long"), Some(PAUSE_ENDED)));
     }
 
     #[test]
@@ -2104,7 +2359,7 @@ mod tests {
     }
 
     #[test]
-    fn act_result_data_goes_to_the_model_once() {
+    fn act_result_data_stays_for_the_model_until_the_next_action() {
         let mut h = hands();
         let j = started(&mut h, 0.0);
         let o = h.on_model_done(10.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"skill","name":"mail.unread","args":{"limit":3}}}"#.into()));
@@ -2119,7 +2374,16 @@ mod tests {
         // a tool that is not in the hub's list is a bad answer, not an action
         let o = h.on_model_done(600.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"tool","server":"gh","name":"create_issue"}}"#.into()));
         assert!(act(&o).is_none());
-        assert!(!h.take_jobs().pop().unwrap().content[1]["text"].as_str().unwrap().contains("Dana"), "only once");
+        let j = h.take_jobs().pop().unwrap();
+        assert!(j.content[1]["text"].as_str().unwrap().contains("Dana"), "the plan that is redone still sees it");
+        // the next action's result replaces it, also when none comes in time
+        let o = h.on_model_done(700.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"press","el":"e2"}}"#.into()));
+        assert!(act(&o).is_some());
+        h.tick(700.0 + ACT_WAIT_MS);
+        let c = cap(&h.tick(700.0 + ACT_WAIT_MS + STEP_WAIT_MS));
+        h.on_screen(12_000.0, &screen(&c, std_els()));
+        let text = h.take_jobs().pop().unwrap().content[1]["text"].as_str().unwrap().to_string();
+        assert!(!text.contains("Dana") && text.contains("2. press \"Bold\" outcome unknown"), "{text}");
     }
 
     #[test]
@@ -2167,9 +2431,10 @@ mod tests {
         let mut h = hands();
         h.set_tools(vec![tool("create_issue", ToolRisk::Write)]);
         let j = started(&mut h, 0.0);
-        let o = h.on_model_done(10.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"tool","server":"gh","name":"create_issue","args":{"title":"Crash"}}}"#.into()));
+        let o = h.on_model_done(10.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"tool","server":"gh","name":"create_issue","args":{"body":"It stops","labels":["bug","p1"],"title":"Crash","draft":false,"repo":"robin","x":{"y":1}}}}"#.into()));
         assert!(!o.iter().any(|x| matches!(x, Out::Tool { .. })));
-        assert_eq!(waiting_card(&o).as_deref(), Some("Use create_issue on gh. Say \u{201C}yes\u{201D} or \u{201C}no\u{201D}."));
+        // the card says what the call carries, who or what it touches first
+        assert_eq!(waiting_card(&o).as_deref(), Some("Use create_issue on gh with repo: robin, title: Crash, body: It stops, draft: false. Say \u{201C}yes\u{201D} or \u{201C}no\u{201D}."));
         assert!(h.on_hook(20.0, &Hook::Approve).iter().any(|x| matches!(x, Out::Tool { .. })));
     }
 

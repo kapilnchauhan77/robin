@@ -11,7 +11,64 @@ struct HOutcome: @unchecked Sendable {
     var data: Any?
 }
 
+/// The app took the action but did not say so in time. robind counts it as unknown and never repeats it blindly.
+let appSilent = "the app did not answer: it may have worked"
+
 struct KeyCombo { let code: CGKeyCode; let flags: CGEventFlags; let printable: Bool }
+
+/// Where each character is on a keyboard layout: "a" is another key on a French keyboard than on a US one, and Cmd with
+/// the US position of "a" would be Cmd-Q there.
+struct KeyLayout {
+    private var plain: [Character: CGKeyCode] = [:]
+    private var shifted: [Character: CGKeyCode] = [:]
+    /// With Cmd down some layouts switch (Dvorak - QWERTY \u{2318}, Cyrillic to Latin).
+    private var command: [Character: CGKeyCode] = [:]
+
+    /// `data`: the layout's `kTISPropertyUnicodeKeyLayoutData`. Empty without it: the US positions are used.
+    init(_ data: Data?) {
+        guard let data else { return }
+        data.withUnsafeBytes { raw in
+            guard let p = raw.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else { return }
+            func char(_ code: UInt16, _ mods: Int) -> Character? {
+                var dead: UInt32 = 0, n = 0
+                var buf = [UniChar](repeating: 0, count: 4)
+                let r = UCKeyTranslate(p, code, UInt16(kUCKeyActionDown), UInt32(mods >> 8) & 0xFF, UInt32(LMGetKbdType()),
+                                       OptionBits(kUCKeyTranslateNoDeadKeysMask), &dead, 4, &n, &buf)
+                let s = String(utf16CodeUnits: buf, count: n).lowercased()
+                return r == noErr && s.count == 1 ? s.first : nil
+            }
+            // The character keys of the main block (above them: the keypad, arrows and function keys).
+            for code in UInt16(0)...50 {
+                if let c = char(code, 0), plain[c] == nil { plain[c] = code }
+                if let c = char(code, shiftKey), shifted[c] == nil { shifted[c] = code }
+                if let c = char(code, cmdKey), command[c] == nil { command[c] = code }
+            }
+        }
+    }
+
+    /// The key for `c`, and whether it needs Shift. Cmd-1 is the key marked 1 without Shift, also on a French keyboard.
+    func key(_ c: Character, cmd: Bool) -> (CGKeyCode, shift: Bool)? {
+        if cmd, let k = command[c] { return (k, false) }
+        if let k = plain[c] { return (k, false) }
+        return shifted[c].map { ($0, !cmd || !c.isNumber) }
+    }
+
+    @MainActor private static var cached: (id: String, layout: KeyLayout)?
+
+    /// The layout in use now.
+    @MainActor static func current() -> KeyLayout {
+        guard let src = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue() else { return KeyLayout(nil) }
+        let id = TISGetInputSourceProperty(src, kTISPropertyInputSourceID).map { Unmanaged<CFString>.fromOpaque($0).takeUnretainedValue() as String } ?? ""
+        if let c = cached, c.id == id, !id.isEmpty { return c.layout }
+        let l = KeyLayout(KeyLayout.data(src))
+        cached = (id, l)
+        return l
+    }
+
+    static func data(_ src: TISInputSource) -> Data? {
+        TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData).map { Unmanaged<CFData>.fromOpaque($0).takeUnretainedValue() as Data }
+    }
+}
 
 enum KeyParser {
     private static let named: [String: Int] = [
@@ -19,6 +76,7 @@ enum KeyParser {
         "forwarddelete": 117, "del": 117, "left": 123, "right": 124, "down": 125, "up": 126, "home": 115, "end": 119,
         "pageup": 116, "pgup": 116, "pagedown": 121, "pgdn": 121,
     ]
+    /// US positions, for a character the layout does not have.
     private static let chars: [Character: Int] = [
         "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11, "q": 12, "w": 13,
         "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25,
@@ -27,7 +85,7 @@ enum KeyParser {
     ]
     private static let fkeys: [Int] = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64, 79, 80, 90]
 
-    static func parse(_ s: String) -> KeyCombo? {
+    static func parse(_ s: String, _ layout: KeyLayout) -> KeyCombo? {
         let parts = s.lowercased().split(separator: "+", omittingEmptySubsequences: false)
             .map { $0.trimmingCharacters(in: .whitespaces) }
         guard let key = parts.last, !key.isEmpty else { return nil }
@@ -51,6 +109,10 @@ enum KeyParser {
             flags.insert(.maskSecondaryFn)
             return KeyCombo(code: CGKeyCode(fkeys[n - 1]), flags: flags, printable: false)
         }
+        if key.count == 1, let ch = key.first, let (c, shift) = layout.key(ch, cmd: flags.contains(.maskCommand)) {
+            if shift { flags.insert(.maskShift) }
+            return KeyCombo(code: c, flags: flags, printable: true)
+        }
         if key.count == 1, let ch = key.first, let c = chars[ch] { return KeyCombo(code: CGKeyCode(c), flags: flags, printable: true) }
         return nil
     }
@@ -73,7 +135,8 @@ final class Hands {
 
     func handle(_ m: [String: Any]) {
         guard let id = m["id"] as? String else { return }
-        let a = m["action"] as? [String: Any] ?? [:]
+        var a = m["action"] as? [String: Any] ?? [:]
+        if let s = m["snapshot"] as? String { a["snapshot"] = s } // robind sends it beside the action
         let kind = a["kind"] as? String ?? ""
         let t0 = nowMs()
         Task { @MainActor in
@@ -118,6 +181,8 @@ final class Hands {
         switch kind {
         case "press":
             let e = try entry(a)
+            // A press that opens a dialog or does slow work answers late.
+            AXUIElementSetMessagingTimeout(e.el, 3)
             let r = AXUIElementPerformAction(e.el, kAXPressAction as CFString)
             guard r == .success else { throw HErr(Hands.axMessage(r, press: true)) }
         case "focus":
@@ -129,7 +194,7 @@ final class Hands {
             try guardSecureFocus()
             try await typeText(text)
         case "key":
-            guard let k = a["keys"] as? String, let combo = KeyParser.parse(k) else { throw HErr("unknown key") }
+            guard let k = a["keys"] as? String, let combo = KeyParser.parse(k, .current()) else { throw HErr("unknown key") }
             if combo.printable, combo.flags.intersection([.maskCommand, .maskControl]).isEmpty { try guardSecureFocus() }
             postKey(combo.code, combo.flags)
         case "click":
@@ -159,7 +224,7 @@ final class Hands {
         switch r {
         case .invalidUIElement: return "element is gone"
         case .actionUnsupported: return "press not supported"
-        case .cannotComplete: return "app did not respond"
+        case .cannotComplete: return press ? appSilent : "app did not respond"
         case .attributeUnsupported: return "not supported"
         default: return "ax error \(r.rawValue)"
         }
@@ -196,7 +261,7 @@ final class Hands {
         }
         // Fallback: select all, then type over it.
         try guardSecureFocus()
-        postKey(0, .maskCommand)
+        if let all = KeyParser.parse("cmd+a", .current()) { postKey(all.code, all.flags) }
         try? await Task.sleep(nanoseconds: 60_000_000)
         try await typeText(text)
     }
@@ -216,11 +281,26 @@ final class Hands {
         }
     }
 
+    /// Return in a chat's text box sends: a line break there is Shift+Return. The local editors take a plain Return as
+    /// a new line, and in a one-line field Return is what a line break means (a search).
+    nonisolated static func lineBreak(role: String?, app: String?) -> CGEventFlags {
+        if let role, ["AXTextField", "AXSearchField", "AXComboBox"].contains(role) { return [] }
+        if let app, ["com.apple.Notes", "com.apple.TextEdit"].contains(app) { return [] }
+        return .maskShift
+    }
+
     private func typeText(_ text: String) async throws {
+        var br: CGEventFlags = []
+        if text.contains(where: \.isNewline) {
+            let sys = AXUIElementCreateSystemWide()
+            AXUIElementSetMessagingTimeout(sys, 0.25)
+            let role = AXu.element(sys, kAXFocusedUIElementAttribute).flatMap { AXu.string($0, kAXRoleAttribute) }
+            br = Hands.lineBreak(role: role, app: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+        }
         var chunk = ""
         func flush() { if !chunk.isEmpty { postKey(0, [], unicode: chunk); chunk = "" } }
         for ch in text {
-            if ch == "\n" || ch == "\r\n" { flush(); postKey(36, []); try? await Task.sleep(nanoseconds: 5_000_000); continue }
+            if ch.isNewline { flush(); postKey(36, br); try? await Task.sleep(nanoseconds: 5_000_000); continue }
             if ch == "\t" { flush(); postKey(48, []); continue }
             chunk.append(ch)
             if chunk.utf16.count >= 16 { flush(); try? await Task.sleep(nanoseconds: 5_000_000) }

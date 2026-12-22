@@ -94,6 +94,25 @@ pub fn task_end(line: &str, since: f64) -> Option<TaskEnd> {
     })
 }
 
+/// Runs `cmd` in /bin/sh and returns its exit status. None when it could not run, was killed, or took longer than
+/// `limit`: then it is stopped with everything it started, so one stuck command does not hang the run.
+pub fn shell(cmd: &str, limit: std::time::Duration) -> Option<i32> {
+    use std::os::unix::process::CommandExt;
+    let mut child = std::process::Command::new("/bin/sh").arg("-c").arg(cmd).process_group(0).spawn().ok()?;
+    let t0 = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return st.code(),
+            Ok(None) if t0.elapsed() < limit => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => break,
+        }
+    }
+    // SAFETY: killpg only sends a signal to the group this command created (process_group(0)).
+    unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+    let _ = child.wait();
+    None
+}
+
 /// The check command decides: exit status 0 passes. A check that could not run, or was killed, fails.
 pub fn passed(check_status: Option<i32>) -> bool {
     check_status == Some(0)
@@ -200,5 +219,14 @@ mod tests {
         assert_eq!((n, v["type"].as_str(), v["text"].as_str()), (f.len() - 4, Some("inject_transcript"), Some("Robin, type hi")));
         let m: crate::ipc::Incoming = serde_json::from_slice(&f[4..]).unwrap();
         assert_eq!(m, crate::ipc::Incoming::InjectTranscript { text: "Robin, type hi".into() });
+    }
+
+    #[test]
+    fn a_stuck_command_is_stopped() {
+        let limit = std::time::Duration::from_millis(300);
+        assert_eq!(shell("exit 3", limit * 20), Some(3));
+        let t0 = std::time::Instant::now();
+        assert_eq!(shell("sleep 20; true", limit), None);
+        assert!(t0.elapsed().as_secs() < 5);
     }
 }

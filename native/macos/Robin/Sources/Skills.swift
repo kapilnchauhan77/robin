@@ -78,57 +78,64 @@ enum Skills {
 
     private static let mailNotAllowed = "Allow Robin to control Mail: System Settings > Privacy & Security > Automation."
 
-    private static func mailCompose(_ args: [String: Any], _ done: SkillDone) {
+    private static func mailCompose(_ args: [String: Any], _ done: @escaping SkillDone) {
         guard let to = SkillArgs.emails(args["to"]) else { return done(false, "to must be a list of up to 20 email addresses", nil) }
         guard let subject = SkillArgs.string(args["subject"], max: 500, allowEmpty: true) else { return done(false, "subject must be text up to 500 characters on one line", nil) }
         guard let body = SkillArgs.string(args["body"], max: 20_000, allowEmpty: true, multiline: true) else { return done(false, "body must be text up to 20000 characters", nil) }
         let src = """
         on compose(toList, subj, bodyText)
             tell application "Mail"
-                set m to make new outgoing message with properties {visible:true, subject:subj, content:bodyText}
-                repeat with i from 1 to count of toList
-                    tell m to make new to recipient at end of to recipients with properties {address:(item i of toList)}
-                end repeat
-                activate
-                return id of m
+                with timeout of 25 seconds
+                    set m to make new outgoing message with properties {visible:true, subject:subj, content:bodyText}
+                    repeat with i from 1 to count of toList
+                        tell m to make new to recipient at end of to recipients with properties {address:(item i of toList)}
+                    end repeat
+                    activate
+                    return id of m
+                end timeout
             end tell
         end compose
         """
         let list = NSAppleEventDescriptor.list()
         for (i, a) in to.enumerated() { list.insert(NSAppleEventDescriptor(string: a), at: i + 1) }
-        let r = AppleScriptCall.run(src, handler: "compose", [list, NSAppleEventDescriptor(string: subject), NSAppleEventDescriptor(string: body)], notAllowed: mailNotAllowed)
-        switch r {
-        case .failure(let e): done(false, e.message, nil)
-        case .success(let d):
-            let id = Int(d.int32Value)
-            composed.insert(id)
-            done(true, nil, ["id": id])
+        AppleScriptCall.run(src, handler: "compose", [list, NSAppleEventDescriptor(string: subject), NSAppleEventDescriptor(string: body)], notAllowed: mailNotAllowed) { r in
+            switch r {
+            case .failure(let e): done(false, e.message, nil)
+            case .success(let d):
+                let id = Int(d.int32Value)
+                composed.insert(id)
+                done(true, nil, ["id": id])
+            }
         }
     }
 
-    private static func mailSendDraft(_ args: [String: Any], _ done: SkillDone) {
+    private static func mailSendDraft(_ args: [String: Any], _ done: @escaping SkillDone) {
         guard let id = SkillArgs.int(args["id"], 1...Int(Int32.max), default: nil) else { return done(false, "id must be the id mail.compose returned", nil) }
         guard composed.contains(id) else { return done(false, "that draft was not composed by Robin in this run", nil) }
         let src = """
         on sendDraft(theId)
             tell application "Mail"
-                set m to first outgoing message whose id is theId
-                send m
+                with timeout of 25 seconds
+                    set m to first outgoing message whose id is theId
+                    send m
+                end timeout
             end tell
             return "sent"
         end sendDraft
         """
-        switch AppleScriptCall.run(src, handler: "sendDraft", [NSAppleEventDescriptor(int32: Int32(id))], notAllowed: mailNotAllowed) {
-        case .failure(let e):
-            let gone = e.message.contains("Can\u{2019}t get") || e.message.contains("Can't get")
-            done(false, gone ? "the draft is no longer open in Mail" : e.message, nil)
-        case .success:
-            composed.remove(id)
-            done(true, nil, ["sent": true])
+        AppleScriptCall.run(src, handler: "sendDraft", [NSAppleEventDescriptor(int32: Int32(id))], notAllowed: mailNotAllowed) { r in
+            switch r {
+            case .failure(let e):
+                let gone = e.message.contains("Can\u{2019}t get") || e.message.contains("Can't get")
+                done(false, gone ? "the draft is no longer open in Mail" : e.message, nil)
+            case .success:
+                composed.remove(id)
+                done(true, nil, ["sent": true])
+            }
         }
     }
 
-    private static func mailUnread(_ args: [String: Any], _ done: SkillDone) {
+    private static func mailUnread(_ args: [String: Any], _ done: @escaping SkillDone) {
         guard let limit = SkillArgs.int(args["limit"], 1...20, default: 10) else { return done(false, "limit must be 1 to 20", nil) }
         let src = """
         on unread(maxCount)
@@ -147,20 +154,22 @@ enum Skills {
             return out
         end unread
         """
-        switch AppleScriptCall.run(src, handler: "unread", [NSAppleEventDescriptor(int32: Int32(limit))], notAllowed: mailNotAllowed) {
-        case .failure(let e): done(false, e.message, nil)
-        case .success(let d):
-            var out: [[String: String]] = []
-            let n = d.numberOfItems
-            if n > 0 {
-                for i in 1...n {
-                    guard let row = d.atIndex(i), row.numberOfItems >= 3 else { continue }
-                    let date = row.atIndex(3)?.dateValue
-                    out.append(["from": row.atIndex(1)?.stringValue ?? "", "subject": row.atIndex(2)?.stringValue ?? "",
-                                "date": date.map { SkillArgs.iso($0) } ?? ""])
+        AppleScriptCall.run(src, handler: "unread", [NSAppleEventDescriptor(int32: Int32(limit))], notAllowed: mailNotAllowed) { r in
+            switch r {
+            case .failure(let e): done(false, e.message, nil)
+            case .success(let d):
+                var out: [[String: String]] = []
+                let n = d.numberOfItems
+                if n > 0 {
+                    for i in 1...n {
+                        guard let row = d.atIndex(i), row.numberOfItems >= 3 else { continue }
+                        let date = row.atIndex(3)?.dateValue
+                        out.append(["from": row.atIndex(1)?.stringValue ?? "", "subject": row.atIndex(2)?.stringValue ?? "",
+                                    "date": date.map { SkillArgs.iso($0) } ?? ""])
+                    }
                 }
+                done(true, nil, out)
             }
-            done(true, nil, out)
         }
     }
 
@@ -430,12 +439,25 @@ enum SkillArgs {
 struct SkillScriptError: Error { let message: String }
 
 /// Runs a fixed script by calling one of its handlers with parameters (an AppleEvent subroutine call). The values are
-/// descriptors, so nothing the user said is ever parsed as script text.
-@MainActor
+/// descriptors, so nothing the user said is ever parsed as script text. Scripts run one at a time off the main thread:
+/// a slow app must not freeze the overlay, the keys or the microphone.
 enum AppleScriptCall {
+    private struct Box<T>: @unchecked Sendable { let value: T }
+    private static let queue = DispatchQueue(label: "robin.applescript", qos: .userInitiated)
+
+    @MainActor
+    static func run(_ source: String, handler: String, _ params: [NSAppleEventDescriptor], notAllowed: String,
+                    _ done: @escaping @MainActor (Result<NSAppleEventDescriptor, SkillScriptError>) -> Void) {
+        let p = Box(value: params)
+        queue.async {
+            let r = Box(value: execute(source, handler: handler, p.value, notAllowed: notAllowed))
+            DispatchQueue.main.async { MainActor.assumeIsolated { done(r.value) } }
+        }
+    }
+
     private static func fcc(_ s: String) -> UInt32 { s.utf8.reduce(0) { $0 << 8 | UInt32($1) } }
 
-    static func run(_ source: String, handler: String, _ params: [NSAppleEventDescriptor], notAllowed: String) -> Result<NSAppleEventDescriptor, SkillScriptError> {
+    private static func execute(_ source: String, handler: String, _ params: [NSAppleEventDescriptor], notAllowed: String) -> Result<NSAppleEventDescriptor, SkillScriptError> {
         guard let script = NSAppleScript(source: source) else { return .failure(.init(message: "script did not load")) }
         var err: NSDictionary?
         guard script.compileAndReturnError(&err) else { return .failure(.init(message: "script did not compile")) }
@@ -450,6 +472,7 @@ enum AppleScriptCall {
         if let err {
             let code = (err[NSAppleScript.errorNumber] as? Int) ?? 0
             if code == -1743 { return .failure(.init(message: notAllowed)) }
+            if code == -1712 { return .failure(.init(message: appSilent)) }
             let m = (err[NSAppleScript.errorMessage] as? String) ?? "script failed"
             return .failure(.init(message: String(m.prefix(200))))
         }

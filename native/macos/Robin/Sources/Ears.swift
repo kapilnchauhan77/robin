@@ -5,7 +5,9 @@ import Speech
 /// Frame energy -> "when did the speaker last go quiet".
 final class EnergyTracker: @unchecked Sendable {
     private let lock = NSLock()
-    private var floor = 0.003
+    /// The room's own level, and the least it is taken for.
+    private static let least = 0.0075
+    private var floor = EnergyTracker.least
     private var carry: [Float] = []
     private var lastLoudEndMs: Double?
     private var quietFrames = 0
@@ -24,12 +26,15 @@ final class EnergyTracker: @unchecked Sendable {
             let rms = (sum / Double(fs)).squareRoot()
             let end = (k + 1) * fs
             let frameEndMs = arrivalMs - Double(total - end) / rate * 1000.0
-            if rms > max(0.015, 3 * floor) {
+            // Loud is twice the room's level. That level rises slowly while it is loud, so a steady sound counts as the
+            // room after a few seconds, and falls fast at any gap, so speech does not.
+            if rms > 2 * floor {
                 lastLoudEndMs = frameEndMs
                 quietFrames = 0
+                floor = min(rms, floor * 1.004)
             } else {
                 quietFrames += 1
-                floor = floor * 0.995 + rms * 0.005
+                floor = max(EnergyTracker.least, rms < floor ? floor * 0.9 + rms * 0.1 : floor * 0.995 + rms * 0.005)
             }
             k += 1
         }
@@ -42,6 +47,12 @@ final class EnergyTracker: @unchecked Sendable {
         guard let e = lastLoudEndMs, quietFrames >= 5 else { return nil }
         return e
     }
+
+    /// Forgets the speech heard so far (listening was paused). The room's level stays.
+    func reset() {
+        lock.lock(); defer { lock.unlock() }
+        carry = []; lastLoudEndMs = nil; quietFrames = 0
+    }
 }
 
 /// Live mic or test file -> SpeechAnalyzer -> protocol transcript messages.
@@ -49,6 +60,8 @@ final class Ears: @unchecked Sendable {
     let daemon: Daemon
     let audioFile: String?
     var onStatus: ((String) -> Void)?
+    /// Why Robin cannot hear at all, for the mark (at most 40 characters). nil: it can again.
+    var onProblem: ((String?) -> Void)?
 
     private let tracker = EnergyTracker()
     private let lock = NSLock()           // guards everything below
@@ -67,6 +80,13 @@ final class Ears: @unchecked Sendable {
     /// The last speech-end time seen, to tell the daemon when speech starts again.
     private var lastEndSeen: Double?
     private var finalizedUtterance = 0
+    /// Counts recogniser results with words, to see that nothing new came for a while.
+    private var results = 0
+    /// Results before this time belong to speech from before a pause. Infinite while the recogniser still finishes it.
+    private var dropUntil = 0.0
+    private var pauses = 0
+    /// What Robin waits for before it can listen (microphone access, the speech model): the status after a resume.
+    private var waitingFor: String?
     /// The recogniser closes an utterance only after about 1.5 s of quiet. After this much quiet following speech the
     /// analyzer is told to finalise at once, so the final text (which quit needs) arrives soon after the speaker
     /// stops. Not sooner: a finalise freezes the text, and a short pause inside a sentence then locks in words the
@@ -142,6 +162,8 @@ final class Ears: @unchecked Sendable {
     private var engine: AVAudioEngine?
     private var configObserver: NSObjectProtocol?
     private var micGeneration = 0
+    /// The tap is on an engine built for the current device. False: starting the engine alone would hear nothing.
+    private var micReady = false
 
     /// ROBIN_TRACE=1 also logs the recognised text to stderr. For tests only: the text is never stored otherwise.
     private let traceText = ProcessInfo.processInfo.environment["ROBIN_TRACE"] == "1"
@@ -151,22 +173,75 @@ final class Ears: @unchecked Sendable {
     func start() { Task { await run() } }
 
     func setPaused(_ p: Bool) {
-        lock.lock(); paused = p; if !p { flowing = false }; lock.unlock()
+        lock.lock()
+        paused = p
+        let waiting = waitingFor
+        if p { dropOpenUtterance() } else {
+            flowing = false
+            // A finalise that never returns must not keep Robin deaf.
+            if dropUntil == .infinity { dropUntil = nowMs() + 1000 }
+        }
+        lock.unlock()
         micQueue.async { [self] in
             guard let e = engine else { return }
-            if p { e.pause() } else { do { try e.start() } catch { log("resume failed: \(error.localizedDescription)"); scheduleMicRebuild() } }
+            if p { e.pause(); return }
+            guard micReady else { scheduleMicRebuild(); return }
+            do { try e.start() } catch { log("resume failed: \(error.localizedDescription)"); scheduleMicRebuild() }
         }
         if p { onStatus?("Paused") }
-        else { onStatus?(audioFile != nil ? "Listening (test audio)" : "Starting microphone") }
+        else { onStatus?(audioFile != nil ? "Listening (test audio)" : waiting ?? "Starting microphone") }
+    }
+
+    /// Paused: what was being said is not acted on, now or after the resume. Under the lock.
+    private func dropOpenUtterance() {
+        committed = ""; volatileText = ""; lastText = ""
+        lastEndSeen = nil; sentEnd = nil; finalizing = false
+        utterance += 1
+        tracker.reset()
+        pauses += 1
+        guard let an = analyzer else { return }
+        let n = pauses
+        dropUntil = .infinity
+        Task { [self] in
+            try? await an.finalize(through: nil)
+            lock.withLock { if pauses == n { dropUntil = 0 } }
+        }
+    }
+
+    /// The menu keeps saying "Paused" while paused, whatever the microphone or the model does.
+    private func status(_ s: String) { if !isPaused { onStatus?(s) } }
+
+    /// Robin cannot hear until this is solved.
+    private func wait(for s: String) {
+        lock.withLock { waitingFor = s }
+        status(s)
+        onProblem?(s)
+    }
+    private func waitOver() {
+        if lock.withLock({ let w = waitingFor; waitingFor = nil; return w != nil }) { onProblem?(nil) }
     }
     private var isPaused: Bool { lock.lock(); defer { lock.unlock() }; return paused }
 
     private func run() async {
         if audioFile == nil {
             let ok = await AVCaptureDevice.requestAccess(for: .audio)
-            if !ok { log("microphone denied"); onStatus?("Microphone access needed"); return }
+            if !ok {
+                log("microphone denied")
+                wait(for: "Microphone access needed")
+                while AVCaptureDevice.authorizationStatus(for: .audio) != .authorized { try? await Task.sleep(for: .seconds(3)) }
+                log("microphone allowed")
+                lock.withLock { waitingFor = nil }
+                onProblem?(nil)
+            }
         }
-        guard await prepareAnalyzer() else { return }
+        var pause = 5.0
+        while !(await prepareAnalyzer()) {
+            if audioFile != nil { return }
+            wait(for: "Speech model unavailable, retrying")
+            try? await Task.sleep(for: .seconds(pause))
+            pause = min(pause * 2, 60)
+        }
+        waitOver()
         if let f = audioFile {
             onStatus?("Listening (test audio)")
             guard let fmt = lockedFormat() else { return }
@@ -177,7 +252,7 @@ final class Ears: @unchecked Sendable {
             await r?.value
             lock.withLock { close(end: tracker.speechEndMs, heard: nowMs()) }
         } else {
-            onStatus?("Starting microphone")
+            status("Starting microphone")
             micQueue.async { [self] in startMic() }
         }
     }
@@ -221,16 +296,17 @@ final class Ears: @unchecked Sendable {
         do {
             if let req = try await AssetInventory.assetInstallationRequest(supporting: [tr]) {
                 log("speech model download needed (installed=\(isInstalled(loc, Set(installed))))")
-                onStatus?("Downloading speech model\u{2026}")
+                let s = "Downloading speech model\u{2026}"
+                if audioFile == nil { wait(for: s) } else { status(s) }
                 try await req.downloadAndInstall()
             }
         } catch {
             log("speech assets failed: \(error.localizedDescription)")
-            onStatus?("Speech model unavailable")
+            status("Speech model unavailable")
             return false
         }
         guard let fmt = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [tr]) else {
-            log("no analyzer format"); onStatus?("Speech model unavailable"); return false
+            log("no analyzer format"); status("Speech model unavailable"); return false
         }
         let an = SpeechAnalyzer(modules: [tr])
         // Load the model now, so the first command after launch is not slow.
@@ -239,7 +315,7 @@ final class Ears: @unchecked Sendable {
         catch { log("vocabulary context failed: \(error.localizedDescription)") }
         let (stream, cont) = AsyncStream<AnalyzerInput>.makeStream()
         do { try await an.start(inputSequence: stream) }
-        catch { log("analyzer start failed: \(error.localizedDescription)"); onStatus?("Speech model unavailable"); return false }
+        catch { log("analyzer start failed: \(error.localizedDescription)"); status("Speech model unavailable"); return false }
 
         let live = audioFile == nil
         let task = Task { [self] in
@@ -248,13 +324,14 @@ final class Ears: @unchecked Sendable {
             catch { failed = true; log("results error: \(error.localizedDescription)") }
             if live && !Task.isCancelled {
                 if !failed { log("results stream ended unexpectedly") }
-                onStatus?("Speech recognition stopped")
+                status("Speech recognition stopped")
                 scheduleAnalyzerRestart()
             }
         }
         lock.withLock {
             analyzer = an; transcriber = tr; inputCont = cont; reader = task; format = fmt
             converter = nil
+            dropUntil = 0
         }
         return true
     }
@@ -281,10 +358,12 @@ final class Ears: @unchecked Sendable {
             log("restarting analyzer")
             if await prepareAnalyzer() {
                 lock.withLock { restartScheduled = false }
+                waitOver()
                 // The tap converter depends on the analyzer format: rebuild it.
                 micQueue.async { [self] in rebuildConverter() }
-                onStatus?("Starting microphone")
+                status("Starting microphone")
             } else {
+                wait(for: "Speech model unavailable, retrying")
                 lock.withLock { restartScheduled = false }
                 scheduleAnalyzerRestart()
             }
@@ -305,11 +384,13 @@ final class Ears: @unchecked Sendable {
             : Ears.isCommandShaped(text) ? finalizeCommandMs : finalizeAfterMs
     }
 
-    private func handle(_ text: String, final: Bool) {
+    func handle(_ text: String, final: Bool) {
         let heard = nowMs()
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let end = tracker.speechEndMs
         lock.lock(); defer { lock.unlock() }
+        if paused || heard < dropUntil { return }
+        if !t.isEmpty { results += 1 }
         if traceText { log("trace result u=\(utterance) final=\(final) end=\(end.map { String(Int($0)) } ?? "-") heard=\(Int(heard)) text=\(t)") }
         if final {
             committed = Ears.join(committed, t)
@@ -320,10 +401,22 @@ final class Ears: @unchecked Sendable {
                 close(end: end, heard: heard)
             } else {
                 sendPartial(committed, end: end, heard: heard)
+                // Music or a fan can hide the quiet after speech, or give only short bits of it: then the recogniser's
+                // own final, with nothing new after it, is the end.
+                if !finalizing { closeIfNothingNew(utterance, results, after: max(1500, finalizeMs(committed))) }
             }
         } else {
             volatileText = t
             sendPartial(Ears.join(committed, t), end: end, heard: heard)
+        }
+    }
+
+    private func closeIfNothingNew(_ u: Int, _ seen: Int, after ms: Double) {
+        Task { [self] in
+            try? await Task.sleep(for: .milliseconds(ms))
+            lock.withLock {
+                if utterance == u && results == seen && !finalizing { close(end: tracker.speechEndMs, heard: nowMs()) }
+            }
         }
     }
 
@@ -352,6 +445,12 @@ final class Ears: @unchecked Sendable {
         log("transcript u=\(u) words=\(wordCount(full)) final=true")
         daemon.send(["type": "transcript", "utterance": u, "text": full, "final": true,
                      "t_speech_end": end as Any? ?? NSNull(), "t_heard": heard])
+    }
+
+    /// The sound level of the audio that goes to the recogniser.
+    func hear(_ p: UnsafePointer<Float>, count: Int, rate: Double, arrivalMs: Double) {
+        tracker.feed(p, count: count, rate: rate, arrivalMs: arrivalMs)
+        speechEndChanged()
     }
 
     /// The recogniser often has the whole command before 100 ms of quiet has passed, so the text it sent carried no
@@ -408,8 +507,7 @@ final class Ears: @unchecked Sendable {
             if !isPaused, let chunk = AVAudioPCMBuffer(pcmFormat: src, frameCapacity: n) {
                 chunk.frameLength = n
                 memcpy(chunk.floatChannelData![0], d + Int(pos), Int(n) * 4)
-                tracker.feed(chunk.floatChannelData![0], count: Int(n), rate: src.sampleRate, arrivalMs: nowMs())
-                speechEndChanged()
+                hear(chunk.floatChannelData![0], count: Int(n), rate: src.sampleRate, arrivalMs: nowMs())
                 if let out = convert(chunk, conv, fmt) { yield(out) }
             }
             pos += n
@@ -434,6 +532,7 @@ final class Ears: @unchecked Sendable {
 
     private func startMic() {
         micGeneration += 1
+        let gen = micGeneration
         let e = AVAudioEngine()
         engine = e
         if let o = configObserver { NotificationCenter.default.removeObserver(o) }
@@ -441,9 +540,15 @@ final class Ears: @unchecked Sendable {
             forName: .AVAudioEngineConfigurationChange, object: e, queue: nil
         ) { [weak self] _ in
             guard let self else { return }
-            // Starting the engine with voice processing posts a change of its own: not a new device.
+            // Starting the engine with voice processing posts a change of its own: not a new device. A real change stops
+            // the engine, so look again a little later.
             if Date().timeIntervalSince(self.lock.withLock { self.micStartedAt }) < 1.5 {
-                log("audio configuration changed (own start, ignored)")
+                log("audio configuration changed just after the start")
+                self.micQueue.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                    guard let self, gen == self.micGeneration, let e = self.engine, !e.isRunning else { return }
+                    // Paused: the resume builds a new engine.
+                    if self.isPaused { self.micReady = false } else { self.scheduleMicRebuild() }
+                }
                 return
             }
             log("audio configuration changed")
@@ -455,12 +560,13 @@ final class Ears: @unchecked Sendable {
     private func scheduleMicRebuild() {
         lock.lock(); flowing = false; lock.unlock()
         micQueue.async { [self] in
-            onStatus?("Switching microphone")
+            status("Switching microphone")
             // A new device: tear the old engine down and build a fresh one, so the tap is installed with the new
             // device's format. Reusing the engine can report a stale format, and a tap with the wrong format throws
             // an Objective-C exception that ends the app.
             if let old = engine {
                 old.inputNode.removeTap(onBus: 0)
+                micReady = false
                 old.stop()
             }
             startMic()
@@ -484,6 +590,7 @@ final class Ears: @unchecked Sendable {
         let gen = micGeneration
         let input = e.inputNode
         input.removeTap(onBus: 0)
+        micReady = false
         e.stop()
         // Apple's voice processing: echo cancellation and noise suppression, so the recogniser hears the speaker
         // and less of the room and the speakers. Other audio is ducked as little as macOS allows. Opt-in
@@ -504,12 +611,12 @@ final class Ears: @unchecked Sendable {
         let hw = input.inputFormat(forBus: 0)
         if hw.sampleRate != inFmt.sampleRate || (!input.isVoiceProcessingEnabled && hw.channelCount != inFmt.channelCount) {
             log("mic format not settled (\(Int(hw.sampleRate)) Hz \(hw.channelCount) ch vs \(Int(inFmt.sampleRate)) Hz \(inFmt.channelCount) ch), retrying")
-            onStatus?("Switching microphone")
+            status("Switching microphone")
             retryMic(gen); return
         }
         lock.lock(); let f = format; lock.unlock()
         guard inFmt.sampleRate > 0, inFmt.channelCount > 0, let f, let conv = AVAudioConverter(from: inFmt, to: f) else {
-            log("no usable input device"); onStatus?("No microphone")
+            log("no usable input device"); status("No microphone")
             retryMic(gen); return
         }
         // Voice processing can give several channels with the processed voice on the first: take that one.
@@ -519,16 +626,18 @@ final class Ears: @unchecked Sendable {
             if isPaused { return }
             let arrival = nowMs()
             if let ch = buf.floatChannelData?[0] {
-                tracker.feed(ch, count: Int(buf.frameLength), rate: buf.format.sampleRate, arrivalMs: arrival)
-                speechEndChanged()
+                hear(ch, count: Int(buf.frameLength), rate: buf.format.sampleRate, arrivalMs: arrival)
             }
             lock.lock()
             let c = converter, fm = format
             let first = !flowing; flowing = true
             lock.unlock()
-            if first { onStatus?("Listening"); log("mic audio flowing") }
+            if first { status("Listening"); log("mic audio flowing") }
             if let c, let fm, let out = convert(buf, c, fm) { yield(out) }
         }
+        micReady = true
+        // Paused: the microphone stays off. The resume starts this engine.
+        if isPaused { return }
         e.prepare()
         lock.withLock { micStartedAt = Date() }
         do { try e.start(); lock.withLock { micStartedAt = Date() }; log("mic started (\(Int(inFmt.sampleRate)) Hz, \(inFmt.channelCount) ch)") }
@@ -536,21 +645,23 @@ final class Ears: @unchecked Sendable {
             log("engine start failed with voice processing, retrying without: \(error.localizedDescription)")
             voiceProcessing = false
             input.removeTap(onBus: 0)
+            micReady = false
             try? input.setVoiceProcessingEnabled(false)
             installTapAndStart()
             return
         }
         catch {
             log("engine start failed: \(error.localizedDescription)")
-            onStatus?("Microphone unavailable")
+            status("Microphone unavailable")
             input.removeTap(onBus: 0)
+            micReady = false
             retryMic(gen)
         }
     }
 
     private func retryMic(_ gen: Int) {
         micQueue.asyncAfter(deadline: .now() + 2) { [self] in
-            guard gen == micGeneration, !isPaused else { return }
+            guard gen == micGeneration, !isPaused, !micReady else { return }
             installTapAndStart()
         }
     }

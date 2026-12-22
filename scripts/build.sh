@@ -2,7 +2,8 @@
 # Builds build/Robin.app (Swift app + robind if present).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-APP=build/Robin.app
+# Built next to the working app, which is replaced only at the end: a failed step leaves it as it was.
+APP=build/new/Robin.app
 MACOS=$APP/Contents/MacOS
 
 if [ -f Cargo.toml ] && [ -d crates/robind ]; then
@@ -11,11 +12,14 @@ else
   echo "warning: crates/robind not found, building the app without the daemon" >&2
 fi
 
-rm -rf "$APP"
+rm -rf build/new
 mkdir -p "$MACOS"
 # Swift 6 language mode: builds clean (only an installTap deprecation warning).
 swiftc -O -parse-as-library -swift-version 6 -o "$MACOS/Robin" native/macos/Robin/Sources/*.swift
 cp native/macos/Robin/Info.plist "$APP/Contents/Info.plist"
+# Which source this build is from: the app logs both and sends them to robind.
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $(git rev-list --count HEAD 2>/dev/null || echo 1)" \
+  -c "Add :RobinRevision string $(git describe --always --dirty 2>/dev/null || echo unknown)" "$APP/Contents/Info.plist"
 [ -f target/release/robind ] && cp target/release/robind "$MACOS/robind"
 # Coding agents: the hook Claude Code and Codex call (installed by `robin-hook install`, never automatically).
 [ -f target/release/robin-hook ] && cp target/release/robin-hook "$MACOS/robin-hook"
@@ -27,7 +31,10 @@ cp native/macos/Robin/Info.plist "$APP/Contents/Info.plist"
 
 # P0 board page (Excalidraw + ELK), served by robind from Contents/Resources/board.
 if [ -f board/package.json ]; then
-  [ -d board/node_modules ] || npm --prefix board ci --no-audit --no-fund
+  # Also when package-lock.json changed since the last install.
+  if [ ! -d board/node_modules ] || [ board/package-lock.json -nt board/node_modules/.package-lock.json ]; then
+    npm --prefix board ci --no-audit --no-fund
+  fi
   npm --prefix board run build
   mkdir -p "$APP/Contents/Resources"
   cp -R board/dist "$APP/Contents/Resources/board"
@@ -39,4 +46,7 @@ if [ -z "${ROBIN_SIGN_ID:-}" ] && security find-identity -p codesigning 2>/dev/n
 fi
 codesign --force --deep --sign "${ROBIN_SIGN_ID:--}" "$APP"
 codesign --verify --deep --strict "$APP"
-echo "built $APP"
+rm -rf build/Robin.app
+mv "$APP" build/Robin.app
+rmdir build/new
+echo "built build/Robin.app"

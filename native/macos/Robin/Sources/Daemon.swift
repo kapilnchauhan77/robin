@@ -11,7 +11,7 @@ final class Daemon: @unchecked Sendable {
     var onTranscriptSent: ((String) -> Void)?
     /// robind keeps failing to start: shown to the user (main queue).
     var onStuck: ((String) -> Void)?
-    static let stuckText = "Robin\u{2019}s helper is stuck \u{2014} quit and reopen"
+    static let stuckText = "Helper is stuck. Quit and reopen Robin."  // the mark shows 40 characters
 
     private let path = socketPath()
     private let lock = NSLock()
@@ -175,7 +175,7 @@ final class Daemon: @unchecked Sendable {
             backoff = 0.1
             lock.lock(); fd = s; lock.unlock()
             log("connected")
-            send(["type": "hello", "version": "0.1.0", "pid": Int(getpid())])
+            send(["type": "hello", "version": appVersion(), "pid": Int(getpid())])
             DispatchQueue.main.async { self.onConnect?() }
             readLoop(s)
             lock.lock(); if fd == s { fd = -1 }; lock.unlock()

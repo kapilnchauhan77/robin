@@ -1,5 +1,7 @@
 import AppKit
 import ApplicationServices
+import AVFoundation
+import ServiceManagement
 
 @main
 struct RobinMain {
@@ -29,6 +31,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let ambientItem = NSMenuItem(title: "Ambient help", action: #selector(toggleAmbient), keyEquivalent: "")
     private static let ambientKey = "ambientHelp"
     private var ambientOn: Bool { UserDefaults.standard.bool(forKey: AppController.ambientKey) }
+    /// Off until the user turns it on. macOS remembers it, and System Settings can turn it off too.
+    private let loginItem = NSMenuItem(title: "Open at login", action: #selector(toggleLogin), keyEquivalent: "")
     private var screenLook: ScreenLook!
     private var ink: InkOverlay!
     private var hands: Hands!
@@ -38,7 +42,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var voice: Voice!
     private let screenItem = NSMenuItem(title: "Allow Screen Recording (to ask about the screen)\u{2026}", action: #selector(openScreenSettings), keyEquivalent: "")
     private let axItem = NSMenuItem(title: "Allow Accessibility (exact pointing)\u{2026}", action: #selector(askAccessibility), keyEquivalent: "")
+    private let micItem = NSMenuItem(title: "Allow Microphone (to hear you)\u{2026}", action: #selector(openMicSettings), keyEquivalent: "")
     private var axHintShown = false
+    /// Why Robin cannot hear, while it cannot.
+    private var earsProblem: String?
+    /// When robind last asked for an Esc key press: that one is Robin's own.
+    private var ownEscAt = 0.0
 
     func applicationDidFinishLaunching(_ n: Notification) {
         presence = PresenceMark()
@@ -58,6 +67,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         notifications = NotificationWatcher(daemon: daemon)
         if flags.audioFile == nil && flags.screenImage == nil { notifications.start() }
         ink.cardScreen = { [weak self] in self?.presence.currentScreen }
+        ink.choice = choice
+        choice.onGone = { [weak self] id in self?.ink.choiceGone(id) }
+        // The hot key takes Esc from the input monitor, and robind counts Esc presses to stop a task or lesson.
+        ink.onEsc = { [weak self] in
+            guard let self, nowMs() - self.ownEscAt > 500 else { return }
+            self.daemon.send(["type": "user_input", "kind": "esc", "t": nowMs()])
+        }
+        presence.onScreensChanged = { [weak self] in self?.choice.relayout() }
         ink.onShown = { [weak self] id, snapped in
             self?.daemon.send(["type": "ink_shown", "id": id, "t_shown": nowMs(), "snapped": snapped])
         }
@@ -81,6 +98,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.front.report()
             self.daemon.send(["type": "ambient", "on": self.ambientOn])
             self.voice.stop()  // a new robind knows nothing of what the old one queued
+            // Nor of its task, question or drawing.
+            let wasBusy = self.presence.isBusy
+            let asked = self.choice.dismissAll()
+            self.ink.clear()
+            if let p = self.earsProblem { self.presence.fromDaemon(state: "error", label: p) }
+            else { self.presence.fromDaemon(state: "idle", label: nil) }
+            if wasBusy || asked { self.ink.showCard("I restarted. Please ask again.", ttlMs: 8000, error: false) }
         }
         presence.setAmbient(ambientOn)
         daemon.onStuck = { [weak self] text in
@@ -97,6 +121,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         ears = Ears(daemon: daemon, audioFile: flags.audioFile)
         ears.onStatus = { [weak self] s in DispatchQueue.main.async { self?.statusLine.title = s } }
+        ears.onProblem = { [weak self] p in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let old = self.earsProblem
+                self.earsProblem = p
+                if let p { self.presence.fromDaemon(state: "error", label: p) } else if let old { self.presence.clearError(old) }
+            }
+        }
         ears.start()
 
         if let t = flags.exitAfter {
@@ -139,7 +171,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     MainActor.assumeIsolated {
                         guard let self else { return }
                         // Cleared (Robin, clear / Esc) or a new question started while snapping: stale.
-                        guard g == self.ink.requestGen else { log("ink \(id) dropped (stale)"); return }
+                        guard g == self.ink.requestGen, !self.choice.isGone(id) else { log("ink \(id) dropped (stale)"); return }
                         log("ink \(id) marks=\(count) snapped=\(n)")
                         self.ink.show(id: id, marks: out.value["marks"] as? [[String: Any]] ?? [], snapped: n, ttlMs: ttl)
                         if !Snapper.allowed && !self.axHintShown {
@@ -153,6 +185,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let t = m["text"] as? String else { return }
             ink.showCard(t, ttlMs: m["ttl_ms"] as? Double ?? 8000, error: m["error"] as? Bool ?? false)
         case "act":
+            if let a = m["action"] as? [String: Any], let k = a["keys"] as? String, ["esc", "escape"].contains(k.lowercased()) { ownEscAt = nowMs() }
             hands.handle(m)
         case "choice_card":
             guard let id = m["id"] as? String, let t = m["text"] as? String else { return }
@@ -191,6 +224,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ambientItem.target = self
         ambientItem.state = ambientOn ? .on : .off
         menu.addItem(ambientItem)
+        loginItem.target = self
+        menu.addItem(loginItem)
+        micItem.target = self
+        menu.addItem(micItem)
         screenItem.target = self
         axItem.target = self
         menu.addItem(screenItem)
@@ -213,6 +250,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         paused.toggle()
         pauseItem.title = paused ? "Resume listening" : "Pause listening"
         ears.setPaused(paused)
+        presence.paused = paused
     }
 
     /// Ambient help: Robin listens to room talk and reads the front window's text to offer facts unasked.
@@ -222,6 +260,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ambientItem.state = on ? .on : .off
         presence.setAmbient(on)
         daemon.send(["type": "ambient", "on": on])
+    }
+
+    @objc private func toggleLogin() {
+        let s = SMAppService.mainApp
+        do { if s.status == .enabled { try s.unregister() } else { try s.register() } }
+        catch {
+            log("open at login failed: \((error as NSError).code)")
+            if s.status != .requiresApproval { statusLine.title = "Could not change \u{201C}Open at login\u{201D}" }
+        }
+        // Turned off in System Settings before: only the user can allow it again, there.
+        if s.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
     }
 
     @objc private func openAudit() {
@@ -239,8 +288,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Permission items show only while the permission is missing.
     func menuWillOpen(_ menu: NSMenu) {
+        micItem.isHidden = flags.audioFile != nil || AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         screenItem.isHidden = flags.screenImage != nil || ScreenLook.screenAllowed
         axItem.isHidden = Snapper.allowed
+        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+    }
+
+    @objc private func openMicSettings() {
+        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") { NSWorkspace.shared.open(u) }
     }
 
     @objc private func openScreenSettings() {

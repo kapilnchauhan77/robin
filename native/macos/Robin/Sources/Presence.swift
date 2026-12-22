@@ -18,6 +18,7 @@ final class PresenceMark {
     private let label = NSTextField(labelWithString: "")
     private var shown = false
     private var screen: NSScreen?
+    private var lastWidth: CGFloat = 30
     private var gen = 0
     private var currentLabel = ""
     private var state = "idle"
@@ -31,7 +32,15 @@ final class PresenceMark {
     private var dropArmed = false
     private var dropToken = 0
     /// The screen the mark is on (the answer card goes there too).
-    var currentScreen: NSScreen? { screen ?? NSScreen.main }
+    var currentScreen: NSScreen? { attached ?? NSScreen.main }
+    /// `screen` as it is now, nil when unplugged. By display: after a change the old NSScreen keeps its old frame.
+    private var attached: NSScreen? {
+        screen.flatMap { o in NSScreen.screens.first { Coords.displayID($0) == Coords.displayID(o) } }
+    }
+    /// Displays were added, removed or rearranged, and the mark is in its new place.
+    var onScreensChanged: (() -> Void)?
+    /// Robin is on something the user asked for.
+    var isBusy: Bool { ["acting", "heard", "drawing"].contains(state) }
     /// The follow-up window a bare "Robin." opened: what is said next is for Robin even without the wake word.
     private var wakeWindow = false
     /// While drawing: the label robind last sent ("Drawing…", "Drew 3 shapes"), and until when a turn's result stays
@@ -104,6 +113,13 @@ final class PresenceMark {
         effect.addSubview(border)
         panel.contentView = effect
         setUpDrops()
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if self.shown && (self.state != "idle" || self.ambientRest) { self.show(width: self.lastWidth) }
+                self.onScreensChanged?()
+            }
+        }
     }
 
     // MARK: drag in (P6)
@@ -129,8 +145,10 @@ final class PresenceMark {
             dragDownCount = pb.changeCount
             if dropArmed { disarmDrops() }
         case .leftMouseDragged:
+            // Most drags select text or move a window. They leave the drag pasteboard as it was.
+            guard !dropArmed, pb.changeCount != dragDownCount else { return }
             let holds = pb.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) || pb.types?.contains(.string) == true
-            if !dropArmed, pb.changeCount != dragDownCount, holds { armDrops() }
+            if holds { armDrops() }
         case .leftMouseUp:
             // The drop lands first, then this runs.
             if dropArmed { DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in MainActor.assumeIsolated { self?.disarmDrops() } } }
@@ -202,6 +220,12 @@ final class PresenceMark {
         if state == "listening" { apply(state: "listening", label: nil) }
     }
 
+    /// Listening is paused: the mark never says "listening". robind may still think so, since the final of the utterance
+    /// dropped by the pause never reaches it.
+    var paused = false {
+        didSet { if paused && state == "listening" { apply(state: "idle", label: nil) } }
+    }
+
     /// From robind. While drawing, remembers the label to come back to after heard words.
     func fromDaemon(state: String, label: String?) {
         if state == "drawing", let l = label {
@@ -210,7 +234,12 @@ final class PresenceMark {
             statusUntil = (l.hasPrefix("Drew") || l.hasPrefix("Nothing") || l == "Board cleared") ? Date().addingTimeInterval(2.0) : .distantPast
         }
         heardGen += 1
-        apply(state: state, label: label)
+        apply(state: paused && state == "listening" ? "idle" : state, label: label)
+    }
+
+    /// The error `label` is solved: the mark goes, unless it shows something else by now.
+    func clearError(_ label: String) {
+        if state == "error" && currentLabel == label { apply(state: "idle", label: nil) }
     }
 
     /// While drawing, the latest words heard show briefly, so people see Robin is listening. On this Mac only: the
@@ -250,6 +279,8 @@ final class PresenceMark {
 
     /// P5 ambient help is on: when idle, the mark rests as a dim, still listening dot instead of hiding.
     private var ambientRest = false
+    /// The mark is that dim dot now.
+    private var isResting = false
 
     func setAmbient(_ on: Bool) {
         ambientRest = on
@@ -261,6 +292,8 @@ final class PresenceMark {
         if state == "listening" && text == "Listening\u{2026}" { wakeWindow = true }
         else if state != "listening" { wakeWindow = false }
         let resting = state == "idle" && ambientRest
+        let wasResting = isResting
+        isResting = resting
         if state == "idle" && !resting { transcript = ""; dot.opacity = 1; hide(); return }
         if resting { transcript = "" }
         let colorFor: [String: UInt32] = ["listening": 0xD7263D, "heard": 0xE9B949, "acting": 0x1F7A4D,
@@ -310,7 +343,7 @@ final class PresenceMark {
             a.fromValue = 0; a.toValue = -2 * Double.pi; a.duration = 0.9; a.repeatCount = .infinity
             arc.add(a, forKey: "spin")
         }
-        show(width: w)
+        show(width: w, pickScreen: wasResting && !resting)
     }
 
     private func frame(width: CGFloat) -> NSRect {
@@ -319,12 +352,19 @@ final class PresenceMark {
         return NSRect(x: (s.frame.midX - width / 2).rounded(), y: top - height, width: width, height: height)
     }
 
-    private func show(width: CGFloat) {
+    /// The mark goes to the display with the pointer when it appears or wakes from resting, or when its own is gone.
+    private func show(width: CGFloat, pickScreen: Bool = false) {
         gen += 1
-        if !shown {
-            shown = true
+        let old = screen
+        screen = attached
+        lastWidth = width
+        if !shown || pickScreen || screen == nil {
             let mouse = NSEvent.mouseLocation
             screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
+        }
+        // Another display: appear there, do not fly across.
+        if !shown || screen.map(Coords.displayID) != old.map(Coords.displayID) {
+            shown = true
             let target = frame(width: width)
             var start = target
             if !reduceMotion { start.origin.y += 4 }

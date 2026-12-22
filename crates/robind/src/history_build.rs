@@ -114,6 +114,9 @@ pub struct Part {
     /// Model calls this part cost when it was made.
     #[serde(default)]
     pub ai_calls: u64,
+    /// Repos that could not be read this time: they kept their last result.
+    #[serde(default)]
+    pub missed: usize,
 }
 
 /// The run lock: held while the value lives (flock on an open file, released when the process ends however it ends).
@@ -262,7 +265,7 @@ pub fn oa_part(label: &str, text: &str, onto: &Value) -> Part {
             h
         })
         .collect();
-    Part { graph: g, held, items: 1, ai_calls: onto["meta"]["ai_calls"].as_u64().unwrap_or(0) }
+    Part { graph: g, held, items: 1, ai_calls: onto["meta"]["ai_calls"].as_u64().unwrap_or(0), missed: 0 }
 }
 
 /// What happened to the notes (or Hex texts) in one run.
@@ -274,6 +277,9 @@ pub struct NoteStats {
     pub reused: usize,
     /// The model failed on them: the last result is kept when there is one, and they are tried again next run.
     pub failed: usize,
+    /// The most common error code of the failed ones ("oa_missing").
+    #[serde(default)]
+    pub error: Option<String>,
     pub deleted: usize,
     /// The folder could not be listed (an unmounted disk, no access) or held no notes where the last run had some: every
     /// last result is kept.
@@ -330,6 +336,7 @@ pub fn incremental(cache: &Path, name: &str, prefix: &str, texts: Option<Vec<(St
     }
     let results = if todo.is_empty() { vec![] } else { extract(&todo) };
     let mut answered = HashSet::new();
+    let mut errors: BTreeMap<String, usize> = BTreeMap::new();
     for (rel, res) in results {
         let Some((key, text)) = keys.get(&rel) else { continue };
         answered.insert(rel.clone());
@@ -342,11 +349,13 @@ pub fn incremental(cache: &Path, name: &str, prefix: &str, texts: Option<Vec<(St
                 parts.push(p);
                 manifest.insert(rel, key.clone());
             }
-            Err(_) => {
+            Err(e) => {
                 answered.remove(&rel);
+                *errors.entry(e).or_default() += 1;
             }
         }
     }
+    st.error = errors.into_iter().max_by_key(|(_, n)| *n).map(|(e, _)| e);
     for (rel, _) in &todo {
         if answered.contains(rel) {
             continue;
@@ -421,8 +430,9 @@ pub fn combine(parts: Vec<Part>) -> (Graph, Vec<Value>) {
     }
     let key = |e: &Entity| {
         let mut k: Vec<String> = e.link_keys().into_iter().map(|n| format!("{}|{n}", e.kind)).collect();
-        if let Some(m) = e.properties.get("email").and_then(Value::as_str).filter(|_| e.kind == "Person") {
-            k.push(format!("email|{}", m.to_lowercase()));
+        if e.kind == "Person" {
+            let mails = std::iter::once(&e.name).chain(&e.aliases).map(String::as_str).filter(|a| a.contains('@'));
+            k.extend(e.properties.get("email").and_then(Value::as_str).into_iter().chain(mails).map(|m| format!("email|{}", m.trim().to_lowercase())));
         }
         k
     };
@@ -466,6 +476,11 @@ pub fn strip_userinfo(url: &str) -> String {
     }
 }
 
+/// A bot by the name or the address's local part: `[bot]`, or `bot` as a word of its own ("Abbott" is a person).
+fn is_bot(name: &str, email: &str) -> bool {
+    [name, email.split('@').next().unwrap_or("")].iter().any(|s| s.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "bot" | "dependabot")))
+}
+
 /// One repo's authors from `git log` lines (`name\temail\tYYYY-MM-DD`): one Person per e-mail address (named as most
 /// of its commits are), with every commit counted. Bots are left out.
 pub fn git_authors(repo: &str, log: &str) -> (Vec<Entity>, Vec<Relation>) {
@@ -473,7 +488,7 @@ pub fn git_authors(repo: &str, log: &str) -> (Vec<Entity>, Vec<Relation>) {
     for l in log.lines() {
         let mut f = l.split('\t');
         let (Some(n), Some(e), Some(d)) = (f.next(), f.next(), f.next()) else { continue };
-        if n.to_lowercase().contains("bot") || e.to_lowercase().contains("bot") || n.trim().is_empty() || history::DEFAULT_NAMES.contains(&normalize(n).as_str()) {
+        if is_bot(n, e) || n.trim().is_empty() || history::DEFAULT_NAMES.contains(&normalize(n).as_str()) {
             continue;
         }
         let a = by.entry(e.trim().to_lowercase()).or_default();
@@ -507,19 +522,32 @@ pub fn git_authors(repo: &str, log: &str) -> (Vec<Entity>, Vec<Relation>) {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let o = Command::new("git").arg("-C").arg(dir).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
-    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+    let o = output_within(Command::new("git").arg("-C").arg(dir).args(args), CHILD_TIMEOUT).ok()?;
+    Some(String::from_utf8_lossy(&o).into_owned())
 }
 
-/// Every git repo directly under `root`: structure and authors only, never file contents or diffs.
-pub fn git_part(root: &Path) -> Result<Part, String> {
+/// Every git repo directly under `root`: structure and authors only, never file contents or diffs. A repo git fails on
+/// keeps what `last` (the last run's result) says of it; when git fails on every repo, that is an error.
+pub fn git_part(root: &Path, last: Option<&Part>) -> Result<Part, String> {
     let rd = fs::read_dir(root).map_err(|e| format!("repos_unreadable:{:?}", e.kind()))?;
     let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.join(".git").exists()).collect();
     dirs.sort();
     let mut part = Part::default();
+    let mut read = 0;
     for d in dirs {
         let name = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let Some(log) = git(&d, &["log", "--all", "--format=%an%x09%ae%x09%ad", "--date=short"]) else { continue };
+        let Some(log) = git(&d, &["log", "--all", "--format=%an%x09%ae%x09%ad", "--date=short"]) else {
+            part.missed += 1;
+            let src = format!("git {name}");
+            let of = |p: &[Prov]| p.iter().any(|p| p.source == src);
+            if let Some(l) = last {
+                let n = part.graph.entities.len();
+                part.graph.entities.extend(l.graph.entities.iter().filter(|e| of(&e.provenance)).cloned());
+                part.graph.relations.extend(l.graph.relations.iter().filter(|r| of(&r.provenance)).cloned());
+                part.items += usize::from(part.graph.entities.len() > n);
+            }
+            continue;
+        };
         let mut dates: Vec<&str> = log.lines().filter_map(|l| l.rsplit('\t').next()).collect();
         dates.sort();
         let remotes: Vec<String> = {
@@ -539,6 +567,10 @@ pub fn git_part(root: &Path) -> Result<Part, String> {
         part.graph.entities.extend(ents);
         part.graph.relations.extend(rels);
         part.items += 1;
+        read += 1;
+    }
+    if read == 0 && part.missed > 0 {
+        return Err("git_failed".into());
     }
     Ok(part)
 }
@@ -600,20 +632,25 @@ pub fn calendar_part(db: &Path, tmp: &Path, offset: impl Fn(i64) -> i64) -> Resu
     Ok(part)
 }
 
-/// Contact cards: the name, organisation, job title and e-mail addresses. Never phone numbers or anything else.
+/// Contact cards: the name, organisation, job title and e-mail addresses. Never phone numbers or anything else. A
+/// database that is there but cannot be read is an error, so its people are not taken for deleted.
 pub fn contacts_part(base: &Path, tmp: &Path) -> Result<Part, String> {
     let mut dbs = vec![base.join("AddressBook-v22.abcddb")];
-    if let Ok(rd) = fs::read_dir(base.join("Sources")) {
-        dbs.extend(rd.flatten().map(|e| e.path().join("AddressBook-v22.abcddb")).filter(|p| p.exists()));
+    match fs::read_dir(base.join("Sources")) {
+        Ok(rd) => dbs.extend(rd.flatten().map(|e| e.path().join("AddressBook-v22.abcddb"))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("contacts_unreadable:{:?}", e.kind())),
+    }
+    dbs.retain(|p| !matches!(p.try_exists(), Ok(false)));
+    if dbs.is_empty() {
+        return Err("contacts_unreadable".into());
     }
     let mut part = Part::default();
     let mut seen = HashSet::new();
-    let mut opened = 0;
     for (i, db) in dbs.iter().enumerate() {
-        let Ok(c) = open_copy(db, &tmp.join(format!("ab{i}"))) else { continue };
-        opened += 1;
-        let Ok(mut st) = c.prepare("select Z_PK, ZFIRSTNAME, ZLASTNAME, ZORGANIZATION, ZJOBTITLE from ZABCDRECORD where ZFIRSTNAME is not null or ZLASTNAME is not null or ZORGANIZATION is not null") else { continue };
-        let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?))) else { continue };
+        let c = open_copy(db, &tmp.join(format!("ab{i}")))?;
+        let mut st = c.prepare("select Z_PK, ZFIRSTNAME, ZLASTNAME, ZORGANIZATION, ZJOBTITLE from ZABCDRECORD where ZFIRSTNAME is not null or ZLASTNAME is not null or ZORGANIZATION is not null").map_err(|_| "contacts_query".to_string())?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?))).map_err(|_| "contacts_query".to_string())?;
         for (pk, first, last, org, title) in rows.flatten() {
             let full = [first, last].into_iter().flatten().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
             if !seen.insert((full.clone(), org.clone())) {
@@ -657,9 +694,6 @@ pub fn contacts_part(base: &Path, tmp: &Path) -> Result<Part, String> {
             part.graph.entities.push(p);
             part.items += 1;
         }
-    }
-    if opened == 0 {
-        return Err("contacts_unreadable".into());
     }
     Ok(part)
 }
@@ -718,12 +752,33 @@ pub fn find_hex() -> Option<PathBuf> {
     dirs.into_iter().chain(["/opt/homebrew/bin".into(), "/usr/local/bin".into()]).map(|d| d.join("hex")).find(|p| p.is_file())
 }
 
-fn run_json(bin: &Path, args: &[&str]) -> Result<Value, String> {
-    let o = Command::new(bin).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().map_err(|e| format!("spawn:{:?}", e.kind()))?;
-    if !o.status.success() {
-        return Err("exit".into());
+/// The longest one git or hex command may take: the run holds the lock while it waits.
+const CHILD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The output of a command that ends well within `limit`. One that does not is killed with its children: `timeout`.
+fn output_within(cmd: &mut Command, limit: Duration) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let deadline = Instant::now() + limit;
+    let mut child = Kill::spawn(cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())).map_err(|e| format!("spawn:{:?}", e.kind()))?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let pipe = child.0.stdout.take();
+    std::thread::spawn(move || {
+        let mut buf = vec![];
+        let r = pipe.map(|mut p| p.read_to_end(&mut buf));
+        let _ = tx.send(matches!(r, Some(Ok(_))).then_some(buf));
+    });
+    let out = rx.recv_timeout(limit).map_err(|_| "timeout".to_string())?;
+    loop {
+        match child.0.try_wait() {
+            Ok(Some(s)) => return out.filter(|_| s.success()).ok_or_else(|| "exit".into()),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            _ => return Err("timeout".into()),
+        }
     }
-    serde_json::from_slice(&o.stdout).map_err(|_| "json".into())
+}
+
+fn run_json(bin: &Path, args: &[&str]) -> Result<Value, String> {
+    serde_json::from_slice(&output_within(Command::new(bin).args(args), CHILD_TIMEOUT)?).map_err(|_| "json".into())
 }
 
 // ---- the model step: OA through the shim ----
@@ -918,7 +973,8 @@ fn source(cache: &Path, name: &str, r: Result<Part, String>) -> (Part, String) {
     match r {
         Ok(p) => {
             let _ = write_private(&path, serde_json::to_string(&p).unwrap_or_default().as_bytes());
-            (p, "ok".into())
+            let state = if p.missed > 0 { format!("ok, but {} not readable: kept last", p.missed) } else { "ok".into() };
+            (p, state)
         }
         Err(e) => match read_json::<Part>(&path) {
             Some(p) => (p, format!("kept last ({e})")),
@@ -1049,6 +1105,27 @@ impl Done {
     }
 }
 
+/// The card after a run that wrote the graph, from its status: the new counts and what could not be read.
+pub fn done_text(st: &Value) -> String {
+    let n = |v: &Value| v.as_u64().unwrap_or(0);
+    let notes = &st["notes"];
+    let mut t = format!("History updated: {} entities, {} relations.", n(&st["after"]["entities"]), n(&st["after"]["relations"]));
+    if notes["unavailable"] == true {
+        t += " Your vault was not reachable, so notes kept their last facts.";
+    }
+    let missed = |k: u64, what: &str| format!(" {k} {what}{} could not be read and kept any facts from before.", if k == 1 { "" } else { "s" });
+    if n(&notes["failed"]) > 0 {
+        t += &missed(n(&notes["failed"]), "note");
+    }
+    if n(&st["hex"]["failed"]) > 0 {
+        t += &missed(n(&st["hex"]["failed"]), "meeting");
+    }
+    if notes["error"] == "oa_missing" || st["hex"]["error"] == "oa_missing" {
+        t += " Ontology Anything is not installed: run tools/history/setup.sh.";
+    }
+    t
+}
+
 /// A full run. Returns the status written to status.json.
 pub fn refresh(paths: &Paths, cfg: &Config, extract: &mut Extract) -> Result<Value, String> {
     let t0 = Instant::now();
@@ -1058,6 +1135,9 @@ pub fn refresh(paths: &Paths, cfg: &Config, extract: &mut Extract) -> Result<Val
     let Some(_lock) = lock(&paths.out.join(".refresh.lock")).map_err(|e| format!("lock:{:?}", e.kind()))? else {
         return Err("already_running".into());
     };
+    // A damaged forgotten.json stops the run before any work: a graph without it would bring forgotten people back.
+    let forgotten = || history::read_forgotten(&paths.out).map_err(|e| format!("forgotten:{:?}", e.kind()));
+    forgotten()?;
     let tmp = paths.cache.join("tmp");
     let mut parts = vec![];
     let mut sources = Map::new();
@@ -1065,7 +1145,7 @@ pub fn refresh(paths: &Paths, cfg: &Config, extract: &mut Extract) -> Result<Val
         sources.insert(name.into(), json!({"state": state, "items": p.items}));
         parts.push(p);
     };
-    add("git", source(&paths.cache, "git", git_part(&cfg.repos)), &mut parts);
+    add("git", source(&paths.cache, "git", git_part(&cfg.repos, read_json(&paths.cache.join("source-git.json")).as_ref())), &mut parts);
     let cal = paths.home.join("Library/Group Containers/group.com.apple.calendar/Calendar.sqlitedb");
     add("calendar", source(&paths.cache, "calendar", calendar_part(&cal, &tmp.join("cal"), |t| crate::proactive::local_offset_secs(t) as i64)), &mut parts);
     add("contacts", source(&paths.cache, "contacts", contacts_part(&paths.home.join("Library/Application Support/AddressBook"), &tmp.join("ab"))), &mut parts);
@@ -1080,7 +1160,13 @@ pub fn refresh(paths: &Paths, cfg: &Config, extract: &mut Extract) -> Result<Val
             // A meeting `show` fails on keeps its last result (H-14): unreadable, not deleted.
             let (texts, unreadable) = match (&listed, cfg.hex_model) {
                 (Ok(l), true) => {
-                    let (t, u) = hex_texts(l, |id| run_json(&hex, &["meetings", "show", id, "--json"]));
+                    // Once hex hangs, the rest of its meetings are not tried: each would wait as long.
+                    let mut hung = false;
+                    let (t, u) = hex_texts(l, |id| {
+                        let r = if hung { Err("timeout".into()) } else { run_json(&hex, &["meetings", "show", id, "--json"]) };
+                        hung |= r.as_ref().is_err_and(|e| e == "timeout");
+                        r
+                    });
                     (Some(t), u)
                 }
                 _ => (None, vec![]),
@@ -1102,18 +1188,16 @@ pub fn refresh(paths: &Paths, cfg: &Config, extract: &mut Extract) -> Result<Val
     let (mut g, held) = combine(parts);
     let before = counts(&g);
     let cleaned = cleanup(&mut g, &cfg.me);
-    let forgotten = apply_forgotten(&mut g, &history::read_forgotten(&paths.out));
+    let names = forgotten()?;
+    let forgotten = apply_forgotten(&mut g, &names);
     g.meta = json!({"contract": "robin-history/1", "built_by": format!("robin-history, ontology-anything {} (grounded_v17, strict)", OA_COMMIT.trim().chars().take(12).collect::<String>()), "schema": "history.schema.yaml"});
-    let mut by_reason: BTreeMap<String, usize> = BTreeMap::new();
-    for h in &held {
-        *by_reason.entry(h["reason"].as_str().unwrap_or("other").to_string()).or_default() += 1;
-    }
+    let held = history::held_file(held, &names);
     let finished = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let failed = notes.failed + hex_stats.as_ref().map_or(0, |h| h.failed);
     let status = json!({
         "started": iso(started), "finished": iso(finished), "started_unix": started, "ms": t0.elapsed().as_millis() as u64,
         "ok": failed == 0, "sources": sources, "notes": notes, "hex": hex_stats, "hex_model": cfg.hex_model,
-        "before": before, "after": counts(&g), "cleanup": cleaned, "forgotten": forgotten, "held": held.len(),
+        "before": before, "after": counts(&g), "cleanup": cleaned, "forgotten": forgotten, "held": held["count"],
     });
     // Outputs: the previous graph is kept, then each file is written whole and renamed in; graph.json last.
     let gp = paths.out.join("graph.json");
@@ -1121,7 +1205,7 @@ pub fn refresh(paths: &Paths, cfg: &Config, extract: &mut Extract) -> Result<Val
         write_private(&paths.out.join("graph.prev.json"), &prev).map_err(|e| format!("write:{:?}", e.kind()))?;
     }
     let w = |name: &str, bytes: &[u8]| write_private(&paths.out.join(name), bytes).map_err(|e| format!("write:{:?}", e.kind()));
-    w("held.json", serde_json::to_string_pretty(&json!({"count": held.len(), "by_reason": by_reason, "held": held})).unwrap_or_default().as_bytes())?;
+    w("held.json", serde_json::to_string_pretty(&held).unwrap_or_default().as_bytes())?;
     w("graph.mermaid", mermaid(&g).as_bytes())?;
     w("SUMMARY.md", summary(&status, &g).as_bytes())?;
     w("graph.json", serde_json::to_string_pretty(&g).unwrap_or_default().as_bytes())?;
@@ -1330,6 +1414,14 @@ mod tests {
     }
 
     #[test]
+    fn the_shim_passes_its_own_tests() {
+        // tools/history/test_shim.py: a fake Codex, no network and no model.
+        let t = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/history/test_shim.py");
+        let o = Command::new(find_python()).arg("-I").arg(t).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    #[test]
     fn exit_codes_tell_ok_partial_failed_and_busy_apart() {
         let codes: Vec<u8> = [Ok(json!({"ok": true})), Ok(json!({"ok": false})), Err("notes_cache:Other".to_string()), Err("already_running".to_string())]
             .iter()
@@ -1399,7 +1491,9 @@ mod tests {
         assert_eq!(r, vec![("a.md".to_string(), Err("oa_timeout".to_string()))]);
         let pid: i32 = fs::read_to_string(&pidf).unwrap().trim().parse().unwrap();
         assert!(gone(pid), "OA's own child is killed with it");
-        assert!(GROUPS.iter().all(|g| g.load(std::sync::atomic::Ordering::SeqCst) == 0), "no group left tracked");
+        // Other tests' children are tracked too, but only for a moment.
+        let none = || GROUPS.iter().all(|g| g.load(std::sync::atomic::Ordering::SeqCst) == 0);
+        assert!((0..100).any(|_| none() || { std::thread::sleep(Duration::from_millis(20)); false }), "no group left tracked");
     }
 
     #[test]
@@ -1412,6 +1506,8 @@ mod tests {
             assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
             let pid = libc::fork();
             if pid == 0 {
+                // Not the groups other tests are running.
+                GROUPS.iter().for_each(|g| g.store(0, std::sync::atomic::Ordering::SeqCst));
                 kill_children_on_signal();
                 let g = libc::fork();
                 if g == 0 {
@@ -1499,6 +1595,8 @@ mod tests {
         let log = "Souravdey777\tsd@x.com\t2026-12-16\nSourav Dey\tSD@x.com\t2026-12-18\nSouravdey777\tsd@x.com\t2026-12-19\nKapil Chauhan\tk@y.com\t2026-12-19\ndependabot[bot]\tb@gh\t2026-12-01\n";
         let (e, r) = git_authors("notchling", log);
         assert_eq!(e.len(), 2);
+        let (p, _) = git_authors("x", "Sarah Abbott\tsarah@robotics.example\t2026-12-01\nRenovate\trenovate-bot@x.com\t2026-12-01\nCI Bot\tci@x.com\t2026-12-01\n");
+        assert_eq!(p.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["Sarah Abbott"], "bot is a whole word, not in the domain");
         let s = e.iter().find(|e| e.name == "Sourav Dey").unwrap();
         assert_eq!(s.aliases, vec!["Souravdey777"]);
         let c = r.iter().find(|r| r.source_id == s.id).unwrap();
@@ -1516,7 +1614,8 @@ mod tests {
         gitp.graph.relations.extend(r);
         let mut card = Part::default();
         let mut p = structured("Person", "K. Chauhan", "macOS Contacts", "FN");
-        p.properties = props(json!({"email": "K@y.com", "role": "MD"}));
+        p.properties = props(json!({"email": "kc@home.com", "role": "MD"}));
+        p.aliases = vec!["K@y.com".into()];
         card.graph.entities.push(p);
         let notes = oa_part("obsidian/a.md", "# A\n\nKapil Chauhan works at Procys", &onto(&[("Person", "Kapil Chauhan"), ("Organisation", "Procys")]));
         // The same author in a second repo: the same id twice in one part.
@@ -1531,10 +1630,86 @@ mod tests {
         let k: Vec<&Entity> = g.entities.iter().filter(|e| e.kind == "Person").collect();
         assert_eq!(k.len(), 1, "{k:?}");
         assert_eq!(k[0].name, "Kapil Chauhan");
-        assert_eq!(k[0].properties["role"], "MD");
+        assert_eq!(k[0].properties["role"], "MD", "the card joined by its second address");
+        assert!([k[0].properties["email"].as_str().unwrap(), &k[0].aliases.join(" ")].join(" ").contains("kc@home.com"), "both addresses stay: {k:?}");
         assert!(g.relations.iter().all(|r| g.entities.iter().any(|e| e.id == r.source_id) && g.entities.iter().any(|e| e.id == r.target_id)));
         assert_eq!(g.relations.len(), 3);
         assert_eq!(g.relations.iter().filter(|r| r.kind == "COMMITS_TO").count(), 2, "one per repo");
+    }
+
+    #[test]
+    fn a_failing_git_or_contact_database_is_never_a_deletion() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("repos");
+        let run = |repo: &str, args: &[&str]| {
+            let o = Command::new("git").arg("-C").arg(root.join(repo)).args(["-c", "user.name=Asha Rao", "-c", "user.email=asha@x.com", "-c", "commit.gpgsign=false"]).args(args).output().unwrap();
+            assert!(o.status.success(), "{args:?}");
+        };
+        for r in ["a", "b"] {
+            fs::create_dir_all(root.join(r)).unwrap();
+            run(r, &["init", "-q"]);
+            run(r, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        }
+        let first = git_part(&root, None).unwrap();
+        assert_eq!((first.items, first.missed, first.graph.relations.len()), (2, 0, 2));
+        // One damaged repo keeps its last facts, and the other is still read.
+        fs::write(root.join("b/.git/HEAD"), "broken").unwrap();
+        run("a", &["commit", "-q", "--allow-empty", "-m", "two"]);
+        let p = git_part(&root, Some(&first)).unwrap();
+        assert_eq!((p.items, p.missed), (2, 1));
+        let commits = |p: &Part, r: &str| p.graph.relations.iter().find(|x| x.target_id == format!("Repo:{r}")).and_then(|x| x.properties["commits"].as_u64());
+        assert_eq!((commits(&p, "a"), commits(&p, "b")), (Some(2), Some(1)));
+        // Git fails on all of them: an error, so the whole source keeps its last result.
+        fs::write(root.join("a/.git/HEAD"), "broken").unwrap();
+        assert_eq!(git_part(&root, Some(&p)).unwrap_err(), "git_failed");
+
+        // Contacts: one of two databases is damaged.
+        let ab = d.path().join("ab");
+        fs::create_dir_all(ab.join("Sources/x")).unwrap();
+        let c = rusqlite::Connection::open(ab.join("Sources/x/AddressBook-v22.abcddb")).unwrap();
+        c.execute_batch(
+            "create table ZABCDRECORD (Z_PK integer, ZFIRSTNAME text, ZLASTNAME text, ZORGANIZATION text, ZJOBTITLE text);
+             create table ZABCDEMAILADDRESS (ZOWNER integer, ZADDRESS text);
+             insert into ZABCDRECORD values (1, 'Asha', 'Rao', null, null);",
+        )
+        .unwrap();
+        drop(c);
+        assert_eq!(contacts_part(&ab, &d.path().join("t1")).unwrap().items, 1, "a base database that does not exist is no error");
+        fs::write(ab.join("AddressBook-v22.abcddb"), "not a database").unwrap();
+        assert_eq!(contacts_part(&ab, &d.path().join("t2")).unwrap_err(), "contacts_query");
+    }
+
+    #[test]
+    fn a_command_that_hangs_is_killed_at_its_limit() {
+        let t = Instant::now();
+        assert_eq!(output_within(Command::new("/bin/sh").args(["-c", "sleep 60"]), Duration::from_millis(300)).unwrap_err(), "timeout");
+        assert_eq!(output_within(Command::new("/bin/sh").args(["-c", "exec >&-; sleep 60"]), Duration::from_millis(300)).unwrap_err(), "timeout");
+        assert!(t.elapsed() < Duration::from_secs(20));
+        // More than a pipe holds.
+        assert_eq!(output_within(Command::new("/bin/sh").args(["-c", "head -c 300000 /dev/zero"]), Duration::from_secs(20)).unwrap().len(), 300_000);
+    }
+
+    #[test]
+    fn a_refresh_stops_on_a_damaged_forgotten_list() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::for_home(d.path());
+        let cfg = Config { vault: d.path().join("vault"), repos: d.path().join("repos"), hex_model: false, me: Me::default() };
+        history::private_dir(&paths.out).unwrap();
+        fs::write(paths.out.join("forgotten.json"), r#"["akshay rao""#).unwrap();
+        // It stops before it reads a source.
+        assert_eq!(refresh(&paths, &cfg, &mut |_| unreachable!()).unwrap_err(), "forgotten:UnexpectedEof");
+        assert!(!paths.out.join("graph.json").exists());
+    }
+
+    #[test]
+    fn the_done_card_says_what_was_not_read() {
+        let d = tempfile::tempdir().unwrap();
+        let mut none = |n: &[(String, String)]| run_oa(Path::new("/nonexistent/oa"), &d.path().join("run"), &d.path().join("shim"), n, Duration::from_secs(1));
+        let (_, notes) = incremental(&d.path().join("cache"), "notes", "obsidian/", Some(vec![("a.md".into(), "Asha".into())]), &[], "s", &mut none).unwrap();
+        let t = done_text(&json!({"after": {"entities": 5, "relations": 2}, "notes": notes}));
+        assert_eq!(t, "History updated: 5 entities, 2 relations. 1 note could not be read and kept any facts from before. Ontology Anything is not installed: run tools/history/setup.sh.");
+        let t = done_text(&json!({"after": {"entities": 5, "relations": 2}, "notes": {"failed": 0, "unavailable": true}}));
+        assert!(t.ends_with("Your vault was not reachable, so notes kept their last facts."), "{t}");
     }
 
     #[test]

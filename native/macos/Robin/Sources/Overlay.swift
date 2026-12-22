@@ -533,6 +533,10 @@ struct ChoiceKeys {
         default: typed = true; return .none
         }
     }
+
+    /// Whether a click on a button that says yes counts. A new card can take the place of another one just as the user
+    /// clicks, so a click right after it appeared was meant for the old one. The no button always counts.
+    static func clickCounts(age: TimeInterval) -> Bool { age > 0.5 }
 }
 
 /// With `options` (a task's question, at most 4) each option is a button answered with `choice{ok:true, option}`.
@@ -587,13 +591,19 @@ final class ChoiceCard {
         let yt = String(yes.prefix(20)), nt = String(no.prefix(20))
         yesW = yt.isEmpty ? 0 : ChoiceButton.width(yt)
         noW = ChoiceButton.width(nt)
-        let yp = yt.isEmpty ? nil : buttonPanel(yt, primary: true) { [weak self] in self?.answer(id, true) }
+        let yp = yt.isEmpty ? nil : buttonPanel(yt, primary: true) { [weak self] in
+            guard let self, self.clickCounts() else { return }
+            self.answer(id, true)
+        }
         let np = buttonPanel(nt, primary: false) { [weak self] in self?.answer(id, false) }
         yesPanel = yp
         noPanel = np
         optionPanels = options.prefix(4).enumerated().map { i, o in
             let t = String(o.prefix(20))
-            return (buttonPanel(t, primary: i == 0) { [weak self] in self?.pick(id, i) }, ChoiceButton.width(t))
+            return (buttonPanel(t, primary: i == 0) { [weak self] in
+                guard let self, self.clickCounts() else { return }
+                self.pick(id, i)
+            }, ChoiceButton.width(t))
         }
         inputPanel = input ? inputField(id) : nil
         card.extraBottom = input ? 42 + inputH + 8 : 42
@@ -615,6 +625,8 @@ final class ChoiceCard {
             self.answer(id, false, why: "timeout")
         }
     }
+
+    private func clickCounts() -> Bool { ChoiceKeys.clickCounts(age: Date().timeIntervalSince(shownAt)) }
 
     /// The typed-answer field. It takes the keyboard only after the user clicks into it; Return sends the text.
     private func inputField(_ id: String) -> NSPanel {
@@ -718,9 +730,15 @@ final class ChoiceCard {
     /// robind restarted and knows no card: whatever is up goes, unanswered. True when it was one the user had asked for.
     func dismissAll() -> Bool {
         guard let id = currentId else { return false }
-        let asked = takesKeys
+        let asked = ChoiceCard.askedFor(id, keys: takesKeys, input: inputPanel != nil)
         dismiss(id: id)
         return asked
+    }
+
+    /// A card with keys or an answer field, or a click-only one that follows a request: a lesson's (`l`), forget a
+    /// contact (`cf`) or a topic (`tf`), pick a project or document (`ex.c`), cancel or start a job (`jb.c`, `jb.o`).
+    nonisolated static func askedFor(_ id: String, keys: Bool, input: Bool) -> Bool {
+        keys || input || ["l", "cf", "tf", "ex.c", "jb.c", "jb.o"].contains { id.hasPrefix($0) }
     }
 
     private func installKeys() {

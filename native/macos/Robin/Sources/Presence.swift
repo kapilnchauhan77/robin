@@ -31,6 +31,8 @@ final class PresenceMark {
     private var dragDownCount = 0
     private var dropArmed = false
     private var dropToken = 0
+    /// What the mark showed before "Got it".
+    private var beforeDrop = (state: "idle", label: "", wake: false)
     /// The screen the mark is on (the answer card goes there too).
     var currentScreen: NSScreen? { attached ?? NSScreen.main }
     /// `screen` as it is now, nil when unplugged. By display: after a change the old NSScreen keeps its old frame.
@@ -195,18 +197,31 @@ final class PresenceMark {
         guard let m = PresenceMark.dropPayload(pb) else { return false }
         log("dropped kind=\(m["kind"] as? String ?? "") count=\((m["paths"] as? [String])?.count ?? 1)")
         onDrop?(m)
+        if !(state == "heard" && currentLabel == "Got it") { beforeDrop = (state, currentLabel, wakeWindow) }
         apply(state: "heard", label: "Got it")
         dropToken += 1
         let tok = dropToken
-        // robind answers with its own presence. If it does not (older daemon), the mark goes away by itself.
+        // robind sends no presence for a drop: unless it sent one for something else, the mark goes back to what it was.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.dropToken == tok, self.state == "heard", self.currentLabel == "Got it" else { return }
-                self.apply(state: "idle", label: nil)
+                let b = self.beforeDrop
+                let (s, l) = PresenceMark.afterDrop(state: b.state, label: b.label, wake: b.wake, drawing: self.drawingLabel, paused: self.paused)
+                self.apply(state: s, label: l)
             }
         }
         disarmDrops()
         return true
+    }
+
+    /// What the mark shows once "Got it" is over, from what it showed before the drop.
+    nonisolated static func afterDrop(state: String, label: String, wake: Bool, drawing: String, paused: Bool) -> (String, String?) {
+        switch state {
+        case "idle", "drop": return ("idle", nil)
+        case "listening": return paused ? ("idle", nil) : (state, wake ? "Listening\u{2026}" : nil)
+        case "drawing": return (state, drawing)  // not the words heard back then
+        default: return (state, label)
+        }
     }
 
     /// Live transcript of the current utterance. Shown while listening, and only for words meant for Robin: the
@@ -240,6 +255,7 @@ final class PresenceMark {
     /// The error `label` is solved: the mark goes, unless it shows something else by now.
     func clearError(_ label: String) {
         if state == "error" && currentLabel == label { apply(state: "idle", label: nil) }
+        if beforeDrop.state == "error" && beforeDrop.label == label { beforeDrop.state = "idle" }
     }
 
     /// While drawing, the latest words heard show briefly, so people see Robin is listening. On this Mac only: the

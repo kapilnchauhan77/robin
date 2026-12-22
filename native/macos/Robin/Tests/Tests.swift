@@ -16,6 +16,10 @@ struct Tests {
     static func main() {
         shortcutsFollowTheLayout()
         approvalKeys()
+        approvalClicks()
+        askedForCards()
+        markAfterDrop()
+        escInRobinsField()
         lineBreaks()
         speechEnd()
         skillArguments()
@@ -67,6 +71,41 @@ struct Tests {
         check(Hands.lineBreak(role: nil, app: nil) == .maskShift, "unknown focus")
         check(Hands.lineBreak(role: "AXTextArea", app: "com.apple.Notes") == [], "a new line in Notes")
         check(Hands.lineBreak(role: "AXSearchField", app: "com.apple.Safari") == [], "a search")
+    }
+
+    static func approvalClicks() {
+        check(!ChoiceKeys.clickCounts(age: 0.3), "a click meant for the card before this one approves nothing")
+        check(ChoiceKeys.clickCounts(age: 0.8), "a click on the card the user sees")
+    }
+
+    static func askedForCards() {
+        check(ChoiceCard.askedFor("l4.q2", keys: false, input: true), "a lesson's question")
+        for id in ["l4.h2", "cf12", "tf3", "ex.c1", "jb.c2", "jb.o3"] { check(ChoiceCard.askedFor(id, keys: false, input: false), "\(id) was asked for") }
+        for id in ["p1", "n1", "amb1", "mon1", "gd1", "ag1"] { check(!ChoiceCard.askedFor(id, keys: false, input: false), "\(id) came unasked") }
+    }
+
+    static func markAfterDrop() {
+        func after(_ s: String, _ l: String = "", wake: Bool = false, paused: Bool = false) -> [String?] {
+            let (s, l) = PresenceMark.afterDrop(state: s, label: l, wake: wake, drawing: "Drawing", paused: paused)
+            return [s, l]
+        }
+        check(after("drawing", "\u{201C}words heard\u{201D}") == ["drawing", "Drawing"], "drawing goes on")
+        check(after("heard", "Paused") == ["heard", "Paused"], "a paused task still says so")
+        check(after("listening", wake: true) == ["listening", "Listening\u{2026}"], "the follow-up window stays open")
+        check(after("listening", paused: true) == ["idle", nil], "never listening while paused")
+        check(after("drop", "Drop here") == ["idle", nil], "nothing was on")
+    }
+
+    static func escInRobinsField() {
+        func key(_ code: UInt16, repeated: Bool = false, robins: Bool = false) -> NSEvent {
+            let c = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true)!
+            if repeated { c.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
+            if robins { c.setIntegerValueField(.eventSourceUserData, value: robinEventMarker) }
+            return NSEvent(cgEvent: c)!
+        }
+        check(UserInputMonitor.isUsersEsc(key(53)), "Esc in the answer field")
+        check(!UserInputMonitor.isUsersEsc(key(53, repeated: true)) && !UserInputMonitor.isUsersEsc(key(53, robins: true)), "a held Esc and Robin's own")
+        check(!UserInputMonitor.isUsersEsc(key(0)), "no other key typed there")
     }
 
     static func speechEnd() {

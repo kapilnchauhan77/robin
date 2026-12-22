@@ -1055,6 +1055,7 @@ async fn main() {
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let started = SystemTime::now();
     let (socket_arg, audit_arg) = parse_args()?;
     let default_dir = PathBuf::from(std::env::var_os("HOME").ok_or("HOME not set")?).join("Library/Application Support/Robin");
     let socket_path = socket_arg.clone().unwrap_or_else(|| default_dir.join("robind.sock"));
@@ -1345,6 +1346,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // When the app went away without stopping robind first, as in a crash.
     let mut app_gone: Option<SystemTime> = None;
     let mut app_pid: Option<i32> = None;
+    let mut connected = false;
     let mut pid_check_at: Option<f64> = None;
 
     // P0: the diagram controller runs as its own task. Its presence, actions and audit records come back here.
@@ -2028,7 +2030,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let now = now_ms();
                 if alone_at.is_some_and(|t| now + 0.5 >= t) {
                     eprintln!("robind: no app connected, exiting");
-                    app_gone = alone_since.map(|t| UNIX_EPOCH + Duration::from_millis(t as u64));
+                    let closed = alone_since.filter(|_| connected).map(|t| UNIX_EPOCH + Duration::from_millis(t as u64));
+                    app_gone = robind::relaunch::gone_when_alone(started, closed, app_pid.is_some_and(|p| !pid_gone(p)));
                     break;
                 }
                 if pid_check_at.is_some_and(|t| now + 0.5 >= t) {
@@ -2097,6 +2100,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         client = Some(Client { id, tx, reader, writer });
                         alone_since = None;
+                        connected = true;
                         app_pid = None;
                         pid_check_at = None;
                         // A new app numbers its utterances from the start: what the drawing heard so far goes now.
@@ -2763,7 +2767,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let _ = std::fs::remove_file(&socket_path);
     drop(lock);
     if let Some(t) = app_gone.filter(|_| home_run) {
-        robind::relaunch::reopen_after_crash(t).await;
+        robind::relaunch::reopen_after_crash(t, &lock_path).await;
     }
     Ok(())
 }

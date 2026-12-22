@@ -44,13 +44,30 @@ pub fn bundle_of(exe: &Path) -> Option<PathBuf> {
     (app.extension()? == "app" && exe.parent()?.ends_with("Contents/MacOS")).then(|| app.to_path_buf())
 }
 
-/// Waits for a crash report, then opens the app. Returns at once when robind does not run from an app.
-pub async fn reopen_after_crash(gone: SystemTime) {
+/// When the app went away, for a robind that stops because no app is connected: when the connection `closed`, or when
+/// robind `started` if no app ever connected (the app starts robind, so it crashed after that). None while the app runs.
+pub fn gone_when_alone(started: SystemTime, closed: Option<SystemTime>, app_runs: bool) -> Option<SystemTime> {
+    (!app_runs).then(|| closed.unwrap_or(started))
+}
+
+/// No other robind held the lock since this one: the file keeps the last holder's pid. Another one means that the user
+/// opened Robin again, and may have quit it since.
+fn last_holder(lock: &Path) -> bool {
+    std::fs::read_to_string(lock).is_ok_and(|t| t.trim() == std::process::id().to_string())
+}
+
+/// Waits for a crash report, then opens the app. Returns at once when robind does not run from an app, and as soon as
+/// another robind took `lock`.
+pub async fn reopen_after_crash(gone: SystemTime, lock: &Path) {
     let Some(app) = std::env::current_exe().ok().and_then(|e| bundle_of(&e)) else { return };
     let Some(home) = std::env::var_os("HOME") else { return };
     let dir = PathBuf::from(home).join("Library/Logs/DiagnosticReports");
     for _ in 0..REPORT_WAIT_S {
-        match crash_since(&dir, gone) {
+        let crash = crash_since(&dir, gone);
+        if !last_holder(lock) {
+            return;
+        }
+        match crash {
             Crash::None => tokio::time::sleep(Duration::from_secs(1)).await,
             Crash::Looping => {
                 eprintln!("robind: the app keeps crashing, not opening it again");
@@ -86,6 +103,27 @@ mod tests {
         report(d.path(), "Robin-3.ips", gone - s(90));
         report(d.path(), "Robin-4.ips", gone - s(120));
         assert_eq!(crash_since(d.path(), gone), Crash::Looping);
+    }
+
+    #[test]
+    fn a_robin_opened_again_by_the_user_is_not_opened_once_more() {
+        let d = tempfile::tempdir().unwrap();
+        let lock = d.path().join("robind.lock");
+        std::fs::write(&lock, format!("{}\n", std::process::id())).unwrap();
+        assert!(last_holder(&lock));
+        std::fs::write(&lock, "1\n").unwrap();
+        assert!(!last_holder(&lock));
+    }
+
+    #[test]
+    fn a_crash_before_the_first_connection_counts_and_a_running_app_is_not_gone() {
+        let d = tempfile::tempdir().unwrap();
+        let started = SystemTime::now();
+        let s = Duration::from_secs;
+        report(d.path(), "Robin-1.ips", started + s(15));
+        assert_eq!(crash_since(d.path(), gone_when_alone(started, None, false).unwrap()), Crash::Reopen);
+        assert_eq!(gone_when_alone(started, Some(started + s(20)), false), Some(started + s(20)));
+        assert_eq!(gone_when_alone(started, Some(started + s(20)), true), None);
     }
 
     #[test]

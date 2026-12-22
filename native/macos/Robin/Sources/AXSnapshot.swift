@@ -261,7 +261,10 @@ enum AXSnapshot {
                 "enabled": c.a.enabled, "focused": c.a.focused,
             ]
             if secure { row["secure"] = true }
-            else if textRoles.contains(c.a.role), let v = c.a.value { row["value"] = String(v.prefix(200)) }
+            else if textRoles.contains(c.a.role), let v = c.a.value {
+                row["value"] = String(v.prefix(200))
+                row["value_len"] = v.utf16.count  // the whole length: typing past the cut still shows
+            }
             if c.a.selected { row["selected"] = true }
             out.elements.append(row)
             out.entries[id] = AXEntry(el: c.el, role: c.a.role, secure: secure, frame: f)

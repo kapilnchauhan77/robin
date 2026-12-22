@@ -621,6 +621,15 @@ impl Engine {
                 || (crate::attention::is_correction(&r) && !crate::look::is_dismissal(&r) && self.task_recent(now, CORRECTION_MS));
             ok.then_some(r)
         });
+        // "Robin, never mind, open Notes": the request after the thank-you or dismissal counts.
+        let wake_rest = wake_rest.map(|c| {
+            let request = |r: &String| {
+                grammar::parse(r).is_some() || crate::teach::start(r).is_some() || crate::look::question(r).is_some()
+                    || (t.text.contains('?') && crate::look::question_shaped(r, true))
+                    || (r.split_whitespace().count() >= 3 && crate::hands::task_goal(r, true).is_some())
+            };
+            crate::look::after_dismissal(&c).filter(request).unwrap_or(c)
+        });
         // The window may open while the speaker is already talking (Robin answered mid-sentence): an utterance that
         // overlaps it counts as in it.
         let (open_now, talking_now) = (self.follow.is_open(now), self.follow.is_talking(now));
@@ -2106,6 +2115,21 @@ mod tests {
             let o = e.on_transcript(0.0, &tr(1, line, true, Some(0.0), 0.0));
             assert!(looks(&o).contains(&&Hook::Clear), "{line}");
             assert!(!states(&o).contains(&PresenceState::Error), "{line}");
+        }
+        // a request after the thank-you or dismissal runs; thanks for something is still only thanks
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "Robin, never mind, open Notes", true, Some(0.0), 0.0));
+        assert_eq!(actions(&o).len(), 1);
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "Robin, thanks. Now where is the save button?", true, Some(0.0), 0.0));
+        assert!(looks(&o).iter().any(|h| matches!(h, Hook::Ask { question: Some(q), .. } if q == "where is the save button")), "{o:?}");
+        let mut e = eng();
+        let o = e.on_transcript(0.0, &tr(1, "Robin, thanks, type hello world", true, Some(0.0), 0.0));
+        assert_eq!(goal(&o).as_deref(), Some("type hello world"));
+        for line in ["Robin, thanks for the help", "Robin, never mind what I said", "Robin, never mind, move on"] {
+            let mut e = eng();
+            let o = e.on_transcript(0.0, &tr(1, line, true, Some(0.0), 0.0));
+            assert!(looks(&o).contains(&&Hook::Clear) && goal(&o).is_none(), "{line}");
         }
         // a question to Robin starting with "has" asks
         let mut e = eng();

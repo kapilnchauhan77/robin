@@ -7,7 +7,7 @@
 //! word counts and timings. Every change is saved to ~/Robin/boards/<date-time>.excalidraw.
 pub mod board;
 pub mod graph;
-mod point;
+pub mod point;
 pub mod session;
 pub mod trigger;
 
@@ -17,6 +17,7 @@ use crate::audit;
 use crate::engine::Out;
 use crate::ipc::{Outgoing, PresenceState, Transcript};
 use board::{Board, BoardEvent};
+use point::Names;
 use graph::{parse_line, parse_op, Graph, Op};
 use serde_json::{json, Value};
 use session::{Event, LineBuf, Problem, Session};
@@ -126,8 +127,8 @@ pub struct Handle {
     pub active: Arc<AtomicBool>,
     /// The label the mark rests on while drawing ("Drawing…", or the hint).
     pub label: Arc<std::sync::Mutex<String>>,
-    /// The labels of the nodes on the board, so a request naming one goes to the drawing.
-    pub labels: Arc<std::sync::Mutex<Vec<String>>>,
+    /// The names on the board, so a request naming one goes to the drawing.
+    pub names: Arc<std::sync::Mutex<Names>>,
     pub task: JoinHandle<()>,
 }
 
@@ -135,8 +136,8 @@ impl Handle {
     pub fn resting_label(&self) -> String {
         self.label.lock().map(|l| l.clone()).unwrap_or_else(|_| DRAWING_LABEL.to_string())
     }
-    pub fn board_labels(&self) -> Vec<String> {
-        self.labels.lock().map(|l| l.clone()).unwrap_or_default()
+    pub fn board_names(&self) -> Names {
+        self.names.lock().map(|l| l.clone()).unwrap_or_default()
     }
 }
 
@@ -144,9 +145,9 @@ pub fn spawn(cfg: Config, out: UnboundedSender<Out>) -> Handle {
     let (tx, rx) = mpsc::unbounded_channel();
     let active = Arc::new(AtomicBool::new(false));
     let label = Arc::new(std::sync::Mutex::new(DRAWING_LABEL.to_string()));
-    let labels = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let task = tokio::spawn(run(cfg, rx, out, active.clone(), label.clone(), labels.clone()));
-    Handle { tx, active, label, labels, task }
+    let names = Arc::new(std::sync::Mutex::new(Names::default()));
+    let task = tokio::spawn(run(cfg, rx, out, active.clone(), label.clone(), names.clone()));
+    Handle { tx, active, label, names, task }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -797,7 +798,7 @@ struct Ctl {
     out: UnboundedSender<Out>,
     active: Arc<AtomicBool>,
     label: Arc<std::sync::Mutex<String>>,
-    labels: Arc<std::sync::Mutex<Vec<String>>>,
+    names: Arc<std::sync::Mutex<Names>>,
     sess_tx: UnboundedSender<(u64, Event)>,
     board_tx: mpsc::Sender<BoardEvent>,
     board: Option<Board>,
@@ -817,7 +818,7 @@ async fn run(
     out: UnboundedSender<Out>,
     active: Arc<AtomicBool>,
     label: Arc<std::sync::Mutex<String>>,
-    labels: Arc<std::sync::Mutex<Vec<String>>>,
+    names: Arc<std::sync::Mutex<Names>>,
 ) {
     let (sess_tx, mut sess_rx) = mpsc::unbounded_channel();
     let (board_tx, mut board_rx) = mpsc::channel(board::EVENTS_QUEUE);
@@ -835,7 +836,7 @@ async fn run(
         out,
         active,
         label,
-        labels,
+        names,
         sess_tx,
         board_tx,
         board: None,
@@ -1105,7 +1106,8 @@ impl Ctl {
             eprintln!("robind: [debug] request {text:?}");
         }
         st.last_speech = now_ms();
-        if let Some(ids) = point::asked(text, &st.graph.nodes) {
+        if let Some(ids) = point::asked(text, &Names::of(&st.graph)) {
+            let ids = ids.into_iter().map(|i| st.graph.nodes[i].id.clone()).collect();
             self.point_at(ids, speech_end);
             return;
         }
@@ -1256,8 +1258,8 @@ impl Ctl {
         let now = now_ms();
         self.active.store(false, Ordering::SeqCst);
         self.set_resting(DRAWING_LABEL);
-        if let Ok(mut l) = self.labels.lock() {
-            l.clear();
+        if let Ok(mut l) = self.names.lock() {
+            *l = Names::default();
         }
         if let Some(mut t) = st.turn.take() {
             t.failed = Some("stopped");
@@ -1316,8 +1318,8 @@ impl Ctl {
     fn push_graph(&mut self) {
         let Some(st) = &self.st else { return };
         self.save.graph = st.graph.to_json();
-        if let Ok(mut l) = self.labels.lock() {
-            *l = st.graph.nodes.iter().map(|n| n.label.clone()).collect();
+        if let Ok(mut l) = self.names.lock() {
+            *l = Names::of(&st.graph);
         }
         if let Some(b) = &self.board {
             b.broadcast(json!({"type": "graph", "rev": st.graph.rev, "graph": self.save.graph}).to_string(), true);
@@ -1340,7 +1342,8 @@ impl Ctl {
         // The ring follows what is being explained, on every partial text: no model turn could keep up.
         if !robin && st.pointed_text != t.text {
             st.pointed_text.clone_from(&t.text);
-            if let Some(id) = point::talked_about(&t.text, &st.graph.nodes) {
+            if let Some(id) = point::talked_about(&t.text, &Names::of(&st.graph)) {
+                let id = st.graph.nodes[id].id.clone();
                 self.ring(&id, false);
             }
         }
@@ -1685,8 +1688,8 @@ impl Ctl {
             return;
         }
         self.st = None;
-        if let Ok(mut l) = self.labels.lock() {
-            l.clear();
+        if let Ok(mut l) = self.names.lock() {
+            *l = Names::default();
         }
         if let Some(b) = &self.board {
             b.clear_sticky();
@@ -2180,7 +2183,7 @@ mod tests {
         let cfg = Config { claude: None, codex: None, model: "haiku".into(), boards_dir: std::env::temp_dir(), assets: None, no_open: true };
         let c = Ctl {
             cfg, out, active: Arc::new(AtomicBool::new(false)), label: Arc::new(std::sync::Mutex::new(String::new())),
-            labels: Arc::new(std::sync::Mutex::new(vec![])), sess_tx, board_tx, board: None, st: None, save: Saver::default(), saver,
+            names: Arc::new(std::sync::Mutex::new(Names::default())), sess_tx, board_tx, board: None, st: None, save: Saver::default(), saver,
             opened_tx, next_sid: 0, idle_at: None, cwd: std::env::temp_dir(), codex_off_until: 0.0,
         };
         (c, seen)

@@ -2436,7 +2436,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     eprintln!("robind: transcript utt={} words={} final=true", t.utterance, t.text.split_whitespace().count());
                                 }
                                 engine.set_drawing(dg.active.load(std::sync::atomic::Ordering::SeqCst));
-                                engine.set_board_labels(&dg.board_labels());
+                                engine.set_board(&dg.board_names());
                                 // An answer that just went out opens the conversation before this text is judged.
                                 let answered = b.look.take_answered();
                                 engine.set_look_busy(now, b.look.busy(), answered);

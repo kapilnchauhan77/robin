@@ -4,6 +4,7 @@
 use crate::apps::{normalize, AppIndex};
 use crate::attention::{find_wake, tells_about_robin, Follow, FOLLOW_MS};
 use crate::audit::{self, Timing};
+use crate::diagram::point::{self, Names};
 use crate::grammar::{self, Resolved};
 use crate::ipc::{Action, Outgoing, PresenceState, Transcript};
 use crate::safety::{self, Risk};
@@ -148,7 +149,9 @@ pub struct Engine {
     look_busy: bool,
     /// Diagram mode is on (set by the caller): what is said to Robin that is not a command goes to the drawing.
     drawing: bool,
-    /// The labels on the board while drawing, normalised (set by the caller).
+    /// The names on the board while drawing (set by the caller).
+    board: Names,
+    /// The same, normalised.
     board_labels: Vec<String>,
     /// What the running task is doing (set by the caller from hands.rs).
     hands: crate::hands::Mode,
@@ -357,10 +360,20 @@ fn has_words(hay: &str, needle: &str) -> bool {
     format!(" {hay} ").contains(&format!(" {needle} "))
 }
 
-/// `cmd`: normalised words after the wake word. `labels`: the board's labels, normalised.
-fn board_intent(cmd: &str, labels: &[String]) -> Option<BoardIntent> {
+/// `cmd` asks to point at shapes on the board, each clearly named. With a word for a thing on the screen in it ("where is
+/// the login screen") only whole labels count.
+fn points_at_shapes(cmd: &str, board: &Names) -> bool {
+    let ui = cmd.split_whitespace().any(|w| UI_NOUNS.contains(&w) || matches!(w, "screen" | "page"));
+    if ui { point::asked_whole(cmd, board) } else { point::asked(cmd, board).is_some() }
+}
+
+/// `cmd`: normalised words after the wake word. `labels`: the names on the board, normalised.
+fn board_intent(cmd: &str, board: &Names, labels: &[String]) -> Option<BoardIntent> {
     if crate::diagram::trigger::is_board_clear(cmd) {
         return Some(BoardIntent::Clear);
+    }
+    if points_at_shapes(cmd, board) {
+        return Some(BoardIntent::Draw);
     }
     let c = strip_lead(cmd);
     // "Point at the gateway", "where is the orders database": about the board when they name a shape on it.
@@ -476,7 +489,7 @@ impl Engine {
         Self {
             index, utt: None, max_utt: None, follow: Follow::default(), idle_at: None, pending: HashMap::new(),
             finished: Vec::new(), next_id: 0, wake_follow_until: None, look_busy: false, drawing: false,
-            board_labels: Vec::new(), talk_chain: 0, hands: crate::hands::Mode::Idle, waiting_since: None, opened_at: None,
+            board: Names::default(), board_labels: Vec::new(), talk_chain: 0, hands: crate::hands::Mode::Idle, waiting_since: None, opened_at: None,
             notify_follow: None, guide: crate::guide::Mode::Idle, teach: crate::teach::Mode::Idle, tour: false, jobs_on: false, projects: vec![], known_names: vec![], history_names: vec![], last_task_end: None, dismissed: false, front_chat: false,
             echo_utts: vec![], spoken: None,
         }
@@ -564,9 +577,12 @@ impl Engine {
         self.drawing = on;
     }
 
-    /// The labels on the board (any case): a request naming one is about the board.
-    pub fn set_board_labels(&mut self, labels: &[String]) {
-        self.board_labels = labels.iter().map(|l| normalize(l)).filter(|l| !l.is_empty()).collect();
+    /// The names on the board: a request naming one is about the board.
+    pub fn set_board(&mut self, names: &Names) {
+        if *names != self.board {
+            self.board = names.clone();
+            self.board_labels = names.shapes.iter().chain(&names.others).map(|l| normalize(l)).filter(|l| !l.is_empty()).collect();
+        }
     }
 
     /// The engine ran a command (or a diagram command) for utterance `utt`.
@@ -766,7 +782,12 @@ impl Engine {
             c
         };
         let named_window = wake_rest.is_none() && self.utt.as_ref().is_some_and(|u| u.wake_follow);
-        let (wake_rest, norm) = (wake_rest.map(after), if named_window { after(norm) } else { norm });
+        // Said another way than it is known by: an order to point the recogniser misheard, or a mark to put on the screen.
+        let meant = |c: String| {
+            let other = if self.drawing { point::misheard(&c, &self.board) } else { crate::diagram::trigger::screen_mark(&c) };
+            other.unwrap_or(c)
+        };
+        let (wake_rest, norm) = (wake_rest.map(after).map(meant), if named_window { after(norm) } else { norm });
         // The window may open while the speaker is already talking (Robin answered mid-sentence): an utterance that
         // overlaps it counts as in it.
         let (open_now, talking_now) = (self.follow.is_open(now), self.follow.is_talking(now));
@@ -794,7 +815,7 @@ impl Engine {
             let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
             let addressed = wake_rest.is_some() || u.wake_follow;
             let own = crate::diagram::trigger::parse(&cmd).is_some() || is_restart(&cmd) || stops_drawing(&cmd);
-            match (self.drawing && addressed && !own && !u.acted).then(|| board_intent(&cmd, &self.board_labels)).flatten() {
+            match (self.drawing && addressed && !own && !u.acted).then(|| board_intent(&cmd, &self.board, &self.board_labels)).flatten() {
                 Some(BoardIntent::Draw) if grammar::parse(&cmd).and_then(|p| grammar::resolve(&p, &mut self.index)).is_some_and(|r| r.is_exact()) => None,
                 b => b,
             }
@@ -1303,7 +1324,12 @@ impl Engine {
             {
                 // In the follow-up window without the wake word, only an order with a drawing verb counts.
                 let addressed = woke || u.wake_follow;
-                let text = if addressed { Some(cmd) } else { talk_request(&cmd, &self.board_labels).filter(|_| !late_talk) };
+                let text = if addressed {
+                    Some(cmd)
+                } else {
+                    // "Now point at the database", right after an order.
+                    talk_request(&cmd, &self.board_labels).or_else(|| points_at_shapes(&cmd, &self.board).then_some(cmd)).filter(|_| !late_talk)
+                };
                 if text.is_some() {
                     u.acted = true;
                     talk_req = !addressed;
@@ -1793,6 +1819,10 @@ mod tests {
 
     fn tr(u: i64, text: &str, fin: bool, se: Option<f64>, heard: f64) -> Transcript {
         Transcript { utterance: u, text: text.into(), is_final: fin, t_speech_end: se, t_heard: heard, speaking: false }
+    }
+
+    fn names(shapes: &[&str]) -> Names {
+        Names { shapes: shapes.iter().map(|s| s.to_string()).collect(), others: vec![] }
     }
 
     fn actions(o: &[Out]) -> Vec<&Outgoing> {
@@ -3041,9 +3071,109 @@ mod tests {
         ] {
             let mut e = eng();
             e.set_drawing(true);
-            e.set_board_labels(&["API Gateway".into(), "Orders Database".into(), "Login Page".into()]);
+            e.set_board(&names(&["API Gateway", "Orders Database", "Login Page"]));
             let o = e.on_transcript(0.0, &tr(1, text, true, Some(0.0), 0.0));
             assert_eq!((requests(&o).len() == 1, asks(&o)), (board, !board), "{text} {o:?}");
+        }
+    }
+
+    /// A final while drawing, with `labels` on the board: where it went.
+    fn routed(labels: &[&str], text: &str) -> (Vec<String>, bool) {
+        let mut e = eng();
+        e.set_drawing(true);
+        e.set_board(&names(labels));
+        let o = e.on_transcript(0.0, &tr(1, text, true, Some(0.0), 0.0));
+        (requests(&o), looks(&o).iter().any(|h| matches!(h, crate::look::Hook::Ask { question: Some(_), .. })))
+    }
+
+    #[test]
+    fn pointing_at_a_shape_the_words_name_goes_to_the_board() {
+        let board = ["Login Page", "Home Screen", "API Gateway", "Orders Database", "Payment Link"];
+        for text in [
+            // a whole label, though it says page, screen or link
+            "Robin, point at the login page.", "Robin, where is the home screen?", "Robin, where's the payment link?",
+            // one word or a plural is enough for every way to ask
+            "Robin, show me the gateway.", "Robin, find the gateway.", "Robin, point at the databases.", "Robin, circle the gateway.",
+        ] {
+            let (asked, look) = routed(&board, text);
+            assert_eq!((asked.len(), look), (1, false), "{text}");
+        }
+        // one word of a label next to a word for the screen stays a question about the screen
+        for text in ["Robin, where is the login screen?", "Robin, show me the home button."] {
+            assert_eq!(routed(&board, text), (vec![], true), "{text}");
+        }
+    }
+
+    #[test]
+    fn misheard_pointing_counts_only_when_it_names_one_shape() {
+        let board = ["Payment Gateway", "Order Service", "Job Queue", "Audit Service"];
+        for (text, to) in [
+            ("Robin going to the payment gateway", "payment gateway"), ("Robin going at the queue", "queue"),
+            ("Robin coins at the payment gateway", "payment gateway"), ("Robin coins to the queue", "queue"),
+            ("Robin, I like the order service.", "order service"), ("Robin, point of the payment gateway.", "payment gateway"),
+            ("Robin pointed the queue", "queue"), ("Robin pointed at the queue", "queue"), ("Robin pointed to the queue", "queue"),
+            ("Robin, find out the payment gateway.", "payment gateway"),
+        ] {
+            assert_eq!(routed(&board, text), (vec![format!("point at the {to}")], false), "{text}");
+        }
+        // two shapes, or none: the words are left as they were said
+        assert_eq!(routed(&board, "Robin, I like the service.").0, ["i like the service"]);
+        assert_eq!(routed(&board, "Robin, going to the shop.").0, ["going to the shop"]);
+        // real verbs, and words not said to Robin
+        assert_eq!(routed(&board, "Robin, connect the queue to the order service.").0, ["connect the queue to the order service"]);
+        for text in ["I like the payment gateway.", "Going to the queue."] {
+            assert_eq!(routed(&board, text), (vec![], false), "{text}");
+        }
+    }
+
+    #[test]
+    fn in_the_follow_up_window_pointing_needs_no_wake_word() {
+        let mut e = eng();
+        e.set_drawing(true);
+        e.set_board(&names(&["API Gateway", "Orders Database"]));
+        e.on_transcript(0.0, &tr(1, "Robin, point at the gateway.", true, Some(0.0), 0.0));
+        let o = e.on_transcript(3000.0, &tr(2, "Now point at the database.", true, Some(2900.0), 3000.0));
+        assert_eq!(requests(&o).len(), 1, "{o:?}");
+        let o = e.on_transcript(4000.0, &tr(3, "Point at the door.", true, Some(3900.0), 4000.0));
+        assert!(requests(&o).is_empty());
+        let o = e.on_transcript(60_000.0, &tr(4, "Now point at the database.", true, Some(59_900.0), 60_000.0));
+        assert!(requests(&o).is_empty(), "the window closed");
+    }
+
+    #[test]
+    fn talk_of_finishing_the_diagram_does_not_stop_it() {
+        use crate::diagram::DiagramCmd;
+        let mut e = eng();
+        e.set_drawing(true);
+        for (n, text) in [(1, "Okay, let's finish the diagram."), (2, "Let's finish drawing.")] {
+            let o = e.on_transcript(n as f64 * 1000.0, &tr(n, text, true, Some(n as f64 * 1000.0), n as f64 * 1000.0));
+            assert!(!o.iter().any(|x| matches!(x, Out::Diagram(_))), "{text}");
+        }
+        let o = e.on_transcript(30_000.0, &tr(3, "Robin, let's start over.", true, Some(30_000.0), 30_000.0));
+        assert!(o.contains(&Out::Diagram(DiagramCmd::Clear)));
+        let o = e.on_transcript(60_000.0, &tr(4, "Robin, let's finish the diagram.", true, Some(60_000.0), 60_000.0));
+        assert!(o.contains(&Out::Diagram(DiagramCmd::Stop)));
+    }
+
+    #[test]
+    fn marks_on_the_screen_and_figures_of_speech_open_no_board() {
+        use crate::look::Hook;
+        for (text, question) in [
+            ("Robin, draw a circle around the save button.", Some("circle the save button")),
+            ("Robin, draw an arrow to the export menu.", Some("highlight the export menu")),
+            ("Robin, draw attention to the deadline in this email.", Some("highlight the deadline in this email")),
+            ("Robin, draw a conclusion from this chart.", None), ("Robin, draw the line somewhere.", None), ("Robin, I draw a blank.", None),
+        ] {
+            let o = eng().on_transcript(0.0, &tr(1, text, true, Some(0.0), 0.0));
+            assert!(requests(&o).is_empty() && !o.iter().any(|x| matches!(x, Out::Diagram(_))), "{text}: {o:?}");
+            if let Some(q) = question {
+                assert!(looks(&o).iter().any(|h| matches!(h, Hook::Ask { question: Some(x), .. } if x == q)), "{text}: {o:?}");
+            }
+        }
+        // a shape to draw is still a drawing, also one with a line in it
+        for text in ["Robin, draw a circle.", "Robin, draw a box for payments.", "Robin, draw a line from login to home."] {
+            let o = eng().on_transcript(0.0, &tr(1, text, true, Some(0.0), 0.0));
+            assert_eq!(requests(&o).len(), 1, "{text}");
         }
     }
 
@@ -3119,7 +3249,7 @@ mod tests {
         let o = e.on_transcript(400.0, &tr(1, "Robin, open Payments.", true, Some(300.0), 400.0));
         assert_eq!(actions(&o).len(), 1);
         e.set_drawing(true);
-        e.set_board_labels(&["Payments".into(), "Calculator".into(), "Orders DB".into()]);
+        e.set_board(&names(&["Payments", "Calculator", "Orders DB"]));
         // a fuzzy app name that names a shape on the board: the drawing
         let o = e.on_transcript(20_000.0, &tr(2, "Robin, open Payments.", true, Some(19_900.0), 20_000.0));
         assert!(actions(&o).is_empty(), "{o:?}");
@@ -3164,7 +3294,7 @@ mod tests {
     fn highlighting_a_thing_not_on_the_board_is_a_screen_question() {
         let mut e = eng();
         e.set_drawing(true);
-        e.set_board_labels(&["Postgres Database".into(), "Our API".into()]);
+        e.set_board(&names(&["Postgres Database", "Our API"]));
         let o = e.on_transcript(1000.0, &tr(1, "Robin, highlight the database.", true, Some(900.0), 1000.0));
         assert_eq!(requests(&o), vec!["highlight the database"]);
         let o = e.on_transcript(20_000.0, &tr(2, "Robin, highlight the export button.", true, Some(19_900.0), 20_000.0));
@@ -3174,7 +3304,7 @@ mod tests {
         let o = e.on_transcript(40_000.0, &tr(3, "Robin, highlight our menu.", true, Some(39_900.0), 40_000.0));
         assert!(requests(&o).is_empty());
         // a control on the screen whose name shares a word with a box: the screen
-        e.set_board_labels(&["Login Page".into(), "HR Sends Welcome Email".into()]);
+        e.set_board(&names(&["Login Page", "HR Sends Welcome Email"]));
         for (n, t) in [(4, "Robin, highlight the login button."), (5, "Robin, circle the email field.")] {
             let o = e.on_transcript(60_000.0 + n as f64 * 20_000.0, &tr(n, t, true, Some(59_900.0 + n as f64 * 20_000.0), 60_000.0 + n as f64 * 20_000.0));
             assert!(requests(&o).is_empty(), "{t}");

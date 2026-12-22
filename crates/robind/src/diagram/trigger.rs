@@ -38,12 +38,14 @@ const NO_TOPIC: &[&str] = &["this", "that", "it", "mode", "the board", "board"];
 const START_TOPIC_BARE: &[&str] = &["start drawing", "diagram"];
 const TOPIC_PREP: &[&str] = &["of", "about", "for", "on"];
 
-fn strip_fillers(norm: &str) -> Vec<&str> {
+/// `lets`: "let's" is a filler too. Not for words that may be said to the room: there "let's finish the diagram" means
+/// complete it.
+fn strip_fillers(norm: &str, lets: bool) -> Vec<&str> {
     let mut w: Vec<&str> = norm.split_whitespace().collect();
     loop {
         let before = w.len();
-        for pre in [&["please"][..], &["can", "you"], &["could", "you"], &["would", "you"], &["now"], &["ok"], &["okay"], &["lets"], &["let", "us"]] {
-            if w.starts_with(pre) {
+        for pre in [&["lets"][..], &["let", "us"], &["please"], &["can", "you"], &["could", "you"], &["would", "you"], &["now"], &["ok"], &["okay"]] {
+            if w.starts_with(pre) && (lets || !pre[0].starts_with("let")) {
                 w.drain(..pre.len());
             }
         }
@@ -87,7 +89,7 @@ fn topic(w: &[&str]) -> Option<Option<String>> {
 }
 
 pub fn parse(norm: &str) -> Option<DiagramCmd> {
-    let mut w = strip_fillers(norm);
+    let mut w = strip_fillers(norm, true);
     // The recogniser often writes "Robin, start a diagram" as "Robin started a diagram" (and "stopped drawing").
     // Only the exact phrases count: a past-tense verb never carries a topic ("Robin started drawing the new flow
     // yesterday" is talk about Robin).
@@ -119,11 +121,39 @@ pub fn parse(norm: &str) -> Option<DiagramCmd> {
 
 /// Outside drawing mode, "Robin, draw the checkout flow": what to draw at once when the board opens.
 pub fn first_order(norm: &str) -> Option<String> {
-    let w = strip_fillers(norm);
+    let w = strip_fillers(norm, true);
     // "Draw up a contract", "draw on the budget": not a picture. "Draw this box bigger" is about a board.
     let ok = matches!(w.first(), Some(&"draw" | &"sketch"))
         && w.get(1).is_some_and(|x| !["up", "on", "upon", "from", "down", "back", "near", "this", "that", "it"].contains(x));
-    ok.then(|| w.join(" "))
+    // "Draw a conclusion", "draw the line": figures of speech.
+    let saying = w.iter().skip(1).find(|x| !["a", "an", "the", "some", "any", "your"].contains(x)).is_some_and(|x| SAYINGS.contains(x))
+        || w.starts_with(&["draw", "the", "line"]);
+    (ok && !saying && screen_mark(norm).is_none()).then(|| w.join(" "))
+}
+
+/// Things people draw that are not pictures.
+const SAYINGS: &[&str] = &[
+    "attention", "conclusion", "conclusions", "blank", "inspiration", "comparison", "comparisons", "parallel", "parallels", "distinction",
+    "distinctions", "lots", "breath", "blood",
+];
+
+/// Outside drawing mode, a mark asked for on the screen ("draw a circle around the save button", "draw attention to the
+/// deadline"), as the request Look knows ("circle the save button").
+pub fn screen_mark(norm: &str) -> Option<String> {
+    // What is drawn, the words that put it on a thing, and Look's verb for it.
+    const MARKS: &[(&[&str], &[&str], &str)] = &[
+        (&["circle", "ring"], &["around"], "circle"), (&["box", "square", "rectangle"], &["around"], "highlight"),
+        (&["arrow"], &["at", "to", "pointing at", "pointing to"], "highlight"), (&["line"], &["under", "around"], "highlight"),
+        (&["attention"], &["to"], "highlight"),
+    ];
+    let s = strip_fillers(norm, true).join(" ");
+    let c = s.strip_prefix("draw ")?;
+    let c = ["a ", "an ", "the "].iter().find_map(|p| c.strip_prefix(p)).unwrap_or(c);
+    MARKS.iter().find_map(|(marks, places, verb)| {
+        let c = marks.iter().find_map(|m| c.strip_prefix(m)?.strip_prefix(' '))?;
+        let what = places.iter().find_map(|p| c.strip_prefix(p)?.strip_prefix(' '))?;
+        Some(format!("{verb} {what}"))
+    })
 }
 
 /// Ways out of drawing mode besides STOP: "get out of drawing mode", "exit drawing", "turn off drawing mode", "we're
@@ -138,7 +168,7 @@ pub fn is_exit(norm: &str) -> bool {
         "drawing", "drawing mode", "the drawing", "the drawing mode", "a drawing mode", "draw mode", "the draw mode",
         "diagram", "the diagram", "diagram mode", "the diagram mode", "diagramming", "the board", "board",
     ];
-    let s = strip_fillers(norm).join(" ");
+    let s = strip_fillers(norm, false).join(" ");
     if STOP.contains(&s.as_str()) || matches!(s.as_str(), "drawing mode off" | "drawing off" | "no more drawing") {
         return true;
     }
@@ -147,7 +177,7 @@ pub fn is_exit(norm: &str) -> bool {
 
 /// While drawing: words that clear the board ("Robin, clear the board", "Robin, clear it", "Robin, clear").
 pub fn is_board_clear(norm: &str) -> bool {
-    let s = strip_fillers(norm).join(" ");
+    let s = strip_fillers(norm, true).join(" ");
     matches!(
         s.as_str(),
         "clear" | "clear it" | "clear the board" | "clear board" | "clear the diagram" | "clear everything" | "clear all"

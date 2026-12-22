@@ -58,7 +58,16 @@ fn import(args: &[String], db: &std::path::Path) {
     } else {
         None
     };
-    let existing = mem.as_ref().map(|m| m.timeline_since(0).unwrap_or_default()).unwrap_or_default();
+    // Without the rows already there a real import would write them all again.
+    let existing = match mem.as_ref().map(|m| m.timeline_since(0)) {
+        None => vec![],
+        Some(Ok(rows)) => rows,
+        Some(Err(e)) if dry => {
+            eprintln!("robin-usage: timeline not read for dedup ({e}); counting as empty");
+            vec![]
+        }
+        Some(Err(e)) => die(&format!("timeline not read ({e}). Nothing was written")),
+    };
     let rows = new_rows(&sw, &bundle_of, &existing);
     let kinds = count_by_kind(&rows);
     let total_after: Vec<_> = existing.iter().cloned().chain(rows.iter().cloned()).collect();

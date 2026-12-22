@@ -705,6 +705,11 @@ impl Look {
         self.idx(id).is_some()
     }
 
+    /// The question still waits for this model answer (the daemon aborts a turn nobody waits for).
+    pub fn wants(&self, id: &str, attempt: u32) -> bool {
+        self.reqs.iter().any(|r| r.id == id && r.attempt == attempt && r.say.is_none() && r.error.is_none())
+    }
+
     fn new_req(&mut self, now: f64, utt: i64, question: String, confirmed: bool, speech_end: Option<f64>, out: &mut Vec<Out>) {
         self.next += 1;
         let id = format!("l{}", self.next);
@@ -1253,7 +1258,9 @@ mod tests {
         l.on_first_token(5300.0, &id, 1);
         let o = l.on_marks(5400.0, &id, 1, "[{\"kind\":\"circle\",\"x\":100,\"y\":50,\"w\":20,\"h\":10}]");
         assert!(matches!(sends(&o)[0], Outgoing::Ink { marks, .. } if marks.len() == 1 && marks[0].x == 100.0));
+        assert!(l.wants(&id, 1), "the marks are up, the answer is still coming");
         let o = l.on_model_done(5600.0, &id, 1, Ok(ANSWER.into()));
+        assert!(!l.wants(&id, 1));
         assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Card { text, error: false, .. } if text == "Here.")));
         assert!(audits(&o).is_empty(), "waits for ink_shown");
         let o = l.on_ink_shown(5700.0, &id, 5500.0, 1);

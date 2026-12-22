@@ -5,6 +5,7 @@
 //! The model gets no tools: every tool feature is off, sandbox read-only, approvals never, and a turn that starts any
 //! item other than a message or reasoning is interrupted and fails. Server requests (approvals, tool calls) are refused.
 //! Nothing content-bearing is logged: errors are short codes.
+use crate::agents::Group;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -54,8 +55,17 @@ const RPC_WAIT: Duration = Duration::from_secs(5);
 const START_WAIT: Duration = Duration::from_secs(4);
 /// Opening a conversation: waiting for a start in progress, the start, then `thread/start`.
 const OPEN_WAIT: Duration = Duration::from_secs(6);
-/// After a turn fails on the sign-in, new conversations use Claude for this many times the minimum backoff (5 min).
-const AUTH_BACKOFF_FACTOR: u32 = 300;
+/// After a turn fails on the sign-in or the usage limit, new conversations use Claude for this many times the minimum
+/// backoff (5 min).
+const PAUSE_FACTOR: u32 = 300;
+/// The same after a turn that gave no text in time (1 min).
+const STALL_PAUSE_FACTOR: u32 = 60;
+/// How long a turn may run before its first text. Well above the slowest measured warm turn (3.9 s at low effort),
+/// and short enough that Claude can still answer within the caller's timeout. Turn and item events arrive at once
+/// even when the model is stuck, so they do not count.
+const FIRST_TEXT_WAIT: Duration = Duration::from_secs(10);
+/// The same for a turn that asks for more than low effort (lessons, the Hands strong tier): it thinks longer first.
+const FIRST_TEXT_WAIT_MORE: Duration = Duration::from_secs(20);
 /// An ended ephemeral thread stays loaded in the app-server (`thread/unsubscribe` does not unload it; measured on
 /// 0.179). New conversations go to a fresh process after this many, and the old one exits when its last thread ends,
 /// so no ended conversation stays in memory for long.
@@ -173,6 +183,8 @@ pub fn launcher(bin: PathBuf, home: PathBuf) -> Launch {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            // Its own group: `codex` starts the server as a child, and both must stop together (`Conn::_group`).
+            .process_group(0)
             .kill_on_drop(true);
         // SAFETY: umask is async-signal-safe and touches only the child's own state.
         unsafe {
@@ -192,6 +204,8 @@ pub fn launcher(bin: PathBuf, home: PathBuf) -> Launch {
 /// holder (Robin's current connection, or an open thread) lets go.
 struct Conn {
     out: mpsc::UnboundedSender<String>,
+    /// Kills the process and everything it started. Dropped before `_child`, while the group's id is still taken.
+    _group: Group,
     _child: Option<Child>,
     /// Threads started on this process.
     started: AtomicU64,
@@ -316,7 +330,11 @@ struct St {
     /// Failed starts and deaths since the last good turn: the backoff doubles with each.
     fails: u32,
     retry_at: Option<Instant>,
+    /// Set by a turn that failed on the sign-in, the usage limit or a stall: until then open threads would fail too.
+    paused_until: Option<Instant>,
     last_err: String,
+    /// The user was told (or is about to be) that the sign-ins split: once per run.
+    split_told: bool,
     launches: u32,
 }
 
@@ -343,7 +361,7 @@ impl Codex {
     }
 
     pub fn with_backoff(launch: Launch, cwd: PathBuf, model: &str, effort: &str, backoff_min: Duration) -> Codex {
-        let st = St { conn: None, fails: 0, retry_at: None, last_err: String::new(), launches: 0 };
+        let st = St { conn: None, fails: 0, retry_at: None, paused_until: None, last_err: String::new(), split_told: false, launches: 0 };
         let inner = Inner {
             launch, cwd, model: model.into(), effort: effort.into(), backoff_min, st: Mutex::new(st), starting: tokio::sync::Mutex::new(()),
         };
@@ -427,8 +445,9 @@ impl Codex {
         self.st().launches += 1;
         let (mut wr, rd, child) = (self.inner.launch)()?;
         let (out, mut orx) = mpsc::unbounded_channel::<String>();
+        let group = Group(child.as_ref().and_then(Child::id).and_then(|p| i32::try_from(p).ok()));
         let conn = Arc::new(Conn {
-            out, _child: child, started: AtomicU64::new(0), pending: Mutex::new(HashMap::new()), threads: Mutex::new(HashMap::new()),
+            out, _group: group, _child: child, started: AtomicU64::new(0), pending: Mutex::new(HashMap::new()), threads: Mutex::new(HashMap::new()),
             orphans: Mutex::new(HashMap::new()), next: AtomicU64::new(1), alive: AtomicBool::new(true),
         });
         tokio::spawn(async move {
@@ -466,20 +485,25 @@ impl Codex {
             wait
         };
         eprintln!("robind: codex app-server stopped, restarting in {} ms", wait.as_millis());
-        let me = self.clone();
+        let weak = Arc::downgrade(&self.inner);
         tokio::spawn(async move {
-            tokio::time::sleep(wait).await;
-            if let Err(e) = me.conn().await {
-                eprintln!("robind: codex app-server restart failed ({e})");
-                // `conn` set a new backoff: try again after it.
-                let again = me.st().retry_at.map(|t| t.saturating_duration_since(Instant::now()));
-                if let Some(again) = again {
-                    let me2 = me.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(again).await;
-                        let _ = me2.conn().await;
-                    });
+            let (mut wait, mut told) = (wait, false);
+            loop {
+                tokio::time::sleep(wait).await;
+                // Nobody holds Codex any more: stop.
+                let Some(inner) = weak.upgrade() else { return };
+                let me = Codex { inner };
+                let Err(e) = me.conn().await else { return };
+                if !std::mem::replace(&mut told, true) {
+                    eprintln!("robind: codex app-server restart failed ({e})");
                 }
+                // The user has to sign in first: the next question tries again.
+                if matches!(e.as_str(), "codex_signed_out" | "codex_api_key" | "codex_auth_split") {
+                    return;
+                }
+                // `conn` set a new backoff: try again after it.
+                let left = me.st().retry_at.map_or(Duration::ZERO, |t| t.saturating_duration_since(Instant::now()));
+                wait = left.max(me.inner.backoff_min);
             }
         });
     }
@@ -488,14 +512,36 @@ impl Codex {
         self.st().fails = 0;
     }
 
-    /// A turn failed on the sign-in (expired or revoked): new conversations go to Claude for a while instead of
-    /// failing their first turn each time. Open conversations keep their process.
-    fn auth_failed(&self) {
+    /// A turn failed on the sign-in (expired or revoked), the usage limit or a stall: new conversations go to Claude
+    /// for a while instead of failing their first turn each time, and spare threads count as ended. Open conversations
+    /// keep their process.
+    fn pause(&self, code: &str, factor: u32) {
         let mut st = self.st();
+        let until = Instant::now() + self.inner.backoff_min.saturating_mul(factor);
         st.conn = None;
         st.fails += 1;
-        st.retry_at = Some(Instant::now() + self.inner.backoff_min.saturating_mul(AUTH_BACKOFF_FACTOR));
-        st.last_err = "codex_signed_out".into();
+        // A shorter pause (a stall) never ends a longer one early.
+        if st.paused_until.is_some_and(|t| t > until) {
+            return;
+        }
+        st.retry_at = Some(until);
+        st.paused_until = Some(until);
+        st.last_err = code.into();
+    }
+
+    /// Lets the app-server go at shutdown: it stops with its last open thread.
+    pub fn stop(&self) {
+        self.st().conn = None;
+    }
+
+    fn paused(&self) -> bool {
+        self.st().paused_until.is_some_and(|t| Instant::now() < t)
+    }
+
+    /// True once per run, when Codex cannot start because Robin's sign-in split from the user's ([`link_auth`]).
+    pub fn take_auth_split(&self) -> bool {
+        let mut st = self.st();
+        st.last_err == "codex_auth_split" && !std::mem::replace(&mut st.split_told, true)
     }
 
     /// A new conversation: an ephemeral thread with `system` as its only instructions. Bounded by OPEN_WAIT.
@@ -599,9 +645,9 @@ impl Thread {
         &self.id
     }
 
-    /// False once its app-server process ended: every turn on it fails.
+    /// False once its app-server process ended, or while Codex is paused: a turn on it fails.
     pub fn alive(&self) -> bool {
-        self.conn.is_alive()
+        self.conn.is_alive() && !self.codex.paused()
     }
 
     /// Sends one user message and streams the reply text (`on(Some(text so far))`, `on(None)` before the first
@@ -615,8 +661,21 @@ impl Thread {
         let turn_id = r["turn"]["id"].as_str().ok_or("codex_error")?.to_string();
         guard.turn = Some(turn_id.clone());
         let (mut text, mut done_text, mut first) = (String::new(), None::<String>, true);
+        let more = matches!(self.effort.as_str(), "medium" | "high" | "xhigh");
+        let by = Instant::now() + if more { FIRST_TEXT_WAIT_MORE } else { FIRST_TEXT_WAIT };
         loop {
-            let Some(m) = self.rx.recv().await else { return Err("codex_down".into()) };
+            let next = if first && done_text.is_none() {
+                match tokio::time::timeout_at(by, self.rx.recv()).await {
+                    Ok(m) => m,
+                    Err(_) => {
+                        self.codex.pause("codex_timeout", STALL_PAUSE_FACTOR);
+                        return Err("codex_timeout".into());
+                    }
+                }
+            } else {
+                self.rx.recv().await
+            };
+            let Some(m) = next else { return Err("codex_down".into()) };
             let p = &m["params"];
             let of_turn = p["turnId"].as_str().or(p["turn"]["id"].as_str());
             if of_turn.is_some_and(|t| t != turn_id) {
@@ -651,8 +710,8 @@ impl Thread {
                         return Ok(done_text.unwrap_or(text));
                     }
                     let e = error_code(&p["turn"]);
-                    if e == "codex_signed_out" {
-                        self.codex.auth_failed();
+                    if matches!(e.as_str(), "codex_signed_out" | "codex_limit") {
+                        self.codex.pause(&e, PAUSE_FACTOR);
                     }
                     return Err(e);
                 }
@@ -754,6 +813,9 @@ pub(crate) mod fake {
                         "tool" => out.push(n("item/started", json!({"turnId": tu, "item": {"type": "commandExecution"}}))),
                         "ask" => out.push(json!({"id": "srv1", "method": "item/commandExecution/requestApproval", "params": {"threadId": th}})),
                         "fail" => out.push(done("failed", json!({"message": "SECRET-CONTENT leaked", "codexErrorInfo": "other"}))),
+                        // Events at once, never any text.
+                        "stall" => out.push(n("item/started", json!({"turnId": tu, "item": {"type": "reasoning"}}))),
+                        "limit" => out.push(done("failed", json!({"message": "limit", "codexErrorInfo": "usageLimitExceeded"}))),
                         "unauth" => out.push(done("failed", json!({"message": "token revoked", "codexErrorInfo": "unauthorized"}))),
                         "compact" => {
                             out.push(n("item/started", json!({"turnId": tu, "item": {"type": "contextCompaction"}})));
@@ -979,6 +1041,98 @@ mod tests {
         assert_eq!(c.thread("s", "low").await.err().unwrap(), "codex_signed_out", "no new first turn that fails the same way");
         assert!(!c.is_up());
         assert_eq!(c.launches(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_usage_limit_pauses_codex_and_its_spare_threads() {
+        let f = Fake::new();
+        let c = codex(&f);
+        let mut t = c.thread("s", "low").await.unwrap();
+        let spare = c.thread("s", "low").await.unwrap();
+        assert_eq!(ask(&mut t, "limit").await.unwrap_err(), "codex_limit");
+        assert!(!spare.alive(), "a pool drops it instead of failing the next question on it");
+        assert_eq!(c.thread("s", "low").await.err().unwrap(), "codex_limit");
+        assert_eq!(c.launches(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_without_text_gives_up_in_time_for_claude_and_the_next_question_skips_codex() {
+        for (effort, wait) in [("low", FIRST_TEXT_WAIT), ("medium", FIRST_TEXT_WAIT_MORE)] {
+            let f = Fake::new();
+            let c = codex(&f);
+            let mut t = c.thread("s", effort).await.unwrap();
+            let t0 = Instant::now();
+            let r = tokio::time::timeout(Duration::from_secs(60), ask(&mut t, "stall")).await;
+            assert_eq!(r.expect("gives up"), Err("codex_timeout".into()));
+            assert!(t0.elapsed() >= wait && t0.elapsed() < wait + Duration::from_secs(1), "{effort} {:?}", t0.elapsed());
+            assert_eq!(c.thread("s", "low").await.err().unwrap(), "codex_timeout", "at once");
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            assert!(f.methods().contains(&"turn/interrupt".to_string()));
+            assert!(c.thread("s", "low").await.is_ok(), "back after the pause");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dead_process_is_started_again_after_several_failed_launches() {
+        let mut f = Fake::new();
+        f.die_after_turns = 1;
+        let c = codex(&f);
+        let mut t = c.thread("s", "low").await.unwrap();
+        f.fail_launches.store(3, Ordering::SeqCst);
+        let _ = ask(&mut t, "hi").await;
+        // Backoffs of 40, 80, 160 and 320 ms.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !c.is_up() || c.launches() < 5 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("up again without a question");
+    }
+
+    #[tokio::test]
+    async fn a_split_sign_in_is_told_once() {
+        let c = Codex::with_backoff(Arc::new(|| Err("codex_auth_split".into())), PathBuf::from("/tmp"), DEFAULT_MODEL, DEFAULT_EFFORT, Duration::from_millis(1));
+        assert!(!c.take_auth_split(), "nothing failed yet");
+        let _ = c.thread("s", "low").await;
+        assert!(c.take_auth_split());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let _ = c.thread("s", "low").await;
+        assert!(!c.take_auth_split());
+    }
+
+    #[tokio::test]
+    async fn letting_go_of_the_app_server_stops_what_it_started() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = scratch("group");
+        let bin = d.join("codex");
+        // Like the real one: a wrapper whose child does the work. It never answers `initialize`.
+        std::fs::write(&bin, "#!/bin/sh\n/bin/sleep 300 &\necho $! > \"$CODEX_HOME/kid.tmp\"\nmv \"$CODEX_HOME/kid.tmp\" \"$CODEX_HOME/kid\"\nwait\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let home = d.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let c = Codex::new(launcher(bin, home.clone()), home.clone(), DEFAULT_MODEL, DEFAULT_EFFORT);
+        let kid = tokio::select! {
+            r = c.thread("s", "low") => panic!("answered: {:?}", r.err()),
+            k = async {
+                loop {
+                    if let Ok(t) = std::fs::read_to_string(home.join("kid")) {
+                        break t.trim().parse::<i32>().unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            } => k,
+        };
+        // SAFETY: signal 0 only checks that the process exists.
+        let up = || unsafe { libc::kill(kid, 0) } == 0;
+        for _ in 0..100 {
+            if !up() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!up(), "the child of the let-go process is still running");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[tokio::test]

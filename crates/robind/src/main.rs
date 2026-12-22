@@ -148,6 +148,8 @@ struct Brains {
     /// P5 running user monitor (follows the Ambient help toggle), and its model jobs in flight.
     monitor: Monitor,
     monitor_jobs: Vec<(u64, tokio::task::AbortHandle)>,
+    /// Hands and Look model turns in flight (id, attempt), to abort when nobody waits for the answer any more.
+    model_jobs: Vec<(String, u32, tokio::task::AbortHandle)>,
     /// P5 notification summary, and the engine that decides priorities.
     notify: Notify,
     decider: std::rc::Rc<dyn Decide>,
@@ -482,9 +484,11 @@ impl Brains {
                 None => explain_found(&home_dir(), root, name),
             };
             let found = match (found, recent) {
-                (Ok(Found::NeedsMap { root, name, cache, doc, .. }), Some((made, map))) if codemap::fresh(&made, &codemap::ident(cache.as_deref(), &root)) => {
-                    Ok(Found::Ready { root, name, map, doc })
-                }
+                (Ok(Found::NeedsMap { root, name, cache, doc, .. }), Some((made, map))) => match codemap::still_fits(&made, map, cache.as_deref(), &root, doc.is_some()) {
+                    Some(map) => Ok(Found::Ready { root, name, map, doc }),
+                    // A finished job never starts another one on its own.
+                    None => Err(format!("The {} changed while I read it. Ask again for a new map.", if doc.is_some() { "document" } else { "code" })),
+                },
                 (f, _) => f,
             };
             let _ = tx.send(Ev::ExplainFound(found));
@@ -1141,7 +1145,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut b = Brains {
         look, pool, hands, fast, strong: None, strong_model, hands_brain, hub, tools_asked: false, mem, offers: Offers::new(),
-        rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, tool_call: None, ambient_job: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![],
+        rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, tool_call: None, ambient_job: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![], model_jobs: vec![],
         notify: Notify::new(), notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, agents: Agents::new(home_dir()), ev_tx: ev_tx.clone(),
         contacts: Contacts::start(home_run, Contacts::default_dir()), names_dirty: true, forget_card: None,
         history: History::start(home_run, history::default_dir()), history_job: None,
@@ -1296,19 +1300,34 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     /// Runs each model job Look asked for: a warmed session, the answer streamed back as events.
     fn spawn_jobs(b: &mut Brains, ev_tx: &mpsc::UnboundedSender<Ev>) {
+        // Stopped, replaced or answered: end the turn (its conversation goes with it).
+        let (hands, look) = (&b.hands, &b.look);
+        b.model_jobs.retain(|(id, n, h)| {
+            let wanted = hands.wants(id, *n) || look.wants(id, *n);
+            if !wanted {
+                h.abort();
+            }
+            wanted
+        });
         for job in b.hands.take_jobs() {
-            let pool = match job.tier {
-                Tier::Fast => b.fast.clone(),
-                Tier::Strong => b
-                    .strong
-                    .get_or_insert_with(|| {
-                        eprintln!("robind: hands strong model {} starting", b.strong_model);
-                        Pool::with_options(b.hands_brain.clone(), &b.strong_model, hands::SYSTEM, 1, now_ms(), "medium", hands::WARM)
-                    })
-                    .clone(),
+            let strong = b.hands.near_strong() || job.tier == Tier::Strong;
+            if strong && b.strong.is_none() {
+                eprintln!("robind: hands strong model {} starting", b.strong_model);
+                b.strong = Some(Pool::with_options(b.hands_brain.clone(), &b.strong_model, hands::SYSTEM, 1, now_ms(), "medium", hands::WARM));
+            }
+            let pool = match (job.tier, &b.strong) {
+                (Tier::Strong, Some(p)) => p.clone(),
+                (_, p) => {
+                    // The next steps may need it: warm by then.
+                    if let Some(p) = p.as_ref().filter(|_| strong) {
+                        p.wake(now_ms());
+                    }
+                    b.fast.clone()
+                }
             };
             let tx = ev_tx.clone();
-            tokio::task::spawn_local(async move {
+            let key = (job.id.clone(), job.attempt);
+            let h = tokio::task::spawn_local(async move {
                 let (id, n) = (job.id.clone(), job.attempt);
                 let res = async {
                     let mut s = pool.take(now_ms()).await?;
@@ -1320,10 +1339,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .await;
                 let _ = tx.send(Ev::HandsDone(id, n, res));
             });
+            b.model_jobs.push((key.0, key.1, h.abort_handle()));
         }
         for job in b.look.take_jobs() {
             let (pool, tx) = (b.pool.clone(), ev_tx.clone());
-            tokio::task::spawn_local(async move {
+            let key = (job.id.clone(), job.attempt);
+            let h = tokio::task::spawn_local(async move {
                 let (id, n) = (job.id.clone(), job.attempt);
                 let mut marks_sent = false;
                 let res = async {
@@ -1348,6 +1369,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .await;
                 let _ = tx.send(Ev::LookDone(id, n, res));
             });
+            b.model_jobs.push((key.0, key.1, h.abort_handle()));
         }
     }
 
@@ -1767,7 +1789,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     queue.extend(b.agents_outs(r));
                 }
                 Out::Jobs(h) => {
-                    eprintln!("robind: jobs {}", if h == jobs::Hook::Status { "status" } else { "cancel" });
+                    eprintln!("robind: jobs {}", match h {
+                        jobs::Hook::Status => "status",
+                        jobs::Hook::Cancel => "cancel",
+                        jobs::Hook::Stopped => "stop with a job running",
+                    });
                     let r = b.jobs.on_hook(now_ms(), &h);
                     queue.extend(b.jobs_outs(r));
                 }
@@ -1874,6 +1900,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         b.hands.set_context(rules_now.clone(), me_now.clone());
         b.look.set_context(rules_now, me_now);
         spawn_jobs(&mut b, &ev_tx);
+        if client.is_some() && Brain::current().codex().is_some_and(|c| c.take_auth_split()) {
+            let text = "Robin\u{2019}s ChatGPT sign-in is out of sync. Run codex login, then delete auth.json in ~/Library/Caches/Robin/codex.";
+            flush(vec![Out::Send(robind::ipc::Outgoing::Card { text: text.into(), ttl_ms: 15_000, error: true })], &client, &mut audit, &mut b, &dg);
+        }
         // A task, question or demo started: the monitor's card goes, so its "Show me" cannot replace that work.
         let busy = b.busy();
         let r = b.monitor.on_busy(busy);
@@ -2581,6 +2611,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         flush(vec![o], &None, &mut audit, &mut b, &dg);
     }
     accept.abort();
+    if let Some(c) = Brain::current().codex() {
+        c.stop();
+    }
     if let Some(h) = &b.hub {
         h.shutdown().await;
     }

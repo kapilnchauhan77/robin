@@ -784,6 +784,14 @@ async fn run_agent_job(job: agents::Job) -> Result<agents::Done, String> {
     run_agent_job_counting(job, |_| {}).await
 }
 
+/// PATH with the usual tool folders first.
+fn tool_path(home: &std::path::Path) -> std::ffi::OsString {
+    let mut path: Vec<PathBuf> = [".local/bin", ".cargo/bin", ".bun/bin"].iter().map(|d| home.join(d)).collect();
+    path.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    path.extend(std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default());
+    std::env::join_paths(path).unwrap_or_default()
+}
+
 /// [`run_agent_job`], counting the output lines (Codex `--json` events) as the job's progress.
 async fn run_agent_job_counting(job: agents::Job, on_line: impl FnMut(u32)) -> Result<agents::Done, String> {
     let bin = match job.agent {
@@ -792,10 +800,7 @@ async fn run_agent_job_counting(job: agents::Job, on_line: impl FnMut(u32)) -> R
     };
     let Some(bin) = bin else { return Err(format!("{} is not installed", job.agent.as_str())) };
     let home = home_dir();
-    let mut path: Vec<PathBuf> = [".local/bin", ".cargo/bin", ".bun/bin"].iter().map(|d| home.join(d)).collect();
-    path.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
-    path.extend(std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default());
-    let mut env = vec![("PATH", std::env::join_paths(path).unwrap_or_default())];
+    let mut env = vec![("PATH", tool_path(&home))];
     if job.robin_codex_home {
         let dir = agents::handoff_codex_home(&home).map_err(|_| "cannot prepare Codex".to_string())?;
         robind::codex::link_auth(&dir.join("auth.json"), &robind::codex::user_auth()).map_err(|e| agents::auth_error(&e))?;
@@ -1414,6 +1419,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             let run = |prog: String, args: Vec<String>| {
                                 tokio::process::Command::new(prog)
                                     .args(args)
+                                    .env("PATH", tool_path(&home_dir()))
                                     .stdin(std::process::Stdio::null())
                                     .stdout(std::process::Stdio::null())
                                     .stderr(std::process::Stdio::null())

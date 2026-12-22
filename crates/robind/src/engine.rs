@@ -1742,13 +1742,17 @@ impl Engine {
             let to_robin = self.utt.as_ref().is_some_and(|u| (u.woke || u.wake_follow) && !u.acted);
             self.close_utt(now, &mut out);
             let cmd = find_wake(&p.t.text).unwrap_or_else(|| normalize(&p.t.text));
-            if to_robin && !asks_nothing(&cmd) && !crate::look::is_dismissal(&cmd) {
+            if to_robin && !asks_nothing(&cmd) && (!crate::look::is_dismissal(&cmd) || self.starts_something(&cmd)) {
                 out.push(Out::Send(Outgoing::Card { text: SAY_AGAIN.into(), ttl_ms: 4000, error: false }));
             }
             out
         } else {
             self.on_transcript(now, &p.t)
         };
+        let (mut outs, dropped): (Vec<Out>, Vec<Out>) = outs.into_iter().partition(|o| !p.cut || part_may(o));
+        if !dropped.is_empty() && self.addressed(p.t.utterance) {
+            outs.push(Out::Send(Outgoing::Card { text: SAY_AGAIN.into(), ttl_ms: 4000, error: false }));
+        }
         let Heard::User(t) = heard else { return (outs, None) };
         let robin = self.addressed(t.utterance);
         (outs, Some((t, robin)))
@@ -1779,9 +1783,7 @@ impl Engine {
         if let Some(r) = reply {
             return r == crate::hands::Hook::Stop;
         }
-        if is_restart(&cmd) || crate::jobs::hook(&cmd).is_some_and(|_| self.jobs_on || cmd.contains("job")) || crate::agents::doc_ask(&cmd).is_some()
-            || crate::teach::start(&cmd).is_some() || self.tour || grammar::parse(&cmd).and_then(|p| grammar::resolve(&p, &mut self.index)).is_some()
-        {
+        if self.tour || self.starts_something(&cmd) {
             return false;
         }
         if cmd.is_empty() || matches!(trigger::parse(&cmd), Some(DiagramCmd::Start { .. })) {
@@ -1793,6 +1795,18 @@ impl Engine {
         stop || stops_drawing(&cmd) || board_intent(&cmd, &self.board, &self.board_labels).is_some() || talk_request(&cmd, &self.board_labels).is_some()
             || point::misheard(&cmd, &self.board).is_some() || crate::look::question(&cmd).is_some() || crate::look::question_shaped(&cmd, t.text.contains('?'))
             || voice_cmd(&cmd).is_some() || is_help(&cmd) || crate::look::is_dismissal(&cmd)
+    }
+
+    /// `cmd`, or what follows its thank-you ("never mind, restart"), opens, quits, restarts or cancels something, starts a
+    /// lesson, or asks for one of the user's documents, projects or lessons.
+    fn starts_something(&mut self, cmd: &str) -> bool {
+        use crate::teach;
+        [Some(cmd.to_string()), crate::look::after_dismissal(cmd)].into_iter().flatten().any(|c| {
+            is_restart(&c) || crate::jobs::hook(&c).is_some_and(|_| self.jobs_on || c.contains("job")) || crate::agents::doc_ask(&c).is_some()
+                || teach::start(&c).is_some() || teach::is_review(&c) || teach::forget(&c).is_some()
+                || teach::how_does(&c).is_some_and(|n| self.projects.iter().any(|p| p.replace(' ', "") == n.replace(' ', "")))
+                || grammar::parse(&c).and_then(|p| grammar::resolve(&p, &mut self.index)).is_some()
+        })
     }
 
     /// The app connection went away: unfinished actions are recorded as failed.
@@ -1860,6 +1874,24 @@ fn failure_label(p: &Pending, error: Option<&str>) -> String {
         "quit_app" => format!("Couldn\u{2019}t quit {}", p.target),
         "restart_app" => format!("Couldn\u{2019}t restart {}", p.target),
         _ => format!("Couldn\u{2019}t open {}", p.target),
+    }
+}
+
+/// What a piece cut out of a longer utterance may cause, whatever `takes_part` let through. Anything not named here, also
+/// what is added to `Out` later, is dropped.
+fn part_may(o: &Out) -> bool {
+    match o {
+        Out::Send(m) => matches!(
+            m,
+            Outgoing::Presence { .. } | Outgoing::Card { .. } | Outgoing::ClearInk | Outgoing::DismissChoice { .. } | Outgoing::SpeakStop
+        ),
+        Out::Audit(_) | Out::Look(_) | Out::Diagram(_) | Out::DiagramRequest { .. } | Out::Voice(_) => true,
+        // What stops something.
+        Out::Hands(h) => *h == crate::hands::Hook::Stop,
+        Out::Teach(h) => *h == crate::teach::Hook::Stop,
+        Out::Guide(h) => *h == crate::guide::Hook::Stop,
+        Out::Jobs(h) => *h == crate::jobs::Hook::Stopped,
+        _ => false,
     }
 }
 
@@ -3178,6 +3210,22 @@ mod tests {
             e.set_board(&names(&["API Gateway", "Orders Database", "Login Page"]));
             let o = e.on_transcript(0.0, &tr(1, text, true, Some(0.0), 0.0));
             assert_eq!((requests(&o).len() == 1, asks(&o)), (board, !board), "{text} {o:?}");
+        }
+    }
+
+    #[test]
+    fn a_cut_piece_can_only_draw_ask_and_stop_things() {
+        use crate::{agents, guide, hands, history, jobs, notify, teach};
+        for o in [
+            Out::Send(Outgoing::Action { id: "a1".into(), action: Action::RestartApp }), Out::Hands(hands::Hook::Approve), Out::Hands(hands::Hook::Resume),
+            Out::Teach(teach::Hook::Review), Out::Teach(teach::Hook::AskTopic), Out::Jobs(jobs::Hook::Cancel), Out::Agents(agents::Hook::Status),
+            Out::Guide(guide::Hook::Run), Out::Notify(notify::Hook::Ask), Out::History(history::Hook::Refresh), Out::WhatNext,
+            Out::ForgetContact { name: "Mara".into() },
+        ] {
+            assert!(!part_may(&o), "{o:?}");
+        }
+        for o in [Out::Hands(hands::Hook::Stop), Out::Teach(teach::Hook::Stop), Out::Diagram(crate::diagram::DiagramCmd::Stop), Out::Look(crate::look::Hook::Clear)] {
+            assert!(part_may(&o), "{o:?}");
         }
     }
 

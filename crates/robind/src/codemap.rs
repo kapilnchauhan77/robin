@@ -115,6 +115,12 @@ fn text(v: &Value, k: &str, n: usize) -> String {
     v.get(k).and_then(Value::as_str).map(|s| cut(&redact(s), n)).unwrap_or_default()
 }
 
+/// An entry's `file` as written, not [`redact`]ed: a folder named `sk-…` is no secret, and [`repo_file`] lets only
+/// real files of the repository through.
+fn path(v: &Value) -> &str {
+    v.get("file").and_then(Value::as_str).unwrap_or("")
+}
+
 const SECRET: &str = "[secret]";
 
 /// A character of a token: letters, digits and `- _ + / = .`.
@@ -304,7 +310,7 @@ fn build(v: &Value, root: Option<&Path>, snap_keys: bool) -> Result<(Map, Stats)
             for k in arr(c, "key").iter().take(MAX_KEYS * 2) {
                 let (line, end) = (num(k, "line"), num(k, "end"));
                 let symbol = text(k, "symbol", 80);
-                let found = file(&text(k, "file", 300)).and_then(|(rel, t)| {
+                let found = file(path(k)).and_then(|(rel, t)| {
                     let n = t.len();
                     let ok = line >= 1 && (line as usize) <= n && (end == 0 || (end >= line && (end as usize) <= n));
                     if !ok {
@@ -327,7 +333,7 @@ fn build(v: &Value, root: Option<&Path>, snap_keys: bool) -> Result<(Map, Stats)
             for d in arr(c, "deeper").iter().take(MAX_DEEPER * 2) {
                 let (start, end) = (num(d, "start"), num(d, "end"));
                 let title = text(d, "title", 80);
-                match file(&text(d, "file", 300)) {
+                match file(path(d)) {
                     Some((rel, t)) if !title.is_empty() && start >= 1 && start <= end && (end as usize) <= t.len() && deeper.len() < MAX_DEEPER => {
                         deeper.push(Deeper { title, file: Some(rel), start, end, explain: text(d, "explain", 200) });
                         st.deeper += 1;
@@ -1112,6 +1118,21 @@ mod tests {
         let mut v = raw.clone();
         redact_value(&mut v);
         assert!(!v.to_string().contains("ghp_") && !v.to_string().contains("MIIEv"));
+    }
+
+    #[test]
+    fn a_folder_named_like_a_token_keeps_its_code_stops() {
+        let d = repo();
+        let rel = "packages/sk-form-validation-utils/index.ts";
+        std::fs::create_dir_all(d.path().join(rel).parent().unwrap()).unwrap();
+        std::fs::write(d.path().join(rel), "export function check() {}\n").unwrap();
+        let raw = json!({"components": [
+            {"id": "a", "name": "Forms", "files": [], "key": [{"symbol": "check", "file": rel, "line": 1, "why": "x"}],
+             "deeper": [{"title": "check", "file": rel, "start": 1, "end": 1, "explain": "x"}]},
+            {"id": "b", "name": "Net", "files": ["src/net/ws.rs"]}]});
+        let (m, st) = verify(d.path(), &raw.to_string()).unwrap();
+        assert_eq!((m.components[0].key[0].file.as_str(), m.components[0].deeper[0].file.as_deref()), (rel, Some(rel)));
+        assert_eq!(st.dropped(), 0);
     }
 
     #[test]

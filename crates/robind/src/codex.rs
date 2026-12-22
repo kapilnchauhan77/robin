@@ -344,6 +344,8 @@ struct Inner {
     model: String,
     effort: String,
     backoff_min: Duration,
+    /// Another backend can answer when Codex does not (`set_fallback`).
+    fallback: AtomicBool,
     st: Mutex<St>,
     /// Serialises starts: concurrent callers wait for one start instead of launching several.
     starting: tokio::sync::Mutex<()>,
@@ -363,13 +365,23 @@ impl Codex {
     pub fn with_backoff(launch: Launch, cwd: PathBuf, model: &str, effort: &str, backoff_min: Duration) -> Codex {
         let st = St { conn: None, fails: 0, retry_at: None, paused_until: None, last_err: String::new(), split_told: false, launches: 0 };
         let inner = Inner {
-            launch, cwd, model: model.into(), effort: effort.into(), backoff_min, st: Mutex::new(st), starting: tokio::sync::Mutex::new(()),
+            launch, cwd, model: model.into(), effort: effort.into(), backoff_min, fallback: AtomicBool::new(true), st: Mutex::new(st), starting: tokio::sync::Mutex::new(()),
         };
         Codex { inner: Arc::new(inner) }
     }
 
     pub fn model(&self) -> &str {
         &self.inner.model
+    }
+
+    /// Whether Claude can answer instead (true until set). Without it a slow turn is not given up early and never
+    /// pauses Codex: that would only fail questions the app-server may still answer.
+    pub fn set_fallback(&self, yes: bool) {
+        self.inner.fallback.store(yes, Ordering::SeqCst);
+    }
+
+    fn has_fallback(&self) -> bool {
+        self.inner.fallback.load(Ordering::SeqCst)
     }
 
     /// The effort for a caller's effort: `low` means the configured one; a caller asking for more (the Hands strong
@@ -485,14 +497,26 @@ impl Codex {
             wait
         };
         eprintln!("robind: codex app-server stopped, restarting in {} ms", wait.as_millis());
+        self.restart();
+    }
+
+    /// Starts the app-server again as soon as the backoff or pause allows it, and keeps trying until a start works.
+    fn restart(&self) {
         let weak = Arc::downgrade(&self.inner);
         tokio::spawn(async move {
-            let (mut wait, mut told) = (wait, false);
+            let mut told = false;
             loop {
-                tokio::time::sleep(wait).await;
                 // Nobody holds Codex any more: stop.
                 let Some(inner) = weak.upgrade() else { return };
                 let me = Codex { inner };
+                // Read again after each wait: a turn that failed meanwhile may have set a later time.
+                let left = me.st().retry_at.map_or(Duration::ZERO, |t| t.saturating_duration_since(Instant::now()));
+                if left > Duration::ZERO {
+                    drop(me);
+                    tokio::time::sleep(left).await;
+                    continue;
+                }
+                // A failed start sets a new backoff.
                 let Err(e) = me.conn().await else { return };
                 if !std::mem::replace(&mut told, true) {
                     eprintln!("robind: codex app-server restart failed ({e})");
@@ -501,9 +525,6 @@ impl Codex {
                 if matches!(e.as_str(), "codex_signed_out" | "codex_api_key" | "codex_auth_split") {
                     return;
                 }
-                // `conn` set a new backoff: try again after it.
-                let left = me.st().retry_at.map_or(Duration::ZERO, |t| t.saturating_duration_since(Instant::now()));
-                wait = left.max(me.inner.backoff_min);
             }
         });
     }
@@ -514,11 +535,15 @@ impl Codex {
 
     /// A turn failed on the sign-in (expired or revoked), the usage limit or a stall: new conversations go to Claude
     /// for a while instead of failing their first turn each time, and spare threads count as ended. Open conversations
-    /// keep their process.
+    /// keep their process. The app-server starts again when the pause ends, because the live diagram uses Codex only
+    /// while it is up. Not after a sign-in or limit failure while Claude is there: that would move a drawing from
+    /// Claude back to a Codex that likely still refuses, which ends the drawing. Then the next question starts it.
     fn pause(&self, code: &str, factor: u32) {
+        let again = code == "codex_timeout" || !self.has_fallback();
         let mut st = self.st();
         let until = Instant::now() + self.inner.backoff_min.saturating_mul(factor);
-        st.conn = None;
+        // Without a connection a restart is already waiting, or Robin is shutting down.
+        let had = st.conn.take().is_some();
         st.fails += 1;
         // A shorter pause (a stall) never ends a longer one early.
         if st.paused_until.is_some_and(|t| t > until) {
@@ -527,6 +552,10 @@ impl Codex {
         st.retry_at = Some(until);
         st.paused_until = Some(until);
         st.last_err = code.into();
+        drop(st);
+        if had && again {
+            self.restart();
+        }
     }
 
     /// Lets the app-server go at shutdown: it stops with its last open thread.
@@ -662,18 +691,18 @@ impl Thread {
         guard.turn = Some(turn_id.clone());
         let (mut text, mut done_text, mut first) = (String::new(), None::<String>, true);
         let more = matches!(self.effort.as_str(), "medium" | "high" | "xhigh");
-        let by = Instant::now() + if more { FIRST_TEXT_WAIT_MORE } else { FIRST_TEXT_WAIT };
+        // No other backend: the caller's own timeout is the only limit.
+        let by = self.codex.has_fallback().then(|| Instant::now() + if more { FIRST_TEXT_WAIT_MORE } else { FIRST_TEXT_WAIT });
         loop {
-            let next = if first && done_text.is_none() {
-                match tokio::time::timeout_at(by, self.rx.recv()).await {
+            let next = match by.filter(|_| first && done_text.is_none()) {
+                Some(by) => match tokio::time::timeout_at(by, self.rx.recv()).await {
                     Ok(m) => m,
                     Err(_) => {
                         self.codex.pause("codex_timeout", STALL_PAUSE_FACTOR);
                         return Err("codex_timeout".into());
                     }
-                }
-            } else {
-                self.rx.recv().await
+                },
+                None => self.rx.recv().await,
             };
             let Some(m) = next else { return Err("codex_down".into()) };
             let p = &m["params"];
@@ -1066,9 +1095,26 @@ mod tests {
             assert_eq!(r.expect("gives up"), Err("codex_timeout".into()));
             assert!(t0.elapsed() >= wait && t0.elapsed() < wait + Duration::from_secs(1), "{effort} {:?}", t0.elapsed());
             assert_eq!(c.thread("s", "low").await.err().unwrap(), "codex_timeout", "at once");
+            assert!(!c.is_up());
             tokio::time::sleep(Duration::from_secs(3)).await;
             assert!(f.methods().contains(&"turn/interrupt".to_string()));
-            assert!(c.thread("s", "low").await.is_ok(), "back after the pause");
+            assert!(c.is_up(), "back after the pause without a question: a drawing only checks this");
+            assert_eq!(c.launches(), 2);
+            assert!(c.thread("s", "low").await.is_ok());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_a_limit_pause_codex_returns_on_its_own_only_when_claude_cannot_answer() {
+        for claude in [true, false] {
+            let f = Fake::new();
+            let c = codex(&f);
+            c.set_fallback(claude);
+            let mut t = c.thread("s", "low").await.unwrap();
+            assert_eq!(ask(&mut t, "limit").await.unwrap_err(), "codex_limit");
+            assert!(!c.is_up());
+            tokio::time::sleep(Duration::from_secs(13)).await;
+            assert_eq!(c.is_up(), !claude, "a drawing on Claude is not moved back to a Codex at its limit");
         }
     }
 

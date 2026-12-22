@@ -179,13 +179,20 @@ impl Brain {
                 let c = Codex::new(codex::launcher(bin, home.clone()), home, &model, &effort);
                 c.warm();
                 eprintln!("robind: brain codex {model} effort {effort}, warm app-server starting");
-                b.codex = Some(c.clone());
-                b.primary = Some(Rc::new(c));
+                b = b.with_codex(c);
             }
             (None, _) => eprintln!("{}", fallback_note("codex", "codex_missing", "claude")),
             (_, Err(_)) => eprintln!("{}", fallback_note("codex", "codex_home", "claude")),
         }
         b
+    }
+
+    /// Codex first, and told whether Claude can take over a slow turn.
+    fn with_codex(mut self, c: Codex) -> Brain {
+        c.set_fallback(self.claude_ok);
+        self.codex = Some(c.clone());
+        self.primary = Some(Rc::new(c));
+        self
     }
 
     /// The brain Hands uses. On Claude (`claude` true) its conversations open on `claude -p`, and on Codex only when
@@ -778,6 +785,23 @@ mod tests {
         assert_eq!(s.turn(text("one"), |_| {}).await.unwrap(), "codex:one");
         codex.fail_turns.set(1);
         assert_eq!(s.turn(text("two"), |_| {}).await.unwrap_err(), "codex_down", "Claude would not have turn one");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_codex_turn_goes_to_claude_and_without_claude_leaves_codex_in_use() {
+        use std::time::Duration;
+        for claude_ok in [true, false] {
+            let f = codex::fake::Fake::new();
+            let c = Codex::with_backoff(f.launch(), PathBuf::from("/tmp"), "m", "low", Duration::from_secs(1));
+            let claude: Rc<dyn Backend> = if claude_ok { fake("claude", false, 0) } else { Rc::new(ClaudeBackend { claude: None }) };
+            let b = Brain::new(None, claude, claude_ok).with_codex(c);
+            let mut s = b.open("haiku", "sys", "low", None).await.unwrap();
+            let r = tokio::time::timeout(Duration::from_secs(20), s.turn(text("stall"), |_| {})).await;
+            assert_eq!(r.ok(), claude_ok.then(|| Ok("claude:stall".to_string())), "without Claude only the caller's timeout ends it");
+            let mut s = b.open("haiku", "sys", "low", None).await.expect("the next question is answered");
+            let want = if claude_ok { "claude:q" } else { "re:q" };
+            assert_eq!(s.turn(text("q"), |_| {}).await.unwrap(), want);
+        }
     }
 
     #[tokio::test]

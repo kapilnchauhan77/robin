@@ -415,6 +415,8 @@ pub enum Msg {
     Resume { task: String, last_step: u32 },
     /// Mac to phone: no such task (the Mac lost its state). The phone should stop waiting.
     Unknown { task: String },
+    /// Mac to phone: the task needs someone at the Mac. `why` is `approval`, `question` or `paused`.
+    Waiting { task: String, why: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -431,7 +433,20 @@ struct MacRec {
     /// `say` of each completed step. `steps[0]` is step 1.
     steps: Vec<String>,
     state: TaskState,
+    /// When it ended (epoch ms), 0 while running or in a file from before this was kept.
+    #[serde(default)]
+    ended_at: u64,
 }
+
+impl MacRec {
+    fn end(&mut self, state: TaskState) {
+        self.state = state;
+        self.ended_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    }
+}
+
+/// Ended tasks kept, so a late resend is still answered. Older ones are dropped.
+const KEPT_ENDED: usize = 200;
 
 /// Mac side: the record of each task and its completed steps. Persist it (`to_json`) so a daemon restart resumes at `last_step + 1`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -448,8 +463,18 @@ impl MacTasks {
         if let Some(r) = self.tasks.get(task) {
             return if r.goal_hash == h { Ok(false) } else { Err(ReachError::GoalMismatch) };
         }
-        self.tasks.insert(task.to_string(), MacRec { goal_hash: h, steps: Vec::new(), state: TaskState::Running });
+        self.prune();
+        self.tasks.insert(task.to_string(), MacRec { goal_hash: h, steps: Vec::new(), state: TaskState::Running, ended_at: 0 });
         Ok(true)
+    }
+
+    /// Drops the oldest ended tasks beyond [`KEPT_ENDED`]. A running one is never dropped.
+    fn prune(&mut self) {
+        let mut ended: Vec<(u64, String)> = self.tasks.iter().filter(|(_, r)| r.state != TaskState::Running).map(|(k, r)| (r.ended_at, k.clone())).collect();
+        ended.sort();
+        for (_, id) in ended.iter().take(ended.len().saturating_sub(KEPT_ENDED)) {
+            self.tasks.remove(id);
+        }
     }
 
     /// Tasks still running when the state was saved cannot go on after a restart (the Hands task is gone): they end
@@ -457,7 +482,7 @@ impl MacTasks {
     pub fn interrupt_running(&mut self, reason: &str) {
         for r in self.tasks.values_mut() {
             if r.state == TaskState::Running {
-                r.state = TaskState::Failed(reason.to_string());
+                r.end(TaskState::Failed(reason.to_string()));
             }
         }
     }
@@ -486,7 +511,7 @@ impl MacTasks {
         if r.state != TaskState::Running {
             return None;
         }
-        r.state = TaskState::Done;
+        r.end(TaskState::Done);
         Some(Msg::Done { task: task.to_string(), steps: r.steps.len() as u32 })
     }
 
@@ -495,7 +520,7 @@ impl MacTasks {
         if r.state != TaskState::Running {
             return None;
         }
-        r.state = TaskState::Failed(reason.to_string());
+        r.end(TaskState::Failed(reason.to_string()));
         Some(Msg::Failed { task: task.to_string(), steps: r.steps.len() as u32, reason: reason.to_string() })
     }
 
@@ -544,6 +569,8 @@ pub enum Outcome {
 pub enum PhoneEvent {
     Progress { task: String, step: u32, say: String },
     Finished { task: String, outcome: Outcome },
+    /// The task needs someone at the Mac (`approval`, `question` or `paused`).
+    Waiting { task: String, why: String },
 }
 
 #[derive(Debug, Clone)]
@@ -599,7 +626,7 @@ impl PhoneTasks {
     pub fn on_msg(&mut self, m: &Msg) -> PhoneStep {
         let mut out = PhoneStep::default();
         let task = match m {
-            Msg::Step { task, .. } | Msg::Done { task, .. } | Msg::Failed { task, .. } | Msg::Unknown { task } => task,
+            Msg::Step { task, .. } | Msg::Done { task, .. } | Msg::Failed { task, .. } | Msg::Unknown { task } | Msg::Waiting { task, .. } => task,
             _ => return out,
         };
         let Some(r) = self.tasks.get_mut(task) else { return out };
@@ -629,6 +656,7 @@ impl PhoneTasks {
                     out.events.push(PhoneEvent::Finished { task: task.clone(), outcome });
                 }
             }
+            Msg::Waiting { why, .. } => out.events.push(PhoneEvent::Waiting { task: task.clone(), why: why.clone() }),
             Msg::Unknown { .. } => {
                 r.outcome = Some(Outcome::Lost);
                 out.events.push(PhoneEvent::Finished { task: task.clone(), outcome: Outcome::Lost });
@@ -718,6 +746,24 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_phone_tasks_are_dropped_but_never_a_running_one() {
+        let mut m = MacTasks::default();
+        m.start("running", "g").unwrap();
+        for i in 0..KEPT_ENDED + 5 {
+            let id = format!("t{i:04}");
+            m.start(&id, "g").unwrap();
+            m.finish(&id);
+        }
+        m.start("next", "g").unwrap();
+        assert!(m.state("running").is_some(), "a running task stays");
+        assert!(m.state("t0000").is_none() && m.state("t0004").is_none());
+        assert!(m.state("t0005").is_some() && m.state(&format!("t{:04}", KEPT_ENDED + 4)).is_some());
+        // a file written before ends were timed still loads
+        let old = r#"{"tasks":{"a":{"goal_hash":"x","steps":[],"state":"Done"}}}"#;
+        assert_eq!(MacTasks::from_json(old).unwrap().state("a"), Some(&TaskState::Done));
+    }
 
     fn paired() -> (Peer, Link, Peer, Link) {
         let mut mac = MacPairing::new("127.0.0.1:7878");

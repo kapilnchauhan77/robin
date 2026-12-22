@@ -2,13 +2,23 @@
 
 An always-on desktop sidekick. Robin listens in the background, answers when you call it, works on your screen and in your connected services, and offers help when it sees a reason to.
 
-Status: design. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the architecture and roadmap.
+Status: in development. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the architecture, the roadmap and the state of each phase.
 
 ## Build and run (P1)
 
+You need:
+
+- macOS 26 or later.
+- Xcode or its command line tools, with Swift 6.
+- Rust (`cargo`), current stable.
+- Node.js and npm, for the drawing board page.
+- The `codex` CLI signed in with ChatGPT, or the `claude` CLI signed in on a Claude subscription.
+
+To keep macOS permissions across rebuilds, create a code signing certificate once: Keychain Access, Certificate Assistant, Create a Certificate, name `Robin Local`, identity type Self Signed Root, certificate type Code Signing. `scripts/build.sh` uses it when it is there.
+
 ```bash
 export PATH=$HOME/.cargo/bin:$PATH
-scripts/build.sh                      # builds robind (Rust) and Robin.app (Swift), ad-hoc signed
+scripts/build.sh                      # builds robind (Rust) and Robin.app (Swift), ad-hoc signed without "Robin Local"
 open build/Robin.app                  # menu bar bird; say "Robin, open Calculator"
 ```
 

@@ -142,8 +142,11 @@ async fn run_link(
                 }
                 Some(m) = outbound.recv(), if link.is_some() => {
                     let f = link.as_mut().expect("guarded").seal_msg(&m);
-                    put(&mut wr, &f, dead).await?;
-                    wrote = Instant::now();
+                    // Too large to send (the relay adds a byte on the way): dropped, the link stays up.
+                    if f.len() < MAX_FRAME {
+                        put(&mut wr, &f, dead).await?;
+                        wrote = Instant::now();
+                    }
                 }
                 _ = tokio::time::sleep_until(wrote + PING_EVERY) => {
                     put(&mut wr, &[], dead).await?;
@@ -169,15 +172,47 @@ pub fn next_backoff(wait: Duration, linked: bool) -> Duration {
     }
 }
 
+/// Dials in a row that must fail before the relay is reported unreachable.
+const UNREACHABLE_AFTER: u32 = 3;
+
+/// Counts connections that never got through, to say so once.
+#[derive(Default)]
+struct Reachability {
+    fails: u32,
+}
+
+impl Reachability {
+    /// The error to report, once per outage. A connection that linked, or that lasted longer than a silent relay
+    /// can hold one, did reach the relay.
+    fn after(&mut self, r: Result<(), ReachError>, linked: bool, lasted: Duration) -> Option<ReachError> {
+        match r {
+            Err(e @ (ReachError::Io | ReachError::Timeout)) if !linked && lasted <= DEAD_AFTER + PING_EVERY => {
+                self.fails = self.fails.saturating_add(1);
+                (self.fails == UNREACHABLE_AFTER).then_some(e)
+            }
+            _ => {
+                self.fails = 0;
+                None
+            }
+        }
+    }
+}
+
 /// Reconnects with backoff until `inbound` is closed. A refusal that will not fix itself by retrying (a bad address,
 /// plain TCP beyond loopback, an untrusted certificate or a pin mismatch) is printed once to stderr as its code, and the
-/// loop keeps retrying the same address: it never falls back to anything weaker.
+/// loop keeps retrying the same address: it never falls back to anything weaker. A relay that cannot be reached
+/// [`UNREACHABLE_AFTER`] times in a row is reported once, until a connection gets through again.
 pub async fn run_forever(addr: String, peer: Peer, inbound: UnboundedSender<Inbound>, mut outbound: UnboundedReceiver<Msg>) {
     let mut wait = BACKOFF_MIN / 2;
     let mut said: Option<ReachError> = None;
+    let mut reach = Reachability::default();
     while !inbound.is_closed() {
         let mut linked = false;
+        let started = Instant::now();
         let r = run_connection_inner(&addr, &peer, &inbound, &mut outbound, &mut linked).await;
+        if let Some(e) = reach.after(r, linked, started.elapsed()) {
+            eprintln!("robin reach: relay unreachable ({e})");
+        }
         if let Err(e @ (ReachError::Address | ReachError::Plain | ReachError::Tls | ReachError::TlsPin)) = r {
             if said != Some(e) {
                 eprintln!("robin reach: relay refused ({e})");
@@ -299,6 +334,31 @@ mod tests {
         }).await.expect("dead within 35 s");
         assert_eq!(r, Err(ReachError::Timeout));
         assert!(t1.elapsed() <= Duration::from_secs(31));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_oversized_message_is_dropped_and_the_link_stays_up() {
+        let (task, mut theirs, out) = linked_mac().await;
+        out.send(Msg::Step { task: "t".into(), step: 1, say: "x".repeat(MAX_FRAME) }).unwrap();
+        out.send(Msg::Done { task: "t".into(), steps: 1 }).unwrap();
+        let f = read_frame(&mut theirs).await.unwrap();
+        assert!(!f.is_empty() && f.len() < 200, "the next message arrives: {}", f.len());
+        assert!(!task.is_finished());
+    }
+
+    #[test]
+    fn an_unreachable_relay_is_reported_once_per_outage() {
+        let mut r = Reachability::default();
+        let short = Duration::from_secs(1);
+        let fail = |r: &mut Reachability| r.after(Err(ReachError::Io), false, short);
+        assert_eq!([fail(&mut r), fail(&mut r), fail(&mut r), fail(&mut r)], [None, None, Some(ReachError::Io), None]);
+        assert_eq!(r.after(Err(ReachError::Io), true, short), None);
+        assert_eq!([fail(&mut r), fail(&mut r), fail(&mut r)], [None, None, Some(ReachError::Io)], "a new outage");
+        // connections that stayed up, waiting for the other side, are not failures
+        let mut r = Reachability::default();
+        for _ in 0..5 {
+            assert_eq!(r.after(Err(ReachError::Io), false, Duration::from_secs(600)), None);
+        }
     }
 
     #[test]

@@ -39,6 +39,32 @@ use tokio::task::JoinHandle;
 
 /// With no app connected for this long, robind exits: it never outlives its app.
 const ALONE_EXIT_MS: f64 = 5000.0;
+/// How long robind waits for the first connection after it starts.
+const FIRST_CONNECT_MS: f64 = 60_000.0;
+/// Pause after a failed accept.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
+/// The next connection on `l`.
+async fn accept(l: &UnixListener) -> tokio::net::UnixStream {
+    retried(|| l.accept()).await.0
+}
+
+/// An accept that fails (out of file descriptors) is tried again after a pause: the waiting connection stays queued,
+/// so trying at once would spin the event loop. The first failure of a run is logged.
+async fn retried<T, F: std::future::Future<Output = std::io::Result<T>>>(mut accept: impl FnMut() -> F) -> T {
+    let mut said = false;
+    loop {
+        match accept().await {
+            Ok(v) => return v,
+            Err(e) => {
+                if !std::mem::replace(&mut said, true) {
+                    eprintln!("robind: accept failed kind={:?}", e.kind());
+                }
+                tokio::time::sleep(ACCEPT_RETRY).await;
+            }
+        }
+    }
+}
 /// How often robind checks that the app that said hello is still running.
 const PID_CHECK_MS: f64 = 1000.0;
 
@@ -1049,7 +1075,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path)?;
     // SAFETY: flock on a file descriptor we own and keep open for the life of the process.
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        eprintln!("robind: another robind is already running (lock {} is held). Exiting.", lock_path.display());
+        eprintln!("robind: another robind is already running (lock held). Exiting.");
         std::process::exit(2);
     }
     // The app reads this to stop a daemon it did not start (an older one still holding the lock).
@@ -1091,7 +1117,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let _ = std::fs::remove_file(&socket_path);
     let listener = UnixListener::bind(&socket_path)?;
     std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
-    eprintln!("robind: listening on {}", socket_path.display());
+    eprintln!("robind: listening");
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Ev>();
     // P6: rules.md and me.md, reloaded on change (polled every 2 s). A missing file is empty.
@@ -1206,11 +1232,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let _ = std::fs::remove_file(p);
             let l = UnixListener::bind(p)?;
             std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600))?;
-            eprintln!("robind: eval socket {}", p.display());
+            eprintln!("robind: eval socket listening");
             let etx = ev_tx.clone();
             Some(tokio::spawn(async move {
                 loop {
-                    let Ok((mut stream, _)) = l.accept().await else { continue };
+                    let mut stream = accept(&l).await;
                     let etx = etx.clone();
                     tokio::spawn(async move {
                         while let Ok(Some(buf)) = read_frame(&mut stream).await {
@@ -1237,7 +1263,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let etx = ev_tx.clone();
         Some(tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = l.accept().await else { continue };
+                let stream = accept(&l).await;
                 // SAFETY: geteuid has no preconditions.
                 let me = unsafe { libc::geteuid() };
                 if stream.peer_cred().map(|c| c.uid()).ok() != Some(me) {
@@ -1259,7 +1285,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let etx = ev_tx.clone();
         Some(tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = l.accept().await else { continue };
+                let stream = accept(&l).await;
                 // SAFETY: geteuid has no preconditions.
                 let me = unsafe { libc::geteuid() };
                 if stream.peer_cred().map(|c| c.uid()).ok() != Some(me) {
@@ -1273,7 +1299,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let accept = tokio::spawn(async move {
         let mut next = 0u64;
         loop {
-            let Ok((stream, _)) = listener.accept().await else { continue };
+            let stream = accept(&listener).await;
             next += 1;
             let id = next;
             let (mut rd, mut wr) = stream.into_split();
@@ -1313,8 +1339,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
     let mut client: Option<Client> = None;
-    // Since when no app is connected (after one was), and the pid the connected app gave in its hello.
-    let mut alone_since: Option<f64> = None;
+    // Since when no app is connected, and the pid the connected app gave in its hello. An app that dies before it ever
+    // connects must not leave robind running: the first connection has longer.
+    let mut alone_since: Option<f64> = Some(now_ms() + FIRST_CONNECT_MS - ALONE_EXIT_MS);
     // When the app went away without stopping robind first, as in a crash.
     let mut app_gone: Option<SystemTime> = None;
     let mut app_pid: Option<i32> = None;
@@ -1955,6 +1982,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let answered = b.look.take_answered();
         engine.set_look_busy(now_ms(), b.look.busy(), answered);
         engine.set_hands(b.hands.mode());
+        // P6: a phone task that now waits for someone at the Mac says so on the phone.
+        if let Some((r, tx)) = b.remote.as_mut() {
+            if let Some(m) = r.on_mode(b.hands.mode()) {
+                let _ = tx.send(m);
+            }
+        }
         engine.set_notify_follow(b.notify.follow_who(now_ms()));
         engine.set_guide(b.guide.mode());
         engine.set_teach(b.teach.mode());
@@ -1994,7 +2027,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             _ = tokio::time::sleep(sleep) => {
                 let now = now_ms();
                 if alone_at.is_some_and(|t| now + 0.5 >= t) {
-                    eprintln!("robind: no app for {} s, exiting", ALONE_EXIT_MS / 1000.0);
+                    eprintln!("robind: no app connected, exiting");
                     app_gone = alone_since.map(|t| UNIX_EPOCH + Duration::from_millis(t as u64));
                     break;
                 }
@@ -2359,7 +2392,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             // Heard while Robin speaks: only its wake-word controls count (engine.rs), nothing else hears it.
                             Incoming::Transcript(t) if t.speaking => {
-                                eprintln!("robind: transcript utt={} words={} final={} speaking", t.utterance, t.text.split_whitespace().count(), t.is_final);
+                                if t.is_final {
+                                    eprintln!("robind: transcript utt={} words={} final=true speaking", t.utterance, t.text.split_whitespace().count());
+                                }
                                 engine.set_teach(b.teach.mode());
                                 engine.set_tour(b.teach.touring());
                                 engine.on_transcript(now, &t)
@@ -2377,7 +2412,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 teach_outs(&mut b, r, &dg)
                             }
                             Incoming::Transcript(t) => 'heard: {
-                                eprintln!("robind: transcript utt={} words={} final={}", t.utterance, t.text.split_whitespace().count(), t.is_final);
+                                // Partials arrive many times a second: only the final text is logged.
+                                if t.is_final {
+                                    eprintln!("robind: transcript utt={} words={} final=true", t.utterance, t.text.split_whitespace().count());
+                                }
                                 engine.set_drawing(dg.active.load(std::sync::atomic::Ordering::SeqCst));
                                 engine.set_board_labels(&dg.board_labels());
                                 // An answer that just went out opens the conversation before this text is judged.
@@ -2461,7 +2499,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 b.hands.on_act_result(now, &id, ok, error.as_deref(), data.as_ref())
                             }
                             Incoming::UserInput { kind, key, .. } => {
-                                eprintln!("robind: user_input {kind}");
+                                // Pointer, click, scroll and key reports arrive up to ten a second each: not logged.
+                                if kind == "esc" || key.is_some() {
+                                    eprintln!("robind: user_input {kind}");
+                                }
                                 b.ambient.on_user_input(now);
                                 b.monitor.on_user_input(now, &kind, key.as_deref());
                                 b.notify.on_user_input(now);
@@ -2473,6 +2514,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             Incoming::Choice { id, ok, option, text, why } => {
                                 b.screen.answered(&id);
+                                // Another card took this one's place: the user never answered it, so it is not a dismissal.
+                                let replaced = why.as_deref() == Some("replaced");
                                 eprintln!("robind: choice {id} ok={ok}{}{}", option.map(|i| format!(" option={i}")).unwrap_or_default(), if text.is_some() { " typed" } else { "" });
                                 match &b.mem {
                                     _ if b.forget_card.as_ref().is_some_and(|f| f.0 == id) => {
@@ -2531,11 +2574,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                     _ if b.monitor.owns(&id) => {
                                         let busy = b.busy();
-                                        let r = b.monitor.on_choice(now, &id, ok, busy);
+                                        let r = if replaced { b.monitor.replaced() } else { b.monitor.on_choice(now, &id, ok, busy) };
                                         b.monitor_outs(r)
                                     }
                                     _ if b.ambient.owns(&id) => {
-                                        let r = b.ambient.on_choice(now, &id, ok);
+                                        let r = if replaced { b.ambient.replaced(now) } else { b.ambient.on_choice(now, &id, ok) };
                                         b.ambient_outs(r)
                                     }
                                     _ if b.guide.owns(&id) => {
@@ -2544,7 +2587,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         b.guide.on_choice(now, &id, ok, hands_busy, &nt)
                                     }
                                     _ if b.notify.owns(&id) => {
-                                        let r = b.notify.on_choice(now, &id, ok);
+                                        let r = if replaced { b.notify.replaced(now) } else { b.notify.on_choice(now, &id, ok) };
                                         b.notify_outs(r)
                                     }
                                     _ if b.agents.owns(&id) => {
@@ -2553,6 +2596,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         let r = b.agents.on_choice(now, &id, reply, g);
                                         b.agents_outs(r)
                                     }
+                                    Some(m) if b.offers.owns(&id) && replaced => b.offers.replaced(now, m),
                                     Some(m) if b.offers.owns(&id) => {
                                         let busy = b.busy();
                                         b.offers.on_choice(now, &id, ok, busy, m)
@@ -2739,5 +2783,24 @@ mod voice_tests {
         assert!(speech_muted(&sp("an.h1"), true, true));
         assert!(!speech_muted(&sp("jb.s1"), true, true));
         assert!(!speech_muted(&Outgoing::SpeakStop, false, true));
+    }
+}
+
+#[cfg(test)]
+mod accept_tests {
+    use super::{retried, ACCEPT_RETRY};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_accept_pauses_before_the_next_try() {
+        let t0 = tokio::time::Instant::now();
+        let mut tries = 0;
+        let got = retried(|| {
+            tries += 1;
+            let n = tries;
+            async move { if n < 3 { Err(std::io::Error::other("too many open files")) } else { Ok(n) } }
+        })
+        .await;
+        assert_eq!(got, 3);
+        assert_eq!(t0.elapsed(), ACCEPT_RETRY * 2);
     }
 }

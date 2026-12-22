@@ -2796,7 +2796,7 @@ mod tests {
         // dropped files: paths only, nothing untrusted; the next task has no subject
         h.set_subject(Some(Subject::Files(vec!["/Users/x/report.pdf".into()])));
         let j = started(&mut h, 100.0);
-        assert!(j.content[1]["text"].as_str().unwrap().contains("- /Users/x/report.pdf"));
+        assert!(j.content[1]["text"].as_str().unwrap().contains("- \"/Users/x/report.pdf\""));
         assert!(act(&h.on_model_done(110.0, &j.id, j.attempt, Ok(TYPE_USER.into()))).is_some());
         h.on_hook(200.0, &Hook::Stop);
         let j = started(&mut h, 300.0);

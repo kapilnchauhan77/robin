@@ -68,11 +68,37 @@ impl RelayAddr {
     }
 }
 
+/// One address of several gets this long before the next is tried.
+const ADDR_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// The first address that connects. A silently dropped address must not use up [`CONNECT_TIMEOUT`], so each but the
+/// last gets [`ADDR_TIMEOUT`]. The last has whatever is left.
+async fn first_ok<A, T, F>(addrs: Vec<A>, mut connect: impl FnMut(A) -> F) -> std::io::Result<T>
+where
+    F: std::future::Future<Output = std::io::Result<T>>,
+{
+    let mut last = std::io::Error::from(std::io::ErrorKind::NotFound);
+    let n = addrs.len();
+    for (i, a) in addrs.into_iter().enumerate() {
+        let r = if i + 1 == n {
+            connect(a).await
+        } else {
+            tokio::time::timeout(ADDR_TIMEOUT, connect(a)).await.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+        };
+        match r {
+            Ok(t) => return Ok(t),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
 /// Opens the connection described by `addr`.
 pub async fn dial(addr: &str) -> Result<(Reader, Writer), ReachError> {
     let a = RelayAddr::parse(addr)?;
     let work = async {
-        let tcp = TcpStream::connect((a.host.as_str(), a.port)).await?;
+        let addrs = tokio::net::lookup_host((a.host.as_str(), a.port)).await?.collect();
+        let tcp = first_ok(addrs, TcpStream::connect::<std::net::SocketAddr>).await?;
         let _ = tcp.set_nodelay(true);
         keepalive(&tcp);
         let config = match &a.security {
@@ -222,6 +248,20 @@ mod tests {
 
     fn parse(s: &str) -> Result<RelayAddr, ReachError> {
         RelayAddr::parse(s)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_first_address_does_not_hide_the_second() {
+        let t0 = tokio::time::Instant::now();
+        let r = tokio::time::timeout(CONNECT_TIMEOUT, first_ok(vec![1u8, 2], |a| async move {
+            if a == 1 {
+                std::future::pending::<()>().await;
+            }
+            Ok(a)
+        }))
+        .await;
+        assert_eq!(r.expect("inside the limit").unwrap(), 2);
+        assert_eq!(t0.elapsed(), ADDR_TIMEOUT);
     }
 
     #[test]

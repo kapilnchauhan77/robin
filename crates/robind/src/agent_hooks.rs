@@ -413,6 +413,12 @@ pub fn hook_path_ok(hook: &Path, home: &Path) -> Result<(), String> {
     }
 }
 
+/// The text of a settings file; empty when there is none. Any other failure (no permission, not UTF-8) is an error, so
+/// the installer never takes a file it cannot read for an empty one and writes over it.
+pub fn read_file(path: &Path) -> std::io::Result<String> {
+    std::fs::read_to_string(path).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(String::new()) } else { Err(e) })
+}
+
 /// Writes `after` to the real file behind `path` (a symlink is followed and stays a symlink). The old text goes to a
 /// new `<file>.robin-backup-<secs>[-n]` (0600, never overwriting one), the new text through a 0600 temp file created
 /// with `create_new`, given the file's own permissions, then renamed into place. Returns the file written and the
@@ -752,6 +758,15 @@ mod tests {
         assert!(hook_path_ok(Path::new("/private/var/folders/x/T/AppTranslocation/ABC/d/Robin.app/Contents/MacOS/robin-hook"), home).unwrap_err().contains("translocated"));
         assert!(hook_path_ok(Path::new("/Users/k/Downloads/Robin.app/Contents/MacOS/robin-hook"), home).is_err());
         assert!(hook_path_ok(Path::new("/Users/k/robin/target/debug/robin-hook"), home).is_err());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_an_empty_one() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.json");
+        assert_eq!(read_file(&p).unwrap(), "");
+        std::fs::write(&p, b"{\"model\":\"\xff\"}").unwrap();
+        assert!(read_file(&p).is_err());
     }
 
     #[test]

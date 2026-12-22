@@ -86,6 +86,8 @@ enum Ev {
     AgentEventLive(agents::Event, bool),
     AgentsScanned(u64, Vec<agents::Session>, Option<agents::Project>),
     AgentJobDone(String, Result<agents::Done, String>),
+    /// "Open" found no app for the session in this folder.
+    AgentNoWindow(Option<i32>, String),
     /// `robin-history refresh` ended: its exit code and when it started.
     HistoryDone(Option<i32>, f64),
     /// `graph.json` read and parsed on a worker thread (None: unreadable, the loaded graph stays).
@@ -555,7 +557,7 @@ impl Brains {
         let guard = codemap::RawFile(raw.clone());
         let prompt = doc.as_deref().map_or_else(codemap::prompt, codemap::doc_prompt);
         let job = agents::Job {
-            id: id.clone(), agent: agents::Agent::Codex, args: codemap::codex_args(&raw, prompt), cwd: root.clone(), mkdir: false, answer_file: raw.clone(),
+            id: id.clone(), agent: agents::Agent::Codex, args: codemap::codex_args(&raw, prompt), stdin: None, cwd: root.clone(), mkdir: false, answer_file: raw.clone(),
             robin_codex_home: true, claude_json: false, timeout_ms: CODEMAP_TIMEOUT_MS, track: None,
         };
         let tx = self.ev_tx.clone();
@@ -638,6 +640,7 @@ impl Brains {
             busy: self.busy(),
             card_up: self.cards_up().besides(Unasked::Agents),
             quiet: proactive::in_quiet_hours(&self.rules.get(), s, proactive::local_offset_secs(s)),
+            screen_free: self.screen.free(now),
             jobs_full: self.jobs.running() >= jobs::MAX_JOBS,
         }
     }
@@ -671,7 +674,7 @@ impl Brains {
                 }
                 GOut::Run(job) => {
                     eprintln!("robind: agents run {} {}", job.id, job.agent.as_str());
-                    // A hand-off is a job (docs/JOBS.md): its card, ETA and status come from jobs.rs.
+                    // A hand-off or a message is a job (docs/JOBS.md): its card, ETA and status come from jobs.rs.
                     if let Some((kind, label)) = &job.track {
                         self.jobs.set_screen_free(!self.busy() && self.screen.free(now_ms()));
                         let r = self.jobs.start(now_ms(), &job.id, *kind, label, 0, jobs::Then::Agents, None);
@@ -693,12 +696,16 @@ impl Brains {
                     });
                     self.agent_runs.push((id, h.abort_handle()));
                 }
-                GOut::OpenSession { session } => {
+                GOut::OpenSession { session, cwd } => {
+                    let tx = self.ev_tx.clone();
                     tokio::task::spawn_blocking(move || {
-                        let app = agents::claude_pid(&home_dir(), &session).and_then(|pid| agents::host_app(pid, &ps_parent));
+                        let pid = agents::claude_pid(&home_dir(), &session, &|p| !pid_gone(p));
+                        let app = pid.and_then(|pid| agents::host_app(pid, &ps_parent));
                         eprintln!("robind: agents open found={}", app.is_some());
                         if let Some(app) = app {
                             let _ = std::process::Command::new("/usr/bin/open").args(["-a", &app]).stdin(std::process::Stdio::null()).status();
+                        } else {
+                            let _ = tx.send(Ev::AgentNoWindow(pid, cwd));
                         }
                     });
                 }
@@ -710,6 +717,8 @@ impl Brains {
                         tokio::spawn(async move {
                             let _ = tokio::process::Command::new("/usr/bin/open").arg("--").arg(&p).stdin(std::process::Stdio::null()).status().await;
                         });
+                    } else {
+                        res.push(Out::Send(robind::ipc::Outgoing::Card { text: "That answer file is gone.".into(), ttl_ms: 6000, error: true }));
                     }
                 }
             }
@@ -788,7 +797,7 @@ fn ps_parent(pid: i32) -> Option<(i32, String)> {
     Some((pp.trim().parse().ok()?, exe.trim().to_string()))
 }
 
-/// One agent run (docs/AGENTS.md): the agent's own CLI in the folder, no stdin, with `ROBIN_AGENT_JOB` set so its hooks
+/// One agent run (docs/AGENTS.md): the agent's own CLI in the folder, prompt on stdin, with `ROBIN_AGENT_JOB` set so its hooks
 /// stay quiet, the usual tool folders on PATH (a login item gets a bare one), killed at the time limit. The answer:
 /// Codex's `-o` file or the standard output, saved to the answer file when there is one. Untrusted: shown only.
 async fn run_agent_job(job: agents::Job) -> Result<agents::Done, String> {
@@ -2210,7 +2219,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         // from a running Codex.
                         let tx = b.ev_tx.clone();
                         tokio::task::spawn_blocking(move || {
-                            let live = e.agent == agents::Agent::Codex || agents::claude_pid(&home_dir(), &e.session).is_some_and(|p| !pid_gone(p));
+                            let live = e.agent == agents::Agent::Codex || agents::claude_pid(&home_dir(), &e.session, &|p| !pid_gone(p)).is_some();
                             let _ = tx.send(Ev::AgentEventLive(e, live));
                         });
                     }
@@ -2280,6 +2289,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let r = b.agents.on_job_done(now_ms(), &id, res, g);
                         outs.extend(b.agents_outs(r));
                         flush(outs, &client, &mut audit, &mut b, &dg);
+                    }
+                    Ev::AgentNoWindow(pid, cwd) => {
+                        let text = agents::no_window_text(pid, &cwd, &home_dir());
+                        flush(vec![Out::Send(robind::ipc::Outgoing::Card { text, ttl_ms: 6000, error: true })], &client, &mut audit, &mut b, &dg);
                     }
                     Ev::Projects(folders) => {
                         engine.set_project_names(folders.iter().filter(|(_, git)| *git).filter_map(|(p, _)| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect());

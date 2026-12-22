@@ -7,8 +7,10 @@
 //! word counts and timings. Every change is saved to ~/Robin/boards/<date-time>.excalidraw.
 pub mod board;
 pub mod graph;
+mod align;
 pub mod point;
 pub mod session;
+pub mod split;
 pub mod trigger;
 
 use crate::apps::normalize;
@@ -198,8 +200,6 @@ pub const LONG_WORDS: usize = 30;
 const HOLD_BACK_WORDS: usize = 5;
 /// A finished sentence this long is sent while the speaker goes on.
 const SENTENCE_WORDS: usize = 8;
-/// How far the words already sent may have moved in a revised text.
-const REVISED_WORDS: usize = 4;
 
 #[derive(Debug)]
 struct Heard {
@@ -210,31 +210,8 @@ struct Heard {
     closed: bool,
     /// The words of this utterance taken so far, normalised.
     taken: Vec<String>,
-}
-
-/// Where the words after `taken` start in `text`. The recogniser may have changed the earlier words since they were
-/// taken, so the last ones are looked for near where they were.
-fn after_taken(text: &str, taken: &[String]) -> usize {
-    if taken.is_empty() {
-        return 0;
-    }
-    let words: Vec<(usize, String)> = text.split_whitespace().map(|w| (w.as_ptr() as usize - text.as_ptr() as usize + w.len(), normalize(w))).collect();
-    let n = taken.len();
-    let mut at = n.min(words.len());
-    'found: for k in (1..=n.min(3)).rev() {
-        let last = &taken[n - k..];
-        // One short word ("the") is found anywhere: only a longer one is looked for further away.
-        let reach = if k == 1 && last[0].len() < 4 { 1 } else { REVISED_WORDS };
-        for d in 0..=reach {
-            for e in [n + d, n.saturating_sub(d)] {
-                if e >= k && e <= words.len() && words[e - k..e].iter().map(|w| &w.1).eq(last) {
-                    at = e;
-                    break 'found;
-                }
-            }
-        }
-    }
-    if at == 0 { 0 } else { words[at - 1].0 }
+    /// Words taken from the last utterance that its final did not have: they may come again at the start of this one.
+    again: Vec<String>,
 }
 
 /// How many words of an unfinished text can go now: up to its last finished sentence, or a long stretch without one.
@@ -264,6 +241,10 @@ pub struct Tracker {
     /// Words of finished talk, and words of talk handed on. The audit shows both, so lost talk is seen.
     pub heard_words: usize,
     pub sent_words: usize,
+    /// Words said to Robin.
+    pub robin_words: usize,
+    /// Words taken that the last final did not have, and when it came.
+    left: Option<(Vec<String>, f64)>,
 }
 
 fn norm_words(s: &str) -> Vec<String> {
@@ -335,7 +316,15 @@ impl Tracker {
         self.take(now, None);
         let h = self.cur.as_mut().unwrap();
         h.closed = true;
-        self.heard_words += h.taken.len();
+        let all = h.text.split_whitespace().count();
+        let talk = match split_wake(&h.text) {
+            _ if !h.robin => all,
+            Some((pre, _)) => pre.split_whitespace().count(),
+            None => h.taken.len().min(all),
+        };
+        self.heard_words += talk;
+        self.robin_words += all - talk;
+        self.left = Some((align::left_over(&h.taken, &h.text), now)).filter(|l| !l.0.is_empty());
     }
 
     /// The part of the current utterance not taken yet joins the buffer: its first `words` words, or all of it.
@@ -343,7 +332,7 @@ impl Tracker {
         let Some(h) = self.cur.as_mut() else { return };
         // Said to Robin: only the talk before the wake word is talk ("The API writes to Postgres. Robin, add that.").
         let all = if h.robin { split_wake(&h.text).map(|(pre, _)| pre).unwrap_or_default() } else { h.text.trim().to_string() };
-        let from = after_taken(&all, &h.taken);
+        let from = align::after(&all, &h.taken);
         let rest = all[from..].trim();
         let text = match words {
             Some(n) => rest.split_whitespace().take(n).collect::<Vec<_>>().join(" "),
@@ -353,6 +342,7 @@ impl Tracker {
             return;
         }
         h.taken = all[..from].split_whitespace().chain(text.split_whitespace()).map(normalize).collect();
+        h.again.clear();
         // A filler alone is dropped. After other words it stays: "and" joins the sentence it continues.
         if is_filler(&text) && self.buf.is_empty() {
             self.sent_words += text.split_whitespace().count();
@@ -369,7 +359,7 @@ impl Tracker {
     /// The words of an utterance still being spoken that were not taken yet.
     fn open_text(&self) -> &str {
         match &self.cur {
-            Some(h) if !h.closed && !h.robin => h.text[after_taken(&h.text, &h.taken)..].trim(),
+            Some(h) if !h.closed && !h.robin => h.text[align::after(&h.text, &h.taken)..].trim(),
             _ => "",
         }
     }
@@ -387,11 +377,19 @@ impl Tracker {
         self.max_id = Some(t.utterance);
         if self.cur.as_ref().map(|h| h.id) != Some(t.utterance) {
             self.close_cur(now);
-            self.cur = Some(Heard { id: t.utterance, text: String::new(), speech_end: None, robin: false, closed: false, taken: Vec::new() });
+            let again = self.left.take().filter(|l| now - l.1 <= split::AGAIN_MS).map(|l| l.0).unwrap_or_default();
+            self.cur = Some(Heard { id: t.utterance, text: String::new(), speech_end: None, robin: false, closed: false, taken: Vec::new(), again });
         }
         let h = self.cur.as_mut().unwrap();
         if h.closed {
             return out;
+        }
+        if !h.again.is_empty() {
+            let is = align::again(&t.text, &h.again, t.is_final);
+            h.taken = if is == align::Again::No { Vec::new() } else { h.again.clone() };
+            if is == align::Again::All {
+                h.again.clear();
+            }
         }
         let was_robin = h.robin;
         // Follows the latest text: "Robin" alone, then "Robin said the API is slow", is talk. `robin` (the engine's
@@ -434,6 +432,7 @@ impl Tracker {
         self.close_cur(now);
         self.cur = None;
         self.max_id = None;
+        self.left = None;
         self.voice = None;
         self.flush().into_iter().collect()
     }
@@ -1287,7 +1286,7 @@ impl Ctl {
             "t": now, "kind": "diagram_end", "reason": reason, "error": error,
             "turns": st.turns, "skipped": st.skipped, "sessions": st.sessions,
             "nodes": st.graph.nodes.len(), "edges": st.graph.edges.len(), "groups": st.graph.groups.len(),
-            "heard_words": st.tracker.heard_words, "sent_words": st.tracker.sent_words, "pointed": st.pointed,
+            "heard_words": st.tracker.heard_words, "sent_words": st.tracker.sent_words, "robin_words": st.tracker.robin_words, "pointed": st.pointed,
             "ms_total": audit::diff(Some(st.started), Some(now)),
         }));
         if let Some(e) = error {

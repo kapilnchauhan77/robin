@@ -5,6 +5,7 @@ use crate::apps::{normalize, AppIndex};
 use crate::attention::{find_wake, tells_about_robin, Follow, FOLLOW_MS};
 use crate::audit::{self, Timing};
 use crate::diagram::point::{self, Names};
+use crate::diagram::split::{Part, View};
 use crate::grammar::{self, Resolved};
 use crate::ipc::{Action, Outgoing, PresenceState, Transcript};
 use crate::safety::{self, Risk};
@@ -149,6 +150,8 @@ pub struct Engine {
     look_busy: bool,
     /// Diagram mode is on (set by the caller): what is said to Robin that is not a command goes to the drawing.
     drawing: bool,
+    /// The utterance is a piece of one of the app's (diagram/split.rs): it opens no app on a pause.
+    cut: bool,
     /// The names on the board while drawing (set by the caller).
     board: Names,
     /// The same, normalised.
@@ -191,7 +194,7 @@ pub struct Engine {
 /// Utterance ids remembered as Robin's own voice.
 const ECHO_KEEP: usize = 16;
 /// Shown when an utterance dropped as Robin's echo ended after its speech while a question is open.
-pub const SAY_AGAIN: &str = "Didn\u{2019}t catch that, say it again.";
+pub(crate) const SAY_AGAIN: &str = "Didn\u{2019}t catch that, say it again.";
 
 /// What a transcript is ([`Engine::heard`]).
 #[derive(Debug, Clone, PartialEq)]
@@ -489,7 +492,7 @@ impl Engine {
         Self {
             index, utt: None, max_utt: None, follow: Follow::default(), idle_at: None, pending: HashMap::new(),
             finished: Vec::new(), next_id: 0, wake_follow_until: None, look_busy: false, drawing: false,
-            board: Names::default(), board_labels: Vec::new(), talk_chain: 0, hands: crate::hands::Mode::Idle, waiting_since: None, opened_at: None,
+            cut: false, board: Names::default(), board_labels: Vec::new(), talk_chain: 0, hands: crate::hands::Mode::Idle, waiting_since: None, opened_at: None,
             notify_follow: None, guide: crate::guide::Mode::Idle, teach: crate::teach::Mode::Idle, tour: false, jobs_on: false, projects: vec![], known_names: vec![], history_names: vec![], last_task_end: None, dismissed: false, front_chat: false,
             echo_utts: vec![], spoken: None,
         }
@@ -1269,7 +1272,7 @@ impl Engine {
                 // Without the wake word only low-risk commands may run, so a medium-risk one is not a candidate.
                 let resolved = grammar::parse(&cmd)
                     .and_then(|p| grammar::resolve(&p, &mut self.index))
-                    .filter(|_| !open_goal)
+                    .filter(|_| !open_goal && !self.cut)
                     .filter(|c| woke || safety::risk_of(c.kind()) == Risk::Low)
                     .filter(|_| diagram.is_none() && board.is_none());
                 // The recogniser sometimes glues a stray fragment onto the last word ("calculatorcul") and then
@@ -1464,6 +1467,7 @@ impl Engine {
         self.close_utt(now, &mut out);
         let saved = self.max_utt;
         let id = saved.unwrap_or(0) + 1;
+        self.cut = false;
         let t = Transcript { utterance: id, text: text.to_string(), is_final: true, t_speech_end: Some(now), t_heard: now, speaking: false };
         out.extend(self.on_transcript(now, &t));
         self.max_utt = saved;
@@ -1685,6 +1689,77 @@ impl Engine {
         }
         let hits = pairs.iter().filter(|p| said.contains(p)).count();
         hits as f64 >= ECHO_SHARE * pairs.len() as f64
+    }
+
+    /// What decides where an utterance is cut (diagram/split.rs).
+    pub fn view(&self, now: f64) -> View {
+        View { drawing: self.drawing, follow: self.follow.is_open(now), window: self.wake_follow_until.is_some_and(|t| now <= t), names: self.board.clone() }
+    }
+
+    /// A part of an utterance: what comes of it, and the words for the drawing, the monitor and ambient help with whether
+    /// they were said to Robin. `None`: Robin's own voice. A piece cut out of a longer utterance does only what
+    /// `takes_part` allows: "yes" in the middle of an explanation is no approval.
+    pub fn hear(&mut self, now: f64, p: &Part) -> (Vec<Out>, Option<(Transcript, bool)>) {
+        let heard = self.heard(now, &p.t);
+        self.cut = p.cut;
+        let refused = p.cut && p.t.is_final && matches!(heard, Heard::User(_)) && !self.takes_part(now, &p.t);
+        let outs = if refused {
+            // Heard, but not as the end of anything: nothing in it runs.
+            let mut out = self.on_transcript(now, &Transcript { is_final: false, t_speech_end: None, ..p.t.clone() });
+            let to_robin = self.utt.as_ref().is_some_and(|u| (u.woke || u.wake_follow) && !u.acted);
+            self.close_utt(now, &mut out);
+            let cmd = find_wake(&p.t.text).unwrap_or_else(|| normalize(&p.t.text));
+            if to_robin && !asks_nothing(&cmd) && !crate::look::is_dismissal(&cmd) {
+                out.push(Out::Send(Outgoing::Card { text: SAY_AGAIN.into(), ttl_ms: 4000, error: false }));
+            }
+            out
+        } else {
+            self.on_transcript(now, &p.t)
+        };
+        let Heard::User(t) = heard else { return (outs, None) };
+        let robin = self.addressed(t.utterance);
+        (outs, Some((t, robin)))
+    }
+
+    /// Whether a piece cut out of a longer utterance may act: orders for the drawing, questions about the screen, quiet
+    /// and help. Not an answer to a task or a lesson, and nothing that opens, quits, sends or starts anything else.
+    pub fn takes_part(&mut self, now: f64, t: &Transcript) -> bool {
+        use crate::diagram::{trigger, DiagramCmd};
+        let named = find_wake(&t.text);
+        let (window, follow) = match self.utt.as_ref().filter(|u| u.id == t.utterance) {
+            Some(u) => (u.wake_follow, u.follow_ok),
+            None => (self.wake_follow_until.is_some_and(|t| now <= t), false),
+        };
+        let to_robin = named.is_some() || window;
+        let cmd = named.unwrap_or_else(|| normalize(&t.text));
+        let stop = self.drawing && matches!(trigger::parse(&cmd), Some(DiagramCmd::Stop));
+        let answering = matches!(self.teach, crate::teach::Mode::Waiting | crate::teach::Mode::Thinking);
+        let reply = crate::hands::reply(&cmd, self.hands);
+        if self.hands == crate::hands::Mode::Asking || answering && !(stop && to_robin) {
+            return false;
+        }
+        if !to_robin {
+            return self.drawing && reply.is_none()
+                && (trigger::is_exit(&cmd) || talk_request(&cmd, &self.board_labels).is_some()
+                    || (follow || self.follow.is_open(now)) && points_at_shapes(&cmd, &self.board));
+        }
+        if let Some(r) = reply {
+            return r == crate::hands::Hook::Stop;
+        }
+        if is_restart(&cmd) || crate::jobs::hook(&cmd).is_some_and(|_| self.jobs_on || cmd.contains("job")) || crate::agents::doc_ask(&cmd).is_some()
+            || crate::teach::start(&cmd).is_some() || self.tour || grammar::parse(&cmd).and_then(|p| grammar::resolve(&p, &mut self.index)).is_some()
+        {
+            return false;
+        }
+        if cmd.is_empty() || matches!(trigger::parse(&cmd), Some(DiagramCmd::Start { .. })) {
+            return true;
+        }
+        if !self.drawing {
+            return trigger::first_order(&cmd).is_some();
+        }
+        stop || stops_drawing(&cmd) || board_intent(&cmd, &self.board, &self.board_labels).is_some() || talk_request(&cmd, &self.board_labels).is_some()
+            || point::misheard(&cmd, &self.board).is_some() || crate::look::question(&cmd).is_some() || crate::look::question_shaped(&cmd, t.text.contains('?'))
+            || voice_cmd(&cmd).is_some() || is_help(&cmd) || crate::look::is_dismissal(&cmd)
     }
 
     /// The app connection went away: unfinished actions are recorded as failed.

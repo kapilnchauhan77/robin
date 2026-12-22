@@ -18,6 +18,8 @@ final class NotificationWatcher {
     private var timer: Timer?
     /// Banners already sent (app, title, body), with when last on screen: a banner is read many times.
     private var seen: [String: Double] = [:]
+    /// Those of them on screen ever since they were sent.
+    private var showing: Set<String> = []
     private let queue = DispatchQueue(label: "robin.notifications", qos: .utility)
     private var reading = false
 
@@ -55,11 +57,18 @@ final class NotificationWatcher {
         if sent > 0 { log("notifications sent=\(sent)") }
     }
 
-    /// The banners not seen in the last 10 minutes. One that stays on screen stays seen.
+    /// The banners not sent in the last 10 minutes. One that stays on screen after it was sent stays seen. A repeat that
+    /// was held back does not count as seen again: with previews hidden, every message of an app looks the same.
     func fresh(_ banners: [Banner], now: Double) -> [Banner] {
+        func key(_ b: Banner) -> String { b.app + "\u{1}" + b.title + "\u{1}" + b.body }
+        showing.formIntersection(banners.map(key))
+        for k in showing { seen[k] = now }
         seen = seen.filter { now - $0.value < 600_000 }
         return banners.filter { b in
-            seen.updateValue(now, forKey: b.app + "\u{1}" + b.title + "\u{1}" + b.body) == nil
+            guard seen[key(b)] == nil else { return false }
+            seen[key(b)] = now
+            showing.insert(key(b))
+            return true
         }
     }
 }

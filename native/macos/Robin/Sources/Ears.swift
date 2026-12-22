@@ -217,6 +217,9 @@ final class Ears: @unchecked Sendable {
         status(s)
         onProblem?(s)
     }
+    private func waitOver() {
+        if lock.withLock({ let w = waitingFor; waitingFor = nil; return w != nil }) { onProblem?(nil) }
+    }
     private var isPaused: Bool { lock.lock(); defer { lock.unlock() }; return paused }
 
     private func run() async {
@@ -238,7 +241,7 @@ final class Ears: @unchecked Sendable {
             try? await Task.sleep(for: .seconds(pause))
             pause = min(pause * 2, 60)
         }
-        if lock.withLock({ let w = waitingFor; waitingFor = nil; return w != nil }) { onProblem?(nil) }
+        waitOver()
         if let f = audioFile {
             onStatus?("Listening (test audio)")
             guard let fmt = lockedFormat() else { return }
@@ -293,7 +296,8 @@ final class Ears: @unchecked Sendable {
         do {
             if let req = try await AssetInventory.assetInstallationRequest(supporting: [tr]) {
                 log("speech model download needed (installed=\(isInstalled(loc, Set(installed))))")
-                status("Downloading speech model\u{2026}")
+                let s = "Downloading speech model\u{2026}"
+                if audioFile == nil { wait(for: s) } else { status(s) }
                 try await req.downloadAndInstall()
             }
         } catch {
@@ -354,10 +358,12 @@ final class Ears: @unchecked Sendable {
             log("restarting analyzer")
             if await prepareAnalyzer() {
                 lock.withLock { restartScheduled = false }
+                waitOver()
                 // The tap converter depends on the analyzer format: rebuild it.
                 micQueue.async { [self] in rebuildConverter() }
                 status("Starting microphone")
             } else {
+                wait(for: "Speech model unavailable, retrying")
                 lock.withLock { restartScheduled = false }
                 scheduleAnalyzerRestart()
             }
@@ -395,9 +401,9 @@ final class Ears: @unchecked Sendable {
                 close(end: end, heard: heard)
             } else {
                 sendPartial(committed, end: end, heard: heard)
-                // Music or a fan can hide the quiet after speech: then the recogniser's own final, with nothing new
-                // after it, is the end.
-                if end == nil && !finalizing { closeIfNothingNew(utterance, results) }
+                // Music or a fan can hide the quiet after speech, or give only short bits of it: then the recogniser's
+                // own final, with nothing new after it, is the end.
+                if !finalizing { closeIfNothingNew(utterance, results, after: max(1500, finalizeMs(committed))) }
             }
         } else {
             volatileText = t
@@ -405,11 +411,11 @@ final class Ears: @unchecked Sendable {
         }
     }
 
-    private func closeIfNothingNew(_ u: Int, _ seen: Int) {
+    private func closeIfNothingNew(_ u: Int, _ seen: Int, after ms: Double) {
         Task { [self] in
-            try? await Task.sleep(for: .milliseconds(1500))
+            try? await Task.sleep(for: .milliseconds(ms))
             lock.withLock {
-                if utterance == u && results == seen && !finalizing && tracker.speechEndMs == nil { close(end: nil, heard: nowMs()) }
+                if utterance == u && results == seen && !finalizing { close(end: tracker.speechEndMs, heard: nowMs()) }
             }
         }
     }
@@ -439,6 +445,12 @@ final class Ears: @unchecked Sendable {
         log("transcript u=\(u) words=\(wordCount(full)) final=true")
         daemon.send(["type": "transcript", "utterance": u, "text": full, "final": true,
                      "t_speech_end": end as Any? ?? NSNull(), "t_heard": heard])
+    }
+
+    /// The sound level of the audio that goes to the recogniser.
+    func hear(_ p: UnsafePointer<Float>, count: Int, rate: Double, arrivalMs: Double) {
+        tracker.feed(p, count: count, rate: rate, arrivalMs: arrivalMs)
+        speechEndChanged()
     }
 
     /// The recogniser often has the whole command before 100 ms of quiet has passed, so the text it sent carried no
@@ -495,8 +507,7 @@ final class Ears: @unchecked Sendable {
             if !isPaused, let chunk = AVAudioPCMBuffer(pcmFormat: src, frameCapacity: n) {
                 chunk.frameLength = n
                 memcpy(chunk.floatChannelData![0], d + Int(pos), Int(n) * 4)
-                tracker.feed(chunk.floatChannelData![0], count: Int(n), rate: src.sampleRate, arrivalMs: nowMs())
-                speechEndChanged()
+                hear(chunk.floatChannelData![0], count: Int(n), rate: src.sampleRate, arrivalMs: nowMs())
                 if let out = convert(chunk, conv, fmt) { yield(out) }
             }
             pos += n
@@ -615,8 +626,7 @@ final class Ears: @unchecked Sendable {
             if isPaused { return }
             let arrival = nowMs()
             if let ch = buf.floatChannelData?[0] {
-                tracker.feed(ch, count: Int(buf.frameLength), rate: buf.format.sampleRate, arrivalMs: arrival)
-                speechEndChanged()
+                hear(ch, count: Int(buf.frameLength), rate: buf.format.sampleRate, arrivalMs: arrival)
             }
             lock.lock()
             let c = converter, fm = format

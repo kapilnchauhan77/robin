@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import AVFoundation
+import ServiceManagement
 
 @main
 struct RobinMain {
@@ -30,6 +31,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let ambientItem = NSMenuItem(title: "Ambient help", action: #selector(toggleAmbient), keyEquivalent: "")
     private static let ambientKey = "ambientHelp"
     private var ambientOn: Bool { UserDefaults.standard.bool(forKey: AppController.ambientKey) }
+    /// Off until the user turns it on. macOS remembers it, and System Settings can turn it off too.
+    private let loginItem = NSMenuItem(title: "Open at login", action: #selector(toggleLogin), keyEquivalent: "")
     private var screenLook: ScreenLook!
     private var ink: InkOverlay!
     private var hands: Hands!
@@ -221,6 +224,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ambientItem.target = self
         ambientItem.state = ambientOn ? .on : .off
         menu.addItem(ambientItem)
+        loginItem.target = self
+        menu.addItem(loginItem)
         micItem.target = self
         menu.addItem(micItem)
         screenItem.target = self
@@ -245,6 +250,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         paused.toggle()
         pauseItem.title = paused ? "Resume listening" : "Pause listening"
         ears.setPaused(paused)
+        presence.paused = paused
     }
 
     /// Ambient help: Robin listens to room talk and reads the front window's text to offer facts unasked.
@@ -254,6 +260,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ambientItem.state = on ? .on : .off
         presence.setAmbient(on)
         daemon.send(["type": "ambient", "on": on])
+    }
+
+    @objc private func toggleLogin() {
+        let s = SMAppService.mainApp
+        do { if s.status == .enabled { try s.unregister() } else { try s.register() } }
+        catch {
+            log("open at login failed: \((error as NSError).code)")
+            if s.status != .requiresApproval { statusLine.title = "Could not change \u{201C}Open at login\u{201D}" }
+        }
+        // Turned off in System Settings before: only the user can allow it again, there.
+        if s.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
     }
 
     @objc private func openAudit() {
@@ -274,6 +291,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         micItem.isHidden = flags.audioFile != nil || AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         screenItem.isHidden = flags.screenImage != nil || ScreenLook.screenAllowed
         axItem.isHidden = Snapper.allowed
+        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
     }
 
     @objc private func openMicSettings() {

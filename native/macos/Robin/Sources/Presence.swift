@@ -220,6 +220,12 @@ final class PresenceMark {
         if state == "listening" { apply(state: "listening", label: nil) }
     }
 
+    /// Listening is paused: the mark never says "listening". robind may still think so, since the final of the utterance
+    /// dropped by the pause never reaches it.
+    var paused = false {
+        didSet { if paused && state == "listening" { apply(state: "idle", label: nil) } }
+    }
+
     /// From robind. While drawing, remembers the label to come back to after heard words.
     func fromDaemon(state: String, label: String?) {
         if state == "drawing", let l = label {
@@ -228,7 +234,7 @@ final class PresenceMark {
             statusUntil = (l.hasPrefix("Drew") || l.hasPrefix("Nothing") || l == "Board cleared") ? Date().addingTimeInterval(2.0) : .distantPast
         }
         heardGen += 1
-        apply(state: state, label: label)
+        apply(state: paused && state == "listening" ? "idle" : state, label: label)
     }
 
     /// The error `label` is solved: the mark goes, unless it shows something else by now.

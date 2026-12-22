@@ -14,8 +14,10 @@ struct AppTests {
         steadySoundDoesNotHideTheEndOfSpeech()
         gapsInSpeechStaySpeech()
         await finalWithoutQuietClosesTheUtterance()
+        await beatDoesNotKeepTheUtteranceOpen()
         pausedWordsAreNotJoinedToLaterOnes()
         bannerOnScreenIsReportedOnce()
+        repeatedBannersAreStillReported()
         print(failed == 0 ? "all passed" : "\(failed) failed")
         exit(failed == 0 ? 0 : 1)
     }
@@ -71,6 +73,31 @@ struct AppTests {
         check(h.texts.last == "lovely weather" && h.texts.count == 4, "a final with nothing after it closes the utterance")
     }
 
+    /// Music with a beat: 250 ms louder, 250 ms softer. The recogniser's final comes at any point of the beat.
+    static func beatDoesNotKeepTheUtteranceOpen() async {
+        let all = (0..<20).map { _ in ears() }
+        let frames = [Float(0.06), 0.025].map { [Float](repeating: $0, count: 320) }
+        func beat(_ i: Int, _ n: Int, _ t: Double) {        // 20 ms frame n, each Ears 25 ms further into the beat
+            let frame = frames[(n * 20 + i * 25) % 500 < 250 ? 0 : 1]
+            all[i].0.hear(frame, count: 320, rate: 16_000, arrivalMs: t)
+        }
+        let start = nowMs()
+        for i in all.indices { for n in 0..<500 { beat(i, n, start - Double(500 - n) * 20) } }
+        var n = 500
+        func play(until end: Double) async {
+            while nowMs() < end {
+                while start + Double(n - 500) * 20 <= nowMs() { for i in all.indices { beat(i, n, start + Double(n - 500) * 20) }; n += 1 }
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        await play(until: nowMs() + 100)
+        for (e, _) in all { e.handle("Robin quit Mail", final: true) }
+        await play(until: nowMs() + 2500)
+        for (e, _) in all { e.handle("lovely weather", final: false) }
+        let closed = all.filter { $0.1.texts.last == "lovely weather" }.count
+        check(closed == all.count, "a final over music with a beat closes the utterance (\(closed) of \(all.count))")
+    }
+
     static func pausedWordsAreNotJoinedToLaterOnes() {
         let (e, h) = ears()
         e.handle("Robin quit Mail", final: true)
@@ -87,6 +114,18 @@ struct AppTests {
         var sent = 0
         for minute in 0...25 { sent += w.fresh(b, now: Double(minute) * 60_000).count }
         check(sent == 1, "a banner that stays on screen is new once")
+        _ = w.fresh([], now: 25 * 60_000 + 2000)
         check(w.fresh(b, now: 36 * 60_000).count == 1, "the same banner 11 minutes after it went is new")
+    }
+
+    /// Previews hidden: a message every 5 minutes for 2 hours, each on screen for three polls, all with the same text.
+    @MainActor static func repeatedBannersAreStillReported() {
+        let w = NotificationWatcher(daemon: Daemon())
+        let b = [Banner(app: "Messages", title: "Message", body: "")]
+        var sent = 0
+        for i in 0..<24 {
+            for poll in 0..<4 { sent += w.fresh(poll < 3 ? b : [], now: Double(i) * 300_000 + Double(poll) * 2000).count }
+        }
+        check(sent == 12, "banners with the same text are reported again after 10 minutes (\(sent))")
     }
 }

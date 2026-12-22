@@ -362,6 +362,18 @@ fn strip_lead(cmd: &str) -> &str {
     }
 }
 
+/// Said to Robin while drawing: an order for the drawing, also with a word before its verb ("also add a cache"), or a
+/// sentence that names a part of the drawing ("we need a box here", "stop drawing so many arrows").
+fn about_drawing(cmd: &str) -> bool {
+    let mut c = strip_lead(cmd);
+    while let Some(r) = ["also ", "just ", "kindly ", "then ", "next "].iter().find_map(|p| c.strip_prefix(p)) {
+        c = strip_lead(r);
+    }
+    let first = c.split_whitespace().next().unwrap_or("");
+    let part = |w: &str| BOARD_NOUNS.contains(&w) || matches!(w, "draw" | "drawing" | "line" | "lines" | "label" | "labels" | "labelling" | "labeling");
+    DRAW_VERBS.contains(&first) || c.split_whitespace().any(part)
+}
+
 fn has_words(hay: &str, needle: &str) -> bool {
     format!(" {hay} ").contains(&format!(" {needle} "))
 }
@@ -1726,7 +1738,8 @@ impl Engine {
 
     /// What decides where an utterance is cut (diagram/split.rs).
     pub fn view(&self, now: f64) -> View {
-        View { drawing: self.drawing, follow: self.follow.is_open(now), window: self.wake_follow_until.is_some_and(|t| now <= t), names: self.board.clone() }
+        let ran = self.utt.as_ref().filter(|u| u.early.is_some() && !u.closed).map(|u| u.id);
+        View { ran, drawing: self.drawing, follow: self.follow.is_open(now), window: self.wake_follow_until.is_some_and(|t| now <= t), names: self.board.clone() }
     }
 
     /// A part of an utterance: what comes of it, and the words for the drawing, the monitor and ambient help with whether
@@ -1749,6 +1762,11 @@ impl Engine {
         } else {
             self.on_transcript(now, &p.t)
         };
+        // "… Robin, open Notes" after talk: the talk may go on, so nothing opens on a pause. It opens at the end.
+        let after_talk = self.drawing && !p.t.is_final && crate::attention::split_wake(&p.t.text).is_some_and(|(pre, _)| !pre.is_empty());
+        if let Some(u) = self.utt.as_mut().filter(|_| after_talk) {
+            u.cand_se = None;
+        }
         let (mut outs, dropped): (Vec<Out>, Vec<Out>) = outs.into_iter().partition(|o| !p.cut || part_may(o));
         if !dropped.is_empty() && self.addressed(p.t.utterance) {
             outs.push(Out::Send(Outgoing::Card { text: SAY_AGAIN.into(), ttl_ms: 4000, error: false }));
@@ -1768,6 +1786,7 @@ impl Engine {
             None => (self.wake_follow_until.is_some_and(|t| now <= t), false),
         };
         let to_robin = named.is_some() || window;
+        let by_name = named.is_some();
         let cmd = named.unwrap_or_else(|| normalize(&t.text));
         let stop = self.drawing && matches!(trigger::parse(&cmd), Some(DiagramCmd::Stop));
         let answering = matches!(self.teach, crate::teach::Mode::Waiting | crate::teach::Mode::Thinking);
@@ -1792,8 +1811,9 @@ impl Engine {
         if !self.drawing {
             return trigger::first_order(&cmd).is_some();
         }
-        stop || stops_drawing(&cmd) || board_intent(&cmd, &self.board, &self.board_labels).is_some() || talk_request(&cmd, &self.board_labels).is_some()
-            || point::misheard(&cmd, &self.board).is_some() || crate::look::question(&cmd).is_some() || crate::look::question_shaped(&cmd, t.text.contains('?'))
+        // After a bare "Robin." any words are a request for the drawing, as they are when nothing follows them.
+        !by_name || stop || stops_drawing(&cmd) || board_intent(&cmd, &self.board, &self.board_labels).is_some() || talk_request(&cmd, &self.board_labels).is_some()
+            || about_drawing(&cmd) || point::misheard(&cmd, &self.board).is_some() || crate::look::question(&cmd).is_some() || crate::look::question_shaped(&cmd, t.text.contains('?'))
             || voice_cmd(&cmd).is_some() || is_help(&cmd) || crate::look::is_dismissal(&cmd)
     }
 

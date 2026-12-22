@@ -13,10 +13,6 @@ A line matches an action when all of its main words appear in the action's descr
 - post on Slack
 - create a calendar event
 
-## Allowed
-- open apps
-- search the web
-
 ## Quiet hours
 - 22:00-07:00
 - 12:30-13:30
@@ -26,7 +22,5 @@ A line matches an action when all of its main words appear in the action's descr
 - Keychain Access
 
 ## When
-- when a meeting starts, open the notes doc
 - when I open Zoom, mute Slack
 - at 09:00, open Mail
-- when the build fails, open the build log

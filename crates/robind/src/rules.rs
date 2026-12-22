@@ -27,12 +27,15 @@ pub type Minutes = u16;
 pub struct Rules {
     pub never: Vec<String>,
     pub ask_first: Vec<String>,
+    /// Read, but nothing uses it: rules only make Robin stricter.
     pub allowed: Vec<String>,
     /// `(start, end)` in minutes since midnight. `start > end` wraps past midnight.
     pub quiet: Vec<(Minutes, Minutes)>,
     pub ignore_apps: Vec<String>,
     /// `(trigger, action)` as written by the user, for example `("a meeting starts", "open the notes doc")`.
     pub when: Vec<(String, String)>,
+    /// Lines under `## Quiet hours` and `## When` that Robin cannot follow. The daemon tells the user ([`Rules::problem`]).
+    pub unread: (usize, usize),
 }
 
 pub fn default_rules_path() -> PathBuf {
@@ -152,21 +155,31 @@ impl Rules {
                 "never" => r.never.push(item.to_string()),
                 "ask first" => r.ask_first.push(item.to_string()),
                 "allowed" => r.allowed.push(item.to_string()),
-                "quiet hours" => {
-                    if let Some(q) = parse_quiet(item) {
-                        r.quiet.push(q);
-                    }
-                }
+                "quiet hours" => match parse_quiet(item) {
+                    Some(q) => r.quiet.push(q),
+                    None => r.unread.0 += 1,
+                },
                 "ignore apps" => r.ignore_apps.push(item.trim_matches('`').trim().to_string()),
                 "when" => {
-                    if let Some(w) = parse_when(item) {
-                        r.when.push(w);
+                    use crate::proactive::TriggerSpec::{AppOpened, Time};
+                    let w = parse_when(item);
+                    // Nothing reports meetings or builds yet, so those rules never run either.
+                    if !w.as_ref().is_some_and(|(t, _)| matches!(crate::proactive::parse_trigger(t), Some(AppOpened(_) | Time(_)))) {
+                        r.unread.1 += 1;
                     }
+                    r.when.extend(w);
                 }
                 _ => {}
             }
         }
         r
+    }
+
+    /// The card for lines Robin cannot follow: how many and where, never what they say.
+    pub fn problem(&self) -> Option<String> {
+        let part = |n: usize, section: &str| (n > 0).then(|| format!("{n} {} under {section}", if n == 1 { "line" } else { "lines" }));
+        let parts: Vec<String> = [part(self.unread.0, "Quiet hours"), part(self.unread.1, "When")].into_iter().flatten().collect();
+        (!parts.is_empty()).then(|| format!("I can\u{2019}t follow {} in rules.md.", parts.join(" and ")))
     }
 
     /// The tightest verdict the user's rules give on a described action ("send an email to Dana").
@@ -219,11 +232,14 @@ fn strip_bullet(line: &str) -> &str {
     l
 }
 
-/// "22:00-07:00", "22:00 to 07:00", "10pm - 7am", "22:00 – 07:00".
+/// "22:00-07:00", "from 22:00 to 07:00", "between 10pm and 7am", "22:00 – 24:00".
 fn parse_quiet(item: &str) -> Option<(Minutes, Minutes)> {
-    let norm = item.replace(" to ", "-").replace(['–', '—'], "-");
-    let (a, b) = norm.split_once('-')?;
-    Some((parse_clock(a)?, parse_clock(b)?))
+    let norm = item.to_lowercase().replace(" to ", "-").replace(" and ", "-").replace(['–', '—'], "-");
+    let s = norm.strip_prefix("from ").or_else(|| norm.strip_prefix("between ")).unwrap_or(&norm);
+    let (a, b) = s.split_once('-')?;
+    // Midnight as an end is the end of the day, so 00:00-24:00 is all of it.
+    let end = if matches!(b.trim(), "24:00" | "24") { 24 * 60 } else { parse_clock(b)? };
+    Some((parse_clock(a)?, end))
 }
 
 pub fn parse_clock(s: &str) -> Option<Minutes> {
@@ -473,6 +489,15 @@ mod tests {
     }
 
     #[test]
+    fn lines_robin_cannot_follow_are_counted_for_the_card() {
+        let r = Rules::parse("## Quiet hours\n- from 22:00 to 07:00\n- between 1pm and 2pm\n- 12:00-24:00\n");
+        assert_eq!((r.quiet.clone(), r.problem()), (vec![(1320, 420), (780, 840), (720, 1440)], None));
+        assert!(r.is_quiet(23 * 60 + 59));
+        let r = Rules::parse("## Quiet hours\n- 22:00-07:00 on weekdays\n## When\n- at 09:00 on Mondays, open Mail\n- when a meeting starts, open the notes doc\n- when I open Zoom, mute Slack\n");
+        assert_eq!(r.problem().as_deref(), Some("I can\u{2019}t follow 1 line under Quiet hours and 2 lines under When in rules.md."));
+    }
+
+    #[test]
     fn clock_formats() {
         assert_eq!(parse_clock("7:05"), Some(7 * 60 + 5));
         assert_eq!(parse_clock("12am"), Some(0));
@@ -541,8 +566,9 @@ mod tests {
     #[test]
     fn the_shipped_examples_parse() {
         let r = Rules::parse(include_str!("../../../docs/rules.example.md"));
-        assert_eq!((r.never.len(), r.ask_first.len(), r.allowed.len(), r.quiet.len(), r.ignore_apps.len(), r.when.len()), (2, 3, 2, 2, 2, 4));
-        assert_eq!(r.when[1], ("I open Zoom".to_string(), "mute Slack".to_string()));
+        assert_eq!((r.never.len(), r.ask_first.len(), r.quiet.len(), r.ignore_apps.len(), r.when.len()), (2, 3, 2, 2, 2));
+        assert_eq!(r.when[0], ("I open Zoom".to_string(), "mute Slack".to_string()));
+        assert_eq!(r.problem(), None, "every shipped line does something");
         assert!(!Me::parse(include_str!("../../../docs/me.example.md")).text.is_empty());
     }
 }

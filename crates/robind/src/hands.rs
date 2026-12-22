@@ -92,6 +92,8 @@ pub enum Hook {
     Deny,
     Resume,
     Stop,
+    /// A demo step the user skipped: ends like Stop, without a card or a change of the mark (the next step shows).
+    Skip,
     /// The user's answer to a task's question, in their own words (section 1.3). `named`: said with the wake word (or
     /// picked on the card), so it is surely the user's.
     Answer { text: String, named: bool },
@@ -830,10 +832,17 @@ fn describe(p: &Planned, app: &str) -> (String, String) {
     (format!("{what} Say \u{201C}yes\u{201D} or \u{201C}no\u{201D}."), yes)
 }
 
+/// `path` is in the user's Downloads folder, as far as its text tells.
+fn in_downloads(path: &str) -> bool {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let rel = path.strip_prefix("~/").or_else(|| path.strip_prefix(&home).filter(|_| !home.is_empty()).and_then(|r| r.strip_prefix('/')));
+    rel.is_some_and(|r| r.to_lowercase().starts_with("downloads/") && !r.split('/').any(|c| c == ".."))
+}
+
 /// Plain words for what the action does, for the `## Never` and `## Ask first` lines of rules.md: the action, its
 /// target, its risk class (`send`, `delete`, `pay`, `write`, or a skill's declared risk), the front app and the window.
 fn rule_words(p: &Planned, app: &str, window: &str, risk: Option<&str>) -> String {
-    let what = match &p.action {
+    let mut what = match &p.action {
         Action::Press { .. } | Action::Click { .. } => format!("press click {}", p.label),
         Action::Key { keys } => format!("press key {keys}"),
         Action::SetValue { text, .. } | Action::Type { text, .. } => format!("type write enter {text} into {}", p.label),
@@ -845,6 +854,22 @@ fn rule_words(p: &Planned, app: &str, window: &str, risk: Option<&str>) -> Strin
         Action::Tool { server, name, .. } => format!("{server} {}", name.replace(['_', '-', '.'], " ")),
         Action::Wait { .. } => String::new(),
     };
+    // The words people write in a rule for what these do: "send money", "delete files outside Downloads".
+    let pays = |s: &str| ["pay", "purchase", "buy", "transfer"].iter().any(|w| s.to_lowercase().contains(w));
+    if risk == Some("pay") || matches!(&p.action, Action::Tool { name, .. } if pays(name)) {
+        what += " send money";
+    }
+    if let Action::Skill { name, args } = &p.action {
+        if name == "finder.trash" {
+            what += " files";
+            for path in args["paths"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                what += &format!(" {path}");
+                if !in_downloads(path) {
+                    what += " outside Downloads";
+                }
+            }
+        }
+    }
     format!("{what} {} in {app} {window}", risk.unwrap_or(""))
 }
 
@@ -1064,6 +1089,10 @@ impl Hands {
                 self.look(now, &mut out);
             }
             Hook::Stop => self.end(now, "stopped", "user", Some((STOPPED, false)), &mut out),
+            Hook::Skip => {
+                self.end(now, "stopped", "skipped", None, &mut out);
+                out.retain(|o| !matches!(o, Out::Send(Outgoing::Presence { .. })));
+            }
             Hook::Approve => self.approve(now, true, &mut out),
             Hook::Deny => self.approve(now, false, &mut out),
             Hook::Answer { text, named } => self.answer(now, text, *named, &mut out),
@@ -2213,6 +2242,28 @@ mod tests {
         let o = h.on_hook(100.0, &Hook::Start { utt: 2, goal: "type hello".into(), speech_end: None, trust: Default::default() });
         let o = h.on_screen(200.0, &Screen { front_app: Some("1Password".into()), ..screen(&cap(&o), std_els()) });
         assert!(h.take_jobs().is_empty() && card(&o).as_deref() == Some(ERR_IGNORED));
+    }
+
+    #[test]
+    fn the_shipped_never_lines_stop_a_payment_and_a_delete_outside_downloads() {
+        let rules = Rules::parse(include_str!("../../../docs/rules.example.md"));
+        let run = |action: &str| {
+            let mut h = hands();
+            h.set_context(Arc::new(rules.clone()), Arc::new(Me::default()));
+            let c = cap(&h.on_hook(0.0, &Hook::Start { utt: 1, goal: "do it".into(), speech_end: None, trust: Default::default() }));
+            let mut els = std_els();
+            els.push(el("e5", "AXButton", "Pay now", 300.0, 10.0));
+            h.on_screen(5.0, &screen(&c, els));
+            let j = h.take_jobs().pop().unwrap();
+            let o = h.on_model_done(10.0, &j.id, j.attempt, Ok(format!(r#"{{"action":{action}}}"#)));
+            assert!(act(&o).is_none());
+            card(&o).as_deref() == Some(ERR_RULE)
+        };
+        let trash = |paths: &str| run(&format!(r#"{{"kind":"skill","name":"finder.trash","args":{{"paths":[{paths}]}}}}"#));
+        assert!(run(r#"{"kind":"press","el":"e5"}"#), "a Pay button sends money");
+        assert!(trash(r#""~/Documents/a.pdf""#));
+        assert!(trash(r#""~/Downloads/a.pdf","~/Downloads/../Documents/b.pdf""#));
+        assert!(!trash(r#""~/Downloads/a.pdf""#), "in Downloads it only asks");
     }
 
     #[test]

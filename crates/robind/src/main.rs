@@ -64,9 +64,9 @@ enum Ev {
     HandsDone(String, u32, Result<String, String>),
     /// Eval only: a final transcript from the eval socket.
     Inject(String),
-    /// P4: a connector tool call finished (its text, or an error), and the hub's tool list.
+    /// P4: a connector tool call finished (its text, or an error), and the hub's tool list with how many servers failed.
     ToolDone(String, Result<String, String>),
-    Tools(Vec<ToolInfo>),
+    Tools(Vec<ToolInfo>, usize),
     /// P6: the phone link.
     Reach(Inbound),
     /// P5 ambient help: a need check or an answer job finished.
@@ -923,14 +923,18 @@ async fn ambient_answer(content: String, tools: Vec<ToolInfo>, hub: Option<Hub>)
     tokio::time::timeout(AMBIENT_ANSWER_WAIT, run).await.map_err(|_| "model_timeout".to_string())?
 }
 
-/// A dropped file that is a demo guide (named `*guide*` or marked `robin-guide`, at most 64 KB), parsed.
-fn dropped_guide(path: &str) -> Option<guide::Guide> {
+/// A dropped file that is a demo guide (named `*guide*` or marked `robin-guide`, at most 64 KB), parsed, or why it is
+/// refused.
+fn dropped_guide(path: &str) -> Option<Result<guide::Guide, String>> {
     let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() as usize > guide::MAX_BYTES {
+    if !meta.is_file() {
         return None;
     }
+    if meta.len() as usize > guide::MAX_BYTES {
+        return guide::looks_like_guide(path, "").then(|| Err("the guide is larger than 64 KB".into()));
+    }
     let text = std::fs::read_to_string(path).ok()?;
-    guide::looks_like_guide(path, &text).then(|| guide::parse(&text).ok()).flatten()
+    guide::looks_like_guide(path, &text).then(|| guide::parse(&text))
 }
 
 /// One `robin-guide` connection: `{"type":"guide","text","run"}` frames, each answered with `guide_ok` or `guide_error`.
@@ -1746,7 +1750,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("robind: notify {}", if h == notify::Hook::Ask { "ask" } else { "act" });
                     let now = now_ms();
                     let r = match &h {
-                        notify::Hook::Ask => b.notify.ask(now),
+                        notify::Hook::Ask => {
+                            let busy = b.busy();
+                            b.notify.ask(now, busy)
+                        }
                         notify::Hook::Act(w) => b.notify.act(now, w),
                     };
                     queue.extend(b.notify_outs(r));
@@ -1788,7 +1795,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         b.tools_asked = true;
                         let (hub, tx) = (hub.clone(), b.ev_tx.clone());
                         tokio::spawn(async move {
-                            let _ = tx.send(Ev::Tools(hub.list_tools().await));
+                            let (list, failed) = hub.list_tools().await;
+                            let _ = tx.send(Ev::Tools(list, failed));
                         });
                     }
                 }
@@ -1863,6 +1871,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // The rules last checked for lines Robin cannot follow.
+    let mut rules_told: std::sync::Weak<rules::Rules> = Default::default();
     loop {
         // A queued demo Run card, once Robin is idle and no other card is up.
         let busy = b.held_back(Unasked::Guide);
@@ -1880,6 +1890,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         if !r.is_empty() {
             let o = b.monitor_outs(r);
             flush(o, &client, &mut audit, &mut b, &dg);
+        }
+        // So does a suggestion, so its Accept cannot.
+        if let Some(o) = b.mem.as_ref().map(|m| b.offers.on_busy(now_ms(), busy, m)).filter(|o| !o.is_empty()) {
+            flush(o, &client, &mut audit, &mut b, &dg);
+        }
+        // rules.md was loaded or changed and has lines Robin cannot follow: say so once, when nothing else is up.
+        if client.is_some() && !std::ptr::eq(rules_told.as_ptr(), Arc::as_ptr(&b.rules.get())) && !b.held_back(Unasked::Suggestion) {
+            let r = b.rules.get();
+            rules_told = Arc::downgrade(&r);
+            if let Some(text) = r.problem() {
+                eprintln!("robind: rules.md unread quiet={} when={}", r.unread.0, r.unread.1);
+                flush(vec![Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: false })], &client, &mut audit, &mut b, &dg);
+            }
         }
         let answered = b.look.take_answered();
         engine.set_look_busy(now_ms(), b.look.busy(), answered);
@@ -2047,10 +2070,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         };
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
-                    Ev::Tools(list) => {
-                        eprintln!("robind: connector tools {}", list.len());
-                        // None answered: ask again on the next wake word.
-                        b.tools_asked = !list.is_empty();
+                    Ev::Tools(list, failed) => {
+                        eprintln!("robind: connector tools {} failed_servers={failed}", list.len());
+                        // A server did not answer: ask it again on a later wake word.
+                        b.tools_asked = failed == 0;
                         b.ambient.set_tools(&list);
                         b.hands.set_tools(list);
                     }
@@ -2330,6 +2353,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 let app = (!name.is_empty()).then(|| name.clone());
                                 // P5: an app switch is a timeline row and an `app_opened` trigger, never for an ignored app.
                                 let record = robind::offers::records_app_switch(&b.rules.get(), b.front.as_deref(), &name);
+                                let opened = b.offers.opened(now, b.front.as_deref(), &name);
                                 b.front = app;
                                 // An ignored app coming to the front ends a running task.
                                 let mut outs = b.hands.set_front_app(now, b.front.clone());
@@ -2341,7 +2365,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     let _ = m.record_event(s, "app", &name, &memory::detail_hash(bundle_id.as_deref().unwrap_or("")));
                                     let busy = b.held_back(Unasked::Suggestion);
                                     let trig = Trigger { kind: TriggerKind::AppOpened, name, t: s };
-                                    outs.extend(b.offers.on_trigger(now, &trig, &b.rules.get(), m, busy));
+                                    if opened {
+                                        outs.extend(b.offers.on_trigger(now, &trig, &b.rules.get(), m, busy));
+                                    }
                                 }
                                 outs
                             }
@@ -2352,10 +2378,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         eprintln!("robind: dropped kind={} count={}", sj.kind(), sj.count());
                                         // P6: a dropped demo guide becomes the latest guide, offered on a card.
                                         if let Subject::Files(ps) = &sj {
-                                            if let Some(g) = ps.iter().find_map(|p| dropped_guide(p)) {
-                                                eprintln!("robind: dropped guide steps={}", g.steps.len());
-                                                let busy = b.held_back(Unasked::Guide);
-                                                outs.extend(b.guide.load(now, g, true, busy));
+                                            match ps.iter().find_map(|p| dropped_guide(p)) {
+                                                Some(Ok(g)) => {
+                                                    eprintln!("robind: dropped guide steps={}", g.steps.len());
+                                                    let busy = b.held_back(Unasked::Guide);
+                                                    outs.extend(b.guide.load(now, g, true, busy));
+                                                }
+                                                Some(Err(e)) => {
+                                                    eprintln!("robind: dropped guide refused");
+                                                    outs.extend(b.guide.refuse(&e));
+                                                }
+                                                None => {}
                                             }
                                         }
                                         b.inbox.put(now, sj);
@@ -2457,7 +2490,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         let r = b.agents.on_choice(now, &id, reply, g);
                                         b.agents_outs(r)
                                     }
-                                    Some(m) if b.offers.owns(&id) => b.offers.on_choice(now, &id, ok, m),
+                                    Some(m) if b.offers.owns(&id) => {
+                                        let busy = b.busy();
+                                        b.offers.on_choice(now, &id, ok, busy, m)
+                                    }
                                     _ => match option {
                                         Some(i) if ok => b.hands.on_pick(now, &id, i),
                                         _ => b.hands.on_choice(now, &id, ok, why.as_deref()),
@@ -2476,7 +2512,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     b.tools_asked = true;
                                     let (hub, tx) = (hub.clone(), b.ev_tx.clone());
                                     tokio::spawn(async move {
-                                        let _ = tx.send(Ev::Tools(hub.list_tools().await));
+                                        let (list, failed) = hub.list_tools().await;
+                                        let _ = tx.send(Ev::Tools(list, failed));
                                     });
                                 }
                                 outs
@@ -2581,8 +2618,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         flush(vec![o], &None, &mut audit, &mut b, &dg);
     }
     accept.abort();
+    // The next app kills a daemon that is slow to go, so first what must not outlive it: agent and job runs, then the
+    // connectors, one second at most.
+    for (_, h) in b.agent_runs.drain(..).chain(b.job_runs.drain(..)) {
+        h.abort();
+    }
+    if let Some((_, h)) = b.ambient_job.take() {
+        h.abort();
+    }
+    tokio::task::yield_now().await;
     if let Some(h) = &b.hub {
-        h.shutdown().await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), h.shutdown()).await;
     }
     for t in background {
         t.abort();
@@ -2593,9 +2639,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(g) = guide_accept {
         g.abort();
         let _ = std::fs::remove_file(&guide_path);
-    }
-    for (_, h) in b.agent_runs.drain(..).chain(b.job_runs.drain(..)) {
-        h.abort();
     }
     if let Some(a) = agents_accept {
         a.abort();

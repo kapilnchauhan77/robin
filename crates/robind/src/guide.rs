@@ -506,6 +506,16 @@ impl Guides {
         out
     }
 
+    /// A dropped guide could not be read: says why (parse errors never quote the guide). "Run the demo" then has no guide,
+    /// rather than the one before.
+    pub fn refuse(&mut self, why: &str) -> Vec<Out> {
+        self.latest = None;
+        self.queued = None;
+        let mut out = vec![];
+        card(&mut out, format!("That guide was not loaded: {why}"));
+        out
+    }
+
     /// The queued Run card, when nothing is `busy` (a task, an approval, a question, a demo or another card). It is
     /// dropped after 30 minutes unshown.
     pub fn show_queued(&mut self, now: f64, busy: bool) -> Vec<Out> {
@@ -621,6 +631,11 @@ impl Guides {
                     card(&mut out, "No demo is running.".into());
                     return out;
                 };
+                // The task that runs is the user's own request, not this step: the next step must not replace it.
+                if hands_busy && !matches!(r.phase, Phase::Acting { .. }) {
+                    card(&mut out, "Robin is still doing your request. Say next when it is done.".into());
+                    return out;
+                }
                 let i = r.i;
                 match (&r.phase, h) {
                     (Phase::WaitNext { .. }, Hook::Next | Hook::Skip) => self.begin(now, i + 1, next_task, &mut out),
@@ -636,7 +651,8 @@ impl Guides {
                     (Phase::Paused { failed: true, .. }, Hook::Retry) => self.begin(now, i, next_task, &mut out),
                     (Phase::Acting { .. } | Phase::Showing { .. } | Phase::Glancing { .. }, Hook::Skip) => {
                         if matches!(r.phase, Phase::Acting { .. }) {
-                            out.push(Out::Hands(HandsHook::Stop));
+                            // Without a card: this step's end shows after the next step's talking point.
+                            out.push(Out::Hands(HandsHook::Skip));
                         }
                         r.results[i] = Some((StepEnd::Skipped, now - r.step_start));
                         self.step_audit(now, &mut out);
@@ -1038,7 +1054,7 @@ mod tests {
         assert_eq!(goal(&o).as_deref(), Some("Click B"));
         // Skip while a step runs: its task stops and the next starts.
         let o = gd.on_hook(5000.0, &Hook::Skip, false, "h4");
-        assert!(o.contains(&Out::Hands(HandsHook::Stop)));
+        assert!(o.contains(&Out::Hands(HandsHook::Skip)));
         assert_eq!(goal(&o).as_deref(), Some("Click C"));
         assert!(gd.on_audit(5100.0, &json!({"kind": "task", "id": "h3", "ended": "stopped", "why": "user"}), "h5").is_empty(), "the skipped task's end is not this step's");
         let o = gd.on_hook(6000.0, &Hook::Stop, false, "h5");
@@ -1076,6 +1092,28 @@ mod tests {
         assert!(goal(&o).is_none());
         assert_eq!(gd.mode(), Mode::Paused);
         assert_eq!(goal(&gd.on_hook(2000.0, &Hook::Next, false, "h2")).as_deref(), Some("Click B"));
+    }
+
+    #[test]
+    fn next_never_replaces_the_task_the_user_asked_for_during_a_demo() {
+        let (mut gd, _) = start("# T\n1. Click A\n   wait: next\n2. Click B\n");
+        gd.on_audit(1000.0, &done("h1"), "h2");
+        // "Robin, reply to Dana" runs while the demo waits.
+        let o = gd.on_hook(2000.0, &Hook::Next, true, "h3");
+        assert_eq!(cards(&o), vec!["Robin is still doing your request. Say next when it is done."]);
+        assert!(!o.iter().any(|x| matches!(x, Out::Hands(_))) && gd.active());
+        assert_eq!(goal(&gd.on_hook(3000.0, &Hook::Next, false, "h3")).as_deref(), Some("Click B"));
+    }
+
+    #[test]
+    fn a_refused_guide_says_why_and_the_one_before_does_not_run() {
+        let mut gd = Guides::new();
+        gd.load(0.0, parse("# Old\n1. Click A\n").unwrap(), true, true);
+        let err = parse("# New\n1. Click A\n   shout: SECRET\n").unwrap_err();
+        let o = gd.refuse(&err);
+        assert_eq!(cards(&o), vec!["That guide was not loaded: line 3: not a step, say, highlight or wait"]);
+        assert!(gd.show_queued(1.0, false).is_empty(), "the old guide's Run card is gone");
+        assert!(goal(&gd.on_hook(2.0, &Hook::Run, false, "h1")).is_none());
     }
 
     #[test]

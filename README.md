@@ -118,7 +118,7 @@ Still needed for the exit test: real servers (mail, GitHub) configured by the us
 
 ## P5 Proactive
 
-Built: `memory.rs` (SQLCipher database with a Keychain key through the `security` CLI, 7-day timeline, facts, suggestion outcomes) and `proactive.rs` (triggers, `When` rule matching, scores that halve on dismissal, quiet hours, the learned-pattern detector: 2 or more steps within 10 minutes after the same trigger on 3 different days).
+Built: `memory.rs` (SQLCipher database with a Keychain key through the `security` CLI, 7-day timeline, facts, suggestion outcomes) and `proactive.rs` (triggers, `When` rule matching, scores that halve on dismissal, quiet hours, the learned-pattern detector: 2 or more app switches within 10 minutes after the same trigger on 3 different days).
 Tested: 25 unit tests with synthetic days, including time zones, window edges, repeats on one day, and score recovery.
 Wired: robind opens memory at start. App switches, task actions (kind and a hash of the target) and task outcomes go to the timeline. App switches and `## When` clock times fire triggers, and the top suggestion shows as an Accept / Dismiss card. Accept starts it as a task. Outcomes go to memory and `audit.jsonl`, and the timeline is pruned daily.
 Still needed for the exit test: a real week of use with at least 2 suggestions a day and 40% or more accepted. `meeting_soon` and `build_failed` have no event source yet.

@@ -20,6 +20,11 @@ use tokio::sync::Mutex;
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 pub const IDLE_STOP: Duration = Duration::from_secs(600);
 pub const RESULT_CAP: usize = 8 * 1024;
+/// A server that did not list its tools is asked again after this long.
+const LIST_RETRY: Duration = Duration::from_secs(60);
+/// Tool schemas in one planner message. Tools past it are listed by name and a short description.
+const VIEW_CAP: usize = 12 * 1024;
+const SHORT_DESC: usize = 80;
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
 pub fn default_config_path() -> PathBuf {
@@ -163,6 +168,29 @@ impl std::fmt::Display for McpError {
     }
 }
 
+impl McpError {
+    /// The kind alone, for the log: never the server's own text.
+    fn kind(&self) -> &'static str {
+        match self {
+            McpError::UnknownServer => "unknown_server",
+            McpError::Start => "start_failed",
+            McpError::Timeout => "timeout",
+            McpError::Died => "server_died",
+            McpError::Rpc(..) => "rpc_error",
+            McpError::Tool(_) => "tool_error",
+            McpError::Protocol => "protocol",
+        }
+    }
+}
+
+/// The PATH a server gets: the usual tool folders, then the inherited one (a login item's has neither `npx` nor `uvx`).
+fn tool_path(home: &Path, inherited: Option<std::ffi::OsString>) -> std::ffi::OsString {
+    let mut path: Vec<PathBuf> = [".local/bin", ".cargo/bin", ".bun/bin"].iter().map(|d| home.join(d)).collect();
+    path.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    path.extend(inherited.iter().flat_map(std::env::split_paths));
+    std::env::join_paths(path).unwrap_or_else(|_| inherited.unwrap_or_default())
+}
+
 pub fn truncate_bytes(s: &str, cap: usize) -> String {
     if s.len() <= cap {
         return s.to_string();
@@ -176,25 +204,38 @@ pub fn truncate_bytes(s: &str, cap: usize) -> String {
 
 struct Conn {
     child: Child,
+    /// The server's own process group, until it is killed.
+    group: Option<i32>,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
     next_id: i64,
     last_used: Instant,
 }
 
+/// However the connection ends (stop, a cancelled call, a failed start), the server's own children end with it: `npx`
+/// starts the real server as a child.
+impl Drop for Conn {
+    fn drop(&mut self) {
+        self.kill_group();
+    }
+}
+
 impl Conn {
     async fn start(spec: &ServerSpec, timeout: Duration) -> Result<Conn, McpError> {
         let mut cmd = Command::new(&spec.command);
         cmd.args(&spec.args)
+            .env("PATH", tool_path(&std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default(), std::env::var_os("PATH")))
             .envs(&spec.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .kill_on_drop(true);
+            .kill_on_drop(true)
+            .process_group(0);
         let mut child = cmd.spawn().map_err(|_| McpError::Start)?;
+        let group = child.id().and_then(|p| i32::try_from(p).ok());
         let stdin = child.stdin.take().ok_or(McpError::Start)?;
         let stdout = child.stdout.take().ok_or(McpError::Start)?;
-        let mut c = Conn { child, stdin, lines: BufReader::new(stdout).lines(), next_id: 1, last_used: Instant::now() };
+        let mut c = Conn { child, group, stdin, lines: BufReader::new(stdout).lines(), next_id: 1, last_used: Instant::now() };
         let init = json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "robin", "version": env!("CARGO_PKG_VERSION")}});
         c.request("initialize", init, timeout).await.map_err(|_| McpError::Start)?;
         c.notify("notifications/initialized").await.map_err(|_| McpError::Start)?;
@@ -220,8 +261,9 @@ impl Conn {
     async fn request(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value, McpError> {
         let id = self.next_id;
         self.next_id += 1;
-        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).await?;
         let wait = async {
+            // In the time limit too: a server that stopped reading fills the pipe and would block here.
+            self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).await?;
             loop {
                 let line = self.lines.next_line().await.map_err(|_| McpError::Died)?.ok_or(McpError::Died)?;
                 let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
@@ -239,7 +281,17 @@ impl Conn {
         r
     }
 
+    fn kill_group(&mut self) {
+        if let Some(pg) = self.group.take().filter(|p| *p > 1) {
+            // SAFETY: killpg only sends a signal to the group this server was started in (process_group(0)).
+            unsafe {
+                libc::killpg(pg, libc::SIGKILL);
+            }
+        }
+    }
+
     async fn stop(mut self) {
+        self.kill_group();
         let _ = self.child.kill().await;
     }
 }
@@ -248,6 +300,9 @@ struct Slot {
     spec: ServerSpec,
     conn: Option<Conn>,
     starts: u32,
+    /// The tools it listed, and when listing them last failed.
+    tools: Option<Vec<ToolInfo>>,
+    list_failed: Option<Instant>,
 }
 
 /// Starts MCP servers on demand and talks to them. Cheap to clone.
@@ -264,7 +319,7 @@ impl Hub {
     }
 
     pub fn with_timings(config: McpConfig, call_timeout: Duration, idle_stop: Duration) -> Hub {
-        let slots = config.servers.into_iter().map(|(n, spec)| (n, Mutex::new(Slot { spec, conn: None, starts: 0 }))).collect();
+        let slots = config.servers.into_iter().map(|(n, spec)| (n, Mutex::new(Slot { spec, conn: None, starts: 0, tools: None, list_failed: None }))).collect();
         Hub { slots: Arc::new(slots), call_timeout, idle_stop }
     }
 
@@ -289,7 +344,8 @@ impl Hub {
         Ok(())
     }
 
-    /// Runs `f` on a live connection. A broken or timed-out connection is dropped so the next call starts fresh.
+    /// Runs `f` on a live connection. A broken or timed-out connection is dropped so the next call starts fresh. So is
+    /// one whose call was cancelled part way: a half-written request would garble the next one.
     async fn with_conn<T, F>(&self, server: &str, f: F) -> Result<T, McpError>
     where
         F: for<'a> FnOnce(&'a mut Conn, Duration) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, McpError>> + Send + 'a>>,
@@ -297,11 +353,12 @@ impl Hub {
         let slot = self.slots.get(server).ok_or(McpError::UnknownServer)?;
         let mut slot = slot.lock().await;
         self.ensure(&mut slot).await?;
-        let r = f(slot.conn.as_mut().expect("ensured"), self.call_timeout).await;
+        let mut c = slot.conn.take().expect("ensured");
+        let r = f(&mut c, self.call_timeout).await;
         if matches!(r, Err(McpError::Timeout | McpError::Died | McpError::Protocol)) {
-            if let Some(c) = slot.conn.take() {
-                c.stop().await;
-            }
+            c.stop().await;
+        } else {
+            slot.conn = Some(c);
         }
         r
     }
@@ -336,15 +393,37 @@ impl Hub {
         .await
     }
 
-    /// Tools of every configured server. A server that fails to start or answer is skipped.
-    pub async fn list_tools(&self) -> Vec<ToolInfo> {
-        let mut all = Vec::new();
-        for name in self.server_names() {
-            if let Ok(mut t) = self.list_server_tools(&name).await {
-                all.append(&mut t);
+    /// Tools of every configured server, and how many servers gave none because they failed to start or answer. A
+    /// server that listed its tools is not asked again. One that failed is, a minute later at the earliest.
+    pub async fn list_tools(&self) -> (Vec<ToolInfo>, usize) {
+        let (mut all, mut failed) = (Vec::new(), 0);
+        for (i, (name, slot)) in self.slots.iter().enumerate() {
+            {
+                let s = slot.lock().await;
+                if let Some(t) = &s.tools {
+                    all.extend(t.iter().cloned());
+                    continue;
+                }
+                if s.list_failed.is_some_and(|at| at.elapsed() < LIST_RETRY) {
+                    failed += 1;
+                    continue;
+                }
+            }
+            let r = self.list_server_tools(name).await;
+            let mut s = slot.lock().await;
+            match r {
+                Ok(t) => {
+                    all.extend(t.iter().cloned());
+                    s.tools = Some(t);
+                }
+                Err(e) => {
+                    eprintln!("robind: connector {} listed no tools ({})", i + 1, e.kind());
+                    s.list_failed = Some(Instant::now());
+                    failed += 1;
+                }
             }
         }
-        all
+        (all, failed)
     }
 
     /// Calls a tool. The result is the tool's text content cut to 8 KB.
@@ -421,7 +500,13 @@ impl Hub {
         m
     }
 
+    /// Stops every server: first those with no call running, which need no wait.
     pub async fn shutdown(&self) {
+        for slot in self.slots.values() {
+            if let Some(c) = slot.try_lock().ok().and_then(|mut s| s.conn.take()) {
+                c.stop().await;
+            }
+        }
         for slot in self.slots.values() {
             if let Some(c) = slot.lock().await.conn.take() {
                 c.stop().await;
@@ -430,13 +515,38 @@ impl Hub {
     }
 }
 
-/// The tool list as the planner sees it: name, description and schema, each trimmed.
+/// A schema as the planner needs it: property names, types, enums and what is required, without the prose.
+fn slim(schema: &Value) -> Value {
+    let Some(o) = schema.as_object() else { return schema.clone() };
+    let mut out = serde_json::Map::new();
+    for (k, v) in o {
+        let v = match k.as_str() {
+            "type" | "enum" | "const" | "required" => v.clone(),
+            "items" => slim(v),
+            "properties" => Value::Object(v.as_object().into_iter().flatten().map(|(n, p)| (n.clone(), slim(p))).collect()),
+            "anyOf" | "oneOf" | "allOf" => Value::Array(v.as_array().into_iter().flatten().map(slim).collect()),
+            _ => continue,
+        };
+        out.insert(k.clone(), v);
+    }
+    Value::Object(out)
+}
+
+/// The tool list as the planner sees it: name, description and schema, each trimmed. Every plan carries it, so past
+/// [`VIEW_CAP`] a tool has only its name, risk and a short description.
 pub fn planner_view(tools: &[ToolInfo], desc_cap: usize) -> Value {
+    let mut size = 0;
     Value::Array(
         tools
             .iter()
             .map(|t| {
-                json!({"server": t.server, "name": t.name, "description": truncate_bytes(&t.description, desc_cap), "risk": t.risk.as_str(), "schema": t.schema})
+                let full = json!({"server": t.server, "name": t.name, "description": truncate_bytes(&t.description, desc_cap), "risk": t.risk.as_str(), "schema": slim(&t.schema)});
+                let len = full.to_string().len();
+                if size + len <= VIEW_CAP {
+                    size += len;
+                    return full;
+                }
+                json!({"server": t.server, "name": t.name, "description": truncate_bytes(&t.description, desc_cap.min(SHORT_DESC)), "risk": t.risk.as_str()})
             })
             .collect(),
     )
@@ -515,7 +625,8 @@ mod tests {
         let hub = Hub::new(fake_config(Some(&cf)));
         assert!(hub.running().await.is_empty());
         assert_eq!(starts(&cf), 0, "nothing starts until used");
-        let tools = hub.list_tools().await;
+        let (tools, failed) = hub.list_tools().await;
+        assert_eq!(failed, 0);
         let by = |n: &str| tools.iter().find(|t| t.name == n).unwrap();
         assert_eq!(by("read_note").risk, ToolRisk::Read);
         assert_eq!(by("send_mail").risk, ToolRisk::Send);
@@ -554,7 +665,7 @@ mod tests {
     async fn a_slow_call_times_out_and_the_next_call_works() {
         let dir = tempfile::tempdir().unwrap();
         let cf = dir.path().join("starts");
-        let hub = Hub::with_timings(fake_config(Some(&cf)), Duration::from_millis(400), IDLE_STOP);
+        let hub = Hub::with_timings(fake_config(Some(&cf)), Duration::from_millis(1500), IDLE_STOP);
         assert_eq!(hub.call("fake", "sleep", json!({"secs": 3})).await, Err(McpError::Timeout));
         assert!(hub.running().await.is_empty(), "a server that timed out is stopped");
         assert_eq!(hub.call("fake", "echo", json!({"text": "again"})).await.unwrap(), "echo: again");
@@ -601,7 +712,112 @@ mod tests {
         servers.insert("ghost".to_string(), ServerSpec { command: "/nonexistent/robin-mcp".into(), ..Default::default() });
         let hub = Hub::new(McpConfig { servers });
         assert_eq!(hub.call("ghost", "x", json!({})).await, Err(McpError::Start));
-        assert!(hub.list_tools().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_failed_server_is_counted_and_the_others_keep_their_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let cf = dir.path().join("starts");
+        let mut config = fake_config(Some(&cf));
+        config.servers.insert("ghost".to_string(), ServerSpec { command: "/nonexistent/robin-mcp".into(), ..Default::default() });
+        let hub = Hub::new(config);
+        let (tools, failed) = hub.list_tools().await;
+        assert!(!tools.is_empty() && tools.iter().all(|t| t.server == "fake"));
+        assert_eq!(failed, 1);
+        hub.shutdown().await;
+        // Asking again keeps what is known and does not start the good server for it.
+        assert_eq!(hub.list_tools().await, (tools, 1));
+        assert_eq!(starts(&cf), 1);
+    }
+
+    #[tokio::test]
+    async fn a_server_gets_the_usual_tool_folders_on_its_path_unless_it_names_one() {
+        assert_eq!(
+            tool_path(Path::new("/Users/x"), Some("/usr/bin:/bin".into())),
+            "/Users/x/.local/bin:/Users/x/.cargo/bin:/Users/x/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        );
+        let hub = Hub::new(fake_config(None));
+        assert!(hub.call("fake", "path", json!({})).await.unwrap().contains("/.local/bin:"));
+        let mut config = fake_config(None);
+        config.servers.get_mut("fake").unwrap().env.insert("PATH".into(), "/usr/bin:/bin".into());
+        assert_eq!(Hub::new(config).call("fake", "path", json!({})).await.unwrap(), "/usr/bin:/bin");
+    }
+
+    fn alive(pid: i32) -> bool {
+        // SAFETY: signal 0 only asks whether the process exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    async fn gone(pid: i32) -> bool {
+        for _ in 0..40 {
+            if !alive(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn a_servers_own_children_end_with_it() {
+        let hub = Hub::new(fake_config(None));
+        let child: i32 = hub.call("fake", "spawn_child", json!({})).await.unwrap().parse().unwrap();
+        assert!(alive(child));
+        hub.shutdown().await;
+        assert!(gone(child).await, "stopped");
+        // A hub dropped without a shutdown takes them along too.
+        let hub = Hub::new(fake_config(None));
+        let child: i32 = hub.call("fake", "spawn_child", json!({})).await.unwrap().parse().unwrap();
+        drop(hub);
+        assert!(gone(child).await, "dropped");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_stops_reading_times_out() {
+        let hub = Hub::with_timings(fake_config(None), Duration::from_millis(2000), IDLE_STOP);
+        hub.call("fake", "stop_reading", json!({})).await.unwrap();
+        // More than a pipe holds.
+        let r = tokio::time::timeout(Duration::from_secs(5), hub.call("fake", "echo", json!({"text": "x".repeat(1 << 20)}))).await;
+        assert_eq!(r.expect("the call ends by itself"), Err(McpError::Timeout));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_call_does_not_leave_its_connection_to_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let cf = dir.path().join("starts");
+        let hub = Hub::new(fake_config(Some(&cf)));
+        hub.call("fake", "echo", json!({"text": "a"})).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(100), hub.call("fake", "sleep", json!({"secs": 20}))).await.is_err());
+        let r = tokio::time::timeout(Duration::from_secs(5), hub.call("fake", "echo", json!({"text": "b"}))).await;
+        assert_eq!(r.expect("not behind the cancelled call").unwrap(), "echo: b");
+        assert_eq!(starts(&cf), 2);
+        hub.shutdown().await;
+    }
+
+    #[test]
+    fn the_planner_view_drops_schema_prose_and_has_a_total_cap() {
+        let tool = |n: usize| ToolInfo {
+            server: "s".into(),
+            name: format!("tool_{n}"),
+            description: "d".repeat(500),
+            schema: json!({"type": "object", "title": "T", "required": ["description"], "properties": {
+                "description": {"type": "string", "description": "y".repeat(3000), "examples": ["z"]},
+                "state": {"enum": ["open", "closed"], "default": "open"},
+                "labels": {"type": "array", "items": {"type": "string", "title": "L"}},
+            }}),
+            risk: ToolRisk::Write,
+        };
+        assert_eq!(
+            planner_view(&[tool(0)], 300)[0]["schema"],
+            json!({"type": "object", "required": ["description"], "properties": {
+                "description": {"type": "string"}, "state": {"enum": ["open", "closed"]}, "labels": {"type": "array", "items": {"type": "string"}},
+            }})
+        );
+        let v = planner_view(&(0..100).map(tool).collect::<Vec<_>>(), 300);
+        let last = &v[99];
+        assert_eq!((last["name"].as_str(), last["risk"].as_str()), (Some("tool_99"), Some("write")), "every tool is still named");
+        assert!(last["schema"].is_null() && last["description"].as_str().unwrap().len() == SHORT_DESC);
+        assert!(v.to_string().len() < 30_000, "{}", v.to_string().len());
     }
 
     #[tokio::test]

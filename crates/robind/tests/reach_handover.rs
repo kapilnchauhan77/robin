@@ -161,7 +161,8 @@ async fn handover(addr: String) {
 
     let status = tokio::time::timeout(Duration::from_secs(30), phone.wait()).await.expect("phone finished").unwrap();
     let mut lines = Vec::new();
-    while let Ok(l) = line_rx.try_recv() {
+    // Up to the end of its output: the last lines may still be on their way.
+    while let Some(l) = line_rx.recv().await {
         lines.push(l);
     }
     assert!(status.success(), "phone exit {status:?}, output {lines:?}");

@@ -120,7 +120,16 @@ pub struct Part {
 }
 
 /// The run lock: held while the value lives (flock on an open file, released when the process ends however it ends).
-pub struct Lock(#[allow(dead_code)] fs::File);
+pub struct Lock(fs::File);
+
+impl Drop for Lock {
+    /// Closing the file is not enough: a child forked meanwhile shares it until it execs.
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: flock on a descriptor we own; it changes no memory.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
 
 /// Takes the lock at `path`, or None when another run holds it.
 pub fn lock(path: &Path) -> std::io::Result<Option<Lock>> {
@@ -1730,6 +1739,8 @@ mod tests {
         let a = lock(&p).unwrap();
         assert!(a.is_some());
         assert!(lock(&p).unwrap().is_none(), "a second run is refused while the first holds the lock");
+        // A child forked meanwhile shares the open file until it execs: the lock is free all the same.
+        let _forked = a.as_ref().unwrap().0.try_clone().unwrap();
         drop(a);
         assert!(lock(&p).unwrap().is_some());
     }

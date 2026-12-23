@@ -352,7 +352,7 @@ const SCREEN_QUESTIONS: &[&str] = &[
     "whats on", "point", "how do i", "how can i", "how to", "help me find",
 ];
 
-fn strip_lead(cmd: &str) -> &str {
+pub fn strip_lead(cmd: &str) -> &str {
     let mut c = cmd.trim();
     loop {
         let before = c;
@@ -1853,31 +1853,21 @@ impl Engine {
     fn starts_something(&mut self, cmd: &str) -> bool {
         use crate::teach;
         [Some(cmd.to_string()), crate::look::after_dismissal(cmd)].into_iter().flatten().any(|c| {
-            is_restart(&c) || crate::jobs::hook(&c).is_some_and(|_| self.jobs_on || c.contains("job")) || crate::agents::doc_ask(&c).is_some()
+            is_restart(strip_lead(&c)) || crate::jobs::hook(&c).is_some_and(|_| self.jobs_on || c.contains("job")) || crate::agents::doc_ask(&c).is_some()
                 || teach::start(&c).is_some() || teach::is_review(&c) || teach::forget(&c).is_some()
                 || teach::how_does(&c).is_some_and(|n| self.projects.iter().any(|p| p.replace(' ', "") == n.replace(' ', "")))
                 || grammar::parse(&c).and_then(|p| grammar::resolve(&p, &mut self.index)).is_some()
         })
     }
 
-    /// Said to Robin in the middle of talk, for something other than the drawing: "email the summary to the team", "please
-    /// restart", "open Slack", or an approval of the task that waits for one. A noun is talk: "email goes to the worker".
+    /// Said to Robin in the middle of talk, and plainly not for the drawing: a command Robin knows ("open Notes", "please
+    /// restart"), or an approval of the task that waits for one. What may be either goes to the drawing's model, which
+    /// tells "email the summary to the team" from "save the order to the database" (`Op::Elsewhere`).
     fn asks_elsewhere(&mut self, cmd: &str) -> bool {
-        const DOES: &[&str] = &["open", "launch", "quit", "restart", "relaunch", "reload", "send", "remind", "reply", "compose", "download"];
-        const DOES_OR_NAMES: &[&str] = &["email", "message", "forward", "schedule", "book", "draft", "share", "save", "export", "play", "type", "click", "press"];
-        const THING: &[&str] = &["the", "a", "an", "my", "our", "this", "that", "these", "those", "it", "them", "him", "her", "us", "me", "everyone", "everybody", "to", "on"];
-        const YES: &[&str] = &["yes", "yeah", "yep", "approve", "approved"];
-        if self.starts_something(cmd) {
-            return true;
-        }
+        const YES: &[&str] = &["yes", "yeah", "yep", "approve", "approved", "send"];
         let waits = self.hands == crate::hands::Mode::Waiting;
-        [Some(cmd.to_string()), crate::look::after_dismissal(cmd)].into_iter().flatten().any(|c| {
-            let w: Vec<&str> = strip_lead(&c).split_whitespace().collect();
-            let thing = |i: usize| w.get(i).is_some_and(|x| THING.contains(x));
-            w.first().is_some_and(|f| {
-                DOES.contains(f) || waits && YES.contains(f) || DOES_OR_NAMES.contains(f) && (thing(1) || w.get(2).is_some_and(|x| matches!(*x, "the" | "a" | "my" | "about")))
-            })
-        })
+        let first = |c: &str| strip_lead(c).split_whitespace().next().is_some_and(|f| YES.contains(&f));
+        self.starts_something(cmd) || waits && (first(cmd) || crate::look::after_dismissal(cmd).is_some_and(|c| first(&c)))
     }
 
     /// The app connection went away: unfinished actions are recorded as failed.

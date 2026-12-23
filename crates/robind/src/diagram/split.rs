@@ -1996,8 +1996,7 @@ mod tests {
         let r = heard(true, "Robin, thanks for the help. Then a worker sends the mail.");
         assert_eq!((r.orders.len(), r.talk().as_str()), (0, "Then a worker sends the mail."));
         for said in [
-            "Robin, open Notes.", "Robin, never mind, restart.", "Robin, email the summary to the team.", "Robin, please restart.", "Robin, open Slack.", "Robin, send it.",
-            "Robin, thanks, send the report to Dana.", "Robin, message Dana about the bill.",
+            "Robin, open Notes.", "Robin, never mind, restart.", "Robin, please restart.",
         ] {
             let r = heard(true, &format!("{said} Then a worker sends the mail."));
             assert_eq!((r.orders.len(), r.effects().len(), said_again(&r)), (0, 0, true), "{said}");
@@ -2005,10 +2004,13 @@ mod tests {
     }
 
     #[test]
-    fn a_noun_that_can_be_a_command_is_drawn_and_an_approval_is_not() {
-        for said in ["Robin, email goes to the worker.", "Robin, message queue feeds the worker."] {
+    fn what_may_be_a_command_goes_to_the_model_and_an_approval_does_not() {
+        for said in [
+            "Robin, email goes to the worker.", "Robin, message queue feeds the worker.", "Robin, save the order to the database.", "Robin, open orders go to the ledger.",
+            "Robin, email the summary to the team.", "Robin, just open Slack.", "Robin, close Slack.",
+        ] {
             let r = heard(true, &format!("{said} Then a worker sends the mail."));
-            assert_eq!((r.orders.len(), said_again(&r)), (1, false), "{said}: {:?}", r.orders);
+            assert_eq!((r.orders.len(), r.effects().len(), said_again(&r)), (1, 0, false), "{said}: {:?}", r.orders);
         }
         for (waits, orders) in [(true, 0), (false, 1)] {
             let mut r = Rig::new(&[]);
@@ -2026,6 +2028,7 @@ mod tests {
         for (first, rest, order) in [
             ("The gateway is slow, Robin, remove the", "cache.", "remove the cache"), ("The gateway is slow, Robin, add a box called", "Refunds.", "add a box called refunds"),
             ("The gateway is slow, Robin, please", "delete the ledger.", "please delete the ledger"),
+            ("The gateway is slow, Robin, undo", "the last change.", "undo the last change"),
         ] {
             let mut r = Rig::new(&[]);
             r.say(0.0, 1, first, false, Some(0.0));
@@ -2034,7 +2037,7 @@ mod tests {
             r.wait(12_000.0);
             assert_eq!(r.all.iter().filter(|p| p.request).map(|p| p.text.as_str()).collect::<Vec<_>>(), [order], "{first} | {rest}: {:?}", r.all);
         }
-        // A whole order that the model has is not sent twice, and the end of a second one may hold a request.
+        // Two orders, and the pause is in the second one: both go once, each in one piece.
         let mut r = Rig::new(&[]);
         let first = "The gateway is slow, Robin, undo that. Add a";
         r.say(0.0, 1, first, false, Some(0.0));
@@ -2042,7 +2045,69 @@ mod tests {
         r.say(3000.0, 1, &format!("{first} cache."), true, Some(2900.0));
         r.wait(12_000.0);
         let undo = r.all.iter().filter(|p| normalize(&p.text).contains("undo that")).count();
-        assert_eq!((undo, r.all.last().map(|p| (p.text.as_str(), p.request || p.maybe))), (1, Some(("cache.", true))), "{:?}", r.all);
+        assert_eq!((undo, r.all.last().map(|p| (p.text.as_str(), p.request || p.maybe))), (1, Some(("undo that add a cache", true))), "{:?}", r.all);
+    }
+
+    #[test]
+    fn an_order_cut_short_by_a_pause_waits_for_its_end() {
+        // The name is in the middle of a sentence, and no rule knows the order: it goes as one marked piece.
+        for (first, rest) in [
+            ("The gateway is slow, Robin, connect Payments to", "Orders."), ("The gateway is slow, Robin, connect the gateway", "to the ledger."), ("The gateway is slow, Robin, link", "Orders and Payments."),
+            ("The gateway is slow, Robin, draw", "a cache."), ("The gateway is slow, Robin, put", "a cache before it."), ("The gateway is slow, Robin, we need a", "cache."),
+        ] {
+            let mut r = Rig::new(&[]);
+            r.say(0.0, 1, first, false, Some(0.0));
+            r.wait(2500.0);
+            r.say(3000.0, 1, &format!("{first} {rest}"), true, Some(2900.0));
+            r.wait(12_000.0);
+            let order = normalize(&format!("{first} {rest}")).split_once("robin ").unwrap().1.to_string();
+            let whole = r.all.iter().filter(|p| (p.request || p.maybe) && normalize(&p.text).ends_with(&order)).count();
+            assert_eq!((whole, r.talk().matches("gateway is slow").count()), (1, 1), "{first} | {rest}: {:?}", r.all);
+        }
+        // Nothing follows: it goes after all.
+        let mut r = Rig::new(&[]);
+        r.say(0.0, 1, "The gateway is slow, Robin, connect Payments to", false, Some(0.0));
+        r.wait(12_000.0);
+        assert!(r.maybe.iter().any(|m| m.contains("connect Payments to")), "{:?}", r.all);
+    }
+
+    #[test]
+    fn an_order_that_must_not_run_twice_is_not_sent_again() {
+        for (first, rest) in [("undo that", "because it was wrong"), ("add another box", "next to the queue"), ("undo the last change", "so we see the old one")] {
+            let mut r = Rig::new(&[]);
+            let first = format!("The gateway is slow, Robin, {first}");
+            r.say(0.0, 1, &first, false, Some(0.0));
+            r.wait(3500.0);
+            r.say(4000.0, 1, &format!("{first} {rest} then a worker sends the mail."), true, Some(3900.0));
+            r.wait(12_000.0);
+            let order = first.rsplit(", ").next().unwrap();
+            assert_eq!(r.all.iter().filter(|p| normalize(&p.text).contains(order)).count(), 1, "{first} | {rest}: {:?}", r.all);
+            assert!(r.all.last().is_some_and(|p| p.text.contains(rest)), "{:?}", r.all);
+        }
+    }
+
+    /// "Robin, remove the …" and two seconds later "cache": the recogniser ends the first part and calls it "remove them".
+    #[test]
+    fn an_order_the_recogniser_ended_too_early_gets_its_last_words() {
+        let run = |heard: &[&str], last: &str, then: &str, at: f64| {
+            let mut r = Rig::new(&[]);
+            for (i, h) in heard.iter().enumerate() {
+                r.say(i as f64 * 100.0, 1, h, false, None);
+            }
+            r.say(700.0, 1, last, true, Some(0.0));
+            r.wait(at - 200.0);
+            r.tracker.on_voice(at - 200.0);
+            r.say(at, 2, then, true, Some(at));
+            r.wait(at + 12_000.0);
+            r.all.iter().map(|p| (p.text.clone(), p.request)).collect::<Vec<_>>()
+        };
+        let one = |t: &str, request| (t.to_string(), request);
+        assert_eq!(run(&["Robin remove", "Robin remove the"], "Robin, remove them.", "cache", 2500.0), [one("remove the cache", true)]);
+        assert_eq!(run(&["Robin connect"], "Robin, connect payments to the.", "Orders, and the ledger mails the auditors.", 2500.0), [one("connect payments to the Orders, and the ledger mails the auditors.", true)]);
+        // "Them" is what was said: other talk later, a word to the room, or nothing that sounded like "the".
+        assert_eq!(run(&["Robin remove", "Robin remove the"], "Robin, remove them.", "The worker then sends the mail.", 2500.0), [one("remove them", true), one("The worker then sends the mail.", false)]);
+        assert_eq!(run(&["Robin remove", "Robin remove the"], "Robin, remove them.", "cache", 9000.0), [one("remove them", true), one("cache", false)]);
+        assert_eq!(run(&["Robin remove"], "Robin, remove that.", "cache", 2500.0), [one("remove that", true), one("cache", false)]);
     }
 
     /// Whatever is said to Robin first, the words after it that name something reach the drawing, however they arrive.

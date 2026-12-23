@@ -223,6 +223,43 @@ pub fn asks_end(text: &str, named: bool) -> bool {
     (0..w.len()).any(ends) && !(0..w.len()).any(taken_back)
 }
 
+/// Words that end a conversation: thanks, a compliment, a goodbye.
+const CLOSING: &[&str] = &[
+    "thanks", "thank", "cheers", "bye", "goodbye", "great", "perfect", "awesome", "brilliant", "excellent", "lovely", "wonderful", "amazing", "nice", "cool", "helpful", "useful",
+];
+
+/// `said` to Robin begins with a thank-you, a compliment, a goodbye or a dismissal, whatever follows.
+pub fn is_closing(said: &str) -> bool {
+    const BEFORE: &[&str] = &["so", "very", "many", "a", "big", "that", "thats", "this", "was", "is", "its", "it", "really", "ok", "okay", "well", "alright", "and", "all", "yeah", "right", "oh", "robin"];
+    crate::look::is_dismissal(said) || said.split_whitespace().find(|w| !BEFORE.contains(w)).is_some_and(|w| CLOSING.contains(&w))
+}
+
+/// `said` to Robin only closes the conversation ("many thanks for the diagram", "bye"): it does not keep a drawing open
+/// that was asked to end. "Thanks, also add a cache" does.
+pub fn closes(said: &str) -> bool {
+    is_closing(said) && (crate::look::only_dismisses(said) || !wants_more(said))
+}
+
+/// Words after a thank-you that speak of work on the drawing, or of going on.
+fn wants_more(said: &str) -> bool {
+    const LEAD: &[&str] = &["so", "very", "much", "many", "a", "lot", "for", "that", "thats", "this", "it", "all", "ok", "okay", "but", "and", "now", "then", "lets", "us", "please", "just", "you", "robin", "the"];
+    const WORK: &[&str] = &[
+        "add", "connect", "link", "rename", "remove", "delete", "put", "draw", "insert", "create", "erase", "swap", "merge", "split", "replace", "undo", "unlink", "disconnect", "highlight",
+        "circle", "also", "another", "missing", "missed", "forgot", "wrong", "wait", "hold", "continue", "keep", "not", "yet", "isnt", "arent", "havent", "hasnt", "unless",
+    ];
+    let rest = crate::look::after_dismissal(said).unwrap_or_else(|| said.to_string());
+    let w: Vec<&str> = rest.split_whitespace().collect();
+    let before = |i: usize| i.checked_sub(1).map_or("", |i| w[i]);
+    let order = w.iter().skip_while(|x| LEAD.contains(x) || CLOSING.contains(x)).copied().collect::<Vec<_>>().join(" ");
+    crate::engine::draw_verb_first(&order) || w.iter().enumerate().any(|(i, x)| match *x {
+        "more" => !matches!(before(i), "no" | "any"),
+        // "That is all we need".
+        "need" | "needs" => before(i) != "no" && !w[..i].contains(&"all"),
+        "dont" | "never" => w.get(i + 1).is_some_and(|n| matches!(*n, "stop" | "end" | "close" | "finish" | "quit")),
+        x => WORK.contains(&x),
+    })
+}
+
 /// Said after an end was asked for, these words may take it back: "wait, not yet".
 pub fn goes_on(text: &str) -> bool {
     text.split_whitespace().map(normalize).any(|w| takes_back(&w) || matches!(w.as_str(), "wait" | "hold" | "continue" | "sorry"))

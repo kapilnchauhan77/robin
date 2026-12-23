@@ -93,6 +93,8 @@ pub enum Op {
     Highlight { ids: Vec<String> },
     /// The drawing is over. Only a turn that holds such a request may say so (mod.rs).
     End,
+    /// Something said to Robin is not for the drawing ("email the summary to the team").
+    Elsewhere,
     Skip,
 }
 
@@ -121,6 +123,9 @@ pub fn parse_op(v: &Value) -> Result<Op, String> {
     }
     if obj.get("end") == Some(&Value::Bool(true)) {
         return Ok(Op::End);
+    }
+    if obj.get("elsewhere") == Some(&Value::Bool(true)) {
+        return Ok(Op::Elsewhere);
     }
     if let Some(n) = obj.get("node").or_else(|| obj.get("add")).or_else(|| obj.get("update")) {
         let id = clean_id(&s(n, "id").ok_or("node without id")?)?;
@@ -391,7 +396,7 @@ impl Graph {
 
     fn apply_inner(&mut self, op: &Op) -> Result<bool, String> {
         match op {
-            Op::End | Op::Skip => Ok(false),
+            Op::End | Op::Elsewhere | Op::Skip => Ok(false),
             Op::Node { id, label, kind, group } => {
                 let Some(mut id) = self.resolve(id) else { return Ok(false) };
                 if self.user_deleted.contains(&id) {

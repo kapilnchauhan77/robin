@@ -192,7 +192,27 @@ impl Piece {
 
     /// Said after an end was asked for, the drawing goes on.
     fn takes_end_back(&self) -> bool {
-        self.request || self.maybe && phrase::goes_on(&crate::look::thanks_and_talk(&normalize(&self.text)).unwrap_or_else(|| self.text.clone()))
+        let said = normalize(&self.text);
+        if phrase::closes(&said) { false } else { self.request || self.maybe && (phrase::is_closing(&said) || phrase::goes_on(&self.text)) }
+    }
+}
+
+/// An order to Robin that may not be over.
+#[derive(Debug)]
+struct Unfinished {
+    piece: Piece,
+    /// When the speaker stopped.
+    end: f64,
+    /// The word the recogniser first had where it ended on "them": "remove the", then "remove them.".
+    article: Option<String>,
+}
+
+impl Unfinished {
+    /// The order with what was said next. None: that is something else.
+    fn with(&self, next: &str) -> Option<String> {
+        let Some(article) = &self.article else { return Some(format!("{} {next}", self.piece.text)) };
+        let (order, _) = self.piece.text.rsplit_once(' ')?;
+        (next.split_whitespace().count() <= NAME_OF_THING).then(|| format!("{order} {article} {next}"))
     }
 }
 
@@ -221,6 +241,10 @@ const SENTENCE_WORDS: usize = 8;
 /// So many words after Robin's name, and before it, go to the model in one piece: they may be a request.
 const NAME_WORDS: usize = 15;
 const BEFORE_NAME: usize = 8;
+/// An order that stops on "the" waits this long for its last words.
+const UNFINISHED_MS: f64 = 2500.0;
+/// "Remove them." gets at most so many words as its last ones.
+const NAME_OF_THING: usize = 3;
 
 #[derive(Debug)]
 struct Heard {
@@ -233,6 +257,8 @@ struct Heard {
     taken: Vec<String>,
     /// Words taken from the last utterance that its final did not have: they may come again at the start of this one.
     again: Vec<String>,
+    /// How many words its text had when it last stopped on "the" or "a", and which.
+    article: Option<(usize, String)>,
 }
 
 /// How many words of an unfinished text can go now: up to its last finished sentence, or a long stretch without one.
@@ -272,6 +298,8 @@ pub struct Tracker {
     pub robin_words: usize,
     /// Words taken that the last final did not have, and when it came.
     left: Option<(Vec<String>, f64)>,
+    /// An order whose last words may still come.
+    unfinished: Option<Unfinished>,
 }
 
 fn norm_words(s: &str) -> Vec<String> {
@@ -303,6 +331,21 @@ fn ends_open(text: &str) -> bool {
     norm_words(text).last().is_some_and(|w| OPEN_ENDS.contains(&w.as_str()) || OPEN_SUBJECTS.contains(&w.as_str()))
 }
 
+/// The words of an order to Robin stop where more has to come: "connect Payments to", "add a", "draw". "Undo that" is whole.
+fn order_open(order: &str) -> bool {
+    const PAIRS: &[&str] = &["connect", "link", "attach", "swap", "rename"];
+    let w: Vec<&str> = crate::engine::strip_lead(order).split_whitespace().collect();
+    let Some(first) = w.first().filter(|_| !phrase::closes(order)) else { return false };
+    let verb = crate::engine::draw_verb_first(first);
+    let whole = verb && w.len() == 2 && w[1] == "that";
+    ends_open(order) && !whole || verb && w.len() == 1 || PAIRS.contains(first) && !w.iter().any(|x| matches!(*x, "to" | "with" | "and" | "from" | "as" | "into"))
+}
+
+/// Carried out twice, the order does more: "undo that", "add another box".
+fn adds_up(order: &str) -> bool {
+    norm_words(order).iter().any(|w| matches!(w.as_str(), "undo" | "redo" | "another" | "again" | "more" | "back"))
+}
+
 /// The text ends a sentence: . ? or ! after a word that can end one.
 pub fn ends_sentence(text: &str) -> bool {
     let t = text.trim_end();
@@ -326,8 +369,25 @@ impl Tracker {
         self.buf.iter().map(|t| t.split_whitespace().count()).sum()
     }
 
+    /// The unfinished order, with what was said since when that is the rest of it. Other talk stays in the buffer.
+    fn finish_order(&mut self) -> Option<Piece> {
+        let mut u = self.unfinished.take()?;
+        if let Some(text) = Some(self.buf.join(" ")).filter(|b| !b.is_empty()).and_then(|b| u.with(&b)) {
+            self.sent_words += self.buf_words();
+            self.buf.clear();
+            self.buf_first_end = None;
+            u.piece = Piece::new(text, self.buf_end.take(), true);
+        }
+        Some(u.piece)
+    }
+
+    /// What was heard, now.
+    fn flush(&mut self) -> Vec<Piece> {
+        self.finish_order().into_iter().chain(self.flush_talk()).collect()
+    }
+
     /// The buffer as one piece, emptied.
-    fn flush(&mut self) -> Option<Piece> {
+    fn flush_talk(&mut self) -> Option<Piece> {
         if self.buf.is_empty() {
             return None;
         }
@@ -410,11 +470,15 @@ impl Tracker {
         if self.cur.as_ref().map(|h| h.id) != Some(t.utterance) {
             self.close_cur(now);
             let again = self.left.take().filter(|l| now - l.1 <= split::AGAIN_MS).map(|l| l.0).unwrap_or_default();
-            self.cur = Some(Heard { id: t.utterance, text: String::new(), speech_end: None, robin: false, closed: false, taken: Vec::new(), again });
+            self.cur = Some(Heard { id: t.utterance, text: String::new(), speech_end: None, robin: false, closed: false, taken: Vec::new(), again, article: None });
         }
         let h = self.cur.as_mut().unwrap();
         if h.closed {
             return out;
+        }
+        let words = norm_words(&t.text);
+        if let Some(a) = words.last().filter(|w| matches!(w.as_str(), "the" | "a" | "an")) {
+            h.article = Some((words.len(), a.clone()));
         }
         if !h.again.is_empty() {
             let is = align::again(&t.text, &h.again, t.is_final);
@@ -455,6 +519,11 @@ impl Tracker {
             self.take(now, Some(n));
             out.extend(self.flush());
         }
+        // What comes now is not the end of "remove the": the order does not wait for it.
+        let other = self.unfinished.as_ref().is_some_and(|u| u.article.is_some()) && self.open_text().split_whitespace().count() > NAME_OF_THING;
+        if other || !self.buf.is_empty() {
+            out.extend(self.finish_order());
+        }
         out
     }
 
@@ -466,7 +535,7 @@ impl Tracker {
         self.max_id = None;
         self.left = None;
         self.voice = None;
-        self.flush().into_iter().collect()
+        self.flush()
     }
 
     /// The user is on the way to say something that speaks against an end the model asked for: an order to Robin that is
@@ -474,25 +543,21 @@ impl Tracker {
     fn against_end(&self) -> bool {
         let to_robin = self.cur.as_ref().filter(|h| !h.closed && h.robin).is_some_and(|h| {
             let said = find_wake(&h.text).unwrap_or_else(|| normalize(&h.text));
-            let against = match crate::look::thanks_and_talk(&said) {
-                Some(rest) => phrase::goes_on(&rest),
-                None => !crate::look::only_dismisses(&said),
-            };
-            against && !phrase::asks_end(&said, false)
+            !phrase::closes(&said) && !phrase::asks_end(&said, false)
         });
         let talk = self.buf.iter().map(String::as_str).chain([self.open_text()]).collect::<Vec<_>>().join(" ");
-        to_robin || Piece::new(talk, None, false).takes_end_back()
+        to_robin || self.unfinished.is_some() || Piece::new(talk, None, false).takes_end_back()
     }
 
     /// Everything heard, now (drawing is stopping).
     pub fn drain(&mut self, now: f64) -> Vec<Piece> {
         self.close_cur(now);
-        self.flush().into_iter().collect()
+        self.flush()
     }
 
     /// The app heard the speaker start again at `t`.
     pub fn on_voice(&mut self, t: f64) {
-        if self.buf_end.is_some_and(|e| t > e) {
+        if self.buf_end.or(self.unfinished.as_ref().map(|u| u.end)).is_some_and(|e| t > e) {
             self.voice = Some(t);
         }
     }
@@ -503,7 +568,7 @@ impl Tracker {
         if self.buf.last().is_some_and(|b| text.starts_with(&normalize(b))) {
             self.buf.pop();
         }
-        let mut out: Vec<Piece> = self.flush().into_iter().collect();
+        let mut out = self.flush();
         let text = text.trim();
         // Its first words went while it was said, marked as maybe a request ("The gateway is slow, Robin, undo that. We
         // …"): twice, "undo that" takes back two changes. Only the rest goes, as the talk it continues. It may be the end
@@ -521,9 +586,24 @@ impl Tracker {
             // parcel" explains something: the model tells.
             piece.maybe = crate::look::thanks_and_talk(text).is_some();
             piece.request = !piece.maybe;
-            out.push(piece);
+            match speech_end.filter(|_| piece.request).map(|end| (end, self.guessed(text))) {
+                Some((end, article)) if article.is_some() || order_open(text) && !adds_up(text) => {
+                    self.voice = None;
+                    self.unfinished = Some(Unfinished { piece, end, article });
+                }
+                _ => out.push(piece),
+            }
         }
         out
+    }
+
+    /// The order ends on "them", and the recogniser first had "the" there: a pause came after it, and it made it up.
+    fn guessed(&self, order: &str) -> Option<String> {
+        let h = self.cur.as_ref()?;
+        let (n, article) = h.article.as_ref()?;
+        let w = norm_words(&h.text);
+        let refers = matches!(w.last()?.as_str(), "them" | "that" | "this" | "these" | "those" | "it");
+        (refers && w.len() == *n && order.split_whitespace().last() == w.last().map(String::as_str)).then(|| article.clone())
     }
 
     /// What follows the words of the request `text` that were handed on as talk already. None: none of them were, or the
@@ -536,8 +616,9 @@ impl Tracker {
             return None;
         }
         let (had, rest) = h.text.split_at(align::after(&h.text, &h.taken));
-        let order = had.split_whitespace().filter(|w| !normalize(w).is_empty()).skip(before.split_whitespace().count());
-        let whole = rest.trim().is_empty() || order.into_iter().any(|w| w.ends_with(['.', '!', '?']));
+        let order: Vec<&str> = had.split_whitespace().filter(|w| !normalize(w).is_empty()).skip(before.split_whitespace().count()).collect();
+        let said = normalize(&order.join(" "));
+        let whole = rest.trim().is_empty() || order.iter().any(|w| w.ends_with(['.', '!', '?'])) || adds_up(&said) && !order_open(&said);
         whole.then_some(rest)
     }
 
@@ -553,12 +634,26 @@ impl Tracker {
         }
     }
 
+    /// When the text of an utterance without a final is taken: after a pause, and later inside an order to Robin
+    /// ("the gateway is slow, Robin, connect Payments to" … "Orders").
+    fn late(&self) -> Option<f64> {
+        let end = self.cur.as_ref().filter(|_| self.talking())?.speech_end?;
+        let w: Vec<&str> = self.open_text().split_whitespace().collect();
+        let order = w.iter().rposition(|x| phrase::is_name(&normalize(x))).map(|i| &w[i + 1..]);
+        let open = order.is_some_and(|o| !o.iter().any(|x| ends_sentence(x)) && order_open(&normalize(&o.join(" "))));
+        Some(end + if open { MAX_HOLD_MS } else { COMMIT_LATE_MS })
+    }
+
+    /// When an unfinished order goes as it is. `None`: there is none, or its rest may be on the way.
+    fn order_due(&self) -> Option<f64> {
+        let u = self.unfinished.as_ref()?;
+        let cap = u.end + MAX_HOLD_MS;
+        Some(if self.talking() { cap } else { self.voice.map_or(u.end + UNFINISHED_MS, |v| (v + VOICE_HOLD_MS).max(u.end + UNFINISHED_MS)).min(cap) })
+    }
+
     /// When the buffer may be sent (or an unfinished utterance closed).
     pub fn deadline(&self) -> Option<f64> {
-        let late = match &self.cur {
-            Some(h) if self.talking() => h.speech_end.map(|se| se + COMMIT_LATE_MS),
-            _ => None,
-        };
+        let late = self.late().into_iter().chain(self.order_due()).reduce(f64::min);
         let Some(end) = self.buf_end else { return late };
         let cap = self.buf_first_end.unwrap_or(end) + MAX_HOLD_MS;
         let d = if self.talking() {
@@ -575,10 +670,14 @@ impl Tracker {
         let due = |t: f64| now + 0.5 >= t;
         // Quiet for long without a final: a pause, or the recogniser missed the end. Take the text so far. The
         // utterance stays open: more words of it may come.
-        if self.talking() && self.cur.as_ref().and_then(|h| h.speech_end).is_some_and(|se| due(se + COMMIT_LATE_MS)) {
+        if self.late().is_some_and(due) {
             self.take(now, None);
         }
-        let Some(end) = self.buf_end else { return Vec::new() };
+        let mut out = Vec::new();
+        if !self.buf.is_empty() || self.order_due().is_some_and(due) {
+            out.extend(self.finish_order());
+        }
+        let Some(end) = self.buf_end else { return out };
         let capped = due(self.buf_first_end.unwrap_or(end) + MAX_HOLD_MS);
         let ready = match self.voice {
             _ if self.talking() => false,
@@ -586,10 +685,9 @@ impl Tracker {
             None => due(end + self.quiet_needed()),
         };
         if capped || ready {
-            self.flush().into_iter().collect()
-        } else {
-            Vec::new()
+            out.extend(self.flush());
         }
+        out
     }
 }
 // ---------------------------------------------------------------------------------------------------------------
@@ -700,6 +798,8 @@ struct Turn {
     no_mark: bool,
     /// The model says that the drawing is over.
     end: bool,
+    /// The model said a part of it is for something other than the drawing.
+    elsewhere: bool,
 }
 
 fn ms(a: Option<f64>, b: Option<f64>) -> Value {
@@ -710,7 +810,7 @@ impl Turn {
     /// The model may end the drawing: its words ask for that, and nothing was asked for after them.
     fn may_end(&self) -> bool {
         let last = |f: fn(&Piece) -> bool| self.pieces.iter().rposition(f);
-        last(|p| p.may_end).is_some_and(|e| last(|p| p.request).is_none_or(|r| r <= e))
+        last(|p| p.may_end).is_some_and(|e| last(Piece::takes_end_back).is_none_or(|r| r <= e))
     }
 
     fn record(&self, now: f64) -> Value {
@@ -1521,7 +1621,7 @@ impl Ctl {
             return;
         }
         // Words that may end the drawing go without the requests after them: the model draws nothing said after an end.
-        let end = st.queue.iter().position(|p| p.may_end).filter(|&e| st.queue[e + 1..].iter().any(|p| p.request));
+        let end = st.queue.iter().position(|p| p.may_end).filter(|&e| st.queue[e + 1..].iter().any(Piece::takes_end_back));
         let later = st.queue.split_off(end.map_or(st.queue.len(), |e| e + 1));
         let pieces = std::mem::replace(&mut st.queue, later);
         let old = st.before_point.min(pieces.len());
@@ -1556,6 +1656,7 @@ impl Ctl {
             cleared: false,
             no_mark,
             end: false,
+            elsewhere: false,
         });
         if let Err(e) = cur.s.send(&text).await {
             eprintln!("robind: diagram session write failed: {e}");
@@ -1872,6 +1973,14 @@ impl Ctl {
         turn.ops += 1;
         if op == Op::End {
             turn.end |= turn.may_end();
+            return;
+        }
+        if op == Op::Elsewhere {
+            // Said to Robin, but not for the drawing. Nothing runs from here: the user says it again on its own.
+            if !turn.elsewhere && turn.pieces.iter().any(|p| p.request || p.maybe) {
+                turn.elsewhere = true;
+                let _ = self.out.send(Out::Send(Outgoing::Card { text: crate::engine::SAY_AGAIN.into(), ttl_ms: 4000, error: false }));
+            }
             return;
         }
         if turn.no_mark && matches!(op, Op::Highlight { .. }) {
@@ -2364,7 +2473,7 @@ mod tests {
     fn turn(pieces: Vec<Piece>) -> Turn {
         Turn {
             sid: 1, n: 1, sent: now_ms(), speech_end: None, pieces, first_token: None, first_op: None, first_rev: None, ops: 0, changed: 0,
-            bad_lines: 0, done: None, drawn: None, failed: None, cleared: false, no_mark: false, end: false,
+            bad_lines: 0, done: None, drawn: None, failed: None, cleared: false, no_mark: false, end: false, elsewhere: false,
         }
     }
 
@@ -2628,12 +2737,37 @@ mod tests {
         for (said, ends) in [
             ("thanks for the diagram", true), ("thanks that was really helpful", true), ("thank you see you tomorrow", true), ("never mind i was talking to dana", true),
             ("thanks now add a cache", false), ("thanks but we are not done", false),
+            // Closings in other words.
+            ("many thanks for the diagram", true), ("perfect thanks for the diagram", true), ("thats great thank you", true), ("great thanks", true), ("cheers for the diagram", true),
+            ("that was really helpful", true), ("bye", true), ("thanks sorry for the trouble", true), ("thanks dont forget the invite", true), ("thanks see you before lunch", true),
+            // A thank-you, and there is more to draw.
+            ("thanks also add a cache", false), ("thanks for that add a cache", false), ("thanks so much please remove the cache", false), ("thanks lets add a cache", false),
+            ("thanks we need a cache too", false), ("thanks could you also remove the cache", false), ("thanks but there is one more step after the warehouse", false),
+            ("great thanks we are missing the ledger", false), ("thanks not yet", false), ("great add a cache", false), ("the nice box should be red", false),
         ] {
             let (mut c, _seen) = asked(vec![piece("we can wrap this up", true)]);
             c.on_request(said, Some(now_ms())).await;
             assert!(kept(&c).ends_with(said), "the model still gets the words");
             answer(&mut c, 1, END).await;
             assert_eq!(c.st.is_none(), ends, "{said}");
+            // The same while it is still being said.
+            let (mut c, _seen) = asked(vec![piece("we can wrap this up", true)]);
+            c.st.as_mut().unwrap().tracker.on_transcript(now_ms(), &tr(5, &format!("Robin, {said}"), false, None), true);
+            answer(&mut c, 1, END).await;
+            assert_eq!(c.st.is_none(), ends, "still being said: {said}");
+        }
+    }
+
+    /// "Save the order to the database" explains, "email the summary to the team" is for somebody else: the model tells.
+    #[tokio::test]
+    async fn words_to_robin_that_are_not_for_the_drawing_get_one_card() {
+        const OTHER: &str = r#"{"elsewhere":true}"#;
+        let cards = |seen: &mut UnboundedReceiver<Out>| std::iter::from_fn(|| seen.try_recv().ok()).filter(|o| matches!(o, Out::Send(Outgoing::Card { error: false, .. }))).count();
+        let named = |t: &str| Piece::new(t.into(), None, false);
+        for (what, want) in [(piece("email the summary to the team", true), 1), (named("so Robin, just open Slack"), 1), (piece("we email the summary to the team", false), 0)] {
+            let (mut c, mut seen) = asked(vec![what.clone()]);
+            answer(&mut c, 1, &format!("{OTHER}\n{OTHER}")).await;
+            assert_eq!((cards(&mut seen), c.st.is_some()), (want, true), "{}", what.text);
         }
     }
 

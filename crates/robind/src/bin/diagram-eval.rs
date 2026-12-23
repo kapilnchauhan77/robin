@@ -2,10 +2,10 @@
 //!
 //! `diagram-eval --cases board/test/diagram-eval.json [--model haiku] [--only name]`. Each case is
 //! `{name, turns: ["Heard: …" | "Request: …", …], expect: {min_nodes, max_nodes, min_edges, labels: [[alt, …], …],
-//! edges: [[from_alt, to_alt], …], absent: [alt, …], title: [alt, …], rings: alt, ends: bool}}`. Every turn goes to one
+//! edges: [[from_alt, to_alt], …], absent: [alt, …], title: [alt, …], rings: alt, ends: bool, elsewhere: bool}}`. Every turn goes to one
 //! session with the real system prompt (`claude -p`, or with `--brain codex` the default Codex model), and its ops are
 //! applied to the real graph. Prints one JSON line per case and a summary. `ends` is about the last turn, and counts
-//! only when the drawing would take it (`asks_end`). `diagram-requests.json` holds the cases for requests in talk.
+//! only when the drawing would take it (`asks_end`). `elsewhere`: the last turn asked for something outside the drawing. `diagram-requests.json` holds the cases for requests in talk.
 //! The conversations are written test text, never anything a user said.
 use robind::brain::Brain;
 use robind::diagram::graph::{parse_line, Graph, Op};
@@ -126,7 +126,7 @@ async fn main() {
         }
         let mut g = Graph::default();
         let (mut skips, mut ops) = (0, 0);
-        let (mut asked, mut ended) = (false, false);
+        let (mut asked, mut ended, mut elsewhere) = (false, false, false);
         for turn in c["turns"].as_array().unwrap() {
             let text = turn.as_str().unwrap();
             let t0 = Instant::now();
@@ -134,10 +134,11 @@ async fn main() {
             let mut lines = LineBuf::default();
             let mut first = None;
             let mut changed = 0;
-            asked = false;
+            (asked, elsewhere) = (false, false);
             let mut apply = |l: &str, g: &mut Graph, changed: &mut u32, ops: &mut u32| {
                 if let Some(Ok(op)) = parse_line(l) {
                     asked |= op == Op::End;
+                    elsewhere |= op == Op::Elsewhere;
                     if op != Op::Skip {
                         *ops += 1;
                         if g.apply(&op) == Ok(true) {
@@ -175,6 +176,9 @@ async fn main() {
         let mut bad = check(&g, &c["expect"]);
         if c["expect"]["ends"].as_bool().is_some_and(|e| e != ended) {
             bad.push(format!("ended {ended}, the model said {asked}"));
+        }
+        if c["expect"]["elsewhere"].as_bool().is_some_and(|e| e != elsewhere) {
+            bad.push(format!("elsewhere {elsewhere}"));
         }
         passed += usize::from(bad.is_empty());
         let labels: Vec<&str> = g.nodes.iter().map(|n| n.label.as_str()).collect();

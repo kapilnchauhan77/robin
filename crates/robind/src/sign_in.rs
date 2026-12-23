@@ -308,7 +308,8 @@ mod tests {
         };
         assert!(kids.len() == 2 && kids.iter().all(|k| up(*k)));
         s.cancel();
-        assert_eq!(s.wait().await, End::Cancelled);
+        let ended = tokio::time::timeout(Duration::from_secs(60), s.wait()).await;
+        assert_eq!(ended.expect("not when the program ends by itself"), End::Cancelled);
         assert!(gone(&kids).await);
         assert_eq!(s.wait().await, End::Cancelled, "asked again");
     }

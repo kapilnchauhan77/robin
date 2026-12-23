@@ -211,8 +211,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func buildMenu() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        let img = NSImage(systemSymbolName: "bird", accessibilityDescription: "Robin")
-            ?? NSImage(systemSymbolName: "circle.fill", accessibilityDescription: "Robin")
+        let img = NSImage(named: "MenuIcon") ?? NSImage(systemSymbolName: "bird", accessibilityDescription: "Robin")
+        img?.accessibilityDescription = "Robin"
         img?.isTemplate = true
         statusItem.button?.image = img
         let menu = NSMenu()

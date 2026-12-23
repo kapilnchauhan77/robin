@@ -17,6 +17,8 @@ mkdir -p "$MACOS"
 # Swift 6 language mode: builds clean (only an installTap deprecation warning).
 swiftc -O -parse-as-library -swift-version 6 -o "$MACOS/Robin" native/macos/Robin/Sources/*.swift
 cp native/macos/Robin/Info.plist "$APP/Contents/Info.plist"
+mkdir -p "$APP/Contents/Resources"
+cp native/macos/Robin/Icon/AppIcon.icns native/macos/Robin/Icon/MenuIcon.pdf "$APP/Contents/Resources/"
 # Which source this build is from: the app logs both and sends them to robind.
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $(git rev-list --count HEAD 2>/dev/null || echo 1)" \
   -c "Add :RobinRevision string $(git describe --always --dirty 2>/dev/null || echo unknown)" "$APP/Contents/Info.plist"
@@ -36,7 +38,6 @@ if [ -f board/package.json ]; then
     npm --prefix board ci --no-audit --no-fund
   fi
   npm --prefix board run build
-  mkdir -p "$APP/Contents/Resources"
   cp -R board/dist "$APP/Contents/Resources/board"
 fi
 

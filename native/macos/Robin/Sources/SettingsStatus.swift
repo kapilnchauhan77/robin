@@ -1,0 +1,223 @@
+import AppKit
+import SwiftUI
+
+struct StatusTab: View {
+    @ObservedObject var model: SettingsModel
+    @FocusState private var onHeadline: Bool
+
+    var body: some View {
+        headline
+        hearing
+        permissions
+        ai
+        working
+        connectors
+        phrases
+    }
+
+    // MARK: headline
+
+    private var headline: some View {
+        let h = model.headline
+        return SettingsGroup {
+            HStack(spacing: 10) {
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 44, height: 44).padding(-2).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(h.title).font(.title2.weight(.semibold)).foregroundStyle(Look.text).accessibilityAddTraits(.isHeader)
+                    if !h.line.isEmpty { Text(h.line).font(.body).foregroundStyle(Look.quiet) }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 8) {
+                    if let b = h.button {
+                        PushButton(b.title, accent: true) { model.perform(b.act) }
+                            .focused($onHeadline)
+                            .onAppear { if model.focusHeadline { onHeadline = true } }
+                    }
+                    Text("Listen").font(.body).foregroundStyle(Look.quiet).accessibilityHidden(true)
+                    SwitchControl("Listen", model.permissions.mic == .allowed && !model.paused) { model.setPaused(!$0) }
+                        .disabled(model.permissions.mic != .allowed || model.stopped)
+                }
+                .fixedSize()
+            }
+            .padding(12)
+        }
+    }
+
+    // MARK: hearing
+
+    private var hearing: some View {
+        let p = model.permissions
+        return SettingsGroup(title: "Hearing") {
+            SettingsRow(title: "Microphone", sub: p.mic == .allowed ? p.micName : "Speech becomes text on this Mac") {
+                switch p.mic {
+                case .allowed:
+                    LevelMeter(level: model.level)
+                    PushButton("Change in System Settings") { model.openSoundInput() }
+                case .notAsked: StateLabel(.off, "Not asked yet")
+                case .denied: StateLabel(.bad, "Blocked")
+                }
+            }
+            if model.canHear {
+                SettingsRow(title: "Last heard") {
+                    Text(model.lastHeard.map { "“\($0)”" } ?? "Nothing yet. Say “Robin, what can you do?”")
+                        .font(.body)
+                        .foregroundStyle(model.lastHeard == nil ? Look.quiet : Look.text)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.trailing)
+                        .help(model.lastHeard ?? "")
+                }
+            }
+        }
+    }
+
+    // MARK: permissions
+
+    private var permissions: some View {
+        let p = model.permissions, asked = model.screenAsked && !p.screen
+        return SettingsGroup(title: "Permissions") {
+            SettingsRow(title: "Screen Recording",
+                        sub: asked ? "Off. If you turned it on, restart Robin." : "Lets Robin see the screen when you ask about it") {
+                if p.screen { StateLabel(.ok, "Allowed") } else if asked {
+                    PushButton("Open System Settings") { model.openPrivacy("ScreenCapture") }
+                    PushButton("Restart Robin") { model.relaunch() }
+                } else {
+                    PushButton("Allow Screen Recording") { model.allowScreen() }
+                }
+            }
+            SettingsRow(title: "Accessibility", sub: "Lets Robin click, type and read notifications") {
+                if p.accessibility { StateLabel(.ok, "Allowed") } else { PushButton("Allow Accessibility") { model.requestAccessibility() } }
+            }
+            if p.calendarDenied { blocked("Calendar", "Calendars") }
+            if p.mailDenied { blocked("Mail", "Automation") }
+        }
+    }
+
+    private func blocked(_ name: String, _ pane: String) -> some View {
+        SettingsRow(title: name) {
+            StateLabel(.off, "Blocked")
+            PushButton("Open System Settings") { model.openPrivacy(pane) }.accessibilityLabel("Open System Settings for \(name)")
+        }
+    }
+
+    // MARK: AI
+
+    private var ai: some View {
+        SettingsGroup(title: "AI that answers", foot: aiFoot) {
+            ForEach(AIName.allCases, id: \.self) { a in aiRow(a) }
+        }
+    }
+
+    private var aiFoot: String {
+        let first = "If the one you pick can’t answer, Robin uses the other."
+        // Set for robind, which this app starts with its own environment.
+        let handsOnCodex = ProcessInfo.processInfo.environment["ROBIN_HANDS_BRAIN"]?.trimmingCharacters(in: .whitespaces).lowercased() == "codex"
+        // On the first run the mock keeps the sentence with Claude not installed, the spec drops it: it would not be true.
+        return handsOnCodex || model.state?.ai.claude.state == .notInstalled ? first : first + " Tasks that click and type go to Claude first."
+    }
+
+    private func aiRow(_ a: AIName) -> some View {
+        let picked = model.picked == a, switching = model.switching == a
+        let known = model.stopped ? nil : model.state?.state(of: a)
+        let answers = model.state?.answering == a && model.state?.picked != a
+        let words = known?.text(answeringForOther: answers) ?? (model.stopped ? "Unknown" : "Checking…")
+        var sub = "", error: String?
+        if known == .outOfSync { sub = "Delete it, then restart Robin." }
+        if picked && model.brainFixed { sub = "Fixed by ROBIN_BRAIN, which Robin was started with" }
+        if picked && !switching {
+            error = model.fault(.brain) ?? (model.waitsForRestart && !model.restarting && model.notes[.brain] == nil ? a.didNotRestart : nil)
+        }
+        return HStack(spacing: 0) {
+            RadioControl(name: a.title, on: picked) { model.pick(a) }
+                .disabled(!model.live || model.brainFixed)
+                .padding(.leading, 12)
+                .padding(.trailing, -2)
+            SettingsRow(title: a.title, sub: sub, error: error, spoken: "\(a.title), \(picked ? "picked, " : "")\(words)") {
+                if switching { BusyLabel(text: "Switching…") } else {
+                    if picked { SaveLabel(model: model, row: .brain) }
+                    if error != nil, model.notes[.brain] == nil { PushButton("Restart Robin") { model.relaunch() } }
+                    aiState(known, words)
+                    // The headline has this button already.
+                    if model.live, let b = known?.button(a), b.act != model.headline.button?.act { PushButton(b.title) { model.perform(b.act) } }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func aiState(_ s: AIState?, _ words: String) -> some View {
+        switch s {
+        case .ready: StateLabel(.ok, words)
+        case .limit, .offline: StateLabel(.limited, words)
+        case .failed, .outOfSync, .apiKey: StateLabel(.bad, words)
+        case .signingIn: StateLabel(.wait, words)
+        case .checking: BusyLabel(text: words)
+        case .notInstalled, .signedOut, .unknown: StateLabel(.off, words)
+        case nil: if model.stopped { StateLabel(.off, words) } else { BusyLabel(text: words) }
+        }
+    }
+
+    // MARK: work and connectors
+
+    @ViewBuilder private var working: some View {
+        if let jobs = model.state?.work.jobs, !jobs.isEmpty, !model.stopped {
+            SettingsGroup(title: "Working now") {
+                ForEach(Array(jobs.enumerated()), id: \.offset) { _, j in
+                    SettingsRow(title: j.label) {
+                        if let left = minutes(j.etaMs) { Text("about \(left) min left").font(.body).foregroundStyle(Look.quiet) }
+                    }
+                }
+            }
+        }
+    }
+
+    /// nil: robind has no guess, or its guess is over.
+    private func minutes(_ eta: Double?) -> Int? {
+        eta.map { Int($0 / 60_000) - model.nowMinute }.flatMap { $0 > 0 ? $0 : nil }
+    }
+
+    @ViewBuilder private var connectors: some View {
+        if let c = model.state?.connectors, c.state != "missing" {
+            SettingsGroup(title: "Connectors") {
+                ForEach(c.servers, id: \.name) { s in
+                    SettingsRow(title: s.name) {
+                        switch s.state {
+                        case "ok": StateLabel(.ok, counted(s.tools, "tool"))
+                        case "failed": StateLabel(.bad, "Didn’t start")
+                        default: StateLabel(.off, "Starts when needed")
+                        }
+                    }
+                }
+                if model.state?.restartNeeded.contains("connectors") == true {
+                    SettingsRow(title: "mcp.json changed.", dim: true) {
+                        PushButton("Reload connectors") { Task { await model.restartNow() } }.disabled(!model.live)
+                    }
+                }
+                let broken = c.state != "ok"
+                SettingsRow(title: broken ? "Robin can’t read mcp.json" : c.skipped > 0 ? "\(counted(c.skipped, "entry has", "entries have")) no command" : "",
+                            dim: !broken, spoken: "mcp.json") {
+                    PushButton("Open mcp.json") { model.openConnectors() }
+                }
+            }
+        }
+    }
+
+    // MARK: phrases
+
+    private var phrases: some View {
+        let p = model.permissions
+        return SettingsGroup(title: "Say this, in English") {
+            phrase("open Calculator")
+            phrase("where is the search box?", p.screen ? nil : "Needs Screen Recording")
+            phrase("make a new note that says milk", p.accessibility ? nil : "Needs Accessibility")
+            phrase("what’s on my calendar today?", p.calendarDenied ? "Needs Calendar" : nil)
+            phrase("what can you do?")
+        }
+    }
+
+    /// While Robin can't hear, no phrase works and the headline says why.
+    private func phrase(_ words: String, _ needs: String? = nil) -> some View {
+        SettingsRow(title: "“Robin, \(words)”", dim: needs != nil || !model.canHear, low: true) {
+            if let needs, model.canHear { Text(needs).font(.subheadline).foregroundStyle(Look.quiet) }
+        }
+    }
+}

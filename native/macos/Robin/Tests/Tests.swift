@@ -24,6 +24,7 @@ struct Tests {
         speechEnd()
         skillArguments()
         aHeadsetThatSwitchesIsReopenedAtOnce()
+        settingsTests()
         print(failed == 0 ? "ok" : "\(failed) failed")
         exit(failed == 0 ? 0 : 1)
     }

@@ -370,7 +370,7 @@ impl Brains {
         for o in outs {
             match o {
                 JOut::Send(mut m) => {
-                    if let (true, Outgoing::Card { text, .. }) = (std::mem::take(&mut again), &mut m) {
+                    if let (true, robind::ipc::Outgoing::Card { text, .. }) = (std::mem::take(&mut again), &mut m) {
                         text.push_str(robind::agents::AGAIN);
                     }
                     res.push(Out::Send(m));

@@ -1645,7 +1645,7 @@ impl Engine {
                 out.push(Out::Send(Outgoing::Card { text: if idle { NOTHING_RUNS } else { NOT_THAT }.into(), ttl_ms: 4000, error: false }));
             }
         } else if open && !self.drawing && !asks_nothing(&said) && matches!(self.job_question, Some((_, true))) && idle_for_reply
-            && !crate::look::question_shaped(&said, t.text.contains('?')) && grammar::command(&said, &mut self.index).is_none() && grammar::parse(&said).is_none()
+            && !crate::look::question_shaped(strip_lead(&said), t.text.contains('?')) && grammar::command(&said, &mut self.index).is_none() && grammar::parse(&said).is_none()
             && talk_request(&said, &[]).is_none()
         {
             // A job has just asked something, and nothing else took these words: the reply (agents.rs `open_question`).
@@ -2717,7 +2717,9 @@ mod tests {
             "open the Nori Kitchen chat", "open my downloads folder", "open Notes and make a new note that says milk", "open a new window", "please open a new Safari window",
             "open the window settings", "open that link", "open the file that is on my desktop", "open Chrome and go to the invoices page", "open YouTube and play lofi",
         ] {
-            let o = run(line);
+            let mut e = answered();
+            e.index = eng2().index;
+            let o = e.on_transcript(11_000.0, &tr(2, line, true, Some(10_900.0), 11_000.0));
             let t = o.iter().find_map(|x| if let Out::Hands(crate::hands::Hook::Start { goal, trust, .. }) = x { Some((goal.clone(), *trust)) } else { None });
             let (g, trust) = t.unwrap_or_else(|| panic!("{line}: {o:?}"));
             assert!(g.to_lowercase().starts_with("open") && trust == crate::hands::Trust::Untrusted, "{line}: {g} {trust:?}");

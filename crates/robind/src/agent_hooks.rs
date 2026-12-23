@@ -396,7 +396,31 @@ pub fn codex_chains(text: &str) -> bool {
     root_notify(text).ok().flatten().is_some_and(|n| is_ours_notify(&n) && n.items.get(2).is_some_and(|i| i.0 == "--then"))
 }
 
+// MARK: status
+
+/// `settings.json` has Robin's hook, for every event. None when it is not a JSON object.
+pub fn claude_has(text: &str) -> Option<bool> {
+    if text.trim().is_empty() {
+        return Some(false);
+    }
+    let v: Value = serde_json::from_str(text).ok().filter(Value::is_object)?;
+    Some(CLAUDE_EVENTS.iter().all(|e| v["hooks"][*e].as_array().is_some_and(|g| g.iter().any(is_ours_group))))
+}
+
+/// `config.toml` has Robin's `notify`. None when it is not TOML. A `notify` that install would leave alone is not
+/// Robin's, so the answer is no.
+pub fn codex_has(text: &str) -> Option<bool> {
+    let doc = toml_edit::ImDocument::parse(text).ok()?;
+    let at = |i: usize| doc.as_table().get("notify")?.as_array()?.get(i)?.as_str();
+    Some(at(0).is_some_and(|p| p.ends_with("/robin-hook")) && at(1) == Some("codex"))
+}
+
 // MARK: files
+
+/// The hook is inside /Applications or ~/Applications.
+pub fn in_applications(hook: &Path, home: &Path) -> bool {
+    hook.starts_with("/Applications") || hook.starts_with(home.join("Applications"))
+}
 
 /// `robin-hook` may only be installed from Robin.app in /Applications, ~/Applications or the repo's `build/`: never
 /// from a translocated copy (macOS moves a quarantined app that was opened in place) whose path goes away.
@@ -405,7 +429,7 @@ pub fn hook_path_ok(hook: &Path, home: &Path) -> Result<(), String> {
     if s.contains("/AppTranslocation/") {
         return Err("Robin is running from a translocated copy. Move Robin.app to /Applications, open it once, then install again".into());
     }
-    let ok = hook.starts_with("/Applications") || hook.starts_with(home.join("Applications")) || s.contains("/build/Robin.app/Contents/MacOS/");
+    let ok = in_applications(hook, home) || s.contains("/build/Robin.app/Contents/MacOS/");
     if ok {
         Ok(())
     } else {

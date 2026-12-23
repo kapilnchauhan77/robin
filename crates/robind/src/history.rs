@@ -1365,7 +1365,7 @@ mod tests {
         // Contacts reads the same list.
         let mut c = Contacts::open(dir.clone());
         c.set_known(vec!["nikhil sen".into(), "zara khan".into()]);
-        assert!(c.names().contains(&"zara khan".to_string()) && !c.names().contains(&"nikhil sen".to_string()));
+        assert!(c.known_names().contains(&"zara khan".to_string()) && !c.known_names().contains(&"nikhil sen".to_string()));
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(fs::metadata(dir.join("forgotten.json")).unwrap().permissions().mode() & 0o777, 0o600);
         // An eval run has no history.

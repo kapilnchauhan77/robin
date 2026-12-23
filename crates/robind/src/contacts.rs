@@ -421,12 +421,27 @@ impl Contacts {
         })
     }
 
-    /// Every remembered name, normalised (for the engine: "open Siddarth" is a chat, not an app).
-    pub fn names(&self) -> Vec<String> {
+    /// Every remembered name and the graph's people, normalised (for the engine: "open Siddarth" is a chat, not an app).
+    pub fn known_names(&self) -> Vec<String> {
         let mut n: Vec<String> = self.rows.keys().map(|(n, _)| n.clone()).chain(self.known.iter().cloned()).collect();
         n.sort();
         n.dedup();
         n
+    }
+
+    /// The names seen on screen, as stored, sorted, each once also when seen in two apps. Not the graph's people: the
+    /// settings window lists these, and [`Self::clear`] removes them.
+    pub fn names(&self) -> Vec<String> {
+        let mut names: BTreeMap<&str, String> = BTreeMap::new();
+        for ((n, _), r) in &self.rows {
+            names.entry(n).or_insert_with(|| r.name.clone());
+        }
+        names.into_values().collect()
+    }
+
+    /// How many [`Self::names`] there are.
+    pub fn count(&self) -> usize {
+        self.rows.keys().map(|(n, _)| n).collect::<std::collections::BTreeSet<_>>().len()
     }
 
     /// `~/Robin/history`.
@@ -514,6 +529,22 @@ impl Contacts {
         self.flush(now, true)?;
         Ok(before - self.rows.len())
     }
+
+    /// Removes every name seen on screen from memory, `contacts.json` and `interactions.jsonl`. `forgotten.json` and the
+    /// history graph stay, and no name joins the forgotten ones: Robin learns it again when it sees it. On an error the
+    /// names are still there, so it can be done again.
+    pub fn clear(&mut self, now: f64) -> std::io::Result<()> {
+        self.ready()?;
+        let rows = std::mem::take(&mut self.rows);
+        // The interactions go last: they are what a restart reads, so until then nothing is lost.
+        if let Err(e) = self.write().and_then(|_| crate::history::write_private(&self.dir.join("interactions.jsonl"), b"")) {
+            self.rows = rows;
+            self.dirty = true;
+            return Err(e);
+        }
+        self.last_write = Some(now);
+        Ok(())
+    }
 }
 
 /// "Robin, forget Siddarth": the name (normalised), not "forget my progress on …" nor "forget it".
@@ -597,7 +628,7 @@ mod tests {
         let l = c2.lookup("open Siddarth chat");
         assert_eq!(l.len(), 2);
         assert!(l[0].starts_with("Siddarth (person) in Slack") && l[0].contains("on 2 days"), "{l:?}");
-        assert!(c2.names().contains(&"siddarth".to_string()));
+        assert!(c2.known_names().contains(&"siddarth".to_string()));
         let last = date(local(((t0 + DAY) / 1000.0) as i64));
         assert_eq!(c2.last_talked(&["siddarth".into()], "Siddarth"), Some(format!("Last talked {last} in WhatsApp.")));
         assert_eq!(c2.last_talked(&["kunal".into()], "Kunal"), None);
@@ -633,7 +664,7 @@ mod tests {
         assert!(fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
         // The history graph's people are known too, as names for "open" and the planner.
         c.set_known(vec!["asha rao".into()]);
-        assert!(c.names().contains(&"asha rao".to_string()));
+        assert!(c.known_names().contains(&"asha rao".to_string()));
         assert!(c.lookup("open asha").iter().any(|l| l.contains("from the user's notes")));
     }
 
@@ -652,14 +683,14 @@ mod tests {
         let jl = fs::read_to_string(dir.join("interactions.jsonl")).unwrap();
         let cj = fs::read_to_string(dir.join("contacts.json")).unwrap();
         assert!(!jl.contains("Siddarth") && !cj.contains("Siddarth") && jl.contains("Kunal") && cj.contains("Kunal"));
-        assert!(!Contacts::open(dir.clone()).names().contains(&p[0]), "gone after a restart too");
+        assert!(!Contacts::open(dir.clone()).known_names().contains(&p[0]), "gone after a restart too");
         assert_eq!(forget_cmd("forget siddarth").as_deref(), Some("siddarth"));
         // Seen again, now and after a restart, he stays forgotten.
         c.record(t0 + 2.0 * DAY, &seen("Siddarth", "Slack")).unwrap();
         let mut c = Contacts::open(dir.clone());
         c.record(t0 + 2.0 * DAY, &seen("Siddarth", "Slack")).unwrap();
         c.flush(t0 + 2.0 * DAY, true).unwrap();
-        assert_eq!(c.names(), vec!["kunal"]);
+        assert_eq!(c.known_names(), vec!["kunal"]);
         assert!(!fs::read_to_string(dir.join("interactions.jsonl")).unwrap().contains("Siddarth"));
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(fs::metadata(dir.join("forgotten.json")).unwrap().permissions().mode() & 0o777, 0o600);
@@ -684,7 +715,7 @@ mod tests {
         c.record(2.0 * DAY, &seen("Siddarth", "Slack")).unwrap();
         c.record(2.0 * DAY, &seen("Asha", "Slack")).unwrap();
         c.flush(2.0 * DAY, true).unwrap();
-        assert!(c.names().is_empty() && c.lookup("open siddarth").is_empty());
+        assert!(c.known_names().is_empty() && c.lookup("open siddarth").is_empty());
         for f in ["interactions.jsonl", "contacts.json"] {
             let t = fs::read_to_string(dir.join(f)).unwrap();
             assert!(!t.contains("Siddarth") && !t.contains("Asha") && t.contains("Kunal"), "{f}: {t}");
@@ -692,9 +723,9 @@ mod tests {
         // Repaired: the next sighting loads what is stored, without a restart.
         fs::write(dir.join("forgotten.json"), r#"["siddarth"]"#).unwrap();
         c.record(3.0 * DAY, &seen("Siddarth", "Slack")).unwrap();
-        assert_eq!(c.names(), vec!["kunal"]);
+        assert_eq!(c.known_names(), vec!["kunal"]);
         c.record(3.0 * DAY, &seen("Asha", "Slack")).unwrap();
-        assert_eq!(c.names(), vec!["asha", "kunal"]);
+        assert_eq!(c.known_names(), vec!["asha", "kunal"]);
     }
 
     #[test]
@@ -717,7 +748,7 @@ mod tests {
         assert!(c.seen_in(&p, "Siddarth").is_some() && !clean());
         // Restarted while it still fails: not known, and still tried again.
         let mut c2 = Contacts::open(dir.clone());
-        assert_eq!(c2.names(), vec!["kunal"]);
+        assert_eq!(c2.known_names(), vec!["kunal"]);
         assert!(c2.record(DAY, &seen("Siddarth", "Slack")).is_err() && !clean());
         fs::remove_dir(&block).unwrap();
         c2.record(DAY, &seen("Siddarth", "Slack")).unwrap();
@@ -730,6 +761,69 @@ mod tests {
         assert!(!clean());
         Contacts::open(dir.clone());
         assert!(clean());
+    }
+
+    #[test]
+    fn names_and_count_are_the_people_seen_on_screen() {
+        let d = tmp();
+        let mut c = Contacts::open(d.path().join("h"));
+        c.set_known(vec!["asha rao".into()]);
+        c.record(DAY, &seen("siddarth", "WhatsApp")).unwrap();
+        c.record(DAY, &seen("Kunal", "WhatsApp")).unwrap();
+        c.record(DAY, &seen("Kunal", "Slack")).unwrap();
+        assert_eq!(c.names(), vec!["Kunal", "siddarth"], "as stored, each once, without the graph's people");
+        assert_eq!(c.count(), 2);
+        assert_eq!(c.known_names(), vec!["asha rao", "kunal", "siddarth"]);
+    }
+
+    #[test]
+    fn clear_removes_every_name_until_it_is_seen_again() {
+        let d = tmp();
+        let dir = d.path().join("h");
+        let mut c = Contacts::open(dir.clone());
+        c.set_known(vec!["asha rao".into()]);
+        for n in ["Siddarth", "Kunal", "Meera"] {
+            c.record(DAY, &seen(n, "Slack")).unwrap();
+        }
+        c.forget(DAY, &["meera".into()]).unwrap();
+        let forgotten = fs::read(dir.join("forgotten.json")).unwrap();
+        c.clear(DAY).unwrap();
+        assert!(c.names().is_empty() && c.count() == 0);
+        assert_eq!(c.known_names(), vec!["asha rao"], "the graph's people stay");
+        assert_eq!(fs::read(dir.join("forgotten.json")).unwrap(), forgotten);
+        for f in ["interactions.jsonl", "contacts.json"] {
+            let t = fs::read_to_string(dir.join(f)).unwrap();
+            assert!(!t.contains("Siddarth") && !t.contains("Kunal"), "{f}: {t}");
+        }
+        assert_eq!(Contacts::open(dir.clone()).count(), 0, "after a restart too");
+        // A cleared name comes back when it is seen again, a forgotten one does not.
+        c.record(2.0 * DAY, &seen("Siddarth", "Slack")).unwrap();
+        c.record(2.0 * DAY, &seen("Meera", "Slack")).unwrap();
+        assert_eq!(c.names(), vec!["Siddarth"]);
+        assert_eq!(Contacts::open(dir.clone()).names(), vec!["Siddarth"]);
+    }
+
+    #[test]
+    fn a_clear_that_fails_keeps_the_names_to_try_again() {
+        let d = tmp();
+        let dir = d.path().join("h");
+        let mut c = Contacts::open(dir.clone());
+        c.record(DAY, &seen("Siddarth", "Slack")).unwrap();
+        for f in [".interactions.jsonl.tmp", ".contacts.json.tmp"] {
+            // A folder in the way of the temporary file.
+            fs::create_dir(dir.join(f)).unwrap();
+            assert!(c.clear(DAY).is_err(), "{f}");
+            assert_eq!((c.names(), Contacts::open(dir.clone()).names()), (vec!["Siddarth".to_string()], vec!["Siddarth".to_string()]), "{f}");
+            fs::remove_dir(dir.join(f)).unwrap();
+            c.flush(DAY, true).unwrap();
+            assert!(fs::read_to_string(dir.join("contacts.json")).unwrap().contains("Siddarth"), "{f}: both files agree again");
+        }
+        c.clear(DAY).unwrap();
+        // While the forgotten names cannot be read, nothing is loaded: "cleared" would not be true.
+        c.record(DAY, &seen("Kunal", "Slack")).unwrap();
+        fs::write(dir.join("forgotten.json"), "[").unwrap();
+        assert!(Contacts::open(dir.clone()).clear(DAY).is_err());
+        assert!(fs::read_to_string(dir.join("interactions.jsonl")).unwrap().contains("Kunal"));
     }
 
     #[test]

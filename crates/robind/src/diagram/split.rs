@@ -27,6 +27,11 @@ const INSIDE_WORDS: usize = 10;
 const LIST_MORE: usize = 4;
 /// A reason of this many words after an order to point belongs to it.
 const PURPOSE_WORDS: usize = 8;
+/// The only words such a reason is made of. Any other word may be something to draw.
+const WHY: &[&str] = &[
+    "for", "so", "that", "the", "a", "an", "all", "everybody", "everyone", "people", "team", "room", "others", "new", "they", "we", "you", "i", "us", "me", "them", "can",
+    "could", "see", "sees", "look", "know", "knows", "follow", "it", "this", "where", "is", "are", "second", "moment", "minute", "now", "please", "here", "again", "better", "",
+];
 /// Talk held back because an order may begin in it goes on after this much quiet.
 const HELD_MS: f64 = 1500.0;
 /// Quiet after an order that is plainly not complete ("connect the gateway", "add a box") before it runs as it is.
@@ -588,9 +593,10 @@ impl<'a> Said<'a> {
             }
             return (k, if over || last || told(k) >= 2 { Next::Other } else { Next::Maybe });
         }
-        // "For the new people", "so everybody sees it": why, which belongs to it.
-        if matches!(next, "for" | "so") && (over || last) && n <= k + PURPOSE_WORDS {
-            return (n, Next::Other);
+        // "For the new people", "so everybody sees it": why, which belongs to it. "So it calls the ledger" is talk.
+        if matches!(next, "for" | "so") && (over || last) {
+            let why = n <= k + PURPOSE_WORDS && (k..n).all(|i| WHY.contains(&self.word(i)));
+            return (if why { n } else { k }, Next::Other);
         }
         let short = over && n >= k + 2 && !self.joins(k);
         (k, if short || n >= k + TALK_WORDS { Next::Other } else { Next::Open })
@@ -1024,6 +1030,8 @@ mod tests {
         orders: Vec<String>,
         /// The talk that may hold a request.
         maybe: Vec<String>,
+        /// All that was handed to the model.
+        all: Vec<Piece>,
         outs: Vec<Out>,
         /// The most parts that came of one text.
         most: usize,
@@ -1035,11 +1043,12 @@ mod tests {
                 AppEntry::new("/System/Applications/Notes.app".into(), Some("com.apple.Notes")),
             ]));
             let names = Names { shapes: shapes.iter().map(|s| s.to_string()).collect(), others: vec![] };
-            Rig { split: Splitter::default(), engine, tracker: Tracker::new(), names, drawing: true, talk: vec![], orders: vec![], maybe: vec![], outs: vec![], most: 0 }
+            Rig { split: Splitter::default(), engine, tracker: Tracker::new(), names, drawing: true, talk: vec![], orders: vec![], maybe: vec![], all: vec![], outs: vec![], most: 0 }
         }
 
         fn pieces(&mut self, p: Vec<Piece>) {
             for p in p {
+                self.all.push(p.clone());
                 if p.maybe {
                     self.maybe.push(p.text.clone());
                 }
@@ -1730,10 +1739,10 @@ mod tests {
     }
 
     /// Many ways to say it, one partial for every word. `|` is where an order ends and the talk goes on, `^` where it
-    /// begins when that is not at the name. `Model`: talk that goes on marked as maybe a request.
+    /// begins when that is not at the name. `Model`: talk that goes on marked as maybe a request. `Told`: so do the words to Robin alone.
     #[test]
     fn varied_sentences_do_what_was_meant() {
-        enum Want { Stops, Starts, Rings, Asks, Model, Talk, Nothing }
+        enum Want { Stops, Starts, Rings, Asks, Told, Model, Talk, Nothing }
         use Want::*;
         let table: &[(bool, Want, &str)] = &[
             // The drawing ends.
@@ -1894,6 +1903,18 @@ mod tests {
             (true, Rings, "^Robin, put a ring around the audit log.| It is slow today."),
             (true, Rings, "^Robin, highlight the gateway so everybody can see it.| It is slow today."),
             (true, Rings, "^robin which one is the audit log| because we talked about it before"),
+            // Only a plain reason belongs to the order. Anything else after "so" or "for" is there to be drawn.
+            (true, Rings, "^Robin, highlight the payment gateway for the new people.| It is slow today."),
+            (true, Rings, "^Robin, highlight the payment gateway| so it calls the ledger. Then the ledger mails the auditors."),
+            (true, Rings, "^Robin, highlight the payment gateway| so the ledger is slow."),
+            (true, Rings, "^robin point at the payment gateway| for money goes there first"),
+            // Nothing Robin knows, with more talk after it: the model places it, as it does when nothing follows.
+            (true, Asks, "The web app is slow. ^Robin, we're missing a cache.| Then a worker sends the mail."),
+            (true, Asks, "Robin, there's also a message broker in between.| It takes the events first."),
+            (true, Asks, "Robin, start with the mobile client.| It is slow today."),
+            (true, Asks, "Robin, that's wrong.| It is slow today."),
+            (true, Told, "Robin, thanks, the warehouse then sends the parcel to the courier.| The courier scans it."),
+            (true, Told, "Robin, never mind, the warehouse then sends the parcel to the courier.| The courier scans it."),
             (true, Asks, "Robin, point at the audit log, sorry, the payment gateway.| It is slow today."),
             // Not the exact name of a shape.
             (true, Talk, "We are going to have the payment gateway checked. It is slow today."),
@@ -1915,6 +1936,11 @@ mod tests {
                 Asks => {
                     let whole = normalize(order);
                     orders == [whole.trim_start_matches("robin ")] && r.talk() == talk(rest) && r.drawing
+                }
+                Told => {
+                    let whole = normalize(order);
+                    let told = whole.trim_start_matches("robin ");
+                    orders.is_empty() && r.maybe == [told] && r.talk() == format!("{told} {}", rest.trim())
                 }
                 Model => orders.is_empty() && r.talk() == said && r.maybe.iter().any(|m| normalize(m).contains("robin")),
                 Talk => orders.is_empty() && r.talk() == said,
@@ -1945,6 +1971,124 @@ mod tests {
             assert!(r.drawing, "{said}");
             assert_eq!((r.orders.len(), r.talk().as_str(), said_again(&r)), (1, "The queue feeds the workers.", false), "{said}: {:?}", r.orders);
         }
+    }
+
+    #[test]
+    fn words_to_robin_are_kept_however_they_arrive() {
+        for (said, order, thanks) in [
+            ("Robin, we're missing a cache.", "were missing a cache", false), ("Robin, thanks, a courier brings the parcel.", "thanks a courier brings the parcel", true),
+        ] {
+            // All at once, and with a pause before the talk goes on.
+            let whole = format!("{said} Then a worker sends the mail.");
+            for pause in [false, true] {
+                let mut r = Rig::new(&[]);
+                if pause {
+                    r.say(0.0, 1, said, false, Some(0.0));
+                    r.wait(2500.0);
+                }
+                r.say(3000.0, 1, &whole, true, Some(2900.0));
+                r.wait(12_000.0);
+                let handed: Vec<_> = r.all.iter().map(|p| (p.text.as_str(), p.request, p.maybe)).collect();
+                assert_eq!((handed, said_again(&r)), (vec![(order, !thanks, thanks), ("Then a worker sends the mail.", false, false)], false), "{said} {pause}");
+            }
+        }
+        // A thank-you alone asks nothing, and what opens or answers something still does not run in the middle of talk.
+        let r = heard(true, "Robin, thanks for the help. Then a worker sends the mail.");
+        assert_eq!((r.orders.len(), r.talk().as_str()), (0, "Then a worker sends the mail."));
+        for said in [
+            "Robin, open Notes.", "Robin, never mind, restart.", "Robin, email the summary to the team.", "Robin, please restart.", "Robin, open Slack.", "Robin, send it.",
+            "Robin, thanks, send the report to Dana.", "Robin, message Dana about the bill.",
+        ] {
+            let r = heard(true, &format!("{said} Then a worker sends the mail."));
+            assert_eq!((r.orders.len(), r.effects().len(), said_again(&r)), (0, 0, true), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_noun_that_can_be_a_command_is_drawn_and_an_approval_is_not() {
+        for said in ["Robin, email goes to the worker.", "Robin, message queue feeds the worker."] {
+            let r = heard(true, &format!("{said} Then a worker sends the mail."));
+            assert_eq!((r.orders.len(), said_again(&r)), (1, false), "{said}: {:?}", r.orders);
+        }
+        for (waits, orders) in [(true, 0), (false, 1)] {
+            let mut r = Rig::new(&[]);
+            if waits {
+                r.engine.set_hands(0.0, crate::hands::Mode::Waiting);
+            }
+            r.say(0.0, 1, "Robin, yes, send it now. Then a worker sends the mail.", true, Some(0.0));
+            r.wait(12_000.0);
+            assert_eq!((r.orders.len(), said_again(&r)), (orders, waits), "{waits}: {:?}", r.orders);
+        }
+    }
+
+    #[test]
+    fn an_order_with_a_pause_in_it_reaches_the_model_whole() {
+        for (first, rest, order) in [
+            ("The gateway is slow, Robin, remove the", "cache.", "remove the cache"), ("The gateway is slow, Robin, add a box called", "Refunds.", "add a box called refunds"),
+            ("The gateway is slow, Robin, please", "delete the ledger.", "please delete the ledger"),
+        ] {
+            let mut r = Rig::new(&[]);
+            r.say(0.0, 1, first, false, Some(0.0));
+            r.wait(2500.0);
+            r.say(3000.0, 1, &format!("{first} {rest}"), true, Some(2900.0));
+            r.wait(12_000.0);
+            assert_eq!(r.all.iter().filter(|p| p.request).map(|p| p.text.as_str()).collect::<Vec<_>>(), [order], "{first} | {rest}: {:?}", r.all);
+        }
+        // A whole order that the model has is not sent twice, and the end of a second one may hold a request.
+        let mut r = Rig::new(&[]);
+        let first = "The gateway is slow, Robin, undo that. Add a";
+        r.say(0.0, 1, first, false, Some(0.0));
+        r.wait(2500.0);
+        r.say(3000.0, 1, &format!("{first} cache."), true, Some(2900.0));
+        r.wait(12_000.0);
+        let undo = r.all.iter().filter(|p| normalize(&p.text).contains("undo that")).count();
+        assert_eq!((undo, r.all.last().map(|p| (p.text.as_str(), p.request || p.maybe))), (1, Some(("cache.", true))), "{:?}", r.all);
+    }
+
+    /// Whatever is said to Robin first, the words after it that name something reach the drawing, however they arrive.
+    #[test]
+    fn no_word_after_an_order_is_lost() {
+        let first = [
+            "Robin", "Robin, highlight the payment gateway", "Robin, point at the audit log", "Robin, thanks", "Robin, never mind", "Robin, forget it", "Robin, thank you",
+            "Robin, we're missing a cache", "Robin, that's wrong", "Robin, great", "Robin, add a box called refunds", "Robin, no", "Robin, okay", "Robin, quiet", "Robin, help",
+            "Thanks, Robin", "Highlight the payment gateway, Robin",
+        ];
+        let then = ["", ",", ".", " so", " for", " and", " because", " then", ", and", ", so"];
+        let clause = ["the warehouse ships parcels to couriers", "it calls the warehouse", "warehouse staff scan parcels before couriers collect them every single evening of the week"];
+        let mut lost = vec![];
+        for (f, t, c) in (0..first.len() * then.len() * clause.len()).map(|i| (first[i / 30], then[i / 3 % 10], clause[i % 3])) {
+            for (how, end) in [("words", ". The mailer tells customers."), ("burst", ". The mailer tells customers."), ("pause", ". The mailer tells customers."), ("words", ""), ("burst", "")] {
+                let said = format!("{f}{t} {c}{end}");
+                let mut r = Rig::new(&["Payment Gateway", "Orders Database", "Audit Log"]);
+                match how {
+                    "words" => { r.stream(0.0, 1, &said, true); }
+                    _ => {
+                        if how == "pause" {
+                            r.say(0.0, 1, &format!("{f}{t}"), false, Some(0.0));
+                            r.wait(2500.0);
+                        }
+                        r.say(3000.0, 1, &said, true, Some(2900.0));
+                        r.wait(20_000.0);
+                    }
+                }
+                let all = normalize(&format!("{} {}", r.orders.join(" "), r.talk()));
+                let gone: Vec<&str> = ["warehouse", "parcels", "couriers", "calls", "scan", "evening", "mailer", "customers"].into_iter().filter(|w| said.contains(w) && !all.split(' ').any(|x| x == *w)).collect();
+                if !gone.is_empty() {
+                    lost.push(format!("{how}: {said}\n    lost {gone:?} orders {:?} talk {:?} card {} looks {}", r.orders, r.talk(), said_again(&r), r.effects().len()));
+                }
+            }
+        }
+        assert!(lost.is_empty(), "{}:\n{}", lost.len(), lost.join("\n"));
+    }
+
+    #[test]
+    fn an_order_the_model_already_has_is_not_sent_again_at_the_end() {
+        let rest = "We never used it for anything. The web app calls the payment service and that one calls the bank.";
+        let mut r = Rig::new(&[]);
+        r.stream(0.0, 1, &format!("The gateway is slow, Robin, undo the last change. {rest}"), true);
+        let all = r.orders.iter().chain(&r.talk).map(|t| normalize(t)).collect::<Vec<_>>().join(" ");
+        assert_eq!(all, normalize(&format!("The gateway is slow, Robin, undo the last change. {rest}")), "every word once: {:?} {:?}", r.orders, r.talk);
+        assert_eq!(r.all.iter().filter(|p| p.text.contains("Robin")).count(), 1);
     }
 
     #[test]

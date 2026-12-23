@@ -336,6 +336,11 @@ const DRAW_VERBS: &[&str] = &[
     "group", "join", "attach", "insert", "create", "drop", "erase", "swap", "merge", "split", "turn", "set", "replace",
     "switch", "color", "colour", "undo", "unlink", "disconnect",
 ];
+/// An order for the drawing starts here: "now add a cache", "highlight the gateway".
+pub fn draw_verb_first(cmd: &str) -> bool {
+    strip_lead(cmd).split_whitespace().next().is_some_and(|w| DRAW_VERBS.contains(&w) || POINT_VERBS.contains(&w))
+}
+
 /// Look verbs that point at a thing: about the board when they name a shape on it ("highlight the Payments box").
 const POINT_VERBS: &[&str] = &["highlight", "circle", "show", "find", "mark", "select"];
 const BOARD_NOUNS: &[&str] = &[
@@ -1368,7 +1373,7 @@ impl Engine {
             // While drawing, anything else said to Robin is an instruction for the drawing ("Robin, add a box
             // called Payments", "Robin, connect Payments to Orders"). Look questions and "clear" were taken above.
             if self.drawing && t.is_final && !dispatch && !restart && !is_diagram && !u.acted && !asks_nothing(&cmd)
-                && !crate::look::is_dismissal(&cmd) && !stops_by_name(&cmd)
+                && !crate::look::only_dismisses(&cmd) && !stops_by_name(&cmd)
             {
                 // In the follow-up window without the wake word, only an order with a drawing verb counts.
                 let addressed = woke || u.wake_follow;
@@ -1494,6 +1499,11 @@ impl Engine {
                 self.follow.touch(now);
             }
             presence(&mut out, &mut self.idle_at, PresenceState::Heard, Some(DRAWING_REQUEST.into()));
+            // "Never mind, I found it": what is on the screen goes, as after "never mind" alone.
+            if crate::look::is_dismissal(&text) {
+                self.dismissed = true;
+                out.push(Out::Look(crate::look::Hook::Clear));
+            }
             out.push(Out::DiagramRequest { text, speech_end: t.t_speech_end });
         }
         if t.is_final {
@@ -1753,14 +1763,14 @@ impl Engine {
     pub fn hear(&mut self, now: f64, p: &Part) -> (Vec<Out>, Option<(Transcript, bool)>) {
         let heard = self.heard(now, &p.t);
         self.cut = p.cut;
-        let refused = p.cut && p.t.is_final && matches!(heard, Heard::User(_)) && !self.takes_part(now, &p.t);
+        let refused = p.cut && p.t.is_final && matches!(heard, Heard::User(_)) && self.part_use(now, &p.t) == PartUse::No;
         let outs = if refused {
             // Heard, but not as the end of anything: nothing in it runs.
             let mut out = self.on_transcript(now, &Transcript { is_final: false, t_speech_end: None, ..p.t.clone() });
             let to_robin = self.utt.as_ref().is_some_and(|u| (u.woke || u.wake_follow) && !u.acted);
             self.close_utt(now, &mut out);
             let cmd = self.named(&p.t.text).unwrap_or_else(|| normalize(&p.t.text));
-            if to_robin && !asks_nothing(&cmd) && (!crate::look::is_dismissal(&cmd) || self.starts_something(&cmd)) {
+            if to_robin && !asks_nothing(&cmd) && (!crate::look::is_dismissal(&cmd) || self.asks_elsewhere(&cmd)) {
                 out.push(Out::Send(Outgoing::Card { text: SAY_AGAIN.into(), ttl_ms: 4000, error: false }));
             }
             out
@@ -1784,6 +1794,22 @@ impl Engine {
     /// Whether a piece cut out of a longer utterance may act: orders for the drawing, questions about the screen, quiet
     /// and help. Not an answer to a task or a lesson, and nothing that opens, quits, sends or starts anything else.
     pub fn takes_part(&mut self, now: f64, t: &Transcript) -> bool {
+        self.part_use(now, t) == PartUse::Order
+    }
+
+    fn part_use(&mut self, now: f64, t: &Transcript) -> PartUse {
+        if self.is_order(now, t) {
+            return PartUse::Order;
+        }
+        // "Robin, we're missing a cache. Then a worker …": no order Robin knows, and nothing else either. It goes to the
+        // drawing's model, as it does when nothing follows it.
+        let Some(cmd) = self.named(&t.text).filter(|_| self.drawing && !self.tour) else { return PartUse::No };
+        let teaching = matches!(self.teach, crate::teach::Mode::Waiting | crate::teach::Mode::Thinking);
+        let taken = self.hands == crate::hands::Mode::Asking || teaching || crate::hands::reply(&cmd, self.hands).is_some();
+        if taken || self.asks_elsewhere(&cmd) { PartUse::No } else { PartUse::Words }
+    }
+
+    fn is_order(&mut self, now: f64, t: &Transcript) -> bool {
         use crate::diagram::{trigger, DiagramCmd};
         let named = self.named(&t.text);
         let (window, follow) = match self.utt.as_ref().filter(|u| u.id == t.utterance) {
@@ -1819,7 +1845,7 @@ impl Engine {
         // After a bare "Robin." any words are a request for the drawing, as they are when nothing follows them.
         !by_name || stop || stops_drawing(&cmd) || board_intent(&cmd, &self.board, &self.board_labels).is_some() || talk_request(&cmd, &self.board_labels).is_some()
             || about_drawing(&cmd) || point::misheard(&cmd, &self.board).is_some() || crate::look::question(&cmd).is_some() || crate::look::question_shaped(&cmd, t.text.contains('?'))
-            || voice_cmd(&cmd).is_some() || is_help(&cmd) || crate::look::is_dismissal(&cmd)
+            || voice_cmd(&cmd).is_some() || is_help(&cmd) || crate::look::only_dismisses(&cmd)
     }
 
     /// `cmd`, or what follows its thank-you ("never mind, restart"), opens, quits, restarts or cancels something, starts a
@@ -1831,6 +1857,26 @@ impl Engine {
                 || teach::start(&c).is_some() || teach::is_review(&c) || teach::forget(&c).is_some()
                 || teach::how_does(&c).is_some_and(|n| self.projects.iter().any(|p| p.replace(' ', "") == n.replace(' ', "")))
                 || grammar::parse(&c).and_then(|p| grammar::resolve(&p, &mut self.index)).is_some()
+        })
+    }
+
+    /// Said to Robin in the middle of talk, for something other than the drawing: "email the summary to the team", "please
+    /// restart", "open Slack", or an approval of the task that waits for one. A noun is talk: "email goes to the worker".
+    fn asks_elsewhere(&mut self, cmd: &str) -> bool {
+        const DOES: &[&str] = &["open", "launch", "quit", "restart", "relaunch", "reload", "send", "remind", "reply", "compose", "download"];
+        const DOES_OR_NAMES: &[&str] = &["email", "message", "forward", "schedule", "book", "draft", "share", "save", "export", "play", "type", "click", "press"];
+        const THING: &[&str] = &["the", "a", "an", "my", "our", "this", "that", "these", "those", "it", "them", "him", "her", "us", "me", "everyone", "everybody", "to", "on"];
+        const YES: &[&str] = &["yes", "yeah", "yep", "approve", "approved"];
+        if self.starts_something(cmd) {
+            return true;
+        }
+        let waits = self.hands == crate::hands::Mode::Waiting;
+        [Some(cmd.to_string()), crate::look::after_dismissal(cmd)].into_iter().flatten().any(|c| {
+            let w: Vec<&str> = strip_lead(&c).split_whitespace().collect();
+            let thing = |i: usize| w.get(i).is_some_and(|x| THING.contains(x));
+            w.first().is_some_and(|f| {
+                DOES.contains(f) || waits && YES.contains(f) || DOES_OR_NAMES.contains(f) && (thing(1) || w.get(2).is_some_and(|x| matches!(*x, "the" | "a" | "my" | "about")))
+            })
         })
     }
 
@@ -1900,6 +1946,16 @@ fn failure_label(p: &Pending, error: Option<&str>) -> String {
         "restart_app" => format!("Couldn\u{2019}t restart {}", p.target),
         _ => format!("Couldn\u{2019}t open {}", p.target),
     }
+}
+
+/// What a piece cut out of a longer utterance is good for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PartUse {
+    /// It acts now, also on a pause.
+    Order,
+    /// Words to Robin that only the drawing's model can place.
+    Words,
+    No,
 }
 
 /// What a piece cut out of a longer utterance may cause, whatever `takes_part` let through. Anything not named here, also

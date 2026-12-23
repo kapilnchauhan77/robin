@@ -215,7 +215,10 @@ pub fn asks_end(text: &str, named: bool) -> bool {
     // "Don't stop", "we are not done yet". Not "we don't need any more, stop".
     let taken_back = |i: usize| {
         let more = (i + 1..w.len().min(i + 6)).take_while(|&j| !ends(j)).any(|j| matches!(w[j].as_str(), "more" | "anymore" | "anything" | "else"));
-        near(i) && takes_back(&w[i]) && !more
+        // "We are done here, aren't we", "don't you think": a question at the end. "Finish this before lunch": when.
+        let asked = w[i].ends_with("nt") && w.get(i + 1).is_some_and(|x| matches!(x.as_str(), "we" | "you" | "it" | "they" | "i")) && w.len() <= i + 3 && !(i..w.len()).any(ends);
+        let when = w[i] == "before" && (0..i).any(ends) && !(i..w.len()).any(ends);
+        near(i) && takes_back(&w[i]) && !more && !((asked || when) && (0..i).any(ends))
     };
     (0..w.len()).any(ends) && !(0..w.len()).any(taken_back)
 }
@@ -336,7 +339,10 @@ mod tests {
         for t in ["we can wrap this up", "ok thats it for the picture", "no more drawing please", "we dont need anything more so stop", "leave it there"] {
             assert!(asks_end(t, false), "{t}");
         }
-        for t in ["add a box called refunds", "dont stop yet", "we are not done", "keep going until we finish", "never finish it", "are we done yet"] {
+        for t in ["i think we are done here dont you think", "we are finished here arent we", "lets finish this before lunch"] {
+            assert!(asks_end(t, false), "{t}");
+        }
+        for t in ["arent we done", "before we finish add a cache", "we are done but dont you stop", "add a box called refunds", "dont stop yet", "we are not done", "keep going until we finish", "never finish it", "are we done yet"] {
             assert!(!asks_end(t, false), "{t}");
         }
         // In talk only what is said near the name.

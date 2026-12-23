@@ -62,8 +62,13 @@ fn strip_fillers(norm: &str, lets: bool) -> Vec<&str> {
 
 /// What a start phrase says to draw. `Some(None)`: a start phrase that names no topic.
 fn topic(w: &[&str]) -> Option<Option<String>> {
-    let named = |rest: &[&str]| {
+    let named = |rest: &[&str], prep: &str| {
+        // "Make a diagram for the team": who it is for.
+        const WHOM: &[&str] = &["us", "me", "everyone", "everybody", "the team", "the room", "the class"];
         let t = rest.join(" ");
+        if prep == "for" && WHOM.contains(&t.as_str()) {
+            return Some(None);
+        }
         Some((!NO_TOPIC.contains(&t.as_str())).then_some(t))
     };
     for p in START_TOPIC {
@@ -78,12 +83,12 @@ fn topic(w: &[&str]) -> Option<Option<String>> {
             _ => continue,
         };
         if !rest.is_empty() {
-            return named(rest);
+            return named(rest, w[pw.len()]);
         }
     }
     // "diagram our onboarding flow"
     if w.len() >= 2 && w[0] == "diagram" && !["this", "that", "it"].contains(&w[1]) {
-        return named(&w[1..]);
+        return named(&w[1..], "");
     }
     None
 }
@@ -267,7 +272,7 @@ mod tests {
         assert_eq!(cmd("Robin, diagram our release process"), start(Some("our release process")));
         assert_eq!(cmd("Robin, make a diagram of this"), start(None));
         // words that name no topic
-        for t in ["start drawing mode", "start drawing on the board", "draw a flowchart", "draw a diagram of this", "make a map for us"] {
+        for t in ["start drawing mode", "start drawing on the board", "draw a flowchart", "draw a diagram of this", "make a map for us", "make a diagram for the team", "draw a flowchart for everyone"] {
             assert_eq!(parse(t), start(None), "{t}");
         }
         assert_eq!(parse("started drawing it"), None, "talk about Robin");

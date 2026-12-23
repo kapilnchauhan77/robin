@@ -415,6 +415,25 @@ pub fn is_dismissal(cmd: &str) -> bool {
     EXACT.contains(&c) || DISMISS_START.iter().any(|p| starts_with_words(c, p))
 }
 
+/// A thank-you or a dismissal and nothing else: "thanks for the help", "never mind what I said". In "thanks, the warehouse
+/// then sends the parcel" there is more, which a drawing needs.
+pub fn only_dismisses(cmd: &str) -> bool {
+    const COURTESY: &[&str] = &[
+        "for", "the", "a", "your", "so", "very", "much", "lot", "all", "that", "thats", "this", "it", "its", "is", "what", "i", "we", "you", "said", "asked", "just",
+        "help", "helping", "again", "now", "then", "here", "today", "everyone", "everybody", "guys", "team", "robin", "really", "please", "ok", "okay", "yeah", "great",
+        "good", "nice", "fine", "perfect", "about", "me", "us", "move", "on", "later", "anyway", "job", "work", "and", "bye", "thank", "thanks",
+    ];
+    is_dismissal(cmd) && after_dismissal(cmd).is_none_or(|r| r.split_whitespace().all(|w| COURTESY.contains(&w)))
+}
+
+/// What follows a thank-you or a dismissal when it orders nothing: "thanks, that was helpful", "never mind, I found it".
+/// It may still explain something ("thanks, a courier brings the parcel").
+pub fn thanks_and_talk(cmd: &str) -> Option<String> {
+    let rest = after_dismissal(cmd)?;
+    let c = rest.strip_prefix("but ").unwrap_or(&rest);
+    (!crate::engine::draw_verb_first(c)).then_some(rest)
+}
+
 pub fn is_clear(cmd: &str) -> bool {
     let c = strip_filler(cmd);
     let c = c.strip_suffix(" please").unwrap_or(c);

@@ -189,6 +189,11 @@ impl Piece {
         let may_end = (request || maybe) && phrase::asks_end(&text, maybe);
         Piece { words: text.split_whitespace().count(), text, speech_end, request, maybe, may_end }
     }
+
+    /// Said after an end was asked for, the drawing goes on.
+    fn takes_end_back(&self) -> bool {
+        self.request || self.maybe && phrase::goes_on(&crate::look::thanks_and_talk(&normalize(&self.text)).unwrap_or_else(|| self.text.clone()))
+    }
 }
 
 /// Quiet after speech that ends a piece.
@@ -464,6 +469,21 @@ impl Tracker {
         self.flush().into_iter().collect()
     }
 
+    /// The user is on the way to say something that speaks against an end the model asked for: an order to Robin that is
+    /// not over ("Robin, wait, add …"), or talk that takes the end back. Nothing is taken: the utterance goes on.
+    fn against_end(&self) -> bool {
+        let to_robin = self.cur.as_ref().filter(|h| !h.closed && h.robin).is_some_and(|h| {
+            let said = find_wake(&h.text).unwrap_or_else(|| normalize(&h.text));
+            let against = match crate::look::thanks_and_talk(&said) {
+                Some(rest) => phrase::goes_on(&rest),
+                None => !crate::look::only_dismisses(&said),
+            };
+            against && !phrase::asks_end(&said, false)
+        });
+        let talk = self.buf.iter().map(String::as_str).chain([self.open_text()]).collect::<Vec<_>>().join(" ");
+        to_robin || Piece::new(talk, None, false).takes_end_back()
+    }
+
     /// Everything heard, now (drawing is stopping).
     pub fn drain(&mut self, now: f64) -> Vec<Piece> {
         self.close_cur(now);
@@ -485,10 +505,40 @@ impl Tracker {
         }
         let mut out: Vec<Piece> = self.flush().into_iter().collect();
         let text = text.trim();
+        // Its first words went while it was said, marked as maybe a request ("The gateway is slow, Robin, undo that. We
+        // …"): twice, "undo that" takes back two changes. Only the rest goes, as the talk it continues. It may be the end
+        // of a second order.
+        if let Some(rest) = self.after_sent(text) {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                out.push(Piece { maybe: true, ..Piece::new(rest.to_string(), speech_end, false) });
+            }
+            return out;
+        }
         if !text.is_empty() {
-            out.push(Piece::new(text.to_string(), speech_end, true));
+            let mut piece = Piece::new(text.to_string(), speech_end, true);
+            // "Thanks for the diagram" orders nothing and does not keep a drawing open. "Thanks, a courier brings the
+            // parcel" explains something: the model tells.
+            piece.maybe = crate::look::thanks_and_talk(text).is_some();
+            piece.request = !piece.maybe;
+            out.push(piece);
         }
         out
+    }
+
+    /// What follows the words of the request `text` that were handed on as talk already. None: none of them were, or the
+    /// speaker paused inside the order ("Robin, remove the" … "cache"), which the model needs in one piece.
+    fn after_sent(&self, text: &str) -> Option<&str> {
+        let h = self.cur.as_ref()?;
+        let (all, sent) = (normalize(&h.text), h.taken.join(" "));
+        let before = all.strip_suffix(text).filter(|_| !text.is_empty())?;
+        if sent.len() <= before.len() || !all.starts_with(&sent) {
+            return None;
+        }
+        let (had, rest) = h.text.split_at(align::after(&h.text, &h.taken));
+        let order = had.split_whitespace().filter(|w| !normalize(w).is_empty()).skip(before.split_whitespace().count());
+        let whole = rest.trim().is_empty() || order.into_iter().any(|w| w.ends_with(['.', '!', '?']));
+        whole.then_some(rest)
     }
 
     /// How long the buffer waits after the speaker stopped: shorter after a finished sentence.
@@ -1470,8 +1520,12 @@ impl Ctl {
         if !cur.ready {
             return;
         }
-        let pieces = std::mem::take(&mut st.queue);
-        let old = std::mem::take(&mut st.before_point);
+        // Words that may end the drawing go without the requests after them: the model draws nothing said after an end.
+        let end = st.queue.iter().position(|p| p.may_end).filter(|&e| st.queue[e + 1..].iter().any(|p| p.request));
+        let later = st.queue.split_off(end.map_or(st.queue.len(), |e| e + 1));
+        let pieces = std::mem::replace(&mut st.queue, later);
+        let old = st.before_point.min(pieces.len());
+        st.before_point -= old;
         let no_mark = old > 0 && !pieces[old..].iter().any(|p| p.request || p.maybe);
         let note = (st.graph.rev != cur.seed_rev).then_some(&st.graph);
         let notes = std::mem::take(&mut st.notes);
@@ -1640,14 +1694,12 @@ impl Ctl {
                 // Asked again whether it still holds: the user may have said more since.
                 let end = turn.end && turn.may_end() && !cleared && st.stopping.is_none();
                 st.drawing.push(turn);
-                if end {
-                    let later = st.tracker.drain(now);
-                    if !st.queue.iter().chain(&later).any(|p| p.request || p.maybe && phrase::goes_on(&p.text)) {
-                        // As after "stop drawing": what was said before it is drawn, and what came after is for the room.
-                        self.stop("asked", None);
-                        return;
-                    }
-                    self.enqueue_pieces(later);
+                // Refused, it changes nothing: whoever speaks now is heard to the end.
+                if end && !st.queue.iter().any(Piece::takes_end_back) && !st.tracker.against_end() {
+                    // As after "stop drawing": what was said before it is drawn, and what came after is for the room.
+                    st.tracker.drain(now);
+                    self.stop("asked", None);
+                    return;
                 }
                 if !cleared {
                     self.turn_label(now, changed);
@@ -2527,6 +2579,79 @@ mod tests {
         c.on_session(7, Event::Delta(format!("{END}\n"))).await;
         c.on_session(7, Event::Result { is_error: false, problem: None }).await;
         assert!(c.st.is_some());
+    }
+
+    /// All that went to the model or waits for it.
+    fn kept(c: &Ctl) -> String {
+        let st = c.st.as_ref().expect("still drawing");
+        st.turn.iter().flat_map(|t| &t.pieces).chain(&st.queue).map(|p| p.text.as_str()).collect::<Vec<_>>().join(" | ")
+    }
+
+    #[tokio::test]
+    async fn a_refused_end_loses_nothing_of_the_utterance_being_spoken() {
+        let said = "The cache is run by the platform team and the billing service reads from it every night.";
+        let (mut c, _seen) = asked(vec![piece("that is enough for now", true)]);
+        c.on_request("add a cache", Some(now_ms())).await;
+        c.on_transcript(&tr(5, "The cache is run by", false, None), false).await;
+        answer(&mut c, 1, END).await;
+        assert!(!kept(&c).contains("run by"), "it is still being said");
+        c.on_transcript(&tr(5, said, true, Some(now_ms())), false).await;
+        let p = c.st.as_mut().unwrap().tracker.tick(now_ms() + 60_000.0);
+        c.enqueue_pieces(p);
+        assert_eq!(kept(&c), format!("add a cache | {said}"));
+        // The words that take the end back are in the utterance that goes on.
+        let (mut c, _seen) = asked(vec![piece("that is enough for now", true)]);
+        c.on_transcript(&tr(5, "Oh wait Robin we have one more part", false, None), false).await;
+        answer(&mut c, 1, END).await;
+        let said = "Oh wait Robin we have one more part, the gateway sends every order to the billing service.";
+        c.on_transcript(&tr(5, said, true, Some(now_ms())), false).await;
+        let p = c.st.as_mut().expect("still drawing").tracker.tick(now_ms() + 60_000.0);
+        c.enqueue_pieces(p);
+        assert_eq!(kept(&c), said);
+    }
+
+    #[tokio::test]
+    async fn an_end_waits_for_nobody_but_somebody_talking_to_robin() {
+        for (open, ends) in [
+            ("Robin, wait, add a cache before", false), ("Robin", false), ("See you all on", true), ("Robin, thanks", true), ("Robin, stop drawing", true),
+            ("Robin, thanks for the diagram", true), ("Robin, never mind, I was talking to Dana", true), ("Robin, thanks, now add a", false), ("Robin, thanks but wait", false),
+        ] {
+            let (mut c, _seen) = asked(vec![piece("that is enough for now", true)]);
+            c.on_transcript(&tr(5, open, false, None), false).await;
+            answer(&mut c, 1, END).await;
+            assert_eq!(c.st.is_none(), ends, "{open}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_thank_you_does_not_keep_a_drawing_open() {
+        for (said, ends) in [
+            ("thanks for the diagram", true), ("thanks that was really helpful", true), ("thank you see you tomorrow", true), ("never mind i was talking to dana", true),
+            ("thanks now add a cache", false), ("thanks but we are not done", false),
+        ] {
+            let (mut c, _seen) = asked(vec![piece("we can wrap this up", true)]);
+            c.on_request(said, Some(now_ms())).await;
+            assert!(kept(&c).ends_with(said), "the model still gets the words");
+            answer(&mut c, 1, END).await;
+            assert_eq!(c.st.is_none(), ends, "{said}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_order_after_ending_words_goes_in_a_turn_of_its_own() {
+        let (mut c, _seen) = asked(vec![]);
+        let st = c.st.as_mut().unwrap();
+        st.turn = None;
+        st.queue = vec![piece("The shop calls the bank.", false), piece("that is enough for now", true), piece("add a cache", true)];
+        st.before_point = 3;
+        c.send_next().await;
+        let st = c.st.as_ref().unwrap();
+        assert_eq!((texts(&st.turn.as_ref().unwrap().pieces), texts(&st.queue)), (vec!["The shop calls the bank.", "that is enough for now"], vec!["add a cache"]));
+        assert_eq!((st.turn.as_ref().unwrap().no_mark, st.before_point), (true, 1));
+        // The model ends it. The order still waits, so the drawing goes on and the order is next.
+        answer(&mut c, 1, END).await;
+        assert_eq!(kept(&c), "add a cache");
+        assert!(c.st.as_ref().unwrap().turn.is_some());
     }
 
     #[tokio::test]

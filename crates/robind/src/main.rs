@@ -16,7 +16,7 @@ use robind::history_build;
 use robind::agents::{self, Agents, GOut};
 use robind::codemap;
 use robind::jobs::{self, JOut, Jobs};
-use robind::ipc::{read_frame, write_frame, Incoming};
+use robind::ipc::{read_frame, write_frame, Incoming, Outgoing};
 use robind::dropped::{Inbox, Subject};
 use robind::mcp::{self, Hub, ToolInfo};
 use robind::memory::{self, KeychainKey, Memory};
@@ -27,7 +27,10 @@ use robind::proactive::{self, Trigger, TriggerKind};
 use robind::reach::endpoint::{self, Inbound};
 use robind::reach::Msg;
 use robind::remote::{self, Remote};
-use robind::rules::{self, Live, Me, Rules};
+use robind::rules::{self, FileStatus, Live, Me, Rules};
+use robind::settings::{
+    self, Activity, ActivityStatus, Ai, AiStates, AiStatus, Connectors, JobState, MeState, People, PeopleStatus, RulesState, Server, ServerState, Settings, State, Work,
+};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -127,6 +130,8 @@ enum Ev {
     CodemapDone(String, Result<(PathBuf, String, codemap::Map, codemap::Stats), String>),
     /// The user's project folders, for "Robin, how does <name> work".
     Projects(Vec<(PathBuf, bool)>),
+    /// settings.json changed on disk.
+    Settings,
 }
 
 /// The code an explain tour is about.
@@ -144,6 +149,17 @@ enum Found {
 const CODEMAP_TIMEOUT_MS: f64 = 15.0 * 60_000.0;
 /// The front window is asked for its document this long before Robin asks which project.
 const EXPLAIN_GLANCE_MS: f64 = 3000.0;
+
+/// The settings window: open or not, what it was sent last, and when to look for changes again.
+#[derive(Default)]
+struct Watch {
+    on: bool,
+    sent: Option<State>,
+    next: f64,
+}
+
+/// While the settings window is open, a change reaches it at most this often.
+const WATCH_MS: f64 = 1000.0;
 
 /// The model-backed parts: Look and its pool, Hands and its two tiers (the strong one started on first use),
 /// and what P4 to P6 add around them.
@@ -181,8 +197,11 @@ struct Brains {
     monitor_jobs: Vec<(u64, tokio::task::AbortHandle)>,
     /// Hands and Look model turns in flight (id, attempt), to abort when nobody waits for the answer any more.
     model_jobs: Vec<(String, u32, tokio::task::AbortHandle)>,
-    /// P5 notification summary, and the engine that decides priorities.
+    /// P5 notification summary (its card on screen and its decision job, to end both when it is turned off), and the
+    /// engine that decides priorities.
     notify: Notify,
+    notify_card: Option<String>,
+    notify_job: Option<tokio::task::AbortHandle>,
     decider: std::rc::Rc<dyn Decide>,
     /// The Claude model the notification summary asks for (audit records).
     notify_model: String,
@@ -191,8 +210,22 @@ struct Brains {
     /// Teaching mode, and its model turn in flight (to abort on stop or pause).
     teach: Teach,
     teach_job: Option<(String, tokio::task::AbortHandle)>,
-    /// Answers and job news are said aloud ("Robin, quiet" / "Robin, speak"); off while `voice_off` exists.
+    /// Answers and job news are said aloud: `speak_answers`, "Robin, quiet" and "Robin, speak".
     voice_on: bool,
+    /// settings.json, and the version of it that is in effect.
+    settings: Arc<Live<Settings>>,
+    applied: Arc<Settings>,
+    /// The AI this robind started with: another pick needs a restart.
+    brain: Ai,
+    /// mcp.json for the settings window (its entries without a command), and its `rev` when the hub read it.
+    connectors: Arc<Live<usize>>,
+    connectors_rev: String,
+    /// What the last sign-in check said about each AI. `Checking` until one answered.
+    codex_check: AiStatus,
+    claude_check: AiStatus,
+    /// Why there is no `mem`, or `On`.
+    activity: ActivityStatus,
+    watch: Watch,
     /// The user's Claude Code and Codex sessions.
     agents: Agents,
     /// Agent runs in flight by job id, aborted when cancelled and at shutdown (which kills each run's process group).
@@ -213,8 +246,10 @@ struct Brains {
     folders: Vec<(PathBuf, bool)>,
     eval: bool,
     ev_tx: mpsc::UnboundedSender<Ev>,
-    /// Whom the user talks with (G2), in ~/Robin/history. None in an eval or a run outside the app's own folder.
+    /// Whom the user talks with (G2), in `names_dir` (~/Robin/history). None while `remember_people` is off, and in an
+    /// eval or a run outside the app's own folder, which has no `names_dir`.
     contacts: Option<Contacts>,
+    names_dir: Option<PathBuf>,
     /// The names changed: the engine gets them again.
     names_dirty: bool,
     /// The "Forget <name>?" card up: its id, the name it shows and every name to forget (`history::forget_ask`).
@@ -229,6 +264,167 @@ impl Brains {
     /// A task, a question or a demo is running: no unasked card now.
     fn busy(&self) -> bool {
         self.hands.mode() != hands::Mode::Idle || self.look.busy() || self.guide.active() || self.teach.active()
+    }
+
+    /// Turns ambient help and the running user monitor on or off.
+    fn set_ambient(&mut self, now: f64, on: bool) -> Vec<Out> {
+        let on = on && !self.eval;
+        eprintln!("robind: ambient on={on}");
+        let r = self.ambient.set_on(now, on);
+        let mut outs = self.ambient_outs(r);
+        let r = self.monitor.set_on(now, on);
+        outs.extend(self.monitor_outs(r));
+        // The read-only connector tools, if no wake word asked for them yet.
+        if let (true, Some(hub), false) = (on, &self.hub, self.tools_asked) {
+            self.tools_asked = true;
+            let (hub, tx) = (hub.clone(), self.ev_tx.clone());
+            tokio::spawn(async move {
+                let (list, failed) = hub.list_tools().await;
+                let _ = tx.send(Ev::Tools(list, failed));
+            });
+        }
+        outs
+    }
+
+    /// Notification summaries were turned off: what was read so far goes, and an open card ends as expired.
+    fn drop_notifications(&mut self, now: f64) -> Vec<Out> {
+        if let Some(h) = self.notify_job.take() {
+            h.abort();
+        }
+        let card = self.notify_card.take().filter(|id| self.notify.owns(id));
+        let r = self.notify.replaced(now);
+        let mut outs = self.notify_outs(r);
+        outs.extend(card.map(|id| Out::Send(Outgoing::DismissChoice { id })));
+        self.notify = Notify::new();
+        outs
+    }
+
+    /// Starts or stops remembering the people the user talks with. The files stay either way.
+    fn set_remember(&mut self, now: f64, on: bool) {
+        if let Some(Err(e)) = self.contacts.as_mut().map(|c| c.flush(now, true)) {
+            eprintln!("robind: contacts write failed: {}", e.kind());
+        }
+        self.contacts = Contacts::start(on, self.names_dir.clone());
+        if let (Some(c), Some(h)) = (self.contacts.as_mut(), &self.history) {
+            c.set_known(h.people());
+        }
+        self.names_dirty = true;
+    }
+
+    /// Puts the settings.json read last into effect: only the keys that changed. A new `brain` waits for a restart, and
+    /// `voice` is the app's.
+    fn apply_settings(&mut self, now: f64) -> Vec<Out> {
+        let new = self.settings.get();
+        let old = std::mem::replace(&mut self.applied, new.clone());
+        let mut outs = vec![];
+        if new.speak_answers.value != old.speak_answers.value {
+            self.voice_on = new.speak_answers.value;
+            eprintln!("robind: voice on={}", self.voice_on);
+        }
+        if new.ambient_help.value != old.ambient_help.value {
+            outs.extend(self.set_ambient(now, new.ambient_help.value));
+        }
+        if new.notification_summaries.value != old.notification_summaries.value {
+            eprintln!("robind: notification summaries on={}", new.notification_summaries.value);
+            if !new.notification_summaries.value {
+                outs.extend(self.drop_notifications(now));
+            }
+        }
+        if new.remember_people.value != old.remember_people.value {
+            eprintln!("robind: remember people on={}", new.remember_people.value);
+            self.set_remember(now, new.remember_people.value);
+        }
+        outs
+    }
+
+    /// Reads the user's files in ~/Robin now. True when each one is missing or in use as it is on disk.
+    fn reload_files(&self) -> bool {
+        self.settings.reload();
+        self.rules.reload();
+        self.me.reload();
+        self.connectors.reload();
+        [self.settings.state(), self.rules.state(), self.me.state(), self.connectors.state()].iter().all(|f| matches!(f.state, FileStatus::Ok | FileStatus::Missing))
+    }
+
+    fn ai_states(&self) -> AiStates {
+        let brain = Brain::current();
+        let state = |installed: bool, check: AiStatus, ai: Ai| {
+            let last = brain.fault(ai).map_or(AiStatus::Ready, |code| AiStatus::of_error(&code));
+            if installed { check.min(last) } else { AiStatus::NotInstalled }
+        };
+        let codex = state(robind::codex::find_codex().is_some(), self.codex_check, Ai::Codex);
+        let claude = state(robind::brain::find_claude().is_some(), self.claude_check, Ai::Claude);
+        AiStates::new(codex, claude, &brain.order())
+    }
+
+    /// Everything the settings window shows (docs/PROTOCOL.md).
+    fn settings_state(&self, now: f64, reply_to: Option<i64>) -> State {
+        let (rules, me, s) = (self.rules.get(), self.me.get(), (now / 1000.0) as i64);
+        let connectors = self.connectors.state();
+        let restart = [("brain", self.applied.brain.value != self.brain), ("connectors", connectors.rev != self.connectors_rev)];
+        let servers = self.hub.as_ref().map(Hub::server_names).unwrap_or_default();
+        let mut jobs: Vec<&jobs::Job> = self.job_runs.iter().chain(&self.agent_runs).filter_map(|(id, _)| self.jobs.get(id)).collect();
+        jobs.sort_by(|a, b| a.started.total_cmp(&b.started));
+        let people = match &self.contacts {
+            None => People { state: PeopleStatus::Off, count: 0 },
+            Some(c) => People { state: if history::read_forgotten(c.dir()).is_ok() { PeopleStatus::On } else { PeopleStatus::Damaged }, count: c.len() },
+        };
+        let counts = self.mem.as_ref().and_then(|m| m.counts().ok());
+        State {
+            v: 1,
+            reply_to,
+            settings_file: self.settings.state(),
+            settings: (*self.applied).clone(),
+            restart_needed: restart.into_iter().filter(|r| r.1).map(|r| r.0).collect(),
+            lessons_silent: lessons_silent(),
+            ai: self.ai_states(),
+            connectors: Connectors::new(
+                connectors.state,
+                *self.connectors.get(),
+                servers.into_iter().map(|name| Server { name, state: ServerState::NotStarted, tools: 0 }).collect(),
+            ),
+            rules: RulesState::new(self.rules.state(), &rules, proactive::in_quiet_hours(&rules, s, proactive::local_offset_secs(s))),
+            me: MeState::new(self.me.state(), &me),
+            work: Work {
+                busy: self.busy(),
+                jobs: jobs.into_iter().map(|j| JobState { label: j.label.clone(), started_ms: j.started as i64, eta_ms: (j.started + j.eta_ms) as i64 }).collect(),
+            },
+            people,
+            activity: Activity {
+                state: self.activity,
+                app_switches: counts.as_ref().map_or(0, |c| c.timeline),
+                facts: counts.as_ref().map_or(0, |c| c.facts),
+                lesson_concepts: 0,
+            },
+        }
+        .fit(robind::ipc::MAX_FRAME - 64)
+    }
+
+    fn send_state(&mut self, now: f64, reply_to: Option<i64>) -> Out {
+        let state = self.settings_state(now, reply_to);
+        self.watch.sent = Some(State { reply_to: None, ..state.clone() });
+        self.watch.next = now + WATCH_MS;
+        Out::Send(Outgoing::SettingsState(Box::new(state)))
+    }
+
+    /// While the settings window is open: the state again, when it changed.
+    fn watch_tick(&mut self, now: f64) -> Option<Out> {
+        if self.watch_deadline().is_none_or(|t| now + 0.5 < t) {
+            return None;
+        }
+        self.watch.next = now + WATCH_MS;
+        self.connectors.poll_now();
+        let state = self.settings_state(now, None);
+        if self.watch.sent.as_ref() == Some(&state) {
+            return None;
+        }
+        self.watch.sent = Some(state.clone());
+        Some(Out::Send(Outgoing::SettingsState(Box::new(state))))
+    }
+
+    /// None with the window closed: no timer runs.
+    fn watch_deadline(&self) -> Option<f64> {
+        self.watch.on.then_some(self.watch.next)
     }
 
     /// The cards on screen now that an unasked card must not replace.
@@ -430,7 +626,7 @@ impl Brains {
     /// "Explain your code / this project / the <name> code / <topic> to me". A topic starts now; code is found off
     /// the loop (Ev::ExplainFound), the project in front through a glance at its window.
     fn explain(&mut self, now: f64, target: teach::Target) -> Vec<TOut> {
-        let voice = !std::fs::read_to_string(home_dir().join("Robin/teach.md")).is_ok_and(|t| teach::voice_off(&t));
+        let voice = !lessons_silent();
         if self.eval && !matches!(target, teach::Target::Topic(_)) {
             return vec![TOut::Send(robind::ipc::Outgoing::Card { text: "Lessons are off during an eval run.".into(), ttl_ms: 6000, error: false })];
         }
@@ -557,7 +753,7 @@ impl Brains {
             }
             Ok(Found::Ready { root, name, map, doc }) => {
                 eprintln!("robind: explain map cached components={} doc={}", map.components.len(), doc.is_some());
-                let voice = !std::fs::read_to_string(home_dir().join("Robin/teach.md")).is_ok_and(|t| teach::voice_off(&t));
+                let voice = !lessons_silent();
                 let topic = if doc.is_some() { format!("the {name}") } else { format!("the {name} code") };
                 let prior = self.prior(&teach::topic_key(&topic), now);
                 (self.teach.start_tour(now, teach::TourSrc::Code { root, name, map, cached: true, doc: doc.is_some() }, prior, self.front.clone(), voice), vec![])
@@ -651,10 +847,11 @@ impl Brains {
                     eprintln!("robind: notify decide {id} n={}", notes.len());
                     let input = notify::decide_input(&notes, &self.me.get().text);
                     let (tx, decider) = (self.ev_tx.clone(), self.decider.clone());
-                    tokio::task::spawn_local(async move {
+                    let h = tokio::task::spawn_local(async move {
                         let r = tokio::time::timeout(NOTIFY_WAIT, decider.decide(input)).await.unwrap_or_else(|_| Err("model_timeout".into()));
                         let _ = tx.send(Ev::NotifyDecided(id, r));
                     });
+                    self.notify_job = Some(h.abort_handle());
                 }
                 NOut::Task { goal, content } => {
                     eprintln!("robind: notify task words={}", goal.split_whitespace().count());
@@ -805,9 +1002,9 @@ impl Brains {
     }
 }
 
-/// Present while spoken answers are muted (it outlives a restart).
-fn voice_off_path() -> PathBuf {
-    home_dir().join("Library/Application Support/Robin/voice_off")
+/// teach.md says `voice: off`: no speech in lessons, and no job news aloud.
+fn lessons_silent() -> bool {
+    std::fs::read_to_string(home_dir().join("Robin/teach.md")).is_ok_and(|t| teach::voice_off(&t))
 }
 
 /// Speech of an answer (`an.`) or of a job (`jb.`): dropped while muted, and an answer's during a lesson.
@@ -1097,8 +1294,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut audit = Audit::open(&audit_path)?;
     let mut engine = Engine::new(AppIndex::scan(default_roots()));
     eprintln!("robind: indexed {} apps", engine.app_count());
-    // Every model call goes through this brain: the warm Codex app-server starts now (ROBIN_BRAIN, default codex).
-    Brain::from_env().install();
+    // Connectors, memory, the settings and the phone belong to the app's own daemon, not to one run elsewhere (tests,
+    // evals). An eval run (ROBIN_EVAL=1) measures Hands alone: no connectors, memory, suggestions, phone, ambient or
+    // notification cards, so nothing unasked starts a task or covers the screen while the eval drives the desktop.
+    let eval_mode = std::env::var("ROBIN_EVAL").as_deref() == Ok("1");
+    let home_run = socket_path.parent() == Some(default_dir.as_path()) && !eval_mode;
+    let settings_live = Live::open(&settings::path(home_run), settings::format());
+    let applied = settings_live.get();
+    // Every model call goes through this brain: the warm Codex app-server starts now.
+    Brain::from_env(applied.brain.value).install();
     let look_model = std::env::var("ROBIN_LOOK_MODEL").ok().filter(|m| !m.is_empty()).unwrap_or_else(|| "haiku".into());
     let spares = std::env::var("ROBIN_LOOK_SPARES").ok().and_then(|s| s.parse().ok()).unwrap_or(2usize);
     let pool = Pool::new(&look_model, look::SYSTEM, spares, now_ms());
@@ -1131,14 +1335,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // P6: rules.md and me.md, reloaded on change (polled every 2 s). A missing file is empty.
     let rules_live = rules::watch_rules(&rules::default_rules_path());
     let me_live = rules::watch_me(&rules::default_me_path());
-    let mut background = vec![rules_live.spawn_poller(rules::POLL_EVERY), me_live.spawn_poller(rules::POLL_EVERY)];
-    // Connectors, memory and the phone belong to the app's own daemon, not to one run elsewhere (tests, evals).
-    // An eval run (ROBIN_EVAL=1) measures Hands alone: no connectors, memory, suggestions, phone, ambient or
-    // notification cards, so nothing unasked starts a task or covers the screen while the eval drives the desktop.
-    let eval_mode = std::env::var("ROBIN_EVAL").as_deref() == Ok("1");
-    let home_run = socket_path.parent() == Some(default_dir.as_path()) && !eval_mode;
+    let etx = ev_tx.clone();
+    let mut background = vec![
+        rules_live.spawn_poller(rules::POLL_EVERY, || {}),
+        me_live.spawn_poller(rules::POLL_EVERY, || {}),
+        settings_live.spawn_poller(rules::POLL_EVERY, move || {
+            let _ = etx.send(Ev::Settings);
+        }),
+    ];
     // P4: connectors only when ~/Robin/mcp.json exists. Servers start when first needed.
     let mcp_path = mcp::default_config_path();
+    let connectors = Live::open(&settings::robin_file(home_run, "mcp.json"), settings::connectors_format());
     let hub = match (home_run && mcp_path.exists()).then(|| Hub::from_file(&mcp_path)) {
         None => {
             eprintln!("robind: no mcp.json, connectors off");
@@ -1156,15 +1363,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     // P5: memory, encrypted with a key in the Keychain. Without it Robin runs with no timeline and no suggestions.
     let mut mem_off = None;
+    let mut activity = ActivityStatus::Off;
     let mem = if home_run {
         match Memory::open(&memory::default_db_path(), &KeychainKey::default()) {
             Ok(m) => {
                 eprintln!("robind: memory on (encrypted={})", m.encrypted);
+                activity = ActivityStatus::On;
                 Some(m)
             }
             Err(e) => {
                 eprintln!("robind: memory off ({})", e.split(':').next().unwrap_or(""));
                 mem_off = Some(memory::off_text(&e));
+                activity = ActivityStatus::of_error(&e);
                 None
             }
         }
@@ -1203,16 +1413,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if swept > 0 {
         eprintln!("robind: removed {swept} stale code map answer file(s)");
     }
+    let names_dir = Contacts::default_dir().filter(|_| home_run);
     let mut b = Brains {
         look, pool, hands, fast, strong: None, strong_model, hands_brain, hub, tools_asked: false, mem, offers: Offers::new(),
         rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, tool_call: None, ambient_job: None, ambient_check: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![], model_jobs: vec![],
-        notify: Notify::new(), notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, agents: Agents::new(home_dir()), ev_tx: ev_tx.clone(),
-        contacts: Contacts::start(home_run, Contacts::default_dir()), names_dirty: true, forget_card: None,
+        notify: Notify::new(), notify_card: None, notify_job: None, notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, agents: Agents::new(home_dir()), ev_tx: ev_tx.clone(),
+        contacts: Contacts::start(applied.remember_people.value, names_dir.clone()), names_dir, names_dirty: true, forget_card: None,
         history: History::start(home_run, history::default_dir()), history_job: None,
         agent_runs: Vec::new(),
         jobs: Jobs::new(Some(jobs::history_path(&home_dir()))), job_runs: Vec::new(), recent: codemap::Recent::default(), speech: Default::default(), screen: Default::default(), next_job: 0,
         explain_glance: None, explain_card: None, folders: vec![], eval: eval_mode,
-        voice_on: !voice_off_path().exists(),
+        voice_on: applied.speak_answers.value, settings: settings_live, brain: applied.brain.value, applied, connectors_rev: connectors.state().rev, connectors,
+        codex_check: AiStatus::Checking, claude_check: AiStatus::Checking, activity, watch: Watch::default(),
     };
     eprintln!("robind: contacts {}", b.contacts.as_ref().map_or(0, Contacts::len));
     eprintln!("robind: history {}", b.history.as_ref().map_or(0, History::len));
@@ -1221,7 +1433,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     b.teach.set_eval(eval_mode);
     b.agents.set_eval(eval_mode);
     b.jobs.set_eval(eval_mode);
-    b.jobs.set_voice(!std::fs::read_to_string(home_dir().join("Robin/teach.md")).is_ok_and(|t| teach::voice_off(&t)));
+    b.jobs.set_voice(!lessons_silent());
     // The project folders, for "Robin, how does <name> work" (names only reach the engine, nothing is logged).
     {
         let tx = ev_tx.clone();
@@ -1621,20 +1833,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Out::Send(m) if speech_muted(&m, b.voice_on, b.teach.active()) => {}
                 Out::Voice(on) => {
                     b.voice_on = on;
-                    let p = voice_off_path();
-                    let r = if on { std::fs::remove_file(&p).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }) } else { std::fs::write(&p, b"") };
-                    if let Err(e) = r {
-                        eprintln!("robind: voice_off write failed kind={:?}", e.kind());
-                    }
                     eprintln!("robind: voice on={on}");
                     let text = if on && b.teach.active() {
                         "I\u{2019}ll say my answers aloud again after the lesson."
                     } else if on { "I\u{2019}ll say my answers aloud again." } else { "Muted. Say \u{201c}Robin, speak\u{201d} to hear my answers again." };
                     queue.push_back(Out::Send(robind::ipc::Outgoing::Card { text: text.into(), ttl_ms: 5000, error: false }));
+                    // The app writes it to settings.json, so it outlives a restart.
+                    queue.push_back(Out::Send(Outgoing::SettingsSet { key: "speak_answers", value: on }));
                 }
                 Out::Send(m) => {
                     b.speech.sent(&m);
                     b.screen.sent(now_ms(), &m);
+                    if let Outgoing::AmbientCard { id, .. } = &m {
+                        b.notify_card = Some(id.clone()).filter(|id| b.notify.owns(id)).or(b.notify_card.take());
+                    }
                     if let Some(kind) = look_kind(&m) {
                         eprintln!("robind: {kind}");
                     }
@@ -1995,6 +2207,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut split = Splitter::default();
     // The rules last checked for lines Robin cannot follow.
     let mut rules_told: std::sync::Weak<rules::Rules> = Default::default();
+    let outs = b.set_ambient(now_ms(), b.applied.ambient_help.value);
+    flush(outs, &client, &mut audit, &mut b, &dg);
     // Not before: startup may wait for a Keychain prompt.
     robind::watchdog::start(robind::watchdog::EVERY, robind::watchdog::MISSED, robind::watchdog::exit);
     loop {
@@ -2061,7 +2275,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let alone_at = alone_since.map(|t| t + ALONE_EXIT_MS);
         let strong_idle = b.strong.as_ref().and_then(Pool::idle_deadline);
         let offers_at = b.mem.as_ref().and(b.offers.next_deadline());
-        let deadline = [engine.next_deadline(), split.deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at, offers_at, b.inbox.next_deadline(), b.ambient.next_deadline(), b.monitor.next_deadline(), b.notify.next_deadline(), b.guide.next_deadline(), b.teach.next_deadline(), b.agents.next_deadline(now_ms()), b.jobs.next_deadline(), b.explain_glance.as_ref().map(|g| g.1)]
+        let deadline = [b.watch_deadline(), engine.next_deadline(), split.deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at, offers_at, b.inbox.next_deadline(), b.ambient.next_deadline(), b.monitor.next_deadline(), b.notify.next_deadline(), b.guide.next_deadline(), b.teach.next_deadline(), b.agents.next_deadline(now_ms()), b.jobs.next_deadline(), b.explain_glance.as_ref().map(|g| g.1)]
             .into_iter()
             .flatten()
             .reduce(f64::min);
@@ -2142,6 +2356,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 b.jobs.set_screen_free(screen.free(now_ms()));
                 let r = b.jobs.tick(now_ms(), busy);
                 outs.extend(b.jobs_outs(r));
+                outs.extend(b.watch_tick(now_ms()));
                 // The front window never answered: ask which project.
                 if b.explain_glance.as_ref().is_some_and(|g| now_ms() + 0.5 >= g.1) {
                     b.explain_glance = None;
@@ -2170,6 +2385,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         connected = true;
                         app_pid = None;
                         pid_check_at = None;
+                        // Its settings window is closed.
+                        b.watch = Watch::default();
                         // A new app numbers its utterances from the start: what the drawing heard so far goes now.
                         let held = split.reset();
                         hear(now_ms(), held, &mut engine, &client, &mut audit, &mut b, &dg);
@@ -2186,10 +2403,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         if let Some(text) = mem_off.take() {
                             flush(vec![Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: true })], &client, &mut audit, &mut b, &dg);
                         }
+                        let state = b.send_state(now_ms(), None);
+                        flush(vec![state], &client, &mut audit, &mut b, &dg);
                     }
                     Ev::Closed(id) => {
                         if client.as_ref().is_some_and(|c| c.id == id) {
                             eprintln!("robind: connection {id} closed");
+                            b.watch = Watch::default();
                             if let Some(c) = client.take() { c.kill(); }
                             // The app's pid stays watched: if it died, there is no need to wait the 5 s.
                             alone_since = Some(now_ms());
@@ -2440,6 +2660,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let outs = b.notify_outs(r);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
+                    Ev::Settings => {
+                        let outs = b.apply_settings(now_ms());
+                        flush(outs, &client, &mut audit, &mut b, &dg);
+                    }
                     Ev::Inject(text) => {
                         eprintln!("robind: injected transcript words={}", text.split_whitespace().count());
                         engine.set_drawing(dg.active.load(std::sync::atomic::Ordering::SeqCst));
@@ -2670,27 +2894,26 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     },
                                 }
                             }
-                            Incoming::Ambient { on } => {
-                                let on = on && !eval_mode;
-                                eprintln!("robind: ambient on={on}");
-                                let r = b.ambient.set_on(now, on);
-                                let mut outs = b.ambient_outs(r);
-                                let r = b.monitor.set_on(now, on);
-                                outs.extend(b.monitor_outs(r));
-                                // The read-only connector tools, if no wake word asked for them yet.
-                                if let (true, Some(hub), false) = (on, &b.hub, b.tools_asked) {
-                                    b.tools_asked = true;
-                                    let (hub, tx) = (hub.clone(), b.ev_tx.clone());
-                                    tokio::spawn(async move {
-                                        let (list, failed) = hub.list_tools().await;
-                                        let _ = tx.send(Ev::Tools(list, failed));
-                                    });
-                                }
+                            Incoming::Ambient { on } => b.set_ambient(now, on),
+                            Incoming::SettingsWatch { id, on } => {
+                                b.watch.on = on;
+                                if on { vec![b.send_state(now, Some(id))] } else { vec![] }
+                            }
+                            Incoming::SettingsReload { id } => {
+                                let ok = b.reload_files();
+                                let mut outs = b.apply_settings(now);
+                                outs.push(Out::Audit(serde_json::json!({"t": now, "kind": "settings", "event": "reload", "ok": ok})));
+                                outs.push(b.send_state(now, Some(id)));
                                 outs
+                            }
+                            Incoming::RuleCheck { id, text } => {
+                                let mut r = rules::check(&text);
+                                r.words.iter_mut().chain(&mut r.app).for_each(settings::cut);
+                                vec![Out::Send(Outgoing::RuleChecked { id, words: r.words, app: r.app })]
                             }
                             // Only on the eval socket.
                             Incoming::InjectTranscript { .. } => vec![],
-                            Incoming::Notification { .. } if eval_mode => vec![],
+                            Incoming::Notification { .. } if eval_mode || !b.applied.notification_summaries.value => vec![],
                             Incoming::Notification { app, title, body, .. } => {
                                 // Counts only: the app name, title and text are never logged.
                                 eprintln!("robind: notification (buffered {})", b.notify.len());
@@ -2740,7 +2963,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 eprintln!("robind: ink_shown {id} snapped={snapped}");
                                 b.look.on_ink_shown(now, &id, t_shown, snapped)
                             }
-                            Incoming::Unknown => vec![],
+                            // No sign-in, names or activity handler in this robind yet: like any message it does not know.
+                            Incoming::AiSignIn { .. } | Incoming::AiSignInCancel { .. } | Incoming::PeopleList { .. } | Incoming::PeopleForget { .. }
+                            | Incoming::PeopleClear { .. } | Incoming::ActivityErase { .. } | Incoming::Unknown => vec![],
                         };
                         log_outs(&outs);
                         flush(outs, &client, &mut audit, &mut b, &dg);

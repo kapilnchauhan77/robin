@@ -1,6 +1,6 @@
 //! Model sessions: every model call in robind goes through here (Look, Hands, ambient help, notification summary).
 //!
-//! Two backends behind one `Session`/`Pool` API. `codex` (the default, `ROBIN_BRAIN=codex`) is one warm
+//! Two backends behind one `Session`/`Pool` API. `codex` (the default, `brain` in settings.json) is one warm
 //! `codex app-server` on the user's ChatGPT account, one ephemeral thread per conversation (see `codex.rs` and
 //! docs/BRAINS.md). `claude` is `claude -p` in streaming JSON mode on the user's Claude subscription, one process per
 //! conversation, started and warmed ahead of time. When Codex is missing, signed out or its process fails, calls fall
@@ -9,9 +9,10 @@
 //! Either way a conversation holds one question: a screenshot is in exactly one conversation and gone when it ends.
 //! The Claude CLI must report `apiKeySource: "none"` (the subscription). Every API-key variable is removed from its env.
 use crate::codex::{self, Codex};
+use crate::settings::Ai;
 use serde_json::{json, Value};
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -147,6 +148,35 @@ pub struct Brain {
     claude_ok: bool,
     /// Why the primary failed last (None while it works), so the log says it once per outage.
     down: Rc<RefCell<Option<String>>>,
+    faults: Faults,
+}
+
+/// Why the last request to each AI failed, by backend name. Every brain of this robind shares one (`for_hands`).
+#[derive(Clone, Default)]
+struct Faults(Rc<RefCell<HashMap<&'static str, Fault>>>);
+
+struct Fault {
+    code: String,
+    /// It failed to open a conversation. Then one that opens ends the fault. After a failed turn only a turn that works
+    /// does: a conversation also opens at the usage limit.
+    opening: bool,
+}
+
+impl Faults {
+    fn note<T>(&self, ai: &'static str, opening: bool, r: &Result<T, String>) {
+        let mut faults = self.0.borrow_mut();
+        let old = faults.get(ai);
+        match r {
+            Ok(_) if !opening || old.is_some_and(|f| f.opening) => {
+                faults.remove(ai);
+            }
+            // While Codex is paused it refuses new threads with the code of the turn that paused it.
+            Err(e) if old.is_none_or(|f| f.code != *e) => {
+                faults.insert(ai, Fault { code: e.clone(), opening });
+            }
+            _ => {}
+        }
+    }
 }
 
 thread_local! {
@@ -155,7 +185,7 @@ thread_local! {
 
 impl Brain {
     pub fn new(primary: Option<Rc<dyn Backend>>, claude: Rc<dyn Backend>, claude_ok: bool) -> Brain {
-        Brain { primary, codex: None, fallback: claude, claude_ok, down: Rc::default() }
+        Brain { primary, codex: None, fallback: claude, claude_ok, down: Rc::default(), faults: Faults::default() }
     }
 
     /// Claude only (tests, evals that ask for it, and the default before `install`).
@@ -165,11 +195,12 @@ impl Brain {
         Brain::new(None, Rc::new(ClaudeBackend { claude }), ok)
     }
 
-    /// From `ROBIN_BRAIN`, `ROBIN_CODEX_MODEL` and `ROBIN_CODEX_EFFORT`. Starts the Codex app-server (needs a runtime).
-    pub fn from_env() -> Brain {
+    /// The brain of the AI the user picked (`Settings::brain`), with `ROBIN_CODEX_MODEL` and `ROBIN_CODEX_EFFORT`.
+    /// Starts the Codex app-server (needs a runtime).
+    pub fn from_env(pick: Ai) -> Brain {
         let mut b = Brain::claude_only();
-        if !codex_selected(std::env::var("ROBIN_BRAIN").ok().as_deref()) {
-            eprintln!("robind: brain claude (ROBIN_BRAIN)");
+        if pick == Ai::Claude {
+            eprintln!("robind: brain claude");
             return b;
         }
         let env = |k: &str, d: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| d.into());
@@ -182,7 +213,10 @@ impl Brain {
                 b = b.with_codex(c);
             }
             (None, _) => eprintln!("{}", fallback_note("codex", "codex_missing", "claude")),
-            (_, Err(_)) => eprintln!("{}", fallback_note("codex", "codex_home", "claude")),
+            (_, Err(_)) => {
+                b.faults.note::<()>("codex", true, &Err("codex_home".into()));
+                eprintln!("{}", fallback_note("codex", "codex_home", "claude"))
+            }
         }
         b
     }
@@ -204,7 +238,7 @@ impl Brain {
             eprintln!("robind: hands claude unavailable (no_claude), using codex");
             return self.clone();
         }
-        Brain { primary: Some(self.fallback.clone()), codex: None, fallback: codex, claude_ok: true, down: Rc::default() }
+        Brain { primary: Some(self.fallback.clone()), codex: None, fallback: codex, claude_ok: true, down: Rc::default(), faults: self.faults.clone() }
     }
 
     /// Makes this the brain every `Pool` and `Session::open` on this thread uses.
@@ -233,6 +267,22 @@ impl Brain {
         }
     }
 
+    /// The AIs a question can go to, in the order they are tried.
+    pub fn order(&self) -> Vec<&'static str> {
+        self.primary.iter().map(|p| p.name()).chain([self.fallback.name()]).collect()
+    }
+
+    /// Why the last request to this AI failed, as a code. None when it worked or nothing was asked.
+    pub fn fault(&self, ai: Ai) -> Option<String> {
+        let codex = self.codex.as_ref().filter(|_| ai == Ai::Codex).and_then(Codex::fault);
+        codex.or_else(|| self.faults.0.borrow().get(ai.name()).map(|f| f.code.clone()))
+    }
+
+    /// Forgets that failure, after a sign-in that worked.
+    pub fn clear_fault(&self, ai: Ai) {
+        self.faults.0.borrow_mut().remove(ai.name());
+    }
+
     fn primary_name(&self) -> &'static str {
         self.primary.as_ref().map_or("codex", |p| p.name())
     }
@@ -255,7 +305,9 @@ impl Brain {
     /// user can fix (it is not installed, say), the primary's limit, sign-in or missing network stays the reason.
     async fn open_fallback(&self, model: &str, system: &str, effort: &str, warm: Option<&str>, why: Option<&str>) -> Result<Box<dyn Conversation>, String> {
         let fixable = |c: &str| ["_limit", "_signed_out", "_offline"].iter().any(|k| c.ends_with(k));
-        self.fallback.open(model, system, effort, warm).await.map_err(|e| match why {
+        let r = self.fallback.open(model, system, effort, warm).await;
+        self.faults.note(self.fallback.name(), true, &r);
+        r.map_err(|e| match why {
             Some(w) if fixable(w) && !fixable(&e) => w.to_string(),
             _ => e,
         })
@@ -265,10 +317,12 @@ impl Brain {
     pub async fn open(&self, model: &str, system: &str, effort: &str, warm: Option<&str>) -> Result<Session, String> {
         let mut why = None;
         if let Some(p) = &self.primary {
-            match p.open(model, system, effort, warm).await {
+            let r = p.open(model, system, effort, warm).await;
+            self.faults.note(p.name(), true, &r);
+            match r {
                 Ok(conv) => {
                     let retry = Retry { brain: self.clone(), model: model.into(), system: system.into(), effort: effort.into() };
-                    return Ok(Session { conv, backend: p.name(), turns: 0, retry: Some(retry) });
+                    return Ok(Session { conv, backend: p.name(), turns: 0, retry: Some(retry), faults: self.faults.clone() });
                 }
                 Err(e) => {
                     self.primary_failed(&e);
@@ -277,7 +331,7 @@ impl Brain {
             }
         }
         let conv = self.open_fallback(model, system, effort, warm, why.as_deref()).await?;
-        Ok(Session { conv, backend: self.fallback.name(), turns: 0, retry: None })
+        Ok(Session { conv, backend: self.fallback.name(), turns: 0, retry: None, faults: self.faults.clone() })
     }
 }
 
@@ -295,6 +349,7 @@ pub struct Session {
     backend: &'static str,
     turns: u32,
     retry: Option<Retry>,
+    faults: Faults,
 }
 
 impl Session {
@@ -318,6 +373,7 @@ impl Session {
         let first = self.turns == 0;
         self.turns += 1;
         let r = self.conv.turn(content.clone(), &mut on).await;
+        self.faults.note(self.backend, false, &r);
         let Some(retry) = self.retry.as_ref() else { return r };
         match r {
             Ok(t) => {
@@ -332,7 +388,9 @@ impl Session {
                         if let Ok(mut conv) = p.open(&rt.model, &rt.system, &rt.effort, None).await {
                             if let Ok(t) = conv.turn(content.clone(), &mut on).await {
                                 self.conv = conv;
-                                return Ok(t);
+                                let r = Ok(t);
+                                self.faults.note(self.backend, false, &r);
+                                return r;
                             }
                         }
                     }
@@ -340,7 +398,9 @@ impl Session {
                 rt.brain.primary_failed(&e);
                 self.conv = rt.brain.open_fallback(&rt.model, &rt.system, &rt.effort, None, Some(&e)).await?;
                 self.backend = rt.brain.fallback.name();
-                self.conv.turn(content, &mut on).await
+                let r = self.conv.turn(content, &mut on).await;
+                self.faults.note(self.backend, false, &r);
+                r
             }
             Err(e) => Err(e),
         }
@@ -757,6 +817,39 @@ mod tests {
         let mut s = hands.open("haiku", "sys", "low", None).await.unwrap();
         assert_eq!(s.turn(text("q"), |_| {}).await.unwrap(), "claude:q", "Claude is tried again");
         assert_eq!(hands.active("haiku"), ("claude", "haiku".into()));
+    }
+
+    #[tokio::test]
+    async fn the_last_failure_of_each_ai_is_kept_until_it_works_again() {
+        let base = Brain::new(Some(fake("codex", false, 1)), fake("claude", false, 1), true);
+        assert_eq!(base.order(), ["codex", "claude"]);
+        let hands = base.for_hands(true);
+        assert_eq!(hands.order(), ["claude", "codex"]);
+        let faults = || (base.fault(Ai::Codex), base.fault(Ai::Claude));
+        let down = || Some("codex_down".to_string());
+
+        // Hands asks Claude, then Codex: both fail their first turn, and every brain sees it.
+        let mut s = hands.open("haiku", "sys", "low", None).await.unwrap();
+        assert!(s.turn(text("q"), |_| {}).await.is_err());
+        assert_eq!(faults(), (down(), down()));
+
+        // A conversation that only opens proves nothing after a failed turn.
+        let mut s = hands.open("haiku", "sys", "low", None).await.unwrap();
+        assert_eq!(faults(), (down(), down()));
+        s.turn(text("q"), |_| {}).await.unwrap();
+        assert_eq!(faults(), (down(), None), "Claude answered");
+        base.clear_fault(Ai::Codex);
+        assert_eq!(faults(), (None, None));
+    }
+
+    #[tokio::test]
+    async fn an_ai_that_could_not_start_is_fine_again_once_it_starts() {
+        let b = Brain::new(Some(fake("codex", true, 0)), fake("claude", false, 0), true);
+        b.open("haiku", "sys", "low", None).await.unwrap();
+        assert_eq!((b.fault(Ai::Codex).as_deref(), b.fault(Ai::Claude)), (Some("codex_signed_out"), None));
+        let again = Brain { primary: Some(fake("codex", false, 0)), ..b.clone() };
+        again.open("haiku", "sys", "low", None).await.unwrap();
+        assert_eq!(b.fault(Ai::Codex), None);
     }
 
     #[tokio::test(start_paused = true)]

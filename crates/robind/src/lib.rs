@@ -35,6 +35,7 @@ pub mod proactive;
 pub mod usage;
 pub mod reach;
 pub mod rules;
+pub mod settings;
 pub mod dropped;
 pub mod offers;
 pub mod notify;

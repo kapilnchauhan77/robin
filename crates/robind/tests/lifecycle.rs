@@ -54,6 +54,8 @@ fn start(d: PathBuf, delay: f64) -> Daemon {
     let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_claude.py");
     let child = Command::new(env!("CARGO_BIN_EXE_robind"))
         .arg("--socket").arg(d.join("r.sock")).arg("--audit").arg(d.join("audit.jsonl"))
+        // An empty home: the user's own rules, notes and settings stay out of it.
+        .env("HOME", &d)
         .env("ROBIN_CLAUDE", fake)
         // The fake Claude only: no Codex app-server in tests.
         .env("ROBIN_BRAIN", "claude")
@@ -75,7 +77,8 @@ fn connect(d: &Daemon, pid: u32) -> UnixStream {
         if let Ok(s) = UnixStream::connect(d.dir.join("r.sock")) {
             break s;
         }
-        assert!(t0.elapsed() < Duration::from_secs(5), "daemon did not start");
+        // macOS checks a freshly built program at its first start, which takes long on a busy Mac.
+        assert!(t0.elapsed() < Duration::from_secs(30), "daemon did not start");
         std::thread::sleep(Duration::from_millis(20));
     };
     send(&mut s, json!({"type":"hello","version":"test","pid":pid}));

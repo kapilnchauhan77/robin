@@ -167,6 +167,44 @@ pub enum Incoming {
         #[serde(default)]
         ok: bool,
     },
+    /// The settings window opened or closed (docs/PROTOCOL.md, "Settings").
+    SettingsWatch {
+        id: i64,
+        #[serde(default)]
+        on: bool,
+    },
+    /// The app wrote one of the files in `~/Robin`: read them now.
+    SettingsReload {
+        id: i64,
+    },
+    /// What robind makes of one rule line. The user's own words: never logged.
+    RuleCheck {
+        id: i64,
+        #[serde(default)]
+        text: String,
+    },
+    AiSignIn {
+        id: i64,
+        ai: crate::settings::Ai,
+    },
+    AiSignInCancel {
+        id: i64,
+    },
+    PeopleList {
+        id: i64,
+    },
+    /// A person's name: never logged.
+    PeopleForget {
+        id: i64,
+        #[serde(default)]
+        name: String,
+    },
+    PeopleClear {
+        id: i64,
+    },
+    ActivityErase {
+        id: i64,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -294,6 +332,30 @@ pub enum Outgoing {
     },
     /// Stop speaking now (C4).
     SpeakStop,
+    /// What the settings window shows. Holds the user's rules: never logged or audited.
+    SettingsState(Box<crate::settings::State>),
+    /// A voice command changed a setting. The app writes it to settings.json.
+    SettingsSet {
+        key: &'static str,
+        value: bool,
+    },
+    /// Empty `words`: the rule can never match.
+    RuleChecked {
+        id: i64,
+        words: Vec<String>,
+        app: Option<String>,
+    },
+    /// Never logged or audited.
+    PeopleNames {
+        id: i64,
+        names: Vec<String>,
+        more: usize,
+    },
+    SettingsDone {
+        id: i64,
+        ok: bool,
+        code: Option<&'static str>,
+    },
 }
 
 #[cfg(test)]
@@ -404,6 +466,26 @@ mod tests {
         assert_eq!(m, Incoming::Choice { id: "l1.q2".into(), ok: true, option: None, text: Some("the owner".into()), why: None });
         let m: Incoming = serde_json::from_str(r#"{"type":"choice","id":"l1.q2","ok":false,"why":"timeout"}"#).unwrap();
         assert_eq!(m, Incoming::Choice { id: "l1.q2".into(), ok: false, option: None, text: None, why: Some("timeout".into()) });
+    }
+
+    #[test]
+    fn settings_messages() {
+        let read = |s: &str| serde_json::from_str::<Incoming>(s).unwrap();
+        assert_eq!(read(r#"{"type":"settings_watch","id":1,"on":true}"#), Incoming::SettingsWatch { id: 1, on: true });
+        assert_eq!(read(r#"{"type":"settings_reload","id":2}"#), Incoming::SettingsReload { id: 2 });
+        assert_eq!(read(r#"{"type":"rule_check","id":3,"text":"send money"}"#), Incoming::RuleCheck { id: 3, text: "send money".into() });
+        assert_eq!(read(r#"{"type":"ai_sign_in","id":4,"ai":"claude"}"#), Incoming::AiSignIn { id: 4, ai: crate::settings::Ai::Claude });
+        assert_eq!(read(r#"{"type":"ai_sign_in_cancel","id":5}"#), Incoming::AiSignInCancel { id: 5 });
+        assert_eq!(read(r#"{"type":"people_list","id":6}"#), Incoming::PeopleList { id: 6 });
+        assert_eq!(read(r#"{"type":"people_forget","id":7,"name":"Jonas"}"#), Incoming::PeopleForget { id: 7, name: "Jonas".into() });
+        assert_eq!(read(r#"{"type":"people_clear","id":8}"#), Incoming::PeopleClear { id: 8 });
+        assert_eq!(read(r#"{"type":"activity_erase","id":9}"#), Incoming::ActivityErase { id: 9 });
+
+        let write = |m: Outgoing| serde_json::to_value(m).unwrap();
+        assert_eq!(write(Outgoing::SettingsSet { key: "speak_answers", value: false }), serde_json::json!({"type": "settings_set", "key": "speak_answers", "value": false}));
+        assert_eq!(write(Outgoing::RuleChecked { id: 3, words: vec!["send".into()], app: None }), serde_json::json!({"type": "rule_checked", "id": 3, "words": ["send"], "app": null}));
+        assert_eq!(write(Outgoing::PeopleNames { id: 6, names: vec!["Jonas".into()], more: 0 }), serde_json::json!({"type": "people_names", "id": 6, "names": ["Jonas"], "more": 0}));
+        assert_eq!(write(Outgoing::SettingsDone { id: 7, ok: false, code: Some("not_found") }), serde_json::json!({"type": "settings_done", "id": 7, "ok": false, "code": "not_found"}));
     }
 
     #[test]

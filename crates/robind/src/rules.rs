@@ -4,10 +4,12 @@
 //! `## Ignore apps` and `## When`. It is parsed into [`Rules`] and reloaded when the file changes
 //! (mtime polling every 2 s, no extra dependencies). `Never` and `Ask first` lines tighten the safety
 //! policy through [`Rules::tightens`]. Nothing here creates either file. A missing file is an empty rule set.
-//! Nothing here logs the content of either file.
+//! [`Live`] also reads settings.json and mcp.json (settings.rs). Nothing here logs the content of a file.
+use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
@@ -23,14 +25,32 @@ pub enum Decision {
 /// Minutes since local midnight.
 pub type Minutes = u16;
 
+/// A line under `## Never` or `## Ask first`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Rule {
+    /// As the user wrote it.
+    pub text: String,
+    /// The words that take part in the match, in lower case. None: the line can never match.
+    pub words: Vec<String>,
+    /// The one app the line is for: "send in `Mail`".
+    pub app: Option<String>,
+}
+
+/// A line under `## Quiet hours`. `start > end` wraps past midnight.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Quiet {
+    pub text: String,
+    pub start: Minutes,
+    pub end: Minutes,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Rules {
-    pub never: Vec<String>,
-    pub ask_first: Vec<String>,
+    pub never: Vec<Rule>,
+    pub ask_first: Vec<Rule>,
     /// Read, but nothing uses it: rules only make Robin stricter.
     pub allowed: Vec<String>,
-    /// `(start, end)` in minutes since midnight. `start > end` wraps past midnight.
-    pub quiet: Vec<(Minutes, Minutes)>,
+    pub quiet: Vec<Quiet>,
     pub ignore_apps: Vec<String>,
     /// `(trigger, action)` as written by the user, for example `("a meeting starts", "open the notes doc")`.
     pub when: Vec<(String, String)>,
@@ -100,14 +120,31 @@ fn stem(w: &str) -> String {
     .to_string()
 }
 
-fn keywords(s: &str) -> Vec<String> {
-    raw_words(s).into_iter().filter(|w| w.len() > 1 && !STOP.contains(&w.as_str())).map(|w| stem(&w)).collect()
+impl Rule {
+    fn parse(line: &str) -> Rule {
+        // " in `Mail`" at the end is the app, not two more words: "Mail" and "Messages" have the same stem, so as a
+        // word either would stop the other.
+        let for_app = line.strip_suffix('`').and_then(|l| l.rsplit_once('`')).and_then(|(head, app)| Some((head.trim_end().strip_suffix(" in")?, app.trim())));
+        let (what, app) = match for_app.filter(|(_, app)| !app.is_empty()) {
+            Some((what, app)) => (what, Some(app.to_string())),
+            None => (line, None),
+        };
+        let words = raw_words(what).into_iter().filter(|w| w.len() > 1 && !STOP.contains(&w.as_str())).collect();
+        Rule { text: line.to_string(), words, app }
+    }
+
+    /// A line matches an action description when every keyword of the line is in the description, and the front app is
+    /// the line's own when it names one.
+    fn matches(&self, desc_words: &HashSet<String>, front_app: &str) -> bool {
+        self.app.as_ref().is_none_or(|a| a.to_lowercase() == front_app.trim().to_lowercase())
+            && !self.words.is_empty()
+            && self.words.iter().all(|w| desc_words.contains(&stem(w)))
+    }
 }
 
-/// A rule line matches an action description when every keyword of the line is in the description.
-fn line_matches(line: &str, desc_words: &HashSet<String>) -> bool {
-    let kw = keywords(line);
-    !kw.is_empty() && kw.iter().all(|k| desc_words.contains(k))
+/// What robind makes of one rule line, read as rules.md itself is.
+pub fn check(line: &str) -> Rule {
+    Rules::parse(&format!("## Never\n- {line}")).never.into_iter().next().unwrap_or_default()
 }
 
 impl Rules {
@@ -152,11 +189,11 @@ impl Rules {
                 continue;
             }
             match section.as_str() {
-                "never" => r.never.push(item.to_string()),
-                "ask first" => r.ask_first.push(item.to_string()),
+                "never" => r.never.push(Rule::parse(item)),
+                "ask first" => r.ask_first.push(Rule::parse(item)),
                 "allowed" => r.allowed.push(item.to_string()),
                 "quiet hours" => match parse_quiet(item) {
-                    Some(q) => r.quiet.push(q),
+                    Some((start, end)) => r.quiet.push(Quiet { text: item.to_string(), start, end }),
                     None => r.unread.0 += 1,
                 },
                 "ignore apps" => r.ignore_apps.push(item.trim_matches('`').trim().to_string()),
@@ -182,14 +219,14 @@ impl Rules {
         (!parts.is_empty()).then(|| format!("I can\u{2019}t follow {} in rules.md.", parts.join(" and ")))
     }
 
-    /// The tightest verdict the user's rules give on a described action ("send an email to Dana").
+    /// The tightest verdict the user's rules give on a described action ("send an email to Dana") in `front_app`.
     /// `None` means the rules say nothing, so the normal risk policy applies. This only tightens.
-    pub fn tightens(&self, action_desc: &str) -> Option<Decision> {
+    pub fn tightens(&self, action_desc: &str, front_app: &str) -> Option<Decision> {
         let dw: HashSet<String> = words(action_desc).into_iter().collect();
-        if self.never.iter().any(|l| line_matches(l, &dw)) {
+        if self.never.iter().any(|l| l.matches(&dw, front_app)) {
             return Some(Decision::Refuse);
         }
-        if self.ask_first.iter().any(|l| line_matches(l, &dw)) {
+        if self.ask_first.iter().any(|l| l.matches(&dw, front_app)) {
             return Some(Decision::Ask);
         }
         None
@@ -202,7 +239,7 @@ impl Rules {
 
     /// True when `minute_of_day` falls inside any quiet-hours window.
     pub fn is_quiet(&self, minute_of_day: Minutes) -> bool {
-        self.quiet.iter().any(|&(s, e)| in_window(s, e, minute_of_day))
+        self.quiet.iter().any(|q| in_window(q.start, q.end, minute_of_day))
     }
 }
 
@@ -295,6 +332,8 @@ fn parse_when(item: &str) -> Option<(String, String)> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Me {
     pub text: String,
+    /// The length of the whole text, before the cap.
+    pub bytes: usize,
 }
 
 pub const ME_CAP_BYTES: usize = 16 * 1024;
@@ -302,6 +341,7 @@ pub const ME_CAP_BYTES: usize = 16 * 1024;
 impl Me {
     pub fn parse(text: &str) -> Me {
         let mut t = text.trim().to_string();
+        let bytes = t.len();
         if t.len() > ME_CAP_BYTES {
             let mut cut = ME_CAP_BYTES;
             while !t.is_char_boundary(cut) {
@@ -309,71 +349,176 @@ impl Me {
             }
             t.truncate(cut);
         }
-        Me { text: t }
+        Me { text: t, bytes }
     }
 }
 
-/// A value parsed from a file that is reloaded when the file changes.
+/// What reading a file came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileStatus {
+    Ok,
+    #[default]
+    Missing,
+    /// No permission, a link to nothing, any read error.
+    Unreadable,
+    NotText,
+    NotJson,
+    TooBig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InUse {
+    File,
+    /// A version read earlier.
+    Older,
+    #[default]
+    None,
+}
+
+/// The state of a file and of the version in use (docs/PROTOCOL.md).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct FileState {
+    pub state: FileStatus,
+    pub in_use: InUse,
+    /// Of the version in use: the first 16 characters of the hex SHA-256 of its bytes, "" for none.
+    pub rev: String,
+}
+
+type Stamp = (SystemTime, u64);
+
+fn rev(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+/// The file's time and size, None when there is no file. A link to nothing is there but cannot be read.
+fn stat(path: &Path) -> Result<Option<Stamp>, FileStatus> {
+    match std::fs::metadata(path) {
+        Ok(m) => m.modified().map(|t| Some((t, m.len()))).map_err(|_| FileStatus::Unreadable),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::fs::symlink_metadata(path).is_err() => Ok(None),
+        Err(_) => Err(FileStatus::Unreadable),
+    }
+}
+
+/// How a [`Live`] file is read.
+pub struct Format<T> {
+    /// The value of the whole text. An error keeps the version in use.
+    pub parse: fn(&str) -> Result<T, FileStatus>,
+    /// The text a missing file stands for.
+    pub empty: &'static str,
+    /// Larger files are not read.
+    pub max_bytes: u64,
+}
+
+/// A value parsed from a file that is reloaded when the file changes. A file that cannot be used changes nothing: the
+/// last good value stays.
 pub struct Live<T> {
     path: PathBuf,
-    parse: fn(&str) -> T,
+    format: Format<T>,
     cur: RwLock<Arc<T>>,
-    stamp: RwLock<Option<(SystemTime, u64)>>,
-    read_failed: AtomicBool,
+    /// The file's time and size when it was last read, and what came of it.
+    last: RwLock<(Option<Stamp>, FileState)>,
 }
 
 impl<T: Send + Sync + 'static> Live<T> {
-    /// Loads once now. A missing or unreadable file gives `parse("")`. Nothing is created on disk.
-    pub fn open(path: &Path, parse: fn(&str) -> T) -> Arc<Live<T>> {
-        let live = Arc::new(Live { path: path.to_path_buf(), parse, cur: RwLock::new(Arc::new(parse(""))), stamp: RwLock::new(None), read_failed: AtomicBool::new(false) });
+    /// Loads once now. A missing or unusable file gives the value of `format.empty`. Nothing is created on disk.
+    pub fn open(path: &Path, format: Format<T>) -> Arc<Live<T>> {
+        let first = Self::nothing(&format);
+        let live = Arc::new(Live { path: path.to_path_buf(), format, cur: RwLock::new(Arc::new(first)), last: RwLock::default() });
         live.poll_now();
         live
+    }
+
+    fn nothing(format: &Format<T>) -> T {
+        (format.parse)(format.empty).unwrap_or_else(|_| unreachable!("the empty text parses"))
     }
 
     pub fn get(&self) -> Arc<T> {
         self.cur.read().unwrap().clone()
     }
 
+    pub fn state(&self) -> FileState {
+        self.last.read().unwrap().1.clone()
+    }
+
     /// Checks the file's mtime and size and reparses on change. Returns true when the value was replaced.
     pub fn poll_now(&self) -> bool {
-        let now = std::fs::metadata(&self.path).ok().and_then(|m| m.modified().ok().map(|t| (t, m.len())));
-        if *self.stamp.read().unwrap() == now && now.is_some() {
+        self.refresh(false)
+    }
+
+    /// Reads the file now, also when its mtime and size are the same. Returns true when the value was replaced.
+    pub fn reload(&self) -> bool {
+        self.refresh(true)
+    }
+
+    fn refresh(&self, force: bool) -> bool {
+        let mut last = self.last.write().unwrap();
+        let found = stat(&self.path);
+        if !force && found.is_ok_and(|s| s.is_some() && s == last.0) {
             return false;
         }
-        if now.is_none() && self.stamp.read().unwrap().is_none() {
-            return false;
-        }
-        let text = if now.is_some() {
-            match std::fs::read_to_string(&self.path) {
-                Ok(t) => {
-                    self.read_failed.store(false, Ordering::Relaxed);
-                    t
+        let (stamp, read) = match found {
+            Ok(None) => {
+                let had = last.1.in_use != InUse::None;
+                *last = Default::default();
+                if had {
+                    *self.cur.write().unwrap() = Arc::new(Self::nothing(&self.format));
                 }
-                Err(e) => {
-                    // Keep the last good value and try again on the next poll. One log line per run of failures, no contents.
-                    if !self.read_failed.swap(true, Ordering::Relaxed) {
-                        let code = if e.kind() == std::io::ErrorKind::InvalidData { "invalid_utf8".to_string() } else { format!("{:?}", e.kind()) };
-                        eprintln!("robind: rules reload failed ({code}), keeping the previous version");
-                    }
-                    return false;
-                }
+                return had;
             }
-        } else {
-            String::new()
+            Ok(s) => (s, self.read()),
+            Err(e) => (None, Err(e)),
         };
-        *self.cur.write().unwrap() = Arc::new((self.parse)(&text));
-        *self.stamp.write().unwrap() = now;
-        true
+        match read {
+            Ok((value, rev)) => {
+                let same = last.1.in_use != InUse::None && last.1.rev == rev;
+                *last = (stamp, FileState { state: FileStatus::Ok, in_use: InUse::File, rev });
+                if !same {
+                    *self.cur.write().unwrap() = Arc::new(value);
+                }
+                !same
+            }
+            Err(e) => {
+                let in_use = if last.1.in_use == InUse::None { InUse::None } else { InUse::Older };
+                // One log line per run of failures, no contents.
+                if last.1.state != e {
+                    let file = self.path.file_name().unwrap_or_default().to_string_lossy();
+                    let code = serde_json::to_value(e).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+                    eprintln!("robind: {file} not usable ({code}), {}", if in_use == InUse::None { "using the defaults" } else { "keeping the previous version" });
+                }
+                // A read error may pass without the file changing: tried again on the next poll. Its text will not.
+                last.0 = stamp.filter(|_| e != FileStatus::Unreadable);
+                last.1.state = e;
+                last.1.in_use = in_use;
+                false
+            }
+        }
+    }
+
+    /// The file's value and its `rev`.
+    fn read(&self) -> Result<(T, String), FileStatus> {
+        let mut bytes = vec![];
+        let file = std::fs::File::open(&self.path).map_err(|_| FileStatus::Unreadable)?;
+        file.take(self.format.max_bytes.saturating_add(1)).read_to_end(&mut bytes).map_err(|_| FileStatus::Unreadable)?;
+        if bytes.len() as u64 > self.format.max_bytes {
+            return Err(FileStatus::TooBig);
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| FileStatus::NotText)?;
+        Ok(((self.format.parse)(text)?, rev(&bytes)))
     }
 
     /// Polls every `every` (2 s in the daemon) until the returned handle is aborted or dropped with the runtime.
-    pub fn spawn_poller(self: &Arc<Self>, every: Duration) -> tokio::task::JoinHandle<()> {
+    /// `changed` is called when the value was replaced.
+    pub fn spawn_poller(self: &Arc<Self>, every: Duration, changed: impl Fn() + Send + 'static) -> tokio::task::JoinHandle<()> {
         let me = self.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(every);
             loop {
                 tick.tick().await;
-                me.poll_now();
+                if me.poll_now() {
+                    changed();
+                }
             }
         })
     }
@@ -382,11 +527,11 @@ impl<T: Send + Sync + 'static> Live<T> {
 pub const POLL_EVERY: Duration = Duration::from_secs(2);
 
 pub fn watch_rules(path: &Path) -> Arc<Live<Rules>> {
-    Live::open(path, Rules::parse)
+    Live::open(path, Format { parse: |t| Ok(Rules::parse(t)), empty: "", max_bytes: u64::MAX })
 }
 
 pub fn watch_me(path: &Path) -> Arc<Live<Me>> {
-    Live::open(path, Me::parse)
+    Live::open(path, Format { parse: |t| Ok(Me::parse(t)), empty: "", max_bytes: u64::MAX })
 }
 
 #[cfg(test)]
@@ -395,13 +540,18 @@ mod tests {
 
     const SAMPLE: &str = "# Rules\n\n<!-- comment\nspanning lines -->\n## Never\n- send money\n- delete files outside Downloads\n\n## Ask first\n* email anyone\n1. post on Slack\n\n## Allowed\n- open apps\n\n## Quiet hours\n- 22:00-07:00\n- 1pm to 2:30pm\n\n## Ignore apps\n- 1Password\n- `Keychain Access`\n\n## When\n- when a meeting starts, open the notes doc\n- app opened Zoom -> mute Slack\n- at 09:00: open Mail\n";
 
+    fn texts(rules: &[Rule]) -> Vec<&str> {
+        rules.iter().map(|r| r.text.as_str()).collect()
+    }
+
     #[test]
     fn parses_sections() {
         let r = Rules::parse(SAMPLE);
-        assert_eq!(r.never, vec!["send money", "delete files outside Downloads"]);
-        assert_eq!(r.ask_first, vec!["email anyone", "post on Slack"]);
+        assert_eq!(texts(&r.never), vec!["send money", "delete files outside Downloads"]);
+        assert_eq!(texts(&r.ask_first), vec!["email anyone", "post on Slack"]);
         assert_eq!(r.allowed, vec!["open apps"]);
-        assert_eq!(r.quiet, vec![(22 * 60, 7 * 60), (13 * 60, 14 * 60 + 30)]);
+        let quiet = |text: &str, start, end| Quiet { text: text.into(), start, end };
+        assert_eq!(r.quiet, vec![quiet("22:00-07:00", 22 * 60, 7 * 60), quiet("1pm to 2:30pm", 13 * 60, 14 * 60 + 30)]);
         assert_eq!(r.ignore_apps, vec!["1Password", "Keychain Access"]);
         assert_eq!(
             r.when,
@@ -416,49 +566,49 @@ mod tests {
     #[test]
     fn heading_is_case_insensitive_and_unknown_sections_are_ignored() {
         let r = Rules::parse("## NEVER\n- buy things\n## Notes\n- whatever\n");
-        assert_eq!(r.never, vec!["buy things"]);
+        assert_eq!(texts(&r.never), vec!["buy things"]);
         assert!(r.allowed.is_empty());
     }
 
     #[test]
     fn tightens_refuse_beats_ask() {
         let r = Rules::parse(SAMPLE);
-        assert_eq!(r.tightens("Send money to Dana"), Some(Decision::Refuse));
+        assert_eq!(r.tightens("Send money to Dana", ""), Some(Decision::Refuse));
         // "anyone" is a stop word, so the line asks first before any email.
-        assert_eq!(r.tightens("send an email to Dana"), Some(Decision::Ask));
-        assert_eq!(r.tightens("email"), Some(Decision::Ask));
-        assert_eq!(r.tightens("open Calculator"), None);
-        assert_eq!(r.tightens("Post this on Slack"), Some(Decision::Ask));
-        assert_eq!(r.tightens("delete the files outside Downloads"), Some(Decision::Refuse));
-        assert_eq!(r.tightens("delete files in Downloads"), None);
+        assert_eq!(r.tightens("send an email to Dana", ""), Some(Decision::Ask));
+        assert_eq!(r.tightens("email", ""), Some(Decision::Ask));
+        assert_eq!(r.tightens("open Calculator", ""), None);
+        assert_eq!(r.tightens("Post this on Slack", ""), Some(Decision::Ask));
+        assert_eq!(r.tightens("delete the files outside Downloads", ""), Some(Decision::Refuse));
+        assert_eq!(r.tightens("delete files in Downloads", ""), None);
         let both = Rules::parse("## Never\n- email boss\n## Ask first\n- email\n");
-        assert_eq!(both.tightens("email boss"), Some(Decision::Refuse));
-        assert_eq!(both.tightens("email Dana"), Some(Decision::Ask));
+        assert_eq!(both.tightens("email boss", ""), Some(Decision::Refuse));
+        assert_eq!(both.tightens("email Dana", ""), Some(Decision::Ask));
     }
 
     #[test]
     fn plural_and_empty_lines() {
         let r = Rules::parse("## Never\n- delete emails\n- the\n");
-        assert_eq!(r.tightens("delete an email"), Some(Decision::Refuse));
+        assert_eq!(r.tightens("delete an email", ""), Some(Decision::Refuse));
         // A line of only stop words never matches everything.
-        assert_eq!(r.tightens("anything at all"), None);
+        assert_eq!(r.tightens("anything at all", ""), None);
     }
 
     #[test]
     fn stems_and_synonyms_fail_safe() {
         let r = Rules::parse("## Ask first\n- Ask first before reading my mail\n## Never\n- paying anyone\n- deleting messages\n");
-        assert_eq!(r.tightens("mail.unread"), Some(Decision::Ask));
-        assert_eq!(r.tightens("read unread email"), Some(Decision::Ask));
-        assert_eq!(r.tightens("purchase a ticket"), Some(Decision::Refuse));
-        assert_eq!(r.tightens("buy shoes"), Some(Decision::Refuse));
-        assert_eq!(r.tightens("remove the email"), Some(Decision::Refuse));
-        assert_eq!(r.tightens("trash message"), Some(Decision::Refuse));
-        assert_eq!(r.tightens("I deleted a message"), Some(Decision::Refuse));
+        assert_eq!(r.tightens("mail.unread", ""), Some(Decision::Ask));
+        assert_eq!(r.tightens("read unread email", ""), Some(Decision::Ask));
+        assert_eq!(r.tightens("purchase a ticket", ""), Some(Decision::Refuse));
+        assert_eq!(r.tightens("buy shoes", ""), Some(Decision::Refuse));
+        assert_eq!(r.tightens("remove the email", ""), Some(Decision::Refuse));
+        assert_eq!(r.tightens("trash message", ""), Some(Decision::Refuse));
+        assert_eq!(r.tightens("I deleted a message", ""), Some(Decision::Refuse));
         let s = Rules::parse("## Ask first\n- sending email\n");
-        assert_eq!(s.tightens("send_message to Dana"), Some(Decision::Ask));
-        assert_eq!(s.tightens("sent an email"), Some(Decision::Ask));
-        assert_eq!(s.tightens("open Calendar"), None);
-        assert_eq!(s.tightens("read the news"), None);
+        assert_eq!(s.tightens("send_message to Dana", ""), Some(Decision::Ask));
+        assert_eq!(s.tightens("sent an email", ""), Some(Decision::Ask));
+        assert_eq!(s.tightens("open Calendar", ""), None);
+        assert_eq!(s.tightens("read the news", ""), None);
     }
 
     #[test]
@@ -467,14 +617,14 @@ mod tests {
         let p = dir.path().join("rules.md");
         std::fs::write(&p, "## Never\n- buy things\n").unwrap();
         let live = watch_rules(&p);
-        assert_eq!(live.get().never, vec!["buy things"]);
+        assert_eq!(texts(&live.get().never), vec!["buy things"]);
         std::fs::write(&p, [0xff, 0xfe, 0xfd, 0xfc, 0xfb, 0xfa, 0xf9, 0xf8, 0xf7, 0xf6, 0xf5, 0xf4, 0xf3]).unwrap();
         assert!(!live.poll_now(), "invalid UTF-8 is not applied");
-        assert_eq!(live.get().never, vec!["buy things"]);
-        assert!(!live.poll_now(), "and is retried, still failing");
+        assert_eq!(texts(&live.get().never), vec!["buy things"]);
+        assert!(!live.poll_now());
         std::fs::write(&p, "## Never\n- sell things, then more text\n").unwrap();
         assert!(live.poll_now());
-        assert_eq!(live.get().never, vec!["sell things, then more text"]);
+        assert_eq!(texts(&live.get().never), vec!["sell things, then more text"]);
     }
 
     #[test]
@@ -491,7 +641,8 @@ mod tests {
     #[test]
     fn lines_robin_cannot_follow_are_counted_for_the_card() {
         let r = Rules::parse("## Quiet hours\n- from 22:00 to 07:00\n- between 1pm and 2pm\n- 12:00-24:00\n");
-        assert_eq!((r.quiet.clone(), r.problem()), (vec![(1320, 420), (780, 840), (720, 1440)], None));
+        let times: Vec<_> = r.quiet.iter().map(|q| (q.start, q.end)).collect();
+        assert_eq!((times, r.problem()), (vec![(1320, 420), (780, 840), (720, 1440)], None));
         assert!(r.is_quiet(23 * 60 + 59));
         let r = Rules::parse("## Quiet hours\n- 22:00-07:00 on weekdays\n## When\n- at 09:00 on Mondays, open Mail\n- when a meeting starts, open the notes doc\n- when I open Zoom, mute Slack\n");
         assert_eq!(r.problem().as_deref(), Some("I can\u{2019}t follow 1 line under Quiet hours and 2 lines under When in rules.md."));
@@ -533,17 +684,122 @@ mod tests {
         assert!(!live.poll_now());
         std::fs::write(&p, "## Never\n- buy things\n").unwrap();
         assert!(live.poll_now());
-        assert_eq!(live.get().never, vec!["buy things"]);
+        assert_eq!(texts(&live.get().never), vec!["buy things"]);
         assert!(!live.poll_now(), "unchanged file is not reparsed");
         // Same length, newer mtime.
         std::fs::write(&p, "## Never\n- sell things\n").unwrap();
         let f = std::fs::File::options().write(true).open(&p).unwrap();
         f.set_modified(SystemTime::now() + Duration::from_secs(5)).unwrap();
         assert!(live.poll_now());
-        assert_eq!(live.get().never, vec!["sell things"]);
+        assert_eq!(texts(&live.get().never), vec!["sell things"]);
         std::fs::remove_file(&p).unwrap();
         assert!(live.poll_now());
         assert!(live.get().never.is_empty());
+    }
+
+    fn state(live: &Live<Rules>) -> (FileStatus, InUse) {
+        (live.state().state, live.state().in_use)
+    }
+
+    #[test]
+    fn the_state_says_what_is_wrong_with_the_file_and_what_is_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("rules.md");
+        std::fs::write(&p, [0xff]).unwrap();
+        let live = watch_rules(&p);
+        assert_eq!(state(&live), (FileStatus::NotText, InUse::None), "nothing to fall back to at start");
+        assert_eq!(live.state().rev, "");
+
+        std::fs::write(&p, "## Never\n- buy things\n").unwrap();
+        assert!(live.poll_now());
+        let good = live.state();
+        assert_eq!((good.state, good.in_use), (FileStatus::Ok, InUse::File));
+        // printf '## Never\n- buy things\n' | shasum -a 256
+        assert_eq!(good.rev, "221f2f67f3f365b1");
+
+        std::fs::write(&p, [0xff, 0xff]).unwrap();
+        assert!(!live.poll_now());
+        assert_eq!(live.state(), FileState { state: FileStatus::NotText, in_use: InUse::Older, rev: good.rev.clone() });
+        assert_eq!(texts(&live.get().never), ["buy things"]);
+
+        std::fs::write(&p, "## Never\n- buy things\n").unwrap();
+        assert!(!live.poll_now(), "the same text again changes nothing");
+        assert_eq!(live.state(), good);
+
+        std::fs::remove_file(&p).unwrap();
+        assert!(live.poll_now());
+        assert_eq!(live.state(), FileState::default());
+        assert_eq!(state(&live), (FileStatus::Missing, InUse::None));
+        assert!(live.get().never.is_empty());
+    }
+
+    #[test]
+    fn a_link_to_nothing_and_a_closed_folder_are_unreadable_and_not_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (real, link) = (dir.path().join("real.md"), dir.path().join("rules.md"));
+        std::fs::write(&real, "## Never\n- buy things\n").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let live = watch_rules(&link);
+        assert_eq!(state(&live), (FileStatus::Ok, InUse::File));
+        std::fs::remove_file(&real).unwrap();
+        assert!(!live.poll_now());
+        assert_eq!(state(&live), (FileStatus::Unreadable, InUse::Older));
+        assert_eq!(texts(&live.get().never), ["buy things"], "the rules stay in force");
+
+        let folder = dir.path().join("closed");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("rules.md"), "## Never\n- buy things\n").unwrap();
+        let mode = |m| std::fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap();
+        mode(0o000);
+        let live = watch_rules(&folder.join("rules.md"));
+        let closed = state(&live);
+        mode(0o700);
+        assert_eq!(closed, (FileStatus::Unreadable, InUse::None));
+        assert!(live.poll_now(), "and read once the folder opens");
+    }
+
+    #[test]
+    fn reload_sees_an_edit_that_keeps_the_size_and_the_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("rules.md");
+        let at = SystemTime::now() - Duration::from_secs(60);
+        let write = |text: &str| {
+            std::fs::write(&p, text).unwrap();
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(at).unwrap();
+        };
+        write("## Never\n- buy things\n");
+        let live = watch_rules(&p);
+        write("## Never\n- buy stocks\n");
+        assert!(!live.poll_now(), "a poll looks at the time and size only");
+        assert!(live.reload());
+        assert_eq!(texts(&live.get().never), ["buy stocks"]);
+        assert!(!live.reload(), "the same text is not a change");
+    }
+
+    #[test]
+    fn a_line_can_be_for_one_app() {
+        let r = Rules::parse("## Never\n- send in `Mail`\n## Ask first\n- post in `Slack`\n- write in the log\n");
+        assert_eq!(r.never[0], Rule { text: "send in `Mail`".into(), words: vec!["send".into()], app: Some("Mail".into()) });
+        assert_eq!(r.tightens("press Send Mail", "mail"), Some(Decision::Refuse), "the app's name in any letter case");
+        assert_eq!(r.tightens("press Send Messages", "Messages"), None, "Mail and Messages share a stem");
+        assert_eq!(r.tightens("press Send", ""), None);
+        assert_eq!(r.tightens("press Post", "Slack"), Some(Decision::Ask));
+        assert_eq!(r.tightens("press Post", "Safari"), None);
+        assert_eq!(r.tightens("write log", "Safari"), Some(Decision::Ask), "no backticks: a line for every app");
+    }
+
+    #[test]
+    fn the_words_that_count_are_shown_as_the_user_wrote_them() {
+        assert_eq!(check("Email all the Messages in `Mail`"), Rule { text: "Email all the Messages in `Mail`".into(), words: vec!["email".into(), "messages".into()], app: Some("Mail".into()) });
+        assert_eq!(check("send in Mail"), Rule { text: "send in Mail".into(), words: vec!["send".into(), "mail".into()], app: None });
+        assert_eq!(check("a the of").words, Vec::<String>::new(), "it can never match");
+        assert!(check("  ").words.is_empty());
+    }
+
+    #[test]
+    fn me_counts_the_text_it_cannot_use() {
+        let me = Me::parse(&format!("  {}\n", "é".repeat(ME_CAP_BYTES)));
+        assert_eq!((me.bytes, me.text.len()), (2 * ME_CAP_BYTES, ME_CAP_BYTES));
     }
 
     #[tokio::test]
@@ -551,7 +807,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("me.md");
         let live = watch_me(&p);
-        let h = live.spawn_poller(Duration::from_millis(20));
+        let changes = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let h = live.spawn_poller(Duration::from_millis(20), {
+            let changes = changes.clone();
+            move || drop(changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
+        });
         std::fs::write(&p, "Dana is my manager.\n").unwrap();
         for _ in 0..100 {
             if live.get().text.contains("Dana") {
@@ -559,14 +819,17 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        tokio::time::sleep(Duration::from_millis(60)).await;
         h.abort();
         assert_eq!(live.get().text, "Dana is my manager.");
+        assert_eq!(changes.load(std::sync::atomic::Ordering::SeqCst), 1, "told once per change");
     }
 
     #[test]
     fn the_shipped_examples_parse() {
         let r = Rules::parse(include_str!("../../../docs/rules.example.md"));
-        assert_eq!((r.never.len(), r.ask_first.len(), r.quiet.len(), r.ignore_apps.len(), r.when.len()), (2, 3, 2, 2, 2));
+        assert_eq!((r.never.len(), r.ask_first.len(), r.quiet.len(), r.ignore_apps.len(), r.when.len()), (3, 3, 2, 2, 2));
+        assert_eq!(r.never[2].app.as_deref(), Some("Mail"));
         assert_eq!(r.when[0], ("I open Zoom".to_string(), "mute Slack".to_string()));
         assert_eq!(r.problem(), None, "every shipped line does something");
         assert!(!Me::parse(include_str!("../../../docs/me.example.md")).text.is_empty());

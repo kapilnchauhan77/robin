@@ -1750,7 +1750,7 @@ impl Hands {
         let p = Planned { action, wire, label, sig };
         // rules.md `## Never` / `## Ask first`: only ever stricter.
         let risk = self.declared_risk(&p.action);
-        let verdict = match (self.rules.tightens(&rule_words(&p, app, &window, risk.or(class))), verdict) {
+        let verdict = match (self.rules.tightens(&rule_words(&p, app, &window, risk.or(class)), app), verdict) {
             (_, Verdict::Refuse(w)) => Verdict::Refuse(w),
             (Some(Decision::Refuse), _) => Verdict::Refuse(Why::Rule),
             (Some(Decision::Ask), Verdict::Allow) => Verdict::Ask(Why::Rule),

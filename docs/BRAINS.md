@@ -4,7 +4,7 @@ Every model call in robind (Look, both Hands tiers, ambient detect and answer, t
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `ROBIN_BRAIN` | `codex` | `codex` uses OpenAI through the user's Codex CLI. `claude` uses `claude -p` as before. |
+| `brain` in `~/Robin/settings.json`, or `ROBIN_BRAIN` | `codex` | `codex` uses OpenAI through the user's Codex CLI. `claude` uses `claude -p` as before. `ROBIN_BRAIN` wins over the file. Read at start: a later change waits for a restart ([PROTOCOL.md](PROTOCOL.md), Settings). |
 | `ROBIN_HANDS_BRAIN` | `claude` | Where both Hands tiers run. `claude` is `claude -p` with Haiku (fast, low effort) and Sonnet (strong, medium effort), set by `ROBIN_HANDS_FAST` and `ROBIN_HANDS_STRONG`. `codex` runs them on the warm app-server like every other role. Read once at start. If `claude` is not installed, Hands use Codex and the log says `robind: hands claude unavailable (no_claude), using codex` once. If `claude` is signed out or at its limit, the conversation moves to Codex (see Fallback). Task audit records name the backend and model Hands actually use. Why Claude: hands-eval scored 14/20 on `gpt-6.1-terra` against 19/20 on Claude (20 Dec 2026). |
 | `ROBIN_CODEX_MODEL` | `gpt-6.1-terra` | The model for every role. The Claude model settings (`ROBIN_LOOK_MODEL`, `ROBIN_HANDS_FAST`, ...) apply only on Claude. |
 | `ROBIN_CODEX_EFFORT` | `low` | Reasoning effort. A caller that asks for more gets it: the Hands strong tier asks for `medium`. It takes over when the fast tier gives two unusable answers, repeats an action or passes 4 steps. |

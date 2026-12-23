@@ -2,7 +2,8 @@
 # A stand-in for `claude -p` in stream-json mode, for robind's tests. It answers `initialize` with a subscription
 # account and draws one node per "Heard:" or "Request:" line. To "we are finished" said to Robin it answers with an end,
 # as the real model does. FAKE_LOG: append each user message. FAKE_DELAY:
-# seconds to wait before answering a real turn (warm-ups answer at once).
+# seconds to wait before answering a real turn (warm-ups answer at once). FAKE_SAY: answer every real turn as a question
+# about the screen, with this text and no marks.
 import json, os, re, sys, time
 
 log = os.environ.get("FAKE_LOG")
@@ -24,7 +25,7 @@ for line in sys.stdin:
         continue
     if m.get("type") != "user":
         continue
-    text = m["message"]["content"][0]["text"]
+    text = next(c["text"] for c in m["message"]["content"] if c["type"] == "text")
     if log:
         with open(log, "a") as f:
             f.write(json.dumps(text) + "\n")
@@ -46,5 +47,7 @@ for line in sys.stdin:
         if re.search(r"^(Request|Heard, may).*we are finished", text, re.M):
             ops.append({"end": True})
     body = "\n".join(json.dumps(o) for o in ops) or '{"skip":true}'
+    if not warm and os.environ.get("FAKE_SAY"):
+        body = json.dumps({"marks": [], "say": os.environ["FAKE_SAY"]})
     out({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": body + "\n"}}})
     out({"type": "result", "is_error": False, "result": body})

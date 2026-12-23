@@ -588,6 +588,13 @@ impl Codex {
         self.st().paused_until.is_some_and(|t| Instant::now() < t)
     }
 
+    /// Why there is no running app-server: the code of the failed start, the death or the turn that paused it. None while
+    /// it runs or first starts.
+    pub fn fault(&self) -> Option<String> {
+        let up = self.is_up();
+        Some(self.st().last_err.clone()).filter(|e| !up && !e.is_empty())
+    }
+
     /// True once per run, when Codex cannot start because Robin's sign-in split from the user's ([`link_auth`]).
     pub fn take_auth_split(&self) -> bool {
         let mut st = self.st();

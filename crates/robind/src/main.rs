@@ -1705,7 +1705,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 Out::ForgetContact { name } => {
-                    // "Robin, forget Prashant": a click-only card first (Enter or Esc meant for an app never forgets).
+                    // "Robin, forget Siddarth": a click-only card first (Enter or Esc meant for an app never forgets).
                     // The history graph too (history.rs): resolved like a question, so the card names the entity it means.
                     match history::forget_ask(b.history.as_ref(), b.contacts.as_ref(), &name) {
                         Ok((name, names, text)) => {

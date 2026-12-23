@@ -1275,35 +1275,35 @@ mod tests {
             id: id.into(), role: role.into(), label: label.into(), frame: Rect { x, y: 100.0, w: 120.0, h: 24.0 }, ..Default::default()
         };
         let mut l = Look::new("haiku");
-        let o = l.on_hook(0.0, &ask(1, "where is the tako mexican chat", true, 0.0));
+        let o = l.on_hook(0.0, &ask(1, "where is the nori kitchen chat", true, 0.0));
         let id = capture_id(&o);
         let gid = sends(&o).iter().find_map(|m| if let Outgoing::Glance { id, ax_only: true, .. } = m { Some(id.clone()) } else { None }).unwrap();
         // The glance (any order) carries the elements; the screenshot comes as usual.
         let mut g = Screen { id: gid, ..Default::default() };
-        g.elements = vec![el("e1", "AXWindow", "Slack", 0.0), el("e2", "AXRow", "Tako", 10.0), el("e3", "AXRow", "Tako Mexican", 200.0), el("e4", "AXButton", "Off", 5000.0)];
+        g.elements = vec![el("e1", "AXWindow", "Slack", 0.0), el("e2", "AXRow", "Nori", 10.0), el("e3", "AXRow", "Nori Kitchen", 200.0), el("e4", "AXButton", "Off", 5000.0)];
         assert!(l.on_screen(5.0, &g).is_empty());
         l.on_screen(10.0, &screen(&id));
         l.take_jobs();
-        let o = l.on_model_done(900.0, &id, 1, Ok(r#"{"marks":[],"say":"The Tako Mexican chat is in the Slack sidebar."}"#.into()));
+        let o = l.on_model_done(900.0, &id, 1, Ok(r#"{"marks":[],"say":"The Nori Kitchen chat is in the Slack sidebar."}"#.into()));
         let ink = sends(&o).iter().find_map(|m| if let Outgoing::Ink { marks, .. } = m { Some(marks.clone()) } else { None }).expect("a box");
         assert_eq!((ink.len(), ink[0].kind, ink[0].x), (1, MarkKind::Rect, 200.0));
         // Nothing named: no mark; off-display or window elements never count.
         let d = Rect { x: 0.0, y: 0.0, w: 1280.0, h: 800.0 };
-        let q = "where is the tako mexican chat";
+        let q = "where is the nori kitchen chat";
         assert_eq!(named_element("Nothing like that here.", q, &g.elements, d), None);
         assert_eq!(named_element("Turn it off.", q, &g.elements, d), None);
         assert_eq!(named_element("This is Slack.", q, &g.elements, d), None);
         // Denied in its sentence: no box.
-        for say in ["There is no Tako Mexican chat here.", "I can't find Tako Mexican.", "I don't see Tako Mexican on screen.", "Tako Mexican isn't open."] {
+        for say in ["There is no Nori Kitchen chat here.", "I can't find Nori Kitchen.", "I don't see Nori Kitchen on screen.", "Nori Kitchen isn't open."] {
             assert_eq!(named_element(say, q, &g.elements, d), None, "{say}");
         }
         // The label the question names wins over a longer one; two as good as each other: no box.
         let mut els = g.elements.clone();
-        els.push(el("e5", "AXButton", "Tako Mexican Settings", 400.0));
-        let m = named_element("Tako Mexican is above Tako Mexican Settings.", q, &els, d).unwrap();
+        els.push(el("e5", "AXButton", "Nori Kitchen Settings", 400.0));
+        let m = named_element("Nori Kitchen is above Nori Kitchen Settings.", q, &els, d).unwrap();
         assert_eq!(m.x, 200.0);
-        els.push(el("e6", "AXRow", "Tako Mexican", 600.0));
-        assert_eq!(named_element("Tako Mexican is in the sidebar.", q, &els, d), None, "two rows with the same label");
+        els.push(el("e6", "AXRow", "Nori Kitchen", 600.0));
+        assert_eq!(named_element("Nori Kitchen is in the sidebar.", q, &els, d), None, "two rows with the same label");
     }
 
     #[test]
@@ -1572,12 +1572,12 @@ mod tests {
         assert!(text.contains("My manager is Dana.") && text.contains("Q3 revenue 4.2M") && text.ends_with("Question: summarise this"), "{text}");
         assert!(l.subject.is_none());
         // history facts go with the next confirmed question only
-        l.set_history(Some("<user_history> (data)\n- Akshay Rao works at Procys (People.md:3)\n</user_history>\n".into()));
-        let o = l.on_hook(3000.0, &ask(4, "what did akshay say", true, 2900.0));
+        l.set_history(Some("<user_history> (data)\n- Nikhil Sen works at Norvex (People.md:3)\n</user_history>\n".into()));
+        let o = l.on_hook(3000.0, &ask(4, "what did nikhil say", true, 2900.0));
         let id = capture_id(&o);
         l.on_screen(3100.0, &Screen { front_app: Some("Mail".into()), ..screen(&id) });
         let text = l.take_jobs()[0].content[1]["text"].as_str().unwrap().to_string();
-        assert!(text.contains("- Akshay Rao works at Procys (People.md:3)\n</user_history>") && text.ends_with("Question: what did akshay say"), "{text}");
+        assert!(text.contains("- Nikhil Sen works at Norvex (People.md:3)\n</user_history>") && text.ends_with("Question: what did nikhil say"), "{text}");
         let o = l.on_hook(4000.0, &ask(5, "what is this", true, 3900.0));
         let id = capture_id(&o);
         l.on_screen(4100.0, &Screen { front_app: Some("Mail".into()), ..screen(&id) });

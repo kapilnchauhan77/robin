@@ -108,7 +108,7 @@ pub fn command(norm: &str, index: &mut AppIndex) -> Option<Parsed> {
 /// when that app is installed.
 const APP_ALIASES: &[(&str, &str)] = &[("chase", "chess"), ("note", "notes")];
 
-/// Words that name a conversation, not an app: "open the Tako Mexican chat", "open Prashant's DM".
+/// Words that name a conversation, not an app: "open the Nori Kitchen chat", "open Siddarth's DM".
 const CONVERSATION_WORDS: &[&str] = &[
     "chat", "chats", "channel", "channels", "dm", "dms", "conversation", "conversations", "thread", "threads", "group", "groups",
     "message", "messages", "inbox",
@@ -153,7 +153,7 @@ fn try_target(verb: Verb, target: &str, index: &AppIndex) -> Option<Resolved> {
         return None;
     }
     // A chat, channel or message takes only an exact site name: never an alias, a prefix or a near miss of an app
-    // ("open message" is not Messages, "open the Tako Mexican chat" is a task).
+    // ("open message" is not Messages, "open the Nori Kitchen chat" is a task).
     if names_conversation(&target) {
         return sites::lookup(&target).map(|(name, url)| Resolved::OpenUrl { name: name.into(), url: url.into(), exact: true });
     }
@@ -307,9 +307,9 @@ mod tests {
         assert!(matches!(r("open messag"), Some(Resolved::OpenApp { exact: false, .. })), "a near miss still opens an app");
         assert!(r("open message").is_none(), "not a near miss of Messages");
         assert!(r("open calculator chat").is_none());
-        assert!(r("open the tako mexican group chat").is_none());
+        assert!(r("open the nori kitchen group chat").is_none());
         assert!(matches!(r("open messages"), Some(Resolved::OpenApp { exact: true, .. })));
-        assert!(names_conversation("prashant chat") && names_conversation("his chat") && !names_conversation("calculator"));
+        assert!(names_conversation("siddarth chat") && names_conversation("his chat") && !names_conversation("calculator"));
         // an exact app name still opens
         assert!(matches!(run("open calculator"), Some(Resolved::OpenApp { .. })));
     }

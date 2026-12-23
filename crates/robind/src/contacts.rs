@@ -105,7 +105,7 @@ pub fn from_screen(sc: &Screen) -> Option<Seen> {
     match app {
         "Slack" => {
             let t = title?;
-            // "Prashant (DM) - Acme - Slack", "general (Channel) - Acme - Slack", "Slack | #general | Acme".
+            // "Siddarth (DM) - Acme - Slack", "general (Channel) - Acme - Slack", "Slack | #general | Acme".
             let head = match t.strip_prefix("Slack | ") {
                 Some(rest) => rest.split(" | ").next()?,
                 None => t.split(" - ").next()?,
@@ -124,7 +124,7 @@ pub fn from_screen(sc: &Screen) -> Option<Seen> {
             seen(plain(name)?, kind)
         }
         "Microsoft Teams" | "Microsoft Teams (work or school)" | "Microsoft Teams classic" => {
-            // "Chat | Prashant | Microsoft Teams", "Chat | Prashant | Acme | Microsoft Teams".
+            // "Chat | Siddarth | Microsoft Teams", "Chat | Siddarth | Acme | Microsoft Teams".
             let parts: Vec<&str> = title?.split(" | ").collect();
             match parts.as_slice() {
                 ["Chat", name, .., last] if last.starts_with("Microsoft Teams") => seen(plain(name)?, Kind::Person),
@@ -421,7 +421,7 @@ impl Contacts {
         })
     }
 
-    /// Every remembered name, normalised (for the engine: "open Prashant" is a chat, not an app).
+    /// Every remembered name, normalised (for the engine: "open Siddarth" is a chat, not an app).
     pub fn names(&self) -> Vec<String> {
         let mut n: Vec<String> = self.rows.keys().map(|(n, _)| n.clone()).chain(self.known.iter().cloned()).collect();
         n.sort();
@@ -470,7 +470,7 @@ impl Contacts {
     }
 
     /// When the user last talked with one of `names` (normalised), for the history card about `shown`: "Last talked
-    /// 2026-12-21 in Slack.", with the conversation's own name when it is another ("Last talked with Akshay ...").
+    /// 2026-12-21 in Slack.", with the conversation's own name when it is another ("Last talked with Nikhil ...").
     pub fn last_talked(&self, names: &[String], shown: &str) -> Option<String> {
         let r = self.rows_of(names).max_by_key(|r| r.last_seen)?;
         let with = if normalize(&r.name) == normalize(shown) { String::new() } else { format!(" with {}", crate::history::one_line(&r.name, MAX_NAME)) };
@@ -482,7 +482,7 @@ impl Contacts {
         self.rows_of(names).next().map(|r| r.name.clone())
     }
 
-    /// Where `names` (normalised) were seen, for the forget card of `shown`: "seen in Slack as Akshay and WhatsApp".
+    /// Where `names` (normalised) were seen, for the forget card of `shown`: "seen in Slack as Nikhil and WhatsApp".
     pub fn seen_in(&self, names: &[String], shown: &str) -> Option<String> {
         let at: Vec<String> = self
             .rows_of(names)
@@ -516,7 +516,7 @@ impl Contacts {
     }
 }
 
-/// "Robin, forget Prashant": the name (normalised), not "forget my progress on …" nor "forget it".
+/// "Robin, forget Siddarth": the name (normalised), not "forget my progress on …" nor "forget it".
 pub fn forget_cmd(cmd: &str) -> Option<String> {
     let rest = cmd.strip_prefix("forget ")?.trim();
     let rest = rest.strip_prefix("about ").unwrap_or(rest).trim();
@@ -537,13 +537,13 @@ mod tests {
     #[test]
     fn names_come_from_titles_and_the_selected_row_only() {
         let s = |app: &str, t: &str| from_screen(&shot(app, t));
-        assert_eq!(s("Slack", "Prashant (DM) - Acme - Slack"), Some(Seen { name: "Prashant".into(), kind: Kind::Person, app: "Slack".into() }));
-        assert_eq!(s("Slack", "tako-mexican (Channel) - Acme - Slack").map(|x| (x.name, x.kind)), Some(("tako-mexican".into(), Kind::Channel)));
+        assert_eq!(s("Slack", "Siddarth (DM) - Acme - Slack"), Some(Seen { name: "Siddarth".into(), kind: Kind::Person, app: "Slack".into() }));
+        assert_eq!(s("Slack", "nori-kitchen (Channel) - Acme - Slack").map(|x| (x.name, x.kind)), Some(("nori-kitchen".into(), Kind::Channel)));
         assert_eq!(s("Slack", "Slack | #general | Acme").map(|x| x.kind), Some(Kind::Channel));
         assert_eq!(s("Slack", "Activity - Acme - Slack"), None);
-        assert_eq!(s("Microsoft Teams", "Chat | Prashant | Microsoft Teams").map(|x| x.name), Some("Prashant".into()));
+        assert_eq!(s("Microsoft Teams", "Chat | Siddarth | Microsoft Teams").map(|x| x.name), Some("Siddarth".into()));
         assert_eq!(s("Mail", "Inbox – 3 messages"), None, "mail is never read");
-        assert_eq!(s("Safari", "Prashant (DM) - Acme - Slack"), None);
+        assert_eq!(s("Safari", "Siddarth (DM) - Acme - Slack"), None);
         assert_eq!(s("Slack", "Asha, Kunal (DM) - Acme - Slack").map(|x| (x.name, x.kind)), Some(("Asha, Kunal".into(), Kind::Group)));
         assert_eq!(s("Slack", "Are you coming tonight? I booked it (DM) - Acme - Slack"), None, "group names pass the plain-name check");
         // WhatsApp: the selected row in the sidebar, only its first part, and never a message-like label.
@@ -551,10 +551,10 @@ mod tests {
         let mut w = shot("WhatsApp", "WhatsApp");
         w.window_frame = Some(crate::look::Rect { x: 0.0, y: 0.0, w: 1000.0, h: 800.0 });
         w.elements = vec![
-            Element { id: "e1".into(), role: "AXRow".into(), label: "Tako Mexican, Prashant: see you at 7, 10:32".into(), selected: true, frame: frame(0.0, 300.0), ..Default::default() },
+            Element { id: "e1".into(), role: "AXRow".into(), label: "Nori Kitchen, Siddarth: see you at 7, 10:32".into(), selected: true, frame: frame(0.0, 300.0), ..Default::default() },
             Element { id: "e2".into(), role: "AXRow".into(), label: "Mom".into(), frame: frame(0.0, 300.0), ..Default::default() },
         ];
-        assert_eq!(from_screen(&w).map(|x| x.name), Some("Tako Mexican".into()));
+        assert_eq!(from_screen(&w).map(|x| x.name), Some("Nori Kitchen".into()));
         w.elements[0].label = "Are you coming tonight? I booked the table at 7".into();
         assert_eq!(from_screen(&w), None);
         // A selected message in the chat area: not a name, however plain it looks.
@@ -582,11 +582,11 @@ mod tests {
         let dir = d.path().join("history");
         let t0 = 1_766_300_000_000.0;
         let mut c = Contacts::open(dir.clone());
-        c.record(t0, &seen("Prashant", "Slack")).unwrap();
-        c.record(t0 + 5_000.0, &seen("Prashant", "Slack")).unwrap();
-        c.record(t0 + 6_000.0, &seen("prashant", "Slack")).unwrap();
-        c.record(t0 + DAY, &seen("Prashant", "Slack")).unwrap();
-        c.record(t0 + DAY + 1.0, &seen("Prashant", "WhatsApp")).unwrap();
+        c.record(t0, &seen("Siddarth", "Slack")).unwrap();
+        c.record(t0 + 5_000.0, &seen("Siddarth", "Slack")).unwrap();
+        c.record(t0 + 6_000.0, &seen("siddarth", "Slack")).unwrap();
+        c.record(t0 + DAY, &seen("Siddarth", "Slack")).unwrap();
+        c.record(t0 + DAY + 1.0, &seen("Siddarth", "WhatsApp")).unwrap();
         // One line per name, app and day.
         let lines = fs::read_to_string(dir.join("interactions.jsonl")).unwrap();
         assert_eq!(lines.lines().count(), 3);
@@ -594,12 +594,12 @@ mod tests {
         // A new instance (a restart) reads it back.
         let c2 = Contacts::open(dir.clone());
         assert_eq!(c2.len(), 2);
-        let l = c2.lookup("open Prashant chat");
+        let l = c2.lookup("open Siddarth chat");
         assert_eq!(l.len(), 2);
-        assert!(l[0].starts_with("Prashant (person) in Slack") && l[0].contains("on 2 days"), "{l:?}");
-        assert!(c2.names().contains(&"prashant".to_string()));
+        assert!(l[0].starts_with("Siddarth (person) in Slack") && l[0].contains("on 2 days"), "{l:?}");
+        assert!(c2.names().contains(&"siddarth".to_string()));
         let last = date(local(((t0 + DAY) / 1000.0) as i64));
-        assert_eq!(c2.last_talked(&["prashant".into()], "Prashant"), Some(format!("Last talked {last} in WhatsApp.")));
+        assert_eq!(c2.last_talked(&["siddarth".into()], "Siddarth"), Some(format!("Last talked {last} in WhatsApp.")));
         assert_eq!(c2.last_talked(&["kunal".into()], "Kunal"), None);
         // A chat between local and UTC midnight is dated by the local day.
         let off = crate::proactive::local_offset_secs(1_766_275_200);
@@ -619,7 +619,7 @@ mod tests {
         let dir = d.path().join("h");
         let t0 = 1_766_300_000_000.0;
         let mut c = Contacts::open(dir.clone());
-        c.record(t0, &seen("Prashant", "Slack")).unwrap();
+        c.record(t0, &seen("Siddarth", "Slack")).unwrap();
         let g: Value = serde_json::from_str(&fs::read_to_string(dir.join("contacts.json")).unwrap()).unwrap();
         assert_eq!(g["meta"]["contract"], "ontology-anything-property-graph");
         assert_eq!(g["relations"][0]["type"], "TALKED_WITH");
@@ -643,24 +643,24 @@ mod tests {
         let dir = d.path().join("h");
         let t0 = 1_766_300_000_000.0;
         let mut c = Contacts::open(dir.clone());
-        c.record(t0, &seen("Prashant", "Slack")).unwrap();
-        c.record(t0 + DAY, &seen("Prashant", "WhatsApp")).unwrap();
+        c.record(t0, &seen("Siddarth", "Slack")).unwrap();
+        c.record(t0 + DAY, &seen("Siddarth", "WhatsApp")).unwrap();
         c.record(t0 + DAY, &seen("Kunal", "Slack")).unwrap();
-        let p = ["prashant".to_string()];
-        assert_eq!(c.seen_in(&p, "Prashant").as_deref(), Some("seen in Slack and WhatsApp"));
+        let p = ["siddarth".to_string()];
+        assert_eq!(c.seen_in(&p, "Siddarth").as_deref(), Some("seen in Slack and WhatsApp"));
         assert_eq!(c.forget(t0 + DAY + 1.0, &p).unwrap(), 2);
         let jl = fs::read_to_string(dir.join("interactions.jsonl")).unwrap();
         let cj = fs::read_to_string(dir.join("contacts.json")).unwrap();
-        assert!(!jl.contains("Prashant") && !cj.contains("Prashant") && jl.contains("Kunal") && cj.contains("Kunal"));
+        assert!(!jl.contains("Siddarth") && !cj.contains("Siddarth") && jl.contains("Kunal") && cj.contains("Kunal"));
         assert!(!Contacts::open(dir.clone()).names().contains(&p[0]), "gone after a restart too");
-        assert_eq!(forget_cmd("forget prashant").as_deref(), Some("prashant"));
+        assert_eq!(forget_cmd("forget siddarth").as_deref(), Some("siddarth"));
         // Seen again, now and after a restart, he stays forgotten.
-        c.record(t0 + 2.0 * DAY, &seen("Prashant", "Slack")).unwrap();
+        c.record(t0 + 2.0 * DAY, &seen("Siddarth", "Slack")).unwrap();
         let mut c = Contacts::open(dir.clone());
-        c.record(t0 + 2.0 * DAY, &seen("Prashant", "Slack")).unwrap();
+        c.record(t0 + 2.0 * DAY, &seen("Siddarth", "Slack")).unwrap();
         c.flush(t0 + 2.0 * DAY, true).unwrap();
         assert_eq!(c.names(), vec!["kunal"]);
-        assert!(!fs::read_to_string(dir.join("interactions.jsonl")).unwrap().contains("Prashant"));
+        assert!(!fs::read_to_string(dir.join("interactions.jsonl")).unwrap().contains("Siddarth"));
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(fs::metadata(dir.join("forgotten.json")).unwrap().permissions().mode() & 0o777, 0o600);
         // An eval run records nothing.
@@ -675,23 +675,23 @@ mod tests {
         let d = tmp();
         let dir = d.path().join("h");
         let mut c = Contacts::open(dir.clone());
-        c.record(DAY, &seen("Prashant", "Slack")).unwrap();
+        c.record(DAY, &seen("Siddarth", "Slack")).unwrap();
         c.record(DAY, &seen("Kunal", "Slack")).unwrap();
-        c.forget(DAY, &["prashant".into()]).unwrap();
+        c.forget(DAY, &["siddarth".into()]).unwrap();
         // A hand edit leaves a comma, and robind restarts.
-        fs::write(dir.join("forgotten.json"), r#"["prashant",]"#).unwrap();
+        fs::write(dir.join("forgotten.json"), r#"["siddarth",]"#).unwrap();
         let mut c = Contacts::open(dir.clone());
-        c.record(2.0 * DAY, &seen("Prashant", "Slack")).unwrap();
+        c.record(2.0 * DAY, &seen("Siddarth", "Slack")).unwrap();
         c.record(2.0 * DAY, &seen("Asha", "Slack")).unwrap();
         c.flush(2.0 * DAY, true).unwrap();
-        assert!(c.names().is_empty() && c.lookup("open prashant").is_empty());
+        assert!(c.names().is_empty() && c.lookup("open siddarth").is_empty());
         for f in ["interactions.jsonl", "contacts.json"] {
             let t = fs::read_to_string(dir.join(f)).unwrap();
-            assert!(!t.contains("Prashant") && !t.contains("Asha") && t.contains("Kunal"), "{f}: {t}");
+            assert!(!t.contains("Siddarth") && !t.contains("Asha") && t.contains("Kunal"), "{f}: {t}");
         }
         // Repaired: the next sighting loads what is stored, without a restart.
-        fs::write(dir.join("forgotten.json"), r#"["prashant"]"#).unwrap();
-        c.record(3.0 * DAY, &seen("Prashant", "Slack")).unwrap();
+        fs::write(dir.join("forgotten.json"), r#"["siddarth"]"#).unwrap();
+        c.record(3.0 * DAY, &seen("Siddarth", "Slack")).unwrap();
         assert_eq!(c.names(), vec!["kunal"]);
         c.record(3.0 * DAY, &seen("Asha", "Slack")).unwrap();
         assert_eq!(c.names(), vec!["asha", "kunal"]);
@@ -702,30 +702,30 @@ mod tests {
         let d = tmp();
         let dir = d.path().join("h");
         let mut c = Contacts::open(dir.clone());
-        c.record(DAY, &seen("Prashant", "Slack")).unwrap();
+        c.record(DAY, &seen("Siddarth", "Slack")).unwrap();
         c.record(DAY, &seen("Kunal", "Slack")).unwrap();
         c.flush(DAY, true).unwrap();
         let clean = || ["interactions.jsonl", "contacts.json"].iter().all(|f| {
             let t = fs::read_to_string(dir.join(f)).unwrap();
-            !t.contains("Prashant") && t.contains("Kunal")
+            !t.contains("Siddarth") && t.contains("Kunal")
         });
         // The rewrite fails (a folder is in the way of its temporary file): he can be forgotten again.
         let block = dir.join(".interactions.jsonl.tmp");
         fs::create_dir(&block).unwrap();
-        let p = ["prashant".to_string()];
+        let p = ["siddarth".to_string()];
         assert!(c.forget(DAY, &p).is_err());
-        assert!(c.seen_in(&p, "Prashant").is_some() && !clean());
+        assert!(c.seen_in(&p, "Siddarth").is_some() && !clean());
         // Restarted while it still fails: not known, and still tried again.
         let mut c2 = Contacts::open(dir.clone());
         assert_eq!(c2.names(), vec!["kunal"]);
-        assert!(c2.record(DAY, &seen("Prashant", "Slack")).is_err() && !clean());
+        assert!(c2.record(DAY, &seen("Siddarth", "Slack")).is_err() && !clean());
         fs::remove_dir(&block).unwrap();
-        c2.record(DAY, &seen("Prashant", "Slack")).unwrap();
+        c2.record(DAY, &seen("Siddarth", "Slack")).unwrap();
         assert!(clean());
         // A start alone cleans both files.
         c.forgotten = Some(vec![]);
         c.sweep = false;
-        c.record(3.0 * DAY, &seen("Prashant", "Slack")).unwrap();
+        c.record(3.0 * DAY, &seen("Siddarth", "Slack")).unwrap();
         c.flush(3.0 * DAY, true).unwrap();
         assert!(!clean());
         Contacts::open(dir.clone());
@@ -737,13 +737,13 @@ mod tests {
         let d = tmp();
         let dir = d.path().join("h");
         let mut c = Contacts::open(dir.clone());
-        c.record(DAY, &seen("Prashant", "Slack")).unwrap();
+        c.record(DAY, &seen("Siddarth", "Slack")).unwrap();
         c.record(DAY, &seen("Kunal", "Slack")).unwrap();
         let mut f = fs::OpenOptions::new().append(true).open(dir.join("interactions.jsonl")).unwrap();
         f.write_all(b"{\"t\":1,\"name\":\"Zo\xc3").unwrap();
         let mut c = Contacts::open(dir.clone());
         assert_eq!(c.len(), 2, "the whole lines are read");
-        assert_eq!(c.forget(DAY, &["prashant".into()]).unwrap(), 1);
+        assert_eq!(c.forget(DAY, &["siddarth".into()]).unwrap(), 1);
         let t = fs::read_to_string(dir.join("interactions.jsonl")).unwrap();
         assert!(t.contains("Kunal") && t.lines().count() == 1, "{t}");
     }

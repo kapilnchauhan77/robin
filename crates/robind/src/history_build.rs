@@ -1295,7 +1295,7 @@ mod tests {
 
     #[test]
     fn links_unwrap_and_lines_stay() {
-        assert_eq!(unwrap_links("see [[People/Asha Rao|Asha]] and [[Procys]]\n![[pic.png]] [[Note#Part]]"), "see Asha and Procys\npic.png Note");
+        assert_eq!(unwrap_links("see [[People/Asha Rao|Asha]] and [[Norvex]]\n![[pic.png]] [[Note#Part]]"), "see Asha and Norvex\npic.png Note");
         assert_eq!(unwrap_links("a [[broken\nlink]] b"), "a [[broken\nlink]] b");
         assert_eq!(line_of("# T\n\nAsha", 5), 3);
     }
@@ -1343,7 +1343,7 @@ mod tests {
     fn a_failed_note_keeps_its_last_result() {
         let d = tempfile::tempdir().unwrap();
         let cache = d.path().join("cache");
-        let mut ok = |n: &[(String, String)]| n.iter().map(|(r, _)| (r.clone(), Ok(onto(&[("Person", "Asha Rao"), ("Organisation", "Procys")])))).collect();
+        let mut ok = |n: &[(String, String)]| n.iter().map(|(r, _)| (r.clone(), Ok(onto(&[("Person", "Asha Rao"), ("Organisation", "Norvex")])))).collect();
         incremental(&cache, "notes", "obsidian/", Some(vec![("a.md".into(), "v1".into())]), &[], "s", &mut ok).unwrap();
         let mut bad = |n: &[(String, String)]| n.iter().map(|(r, _)| (r.clone(), Err("codex_limit".to_string()))).collect();
         let (parts, st) = incremental(&cache, "notes", "obsidian/", Some(vec![("a.md".into(), "v2".into())]), &[], "s", &mut bad).unwrap();
@@ -1457,20 +1457,20 @@ mod tests {
         };
         let mut part = Part::default();
         part.graph.entities = vec![
-            p("1", "Akshay Rao", &["Akshay", "akshay@procys.com"], None),
-            p("2", "Akshay Kumar", &["Akshay"], None),
+            p("1", "Nikhil Sen", &["Nikhil", "nikhil@norvex.com"], None),
+            p("2", "Nikhil Kumar", &["Nikhil"], None),
             p("3", "Sourav Dey", &["Souravdey777"], None),
             p("4", "Souravdey777", &[], None),
             p("5", "Your Name", &[], Some("a@x.com")),
             p("6", "Your Name", &[], Some("b@y.com")),
-            p("7", "A. Rao", &["akshay@procys.com"], None),
-            p("8", "Akshay Rao", &[], None),
+            p("7", "A. Rao", &["nikhil@norvex.com"], None),
+            p("8", "Nikhil Sen", &[], None),
         ];
         let (g, _) = combine(vec![part]);
         let names: Vec<&str> = g.entities.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(g.entities.len(), 6, "{names:?}: only the full name and the address joined");
         assert_eq!(names.iter().filter(|n| **n == "Your Name").count(), 2);
-        assert!(names.contains(&"Akshay Kumar") && names.contains(&"Souravdey777"));
+        assert!(names.contains(&"Nikhil Kumar") && names.contains(&"Souravdey777"));
         let (e, _) = git_authors("r", "Your Name\tyou@example.com\t2026-12-01\nroot\troot@host\t2026-12-02\n");
         assert!(e.is_empty(), "placeholder authors are left out");
     }
@@ -1556,7 +1556,7 @@ mod tests {
              create table Calendar (title text); create table Location (title text);
              create table CalendarItem (summary text, start_date real, calendar_id integer, location_id integer);
              insert into Calendar (rowid, title) values (1, 'Work'), (2, 'Indian Holidays');
-             insert into Location (rowid, title) values (1, 'Procys office');",
+             insert into Location (rowid, title) values (1, 'Norvex office');",
         )
         .unwrap();
         // 2026-12-21 20:00 UTC is 2026-12-22 01:30 in India: still uncheckpointed, so only in the log.
@@ -1577,7 +1577,7 @@ mod tests {
         let p = calendar_part(&src.join("Calendar.sqlitedb"), &d.path().join("tmp"), ist).unwrap();
         let ev: Vec<(&str, Option<&str>)> = p.graph.entities.iter().filter(|e| e.kind == "Event").map(|e| (e.name.as_str(), e.properties.get("date").and_then(Value::as_str))).collect();
         assert_eq!(ev, vec![("Planning", Some("2026-12-22"))], "holidays skipped, the local date");
-        assert!(p.graph.entities.iter().any(|e| e.kind == "Place" && e.name == "Procys office"));
+        assert!(p.graph.entities.iter().any(|e| e.kind == "Place" && e.name == "Norvex office"));
         assert_eq!(fs::read(src.join("Calendar.sqlitedb-shm")).unwrap(), newer_shm, "the source is never touched");
     }
 
@@ -1628,7 +1628,7 @@ mod tests {
         p.properties = props(json!({"email": "kc@home.com", "role": "MD"}));
         p.aliases = vec!["K@y.com".into()];
         card.graph.entities.push(p);
-        let notes = oa_part("obsidian/a.md", "# A\n\nKapil Chauhan works at Procys", &onto(&[("Person", "Kapil Chauhan"), ("Organisation", "Procys")]));
+        let notes = oa_part("obsidian/a.md", "# A\n\nKapil Chauhan works at Norvex", &onto(&[("Person", "Kapil Chauhan"), ("Organisation", "Norvex")]));
         // The same author in a second repo: the same id twice in one part.
         let (e2, r2) = git_authors("notchling", "Kapil Chauhan\tk@y.com\t2026-12-18\n");
         gitp.graph.entities.extend(e2);
@@ -1706,7 +1706,7 @@ mod tests {
         let paths = Paths::for_home(d.path());
         let cfg = Config { vault: d.path().join("vault"), repos: d.path().join("repos"), hex_model: false, me: Me::default() };
         history::private_dir(&paths.out).unwrap();
-        fs::write(paths.out.join("forgotten.json"), r#"["akshay rao""#).unwrap();
+        fs::write(paths.out.join("forgotten.json"), r#"["nikhil sen""#).unwrap();
         // It stops before it reads a source.
         assert_eq!(refresh(&paths, &cfg, &mut |_| unreachable!()).unwrap_err(), "forgotten:UnexpectedEof");
         assert!(!paths.out.join("graph.json").exists());

@@ -2093,17 +2093,17 @@ mod tests {
         let q = |j: &Job| j.stdin.clone().unwrap_or_default();
         let mut a = Agents::new(PathBuf::from("/h"));
         // Two questions in a row: each card's hand-off carries the facts set with it.
-        a.set_history(block("Asha works at Procys"));
+        a.set_history(block("Asha works at Norvex"));
         let o1 = a.on_hook(0.0, Hook::Ask { agent: None, question: "how is Asha's project going".into() }, FREE);
         let c1 = a.on_scanned(10.0, scan_id(&o1), vec![], None, FREE);
         a.set_history(block("Ravi works at Acme"));
         let o2 = a.on_hook(20.0, Hook::Status, FREE);
         let job = run_of(&a.on_choice(30.0, &card_id(&c1), pick(0), FREE));
-        assert!(q(&job).contains("Asha works at Procys") && !q(&job).contains("Ravi"), "{}", q(&job));
+        assert!(q(&job).contains("Asha works at Norvex") && !q(&job).contains("Ravi"), "{}", q(&job));
         a.cancelled(&job.id);
         drop(o2);
         // A cancelled card drops its facts: a later research job has none.
-        a.set_history(block("Asha works at Procys"));
+        a.set_history(block("Asha works at Norvex"));
         let o = a.on_hook(40.0, Hook::Ask { agent: None, question: "what did Asha ship".into() }, FREE);
         let c = a.on_scanned(50.0, scan_id(&o), vec![], None, FREE);
         a.on_choice(60.0, &card_id(&c), no(), FREE);
@@ -2119,11 +2119,11 @@ mod tests {
             a.cancelled(&job.id);
             q(&job)
         };
-        a.set_history(block("Asha works at Procys"));
+        a.set_history(block("Asha works at Norvex"));
         a.on_hook(90.0, Hook::DocAsk { doc: "rcm guide".into(), question: "what does it say".into() }, FREE);
         let asked = ask_bare(&mut a, 100.0);
         assert!(!asked.contains("user_history"), "{asked}");
-        a.set_history(block("Asha works at Procys"));
+        a.set_history(block("Asha works at Norvex"));
         let o = a.research(120.0, "best vector database".into());
         let job = run_of(&a.on_scanned(130.0, scan_id(&o), vec![], None, FREE));
         assert!(!q(&job).contains("user_history"), "{}", q(&job));

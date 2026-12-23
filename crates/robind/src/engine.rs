@@ -67,7 +67,7 @@ pub enum Out {
     /// A timeline row for memory (P5): `kind` (`action`, `task`), `app` (an action kind or outcome) and a hash.
     /// Never raw text.
     Timeline { kind: &'static str, app: String, detail_hash: String },
-    /// "Robin, forget Prashant": the name as said, for a confirmation card (contacts.rs).
+    /// "Robin, forget Siddarth": the name as said, for a confirmation card (contacts.rs).
     ForgetContact { name: String },
     /// "Robin, what do you know about X?" / "refresh my history" (history.rs).
     History(crate::history::Hook),
@@ -174,7 +174,7 @@ pub struct Engine {
     jobs_on: bool,
     /// The user's project folder names (normalised), for "how does <name> work".
     projects: Vec<String>,
-    /// People and chats the user talks with (contacts.rs), normalised: "open Prashant" is a chat, not an app.
+    /// People and chats the user talks with (contacts.rs), normalised: "open Siddarth" is a chat, not an app.
     known_names: Vec<String>,
     /// Names in the history graph (history.rs), normalised: "Robin, who is X" asks it only for these.
     history_names: Vec<String>,
@@ -864,7 +864,7 @@ impl Engine {
                 Some(_) if grammar::parse(&cmd).and_then(|p| grammar::resolve(&p, &mut self.index)).is_some() => None,
                 g => g,
             };
-            // "Robin, open the Tako Mexican chat", "Robin, open Prashant": not an app, so a task finds it (G1). Only a
+            // "Robin, open the Nori Kitchen chat", "Robin, open Siddarth": not an app, so a task finds it (G1). Only a
             // target that names a chat, a remembered person or chat, or any name while a chat app is in front, words
             // that describe a thing ("open a new tab"), or a second order ("open Slack and message Dana"); "open
             // Frobnicator" elsewhere keeps the "No app called" card. A loose app match gives way only to a remembered name.
@@ -1046,7 +1046,7 @@ impl Engine {
                 return out;
             }
         }
-        // "Robin, forget Prashant" (G2): the remembered conversations with that name, after a click-only card.
+        // "Robin, forget Siddarth" (G2): the remembered conversations with that name, after a click-only card.
         if t.is_final && !u.acted && !u.about_robin && !self.drawing && self.teach == crate::teach::Mode::Idle && wake_rest.is_some() {
             if let Some(name) = wake_rest.as_deref().and_then(crate::contacts::forget_cmd) {
                 u.acted = true;
@@ -1061,7 +1061,7 @@ impl Engine {
         // History (history.rs): "Robin, what do you know about X", "who is X" (a known name only), "refresh my history".
         // Never while a task waits for an OK or an answer.
         let hands_free = !matches!(self.hands, crate::hands::Mode::Waiting | crate::hands::Mode::Asking);
-        // In the follow-up window after an answer the name is not needed ("who is Akshay Rao?" right after a card),
+        // In the follow-up window after an answer the name is not needed ("who is Nikhil Sen?" right after a card),
         // as for Look's follow-up questions.
         let follow_cmd = (wake_rest.is_none() && (u.follow_ok || u.wake_follow)).then(|| norm.clone());
         if t.is_final && !u.acted && !u.about_robin && !self.drawing && self.teach == crate::teach::Mode::Idle && hands_free
@@ -2307,10 +2307,10 @@ mod tests {
     #[test]
     fn forget_a_name_asks_the_daemon_and_nothing_else_acts() {
         let mut e = eng();
-        let o = e.on_transcript(0.0, &tr(1, "Robin, forget Prashant.", true, Some(0.0), 0.0));
-        assert!(o.iter().any(|x| matches!(x, Out::ForgetContact { name } if name == "Prashant")), "{o:?}");
+        let o = e.on_transcript(0.0, &tr(1, "Robin, forget Siddarth.", true, Some(0.0), 0.0));
+        assert!(o.iter().any(|x| matches!(x, Out::ForgetContact { name } if name == "Siddarth")), "{o:?}");
         assert!(o.iter().all(|x| !matches!(x, Out::Hands(_) | Out::Look(_) | Out::Teach(_))));
-        assert!(audits(&o).iter().all(|v| !v.to_string().to_lowercase().contains("prashant")), "no names in audit");
+        assert!(audits(&o).iter().all(|v| !v.to_string().to_lowercase().contains("siddarth")), "no names in audit");
         let o = e.on_transcript(1000.0, &tr(2, "Robin, forget my progress on Rust.", true, Some(1000.0), 1000.0));
         assert!(!o.iter().any(|x| matches!(x, Out::ForgetContact { .. })));
     }
@@ -2320,13 +2320,13 @@ mod tests {
         use crate::history::Hook as HH;
         let hist = |o: &[Out]| o.iter().find_map(|x| if let Out::History(h) = x { Some(h.clone()) } else { None });
         let mut e = eng();
-        e.set_history_names(vec!["akshay rao".into()]);
-        let o = e.on_transcript(0.0, &tr(1, "Robin, what do you know about Akshay Rao?", true, Some(0.0), 0.0));
-        assert_eq!(hist(&o), Some(HH::Ask { name: "Akshay Rao".into() }), "{o:?}");
+        e.set_history_names(vec!["nikhil sen".into()]);
+        let o = e.on_transcript(0.0, &tr(1, "Robin, what do you know about Nikhil Sen?", true, Some(0.0), 0.0));
+        assert_eq!(hist(&o), Some(HH::Ask { name: "Nikhil Sen".into() }), "{o:?}");
         assert!(o.iter().all(|x| !matches!(x, Out::Hands(_) | Out::Look(_))));
-        assert!(audits(&o).iter().all(|v| !v.to_string().to_lowercase().contains("akshay")), "no names in audit");
-        let o = e.on_transcript(1000.0, &tr(2, "Robin, who is Akshay?", true, Some(1000.0), 1000.0));
-        assert_eq!(hist(&o), Some(HH::Ask { name: "Akshay".into() }));
+        assert!(audits(&o).iter().all(|v| !v.to_string().to_lowercase().contains("nikhil")), "no names in audit");
+        let o = e.on_transcript(1000.0, &tr(2, "Robin, who is Nikhil?", true, Some(1000.0), 1000.0));
+        assert_eq!(hist(&o), Some(HH::Ask { name: "Nikhil".into() }));
         let o = e.on_transcript(2000.0, &tr(3, "Robin, refresh my history.", true, Some(2000.0), 2000.0));
         assert_eq!(hist(&o), Some(HH::Refresh));
         // An unknown name and "who is this" stay questions about the screen; no wake word, nothing.
@@ -2334,15 +2334,15 @@ mod tests {
         assert_eq!(hist(&o), None);
         let o = e.on_transcript(4000.0, &tr(5, "Robin, who is calling?", true, Some(4000.0), 4000.0));
         assert_eq!(hist(&o), None);
-        let o = e.on_transcript(60_000.0, &tr(6, "what do you know about Akshay Rao", true, Some(60_000.0), 60_000.0));
+        let o = e.on_transcript(60_000.0, &tr(6, "what do you know about Nikhil Sen", true, Some(60_000.0), 60_000.0));
         assert_eq!(hist(&o), None);
         // A name neither the graph nor contacts knows is a question for Look; one contacts knows is history's.
         let o = e.on_transcript(70_000.0, &tr(7, "Robin, what do you know about quantum computing?", true, Some(70_000.0), 70_000.0));
         assert_eq!(hist(&o), None);
         assert!(o.iter().any(|x| matches!(x, Out::Look(_))), "{o:?}");
-        e.set_known_names(vec!["prashant".into()]);
-        let o = e.on_transcript(80_000.0, &tr(8, "Robin, what do you know about Prashant?", true, Some(80_000.0), 80_000.0));
-        assert_eq!(hist(&o), Some(HH::Ask { name: "Prashant".into() }));
+        e.set_known_names(vec!["siddarth".into()]);
+        let o = e.on_transcript(80_000.0, &tr(8, "Robin, what do you know about Siddarth?", true, Some(80_000.0), 80_000.0));
+        assert_eq!(hist(&o), Some(HH::Ask { name: "Siddarth".into() }));
         // Beside main's hooks: a project tour and job status keep their words, a project's history is history's.
         e.set_project_names(vec!["notchling".into()]);
         e.set_history_names(vec!["notchling".into()]);
@@ -2360,13 +2360,13 @@ mod tests {
         let o = e.on_transcript(130_000.0, &tr(13, "Robin, what do you know about Open Provider?", true, Some(130_000.0), 130_000.0));
         assert!(hist(&o).is_some(), "{o:?}");
         // Live order: a partial with a pause first (Look captures the screen early), then the final.
-        e.set_history_names(vec!["akshay rao".into()]);
-        let _ = e.on_transcript(140_000.0, &tr(14, "Robin who is Akshay", false, Some(140_000.0), 140_000.0));
-        let o = e.on_transcript(140_600.0, &tr(14, "Robin who is Akshay", true, Some(140_000.0), 140_600.0));
+        e.set_history_names(vec!["nikhil sen".into()]);
+        let _ = e.on_transcript(140_000.0, &tr(14, "Robin who is Nikhil", false, Some(140_000.0), 140_000.0));
+        let o = e.on_transcript(140_600.0, &tr(14, "Robin who is Nikhil", true, Some(140_000.0), 140_600.0));
         assert!(hist(&o).is_some(), "{o:?}");
         // Right after an answer card, without the name (the recogniser often drops the first word).
         e.follow.touch(150_000.0);
-        let o = e.on_transcript(151_000.0, &tr(15, "Who is Akshay Rao?", true, Some(151_000.0), 151_000.0));
+        let o = e.on_transcript(151_000.0, &tr(15, "Who is Nikhil Sen?", true, Some(151_000.0), 151_000.0));
         assert!(hist(&o).is_some(), "{o:?}");
     }
 
@@ -2424,7 +2424,7 @@ mod tests {
     #[test]
     fn open_a_chat_or_unknown_name_goes_to_a_task_not_nowhere() {
         // The live traces: each of these was dropped as no_app.
-        for (n, line) in ["Robin, open Tako Mexican chat.", "Robin, open Tako Mexican na group chat.", "Robin open Prashant chat.", "Robin open his chat."].iter().enumerate() {
+        for (n, line) in ["Robin, open Nori Kitchen chat.", "Robin, open Nori Kitchen na group chat.", "Robin open Siddarth chat.", "Robin open his chat."].iter().enumerate() {
             let mut e = eng();
             let o = e.on_transcript(n as f64, &tr(1, line, true, Some(0.0), 0.0));
             assert!(actions(&o).is_empty(), "{line}");
@@ -2437,26 +2437,26 @@ mod tests {
         assert!(goal(&o).is_none());
         assert_eq!(last_presence(&o), (PresenceState::Error, Some("No app called Frobnicator".into())));
         let mut e = eng();
-        e.set_known_names(vec!["prashant".into()]);
-        assert_eq!(goal(&e.on_transcript(0.0, &tr(1, "Robin, open Prashant.", true, Some(0.0), 0.0))).as_deref(), Some("open Prashant"));
+        e.set_known_names(vec!["siddarth".into()]);
+        assert_eq!(goal(&e.on_transcript(0.0, &tr(1, "Robin, open Siddarth.", true, Some(0.0), 0.0))).as_deref(), Some("open Siddarth"));
         let mut e = eng();
         e.set_front_app(Some("Slack"));
         assert_eq!(goal(&e.on_transcript(0.0, &tr(1, "Robin, open Kunal.", true, Some(0.0), 0.0))).as_deref(), Some("open Kunal"));
         // The user's spelling is kept.
         let mut e = eng();
-        assert_eq!(goal(&e.on_transcript(0.0, &tr(1, "Robin, open Tako Mexican chat.", true, Some(0.0), 0.0))).as_deref(), Some("open Tako Mexican chat"));
-        // A known person: even a loose app match ("Tako" is a prefix of Tako Pay) does not take it; an exact app
+        assert_eq!(goal(&e.on_transcript(0.0, &tr(1, "Robin, open Nori Kitchen chat.", true, Some(0.0), 0.0))).as_deref(), Some("open Nori Kitchen chat"));
+        // A known person: even a loose app match ("Nori" is a prefix of Nori Pay) does not take it; an exact app
         // still opens at once.
         let apps = || AppIndex::from_entries(vec![
             AppEntry::new("/System/Applications/Calculator.app".into(), Some("com.apple.calculator")),
-            AppEntry::new("/Applications/Tako Pay.app".into(), None),
+            AppEntry::new("/Applications/Nori Pay.app".into(), None),
         ]);
         let mut e = Engine::new(apps());
-        assert_eq!(actions(&e.on_transcript(0.0, &tr(1, "Robin, open Tako.", true, Some(0.0), 0.0))).len(), 1, "unknown name: the app");
+        assert_eq!(actions(&e.on_transcript(0.0, &tr(1, "Robin, open Nori.", true, Some(0.0), 0.0))).len(), 1, "unknown name: the app");
         let mut e = Engine::new(apps());
-        e.set_known_names(vec!["tako mexican".into()]);
-        let o = e.on_transcript(0.0, &tr(1, "Robin, open Tako.", true, Some(0.0), 0.0));
-        assert!(actions(&o).is_empty() && goal(&o).as_deref() == Some("open Tako"), "{o:?}");
+        e.set_known_names(vec!["nori kitchen".into()]);
+        let o = e.on_transcript(0.0, &tr(1, "Robin, open Nori.", true, Some(0.0), 0.0));
+        assert!(actions(&o).is_empty() && goal(&o).as_deref() == Some("open Nori"), "{o:?}");
         let o = e.on_transcript(1000.0, &tr(2, "Robin, open Calculator.", true, Some(1000.0), 1000.0));
         assert_eq!(actions(&o).len(), 1);
         assert!(goal(&o).is_none());
@@ -3732,7 +3732,7 @@ mod tests {
         e.on_transcript(0.0, &tr(7, "Robin.", true, Some(0.0), 0.0));
         assert!(e.on_transcript(1500.0, &tr(8, "Quiet.", true, Some(1500.0), 1500.0)).contains(&Out::Voice(false)));
         assert_eq!(voice_cmd("talk to me"), Some(true));
-        assert_eq!(voice_cmd("talk to Prashant"), None);
+        assert_eq!(voice_cmd("talk to Siddarth"), None);
     }
 
     #[test]
@@ -3777,9 +3777,9 @@ mod tests {
             assert!(!states(&o).contains(&PresenceState::Error), "{line}: {o:?}");
         }
         // Nor does anything else that waits for the lesson to end: no screenshot instead.
-        for line in ["Robin, forget Prashant.", "Robin, who is Akshay Rao?", "Robin, refresh my history.", "Robin, what are my agents doing?", "Robin, ask ChatGPT what a monad is.", "Robin, tell the robin agent to run the tests.", "Robin, run this demo."] {
+        for line in ["Robin, forget Siddarth.", "Robin, who is Nikhil Sen?", "Robin, refresh my history.", "Robin, what are my agents doing?", "Robin, ask ChatGPT what a monad is.", "Robin, tell the robin agent to run the tests.", "Robin, run this demo."] {
             let mut e = paused();
-            e.set_history_names(vec!["akshay rao".into()]);
+            e.set_history_names(vec!["nikhil sen".into()]);
             let o = e.on_transcript(0.0, &tr(1, line, true, Some(0.0), 0.0));
             assert!(o.contains(&card(LESSON_PAUSED)) && looks(&o).is_empty(), "{line}: {o:?}");
         }
@@ -3928,11 +3928,11 @@ mod tests {
         assert!(!e.follow.is_open(59_000.0));
         // Not after three answers in a row without the wake word, until a named question.
         let mut e = eng();
-        e.set_history_names(vec!["prashant".into()]);
+        e.set_history_names(vec!["siddarth".into()]);
         e.talk_chain = 3;
         e.answer_spoken(50_000.0);
         assert!(!e.follow.is_open(50_100.0));
-        e.on_transcript(60_000.0, &tr(1, "Robin, who is Prashant?", true, Some(60_000.0), 60_000.0));
+        e.on_transcript(60_000.0, &tr(1, "Robin, who is Siddarth?", true, Some(60_000.0), 60_000.0));
         e.answer_spoken(64_000.0);
         assert!(e.follow.is_open(64_100.0));
     }

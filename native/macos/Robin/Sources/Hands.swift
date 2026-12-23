@@ -14,6 +14,8 @@ struct HOutcome: @unchecked Sendable {
 /// The app took the action but did not say so in time. robind counts it as unknown and never repeats it blindly.
 let appSilent = "the app did not answer: it may have worked"
 
+let ownInFront = "Robin's own settings are in front"
+
 struct KeyCombo { let code: CGKeyCode; let flags: CGEventFlags; let printable: Bool }
 
 /// Where each character is on a keyboard layout: "a" is another key on a French keyboard than on a US one, and Cmd with
@@ -125,6 +127,8 @@ final class Hands {
     private let actions: Actions
     private let store = ElementStore.shared
     private let source: CGEventSource?
+    /// The process of the app in front.
+    var frontPid: () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
 
     init(daemon: Daemon, actions: Actions) {
         self.daemon = daemon
@@ -177,6 +181,7 @@ final class Hands {
             }
         default: break
         }
+        try refuseOwn(kind, a)
         guard AXIsProcessTrusted() else { throw HErr("accessibility not allowed") }
         switch kind {
         case "press":
@@ -205,6 +210,30 @@ final class Hands {
             throw HErr("unknown kind")
         }
         return HOutcome(ok: true)
+    }
+
+    /// Robin must not change its own settings or answer its own cards.
+    private func refuseOwn(_ kind: String, _ a: [String: Any]) throws {
+        guard ["type", "key", "click", "scroll", "press", "focus", "set_value"].contains(kind) else { return }
+        var own = frontPid() == getpid()
+        // A panel of Robin's can have the keyboard while another app is in front (a lesson's answer field).
+        if kind == "type" || kind == "key" { own = own || NSApp?.keyWindow != nil }
+        let target = try? entry(a)
+        if let target {
+            var pid: pid_t = 0
+            AXUIElementGetPid(target.el, &pid)
+            own = own || pid == getpid()
+        }
+        // Click and scroll go to the window at a point, whatever app is in front.
+        if kind == "click", let x = a["x"] as? Double, let y = a["y"] as? Double { own = own || Hands.isOwn(at: CGPoint(x: x, y: y)) }
+        if kind == "scroll", let p = target.map(center) ?? CGEvent(source: nil)?.location { own = own || Hands.isOwn(at: p) }
+        if own { throw HErr(ownInFront) }
+    }
+
+    /// A click there would land in a window of Robin's. The ink and the mark let clicks through and do not count.
+    private static func isOwn(at p: CGPoint) -> Bool {
+        let n = NSWindow.windowNumber(at: Coords.toAppKit(CGRect(origin: p, size: .zero)).origin, belowWindowWithWindowNumber: 0)
+        return NSApp?.window(withWindowNumber: n) != nil
     }
 
     // MARK: elements
@@ -300,6 +329,8 @@ final class Hands {
         var chunk = ""
         func flush() { if !chunk.isEmpty { postKey(0, [], unicode: chunk); chunk = "" } }
         for ch in text {
+            // The settings window can come to the front while Robin types.
+            if chunk.isEmpty { try refuseOwn("type", [:]) }
             if ch.isNewline { flush(); postKey(36, br); try? await Task.sleep(nanoseconds: 5_000_000); continue }
             if ch == "\t" { flush(); postKey(48, []); continue }
             chunk.append(ch)

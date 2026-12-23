@@ -12,7 +12,8 @@ extension NSEvent {
 /// report), click, scroll, key. Always on, at most one report per 100 ms per kind. Only the kind and time leave this
 /// class: never a key code, character or position. Esc is reported as kind `esc`, unthrottled. Cmd-Z is reported as
 /// kind `key` with `key: "undo"`, unthrottled (the running user monitor counts undos). Of what goes to Robin's own
-/// windows (a lesson's answer field) only Esc is reported.
+/// panels (a lesson's answer field) only Esc is reported. Clicks and keys in the settings window count too: the user is
+/// here.
 @MainActor
 final class UserInputMonitor {
     private let daemon: Daemon
@@ -29,12 +30,20 @@ final class UserInputMonitor {
         monitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] e in
             MainActor.assumeIsolated { self?.handle(e) }
         }
-        // The global monitor sees no key sent to Robin itself. No press reaches both.
-        localMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
-            if UserInputMonitor.isUsersEsc(e) { MainActor.assumeIsolated { self?.sendEsc() } }
+        // The global monitor sees no event sent to Robin itself. No press reaches both.
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] e in
+            MainActor.assumeIsolated { self?.own(e) }
             return e
         }
         log("user input monitor \(monitor == nil ? "unavailable" : "on")")
+    }
+
+    /// An event of one of Robin's own windows.
+    func own(_ e: NSEvent) {
+        let settings = e.window?.isSettings == true
+        // With an approval card up, Esc in Settings must not refuse it or stop the task that waits for it.
+        if e.type == .keyDown, UserInputMonitor.isUsersEsc(e), !(settings && ChoiceCard.takesEsc) { return sendEsc() }
+        if settings && !e.isRobins { report(e.type == .keyDown ? "key" : "click") }
     }
 
     private func report(_ kind: String) {

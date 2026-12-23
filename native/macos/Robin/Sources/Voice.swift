@@ -8,23 +8,29 @@ import AVFoundation
 final class Voice: NSObject, AVSpeechSynthesizerDelegate {
     private let daemon: Daemon
     private let synth = AVSpeechSynthesizer()
-    private let voice: AVSpeechSynthesisVoice?
+    /// The identifier of the voice picked in Settings. nil: the best installed one.
+    var chosen: String?
     /// Test audio runs (--audio-file) say nothing aloud: every utterance counts as said at once.
     private let silent: Bool
-    /// Said or waiting, in order. An id leaves when it is reported to robind.
-    private var queue: [(id: String, utterance: AVSpeechUtterance)] = []
+    /// Said or waiting, in order. An id leaves when it is reported to robind. A sample has none.
+    private var queue: [(id: String?, utterance: AVSpeechUtterance)] = []
 
     init(daemon: Daemon, silent: Bool) {
         self.daemon = daemon
         self.silent = silent
-        self.voice = Voice.bestVoice()
         super.init()
         synth.delegate = self
     }
 
+    /// The voice for one sentence, looked up each time: voices are installed and removed while Robin runs. One that is gone
+    /// gives way to the best installed one.
+    nonisolated static func voice(_ identifier: String?) -> AVSpeechSynthesisVoice? {
+        identifier.flatMap { AVSpeechSynthesisVoice(identifier: $0) } ?? bestVoice()
+    }
+
     /// A premium or enhanced English voice when one is installed (the system language's first), else the system's
     /// voice for that language.
-    private static func bestVoice() -> AVSpeechSynthesisVoice? {
+    private nonisolated static func bestVoice() -> AVSpeechSynthesisVoice? {
         let current = AVSpeechSynthesisVoice.currentLanguageCode()
         let lang = current.hasPrefix("en") ? current : "en-US"
         let rank: (AVSpeechSynthesisVoice) -> Int = { v in
@@ -39,10 +45,19 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
     func speak(id: String, text: String) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if silent || t.isEmpty { log("speak \(id) skipped"); return reply(id, true) }
-        let u = AVSpeechUtterance(string: t)
-        u.voice = voice
-        queue.append((id, u))
         log("speak \(id) chars=\(t.count)")
+        say(id, t)
+    }
+
+    /// "Play sample" in Settings. Also with answers set to silent: the user asked for this one.
+    func playSample(_ text: String) {
+        if !silent { say(nil, text) }
+    }
+
+    private func say(_ id: String?, _ text: String) {
+        let u = AVSpeechUtterance(string: text)
+        u.voice = Voice.voice(chosen)
+        queue.append((id, u))
         synth.speak(u)
     }
 
@@ -57,7 +72,8 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
         for id in ids { reply(id, false) }
     }
 
-    private func reply(_ id: String, _ ok: Bool) {
+    private func reply(_ id: String?, _ ok: Bool) {
+        guard let id else { return }
         daemon.send(["type": "spoke", "id": id, "ok": ok])
     }
 

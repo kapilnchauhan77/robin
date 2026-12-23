@@ -3,10 +3,22 @@ import Foundation
 /// Parsed JSON handed from the read thread to the main queue; never mutated after creation.
 private struct MessageBox: @unchecked Sendable { let value: [String: Any]; init(_ v: [String: Any]) { value = v } }
 
+/// One call of `restartHelper`. `over` is used on the main queue only.
+private final class HelperRestart: @unchecked Sendable {
+    private let done: (Bool) -> Void
+    private var over = false
+    init(_ done: @escaping (Bool) -> Void) { self.done = done }
+    func finish(_ ok: Bool) {
+        DispatchQueue.main.async { [self] in if !over { over = true; done(ok) } }
+    }
+}
+
 /// Link to robind: spawns it, connects to its Unix socket, length-prefixed JSON both ways.
 final class Daemon: @unchecked Sendable {
     var onMessage: (([String: Any]) -> Void)?
     var onConnect: (() -> Void)?
+    /// The connection ended (main queue). `onConnect` follows when robind is back.
+    var onDisconnect: (() -> Void)?
     /// Every transcript message sent (any thread), for the live display in the presence mark.
     var onTranscriptSent: ((String) -> Void)?
     /// robind keeps failing to start: shown to the user (main queue).
@@ -24,6 +36,10 @@ final class Daemon: @unchecked Sendable {
     private var dropped = 0                   // frames dropped because the socket was down or the queue was full
     private var spawned = false               // this app starts robind (not --no-daemon)
     private var failures = 0                  // robind starts in a row that ended within 10 s (guarded by lock)
+    private var nextStart: DispatchWorkItem?  // the planned start of robind, while none runs (used on supervise)
+    private var restarting = false            // the next exit is one we asked for (used on supervise)
+    private var stopped: [HelperRestart] = [] // their robind is stopped, the next is not started yet (used on supervise)
+    private var started: [HelperRestart] = [] // the next connection is to the new robind (guarded by lock)
     private var speakingUntil = 0.0           // ms: Robin's voice is playing, or stopped less than 1500 ms ago (guarded by lock)
     private let supervise = DispatchQueue(label: "robin.daemon.supervise")
     /// robind writes its pid here once it holds the lock.
@@ -36,6 +52,30 @@ final class Daemon: @unchecked Sendable {
     }
 
     // MARK: process
+
+    /// Stops robind and starts it again at once. `done` (main queue) says whether the app is connected to the new one
+    /// within `timeout`. A start that comes later is still made and shows as a connection.
+    func restartHelper(timeout: TimeInterval = 15, done: @escaping (Bool) -> Void) {
+        let r = HelperRestart(done)
+        supervise.async { [self] in
+            lock.lock(); let running = process != nil, q = quitting; lock.unlock()
+            // Not ours to start (--no-daemon), or Robin is quitting.
+            guard !q, running || nextStart != nil else { return r.finish(false) }
+            stopped.append(r)
+            // Its exit starts the next one (daemonExited), so there are never two. While robind keeps failing none runs:
+            // then the planned start comes now.
+            if running { restarting = true; stopOtherDaemons(except: nil) } else { planStart(after: 0) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { r.finish(false) }
+    }
+
+    /// Runs on `supervise`. Takes the place of a start planned before.
+    private func planStart(after pause: TimeInterval) {
+        nextStart?.cancel()
+        let w = DispatchWorkItem { [self] in nextStart = nil; spawnDaemon() }
+        nextStart = w
+        supervise.asyncAfter(deadline: .now() + pause, execute: w)
+    }
 
     /// Runs on `supervise`.
     private func spawnDaemon() {
@@ -52,38 +92,47 @@ final class Daemon: @unchecked Sendable {
             // A test copy: its own socket, lock and audit next to each other.
             p.arguments = ["--socket", s, "--audit", (s as NSString).deletingLastPathComponent + "/audit.jsonl"]
         }
-        let started = Date()
+        let began = Date()
         p.terminationHandler = { [weak self] proc in
             guard let self else { return }
             let status = proc.terminationStatus
-            self.supervise.async { self.daemonExited(status: status, ran: Date().timeIntervalSince(started)) }
+            self.supervise.async { self.daemonExited(status: status, ran: Date().timeIntervalSince(began)) }
         }
-        do { try p.run(); lock.lock(); process = p; lock.unlock(); log("robind started pid \(p.processIdentifier)") }
+        // Before the start: the connection can come before `run` returns.
+        lock.lock(); started += stopped; lock.unlock()
+        stopped = []
+        do {
+            try p.run()
+            lock.lock(); process = p; lock.unlock()
+            log("robind started pid \(p.processIdentifier)")
+        }
         catch { log("robind spawn failed: \(error.localizedDescription)"); daemonExited(status: -1, ran: 0) }
     }
 
     /// Runs on `supervise`. Status 2: another robind holds the lock (an old one that outlived its app). It is stopped
-    /// and ours starts. Any exit is retried with a growing pause, and once a minute after 3 failures in a row.
+    /// and ours starts. Any exit is retried with a growing pause, and once a minute after 3 failures in a row. The exit
+    /// `restartHelper` asked for is no failure and needs no pause.
     private func daemonExited(status: Int32, ran: TimeInterval) {
         lock.lock()
         let q = quitting
         process = nil
         if ran >= 10 { failures = 0 }
-        failures += 1
+        if !restarting { failures += 1 }
         let n = failures
         lock.unlock()
         log("robind exited (\(status))")
         if q { return }
+        if restarting { restarting = false; planStart(after: 0); return }
         if n > 3 {
             // Keep trying slowly: a full disk or a stuck Keychain can clear on its own.
             log("robind keeps failing, next try in 60 s")
             DispatchQueue.main.async { self.onStuck?(Daemon.stuckText) }
-            supervise.asyncAfter(deadline: .now() + 60) { [self] in spawnDaemon() }
+            planStart(after: 60)
             return
         }
         if status == 2 { stopOtherDaemons(except: nil) }
         let pause = status == 2 ? 0.2 : pow(2.0, Double(n - 1))
-        supervise.asyncAfter(deadline: .now() + pause) { [self] in spawnDaemon() }
+        planStart(after: pause)
     }
 
     /// The robind holding this socket's lock, by the pid it wrote there, or by whoever has the file open (a robind
@@ -173,15 +222,17 @@ final class Daemon: @unchecked Sendable {
             let s = connectOnce()
             if s < 0 { Thread.sleep(forTimeInterval: backoff); backoff = min(backoff * 2, 2.0); continue }
             backoff = 0.1
-            lock.lock(); fd = s; lock.unlock()
+            lock.lock(); fd = s; let back = started; started = []; lock.unlock()
             log("connected")
             send(["type": "hello", "version": appVersion(), "pid": Int(getpid())])
             DispatchQueue.main.async { self.onConnect?() }
+            for r in back { r.finish(true) }
             readLoop(s)
             lock.lock(); if fd == s { fd = -1 }; lock.unlock()
             _ = Darwin.shutdown(s, SHUT_RDWR)
             writeLock.lock(); close(s); writeLock.unlock()
             log("disconnected")
+            DispatchQueue.main.async { self.onDisconnect?() }
         }
     }
 

@@ -7,6 +7,9 @@ OUT=$(mktemp -d)
 trap 'rm -rf "$OUT"' EXIT
 SRC=()
 for f in native/macos/Robin/Sources/*.swift; do [ "$(basename "$f")" = App.swift ] || SRC+=("$f"); done
-swiftc -Onone -parse-as-library -swift-version 6 -suppress-warnings -o "$OUT/tests" "${SRC[@]}" native/macos/Robin/Tests/Tests.swift
-"$OUT/tests"
+swiftc -Onone -parse-as-library -swift-version 6 -suppress-warnings -o "$OUT/tests" "${SRC[@]}" \
+  native/macos/Robin/Tests/Tests.swift native/macos/Robin/Tests/SettingsFileTests.swift
+# A home and a socket of their own: no test may reach the files or the robind of whoever runs this.
+mkdir "$OUT/home"
+HOME="$OUT/home" ROBIN_SOCKET="$OUT/none.sock" ROBIN_SETTINGS="$OUT/home/settings.json" "$OUT/tests"
 scripts/test-app.sh

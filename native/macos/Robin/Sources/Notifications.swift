@@ -26,9 +26,18 @@ final class NotificationWatcher {
     init(daemon: Daemon) { self.daemon = daemon }
 
     func start() {
+        guard timer == nil else { return }
         timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.poll() }
         }
+    }
+
+    /// Reads no banner any more, sends none that was being read, and forgets those it saw.
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        seen = [:]
+        showing = []
     }
 
     private func poll() {
@@ -45,8 +54,9 @@ final class NotificationWatcher {
         }
     }
 
-    private func deliver(_ banners: [Banner]) {
+    func deliver(_ banners: [Banner]) {
         reading = false
+        guard timer != nil else { return }
         let now = nowMs()
         var sent = 0
         for b in fresh(banners, now: now) {

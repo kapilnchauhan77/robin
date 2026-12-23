@@ -519,7 +519,7 @@
      "cache"
     ],
     [
-     "api|postgres",
+     "cache",
      "api|postgres"
     ]
    ]

@@ -200,6 +200,8 @@ pub struct Counts {
     pub timeline: i64,
     pub facts: i64,
     pub suggestions: i64,
+    /// Concepts in the lessons, over all topics.
+    pub lesson_concepts: i64,
 }
 
 pub struct Memory {
@@ -377,7 +379,19 @@ impl Memory {
     /// Row counts only, for the audit log.
     pub fn counts(&self) -> Result<Counts, String> {
         let n = |t: &str| self.conn.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string());
-        Ok(Counts { timeline: n("timeline")?, facts: n("facts")?, suggestions: n("suggestions")? })
+        Ok(Counts { timeline: n("timeline")?, facts: n("facts")?, suggestions: n("suggestions")?, lesson_concepts: n("lessons")? })
+    }
+
+    /// Deletes everything kept: timeline, facts, suggestions and lessons. Then the file is written anew, because deleted
+    /// rows stay readable in its free pages and its write-ahead log. Run again after an error: the rows may be gone and
+    /// the old pages not.
+    pub fn erase(&mut self) -> Result<(), String> {
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute_batch("DELETE FROM timeline; DELETE FROM facts; DELETE FROM suggestions; DELETE FROM lessons;").map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        self.conn.execute_batch("VACUUM").map_err(|e| e.to_string())?;
+        let busy: i64 = self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        if busy == 0 { Ok(()) } else { Err("checkpoint_busy".into()) }
     }
 }
 
@@ -544,7 +558,49 @@ mod tests {
         assert_eq!(s[0].outcome, Some(Outcome::Dismissed));
         assert_eq!(s[0].trigger, "app_opened:Zoom");
         assert!(!m.set_outcome(999, Outcome::Accepted).unwrap());
-        assert_eq!(m.counts().unwrap(), Counts { timeline: 0, facts: 0, suggestions: 1 });
+        assert_eq!(m.counts().unwrap(), Counts { timeline: 0, facts: 0, suggestions: 1, lesson_concepts: 0 });
+    }
+
+    #[test]
+    fn erase_empties_every_table_and_leaves_no_old_text_on_disk() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("memory.db");
+        // Not encrypted, so that the test can look for the text, and with a write-ahead log, where it could stay.
+        let conn = Connection::open(&p).unwrap();
+        assert_eq!(conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0)).unwrap(), "wal");
+        conn.execute_batch(&format!("PRAGMA secure_delete = OFF; {SCHEMA}")).unwrap();
+        let mut m = Memory { conn, encrypted: false };
+        const MARK: &str = "zebra-marker";
+        let text = format!("{MARK} {}", "x".repeat(200));
+        for t in 0..200 {
+            m.record_event(t, "app", &text, "").unwrap();
+            m.add_fact(&text, "user", t).unwrap();
+            m.add_suggestion(&format!("{text}{t}"), t).unwrap();
+            m.lesson_record("rust", &text, &format!("{text}{t}"), true, true, t).unwrap();
+        }
+        assert_eq!(m.counts().unwrap(), Counts { timeline: 200, facts: 200, suggestions: 200, lesson_concepts: 200 });
+        let found = || {
+            ["memory.db", "memory.db-wal"].iter().any(|f| std::fs::read(d.path().join(f)).is_ok_and(|b| b.windows(MARK.len()).any(|w| w == MARK.as_bytes())))
+        };
+        assert!(found(), "it was on disk");
+        m.erase().unwrap();
+        assert_eq!(m.counts().unwrap(), Counts { timeline: 0, facts: 0, suggestions: 0, lesson_concepts: 0 });
+        assert!(!found());
+        // It still works afterwards.
+        m.add_fact("new", "user", 1).unwrap();
+        assert_eq!(m.list_facts().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn erase_works_on_the_encrypted_file_robin_keeps() {
+        let d = tempfile::tempdir().unwrap();
+        let mut m = open(d.path());
+        m.add_fact("old", "user", 1).unwrap();
+        m.erase().unwrap();
+        m.add_fact("new", "user", 2).unwrap();
+        drop(m);
+        let left: Vec<String> = open(d.path()).list_facts().unwrap().into_iter().map(|f| f.text).collect();
+        assert_eq!(left, vec!["new"]);
     }
 
     #[test]

@@ -510,12 +510,14 @@ impl Notify {
     }
 
     /// A banner from the app. Ignored apps (rules.md `## Ignore apps`) and Robin's own are dropped unseen. `app` is ""
-    /// when the app could not tell which app it came from: kept, as "unknown".
+    /// when the app could not tell which app it came from: kept, as "unknown", but only while no app is ignored. With an
+    /// ignore list it may come from one of those.
     pub fn on_note(&mut self, now: f64, app: &str, title: &str, body: &str, rules: &Rules, gate: &Gate) -> Vec<NOut> {
         let app = cut(app, APP_MAX);
         let title = cut(title, TITLE_MAX);
         let body = cut(body, BODY_MAX);
-        if app.eq_ignore_ascii_case("robin") || rules.ignores_app(&app) || (title.is_empty() && body.is_empty()) {
+        let maybe_ignored = app.is_empty() && !rules.ignore_apps.is_empty();
+        if app.eq_ignore_ascii_case("robin") || rules.ignores_app(&app) || maybe_ignored || (title.is_empty() && body.is_empty()) {
             return vec![];
         }
         // The same banner again within 10 minutes (a redraw, a second read) is one notification.
@@ -958,8 +960,10 @@ mod tests {
         assert!(nf.is_empty());
         nf.on_note(T0, "Mail", "Hi", "x", &r, &free());
         assert_eq!(nf.len(), 1);
-        // An app the banner did not name is kept, as unknown.
-        nf.on_note(T0, "", "Hi", "x", &r, &free());
+        // A banner that names no app may be from the ignored one. With nothing ignored it is kept, as unknown.
+        assert!(nf.on_note(T0, "", "Hi", "x", &r, &free()).is_empty());
+        assert_eq!(nf.len(), 1);
+        nf.on_note(T0, "", "Hi", "x", &rules(""), &free());
         assert_eq!(nf.len(), 2);
     }
 

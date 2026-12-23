@@ -51,3 +51,4 @@ pub mod agent_hooks;
 pub mod relaunch;
 pub mod remote;
 pub mod watchdog;
+pub mod sign_in;

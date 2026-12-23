@@ -41,15 +41,21 @@ pub struct ServerSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct McpConfig {
     pub servers: BTreeMap<String, ServerSpec>,
+    /// Entries left out because they have no `command`.
+    pub skipped: usize,
 }
 
 impl McpConfig {
     pub fn parse(text: &str) -> Result<McpConfig, String> {
         let v: Value = serde_json::from_str(text).map_err(|_| "config_json".to_string())?;
         let mut servers = BTreeMap::new();
+        let mut skipped = 0;
         if let Some(map) = v.get("mcpServers").and_then(|m| m.as_object()) {
             for (name, s) in map {
-                let Some(command) = s.get("command").and_then(|c| c.as_str()) else { continue };
+                let Some(command) = s.get("command").and_then(|c| c.as_str()) else {
+                    skipped += 1;
+                    continue;
+                };
                 let args = s.get("args").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
                 let env = s
                     .get("env")
@@ -59,7 +65,7 @@ impl McpConfig {
                 servers.insert(name.clone(), ServerSpec { command: command.to_string(), args, env });
             }
         }
-        Ok(McpConfig { servers })
+        Ok(McpConfig { servers, skipped })
     }
 
     /// A missing file is an empty config. A file that is not valid JSON is an error.
@@ -90,6 +96,26 @@ impl ToolRisk {
             ToolRisk::Delete => "delete",
         }
     }
+}
+
+/// What a server did so far in this run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerRun {
+    /// Nothing needed it yet.
+    NotStarted,
+    /// It listed its tools. Also after an idle stop: it starts again when needed.
+    Ok,
+    /// It did not start, or did not list its tools.
+    Failed,
+}
+
+/// One server for the settings window. Never its command, arguments or environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerState {
+    pub name: String,
+    pub state: ServerRun,
+    /// How many tools it listed. 0 unless `state` is `Ok`.
+    pub tools: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -326,12 +352,19 @@ struct Slot {
     /// The tools it listed, and when listing them last failed.
     tools: Option<Vec<ToolInfo>>,
     list_failed: Option<Instant>,
+    /// The last try to start it failed.
+    start_failed: bool,
 }
 
 /// Starts MCP servers on demand and talks to them. Cheap to clone.
 #[derive(Clone)]
 pub struct Hub {
     slots: Arc<BTreeMap<String, Mutex<Slot>>>,
+    /// Each server as [`Hub::states`] last read it, for while its slot is locked.
+    seen: Arc<std::sync::Mutex<BTreeMap<String, (ServerRun, usize)>>>,
+    /// Why the file could not be used, and its entries without a `command`.
+    file_error: Option<String>,
+    skipped: usize,
     call_timeout: Duration,
     idle_stop: Duration,
 }
@@ -342,12 +375,47 @@ impl Hub {
     }
 
     pub fn with_timings(config: McpConfig, call_timeout: Duration, idle_stop: Duration) -> Hub {
-        let slots = config.servers.into_iter().map(|(n, spec)| (n, Mutex::new(Slot { spec, conn: None, starts: 0, tools: None, list_failed: None }))).collect();
-        Hub { slots: Arc::new(slots), call_timeout, idle_stop }
+        let slots = config.servers.into_iter().map(|(n, spec)| (n, Mutex::new(Slot { spec, conn: None, starts: 0, tools: None, list_failed: None, start_failed: false }))).collect();
+        Hub { slots: Arc::new(slots), seen: Arc::default(), file_error: None, skipped: config.skipped, call_timeout, idle_stop }
     }
 
     pub fn from_file(path: &Path) -> Result<Hub, String> {
         Ok(Hub::new(McpConfig::load(path)?))
+    }
+
+    /// Like [`Self::from_file`], but a file that cannot be used gives a hub without servers that knows why.
+    pub fn open(path: &Path) -> Hub {
+        Hub::from_file(path).unwrap_or_else(|e| Hub { file_error: Some(e), ..Hub::new(McpConfig::default()) })
+    }
+
+    /// Why `mcp.json` could not be used: "config_json" (not JSON) or "config_read".
+    pub fn file_error(&self) -> Option<&str> {
+        self.file_error.as_deref()
+    }
+
+    /// How many entries of `mcp.json` have no `command`.
+    pub fn skipped(&self) -> usize {
+        self.skipped
+    }
+
+    /// Every server and what it did so far. Starts nothing and waits for nothing: a server that is busy, for example
+    /// starting, is reported as it was the last time.
+    pub fn states(&self) -> Vec<ServerState> {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let one = |(name, slot): (&String, &Mutex<Slot>)| {
+            if let Ok(s) = slot.try_lock() {
+                let now = match &s.tools {
+                    _ if s.start_failed => (ServerRun::Failed, 0),
+                    Some(t) => (ServerRun::Ok, t.len()),
+                    None if s.list_failed.is_some() => (ServerRun::Failed, 0),
+                    None => (ServerRun::NotStarted, 0),
+                };
+                seen.insert(name.clone(), now);
+            }
+            let (state, tools) = seen.get(name).copied().unwrap_or((ServerRun::NotStarted, 0));
+            ServerState { name: name.clone(), state, tools }
+        };
+        self.slots.iter().map(one).collect()
     }
 
     pub fn server_names(&self) -> Vec<String> {
@@ -362,7 +430,9 @@ impl Hub {
             }
             slot.conn = None;
         }
-        slot.conn = Some(Conn::start(&slot.spec, self.call_timeout).await?);
+        let conn = Conn::start(&slot.spec, self.call_timeout).await;
+        slot.start_failed = conn.is_err();
+        slot.conn = Some(conn?);
         slot.starts += 1;
         Ok(())
     }
@@ -655,7 +725,7 @@ mod tests {
         }
         let mut servers = BTreeMap::new();
         servers.insert("fake".to_string(), ServerSpec { command: "python3".into(), args: vec![script.into()], env });
-        McpConfig { servers }
+        McpConfig { servers, skipped: 0 }
     }
 
     fn starts(p: &Path) -> usize {
@@ -801,7 +871,7 @@ mod tests {
     async fn a_server_that_will_not_start_is_an_error_not_a_hang() {
         let mut servers = BTreeMap::new();
         servers.insert("ghost".to_string(), ServerSpec { command: "/nonexistent/robin-mcp".into(), ..Default::default() });
-        let hub = Hub::new(McpConfig { servers });
+        let hub = Hub::new(McpConfig { servers, skipped: 0 });
         assert_eq!(hub.call("ghost", "x", json!({})).await, Err(McpError::Start));
     }
 
@@ -819,6 +889,81 @@ mod tests {
         // Asking again keeps what is known and does not start the good server for it.
         assert_eq!(hub.list_tools().await, (tools, 1));
         assert_eq!(starts(&cf), 1);
+    }
+
+    fn state(name: &str, state: ServerRun, tools: usize) -> ServerState {
+        ServerState { name: name.into(), state, tools }
+    }
+
+    #[tokio::test]
+    async fn states_say_what_each_server_did_and_start_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let cf = dir.path().join("starts");
+        let mut config = fake_config(Some(&cf));
+        config.servers.insert("ghost".to_string(), ServerSpec { command: "/nonexistent/robin-mcp".into(), ..Default::default() });
+        let hub = Hub::with_timings(config, CALL_TIMEOUT, Duration::ZERO);
+        assert_eq!(hub.states(), vec![state("fake", ServerRun::NotStarted, 0), state("ghost", ServerRun::NotStarted, 0)]);
+        assert_eq!(starts(&cf), 0);
+        let (tools, _) = hub.list_tools().await;
+        let want = vec![state("fake", ServerRun::Ok, tools.len()), state("ghost", ServerRun::Failed, 0)];
+        assert_eq!(hub.states(), want);
+        // Stopped because it was idle: still a server that works.
+        assert_eq!(hub.reap_idle().await, 1);
+        assert_eq!(hub.states(), want);
+        assert_eq!(starts(&cf), 1);
+    }
+
+    #[tokio::test]
+    async fn a_busy_server_keeps_its_last_state() {
+        let hub = Hub::new(fake_config(None));
+        hub.list_tools().await;
+        let known = hub.states();
+        assert_eq!(known[0].state, ServerRun::Ok);
+        let call = hub.call("fake", "sleep", json!({"secs": 20}));
+        tokio::pin!(call);
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut call).await.is_err());
+        assert!(hub.slots["fake"].try_lock().is_err(), "the call holds it");
+        assert_eq!(hub.states(), known);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_no_longer_starts_is_failed_until_it_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("python");
+        let mut config = fake_config(None);
+        let spec = config.servers.get_mut("fake").unwrap();
+        let real = std::mem::replace(&mut spec.command, link.to_string_lossy().into_owned());
+        let script = |body: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&link, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        script(&format!("exec {real} \"$@\""));
+        let hub = Hub::new(config);
+        let n = hub.list_tools().await.0.len();
+        hub.shutdown().await;
+        script("exit 1");
+        assert_eq!(hub.call("fake", "echo", json!({})).await, Err(McpError::Start));
+        assert_eq!(hub.states(), vec![state("fake", ServerRun::Failed, 0)]);
+        script(&format!("exec {real} \"$@\""));
+        hub.call("fake", "echo", json!({"text": "a"})).await.unwrap();
+        assert_eq!(hub.states(), vec![state("fake", ServerRun::Ok, n)]);
+        hub.shutdown().await;
+    }
+
+    #[test]
+    fn the_hub_knows_what_is_wrong_with_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("mcp.json");
+        assert_eq!((Hub::open(&p).file_error(), Hub::open(&p).skipped()), (None, 0), "no file: nothing is wrong");
+        std::fs::write(&p, r#"{"mcpServers": {"a": {"command": "x"}, "b": {"url": "https://example.com"}, "c": {"command": 1}}}"#).unwrap();
+        let hub = Hub::open(&p);
+        assert_eq!((hub.file_error(), hub.skipped(), hub.server_names()), (None, 2, vec!["a".to_string()]));
+        std::fs::write(&p, r#"{"mcpServers": {"a": "#).unwrap();
+        let hub = Hub::open(&p);
+        assert_eq!((hub.file_error(), hub.states()), (Some("config_json"), vec![]));
+        std::fs::write(&p, [0xff, 0xfe]).unwrap();
+        assert_eq!(Hub::open(&p).file_error(), Some("config_read"));
     }
 
     #[tokio::test]

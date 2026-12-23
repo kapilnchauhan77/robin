@@ -281,6 +281,21 @@ pub enum Outgoing {
         ttl_ms: u64,
         error: bool,
     },
+    /// The card that ends the growing text of screen question `id` (`CardText`): the app drops it when the user closed
+    /// that text. An app from before `card_text` ignores the id and shows it.
+    #[serde(rename = "card")]
+    AnswerCard {
+        id: String,
+        text: String,
+        ttl_ms: u64,
+        error: bool,
+    },
+    /// The answer to screen question `id` so far, always all of it, shown on the card while the rest arrives. Empty:
+    /// take that text down. An app that does not know it shows the whole answer from `Card` alone.
+    CardText {
+        id: String,
+        text: String,
+    },
     /// Remove all ink and the card. A choice card stays.
     ClearInk,
     /// Take down the choice card `id` without an answer (the daemon has one already). Another card stays.
@@ -416,6 +431,15 @@ mod tests {
         assert_eq!(v, serde_json::json!({"type": "dismiss_choice", "id": "c3"}));
         let v = serde_json::to_value(Outgoing::AmbientCard { id: "amb2".into(), text: "t".into(), yes: "Thanks".into(), no: "Dismiss".into(), ttl_ms: 1, keys: false }).unwrap();
         assert_eq!((v["type"].as_str(), v["keys"].as_bool()), (Some("choice_card"), Some(false)));
+    }
+
+    #[test]
+    fn growing_answer_messages() {
+        let v = serde_json::to_value(Outgoing::CardText { id: "l3".into(), text: "It is".into() }).unwrap();
+        assert_eq!(v, serde_json::json!({"type": "card_text", "id": "l3", "text": "It is"}));
+        // An app from before `card_text` must still read this one as a plain card.
+        let v = serde_json::to_value(Outgoing::AnswerCard { id: "l3".into(), text: "It is here.".into(), ttl_ms: 8000, error: false }).unwrap();
+        assert_eq!(v, serde_json::json!({"type": "card", "id": "l3", "text": "It is here.", "ttl_ms": 8000, "error": false}));
     }
 
     #[test]

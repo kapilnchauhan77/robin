@@ -496,6 +496,90 @@ pub fn user_content(s: &Screen, question: &str) -> Value {
     ])
 }
 
+/// The `"say"` text of an answer that is still streaming in, as far as it can be read: only the string of the outer
+/// object's own `say`, never one inside a mark or `heavy`. An escape or a surrogate pair that is cut waits for its rest.
+pub fn partial_say(partial: &str) -> Option<String> {
+    let b = partial.as_bytes();
+    let (mut i, mut depth) = (partial.find('{')?, 0i32);
+    let mut key = "";
+    loop {
+        match b.get(i)? {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return None;
+                }
+            }
+            b',' => key = "",
+            b'"' => {
+                let (end, closed) = string_end(b, i + 1);
+                let s = &partial[i + 1..end];
+                if depth == 1 && key == "say" {
+                    let say: String = serde_json::from_str(&format!("\"{s}\"")).ok()?;
+                    return Some(clip_say(&say)).filter(|s| !s.is_empty());
+                }
+                if !closed {
+                    return None;
+                }
+                i = end;
+                if depth == 1 {
+                    key = s;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// Where the JSON string whose text starts at `i` ends, and whether that is its closing quote. Without one: the end of
+/// what can be decoded already.
+fn string_end(b: &[u8], mut i: usize) -> (usize, bool) {
+    while let Some(c) = b.get(i) {
+        i += match c {
+            b'"' => return (i, true),
+            b'\\' => {
+                let len = match (b.get(i + 1), b.get(i + 2..i + 4)) {
+                    // The first half of a surrogate pair (d800 to dbff) is no character on its own.
+                    (Some(b'u'), Some([b'd' | b'D', b'8' | b'9' | b'a' | b'b' | b'A' | b'B'])) => 12,
+                    (Some(b'u'), _) => 6,
+                    _ => 2,
+                };
+                if b.len() < i + len {
+                    return (i, false);
+                }
+                len
+            }
+            _ => 1,
+        };
+    }
+    (b.len(), false)
+}
+
+/// The most often the card's text changes while an answer arrives.
+const SAY_EVERY_MS: f64 = 100.0;
+
+/// Which pieces of a streaming answer go to the card: readable, changed, and not too often. What is held back comes with
+/// the next piece or the whole answer. Each piece is all the text so far, so a second model that starts over replaces it.
+#[derive(Default)]
+pub struct SayStream {
+    last: String,
+    at: Option<f64>,
+}
+
+impl SayStream {
+    pub fn next(&mut self, now: f64, partial: &str) -> Option<String> {
+        if self.at.is_some_and(|t| now - t < SAY_EVERY_MS) {
+            return None;
+        }
+        let say = partial_say(partial).filter(|s| *s != self.last)?;
+        self.at = Some(now);
+        self.last.clone_from(&say);
+        Some(say)
+    }
+}
+
 /// Finds the end of the JSON value that starts at `start` (an `[` or `{`). Respects strings.
 fn matching_end(s: &str, start: usize) -> Option<usize> {
     let b = s.as_bytes();
@@ -600,16 +684,21 @@ pub fn named_element(say: &str, question: &str, els: &[Element], d: Rect) -> Opt
     Some(Mark { kind: MarkKind::Rect, x: e.frame.x, y: e.frame.y, w: e.frame.w, h: e.frame.h, text: None })
 }
 
+/// The answer as it is shown: trimmed, and cut when it is too long.
+fn clip_say(say: &str) -> String {
+    let mut say: String = say.trim().chars().take(MAX_SAY).collect();
+    if say.chars().count() == MAX_SAY {
+        say.push('\u{2026}');
+    }
+    say
+}
+
 /// Parses the model's whole answer. Tolerates prose or code fences around the JSON object.
 pub fn parse_answer(text: &str, img_w: f64, img_h: f64) -> Result<Answer, String> {
     let start = text.find('{').ok_or("no json")?;
     let end = matching_end(text, start).ok_or("unterminated json")?;
     let v: Value = serde_json::from_str(&text[start..=end]).map_err(|_| "bad json".to_string())?;
-    let say = v.get("say").and_then(Value::as_str).unwrap_or("").trim();
-    let mut say: String = say.chars().take(MAX_SAY).collect();
-    if say.chars().count() == MAX_SAY {
-        say.push('\u{2026}');
-    }
+    let say = clip_say(v.get("say").and_then(Value::as_str).unwrap_or(""));
     let marks = v.get("marks").map(|m| parse_marks(m, img_w, img_h)).unwrap_or_default();
     if say.is_empty() && marks.is_empty() {
         return Err("empty answer".into());
@@ -685,9 +774,15 @@ struct Req {
     attempt: u32,
     t_first: Option<f64>,
     t_model_done: Option<f64>,
+    /// When the first text of the answer went to the card.
+    t_text: Option<f64>,
+    /// Part of the answer is on the card: whatever ends the request must replace it or take it down.
+    growing: bool,
     marks: Option<Vec<Mark>>,
     say: Option<String>,
     error: Option<String>,
+    /// Why the model stopped after its ink was up.
+    cut: Option<String>,
     ink_sent: bool,
     /// When the app drew the ink, and how many marks it snapped to real UI elements.
     shown: Option<(f64, usize)>,
@@ -708,6 +803,15 @@ impl Req {
     fn img(&self) -> Option<(f64, f64, Rect)> {
         let s = self.screen.as_ref()?;
         Some((s.width, s.height, s.display?))
+    }
+
+    /// The card that ends this request. After growing text it carries the id, so a text the user closed stays closed.
+    fn card(&self, text: String, ttl_ms: u64, error: bool) -> Outgoing {
+        if self.growing {
+            Outgoing::AnswerCard { id: self.id.clone(), text, ttl_ms, error }
+        } else {
+            Outgoing::Card { text, ttl_ms, error }
+        }
     }
 }
 
@@ -797,7 +901,7 @@ impl Look {
         let deadline = now + if confirmed { SCREEN_WAIT_MS } else { SPEC_KEEP_MS };
         self.reqs.push(Req {
             id, utt, question, confirmed, speech_end, screen: None, t_captured: None, asked: None, attempt: 0,
-            t_first: None, t_model_done: None, marks: None, say: None, error: None, ink_sent: false, shown: None,
+            t_first: None, t_model_done: None, t_text: None, growing: false, marks: None, say: None, error: None, cut: None, ink_sent: false, shown: None,
             card_sent: false, speculative: !confirmed, deadline, subject: None, history: None, ax: vec![],
         });
     }
@@ -967,6 +1071,21 @@ impl Look {
         out
     }
 
+    /// The answer's text so far, while the rest still streams in. Only the card: speech waits for the whole answer.
+    pub fn on_say(&mut self, now: f64, id: &str, attempt: u32, say: String) -> Vec<Out> {
+        let mut out = vec![];
+        if !self.wants(id, attempt) {
+            return out;
+        }
+        if let Some(i) = self.current(id, attempt) {
+            let r = &mut self.reqs[i];
+            r.t_text.get_or_insert(now);
+            r.growing = true;
+            send(&mut out, Outgoing::CardText { id: r.id.clone(), text: say });
+        }
+        out
+    }
+
     /// The model finished: its whole text, or an error code (see [`model_down`], `model`, `model_timeout`).
     pub fn on_model_done(&mut self, now: f64, id: &str, attempt: u32, result: Result<String, String>) -> Vec<Out> {
         let mut out = vec![];
@@ -990,7 +1109,10 @@ impl Look {
                 r.say = Some(a.say);
             }
             // Ink already up: keep it, without a card.
-            Err(_) if r.ink_sent => r.say = Some(String::new()),
+            Err(e) if r.ink_sent => {
+                r.say = Some(String::new());
+                r.cut = Some(e);
+            }
             Err(e) => r.error = Some(e),
         }
         self.deliver(now, i, &mut out);
@@ -1022,6 +1144,7 @@ impl Look {
             "ms": {
                 "speech_end_to_capture": audit::diff(r.speech_end, r.t_captured),
                 "speech_end_to_model_first_token": audit::diff(r.speech_end, r.t_first),
+                "speech_end_to_first_text": audit::diff(r.speech_end, r.t_text),
                 "speech_end_to_model_done": audit::diff(r.speech_end, r.t_model_done),
                 "speech_end_to_ink": audit::diff(r.speech_end, t_ink),
             }
@@ -1045,7 +1168,7 @@ impl Look {
                 "ax_denied" => ERR_AX_DENIED,
                 e => model_down(e).unwrap_or(ERR_MODEL),
             };
-            send(out, Outgoing::Card { text: text.into(), ttl_ms: INK_TTL_MS, error: true });
+            send(out, r.card(text.into(), INK_TTL_MS, true));
             let screen_err = matches!(e.as_str(), "no_screen" | "restart_needed" | "no_display" | "encode_failed" | "capture_failed" | "bad_screen" | "screen_timeout");
             presence(out, PresenceState::Error, Some(if screen_err { "Can't see the screen" } else { "No answer" }));
             self.idle_at = Some(now + DONE_TO_IDLE_MS);
@@ -1065,8 +1188,16 @@ impl Look {
             if !say.is_empty() {
                 // Said aloud too unless muted (the daemon drops `an.` speech then, and during a lesson).
                 send(out, Outgoing::Speak { id: format!("an.{}", r.id), text: crate::jobs::speech_text(&say) });
-                send(out, Outgoing::Card { ttl_ms: card_ttl(&say), text: say, error: false });
+                let ttl = card_ttl(&say);
+                send(out, r.card(say, ttl, false));
+                r.t_text.get_or_insert(now);
                 self.answered = true;
+            } else if r.growing {
+                // Half an answer must not stay up: say that the model stopped, or take it down when it has no words.
+                send(out, match &r.cut {
+                    Some(e) => r.card(model_down(e).unwrap_or(ERR_MODEL).into(), INK_TTL_MS, true),
+                    None => Outgoing::CardText { id: r.id.clone(), text: String::new() },
+                });
             }
             // An empty label clears "Looking…" (the mark keeps the last label otherwise).
             presence(out, PresenceState::Done, Some(""));
@@ -1102,6 +1233,7 @@ impl Look {
             if r.ink_sent {
                 // The mark is up: keep it, without a card, as when the model fails after drawing.
                 self.reqs[i].say = Some(String::new());
+                self.reqs[i].cut = Some("model_timeout".into());
                 self.deliver(now, i, &mut out);
                 continue;
             }
@@ -1205,6 +1337,66 @@ mod tests {
         assert_eq!(early_marks("{\"marks\":[{\"kind\":\"circle\",\"x\":1"), None);
         assert_eq!(early_marks("{\"marks\":[{\"kind\":\"label\",\"text\":\"a]b\"}],\"sa"), Some("[{\"kind\":\"label\",\"text\":\"a]b\"}]"));
         assert_eq!(early_marks("{\"marks\":[],"), Some("[]"));
+    }
+
+    #[test]
+    fn partial_say_reads_only_the_answer() {
+        for (partial, say) in [
+            (r#"{"marks":[],"say":"It is"#, Some("It is")),
+            (r#"{"say":"It is","marks":[{"text":"no"#, Some("It is")),
+            ("```json\n{\"marks\":[],\n \"say\" : \"It", Some("It")),
+            // Nothing to read yet, or not the answer.
+            (r#"{"marks":[],"say":""#, None),
+            (r#"{"marks":[],"sa"#, None),
+            (r#"{"marks":[{"kind":"label","text":"say":"x"#, None),
+            (r#"{"marks":[{"say":"in a mark"#, None),
+            (r#"{"marks":[{"text":"\"say\":\"a label\""}],"#, None),
+            (r#"{"heavy":{"say":"why"},"kind":"say"#, None),
+            (r#"{"a":"say","b":"x"#, None),
+            (r#"{"marks":[]} and "say":"x"#, None),
+            ("I can't see that.", None),
+            // Escapes, whole and cut.
+            (r#"{"say":"a \"b\" \\ c\nd"#, Some("a \"b\" \\ c\nd")),
+            (r#"{"say":"a\"#, Some("a")),
+            (r#"{"say":"caf\u00e"#, Some("caf")),
+            (r#"{"say":"caf\u00e9"#, Some("caf\u{e9}")),
+            (r#"{"say":"ok \ud83d"#, Some("ok")),
+            (r#"{"say":"ok \uD83D\ude0"#, Some("ok")),
+            (r#"{"say":"ok \ud83d\ude00"#, Some("ok \u{1f600}")),
+        ] {
+            assert_eq!(partial_say(partial).as_deref(), say, "{partial}");
+        }
+    }
+
+    #[test]
+    fn every_piece_of_an_answer_is_the_start_of_the_whole_one() {
+        let long = "w\u{f6}rd ".repeat(200);
+        for say in ["He said \"n\u{e9}e\" \u{1f600}\n\\o/ \u{4f60}\u{597d}", long.as_str()] {
+            // Once as serde writes it, once with everything outside ASCII as \u escapes.
+            let plain = json!({"marks": [{"kind": "label", "x": 1, "y": 1, "text": "say"}], "say": say, "zz": {"say": "no"}}).to_string();
+            let ascii: String = plain.encode_utf16().map(|u| if u < 128 { (u as u8 as char).to_string() } else { format!("\\u{u:04x}") }).collect();
+            for t in [plain, ascii] {
+                let whole = parse_answer(&t, 10.0, 10.0).unwrap().say;
+                for i in (0..=t.len()).filter(|i| t.is_char_boundary(*i)) {
+                    let p = partial_say(&t[..i]).unwrap_or_default();
+                    assert!(whole.starts_with(&p), "{p:?}");
+                }
+                assert_eq!(partial_say(&t), Some(whole));
+            }
+        }
+    }
+
+    #[test]
+    fn the_card_changes_at_most_ten_times_a_second_and_a_second_model_replaces_the_first() {
+        let mut s = SayStream::default();
+        assert_eq!(s.next(0.0, r#"{"marks":[],"#), None);
+        assert_eq!(s.next(10.0, r#"{"marks":[],"say":"One"#).as_deref(), Some("One"), "the first text does not wait");
+        assert_eq!(s.next(109.0, r#"{"marks":[],"say":"One two"#), None);
+        assert_eq!(s.next(110.0, r#"{"marks":[],"say":"One two th"#).as_deref(), Some("One two th"));
+        assert_eq!(s.next(300.0, r#"{"marks":[],"say":"One two th"#), None, "nothing new");
+        // Codex failed and Claude starts over.
+        assert_eq!(s.next(500.0, r#"{"marks":[],"#), None);
+        assert_eq!(s.next(600.0, r#"{"marks":[],"say":"Uno"#).as_deref(), Some("Uno"));
     }
 
     #[test]
@@ -1555,6 +1747,72 @@ mod tests {
         assert!(!sends(&o).iter().any(|m| matches!(m, Outgoing::Card { .. })), "{o:?}");
         assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Presence { state: PresenceState::Done, .. })));
         assert!(!l.busy() && !l.is_live(&id));
+    }
+
+    fn text(id: &str, t: &str) -> Outgoing {
+        Outgoing::CardText { id: id.into(), text: t.into() }
+    }
+    fn end_card(id: &str, t: &str, ttl_ms: u64, error: bool) -> Outgoing {
+        Outgoing::AnswerCard { id: id.into(), text: t.into(), ttl_ms, error }
+    }
+
+    #[test]
+    fn the_answer_grows_on_the_card_and_is_said_once_at_the_end() {
+        let mut l = Look::new("haiku");
+        let id = asked(&mut l, 1, "what am i looking at", 0.0);
+        let say = "It is a calendar. ".repeat(12).trim().to_string();
+        assert!(l.on_say(500.0, &id, 7, "stale".into()).is_empty(), "another attempt");
+        assert_eq!(sends(&l.on_say(600.0, &id, 1, "It is".into())), [&text(&id, "It is")]);
+        assert_eq!(sends(&l.on_say(700.0, &id, 1, "It is a cal".into())), [&text(&id, "It is a cal")]);
+        assert!(l.busy() && !l.take_answered(), "not the answer yet");
+        let o = l.on_model_done(900.0, &id, 1, Ok(json!({"marks": [], "say": say}).to_string()));
+        assert_eq!(sends(&o).iter().filter(|m| matches!(m, Outgoing::Speak { .. })).count(), 1);
+        assert!(sends(&o).contains(&&end_card(&id, &say, card_ttl(&say), false)), "{o:?}");
+        assert!(card_ttl(&say) > INK_TTL_MS && l.take_answered());
+        assert_eq!(audits(&o)[0]["ms"]["speech_end_to_first_text"], 600.0);
+        assert!(!audits(&o)[0].to_string().contains("calendar"));
+        assert!(l.on_say(950.0, &id, 1, "It is a calendar".into()).is_empty(), "late text");
+        // An answer that came whole: its card is the first text, sent as before.
+        let id = asked(&mut l, 2, "what am i looking at", 1000.0);
+        let o = l.on_model_done(1800.0, &id, 1, Ok(r#"{"say":"Mail."}"#.into()));
+        assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Card { .. })));
+        assert_eq!(audits(&o)[0]["ms"]["speech_end_to_first_text"], 800.0);
+    }
+
+    #[test]
+    fn text_that_was_shown_never_stays_when_the_answer_does_not_come() {
+        let mark = "[{\"kind\":\"box\",\"x\":1,\"y\":1,\"w\":5,\"h\":5}]";
+        let mut l = Look::new("haiku");
+        // The model fails, or never ends: the error takes the text's place, with a mark up or not.
+        for ink in [false, true] {
+            for timeout in [false, true] {
+                let id = asked(&mut l, 1, "where is x", 0.0);
+                if ink {
+                    l.on_marks(500.0, &id, 1, mark);
+                }
+                l.on_say(600.0, &id, 1, "It is".into());
+                let (o, why) = if timeout {
+                    (l.tick(10.0 + MODEL_WAIT_MS), ERR_MODEL)
+                } else {
+                    (l.on_model_done(900.0, &id, 1, Err("claude_offline".into())), ERR_OFFLINE)
+                };
+                assert!(sends(&o).contains(&&end_card(&id, why, INK_TTL_MS, true)), "ink {ink} timeout {timeout} {o:?}");
+                assert!(!sends(&o).iter().any(|m| matches!(m, Outgoing::Speak { .. })));
+            }
+        }
+        // The second model only draws: the first one's words go, the mark stays.
+        let id = asked(&mut l, 2, "where is x", 30_000.0);
+        l.on_say(30_600.0, &id, 1, "It is".into());
+        let o = l.on_model_done(30_900.0, &id, 1, Ok(format!("{{\"marks\":{mark},\"say\":\"\"}}")));
+        assert!(sends(&o).contains(&&text(&id, "")) && !sends(&o).contains(&&Outgoing::ClearInk), "{o:?}");
+        // Replaced, or cleared: nothing more comes for it.
+        for h in [ask(4, "where is z", true, 40_000.0), Hook::Clear] {
+            let id = asked(&mut l, 3, "where is y", 39_000.0);
+            l.on_say(39_600.0, &id, 1, "It is".into());
+            assert!(sends(&l.on_hook(40_000.0, &h)).contains(&&Outgoing::ClearInk));
+            assert!(l.on_say(40_100.0, &id, 1, "It is in".into()).is_empty());
+            assert!(l.on_model_done(40_200.0, &id, 1, Ok(ANSWER.into())).is_empty());
+        }
     }
 
     #[test]

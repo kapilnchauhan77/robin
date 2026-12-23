@@ -101,7 +101,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // Nor of its task, question or drawing.
             let wasBusy = self.presence.isBusy
             let asked = self.choice.dismissAll()
-            self.ink.clear()
+            self.ink.newDaemon()
             if let p = self.earsProblem { self.presence.fromDaemon(state: "error", label: p) }
             else { self.presence.fromDaemon(state: "idle", label: nil) }
             if wasBusy || asked { self.ink.showCard("I restarted. Please ask again.", ttlMs: 8000, error: false) }
@@ -183,7 +183,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         case "card":
             guard let t = m["text"] as? String else { return }
-            ink.showCard(t, ttlMs: m["ttl_ms"] as? Double ?? 8000, error: m["error"] as? Bool ?? false)
+            ink.showCard(t, ttlMs: m["ttl_ms"] as? Double ?? 8000, error: m["error"] as? Bool ?? false, id: m["id"] as? String)
+        case "card_text":
+            guard let id = m["id"] as? String, let t = m["text"] as? String else { return }
+            ink.growCard(id: id, t)
         case "act":
             if let a = m["action"] as? [String: Any], let k = a["keys"] as? String, ["esc", "escape"].contains(k.lowercased()) { ownEscAt = nowMs() }
             hands.handle(m)

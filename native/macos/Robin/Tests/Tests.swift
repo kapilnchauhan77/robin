@@ -24,6 +24,7 @@ struct Tests {
         speechEnd()
         skillArguments()
         aHeadsetThatSwitchesIsReopenedAtOnce()
+        growingAnswer()
         print(failed == 0 ? "ok" : "\(failed) failed")
         exit(failed == 0 ? 0 : 1)
     }
@@ -49,6 +50,21 @@ struct Tests {
         check(!settled((0, 0), (0, 0)) && !settled((0, 1), (48000, 1)), "a device without a rate is still switching")
         check(!settled((24000, 1), (48000, 1)) && !settled((48000, 2), (48000, 1)), "a stale format is not settled")
         check(settled((48000, 1), (48000, 1)) && settled((48000, 1), (48000, 3), any: true), "the same format is, and voice processing may add channels")
+    }
+
+    static func growingAnswer() {
+        var a = GrowingAnswer()
+        check(a.more("l1") && a.more("l1") && a.end("l1"), "the text grows and its card ends it")
+        check(!a.more("l1"), "text after its card is dropped")
+        check(a.more("l2"), "the next question starts fresh")
+        a.close(byUser: true)
+        check(!a.more("l2") && !a.end("l2"), "text the user closed does not come back, nor its card")
+        check(a.end(nil) && a.more("l3"), "other cards and the next question still show")
+        a.close()
+        check(!a.more("l3") && a.end("l3"), "a cleared text does not grow on, and its card shows")
+        a.close(byUser: true)
+        check(a.end("l3"), "Esc on the whole answer is not Esc on a growing one")
+        check(a.more("l4") && a.end(nil) && !a.more("l4") && a.end("l4"), "another card is not overwritten by more text, only by the whole answer")
     }
 
     static func layout(_ id: String) -> KeyLayout? {

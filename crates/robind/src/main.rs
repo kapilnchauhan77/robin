@@ -376,7 +376,7 @@ impl Brains {
                     }
                     if let Some(i) = self.agent_runs.iter().position(|(j, _)| *j == id) {
                         self.agent_runs.remove(i).1.abort();
-                        self.agents.cancelled(&id);
+                        self.agents.cancelled(now_ms(), &id);
                     }
                 }
                 JOut::Continue(jobs::Then::Tour { root, name, doc }) => self.explain_prepare(root, name, doc),
@@ -715,7 +715,7 @@ impl Brains {
                         // jobs.rs refused it (no room): it never runs.
                         if self.jobs.get(&job.id).is_none() {
                             eprintln!("robind: agents run {} refused", job.id);
-                            self.agents.cancelled(&job.id);
+                            self.agents.cancelled(now_ms(), &job.id);
                             continue;
                         }
                     }
@@ -2500,12 +2500,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 hear(now, parts, &mut engine, &client, &mut audit, &mut b, &dg);
                                 // The drawing does not see an order that is held back until it is whole: it learns that somebody speaks.
                                 if split.holds_order() {
-                                    let _ = dg.tx.send(DgIn::Voice { t: now });
+                                    let _ = dg.tx.send(DgIn::Voice { t: now, held_the: split.held_the() });
                                 }
                                 vec![]
                             }
                             Incoming::Voice { t } => {
-                                let _ = dg.tx.send(DgIn::Voice { t });
+                                let _ = dg.tx.send(DgIn::Voice { t, held_the: None });
                                 vec![]
                             }
                             Incoming::FrontApp { name, bundle_id } => {

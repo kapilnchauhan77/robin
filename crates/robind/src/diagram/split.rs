@@ -954,6 +954,13 @@ impl Splitter {
         self.open.as_ref().is_some_and(|o| o.holds && !o.done)
     }
 
+    /// The words before the "the" or "a" that such an order stops on now. Its last word may come out as another one.
+    pub fn held_the(&self) -> Option<String> {
+        let o = self.open.as_ref().filter(|_| self.holds_order())?;
+        let mut w = align::words(&o.last.text);
+        w.pop().filter(|x| matches!(x.as_str(), "the" | "a" | "an")).map(|_| w.join(" "))
+    }
+
     /// When an order that nothing followed so far is taken as finished, or talk held back goes on.
     pub fn deadline(&self) -> Option<f64> {
         let o = self.open.as_ref()?;
@@ -1101,6 +1108,9 @@ mod tests {
         }
 
         fn say(&mut self, now: f64, u: i64, text: &str, fin: bool, se: Option<f64>) {
+            if let Some(before) = self.split.held_the() {
+                self.tracker.on_held_the(self.split.open.as_ref().unwrap().changed, before);
+            }
             self.wait(now);
             self.engine.set_drawing(self.drawing);
             self.engine.set_board(&self.names);
@@ -1158,6 +1168,22 @@ mod tests {
         r.say(2000.0, 1, "And Dana sends the mail. Robin. Add a cache.", true, Some(1900.0));
         assert!(!r.split.holds_order());
         assert_eq!(r.orders, ["add a cache"]);
+    }
+
+    #[test]
+    fn a_held_removal_that_stopped_on_the_does_not_become_remove_them() {
+        let run = |last: &str, at: f64| {
+            let mut r = Rig::new(&["Payments", "Orders"]);
+            r.say(0.0, 1, "Payments calls Orders.", false, None);
+            r.say(1000.0, 1, "Payments calls Orders. Robin. Remove the", false, Some(950.0));
+            r.say(1400.0, 1, &format!("Payments calls Orders. Robin. {last}"), true, Some(950.0));
+            r.wait(at);
+            r.orders
+        };
+        assert!(run("Remove them.", 2400.0).is_empty(), "it waits for the word that was cut");
+        let o = run("Remove them.", 20_000.0);
+        assert!(o.len() == 1 && o[0].starts_with("remove the") && !o[0].contains("them"), "{o:?}");
+        assert_eq!(run("Remove the cache.", 2400.0), ["remove the cache"]);
     }
 
     #[test]

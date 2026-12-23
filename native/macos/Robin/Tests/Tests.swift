@@ -28,7 +28,7 @@ struct Tests {
         exit(failed == 0 ? 0 : 1)
     }
 
-    /// 23 Dec, 18:36:46: every start switched the headset, and waiting 1.5 s switched it back, for 22 s.
+    /// Every start switched the headset, and waiting 1.5 s switched it back, for 22 s.
     static func aHeadsetThatSwitchesIsReopenedAtOnce() {
         var m = MicSwitch()
         check(m.changed(early: true).min() ?? 9 <= 0.3, "the first change after a start is looked at quickly")
@@ -37,6 +37,12 @@ struct Tests {
         check(m.changed(early: true).min() ?? 0 >= 1.5, "a device that never settles is not reopened four times a second")
         check(m.changed(early: false).isEmpty, "a change of a steady microphone is rebuilt by the caller")
         check(m.changed(early: true).min() ?? 9 <= 0.3, "and the next switch is quick again")
+        var u = MicSwitch()
+        check(u.unsettled() <= 0.3, "a format that is not settled yet is looked at quickly")
+        for _ in 0..<50 { _ = u.unsettled() }
+        check(u.unsettled() >= 2, "one that never settles is not tried four times a second")
+        u.started()
+        check(u.unsettled() <= 0.3, "and after a start it is quick again")
     }
 
     static func layout(_ id: String) -> KeyLayout? {

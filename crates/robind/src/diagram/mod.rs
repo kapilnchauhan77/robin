@@ -84,8 +84,9 @@ pub enum DgIn {
     Transcript { t: Transcript, robin: bool },
     /// Said to Robin while drawing, not a command: the model does exactly this ("add a box called Payments").
     Request { text: String, speech_end: Option<f64> },
-    /// The app heard the speaker start talking again.
-    Voice { t: f64 },
+    /// The app heard the speaker start talking again. `held_the`: an order is held back and stops on "the" now
+    /// (`Splitter::held_the`).
+    Voice { t: f64, held_the: Option<String> },
     /// Ops a lesson drew (teach.rs), in the model's op format, applied as they are on the lesson board: a board of its
     /// own that is never saved and never in drawing mode. Started by the first ops. Refused while the user draws.
     LessonOps(Vec<Value>),
@@ -300,6 +301,8 @@ pub struct Tracker {
     called: Option<f64>,
     /// The app heard a voice at this time, and no words of it came yet.
     spoke: Option<f64>,
+    /// An order that was held back stopped on "the" at this time: the words before it.
+    held_the: Option<(f64, String)>,
 }
 
 fn norm_words(s: &str) -> Vec<String> {
@@ -391,6 +394,13 @@ fn removes_them(order: &str) -> bool {
         let c = order_words(&w[i..].join(" ")).join(" ");
         VERBS.iter().any(|v| c.strip_prefix(v).is_some_and(|r| r.starts_with(' ')))
     })
+}
+
+/// The order ends on "them", which may be "the" and a pause: the recogniser makes one of the other. Always possible for
+/// a removal, where a wrong guess costs most, and else when it had "the" there first (`the`).
+fn guessed(order: &str, the: bool) -> bool {
+    const REFERS: &[&str] = &["them", "that", "this", "these", "those", "it"];
+    removes_them(order) || the && order.split_whitespace().last().is_some_and(|w| REFERS.contains(&normalize(w).as_str()))
 }
 
 /// "Remove them" that was heard as "remove the" first: the word that was said, so that nothing is taken for "them".
@@ -651,6 +661,11 @@ impl Tracker {
         }
     }
 
+    /// An order that this tracker does not see yet stops on "the" after the words `before`.
+    pub fn on_held_the(&mut self, t: f64, before: String) {
+        self.held_the = Some((t, before));
+    }
+
     /// A request to Robin: whatever was said before it, then the request. Without a `speech_end` it does not wait for more.
     pub fn request(&mut self, text: &str, speech_end: Option<f64>) -> Vec<Piece> {
         // The request may have the words before it in it: they go once.
@@ -679,13 +694,15 @@ impl Tracker {
             piece.maybe = crate::look::thanks_and_talk(text).is_some();
             piece.request = !piece.maybe;
             let open = order_open(text);
-            let guessed = !open && piece.request && self.guessed(text);
+            let the = self.stopped_on_the(text, speech_end);
+            self.held_the = None;
+            let guessed = !open && piece.request && guessed(text, the);
             match speech_end.filter(|_| open || guessed) {
                 Some(end) => {
                     self.voice = None;
                     // It had "the" at its end: the word after that is likely to come, and nothing is deleted before.
-                    let wait = if guessed && self.had_article() { MAX_HOLD_MS } else { UNFINISHED_MS };
-                    let cut = guessed && self.had_article() && removes_them(text);
+                    let wait = if guessed && the { MAX_HOLD_MS } else { UNFINISHED_MS };
+                    let cut = guessed && the && removes_them(text);
                     if cut {
                         piece.text = with_the(text);
                     }
@@ -697,11 +714,12 @@ impl Tracker {
         out
     }
 
-    /// The order ends on "them", which may be "the" and a pause: the recogniser makes one of the other. Always possible
-    /// for a removal, where a wrong guess costs most, and else when it had "the" there first.
-    fn guessed(&self, order: &str) -> bool {
-        const REFERS: &[&str] = &["them", "that", "this", "these", "those", "it"];
-        removes_them(order) || self.had_article() && order.split_whitespace().last().is_some_and(|w| REFERS.contains(&normalize(w).as_str()))
+    /// `order` had "the" or "a" where its last word is now, also while it was held back.
+    fn stopped_on_the(&self, order: &str, end: Option<f64>) -> bool {
+        let w = norm_words(order);
+        self.had_article() || self.held_the.as_ref().zip(end).is_some_and(|((t, before), end)| {
+            (t - end).abs() < MAX_HOLD_MS && w.len() > 1 && before.ends_with(&w[..w.len() - 1].join(" "))
+        })
     }
 
     /// The last word of what is being said was "the" or "a" before.
@@ -762,7 +780,7 @@ impl Tracker {
         // "Undo" is whole once the utterance is over. While it goes on, "the last change" may follow.
         let open = order.is_some_and(|o| !o.iter().any(|x| ends_sentence(x)) && ({
             let o = normalize(&o.join(" "));
-            order_open(&o) || self.guessed(&o)
+            order_open(&o) || guessed(&o, self.had_article())
         } || matches!(o, [w] if crate::engine::draw_verb_first(&normalize(w)))));
         Some(end + if open { MAX_HOLD_MS } else { COMMIT_LATE_MS })
     }
@@ -1354,9 +1372,12 @@ impl Ctl {
             DgIn::Reset => self.reset().await,
             DgIn::Transcript { t, robin } => self.on_transcript(&t, robin).await,
             DgIn::Request { text, speech_end } => self.on_request(&text, speech_end).await,
-            DgIn::Voice { t } => {
+            DgIn::Voice { t, held_the } => {
                 if let Some(st) = self.st.as_mut() {
                     st.tracker.on_voice(t);
+                    if let Some(before) = held_the {
+                        st.tracker.on_held_the(t, before);
+                    }
                 }
             }
             DgIn::LessonOps(ops) => self.lesson_ops(&ops).await,

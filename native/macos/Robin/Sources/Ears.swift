@@ -71,6 +71,18 @@ struct MicSwitch {
         tries += 1
         return tries <= Self.quickTries ? [Self.quickS, Self.earlyS] : [Self.earlyS]
     }
+
+    static let slowS = 2.0
+    private var unsettledTries = 0
+
+    /// The device and the engine report different formats. Returns the wait until the next try: `slowS` once the quick
+    /// ones did not help, and then with a new engine, as the old one can keep a stale format.
+    mutating func unsettled() -> Double {
+        unsettledTries += 1
+        return unsettledTries <= Self.quickTries ? Self.quickS : Self.slowS
+    }
+
+    mutating func started() { unsettledTries = 0 }
 }
 
 /// Live mic or test file -> SpeechAnalyzer -> protocol transcript messages.
@@ -632,15 +644,16 @@ final class Ears: @unchecked Sendable {
         // The tap format must match the device. Right after a device change the node can still report the old
         // format, and installTap would throw (uncatchable): wait and try again instead.
         let hw = input.inputFormat(forBus: 0)
-        if hw.sampleRate != inFmt.sampleRate || (!input.isVoiceProcessingEnabled && hw.channelCount != inFmt.channelCount) {
+        if hw.sampleRate > 0, hw.sampleRate != inFmt.sampleRate || (!input.isVoiceProcessingEnabled && hw.channelCount != inFmt.channelCount) {
             log("mic format not settled (\(Int(hw.sampleRate)) Hz \(hw.channelCount) ch vs \(Int(inFmt.sampleRate)) Hz \(inFmt.channelCount) ch), retrying")
             status("Switching microphone")
-            retryMic(gen, after: MicSwitch.quickS); return
+            let wait = lock.withLock { micSwitch.unsettled() }
+            retryMic(gen, after: wait, newEngine: wait >= MicSwitch.slowS); return
         }
         lock.lock(); let f = format; lock.unlock()
-        guard inFmt.sampleRate > 0, inFmt.channelCount > 0, let f, let conv = AVAudioConverter(from: inFmt, to: f) else {
+        guard hw.sampleRate > 0, inFmt.sampleRate > 0, inFmt.channelCount > 0, let f, let conv = AVAudioConverter(from: inFmt, to: f) else {
             log("no usable input device"); status("No microphone")
-            retryMic(gen); return
+            retryMic(gen, newEngine: true); return
         }
         // Voice processing can give several channels with the processed voice on the first: take that one.
         if inFmt.channelCount > 1 && f.channelCount == 1 { conv.channelMap = [0] }
@@ -663,7 +676,7 @@ final class Ears: @unchecked Sendable {
         if isPaused { return }
         e.prepare()
         lock.withLock { micStartedAt = Date() }
-        do { try e.start(); lock.withLock { micStartedAt = Date() }; log("mic started (\(Int(inFmt.sampleRate)) Hz, \(inFmt.channelCount) ch)") }
+        do { try e.start(); lock.withLock { micStartedAt = Date(); micSwitch.started() }; log("mic started (\(Int(inFmt.sampleRate)) Hz, \(inFmt.channelCount) ch)") }
         catch where voiceProcessing {
             log("engine start failed with voice processing, retrying without: \(error.localizedDescription)")
             voiceProcessing = false
@@ -682,10 +695,10 @@ final class Ears: @unchecked Sendable {
         }
     }
 
-    private func retryMic(_ gen: Int, after s: Double = 2) {
+    private func retryMic(_ gen: Int, after s: Double = MicSwitch.slowS, newEngine: Bool = false) {
         micQueue.asyncAfter(deadline: .now() + s) { [self] in
             guard gen == micGeneration, !isPaused, !micReady else { return }
-            installTapAndStart()
+            if newEngine { startMic() } else { installTapAndStart() }
         }
     }
 }

@@ -1,0 +1,548 @@
+import AppKit
+import AVFoundation
+
+// Tests of settings.json, rules.md, robin-hook, the restart of robind and what Robin must not do to its own settings.
+// Everything is in a temporary folder with its own socket. robind and robin-hook are stand-ins: robind is a copy of this
+// program (see `runAsHelper`). No window comes on the screen, no key or click is posted, no microphone is opened.
+
+/// The app's side of a robind: takes one connection after another and keeps what the app sends.
+final class FakeSocket: @unchecked Sendable {
+    private let lock = NSLock()
+    private var got: [[String: Any]] = []
+
+    init(_ path: String) {
+        let s = FakeSocket.listen(path)
+        Thread.detachNewThread { [self] in
+            while true {
+                let c = accept(s, nil, nil)
+                if c < 0 { return }
+                Thread.detachNewThread { [self] in read(c) }
+            }
+        }
+    }
+
+    static func listen(_ path: String) -> Int32 {
+        unlink(path)
+        let s = socket(AF_UNIX, SOCK_STREAM, 0)
+        var a = sockaddr_un()
+        a.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &a.sun_path) { $0.copyBytes(from: path.utf8.prefix(100)) }
+        let r = withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(s, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+        precondition(r == 0 && Darwin.listen(s, 4) == 0, "no test socket")
+        return s
+    }
+
+    private func read(_ c: Int32) {
+        let f = FileHandle(fileDescriptor: c)
+        while let h = try? f.read(upToCount: 4), h.count == 4, let b = try? f.read(upToCount: h.reduce(0) { $0 << 8 | Int($1) }) {
+            if let m = (try? JSONSerialization.jsonObject(with: b)) as? [String: Any] { lock.withLock { got.append(m) } }
+        }
+    }
+
+    /// What came of these types since the last call.
+    func take(_ types: String...) -> [[String: Any]] {
+        lock.withLock {
+            let out = got.filter { types.contains($0["type"] as? String ?? "") }
+            got.removeAll { types.contains($0["type"] as? String ?? "") }
+            return out
+        }
+    }
+}
+
+extension Tests {
+    /// Words that stand for a setting, a rule, a name, me.md and speech. No log line may have one (W13).
+    private static let markers = ["zqsetting", "zqrule", "zqname", "zqabout", "zqspoken", "zqhook"]
+    private static let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("rs-\(getpid())")
+    private static let programs = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS")
+
+    /// Started as "robind" this program is the stand-in: it notes its start, listens, and ends on SIGTERM. With a file
+    /// "crash" beside its socket it ends at once.
+    static func runAsHelper() {
+        let a = CommandLine.arguments
+        guard a[0].hasSuffix("/robind"), a.count > 2 else { return }
+        let dir = (a[2] as NSString).deletingLastPathComponent
+        let f = fopen(dir + "/starts", "a")!
+        fputs("\(getpid())\n", f)
+        fclose(f)
+        if access(dir + "/crash", F_OK) == 0 { exit(1) }
+        alarm(120)   // also when the tests were killed
+        let s = FakeSocket.listen(a[2])
+        while true { _ = accept(s, nil, nil) }
+    }
+
+    static func settingsFileTests() {
+        try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try! FileManager.default.createDirectory(at: programs, withIntermediateDirectories: true)
+        let logFile = dir.appendingPathComponent("log").path
+        let keep = dup(STDERR_FILENO), l = open(logFile, O_WRONLY | O_CREAT | O_APPEND, 0o600)
+        dup2(l, STDERR_FILENO)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        settingsKeepWhatTheyDoNotChange()
+        settingsThatCanNotBeRead()
+        aFailedWriteChangesNothing()
+        aboutMe()
+        firstRunValues()
+        ruleTable()
+        ruleLinesThatAreRefused()
+        quietHours()
+        agentAlerts()
+        voices()
+        heardAndLevel()
+        setenv("ROBIN_SOCKET", dir.appendingPathComponent("a.sock").path, 1)
+        guard socketPath().hasPrefix(dir.path) else { return check(false, "the tests have their own socket") }
+        let socket = FakeSocket(socketPath()), daemon = Daemon()
+        var connected = false
+        daemon.onConnect = { connected = true }
+        daemon.start(spawn: false)
+        check(wait { connected }, "the app connects")
+        frontAppIsNeverRobin(daemon, socket)
+        stoppedNotifications(daemon, socket)
+        robinsHandsStayOffItsOwnSettings(daemon, socket)
+        keysInSettings(daemon, socket)
+        restarts()
+
+        dup2(keep, STDERR_FILENO)
+        let log = (try? String(contentsOfFile: logFile, encoding: .utf8)) ?? ""
+        check(log.contains("transcript") && log.contains("agent alerts"), "the log was written during these tests")
+        for m in markers { check(!log.lowercased().contains(m), "\(m) is in the log") }
+    }
+
+    private static func wait(_ s: Double = 20, _ ok: () -> Bool) -> Bool {
+        let end = Date().addingTimeInterval(s)
+        while !ok() { if Date() > end { return false }; RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        return true
+    }
+    private static func pump(_ s: Double) { _ = wait(s) { false } }
+
+    private static func result<T: Sendable>(_ work: @escaping @Sendable () async -> T) -> T? {
+        var out: T?
+        Task { @MainActor in out = await work() }
+        _ = wait { out != nil }
+        return out
+    }
+
+    private static func folder(_ name: String) -> URL {
+        let u = dir.appendingPathComponent(name)
+        try! FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+        return u
+    }
+    private static func names(_ u: URL) -> [String] { ((try? FileManager.default.contentsOfDirectory(atPath: u.path)) ?? []).sorted() }
+    private static func mode(_ u: URL) -> Int { (try? FileManager.default.attributesOfItem(atPath: u.path))?[.posixPermissions] as? Int ?? -1 }
+    private static func put(_ s: String, _ u: URL) { try! Data(s.utf8).write(to: u) }
+    private static func bytes(_ u: URL) -> String? { (try? Data(contentsOf: u)).map { String(decoding: $0, as: UTF8.self) } }
+    private static func fails(_ work: () throws -> Void) -> Bool { do { try work(); return false } catch { return true } }
+
+    // MARK: settings.json
+
+    /// W3
+    static func settingsKeepWhatTheyDoNotChange() {
+        let d = folder("w3"), real = d.appendingPathComponent("real.json"), link = d.appendingPathComponent("settings.json")
+        put(#"{"zqsetting":{"list":[1,{"on":true}],"none":null},"big":9007199254740993,"huge":18446744073709551615,"half":0.1,"speak_answers":true}"#, real)
+        chmod(real.path, 0o644)
+        try! FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+        let rev = try? SettingsFile.set("speak_answers", false, at: link)
+        let text = bytes(real) ?? ""
+        for part in ["9007199254740993", "18446744073709551615", "\"half\" : 0.1", "\"none\" : null", "\"on\" : true", "\"speak_answers\" : false"] {
+            check(text.contains(part), "kept or set: \(part)")
+        }
+        check(mode(real) == 0o600, "settings.json is private, also when it was not")
+        check((try? FileManager.default.destinationOfSymbolicLink(atPath: link.path)) == real.path, "a link stays a link")
+        check(rev != nil && (try? SettingsFile.read(link).rev) == rev, "the new rev is that of the file")
+        check(SettingsFile.rev(Data("abc".utf8)) == "ba7816bf8f01cfea", "rev as robind has it")
+        let new = d.appendingPathComponent("Robin/settings.json")
+        _ = try? SettingsFile.set("voice", NSNull(), at: new)
+        check((try? SettingsFile.read(new).json["voice"]) is NSNull, "a missing file is made")
+        check(mode(new) == 0o600 && mode(new.deletingLastPathComponent()) == 0o700, "and its folder, both private")
+        check(names(d) == ["Robin", "real.json", "settings.json"], "no temporary file is left")
+    }
+
+    static func settingsThatCanNotBeRead() {
+        let d = folder("bad"), f = d.appendingPathComponent("settings.json")
+        for bad in ["", "[]", #"{"brain":"claude""#, "zqsetting"] {
+            put(bad, f)
+            check(fails { _ = try SettingsFile.set("brain", "codex", at: f) } && bytes(f) == bad, "\(bad.count) bytes that are no JSON object stay")
+        }
+        let latin = Data(#"{"a":""#.utf8) + [0xE9] + Data(#""}"#.utf8)
+        try! latin.write(to: f)
+        check(fails { _ = try SettingsFile.set("brain", "codex", at: f) } && (try? Data(contentsOf: f)) == latin, "text that is not UTF-8 stays")
+        let long = #"{"a":""# + String(repeating: "x", count: SettingsFile.limit - 20) + #""}"#
+        put(long, f)
+        check(fails { _ = try SettingsFile.set("voice", String(repeating: "y", count: 40), at: f) } && bytes(f) == long, "no file that robind finds too big")
+        put("{}", f)
+        chmod(f.path, 0)
+        check(fails { _ = try SettingsFile.set("brain", "codex", at: f) }, "no permission is no empty file")
+        chmod(f.path, 0o600)
+        check(bytes(f) == "{}", "and it stays as it was")
+        try! FileManager.default.removeItem(at: f)
+        try! FileManager.default.createSymbolicLink(atPath: f.path, withDestinationPath: d.path + "/nothing")
+        check(fails { _ = try SettingsFile.set("brain", "codex", at: f) }, "a link to nothing is no missing file")
+        check(fails { try SettingsFile.write(Data("x".utf8), to: f, mode: nil) } && names(d) == ["settings.json"], "and nothing takes its place")
+    }
+
+    /// W4. Each step fails for real, but for fsync, which can't be made to.
+    static func aFailedWriteChangesNothing() {
+        let d = folder("w4"), f = d.appendingPathComponent("rules.md")
+        put("old zqrule", f)
+        func unchanged(_ step: String) {
+            check(fails { try SettingsFile.write(Data(String(repeating: "n", count: 5000).utf8), to: f, mode: nil) }, "\(step): the write says it failed")
+        }
+        func same(_ step: String) { check(bytes(f) == "old zqrule" && names(d) == ["rules.md"], "\(step): the old bytes and no other file") }
+        chmod(d.path, 0o500)
+        unchanged("new file")
+        chmod(d.path, 0o700)
+        same("new file")
+        // A full disk fails in the same call.
+        signal(SIGXFSZ, SIG_IGN)
+        var was = rlimit()
+        getrlimit(RLIMIT_FSIZE, &was)
+        var small = rlimit(rlim_cur: 1000, rlim_max: was.rlim_max)
+        setrlimit(RLIMIT_FSIZE, &small)
+        unchanged("write")
+        setrlimit(RLIMIT_FSIZE, &was)
+        same("write")
+        SettingsFile.sync = { _ in errno = EIO; return -1 }
+        unchanged("sync")
+        SettingsFile.sync = { fsync($0) }
+        same("sync")
+        chflags(f.path, UInt32(UF_IMMUTABLE))
+        unchanged("rename")
+        chflags(f.path, 0)
+        same("rename")
+        check(!fails { try SettingsFile.write(Data("new".utf8), to: f, mode: nil) } && bytes(f) == "new", "and then it works")
+    }
+
+    /// W7, the part of the file: me.md is written as it is, and a change from outside shows in `rev`.
+    static func aboutMe() {
+        let d = folder("w7"), f = d.appendingPathComponent("me.md")
+        check((try? SettingsFile.text(f)) ?? nil == nil, "no file yet")
+        let text = "\u{FEFF}I am zqabout.\r\n<!-- cafe\u{301} -->\r\n"
+        put(text, f)
+        chmod(f.path, 0o640)
+        guard let first = try? SettingsFile.text(f) else { return check(false, "me.md is read") }
+        check(Array(first.text.utf8) == Array(text.utf8), "every byte is in the text")
+        try? SettingsFile.write(Data((first.text + "More.\r\n").utf8), to: f, mode: nil)
+        check(bytes(f)?.utf8.elementsEqual((text + "More.\r\n").utf8) == true && mode(f) == 0o640, "and in the file, which keeps its permissions")
+        check((try? SettingsFile.text(f)?.rev) != first.rev, "a changed file has another rev")
+        let draft = d.appendingPathComponent("Robin/me.draft")
+        try? SettingsFile.write(Data(text.utf8), to: draft, mode: 0o600)
+        check(bytes(draft) == text && mode(draft) == 0o600, "a draft is private")
+    }
+
+    /// W12
+    static func firstRunValues() {
+        func run(_ name: String, ambient: Bool?, files: [String]) -> (json: [String: Any]?, support: URL, file: URL) {
+            let s = folder(name + "/support"), f = dir.appendingPathComponent(name + "/Robin/settings.json")
+            for n in files { put("", s.appendingPathComponent(n)) }
+            SettingsFile.firstRun(at: f, support: s, ambientHelp: ambient)
+            return (try? SettingsFile.read(f).json, s, f)
+        }
+        let new = run("new", ambient: nil, files: [])
+        check(new.json?.isEmpty == true && mode(new.file) == 0o600, "a new user has an empty object")
+        let used = run("used", ambient: nil, files: ["audit.jsonl"]).json as? [String: Bool]
+        check(used == ["ambient_help": false, "notification_summaries": true], "someone who used Robin keeps the summaries")
+        let on = run("on", ambient: true, files: []).json as? [String: Bool]
+        check(on == ["ambient_help": true, "notification_summaries": true], "and Ambient help")
+        let quiet = run("quiet", ambient: false, files: ["audit.jsonl", "voice_off"])
+        check(quiet.json as? [String: Bool] == ["ambient_help": false, "notification_summaries": true, "speak_answers": false], "\"Robin, quiet\" stays")
+        check(names(quiet.support) == ["audit.jsonl"], "and its old file goes")
+        put(#"{"speak_answers":true}"#, quiet.file)
+        SettingsFile.firstRun(at: quiet.file, support: quiet.support, ambientHelp: true)
+        check(bytes(quiet.file) == #"{"speak_answers":true}"#, "a file that is there is left alone")
+        // The disk takes no file: nothing is lost, and the next launch does it.
+        let s = folder("full/support"), home = folder("full/home"), f = home.appendingPathComponent("Robin/settings.json")
+        put("", s.appendingPathComponent("voice_off"))
+        chmod(home.path, 0o500)
+        check(!SettingsFile.firstRun(at: f, support: s, ambientHelp: nil) && names(s) == ["voice_off"], "a failed write keeps voice_off")
+        chmod(home.path, 0o700)
+        check(SettingsFile.firstRun(at: f, support: s, ambientHelp: nil) && names(s) == [], "and the next one works")
+        check((try? SettingsFile.read(f).json["speak_answers"]) as? Bool == false, "with its value")
+    }
+
+    // MARK: rules.md
+
+    /// W5 and W6: the input, the text after adding "zqrule" to Never, and that removing it gives the first bytes back.
+    static func ruleTable() {
+        let table: [(String, String, String)] = [
+            ("one item", "## Never\n- a\n\n## Ask first\n- b\n", "## Never\n- a\n- zqrule\n\n## Ask first\n- b\n"),
+            ("no item", "## Never\n\n## Ask first\n- b\n", "## Never\n- zqrule\n\n## Ask first\n- b\n"),
+            ("comment on the line", "## Never\n- a <!-- x -->\n", "## Never\n- a <!-- x -->\n- zqrule\n"),
+            ("comment from an item on", "## Never\n- a <!-- x\ny\nz -->\ntext\n", "## Never\n- a <!-- x\ny\nz -->\ntext\nzqrule\n"),
+            ("nothing after the comment", "## Never\n- a <!-- x\n- y\nz -->\n## Allowed\n", "## Never\n- a <!-- x\n- y\nz -->\n- zqrule\n## Allowed\n"),
+            ("comment into the next heading", "## Never\n- a <!-- x\ny --> ## Allowed\n- b\n", "## Never\n- zqrule\n- a <!-- x\ny --> ## Allowed\n- b\n"),
+            ("comment that never ends", "## Never\n- a\n- b <!-- x\n- y\n", "## Never\n- a\n- zqrule\n- b <!-- x\n- y\n"),
+            ("comment from the heading on", "## Never <!-- x\n- y\n-->\n", "## Never <!-- x\n- y\n-->\n- zqrule\n"),
+            ("heading in a comment", "<!--\n## Never\n- a\n-->\n## Never\n- b\n", "<!--\n## Never\n- a\n-->\n## Never\n- b\n- zqrule\n"),
+            ("Windows line ends", "## Never\r\n- a\r\n\r\n## Allowed\r\n", "## Never\r\n- a\r\n- zqrule\r\n\r\n## Allowed\r\n"),
+            ("no last line end", "## Never\n- a", "## Never\n- a\n- zqrule"),
+            ("no last line end, Windows", "x\r\n## Never", "x\r\n## Never\r\n- zqrule"),
+            ("tabs", "##\tNever\t\n\t- a\t\n", "##\tNever\t\n\t- a\t\n\t- zqrule\n"),
+            ("tab after the dash is no bullet", "## Never\n-\ta\n", "## Never\n-\ta\nzqrule\n"),
+            ("stars", "## Never\n* a\n*   b\n", "## Never\n* a\n*   b\n*   zqrule\n"),
+            ("numbers", "## Never\n1. a\n2. b\n", "## Never\n1. a\n2. b\n3. zqrule\n"),
+            ("number 1000 is no bullet", "## Never\n999. a\n", "## Never\n999. a\n- zqrule\n"),
+            ("two headings", "## Never\n- a\n## Allowed\n## Never\n- b\n", "## Never\n- a\n- zqrule\n## Allowed\n## Never\n- b\n"),
+            ("deeper heading, other case", "### NEVER\n- a\n", "### NEVER\n- a\n- zqrule\n"),
+            ("title in the section", "## Never\n# Title\n- a\n", "## Never\n# Title\n- a\n- zqrule\n"),
+            ("unknown section", "## Notes\n- a\n## Never\n- b\n## Notes\n- c\n", "## Notes\n- a\n## Never\n- b\n- zqrule\n## Notes\n- c\n"),
+            ("emoji", "## Never\n- \u{1F469}\u{200D}\u{1F4BB} e\u{301}\n", "## Never\n- \u{1F469}\u{200D}\u{1F4BB} e\u{301}\n- zqrule\n"),
+        ]
+        for (name, before, after) in table {
+            let added = (try? RulesFile.add("zqrule", to: .never, in: before)) ?? "refused"
+            check(added.utf8.elementsEqual(after.utf8), "add, \(name): \(added.debugDescription)")
+            let back = RulesFile.remove("zqrule", from: .never, in: added)
+            check(back.utf8.elementsEqual(before.utf8), "add and remove, \(name): \(back.debugDescription)")
+        }
+        let missing: [(String, String)] = [
+            ("", "## Ask first\n- a\n"), ("# Rules\n", "# Rules\n\n## Ask first\n- a\n"),
+            ("## Never\n- b\n\n", "## Never\n- b\n\n## Ask first\n- a\n"), ("# Rules", "# Rules\n\n## Ask first\n- a"),
+        ]
+        for (before, after) in missing {
+            let got = try? RulesFile.add(" a ", to: .askFirst, in: before)
+            check(got == after, "a section that is not there: \(got.debugDescription)")
+        }
+        let removed: [(String, String, String)] = [
+            ("- a <!-- why -->\n- b\n", "<!-- why -->\n- b\n", "its comment stays"),
+            ("  - a <!-- why\n- b -->\n", "<!-- why\n- b -->\n", "also one that goes on"),
+            ("<!-- why\n--> - a\n- b\n", "<!-- why\n-->\n- b\n", "also one that ends there"),
+            ("- <!-- x -->a\n* a\n1. a\na\n- a b\n", "<!-- x -->\n- a b\n", "every line that says it, and no other"),
+            ("- b\n- a", "- b", "the last line"),
+            ("- b\n## Allowed\n- a\n## never\n- a\n", "- b\n## Allowed\n- a\n## never\n", "where the section goes on, not in another"),
+            ("- \u{e9}\n- e\u{301}\n", "- \u{e9}\n- e\u{301}\n", "nothing when no line says it"),
+        ]
+        for (before, after, what) in removed {
+            let got = RulesFile.remove("a", from: .never, in: "## Never\n" + before)
+            check(got.utf8.elementsEqual(("## Never\n" + after).utf8), "remove: \(what): \(got.debugDescription)")
+        }
+        check(RulesFile.remove("e\u{301}", from: .never, in: "## Never\n- \u{e9}\n- e\u{301}\n").utf8.elementsEqual("## Never\n- \u{e9}\n".utf8), "the same letter in other bytes is another rule")
+        let apps = "## Ignore apps\n- `Key Chain`\n"
+        check(RulesFile.remove("Key Chain", from: .ignoreApps, in: apps) == "## Ignore apps\n", "an app in backticks")
+        check((try? RulesFile.add("Key Chain", to: .ignoreApps, in: apps)) == apps, "an app that is there is not added again")
+        check((try? RulesFile.add("send in `Mail`", to: .never, in: "## Never\n- send in Mail\n")) == "## Never\n- send in Mail\n- send in `Mail`\n", "a rule for one app is another rule")
+    }
+
+    static func ruleLinesThatAreRefused() {
+        for bad in ["", "  ", "a\nb", "a\r\n## Never", "a\u{2028}b", "# a", "a <!-- b", "a --> b"] {
+            check(fails { _ = try RulesFile.add(bad, to: .never, in: "## Never\n") }, "\(bad.debugDescription) is refused")
+        }
+        for open in ["## Notes\n- a <!-- b\n", "## Never <!-- a\n- b\n"] {
+            check(fails { _ = try RulesFile.add("a", to: .never, in: open) }, "no line goes into a comment that never ends")
+        }
+        check((try? RulesFile.add("- a", to: .never, in: "## Never\nb\n")) == "## Never\nb\n- - a\n", "a rule that starts with a dash reads back whole")
+    }
+
+    static func quietHours() {
+        let file = "## Quiet hours\r\n* 22:00-07:00 <!-- nights -->\r\n"
+        check((try? RulesFile.setQuiet(old: "22:00-07:00", new: "23:00-06:00", in: file)) == "## Quiet hours\r\n* 23:00-06:00 <!-- nights -->\r\n", "a new range in the old one's place")
+        check((try? RulesFile.setQuiet(old: "22:00-07:00", new: nil, in: file)) == "## Quiet hours\r\n<!-- nights -->\r\n", "off")
+        check((try? RulesFile.setQuiet(old: nil, new: "22:00-07:00", in: "")) == "## Quiet hours\n- 22:00-07:00\n", "on")
+        check(fails { _ = try RulesFile.setQuiet(old: "21:00-07:00", new: "23:00-06:00", in: file) }, "a range that an editor changed is not replaced")
+        check((try? RulesFile.setQuiet(old: "1 pm - 2 pm", new: "13:00-15:00", in: "## Quiet hours\n1 pm <!-- lunch -->- 2 pm\n")) == "## Quiet hours\n13:00-15:00<!-- lunch -->\n", "a comment inside the range stays")
+    }
+
+    // MARK: robin-hook, voice, microphone
+
+    static func agentAlerts() {
+        let hook = programs.appendingPathComponent("robin-hook")
+        func program(_ body: String) { put("#!/bin/sh\n" + body, hook); chmod(hook.path, 0o755) }
+        try? FileManager.default.removeItem(at: hook)
+        check(result { await AgentAlerts.set("claude", on: true) } == false, "no program")
+        program(#"echo zqhook >&2; [ "$*" = "status --json" ] && echo '{"claude":"on","codex":"unreadable","can_install":false}'"#)
+        check(result { await AgentAlerts.status() } == AgentAlerts.State(claude: "on", codex: "unreadable", canInstall: false), "the status line")
+        for (what, body) in [("a word robind does not know", #"echo '{"claude":"maybe","codex":"off","can_install":true}'"#), ("no JSON", "echo zqhook"), ("a failure", #"echo '{"claude":"on","codex":"off","can_install":true}'; exit 1"#)] {
+            program(body)
+            check(result { await AgentAlerts.status() } == .some(nil), "no state from \(what)")
+        }
+        let args = dir.appendingPathComponent("args").path
+        program("echo zqhook; echo \"$*\" >> '\(args)'; [ \"$1\" = install ]")
+        check(result { await AgentAlerts.set("codex", on: true) } == true, "exit 0 is a hook that is there")
+        check(result { await AgentAlerts.set("claude", on: false) } == false, "exit 1 is not")
+        check(bytes(URL(fileURLWithPath: args)) == "install --only codex\nuninstall --only claude\n", "one app at a time")
+    }
+
+    static func voices() {
+        guard let v = AVSpeechSynthesisVoice.speechVoices().first(where: { $0.identifier != Voice.voice(nil)?.identifier }) else { return check(false, "macOS has two voices") }
+        check(Voice.voice(v.identifier)?.identifier == v.identifier, "the voice that was picked")
+        check(Voice.voice("com.example.gone")?.identifier == Voice.voice(nil)?.identifier, "one that is gone gives way to the best one")
+    }
+
+    static func heardAndLevel() {
+        for (said, want) in [("Robin, open Mail.", "Robin, open Mail."), ("Okay. Robin, quit Mail.", "Robin, quit Mail."), ("hey robyn what time is it", "hey robyn what time is it"),
+                             ("I saw a robin in the garden.", nil), ("Robins are birds.", nil)] as [(String, String?)] {
+            check(Ears.toRobin(said) == want, "\(said) is for Robin or not")
+        }
+        let e = Ears(daemon: Daemon(), audioFile: nil)
+        var heard: [String] = [], levels: [Float] = []
+        e.onHeard = { heard.append($0) }
+        e.handle("Robin, open zqspoken", final: false)
+        pump(0.1)
+        check(heard.isEmpty, "not while it is said")
+        e.handle("Robin, open zqspoken now", final: true)
+        check(wait(5) { heard == ["Robin, open zqspoken now"] }, "the whole sentence, once it is over")
+
+        var t = 0.0
+        func sound(_ level: Float, _ s: Double) { for _ in 0..<Int(s * 50) { t += 20; e.hear([Float](repeating: level, count: 320), count: 320, rate: 16_000, arrivalMs: t) } }
+        sound(0.1, 1)
+        e.onLevel = { levels.append($0) }
+        sound(0.1, 1)
+        pump(0.1)
+        check((10...16).contains(levels.count) && levels.allSatisfy { abs($0 - 0.75) < 0.01 }, "-20 dB, about 15 times a second (\(levels.count))")
+        levels = []
+        sound(0.001, 0.1)
+        e.setPaused(true)
+        pump(0.1)
+        check(levels.count >= 2 && levels.allSatisfy { $0 == 0 }, "a quiet room, and a pause, show nothing")
+        e.setPaused(false)
+        levels = []
+        sound(0.1, 0.2)
+        e.onLevel = nil
+        pump(0.1)
+        check(levels.isEmpty, "nothing after the window closed")
+    }
+
+    // MARK: Robin and its own settings
+
+    private static func messages(_ d: Daemon, _ s: FakeSocket, _ types: String, _ work: () -> Void) -> [[String: Any]] {
+        _ = s.take(types)
+        work()
+        // The socket keeps the order: once the marker is there, so is everything before it.
+        d.send(["type": "marker"])
+        check(wait { !s.take("marker").isEmpty }, "the test socket answers")
+        return s.take(types)
+    }
+
+    /// S4
+    static func frontAppIsNeverRobin(_ d: Daemon, _ s: FakeSocket) {
+        guard let other = NSWorkspace.shared.runningApplications.first(where: { $0.processIdentifier != getpid() && $0.bundleIdentifier != nil }) else { return check(false, "an app runs") }
+        let front = FrontApp(daemon: d)
+        func activate(_ a: NSRunningApplication) {
+            NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didActivateApplicationNotification, object: nil, userInfo: [NSWorkspace.applicationUserInfoKey: a])
+        }
+        check(messages(d, s, "front_app") { front.report(.current) }.isEmpty, "Robin is no app in front")
+        check(messages(d, s, "front_app") { activate(other) }.map { $0["bundle_id"] as? String } == [other.bundleIdentifier], "another one is")
+        check(messages(d, s, "front_app") { activate(.current) }.isEmpty, "and stays it when Settings comes to the front")
+        check(messages(d, s, "front_app") { front.report(.current) }.map { $0["bundle_id"] as? String } == [other.bundleIdentifier], "also for a robind that just started")
+    }
+
+    static func stoppedNotifications(_ d: Daemon, _ s: FakeSocket) {
+        let w = NotificationWatcher(daemon: d), b = [Banner(app: "Mail", title: "zqname", body: "")]
+        w.start()
+        check(messages(d, s, "notification") { w.deliver(b) }.count == 1, "a banner")
+        w.stop()
+        check(messages(d, s, "notification") { w.deliver([Banner(app: "Mail", title: "other", body: "")]) }.isEmpty, "one that was being read at the stop is not sent")
+        w.start()
+        check(messages(d, s, "notification") { w.deliver(b) }.count == 1, "nothing is kept from before the stop")
+        w.stop()
+    }
+
+    /// W10. No action here could do anything if it were not refused: no text, no such key, no point, no such element.
+    static func robinsHandsStayOffItsOwnSettings(_ d: Daemon, _ s: FakeSocket) {
+        let hands = Hands(daemon: d, actions: Actions(daemon: d))
+        func error(_ action: [String: Any]) -> String? {
+            _ = s.take("act_result")
+            hands.handle(["type": "act", "id": "1", "action": action])
+            var r: [[String: Any]] = []
+            check(wait { r = s.take("act_result"); return !r.isEmpty }, "an answer")
+            return r.first?["error"] as? String
+        }
+        let kinds = ["type", "key", "click", "scroll", "press", "focus", "set_value"]
+        let own = "Robin's own settings are in front"
+        hands.frontPid = { getpid() }
+        for k in kinds { check(error(["kind": k, "text": "", "keys": "none", "dir": "none"]) == own, "\(k) with Robin in front") }
+        check(error(["kind": "wait", "ms": 1.0]) == nil, "a wait changes nothing")
+        hands.frontPid = { 1 }
+        for k in kinds where k != "type" { check(error(["kind": k, "keys": "none", "dir": "none"]) != own, "\(k) with another app in front") }
+        var walk = AXWalk()
+        walk.entries = ["e1": AXEntry(el: AXUIElementCreateApplication(getpid()), role: "AXButton", secure: false, frame: .zero)]
+        let snapshot = ElementStore.shared.replace(walk)
+        for k in ["press", "focus", "set_value", "click", "scroll"] { check(error(["kind": k, "el": "e1", "snapshot": snapshot, "dir": "none"]) == own, "\(k) on a control of Robin's") }
+    }
+
+    /// W9 and S3. The panels stay off the screen, and no key of the real keyboard counts.
+    static func keysInSettings(_ d: Daemon, _ s: FakeSocket) {
+        let off: @convention(block) (AnyObject) -> Void = { _ in }
+        method_setImplementation(class_getInstanceMethod(NSWindow.self, #selector(NSWindow.orderFrontRegardless))!, imp_implementationWithBlock(off))
+        let global: @convention(block) (AnyObject, UInt64, AnyObject) -> Any? = { _, _, _ in NSEvent.addLocalMonitorForEvents(matching: .tabletPoint) { $0 } }
+        method_setImplementation(class_getClassMethod(NSEvent.self, #selector(NSEvent.addGlobalMonitorForEvents(matching:handler:)))!, imp_implementationWithBlock(global))
+
+        func window(_ style: NSWindow.StyleMask) -> NSWindow { NSWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100), styleMask: style, backing: .buffered, defer: false) }
+        let settings = window([.titled, .closable]), panel = window(.borderless), popover = window(.borderless)
+        settings.addChildWindow(popover, ordered: .above)
+        settings.orderOut(nil)
+        func event(_ code: UInt16, _ w: NSWindow) -> NSEvent {
+            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: w.windowNumber, context: nil,
+                             characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code)!
+        }
+        check(event(36, settings).window === settings && !settings.isVisible, "an event of a window that is not on the screen")
+        let card = ChoiceCard(daemon: d), input = UserInputMonitor(daemon: d)
+        func press(_ code: UInt16, _ w: NSWindow) -> [[String: Any]] {
+            messages(d, s, "choice") { NSApplication.shared.postEvent(event(code, w), atStart: true); _ = NSApp.nextEvent(matching: .keyDown, until: Date().addingTimeInterval(1), inMode: .default, dequeue: true).map(NSApp.sendEvent) }
+        }
+        for (code, ok) in [(UInt16(36), true), (53, false)] {
+            card.show(id: "p\(code)", text: "zqrule", yes: "Send", no: "Cancel", ttlMs: 60_000)
+            pump(1.1)
+            for w in [settings, popover] { check(press(code, w).isEmpty && card.isUp("p\(code)"), "key \(code) in Settings answers no card") }
+            check(messages(d, s, "user_input") { input.own(event(53, settings)) }.map { $0["kind"] as? String } == ["key"], "Esc in Settings is only a key while a card waits")
+            check(messages(d, s, "user_input") { input.own(event(53, panel)) }.map { $0["kind"] as? String } == ["esc"], "and Esc elsewhere")
+            check(press(code, panel).map { $0["ok"] as? Bool } == [ok], "key \(code) in another window does")
+            pump(0.15)
+        }
+        check(messages(d, s, "user_input") { input.own(event(53, settings)) }.map { $0["kind"] as? String } == ["esc"], "Esc in Settings stops a task when no card waits")
+        let typed = messages(d, s, "user_input") { input.own(event(0, settings)) }
+        check(typed.count == 1 && Set(typed[0].keys) == ["type", "kind", "t"] && typed[0]["kind"] as? String == "key", "a key in Settings is a sign of the user, without what it was")
+        pump(0.15)   // a key soon after another is not reported anyway
+        check(messages(d, s, "user_input") { input.own(event(0, panel)) }.isEmpty, "a key in an answer field is not reported")
+        let click = NSEvent.mouseEvent(with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: settings.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        check(messages(d, s, "user_input") { input.own(click) }.map { $0["kind"] as? String } == ["click"], "so is a click")
+    }
+
+    // MARK: robind
+
+    /// W11
+    static func restarts() {
+        let robind = programs.appendingPathComponent("robind"), d = folder("w11")
+        try? FileManager.default.removeItem(at: robind)
+        try! FileManager.default.copyItem(at: Bundle.main.executableURL!, to: robind)
+        setenv("ROBIN_SOCKET", d.appendingPathComponent("r.sock").path, 1)
+        let starts = d.appendingPathComponent("starts"), crash = d.appendingPathComponent("crash")
+        func pids() -> [pid_t] { (bytes(starts) ?? "").split(separator: "\n").compactMap { pid_t($0) } }
+        func alive() -> [pid_t] { pids().filter { kill($0, 0) == 0 } }
+        let daemon = Daemon()
+        var up = 0, down = 0, stuck = 0, done: [Bool] = []
+        daemon.onConnect = { up += 1 }
+        daemon.onDisconnect = { down += 1 }
+        daemon.onStuck = { _ in stuck += 1 }
+        daemon.restartHelper { done.append($0) }
+        check(wait { done == [false] }, "nothing to restart before the start")
+        daemon.start(spawn: true)
+        check(wait { up == 1 }, "robind starts")
+        // More than the 3 failures in a row that mean a minute's wait.
+        for i in 1...5 {
+            done = []
+            daemon.restartHelper { done.append($0) }
+            check(wait { !done.isEmpty } && done == [true] && pids().count == i + 1, "restart \(i) starts one robind")
+            check(alive() == pids().suffix(1), "and only that one runs")
+        }
+        // The app can also reach the old one for a moment while that ends, so there may be more of both.
+        check(up >= 6 && down == up - 1 && stuck == 0, "each restart is a disconnect and a connect, and no failure")
+        done = []
+        daemon.restartHelper { done.append($0) }
+        daemon.restartHelper { done.append($0) }
+        check(wait { done.count == 2 } && done == [true, true] && alive().count == 1, "two at once end with one robind")
+
+        put("", crash)
+        let before = pids().count, at = Date()
+        if let p = alive().first { kill(p, SIGKILL) }
+        check(wait { pids().count == before + 1 } && Date().timeIntervalSince(at) >= 1, "a crash is a failure: the next start waits")
+        check(wait { stuck == 1 }, "and after some more Robin says so")
+        done = []
+        daemon.restartHelper(timeout: 1) { done.append($0) }
+        check(wait { !done.isEmpty } && done == [false], "a restart that does not help says so")
+        unlink(crash.path)
+        done = []
+        daemon.restartHelper { done.append($0) }
+        check(wait { !done.isEmpty } && done == [true], "it does not wait out the minute")
+        daemon.shutdown()
+        check(alive().isEmpty, "none is left")
+    }
+}

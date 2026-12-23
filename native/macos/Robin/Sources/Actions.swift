@@ -55,21 +55,25 @@ final class Actions {
     }
 }
 
-/// Reports the frontmost app to the daemon.
+/// Reports the frontmost app to the daemon. Never Robin itself: with its settings in front, the user's app is the one from
+/// before.
 @MainActor
 final class FrontApp {
     let daemon: Daemon
+    private var last: NSRunningApplication?
     init(daemon: Daemon) {
         self.daemon = daemon
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
         ) { [weak self] n in
             let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            MainActor.assumeIsolated { self?.report(app) }
+            MainActor.assumeIsolated { if app?.processIdentifier != getpid() { self?.report(app) } }
         }
     }
     func report(_ app: NSRunningApplication? = NSWorkspace.shared.frontmostApplication) {
-        guard let app else { return }
+        // A robind that just started knows no app yet, so it gets the one from before.
+        guard let app = app?.processIdentifier == getpid() ? last : app else { return }
+        last = app
         daemon.send(["type": "front_app", "name": app.localizedName ?? "",
                      "bundle_id": app.bundleIdentifier as Any? ?? NSNull()])
     }

@@ -518,6 +518,12 @@ private final class KeyPanel: NSPanel {
     override var canBecomeKey: Bool { true }
 }
 
+extension NSWindow {
+    /// The settings window, or a sheet or popover on it. Only that window of Robin's has a title bar: the mark, the ink
+    /// and the cards are borderless panels.
+    var isSettings: Bool { styleMask.contains(.titled) || (sheetParent ?? parent)?.isSettings ?? false }
+}
+
 /// Which keys answer a choice card. Keys typed in any app reach the card too, so a Return right after it appeared, or
 /// after any other key since then, belongs to what the user is typing and approves nothing. A click or a spoken yes
 /// still does.
@@ -558,6 +564,8 @@ final class ChoiceCard {
     var frame: NSRect? { currentId == nil ? nil : card.panel.frame }
     /// Enter and Esc answer the card that is up.
     var takesKeys: Bool { globalMon != nil }
+    /// A card that Enter and Esc answer is up.
+    private(set) static var takesEsc = false
     func isUp(_ id: String) -> Bool { currentId == id }
     func isGone(_ id: String) -> Bool { currentId == nil && lastId == id }
     func relayout() { if currentId != nil { card.relayout() } }
@@ -743,16 +751,19 @@ final class ChoiceCard {
 
     private func installKeys() {
         removeKeys()
+        ChoiceCard.takesEsc = true
         globalMon = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in
             MainActor.assumeIsolated { _ = self?.key(e) }
         }
         localMon = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
-            let used = MainActor.assumeIsolated { self?.key(e) ?? false }
+            // A key typed in the settings window is for that window: Return there must not press "Send" here.
+            let used = MainActor.assumeIsolated { e.window?.isSettings == true ? false : self?.key(e) ?? false }
             return used ? nil : e
         }
     }
 
     private func removeKeys() {
+        ChoiceCard.takesEsc = false
         if let m = globalMon { NSEvent.removeMonitor(m) }
         if let m = localMon { NSEvent.removeMonitor(m) }
         globalMon = nil

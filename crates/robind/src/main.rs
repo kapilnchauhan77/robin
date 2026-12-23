@@ -269,7 +269,6 @@ impl Brains {
     /// Turns ambient help and the running user monitor on or off.
     fn set_ambient(&mut self, now: f64, on: bool) -> Vec<Out> {
         let on = on && !self.eval;
-        eprintln!("robind: ambient on={on}");
         let r = self.ambient.set_on(now, on);
         let mut outs = self.ambient_outs(r);
         let r = self.monitor.set_on(now, on);
@@ -319,19 +318,20 @@ impl Brains {
         let mut outs = vec![];
         if new.speak_answers.value != old.speak_answers.value {
             self.voice_on = new.speak_answers.value;
-            eprintln!("robind: voice on={}", self.voice_on);
+            eprintln!("robind: speak_answers changed");
         }
         if new.ambient_help.value != old.ambient_help.value {
+            eprintln!("robind: ambient_help changed");
             outs.extend(self.set_ambient(now, new.ambient_help.value));
         }
         if new.notification_summaries.value != old.notification_summaries.value {
-            eprintln!("robind: notification summaries on={}", new.notification_summaries.value);
+            eprintln!("robind: notification_summaries changed");
             if !new.notification_summaries.value {
                 outs.extend(self.drop_notifications(now));
             }
         }
         if new.remember_people.value != old.remember_people.value {
-            eprintln!("robind: remember people on={}", new.remember_people.value);
+            eprintln!("robind: remember_people changed");
             self.set_remember(now, new.remember_people.value);
         }
         outs
@@ -1833,7 +1833,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Out::Send(m) if speech_muted(&m, b.voice_on, b.teach.active()) => {}
                 Out::Voice(on) => {
                     b.voice_on = on;
-                    eprintln!("robind: voice on={on}");
+                    eprintln!("robind: speak_answers changed by voice");
                     let text = if on && b.teach.active() {
                         "I\u{2019}ll say my answers aloud again after the lesson."
                     } else if on { "I\u{2019}ll say my answers aloud again." } else { "Muted. Say \u{201c}Robin, speak\u{201d} to hear my answers again." };

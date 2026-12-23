@@ -756,6 +756,16 @@ mod tests {
         mode(0o700);
         assert_eq!(closed, (FileStatus::Unreadable, InUse::None));
         assert!(live.poll_now(), "and read once the folder opens");
+
+        // The mode of the file alone changes neither its time nor its size.
+        let p = dir.path().join("me.md");
+        std::fs::write(&p, "## Never\n- buy things\n").unwrap();
+        let mode = |m| std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap();
+        mode(0o000);
+        let live = watch_rules(&p);
+        assert_eq!(state(&live), (FileStatus::Unreadable, InUse::None));
+        mode(0o600);
+        assert!(live.poll_now(), "tried again without an edit");
     }
 
     #[test]
@@ -810,7 +820,9 @@ mod tests {
         let changes = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let h = live.spawn_poller(Duration::from_millis(20), {
             let changes = changes.clone();
-            move || drop(changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
+            move || {
+                changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
         });
         std::fs::write(&p, "Dana is my manager.\n").unwrap();
         for _ in 0..100 {

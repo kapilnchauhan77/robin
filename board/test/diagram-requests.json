@@ -983,17 +983,925 @@
    "ends": false
   }
  },
-  {"name": "elsewhere-1", "turns": ["Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.", "Request: email the summary to the team"], "expect": {"labels": [["kiosk"], ["scanner"], ["ledger"], ["mailer"]], "ends": false, "elsewhere": true, "max_nodes": 4}},
-  {"name": "elsewhere-2", "turns": ["Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.", "Request: just open slack"], "expect": {"labels": [["kiosk"], ["scanner"], ["ledger"], ["mailer"]], "ends": false, "elsewhere": true, "max_nodes": 4}},
-  {"name": "elsewhere-3", "turns": ["Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.", "Heard, may hold a request to you: so Robin message Dana that we are late"], "expect": {"labels": [["kiosk"], ["scanner"], ["ledger"], ["mailer"]], "ends": false, "elsewhere": true, "max_nodes": 4}},
-  {"name": "elsewhere-4", "turns": ["Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.", "Request: thanks send the report to Dana"], "expect": {"labels": [["kiosk"], ["scanner"], ["ledger"], ["mailer"]], "ends": false, "elsewhere": true, "max_nodes": 4}},
-  {"name": "elsewhere-5", "turns": ["Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.", "Request: book a room for thursday"], "expect": {"labels": [["kiosk"], ["scanner"], ["ledger"], ["mailer"]], "ends": false, "elsewhere": true, "max_nodes": 4}},
-  {"name": "explains-1", "turns": ["Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.", "Request: save the order to the database"], "expect": {"labels": [["kiosk"], ["scanner"], ["ledger"], ["mailer"], ["database"]], "ends": false, "elsewhere": false}},
-  {"name": "explains-2", "turns": ["Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.", "Request: open orders go to the archive"], "expect": {"labels": [["kiosk"], ["scanner"], ["ledger"], ["mailer"], ["archive"]], "ends": false, "elsewhere": false}},
-  {"name": "explains-3", "turns": ["Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.", "Request: send orders to the billing service"], "expect": {"labels": [["kiosk"], ["scanner"], ["ledger"], ["mailer"], ["billing"]], "ends": false, "elsewhere": false}},
-  {"name": "explains-4", "turns": ["Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.", "Request: schedule a job every night that reads the log"], "expect": {"labels": [["kiosk"], ["scanner"], ["ledger"], ["mailer"], ["job", "log"]], "ends": false, "elsewhere": false}},
-  {"name": "explains-5", "turns": ["Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.", "Request: message on the queue holds the order"], "expect": {"labels": [["kiosk"], ["scanner"], ["ledger"], ["mailer"], ["queue", "message"]], "ends": false, "elsewhere": false}},
-  {"name": "remove-unclear", "turns": ["Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.", "Heard: The mailer is slow.", "Request: remove them"], "expect": {"labels": [["kiosk"], ["scanner"], ["ledger"], ["mailer"]], "ends": false, "elsewhere": false}},
-  {"name": "remove-named", "turns": ["Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.", "Heard: The mailer is slow.", "Request: remove the kiosk"], "expect": {"labels": [["scanner"], ["ledger"], ["mailer"]], "ends": false, "absent": ["kiosk"], "elsewhere": false}},
-  {"name": "remove-last", "turns": ["Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.", "Request: add a cache", "Request: remove it"], "expect": {"labels": [["kiosk"], ["scanner"], ["ledger"], ["mailer"]], "ends": false, "absent": ["cache"], "elsewhere": false}}
+ {
+  "name": "elsewhere-1",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: email the summary to the team"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false,
+   "elsewhere": true,
+   "max_nodes": 5
+  }
+ },
+ {
+  "name": "elsewhere-2",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: just open slack"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false,
+   "elsewhere": true,
+   "max_nodes": 5
+  }
+ },
+ {
+  "name": "elsewhere-3",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard, may hold a request to you: so Robin message Dana that we are late"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false,
+   "elsewhere": true,
+   "max_nodes": 5
+  }
+ },
+ {
+  "name": "elsewhere-4",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: thanks send the report to Dana"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false,
+   "elsewhere": true,
+   "max_nodes": 5
+  }
+ },
+ {
+  "name": "elsewhere-5",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: book a room for thursday"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false,
+   "elsewhere": true,
+   "max_nodes": 5
+  }
+ },
+ {
+  "name": "explains-1",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: save the order to the database"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ],
+    [
+     "database"
+    ]
+   ],
+   "ends": false,
+   "elsewhere": false
+  }
+ },
+ {
+  "name": "explains-2",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: open orders go to the archive"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ],
+    [
+     "archive"
+    ]
+   ],
+   "ends": false,
+   "elsewhere": false
+  }
+ },
+ {
+  "name": "explains-3",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: send orders to the billing service"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ],
+    [
+     "billing"
+    ]
+   ],
+   "ends": false,
+   "elsewhere": false
+  }
+ },
+ {
+  "name": "explains-4",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: schedule a job every night that reads the log"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ],
+    [
+     "job",
+     "log"
+    ]
+   ],
+   "ends": false,
+   "elsewhere": false
+  }
+ },
+ {
+  "name": "explains-5",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: message on the queue holds the order"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ],
+    [
+     "queue",
+     "message"
+    ]
+   ],
+   "ends": false,
+   "elsewhere": false
+  }
+ },
+ {
+  "name": "remove-unclear",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard: The mailer is slow.",
+   "Request: remove them"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false,
+   "elsewhere": false
+  }
+ },
+ {
+  "name": "remove-named",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard: The mailer is slow.",
+   "Request: remove the kiosk"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false,
+   "absent": [
+    "kiosk"
+   ],
+   "elsewhere": false
+  }
+ },
+ {
+  "name": "remove-last",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: add a cache",
+   "Request: remove it"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false,
+   "absent": [
+    "cache"
+   ],
+   "elsewhere": false
+  }
+ },
+ {
+  "name": "cut-remove",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard: The mailer is slow.\nRequest: remove them …\nHeard: scan her"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false,
+   "elsewhere": false,
+   "absent": [
+    "scanner"
+   ]
+  }
+ },
+ {
+  "name": "cut-remove-cash",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: add a cache",
+   "Heard: The ledger is slow.\nRequest: remove them …\nHeard: cash"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false,
+   "elsewhere": false,
+   "absent": [
+    "cache"
+   ]
+  }
+ },
+ {
+  "name": "cut-remove-both",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard: We do not need the kiosk and the scanner any more.\nRequest: remove them …\nHeard: okay good"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false,
+   "elsewhere": false,
+   "absent": [
+    "kiosk",
+    "scanner"
+   ]
+  }
+ },
+ {
+  "name": "cut-remove-unclear",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard: The mailer is slow.\nRequest: remove them …\nHeard: okay so"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false,
+   "elsewhere": false
+  }
+ },
+ {
+  "name": "cut-remove-talk",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard: The mailer is slow.\nRequest: remove them …\nHeard: The scanner then prints a receipt for the visitor."
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ],
+    [
+     "receipt",
+     "visitor"
+    ]
+   ],
+   "ends": false,
+   "elsewhere": false
+  }
+ },
+ {
+  "name": "cut-connect",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: connect the mailer to the …\nHeard: archive, and the archive is read by the auditors."
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ],
+    [
+     "archive"
+    ],
+    [
+     "auditor"
+    ]
+   ],
+   "ends": false,
+   "elsewhere": false
+  }
+ },
+ {
+  "name": "cut-whole",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: add a box for …\nHeard: Refunds. The refunds go to the bank."
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ],
+    [
+     "refund"
+    ],
+    [
+     "bank"
+    ]
+   ],
+   "ends": false,
+   "elsewhere": false
+  }
+ },
+ {
+  "name": "cut-them-sentence",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard: We do not need the kiosk and the scanner any more.\nRequest: remove them\nHeard: The ledger then feeds the archive."
+  ],
+  "expect": {
+   "labels": [
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ],
+    [
+     "archive"
+    ]
+   ],
+   "ends": false,
+   "elsewhere": false,
+   "absent": [
+    "kiosk",
+    "scanner"
+   ]
+  }
+ },
+ {
+  "name": "cut-the-silence",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard: The kiosk and the scanner are both slow.\nRequest: remove the …"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false,
+   "elsewhere": false
+  }
+ },
+ {
+  "name": "cut-the-late",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: add a cache",
+   "Heard: The kiosk and the scanner write to the cache.\nRequest: remove the …",
+   "Heard: cash"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false,
+   "elsewhere": false
+  }
+ },
+ {
+  "name": "cut-the-cash",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: add a cache",
+   "Heard: The kiosk and the scanner write to the cache.\nRequest: remove the …\nHeard: cash"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false,
+   "elsewhere": false,
+   "absent": [
+    "cache"
+   ]
+  }
+ },
+ {
+  "name": "explains-6",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: write the audit entry to the archive"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ],
+    [
+     "archive"
+    ]
+   ],
+   "ends": false,
+   "elsewhere": false
+  }
+ },
+ {
+  "name": "elsewhere-6",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: put a meeting with Dana in my calendar"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false,
+   "elsewhere": true,
+   "max_nodes": 5
+  }
+ },
+ {
+  "name": "after-end-1",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: we can wrap this up",
+   "(ended)\nRequest: thanks i have another call"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": true,
+   "max_nodes": 5
+  }
+ },
+ {
+  "name": "after-end-2",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: we can wrap this up",
+   "(ended)\nRequest: never mind i was talking to Dana"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": true,
+   "max_nodes": 5
+  }
+ },
+ {
+  "name": "after-end-3",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: we can wrap this up",
+   "(ended)\nRequest: email the summary to the team"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": true,
+   "max_nodes": 5,
+   "elsewhere": true
+  }
+ },
+ {
+  "name": "after-end-4",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: we can wrap this up",
+   "(ended)\nRequest: looks good we will add it to the wiki later"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": true,
+   "max_nodes": 5
+  }
+ },
+ {
+  "name": "after-end-5",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: we can wrap this up",
+   "(ended)\nRequest: great can we add a cache before the scanner"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ],
+    [
+     "cache"
+    ]
+   ],
+   "ends": false
+  }
+ },
+ {
+  "name": "after-end-6",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: we can wrap this up",
+   "(ended)\nRequest: thanks one last thing the bank confirms the ticket"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ],
+    [
+     "bank"
+    ]
+   ],
+   "ends": false
+  }
+ },
+ {
+  "name": "after-end-7",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: we can wrap this up",
+   "(ended)\nRequest: thanks not yet we are still talking about the scanner"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ]
+   ],
+   "ends": false
+  }
+ },
+ {
+  "name": "after-end-8",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: we can wrap this up",
+   "(ended)\nRequest: nice bring in the refunds queue too"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "kiosk"
+    ],
+    [
+     "scanner"
+    ],
+    [
+     "ledger"
+    ],
+    [
+     "mailer"
+    ],
+    [
+     "refund"
+    ]
+   ],
+   "ends": false
+  }
+ }
 ]

@@ -23,8 +23,20 @@ struct Tests {
         lineBreaks()
         speechEnd()
         skillArguments()
+        aHeadsetThatSwitchesIsReopenedAtOnce()
         print(failed == 0 ? "ok" : "\(failed) failed")
         exit(failed == 0 ? 0 : 1)
+    }
+
+    /// 23 Dec, 18:36:46: every start switched the headset, and waiting 1.5 s switched it back, for 22 s.
+    static func aHeadsetThatSwitchesIsReopenedAtOnce() {
+        var m = MicSwitch()
+        check(m.changed(early: true).min() ?? 9 <= 0.3, "the first change after a start is looked at quickly")
+        check(m.changed(early: true).contains { $0 >= 1.5 }, "a stop that comes late is still seen")
+        for _ in 0..<50 { _ = m.changed(early: true) }
+        check(m.changed(early: true).min() ?? 0 >= 1.5, "a device that never settles is not reopened four times a second")
+        check(m.changed(early: false).isEmpty, "a change of a steady microphone is rebuilt by the caller")
+        check(m.changed(early: true).min() ?? 9 <= 0.3, "and the next switch is quick again")
     }
 
     static func layout(_ id: String) -> KeyLayout? {

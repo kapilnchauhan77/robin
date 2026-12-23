@@ -164,6 +164,9 @@ pub struct Engine {
     opened_at: Option<f64>,
     /// A notification summary was just shown: "do it" / "reply to her" are for it.
     notify_follow: Option<String>,
+    /// A result card asked something (agents.rs `open_question`): the question, and whether a reply counts without the
+    /// wake word.
+    job_question: Option<(String, bool)>,
     /// A demo guide runs, waits for "next" or is paused.
     guide: crate::guide::Mode,
     /// A lesson runs (teach.rs): its answers need no wake word.
@@ -314,6 +317,49 @@ fn quit_label(target: &str, woke: bool, index: &AppIndex) -> Option<String> {
 fn describes_target(target: &str) -> bool {
     let (first, more) = target.split_once(' ').unwrap_or((target, ""));
     matches!(first, "that" | "this") || (matches!(first, "a" | "an" | "my" | "new") && !more.is_empty())
+}
+
+/// "Open the door", "close the window please": said to somebody in the room, not to Robin.
+fn in_the_room(cmd: &str) -> bool {
+    const THINGS: &[&str] = &[
+        "door", "doors", "window", "windows", "gate", "fridge", "curtain", "curtains", "blinds", "drawer", "cupboard", "box", "bottle", "jar", "lid", "bag", "packet",
+        "parcel", "umbrella", "mouth", "eyes",
+    ];
+    cmd.split_whitespace().any(|w| THINGS.contains(&w))
+}
+
+/// `cmd` answers `question`, which a background job ended with: at least half of its words with a meaning are the
+/// question's ("the ones on hold"), or it picks one of two ("the second one"). With the wake word a yes or no counts
+/// too. Never a question, a dismissal or a task.
+fn answers_question(cmd: &str, question: &str, named: bool) -> bool {
+    const SMALL: &[&str] = &[
+        "the", "one", "ones", "a", "an", "in", "on", "of", "to", "for", "and", "or", "i", "you", "me", "my", "we", "it", "its", "is", "are", "was", "were", "do", "does",
+        "did", "mean", "meant", "want", "need", "please", "just", "that", "this", "those", "these", "with", "by", "at", "from", "as", "yes", "no", "yeah", "okay", "ok",
+        "um", "uh", "so", "not", "only", "should", "would", "like", "id", "im", "how", "many", "which", "what",
+        // Said about anything: they neither make an answer nor spoil one.
+        "today", "yesterday", "tomorrow", "now", "week", "month", "day", "time",
+    ];
+    const PICKS: &[&str] = &["first", "second", "former", "latter", "both", "either", "neither"];
+    const ASKS: &[&str] = &[
+        "what", "whats", "where", "wheres", "who", "whos", "whose", "when", "why", "how", "is", "are", "was", "were", "do", "does", "did", "can", "could", "will", "would",
+        "should", "has", "have",
+    ];
+    let w: Vec<&str> = cmd.split_whitespace().collect();
+    let Some(&first) = w.first() else { return false };
+    if w.len() > 20 || ASKS.contains(&first) || crate::look::is_dismissal(cmd) || crate::hands::task_goal(cmd, named).is_some() {
+        return false;
+    }
+    let q = normalize(question);
+    let q: Vec<&str> = q.split_whitespace().collect();
+    if named && w.len() <= 4 && matches!(first, "yes" | "yeah" | "yep" | "no" | "nope" | "sure") {
+        return true;
+    }
+    let stem = |x: &str| x.strip_suffix('s').filter(|s| s.len() >= 3).unwrap_or(x).to_string();
+    let theirs: Vec<String> = q.iter().filter(|x| !SMALL.contains(x)).map(|x| stem(x)).collect();
+    let said: Vec<&str> = w.into_iter().filter(|x| !SMALL.contains(x)).collect();
+    let shared = said.iter().filter(|x| q.contains(&"or") && PICKS.contains(x) || theirs.contains(&stem(x))).count();
+    // "Count the ones on hold" could be about the screen: more of the question is needed.
+    shared >= if crate::look::question_shaped(cmd, false) { 2 } else { 1 } && shared * 2 >= said.len()
 }
 
 /// Fillers after the wake word that ask nothing ("Robin, um."): not a request for the drawing.
@@ -513,7 +559,7 @@ impl Engine {
             index, utt: None, max_utt: None, follow: Follow::default(), idle_at: None, pending: HashMap::new(),
             finished: Vec::new(), next_id: 0, wake_follow_until: None, look_busy: false, drawing: false,
             cut: false, board: Names::default(), board_labels: Vec::new(), talk_chain: 0, hands: crate::hands::Mode::Idle, waiting_since: None, opened_at: None,
-            notify_follow: None, guide: crate::guide::Mode::Idle, teach: crate::teach::Mode::Idle, tour: false, jobs_on: false, projects: vec![], known_names: vec![], history_names: vec![], last_task_end: None, dismissed: false, front_chat: false,
+            notify_follow: None, job_question: None, guide: crate::guide::Mode::Idle, teach: crate::teach::Mode::Idle, tour: false, jobs_on: false, projects: vec![], known_names: vec![], history_names: vec![], last_task_end: None, dismissed: false, front_chat: false,
             echo_utts: vec![], spoken: None,
         }
     }
@@ -578,6 +624,11 @@ impl Engine {
     /// A notification summary is on screen or was just shown: who its top item is from (notify.rs `follow_who`).
     pub fn set_notify_follow(&mut self, who: Option<String>) {
         self.notify_follow = who;
+    }
+
+    /// A background job's answer ended with a question (agents.rs): what the user says next may be the reply.
+    pub fn set_job_question(&mut self, q: Option<(String, bool)>) {
+        self.job_question = q;
     }
 
     /// While a question about the screen runs, utterances without the wake word leave the presence mark alone.
@@ -651,6 +702,7 @@ impl Engine {
             out.push(Out::Audit(audit::ignored(now, u.words, &audit::Why {
                 reason, woke: u.woke, follow: u.follow_ok || u.wake_follow, drawing: self.drawing,
             })));
+            let after_answer = reason == "no_app" && u.talking && !self.look_busy && !self.drawing && !u.last_cmd.as_deref().is_some_and(in_the_room);
             if u.for_robin {
                 presence(out, &mut self.idle_at, PresenceState::Idle, None);
                 if u.final_seen && u.wake_only {
@@ -658,8 +710,9 @@ impl Engine {
                     presence(out, &mut self.idle_at, PresenceState::Listening, Some("Listening…".into()));
                     self.idle_at = Some(now + FOLLOW_MS);
                     self.wake_follow_until = Some(now + FOLLOW_MS);
-                } else if u.final_seen && (u.woke || u.wake_follow) {
-                    // Addressed to Robin on the final text, but nothing to run: say so. Follow-up room talk stays silent.
+                } else if u.final_seen && (u.woke || u.wake_follow || after_answer) {
+                    // Addressed to Robin on the final text, but nothing to run: say so. Follow-up room talk stays silent,
+                    // except an order to open or quit something right after an answer.
                     let label = match u.last_cmd.as_deref().and_then(|c| grammar::command(c, &mut self.index)) {
                         Some(p) => Some(&p)
                             .filter(|p| p.verb == grammar::Verb::Quit)
@@ -850,7 +903,7 @@ impl Engine {
         // Look (a question) and the drawing did not take it. Without the wake word (follow-up window or
         // conversation) the verb must come first and no question may be running.
         let mut open_goal = false;
-        let mut untrusted = false;
+        let untrusted;
         // A paused lesson keeps tasks from starting too, but no question is open: the user is told.
         let paused = self.teach == crate::teach::Mode::Paused;
         let task = {
@@ -876,7 +929,9 @@ impl Engine {
             let known = |t: &str| {
                 t.split_whitespace().filter(|w| w.len() >= 3 && *w != "the").any(|w| self.known_names.iter().any(|n| n.split_whitespace().any(|x| x == w)))
             };
-            let open_target = t.is_final && named && !self.drawing && (self.teach == crate::teach::Mode::Idle || paused) && board.is_none() && !u.acted
+            // Right after an answer the same orders count without the wake word, as untrusted words.
+            let after_answer = u.talking && !self.look_busy && matches!(cmd.split_whitespace().next(), Some("open" | "launch")) && !in_the_room(&cmd);
+            let open_target = t.is_final && (named || after_answer) && !self.drawing && (self.teach == crate::teach::Mode::Idle || paused) && board.is_none() && !u.acted
                 && !u.about_robin && task.is_none() && crate::diagram::trigger::parse(&cmd).is_none()
                 && grammar::parse(&cmd).is_some_and(|p| {
                     let open = p.verb == grammar::Verb::Open;
@@ -898,6 +953,7 @@ impl Engine {
                 && if by_name { self.task_recent(now, CORRECTION_MS) } else { !self.dismissed && self.task_recent(now, UNNAMED_CORRECTION_MS) };
             if open_target {
                 open_goal = true;
+                untrusted = !by_name;
                 Some(cmd.trim_start_matches("please ").to_string())
             } else if correction {
                 open_goal = true;
@@ -973,6 +1029,24 @@ impl Engine {
                 u.final_seen = true;
                 self.idle_at = None;
                 out.push(Out::Agents(crate::agents::Hook::DocAsk { doc, question: crate::hands::raw_goal(&t.text, &q) }));
+                self.close_utt(now, &mut out);
+                return out;
+            }
+        }
+        // The reply to the question a background job's answer ended with (agents.rs `open_question`): "sent today".
+        if t.is_final && !u.acted && !u.about_robin && !self.drawing && self.hands == crate::hands::Mode::Idle && self.teach == crate::teach::Mode::Idle
+            && self.guide == crate::guide::Mode::Idle
+        {
+            let named = wake_rest.is_some() || u.wake_follow;
+            let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
+            let open = self.job_question.as_ref().is_some_and(|(q, unnamed)| (named || *unnamed && !self.look_busy) && answers_question(&cmd, q, named));
+            if open && grammar::command(&cmd, &mut self.index).is_none() {
+                u.acted = true;
+                u.for_robin = true;
+                u.final_seen = true;
+                self.idle_at = None;
+                self.job_question = None;
+                out.push(Out::Agents(crate::agents::Hook::Reply(crate::hands::raw_goal(&t.text, &cmd))));
                 self.close_utt(now, &mut out);
                 return out;
             }
@@ -1428,6 +1502,7 @@ impl Engine {
         // fillers, not while drawing (there it went to the drawing).
         let u = self.utt.as_mut().unwrap();
         let open = t.is_final && (u.woke || u.wake_follow) && !u.acted && board.is_none() && !restart;
+        let idle_for_reply = self.hands == crate::hands::Mode::Idle && self.teach == crate::teach::Mode::Idle && self.guide == crate::guide::Mode::Idle;
         if paused && task.is_some() && !(u.acted || dispatch || restart) {
             u.acted = true;
             u.for_robin = true;
@@ -1464,6 +1539,15 @@ impl Engine {
                 let idle = !paused && self.hands == crate::hands::Mode::Idle && self.guide == crate::guide::Mode::Idle && !self.drawing;
                 out.push(Out::Send(Outgoing::Card { text: if idle { NOTHING_RUNS } else { NOT_THAT }.into(), ttl_ms: 4000, error: false }));
             }
+        } else if open && !self.drawing && !asks_nothing(&said) && matches!(self.job_question, Some((_, true))) && idle_for_reply
+            && !crate::look::question_shaped(&said, t.text.contains('?')) && grammar::command(&said, &mut self.index).is_none() && grammar::parse(&said).is_none()
+            && talk_request(&said, &[]).is_none()
+        {
+            // A job has just asked something, and nothing else took these words: the reply (agents.rs `open_question`).
+            u.acted = true;
+            self.job_question = None;
+            presence(&mut out, &mut self.idle_at, PresenceState::Idle, None);
+            out.push(Out::Agents(crate::agents::Hook::Reply(crate::hands::raw_goal(&t.text, &said))));
         } else if open && !self.drawing
             && (crate::look::question_shaped(&said, t.text.contains('?')) || u.wake_follow || u.follow_ok || u.talking
                 || crate::attention::wake_with_comma(&t.text))
@@ -1770,7 +1854,7 @@ impl Engine {
             let to_robin = self.utt.as_ref().is_some_and(|u| (u.woke || u.wake_follow) && !u.acted);
             self.close_utt(now, &mut out);
             let cmd = self.named(&p.t.text).unwrap_or_else(|| normalize(&p.t.text));
-            if to_robin && !asks_nothing(&cmd) && (!crate::look::is_dismissal(&cmd) || self.asks_elsewhere(&cmd)) {
+            if to_robin && !asks_nothing(&cmd) && !crate::look::only_dismisses(&cmd) {
                 out.push(Out::Send(Outgoing::Card { text: SAY_AGAIN.into(), ttl_ms: 4000, error: false }));
             }
             out
@@ -2506,6 +2590,77 @@ mod tests {
         let o = e.on_transcript(1000.0, &tr(2, "Robin, open Calculator.", true, Some(1000.0), 1000.0));
         assert_eq!(actions(&o).len(), 1);
         assert!(goal(&o).is_none());
+    }
+
+    /// An answer card just went out for "Robin, where is the mic".
+    fn answered() -> Engine {
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "Robin, where is the mic", true, Some(0.0), 0.0));
+        e.set_look_busy(100.0, true, false);
+        e.set_look_busy(2000.0, false, true);
+        e
+    }
+
+    #[test]
+    fn an_order_to_open_something_after_an_answer_is_never_dropped_in_silence() {
+        // 9 s after an answer, "open …" with no such app did nothing and showed nothing.
+        let run = |line: &str| answered().on_transcript(11_000.0, &tr(2, line, true, Some(10_900.0), 11_000.0));
+        assert_eq!(last_presence(&run("open frobnicator")), (PresenceState::Error, Some("No app called Frobnicator".into())));
+        assert_eq!(last_presence(&run("close the notes")).0, PresenceState::Error, "quitting still needs the name, and it says so");
+        // What names a thing and not an app is a task, and its effects need the OK.
+        for line in ["open the Nori Kitchen chat", "open my downloads folder", "open Notes and make a new note that says milk"] {
+            let o = run(line);
+            let t = o.iter().find_map(|x| if let Out::Hands(crate::hands::Hook::Start { goal, trust, .. }) = x { Some((goal.clone(), *trust)) } else { None });
+            let (g, trust) = t.unwrap_or_else(|| panic!("{line}: {o:?}"));
+            assert!(g.to_lowercase().starts_with("open") && trust == crate::hands::Trust::Untrusted, "{line}: {g} {trust:?}");
+        }
+        // An app still opens at once.
+        assert_eq!(actions(&run("open notes")).len(), 1);
+        // Said to somebody in the room, or while the next question runs: nothing.
+        for line in ["open the door", "open the window please", "open my bag"] {
+            let o = run(line);
+            assert!(goal(&o).is_none() && !states(&o).contains(&PresenceState::Error), "{line}: {o:?}");
+        }
+        let mut e = answered();
+        e.set_look_busy(3000.0, true, false);
+        let o = e.on_transcript(5000.0, &tr(2, "open the Nori Kitchen chat", true, Some(4900.0), 5000.0));
+        assert!(goal(&o).is_none() && !states(&o).contains(&PresenceState::Error), "{o:?}");
+        // Long after the answer it is room talk again.
+        let o = answered().on_transcript(60_000.0, &tr(2, "open frobnicator", true, Some(59_900.0), 60_000.0));
+        assert!(states(&o).is_empty(), "{o:?}");
+    }
+
+    #[test]
+    fn a_reply_to_a_jobs_question_reaches_the_job() {
+        const Q: &str = "Do you mean the ones sent today, or the ones on hold today?";
+        let reply = |o: &[Out]| o.iter().find_map(|x| if let Out::Agents(crate::agents::Hook::Reply(t)) = x { Some(t.clone()) } else { None });
+        let run = |near: bool, line: &str| {
+            let mut e = eng();
+            e.set_job_question(Some((Q.into(), near)));
+            e.on_transcript(0.0, &tr(1, line, true, Some(0.0), 0.0))
+        };
+        // A few words, no wake word, 35 s after the card.
+        for line in ["The ones sent today.", "on hold", "the second one", "I mean sent"] {
+            assert!(reply(&run(true, line)).is_some(), "{line}");
+            assert!(reply(&run(false, line)).is_none(), "{line}: too late without the name");
+        }
+        assert_eq!(reply(&run(true, "The ones sent today.")).as_deref(), Some("The ones sent today"), "the user's spelling");
+        assert_eq!(reply(&run(false, "Robin, sent today.")).as_deref(), Some("sent today"));
+        // With the name, words the question does not have count too: nothing else takes them.
+        assert!(reply(&run(true, "Robin, everything since the morning")).is_some());
+        // Room talk, a question, an order and a thank-you are what they were.
+        for line in ["lunch was good", "I sent my old phone to Dana last week", "yeah", "today", "what sent today"] {
+            assert!(reply(&run(true, line)).is_none(), "{line}");
+        }
+        for line in ["Robin, what is sent here", "Robin, open Notes", "Robin, thanks", "Robin, how's the job going?", "Robin, open Frobnicator"] {
+            assert!(reply(&run(true, line)).is_none(), "{line}");
+        }
+        // No question open, or a task that waits for its own answer.
+        assert!(reply(&eng().on_transcript(0.0, &tr(1, "Robin, sent today", true, Some(0.0), 0.0))).is_none());
+        let mut e = eng();
+        e.set_job_question(Some((Q.into(), true)));
+        e.set_hands(0.0, crate::hands::Mode::Asking);
+        assert!(reply(&e.on_transcript(0.0, &tr(1, "sent today", true, Some(0.0), 0.0))).is_none());
     }
 
     #[test]

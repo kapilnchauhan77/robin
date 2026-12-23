@@ -583,7 +583,7 @@ impl Graph {
                 self.nodes.retain(|n| n.id != *id);
                 self.edges.retain(|e| e.from != *id && e.to != *id);
                 self.user_deleted.insert(id.clone());
-                Some(format!("The user deleted {id} (\"{label}\") from the board. Do not draw it again unless a Request asks for it."))
+                Some(format!("The user deleted {id} (\"{label}\") from the board. Do not draw it again unless somebody asks you for it."))
             }
             UserEdit::EdgeDeleted { from, to } => {
                 let at = self.edges.iter().position(|e| e.from == *from && e.to == *to)?;
@@ -591,7 +591,7 @@ impl Graph {
                 let key = (from.clone(), to.clone());
                 let labelled = matches!(self.user_edges.get(&key), Some(HandEdge::Labelled));
                 self.user_edges.insert(key, HandEdge::Deleted { label, labelled });
-                Some(format!("The user deleted the arrow from {from} to {to} on the board. Do not draw it again unless a Request asks for it."))
+                Some(format!("The user deleted the arrow from {from} to {to} on the board. Do not draw it again unless somebody asks you for it."))
             }
             UserEdit::EdgeRestored { from, to } => {
                 let key = (from.clone(), to.clone());

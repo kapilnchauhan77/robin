@@ -10,7 +10,7 @@
 use robind::brain::Brain;
 use robind::diagram::graph::{parse_line, Graph, Op};
 use robind::diagram::phrase::asks_end;
-use robind::diagram::MAYBE;
+use robind::diagram::{END_WAITS, MAYBE};
 use robind::diagram::session::{find_claude, Event, LineBuf, Session};
 use serde_json::{json, Value};
 use std::time::Instant;
@@ -25,8 +25,14 @@ fn ids_matching<'a>(g: &'a Graph, alt: &str) -> Vec<&'a str> {
     g.nodes.iter().filter(|n| alt.split('|').any(|a| n.label.to_lowercase().contains(a))).map(|n| n.id.as_str()).collect()
 }
 
+/// Begins a turn that was said while the model ended the drawing: it goes with the note robind puts there.
+const ENDED: &str = "(ended)";
+
 /// What the drawing would take of an `{"end":true}` in the answer to `turn`.
 fn may_end(turn: &str) -> bool {
+    if turn.starts_with(ENDED) {
+        return true;
+    }
     let (maybe, request) = (turn.strip_prefix(MAYBE), turn.strip_prefix("Request: "));
     maybe.or(request).is_some_and(|t| asks_end(t, maybe.is_some()))
 }
@@ -130,7 +136,7 @@ async fn main() {
         for turn in c["turns"].as_array().unwrap() {
             let text = turn.as_str().unwrap();
             let t0 = Instant::now();
-            s.send(text).await.unwrap();
+            s.send(&text.replacen(ENDED, &format!("({END_WAITS})"), 1)).await.unwrap();
             let mut lines = LineBuf::default();
             let mut first = None;
             let mut changed = 0;
@@ -166,7 +172,8 @@ async fn main() {
                     None => panic!("the session ended in {name}"),
                 }
             }
-            ended |= asked && may_end(text);
+            // What was said since took the end back, or not: the answer to it counts.
+            ended = ended && !text.starts_with(ENDED) || asked && may_end(text);
             skips += u32::from(changed == 0);
             if let Some(f) = first {
                 firsts.push(f);
@@ -185,7 +192,7 @@ async fn main() {
         println!(
             "{}",
             json!({"name": name, "pass": bad.is_empty(), "fails": bad, "turns": c["turns"].as_array().unwrap().len(),
-                   "skipped_turns": skips, "said_end": asked, "ended": ended, "ops": ops, "nodes": g.nodes.len(), "edges": g.edges.len(), "title": g.title, "labels": labels})
+                   "skipped_turns": skips, "said_end": asked, "ended": ended, "ops": ops, "nodes": g.nodes.len(), "edges": g.edges.iter().map(|e| format!("{} -> {}", e.from, e.to)).collect::<Vec<_>>(), "title": g.title, "labels": labels})
         );
     }
     firsts.sort_by(f64::total_cmp);

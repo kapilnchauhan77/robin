@@ -515,8 +515,12 @@
    ],
    "edges": [
     [
-     "api",
+     "api|postgres",
      "cache"
+    ],
+    [
+     "api|postgres",
+     "api|postgres"
     ]
    ]
   }

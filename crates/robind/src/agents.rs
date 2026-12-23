@@ -34,6 +34,14 @@ pub const DONE_TTL_MS: u64 = 20_000;
 pub const ASK_TTL_MS: u64 = 60_000;
 pub const RESULT_TTL_MS: u64 = 120_000;
 pub const LIST_TTL_MS: u64 = 15_000;
+/// After a result card with a question: a reply that answers it needs no wake word for this long, and with the wake
+/// word it counts for `REPLY_NAMED_MS`.
+pub const REPLY_MS: f64 = 60_000.0;
+pub const REPLY_NAMED_MS: f64 = 300_000.0;
+/// Longest question shown from an answer, and how much of the request and the answer goes back with the reply.
+const QUESTION_MAX: usize = 200;
+const REQUEST_BACK: usize = 2000;
+const ANSWER_BACK: usize = 8000;
 /// An agent run Robin starts is stopped after this.
 pub const JOB_TIMEOUT_MS: f64 = 600_000.0;
 pub const SUMMARY_MAX: usize = 400;
@@ -195,6 +203,8 @@ pub enum Hook {
     /// "Robin, what does the RCM guide say about …", "according to the handover guide, …": `doc` the words that name a
     /// document in ~/Robin/docs, `question` in the user's spelling.
     DocAsk { doc: String, question: String },
+    /// What the user said to the question a hand-off's answer ended with (`Agents::open_question`).
+    Reply(String),
 }
 
 /// Words a document's name ends with when the user asks about it.
@@ -704,7 +714,7 @@ enum Shown {
     /// `research`: no agent was named ("research …", a task Hands gave up on).
     /// `history`: the `<user_history>` block set with the question, dropped with the card when it is cancelled.
     Handoff { question: String, history: Option<String>, order: [Agent; 2], project: PathBuf, new: bool, research: bool },
-    Result { text: String, file: Option<PathBuf>, retried: bool },
+    Result { text: String, file: Option<PathBuf>, retried: bool, ask: Option<Box<Ask>> },
     /// Several documents fit the words: one button each.
     DocPick { dir: PathBuf, files: Vec<String>, question: String },
 }
@@ -712,7 +722,19 @@ enum Shown {
 #[derive(Debug, Clone, PartialEq)]
 enum Pending {
     Event { ev: Event, t: f64, live: bool },
-    Result { text: String, file: Option<PathBuf>, retried: bool },
+    Result { text: String, file: Option<PathBuf>, retried: bool, ask: Option<Box<Ask>> },
+}
+
+/// A hand-off's answer that ended with a question: what a reply to it needs to go on.
+#[derive(Debug, Clone, PartialEq)]
+struct Ask {
+    job: String,
+    question: String,
+    request: String,
+    answer: String,
+    agent: Agent,
+    project: PathBuf,
+    research: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -728,6 +750,8 @@ struct Running {
     project: Option<PathBuf>,
     /// A question on this document (a file name in `cwd`, ~/Robin/docs).
     doc: Option<String>,
+    /// A hand-off: what was asked (with the replies so far), and whether no agent was named.
+    request: Option<(String, bool)>,
 }
 
 /// The project a question goes to.
@@ -756,6 +780,8 @@ pub struct Agents {
     direct: Vec<(u64, String)>,
     scans: u64,
     jobs: Vec<Running>,
+    /// The question of the last result card that had one, and when it was last on screen.
+    asked: Option<(Ask, f64)>,
     next: u64,
     home: PathBuf,
     eval: bool,
@@ -795,6 +821,21 @@ pub fn claude_result(stdout: &str) -> (String, usize, bool) {
         Ok(v) if v.is_object() => (v["result"].as_str().unwrap_or("").to_string(), v["permission_denials"].as_array().map_or(0, Vec::len), v["is_error"] == true),
         _ => (stdout.to_string(), 0, false),
     }
+}
+
+/// The question an answer ends with ("Do you mean sent today, or on hold today?"): the last sentence with a question
+/// mark, when at most 200 characters follow it.
+fn ends_asking(text: &str) -> Option<String> {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mark = |c: char| matches!(c, '*' | '_' | '`' | '"' | '\u{201d}' | '\u{2019}' | ')');
+    let end = flat.char_indices().rev().filter(|(_, c)| *c == '?').map(|(i, _)| i + 1).find(|&i| flat[i..].trim_start_matches(mark).chars().next().is_none_or(|c| c == ' '))?;
+    if flat[end..].chars().count() > 200 {
+        return None;
+    }
+    let head = &flat[..end - 1];
+    let start = [". ", "! ", "? ", ".** ", ": ", " - ", "\u{2022} "].iter().filter_map(|s| head.rfind(s).map(|i| i + s.len())).max().unwrap_or(0);
+    let q = flat[start..end].trim_matches(|c: char| mark(c) || c == ' ' || c == '#');
+    (q.split_whitespace().count() >= 3).then(|| summary(q, QUESTION_MAX))
 }
 
 /// How long the app shows a card.
@@ -852,7 +893,7 @@ impl Agents {
     fn requeue(&mut self, old: Shown) {
         match old {
             Shown::Event { ev, live, t } if ev.kind == EventKind::NeedsInput => self.pending.push(Pending::Event { ev, t, live }),
-            Shown::Result { text, file, retried: false } => self.pending.push(Pending::Result { text, file, retried: true }),
+            Shown::Result { text, file, retried: false, ask } => self.pending.push(Pending::Result { text, file, retried: true, ask }),
             _ => {}
         }
     }
@@ -913,9 +954,12 @@ impl Agents {
         });
         // A result was asked for: it shows even in quiet hours.
         if let Some(i) = self.pending.iter().position(|p| matches!(p, Pending::Result { .. })) {
-            let Pending::Result { text, file, retried } = self.pending.remove(i) else { unreachable!() };
+            let Pending::Result { text, file, retried, ask } = self.pending.remove(i) else { unreachable!() };
             let id = self.id();
-            let shown = Shown::Result { text, file, retried };
+            if let Some(a) = &ask {
+                self.asked = Some(((**a).clone(), now));
+            }
+            let shown = Shown::Result { text, file, retried, ask };
             let m = card_of(&id, &shown);
             self.set_card(now, id, shown);
             return m.map(GOut::Send).into_iter().collect();
@@ -1016,6 +1060,9 @@ impl Agents {
         if let Hook::DocAsk { doc, question } = h {
             return self.doc_ask(now, &doc, question, gate);
         }
+        if let Hook::Reply(text) = h {
+            return self.reply(now, text, gate);
+        }
         let question = match &h {
             Hook::Ask { question, .. } => Some(question.clone()),
             _ => None,
@@ -1100,7 +1147,7 @@ impl Agents {
             id: id.clone(), agent: Agent::Codex, args, stdin: Some(prompt), cwd: dir.clone(), mkdir: false, answer_file: answer, robin_codex_home: true, claude_json: false,
             timeout_ms: JOB_TIMEOUT_MS, track: Some((crate::jobs::Kind::Docask, label)),
         };
-        self.jobs.push(Running { id, agent: Agent::Codex, session: None, fork: false, cwd: dir.to_string_lossy().into_owned(), t: now, project: None, doc: Some(file) });
+        self.jobs.push(Running { id, agent: Agent::Codex, session: None, fork: false, cwd: dir.to_string_lossy().into_owned(), t: now, project: None, doc: Some(file), request: None });
         vec![GOut::Run(job)]
     }
 
@@ -1129,7 +1176,7 @@ impl Agents {
         let Some((_, want, history)) = self.want.take() else { return vec![] };
         match want {
             // Never scanned for (on_hook answers it at once).
-            Hook::DocAsk { .. } => vec![],
+            Hook::DocAsk { .. } | Hook::Reply(_) => vec![],
             Hook::Status => {
                 let text = self.status_text(now);
                 vec![GOut::Send(Outgoing::Card { text, ttl_ms: LIST_TTL_MS, error: false }), audit(now, "status", self.counts())]
@@ -1259,13 +1306,29 @@ impl Agents {
                 }
                 _ => vec![audit(now, "handoff_cancelled", json!({}))],
             },
-            Shown::Result { file: Some(f), .. } if r.ok => vec![GOut::OpenFile(f)],
+            // Reading the whole answer: the time to reply runs from now.
+            Shown::Result { file: Some(f), ask, .. } if r.ok => {
+                if let (Some(a), Some((open, t))) = (&ask, &mut self.asked) {
+                    if a.job == open.job {
+                        *t = now;
+                    }
+                }
+                vec![GOut::OpenFile(f)]
+            }
             // Not seen: shown once more when the screen is free.
-            Shown::Result { text, file, retried: false } if !r.ok && r.why == Some("timeout") => {
-                self.pending.push(Pending::Result { text, file, retried: true });
+            Shown::Result { text, file, retried: false, ask } if !r.ok && r.why == Some("timeout") => {
+                self.pending.push(Pending::Result { text, file, retried: true, ask });
                 vec![]
             }
-            Shown::Result { .. } => vec![],
+            // Dismissed: only a reply with the wake word still counts.
+            Shown::Result { ask, .. } => {
+                if let (Some(a), Some((open, t)), None) = (&ask, &mut self.asked, r.why) {
+                    if a.job == open.job {
+                        *t = t.min(now - REPLY_MS);
+                    }
+                }
+                vec![]
+            }
             Shown::DocPick { dir, files, question } => match r.option.filter(|_| r.ok).and_then(|i| files.get(i)) {
                 Some(f) => self.doc_run(now, dir, f.clone(), question, gate),
                 None => vec![],
@@ -1339,7 +1402,7 @@ impl Agents {
         let label = format!("messaging {} in the {} folder", s.agent.name(), s.folder());
         let job = Job { id: id.clone(), agent: s.agent, args, stdin: Some(msg), cwd: PathBuf::from(&s.cwd), mkdir: false, answer_file: file, robin_codex_home: false, claude_json: s.agent == Agent::Claude, timeout_ms: JOB_TIMEOUT_MS, track: Some((crate::jobs::Kind::Message, label)) };
         let rec = audit(now, "message_sent", json!({"agent": s.agent.as_str(), "fork": fork, "folder": detail_hash(&s.cwd)}));
-        self.jobs.push(Running { id, agent: s.agent, session: Some(s.id.clone()), fork, cwd: s.cwd.clone(), t: now, project: None, doc: None });
+        self.jobs.push(Running { id, agent: s.agent, session: Some(s.id.clone()), fork, cwd: s.cwd.clone(), t: now, project: None, doc: None, request: None });
         vec![GOut::Run(job), rec]
     }
 
@@ -1367,8 +1430,45 @@ impl Agents {
         let job = Job { id: id.clone(), agent, args, stdin: Some(q), cwd: project.clone(), mkdir: new, answer_file: file, robin_codex_home: agent == Agent::Codex, claude_json: agent == Agent::Claude, timeout_ms: JOB_TIMEOUT_MS, track: Some((kind, label)) };
         let rec = audit(now, "handoff", json!({"agent": agent.as_str(), "new_project": new, "folder": detail_hash(&project.to_string_lossy())}));
         let cwd = project.to_string_lossy().into_owned();
-        self.jobs.push(Running { id, agent, session: None, fork: false, cwd, t: now, project: Some(project), doc: None });
+        self.jobs.push(Running { id, agent, session: None, fork: false, cwd, t: now, project: Some(project), doc: None, request: Some((question, research)) });
         vec![GOut::Run(job), rec]
+    }
+
+    /// The question a result card asked, while a reply to it counts. True: also without the wake word.
+    pub fn open_question(&self, now: f64) -> Option<(String, bool)> {
+        let (a, t) = self.asked.as_ref().filter(|(_, t)| now - t <= REPLY_NAMED_MS)?;
+        Some((a.question.clone(), now - t < REPLY_MS))
+    }
+
+    /// The user answered the question a hand-off ended with: the same agent goes on read-only in the same folder, with
+    /// the request, its answer and the reply. History facts that went with the first request are not sent again.
+    fn reply(&mut self, now: f64, text: String, gate: Gate) -> Vec<GOut> {
+        if self.open_question(now).is_none() {
+            return vec![];
+        }
+        // No room: the question stays open.
+        if let Some(o) = self.busy_jobs(now, gate) {
+            return o;
+        }
+        let Some((a, _)) = self.asked.take() else { return vec![] };
+        let mut out = vec![audit(now, "reply", json!({"agent": a.agent.as_str()}))];
+        let same = |x: &Option<Box<Ask>>| x.as_ref().is_some_and(|x| x.job == a.job);
+        self.pending.retain(|p| !matches!(p, Pending::Result { ask, .. } if same(ask)));
+        if self.card.as_ref().is_some_and(|(_, s)| matches!(s, Shown::Result { ask, .. } if same(ask))) {
+            if let Some((id, _)) = self.card.take() {
+                out.push(GOut::Send(Outgoing::DismissChoice { id }));
+            }
+        }
+        let before = format!(
+            "You answered this request before and ended with a question. The user has now replied. Finish the request with that reply.\n\n<request>\n{}\n</request>\n\n<your_answer>\n{}\n</your_answer>\n\nThe user\u{2019}s reply:",
+            a.request, a.answer
+        );
+        let request = format!("{}\n(Asked: {} The user replied: {text})", a.request, a.question);
+        out.extend(self.hand_off(now, a.agent, text, Some(before), a.project, false, a.research, gate));
+        if let Some(r) = self.jobs.last_mut().and_then(|j| j.request.as_mut()) {
+            r.0 = request;
+        }
+        out
     }
 
     /// A run ended: its answer (untrusted, shown only, saved in `~/Robin/answers`) or an error. The result card waits
@@ -1397,8 +1497,24 @@ impl Agents {
             (None, false, a) => format!("{} ({place})", who(a)),
         };
         let ok = res.as_ref().is_ok_and(|d| !d.text.trim().is_empty());
+        let ask = match (&res, &j.request, &j.project) {
+            (Ok(d), Some((request, research)), Some(p)) if ok => ends_asking(&d.text).map(|question| {
+                Box::new(Ask {
+                    job: j.id.clone(), question, request: request.chars().take(REQUEST_BACK).collect(), answer: d.text.trim().chars().take(ANSWER_BACK).collect(),
+                    agent: j.agent, project: p.clone(), research: *research,
+                })
+            }),
+            _ => None,
+        };
         let (mut text, file) = match &res {
-            Ok(d) if ok => (format!("{name} {}:\n{}", if j.session.is_some() { "replied" } else { "answered" }, summary(&d.text, SUMMARY_MAX)), d.file.clone()),
+            Ok(d) if ok => {
+                let mut said = summary(&d.text, SUMMARY_MAX);
+                // The question is what the user has to see: it is never cut off.
+                if let Some(a) = ask.as_ref().filter(|a| !said.contains(&a.question)) {
+                    said = format!("{}\n{}", summary(&d.text, SUMMARY_MAX - a.question.chars().count()), a.question);
+                }
+                (format!("{name} {}:\n{said}", if j.session.is_some() { "replied" } else { "answered" }), d.file.clone())
+            }
             Ok(_) => (format!("{name} gave no answer."), None),
             Err(e) => (format!("{name} did not answer ({}).", summary(e, 100)), None),
         };
@@ -1409,13 +1525,16 @@ impl Agents {
         if let Some(p) = &j.project {
             text += &format!("\nProject: {}", short_path(p, &self.home));
         }
-        let mut out = vec![audit(now, "result", json!({"agent": j.agent.as_str(), "ok": ok, "denied": denied, "latency_ms": (now - j.t).round(), "handoff": j.session.is_none(), "doc": j.doc.is_some()}))];
+        if ask.is_some() {
+            text += "\nTo answer, say \u{201c}Robin\u{201d} and your reply.";
+        }
+        let mut out = vec![audit(now, "result", json!({"agent": j.agent.as_str(), "ok": ok, "asks": ask.is_some(), "denied": denied, "latency_ms": (now - j.t).round(), "handoff": j.session.is_none(), "doc": j.doc.is_some()}))];
         if let (true, Some(d), Ok(done)) = (ok, &j.doc, &res) {
             if let Some((start, end)) = crate::codemap::cited_lines(&done.text) {
                 out.push(GOut::DocLines { root: PathBuf::from(&j.cwd), file: d.clone(), start, end });
             }
         }
-        self.pending.push(Pending::Result { text, file, retried: false });
+        self.pending.push(Pending::Result { text, file, retried: false, ask });
         out.extend(self.pump(now, gate));
         out
     }
@@ -2520,6 +2639,68 @@ mod tests {
         let o = a.on_hook(2.0, Hook::Ask { agent: None, question: "something else to ask".into() }, Gate::default());
         let o = a.on_scanned(3.0, scan_id(&o), vec![], None, Gate::default());
         assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::ChoiceCard { .. })));
+    }
+
+    #[test]
+    fn a_reply_to_the_question_of_an_answer_goes_back_to_the_job() {
+        const ASKS: &str = "I could not open the tracking page.\n\nDo you mean **sent today, or on hold today?** I can then look again.";
+        let mut a = Agents::new(PathBuf::from("/h"));
+        let start = |a: &mut Agents| {
+            let o = a.research(0.0, "how many parcels are there today".into());
+            run_of(&a.on_scanned(1.0, scan_id(&o), vec![], None, FREE))
+        };
+        let job = start(&mut a);
+        assert_eq!(a.open_question(1.0), None);
+        // The question is on the card even when the answer is long, and the card says how to reply.
+        let o = a.on_job_done(1000.0, &job.id, done(&format!("{}\n{ASKS}", "word ".repeat(200))), FREE);
+        let text = card_text(&o);
+        assert!(text.contains("Do you mean **sent today, or on hold today?") && text.contains("say \u{201c}Robin\u{201d}"), "{text}");
+        let card = card_id(&o);
+        assert!(a.open_question(1000.0 + REPLY_MS - 1.0).is_some_and(|(q, near)| q.contains("on hold today?") && near));
+        assert!(a.open_question(1000.0 + REPLY_MS + 1.0).is_some_and(|(_, near)| !near));
+        assert_eq!(a.open_question(1000.0 + REPLY_NAMED_MS + 1.0), None);
+        // No room for a job: the question stays open.
+        a.on_hook(1500.0, Hook::Reply("sent today".into()), Gate { jobs_full: true, ..FREE });
+        assert!(a.open_question(1500.0).is_some());
+        let o = a.on_hook(2000.0, Hook::Reply("sent today".into()), FREE);
+        assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::DismissChoice { id } if *id == card)), "the answered card goes");
+        let next = run_of(&o);
+        let p = next.stdin.clone().unwrap();
+        assert!(p.contains("how many parcels are there today") && p.contains("I could not open the tracking page") && p.ends_with("reply:\nsent today"), "{p}");
+        assert!(next.cwd == job.cwd && !next.mkdir && next.args.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+        assert_eq!(a.open_question(2000.0), None, "one reply, one run");
+        assert!(a.on_hook(2001.0, Hook::Reply("sent today".into()), FREE).is_empty());
+        // It asks again: the second reply still carries the first request and the first reply.
+        a.on_job_done(3000.0, &next.id, done("Which shop is that for?"), FREE);
+        let p = run_of(&a.on_hook(4000.0, Hook::Reply("the main one".into()), FREE)).stdin.unwrap();
+        assert!(p.contains("how many parcels") && p.contains("The user replied: sent today") && p.ends_with("the main one"), "{p}");
+    }
+
+    #[test]
+    fn a_dismissed_or_opened_result_card_changes_how_long_a_reply_counts() {
+        let run = |r: Reply| {
+            let mut a = Agents::new(PathBuf::from("/h"));
+            let o = a.research(0.0, "how many parcels are there today".into());
+            let job = run_of(&a.on_scanned(1.0, scan_id(&o), vec![], None, FREE));
+            let o = a.on_job_done(1000.0, &job.id, done("Sent today, or on hold today?"), FREE);
+            a.on_choice(50_000.0, &card_id(&o), r, FREE);
+            a
+        };
+        // Opened to read it all: the minute runs from then. Dismissed: only with the wake word.
+        assert!(run(yes()).open_question(100_000.0).is_some_and(|(_, near)| near));
+        assert!(run(no()).open_question(50_000.0).is_some_and(|(_, near)| !near));
+    }
+
+    #[test]
+    fn only_an_answer_that_ends_with_a_question_asks() {
+        for t in ["Do you mean sent today, or on hold?", "Not found.\nWhich depot is it for?\n", "I looked. Should I check **the main depot?**", "Is it for Dana? If so, I can go on."] {
+            assert!(ends_asking(t).is_some(), "{t}");
+        }
+        assert_eq!(ends_asking("Not found. Which depot is it for?").as_deref(), Some("Which depot is it for?"));
+        let late = format!("Why does it matter? {}", "It is a long story. ".repeat(20));
+        for t in ["There are 42 parcels.", "See https://example.com/?q=parcels for more.", "Really?", "", late.as_str()] {
+            assert_eq!(ends_asking(t), None, "{t}");
+        }
     }
 
     #[test]

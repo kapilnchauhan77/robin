@@ -15,7 +15,7 @@ pub mod split;
 pub mod trigger;
 
 use crate::apps::normalize;
-use crate::attention::{about_person, find_wake, split_wake, talk_before_name};
+use crate::attention::{about_person, find_wake, split_wake, talk_before_name, FOLLOW_MS};
 use crate::audit;
 use crate::engine::Out;
 use crate::ipc::{Outgoing, PresenceState, Transcript};
@@ -190,10 +190,9 @@ impl Piece {
         Piece { words: text.split_whitespace().count(), text, speech_end, request, maybe, may_end }
     }
 
-    /// Said after an end was asked for, the drawing goes on.
+    /// Said after an end was asked for, it may be a wish to go on: the model tells. A mere goodbye is none.
     fn takes_end_back(&self) -> bool {
-        let said = normalize(&self.text);
-        if phrase::closes(&said) { false } else { self.request || self.maybe && (phrase::is_closing(&said) || phrase::goes_on(&self.text)) }
+        (self.request || self.maybe) && !phrase::closes(&normalize(&self.text))
     }
 }
 
@@ -201,20 +200,19 @@ impl Piece {
 #[derive(Debug)]
 struct Unfinished {
     piece: Piece,
-    /// When the speaker stopped.
+    /// When the speaker stopped, and the utterance it came from.
     end: f64,
-    /// The word the recogniser first had where it ended on "them": "remove the", then "remove them.".
-    article: Option<String>,
+    utterance: Option<i64>,
+    /// It is whole as it is, unless "them" was "the …" (`Tracker::guessed`).
+    guessed: bool,
+    /// Its last word is missing for certain ("remove the …"): it is marked as cut whatever follows.
+    cut: bool,
+    /// How long it waits for its last words.
+    wait: f64,
 }
 
-impl Unfinished {
-    /// The order with what was said next. None: that is something else.
-    fn with(&self, next: &str) -> Option<String> {
-        let Some(article) = &self.article else { return Some(format!("{} {next}", self.piece.text)) };
-        let (order, _) = self.piece.text.rsplit_once(' ')?;
-        (next.split_whitespace().count() <= NAME_OF_THING).then(|| format!("{order} {article} {next}"))
-    }
-}
+/// At the end of an order that a pause cut: what goes to the model after it may begin with its last words.
+const CUT_SHORT: &str = " …";
 
 /// Quiet after speech that ends a piece.
 pub const BOUNDARY_QUIET_MS: f64 = 900.0;
@@ -243,8 +241,6 @@ const NAME_WORDS: usize = 15;
 const BEFORE_NAME: usize = 8;
 /// An order that stops on "the" waits this long for its last words.
 const UNFINISHED_MS: f64 = 2500.0;
-/// "Remove them." gets at most so many words as its last ones.
-const NAME_OF_THING: usize = 3;
 
 #[derive(Debug)]
 struct Heard {
@@ -257,8 +253,8 @@ struct Heard {
     taken: Vec<String>,
     /// Words taken from the last utterance that its final did not have: they may come again at the start of this one.
     again: Vec<String>,
-    /// How many words its text had when it last stopped on "the" or "a", and which.
-    article: Option<(usize, String)>,
+    /// How many words its text had when it last stopped on "the" or "a".
+    article: Option<usize>,
 }
 
 /// How many words of an unfinished text can go now: up to its last finished sentence, or a long stretch without one.
@@ -300,6 +296,10 @@ pub struct Tracker {
     left: Option<(Vec<String>, f64)>,
     /// An order whose last words may still come.
     unfinished: Option<Unfinished>,
+    /// "Robin." was all that was said: until then the next words are for Robin.
+    called: Option<f64>,
+    /// The app heard a voice at this time, and no words of it came yet.
+    spoke: Option<f64>,
 }
 
 fn norm_words(s: &str) -> Vec<String> {
@@ -331,19 +331,90 @@ fn ends_open(text: &str) -> bool {
     norm_words(text).last().is_some_and(|w| OPEN_ENDS.contains(&w.as_str()) || OPEN_SUBJECTS.contains(&w.as_str()))
 }
 
-/// The words of an order to Robin stop where more has to come: "connect Payments to", "add a", "draw". "Undo that" is whole.
-fn order_open(order: &str) -> bool {
-    const PAIRS: &[&str] = &["connect", "link", "attach", "swap", "rename"];
-    let w: Vec<&str> = crate::engine::strip_lead(order).split_whitespace().collect();
-    let Some(first) = w.first().filter(|_| !phrase::closes(order)) else { return false };
-    let verb = crate::engine::draw_verb_first(first);
-    let whole = verb && w.len() == 2 && w[1] == "that";
-    ends_open(order) && !whole || verb && w.len() == 1 || PAIRS.contains(first) && !w.iter().any(|x| matches!(*x, "to" | "with" | "and" | "from" | "as" | "into"))
+/// The words of the order itself, without what is said before it ("okay so please also").
+fn order_words(order: &str) -> Vec<String> {
+    let mut w = norm_words(order);
+    loop {
+        let n = w.len();
+        while w.len() > 1 && phrase::is_um(&w[0]) {
+            w.remove(0);
+        }
+        w.drain(..phrase::leads(&w));
+        if w.len() == n {
+            return w;
+        }
+    }
 }
 
-/// Carried out twice, the order does more: "undo that", "add another box".
+/// The words of an order to Robin stop where more has to come: "connect Payments to", "add a", "draw".
+fn order_open(order: &str) -> bool {
+    const PAIRS: &[&str] = &["connect", "link", "attach", "swap", "rename"];
+    /// "Connect them", "link both": nothing is missing.
+    const ALL: &[&str] = &["them", "everything", "both", "all", "two", "these", "those", "to", "with", "and", "from", "as", "into"];
+    const JOINTS: &[&str] = &[
+        "and", "or", "the", "a", "an", "to", "of", "with", "from", "between", "into", "our", "my", "their", "called", "named", "as", "saying", "titled", "labelled", "labeled",
+    ];
+    const BESIDE: &[&str] = &["before", "after", "behind", "beside", "near", "under", "above", "below", "around"];
+    // "Plan a", "team a": the letter is a name.
+    const LETTERED: &[&str] = &["plan", "option", "team", "group", "phase", "step", "version", "part", "zone", "type", "service", "server", "box", "node", "stage", "level", "system", "side", "point"];
+    if phrase::closes(order) {
+        return false;
+    }
+    let words = order_words(order);
+    let w: Vec<&str> = words.iter().map(String::as_str).collect();
+    let (Some(first), Some(last)) = (w.first(), w.last()) else { return false };
+    let before = w.len().checked_sub(2).map_or("", |i| w[i]);
+    // "The one I asked for", "the box we talked about", "zoom in", "put it on", "turn the highlight on" are whole.
+    let of_someone = w.iter().any(|x| matches!(*x, "i" | "we" | "you" | "they"));
+    let switched = matches!(*first, "turn" | "switch" | "leave" | "keep") && matches!(*last, "on" | "in");
+    let place = matches!(*last, "for" | "in" | "on" | "at" | "by") && !of_someone && !switched && !matches!(before, "zoom" | "it" | "them" | "that");
+    let beside = BESIDE.contains(last) && !of_someone && !matches!(before, "as" | "like" | "was" | "were");
+    // "Connect b to a".
+    let letter = *last == "a" && (LETTERED.contains(&before) || w[..w.len() - 1].iter().any(|x| x.len() == 1 && x.chars().all(char::is_alphabetic) && !matches!(*x, "a" | "i")));
+    // "A message broker in between" is whole.
+    let joint = JOINTS.contains(last) && !letter && !(*last == "between" && before == "in") && !(of_someone && matches!(*last, "to" | "with" | "of" | "from"));
+    let bare = w.len() == 1 && crate::engine::draw_verb_first(first) && !matches!(*first, "undo" | "redo" | "clear" | "reset");
+    let pair = PAIRS.contains(first) && !w.iter().any(|x| ALL.contains(x) || *first == "swap" && *x == "for");
+    joint || place || beside || bare || pair
+}
+
+/// The order removes "them", which may be a misheard "the" whose last word is missing.
+fn removes_them(order: &str) -> bool {
+    const VERBS: &[&str] = &[
+        "remove", "delete", "erase", "drop", "scrap", "cut", "clear", "ditch", "kill", "get rid of", "take out", "take away", "take off", "throw out", "cross out", "we dont need",
+        "i dont need", "dont need",
+    ];
+    let w = order_words(order);
+    // "Add a queue and remove them": the last part counts.
+    let last = w.iter().rposition(|x| matches!(x.as_str(), "and" | "then")).map_or(0, |i| i + 1);
+    w.last().is_some_and(|x| x == "them") && [0, last].iter().any(|&i| {
+        let c = order_words(&w[i..].join(" ")).join(" ");
+        VERBS.iter().any(|v| c.strip_prefix(v).is_some_and(|r| r.starts_with(' ')))
+    })
+}
+
+/// "Remove them" that was heard as "remove the" first: the word that was said, so that nothing is taken for "them".
+fn with_the(order: &str) -> String {
+    let t = order.trim_end();
+    format!("{}the", &t[..t.rfind(char::is_whitespace).map_or(0, |i| i + 1)])
+}
+
+/// What was said after an order is a few words that may end it ("cache", "the old payments box."), no sentence.
+fn is_fragment(text: &str) -> bool {
+    let first = text.split_inclusive(['.', ',', ';', ':', '?', '!']).next().unwrap_or("");
+    (1..=4).contains(&norm_words(first).len()) && !is_filler(first)
+}
+
+/// The order ends where any word can be the label: "connect Payments to Orders with" … "yes".
+fn wants_label(order: &str) -> bool {
+    norm_words(order).last().is_some_and(|w| matches!(w.as_str(), "with" | "called" | "named" | "titled" | "labelled" | "labeled" | "as" | "saying" | "to"))
+}
+
+/// Carried out twice, the order does more, or takes itself back: "undo that", "add another box", "swap the two".
 fn adds_up(order: &str) -> bool {
-    norm_words(order).iter().any(|w| matches!(w.as_str(), "undo" | "redo" | "another" | "again" | "more" | "back"))
+    let w = norm_words(order);
+    let swap = w.iter().position(|w| matches!(w.as_str(), "swap" | "switch")).is_some_and(|i| !order_open(&w[i..].join(" ")));
+    swap || w.iter().any(|w| matches!(w.as_str(), "undo" | "redo" | "another" | "again" | "more" | "back"))
 }
 
 /// The text ends a sentence: . ? or ! after a word that can end one.
@@ -353,6 +424,13 @@ pub fn ends_sentence(text: &str) -> bool {
         return false;
     }
     norm_words(t).last().is_some_and(|w| !OPEN_ENDS.contains(&w.as_str()))
+}
+
+/// The text ends with nothing but Robin's name: the order comes next.
+fn calls_robin(text: &str) -> bool {
+    let last = text.trim().trim_end_matches(['.', '!', '?', ',']).rsplit(['.', '!', '?']).next().unwrap_or("");
+    let w = norm_words(last);
+    w.split_last().is_some_and(|(n, before)| phrase::is_name(n) && before.iter().all(|x| phrase::is_um(x) || matches!(x.as_str(), "hey" | "hi" | "ok" | "okay" | "so" | "and" | "now" | "oh")))
 }
 
 /// The talk before the words said to Robin.
@@ -369,21 +447,19 @@ impl Tracker {
         self.buf.iter().map(|t| t.split_whitespace().count()).sum()
     }
 
-    /// The unfinished order, with what was said since when that is the rest of it. Other talk stays in the buffer.
-    fn finish_order(&mut self) -> Option<Piece> {
+    /// The unfinished order. `more`: what was said next, which goes right after it.
+    fn finish_order(&mut self, more: Option<&str>) -> Option<Piece> {
         let mut u = self.unfinished.take()?;
-        if let Some(text) = Some(self.buf.join(" ")).filter(|b| !b.is_empty()).and_then(|b| u.with(&b)) {
-            self.sent_words += self.buf_words();
-            self.buf.clear();
-            self.buf_first_end = None;
-            u.piece = Piece::new(text, self.buf_end.take(), true);
+        if u.cut || more.is_some_and(|m| !u.guessed || is_fragment(m)) {
+            u.piece.text.push_str(CUT_SHORT);
         }
         Some(u.piece)
     }
 
     /// What was heard, now.
     fn flush(&mut self) -> Vec<Piece> {
-        self.finish_order().into_iter().chain(self.flush_talk()).collect()
+        let talk = self.flush_talk();
+        self.finish_order(talk.as_ref().map(|t| t.text.as_str())).into_iter().chain(talk).collect()
     }
 
     /// The buffer as one piece, emptied.
@@ -414,6 +490,7 @@ impl Tracker {
             Some(pre) => pre.split_whitespace().count(),
             None => h.taken.len().min(all),
         };
+        self.called = (h.robin && calls_robin(&h.text)).then_some(now + FOLLOW_MS);
         self.heard_words += talk;
         self.robin_words += all - talk;
         self.left = Some((align::left_over(&h.taken, &h.text), now)).filter(|l| !l.0.is_empty());
@@ -421,6 +498,7 @@ impl Tracker {
 
     /// The part of the current utterance not taken yet joins the buffer: its first `words` words, or all of it.
     fn take(&mut self, now: f64, words: Option<usize>) {
+        let article = self.had_article();
         let Some(h) = self.cur.as_mut() else { return };
         // Said to Robin: only the talk before the wake word is talk ("The API writes to Postgres. Robin, add that.").
         let all = if h.robin { before_robin(&h.text).unwrap_or_default() } else { h.text.trim().to_string() };
@@ -436,12 +514,16 @@ impl Tracker {
         h.taken = all[..from].split_whitespace().chain(text.split_whitespace()).map(normalize).collect();
         h.again.clear();
         // A filler alone is dropped. After other words it stays: "and" joins the sentence it continues.
-        if is_filler(&text) && self.buf.is_empty() {
+        let label = self.unfinished.as_ref().is_some_and(|u| !u.guessed && wants_label(&u.piece.text)) && !norm_words(&text).iter().all(|w| phrase::is_um(w) || matches!(w.as_str(), "so" | "and" | "well"));
+        if is_filler(&text) && self.buf.is_empty() && !label {
             self.sent_words += text.split_whitespace().count();
             return;
         }
         let end = h.speech_end.unwrap_or(now);
-        self.buf.push(text);
+        // An order inside talk ("The gateway is slow, Robin, remove the" … ) goes marked as cut too.
+        let w: Vec<&str> = text.split_whitespace().collect();
+        let cut = article && words.is_none() && w.iter().rposition(|x| phrase::is_name(&normalize(x))).is_some_and(|i| removes_them(&normalize(&w[i + 1..].join(" "))));
+        self.buf.push(if cut { with_the(&text) + CUT_SHORT } else { text });
         self.buf_end = Some(end);
         self.buf_first_end.get_or_insert(end);
         // Words heard after the voice started: that voice is accounted for.
@@ -477,8 +559,11 @@ impl Tracker {
             return out;
         }
         let words = norm_words(&t.text);
-        if let Some(a) = words.last().filter(|w| matches!(w.as_str(), "the" | "a" | "an")) {
-            h.article = Some((words.len(), a.clone()));
+        if !words.is_empty() {
+            self.spoke = None;
+        }
+        if words.last().is_some_and(|w| matches!(w.as_str(), "the" | "a" | "an")) {
+            h.article = Some(words.len());
         }
         if !h.again.is_empty() {
             let is = align::again(&t.text, &h.again, t.is_final);
@@ -495,7 +580,10 @@ impl Tracker {
             // Said to Robin: what was said before goes first, so a request comes after the talk it refers to.
             h.text = t.text.clone();
             h.speech_end = t.t_speech_end;
-            out.extend(self.flush());
+            // An unfinished order waits for the words before the name ("Orders. Robin, add a queue").
+            if !self.buf.is_empty() {
+                out.extend(self.flush());
+            }
             if t.is_final {
                 self.close_cur(now);
             }
@@ -519,10 +607,8 @@ impl Tracker {
             self.take(now, Some(n));
             out.extend(self.flush());
         }
-        // What comes now is not the end of "remove the": the order does not wait for it.
-        let other = self.unfinished.as_ref().is_some_and(|u| u.article.is_some()) && self.open_text().split_whitespace().count() > NAME_OF_THING;
-        if other || !self.buf.is_empty() {
-            out.extend(self.finish_order());
+        if self.unfinished.is_some() && !self.buf.is_empty() {
+            out.extend(self.flush());
         }
         out
     }
@@ -538,15 +624,17 @@ impl Tracker {
         self.flush()
     }
 
-    /// The user is on the way to say something that speaks against an end the model asked for: an order to Robin that is
-    /// not over ("Robin, wait, add …"), or talk that takes the end back. Nothing is taken: the utterance goes on.
-    fn against_end(&self) -> bool {
-        let to_robin = self.cur.as_ref().filter(|h| !h.closed && h.robin).is_some_and(|h| {
-            let said = find_wake(&h.text).unwrap_or_else(|| normalize(&h.text));
-            !phrase::closes(&said) && !phrase::asks_end(&said, false)
-        });
+    /// The user is on the way to say something that may speak against an end the model asked for: anything to Robin that is
+    /// not over ("Robin, great …"), or talk that takes the end back. Nothing is taken: the utterance goes on.
+    fn against_end(&self, now: f64) -> bool {
+        let to_robin = self.cur.as_ref().is_some_and(|h| !h.closed && h.robin);
         let talk = self.buf.iter().map(String::as_str).chain([self.open_text()]).collect::<Vec<_>>().join(" ");
-        to_robin || self.unfinished.is_some() || Piece::new(talk, None, false).takes_end_back()
+        to_robin || self.unfinished.is_some() || self.call_ends(now).is_some() || Piece::new(talk, None, false).takes_end_back()
+    }
+
+    /// Until when somebody who called Robin, or whose voice was just heard, may still say something. `None`: nobody.
+    fn call_ends(&self, now: f64) -> Option<f64> {
+        self.called.into_iter().chain(self.spoke.map(|t| t + VOICE_HOLD_MS)).filter(|&t| t > now).reduce(f64::max)
     }
 
     /// Everything heard, now (drawing is stopping).
@@ -557,26 +645,30 @@ impl Tracker {
 
     /// The app heard the speaker start again at `t`.
     pub fn on_voice(&mut self, t: f64) {
+        self.spoke = Some(t);
         if self.buf_end.or(self.unfinished.as_ref().map(|u| u.end)).is_some_and(|e| t > e) {
             self.voice = Some(t);
         }
     }
 
-    /// A request to Robin: whatever was said before it, then the request.
+    /// A request to Robin: whatever was said before it, then the request. Without a `speech_end` it does not wait for more.
     pub fn request(&mut self, text: &str, speech_end: Option<f64>) -> Vec<Piece> {
         // The request may have the words before it in it: they go once.
-        if self.buf.last().is_some_and(|b| text.starts_with(&normalize(b))) {
+        let held = self.buf.last().is_some_and(|b| text.starts_with(&normalize(b)));
+        if held {
             self.buf.pop();
         }
-        let mut out = self.flush();
+        let talk = self.flush_talk();
+        let mut out: Vec<Piece> = self.finish_order(Some(talk.as_ref().map_or(text, |t| &t.text))).into_iter().chain(talk).collect();
         let text = text.trim();
+        self.called = None;
         // Its first words went while it was said, marked as maybe a request ("The gateway is slow, Robin, undo that. We
         // …"): twice, "undo that" takes back two changes. Only the rest goes, as the talk it continues. It may be the end
         // of a second order.
-        if let Some(rest) = self.after_sent(text) {
-            let rest = rest.trim();
+        if let Some((rest, order)) = self.after_sent(text).filter(|_| !held) {
             if !rest.is_empty() {
-                out.push(Piece { maybe: true, ..Piece::new(rest.to_string(), speech_end, false) });
+                let piece = Piece::new(rest, speech_end, order);
+                out.push(Piece { maybe: !order, ..piece });
             }
             return out;
         }
@@ -586,40 +678,67 @@ impl Tracker {
             // parcel" explains something: the model tells.
             piece.maybe = crate::look::thanks_and_talk(text).is_some();
             piece.request = !piece.maybe;
-            match speech_end.filter(|_| piece.request).map(|end| (end, self.guessed(text))) {
-                Some((end, article)) if article.is_some() || order_open(text) && !adds_up(text) => {
+            let open = order_open(text);
+            let guessed = !open && piece.request && self.guessed(text);
+            match speech_end.filter(|_| open || guessed) {
+                Some(end) => {
                     self.voice = None;
-                    self.unfinished = Some(Unfinished { piece, end, article });
+                    // It had "the" at its end: the word after that is likely to come, and nothing is deleted before.
+                    let wait = if guessed && self.had_article() { MAX_HOLD_MS } else { UNFINISHED_MS };
+                    let cut = guessed && self.had_article() && removes_them(text);
+                    if cut {
+                        piece.text = with_the(text);
+                    }
+                    self.unfinished = Some(Unfinished { piece, end, utterance: self.cur.as_ref().map(|h| h.id), guessed, cut, wait });
                 }
-                _ => out.push(piece),
+                None => out.push(piece),
             }
         }
         out
     }
 
-    /// The order ends on "them", and the recogniser first had "the" there: a pause came after it, and it made it up.
-    fn guessed(&self, order: &str) -> Option<String> {
-        let h = self.cur.as_ref()?;
-        let (n, article) = h.article.as_ref()?;
-        let w = norm_words(&h.text);
-        let refers = matches!(w.last()?.as_str(), "them" | "that" | "this" | "these" | "those" | "it");
-        (refers && w.len() == *n && order.split_whitespace().last() == w.last().map(String::as_str)).then(|| article.clone())
+    /// The order ends on "them", which may be "the" and a pause: the recogniser makes one of the other. Always possible
+    /// for a removal, where a wrong guess costs most, and else when it had "the" there first.
+    fn guessed(&self, order: &str) -> bool {
+        const REFERS: &[&str] = &["them", "that", "this", "these", "those", "it"];
+        removes_them(order) || self.had_article() && order.split_whitespace().last().is_some_and(|w| REFERS.contains(&normalize(w).as_str()))
     }
 
-    /// What follows the words of the request `text` that were handed on as talk already. None: none of them were, or the
-    /// speaker paused inside the order ("Robin, remove the" … "cache"), which the model needs in one piece.
-    fn after_sent(&self, text: &str) -> Option<&str> {
+    /// The last word of what is being said was "the" or "a" before.
+    fn had_article(&self) -> bool {
+        self.cur.as_ref().is_some_and(|h| h.article == Some(norm_words(&h.text).len()))
+    }
+
+    /// What follows the words of the request `text` that were handed on as talk already, and whether that is an order by
+    /// itself. None: none of them were, or the speaker paused inside the order ("Robin, remove the" … "cache"), which the
+    /// model needs in one piece.
+    fn after_sent(&self, text: &str) -> Option<(String, bool)> {
         let h = self.cur.as_ref()?;
-        let (all, sent) = (normalize(&h.text), h.taken.join(" "));
+        let all = normalize(&h.text);
         let before = all.strip_suffix(text).filter(|_| !text.is_empty())?;
-        if sent.len() <= before.len() || !all.starts_with(&sent) {
+        // The recogniser may have changed a word of it since.
+        if h.taken.is_empty() || !align::found(&h.text, &h.taken) {
             return None;
         }
         let (had, rest) = h.text.split_at(align::after(&h.text, &h.taken));
+        if norm_words(had).len() <= before.split_whitespace().count() {
+            return None;
+        }
+        let rest = rest.trim();
         let order: Vec<&str> = had.split_whitespace().filter(|w| !normalize(w).is_empty()).skip(before.split_whitespace().count()).collect();
-        let said = normalize(&order.join(" "));
-        let whole = rest.trim().is_empty() || order.iter().any(|w| w.ends_with(['.', '!', '?'])) || adds_up(&said) && !order_open(&said);
-        whole.then_some(rest)
+        if rest.is_empty() || order.iter().any(|w| w.ends_with(['.', '!', '?'])) {
+            return Some((rest.to_string(), false));
+        }
+        let said = norm_words(&order.join(" "));
+        if !adds_up(&said.join(" ")) {
+            return None;
+        }
+        // "Undo that and add a" … "cache": only the second order is still open.
+        let last = said.iter().rposition(|w| matches!(w.as_str(), "and" | "then")).map(|i| said[i + 1..].join(" "));
+        match last.filter(|l| !adds_up(l) && crate::engine::draw_verb_first(l) && order_open(l)) {
+            Some(open) => Some((format!("{open} {rest}"), true)),
+            None => Some((rest.to_string(), false)),
+        }
     }
 
     /// How long the buffer waits after the speaker stopped: shorter after a finished sentence.
@@ -640,7 +759,11 @@ impl Tracker {
         let end = self.cur.as_ref().filter(|_| self.talking())?.speech_end?;
         let w: Vec<&str> = self.open_text().split_whitespace().collect();
         let order = w.iter().rposition(|x| phrase::is_name(&normalize(x))).map(|i| &w[i + 1..]);
-        let open = order.is_some_and(|o| !o.iter().any(|x| ends_sentence(x)) && order_open(&normalize(&o.join(" "))));
+        // "Undo" is whole once the utterance is over. While it goes on, "the last change" may follow.
+        let open = order.is_some_and(|o| !o.iter().any(|x| ends_sentence(x)) && ({
+            let o = normalize(&o.join(" "));
+            order_open(&o) || self.guessed(&o)
+        } || matches!(o, [w] if crate::engine::draw_verb_first(&normalize(w)))));
         Some(end + if open { MAX_HOLD_MS } else { COMMIT_LATE_MS })
     }
 
@@ -648,7 +771,9 @@ impl Tracker {
     fn order_due(&self) -> Option<f64> {
         let u = self.unfinished.as_ref()?;
         let cap = u.end + MAX_HOLD_MS;
-        Some(if self.talking() { cap } else { self.voice.map_or(u.end + UNFINISHED_MS, |v| (v + VOICE_HOLD_MS).max(u.end + UNFINISHED_MS)).min(cap) })
+        let to_robin = self.cur.as_ref().is_some_and(|h| h.robin && !h.closed && Some(h.id) != u.utterance);
+        let due = u.end + u.wait;
+        Some(if self.talking() || to_robin { cap } else { self.voice.map_or(due, |v| (v + VOICE_HOLD_MS).max(due)).min(cap) })
     }
 
     /// When the buffer may be sent (or an unfinished utterance closed).
@@ -674,8 +799,12 @@ impl Tracker {
             self.take(now, None);
         }
         let mut out = Vec::new();
-        if !self.buf.is_empty() || self.order_due().is_some_and(due) {
-            out.extend(self.finish_order());
+        if self.unfinished.is_some() && (!self.buf.is_empty() || self.order_due().is_some_and(due)) {
+            // With the words heard so far of what is being said.
+            if self.order_due().is_some_and(due) {
+                self.take(now, None);
+            }
+            out.extend(self.flush());
         }
         let Some(end) = self.buf_end else { return out };
         let capped = due(self.buf_first_end.unwrap_or(end) + MAX_HOLD_MS);
@@ -727,6 +856,14 @@ pub fn seed_message(graph: &Graph, recent: &[String]) -> String {
         talk
     )
 }
+
+/// Before what was said to Robin while the model ended the drawing.
+pub const END_WAITS: &str = r#"You ended the drawing, and this was said to you meanwhile. Reply {"end":true} again if it only closes the conversation, speaks of what people do next, or is talk that asks nothing of you. If it asks for something outside the drawing, reply {"elsewhere":true} and then {"end":true}. If it asks for more on the drawing, or to go on, do that: the drawing goes on."#;
+/// So long nothing may speak against an end that waits before the drawing ends.
+const END_CLEAR_MS: f64 = 800.0;
+
+/// The answer to words said to Robin that ask for something else ("email the summary to the team").
+const NOT_FOR_DRAWING: &str = "That is not for the drawing. Say “stop drawing” first, then ask again.";
 
 /// Before talk that may hold a request. The system prompt says what to do with it.
 pub const MAYBE: &str = "Heard, may hold a request to you: ";
@@ -841,6 +978,8 @@ struct Active {
     drawing: Vec<Turn>,
     last_speech: f64,
     recent: VecDeque<String>,
+    /// What went to the model since the next session was made.
+    missed: VecDeque<String>,
     /// What the user changed on the board since the last turn, for the model.
     notes: Vec<String>,
     lines: LineBuf,
@@ -865,9 +1004,41 @@ struct Active {
     pointed: u32,
     /// How many of the queued pieces were said before the last order to point.
     before_point: usize,
+    /// The model ended the drawing while somebody spoke to Robin: it ends after all, unless that asks for more.
+    end_waits: bool,
+    /// Since when nothing speaks against that end.
+    end_clear: Option<f64>,
 }
 
 impl Active {
+    /// Neither what waits for the model nor what is being said may speak against the end of the drawing.
+    fn nothing_against_end(&self, now: f64) -> bool {
+        !self.queue.iter().any(Piece::takes_end_back) && !self.tracker.against_end(now)
+    }
+
+    /// An end that waits, or no longer.
+    fn wait_with_end(&mut self, waits: bool) {
+        self.end_waits = waits;
+        self.end_clear = None;
+    }
+
+    /// The user wants to draw: no answer to what was said before ends it.
+    fn keep_drawing(&mut self) {
+        for p in self.queue.iter_mut().chain(self.turn.iter_mut().flat_map(|t| &mut t.pieces)) {
+            p.may_end = false;
+        }
+        self.wait_with_end(false);
+    }
+
+    /// The next session takes over. What was said since it was made is new to it.
+    fn swap_session(&mut self) {
+        self.cur = self.next.take();
+        if !self.missed.is_empty() {
+            let said = std::mem::take(&mut self.missed).into_iter().collect::<Vec<_>>().join(" / ");
+            self.notes.push(format!("Said before this and drawn already: {said}"));
+        }
+    }
+
     fn new(now: f64, url: String, lesson: bool) -> Active {
         Active {
             started: now,
@@ -885,6 +1056,9 @@ impl Active {
             pointed_text: String::new(),
             pointed: 0,
             before_point: 0,
+            end_waits: false,
+            end_clear: None,
+            missed: VecDeque::new(),
             lines: LineBuf::default(),
             url,
             page_check_at: Some(now + PAGE_WAIT_MS),
@@ -1099,6 +1273,13 @@ impl Ctl {
             min(st.page_check_at);
             min(st.status_until);
             min(st.tracker.deadline());
+            if st.end_waits && st.turn.is_none() {
+                let now = now_ms();
+                if st.nothing_against_end(now) {
+                    min(Some(st.end_clear.map_or(0.0, |t| t + END_CLEAR_MS)));
+                }
+                min(st.tracker.call_ends(now));
+            }
             if !st.lesson {
                 min(Some(st.last_speech + IDLE_END_MS));
             }
@@ -1183,6 +1364,10 @@ impl Ctl {
             DgIn::LessonMsg(m) => self.lesson_msg(&m).await,
             DgIn::Shutdown => self.stop("shutdown", None),
         }
+        // Somebody speaks up: the quiet before a waiting end begins again after that.
+        if let Some(st) = self.st.as_mut().filter(|st| st.end_clear.is_some() && !st.nothing_against_end(now_ms())) {
+            st.end_clear = None;
+        }
     }
 
     /// The last drawing has finished: what waited for that is taken, in order.
@@ -1210,10 +1395,7 @@ impl Ctl {
                 self.enqueue(pieces).await;
             }
             let Some(st) = self.st.as_mut() else { return };
-            // The user wants to draw: no answer to what was said before this ends it.
-            for p in st.queue.iter_mut().chain(st.turn.iter_mut().flat_map(|t| &mut t.pieces)) {
-                p.may_end = false;
-            }
+            st.keep_drawing();
             // Already drawing. If the page was closed, open it again.
             let url = st.url.clone();
             let closed = self.board.as_ref().is_some_and(|b| b.page_count() == 0);
@@ -1226,6 +1408,8 @@ impl Ctl {
             if closed {
                 self.open_board(&url);
             }
+            // Talk that waited with the end.
+            self.send_next().await;
             return;
         }
         if self.cfg.claude.is_none() && self.cfg.codex.is_none() {
@@ -1338,9 +1522,11 @@ impl Ctl {
         if let Some(ids) = point::asked(text, &Names::of(&st.graph)) {
             let ids = ids.into_iter().map(|i| st.graph.nodes[i].id.clone()).collect();
             self.point_at(ids, speech_end);
+            self.send_next().await;
             return;
         }
-        let pieces = st.tracker.request(text, speech_end);
+        // The app knows no end of speech when the room is loud: it ended by now.
+        let pieces = st.tracker.request(text, speech_end.or(Some(st.last_speech)));
         self.enqueue(pieces).await;
     }
 
@@ -1348,6 +1534,8 @@ impl Ctl {
     fn point_at(&mut self, ids: Vec<String>, speech_end: Option<f64>) {
         let now = now_ms();
         let Some(st) = self.st.as_mut() else { return };
+        st.keep_drawing();
+        st.tracker.called = None;
         st.pointed += 1;
         st.before_point = st.queue.len();
         if let Some(t) = st.turn.as_mut() {
@@ -1466,6 +1654,7 @@ impl Ctl {
         st.tracker.drain(now);
         st.queue.clear();
         st.before_point = 0;
+        st.wait_with_end(false);
         st.recent.clear();
         if let Some(t) = st.turn.as_mut() {
             t.cleared = true;
@@ -1614,7 +1803,11 @@ impl Ctl {
             if let Some(old) = st.cur.take() {
                 old.s.kill();
             }
-            st.cur = st.next.take();
+            st.swap_session();
+        }
+        // Nothing in it speaks against the end that waits: it is for the room, and `tick` ends the drawing.
+        if st.end_waits && st.stopping.is_none() && !st.queue.iter().any(Piece::takes_end_back) {
+            return;
         }
         let Some(cur) = st.cur.as_mut() else { return };
         if !cur.ready {
@@ -1628,7 +1821,14 @@ impl Ctl {
         st.before_point -= old;
         let no_mark = old > 0 && !pieces[old..].iter().any(|p| p.request || p.maybe);
         let note = (st.graph.rev != cur.seed_rev).then_some(&st.graph);
-        let notes = std::mem::take(&mut st.notes);
+        let mut notes = std::mem::take(&mut st.notes);
+        if st.next.is_some() {
+            st.missed.extend(pieces.iter().map(|p| p.text.clone()));
+            st.missed.drain(..st.missed.len().saturating_sub(RECENT_PIECES));
+        }
+        if st.end_waits {
+            notes.push(END_WAITS.into());
+        }
         let text = turn_message(&pieces, note, &notes);
         if debug_text() {
             eprintln!("robind: [debug] send {:?}", text.chars().take(300).collect::<String>());
@@ -1793,10 +1993,21 @@ impl Ctl {
                 st.failures = 0;
                 let (changed, cleared) = (turn.changed, turn.cleared);
                 // Asked again whether it still holds: the user may have said more since.
-                let end = turn.end && turn.may_end() && !cleared && st.stopping.is_none();
+                // An end that a request stopped holds again when that request was not for the drawing, and nothing else was said to
+                // Robin ("wait, not yet. And email it to Dana").
+                let only_elsewhere = turn.elsewhere && turn.pieces.iter().filter(|p| p.takes_end_back() && !p.may_end).count() <= 1;
+                let asked = turn.end && turn.may_end() || st.end_waits && (turn.end || only_elsewhere && changed == 0);
+                let asked = asked && !cleared && st.stopping.is_none();
+                let end = asked && st.nothing_against_end(now);
+                st.wait_with_end(asked && !end);
+                if turn.elsewhere {
+                    // Nothing runs from here. Once the drawing is over the same words start a task.
+                    let text = if end || st.stopping.is_some() { crate::engine::SAY_AGAIN } else { NOT_FOR_DRAWING };
+                    let _ = self.out.send(Out::Send(Outgoing::Card { text: text.into(), ttl_ms: 4000, error: false }));
+                }
                 st.drawing.push(turn);
                 // Refused, it changes nothing: whoever speaks now is heard to the end.
-                if end && !st.queue.iter().any(Piece::takes_end_back) && !st.tracker.against_end() {
+                if end {
                     // As after "stop drawing": what was said before it is drawn, and what came after is for the room.
                     st.tracker.drain(now);
                     self.stop("asked", None);
@@ -1815,6 +2026,7 @@ impl Ctl {
                     let slot = self.spawn_session(&seed, rev).await;
                     if let Some(st) = self.st.as_mut() {
                         st.next = slot;
+                        st.missed.clear();
                     }
                 }
                 self.flush_turns(now);
@@ -1845,6 +2057,13 @@ impl Ctl {
             t.failed = Some(why);
             t.done = Some(now);
             let mut retry = if t.cleared { Vec::new() } else { t.pieces.clone() };
+            // They are not behind the next session: it gets them now.
+            st.missed.truncate(st.missed.len().saturating_sub(t.pieces.len()));
+            if t.changed > 0 && !t.cleared {
+                // "Undo that" was carried out: twice, it takes back two changes.
+                retry.retain(|p| !((p.request || p.maybe) && adds_up(&p.text)));
+                st.notes.push("The board may show a part of what follows already: do not draw or do that part again".into());
+            }
             if t.no_mark || st.before_point > 0 {
                 st.before_point += retry.len();
             }
@@ -1862,7 +2081,7 @@ impl Ctl {
             return;
         }
         if st.next.is_some() {
-            st.cur = st.next.take();
+            st.swap_session();
         } else {
             let recent: Vec<String> = st.recent.iter().cloned().collect();
             let seed = seed_message(&st.graph, &recent);
@@ -1956,9 +2175,6 @@ impl Ctl {
     fn on_line(&mut self, now: f64, line: &str) {
         let Some(st) = self.st.as_mut() else { return };
         let Some(turn) = st.turn.as_mut() else { return };
-        if turn.cleared {
-            return;
-        }
         let op = match parse_line(line) {
             None => return,
             Some(Err(_)) => {
@@ -1967,26 +2183,30 @@ impl Ctl {
             }
             Some(Ok(op)) => op,
         };
-        if op == Op::Skip {
+        if op == Op::Elsewhere {
+            // Clearing the board does not answer what was not for the board.
+            turn.elsewhere |= turn.pieces.iter().any(|p| p.request || p.maybe);
+        }
+        if op == Op::Skip || turn.cleared {
             return;
         }
         turn.ops += 1;
         if op == Op::End {
-            turn.end |= turn.may_end();
+            turn.end |= turn.may_end() || st.end_waits;
             return;
         }
         if op == Op::Elsewhere {
-            // Said to Robin, but not for the drawing. Nothing runs from here: the user says it again on its own.
-            if !turn.elsewhere && turn.pieces.iter().any(|p| p.request || p.maybe) {
-                turn.elsewhere = true;
-                let _ = self.out.send(Out::Send(Outgoing::Card { text: crate::engine::SAY_AGAIN.into(), ttl_ms: 4000, error: false }));
-            }
             return;
         }
         if turn.no_mark && matches!(op, Op::Highlight { .. }) {
             return;
         }
-        if turn.pieces.iter().any(|p| p.request) {
+        // "Heard, may hold a request": only for what it names.
+        let named = |p: &Piece| match &op {
+            Op::Node { label: Some(l), .. } => p.maybe && !l.trim().is_empty() && norm_words(l).iter().all(|w| norm_words(&p.text).contains(w)),
+            _ => false,
+        };
+        if turn.pieces.iter().any(|p| p.request || named(p)) {
             st.graph.allow(&op);
         }
         match st.graph.apply(&op) {
@@ -2091,6 +2311,15 @@ impl Ctl {
         if st.stopping.is_some_and(|t| now + 0.5 >= t) {
             self.stop("asked", None);
             return;
+        }
+        if st.end_waits && st.turn.is_none() && st.stopping.is_none() && st.nothing_against_end(now) {
+            if now + 0.5 >= *st.end_clear.get_or_insert(now) + END_CLEAR_MS {
+                st.tracker.drain(now);
+                self.stop("asked", None);
+                return;
+            }
+        } else {
+            st.end_clear = None;
         }
         if st.status_until.is_some_and(|t| now + 0.5 >= t) {
             st.status_until = None;
@@ -2574,6 +2803,14 @@ mod tests {
         c.st.as_mut().unwrap().turn = Some(turn(vec![piece("add payments", true)]));
         c.on_line(2.0, line);
         assert!(c.st.as_ref().unwrap().graph.has_node("payments"));
+        // An order inside running talk ("so, Robin, bring payments back") brings back what it names, and nothing else.
+        c.on_board(BoardEvent::Edit(graph::UserEdit::Deleted { id: "payments".into() }));
+        c.st.as_mut().unwrap().turn = Some(turn(vec![Piece { maybe: true, ..piece("so Robin, add a cache there", false) }]));
+        c.on_line(3.0, line);
+        assert!(!c.st.as_ref().unwrap().graph.has_node("payments"));
+        c.st.as_mut().unwrap().turn = Some(turn(vec![Piece { maybe: true, ..piece("so Robin, bring payments back", false) }]));
+        c.on_line(4.0, line);
+        assert!(c.st.as_ref().unwrap().graph.has_node("payments"));
     }
 
     #[tokio::test]
@@ -2722,8 +2959,7 @@ mod tests {
     #[tokio::test]
     async fn an_end_waits_for_nobody_but_somebody_talking_to_robin() {
         for (open, ends) in [
-            ("Robin, wait, add a cache before", false), ("Robin", false), ("See you all on", true), ("Robin, thanks", true), ("Robin, stop drawing", true),
-            ("Robin, thanks for the diagram", true), ("Robin, never mind, I was talking to Dana", true), ("Robin, thanks, now add a", false), ("Robin, thanks but wait", false),
+            ("Robin, wait, add a cache before", false), ("Robin", false), ("See you all on", true), ("Robin, thats great", false), ("Robin, great now", false), ("Robin, cool can we", false),
         ] {
             let (mut c, _seen) = asked(vec![piece("that is enough for now", true)]);
             c.on_transcript(&tr(5, open, false, None), false).await;
@@ -2732,29 +2968,45 @@ mod tests {
         }
     }
 
+    /// Said to Robin while the model ends the drawing: a mere goodbye does not hold that up, and the model tells about the rest.
     #[tokio::test]
-    async fn a_thank_you_does_not_keep_a_drawing_open() {
-        for (said, ends) in [
-            ("thanks for the diagram", true), ("thanks that was really helpful", true), ("thank you see you tomorrow", true), ("never mind i was talking to dana", true),
-            ("thanks now add a cache", false), ("thanks but we are not done", false),
-            // Closings in other words.
-            ("many thanks for the diagram", true), ("perfect thanks for the diagram", true), ("thats great thank you", true), ("great thanks", true), ("cheers for the diagram", true),
-            ("that was really helpful", true), ("bye", true), ("thanks sorry for the trouble", true), ("thanks dont forget the invite", true), ("thanks see you before lunch", true),
-            // A thank-you, and there is more to draw.
-            ("thanks also add a cache", false), ("thanks for that add a cache", false), ("thanks so much please remove the cache", false), ("thanks lets add a cache", false),
-            ("thanks we need a cache too", false), ("thanks could you also remove the cache", false), ("thanks but there is one more step after the warehouse", false),
-            ("great thanks we are missing the ledger", false), ("thanks not yet", false), ("great add a cache", false), ("the nice box should be red", false),
-        ] {
+    async fn an_end_waits_for_what_is_said_to_robin_meanwhile() {
+        let closing = [
+            "thanks for the diagram", "that was really helpful", "thank you see you tomorrow", "many thanks for the diagram", "perfect thanks for the diagram", "thats great thank you",
+            "great thanks", "cheers for the diagram", "bye", "good thanks", "never mind",
+        ];
+        for said in closing {
+            // It is still being said when the answer comes, and nothing else follows.
             let (mut c, _seen) = asked(vec![piece("we can wrap this up", true)]);
+            c.on_transcript(&tr(5, "Robin", false, None), true).await;
+            answer(&mut c, 1, END).await;
+            assert!(c.st.is_some(), "{said}");
+            c.on_transcript(&tr(5, &format!("Robin, {said}"), true, Some(now_ms())), true).await;
             c.on_request(said, Some(now_ms())).await;
-            assert!(kept(&c).ends_with(said), "the model still gets the words");
-            answer(&mut c, 1, END).await;
-            assert_eq!(c.st.is_none(), ends, "{said}");
-            // The same while it is still being said.
-            let (mut c, _seen) = asked(vec![piece("we can wrap this up", true)]);
-            c.st.as_mut().unwrap().tracker.on_transcript(now_ms(), &tr(5, &format!("Robin, {said}"), false, None), true);
-            answer(&mut c, 1, END).await;
-            assert_eq!(c.st.is_none(), ends, "still being said: {said}");
+            c.tick().await;
+            let st = c.st.as_mut().expect(said);
+            assert!(st.turn.is_none() && st.end_clear.is_some(), "{said}: it needs no answer");
+            assert!(c.deadline().is_some_and(|d| d <= now_ms() + END_CLEAR_MS), "{said}: the loop wakes up for it");
+            c.st.as_mut().unwrap().end_clear = Some(now_ms() - END_CLEAR_MS);
+            c.tick().await;
+            assert!(c.st.is_none(), "{said}");
+        }
+        for said in [
+            "great can we make the gateway red", "nice but can we move the cache", "thanks bring the cache back", "thanks we need a cache too", "thanks not yet", "great add a cache", "cool now the refunds",
+            "thanks one last thing the bank replies", "the nice box should be red", "thanks i have another call", "never mind i was talking to dana", "looks good",
+        ] {
+            for (reply, ends) in [(END, true), (r#"{"node":{"id":"cache","label":"Cache"}}"#, false)] {
+                let (mut c, _seen) = asked(vec![piece("we can wrap this up", true)]);
+                c.on_request(said, Some(now_ms())).await;
+                answer(&mut c, 1, END).await;
+                let st = c.st.as_mut().expect(said);
+                assert!(st.end_waits, "{said}");
+                let p = std::mem::take(&mut st.queue);
+                st.turn.get_or_insert_with(|| turn(p));
+                assert!(kept(&c).ends_with(said), "the model gets the words");
+                answer(&mut c, 1, reply).await;
+                assert_eq!((c.st.is_none(), c.st.as_ref().is_some_and(|st| st.end_waits)), (ends, false), "{said}: {reply}");
+            }
         }
     }
 
@@ -2768,6 +3020,33 @@ mod tests {
             let (mut c, mut seen) = asked(vec![what.clone()]);
             answer(&mut c, 1, &format!("{OTHER}\n{OTHER}")).await;
             assert_eq!((cards(&mut seen), c.st.is_some()), (want, true), "{}", what.text);
+        }
+        // The turn is tried again on another session, or the board is cleared while it runs: still one card.
+        let email = || vec![piece("email the summary to the team", true)];
+        let (mut c, mut seen) = asked(email());
+        c.on_session(1, Event::Delta(format!("{OTHER}\n"))).await;
+        c.on_session(1, Event::Result { is_error: true, problem: None }).await;
+        assert_eq!(cards(&mut seen), 0);
+        let (mut c, mut seen) = asked(email());
+        c.st.as_mut().unwrap().turn.as_mut().unwrap().cleared = true;
+        answer(&mut c, 1, OTHER).await;
+        assert_eq!(cards(&mut seen), 1);
+    }
+
+    /// "We can wrap this up", and while the model thinks "Robin, email the summary": that is no wish to go on drawing.
+    #[tokio::test]
+    async fn an_end_holds_when_what_came_after_it_was_not_for_the_drawing() {
+        for (after, ends) in [(r#"{"elsewhere":true}"#, true), (r#"{"node":{"id":"cache","label":"Cache"}}"#, false), (r#"{"skip":true}"#, false)] {
+            let (mut c, _seen) = asked(vec![piece("we can wrap this up", true)]);
+            c.st.as_mut().unwrap().queue.push(piece("email the summary to the team", true));
+            answer(&mut c, 1, END).await;
+            let st = c.st.as_mut().expect("a request came after the end");
+            if st.turn.is_none() {
+                let ready = std::mem::take(&mut st.queue);
+                st.turn = Some(turn(ready));
+            }
+            answer(&mut c, 1, after).await;
+            assert_eq!(c.st.is_none(), ends, "{after}");
         }
     }
 
@@ -2798,6 +3077,189 @@ mod tests {
         let st = c.st.as_ref().expect("still drawing");
         let again: Vec<&Piece> = st.queue.iter().chain(st.turn.iter().flat_map(|t| &t.pieces)).collect();
         assert!(again.iter().any(|p| p.may_end), "the request is asked again on the next session: {again:?}");
+    }
+
+    const WRAP: &str = "we can wrap this up";
+
+    /// The end of the drawing waits: a request came after the words that asked for it, and it goes to the model.
+    async fn end_waits(after: &[&str]) -> (Ctl, UnboundedReceiver<Out>) {
+        let (mut c, seen) = asked(vec![piece(WRAP, true)]);
+        c.st.as_mut().unwrap().queue = after.iter().map(|t| piece(t, true)).collect();
+        answer(&mut c, 1, END).await;
+        let st = c.st.as_mut().expect("something came after the end");
+        assert!(st.end_waits);
+        if st.turn.is_none() {
+            let p = std::mem::take(&mut st.queue);
+            st.turn = Some(turn(p));
+        }
+        (c, seen)
+    }
+
+    #[tokio::test]
+    async fn an_order_in_the_middle_of_talk_holds_the_end_and_goes_to_the_model() {
+        for said in ["One last part, Robin, we also need a box called Refunds", "The gateway is slow, Robin, connect it to the ledger", "that was it but Robin add a cache"] {
+            // Still being said when the end comes, and already waiting for the model.
+            let (mut c, _seen) = asked(vec![piece(WRAP, true)]);
+            c.on_transcript(&tr(5, said, false, None), false).await;
+            answer(&mut c, 1, END).await;
+            assert!(c.st.is_some(), "being said: {said}");
+            let (mut c, _seen) = asked(vec![piece(WRAP, true)]);
+            c.st.as_mut().unwrap().queue.push(piece(said, false));
+            answer(&mut c, 1, END).await;
+            assert!(kept(&c).contains(said), "{said}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bare_robin_holds_the_end_for_the_order_that_follows() {
+        let (mut c, _seen) = asked(vec![piece(WRAP, true)]);
+        c.on_transcript(&tr(5, "Robin.", true, Some(now_ms())), true).await;
+        answer(&mut c, 1, END).await;
+        c.st.as_mut().expect("he waits for the order").end_clear = Some(now_ms() - END_CLEAR_MS);
+        c.tick().await;
+        assert!(c.st.is_some(), "the order has not come yet");
+        c.on_transcript(&tr(6, "add a cache", true, Some(now_ms())), false).await;
+        c.on_request("add a cache", Some(now_ms())).await;
+        c.tick().await;
+        assert!(kept(&c).contains("add a cache"));
+        // Nothing follows: the drawing ends after all.
+        let (mut c, _seen) = asked(vec![piece(WRAP, true)]);
+        c.on_transcript(&tr(5, "Robin.", true, Some(now_ms())), true).await;
+        answer(&mut c, 1, END).await;
+        let st = c.st.as_mut().unwrap();
+        st.tracker.called = Some(now_ms() - 1.0);
+        c.tick().await;
+        c.st.as_mut().unwrap().end_clear = Some(now_ms() - END_CLEAR_MS);
+        c.tick().await;
+        assert!(c.st.is_none());
+    }
+
+    #[tokio::test]
+    async fn speaking_to_robin_again_starts_the_wait_for_the_end_anew() {
+        let (mut c, _seen) = asked(vec![piece(WRAP, true)]);
+        c.on_transcript(&tr(5, "Robin, great", false, None), true).await;
+        answer(&mut c, 1, END).await;
+        c.on_transcript(&tr(5, "Robin, great thanks", true, Some(now_ms())), true).await;
+        c.on_request("great thanks", Some(now_ms())).await;
+        c.tick().await;
+        // The wait ran, and is all but over when he speaks again.
+        let st = c.st.as_mut().expect("the wait runs");
+        assert!(st.end_clear.is_some());
+        st.end_clear = Some(now_ms() - END_CLEAR_MS + 100.0);
+        c.on_transcript(&tr(6, "Robin, also", false, None), true).await;
+        c.tick().await;
+        assert!(c.st.as_ref().expect("he speaks").end_clear.is_none());
+    }
+
+    #[tokio::test]
+    async fn pointing_at_a_shape_keeps_the_drawing() {
+        let (mut c, _seen) = asked(vec![piece(WRAP, true)]);
+        c.names.lock().unwrap().shapes = vec!["Ledger".into()];
+        c.st.as_mut().unwrap().graph.apply(&parse_line(r#"{"node":{"id":"a","label":"Ledger"}}"#).unwrap().unwrap()).unwrap();
+        c.on_request("highlight the ledger", Some(now_ms())).await;
+        answer(&mut c, 1, END).await;
+        c.tick().await;
+        assert!(c.st.is_some_and(|st| !st.end_waits));
+    }
+
+    #[tokio::test]
+    async fn start_a_diagram_while_the_end_waits_sends_the_talk_that_was_held() {
+        let (mut c, _seen) = end_waits(&["looks good"]).await;
+        let st = c.st.as_mut().unwrap();
+        st.turn = None;
+        st.queue = vec![piece("The gateway sends orders to the ledger.", false)];
+        c.start(None).await;
+        let st = c.st.as_ref().unwrap();
+        assert!(!st.end_waits && st.queue.is_empty());
+        assert_eq!(texts(&st.turn.as_ref().expect("sent at once").pieces), vec!["The gateway sends orders to the ledger."]);
+    }
+
+    #[tokio::test]
+    async fn an_order_for_elsewhere_ends_nothing_when_somebody_said_not_yet() {
+        const OTHER: &str = r#"{"elsewhere":true}"#;
+        for (after, ends) in [(vec!["email the summary to the team"], true), (vec!["email the summary to the team", "wait we are not done yet"], false)] {
+            let (mut c, _seen) = end_waits(&after).await;
+            answer(&mut c, 1, OTHER).await;
+            assert_eq!(c.st.is_none(), ends, "{after:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_broke_after_it_drew_undoes_nothing_twice() {
+        for (drew, want) in [(true, vec!["add a cache"]), (false, vec!["undo that", "add a cache"])] {
+            let (mut c, _seen) = asked(vec![piece("undo that", true), piece("add a cache", true)]);
+            c.cfg.claude = Some("/bin/cat".into());
+            if drew {
+                c.on_session(1, Event::Delta(format!("{}\n", r#"{"node":{"id":"a","label":"Ledger"}}"#))).await;
+            }
+            c.on_session(1, Event::Exited).await;
+            let st = c.st.as_ref().expect("still drawing");
+            let again: Vec<&str> = st.turn.iter().flat_map(|t| &t.pieces).chain(&st.queue).map(|p| p.text.as_str()).collect();
+            assert_eq!(again, want, "drew: {drew}");
+        }
+    }
+
+    #[test]
+    fn a_session_that_takes_over_gets_what_was_said_since_it_was_made() {
+        let mut st = Active::new(0.0, "u".into(), false);
+        st.missed.extend(["The ledger is slow.".to_string(), "It is run by Dana.".to_string()]);
+        st.swap_session();
+        assert!(st.notes.iter().any(|n| n.contains("The ledger is slow. / It is run by Dana.")), "{:?}", st.notes);
+        assert!(st.missed.is_empty());
+        let n = st.notes.len();
+        st.swap_session();
+        assert_eq!(st.notes.len(), n, "nothing was said since");
+    }
+
+    #[test]
+    fn whole_orders_do_not_wait_and_cut_ones_do() {
+        for o in [
+            "connect b to a", "rename it to plan a", "swap the cache for redis", "turn the highlight on", "add a broker in between", "theres also a message broker in between", "zoom in", "put it on",
+            "remove the one i asked for", "make it as big as before", "connect them",
+        ] {
+            assert!(!order_open(o), "{o}");
+        }
+        for o in ["put the cache before", "rename orders as", "add a box saying", "move it behind", "connect payments to", "put it between", "add a", "swap the cache", "also just add a"] {
+            assert!(order_open(o), "{o}");
+        }
+        for o in ["remove them", "also just remove them", "then get rid of them", "take out them", "add a queue and remove them", "we dont need them"] {
+            assert!(removes_them(o), "{o}");
+        }
+        for o in ["connect them", "remove that", "highlight them", "we add them"] {
+            assert!(!removes_them(o), "{o}");
+        }
+        assert!(adds_up("swap the two") && adds_up("undo that") && !adds_up("remove the cache"));
+    }
+
+    #[test]
+    fn a_misheard_removal_inside_talk_goes_marked_as_cut() {
+        let mut k = Tracker::new();
+        k.on_transcript(0.0, &tr(1, "Payments and orders are slow, ask Robin, remove the", false, None), false);
+        k.on_transcript(300.0, &tr(1, "Payments and orders are slow, ask Robin, remove them", false, Some(250.0)), false);
+        let mut all = k.tick(COMMIT_LATE_MS + 300.0);
+        assert!(all.is_empty(), "it waits for the last word: {all:?}");
+        all.extend(k.tick(20_000.0));
+        assert_eq!(texts(&all), vec!["Payments and orders are slow, ask Robin, remove the …"]);
+    }
+
+    #[test]
+    fn a_label_that_sounds_like_a_filler_ends_its_order() {
+        let mut k = Tracker::new();
+        k.on_transcript(0.0, &tr(1, "Robin, connect payments to orders with", true, Some(0.0)), true);
+        assert!(k.request("connect payments to orders with", Some(0.0)).is_empty());
+        let mut all = k.on_transcript(1500.0, &tr(2, "Yes.", true, Some(1400.0)), false);
+        all.extend(k.tick(20_000.0));
+        assert_eq!(texts(&all), vec!["connect payments to orders with …", "Yes."]);
+    }
+
+    #[test]
+    fn an_undo_goes_once_when_an_earlier_word_is_corrected() {
+        let mut k = Tracker::new();
+        k.on_transcript(0.0, &tr(1, "the gateways slow Robin undo that", false, Some(0.0)), false);
+        let sent = k.tick(3000.0);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        k.on_transcript(3100.0, &tr(1, "the gateway is slow Robin undo that", true, Some(0.0)), true);
+        assert!(!k.request("undo that", Some(0.0)).iter().any(|p| p.text.contains("undo")));
     }
 
     #[test]

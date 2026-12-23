@@ -55,6 +55,24 @@ final class EnergyTracker: @unchecked Sendable {
     }
 }
 
+/// When to look at the microphone engine again after an audio change just after its start. Opening the microphone of a
+/// Bluetooth headset switches the headset to its call mode, which stops the engine. Left closed for 1.5 s the headset
+/// switches back, and the next start only repeats it (22 s without hearing): so look again at once. After
+/// `quickTries` in a row without a steady microphone, only the slow look is left.
+struct MicSwitch {
+    static let earlyS = 1.5
+    static let quickS = 0.25
+    static let quickTries = 8
+    private var tries = 0
+
+    /// `early`: within `earlyS` of the start. Returns the waits, in seconds, after which a stopped engine is rebuilt.
+    mutating func changed(early: Bool) -> [Double] {
+        guard early else { tries = 0; return [] }
+        tries += 1
+        return tries <= Self.quickTries ? [Self.quickS, Self.earlyS] : [Self.earlyS]
+    }
+}
+
 /// Live mic or test file -> SpeechAnalyzer -> protocol transcript messages.
 final class Ears: @unchecked Sendable {
     let daemon: Daemon
@@ -162,6 +180,7 @@ final class Ears: @unchecked Sendable {
     private var engine: AVAudioEngine?
     private var configObserver: NSObjectProtocol?
     private var micGeneration = 0
+    private var micSwitch = MicSwitch()     // under the lock
     /// The tap is on an engine built for the current device. False: starting the engine alone would hear nothing.
     private var micReady = false
 
@@ -542,12 +561,16 @@ final class Ears: @unchecked Sendable {
             guard let self else { return }
             // Starting the engine with voice processing posts a change of its own: not a new device. A real change stops
             // the engine, so look again a little later.
-            if Date().timeIntervalSince(self.lock.withLock { self.micStartedAt }) < 1.5 {
+            let early = Date().timeIntervalSince(self.lock.withLock { self.micStartedAt }) < MicSwitch.earlyS
+            let looks = self.lock.withLock { self.micSwitch.changed(early: early) }
+            if early {
                 log("audio configuration changed just after the start")
-                self.micQueue.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                    guard let self, gen == self.micGeneration, let e = self.engine, !e.isRunning else { return }
-                    // Paused: the resume builds a new engine.
-                    if self.isPaused { self.micReady = false } else { self.scheduleMicRebuild() }
+                for s in looks {
+                    self.micQueue.asyncAfter(deadline: .now() + s) { [weak self] in
+                        guard let self, gen == self.micGeneration, let e = self.engine, !e.isRunning else { return }
+                        // Paused: the resume builds a new engine.
+                        if self.isPaused { self.micReady = false } else { self.scheduleMicRebuild() }
+                    }
                 }
                 return
             }
@@ -612,7 +635,7 @@ final class Ears: @unchecked Sendable {
         if hw.sampleRate != inFmt.sampleRate || (!input.isVoiceProcessingEnabled && hw.channelCount != inFmt.channelCount) {
             log("mic format not settled (\(Int(hw.sampleRate)) Hz \(hw.channelCount) ch vs \(Int(inFmt.sampleRate)) Hz \(inFmt.channelCount) ch), retrying")
             status("Switching microphone")
-            retryMic(gen); return
+            retryMic(gen, after: MicSwitch.quickS); return
         }
         lock.lock(); let f = format; lock.unlock()
         guard inFmt.sampleRate > 0, inFmt.channelCount > 0, let f, let conv = AVAudioConverter(from: inFmt, to: f) else {
@@ -659,8 +682,8 @@ final class Ears: @unchecked Sendable {
         }
     }
 
-    private func retryMic(_ gen: Int) {
-        micQueue.asyncAfter(deadline: .now() + 2) { [self] in
+    private func retryMic(_ gen: Int, after s: Double = 2) {
+        micQueue.asyncAfter(deadline: .now() + s) { [self] in
             guard gen == micGeneration, !isPaused, !micReady else { return }
             installTapAndStart()
         }

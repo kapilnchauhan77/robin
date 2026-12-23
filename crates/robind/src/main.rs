@@ -1840,6 +1840,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         agents::Hook::Tell { .. } => "message",
                         agents::Hook::Ask { .. } => "ask",
                         agents::Hook::DocAsk { .. } => "doc question",
+                        agents::Hook::Reply(_) => "reply",
                     });
                     if let agents::Hook::Ask { question, .. } = &h {
                         let hc = b.history_context(question, &mut queue);
@@ -2041,6 +2042,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         engine.set_notify_follow(b.notify.follow_who(now_ms()));
+        engine.set_job_question(b.agents.open_question(now_ms()));
         engine.set_guide(b.guide.mode());
         engine.set_teach(b.teach.mode());
         engine.set_tour(b.teach.touring());
@@ -2443,6 +2445,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         engine.set_drawing(dg.active.load(std::sync::atomic::Ordering::SeqCst));
                         engine.set_hands(now_ms(), b.hands.mode());
                         engine.set_notify_follow(b.notify.follow_who(now_ms()));
+                        engine.set_job_question(b.agents.open_question(now_ms()));
                         engine.set_guide(b.guide.mode());
                         engine.set_teach(b.teach.mode());
         engine.set_tour(b.teach.touring());
@@ -2488,12 +2491,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 let answered = b.look.take_answered();
                                 engine.set_look_busy(now, b.look.busy(), answered);
                                 engine.set_notify_follow(b.notify.follow_who(now));
+                                engine.set_job_question(b.agents.open_question(now));
                                 engine.set_guide(b.guide.mode());
                                 engine.set_teach(b.teach.mode());
                                 engine.set_tour(b.teach.touring());
                                 engine.set_jobs(b.jobs.running() > 0);
                                 let parts = split.on_transcript(now, &t, engine.view(now));
                                 hear(now, parts, &mut engine, &client, &mut audit, &mut b, &dg);
+                                // The drawing does not see an order that is held back until it is whole: it learns that somebody speaks.
+                                if split.holds_order() {
+                                    let _ = dg.tx.send(DgIn::Voice { t: now });
+                                }
                                 vec![]
                             }
                             Incoming::Voice { t } => {

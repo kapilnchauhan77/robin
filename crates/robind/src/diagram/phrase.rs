@@ -234,30 +234,16 @@ pub fn is_closing(said: &str) -> bool {
     crate::look::is_dismissal(said) || said.split_whitespace().find(|w| !BEFORE.contains(w)).is_some_and(|w| CLOSING.contains(&w))
 }
 
-/// `said` to Robin only closes the conversation ("many thanks for the diagram", "bye"): it does not keep a drawing open
-/// that was asked to end. "Thanks, also add a cache" does.
+/// `said` to Robin is nothing but a goodbye, a compliment or a thank-you ("many thanks for the diagram", "bye"). Strict:
+/// with any other word in it the model tells whether it asks for more ("great, can we make it red", "thanks, I have to go").
 pub fn closes(said: &str) -> bool {
-    is_closing(said) && (crate::look::only_dismisses(said) || !wants_more(said))
-}
-
-/// Words after a thank-you that speak of work on the drawing, or of going on.
-fn wants_more(said: &str) -> bool {
-    const LEAD: &[&str] = &["so", "very", "much", "many", "a", "lot", "for", "that", "thats", "this", "it", "all", "ok", "okay", "but", "and", "now", "then", "lets", "us", "please", "just", "you", "robin", "the"];
-    const WORK: &[&str] = &[
-        "add", "connect", "link", "rename", "remove", "delete", "put", "draw", "insert", "create", "erase", "swap", "merge", "split", "replace", "undo", "unlink", "disconnect", "highlight",
-        "circle", "also", "another", "missing", "missed", "forgot", "wrong", "wait", "hold", "continue", "keep", "not", "yet", "isnt", "arent", "havent", "hasnt", "unless",
+    const WITH: &[&str] = &[
+        "so", "very", "much", "many", "a", "lot", "for", "the", "that", "thats", "this", "it", "its", "is", "was", "all", "really", "ok", "okay", "alright", "and", "yeah", "oh",
+        "robin", "you", "your", "help", "helping", "good", "fine", "super", "diagram", "drawing", "picture", "today", "everyone", "everybody", "see", "tomorrow", "later",
     ];
-    let rest = crate::look::after_dismissal(said).unwrap_or_else(|| said.to_string());
-    let w: Vec<&str> = rest.split_whitespace().collect();
-    let before = |i: usize| i.checked_sub(1).map_or("", |i| w[i]);
-    let order = w.iter().skip_while(|x| LEAD.contains(x) || CLOSING.contains(x)).copied().collect::<Vec<_>>().join(" ");
-    crate::engine::draw_verb_first(&order) || w.iter().enumerate().any(|(i, x)| match *x {
-        "more" => !matches!(before(i), "no" | "any"),
-        // "That is all we need".
-        "need" | "needs" => before(i) != "no" && !w[..i].contains(&"all"),
-        "dont" | "never" => w.get(i + 1).is_some_and(|n| matches!(*n, "stop" | "end" | "close" | "finish" | "quit")),
-        x => WORK.contains(&x),
-    })
+    let mut w = said.split_whitespace();
+    let only = said.split_whitespace().all(|x| CLOSING.contains(&x) || WITH.contains(&x));
+    only && w.any(|x| CLOSING.contains(&x)) || matches!(said, "never mind" | "nevermind" | "forget it")
 }
 
 /// Said after an end was asked for, these words may take it back: "wait, not yet".

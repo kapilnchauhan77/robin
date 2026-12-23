@@ -52,6 +52,16 @@ const TOOL_WAIT_MS: f64 = 65_000.0;
 const TOOL_DESC: usize = 300;
 /// A paused task stops after this long.
 const PAUSE_MAX_MS: f64 = 300_000.0;
+/// A task the pointer or scrolling paused goes on by itself after this long without any input.
+const QUIET_MS: f64 = 3000.0;
+/// After `open_app`: time before each read of the window's elements. Two reads that match end the wait.
+const READ_GAP_MS: f64 = 150.0;
+/// A window with fewer elements may still be loading, or hides them: it gets the whole wait.
+const READY_ELEMENTS: usize = 10;
+/// Words in the names of browsers. A page loads after its window looks ready, so they get the whole wait.
+const BROWSERS: &[&str] = &[
+    "safari", "chrome", "chromium", "firefox", "edge", "arc", "brave", "opera", "vivaldi", "orion", "zen", "dia", "comet", "atlas", "duckduckgo", "browser",
+];
 /// Esc twice within this long stops the task.
 const ESC_TWICE_MS: f64 = 1000.0;
 /// From this many actions on, the strong model plans (L5).
@@ -72,6 +82,9 @@ pub const WORKING: &str = "Working\u{2026}";
 pub const WAITING_OK: &str = "Waiting for your OK";
 pub const WAITING_ANSWER: &str = "Waiting for your answer";
 pub const PAUSED: &str = "Paused. Say \u{201C}go on\u{201D}";
+/// The pointer or scrolling paused it: no word is needed ([`QUIET_MS`]).
+pub const PAUSED_SHORT: &str = "Paused. Going on in 3 s";
+pub const GOING_ON: &str = "Going on\u{2026}";
 pub const ERR_SECURE: &str = "I won\u{2019}t type into a password field. Please do that part yourself.";
 pub const ERR_LOOP: &str = "I kept doing the same thing, so I stopped.";
 pub const ERR_TIME: &str = "That took too long, so I stopped.";
@@ -97,6 +110,8 @@ pub enum Hook {
     Start { utt: i64, goal: String, speech_end: Option<f64>, trust: Trust },
     Approve,
     Deny,
+    /// "Robin, wait": the task pauses until "go on".
+    Pause,
     Resume,
     Stop,
     /// A demo step the user skipped: ends like Stop, without a card or a change of the mark (the next step shows).
@@ -253,6 +268,7 @@ pub fn reply(cmd: &str, mode: Mode) -> Option<Hook> {
     const APPROVE: &[&str] = &["yes", "yeah", "yep", "yes do it", "do it", "go ahead", "send it", "ok", "okay", "sure", "confirm", "approve", "yes go ahead", "ok do it", "okay do it", "yes send it", "yeah do it", "yep do it", "yeah send it", "yep send it", "yes please do"];
     const DENY: &[&str] = &["no", "nope", "nah", "no thanks", "no way", "not yet", "not now", "wait", "hold on", "leave it"];
     const RESUME: &[&str] = &["go on", "continue", "carry on", "resume", "keep going", "go ahead"];
+    const PAUSE: &[&str] = &["pause", "wait", "hold on", "not yet"];
     const STOP_TASK: &[&str] = &["stop", "stop everything", "cancel everything", "stop the task", "cancel the task", "end the task"];
     let stop = || is_stop(c) || only_says(c, STOP_TASK);
     match mode {
@@ -260,6 +276,8 @@ pub fn reply(cmd: &str, mode: Mode) -> Option<Hook> {
         Mode::Waiting if only_says(c, DENY) || stop() || says_dont(c) => Some(Hook::Deny),
         Mode::Paused if RESUME.contains(&c) => Some(Hook::Resume),
         Mode::Paused | Mode::Running if stop() || says_dont(c) => Some(Hook::Stop),
+        // While it is paused too: a task about to go on by itself then stays paused.
+        Mode::Paused | Mode::Running if only_says(c, PAUSE) => Some(Hook::Pause),
         Mode::Asking if stop() => Some(Hook::Stop),
         _ => None,
     }
@@ -734,15 +752,28 @@ fn users_search(text: &str, said: &[&str]) -> bool {
     all_said(t) || !t.contains(char::is_whitespace) && rest.contains('.') && all_said(&url_decoded(after)) && users_url(t, said)
 }
 
+/// The app `open_app` just opened, until its window is ready to look at.
+#[derive(Debug)]
+struct Opening {
+    app: String,
+    /// When the look comes in any case.
+    until: f64,
+    /// The read of its window on its way.
+    reading: Option<String>,
+    /// What the last read showed (window title and elements), when it could be a ready window.
+    seen: Option<(Option<String>, Vec<Element>)>,
+}
+
 #[derive(Debug)]
 enum Phase {
     Look { cap: String },
     Plan,
     Act { act: String, step: u32, kind: &'static str, sent: f64, wait: f64 },
-    Settle,
+    Settle { opening: Option<Opening> },
     /// `touched`: when the user first clicked or typed in an app since the card showed.
     Approve { choice: String, planned: Box<Planned>, since: f64, touched: Option<f64> },
-    Paused { since: f64 },
+    /// `resume_at`: when it goes on by itself. None: only when the user says so.
+    Paused { since: f64, resume_at: Option<f64> },
     /// A question is on a card: `question` as Robin asked it, `options` its buttons.
     Ask { choice: String, question: String, options: Vec<String>, since: f64 },
 }
@@ -767,9 +798,13 @@ struct Task {
     screen: Option<Screen>,
     attempt: u32,
     caps: u32,
-    pause_after_act: bool,
-    /// Times user input paused the task (the audit's `pauses`: an eval run with pauses was not left alone).
-    pauses: u32,
+    /// Input while an action was in flight (its kind and when): the task pauses once the action is done.
+    pause_after_act: Option<(&'static str, f64)>,
+    /// The kind of input behind each pause (the audit's `pauses` and `paused_by`: an eval run with pauses was not left
+    /// alone).
+    paused_by: Vec<&'static str>,
+    /// Looks the pointer or scrolling made stale before the first action.
+    relooks: u32,
     label: String,
     /// The last action's result, kept until the next action: a plan that has to be redone still sees it.
     data: Option<String>,
@@ -914,8 +949,18 @@ impl Task {
         if field.is_some_and(|f| safety::is_search_field(&target(f))) && !users_search(text, &said) { Src::Screen } else { src }
     }
     fn running(&self) -> bool {
-        matches!(self.phase, Phase::Look { .. } | Phase::Plan | Phase::Act { .. } | Phase::Settle)
+        matches!(self.phase, Phase::Look { .. } | Phase::Plan | Phase::Act { .. } | Phase::Settle { .. })
     }
+    fn pause(&mut self, since: f64, resume_at: Option<f64>, out: &mut Vec<Out>) {
+        self.phase = Phase::Paused { since, resume_at };
+        self.deadline = resume_at.unwrap_or(f64::MAX).min(since + PAUSE_MAX_MS);
+        presence(out, PresenceState::Heard, if resume_at.is_some() { PAUSED_SHORT } else { PAUSED });
+    }
+}
+
+/// Input that may be an accident (a nudged mouse), and that changes nothing the task works on.
+fn is_nudge(kind: &str) -> bool {
+    matches!(kind, "pointer" | "scroll")
 }
 
 /// The user message for one plan: the screenshot and the text around it.
@@ -1226,7 +1271,16 @@ impl Hands {
 
     /// The screen `id` was asked for by a task.
     pub fn owns_screen(&self, id: &str) -> bool {
-        matches!(self.task.as_ref().map(|t| &t.phase), Some(Phase::Look { cap }) if cap == id)
+        match self.task.as_ref().map(|t| &t.phase) {
+            Some(Phase::Look { cap }) => cap == id,
+            Some(Phase::Settle { opening: Some(o) }) => o.reading.as_deref() == Some(id),
+            _ => false,
+        }
+    }
+
+    /// The task is paused and goes on by itself: nobody has to do anything.
+    pub fn resumes_itself(&self) -> bool {
+        matches!(self.task.as_ref().map(|t| &t.phase), Some(Phase::Paused { resume_at: Some(_), .. }))
     }
 
     pub fn next_deadline(&self) -> Option<f64> {
@@ -1306,7 +1360,7 @@ impl Hands {
         out.push(Out::Timeline { kind: "task", app: ended.to_string(), detail_hash: detail_hash(&t.goal) });
         out.push(Out::Audit(json!({
             "t": now, "kind": "task", "id": t.id, "steps": t.actions, "ended": ended, "why": why,
-            "tier_max": t.tier_max.as_str(), "approvals": t.approvals, "pauses": t.pauses, "asks": t.asks,
+            "tier_max": t.tier_max.as_str(), "approvals": t.approvals, "pauses": t.paused_by.len(), "paused_by": t.paused_by, "relooks": t.relooks, "asks": t.asks,
             "ms": {"total": (now - t.t_start).round(), "first_action": t.first_action.map(|f| (f - t.t_start).round())},
         })));
     }
@@ -1322,7 +1376,7 @@ impl Hands {
                     id: format!("h{}", self.next), goal: goal.clone(), t_start: now, phase: Phase::Plan, deadline: now,
                     budget_end: now + MAX_MS, steps: vec![], actions: 0, tier: Tier::Fast, tier_max: Tier::Fast, bad: 0,
                     repeats: 0, last_sig: None, approvals: 0, first_action: None, screen: None, attempt: 0, caps: 0,
-                    pause_after_act: false, pauses: 0, label: WORKING.into(), data: None, note: None, subject: None, tainted: false,
+                    pause_after_act: None, paused_by: vec![], relooks: 0, label: WORKING.into(), data: None, note: None, subject: None, tainted: false,
                     trust: *trust, asks: 0, answers: vec![], unnamed_answer: false,
                     previous: self.last.as_ref().filter(|(_, _, at)| now - at <= PREVIOUS_MS).map(|(g, how, _)| format!("goal: {g}; {how}")),
                     said_before: self.last_said.clone().filter(|_| self.last.as_ref().is_some_and(|l| now - l.2 <= PREVIOUS_MS)),
@@ -1353,17 +1407,23 @@ impl Hands {
             Hook::Approve => self.approve(now, true, 0.0, &mut out),
             Hook::Deny => self.approve(now, false, 0.0, &mut out),
             Hook::Answer { text, named } => self.answer(now, text, *named, &mut out),
+            Hook::Pause => self.interrupt(now, "voice", &mut out),
             Hook::Resume => {
-                if let Some(t) = self.task.as_mut() {
-                    if let Phase::Paused { since } = t.phase {
-                        t.budget_end += now - since;
-                        presence(&mut out, PresenceState::Acting, &t.label.clone());
-                        self.look(now, &mut out);
-                    }
-                }
+                let label = self.task.as_ref().map(|t| t.label.clone()).unwrap_or_default();
+                self.resume(now, &label, &mut out);
             }
         }
         out
+    }
+
+    /// A paused task goes on, always with a fresh look.
+    fn resume(&mut self, now: f64, label: &str, out: &mut Vec<Out>) {
+        let Some(t) = self.task.as_mut() else { return };
+        if let Phase::Paused { since, .. } = t.phase {
+            t.budget_end += now - since;
+            presence(out, PresenceState::Acting, label);
+            self.look(now, out);
+        }
     }
 
     /// `own_key_ms`: input this recent is the Return that answered the card, not work in an app.
@@ -1476,6 +1536,10 @@ impl Hands {
         if !self.owns_screen(&sc.id) {
             return out;
         }
+        if matches!(self.task.as_ref().map(|t| &t.phase), Some(Phase::Settle { .. })) {
+            self.on_reading(now, sc, &mut out);
+            return out;
+        }
         let ok_img = sc.image_b64.as_deref().is_some_and(|b| !b.is_empty()) && sc.width >= 1.0 && sc.height >= 1.0;
         let ok_display = sc.display.is_some_and(|d| d.w > 0.0 && d.h > 0.0);
         let err = match sc.error.as_deref() {
@@ -1514,6 +1578,21 @@ impl Hands {
         }
         self.plan(now);
         out
+    }
+
+    /// A read of the window `open_app` opened. The look comes at once when the app is in front and two reads show the same
+    /// (at least two [`READ_GAP_MS`] after it opened), and at the end of the whole wait otherwise.
+    fn on_reading(&mut self, now: f64, sc: &Screen, out: &mut Vec<Out>) {
+        let Some(t) = self.task.as_mut() else { return };
+        let Phase::Settle { opening: Some(o) } = &mut t.phase else { return };
+        let front = sc.front_app.as_deref().is_some_and(|a| normalize(a) == normalize(&o.app));
+        let seen = (front && sc.elements.len() >= READY_ELEMENTS).then(|| (sc.window_title.clone(), sc.elements.clone()));
+        if seen.is_some() && seen == o.seen {
+            return self.look(now, out);
+        }
+        o.seen = seen;
+        o.reading = None;
+        t.deadline = (now + READ_GAP_MS).min(o.until);
     }
 
     fn bad_answer(&mut self, now: f64, why: &str, out: &mut Vec<Out>) {
@@ -1826,7 +1905,7 @@ impl Hands {
         let kind = p.action.kind();
         t.steps.push(StepRec { kind, label: p.label.clone(), text: p.action.text().map(String::from), ok: true, unknown: false, harmless, error: None });
         if let Action::Wait { ms } = p.action {
-            t.phase = Phase::Settle;
+            t.phase = Phase::Settle { opening: None };
             t.deadline = now + ms as f64;
             return;
         }
@@ -1883,24 +1962,26 @@ impl Hands {
             };
             s.chars().take(MAX_DATA).collect()
         });
-        self.after_act(now, wait, &mut out);
+        self.after_act(now, wait, ok && kind == "open_app", &mut out);
         out
     }
 
-    fn after_act(&mut self, now: f64, wait: f64, out: &mut Vec<Out>) {
+    /// `opened`: the action opened an app, so its window is read until it is ready.
+    fn after_act(&mut self, now: f64, wait: f64, opened: bool, out: &mut Vec<Out>) {
         let t = self.task.as_mut().unwrap();
-        if std::mem::take(&mut t.pause_after_act) {
-            t.pauses += 1;
-            t.phase = Phase::Paused { since: now };
-            t.deadline = now + PAUSE_MAX_MS;
-            presence(out, PresenceState::Heard, PAUSED);
+        if let Some((kind, at)) = t.pause_after_act.take() {
+            t.paused_by.push(kind);
+            // What the action did still gets its time to show.
+            t.pause(now, is_nudge(kind).then_some((at + QUIET_MS).max(now + wait)), out);
             return;
         }
-        t.phase = Phase::Settle;
-        t.deadline = now + wait;
+        let app = t.steps.last().map(|s| s.label.clone()).filter(|_| opened);
+        let app = app.filter(|a| !normalize(a).split(' ').any(|w| BROWSERS.contains(&w)));
+        t.deadline = now + if app.is_some() { READ_GAP_MS } else { wait };
+        t.phase = Phase::Settle { opening: app.map(|app| Opening { app, until: now + wait, reading: None, seen: None }) };
     }
 
-    /// The user used the pointer or keyboard (not through Robin): the task pauses (C9, L11).
+    /// The user used the pointer or keyboard (not through Robin): see [`Self::interrupt`].
     pub fn on_user_input(&mut self, now: f64, kind: &str, key: Option<&str>) -> Vec<Out> {
         let mut out = vec![];
         if self.task.is_none() {
@@ -1915,25 +1996,66 @@ impl Hands {
             }
             self.last_esc = Some(now);
         }
-        let t = self.task.as_mut().unwrap();
-        match t.phase {
-            Phase::Act { .. } => t.pause_after_act = true, // the action in flight finishes, nothing new starts
-            Phase::Look { .. } | Phase::Plan | Phase::Settle => {
-                t.attempt += 1; // a late answer to this look is dropped
-                t.pauses += 1;
-                t.phase = Phase::Paused { since: now };
-                t.deadline = now + PAUSE_MAX_MS;
-                presence(&mut out, PresenceState::Heard, PAUSED);
+        if let Some(Phase::Approve { planned, touched, .. }) = self.task.as_mut().map(|t| &mut t.phase) {
+            // A scroll moves something else under the point of a click.
+            if matches!(kind, "click" | "key") || kind == "scroll" && matches!(planned.action, Action::Click { .. }) {
+                touched.get_or_insert(now);
             }
-            Phase::Approve { ref planned, ref mut touched, .. } => {
-                // A scroll moves something else under the point of a click.
-                if matches!(kind, "click" | "key") || kind == "scroll" && matches!(planned.action, Action::Click { .. }) {
-                    touched.get_or_insert(now);
+        }
+        let kind = match kind {
+            "pointer" => "pointer",
+            "scroll" => "scroll",
+            "click" => "click",
+            _ => "key",
+        };
+        self.interrupt(now, kind, &mut out);
+        out
+    }
+
+    /// The user took over with `kind` (`pointer`, `scroll`, `click`, `key`, `voice`): the task pauses (C9, L11). A click, a
+    /// key or their word holds it until "go on". The pointer and scrolling hold it until they rest, and before the first
+    /// action they only make Robin look again. No action runs on a look from before the input.
+    fn interrupt(&mut self, now: f64, kind: &'static str, out: &mut Vec<Out>) {
+        let Some(t) = self.task.as_mut() else { return };
+        let nudge = is_nudge(kind);
+        match &mut t.phase {
+            // The action in flight finishes, nothing new starts. A click or key outweighs the pointer that led to it.
+            Phase::Act { .. } => {
+                if !nudge || t.pause_after_act.is_none_or(|(k, _)| is_nudge(k)) {
+                    t.pause_after_act = Some((kind, now));
                 }
             }
-            Phase::Paused { .. } | Phase::Ask { .. } => {}
+            Phase::Look { .. } | Phase::Plan | Phase::Settle { .. } => {
+                t.attempt += 1; // a late answer to this look is dropped
+                if nudge && t.first_action.is_none() {
+                    // The new look waits until the pointer rests, or each movement would cost a model turn.
+                    let mut at = now + STEP_WAIT_MS;
+                    if matches!(t.phase, Phase::Settle { .. }) {
+                        at = at.max(t.deadline);
+                    } else {
+                        t.relooks += 1;
+                    }
+                    t.phase = Phase::Settle { opening: None };
+                    t.deadline = at;
+                    return;
+                }
+                t.paused_by.push(kind);
+                t.pause(now, nudge.then_some(now + QUIET_MS), out);
+            }
+            Phase::Paused { since, resume_at: Some(at) } => {
+                if nudge {
+                    *at = now + QUIET_MS;
+                    t.deadline = at.min(*since + PAUSE_MAX_MS);
+                } else {
+                    let since = *since;
+                    // This is what holds it now.
+                    t.paused_by.pop();
+                    t.paused_by.push(kind);
+                    t.pause(since, None, out);
+                }
+            }
+            Phase::Paused { .. } | Phase::Approve { .. } | Phase::Ask { .. } => {}
         }
-        out
     }
 
     pub fn tick(&mut self, now: f64) -> Vec<Out> {
@@ -1949,6 +2071,16 @@ impl Hands {
         }
         if now < t.deadline {
             return out;
+        }
+        if let Phase::Settle { opening: Some(o) } = &mut t.phase {
+            if now < o.until {
+                t.caps += 1;
+                let id = format!("{}.r{}", t.id, t.caps);
+                send(&mut out, Outgoing::Glance { id: id.clone(), ax: true, ax_only: true });
+                o.reading = Some(id);
+                t.deadline = o.until;
+                return out;
+            }
         }
         match &t.phase {
             Phase::Look { .. } => self.end(now, "failed", "screen_timeout", Some((look::ERR_CAPTURE, true)), &mut out),
@@ -1967,10 +2099,11 @@ impl Hands {
                     st.unknown = unknown; // it may still happen: never repeat it blindly
                     st.error = Some("no answer from the app".into());
                 }
-                self.after_act(now, wait, &mut out);
+                self.after_act(now, wait, false, &mut out);
             }
-            Phase::Settle => self.look(now, &mut out),
+            Phase::Settle { .. } => self.look(now, &mut out),
             Phase::Approve { .. } => self.end(now, "stopped", "approval_timeout", Some((NO_ANSWER, false)), &mut out),
+            Phase::Paused { resume_at: Some(at), .. } if now >= *at => self.resume(now, GOING_ON, &mut out),
             Phase::Paused { .. } => self.end(now, "stopped", "paused_too_long", Some((PAUSE_ENDED, false)), &mut out),
             Phase::Ask { .. } => self.end(now, "stopped", "no_answer", Some((NO_REPLY, false)), &mut out),
         }
@@ -2098,6 +2231,10 @@ mod tests {
         assert_eq!(reply("carry on", Mode::Paused), Some(Hook::Resume));
         assert_eq!(reply("stop", Mode::Paused), Some(Hook::Stop));
         assert_eq!(reply("never mind", Mode::Running), Some(Hook::Stop));
+        for mode in [Mode::Running, Mode::Paused] {
+            assert_eq!((reply("wait", mode), reply("please hold on", mode)), (Some(Hook::Pause), Some(Hook::Pause)));
+            assert_eq!(reply("wait for the download to finish", mode), None);
+        }
         assert_eq!(reply("yes", Mode::Idle), None);
         assert_eq!(reply("yes", Mode::Running), None);
         assert_eq!(reply("go on", Mode::Waiting), None);
@@ -2211,7 +2348,9 @@ mod tests {
         let (id, a) = act(&o).unwrap();
         assert_eq!((a["name"].as_str(), a["path"].as_str()), (Some("Notes"), Some("/System/Applications/Notes.app")));
         h.on_act_result(100.0, &id, true, None, None);
-        assert!(h.tick(100.0 + STEP_WAIT_MS).is_empty());
+        // no answer to the read of its window: the look comes after the whole wait
+        assert!(matches!(sends(&h.tick(100.0 + READ_GAP_MS))[..], [Outgoing::Glance { .. }]));
+        assert!(h.tick(99.0 + OPEN_WAIT_MS).is_empty());
         assert!(h.tick(100.0 + OPEN_WAIT_MS).iter().any(|o| matches!(o, Out::Send(Outgoing::CaptureScreen { .. }))));
     }
 
@@ -2647,11 +2786,13 @@ mod tests {
         assert_eq!(h.mode(), Mode::Running);
         h.on_screen(160_100.0, &screen(&c, std_els()));
         assert_eq!(h.take_jobs().len(), 1, "resumes with a fresh look");
-        // input while planning: paused at once and the late answer is dropped
+        // input while planning: paused at once and the late answer is dropped. A click holds it until "go on", also
+        // before the first action
         let mut h = hands();
         let j = started(&mut h, 0.0);
-        h.on_user_input(20.0, "pointer", None);
+        h.on_user_input(20.0, "click", None);
         assert_eq!(h.mode(), Mode::Paused);
+        assert!(h.tick(20.0 + QUIET_MS).is_empty() && !h.resumes_itself());
         assert!(h.on_model_done(30.0, &j.id, j.attempt, Ok(TYPE_USER.into())).is_empty());
         // Esc twice within a second stops it
         let o = h.on_user_input(100.0, "key", Some("esc"));
@@ -2661,7 +2802,7 @@ mod tests {
         // a paused task stops after a while
         let mut h = hands();
         started(&mut h, 0.0);
-        h.on_user_input(20.0, "scroll", None);
+        h.on_user_input(20.0, "key", None);
         let o = h.tick(20.0 + PAUSE_MAX_MS);
         assert_eq!((task_rec(&o).unwrap()["why"].as_str(), card(&o).as_deref()), (Some("paused_too_long"), Some(PAUSE_ENDED)));
     }
@@ -2685,7 +2826,202 @@ mod tests {
         let (id, _) = act(&h.on_model_done(1200.0, &j2.id, j2.attempt, Ok(TYPE_USER.into()))).unwrap();
         h.on_user_input(1250.0, "click", None);
         h.on_act_result(1300.0, &id, true, None, None);
-        assert_eq!(task_rec(&h.tick(1300.0 + PAUSE_MAX_MS)).unwrap()["pauses"], 2);
+        let rec = task_rec(&h.tick(1300.0 + PAUSE_MAX_MS)).unwrap();
+        assert_eq!((&rec["pauses"], &rec["paused_by"]), (&json!(2), &json!(["key", "click"])));
+    }
+
+    fn mark(o: &[Out]) -> Option<String> {
+        sends(o).iter().find_map(|m| if let Outgoing::Presence { label, .. } = m { label.clone() } else { None })
+    }
+
+    /// A task that typed once and now plans its second step (since 1000).
+    fn acted(h: &mut Hands) -> Job {
+        let j = started(h, 0.0);
+        let (id, _) = act(&h.on_model_done(100.0, &j.id, j.attempt, Ok(TYPE_USER.into()))).unwrap();
+        h.on_act_result(200.0, &id, true, None, None);
+        let c = cap(&h.tick(200.0 + STEP_WAIT_MS));
+        h.on_screen(1000.0, &screen(&c, std_els()));
+        h.take_jobs().pop().unwrap()
+    }
+
+    #[test]
+    fn a_nudge_before_the_first_action_looks_again_and_does_not_pause() {
+        for kind in ["pointer", "scroll"] {
+            // while planning: the answer to the old look is dropped, and the new look waits until the pointer rests
+            let mut h = hands();
+            let j = started(&mut h, 0.0);
+            assert!(h.on_user_input(1000.0, kind, None).is_empty(), "the mark does not change");
+            assert_eq!(h.mode(), Mode::Running);
+            assert!(!h.wants(&j.id, j.attempt), "the turn is aborted");
+            assert!(h.on_model_done(1010.0, &j.id, j.attempt, Ok(TYPE_USER.into())).is_empty());
+            h.on_user_input(1200.0, kind, None);
+            assert!(h.tick(1000.0 + STEP_WAIT_MS).is_empty());
+            let c = cap(&h.tick(1200.0 + STEP_WAIT_MS));
+            // while looking: the picture may be from before the input
+            h.on_user_input(1550.0, kind, None);
+            assert!(!h.owns_screen(&c));
+            let c = cap(&h.tick(1550.0 + STEP_WAIT_MS));
+            h.on_screen(1900.0, &Screen { snapshot: Some("s2".into()), ..screen(&c, std_els()) });
+            let j = h.take_jobs().pop().unwrap();
+            let o = h.on_model_done(3000.0, &j.id, j.attempt, Ok(TYPE_USER.into()));
+            assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Act { snapshot: Some(s), .. } if s == "s2")), "it acts on the new look");
+            let r = task_rec(&h.on_hook(3100.0, &Hook::Stop)).unwrap();
+            assert_eq!((&r["pauses"], &r["relooks"]), (&json!(0), &json!(2)));
+        }
+        // a wait the model asked for is no action, and is not cut short
+        let mut h = hands();
+        let j = started(&mut h, 0.0);
+        h.on_model_done(100.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"wait","ms":2000}}"#.into()));
+        h.on_user_input(200.0, "pointer", None);
+        assert!(h.tick(2099.0).is_empty());
+        cap(&h.tick(2100.0));
+    }
+
+    #[test]
+    fn after_an_action_the_pointer_pauses_until_it_rests() {
+        for kind in ["pointer", "scroll"] {
+            let mut h = hands();
+            let j = acted(&mut h);
+            let o = h.on_user_input(2000.0, kind, None);
+            assert_eq!((h.mode(), mark(&o).as_deref()), (Mode::Paused, Some(PAUSED_SHORT)));
+            assert!(h.resumes_itself());
+            assert!(h.on_model_done(2100.0, &j.id, j.attempt, Ok(TYPE_USER.into())).is_empty(), "the old look is not acted on");
+            // more of it starts the 3 s again
+            h.on_user_input(4000.0, kind, None);
+            assert!(h.tick(2000.0 + QUIET_MS).is_empty());
+            assert_eq!(h.next_deadline(), Some(4000.0 + QUIET_MS));
+            let o = h.tick(4000.0 + QUIET_MS);
+            assert_eq!((h.mode(), mark(&o).as_deref()), (Mode::Running, Some(GOING_ON)));
+            h.on_screen(7100.0, &screen(&cap(&o), std_els()));
+            assert_eq!(h.take_jobs().len(), 1, "it plans on a fresh look");
+            // the 5 s of the pause do not count against the 120 s
+            assert_eq!(h.task.as_ref().unwrap().budget_end, MAX_MS + 5000.0);
+            let r = task_rec(&h.on_hook(8000.0, &Hook::Stop)).unwrap();
+            assert_eq!(r["paused_by"], json!([kind]));
+        }
+        // it never rests: the task ends like any pause that is too long
+        let mut h = hands();
+        acted(&mut h);
+        let mut t = 2000.0;
+        while t < 2000.0 + PAUSE_MAX_MS {
+            h.on_user_input(t, "pointer", None);
+            assert!(h.tick(t + 1.0).is_empty());
+            t += 2000.0;
+        }
+        assert_eq!(task_rec(&h.tick(2000.0 + PAUSE_MAX_MS)).unwrap()["why"], "paused_too_long");
+    }
+
+    #[test]
+    fn a_click_key_or_word_cancels_going_on_by_itself() {
+        for (kind, cause) in [("click", "click"), ("key", "key"), ("esc", "key"), ("voice", "voice")] {
+            let mut h = hands();
+            acted(&mut h);
+            h.on_user_input(2000.0, "pointer", None);
+            let o = if kind == "voice" { h.on_hook(3000.0, &Hook::Pause) } else { h.on_user_input(3000.0, kind, None) };
+            assert_eq!(mark(&o).as_deref(), Some(PAUSED), "{kind}");
+            // the pointer moving on does not bring it back
+            h.on_user_input(3500.0, "pointer", None);
+            assert!(h.tick(3500.0 + QUIET_MS).is_empty() && !h.resumes_itself(), "{kind}");
+            let r = task_rec(&h.tick(2000.0 + PAUSE_MAX_MS)).expect("the 5 minutes count from the first pause");
+            assert_eq!((&r["pauses"], &r["paused_by"]), (&json!(1), &json!([cause])));
+        }
+        // "Robin, wait" pauses a running task until "go on"
+        let mut h = hands();
+        acted(&mut h);
+        assert_eq!(mark(&h.on_hook(2000.0, &Hook::Pause)).as_deref(), Some(PAUSED));
+        assert!(h.tick(2000.0 + QUIET_MS).is_empty());
+        cap(&h.on_hook(9000.0, &Hook::Resume));
+        // a task that waits for an OK or an answer is not paused by the pointer, so nothing goes on
+        for wait in [r#"{"action":{"kind":"press","el":"e1"}}"#, r#"{"action":{"kind":"ask","question":"Which one?"}}"#] {
+            let mut h = hands();
+            let j = acted(&mut h);
+            h.on_model_done(2000.0, &j.id, j.attempt, Ok(wait.into()));
+            let mode = h.mode();
+            assert!(matches!(mode, Mode::Waiting | Mode::Asking));
+            assert!(h.on_user_input(2100.0, "pointer", None).is_empty());
+            assert!(h.tick(2100.0 + QUIET_MS).is_empty());
+            assert_eq!(h.mode(), mode);
+        }
+    }
+
+    #[test]
+    fn input_while_an_action_runs_pauses_after_it() {
+        // `inputs` while the action runs from 1100, its result at `done`. Returns when it goes on by itself.
+        let run = |answer: &str, inputs: &[(f64, &str)], done: f64| {
+            let mut h = hands();
+            let j = started(&mut h, 0.0);
+            let (id, _) = act(&h.on_model_done(1100.0, &j.id, j.attempt, Ok(answer.into()))).unwrap();
+            for (at, kind) in inputs {
+                assert!(h.on_user_input(*at, kind, None).is_empty());
+            }
+            h.on_act_result(done, &id, true, None, None);
+            assert_eq!(h.mode(), Mode::Paused);
+            h.resumes_itself().then(|| h.next_deadline().unwrap())
+        };
+        assert_eq!(run(TYPE_USER, &[(1200.0, "pointer")], 1300.0), Some(1200.0 + QUIET_MS));
+        // a slow action: what it did still gets its time to show
+        assert_eq!(run(TYPE_USER, &[(1200.0, "pointer")], 9000.0), Some(9000.0 + STEP_WAIT_MS));
+        assert_eq!(run(r#"{"action":{"kind":"open_app","name":"notes"}}"#, &[(1200.0, "scroll")], 9000.0), Some(9000.0 + OPEN_WAIT_MS));
+        // the pointer goes to a click, and moves away after it: the click counts
+        assert_eq!(run(TYPE_USER, &[(1200.0, "pointer"), (1210.0, "click"), (1220.0, "pointer")], 1300.0), None);
+    }
+
+    /// Opens an app at 100 and answers each read of its window with `reads(when, n)`. Returns when the look came.
+    fn opened(name: &str, reads: impl Fn(usize) -> Screen) -> f64 {
+        let mut h = Hands::new(AppIndex::from_entries(["Notes", "Google Chrome"].map(|a| AppEntry::new(format!("/Applications/{a}.app").into(), None)).into()));
+        let j = started(&mut h, 0.0);
+        let (id, _) = act(&h.on_model_done(10.0, &j.id, j.attempt, Ok(json!({"action": {"kind": "open_app", "name": name}}).to_string()))).unwrap();
+        h.on_act_result(100.0, &id, true, None, None);
+        let mut n = 0;
+        loop {
+            let now = h.next_deadline().unwrap();
+            let o = h.tick(now);
+            if sends(&o).iter().any(|m| matches!(m, Outgoing::CaptureScreen { .. })) {
+                return now - 100.0;
+            }
+            let read = sends(&o).iter().find_map(|m| if let Outgoing::Glance { id, ax_only: true, .. } = m { Some(id.clone()) } else { None }).expect("a read");
+            assert!(h.owns_screen(&read));
+            // it takes 20 ms
+            let o = h.on_screen(now + 20.0, &Screen { id: read, ..reads(n) });
+            if sends(&o).iter().any(|m| matches!(m, Outgoing::CaptureScreen { .. })) {
+                return now + 20.0 - 100.0;
+            }
+            assert!(h.take_jobs().is_empty(), "no plan on a read");
+            n += 1;
+        }
+    }
+
+    #[test]
+    fn open_app_looks_when_the_window_is_ready() {
+        let window = |app: &str, n: usize| Screen {
+            front_app: Some(app.into()), window_title: Some("All Notes".into()),
+            elements: (0..n).map(|i| el(&format!("e{i}"), "AXButton", &format!("Button {i}"), 100.0, 20.0 * i as f64)).collect(), ..Default::default()
+        };
+        // two reads: 150 ms, 20 ms for the answer, 150 ms, 20 ms
+        assert_eq!(opened("notes", |_| window("Notes", READY_ELEMENTS)), 340.0);
+        // it comes to the front, then its window fills: the look waits for two equal reads of the whole window
+        let ready = opened("notes", |n| match n {
+            0 | 1 => window("Mail", 30),
+            2 => window("Notes", 12),
+            _ => window("Notes", 30),
+        });
+        assert_eq!(ready, 170.0 * 5.0);
+        // the whole wait: another app stays in front, few elements, a window that keeps changing, no window, a browser
+        assert_eq!(opened("notes", |_| window("Mail", 30)), OPEN_WAIT_MS);
+        assert_eq!(opened("notes", |_| window("Notes", READY_ELEMENTS - 1)), OPEN_WAIT_MS);
+        assert_eq!(opened("notes", |n| window("Notes", 20 + n)), OPEN_WAIT_MS);
+        assert_eq!(opened("notes", |n| Screen { window_title: Some(format!("{n}")), ..window("Notes", 20) }), OPEN_WAIT_MS);
+        assert_eq!(opened("notes", |_| Screen { error: Some("no_window".into()), ..Default::default() }), OPEN_WAIT_MS);
+        assert_eq!(opened("google chrome", |_| window("Google Chrome", 30)), OPEN_WAIT_MS);
+        // no reads after an app that did not open, nor after another action
+        for (answer, ok, wait) in [(r#"{"action":{"kind":"open_app","name":"notes"}}"#, false, OPEN_WAIT_MS), (TYPE_USER, true, STEP_WAIT_MS)] {
+            let mut h = hands();
+            let j = started(&mut h, 0.0);
+            let (id, _) = act(&h.on_model_done(10.0, &j.id, j.attempt, Ok(answer.into()))).unwrap();
+            h.on_act_result(100.0, &id, ok, None, None);
+            assert_eq!(h.next_deadline(), Some(100.0 + wait));
+            cap(&h.tick(100.0 + wait));
+        }
     }
 
     #[test]

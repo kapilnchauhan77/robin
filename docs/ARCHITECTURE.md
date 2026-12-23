@@ -143,8 +143,8 @@ Robin is new code. These behaviours were proven in the earlier prototype and are
 | L7 | A step that repeats counts as a loop only when it does the same thing with every point within 30 px. Pressing a different element, the next shape in a row, or new text is progress. Waits and looks are not | Verifier |
 | L8 | In a browser, a web button gets a real click, and only after a hit-test at its centre finds that same element. Otherwise an accessibility press | Executor |
 | L9 | Canvas apps: pick tools by their keys (Excalidraw: r, o, d, a, l, t). Drags pause 30 ms around mouse-down. Better still, paste whole diagrams | Skills |
-| L10 | A page that was just opened gets 1.5 s to load before the next look | Verifier |
-| L11 | You take over by moving the mouse about 30 points, clicking, scrolling or typing. Robin's own events are tagged and ignored. "Go on" resumes with what was done so far | Safety, executor |
+| L10 | A page or app that was just opened gets up to 1.5 s to load before the next look. An app whose window is ready gets it sooner ([HANDS.md](HANDS.md) 1.2) | Verifier |
+| L11 | You take over by moving the mouse about 30 points, clicking, scrolling or typing. Robin's own events are tagged and ignored. Before the task's first action the pointer and scrolling do not pause it: Robin looks again and plans on the new look. After it they pause the task, and it goes on by itself after 3 s without input. A click, a key or "Robin, wait" pauses it until "go on". Every pause ends with a fresh look, and what was done so far is kept | Safety, executor |
 | L12 | Speed setting: Fast (quick model first, one-step finishes, quick pointer) or Careful (strong model, a check after every step, slower pointer) | Settings |
 | L13 | Ink overlay: circles, boxes, arrows and labels, click-through, left out of screenshots, fading after 8 s. Robin says in words what it marked | Shell, skills |
 | L14 | "Talk to Claude" opens the Claude app's own voice mode | Skills |

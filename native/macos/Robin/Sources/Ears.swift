@@ -83,6 +83,11 @@ struct MicSwitch {
     }
 
     mutating func started() { unsettledTries = 0 }
+
+    /// The engine reports the format the device has now. A device that is only just switching has no rate yet.
+    static func settled(device: (rate: Double, channels: Int), engine: (rate: Double, channels: Int), anyChannels: Bool) -> Bool {
+        device.rate > 0 && device.rate == engine.rate && (anyChannels || device.channels == engine.channels)
+    }
 }
 
 /// Live mic or test file -> SpeechAnalyzer -> protocol transcript messages.
@@ -644,14 +649,15 @@ final class Ears: @unchecked Sendable {
         // The tap format must match the device. Right after a device change the node can still report the old
         // format, and installTap would throw (uncatchable): wait and try again instead.
         let hw = input.inputFormat(forBus: 0)
-        if hw.sampleRate > 0, hw.sampleRate != inFmt.sampleRate || (!input.isVoiceProcessingEnabled && hw.channelCount != inFmt.channelCount) {
+        if !MicSwitch.settled(device: (hw.sampleRate, Int(hw.channelCount)), engine: (inFmt.sampleRate, Int(inFmt.channelCount)),
+                              anyChannels: input.isVoiceProcessingEnabled) {
             log("mic format not settled (\(Int(hw.sampleRate)) Hz \(hw.channelCount) ch vs \(Int(inFmt.sampleRate)) Hz \(inFmt.channelCount) ch), retrying")
-            status("Switching microphone")
             let wait = lock.withLock { micSwitch.unsettled() }
+            status(hw.sampleRate == 0 && wait >= MicSwitch.slowS ? "No microphone" : "Switching microphone")
             retryMic(gen, after: wait, newEngine: wait >= MicSwitch.slowS); return
         }
         lock.lock(); let f = format; lock.unlock()
-        guard hw.sampleRate > 0, inFmt.sampleRate > 0, inFmt.channelCount > 0, let f, let conv = AVAudioConverter(from: inFmt, to: f) else {
+        guard inFmt.channelCount > 0, let f, let conv = AVAudioConverter(from: inFmt, to: f) else {
             log("no usable input device"); status("No microphone")
             retryMic(gen, newEngine: true); return
         }

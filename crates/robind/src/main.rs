@@ -365,9 +365,16 @@ impl Brains {
     /// Jobs output (docs/JOBS.md). Ids and counts are logged, never a label, a goal or a path.
     fn jobs_outs(&mut self, outs: Vec<JOut>) -> Vec<Out> {
         let mut res = vec![];
+        // The run just cancelled had the user's reply to a question: its card says that it can be given again.
+        let mut again = false;
         for o in outs {
             match o {
-                JOut::Send(m) => res.push(Out::Send(m)),
+                JOut::Send(mut m) => {
+                    if let (true, robind::ipc::Outgoing::Card { text, .. }) = (std::mem::take(&mut again), &mut m) {
+                        text.push_str(robind::agents::AGAIN);
+                    }
+                    res.push(Out::Send(m));
+                }
                 JOut::Audit(v) => res.push(Out::Audit(v)),
                 JOut::Kill { id } => {
                     eprintln!("robind: jobs kill {id}");
@@ -376,7 +383,7 @@ impl Brains {
                     }
                     if let Some(i) = self.agent_runs.iter().position(|(j, _)| *j == id) {
                         self.agent_runs.remove(i).1.abort();
-                        self.agents.cancelled(now_ms(), &id);
+                        again = self.agents.cancelled(now_ms(), &id);
                     }
                 }
                 JOut::Continue(jobs::Then::Tour { root, name, doc }) => self.explain_prepare(root, name, doc),

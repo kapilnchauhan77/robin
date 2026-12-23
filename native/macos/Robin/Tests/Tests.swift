@@ -43,6 +43,12 @@ struct Tests {
         check(u.unsettled() >= 2, "one that never settles is not tried four times a second")
         u.started()
         check(u.unsettled() <= 0.3, "and after a start it is quick again")
+        func settled(_ d: (Double, Int), _ e: (Double, Int), any: Bool = false) -> Bool {
+            MicSwitch.settled(device: (rate: d.0, channels: d.1), engine: (rate: e.0, channels: e.1), anyChannels: any)
+        }
+        check(!settled((0, 0), (0, 0)) && !settled((0, 1), (48000, 1)), "a device without a rate is still switching")
+        check(!settled((24000, 1), (48000, 1)) && !settled((48000, 2), (48000, 1)), "a stale format is not settled")
+        check(settled((48000, 1), (48000, 1)) && settled((48000, 1), (48000, 3), any: true), "the same format is, and voice processing may add channels")
     }
 
     static func layout(_ id: String) -> KeyLayout? {

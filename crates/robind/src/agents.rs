@@ -38,6 +38,8 @@ pub const LIST_TTL_MS: u64 = 15_000;
 /// word it counts for `REPLY_NAMED_MS`.
 pub const REPLY_MS: f64 = 60_000.0;
 pub const REPLY_NAMED_MS: f64 = 300_000.0;
+/// Ends the card of a run that gave no answer to a reply, while the question is open again.
+pub const AGAIN: &str = "\nTo try again, say \u{201c}Robin\u{201d} and your reply.";
 /// Longest question shown from an answer, and how much of the request and the answer goes back with the reply.
 const QUESTION_MAX: usize = 200;
 const REQUEST_BACK: usize = 2000;
@@ -714,7 +716,7 @@ enum Shown {
     /// `research`: no agent was named ("research …", a task Hands gave up on).
     /// `history`: the `<user_history>` block set with the question, dropped with the card when it is cancelled.
     Handoff { question: String, history: Option<String>, order: [Agent; 2], project: PathBuf, new: bool, research: bool },
-    Result { text: String, file: Option<PathBuf>, retried: bool, ask: Option<Box<Ask>> },
+    Result { text: String, file: Option<PathBuf>, retried: bool, ask: Option<Box<Ask>>, again: bool },
     /// Several documents fit the words: one button each.
     DocPick { dir: PathBuf, files: Vec<String>, question: String },
 }
@@ -722,7 +724,7 @@ enum Shown {
 #[derive(Debug, Clone, PartialEq)]
 enum Pending {
     Event { ev: Event, t: f64, live: bool },
-    Result { text: String, file: Option<PathBuf>, retried: bool, ask: Option<Box<Ask>> },
+    Result { text: String, file: Option<PathBuf>, retried: bool, ask: Option<Box<Ask>>, again: bool },
 }
 
 /// A hand-off's answer that ended with a question: what a reply to it needs to go on.
@@ -905,7 +907,7 @@ impl Agents {
     fn requeue(&mut self, old: Shown) {
         match old {
             Shown::Event { ev, live, t } if ev.kind == EventKind::NeedsInput => self.pending.push(Pending::Event { ev, t, live }),
-            Shown::Result { text, file, retried: false, ask } => self.pending.push(Pending::Result { text, file, retried: true, ask }),
+            Shown::Result { text, file, retried: false, ask, again } => self.pending.push(Pending::Result { text, file, retried: true, ask, again }),
             _ => {}
         }
     }
@@ -966,12 +968,20 @@ impl Agents {
         });
         // A result was asked for: it shows even in quiet hours.
         if let Some(i) = self.pending.iter().position(|p| matches!(p, Pending::Result { .. })) {
-            let Pending::Result { text, file, retried, ask } = self.pending.remove(i) else { unreachable!() };
+            let Pending::Result { mut text, file, retried, ask, again } = self.pending.remove(i) else { unreachable!() };
             let id = self.id();
             if let Some(a) = &ask {
-                self.asked = Some(((**a).clone(), now));
+                // A run that gave no answer does not take the place of another job's open question.
+                let free = !again || self.open_question(now).is_none() || self.asked.as_ref().is_some_and(|(o, _)| o.job == a.job);
+                if free {
+                    self.asked = Some(((**a).clone(), now));
+                }
+                if again {
+                    text.truncate(text.trim_end_matches(AGAIN).len());
+                    text += if free { AGAIN } else { "" };
+                }
             }
-            let shown = Shown::Result { text, file, retried, ask };
+            let shown = Shown::Result { text, file, retried, ask, again };
             let m = card_of(&id, &shown);
             self.set_card(now, id, shown);
             return m.map(GOut::Send).into_iter().collect();
@@ -1163,21 +1173,13 @@ impl Agents {
         vec![GOut::Run(job)]
     }
 
-    /// A job's run was cancelled (jobs.rs killed it): forget it, no card.
-    pub fn cancelled(&mut self, now: f64, id: &str) {
-        if let Some(i) = self.jobs.iter().position(|j| j.id == id) {
-            let j = self.jobs.remove(i);
-            self.ask_again(now, j.replied);
-        }
-    }
-
-    /// The run with the reply to `ask` gave no answer: the same question can be answered again, unless a newer one is open.
-    fn ask_again(&mut self, now: f64, ask: Option<Ask>) -> bool {
-        let again = ask.is_some() && self.open_question(now).is_none();
-        if again {
-            self.asked = ask.map(|a| (a, now));
-        }
-        again
+    /// A job's run was cancelled (jobs.rs killed it): forget it, no card. True: it had the reply to a question, which
+    /// can be answered again (the card says so with `AGAIN`), only with the wake word: the user has just stopped it.
+    pub fn cancelled(&mut self, now: f64, id: &str) -> bool {
+        let Some(i) = self.jobs.iter().position(|j| j.id == id) else { return false };
+        let Some(a) = self.jobs.remove(i).replied.filter(|_| self.open_question(now).is_none()) else { return false };
+        self.asked = Some((a, now - REPLY_MS));
+        true
     }
 
     pub fn offer(&mut self, now: f64, goal: String, gate: Gate) -> Vec<GOut> {
@@ -1340,8 +1342,8 @@ impl Agents {
                 vec![GOut::OpenFile(f)]
             }
             // Not seen: shown once more when the screen is free.
-            Shown::Result { text, file, retried: false, ask } if !r.ok && r.why == Some("timeout") => {
-                self.pending.push(Pending::Result { text, file, retried: true, ask });
+            Shown::Result { text, file, retried: false, ask, again } if !r.ok && r.why == Some("timeout") => {
+                self.pending.push(Pending::Result { text, file, retried: true, ask, again });
                 vec![]
             }
             // Dismissed: only a reply with the wake word still counts.
@@ -1531,6 +1533,8 @@ impl Agents {
                     agent: j.agent, project: p.clone(), research: *research,
                 })
             }),
+            // No answer: the question that was replied to is open again when the card says so.
+            _ if !ok => j.replied.map(Box::new),
             _ => None,
         };
         let (mut text, file) = match &res {
@@ -1552,18 +1556,16 @@ impl Agents {
         if let Some(p) = &j.project {
             text += &format!("\nProject: {}", short_path(p, &self.home));
         }
-        if ask.is_some() {
+        if ok && ask.is_some() {
             text += "\nTo answer, say \u{201c}Robin\u{201d} and your reply.";
-        } else if !ok && self.ask_again(now, j.replied) {
-            text += "\nTo try again, say \u{201c}Robin\u{201d} and your reply.";
         }
-        let mut out = vec![audit(now, "result", json!({"agent": j.agent.as_str(), "ok": ok, "asks": ask.is_some(), "denied": denied, "latency_ms": (now - j.t).round(), "handoff": j.session.is_none(), "doc": j.doc.is_some()}))];
+        let mut out = vec![audit(now, "result", json!({"agent": j.agent.as_str(), "ok": ok, "asks": ok && ask.is_some(), "denied": denied, "latency_ms": (now - j.t).round(), "handoff": j.session.is_none(), "doc": j.doc.is_some()}))];
         if let (true, Some(d), Ok(done)) = (ok, &j.doc, &res) {
             if let Some((start, end)) = crate::codemap::cited_lines(&done.text) {
                 out.push(GOut::DocLines { root: PathBuf::from(&j.cwd), file: d.clone(), start, end });
             }
         }
-        self.pending.push(Pending::Result { text, file, retried: false, ask });
+        self.pending.push(Pending::Result { text, file, retried: false, ask, again: !ok });
         out.extend(self.pump(now, gate));
         out
     }
@@ -2723,16 +2725,32 @@ mod tests {
             let text = card_text(&a.on_job_done(8000.0, &next.id, res, FREE));
             assert!(text.contains("say \u{201c}Robin\u{201d}") && again(&mut a), "{text}");
         }
+        // Stopped by the user: open for the name only, so room talk does not start it again.
         let (mut a, next) = replied("Sent today, or on hold today?");
-        a.cancelled(8000.0, &next.id);
-        assert!(again(&mut a));
+        assert!(a.cancelled(8000.0, &next.id));
+        assert!(a.open_question(8000.0).is_some_and(|(_, near)| !near) && again(&mut a));
+        // The card waited for a long lesson: the question is open from when it shows.
+        let (mut a, next) = replied("Sent today, or on hold today?");
+        assert!(a.on_job_done(8000.0, &next.id, Err("no network".into()), Gate { busy: true, ..FREE }).iter().all(|o| !matches!(o, GOut::Send(_))));
+        assert!(card_text(&a.pump(900_000.0, FREE)).ends_with(AGAIN) && a.open_question(900_000.0).is_some_and(|(_, near)| near));
         // A newer question is not replaced by the old one.
         let (mut a, next) = replied("Sent today, or on hold today?");
         let o = a.research(3000.0, "which depots are open".into());
         let job = run_of(&a.on_scanned(3001.0, scan_id(&o), vec![], None, FREE));
         a.on_job_done(4000.0, &job.id, done("Near Dana, or near the shop?"), FREE);
-        a.cancelled(5000.0, &next.id);
+        assert!(!a.cancelled(5000.0, &next.id));
         assert!(a.open_question(5000.0).is_some_and(|(q, _)| q.contains("the shop")));
+        // And a failure's card does not promise what would go to the newer one.
+        let (mut a, next) = replied("Sent today, or on hold today?");
+        let o = a.research(3000.0, "which depots are open".into());
+        let job = run_of(&a.on_scanned(3001.0, scan_id(&o), vec![], None, FREE));
+        let busy = Gate { busy: true, ..FREE };
+        a.on_job_done(4000.0, &job.id, done("Near Dana, or near the shop?"), busy);
+        a.on_job_done(4500.0, &next.id, Err("no network".into()), busy);
+        let first = a.pump(5000.0, FREE);
+        a.on_choice(6000.0, &card_id(&first), yes(), busy);
+        let second = a.pump(7000.0, FREE);
+        assert!(!card_text(&second).contains("To try again") && a.open_question(7000.0).is_some_and(|(q, _)| q.contains("the shop")), "{second:?}");
     }
 
     #[test]

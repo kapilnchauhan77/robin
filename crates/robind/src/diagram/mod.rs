@@ -631,6 +631,7 @@ impl Tracker {
         self.max_id = None;
         self.left = None;
         self.voice = None;
+        self.held_the = None;
         self.flush()
     }
 

@@ -1184,6 +1184,16 @@ mod tests {
         let o = run("Remove them.", 20_000.0);
         assert!(o.len() == 1 && o[0].starts_with("remove the") && !o[0].contains("them"), "{o:?}");
         assert_eq!(run("Remove the cache.", 2400.0), ["remove the cache"]);
+        // The app connects again, and the order is said once more in one go: nothing was cut from it.
+        let mut r = Rig::new(&["Payments", "Orders"]);
+        r.say(0.0, 1, "Payments calls Orders. Robin. Remove the", false, Some(950.0));
+        r.wait(1000.0);
+        let before = r.split.held_the().expect("held");
+        r.tracker.on_held_the(1000.0, before);
+        r.reconnect(1500.0);
+        r.say(4000.0, 1, "Robin, remove them.", true, Some(3900.0));
+        r.wait(20_000.0);
+        assert_eq!(r.orders, ["remove them"]);
     }
 
     #[test]

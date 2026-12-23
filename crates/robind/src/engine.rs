@@ -321,6 +321,11 @@ fn describes_target(target: &str) -> bool {
     matches!(first, "that" | "this") || (matches!(first, "a" | "an" | "my" | "new") && !more.is_empty())
 }
 
+/// "Open it", "open them for me": no name either.
+fn points_target(target: &str) -> bool {
+    matches!(target.split_whitespace().next(), Some("it" | "them" | "these" | "those" | "one"))
+}
+
 /// What "open …" or "launch …" without the wake word names, right after an answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Opens {
@@ -352,8 +357,25 @@ fn opens(cmd: &str) -> Option<Opens> {
     if w.first().is_none_or(|x| matches!(*x, "is" | "are" | "was" | "were" | "from" | "of" | "goes" | "went" | "to" | "source" | "day" | "date")) {
         return Some(Opens::Talk);
     }
-    // The first thing named decides. A window is one of the Mac's when it is a new one or some app's.
-    let thing = w.iter().position(|x| ROOM.contains(x) || MAC.contains(x));
+    // Said about something, or to somebody: "launch email went out", "open tabs are slow", "open your book". Not a verb
+    // inside the name of the thing ("the file that is on my desktop").
+    let tells = |i: usize| {
+        const VERBS: &[&str] = &[
+            "is", "are", "was", "were", "will", "went", "goes", "go", "has", "had", "got", "gets", "starts", "started", "begins", "ends", "ended", "looks", "looked", "needs",
+            "needed", "takes", "took", "comes", "came", "did", "does", "isnt", "arent", "wasnt", "werent", "wont", "hasnt", "didnt", "doesnt",
+        ];
+        VERBS.contains(&w[i]) && !w[..i].iter().any(|x| matches!(*x, "that" | "which" | "who" | "where" | "what" | "how"))
+    };
+    if (1..w.len().min(5)).any(tells) {
+        return Some(Opens::Talk);
+    }
+    // The first thing named decides, before any "to", "in" or "on": the page in "open your book to page forty" is not
+    // what opens. A window is one of the Mac's when it is a new one or some app's.
+    let object = w.iter().position(|x| matches!(*x, "to" | "in" | "on" | "at" | "with" | "for" | "from")).unwrap_or(w.len());
+    let thing = w[..object].iter().position(|x| ROOM.contains(x) || MAC.contains(x));
+    if thing.is_none() && w[0] == "your" {
+        return Some(Opens::Talk);
+    }
     Some(match thing {
         None => Opens::Unclear,
         // "Open Box" is the app.
@@ -384,17 +406,25 @@ fn answers_question(cmd: &str, question: &str, named: bool) -> bool {
         // Asked about the screen: "which parcels are on hold", "show me the parcels on hold".
         "which", "whom", "show", "read", "tell", "list", "find", "explain", "summarize", "summarise", "point", "highlight",
     ];
+    // Orders about the screen too, and an answer when the question has the same verb ("Should I compare …?").
+    const DOES: &[&str] = &["circle", "describe", "translate", "compare", "count", "look", "sum", "give", "check"];
     let w: Vec<&str> = cmd.split_whitespace().collect();
     let Some(&first) = w.first() else { return false };
+    // "Please show me …", "okay, which are …": what they ask comes after the lead.
+    let bare = strip_lead(cmd);
+    let verb = bare.split_whitespace().next().unwrap_or("");
     // "Any parcels on hold" asks, "any of them" answers.
     if first == "any" && !matches!(w.get(1), None | Some(&("of" | "one"))) {
         return false;
     }
-    if w.len() > 20 || ASKS.contains(&first) || crate::look::is_dismissal(cmd) || crate::hands::task_goal(cmd, named).is_some() {
+    if w.len() > 20 || ASKS.contains(&first) || ASKS.contains(&verb) || crate::look::is_dismissal(cmd) || crate::hands::task_goal(cmd, named).is_some() {
         return false;
     }
     let q = normalize(question);
     let q: Vec<&str> = q.split_whitespace().collect();
+    if DOES.contains(&verb) && !q.contains(&verb) {
+        return false;
+    }
     if named && w.len() <= 4 && matches!(first, "yes" | "yeah" | "yep" | "no" | "nope" | "sure") {
         return true;
     }
@@ -403,8 +433,11 @@ fn answers_question(cmd: &str, question: &str, named: bool) -> bool {
     let said: Vec<&str> = w.into_iter().filter(|x| !SMALL.contains(x)).collect();
     let shared = said.iter().filter(|x| q.contains(&"or") && PICKS.contains(x) || theirs.contains(&stem(x))).count();
     // "Count the ones on hold" could be about the screen: more of the question is needed.
-    shared >= if crate::look::question_shaped(cmd, false) { 2 } else { 1 } && shared * 2 >= said.len()
+    shared >= if crate::look::question_shaped(bare, false) { 2 } else { 1 } && shared * 2 >= said.len()
 }
+
+/// A yes to a question, also right after a notification.
+const YES_DO_IT: &[&str] = &["yes do it", "ok do it", "okay do it"];
 
 /// Fillers after the wake word that ask nothing ("Robin, um."): not a request for the drawing.
 fn asks_nothing(cmd: &str) -> bool {
@@ -767,7 +800,7 @@ impl Engine {
                                 _ if quit.is_some() => quit,
                                 _ if named => no_app(),
                                 None | Some(Opens::Talk) => None,
-                                Some(_) if describes_target(&p.targets[0]) => Some(NAME_FIRST.into()),
+                                Some(_) if describes_target(&p.targets[0]) || points_target(&p.targets[0]) => Some(NAME_FIRST.into()),
                                 Some(_) => no_app(),
                             }
                         }
@@ -997,7 +1030,8 @@ impl Engine {
                             let target = p.targets[0].as_str();
                             let first = target.split(" and ").next().unwrap_or(target).split(" then ").next().unwrap_or(target);
                             unnamed == Some(Opens::MacThing) || p.targets.iter().any(|t| grammar::names_conversation(t) || known(t))
-                                || self.index.exact(&normalize(first)).is_some() && chained_order(target, &mut self.index)
+                                || grammar::parse(&format!("open {first}")).and_then(|p| grammar::resolve(&p, &mut self.index)).is_some()
+                                    && chained_order(target, &mut self.index)
                         }
                         None => {
                             open && (self.front_chat || describes_target(&p.targets[0]) || p.targets.iter().any(|t| grammar::names_conversation(t) || known(t)))
@@ -1221,7 +1255,9 @@ impl Engine {
             let hook = if named && crate::guide::is_run(&cmd) {
                 Some(crate::guide::Hook::Run)
             } else if named {
-                crate::guide::named_reply(&cmd, self.guide, self.hands)
+                // No demo runs, and a job has asked something that "the next one" answers.
+                let to_job = self.guide == crate::guide::Mode::Idle && self.job_question.as_ref().is_some_and(|(q, _)| answers_question(&cmd, q, true));
+                crate::guide::named_reply(&cmd, self.guide, self.hands).filter(|_| !to_job)
             } else {
                 crate::guide::reply(&cmd, self.guide, self.hands).filter(|_| quiet_ok)
             };
@@ -1309,8 +1345,10 @@ impl Engine {
                     self.history_names.iter().chain(&self.known_names).any(|n| n.split_whitespace().any(|x| x == w))
                         || !DATES.contains(&w) && t.text.split_whitespace().any(|x| x.starts_with(char::is_uppercase) && normalize(x) == w)
                 };
+                // "Yes, do it" to what a job has just asked is not about the notification before it.
+                let to_job = matches!(self.job_question, Some((_, true))) && YES_DO_IT.contains(&cmd.as_str());
                 crate::notify::act_goal(&cmd, who, &person)
-                    .filter(|_| named)
+                    .filter(|_| named && !to_job)
                     .map(|w| match w {
                         // The user's own spelling ("I'm", "Q3"), as for a task goal.
                         crate::notify::ActWords::Own(g) => crate::notify::ActWords::Own(crate::hands::raw_goal(&t.text, &g)),
@@ -1339,7 +1377,7 @@ impl Engine {
             let named = wake_rest.is_some() || u.wake_follow;
             let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
             let open = self.job_question.as_ref().is_some_and(|(q, near)| {
-                (named || *near && !self.look_busy) && answers_question(&cmd, q, named) || named && *near && matches!(cmd.as_str(), "ok" | "okay")
+                (named || *near && !self.look_busy) && answers_question(&cmd, q, named) || named && *near && (matches!(cmd.as_str(), "ok" | "okay") || YES_DO_IT.contains(&cmd.as_str()))
             });
             let order = || crate::diagram::trigger::parse(&cmd).is_some() || crate::diagram::trigger::first_order(&cmd).is_some() || talk_request(&cmd, &[]).is_some();
             if open && !order() && grammar::command(&cmd, &mut self.index).is_none() {
@@ -2677,7 +2715,7 @@ mod tests {
         // What names a thing and not an app is a task, and its effects need the OK.
         for line in [
             "open the Nori Kitchen chat", "open my downloads folder", "open Notes and make a new note that says milk", "open a new window", "please open a new Safari window",
-            "open the window settings", "open that link",
+            "open the window settings", "open that link", "open the file that is on my desktop", "open Chrome and go to the invoices page", "open YouTube and play lofi",
         ] {
             let o = run(line);
             let t = o.iter().find_map(|x| if let Out::Hands(crate::hands::Hook::Start { goal, trust, .. }) = x { Some((goal.clone(), *trust)) } else { None });
@@ -2686,7 +2724,7 @@ mod tests {
         }
         assert_eq!(last_presence(&run("open Box")), (PresenceState::Error, Some("No app called Box".into())));
         // It could be said to anyone: no task and no look at the screen, only how to say it.
-        for line in ["open that for me", "open my present", "open a beer"] {
+        for line in ["open that for me", "open my present", "open a beer", "open it", "open them for me"] {
             let o = run(line);
             assert!(goal(&o).is_none(), "{line}: {o:?}");
             assert_eq!(last_presence(&o), (PresenceState::Error, Some(NAME_FIRST.into())), "{line}");
@@ -2697,6 +2735,7 @@ mod tests {
         for front_chat in [false, true] {
             for line in [
                 "open the door", "open the window please", "open the kitchen window and close the door", "open my bag", "launch is on Friday", "open source is the way to go",
+                "launch email went out this morning", "launch video is ready", "launch week starts on Monday", "open tabs are eating my memory", "open your book to page forty",
                 "start the car", "start without me", "quit it",
             ] {
                 let mut e = answered();
@@ -2738,7 +2777,7 @@ mod tests {
         }
         for line in [
             "Robin, what is sent here", "Robin, open Notes", "Robin, thanks", "Robin, how's the job going?", "Robin, open Frobnicator", "Robin, which are on hold?",
-            "Robin, show me the ones on hold", "Robin, any on hold today?",
+            "Robin, show me the ones on hold", "Robin, any on hold today?", "Robin, please show me the ones on hold", "Robin, okay, which are on hold?",
         ] {
             for near in [true, false] {
                 assert!(reply(&run(near, line)).is_none(), "{line}");
@@ -2754,7 +2793,24 @@ mod tests {
             let o = flows(line);
             assert!(reply(&o).is_none() && o.iter().any(|x| matches!(x, Out::Diagram(_) | Out::Agents(_) | Out::Teach(_))), "{line}: {o:?}");
         }
+        for line in ["Robin, draw a circle around the refund flow", "Robin, describe the refund flow", "Robin, translate the refund flow", "Robin, compare the refund flow"] {
+            assert!(reply(&flows(line)).is_none(), "{line}");
+        }
         assert!(reply(&flows("Robin, the refund flow")).is_some());
+        // The verb is the question's own.
+        let asked = |q: &str, line: &str| {
+            let mut e = eng();
+            e.set_notify_follow(Some("Dana".into()));
+            e.set_job_question(Some((q.into(), true)));
+            e.on_transcript(0.0, &tr(1, line, true, Some(0.0), 0.0))
+        };
+        assert!(reply(&asked("Should I compare the main depot or the north depot?", "Robin, compare the main depot")).is_some());
+        // "No demo is running" and the notification before the question are not what it is about.
+        assert!(reply(&asked("Do you mean this order or the next one?", "Robin, next one")).is_some());
+        for line in ["Robin, yes, do it.", "Robin, okay, do it."] {
+            assert!(reply(&asked("Should I compare the main depot too?", line)).is_some(), "{line}");
+        }
+        assert!(asked("Should I compare the main depot too?", "Robin, reply to her").iter().any(|x| matches!(x, Out::Notify(_))));
         // An "okay" with the name is a yes while the question is fresh.
         assert!(reply(&run(true, "Robin, okay.")).is_some() && reply(&run(false, "Robin, okay.")).is_none());
         // No question open, or a task that waits for its own answer.

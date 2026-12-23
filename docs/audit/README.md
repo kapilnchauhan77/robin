@@ -1,4 +1,4 @@
-# Code audit, 22 Dec 2026
+# Code audit, 23 Dec 2026
 
 Every function in Robin was read once, with its purpose, its bottleneck and its issues written down. Then the issues were fixed, and the fixes were reviewed again after they were merged.
 
@@ -13,14 +13,17 @@ Every function in Robin was read once, with its purpose, its bottleneck and its 
 | Review of the merged fixes | 38 | 38 | 0 | 0 | 0 |
 | Drawing and pointing | 23 | 20 | 0 | 0 | 3 |
 | Final release review | 15 | 15 | 0 | 0 | 0 |
-| Last review of the drawing | 11 | 0 | 0 | 9 | 2 |
+| Last review of the drawing | 11 | 9 | 0 | 0 | 2 |
+| Reviews and check of the last drawing change | 14 | 0 | 0 | 14 | 0 |
 
-**Robin is not production ready yet.** The last review found nine open problems in how drawing hears speech. In four of them (LR-1, LR-5, LR-6 and LR-9) words a person said never reach the board:
+**Robin is released with 14 known problems, all in how drawing hears speech** (OP-1 to OP-14 in [ISSUES.md](ISSUES.md)). None is high. The ones a person is most likely to meet:
 
-- **LR-5.** "Robin, we're missing a cache. Then a worker sends the mail." is refused, and Robin asks to hear it again.
-- **LR-6.** "Robin, thanks, the warehouse then sends it. The courier scans it." loses the first sentence with no message.
-- **LR-9.** "Robin, highlight the payment gateway so it calls the ledger" loses the words after "so". The same happens after "for".
-- **LR-1.** When the model asks to end the drawing and Robin refuses, the rest of the sentence being spoken is lost.
+- **OP-7.** A long pause inside an order can be misheard. "Remove the", 2 s of silence, "cache" was recognised as "remove them", and the wrong shape was deleted.
+- **OP-3.** "Robin, save the order to the database" is taken for a command, and Robin asks to hear it again.
+- **OP-4.** "Robin, connect Payments to", a pause, "Orders" arrives in two halves.
+- **OP-1.** "Robin, thanks, also add a cache" is lost when Robin is just about to end the drawing.
+
+Saying an order without a pause avoids OP-2, OP-4 and OP-7. "Robin, undo that" reverts a wrong change.
 
 What else is not fully fixed:
 
@@ -31,38 +34,38 @@ What else is not fully fixed:
 
 ## Benchmarks
 
-`scripts/bench.py` runs `robind` alone, in its own empty home folder, with no model and no microphone. Both builds ran five times in turn on the same Mac (10 cores, load average 6 to 8). The table shows the median of the five. "Before" is the build of 21 Dec, "after" is `ff2da43`.
+`scripts/bench.py` runs `robind` alone, in its own empty home folder, with no model and no microphone. Both builds ran five times in turn on the same Mac (10 cores), and the table shows the median of the five. "Before" is the build of 21 Dec, "after" is the released code, `1732480`. The Mac was busy with other work (load average 15 to 24), so the times are higher than on a quiet Mac. Compare the two columns, not the absolute numbers.
 
 | Measure | Before | After |
 |---|---|---|
-| Command to action, p50 | 0.26 ms | 0.26 ms |
-| Command to action, p95 | 0.64 ms | 0.67 ms |
-| CPU for one partial transcript | 22.6 µs | 31.0 µs |
-| CPU for one pointer or key event | 5.5 µs | 2.0 µs |
-| Log written in the run | 983 KB | 65 KB |
-| Memory after the run | 9.0 MB | 9.4 MB |
-| Idle CPU | 0.05% or less | 0.05% or less |
-| Start with a full disk | does not start | starts, and acts in 2.9 ms |
+| Command to action, p50 | 1.11 ms | 1.23 ms |
+| Command to action, p95 | 4.0 ms | 3.3 ms |
+| CPU for one partial transcript | 73.8 µs | 71.4 µs |
+| CPU for one pointer or key event | 19.0 µs | 4.5 µs |
+| Log written in the run | 985 KB | 68 KB |
+| Memory after the run | 8.2 MB | 8.5 MB |
+| Start | 23 ms | 16 ms |
 
-A partial transcript costs about 8 µs more than before. It cost 17.9 µs in this audit's build before the last drawing changes, so the extra time came with them. Nobody can notice it, and it is left as it is.
+On a quieter Mac (load average 6 to 8) the build at `ff2da43` acted on a command in 0.26 ms (p50), the same as before.
 
 `robind` was never the slow part. What a person waits for is the recogniser, the pause that ends a sentence and the model.
 
 ## Drawing, measured
 
-These numbers come from the build at `ff2da43`.
+These numbers come from the released code.
 
 | Check | Result |
 |---|---|
-| 200 sentences written before the fix and kept from its author, scored by the rules alone | 157 of 193 right, 114 before the last round. 7 are ambiguous and not scored |
-| 76 sentences the rules leave to the model, Codex `gpt-6.1-terra` | 76 of 76 right, first word after 1.5 s (p50) and 2.3 s (p95) |
-| The same 76, Claude Haiku as the fallback | 73 of 76 right, first word after 0.8 s (p50) |
-| Three recorded talks played through the app's file input | every turn drew, every pointing order was followed, 1.4 to 2.2 s from speech to the board (p50) |
+| `diagram-eval`, whole talks drawn by Codex `gpt-6.1-terra` | 13 of 15 right, the same two failed before the last change |
+| `diagram-requests`, single orders and ends | 38 of 39 right. An indirect goodbye did not end the drawing |
+| Three recorded talks played through the app's file input | every word reached the drawing (294 of 294), 2.3 to 3.2 s from speech to the board (p50) |
+| A new recorded talk with a pause inside an order and a thank-you at the end | every word sent (55 of 55), pointed when asked, ended when thanked. The paused order was misheard (OP-7) |
 
 Colour, size, position and line style cannot be changed by voice. Robin leaves the board as it is and does not say so.
 
 ## Checked, simulated and not checked
 
+- **Checked in the running app:** the microphone starts, a killed `robind` is back after 2 s, a crashed app reopens after 22 s, and Open at login is on after its menu item is used. Force Quit is final on purpose.
 - **Checked by automatic tests:** the functions, the socket between the app and `robind`, start, stop and restart.
-- **Simulated:** speech from recordings, with real models. No meeting with several speakers was used.
-- **Not checked yet in the running app:** a live meeting with a microphone, recovery after `robind` freezes or crashes, opening at login, and the spoken code tour.
+- **Simulated:** speech from recordings, with real models. A `robind` whose main loop is stuck ends itself after 15 s, which is covered by tests only. A `robind` paused from outside is not noticed.
+- **Not checked:** a live meeting with several speakers, the spoken code tour, an actual login after a restart of the Mac, and any other Mac. The app is signed with a local certificate, so it is not ready to hand to other people.

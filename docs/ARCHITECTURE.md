@@ -254,8 +254,9 @@ From the final review of the F and G fixes:
 - [x] Re-run the stale 100x checks (`codex-no-tools`, `codex-lifecycle`, `brain-fallback`)
 - [x] Opus review of the fixes and the agent hub, at most 2 fix rounds
 - [x] Agent hub merged and its hooks installed
-- [ ] Fix or accept the open drawing problems, LR-1 to LR-7, LR-9 and LR-11 in [audit/ISSUES.md](audit/ISSUES.md). Four of them lose spoken words
-- [ ] Check in the running app: drawing in a live meeting, recovery after `robind` freezes or crashes, and Open at login
+- [x] LR-1 to LR-7, LR-9 and LR-11 fixed. OP-1 to OP-14 in [audit/ISSUES.md](audit/ISSUES.md) accepted as open for the release
+- [x] Check in the running app: recovery after `robind` or the app crashes, and Open at login
+- [ ] Check drawing in a live meeting with several speakers
 - [ ] Kapil retries opening a chat by name, a lesson and an annotated question
 
 ### 7.5 Known open risks

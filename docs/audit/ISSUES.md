@@ -355,18 +355,39 @@ The last round, on the merged release.
 
 ## Last review of the drawing
 
-Reviewed on `ff2da43`, after three fix rounds.
+Reviewed on `ff2da43`, after three fix rounds. Fixed after that, each with a test.
 
 | Id | Severity | File | Issue | State |
 |---|---|---|---|---|
-| LR-1 | high | `crates/robind/src/diagram/mod.rs` | When a model end is refused, the rest of the utterance being spoken is dropped | open |
-| LR-5 | high | `crates/robind/src/engine.rs` | A statement addressed to Robin in the middle of talk is refused and its words never reach the drawing | open |
-| LR-6 | high | `crates/robind/src/engine.rs` | "Robin, thanks, <statement>" followed by more talk loses the statement with no card | open |
-| LR-9 | high | `crates/robind/src/diagram/split.rs` | Talk after "so" or "for" in a pointing order is thrown away (new since f806244) | open |
+| LR-1 | high | `crates/robind/src/diagram/mod.rs` | When a model end is refused, the rest of the utterance being spoken is dropped | fixed |
+| LR-5 | high | `crates/robind/src/engine.rs` | A statement addressed to Robin in the middle of talk is refused and its words never reach the drawing | fixed |
+| LR-6 | high | `crates/robind/src/engine.rs` | "Robin, thanks, <statement>" followed by more talk loses the statement with no card | fixed |
+| LR-9 | high | `crates/robind/src/diagram/split.rs` | Talk after "so" or "for" in a pointing order is thrown away (new since f806244) | fixed |
 | LR-10 | low | `crates/robind/src/diagram/split.rs` | The tests accept the "so"/"for" loss, and the random-talk test cannot see any loss after an order | rejected on checking |
-| LR-11 | low | `crates/robind/src/diagram/split.rs` | "Make a diagram for the team" titles the drawing "the team", and the loosened Starts check would not notice | open |
-| LR-2 | low | `crates/robind/src/diagram/mod.rs` | An order said after an ending phrase is lost when both go to the model in one turn | open |
-| LR-3 | low | `crates/robind/src/diagram/mod.rs` | The drawing ends although the user is already saying "Robin, wait, ..." | open |
-| LR-4 | low | `crates/robind/src/diagram/phrase.rs` | A spoken end the model understood is refused because of an unrelated "don't", "not", "aren't" or "before" | open |
-| LR-7 | low | `crates/robind/src/diagram/split.rs` | An order after a comma in long talk is sent to the model twice, so "undo that" can undo two changes | open |
+| LR-11 | low | `crates/robind/src/diagram/split.rs` | "Make a diagram for the team" titles the drawing "the team", and the loosened Starts check would not notice | fixed |
+| LR-2 | low | `crates/robind/src/diagram/mod.rs` | An order said after an ending phrase is lost when both go to the model in one turn | fixed |
+| LR-3 | low | `crates/robind/src/diagram/mod.rs` | The drawing ends although the user is already saying "Robin, wait, ..." | fixed |
+| LR-4 | low | `crates/robind/src/diagram/phrase.rs` | A spoken end the model understood is refused because of an unrelated "don't", "not", "aren't" or "before" | fixed |
+| LR-7 | low | `crates/robind/src/diagram/split.rs` | An order after a comma in long talk is sent to the model twice, so "undo that" can undo two changes | fixed |
 | LR-8 | low | `crates/robind/src/attention.rs` | A "?" that arrives only in the final makes the rest of a "Robin is ..." sentence disappear | rejected on checking |
+
+## Open in the release
+
+Found in the reviews of the last drawing change and in the check of the release build. Released with these open: each needs unusual timing or wording.
+
+| Id | Severity | File | Issue | State |
+|---|---|---|---|---|
+| OP-1 | medium | `crates/robind/src/look.rs` | While an end is waiting for the model, "Robin, thanks, also add a cache" no longer keeps the drawing open, so the order is lost | open |
+| OP-2 | medium | `crates/robind/src/diagram/mod.rs` | "..., Robin, undo that", a pause, "because it was wrong" sends the order twice, so two changes can be undone | open |
+| OP-3 | medium | `crates/robind/src/engine.rs` | A sentence of explanation that starts like a command, "Robin, save the order to the database", gets the "say it again" card and is not drawn when talk follows it | open |
+| OP-4 | medium | `crates/robind/src/diagram/mod.rs` | "Robin, connect Payments to", a pause, "Orders" arrives in two halves. Link, draw, put and "we need a" do the same | open |
+| OP-5 | medium | `crates/robind/src/engine.rs` | A command in the middle of talk with a small word in front, or outside the known list, goes to the drawing with no card: "just open Slack", "close Slack" | open |
+| OP-6 | medium | `crates/robind/src/look.rs` | Polite closings such as "great, thanks", "bye" and "many thanks" still hold back an end that is waiting, so the drawing stays on | open |
+| OP-7 | medium | `native/macos/Robin/Sources` | A pause of 2 s inside "remove the ... cache" was recognised as "remove them", and the model deleted the shape talked about last. Found with recorded speech. "Robin, undo that" is the way back | open |
+| OP-8 | low | `crates/robind/src/diagram/split.rs` | A name without a comma, a full stop the recogniser adds at a pause, or a second order in one breath can cut an order in two | open |
+| OP-9 | low | `crates/robind/src/engine.rs` | An app command that names a shape on the board goes to the drawing, and after a bare "Robin." commands go there with no card | open |
+| OP-10 | low | `crates/robind/src/engine.rs` | "Yes, add a cache" while a task waits for an answer is dropped with a card | open |
+| OP-11 | low | `crates/robind/src/diagram/mod.rs` | An end can be accepted while an order that contains "over", "end" or "off" is being spoken, and "we are done, but before we go, add a cache" can count as an end | open |
+| OP-12 | low | `crates/robind/src/diagram/mod.rs` | When the final text differs from what was heard while speaking, an order can be sent twice | open |
+| OP-13 | low | `crates/robind/src/diagram/split.rs` | A reason that names someone, "point at the cache for Dana", goes to the drawing as talk | open |
+| OP-14 | low | `crates/robind/src/engine.rs` | No test covers clearing the screen marks when a dismissal is cut out of talk | open |

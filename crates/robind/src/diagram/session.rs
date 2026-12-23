@@ -3,6 +3,7 @@
 use serde_json::{json, Value};
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::mpsc::UnboundedSender;
@@ -209,7 +210,8 @@ pub struct Session {
 enum Kind {
     Claude { child: Child, stdin: ChildStdin },
     /// A thread on the warm Codex app-server, driven by its own task: messages in, the same events out.
-    Codex { tx: tokio::sync::mpsc::UnboundedSender<String>, task: tokio::task::JoinHandle<()> },
+    /// `home`: the app-server process it is on, once the thread is open.
+    Codex { tx: tokio::sync::mpsc::UnboundedSender<String>, task: tokio::task::JoinHandle<()>, home: Arc<OnceLock<crate::codex::Home>> },
 }
 
 impl Session {
@@ -269,6 +271,8 @@ impl Session {
     /// app-server checked it at start: a signed-out or API-key Codex is never up), then streams each reply.
     pub fn spawn_codex(id: u64, codex: crate::codex::Codex, tx: UnboundedSender<(u64, Event)>) -> Session {
         let (in_tx, mut in_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let home = Arc::new(OnceLock::new());
+        let at = home.clone();
         let task = tokio::spawn(async move {
             let mut th = match codex.thread(SYSTEM, "low").await {
                 Ok(t) => t,
@@ -277,6 +281,7 @@ impl Session {
                     return;
                 }
             };
+            let _ = at.set(th.home());
             let s = |v: &str| Some(v.to_string());
             let acct = Account { api_key_source: s("none"), token_source: s("codex"), subscription: s("chatgpt"), provider: s("firstParty") };
             let _ = tx.send((id, Event::Account(acct)));
@@ -306,11 +311,17 @@ impl Session {
                 let _ = tx.send((id, Event::Result { is_error: r.is_err(), problem }));
             }
         });
-        Session { id, kind: Kind::Codex { tx: in_tx, task } }
+        Session { id, kind: Kind::Codex { tx: in_tx, task, home } }
     }
 
     pub fn is_codex(&self) -> bool {
         matches!(self.kind, Kind::Codex { .. })
+    }
+
+    /// It runs on the process that `codex` gives new conversations, or is still opening. False once that process ended
+    /// or was replaced, while Codex is paused, and for a session of another `Codex` or of Claude.
+    pub fn is_on(&self, codex: &crate::codex::Codex) -> bool {
+        matches!(&self.kind, Kind::Codex { home, .. } if home.get().is_none_or(|h| codex.is_home(h)))
     }
 
     /// Asks for the account (answered with `Event::Account`). Nothing is billed. A Codex session reports it itself.

@@ -579,6 +579,11 @@ impl Codex {
         }
     }
 
+    /// New conversations go to the process at `home`: it runs, was not used up, and Codex is not paused.
+    pub fn is_home(&self, home: &Home) -> bool {
+        self.st().conn.as_ref().is_some_and(|c| c.is_alive() && std::ptr::eq(Arc::as_ptr(c), home.0.as_ptr()))
+    }
+
     /// Lets the app-server go at shutdown: it stops with its last open thread.
     pub fn stop(&self) {
         self.st().conn = None;
@@ -689,6 +694,9 @@ impl Drop for Interrupt<'_> {
     }
 }
 
+/// The app-server process a thread is on. It does not keep the process.
+pub struct Home(Weak<Conn>);
+
 /// One conversation. Dropping it unloads the thread.
 pub struct Thread {
     codex: Codex,
@@ -701,6 +709,10 @@ pub struct Thread {
 impl Thread {
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    pub fn home(&self) -> Home {
+        Home(Arc::downgrade(&self.conn))
     }
 
     /// False once its app-server process ended, or while Codex is paused: a turn on it fails.

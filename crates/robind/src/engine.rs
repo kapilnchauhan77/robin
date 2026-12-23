@@ -1392,8 +1392,9 @@ impl Engine {
             }
         }
         // The drawing took this text as talk already (no final came in time): an order in it must not be drawn twice.
+        // The engine does not know if a turn runs, so it takes the lower limit: at worst the order goes as talk.
         u.talk_taken |= u.talk_se.is_some_and(|se| now + 100.0 >= se + crate::diagram::COMMIT_LATE_MS)
-            || crate::diagram::settled_words(&u.talk_text).is_some();
+            || crate::diagram::settled_words(&u.talk_text, crate::diagram::LONG_WORDS_FREE).is_some();
         let late_talk = u.talk_taken;
         if t.text != u.talk_text {
             u.talk_text = t.text.clone();
@@ -3723,6 +3724,12 @@ mod tests {
         let o = e.on_transcript(5000.0, &tr(1, "Draw a square and then a circle.", true, Some(4500.0), 5000.0));
         assert!(requests(&o).is_empty(), "{o:?}");
         assert!(!e.addressed(1), "the rest still reaches the drawing as talk");
+        // the same without a pause: the drawing takes a part of long talk
+        let long = "draw a box for the app that sends every order to the gateway which checks it and stores it in";
+        assert_eq!(long.split(' ').count(), crate::diagram::LONG_WORDS_FREE);
+        e.on_transcript(20_000.0, &tr(2, long, false, None, 20_000.0));
+        let o = e.on_transcript(21_000.0, &tr(2, &format!("{long} the database."), true, Some(20_900.0), 21_000.0));
+        assert!(requests(&o).is_empty(), "{o:?}");
     }
 
     #[test]

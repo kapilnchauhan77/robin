@@ -262,7 +262,7 @@ Found when all fixes ran together.
 
 | Id | Severity | File | Issue | State |
 |---|---|---|---|---|
-| CARD-1 | high | `crates/robind/src/jobs.rs` | The unasked "The code map of X is ready | fixed |
+| CARD-1 | high | `crates/robind/src/jobs.rs` | The unasked "code map is ready" card replaces a card that waits for an answer, and ends that task | fixed |
 | REPAIR-1 | high | `crates/robind/src/hands.rs` | said_host() treats any single word the user said as a full site address when it equals the host with its dots removed | fixed |
 | SAFE-1 | high | `crates/robind/src/hands.rs` | An approved Press runs on whatever is selected now | fixed |
 | SAFE-2 | high | `crates/robind/src/safety.rs` | A plain Delete, Backspace or Forward Delete key never asks | fixed |
@@ -279,7 +279,7 @@ Found when all fixes ran together.
 | SAFE-4 | medium | `crates/robind/src/safety.rs` | OK, Yes, Confirm, Continue and similar buttons are judged only against the window title | fixed |
 | SAFE-5 | medium | `crates/robind/src/engine.rs` | A spoken "yes", "ok" or "sure" approves a card even if the user began saying it before the card appeared | fixed |
 | SAFE-6 | medium | `native/macos/Robin/Sources/Overlay.swift` | The Yes button on a choice card accepts a click from the moment it appears | fixed |
-| VOICE-1 | medium | `crates/robind/src/engine.rs` | New in this change | fixed |
+| VOICE-1 | medium | `crates/robind/src/engine.rs` | Room talk that starts with "and" or "then" plus a common verb starts a Hands task without the wake word | fixed |
 | VOICE-2 | medium | `crates/robind/src/main.rs` | `Brains::busy()` covers a task, Look, a demo and a lesson, but not drawing mode | fixed |
 | CARD-5 | low | `native/macos/Robin/Sources/App.swift` | After a robind restart the app says "I restarted | fixed |
 | CARD-6 | low | `native/macos/Robin/Sources/Presence.swift` | accept() overwrites whatever the mark shows with "Got it" and then forces `idle` after 1.8 s | fixed |
@@ -297,7 +297,7 @@ Found when all fixes ran together.
 | VOICE-3 | low | `crates/robind/src/engine.rs` | The new "open X and ..." handling covers only open plus a task verb | fixed |
 | VOICE-4 | low | `crates/robind/src/engine.rs` | Plain ways to ask for quiet are not in `voice_cmd`, so outside a tour and when Robin is not speaking they fall through to Look, which captures the screen and asks the model | fixed |
 | VOICE-5 | low | `crates/robind/src/teach.rs` | Robin calls the feature a tour, but the stop list knows only lesson, teaching, quiz and interview | fixed |
-| VOICE-6 | low | `crates/robind/src/engine.rs` | New mismatch | fixed |
+| VOICE-6 | low | `crates/robind/src/engine.rs` | "Quit" does not accept loose app names, and says "No app called ..." | fixed |
 | VOICE-7 | low | `crates/robind/src/engine.rs` | While a lesson is paused, tasks and the help card are both gated on teach Idle, and nothing says that a paused lesson is the reason | fixed |
 | VOICE-8 | low | `crates/robind/src/engine.rs` | Explicit stop phrases that have nothing to stop are not handled anywhere and fall through to Look, which captures the screen and calls the model | fixed |
 
@@ -307,11 +307,11 @@ From a meeting where Robin drew one shape in 104 seconds and could not point.
 
 | Id | Severity | File | Issue | State |
 |---|---|---|---|---|
-| DB1 | high | `crates/robind/src/engine.rs` | Pointing waits for the final transcript, so it does nothing while the utterance stays open | open |
-| DR1 | high | `crates/robind/src/engine.rs` | An order to Robin inside one long utterance is lost: it needs a final, and the wake word must be in the first or last sentence | open |
-| DR3 | high | `crates/robind/src/diagram/trigger.rs` | "Robin, start a diagram" followed directly by the explanation starts nothing | open |
-| DT1 | high | `crates/robind/src/diagram/mod.rs` | An utterance that opens with "Robin, ..." (or follows a bare "Robin.") draws nothing while it stays open, and all its words are lost if no final comes | open |
-| DT2 | high | `crates/robind/src/diagram/mod.rs` | "Robin, highlight the gateway" said in the middle of an open utterance is never obeyed and goes to the model as talk | open |
+| DB1 | high | `crates/robind/src/engine.rs` | Pointing waits for the final transcript, so it does nothing while the utterance stays open | fixed |
+| DR1 | high | `crates/robind/src/engine.rs` | An order to Robin inside one long utterance is lost: it needs a final, and the wake word must be in the first or last sentence | fixed |
+| DR3 | high | `crates/robind/src/diagram/trigger.rs` | "Robin, start a diagram" followed directly by the explanation starts nothing | fixed |
+| DT1 | high | `crates/robind/src/diagram/mod.rs` | An utterance that opens with "Robin, ..." (or follows a bare "Robin.") draws nothing while it stays open, and all its words are lost if no final comes | fixed |
+| DT2 | high | `crates/robind/src/diagram/mod.rs` | "Robin, highlight the gateway" said in the middle of an open utterance is never obeyed and goes to the model as talk | fixed |
 | DB2 | medium | `board/src/main.jsx` | On a large drawing, "point at X" leaves an off-screen shape off screen | fixed |
 | DB3 | medium | `crates/robind/src/engine.rs` | "Point at the login page" goes to Look although "Login Page" is a shape on the board | fixed |
 | DB4 | medium | `crates/robind/src/diagram/mod.rs` | An older model highlight that is still running overwrites a newer local pointing order | fixed |
@@ -321,15 +321,15 @@ From a meeting where Robin drew one shape in 104 seconds and could not point.
 | DR4 | medium | `crates/robind/src/engine.rs` | Shapes named "... Page", "... Screen", "... Menu" or "... Button" cannot be pointed at | fixed |
 | DR5 | medium | `crates/robind/src/engine.rs` | "Robin, show me the gateway" and "find the gateway" go to Look, not the board | fixed |
 | DR7 | medium | `crates/robind/src/diagram/trigger.rs` | "Robin, draw a box around the login button" or "draw attention to ..." opens a browser board | fixed |
-| DT3 | medium | `crates/robind/src/diagram/mod.rs` | New words are silently dropped when the recogniser shortens already taken text by more than 4 words | open |
-| DT4 | medium | `crates/robind/src/diagram/mod.rs` | Words taken from a partial are sent again when the final leaves them out and the next utterance repeats them | open |
+| DT3 | medium | `crates/robind/src/diagram/mod.rs` | New words are silently dropped when the recogniser shortens already taken text by more than 4 words | fixed |
+| DT4 | medium | `crates/robind/src/diagram/mod.rs` | Words taken from a partial are sent again when the final leaves them out and the next utterance repeats them | fixed |
 | DB7 | low | `board/src/main.jsx` | A pointing order can move the view while the user is dragging a shape or editing text | fixed |
 | DB8 | low | `crates/robind/src/diagram/mod.rs` | No automated test covers the daemon side of pointing | rejected on checking |
 | DR6 | low | `crates/robind/src/engine.rs` | One shared word with any label takes a "where is ..." screen question away from Look | rejected on checking |
 | DR8 | low | `crates/robind/src/engine.rs` | "Now point at the database" right after "Robin, point at the gateway" does nothing | fixed |
 | DR9 | low | `crates/robind/src/diagram/trigger.rs` | Talk about a colleague named Robin ("Robin started the board") now starts a drawing | rejected on checking |
-| DT5 | low | `crates/robind/src/diagram/mod.rs` | After a socket reconnect in the middle of an utterance, the whole utterance is sent to the model again | open |
-| DT6 | low | `crates/robind/src/diagram/mod.rs` | The audit's heard_words equals sent_words even when talk was lost, so it cannot show the loss it was added to detect | open |
+| DT5 | low | `crates/robind/src/diagram/mod.rs` | After a socket reconnect in the middle of an utterance, the whole utterance is sent to the model again | fixed |
+| DT6 | low | `crates/robind/src/diagram/mod.rs` | The audit's heard_words equals sent_words even when talk was lost, so it cannot show the loss it was added to detect | fixed |
 
 ## Final release review
 
@@ -352,3 +352,21 @@ The last round, on the merged release.
 | FB-7 | low | `crates/robind/src/engine.rs` | The list of things that can be stopped by name when they do not run (VOICE-8) leaves out the demo, guide, interview and job variants of "the ..." that other stop lists accept | fixed |
 | FC-2 | low | `crates/robind/src/history_build.rs` | history_build::tests::one_run_at_a_time is flaky | fixed |
 | FC-3 | low | `crates/robind/tests/reach_handover.rs` | task_started_on_the_phone_finishes_once_across_a_mac_reconnect is flaky, and the test is at fault | fixed |
+
+## Last review of the drawing
+
+Reviewed on `ff2da43`, after three fix rounds.
+
+| Id | Severity | File | Issue | State |
+|---|---|---|---|---|
+| LR-1 | high | `crates/robind/src/diagram/mod.rs` | When a model end is refused, the rest of the utterance being spoken is dropped | open |
+| LR-5 | high | `crates/robind/src/engine.rs` | A statement addressed to Robin in the middle of talk is refused and its words never reach the drawing | open |
+| LR-6 | high | `crates/robind/src/engine.rs` | "Robin, thanks, <statement>" followed by more talk loses the statement with no card | open |
+| LR-9 | high | `crates/robind/src/diagram/split.rs` | Talk after "so" or "for" in a pointing order is thrown away (new since f806244) | open |
+| LR-10 | low | `crates/robind/src/diagram/split.rs` | The tests accept the "so"/"for" loss, and the random-talk test cannot see any loss after an order | rejected on checking |
+| LR-11 | low | `crates/robind/src/diagram/split.rs` | "Make a diagram for the team" titles the drawing "the team", and the loosened Starts check would not notice | open |
+| LR-2 | low | `crates/robind/src/diagram/mod.rs` | An order said after an ending phrase is lost when both go to the model in one turn | open |
+| LR-3 | low | `crates/robind/src/diagram/mod.rs` | The drawing ends although the user is already saying "Robin, wait, ..." | open |
+| LR-4 | low | `crates/robind/src/diagram/phrase.rs` | A spoken end the model understood is refused because of an unrelated "don't", "not", "aren't" or "before" | open |
+| LR-7 | low | `crates/robind/src/diagram/split.rs` | An order after a comma in long talk is sent to the model twice, so "undo that" can undo two changes | open |
+| LR-8 | low | `crates/robind/src/attention.rs` | A "?" that arrives only in the final makes the rest of a "Robin is ..." sentence disappear | rejected on checking |

@@ -185,7 +185,7 @@ The riskiest assumption is the Skydive loop: conversation, then attention, then 
 | P6 Reach | Passed, with a stand-in phone | 21 Dec 10:15–10:18: a `robin-phone` task (TextEdit, 3 steps) ran on the Mac through the TLS relay on omarch-dev over Tailscale (pinned certificate). Kapil turned a second VPN on at 10:17:46, mid-task, and the task finished (`done 3`). The link did not need to redial, because the Tailscale path survived; redial and resume are covered by tests. Still missing: a real phone app, since the phone was the CLI stand-in on the Mac. `robin-pair` is the Mac-side pairing step. The mic crash on an audio device change found during the test is fixed (8e83bdf) |
 | Later | Windows, a plugin runtime if MCP proves too limited | Decided after P6 |
 
-## 7. Status and open work (22 Dec 2026)
+## 7. Status and open work (23 Dec 2026)
 
 This section keeps track of what is done, what is being built and what waits on someone, so nothing is lost between sessions. The code audit of 22 Dec, with every function, its bottleneck and its issues, is in [audit/](audit/README.md).
 
@@ -231,7 +231,7 @@ From the review of clarifying questions and teaching mode:
 From Kapil's live session:
 
 - [x] G1 "Open X" where X is not an app (a chat, a channel or a person) goes to Hands instead of being dropped
-- [x] G2 Robin always remembers whom Kapil talks to and when: name, app, first and last seen, never message text. It is stored in the ontology at `~/Robin/history/` (`interactions.jsonl` and `contacts.json`, readable by Kapil only), so "Prashant" means the Slack chat. When the name is ambiguous, Robin asks. "Robin, forget <name>" removes a person
+- [x] G2 Robin always remembers whom Kapil talks to and when: name, app, first and last seen, never message text. It is stored in the ontology at `~/Robin/history/` (`interactions.jsonl` and `contacts.json`, readable by Kapil only), so "Siddarth" means the Slack chat. When the name is ambiguous, Robin asks. "Robin, forget <name>" removes a person
 - [x] G3 "His chat" and "click on it" refer back to the last task
 - [x] G4 A wake word at the end ("…, Robin") and corrections ("no, it's right there") are heard
 - [x] G5 "Start teaching mode", "lesson on …", "explain … to me" and similar phrases start a lesson
@@ -254,6 +254,8 @@ From the final review of the F and G fixes:
 - [x] Re-run the stale 100x checks (`codex-no-tools`, `codex-lifecycle`, `brain-fallback`)
 - [x] Opus review of the fixes and the agent hub, at most 2 fix rounds
 - [x] Agent hub merged and its hooks installed
+- [ ] Fix or accept the open drawing problems, LR-1 to LR-7, LR-9 and LR-11 in [audit/ISSUES.md](audit/ISSUES.md). Four of them lose spoken words
+- [ ] Check in the running app: drawing in a live meeting, recovery after `robind` freezes or crashes, and Open at login
 - [ ] Kapil retries opening a chat by name, a lesson and an annotated question
 
 ### 7.5 Known open risks
@@ -261,3 +263,4 @@ From the final review of the F and G fixes:
 - Codex terra keeps two harmless tools (`list_agents`, `request_user_input`) that cannot be disabled
 - Room talk can still be mistaken for a command when it starts with the wake word
 - Phone tasks during a lesson are refused (F4), not queued
+- Colour, size, position and line style of a drawing cannot be changed by voice, and Robin does not say so

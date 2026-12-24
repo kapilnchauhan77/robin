@@ -92,6 +92,21 @@ impl Backend for ClaudeBackend {
     }
 }
 
+/// The user's own `claude`, looked for at each conversation: it may be installed while robind runs.
+struct InstalledClaude;
+
+impl Backend for InstalledClaude {
+    fn name(&self) -> &'static str {
+        "claude"
+    }
+    fn model(&self, asked: &str) -> String {
+        asked.to_string()
+    }
+    fn open(&self, model: &str, system: &str, effort: &str, warm: Option<&str>) -> LocalFut<'static, Result<Box<dyn Conversation>, String>> {
+        ClaudeBackend { claude: find_claude() }.open(model, system, effort, warm)
+    }
+}
+
 /// The warm Codex app-server.
 impl Backend for Codex {
     fn name(&self) -> &'static str {
@@ -138,17 +153,24 @@ pub fn fallback_note(from: &str, reason: &str, to: &str) -> String {
     format!("robind: brain {from} unavailable ({code}), using {to}")
 }
 
-/// Picks the backend for each conversation: the primary (Codex, or Claude for Hands) when it works, the other otherwise.
+/// Picks the backend for each conversation: the first AI (Codex, or Claude for Hands) when it works, the other
+/// otherwise. Which ones there are is looked at each time, so an AI installed while robind runs is used at once.
 #[derive(Clone)]
 pub struct Brain {
+    /// Codex when it is not the app-server below (tests).
     primary: Option<Rc<dyn Backend>>,
-    /// The Codex app-server itself, for the live diagram (it runs its own sessions).
-    codex: Option<Codex>,
-    fallback: Rc<dyn Backend>,
-    /// `claude` is installed.
-    claude_ok: bool,
-    /// Why the primary failed last (None while it works), so the log says it once per outage.
-    down: Rc<RefCell<Option<String>>>,
+    /// The Codex app-server, which the live diagram uses too (it runs its own sessions). Every clone shares it, so one
+    /// that starts later is there for all.
+    codex: Rc<RefCell<Option<Codex>>>,
+    /// The model and effort of Codex when the user picked it ([`Brain::look`]).
+    codex_pick: Option<Rc<(String, String)>>,
+    claude: Rc<dyn Backend>,
+    /// `claude` is installed. `None`: looked up each time.
+    claude_ok: Option<bool>,
+    /// Hands: Claude is asked before Codex when both are there.
+    claude_first: bool,
+    /// The first AI and why it failed last (None while it works), so the log says it once per outage.
+    down: Rc<RefCell<Option<(&'static str, String)>>>,
     faults: Faults,
 }
 
@@ -186,14 +208,15 @@ thread_local! {
 
 impl Brain {
     pub fn new(primary: Option<Rc<dyn Backend>>, claude: Rc<dyn Backend>, claude_ok: bool) -> Brain {
-        Brain { primary, codex: None, fallback: claude, claude_ok, down: Rc::default(), faults: Faults::default() }
+        Brain {
+            primary, codex: Rc::default(), codex_pick: None, claude, claude_ok: Some(claude_ok), claude_first: false,
+            down: Rc::default(), faults: Faults::default(),
+        }
     }
 
     /// Claude only (tests, evals that ask for it, and the default before `install`).
     pub fn claude_only() -> Brain {
-        let claude = find_claude();
-        let ok = claude.is_some();
-        Brain::new(None, Rc::new(ClaudeBackend { claude }), ok)
+        Brain { claude_ok: None, ..Brain::new(None, Rc::new(InstalledClaude), false) }
     }
 
     /// The brain of the AI the user picked (`Settings::brain`), with `ROBIN_CODEX_MODEL` and `ROBIN_CODEX_EFFORT`.
@@ -205,41 +228,65 @@ impl Brain {
             return b;
         }
         let env = |k: &str, d: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| d.into());
-        let (model, effort) = (env("ROBIN_CODEX_MODEL", codex::DEFAULT_MODEL), env("ROBIN_CODEX_EFFORT", codex::DEFAULT_EFFORT));
-        match (codex::find_codex(), codex::robin_home()) {
-            (Some(bin), Ok(home)) => {
-                let c = Codex::new(codex::launcher(bin, home.clone()), home, &model, &effort);
-                c.warm();
-                eprintln!("robind: brain codex {model} effort {effort}, warm app-server starting");
-                b = b.with_codex(c);
-            }
-            (None, _) => eprintln!("{}", fallback_note("codex", "codex_missing", "claude")),
-            (_, Err(_)) => {
-                b.faults.note::<()>("codex", true, &Err("codex_home".into()));
-                eprintln!("{}", fallback_note("codex", "codex_home", "claude"))
-            }
+        b.codex_pick = Some(Rc::new((env("ROBIN_CODEX_MODEL", codex::DEFAULT_MODEL), env("ROBIN_CODEX_EFFORT", codex::DEFAULT_EFFORT))));
+        b.look();
+        if b.codex.borrow().is_none() && b.fault(Ai::Codex).is_none() {
+            eprintln!("{}", fallback_note("codex", "codex_missing", "claude"));
         }
         b
     }
 
-    /// Codex first, and told whether Claude can take over a slow turn.
-    fn with_codex(mut self, c: Codex) -> Brain {
-        c.set_fallback(self.claude_ok);
-        self.codex = Some(c.clone());
-        self.primary = Some(Rc::new(c));
-        self
+    /// Starts Codex when the user picked it and it was not installed until now, and tells it whether Claude can take over
+    /// a slow turn. Needs a runtime.
+    pub fn look(&self) {
+        let Some(pick) = &self.codex_pick else { return };
+        let missing = self.codex.borrow().is_none();
+        if let Some(bin) = missing.then(codex::find_codex).flatten() {
+            let (model, effort) = &**pick;
+            match codex::robin_home() {
+                Ok(home) => {
+                    let c = Codex::new(codex::launcher(bin, home.clone()), home, model, effort);
+                    c.warm();
+                    eprintln!("robind: brain codex {model} effort {effort}, warm app-server starting");
+                    self.faults.0.borrow_mut().remove("codex");
+                    *self.codex.borrow_mut() = Some(c);
+                }
+                Err(_) if self.fault(Ai::Codex).is_none() => {
+                    self.faults.note::<()>("codex", true, &Err("codex_home".into()));
+                    eprintln!("{}", fallback_note("codex", "codex_home", "claude"));
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some(c) = &*self.codex.borrow() {
+            c.set_fallback(self.claude_ok());
+        }
+    }
+
+    fn claude_ok(&self) -> bool {
+        self.claude_ok.unwrap_or_else(|| find_claude().is_some())
+    }
+
+    /// The AI that is asked first, if there are two, and the one after it.
+    fn ais(&self) -> (Option<Rc<dyn Backend>>, Rc<dyn Backend>) {
+        let codex = self.primary.clone().or_else(|| self.codex().map(|c| Rc::new(c) as Rc<dyn Backend>));
+        match codex {
+            Some(c) if self.claude_first && self.claude_ok() => (Some(self.claude.clone()), c),
+            codex => (codex, self.claude.clone()),
+        }
     }
 
     /// The brain Hands uses. On Claude (`claude` true) its conversations open on `claude -p`, and on Codex only when
-    /// that fails (signed out, at its limit). When `claude` is not installed, or this brain has no Codex to differ
-    /// from, Hands keeps this brain.
+    /// that fails (signed out, at its limit). While `claude` is not installed, or this brain has no Codex to differ
+    /// from, Hands asks like this brain.
     pub fn for_hands(&self, claude: bool) -> Brain {
-        let Some(codex) = self.primary.clone().filter(|_| claude) else { return self.clone() };
-        if !self.claude_ok {
-            eprintln!("robind: hands claude unavailable (no_claude), using codex");
+        if !claude {
             return self.clone();
         }
-        Brain { primary: Some(self.fallback.clone()), codex: None, fallback: codex, claude_ok: true, down: Rc::default(), faults: self.faults.clone() }
+        if self.ais().0.is_some() && !self.claude_ok() {
+            eprintln!("robind: hands claude unavailable (no_claude), using codex");
+        }
+        Brain { claude_first: true, down: Rc::default(), ..self.clone() }
     }
 
     /// Makes this the brain every `Pool` and `Session::open` on this thread uses.
@@ -253,95 +300,108 @@ impl Brain {
 
     /// A model can be asked at all.
     pub fn available(&self) -> bool {
-        self.primary.is_some() || self.claude_ok
+        self.look();
+        self.ais().0.is_some() || self.claude_ok()
     }
 
     pub fn codex(&self) -> Option<Codex> {
-        self.codex.clone()
+        self.codex.borrow().clone()
     }
 
     /// The backend and model the next conversation will use, for audit records.
     pub fn active(&self, asked: &str) -> (&'static str, String) {
-        match &self.primary {
-            Some(p) if self.down.borrow().is_none() => (p.name(), p.model(asked)),
-            _ => (self.fallback.name(), self.fallback.model(asked)),
-        }
+        let (first, then) = self.ais();
+        let down = self.down.borrow().as_ref().map(|d| d.0);
+        let ai = first.filter(|p| down != Some(p.name())).unwrap_or(then);
+        (ai.name(), ai.model(asked))
     }
 
     /// The AIs a question can go to, in the order they are tried.
     pub fn order(&self) -> Vec<&'static str> {
-        self.primary.iter().map(|p| p.name()).chain([self.fallback.name()]).collect()
+        let (first, then) = self.ais();
+        first.iter().map(|p| p.name()).chain([then.name()]).collect()
+    }
+
+    /// Claude answers what Codex can't, also while Codex is not installed.
+    pub fn falls_back(&self) -> bool {
+        self.codex_pick.is_some() || self.ais().0.is_some()
     }
 
     /// Why the last request to this AI failed, as a code. None when it worked or nothing was asked.
     pub fn fault(&self, ai: Ai) -> Option<String> {
-        let codex = self.codex.as_ref().filter(|_| ai == Ai::Codex).and_then(Codex::fault);
+        let codex = self.codex().filter(|_| ai == Ai::Codex).and_then(|c| c.fault());
         codex.or_else(|| self.faults.0.borrow().get(ai.name()).map(|f| f.code.clone()))
     }
 
     /// The user signed in to this AI: its last failure is forgotten, and Codex starts again at once.
     pub fn signed_in(&self, ai: Ai) {
         self.faults.0.borrow_mut().remove(ai.name());
-        if let Some(c) = self.codex.as_ref().filter(|_| ai == Ai::Codex) {
+        if let Some(c) = self.codex().filter(|_| ai == Ai::Codex) {
             c.signed_in();
         }
     }
 
-    fn primary_name(&self) -> &'static str {
-        self.primary.as_ref().map_or("codex", |p| p.name())
-    }
-
-    fn primary_failed(&self, reason: &str) {
+    /// The AI asked first failed with `reason`, and `then` is asked.
+    fn failed(&self, first: &'static str, reason: &str, then: &'static str) {
         let mut d = self.down.borrow_mut();
-        if d.as_deref() != Some(reason) {
-            eprintln!("{}", fallback_note(self.primary_name(), reason, self.fallback.name()));
-            *d = Some(reason.to_string());
+        if d.as_ref().is_none_or(|d| d.0 != first || d.1 != reason) {
+            eprintln!("{}", fallback_note(first, reason, then));
+            *d = Some((first, reason.to_string()));
         }
     }
 
-    fn primary_ok(&self) {
+    /// The AI asked first answered.
+    fn works(&self, first: &'static str) {
         if self.down.borrow_mut().take().is_some() {
-            eprintln!("robind: brain {} back", self.primary_name());
+            eprintln!("robind: brain {first} back");
         }
     }
 
-    /// A conversation on the fallback after the primary failed with `why`. When the fallback fails with nothing the
-    /// user can fix (it is not installed, say), the primary's limit, sign-in or missing network stays the reason.
-    async fn open_fallback(&self, model: &str, system: &str, effort: &str, warm: Option<&str>, why: Option<&str>) -> Result<Box<dyn Conversation>, String> {
+    /// A conversation on `then` after the first AI failed with `why`. When this one fails with nothing the user can fix
+    /// (it is not installed, say), the first one's limit, sign-in or missing network stays the reason.
+    async fn open_fallback(&self, then: &Rc<dyn Backend>, model: &str, system: &str, effort: &str, warm: Option<&str>, why: Option<&str>) -> Result<Box<dyn Conversation>, String> {
         let fixable = |c: &str| ["_limit", "_signed_out", "_offline"].iter().any(|k| c.ends_with(k));
-        let r = self.fallback.open(model, system, effort, warm).await;
-        self.faults.note(self.fallback.name(), true, &r);
+        let r = then.open(model, system, effort, warm).await;
+        // A program that is not there did not fail: once it is installed, nothing is known against it.
+        if !matches!(&r, Err(e) if e == "no_claude" && !self.claude_ok()) {
+            self.faults.note(then.name(), true, &r);
+        }
         r.map_err(|e| match why {
             Some(w) if fixable(w) && !fixable(&e) => w.to_string(),
             _ => e,
         })
     }
 
-    /// A new conversation: the primary's when it opens, the fallback's otherwise.
+    /// A new conversation: the first AI's when it opens, the other's otherwise.
     pub async fn open(&self, model: &str, system: &str, effort: &str, warm: Option<&str>) -> Result<Session, String> {
+        self.look();
+        let (first, then) = self.ais();
         let mut why = None;
-        if let Some(p) = &self.primary {
+        if let Some(p) = first {
             let r = p.open(model, system, effort, warm).await;
             self.faults.note(p.name(), true, &r);
             match r {
                 Ok(conv) => {
-                    let retry = Retry { brain: self.clone(), model: model.into(), system: system.into(), effort: effort.into() };
-                    return Ok(Session { conv, backend: p.name(), turns: 0, retry: Some(retry), faults: self.faults.clone() });
+                    let backend = p.name();
+                    let retry = Retry { brain: self.clone(), first: p, then, model: model.into(), system: system.into(), effort: effort.into() };
+                    return Ok(Session { conv, backend, turns: 0, retry: Some(retry), faults: self.faults.clone() });
                 }
                 Err(e) => {
-                    self.primary_failed(&e);
+                    self.failed(p.name(), &e, then.name());
                     why = Some(e);
                 }
             }
         }
-        let conv = self.open_fallback(model, system, effort, warm, why.as_deref()).await?;
-        Ok(Session { conv, backend: self.fallback.name(), turns: 0, retry: None, faults: self.faults.clone() })
+        let conv = self.open_fallback(&then, model, system, effort, warm, why.as_deref()).await?;
+        Ok(Session { conv, backend: then.name(), turns: 0, retry: None, faults: self.faults.clone() })
     }
 }
 
 /// What a primary conversation needs to start again on the fallback.
 struct Retry {
     brain: Brain,
+    first: Rc<dyn Backend>,
+    then: Rc<dyn Backend>,
     model: String,
     system: String,
     effort: String,
@@ -381,27 +441,25 @@ impl Session {
         let Some(retry) = self.retry.as_ref() else { return r };
         match r {
             Ok(t) => {
-                retry.brain.primary_ok();
+                retry.brain.works(retry.first.name());
                 Ok(t)
             }
             Err(e) if first => {
                 let rt = self.retry.take().expect("checked");
                 // The server refused the request (an idle thread it unloaded): once more on a fresh primary thread.
                 if e == "codex_error" {
-                    if let Some(p) = rt.brain.primary.clone() {
-                        if let Ok(mut conv) = p.open(&rt.model, &rt.system, &rt.effort, None).await {
-                            if let Ok(t) = conv.turn(content.clone(), &mut on).await {
-                                self.conv = conv;
-                                let r = Ok(t);
-                                self.faults.note(self.backend, false, &r);
-                                return r;
-                            }
+                    if let Ok(mut conv) = rt.first.open(&rt.model, &rt.system, &rt.effort, None).await {
+                        if let Ok(t) = conv.turn(content.clone(), &mut on).await {
+                            self.conv = conv;
+                            let r = Ok(t);
+                            self.faults.note(self.backend, false, &r);
+                            return r;
                         }
                     }
                 }
-                rt.brain.primary_failed(&e);
-                self.conv = rt.brain.open_fallback(&rt.model, &rt.system, &rt.effort, None, Some(&e)).await?;
-                self.backend = rt.brain.fallback.name();
+                rt.brain.failed(rt.first.name(), &e, rt.then.name());
+                self.conv = rt.brain.open_fallback(&rt.then, &rt.model, &rt.system, &rt.effort, None, Some(&e)).await?;
+                self.backend = rt.then.name();
                 let r = self.conv.turn(content, &mut on).await;
                 self.faults.note(self.backend, false, &r);
                 r
@@ -766,6 +824,14 @@ mod tests {
     }
 
     #[test]
+    fn hands_ask_claude_first_once_it_is_installed() {
+        let mut hands = Brain::new(Some(fake("codex", false, 0)), fake("claude", false, 0), false).for_hands(true);
+        assert_eq!(hands.order(), ["codex", "claude"]);
+        hands.claude_ok = Some(true);
+        assert_eq!(hands.order(), ["claude", "codex"]);
+    }
+
+    #[test]
     fn codex_is_the_default_and_claude_is_chosen_by_name() {
         assert!(codex_selected(None));
         assert!(codex_selected(Some("codex")));
@@ -1017,7 +1083,9 @@ mod tests {
             let f = codex::fake::Fake::new();
             let c = Codex::with_backoff(f.launch(), PathBuf::from("/tmp"), "m", "low", Duration::from_secs(1));
             let claude: Rc<dyn Backend> = if claude_ok { fake("claude", false, 0) } else { Rc::new(ClaudeBackend { claude: None }) };
-            let b = Brain::new(None, claude, claude_ok).with_codex(c);
+            let b = Brain::new(None, claude, claude_ok);
+            c.set_fallback(claude_ok);
+            *b.codex.borrow_mut() = Some(c);
             let mut s = b.open("haiku", "sys", "low", None).await.unwrap();
             let r = tokio::time::timeout(Duration::from_secs(20), s.turn(text("stall"), |_| {})).await;
             assert_eq!(r.ok(), claude_ok.then(|| Ok("claude:stall".to_string())), "without Claude only the caller's timeout ends it");

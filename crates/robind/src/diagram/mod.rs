@@ -89,6 +89,8 @@ fn now_ms() -> f64 {
 
 pub enum DgIn {
     Cmd(DiagramCmd),
+    /// The AIs there are now, before a start: one may have been installed since robind started.
+    Ais { claude: Option<PathBuf>, codex: Option<crate::codex::Codex> },
     /// Every transcript message. `robin`: the engine acted on this utterance (a normal Robin command).
     Transcript { t: Transcript, robin: bool },
     /// Said to Robin while drawing, not a command: the model does exactly this ("add a box called Payments").
@@ -1368,7 +1370,9 @@ impl Ctl {
 
     async fn spawn_session(&mut self, first: &str, seed_rev: u64) -> Option<Slot> {
         self.next_sid += 1;
-        let codex = self.cfg.codex.clone().filter(|c| c.is_up() && now_ms() >= self.codex_off_until);
+        // Without Claude, a Codex that starts for the first time is waited for.
+        let starting = |c: &crate::codex::Codex| self.cfg.claude.is_none() && c.fault().is_none();
+        let codex = self.cfg.codex.clone().filter(|c| (c.is_up() || starting(c)) && now_ms() >= self.codex_off_until);
         let spawned = match codex {
             Some(c) => Ok(Session::spawn_codex(self.next_sid, c, self.sess_tx.clone())),
             None => {
@@ -1500,6 +1504,10 @@ impl Ctl {
         }
         match m {
             DgIn::Cmd(DiagramCmd::Start { topic }) => self.start(topic).await,
+            DgIn::Ais { claude, codex } => {
+                self.cfg.claude = self.cfg.claude.take().or(claude);
+                self.cfg.codex = self.cfg.codex.take().or(codex);
+            }
             DgIn::Cmd(DiagramCmd::Stop) => self.ask_stop().await,
             DgIn::Cmd(DiagramCmd::Clear) => self.clear_board(),
             DgIn::Reset => self.reset().await,
@@ -2925,6 +2933,21 @@ mod tests {
         c.spare_at = Some(0.0);
         c.tick().await;
         assert_eq!(c.spare.as_ref().unwrap().s.id, next, "a good one stays");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_ai_installed_since_robind_started_draws() {
+        let f = crate::codex::fake::Fake::new();
+        let (mut c, _seen, mut events, dir) = codex_ctl(&f).await;
+        c.cfg.codex = None;
+        c.start(Some("the checkout flow".into())).await;
+        assert!(c.st.is_none(), "there is no AI to draw with");
+        // Robin starts it for this drawing: its app-server is not up yet.
+        let codex = crate::codex::Codex::with_backoff(f.launch(), dir.clone(), "m", "low", Duration::from_millis(40));
+        c.take(DgIn::Ais { claude: None, codex: Some(codex) }).await;
+        c.start(Some("the checkout flow".into())).await;
+        until(&mut c, &mut events, |c| c.st.as_ref().unwrap().turn.is_some()).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 

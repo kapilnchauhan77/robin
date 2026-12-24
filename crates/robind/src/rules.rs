@@ -490,9 +490,9 @@ impl<T: Send + Sync + 'static> Live<T> {
         };
         match read {
             Ok((value, rev)) => {
-                // A file that could not be used and is as before again counts as new: what was changed meanwhile without
-                // it ("Robin, quiet") gives way to it.
-                let same = last.1.state == FileStatus::Ok && last.1.rev == rev;
+                // A file that could not be used and is as before again counts as new, and so does one written again with
+                // the same text: what was changed meanwhile without it ("Robin, quiet") gives way to it.
+                let same = last.1.state == FileStatus::Ok && last.1.rev == rev && last.0 == stamp;
                 *last = (stamp, FileState { state: FileStatus::Ok, in_use: InUse::File, rev });
                 if !same {
                     *self.cur.write().unwrap() = Arc::new(value);

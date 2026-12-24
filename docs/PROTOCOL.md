@@ -91,7 +91,7 @@ App to daemon:
 
 | type | fields | meaning |
 |---|---|---|
-| `settings_watch` | `id`, `on` (bool) | `true`: answer with `settings_state` at once, check both sign-ins unless the last check is under 10 s old, and send `settings_state` again after each change until `false` or the connection ends. `false`: stop, no answer |
+| `settings_watch` | `id`, `on` (bool) | `true`: answer with `settings_state` at once, check both sign-ins unless the last check is under 10 s old or a sign-in of that AI runs, and send `settings_state` again after each change until `false` or the connection ends. `false`: stop, no answer |
 | `settings_reload` | `id` | read settings.json, rules.md, me.md and mcp.json now, apply them, then answer with `settings_state` |
 | `rule_check` | `id`, `text` | what robind makes of one rule line. Answered with `rule_checked` |
 | `ai_sign_in` | `id`, `ai` (`codex` or `claude`) | run that AI's own sign-in. Answered with `settings_done` when it ends. It stops when the connection ends |

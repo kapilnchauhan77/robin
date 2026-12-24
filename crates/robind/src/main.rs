@@ -424,7 +424,7 @@ impl Brains {
             let last = brain.fault(ai).map_or(AiStatus::Ready, |code| AiStatus::of_error(&code));
             if !installed {
                 AiStatus::NotInstalled
-            } else if self.sign_in.as_ref().is_some_and(|s| s.ai == ai) {
+            } else if self.signing_in(ai) {
                 AiStatus::SigningIn
             } else {
                 check.min(last)
@@ -456,10 +456,15 @@ impl Brains {
         n
     }
 
+    /// A sign-in ends with a check of its own, and a newer one would make that answer an old one.
+    fn signing_in(&self, ai: Ai) -> bool {
+        self.sign_in.as_ref().is_some_and(|s| s.ai == ai)
+    }
+
     /// The settings window opened: how both AIs are signed in, unless that was asked a moment ago.
     fn check_accounts(&mut self, now: f64) {
         for ai in [Ai::Codex, Ai::Claude] {
-            if now - self.checked(ai).at >= CHECK_AGAIN_MS {
+            if now - self.checked(ai).at >= CHECK_AGAIN_MS && !self.signing_in(ai) {
                 self.check_account(now, ai, sign_in::CHECK_LIMIT);
             }
         }
@@ -469,8 +474,9 @@ impl Brains {
     /// time it opens.
     fn check_installed(&mut self, now: f64) {
         for ai in [Ai::Codex, Ai::Claude] {
+            let signing_in = self.signing_in(ai);
             let c = self.checked(ai);
-            if c.state == AiStatus::NotInstalled && now - c.at >= CHECK_AGAIN_MS && sign_in::program(ai).0.is_some() {
+            if c.state == AiStatus::NotInstalled && now - c.at >= CHECK_AGAIN_MS && !signing_in && sign_in::program(ai).0.is_some() {
                 self.check_account(now, ai, sign_in::CHECK_LIMIT);
             }
         }

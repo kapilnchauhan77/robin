@@ -707,13 +707,17 @@ fn a_robind_that_was_killed_leaves_no_agent_at_work_once_the_next_one_runs() {
 fn a_sign_in_that_a_slow_check_confirms_worked() {
     let dir = temp_dir();
     // The check is quick until the sign-in made an account.
-    program(&dir.join("codex"), &FAKE_CODEX.replace("if [ -e \"$HOME/account\" ]; then echo", "if [ -e \"$HOME/account\" ]; then sleep 7; echo"));
+    program(&dir.join("codex"), &FAKE_CODEX.replace("if [ -e \"$HOME/account\" ]; then echo", "if [ -e \"$HOME/account\" ]; then sleep 13; echo"));
     std::fs::write(dir.join("finish"), "").unwrap();
     let child = robind(&dir).arg("--audit").arg(dir.join("audit.jsonl")).spawn().unwrap();
     let d = Daemon { child, dir };
     let mut s = connect(&d.dir.join("r.sock"));
     send(&mut s, serde_json::json!({"type":"ai_sign_in","id":1,"ai":"codex"}));
+    // The window opens again during that check, later than it uses a check for.
+    std::thread::sleep(Duration::from_millis(10_800));
+    send(&mut s, serde_json::json!({"type":"settings_watch","id":2,"on":true}));
     assert_eq!(done(&mut s, 1), DONE);
+    state_when(&mut s, "Codex is ready", |m| codex_is(m, "ready"));
 }
 
 #[test]

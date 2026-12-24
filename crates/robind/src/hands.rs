@@ -4937,6 +4937,23 @@ mod tests {
     }
 
     #[test]
+    fn the_bar_does_not_end_the_wait_after_going_to_another_app() {
+        for (front, waits) in [("Safari", true), ("Mail", false)] {
+            let mut h = hands();
+            h.set_front_app(0.0, Some("Mail".into()));
+            let j = started(&mut h, 0.0);
+            let (id, _) = act(&h.on_model_done(100.0, &j.id, j.attempt, Ok(TYPE_USER.into()))).unwrap();
+            h.on_user_input(1000.0, "pointer", None);
+            h.set_front_app(1100.0, Some(front.into()));
+            h.on_bar(1200.0, true);
+            h.on_bar(1300.0, false);
+            h.on_act_result(4000.0, &id, true, None, None);
+            assert_eq!(h.mode() == Mode::Paused, waits, "{front}");
+            assert_eq!(h.tick(60_000.0).is_empty(), waits, "{front}");
+        }
+    }
+
+    #[test]
     fn again_starts_the_last_task_with_all_its_words_and_what_was_dropped() {
         let mut h = hands();
         assert!(h.again().is_none());

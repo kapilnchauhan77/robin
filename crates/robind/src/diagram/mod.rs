@@ -3786,6 +3786,11 @@ mod tests {
     async fn a_turn_that_broke_after_it_drew_undoes_nothing_twice() {
         const TALK: (&str, bool) = ("The gateway calls the ledger.", false);
         let undo = ("undo that", true);
+        // The next session: a CLI that only reads. `cat` alone refuses the options and ends.
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("claude");
+        std::fs::write(&cli, "#!/bin/sh\nexec /bin/cat >/dev/null\n").unwrap();
+        std::fs::set_permissions(&cli, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         for (said, drew, want) in [
             (vec![undo, ("add a cache", true)], true, vec!["add a cache"]),
             (vec![undo, ("add a cache", true)], false, vec!["undo that", "add a cache"]),
@@ -3798,7 +3803,7 @@ mod tests {
             (vec![("Robin from support sends more of them back.", false)], true, vec!["Robin from support sends more of them back."]),
         ] {
             let (mut c, mut seen) = asked(said.iter().map(|(t, request)| piece(t, *request)).collect());
-            c.cfg.claude = Some("/bin/cat".into());
+            c.cfg.claude = Some(cli.clone());
             if drew {
                 c.on_session(1, Event::Delta(format!("{}\n", r#"{"node":{"id":"a","label":"Ledger"}}"#))).await;
             }

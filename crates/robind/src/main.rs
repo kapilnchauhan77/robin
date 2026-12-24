@@ -458,11 +458,13 @@ impl Brains {
         // An older check that answers late says nothing new.
         let was = (c.n == n).then(|| std::mem::replace(&mut c.state, account.into()));
         let ended = self.sign_in.take_if(|s| s.ai == ai && s.ended.is_some_and(|e| e.1 == n));
-        // Also a sign-in outside Robin, in Terminal: an earlier check or the last request found no account. At most one
-        // new start per check, and a check runs only for the user, so an account that is refused again starts no loop.
+        // Also a sign-in outside Robin, in Terminal: an earlier check or the last request found no account. While Robin's
+        // copy is out of sync the user's own Codex has an account all along, so only a new start can tell
+        // (`codex::link_auth`). At most one new start per check, and a check runs only for the user, so an account that is
+        // refused again starts no loop.
         let no_account = |s: AiStatus| matches!(s, AiStatus::SignedOut | AiStatus::ApiKey);
         let brain = Brain::current();
-        let outside = was.is_some_and(|s| no_account(s) || brain.fault(ai).is_some_and(|code| no_account(AiStatus::of_error(&code))));
+        let outside = was.is_some_and(|s| no_account(s) || brain.fault(ai).is_some_and(|code| code == "codex_auth_split" || no_account(AiStatus::of_error(&code))));
         if account == Account::SignedIn && (ended.is_some() || outside) {
             brain.signed_in(ai);
         }
@@ -2471,7 +2473,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         b.look.set_context(rules_now, me_now);
         spawn_jobs(&mut b, &ev_tx);
         if client.is_some() && Brain::current().codex().is_some_and(|c| c.take_auth_split()) {
-            let text = "Robin\u{2019}s ChatGPT sign-in is out of sync. Run codex login, then delete auth.json in ~/Library/Caches/Robin/codex.";
+            let text = "Robin\u{2019}s ChatGPT sign-in is out of sync. Run codex login, then ask again.";
             flush(vec![Out::Send(robind::ipc::Outgoing::Card { text: text.into(), ttl_ms: 15_000, error: true })], &client, &mut audit, &mut b, &dg);
         }
         // A task, question or demo started: the monitor's card goes, so its "Show me" cannot replace that work.

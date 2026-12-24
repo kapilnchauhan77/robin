@@ -35,7 +35,7 @@ pub const ERR_NO_SCREEN: &str = "Allow Screen Recording in Robin’s settings, t
 /// Granted after launch: macOS shows this process the wallpaper only until it restarts.
 pub const ERR_RESTART: &str = "Screen Recording is on, but Robin sees only the desktop until it restarts. Say \u{201C}Robin, restart\u{201D}.";
 pub const ERR_CAPTURE: &str = "I couldn't capture the screen. If you just allowed Screen Recording, say \u{201C}Robin, restart\u{201D}.";
-pub const ERR_AX_DENIED: &str = "Robin needs Accessibility for that. Allow it in System Settings > Privacy & Security > Accessibility, then try again.";
+pub const ERR_AX_DENIED: &str = "Allow Accessibility in Robin’s settings, then try again.";
 pub const ERR_NO_DISPLAY: &str = "I can't find the display under the pointer. Try again.";
 pub const ERR_ENCODE: &str = "I couldn't read the screenshot. Try again.";
 pub const ERR_MODEL: &str = "I couldn't work that out. Try again.";

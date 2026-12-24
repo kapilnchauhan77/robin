@@ -175,7 +175,7 @@ enum Skills {
 
     // MARK: Calendar (EventKit)
 
-    private static let calendarOff = "Calendar access is off. Allow Robin in System Settings > Privacy & Security > Calendars (Full Access)."
+    private static let calendarOff = "Calendar access is off. Open Robin’s settings to allow it."
 
     /// Runs `body` once Robin has full calendar access, asking the first time.
     private static func withCalendar(_ done: @escaping SkillDone, _ body: @escaping @MainActor () -> Void) {

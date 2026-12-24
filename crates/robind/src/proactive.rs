@@ -343,6 +343,11 @@ impl Held {
         self.triggers.is_empty()
     }
 
+    /// Forgets what the user did, and keeps the clock times: those come from the user's own rules.
+    pub fn forget_activity(&mut self) {
+        self.triggers.retain(|t| t.kind == TriggerKind::Time);
+    }
+
     /// Keeps `trigger` until a card may show. A repeat of the same trigger replaces the older one. At most 16 are kept.
     pub fn hold(&mut self, trigger: Trigger) {
         self.triggers.retain(|t| t.pattern_key() != trigger.pattern_key() || t.name != trigger.name);

@@ -1607,8 +1607,7 @@ impl Drop for Group {
 /// The card's reason when Robin's hand-off Codex home cannot use the user's sign-in (`codex::link_auth` codes).
 pub fn auth_error(code: &str) -> String {
     if code == "codex_auth_split" {
-        // The card keeps 100 characters of a reason.
-        "Sign-in out of sync. Run codex login, then delete ~/Library/Caches/Robin/codex-handoff/auth.json".into()
+        "Sign-in out of sync. Run codex login, then ask again".into()
     } else {
         "cannot prepare Codex".into()
     }
@@ -2121,7 +2120,7 @@ mod tests {
         let o = a.on_scanned(1.0, scan_id(&o), vec![], None, Gate::default());
         let job = run_of(&a.on_choice(2.0, &card_id(&o), pick(0), FREE));
         let o = a.on_job_done(3.0, &job.id, Err(auth_error("codex_auth_split")), FREE);
-        assert!(card_text(&o).starts_with("ChatGPT (long-enough-question) did not answer (Sign-in out of sync. Run codex login, then delete ~/Library/Caches/Robin/codex-handoff/auth.json)."), "{}", card_text(&o));
+        assert!(card_text(&o).starts_with("ChatGPT (long-enough-question) did not answer (Sign-in out of sync. Run codex login, then ask again)."), "{}", card_text(&o));
         assert_eq!(auth_error("codex_home"), "cannot prepare Codex");
     }
 

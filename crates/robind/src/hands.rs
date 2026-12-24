@@ -3744,7 +3744,7 @@ mod tests {
         let o = h.on_screen(10.0, &Screen { ax_error: Some("denied".into()), ..screen(&cap(&o), vec![]) });
         assert!(h.take_jobs().is_empty(), "nothing goes to the model");
         assert_eq!(card(&o).as_deref(), Some(look::ERR_AX_DENIED));
-        assert!(look::ERR_AX_DENIED.contains("System Settings > Privacy & Security > Accessibility"));
+        assert!(look::ERR_AX_DENIED.contains("Robin’s settings"), "the button is there");
         assert_eq!(task_rec(&o).unwrap()["why"], "ax_denied");
         assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Card { error: false, .. })), "a plain card");
         // the field parses from the app's message

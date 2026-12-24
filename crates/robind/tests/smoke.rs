@@ -464,13 +464,13 @@ fn codex_is(m: &serde_json::Value, state: &str) -> bool {
     m["ai"]["codex"]["state"] == state
 }
 
-/// robind on that codex, signed out. `old`: there is an account already, which no longer works.
-fn with_codex(old: bool) -> (Daemon, UnixStream) {
+/// robind on that codex, with `files` written in this order.
+fn with_codex(files: &[(&str, &str)]) -> (Daemon, UnixStream) {
     use std::os::unix::fs::PermissionsExt;
     let dir = temp_dir();
-    if old {
-        std::fs::create_dir(dir.join(".codex")).unwrap();
-        std::fs::write(dir.join(".codex/auth.json"), "old").unwrap();
+    for (name, text) in files {
+        std::fs::create_dir_all(dir.join(name).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(name), text).unwrap();
     }
     std::fs::write(dir.join("codex"), CODEX_WITH_SERVER).unwrap();
     std::fs::set_permissions(dir.join("codex"), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -480,11 +480,12 @@ fn with_codex(old: bool) -> (Daemon, UnixStream) {
     (d, s)
 }
 
-/// Opens the window on a signed-out Codex, runs `sign_in` and waits for Codex to be ready without a question asked.
-fn codex_is_ready_after(old: bool, sign_in: impl FnOnce(&mut UnixStream, &Path)) {
-    let (d, mut s) = with_codex(old);
+/// Opens the window, waits for Codex to be in the state `first`, runs `sign_in` and waits for Codex to be ready without a
+/// question asked.
+fn codex_is_ready_after(files: &[(&str, &str)], first: &str, sign_in: impl FnOnce(&mut UnixStream, &Path)) {
+    let (d, mut s) = with_codex(files);
     send(&mut s, serde_json::json!({"type":"settings_watch","id":1,"on":true}));
-    state_when(&mut s, "Codex is signed out", |m| codex_is(m, "signed_out"));
+    state_when(&mut s, first, |m| codex_is(m, first));
     sign_in(&mut s, &d.dir);
     state_when(&mut s, "Codex is ready", |m| codex_is(m, "ready"));
 }
@@ -493,27 +494,39 @@ fn sign_in_in_terminal(dir: &Path) {
     assert!(Command::new(dir.join("codex")).arg("login").env("HOME", dir).status().unwrap().success());
 }
 
+/// An account that no longer works, and a copy that Codex left in Robin's own folder after it.
+const SPLIT: [(&str, &str); 2] = [(".codex/auth.json", "old"), ("Library/Caches/Robin/codex/auth.json", "copy")];
+
 #[test]
 fn after_a_sign_in_codex_answers_at_once() {
-    codex_is_ready_after(true, |s, _| {
-        send(s, serde_json::json!({"type":"ai_sign_in","id":2,"ai":"codex"}));
-        assert_eq!(done(s, 2), DONE);
-    });
+    for (files, first) in [(&SPLIT[..1], "signed_out"), (&SPLIT, "out_of_sync")] {
+        codex_is_ready_after(files, first, |s, _| {
+            send(s, serde_json::json!({"type":"ai_sign_in","id":2,"ai":"codex"}));
+            assert_eq!(done(s, 2), DONE);
+        });
+    }
 }
 
 #[test]
 fn a_sign_in_in_terminal_counts_once_the_window_asks_again() {
-    codex_is_ready_after(false, |s, dir| {
-        sign_in_in_terminal(dir);
-        // The window uses a check of the last ten seconds.
-        std::thread::sleep(Duration::from_millis(10_100));
-        send(s, serde_json::json!({"type":"settings_watch","id":2,"on":true}));
-    });
+    codex_is_ready_after(&[], "signed_out", sign_in_and_ask_again);
+}
+
+#[test]
+fn a_sign_in_in_terminal_ends_a_split_once_the_window_asks_again() {
+    codex_is_ready_after(&SPLIT, "out_of_sync", sign_in_and_ask_again);
+}
+
+fn sign_in_and_ask_again(s: &mut UnixStream, dir: &Path) {
+    sign_in_in_terminal(dir);
+    // The window uses a check of the last ten seconds.
+    std::thread::sleep(Duration::from_millis(10_100));
+    send(s, serde_json::json!({"type":"settings_watch","id":2,"on":true}));
 }
 
 #[test]
 fn a_sign_in_in_terminal_counts_when_the_window_opens_for_the_first_time() {
-    let (d, mut s) = with_codex(true);
+    let (d, mut s) = with_codex(&SPLIT[..1]);
     // robind's own start of Codex found no account. No window was open, so no check ever said so.
     let until = Instant::now() + Duration::from_secs(20);
     while !d.dir.join("refused").exists() {

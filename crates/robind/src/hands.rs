@@ -4023,6 +4023,21 @@ mod tests {
     }
 
     #[test]
+    fn a_never_send_rule_refuses_the_button_in_another_language() {
+        for (label, refused) in [("Senden", true), ("送信", true), ("Definitief indienen", true), ("Abbrechen", false)] {
+            let mut h = hands();
+            h.set_context(Arc::new(Rules::parse("## Never\n- send\n")), Arc::default());
+            let o = h.on_hook(0.0, &Hook::Start { utt: 1, goal: "press the button".into(), speech_end: None, trust: Default::default() });
+            let mut els = std_els();
+            els[0].label = label.into();
+            h.on_screen(10.0, &screen(&cap(&o), els));
+            let j = h.take_jobs().pop().unwrap();
+            let o = h.on_model_done(20.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"press","el":"e1"}}"#.into()));
+            assert_eq!((act(&o).is_none(), card(&o).as_deref() == Some(ERR_RULE)), (refused, refused), "{label}");
+        }
+    }
+
+    #[test]
     fn a_never_rule_about_email_stops_sending_in_mail() {
         let rules = Arc::new(Rules::parse("## Never\n- send email\n"));
         let mail = |els: Vec<Element>, c: &str| Screen { front_app: Some("Mail".into()), window_title: Some("Re: Q3".into()), ..screen(c, els) };

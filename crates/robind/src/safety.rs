@@ -3,6 +3,7 @@
 //! The daemon decides what needs the user's OK from the target element's label and role, the window title and
 //! where each text argument came from. The model's word never counts.
 use crate::apps::normalize;
+use crate::risk_words::{nameless, plain, said, Said};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Risk {
@@ -112,7 +113,7 @@ const RISK_WORDS: &[&str] = &[
     "reserve", "subscribe", "donate", "withdraw", "deactivate",
 ];
 /// Verbs that are as often a noun ("145 comments", "The Jungle Book"): see `noun_or_verb`.
-const NOUN_VERBS: &[&str] = &["comment", "merge", "book", "booking"];
+const NOUN_VERBS: &[&str] = &["comment", "merge", "book", "booking", "share", "sign"];
 /// After one of them at the start of a label: it is the noun.
 const NOUN_NEXT: &[&str] = &[
     "review", "reviews", "detail", "details", "club", "clubs", "list", "lists", "cover", "covers", "title", "titles", "summary", "store", "shop", "conflict",
@@ -137,7 +138,7 @@ const HARMLESS_LABELS: &[&str] = &[
     "sort order", "order history", "your orders", "blog posts", "reset zoom", "payment methods", "remove filter", "post title",
 ];
 /// A button that confirms whatever the window asks: consequential when the window title is.
-const CONFIRM_WORDS: &[&str] = &["ok", "yes", "confirm", "continue", "done", "allow", "agree", "accept", "proceed", "apply"];
+pub(crate) const CONFIRM_WORDS: &[&str] = &["ok", "yes", "confirm", "continue", "done", "allow", "agree", "accept", "proceed", "apply"];
 /// Roles that do nothing when pressed (pressing focuses them at most). Not text or an image: a web page's button may
 /// be only that.
 const PASSIVE_ROLES: &[&str] = &["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXScrollArea", "AXHeading", "AXSecureTextField"];
@@ -151,7 +152,7 @@ const NAME_FIELDS: &[&str] = &["finder", "reminders"];
 
 /// The words of a label or title: "Don\u{2019}t Save" is "dont save", "Delete/Remove" is "delete remove".
 fn risk_text(text: &str) -> String {
-    let t: String = text.chars().filter(|c| !matches!(c, '\'' | '\u{2019}')).map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+    let t: String = plain(text).chars().filter(|c| !matches!(c, '\'' | '\u{2019}')).map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
     normalize(&t)
 }
 
@@ -162,17 +163,26 @@ fn words_risky(text: &str) -> bool {
     has(RISK_WORDS) || has(&["confirm"]) && has(NOUN_VERBS) || RISK_PHRASES.iter().any(|p| padded.contains(&format!(" {p} ")))
 }
 
-/// A label or question that comments, merges or books: the word starts it ("Book now", not "Book reviews") or ends it
-/// ("Squash and merge", "Add comment"; "Review and book", not "The Jungle Book").
+/// "Sign in" and "Share price": they only open an account's page or name a thing. "Sign out" is in `RISK_PHRASES`.
+fn opens_only(word: &str, next: Option<&&str>) -> bool {
+    matches!((word, next), ("sign", Some(&("in" | "up" | "on" | "language"))) | ("share", Some(&("price" | "prices" | "options" | "settings"))))
+}
+
+/// A label or question that comments, merges or books: the word starts it ("Book now", not "Book reviews"), follows "and"
+/// ("Save & share with Dana") or ends it ("Squash and merge", "Add comment"; not "The Jungle Book").
 fn noun_or_verb(text: &str) -> bool {
-    let n = risk_text(text);
+    let n = risk_text(&plain(text).replace(['&', '/'], " and ").replace(" + ", " and "));
     let w: Vec<&str> = n.split_whitespace().collect();
+    let verb = |i: usize| (i == 0 || w[i - 1] == "and") && NOUN_VERBS.contains(&w[i]) && !opens_only(w[i], w.get(i + 1)) && w.get(i + 1).is_none_or(|next| !NOUN_NEXT.contains(next));
+    if (0..w.len()).any(verb) {
+        return true;
+    }
     match w[..] {
-        [] => false,
-        [one] => NOUN_VERBS.contains(&one),
-        [first, next, ..] if NOUN_VERBS.contains(&first) && !NOUN_NEXT.contains(&next) => true,
-        [.., before, "book"] => matches!(before, "to" | "and"),
+        // "Sign in to comment". "Dollar sign" and "market share" are nouns.
+        [first, next, ..] if opens_only(first, Some(&next)) => false,
+        [.., before, "book" | "sign" | "share"] => before == "to",
         [.., last] => NOUN_VERBS.contains(&last),
+        [] => false,
     }
 }
 
@@ -182,32 +192,37 @@ fn inflected(n: &str) -> Option<&'static str> {
     n.split_whitespace().find_map(|w| INFLECTED.iter().find(|(form, _, past)| *form == w && (ahead || !past)).map(|(_, verb, _)| *verb))
 }
 
+/// As `words_risky`, for the other languages. `question`: a title or text that a confirm button answers.
+fn foreign_risky(text: &str, question: bool) -> bool {
+    matches!(said(text, question), Some(Said::Risk(_) | Said::Mixed | Said::Final))
+}
+
 /// As `words_risky`, for the label of a control (never a window title).
 fn label_risky(label: &str) -> bool {
-    !HARMLESS_LABELS.contains(&risk_text(label).as_str()) && (words_risky(label) || noun_or_verb(label))
+    !HARMLESS_LABELS.contains(&risk_text(label).as_str()) && (words_risky(label) || noun_or_verb(label) || foreign_risky(label, false))
 }
 
 /// As `words_risky`, for the window a confirm button is in ("Book this flight?", not "Booking.com" or "The Jungle Book").
 fn title_risky(window: &str) -> bool {
-    words_risky(window) || noun_or_verb(window)
+    words_risky(window) || noun_or_verb(window) || foreign_risky(window, true)
 }
 
 /// Text on the screen that makes the confirm button beside it consequential ("Delete this repository?", "All files will
 /// be permanently deleted").
 pub fn asks(text: &str) -> bool {
     let n = risk_text(text).replace("in order to", " ");
-    words_risky(&n) || noun_or_verb(&n) || inflected(&n).is_some() || ["cannot be undone", "cant be undone", "can not be undone", "permanently"].iter().any(|p| n.contains(p))
+    words_risky(&n) || noun_or_verb(&n) || inflected(&n).is_some() || ["cannot be undone", "cant be undone", "can not be undone", "permanently"].iter().any(|p| n.contains(p)) || foreign_risky(text, true)
 }
 
-/// "OK", "Yes", "Confirm and continue".
+/// "OK", "Yes", "Confirm and continue", "Bestätigen".
 fn confirm_label(label: &str) -> bool {
-    let n = normalize(label);
-    n.split_whitespace().any(|w| CONFIRM_WORDS.contains(&w)) && n.split_whitespace().all(|w| w == "and" || CONFIRM_WORDS.contains(&w))
+    let n = normalize(&plain(label));
+    said(label, false) == Some(Said::Confirm) || n.split_whitespace().any(|w| CONFIRM_WORDS.contains(&w)) && n.split_whitespace().all(|w| w == "and" || CONFIRM_WORDS.contains(&w))
 }
 
 /// "Reply" posts what was typed on a web page, but only opens a draft in Mail.
 fn posts_reply(t: &Target) -> bool {
-    t.draft && normalize(t.label).split_whitespace().any(|w| w == "reply")
+    t.draft && (normalize(t.label).split_whitespace().any(|w| w == "reply") || said(t.label, false) == Some(Said::Reply))
 }
 
 /// Pressing this element sends, pays, deletes or confirms one of those.
@@ -215,8 +230,9 @@ pub fn consequential(t: &Target, window: &str) -> bool {
     if PASSIVE_ROLES.contains(&t.role) {
         return false;
     }
-    // A sheet or alert often has no title: then nothing says what its OK confirms.
-    label_risky(t.label) || posts_reply(t) || (confirm_label(t.label) && (window.trim().is_empty() || title_risky(window) || asks(t.near)))
+    // A sheet or alert often has no title: then nothing says what its OK confirms. In another language it always asks:
+    // the text beside it is read for the words of `risk_words` only.
+    label_risky(t.label) || posts_reply(t) || (confirm_label(t.label) && (said(t.label, false).is_some() || window.trim().is_empty() || title_risky(window) || asks(t.near)))
 }
 
 /// The class of what pressing this does (`send`, `delete`, `pay`), from the words that make it consequential, for the
@@ -227,7 +243,7 @@ pub fn press_class(t: &Target, window: &str) -> Option<&'static str> {
         return None;
     }
     let from = if label_risky(t.label) {
-        t.label
+        return class_of(t.label, false);
     } else if posts_reply(t) {
         return Some("send");
     } else if confirm_label(t.label) && title_risky(window) {
@@ -237,7 +253,7 @@ pub fn press_class(t: &Target, window: &str) -> Option<&'static str> {
     } else {
         return None;
     };
-    class_of(from)
+    class_of(from, true)
 }
 
 /// The class of keys that send or delete when pressed in `focused`.
@@ -248,7 +264,13 @@ pub fn key_class(keys: &str, focused: Option<Target>) -> Option<&'static str> {
     risky_keys(keys).then_some("send")
 }
 
-fn class_of(text: &str) -> Option<&'static str> {
+/// `question` as in `foreign_risky`.
+fn class_of(text: &str, question: bool) -> Option<&'static str> {
+    // First: "Post löschen" deletes.
+    let foreign = said(text, question);
+    if let Some(Said::Risk(class)) = foreign {
+        return Some(class);
+    }
     let n = risk_text(text);
     let padded = format!(" {n} ");
     for w in n.split_whitespace() {
@@ -270,7 +292,10 @@ fn class_of(text: &str) -> Option<&'static str> {
     if padded.contains(" accept invitation ") {
         return Some("send");
     }
-    inflected(&n).and_then(class_of)
+    let w: Vec<&str> = n.split_whitespace().collect();
+    let shares = |i: usize| w[i] == "share" || w[i] == "sign" && !matches!(w.get(i + 1), Some(&("in" | "up" | "on" | "out")));
+    let verb = inflected(&n).and_then(|verb| class_of(verb, false)).or_else(|| (0..w.len()).any(shares).then_some("send"));
+    verb.or((foreign == Some(Said::Final)).then_some("delete"))
 }
 
 /// L17: a search field or an address bar. Typing there and pressing Return needs no OK.
@@ -327,7 +352,7 @@ fn judge_return(focused: Option<Target>, window: &str, app: &str) -> Verdict {
     let local = app == "calculator"
         || matches!(role, "AXTextArea" | "AXTextField") && LOCAL_EDITORS.contains(&app.as_str())
         || role == "AXTextField" && NAME_FIELDS.contains(&app.as_str()) && !normalize(window).split_whitespace().any(|w| w == "connect");
-    if local && !words_risky(window) { Verdict::Allow } else { Verdict::Ask(Why::Consequential) }
+    if local && !words_risky(window) && !foreign_risky(window, false) { Verdict::Allow } else { Verdict::Ask(Why::Consequential) }
 }
 
 /// Text that presses keys besides its letters: a line break is Return, a tab moves to the next field.
@@ -349,7 +374,7 @@ pub fn judge(c: &Check) -> Verdict {
             Some(t) if consequential(&t, window) => Verdict::Ask(Why::Consequential),
             // Nothing known under the point, or a control without a name: nothing says what it does.
             None => Verdict::Ask(Why::Consequential),
-            Some(t) if t.label.trim().is_empty() && ACTING_ROLES.contains(&t.role) => Verdict::Ask(Why::Consequential),
+            Some(t) if nameless(t.label) && ACTING_ROLES.contains(&t.role) => Verdict::Ask(Why::Consequential),
             _ => Verdict::Allow,
         },
         Check::Key { keys, focused, window, app } => {

@@ -466,9 +466,21 @@ fn says_again(text: &str, held: &str) -> bool {
 
 /// Carried out twice, the order does more, or takes itself back: "undo that", "add another box", "swap the two".
 fn adds_up(order: &str) -> bool {
+    takes_back(order) || norm_words(order).iter().any(|w| matches!(w.as_str(), "another" | "again" | "more" | "back"))
+}
+
+/// Carried out twice, the order reverses a change, and the board does not show whether it was done: "undo that", "swap
+/// the two", "take that back". Not "bring payments back", nor talk with "back" in it.
+fn takes_back(order: &str) -> bool {
     let w = norm_words(order);
     let swap = w.iter().position(|w| matches!(w.as_str(), "swap" | "switch")).is_some_and(|i| !order_open(&w[i..].join(" ")));
-    swap || w.iter().any(|w| matches!(w.as_str(), "undo" | "redo" | "another" | "again" | "more" | "back"))
+    // Where an order can begin: at the start, after Robin's name, and as the second one.
+    let mut starts = std::iter::once(0).chain(w.iter().enumerate().filter(|(_, x)| phrase::is_name(x) || matches!(x.as_str(), "and" | "then")).map(|(i, _)| i + 1));
+    let back = starts.any(|i| {
+        let o = order_words(&w[i..].join(" "));
+        o.first().is_some_and(|v| matches!(v.as_str(), "take" | "go" | "roll" | "step" | "change" | "turn")) && o.iter().any(|x| x == "back")
+    });
+    swap || back || w.iter().any(|w| matches!(w.as_str(), "undo" | "redo"))
 }
 
 /// The text ends a sentence: . ? or ! after a word that can end one.
@@ -937,6 +949,10 @@ const NOT_FOR_DRAWING: &str = "That is not for the drawing. Say “stop drawing�
 const REMOVE_WHAT: &str = "Remove what? Say “Robin, remove” and the name.";
 /// The same when the drawing is ending, where no order is taken any more.
 const NOT_REMOVED: &str = "I missed what to remove, so it is still there.";
+
+/// The answer to an order that may have been carried out when its session broke. Not "say it again": a second undo would
+/// take back one more change.
+const MAY_NOT_BE_DONE: &str = "That may not be done. Check the board, then ask again if you need to.";
 
 /// Before talk that may hold a request. The system prompt says what to do with it.
 pub const MAYBE: &str = "Heard, may hold a request to you: ";
@@ -1969,7 +1985,7 @@ impl Ctl {
         self.enqueue(pieces).await;
     }
 
-    /// A card about an order that the model does not get. No turn follows for it, so "Drawing that…" goes now.
+    /// A card about an order that the model does not get. "Drawing that…" goes with it, as no turn may follow.
     fn tell(&self, text: &str) {
         self.send(Out::Send(Outgoing::Card { text: text.into(), ttl_ms: 4000, error: false }));
         self.presence(PresenceState::Drawing, Some(&self.resting_label()));
@@ -2255,13 +2271,15 @@ impl Ctl {
         }
     }
 
-    /// The current session died or hung: its turn is retried once on a fresh session seeded with the graph.
+    /// The current session died or hung: its turn is retried once on a fresh session seeded with the graph. An order that
+    /// takes a change back is not, once the turn changed something: the person is told.
     async fn session_failed(&mut self, now: f64, why: &'static str) {
         let Some(st) = self.st.as_mut() else { return };
         if let Some(old) = st.cur.take() {
             old.s.kill();
         }
         st.failures += 1;
+        let mut dropped = false;
         if let Some(mut t) = st.turn.take() {
             t.failed = Some(why);
             t.done = Some(now);
@@ -2269,9 +2287,12 @@ impl Ctl {
             // They are not behind the next session: it gets them now.
             st.missed.truncate(st.missed.len().saturating_sub(t.pieces.len()));
             if t.changed > 0 && !t.cleared {
-                // "Undo that" was carried out: twice, it takes back two changes.
-                retry.retain(|p| !((p.request || p.maybe) && adds_up(&p.text)));
-                st.notes.push("The board may show a part of what follows already: do not draw or do that part again".into());
+                // "Undo that" may be carried out: twice, it takes back two changes.
+                retry.retain(|p| !((p.request || p.maybe) && takes_back(&p.text)));
+                dropped = retry.len() < t.pieces.len();
+                if !retry.is_empty() {
+                    st.notes.push("The board may show a part of what follows already: do not draw or do that part again".into());
+                }
             }
             if t.no_mark || st.before_point > 0 {
                 st.before_point += retry.len();
@@ -2303,6 +2324,9 @@ impl Ctl {
             if let Some(st) = self.st.as_mut() {
                 st.cur = slot;
             }
+        }
+        if dropped {
+            self.tell(MAY_NOT_BE_DONE);
         }
         self.flush_turns(now);
         self.send_next().await;
@@ -3760,16 +3784,32 @@ mod tests {
 
     #[tokio::test]
     async fn a_turn_that_broke_after_it_drew_undoes_nothing_twice() {
-        for (drew, want) in [(true, vec!["add a cache"]), (false, vec!["undo that", "add a cache"])] {
-            let (mut c, _seen) = asked(vec![piece("undo that", true), piece("add a cache", true)]);
+        const TALK: (&str, bool) = ("The gateway calls the ledger.", false);
+        let undo = ("undo that", true);
+        for (said, drew, want) in [
+            (vec![undo, ("add a cache", true)], true, vec!["add a cache"]),
+            (vec![undo, ("add a cache", true)], false, vec!["undo that", "add a cache"]),
+            (vec![undo], true, vec![]),
+            (vec![TALK, ("swap the two", true)], true, vec![TALK.0]),
+            (vec![TALK, ("The web app is slow, Robin, take that back.", false)], true, vec![TALK.0]),
+            // The board shows whether these were done.
+            (vec![TALK, ("add another box called refunds", true)], true, vec![TALK.0, "add another box called refunds"]),
+            (vec![("bring payments back", true)], true, vec!["bring payments back"]),
+            (vec![("Robin from support sends more of them back.", false)], true, vec!["Robin from support sends more of them back."]),
+        ] {
+            let (mut c, mut seen) = asked(said.iter().map(|(t, request)| piece(t, *request)).collect());
             c.cfg.claude = Some("/bin/cat".into());
             if drew {
                 c.on_session(1, Event::Delta(format!("{}\n", r#"{"node":{"id":"a","label":"Ledger"}}"#))).await;
             }
             c.on_session(1, Event::Exited).await;
-            let st = c.st.as_ref().expect("still drawing");
-            let again: Vec<&str> = st.turn.iter().flat_map(|t| &t.pieces).chain(&st.queue).map(|p| p.text.as_str()).collect();
-            assert_eq!(again, want, "drew: {drew}");
+            assert_eq!(kept(&c), want.join(" | "), "{said:?}, drew: {drew}");
+            let out: Vec<Out> = std::iter::from_fn(|| seen.try_recv().ok()).collect();
+            let told = out.iter().any(|o| matches!(o, Out::Send(Outgoing::Card { text, .. }) if text == MAY_NOT_BE_DONE));
+            assert_eq!(told, want.len() < said.len(), "{said:?}, drew: {drew}");
+            // What is said next goes without a note about words that do not come again.
+            let note = c.st.as_ref().unwrap().notes.iter().any(|n| n.contains("a part of what follows"));
+            assert_eq!(note, drew && !want.is_empty(), "{said:?}, drew: {drew}");
         }
     }
 

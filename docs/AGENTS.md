@@ -39,7 +39,7 @@ robin-hook install --only codex  # one file only, claude or codex (also with uni
 robin-hook status --json         # one line for the settings window, writes nothing
 ```
 
-`status --json` prints `claude` and `codex` (`on`, `off`, or `unreadable` when the file cannot be read or parsed) and `can_install` (whether this copy is in a place install accepts). With `--only` and without `--dry-run`, the exit code is 0 only when that file now is as asked: the hook is there after install, or gone after uninstall.
+`status --json` prints `claude` and `codex` (`on`, `off`, or `unreadable` when the file cannot be read or parsed) and `can_install` (whether this copy is in `/Applications` or `~/Applications`, where the switches in Settings can turn the hook on; `robin-hook install` also runs from the `build/Robin.app` of this repo). With `--only` and without `--dry-run`, the exit code is 0 only when that file now is as asked: the hook is there after install, or gone after uninstall.
 
 `--claude-settings PATH` and `--codex-config PATH` point it at other files. The hook path written is `robin-hook`'s own (in the app, `Robin.app/Contents/MacOS/robin-hook`). Install refuses to run from a translocated copy (a path with `/AppTranslocation/`, which macOS removes later) and from anywhere but `/Applications`, `~/Applications` or the repo's `build/Robin.app`. Robin never installs the hooks by itself. The user runs the command, or turns on "Claude Code" or "Codex" under "Coding agent alerts" in Settings, General, which runs `install --only` or `uninstall --only` without a dry run.
 

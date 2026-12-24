@@ -1,0 +1,27 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --test fake_robind
+# defect: scripts/fake-robind.py:90 edit: a paused task on its last step ends by itself
+# exit: 101
+# digest: 3da330882ca227e4
+FAIL  fake-robind-task. a planted defect made the check fail at scripts/fake-robind.py:90: edit: a paused task on its last step ends by itself (exit 101)
+running 2 tests
+. 1/2
+a_task_on_its_last_step_waits_for_the_bar_and_ends_after_it_lets_go --- FAILED
+
+failures:
+
+---- a_task_on_its_last_step_waits_for_the_bar_and_ends_after_it_lets_go stdout ----
+
+thread 'a_task_on_its_last_step_waits_for_the_bar_and_ends_after_it_lets_go' (87006909) panicked at crates/robind/tests/fake_robind.rs:91:5:
+assertion `left == right` failed: a paused task does nothing by itself
+  left: Some(Object {"actions": Number(8), "end": String("done"), "first_ms": Number(1400), "fix": Null, "id": String("h1"), "label": String("Done"), "max": Number(40), "model": String("Haiku"), "ms": Number(2800), "phase": String("done"), "say": String("The note is ready."), "step": Number(4), "type": String("task_state")})
+ right: None
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    a_task_on_its_last_step_waits_for_the_bar_and_ends_after_it_lets_go
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.85s
+
+error: test failed, to rerun pass `-p robind --test fake_robind`

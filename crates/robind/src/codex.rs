@@ -443,7 +443,7 @@ impl Codex {
     pub fn warm(&self) {
         let me = self.clone();
         tokio::spawn(async move {
-            if let Err(e) = me.conn().await {
+            if let Err(e) = me.conn(&AtomicBool::new(false)).await {
                 eprintln!("robind: codex app-server not started ({e})");
             }
         });
@@ -455,8 +455,9 @@ impl Codex {
     }
 
     /// The live connection, starting the app-server if needed. Fails fast while backing off, except that a used-up
-    /// process that is still alive keeps serving while a fresh one cannot start.
-    async fn conn(&self) -> Result<Arc<Conn>, String> {
+    /// process that is still alive keeps serving while a fresh one cannot start. `unasked`: nobody waits for it, so a
+    /// failed start sets no backoff, which the user's next question would meet.
+    async fn conn(&self, unasked: &AtomicBool) -> Result<Arc<Conn>, String> {
         let _g = self.inner.starting.lock().await;
         let old = {
             let mut st = self.st();
@@ -479,8 +480,10 @@ impl Codex {
                 Ok(c)
             }
             Err(e) => {
-                st.fails += 1;
-                st.retry_at = Some(Instant::now() + self.backoff(st.fails));
+                if !unasked.load(Ordering::SeqCst) {
+                    st.fails += 1;
+                    st.retry_at = Some(Instant::now() + self.backoff(st.fails));
+                }
                 st.last_err = e.clone();
                 // A live old process keeps serving until a new one starts.
                 st.conn = old.filter(|c| c.is_alive());
@@ -553,12 +556,12 @@ impl Codex {
                     continue;
                 }
                 // A failed start sets a new backoff.
-                let Err(e) = me.conn().await else { return };
+                let Err(e) = me.conn(&AtomicBool::new(false)).await else { return };
                 if !std::mem::replace(&mut told, true) {
                     eprintln!("robind: codex app-server restart failed ({e})");
                 }
                 // The user has to sign in first: the next question tries again.
-                if matches!(e.as_str(), "codex_signed_out" | "codex_api_key" | "codex_auth_split") {
+                if needs_sign_in(&e) {
                     return;
                 }
             }
@@ -642,11 +645,16 @@ impl Codex {
 
     /// A new conversation: an ephemeral thread with `system` as its only instructions. Bounded by OPEN_WAIT.
     pub async fn thread(&self, system: &str, effort: &str) -> Result<Thread, String> {
-        tokio::time::timeout(OPEN_WAIT, self.open_thread(system, effort)).await.unwrap_or_else(|_| Err("codex_timeout".into()))
+        self.thread_for(system, effort, Arc::default()).await
     }
 
-    async fn open_thread(&self, system: &str, effort: &str) -> Result<Thread, String> {
-        let conn = self.conn().await?;
+    /// `unasked`: as in `Thread`. The start of the app-server counts too, when this thread needs one.
+    pub async fn thread_for(&self, system: &str, effort: &str, unasked: Arc<AtomicBool>) -> Result<Thread, String> {
+        tokio::time::timeout(OPEN_WAIT, self.open_thread(system, effort, unasked)).await.unwrap_or_else(|_| Err("codex_timeout".into()))
+    }
+
+    async fn open_thread(&self, system: &str, effort: &str, unasked: Arc<AtomicBool>) -> Result<Thread, String> {
+        let conn = self.conn(&unasked).await?;
         conn.started.fetch_add(1, Ordering::SeqCst);
         let params = json!({
             "model": self.inner.model, "baseInstructions": system, "approvalPolicy": "never", "sandbox": "read-only",
@@ -656,8 +664,13 @@ impl Codex {
         let id = r["thread"]["id"].as_str().ok_or("codex_error")?.to_string();
         let (tx, rx) = mpsc::unbounded_channel();
         conn.threads.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), tx);
-        Ok(Thread { codex: self.clone(), conn, id, rx, effort: self.effort_for(effort), unasked: Arc::default() })
+        Ok(Thread { codex: self.clone(), conn, id, rx, effort: self.effort_for(effort), unasked })
     }
+}
+
+/// The app-server refused this sign-in: starting it again changes nothing until the user signed in.
+pub fn needs_sign_in(code: &str) -> bool {
+    matches!(code, "codex_signed_out" | "codex_api_key" | "codex_auth_split")
 }
 
 /// Claude-style content blocks (text, base64 image) as app-server input. Images go inline as data URLs, so no
@@ -863,6 +876,8 @@ pub(crate) mod fake {
     #[derive(Default)]
     pub struct Seen {
         pub methods: Vec<String>,
+        /// The text of every turn.
+        pub asked: Vec<String>,
         /// While set, every turn behaves as this text would, whatever was sent.
         pub turns_as: Option<&'static str>,
     }
@@ -924,6 +939,7 @@ pub(crate) mod fake {
                 }
                 "turn/start" => {
                     turns += 1;
+                    seen.lock().unwrap().asked.push(m["params"]["input"][0]["text"].as_str().unwrap_or("").into());
                     if m["params"]["input"][0]["text"] == "late" {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }

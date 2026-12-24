@@ -61,8 +61,11 @@ const CODEX_OFF_MS: f64 = 60_000.0;
 /// How often the spare session is looked at while nobody draws: one on an app-server that was replaced keeps the old
 /// process alive.
 const SPARE_CHECK_MS: f64 = 60_000.0;
-/// A spare that failed to warm up is made again after this long.
+/// A spare whose warm-up turn failed is made again after this long: each one is billed.
 const SPARE_RETRY_MS: f64 = 600_000.0;
+/// One that failed before its turn cost nothing: again after this long, then twice as long each time, up to
+/// SPARE_RETRY_MS.
+const SPARE_AGAIN_MS: f64 = 5000.0;
 /// An older spare is replaced: each one costs a short model turn, also when nobody draws.
 const SPARE_MAX_AGE_MS: f64 = 4.0 * 3_600_000.0;
 /// A spare still warming up after this long may be stuck. A start opens its own session then.
@@ -1340,6 +1343,8 @@ struct Ctl {
     spare: Option<Slot>,
     /// When to look at the spare again: to make one, or to replace one.
     spare_at: Option<f64>,
+    /// How many spares in a row failed before their turn.
+    spare_fails: u32,
 }
 
 async fn run(
@@ -1381,6 +1386,7 @@ async fn run(
         waiting: Vec::new(),
         spare: None,
         spare_at: None,
+        spare_fails: 0,
     };
     // Its thread waits for the app-server, which is starting now too.
     c.make_spare(now_ms());
@@ -1518,6 +1524,12 @@ impl Ctl {
         self.cfg.codex.as_ref().is_some_and(|c| c.is_up()) && now >= self.codex_off_until
     }
 
+    /// Codex runs, or a start may still bring it up: nothing says that the user has to do something first.
+    fn codex_may_start(&self, now: f64) -> bool {
+        let refuses = |c: &crate::codex::Codex| c.fault().is_some_and(|e| crate::codex::needs_sign_in(&e) || e == "codex_limit");
+        now >= self.codex_off_until && self.cfg.codex.as_ref().is_some_and(|c| !refuses(c))
+    }
+
     /// A drawing that starts now can use the spare.
     fn spare_good(&self, now: f64) -> bool {
         let (Some(s), Some(codex)) = (&self.spare, &self.cfg.codex) else { return false };
@@ -1530,13 +1542,25 @@ impl Ctl {
         if self.spare_good(now) {
             return;
         }
-        let stuck = self.spare.as_ref().is_some_and(|s| !s.ready);
+        let stuck = self.spare.as_ref().filter(|s| !s.ready).map(|s| s.first.is_none());
         self.drop_spare();
-        if stuck {
-            self.spare_at = Some(now + SPARE_RETRY_MS);
-        } else if self.codex_works(now) {
+        if let Some(billed) = stuck {
+            self.spare_failed(now, billed);
+        } else if self.codex_may_start(now) {
             self.make_spare(now);
         }
+    }
+
+    /// When the next spare is made. `billed`: its warm-up turn went out. Before that, a busy Mac made the app-server or
+    /// the thread miss its start: the next try comes soon, and starts the app-server when that is what failed.
+    fn spare_failed(&mut self, now: f64, billed: bool) {
+        let wait = if billed {
+            SPARE_RETRY_MS
+        } else {
+            self.spare_fails += 1;
+            (SPARE_AGAIN_MS * f64::from(1u32 << (self.spare_fails - 1).min(16))).min(SPARE_RETRY_MS)
+        };
+        self.spare_at = Some(now + wait);
     }
 
     /// The spare for a drawing that starts now. One that is no good is thrown away.
@@ -1555,6 +1579,8 @@ impl Ctl {
     /// next start meets it again and says so.
     async fn on_spare(&mut self, now: f64, ev: Event) {
         let Some(slot) = self.spare.as_mut() else { return };
+        // Only a thread that never opened ends before the first message.
+        let billed = slot.first.is_none() || ev != Event::Exited;
         let ok = match ev {
             Event::Account(a) => match slot.first.take() {
                 Some(first) if a.check().is_ok() => slot.s.send(&first).await.is_ok(),
@@ -1571,16 +1597,13 @@ impl Ctl {
             }
             Event::Exited => false,
         };
-        // Its thread was open: the account came, and the first message went after it.
-        let opened = slot.first.is_none();
         if !ok {
-            eprintln!("robind: spare diagram session failed");
+            eprintln!("robind: spare diagram session failed billed={billed}");
             self.drop_spare();
-            // On a busy Mac the app-server can miss its first start: the next one is made soon after it is up. After a
-            // turn that failed it is not: each one is billed.
-            self.spare_at = Some(now + if opened || self.codex_works(now) { SPARE_RETRY_MS } else { SPARE_CHECK_MS });
+            self.spare_failed(now, billed);
         } else if slot.ready {
             eprintln!("robind: spare diagram session {} ready in {:.0} ms", slot.s.id, now - slot.started);
+            self.spare_fails = 0;
         }
     }
 
@@ -2979,16 +3002,22 @@ mod tests {
             cfg, out, active: Arc::new(AtomicBool::new(false)), label: Arc::new(std::sync::Mutex::new(String::new())),
             names: Arc::new(std::sync::Mutex::new(Names::default())), sess_tx, board_tx, board: None, st: None, save: Saver::default(), saver,
             opened_tx, next_sid: 0, idle_at: None, cwd: std::env::temp_dir(), codex_off_until: 0.0, waiting: Vec::new(),
-            spare: None, spare_at: None,
+            spare: None, spare_at: None, spare_fails: 0,
         };
         (c, seen)
     }
 
     /// A controller on a scripted Codex, its session events, and the folder its boards go to.
     async fn codex_ctl(f: &crate::codex::fake::Fake) -> (Ctl, UnboundedReceiver<Out>, UnboundedReceiver<(u64, Event)>, PathBuf) {
+        let c = cold_codex_ctl(f);
+        drop(c.0.cfg.codex.as_ref().unwrap().thread("s", "low").await.unwrap());
+        c
+    }
+
+    /// The same, and its app-server is not started yet.
+    fn cold_codex_ctl(f: &crate::codex::fake::Fake) -> (Ctl, UnboundedReceiver<Out>, UnboundedReceiver<(u64, Event)>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("robin-spare-{}", board::random_token()));
         let codex = crate::codex::Codex::with_backoff(f.launch(), dir.clone(), "m", "low", Duration::from_millis(40));
-        drop(codex.thread("s", "low").await.unwrap());
         let (mut c, seen) = ctl_out();
         let (sess_tx, events) = mpsc::unbounded_channel();
         c.sess_tx = sess_tx;
@@ -3094,11 +3123,65 @@ mod tests {
         assert_ne!(c.spare.as_ref().unwrap().s.id, sid);
         until(&mut c, &mut events, |c| c.spare.as_ref().unwrap().ready).await;
         assert!(c.spare.as_ref().unwrap().s.is_on(&codex));
-        // Codex goes away: the spare goes, and none is made until it is back.
+        // Codex goes away: the next spare starts it.
         codex.stop();
         c.spare_at = Some(0.0);
         c.tick().await;
-        assert!(c.spare.is_none() && c.spare_at.is_some_and(|t| t > now_ms()));
+        until(&mut c, &mut events, |c| c.spare.as_ref().unwrap().ready).await;
+        assert!(c.spare.as_ref().unwrap().s.is_on(&codex));
+    }
+
+    #[tokio::test]
+    async fn a_spare_that_missed_its_start_is_tried_again_soon_with_growing_pauses() {
+        let f = crate::codex::fake::Fake::new();
+        // The app-server misses its start and nobody asks Codex anything.
+        f.fail_launches.store(3, Ordering::SeqCst);
+        let (mut c, mut seen, mut events, _) = cold_codex_ctl(&f);
+        c.make_spare(now_ms());
+        for wait in [5000.0, 10_000.0, 20_000.0] {
+            until(&mut c, &mut events, |c| c.spare.is_none()).await;
+            let next = c.spare_at.unwrap() - now_ms();
+            assert!((wait - 1000.0..=wait).contains(&next), "{next} instead of {wait}");
+            c.spare_at = Some(0.0);
+            c.tick().await;
+        }
+        until(&mut c, &mut events, |c| c.spare.as_ref().unwrap().ready).await;
+        assert_eq!(turns_run(&f), 1);
+        // The app-server is up and the thread misses its start: the pauses begin again.
+        c.drop_spare();
+        c.make_spare(now_ms());
+        let sid = c.spare.as_ref().unwrap().s.id;
+        c.on_session(sid, Event::Exited).await;
+        assert!(c.spare_at.unwrap() <= now_ms() + 5000.0);
+        assert!(marks(&mut seen).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_app_server_that_failed_for_the_spare_starts_at_once_for_a_question() {
+        let f = crate::codex::fake::Fake::new();
+        f.fail_launches.store(1, Ordering::SeqCst);
+        let (mut c, _seen, mut events, dir) = cold_codex_ctl(&f);
+        // A failed start that somebody waited for rules out the next ones for this long.
+        let codex = crate::codex::Codex::with_backoff(f.launch(), dir, "m", "low", Duration::from_secs(60));
+        c.cfg.codex = Some(codex.clone());
+        c.make_spare(now_ms());
+        until(&mut c, &mut events, |c| c.spare.is_none()).await;
+        assert!(codex.thread("look", "low").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_spare_that_codex_refused_for_the_sign_in_is_not_started_again() {
+        let mut f = crate::codex::fake::Fake::new();
+        f.account = "";
+        let (mut c, _seen, mut events, _) = cold_codex_ctl(&f);
+        c.make_spare(now_ms());
+        until(&mut c, &mut events, |c| c.spare.is_none()).await;
+        for _ in 0..3 {
+            c.spare_at = Some(0.0);
+            c.tick().await;
+            assert!(c.spare.is_none() && c.spare_at.unwrap() > now_ms());
+        }
+        assert_eq!(c.cfg.codex.as_ref().unwrap().launches(), 1);
     }
 
     #[tokio::test]
@@ -3109,8 +3192,11 @@ mod tests {
         let failed = || Event::Result { is_error: true, problem: Some(Problem::Limit) };
         for ev in [Event::Account(key("ANTHROPIC_API_KEY")), Event::Init { api_key_source: "ANTHROPIC_API_KEY".into() }, failed(), Event::Exited] {
             c.make_spare(now_ms());
-            let sid = c.spare.as_ref().unwrap().s.id;
-            c.spare.as_mut().unwrap().init_ok = true;
+            let spare = c.spare.as_mut().unwrap();
+            let sid = spare.s.id;
+            spare.init_ok = true;
+            // It ended in its turn.
+            spare.first.take_if(|_| ev == Event::Exited);
             c.on_session(sid, ev).await;
             assert!(c.spare.is_none());
             assert!(c.spare_at.unwrap() > now_ms() + SPARE_CHECK_MS, "not again at once");
@@ -3120,12 +3206,6 @@ mod tests {
         let sid = c.spare.as_ref().unwrap().s.id;
         c.on_session(sid, Event::Result { is_error: false, problem: None }).await;
         assert!(c.spare.is_none());
-        // Codex itself was not there: looked at again soon.
-        c.cfg.codex.as_ref().unwrap().stop();
-        c.make_spare(now_ms());
-        let sid = c.spare.as_ref().unwrap().s.id;
-        c.on_session(sid, Event::Exited).await;
-        assert!(c.spare.is_none() && c.spare_at.unwrap() <= now_ms() + SPARE_CHECK_MS);
         assert!(marks(&mut seen).is_empty());
     }
 

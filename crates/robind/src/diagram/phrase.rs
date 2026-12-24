@@ -2,6 +2,7 @@
 //! "stop drawing" and "start a diagram", and where a new clause shows that the talk goes on. Words are normalised.
 //! Only what is clear is decided here, so that it is quick. The rest goes to the model (`asks_end` checks its answer).
 
+use super::graph::names;
 use crate::apps::normalize;
 
 /// Sounds that are no words.
@@ -201,7 +202,7 @@ pub fn start(w: &[String]) -> Option<String> {
 
 /// `text`, said to Robin or maybe to Robin, can end the drawing: a word for an end is in it and nothing takes it back.
 /// The model decides what was meant, and this keeps a wrong answer from ending a drawing nobody spoke of ending.
-/// `named`: only the words near the name count.
+/// `named`: only the words near the name count, or a plain end of the drawing ("you can stop drawing now") anywhere.
 pub fn asks_end(text: &str, named: bool) -> bool {
     const NEAR: usize = 12;
     const ENDS: &[&str] = &[
@@ -211,16 +212,38 @@ pub fn asks_end(text: &str, named: bool) -> bool {
     const PHRASES: &[&str] = &["thats it", "that is it", "thats all", "that is all", "that will be all", "thatll be all", "no more", "call it", "all set", "good for now", "all good", "will do", "were good", "we are good", "call that", "put the pen down"];
     let w: Vec<String> = text.split_whitespace().map(normalize).filter(|w| !w.is_empty()).collect();
     let near = |i: usize| !named || w.iter().enumerate().any(|(n, x)| is_name(x) && n.abs_diff(i) <= NEAR);
-    let ends = |i: usize| near(i) && (ENDS.contains(&w[i].as_str()) || PHRASES.iter().any(|p| starts(&w[i..], p).is_some()));
+    let end = |i: usize| ENDS.contains(&w[i].as_str()) || PHRASES.iter().any(|p| starts(&w[i..], p).is_some());
+    let near_end = |i: usize| near(i) && end(i);
     // "Don't stop", "we are not done yet". Not "we don't need any more, stop".
-    let taken_back = |i: usize| {
+    let taken_back = |i: usize, ends: &dyn Fn(usize) -> bool| {
         let more = (i + 1..w.len().min(i + 6)).take_while(|&j| !ends(j)).any(|j| matches!(w[j].as_str(), "more" | "anymore" | "anything" | "else"));
         // "We are done here, aren't we", "don't you think": a question at the end. "Finish this before lunch": when.
         let asked = w[i].ends_with("nt") && w.get(i + 1).is_some_and(|x| matches!(x.as_str(), "we" | "you" | "it" | "they" | "i")) && w.len() <= i + 3 && !(i..w.len()).any(ends);
         let when = w[i] == "before" && (0..i).any(ends) && !(i..w.len()).any(ends);
-        near(i) && takes_back(&w[i]) && !more && !((asked || when) && (0..i).any(ends))
+        takes_back(&w[i]) && !more && !((asked || when) && (0..i).any(ends))
     };
-    (0..w.len()).any(ends) && !(0..w.len()).any(taken_back)
+    // The last plain end of the drawing. "Please do not stop drawing": its clause takes it back.
+    let plain = (0..w.len()).rev().find(|&i| named && ends_drawing(&w, i));
+    let kept = plain.is_some_and(|i| {
+        let clause = (i + 1..w.len()).take(8).take_while(|&j| !matches!(w[j].as_str(), "because" | "since" | "as" | "so" | "and"));
+        (i.saturating_sub(5)..i).chain(clause).any(|j| taken_back(j, &end))
+    });
+    match plain {
+        Some(i) if near(i) && kept => false,
+        Some(i) if !near(i) && !kept => true,
+        _ => (0..w.len()).any(near_end) && !(0..w.len()).any(|i| near(i) && taken_back(i, &near_end)),
+    }
+}
+
+/// The word at `i` ends the drawing with the next few words: "stop drawing", "finish the diagram", "wrap this up".
+fn ends_drawing(w: &[String], i: usize) -> bool {
+    const WHAT: &[&str] = &["drawing", "diagram", "sketching", "sketch", "picture", "whiteboard"];
+    let next = &w[i + 1..w.len().min(i + 4)];
+    match w[i].as_str() {
+        "stop" | "end" | "finish" | "close" | "quit" | "exit" | "leave" | "done" => next.iter().any(|x| WHAT.contains(&x.as_str())),
+        "wrap" => next.iter().any(|x| x == "up"),
+        _ => false,
+    }
 }
 
 /// Words that end a conversation: thanks, a compliment, a goodbye.
@@ -257,6 +280,82 @@ fn takes_back(w: &str) -> bool {
         "not" | "never" | "without" | "before" | "until" | "till" | "unless" | "cannot" | "yet" | "keep" | "nobody" | "dont" | "doesnt" | "didnt" | "isnt" | "arent"
             | "wasnt" | "werent" | "wont" | "cant" | "shouldnt" | "havent" | "hasnt" | "wouldnt" | "mustnt"
     )
+}
+
+/// What words said to Robin, or maybe to Robin, ask about a box.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum BoxOrder {
+    /// "Draw a box for the checkout service", "so Robin, add the checkout service to the diagram".
+    Yes,
+    /// Nothing tells: "we need the checkout service on there too".
+    Perhaps,
+    /// They name the picture ("draw the checkout flow", "make that the title") or take something away.
+    No,
+}
+
+/// `opens`: these are the first words of the drawing. "Draw our bakery" names the picture then, and orders a box later.
+pub fn box_order(text: &str, opens: bool) -> BoxOrder {
+    // One order may follow another, or a "no": each clause is read by itself, and so is what follows the name.
+    let clauses = text.split(['.', ',', ';', ':', '!', '?']).map(|c| c.split_whitespace().map(normalize).filter(|w| !w.is_empty()).collect::<Vec<_>>());
+    let all: Vec<BoxOrder> = clauses.flat_map(|c| c.split(|w| is_name(w)).map(|c| clause_order(c, opens)).collect::<Vec<_>>()).collect();
+    if all.contains(&BoxOrder::Yes) {
+        BoxOrder::Yes
+    } else if opens || all.contains(&BoxOrder::No) {
+        BoxOrder::No
+    } else {
+        BoxOrder::Perhaps
+    }
+}
+
+fn clause_order(w: &[String], opens: bool) -> BoxOrder {
+    const BOXES: &[&str] = &["box", "boxes", "shape", "shapes", "node", "nodes", "block", "bubble"];
+    const DRAWS: &[&str] = &["draw", "create", "make", "sketch", "show", "bring", "restore"];
+    // These put a part into the picture, so the thing after them is no picture: "add the payment process".
+    const ADDS: &[&str] = &["add", "include", "insert", "put", "place"];
+    const PICTURE: &[&str] = &["diagram", "drawing", "flowchart", "map", "chart", "picture", "whiteboard", "title"];
+    const SUBJECT: &[&str] = &["flow", "process", "architecture", "overview"];
+    const AWAY: &[&str] = &["remove", "delete", "drop", "erase", "hide", "take", "undo", "without", "dont", "not", "never"];
+    const PLACES: &[&str] = &["to", "in", "into", "on", "onto", "under", "below", "above", "beside", "near", "at", "from", "over", "inside"];
+    const OTHERS: &[&str] = &["of", "for", "as", "with", "about", "showing"];
+    let is = |list: &[&str], i: usize| w.get(i).is_some_and(|x| list.contains(&x.as_str()));
+    let first = leads(w);
+    let adds = is(ADDS, first);
+    let boxed = (0..w.len()).find(|&i| is(BOXES, i));
+    let end = boxed.unwrap_or(w.len());
+    // "Add it to the diagram", "below the title": where it goes.
+    let place = |i: usize| (first..i).rev().find(|&k| is(PLACES, k) || is(OTHERS, k)).is_some_and(|k| is(PLACES, k));
+    let subject = !adds && is(DRAWS, first) && boxed.is_none();
+    // "The title box" is a box.
+    if (first..end).any(|i| (is(PICTURE, i) && boxed != Some(i + 1) || subject && is(SUBJECT, i)) && !place(i)) {
+        return BoxOrder::No;
+    }
+    // After the box or the verb it says how to draw: "add a checkout box, but do not connect it". "No box for the shop"
+    // takes one away, and the "no" of "no, draw a box" does not.
+    let no_box = |i: usize| w[i] == "no" && is(BOXES, i + 1);
+    let verb = if adds || is(DRAWS, first) { first } else { end };
+    match (0..verb).find(|&i| is(AWAY, i) || no_box(i)) {
+        Some(i) if i <= first => return BoxOrder::No,
+        Some(_) => return BoxOrder::Perhaps,
+        None => {}
+    }
+    let two = w.iter().any(|x| x == "and");
+    if verb < w.len() && (boxed.is_some() || adds || !opens || two) {
+        BoxOrder::Yes
+    } else {
+        BoxOrder::Perhaps
+    }
+}
+
+/// These words ask for the box `label`, which the model draws in its answer to them. `request`: they were said to Robin
+/// for sure.
+pub fn asks_for(text: &str, opens: bool, request: bool, label: &str) -> bool {
+    // "Draw a box for it": the model knows for what.
+    let it = || text.split_whitespace().any(|w| matches!(normalize(w).as_str(), "it" | "that" | "this"));
+    match box_order(text, opens) {
+        BoxOrder::Yes => names(text, label) || it(),
+        BoxOrder::Perhaps => request && names(text, label),
+        BoxOrder::No => false,
+    }
 }
 
 /// Robin's name, a normalised word.
@@ -371,6 +470,13 @@ mod tests {
         // In talk only what is said near the name.
         assert!(asks_end("the queue feeds the workers, and Robin, I guess we are finished here", true));
         assert!(!asks_end("Robin likes this part. The shop takes the order, then it asks the bank for the money, and the job is done", true));
+        for t in [
+            "we can stop drawing here can't we Robin",
+            "Robin I think we finish the drawing before lunch",
+            "please do not stop drawing the trucks because the people in the back want to see where they all go in the evening okay now we are done here Robin",
+        ] {
+            assert!(asks_end(t, true), "{t}");
+        }
     }
 
     #[test]
@@ -388,5 +494,53 @@ mod tests {
             let (order, rest) = (words(order), words(rest));
             assert_eq!(clause(&[&order[..], &rest[..]].concat(), order.len()), is, "{order:?} {rest:?}");
         }
+    }
+
+    #[test]
+    fn an_order_for_a_box_is_told_from_the_name_of_the_picture() {
+        use BoxOrder::*;
+        for (want, opens, said) in [
+            (Yes, false, &[
+                "draw a box for the checkout service", "Please add a checkout box.", "add the checkout service", "can we have a box for the checkout service",
+                "so Robin, add a checkout box there", "we need the stock too, Robin, please put the checkout service next to it",
+                // Where it goes, a "no" before the order, and how to draw it.
+                "add the checkout service to the diagram", "put the checkout service in our diagram", "draw the checkout service on the whiteboard",
+                "add the checkout service below the title", "no, draw a box for the checkout service", "no draw a box for the checkout service",
+                "No, add the checkout service.", "that is wrong, add the checkout service", "so Robin please add the checkout service", "add a checkout box, not connected to anything", "add a checkout box not connected to anything",
+                "draw the checkout service but dont connect it", "add the payment process", "draw the payment process box", "add a map box", "restore the checkout service", "draw it",
+            ][..]),
+            (Perhaps, false, &[
+                "we need the checkout service on there too", "there is no box for the checkout service", "publish the invoice event and let the mailer pick it up",
+                "Robin likes the checkout service",
+            ][..]),
+            (No, false, &[
+                "start a diagram of the checkout service. Make that the title.", "draw the checkout flow", "draw a diagram of the shop with a box for each part",
+                "add the checkout service as the title", "remove the checkout box", "don't add a box for the checkout service", "no box for the checkout service",
+                "please remove the checkout box", "the shops add the orders, Robin, undo that",
+            ][..]),
+            // The first words of the drawing say what it is about.
+            (No, true, &["draw our checkout service", "sketch our bakery", "we need the checkout service"][..]),
+            (Yes, true, &["draw a box for the checkout service", "add the checkout service", "draw the checkout service and the bank"][..]),
+        ] {
+            for t in said {
+                assert_eq!(box_order(t, opens), want, "{t}");
+            }
+        }
+    }
+
+    #[test]
+    fn words_to_robin_ask_for_the_box_they_name() {
+        let asks = |text: &str, request: bool| asks_for(text, false, request, "Checkout Service");
+        for yes in ["we need the checkout service on there too", "yes exactly add the checkout service", "add a box for it", "put it on the board"] {
+            assert!(asks(yes, true), "{yes}");
+        }
+        // Another box, no box, and talk with the name in it.
+        for (no, request) in [
+            ("add a box for the bank", true), ("we need the bank on there too", true), ("undo that", true), ("make the checkout service the title", true),
+            ("Robin likes the checkout service", false),
+        ] {
+            assert!(!asks(no, request), "{no}");
+        }
+        assert!(asks("so Robin, draw a box for it", false));
     }
 }

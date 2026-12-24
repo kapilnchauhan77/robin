@@ -1218,6 +1218,19 @@ fn rule_words(p: &Planned, app: &str, window: &str, risk: Option<&str>) -> Strin
         Action::Tool { server, name, .. } => format!("{server} {}", name.replace(['_', '-', '.'], " ")),
         Action::Wait { .. } => String::new(),
     };
+    // What a browser skill opens, presses or types, as the same step on screen has it.
+    if let Action::Skill { name, args } = &p.action {
+        if name.starts_with("browser.") {
+            what += match name.as_str() {
+                "browser.click" => " press",
+                "browser.fill" => " type enter",
+                _ => "",
+            };
+            for text in ["url", "text", "selector"].iter().filter_map(|k| args[k].as_str()) {
+                what += &format!(" {text}");
+            }
+        }
+    }
     // The words people write in a rule for what these do: "send money", "delete files outside Downloads".
     if risk == Some("pay") || matches!(&p.action, Action::Tool { name, .. } if risk != Some("read") && crate::mcp::moves_money(name)) {
         what += " send money";
@@ -1236,25 +1249,78 @@ fn rule_words(p: &Planned, app: &str, window: &str, risk: Option<&str>) -> Strin
     format!("{what} {} in {app} {window}", risk.unwrap_or(""))
 }
 
+/// Is it a browser, by its name?
+fn is_browser(app: &str) -> bool {
+    normalize(app).split(' ').any(|w| BROWSERS.contains(&w))
+}
+
+/// The installed apps with one of `words` as their name or the last word of it: "slack-work" is Slack's, "outlook" is
+/// Microsoft Outlook's.
+fn named_apps(words: &[String], installed: &AppIndex) -> Vec<String> {
+    installed.named(|n| words.iter().any(|w| w == n || n.rsplit(' ').next() == Some(w)))
+}
+
+/// The apps the parts of a browser window's title name. One of them is the site: "general - Acme - Slack" is Slack's page,
+/// and so is "* general - Acme - (3) Slack". Without a title it may be any app's: "".
+fn title_apps(title: &str, installed: &AppIndex) -> Vec<String> {
+    let mark = |w: &&str| !w.contains(char::is_alphabetic) && (w.contains(['(', '[']) || !w.contains(char::is_numeric));
+    let dashes = title.replace(['|', '\u{2013}', '\u{2014}', '\u{b7}'], "-");
+    let parts = dashes.split(" - ").map(|p| {
+        let words: Vec<&str> = p.split_whitespace().skip_while(mark).collect();
+        words[..words.iter().rposition(|w| !mark(w)).map_or(0, |i| i + 1)].join(" ")
+    });
+    let mut apps: Vec<String> = parts.filter(|p| !p.is_empty()).collect();
+    if apps.is_empty() {
+        return vec![String::new()];
+    }
+    apps.extend(named_apps(&apps.iter().map(|p| normalize(p)).collect::<Vec<_>>(), installed));
+    apps
+}
+
 /// The app an action works in wherever the user is, by the names a line for one app in rules.md may give it: the app of a
-/// skill, the one it opens, or a connector's server ("slack-work" is Slack's).
-fn acts_on(p: &Planned) -> Vec<String> {
+/// skill, the one it opens, or a connector's server. Also "" when that may be any app ([`Rules::tightens`]). `page_title`
+/// is of the page Chrome has in front, "" when that is not known.
+fn acts_on(p: &Planned, page_title: &str, installed: &AppIndex) -> Vec<String> {
+    // Robin does not know which browser is the default one.
+    let page = |url: &str| {
+        let mut apps: Vec<String> = installed.entries().iter().filter(|e| is_browser(&e.name)).map(|e| e.name.clone()).collect();
+        if apps.is_empty() {
+            apps.push(String::new());
+        }
+        // "app.slack.com" is Slack, also in a browser. Not its last part: "notion.app" is no app called "App".
+        let host = host_of(url.trim_start_matches("https://"));
+        apps.extend(named_apps(&plain_words(host.rsplit_once('.').map_or("", |(h, _)| h)), installed));
+        apps
+    };
     match &p.action {
         Action::OpenApp { .. } => vec![p.label.clone()],
+        Action::OpenUrl { url, .. } => page(url),
+        Action::Skill { name, args } if name == "browser.open" => page(args["url"].as_str().unwrap_or("")),
+        // The extension is Chrome's. It works in any tab, so on any app's page, but without a `tab` in the one on top.
+        Action::Skill { name, args } if name.starts_with("browser.") => {
+            let on_top = name != "browser.tabs" && args["tab"].is_null() && !page_title.is_empty();
+            ["Google Chrome"].into_iter().chain((!on_top).then_some("")).map(String::from).collect()
+        }
         Action::Skill { name, .. } => {
             let app = match name.split('.').next() {
+                // It goes to a page in some browser.
+                Some("excalidraw") => return page(""),
                 Some("mail") => "Mail",
                 Some("calendar") => "Calendar",
                 Some("finder") => "Finder",
-                // The extension is Chrome's.
-                Some("browser") => "Google Chrome",
-                _ => return vec![],
+                _ => "",
             };
             vec![app.into()]
         }
         Action::Tool { server, .. } => {
-            let words = server.replace(['_', '-', '.'], " ");
-            words.split_whitespace().chain([server.as_str(), words.trim()]).filter(|w| !w.is_empty()).map(String::from).collect()
+            let words = plain_words(server);
+            let mut apps = named_apps(&words, installed);
+            // Another name says nothing about where it acts.
+            if !installed.names_a_product(&words.join(" ")) {
+                apps.push(String::new());
+            }
+            apps.extend([server.clone(), words.join(" ")].into_iter().chain(words).filter(|w| !w.trim().is_empty()));
+            apps
         }
         _ => vec![],
     }
@@ -1973,9 +2039,18 @@ impl Hands {
         let p = Planned { action, wire, label, sig };
         // rules.md `## Never` / `## Ask first`: only ever stricter.
         let risk = self.declared_risk(&p.action);
-        let mut apps = acts_on(&p);
+        let chrome = [Some(app), self.front_app.as_deref()].into_iter().flatten().all(|a| self.apps.same(a, "Google Chrome"));
+        let mut apps = acts_on(&p, if chrome { &window } else { "" }, &self.apps);
         apps.push(app.into());
-        let verdict = match (self.rules.tightens(&rule_words(&p, app, &window, risk.or(class)), &apps, &self.apps), verdict) {
+        // The look has every name of that app, also of one that is not where apps are installed.
+        apps.extend(sc.names.iter().cloned());
+        let app_words = format!("{app} {}", sc.names.join(" "));
+        // Another app may have come to the front since the look.
+        apps.extend(self.front_app.clone());
+        if is_browser(app) || self.apps.entries().iter().any(|e| is_browser(&e.name) && self.apps.same(&e.name, app)) {
+            apps.extend(title_apps(&window, &self.apps));
+        }
+        let verdict = match (self.rules.tightens(&rule_words(&p, &app_words, &window, risk.or(class)), &apps, &self.apps), verdict) {
             (_, Verdict::Refuse(w)) => Verdict::Refuse(w),
             (Some(Decision::Refuse), _) => Verdict::Refuse(Why::Rule),
             (Some(Decision::Ask), Verdict::Allow) => Verdict::Ask(Why::Rule),
@@ -2134,7 +2209,7 @@ impl Hands {
             return;
         }
         let app = t.steps.last().map(|s| s.label.clone()).filter(|_| opened);
-        let app = app.filter(|a| !normalize(a).split(' ').any(|w| BROWSERS.contains(&w)));
+        let app = app.filter(|a| !is_browser(a));
         t.deadline = now + if app.is_some() { READ_GAP_MS } else { wait };
         t.phase = Phase::Settle { opening: app.map(|app| Opening { app, until: now + wait, reading: None, seen: None }) };
     }
@@ -3618,19 +3693,28 @@ mod tests {
         assert!(h.take_jobs().is_empty() && card(&o).as_deref() == Some(ERR_IGNORED));
     }
 
+    /// Whether `rules` end a task whose first `action` comes with `front` in front.
+    fn rule_refuses(apps: AppIndex, rules: &str, front: Option<&str>, title: &str, action: &str) -> bool {
+        use crate::mcp::ToolRisk;
+        let mut h = Hands::new(apps);
+        h.set_tools(["slack-work", "acme", "mail", "zoom"].map(|s| ToolInfo { server: s.into(), ..tool("send_message", ToolRisk::Send) }).into());
+        h.set_context(Arc::new(Rules::parse(rules)), Arc::new(Me::default()));
+        let o = h.on_hook(0.0, &Hook::Start { utt: 1, goal: "do it".into(), speech_end: None, trust: Default::default() });
+        h.on_screen(50.0, &Screen { front_app: front.map(String::from), window_title: Some(title.into()), ..screen(&cap(&o), std_els()) });
+        let j = h.take_jobs().pop().unwrap();
+        let o = h.on_model_done(100.0, &j.id, j.attempt, Ok(format!(r#"{{"action":{action}}}"#)));
+        let refused = card(&o).as_deref() == Some(ERR_RULE);
+        assert_eq!(refused, act(&o).is_none() && h.mode() == Mode::Idle, "refused, or it runs or asks: {action}");
+        refused
+    }
+
     #[test]
     fn a_rule_for_one_app_follows_the_app_an_action_works_in() {
-        use crate::mcp::ToolRisk;
-        let refused = |rules: &str, front: Option<&str>, action: &str| {
-            let mut h = Hands::new(AppIndex::from_entries(["Mail", "Notes", "Slack", "Google Chrome"].map(|n| AppEntry::new(format!("/Applications/{n}.app").into(), None)).into()));
-            h.set_tools(vec![ToolInfo { server: "slack-work".into(), ..tool("send_message", ToolRisk::Send) }]);
-            h.set_context(Arc::new(Rules::parse(rules)), Arc::new(Me::default()));
-            let o = h.on_hook(0.0, &Hook::Start { utt: 1, goal: "do it".into(), speech_end: None, trust: Default::default() });
-            h.on_screen(50.0, &Screen { front_app: front.map(String::from), ..screen(&cap(&o), std_els()) });
-            let j = h.take_jobs().pop().unwrap();
-            let o = h.on_model_done(100.0, &j.id, j.attempt, Ok(format!(r#"{{"action":{action}}}"#)));
-            card(&o).as_deref() == Some(ERR_RULE)
+        let refused_on = |rules: &str, front: Option<&str>, title: &str, action: &str| {
+            let apps = AppIndex::from_entries(["Mail", "Notes", "Slack", "Google Chrome"].map(|n| AppEntry::new(format!("/Applications/{n}.app").into(), None)).into());
+            rule_refuses(apps, rules, front, title, action)
         };
+        let refused = |rules: &str, front: Option<&str>, action: &str| refused_on(rules, front, "New Message", action);
         const MAIL: &str = "## Never\n- send in `Mail`\n";
         const SLACK: &str = "## Never\n- send in `Slack`\n";
         let draft = r#"{"kind":"skill","name":"mail.send_draft","args":{}}"#;
@@ -3643,10 +3727,102 @@ mod tests {
         assert!(refused("## Never\n- fill in `Google Chrome`\n", Some("Notes"), r#"{"kind":"skill","name":"browser.fill","args":{}}"#));
         assert!(refused(MAIL, None, r#"{"kind":"press","el":"e1"}"#), "the front app is not known");
         assert!(!refused(MAIL, Some("Notes"), r#"{"kind":"press","el":"e1"}"#));
+        assert!(refused(MAIL, Some("Notes"), &message.replace("slack-work", "acme")), "the connector may work in Mail");
+        // A page: which browser opens it is not known, and its address may be the app's.
+        let page = |url: &str| format!(r#"{{"kind":"open_url","url":"{url}"}}"#);
+        assert!(refused("## Never\n- open in `Google Chrome`\n", Some("Notes"), &page("https://example.com/")));
+        const OPEN_SLACK: &str = "## Never\n- open in `Slack`\n";
+        assert!(refused(OPEN_SLACK, Some("Notes"), &page("https://app.slack.com/client")));
+        assert!(refused(OPEN_SLACK, Some("Notes"), r#"{"kind":"skill","name":"browser.open","args":{"url":"https://app.slack.com/client"}}"#));
+        assert!(!refused(OPEN_SLACK, Some("Notes"), &page("https://example.com/")));
+        // The app's own page in the browser in front.
+        let send = r#"{"kind":"press","el":"e1"}"#;
+        assert!(refused_on(SLACK, Some("Google Chrome"), "general - Acme - Slack", send));
+        assert!(!refused_on(SLACK, Some("Google Chrome"), "Slack tips - Acme", send), "a page about it");
         // Not an app: the folder counts as a word again.
         let trash = |path: &str| format!(r#"{{"kind":"skill","name":"finder.trash","args":{{"paths":["{path}"]}}}}"#);
         const FOLDER: &str = "## Never\n- delete files in `Downloads`\n";
         assert!(refused(FOLDER, Some("Notes"), &trash("~/Downloads/a.txt")));
+    }
+
+    #[test]
+    fn a_rule_holds_for_the_name_an_app_runs_under() {
+        let dir = tempfile::tempdir().unwrap();
+        for (file, key, name) in [("iTerm", "CFBundleName", "iTerm2"), ("Calendar", "CFBundleDisplayName", "Kalender"), ("Notes", "CFBundleName", "Notes")] {
+            let contents = dir.path().join(format!("{file}.app/Contents"));
+            std::fs::create_dir_all(&contents).unwrap();
+            std::fs::write(contents.join("Info.plist"), format!(r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>{key}</key><string>{name}</string></dict></plist>"#)).unwrap();
+        }
+        let apps = || AppIndex::scan(vec![dir.path().into()]);
+        let refused = |rule: &str, front: &str, action: &str| rule_refuses(apps(), &format!("## Never\n- {rule}\n"), Some(front), "", action);
+        let open = r#"{"kind":"open_app","name":"iTerm"}"#;
+        assert!(refused("open in `iTerm2`", "Notes", open));
+        assert!(!refused("open in `Kalender`", "Notes", open));
+        assert!(refused("create in `Kalender`", "Notes", r#"{"kind":"skill","name":"calendar.create","args":{}}"#));
+        assert!(refused("press bold in `iTerm`", "iTerm2", r#"{"kind":"press","el":"e2"}"#), "a line with the file's name");
+        // The settings window shows such a line with its app.
+        assert_eq!(crate::rules::check("open in `iTerm2`", &apps()).app.as_deref(), Some("iTerm2"));
+    }
+
+    /// Only the look says that the app has two names: it is not among the installed ones, or there under one of them.
+    #[test]
+    fn a_rule_holds_for_every_name_that_the_look_has() {
+        let refused_with = |installed: &[&str], rules: &str, names: &[&str]| {
+            let mut h = Hands::new(AppIndex::from_entries(installed.iter().map(|p| AppEntry::new(p.into(), None)).collect()));
+            h.set_context(Arc::new(Rules::parse(rules)), Arc::new(Me::default()));
+            let o = h.on_hook(0.0, &Hook::Start { utt: 1, goal: "do it".into(), speech_end: None, trust: Default::default() });
+            h.on_screen(50.0, &Screen { front_app: Some("iTerm2".into()), names: names.iter().map(|n| n.to_string()).collect(), ..screen(&cap(&o), std_els()) });
+            let j = h.take_jobs().pop().unwrap();
+            let o = h.on_model_done(100.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"press","el":"e2"}}"#.into()));
+            card(&o).as_deref() == Some(ERR_RULE)
+        };
+        let refused = |rules: &str, names: &[&str]| refused_with(&[], rules, names);
+        let both = ["iTerm2", "iTerm"];
+        let file = "## Never\n- press bold in `iTerm`\n";
+        assert!(refused_with(&["/nowhere/iTerm.app"], file, &both) && !refused_with(&["/nowhere/iTerm.app"], file, &["iTerm2"]));
+        for rule in ["press bold in `iTerm`", "press bold in `iTerm2`", "press bold in iTerm", "press bold in iTerm2"] {
+            assert!(refused(&format!("## Never\n- {rule}\n"), &both), "{rule}");
+        }
+        assert!(!refused("## Never\n- press bold in `iTerm`\n", &["iTerm2"]) && !refused("## Never\n- press bold in Notes\n", &both));
+    }
+
+    #[test]
+    fn a_rule_for_one_app_holds_for_its_page_in_any_tab_and_for_a_connector_that_may_be_its() {
+        let refused = |rule: &str, front: &str, title: &str, action: &str| {
+            let apps = ["/System/Applications/Mail", "/System/Applications/Notes", "/Applications/Slack", "/Applications/WhatsApp", "/Applications/zoom.us", "/Applications/Microsoft Outlook", "/Applications/Adobe Acrobat", "/Applications/Google Chrome"];
+            let apps = AppIndex::from_entries(apps.map(|a| AppEntry::new(format!("{a}.app").into(), None)).into());
+            rule_refuses(apps, &format!("## Never\n- {rule}\n"), Some(front), title, action)
+        };
+        const CHROME: &str = "Google Chrome";
+        // Unread counters and marks around the site's name.
+        let press = r#"{"kind":"press","el":"e1"}"#;
+        for title in ["(3) WhatsApp - Google Chrome", "* (99+) WhatsApp", "\u{2022} WhatsApp (3) - Google Chrome", ""] {
+            assert!(refused("send in `WhatsApp`", CHROME, title, press), "{title}");
+        }
+        assert!(refused("send in `Microsoft Outlook`", CHROME, "Mail - Dana - Outlook", press));
+        assert!(refused("send in `Adobe Acrobat`", CHROME, "Plan.pdf - Acrobat", press), "the last word of its name");
+        for title in ["(3) WhatsApp tips - Google Chrome", "(3) - Google Chrome"] {
+            assert!(!refused("send in `WhatsApp`", CHROME, title, press), "{title}");
+        }
+        // The extension works in a tab Robin may not see.
+        let click = |args: &str| format!(r#"{{"kind":"skill","name":"browser.click","args":{args}}}"#);
+        const SLACK: &str = "send in `Slack`";
+        let (send, example) = (click(r#"{"text":"Send"}"#), "Example - Google Chrome");
+        assert!(refused(SLACK, "Notes", "", &send));
+        assert!(refused(SLACK, "Notes", "", &click(r##"{"selector":"#send"}"##)));
+        assert!(refused("press send in `Slack`", CHROME, "general - Slack", &send));
+        assert!(!refused(SLACK, CHROME, example, &send), "the page on top is another one");
+        assert!(refused(SLACK, CHROME, example, &click(r#"{"text":"Send","tab":7}"#)));
+        assert!(refused("read in `Slack`", CHROME, example, r#"{"kind":"skill","name":"browser.tabs","args":{}}"#), "it lists every tab");
+        // "mail" may be any maker's, "slack-work" is Slack's.
+        let message = |server: &str| format!(r#"{{"kind":"tool","server":"{server}","name":"send_message","args":{{}}}}"#);
+        assert!(refused("send in `Microsoft Outlook`", "Notes", "", &message("mail")));
+        assert!(!refused("send in `Microsoft Outlook`", "Notes", "", &message("slack-work")));
+        // Zoom's bundle is "zoom.us.app".
+        let zoom = "open in `zoom.us`";
+        assert!(refused(zoom, "Notes", "", r#"{"kind":"open_url","url":"https://acme.zoom.us/j/123"}"#));
+        assert!(!refused(zoom, "Notes", "", r#"{"kind":"open_url","url":"https://example.com/"}"#));
+        assert!(!refused(SLACK, "Notes", "", &message("zoom")));
     }
 
     #[test]
@@ -3844,6 +4020,21 @@ mod tests {
         let o = h.on_choice(30.0, &cid, true, None);
         assert!(act(&o).is_none(), "approved, but the app in front now is ignored");
         assert_eq!(task_rec(&o).unwrap()["why"], "ignored_app");
+    }
+
+    #[test]
+    fn a_never_send_rule_refuses_the_button_in_another_language() {
+        for (label, refused) in [("Senden", true), ("送信", true), ("Definitief indienen", true), ("Abbrechen", false)] {
+            let mut h = hands();
+            h.set_context(Arc::new(Rules::parse("## Never\n- send\n")), Arc::default());
+            let o = h.on_hook(0.0, &Hook::Start { utt: 1, goal: "press the button".into(), speech_end: None, trust: Default::default() });
+            let mut els = std_els();
+            els[0].label = label.into();
+            h.on_screen(10.0, &screen(&cap(&o), els));
+            let j = h.take_jobs().pop().unwrap();
+            let o = h.on_model_done(20.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"press","el":"e1"}}"#.into()));
+            assert_eq!((act(&o).is_none(), card(&o).as_deref() == Some(ERR_RULE)), (refused, refused), "{label}");
+        }
     }
 
     #[test]

@@ -174,6 +174,21 @@ fn stop_drawing_finishes_the_turn_in_flight_and_talk_before_the_wake_word_is_dra
 }
 
 #[test]
+fn the_rest_of_an_order_that_was_cut_reaches_the_model_with_its_start() {
+    let d = start(dir("cut"), 0.1);
+    let mut s = connect(&d, std::process::id());
+    let mut got = Vec::new();
+    start_drawing(&d, &mut s, &mut got);
+    let order = "Robin please add a box called returns and a box called refunds and a box called complaints and connect all of them to the ledger and to the mailer for the evening report";
+    let mut partial = said(2, order);
+    partial["final"] = json!(false);
+    send(&mut s, partial);
+    assert!(wait_model(&d, 5.0, |m| m.iter().any(|t| t.contains("Request: ") && t.contains("called refunds"))), "{:?}", model_saw(&d));
+    send(&mut s, said(2, order));
+    assert!(wait_model(&d, 8.0, |m| m.iter().any(|t| t.contains(&format!("Heard, may hold a request to you: {order}")))), "{:?}", model_saw(&d));
+}
+
+#[test]
 fn an_end_in_other_words_saves_the_drawing_and_a_new_one_can_start() {
     let d = start(dir("model-end"), 0.3);
     let mut s = connect(&d, std::process::id());
@@ -337,4 +352,33 @@ fn orders_inside_one_long_utterance_run_once_and_the_talk_around_them_is_drawn_o
     assert_eq!(ends.len(), 1, "{audit}");
     assert_eq!(ends[0]["pointed"], 1, "{}", ends[0]);
     assert!(!audit.contains("gateway") && !audit.contains("Invoices"), "what was said is in the audit");
+}
+
+#[test]
+fn the_settings_window_hears_what_a_restart_would_stop() {
+    let d = start(dir("busy"), 0.0);
+    let mut s = connect(&d, 1);
+    let mut id = 0;
+    let mut hears = |s: &mut UnixStream, want: Value| {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            id += 1;
+            send(s, json!({"type":"settings_reload","id":id}));
+            let mut got = Vec::new();
+            assert!(wait_for(s, &mut got, 5.0, |g| g.iter().any(|m| m["reply_to"] == id)), "no answer");
+            let busy = &got.iter().find(|m| m["reply_to"] == id).unwrap()["busy"];
+            if *busy == want {
+                return;
+            }
+            assert!(Instant::now() < until, "{busy}, not {want}");
+        }
+    };
+    hears(&mut s, json!([]));
+    start_drawing(&d, &mut s, &mut Vec::new());
+    hears(&mut s, json!(["drawing"]));
+    send(&mut s, said(2, "Robin, stop drawing."));
+    hears(&mut s, json!([]));
+    // A question that waits for its screenshot.
+    send(&mut s, said(3, "Robin, what does this window say?"));
+    hears(&mut s, json!(["task"]));
 }

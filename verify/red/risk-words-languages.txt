@@ -1,0 +1,27 @@
+# made by 100x verify mutate
+# command: PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- risk_words safety:: a_never_send
+# defect: crates/robind/src/safety.rs:246 edit: a label is read as the text a confirm button answers
+# exit: 101
+# digest: 36142cf78977154c
+FAIL  risk-words-languages. a planted defect made the check fail at crates/robind/src/safety.rs:246: edit: a label is read as the text a confirm button answers (exit 101)
+running 22 tests
+..................... 21/22
+risk_words::tests::a_button_that_sends_deletes_or_pays_asks_in_every_language --- FAILED
+
+failures:
+
+---- risk_words::tests::a_button_that_sends_deletes_or_pays_asks_in_every_language stdout ----
+
+thread 'risk_words::tests::a_button_that_sends_deletes_or_pays_asks_in_every_language' (90696794) panicked at crates/robind/src/risk_words.rs:458:9:
+assertion `left == right` failed
+  left: [("send", "Verwijderd bericht verzenden")]
+ right: []
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    risk_words::tests::a_button_that_sends_deletes_or_pays_asks_in_every_language
+
+test result: FAILED. 21 passed; 1 failed; 0 ignored; 0 measured; 983 filtered out; finished in 0.34s
+
+error: test failed, to rerun pass `-p robind --lib`

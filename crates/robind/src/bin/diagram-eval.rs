@@ -9,7 +9,7 @@
 //! The conversations are written test text, never anything a user said.
 use robind::brain::Brain;
 use robind::diagram::graph::{parse_line, Graph, Op};
-use robind::diagram::phrase::asks_end;
+use robind::diagram::phrase::{asks_end, asks_for, box_order, BoxOrder};
 use robind::diagram::{END_WAITS, MAYBE};
 use robind::diagram::session::{find_claude, Event, LineBuf, Session};
 use serde_json::{json, Value};
@@ -33,8 +33,10 @@ fn may_end(turn: &str) -> bool {
     if turn.starts_with(ENDED) {
         return true;
     }
-    let (maybe, request) = (turn.strip_prefix(MAYBE), turn.strip_prefix("Request: "));
-    maybe.or(request).is_some_and(|t| asks_end(t, maybe.is_some()))
+    turn.lines().any(|l| {
+        let (maybe, request) = (l.strip_prefix(MAYBE), l.strip_prefix("Request: "));
+        maybe.or(request).is_some_and(|t| asks_end(t, maybe.is_some()))
+    })
 }
 
 /// What failed, or empty when the case passed.
@@ -135,6 +137,9 @@ async fn main() {
         let (mut asked, mut ended, mut elsewhere) = (false, false, false);
         for turn in c["turns"].as_array().unwrap() {
             let text = turn.as_str().unwrap();
+            let order = text.strip_prefix(MAYBE).or(text.strip_prefix("Request: "));
+            let (opens, request) = (g.is_blank(), !text.starts_with(MAYBE));
+            g.begin_turn(order.filter(|o| box_order(o, opens) == BoxOrder::Yes));
             let t0 = Instant::now();
             s.send(&text.replacen(ENDED, &format!("({END_WAITS})"), 1)).await.unwrap();
             let mut lines = LineBuf::default();
@@ -147,7 +152,11 @@ async fn main() {
                     elsewhere |= op == Op::Elsewhere;
                     if op != Op::Skip {
                         *ops += 1;
-                        if g.apply(&op) == Ok(true) {
+                        let done = match order {
+                            Some(o) => g.apply_asked(&op, |label| asks_for(o, opens, request, label)),
+                            None => g.apply(&op),
+                        };
+                        if done == Ok(true) {
                             *changed += 1;
                         }
                     }

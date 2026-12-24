@@ -101,8 +101,9 @@ export function buildElements(graph, lay, prev) {
   }
   for (const s of shapes) s.boundElements = bound.get(s.id) ?? null;
   // The system's name, above the drawing.
-  const b = bounds([...groups, ...arrows, ...shapes]);
-  if (graph.title && b) {
+  // Before anything else is drawn the title stands alone.
+  const b = bounds([...groups, ...arrows, ...shapes]) ?? { x: 0, y: 0 };
+  if (graph.title) {
     const w = textWidth(graph.title, TITLE_SIZE);
     texts.push(text(prev, ids.title(), graph.title, b.x, b.y - TITLE_SIZE * 1.25 - 28, w, TITLE_SIZE * 1.25, TITLE_SIZE, {
       textAlign: 'left', verticalAlign: 'top', strokeColor: '#1e1e1e',

@@ -29,6 +29,7 @@ pub mod listing;
 pub mod look;
 pub mod brain;
 pub mod codex;
+pub mod risk_words;
 pub mod safety;
 pub mod sites;
 pub mod mcp;

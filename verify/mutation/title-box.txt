@@ -1,0 +1,44 @@
+$ CARGO_TARGET_DIR=$HOME/.cache/robin-build/target-extra-box PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- diagram::graph::tests diagram::phrase::tests::an_order_for diagram::phrase::tests::words_to_robin diagram::tests::the_page_the_file diagram::tests::the_mark_counts diagram::tests::an_order_for_the_box diagram::tests::a_box_said_to_robin diagram::tests::the_first_order_names
+mutate title-box
+files crates/robind/src/diagram/graph.rs, crates/robind/src/diagram/phrase.rs, crates/robind/src/diagram/mod.rs
+planted 29 edits from the list you wrote.
+killed    29. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     29 of 29 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    crates/robind/src/diagram/graph.rs:469  edit: a connected or hand-changed box is hidden by a title. exit 101
+  killed    crates/robind/src/diagram/graph.rs:469  edit: a part in its group does not bring the box. exit 101
+  killed    crates/robind/src/diagram/graph.rs:472  edit: a longer title hides a new part mid-talk. exit 101
+  killed    crates/robind/src/diagram/graph.rs:528  edit: a title after the box leaves it. exit 101
+  killed    crates/robind/src/diagram/graph.rs:451  edit: a box asked for in other words stays hidden. exit 101
+  killed    crates/robind/src/diagram/graph.rs:447  edit: an undo does not bring the box back. exit 101
+  killed    crates/robind/src/diagram/graph.rs:432  edit: the lone box comes up with the next part. exit 101
+  killed    crates/robind/src/diagram/graph.rs:468  edit: the box stays hidden under a title that does not name it. exit 101
+  killed    crates/robind/src/diagram/graph.rs:480  edit: an order for the box is ignored. exit 101
+  killed    crates/robind/src/diagram/graph.rs:585  edit: an arrow before a second name is lost. exit 101
+  killed    crates/robind/src/diagram/graph.rs:585  edit: the page is not told of the arrow that waited. exit 101
+  killed    crates/robind/src/diagram/graph.rs:800  edit: an arrow deleted by hand comes back under a second name. exit 101
+  killed    crates/robind/src/diagram/graph.rs:613  edit: a removed box is forgotten. exit 101
+  killed    crates/robind/src/diagram/graph.rs:729  edit: a box deleted by hand is forgotten. exit 101
+  killed    crates/robind/src/diagram/graph.rs:434  edit: an order outlives its turn. exit 101
+  killed    crates/robind/src/diagram/phrase.rs:277  edit: an order after a comma is not read. exit 101
+  killed    crates/robind/src/diagram/phrase.rs:278  edit: an order after the name is not read. exit 101
+  killed    crates/robind/src/diagram/phrase.rs:307  edit: "to the diagram" is taken for the picture. exit 101
+  killed    crates/robind/src/diagram/phrase.rs:281  edit: the first words of a drawing order a box. exit 101
+  killed    crates/robind/src/diagram/phrase.rs:320  edit: two things in a first order name a picture. exit 101
+  killed    crates/robind/src/diagram/phrase.rs:314  edit: a "not" after the box takes the order back. exit 101
+  killed    crates/robind/src/diagram/phrase.rs:314  edit: "no box" orders one. exit 101
+  killed    crates/robind/src/diagram/phrase.rs:307  edit: a map box is taken for a map. exit 101
+  killed    crates/robind/src/diagram/phrase.rs:333  edit: "a box for it" shows none. exit 101
+  killed    crates/robind/src/diagram/phrase.rs:334  edit: talk about the subject shows its box. exit 101
+  killed    crates/robind/src/diagram/mod.rs:2051  edit: the first order shows a lone box. exit 101
+  killed    crates/robind/src/diagram/mod.rs:2466  edit: requests are applied as talk. exit 101
+  killed    crates/robind/src/diagram/mod.rs:2474  edit: the mark does not count a box an arrow brought. exit 101
+  killed    crates/robind/src/diagram/mod.rs:2096  edit: a box asked for is not pushed to the page. exit 101

@@ -61,12 +61,18 @@ const CODEX_OFF_MS: f64 = 60_000.0;
 /// How often the spare session is looked at while nobody draws: one on an app-server that was replaced keeps the old
 /// process alive.
 const SPARE_CHECK_MS: f64 = 60_000.0;
-/// A spare that failed to warm up is made again after this long.
+/// A spare whose warm-up turn failed is made again after this long: each one is billed.
 const SPARE_RETRY_MS: f64 = 600_000.0;
+/// One that failed before its turn cost nothing: again after this long, then twice as long each time, up to
+/// SPARE_RETRY_MS.
+const SPARE_AGAIN_MS: f64 = 5000.0;
 /// An older spare is replaced: each one costs a short model turn, also when nobody draws.
 const SPARE_MAX_AGE_MS: f64 = 4.0 * 3_600_000.0;
 /// A spare still warming up after this long may be stuck. A start opens its own session then.
 const SPARE_WARM_MS: f64 = 6000.0;
+/// Without Claude, a new drawing waits this long for a Codex that is still starting, and tries it again this often.
+const CODEX_WAIT_MS: f64 = 20_000.0;
+const CODEX_AGAIN_MS: f64 = 1000.0;
 const RECENT_PIECES: usize = 4;
 
 pub const DRAWING_LABEL: &str = "Drawing… (say “stop drawing” to end)";
@@ -89,8 +95,11 @@ fn now_ms() -> f64 {
 
 pub enum DgIn {
     Cmd(DiagramCmd),
-    /// Every transcript message. `robin`: the engine acted on this utterance (a normal Robin command).
-    Transcript { t: Transcript, robin: bool },
+    /// The AIs there are now, before a start: one may have been installed since robind started.
+    Ais { claude: Option<PathBuf>, codex: Option<crate::codex::Codex> },
+    /// Every transcript message. `robin`: the engine acted on this utterance (a normal Robin command). `goes_on`: it is
+    /// the start of a long order, and what comes next may belong to it (`split::Part`).
+    Transcript { t: Transcript, robin: bool, goes_on: bool },
     /// Said to Robin while drawing, not a command: the model does exactly this ("add a box called Payments").
     Request { text: String, speech_end: Option<f64> },
     /// The app heard the speaker start talking again. `held_the`: an order is held back and stops on "the" now
@@ -197,17 +206,21 @@ pub struct Piece {
     pub request: bool,
     /// Talk with Robin's name in it: a part of it may be meant for Robin. The model tells.
     pub maybe: bool,
+    /// The drawing was blank when it went to the model, and nothing went before it: "draw our bakery" names the picture.
+    pub opens: bool,
     /// The model may end the drawing over this: it can be for Robin, and speaks of an end (`phrase::asks_end`).
     pub may_end: bool,
     /// Not for the model: a removal whose last word never came. The person is asked for the name.
     pub no_name: bool,
+    /// What the model has to know about it first: AGAIN, WHOLE or GOES_ON.
+    pub note: Option<&'static str>,
 }
 
 impl Piece {
     fn new(text: String, speech_end: Option<f64>, request: bool) -> Piece {
         let maybe = !request && norm_words(&text).iter().any(|w| phrase::is_name(w));
         let may_end = (request || maybe) && phrase::asks_end(&text, maybe);
-        Piece { words: text.split_whitespace().count(), text, speech_end, request, maybe, may_end, no_name: false }
+        Piece { words: text.split_whitespace().count(), text, speech_end, request, maybe, opens: false, may_end, no_name: false, note: None }
     }
 
     /// Said after an end was asked for, it may be a wish to go on: the model tells. A mere goodbye is none.
@@ -254,8 +267,8 @@ pub const COMMIT_LATE_MS: f64 = 1500.0;
 pub const LONG_WORDS: usize = 30;
 /// The same while no turn runs: nothing is gained by waiting, and at 30 words the speaker sees nothing for 11 s.
 pub const LONG_WORDS_FREE: usize = 20;
-/// How many words of `rest` make a stretch that goes. Words that begin as an order wait longer: in two pieces they are
-/// talk, and the model does not do what they ask. The engine counts with the same limit.
+/// How many words of `rest` make a stretch that goes. Words that begin as an order wait longer: without the name, two
+/// pieces of it are talk, and the model does not do what they ask. The engine counts with the same limit.
 pub fn long_words(rest: &str, turn_runs: bool) -> usize {
     if turn_runs || crate::engine::begins_as_order(&normalize(rest)) { LONG_WORDS } else { LONG_WORDS_FREE }
 }
@@ -266,6 +279,9 @@ const SENTENCE_WORDS: usize = 8;
 /// So many words after Robin's name, and before it, go to the model in one piece: they may be a request.
 const NAME_WORDS: usize = 15;
 const BEFORE_NAME: usize = 8;
+/// In a sentence nothing ends, an order may be this many words long, and the name anywhere in it. What went to the model
+/// before the name was known goes again with it, and what went since the name goes again with what follows.
+const ORDER_SPAN: usize = 60;
 /// An order that stops on "the" waits this long for its last words.
 const UNFINISHED_MS: f64 = 2500.0;
 
@@ -276,12 +292,29 @@ struct Heard {
     speech_end: Option<f64>,
     robin: bool,
     closed: bool,
-    /// The words of this utterance taken so far, normalised.
+    /// The words of this utterance taken so far, normalised. The last `waits` of them are still in the buffer, and the
+    /// first `marked` went as words that may hold a request, or will: the model may have done what they ask.
     taken: Vec<String>,
+    waits: usize,
+    marked: usize,
     /// Words taken from the last utterance that its final did not have: they may come again at the start of this one.
     again: Vec<String>,
     /// How many words its text had when it last stopped on "the" or "a".
     article: Option<usize>,
+    /// The order it goes on from, when that was cut because nothing ended it.
+    follows: String,
+}
+
+impl Heard {
+    /// How many of its words are talk, and not said to Robin.
+    fn talk_words(&self) -> usize {
+        let all = self.text.split_whitespace().count();
+        match before_robin(&self.text) {
+            _ if !self.robin => all,
+            Some(pre) => pre.split_whitespace().count(),
+            None => self.taken.len().min(all),
+        }
+    }
 }
 
 /// How many words of an unfinished text can go now: up to its last finished sentence, or a stretch of `long` words
@@ -313,6 +346,9 @@ pub struct Tracker {
     /// When the speaker stopped after the last of them, and after the first.
     buf_end: Option<f64>,
     buf_first_end: Option<f64>,
+    /// How many of its words the model has already, and what it is told about them.
+    buf_again: usize,
+    buf_note: Option<&'static str>,
     /// The speaker started talking again at this time (from the app's `voice` message).
     voice: Option<f64>,
     /// Words of finished talk, and words of talk handed on. The audit shows both, so lost talk is seen.
@@ -324,6 +360,8 @@ pub struct Tracker {
     left: Option<(Vec<String>, f64)>,
     /// An order whose last words may still come.
     unfinished: Option<Unfinished>,
+    /// The words of the last order, when it was cut because it was long and nothing ended it, and when that was.
+    long_order: Option<(String, f64)>,
     /// "Robin." was all that was said: until then the next words are for Robin.
     called: Option<f64>,
     /// The app heard a voice at this time, and no words of it came yet.
@@ -538,6 +576,22 @@ fn takes_back(order: &str) -> bool {
     swap || back || w.iter().any(|w| matches!(w.as_str(), "undo" | "redo"))
 }
 
+/// The same for an order that the model may have carried out already and would get again: also "add a second box", "put two
+/// boxes there" and "reverse the arrow". Not "add a box for the new people": the box it adds is one with a name.
+fn more_twice(order: &str) -> bool {
+    const ADDS: &[&str] = &["add", "put", "draw", "insert", "create", "make", "place", "give", "need", "want"];
+    const COUNTED: &[&str] = &[
+        "new", "second", "third", "fourth", "fifth", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "few", "several", "couple", "pair", "extra",
+        "additional", "other", "copy",
+    ];
+    let w = norm_words(order);
+    let thing = |x: &&String| !phrase::takes(x) || matches!(x.as_str(), "a" | "an" | "and" | "or" | "also" | "just");
+    let counted = |x: &String| COUNTED.contains(&x.as_str()) || x.parse::<u32>().is_ok();
+    let adds = |i: usize| ADDS.contains(&w[i].as_str()) && w[i + 1..].iter().take(6).take_while(thing).any(counted);
+    let turns = w.iter().any(|x| matches!(x.as_str(), "reverse" | "flip" | "invert" | "duplicate" | "double")) || ["turn", "around"].iter().all(|x| w.iter().any(|y| y == x));
+    adds_up(order) || turns || (0..w.len()).any(adds)
+}
+
 /// The text ends a sentence: . ? or ! after a word that can end one.
 pub fn ends_sentence(text: &str) -> bool {
     let t = text.trim_end();
@@ -604,8 +658,17 @@ impl Tracker {
         let speech_end = self.buf_end.take();
         self.buf_first_end = None;
         self.voice = None;
-        self.sent_words += words;
-        Some(Piece::new(text, speech_end, false))
+        if let Some(h) = self.cur.as_mut() {
+            h.waits = 0;
+        }
+        self.sent_words += words - std::mem::take(&mut self.buf_again);
+        let mut piece = Piece::new(text, speech_end, false);
+        piece.note = self.buf_note.take();
+        if piece.note.is_some() {
+            piece.maybe = true;
+            piece.may_end = phrase::asks_end(&piece.text, true);
+        }
+        Some(piece)
     }
 
     /// The current utterance ended: the rest of its text joins the buffer.
@@ -617,15 +680,17 @@ impl Tracker {
         let h = self.cur.as_mut().unwrap();
         h.closed = true;
         let all = h.text.split_whitespace().count();
-        let talk = match before_robin(&h.text) {
-            _ if !h.robin => all,
-            Some(pre) => pre.split_whitespace().count(),
-            None => h.taken.len().min(all),
-        };
+        let talk = h.talk_words();
         self.called = (h.robin && calls_robin(&h.text)).then_some(now + FOLLOW_MS);
         self.heard_words += talk;
         self.robin_words += all - talk;
         self.left = Some((align::left_over(&h.taken, &h.text), now)).filter(|l| !l.0.is_empty());
+    }
+
+    /// The order that just closed was cut because it was long and nothing ended it: what is said next may belong to it.
+    pub fn order_goes_on(&mut self, now: f64) {
+        let order = self.cur.as_ref().filter(|h| h.closed && h.robin && !ends_sentence(&h.text));
+        self.long_order = order.map(|h| (h.text.split_whitespace().skip(h.talk_words()).collect::<Vec<_>>().join(" "), now));
     }
 
     /// The part of the current utterance not taken yet joins the buffer: its first `words` words, or all of it.
@@ -643,8 +708,41 @@ impl Tracker {
         if text.is_empty() {
             return;
         }
-        h.taken = all[..from].split_whitespace().chain(text.split_whitespace()).map(normalize).collect();
+        let head: Vec<&str> = all[..from].split_whitespace().collect();
+        h.taken = head.iter().copied().chain(text.split_whitespace()).map(normalize).collect();
         h.again.clear();
+        // What went already of the sentence it goes on with. The words that still wait go in the same line as these.
+        let whole = head.iter().rposition(|w| ends_sentence(w)).map_or(0, |i| i + 1);
+        let open = head.get(whole..head.len().saturating_sub(h.waits)).unwrap_or(&[]);
+        let name = |w: &[&str]| w.iter().rposition(|x| phrase::is_name(&normalize(x)));
+        let since: Option<Vec<&str>> = match name(open) {
+            Some(i) => Some(open[i..].to_vec()),
+            None if whole == 0 && !h.follows.is_empty() => Some(h.follows.split_whitespace().chain(open.iter().copied()).collect()),
+            None => None,
+        };
+        // "Robin from support …" is a person. "Robin and …" may be one, or the order goes on. Named again, it is a call.
+        let person = name(open).is_some_and(|i| open.get(i + 1) != Some(&"and") && name(&open[..i]).is_none()) && about_person(&open.join(" "));
+        let goes_on = since.as_ref().is_some_and(|w| w.len() < ORDER_SPAN) && !person;
+        let first: Vec<&str> = text.split_inclusive(['.', '?', '!']).next().unwrap_or("").split_whitespace().collect();
+        // An earlier name that is a person, or far back, does not hold what was said since: that comes with this name.
+        let again = !goes_on && self.buf_again == 0 && !open.is_empty() && name(&first).is_some();
+        let marked = h.marked.saturating_sub(whole).min(open.len());
+        let (had, note) = match since {
+            _ if again => {
+                let far = open.len().saturating_sub(ORDER_SPAN);
+                // From the "and" after words that must not run twice. "And a second box" would be one of them.
+                let joint = |i: usize| i == far || matches!(open[i], "and" | "so" | "then");
+                match (far..marked).find(|&i| joint(i) && !more_twice(&format!("add {}", open[i..marked].join(" ")))) {
+                    Some(i) => (open[i..].to_vec(), Some(WHOLE)),
+                    None if marked < open.len() => (open[marked.max(far)..].to_vec(), Some(AGAIN)),
+                    None => (Vec::new(), Some(GOES_ON)),
+                }
+            }
+            // An order cut in two is not carried out in halves. "Undo that" may have been, and twice it takes back two changes.
+            Some(w) if goes_on && self.buf.is_empty() && !more_twice(&w.join(" ")) => (w, Some(WHOLE)),
+            _ if goes_on => (Vec::new(), self.buf_note.or(Some(GOES_ON))),
+            _ => (Vec::new(), self.buf_note),
+        };
         // A filler alone is dropped. After other words it stays: "and" joins the sentence it continues.
         let label = self.unfinished.as_ref().is_some_and(|u| !u.guessed && wants_label(&u.piece.text)) && !norm_words(&text).iter().all(|w| phrase::is_um(w) || matches!(w.as_str(), "so" | "and" | "well"));
         if is_filler(&text) && self.buf.is_empty() && !label {
@@ -655,7 +753,17 @@ impl Tracker {
         // An order inside talk ("The gateway is slow, Robin, remove the" … ) is marked as cut too (`talk_without_name`).
         let w: Vec<&str> = text.split_whitespace().collect();
         let cut = article && words.is_none() && w.iter().rposition(|x| phrase::is_name(&normalize(x))).is_some_and(|i| removes_them(&normalize(&w[i + 1..].join(" "))));
-        self.buf.push(if cut { with_the(&text) + CUT_SHORT } else { text });
+        h.waits += w.len();
+        if note.is_some() || name(&w).is_some() {
+            h.marked = h.taken.len();
+        }
+        let text = if cut { with_the(&text) + CUT_SHORT } else { text };
+        self.buf_again += had.len();
+        self.buf_note = note;
+        self.buf.push(text);
+        if !had.is_empty() {
+            self.buf[0] = format!("{} {}", had.join(" "), self.buf[0]);
+        }
         self.buf_end = Some(end);
         self.buf_first_end.get_or_insert(end);
         // Words heard after the voice started: that voice is accounted for.
@@ -684,7 +792,8 @@ impl Tracker {
         if self.cur.as_ref().map(|h| h.id) != Some(t.utterance) {
             self.close_cur(now);
             let again = self.left.take().filter(|l| now - l.1 <= split::AGAIN_MS).map(|l| l.0).unwrap_or_default();
-            self.cur = Some(Heard { id: t.utterance, text: String::new(), speech_end: None, robin: false, closed: false, taken: Vec::new(), again, article: None });
+            let follows = self.long_order.take().filter(|o| now - o.1 <= split::AGAIN_MS).map(|o| o.0).unwrap_or_default();
+            self.cur = Some(Heard { id: t.utterance, text: String::new(), speech_end: None, robin: false, closed: false, taken: Vec::new(), waits: 0, marked: 0, again, article: None, follows });
         }
         let h = self.cur.as_mut().unwrap();
         if h.closed {
@@ -795,6 +904,10 @@ impl Tracker {
         let held = self.buf.last().is_some_and(|b| text.starts_with(&normalize(b)));
         if held {
             self.buf.pop();
+            (self.buf_again, self.buf_note) = (0, None);
+            if let Some(h) = self.cur.as_mut() {
+                h.waits = 0;
+            }
         }
         // Nothing happened yet, so it was said once more: it runs once.
         let besides = |held: &str| one_more(text) && !one_more(held);
@@ -1027,8 +1140,18 @@ const NOT_REMOVED: &str = "I missed what to remove, so it is still there.";
 /// take back one more change.
 const MAY_NOT_BE_DONE: &str = "That may not be done. Check the board, then ask again if you need to.";
 
+/// The card when Codex kept missing its start and there is no Claude.
+const CODEX_LATE: &str = "Codex did not start in time. Say “Robin, start a diagram” to try again.";
+
 /// Before talk that may hold a request. The system prompt says what to do with it.
 pub const MAYBE: &str = "Heard, may hold a request to you: ";
+
+/// Before a line whose first words went as talk, because the name came after them.
+const AGAIN: &str = "The next line begins with words you got as talk before. Now they may be for you: do what they ask. Draw only what is new in them.";
+/// Before a line that says a sentence with the name in it again from the name on, now that there is more of it.
+const WHOLE: &str = "The next line begins with words you got before, with your name in them, and goes on from there. Do what it asks of you as a whole, but nothing you did already. Draw only what is new in it.";
+/// The same without the words from before, because they hold an order that must not run twice.
+const GOES_ON: &str = "The next line goes on from the last words with your name in them. Together they may ask something of you: do that now, but nothing you did already.";
 
 /// The user message for one turn. `graph_note`: the diagram, when it changed since this session was seeded.
 /// Talk goes as "Heard: …", requests to Robin as "Request: …", in the order they came. Talk with Robin's name in it is
@@ -1049,6 +1172,9 @@ pub fn turn_message(pieces: &[Piece], graph_note: Option<&Graph>, user_notes: &[
         lines.extend(next);
     };
     for p in pieces {
+        if let Some(n) = p.note {
+            talk(&mut heard, Some(format!("({n})")));
+        }
         if p.request {
             talk(&mut heard, Some(format!("Request: {}", p.text)));
         } else if p.maybe {
@@ -1104,6 +1230,8 @@ struct Turn {
     first_rev: Option<u64>,
     ops: u32,
     changed: u32,
+    /// Shapes it put on the board: the number the mark shows.
+    shapes: i64,
     bad_lines: u32,
     done: Option<f64>,
     drawn: Option<f64>,
@@ -1187,6 +1315,10 @@ struct Active {
     end_waits: bool,
     /// Since when nothing speaks against that end.
     end_clear: Option<f64>,
+    /// Claude may not be used: signed out, or not on the user's subscription.
+    no_claude: bool,
+    /// When to try Codex again, which is still starting.
+    codex_at: Option<f64>,
 }
 
 impl Active {
@@ -1237,6 +1369,8 @@ impl Active {
             before_point: 0,
             end_waits: false,
             end_clear: None,
+            no_claude: false,
+            codex_at: None,
             missed: VecDeque::new(),
             lines: LineBuf::default(),
             url,
@@ -1368,6 +1502,8 @@ struct Ctl {
     spare: Option<Slot>,
     /// When to look at the spare again: to make one, or to replace one.
     spare_at: Option<f64>,
+    /// How many spares in a row failed before their turn.
+    spare_fails: u32,
 }
 
 async fn run(
@@ -1409,6 +1545,7 @@ async fn run(
         waiting: Vec::new(),
         spare: None,
         spare_at: None,
+        spare_fails: 0,
     };
     // Its thread waits for the app-server, which is starting now too.
     c.make_spare(now_ms());
@@ -1463,6 +1600,7 @@ impl Ctl {
         if let Some(st) = &self.st {
             min(st.page_check_at);
             min(st.status_until);
+            min(st.codex_at);
             min(st.tracker.deadline());
             if st.end_waits && st.turn.is_none() && st.stopping.is_none() {
                 let now = now_ms();
@@ -1490,11 +1628,15 @@ impl Ctl {
 
     async fn spawn_session(&mut self, first: &str, seed_rev: u64) -> Option<Slot> {
         self.next_sid += 1;
-        let codex = self.cfg.codex.clone().filter(|c| c.is_up() && now_ms() >= self.codex_off_until);
+        let now = now_ms();
+        let claude = self.claude();
+        // Without Claude a new drawing always asks Codex: the user may have signed in since it last refused.
+        let ask = claude.is_none() && self.is_new(now) && now >= self.codex_off_until;
+        let codex = self.cfg.codex.clone().filter(|c| self.codex_works(now) || ask && c.fault().as_deref() != Some("codex_limit"));
         let spawned = match codex {
             Some(c) => Ok(Session::spawn_codex(self.next_sid, c, self.sess_tx.clone())),
             None => {
-                let claude = self.cfg.claude.clone()?;
+                let claude = claude?;
                 let _ = std::fs::create_dir_all(&self.cwd);
                 Session::spawn(self.next_sid, &claude, &self.cfg.model, &self.cwd, self.sess_tx.clone())
             }
@@ -1546,6 +1688,37 @@ impl Ctl {
         self.cfg.codex.as_ref().is_some_and(|c| c.is_up()) && now >= self.codex_off_until
     }
 
+    /// Codex runs, or a start may still bring it up: nothing says that the user has to do something first.
+    fn codex_may_start(&self, now: f64) -> bool {
+        let refuses = |c: &crate::codex::Codex| c.fault().is_some_and(|e| crate::codex::needs_sign_in(&e) || e == "codex_limit");
+        now >= self.codex_off_until && self.cfg.codex.as_ref().is_some_and(|c| !refuses(c))
+    }
+
+    fn is_new(&self, now: f64) -> bool {
+        self.st.as_ref().is_some_and(|st| now < st.started + CODEX_WAIT_MS)
+    }
+
+    /// The drawing is new and can still wait for a Codex that is starting.
+    fn codex_comes(&self, now: f64) -> bool {
+        self.is_new(now) && self.codex_may_start(now)
+    }
+
+    /// The Claude CLI, unless this drawing met one it may not use.
+    fn claude(&self) -> Option<PathBuf> {
+        self.cfg.claude.clone().filter(|_| !self.st.as_ref().is_some_and(|st| st.no_claude))
+    }
+
+    /// Neither Codex nor Claude serves the new drawing: what the mark says, and a card with what to do about it.
+    fn no_model(&self) -> &'static str {
+        let Some(codex) = self.cfg.codex.as_ref().filter(|_| self.claude().is_none()) else { return "Claude did not start" };
+        let text = match codex.fault().as_deref() {
+            None | Some("codex_timeout" | "codex_down" | "codex_error") => CODEX_LATE,
+            Some(e) => crate::look::model_down(e).unwrap_or(crate::look::ERR_NO_CLAUDE),
+        };
+        self.send(Out::Send(Outgoing::Card { text: text.into(), ttl_ms: crate::look::card_ttl(text), error: true }));
+        "Codex did not start"
+    }
+
     /// A drawing that starts now can use the spare.
     fn spare_good(&self, now: f64) -> bool {
         let (Some(s), Some(codex)) = (&self.spare, &self.cfg.codex) else { return false };
@@ -1558,18 +1731,32 @@ impl Ctl {
         if self.spare_good(now) {
             return;
         }
-        let stuck = self.spare.as_ref().is_some_and(|s| !s.ready);
+        let stuck = self.spare.as_ref().filter(|s| !s.ready).map(|s| s.first.is_none());
         self.drop_spare();
-        if stuck {
-            self.spare_at = Some(now + SPARE_RETRY_MS);
-        } else if self.codex_works(now) {
+        if let Some(billed) = stuck {
+            self.spare_failed(now, billed);
+        } else if self.codex_may_start(now) {
             self.make_spare(now);
         }
     }
 
+    /// When the next spare is made. `billed`: its warm-up turn went out. Before that, a busy Mac made the app-server or
+    /// the thread miss its start: the next try comes soon, and starts the app-server when that is what failed.
+    fn spare_failed(&mut self, now: f64, billed: bool) {
+        let wait = if billed {
+            SPARE_RETRY_MS
+        } else {
+            self.spare_fails += 1;
+            (SPARE_AGAIN_MS * f64::from(1u32 << (self.spare_fails - 1).min(16))).min(SPARE_RETRY_MS)
+        };
+        self.spare_at = Some(now + wait);
+    }
+
     /// The spare for a drawing that starts now. One that is no good is thrown away.
     fn take_spare(&mut self, now: f64) -> Option<Slot> {
-        if !self.spare_good(now) {
+        // Its app-server is starting: without Claude nothing is faster.
+        let opening = self.spare.as_ref().is_some_and(|s| s.first.is_some()) && self.claude().is_none() && self.codex_comes(now);
+        if !opening && !self.spare_good(now) {
             self.drop_spare();
             return None;
         }
@@ -1583,6 +1770,8 @@ impl Ctl {
     /// next start meets it again and says so.
     async fn on_spare(&mut self, now: f64, ev: Event) {
         let Some(slot) = self.spare.as_mut() else { return };
+        // Only a thread that never opened ends before the first message.
+        let billed = slot.first.is_none() || ev != Event::Exited;
         let ok = match ev {
             Event::Account(a) => match slot.first.take() {
                 Some(first) if a.check().is_ok() => slot.s.send(&first).await.is_ok(),
@@ -1599,16 +1788,13 @@ impl Ctl {
             }
             Event::Exited => false,
         };
-        // Its thread was open: the account came, and the first message went after it.
-        let opened = slot.first.is_none();
         if !ok {
-            eprintln!("robind: spare diagram session failed");
+            eprintln!("robind: spare diagram session failed billed={billed}");
             self.drop_spare();
-            // On a busy Mac the app-server can miss its first start: the next one is made soon after it is up. After a
-            // turn that failed it is not: each one is billed.
-            self.spare_at = Some(now + if opened || self.codex_works(now) { SPARE_RETRY_MS } else { SPARE_CHECK_MS });
+            self.spare_failed(now, billed);
         } else if slot.ready {
             eprintln!("robind: spare diagram session {} ready in {:.0} ms", slot.s.id, now - slot.started);
+            self.spare_fails = 0;
         }
     }
 
@@ -1622,10 +1808,19 @@ impl Ctl {
         }
         match m {
             DgIn::Cmd(DiagramCmd::Start { topic }) => self.start(topic).await,
+            DgIn::Ais { claude, codex } => {
+                self.cfg.claude = self.cfg.claude.take().or(claude);
+                self.cfg.codex = self.cfg.codex.take().or(codex);
+            }
             DgIn::Cmd(DiagramCmd::Stop) => self.ask_stop().await,
             DgIn::Cmd(DiagramCmd::Clear) => self.clear_board(),
             DgIn::Reset => self.reset().await,
-            DgIn::Transcript { t, robin } => self.on_transcript(&t, robin).await,
+            DgIn::Transcript { t, robin, goes_on } => {
+                self.on_transcript(&t, robin).await;
+                if let Some(st) = self.st.as_mut().filter(|_| goes_on) {
+                    st.tracker.order_goes_on(now_ms());
+                }
+            }
             DgIn::Request { text, speech_end } => self.on_request(&text, speech_end).await,
             DgIn::Voice { t, held_the } => {
                 if let Some(st) = self.st.as_mut() {
@@ -1729,8 +1924,9 @@ impl Ctl {
             None => self.spawn_session(WARM_TURN, 0).await,
         };
         if slot.is_none() {
+            let label = self.no_model();
             self.st = None;
-            self.fail_start("claude_start", "Claude did not start");
+            self.fail_start("claude_start", label);
             return;
         }
         self.st.as_mut().unwrap().cur = slot;
@@ -1766,14 +1962,14 @@ impl Ctl {
     }
 
     /// After a turn: what it did, for a moment, then the resting label.
-    fn turn_label(&mut self, now: f64, changed: u32) {
+    fn turn_label(&mut self, now: f64, shapes: i64) {
         let resting = self.resting_label();
         self.set_resting(&resting);
         let Some(st) = self.st.as_mut() else { return };
         if st.stopping.is_some() {
             return;
         }
-        let text = match changed {
+        let text = match shapes {
             0 if st.graph.nodes.is_empty() => "Nothing to draw yet".to_string(),
             0 => "Nothing new to draw".to_string(),
             1 => "Drew 1 shape".to_string(),
@@ -2119,10 +2315,18 @@ impl Ctl {
         // Words that may end the drawing go without the requests after them: the model draws nothing said after an end.
         let end = st.queue.iter().position(|p| p.may_end).filter(|&e| st.queue[e + 1..].iter().any(Piece::takes_end_back));
         let later = st.queue.split_off(end.map_or(st.queue.len(), |e| e + 1));
-        let pieces = std::mem::replace(&mut st.queue, later);
+        let mut pieces = std::mem::replace(&mut st.queue, later);
         let old = st.before_point.min(pieces.len());
         st.before_point -= old;
         let no_mark = old > 0 && !pieces[old..].iter().any(|p| p.request || p.maybe);
+        // A box somebody asks for is shown now if the drawing holds it back. The model hears of it in the note.
+        if let Some(p) = pieces.first_mut() {
+            p.opens |= st.graph.is_blank();
+        }
+        let had = st.graph.shapes();
+        let orders = pieces.iter().filter(|p| (p.request || p.maybe) && phrase::box_order(&p.text, p.opens) == phrase::BoxOrder::Yes);
+        let shown = st.graph.begin_turn(orders.map(|p| p.text.as_str()));
+        let shapes = st.graph.shapes() as i64 - had as i64;
         let note = (st.graph.rev != cur.seed_rev).then_some(&st.graph);
         let mut notes = std::mem::take(&mut st.notes);
         if st.next.is_some() {
@@ -2148,10 +2352,11 @@ impl Ctl {
             speech_end: pieces.first().and_then(|p| p.speech_end),
             pieces,
             first_token: None,
-            first_op: None,
-            first_rev: None,
+            first_op: shown.then_some(now),
+            first_rev: shown.then_some(st.graph.rev),
             ops: 0,
-            changed: 0,
+            changed: u32::from(shown),
+            shapes,
             bad_lines: 0,
             done: None,
             drawn: None,
@@ -2161,6 +2366,11 @@ impl Ctl {
             end: false,
             elsewhere: false,
         });
+        if shown {
+            self.push_graph();
+            self.save.mark(now);
+        }
+        let Some(cur) = self.st.as_mut().and_then(|st| st.cur.as_mut()) else { return };
         if let Err(e) = cur.s.send(&text).await {
             eprintln!("robind: diagram session write failed: {e}");
             Box::pin(self.session_failed(now, "write")).await;
@@ -2172,6 +2382,7 @@ impl Ctl {
         if self.spare.as_ref().is_some_and(|s| s.s.id == sid) {
             return self.on_spare(now, ev).await;
         }
+        let no_claude = self.claude().is_none();
         let Some(st) = self.st.as_mut() else { return };
         let is_cur = st.cur.as_ref().is_some_and(|s| s.s.id == sid);
         let is_next = st.next.as_ref().is_some_and(|s| s.s.id == sid);
@@ -2216,6 +2427,14 @@ impl Ctl {
                             eprintln!("robind: diagram session write failed: {e}");
                         }
                     }
+                }
+                // Codex is up or still starting: the drawing goes there, and Claude is not asked again.
+                Err(_) if is_cur && self.codex_comes(now) => {
+                    let st = self.st.as_mut().unwrap();
+                    if let Some(old) = st.cur.take() {
+                        old.s.kill();
+                    }
+                    (st.no_claude, st.codex_at) = (true, Some(now));
                 }
                 Err(p) => {
                     eprintln!("robind: claude account not usable ({}): refusing", if p.is_some() { "signed out" } else { "API key or other provider" });
@@ -2298,6 +2517,7 @@ impl Ctl {
                 }
                 st.failures = 0;
                 let (changed, cleared) = (turn.changed, turn.cleared);
+                let shapes = if changed == 0 { 0 } else { turn.shapes.max(1) };
                 // Asked again whether it still holds: the user may have said more since.
                 // An end that a request stopped holds again when that request was not for the drawing, and nothing else was said to
                 // Robin ("wait, not yet. And email it to Dana").
@@ -2320,7 +2540,7 @@ impl Ctl {
                     return;
                 }
                 if !cleared {
-                    self.turn_label(now, changed);
+                    self.turn_label(now, shapes);
                 }
                 let st = self.st.as_mut().unwrap();
                 let cur = st.cur.as_mut().unwrap();
@@ -2340,6 +2560,18 @@ impl Ctl {
                 self.finish_stop_if_done();
             }
             Event::Exited => {
+                // The app-server is not up yet and nothing was sent: the talk waits for the next try.
+                if is_cur && slot.s.is_codex() && slot.first.is_some() && no_claude {
+                    if self.codex_comes(now) {
+                        let st = self.st.as_mut().unwrap();
+                        st.cur = None;
+                        st.codex_at = Some(now + CODEX_AGAIN_MS);
+                    } else {
+                        let label = self.no_model();
+                        self.stop("claude_start", Some(label));
+                    }
+                    return;
+                }
                 if slot.s.is_codex() {
                     self.codex_off_until = now + CODEX_OFF_MS;
                 }
@@ -2523,9 +2755,18 @@ impl Ctl {
         if turn.pieces.iter().any(|p| p.request || named(p)) {
             st.graph.allow(&op);
         }
-        match st.graph.apply(&op) {
+        let had = st.graph.shapes() as i64;
+        let to_robin = || turn.pieces.iter().filter(|p| p.request || p.maybe);
+        let applied = match to_robin().next() {
+            Some(_) => st.graph.apply_asked(&op, |label| to_robin().any(|p| phrase::asks_for(&p.text, p.opens, p.request, label))),
+            None => st.graph.apply(&op),
+        };
+        match applied {
             Ok(true) => {
                 turn.changed += 1;
+                // An arrow can bring its box along, and the title can take one away that this turn drew.
+                let more = st.graph.shapes() as i64 - had;
+                turn.shapes += if matches!(op, Op::Title { .. }) { 1 + more } else { more.max(1) };
                 if turn.first_op.is_none() {
                     turn.first_op = Some(now);
                     turn.first_rev = Some(st.graph.rev);
@@ -2619,6 +2860,15 @@ impl Ctl {
         }
         if self.nobody_draws() && self.spare_at.is_some_and(|t| now + 0.5 >= t) {
             self.check_spare(now);
+        }
+        if self.st.as_mut().is_some_and(|st| st.codex_at.take_if(|t| now + 0.5 >= *t).is_some()) {
+            let slot = self.spawn_session(WARM_TURN, 0).await;
+            if slot.is_none() {
+                let label = self.no_model();
+                self.stop("claude_start", Some(label));
+                return;
+            }
+            self.st.as_mut().unwrap().cur = slot;
         }
         let Some(st) = self.st.as_mut() else { return };
         if !st.lesson && now >= st.last_speech + IDLE_END_MS {
@@ -3023,16 +3273,22 @@ mod tests {
             cfg, out, active: Arc::new(AtomicBool::new(false)), label: Arc::new(std::sync::Mutex::new(String::new())),
             names: Arc::new(std::sync::Mutex::new(Names::default())), sess_tx, board_tx, board: None, st: None, save: Saver::default(), saver,
             opened_tx, next_sid: 0, idle_at: None, cwd: std::env::temp_dir(), codex_off_until: 0.0, waiting: Vec::new(),
-            spare: None, spare_at: None,
+            spare: None, spare_at: None, spare_fails: 0,
         };
         (c, seen)
     }
 
     /// A controller on a scripted Codex, its session events, and the folder its boards go to.
     async fn codex_ctl(f: &crate::codex::fake::Fake) -> (Ctl, UnboundedReceiver<Out>, UnboundedReceiver<(u64, Event)>, PathBuf) {
+        let c = cold_codex_ctl(f);
+        drop(c.0.cfg.codex.as_ref().unwrap().thread("s", "low").await.unwrap());
+        c
+    }
+
+    /// The same, and its app-server is not started yet.
+    fn cold_codex_ctl(f: &crate::codex::fake::Fake) -> (Ctl, UnboundedReceiver<Out>, UnboundedReceiver<(u64, Event)>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("robin-spare-{}", board::random_token()));
         let codex = crate::codex::Codex::with_backoff(f.launch(), dir.clone(), "m", "low", Duration::from_millis(40));
-        drop(codex.thread("s", "low").await.unwrap());
         let (mut c, seen) = ctl_out();
         let (sess_tx, events) = mpsc::unbounded_channel();
         c.sess_tx = sess_tx;
@@ -3074,6 +3330,21 @@ mod tests {
         c.spare_at = Some(0.0);
         c.tick().await;
         assert_eq!(c.spare.as_ref().unwrap().s.id, next, "a good one stays");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_ai_installed_since_robind_started_draws() {
+        let f = crate::codex::fake::Fake::new();
+        let (mut c, _seen, mut events, dir) = codex_ctl(&f).await;
+        c.cfg.codex = None;
+        c.start(Some("the checkout flow".into())).await;
+        assert!(c.st.is_none(), "there is no AI to draw with");
+        // Robin starts it for this drawing: its app-server is not up yet.
+        let codex = crate::codex::Codex::with_backoff(f.launch(), dir.clone(), "m", "low", Duration::from_millis(40));
+        c.take(DgIn::Ais { claude: None, codex: Some(codex) }).await;
+        c.start(Some("the checkout flow".into())).await;
+        until(&mut c, &mut events, |c| c.st.as_ref().unwrap().turn.is_some()).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3138,11 +3409,140 @@ mod tests {
         assert_ne!(c.spare.as_ref().unwrap().s.id, sid);
         until(&mut c, &mut events, |c| c.spare.as_ref().unwrap().ready).await;
         assert!(c.spare.as_ref().unwrap().s.is_on(&codex));
-        // Codex goes away: the spare goes, and none is made until it is back.
+        // Codex goes away: the next spare starts it.
         codex.stop();
         c.spare_at = Some(0.0);
         c.tick().await;
-        assert!(c.spare.is_none() && c.spare_at.is_some_and(|t| t > now_ms()));
+        until(&mut c, &mut events, |c| c.spare.as_ref().unwrap().ready).await;
+        assert!(c.spare.as_ref().unwrap().s.is_on(&codex));
+    }
+
+    #[tokio::test]
+    async fn a_spare_that_missed_its_start_is_tried_again_soon_with_growing_pauses() {
+        let f = crate::codex::fake::Fake::new();
+        // The app-server misses its start and nobody asks Codex anything.
+        f.fail_launches.store(3, Ordering::SeqCst);
+        let (mut c, mut seen, mut events, _) = cold_codex_ctl(&f);
+        c.make_spare(now_ms());
+        for wait in [5000.0, 10_000.0, 20_000.0] {
+            until(&mut c, &mut events, |c| c.spare.is_none()).await;
+            let next = c.spare_at.unwrap() - now_ms();
+            assert!((wait - 1000.0..=wait).contains(&next), "{next} instead of {wait}");
+            c.spare_at = Some(0.0);
+            c.tick().await;
+        }
+        until(&mut c, &mut events, |c| c.spare.as_ref().unwrap().ready).await;
+        assert_eq!(turns_run(&f), 1);
+        // The app-server is up and the thread misses its start: the pauses begin again.
+        c.drop_spare();
+        c.make_spare(now_ms());
+        let sid = c.spare.as_ref().unwrap().s.id;
+        c.on_session(sid, Event::Exited).await;
+        assert!(c.spare_at.unwrap() <= now_ms() + 5000.0);
+        assert!(marks(&mut seen).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_app_server_that_failed_for_the_spare_starts_at_once_for_a_question() {
+        let f = crate::codex::fake::Fake::new();
+        f.fail_launches.store(1, Ordering::SeqCst);
+        let (mut c, _seen, mut events, dir) = cold_codex_ctl(&f);
+        // A failed start that somebody waited for rules out the next ones for this long.
+        let codex = crate::codex::Codex::with_backoff(f.launch(), dir, "m", "low", Duration::from_secs(60));
+        c.cfg.codex = Some(codex.clone());
+        c.make_spare(now_ms());
+        until(&mut c, &mut events, |c| c.spare.is_none()).await;
+        assert!(codex.thread("look", "low").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_spare_that_codex_refused_for_the_sign_in_is_not_started_again() {
+        let mut f = crate::codex::fake::Fake::new();
+        f.account = "";
+        let (mut c, _seen, mut events, _) = cold_codex_ctl(&f);
+        c.make_spare(now_ms());
+        until(&mut c, &mut events, |c| c.spare.is_none()).await;
+        for _ in 0..3 {
+            c.spare_at = Some(0.0);
+            c.tick().await;
+            assert!(c.spare.is_none() && c.spare_at.unwrap() > now_ms());
+        }
+        assert_eq!(c.cfg.codex.as_ref().unwrap().launches(), 1);
+    }
+
+    /// Runs the session events and the timers until `done`.
+    async fn run_until(c: &mut Ctl, events: &mut UnboundedReceiver<(u64, Event)>, done: impl Fn(&Ctl) -> bool) {
+        for _ in 0..1500 {
+            if done(c) {
+                return;
+            }
+            if let Ok(Some((sid, ev))) = tokio::time::timeout(Duration::from_millis(20), events.recv()).await {
+                c.on_session(sid, ev).await;
+            }
+            c.tick().await;
+        }
+        panic!("it never came");
+    }
+
+    #[tokio::test]
+    async fn a_drawing_that_starts_before_codex_does_waits_for_it_and_draws_what_was_said() {
+        for why in ["no Claude", "no Claude, no spare", "Claude signed out"] {
+            let f = crate::codex::fake::Fake::new();
+            f.fail_launches.store(1, Ordering::SeqCst);
+            let (mut c, mut seen, mut events, dir) = cold_codex_ctl(&f);
+            if why != "no Claude, no spare" {
+                c.make_spare(now_ms());
+            }
+            if why == "Claude signed out" {
+                std::fs::create_dir_all(&dir).unwrap();
+                let cli = dir.join("claude");
+                std::fs::write(&cli, "#!/bin/sh\nexec /bin/cat >/dev/null\n").unwrap();
+                std::fs::set_permissions(&cli, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+                c.cfg.claude = Some(cli);
+            }
+            c.start(Some("the checkout flow".into())).await;
+            let said = "the web app calls the api and the api writes every order into the database";
+            c.on_transcript(&tr(1, said, true, Some(now_ms())), false).await;
+            if why == "Claude signed out" {
+                let sid = c.st.as_ref().unwrap().cur.as_ref().unwrap().s.id;
+                c.on_session(sid, Event::Account(session::Account { provider: Some("firstParty".into()), ..Default::default() })).await;
+            }
+            run_until(&mut c, &mut events, |c| c.st.as_ref().expect(why).turns > 0 && c.st.as_ref().unwrap().queue.is_empty()).await;
+            run_until(&mut c, &mut events, |_| f.seen.lock().unwrap().asked.join("\n").contains(said)).await;
+            let asked = f.seen.lock().unwrap().asked.join("\n");
+            for x in ["start a diagram of the checkout flow", said] {
+                assert_eq!(asked.matches(x).count(), 1, "{why}: {x:?} in {asked:?}");
+            }
+            assert!(marks(&mut seen).iter().all(|m| m.0 != PresenceState::Error), "{why}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_drawing_that_no_model_can_serve_says_what_to_do() {
+        for (account, card) in [("", crate::look::ERR_CODEX_SIGNED_OUT), ("apiKey", crate::look::ERR_NO_CLAUDE), ("hangs", CODEX_LATE)] {
+            let mut f = crate::codex::fake::Fake::new();
+            (f.account, f.hang_start) = (account, account == "hangs");
+            let (mut c, mut seen, mut events, dir) = cold_codex_ctl(&f);
+            c.cfg.spare = false;
+            let codex = c.cfg.codex.clone().unwrap();
+            for launches in 1..=2 {
+                c.start(None).await;
+                if account == "hangs" {
+                    // The wait is over when this start fails.
+                    c.st.as_mut().unwrap().started -= CODEX_WAIT_MS;
+                }
+                run_until(&mut c, &mut events, |c| c.st.is_none()).await;
+                assert_eq!(codex.launches(), launches, "said again, Codex is asked again");
+                let shown: Vec<Outgoing> = std::iter::from_fn(|| seen.try_recv().ok()).filter_map(|o| if let Out::Send(m) = o { Some(m) } else { None }).collect();
+                let cards: Vec<_> = shown.iter().filter_map(|m| if let Outgoing::Card { text, error: true, .. } = m { Some(text.as_str()) } else { None }).collect();
+                assert_eq!(cards, [card]);
+                assert!(shown.iter().any(|m| matches!(m, Outgoing::Presence { state: PresenceState::Error, label: Some(l) } if l == "Codex did not start")));
+                // The backoff after a failed start.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[tokio::test]
@@ -3153,8 +3553,11 @@ mod tests {
         let failed = || Event::Result { is_error: true, problem: Some(Problem::Limit) };
         for ev in [Event::Account(key("ANTHROPIC_API_KEY")), Event::Init { api_key_source: "ANTHROPIC_API_KEY".into() }, failed(), Event::Exited] {
             c.make_spare(now_ms());
-            let sid = c.spare.as_ref().unwrap().s.id;
-            c.spare.as_mut().unwrap().init_ok = true;
+            let spare = c.spare.as_mut().unwrap();
+            let sid = spare.s.id;
+            spare.init_ok = true;
+            // It ended in its turn.
+            spare.first.take_if(|_| ev == Event::Exited);
             c.on_session(sid, ev).await;
             assert!(c.spare.is_none());
             assert!(c.spare_at.unwrap() > now_ms() + SPARE_CHECK_MS, "not again at once");
@@ -3164,12 +3567,6 @@ mod tests {
         let sid = c.spare.as_ref().unwrap().s.id;
         c.on_session(sid, Event::Result { is_error: false, problem: None }).await;
         assert!(c.spare.is_none());
-        // Codex itself was not there: looked at again soon.
-        c.cfg.codex.as_ref().unwrap().stop();
-        c.make_spare(now_ms());
-        let sid = c.spare.as_ref().unwrap().s.id;
-        c.on_session(sid, Event::Exited).await;
-        assert!(c.spare.is_none() && c.spare_at.unwrap() <= now_ms() + SPARE_CHECK_MS);
         assert!(marks(&mut seen).is_empty());
     }
 
@@ -3364,7 +3761,7 @@ mod tests {
     fn turn(pieces: Vec<Piece>) -> Turn {
         Turn {
             sid: 1, n: 1, sent: now_ms(), speech_end: None, pieces, first_token: None, first_op: None, first_rev: None, ops: 0, changed: 0,
-            bad_lines: 0, done: None, drawn: None, failed: None, cleared: false, no_mark: false, end: false, elsewhere: false,
+            shapes: 0, bad_lines: 0, done: None, drawn: None, failed: None, cleared: false, no_mark: false, end: false, elsewhere: false,
         }
     }
 
@@ -3538,6 +3935,135 @@ mod tests {
     async fn answer(c: &mut Ctl, sid: u64, ops: &str) {
         c.on_session(sid, Event::Delta(format!("{ops}\n"))).await;
         c.on_session(sid, Event::Result { is_error: false, problem: None }).await;
+    }
+
+    /// The opening of a talk about the checkout service: the title, and a box that only names it.
+    const OPENING: [&str; 2] = [r#"{"title":"Checkout Service"}"#, r#"{"node":{"id":"checkout","label":"Checkout Service"}}"#];
+    const PART: &str = r#"{"node":{"id":"stripe","label":"Stripe"}}"#;
+    const ARROW: &str = r#"{"edge":{"from":"checkout","to":"stripe"}}"#;
+
+    #[tokio::test]
+    async fn the_page_the_file_and_the_model_see_the_same_boxes() {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let (mut c, _seen) = asked(vec![piece("so we are building a checkout service", false)]);
+        let dir = std::env::temp_dir().join(format!("robin-title-{}", board::random_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let b = Board::start(dir.canonicalize().unwrap(), c.board_tx.clone()).await.unwrap();
+        let at = b.reset();
+        let host = at["http://".len()..].split('/').next().unwrap().to_string();
+        let mut req = format!("{}ws", at.replacen("http", "ws", 1)).into_client_request().unwrap();
+        req.headers_mut().insert("Origin", format!("http://{host}").parse().unwrap());
+        let (mut page, _) = tokio_tungstenite::client_async(req, tokio::net::TcpStream::connect(&host).await.unwrap()).await.unwrap();
+        c.board = Some(b);
+        let mut on_page = Vec::new();
+        for (ops, want) in [(OPENING.join("\n"), vec![]), (format!("{PART}\n{ARROW}"), vec!["Checkout Service", "Stripe"])] {
+            answer(&mut c, 1, &ops).await;
+            while let Ok(Some(Ok(m))) = tokio::time::timeout(Duration::from_millis(300), page.next()).await {
+                on_page.push(serde_json::from_str::<Value>(&m.into_text().unwrap()).unwrap());
+            }
+            let labels = |g: &Value| g["nodes"].as_array().unwrap().iter().map(|n| n["label"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+            let last = &on_page.last().unwrap()["graph"];
+            assert_eq!(labels(last), want);
+            assert_eq!(&c.save.graph, last, "robin.graph in the file");
+            let g = &c.st.as_ref().unwrap().graph;
+            let seed = seed_message(g, &[]);
+            assert!(seed.contains(r#""title":"Checkout Service""#));
+            assert_eq!(seed.contains(r#""label":"Checkout Service""#), !want.is_empty(), "{seed}");
+            // "Point at the checkout service" lights up what is there, and is left to the model before that.
+            assert_eq!(point::asked("point at the checkout service", &c.names.lock().unwrap()).is_some(), !want.is_empty());
+            c.st.as_mut().unwrap().turn = Some(turn(vec![piece("it calls Stripe", false)]));
+        }
+        let shown = |m: &Value| m["graph"]["nodes"].as_array().is_some_and(|n| n.iter().any(|n| n["id"] == "checkout"));
+        assert_eq!(on_page.iter().map(shown).collect::<Vec<_>>(), [false, false, true], "it comes once, with its arrow");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_mark_counts_the_shapes_that_came_on_the_board() {
+        async fn said(ops: &[&str]) -> Option<String> {
+            let (mut c, mut seen) = asked(vec![piece("the checkout service calls Stripe", false)]);
+            answer(&mut c, 1, &ops.join("\n")).await;
+            marks(&mut seen).pop().unwrap().1
+        }
+        let [title, node] = OPENING;
+        for ops in [[title, node], [node, title]] {
+            assert_eq!(said(&ops).await.as_deref(), Some("Drew 1 shape"), "the title: {ops:?}");
+        }
+        for ops in [[title, node, PART, ARROW], [node, PART, ARROW, title], [ARROW, PART, node, title], [node, title, ARROW, PART]] {
+            assert_eq!(said(&ops).await.as_deref(), Some("Drew 4 shapes"), "{ops:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_order_for_the_box_of_the_subject_shows_it_whatever_the_model_answers() {
+        let boxes = |c: &Ctl| c.save.graph["nodes"].as_array().map_or(0, Vec::len);
+        for (order, want) in [
+            ("draw a box for the checkout service", 1), ("no draw a box for the checkout service", 1), ("add the checkout service to the diagram", 1),
+            ("start a diagram of the checkout service. Make that the title.", 0),
+        ] {
+            let (mut c, mut seen) = asked(vec![piece("so we are building a checkout service", false)]);
+            answer(&mut c, 1, &OPENING.join("\n")).await;
+            assert_eq!(boxes(&c), 0);
+            c.enqueue(vec![piece(order, true)]).await;
+            assert_eq!(boxes(&c), want, "{order}");
+            marks(&mut seen);
+            answer(&mut c, 1, r#"{"skip":true}"#).await;
+            assert_eq!(boxes(&c), want);
+            let label = if want == 1 { "Drew 1 shape" } else { "Nothing to draw yet" };
+            assert_eq!(marks(&mut seen).pop().unwrap().1.as_deref(), Some(label));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_box_said_to_robin_in_any_words_is_on_the_board_and_an_undo_brings_it_back() {
+        let [title, node] = OPENING;
+        let boxes = |c: &Ctl| c.save.graph["nodes"].as_array().map_or(0, Vec::len);
+        // What is said after an opening, whether it is a request, what the model answers, and how many boxes there are then.
+        let asks: &[(&str, bool, &str, usize)] = &[
+            ("we need the checkout service on there too", true, node, 1),
+            ("add a box for it", true, node, 1),
+            ("so Robin, draw a box for it", false, node, 1),
+            ("Robin likes the checkout service", false, node, 0),
+            ("the checkout service is for the shop", false, node, 0),
+        ];
+        for &(said, request, ops, want) in asks {
+            let (mut c, mut seen) = asked(vec![piece("so we are building a checkout service", false)]);
+            answer(&mut c, 1, title).await;
+            c.enqueue(vec![piece(said, request)]).await;
+            marks(&mut seen);
+            answer(&mut c, 1, ops).await;
+            assert_eq!(boxes(&c), want, "{said}");
+            assert_eq!(marks(&mut seen).pop().unwrap().1.as_deref(), Some(if want == 1 { "Drew 1 shape" } else { "Nothing to draw yet" }), "{said}");
+            if want == 0 {
+                continue;
+            }
+            // "Remove that box", then "undo that": as a request, and in the middle of talk.
+            for (undo, request) in [("undo that", true), ("hm Robin, undo that", false)] {
+                for (said, request, ops, left) in [("remove that box", true, r#"{"del":"checkout"}"#, 0), (undo, request, node, 1)] {
+                    c.enqueue(vec![piece(said, request)]).await;
+                    answer(&mut c, 1, ops).await;
+                    assert_eq!(boxes(&c), left, "{said}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_order_names_the_picture_unless_it_asks_for_a_box() {
+        let boxes = |c: &Ctl| c.save.graph["nodes"].as_array().map_or(0, Vec::len);
+        for (order, want) in [("draw our checkout service", 0), ("draw a box for the checkout service", 1)] {
+            for ops in [OPENING, [OPENING[1], OPENING[0]]] {
+                let (mut c, _seen) = asked(vec![]);
+                c.st.as_mut().unwrap().turn = None;
+                c.enqueue(vec![piece(order, true)]).await;
+                answer(&mut c, 1, &ops.join("\n")).await;
+                assert_eq!(boxes(&c), want, "{order} {ops:?}");
+                // Said again once the title stands there, it asks for the box.
+                c.enqueue(vec![piece(order, true)]).await;
+                assert_eq!(boxes(&c), 1);
+            }
+        }
     }
 
     const END: &str = r#"{"end":true}"#;

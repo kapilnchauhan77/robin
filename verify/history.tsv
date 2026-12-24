@@ -22,19 +22,35 @@ ts	id	event	commit	hash	note	result
 2026-12-24T09:12:35Z	card-and-esc	mutate	0d1a3f2	388963bd2f8f96ee	killed 5, survived 0, invalid 0. 5 planted. Report in verify/mutation/card-and-esc.txt	killed 5 of 5
 2026-12-24T09:24:45Z	app-contracts	mutate	d94cdf0	b465f6a679b66960	killed 6, survived 0, invalid 0. 6 planted. Report in verify/mutation/app-contracts.txt	killed 6 of 6
 2026-12-24T11:09:12Z	wire-contracts	mutate	d94cdf0	6dc38ea0af6ce837	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/wire-contracts.txt	killed 4 of 4
+2026-12-24T11:18:43Z	risk-words-languages	add	e70e345	53d81082f41925a1	Pressing a button that sends, posts, shares, signs, deletes or pays in English, German, Spanish, French, Italian, Portuguese, Dutch, Japanese, Korean, Chinese or Hindi, a button that confirms in one of the ten other languages, or a button with no readable name returns Ask with the class send, delete or pay where one is known, however the word is written (case, accents, composed or decomposed, full width, look-alike letters, unseen characters), while the listed everyday buttons return Allow	unchecked
+2026-12-24T11:33:54Z	risk-words-languages	run	e70e345	53d81082f41925a1	exit 0, 463.8 s	holds
 2026-12-24T11:51:40Z	settings-values	mutate	d94cdf0	d87eb861904bfe6f	killed 5, survived 0, invalid 0. 5 planted. Report in verify/mutation/settings-values.txt	killed 5 of 5
+2026-12-24T12:19:17Z	risk-words-languages	amend	e70e345	85e205431dc6a037	was {"property":"Pressing a button that sends, posts, shares, signs, deletes or pays in English, German, Spanish, French, Italian, Portuguese, Dutch, Japanese, Korean, Chinese or Hindi, a button that confirms in one of the ten other languages, or a button with no readable name returns Ask with the class send, delete or pay where one is known, however the word is written (case, accents, composed or decomposed, full width, look-alike letters, unseen characters), while the listed everyday buttons return Allow","covers":"crates/robind/src/risk_words.rs","command":"PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- risk_words safety:: a_never_send","level":"sampled"} evidence: the rule lives in both files, the first add kept only one path	unchecked
 2026-12-24T12:28:30Z	screen-line	mutate	d94cdf0	d423c3b577c4adb4	killed 2 (1 by a timeout), survived 0, invalid 0. 2 planted. Report in verify/mutation/screen-line.txt	killed 2 of 2
+2026-12-24T13:05:17Z	risk-words-languages	run	e70e345	ab14a21ea884f406	exit 0, 73.5 s	holds
 2026-12-24T13:21:10Z	screen-line	mutate	d94cdf0	d423c3b577c4adb4	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/screen-line.txt	killed 2 of 2
 2026-12-24T13:33:53Z	new-messages-answered	mutate	d94cdf0	0c74aee61868c4f3	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/new-messages-answered.txt	killed 1 of 1
+2026-12-24T13:52:03Z	risk-words-languages	mutate	e70e345	ab14a21ea884f406	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/risk-words-languages.txt	killed 1 of 1
+2026-12-24T14:03:16Z	risk-words-languages	run	e70e345	27a36e026cd13816	exit 0, 34.5 s	holds
+2026-12-24T14:05:59Z	app-rules	add	2b58f06	d9bf6dc81cc141dd	A Never line for one app refuses an action on that app under its file name or running name, on its page in a browser with an unread counter, in a browser tab Robin does not know, and through a connector whose name is not clearly another product's	unchecked
+2026-12-24T14:08:05Z	app-rules	run	2b58f06	d9bf6dc81cc141dd	exit 0, 28.8 s	holds
 2026-12-24T14:08:23Z	wire-contracts	run	d94cdf0	6dc38ea0af6ce837	exit 0, 28.7 s	holds
+2026-12-24T14:08:30Z	risk-words-languages	sync	aff926d	27a36e026cd13816	read risk_words.rs and safety.rs after the last run: one table, one matching function, and the calls from judge and press_class	holds
+2026-12-24T14:08:41Z	app-rules	amend	2b58f06	8ab36737a15450cd	was {"property":"A Never line for one app refuses an action on that app under its file name or running name, on its page in a browser with an unread counter, in a browser tab Robin does not know, and through a connector whose name is not clearly another product's","covers":"crates/robind/src/apps.rs","command":"CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/Volumes/Elements/offload/robin-build/target-core cargo test -q -p robind --lib -- a_rule_ an_app_is_known","level":"sampled"} evidence: covers the three files the rule goes through	unchecked
+2026-12-24T14:10:30Z	app-rules	run	2b58f06	8ab36737a15450cd	exit 0, 1.2 s	holds
 2026-12-24T14:10:32Z	settings-values	run	d94cdf0	d87eb861904bfe6f	exit 0, 0.6 s	holds
 2026-12-24T14:12:18Z	screen-line	run	d94cdf0	d423c3b577c4adb4	exit 0, 0.3 s	holds
+2026-12-24T14:12:49Z	title-box	add	e01848f	38cc52e050874e6c	A node that only names the subject of the drawing is held off the board, and every node with an arrow, a highlight, company in its group, a change by hand or an order for its box is on it, whatever the order of the ops; the page, the file, the seed and the mark agree	unchecked
 2026-12-24T14:13:40Z	new-messages-answered	run	d94cdf0	0c74aee61868c4f3	exit 0, 16.3 s	holds
 2026-12-24T14:14:54Z	card-and-esc	run	d94cdf0	388963bd2f8f96ee	exit 0, 107.5 s	holds
+2026-12-24T14:15:39Z	title-box	run	e01848f	38cc52e050874e6c	exit 0, 34 s	holds
 2026-12-24T14:17:31Z	app-contracts	run	d94cdf0	b465f6a679b66960	exit 0, 97.3 s	holds
 2026-12-24T14:19:24Z	wire-contracts	sync	d94cdf0	6dc38ea0af6ce837	ipc.rs and look.rs of the first contracts commit: new messages, act_owner, the three new marks. Read and run again.	holds
 2026-12-24T14:19:25Z	app-contracts	sync	d94cdf0	b465f6a679b66960	Contracts.swift and its test: a no-op number check removed, a false setting value added to the test. Read and run again.	holds
+2026-12-24T14:32:41Z	title-box	run	e01848f	99cc1d022874605d	exit 0, 58.7 s	holds
 2026-12-24T14:37:28Z	fake-robind-task	add	ca9d828	421da7b5fb17fdb2	The task of scripts/fake-robind.py pauses while the bar has the keyboard, also on its last step, goes on when the bar lets go, and ignores a task button the protocol does not have	unchecked
+2026-12-24T14:40:41Z	title-box	mutate	e01848f	99cc1d022874605d	killed 15, survived 0, invalid 0. 15 planted. Report in verify/mutation/title-box.txt	killed 15 of 15
+2026-12-24T14:40:57Z	title-box	sync	e01848f	99cc1d022874605d	Read graph.rs settle, subjects and connect, phrase.rs asks_box, and send_next and on_line in mod.rs. The only change since the row was added is a fold written as a loop.	holds
 2026-12-24T14:41:48Z	fake-robind-task	run	ca9d828	421da7b5fb17fdb2	exit 0, 48.9 s	holds
 2026-12-24T14:50:40Z	fake-robind-task	mutate	ca9d828	421da7b5fb17fdb2	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/fake-robind-task.txt	killed 3 of 3
 2026-12-24T15:02:26Z	card-and-esc	mutate	d66f960	da4e59275f15c3fc	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/card-and-esc.txt	killed 4 of 4
@@ -44,7 +60,18 @@ ts	id	event	commit	hash	note	result
 2026-12-24T16:08:56Z	new-messages-answered	run	3e51ea3	56d51508d5b55128	exit 0, 36.6 s	holds
 2026-12-24T16:09:34Z	card-and-esc	run	3e51ea3	da4e59275f15c3fc	exit 0, 194.5 s	holds
 2026-12-24T16:12:51Z	app-contracts	run	3e51ea3	376c1fe9f287feb8	exit 0, 206.2 s	holds
+2026-12-24T16:15:28Z	title-box	amend	e77adf7	4311a863e598d528	was {"property":"A node that only names the subject of the drawing is held off the board, and every node with an arrow, a highlight, company in its group, a change by hand or an order for its box is on it, whatever the order of the ops; the page, the file, the seed and the mark agree","covers":"crates/robind/src/diagram/graph.rs,crates/robind/src/diagram/phrase.rs,crates/robind/src/diagram/mod.rs","command":"CARGO_TARGET_DIR=$HOME/.cache/robin-build/target-extra-box PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- diagram::graph::tests diagram::phrase::tests::an_order_for diagram::tests::the_page_the_file diagram::tests::the_mark_counts diagram::tests::an_order_for_the_box","level":"sampled"} evidence: Independent check of the branch: orders in other words, an undo, a first order and an arrow before a second name	unchecked
 2026-12-24T16:17:06Z	wire-contracts	sync	3e51ea3	f799e3c3d7acacec	The release changes in ipc.rs and look.rs after the merge: AnswerCard for every whole answer, closing by marks, Here::Look with the answer's id. The message shapes are unchanged. Read and run again.	holds
 2026-12-24T16:17:10Z	settings-values	sync	3e51ea3	394f25c842b2b1db	The release change in settings.rs after the merge: RulesState::new takes the installed apps. The value checks are unchanged. Read and run again.	holds
 2026-12-24T16:17:13Z	new-messages-answered	sync	3e51ea3	56d51508d5b55128	The release changes in main.rs, engine.rs after the merge: closed answers, paused mark, stored names, voice in effect. The arms of the new messages are unchanged. Read and run again.	holds
 2026-12-24T16:17:16Z	app-contracts	sync	3e51ea3	376c1fe9f287feb8	The release changes in Hands.swift and SettingsModel.swift after the merge: post, typed part of a text, sign-in problems. No message is read differently. Read and run again.	holds
+2026-12-24T16:20:06Z	risk-words-languages	run	86634ce	6f3c766e525a7556	exit 0, 83.5 s	holds
+2026-12-24T16:31:31Z	app-rules	run	3254495	2a63474b7effe795	exit 0, 102.4 s	holds
+2026-12-24T16:33:21Z	app-rules	sync	3254495	2a63474b7effe795	Read the names change in hands.rs check, rules.rs name_of, plain_name and stat: the rule for one app now also counts under each name the screen message has, the rest of the promise is as before	holds
+2026-12-24T16:50:03Z	title-box	run	e02986a	4311a863e598d528	exit 0, 203 s	holds
+2026-12-24T16:58:42Z	risk-words-languages	run	4cac051	85ebf7a7563094bf	exit 0, 212.1 s	holds
+2026-12-24T17:41:49Z	app-rules	run	3254495	05d94a434fb7ff9e	exit 0, 158.9 s	holds
+2026-12-24T17:44:09Z	title-box	mutate	e02986a	4311a863e598d528	killed 29, survived 0, invalid 0. 29 planted. Report in verify/mutation/title-box.txt	killed 29 of 29
+2026-12-24T17:44:32Z	app-rules	sync	69818c2	05d94a434fb7ff9e	Read the names change in hands.rs check and in rules.rs name_of, plain_name and stat: a rule for one app now also counts under each name in the screen message	holds
+2026-12-24T17:47:57Z	risk-words-languages	sync	4cac051	85ebf7a7563094bf	Reread both files after the review fixes. Order nouns with a confirm or cancel verb, clung pronouns, words joined by & or /, icons with a count and the class of a label are in the property as written. 18 defects planted on the changed lines in a copy of the two files were caught.	holds
+2026-12-24T18:15:50Z	risk-words-languages	mutate	4cac051	85ebf7a7563094bf	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/risk-words-languages.txt	killed 1 of 1

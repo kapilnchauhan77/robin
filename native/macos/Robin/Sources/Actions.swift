@@ -74,8 +74,8 @@ final class FrontApp {
         // A robind that just started knows no app yet, so it gets the one from before.
         guard let app = app?.processIdentifier == getpid() ? last : app else { return }
         last = app
-        daemon.send(["type": "front_app", "name": plainName(app.localizedName ?? ""),
-                     "bundle_id": app.bundleIdentifier as Any? ?? NSNull()])
+        let names = AppNames(app)
+        daemon.send(["type": "front_app", "name": names.name, "names": names.all, "bundle_id": app.bundleIdentifier as Any? ?? NSNull()])
     }
 }
 

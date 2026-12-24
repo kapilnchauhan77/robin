@@ -353,6 +353,12 @@ fn robin_quiet_shows_while_the_app_cannot_write_it_and_a_repaired_file_ends_it()
     std::fs::write(&file, GOOD).unwrap();
     state_when(&mut s, "the file counts again", |m| m["settings_file"]["state"] == "ok" && m["settings"]["speak_answers"]["value"] == true);
     assert!(answer_is_spoken(&mut s, 2));
+
+    // The app can't write a good file either. The user then writes it again as it was.
+    send(&mut s, transcript(3, "Robin, quiet.", true, Some(now_ms() - 50.0)));
+    state_when(&mut s, "Robin is quiet again", |m| m["settings"]["speak_answers"]["value"] == false);
+    std::fs::write(&file, GOOD).unwrap();
+    state_when(&mut s, "the file counts once more", |m| m["settings"]["speak_answers"]["value"] == true);
 }
 
 #[test]
@@ -597,6 +603,56 @@ fn codex_is_ready_after(files: &[(&str, &str)], first: &str, sign_in: impl FnOnc
     state_when(&mut s, "Codex is ready", |m| codex_is(m, "ready"));
 }
 
+/// `script` as the program `name`, there all at once.
+fn install(dir: &Path, name: &str, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let new = dir.join(format!("{name}.new"));
+    std::fs::write(&new, script).unwrap();
+    std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(new, dir.join(name)).unwrap();
+}
+
+#[test]
+fn an_ai_installed_while_robin_runs_answers_without_a_restart() {
+    let dir = temp_dir();
+    std::fs::create_dir(dir.join("assets")).unwrap();
+    std::fs::write(dir.join("assets/index.html"), "<!doctype html>").unwrap();
+    let child = robind(&dir)
+        .env("ROBIN_BRAIN", "codex")
+        .env("ROBIN_CLAUDE", dir.join("claude"))
+        .env("ROBIN_BOARD_NO_OPEN", "1")
+        .env("ROBIN_BOARD_DIR", dir.join("assets"))
+        .env("ROBIN_BOARDS_DIR", dir.join("boards"))
+        .env_remove("CODEX_HOME")
+        .env("FAKE_SAY", "A shopping list.")
+        .arg("--audit").arg(dir.join("audit.jsonl"))
+        .spawn()
+        .unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    let ai = |m: &serde_json::Value| ["codex", "claude"].map(|a| m["ai"][a]["state"].as_str().unwrap().to_string());
+    let answers = |m: &serde_json::Value| (m["ai"]["answering"].as_str().unwrap().to_string(), m["ai"]["fallback"].as_bool().unwrap());
+    send(&mut s, serde_json::json!({"type":"settings_watch","id":1,"on":true}));
+    let m = state_when(&mut s, "no AI is there", |m| ai(m) == ["not_installed", "not_installed"]);
+    assert_eq!(answers(&m), ("none".into(), false));
+
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_claude.py");
+    let signed_in = r#"{"loggedIn": true, "authMethod": "claude.ai"}"#;
+    install(&d.dir, "claude", &format!("#!/bin/sh\nif [ \"$1\" = auth ]; then echo '{signed_in}'; else exec '{}' \"$@\"; fi\n", fake.display()));
+    let m = state_when(&mut s, "Claude is ready", |m| ai(m) == ["not_installed", "ready"]);
+    assert_eq!(answers(&m), ("claude".into(), true));
+    assert!(answer_is_spoken(&mut s, 1), "Claude answers");
+    send(&mut s, transcript(2, "Robin, start a diagram.", true, Some(now_ms() - 50.0)));
+    let drawing = std::iter::from_fn(|| next(&mut s, "presence", 5000)).find(|m| m["state"] == "drawing" || m["state"] == "error");
+    assert_eq!(drawing.expect("an answer")["state"], "drawing", "Claude draws");
+
+    std::fs::create_dir(d.dir.join(".codex")).unwrap();
+    std::fs::write(d.dir.join(".codex/auth.json"), "new").unwrap();
+    install(&d.dir, "codex", CODEX_WITH_SERVER);
+    let m = state_when(&mut s, "Codex is ready", |m| ai(m) == ["ready", "ready"]);
+    assert_eq!(answers(&m), ("codex".into(), true), "the picked one takes over");
+}
+
 fn sign_in_in_terminal(dir: &Path) {
     assert!(Command::new(dir.join("codex")).arg("login").env("HOME", dir).status().unwrap().success());
 }
@@ -778,7 +834,8 @@ mod home {
         ]);
         let (s, history) = (&mut h.s, h.d.dir.join("Robin/history"));
         let on_disk = |name: &str| ["interactions.jsonl", "contacts.json"].map(|f| std::fs::read_to_string(history.join(f)).unwrap().contains(name));
-        assert_eq!(state(s, 1)["people"]["state"], "off");
+        assert_eq!(state(s, 1)["people"], serde_json::json!({"state": "off", "count": 3}));
+        assert_eq!(names(s, 5).0, ["Ada Quill", "Jonas Berg", "Mira Holt"]);
 
         send(s, transcript(1, "Robin, forget Jonas Berg.", true, Some(now_ms() - 50.0)));
         let card = next(s, "choice_card", 5000).expect("Jonas is found");
@@ -790,6 +847,7 @@ mod home {
 
         send(s, serde_json::json!({"type":"people_forget","id":2,"name":"Ada Quill"}));
         assert_eq!(done(s, 2), DONE);
+        assert_eq!(state(s, 6)["people"]["count"], 1);
         assert_eq!((on_disk("Ada"), on_disk("Mira")), ([false, false], [true, true]));
         send(s, serde_json::json!({"type":"people_clear","id":3}));
         assert_eq!(done(s, 3), DONE);
@@ -838,6 +896,40 @@ mod home {
         assert_eq!(done(s, 3), DONE);
         state_when(s, "nothing is kept", |m| m["activity"]["app_switches"] == 0);
         assert_eq!(settings_audit(&h.audit).last(), Some(&("activity_erase".to_string(), true)));
+    }
+
+    /// rules.md has the app under the name of its file. It runs under another one, and no window is open to say so.
+    #[test]
+    fn an_ignored_app_stays_unread_under_each_of_its_names() {
+        const IGNORED: &str = "## Ignore apps\n- iTerm\n";
+        let mut h = start(&[("Robin/rules.md", IGNORED), ("Robin/settings.json", r#"{"notification_summaries": true}"#)]);
+        let rules = h.d.dir.join("Robin/rules.md");
+        let s = &mut h.s;
+        let app = |name: &str, names: &[&str]| serde_json::json!({"type":"front_app","name":name,"names":names,"bundle_id":null});
+        // Whether a question about the window in front gets a look, or the card that says why not.
+        let looked = |s: &mut UnixStream, utt: i64| {
+            send(s, transcript(utt, "Robin, what does this window say?", true, Some(now_ms() - 50.0)));
+            let m = std::iter::from_fn(|| recv(s, Duration::from_secs(5))).find(|m| m["type"] == "capture_screen" || m["type"] == "card").unwrap();
+            assert!(m["type"] == "capture_screen" || m["text"].as_str().unwrap().contains("ignore list"), "{m}");
+            m["type"] == "capture_screen"
+        };
+        let iterm = app("iTerm2", &["iTerm2", "iTerm"]);
+        send(s, iterm.clone());
+        assert!(!looked(s, 1));
+        send(s, serde_json::json!({"type":"notification","app":"iTerm2","names":["iTerm2","iTerm"],"title":"Dana","body":"hi","t":now_ms()}));
+        assert_eq!(state(s, 1)["activity"]["app_switches"], 0, "no row in the timeline");
+        send(s, transcript(2, "Robin, what did I miss?", true, Some(now_ms() - 50.0)));
+        assert_eq!(next(s, "card", 5000).unwrap()["text"], "Nothing needs you. No notifications since Robin started.");
+
+        // The list changes while the app stays in front.
+        write(&rules, "## Ignore apps\n");
+        assert_eq!(state(s, 2)["rules"]["ignore_apps"], serde_json::json!([]));
+        assert!(looked(s, 3));
+        write(&rules, IGNORED);
+        assert_eq!(state(s, 3)["rules"]["ignore_apps"], serde_json::json!(["iTerm"]));
+        assert!(!looked(s, 4));
+        send(s, app("Notes", &["Notes"]));
+        assert_eq!(state(s, 4)["activity"]["app_switches"], 1);
     }
 
     #[test]

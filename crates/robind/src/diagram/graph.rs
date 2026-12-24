@@ -7,11 +7,12 @@
 //! `{"unedge":{"from":"web","to":"api"}}` remove an edge
 //! `{"group":{"id":"backend","label":"Backend"}}` add or rename a group
 //! `{"highlight":["api","db"]}` highlight exactly these nodes (`[]` removes the highlight)
-//! `{"title":"Photo Sharing App"}` the name of the whole system (drawn as the board's title, never as a node)
+//! `{"title":"Photo Sharing App"}` the name of the whole subject (drawn as the board's title)
 //! `{"skip":true}` nothing to draw
 //!
 //! The graph also keeps the diagram clean whatever the model sends: a new node that names the same thing as an
-//! existing one (or as the title) is folded into it, and changes the user made on the board win over the model's.
+//! existing one is folded into it, and changes the user made on the board win over the model's. A node that only names
+//! the subject under the title is held back until it is a part of the drawing (`held`).
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -64,6 +65,16 @@ pub struct Node {
     /// Asked for ("Robin, highlight Payments"): drawn in a highlight colour until another highlight replaces it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub highlight: bool,
+    /// It had an arrow or a highlight, somebody asked for it, or the user moved or renamed it: it is shown whatever the
+    /// title says.
+    #[serde(skip)]
+    part: bool,
+    /// An earlier turn left it held: it is the subject also for a longer title.
+    #[serde(skip)]
+    subject: bool,
+    /// Its place among the nodes, in the order they came.
+    #[serde(skip)]
+    seq: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -283,11 +294,35 @@ pub fn same_thing(a: &str, b: &str) -> bool {
     small.is_subset(big) && small.iter().any(|w| !GENERIC.contains(w)) && big.difference(small).all(|w| GENERIC.contains(w))
 }
 
-/// True when a node label names the whole subject: the title itself, give or take generic words ("Photo Sharing" for
-/// "Photo Sharing App"). Parts whose names the title repeats stay nodes: "Lake House" in "Lake House Trip", "Mobile
-/// App" in "Mobile App Architecture".
-pub fn names_title(label: &str, title: &str) -> bool {
-    same_thing(label, title)
+/// A label without its generic words.
+fn own_words(label: &str) -> Vec<String> {
+    label_words(label).into_iter().filter(|w| !GENERIC.contains(&w.as_str())).collect()
+}
+
+/// True when a longer title names the thing of `label`: "Checkout Service" under "Shop Checkout Service", "Shop Checkout"
+/// or "Checkout Service for the Shop". Not when the title is about something of it ("Lake House" and "Lake House Trip"),
+/// nor for a single word: "Kiosk" says too little under "Entrance Kiosk".
+fn heads_title(label: &str, title: &str) -> bool {
+    let title = title.to_lowercase();
+    let (thing, whole) = (own_words(label), own_words(title.split(" for ").next().unwrap_or(&title)));
+    label_words(label).len() > 1 && !thing.is_empty() && whole.ends_with(&thing)
+}
+
+/// The words that tell the box `label` from others: a generic one only when there is no other.
+fn telling_words(label: &str) -> Vec<String> {
+    let own = own_words(label);
+    if own.is_empty() { label_words(label) } else { own }
+}
+
+/// An order in these words can mean the box `label`: a word of the name is in it.
+fn orders(order: &HashSet<String>, label: &str) -> bool {
+    telling_words(label).iter().any(|w| order.contains(w))
+}
+
+/// `text` names the box `label`: all of its name is in it, but for the generic words.
+pub fn names(text: &str, label: &str) -> bool {
+    let (said, name) = (label_words(text), telling_words(label));
+    !name.is_empty() && name.iter().all(|w| said.contains(w))
 }
 
 /// A change the user made to one of Robin's shapes on the board.
@@ -315,13 +350,23 @@ enum HandEdge {
 
 #[derive(Debug, Default, Clone)]
 pub struct Graph {
+    /// What is on the board, in the order it came.
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
     pub groups: Vec<Group>,
     pub title: Option<String>,
     /// Edges whose ends do not exist yet. Added when both ends appear.
     waiting: Vec<Edge>,
-    /// Ids the model used for something already drawn -> the id it is drawn under. "" means the title.
+    /// Nodes that only name the subject: the title says it, so they are not on the board. One comes onto it when it gets
+    /// an arrow, a highlight or company in a group, when somebody asks for its box, or when the title no longer names it.
+    held: Vec<Node>,
+    /// The words of the orders for a box ("add a checkout box") in the turn that runs: what they name is shown.
+    asked: Vec<HashSet<String>>,
+    /// The boxes that were taken off the board, by id, with their labels: an undo shows them again.
+    removed: HashMap<String, String>,
+    /// How many nodes came so far.
+    came: u64,
+    /// Ids the model used for something already drawn -> the id it is drawn under.
     alias: HashMap<String, String>,
     /// Nodes the user deleted on the board: the model may not bring them back.
     user_deleted: HashSet<String>,
@@ -334,13 +379,22 @@ pub struct Graph {
 }
 
 impl Graph {
-    /// The id a node is drawn under, or `None` if the model's id stands for the title (not a node).
-    fn resolve(&self, id: &str) -> Option<String> {
-        match self.alias.get(id) {
-            Some(a) if a.is_empty() => None,
-            Some(a) => Some(a.clone()),
-            None => Some(id.to_string()),
-        }
+    /// The id a node is drawn under.
+    fn resolve(&self, id: &str) -> String {
+        self.alias.get(id).cloned().unwrap_or_else(|| id.to_string())
+    }
+
+    /// Every node the model drew, on the board or held.
+    fn all(&self) -> impl Iterator<Item = &Node> {
+        self.nodes.iter().chain(&self.held)
+    }
+
+    fn all_mut(&mut self) -> impl Iterator<Item = &mut Node> {
+        self.nodes.iter_mut().chain(&mut self.held)
+    }
+
+    fn known(&self, id: &str) -> bool {
+        self.all().any(|n| n.id == id)
     }
 
     fn node_mut(&mut self, id: &str) -> Option<&mut Node> {
@@ -356,20 +410,103 @@ impl Graph {
     pub fn allow(&mut self, op: &Op) {
         match op {
             Op::Node { id, .. } => {
-                if let Some(id) = self.resolve(id) {
-                    self.user_deleted.remove(&id);
-                }
+                self.user_deleted.remove(&self.resolve(id));
             }
             Op::Edge { from, to, .. } => {
-                if let (Some(from), Some(to)) = (self.resolve(from), self.resolve(to)) {
-                    self.user_edges.remove(&(from, to));
-                }
+                self.user_edges.remove(&(self.resolve(from), self.resolve(to)));
             }
             Op::Title { .. } => self.user_title = false,
             _ => {}
         }
     }
 
+    /// Nothing is drawn yet, and nothing is known.
+    pub fn is_blank(&self) -> bool {
+        self.title.is_none() && self.all().next().is_none()
+    }
+
+    /// A new turn of the model begins. `orders`: the words in it that ask for a box. That box is shown now, or once the
+    /// model sends it in this turn, also when the title names it. True when one came onto the board (and `rev` went up).
+    pub fn begin_turn<'a>(&mut self, orders: impl IntoIterator<Item = &'a str>) -> bool {
+        for n in &mut self.held {
+            n.subject = true;
+        }
+        self.asked = orders.into_iter().map(|o| label_words(o).into_iter().collect()).collect();
+        let changed = self.settle(false);
+        self.rev += u64::from(changed);
+        changed
+    }
+
+    /// Applies an op that answers words said to Robin. The box of the node is shown whatever the title says when they ask
+    /// for it (`asks_for`, given its label), and when it was on the board before: an undo brings it back.
+    pub fn apply_asked(&mut self, op: &Op, asks_for: impl Fn(&str) -> bool) -> Result<bool, String> {
+        let changed = self.apply(op)?;
+        let Op::Node { id, .. } = op else { return Ok(changed) };
+        let id = self.resolve(id);
+        let Some(label) = self.all().find(|n| n.id == id && !n.part).map(|n| n.label.clone()) else { return Ok(changed) };
+        let was_there = self.removed.iter().any(|(i, l)| *i == id || same_words(l, &label));
+        if !was_there && !asks_for(&label) {
+            return Ok(changed);
+        }
+        self.all_mut().filter(|n| n.id == id).for_each(|n| n.part = true);
+        let shown = self.settle(false);
+        self.rev += u64::from(shown);
+        Ok(changed || shown)
+    }
+
+    /// Another node is in its group, or in a group that stands for it.
+    fn has_company(&self, n: &Node) -> bool {
+        let of_it = |g: &str| g == n.id || self.groups.iter().any(|x| x.id == g && same_thing(&x.label, &n.label));
+        self.all().filter(|o| o.id != n.id).filter_map(|o| o.group.as_deref()).any(|g| n.group.as_deref() == Some(g) || of_it(g))
+    }
+
+    /// The ids of the nodes that only name the subject. A title that is longer than the label counts only while there is
+    /// nothing else to draw: "Fraud Checker" is a new part under "Order Fraud Checker" once the talk is under way. A node
+    /// that an earlier turn left held stays the subject as long as the title has its name in it.
+    fn subjects(&self) -> HashSet<String> {
+        let Some(title) = &self.title else { return HashSet::new() };
+        let sure = |n: &Node| same_thing(&n.label, title) || n.subject && names(title, &n.label);
+        let alone = |n: &Node| !n.part && !self.has_company(n);
+        let named: Vec<(&Node, bool)> = self.all().map(|n| (n, sure(n))).filter(|(n, sure)| (*sure || heads_title(&n.label, title)) && alone(n)).collect();
+        let only = named.len() == self.all().count();
+        named.into_iter().filter(|(_, sure)| *sure || only).map(|(n, _)| n.id.clone()).collect()
+    }
+
+    /// Brings the held nodes that are more than the subject now onto the board, each in its place. `hide`: also takes
+    /// the ones that only name the subject off it, which only a new title from the model does. What the orders of the turn
+    /// name is a part from now on. True when the board changed.
+    fn settle(&mut self, hide: bool) -> bool {
+        for n in self.nodes.iter_mut().chain(&mut self.held) {
+            n.part |= self.asked.iter().any(|order| orders(order, &n.label));
+        }
+        if self.held.is_empty() && !hide {
+            return false;
+        }
+        let subjects = self.subjects();
+        let (keep, show): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held).into_iter().partition(|n| subjects.contains(&n.id));
+        self.held = keep;
+        let mut changed = !show.is_empty();
+        if hide {
+            let (gone, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut self.nodes).into_iter().partition(|n| subjects.contains(&n.id));
+            changed |= !gone.is_empty();
+            self.nodes = stay;
+            self.held.extend(gone);
+        }
+        for mut n in show {
+            n.subject = false;
+            // Its group comes with it, if there is room for one more.
+            n.group = n.group.filter(|g| self.ensure_group(g).is_ok());
+            self.nodes.insert(self.nodes.partition_point(|x| x.seq < n.seq), n);
+        }
+        changed
+    }
+
+    /// Nodes and arrows on the board.
+    pub fn shapes(&self) -> usize {
+        self.nodes.len() + self.edges.len()
+    }
+
+    /// The node is on the board.
     pub fn has_node(&self, id: &str) -> bool {
         self.nodes.iter().any(|n| n.id == id)
     }
@@ -388,6 +525,7 @@ impl Graph {
     /// Applies one op. `Ok(true)` when the graph changed (and `rev` went up).
     pub fn apply(&mut self, op: &Op) -> Result<bool, String> {
         let changed = self.apply_inner(op)?;
+        let changed = self.settle(changed && matches!(op, Op::Title { .. })) || changed;
         if changed {
             self.rev += 1;
         }
@@ -398,36 +536,39 @@ impl Graph {
         match op {
             Op::End | Op::Elsewhere | Op::Skip => Ok(false),
             Op::Node { id, label, kind, group } => {
-                let Some(mut id) = self.resolve(id) else { return Ok(false) };
+                let mut id = self.resolve(id);
                 if self.user_deleted.contains(&id) {
                     return Ok(false);
                 }
                 let mut label = label.as_ref();
-                if !self.has_node(&id) {
+                let mut folded = false;
+                if !self.known(&id) {
                     let l = label.cloned().unwrap_or_else(|| title(&id));
-                    if self.title.as_deref().is_some_and(|t| names_title(&l, t)) {
-                        // The system as a whole is the title, not a node.
-                        self.alias.insert(id, String::new());
-                        return Ok(false);
-                    }
                     // "User" (a person) and "User Service" (a box) are two things: a different kind folds only under
                     // the same name.
                     let same = |n: &&Node| same_thing(&n.label, &l) && (kind.is_none_or(|k| k == n.kind) || same_words(&n.label, &l));
                     let exact = |n: &&Node| same(n) && same_words(&n.label, &l);
-                    if let Some(n) = self.nodes.iter().find(exact).or_else(|| self.nodes.iter().find(same)) {
+                    let twin = self.all().find(exact).or_else(|| self.all().find(same)).map(|n| n.id.clone());
+                    if let Some(to) = twin {
                         // A second name for something already drawn: changes go to that node.
-                        let to = n.id.clone();
                         self.alias.insert(id, to.clone());
+                        folded = true;
                         id = to;
                         label = None; // keep the name it was drawn with
                     }
                 }
                 let id = &id;
+                let shown = self.has_node(id);
                 let mut changed = false;
                 if let Some(Some(g)) = group {
-                    changed |= self.ensure_group(g)?;
+                    if shown {
+                        changed |= self.ensure_group(g)?;
+                    } else if self.groups.len() >= MAX_GROUPS && !self.groups.iter().any(|x| x.id == *g) {
+                        return Err("too many groups".into());
+                    }
                 }
-                if let Some(n) = self.node_mut(id) {
+                let drawn = self.all_mut().find(|n| n.id == *id);
+                if let Some(n) = drawn {
                     if let Some(l) = label.filter(|_| !n.user_label) {
                         changed |= n.label != *l;
                         n.label = l.clone();
@@ -440,12 +581,16 @@ impl Graph {
                         changed |= n.group != *g;
                         n.group = g.clone();
                     }
-                    return Ok(changed);
+                    // An arrow may have come before it, under this name.
+                    let connected = folded && self.release_waiting();
+                    return Ok(changed && shown || connected);
                 }
-                if self.nodes.len() >= MAX_NODES {
+                if self.all().count() >= MAX_NODES {
                     return Err("too many nodes".into());
                 }
-                self.nodes.push(Node {
+                // `settle` brings it onto the board, unless it only names the subject.
+                self.came += 1;
+                self.held.push(Node {
                     id: id.clone(),
                     label: label.cloned().unwrap_or_else(|| title(id)),
                     kind: kind.unwrap_or(Kind::Box),
@@ -453,25 +598,28 @@ impl Graph {
                     pin: None,
                     user_label: false,
                     highlight: false,
+                    part: false,
+                    subject: false,
+                    seq: self.came,
                 });
                 self.release_waiting();
-                Ok(true)
+                Ok(false)
             }
             Op::Del { id } => {
-                let Some(id) = self.resolve(id) else { return Ok(false) };
-                let id = &id;
-                let before = self.nodes.len();
-                self.nodes.retain(|n| n.id != *id);
-                if self.nodes.len() == before {
-                    return Ok(false);
+                let id = &self.resolve(id);
+                let Some(n) = self.all().find(|n| n.id == *id).cloned() else { return Ok(false) };
+                let shown = self.has_node(id);
+                if shown {
+                    self.removed.insert(id.clone(), n.label);
                 }
+                self.nodes.retain(|n| n.id != *id);
+                self.held.retain(|n| n.id != *id);
                 self.edges.retain(|e| e.from != *id && e.to != *id);
                 self.waiting.retain(|e| e.from != *id && e.to != *id);
-                Ok(true)
+                Ok(shown)
             }
             Op::Edge { from, to, label } => {
-                let (Some(from), Some(to)) = (self.resolve(from), self.resolve(to)) else { return Ok(false) };
-                let (from, to) = (&from, &to);
+                let (from, to) = (&self.resolve(from), &self.resolve(to));
                 if from == to {
                     return Err("edge to itself".into());
                 }
@@ -487,7 +635,7 @@ impl Graph {
                     return Ok(false);
                 }
                 let edge = Edge { from: from.clone(), to: to.clone(), label: label.clone() };
-                if !self.has_node(from) || !self.has_node(to) {
+                if !self.known(from) || !self.known(to) {
                     self.waiting.retain(|e| !(e.from == *from && e.to == *to));
                     if self.waiting.len() < MAX_WAITING {
                         self.waiting.push(edge);
@@ -497,12 +645,11 @@ impl Graph {
                 if self.edges.len() >= MAX_EDGES {
                     return Err("too many edges".into());
                 }
-                self.edges.push(edge);
+                self.connect(edge);
                 Ok(true)
             }
             Op::Unedge { from, to } => {
-                let (Some(from), Some(to)) = (self.resolve(from), self.resolve(to)) else { return Ok(false) };
-                let (from, to) = (&from, &to);
+                let (from, to) = (&self.resolve(from), &self.resolve(to));
                 self.waiting.retain(|e| !(e.from == *from && e.to == *to));
                 let before = self.edges.len();
                 self.edges.retain(|e| !(e.from == *from && e.to == *to));
@@ -527,16 +674,17 @@ impl Graph {
                 Ok(true)
             }
             Op::Highlight { ids } => {
-                let want: HashSet<String> = ids.iter().filter_map(|id| self.resolve(id)).filter(|id| self.has_node(id)).collect();
+                let want: HashSet<String> = ids.iter().map(|id| self.resolve(id)).filter(|id| self.known(id)).collect();
                 if !ids.is_empty() && want.is_empty() {
                     // Only names of things not on the board: keep the highlight that is there.
                     return Ok(false);
                 }
                 let mut changed = false;
-                for n in &mut self.nodes {
+                for n in self.all_mut() {
                     let on = want.contains(&n.id);
                     changed |= n.highlight != on;
                     n.highlight = on;
+                    n.part |= on;
                 }
                 Ok(changed)
             }
@@ -544,14 +692,7 @@ impl Graph {
                 if self.user_title || self.title.as_deref() == Some(label.as_str()) {
                     return Ok(false);
                 }
-                self.set_title(label);
-                // A node drawn earlier for the whole system goes: the title names it now.
-                let gone: Vec<String> = self.nodes.iter().filter(|n| !n.user_label && names_title(&n.label, label)).map(|n| n.id.clone()).collect();
-                for id in gone {
-                    self.nodes.retain(|n| n.id != id);
-                    self.edges.retain(|e| e.from != id && e.to != id);
-                    self.alias.insert(id, String::new());
-                }
+                self.title = Some(label.clone());
                 Ok(true)
             }
         }
@@ -566,6 +707,7 @@ impl Graph {
                     return None;
                 }
                 n.pin = Some([*x, *y]);
+                n.part = true;
                 None
             }
             UserEdit::Renamed { id, label } => {
@@ -576,6 +718,7 @@ impl Graph {
                 }
                 n.label = label.clone();
                 n.user_label = true;
+                n.part = true;
                 Some(format!("The user renamed {id} to \"{label}\" on the board."))
             }
             UserEdit::Deleted { id } => {
@@ -583,6 +726,7 @@ impl Graph {
                 self.nodes.retain(|n| n.id != *id);
                 self.edges.retain(|e| e.from != *id && e.to != *id);
                 self.user_deleted.insert(id.clone());
+                self.removed.insert(id.clone(), label.clone());
                 Some(format!("The user deleted {id} (\"{label}\") from the board. Do not draw it again unless somebody asks you for it."))
             }
             UserEdit::EdgeDeleted { from, to } => {
@@ -624,7 +768,7 @@ impl Graph {
                 if self.title.as_ref() == Some(&label) {
                     return None;
                 }
-                self.set_title(&label);
+                self.title = Some(label.clone());
                 self.user_title = true;
                 Some(format!("The user changed the title to \"{label}\" on the board."))
             }
@@ -633,25 +777,31 @@ impl Graph {
         note
     }
 
-    fn set_title(&mut self, label: &str) {
-        self.title = Some(label.to_string());
-        // What stood for the old title is a part like any other now.
-        self.alias.retain(|_, to| !to.is_empty());
+    /// Draws an arrow. Both its ends are parts of the drawing from now on.
+    fn connect(&mut self, e: Edge) {
+        for n in self.all_mut().filter(|n| n.id == e.from || n.id == e.to) {
+            n.part = true;
+        }
+        self.edges.push(e);
     }
 
-    fn release_waiting(&mut self) {
+    /// Draws the arrows that waited for a node. True when one was drawn.
+    fn release_waiting(&mut self) -> bool {
         let waiting: Vec<Edge> = std::mem::take(&mut self.waiting)
             .into_iter()
-            .filter_map(|e| Some(Edge { from: self.resolve(&e.from)?, to: self.resolve(&e.to)?, label: e.label }))
+            .map(|e| Edge { from: self.resolve(&e.from), to: self.resolve(&e.to), label: e.label })
             .filter(|e| e.from != e.to)
             .collect();
-        let (ready, keep): (Vec<_>, Vec<_>) = waiting.into_iter().partition(|e| self.has_node(&e.from) && self.has_node(&e.to));
+        let (ready, keep): (Vec<_>, Vec<_>) = waiting.into_iter().partition(|e| self.known(&e.from) && self.known(&e.to));
         self.waiting = keep;
+        let before = self.edges.len();
         for e in ready {
-            if self.edges.len() < MAX_EDGES && !self.edges.iter().any(|x| x.from == e.from && x.to == e.to) {
-                self.edges.push(e);
+            let deleted = matches!(self.user_edges.get(&(e.from.clone(), e.to.clone())), Some(HandEdge::Deleted { .. }));
+            if !deleted && self.edges.len() < MAX_EDGES && !self.edges.iter().any(|x| x.from == e.from && x.to == e.to) {
+                self.connect(e);
             }
         }
+        self.edges.len() > before
     }
 
     /// What the board draws and what a new model session is seeded with.
@@ -801,7 +951,7 @@ mod tests {
     }
 
     #[test]
-    fn near_duplicates_and_title() {
+    fn near_duplicates() {
         assert!(same_thing("Redis", "Redis Cache"));
         assert!(same_thing("Postgres DB", "Postgres Database"));
         assert!(same_thing("Upload Service", "upload"));
@@ -810,30 +960,271 @@ mod tests {
         assert!(!same_thing("Thumbnail Worker", "Thumbnails Bucket"));
         assert!(!same_thing("Mobile App", "App"));
         assert!(!same_thing("Database", "Postgres Database"));
-        assert!(names_title("Shop Checkout", "Shop Checkout Service"));
-        assert!(!names_title("Checkout Service", "Shop Checkout Service"));
-        assert!(!names_title("Lake House", "Lake House Trip"));
-        assert!(!names_title("Mobile App", "Mobile App Architecture"));
-        assert!(!names_title("Checkout", "Shop Checkout Service"));
-        assert!(!names_title("Payment Service", "Shop Checkout Service"));
 
         let mut g = Graph::default();
-        g.apply(&op(r#"{"node":{"id":"app","label":"Photo Sharing App"}}"#)).unwrap();
         g.apply(&op(r#"{"node":{"id":"redis","label":"Redis Cache","kind":"store"}}"#)).unwrap();
         g.apply(&op(r#"{"node":{"id":"api","label":"API"}}"#)).unwrap();
         // the model names the cache again under a new id: folded into the existing node, arrows follow
         assert!(!g.apply(&op(r#"{"node":{"id":"cache","label":"Redis"}}"#)).unwrap());
         assert!(g.apply(&op(r#"{"edge":{"from":"cache","to":"api"}}"#)).unwrap());
-        assert_eq!(g.nodes.len(), 3);
+        assert_eq!(g.nodes.len(), 2);
         assert_eq!(g.edges[0].from, "redis");
-        // the title replaces the node drawn for the whole system, and the model cannot draw it again
-        g.apply(&op(r#"{"edge":{"from":"app","to":"api"}}"#)).unwrap();
-        assert!(g.apply(&op(r#"{"title":"Photo Sharing App"}"#)).unwrap());
-        assert!(!g.has_node("app"));
-        assert_eq!(g.edges.len(), 1);
-        assert!(!g.apply(&op(r#"{"node":{"id":"app","label":"Photo Sharing App"}}"#)).unwrap());
-        assert!(!g.apply(&op(r#"{"edge":{"from":"user","to":"app"}}"#)).unwrap());
-        assert_eq!(g.to_json()["title"], "Photo Sharing App");
+    }
+
+    const TITLE: &str = r#"{"title":"Checkout Service"}"#;
+    const LONGER: &str = r#"{"title":"Shop Checkout Service"}"#;
+    const CHECKOUT: &str = r#"{"node":{"id":"checkout","label":"Checkout Service"}}"#;
+    const STRIPE: &str = r#"{"node":{"id":"stripe","label":"Stripe"}}"#;
+    const CALLS: &str = r#"{"edge":{"from":"checkout","to":"stripe","label":"calls"}}"#;
+
+    fn send(g: &mut Graph, lines: &[&str]) {
+        for l in lines {
+            let _ = g.apply(&op(l));
+        }
+    }
+
+    fn after(lines: &[&str]) -> Graph {
+        let mut g = Graph::default();
+        send(&mut g, lines);
+        g
+    }
+
+    /// What the page is sent: the title, the boxes and the arrows, sorted.
+    fn board(g: &Graph) -> (String, Vec<String>, Vec<String>) {
+        let j = g.to_json();
+        let list = |k: &str, f: &dyn Fn(&Value) -> String| {
+            let mut v: Vec<String> = j[k].as_array().unwrap().iter().map(f).collect();
+            v.sort();
+            v
+        };
+        let text = |v: &Value| v.as_str().unwrap_or("").to_string();
+        (text(&j["title"]), list("nodes", &|n| text(&n["label"])), list("edges", &|e| format!("{}>{}", text(&e["from"]), text(&e["to"]))))
+    }
+
+    fn boxes(g: &Graph) -> Vec<String> {
+        board(g).1
+    }
+
+    #[test]
+    fn an_opening_that_only_names_the_subject_shows_the_title_alone() {
+        let lone = |title: &str, label: &str| {
+            let (t, n) = (json!({"title": title}).to_string(), json!({"node": {"id": "x", "label": label}}).to_string());
+            let first = boxes(&after(&[&t, &n]));
+            assert_eq!(first, boxes(&after(&[&n, &t])), "{title} / {label}");
+            first
+        };
+        for (title, label) in [
+            ("Checkout Service", "Checkout Service"), ("Shop Checkout", "Shop Checkout Service"), ("Shop Checkout Service", "Checkout Service"),
+            ("Shop Checkout", "Checkout Service"), ("Warehouse Message Queue", "Message Queue"), ("Checkout Service for the Shop", "Checkout Service"),
+        ] {
+            assert!(lone(title, label).is_empty(), "{title} / {label}");
+        }
+        // A first part that is not the subject is there at once.
+        for (title, label) in [
+            ("Shop Entrance", "Kiosk"), ("Entrance Kiosk", "Kiosk"), ("Lake House Trip", "Lake House"), ("Mobile App Architecture", "Mobile App"),
+            ("Shop Checkout Service", "Payment Service"), ("Order Database", "Database Server"),
+        ] {
+            assert_eq!(lone(title, label), [label], "{title} / {label}");
+        }
+        assert_eq!(boxes(&after(&[r#"{"node":{"id":"kiosk"}}"#])), ["Kiosk"]);
+    }
+
+    #[test]
+    fn what_the_talk_connects_is_on_the_board_in_any_order_of_the_ops() {
+        fn orders<'a>(rest: &[&'a str], so_far: &mut Vec<&'a str>, out: &mut Vec<Vec<&'a str>>) {
+            if rest.is_empty() {
+                out.push(so_far.clone());
+            }
+            for i in 0..rest.len() {
+                let mut left = rest.to_vec();
+                so_far.push(left.remove(i));
+                orders(&left, so_far, out);
+                so_far.pop();
+            }
+        }
+        // The model can use a second id for the box, as a session does that never saw it.
+        const SECOND: &str = r#"{"node":{"id":"svc","label":"Checkout"}}"#;
+        const ITS_CALL: &str = r#"{"edge":{"from":"svc","to":"stripe"}}"#;
+        for title in [TITLE, LONGER] {
+            let (mut all, mut two) = (Vec::new(), Vec::new());
+            orders(&[title, CHECKOUT, STRIPE, CALLS], &mut Vec::new(), &mut all);
+            orders(&[title, SECOND, STRIPE, ITS_CALL], &mut Vec::new(), &mut two);
+            assert_eq!((all.len(), two.len()), (24, 24));
+            all.extend(two.into_iter().map(|o| [&[CHECKOUT][..], &o[..]].concat()));
+            for o in all {
+                let (_, nodes, edges) = board(&after(&o));
+                assert_eq!((nodes, edges), (vec!["Checkout Service".to_string(), "Stripe".into()], vec!["checkout>stripe".to_string()]), "{o:?}");
+            }
+            // The arrow comes in a later reply, and the page is told.
+            let mut g = after(&[title, CHECKOUT]);
+            send(&mut g, &[STRIPE]);
+            let rev = g.rev;
+            assert_eq!(g.apply(&op(CALLS)), Ok(true));
+            assert!(g.rev > rev);
+            assert_eq!(boxes(&g), ["Checkout Service", "Stripe"]);
+            // It stands where it would have been without the title.
+            assert_eq!(g.nodes[0].id, "checkout");
+        }
+        // The page is told of an arrow between boxes it has that waited for the second name.
+        let mut g = after(&[CHECKOUT, STRIPE, ITS_CALL]);
+        let rev = g.rev;
+        assert_eq!((g.apply(&op(SECOND)), g.rev > rev), (Ok(true), true));
+        assert_eq!(board(&g).2, ["checkout>stripe"]);
+    }
+
+    #[test]
+    fn a_title_takes_only_a_box_that_stands_alone() {
+        // The subject goes from beside other parts too, and so does a second name for it.
+        assert_eq!(boxes(&after(&[CHECKOUT, STRIPE, TITLE])), ["Stripe"]);
+        assert_eq!(boxes(&after(&[TITLE, STRIPE, CHECKOUT])), ["Stripe"]);
+        // A connected one stays, also once its arrow or its neighbour is gone again.
+        let mut g = after(&[CHECKOUT, STRIPE, CALLS, r#"{"title":"Shop"}"#, TITLE]);
+        assert_eq!(boxes(&g), ["Checkout Service", "Stripe"]);
+        send(&mut g, &[r#"{"unedge":{"from":"checkout","to":"stripe"}}"#, LONGER, r#"{"del":"stripe"}"#, TITLE]);
+        assert_eq!(boxes(&g), ["Checkout Service"]);
+        // A part that comes up while the talk is under way is no subject, though the new title ends with its name.
+        const FRAUD: &str = r#"{"node":{"id":"fraud","label":"Fraud Checker"}}"#;
+        const ORDERS: &str = r#"{"title":"Order Fraud Checker"}"#;
+        for ops in [[STRIPE, FRAUD, ORDERS], [ORDERS, STRIPE, FRAUD]] {
+            assert_eq!(boxes(&after(&ops)), ["Fraud Checker", "Stripe"]);
+        }
+        assert_eq!(boxes(&after(&[ORDERS, FRAUD, STRIPE])), ["Fraud Checker", "Stripe"]);
+    }
+
+    #[test]
+    fn the_subject_of_an_opening_stays_off_the_board_while_the_talk_goes_on() {
+        for title in [TITLE, LONGER] {
+            let mut g = after(&[title, CHECKOUT]);
+            // Other parts, with an arrow between them, and titles that still name it.
+            for later in [STRIPE, r#"{"node":{"id":"bank"}}"#, r#"{"edge":{"from":"stripe","to":"bank"}}"#, r#"{"title":"Checkout Service Architecture"}"#, r#"{"title":"Checkout Flow"}"#] {
+                assert!(!g.begin_turn([]));
+                send(&mut g, &[later]);
+                assert!(!boxes(&g).contains(&"Checkout Service".to_string()), "{title} {later}");
+            }
+            g.begin_turn([]);
+            send(&mut g, &[CALLS]);
+            assert_eq!(boxes(&g), ["Bank", "Checkout Service", "Stripe"]);
+        }
+    }
+
+    #[test]
+    fn a_box_in_a_group_with_others_is_on_the_board() {
+        // Parts of the thing itself, by its id or by a group of its name.
+        for g in [
+            after(&[TITLE, CHECKOUT, r#"{"node":{"id":"cart","group":"checkout"}}"#]),
+            after(&[TITLE, CHECKOUT, r#"{"group":{"id":"svc","label":"Checkout"}}"#, r#"{"node":{"id":"cart","group":"svc"}}"#]),
+        ] {
+            assert_eq!(boxes(&g), ["Cart", "Checkout Service"]);
+        }
+        const IN_SHOP: &str = r#"{"node":{"id":"checkout","label":"Checkout Service","group":"shop"}}"#;
+        let mut g = after(&[TITLE, IN_SHOP]);
+        assert_eq!(g.to_json()["groups"], json!([]), "alone in its group it still only names the subject");
+        send(&mut g, &[r#"{"node":{"id":"stock","label":"Stock","group":"shop"}}"#]);
+        assert_eq!(boxes(&g), ["Checkout Service", "Stock"]);
+        assert_eq!(g.to_json()["groups"], json!([{"id": "shop", "label": "Shop"}]));
+        // Its group comes with it when an arrow brings it.
+        let g = after(&[TITLE, IN_SHOP, STRIPE, CALLS]);
+        assert_eq!(g.to_json()["groups"], json!([{"id": "shop", "label": "Shop"}]));
+        assert_eq!(g.to_json()["nodes"][0]["group"], "shop");
+    }
+
+    #[test]
+    fn what_the_user_did_to_a_box_keeps_it() {
+        let by_hand = |e: UserEdit| {
+            let mut g = after(&[CHECKOUT]);
+            g.user_edit(&e);
+            send(&mut g, &[TITLE]);
+            boxes(&g)
+        };
+        assert_eq!(by_hand(UserEdit::Moved { id: "checkout".into(), x: 1.0, y: 2.0 }), ["Checkout Service"]);
+        assert_eq!(by_hand(UserEdit::Renamed { id: "checkout".into(), label: "Checkout".into() }), ["Checkout"]);
+        // A highlight shows the box, and it stays when the highlight goes.
+        let mut g = after(&[TITLE, CHECKOUT]);
+        assert_eq!(g.apply(&op(r#"{"highlight":["checkout"]}"#)), Ok(true));
+        assert_eq!(g.to_json()["nodes"][0]["highlight"], true);
+        send(&mut g, &[r#"{"highlight":[]}"#, LONGER]);
+        assert_eq!(boxes(&g), ["Checkout Service"]);
+        // Deleted by hand it stays away, whatever connects it.
+        g.user_edit(&UserEdit::Deleted { id: "checkout".into() });
+        send(&mut g, &[CHECKOUT, STRIPE, CALLS]);
+        assert_eq!(boxes(&g), ["Stripe"]);
+    }
+
+    #[test]
+    fn a_box_somebody_asked_for_is_shown_though_the_title_names_it() {
+        // Asked for before the model sends it, and after.
+        let mut g = after(&[TITLE]);
+        assert!(!g.begin_turn(["draw a box for the checkout service"]));
+        send(&mut g, &[CHECKOUT]);
+        assert_eq!(boxes(&g), ["Checkout Service"]);
+        let mut g = after(&[LONGER, CHECKOUT]);
+        let rev = g.rev;
+        assert!(!g.begin_turn(["add a box called Service"]) && boxes(&g).is_empty(), "another box");
+        assert!(g.begin_turn(["add a checkout box"]) && g.rev > rev);
+        g.begin_turn([]);
+        send(&mut g, &[TITLE]);
+        assert_eq!(boxes(&g), ["Checkout Service"]);
+        // Once it was taken away again the order is over: mere talk about it does not bring it back.
+        send(&mut g, &[r#"{"del":"checkout"}"#, CHECKOUT]);
+        assert!(boxes(&g).is_empty());
+        // The order holds for a box that is there already, whatever goes and whatever title comes later.
+        for ops in [[CHECKOUT, r#"{"node":{"id":"form","label":"Checkout Form"}}"#], [r#"{"node":{"id":"form","label":"Checkout Form"}}"#, CHECKOUT]] {
+            let mut g = after(&ops);
+            g.begin_turn(["draw a box for the checkout service"]);
+            g.begin_turn([]);
+            send(&mut g, &[r#"{"del":"form"}"#, TITLE]);
+            assert_eq!(boxes(&g), ["Checkout Service"]);
+        }
+    }
+
+    #[test]
+    fn a_box_that_was_taken_away_comes_back_with_an_undo() {
+        const DEL: &str = r#"{"del":"checkout"}"#;
+        let by_hand = UserEdit::Deleted { id: "checkout".into() };
+        for title_first in [true, false] {
+            for hand in [true, false] {
+                let mut g = Graph::default();
+                if title_first {
+                    send(&mut g, &[TITLE, CHECKOUT, r#"{"highlight":["checkout"]}"#]);
+                } else {
+                    send(&mut g, &[CHECKOUT]);
+                }
+                if hand {
+                    g.user_edit(&by_hand);
+                } else {
+                    send(&mut g, &[DEL]);
+                }
+                send(&mut g, &[TITLE, STRIPE]);
+                // "Undo that": the model sends the box again, and nothing in the words names it.
+                let rev = g.rev;
+                g.allow(&op(CHECKOUT));
+                assert_eq!(g.apply_asked(&op(CHECKOUT), |_| false), Ok(true));
+                assert!(g.rev > rev);
+                assert_eq!(boxes(&g), ["Checkout Service", "Stripe"], "{title_first} {hand}");
+            }
+        }
+        // One that was never on the board does not come with an undo of something else.
+        let mut g = after(&[TITLE, CHECKOUT, STRIPE, r#"{"del":"stripe"}"#]);
+        assert_eq!(g.apply_asked(&op(CHECKOUT), |_| false), Ok(false));
+        assert_eq!(g.apply_asked(&op(STRIPE), |_| false), Ok(true));
+        assert_eq!(boxes(&g), ["Stripe"]);
+    }
+
+    #[test]
+    fn a_box_held_back_is_one_with_what_the_model_sends_later() {
+        // Under another id, as from a session that never saw it.
+        let g = after(&[TITLE, CHECKOUT, r#"{"node":{"id":"svc","label":"Checkout"}}"#, STRIPE, r#"{"edge":{"from":"svc","to":"stripe"}}"#]);
+        assert_eq!(board(&g), ("Checkout Service".into(), vec!["Checkout Service".into(), "Stripe".into()], vec!["checkout>stripe".into()]));
+        // Changes to it count, and show nothing by themselves.
+        let mut g = after(&[TITLE, CHECKOUT]);
+        assert_eq!(g.apply(&op(r#"{"node":{"id":"checkout","kind":"store"}}"#)), Ok(false));
+        send(&mut g, &[STRIPE, CALLS]);
+        assert_eq!(g.to_json()["nodes"][0]["kind"], "store");
+        // Removed before anybody saw it: nothing changes, and no arrow brings it back.
+        let mut g = after(&[TITLE, CHECKOUT, STRIPE]);
+        assert_eq!(g.apply(&op(r#"{"del":"checkout"}"#)), Ok(false));
+        assert_eq!(g.apply(&op(CALLS)), Ok(false));
+        assert_eq!(boxes(&g), ["Stripe"]);
     }
 
     #[test]
@@ -893,6 +1284,14 @@ mod tests {
     }
 
     #[test]
+    fn an_arrow_deleted_by_hand_does_not_come_back_under_a_second_name() {
+        let mut g = after(&[CHECKOUT, STRIPE, CALLS]);
+        g.user_edit(&UserEdit::EdgeDeleted { from: "checkout".into(), to: "stripe".into() });
+        send(&mut g, &[r#"{"edge":{"from":"svc","to":"stripe"}}"#, r#"{"node":{"id":"svc","label":"Checkout"}}"#]);
+        assert!(g.edges.is_empty());
+    }
+
+    #[test]
     fn a_part_of_another_kind_is_not_folded_into_a_shorter_name() {
         let mut g = Graph::default();
         for l in [
@@ -912,16 +1311,22 @@ mod tests {
     }
 
     #[test]
-    fn a_node_hidden_as_the_title_can_be_drawn_after_a_rename() {
-        let mut g = Graph::default();
-        g.apply(&op(r#"{"title":"Checkout"}"#)).unwrap();
-        let n = op(r#"{"node":{"id":"checkout","label":"Checkout Service"}}"#);
-        assert!(!g.apply(&n).unwrap());
+    fn a_box_comes_back_when_the_title_no_longer_names_it() {
+        const FLOW: &str = r#"{"title":"Order Flow"}"#;
+        let mut g = after(&[TITLE, CHECKOUT]);
         let mut by_hand = g.clone();
-        g.apply(&op(r#"{"title":"Order Flow"}"#)).unwrap();
-        assert!(g.apply(&n).unwrap());
-        by_hand.user_edit(&UserEdit::Titled { label: "Order Flow".into() }).unwrap();
-        assert!(by_hand.apply(&n).unwrap());
+        g.begin_turn([]);
+        send(&mut g, &[FLOW]);
+        assert_eq!(boxes(&g), ["Checkout Service"]);
+        // A title typed on the board changes the title and nothing else, so an undo is one too. The next drawing counts it.
+        for title in ["Order Flow", "Checkout Service", "Order Flow"] {
+            by_hand.user_edit(&UserEdit::Titled { label: title.into() }).unwrap();
+            assert!(boxes(&by_hand).is_empty(), "{title}");
+        }
+        send(&mut by_hand, &[CHECKOUT]);
+        assert_eq!(boxes(&by_hand), ["Checkout Service"]);
+        by_hand.user_edit(&UserEdit::Titled { label: "Checkout Service".into() }).unwrap();
+        assert_eq!(boxes(&by_hand), ["Checkout Service"]);
     }
 
     #[test]
@@ -958,6 +1363,9 @@ mod tests {
         for i in 0..MAX_NODES {
             g.apply(&Op::Node { id: format!("n{i}"), label: None, kind: None, group: None }).unwrap();
         }
+        // One that the title holds back has its place already: the board never has more.
+        send(&mut g, &[r#"{"title":"N3"}"#]);
+        assert_eq!(g.nodes.len(), MAX_NODES - 1);
         assert!(g.apply(&Op::Node { id: "one_more".into(), label: None, kind: None, group: None }).is_err());
         for i in 0..MAX_GROUPS {
             g.apply(&Op::Group { id: format!("g{i}"), label: "x".into() }).unwrap();

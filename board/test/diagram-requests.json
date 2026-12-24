@@ -1903,5 +1903,73 @@
    ],
    "ends": false
   }
+ },
+ {
+  "name": "again-order",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: please add a box called returns and a box called refunds and a box called complaints and connect all of them to the ledger",
+   "(The next line begins with words you got before, with your name in them, and goes on from there. Do what it asks of you as a whole, but nothing you did already. Draw only what is new in it.)\nHeard, may hold a request to you: Robin please add a box called returns and a box called refunds and a box called complaints and connect all of them to the ledger and to the mailer please that would be great"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "return"
+    ],
+    [
+     "refund"
+    ],
+    [
+     "complaint"
+    ]
+   ],
+   "edges": [
+    [
+     "returns",
+     "mailer"
+    ]
+   ],
+   "max_nodes": 7
+  }
+ },
+ {
+  "name": "again-second",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Request: please add a second scanner next to the first one and connect it to the kiosk and to the ledger because the lines get",
+   "(The next line goes on from the last words with your name in them. Together they may ask something of you: do that now, but nothing you did already.)\nHeard, may hold a request to you: too long in the evening when everybody comes back"
+  ],
+  "expect": {
+   "labels": [
+    [
+     "scanner"
+    ],
+    [
+     "kiosk"
+    ]
+   ],
+   "max_nodes": 5
+  }
+ },
+ {
+  "name": "again-person",
+  "turns": [
+   "Heard: The kiosk sends the ticket to the scanner, the scanner writes to the ledger, and the ledger feeds the mailer.",
+   "Heard, may hold a request to you: Robin from support asked about it and I would like you to put a cache",
+   "(The next line begins with words you got before, with your name in them, and goes on from there. Do what it asks of you as a whole, but nothing you did already. Draw only what is new in it.)\nHeard, may hold a request to you: Robin from support asked about it and I would like you to put a cache between the scanner and the ledger for the evening rush Robin"
+  ],
+  "expect": {
+   "edges": [
+    [
+     "scanner",
+     "cache"
+    ],
+    [
+     "cache",
+     "ledger"
+    ]
+   ],
+   "max_nodes": 5
+  }
  }
 ]

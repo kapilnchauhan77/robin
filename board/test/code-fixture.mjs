@@ -137,6 +137,7 @@ check('a point without a node is ignored', normalizePoint({ node: null }) === nu
 // C2: code panel ---------------------------------------------------------------------------------------------------
 const src = readFileSync(join(root, 'native/macos/Robin/Sources/Daemon.swift'), 'utf8').split('\n');
 const start = 205, lines = src.slice(start - 1, start - 1 + 40), focus = [209, 213];
+lines[0] = '    // The lines of the file move, and the highlighter needs a comment to show.';
 const notes = [
   { line: 209, text: 'Only transcripts get the speaking flag: it is added here, for every sender.' },
   { line: 211, text: 'Encoded on the caller\u2019s thread, written on a private queue.' },

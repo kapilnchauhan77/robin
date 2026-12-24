@@ -1,5 +1,7 @@
 # Code audit, 23 Dec 2026
 
+This page describes the release of that day (`c316763`). Later versions change several of the open drawing problems, OP-1 to OP-14.
+
 Every function in Robin was read once, with its purpose, its bottleneck and its issues written down. Then the issues were fixed, and the fixes were reviewed again after they were merged.
 
 - [FUNCTIONS.md](FUNCTIONS.md): 1,824 functions, with a bottleneck and issue ids for each. It describes the code before the fixes.

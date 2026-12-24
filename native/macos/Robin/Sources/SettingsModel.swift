@@ -96,6 +96,8 @@ struct SettingsState: Decodable, Equatable, Sendable {
     struct AI: Decodable, Equatable, Sendable {
         struct One: Decodable, Equatable, Sendable { var state: AIState }
         var answering: String
+        /// robind asks the other one when the picked one can't answer. nil: an older robind, which doesn't say.
+        var fallback: Bool?
         var codex: One
         var claude: One
     }
@@ -106,7 +108,13 @@ struct SettingsState: Decodable, Equatable, Sendable {
         var servers: [Server]
     }
     struct Rules: Decodable, Equatable, Sendable {
-        struct Rule: Decodable, Equatable, Sendable { var text: String, words: [String], app: String? }
+        /// `cut`: `text` is only the start of the line in the file. nil: it is not, or an older robind, which doesn't say.
+        struct Rule: Decodable, Hashable, Sendable {
+            var text: String, words: [String], app: String?, cut: Bool? = nil
+
+            /// The one that `RulesEdit.remove` means. Two lines can have the same start.
+            func isLine(_ t: String, cut c: Bool?) -> Bool { text == t && (c == nil || c == (cut ?? false)) }
+        }
         struct Quiet: Decodable, Equatable, Sendable { var text: String, start: Int, end: Int }
         var file: FileState
         var never: [Rule]
@@ -135,6 +143,8 @@ struct SettingsState: Decodable, Equatable, Sendable {
     var connectors: Connectors
     var rules: Rules
     var me: Me
+    /// What a restart of robind would stop: "drawing", "task" and "job". nil: an older robind, which doesn't say.
+    var busy: [String]?
     var work: Work
     var people: People
     var activity: Activity
@@ -153,6 +163,25 @@ struct SettingsState: Decodable, Equatable, Sendable {
     var answering: AIName? { AIName(rawValue: ai.answering) }
     func state(of a: AIName) -> AIState { a == .codex ? ai.codex.state : ai.claude.state }
     var signingIn: AIName? { AIName.allCases.first { state(of: $0) == .signingIn } }
+
+    /// What a restart of robind ends, as sentences. nil: nothing.
+    var stops: String? {
+        let has = Set(busy ?? [])
+        let parts = [(has.contains("drawing") ? 1 : 0, "drawing"), (work.busy || has.contains("task") ? 1 : 0, "task"),
+                     (max(work.jobs.count, has.contains("job") ? 1 : 0), "job")].filter { $0.0 > 0 }.map { counted($0.0, $0.1) }
+        let list = [parts.dropLast().joined(separator: ", "), parts.last ?? ""].filter { !$0.isEmpty }.joined(separator: " and ")
+        let doing = list.isEmpty ? nil : "This stops what Robin is doing: \(list)."
+        let signIn = signingIn.map { (doing == nil ? "This stops" : "It also stops") + " the sign-in to \($0.title)." }
+        return doing == nil && signIn == nil ? nil : [doing, signIn].compactMap { $0 }.joined(separator: " ")
+    }
+
+    /// The text below the two AIs. `handsOnCodex`: ROBIN_HANDS_BRAIN is `codex`.
+    func whoAnswers(handsOnCodex: Bool) -> String {
+        guard let fallback = ai.fallback else { return "" }
+        guard fallback else { return "Robin uses only \(picked.title)." }
+        let first = "If the one you pick can’t answer, Robin uses the other."
+        return handsOnCodex ? first : first + " Tasks that click and type go to Claude first."
+    }
 }
 
 // MARK: what macOS and the app say
@@ -218,38 +247,32 @@ struct VoiceOption: Equatable, Sendable {
 }
 
 enum InstalledApps {
-    /// The names of the apps in the usual folders and of those that run.
-    static func names() -> [String] {
+    /// The apps in the usual folders and those that run.
+    static func all() -> [AppNames] {
         let dirs = ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities", NSHomeDirectory() + "/Applications"]
         let running = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
-        return names(in: dirs, running: running.compactMap { a in a.localizedName.map { (a.bundleURL, $0) } })
+        return all(in: dirs, running: running.compactMap { a in a.localizedName.map { (a.bundleURL, $0) } })
     }
 
     /// Each app by the name it has while it runs: robind compares a line in rules.md with that one, and Finder can show another.
-    static func names(in dirs: [String], running: [(app: URL?, name: String)]) -> [String] {
-        var found: [String: String] = [:]
+    static func all(in dirs: [String], running: [(app: URL?, name: String)]) -> [AppNames] {
+        var found: [String: AppNames] = [:]
         for d in dirs {
             for f in (try? FileManager.default.contentsOfDirectory(atPath: d)) ?? [] where f.hasSuffix(".app") {
                 let u = URL(fileURLWithPath: "\(d)/\(f)")
-                found[u.resolvingSymlinksInPath().path] = nameWhenRunning(u)
+                found[u.resolvingSymlinksInPath().path] = AppNames(at: u)
             }
         }
-        for a in running { found[a.app?.resolvingSymlinksInPath().path ?? a.name] = a.name }
-        return Set(found.values.map(plainName)).subtracting(["Robin", ""]).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-    }
-
-    /// What macOS will call the app at `u`, in the user's language.
-    private static func nameWhenRunning(_ u: URL) -> String {
-        let file = u.deletingPathExtension().lastPathComponent
-        guard let b = Bundle(url: u) else { return file }
-        let languages = Locale.preferredLanguages.map { Locale.Language(identifier: $0) }
-        for key in ["CFBundleDisplayName", "CFBundleName"] {
-            // Not `localizedInfoDictionary`: that one follows the languages of Robin, which has English only.
-            let name = b.localizedString(forKey: key, value: b.infoDictionary?[key] as? String, table: "InfoPlist", localizations: languages)
-            // The key itself: the app has no such name.
-            if !name.isEmpty && name != key { return name }
+        for a in running {
+            let path = a.app?.resolvingSymlinksInPath().path ?? a.name
+            var app = found[path] ?? a.app.map { AppNames(at: $0) } ?? AppNames(name: "")
+            app.others.append(app.name)
+            app.name = plainName(a.name)
+            found[path] = app
         }
-        return file
+        // Two apps with one name are one line in the list.
+        let one = Dictionary(found.values.map { ($0.name, $0) }) { a, b in AppNames(name: a.name, file: a.file, others: a.others + b.all) }
+        return one.values.filter { !["Robin", ""].contains($0.name) }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 }
 
@@ -382,6 +405,14 @@ struct Headline: Equatable {
         }
         let picked = s.picked, state = s.state(of: picked)
         guard let answering = s.answering else {
+            // What happened to the last request says nothing about the next one.
+            let past: String? = switch state {
+            case .offline: "\(picked.title) had no internet connection. Ask again."
+            case .failed: "\(picked.title)’s last request failed. Ask again."
+            case .limit: "\(picked.title) was at its limit. Ask again later."
+            default: nil
+            }
+            if let past { return Headline(code: 10, title: "Robin couldn’t answer last time", line: past) }
             return Headline(code: 10, title: "Robin has no AI to answer with", line: state.reason(picked).map { $0 + "." } ?? "",
                             button: state.button(picked))
         }
@@ -522,7 +553,8 @@ enum Note: Equatable, Sendable {
 
 enum RulesEdit: Equatable, Sendable {
     case add(String, RulesFile.Section)
-    case remove(String, RulesFile.Section)
+    /// `cut`: the text is only the start of the line. nil: robind doesn't say.
+    case remove(String, RulesFile.Section, cut: Bool? = nil)
     /// The one range, nil for none.
     case quiet(String?)
 }
@@ -552,11 +584,15 @@ struct RuleDraft: Equatable {
 
 /// A question, or the list of names, on top of the window.
 enum Sheet: Equatable, Identifiable {
-    case switchAI(AIName, tasks: Int, jobs: Int), replaceKey(AIName)
+    /// `stops`: what ends with it (`SettingsState.stops`).
+    case switchAI(AIName, stops: String), restart(Restart, stops: String), replaceKey(AIName)
     case names, forget(String), clearNames(Int), eraseActivity(switches: Int, facts: Int, concepts: Int)
     /// One sheet whose content changes, so "Forget Jonas?" does not close the list first.
     var id: Int { 0 }
 }
+
+/// What a button of the window starts again: robind, or the whole app, which has robind with it.
+enum Restart: Equatable { case robind, app }
 
 struct Question: Equatable {
     var title: String
@@ -569,9 +605,8 @@ extension Sheet {
     var question: Question? {
         switch self {
         case .names: return nil
-        case .switchAI(let a, let tasks, let jobs):
-            let parts = (tasks > 0 ? [counted(tasks, "task")] : []) + (jobs > 0 ? [counted(jobs, "job")] : [])
-            return Question(title: "Switch to \(a.title) now?", text: "This stops what Robin is doing: \(parts.joined(separator: " and ")).", button: "Switch now")
+        case .switchAI(let a, let stops): return Question(title: "Switch to \(a.title) now?", text: stops, button: "Switch now")
+        case .restart(_, let stops): return Question(title: "Restart Robin now?", text: stops, button: "Restart now")
         case .replaceKey(let a):
             let title = a == .codex ? "Sign in with ChatGPT" : "Sign in to Claude"
             return Question(title: "\(title)?", text: "This replaces the API key that \(a.title) uses now.", button: title)
@@ -631,8 +666,8 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var login = LoginState.off
     @Published private(set) var voices: [VoiceOption] = []
     @Published private(set) var bestVoice = ""
-    /// Names of the apps on this Mac and of those that run. nil: not looked up yet.
-    @Published private(set) var installedApps: [String]?
+    /// The apps on this Mac and those that run. nil: not looked up yet.
+    @Published private(set) var installedApps: [AppNames]?
     @Published private(set) var names: (list: [String], more: Int)?
     @Published private(set) var namesProblem: String?
     @Published var sheet: Sheet?
@@ -672,10 +707,11 @@ final class SettingsModel: ObservableObject {
     var readLogin: () -> LoginState = { .off }
     var setLogin: (Bool) -> Void = { _ in }
     var openLoginSettings: () -> Void = {}
+    var openWindow: (Tab) -> Void = { _ in }
     var readVoices: (@Sendable () -> [VoiceOption])?
     /// The voice Robin takes when none is picked.
     var readBestVoice: () -> String = { "" }
-    var readApps: (@Sendable () -> [String])?
+    var readApps: (@Sendable () -> [AppNames])?
     /// Spoken by VoiceOver.
     var announce: (String) -> Void = { _ in }
     /// A new `settings_state` is in use, or the user pressed a switch: the mark, the notification reader and the voice follow.
@@ -964,6 +1000,7 @@ final class SettingsModel: ObservableObject {
     private func take(_ new: SettingsState) {
         var s = new
         s.replyTo = nil
+        let first = !fresh
         fresh = true
         if stopped { stopped = false }
         // No sign-in runs any more, or this AI has an account now.
@@ -973,10 +1010,12 @@ final class SettingsModel: ObservableObject {
         if s != state { state = s }
         if s.rules.file.ok { writtenQuiet = nil }
         settle(s)
-        // me.md was changed outside while nothing here waits to be saved.
-        if visible, meLoaded, meProblem == .unreadable ? s.me.file.ok : s.me.file.rev != meBase { openMe() }
+        // me.md was changed outside while nothing here waits to be saved. One that robind can't read keeps its old `rev`.
+        if visible, meLoaded, meProblem == .unreadable ? s.me.file.ok : s.me.file.broken || s.me.file.rev != meBase { openMe() }
         valuesChanged()
         answer(new.replyTo, .state(new))
+        // robind did not answer the check of a rule being written: again, now that it is there.
+        if first || wordCheck == nil { checkWords() }
     }
 
     /// robind has spoken again after a save that it did not confirm in time: what it says now is what applies, also when
@@ -1160,13 +1199,14 @@ final class SettingsModel: ObservableObject {
 
     func pick(_ a: AIName) {
         guard a != picked, live, !brainFixed, switching == nil, let state else { return }
-        let tasks = state.work.busy ? 1 : 0, jobs = state.work.jobs.count
-        if tasks + jobs > 0 { sheet = .switchAI(a, tasks: tasks, jobs: jobs) } else { switchTo(a) }
+        if let stops = state.stops { sheet = .switchAI(a, stops: stops) } else { switchTo(a) }
     }
 
     private func switchTo(_ a: AIName) {
         guard files != nil else { return }
         switching = a
+        // An editor wrote it while the question was open: nothing to save.
+        if value(.brain) == .text(a.rawValue) { return finishSwitch(confirmed: true) }
         set(.brain, .text(a.rawValue))
     }
 
@@ -1188,6 +1228,32 @@ final class SettingsModel: ObservableObject {
 
     /// robind still runs with the AI from before.
     var waitsForRestart: Bool { state?.restartNeeded.contains("brain") ?? false }
+    /// The fault of the picked AI that "Restart Robin" solves.
+    var didNotRestart: String? { waitsForRestart && !restarting && notes[.brain] == nil ? picked.didNotRestart : nil }
+
+    /// The red text of the picked AI.
+    var brainFault: String? { fault(.brain) ?? didNotRestart ?? problem(.brain) }
+
+    /// A button that restarts. It asks first when that stops something.
+    func restart(_ r: Restart) {
+        // Without a connection the last state says nothing about what runs now.
+        if live, let stops = state?.stops { sheet = .restart(r, stops: stops) } else { restartWithoutAsking(r) }
+    }
+
+    /// "Restart Robin" in the menu. True when it stops something: then the window opens and asks.
+    func asksToRestart() -> Bool {
+        guard live, state?.stops != nil else { return false }
+        openWindow(tab)
+        restart(.app)
+        return true
+    }
+
+    private func restartWithoutAsking(_ r: Restart) {
+        switch r {
+        case .robind: Task { await restartNow() }
+        case .app: relaunch()
+        }
+    }
 
     /// Restarts robind and waits for its first state. After 15 s without one it counts as stopped.
     func restartNow() async {
@@ -1234,7 +1300,7 @@ final class SettingsModel: ObservableObject {
         case .openMicrophone: openPrivacy("Microphone")
         case .showRules: if let files { reveal(files.rules) }
         case .showSettings: if let files { reveal(files.settings) }
-        case .restartRobin: relaunch()
+        case .restartRobin: restart(.app)
         case .signIn(let a): signIn(a)
         case .cancelSignIn: Task { _ = await request("ai_sign_in_cancel") }
         case .get(let a):
@@ -1265,8 +1331,8 @@ final class SettingsModel: ObservableObject {
         for e in edits {
             switch e.what {
             case .add(let t, s) where !list.contains { $0.text == RulesFile.listed(t) }:
-                list.append(.init(text: RulesFile.listed(t), words: addedWords[t] ?? [], app: nil))
-            case .remove(let t, s): list.removeAll { $0.text == t }
+                list.append(.init(text: RulesFile.listed(t), words: addedWords[t] ?? [], app: nil, cut: RulesFile.listed(t) == t ? nil : true))
+            case .remove(let t, s, let cut): list.removeAll { $0.isLine(t, cut: cut) }
             default: break
             }
         }
@@ -1280,7 +1346,7 @@ final class SettingsModel: ObservableObject {
         for e in edits {
             switch e.what {
             case .add(let t, .ignoreApps) where !list.contains(t): list.append(t)
-            case .remove(let t, .ignoreApps): list.removeAll { $0 == t }
+            case .remove(let t, .ignoreApps, _): list.removeAll { $0 == t }
             default: break
             }
         }
@@ -1310,16 +1376,21 @@ final class SettingsModel: ObservableObject {
     func setQuiet(from a: Int, to b: Int) { edit(.quiet, .quiet("\(clock(a))-\(clock(b))")) }
 
     func ignore(_ app: String) {
-        guard !ignoredApps.contains(where: { $0.caseInsensitiveCompare(app) == .orderedSame }) else { return }
+        guard !ignoredApps.contains(where: { sameName($0, app) }) else { return }
         edit(.apps, .add(app, .ignoreApps))
     }
     func stopIgnoring(_ app: String) { edit(.apps, .remove(app, .ignoreApps)) }
-    func removeRule(_ text: String, _ s: RulesFile.Section) { edit(.rules, .remove(text, s)) }
+    func removeRule(_ r: SettingsState.Rules.Rule, _ s: RulesFile.Section) {
+        // robind marks only the lines that it cut, and one that sends no `busy` is too old to mark any.
+        edit(.rules, .remove(r.text, s, cut: r.cut ?? (state?.busy == nil ? nil : false)))
+    }
 
     /// A name with no app on this Mac. False while that is not known.
     func isMissing(_ app: String) -> Bool {
-        installedApps.map { list in !list.contains { $0.caseInsensitiveCompare(app) == .orderedSame } } ?? false
+        installedApps.map { list in !list.contains { $0.entry(in: [app]) != nil } } ?? false
     }
+    /// The apps that are not on the list, also not under another of their names.
+    var appsToIgnore: [String] { (installedApps ?? []).filter { $0.entry(in: ignoredApps) == nil }.map(\.name) }
 
     func changeDraft(_ change: (inout RuleDraft) -> Void) {
         let old = draft
@@ -1328,13 +1399,21 @@ final class SettingsModel: ObservableObject {
         if d.action.isEmpty && (d.other != old.other || d.app != old.app || !old.action.isEmpty) { d.words = nil }
         guard d != old else { return }
         draft = d
-        guard d.action.isEmpty, d.words == nil else { return }
+        checkWords()
+    }
+
+    /// Asks robind which of the words count, if that is not known.
+    private func checkWords() {
+        let d = draft
+        guard d.action.isEmpty, d.words == nil, !d.other.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         wordCheck?.cancel()
         wordCheck = Task { [times] in
             try? await Task.sleep(for: .seconds(times.wordCheck))
-            guard !Task.isCancelled, !d.other.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-            guard case .words(let w)? = await request("rule_check", ["text": d.line]), draft == d else { return }
-            draft.words = w
+            guard !Task.isCancelled else { return }
+            let r = await request("rule_check", ["text": d.line])
+            guard !Task.isCancelled else { return }
+            wordCheck = nil
+            if case .words(let w)? = r, draft == d { draft.words = w }
         }
     }
 
@@ -1400,7 +1479,7 @@ final class SettingsModel: ObservableObject {
             do {
                 switch e {
                 case .add(let t, let s): text = try RulesFile.add(t, to: s, in: text)
-                case .remove(let t, let s): text = try RulesFile.remove(t, from: s, in: text)
+                case .remove(let t, let s, let cut): text = try RulesFile.remove(t, from: s, in: text, cut: cut)
                 case .quiet(let new):
                     text = try RulesFile.setQuiet(old: quiet, new: new, in: text)
                     quiet = new
@@ -1513,7 +1592,10 @@ final class SettingsModel: ObservableObject {
             let out = meOut, base = meBase
             let r = await onDisk { () -> MeResult in
                 let r = SettingsModel.writeMe(out, base: base, to: files.me)
-                if case .written = r { try? FileManager.default.removeItem(at: files.draft) }
+                switch r {
+                case .written, .nothing: try? FileManager.default.removeItem(at: files.draft)
+                default: break
+                }
                 return r
             }
             // Typed during the write or the wait: that goes in the next round.
@@ -1628,6 +1710,13 @@ final class SettingsModel: ObservableObject {
         }
     }
 
+    /// From the menu, which has no place for the row's text.
+    func toggleLogin() {
+        setOpenAtLogin(login != .on)
+        // Turned off in System Settings before: only the user can allow it again, there.
+        if login == .needsApproval { openLoginSettings() } else if case .failed = notes[.login] { openWindow(.general) }
+    }
+
     // MARK: names and activity
 
     func showNames() {
@@ -1647,7 +1736,8 @@ final class SettingsModel: ObservableObject {
     func confirm(_ s: Sheet) {
         sheet = nil
         switch s {
-        case .switchAI(let a, _, _): switchTo(a)
+        case .switchAI(let a, _): switchTo(a)
+        case .restart(let r, _): restartWithoutAsking(r)
         case .replaceKey(let a): signIn(a, replacingKey: true)
         case .names: break
         case .forget(let name):
@@ -1754,7 +1844,9 @@ extension SettingsState {
         }
         return switch e {
         case .add(let t, let s): holds(t, s)
-        case .remove(let t, let s): !holds(t, s)
+        case .remove(let t, .never, let cut): !rules.never.contains { $0.isLine(t, cut: cut) }
+        case .remove(let t, .askFirst, let cut): !rules.askFirst.contains { $0.isLine(t, cut: cut) }
+        case .remove(let t, let s, _): !holds(t, s)
         case .quiet(let t): t.map { holds($0, .quiet) } ?? rules.quiet.isEmpty
         }
     }
@@ -1839,7 +1931,7 @@ extension SettingsModel {
         m.agentsChanged = Set((f.agentsChanged ?? []).compactMap(RowID.init))
         m.voices = (f.voices ?? []).map { VoiceOption(id: $0.id, name: $0.name) }
         m.bestVoice = f.bestVoice ?? ""
-        m.installedApps = f.apps
+        m.installedApps = f.apps?.map { AppNames(name: $0) }
         for (k, v) in f.saves ?? [:] {
             guard let row = RowID(rawValue: k) else { continue }
             switch v.state {

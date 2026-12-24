@@ -277,7 +277,7 @@ impl Session {
         let unasked = Arc::new(AtomicBool::new(false));
         let quiet = unasked.clone();
         let task = tokio::spawn(async move {
-            let mut th = match codex.thread(SYSTEM, "low").await {
+            let mut th = match codex.thread_for(SYSTEM, "low", quiet).await {
                 Ok(t) => t,
                 Err(_) => {
                     let _ = tx.send((id, Event::Exited));
@@ -285,7 +285,6 @@ impl Session {
                 }
             };
             let _ = at.set(th.home());
-            th.unasked = quiet;
             let s = |v: &str| Some(v.to_string());
             let acct = Account { api_key_source: s("none"), token_source: s("codex"), subscription: s("chatgpt"), provider: s("firstParty") };
             let _ = tx.send((id, Event::Account(acct)));

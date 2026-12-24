@@ -378,8 +378,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
 
     @objc private func quitApp() { NSApp.terminate(nil) }
 
-    /// Menu item and "Robin, restart": a new Screen Recording permission only takes effect in a new process.
-    @objc private func restartApp() { Relaunch.now() }
+    /// A new Screen Recording permission only takes effect in a new process.
+    @objc private func restartApp() { if !model.asksToRestart() { Relaunch.now() } }
 
     /// What macOS says may have changed since the last look.
     func menuWillOpen(_ menu: NSMenu) {

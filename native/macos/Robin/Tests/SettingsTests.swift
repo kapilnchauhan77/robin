@@ -311,8 +311,20 @@ extension Tests {
         r.model.restart(.app)
         if let s = r.model.sheet { r.model.confirm(s) }
         check(relaunched == 2, "the whole app after the question")
+        // "Restart Robin" in the menu, with the window closed.
+        var opened = 0
+        r.model.openWindow = { _ in opened += 1 }
+        check(r.model.asksToRestart() && opened == 1 && relaunched == 2, "the menu opens the window")
+        check(r.model.sheet == .restart(.app, stops: "This stops what Robin is doing: 1 job."), "which asks")
+        r.model.cancelSheet()
+        r.stops = []
+        r.tell()
+        check(!r.model.asksToRestart() && opened == 1 && r.model.sheet == nil, "with nothing to stop the menu restarts at once")
+        r.stops = ["job"]
+        r.tell()
         // The last state is no news of a robind that has ended.
         r.model.helperStopped()
+        check(!r.model.asksToRestart() && opened == 1, "nor is it for the menu")
         r.model.perform(.restartRobin)
         check(r.model.sheet == nil && relaunched == 3, "a robind that has stopped is started at once")
     }

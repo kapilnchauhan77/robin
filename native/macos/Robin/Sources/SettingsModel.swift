@@ -1152,6 +1152,14 @@ final class SettingsModel: ObservableObject {
         if live, let stops = state?.stops { sheet = .restart(r, stops: stops) } else { restartWithoutAsking(r) }
     }
 
+    /// "Restart Robin" in the menu. True when it stops something: then the window opens and asks.
+    func asksToRestart() -> Bool {
+        guard live, state?.stops != nil else { return false }
+        openWindow(tab)
+        restart(.app)
+        return true
+    }
+
     private func restartWithoutAsking(_ r: Restart) {
         switch r {
         case .robind: Task { await restartNow() }

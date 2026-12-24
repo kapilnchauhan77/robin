@@ -26,10 +26,18 @@ struct AppTests {
         await keptAudioReachesTheRecogniserInOrder()
         await robinsVoiceIsNotKept()
         await silentRecogniserDoesNotKeepRobinWaiting()
+        await aFailedRecogniserLosesNoWord()
+        await anOrderThatIsTooOldIsNotSentInPart()
+        await anOrderAfterAPauseIsWhole()
         await lateFinalIsNotASecondOrder()
         await speakerGoingOnDoesNotHoldTheOrder()
         await aClosedAnswerIsNotSaid()
         await otherSpeechIsSaidInFull()
+        await aNewSampleTakesThePlaceOfTheOld()
+        await anOrderRobindCannotTakeIsReported()
+        await anOrderWithoutASignOfItIsLost()
+        await bannersWaitForRobind()
+        aCardButtonCanBePressedByVoiceOver()
         bannerOnScreenIsReportedOnce()
         repeatedBannersAreStillReported()
         print(failed == 0 ? "all passed" : "\(failed) failed")
@@ -126,14 +134,32 @@ struct AppTests {
     private final class Wire: @unchecked Sendable {
         private let lock = NSLock()
         private var got: [[String: Any]] = []
+        private var conn: Int32 = -1
+        private var reads = true
         let daemon = Daemon()
+        /// robind reads nothing while it is off.
+        var reading: Bool { get { lock.withLock { reads } } set { lock.withLock { reads = newValue } } }
+        func send(_ m: [String: Any]) {
+            let b = try! JSONSerialization.data(withJSONObject: m), n = UInt32(b.count)
+            try? FileHandle(fileDescriptor: lock.withLock { conn }).write(contentsOf: Data([UInt8(n >> 24), UInt8(n >> 16 & 255), UInt8(n >> 8 & 255), UInt8(n & 255)]) + b)
+        }
+        /// robind ends, and the next one is there at once.
+        @MainActor func restart() async {
+            await withCheckedContinuation { c in
+                daemon.onConnect = { [daemon] in daemon.onConnect = nil; c.resume() }
+                _ = Darwin.shutdown(lock.withLock { conn }, SHUT_RDWR)
+            }
+        }
         var transcripts: [[String: Any]] { lock.withLock { got.filter { $0["type"] as? String == "transcript" } } }
         /// What robind hears of the speech, such as "an.l1 true".
         var spoke: [String] {
             lock.withLock { got.filter { $0["type"] as? String == "spoke" }.map { "\($0["id"] as? String ?? "") \($0["ok"] as? Bool ?? false)" } }
         }
 
-        init() async {
+        var banners: [String] { lock.withLock { got.compactMap { $0["type"] as? String == "notification" ? $0["title"] as? String : nil } } }
+
+        /// `before`: done while robind is not there yet.
+        init(before: @MainActor (Daemon) -> Void = { _ in }) async {
             // Never the socket of the Robin in use.
             guard let path = ProcessInfo.processInfo.environment["ROBIN_SOCKET"], !path.isEmpty else {
                 check(false, "ROBIN_SOCKET is set: run scripts/test-app.sh"); return
@@ -148,11 +174,21 @@ struct AppTests {
             }
             guard ok == 0, listen(s, 1) == 0 else { check(false, "the test socket opens"); return }
             Thread.detachNewThread { [self] in
-                let f = FileHandle(fileDescriptor: accept(s, nil, nil))
-                while let h = try? f.read(upToCount: 4), h.count == 4,
-                      let b = try? f.read(upToCount: h.reduce(0) { $0 << 8 | Int($1) }),
-                      let m = (try? JSONSerialization.jsonObject(with: b)) as? [String: Any] { lock.withLock { got.append(m) } }
+                while true {
+                    let c = accept(s, nil, nil)
+                    if c < 0 { return }
+                    lock.withLock { conn = c }
+                    let f = FileHandle(fileDescriptor: c)
+                    while let h = try? f.read(upToCount: 4), h.count == 4,
+                          let b = try? f.read(upToCount: h.reduce(0) { $0 << 8 | Int($1) }),
+                          let m = (try? JSONSerialization.jsonObject(with: b)) as? [String: Any] {
+                        lock.withLock { got.append(m) }
+                        while !reading { usleep(5000) }
+                    }
+                    close(c)
+                }
             }
+            await before(daemon)
             await withCheckedContinuation { c in
                 daemon.onConnect = { [daemon] in daemon.onConnect = nil; c.resume() }
                 daemon.start(spawn: false)
@@ -252,14 +288,6 @@ struct AppTests {
         check(r.sent.map { $0["text"] as? String } == ["Robin, open Notes", "Robin, open Calculator"], "two orders in one result are two utterances")
         r = await kept([[("Robin, open ", 0.2, 1.0), ("Notes", 2.5, 3.1)]])
         check(r.sent.map { $0["text"] as? String } == ["Robin, open Notes"], "an unsure time inside a result does not cut an order")
-        let (e, h) = ears()
-        for _ in 0..<50 { e.yield(piece(0)) }
-        e.handle("Robin open Mail", final: true, parts: [("Robin open Mail", 3, 4)])
-        _ = e.keepAudio(); e.yield(piece(0))                // the recogniser failed: a new one, its time starts at 0
-        e.release(to: AsyncStream<AnalyzerInput>.makeStream().1)
-        e.handle("lovely weather", final: true, parts: [("lovely weather", 0.1, 0.8)])
-        e.took(0.1, by: 1)
-        check(h.texts.last == "lovely weather", "quiet is seen also across a restart of the recogniser")
         r = await kept([[("Robin", 0.2, 1.2)], [(" open ", 2.9, 3.0), ("Google", 3.0, 3.5)], [(" Chrome", 3.8, 4.2)]])
         check(r.sent.map { $0["text"] as? String } == ["Robin open Google Chrome"], "a lone name keeps the order after it, and a short pause cuts nothing")
     }
@@ -336,6 +364,89 @@ struct AppTests {
         }
         try? await Task.sleep(for: .milliseconds(100))
         check(w.transcripts.contains { $0["t_speech_end"] is Double }, "after the limit an order is answered as usual")
+    }
+
+    private static func levels(_ s: AsyncStream<AnalyzerInput>, _ c: AsyncStream<AnalyzerInput>.Continuation) async -> [Int] {
+        c.finish()
+        var out: [Int] = []
+        for await i in s { let b = i.buffer; withExtendedLifetime(b) { out.append(Int(b.int16ChannelData![0][0])) } }
+        return out
+    }
+
+    /// The recogniser ends by itself in the middle of "Robin open Google Chrome".
+    static func aFailedRecogniserLosesNoWord() async {
+        let w = await Wire()
+        let e = Ears(daemon: w.daemon, audioFile: nil)
+        _ = e.keepAudio()
+        e.release(to: AsyncStream<AnalyzerInput>.makeStream().1)
+        for i in 1...20 { e.yield(piece(Int16(i))) }
+        e.handle("Robin open Mail", final: true, parts: [("Robin open Mail", 0.2, 1.2)])
+        try? await Task.sleep(for: .milliseconds(1700))     // sent
+        for i in 21...40 { e.yield(piece(Int16(i))); hear(e, 0.2, at: nowMs()) }
+        e.handle("Robin open Google", final: false, parts: [("Robin open Google", 2.3, 3.5)])
+        e.recogniserFailed()
+        for i in 41...50 { e.yield(piece(Int16(i))) }
+        for _ in 0..<12 { try? await Task.sleep(for: .milliseconds(100)); hear(e, 0, at: nowMs()) }
+        func finals() -> [String?] { w.transcripts.filter { $0["final"] as? Bool == true }.map { $0["text"] as? String } }
+        check(finals() == ["Robin open Mail"], "without a recogniser half an order is not sent (\(finals()))")
+        let n = e.keepAudio(goOn: true)
+        let (stream, cont) = AsyncStream<AnalyzerInput>.makeStream()
+        e.release(to: cont)
+        let again = await levels(stream, cont)
+        check(again == Array(19...50), "the next recogniser hears the open sentence again, and nothing of the one before it (\(again))")
+        e.handle("Robin open Google Chrome", final: true, parts: [("Robin open Google Chrome", 0.5, 2.4)])
+        e.took(3.2, by: n)
+        try? await Task.sleep(for: .milliseconds(1800))
+        check(finals() == ["Robin open Mail", "Robin open Google Chrome"], "and the order is sent once and whole (\(finals()))")
+        check(Set(w.transcripts.dropFirst(2).compactMap { $0["utterance"] as? Int }).count == 1, "under the number it had, so robind cannot run it twice")
+    }
+
+    /// Its first words are older than the audio that is kept.
+    static func anOrderThatIsTooOldIsNotSentInPart() async {
+        let w = await Wire()
+        nonisolated(unsafe) var told = 0
+        w.daemon.onNotHeard = { told += 1 }
+        let e = Ears(daemon: w.daemon, audioFile: nil)
+        _ = e.keepAudio()
+        e.release(to: AsyncStream<AnalyzerInput>.makeStream().1)
+        for _ in 0..<20 { e.yield(piece(1)) }
+        e.handle("Robin quit", final: false, parts: [("Robin quit", 0.5, 1.5)])
+        e.recogniserFailed()
+        for _ in 0..<135 { e.yield(piece(2)) }              // 15.5 s with those before
+        try? await Task.sleep(for: .milliseconds(50))
+        check(told == 0, "an order that can still be heard whole is waited for")
+        for _ in 0..<20 { e.yield(piece(3)) }
+        let n = e.keepAudio(goOn: true)
+        let (stream, cont) = AsyncStream<AnalyzerInput>.makeStream()
+        e.release(to: cont)
+        let again = await levels(stream, cont)
+        check(!again.contains(1) && again.count < 20, "of an order that is too old the rest is not heard either (\(again.count))")
+        e.took(Double(again.count) / 10, by: n)
+        for _ in 0..<12 { try? await Task.sleep(for: .milliseconds(100)); hear(e, 0, at: nowMs()) }
+        check(told == 1, "the user is told once (\(told))")
+        check(!w.transcripts.contains { $0["final"] as? Bool == true }, "and no part of it is sent as an order")
+    }
+
+    /// Paused and resumed while kept audio is queued.
+    static func anOrderAfterAPauseIsWhole() async {
+        let w = await Wire()
+        let e = Ears(daemon: w.daemon, audioFile: nil)
+        let n = e.keepAudio()
+        for _ in 0..<30 { e.yield(piece(1)) }
+        let (stream, cont) = AsyncStream<AnalyzerInput>.makeStream()
+        e.release(to: cont)
+        e.setPaused(true); e.setPaused(false)
+        for _ in 0..<20 { e.yield(piece(2)) }
+        e.forceFinal = { e.handle("Robin quit Mail", final: true, parts: [("Robin quit Mail", 1, 2)]) }
+        e.took(3, by: n)
+        try? await Task.sleep(for: .milliseconds(300))
+        e.handle("Robin open Notes", final: true, parts: [("Robin open Notes", 3.1, 4.4)])
+        e.took(5, by: n)
+        try? await Task.sleep(for: .milliseconds(1800))
+        check(w.transcripts.filter { $0["final"] as? Bool == true }.map { $0["text"] as? String } == ["Robin open Notes"],
+              "an order right after the resume is sent whole, and nothing from before the pause")
+        let all = await levels(stream, cont)
+        check(all == Array(repeating: 1, count: 30) + Array(repeating: 2, count: 20), "all its audio reached the recogniser")
     }
 
     /// "Robin open Mail", then quiet. The finalise returns, and its result comes `late` ms after that (nil: never).
@@ -471,6 +582,90 @@ struct AppTests {
         v.newDaemon()
         v.speak(id: "an.l1", text: "New")
         await soon("a new robind's first answer is said") { synth.saying == "New" }
+    }
+
+    @MainActor static func aNewSampleTakesThePlaceOfTheOld() async {
+        let w = await Wire(), synth = MuteSynth()
+        let v = Voice(daemon: w.daemon, silent: false, synth: synth)
+        v.playSample("First voice")
+        await soon("a sample is said") { synth.saying == "First voice" }
+        v.playSample("Second voice")
+        v.playSample("Third voice")
+        await soon("the newest sample is said at once") { synth.saying == "Third voice" }
+        v.speak(id: "an.l1", text: "One")
+        synth.finish()
+        await soon("and the answer after it") { synth.saying == "One" }
+        v.playSample("Fourth voice")
+        check(synth.saying == "One", "a sample does not cut off an answer")
+        synth.finish()
+        await soon("it comes after it") { synth.saying == "Fourth voice" }
+    }
+
+    @MainActor private static func order(_ n: Int, _ text: String = "Robin open Mail", final: Bool = true) -> [String: Any] {
+        ["type": "transcript", "utterance": n, "text": text, "final": final]
+    }
+
+    /// robind runs but does not read, so what is sent piles up.
+    @MainActor static func anOrderRobindCannotTakeIsReported() async {
+        let w = await Wire()
+        var told = 0
+        w.daemon.onNotHeard = { told += 1 }
+        w.reading = false
+        let long = String(repeating: "x", count: 4000)
+        for i in 0..<700 { w.daemon.send(["type": "voice", "t": i, "pad": long]) }
+        w.daemon.send(order(1, "lovely weather"))
+        w.daemon.send(order(2))
+        await soon("the user is told that an order was not heard, once") { told == 1 }
+        w.reading = true
+        check(!w.daemon.takeLostCommand(), "and not a second time as a restart")
+    }
+
+    /// robind ends just after an order.
+    @MainActor static func anOrderWithoutASignOfItIsLost() async {
+        let w = await Wire()
+        var came = 0, n = 0
+        w.daemon.onMessage = { _ in came += 1 }
+        let glance: [String: Any] = ["type": "capture_screen", "id": "a", "ax_only": true]
+        for (what, text, answer, lost) in [("nothing", "Robin open Mail", nil, true), ("only its settings", "Robin open Mail", ["type": "settings_state"], true),
+                                           ("only a glance at the window", "Robin open Mail", glance, true), ("its state", "Robin open Mail", ["type": "presence"], false),
+                                           ("nothing, and it was not for Robin", "lovely weather", nil, false)] as [(String, String, [String: Any]?, Bool)] {
+            n += 1
+            w.daemon.send(order(n, text))
+            await soon("robind has it") { w.transcripts.count == n }
+            if let answer { let c = came; w.send(answer); await soon("the app has the answer") { came > c } }
+            await w.restart()
+            check(w.daemon.takeLostCommand() == lost, "robind sent \(what): the order is \(lost ? "" : "not ")lost")
+        }
+        w.daemon.send(order(9, final: false))
+        await soon("robind has the first words") { w.transcripts.count == n + 1 }
+        let c = came
+        w.send(["type": "action"]); await soon("and acts on them") { came > c }
+        w.daemon.send(order(9))
+        await soon("then it gets the rest") { w.transcripts.count == n + 2 }
+        await w.restart()
+        check(!w.daemon.takeLostCommand(), "an order that ran before its last message is not lost")
+    }
+
+    @MainActor static func bannersWaitForRobind() async {
+        var n: NotificationWatcher!
+        let w = await Wire { d in
+            n = NotificationWatcher(daemon: d)
+            n.running = { [] }
+            n.start()
+            n.deliver([Banner(app: "Mail", title: "Slides", body: "Dana")])
+        }
+        check(w.banners == [], "robind was not there yet")
+        n.deliver([Banner(app: "Mail", title: "Slides", body: "Dana"), Banner(app: "Mail", title: "Lunch", body: "Dana")])
+        await soon("a banner read before robind was there reaches it later, once") { w.banners == ["Slides", "Lunch"] }
+        n.stop()
+    }
+
+    @MainActor static func aCardButtonCanBePressedByVoiceOver() {
+        let b = ChoiceButton(title: "Allow", primary: true, size: NSSize(width: 64, height: 28))
+        var pressed = 0
+        b.onClick = { pressed += 1 }
+        check(b.isAccessibilityElement() && b.accessibilityRole() == .button && b.accessibilityLabel() == "Allow", "VoiceOver finds the button and its name")
+        check(b.accessibilityPerformPress() && pressed == 1, "and can press it")
     }
 
     @MainActor static func otherSpeechIsSaidInFull() async {

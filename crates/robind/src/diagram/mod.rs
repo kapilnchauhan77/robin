@@ -327,6 +327,8 @@ pub struct Tracker {
     held_the: Option<(f64, String)>,
     /// The model answers a turn now: long talk waits for more words (LONG_WORDS).
     pub turn_runs: bool,
+    /// The labels on the board.
+    pub shapes: Vec<String>,
 }
 
 fn norm_words(s: &str) -> Vec<String> {
@@ -407,17 +409,33 @@ fn order_open(order: &str) -> bool {
 
 /// The order removes "them", which may be a misheard "the" whose last word is missing.
 fn removes_them(order: &str) -> bool {
+    let w = order_words(order);
+    // "Add a queue and remove them": the last part counts.
+    let last = w.iter().rposition(|x| matches!(x.as_str(), "and" | "then")).map_or(0, |i| i + 1);
+    w.last().is_some_and(|x| x == "them") && [0, last].iter().any(|&i| removed(&w[i..].join(" ")).is_some())
+}
+
+/// What an order to remove names, however it says "remove". `None`: it is another order.
+fn removed(order: &str) -> Option<Vec<String>> {
     const VERBS: &[&str] = &[
         "remove", "delete", "erase", "drop", "scrap", "cut", "clear", "ditch", "kill", "get rid of", "take out", "take away", "take off", "throw out", "cross out", "we dont need",
         "i dont need", "dont need",
     ];
-    let w = order_words(order);
-    // "Add a queue and remove them": the last part counts.
-    let last = w.iter().rposition(|x| matches!(x.as_str(), "and" | "then")).map_or(0, |i| i + 1);
-    w.last().is_some_and(|x| x == "them") && [0, last].iter().any(|&i| {
-        let c = order_words(&w[i..].join(" ")).join(" ");
-        VERBS.iter().any(|v| c.strip_prefix(v).is_some_and(|r| r.starts_with(' ')))
-    })
+    let c = order_words(order).join(" ");
+    VERBS.iter().find_map(|v| c.strip_prefix(v)?.strip_prefix(' ')).map(norm_words)
+}
+
+/// `text` is the removal `cut` ("remove the") with its name: "remove payments".
+fn gives_name(text: &str, cut: &str) -> bool {
+    let (Some(new), Some(mut old)) = (removed(text), removed(cut)) else { return false };
+    old.pop();
+    new.len() > old.len() && new.starts_with(&old)
+}
+
+/// "Remove the gateway too": one more order, besides the one before it.
+fn one_more(order: &str) -> bool {
+    let w = norm_words(order);
+    w.iter().any(|x| matches!(x.as_str(), "too" | "also")) || w.windows(2).any(|x| x[0] == "as" && x[1] == "well")
 }
 
 /// The order ends on "them", which may be "the" and a pause: the recogniser makes one of the other. Always possible for
@@ -434,22 +452,51 @@ fn with_the(order: &str) -> String {
     format!("{}the", &t[..t.rfind(char::is_whitespace).map_or(0, |i| i + 1)])
 }
 
+/// An order that ends on "remove the": where what it asks for before that ends (0: nothing), and where the removal
+/// begins. "Remove the line between payments and the" is one removal: "remove the line between payments" is another one.
+fn split_removal(w: &[&str]) -> (usize, usize) {
+    let joint = |x: &&str| matches!(normalize(x).as_str(), "and" | "then");
+    let at = w.iter().rposition(joint).map_or(0, |i| i + 1);
+    if at == 0 || removed(&w[at..].join(" ")).is_none() {
+        return (0, 0);
+    }
+    let end = w[..at].iter().rposition(|x| !joint(x)).map_or(0, |n| n + 1);
+    // "Now then", "okay and" ask for nothing.
+    let asks = order_words(&format!("{} x", w[..end].join(" "))).len() > 1;
+    (if asks { end } else { 0 }, at)
+}
+
 /// A removal whose last word never came: what else the order asks for ("add a queue and" …), and a piece that is not for
 /// the model.
 fn without_name(p: Piece) -> Vec<Piece> {
     let w: Vec<&str> = p.text.split_whitespace().collect();
-    let joint = |x: &&str| matches!(*x, "and" | "then");
-    let end = w.iter().rposition(joint).map_or(0, |i| w[..i].iter().rposition(|x| !joint(x)).map_or(0, |n| n + 1));
-    let before = w[..end].join(" ");
-    // "Now then", "okay and" ask for nothing.
-    let asks = order_words(&format!("{before} x")).len() > 1;
-    asks.then(|| Piece::new(before, p.speech_end, true)).into_iter().chain([Piece { no_name: true, ..p }]).collect()
+    let (end, at) = split_removal(&w);
+    let rest = (end > 0).then(|| Piece::new(w[..end].join(" "), p.speech_end, true));
+    let text = w[at..].join(" ");
+    rest.into_iter().chain([Piece { text, no_name: true, ..p }]).collect()
+}
+
+/// The same for talk that ends on such an order ("The gateway is slow, Robin, remove the …"): the talk goes without it.
+fn talk_without_name(p: Piece) -> Vec<Piece> {
+    let w: Vec<&str> = p.text.trim_end_matches(CUT_SHORT).split_whitespace().collect();
+    let name = w.iter().rposition(|x| phrase::is_name(&normalize(x)));
+    let Some(i) = name.filter(|_| p.text.ends_with(CUT_SHORT)) else { return vec![p] };
+    let (end, at) = split_removal(&w[i + 1..]);
+    let talk = w[..if end > 0 { i + 1 + end } else { i }].join(" ");
+    let text = w[i + 1 + at..].join(" ");
+    let talk = (!is_filler(&talk)).then(|| Piece::new(talk, p.speech_end, false));
+    talk.into_iter().chain([Piece { text, no_name: true, ..p }]).collect()
 }
 
 /// What was said after an order is a few words that may end it ("cache", "the old payments box."), no sentence.
 fn is_fragment(text: &str) -> bool {
-    let first = text.split_inclusive(['.', ',', ';', ':', '?', '!']).next().unwrap_or("");
+    let first = first_part(text);
     (1..=4).contains(&norm_words(first).len()) && !is_filler(first)
+}
+
+/// Up to the first mark: "Cache" of "Cache, and the ledger is slow."
+fn first_part(text: &str) -> &str {
+    text.split_inclusive(['.', ',', ';', ':', '?', '!']).next().unwrap_or("")
 }
 
 /// The order ends where any word can be the label: "connect Payments to Orders with" … "yes".
@@ -516,8 +563,7 @@ impl Tracker {
     /// The unfinished order. `more`: what was said next, which goes right after it.
     fn finish_order(&mut self, more: Option<&str>) -> Vec<Piece> {
         let Some(mut u) = self.unfinished.take() else { return Vec::new() };
-        // "Add a queue" is the next order, not the name that is missing.
-        if u.cut && !more.is_some_and(|m| is_fragment(m) && !crate::engine::draw_verb_first(&normalize(m))) {
+        if u.cut && !more.is_some_and(|m| self.is_last_word(m)) {
             return without_name(u.piece);
         }
         if more.is_some_and(|m| !u.guessed || is_fragment(m)) {
@@ -526,10 +572,18 @@ impl Tracker {
         vec![u.piece]
     }
 
+    /// `more` can be the name that "remove the" misses. "Add a queue" is the next order, "switch" and a shape called
+    /// "Label Printer" are names.
+    fn is_last_word(&self, more: &str) -> bool {
+        let first = normalize(first_part(more));
+        let alone = !first.contains(' ') && !matches!(first.as_str(), "undo" | "redo");
+        is_fragment(more) && (alone || !crate::engine::draw_verb_first(&first) || point::on_board(&first, &self.shapes))
+    }
+
     /// What was heard, now.
     fn flush(&mut self) -> Vec<Piece> {
         let talk = self.flush_talk();
-        self.finish_order(talk.as_ref().map(|t| t.text.as_str())).into_iter().chain(talk).collect()
+        self.finish_order(talk.as_ref().map(|t| t.text.as_str())).into_iter().chain(talk.into_iter().flat_map(talk_without_name)).collect()
     }
 
     /// The buffer as one piece, emptied.
@@ -590,7 +644,7 @@ impl Tracker {
             return;
         }
         let end = h.speech_end.unwrap_or(now);
-        // An order inside talk ("The gateway is slow, Robin, remove the" … ) goes marked as cut too.
+        // An order inside talk ("The gateway is slow, Robin, remove the" … ) is marked as cut too (`talk_without_name`).
         let w: Vec<&str> = text.split_whitespace().collect();
         let cut = article && words.is_none() && w.iter().rposition(|x| phrase::is_name(&normalize(x))).is_some_and(|i| removes_them(&normalize(&w[i + 1..].join(" "))));
         self.buf.push(if cut { with_the(&text) + CUT_SHORT } else { text });
@@ -735,11 +789,22 @@ impl Tracker {
             self.buf.pop();
         }
         // Nothing happened yet, so it was said once more: it runs once.
-        self.unfinished.take_if(|u| says_again(text, &u.piece.text));
+        let besides = |held: &str| one_more(text) && !one_more(held);
+        self.unfinished.take_if(|u| says_again(text, &u.piece.text) && !(u.cut && besides(&u.piece.text)));
         let talk = self.flush_talk();
-        let mut out: Vec<Piece> = self.finish_order(Some(talk.as_ref().map_or(text, |t| &t.text))).into_iter().chain(talk).collect();
+        // "Label printer" after "remove the" orders nothing by itself, though it begins like an order.
+        let name = talk.is_none() && self.unfinished.as_ref().is_some_and(|u| u.cut) && crate::engine::draw_verb_first(&normalize(text)) && self.is_last_word(text);
+        let mut out = self.finish_order(Some(talk.as_ref().map_or(text, |t| &t.text)));
+        out.extend(talk.into_iter().flat_map(talk_without_name));
+        // The name comes with it: nobody is asked for it.
+        out.retain(|p| !p.no_name || !gives_name(text, &p.text) || besides(&p.text));
         let text = text.trim();
         self.called = None;
+        if name {
+            self.held_the = None;
+            out.push(Piece::new(text.to_string(), speech_end, false));
+            return out;
+        }
         // Its first words went while it was said, marked as maybe a request ("The gateway is slow, Robin, undo that. We
         // …"): twice, "undo that" takes back two changes. Only the rest goes, as the talk it continues. It may be the end
         // of a second order.
@@ -1950,10 +2015,12 @@ impl Ctl {
     }
 
     fn push_graph(&mut self) {
-        let Some(st) = &self.st else { return };
+        let Some(st) = &mut self.st else { return };
         self.save.graph = st.graph.to_json();
+        let names = Names::of(&st.graph);
+        st.tracker.shapes.clone_from(&names.shapes);
         if let Ok(mut l) = self.names.lock() {
-            *l = Names::of(&st.graph);
+            *l = names;
         }
         if let Some(b) = &self.board {
             b.broadcast(json!({"type": "graph", "rev": st.graph.rev, "graph": self.save.graph}).to_string(), true);
@@ -2000,7 +2067,11 @@ impl Ctl {
         for p in pieces {
             let Some(st) = self.st.as_mut() else { return };
             if p.no_name {
-                let text = if st.stopping.is_some() { NOT_REMOVED } else { REMOVE_WHAT };
+                let text = if st.stopping.is_some() {
+                    NOT_REMOVED
+                } else {
+                    REMOVE_WHAT
+                };
                 self.tell(text);
                 continue;
             }
@@ -3882,7 +3953,9 @@ mod tests {
         let resting = || vec![(PresenceState::Drawing, Some(DRAWING_LABEL.to_string()))];
         assert_eq!(after("remove them", quiet).await, (vec![REMOVE_WHAT.to_string()], resting(), vec![]));
         // The rest of the order is done.
-        for (order, rest) in [("add a queue and then remove them", vec!["add a queue"]), ("remove payments and them", vec!["remove payments"]), ("now then remove them", vec![])] {
+        for (order, rest) in [("add a queue and then remove them", vec!["add a queue"]), ("now then remove them", vec![]),
+            // One removal: the part before "and" would remove another line, or more than was meant.
+            ("remove the line between payments and them", vec![]), ("remove the connection between the gateway and them", vec![]), ("remove everything but payments and them", vec![])] {
             let (cards, _, sent) = after(order, quiet).await;
             assert_eq!((cards.as_slice(), sent), ([REMOVE_WHAT.to_string()].as_slice(), rest.into_iter().map(String::from).collect()), "{order}");
         }
@@ -3895,15 +3968,34 @@ mod tests {
         assert_eq!(marks.last().unwrap().1.as_deref(), Some("Finishing\u{2026}"));
     }
 
-    #[test]
-    fn a_misheard_removal_inside_talk_goes_marked_as_cut() {
+    /// The same inside a sentence, with no final in time: the talk is drawn, and the person is asked. The final changes
+    /// nothing, and one that has the name after all removes it.
+    #[tokio::test]
+    async fn a_removal_inside_talk_whose_name_never_came_is_asked_for() {
+        const TALK: &str = "The kiosk and the scanner feed the hub,";
+        for (order, said, last, sent) in [
+            ("remove the", TALK.to_string(), "remove them.", vec![]), ("remove the", TALK.to_string(), "remove the scanner.", vec!["remove the scanner"]),
+            ("add a queue and remove the", format!("{TALK} Robin, add a queue"), "add a queue and remove them.", vec![]),
+        ] {
+            let (mut c, mut seen) = asked(vec![]);
+            let end = now_ms();
+            c.on_transcript(&tr(5, &format!("{TALK} Robin, {order}"), false, None), false).await;
+            c.on_transcript(&tr(5, &format!("{TALK} Robin, {order}m"), false, Some(end)), false).await;
+            let p = c.st.as_mut().unwrap().tracker.tick(end + MAX_HOLD_MS);
+            c.enqueue(p).await;
+            assert_eq!(kept(&c), said);
+            c.on_transcript(&tr(5, &format!("{TALK} Robin, {last}"), true, Some(end)), true).await;
+            c.on_request(last.trim_end_matches('.'), Some(end)).await;
+            assert_eq!(kept(&c), std::iter::once(said.as_str()).chain(sent).collect::<Vec<_>>().join(" | "));
+            let cards: Vec<String> = std::iter::from_fn(|| seen.try_recv().ok()).filter_map(|o| match o { Out::Send(Outgoing::Card { text, .. }) => Some(text), _ => None }).collect();
+            assert_eq!(cards, [REMOVE_WHAT]);
+        }
+        // The word comes in the next utterance: it goes with the order, and the model puts them together.
         let mut k = Tracker::new();
-        k.on_transcript(0.0, &tr(1, "Payments and orders are slow, ask Robin, remove the", false, None), false);
-        k.on_transcript(300.0, &tr(1, "Payments and orders are slow, ask Robin, remove them", false, Some(250.0)), false);
-        let mut all = k.tick(COMMIT_LATE_MS + 300.0);
-        assert!(all.is_empty(), "it waits for the last word: {all:?}");
-        all.extend(k.tick(20_000.0));
-        assert_eq!(texts(&all), vec!["Payments and orders are slow, ask Robin, remove the …"]);
+        k.on_transcript(0.0, &tr(1, &format!("{TALK} Robin, remove the"), false, None), false);
+        k.on_transcript(300.0, &tr(1, &format!("{TALK} Robin, remove them"), true, Some(250.0)), false);
+        k.on_transcript(900.0, &tr(2, "Scanner.", true, Some(800.0)), false);
+        assert_eq!(texts(&k.tick(20_000.0)), vec![format!("{TALK} Robin, remove the … Scanner.")]);
     }
 
     #[test]

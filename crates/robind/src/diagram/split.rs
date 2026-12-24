@@ -2263,6 +2263,40 @@ mod tests {
         assert!(r.all.iter().any(|p| p.text.contains("undo that")), "{:?}", r.all);
     }
 
+    /// "Robin, remove the" is held. What comes next is its last word, the same order with the name, or another order.
+    #[test]
+    fn what_follows_a_cut_removal_is_taken_for_what_it_is() {
+        // What went to the model, and how often the name was asked for.
+        let run = |cut: &str, next: &str| {
+            let mut r = Rig::new(&["Label Printer", "Queue"]);
+            r.tracker.shapes = r.names.shapes.clone();
+            r.say(0.0, 1, &format!("Robin, {cut}"), false, None);
+            r.say(400.0, 1, &format!("Robin, {cut}m."), true, Some(0.0));
+            r.say(2500.0, 2, next, true, Some(2400.0));
+            r.wait(14_000.0);
+            (r.all.iter().map(|p| (p.text.trim_end_matches('.').to_lowercase(), p.request)).collect::<Vec<_>>(), r.asked)
+        };
+        let sent = |t: &[&str], asked: usize| (t.iter().map(|t| (t.to_string(), true)).collect::<Vec<_>>(), asked);
+        // The name is a word that also begins orders.
+        for name in ["switch", "label", "set", "label printer"] {
+            let want = (vec![("remove the …".to_string(), true), (name.to_string(), false)], 0);
+            assert_eq!(run("remove the", &format!("{name}.")), want);
+            assert_eq!(run("remove the", &format!("Robin, {name}.")), want);
+        }
+        assert_eq!(run("remove the", "Robin, zoom in."), sent(&["remove the …", "zoom in"], 0));
+        // An order is no name, also when it names a shape.
+        assert_eq!(run("remove the", "Robin, add a queue."), sent(&["add a queue"], 1));
+        assert_eq!(run("remove the", "Robin, undo."), sent(&["undo"], 1));
+        // The name comes with the order: nobody is asked for it.
+        assert_eq!(run("remove the", "Robin, remove Payments."), sent(&["remove payments"], 0));
+        assert_eq!(run("remove the", "Robin, delete Payments."), sent(&["delete payments"], 0));
+        assert_eq!(run("add a cache and remove the", "Robin, remove Payments."), sent(&["add a cache", "remove payments"], 0));
+        assert_eq!(run("remove the line between payments and the", "Robin, remove the line between Payments and Orders."), sent(&["remove the line between payments and orders"], 0));
+        // One more removal, or another one: the first one still has no name.
+        assert_eq!(run("remove the", "Robin, remove the gateway too."), sent(&["remove the gateway too"], 1));
+        assert_eq!(run("remove the line between payments and the", "Robin, remove Refunds."), sent(&["remove refunds"], 1));
+    }
+
     /// Whatever is said to Robin first, the words after it that name something reach the drawing, however they arrive.
     #[test]
     fn no_word_after_an_order_is_lost() {

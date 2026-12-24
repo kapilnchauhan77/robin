@@ -70,3 +70,9 @@ ts	id	event	commit	hash	note	result
 2026-12-24T21:12:20Z	task-steer	mutate	7393797	e3b123c1bf15b2fc	killed 8, survived 1, invalid 0. 9 planted. Report in verify/mutation/task-steer.txt	killed 8 of 9
 2026-12-24T21:29:41Z	typed-words	mutate	7393797	0046db201ca33f55	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/typed-words.txt	killed 2 of 2
 2026-12-24T21:43:58Z	asking-words	mutate	7393797	f93d4f1cba45ae9c	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/asking-words.txt	killed 4 of 4
+2026-12-24T21:55:31Z	task-steer	mutate	acb9fff	5aa7c3cabb6de456	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/task-steer.txt	killed 1 of 1
+2026-12-24T21:55:32Z	task-steer	run	acb9fff	5aa7c3cabb6de456	exit 0, 29.2 s	holds
+2026-12-24T21:57:39Z	task-steer	sync	4b9bb63	5aa7c3cabb6de456	Read plan_content, whole_goal, judge, again and end: step words and the refusal reason are in the block, added words go with the goal, a paste stays content	holds
+2026-12-24T21:57:40Z	typed-words	sync	4b9bb63	0046db201ca33f55	Read on_typed: a paste joins the task only alone or beside words for the task	holds
+2026-12-24T21:57:41Z	asking-words	sync	4b9bb63	f93d4f1cba45ae9c	Read names_key, bare and as_seen: a letter key needs the user to say to press it, and a mark in one code point is dropped	holds
+2026-12-24T21:57:43Z	new-messages-answered	sync	4b9bb63	aab21376fe33ada5	Read the change of on_typed and again: typed_ok and the audit are as before	holds

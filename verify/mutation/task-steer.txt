@@ -1,16 +1,11 @@
 $ CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- hands::tests
 mutate task-steer
 files crates/robind/src/hands.rs
-planted 9 edits from the list you wrote.
-killed    8. The check failed on a planted defect.
-survived  1. The check passed with the defect in place.
+planted 1 edits from the list you wrote.
+killed    1. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
 invalid   0. The edit left code that does not parse, so it was not run.
-score     8 of 9 caught of the defects that ran, 88.9%.
-
-survivors. Each is a defect the check did not notice.
-  crates/robind/src/hands.rs:1032  edit: words the user took back still allow quitting
-
-next. Read each survivor: is it a gap in the check, or an edit that changes nothing? For a gap, add a case that fails with that defect in, then run this again. --min <percent> makes a lower score exit 1.
+score     1 of 1 caught of the defects that ran, 100%.
 
 What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
 A count is about the defects planted and says nothing about the ones that were not.
@@ -18,12 +13,4 @@ Edits are single and come from a fixed list, so a defect that needs two is not m
 The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
 
 every defect
-  killed    crates/robind/src/hands.rs:1179  edit: what a step pressed stands beside Robin's own words. exit 101
-  killed    crates/robind/src/hands.rs:1183  edit: a name the model copied stands beside Robin's own words. exit 101
-  killed    crates/robind/src/hands.rs:1931  edit: a job offer loses the added words. exit 101
-  killed    crates/robind/src/hands.rs:1942  edit: the hand-off loses the added words. exit 101
-  killed    crates/robind/src/hands.rs:1482  edit: the next task does not know the added words were said. exit 101
-  killed    crates/robind/src/hands.rs:1484  edit: the next plan loses the added words. exit 101
-  killed    crates/robind/src/hands.rs:1648  edit: a paste is lost when the task is done again. exit 101
-  killed    crates/robind/src/hands.rs:1535  edit: a paste of the old task goes into the next one. exit 101
-  survived  crates/robind/src/hands.rs:1032  edit: words the user took back still allow quitting
+  killed    crates/robind/src/hands.rs:1032  edit: words the user took back still allow quitting. exit 101

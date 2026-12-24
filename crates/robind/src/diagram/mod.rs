@@ -3064,6 +3064,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn codex_refusing_after_the_spare_is_ready_moves_the_drawing_to_claude_with_every_word() {
+        // `seen_by`: a question meets the refusal before the drawing starts, or the drawing's own first turn does.
+        for (refusal, seen_by) in [("limit", "question"), ("unauth", "question"), ("limit", "drawing"), ("unauth", "drawing")] {
+            let why = format!("{refusal} seen by the {seen_by}");
+            let f = crate::codex::fake::Fake::new();
+            let (mut c, mut seen, mut events, dir) = codex_ctl(&f).await;
+            // Claude: a CLI that only keeps what it is sent. The test answers for it.
+            std::fs::create_dir_all(&dir).unwrap();
+            let (cli, heard) = (dir.join("claude"), dir.join("heard"));
+            std::fs::write(&cli, format!("#!/bin/sh\nexec /bin/cat >>'{}'\n", heard.display())).unwrap();
+            std::fs::set_permissions(&cli, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+            c.cfg.claude = Some(cli);
+            let codex = c.cfg.codex.clone().unwrap();
+            codex.set_fallback(true);
+            c.make_spare(now_ms());
+            until(&mut c, &mut events, |c| c.spare.as_ref().unwrap().ready).await;
+            let spare = c.spare.as_ref().unwrap().s.id;
+            let mut question = codex.thread("look", "low").await.unwrap();
+            f.seen.lock().unwrap().turns_as = Some(refusal);
+            if seen_by == "question" {
+                assert!(question.turn(vec![json!({"type": "text", "text": "what is this"})], |_| {}).await.is_err());
+            }
+            c.start(Some("the checkout flow".into())).await;
+            let first = "the web app calls the api and the api writes every order into the database";
+            c.on_transcript(&tr(1, first, true, Some(now_ms())), false).await;
+            if seen_by == "drawing" {
+                assert_eq!(c.st.as_ref().unwrap().turn.as_ref().map(|t| t.sid), Some(spare), "{why}");
+                until(&mut c, &mut events, |c| c.st.as_ref().unwrap().cur.as_ref().is_some_and(|s| !s.s.is_codex())).await;
+            }
+            // Said while Claude warms up.
+            let second = "payments go through stripe and a worker sends the receipt to the customer by email";
+            c.on_transcript(&tr(2, second, true, Some(now_ms())), false).await;
+            let cur = c.st.as_ref().expect(&why).cur.as_ref().unwrap();
+            let sid = cur.s.id;
+            assert!(!cur.s.is_codex() && sid != spare && c.spare.is_none(), "{why}");
+            let ok = session::Account { api_key_source: Some("none".into()), token_source: None, subscription: Some("max".into()), provider: Some("firstParty".into()) };
+            c.on_session(sid, Event::Account(ok)).await;
+            c.on_session(sid, Event::Init { api_key_source: "none".into() }).await;
+            for _ in 0..300 {
+                let st = c.st.as_ref().expect(&why);
+                if !st.cur.as_ref().unwrap().ready {
+                    c.on_session(sid, Event::Result { is_error: false, problem: None }).await;
+                } else if st.turn.is_some() && st.queue.is_empty() {
+                    break;
+                } else if st.turn.is_some() {
+                    c.on_session(sid, Event::Result { is_error: false, problem: None }).await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    c.tick().await;
+                }
+            }
+            // All that was sent to Claude as turns, not what a seed only repeats as context.
+            let turns = |log: &str| {
+                let sent = log.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|m| m["type"] == "user");
+                let texts = sent.map(|m| m["message"]["content"].as_str().map_or_else(|| m["message"]["content"][0]["text"].as_str().unwrap_or("").to_string(), str::to_string));
+                texts.filter(|t| !t.starts_with("You are taking over")).collect::<Vec<_>>().join("\n")
+            };
+            let mut got = String::new();
+            for _ in 0..500 {
+                got = turns(&std::fs::read_to_string(&heard).unwrap_or_default());
+                if got.contains(second) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            for said in ["start a diagram of the checkout flow", first, second] {
+                assert_eq!(got.matches(said).count(), 1, "{why}: {said:?} in {got:?}");
+            }
+            assert!(marks(&mut seen).iter().all(|m| m.0 != PresenceState::Error), "{why}");
+            c.stop("asked", None);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
     async fn no_spare_on_claude_or_when_it_is_turned_off() {
         let f = crate::codex::fake::Fake::new();
         let (mut c, ..) = codex_ctl(&f).await;

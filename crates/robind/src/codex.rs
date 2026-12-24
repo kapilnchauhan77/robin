@@ -863,6 +863,8 @@ pub(crate) mod fake {
     #[derive(Default)]
     pub struct Seen {
         pub methods: Vec<String>,
+        /// While set, every turn behaves as this text would, whatever was sent.
+        pub turns_as: Option<&'static str>,
     }
 
     pub struct Fake {
@@ -928,7 +930,8 @@ pub(crate) mod fake {
                     let th = m["params"]["threadId"].as_str().unwrap().to_string();
                     let tu = format!("tu{turns}");
                     out.push(json!({"id": id, "result": {"turn": {"id": tu}}}));
-                    let text = m["params"]["input"][0]["text"].as_str().unwrap_or("").to_string();
+                    let turns_as = seen.lock().unwrap().turns_as;
+                    let text = turns_as.or(m["params"]["input"][0]["text"].as_str()).unwrap_or("").to_string();
                     let n = |method: &str, p: Value| {
                         let mut p = p;
                         p["threadId"] = json!(th);

@@ -1,0 +1,29 @@
+# made by 100x verify mutate
+# command: PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$HOME/.cache/robin-build/target-final-rust cargo test -q -p robind --lib --test smoke -- an_update_waits two_updates the_screen_says a_result_waits a_trigger_under a_card_nobody_asked news_that_comes
+# defect: crates/robind/src/main.rs:725 edit: held_back forgets the screen
+# exit: 101
+# digest: 4a096f577fac717b
+FAIL  unasked-cards-wait. a planted defect made the check fail at crates/robind/src/main.rs:725: edit: held_back forgets the screen (exit 101)
+running 5 tests
+.....
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 1063 filtered out; finished in 0.09s
+
+
+running 2 tests
+a_card_nobody_asked_for_waits_until_the_answer_has_gone --- FAILED
+.
+failures:
+
+---- a_card_nobody_asked_for_waits_until_the_answer_has_gone stdout ----
+
+thread 'a_card_nobody_asked_for_waits_until_the_answer_has_gone' (95964717) panicked at crates/robind/tests/smoke.rs:390:5:
+3.006203459s
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    a_card_nobody_asked_for_waits_until_the_answer_has_gone
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 27 filtered out; finished in 13.65s
+
+error: test failed, to rerun pass `-p robind --test smoke`

@@ -39,3 +39,6 @@ ts	id	event	commit	hash	note	result
 2026-12-24T16:58:42Z	risk-words-languages	run	4cac051	85ebf7a7563094bf	exit 0, 212.1 s	holds
 2026-12-24T17:47:57Z	risk-words-languages	sync	4cac051	85ebf7a7563094bf	Reread both files after the review fixes. Order nouns with a confirm or cancel verb, clung pronouns, words joined by & or /, icons with a count and the class of a label are in the property as written. 18 defects planted on the changed lines in a copy of the two files were caught.	holds
 2026-12-24T18:15:50Z	risk-words-languages	mutate	4cac051	85ebf7a7563094bf	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/risk-words-languages.txt	killed 1 of 1
+2026-12-24T20:46:43Z	unasked-cards-wait	add	63d8f82	391ae43b50d25ab1	A card nobody asked for (a suggestion, a job's update, a finished agent's result, a summary, news of rules, history or sign-in) never takes the place of an answer that is on screen or on its way, and comes exactly once after it has gone, also when nothing else happens	unchecked
+2026-12-24T21:26:20Z	unasked-cards-wait	run	038bbd1	391ae43b50d25ab1	exit 0, 193.3 s	holds
+2026-12-24T21:54:59Z	unasked-cards-wait	mutate	3bfd31d	391ae43b50d25ab1	killed 5, survived 0, invalid 0. 5 planted. Report in verify/mutation/unasked-cards-wait.txt	killed 5 of 5

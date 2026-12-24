@@ -283,6 +283,8 @@ pub struct RulesState {
     pub quiet_now: bool,
     pub unread_quiet: usize,
     pub unread_when: usize,
+    /// The lists that are longer in the file than here: "never", "ask_first" and "ignore_apps".
+    pub cut_lists: Vec<&'static str>,
 }
 
 impl RulesState {
@@ -297,6 +299,7 @@ impl RulesState {
             quiet_now,
             unread_quiet: r.unread.0,
             unread_when: r.unread.1,
+            cut_lists: vec![],
         }
     }
 }
@@ -410,8 +413,10 @@ impl State {
         self.rules.quiet.iter_mut().for_each(|q| cut(&mut q.text));
         self.connectors.servers.iter_mut().for_each(|s| cut(&mut s.name));
         self.work.jobs.iter_mut().for_each(|j| cut(&mut j.label));
+        let all = [("never", self.rules.never.len()), ("ask_first", self.rules.ask_first.len()), ("ignore_apps", self.rules.ignore_apps.len())];
         let mut keep = MAX_LIST;
         loop {
+            self.rules.cut_lists = all.iter().filter(|(_, n)| *n > keep).map(|(name, _)| *name).collect();
             self.rules.never.truncate(keep);
             self.rules.ask_first.truncate(keep);
             self.rules.ignore_apps.truncate(keep);
@@ -615,7 +620,10 @@ mod tests {
         assert_eq!(all.rules.never[0].rule.text.chars().count(), 200);
         let sent = serde_json::to_value(&all.rules).unwrap();
         assert_eq!((&sent["never"][0]["cut"], &sent["ask_first"][0]["cut"]), (&json!(true), &Value::Null), "the window finds the whole line in the file");
+        assert_eq!(all.rules.cut_lists, ["never", "ignore_apps"], "and says which lists are longer there");
+        s.rules.ask_first = vec![s.rules.ask_first[0].clone(); 150];
         let small = s.fit(50_000);
+        assert_eq!(small.rules.cut_lists, ["never", "ask_first", "ignore_apps"], "also one that is cut only for the size of the frame");
         assert!(serde_json::to_vec(&small).unwrap().len() <= 50_000);
         assert!(!small.rules.never.is_empty());
         assert_eq!(small.people.count, 38, "only lists are cut");

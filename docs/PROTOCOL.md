@@ -134,7 +134,7 @@ Daemon to app:
 | `me` | object | `file` (FileState), `bytes` (of the trimmed text), `limit` (16384) |
 | `busy` | array | what a restart of robind would stop: `drawing` (a diagram), `task` (a task, question, lesson or guide) and `job` (a background job or an agent run) |
 | `work` | object | `busy` (a task, question, lesson or guide runs), `jobs`: `{"label", "started_ms", "eta_ms"}`, both times since 1970 |
-| `people` | object | `state`: `on`, `off` or `damaged` (forgotten.json can't be read), and `count`: the names stored, also while it is `off` |
+| `people` | object | `state`: `on`, `off` or `damaged` (`forgotten.json` or `interactions.jsonl` can't be read: no name is saved or forgotten), and `count`: the names stored, also while it is `off` |
 | `activity` | object | `state`: `on`, `keychain` (no key from the Keychain), `damaged` or `off` (this robind keeps none), then `app_switches`, `facts` and `lesson_concepts` |
 
 FileState:

@@ -573,8 +573,12 @@ impl Brains {
     /// "Forget Jonas" from that list, without the card of the spoken command: the window asked already.
     fn people_forget(&mut self, now: f64, id: i64, name: &str) -> Vec<Out> {
         let mut outs = vec![];
-        let stored = self.stored_names();
-        let code = match self.contacts.as_ref().or(stored.as_ref()).map(|c| history::forget_names(self.history.as_ref(), c, name)) {
+        let mut stored = self.stored_names();
+        let found = self.contacts.as_mut().or(stored.as_mut()).map(|c| match c.damaged() {
+            Some(_) => Err("io"),
+            None => history::forget_names(self.history.as_ref(), c, name),
+        });
+        let code = match found {
             None => Some("off"),
             Some(Err(code)) => Some(code),
             Some(Ok(names)) => {
@@ -628,7 +632,7 @@ impl Brains {
         jobs.sort_by(|a, b| a.started.total_cmp(&b.started));
         let people = match &self.contacts {
             None => People { state: PeopleStatus::Off, count: self.stored_count },
-            Some(c) => People { state: if history::read_forgotten(c.dir()).is_ok() { PeopleStatus::On } else { PeopleStatus::Damaged }, count: c.count() },
+            Some(c) => People { state: if c.loaded() && history::read_forgotten(c.dir()).is_ok() { PeopleStatus::On } else { PeopleStatus::Damaged }, count: c.count() },
         };
         let counts = self.mem.as_ref().and_then(|m| m.counts().ok());
         // What is in effect: after "Robin, quiet" the file says otherwise until the app wrote it, if it can.
@@ -665,8 +669,16 @@ impl Brains {
         .fit(robind::ipc::MAX_FRAME - 64)
     }
 
+    /// Names that could not be read may be readable by now.
+    fn retry_names(&mut self) {
+        if let Some(c) = self.contacts.as_mut().filter(|c| !c.loaded()) {
+            self.names_dirty |= c.ready().is_ok();
+        }
+    }
+
     /// `drawing`: a diagram is being drawn, which its own task does.
     fn send_state(&mut self, now: f64, drawing: bool, reply_to: Option<i64>) -> Out {
+        self.retry_names();
         let state = self.settings_state(now, drawing, reply_to);
         self.watch.sent = Some(State { reply_to: None, ..state.clone() });
         self.watch.next = now + WATCH_MS;
@@ -681,6 +693,7 @@ impl Brains {
         self.watch.next = now + WATCH_MS;
         self.connectors.poll_now();
         self.check_installed(now);
+        self.retry_names();
         let state = self.settings_state(now, drawing, None);
         if self.watch.sent.as_ref() == Some(&state) {
             return None;
@@ -2219,8 +2232,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Out::ForgetContact { name } => {
                     // "Robin, forget Siddarth": a click-only card first (Enter or Esc meant for an app never forgets).
                     // The history graph too (history.rs): resolved like a question, so the card names the entity it means.
-                    let stored = b.stored_names();
-                    match history::forget_ask(b.history.as_ref(), b.contacts.as_ref().or(stored.as_ref()), &name) {
+                    let mut stored = b.stored_names();
+                    let found = match b.contacts.as_mut().or(stored.as_mut()).and_then(Contacts::damaged) {
+                        Some(text) => Err(text),
+                        None => history::forget_ask(b.history.as_ref(), b.contacts.as_ref().or(stored.as_ref()), &name),
+                    };
+                    match found {
                         Ok((name, names, text)) => {
                             let id = format!("cf{}", (now_ms() as u64) % 1_000_000);
                             if let Some((old, ..)) = b.forget_card.replace((id.clone(), name, names)) {

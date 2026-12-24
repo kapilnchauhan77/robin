@@ -179,7 +179,7 @@ struct PrivacyTab: View {
     }
 
     static func names(_ p: SettingsState.People?) -> String {
-        if p?.state == "damaged" { return "Off. Robin can’t read forgotten.json." }
+        if p?.state == "damaged" { return "Off. Robin can’t read its files in ~/Robin/history." }
         if let p, p.state == "off", p.count > 0 { return "Off. Names saved before stay on this Mac." }
         return "From Slack, Teams, WhatsApp and Messages. Never what was said."
     }

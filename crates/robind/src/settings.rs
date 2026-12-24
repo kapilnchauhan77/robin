@@ -336,7 +336,7 @@ pub struct Work {
 pub enum PeopleStatus {
     On,
     Off,
-    /// `forgotten.json` cannot be read.
+    /// `forgotten.json` or `interactions.jsonl` cannot be read.
     Damaged,
 }
 

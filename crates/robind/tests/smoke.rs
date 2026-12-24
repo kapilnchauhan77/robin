@@ -840,6 +840,50 @@ mod home {
     }
 
     #[test]
+    fn names_that_cannot_be_read_are_not_taken_for_none() {
+        const GRAPH: &str = r#"{"relations": [{"properties": {"name": "Dana Holt", "app": "Slack", "last_seen_unix": 1000}}]}"#;
+        // A folder in the file's place: a read error, also for root.
+        let mut h = start(&[("Robin/history/interactions.jsonl/x", ""), ("Robin/history/contacts.json", GRAPH)]);
+        let (s, history) = (&mut h.s, h.d.dir.join("Robin/history"));
+        assert_eq!(state(s, 1)["people"]["state"], "damaged");
+        send(s, serde_json::json!({"type":"people_forget","id":2,"name":"Dana Holt"}));
+        assert_eq!(done(s, 2), code("io"));
+        send(s, transcript(1, "Robin, forget Dana Holt.", true, Some(now_ms() - 50.0)));
+        let card = next(s, "card", 5000).unwrap();
+        assert!(card["text"].as_str().unwrap().contains("Robin/history/interactions.jsonl"), "{card}");
+        assert_eq!(std::fs::read_to_string(history.join("contacts.json")).unwrap(), GRAPH);
+
+        std::fs::remove_dir_all(history.join("interactions.jsonl")).unwrap();
+        write(&history.join("interactions.jsonl"), &seen(&["Dana Holt"]));
+        assert_eq!(state(s, 3)["people"], serde_json::json!({"state": "on", "count": 1}), "repaired");
+        send(s, serde_json::json!({"type":"people_forget","id":4,"name":"Dana Holt"}));
+        assert_eq!(done(s, 4), DONE);
+    }
+
+    #[test]
+    fn files_that_cannot_be_read_at_start_are_told_once_and_nobody_is_remembered_meanwhile() {
+        const BROKEN: &str = r#"{"remember_people": false, "#;
+        let mut h = start(&[("Robin/settings.json", BROKEN), ("Robin/rules.md/x", "")]);
+        let s = &mut h.s;
+        let settings = h.d.dir.join("Robin/settings.json");
+        let card = next(s, "card", 5000).expect("a card says so");
+        let text = card["text"].as_str().unwrap();
+        assert!(text.contains("can\u{2019}t read settings.json") && text.contains("can\u{2019}t read rules.md"), "{text}");
+        let m = state(s, 1);
+        assert_eq!((&m["settings_file"]["in_use"], &m["rules"]["file"]["in_use"]), (&"none".into(), &"none".into()));
+        assert_eq!((&m["settings"]["remember_people"]["value"], &m["people"]["state"]), (&false.into(), &"off".into()));
+        // Damaged in another way: the user knows already.
+        write(&settings, "\u{0}");
+        state(s, 2);
+        assert_eq!(next(s, "card", 1000), None, "told once");
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), "\u{0}", "left as it is");
+
+        write(&settings, "{}");
+        let m = state(s, 3);
+        assert_eq!((&m["settings"]["remember_people"]["value"], &m["people"]["state"]), (&true.into(), &"on".into()), "repaired");
+    }
+
+    #[test]
     fn a_long_list_of_people_says_how_many_it_left_out() {
         let many: Vec<String> = (0..503).map(|i| format!("Person {i:03}")).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();

@@ -153,6 +153,9 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     fs::rename(&tmp, path)
 }
 
+/// Before a name in `forgotten.json` that is only a chat's: the history graph keeps what it has by that name.
+pub const CHAT_ONLY: &str = "chat:";
+
 /// The forgotten names (normalised). A missing file is none; a damaged one is an error, never an empty list, so no
 /// forgotten name comes back and no write replaces what the file held.
 pub fn read_forgotten(dir: &Path) -> std::io::Result<Vec<String>> {
@@ -173,7 +176,7 @@ pub fn forgotten_damaged(dir: &Path) -> Option<String> {
 /// Adds `names` (normalised) to `forgotten.json`, each once, and returns the list.
 pub fn add_forgotten(dir: &Path, names: &[String]) -> std::io::Result<Vec<String>> {
     let mut list = read_forgotten(dir)?;
-    for n in names.iter().map(|n| normalize(n)) {
+    for n in names.iter().map(|n| n.strip_prefix(CHAT_ONLY).map_or_else(|| normalize(n), |c| format!("{CHAT_ONLY}{}", normalize(c)))) {
         if !n.is_empty() && !list.contains(&n) {
             list.push(n);
         }
@@ -1072,17 +1075,25 @@ pub fn answer(h: &History, c: Option<&Contacts>, said: &str) -> (String, usize) 
 }
 
 /// "Forget X" for a name from the settings window's list: every name to forget (normalised), or the
-/// `settings_done.code`. A name that is in the list is meant as it stands, also when the graph knows several people by it.
+/// `settings_done.code`. A name that is in the list is meant as it stands: it is that chat, and of the graph only a person
+/// with exactly that name goes too. The window does not say what else the graph has by it.
 pub fn forget_names(h: Option<&History>, c: &Contacts, name: &str) -> Result<Vec<String>, &'static str> {
     if forgotten_damaged(c.dir()).is_some() {
         return Err("io");
     }
-    let exact = vec![normalize(name)];
-    match forget_ask(h, Some(c), name) {
-        Ok((_, names, _)) => Ok(names),
-        Err(_) if c.stored(&exact).is_some() => Ok(exact),
-        Err(_) => Err("not_found"),
+    let exact = normalize(name);
+    let found = h.and_then(|h| h.find(name).map(|i| &h.graph.entities[i]));
+    if found.is_none_or(|e| e.kind == "Person" && normalize(&e.name) == exact) {
+        if let Ok((_, names, _)) = forget_ask(h, Some(c), name) {
+            return Ok(names);
+        }
     }
+    if c.stored(std::slice::from_ref(&exact)).is_none() {
+        return Err("not_found");
+    }
+    // A project, an organisation or someone's other name stays in the graph.
+    let shared = h.is_some_and(|h| h.graph.entities.iter().any(|e| forget_keys(e).contains(&exact)));
+    Ok(vec![if shared { format!("{CHAT_ONLY}{exact}") } else { exact }])
 }
 
 /// "Forget X" before its click-only card: the name it shows, every name to forget (normalised) and the card's text. Err
@@ -1536,6 +1547,35 @@ mod tests {
         // Only contacts knows her: her first name is enough, and the answer names the chat.
         assert!(answer(&h, Some(&c), "Meera").0.ends_with(&format!("Last talked with Meera Shah {} in Slack.", day(t))));
         assert!(forget_ask(Some(&h), Some(&c), "Meera").unwrap().1.contains(&"meera shah".to_string()));
+    }
+
+    #[test]
+    fn a_chat_forgotten_in_the_list_leaves_others_in_the_graph() {
+        let mut g = sample();
+        g.entities[1].aliases = vec!["Nik Sen".into()];
+        g.entities[3].aliases = vec!["Swift Audit Tool".into()];
+        g.entities.push(ent("m", "Meeting", "Plan with Nikhil Sen", "obsidian/x.md"));
+        for name in ["Nikhil", "Nik Sen", "SwiftAudit", "Swift Audit Tool", "Norvex"] {
+            let (d, mut h) = hist(&g);
+            let mut c = Contacts::open(d.path().join("h"));
+            c.record(0.0, &chat(name, "WhatsApp")).unwrap();
+            c.record(0.0, &chat("Asha", "WhatsApp")).unwrap();
+            let names = forget_names(Some(&h), &c, name).unwrap();
+            c.forget(1.0, &names).unwrap();
+            assert_eq!(h.forget_people(&names, Some(&mut c)).unwrap(), 0, "{name}");
+            // The chat is gone for good, also after a restart. The graph still has everyone, also after a refresh.
+            let mut c = Contacts::open(d.path().join("h"));
+            c.record(172_800_000.0, &chat(name, "WhatsApp")).unwrap();
+            assert_eq!(c.names(), ["Asha"], "{name}");
+            let mut again = g.clone();
+            assert_eq!(apply_forgotten(&mut again, &read_forgotten(&d.path().join("h")).unwrap()), 0, "{name}");
+            assert_eq!(History::open(d.path().join("h")).len(), g.entities.len(), "{name}");
+        }
+        // Their own full name is them, with everything that names them.
+        let (d, h) = hist(&g);
+        let mut c = Contacts::open(d.path().join("c"));
+        c.record(0.0, &chat("Nikhil Sen", "Slack")).unwrap();
+        assert_eq!(apply_forgotten(&mut g, &forget_names(Some(&h), &c, "Nikhil Sen").unwrap()), 2);
     }
 
     #[test]

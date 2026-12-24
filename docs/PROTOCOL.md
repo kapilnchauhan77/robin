@@ -97,7 +97,7 @@ App to daemon:
 | `ai_sign_in` | `id`, `ai` (`codex` or `claude`) | run that AI's own sign-in. Answered with `settings_done` when it ends. It stops when the connection ends |
 | `ai_sign_in_cancel` | `id` | end the running sign-in, whose own `settings_done` says `cancelled`. Answered with `ok: true`, also when nothing was running |
 | `people_list` | `id` | answered with `people_names` |
-| `people_forget` | `id`, `name` | forget one person for good, as "Robin, forget Jonas" does. Answered with `settings_done` |
+| `people_forget` | `id`, `name` | forget this name for good. Unlike "Robin, forget Jonas", which finds Jonas Weber in the history graph, it means the chat, and a person of the graph only when the name is exactly theirs (docs/HISTORY.md). Answered with `settings_done` |
 | `people_clear` | `id` | remove every name Robin has seen. They are not added to `forgotten.json`, so a name can return. Answered with `settings_done` |
 | `activity_erase` | `id` | empty the timeline, facts, suggestions and lesson progress. Answered with `settings_done` |
 

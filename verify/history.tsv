@@ -12,3 +12,8 @@ ts	id	event	commit	hash	note	result
 2026-12-20T12:17:24Z	brain-fallback	run	622e36e	54d9cfa2e12ac683	exit 0, 0.5 s	holds
 2026-12-20T12:17:38Z	codex-no-tools	sync	622e36e	470183b01e8c996d	Read codex.rs and brain.rs after the recycle change and the test fix; the check is green and failed on a seeded defect	holds
 2026-12-20T12:17:40Z	brain-fallback	sync	622e36e	54d9cfa2e12ac683	Read codex.rs and brain.rs after the recycle change and the test fix; the check is green and failed on a seeded defect	holds
+2026-12-24T14:12:49Z	title-box	add	e01848f	38cc52e050874e6c	A node that only names the subject of the drawing is held off the board, and every node with an arrow, a highlight, company in its group, a change by hand or an order for its box is on it, whatever the order of the ops; the page, the file, the seed and the mark agree	unchecked
+2026-12-24T14:15:39Z	title-box	run	e01848f	38cc52e050874e6c	exit 0, 34 s	holds
+2026-12-24T14:32:41Z	title-box	run	e01848f	99cc1d022874605d	exit 0, 58.7 s	holds
+2026-12-24T14:40:41Z	title-box	mutate	e01848f	99cc1d022874605d	killed 15, survived 0, invalid 0. 15 planted. Report in verify/mutation/title-box.txt	killed 15 of 15
+2026-12-24T14:40:57Z	title-box	sync	e01848f	99cc1d022874605d	Read graph.rs settle, subjects and connect, phrase.rs asks_box, and send_next and on_line in mod.rs. The only change since the row was added is a fold written as a loop.	holds

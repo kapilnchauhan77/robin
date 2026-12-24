@@ -16,3 +16,7 @@ ts	id	event	commit	hash	note	result
 2026-12-24T14:08:05Z	app-rules	run	2b58f06	d9bf6dc81cc141dd	exit 0, 28.8 s	holds
 2026-12-24T14:08:41Z	app-rules	amend	2b58f06	8ab36737a15450cd	was {"property":"A Never line for one app refuses an action on that app under its file name or running name, on its page in a browser with an unread counter, in a browser tab Robin does not know, and through a connector whose name is not clearly another product's","covers":"crates/robind/src/apps.rs","command":"CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/Volumes/Elements/offload/robin-build/target-core cargo test -q -p robind --lib -- a_rule_ an_app_is_known","level":"sampled"} evidence: covers the three files the rule goes through	unchecked
 2026-12-24T14:10:30Z	app-rules	run	2b58f06	8ab36737a15450cd	exit 0, 1.2 s	holds
+2026-12-24T16:31:31Z	app-rules	run	3254495	2a63474b7effe795	exit 0, 102.4 s	holds
+2026-12-24T16:33:21Z	app-rules	sync	3254495	2a63474b7effe795	Read the names change in hands.rs check, rules.rs name_of, plain_name and stat: the rule for one app now also counts under each name the screen message has, the rest of the promise is as before	holds
+2026-12-24T17:41:49Z	app-rules	run	3254495	05d94a434fb7ff9e	exit 0, 158.9 s	holds
+2026-12-24T17:44:32Z	app-rules	sync	69818c2	05d94a434fb7ff9e	Read the names change in hands.rs check and in rules.rs name_of, plain_name and stat: a rule for one app now also counts under each name in the screen message	holds

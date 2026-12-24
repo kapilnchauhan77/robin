@@ -1,72 +1,122 @@
 # made by 100x verify mutate
-# command: CARGO_TARGET_DIR=$HOME/.cache/robin-build/target-extra-box PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- diagram::graph::tests diagram::phrase::tests::an_order_for diagram::tests::the_page_the_file diagram::tests::the_mark_counts diagram::tests::an_order_for_the_box
-# defect: crates/robind/src/diagram/graph.rs:430 edit: a connected or hand-changed box is hidden by a title
+# command: CARGO_TARGET_DIR=$HOME/.cache/robin-build/target-extra-box PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- diagram::graph::tests diagram::phrase::tests::an_order_for diagram::phrase::tests::words_to_robin diagram::tests::the_page_the_file diagram::tests::the_mark_counts diagram::tests::an_order_for_the_box diagram::tests::a_box_said_to_robin diagram::tests::the_first_order_names
+# defect: crates/robind/src/diagram/graph.rs:469 edit: a connected or hand-changed box is hidden by a title
 # exit: 101
-# digest: 161faaa4f4900862
-FAIL  title-box. a planted defect made the check fail at crates/robind/src/diagram/graph.rs:430: edit: a connected or hand-changed box is hidden by a title (exit 101)
-running 25 tests
-.. 2/25
+# digest: 5e5e6de80df67d1f
+FAIL  title-box. a planted defect made the check fail at crates/robind/src/diagram/graph.rs:469: edit: a connected or hand-changed box is hidden by a title (exit 101)
+running 31 tests
+. 1/31
 diagram::graph::tests::a_box_held_back_is_one_with_what_the_model_sends_later --- FAILED
+diagram::graph::tests::a_box_somebody_asked_for_is_shown_though_the_title_names_it --- FAILED
 diagram::graph::tests::a_box_in_a_group_with_others_is_on_the_board --- FAILED
-.. 6/25
+diagram::graph::tests::a_box_that_was_taken_away_comes_back_with_an_undo --- FAILED
+... 8/31
 diagram::graph::tests::a_title_takes_only_a_box_that_stands_alone --- FAILED
-........... 18/25
+.......... 19/31
+diagram::graph::tests::the_subject_of_an_opening_stays_off_the_board_while_the_talk_goes_on --- FAILED
+. 21/31
 diagram::graph::tests::what_the_talk_connects_is_on_the_board_in_any_order_of_the_ops --- FAILED
 diagram::graph::tests::what_the_user_did_to_a_box_keeps_it --- FAILED
-.robind: diagram turn s1#2 ops=0 changed=0 first_op=null drawn=null
-. 22/25
+.robind: diagram turn s1#2 ops=1 changed=0 first_op=null drawn=null
+ 24/31
+diagram::tests::a_box_said_to_robin_in_any_words_is_on_the_board_and_an_undo_brings_it_back --- FAILED
+diagram::tests::an_order_for_the_box_of_the_subject_shows_it_whatever_the_model_answers --- FAILED
+. 27/31
 diagram::tests::the_mark_counts_the_shapes_that_came_on_the_board --- FAILED
-. 24/25
+diagram::tests::the_first_order_names_the_picture_unless_it_asks_for_a_box --- FAILED
+. 30/31
 diagram::tests::the_page_the_file_and_the_model_see_the_same_boxes --- FAILED
 
 failures:
 
 ---- diagram::graph::tests::a_box_held_back_is_one_with_what_the_model_sends_later stdout ----
 
-thread 'diagram::graph::tests::a_box_held_back_is_one_with_what_the_model_sends_later' (86915777) panicked at crates/robind/src/diagram/graph.rs:1092:9:
+thread 'diagram::graph::tests::a_box_held_back_is_one_with_what_the_model_sends_later' (89526630) panicked at crates/robind/src/diagram/graph.rs:1217:9:
 assertion `left == right` failed
   left: ("Checkout Service", ["Stripe"], ["checkout>stripe"])
  right: ("Checkout Service", ["Checkout Service", "Stripe"], ["checkout>stripe"])
+
+---- diagram::graph::tests::a_box_somebody_asked_for_is_shown_though_the_title_names_it stdout ----
+
+thread 'diagram::graph::tests::a_box_somebody_asked_for_is_shown_though_the_title_names_it' (89526632) panicked at crates/robind/src/diagram/graph.rs:1159:9:
+assertion `left == right` failed
+  left: []
+ right: ["Checkout Service"]
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
 ---- diagram::graph::tests::a_box_in_a_group_with_others_is_on_the_board stdout ----
 
-thread 'diagram::graph::tests::a_box_in_a_group_with_others_is_on_the_board' (86915778) panicked at crates/robind/src/diagram/graph.rs:1044:9:
+thread 'diagram::graph::tests::a_box_in_a_group_with_others_is_on_the_board' (89526631) panicked at crates/robind/src/diagram/graph.rs:1127:9:
 assertion `left == right` failed
   left: Array []
  right: Array [Object {"id": String("shop"), "label": String("Shop")}]
 
+---- diagram::graph::tests::a_box_that_was_taken_away_comes_back_with_an_undo stdout ----
+
+thread 'diagram::graph::tests::a_box_that_was_taken_away_comes_back_with_an_undo' (89526633) panicked at crates/robind/src/diagram/graph.rs:1201:17:
+assertion `left == right` failed
+  left: Ok(false)
+ right: Ok(true)
+
 ---- diagram::graph::tests::a_title_takes_only_a_box_that_stands_alone stdout ----
 
-thread 'diagram::graph::tests::a_title_takes_only_a_box_that_stands_alone' (86915782) panicked at crates/robind/src/diagram/graph.rs:1017:9:
+thread 'diagram::graph::tests::a_title_takes_only_a_box_that_stands_alone' (89526635) panicked at crates/robind/src/diagram/graph.rs:1082:9:
 assertion `left == right` failed
   left: ["Stripe"]
  right: ["Checkout Service", "Stripe"]
 
+---- diagram::graph::tests::the_subject_of_an_opening_stays_off_the_board_while_the_talk_goes_on stdout ----
+
+thread 'diagram::graph::tests::the_subject_of_an_opening_stays_off_the_board_while_the_talk_goes_on' (89526648) panicked at crates/robind/src/diagram/graph.rs:1106:13:
+assertion `left == right` failed
+  left: ["Bank", "Stripe"]
+ right: ["Bank", "Checkout Service", "Stripe"]
+
 ---- diagram::graph::tests::what_the_talk_connects_is_on_the_board_in_any_order_of_the_ops stdout ----
 
-thread 'diagram::graph::tests::what_the_talk_connects_is_on_the_board_in_any_order_of_the_ops' (86915796) panicked at crates/robind/src/diagram/graph.rs:996:17:
+thread 'diagram::graph::tests::what_the_talk_connects_is_on_the_board_in_any_order_of_the_ops' (89526651) panicked at crates/robind/src/diagram/graph.rs:1056:17:
 assertion `left == right` failed: ["{\"title\":\"Checkout Service\"}", "{\"node\":{\"id\":\"checkout\",\"label\":\"Checkout Service\"}}", "{\"node\":{\"id\":\"stripe\",\"label\":\"Stripe\"}}", "{\"edge\":{\"from\":\"checkout\",\"to\":\"stripe\",\"label\":\"calls\"}}"]
   left: (["Stripe"], ["checkout>stripe"])
  right: (["Checkout Service", "Stripe"], ["checkout>stripe"])
 
 ---- diagram::graph::tests::what_the_user_did_to_a_box_keeps_it stdout ----
 
-thread 'diagram::graph::tests::what_the_user_did_to_a_box_keeps_it' (86915797) panicked at crates/robind/src/diagram/graph.rs:1056:9:
+thread 'diagram::graph::tests::what_the_user_did_to_a_box_keeps_it' (89526652) panicked at crates/robind/src/diagram/graph.rs:1139:9:
 assertion `left == right` failed
   left: []
  right: ["Checkout Service"]
 
+---- diagram::tests::a_box_said_to_robin_in_any_words_is_on_the_board_and_an_undo_brings_it_back stdout ----
+
+thread 'diagram::tests::a_box_said_to_robin_in_any_words_is_on_the_board_and_an_undo_brings_it_back' (89526655) panicked at crates/robind/src/diagram/mod.rs:3586:13:
+assertion `left == right` failed: we need the checkout service on there too
+  left: 0
+ right: 1
+
+---- diagram::tests::an_order_for_the_box_of_the_subject_shows_it_whatever_the_model_answers stdout ----
+
+thread 'diagram::tests::an_order_for_the_box_of_the_subject_shows_it_whatever_the_model_answers' (89526656) panicked at crates/robind/src/diagram/mod.rs:3559:13:
+assertion `left == right` failed: draw a box for the checkout service
+  left: 0
+ right: 1
+
 ---- diagram::tests::the_mark_counts_the_shapes_that_came_on_the_board stdout ----
 
-thread 'diagram::tests::the_mark_counts_the_shapes_that_came_on_the_board' (86915800) panicked at crates/robind/src/diagram/mod.rs:3536:13:
+thread 'diagram::tests::the_mark_counts_the_shapes_that_came_on_the_board' (89526658) panicked at crates/robind/src/diagram/mod.rs:3544:13:
 assertion `left == right` failed: ["{\"title\":\"Checkout Service\"}", "{\"node\":{\"id\":\"checkout\",\"label\":\"Checkout Service\"}}", "{\"node\":{\"id\":\"stripe\",\"label\":\"Stripe\"}}", "{\"edge\":{\"from\":\"checkout\",\"to\":\"stripe\"}}"]
   left: Some("Drew 3 shapes")
  right: Some("Drew 4 shapes")
 
+---- diagram::tests::the_first_order_names_the_picture_unless_it_asks_for_a_box stdout ----
+
+thread 'diagram::tests::the_first_order_names_the_picture_unless_it_asks_for_a_box' (89526657) panicked at crates/robind/src/diagram/mod.rs:3614:17:
+assertion `left == right` failed
+  left: 0
+ right: 1
+
 ---- diagram::tests::the_page_the_file_and_the_model_see_the_same_boxes stdout ----
 
-thread 'diagram::tests::the_page_the_file_and_the_model_see_the_same_boxes' (86915801) panicked at crates/robind/src/diagram/mod.rs:3509:13:
+thread 'diagram::tests::the_page_the_file_and_the_model_see_the_same_boxes' (89526659) panicked at crates/robind/src/diagram/mod.rs:3517:13:
 assertion `left == right` failed
   left: ["Stripe"]
  right: ["Checkout Service", "Stripe"]
@@ -75,12 +125,18 @@ assertion `left == right` failed
 failures:
     diagram::graph::tests::a_box_held_back_is_one_with_what_the_model_sends_later
     diagram::graph::tests::a_box_in_a_group_with_others_is_on_the_board
+    diagram::graph::tests::a_box_somebody_asked_for_is_shown_though_the_title_names_it
+    diagram::graph::tests::a_box_that_was_taken_away_comes_back_with_an_undo
     diagram::graph::tests::a_title_takes_only_a_box_that_stands_alone
+    diagram::graph::tests::the_subject_of_an_opening_stays_off_the_board_while_the_talk_goes_on
     diagram::graph::tests::what_the_talk_connects_is_on_the_board_in_any_order_of_the_ops
     diagram::graph::tests::what_the_user_did_to_a_box_keeps_it
+    diagram::tests::a_box_said_to_robin_in_any_words_is_on_the_board_and_an_undo_brings_it_back
+    diagram::tests::an_order_for_the_box_of_the_subject_shows_it_whatever_the_model_answers
+    diagram::tests::the_first_order_names_the_picture_unless_it_asks_for_a_box
     diagram::tests::the_mark_counts_the_shapes_that_came_on_the_board
     diagram::tests::the_page_the_file_and_the_model_see_the_same_boxes
 
-test result: FAILED. 18 passed; 7 failed; 0 ignored; 0 measured; 983 filtered out; finished in 0.63s
+test result: FAILED. 18 passed; 13 failed; 0 ignored; 0 measured; 983 filtered out; finished in 0.62s
 
 error: test failed, to rerun pass `-p robind --lib`

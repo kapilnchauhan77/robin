@@ -117,7 +117,7 @@ The executor picks the most reliable channel available:
 
 - **Rules** you set, by sentence or in the builder ("when a meeting starts, open the notes doc and mute Slack").
 - **Learned patterns:** the same action sequence, within 10 minutes after the same kind of event, on 3 different days. Robin then offers to take it over.
-- Suggestions are cards. Enter accepts and Esc dismisses. A dismissal lowers that trigger's score. Success means acceptance stays at 40% or more, not that few cards appear.
+- Suggestions are cards. Only a click answers one. A dismissal lowers that trigger's score. Success means acceptance stays at 40% or more, not that few cards appear.
 
 ### 3.8 Memory
 

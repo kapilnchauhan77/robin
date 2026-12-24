@@ -535,6 +535,7 @@ extension Tests {
 
         func window(_ style: NSWindow.StyleMask) -> NSWindow { NSWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100), styleMask: style, backing: .buffered, defer: false) }
         let settings = window([.titled, .closable]), panel = window(.borderless), popover = window(.borderless)
+        let own = makePanel(panel.frame, level: .normal, keyboard: true)
         settings.addChildWindow(popover, ordered: .above)
         settings.orderOut(nil)
         func event(_ code: UInt16, _ w: NSWindow) -> NSEvent {
@@ -552,7 +553,8 @@ extension Tests {
             for w in [settings, popover] { check(press(code, w).isEmpty && card.isUp("p\(code)"), "key \(code) in Settings answers no card") }
             check(messages(d, s, "user_input") { input.own(event(53, settings)) }.map { $0["kind"] as? String } == ["key"], "Esc in Settings is only a key while a card waits")
             check(messages(d, s, "user_input") { input.own(event(53, panel)) }.map { $0["kind"] as? String } == ["esc"], "and Esc elsewhere")
-            check(press(code, panel).map { $0["ok"] as? Bool } == [ok], "key \(code) in another window does")
+            if ok { check(press(code, panel).isEmpty && card.isUp("p\(code)"), "Return in another window answers no card") }
+            check(press(code, ok ? own : panel).map { $0["ok"] as? Bool } == [ok], "Return on the card approves, Esc in another window refuses")
             pump(0.15)
         }
         check(messages(d, s, "user_input") { input.own(event(53, settings)) }.map { $0["kind"] as? String } == ["esc"], "Esc in Settings stops a task when no card waits")

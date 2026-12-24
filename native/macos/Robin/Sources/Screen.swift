@@ -38,6 +38,12 @@ struct ScreenWindow: Equatable, Sendable {
     /// Big enough to be one that a user works in.
     var ordinary: Bool { layer == 0 && frame.width > 40 && frame.height > 40 }
 
+    /// The window of this app that lies in front of its others.
+    static func front(of pid: pid_t?, _ all: [ScreenWindow]) -> ScreenWindow? { all.first { $0.pid == pid && $0.ordinary } }
+
+    /// The displays, in Quartz points.
+    @MainActor static func displays() -> [CGRect] { NSScreen.screens.map { CGDisplayBounds(Coords.displayID($0)) } }
+
     /// A macOS alert is up: a question for a password or a permission, or that an app stopped. These processes have a
     /// window only while they ask something.
     static func alert(_ all: [ScreenWindow]) -> Bool {

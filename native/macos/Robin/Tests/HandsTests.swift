@@ -53,7 +53,10 @@ final class FakeScreen: AXAccess, @unchecked Sendable {
         n.focused = focus.map { CFEqual($0, el) } ?? false
         return n
     }
-    func element(_ el: AXUIElement, _ attr: String) -> AXUIElement? { links[key(el)]?[attr] }
+    func element(_ el: AXUIElement, _ attr: String) -> AXUIElement? {
+        links[key(el)]?[attr] ?? (attr == kAXFocusedUIElementAttribute ? focus : nil)
+    }
+    func link(_ el: AXUIElement, _ attr: String, _ to: AXUIElement?) { links[key(el), default: [:]][attr] = to }
     func elements(_ el: AXUIElement, _ attr: String) -> [AXUIElement] { lists[key(el)]?[attr] ?? [] }
     func string(_ el: AXUIElement, _ attr: String) -> String? {
         let n = nodes[key(el)]
@@ -134,6 +137,9 @@ extension Tests {
             let d = Daemon()
             hands = Hands(daemon: d, actions: Actions(daemon: d))
             hands.ax = screen
+            hands.quickAX = screen
+            hands.displays = { [CGRect(x: 0, y: 0, width: 1440, height: 900)] }
+            hands.ownsPoint = { _ in false }
             hands.trusted = { true }
             hands.secureInput = { false }
             hands.frontPid = { [unowned self] in front }
@@ -174,6 +180,11 @@ extension Tests {
         theUsersClicksAndKeysCount()
         keysGoOnlyToTheAppTheyWereMeantFor()
         aValueIsSetOnlyInItsField()
+        nothingIsPressedWhenTheScreenIsNotTheJudgedOne()
+        aControlThatCannotBeUsedSaysWhy()
+        aClickFollowsItsElement()
+        theAnswerSaysWhatIsInFront()
+        aCancelStopsWhatTakesTime()
     }
 
     static func aTabIntoAPasswordFieldStopsTheText() {
@@ -279,5 +290,109 @@ extension Tests {
         s.change(native) { $0.subrole = "AXSecureTextField" }
         a = r.act(["kind": "set_value", "el": "e2", "text": "geheim"])
         check(a["error"] as? String == "secure" && s.text(native) == "Main 1", "one that turned into a password field does not")
+    }
+
+    static func nothingIsPressedWhenTheScreenIsNotTheJudgedOne() {
+        let r = HandsRig(), s = r.screen
+        let win = s.add("AXWindow", "Draft", CGRect(x: 0, y: 0, width: 800, height: 600))
+        let send = s.add("AXButton", " Send  now", in: win), box = s.add("AXTextArea", "Message", value: "", CGRect(x: 100, y: 200, width: 300, height: 200), in: win)
+        let app = s.app(FakeScreen.app)
+        s.link(app, kAXFocusedWindowAttribute, win)
+        s.link(win, kAXDefaultButtonAttribute, send)
+        s.focus = box
+        r.look(["e1": send, "e2": box])
+        r.windows = [ScreenWindow(id: 3, pid: 9, layer: 25, frame: CGRect(x: 0, y: 0, width: 900, height: 900)),
+                     ScreenWindow(id: 40, pid: 4242, frame: CGRect(x: 0, y: 0, width: 30, height: 30)),
+                     ScreenWindow(id: 41, pid: 4242, frame: CGRect(x: 0, y: 0, width: 800, height: 600))]
+        let good: [String: Any] = ["pid": 4242, "window": 41, "role": "AXButton", "label": "send now", "focus": ["role": "AXTextArea", "label": "message"], "default": "Send now"]
+        check(r.act(["kind": "press", "el": "e1"], expect: good)["ok"] as? Bool == true && s.pressed.count == 1, "the judged button is pressed")
+        let wrong: [(String, Any)] = [("window", 42), ("role", "AXLink"), ("label", "Delete"), ("focus", ["role": "AXTextField", "label": "Message"]),
+                                      ("focus", ["role": "AXTextArea", "label": "To"]), ("default", "Delete")]
+        for (field, v) in wrong {
+            var e = good
+            e[field] = v
+            let a = r.act(["kind": "press", "el": "e1"], expect: e)
+            check(a["ok"] as? Bool == false && a["error"] as? String == "changed" && s.pressed.count == 1, "another \(field): not pressed")
+        }
+        for action in [["kind": "key", "keys": "return"], ["kind": "type", "text": "Hi"], ["kind": "set_value", "el": "e2", "text": "Hi"],
+                       ["kind": "click", "el": "e1"], ["kind": "click", "x": 140.0, "y": 110.0]] as [[String: Any]] {
+            let a = r.act(action, expect: ["pid": 4242, "default": "Delete"])
+            check(a["error"] as? String == "changed" && s.events.isEmpty && s.text(box) == "", "\(action["kind"]!): nor anything else")
+        }
+        // The text in a button is what macOS names at a point.
+        s.add("AXStaticText", value: "Send now", in: send)
+        check(r.act(["kind": "click", "x": 140.0, "y": 110.0], expect: ["pid": 4242, "role": "AXButton", "label": "Send now"])["ok"] as? Bool == true, "a click on the word is a click on the button")
+        s.nodes[s.key(send)] = nil
+        check(r.act(["kind": "press", "el": "e1"], expect: good)["error"] as? String == "changed", "a button that is gone")
+        check(r.act(["kind": "press", "el": "e1"], expect: nil)["error"] as? String == "element is gone", "as an older robind knows it")
+    }
+
+    static func aControlThatCannotBeUsedSaysWhy() {
+        let r = HandsRig(), s = r.screen
+        let win = s.add("AXWindow", "Form", CGRect(x: 0, y: 0, width: 800, height: 600))
+        let list = s.add("AXScrollArea", nil, CGRect(x: 0, y: 50, width: 800, height: 400), in: win)
+        let save = s.add("AXButton", "Save", in: list) { $0.enabled = false }
+        r.look(["e1": save])
+        check(r.act(["kind": "press", "el": "e1"])["error"] as? String == "disabled" && s.pressed.isEmpty, "greyed out")
+        r.onPause = { n in if n == 10 { s.change(save) { $0.enabled = true } } }
+        check(r.act(["kind": "press", "el": "e1"])["ok"] as? Bool == true, "one that wakes up within 300 ms is pressed")
+        r.onPause = { _ in }
+        s.change(save) { $0.frame = CGRect(x: 100, y: 480, width: 80, height: 20) }
+        for kind in ["press", "click"] { check(r.act(["kind": kind, "el": "e1"])["error"] as? String == "off_screen" && s.events.isEmpty, "\(kind): scrolled out of its list") }
+        s.change(save) { $0.frame = CGRect(x: 100, y: 100, width: 80, height: 20) }
+        let over = s.add("AXWindow", "Alert", CGRect(x: 50, y: 50, width: 300, height: 200))
+        for kind in ["press", "click"] { check(r.act(["kind": kind, "el": "e1"])["error"] as? String == "covered" && s.events.isEmpty, "\(kind): something lies over it") }
+        check(r.act(["kind": "click", "el": "e1"], expect: nil)["error"] as? String == "a different element is at that point", "as an older robind knows it")
+        s.owner[s.key(over)] = getpid()
+        check(r.act(["kind": "press", "el": "e1"])["ok"] as? Bool == true, "Robin's own card over it does not stop a press")
+        s.pressAnswer = .cannotComplete
+        check(r.act(["kind": "press", "el": "e1"])["error"] as? String == "unknown", "an app that does not answer: maybe done")
+        check(r.act(["kind": "press", "el": "e1"], expect: nil)["error"] as? String == appSilent, "as an older robind knows it")
+    }
+
+    static func aClickFollowsItsElement() {
+        let r = HandsRig(), s = r.screen, tab = s.add("AXTab", "Inbox")
+        r.look(["e1": tab])
+        s.change(tab) { $0.frame = CGRect(x: 300, y: 140, width: 80, height: 20) }
+        check(r.act(["kind": "click", "el": "e1"])["ok"] as? Bool == true && s.events.contains("left down 340,150 x1"), "at the place it has now")
+        s.events = []
+        check(r.act(["kind": "click", "el": "e1", "x": 105.0, "y": 104.0])["ok"] as? Bool == true && s.events.contains("left down 305,144 x1"), "and so does a point on it")
+    }
+
+    static func theAnswerSaysWhatIsInFront() {
+        let r = HandsRig(), s = r.screen, app = s.app(FakeScreen.app)
+        let win = s.add("AXWindow", "Letter to Dana", CGRect(x: 0, y: 0, width: 800, height: 600)), sheet = s.add("AXSheet", nil, CGRect(x: 100, y: 0, width: 400, height: 300), in: win)
+        s.add("AXStaticText", value: "Delete this letter?", in: sheet)
+        s.add("AXStaticText", value: "It cannot be\n brought back.", in: s.add("AXGroup", in: sheet))
+        let del = s.add("AXButton", "Delete", in: sheet), pin = s.add("AXTextField", "PIN", in: sheet) { $0.subrole = "AXSecureTextField" }
+        s.link(app, kAXFocusedWindowAttribute, win)
+        s.link(win, kAXDefaultButtonAttribute, del)
+        r.look(["e7": pin])
+        r.windows = [ScreenWindow(id: 41, pid: 4242, frame: CGRect(x: 0, y: 0, width: 800, height: 600))]
+        s.focus = pin
+        var a = r.act(["kind": "key", "keys": "tab"])
+        let after = a["after"] as? [String: Any], focus = after?["focus"] as? [String: Any]
+        check(after?["pid"] as? Int == 4242 && after?["window"] as? Int == 41 && after?["title"] as? String == "Letter to Dana", "app, window and title")
+        check(after?["layer"] as? String == "sheet" && after?["dialog"] as? String == "Delete this letter? It cannot be brought back." && after?["default"] as? String == "Delete", "the question on top, and what Return does")
+        check(focus?["id"] as? String == "e7" && focus?["secure"] as? Bool == true && focus?["label"] as? String == "PIN", "where the keyboard is")
+        a = r.act(["kind": "press", "el": "e9"])
+        check(a["ok"] as? Bool == false && a["after"] != nil, "also when the action failed")
+        check(r.act(["kind": "key", "keys": "tab"], expect: nil)["after"] == nil, "an older robind does not get it")
+    }
+
+    static func aCancelStopsWhatTakesTime() {
+        let r = HandsRig(), s = r.screen, note = s.add("AXTextArea", "Note", value: "")
+        s.focus = note
+        var a = r.act(["kind": "wait", "ms": 15_000], id: "h2.3") { r.hands.cancel("h2.2"); r.hands.cancel("h2.3") }
+        check(a["error"] as? String == "interrupted", "a wait ends at act_cancel")
+        r.onPause = { n in if n == 2 { r.hands.cancel("h2.4") } }
+        a = r.act(["kind": "type", "text": String(repeating: "abcd", count: 20)], id: "h2.4")
+        check(a["error"] as? String == "interrupted" && a["typed"] as? Int == 32 && s.text(note)?.count == 32, "and so does a text")
+        var waited = 0.0
+        r.hands.pause = { waited += $0; await Task.yield() }
+        r.hands.cancel("h2.5")
+        check(r.act(["kind": "wait", "ms": 60_000], id: "h2.5")["ok"] as? Bool == true && waited == 15_000, "a wait is 15 seconds at most, and a cancel from before does not count")
+        waited = 0
+        check(r.act(["kind": "wait", "ms": 400]) { UserTouch.happened() }["ok"] as? Bool == true && waited == 400, "the user's click does not end a wait")
     }
 }

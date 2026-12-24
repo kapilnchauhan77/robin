@@ -40,6 +40,9 @@ final class ElementStore {
     }
 
     func entry(_ id: String) -> AXEntry? { entries[id] }
+
+    /// The id of a control in the last look. nil: it was not listed.
+    func id(of el: AXUIElement) -> String? { entries.first { CFEqual($0.value.el, el) }?.key }
 }
 
 /// What one accessibility object says about itself, read in one call.
@@ -218,15 +221,57 @@ enum AXSnapshot {
         return a
     }
 
-    private nonisolated static func childText(_ kids: [AXUIElement], depth: Int, deadline: CFAbsoluteTime) -> String? {
+    private nonisolated static func childText(_ kids: [AXUIElement], _ ax: any AXAccess, depth: Int, until: CFAbsoluteTime) -> String? {
         for c in kids.prefix(5) {
-            if CFAbsoluteTimeGetCurrent() > deadline { return nil }
-            guard let a = fetch(c) else { continue }
+            if CFAbsoluteTimeGetCurrent() > until { return nil }
+            guard let a = ax.node(c) else { continue }
             if a.role == "AXStaticText" {
                 if let v = [a.value, a.title, a.desc].compactMap({ $0 }).first(where: { !$0.isEmpty }) { return v }
-            } else if depth > 0, let t = childText(a.children, depth: depth - 1, deadline: deadline) { return t }
+            } else if depth > 0, let t = childText(a.children, ax, depth: depth - 1, until: until) { return t }
         }
         return nil
+    }
+
+    /// How the list names an element, at most 80 characters.
+    nonisolated static func label(_ a: AXNode, _ ax: any AXAccess, until: CFAbsoluteTime = .infinity) -> String {
+        var label = [a.title, a.desc, a.placeholder, a.help].compactMap { $0 }
+            .first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) ?? ""
+        if a.role == "AXStaticText" { label = a.value ?? label }
+        if label.isEmpty, labelFromChild.contains(a.role) { label = childText(a.children, ax, depth: 2, until: until) ?? "" }
+        return String(label.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+    }
+
+    nonisolated static func role(_ a: AXNode) -> String { a.secure ? "AXSecureTextField" : a.role }
+
+    /// What an element of this kind opens on top of a window. nil: nothing, it is a part like any other. A web page's
+    /// dialogs say so in their subrole.
+    nonisolated static func layer(_ a: AXNode) -> Layer? {
+        switch (a.role, a.subrole) {
+        case ("AXMenu", _): .menu
+        case ("AXSheet", _): .sheet
+        case ("AXPopover", _): .popover
+        case (_, "AXDialog"), (_, "AXSystemDialog"), (_, "AXApplicationDialog"), (_, "AXApplicationAlertDialog"): .dialog
+        default: nil
+        }
+    }
+
+    /// The text of a dialog, at most 200 characters: what its buttons are an answer to.
+    nonisolated static func text(of dialog: AXNode, _ ax: any AXAccess, until: CFAbsoluteTime) -> String {
+        var parts: [String] = [], left = 80
+        func add(_ kids: [AXUIElement], _ depth: Int) {
+            for c in kids.prefix(40) where left > 0 && CFAbsoluteTimeGetCurrent() < until {
+                left -= 1
+                guard let a = ax.node(c) else { continue }
+                if a.role == "AXStaticText" { if let t = a.value ?? a.title { parts.append(t) } }
+                else if depth > 0, !leaves.contains(a.role) { add(a.children, depth - 1) }
+            }
+        }
+        add(dialog.children, 6)
+        return joined(parts)
+    }
+
+    private nonisolated static func joined(_ parts: [String]) -> String {
+        String(parts.flatMap { $0.split(whereSeparator: \.isWhitespace) }.joined(separator: " ").prefix(200))
     }
 
     /// Chromium and Electron apps build their tree only when asked.
@@ -274,8 +319,7 @@ enum AXSnapshot {
         var out = AXWalk()
         guard AXIsProcessTrusted() else { out.trusted = false; return out }
         guard let pid, pid != getpid() else { out.empty = "no_app"; return out }
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.05)
+        let ax = MacAX(wait: 0.05), app = ax.app(pid)
         if prepare(app, pid: pid) { Thread.sleep(forTimeInterval: 0.04) }
         guard let win = window(app) else { out.empty = "no_window"; return out }
         out.title = AXu.string(win, kAXTitleAttribute).map { String($0.prefix(120)) }
@@ -290,17 +334,11 @@ enum AXSnapshot {
         func visit(_ el: AXUIElement, depth: Int) {
             nodes += 1
             if nodes > maxNodes || CFAbsoluteTimeGetCurrent() > deadline { return }
-            guard var a = fetch(el) else { return }
+            guard var a = ax.node(el) else { return }
             if let f = a.frame, f.width > 0, f.height > 0, !f.intersects(visible) { return }
             if a.subrole == "AXSecureTextField" { a.role = "AXSecureTextField" }
             if let r = rank(a.role), let f = a.frame, f.width >= 2, f.height >= 2 {
-                var label = [a.title, a.desc, a.placeholder, a.help].compactMap { $0 }
-                    .first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) ?? ""
-                if a.role == "AXStaticText" { label = a.value ?? label }
-                if label.isEmpty, labelFromChild.contains(a.role) {
-                    label = childText(a.children, depth: 2, deadline: deadline) ?? ""
-                }
-                label = String(label.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+                let label = label(a, ax, until: deadline)
                 if a.role != "AXStaticText" || !label.isEmpty {
                     cands.append(Cand(el: el, rank: r, order: cands.count, a: a, label: label))
                 }

@@ -196,13 +196,15 @@ pub struct Piece {
     pub may_end: bool,
     /// Not for the model: a removal whose last word never came. The person is asked for the name.
     pub no_name: bool,
+    /// What the model has to know about it first: AGAIN, WHOLE or GOES_ON.
+    pub note: Option<&'static str>,
 }
 
 impl Piece {
     fn new(text: String, speech_end: Option<f64>, request: bool) -> Piece {
         let maybe = !request && norm_words(&text).iter().any(|w| phrase::is_name(w));
         let may_end = (request || maybe) && phrase::asks_end(&text, maybe);
-        Piece { words: text.split_whitespace().count(), text, speech_end, request, maybe, may_end, no_name: false }
+        Piece { words: text.split_whitespace().count(), text, speech_end, request, maybe, may_end, no_name: false, note: None }
     }
 
     /// Said after an end was asked for, it may be a wish to go on: the model tells. A mere goodbye is none.
@@ -249,8 +251,8 @@ pub const COMMIT_LATE_MS: f64 = 1500.0;
 pub const LONG_WORDS: usize = 30;
 /// The same while no turn runs: nothing is gained by waiting, and at 30 words the speaker sees nothing for 11 s.
 pub const LONG_WORDS_FREE: usize = 20;
-/// How many words of `rest` make a stretch that goes. Words that begin as an order wait longer: in two pieces they are
-/// talk, and the model does not do what they ask. The engine counts with the same limit.
+/// How many words of `rest` make a stretch that goes. Words that begin as an order wait longer: without the name, two
+/// pieces of it are talk, and the model does not do what they ask. The engine counts with the same limit.
 pub fn long_words(rest: &str, turn_runs: bool) -> usize {
     if turn_runs || crate::engine::begins_as_order(&normalize(rest)) { LONG_WORDS } else { LONG_WORDS_FREE }
 }
@@ -261,6 +263,9 @@ const SENTENCE_WORDS: usize = 8;
 /// So many words after Robin's name, and before it, go to the model in one piece: they may be a request.
 const NAME_WORDS: usize = 15;
 const BEFORE_NAME: usize = 8;
+/// In a sentence nothing ends, an order may be this many words long, and the name anywhere in it. What went to the model
+/// before the name was known goes again with it, and what went since the name goes again with what follows.
+const ORDER_SPAN: usize = 60;
 /// An order that stops on "the" waits this long for its last words.
 const UNFINISHED_MS: f64 = 2500.0;
 
@@ -277,6 +282,8 @@ struct Heard {
     again: Vec<String>,
     /// How many words its text had when it last stopped on "the" or "a".
     article: Option<usize>,
+    /// The order it goes on from, when that was cut because nothing ended it.
+    follows: String,
 }
 
 /// How many words of an unfinished text can go now: up to its last finished sentence, or a stretch of `long` words
@@ -308,6 +315,9 @@ pub struct Tracker {
     /// When the speaker stopped after the last of them, and after the first.
     buf_end: Option<f64>,
     buf_first_end: Option<f64>,
+    /// How many of its words the model has already, and what it is told about them.
+    buf_again: usize,
+    buf_note: Option<&'static str>,
     /// The speaker started talking again at this time (from the app's `voice` message).
     voice: Option<f64>,
     /// Words of finished talk, and words of talk handed on. The audit shows both, so lost talk is seen.
@@ -319,6 +329,8 @@ pub struct Tracker {
     left: Option<(Vec<String>, f64)>,
     /// An order whose last words may still come.
     unfinished: Option<Unfinished>,
+    /// The words of the last order, when it was long and nothing ended it, and when it closed.
+    long_order: Option<(String, f64)>,
     /// "Robin." was all that was said: until then the next words are for Robin.
     called: Option<f64>,
     /// The app heard a voice at this time, and no words of it came yet.
@@ -530,8 +542,14 @@ impl Tracker {
         let speech_end = self.buf_end.take();
         self.buf_first_end = None;
         self.voice = None;
-        self.sent_words += words;
-        Some(Piece::new(text, speech_end, false))
+        self.sent_words += words - std::mem::take(&mut self.buf_again);
+        let mut piece = Piece::new(text, speech_end, false);
+        piece.note = self.buf_note.take();
+        if piece.note.is_some() {
+            piece.maybe = true;
+            piece.may_end = phrase::asks_end(&piece.text, true);
+        }
+        Some(piece)
     }
 
     /// The current utterance ended: the rest of its text joins the buffer.
@@ -551,6 +569,7 @@ impl Tracker {
         self.called = (h.robin && calls_robin(&h.text)).then_some(now + FOLLOW_MS);
         self.heard_words += talk;
         self.robin_words += all - talk;
+        self.long_order = (all - talk >= split::ORDER_WORDS && !ends_sentence(&h.text)).then(|| (h.text.split_whitespace().skip(talk).collect::<Vec<_>>().join(" "), now));
         self.left = Some((align::left_over(&h.taken, &h.text), now)).filter(|l| !l.0.is_empty());
     }
 
@@ -569,8 +588,29 @@ impl Tracker {
         if text.is_empty() {
             return;
         }
-        h.taken = all[..from].split_whitespace().chain(text.split_whitespace()).map(normalize).collect();
+        let head: Vec<&str> = all[..from].split_whitespace().collect();
+        h.taken = head.iter().copied().chain(text.split_whitespace()).map(normalize).collect();
         h.again.clear();
+        // The sentence it goes on with went already.
+        let whole = head.iter().rposition(|w| ends_sentence(w)).map_or(0, |i| i + 1);
+        let open = &head[whole..];
+        let name = |w: &[&str]| w.iter().rposition(|x| phrase::is_name(&normalize(x)));
+        let since: Option<Vec<&str>> = match name(open) {
+            Some(i) => Some(open[i..].to_vec()),
+            None if whole == 0 && !h.follows.is_empty() => Some(h.follows.split_whitespace().chain(open.iter().copied()).collect()),
+            None => None,
+        };
+        // "Robin from support …" is a person. "Robin and …" may be one, or the order goes on.
+        let person = name(open).is_some_and(|i| open.get(i + 1) != Some(&"and")) && about_person(&open.join(" "));
+        let goes_on = since.as_ref().is_some_and(|w| w.len() < ORDER_SPAN) && !person;
+        let first: Vec<&str> = text.split_inclusive(['.', '?', '!']).next().unwrap_or("").split_whitespace().collect();
+        let again = since.is_none() && name(&first).is_some();
+        let had = match since {
+            _ if again => open[open.len().saturating_sub(ORDER_SPAN)..].to_vec(),
+            // An order cut in two is not carried out in halves. "Undo that" may have been, and twice it takes back two changes.
+            Some(w) if goes_on && self.buf.is_empty() && !adds_up(&w.join(" ")) => w,
+            _ => Vec::new(),
+        };
         // A filler alone is dropped. After other words it stays: "and" joins the sentence it continues.
         let label = self.unfinished.as_ref().is_some_and(|u| !u.guessed && wants_label(&u.piece.text)) && !norm_words(&text).iter().all(|w| phrase::is_um(w) || matches!(w.as_str(), "so" | "and" | "well"));
         if is_filler(&text) && self.buf.is_empty() && !label {
@@ -581,7 +621,16 @@ impl Tracker {
         // An order inside talk ("The gateway is slow, Robin, remove the" … ) goes marked as cut too.
         let w: Vec<&str> = text.split_whitespace().collect();
         let cut = article && words.is_none() && w.iter().rposition(|x| phrase::is_name(&normalize(x))).is_some_and(|i| removes_them(&normalize(&w[i + 1..].join(" "))));
-        self.buf.push(if cut { with_the(&text) + CUT_SHORT } else { text });
+        let text = if cut { with_the(&text) + CUT_SHORT } else { text };
+        self.buf_again += had.len();
+        if again && !had.is_empty() {
+            self.buf_note = Some(AGAIN);
+        } else if !had.is_empty() {
+            self.buf_note = Some(WHOLE);
+        } else if goes_on {
+            self.buf_note.get_or_insert(GOES_ON);
+        }
+        self.buf.push(had.iter().copied().chain([text.as_str()]).collect::<Vec<_>>().join(" "));
         self.buf_end = Some(end);
         self.buf_first_end.get_or_insert(end);
         // Words heard after the voice started: that voice is accounted for.
@@ -610,7 +659,8 @@ impl Tracker {
         if self.cur.as_ref().map(|h| h.id) != Some(t.utterance) {
             self.close_cur(now);
             let again = self.left.take().filter(|l| now - l.1 <= split::AGAIN_MS).map(|l| l.0).unwrap_or_default();
-            self.cur = Some(Heard { id: t.utterance, text: String::new(), speech_end: None, robin: false, closed: false, taken: Vec::new(), again, article: None });
+            let follows = self.long_order.take().filter(|o| now - o.1 <= split::AGAIN_MS).map(|o| o.0).unwrap_or_default();
+            self.cur = Some(Heard { id: t.utterance, text: String::new(), speech_end: None, robin: false, closed: false, taken: Vec::new(), again, article: None, follows });
         }
         let h = self.cur.as_mut().unwrap();
         if h.closed {
@@ -721,6 +771,7 @@ impl Tracker {
         let held = self.buf.last().is_some_and(|b| text.starts_with(&normalize(b)));
         if held {
             self.buf.pop();
+            (self.buf_again, self.buf_note) = (0, None);
         }
         // Nothing happened yet, so it was said once more: it runs once.
         self.unfinished.take_if(|u| says_again(text, &u.piece.text));
@@ -941,6 +992,13 @@ const NOT_REMOVED: &str = "I missed what to remove, so it is still there.";
 /// Before talk that may hold a request. The system prompt says what to do with it.
 pub const MAYBE: &str = "Heard, may hold a request to you: ";
 
+/// Before a line whose first words went as talk, because the name came after them.
+const AGAIN: &str = "The next line begins with words you got as talk before. Now they may be for you: do what they ask. Draw only what is new in them.";
+/// Before a line that says a sentence with the name in it again from the name on, now that there is more of it.
+const WHOLE: &str = "The next line begins with words you got before, with your name in them, and goes on from there. Do what it asks of you as a whole, but nothing you did already. Draw only what is new in it.";
+/// The same without the words from before, because they hold an order that must not run twice.
+const GOES_ON: &str = "The next line goes on from the last words with your name in them. Together they may ask something of you: do that now, but nothing you did already.";
+
 /// The user message for one turn. `graph_note`: the diagram, when it changed since this session was seeded.
 /// Talk goes as "Heard: …", requests to Robin as "Request: …", in the order they came. Talk with Robin's name in it is
 /// marked, as a part of it may be a request.
@@ -960,6 +1018,9 @@ pub fn turn_message(pieces: &[Piece], graph_note: Option<&Graph>, user_notes: &[
         lines.extend(next);
     };
     for p in pieces {
+        if let Some(n) = p.note {
+            talk(&mut heard, Some(format!("({n})")));
+        }
         if p.request {
             talk(&mut heard, Some(format!("Request: {}", p.text)));
         } else if p.maybe {

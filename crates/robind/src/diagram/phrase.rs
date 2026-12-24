@@ -201,7 +201,7 @@ pub fn start(w: &[String]) -> Option<String> {
 
 /// `text`, said to Robin or maybe to Robin, can end the drawing: a word for an end is in it and nothing takes it back.
 /// The model decides what was meant, and this keeps a wrong answer from ending a drawing nobody spoke of ending.
-/// `named`: only the words near the name count.
+/// `named`: only the words near the name count, or a plain end of the drawing ("you can stop drawing now") anywhere.
 pub fn asks_end(text: &str, named: bool) -> bool {
     const NEAR: usize = 12;
     const ENDS: &[&str] = &[
@@ -220,7 +220,26 @@ pub fn asks_end(text: &str, named: bool) -> bool {
         let when = w[i] == "before" && (0..i).any(ends) && !(i..w.len()).any(ends);
         near(i) && takes_back(&w[i]) && !more && !((asked || when) && (0..i).any(ends))
     };
-    (0..w.len()).any(ends) && !(0..w.len()).any(taken_back)
+    match (0..w.len()).rev().filter(|_| named).find_map(|i| Some((i, ends_drawing(&w, i)?))) {
+        Some((_, false)) => false,
+        Some((i, true)) if !near(i) => true,
+        _ => (0..w.len()).any(ends) && !(0..w.len()).any(taken_back),
+    }
+}
+
+/// The word at `i` ends the drawing with the next few words ("stop drawing", "finish the diagram", "wrap this up"):
+/// whether its clause leaves it at that ("please do not stop drawing").
+fn ends_drawing(w: &[String], i: usize) -> Option<bool> {
+    const WHAT: &[&str] = &["drawing", "diagram", "sketching", "sketch", "picture", "whiteboard"];
+    let next = &w[i + 1..w.len().min(i + 4)];
+    let ends = match w[i].as_str() {
+        "stop" | "end" | "finish" | "close" | "quit" | "exit" | "leave" | "done" => next.iter().any(|x| WHAT.contains(&x.as_str())),
+        "wrap" => next.iter().any(|x| x == "up"),
+        _ => false,
+    };
+    let joint = |x: &&String| !matches!(x.as_str(), "because" | "since" | "as" | "so" | "and");
+    let clause = w[i.saturating_sub(5)..i].iter().chain(w[i + 1..].iter().take(8).take_while(joint));
+    ends.then(|| !clause.into_iter().any(|x| takes_back(x)))
 }
 
 /// Words that end a conversation: thanks, a compliment, a goodbye.

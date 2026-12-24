@@ -19,7 +19,7 @@ pub const AGAIN_MS: f64 = 5000.0;
 /// Without a full stop: this many words after an order that is clear are talk.
 const TALK_WORDS: usize = 6;
 /// Without a full stop, an order that never became clear ends here, once it is this long.
-const ORDER_WORDS: usize = 25;
+pub(super) const ORDER_WORDS: usize = 25;
 const LONG_ORDER: usize = 30;
 /// An order inside a sentence is clear within this many words after the name.
 const INSIDE_WORDS: usize = 10;
@@ -1047,6 +1047,8 @@ mod tests {
         maybe: Vec<String>,
         /// All that was handed to the model.
         all: Vec<Piece>,
+        /// How many words of it are new, by the tracker's own count.
+        sent: usize,
         /// How often the person was asked for the name of what to remove.
         asked: usize,
         outs: Vec<Out>,
@@ -1060,11 +1062,14 @@ mod tests {
                 AppEntry::new("/System/Applications/Notes.app".into(), Some("com.apple.Notes")),
             ]));
             let names = Names { shapes: shapes.iter().map(|s| s.to_string()).collect(), others: vec![] };
-            Rig { split: Splitter::default(), engine, tracker: Tracker::new(), names, drawing: true, talk: vec![], orders: vec![], maybe: vec![], all: vec![], asked: 0, outs: vec![], most: 0 }
+            Rig { split: Splitter::default(), engine, tracker: Tracker::new(), names, drawing: true, talk: vec![], orders: vec![], maybe: vec![], all: vec![], sent: 0, asked: 0, outs: vec![], most: 0 }
         }
 
         fn pieces(&mut self, p: Vec<Piece>) {
-            for p in p {
+            // Words that a piece repeats, because the name came after them, are not talk again.
+            let words: usize = p.iter().filter(|p| !p.request).map(|p| p.words).sum();
+            let mut again = words.saturating_sub(self.tracker.sent_words - std::mem::replace(&mut self.sent, self.tracker.sent_words));
+            for mut p in p {
                 if p.no_name {
                     self.asked += 1;
                     continue;
@@ -1072,6 +1077,9 @@ mod tests {
                 self.all.push(p.clone());
                 if p.maybe {
                     self.maybe.push(p.text.clone());
+                }
+                if p.note.is_some() {
+                    p.text = p.text.split_whitespace().skip(std::mem::take(&mut again)).collect::<Vec<_>>().join(" ");
                 }
                 if p.request { self.orders.push(p.text) } else { self.talk.push(p.text) }
             }
@@ -2703,5 +2711,75 @@ mod tests {
             }
         }
         println!("words {} orders {} longest call {:.2} ms at word {}", w.join(" ").split(' ').count(), r.orders.len(), longest.0, longest.1);
+    }
+
+    /// Said word by word as speech recognition sends it, and what of it the drawing got.
+    fn said_slowly(said: &str, turn_runs: bool) -> Rig {
+        let mut r = Rig::new(&[]);
+        r.tracker.turn_runs = turn_runs;
+        let w: Vec<&str> = said.split(' ').collect();
+        for n in 1..=w.len() {
+            r.say(n as f64 * 330.0, 1, &w[..n].join(" "), false, None);
+        }
+        let end = w.len() as f64 * 330.0;
+        r.say(end + 900.0, 1, said, true, Some(end));
+        r.wait(end + 20_000.0);
+        r
+    }
+
+    #[test]
+    fn an_order_in_a_long_sentence_is_for_robin_wherever_the_name_is() {
+        let ring = "highlight the payment service and the order service";
+        let people = "the new people in the room";
+        let monday = "who have not seen any of this before and who start on monday";
+        let late = format!("it would be nice if you could for {people} {monday} {ring}");
+        for (said, order) in [
+            // the name last
+            (format!("it would be nice if you could {ring} for {people} Robin"), ring),
+            ("we talked about it for a long time and in the end the team wants you to put a cache between the gateway and the ledger because the ledger is slow when everybody orders at noon Robin".into(), "put a cache between the gateway and the ledger"),
+            (format!("it would be nice if you could {ring} for {people} {monday} with the team in the north and with the team in the south of the country because they asked us for it twice last week Robin"), ring),
+            // in the middle, with the order before it and after it
+            (format!("it would be nice if you could {ring} Robin because {people} have not seen any of this before and they start on monday"), ring),
+            (format!("so the gateway calls the ledger every night and Robin {late}"), &late),
+            // first
+            (format!("Robin {late}"), &late),
+        ] {
+            for turn_runs in [false, true] {
+                let r = said_slowly(&said, turn_runs);
+                let marked: Vec<&str> = r.all.iter().filter(|p| p.request || p.maybe).map(|p| p.text.as_str()).collect();
+                // In one line: the model does not carry out an order that comes in halves.
+                assert_eq!(marked.iter().filter(|t| t.contains(order)).count(), 1, "turn_runs={turn_runs} {:?}", r.all);
+                // What it repeats comes with a word about that, and nothing is lost.
+                let sent = crate::diagram::turn_message(&r.all, None, &[]);
+                let lines = sent.lines().filter(|l| !l.starts_with('(')).filter_map(|l| l.split_once(": ")).map(|l| l.1).collect::<Vec<_>>().join(" ");
+                let (body, once) = (said.trim_start_matches("Robin "), [r.orders.clone(), r.talk.clone()].concat().join(" "));
+                assert_eq!(once.to_lowercase(), body.to_lowercase(), "turn_runs={turn_runs} {sent}");
+                assert_eq!(sent.contains("(The next line begins with words you got "), lines.len() != body.len(), "turn_runs={turn_runs} {sent}");
+                assert_eq!((r.tracker.sent_words, r.tracker.heard_words + r.tracker.robin_words), (r.tracker.heard_words, said.split(' ').count()));
+            }
+        }
+    }
+
+    #[test]
+    fn an_end_in_a_long_sentence_counts_wherever_the_name_is() {
+        for (said, ends) in [
+            ("so I think that was everything and you can stop drawing now because we have to go on with the budget Robin", true),
+            ("Robin I think that was everything for the day from my side and from the side of the team in the north so you can stop drawing now because we have to go on with the budget", true),
+            ("so I think that was not everything and please do not stop drawing now because we have to go on with the budget Robin", false),
+        ] {
+            for turn_runs in [false, true] {
+                let r = said_slowly(said, turn_runs);
+                assert_eq!(r.all.iter().any(|p| p.may_end), ends, "turn_runs={turn_runs} {:?}", r.all);
+            }
+        }
+    }
+
+    #[test]
+    fn talk_near_the_name_stays_talk() {
+        // About a person, and a sentence of its own.
+        let r = said_slowly("Robin from support reads the log every morning and then the team in the north checks the stock and writes the order to the ledger and the ledger tells the mailer and the mailer writes to the customer", false);
+        assert_eq!(r.maybe.len(), 1, "{:?}", r.maybe);
+        let r = said_slowly("so could you put the ledger to the left of the gateway for us Robin. The web shop sends each order to the gateway and the gateway checks the stock and then it writes the order to the ledger", false);
+        assert!(r.all.len() > 2 && r.all.iter().filter(|p| p.maybe).all(|p| p.text.contains("Robin")), "{:?}", r.all);
     }
 }

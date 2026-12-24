@@ -33,8 +33,10 @@ fn may_end(turn: &str) -> bool {
     if turn.starts_with(ENDED) {
         return true;
     }
-    let (maybe, request) = (turn.strip_prefix(MAYBE), turn.strip_prefix("Request: "));
-    maybe.or(request).is_some_and(|t| asks_end(t, maybe.is_some()))
+    turn.lines().any(|l| {
+        let (maybe, request) = (l.strip_prefix(MAYBE), l.strip_prefix("Request: "));
+        maybe.or(request).is_some_and(|t| asks_end(t, maybe.is_some()))
+    })
 }
 
 /// What failed, or empty when the case passed.

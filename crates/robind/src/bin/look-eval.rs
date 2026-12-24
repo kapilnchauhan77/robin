@@ -16,7 +16,7 @@ async fn main() {
     let cases: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(get("--cases").expect("--cases")).unwrap()).unwrap();
     let slack = get("--slack").and_then(|s| s.parse().ok()).unwrap_or(6.0f64);
     // ROBIN_BRAIN=claude measures a Claude model; the default measures the Codex model (ROBIN_CODEX_MODEL).
-    let brain = Brain::from_env();
+    let brain = Brain::from_env(robind::settings::without_file().brain.value);
     let (mut hits, mut firsts, mut totals) = (0, vec![], vec![]);
     for c in &cases {
         let img = std::fs::read(c["image"].as_str().unwrap()).unwrap();

@@ -235,6 +235,14 @@ impl Offers {
         self.finish(now, outcome, mem)
     }
 
+    /// The user erases what Robin keeps: the card goes and ends as expired.
+    pub fn end_card(&mut self, now: f64, mem: &Memory) -> Vec<Out> {
+        let Some(c) = &self.card else { return vec![] };
+        let mut out = vec![Out::Send(Outgoing::DismissChoice { id: c.id.clone() })];
+        out.extend(self.finish(now, Outcome::Expired, mem));
+        out
+    }
+
     /// Another `choice_card` (an approval) took the card's place before the user answered it.
     pub fn replaced(&mut self, now: f64, mem: &Memory) -> Vec<Out> {
         self.finish(now, Outcome::Expired, mem)
@@ -426,6 +434,21 @@ mod tests {
         let o = of.replaced(NINE + 100.0, &m);
         assert!(o.iter().any(|x| matches!(x, Out::Audit(v) if v["outcome"] == "expired")));
         assert!(of.on_choice(NINE + 200.0, &id, true, false, &m).is_empty(), "a late answer does nothing");
+    }
+
+    #[test]
+    fn erasing_the_activity_takes_the_card_away_and_offers_it_no_more() {
+        let d = tempfile::tempdir().unwrap();
+        let m = mem(&d);
+        let r = rules("## When\n- at 09:01, open the standup doc\n");
+        let mut of = offers();
+        of.tick(NINE, &r, &m, false);
+        let (id, _) = card(&of.tick(NINE + 60_000.0, &r, &m, false)).unwrap();
+        let o = of.end_card(NINE + 61_000.0, &m);
+        assert!(o.contains(&Out::Send(Outgoing::DismissChoice { id })));
+        assert!(o.iter().any(|x| matches!(x, Out::Audit(v) if v["outcome"] == "expired")));
+        assert_eq!(of.held(), 0, "a clock time is held only when a task takes its card");
+        assert!(of.end_card(NINE + 62_000.0, &m).is_empty());
     }
 
     #[test]

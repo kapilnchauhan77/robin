@@ -26,10 +26,10 @@ Times are `t…` fields: Unix epoch milliseconds as a float (sub-millisecond pre
 | `act_result` | `id` (the `act` id), `ok` (bool), `error` (string or null), `t_done` (float), `data` (any JSON, optional) | a task action finished. `data` is a skill's result: it goes to the model for the next step only and is never logged |
 | `user_input` | `kind` (`pointer` after 30 points of travel, `click`, `scroll`, `key`, or `esc`), `key` (string, optional: `"esc"` for Esc, `"undo"` for Cmd-Z, which is never throttled), `t` (float) | the user used the pointer or keyboard, not through Robin (Robin's own events carry a source marker and are not reported). Of keys typed into Robin's own answer field only Esc is reported. Pauses a running task. Esc twice within 1 s stops it |
 | `choice` | `id` (the `choice_card` id), `ok` (bool), `option` (int, optional), `text` (string, optional), `why` (string, optional) | the answer to a `choice_card`: the yes button or Enter (`true`), the no button or Esc (`false`), or option button `i` of a question card (`ok: true, option: i`). No answer before `ttl_ms` counts as no, sent with `why: "timeout"`; a newer card replacing it answers no with `why: "replaced"` (for a task's OK or question card this ends the task, HANDS.md). A lesson card's typed answer comes as `ok: true, text` (at most 2000 characters, never logged by either side) |
-| `ambient` | `on` (bool) | the "Ambient help" menu toggle (P5), sent at every connect and on change. Default off. Off clears what robind heard and read for ambient help at once and aborts an answer job in flight. A daemon without it ignores it |
+| `ambient` | `on` (bool) | turns ambient help (P5) on or off without the settings file. For tests: the app writes `ambient_help` to settings.json instead (Settings, below). Off clears what robind heard and read for ambient help at once and aborts an answer job in flight. A daemon without it ignores it |
 | `dropped` | `kind` (`files` or `text`), `paths` (list of at most 20 absolute paths that exist, for `files`), `text` (at most 20000 characters, for `text`), `t` (float) | the user dropped files or text on the presence mark (P6 drag-in). It becomes the subject of the next request ("Robin, summarise this"). The app reads no file contents and logs only the kind and the count. A daemon without P6 ignores it |
 | `spoke` | `id` (from `speak`), `ok` (bool, false when stopped or failed) | the app finished speaking `speak{id}` (C4). An explain tour shows its question after it (or after 2 s plus 70 ms per character) |
-| `notification` | `app` (string, "" when the banner does not name its app reliably), `title` (string), `body` (string, at most 1000 characters), `t` (float) | a Notification Center banner the app read through Accessibility (P5 notification summary), once per banner, never Robin's own. robind keeps it in RAM only and drops apps in `## Ignore apps`. An `app` of "" is kept as "unknown". The app logs only a count. A daemon without it ignores it |
+| `notification` | `app` (string, "" when the banner does not name its app reliably), `title` (string), `body` (string, at most 1000 characters), `t` (float) | a Notification Center banner the app read through Accessibility (P5 notification summary), once per banner, never Robin's own. robind keeps it in RAM only and drops apps in `## Ignore apps`. An `app` of "" is dropped when that list has an app, since it may be one of them, else kept as "unknown". The app logs only a count. Dropped while `notification_summaries` is off. A daemon without it ignores it |
 | `spoke` | `id` (the `speak` id), `ok` (bool) | an utterance was said to its end (`true`), or was stopped before it (`false`: `speak_stop`, a new connection to robind, or the speech engine cancelled it). Sent once per id, in queue order. An empty text, and any text in a test audio run (`--audio-file`, where nothing is said aloud), is answered `true` at once. A daemon without voice never sends `speak` |
 
 ## Daemon → app
@@ -68,6 +68,97 @@ Action kinds in v1:
 
 `elements`: at most 200 controls of the frontmost app's focused window that are visible on the captured display, actionable roles first (buttons, text fields and areas, search fields, checkboxes, radios, pop-ups, menu items, links, tabs, rows and cells, sliders, then static text). Each: `id` (`e1`…), `role` (AX role; a secure field is `AXSecureTextField`), `label` (title, description, placeholder, help, or the first child text, at most 80 chars; for static text its text), `value` (text fields only, at most 200 chars, never for secure fields), `frame` `{x,y,w,h}` (global points, top-left origin, the ink's space), `enabled`, `focused`, `secure` (true only for secure fields), `selected` (only when true: a selected row or cell, such as the open chat in a sidebar). `snapshot`: an id for this list. Ids are valid until the next `ax: true` capture replaces them. The walk has a 150 ms budget and depth 14, so a big window may be cut. `ax_error: "denied"` when Accessibility is not allowed (then `elements` is empty). A task then ends (`why` `ax_denied`) with a plain card naming System Settings > Privacy & Security > Accessibility, and nothing goes to the model. Electron and Chromium apps get `AXManualAccessibility` and `AXEnhancedUserInterface` set at the first walk. Their tree may fill in only after that first walk.
 
+## Settings
+
+`~/Robin/settings.json` holds the settings of Robin's window ([example](settings.example.json)): UTF-8, one JSON object, at most 64 KiB. Only the app writes it. robind reads it at start, on `settings_reload` and within 2 s of an edit by hand. `ROBIN_SETTINGS` names another file (tests). A robind with its own `--socket` reads no settings file without it.
+
+| Key | JSON type | Default | Takes effect |
+|---|---|---|---|
+| `brain` | `"codex"` or `"claude"` | `"codex"` | after robind restarts. `ROBIN_BRAIN` wins over it |
+| `speak_answers` | bool | `true` | at once |
+| `voice` | string (an `AVSpeechSynthesisVoice` identifier, at most 200 characters) or null (the best installed voice) | `null` | next sentence, in the app |
+| `ambient_help` | bool | `false` | at once |
+| `notification_summaries` | bool | `false` | at once |
+| `remember_people` | bool | `true` | at once |
+
+The environment variable wins over the file, and the file over the default. A blank variable does not count. A bad value costs only its own key: it uses the default and reports a `problem`. robind ignores unknown keys. A file that can't be read or parsed changes nothing while robind runs. At start every key then uses its default.
+
+`id` is an integer the app chooses, from 1 upwards, unique in one connection. A string is at most 200 characters and a list at most 200 entries unless stated: the sender cuts them. Nobody logs a value, a rule, a name or a file's text.
+
+App to daemon:
+
+| type | fields | meaning |
+|---|---|---|
+| `settings_watch` | `id`, `on` (bool) | `true`: answer with `settings_state` at once, check both sign-ins unless the last check is under 10 s old, and send `settings_state` again after each change until `false` or the connection ends. `false`: stop, no answer |
+| `settings_reload` | `id` | read settings.json, rules.md, me.md and mcp.json now, apply them, then answer with `settings_state` |
+| `rule_check` | `id`, `text` | what robind makes of one rule line. Answered with `rule_checked` |
+| `ai_sign_in` | `id`, `ai` (`codex` or `claude`) | run that AI's own sign-in. Answered with `settings_done` when it ends. It stops when the connection ends |
+| `ai_sign_in_cancel` | `id` | end the running sign-in, whose own `settings_done` says `cancelled`. Answered with `ok: true`, also when nothing was running |
+| `people_list` | `id` | answered with `people_names` |
+| `people_forget` | `id`, `name` | forget one person for good, as "Robin, forget Jonas" does. Answered with `settings_done` |
+| `people_clear` | `id` | remove every name Robin has seen. They are not added to `forgotten.json`, so a name can return. Answered with `settings_done` |
+| `activity_erase` | `id` | empty the timeline, facts, suggestions and lesson progress. Answered with `settings_done` |
+
+Daemon to app:
+
+| type | fields | meaning |
+|---|---|---|
+| `settings_state` | below | sent on every connect, as an answer, and while watched after a change, at most once per second |
+| `settings_set` | `key`, `value` | a voice command changed a setting (only `speak_answers`: "Robin, quiet", "Robin, speak"). robind has applied it already. The app writes the key and sends `settings_reload` |
+| `rule_checked` | `id`, `words` (strings), `app` (string or null) | the words of the line that count, and its app. With no `words` the rule can never match |
+| `people_names` | `id`, `names` (sorted, at most 500), `more` (int, names left out) | an answer |
+| `settings_done` | `id`, `ok` (bool), `code` (string or null) | an answer. `code` is null when `ok` is true, else `off` (that store is off or not open), `busy` (another sign-in runs), `not_installed`, `not_signed_in` (the sign-in ended without an account), `cancelled`, `timeout` (300 s), `not_found` (no such name) or `io` (a file or database write failed) |
+
+`settings_state`. Every field is always present ([an example](../crates/robind/tests/fixtures/settings_state.json)). When the message would pass 1 MiB, the lists are cut.
+
+| field | type | meaning |
+|---|---|---|
+| `v` | int | `1` |
+| `reply_to` | int or null | the `id` this answers |
+| `settings_file` | FileState | |
+| `settings` | object | the six keys, each `{"value", "source", "problem"}`. `source`: `env`, `file` or `default`. `problem`: null, `type` (wrong JSON type, also `null` for any key but `voice`) or `value` (not allowed). It tells the file's fault also when the environment sets the key |
+| `restart_needed` | array | `brain`: the picked AI is not the one robind started with. `connectors`: mcp.json changed since robind started |
+| `lessons_silent` | bool | teach.md says `voice: off`, which also silences job news and explanations |
+| `ai.answering` | string | `codex`, `claude` or `none`: the AI the next question goes to |
+| `ai.codex.state`, `ai.claude.state` | string | below |
+| `connectors` | object | `state` (as in FileState, without `not_text` and `too_big`), `skipped` (entries without a `command`), `servers`: `{"name", "state", "tools"}` with state `not_started`, `ok` or `failed`. Never a command, argument, address or environment value |
+| `rules.file` | FileState | |
+| `rules.never`, `rules.ask_first` | array | `{"text", "words", "app"}` in file order |
+| `rules.ignore_apps` | array | names |
+| `rules.quiet` | array | `{"text", "start", "end"}`, minutes after midnight. `end` may be 1440 |
+| `rules.quiet_now` | bool | |
+| `rules.unread_quiet`, `rules.unread_when` | int | lines robind can't follow |
+| `me` | object | `file` (FileState), `bytes` (of the trimmed text), `limit` (16384) |
+| `work` | object | `busy` (a task, question, lesson or guide runs), `jobs`: `{"label", "started_ms", "eta_ms"}`, both times since 1970 |
+| `people` | object | `state`: `on`, `off` or `damaged` (forgotten.json can't be read), and `count` |
+| `activity` | object | `state`: `on`, `keychain` (no key from the Keychain), `damaged` or `off` (this robind keeps none), then `app_switches`, `facts` and `lesson_concepts` |
+
+FileState:
+
+| field | values |
+|---|---|
+| `state` | `ok`, `missing`, `unreadable` (no permission, a link to nothing, any read error), `not_text` (not UTF-8), `not_json` (settings and connectors only), `too_big` (settings only) |
+| `in_use` | `file`: this version. `older`: a version read earlier. `none`: nothing from the file |
+| `rev` | of the version in use: the first 16 characters of the lower-case hex SHA-256 of the file's bytes, `""` for none |
+
+AI state, the first that fits:
+
+| state | meaning |
+|---|---|
+| `not_installed` | robind finds no `codex` or `claude` |
+| `signing_in` | a sign-in started here is running |
+| `checking` | no result yet |
+| `signed_out` | |
+| `api_key` | signed in with an API key, which Robin refuses |
+| `out_of_sync` | Robin's copy of the Codex sign-in is a real file (`codex_auth_split`) |
+| `limit` | the last request hit the usage limit |
+| `offline` | the last request found no network |
+| `failed` | the last request failed in another way |
+| `unknown` | the check timed out or gave text robind does not know |
+| `ready` | signed in, and the last request, if any, worked |
+
+Each action writes one audit record: `{"kind": "settings", "event": "reload", "ok": true}`, with event `reload`, `sign_in`, `people_clear`, `people_forget` or `activity_erase`. `settings_state`, `people_names` and `rule_checked` are never written there.
+
 ## Daemon rules (v1)
 
 - **Attention.** An utterance is for Robin when "Robin" (or "Robyn", a spelling the recogniser produces for the name), "hey Robin" or "OK Robin" (case and punctuation ignored, inside one sentence) comes at the start of the utterance or at the start of its last sentence. Nothing else counts: "Okay. Robin said open Music. Later." is ignored. An utterance that is only the wake word ("Robin.", "Hey Robin") opens the follow-up window. The follow-up window also opens after an utterance that was for Robin and ran a command, and lasts 8 s. In the window an utterance needs no wake word ("Robin." then "stop drawing" works, and the drawing does not hear it as talk), but only low-risk actions (`open_app`, `open_url`) run, and only on the final text. A question about the screen also counts there without the wake word when it is a pointing question ("where is…", "what's this") or a clear reading request ("read the…", "summarize…", "what's the last message"), not while another question runs and not while drawing; it does not keep the window open. After Robin answers a question about the screen (an answer card, not an error), a conversation is open for 20 s (each answer opens it again, up to three answers in a row without the wake word): a question ("how do I turn it off", "and which one is the volume?") or a low-risk command counts without the wake word. Statements, questions to a person ("are you coming?", "what do you think") and requests to a person ("tell him…", "help me…") do not. A sentence that starts with "no", "actually", "more" and the like counts only when it is at most three words, points at something ("the one on the left") or goes on with a question, so "no, I'll do that tomorrow" does not. "Robin, thanks" or "Robin, clear" ends it. A request after the thanks still runs ("Robin, never mind, open Notes"). After a bare "Robin.", any phrase of two words or more is for Robin and goes to Look if it is not a command. This covers one utterance: once it is closed, the ordinary follow-up window applies. A medium-risk action (`quit_app`) always needs the wake word in its own utterance. Everything else is ignored: it is counted, never stored. Transcript messages with an utterance id lower than the highest seen are dropped. Talk about Robin is not for Robin: when the words after the wake word start with a past-tense verb (said, says, started, stopped, was, did, told, went, made, asked, added and similar) or a describing word (keeps, can't, isn't, needs, will, "is" not followed by there/it/this/that…) followed by more words, the utterance is room talk ("Robin said the API is slow", "Robin started drawing the new flow yesterday"), even in a follow-up window. It runs nothing, shows nothing, and while drawing it is talk for the drawing. The words did, was, were, had, can't, isn't, doesn't, didn't and won't are a question to Robin instead when a comma follows the name or the sentence ends with "?" ("Robin, did I miss anything?") and not with a tag ("Robin was great today, wasn't he?"). The exact misheard commands below still count.
@@ -103,7 +194,7 @@ docs/HANDS.md section 1 is the contract. What robind does:
 - **Speech.** Each step sets the presence label (`acting`, at most 40 chars): "Pressing Send…", "Typing…", "Opening Notes…", "Scrolling…". The final `say` is the card. A task that ends shows `done` (or `error` "Couldn’t finish"), then `idle` after 1.2 s.
 - **Audit.** `{t, kind:"task", id, steps, ended:"done|failed|stopped|timeout", why, tier_max:"fast|strong", approvals, pauses, asks, ms:{total, first_action}}` (`pauses`: times user input paused the task, `asks`: questions asked) and one `{t, kind:"act", task, step, action, ok, ms}` per action. `why` is a code: `done`, `gave_up`, `model`, `no_model`, `loop`, `limit`, `time`, `secure_field`, `denied`, `approval_timeout`, `no_answer`, `user`, `skipped` (a demo step), `esc`, `replaced`, `covered` (another card took the place of its OK or question card), `paused_too_long`, `disconnected`, `rule`, `ignored_app`, `ax_denied`, or a capture error. An `act` record has `"unknown": true` when the app could not tell whether the action happened (an error starting "the browser did not answer: it may"): the planner sees that step as "outcome unknown", never as failed, and is told not to repeat it before checking the screen. A connector call still running when its task ends is aborted and recorded as `{kind:"act", action:"tool", ok:false, cancelled:true}`. No goal, labels, text, keys, URLs, values or results. The log line for each `act` has its id and kind only.
 - **Connectors (P4).** Only with `~/Robin/mcp.json`. The tools are listed on the first wake word and shown to the planner. A `tool` call runs in robind with no `act` message. Its result goes to the next plan only, cut to 8 KB. Its declared risk follows the skill rule above. After a tool result, after a skill that returned `data` (mail, a page, calendar notes), and for a task given dropped text, any `set_value`, `type`, `open_url`, or skill or tool call with arguments needs the OK, whatever its `src`. The audit `act` record says `tool`, never the server, name, arguments or result.
-- **rules.md and me.md (P6).** Both are re-read within 2 s of a change. A `## Never` line that matches an action ends the task (`why` `rule`). An `## Ask first` line turns an action that needs no OK into one that does. Neither ever removes an OK. When the front app (from `front_app` or the screen) is in `## Ignore apps`, Look does not capture and Hands does not start or plan (`why` `ignored_app`), and a plain card says so. An ignored app that is only visible beside or behind the front one is left out of every screenshot (`capture_screen` `exclude`). Such an app coming to the front ends a running task the same way, and the front app is checked again right before each `act` (after an OK too), so an ignored app never gets an action. An ignored app is never written to the timeline and never fires `app_opened`. The words a `## Never` or `## Ask first` line is matched against are the action and its target, its risk class (`send`, `delete`, `pay` from the target's label, or a confirm button's window title, or `cmd+return` / `cmd+delete`; `write` for typing; a skill's or tool's declared risk), the front app and the window title. So `## Never - send email` stops pressing Send, or `cmd+return`, in a Mail window titled "Re: Q3". `me.md` goes into each Hands plan and Look question.
+- **rules.md and me.md (P6).** Both are re-read within 2 s of a change. A `## Never` line that matches an action ends the task (`why` `rule`). An `## Ask first` line turns an action that needs no OK into one that does. A line that ends with `in` and an app's name in backticks (``- send in `Mail` ``) counts only while that app is in front. Neither ever removes an OK. When the front app (from `front_app` or the screen) is in `## Ignore apps`, Look does not capture and Hands does not start or plan (`why` `ignored_app`), and a plain card says so. An ignored app that is only visible beside or behind the front one is left out of every screenshot (`capture_screen` `exclude`). Such an app coming to the front ends a running task the same way, and the front app is checked again right before each `act` (after an OK too), so an ignored app never gets an action. An ignored app is never written to the timeline and never fires `app_opened`. The words a `## Never` or `## Ask first` line is matched against are the action and its target, its risk class (`send`, `delete`, `pay` from the target's label, or a confirm button's window title, or `cmd+return` / `cmd+delete`; `write` for typing; a skill's or tool's declared risk), the front app and the window title. So `## Never - send email` stops pressing Send, or `cmd+return`, in a Mail window titled "Re: Q3". `me.md` goes into each Hands plan and Look question.
 - **Suggestions (P5).** With memory open, `front_app` changes and `## When` clock times (checked every 30 s) fire triggers. An app fires only when it was away from the front for 30 minutes. The top suggestion shows as `choice_card{id:"p…", yes:"Accept", no:"Dismiss", ttl_ms:30000, keys:false}` (Enter and Esc stay with the user's app), never while a task or question runs, and one that starts ends the card as expired. A clock rule due meanwhile is held too, as is one whose card was ended that way. A trigger that fires in quiet hours is held (at most 16, each for 2 hours) and, on the first 30 s tick after they end with no task, question or card up, the best one is offered once. Held clock rules left over follow one at a time, other triggers left over are dropped. Accept starts its action as a task. `choice{ok:false}` before the end is a dismissal, at the end or with no answer it is expired, and a card that replaces it also counts as expired. Each card ends with `{kind:"suggestion", trigger, outcome}`.
 - **Notification summary (P5).** docs/HANDS.md section 4.2. `notification` messages go to a RAM-only buffer (24 h, 200). New ones are batched (60 s, 5 items or 30 s of user idle; while the user is away or in quiet hours only at 20 items) into one decision job. A summary card is `choice_card{id:"n…", yes:"Got it", no:"Dismiss", ttl_ms:30000, keys:false}`, shown only for `now` or `today` items, never while a task, question or other card (a suggestion, ambient help, a demo's Run card) is up, held in quiet hours and until the user has used the Mac in the last 2 minutes, at most one per 10 minutes. One that expires with no `user_input` since it showed is shown once more at the next input. Another card replacing it ends it as expired. "Robin, what did I miss?" answers with a `card`, after `presence{acting, "Checking your notifications…"}` when a decision is needed. "Robin, do it" or "Robin, reply to her" within 60 s of a summary (always with the wake word) starts a Hands task with the notification as untrusted content, unless a task waits for an OK (then "do it" approves). That task is fully untrusted: every action but focus, scroll and wait waits for the OK.
 - **Running user monitor (P5).** docs/HANDS.md section 4.3. With Ambient help on, ambient's glances, `front_app`, `user_input` counts (and `key:"undo"`) and room talk feed a RAM-only picture of the user's task. A stuck signal can show `choice_card{id:"mon…", yes:"Show me", no:"Dismiss", ttl_ms:30000, keys:false}` and an `ink` box on the named element. "Robin, what next?" sends `capture_screen{ax:true, ax_only:true}` with a `mon…` id and answers with a `choice_card` (keys on), or a `card` while a task runs. The mark says "Looking…" until then. Show me starts an untrusted Hands task.

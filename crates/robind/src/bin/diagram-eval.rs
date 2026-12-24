@@ -96,7 +96,7 @@ async fn main() {
     let only = get("--only");
     let cases: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(get("--cases").expect("--cases")).unwrap()).unwrap();
     let claude = find_claude().expect("claude CLI not found");
-    let codex = (get("--brain").as_deref() == Some("codex")).then(|| Brain::from_env().codex().expect("codex not found"));
+    let codex = (get("--brain").as_deref() == Some("codex")).then(|| Brain::from_env(robind::settings::Ai::Codex).codex().expect("codex not found"));
     let model = codex.as_ref().map_or(model, |c| c.model().to_string());
     for _ in 0..100 {
         if codex.as_ref().is_none_or(|c| c.is_up()) {

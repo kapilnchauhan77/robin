@@ -1071,6 +1071,20 @@ pub fn answer(h: &History, c: Option<&Contacts>, said: &str) -> (String, usize) 
     h.card(said, c.and_then(|c| c.last_talked(&names, shown)))
 }
 
+/// "Forget X" for a name from the settings window's list: every name to forget (normalised), or the
+/// `settings_done.code`. A name that is in the list is meant as it stands, also when the graph knows several people by it.
+pub fn forget_names(h: Option<&History>, c: &Contacts, name: &str) -> Result<Vec<String>, &'static str> {
+    if forgotten_damaged(c.dir()).is_some() {
+        return Err("io");
+    }
+    let exact = vec![normalize(name)];
+    match forget_ask(h, Some(c), name) {
+        Ok((_, names, _)) => Ok(names),
+        Err(_) if c.stored(&exact).is_some() => Ok(exact),
+        Err(_) => Err("not_found"),
+    }
+}
+
 /// "Forget X" before its click-only card: the name it shows, every name to forget (normalised) and the card's text. Err
 /// is the answer when nothing is known by that name, several names fit, or the forgotten names cannot be read.
 pub fn forget_ask(h: Option<&History>, c: Option<&Contacts>, said: &str) -> Result<(String, Vec<String>, String), String> {
@@ -1365,7 +1379,7 @@ mod tests {
         // Contacts reads the same list.
         let mut c = Contacts::open(dir.clone());
         c.set_known(vec!["nikhil sen".into(), "zara khan".into()]);
-        assert!(c.names().contains(&"zara khan".to_string()) && !c.names().contains(&"nikhil sen".to_string()));
+        assert!(c.known_names().contains(&"zara khan".to_string()) && !c.known_names().contains(&"nikhil sen".to_string()));
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(fs::metadata(dir.join("forgotten.json")).unwrap().permissions().mode() & 0o777, 0o600);
         // An eval run has no history.
@@ -1483,6 +1497,8 @@ mod tests {
             let mut c = Contacts::open(d.path().join("c"));
             c.record(0.0, &chat("Nikhil", "WhatsApp")).unwrap();
             assert_eq!(forget_ask(Some(&h), Some(&c), "Nikhil").unwrap_err(), which);
+            // Picked in the list of names it is that chat, and nobody of the graph.
+            assert_eq!(forget_names(Some(&h), &c, "Nikhil"), Ok(vec!["nikhil".into()]));
             assert!(answer(&h, None, "Stripe").0.starts_with("Stripe Inc (Organisation)"));
         }
         // Forgetting one of them leaves the other, now and at the next refresh.

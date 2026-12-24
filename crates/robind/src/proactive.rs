@@ -7,7 +7,7 @@
 //! Scores are tracked per suggestion key (`<trigger pattern key>|<offer id>`): a dismissal halves the score,
 //! an acceptance doubles it back up to 1.0, and a learned suggestion whose score is below [`MIN_SCORE`] is held back.
 use crate::memory::{detail_hash, Outcome, SuggestionRec, TimelineRow};
-use crate::rules::{in_window, parse_clock, Minutes, Rules};
+use crate::rules::{parse_clock, Minutes, Rules};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -184,8 +184,7 @@ pub fn local_offset_secs(t: i64) -> i32 {
 
 /// Quiet hours hold every card.
 pub fn in_quiet_hours(rules: &Rules, now: i64, tz_offset: i32) -> bool {
-    let m = local_minutes(now, tz_offset);
-    rules.quiet.iter().any(|&(s, e)| in_window(s, e, m))
+    rules.is_quiet(local_minutes(now, tz_offset))
 }
 
 /// Calendar events `(id, start)` starting within the lead time that have not fired yet.

@@ -6,6 +6,7 @@
 //! item other than a message or reasoning is interrupted and fails. Server requests (approvals, tool calls) are refused.
 //! Nothing content-bearing is logged: errors are short codes.
 use crate::agents::Group;
+use crate::sign_in::RunEnv;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -179,6 +180,22 @@ pub fn link_auth(link: &Path, target: &Path) -> Result<(), String> {
     std::os::unix::fs::symlink(target, link).map_err(|_| "codex_home".to_string())
 }
 
+/// The PATH `codex` gets. It is a node script: node is next to it or in the usual places, even under a login item's bare
+/// PATH.
+fn codex_path(bin: &Path) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let dir = bin.parent().map(|d| d.display().to_string()).unwrap_or_default();
+    format!("{dir}:/opt/homebrew/bin:/usr/local/bin:{home}/.local/bin:/usr/bin:/bin")
+}
+
+/// What `codex login` and `codex login status` get: the app-server's PATH and variables ([`launcher`]), but the user's
+/// own Codex home, because their sign-in is there.
+pub fn account_env(bin: &Path) -> RunEnv {
+    const KEEP: &[&str] = &["HOME", "PATH", "CODEX_HOME", "LANG", "TMPDIR"];
+    let remove = std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()).filter(|k| !KEEP.contains(&k.as_str())).collect();
+    RunEnv { path: codex_path(bin).into(), remove }
+}
+
 type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 type Reader = Box<dyn AsyncRead + Send + Unpin>;
 /// Starts one app-server: its stdin, its stdout, and the process (None for the fake in tests). Errors are codes.
@@ -190,13 +207,11 @@ pub fn launcher(bin: PathBuf, home: PathBuf) -> Launch {
     Arc::new(move || {
         link_auth(&home.join("auth.json"), &user_auth())?;
         let user_home = std::env::var("HOME").unwrap_or_default();
-        let bin_dir = bin.parent().map(|d| d.display().to_string()).unwrap_or_default();
         let mut cmd = Command::new(&bin);
-        // `codex` is a node script: node is next to it or in the usual places, even under a login item's bare PATH.
         cmd.arg("app-server")
             .env_clear()
             .env("HOME", &user_home)
-            .env("PATH", format!("{bin_dir}:/opt/homebrew/bin:/usr/local/bin:{user_home}/.local/bin:/usr/bin:/bin"))
+            .env("PATH", codex_path(&bin))
             .env("CODEX_HOME", &home)
             .env("LANG", std::env::var("LANG").unwrap_or_else(|_| "en_US.UTF-8".into()))
             .env("TMPDIR", std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into()))
@@ -584,8 +599,34 @@ impl Codex {
         self.st().conn = None;
     }
 
+    /// The user signed in: the pause and the backoff end, and a new app-server starts, because the running one may have
+    /// the old account. The launch checks Robin's link to the sign-in again ([`link_auth`]).
+    pub fn signed_in(&self) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            {
+                // A start from before the sign-in may still be running: what it says comes first.
+                let _g = me.inner.starting.lock().await;
+                let mut st = me.st();
+                st.conn = None;
+                st.fails = 0;
+                st.retry_at = None;
+                st.paused_until = None;
+                st.last_err.clear();
+            }
+            me.warm();
+        });
+    }
+
     fn paused(&self) -> bool {
         self.st().paused_until.is_some_and(|t| Instant::now() < t)
+    }
+
+    /// Why there is no running app-server: the code of the failed start, the death or the turn that paused it. None while
+    /// it runs or first starts.
+    pub fn fault(&self) -> Option<String> {
+        let up = self.is_up();
+        Some(self.st().last_err.clone()).filter(|e| !up && !e.is_empty())
     }
 
     /// True once per run, when Codex cannot start because Robin's sign-in split from the user's ([`link_auth`]).
@@ -1142,6 +1183,36 @@ mod tests {
         assert_eq!(c.launches(), 1);
     }
 
+    #[tokio::test]
+    async fn a_sign_in_ends_the_pause_and_starts_a_new_app_server() {
+        let f = Fake::new();
+        // A pause of more than a minute: only the sign-in can end it here.
+        let c = Codex::with_backoff(f.launch(), PathBuf::from("/tmp"), DEFAULT_MODEL, DEFAULT_EFFORT, Duration::from_secs(60));
+        let mut t = c.thread("s", "low").await.unwrap();
+        assert_eq!(ask(&mut t, "unauth").await.unwrap_err(), "codex_signed_out");
+        assert_eq!(c.fault().as_deref(), Some("codex_signed_out"));
+        c.signed_in();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !c.is_up() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("up without a question");
+        assert_eq!((c.launches(), c.fault()), (2, None));
+        let mut t = c.thread("s", "low").await.unwrap();
+        assert_eq!(ask(&mut t, "hi").await.unwrap(), "re:hi");
+        // One that runs is replaced too: it may have the old account.
+        c.signed_in();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while c.launches() < 3 || !c.is_up() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a new one");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_turn_without_text_gives_up_in_time_for_claude_and_the_next_question_skips_codex() {
         for (effort, wait) in [("low", FIRST_TEXT_WAIT), ("medium", FIRST_TEXT_WAIT_MORE)] {
@@ -1282,6 +1353,40 @@ mod tests {
         std::fs::write(dir.join("auth.json"), "{}").unwrap();
         assert_eq!(ready_home(&home, &auth).unwrap_err(), "codex_auth_split");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Every way a sign-in can write the user's file: Robin reads the new one, and the next launch changes nothing.
+    #[test]
+    fn a_new_sign_in_is_seen_through_robins_link() {
+        let d = scratch("relogin");
+        let (link, target) = (d.join("auth.json"), d.join("user-auth.json"));
+        std::fs::write(&target, "old").unwrap();
+        link_auth(&link, &target).unwrap();
+        let in_place = || std::fs::write(&target, "in place").unwrap();
+        let renamed = || {
+            std::fs::write(d.join("tmp"), "renamed").unwrap();
+            std::fs::rename(d.join("tmp"), &target).unwrap();
+        };
+        let removed_first = || {
+            std::fs::remove_file(&target).unwrap();
+            std::fs::write(&target, "removed first").unwrap();
+        };
+        for (sign_in, text) in [(&in_place as &dyn Fn(), "in place"), (&renamed, "renamed"), (&removed_first, "removed first")] {
+            sign_in();
+            assert_eq!(std::fs::read_to_string(&link).unwrap(), text);
+            assert_eq!(link_auth(&link, &target), Ok(()));
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The account is asked with what the app-server gets, except for the user's own Codex home.
+    #[test]
+    fn the_account_check_gets_none_of_the_shells_other_variables() {
+        let env = account_env(Path::new("/opt/tools/bin/codex"));
+        assert!(env.path.to_str().unwrap().starts_with("/opt/tools/bin:"), "node is next to codex");
+        // Cargo sets this one for every test.
+        assert!(env.remove.iter().any(|k| k == "CARGO_MANIFEST_DIR"));
+        assert!(!env.remove.iter().any(|k| ["HOME", "PATH", "CODEX_HOME", "LANG", "TMPDIR"].contains(&k.as_str())));
     }
 
     #[test]

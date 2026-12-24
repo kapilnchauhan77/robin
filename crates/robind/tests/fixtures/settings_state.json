@@ -1,0 +1,47 @@
+{
+  "type": "settings_state",
+  "v": 1,
+  "reply_to": 7,
+  "settings_file": { "state": "ok", "in_use": "file", "rev": "0f1e2d3c4b5a6978" },
+  "settings": {
+    "brain": { "value": "codex", "source": "file", "problem": null },
+    "speak_answers": { "value": true, "source": "default", "problem": null },
+    "voice": { "value": null, "source": "default", "problem": null },
+    "ambient_help": { "value": false, "source": "default", "problem": "type" },
+    "notification_summaries": { "value": true, "source": "file", "problem": null },
+    "remember_people": { "value": true, "source": "default", "problem": null }
+  },
+  "restart_needed": ["connectors"],
+  "lessons_silent": false,
+  "ai": {
+    "answering": "claude",
+    "codex": { "state": "limit" },
+    "claude": { "state": "ready" }
+  },
+  "connectors": {
+    "state": "ok",
+    "skipped": 1,
+    "servers": [
+      { "name": "calendar", "state": "ok", "tools": 6 },
+      { "name": "tickets", "state": "failed", "tools": 0 },
+      { "name": "wiki", "state": "not_started", "tools": 0 }
+    ]
+  },
+  "rules": {
+    "file": { "state": "ok", "in_use": "file", "rev": "8899aabbccddeeff" },
+    "never": [
+      { "text": "send in `Mail`", "words": ["send"], "app": "Mail" },
+      { "text": "send money", "words": ["send", "money"], "app": null }
+    ],
+    "ask_first": [{ "text": "post on Slack", "words": ["post", "slack"], "app": null }],
+    "ignore_apps": ["Passwords", "Bankly"],
+    "quiet": [{ "text": "22:00-07:00", "start": 1320, "end": 420 }],
+    "quiet_now": false,
+    "unread_quiet": 0,
+    "unread_when": 1
+  },
+  "me": { "file": { "state": "missing", "in_use": "none", "rev": "" }, "bytes": 0, "limit": 16384 },
+  "work": { "busy": false, "jobs": [{ "label": "Code map of robin", "started_ms": 1766500000000, "eta_ms": 1766500240000 }] },
+  "people": { "state": "on", "count": 38 },
+  "activity": { "state": "on", "app_switches": 412, "facts": 9, "lesson_concepts": 23 }
+}

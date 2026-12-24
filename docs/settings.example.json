@@ -1,0 +1,8 @@
+{
+  "brain": "codex",
+  "speak_answers": true,
+  "voice": null,
+  "ambient_help": false,
+  "notification_summaries": false,
+  "remember_people": true
+}

@@ -3,15 +3,16 @@
 //!   robin-hook claude                          a Claude Code hook (Notification, Stop): the hook JSON on stdin
 //!   robin-hook codex [--then PROG ARGS…] JSON  Codex `notify`: the JSON as the last argument; `--then` runs the
 //!                                              user's own notify command with the same arguments
-//!   robin-hook install [--dry-run] [--claude-settings PATH] [--codex-config PATH]
-//!   robin-hook uninstall [--dry-run] [--claude-settings PATH] [--codex-config PATH]
+//!   robin-hook install [--only claude|codex] [--dry-run] [--claude-settings PATH] [--codex-config PATH]
+//!   robin-hook uninstall [--only claude|codex] [--dry-run] [--claude-settings PATH] [--codex-config PATH]
+//!   robin-hook status --json                   one line for Robin's settings window; writes nothing
 //!
 //! As a hook it sends only the agent, the session id, the folder and the event kind to robind's agents socket, and
 //! always exits 0 at once: a missing Robin or a bad payload never holds up or fails the agent.
 use robind::eprintln;
 use robind::agent_hooks::{self as ah, Edit};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -36,22 +37,64 @@ fn main() {
             }
         }
         Some(cmd @ ("install" | "uninstall")) => std::process::exit(install(cmd == "install", &args[1..])),
+        Some("status") if args[1..] == ["--json"] => println!("{}", status()),
         _ => {
-            eprintln!("usage: robin-hook claude | codex [--then PROG ARGS…] JSON | install|uninstall [--dry-run] [--claude-settings PATH] [--codex-config PATH]");
+            eprintln!("usage: robin-hook claude | codex [--then PROG ARGS…] JSON | install|uninstall [--only claude|codex] [--dry-run] [--claude-settings PATH] [--codex-config PATH] | status --json");
             std::process::exit(2);
         }
     }
 }
 
+fn home() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+}
+
+fn itself() -> std::io::Result<PathBuf> {
+    std::env::current_exe().and_then(|p| p.canonicalize())
+}
+
+/// Claude Code's `settings.json` and Codex's `config.toml`.
+fn default_files(home: &Path) -> (PathBuf, PathBuf) {
+    let codex = std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".codex"));
+    (home.join(".claude/settings.json"), codex.join("config.toml"))
+}
+
+/// Whether the file has Robin's hook. None when it cannot be read or parsed.
+fn has_hook(path: &Path, is_claude: bool) -> Option<bool> {
+    let text = ah::read_file(path).ok()?;
+    if is_claude { ah::claude_has(&text) } else { ah::codex_has(&text) }
+}
+
+fn status() -> serde_json::Value {
+    let home = home();
+    let (claude, codex) = default_files(&home);
+    let word = |path: &Path, is_claude| match has_hook(path, is_claude) {
+        Some(true) => "on",
+        Some(false) => "off",
+        None => "unreadable",
+    };
+    let can_install = itself().is_ok_and(|p| ah::in_applications(&p, &home));
+    serde_json::json!({"claude": word(&claude, true), "codex": word(&codex, false), "can_install": can_install})
+}
+
 fn install(add: bool, args: &[String]) -> i32 {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let home = home();
     let mut dry = false;
-    let mut claude = home.join(".claude/settings.json");
-    let mut codex = std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".codex")).join("config.toml");
+    // One file: true for Claude's.
+    let mut only = None;
+    let (mut claude, mut codex) = default_files(&home);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--dry-run" => dry = true,
+            "--only" => match it.next().map(String::as_str) {
+                Some("claude") => only = Some(true),
+                Some("codex") => only = Some(false),
+                _ => {
+                    eprintln!("robin-hook: --only needs claude or codex");
+                    return 2;
+                }
+            },
             "--claude-settings" => claude = it.next().map(PathBuf::from).unwrap_or(claude),
             "--codex-config" => codex = it.next().map(PathBuf::from).unwrap_or(codex),
             other => {
@@ -60,7 +103,7 @@ fn install(add: bool, args: &[String]) -> i32 {
             }
         }
     }
-    let hook = match std::env::current_exe().and_then(|p| p.canonicalize()) {
+    let hook = match itself() {
         Ok(p) => p,
         Err(e) => {
             eprintln!("robin-hook: cannot find itself ({e})");
@@ -75,6 +118,9 @@ fn install(add: bool, args: &[String]) -> i32 {
     }
     let mut code = 0;
     for (path, is_claude) in [(claude, true), (codex, false)] {
+        if only.is_some_and(|o| o != is_claude) {
+            continue;
+        }
         let before = match ah::read_file(&path) {
             Ok(t) => t,
             Err(e) => {
@@ -111,6 +157,10 @@ fn install(add: bool, args: &[String]) -> i32 {
                     }
                 }
             }
+        }
+        // The settings window goes by the exit code: it says what the file has now, whatever was skipped above.
+        if only.is_some() && !dry {
+            code = i32::from(has_hook(&path, is_claude) != Some(add));
         }
     }
     if dry {

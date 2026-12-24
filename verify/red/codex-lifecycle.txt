@@ -1,19 +1,39 @@
-FAIL  codex-lifecycle. a defect seeded by hand made the check fail (exit 101)
-Defect seeded by hand: Interrupt::drop sends turn/interrupt only when NOT armed (crates/robind/src/codex.rs).
-$ cargo test -q -p robind --lib -- codex::tests::a_dropped codex::tests::each_conversation codex::tests::failed_starts codex::tests::a_dead_process
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- codex::tests::a_dropped codex::tests::each_conversation codex::tests::failed_starts codex::tests::a_dead_process codex::tests::new_conversations codex::tests::codex_runs_the_model brain::tests::no_late_text brain::tests::an_interrupt
+# defect: crates/robind/src/codex.rs:669 edit: Codex runs its usual model whatever is asked
+# exit: 101
+# digest: f0268b3dedea6e16
+FAIL  codex-lifecycle. a planted defect made the check fail at crates/robind/src/codex.rs:669: edit: Codex runs its usual model whatever is asked (exit 101)
+warning: unused variable: `model`
+   --> crates/robind/src/codex.rs:665:33
+    |
+665 |     async fn open_thread(&self, model: &str, system: &str, effort: &str) -> Result<Thread, String> {
+    |                                 ^^^^^ help: if this is intentional, prefix it with an underscore: `_model`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+
+running 10 tests
+robind: codex app-server stopped, restarting in 40 ms
+.robind: codex app-server stopped, restarting in 40 ms
+robind: codex app-server restart failed (codex_missing)
+.. 3/10
+codex::tests::codex_runs_the_model_a_conversation_asks_for --- FAILED
+......
 failures:
 
----- codex::tests::a_dropped_turn_is_interrupted_on_the_server stdout ----
+---- codex::tests::codex_runs_the_model_a_conversation_asks_for stdout ----
 
-thread 'codex::tests::a_dropped_turn_is_interrupted_on_the_server' (1261770) panicked at crates/robind/src/codex.rs:680:9:
-assertion failed: f.methods().contains(&"turn/interrupt".to_string())
+thread 'codex::tests::codex_runs_the_model_a_conversation_asks_for' (90680816) panicked at crates/robind/src/codex.rs:1121:9:
+assertion `left == right` failed
+  left: (["gpt-6.1-terra", "gpt-6.1-terra"], ["medium", "low"])
+ right: (["gpt-6.1-sol", "gpt-6.1-terra"], ["medium", "low"])
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
 
 failures:
-    codex::tests::a_dropped_turn_is_interrupted_on_the_server
+    codex::tests::codex_runs_the_model_a_conversation_asks_for
 
-test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 362 filtered out; finished in 0.15s
+test result: FAILED. 9 passed; 1 failed; 0 ignored; 0 measured; 1039 filtered out; finished in 4.14s
 
 error: test failed, to rerun pass `-p robind --lib`
-exit 101

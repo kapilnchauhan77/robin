@@ -1,0 +1,63 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- providers::tests
+# defect: crates/robind/src/providers.rs:139 edit: a pick falls back without leave
+# exit: 101
+# digest: 57ed2e0a23c8dcc5
+FAIL  model-order. a planted defect made the check fail at crates/robind/src/providers.rs:139: edit: a pick falls back without leave (exit 101)
+running 11 tests
+.. 2/11
+providers::tests::background_work_follows_the_ai_and_the_pick_but_no_effort --- FAILED
+providers::tests::an_effort_the_user_set_goes_to_every_role_and_auto_leaves_it_to_the_tier --- FAILED
+providers::tests::a_pick_is_left_for_another_signed_in_ai_only_when_the_user_allowed_it --- FAILED
+providers::tests::the_codex_app_server_runs_only_while_a_role_asks_it --- FAILED
+.. 8/11
+providers::tests::the_first_setting_that_is_set_names_the_model_of_each_role --- FAILED
+..
+failures:
+
+---- providers::tests::background_work_follows_the_ai_and_the_pick_but_no_effort stdout ----
+
+thread 'providers::tests::background_work_follows_the_ai_and_the_pick_but_no_effort' (91442609) panicked at crates/robind/src/providers.rs:429:9:
+assertion `left == right` failed
+  left: "claude/sonnet codex/gpt-6.1-terra"
+ right: "claude/sonnet"
+
+---- providers::tests::an_effort_the_user_set_goes_to_every_role_and_auto_leaves_it_to_the_tier stdout ----
+
+thread 'providers::tests::an_effort_the_user_set_goes_to_every_role_and_auto_leaves_it_to_the_tier' (91442608) panicked at crates/robind/src/providers.rs:421:9:
+assertion `left == right` failed
+  left: ["claude/haiku@high codex/gpt-6.1-terra@high", "claude/sonnet@high codex/gpt-6.1-terra@high", "claude/opus@high codex/gpt-6.1-terra@high", "codex/gpt-6.1-terra@high claude/haiku@high"]
+ right: ["claude/haiku@high codex/gpt-6.1-terra@high", "claude/sonnet@high codex/gpt-6.1-terra@high", "claude/opus@high", "codex/gpt-6.1-terra@high claude/haiku@high"]
+
+---- providers::tests::a_pick_is_left_for_another_signed_in_ai_only_when_the_user_allowed_it stdout ----
+
+thread 'providers::tests::a_pick_is_left_for_another_signed_in_ai_only_when_the_user_allowed_it' (91442606) panicked at crates/robind/src/providers.rs:399:9:
+assertion `left == right` failed
+  left: "claude/opus codex/gpt-6.1-terra"
+ right: "claude/opus"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- providers::tests::the_codex_app_server_runs_only_while_a_role_asks_it stdout ----
+
+thread 'providers::tests::the_codex_app_server_runs_only_while_a_role_asks_it' (91442611) panicked at crates/robind/src/providers.rs:437:9:
+assertion failed: !asks(json!({"model_hands": "claude/haiku", "model_answers": "claude/sonnet",
+                "model_drawing": "claude/haiku"}))
+
+---- providers::tests::the_first_setting_that_is_set_names_the_model_of_each_role stdout ----
+
+thread 'providers::tests::the_first_setting_that_is_set_names_the_model_of_each_role' (91442612) panicked at crates/robind/src/providers.rs:391:13:
+assertion `left == right` failed: tasks on Codex
+  left: ["codex/gpt-6.1-terra claude/haiku", "codex/gpt-6.1-terra claude/sonnet", "claude/sonnet codex/gpt-6.1-terra", "claude/haiku codex/gpt-6.1-terra"]
+ right: ["codex/gpt-6.1-terra claude/haiku", "codex/gpt-6.1-terra claude/sonnet", "claude/sonnet", "claude/haiku"]
+
+
+failures:
+    providers::tests::a_pick_is_left_for_another_signed_in_ai_only_when_the_user_allowed_it
+    providers::tests::an_effort_the_user_set_goes_to_every_role_and_auto_leaves_it_to_the_tier
+    providers::tests::background_work_follows_the_ai_and_the_pick_but_no_effort
+    providers::tests::the_codex_app_server_runs_only_while_a_role_asks_it
+    providers::tests::the_first_setting_that_is_set_names_the_model_of_each_role
+
+test result: FAILED. 6 passed; 5 failed; 0 ignored; 0 measured; 1038 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p robind --lib`

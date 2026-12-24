@@ -2073,6 +2073,8 @@ impl Ctl {
                 let text = if st.stopping.is_some() {
                     NOT_REMOVED
                 } else {
+                    // The answer changes the drawing: it does not end before.
+                    st.keep_drawing();
                     REMOVE_WHAT
                 };
                 self.tell(text);
@@ -3999,6 +4001,33 @@ mod tests {
         k.on_transcript(300.0, &tr(1, &format!("{TALK} Robin, remove them"), true, Some(250.0)), false);
         k.on_transcript(900.0, &tr(2, "Scanner.", true, Some(800.0)), false);
         assert_eq!(texts(&k.tick(20_000.0)), vec![format!("{TALK} Robin, remove the … Scanner.")]);
+    }
+
+    /// Robin asks which shape to remove while an end waits, or before the model ends the drawing: it stays open for the answer.
+    #[tokio::test]
+    async fn a_question_to_the_person_keeps_the_drawing_open() {
+        for first in [true, false] {
+            let (mut c, mut seen) = asked(vec![piece(WRAP, true)]);
+            let end = now_ms();
+            c.on_transcript(&tr(5, "Robin, wait, remove the", false, None), true).await;
+            c.on_transcript(&tr(5, "Robin, wait, remove them", true, Some(end)), true).await;
+            c.on_request("wait remove them", Some(end)).await;
+            if first {
+                answer(&mut c, 1, END).await;
+            }
+            let p = c.st.as_mut().expect("the order is held").tracker.tick(end + MAX_HOLD_MS);
+            c.enqueue(p).await;
+            if !first {
+                answer(&mut c, 1, END).await;
+            }
+            assert!(std::iter::from_fn(|| seen.try_recv().ok()).any(|o| matches!(o, Out::Send(Outgoing::Card { text, .. }) if text == REMOVE_WHAT)));
+            c.tick().await;
+            if let Some(t) = c.st.as_mut().and_then(|st| st.end_clear.as_mut()) {
+                *t = now_ms() - END_CLEAR_MS;
+            }
+            c.tick().await;
+            assert!(c.st.is_some(), "the end came first: {first}");
+        }
     }
 
     #[test]

@@ -45,18 +45,19 @@ enum RulesFile {
 
     /// Deletes every line of the section that says `item`, wherever the section goes on. A comment on such a line stays.
     /// An `item` as long as the longest that robind sends can be the start of a line. It counts when only one line has it.
-    static func remove(_ item: String, from section: Section, in text: String) throws -> String {
+    /// `cut`: robind says whether it is only the start. nil: it did not say.
+    static func remove(_ item: String, from section: Section, in text: String, cut: Bool? = nil) throws -> String {
         var lines = parse(text)
         let given = Array(item.unicodeScalars), items = lines.indices.filter { lines[$0].section == section.rawValue && !lines[$0].item.isEmpty }
         var want = value(trim(given), section)
-        if given.count == longest {
-            let longer = Set(items.map { value(lines[$0], section) }.filter { $0.starts(with: given) })
+        if given.count == longest, cut != false {
+            let longer = Set(items.map { value(lines[$0], section) }.filter { $0.starts(with: given) && (cut != true || $0.count > longest) })
             guard longer.count == 1 else { throw Problem.gone }
             want = longer.first!
         }
-        let cut = items.filter { value(lines[$0], section) == want }
-        guard !cut.isEmpty else { throw Problem.gone }
-        for i in cut.reversed() {
+        let found = items.filter { value(lines[$0], section) == want }
+        guard !found.isEmpty else { throw Problem.gone }
+        for i in found.reversed() {
             let seen = Set(lines[i].seen)
             let comment = trim(lines[i].raw.indices.filter { !seen.contains($0) }.map { lines[i].raw[$0] })
             if !comment.isEmpty { lines[i].raw = comment; continue }

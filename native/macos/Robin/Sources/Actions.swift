@@ -60,7 +60,10 @@ final class Actions {
 @MainActor
 final class FrontApp {
     let daemon: Daemon
+    /// What robind has of rules.md.
+    var rules: () -> SettingsState.Rules? = { nil }
     private var last: NSRunningApplication?
+    private var sent = ""
     init(daemon: Daemon) {
         self.daemon = daemon
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -74,8 +77,13 @@ final class FrontApp {
         // A robind that just started knows no app yet, so it gets the one from before.
         guard let app = app?.processIdentifier == getpid() ? last : app else { return }
         last = app
-        daemon.send(["type": "front_app", "name": plainName(app.localizedName ?? ""),
-                     "bundle_id": app.bundleIdentifier as Any? ?? NSNull()])
+        let names = AppNames(app)
+        sent = names.forRobind(rules())
+        daemon.send(["type": "front_app", "name": sent, "names": names.all, "bundle_id": app.bundleIdentifier as Any? ?? NSNull()])
+    }
+    /// rules.md may have the app in front under another name now.
+    func rulesChanged() {
+        if let last, AppNames(last).forRobind(rules()) != sent { report(last) }
     }
 }
 

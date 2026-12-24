@@ -42,7 +42,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
     private var model: SettingsModel!
     private var settings: SettingsWindow!
     /// Why Robin cannot hear, while it cannot.
-    private var earsProblem: String?
+    private let earsWatch = EarsWatch()
     /// UserDefaults. `pausedKey`: a pause lasts until the user ends it. `shownKey`: the window opened by itself once.
     /// `reopenKey`: a restart from the window opens it again.
     private static let pausedKey = "listeningPaused", shownKey = "settingsShown", reopenKey = "settingsReopen"
@@ -102,10 +102,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
             // Nor of its task, question or drawing.
             let wasBusy = self.presence.isBusy
             let asked = self.choice.dismissAll()
+            let lost = self.daemon.takeLostCommand()
             self.ink.newDaemon()
-            if let p = self.earsProblem { self.presence.fromDaemon(state: "error", label: p) }
+            if let p = self.earsWatch.problem { self.presence.fromDaemon(state: "error", label: p) }
             else { self.presence.fromDaemon(state: "idle", label: nil) }
-            if wasBusy || asked { self.ink.showCard("I restarted. Please ask again.", ttlMs: 8000, error: false) }
+            if wasBusy || asked || lost { self.ink.showCard("I restarted. Please ask again.", ttlMs: 8000, error: false) }
         }
         daemon.onDisconnect = { [weak self] in MainActor.assumeIsolated { self?.model.disconnected() } }
         daemon.onStuck = { [weak self] text in
@@ -120,21 +121,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         }
         daemon.start(spawn: !flags.noDaemon)
 
+        earsWatch.changed = { [weak self] in self?.model.ears($0) }
         ears = Ears(daemon: daemon, audioFile: flags.audioFile)
         ears.onStatus = { [weak self] s in
             DispatchQueue.main.async {
-                guard let self else { return }
-                // The faults that `onProblem` doesn't report.
-                let deaf = ["No microphone", "Microphone unavailable", "Speech recognition stopped", "Speech model unavailable"].contains(s)
-                self.model.ears(self.earsProblem ?? (deaf ? s : nil))
+                MainActor.assumeIsolated { self?.earsWatch.status(s) }
             }
         }
         ears.onProblem = { [weak self] p in
             DispatchQueue.main.async {
                 guard let self else { return }
-                let old = self.earsProblem
-                self.earsProblem = p
-                self.model.ears(p)
+                let old = self.earsWatch.problem
+                self.earsWatch.hasProblem(p)
                 if let p { self.presence.fromDaemon(state: "error", label: p) } else if let old { self.presence.clearError(old) }
             }
         }
@@ -217,7 +215,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         model.openLoginSettings = { SMAppService.openSystemSettingsLoginItems() }
         model.readVoices = { VoiceOption.installed() }
         model.readBestVoice = { Voice.voice(nil)?.name ?? "" }
-        model.readApps = { InstalledApps.names() }
+        model.readApps = { InstalledApps.all() }
         model.announce = { text in
             NSAccessibility.post(element: NSApp.mainWindow ?? NSApp as Any, notification: .announcementRequested,
                                  userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
@@ -227,6 +225,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         model.visibleChanged = { [weak self] on in
             self?.ears.onLevel = on ? { v in MainActor.assumeIsolated { self?.model.hearing(v) } } : nil
         }
+        model.openWindow = { [weak self] in self?.settings.open($0) }
+        // What robind has of rules.md decides which of an app's names it gets.
+        let rules = { [weak self] in self?.model.state?.rules }
+        front.rules = rules
+        screenLook.rules = rules
+        notifications.rules = rules
         settings = SettingsWindow(model: model, remembers: !flags.testRun)
         settings.installMenu()
         model.refresh()
@@ -234,6 +238,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
 
     /// The parts of the app that follow a setting. The rest is robind's.
     private func applySettings() {
+        front.rulesChanged()
         presence.setAmbient(model.isOn(.ambientHelp))
         voice.chosen = if case .text(let id) = model.value(.voice) { id } else { nil }
         // Not in the test modes, where the screen is not real.
@@ -357,9 +362,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
     @objc private func toggleAmbient() { model.set(.ambientHelp, .bool(!model.isOn(.ambientHelp))) }
 
     @objc private func toggleLogin() {
-        model.setOpenAtLogin(model.login != .on)
-        // Turned off in System Settings before: only the user can allow it again, there.
-        if model.login == .needsApproval { model.openLoginSettings() }
+        model.toggleLogin()
     }
 
     /// Unknown until robind has said it: a press would write the opposite of nothing.
@@ -375,8 +378,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
 
     @objc private func quitApp() { NSApp.terminate(nil) }
 
-    /// Menu item and "Robin, restart": a new Screen Recording permission only takes effect in a new process.
-    @objc private func restartApp() { Relaunch.now() }
+    /// A new Screen Recording permission only takes effect in a new process.
+    @objc private func restartApp() { if !model.asksToRestart() { Relaunch.now() } }
 
     /// What macOS says may have changed since the last look.
     func menuWillOpen(_ menu: NSMenu) {

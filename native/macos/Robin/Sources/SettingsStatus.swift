@@ -86,7 +86,7 @@ struct StatusTab: View {
                         sub: asked ? "Off. If you turned it on, restart Robin." : "Lets Robin see the screen when you ask about it") {
                 if p.screen { StateLabel(.ok, "Allowed") } else if asked {
                     PushButton("Open System Settings") { model.openPrivacy("ScreenCapture") }
-                    PushButton("Restart Robin") { model.relaunch() }
+                    PushButton("Restart Robin") { model.restart(.app) }
                 } else {
                     PushButton("Allow Screen Recording") { model.allowScreen() }
                 }
@@ -115,11 +115,9 @@ struct StatusTab: View {
     }
 
     private var aiFoot: String {
-        let first = "If the one you pick can’t answer, Robin uses the other."
         // Set for robind, which this app starts with its own environment.
         let handsOnCodex = ProcessInfo.processInfo.environment["ROBIN_HANDS_BRAIN"]?.trimmingCharacters(in: .whitespaces).lowercased() == "codex"
-        // On the first run the mock keeps the sentence with Claude not installed, the spec drops it: it would not be true.
-        return handsOnCodex || model.state?.ai.claude.state == .notInstalled ? first : first + " Tasks that click and type go to Claude first."
+        return model.state?.whoAnswers(handsOnCodex: handsOnCodex) ?? ""
     }
 
     private func aiRow(_ a: AIName) -> some View {
@@ -130,9 +128,7 @@ struct StatusTab: View {
         var sub = "", error: String?
         if known == .outOfSync { sub = "Delete it, then restart Robin." }
         if picked && model.brainFixed { sub = "Fixed by ROBIN_BRAIN, which Robin was started with" }
-        if picked && !switching {
-            error = model.fault(.brain) ?? (model.waitsForRestart && !model.restarting && model.notes[.brain] == nil ? a.didNotRestart : nil)
-        }
+        if picked && !switching { error = model.brainFault }
         return HStack(spacing: 0) {
             RadioControl(name: a.title, on: picked) { model.pick(a) }
                 .disabled(!model.live || model.brainFixed)
@@ -141,7 +137,7 @@ struct StatusTab: View {
             SettingsRow(title: a.title, sub: sub, error: error, spoken: "\(a.title), \(picked ? "picked, " : "")\(words)") {
                 if switching { BusyLabel(text: "Switching…") } else {
                     if picked { SaveLabel(model: model, row: .brain) }
-                    if error != nil, model.notes[.brain] == nil { PushButton("Restart Robin") { model.relaunch() } }
+                    if picked, model.didNotRestart != nil { PushButton("Restart Robin") { model.restart(.app) } }
                     aiState(known, words)
                     // The headline has this button already.
                     if model.live, let b = known?.button(a), b.act != model.headline.button?.act { PushButton(b.title) { model.perform(b.act) } }
@@ -195,7 +191,7 @@ struct StatusTab: View {
                 }
                 if model.state?.restartNeeded.contains("connectors") == true {
                     SettingsRow(title: "mcp.json changed.", dim: true) {
-                        PushButton("Reload connectors") { Task { await model.restartNow() } }.disabled(!model.live)
+                        PushButton("Reload connectors") { model.restart(.robind) }.disabled(!model.live)
                     }
                 }
                 let broken = c.state != "ok"

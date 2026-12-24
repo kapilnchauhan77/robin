@@ -2213,6 +2213,40 @@ mod tests {
         assert_eq!(r.all.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), ["connect payments to the …", "Orders database and"]);
     }
 
+    /// The recogniser showed "the" for a moment and then "that": the order is whole.
+    #[test]
+    fn a_whole_order_that_looked_cut_goes_soon_and_runs_once() {
+        // One sentence said `times` times, 1.5 s apart, and what reached the model `after` ms.
+        let run = |partial: &str, order: &str, times: i64, after: f64| {
+            let mut r = Rig::new(&[]);
+            for i in 0..times {
+                let at = i as f64 * 1500.0;
+                r.say(at, i + 1, &format!("Robin {partial}"), false, None);
+                r.say(at + 400.0, i + 1, &format!("Robin, {order}."), true, Some(at));
+            }
+            r.wait(after);
+            r.orders
+        };
+        assert_eq!(run("undo the", "undo that", 1, 400.0), ["undo that"]);
+        for order in ["remove that", "delete it", "connect them", "make it like this"] {
+            let partial = format!("{} the", order.rsplit_once(' ').unwrap().0);
+            assert_eq!(run(&partial, order, 1, 2500.0), [order]);
+            assert_eq!(run(&partial, order, 2, 12_000.0), [order], "said again while it was held");
+        }
+        // The whole order comes after the part that was held.
+        let mut r = Rig::new(&[]);
+        r.say(0.0, 1, "Robin, add another box to the", true, Some(0.0));
+        r.say(1500.0, 2, "Robin, please add another box to the ledger.", true, Some(1400.0));
+        r.wait(12_000.0);
+        assert_eq!(r.orders, ["please add another box to the ledger"]);
+        // In an utterance that goes on: it does not wait for the end of it.
+        let mut r = Rig::new(&[]);
+        r.say(0.0, 1, "The gateway is slow, Robin, undo the", false, None);
+        r.say(100.0, 1, "The gateway is slow, Robin, undo that", false, Some(100.0));
+        r.wait(2500.0);
+        assert!(r.all.iter().any(|p| p.text.contains("undo that")), "{:?}", r.all);
+    }
+
     /// Whatever is said to Robin first, the words after it that name something reach the drawing, however they arrive.
     #[test]
     fn no_word_after_an_order_is_lost() {

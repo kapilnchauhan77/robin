@@ -419,10 +419,11 @@ fn removes_them(order: &str) -> bool {
 }
 
 /// The order ends on "them", which may be "the" and a pause: the recogniser makes one of the other. Always possible for
-/// a removal, where a wrong guess costs most, and else when it had "the" there first (`the`).
+/// a removal, where a wrong guess costs most, and else when it had "the" there first (`the`). "Undo that" goes at once:
+/// said again because nothing happened, it would take back two changes.
 fn guessed(order: &str, the: bool) -> bool {
     const REFERS: &[&str] = &["them", "that", "this", "these", "those", "it"];
-    removes_them(order) || the && order.split_whitespace().last().is_some_and(|w| REFERS.contains(&normalize(w).as_str()))
+    removes_them(order) || the && !adds_up(order) && order.split_whitespace().last().is_some_and(|w| REFERS.contains(&normalize(w).as_str()))
 }
 
 /// "Remove them" that was heard as "remove the" first: the word that was said, so that nothing is taken for "them".
@@ -440,6 +441,13 @@ fn is_fragment(text: &str) -> bool {
 /// The order ends where any word can be the label: "connect Payments to Orders with" … "yes".
 fn wants_label(order: &str) -> bool {
     norm_words(order).last().is_some_and(|w| matches!(w.as_str(), "with" | "called" | "named" | "titled" | "labelled" | "labeled" | "as" | "saying" | "to"))
+}
+
+/// `text` says the order `held` again, or all of it now: "remove that" and "please remove that", "add a" and "add a
+/// cache". "Them" and "the" are the same here, as the recogniser makes one of the other.
+fn says_again(text: &str, held: &str) -> bool {
+    let words = |t: &str| order_words(t).into_iter().map(|w| if w == "them" { "the".into() } else { w }).collect::<Vec<String>>();
+    words(text).starts_with(&words(held))
 }
 
 /// Carried out twice, the order does more, or takes itself back: "undo that", "add another box", "swap the two".
@@ -696,6 +704,8 @@ impl Tracker {
         if held {
             self.buf.pop();
         }
+        // Nothing happened yet, so it was said once more: it runs once.
+        self.unfinished.take_if(|u| says_again(text, &u.piece.text));
         let talk = self.flush_talk();
         let mut out: Vec<Piece> = self.finish_order(Some(talk.as_ref().map_or(text, |t| &t.text))).into_iter().chain(talk).collect();
         let text = text.trim();
@@ -723,9 +733,9 @@ impl Tracker {
             match speech_end.filter(|_| open || guessed) {
                 Some(end) => {
                     self.voice = None;
-                    // It had "the" at its end: the word after that is likely to come, and nothing is deleted before.
-                    let wait = if guessed && the { MAX_HOLD_MS } else { UNFINISHED_MS };
                     let cut = guessed && the && removes_them(text);
+                    // It had "the" at its end: the word after that is likely to come, and nothing is deleted before.
+                    let wait = if cut { MAX_HOLD_MS } else { UNFINISHED_MS };
                     if cut {
                         piece.text = with_the(text);
                     }

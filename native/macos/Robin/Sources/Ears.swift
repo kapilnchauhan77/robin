@@ -115,6 +115,8 @@ final class Ears: @unchecked Sendable {
     private var committed = ""
     /// The latest result not final yet.
     private var volatileText = ""
+    /// When its first word starts in the audio (seconds). 0: not known.
+    private var volatileStart = 0.0
     /// A forced finalise is running for the current utterance: it closes the utterance when it returns.
     private var finalizing = false
     /// The last speech-end time seen, to tell the daemon when speech starts again.
@@ -632,6 +634,7 @@ final class Ears: @unchecked Sendable {
             }
         } else {
             volatileText = t
+            volatileStart = parts.first { Ears.hasWords($0.text) }?.start ?? 0
             sendPartial(Ears.join(committed, t), end: end, heard: heard)
         }
     }
@@ -704,12 +707,14 @@ final class Ears: @unchecked Sendable {
            nowMs() - end >= finalizeMs(lastText) {
             finalizedUtterance = utterance
             finalizing = true
-            let u = utterance
+            // Quiet for 400 ms or more by now, and the time given for a new word can be 0.1 s early.
+            let u = utterance, new = given - 0.2
             Task { [self] in
                 await forceFinal()
                 // Its final result has been handled by now, or is late (some ms, once 0.5 s on a busy Mac): closed without
                 // it, the utterance would come once more, and the order would run twice. Then close it with all of it.
-                for _ in 0..<100 where lock.withLock({ utterance == u && !volatileText.isEmpty }) { try? await Task.sleep(for: .milliseconds(10)) }
+                // A new word: the speaker goes on, and all results of the finalise are here.
+                for _ in 0..<100 where lock.withLock({ utterance == u && !volatileText.isEmpty && (committed.isEmpty || volatileStart < new) }) { try? await Task.sleep(for: .milliseconds(10)) }
                 lock.withLock { if utterance == u && finalizing { close(end: end, heard: nowMs(), afterFinalize: true) } }
             }
         }

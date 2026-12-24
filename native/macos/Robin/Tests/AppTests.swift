@@ -27,6 +27,7 @@ struct AppTests {
         await robinsVoiceIsNotKept()
         await silentRecogniserDoesNotKeepRobinWaiting()
         await lateFinalIsNotASecondOrder()
+        await speakerGoingOnDoesNotHoldTheOrder()
         bannerOnScreenIsReportedOnce()
         repeatedBannersAreStillReported()
         print(failed == 0 ? "all passed" : "\(failed) failed")
@@ -358,6 +359,42 @@ struct AppTests {
         }
         let none = await finalised(resultAfter: nil)
         check(none.last?["text"] as? String == "Robin open Mail" && none.last?["final"] as? Bool == true, "without any final the order is still sent")
+    }
+
+    /// An order, 600 ms of quiet, then `results` arrive (ms after the finalise returned, text, final, start in the audio).
+    /// Returns the texts of the finals, and how long after the finalise the first came.
+    private static func goesOn(_ order: String, _ results: [(ms: Int, text: String, final: Bool, start: Double)]) async -> (finals: [String?], after: Double) {
+        let w = await Wire()
+        let e = Ears(daemon: w.daemon, audioFile: nil)
+        for _ in 0..<20 { e.yield(piece(0)) }               // 2 s of audio
+        nonisolated(unsafe) var returned = 0.0
+        e.forceFinal = {
+            guard returned == 0 else { return }
+            for r in results where r.ms <= 0 { e.handle(r.text, final: r.final, parts: [(r.text, r.start, r.start + 0.2)]) }
+            returned = nowMs()
+            Task {
+                for r in results where r.ms > 0 {
+                    try? await Task.sleep(for: .milliseconds(returned + Double(r.ms) - nowMs()))
+                    e.handle(r.text, final: r.final, parts: [(r.text, r.start, r.start + 0.2)])
+                }
+            }
+        }
+        hear(e, 0.2, at: nowMs())
+        e.handle(order, final: false, parts: [(order, 0.2, 1.2)])
+        for _ in 0..<10 { try? await Task.sleep(for: .milliseconds(100)); hear(e, 0, at: nowMs()) }
+        try? await Task.sleep(for: .milliseconds(2500))
+        let f = w.transcripts.filter { $0["final"] as? Bool == true }
+        return (f.map { $0["text"] as? String }, (f.first?["t_heard"] as? Double ?? .infinity) - returned)
+    }
+
+    static func speakerGoingOnDoesNotHoldTheOrder() async {
+        var r = await goesOn("draw a circle", [(0, "draw a circle", true, 0.2), (0, "and", false, 1.9), (700, "and then we go home", true, 1.9)])
+        check(r.finals == ["draw a circle", "and then we go home"] && r.after < 300,
+              "an order is sent when it is complete, though the speaker goes on (\(Int(r.after)) ms)")
+        r = await goesOn("Robin open Google", [(0, "Robin open Google", true, 0.2), (0, "Chrome", false, 1.3), (300, "Chrome", true, 1.3)])
+        check(r.finals == ["Robin open Google Chrome"], "but the last word said before the finalise is waited for")
+        r = await goesOn("Robin what is this", [(0, "Robin what is this", true, 0.2), (0, "?", false, 2.1), (100, "?", true, 2.1)])
+        check(r.finals == ["Robin what is this?"], "and so is the question mark")
     }
 
     @MainActor static func bannerOnScreenIsReportedOnce() {

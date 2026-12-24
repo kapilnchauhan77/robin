@@ -2266,6 +2266,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("robind: notify {}", if h == notify::Hook::Ask { "ask" } else { "act" });
                     let now = now_ms();
                     let r = match &h {
+                        // Nothing was read: "Nothing needs you" could be false.
+                        notify::Hook::Ask if !b.applied.notification_summaries.value => {
+                            let text = "Notification summaries are off, so I can\u{2019}t tell. Turn them on in Settings, Privacy.".to_string();
+                            vec![NOut::Send(Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: false })]
+                        }
                         notify::Hook::Ask => {
                             let busy = b.busy();
                             b.notify.ask(now, busy)

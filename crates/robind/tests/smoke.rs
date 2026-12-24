@@ -259,6 +259,24 @@ fn robin_quiet_mutes_answers_and_stays_after_a_restart_once_the_app_wrote_it() {
     assert!(!answer_is_spoken(&mut s, 1), "still muted after a restart");
 }
 
+#[test]
+fn what_did_i_miss_says_when_notification_summaries_are_off() {
+    let (d, mut s, _) = start();
+    let mut ask = |u: i64| {
+        send(&mut s, transcript(u, "Robin, what did I miss?", true, Some(now_ms() - 50.0)));
+        next(&mut s, "card", 5000).expect("an answer")["text"].as_str().unwrap().to_string()
+    };
+    assert_eq!(ask(1), "Notification summaries are off, so I can\u{2019}t tell. Turn them on in Settings, Privacy.");
+    std::fs::write(d.dir.join("settings.json"), "{\"notification_summaries\": true}").unwrap();
+    let t0 = Instant::now();
+    let mut u = 2;
+    while !ask(u).starts_with("Nothing needs you.") {
+        assert!(t0.elapsed() < Duration::from_secs(10), "the setting is on now");
+        std::thread::sleep(Duration::from_millis(200));
+        u += 1;
+    }
+}
+
 /// The next `settings_state` that `want` holds for: an open settings window gets each change within a second.
 fn state_when(s: &mut UnixStream, what: &str, want: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
     let until = Instant::now() + Duration::from_secs(20);

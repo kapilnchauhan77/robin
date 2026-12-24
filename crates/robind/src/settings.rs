@@ -117,8 +117,12 @@ pub fn without_file() -> Settings {
 
 /// settings.json for [`Live`](crate::rules::Live).
 pub fn format() -> Format<Settings> {
-    Format { parse: parse_env, empty: "{}", max_bytes: MAX_BYTES }
+    // The file may say that no names are to be saved.
+    Format { parse: parse_env, empty: "{}", max_bytes: MAX_BYTES, unread: |s| s.remember_people.value = false }
 }
+
+/// The card for a settings.json that cannot be read, with no version from before to go on with.
+pub const UNREAD: &str = "I can\u{2019}t read settings.json. Until you fix it, every setting is at its default and I save no names.";
 
 /// `ROBIN_SETTINGS` (tests), else the user's file in the app's own daemon (`home_run`). Any other run gets a path that
 /// names no file, so it never reads the user's settings.
@@ -136,7 +140,7 @@ pub fn robin_file(home_run: bool, name: &str) -> PathBuf {
 
 /// mcp.json for [`Live`](crate::rules::Live): only how many entries have no `command`, never what an entry says.
 pub fn connectors_format() -> Format<usize> {
-    Format { parse: skipped_connectors, empty: "{}", max_bytes: u64::MAX }
+    Format { parse: skipped_connectors, empty: "{}", max_bytes: u64::MAX, unread: |_| {} }
 }
 
 fn skipped_connectors(text: &str) -> Result<usize, FileStatus> {
@@ -504,7 +508,7 @@ mod tests {
         let p = dir.path().join("settings.json");
         let open = |bytes: &[u8]| {
             std::fs::write(&p, bytes).unwrap();
-            Live::open(&p, Format { parse: |t| parse(t, &no_env), empty: "{}", max_bytes: MAX_BYTES })
+            Live::open(&p, Format { parse: |t| parse(t, &no_env), ..format() })
         };
         let of_size = |n: usize| format!("{{\"speak_answers\":false{}}}", " ".repeat(n - 23)).into_bytes();
         assert_eq!(open(&of_size(65 * 1024)).state().state, FileStatus::TooBig);

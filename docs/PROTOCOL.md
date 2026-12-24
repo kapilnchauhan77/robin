@@ -81,7 +81,7 @@ Action kinds in v1:
 | `voice` | string (an `AVSpeechSynthesisVoice` identifier, at most 200 characters) or null (the best installed voice) | `null` | next sentence, in the app |
 | `ambient_help` | bool | `false` | at once |
 | `notification_summaries` | bool | `false` | at once |
-| `remember_people` | bool | `true` | at once |
+| `remember_people` | bool | `true`; `false` while the file can't be read and no version from before is in use | at once |
 
 The environment variable wins over the file, and the file over the default. A blank variable does not count. A bad value costs only its own key: it uses the default and reports a `problem`. robind ignores unknown keys. A file that can't be read or parsed changes nothing while robind runs. At start every key then uses its default.
 
@@ -142,7 +142,7 @@ FileState:
 | field | values |
 |---|---|
 | `state` | `ok`, `missing`, `unreadable` (no permission, a link to nothing, any read error), `not_text` (not UTF-8), `not_json` (settings and connectors only), `too_big` (settings only) |
-| `in_use` | `file`: this version. `older`: a version read earlier. `none`: nothing from the file |
+| `in_use` | `file`: this version. `older`: a version read earlier. `none`: nothing from the file. When `rules.md` or `settings.json` is there and can't be read, Robin then asks before every Hands step (rules) or saves no names (settings), and one card names the file. Robin never writes over it |
 | `rev` | of the version in use: the first 16 characters of the lower-case hex SHA-256 of the file's bytes, `""` for none |
 
 robind uses an AI that is installed or signed in while it runs without a restart. With the window open it checks a newly installed one by itself.

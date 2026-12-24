@@ -334,7 +334,7 @@ struct Headline: Equatable {
             if file.inUse == "older" {
                 return Headline(code: 4, title: "Robin can’t read rules.md", line: "The version from before still applies until Robin restarts.", button: show)
             }
-            return Headline(code: 3, title: "Your rules are off", line: "Robin can’t read rules.md, so no rule, ignored app or quiet hour applies.", button: show)
+            return Headline(code: 3, title: "Robin can’t read rules.md", line: "Until you fix it, Robin asks before every step. Ignored apps and quiet hours don’t apply.", button: show)
         }
         switch f.mic {
         case .notAsked:
@@ -368,7 +368,7 @@ struct Headline: Equatable {
         }
         if s.settingsFile.broken {
             return Headline(code: 11, title: "Robin can’t read settings.json",
-                            line: s.settingsFile.inUse == "none" ? "Every setting is at its default." : "Your last settings still apply.",
+                            line: s.settingsFile.inUse == "none" ? "Every setting is at its default, and no names are saved." : "Your last settings still apply.",
                             button: ActButton(title: "Show settings.json", act: .showSettings))
         }
         let on = "Robin is listening"

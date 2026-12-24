@@ -2518,8 +2518,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut split = Splitter::default();
-    // The rules last checked for lines Robin cannot follow.
+    // The rules last checked for lines Robin cannot follow, and the settings last checked for a file it cannot read.
     let mut rules_told: std::sync::Weak<rules::Rules> = Default::default();
+    let mut settings_told: std::sync::Weak<settings::Settings> = Default::default();
     let outs = b.set_ambient(now_ms(), b.applied.ambient_help.value);
     flush(outs, &client, &mut audit, &mut b, &dg);
     robind::sign_in::end_on_panic();
@@ -2557,12 +2558,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(o) = b.mem.as_ref().map(|m| b.offers.on_busy(now_ms(), busy, m)).filter(|o| !o.is_empty()) {
             flush(o, &client, &mut audit, &mut b, &dg);
         }
-        // rules.md was loaded or changed and has lines Robin cannot follow: say so once, when nothing else is up.
-        if client.is_some() && !std::ptr::eq(rules_told.as_ptr(), Arc::as_ptr(&b.rules.get())) && !b.held_back(Unasked::Suggestion) {
-            let r = b.rules.get();
-            rules_told = Arc::downgrade(&r);
-            if let Some(text) = r.problem() {
+        // rules.md was loaded or changed and has lines Robin cannot follow, or one of the two files cannot be read: say so
+        // once, on one card, when nothing else is up.
+        let (r, s) = (b.rules.get(), b.settings.get());
+        let news = (!std::ptr::eq(rules_told.as_ptr(), Arc::as_ptr(&r)), !std::ptr::eq(settings_told.as_ptr(), Arc::as_ptr(&s)));
+        if client.is_some() && (news.0 || news.1) && !b.held_back(Unasked::Suggestion) {
+            (rules_told, settings_told) = (Arc::downgrade(&r), Arc::downgrade(&s));
+            let rules = r.problem().filter(|_| news.0);
+            if rules.is_some() && !r.unknown {
                 eprintln!("robind: rules.md unread quiet={} when={}", r.unread.0, r.unread.1);
+            }
+            let settings = (news.1 && b.settings.unread()).then(|| settings::UNREAD.to_string());
+            let text = [settings, rules].into_iter().flatten().collect::<Vec<_>>().join(" ");
+            if !text.is_empty() {
                 flush(vec![Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: false })], &client, &mut audit, &mut b, &dg);
             }
         }

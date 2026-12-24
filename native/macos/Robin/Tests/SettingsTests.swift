@@ -459,8 +459,8 @@ extension Tests {
         expect(f, 1, "Restarting…", "")
         f = facts(); f.stopped = true
         expect(f, 2, "Robin has stopped", "Nothing you say is acted on.", .restartRobin, "Restart Robin")
-        expect(facts(rules { $0["file"] = broken("none") }), 3, "Your rules are off",
-               "Robin can’t read rules.md, so no rule, ignored app or quiet hour applies.", .showRules, "Show rules.md")
+        expect(facts(rules { $0["file"] = broken("none") }), 3, "Robin can’t read rules.md",
+               "Until you fix it, Robin asks before every step. Ignored apps and quiet hours don’t apply.", .showRules, "Show rules.md")
         expect(facts(rules { $0["file"] = broken("older") }), 4, "Robin can’t read rules.md",
                "The version from before still applies until Robin restarts.", .showRules, "Show rules.md")
         f = facts(); f.mic = .notAsked
@@ -486,7 +486,7 @@ extension Tests {
         expect(facts(ai("none", "failed")), 10, past, "Codex’s last request failed. Ask again.")
         expect(facts(ai("none", "limit", "signed_out")), 10, past, "Codex was at its limit. Ask again later.")
         expect(facts { $0["settings_file"] = broken("older") }, 11, "Robin can’t read settings.json", "Your last settings still apply.", .showSettings, "Show settings.json")
-        expect(facts { $0["settings_file"] = broken("none") }, 11, "Robin can’t read settings.json", "Every setting is at its default.", .showSettings, "Show settings.json")
+        expect(facts { $0["settings_file"] = broken("none") }, 11, "Robin can’t read settings.json", "Every setting is at its default, and no names are saved.", .showSettings, "Show settings.json")
         expect(facts(ai("claude", "limit")), 12, listening, "Codex is at its limit, so Claude answers.")
         f = facts(rules { $0["quiet_now"] = true }); f.minuteOfDay = 23 * 60
         expect(f, 13, listening, "Quiet hours until 07:00. Robin still answers you.")

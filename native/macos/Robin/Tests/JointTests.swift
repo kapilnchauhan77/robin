@@ -414,7 +414,7 @@ private final class World {
         let h = model.headline
         let right = switch name {
         case "rules.md" where bad: h.code == (restart ? 3 : 4)
-        case "settings.json" where bad: h.code == 11 && h.line == (restart ? "Every setting is at its default." : "Your last settings still apply.")
+        case "settings.json" where bad: h.code == 11 && h.line == (restart ? "Every setting is at its default, and no names are saved." : "Your last settings still apply.")
         case "me.md" where bad: await until { model.meProblem == .unreadable } && h.code == 14
         default: h.code == 14
         }

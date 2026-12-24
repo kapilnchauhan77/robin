@@ -46,6 +46,52 @@ struct SettingsState: Decodable, Equatable, Sendable {
         var ambientHelp: Val<Bool>
         var notificationSummaries: Val<Bool>
         var rememberPeople: Val<Bool>
+        /// The other keys of settings.json, by what the message calls them. Empty from a robind that has none of them.
+        var newer: [SettingKey: Val<SettingValue>] = [:]
+
+        private enum CodingKeys: String, CodingKey { case brain, speakAnswers, voice, ambientHelp, notificationSummaries, rememberPeople }
+        private struct Name: CodingKey {
+            var stringValue: String
+            var intValue: Int? { nil }
+            init(stringValue s: String) { stringValue = s }
+            init?(intValue: Int) { nil }
+        }
+
+        init(from d: Decoder) throws {
+            let c = try d.container(keyedBy: CodingKeys.self)
+            brain = try c.decode(Val<String>.self, forKey: .brain)
+            speakAnswers = try c.decode(Val<Bool>.self, forKey: .speakAnswers)
+            voice = try c.decode(Val<String?>.self, forKey: .voice)
+            ambientHelp = try c.decode(Val<Bool>.self, forKey: .ambientHelp)
+            notificationSummaries = try c.decode(Val<Bool>.self, forKey: .notificationSummaries)
+            rememberPeople = try c.decode(Val<Bool>.self, forKey: .rememberPeople)
+            let all = try d.container(keyedBy: Name.self)
+            for k in SettingKey.allCases where CodingKeys(rawValue: Values.camel(k.rawValue)) == nil {
+                newer[k] = try? all.decodeIfPresent(Val<SettingValue>.self, forKey: Name(stringValue: Values.camel(k.rawValue)))
+            }
+        }
+
+        /// The key as the decoder's `convertFromSnakeCase` hands it over.
+        private static func camel(_ s: String) -> String {
+            let p = s.split(separator: "_").map(String.init)
+            return p[0] + p.dropFirst().map(\.capitalized).joined()
+        }
+    }
+    /// The pick for one role, and `provider/model` that runs. nil: Automatic, and none can be asked.
+    struct Model: Decodable, Equatable, Sendable {
+        var value: String?
+        var source: String, problem: String?, active: String?
+    }
+    struct Models: Decodable, Equatable, Sendable { var hands: Model, answers: Model, drawing: Model }
+    /// A row of the model picker. `why`: a state of `ai`, or a provider's code. `roles`: `hands`, `answers`, `drawing`.
+    struct Choice: Decodable, Equatable, Sendable {
+        var value: String?
+        var name: String, note: String, group: String, ready: Bool, why: String?, roles: [String]
+    }
+    /// `state`: `ready` or a provider's code. `place`: `this_mac`, `network` or `internet`.
+    struct Provider: Decodable, Equatable, Sendable {
+        var id: String, state: String, hasKey: Bool, origin: String?, approved: Bool, place: String?, tested: Bool
+        private enum CodingKeys: String, CodingKey { case id, state, hasKey, origin, approved, place = "where", tested }
     }
     struct AI: Decodable, Equatable, Sendable {
         struct One: Decodable, Equatable, Sendable { var state: AIState }
@@ -92,6 +138,10 @@ struct SettingsState: Decodable, Equatable, Sendable {
     var work: Work
     var people: People
     var activity: Activity
+    /// These three are missing from an older robind.
+    var models: Models?
+    var choices: [Choice]?
+    var providers: [Provider]?
 
     static func decode(_ data: Data) throws -> SettingsState {
         let d = JSONDecoder()
@@ -418,6 +468,12 @@ enum SettingKey: String, CaseIterable, Sendable {
     case brain, voice
     case speakAnswers = "speak_answers", ambientHelp = "ambient_help"
     case notificationSummaries = "notification_summaries", rememberPeople = "remember_people"
+    case modelHands = "model_hands", modelAnswers = "model_answers", modelDrawing = "model_drawing"
+    case modelFallback = "model_fallback", effort, claudePath = "claude_path", codexPath = "codex_path", providers
+    case speechPauseMs = "speech_pause_ms", maxSteps = "max_steps", takeOver = "take_over", instantCommands = "instant_commands"
+    case screenshots, screenshotWidth = "screenshot_width", pointerSpeed = "pointer_speed", keepDrawings = "keep_drawings"
+    case shortcut, talkKey = "talk_key"
+    case dotChannel = "dot_channel", dotAddress = "dot_address", dotFrom = "dot_from", dotConfirmed = "dot_confirmed"
 
     var row: RowID {
         switch self {
@@ -427,17 +483,25 @@ enum SettingKey: String, CaseIterable, Sendable {
         case .ambientHelp: .ambient
         case .notificationSummaries: .summaries
         case .rememberPeople: .people
-        }
-    }
-}
-
-enum SettingValue: Equatable, Sendable {
-    case bool(Bool), text(String), null
-    var json: Any {
-        switch self {
-        case .bool(let b): b
-        case .text(let t): t
-        case .null: NSNull()
+        case .modelHands: .modelHands
+        case .modelAnswers: .modelAnswers
+        case .modelDrawing: .modelDrawing
+        case .modelFallback: .modelFallback
+        case .effort: .effort
+        case .claudePath: .claudePath
+        case .codexPath: .codexPath
+        case .providers: .providers
+        case .speechPauseMs: .speechPause
+        case .maxSteps: .maxSteps
+        case .takeOver: .takeOver
+        case .instantCommands: .instantCommands
+        case .screenshots: .screenshots
+        case .screenshotWidth: .screenshotWidth
+        case .pointerSpeed: .pointerSpeed
+        case .keepDrawings: .keepDrawings
+        case .shortcut: .shortcut
+        case .talkKey: .talkKey
+        case .dotChannel, .dotAddress, .dotFrom, .dotConfirmed: .dot
         }
     }
 }
@@ -445,6 +509,8 @@ enum SettingValue: Equatable, Sendable {
 /// The rows that can say how a save went.
 enum RowID: String, CaseIterable, Sendable {
     case brain, speak, voice, ambient, summaries, people, quiet, apps, rules, me, login, claudeCode, codexAlerts, activity
+    case modelHands, modelAnswers, modelDrawing, modelFallback, effort, claudePath, codexPath, providers
+    case speechPause, maxSteps, takeOver, instantCommands, screenshots, screenshotWidth, pointerSpeed, keepDrawings, shortcut, talkKey, dot
 }
 
 enum Note: Equatable, Sendable {
@@ -621,7 +687,7 @@ final class SettingsModel: ObservableObject {
 
     /// Times in seconds. Tests make them short.
     struct Times {
-        var slow = 0.3, saved = 2.0, answer = 5.0, restart = 15.0, lost = 3.0, wordCheck = 0.15, meQuiet = 1.0, signIn = 330.0
+        var slow = 0.3, saved = 2.0, answer = 5.0, restart = 15.0, lost = 3.0, wordCheck = 0.15, meQuiet = 1.0, signIn = 330.0, provider = 60.0
     }
     var times = Times()
 
@@ -836,7 +902,7 @@ final class SettingsModel: ObservableObject {
     // MARK: requests
 
     enum Reply: Sendable {
-        case state(SettingsState), words([String]), names([String], Int), done(Bool, String?)
+        case state(SettingsState), words([String]), names([String], Int), done(Bool, String?), provider(ProviderDone)
     }
 
     /// nil: no answer in time, or the connection ended.
@@ -870,14 +936,30 @@ final class SettingsModel: ObservableObject {
             catch { log("settings_state not readable") }
         case "settings_set":
             guard let k = (m["key"] as? String).flatMap(SettingKey.init) else { return true }
-            let v: SettingValue? = m["value"] is NSNull ? .null : (m["value"] as? Bool).map { .bool($0) } ?? (m["value"] as? String).map { .text($0) }
-            if let v { set(k, v, bySpeech: true) }
+            if let v = m["value"].flatMap(SettingValue.init(json:)) { set(k, v, bySpeech: true) }
         case "rule_checked": answer(id, .words(m["words"] as? [String] ?? []))
         case "people_names": answer(id, .names(m["names"] as? [String] ?? [], m["more"] as? Int ?? 0))
         case "settings_done": answer(id, .done(m["ok"] as? Bool ?? false, m["code"] as? String))
+        case "provider_done": answer(id, .provider(ProviderDone(m)))
         default: return false
         }
         return true
+    }
+
+    // MARK: providers
+
+    /// Asks this model one small question. nil: robind did not answer.
+    func testProvider(_ provider: String, model: String) async -> ProviderDone? {
+        await providerAnswer("provider_test", ["provider": provider, "model": model])
+    }
+    /// The models the provider has. nil: robind did not answer.
+    func providerModels(_ provider: String) async -> ProviderDone? { await providerAnswer("provider_models", ["provider": provider]) }
+    /// The Keychain item of this provider was written or removed: robind reads it again.
+    func providerKeyChanged(_ provider: String) { send(["type": "provider_key_changed", "provider": provider]) }
+
+    private func providerAnswer(_ type: String, _ fields: [String: Any]) async -> ProviderDone? {
+        guard case .provider(let d)? = await request(type, fields, within: times.provider) else { return nil }
+        return d
     }
 
     private func take(_ new: SettingsState) {
@@ -991,6 +1073,8 @@ final class SettingsModel: ObservableObject {
         pending[k] ?? state?.value(k) ?? k.standard
     }
     func isOn(_ k: SettingKey) -> Bool { value(k) == .bool(true) }
+    func text(_ k: SettingKey) -> String? { if case .text(let t) = value(k) { t } else { nil } }
+    func number(_ k: SettingKey) -> Double? { if case .number(let n) = value(k) { n } else { nil } }
 
     /// robind can't use what the file has for this key.
     func problem(_ k: SettingKey) -> String? {
@@ -999,6 +1083,7 @@ final class SettingsModel: ObservableObject {
         case .bool(let on): on ? "On" : "Off"
         case .text(let t): AIName(rawValue: t)?.title ?? "the best installed voice"
         case .null: "the best installed voice"
+        case .number, .list, .object: "the standard value"
         }
         return "settings.json has a value here that Robin can’t use, so it uses \(used)."
     }
@@ -1590,6 +1675,19 @@ extension SettingKey {
         case .voice: .null
         case .speakAnswers, .rememberPeople: .bool(true)
         case .ambientHelp, .notificationSummaries: .bool(false)
+        case .modelHands, .modelAnswers, .modelDrawing, .claudePath, .codexPath, .dotAddress, .dotFrom, .dotConfirmed: .null
+        case .modelFallback, .keepDrawings: .bool(false)
+        case .instantCommands: .bool(true)
+        case .effort, .screenshots: .text("auto")
+        case .providers: .object([:])
+        case .speechPauseMs: .number(700)
+        case .maxSteps: .number(40)
+        case .takeOver: .text("wait")
+        case .screenshotWidth: .number(1280)
+        case .pointerSpeed: .text("instant")
+        case .shortcut: .text("ctrl+alt+space")
+        case .talkKey: .text("")
+        case .dotChannel: .text("link")
         }
     }
 }
@@ -1603,6 +1701,10 @@ extension SettingsState {
         case .ambientHelp: .bool(settings.ambientHelp.value)
         case .notificationSummaries: .bool(settings.notificationSummaries.value)
         case .rememberPeople: .bool(settings.rememberPeople.value)
+        case .modelHands: pick(models?.hands)
+        case .modelAnswers: pick(models?.answers)
+        case .modelDrawing: pick(models?.drawing)
+        default: settings.newer[k]?.value ?? k.standard
         }
     }
 
@@ -1614,8 +1716,14 @@ extension SettingsState {
         case .ambientHelp: settings.ambientHelp.problem
         case .notificationSummaries: settings.notificationSummaries.problem
         case .rememberPeople: settings.rememberPeople.problem
+        case .modelHands: models?.hands.problem
+        case .modelAnswers: models?.answers.problem
+        case .modelDrawing: models?.drawing.problem
+        default: settings.newer[k]?.problem
         }
     }
+
+    private func pick(_ m: Model?) -> SettingValue { m?.value.map { .text($0) } ?? .null }
 
     /// The list from robind shows this edit.
     func has(_ e: RulesEdit) -> Bool {

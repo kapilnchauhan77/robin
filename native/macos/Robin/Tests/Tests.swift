@@ -27,6 +27,7 @@ struct Tests {
         aHeadsetThatSwitchesIsReopenedAtOnce()
         settingsFileTests()
         settingsTests()
+        contractTests()
         growingAnswer()
         growingCardStaysInPlace()
         print(failed == 0 ? "ok" : "\(failed) failed")

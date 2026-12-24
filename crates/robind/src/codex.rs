@@ -594,6 +594,11 @@ impl Codex {
         }
     }
 
+    /// New conversations go to the process at `home`: it runs, was not used up, and Codex is not paused.
+    pub fn is_home(&self, home: &Home) -> bool {
+        self.st().conn.as_ref().is_some_and(|c| c.is_alive() && std::ptr::eq(Arc::as_ptr(c), home.0.as_ptr()))
+    }
+
     /// Lets the app-server go at shutdown: it stops with its last open thread.
     pub fn stop(&self) {
         self.st().conn = None;
@@ -651,7 +656,7 @@ impl Codex {
         let id = r["thread"]["id"].as_str().ok_or("codex_error")?.to_string();
         let (tx, rx) = mpsc::unbounded_channel();
         conn.threads.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), tx);
-        Ok(Thread { codex: self.clone(), conn, id, rx, effort: self.effort_for(effort) })
+        Ok(Thread { codex: self.clone(), conn, id, rx, effort: self.effort_for(effort), unasked: Arc::default() })
     }
 }
 
@@ -730,6 +735,9 @@ impl Drop for Interrupt<'_> {
     }
 }
 
+/// The app-server process a thread is on. It does not keep the process.
+pub struct Home(Weak<Conn>);
+
 /// One conversation. Dropping it unloads the thread.
 pub struct Thread {
     codex: Codex,
@@ -737,6 +745,8 @@ pub struct Thread {
     id: String,
     rx: mpsc::UnboundedReceiver<Value>,
     effort: String,
+    /// Nobody waits for its turns yet: one that fails does not take Codex away from the questions people do ask.
+    pub unasked: Arc<AtomicBool>,
 }
 
 impl Thread {
@@ -744,9 +754,19 @@ impl Thread {
         &self.id
     }
 
+    pub fn home(&self) -> Home {
+        Home(Arc::downgrade(&self.conn))
+    }
+
     /// False once its app-server process ended, or while Codex is paused: a turn on it fails.
     pub fn alive(&self) -> bool {
         self.conn.is_alive() && !self.codex.paused()
+    }
+
+    fn pause(&self, code: &str, factor: u32) {
+        if !self.unasked.load(Ordering::SeqCst) {
+            self.codex.pause(code, factor);
+        }
     }
 
     /// Sends one user message and streams the reply text (`on(Some(text so far))`, `on(None)` before the first
@@ -769,7 +789,7 @@ impl Thread {
                 Some(by) => match tokio::time::timeout_at(by, self.rx.recv()).await {
                     Ok(m) => m,
                     Err(_) => {
-                        self.codex.pause("codex_timeout", STALL_PAUSE_FACTOR);
+                        self.pause("codex_timeout", STALL_PAUSE_FACTOR);
                         return Err("codex_timeout".into());
                     }
                 },
@@ -818,7 +838,7 @@ impl Thread {
                     }
                     let e = error_code(&p["turn"]);
                     if matches!(e.as_str(), "codex_signed_out" | "codex_limit") {
-                        self.codex.pause(&e, PAUSE_FACTOR);
+                        self.pause(&e, PAUSE_FACTOR);
                     }
                     return Err(e);
                 }

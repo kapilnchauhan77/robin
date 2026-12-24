@@ -524,5 +524,32 @@
     ]
    ]
   }
+ },
+ {
+  "name": "long-talk-no-full-stop",
+  "turns": [
+   "Heard: so the order comes in from the shop and then it goes to the payment",
+   "Heard: service and if the payment works the warehouse packs the parcel and then the driver",
+   "Heard: picks it up and brings it to the customer and the customer gets a message"
+  ],
+  "expect": {
+   "min_nodes": 4,
+   "max_nodes": 9,
+   "labels": [
+    [
+     "payment"
+    ],
+    [
+     "warehouse",
+     "pack"
+    ],
+    [
+     "driver"
+    ],
+    [
+     "customer"
+    ]
+   ]
+  }
  }
 ]

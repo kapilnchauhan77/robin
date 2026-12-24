@@ -58,15 +58,15 @@ extension Tests {
         let s = FakeScreen(), app = s.app(FakeScreen.app), w = window(s)
         s.add("AXButton", "Behind", in: w)
         let sheet = s.add("AXSheet", nil, CGRect(x: 200, y: 25, width: 400, height: 200), in: w)
-        s.add("AXStaticText", value: "Delete this note?", in: sheet)
-        s.focus = s.add("AXButton", "Delete", in: sheet)
+        s.add("AXStaticText", value: "Delete this note?", CGRect(x: 220, y: 60, width: 200, height: 20), in: sheet)
+        s.focus = s.add("AXButton", "Delete", CGRect(x: 220, y: 100, width: 80, height: 20), in: sheet)
         let bar = s.add("AXMenuBar", nil, CGRect(x: 0, y: 0, width: 1440, height: 25))
         s.link(app, kAXMenuBarAttribute, bar)
         let items = ["Apple", "Notes", "File"].map { s.add("AXMenuBarItem", $0, CGRect(x: 50, y: 0, width: 40, height: 25), in: bar) }
         let menu = s.add("AXMenu", nil, CGRect(x: 90, y: 25, width: 200, height: 300), in: items[2])
-        s.add("AXMenuItem", "Print…", in: menu)
+        s.add("AXMenuItem", "Print…", CGRect(x: 90, y: 60, width: 200, height: 20), in: menu)
         let ask = s.add("AXWindow", "Update", CGRect(x: 600, y: 300, width: 300, height: 200)) { $0.subrole = "AXDialog" }
-        s.add("AXButton", "Later", in: ask)
+        s.add("AXButton", "Later", CGRect(x: 620, y: 400, width: 80, height: 20), in: ask)
         s.lists[FakeScreen.app] = [kAXWindowsAttribute: [w, ask]]
 
         var r = walk(s).rows
@@ -146,6 +146,12 @@ extension Tests {
         let plain = look(nil)
         check(Set(plain.values) == ["e1", "e2", "e3"] && look(nil) == plain, "a look without a task counts from 1, as before")
         check(CFEqual(store.entry("e5", task: "h1")!.el, s.nodes[s.key(w)]!.children[2]), "and does not touch the ids of the task")
+        // An app that names one control twice.
+        s.nodes[s.key(w)]!.children.append(s.nodes[s.key(w)]!.children[2])
+        for n in 1...2 {
+            let ids = store.replace(walk(s), task: "h1").elements.compactMap { $0["id"] as? String }
+            check(ids.count == 4 && Set(ids).count == 4, "look \(n): no two entries have the same id")
+        }
     }
 
     static func theHashChangesWithWhatIsShown() {
@@ -198,7 +204,7 @@ extension Tests {
             got.clear()
             var m = fields
             m["task"] = "p1"
-            l.capture(id: "p1.c1", ax: true, look: TaskLook(m))
+            l.capture(id: "p1.c1", ax: true, look: TaskLook(sent(m)))
             check(within { got.first != nil }, "an answer to a look")
             return got.first ?? [:]
         }

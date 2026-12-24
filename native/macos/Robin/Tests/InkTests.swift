@@ -19,6 +19,8 @@ extension Tests {
         init() {
             ink = Ink { [unowned self] r, _ in
                 panels.append(HiddenPanel(contentRect: r, styleMask: .borderless, backing: .buffered, defer: true))
+                // As the real ones are made.
+                panels.last!.ignoresMouseEvents = true
                 return panels.last!
             }
             ink.place = { _, _ in nil }
@@ -131,6 +133,5 @@ extension Tests {
         check(ink.closeFrame != nil && !p.ignoresMouseEvents, "on a highlight, everywhere")
         button?.onClick?()
         check(ink.kinds == ["box"] && ink.closeFrame == nil && ink.isUp, "a click takes that mark and no other")
-        check(r.panels.dropLast().allSatisfy(\.ignoresMouseEvents) || r.panels.count == 1, "clicks go through the drawing itself")
     }
 }

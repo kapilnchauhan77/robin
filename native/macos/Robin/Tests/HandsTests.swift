@@ -106,7 +106,8 @@ final class FakeScreen: AXAccess, @unchecked Sendable {
             guard let f = focus, [0, 36, 51].contains(code) else { return }
             if allSelected { nodes[key(f)]?.value = ""; allSelected = false }
             if code == 51 { return }
-            nodes[key(f)]?.value = (nodes[key(f)]?.value ?? "") + (code == 36 ? "\n" : String(utf16CodeUnits: chars, count: n))
+            let value = (nodes[key(f)]?.value ?? "") + (code == 36 ? "\n" : String(utf16CodeUnits: chars, count: n))
+            nodes[key(f)]?.value = value
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
             let b = ev.type == .leftMouseDown ? "left" : ev.type == .rightMouseDown ? "right" : "middle"
             events.append("\(b) down \(at) x\(ev.getIntegerValueField(.mouseEventClickState))\(ev.flags.contains(.maskCommand) ? " cmd" : "")")
@@ -170,11 +171,16 @@ extension Tests {
             pauses = 0
             var m: [String: Any] = ["type": "act", "id": id, "task": "h1", "step": 1, "action": action]
             m["expect"] = expect
-            hands.handle(m)
+            hands.handle(Tests.sent(m))
             during?()
             Tests.check(Tests.within { !self.answers.isEmpty }, "an answer to \(action["kind"] ?? "")")
             return answers.first ?? [:]
         }
+    }
+
+    /// A message as it comes from robind: every number can be read as any kind of number.
+    static func sent(_ m: [String: Any]) -> [String: Any] {
+        try! JSONSerialization.jsonObject(with: JSONSerialization.data(withJSONObject: m)) as! [String: Any]
     }
 
     static func handsTests() {
@@ -308,7 +314,8 @@ extension Tests {
 
     static func undoPutsBackOnlyWhatRobinChanged() {
         let r = HandsRig(), s = r.screen
-        let page = s.add("AXWebArea"), city = s.add("AXTextField", "City", value: "Bonn"), web = s.add("AXTextField", "Town", value: "Ghent", in: page), pass = s.add("AXTextField", "PIN") { $0.subrole = "AXSecureTextField" }
+        let page = s.add("AXWebArea"), city = s.add("AXTextField", "City", value: "Bonn"), web = s.add("AXTextField", "Town", value: "Ghent", CGRect(x: 100, y: 200, width: 80, height: 20), in: page)
+        let pass = s.add("AXTextField", "PIN", CGRect(x: 100, y: 300, width: 80, height: 20)) { $0.subrole = "AXSecureTextField" }
         r.look(["e1": city, "e2": web, "e3": pass])
         for (id, el, old) in [("e1", city, "Bonn"), ("e2", web, "Ghent")] {
             check(r.act(["kind": "set_value", "el": id, "text": "Delft"])["undo"] as? Bool == true && s.text(el) == "Delft", "\(id): robind hears that it can be undone")
@@ -324,6 +331,7 @@ extension Tests {
         check(r.act(["kind": "undo", "step": 1])["error"] as? String == "cannot_undo" && s.text(city) == "Bonn! and more", "what the user wrote after it stays")
         s.change(city) { $0.value = "Bonn!" }
         r.hands.handle(["type": "act", "id": "h2.1", "task": "h2", "step": 1, "action": ["kind": "wait", "ms": 0]])
+        check(within { r.answers.contains { $0["id"] as? String == "h2.1" } }, "another task does something")
         check(r.act(["kind": "undo", "step": 1])["error"] as? String == "cannot_undo", "a new task forgets the texts of the one before")
         s.focus = pass
         check(r.act(["kind": "undo", "step": 7])["error"] as? String == "cannot_undo", "a step that changed no text")
@@ -432,7 +440,7 @@ extension Tests {
 
     static func aValueIsSetOnlyInItsField() {
         let r = HandsRig(), s = r.screen
-        let page = s.add("AXWebArea"), field = s.add("AXTextField", "City", value: "Bonn", in: page), other = s.add("AXTextArea", "Letter", value: "Dear Dana")
+        let page = s.add("AXWebArea"), field = s.add("AXTextField", "City", value: "Bonn", in: page), other = s.add("AXTextArea", "Letter", value: "Dear Dana", CGRect(x: 100, y: 300, width: 80, height: 20))
         r.look(["e1": field])
         s.focus = other
         s.takesFocus = false

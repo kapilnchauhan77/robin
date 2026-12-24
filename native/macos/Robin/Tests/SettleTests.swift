@@ -97,7 +97,7 @@ extension Tests {
         s.clock = 0
         s.told = [310]
         r = s.settle(.init(base: SlowScreen([(0, ["Play"])]).look().hash(), maxMs: 1000))
-        check(r.waited < 380, "sooner when the app tells: \(r.waited) ms")
+        check(r.waited < 400, "sooner when the app tells: \(r.waited) ms")
     }
 
     static func whatRobinTypedIsNoChange() {

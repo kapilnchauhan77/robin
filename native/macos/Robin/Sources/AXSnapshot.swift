@@ -137,8 +137,9 @@ final class ElementStore {
 
     /// The same accessibility object first. An app that builds its controls anew gets the id by role, label and place.
     private func ids(_ rows: [ListedElement], _ k: Known) -> [String] {
-        var out = rows.map { r in k.ids[AXKey(r.el)].flatMap { $0.role == r.role ? $0.id : nil } }
-        var taken = Set(out.compactMap { $0 })
+        var taken = Set<String>()
+        // Some apps list an element twice.
+        var out = rows.map { r in k.ids[AXKey(r.el)].flatMap { $0.role == r.role && taken.insert($0.id).inserted ? $0.id : nil } }
         for (i, r) in rows.enumerated() where out[i] == nil {
             func away(_ o: ListedElement) -> CGFloat { hypot(o.frame.midX - r.frame.midX, o.frame.midY - r.frame.midY) }
             let same = k.previous.filter { !taken.contains($0.id) && $0.row.role == r.role && $0.row.label == r.label && away($0.row) < 24 }

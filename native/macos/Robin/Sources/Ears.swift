@@ -544,8 +544,12 @@ final class Ears: @unchecked Sendable {
     // MARK: results
 
     private static func join(_ a: String, _ b: String) -> String {
-        a.isEmpty ? b : b.isEmpty ? a : a + " " + b
+        a.isEmpty ? b : b.isEmpty ? a : hasWords(b) ? a + " " + b : a + b
     }
+
+    /// The recogniser can send the "?" of a question as a result of its own, with a time after the quiet. A piece without
+    /// letters or digits belongs to the text before it.
+    private static func hasWords(_ t: String) -> Bool { t.contains { $0.isLetter || $0.isNumber } }
 
     /// Quiet after speech before the utterance is closed, by what it says so far.
     private func finalizeMs(_ text: String) -> Double {
@@ -569,14 +573,21 @@ final class Ears: @unchecked Sendable {
     /// result that are not in `ended`. Inside a result the times of words can be off by a second ("Robin … open Notes"
     /// can put "open" before the quiet), so there only the wake word starts something new. Under the lock.
     private func endEarlier(_ parts: [Part], final: Bool) -> String {
-        var t = "", at = committedEnd
-        for (i, p) in parts.enumerated() {
-            let before = Ears.join(committed, t.trimmingCharacters(in: .whitespacesAndNewlines))
-            if i == 0 || (final && Ears.startsWithWake(p.text)), !before.isEmpty, !Ears.isWakeOnly(before),
+        var t = "", at = committedEnd, first = true
+        for p in parts {
+            guard Ears.hasWords(p.text) else {
+                if !committed.isEmpty || !t.isEmpty { t += p.text }     // else its text is in `ended`
+                continue
+            }
+            // A "?" that was the whole result before this one is not reported again.
+            let mark = t.isEmpty && !Ears.hasWords(volatileText) ? volatileText : ""
+            let before = Ears.join(committed, t.trimmingCharacters(in: .whitespacesAndNewlines) + mark)
+            if first || (final && Ears.startsWithWake(p.text)), !before.isEmpty, !Ears.isWakeOnly(before),
                (p.start - at) * 1000 >= finalizeMs(before) {
                 ended.append((before, givenAt - (given - at) * 1000))
                 committed = ""; volatileText = ""; t = ""
             }
+            first = false
             t += p.text; at = p.end
         }
         return t.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -602,10 +613,12 @@ final class Ears: @unchecked Sendable {
             t = endEarlier(parts, final: final)
             if !behind { sendEnded() }
         }
+        // Its text was sent: alone it is no utterance.
+        if committed.isEmpty && !Ears.hasWords(t) { t = "" }
         if traceText { log("trace result u=\(utterance) final=\(final) end=\(end.map { String(Int($0)) } ?? "-") heard=\(Int(heard)) text=\(t)") }
         if final {
             committed = Ears.join(committed, t)
-            committedEnd = parts.last?.end ?? committedEnd
+            committedEnd = parts.last { Ears.hasWords($0.text) }?.end ?? committedEnd
             volatileText = ""
             // A forced finalise closes the utterance when it returns (right after its results). A final the
             // recogniser made on its own closes it only if the speaker has been quiet long enough already.

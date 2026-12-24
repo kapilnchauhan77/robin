@@ -233,6 +233,8 @@ struct Brains {
     offers: Offers,
     /// P6: `rules.md`, `me.md`, a dropped subject, the phone link and the front app.
     rules: Arc<Live<Rules>>,
+    /// The rules that [`Brains::follow_rules`] saw last.
+    rules_seen: Arc<Rules>,
     me: Arc<Live<Me>>,
     inbox: Inbox,
     remote: Option<(Remote, mpsc::UnboundedSender<Msg>)>,
@@ -344,13 +346,15 @@ impl Brains {
         outs
     }
 
-    /// Notification summaries were turned off: what was read so far goes, and an open card ends as expired.
+    /// Notification summaries were turned off: what was read so far goes, an open card ends as expired, and a question
+    /// that waits for them is told.
     fn drop_notifications(&mut self, now: f64) -> Vec<Out> {
         if let Some(h) = self.notify_job.take() {
             h.abort();
         }
         let card = self.notify_card.take().filter(|id| self.notify.owns(id));
-        let r = self.notify.replaced(now);
+        let mut r = self.notify.replaced(now);
+        r.extend(self.notify.turned_off(self.busy()));
         let mut outs = self.notify_outs(r);
         outs.extend(card.map(|id| Out::Send(Outgoing::DismissChoice { id })));
         self.notify = Notify::new();
@@ -391,6 +395,10 @@ impl Brains {
         if !Arc::ptr_eq(&new, &old) && new.speak_answers.value != self.voice_on {
             self.voice_on = new.speak_answers.value;
             eprintln!("robind: speak_answers changed");
+            // A lesson has its own mute.
+            if !self.voice_on && !self.teach.active() {
+                outs.push(Out::Send(Outgoing::SpeakStop));
+            }
         }
         if new.ambient_help.value != old.ambient_help.value {
             eprintln!("robind: ambient_help changed");
@@ -750,6 +758,21 @@ impl Brains {
             let _ = self.ev_tx.send(Ev::News(cards));
         }
         rest
+    }
+
+    /// An app came onto the ignore list: what was already read from it goes before anything uses it again.
+    fn follow_rules(&mut self, now: f64) -> Vec<Out> {
+        let rules = self.rules.get();
+        let old = std::mem::replace(&mut self.rules_seen, rules.clone());
+        if rules.ignore_apps.iter().all(|a| old.ignore_apps.contains(a)) {
+            return vec![];
+        }
+        let (card, r) = self.notify.on_rules(now, &rules);
+        let mut outs = self.notify_outs(r);
+        outs.extend(card.map(|id| Out::Send(Outgoing::DismissChoice { id })));
+        let r = self.monitor.on_ignored(&rules);
+        outs.extend(self.monitor_outs(r));
+        outs
     }
 
     /// When `graph.json` changed (a refresh replaced it), reads and parses it on a worker thread: the result comes back
@@ -1746,8 +1769,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let names_dir = Contacts::default_dir().filter(|_| home_run);
     let mut b = Brains {
         look, pool, hands, fast, strong: None, strong_model, hands_brain, hub, tools_asked: false, mem, offers: Offers::new(),
-        rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, front_sent: Default::default(), tool_call: None, ambient_job: None, ambient_check: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![], model_jobs: vec![],
-        notify: Notify::new(), notify_card: None, notify_job: None, notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, agents: Agents::new(home_dir()), ev_tx: ev_tx.clone(),
+        rules_seen: rules_live.get(), rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, front_sent: Default::default(), tool_call: None, ambient_job: None, ambient_check: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![], model_jobs: vec![],
+        notify: Notify::started(now_ms()), notify_card: None, notify_job: None, notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, agents: Agents::new(home_dir()), ev_tx: ev_tx.clone(),
         contacts: Contacts::start(applied.remember_people.value, names_dir.clone()), names_dir, stored_count: 0, names_dirty: true, forget_card: None,
         history: History::start(home_run, history::default_dir()), history_job: None,
         agent_runs: Vec::new(),
@@ -2386,11 +2409,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("robind: notify {}", if h == notify::Hook::Ask { "ask" } else { "act" });
                     let now = now_ms();
                     let r = match &h {
-                        // Nothing was read: "Nothing needs you" could be false.
-                        notify::Hook::Ask if !b.applied.notification_summaries.value => {
-                            let text = "Notification summaries are off, so I can\u{2019}t tell. Turn them on in Settings, Privacy.".to_string();
-                            vec![NOut::Send(Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: false })]
-                        }
+                        notify::Hook::Ask if !b.applied.notification_summaries.value => vec![notify::off_card()],
                         notify::Hook::Ask => {
                             let busy = b.busy();
                             b.notify.ask(now, busy)
@@ -2688,7 +2707,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let parts = split.tick(now, |t| engine.takes_part(now, t));
                     hear(now, parts, &mut engine, &client, &mut audit, &mut b, &dg);
                 }
-                let mut outs = engine.tick(now_ms());
+                let mut outs = b.follow_rules(now);
+                outs.extend(engine.tick(now_ms()));
                 outs.extend(b.look.tick(now_ms()));
                 outs.extend(b.hands.tick(now_ms()));
                 if b.inbox.tick(now_ms()) {
@@ -2732,6 +2752,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             ev = ev_rx.recv() => {
                 let Some(ev) = ev else { break };
+                let outs = b.follow_rules(now_ms());
+                flush(outs, &client, &mut audit, &mut b, &dg);
                 let Some(ev) = b.when_free(now_ms(), ev) else { continue };
                 match ev {
                     Ev::News(cards) => flush(cards.into_iter().map(Out::Send).collect(), &client, &mut audit, &mut b, &dg),
@@ -3305,7 +3327,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 // Counts only: the app name, title and text are never logged.
                                 eprintln!("robind: notification (buffered {})", b.notify.len());
                                 let g = b.notify_gate(now);
-                                let r = b.notify.on_note(now, &b.rules.get().name_of(&app, &names), &title, &body, &b.rules.get(), &g);
+                                let rules = b.rules.get();
+                                let app = rules.name_of(&app, &names);
+                                if !rules.ignores_app(&app) {
+                                    b.notify.app_names(&app, names);
+                                }
+                                let r = b.notify.on_note(now, &app, &title, &body, &rules, &g);
                                 b.notify_outs(r)
                             }
                             Incoming::ActionResult { id, ok, error, t_done } => {

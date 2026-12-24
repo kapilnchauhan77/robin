@@ -392,6 +392,59 @@ fn a_card_nobody_asked_for_waits_until_the_answer_has_gone() {
 }
 
 #[test]
+fn a_question_that_waits_for_its_answer_is_told_when_summaries_are_turned_off() {
+    let dir = temp_dir();
+    std::fs::write(dir.join("settings.json"), "{\"notification_summaries\": true}").unwrap();
+    let child = robind(&dir).env("FAKE_DELAY", "60").spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    send(&mut s, serde_json::json!({"type":"notification","app":"Mail","title":"Dana","body":"The slides, please.","t":now_ms()}));
+    send(&mut s, transcript(1, "Robin, what did I miss?", true, Some(now_ms() - 50.0)));
+    while next(&mut s, "presence", 5000).expect("it checks")["label"] != "Checking your notifications\u{2026}" {}
+    std::fs::write(d.dir.join("settings.json"), "{\"notification_summaries\": false}").unwrap();
+    send(&mut s, serde_json::json!({"type":"settings_reload","id":2}));
+    assert_eq!(next(&mut s, "presence", 5000).expect("the mark ends")["state"], "idle");
+    let (text, _) = card(&mut s, 5000).expect("an answer");
+    assert_eq!(text, "Notification summaries are off, so I can\u{2019}t tell. Turn them on in Settings, Privacy.");
+}
+
+#[test]
+fn a_notification_is_forgotten_when_its_app_comes_onto_the_ignore_list() {
+    let dir = temp_dir();
+    std::fs::write(dir.join("settings.json"), "{\"notification_summaries\": true}").unwrap();
+    let child = robind(&dir).env("FAKE_DELAY", "1").spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    let mut u = 0;
+    let mut miss = |s: &mut UnixStream| {
+        u += 1;
+        send(s, transcript(u, "Robin, what did I miss?", true, Some(now_ms() - 50.0)));
+        card(s, 20_000).expect("an answer").0
+    };
+    send(&mut s, serde_json::json!({"type":"notification","app":"Signal","title":"Dana","body":"See you at 8.","t":now_ms()}));
+    assert!(miss(&mut s).ends_with("\nSignal: Dana"));
+    std::fs::create_dir_all(d.dir.join("Robin")).unwrap();
+    std::fs::write(d.dir.join("Robin/rules.md"), "## Ignore apps\n- Signal\n").unwrap();
+    let t0 = Instant::now();
+    while miss(&mut s) != "Nothing needs you. No notifications since Robin started." {
+        assert!(t0.elapsed() < Duration::from_secs(20), "the rules are read within 2 s");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+#[test]
+fn turning_spoken_answers_off_stops_the_one_being_said() {
+    let dir = temp_dir();
+    let child = robind(&dir).env("FAKE_SAY", "A shopping list.").spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    assert!(answer_is_spoken(&mut s, 1));
+    std::fs::write(d.dir.join("settings.json"), "{\"speak_answers\": false}").unwrap();
+    send(&mut s, serde_json::json!({"type":"settings_reload","id":2}));
+    next(&mut s, "speak_stop", 5000).expect("the voice stops");
+}
+
+#[test]
 fn a_paused_task_still_says_so_after_another_command() {
     let (_d, mut s, _) = start();
     let mut say = |u: i64, text: &str| send(&mut s, transcript(u, text, true, Some(now_ms() - 50.0)));

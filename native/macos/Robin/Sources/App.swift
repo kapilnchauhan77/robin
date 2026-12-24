@@ -107,6 +107,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
             if wasBusy || asked || lost { self.ink.showCard("I restarted. Please ask again.", ttlMs: 8000, error: false) }
         }
         daemon.onDisconnect = { [weak self] in MainActor.assumeIsolated { self?.model.disconnected() } }
+        daemon.onNotHeard = { [weak self] in
+            MainActor.assumeIsolated { self?.ink.showCard("I didn\u{2019}t get that. Please ask again.", ttlMs: 8000, error: false) }
+        }
         daemon.onStuck = { [weak self] text in
             MainActor.assumeIsolated {
                 self?.model.helperStopped()

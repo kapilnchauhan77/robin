@@ -558,7 +558,7 @@ pub fn parse_answer(text: &str) -> Result<Answer, String> {
 
 /// Screenshot pixels → global screen points (the same mapping as Look's marks).
 pub fn to_global(x: f64, y: f64, img_w: f64, img_h: f64, d: Rect) -> (f64, f64) {
-    let m = look::Mark { kind: look::MarkKind::Circle, x, y, w: 0.0, h: 0.0, text: None };
+    let m = look::Mark::new(look::MarkKind::Circle, Rect { x, y, w: 0.0, h: 0.0 }, None);
     let p = look::to_points(&m, img_w, img_h, d);
     (p.x, p.y)
 }
@@ -1324,7 +1324,7 @@ impl Hands {
         let Some(t) = self.task.as_mut() else { return };
         t.caps += 1;
         let cap = format!("{}.c{}", t.id, t.caps);
-        send(out, Outgoing::CaptureScreen { id: cap.clone(), ax: true });
+        send(out, Outgoing::CaptureScreen { id: cap.clone(), ax: true, look: Default::default() });
         t.phase = Phase::Look { cap };
         t.deadline = now + SCREEN_WAIT_MS;
     }
@@ -1561,7 +1561,7 @@ impl Hands {
         let text = format!("{} {hint}", cut(&question, 200));
         presence(out, PresenceState::Acting, WAITING_ANSWER);
         // The card's own timeout runs past ours, so the task ends as unanswered, not as cancelled.
-        send(out, Outgoing::ChoiceCard { id: choice.clone(), text, yes: String::new(), no: "Cancel".into(), ttl_ms: ASK_MS as u64 + 2000, options: options.clone() });
+        send(out, Outgoing::ChoiceCard { id: choice.clone(), text, yes: String::new(), no: "Cancel".into(), ttl_ms: ASK_MS as u64 + 2000, options: options.clone(), click_only: false });
         t.phase = Phase::Ask { choice, question, options, since: now };
         t.deadline = now + ASK_MS;
     }
@@ -1938,7 +1938,7 @@ impl Hands {
                 let app = t.screen.as_ref().and_then(|s| s.front_app.clone()).unwrap_or_default();
                 let (text, yes) = describe(&p, &app);
                 presence(out, PresenceState::Acting, WAITING_OK);
-                send(out, Outgoing::ChoiceCard { id: choice.clone(), text, yes, no: "Cancel".into(), ttl_ms: APPROVAL_MS as u64, options: vec![] });
+                send(out, Outgoing::ChoiceCard { id: choice.clone(), text, yes, no: "Cancel".into(), ttl_ms: APPROVAL_MS as u64, options: vec![], click_only: false });
                 t.phase = Phase::Approve { choice, planned: Box::new(p), since: now, touched: None };
                 t.deadline = now + APPROVAL_MS;
             }
@@ -1979,7 +1979,7 @@ impl Hands {
             }
             a => {
                 let snapshot = t.screen.as_ref().and_then(|s| s.snapshot.clone());
-                send(out, Outgoing::Act { id: act.clone(), task: t.id.clone(), step, snapshot, action: p.wire });
+                send(out, Outgoing::Act { id: act.clone(), task: t.id.clone(), step, snapshot, action: p.wire, expect: None });
                 if matches!(a, Action::Skill { name, .. } if name.starts_with("mail.")) { MAIL_WAIT_MS } else { ACT_WAIT_MS }
             }
         };
@@ -2227,7 +2227,7 @@ mod tests {
         o.iter().filter_map(|x| if let Out::Audit(v) = x { Some(v) } else { None }).collect()
     }
     fn cap(o: &[Out]) -> String {
-        sends(o).iter().find_map(|m| if let Outgoing::CaptureScreen { id, ax: true } = m { Some(id.clone()) } else { None }).expect("capture")
+        sends(o).iter().find_map(|m| if let Outgoing::CaptureScreen { id, ax: true, .. } = m { Some(id.clone()) } else { None }).expect("capture")
     }
     fn act(o: &[Out]) -> Option<(String, Value)> {
         sends(o).iter().find_map(|m| if let Outgoing::Act { id, action, .. } = m { Some((id.clone(), action.clone())) } else { None })

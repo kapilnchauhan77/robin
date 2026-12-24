@@ -1219,7 +1219,7 @@ mod tests {
         s.sent(10_200.0, &Outgoing::AnswerCard { id: "l1".into(), text: "It is here.".into(), ttl_ms: 8000, error: false });
         assert!(!s.free(18_000.0) && s.free(18_200.0));
         // A Hands approval: until dismissed.
-        s.sent(11_000.0, &Outgoing::ChoiceCard { id: "h1".into(), text: "Press Send?".into(), yes: "Send".into(), no: "Cancel".into(), ttl_ms: 60_000, options: vec![] });
+        s.sent(11_000.0, &Outgoing::ChoiceCard { id: "h1".into(), text: "Press Send?".into(), yes: "Send".into(), no: "Cancel".into(), ttl_ms: 60_000, options: vec![], click_only: false });
         assert!(!s.free(12_000.0));
         s.sent(13_000.0, &Outgoing::DismissChoice { id: "h1".into() });
         assert!(s.free(13_000.0));

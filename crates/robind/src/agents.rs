@@ -1147,7 +1147,7 @@ impl Agents {
                 let id = self.id();
                 let (text, options) = crate::teach::pick_card(&format!("Which document?\n{}", quote(&question, 200)), names);
                 self.set_card(now, id.clone(), Shown::DocPick { dir, files, question });
-                vec![GOut::Send(Outgoing::ChoiceCard { id, text, yes: String::new(), no: "Cancel".into(), ttl_ms: ASK_TTL_MS, options }), rec]
+                vec![GOut::Send(Outgoing::ChoiceCard { id, text, yes: String::new(), no: "Cancel".into(), ttl_ms: ASK_TTL_MS, options, click_only: false }), rec]
             }
         }
     }
@@ -1222,7 +1222,7 @@ impl Agents {
                         let rec = audit(now, "message", json!({"found": cands.len()}));
                         let text = format!("Which agent should get {}?", quote(&msg, 120));
                         self.set_card(now, id.clone(), Shown::Pick { cands, msg });
-                        vec![GOut::Send(Outgoing::ChoiceCard { id, text, yes: String::new(), no: "Cancel".into(), ttl_ms: ASK_TTL_MS, options }), rec]
+                        vec![GOut::Send(Outgoing::ChoiceCard { id, text, yes: String::new(), no: "Cancel".into(), ttl_ms: ASK_TTL_MS, options, click_only: false }), rec]
                     }
                 }
             }
@@ -1246,7 +1246,7 @@ impl Agents {
                 }
                 let rec = audit(now, "handoff_offer", json!({"new_project": project.new}));
                 self.set_card(now, id.clone(), Shown::Handoff { question, history, order, project: project.path, new: project.new, research: agent.is_none() });
-                vec![GOut::Send(Outgoing::ChoiceCard { id, text, yes: String::new(), no: "Cancel".into(), ttl_ms: ASK_TTL_MS, options }), rec]
+                vec![GOut::Send(Outgoing::ChoiceCard { id, text, yes: String::new(), no: "Cancel".into(), ttl_ms: ASK_TTL_MS, options, click_only: false }), rec]
             }
         }
     }
@@ -1276,7 +1276,7 @@ impl Agents {
         }
         let rec = audit(now, "confirm", json!({"agent": s.agent.as_str(), "fork": fork, "folder": detail_hash(&s.cwd)}));
         self.set_card(now, id.clone(), Shown::Confirm { s: s.clone(), msg, fork });
-        vec![GOut::Send(Outgoing::ChoiceCard { id, text, yes: "Send".into(), no: "Cancel".into(), ttl_ms: ASK_TTL_MS, options: vec![] }), rec]
+        vec![GOut::Send(Outgoing::ChoiceCard { id, text, yes: "Send".into(), no: "Cancel".into(), ttl_ms: ASK_TTL_MS, options: vec![], click_only: false }), rec]
     }
 
     /// The list card: waiting first, then working, done and idle; newest first in each. At most 8 rows.

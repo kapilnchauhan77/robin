@@ -194,6 +194,22 @@ fn settings_state_comes_on_connect_and_answers_a_reload_with_the_file_in_use() {
     assert!(!log.contains("Mail") && !log.contains("Slack") && !log.contains("speak_answers"), "{log}");
 }
 
+/// A bar that comes before the part of robind that takes its words must not wait for an answer, and nothing it sends may
+/// cost the connection.
+#[test]
+fn typed_words_are_answered_and_every_new_message_is_taken() {
+    let (_d, mut s, audit) = start();
+    let sent: serde_json::Value = serde_json::from_str(include_str!("fixtures/contracts.json")).unwrap();
+    for m in sent["to_daemon"].as_object().unwrap().values() {
+        send(&mut s, m.clone());
+    }
+    assert_eq!(next(&mut s, "typed_ok", 2000).expect("an answer"), serde_json::json!({"type": "typed_ok", "id": "t1", "as": "refused"}));
+    send(&mut s, serde_json::json!({"type": "settings_reload", "id": 5}));
+    assert_eq!(state_when(&mut s, "the connection stays", |m| m["reply_to"] == 5)["v"], 1);
+    let log = std::fs::read_to_string(&audit).unwrap();
+    assert!(!log.contains("Dana") && !log.contains("9f3a0c12") && !log.contains("Delete this note"), "{log}");
+}
+
 #[test]
 fn an_open_settings_window_hears_of_a_change_until_it_closes() {
     let (d, mut s, _audit) = start();

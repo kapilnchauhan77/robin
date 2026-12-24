@@ -122,6 +122,11 @@ pub struct Config {
     pub no_open: bool,
 }
 
+/// The Claude model that draws when Codex does not.
+pub fn claude_model() -> String {
+    std::env::var("ROBIN_DIAGRAM_MODEL").unwrap_or_else(|_| "haiku".into())
+}
+
 impl Config {
     pub fn from_env() -> Config {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
@@ -129,7 +134,7 @@ impl Config {
             claude: session::find_claude(),
             codex: crate::brain::Brain::current().codex(),
             spare: !std::env::var("ROBIN_DIAGRAM_SPARE").is_ok_and(|v| v == "0"),
-            model: std::env::var("ROBIN_DIAGRAM_MODEL").unwrap_or_else(|_| "haiku".into()),
+            model: claude_model(),
             boards_dir: std::env::var_os("ROBIN_BOARDS_DIR").map(PathBuf::from).unwrap_or_else(|| home.join("Robin/boards")),
             assets: board::find_assets(),
             no_open: std::env::var("ROBIN_BOARD_NO_OPEN").is_ok_and(|v| v == "1"),

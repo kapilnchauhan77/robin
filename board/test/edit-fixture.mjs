@@ -188,6 +188,14 @@ const order = (await scene()).map((e) => e.id);
 const mine = order.findIndex((id) => !id.startsWith('rb-'));
 check('what the user drew stays in front of a group', mine > order.indexOf('rb-g-be'), order.join());
 
+await open();
+await feed({ title: 'Checkout Service', groups: [], nodes: [], edges: [] });
+await settle();
+const alone = (await scene()).filter((e) => !e.isDeleted).map((e) => e.text);
+const at = await page.evaluate(() => window.__robinScreenBox('rb-title'));
+check('a title with nothing under it yet is drawn, in view', alone.join() === 'Checkout Service' && at?.w > 0 && at.x > 0 && at.x + at.w < 1440 && at.y > 0 && at.y < 900, JSON.stringify([alone, at]));
+
+await open();
 await page.evaluate(() => { window.__ws.readyState = 3; window.__sent = []; });
 await page.mouse.click(...(await middle('rb-n-mail')));
 await page.keyboard.press('Escape');

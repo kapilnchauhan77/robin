@@ -3574,11 +3574,11 @@ mod tests {
         assert_eq!(crate::rules::check("open in `iTerm2`", &apps()).app.as_deref(), Some("iTerm2"));
     }
 
-    /// An app that is nowhere among the installed ones: only the look says that it has two names.
+    /// Only the look says that the app has two names: it is not among the installed ones, or there under one of them.
     #[test]
     fn a_rule_holds_for_every_name_that_the_look_has() {
-        let refused = |rules: &str, names: &[&str]| {
-            let mut h = Hands::new(AppIndex::from_entries(vec![]));
+        let refused_with = |installed: &[&str], rules: &str, names: &[&str]| {
+            let mut h = Hands::new(AppIndex::from_entries(installed.iter().map(|p| AppEntry::new(p.into(), None)).collect()));
             h.set_context(Arc::new(Rules::parse(rules)), Arc::new(Me::default()));
             let o = h.on_hook(0.0, &Hook::Start { utt: 1, goal: "do it".into(), speech_end: None, trust: Default::default() });
             h.on_screen(50.0, &Screen { front_app: Some("iTerm2".into()), names: names.iter().map(|n| n.to_string()).collect(), ..screen(&cap(&o), std_els()) });
@@ -3586,7 +3586,10 @@ mod tests {
             let o = h.on_model_done(100.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"press","el":"e2"}}"#.into()));
             card(&o).as_deref() == Some(ERR_RULE)
         };
+        let refused = |rules: &str, names: &[&str]| refused_with(&[], rules, names);
         let both = ["iTerm2", "iTerm"];
+        let file = "## Never\n- press bold in `iTerm`\n";
+        assert!(refused_with(&["/nowhere/iTerm.app"], file, &both) && !refused_with(&["/nowhere/iTerm.app"], file, &["iTerm2"]));
         for rule in ["press bold in `iTerm`", "press bold in `iTerm2`", "press bold in iTerm", "press bold in iTerm2"] {
             assert!(refused(&format!("## Never\n- {rule}\n"), &both), "{rule}");
         }

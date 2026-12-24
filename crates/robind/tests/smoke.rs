@@ -278,6 +278,23 @@ fn what_did_i_miss_says_when_notification_summaries_are_off() {
     }
 }
 
+#[test]
+fn a_paused_task_still_says_so_after_another_command() {
+    let (_d, mut s, _) = start();
+    let mut say = |u: i64, text: &str| send(&mut s, transcript(u, text, true, Some(now_ms() - 50.0)));
+    say(1, "Robin, type hello");
+    say(2, "Robin, wait");
+    say(3, "Robin, open Calculator");
+    let id = next(&mut s, "action", 5000).expect("the app opens")["id"].clone();
+    send(&mut s, serde_json::json!({"type":"action_result","id":id,"ok":true,"error":null,"t_done":now_ms()}));
+    let mut marks = vec![];
+    while let Some(m) = next(&mut s, "presence", 2500) {
+        marks.push((m["state"].as_str().unwrap().to_string(), m["label"].as_str().unwrap_or("").to_string()));
+    }
+    let paused = ("heard".to_string(), "Paused. Say \u{201C}go on\u{201D}".to_string());
+    assert!(marks.len() > 1 && marks.last() == Some(&paused), "{marks:?}");
+}
+
 /// The next `settings_state` that `want` holds for: an open settings window gets each change within a second.
 fn state_when(s: &mut UnixStream, what: &str, want: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
     let until = Instant::now() + Duration::from_secs(20);

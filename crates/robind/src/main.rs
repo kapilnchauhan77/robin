@@ -2137,6 +2137,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 label: Some(dg.resting_label()),
                             }
                         }
+                        // While a task is paused, it rests on what the user has to say.
+                        robind::ipc::Outgoing::Presence { state: robind::ipc::PresenceState::Idle, .. } => b.hands.pause_mark().unwrap_or(m),
                         m => m,
                     };
                     if let robind::ipc::Outgoing::Card { ttl_ms, .. } | robind::ipc::Outgoing::AnswerCard { ttl_ms, .. } = &m {

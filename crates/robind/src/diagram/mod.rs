@@ -192,6 +192,8 @@ pub struct Piece {
     pub request: bool,
     /// Talk with Robin's name in it: a part of it may be meant for Robin. The model tells.
     pub maybe: bool,
+    /// The drawing was blank when it went to the model, and nothing went before it: "draw our bakery" names the picture.
+    pub opens: bool,
     /// The model may end the drawing over this: it can be for Robin, and speaks of an end (`phrase::asks_end`).
     pub may_end: bool,
     /// Not for the model: a removal whose last word never came. The person is asked for the name.
@@ -202,7 +204,7 @@ impl Piece {
     fn new(text: String, speech_end: Option<f64>, request: bool) -> Piece {
         let maybe = !request && norm_words(&text).iter().any(|w| phrase::is_name(w));
         let may_end = (request || maybe) && phrase::asks_end(&text, maybe);
-        Piece { words: text.split_whitespace().count(), text, speech_end, request, maybe, may_end, no_name: false }
+        Piece { words: text.split_whitespace().count(), text, speech_end, request, maybe, opens: false, may_end, no_name: false }
     }
 
     /// Said after an end was asked for, it may be a wish to go on: the model tells. A mere goodbye is none.
@@ -1099,6 +1101,8 @@ struct Turn {
     first_rev: Option<u64>,
     ops: u32,
     changed: u32,
+    /// Shapes it put on the board: the number the mark shows.
+    shapes: i64,
     bad_lines: u32,
     done: Option<f64>,
     drawn: Option<f64>,
@@ -1761,14 +1765,14 @@ impl Ctl {
     }
 
     /// After a turn: what it did, for a moment, then the resting label.
-    fn turn_label(&mut self, now: f64, changed: u32) {
+    fn turn_label(&mut self, now: f64, shapes: i64) {
         let resting = self.resting_label();
         self.set_resting(&resting);
         let Some(st) = self.st.as_mut() else { return };
         if st.stopping.is_some() {
             return;
         }
-        let text = match changed {
+        let text = match shapes {
             0 if st.graph.nodes.is_empty() => "Nothing to draw yet".to_string(),
             0 => "Nothing new to draw".to_string(),
             1 => "Drew 1 shape".to_string(),
@@ -2114,10 +2118,18 @@ impl Ctl {
         // Words that may end the drawing go without the requests after them: the model draws nothing said after an end.
         let end = st.queue.iter().position(|p| p.may_end).filter(|&e| st.queue[e + 1..].iter().any(Piece::takes_end_back));
         let later = st.queue.split_off(end.map_or(st.queue.len(), |e| e + 1));
-        let pieces = std::mem::replace(&mut st.queue, later);
+        let mut pieces = std::mem::replace(&mut st.queue, later);
         let old = st.before_point.min(pieces.len());
         st.before_point -= old;
         let no_mark = old > 0 && !pieces[old..].iter().any(|p| p.request || p.maybe);
+        // A box somebody asks for is shown now if the drawing holds it back. The model hears of it in the note.
+        if let Some(p) = pieces.first_mut() {
+            p.opens |= st.graph.is_blank();
+        }
+        let had = st.graph.shapes();
+        let orders = pieces.iter().filter(|p| (p.request || p.maybe) && phrase::box_order(&p.text, p.opens) == phrase::BoxOrder::Yes);
+        let shown = st.graph.begin_turn(orders.map(|p| p.text.as_str()));
+        let shapes = st.graph.shapes() as i64 - had as i64;
         let note = (st.graph.rev != cur.seed_rev).then_some(&st.graph);
         let mut notes = std::mem::take(&mut st.notes);
         if st.next.is_some() {
@@ -2143,10 +2155,11 @@ impl Ctl {
             speech_end: pieces.first().and_then(|p| p.speech_end),
             pieces,
             first_token: None,
-            first_op: None,
-            first_rev: None,
+            first_op: shown.then_some(now),
+            first_rev: shown.then_some(st.graph.rev),
             ops: 0,
-            changed: 0,
+            changed: u32::from(shown),
+            shapes,
             bad_lines: 0,
             done: None,
             drawn: None,
@@ -2156,6 +2169,11 @@ impl Ctl {
             end: false,
             elsewhere: false,
         });
+        if shown {
+            self.push_graph();
+            self.save.mark(now);
+        }
+        let Some(cur) = self.st.as_mut().and_then(|st| st.cur.as_mut()) else { return };
         if let Err(e) = cur.s.send(&text).await {
             eprintln!("robind: diagram session write failed: {e}");
             Box::pin(self.session_failed(now, "write")).await;
@@ -2293,6 +2311,7 @@ impl Ctl {
                 }
                 st.failures = 0;
                 let (changed, cleared) = (turn.changed, turn.cleared);
+                let shapes = if changed == 0 { 0 } else { turn.shapes.max(1) };
                 // Asked again whether it still holds: the user may have said more since.
                 // An end that a request stopped holds again when that request was not for the drawing, and nothing else was said to
                 // Robin ("wait, not yet. And email it to Dana").
@@ -2315,7 +2334,7 @@ impl Ctl {
                     return;
                 }
                 if !cleared {
-                    self.turn_label(now, changed);
+                    self.turn_label(now, shapes);
                 }
                 let st = self.st.as_mut().unwrap();
                 let cur = st.cur.as_mut().unwrap();
@@ -2518,9 +2537,18 @@ impl Ctl {
         if turn.pieces.iter().any(|p| p.request || named(p)) {
             st.graph.allow(&op);
         }
-        match st.graph.apply(&op) {
+        let had = st.graph.shapes() as i64;
+        let to_robin = || turn.pieces.iter().filter(|p| p.request || p.maybe);
+        let applied = match to_robin().next() {
+            Some(_) => st.graph.apply_asked(&op, |label| to_robin().any(|p| phrase::asks_for(&p.text, p.opens, p.request, label))),
+            None => st.graph.apply(&op),
+        };
+        match applied {
             Ok(true) => {
                 turn.changed += 1;
+                // An arrow can bring its box along, and the title can take one away that this turn drew.
+                let more = st.graph.shapes() as i64 - had;
+                turn.shapes += if matches!(op, Op::Title { .. }) { 1 + more } else { more.max(1) };
                 if turn.first_op.is_none() {
                     turn.first_op = Some(now);
                     turn.first_rev = Some(st.graph.rev);
@@ -3359,7 +3387,7 @@ mod tests {
     fn turn(pieces: Vec<Piece>) -> Turn {
         Turn {
             sid: 1, n: 1, sent: now_ms(), speech_end: None, pieces, first_token: None, first_op: None, first_rev: None, ops: 0, changed: 0,
-            bad_lines: 0, done: None, drawn: None, failed: None, cleared: false, no_mark: false, end: false, elsewhere: false,
+            shapes: 0, bad_lines: 0, done: None, drawn: None, failed: None, cleared: false, no_mark: false, end: false, elsewhere: false,
         }
     }
 
@@ -3533,6 +3561,135 @@ mod tests {
     async fn answer(c: &mut Ctl, sid: u64, ops: &str) {
         c.on_session(sid, Event::Delta(format!("{ops}\n"))).await;
         c.on_session(sid, Event::Result { is_error: false, problem: None }).await;
+    }
+
+    /// The opening of a talk about the checkout service: the title, and a box that only names it.
+    const OPENING: [&str; 2] = [r#"{"title":"Checkout Service"}"#, r#"{"node":{"id":"checkout","label":"Checkout Service"}}"#];
+    const PART: &str = r#"{"node":{"id":"stripe","label":"Stripe"}}"#;
+    const ARROW: &str = r#"{"edge":{"from":"checkout","to":"stripe"}}"#;
+
+    #[tokio::test]
+    async fn the_page_the_file_and_the_model_see_the_same_boxes() {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let (mut c, _seen) = asked(vec![piece("so we are building a checkout service", false)]);
+        let dir = std::env::temp_dir().join(format!("robin-title-{}", board::random_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let b = Board::start(dir.canonicalize().unwrap(), c.board_tx.clone()).await.unwrap();
+        let at = b.reset();
+        let host = at["http://".len()..].split('/').next().unwrap().to_string();
+        let mut req = format!("{}ws", at.replacen("http", "ws", 1)).into_client_request().unwrap();
+        req.headers_mut().insert("Origin", format!("http://{host}").parse().unwrap());
+        let (mut page, _) = tokio_tungstenite::client_async(req, tokio::net::TcpStream::connect(&host).await.unwrap()).await.unwrap();
+        c.board = Some(b);
+        let mut on_page = Vec::new();
+        for (ops, want) in [(OPENING.join("\n"), vec![]), (format!("{PART}\n{ARROW}"), vec!["Checkout Service", "Stripe"])] {
+            answer(&mut c, 1, &ops).await;
+            while let Ok(Some(Ok(m))) = tokio::time::timeout(Duration::from_millis(300), page.next()).await {
+                on_page.push(serde_json::from_str::<Value>(&m.into_text().unwrap()).unwrap());
+            }
+            let labels = |g: &Value| g["nodes"].as_array().unwrap().iter().map(|n| n["label"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+            let last = &on_page.last().unwrap()["graph"];
+            assert_eq!(labels(last), want);
+            assert_eq!(&c.save.graph, last, "robin.graph in the file");
+            let g = &c.st.as_ref().unwrap().graph;
+            let seed = seed_message(g, &[]);
+            assert!(seed.contains(r#""title":"Checkout Service""#));
+            assert_eq!(seed.contains(r#""label":"Checkout Service""#), !want.is_empty(), "{seed}");
+            // "Point at the checkout service" lights up what is there, and is left to the model before that.
+            assert_eq!(point::asked("point at the checkout service", &c.names.lock().unwrap()).is_some(), !want.is_empty());
+            c.st.as_mut().unwrap().turn = Some(turn(vec![piece("it calls Stripe", false)]));
+        }
+        let shown = |m: &Value| m["graph"]["nodes"].as_array().is_some_and(|n| n.iter().any(|n| n["id"] == "checkout"));
+        assert_eq!(on_page.iter().map(shown).collect::<Vec<_>>(), [false, false, true], "it comes once, with its arrow");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_mark_counts_the_shapes_that_came_on_the_board() {
+        async fn said(ops: &[&str]) -> Option<String> {
+            let (mut c, mut seen) = asked(vec![piece("the checkout service calls Stripe", false)]);
+            answer(&mut c, 1, &ops.join("\n")).await;
+            marks(&mut seen).pop().unwrap().1
+        }
+        let [title, node] = OPENING;
+        for ops in [[title, node], [node, title]] {
+            assert_eq!(said(&ops).await.as_deref(), Some("Drew 1 shape"), "the title: {ops:?}");
+        }
+        for ops in [[title, node, PART, ARROW], [node, PART, ARROW, title], [ARROW, PART, node, title], [node, title, ARROW, PART]] {
+            assert_eq!(said(&ops).await.as_deref(), Some("Drew 4 shapes"), "{ops:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_order_for_the_box_of_the_subject_shows_it_whatever_the_model_answers() {
+        let boxes = |c: &Ctl| c.save.graph["nodes"].as_array().map_or(0, Vec::len);
+        for (order, want) in [
+            ("draw a box for the checkout service", 1), ("no draw a box for the checkout service", 1), ("add the checkout service to the diagram", 1),
+            ("start a diagram of the checkout service. Make that the title.", 0),
+        ] {
+            let (mut c, mut seen) = asked(vec![piece("so we are building a checkout service", false)]);
+            answer(&mut c, 1, &OPENING.join("\n")).await;
+            assert_eq!(boxes(&c), 0);
+            c.enqueue(vec![piece(order, true)]).await;
+            assert_eq!(boxes(&c), want, "{order}");
+            marks(&mut seen);
+            answer(&mut c, 1, r#"{"skip":true}"#).await;
+            assert_eq!(boxes(&c), want);
+            let label = if want == 1 { "Drew 1 shape" } else { "Nothing to draw yet" };
+            assert_eq!(marks(&mut seen).pop().unwrap().1.as_deref(), Some(label));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_box_said_to_robin_in_any_words_is_on_the_board_and_an_undo_brings_it_back() {
+        let [title, node] = OPENING;
+        let boxes = |c: &Ctl| c.save.graph["nodes"].as_array().map_or(0, Vec::len);
+        // What is said after an opening, whether it is a request, what the model answers, and how many boxes there are then.
+        let asks: &[(&str, bool, &str, usize)] = &[
+            ("we need the checkout service on there too", true, node, 1),
+            ("add a box for it", true, node, 1),
+            ("so Robin, draw a box for it", false, node, 1),
+            ("Robin likes the checkout service", false, node, 0),
+            ("the checkout service is for the shop", false, node, 0),
+        ];
+        for &(said, request, ops, want) in asks {
+            let (mut c, mut seen) = asked(vec![piece("so we are building a checkout service", false)]);
+            answer(&mut c, 1, title).await;
+            c.enqueue(vec![piece(said, request)]).await;
+            marks(&mut seen);
+            answer(&mut c, 1, ops).await;
+            assert_eq!(boxes(&c), want, "{said}");
+            assert_eq!(marks(&mut seen).pop().unwrap().1.as_deref(), Some(if want == 1 { "Drew 1 shape" } else { "Nothing to draw yet" }), "{said}");
+            if want == 0 {
+                continue;
+            }
+            // "Remove that box", then "undo that": as a request, and in the middle of talk.
+            for (undo, request) in [("undo that", true), ("hm Robin, undo that", false)] {
+                for (said, request, ops, left) in [("remove that box", true, r#"{"del":"checkout"}"#, 0), (undo, request, node, 1)] {
+                    c.enqueue(vec![piece(said, request)]).await;
+                    answer(&mut c, 1, ops).await;
+                    assert_eq!(boxes(&c), left, "{said}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_order_names_the_picture_unless_it_asks_for_a_box() {
+        let boxes = |c: &Ctl| c.save.graph["nodes"].as_array().map_or(0, Vec::len);
+        for (order, want) in [("draw our checkout service", 0), ("draw a box for the checkout service", 1)] {
+            for ops in [OPENING, [OPENING[1], OPENING[0]]] {
+                let (mut c, _seen) = asked(vec![]);
+                c.st.as_mut().unwrap().turn = None;
+                c.enqueue(vec![piece(order, true)]).await;
+                answer(&mut c, 1, &ops.join("\n")).await;
+                assert_eq!(boxes(&c), want, "{order} {ops:?}");
+                // Said again once the title stands there, it asks for the box.
+                c.enqueue(vec![piece(order, true)]).await;
+                assert_eq!(boxes(&c), 1);
+            }
+        }
     }
 
     const END: &str = r#"{"end":true}"#;

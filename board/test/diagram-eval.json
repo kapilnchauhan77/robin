@@ -410,6 +410,89 @@
   }
  },
  {
+  "name": "opening-names-the-subject",
+  "turns": [
+   "Heard: So we're building a checkout service for the shop."
+  ],
+  "expect": {
+   "max_nodes": 0,
+   "title": [
+    "checkout"
+   ]
+  }
+ },
+ {
+  "name": "new-part-mid-talk",
+  "turns": [
+   "Heard: The orders go from the shop to the billing service.",
+   "Heard: We're building a small fraud checker for the big orders."
+  ],
+  "expect": {
+   "labels": [
+    [
+     "shop"
+    ],
+    [
+     "billing"
+    ],
+    [
+     "fraud"
+    ]
+   ],
+   "title": [
+    "billing",
+    "order flow"
+   ]
+  }
+ },
+ {
+  "name": "verb-first-opening",
+  "turns": [
+   "Request: save the order to the database"
+  ],
+  "expect": {
+   "min_edges": 1,
+   "labels": [
+    [
+     "order"
+    ],
+    [
+     "database"
+    ]
+   ],
+   "elsewhere": false
+  }
+ },
+ {
+  "name": "title-nobody-names",
+  "turns": [
+   "Request: Publish the invoice event and let the mailer pick it up.",
+   "Heard: The mailer writes the letter and puts it in the outbox.",
+   "Heard: A nightly job empties the outbox."
+  ],
+  "expect": {
+   "labels": [
+    [
+     "invoice"
+    ],
+    [
+     "mailer"
+    ],
+    [
+     "outbox"
+    ],
+    [
+     "job",
+     "nightly",
+     "empt"
+    ]
+   ],
+   "title": [
+    "invoice"
+   ]
+  }
+ },
+ {
   "name": "small-talk-only",
   "turns": [
    "Heard: hey how was your weekend",

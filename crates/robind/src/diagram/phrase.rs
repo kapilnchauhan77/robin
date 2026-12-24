@@ -2,6 +2,7 @@
 //! "stop drawing" and "start a diagram", and where a new clause shows that the talk goes on. Words are normalised.
 //! Only what is clear is decided here, so that it is quick. The rest goes to the model (`asks_end` checks its answer).
 
+use super::graph::names;
 use crate::apps::normalize;
 
 /// Sounds that are no words.
@@ -259,6 +260,82 @@ fn takes_back(w: &str) -> bool {
     )
 }
 
+/// What words said to Robin, or maybe to Robin, ask about a box.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum BoxOrder {
+    /// "Draw a box for the checkout service", "so Robin, add the checkout service to the diagram".
+    Yes,
+    /// Nothing tells: "we need the checkout service on there too".
+    Perhaps,
+    /// They name the picture ("draw the checkout flow", "make that the title") or take something away.
+    No,
+}
+
+/// `opens`: these are the first words of the drawing. "Draw our bakery" names the picture then, and orders a box later.
+pub fn box_order(text: &str, opens: bool) -> BoxOrder {
+    // One order may follow another, or a "no": each clause is read by itself, and so is what follows the name.
+    let clauses = text.split(['.', ',', ';', ':', '!', '?']).map(|c| c.split_whitespace().map(normalize).filter(|w| !w.is_empty()).collect::<Vec<_>>());
+    let all: Vec<BoxOrder> = clauses.flat_map(|c| c.split(|w| is_name(w)).map(|c| clause_order(c, opens)).collect::<Vec<_>>()).collect();
+    if all.contains(&BoxOrder::Yes) {
+        BoxOrder::Yes
+    } else if opens || all.contains(&BoxOrder::No) {
+        BoxOrder::No
+    } else {
+        BoxOrder::Perhaps
+    }
+}
+
+fn clause_order(w: &[String], opens: bool) -> BoxOrder {
+    const BOXES: &[&str] = &["box", "boxes", "shape", "shapes", "node", "nodes", "block", "bubble"];
+    const DRAWS: &[&str] = &["draw", "create", "make", "sketch", "show", "bring", "restore"];
+    // These put a part into the picture, so the thing after them is no picture: "add the payment process".
+    const ADDS: &[&str] = &["add", "include", "insert", "put", "place"];
+    const PICTURE: &[&str] = &["diagram", "drawing", "flowchart", "map", "chart", "picture", "whiteboard", "title"];
+    const SUBJECT: &[&str] = &["flow", "process", "architecture", "overview"];
+    const AWAY: &[&str] = &["remove", "delete", "drop", "erase", "hide", "take", "undo", "without", "dont", "not", "never"];
+    const PLACES: &[&str] = &["to", "in", "into", "on", "onto", "under", "below", "above", "beside", "near", "at", "from", "over", "inside"];
+    const OTHERS: &[&str] = &["of", "for", "as", "with", "about", "showing"];
+    let is = |list: &[&str], i: usize| w.get(i).is_some_and(|x| list.contains(&x.as_str()));
+    let first = leads(w);
+    let adds = is(ADDS, first);
+    let boxed = (0..w.len()).find(|&i| is(BOXES, i));
+    let end = boxed.unwrap_or(w.len());
+    // "Add it to the diagram", "below the title": where it goes.
+    let place = |i: usize| (first..i).rev().find(|&k| is(PLACES, k) || is(OTHERS, k)).is_some_and(|k| is(PLACES, k));
+    let subject = !adds && is(DRAWS, first) && boxed.is_none();
+    // "The title box" is a box.
+    if (first..end).any(|i| (is(PICTURE, i) && boxed != Some(i + 1) || subject && is(SUBJECT, i)) && !place(i)) {
+        return BoxOrder::No;
+    }
+    // After the box or the verb it says how to draw: "add a checkout box, but do not connect it". "No box for the shop"
+    // takes one away, and the "no" of "no, draw a box" does not.
+    let no_box = |i: usize| w[i] == "no" && is(BOXES, i + 1);
+    let verb = if adds || is(DRAWS, first) { first } else { end };
+    match (0..verb).find(|&i| is(AWAY, i) || no_box(i)) {
+        Some(i) if i <= first => return BoxOrder::No,
+        Some(_) => return BoxOrder::Perhaps,
+        None => {}
+    }
+    let two = w.iter().any(|x| x == "and");
+    if verb < w.len() && (boxed.is_some() || adds || !opens || two) {
+        BoxOrder::Yes
+    } else {
+        BoxOrder::Perhaps
+    }
+}
+
+/// These words ask for the box `label`, which the model draws in its answer to them. `request`: they were said to Robin
+/// for sure.
+pub fn asks_for(text: &str, opens: bool, request: bool, label: &str) -> bool {
+    // "Draw a box for it": the model knows for what.
+    let it = || text.split_whitespace().any(|w| matches!(normalize(w).as_str(), "it" | "that" | "this"));
+    match box_order(text, opens) {
+        BoxOrder::Yes => names(text, label) || it(),
+        BoxOrder::Perhaps => request && names(text, label),
+        BoxOrder::No => false,
+    }
+}
+
 /// Robin's name, a normalised word.
 pub fn is_name(w: &str) -> bool {
     matches!(w, "robin" | "robyn")
@@ -388,5 +465,53 @@ mod tests {
             let (order, rest) = (words(order), words(rest));
             assert_eq!(clause(&[&order[..], &rest[..]].concat(), order.len()), is, "{order:?} {rest:?}");
         }
+    }
+
+    #[test]
+    fn an_order_for_a_box_is_told_from_the_name_of_the_picture() {
+        use BoxOrder::*;
+        for (want, opens, said) in [
+            (Yes, false, &[
+                "draw a box for the checkout service", "Please add a checkout box.", "add the checkout service", "can we have a box for the checkout service",
+                "so Robin, add a checkout box there", "we need the stock too, Robin, please put the checkout service next to it",
+                // Where it goes, a "no" before the order, and how to draw it.
+                "add the checkout service to the diagram", "put the checkout service in our diagram", "draw the checkout service on the whiteboard",
+                "add the checkout service below the title", "no, draw a box for the checkout service", "no draw a box for the checkout service",
+                "No, add the checkout service.", "that is wrong, add the checkout service", "so Robin please add the checkout service", "add a checkout box, not connected to anything", "add a checkout box not connected to anything",
+                "draw the checkout service but dont connect it", "add the payment process", "draw the payment process box", "add a map box", "restore the checkout service", "draw it",
+            ][..]),
+            (Perhaps, false, &[
+                "we need the checkout service on there too", "there is no box for the checkout service", "publish the invoice event and let the mailer pick it up",
+                "Robin likes the checkout service",
+            ][..]),
+            (No, false, &[
+                "start a diagram of the checkout service. Make that the title.", "draw the checkout flow", "draw a diagram of the shop with a box for each part",
+                "add the checkout service as the title", "remove the checkout box", "don't add a box for the checkout service", "no box for the checkout service",
+                "please remove the checkout box", "the shops add the orders, Robin, undo that",
+            ][..]),
+            // The first words of the drawing say what it is about.
+            (No, true, &["draw our checkout service", "sketch our bakery", "we need the checkout service"][..]),
+            (Yes, true, &["draw a box for the checkout service", "add the checkout service", "draw the checkout service and the bank"][..]),
+        ] {
+            for t in said {
+                assert_eq!(box_order(t, opens), want, "{t}");
+            }
+        }
+    }
+
+    #[test]
+    fn words_to_robin_ask_for_the_box_they_name() {
+        let asks = |text: &str, request: bool| asks_for(text, false, request, "Checkout Service");
+        for yes in ["we need the checkout service on there too", "yes exactly add the checkout service", "add a box for it", "put it on the board"] {
+            assert!(asks(yes, true), "{yes}");
+        }
+        // Another box, no box, and talk with the name in it.
+        for (no, request) in [
+            ("add a box for the bank", true), ("we need the bank on there too", true), ("undo that", true), ("make the checkout service the title", true),
+            ("Robin likes the checkout service", false),
+        ] {
+            assert!(!asks(no, request), "{no}");
+        }
+        assert!(asks("so Robin, draw a box for it", false));
     }
 }

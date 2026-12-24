@@ -323,7 +323,7 @@ extension Tests {
 
     static func aCardThatAsksForAClick() {
         var k = ChoiceKeys(clickOnly: true)
-        check(k.press(36, plain: true, repeated: false, age: 5) == .none, "Return does not answer it")
-        check(k.press(53, plain: true, repeated: false, age: 5) == .no, "Esc still says no")
+        check(k.press(36, ours: true, plain: true, repeated: false, age: 5) == .none, "Return does not answer it")
+        check(k.press(53, ours: true, plain: true, repeated: false, age: 5) == .no, "Esc still says no")
     }
 }

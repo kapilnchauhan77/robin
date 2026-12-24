@@ -7,7 +7,7 @@ use crate::audit::{self, Timing};
 use crate::diagram::point::{self, Names};
 use crate::diagram::split::{Part, View};
 use crate::grammar::{self, Resolved};
-use crate::ipc::{Action, Outgoing, PresenceState, Transcript};
+use crate::ipc::{Action, Outgoing, PresenceState, Transcript, TypedAs};
 use crate::safety::{self, Risk};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -194,7 +194,16 @@ pub struct Engine {
     echo_utts: Vec<i64>,
     /// The word pairs of what Robin said last and when that speech ended (C4 echo check).
     spoken: Option<(Vec<(String, String)>, f64)>,
+    /// The text being read was typed to Robin: it needs no wake word and is no echo ([`Engine::on_typed`]).
+    typed: bool,
+    /// How many texts were typed: each is an utterance of its own, with an id far above those of the microphone.
+    typed_count: i64,
 }
+
+/// The first utterance id of typed text.
+const TYPED_IDS: i64 = 1 << 40;
+/// Pasted text alone says nothing about what to do with it.
+pub(crate) const PASTED_ONLY: &str = "Type what I should do with the pasted text.";
 
 /// Utterance ids remembered as Robin's own voice.
 const ECHO_KEEP: usize = 16;
@@ -638,6 +647,56 @@ fn actions_in(out: &[Out]) -> usize {
     out.iter().filter(|o| matches!(o, Out::Send(Outgoing::Action { .. }))).count()
 }
 
+/// Words for the running task, as the user typed them.
+fn steer(text: &str) -> Out {
+    Out::Hands(crate::hands::Hook::Steer { text: text.trim().to_string(), trust: crate::hands::Trust::User })
+}
+
+/// [`asks_nothing`], but text without a letter the normaliser knows is not empty: it is another language.
+fn asks_only_fillers(cmd: &str) -> bool {
+    !cmd.is_empty() && asks_nothing(cmd)
+}
+
+/// What the user typed, and what was pasted into it, by the `[start, end)` ranges in characters. A range that ends after
+/// the text counts up to its end.
+pub fn typed_parts(text: &str, pasted: &[(usize, usize)]) -> (String, String) {
+    let is_pasted = |i: usize| pasted.iter().any(|&(a, b)| a <= i && i < b);
+    let mut parts: Vec<(bool, String)> = vec![];
+    for (i, c) in text.chars().enumerate() {
+        let p = is_pasted(i);
+        match parts.last_mut().filter(|(was, _)| *was == p) {
+            Some((_, part)) => part.push(c),
+            None => parts.push((p, c.into())),
+        }
+    }
+    // Words on both sides of a paste, and two pastes, stay apart.
+    let of = |p: bool| parts.iter().filter(|(q, x)| *q == p && !x.trim().is_empty()).map(|(_, x)| x.trim()).collect::<Vec<_>>().join(" ");
+    (of(false), of(true))
+}
+
+/// What typed text was taken for, by what comes of it.
+pub fn typed_as(outs: &[Out]) -> TypedAs {
+    use crate::{agents, hands, history, look, teach};
+    outs.iter()
+        .find_map(|o| {
+            Some(match o {
+                Out::Hands(hands::Hook::Start { .. }) => TypedAs::Task,
+                Out::Hands(hands::Hook::Steer { .. }) => TypedAs::Steer,
+                Out::Hands(hands::Hook::Answer { .. } | hands::Hook::Approve | hands::Hook::Deny) | Out::Teach(teach::Hook::Answer { .. })
+                | Out::Agents(agents::Hook::Reply(_)) => TypedAs::Answer,
+                Out::Look(look::Hook::Ask { question: Some(_), .. }) | Out::History(history::Hook::Ask { .. })
+                | Out::Agents(agents::Hook::Status | agents::Hook::DocAsk { .. }) => TypedAs::Question,
+                Out::Agents(_) | Out::Dot(_) => TypedAs::Handoff,
+                Out::Voice(_) => TypedAs::Setting,
+                Out::Look(look::Hook::Clear) | Out::Send(Outgoing::Action { .. }) | Out::Diagram(_) | Out::DiagramRequest { .. } | Out::Hands(_) | Out::Notify(_)
+                | Out::WhatNext | Out::Guide(_) | Out::Teach(_) | Out::ForgetContact { .. } | Out::History(_) | Out::Jobs(_) => TypedAs::Command,
+                Out::Send(Outgoing::Card { text, .. }) if text == HELP => TypedAs::Command,
+                _ => return None,
+            })
+        })
+        .unwrap_or(TypedAs::Refused)
+}
+
 fn audit_finished(now: f64, ready: Vec<Finished>, out: &mut Vec<Out>) {
     for (p, ok, error, t_done) in ready {
         let tm = Timing { speech_end: p.speech_end, heard: Some(p.t_heard), dispatch: Some(p.t_dispatch), done: Some(t_done) };
@@ -652,7 +711,7 @@ impl Engine {
             finished: Vec::new(), next_id: 0, wake_follow_until: None, look_busy: false, drawing: false,
             cut: false, board: Names::default(), board_labels: Vec::new(), talk_chain: 0, hands: crate::hands::Mode::Idle, waiting_since: None, opened_at: None,
             notify_follow: None, job_question: None, guide: crate::guide::Mode::Idle, teach: crate::teach::Mode::Idle, tour: false, jobs_on: false, projects: vec![], known_names: vec![], history_names: vec![], last_task_end: None, dismissed: false, front_chat: false,
-            echo_utts: vec![], spoken: None,
+            echo_utts: vec![], spoken: None, typed: false, typed_count: 0,
         }
     }
 
@@ -974,7 +1033,7 @@ impl Engine {
         // The window may open while the speaker is already talking (Robin answered mid-sentence): an utterance that
         // overlaps it counts as in it.
         let (open_now, talking_now) = (self.follow.is_open(now), self.follow.is_talking(now));
-        let about = tells_about_robin(&t.text) || self.drawing && about_person(&t.text);
+        let about = !self.typed && (tells_about_robin(&t.text) || self.drawing && about_person(&t.text));
         if let Some(u) = self.utt.as_mut() {
             // A partial may read as talk about Robin until its "?" arrives ("Robin did I miss anything").
             u.about_robin = about;
@@ -1638,8 +1697,14 @@ impl Engine {
             self.follow.touch(now);
             self.talk_chain = 0;
             self.idle_at = None;
-            let goal = crate::hands::raw_goal(&t.text, &goal);
             self.dismissed = false;
+            // Typed while a task runs, it adds to that task ("add milk too").
+            if self.typed && self.hands != crate::hands::Mode::Idle {
+                out.push(steer(&t.text));
+                self.close_utt(now, &mut out);
+                return out;
+            }
+            let goal = crate::hands::raw_goal(&t.text, &goal);
             let trust = if untrusted { crate::hands::Trust::Untrusted } else { crate::hands::Trust::User };
             out.push(Out::Hands(crate::hands::Hook::Start { utt: u.id, goal, speech_end: t.t_speech_end, trust }));
         } else if open && crate::look::is_dismissal(&said) {
@@ -1672,6 +1737,22 @@ impl Engine {
             self.job_question = None;
             presence(&mut out, &mut self.idle_at, PresenceState::Idle, None);
             out.push(Out::Agents(crate::agents::Hook::Reply(crate::hands::raw_goal(&t.text, &said))));
+        } else if open && self.typed && !self.drawing && self.hands != crate::hands::Mode::Idle && !asks_only_fillers(&said)
+            && !crate::look::question_shaped(&said, t.text.contains('?'))
+        {
+            u.acted = true;
+            self.idle_at = None;
+            out.push(steer(&t.text));
+        } else if open && self.typed && !self.drawing && idle_for_reply && !asks_only_fillers(&said) && t.text.split_whitespace().count() >= 2
+            && !crate::look::question_shaped(&said, t.text.contains('?')) && grammar::command(&said, &mut self.index).is_none()
+        {
+            // Typed text is surely for Robin, so what no rule knows is a task, in any language: the planner reads it.
+            u.acted = true;
+            self.follow.touch(now);
+            self.talk_chain = 0;
+            self.idle_at = None;
+            self.dismissed = false;
+            out.push(Out::Hands(crate::hands::Hook::Start { utt: u.id, goal: t.text.trim().to_string(), speech_end: t.t_speech_end, trust: crate::hands::Trust::User }));
         } else if open && !self.drawing
             && (crate::look::question_shaped(&said, t.text.contains('?')) || u.wake_follow || u.follow_ok || u.talking
                 || crate::attention::wake_with_comma(&t.text))
@@ -1735,6 +1816,37 @@ impl Engine {
         out.extend(self.on_transcript(now, &t));
         self.max_utt = saved;
         self.utt = None;
+        out
+    }
+
+    /// Text typed to Robin: said to it, without the wake word. A sentence of the microphone that is still open goes on as
+    /// if nothing was typed. `pasted` are the parts that came from the clipboard or a drop, as `[start, end)` in
+    /// characters. They are not the user's words: nothing here reads them as an order. For a running task they become
+    /// words of an unknown author, unless what was typed beside them is not for that task. What else is done with them is
+    /// up to the caller ([`typed_parts`]).
+    pub fn on_typed(&mut self, now: f64, text: &str, pasted: &[(usize, usize)]) -> Vec<Out> {
+        let (own, pasted) = typed_parts(text, pasted);
+        let running = self.hands != crate::hands::Mode::Idle;
+        let mut out = vec![];
+        if !own.is_empty() {
+            let mic = (self.utt.take(), self.max_utt.take(), self.wake_follow_until.take(), std::mem::take(&mut self.cut), self.follow.clone());
+            self.typed = true;
+            self.typed_count += 1;
+            let t = Transcript { utterance: TYPED_IDS + self.typed_count, text: own, is_final: true, t_speech_end: Some(now), t_heard: now, speaking: false };
+            out = self.on_transcript(now, &t);
+            self.typed = false;
+            (self.utt, self.max_utt, self.wake_follow_until, self.cut, self.follow) = mic;
+            // Nobody is speaking.
+            out.retain(|o| !matches!(o, Out::Send(Outgoing::Presence { state: PresenceState::Listening, .. })));
+        } else if !pasted.is_empty() && !running {
+            out.push(Out::Send(Outgoing::Card { text: PASTED_ONLY.into(), ttl_ms: 6000, error: false }));
+        }
+        // What stands beside words that are not for the task (a question, a hand-off, an app to open) is not for it either.
+        use crate::hands::Hook as H;
+        let for_task = typed_as(&out) == TypedAs::Refused || out.iter().any(|o| matches!(o, Out::Hands(H::Steer { .. } | H::Answer { .. } | H::Approve | H::Resume)));
+        if running && for_task && !pasted.is_empty() {
+            out.push(Out::Hands(crate::hands::Hook::Steer { text: pasted, trust: crate::hands::Trust::Untrusted }));
+        }
         out
     }
 
@@ -1900,6 +2012,9 @@ impl Engine {
     /// when it carries the wake word (Robin's voice never says it), is no control and has none of the speech mixed in
     /// after the name, or when 3 words or more are left after its leading echo (the word pairs of the last speech).
     pub fn heard(&self, now: f64, t: &Transcript) -> Heard {
+        if self.typed {
+            return Heard::User(t.clone());
+        }
         if t.speaking {
             return Heard::Own;
         }
@@ -1961,6 +2076,9 @@ impl Engine {
 
     /// The words after the name, when it is said to Robin.
     fn named(&self, text: &str) -> Option<String> {
+        if self.typed {
+            return find_wake(text).or_else(|| Some(normalize(text)));
+        }
         find_wake(text).filter(|_| !(self.drawing && about_person(text)))
     }
 
@@ -4875,5 +4993,72 @@ mod tests {
         let mut e = eng();
         e.set_guide(M::Waiting);
         assert_eq!(guide_hook(&e.on_transcript(1000.0, &tr(1, "Cancel that.", true, Some(990.0), 1000.0))), None, "room talk");
+    }
+
+    #[test]
+    fn typed_words_start_a_task_and_the_open_sentence_goes_on() {
+        use crate::hands::Trust;
+        let mut e = eng();
+        e.on_transcript(0.0, &tr(1, "Robin, open", false, None, 0.0));
+        let o = e.on_typed(100.0, "open Notes and write hello", &[]);
+        assert_eq!(goal(&o).as_deref(), Some("open Notes and write hello"));
+        assert!(matches!(hands_hooks(&o)[..], [crate::hands::Hook::Start { trust: Trust::User, .. }]) && hands_hooks(&o)[0].by_voice());
+        assert_eq!(typed_as(&o), TypedAs::Task);
+        assert!(!states(&o).contains(&PresenceState::Listening), "nobody speaks");
+        let o = e.on_transcript(400.0, &tr(1, "Robin, open Calculator.", true, Some(390.0), 400.0));
+        assert!(open_path(actions(&o)[0]).ends_with("Calculator.app"));
+        // Typing opens no follow-up window for the microphone.
+        let mut e = eng();
+        assert_eq!(actions(&e.on_typed(0.0, "open Notes", &[])).len(), 1);
+        assert!(actions(&e.on_transcript(1000.0, &tr(1, "open Calculator", true, Some(1000.0), 1000.0))).is_empty(), "room talk");
+        // The same words typed twice are two orders.
+        assert_eq!(actions(&e.on_typed(2000.0, "open Notes", &[])).len(), 1);
+    }
+
+    #[test]
+    fn typed_words_are_taken_for_what_they_are() {
+        use crate::hands::Mode as M;
+        for (mode, text, want) in [
+            (M::Idle, "open Notes", TypedAs::Command), (M::Idle, "what is this?", TypedAs::Question),
+            (M::Idle, "schreib Dana eine Nachricht", TypedAs::Task), (M::Idle, "напиши Дане привет", TypedAs::Task), (M::Idle, "hmm", TypedAs::Refused),
+            (M::Running, "add milk too", TypedAs::Steer), (M::Running, "type hello instead", TypedAs::Steer), (M::Running, "stop", TypedAs::Command),
+            (M::Waiting, "yes", TypedAs::Answer), (M::Waiting, "send it to Dana instead", TypedAs::Steer), (M::Asking, "the second one", TypedAs::Answer),
+        ] {
+            let mut e = eng();
+            e.set_hands(-1000.0, mode);
+            let o = e.on_typed(0.0, text, &[]);
+            assert_eq!(typed_as(&o), want, "{mode:?} {text}: {o:?}");
+            if want == TypedAs::Steer {
+                assert_eq!(hands_hooks(&o), [&crate::hands::Hook::Steer { text: text.into(), trust: crate::hands::Trust::User }]);
+            }
+        }
+    }
+
+    #[test]
+    fn pasted_text_is_never_an_order() {
+        use crate::hands::{Hook as H, Mode as M, Trust};
+        assert_eq!(typed_parts("send this Hello Dana please", &[(10, 20)]), ("send this please".into(), "Hello Dana".into()));
+        assert_eq!(typed_parts("é ab", &[(2, 99)]), ("é".into(), "ab".into()), "characters, not bytes, and no range past the end");
+        // Pasted alone: nothing runs, and the user reads what is missing.
+        let mut e = eng();
+        let o = e.on_typed(0.0, "open Calculator", &[(0, 15)]);
+        assert_eq!(o, [Out::Send(Outgoing::Card { text: PASTED_ONLY.into(), ttl_ms: 6000, error: false })]);
+        // Beside the user's words it is no part of the goal.
+        let o = e.on_typed(100.0, "type hello then open Calculator", &[(11, 31)]);
+        assert_eq!(goal(&o).as_deref(), Some("type hello"));
+        assert!(actions(&o).is_empty());
+        // A pasted yes approves nothing, and a stop typed beside a paste is only a stop.
+        for (mode, text, pasted, want) in [
+            (M::Waiting, "yes", (0, 3), vec![H::Steer { text: "yes".into(), trust: Trust::Untrusted }]),
+            (M::Running, "stop go on", (5, 10), vec![H::Stop]),
+            (M::Running, "add this too Dear Dana", (13, 22), vec![H::Steer { text: "add this too".into(), trust: Trust::User }, H::Steer { text: "Dear Dana".into(), trust: Trust::Untrusted }]),
+            // A question and an app to open leave the task and its card alone. The paste belongs to the question.
+            (M::Waiting, "what does this mean? Dear Dana", (21, 30), vec![]),
+            (M::Running, "open Calculator Dear Dana", (16, 25), vec![]),
+        ] {
+            let mut e = eng();
+            e.set_hands(-1000.0, mode);
+            assert_eq!(hands_hooks(&e.on_typed(0.0, text, &[pasted])).into_iter().cloned().collect::<Vec<_>>(), want, "{text}");
+        }
     }
 }

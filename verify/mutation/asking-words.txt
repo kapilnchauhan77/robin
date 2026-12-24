@@ -1,0 +1,19 @@
+$ CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- safety::tests
+mutate asking-words
+files crates/robind/src/safety.rs
+planted 4 edits from the list you wrote.
+killed    4. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     4 of 4 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    crates/robind/src/safety.rs:478  edit: an article in the goal allows a letter key. exit 101
+  killed    crates/robind/src/safety.rs:464  edit: "press a button" allows the letter a. exit 101
+  killed    crates/robind/src/safety.rs:237  edit: a mark in one code point hides a risk word. exit 101
+  killed    crates/robind/src/safety.rs:230  edit: an upper case letter with a mark hides a risk word. exit 101

@@ -27,7 +27,9 @@ for line in sys.stdin:
     answer = {"done": True, "say": "All done."}
     for label in os.environ.get("FAKE_PRESS", "").split("|"):
         found = re.search(r'^(e\d+) \w+ "' + re.escape(label) + '"', text, re.M)
-        if found and f'press "{label}" ok' not in text:
+        # A step's result is on its line under "Steps so far", and what it pressed is under the same number in the block.
+        done = any(re.search(rf'^{n}\. press ok$', text, re.M) for n in re.findall(r'^(\d+)\. "' + re.escape(label) + '"', text, re.M))
+        if found and not done:
             answer = {"say": "Pressing it.", "action": {"kind": "press", "el": found.group(1)}}
             break
     body = '{"ready":true}' if warm else json.dumps(answer)

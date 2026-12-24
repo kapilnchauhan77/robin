@@ -1,6 +1,7 @@
 //! Risk words in the languages of the voice list and Dutch, whatever language Robin listens in: a German page can be
 //! open beside an English Robin. English itself is in `safety.rs`, which calls `said` for a label, a title or a
 //! dialog's text. A word that is unsure (Dutch "boeken" books a trip and is also the noun) counts as a risk word.
+use crate::listing::invisible;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use unicode_normalization::char::is_combining_mark;
@@ -146,23 +147,22 @@ const WORDS: &[(&str, &str, &str)] = &[
 
 /// Letters of other alphabets that look like a Latin one, capitals first (their small forms look different).
 const LOOKALIKES: &[(&str, &str)] = &[
-    ("АВЕКМНОРСТХУЅІЈԌԚԜ", "ABEKMHOPCTXYSIJGQW"),
-    ("аеорсхуѕіјһԁԛԝүв", "aeopcxysijhdqwyb"),
-    ("ΑΒΕΖΗΙΚΜΝΟΡΤΥΧ", "ABEZHIKMNOPTYX"),
-    ("αγικνορτυμηϲ", "ayikvoptuunc"),
+    ("АВЕКМНОРСТХУЅІЈԌԚԜҺӀѴ", "ABEKMHOPCTXYSIJGQWHIV"),
+    ("аеорсхуѕіјһԁԛԝүвкмтӏѵ", "aeopcxysijhdqwybkmtlv"),
+    ("ΑΒΕΖΗΙΚΜΝΟΡΤΥΧϹ", "ABEZHIKMNOPTYXC"),
+    ("αγικνορτυμηχϲ", "ayikvoptuunxc"),
     ("ԱՏՕօոսհց", "USOonuhg"),
     ("ɑɡıɩʏɪᴀʙᴄᴅᴇꜰɢʜᴊᴋʟᴍɴᴏᴘʀꜱᴛᴜᴠᴡᴢ", "agiiyiabcdefghjklmnoprstuvwz"),
+    // A stroke is part of its letter in Unicode, not a mark on it.
+    ("ĐĦŁØŦđħłøŧ", "DHLOTdhlot"),
 ];
 
-/// Characters nobody sees: soft hyphens, zero-width and direction marks, variation selectors, tags.
-fn unseen(c: char) -> bool {
-    matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{180b}'..='\u{180e}' | '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}')
-}
+/// Words that only their accents tell from an English risk word: French for "reserved", Spanish for "I reserved".
+const ACCENTED: &[&str] = &["réservé", "réservés", "reservé"];
 
 /// Marks over and under Latin letters: written or not, it is the same word ("SUPPRIMER", "Löschen" in two code points).
 fn accent(c: char) -> bool {
-    matches!(c, '\u{300}'..='\u{36f}')
+    matches!(c, '\u{300}'..='\u{36f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}')
 }
 
 fn lookalike(c: char) -> Option<char> {
@@ -173,16 +173,28 @@ fn lookalike(c: char) -> Option<char> {
 /// A word that mixes Latin letters with others that look like none of them.
 fn mixed(text: &str) -> bool {
     let odd = |c: char| matches!(c, '\u{370}'..='\u{58f}' | '\u{13a0}'..='\u{13ff}' | '\u{ab70}'..='\u{abbf}') && lookalike(c).is_none();
-    text.nfkc().filter(|c| !unseen(*c)).collect::<String>().split(|c: char| !c.is_alphanumeric()).any(|w| w.chars().count() > 3 && w.contains(|c: char| c.is_ascii_alphabetic()) && w.contains(odd))
+    text.nfkc().filter(|c| !invisible(*c)).collect::<String>().split(|c: char| !c.is_alphanumeric()).any(|w| w.chars().count() > 3 && w.contains(|c: char| c.is_ascii_alphabetic()) && w.contains(odd))
 }
 
 /// `text` as a person reads it: full-width, half-width, styled and look-alike letters as plain ones, unseen characters
 /// gone. Accents stay.
 pub fn plain(text: &str) -> String {
     // The dot below a Hindi letter is often left out, and its two nasal marks stand for each other.
-    let t: String = text.chars().filter(|c| !unseen(*c)).nfkd().filter(|c| !(unseen(*c) || *c == '\u{93c}')).map(|c| if c == '\u{901}' { '\u{902}' } else { c }).collect();
-    let t: String = t.chars().map(|c| lookalike(c).unwrap_or(c)).collect();
+    let read = |c: char| lookalike(c).unwrap_or(c);
+    // Before and after: the Greek \u{3f2} looks like a c, and what it is made of does not.
+    let t: String = text.chars().filter(|c| !invisible(*c)).map(read).nfkd().filter(|c| !(invisible(*c) || *c == '\u{93c}')).map(|c| if c == '\u{901}' { '\u{902}' } else { read(c) }).collect();
     t.replace('ß', "ss").replace('ẞ', "SS").nfc().collect()
+}
+
+fn bare(text: &str) -> String {
+    text.nfd().filter(|c| !accent(*c)).nfc().collect()
+}
+
+/// As `plain`, and without accents ("Seńd"), for the English words.
+pub fn as_seen(text: &str) -> String {
+    let outside = |c: char| !c.is_alphanumeric() && !is_combining_mark(c);
+    let word = |w: &str| if ACCENTED.contains(&w.trim_end_matches(outside).to_lowercase().as_str()) { w.to_string() } else { bare(w) };
+    plain(text).split_inclusive(outside).map(word).collect()
 }
 
 /// Written without spaces between words: each character is a word of its own here, so a phrase is found anywhere.
@@ -216,7 +228,7 @@ fn words(text: &str) -> Vec<Word> {
             (open, space) = (false, true);
         }
     }
-    let word = |(written, apart): (String, bool)| Word { bare: written.nfd().filter(|c| !accent(*c)).nfc().collect(), written, apart };
+    let word = |(written, apart): (String, bool)| Word { bare: bare(&written), written, apart };
     out.into_iter().map(word).filter(|w| !w.bare.is_empty()).collect()
 }
 
@@ -383,7 +395,7 @@ fn icon(c: char) -> bool {
 
 /// A label that names nothing: empty, unseen characters, or only signs and an icon among them.
 pub fn nameless(label: &str) -> bool {
-    let seen: Vec<char> = label.chars().filter(|c| !unseen(*c) && !c.is_whitespace()).collect();
+    let seen: Vec<char> = label.chars().filter(|c| !invisible(*c) && !c.is_whitespace()).collect();
     // The number beside an icon counts something ("🗑 3") and names nothing.
     !seen.iter().any(|c| c.is_alphabetic()) && (seen.is_empty() || seen.into_iter().any(|c| !c.is_numeric() && icon(c)))
 }
@@ -438,7 +450,7 @@ mod tests {
 
     /// Ordinary controls of apps and websites: file, edit and view menus, navigation, lists, the past.
     const HARMLESS: &[(&str, &str)] = &[
-        ("en", "New|Open|Save|Save as…|Cancel|Close|Back|Next|Edit|Copy|Paste|Undo|Redo|Search|Settings|Help|Print|View|Zoom in|Bold|Download|Refresh|Play|Pause|Sign in|Sign up|Sign in with Google|Inbox|Drafts|Sent|Comments|Shared|Shared with me|Sharing|Share price|Sign language|Market share|Dollar sign|Signature|Signal|Design|Assign|Vendor|Vendors|Mandarin|Ordinary|Boekenweek|Android|Region|Oui Presse|Island|Tire|Invite list|Commands|Pagination|Add poster|Suggested signer|Share options|Quit|Teiler|Paganini|Sign in to comment|Sign in & security|Continue and sign in|Likes & Comments|Music & book reviews"),
+        ("en", "New|Open|Save|Save as…|Cancel|Close|Back|Next|Edit|Copy|Undo|Redo|Search|Settings|Help|Print|View|Zoom in|Bold|Download|Refresh|Play|Pause|Sign in|Sign up|Sign in with Google|Inbox|Drafts|Sent|Comments|Shared|Shared with me|Sharing|Share price|Sign language|Market share|Dollar sign|Signature|Signal|Design|Assign|Vendor|Vendors|Mandarin|Ordinary|Boekenweek|Android|Region|Oui Presse|Island|Tire|Invite list|Commands|Pagination|Add poster|Suggested signer|Share options|Teiler|Paganini|Sign in to comment|Sign in & security|Continue and sign in|Likes & Comments|Music & book reviews"),
         ("de", "Abbrechen|Neu|Öffnen|Sichern|Speichern|Speichern unter …|Schließen|Zurück|Bearbeiten|Kopieren|Einsetzen|Suchen|Einstellungen|Hilfe|Drucken|Darstellung|Vergrößern|Fett|Laden|Herunterladen|Aktualisieren|Abspielen|Pause|Anmelden|Registrieren|Posteingang|Entwürfe|Gesendet|Kommentare|Bestellungen|Konto|Sprache|Kalender|Heute|Alle auswählen|Hinzufügen|Nach Datum sortieren|Käufe|Sendungen verfolgen|Anzahl|Zahlungsarten|Teilnehmer|Filter entfernen|Kaufhaus|Senderliste|Postleitzahl|Löschdatum|Fotos|Bestellung verfolgen|Buchung anzeigen|Zahlen und Zeichen|Teile 2"),
         ("es", "Cancelar|Nuevo|Abrir|Guardar|Guardar como…|Cerrar|Atrás|Siguiente|Editar|Copiar|Pegar|Buscar|Ajustes|Ayuda|Imprimir|Ver|Ampliar|Negrita|Descargar|Actualizar|Reproducir|Pausa|Iniciar sesión|Bandeja de entrada|Borradores|Enviados|Comentarios|Pedidos|Cuenta|Idioma|Calendario|Hoy|Seleccionar todo|Añadir|Ordenar por fecha|Compras|Carrito de la compra|Público|Página|País|Filtros|Fotos|Pagos recientes|Envíos|Reservas|Ver pedido|Reserva|Orden alfabético|Seguir comprando"),
         ("fr", "Annuler|Nouveau|Ouvrir|Enregistrer|Enregistrer sous…|Fermer|Retour|Suivant|Modifier|Copier|Coller|Rechercher|Réglages|Aide|Imprimer|Présentation|Agrandir|Gras|Télécharger|Actualiser|Lecture|Pause|Se connecter|Boîte de réception|Brouillons|Envoyés|Commentaires|Commandes|Compte|Langue|Calendrier|Aujourd’hui|Tout sélectionner|Ajouter|Trier par date|Achats|Espace réservé|Public|Photos|Moyens de paiement|Poste restante|Signet|Signets|Voir la commande|Commande universelle|Continuer mes achats|Mon panier"),

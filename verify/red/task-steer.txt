@@ -1,0 +1,26 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- hands::tests
+# defect: crates/robind/src/hands.rs:1032 edit: words the user took back still allow quitting
+# exit: 101
+# digest: 3074545fd52e4877
+FAIL  task-steer. a planted defect made the check fail at crates/robind/src/hands.rs:1032: edit: words the user took back still allow quitting (exit 101)
+running 75 tests
+.................................................................... 68/75
+hands::tests::the_newest_words_of_the_user_say_whether_quitting_asks --- FAILED
+......
+failures:
+
+---- hands::tests::the_newest_words_of_the_user_say_whether_quitting_asks stdout ----
+
+thread 'hands::tests::the_newest_words_of_the_user_say_whether_quitting_asks' (96002519) panicked at crates/robind/src/hands.rs:4471:9:
+assertion failed: again("read my mail\nnow quit Mail") &&
+    !again("quit Mail now\nno, read it first")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hands::tests::the_newest_words_of_the_user_say_whether_quitting_asks
+
+test result: FAILED. 74 passed; 1 failed; 0 ignored; 0 measured; 950 filtered out; finished in 0.03s
+
+error: test failed, to rerun pass `-p robind --lib`

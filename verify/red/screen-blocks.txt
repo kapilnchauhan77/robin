@@ -1,0 +1,30 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- ambient::tests monitor::tests teach::tests
+# defect: crates/robind/src/ambient.rs:407 edit: window text outside its block (ambient)
+# exit: 101
+# digest: ac631ecd21160205
+FAIL  screen-blocks. a planted defect made the check fail at crates/robind/src/ambient.rs:407: edit: window text outside its block (ambient) (exit 101)
+running 113 tests
+............. 13/113
+ambient::tests::screen_text_skips_secure_fields_and_a_changed_window_triggers_a_check --- FAILED
+..........................robind: teach l1.t1 unusable (answer), retrying
+....robind: teach open in editor refused (not the file shown)
+..............................................robind: teach open in editor refused (not the file shown)
+robind: teach open in editor refused (not the file shown)
+........... 101/113
+............
+failures:
+
+---- ambient::tests::screen_text_skips_secure_fields_and_a_changed_window_triggers_a_check stdout ----
+
+thread 'ambient::tests::screen_text_skips_secure_fields_and_a_changed_window_triggers_a_check' (90851529) panicked at crates/robind/src/ambient.rs:989:53:
+called `Option::unwrap()` on a `None` value
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    ambient::tests::screen_text_skips_secure_fields_and_a_changed_window_triggers_a_check
+
+test result: FAILED. 112 passed; 1 failed; 0 ignored; 0 measured; 911 filtered out; finished in 0.20s
+
+error: test failed, to rerun pass `-p robind --lib`

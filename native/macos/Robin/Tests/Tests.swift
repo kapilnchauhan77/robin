@@ -17,6 +17,7 @@ struct Tests {
         runAsHelper()
         shortcutsFollowTheLayout()
         approvalKeys()
+        whoHasTheKeyboard()
         approvalClicks()
         askedForCards()
         markAfterDrop()
@@ -174,18 +175,37 @@ struct Tests {
     }
 
     static func approvalKeys() {
-        func press(_ keys: [(UInt16, Bool, Bool, Double)]) -> ChoiceKeys.Use {
+        func press(_ keys: [(UInt16, Bool, Bool, Double)], ours: Bool = true) -> ChoiceKeys.Use {
             var k = ChoiceKeys(), last = ChoiceKeys.Use.none
-            for (code, plain, repeated, age) in keys { last = k.press(code, plain: plain, repeated: repeated, age: age) }
+            for (code, plain, repeated, age) in keys { last = k.press(code, ours: ours, plain: plain, repeated: repeated, age: age) }
             return last
         }
-        check(press([(36, true, false, 2)]) == .yes, "Return approves")
+        check(press([(36, true, false, 2)]) == .yes, "Return on the card approves")
+        check(press([(36, true, false, 2)], ours: false) == .none, "Return in another app does not")
+        check(press([(53, true, false, 2)], ours: false) == .no, "Esc refuses from any app")
         check(press([(36, true, false, 0.6)]) == .none, "a Return already on its way does not")
         check(press([(4, true, false, 1.5), (36, true, false, 3)]) == .none, "nor the Return after a typed word")
         check(press([(4, true, true, 0.1), (36, true, false, 3)]) == .none, "nor after a held key")
         check(press([(9, false, false, 1.5), (36, true, false, 3)]) == .none, "nor after a paste")
         check(press([(36, false, false, 2)]) == .none, "Cmd-Return is the app's")
         check(press([(4, true, false, 1.5), (53, true, false, 3)]) == .no, "Esc still refuses")
+    }
+
+    @MainActor
+    static func whoHasTheKeyboard() {
+        let r = NSRect(x: 0, y: 0, width: 200, height: 40)
+        let card = makePanel(r, level: .statusBar, keyboard: true)
+        check(card.canBecomeKey && ChoiceKeys.hasKeyboard(card), "the card, once clicked")
+        check(!ChoiceKeys.hasKeyboard(nil), "another app")
+        check(!ChoiceKeys.hasKeyboard(makePanel(r, level: .statusBar)), "the mark or the ink")
+        let settings = NSWindow(contentRect: r, styleMask: [.titled], backing: .buffered, defer: true)
+        check(!ChoiceKeys.hasKeyboard(settings), "the settings window")
+        let field = NSTextView(frame: r)
+        card.contentView = field
+        card.makeFirstResponder(field)
+        check(ChoiceKeys.hasKeyboard(card), "an empty field")
+        field.string = "open Notes"
+        check(!ChoiceKeys.hasKeyboard(card), "Return sends the text in the field, it never presses Send")
     }
 
     static func lineBreaks() {

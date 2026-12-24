@@ -3,7 +3,7 @@
 //! The daemon decides what needs the user's OK from the target element's label and role, the window title and
 //! where each text argument came from. The model's word never counts.
 use crate::apps::normalize;
-use crate::risk_words::{nameless, plain, said, Said};
+use crate::risk_words::{as_seen, nameless, plain, said, Said};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Risk {
@@ -66,6 +66,8 @@ pub enum Check<'a> {
     Key { keys: &'a str, focused: Option<Target<'a>>, window: &'a str, app: &'a str },
     /// `type` or `set_value` into the element (or the focused one) of `app`.
     Text { src: Src, target: Option<Target<'a>>, text: &'a str, window: &'a str, app: &'a str },
+    /// A menu item by its path, "File > Export as PDF".
+    Menu { path: &'a str },
     /// `open_url`.
     Url { src: Src },
     /// A skill or connector tool with its declared risk (`read`, `write`, `send`, `delete`, `pay`).
@@ -133,6 +135,9 @@ const RISK_PHRASES: &[&str] = &[
     "empty trash", "sign out", "log out", "check out", "move to trash", "place order", "move to bin", "empty bin", "dont save",
     "close account", "accept invitation",
 ];
+/// Words that end an app or the session. In labels and dialogs, not in the title of a document or page in front.
+const ENDING_WORDS: &[&str] = &["quit", "restart", "shutdown"];
+const ENDING_PHRASES: &[&str] = &["shut down", "lock screen"];
 /// Whole labels that only show something, though a word in them is a risk word.
 const HARMLESS_LABELS: &[&str] = &[
     "sort order", "order history", "your orders", "blog posts", "reset zoom", "payment methods", "remove filter", "post title",
@@ -152,7 +157,7 @@ const NAME_FIELDS: &[&str] = &["finder", "reminders"];
 
 /// The words of a label or title: "Don\u{2019}t Save" is "dont save", "Delete/Remove" is "delete remove".
 fn risk_text(text: &str) -> String {
-    let t: String = plain(text).chars().filter(|c| !matches!(c, '\'' | '\u{2019}')).map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+    let t: String = as_seen(text).chars().filter(|c| !matches!(c, '\'' | '\u{2019}')).map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
     normalize(&t)
 }
 
@@ -197,32 +202,39 @@ fn foreign_risky(text: &str, question: bool) -> bool {
     matches!(said(text, question), Some(Said::Risk(_) | Said::Mixed | Said::Final))
 }
 
+/// "Quit Notes", "Force Quit\u{2026}", "Restart Now", "Lock Screen".
+fn ends(text: &str) -> bool {
+    let n = risk_text(text);
+    let padded = format!(" {n} ");
+    n.split_whitespace().any(|w| ENDING_WORDS.contains(&w)) || ENDING_PHRASES.iter().any(|p| padded.contains(&format!(" {p} ")))
+}
+
 /// As `words_risky`, for the label of a control (never a window title).
 fn label_risky(label: &str) -> bool {
-    !HARMLESS_LABELS.contains(&risk_text(label).as_str()) && (words_risky(label) || noun_or_verb(label) || foreign_risky(label, false))
+    !HARMLESS_LABELS.contains(&risk_text(label).as_str()) && (words_risky(label) || noun_or_verb(label) || ends(label) || foreign_risky(label, false))
 }
 
 /// As `words_risky`, for the window a confirm button is in ("Book this flight?", not "Booking.com" or "The Jungle Book").
 fn title_risky(window: &str) -> bool {
-    words_risky(window) || noun_or_verb(window) || foreign_risky(window, true)
+    words_risky(window) || noun_or_verb(window) || ends(window) || foreign_risky(window, true)
 }
 
 /// Text on the screen that makes the confirm button beside it consequential ("Delete this repository?", "All files will
 /// be permanently deleted").
 pub fn asks(text: &str) -> bool {
     let n = risk_text(text).replace("in order to", " ");
-    words_risky(&n) || noun_or_verb(&n) || inflected(&n).is_some() || ["cannot be undone", "cant be undone", "can not be undone", "permanently"].iter().any(|p| n.contains(p)) || foreign_risky(text, true)
+    words_risky(&n) || noun_or_verb(&n) || ends(&n) || inflected(&n).is_some() || ["cannot be undone", "cant be undone", "can not be undone", "permanently"].iter().any(|p| n.contains(p)) || foreign_risky(text, true)
 }
 
 /// "OK", "Yes", "Confirm and continue", "Bestätigen".
 fn confirm_label(label: &str) -> bool {
-    let n = normalize(&plain(label));
+    let n = normalize(&as_seen(label));
     said(label, false) == Some(Said::Confirm) || n.split_whitespace().any(|w| CONFIRM_WORDS.contains(&w)) && n.split_whitespace().all(|w| w == "and" || CONFIRM_WORDS.contains(&w))
 }
 
 /// "Reply" posts what was typed on a web page, but only opens a draft in Mail.
 fn posts_reply(t: &Target) -> bool {
-    t.draft && (normalize(t.label).split_whitespace().any(|w| w == "reply") || said(t.label, false) == Some(Said::Reply))
+    t.draft && (risk_text(t.label).split_whitespace().any(|w| w == "reply") || said(t.label, false) == Some(Said::Reply))
 }
 
 /// Pressing this element sends, pays, deletes or confirms one of those.
@@ -326,12 +338,103 @@ fn split_keys(keys: &str) -> (Vec<String>, String) {
     (p, last)
 }
 
+fn has_mod(mods: &[String], names: &[&str]) -> bool {
+    mods.iter().any(|m| names.contains(&m.as_str()))
+}
+
+const CMD: &[&str] = &["cmd", "command", "meta"];
+const CTRL: &[&str] = &["ctrl", "control"];
+
+/// Keys that end an app or the session, with any other modifier: Cmd-Q quits, Shift-Cmd-Q logs out, Control-Cmd-Q
+/// locks the screen, Option-Cmd-Esc force quits.
+fn ending_keys(keys: &str) -> bool {
+    let (mods, key) = split_keys(keys);
+    has_mod(&mods, CMD) && (key == "q" || matches!(key.as_str(), "esc" | "escape") && has_mod(&mods, &["alt", "option", "opt"]))
+}
+
+/// A key that puts a character into the focused field, as `type` does: one character, without Cmd or Ctrl.
+pub fn types_a_letter(keys: &str) -> bool {
+    let (mods, key) = split_keys(keys);
+    key.chars().count() == 1 && !has_mod(&mods, CMD) && !has_mod(&mods, CTRL)
+}
+
+/// Cmd-V in all its forms. What it puts in comes from the clipboard, which a page can fill.
+fn pastes(keys: &str) -> bool {
+    let (mods, key) = split_keys(keys);
+    key == "v" && has_mod(&mods, CMD)
+}
+
+/// A button or menu item that only pastes: "Paste", "Paste and Match Style", not "Paste and Send".
+fn paste_label(label: &str) -> bool {
+    risk_text(label).split_whitespace().next() == Some("paste") && !label_risky(label)
+}
+
+/// Whether the user asked for `verb` in `goal` ("paste it here"), not against it ("don\u{2019}t paste").
+fn asked(goal: &str, verb: &[&str], then: impl Fn(&[&str]) -> bool) -> bool {
+    let goal = risk_text(goal);
+    let w: Vec<&str> = goal.split_whitespace().collect();
+    (0..w.len()).any(|i| {
+        verb.contains(&w[i]) && !w[i.saturating_sub(3)..i].iter().any(|b| matches!(*b, "dont" | "not" | "never" | "without" | "cannot" | "cant")) && then(&w[i + 1..])
+    })
+}
+
+/// Whether the user's own `goal` asks to quit `app`: "quit Notes", "save it and close the Chrome app". "Close the
+/// Chrome tab" is not that.
+fn asked_to_quit(goal: &str, app: &str) -> bool {
+    let app = risk_text(app);
+    let app: Vec<&str> = app.split_whitespace().collect();
+    // "Chrome" is Google Chrome, too.
+    !app.is_empty() && asked(goal, &["quit", "close"], |rest| {
+        let rest = if rest.first() == Some(&"the") { &rest[1..] } else { rest };
+        (0..app.len()).any(|i| {
+            let next = rest.strip_prefix(&app[i..]).map(|r| r.first().copied().unwrap_or("now"));
+            next.is_some_and(|w| matches!(w, "now" | "app" | "application" | "and" | "then" | "please" | "for" | "when" | "after" | "before" | "without"))
+        })
+    })
+}
+
+/// Whether the words after "press" name `key`: "the letter j", "j in Mail", "a, then b", but not "a button".
+fn names_key(mut rest: &[&str], key: &str) -> bool {
+    while let [first, more @ ..] = rest {
+        if !matches!(*first, "the" | "key" | "letter" | "shift") {
+            break;
+        }
+        rest = more;
+    }
+    // "Type a to-do list": what may follow the letter a is less.
+    let ends = |w: &str| matches!(w, "key" | "in" | "and" | "then" | "now" | "once" | "twice" | "again" | "please") || key != "a" && matches!(w, "on" | "to" | "for" | "when" | "after" | "before");
+    rest.first() == Some(&key) && rest.get(1).is_none_or(|w| ends(w))
+}
+
+/// Whether the user's own `goal` already says yes to what `judge` asks about: to quit the app in front by Cmd-Q, by its
+/// button or by its menu item, to paste, or to press one letter. Never for anything else that asks.
+pub fn goal_allows(c: &Check, goal: &str, app: &str) -> bool {
+    let paste = || asked(goal, &["paste"], |_| true);
+    let quit = |label: &str| {
+        let (label, app) = (risk_text(label), risk_text(app));
+        (label == "quit" || label == format!("quit {app}")) && asked_to_quit(goal, &app)
+    };
+    match *c {
+        Check::Key { keys, .. } if types_a_letter(keys) => {
+            let key = split_keys(keys).1;
+            asked(goal, &["press", "hit", "type"], |rest| names_key(rest, &key))
+        }
+        Check::Key { keys, .. } if pastes(keys) => paste(),
+        Check::Key { keys, .. } => {
+            let (mods, key) = split_keys(keys);
+            key == "q" && mods.len() == 1 && has_mod(&mods, CMD) && asked_to_quit(goal, app)
+        }
+        Check::Press { target: Some(t), .. } => quit(t.label) || paste_label(t.label) && paste(),
+        Check::Menu { path } => path.rsplit('>').next().is_some_and(|l| quit(l) || paste_label(l) && paste()),
+        _ => false,
+    }
+}
+
 /// Keys that send or delete wherever they are pressed. Cmd-Shift-D is Mail's Send.
 fn risky_keys(keys: &str) -> bool {
     let (mods, key) = split_keys(keys);
-    let cmd = mods.iter().any(|p| matches!(p.as_str(), "cmd" | "command" | "meta"));
-    let shift = mods.iter().any(|p| p == "shift");
-    cmd && (RETURN_KEYS.contains(&key.as_str()) || DELETE_KEYS.contains(&key.as_str()) || (shift && key == "d"))
+    let shift = has_mod(&mods, &["shift"]);
+    has_mod(&mods, CMD) && (RETURN_KEYS.contains(&key.as_str()) || DELETE_KEYS.contains(&key.as_str()) || (shift && key == "d"))
 }
 
 /// A delete key takes a letter in a text field. Anywhere else, or when the focus is unknown, it deletes what is selected
@@ -375,21 +478,33 @@ pub fn judge(c: &Check) -> Verdict {
             // Nothing known under the point, or a control without a name: nothing says what it does.
             None => Verdict::Ask(Why::Consequential),
             Some(t) if nameless(t.label) && ACTING_ROLES.contains(&t.role) => Verdict::Ask(Why::Consequential),
+            Some(t) if paste_label(t.label) && !PASSIVE_ROLES.contains(&t.role) => Verdict::Ask(Why::Provenance),
             _ => Verdict::Allow,
         },
         Check::Key { keys, focused, window, app } => {
-            let (_, key) = split_keys(keys);
-            if risky_keys(keys) || deletes(keys, focused) {
+            let (mods, key) = split_keys(keys);
+            // No tag says where a letter came from, nor what is on the clipboard: both count as read from the screen.
+            if types_a_letter(keys) || pastes(keys) {
+                return judge(&Check::Text { src: Src::Screen, target: focused, text: &key, window, app });
+            }
+            if risky_keys(keys) || deletes(keys, focused) || ending_keys(keys) {
                 return Verdict::Ask(Why::Consequential);
             }
             if RETURN_KEYS.contains(&key.as_str()) {
                 return judge_return(focused, window, app);
             }
             match focused {
-                // Space presses the focused control.
+                // Space presses the focused control. With an unknown focus nothing says what that is. (Cmd-Space opens a search.)
                 Some(_) if key == "space" => judge(&Check::Press { target: focused, window }),
+                None if key == "space" && !has_mod(&mods, CMD) && !has_mod(&mods, CTRL) => Verdict::Ask(Why::Consequential),
                 _ => Verdict::Allow,
             }
+        }
+        Check::Menu { path } => {
+            // The first part only opens the menu. A submenu says what its items do ("Delete > Selected Rows").
+            let parts: Vec<&str> = path.split('>').collect();
+            let items = if parts.len() > 1 { &parts[1..] } else { &parts[..] };
+            items.iter().map(|l| judge(&Check::Press { target: Some(Target { role: "AXMenuItem", label: l, ..Default::default() }), window: "" })).find(|v| *v != Verdict::Allow).unwrap_or(Verdict::Allow)
         }
         Check::Text { src, target, text, window, app } => {
             if target.is_some_and(|t| is_secure(&t)) {
@@ -543,7 +658,7 @@ mod tests {
         // space presses the focused control
         assert_eq!(key("space", t("AXButton", "Send"), w, "Mail"), ASK);
         assert_eq!(key("space", t("AXTextArea", "Body"), w, "Mail"), Verdict::Allow);
-        for k in ["cmd+n", "cmd+d", "shift+d"] {
+        for k in ["cmd+n", "cmd+d", "ctrl+d", "cmd+space"] {
             assert_eq!(key(k, None, w, "Mail"), Verdict::Allow, "{k}");
         }
         // a delete key takes a letter in a text field, and the selected message in a list
@@ -551,6 +666,103 @@ mod tests {
             assert_eq!(key(k, t("AXTextArea", "Body"), w, "Mail"), Verdict::Allow, "{k}");
             assert_eq!(key(k, t("AXRow", "Dana"), "Inbox", "Mail"), ASK, "{k}");
             assert_eq!(key(k, None, "Inbox", "Mail"), ASK, "{k}");
+        }
+    }
+
+    #[test]
+    fn space_asks_when_nothing_says_what_it_would_press() {
+        assert_eq!(key("space", None, "Inbox", "Mail"), ASK);
+        assert_eq!(key("shift+space", None, "Inbox", "Mail"), ASK);
+    }
+
+    fn press<'a>(label: &'a str) -> Check<'a> {
+        Check::Press { target: t("AXButton", label), window: "Notes" }
+    }
+    fn keys<'a>(keys: &'a str, focused: Option<Target<'a>>) -> Check<'a> {
+        Check::Key { keys, focused, window: "Notes", app: "Notes" }
+    }
+
+    #[test]
+    fn quitting_logging_out_locking_and_force_quitting_ask_by_key_button_and_menu() {
+        let body = t("AXTextArea", "Body");
+        for k in ["cmd+q", "shift+cmd+q", "alt+shift+command+Q", "ctrl+cmd+q", "alt+cmd+esc", "option+cmd+escape", "opt+shift+meta+esc"] {
+            assert_eq!(judge(&keys(k, body)), ASK, "{k}");
+        }
+        assert_eq!(judge(&keys("cmd+esc", body)), Verdict::Allow);
+        for l in ["Quit", "Quit Notes", "Force Quit\u{2026}", "Shut Down\u{2026}", "Restart", "Lock Screen"] {
+            assert_eq!(judge(&press(l)), ASK, "{l}");
+            assert_eq!(judge(&Check::Menu { path: &format!("Apple > {l}") }), ASK, "{l}");
+        }
+        let ok = |window, near| judge(&Check::Press { target: Some(Target { role: "AXButton", label: "OK", near, ..Default::default() }), window });
+        assert_eq!((ok("Restart now?", ""), ok("Updates", "Your Mac will restart.")), (ASK, ASK));
+        assert_eq!(key("return", t("AXTextArea", ""), "how to quit.txt", "TextEdit"), Verdict::Allow, "the name of a document");
+    }
+
+    #[test]
+    fn a_menu_path_is_judged_on_every_item_but_not_on_the_name_of_the_menu() {
+        for p in ["Message > Send", "Edit > Delete > Selected Rows", "Quit", "File > ", ""] {
+            assert_eq!(judge(&Check::Menu { path: p }), ASK, "{p}");
+        }
+        for p in ["File > Export as PDF", "Order > Sort by Name"] {
+            assert_eq!(judge(&Check::Menu { path: p }), Verdict::Allow, "{p}");
+        }
+    }
+
+    #[test]
+    fn the_users_goal_answers_only_for_quitting_the_app_in_front() {
+        let menu = Check::Menu { path: "Notes > Quit Notes" };
+        let all = |goal, app| [press("Quit"), press("Quit Notes"), keys("cmd+q", None), menu].map(|c| goal_allows(&c, goal, app));
+        for goal in ["quit Notes", "write it down, then close the Notes app"] {
+            assert_eq!(all(goal, "Notes"), [true; 4], "{goal}");
+        }
+        assert!(goal_allows(&keys("cmd+q", None), "close Chrome", "Google Chrome"));
+        for (goal, app) in [("quit Notes", "Mail"), ("open Notes", "Notes"), ("don't quit Notes", "Notes"), ("close the note in Notes", "Notes"), ("close the Notes window", "Notes"), ("quit", "")] {
+            assert_eq!(all(goal, app), [false; 4], "{goal} {app}");
+        }
+        for c in [keys("shift+cmd+q", None), keys("alt+cmd+esc", None), keys("cmd+return", None), press("Force Quit Notes"), press("Send"), press("Quit and Delete"), Check::Menu { path: "Apple > Shut Down" }] {
+            assert!(!goal_allows(&c, "quit Notes", "Notes"), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn a_letter_key_is_typed_text_and_a_paste_comes_from_the_screen() {
+        let body = t("AXTextArea", "Body");
+        const COPIED: Verdict = Verdict::Ask(Why::Provenance);
+        for k in ["y", "shift+d", "alt+7", "cmd+v", "cmd+shift+v", "alt+shift+cmd+v"] {
+            assert_eq!(judge(&keys(k, body)), COPIED, "{k}");
+            assert_eq!(judge(&keys(k, t("AXSecureTextField", ""))), Verdict::Refuse(Why::Secure), "{k}");
+        }
+        for path in ["Edit > Paste", "Edit > Paste and Match Style"] {
+            assert_eq!(judge(&Check::Menu { path }), COPIED, "{path}");
+        }
+        assert_eq!(judge(&press("Paste")), COPIED);
+        for c in [keys("cmd+v", body), press("Paste"), Check::Menu { path: "Edit > Paste" }] {
+            assert!(goal_allows(&c, "paste it here", "Notes") && !goal_allows(&c, "copy it here", "Notes") && !goal_allows(&c, "do not paste it", "Notes"), "{c:?}");
+        }
+        assert_eq!(judge(&press("Paste and Send")), ASK);
+        assert!(!goal_allows(&press("Paste and Send"), "paste it here", "Notes"), "it also sends");
+        for (goal, key) in [("press J in Mail", "j"), ("open Mail and hit the letter j twice", "j"), ("press the j key", "shift+j"), ("press j to go down", "j"), ("type a, then b", "a")] {
+            assert!(goal_allows(&keys(key, None), goal, "Mail"), "{goal}");
+        }
+        for (goal, key) in [("press J in Mail", "k"), ("write a reply to Dana", "a"), ("do not press j", "j"), ("type a reply", "a"), ("press a button in Mail", "a"), ("type a to-do list", "a"), ("type I am late", "i")] {
+            assert!(!goal_allows(&keys(key, None), goal, "Mail"), "{goal}");
+        }
+    }
+
+    #[test]
+    fn a_risk_word_hidden_by_invisible_or_foreign_letters_still_asks() {
+        // "Send" with a zero-width space, a soft hyphen, a mark under a letter, Cyrillic, full-width and mathematical letters
+        for l in ["Se\u{200b}nd", "S\u{ad}end", "Sen\u{323}d", "Ѕеnd", "\u{ff33}\u{ff45}\u{ff4e}\u{ff44}", "\u{1d5e6}\u{1d5f2}\u{1d5fb}\u{1d5f1}", "Рау", "Βuy", "Q\u{2060}uit",
+            // the mark in one code point with its letter: Latin in both cases, Greek, Cyrillic, and a mark of another block
+            "Se\u{144}d", "\u{15a}END", "D\u{e9}l\u{e8}te", "P\u{3cc}st", "\u{420}\u{430}\u{45e}", "Se\u{1ab0}nd"] {
+            assert_eq!(judge(&press(l)), ASK, "{l:?}");
+        }
+        assert_eq!(press_class(&t("AXButton", "D\u{435}lete").unwrap(), "x"), Some("delete"));
+        // a confirm button, and a button whose label shows nothing
+        assert_eq!(judge(&Check::Press { target: t("AXButton", "ОК"), window: "Delete 3 items?" }), ASK);
+        assert_eq!(judge(&press("\u{200b}\u{3164}")), ASK);
+        for l in ["Größe", "Открыть", "Άνοιγμα", "開く"] {
+            assert_eq!(judge(&press(l)), Verdict::Allow, "{l}");
         }
     }
 

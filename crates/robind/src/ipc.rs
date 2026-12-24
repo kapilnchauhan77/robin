@@ -280,6 +280,9 @@ pub enum Incoming {
     Unknown,
 }
 
+/// Characters of `typed` that are read.
+pub const MAX_TYPED: usize = 4000;
+
 /// What a button of the bar does with a task.
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

@@ -16,8 +16,10 @@ nonisolated func panelSharing() -> NSWindow.SharingType {
     return (test && ProcessInfo.processInfo.environment["ROBIN_PANEL_CAPTURABLE"] == "1") ? .readOnly : .none
 }
 
-@MainActor func makePanel(_ frame: NSRect, level: NSWindow.Level) -> NSPanel {
-    let p = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+@MainActor func makePanel(_ frame: NSRect, level: NSWindow.Level, keyboard: Bool = false) -> NSPanel {
+    let style: NSWindow.StyleMask = [.borderless, .nonactivatingPanel]
+    let p = keyboard ? KeyPanel(contentRect: frame, styleMask: style, backing: .buffered, defer: false)
+        : NSPanel(contentRect: frame, styleMask: style, backing: .buffered, defer: false)
     p.level = level
     p.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
     p.ignoresMouseEvents = true
@@ -118,7 +120,7 @@ struct GrowingAnswer {
 @MainActor
 protocol CardWithButtons: AnyObject {
     var frame: NSRect? { get }
-    /// Enter and Esc answer the card that is up.
+    /// Esc answers the card that is up, and Enter does when the card has the keyboard.
     var takesKeys: Bool { get }
     func isUp(_ id: String) -> Bool
 }
@@ -456,11 +458,13 @@ private final class ChoiceButton: NSView {
     }
 }
 
-/// `choice_card`: the answer-card look with two buttons. Enter = yes, Esc = no (global and local key monitors that only
-/// observe, except when Robin is the front app). One at a time: a new card answers the old one `ok:false`.
-/// A panel that can take typing (a lesson card's answer field) without activating Robin: it becomes key only when the
-/// user clicks into it.
-private final class KeyPanel: NSPanel {
+/// A window of Robin's where Return answers the choice card that is up: the card itself, its answer field, Robin's bar.
+@MainActor
+protocol AnswersCard: NSWindow {}
+
+/// A panel that can have the keyboard without activating Robin: a choice card and a lesson card's answer field. It gets
+/// it only when the user clicks into it.
+final class KeyPanel: NSPanel, AnswersCard {
     override var canBecomeKey: Bool { true }
 }
 
@@ -470,9 +474,9 @@ extension NSWindow {
     var isSettings: Bool { styleMask.contains(.titled) || (sheetParent ?? parent)?.isSettings ?? false }
 }
 
-/// Which keys answer a choice card. Keys typed in any app reach the card too, so a Return right after it appeared, or
-/// after any other key since then, belongs to what the user is typing and approves nothing. A click or a spoken yes
-/// still does.
+/// Which keys answer a choice card. Return says yes only when the card or Robin's bar has the keyboard: in another app
+/// it belongs to that app. Even then a Return right after the card appeared, or after any other key since then, belongs
+/// to what the user is typing and approves nothing. Esc says no from anywhere. A click or a spoken yes always counts.
 struct ChoiceKeys {
     enum Use { case yes, no, none }
     init(clickOnly: Bool = false) { self.clickOnly = clickOnly }
@@ -480,13 +484,22 @@ struct ChoiceKeys {
     /// The card asks for a click: Return says nothing. Esc still says no.
     var clickOnly = false
 
-    /// `plain`: without Cmd, Ctrl or Option. `age`: seconds since the card appeared.
-    mutating func press(_ code: UInt16, plain: Bool, repeated: Bool, age: TimeInterval) -> Use {
+    /// `ours`: the card or Robin's bar has the keyboard ([`hasKeyboard`]). `plain`: without Cmd, Ctrl or Option.
+    /// `age`: seconds since the card appeared.
+    mutating func press(_ code: UInt16, ours: Bool, plain: Bool, repeated: Bool, age: TimeInterval) -> Use {
         switch code {
-        case 36, 76: return plain && !repeated && !typed && !clickOnly && age > 1 ? .yes : .none
+        case 36, 76: return ours && plain && !repeated && !typed && !clickOnly && age > 1 ? .yes : .none
         case 53: return plain && !repeated && age > 0.25 ? .no : .none
         default: typed = true; return .none
         }
+    }
+
+    /// Whether a key typed in window `w` was typed on the card or in Robin's bar. A field with text in it keeps its
+    /// Return: that sends the text. `nil`: another app's window.
+    @MainActor
+    static func hasKeyboard(_ w: NSWindow?) -> Bool {
+        guard let w = w as? AnswersCard else { return false }
+        return (w.firstResponder as? NSText)?.string.isEmpty ?? true
     }
 
     /// Whether a click on a button that says yes counts. A new card can take the place of another one just as the user
@@ -494,12 +507,15 @@ struct ChoiceKeys {
     static func clickCounts(age: TimeInterval) -> Bool { age > 0.5 }
 }
 
+/// `choice_card`: the answer-card look with two buttons. Enter = yes when the card has the keyboard, Esc = no
+/// ([`ChoiceKeys`]; the key monitors only observe, except in Robin's own windows). One at a time: a new card answers the
+/// old one `ok:false`.
 /// With `options` (a task's question, at most 4) each option is a button answered with `choice{ok:true, option}`.
 /// With `input` (a lesson's question, docs/TEACH.md) a text field above the buttons: Return sends `choice{ok:true, text}`.
 @MainActor
 final class ChoiceCard: CardWithButtons {
     private let daemon: Daemon
-    private let card = Card()
+    private let card = Card(panel: makePanel(NSRect(x: 0, y: 0, width: 300, height: 40), level: .statusBar, keyboard: true))
     private var yesPanel: NSPanel?
     private var noPanel: NSPanel?
     private var optionPanels: [(NSPanel, CGFloat)] = []
@@ -511,7 +527,7 @@ final class ChoiceCard: CardWithButtons {
     /// The card with this id went, by any route.
     var onGone: ((String) -> Void)?
     var frame: NSRect? { currentId == nil ? nil : card.panel.frame }
-    /// Enter and Esc answer the card that is up.
+    /// Esc answers the card that is up, and Enter does when the card has the keyboard.
     var takesKeys: Bool { globalMon != nil }
     /// A card that Enter and Esc answer is up.
     private(set) static var takesEsc = false
@@ -650,6 +666,8 @@ final class ChoiceCard: CardWithButtons {
         noPanel = nil
         inputPanel = nil
         optionPanels = []
+        // The keyboard goes back at once, not after the fade: Robin may type into the user's app next.
+        if card.panel.isKeyWindow { card.panel.orderOut(nil) }
         card.hide()
         onGone?(lastId)
     }
@@ -723,7 +741,7 @@ final class ChoiceCard: CardWithButtons {
     private func key(_ e: NSEvent) -> Bool {
         guard let id = currentId, !e.isRobins else { return false }
         let plain = e.modifierFlags.intersection([.command, .control, .option]).isEmpty
-        switch keys.press(e.keyCode, plain: plain, repeated: e.isARepeat, age: Date().timeIntervalSince(shownAt)) {
+        switch keys.press(e.keyCode, ours: ChoiceKeys.hasKeyboard(e.window), plain: plain, repeated: e.isARepeat, age: Date().timeIntervalSince(shownAt)) {
         case .yes:
             guard yesPanel != nil else { return false }
             answer(id, true); return true

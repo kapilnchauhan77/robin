@@ -1,0 +1,35 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- engine::tests::typed engine::tests::pasted
+# defect: crates/robind/src/engine.rs:1845 edit: a question with a paste steers the task
+# exit: 101
+# digest: cf69361ae57c601a
+FAIL  typed-words. a planted defect made the check fail at crates/robind/src/engine.rs:1845: edit: a question with a paste steers the task (exit 101)
+warning: unused variable: `for_task`
+    --> crates/robind/src/engine.rs:1844:13
+     |
+1844 | ...   let for_task = typed_as(&out) == TypedAs::Refused || out.iter().any(|o| matches!(o, Out::Hands(H::Steer { .. } | H::Answer {...
+     |           ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_for_task`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+
+running 3 tests
+engine::tests::pasted_text_is_never_an_order --- FAILED
+..
+failures:
+
+---- engine::tests::pasted_text_is_never_an_order stdout ----
+
+thread 'engine::tests::pasted_text_is_never_an_order' (95284019) panicked at crates/robind/src/engine.rs:5040:13:
+assertion `left == right` failed: stop go on
+  left: [Stop, Steer { text: "go on", trust: Untrusted }]
+ right: [Stop]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    engine::tests::pasted_text_is_never_an_order
+
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 1022 filtered out; finished in 0.05s
+
+error: test failed, to rerun pass `-p robind --lib`

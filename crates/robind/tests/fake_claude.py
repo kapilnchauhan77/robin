@@ -4,6 +4,7 @@
 # as the real model does. FAKE_LOG: append each user message. FAKE_DELAY:
 # seconds to wait before answering a real turn (warm-ups answer at once). FAKE_SAY: answer every real turn as a question
 # about the screen, with this text and no marks. FAKE_HOLD: seconds between its first words and the rest.
+# FAKE_TASK: plan a task that types this text and is done after it.
 import json, os, re, sys, time
 
 log = os.environ.get("FAKE_LOG")
@@ -49,6 +50,9 @@ for line in sys.stdin:
     body = "\n".join(json.dumps(o) for o in ops) or '{"skip":true}'
     if not warm and os.environ.get("FAKE_SAY"):
         body = json.dumps({"marks": [], "say": os.environ["FAKE_SAY"]})
+    if not warm and os.environ.get("FAKE_TASK"):
+        body = json.dumps({"say": "Typed it.", "done": True} if "1. type" in text else
+                          {"say": "Typing", "action": {"kind": "type", "text": os.environ["FAKE_TASK"], "src": "user"}})
     parts = [body + "\n"]
     if not warm and os.environ.get("FAKE_HOLD"):
         parts = [body[:-8], body[-8:] + "\n"]

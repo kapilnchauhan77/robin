@@ -8,7 +8,7 @@ use robind::look::{self, Look};
 use robind::diagram::{self, DgIn};
 use robind::dot;
 use robind::diagram::split::{Part, Splitter};
-use robind::engine::{Engine, Out};
+use robind::engine::{self, Engine, Out};
 use robind::guide::{self, Guides};
 use robind::teach::{self, TOut, Teach};
 use robind::contacts::{self, Contacts};
@@ -17,7 +17,7 @@ use robind::history_build;
 use robind::agents::{self, Agents, GOut};
 use robind::codemap;
 use robind::jobs::{self, JOut, Jobs};
-use robind::ipc::{act_owner, read_frame, write_frame, ActOwner, Incoming, Outgoing, TypedAs};
+use robind::ipc::{act_owner, read_frame, write_frame, ActOwner, Incoming, Outgoing, TaskDo, TypedAs};
 use robind::dropped::{Inbox, Subject};
 use robind::mcp::{self, Hub, ToolInfo};
 use robind::memory::{self, KeychainKey, Memory};
@@ -2453,26 +2453,46 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     queue.extend(b.look.on_hook(now_ms(), &h))
                 }
                 Out::Hands(h) => {
-                    eprintln!("robind: hands {}", match &h {
-                        hands::Hook::Start { goal, .. } => format!("start words={}", goal.split_whitespace().count()),
-                        hands::Hook::Answer { text, .. } => format!("answer words={}", text.split_whitespace().count()),
-                        other => format!("{other:?}").to_lowercase(),
-                    });
-                    // P6: what was dropped goes only with a task the user started by voice on this Mac, never with a
-                    // phone task or an accepted suggestion (and it stays for the next spoken request).
-                    if let hands::Hook::Start { goal, .. } = &h {
-                        let sj = if h.by_voice() { b.inbox.take(now_ms()) } else { None };
-                        b.hands.set_subject(sj);
-                        // G2: the people and chats whose names the goal mentions, for the planner.
-                        let people = b.contacts.as_ref().map(|c| c.lookup(goal)).unwrap_or_default();
-                        eprintln!("robind: contacts matched={}", people.len());
-                        b.hands.set_people(people);
-                        let hc = b.history_context(goal, &mut queue);
-                        b.hands.set_history(hc);
-                    }
-                    queue.extend(b.hands.on_hook(now_ms(), &h));
+                    // P6: what was dropped goes only with a task the user started here by voice or by typing, never with
+                    // a phone task or an accepted suggestion (and it stays for the next request made here).
+                    let sj = if h.by_voice() { b.inbox.take(now_ms()) } else { None };
+                    hands_hook(b, &h, sj, &mut queue);
                 }
             }
+        }
+    }
+
+    fn hands_hook(b: &mut Brains, h: &hands::Hook, subject: Option<Subject>, queue: &mut std::collections::VecDeque<Out>) {
+        eprintln!("robind: hands {}", match h {
+            hands::Hook::Start { goal, .. } => format!("start words={}", goal.split_whitespace().count()),
+            hands::Hook::Answer { text, .. } => format!("answer words={}", text.split_whitespace().count()),
+            hands::Hook::Steer { text, trust } => format!("steer words={} by_user={}", text.split_whitespace().count(), *trust == hands::Trust::User),
+            other => format!("{other:?}").to_lowercase(),
+        });
+        if let hands::Hook::Start { goal, .. } = h {
+            b.hands.set_subject(subject);
+            // G2: the people and chats whose names the goal mentions, for the planner.
+            let people = b.contacts.as_ref().map(|c| c.lookup(goal)).unwrap_or_default();
+            eprintln!("robind: contacts matched={}", people.len());
+            b.hands.set_people(people);
+            let hc = b.history_context(goal, queue);
+            b.hands.set_history(hc);
+        }
+        queue.extend(b.hands.on_hook(now_ms(), h));
+    }
+
+    /// `task_state` for the app, when a task changed.
+    fn task_states(b: &mut Brains) -> Vec<Out> {
+        b.hands.set_models(model_name(&b.fast.active().1), model_name(&b.hands_brain.active(&b.strong_model).1));
+        b.hands.take_states(now_ms()).into_iter().map(|s| Out::Send(Outgoing::TaskState(Box::new(s)))).collect()
+    }
+
+    /// `haiku` as the user reads it: Haiku. A full model id stays as it is.
+    fn model_name(m: &str) -> String {
+        let mut c = m.chars();
+        match c.next() {
+            Some(f) if m.chars().all(char::is_alphabetic) => f.to_uppercase().chain(c).collect(),
+            _ => m.to_string(),
         }
     }
 
@@ -2582,6 +2602,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             flush(outs, &client, &mut audit, &mut b, &dg);
         }
         spawn_jobs(&mut b, &ev_tx);
+        let states = task_states(&mut b);
+        if !states.is_empty() {
+            flush(states, &client, &mut audit, &mut b, &dg);
+        }
         if client.is_some() && Brain::current().codex().is_some_and(|c| c.take_auth_split()) {
             let text = "Robin\u{2019}s ChatGPT sign-in is out of sync. Run codex login, then ask again.";
             flush(vec![Out::Send(robind::ipc::Outgoing::Card { text: text.into(), ttl_ms: 15_000, error: true })], &client, &mut audit, &mut b, &dg);
@@ -3159,14 +3183,49 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             // Region "hands": the bar and its buttons.
                             Incoming::Prepare => vec![],
-                            Incoming::Bar { .. } => vec![],
-                            Incoming::Task { .. } => vec![],
+                            Incoming::Bar { focus } => b.hands.on_bar(now, focus),
+                            Incoming::Task { what } => {
+                                eprintln!("robind: task {what:?}");
+                                match what {
+                                    TaskDo::Stop => vec![Out::Hands(hands::Hook::Stop)],
+                                    TaskDo::GoOn => vec![Out::Hands(hands::Hook::Resume)],
+                                    TaskDo::Again => {
+                                        let mut queue = std::collections::VecDeque::new();
+                                        if let Some((h, subject)) = b.hands.again() {
+                                            hands_hook(&mut b, &h, subject, &mut queue);
+                                        }
+                                        queue.into()
+                                    }
+                                    TaskDo::Unknown => vec![],
+                                }
+                            }
                             // Region "dot".
                             Incoming::DotDrafted { .. } => vec![],
                             // Region "words".
                             Incoming::Listen { .. } => vec![],
-                            // Nothing takes typed words yet, and the bar must not wait for an answer.
-                            Incoming::Typed { id, .. } => vec![Out::Send(Outgoing::TypedOk { id, taken: TypedAs::Refused })],
+                            Incoming::Typed { id, text, pasted, .. } => {
+                                engine.set_drawing(dg.active.load(std::sync::atomic::Ordering::SeqCst));
+                                engine.set_board(&dg.board_names());
+                                engine.set_hands(now, b.hands.mode());
+                                engine.set_notify_follow(b.notify.follow_who(now));
+                                engine.set_job_question(b.agents.open_question(now));
+                                engine.set_guide(b.guide.mode());
+                                engine.set_teach(b.teach.mode());
+                                engine.set_tour(b.teach.touring());
+                                engine.set_jobs(b.jobs.running() > 0);
+                                let text: String = text.chars().take(robind::ipc::MAX_TYPED).collect();
+                                let mut outs = engine.on_typed(now, &text, &pasted);
+                                let taken = engine::typed_as(&outs);
+                                let (own, other) = engine::typed_parts(&text, &pasted);
+                                eprintln!("robind: typed words={} pasted={} as={taken:?}", own.split_whitespace().count(), other.chars().count());
+                                // What was pasted is what the new task or the question is about.
+                                if matches!(taken, TypedAs::Task | TypedAs::Question) && !other.is_empty() {
+                                    b.inbox.put(now, Subject::Content { what: "text the user pasted", text: other });
+                                }
+                                outs.insert(0, Out::Send(Outgoing::TypedOk { id, taken }));
+                                log_outs(&outs);
+                                outs
+                            }
                             // Region "providers".
                             Incoming::ProviderKeyChanged { .. } => vec![],
                             Incoming::ProviderTest { .. } => vec![],

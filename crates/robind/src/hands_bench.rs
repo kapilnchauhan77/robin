@@ -229,7 +229,7 @@ impl Item {
         Element {
             id, role, label, value_len: m.value.as_ref().map_or(0, |v| v.chars().count() as u64), value: m.value,
             frame: Rect { x: f[0], y: f[1], w: f[2], h: f[3] }, enabled: m.enabled.unwrap_or(true), focused: m.focused,
-            secure: false, selected: m.selected,
+            secure: false, selected: m.selected, ..Default::default()
         }
     }
 }

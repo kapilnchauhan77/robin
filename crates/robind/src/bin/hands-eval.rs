@@ -115,7 +115,7 @@ fn screen_from_robin(path: &Path, after: Duration, rules: &Rules) -> Result<Scre
         };
         std::thread::sleep(after);
         s.set_nonblocking(false).and_then(|()| s.set_read_timeout(Some(SCREEN_WAIT))).map_err(|e| e.to_string())?;
-        let ask = look::frame(&Outgoing::CaptureScreen { id: "eval".into(), ax: true }, rules).map_err(|e| e.to_string())?;
+        let ask = look::frame(&Outgoing::CaptureScreen { id: "eval".into(), ax: true, look: Default::default() }, rules).map_err(|e| e.to_string())?;
         s.write_all(&encode_frame(&ask).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         while Instant::now() < end {
             let mut n = [0; 4];

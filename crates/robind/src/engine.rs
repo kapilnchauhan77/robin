@@ -1820,7 +1820,8 @@ impl Engine {
     /// Text typed to Robin: said to it, without the wake word. A sentence of the microphone that is still open goes on as
     /// if nothing was typed. `pasted` are the parts that came from the clipboard or a drop, as `[start, end)` in
     /// characters. They are not the user's words: nothing here reads them as an order. For a running task they become
-    /// words of an unknown author. What else is done with them is up to the caller ([`typed_parts`]).
+    /// words of an unknown author, unless what was typed beside them is not for that task. What else is done with them is
+    /// up to the caller ([`typed_parts`]).
     pub fn on_typed(&mut self, now: f64, text: &str, pasted: &[(usize, usize)]) -> Vec<Out> {
         let (own, pasted) = typed_parts(text, pasted);
         let running = self.hands != crate::hands::Mode::Idle;
@@ -1838,8 +1839,10 @@ impl Engine {
         } else if !pasted.is_empty() && !running {
             out.push(Out::Send(Outgoing::Card { text: PASTED_ONLY.into(), ttl_ms: 6000, error: false }));
         }
-        let ends = out.iter().any(|o| matches!(o, Out::Hands(crate::hands::Hook::Stop | crate::hands::Hook::Deny)));
-        if running && !ends && !pasted.is_empty() {
+        // What stands beside words that are not for the task (a question, a hand-off, an app to open) is not for it either.
+        use crate::hands::Hook as H;
+        let for_task = typed_as(&out) == TypedAs::Refused || out.iter().any(|o| matches!(o, Out::Hands(H::Steer { .. } | H::Answer { .. } | H::Approve | H::Resume)));
+        if running && for_task && !pasted.is_empty() {
             out.push(Out::Hands(crate::hands::Hook::Steer { text: pasted, trust: crate::hands::Trust::Untrusted }));
         }
         out
@@ -5027,6 +5030,10 @@ mod tests {
         for (mode, text, pasted, want) in [
             (M::Waiting, "yes", (0, 3), vec![H::Steer { text: "yes".into(), trust: Trust::Untrusted }]),
             (M::Running, "stop go on", (5, 10), vec![H::Stop]),
+            (M::Running, "add this too Dear Dana", (13, 22), vec![H::Steer { text: "add this too".into(), trust: Trust::User }, H::Steer { text: "Dear Dana".into(), trust: Trust::Untrusted }]),
+            // A question and an app to open leave the task and its card alone. The paste belongs to the question.
+            (M::Waiting, "what does this mean? Dear Dana", (21, 30), vec![]),
+            (M::Running, "open Calculator Dear Dana", (16, 25), vec![]),
         ] {
             let mut e = eng();
             e.set_hands(-1000.0, mode);

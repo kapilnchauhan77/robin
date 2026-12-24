@@ -157,7 +157,7 @@ App to daemon:
 
 | type | fields | meaning |
 |---|---|---|
-| `typed` | `id` (string), `text` (at most 4000 characters), `pasted` (list of `[start, end)` ranges, counted in Unicode scalar values), `t` (float) | words typed to Robin. The ranges came from the clipboard or a drop: only the rest are the user's own words. Answered with `typed_ok`. They need no "Robin", and a sentence still open at the microphone goes on. While a task runs, words that are no answer, command or question are added to it. Pasted parts are what a new task or question is about, and make a running task untrusted. Pasted text alone starts nothing |
+| `typed` | `id` (string), `text` (at most 4000 characters), `pasted` (list of `[start, end)` ranges, counted in Unicode scalar values), `t` (float) | words typed to Robin. The ranges came from the clipboard or a drop: only the rest are the user's own words. Answered with `typed_ok`. They need no "Robin", and a sentence still open at the microphone goes on. While a task runs, words that are no answer, command or question are added to it. Pasted parts are what a new task or question is about, and are added to a running task as untrusted words, unless the words beside them are a question or a command. Pasted text alone starts nothing |
 | `listen` | `on` (bool) | the microphone button. After `true` the next sentence needs no "Robin", for 10 s |
 | `task` | `do`: `stop`, `go_on` or `again` | a button for the running or the last task. `again` starts the last one once more when none runs. An unknown word does nothing |
 | `bar` | `focus` (bool) | Robin's text field got or lost the keyboard. A running task pauses at `true`. At `false` it goes on, unless something else paused it |

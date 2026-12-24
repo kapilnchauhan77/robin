@@ -208,7 +208,7 @@ extension Tests {
     static func aTestRunHasItsOwnFiles() {
         check(RobinFiles.test(["HOME": "/Users/mira"]) == nil && RobinFiles.test(["HOME": "/Users/mira", "ROBIN_SETTINGS": " "]) == nil, "none without ROBIN_SETTINGS")
         let f = RobinFiles.test(["HOME": "/Users/mira", "ROBIN_SETTINGS": "/tmp/t/s.json"])
-        let all = [f?.settings, f?.rules, f?.me, f?.draft, f?.mcp, f?.teach, f?.codexSignIn].map { $0?.path ?? "" }
+        let all = [f?.settings, f?.rules, f?.me, f?.draft, f?.mcp, f?.teach].map { $0?.path ?? "" }
         check(all[0] == "/tmp/t/s.json" && all.allSatisfy { $0.hasPrefix("/tmp/t/") }, "all beside it, none of the user's: \(all)")
     }
 
@@ -254,6 +254,7 @@ extension Tests {
         expect(f, 8, "Listening is paused", "")
         expect(facts(ai("none", "ready", "signing_in")), 9, "Finish signing in to Claude", "Your browser is open.", .cancelSignIn, "Cancel sign-in")
         expect(facts(ai("none", "signed_out", "not_installed")), 10, "Robin has no AI to answer with", "Codex is signed out.", .signIn(.codex), "Sign in to Codex")
+        expect(facts(ai("none", "out_of_sync", "not_installed")), 10, "Robin has no AI to answer with", "Codex’s sign-in is out of sync.", .signIn(.codex), "Sign in to Codex")
         expect(facts(ai("none", "not_installed", "signed_out")), 10, "Robin has no AI to answer with", "Codex isn’t installed.", .get(.codex), "Get Codex")
         expect(facts { $0["settings_file"] = broken("older") }, 11, "Robin can’t read settings.json", "Your last settings still apply.", .showSettings, "Show settings.json")
         expect(facts { $0["settings_file"] = broken("none") }, 11, "Robin can’t read settings.json", "Every setting is at its default.", .showSettings, "Show settings.json")
@@ -420,6 +421,17 @@ extension Tests {
         check(r.model.signInProblem[.claude] != nil, "it still runs")
         now("signed_out", "signed_out")
         check(r.model.signInProblem.isEmpty, "it is over")
+
+        r.sent = []
+        r.model.signIn(.codex)
+        r.model.signIn(.codex)
+        within(0.05)
+        check(r.sent.count == 1, "a double click is one sign-in: \(r.sent)")
+        r.model.receive(["type": "settings_done", "id": r.sent.first?["id"] as? Int ?? -1, "ok": false, "code": "busy"])
+        within(0.05)
+        check(r.model.signInProblem[.codex] != nil, "one that robind still runs from before")
+        now("signed_out", "signed_out")
+        check(r.model.signInProblem.isEmpty, "none runs any more")
 
         press(.codex, "timeout")
         now("signed_out", "signed_out")

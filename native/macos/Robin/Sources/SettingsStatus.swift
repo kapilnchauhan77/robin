@@ -128,7 +128,6 @@ struct StatusTab: View {
         let answers = model.state?.answering == a && model.state?.picked != a
         let words = known?.text(answeringForOther: answers) ?? (model.stopped ? "Unknown" : "Checking…")
         var sub = "", error: String?
-        if known == .outOfSync { sub = "Delete it, then restart Robin." }
         if picked && model.brainFixed { sub = "Fixed by ROBIN_BRAIN, which Robin was started with" }
         if picked && !switching {
             error = model.fault(.brain) ?? (model.waitsForRestart && !model.restarting && model.notes[.brain] == nil ? a.didNotRestart : nil)

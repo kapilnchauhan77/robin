@@ -487,8 +487,11 @@ impl Codex {
                 Ok(c)
             }
             Err(e) => {
-                st.fails += 1;
-                st.retry_at = Some(Instant::now() + self.backoff(st.fails));
+                // A split sign-in started no process, and the user may sign in at any moment: the next question looks again.
+                if e != "codex_auth_split" {
+                    st.fails += 1;
+                    st.retry_at = Some(Instant::now() + self.backoff(st.fails));
+                }
                 st.last_err = e.clone();
                 // A live old process keeps serving until a new one starts.
                 st.conn = old.filter(|c| c.is_alive());
@@ -1302,6 +1305,17 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(10)).await;
         let _ = c.thread("s", "low").await;
         assert!(!c.take_auth_split());
+    }
+
+    #[tokio::test]
+    async fn after_a_split_the_question_right_after_the_new_sign_in_is_answered() {
+        let (launch, split) = (Fake::new().launch(), Arc::new(AtomicBool::new(true)));
+        let now = split.clone();
+        let launch: Launch = Arc::new(move || if now.load(Ordering::SeqCst) { Err("codex_auth_split".into()) } else { launch() });
+        let c = Codex::with_backoff(launch, PathBuf::from("/tmp"), DEFAULT_MODEL, DEFAULT_EFFORT, Duration::from_secs(60));
+        assert_eq!(c.thread("s", "low").await.err().unwrap(), "codex_auth_split");
+        split.store(false, Ordering::SeqCst);
+        assert!(c.thread("s", "low").await.is_ok());
     }
 
     #[tokio::test]

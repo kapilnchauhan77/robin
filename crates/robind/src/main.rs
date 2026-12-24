@@ -450,9 +450,12 @@ impl Brains {
         // An older check that answers late says nothing new.
         let was = (c.n == n).then(|| std::mem::replace(&mut c.state, account.into()));
         let ended = self.sign_in.take_if(|s| s.ai == ai && s.ended.is_some_and(|e| e.1 == n));
-        // Also a sign-in outside Robin, in Terminal.
-        if account == Account::SignedIn && (ended.is_some() || matches!(was, Some(AiStatus::SignedOut | AiStatus::ApiKey))) {
-            Brain::current().signed_in(ai);
+        // Also a sign-in outside Robin, in Terminal. While Robin's copy is out of sync the user's own Codex has an account
+        // all along, so only a new start can tell (`codex::link_auth`).
+        let brain = Brain::current();
+        let split = was.is_some() && brain.fault(ai).as_deref() == Some("codex_auth_split");
+        if account == Account::SignedIn && (ended.is_some() || split || matches!(was, Some(AiStatus::SignedOut | AiStatus::ApiKey))) {
+            brain.signed_in(ai);
         }
         let Some((s, (end, _))) = ended.and_then(|s| s.ended.map(|e| (s, e))) else { return vec![] };
         let code = sign_in::done_code(end, account);

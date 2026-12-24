@@ -454,12 +454,13 @@ fn codex_is_ready_after(files: &[(&str, &str)], first: &str, sign_in: impl FnOnc
     state_when(&mut s, "Codex is ready", |m| codex(m, "ready"));
 }
 
+/// An account that no longer works, and a copy that Codex left in Robin's own folder after it.
+const SPLIT: [(&str, &str); 2] = [(".codex/auth.json", "old"), ("Library/Caches/Robin/codex/auth.json", "copy")];
+
 #[test]
 fn after_a_sign_in_codex_answers_at_once() {
-    // An account that no longer works, then also a copy of it that Codex left in Robin's own folder.
-    let old = (".codex/auth.json", "old");
-    for (files, first) in [(vec![old], "signed_out"), (vec![old, ("Library/Caches/Robin/codex/auth.json", "copy")], "out_of_sync")] {
-        codex_is_ready_after(&files, first, |s, _| {
+    for (files, first) in [(&SPLIT[..1], "signed_out"), (&SPLIT, "out_of_sync")] {
+        codex_is_ready_after(files, first, |s, _| {
             send(s, serde_json::json!({"type":"ai_sign_in","id":2,"ai":"codex"}));
             assert_eq!(done(s, 2), DONE);
         });
@@ -468,12 +469,19 @@ fn after_a_sign_in_codex_answers_at_once() {
 
 #[test]
 fn a_sign_in_in_terminal_counts_once_the_window_asks_again() {
-    codex_is_ready_after(&[], "signed_out", |s, dir| {
-        assert!(Command::new(dir.join("codex")).arg("login").env("HOME", dir).status().unwrap().success());
-        // The window uses a check of the last ten seconds.
-        std::thread::sleep(Duration::from_millis(10_100));
-        send(s, serde_json::json!({"type":"settings_watch","id":2,"on":true}));
-    });
+    codex_is_ready_after(&[], "signed_out", sign_in_in_terminal);
+}
+
+#[test]
+fn a_sign_in_in_terminal_ends_a_split_once_the_window_asks_again() {
+    codex_is_ready_after(&SPLIT, "out_of_sync", sign_in_in_terminal);
+}
+
+fn sign_in_in_terminal(s: &mut UnixStream, dir: &Path) {
+    assert!(Command::new(dir.join("codex")).arg("login").env("HOME", dir).status().unwrap().success());
+    // The window uses a check of the last ten seconds.
+    std::thread::sleep(Duration::from_millis(10_100));
+    send(s, serde_json::json!({"type":"settings_watch","id":2,"on":true}));
 }
 
 #[test]

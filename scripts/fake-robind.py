@@ -78,7 +78,7 @@ class Task:
 
     def start(self):
         with self.lock:
-            self.runs, self.step = self.runs + 1, 0
+            self.runs, self.step, self.phase = self.runs + 1, 0, None
             run = self.runs
         threading.Thread(target=self.go, args=(run,), daemon=True).start()
 
@@ -87,9 +87,9 @@ class Task:
             with self.lock:
                 if run != self.runs or self.phase == "stopped" and self.step:
                     return
-                if self.step == len(self.turns):
-                    return self.tell("done", "Done", say="The note is ready.", end="done")
                 if self.phase != "paused" or not self.step:
+                    if self.step == len(self.turns):
+                        return self.tell("done", "Done", say="The note is ready.", end="done")
                     self.step += 1
                     self.tell("working", self.turns[self.step - 1])
             time.sleep(hold)
@@ -115,10 +115,10 @@ def answer(c, task, m):
         send(c, {"type": "typed_ok", "id": m["id"], "as": "refused" if refused else "task"})
         if not refused:
             task.start()
-    elif kind == "task":
+    elif kind == "task" and m["do"] in ("stop", "go_on", "again"):
         task.do(m["do"])
-    elif kind == "bar" and m["focus"]:
-        task.do("pause")
+    elif kind == "bar":
+        task.do("pause" if m["focus"] else "go_on")
     elif kind in ("provider_test", "provider_models"):
         good = messages["provider_done" if kind == "provider_test" else "provider_done_models"]
         send(c, {**(messages["provider_done_failed"] if code else good), "id": m["id"], "code": code})

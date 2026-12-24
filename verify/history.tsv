@@ -34,4 +34,7 @@ ts	id	event	commit	hash	note	result
 2026-12-24T14:17:31Z	app-contracts	run	d94cdf0	b465f6a679b66960	exit 0, 97.3 s	holds
 2026-12-24T14:19:24Z	wire-contracts	sync	d94cdf0	6dc38ea0af6ce837	ipc.rs and look.rs of the first contracts commit: new messages, act_owner, the three new marks. Read and run again.	holds
 2026-12-24T14:19:25Z	app-contracts	sync	d94cdf0	b465f6a679b66960	Contracts.swift and its test: a no-op number check removed, a false setting value added to the test. Read and run again.	holds
+2026-12-24T14:37:28Z	fake-robind-task	add	ca9d828	421da7b5fb17fdb2	The task of scripts/fake-robind.py pauses while the bar has the keyboard, also on its last step, goes on when the bar lets go, and ignores a task button the protocol does not have	unchecked
+2026-12-24T14:41:48Z	fake-robind-task	run	ca9d828	421da7b5fb17fdb2	exit 0, 48.9 s	holds
+2026-12-24T14:50:40Z	fake-robind-task	mutate	ca9d828	421da7b5fb17fdb2	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/fake-robind-task.txt	killed 3 of 3
 2026-12-24T15:02:26Z	card-and-esc	mutate	d66f960	da4e59275f15c3fc	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/card-and-esc.txt	killed 4 of 4

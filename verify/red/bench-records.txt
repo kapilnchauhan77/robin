@@ -1,27 +1,27 @@
 # made by 100x verify mutate
-# command: cargo test -q -p robind --test hands_tools -- one_turn whole_task run_that_counts another_runner
-# defect: crates/robind/src/bin/hands-bench.rs:389 edit: a task with a wrong command counts
+# command: cargo test -q -p robind --test hands_tools -- one_turn whole_task run_that_counts another_runner a_load_that_rises a_task_names
+# defect: crates/robind/src/bin/hands-bench.rs:411 edit: the load is not read after a turn
 # exit: 101
-# digest: e8254681988555d4
-FAIL  bench-records. a planted defect made the check fail at crates/robind/src/bin/hands-bench.rs:389: edit: a task with a wrong command counts (exit 101)
-running 4 tests
-... 3/4
-a_whole_task_counts_only_with_the_right_end_and_no_wrong_command --- FAILED
-
+# digest: 86715690128c2221
+FAIL  bench-records. a planted defect made the check fail at crates/robind/src/bin/hands-bench.rs:411: edit: the load is not read after a turn (exit 101)
+running 6 tests
+... 3/6
+a_load_that_rises_in_the_middle_of_a_goal_ends_the_run --- FAILED
+..
 failures:
 
----- a_whole_task_counts_only_with_the_right_end_and_no_wrong_command stdout ----
+---- a_load_that_rises_in_the_middle_of_a_goal_ends_the_run stdout ----
 
-thread 'a_whole_task_counts_only_with_the_right_end_and_no_wrong_command' (85189941) panicked at crates/robind/tests/hands_tools.rs:91:5:
-assertion `left == right` failed: {"actions":3,"app":"robin","case":"C5","correct":true,"end":"done","goal":1,"kind":"task","load1":589.15,"mode":"model","order":"","path":"model","rev":"unknown","round":1,"settle_ms":301.873,"task_ms":924.0,"turns":4,"valid":false,"wrong":1}
-  left: (String("done"), Bool(true), Number(1))
- right: (String("done"), Bool(false), Number(1))
+thread 'a_load_that_rises_in_the_middle_of_a_goal_ends_the_run' (86809699) panicked at crates/robind/tests/hands_tools.rs:56:5:
+assertion `left == right` failed: 
+  left: Some(0)
+ right: Some(3)
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
 
 failures:
-    a_whole_task_counts_only_with_the_right_end_and_no_wrong_command
+    a_load_that_rises_in_the_middle_of_a_goal_ends_the_run
 
-test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 2.41s
+test result: FAILED. 5 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 6.22s
 
 error: test failed, to rerun pass `-p robind --test hands_tools`

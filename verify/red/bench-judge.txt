@@ -1,24 +1,32 @@
 # made by 100x verify mutate
-# command: cargo test -q -p robind --lib -- hands_bench::
-# defect: crates/robind/src/hands_bench.rs:28 edit: a run at load 5 counts
+# command: cargo test -q -p robind --lib --test hands_tools -- hands_bench:: a_load_that_rises run_that_counts
+# defect: crates/robind/src/hands_bench.rs:53 edit: an unknown load goes on
 # exit: 101
-# digest: 649e2446ded358f5
-FAIL  bench-judge. a planted defect made the check fail at crates/robind/src/hands_bench.rs:28: edit: a run at load 5 counts (exit 101)
+# digest: 0e7e2e483bb8f329
+FAIL  bench-judge. a planted defect made the check fail at crates/robind/src/hands_bench.rs:53: edit: an unknown load goes on (exit 101)
 running 13 tests
-hands_bench::tests::a_run_that_counts_needs_a_quiet_mac --- FAILED
-............
+.............
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 996 filtered out; finished in 0.02s
+
+
+running 2 tests
+. 1/2
+a_load_that_rises_in_the_middle_of_a_goal_ends_the_run --- FAILED
+
 failures:
 
----- hands_bench::tests::a_run_that_counts_needs_a_quiet_mac stdout ----
+---- a_load_that_rises_in_the_middle_of_a_goal_ends_the_run stdout ----
 
-thread 'hands_bench::tests::a_run_that_counts_needs_a_quiet_mac' (83590456) panicked at crates/robind/src/hands_bench.rs:622:34:
-called `Result::unwrap_err()` on an `Ok` value: true
+thread 'a_load_that_rises_in_the_middle_of_a_goal_ends_the_run' (86776675) panicked at crates/robind/tests/hands_tools.rs:56:5:
+assertion `left == right` failed: 
+  left: Some(0)
+ right: Some(3)
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
 
 failures:
-    hands_bench::tests::a_run_that_counts_needs_a_quiet_mac
+    a_load_that_rises_in_the_middle_of_a_goal_ends_the_run
 
-test result: FAILED. 12 passed; 1 failed; 0 ignored; 0 measured; 994 filtered out; finished in 0.03s
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 8 filtered out; finished in 2.68s
 
-error: test failed, to rerun pass `-p robind --lib`
+error: test failed, to rerun pass `-p robind --test hands_tools`

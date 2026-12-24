@@ -1,22 +1,22 @@
 # made by 100x verify mutate
 # command: python3 -B scripts/test_compare.py
-# defect: scripts/compare.py:45 edit: a win when only part of the interval is below 0
+# defect: scripts/compare.py:80 edit: the load of a record is not looked at
 # exit: 1
-# digest: a649184f288b487f
-FAIL  bench-verdicts. a planted defect made the check fail at scripts/compare.py:45: edit: a win when only part of the interval is below 0 (exit 1)
-.......F.
+# digest: e07111910d28886d
+FAIL  bench-verdicts. a planted defect made the check fail at scripts/compare.py:80: edit: the load of a record is not looked at (exit 1)
+.F..........
 ======================================================================
-FAIL: test_verdicts (__main__.Compare.test_verdicts)
+FAIL: test_a_load_over_the_limit_does_not_count_whatever_the_record_says (__main__.Compare.test_a_load_over_the_limit_does_not_count_whatever_the_record_says)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "<project>/scripts/test_compare.py", line 32, in test_verdicts
-    self.assertEqual(row(turns("robin", wide) + turns("freefall", wide))["verdict"], "Open")
-AssertionError: 'Win' != 'Open'
+  File "<project>/scripts/test_compare.py", line 52, in test_a_load_over_the_limit_does_not_count_whatever_the_record_says
+    self.assertEqual(row(turns("robin", fast) + one)["verdict"], verdict, load)
+AssertionError: 'Win' != 'not valid'
 - Win
-+ Open
-
++ not valid
+ : 10.1
 
 ----------------------------------------------------------------------
-Ran 9 tests in 0.993s
+Ran 12 tests in 2.213s
 
 FAILED (failures=1)

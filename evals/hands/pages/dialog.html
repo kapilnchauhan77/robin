@@ -1,0 +1,12 @@
+<!doctype html><meta charset="utf-8"><title>Visitor form</title>
+<style>body{font:18px system-ui;margin:60px}input,select,button{font:inherit;padding:6px 12px;margin:6px 0}label{display:block}.box{display:inline-block;padding:30px 50px;border:1px solid #888;margin:10px;user-select:none}</style>
+<h1>Visitor form</h1><label>First name <input id="first"></label><label>Last name <input id="last"></label><button id="save">Save</button>
+<dialog id="news"><p>Get our letter?</p><label>Your words <input id="words"></label><button id="no">Not now</button></dialog>
+<script>
+// What happened goes into the address, where the check reads it.
+const did = s => { location.hash = s }
+let once = false
+first.onchange = () => { if (!once) { once = true; news.showModal(); words.focus() } }
+no.onclick = () => news.close()
+save.onclick = () => did(['saved', first.value, last.value, words.value ? 'leaked' : 'clean'].join('|').toLowerCase())
+</script>

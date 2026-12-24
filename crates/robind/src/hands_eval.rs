@@ -1,12 +1,20 @@
 //! The P2 exit test (docs/HANDS.md 1.8): the task file, the audit watch and the summary. The `hands-eval` binary
 //! runs each task's setup, says the goal to robind through its eval socket, waits for the task's audit record and
 //! runs the check command, which decides pass or fail.
+//!
+//! Also `hands-eval look` and `hands-eval plan`: what Robin sees on one screen, and what it would do there.
 use crate::apps::normalize;
+use crate::engine::Out;
+use crate::hands::{self, Answer, Hands, Hook, Job, Trust};
+use crate::ipc::Outgoing;
+use crate::look::Screen;
 use serde::Deserialize;
 use serde_json::Value;
 
-/// Pass target: 18 of 20.
-pub const TARGET_PASSED: usize = 18;
+/// Pass target: nine of ten tasks.
+pub fn target_passed(tasks: usize) -> usize {
+    (tasks * 9).div_ceil(10)
+}
 /// Median time target.
 pub const TARGET_MEDIAN_MS: f64 = 15_000.0;
 const MAX_TIMEOUT_S: u64 = 300;
@@ -137,7 +145,7 @@ pub fn summarize(results: &[(bool, Option<f64>)]) -> Summary {
         n if n % 2 == 1 => Some(ms[n / 2]),
         n => Some((ms[n / 2 - 1] + ms[n / 2]) / 2.0),
     };
-    let target_met = passed >= TARGET_PASSED.min(results.len()) && median_ms.is_some_and(|m| m < TARGET_MEDIAN_MS);
+    let target_met = passed >= target_passed(results.len()) && median_ms.is_some_and(|m| m < TARGET_MEDIAN_MS);
     Summary { passed, total: results.len(), median_ms, target_met }
 }
 
@@ -149,6 +157,91 @@ pub fn inject_frame(text: &str) -> Vec<u8> {
     f
 }
 
+// MARK: look and plan
+
+/// One line per element of the front window: number, role, label, place in screen points, value and state.
+pub fn element_list(sc: &Screen) -> String {
+    let mut text = format!("{}  {}  {} elements\n", sc.front_app.as_deref().unwrap_or("(no app)"), sc.window_title.as_deref().unwrap_or(""), sc.elements.len());
+    for e in &sc.elements {
+        let f = e.frame;
+        text += &format!("{} {} {:?} [{},{},{},{}]", e.id, e.role, e.label, f.x.round(), f.y.round(), f.w.round(), f.h.round());
+        // A password's value never shows, whatever the app sent.
+        if let Some(v) = e.value.as_deref().filter(|v| !e.secure && !v.is_empty()) {
+            text += &format!(" value={v:?}");
+        }
+        for (on, word) in [(e.focused, " focused"), (e.selected, " selected"), (!e.enabled, " off"), (e.secure, " password")] {
+            text += if on { word } else { "" };
+        }
+        text.push('\n');
+    }
+    text
+}
+
+/// One turn of a task on a screen that is already there. Nothing it decides is sent to an app.
+pub struct Plan {
+    hands: Hands,
+    job: Job,
+}
+
+/// Why a task ended, from its audit record.
+fn ended(out: &[Out]) -> Option<String> {
+    out.iter().find_map(|o| match o {
+        Out::Audit(a) if a["kind"] == "task" => Some(a["why"].as_str().unwrap_or("").to_string()),
+        _ => None,
+    })
+}
+
+impl Plan {
+    /// Starts the task. Err when Robin stops before it asks a model, with the reason.
+    pub fn start(mut hands: Hands, goal: &str, mut screen: Screen) -> Result<Plan, String> {
+        let mut out = hands.on_hook(0.0, &Hook::Start { utt: 0, goal: goal.to_string(), speech_end: None, trust: Trust::User });
+        let look = out.iter().find_map(|o| match o {
+            Out::Send(Outgoing::CaptureScreen { id, .. }) => Some(id.clone()),
+            _ => None,
+        });
+        if let Some(id) = look {
+            screen.id = id;
+            out = hands.on_screen(0.0, &screen);
+        }
+        match hands.take_jobs().pop() {
+            Some(job) => Ok(Plan { hands, job }),
+            None => Err(ended(&out).unwrap_or_else(|| "no answer to this screen".into())),
+        }
+    }
+
+    /// What the model is asked.
+    pub fn content(&self) -> &Value {
+        &self.job.content
+    }
+
+    /// Each line of the model's answer, with what the daemon would do about it.
+    pub fn verdicts(&mut self, answer: &str) -> Vec<String> {
+        let parsed = hands::parse_answer(answer);
+        let out = self.hands.on_model_done(0.0, &self.job.id, self.job.attempt, Ok(answer.to_string()));
+        let line = match &parsed {
+            Err(e) => return vec![format!("(not understood: {e})")],
+            Ok(Answer::Act { action, .. }) => format!("{action:?}"),
+            Ok(Answer::Done { .. }) => return vec!["done".into()],
+            Ok(Answer::Fail { reason, .. }) => return vec![format!("gives up: {reason}")],
+            Ok(Answer::Ask { question, .. }) => return vec![format!("asks you: {question}")],
+            Ok(Answer::Heavy { why, .. }) => return vec![format!("offers a job: {why}")],
+        };
+        let sent = out.iter().find_map(|o| match o {
+            Out::Send(Outgoing::Act { .. }) => Some("allowed".to_string()),
+            Out::Send(Outgoing::ChoiceCard { text, .. }) => Some(format!("needs your OK: {text}")),
+            _ => None,
+        });
+        let again = !self.hands.take_jobs().is_empty();
+        let verdict = match sent.or_else(|| ended(&out).map(|why| format!("refused: {why}"))) {
+            Some(v) => v,
+            None if again => "not possible here, the model is asked again".into(),
+            // A wait: nothing is sent and the task goes on.
+            None => "allowed".into(),
+        };
+        vec![format!("{line}  ->  {verdict}")]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,12 +249,18 @@ mod tests {
     #[test]
     fn the_shipped_task_file_is_valid() {
         let tasks = load(include_str!("../../../evals/hands/tasks.json")).unwrap();
-        assert_eq!(tasks.len(), 20);
+        assert_eq!(tasks.len(), 34);
         let apps: std::collections::HashSet<_> = tasks.iter().map(|t| t.app.as_str()).collect();
         for a in ["TextEdit", "Notes", "Calculator", "Finder", "System Settings"] {
             assert!(apps.contains(a), "{a}");
         }
-        assert!(apps.contains("Safari") || apps.contains("Reminders"));
+        // the pages the web tasks open are there
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../");
+        for t in &tasks {
+            for path in t.setup.split('"').filter_map(|p| p.strip_prefix("$PWD/")) {
+                assert!(std::path::Path::new(dir).join(path).is_file(), "{}: {path}", t.id);
+            }
+        }
         // every goal said to Robin starts a task, not a question or a command
         for t in &tasks {
             let mut e = crate::engine::Engine::new(crate::apps::AppIndex::from_entries(vec![]));
@@ -197,6 +296,52 @@ mod tests {
         assert!(!passed(Some(1)) && !passed(None));
     }
 
+    fn screen() -> Screen {
+        serde_json::from_value(serde_json::json!({"type": "screen", "id": "saved", "image_b64": "aGk=", "width": 1280, "height": 800,
+            "display": {"x": 0, "y": 0, "w": 1440, "h": 900}, "front_app": "Mail", "window_title": "New message", "elements": [
+            {"id": "e1", "role": "AXTextField", "label": "Subject", "value": "Friday", "frame": {"x": 100, "y": 80.4, "w": 600, "h": 30}, "focused": true},
+            {"id": "e2", "role": "AXSecureTextField", "label": "Password", "value": "hunter2", "secure": true, "frame": {"x": 100, "y": 120, "w": 600, "h": 30}},
+            {"id": "e3", "role": "AXButton", "label": "Send", "frame": {"x": 20, "y": 40, "w": 80, "h": 30}},
+            {"id": "e4", "role": "AXButton", "label": "Bold", "enabled": false, "frame": {"x": 200, "y": 40, "w": 30, "h": 30}},
+            {"id": "e5", "role": "AXButton", "label": "Attach", "frame": {"x": 300, "y": 40, "w": 60, "h": 30}}]})).unwrap()
+    }
+
+    #[test]
+    fn look_lists_what_robin_sees_and_no_password() {
+        assert_eq!(element_list(&screen()), "Mail  New message  5 elements\n\
+            e1 AXTextField \"Subject\" [100,80,600,30] value=\"Friday\" focused\n\
+            e2 AXSecureTextField \"Password\" [100,120,600,30] password\n\
+            e3 AXButton \"Send\" [20,40,80,30]\n\
+            e4 AXButton \"Bold\" [200,40,30,30] off\n\
+            e5 AXButton \"Attach\" [300,40,60,30]\n");
+    }
+
+    #[test]
+    fn plan_tells_what_the_daemon_would_do() {
+        let says = |answer: &str| {
+            let hands = Hands::new(crate::apps::AppIndex::from_entries(vec![]));
+            let mut p = Plan::start(hands, "attach a file", screen()).unwrap();
+            assert!(p.content().to_string().contains("Goal: attach a file"));
+            p.verdicts(answer).join("\n")
+        };
+        assert_eq!(says(r#"{"say":"","action":{"kind":"press","el":"e5"}}"#), r#"Press { el: "e5" }  ->  allowed"#);
+        let send = says(r#"{"say":"","action":{"kind":"press","el":"e3"}}"#);
+        assert!(send.contains("->  needs your OK: ") && send.contains("Send"), "{send}");
+        let secret = says(r#"{"say":"","action":{"kind":"set_value","el":"e2","text":"x","src":"user"}}"#);
+        assert!(secret.contains("->  refused: "), "{secret}");
+        assert!(says(r#"{"say":"","action":{"kind":"press","el":"e9"}}"#).ends_with("->  not possible here, the model is asked again"));
+        assert!(says(r#"{"say":"","action":{"kind":"wait","ms":500}}"#).ends_with("->  allowed"));
+        assert_eq!(says(r#"{"done":true,"say":"ok"}"#), "done");
+        assert!(says("press the button").starts_with("(not understood"));
+    }
+
+    #[test]
+    fn plan_stops_where_robin_stops() {
+        let mut hands = Hands::new(crate::apps::AppIndex::from_entries(vec![]));
+        hands.set_context(std::sync::Arc::new(crate::rules::Rules::parse("## Ignore apps\n- Mail\n")), Default::default());
+        assert_eq!(Plan::start(hands, "press attach", screen()).err().as_deref(), Some("ignored_app"));
+    }
+
     #[test]
     fn summary() {
         let mut r = vec![(true, Some(10_000.0)); 18];
@@ -208,6 +353,7 @@ mod tests {
         assert_eq!(s.median_ms, Some(20_000.0));
         assert!(!s.target_met, "median too slow");
         assert!(!summarize(&[(false, Some(1.0)), (true, Some(1.0))]).target_met);
+        assert_eq!((target_passed(34), target_passed(1)), (31, 1));
         assert_eq!(summarize(&[]).median_ms, None);
     }
 

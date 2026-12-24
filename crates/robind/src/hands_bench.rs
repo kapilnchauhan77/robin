@@ -506,7 +506,7 @@ pub fn settle(change_ms: f64, walk_ms: f64) -> Settled {
             now += walk_ms;
             out = h.on_screen(now, &screen(&id, changed));
             if !h.take_jobs().is_empty() {
-                return Settled { delay_ms: changed.then(|| now - change_ms), looks };
+                return Settled { delay_ms: changed.then_some(now - change_ms), looks };
             }
             if asked(&out).is_some() {
                 continue;

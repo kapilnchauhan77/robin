@@ -85,10 +85,10 @@ fn a_whole_task_counts_only_with_the_right_end_and_no_wrong_command() {
     assert_eq!((&task["end"], &task["correct"], &task["turns"], &task["actions"], &task["wrong"]), (&json!("done"), &json!(true), &json!(3), &json!(2), &json!(0)), "{task}");
     assert_eq!(of(&r, "turn").iter().map(|t| t["turn"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2, 3]);
     assert!(task["task_ms"].as_f64().unwrap() > 0.0 && task["settle_ms"].as_f64().unwrap() > 0.0);
-    // another row too
+    // The right end, but another row was pressed on the way.
     let r = records(&bench(&home, "Fix the gate|Water the plants|Call the school", &["--case", "C5", "--path", "model"]));
     let task = of(&r, "task")[0];
-    assert!(task["correct"] == false && task["wrong"].as_u64() >= Some(1), "{task}");
+    assert_eq!((&task["end"], &task["correct"], &task["wrong"]), (&json!("done"), &json!(false), &json!(1)), "{task}");
     assert_eq!(of(&r, "summary")[0]["task_ms"]["n"], 0, "a wrong task has no time in the table");
 }
 

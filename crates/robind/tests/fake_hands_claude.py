@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # A stand-in for `claude -p` in stream-json mode that does a Hands task. FAKE_PRESS holds labels, split by "|": each
-# turn presses the first of them that is on the screen, and says it is done when none is left.
+# turn presses the first of them that is on the screen, each once, and says it is done when none is left.
 import json, os, re, sys
 
 inited = False
@@ -26,7 +26,7 @@ for line in sys.stdin:
     answer = {"done": True, "say": "All done."}
     for label in os.environ.get("FAKE_PRESS", "").split("|"):
         found = re.search(r'^(e\d+) \w+ "' + re.escape(label) + '"', text, re.M)
-        if found:
+        if found and f'press "{label}" ok' not in text:
             answer = {"say": "Pressing it.", "action": {"kind": "press", "el": found.group(1)}}
             break
     body = '{"ready":true}' if warm else json.dumps(answer)

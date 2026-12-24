@@ -1,0 +1,9 @@
+Seeded defect, typed by hand: read_names ignores bundle::running_names (names from the bundle file only)
+thread 'apps::tests::an_app_is_known_by_the_name_it_runs_under' (86533675) panicked at crates/robind/src/apps.rs:417:9:
+assertion failed: i.has("iTerm2") && i.has("iterm") && !i.has("iTerm3")
+thread 'hands::tests::a_rule_holds_for_the_name_an_app_runs_under' (86533678) panicked at crates/robind/src/hands.rs:3567:9:
+assertion failed: refused("open in `iTerm2`", "Notes", open)
+test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 996 filtered out; finished in 0.03s
+error: test failed, to rerun pass `-p robind --lib`
+FAIL apps::tests::an_app_is_known_by_the_name_it_runs_under
+FAIL hands::tests::a_rule_holds_for_the_name_an_app_runs_under

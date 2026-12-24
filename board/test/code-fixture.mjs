@@ -56,7 +56,7 @@ await page.addInitScript(() => {
   window.__sent = [];
   window.WebSocket = class {
     static OPEN = 1;
-    constructor() { this.readyState = 1; window.__ws = this; setTimeout(() => this.onopen?.(), 0); }
+    constructor() { this.readyState = 1; window.__ws = this; setTimeout(() => { this.onopen?.(); window.__feed({ type: 'scene', data: null }); }, 0); }
     send(m) { window.__sent.push(JSON.parse(m)); }
     close() {}
   };

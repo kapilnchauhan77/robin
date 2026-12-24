@@ -57,6 +57,7 @@ export function buildElements(graph, lay, prev) {
     groups.push(base(prev, ids.group(gid), 'rectangle', g.x, g.y, g.w, g.h, {
       strokeColor: '#adb5bd', backgroundColor: '#f8f9fa', strokeStyle: 'dashed', strokeWidth: 1, roundness: { type: 3 },
     }));
+    if (!g.label) continue;
     const tw = g.label.length * SIZE.group * 0.6;
     groups.push(text(prev, ids.groupText(gid), g.label, g.x + 16, g.y + 12, tw, SIZE.group * 1.25, SIZE.group, {
       textAlign: 'left', verticalAlign: 'top', strokeColor: '#495057',

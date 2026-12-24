@@ -32,16 +32,27 @@ let showCode = () => {};
 let latest = null; // {rev, graph} not yet drawn
 let busy = false;
 let settled = true; // the scene shows `shown` exactly (the last animation finished)
-let shown = new Map(); // id -> Robin element as last drawn (target state)
+// id -> Robin element as last drawn (target state). Always copies: Excalidraw changes the elements of the scene in place.
+let shown = new Map();
 let userViewAt = 0;
 let saveTimer = null;
 let editTimer = null;
 // Edits sent to robind and not yet in the graph it sends back: applied here meanwhile, so a redraw that was
 // already on its way does not undo them. Key of the target -> {target, pin?, label?, deleted?}, the target being
-// {id} (a node), {from, to} (an arrow) or {title: true}.
+// {id} (a node), {from, to} (an arrow), {group} or {title: true}.
 const localEdits = new Map();
 const edgeOf = new Map(); // element id of an arrow or its label -> {from, to}
 let lastSaved = '';
+let savedRev = 0; // the revision of the scene sent last
+let drawnRev = 0; // the revision Robin's elements are of
+let goal = null; // Robin's elements where the running animation takes them
+// robind's scene comes first on every connection. Until it is taken in, this page draws and sends nothing.
+let loaded = true;
+let heard = true; // it came
+let scenes = []; // scenes from robind that are not taken in yet, oldest first
+let sceneTimer = null;
+let wanted = false; // robind waits for the scene, to save it
+const gone = new Map(); // what the user added and deleted again, here or in another tab: id -> version
 
 /** False when there is no connection. */
 const send = (m) => {
@@ -60,41 +71,168 @@ const paneWidth = () => document.getElementById('robin-board')?.clientWidth || w
 
 function scheduleSave() {
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    if (!api) return;
-    const scene = (files) => serializeAsJSON(api.getSceneElementsIncludingDeleted(), api.getAppState(), files, 'local');
-    let data = scene(api.getFiles());
-    if (data.length > MAX_SCENE) {
-      setStatus('Images too large to save');
-      data = scene({});
+  saveTimer = setTimeout(sendScene, SAVE_DEBOUNCE_MS);
+}
+
+/** Sends the scene when it changed, or in any case when robind `asked` for it. */
+function sendScene(asked = false) {
+  if (!api || !loaded) return;
+  const all = api.getSceneElementsIncludingDeleted();
+  for (const e of all) {
+    if (isRobin(e)) continue;
+    if (e.isDeleted) gone.set(e.id, Math.max(e.version, gone.get(e.id) ?? 0));
+    else gone.delete(e.id);
+  }
+  const elements = goal ? withOthers(goal) : all;
+  const scene = (files) => serializeAsJSON(elements, api.getAppState(), files, 'local');
+  let data = scene(api.getFiles());
+  if (data.length > MAX_SCENE) {
+    setStatus('Images too large to save');
+    data = scene({});
+  }
+  if (!asked && data === lastSaved && drawnRev === savedRev) return;
+  const m = { type: 'scene', rev: drawnRev, gone: Object.fromEntries(gone), data };
+  if (send(asked ? { ...m, asked } : m)) [lastSaved, savedRev] = [data, drawnRev];
+}
+
+/** robind asked for the scene: it gets it once everything is drawn. */
+function answerSave() {
+  if (!wanted || !api || !loaded || busy || latest) return;
+  const before = editsSent;
+  findEdits();
+  // With an edit robind sends one more graph: it gets that scene as well.
+  wanted = editsSent > before;
+  sendScene(true);
+}
+
+/** Takes in the scenes from robind, once the user's hands are off the board (or `force`). */
+function takeScenes(force = false) {
+  clearTimeout(sceneTimer);
+  if (!scenes.length) return;
+  if (!api || api.getAppState().isLoading || (userBusy() && !force)) {
+    sceneTimer = setTimeout(takeScenes, 100);
+    return;
+  }
+  for (const m of scenes) {
+    try { mergeScene(m); } catch (e) { console.error('robin board: scene not read', e); }
+  }
+  scenes = [];
+  if (heard && !loaded) {
+    loaded = true;
+    // What was made without a connection is not on robind's side yet.
+    scheduleSave();
+  }
+  draw();
+  answerSave();
+}
+
+const byIndex = (a, b) => ((a.index ?? '') < (b.index ?? '') ? -1 : (a.index ?? '') > (b.index ?? '') ? 1 : a.id < b.id ? -1 : 1);
+/** Of two versions of an element every tab keeps the same one. */
+const newer = (a, b) => a.version > b.version
+  || (a.version === b.version && (a.isDeleted === b.isDeleted ? a.versionNonce < b.versionNonce : b.isDeleted));
+
+/**
+ * Takes in the scene of a page that was open before, or of another tab. Robin's shapes come from the graph, so only an
+ * empty page takes them from here. What the user added is joined: the newer version of each element stays.
+ */
+function mergeScene({ data, rev = 0, gone: goneThere = {} }) {
+  if (!data) return;
+  const { elements, appState, files = {} } = JSON.parse(data);
+  const there = restoreElements(elements, null, { refreshDimensions: false, repairBindings: false });
+  const here = api.getSceneElementsIncludingDeleted();
+  const fresh = !shown.size && !busy;
+  let changed = fresh;
+  const mine = new Map(); // id -> {el, behind}: what the user added, and whether it is behind Robin's shapes
+  const own = (list, take) => {
+    const first = list.findIndex(isRobin);
+    list.forEach((el, i) => { if (!isRobin(el)) take(el, i < first); });
+  };
+  own(here, (el, behind) => mine.set(el.id, { el, behind }));
+  own(there, (el, behind) => {
+    const was = mine.get(el.id)?.el;
+    if (was ? !newer(el, was) : gone.get(el.id) >= el.version) return;
+    mine.set(el.id, { el, behind });
+    changed = true;
+  });
+  for (const [id, version] of Object.entries(goneThere)) {
+    const was = mine.get(id);
+    if (was && was.el.version >= version) continue;
+    gone.set(id, Math.max(version, gone.get(id) ?? 0));
+    if (!was || was.el.isDeleted) continue;
+    mine.set(id, { ...was, el: { ...was.el, isDeleted: true, version } });
+    changed = true;
+  }
+  if (changed) {
+    const robins = (fresh ? there : here).filter(isRobin);
+    const part = (b) => [...mine.values()].filter((m) => m.behind === b).map((m) => m.el).sort(byIndex);
+    const all = [...part(true), ...robins.map((e) => ({ ...e, index: undefined })), ...part(false)];
+    if (fresh) {
+      shown = new Map(robins.map((e) => [e.id, { ...e }]));
+      drawnRev = rev;
     }
-    if (data !== lastSaved && send({ type: 'scene', data })) lastSaved = data;
-  }, SAVE_DEBOUNCE_MS);
+    api.updateScene({ elements: all, appState: fresh ? { ...appState, ...fitView(all, true) } : undefined, captureUpdate: CaptureUpdateAction.NEVER });
+  }
+  const has = api.getFiles();
+  const more = Object.values(files).filter((f) => !has[f.id]);
+  if (more.length) api.addFiles(more);
+}
+
+/** The page is going away or hidden: what robind does not have yet is sent now. */
+function sendNow(closing = false) {
+  if (!api) return;
+  if (closing) {
+    takeScenes(true);
+    // Text that is being typed becomes a part of the scene.
+    if (api.getAppState().editingTextElement) document.activeElement?.blur();
+  }
+  if (atPointerDown.size) findMoves(pointerDown);
+  findEdits(true);
+  clearTimeout(saveTimer);
+  sendScene();
 }
 
 const plain = (t) => String(t ?? '').replace(/\s+/g, ' ').trim();
 const cut = (label) => [...label].slice(0, MAX_LABEL).join('').trim();
 
 /**
- * Finds what the user changed on Robin's shapes since Robin drew them: a label or the title edited, a shape or an arrow
- * deleted, the deletion of an arrow undone (moves are found around each drag, by findMoves). robind keeps the change (moved shapes stay put, edited labels stay) and tells the model.
+ * Finds what the user changed on Robin's shapes since Robin drew them: a label or the title edited, a shape, an arrow, a
+ * group or the title deleted, a deletion undone, a shape moved with the keys or by an undo (findMoves finds drags).
+ * robind keeps the change (moved shapes stay put, edited labels stay) and tells the model.
  */
 function findEdits(force = false) {
   if ((busy && !force) || !settled || !api) return;
   const now = new Map(api.getSceneElementsIncludingDeleted().map((e) => [e.id, e]));
   const gone = (id) => { const el = now.get(id); return !el || el.isDeleted; };
+  const labelOf = (el) => (!el || el.isDeleted ? '' : cut(plain(el.originalText ?? el.text)));
   for (const [id, was] of shown) {
     const el = now.get(id);
-    const label = gone(id) ? '' : cut(plain(el.originalText ?? el.text));
-    const relabelled = label !== cut(plain(was.originalText ?? was.text));
-    if (id.startsWith('rb-n-')) {
-      if (gone(id) && !was.isDeleted) edit({ id: id.slice(5) }, { deleted: true });
-      if (gone(id)) shown.set(id, { ...was, isDeleted: true });
-    } else if (id.startsWith('rb-nt-') || id === ids.title()) {
-      if (label && relabelled) {
-        edit(id === ids.title() ? { title: true } : { id: id.slice(6) }, { label });
-        shown.set(id, el);
+    const label = labelOf(el);
+    const relabelled = label !== labelOf(was);
+    const node = id.startsWith('rb-n-');
+    const title = id === ids.title();
+    if (node || title || id.startsWith('rb-g-')) {
+      const target = title ? { title: true } : node ? { id: id.slice(5) } : { group: id.slice(5) };
+      if (gone(id) !== was.isDeleted) edit(target, { deleted: gone(id) });
+      if (gone(id)) {
+        shown.set(id, { ...was, isDeleted: true });
+        continue;
       }
+      if (title && relabelled && !was.isDeleted) edit(target, { label });
+      const still = !pointerDown && !atPointerDown.size && el.width === was.width && el.height === was.height;
+      const moved = node && still && (Math.abs(el.x - was.x) > 0.5 || Math.abs(el.y - was.y) > 0.5);
+      if (moved) edit(target, { x: Math.round(el.x), y: Math.round(el.y) });
+      if (was.isDeleted || (title && relabelled) || moved) shown.set(id, { ...el });
+    } else if (id.startsWith('rb-nt-')) {
+      if (label && relabelled) {
+        edit({ id: id.slice(6) }, { label });
+        shown.set(id, { ...el });
+      }
+    } else if (id.startsWith('rb-gt-')) {
+      const group = id.slice(6);
+      // The name goes with its group.
+      if (!relabelled || gone(ids.group(group))) continue;
+      edit({ group }, { label });
+      shown.set(id, gone(id) ? { ...was, isDeleted: true } : { ...el });
     } else if (edgeOf.has(id)) {
       const undone = was.isDeleted && !gone(id);
       if (was.isDeleted && !undone) continue;
@@ -106,12 +244,14 @@ function findEdits(force = false) {
         if (gone(id) || undone) edit({ from, to }, { deleted: !undone });
       } else if (relabelled || undone) edit({ from, to }, { label });
       else continue;
-      shown.set(id, gone(id) ? { ...was, isDeleted: true } : el);
+      shown.set(id, gone(id) ? { ...was, isDeleted: true } : { ...el });
     }
   }
 }
 
+let editsSent = 0;
 function edit(target, e) {
+  editsSent++;
   send({ type: 'edit', ...target, ...e });
   const key = JSON.stringify(target);
   const l = { ...localEdits.get(key), target };
@@ -132,6 +272,8 @@ function resendEdits() {
 }
 
 const nodeKey = (id) => JSON.stringify({ id });
+const groupKey = (group) => JSON.stringify({ group });
+const titleKey = JSON.stringify({ title: true });
 const edgeKey = ({ from, to }) => JSON.stringify({ from, to });
 
 /** Forgets the user's edits that `graph` confirms. Every graph is checked as it arrives: the next may replace it
@@ -140,12 +282,13 @@ function confirmEdits(graph) {
   const byKey = new Map([
     ...graph.nodes.map((n) => [nodeKey(n.id), n]),
     ...graph.edges.map((e) => [edgeKey(e), e]),
-    [JSON.stringify({ title: true }), { label: graph.title }],
+    ...graph.groups.map((g) => [groupKey(g.id), g]),
+    ...(graph.title ? [[titleKey, { label: graph.title }]] : []),
   ]);
   for (const [key, l] of localEdits) {
     const n = byKey.get(key);
-    // An arrow put back that is still on its way.
-    const coming = l.deleted === false && byKey.has(nodeKey(l.target.from)) && byKey.has(nodeKey(l.target.to));
+    // Put back, and still on its way. An arrow comes only between shapes that are there.
+    const coming = l.deleted === false && (!l.target.from || (byKey.has(nodeKey(l.target.from)) && byKey.has(nodeKey(l.target.to))));
     // Gone from the graph: deleted, or there is nothing left to edit.
     const done = !n || (!l.deleted && (l.label === undefined || (n.label ?? '') === l.label) && (!l.pin || (n.pin?.[0] === l.pin[0] && n.pin?.[1] === l.pin[1])));
     if (done && (n || !coming)) localEdits.delete(key);
@@ -162,7 +305,8 @@ function withLocalEdits(graph) {
   };
   return {
     ...graph,
-    title: edited(JSON.stringify({ title: true }), { label: graph.title }).label,
+    title: gone(titleKey) ? null : edited(titleKey, { label: graph.title }).label,
+    groups: graph.groups.filter((g) => !gone(groupKey(g.id))).map((g) => edited(groupKey(g.id), g)),
     nodes: graph.nodes.filter((n) => !gone(nodeKey(n.id))).map((n) => edited(nodeKey(n.id), n)),
     edges: graph.edges.filter((e) => !gone(edgeKey(e)) && !gone(nodeKey(e.from)) && !gone(nodeKey(e.to))).map((e) => edited(edgeKey(e), e)),
   };
@@ -200,8 +344,15 @@ function findMoves(held = false) {
 /** The user is dragging or typing on the board: Robin's redraw waits until they finish. */
 const userBusy = () => pointerDown || Boolean(api?.getAppState().editingTextElement);
 
+/** The scene with `robins` for Robin's elements. What the user added stays in front of them, unless they sent it behind. */
+function withOthers(robins) {
+  const all = api.getSceneElementsIncludingDeleted();
+  const first = Math.max(0, all.findIndex(isRobin));
+  return [...all.slice(0, first), ...robins, ...all.slice(first).filter((e) => !isRobin(e))];
+}
+
 async function draw() {
-  if (busy || !latest || !api) return;
+  if (busy || !latest || !api || !loaded) return;
   if (userBusy()) {
     setTimeout(draw, 200);
     return;
@@ -219,14 +370,9 @@ async function draw() {
       const target = restoreElements(buildElements(graph, lay, shown), null, { refreshDimensions: false, repairBindings: false });
       const from = new Map([...shown].map(([k, v]) => [k, v]));
       const view = fitView(target);
-      // What the user added stays in front of Robin's shapes, unless they sent it behind them.
-      const withOthers = (robins) => {
-        const all = api.getSceneElementsIncludingDeleted();
-        const first = Math.max(0, all.findIndex(isRobin));
-        return [...all.slice(0, first), ...robins, ...all.slice(first).filter((e) => !isRobin(e))];
-      };
       const t0 = performance.now();
       settled = false;
+      [goal, drawnRev] = [target, rev];
       let first = true;
       for (;;) {
         const f = document.hidden ? 1 : Math.min(1, (performance.now() - t0) / TWEEN_MS);
@@ -250,14 +396,16 @@ async function draw() {
           break;
         }
       }
-      // A deleted arrow is remembered: the user may undo that.
-      shown = new Map([...[...shown].filter(([id, e]) => e.isDeleted && edgeOf.has(id)), ...target.map((e) => [e.id, e])]);
+      if (settled) goal = null;
+      // What the user deleted is remembered: they may undo that.
+      shown = new Map([...[...shown].filter(([, e]) => e.isDeleted), ...target.map((e) => [e.id, { ...e }])]);
       scheduleSave();
     }
   } catch (e) {
     console.error('robin board: draw failed', e);
   } finally {
     busy = false;
+    answerSave();
   }
 }
 
@@ -301,7 +449,7 @@ function connect() {
     setStatus('Connected');
     resendEdits();
     lastSaved = '';
-    scheduleSave();
+    loaded = heard = false;
   };
   ws.onmessage = (ev) => {
     let m;
@@ -310,6 +458,13 @@ function connect() {
       confirmEdits(m.graph);
       latest = { rev: m.rev, graph: m.graph };
       draw();
+    } else if (m.type === 'scene') {
+      heard = true;
+      scenes.push(m);
+      takeScenes();
+    } else if (m.type === 'save') {
+      wanted = true;
+      answerSave();
     } else if (m.type === 'status') {
       setStatus(m.text);
     } else if (m.type === 'callout') {
@@ -378,13 +533,15 @@ function App() {
     window.addEventListener('pointerup', released, true);
     // A press that a system gesture ends sends no pointerup.
     window.addEventListener('pointercancel', released, true);
+    window.addEventListener('pagehide', () => sendNow(true));
+    document.addEventListener('visibilitychange', () => { if (document.hidden) sendNow(); });
     connect();
   }, []);
   return (
     <div id="robin-split" className={codeOpen ? 'with-code' : undefined}>
       <div id="robin-board">
         <Excalidraw
-          excalidrawAPI={(a) => { api = a; draw(); }}
+          excalidrawAPI={(a) => { api = a; takeScenes(); draw(); }}
           initialData={{ appState: { viewBackgroundColor: '#ffffff', currentItemFontFamily: 6, name: 'Robin board' } }}
           onChange={() => {
             scheduleSave();

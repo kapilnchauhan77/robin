@@ -1983,12 +1983,15 @@ impl Hands {
         let chrome = [Some(app), self.front_app.as_deref()].into_iter().flatten().all(|a| self.apps.same(a, "Google Chrome"));
         let mut apps = acts_on(&p, if chrome { &window } else { "" }, &self.apps);
         apps.push(app.into());
+        // The look has every name of that app, also of one that is not where apps are installed.
+        apps.extend(sc.names.iter().cloned());
+        let app_words = format!("{app} {}", sc.names.join(" "));
         // Another app may have come to the front since the look.
         apps.extend(self.front_app.clone());
         if is_browser(app) || self.apps.entries().iter().any(|e| is_browser(&e.name) && self.apps.same(&e.name, app)) {
             apps.extend(title_apps(&window, &self.apps));
         }
-        let verdict = match (self.rules.tightens(&rule_words(&p, app, &window, risk.or(class)), &apps, &self.apps), verdict) {
+        let verdict = match (self.rules.tightens(&rule_words(&p, &app_words, &window, risk.or(class)), &apps, &self.apps), verdict) {
             (_, Verdict::Refuse(w)) => Verdict::Refuse(w),
             (Some(Decision::Refuse), _) => Verdict::Refuse(Why::Rule),
             (Some(Decision::Ask), Verdict::Allow) => Verdict::Ask(Why::Rule),
@@ -3569,6 +3572,25 @@ mod tests {
         assert!(refused("press bold in `iTerm`", "iTerm2", r#"{"kind":"press","el":"e2"}"#), "a line with the file's name");
         // The settings window shows such a line with its app.
         assert_eq!(crate::rules::check("open in `iTerm2`", &apps()).app.as_deref(), Some("iTerm2"));
+    }
+
+    /// An app that is nowhere among the installed ones: only the look says that it has two names.
+    #[test]
+    fn a_rule_holds_for_every_name_that_the_look_has() {
+        let refused = |rules: &str, names: &[&str]| {
+            let mut h = Hands::new(AppIndex::from_entries(vec![]));
+            h.set_context(Arc::new(Rules::parse(rules)), Arc::new(Me::default()));
+            let o = h.on_hook(0.0, &Hook::Start { utt: 1, goal: "do it".into(), speech_end: None, trust: Default::default() });
+            h.on_screen(50.0, &Screen { front_app: Some("iTerm2".into()), names: names.iter().map(|n| n.to_string()).collect(), ..screen(&cap(&o), std_els()) });
+            let j = h.take_jobs().pop().unwrap();
+            let o = h.on_model_done(100.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"press","el":"e2"}}"#.into()));
+            card(&o).as_deref() == Some(ERR_RULE)
+        };
+        let both = ["iTerm2", "iTerm"];
+        for rule in ["press bold in `iTerm`", "press bold in `iTerm2`", "press bold in iTerm", "press bold in iTerm2"] {
+            assert!(refused(&format!("## Never\n- {rule}\n"), &both), "{rule}");
+        }
+        assert!(!refused("## Never\n- press bold in `iTerm`\n", &["iTerm2"]) && !refused("## Never\n- press bold in Notes\n", &both));
     }
 
     #[test]

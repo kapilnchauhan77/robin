@@ -23,8 +23,6 @@ private struct Shot: @unchecked Sendable { let image: CGImage }
 @MainActor
 final class ScreenLook {
     private let daemon: Daemon
-    /// What robind has of rules.md.
-    var rules: () -> SettingsState.Rules? = { nil }
     var frontApp: () -> AppNames = { NSWorkspace.shared.frontmostApplication.map { AppNames($0) } ?? AppNames(name: "") }
     private let fixedImage: String?
     nonisolated static let maxWidth = 1280
@@ -96,7 +94,7 @@ final class ScreenLook {
         var base: [String: Any] = [
             "type": "screen", "id": id,
             "display": ["x": bounds.minX, "y": bounds.minY, "w": bounds.width, "h": bounds.height],
-            "scale": screen.backingScaleFactor, "pointer": ["x": q.x, "y": q.y], "front_app": front.forRobind(rules()), "names": front.all,
+            "scale": screen.backingScaleFactor, "pointer": ["x": q.x, "y": q.y], "front_app": front.name, "names": front.all,
         ]
         // P5 ambient glance: the front window's text elements only. No screenshot, and the element references are not
         // kept (a running task's snapshot stays as it was). Never Robin's own windows.

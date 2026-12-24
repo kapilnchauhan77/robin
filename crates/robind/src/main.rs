@@ -235,6 +235,8 @@ struct Brains {
     inbox: Inbox,
     remote: Option<(Remote, mpsc::UnboundedSender<Msg>)>,
     front: Option<String>,
+    /// The front app's name and all of its names, as they came: rules.md can change while it is in front.
+    front_sent: (String, Vec<String>),
     /// P4: the connector call in flight (its act id), so it can be aborted when its task ends.
     tool_call: Option<(String, tokio::task::AbortHandle)>,
     /// The ambient answer job running now, to abort when ambient help is turned off.
@@ -732,6 +734,21 @@ impl Brains {
     /// A Hands task or its approval is up: a demo Run must not replace it.
     fn hands_busy(&self) -> bool {
         self.hands.mode() != hands::Mode::Idle
+    }
+
+    /// The front app by the name that the rules of now have it under. "" for none.
+    fn front_name(&self) -> String {
+        self.rules.get().name_of(&self.front_sent.0, &self.front_sent.1)
+    }
+
+    /// `name` is in front. An ignored app coming to the front ends a running task.
+    fn set_front(&mut self, now: f64, name: &str) -> Vec<Out> {
+        self.front = (!name.is_empty()).then(|| name.to_string());
+        let outs = self.hands.set_front_app(now, self.front.clone());
+        self.look.set_front_app(self.front.clone());
+        self.ambient.on_front_app(&self.rules.get(), self.front.as_deref());
+        self.monitor.on_front_app(now, &self.rules.get(), self.front.as_deref());
+        outs
     }
 
     /// Runs one step of ambient help with what else is going on, and turns its output into daemon output.
@@ -1685,7 +1702,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let names_dir = Contacts::default_dir().filter(|_| home_run);
     let mut b = Brains {
         look, pool, hands, fast, strong: None, strong_model, hands_brain, hub, tools_asked: false, mem, offers: Offers::new(),
-        rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, tool_call: None, ambient_job: None, ambient_check: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![], model_jobs: vec![],
+        rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, front_sent: Default::default(), tool_call: None, ambient_job: None, ambient_check: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![], model_jobs: vec![],
         notify: Notify::new(), notify_card: None, notify_job: None, notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, agents: Agents::new(home_dir()), ev_tx: ev_tx.clone(),
         contacts: Contacts::start(applied.remember_people.value, names_dir.clone()), names_dir, stored_count: 0, names_dirty: true, forget_card: None,
         history: History::start(home_run, history::default_dir()), history_job: None,
@@ -2500,6 +2517,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let (rules_now, me_now) = (b.rules.get(), b.me.get());
         b.hands.set_context(rules_now.clone(), me_now.clone());
         b.look.set_context(rules_now, me_now);
+        // rules.md may have the app in front on the ignore list since, or no longer.
+        let name = b.front_name();
+        if b.front.as_deref().unwrap_or("") != name {
+            let outs = b.set_front(now_ms(), &name);
+            flush(outs, &client, &mut audit, &mut b, &dg);
+        }
         spawn_jobs(&mut b, &ev_tx);
         if client.is_some() && Brain::current().codex().is_some_and(|c| c.take_auth_split()) {
             let text = "Robin\u{2019}s ChatGPT sign-in is out of sync. Run codex login, then delete auth.json in ~/Library/Caches/Robin/codex.";
@@ -3019,18 +3042,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 let _ = dg.tx.send(DgIn::Voice { t, held_the: None });
                                 vec![]
                             }
-                            Incoming::FrontApp { name, bundle_id } => {
+                            Incoming::FrontApp { name, names, bundle_id } => {
                                 eprintln!("robind: front_app");
-                                let app = (!name.is_empty()).then(|| name.clone());
+                                b.front_sent = (name, names);
+                                let name = b.front_name();
                                 // P5: an app switch is a timeline row and an `app_opened` trigger, never for an ignored app.
                                 let record = robind::offers::records_app_switch(&b.rules.get(), b.front.as_deref(), &name);
                                 let opened = b.offers.opened(now, b.front.as_deref(), &name);
-                                b.front = app;
-                                // An ignored app coming to the front ends a running task.
-                                let mut outs = b.hands.set_front_app(now, b.front.clone());
-                                b.look.set_front_app(b.front.clone());
-                                b.ambient.on_front_app(&b.rules.get(), b.front.as_deref());
-                                b.monitor.on_front_app(now, &b.rules.get(), b.front.as_deref());
+                                let mut outs = b.set_front(now, &name);
                                 if let (Some(m), true) = (&b.mem, record) {
                                     let s = (now / 1000.0) as i64;
                                     let _ = m.record_event(s, "app", &name, &memory::detail_hash(bundle_id.as_deref().unwrap_or("")));
@@ -3203,18 +3222,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             // Only on the eval socket.
                             Incoming::InjectTranscript { .. } => vec![],
                             Incoming::Notification { .. } if eval_mode || !b.applied.notification_summaries.value => vec![],
-                            Incoming::Notification { app, title, body, .. } => {
+                            Incoming::Notification { app, names, title, body, .. } => {
                                 // Counts only: the app name, title and text are never logged.
                                 eprintln!("robind: notification (buffered {})", b.notify.len());
                                 let g = b.notify_gate(now);
-                                let r = b.notify.on_note(now, &app, &title, &body, &b.rules.get(), &g);
+                                let r = b.notify.on_note(now, &b.rules.get().name_of(&app, &names), &title, &body, &b.rules.get(), &g);
                                 b.notify_outs(r)
                             }
                             Incoming::ActionResult { id, ok, error, t_done } => {
                                 eprintln!("robind: action_result {id} ok={ok}");
                                 engine.on_action_result(now, &id, ok, error.as_deref(), t_done)
                             }
-                            Incoming::Screen(sc) => {
+                            Incoming::Screen(mut sc) => {
+                                sc.front_app = sc.front_app.map(|a| b.rules.get().name_of(&a, &sc.names));
                                 eprintln!("robind: screen {} image={} elements={} error={}", sc.id, sc.image_b64.as_ref().map_or(0, String::len), sc.elements.len(), sc.error.is_some());
                                 // G2: a conversation on screen is remembered by name only (never an ignored app).
                                 let ignored = sc.front_app.as_deref().is_some_and(|a| b.rules.get().ignores_app(a));

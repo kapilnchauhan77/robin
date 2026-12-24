@@ -23,8 +23,6 @@ final class NotificationWatcher {
     private let queue = DispatchQueue(label: "robin.notifications", qos: .utility)
     private var reading = false
 
-    /// What robind has of rules.md.
-    var rules: () -> SettingsState.Rules? = { nil }
     var running: () -> [AppNames] = { NSWorkspace.shared.runningApplications.filter { $0.activationPolicy != .prohibited }.map { AppNames($0) } }
 
     init(daemon: Daemon) { self.daemon = daemon }
@@ -73,7 +71,7 @@ final class NotificationWatcher {
         for b in fresh(banners, now: now) {
             if b.app.caseInsensitiveCompare("Robin") == .orderedSame { continue }
             let app = names(b.app)
-            daemon.send(["type": "notification", "app": app.entry(in: rules()?.ignoreApps ?? []) ?? app.name, "names": app.all, "title": b.title, "body": String(b.body.prefix(1000)), "t": now])
+            daemon.send(["type": "notification", "app": app.name, "names": app.all, "title": b.title, "body": String(b.body.prefix(1000)), "t": now])
             sent += 1
         }
         if sent > 0 { log("notifications sent=\(sent)") }

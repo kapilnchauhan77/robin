@@ -37,15 +37,4 @@ extension AppNames {
 
     /// The line of the list that has one of these names, as it stands there.
     func entry(in list: [String]) -> String? { list.first { line in all.contains { sameName($0, line) } } }
-
-    /// `name` in what robind gets, next to `names` with all of them: a robind that reads only this one compares it alone.
-    /// The name it runs with, unless rules.md has the app under another one: then that one, so the line counts.
-    func forRobind(_ r: SettingsState.Rules?) -> String {
-        guard let r else { return name }
-        if let e = entry(in: r.ignoreApps) { return e }
-        let apps = (r.never + r.askFirst).compactMap(\.app)
-        if apps.contains(where: { $0.lowercased() == name.lowercased() }) { return name }
-        // Not `others`: robind knows some apps by the name they run with, and only the file's name was ever offered for a rule.
-        return AppNames(name: name, file: file).entry(in: apps) ?? name
-    }
 }

@@ -778,6 +778,40 @@ mod home {
         assert_eq!(settings_audit(&h.audit).last(), Some(&("activity_erase".to_string(), true)));
     }
 
+    /// rules.md has the app under the name of its file. It runs under another one, and no window is open to say so.
+    #[test]
+    fn an_ignored_app_stays_unread_under_each_of_its_names() {
+        const IGNORED: &str = "## Ignore apps\n- iTerm\n";
+        let mut h = start(&[("Robin/rules.md", IGNORED), ("Robin/settings.json", r#"{"notification_summaries": true}"#)]);
+        let rules = h.d.dir.join("Robin/rules.md");
+        let s = &mut h.s;
+        let app = |name: &str, names: &[&str]| serde_json::json!({"type":"front_app","name":name,"names":names,"bundle_id":null});
+        // Whether a question about the window in front gets a look, or the card that says why not.
+        let looked = |s: &mut UnixStream, utt: i64| {
+            send(s, transcript(utt, "Robin, what does this window say?", true, Some(now_ms() - 50.0)));
+            let m = std::iter::from_fn(|| recv(s, Duration::from_secs(5))).find(|m| m["type"] == "capture_screen" || m["type"] == "card").unwrap();
+            assert!(m["type"] == "capture_screen" || m["text"].as_str().unwrap().contains("ignore list"), "{m}");
+            m["type"] == "capture_screen"
+        };
+        let iterm = app("iTerm2", &["iTerm2", "iTerm"]);
+        send(s, iterm.clone());
+        assert!(!looked(s, 1));
+        send(s, serde_json::json!({"type":"notification","app":"iTerm2","names":["iTerm2","iTerm"],"title":"Dana","body":"hi","t":now_ms()}));
+        assert_eq!(state(s, 1)["activity"]["app_switches"], 0, "no row in the timeline");
+        send(s, transcript(2, "Robin, what did I miss?", true, Some(now_ms() - 50.0)));
+        assert_eq!(next(s, "card", 5000).unwrap()["text"], "Nothing needs you. No notifications since Robin started.");
+
+        // The list changes while the app stays in front.
+        write(&rules, "## Ignore apps\n");
+        assert_eq!(state(s, 2)["rules"]["ignore_apps"], serde_json::json!([]));
+        assert!(looked(s, 3));
+        write(&rules, IGNORED);
+        assert_eq!(state(s, 3)["rules"]["ignore_apps"], serde_json::json!(["iTerm"]));
+        assert!(!looked(s, 4));
+        send(s, app("Notes", &["Notes"]));
+        assert_eq!(state(s, 4)["activity"]["app_switches"], 1);
+    }
+
     #[test]
     fn nothing_the_user_wrote_reaches_a_log_or_the_audit_file() {
         const MARK: &str = "zebrafinch";

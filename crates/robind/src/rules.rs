@@ -156,6 +156,12 @@ impl Rule {
     }
 }
 
+/// An app's name to compare: without its case and the invisible format characters some have (WhatsApp starts with one).
+fn plain_name(s: &str) -> String {
+    let shown = |c: &char| !matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
+    s.chars().filter(shown).collect::<String>().trim().to_lowercase()
+}
+
 /// The words of a line that take part in a match, as the user wrote them.
 fn keywords(line: &str) -> Vec<String> {
     raw_words(line).into_iter().filter(|w| w.len() > 1 && !STOP.contains(&w.as_str())).collect()
@@ -252,7 +258,13 @@ impl Rules {
 
     /// App names are compared case-insensitively. Used to extend the capture denylist.
     pub fn ignores_app(&self, app: &str) -> bool {
-        self.ignore_apps.iter().any(|a| a.eq_ignore_ascii_case(app))
+        self.ignore_apps.iter().any(|a| plain_name(a) == plain_name(app))
+    }
+
+    /// What Robin calls the app that runs as `name` and has all of `names`: the one on the ignore list, so that
+    /// [`Rules::ignores_app`] holds for it, else `name`.
+    pub fn name_of(&self, name: &str, names: &[String]) -> String {
+        names.iter().map(String::as_str).find(|n| self.ignores_app(n)).unwrap_or(name).to_string()
     }
 
     /// True when `minute_of_day` falls inside any quiet-hours window.
@@ -572,6 +584,16 @@ mod tests {
     /// What the rules say about an action in `front_app`.
     fn verdict(r: &Rules, action_desc: &str, front_app: &str) -> Option<Decision> {
         r.tightens(action_desc, &[front_app.into()], &installed())
+    }
+
+    #[test]
+    fn an_ignored_app_counts_under_each_of_its_names() {
+        let r = Rules::parse("## Ignore apps\n- iTerm\n- \u{200e}WhatsApp\n- \u{c4}pfel\n");
+        assert_eq!(r.name_of("iTerm2", &["iTerm2".into(), "iTerm".into()]), "iTerm");
+        assert_eq!(r.name_of("Notes", &["Notes".into(), "Notizen".into()]), "Notes", "not on the list: the name it runs with");
+        assert_eq!(r.name_of("Notes", &[]), "Notes", "an app that sends no names");
+        assert!(["whatsapp", "\u{200e}WhatsApp", "\u{e4}pfel"].iter().all(|a| r.ignores_app(a)));
+        assert!(!r.ignores_app("iTerm2") && !r.ignores_app(""));
     }
 
     #[test]

@@ -3574,7 +3574,7 @@ mod tests {
     #[test]
     fn a_rule_for_one_app_holds_for_its_page_in_any_tab_and_for_a_connector_that_may_be_its() {
         let refused = |rule: &str, front: &str, title: &str, action: &str| {
-            let apps = ["/System/Applications/Mail", "/System/Applications/Notes", "/Applications/Slack", "/Applications/WhatsApp", "/Applications/zoom.us", "/Applications/Microsoft Outlook", "/Applications/Google Chrome"];
+            let apps = ["/System/Applications/Mail", "/System/Applications/Notes", "/Applications/Slack", "/Applications/WhatsApp", "/Applications/zoom.us", "/Applications/Microsoft Outlook", "/Applications/Adobe Acrobat", "/Applications/Google Chrome"];
             let apps = AppIndex::from_entries(apps.map(|a| AppEntry::new(format!("{a}.app").into(), None)).into());
             rule_refuses(apps, &format!("## Never\n- {rule}\n"), Some(front), title, action)
         };
@@ -3585,6 +3585,7 @@ mod tests {
             assert!(refused("send in `WhatsApp`", CHROME, title, press), "{title}");
         }
         assert!(refused("send in `Microsoft Outlook`", CHROME, "Mail - Dana - Outlook", press));
+        assert!(refused("send in `Adobe Acrobat`", CHROME, "Plan.pdf - Acrobat", press), "the last word of its name");
         for title in ["(3) WhatsApp tips - Google Chrome", "(3) - Google Chrome"] {
             assert!(!refused("send in `WhatsApp`", CHROME, title, press), "{title}");
         }

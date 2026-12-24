@@ -12,6 +12,9 @@ extension Tests {
         aSlowAppCostsNoMoreThanItsTime()
         aControlKeepsItsIdAndNoneIsUsedTwice()
         theHashChangesWithWhatIsShown()
+        aTaskGetsAPictureWhenItNeedsOne()
+        theListTellsWhetherItIsEnough()
+        thePictureShowsTheFrontWindow()
     }
 
     private static let display = CGRect(x: 0, y: 0, width: 1440, height: 900)
@@ -157,5 +160,94 @@ extension Tests {
         check(walk(s).hash() != before && walk(s).hash(except: field) == without, "the text of a field counts, unless Robin wrote it")
         s.change(send) { $0.enabled = false }
         check(walk(s).hash(except: field) != without, "a button that went grey counts always")
+    }
+
+    /// Plain buttons that fill the window, all of them named.
+    private static func full(_ n: Int = 20) -> AXWalk {
+        var w = AXWalk()
+        w.frame = CGRect(x: 0, y: 0, width: 1000, height: 800)
+        w.rows = (0..<n).map { i in
+            ListedElement(el: AXUIElementCreateApplication(pid_t(600_000 + i)), role: "AXButton", label: "Button \(i)", frame: CGRect(x: 0, y: 800 * Double(i) / Double(n), width: 1000, height: 800 / Double(n) - 2))
+        }
+        return w
+    }
+
+    /// Messages that come from any thread.
+    private final class Answers: @unchecked Sendable {
+        private let lock = NSLock()
+        private var all: [[String: Any]] = []
+        var first: [String: Any]? { lock.withLock { all.first } }
+        func add(_ m: [String: Any]) { let m = MessageDict(m); lock.withLock { all.append(m.value) } }
+        func clear() { lock.withLock { all = [] } }
+    }
+
+    static func aTaskGetsAPictureWhenItNeedsOne() {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("robin-look-\(getpid()).png")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2000, pixelsHigh: 1000, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                   colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        try! rep.representation(using: .png, properties: [:])!.write(to: file)
+        let l = ScreenLook(daemon: Daemon(), fixedImage: file.path)
+        let got = Answers()
+        var shown = full()
+        l.answer = { got.add($0) }
+        l.frontPid = { FakeScreen.app }
+        l.windows = { [ScreenWindow(id: 41, pid: FakeScreen.app, frame: CGRect(x: 0, y: 0, width: 1000, height: 800))] }
+        l.walk = { _, _ in shown }
+        func look(_ fields: [String: Any]) -> [String: Any] {
+            got.clear()
+            var m = fields
+            m["task"] = "p1"
+            l.capture(id: "p1.c1", ax: true, look: TaskLook(m))
+            check(within { got.first != nil }, "an answer to a look")
+            return got.first ?? [:]
+        }
+        var m = look(["picture": "auto", "width": 1024])
+        check(m["image_b64"] == nil && m["error"] == nil && (m["elements"] as? [Any])?.count == 20, "a list that tells enough comes alone")
+        check(m["task"] as? String == "p1" && m["window"] as? Int == 41 && m["pid"] as? Int == 4242 && m["hash"] as? String == shown.hash() && m["settled"] is NSNull, "with what the task needs to go on")
+        let hash = shown.hash()
+        shown.cut = true
+        m = look(["picture": "auto", "width": 1024])
+        check(m["image_b64"] != nil && m["width"] as? Int == 1024 && m["height"] as? Int == 512 && m["cut"] as? Bool == true, "a list with holes comes with a picture as wide as asked")
+        check(look(["picture": "no"])["image_b64"] == nil && look([:])["image_b64"] != nil, "`no` and `yes` count whatever the list says")
+        shown.rows[0].label = "Pause"
+        m = look(["picture": "no", "settle": ["base": hash, "stable": false, "own": NSNull(), "max_ms": 900]])
+        check(m["settled"] as? String == "changed" && (m["waited_ms"] as? Double ?? 900) < 500, "a screen that changed is answered at once")
+        m = look(["picture": "no", "settle": ["base": shown.hash(), "stable": false, "own": NSNull(), "max_ms": 200]])
+        check(m["settled"] as? String == "unchanged" && (m["waited_ms"] as? Double ?? 0) >= 200, "one that did not, at the limit")
+    }
+
+    static func theListTellsWhetherItIsEnough() {
+        check(!ScreenLook.needsPicture(full()), "twenty named buttons all over the window")
+        var w = full(12)
+        w.rows[3].enabled = false
+        check(ScreenLook.needsPicture(w), "fewer than 12 that can be used")
+        w = full(12)
+        w.rows[0].layer = .menubar
+        check(ScreenLook.needsPicture(w), "the menu bar does not count")
+        w = full(21)
+        for i in 0..<7 { w.rows[i].label = "" }
+        check(!ScreenLook.needsPicture(w), "a third without a name is still enough")
+        w.rows[7].label = ""
+        check(ScreenLook.needsPicture(w), "more is not")
+        w = full()
+        for i in w.rows.indices { w.rows[i].frame.size.width = 700 }
+        check(ScreenLook.needsPicture(w), "a part of 30 % where nothing is listed")
+        for i in w.rows.indices { w.rows[i].frame.size.width = 780 }
+        check(!ScreenLook.needsPicture(w), "one of 20 % is a margin")
+    }
+
+    static func thePictureShowsTheFrontWindow() {
+        let front = ScreenWindow(id: 2, pid: 5, frame: CGRect(x: 100, y: 100, width: 600, height: 400))
+        let behind = ScreenWindow(id: 3, pid: 5, frame: CGRect(x: 0, y: 0, width: 1400, height: 880)), other = ScreenWindow(id: 4, pid: 6, frame: CGRect(x: 900, y: 50, width: 300, height: 300))
+        func crop(_ all: [ScreenWindow]) -> CGRect? { ScreenLook.crop(all, pid: 5, display: display) }
+        check(crop([other, front, behind]) == front.frame, "the front window alone")
+        let menu = ScreenWindow(id: 9, pid: 5, layer: 101, frame: CGRect(x: 650, y: 300, width: 200, height: 300)), icon = ScreenWindow(id: 8, pid: 5, layer: 25, frame: CGRect(x: 1300, y: 0, width: 30, height: 25))
+        check(crop([icon, menu, front, behind]) == CGRect(x: 100, y: 100, width: 750, height: 500), "with its open menu, not with its icon in the menu bar")
+        check(crop([behind, front]) == nil, "a window as large as the display")
+        check(crop([ScreenWindow(id: 1, pid: 7, owner: "SecurityAgent", layer: 1000, frame: other.frame), front]) == nil, "or a question of macOS: the whole display")
+        check(crop([other]) == nil, "and so for an app without a window")
+        let a = ScreenLook.size(front.frame, scale: 2, width: 1280), b = ScreenLook.size(front.frame, scale: 2, width: 1024)
+        check(a.w == 1200 && a.h == 800 && b.w == 1024 && b.h == 683, "as wide as asked, and never wider than it is")
     }
 }

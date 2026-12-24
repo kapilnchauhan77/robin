@@ -60,13 +60,22 @@ private struct Shot: @unchecked Sendable { let image: CGImage }
 /// The image goes to robind in the message itself. It is never written to disk and never logged.
 @MainActor
 final class ScreenLook {
-    private let daemon: Daemon
     private let fixedImage: String?
     nonisolated static let maxWidth = 1280
+    /// Sends `screen`. It is called from any thread.
+    var answer: @Sendable ([String: Any]) -> Void
+    /// Reads the elements of the app in front, which can be another one at each call.
+    var walk: (_ display: CGRect, _ pid: pid_t?) async -> AXWalk = { await AXSnapshot.start(display: $0, pid: $1, reach: .task).value }
+    var windows: () -> [ScreenWindow] = { ScreenWindow.all() }
+    var frontPid: () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+    private let listener = ChangeListener()
+    private var listening = 0
+    /// What there is to capture, for the task that asked last. macOS takes long to list it.
+    private var listed: (task: String, windows: [Int], content: SCShareableContent)?
 
     init(daemon: Daemon, fixedImage: String?) {
-        self.daemon = daemon
         self.fixedImage = fixedImage
+        answer = { daemon.send($0) }
     }
 
     static var screenAllowed: Bool { CGPreflightScreenCaptureAccess() }
@@ -117,8 +126,9 @@ final class ScreenLook {
         return names.contains { n in list.contains { $0.caseInsensitiveCompare(plainName(n ?? "")) == .orderedSame } }
     }
 
-    /// `look`: what a task asks for. Not used yet: every look is answered at once, with a picture `maxWidth` wide.
+    /// `look`: what a task asks for. Without one a look is answered at once, with a picture `maxWidth` wide.
     func capture(id: String, ax: Bool = false, axOnly: Bool = false, exclude: [String] = [], look: TaskLook = TaskLook()) {
+        if ax, !axOnly, let task = look.task { return capture(id, task, exclude, look) }
         let pointer = NSEvent.mouseLocation
         // A task (ax) looks at the display with the front app's window, where it acts and where the element walk reads;
         // a question looks at the display the pointer is on.
@@ -130,7 +140,7 @@ final class ScreenLook {
         let q = Coords.toQuartz(pointer)
         let walk: Task<AXWalk, Never>? = ax
             ? AXSnapshot.start(display: bounds, pid: NSWorkspace.shared.frontmostApplication?.processIdentifier,
-                               reach: axOnly ? .window : look.task == nil ? .app : .task) : nil
+                               reach: axOnly ? .window : .app) : nil
         var base: [String: Any] = [
             "type": "screen", "id": id,
             "display": ["x": bounds.minX, "y": bounds.minY, "w": bounds.width, "h": bounds.height],
@@ -149,7 +159,7 @@ final class ScreenLook {
                 if let t = w.title, !t.isEmpty { b["window_title"] = t }
                 if let f = w.frame { b["window_frame"] = ["x": f.minX.rounded(), "y": f.minY.rounded(), "w": f.width.rounded(), "h": f.height.rounded()] }
                 if !w.trusted { b["error"] = "ax_denied" }
-                self.daemon.send(b)
+                self.answer(b)
             }
             return
         }
@@ -174,20 +184,9 @@ final class ScreenLook {
                 guard let display = content.displays.first(where: { $0.displayID == did }) else {
                     return self.fail(id, "no_display", base)
                 }
-                // Robin itself and the user's ignored apps, also when they are only visible behind the front one.
-                let hidden = content.applications.filter { app in
-                    let names = [app.applicationName, NSRunningApplication(processIdentifier: app.processID)?.localizedName]
-                    return app.processID == getpid() || ScreenLook.ignored(names, exclude)
-                }
-                // Granted after launch, macOS still gives this process the wallpaper only, with no windows in its
-                // list. robind compares the two counts and asks for a restart instead of asking the model.
-                let df = display.frame
-                base["sc_windows"] = content.windows.filter {
-                    $0.isOnScreen && $0.windowLayer == 0 && $0.owningApplication?.processID != getpid()
-                        && $0.frame.width > 40 && $0.frame.height > 40 && $0.frame.intersects(df)
-                }.count
+                base["sc_windows"] = ScreenLook.windows(content, on: display.frame)
                 base["cg_windows"] = ScreenLook.otherWindows(on: bounds)
-                let filter = SCContentFilter(display: display, excludingApplications: hidden, exceptingWindows: [])
+                let filter = SCContentFilter(display: display, excludingApplications: ScreenLook.hidden(content, exclude), exceptingWindows: [])
                 let cfg = SCStreamConfiguration()
                 let w = min(ScreenLook.maxWidth, pxW)
                 cfg.width = w
@@ -203,10 +202,191 @@ final class ScreenLook {
         }
     }
 
+    // MARK: a look of a task
+
+    /// The display with the front app's window, or the one the pointer is on.
+    private func display() -> NSScreen {
+        let pointer = NSEvent.mouseLocation
+        return ScreenLook.screenHolding(pid: frontPid()) ?? NSScreen.screens.first { NSMouseInRect(pointer, $0.frame, false) } ?? NSScreen.main ?? NSScreen.screens[0]
+    }
+
+    private func capture(_ id: String, _ task: String, _ exclude: [String], _ look: TaskLook) {
+        Task { @MainActor in
+            var shot: Task<Taken, Error>?
+            @MainActor func read(_ picture: Bool) async -> AXWalk {
+                let screen = display(), pid = frontPid()
+                // Both take their time from the same moment. A picture that nobody needs is not encoded.
+                shot = picture && look.picture != .no ? Task { try await self.take(screen, task, exclude, look.width) } : nil
+                return await walk(CGDisplayBounds(Coords.displayID(screen)), pid)
+            }
+            var w: AXWalk, settled: TaskScreen.Settled?, waited = 0.0
+            if let ask = look.settle {
+                let own = ask.own.flatMap { ElementStore.shared.entry($0, task: task) }?.el
+                let field = own.map(AXKey.init)
+                listening += 1
+                let s = Settle(ask: ask, before: ElementStore.shared.last(task: task), own: own,
+                               signs: { let pid = self.frontPid(); return await Task.detached { Settle.Signs.read(MacAX(wait: 0.03), pid, own: field) }.value },
+                               noticed: { self.listener.changed(self.frontPid()) },
+                               walk: { await read(!$0) })
+                let end = await s.run()
+                (w, settled, waited) = (end.walk, end.settled, end.waited)
+                listening -= 1
+                if listening == 0 { listener.stop() }
+            } else {
+                w = await read(true)
+            }
+            let screen = display(), bounds = CGDisplayBounds(Coords.displayID(screen)), all = windows(), pid = frontPid()
+            let app = pid.flatMap(NSRunningApplication.init(processIdentifier:)), q = Coords.toQuartz(NSEvent.mouseLocation)
+            var m: [String: Any] = [
+                "type": "screen", "id": id,
+                "display": ["x": bounds.minX, "y": bounds.minY, "w": bounds.width, "h": bounds.height],
+                "scale": screen.backingScaleFactor, "pointer": ["x": q.x, "y": q.y], "front_app": plainName(app?.localizedName ?? ""),
+            ]
+            ScreenLook.add(w, task: task, to: &m)
+            var t = TaskScreen(task: task, pid: pid.map(Int.init), bundleID: app?.bundleIdentifier, window: ScreenWindow.front(of: pid, all)?.id,
+                               hash: w.hash(), cut: w.cut, settled: settled, waitedMs: waited, walkMs: Double(w.ms), alert: ScreenWindow.alert(all), menus: w.menus)
+            t.running = ScreenLook.running(all, exclude)
+            var image: Shot?
+            if look.picture == .yes || look.picture == .auto && ScreenLook.needsPicture(w) {
+                do {
+                    let got = try await (shot ?? Task { try await self.take(screen, task, exclude, look.width) }).value
+                    image = got.shot
+                    t.crop = got.crop
+                    m.merge(got.fields) { $1 }
+                } catch {
+                    let why = (error as? HErr)?.msg ?? (ScreenLook.screenAllowed ? "capture_failed" : "denied")
+                    log("look \(id) without a picture: \(why)")
+                    m["error"] = why
+                }
+            }
+            m.merge(t.fields) { $1 }
+            log("look \(id) elements=\(w.rows.count) cut=\(w.cut) walk=\(w.ms) waited=\(Int(waited)) settled=\(settled?.rawValue ?? "-") picture=\(image != nil)")
+            shot?.cancel()
+            guard let image else { return self.answer(m) }
+            self.encodeAndSend(image, m, width: look.width ?? ScreenLook.maxWidth)
+        }
+    }
+
+    private struct Taken: @unchecked Sendable {
+        let shot: Shot
+        var crop: CGRect?
+        /// What `screen` says of the picture.
+        var fields: [String: Any] = [:]
+    }
+
+    /// The front window with its dialogs and menus, or the whole display when that saves little.
+    private func take(_ screen: NSScreen, _ task: String, _ exclude: [String], _ width: Int?) async throws -> Taken {
+        if let path = fixedImage {
+            if ProcessInfo.processInfo.environment["ROBIN_TEST_SCREEN"] == "denied" { throw HErr("denied") }
+            guard let src = NSImage(contentsOfFile: path)?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { throw HErr("bad_image") }
+            return Taken(shot: Shot(image: src), fields: ["t_captured": nowMs()])
+        }
+        guard ScreenLook.screenAllowed else { throw HErr("denied") }
+        let did = Coords.displayID(screen), bounds = CGDisplayBounds(did), all = windows()
+        // A window that is not in the list could be one of an app that must stay out.
+        let ids = all.map(\.id).sorted()
+        let content: SCShareableContent
+        if let l = listed, l.task == task, l.windows == ids { content = l.content } else {
+            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            listed = (task, ids, content)
+        }
+        guard let display = content.displays.first(where: { $0.displayID == did }) else { throw HErr("no_display") }
+        let filter = SCContentFilter(display: display, excludingApplications: ScreenLook.hidden(content, exclude), exceptingWindows: [])
+        let crop = ScreenLook.crop(all, pid: frontPid(), display: bounds), part = crop ?? bounds
+        let size = ScreenLook.size(part, scale: screen.backingScaleFactor, width: width ?? ScreenLook.maxWidth)
+        let cfg = SCStreamConfiguration()
+        if let crop { cfg.sourceRect = crop.offsetBy(dx: -bounds.minX, dy: -bounds.minY) }
+        (cfg.width, cfg.height) = (size.w, size.h)
+        cfg.showsCursor = true
+        let img = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+        return Taken(shot: Shot(image: img), crop: crop,
+                     fields: ["t_captured": nowMs(), "sc_windows": ScreenLook.windows(content, on: display.frame), "cg_windows": ScreenLook.otherWindows(on: bounds)])
+    }
+
+    /// Robin itself and the user's ignored apps, also when they are only visible behind the front one.
+    private static func hidden(_ content: SCShareableContent, _ exclude: [String]) -> [SCRunningApplication] {
+        content.applications.filter { app in
+            let names = [app.applicationName, NSRunningApplication(processIdentifier: app.processID)?.localizedName]
+            return app.processID == getpid() || ScreenLook.ignored(names, exclude)
+        }
+    }
+
+    /// Granted after launch, macOS still gives this process the wallpaper only, with no windows in its list. robind
+    /// compares this count with `otherWindows` and asks for a restart instead of asking the model.
+    private static func windows(_ content: SCShareableContent, on display: CGRect) -> Int {
+        content.windows.filter {
+            $0.isOnScreen && $0.windowLayer == 0 && $0.owningApplication?.processID != getpid()
+                && $0.frame.width > 40 && $0.frame.height > 40 && $0.frame.intersects(display)
+        }.count
+    }
+
+    /// The pixels of a picture of this part of the screen: never more than there are.
+    nonisolated static func size(_ part: CGRect, scale: CGFloat, width: Int) -> (w: Int, h: Int) {
+        let w = max(1, min(CGFloat(width), part.width * scale))
+        return (Int(w.rounded()), max(1, Int((part.height * w / max(1, part.width)).rounded())))
+    }
+
+    /// The front window of the app and what it has on top of it. nil: the whole display, which is hardly more, or on
+    /// which macOS asks something.
+    nonisolated static func crop(_ all: [ScreenWindow], pid: pid_t?, display: CGRect) -> CGRect? {
+        guard !ScreenWindow.alert(all), let front = ScreenWindow.front(of: pid, all) else { return nil }
+        var part = front.frame
+        // Front to back. The icons in the menu bar are windows of their apps too.
+        for w in all.prefix(while: { $0 != front }) where w.pid == pid && w.layer != Int(CGWindowLevelForKey(.statusWindow)) { part = part.union(w.frame) }
+        part = part.intersection(display).integral
+        guard part.width > 1, part.height > 1, part.width * part.height < display.width * display.height * 0.85 else { return nil }
+        return part
+    }
+
+    /// The list alone does not tell enough of the window: few controls, some of them missing or nameless, or a large part
+    /// where there is something else.
+    nonisolated static func needsPicture(_ w: AXWalk) -> Bool {
+        let controls = w.rows.filter { $0.role != "AXStaticText" && $0.layer != .menubar }
+        if w.cut || controls.filter(\.enabled).count < 12 { return true }
+        if controls.filter({ $0.label.isEmpty }).count * 3 > controls.count { return true }
+        guard let f = w.frame, f.width > 0, f.height > 0 else { return false }
+        // The largest area without an element, on a grid of 20 by 20.
+        let n = 20
+        var free = [Int](repeating: 0, count: n), largest = 0
+        for y in 0..<n {
+            for x in 0..<n {
+                let cell = CGRect(x: f.minX + f.width * CGFloat(x) / 20, y: f.minY + f.height * CGFloat(y) / 20, width: f.width / 20, height: f.height / 20)
+                free[x] = w.rows.contains { $0.frame.intersects(cell) } ? 0 : free[x] + 1
+            }
+            for x in 0..<n where free[x] > 0 {
+                var h = free[x]
+                for end in x..<n where free[end] > 0 {
+                    h = min(h, free[end])
+                    largest = max(largest, h * (end - x + 1))
+                    if end + 1 < n, free[end + 1] == 0 { break }
+                }
+            }
+        }
+        return largest * 4 > n * n
+    }
+
+    /// The running apps with a window, without the ones the user wants ignored.
+    private static func running(_ all: [ScreenWindow], _ exclude: [String]) -> [String] {
+        Set(all.filter { $0.ordinary && $0.pid != getpid() }.map(\.pid)).compactMap { pid in
+            let a = NSRunningApplication(processIdentifier: pid)
+            guard let name = a?.localizedName, !ignored([name, a?.bundleURL?.deletingPathExtension().lastPathComponent], exclude) else { return nil }
+            return plainName(name)
+        }.sorted()
+    }
+
+    /// Keeps the elements, and puts what was read of the front window into the message.
+    private static func add(_ w: AXWalk, task: String? = nil, to m: inout [String: Any]) {
+        (m["snapshot"], m["elements"]) = ElementStore.shared.replace(w, task: task)
+        if let d = w.document { m["document"] = d }
+        if let t = w.title, !t.isEmpty { m["window_title"] = t }
+        if let f = w.frame { m["window_frame"] = ["x": f.minX.rounded(), "y": f.minY.rounded(), "w": f.width.rounded(), "h": f.height.rounded()] }
+        if !w.trusted { m["ax_error"] = "denied" }
+    }
+
     private func fail(_ id: String, _ why: String, _ base: [String: Any]) {
         var m = base
         m["error"] = why
-        daemon.send(m)
+        answer(m)
     }
 
     /// With `ax`, waits for the element walk (it ran while the screen was captured), stores the references, and adds
@@ -216,39 +396,33 @@ final class ScreenLook {
         Task { @MainActor in
             let w = await walk.value
             var b = base
-            let (snapshot, elements) = ElementStore.shared.replace(w)
-            b["elements"] = elements
-            b["snapshot"] = snapshot
-            if let d = w.document { b["document"] = d }
-            if let t = w.title, !t.isEmpty { b["window_title"] = t }
-            if let f = w.frame { b["window_frame"] = ["x": f.minX.rounded(), "y": f.minY.rounded(), "w": f.width.rounded(), "h": f.height.rounded()] }
-            if !w.trusted { b["ax_error"] = "denied" }
+            ScreenLook.add(w, to: &b)
             log("ax snapshot elements=\(w.rows.count) ms=\(w.ms)\(w.empty.map { " empty=\($0)" } ?? "")")
             self.encodeAndSend(shot, b)
         }
     }
 
-    /// Scales to at most 1280 px wide and encodes JPEG off the main thread, then sends.
-    private func encodeAndSend(_ shot: Shot, _ base: [String: Any]) {
+    /// Scales to at most `width` pixels and encodes JPEG off the main thread, then sends.
+    private func encodeAndSend(_ shot: Shot, _ base: [String: Any], width: Int = ScreenLook.maxWidth) {
         let box = MessageDict(base)
-        let daemon = self.daemon
+        let answer = self.answer
         DispatchQueue.global(qos: .userInitiated).async {
             var m = box.value
             // The whole message must stay under the 1 MiB frame limit: the elements take their share.
             let extra = (m["elements"]).flatMap { try? JSONSerialization.data(withJSONObject: $0).count } ?? 0
             let maxBytes = min(700_000, (1_040_000 - extra - 3000) * 3 / 4)
-            guard let (data, w, h) = ScreenLook.jpeg(shot.image, maxBytes: maxBytes) else {
-                m["error"] = "encode_failed"; daemon.send(m); return
+            guard let (data, w, h) = ScreenLook.jpeg(shot.image, maxBytes: maxBytes, maxWidth: width) else {
+                m["error"] = "encode_failed"; answer(m); return
             }
             m["image_b64"] = data.base64EncodedString()
             m["media_type"] = "image/jpeg"
             m["width"] = w
             m["height"] = h
-            daemon.send(m)
+            answer(m)
         }
     }
 
-    nonisolated static func jpeg(_ src: CGImage, maxBytes: Int = 700_000) -> (Data, Int, Int)? {
+    nonisolated static func jpeg(_ src: CGImage, maxBytes: Int = 700_000, maxWidth: Int = maxWidth) -> (Data, Int, Int)? {
         var img = src
         if src.width > maxWidth {
             let w = maxWidth, h = max(1, Int((Double(src.height) * Double(maxWidth) / Double(src.width)).rounded()))

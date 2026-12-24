@@ -21,8 +21,8 @@ pub enum Said {
 /// Language, class, words. `=` counts only as the whole label, `^` only at its start and not before a number ("Deel
 /// link", not "Deel 2"), `~` only in the text a confirm button answers ("wird gelöscht", not the mailbox "Gelöscht").
 /// `none` holds harmless phrases around a risk word, `tail` what makes a Chinese, Japanese or Korean word before it a
-/// noun or the past ("送信者", with `=` only at the end), `head` the same after it ("已发送"), `and` what may join
-/// confirm words.
+/// noun or the past ("送信者", with `=` only at the end), `noun` the same but never behind "delete" ("删除历史"
+/// deletes), `head` the same in front of it ("已发送"), `and` what may join confirm words.
 const WORDS: &[(&str, &str, &str)] = &[
     ("de", "send", "senden, sende, sendet, absenden, abschicken, schicken, schicke, schick, verschicken, versenden, zurücksenden, einsenden, einreichen, übermitteln, veröffentlichen, veröffentliche, posten, twittern, teilen, ^teile, freigeben, unterschreiben, unterschreibe, unterzeichnen, signieren, kommentieren, abbestellen, ~gesendet, ~verschickt, ~versendet, ~abgeschickt, ~übermittelt, ~veröffentlicht, ~geteilt, ~freigegeben, ~unterschrieben"),
     ("de", "delete", "löschen, lösche, entfernen, entferne, verwerfen, verwirf, vernichten, leeren, entleeren, ersetzen, ersetze, überschreiben, zurücksetzen, deinstallieren, in den papierkorb, in papierkorb, nicht sichern, nicht speichern, konto schließen, konto deaktivieren, ~gelöscht, ~entfernt, ~verworfen, ~ersetzt, ~überschrieben, ~zurückgesetzt, ~vernichtet, ~endgültig, ~unwiderruflich, ~nicht rückgängig"),
@@ -332,7 +332,7 @@ mod tests {
     const RISKY: &[(&str, &str, &str)] = &[
         ("de", "send", "Senden|Jetzt senden|E-Mail senden|An Dana senden|Absenden|Veröffentlichen|Einreichen|Teilen …|Unterschreiben|Beitrag posten"),
         ("de", "delete", "Löschen|3 Objekte löschen|Entfernen|Papierkorb entleeren|In den Papierkorb legen|Alle ersetzen|Nicht sichern|Post löschen|Änderungen verwerfen"),
-        ("de", "pay", "Jetzt bezahlen|Kaufen|Jetzt kaufen|Zahlungspflichtig bestellen|Buchen|Tisch reservieren|40 € überweisen|Zur Kasse|Abonnieren|Kündigen"),
+        ("de", "pay", "Jetzt bezahlen|Absenden und bezahlen|Kaufen|Jetzt kaufen|Zahlungspflichtig bestellen|Buchen|Tisch reservieren|40 € überweisen|Zur Kasse|Abonnieren|Kündigen"),
         ("es", "send", "Enviar|Envía un mensaje|Publicar|Compartir|Firmar documento|Enviarlo|Guardar y enviar"),
         ("es", "delete", "Eliminar|Borrar todo|Quitar|Descartar|Reemplazar|Vaciar papelera|Eliminarla|No guardar"),
         ("es", "pay", "Pagar|Comprar ahora|Compra ya|Realizar pedido|Reservar|Transferir 40 €|Suscribirse|Finalizar compra"),
@@ -436,6 +436,13 @@ mod tests {
         for text in ["Schriftart auswählen", "Choisir une couleur", "色を選択", "글꼴 선택", "选择字体"] {
             assert_eq!(ok(text, text).0, Verdict::Allow, "{text}");
         }
+    }
+
+    #[test]
+    fn return_in_a_dialog_with_a_foreign_title_asks() {
+        let focused = Some(Target { role: "AXTextField", ..Default::default() });
+        let key = |window| judge(&Check::Key { keys: "return", focused, window, app: "Finder" });
+        assert_eq!((key("3 Objekte löschen"), key("Berichte")), (ASK, Verdict::Allow));
     }
 
     #[test]

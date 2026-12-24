@@ -72,7 +72,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         overlay.choice = choice
         choice.onGone = { [weak self] id in self?.overlay.choiceGone(id) }
         // The hot key takes Esc from the input monitor, and robind counts Esc presses to stop a task or lesson.
-        overlay.onEsc = { [weak self] in self?.daemon.send(["type": "user_input", "kind": "esc", "t": nowMs()]) }
+        overlay.onEsc = { [weak self] in UserTouch.happened(); self?.daemon.send(["type": "user_input", "kind": "esc", "t": nowMs()]) }
         overlay.onAnswerClosed = { [weak self] id in
             self?.voice.close(answer: id)
             self?.daemon.send(["type": "card_closed", "id": id])

@@ -32,7 +32,36 @@ struct HOutcome: @unchecked Sendable {
 /// The app took the action but did not say so in time. robind counts it as unknown and never repeats it blindly.
 let appSilent = "the app did not answer: it may have worked"
 
+/// As `appSilent`, for a text that stopped half way: the whole of it again would double the part that is there.
+let appHasPart = "the app did not answer: it may have part of the text"
+
 let ownInFront = "Robin's own settings are in front"
+
+/// One `act` while it runs.
+@MainActor
+final class RunningAct {
+    let id: String
+    let expect: Expect?
+    /// The app that gets the keys: the one robind judged, or the one in front when the action began.
+    var pid: pid_t?
+    /// Clicks and keys of the user before it began.
+    private let touches = UserTouch.count
+    /// Characters typed so far, in Unicode scalars, as robind counts them.
+    var typed = 0
+    /// When the windows were last looked through for a macOS alert.
+    var alertAt = -Double.infinity
+
+    init(_ id: String = "", _ expect: Expect? = nil, pid: pid_t? = nil) {
+        self.id = id
+        self.expect = expect
+        self.pid = expect?.pid.map(pid_t.init) ?? pid
+    }
+
+    var stopped: Bool { UserTouch.count != touches }
+
+    /// An error as this robind reads it: one that sends no `expect` knows only the older phrases.
+    func error(_ code: String, old: String? = nil) -> HErr { HErr(expect == nil ? old ?? code : code) }
+}
 
 struct KeyCombo { let code: CGKeyCode; let flags: CGEventFlags; let printable: Bool }
 
@@ -147,7 +176,17 @@ final class Hands {
     private let source: CGEventSource?
     /// The process of the app in front.
     var frontPid: () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
-    /// Sends one key event to the Mac.
+    var frontApp: () -> String? = { NSWorkspace.shared.frontmostApplication?.bundleIdentifier }
+    /// The accessibility calls, the windows on the screen, and whether macOS keeps what is typed to one app now.
+    var ax: any AXAccess = MacAX()
+    var windows: () -> [ScreenWindow] = { ScreenWindow.all() }
+    var secureInput: () -> Bool = { IsSecureEventInputEnabled() }
+    var trusted: () -> Bool = { AXIsProcessTrusted() }
+    /// Waits this many milliseconds.
+    var pause: (Double) async -> Void = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000)) }
+    /// Sends `act_result`.
+    lazy var answer: ([String: Any]) -> Void = { [daemon] in daemon.send($0) }
+    /// Sends one key or mouse event to the Mac.
     var post: (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) }
     /// `pointer_speed`: how the pointer goes to a click. Not used yet: it is there at once.
     enum PointerSpeed: String { case instant, fast, balanced, slow }
@@ -165,16 +204,17 @@ final class Hands {
         var a = m["action"] as? [String: Any] ?? [:]
         if let s = m["snapshot"] as? String { a["snapshot"] = s } // robind sends it beside the action
         let kind = a["kind"] as? String ?? ""
-        let expect = (m["expect"] as? [String: Any]).map(Expect.init)
+        let act = RunningAct(id, (m["expect"] as? [String: Any]).map(Expect.init), pid: frontPid())
         let t0 = nowMs()
         Task { @MainActor in
             var out: HOutcome
-            do { out = try await self.perform(kind, a, expect) }
+            do { out = try await self.perform(kind, a, act) }
             catch let e as HErr { out = HOutcome(ok: false, error: e.msg) }
             catch { out = HOutcome(ok: false, error: "failed") }
+            if !out.ok && act.typed > 0 { out.typed = act.typed }
             let r = out.message(id)
             log("act \(id) kind=\(kind) ok=\(r["ok"] as? Bool ?? false) ms=\(Int(nowMs() - t0))")
-            self.daemon.send(r)
+            self.answer(r)
         }
     }
 
@@ -190,8 +230,7 @@ final class Hands {
 
     // MARK: dispatch
 
-    /// `expect`: not compared yet.
-    private func perform(_ kind: String, _ a: [String: Any], _ expect: Expect?) async throws -> HOutcome {
+    private func perform(_ kind: String, _ a: [String: Any], _ act: RunningAct) async throws -> HOutcome {
         switch kind {
         case "wait":
             let ms = min(3000, max(0, (a["ms"] as? Double) ?? 0))
@@ -214,30 +253,30 @@ final class Hands {
         default: break
         }
         try refuseOwn(kind, a)
-        guard AXIsProcessTrusted() else { throw HErr("accessibility not allowed") }
+        guard trusted() else { throw HErr("accessibility not allowed") }
         switch kind {
         case "press":
             let e = try entry(a)
-            // A press that opens a dialog or does slow work answers late.
-            AXUIElementSetMessagingTimeout(e.el, 3)
-            let r = AXUIElementPerformAction(e.el, kAXPressAction as CFString)
+            try mayGoOn(act, keys: false)
+            let r = ax.press(e.el)
             guard r == .success else { throw HErr(Hands.axMessage(r, press: true)) }
         case "focus":
             try focus(try entry(a))
         case "set_value":
-            try await setValue(a)
+            try await setValue(a, act)
         case "type":
             guard let text = a["text"] as? String else { throw HErr("missing text") }
-            try guardSecureFocus()
-            try await typeText(text)
+            try await typeText(text, act)
         case "key":
             guard let k = a["keys"] as? String, let combo = KeyParser.parse(k, .current()) else { throw HErr("unknown key") }
-            if combo.printable, combo.flags.intersection([.maskCommand, .maskControl]).isEmpty { try guardSecureFocus() }
+            try await inFront(act)
+            try mayGoOn(act, keys: true)
+            if combo.printable, combo.flags.intersection([.maskCommand, .maskControl]).isEmpty { try guardSecureFocus(act) }
             postKey(combo.code, combo.flags)
         case "click":
-            try await click(a)
+            try await click(a, act)
         case "scroll":
-            try scroll(a)
+            try scroll(a, act)
         default:
             throw HErr("unknown kind")
         }
@@ -252,9 +291,7 @@ final class Hands {
         if kind == "type" || kind == "key" { own = own || NSApp?.keyWindow != nil }
         let target = try? entry(a)
         if let target {
-            var pid: pid_t = 0
-            AXUIElementGetPid(target.el, &pid)
-            own = own || pid == getpid()
+            own = own || ax.pid(target.el) == getpid()
         }
         // Click and scroll go to the window at a point, whatever app is in front.
         if kind == "click", let x = a["x"] as? Double, let y = a["y"] as? Double { own = own || Hands.isOwn(at: CGPoint(x: x, y: y)) }
@@ -268,6 +305,27 @@ final class Hands {
         return NSApp?.window(withWindowNumber: n) != nil
     }
 
+    // MARK: before each event
+
+    /// An app that was just opened takes a moment to come to the front.
+    private func inFront(_ act: RunningAct) async throws {
+        guard act.expect?.pid != nil else { return }
+        for _ in 0..<25 where frontPid() != act.pid && !act.stopped { await pause(20) }
+    }
+
+    /// Called before every event. Throws when the user took over, or when the event would go to another app than the one
+    /// it was meant for.
+    private func mayGoOn(_ act: RunningAct, keys: Bool) throws {
+        if act.stopped { throw HErr("interrupted") }
+        if keys { try refuseOwn("type", [:]) }
+        if let pid = act.pid, frontPid() != pid { throw HErr("wrong_app") }
+        // An alert of macOS has the keyboard without being the app in front.
+        if keys, nowMs() - act.alertAt > 100 {
+            act.alertAt = nowMs()
+            if ScreenWindow.alert(windows()) { throw HErr("alert") }
+        }
+    }
+
     // MARK: elements
 
     private func entry(_ a: [String: Any]) throws -> AXEntry {
@@ -277,7 +335,7 @@ final class Hands {
     }
 
     private func focus(_ e: AXEntry) throws {
-        let r = AXUIElementSetAttributeValue(e.el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        let r = ax.set(e.el, kAXFocusedAttribute, kCFBooleanTrue)
         guard r == .success else { throw HErr(Hands.axMessage(r, press: false)) }
     }
 
@@ -292,39 +350,75 @@ final class Hands {
     }
 
     /// Refuses typing while the focused element is a secure field (or the focus cannot be read under secure input).
-    private func guardSecureFocus() throws {
-        let sys = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(sys, 0.25)
-        if let f = AXu.element(sys, kAXFocusedUIElementAttribute) {
-            if AXu.isSecure(f) { throw HErr("secure field") }
-        } else if IsSecureEventInputEnabled() {
-            throw HErr("secure field")
+    private func guardSecureFocus(_ act: RunningAct) throws {
+        if let f = ax.focused(frontPid()) {
+            if ax.node(f)?.secure ?? secureInput() { throw act.error("secure", old: "secure field") }
+        } else if secureInput() {
+            throw act.error("secure", old: "secure field")
         }
     }
 
+    /// The keyboard is in `e`, or in something inside it.
+    private func hasFocus(_ e: AXUIElement) -> Bool { ax.focused(frontPid()).map { inside($0, e) } ?? false }
+
+    /// `el` is `outer`, or a part of it.
+    private func inside(_ el: AXUIElement, _ outer: AXUIElement) -> Bool {
+        var cur = el
+        for _ in 0..<30 {
+            if CFEqual(cur, outer) { return true }
+            guard let up = ax.element(cur, kAXParentAttribute) else { return false }
+            cur = up
+        }
+        return false
+    }
+
     private func center(_ e: AXEntry) -> CGPoint {
-        let f = AXu.frame(e.el) ?? e.frame
+        let f = ax.node(e.el)?.frame ?? e.frame
         return CGPoint(x: f.midX, y: f.midY)
     }
 
     // MARK: set_value, type, key
 
-    private func setValue(_ a: [String: Any]) async throws {
+    private func setValue(_ a: [String: Any], _ act: RunningAct) async throws {
         let e = try entry(a)
         guard let text = a["text"] as? String else { throw HErr("missing text") }
-        if e.secure || AXu.isSecure(e.el) { throw HErr("secure field") }
-        guard ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"].contains(e.role) else { throw HErr("not a text field") }
+        guard let n = ax.node(e.el) else { throw HErr("element is gone") }
+        if e.secure || n.secure { throw act.error("secure", old: "secure field") }
+        guard AXSnapshot.textRoles.contains(e.role) else { throw HErr("not a text field") }
+        try await inFront(act)
+        try mayGoOn(act, keys: true)
         try focus(e)
-        var settable: DarwinBoolean = false
-        if AXUIElementIsAttributeSettable(e.el, kAXValueAttribute as CFString, &settable) == .success, settable.boolValue,
-           AXUIElementSetAttributeValue(e.el, kAXValueAttribute as CFString, text as CFString) == .success {
-            if let back = AXu.string(e.el, kAXValueAttribute), back != text {} else { return }
+        // A web page can miss a value that was set without keys.
+        if !inWebPage(e.el), ax.canSet(e.el, kAXValueAttribute), ax.set(e.el, kAXValueAttribute, text as CFString) == .success,
+           ax.string(e.el, kAXValueAttribute) == text { return }
+        try await typeOver(e.el, text, act)
+    }
+
+    /// Selects all in `field` and types over it. Waits up to 300 ms for the keyboard to be there: Cmd-A anywhere else
+    /// would select, and the text replace, something the user never named.
+    private func typeOver(_ field: AXUIElement, _ text: String, _ act: RunningAct) async throws {
+        for _ in 0..<15 where !hasFocus(field) { await pause(20) }
+        guard hasFocus(field) else { throw act.error("changed", old: "the field did not take the keyboard") }
+        try mayGoOn(act, keys: true)
+        try guardSecureFocus(act)
+        guard let all = KeyParser.parse("cmd+a", .current()) else { throw HErr("unknown key") }
+        postKey(all.code, all.flags)
+        await pause(60)
+        if text.isEmpty {
+            try mayGoOn(act, keys: true)
+            return postKey(51, [])
         }
-        // Fallback: select all, then type over it.
-        try guardSecureFocus()
-        if let all = KeyParser.parse("cmd+a", .current()) { postKey(all.code, all.flags) }
-        try? await Task.sleep(nanoseconds: 60_000_000)
-        try await typeText(text)
+        try await typeText(text, act)
+    }
+
+    private func inWebPage(_ el: AXUIElement) -> Bool {
+        var cur = el
+        for _ in 0..<40 {
+            guard let up = ax.element(cur, kAXParentAttribute) else { return false }
+            if ax.string(up, kAXRoleAttribute) == "AXWebArea" { return true }
+            cur = up
+        }
+        return false
     }
 
     private func mark(_ ev: CGEvent) { ev.setIntegerValueField(.eventSourceUserData, value: robinEventMarker) }
@@ -350,30 +444,52 @@ final class Hands {
         return .maskShift
     }
 
-    func typeText(_ text: String) async throws {
+    /// Types in parts of 16 characters. Before each part it looks who has the keyboard, and it stops at the user's
+    /// first click or key.
+    func typeText(_ text: String, _ given: RunningAct? = nil) async throws {
+        let act = given ?? RunningAct(pid: frontPid())
+        do { try await typeParts(text, act) } catch {
+            throw act.expect == nil && act.typed > 0 ? HErr(appHasPart) : error
+        }
+    }
+
+    private func typeParts(_ text: String, _ act: RunningAct) async throws {
+        try await inFront(act)
+        try mayGoOn(act, keys: true)
+        try guardSecureFocus(act)
         var br: CGEventFlags = []
         if text.contains(where: \.isNewline) {
-            let sys = AXUIElementCreateSystemWide()
-            AXUIElementSetMessagingTimeout(sys, 0.25)
-            let role = AXu.element(sys, kAXFocusedUIElementAttribute).flatMap { AXu.string($0, kAXRoleAttribute) }
-            br = Hands.lineBreak(role: role, app: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+            let role = ax.focused(frontPid()).flatMap { ax.string($0, kAXRoleAttribute) }
+            br = Hands.lineBreak(role: role, app: frontApp())
         }
         var chunk = ""
-        var typed = false
-        func key(_ code: CGKeyCode, _ flags: CGEventFlags, unicode: String? = nil) { typed = true; postKey(code, flags, unicode: unicode) }
-        func flush() { if !chunk.isEmpty { key(0, [], unicode: chunk); chunk = "" } }
-        for ch in text {
-            // The settings window can come to the front while Robin types. robind must know that a part is there: the
-            // whole text again would double it (`unknown_outcome` in hands.rs goes by these first words).
-            if chunk.isEmpty {
-                do { try refuseOwn("type", [:]) } catch { throw typed ? HErr("the app did not answer: it may have part of the text") : error }
-            }
-            if ch.isNewline { flush(); key(36, br); try? await Task.sleep(nanoseconds: 5_000_000); continue }
-            if ch == "\t" { flush(); key(48, []); continue }
-            chunk.append(ch)
-            if chunk.utf16.count >= 16 { flush(); try? await Task.sleep(nanoseconds: 5_000_000) }
+        func flush() async throws {
+            guard !chunk.isEmpty else { return }
+            try mayGoOn(act, keys: true)
+            try guardSecureFocus(act)
+            postKey(0, [], unicode: chunk)
+            act.typed += chunk.unicodeScalars.count
+            chunk = ""
+            await pause(5)
         }
-        flush()
+        for ch in text {
+            guard ch.isNewline || ch == "\t" else {
+                chunk.append(ch)
+                if chunk.utf16.count >= 16 { try await flush() }
+                continue
+            }
+            try await flush()
+            try mayGoOn(act, keys: true)
+            let before = ax.focused(frontPid())
+            postKey(ch == "\t" ? 48 : 36, ch == "\t" ? [] : br)
+            act.typed += ch.unicodeScalars.count
+            await pause(5)
+            // The next field may be one for a password: wait until the keyboard is there. Shift-Return stays in its field.
+            if ch == "\t" || br.isEmpty {
+                for _ in 0..<15 where before.map({ old in ax.focused(frontPid()).map { CFEqual($0, old) } ?? false }) ?? true { await pause(10) }
+            }
+        }
+        try await flush()
     }
 
     // MARK: pointer
@@ -382,38 +498,28 @@ final class Hands {
         guard let ev = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: p, mouseButton: .left) else { return }
         if type != .mouseMoved { ev.setIntegerValueField(.mouseEventClickState, value: 1) }
         mark(ev)
-        ev.post(tap: .cghidEventTap)
+        post(ev)
     }
 
-    private func click(_ a: [String: Any]) async throws {
+    private func click(_ a: [String: Any], _ act: RunningAct) async throws {
         guard let x = a["x"] as? Double, let y = a["y"] as? Double else { throw HErr("missing point") }
         let p = CGPoint(x: x, y: y)
         let want: AXEntry? = a["el"] == nil ? nil : try entry(a)
-        let sys = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(sys, 0.25)
-        var hit: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(sys, Float(p.x), Float(p.y), &hit) == .success, var cur = hit else {
-            throw HErr("no element at point")
-        }
-        if let want {
-            var found = false
-            for _ in 0..<30 {
-                if CFEqual(cur, want.el) { found = true; break }
-                guard let up = AXu.element(cur, kAXParentAttribute) else { break }
-                cur = up
-            }
-            if !found { throw HErr("a different element is at that point") }
-        }
+        guard let hit = ax.at(p) else { throw HErr("no element at point") }
+        if let want, !inside(hit, want.el) { throw act.error("covered", old: "a different element is at that point") }
+        try await inFront(act)
+        try mayGoOn(act, keys: false)
         mouse(.mouseMoved, p)
         mouse(.leftMouseDown, p)
-        try? await Task.sleep(nanoseconds: 30_000_000)
+        await pause(30)
         mouse(.leftMouseUp, p)
     }
 
-    private func scroll(_ a: [String: Any]) throws {
+    private func scroll(_ a: [String: Any], _ act: RunningAct) throws {
         let dir = a["dir"] as? String ?? "down"
         let amount = Int32(min(10, max(1, (a["amount"] as? Double) ?? 3)))
         var at = CGEvent(source: nil)?.location ?? .zero
+        try mayGoOn(act, keys: false)
         if a["el"] != nil {
             at = center(try entry(a))
             mouse(.mouseMoved, at)
@@ -432,7 +538,7 @@ final class Hands {
         }
         ev.location = at
         mark(ev)
-        ev.post(tap: .cghidEventTap)
+        post(ev)
     }
 
     // MARK: open_app by name

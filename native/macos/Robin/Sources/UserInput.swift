@@ -8,6 +8,14 @@ extension NSEvent {
     var isRobins: Bool { cgEvent?.getIntegerValueField(.eventSourceUserData) == robinEventMarker }
 }
 
+/// The user's clicks and keys, counted: what Robin does by itself stops at the next one, before robind hears of it.
+/// Nothing else about them is kept.
+@MainActor
+enum UserTouch {
+    private(set) static var count = 0
+    static func happened() { count += 1 }
+}
+
 /// Reports input that is not Robin's own: `user_input{kind, t}` with kind pointer (30 points of travel since the last
 /// report), click, scroll, key. Always on, at most one report per 100 ms per kind. Only the kind and time leave this
 /// class: never a key code, character or position. Esc is reported as kind `esc`, unthrottled. Cmd-Z is reported as
@@ -26,12 +34,12 @@ final class UserInputMonitor {
 
     func start() {
         let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .leftMouseDown,
-                                           .rightMouseDown, .scrollWheel, .keyDown]
+                                           .rightMouseDown, .otherMouseDown, .scrollWheel, .keyDown]
         monitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] e in
             MainActor.assumeIsolated { self?.handle(e) }
         }
         // The global monitor sees no event sent to Robin itself. No press reaches both.
-        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] e in
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]) { [weak self] e in
             MainActor.assumeIsolated { self?.own(e) }
             return e
         }
@@ -40,6 +48,7 @@ final class UserInputMonitor {
 
     /// An event of one of Robin's own windows.
     func own(_ e: NSEvent) {
+        if !e.isRobins { UserTouch.happened() }
         let settings = e.window?.isSettings == true
         // With an approval card up, Esc in Settings must not refuse it or stop the task that waits for it.
         if e.type == .keyDown, UserInputMonitor.isUsersEsc(e), !(settings && ChoiceCard.takesEsc) { return sendEsc() }
@@ -58,7 +67,8 @@ final class UserInputMonitor {
     /// Never throttled: the daemon stops the task on two within 1 s.
     private func sendEsc() { daemon.send(["type": "user_input", "kind": "esc", "t": nowMs()]) }
 
-    private func handle(_ e: NSEvent) {
+    /// An event of another app's window.
+    func handle(_ e: NSEvent) {
         switch e.type {
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged:
             let p = NSEvent.mouseLocation
@@ -67,12 +77,13 @@ final class UserInputMonitor {
                 lastPointer = p
                 report("pointer")
             }
-        case .leftMouseDown, .rightMouseDown:
-            if !e.isRobins { report("click") }
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            if !e.isRobins { UserTouch.happened(); report("click") }
         case .scrollWheel:
             if !e.isRobins { report("scroll") }
         case .keyDown:
             if e.isRobins { return }
+            UserTouch.happened()
             if e.keyCode == 53 {
                 if UserInputMonitor.isUsersEsc(e) { sendEsc() }
             } else if e.keyCode == 6, !e.isARepeat,

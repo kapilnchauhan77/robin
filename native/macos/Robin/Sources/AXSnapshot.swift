@@ -42,6 +42,76 @@ final class ElementStore {
     func entry(_ id: String) -> AXEntry? { entries[id] }
 }
 
+/// What one accessibility object says about itself, read in one call.
+struct AXNode {
+    var role = "", subrole = ""
+    var title: String?, desc: String?, placeholder: String?, help: String?, value: String?
+    /// The value of a switch or a slider.
+    var number: Double?
+    var frame: CGRect?
+    var enabled = true, focused = false, selected = false
+    var children: [AXUIElement] = []
+
+    var secure: Bool { role == "AXSecureTextField" || subrole == "AXSecureTextField" }
+}
+
+/// An accessibility object that can be looked up: the same when macOS says that two are the same control.
+struct AXKey: Hashable, @unchecked Sendable {
+    let el: AXUIElement
+    init(_ el: AXUIElement) { self.el = el }
+    static func == (a: AXKey, b: AXKey) -> Bool { CFEqual(a.el, b.el) }
+    func hash(into h: inout Hasher) { h.combine(CFHash(el)) }
+}
+
+/// Every accessibility call of the hands and the reading goes through here, so the tests can bring a screen of their own.
+protocol AXAccess: Sendable {
+    func node(_ el: AXUIElement) -> AXNode?
+    func element(_ el: AXUIElement, _ attr: String) -> AXUIElement?
+    func elements(_ el: AXUIElement, _ attr: String) -> [AXUIElement]
+    func string(_ el: AXUIElement, _ attr: String) -> String?
+    func pid(_ el: AXUIElement) -> pid_t
+    func app(_ pid: pid_t) -> AXUIElement
+    /// What has the keyboard. `pid`: the app in front, asked when macOS as a whole does not say.
+    func focused(_ pid: pid_t?) -> AXUIElement?
+    func at(_ p: CGPoint) -> AXUIElement?
+    func press(_ el: AXUIElement) -> AXError
+    func set(_ el: AXUIElement, _ attr: String, _ v: CFTypeRef) -> AXError
+    func canSet(_ el: AXUIElement, _ attr: String) -> Bool
+}
+
+/// The screen of this Mac.
+struct MacAX: AXAccess {
+    /// How long a read waits for an app that is busy.
+    var wait: Float = 0.25
+
+    private func ready(_ el: AXUIElement, _ s: Float? = nil) -> AXUIElement { AXUIElementSetMessagingTimeout(el, s ?? wait); return el }
+
+    func node(_ el: AXUIElement) -> AXNode? { AXSnapshot.fetch(ready(el)) }
+    func element(_ el: AXUIElement, _ attr: String) -> AXUIElement? { AXu.element(ready(el), attr) }
+    func elements(_ el: AXUIElement, _ attr: String) -> [AXUIElement] {
+        var v: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(ready(el), attr as CFString, &v) == .success, let list = v as? [AnyObject] else { return [] }
+        return list.filter { CFGetTypeID($0) == AXUIElementGetTypeID() }.map { $0 as! AXUIElement }
+    }
+    func string(_ el: AXUIElement, _ attr: String) -> String? { AXu.string(ready(el), attr) }
+    func pid(_ el: AXUIElement) -> pid_t { var p: pid_t = 0; AXUIElementGetPid(el, &p); return p }
+    func app(_ pid: pid_t) -> AXUIElement { ready(AXUIElementCreateApplication(pid)) }
+    func focused(_ pid: pid_t?) -> AXUIElement? {
+        element(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute) ?? pid.flatMap { element(app($0), kAXFocusedUIElementAttribute) }
+    }
+    func at(_ p: CGPoint) -> AXUIElement? {
+        var hit: AXUIElement?
+        return AXUIElementCopyElementAtPosition(ready(AXUIElementCreateSystemWide()), Float(p.x), Float(p.y), &hit) == .success ? hit : nil
+    }
+    /// A press that opens a dialog or does slow work answers late.
+    func press(_ el: AXUIElement) -> AXError { AXUIElementPerformAction(ready(el, 3), kAXPressAction as CFString) }
+    func set(_ el: AXUIElement, _ attr: String, _ v: CFTypeRef) -> AXError { AXUIElementSetAttributeValue(ready(el, 1), attr as CFString, v) }
+    func canSet(_ el: AXUIElement, _ attr: String) -> Bool {
+        var b: DarwinBoolean = false
+        return AXUIElementIsAttributeSettable(ready(el), attr as CFString, &b) == .success && b.boolValue
+    }
+}
+
 /// Small Accessibility helpers, usable off the main thread.
 enum AXu {
     nonisolated static func element(_ el: AXUIElement, _ attr: String) -> AXUIElement? {
@@ -114,25 +184,17 @@ enum AXSnapshot {
         "AXMenuItem", "AXStaticText", "AXImage", "AXTextField", "AXTextArea", "AXSecureTextField", "AXSearchField",
         "AXComboBox", "AXSlider", "AXScrollBar", "AXIncrementor", "AXDisclosureTriangle",
     ]
-    private nonisolated static let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"]
+    nonisolated static let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"]
     private nonisolated static let labelFromChild: Set<String> = [
         "AXButton", "AXMenuButton", "AXPopUpButton", "AXCheckBox", "AXSwitch", "AXRadioButton", "AXLink", "AXTab",
         "AXMenuItem", "AXRow", "AXCell",
     ]
 
-    private struct Attrs {
-        var role = "", subrole = ""
-        var title: String?, desc: String?, placeholder: String?, help: String?, value: String?
-        var frame: CGRect?
-        var enabled = true, focused = false, selected = false
-        var children: [AXUIElement] = []
-    }
-
-    private nonisolated static func fetch(_ el: AXUIElement) -> Attrs? {
+    nonisolated static func fetch(_ el: AXUIElement) -> AXNode? {
         var raw: CFArray?
         guard AXUIElementCopyMultipleAttributeValues(el, attrNames as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &raw) == .success,
               let arr = raw as? [AnyObject], arr.count == attrNames.count else { return nil }
-        var a = Attrs()
+        var a = AXNode()
         a.role = arr[0] as? String ?? ""
         a.subrole = arr[1] as? String ?? ""
         a.title = arr[2] as? String
@@ -140,6 +202,7 @@ enum AXSnapshot {
         a.placeholder = arr[4] as? String
         a.help = arr[5] as? String
         a.value = arr[6] as? String
+        a.number = (arr[6] as? NSNumber)?.doubleValue
         if CFGetTypeID(arr[7]) == AXValueGetTypeID(), CFGetTypeID(arr[8]) == AXValueGetTypeID() {
             var p = CGPoint.zero, s = CGSize.zero
             if AXValueGetValue(arr[7] as! AXValue, .cgPoint, &p), AXValueGetValue(arr[8] as! AXValue, .cgSize, &s) {
@@ -197,7 +260,7 @@ enum AXSnapshot {
         let el: AXUIElement
         let rank: Int
         let order: Int
-        var a: Attrs
+        var a: AXNode
         var label: String
     }
 

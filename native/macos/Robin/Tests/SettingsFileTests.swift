@@ -530,6 +530,7 @@ extension Tests {
     /// No key reaches the Mac: the events end in `typed`.
     static func typingThatSettingsCutOffSaysSo(_ d: Daemon) {
         let hands = Hands(daemon: d, actions: Actions(daemon: d))
+        (hands.ax, hands.windows, hands.secureInput) = (FakeScreen(), { [] }, { false })
         var typed = ""
         hands.post = { ev in
             guard ev.type == .keyDown else { return }

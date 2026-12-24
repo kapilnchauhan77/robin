@@ -14,6 +14,38 @@ enum Coords {
     }
 }
 
+/// One window as the window server lists it, front to back. Reading the list needs no permission.
+struct ScreenWindow: Equatable, Sendable {
+    var id: Int
+    var pid: pid_t
+    /// The process, as macOS names it: `SecurityAgent`.
+    var owner = ""
+    var layer = 0
+    /// Quartz points.
+    var frame: CGRect
+
+    static func all() -> [ScreenWindow] {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        return list.compactMap { w in
+            guard let id = w[kCGWindowNumber as String] as? Int, let pid = w[kCGWindowOwnerPID as String] as? Int,
+                  let b = w[kCGWindowBounds as String] as? [String: Any], let r = CGRect(dictionaryRepresentation: b as CFDictionary),
+                  (w[kCGWindowAlpha as String] as? Double ?? 1) > 0 else { return nil }
+            return ScreenWindow(id: id, pid: pid_t(pid), owner: w[kCGWindowOwnerName as String] as? String ?? "",
+                                layer: w[kCGWindowLayer as String] as? Int ?? 0, frame: r)
+        }
+    }
+
+    /// Big enough to be one that a user works in.
+    var ordinary: Bool { layer == 0 && frame.width > 40 && frame.height > 40 }
+
+    /// A macOS alert is up: a question for a password or a permission, or that an app stopped. These processes have a
+    /// window only while they ask something.
+    static func alert(_ all: [ScreenWindow]) -> Bool {
+        all.contains { alertProcesses.contains($0.owner) && $0.frame.width > 40 && $0.frame.height > 40 }
+    }
+    private static let alertProcesses: Set<String> = ["UserNotificationCenter", "CoreServicesUIAgent", "SecurityAgent", "coreautha", "coreauthd", "universalAccessAuthWarn"]
+}
+
 /// Image bytes handed from the capture task to the main actor; never mutated.
 private struct Shot: @unchecked Sendable { let image: CGImage }
 

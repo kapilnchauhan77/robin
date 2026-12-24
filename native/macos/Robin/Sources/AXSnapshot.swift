@@ -154,6 +154,13 @@ final class ElementStore {
         return out.map { $0! }
     }
 
+    /// The next robind counts its tasks from the start again.
+    func forget() {
+        tasks = []
+        (plain.snapshot, plain.entries, plain.last, plain.ids, plain.previous, plain.count) = ("", [:], AXWalk(), [:], [], 0)
+        latest = plain
+    }
+
     /// `task`: whose look it was. nil, or a task without a look: the latest one.
     func entry(_ id: String, task: String? = nil) -> AXEntry? { (known(task) ?? latest).entries[id] }
     func snapshot(task: String? = nil) -> String { (known(task) ?? latest).snapshot }
@@ -279,8 +286,9 @@ enum AXSnapshot {
         /// Also the titles in the menu bar, and more rows: robind's older looks take 200.
         case task
 
-        /// A third of the rows is kept for text.
         var rows: Int { self == .task ? 300 : 200 }
+        /// Rows that are kept for text. An older robind is not told that rows are missing: there the controls come first.
+        var texts: Int { self == .task ? rows / 3 : 0 }
     }
 
     nonisolated(unsafe) private static var checkedPids = Set<pid_t>()
@@ -447,9 +455,10 @@ enum AXSnapshot {
         Task.detached(priority: .userInitiated) { walk(display: display, pid: pid, reach: reach) }
     }
 
-    nonisolated static func walk(display: CGRect, pid: pid_t?, reach: Reach, ax: any AXAccess = MacAX(wait: 0.05), trusted: Bool = AXIsProcessTrusted(),
-                                 clock: @escaping () -> CFAbsoluteTime = CFAbsoluteTimeGetCurrent) -> AXWalk {
-        let t0 = clock()
+    /// `budget` holds for all of it: an app that is asked for the last time just before can take 50 ms more.
+    nonisolated static func walk(display: CGRect, pid: pid_t?, reach: Reach, ax screen: any AXAccess = MacAX(wait: 0.05), trusted: Bool = AXIsProcessTrusted(),
+                                 windows: () -> [ScreenWindow] = { ScreenWindow.all() }, clock: @escaping () -> CFAbsoluteTime = CFAbsoluteTimeGetCurrent) -> AXWalk {
+        let t0 = clock(), ax = Timed(screen) { clock() - t0 > budget }
         var out = AXWalk()
         guard trusted else { out.trusted = false; return out }
         guard let pid, pid != getpid() else { out.empty = "no_app"; return out }
@@ -464,14 +473,39 @@ enum AXSnapshot {
             out.empty = "no_window"
             return out
         }
-        let w = Walker(display: display, reach: reach, ax: ax, late: { clock() - t0 > budget })
-        w.read(app, win)
-        if win == nil && w.found.isEmpty { out.empty = "no_window"; return out }
+        let w = Walker(display: display, reach: reach, ax: ax, soon: { clock() - t0 > budget / 3 })
+        // An open menu is a window of its own. Asking the app for one means asking each title in its menu bar.
+        w.read(app, win, menuOpen: reach != .window && windows().contains { $0.layer == Int(CGWindowLevelForKey(.popUpMenuWindow)) })
+        if win == nil && w.found.isEmpty { (out.empty, out.cut) = ("no_window", ax.refused); return out }
         if let f = out.frame, w.found.isEmpty, display.intersection(f).width <= 1 || display.intersection(f).height <= 1 { out.empty = "off_display"; return out }
-        (out.rows, out.cut) = w.list(reach.rows)
+        (out.rows, out.cut) = w.list()
         out.menus = w.menus
         out.ms = Int((clock() - t0) * 1000)
         return out
+    }
+
+    /// Asks an app nothing more once the time is up.
+    private final class Timed: AXAccess, @unchecked Sendable {
+        let screen: any AXAccess, late: () -> Bool
+        /// Something was not asked for.
+        private(set) var refused = false
+        init(_ screen: any AXAccess, late: @escaping () -> Bool) { (self.screen, self.late) = (screen, late) }
+
+        private func ask<T>(_ none: T, _ f: () -> T) -> T {
+            if late() { refused = true; return none }
+            return f()
+        }
+        func node(_ el: AXUIElement) -> AXNode? { ask(nil) { screen.node(el) } }
+        func element(_ el: AXUIElement, _ attr: String) -> AXUIElement? { ask(nil) { screen.element(el, attr) } }
+        func elements(_ el: AXUIElement, _ attr: String) -> [AXUIElement] { ask([]) { screen.elements(el, attr) } }
+        func string(_ el: AXUIElement, _ attr: String) -> String? { ask(nil) { screen.string(el, attr) } }
+        func focused(_ pid: pid_t?) -> AXUIElement? { ask(nil) { screen.focused(pid) } }
+        func at(_ p: CGPoint) -> AXUIElement? { ask(nil) { screen.at(p) } }
+        func pid(_ el: AXUIElement) -> pid_t { screen.pid(el) }
+        func app(_ pid: pid_t) -> AXUIElement { screen.app(pid) }
+        func press(_ el: AXUIElement) -> AXError { screen.press(el) }
+        func set(_ el: AXUIElement, _ attr: String, _ v: CFTypeRef) -> AXError { screen.set(el, attr, v) }
+        func canSet(_ el: AXUIElement, _ attr: String) -> Bool { screen.canSet(el, attr) }
     }
 
     /// One walk. The parts are read in the order they matter: when the time is up, the ones behind are missing.
@@ -491,7 +525,9 @@ enum AXSnapshot {
             let rank: Int
         }
 
-        let display: CGRect, reach: Reach, ax: any AXAccess, late: () -> Bool
+        let display: CGRect, reach: Reach, ax: Timed
+        /// A third of the time is gone: enough for finding out what lies on top.
+        let soon: () -> Bool
         var found: [Found] = []
         var menus: [String] = []
         private var nodes = 0
@@ -502,31 +538,29 @@ enum AXSnapshot {
         private var done = Set<AXKey>()
         private var focusListed = false
 
-        init(display: CGRect, reach: Reach, ax: any AXAccess, late: @escaping () -> Bool) {
-            (self.display, self.reach, self.ax, self.late) = (display, reach, ax, late)
+        init(display: CGRect, reach: Reach, ax: Timed, soon: @escaping () -> Bool) {
+            (self.display, self.reach, self.ax, self.soon) = (display, reach, ax, soon)
         }
 
-        func read(_ app: AXUIElement, _ win: AXUIElement?) {
+        func read(_ app: AXUIElement, _ win: AXUIElement?, menuOpen: Bool) {
             focus = ax.element(app, kAXFocusedUIElementAttribute)
-            // What lies on top around the keyboard.
-            var top: AXUIElement?, topLayer = Layer.window, cur = focus ?? win
-            for _ in 0..<maxDepth {
+            // What lies on top around the keyboard. A dialog that is not found here is still read with its window.
+            var top: AXUIElement?, topLayer = Layer.window, cur = focus ?? win, atFocus: AXNode?
+            for i in 0..<maxDepth where i == 0 || !soon() {
                 guard let el = cur, let n = ax.node(el) else { break }
+                if i == 0, focus != nil { atFocus = n }
                 if let l = AXSnapshot.layer(n) { (top, topLayer) = (el, l); break }
                 if n.role == "AXWindow" { break }
                 cur = ax.element(el, kAXParentAttribute)
             }
             var titles: [(el: AXUIElement, node: AXNode)] = []
-            if reach != .window {
-                // The first menu is the Apple menu.
-                if let bar = ax.element(app, kAXMenuBarAttribute), let n = ax.node(bar) {
-                    titles = n.children.dropFirst().prefix(30).compactMap { el in ax.node(el).map { (el, $0) } }
-                    for t in titles where t.node.selected { t.node.children.forEach(menu) }
-                }
+            if menuOpen {
+                titles = barTitles(app)
+                for t in titles where t.node.selected { t.node.children.forEach(menu) }
                 if let n = ax.node(app) { n.children.forEach(menu) }
-                if let top, topLayer == .menu { menu(top) }
             }
-            if let win, top == nil, let sheet = ax.node(win)?.children.first(where: { ax.string($0, kAXRoleAttribute) == "AXSheet" }) {
+            if reach != .window, let top, topLayer == .menu { menu(top) }
+            if let win, top == nil, let sheet = ax.node(win)?.children.first(where: { !soon() && ax.string($0, kAXRoleAttribute) == "AXSheet" }) {
                 // It holds up its window also when it did not take the keyboard.
                 (top, topLayer) = (sheet, .sheet)
             }
@@ -539,7 +573,7 @@ enum AXSnapshot {
             }
             if reach == .task {
                 let bar = Place(.bar, .menubar)
-                for t in titles {
+                for t in titles.isEmpty ? barTitles(app) : titles {
                     let label = AXSnapshot.label(t.node, ax)
                     guard !label.isEmpty else { continue }
                     menus.append(label)
@@ -547,9 +581,15 @@ enum AXSnapshot {
                 }
             }
             // A text area of a web page is often a plain group, which is no control by its role.
-            if !focusListed, let focus, let n = ax.node(focus), n.frame.map({ $0.width >= 2 && $0.height >= 2 }) ?? false, !["", "AXWindow", "AXApplication", "AXMenu"].contains(n.role) {
+            if !focusListed, let focus, let n = atFocus, n.frame.map({ $0.width >= 2 && $0.height >= 2 }) ?? false, !["", "AXWindow", "AXApplication", "AXMenu"].contains(n.role) {
                 add(focus, n, Place(top == nil ? .window : .dialog, topLayer), AXSnapshot.label(n, ax), rank: 1)
             }
+        }
+
+        /// The first menu is the Apple menu.
+        private func barTitles(_ app: AXUIElement) -> [(el: AXUIElement, node: AXNode)] {
+            let bar = ax.element(app, kAXMenuBarAttribute).flatMap(ax.node)
+            return (bar?.children ?? []).dropFirst().prefix(30).compactMap { el in ax.node(el).map { (el, $0) } }
         }
 
         private func menu(_ el: AXUIElement) {
@@ -559,7 +599,7 @@ enum AXSnapshot {
 
         private func visit(_ el: AXUIElement, _ depth: Int, _ area: CGRect, _ place: Place, root: Bool = false) {
             nodes += 1
-            if nodes > maxNodes || late() { short = true; return }
+            if nodes > maxNodes || ax.late() { short = true; return }
             guard let a = ax.node(el) else { return }
             var place = place
             if root || AXSnapshot.layer(a) != nil { guard done.insert(AXKey(el)).inserted else { return } }
@@ -595,7 +635,7 @@ enum AXSnapshot {
             if depth >= maxDepth { return }
             for c in kids.prefix(500) {
                 visit(c, depth + 1, area, place)
-                if nodes > maxNodes || late() { return }
+                if nodes > maxNodes || ax.late() { return }
             }
         }
 
@@ -610,12 +650,12 @@ enum AXSnapshot {
         }
 
         /// The rows, what matters first, and whether some are missing. The element with the keyboard is always there.
-        func list(_ max: Int) -> ([ListedElement], Bool) {
+        func list() -> ([ListedElement], Bool) {
             let sorted = found.enumerated().sorted {
                 ($0.element.place.part.rawValue, $0.element.rank, $0.offset) < ($1.element.place.part.rawValue, $1.element.rank, $1.offset)
             }.map(\.element)
             let isText = { (f: Found) in f.row.role == "AXStaticText" }
-            let texts = sorted.filter(isText).count, share = min(texts, max / 3)
+            let max = reach.rows, texts = sorted.filter(isText).count, share = min(texts, reach.texts)
             var controls = min(sorted.count - texts, max - share), text = min(texts, max - controls)
             var kept = sorted.filter { f in
                 if isText(f) { text -= 1; return text >= 0 }
@@ -627,7 +667,7 @@ enum AXSnapshot {
                 var r = f.row
                 r.dialog = f.place.dialog
                 return r
-            }, short || kept.count < sorted.count)
+            }, short || ax.refused || kept.count < sorted.count)
         }
     }
 }

@@ -53,7 +53,7 @@ struct ScreenWindow: Equatable, Sendable {
 }
 
 /// Image bytes handed from the capture task to the main actor; never mutated.
-private struct Shot: @unchecked Sendable { let image: CGImage }
+struct Shot: @unchecked Sendable { let image: CGImage }
 
 /// Answers `capture_screen`: the display the pointer is on (with `ax`, the display with the front app's window), without
 /// Robin's own windows, about 1280 px wide.
@@ -66,6 +66,10 @@ final class ScreenLook {
     var answer: @Sendable ([String: Any]) -> Void
     /// Reads the elements of the app in front, which can be another one at each call.
     var walk: (_ display: CGRect, _ pid: pid_t?) async -> AXWalk = { await AXSnapshot.start(display: $0, pid: $1, reach: .task).value }
+    /// Takes the picture for a look of a task.
+    lazy var picture: (_ screen: NSScreen, _ task: String, _ exclude: [String], _ width: Int?) async throws -> Taken = { [unowned self] in try await take($0, $1, $2, $3) }
+    /// Counts the connections to robind: the next one uses the names of tasks and looks again.
+    private var connection = 0
     var windows: () -> [ScreenWindow] = { ScreenWindow.all() }
     var frontPid: () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
     private let listener = ChangeListener()
@@ -204,6 +208,9 @@ final class ScreenLook {
 
     // MARK: a look of a task
 
+    /// robind is gone. No look of its tasks is answered any more.
+    func daemonGone() { connection += 1 }
+
     /// The display with the front app's window, or the one the pointer is on.
     private func display() -> NSScreen {
         let pointer = NSEvent.mouseLocation
@@ -211,12 +218,15 @@ final class ScreenLook {
     }
 
     private func capture(_ id: String, _ task: String, _ exclude: [String], _ look: TaskLook) {
+        let asked = connection
         Task { @MainActor in
             var shot: Task<Taken, Error>?
-            @MainActor func read(_ picture: Bool) async -> AXWalk {
+            defer { shot?.cancel() }
+            @MainActor func read(_ likely: Bool) async -> AXWalk {
                 let screen = display(), pid = frontPid()
                 // Both take their time from the same moment. A picture that nobody needs is not encoded.
-                shot = picture && look.picture != .no ? Task { try await self.take(screen, task, exclude, look.width) } : nil
+                shot?.cancel()
+                shot = likely && look.picture != .no ? Task { try await self.picture(screen, task, exclude, look.width) } : nil
                 return await walk(CGDisplayBounds(Coords.displayID(screen)), pid)
             }
             var w: AXWalk, settled: TaskScreen.Settled?, waited = 0.0
@@ -227,7 +237,7 @@ final class ScreenLook {
                 let s = Settle(ask: ask, before: ElementStore.shared.last(task: task), own: own,
                                signs: { let pid = self.frontPid(); return await Task.detached { Settle.Signs.read(MacAX(wait: 0.03), pid, own: field) }.value },
                                noticed: { self.listener.changed(self.frontPid()) },
-                               walk: { await read(!$0) })
+                               walk: { await read($0) })
                 let end = await s.run()
                 (w, settled, waited) = (end.walk, end.settled, end.waited)
                 listening -= 1
@@ -235,6 +245,7 @@ final class ScreenLook {
             } else {
                 w = await read(true)
             }
+            guard asked == connection else { return }
             let screen = display(), bounds = CGDisplayBounds(Coords.displayID(screen)), all = windows(), pid = frontPid()
             let app = pid.flatMap(NSRunningApplication.init(processIdentifier:)), q = Coords.toQuartz(NSEvent.mouseLocation)
             var m: [String: Any] = [
@@ -249,7 +260,7 @@ final class ScreenLook {
             var image: Shot?
             if look.picture == .yes || look.picture == .auto && ScreenLook.needsPicture(w) {
                 do {
-                    let got = try await (shot ?? Task { try await self.take(screen, task, exclude, look.width) }).value
+                    let got = try await (shot ?? Task { try await self.picture(screen, task, exclude, look.width) }).value
                     image = got.shot
                     t.crop = got.crop
                     m.merge(got.fields) { $1 }
@@ -259,15 +270,15 @@ final class ScreenLook {
                     m["error"] = why
                 }
             }
+            guard asked == connection else { return }
             m.merge(t.fields) { $1 }
             log("look \(id) elements=\(w.rows.count) cut=\(w.cut) walk=\(w.ms) waited=\(Int(waited)) settled=\(settled?.rawValue ?? "-") picture=\(image != nil)")
-            shot?.cancel()
             guard let image else { return self.answer(m) }
             self.encodeAndSend(image, m, width: look.width ?? ScreenLook.maxWidth)
         }
     }
 
-    private struct Taken: @unchecked Sendable {
+    struct Taken: @unchecked Sendable {
         let shot: Shot
         var crop: CGRect?
         /// What `screen` says of the picture.
@@ -290,6 +301,7 @@ final class ScreenLook {
             content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             listed = (task, ids, content)
         }
+        try Task.checkCancellation()
         guard let display = content.displays.first(where: { $0.displayID == did }) else { throw HErr("no_display") }
         let filter = SCContentFilter(display: display, excludingApplications: ScreenLook.hidden(content, exclude), exceptingWindows: [])
         let crop = ScreenLook.crop(all, pid: frontPid(), display: bounds), part = crop ?? bounds

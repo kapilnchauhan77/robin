@@ -13,14 +13,15 @@ extension Tests {
         aControlKeepsItsIdAndNoneIsUsedTwice()
         theHashChangesWithWhatIsShown()
         aTaskGetsAPictureWhenItNeedsOne()
+        oneLookTakesOnePictureAtATime()
         theListTellsWhetherItIsEnough()
         thePictureShowsTheFrontWindow()
     }
 
     private static let display = CGRect(x: 0, y: 0, width: 1440, height: 900)
 
-    private static func walk(_ s: FakeScreen, _ reach: AXSnapshot.Reach = .task, clock: @escaping () -> CFAbsoluteTime = { 0 }) -> AXWalk {
-        AXSnapshot.walk(display: display, pid: FakeScreen.app, reach: reach, ax: s, trusted: true, clock: clock)
+    private static func walk(_ s: FakeScreen, _ reach: AXSnapshot.Reach = .task, menuOpen: Bool = false, clock: @escaping () -> CFAbsoluteTime = { 0 }) -> AXWalk {
+        AXSnapshot.walk(display: display, pid: FakeScreen.app, reach: reach, ax: s, trusted: true, windows: { menuOpen ? [ScreenWindow(id: 9, pid: FakeScreen.app, layer: 101, frame: display)] : [] }, clock: clock)
     }
 
     /// A window that is the front one of the app.
@@ -74,7 +75,7 @@ extension Tests {
         check(r.map(\.layer) == [.sheet, .sheet, .window, .dialog, .menubar, .menubar] && r[0].dialog == "Delete this note?" && r[2].dialog == nil, "each with what it belongs to, and its question")
         check(walk(s).menus == ["Notes", "File"], "the titles of the menus")
         s.change(items[2]) { $0.selected = true }
-        r = walk(s).rows
+        r = walk(s, menuOpen: true).rows
         check(r.first?.label == "Print…" && r.first?.layer == .menu, "an open menu comes before all")
         check(walk(s, .window).rows.map(\.label) == ["Delete", "Delete this note?", "Behind"], "a glance reads the window only")
         s.focus = nil
@@ -103,8 +104,10 @@ extension Tests {
         var r = walk(s)
         check(r.cut && r.rows.count == 300 && r.rows.filter { $0.role == "AXStaticText" }.count == 100, "300 rows, 100 of them text")
         check(r.rows.contains { $0.label == "Volume" && $0.focused }, "with the one that has the keyboard")
-        r = walk(s, .app)
-        check(r.rows.count == 200 && r.cut, "an older robind takes 200")
+        for reach in [AXSnapshot.Reach.app, .window] {
+            r = walk(s, reach)
+            check(r.rows.count == 200 && r.cut && !r.rows.contains { $0.role == "AXStaticText" }, "\(reach): an older robind takes 200, and no text in place of a control")
+        }
         let few = FakeScreen(), v = window(few)
         for i in 0..<250 { few.add("AXButton", "Button \(i)", in: v) }
         few.add("AXStaticText", value: "Line", in: v)
@@ -114,12 +117,38 @@ extension Tests {
         check(walk(few).cut, "a part too deep to read is said too")
     }
 
+    /// Every question to the app takes 5 ms.
     static func aSlowAppCostsNoMoreThanItsTime() {
-        let s = FakeScreen(), w = window(s)
-        for i in 0..<100 { s.add("AXButton", "Button \(i)", in: w) }
-        var t = 0.0
-        let r = walk(s) { t += 0.005; return t }
-        check(r.cut && r.rows.count > 5 && r.rows.count < 40 && r.ms <= 170, "\(r.rows.count) rows in \(r.ms) ms, and it says that some are missing")
+        func slow(_ reach: AXSnapshot.Reach, menuOpen: Bool = false, _ build: (FakeScreen, _ window: AXUIElement) -> Void) -> AXWalk {
+            let s = FakeScreen(), w = window(s)
+            for i in 0..<100 { s.add("AXButton", "Button \(i)", in: w) }
+            build(s, w)
+            var t = 0.0
+            s.onAsk = { t += 0.005 }
+            return walk(s, reach, menuOpen: menuOpen) { t }
+        }
+        func menus(_ s: FakeScreen) {
+            let bar = s.add("AXMenuBar")
+            s.link(s.app(FakeScreen.app), kAXMenuBarAttribute, bar)
+            for i in 0..<31 { s.add("AXMenuBarItem", "Menu \(i)", in: bar) }
+        }
+        for reach in [AXSnapshot.Reach.app, .task] {
+            let cases: [(String, AXWalk)] = [
+                ("a long window", slow(reach) { _, _ in }),
+                ("a long menu bar", slow(reach) { s, _ in menus(s) }),
+                ("the keyboard deep in groups", slow(reach) { s, w in
+                    var g = w
+                    for _ in 0..<38 { g = s.add("AXGroup", nil, CGRect(x: 0, y: 25, width: 900, height: 700), in: g) }
+                    s.focus = s.add("AXTextArea", "Body", in: g)
+                }),
+                ("a window of many parts", slow(reach) { s, w in s.nodes[s.key(w)]!.children = s.nodes[s.key(w)]!.children.flatMap { [$0, s.add("AXGroup")] } }),
+            ]
+            for (name, r) in cases {
+                check(r.cut && r.ms <= 155 && r.rows.contains { $0.label == "Button 0" }, "\(reach), \(name): \(r.rows.count) rows in \(r.ms) ms, and it says that some are missing")
+            }
+            let open = slow(reach, menuOpen: true) { s, _ in menus(s); s.lists[FakeScreen.app] = [kAXWindowsAttribute: (0..<40).map { s.add("AXWindow", "Window \($0)") }] }
+            check(open.cut && open.ms <= 155, "\(reach), an open menu and many windows: \(open.ms) ms")
+        }
     }
 
     static func aControlKeepsItsIdAndNoneIsUsedTwice() {
@@ -182,6 +211,7 @@ extension Tests {
     private final class Answers: @unchecked Sendable {
         private let lock = NSLock()
         private var all: [[String: Any]] = []
+        var ids: [String] { lock.withLock { all.compactMap { $0["id"] as? String } } }
         var first: [String: Any]? { lock.withLock { all.first } }
         func add(_ m: [String: Any]) { let m = MessageDict(m); lock.withLock { all.append(m.value) } }
         func clear() { lock.withLock { all = [] } }
@@ -221,6 +251,64 @@ extension Tests {
         check(m["settled"] as? String == "changed" && (m["waited_ms"] as? Double ?? 900) < 500, "a screen that changed is answered at once")
         m = look(["picture": "no", "settle": ["base": shown.hash(), "stable": false, "own": NSNull(), "max_ms": 200]])
         check(m["settled"] as? String == "unchanged" && (m["waited_ms"] as? Double ?? 0) >= 200, "one that did not, at the limit")
+    }
+
+    /// The pictures that a look had taken, by number.
+    @MainActor
+    private final class Pictures { var started = 0, live = 0, finished = 0 }
+
+    static func oneLookTakesOnePictureAtATime() {
+        let l = ScreenLook(daemon: Daemon(), fixedImage: nil), got = Answers(), seen = Pictures(), shot = Pictures()
+        let image = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 8, pixelsHigh: 8, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                     colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!.cgImage!
+        l.answer = { got.add($0) }
+        l.frontPid = { FakeScreen.app }
+        l.windows = { [] }
+        /// Whether the picture was under way while the elements were read, for each read.
+        var together: [Bool] = []
+        /// How many reads see another screen than the one before.
+        var moving = 0
+        l.walk = { _, _ in
+            seen.started += 1
+            try? await Task.sleep(nanoseconds: 20_000_000)
+            together.append(shot.live > 0)
+            var w = full()
+            w.rows[0].label = "Part \(min(seen.started, moving))"
+            return w
+        }
+        l.picture = { _, _, _, _ in
+            shot.started += 1
+            shot.live += 1
+            defer { shot.live -= 1 }
+            let n = shot.started
+            try await Task.sleep(nanoseconds: 150_000_000)
+            shot.finished += 1
+            return ScreenLook.Taken(shot: Shot(image: image), fields: ["number": n])
+        }
+        func look(_ id: String, _ fields: [String: Any]) {
+            (seen.started, shot.started, shot.finished, together) = (0, 0, 0, [])
+            l.capture(id: id, ax: true, look: TaskLook(sent(fields.merging(["task": "p1"]) { $1 })))
+        }
+        let opening: [String: Any] = ["base": "0", "stable": true, "own": NSNull(), "max_ms": 5000]
+        moving = 4
+        look("p1.c1", ["picture": "yes", "settle": opening])
+        check(within { got.first != nil }, "an answer")
+        check(got.first?["number"] as? Int == shot.started && shot.started > 1, "the picture belongs to the elements that are sent: \(got.first?["number"] ?? 0) of \(shot.started)")
+        check(within { shot.live == 0 } && shot.finished == 1, "one that is out of date is not taken to its end: \(shot.finished)")
+        got.clear()
+        look("p1.c2", ["picture": "yes", "settle": ["base": "0", "stable": false, "own": NSNull(), "max_ms": 900]])
+        check(within { got.first != nil } && together == [true], "a change that is there at once has its picture under way: \(together)")
+        got.clear()
+        look("p1.c3", ["picture": "no", "settle": opening])
+        check(within { got.first != nil } && shot.started == 0, "and `no` takes none")
+
+        // robind stops in the middle of a look. The next one uses the same ids.
+        got.clear()
+        look("p2.c1", ["picture": "yes"])
+        check(within { shot.live == 1 }, "a look")
+        l.daemonGone()
+        look("p2.c2", ["picture": "yes"])
+        check(within { got.first != nil } && got.ids == ["p2.c2"], "only the look of the new robind is answered: \(got.ids)")
     }
 
     static func theListTellsWhetherItIsEnough() {

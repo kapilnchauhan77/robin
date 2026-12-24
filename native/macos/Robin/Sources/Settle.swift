@@ -33,8 +33,8 @@ struct Settle {
     let signs: () async -> Signs
     /// The app told of a change since the last call.
     let noticed: () -> Bool
-    /// `first`: the one before any sign.
-    let walk: (_ first: Bool) async -> AXWalk
+    /// `likely`: this read can be the one that is reported, so its picture is taken with it.
+    let walk: (_ likely: Bool) async -> AXWalk
 
     /// An app that tells nothing and shows nothing in the signs is read in full at these times.
     private static let readAnyway = [150.0, 400, 800]
@@ -45,7 +45,7 @@ struct Settle {
         var last = await signs()
         _ = noticed()
         // The change can be there already.
-        var w = await walk(true)
+        var w = await walk(!ask.stable && ask.base != nil)
         let same = unchanged(since: w)
         var full = Settle.readAnyway[...]
         while same(w) {
@@ -56,12 +56,13 @@ struct Settle {
             last = s
             if noticed() { look = true }
             while let t = full.first, waited >= t { full.removeFirst(); look = true }
-            if look { w = await walk(false) }
+            // With `stable` a change is read again before it is reported.
+            if look { w = await walk(!ask.stable) }
         }
         guard ask.stable else { return (w, .changed, waited) }
         while waited < ask.maxMs {
             await sleep(min(100, ask.maxMs - waited))
-            let next = await walk(false)
+            let next = await walk(true)
             // An app that has no window yet is still opening.
             if next.empty == nil, next.hash() == w.hash() { return (next, .changed, waited) }
             w = next

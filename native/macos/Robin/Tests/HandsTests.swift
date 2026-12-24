@@ -23,6 +23,9 @@ final class FakeScreen: AXAccess, @unchecked Sendable {
     var onPress: (AXUIElement) -> Void = { _ in }
     /// What came of keys and the mouse, in order.
     var events: [String] = []
+    /// Called at every question that an app has to answer, and how often all of an element was read.
+    var onAsk: () -> Void = {}
+    private(set) var reads: [pid_t: Int] = [:]
     private var last: pid_t = 900_000
     private var allSelected = false
 
@@ -49,16 +52,20 @@ final class FakeScreen: AXAccess, @unchecked Sendable {
     func text(_ el: AXUIElement) -> String? { nodes[key(el)]?.value }
 
     func node(_ el: AXUIElement) -> AXNode? {
+        onAsk()
+        reads[key(el), default: 0] += 1
         guard var n = nodes[key(el)] else { return nil }
         n.focused = focus.map { CFEqual($0, el) } ?? false
         return n
     }
     func element(_ el: AXUIElement, _ attr: String) -> AXUIElement? {
-        links[key(el)]?[attr] ?? (attr == kAXFocusedUIElementAttribute ? focus : nil)
+        onAsk()
+        return links[key(el)]?[attr] ?? (attr == kAXFocusedUIElementAttribute ? focus : nil)
     }
     func link(_ el: AXUIElement, _ attr: String, _ to: AXUIElement?) { links[key(el), default: [:]][attr] = to }
-    func elements(_ el: AXUIElement, _ attr: String) -> [AXUIElement] { lists[key(el)]?[attr] ?? [] }
+    func elements(_ el: AXUIElement, _ attr: String) -> [AXUIElement] { onAsk(); return lists[key(el)]?[attr] ?? [] }
     func string(_ el: AXUIElement, _ attr: String) -> String? {
+        onAsk()
         let n = nodes[key(el)]
         switch attr {
         case kAXRoleAttribute: return n?.role

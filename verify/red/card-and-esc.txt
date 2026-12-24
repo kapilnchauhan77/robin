@@ -1,26 +1,32 @@
 # made by 100x verify mutate
 # command: ./scripts/test-swift.sh
-# defect: native/macos/Robin/Sources/Overlay.swift:153 edit: Esc is taken from the card with buttons
+# defect: native/macos/Robin/Sources/Overlay.swift:159 edit: Esc on the marks of an answer leaves its text to come
 # exit: 1
-# digest: 0335e854ca9f4288
-FAIL  card-and-esc. a planted defect made the check fail at native/macos/Robin/Sources/Overlay.swift:153: edit: Esc is taken from the card with buttons (exit 1)
-2026-12-24 14:38:55.074 [robin] card shown chars=11 at -1976,1571 112x39 ttl=60000ms
-2026-12-24 14:38:55.074 [robin] card hidden
-2026-12-24 14:38:55.075 [robin] card hidden
-2026-12-24 14:38:55.075 [robin] card l1 dropped (closed by the user)
-2026-12-24 14:38:55.075 [robin] card shown chars=5 at -1956,1571 72x39 ttl=60000ms
-2026-12-24 14:38:55.075 [robin] card hidden
-2026-12-24 14:38:55.176 [robin] card shown chars=11 at -1976,1571 112x39 ttl=60000ms
-2026-12-24 14:38:55.177 [robin] card hidden
-2026-12-24 14:38:55.178 [robin] card hidden
-2026-12-24 14:38:55.178 [robin] card hidden
-2026-12-24 14:38:55.179 [robin] card shown chars=6 at -1958,1571 76x39 ttl=8000ms
-2026-12-24 14:38:55.179 [robin] card hidden
-2026-12-24 14:38:55.182 [robin] card shown chars=22 at -2180,1571 520x39 ttl=8000ms
-2026-12-24 14:38:55.182 [robin] card hidden
-2026-12-24 14:38:55.184 [robin] card shown chars=22 at -2180,-295 520x39 ttl=8000ms
-2026-12-24 14:38:55.184 [robin] card hidden
-2026-12-24 14:38:55.192 [robin] card shown chars=22 at -2180,646 520x39 ttl=8000ms
-2026-12-24 14:38:55.193 [robin] card shown chars=6 at -1958,1571 76x39 ttl=8000ms
-FAILED line 277: Esc answers the card with buttons
-1 failed
+# digest: 05c387bc9002a584
+FAIL  card-and-esc. a planted defect made the check fail at native/macos/Robin/Sources/Overlay.swift:159: edit: Esc on the marks of an answer leaves its text to come (exit 1)
+2026-12-24 20:27:53.657 [robin] card shown chars=11 at -1976,1571 112x39 ttl=60000ms
+2026-12-24 20:27:53.657 [robin] card hidden
+2026-12-24 20:27:53.661 [robin] card hidden
+2026-12-24 20:27:53.661 [robin] card l1 dropped (closed by the user)
+2026-12-24 20:27:53.666 [robin] card shown chars=5 at -1956,1571 72x39 ttl=60000ms
+2026-12-24 20:27:53.666 [robin] card hidden
+2026-12-24 20:27:53.772 [robin] card shown chars=22 at -2005,1571 169x39 ttl=60000ms
+2026-12-24 20:27:53.774 [robin] card shown chars=13 at -1979,1571 117x39 ttl=60000ms
+2026-12-24 20:27:53.774 [robin] card hidden
+2026-12-24 20:27:53.776 [robin] card shown chars=5 at -1956,1571 72x39 ttl=60000ms
+2026-12-24 20:27:54.281 [robin] card shown chars=11 at -1976,1571 112x39 ttl=60000ms
+2026-12-24 20:27:54.281 [robin] card hidden
+2026-12-24 20:27:54.284 [robin] card hidden
+2026-12-24 20:27:54.286 [robin] card hidden
+2026-12-24 20:27:54.293 [robin] card shown chars=6 at -1958,1571 76x39 ttl=8000ms
+2026-12-24 20:27:54.295 [robin] card hidden
+2026-12-24 20:27:54.311 [robin] card shown chars=22 at -2180,1571 520x39 ttl=8000ms
+2026-12-24 20:27:54.311 [robin] card hidden
+2026-12-24 20:27:54.328 [robin] card shown chars=22 at -2180,-295 520x39 ttl=8000ms
+2026-12-24 20:27:54.328 [robin] card hidden
+2026-12-24 20:27:54.348 [robin] card shown chars=22 at -2180,646 520x39 ttl=8000ms
+2026-12-24 20:27:54.350 [robin] card shown chars=6 at -1958,1571 76x39 ttl=8000ms
+2026-12-24 20:27:54.871 [robin] card hidden
+FAILED line 280: Esc on the marks of an answer closes the text that is still to come
+FAILED line 287: new ink does not take it back, and nothing is closed or counted
+2 failed

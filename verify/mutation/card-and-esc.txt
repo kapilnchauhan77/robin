@@ -1,11 +1,11 @@
 $ ./scripts/test-swift.sh
 mutate card-and-esc
-files native/macos/Robin/Sources/Overlay.swift, native/macos/Robin/Sources/Ink.swift
-planted 5 edits from the list you wrote.
-killed    5. The check failed on a planted defect.
+files native/macos/Robin/Sources/Overlay.swift
+planted 4 edits from the list you wrote.
+killed    4. The check failed on a planted defect.
 survived  0. The check passed with the defect in place.
 invalid   0. The edit left code that does not parse, so it was not run.
-score     5 of 5 caught of the defects that ran, 100%.
+score     4 of 4 caught of the defects that ran, 100%.
 
 What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
 A count is about the defects planted and says nothing about the ones that were not.
@@ -13,8 +13,7 @@ Edits are single and come from a fixed list, so a defect that needs two is not m
 The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
 
 every defect
-  killed    native/macos/Robin/Sources/Overlay.swift:153  edit: Esc is taken from the card with buttons. exit 1
-  killed    native/macos/Robin/Sources/Overlay.swift:134  edit: robind goes on with an answer the user closed. exit 1
-  killed    native/macos/Robin/Sources/Overlay.swift:187  edit: Esc leaves the card up. exit 1
-  killed    native/macos/Robin/Sources/Overlay.swift:448  edit: Return answers a card that asks for a click. exit 1
-  killed    native/macos/Robin/Sources/Ink.swift:95  edit: ink that ran out keeps Esc. exit 1
+  killed    native/macos/Robin/Sources/Overlay.swift:159  edit: Esc on the marks of an answer leaves its text to come. exit 1
+  killed    native/macos/Robin/Sources/Overlay.swift:180  edit: a task's own Esc is taken from the app. exit 1
+  killed    native/macos/Robin/Sources/Overlay.swift:157  edit: a task's own Esc closes the answer. exit 1
+  killed    native/macos/Robin/Sources/Overlay.swift:161  edit: robind and the voice go on with an answer the user closed. exit 1

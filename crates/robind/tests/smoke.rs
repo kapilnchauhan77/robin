@@ -985,7 +985,7 @@ mod home {
         next(s, "rule_checked", 2000).unwrap();
         assert_eq!(names(s, 3).0.len(), 2);
         send(s, serde_json::json!({"type":"ai_sign_in","id":4,"ai":"codex"}));
-        assert_eq!(done(s, 4), code("not_signed_in"));
+        assert_eq!(done(s, 4), code("unknown"));
         send(s, serde_json::json!({"type":"people_forget","id":5,"name":name}));
         assert_eq!(done(s, 5), DONE);
         send(s, serde_json::json!({"type":"people_forget","id":6,"name":MARK}));

@@ -444,14 +444,14 @@ impl Brains {
 
     /// Asks the AI's own program whether it is signed in, beside the loop: the answer is `Ev::Account`. Returns the
     /// check's number.
-    fn check_account(&mut self, now: f64, ai: Ai) -> u32 {
+    fn check_account(&mut self, now: f64, ai: Ai, limit: Duration) -> u32 {
         let c = self.checked(ai);
         c.n += 1;
         c.at = now;
         let (n, tx) = (c.n, self.ev_tx.clone());
         let (program, env) = sign_in::program(ai);
         tokio::spawn(async move {
-            let _ = tx.send(Ev::Account(ai, n, sign_in::check(ai, program.as_deref(), &env).await));
+            let _ = tx.send(Ev::Account(ai, n, sign_in::check(ai, program.as_deref(), &env, limit).await));
         });
         n
     }
@@ -460,7 +460,7 @@ impl Brains {
     fn check_accounts(&mut self, now: f64) {
         for ai in [Ai::Codex, Ai::Claude] {
             if now - self.checked(ai).at >= CHECK_AGAIN_MS {
-                self.check_account(now, ai);
+                self.check_account(now, ai, sign_in::CHECK_LIMIT);
             }
         }
     }
@@ -471,7 +471,7 @@ impl Brains {
         for ai in [Ai::Codex, Ai::Claude] {
             let c = self.checked(ai);
             if c.state == AiStatus::NotInstalled && now - c.at >= CHECK_AGAIN_MS && sign_in::program(ai).0.is_some() {
-                self.check_account(now, ai);
+                self.check_account(now, ai, sign_in::CHECK_LIMIT);
             }
         }
     }
@@ -489,7 +489,9 @@ impl Brains {
         let no_account = |s: AiStatus| matches!(s, AiStatus::SignedOut | AiStatus::ApiKey);
         let brain = Brain::current();
         let outside = was.is_some_and(|s| no_account(s) || brain.fault(ai).is_some_and(|code| code == "codex_auth_split" || no_account(AiStatus::of_error(&code))));
-        if account == Account::SignedIn && (ended.is_some() || outside) {
+        // A sign-in that ended by itself, with no answer to whether it worked: what failed before it says nothing now.
+        let maybe = account == Account::Unknown && ended.as_ref().is_some_and(|s| s.ended.is_some_and(|e| e.0 == End::Finished));
+        if maybe || account == Account::SignedIn && (ended.is_some() || outside) {
             brain.signed_in(ai);
         }
         let Some((s, (end, _))) = ended.and_then(|s| s.ended.map(|e| (s, e))) else { return vec![] };
@@ -516,7 +518,8 @@ impl Brains {
     /// The program of the sign-in ended: now the check decides.
     fn on_sign_in_end(&mut self, now: f64, end: End) {
         let Some(ai) = self.sign_in.as_ref().map(|s| s.ai) else { return };
-        let n = self.check_account(now, ai);
+        let limit = if end == End::Finished { sign_in::CHECK_AFTER_LIMIT } else { sign_in::CHECK_LIMIT };
+        let n = self.check_account(now, ai, limit);
         if let Some(s) = &mut self.sign_in {
             s.ended = Some((end, n));
         }

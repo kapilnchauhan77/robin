@@ -14,6 +14,9 @@ use tokio::time::Instant;
 
 /// The longest a check may take.
 pub const CHECK_LIMIT: Duration = Duration::from_secs(5);
+/// The same for the check that decides whether a sign-in worked: a program that is only slow on a busy Mac would make a
+/// new account look like a failure.
+pub const CHECK_AFTER_LIMIT: Duration = Duration::from_secs(20);
 /// The longest a sign-in may take: the user has a browser window to go through.
 pub const SIGN_IN_LIMIT: Duration = Duration::from_secs(300);
 
@@ -72,12 +75,8 @@ fn group(child: &Child) -> Group {
     Group(child.id().and_then(|p| i32::try_from(p).ok()))
 }
 
-/// Asks the AI's own program whether it is signed in. `program` is None when it is not installed.
-pub async fn check(ai: Ai, program: Option<&Path>, env: &RunEnv) -> Account {
-    check_within(ai, program, env, CHECK_LIMIT).await
-}
-
-async fn check_within(ai: Ai, program: Option<&Path>, env: &RunEnv, limit: Duration) -> Account {
+/// Asks the AI's own program whether it is signed in, for at most `limit`. `program` is None when it is not installed.
+pub async fn check(ai: Ai, program: Option<&Path>, env: &RunEnv, limit: Duration) -> Account {
     let Some(program) = program else { return Account::NotInstalled };
     let args: &[&str] = match ai {
         Ai::Codex => &["login", "status"],
@@ -143,6 +142,8 @@ pub fn done_code(end: End, account: Account) -> Option<&'static str> {
         (_, End::Cancelled) => Some("cancelled"),
         (_, End::Timeout) => Some("timeout"),
         (Account::NotInstalled, End::Finished) => Some("not_installed"),
+        // Not a failure: the next question tells.
+        (Account::Unknown, End::Finished) => Some("unknown"),
         (_, End::Finished) => Some("not_signed_in"),
     }
 }
@@ -195,7 +196,7 @@ impl Drop for Running {
 
 /// A running `codex login` or `claude auth login`. Dropping it ends the program and everything it started.
 pub struct SignIn {
-    // Before `child`, so dropped before it: see `check_within`. None once it ended.
+    // Before `child`, so dropped before it: see `check`. None once it ended.
     kill: Option<Running>,
     child: Child,
     deadline: Instant,
@@ -262,7 +263,7 @@ mod tests {
     /// The limit is not under test here, and a busy Mac may start a shell slowly.
     async fn asked(ai: Ai, script: &str) -> Account {
         let (_d, p, env) = fake(ai.name(), script);
-        check_within(ai, Some(&p), &env, Duration::from_secs(60)).await
+        check(ai, Some(&p), &env, Duration::from_secs(60)).await
     }
 
     #[tokio::test]
@@ -302,8 +303,8 @@ mod tests {
     #[tokio::test]
     async fn a_program_that_is_not_there_is_not_installed() {
         let (d, _, env) = fake("codex", "");
-        assert_eq!(check(Ai::Codex, None, &env).await, Account::NotInstalled);
-        assert_eq!(check(Ai::Claude, Some(&d.path().join("claude")), &env).await, Account::NotInstalled);
+        assert_eq!(check(Ai::Codex, None, &env, CHECK_LIMIT).await, Account::NotInstalled);
+        assert_eq!(check(Ai::Claude, Some(&d.path().join("claude")), &env, CHECK_LIMIT).await, Account::NotInstalled);
         assert_eq!(SignIn::start(Ai::Codex, None, &env).err(), Some("not_installed"));
         assert_eq!(SignIn::start(Ai::Claude, Some(&d.path().join("claude")), &env).err(), Some("not_installed"));
     }
@@ -315,11 +316,11 @@ mod tests {
         std::fs::write(d.path().join("answer"), "#!/bin/sh\necho 'Logged in using ChatGPT'\n").unwrap();
         std::fs::set_permissions(d.path().join("answer"), std::fs::Permissions::from_mode(0o755)).unwrap();
         let limit = Duration::from_secs(60);
-        assert_eq!(check_within(Ai::Codex, Some(&p), &env, limit).await, Account::Unknown, "HOME is still set");
+        assert_eq!(check(Ai::Codex, Some(&p), &env, limit).await, Account::Unknown, "HOME is still set");
         env.remove = vec!["HOME".into()];
-        assert_eq!(check_within(Ai::Codex, Some(&p), &env, limit).await, Account::SignedIn);
+        assert_eq!(check(Ai::Codex, Some(&p), &env, limit).await, Account::SignedIn);
         env.path = "/usr/bin:/bin".into();
-        assert_eq!(check_within(Ai::Codex, Some(&p), &env, limit).await, Account::Unknown, "answer is not on this PATH");
+        assert_eq!(check(Ai::Codex, Some(&p), &env, limit).await, Account::Unknown, "answer is not on this PATH");
     }
 
     /// A program whose child does the work, as the real ones, and that says both process ids in the file `pids`.
@@ -353,7 +354,7 @@ mod tests {
     async fn a_check_with_no_answer_ends_with_its_child_after_five_seconds() {
         let (d, p, env) = fake("claude", WITH_CHILD);
         let kids = tokio::select! {
-            a = check_within(Ai::Claude, Some(&p), &env, Duration::from_secs(3600)) => panic!("answered: {a:?}"),
+            a = check(Ai::Claude, Some(&p), &env, Duration::from_secs(3600)) => panic!("answered: {a:?}"),
             k = pids(d.path()) => k,
         };
         assert_eq!(kids.len(), 2);
@@ -361,7 +362,7 @@ mod tests {
         // Paused time jumps to the limit as soon as only the limit is left to wait for.
         tokio::time::pause();
         let t = Instant::now();
-        assert_eq!(check(Ai::Claude, Some(&p), &env).await, Account::Unknown);
+        assert_eq!(check(Ai::Claude, Some(&p), &env, CHECK_LIMIT).await, Account::Unknown);
         assert_eq!(t.elapsed().as_secs(), 5);
     }
 
@@ -447,6 +448,7 @@ mod tests {
         assert_eq!(done_code(End::Finished, Account::ApiKey), Some("not_signed_in"));
         assert_eq!(done_code(End::Cancelled, Account::SignedOut), Some("cancelled"));
         assert_eq!(done_code(End::Timeout, Account::Unknown), Some("timeout"));
+        assert_eq!(done_code(End::Finished, Account::Unknown), Some("unknown"), "it may have worked");
         assert_eq!(done_code(End::Finished, Account::NotInstalled), Some("not_installed"));
     }
 }

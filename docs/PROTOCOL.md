@@ -109,7 +109,7 @@ Daemon to app:
 | `settings_set` | `key`, `value` | a voice command changed a setting (only `speak_answers`: "Robin, quiet", "Robin, speak"). robind has applied it already. The app writes the key and sends `settings_reload` |
 | `rule_checked` | `id`, `words` (strings), `app` (string or null) | the words of the line that count, and its app. `app` is null for a name in backticks that no installed app has, as a file or while it runs: that name then counts as words. With no `words` the rule can never match |
 | `people_names` | `id`, `names` (sorted, at most 500), `more` (int, names left out) | an answer |
-| `settings_done` | `id`, `ok` (bool), `code` (string or null) | an answer. `code` is null when `ok` is true, else `off` (that store is off or not open), `busy` (another sign-in runs), `not_installed`, `not_signed_in` (the sign-in ended without an account), `cancelled`, `timeout` (300 s), `not_found` (no such name) or `io` (a file or database write failed) |
+| `settings_done` | `id`, `ok` (bool), `code` (string or null) | an answer. `code` is null when `ok` is true, else `off` (that store is off or not open), `busy` (another sign-in runs), `not_installed`, `not_signed_in` (the sign-in ended without an account), `unknown` (it ended by itself, and the AI's program did not say within 20 s whether it has an account), `cancelled`, `timeout` (300 s), `not_found` (no such name) or `io` (a file or database write failed, or the stored names can't be read) |
 
 `settings_state`. Every field but `cut` is always present ([an example](../crates/robind/tests/fixtures/settings_state.json)). An older robind sends no `busy` and no `ai.fallback`: that is unknown, read as empty and false. When the message would pass 1 MiB, the lists are cut.
 

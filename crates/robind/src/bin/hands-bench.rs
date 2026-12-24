@@ -63,10 +63,9 @@ fn pass_through(real: &str, side: &str) -> ! {
     let mut model = String::new();
     let mut out = std::io::stdout();
     for line in BufReader::new(from).split(b'\n').map_while(Result::ok) {
-        // Only the first line and results are read: the deltas pass untouched.
-        let head = String::from_utf8_lossy(&line[..line.len().min(400)]).into_owned();
-        if head.contains("\"init\"") || head.contains("\"result\"") {
-            let v: Value = serde_json::from_slice(&line).unwrap_or(Value::Null);
+        // The deltas pass untouched. The keys of a line come in any order.
+        let v: Value = if line.starts_with(b"{\"type\":\"stream_event\"") { Value::Null } else { serde_json::from_slice(&line).unwrap_or(Value::Null) };
+        if v["type"] == "system" || v["type"] == "result" {
             if v["type"] == "system" && v["subtype"] == "init" {
                 model = v["model"].as_str().unwrap_or("").to_string();
             }

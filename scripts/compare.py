@@ -15,6 +15,7 @@ import json
 import math
 import os
 import random
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -193,8 +194,7 @@ def run(a):
                 cmd = [a.robin] + args + ["--draw", a.draw]
             else:
                 cmd = [a.other] + args + ["--draw", a.draw, "--world", os.path.abspath(a.robin), "--cwd", empty, "--rev", a.other_rev]
-            if a.claude:
-                cmd += ["--claude", a.claude]
+            cmd += ["--claude", a.claude or shutil.which("claude") or "claude"]
             p = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
             # An app keeps the records of the rounds it did.
             lines = [line for line in p.stdout.splitlines() if line.startswith("{")]

@@ -33,4 +33,5 @@ for line in sys.stdin:
     usage = {"input_tokens": 1000 if warm else 10, "cache_read_input_tokens": 0 if warm else 20,
              "cache_creation_input_tokens": 0 if warm else 30, "output_tokens": 0 if warm else 5}
     out({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": body}}})
-    out({"type": "result", "subtype": "success", "is_error": False, "result": body, "usage": usage})
+    # As claude does it: the type of a long line is not at its start.
+    out({"uuid": "0" * 400, "subtype": "success", "is_error": False, "result": body, "usage": usage, "type": "result"})

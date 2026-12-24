@@ -41,6 +41,18 @@ class Compare(unittest.TestCase):
         self.assertEqual(row(turns("robin", fast[:19]) + turns("freefall", slow))["verdict"], "too few rounds")
         self.assertEqual(row(turns("robin", [1] * 20, path="instant") + turns("freefall", slow))["verdict"], "other path", "a command is not faster than a model")
         self.assertEqual(row(turns("robin", fast))["verdict"], "Open")
+        task = lambda app, n: [{"kind": "task", "app": app, "case": "C4", "goal": 1, "mode": "model", "path": "model", "valid": True, "correct": True, "task_ms": 100 if app == "robin" else 900}] * n
+        self.assertEqual(row(task("robin", 9) + task("freefall", 10), "task_ms")["verdict"], "too few rounds")
+        self.assertEqual(row(task("robin", 10) + task("freefall", 10), "task_ms")["verdict"], "Win")
+
+    def test_a_middle_time_was_measured(self):
+        self.assertEqual((compare.pct([4, 1, 3, 2], 0.5), compare.pct(range(1, 21), 0.95), compare.pct([], 0.5)), (2, 19, None))
+
+    def test_a_runner_that_ends_early_is_reported(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = subprocess.run([sys.executable, os.path.join(HERE, "compare.py"), "run", "--robin", "/usr/bin/false", "--other", "/usr/bin/true", "--out", d, "--cases", "C7"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("robin --case C7", p.stderr)
 
     def test_a_wrong_turn_has_no_time_but_is_counted(self):
         r = row(turns("robin", [100, 1, 100, 100], right=[True, False, True, True]) + turns("freefall", [100]))
@@ -79,7 +91,7 @@ class Compare(unittest.TestCase):
             for app in ("robin", "freefall"):
                 with open(os.path.join(d, app), "w") as f:
                     f.write("#!%s\nimport json, os, sys\na = sys.argv\ng = lambda k: a[a.index(k) + 1]\n" % sys.executable
-                            + "open(%r, 'a').write(json.dumps([%r, g('--case'), g('--round'), '--world' in a, sorted(k for k in os.environ if k.startswith(('CLAUDE', 'ANTHROPIC')))]) + '\\n')\n" % (log, app)
+                            + "open(%r, 'a').write(json.dumps([%r, g('--case'), g('--round'), '--world' in a, sorted(k for k in os.environ if k.startswith(('CLAUDE', 'ANTHROPIC'))), g('--claude')]) + '\\n')\n" % (log, app)
                             + "print('not a record')\nprint(json.dumps({'kind': 'turn', 'app': %r, 'case': g('--case'), 'goal': 1, 'mode': g('--path'), 'path': 'model', 'valid': '--valid' in a, 'first_command_ms': 5, 'turn_ms': 6, 'correct': True}))\n" % app)
                 os.chmod(os.path.join(d, app), 0o755)
             env = dict(os.environ, CLAUDE_CODE_SESSION_ID="x", ANTHROPIC_MODEL="x", CLAUDE_CONFIG_DIR="/c")
@@ -91,6 +103,7 @@ class Compare(unittest.TestCase):
             self.assertEqual([(c[0][0], c[1], c[2]) for c in calls], [("r", "C1", "1"), ("f", "C1", "1"), ("f", "C1", "2"), ("r", "C1", "2"), ("r", "C1", "3"), ("f", "C1", "3"), ("r", "C7", "1"), ("f", "C7", "1")])
             self.assertEqual({(c[0], c[3]) for c in calls}, {("robin", False), ("freefall", True)}, "the other runner gets Robin's made-up app")
             self.assertEqual({tuple(c[4]) for c in calls}, {("CLAUDE_CONFIG_DIR",)})
+            self.assertEqual(len({c[5] for c in calls}), 1, "both ask the same claude")
             folder = p.stdout.strip().splitlines()[-1]
             self.assertEqual(len(compare.read([folder + "/records.jsonl"])), 8)
             with open(folder + "/table.md") as f:

@@ -72,7 +72,7 @@ Action kinds and fields:
 | `focus` | `el` | AXFocused |
 | `type` | `text`, `src` | keyboard events into the focused element |
 | `key` | `keys` (`"cmd+n"`, `"return"`, `"esc"`, `"tab"`, `"down"`) | keyboard events |
-| `click` | `x`, `y` (image pixels), optional `el` | pointer, only after a hit test finds that element (or any element when `el` is absent) at the point |
+| `click` | `x`, `y` (image pixels), optional `el` | pointer, only after a hit test finds that element at the point (when `el` is absent, the one the click was judged by) |
 | `scroll` | `dir` (`up`/`down`), `amount` (1–10), optional `el` | scroll wheel over the element or the pointer |
 | `open_app` | `name` | existing `open_app` through `apps.rs` |
 | `open_url` | `url` (https) | existing `open_url` |
@@ -120,7 +120,9 @@ Trust (`hands::Trust`, set by who wrote the goal) adds to these rules, never rem
 - `untrusted`: a goal built from notification text ("Robin, do it" after a summary), or a task or correction heard without the wake word (section 1.1). Every action except `focus`, `scroll` and `wait` needs the OK.
 - `guide`: a demo guide step (docs/GUIDES.md), run only after the user said yes to the demo. A `press` or `click` on a control (button, menu item, checkbox, radio button, tab, link and the like, never a group, window or other container) whose label the goal names as whole words, and `open_app` of an app the goal names, run without the OK when the rules above allow them. Every other action except `focus`, `scroll` and `wait` needs the OK. A click by coordinates runs without the OK only when the smallest element under the point is such a control: when the real control is missing from the snapshot, the container under the point lends no name and the click waits for the OK.
 
-Approval: the presence mark shows "Waiting for your OK", and a card says exactly what will happen ("Press Send in Mail. Say “yes” or “no”."). For a connector tool it names the tool, the server and up to 6 arguments, recipients and dates first, and says "and N more" when there are others. The task waits 60 s, then stops. Approve or Deny comes by voice (section 1.1) or from the card's buttons (a `choice_card`, section 1.6). When the user worked in another app or clicked or typed since the card appeared, a yes to a key, typing, value, click or press, or to `browser.click` or `browser.fill`, looks again first and asks again. For a click at a point, scrolling counts too.
+Approval: the presence mark shows "Waiting for your OK", and a card says exactly what will happen ("Press Send in Mail. Say “yes” or “no”."). For a connector tool it names the tool, the server and up to 6 arguments, recipients and dates first, and says "and N more" when there are others. The task waits 60 s, then stops. Approve or Deny comes by voice (section 1.1) or from the card's buttons (a `choice_card`, section 1.6). When the user worked in another app or clicked or typed since the card appeared, a yes to a key, typing, value, click or press, or to `browser.click` or `browser.fill`, looks again first and asks again. For a click at a point, scrolling counts too. For `mail.send_draft` the card names the recipients and the subject of the draft. A draft Robin did not write in this run is not sent.
+
+An action lands only where it was judged. When another app came to the front since the look, Robin looks again instead. The app reads the control's label again right before a press or a click and refuses when it changed, and it stops typing when another app comes to the front.
 
 ### 1.5 Pause and take-over (C9, L11)
 
@@ -138,14 +140,15 @@ A pause takes effect within 150 ms: the in-flight action finishes and nothing ne
 Daemon → app:
 
 - `capture_screen{id, ax: true}`: as today, plus `elements` in the answer.
-- `act{id, task, step, action}` where `action` is one row of the table above with `el` resolved to the snapshot id and `x, y` already in global screen points.
+- `act_cancel{id}`: the task stopped or gave up on that step. What the app has not done of it yet does not happen.
+- `act{id, task, step, action, exclude?}` where `action` is one row of the table above with `el` resolved to the snapshot id and `x, y` already in global screen points. `exclude` names the ignored apps: nothing is clicked, scrolled or typed there.
 - `choice_card{id, text, yes, no, ttl_ms}`: a card with two buttons ("Send" / "Cancel", "Accept" / "Dismiss"). Enter presses `yes` and Esc presses `no` while it shows. Enter is ignored in the first second and once any other key was pressed since the card appeared, since it then belongs to what the user types. Used for approvals (P2), suggestions (P5) and memory proposals (P6). A task's question (section 1.3) sends `yes: ""`, `no: "Cancel"` and `options` (up to 4 buttons).
 - `card{…}` as today.
 
 App → daemon:
 
 - `screen{…, elements: [{id, role, label, value?, frame{x,y,w,h}, enabled, focused, secure?}], snapshot}`: at most 200 elements from the front window, visible on screen, actionable roles first. `label` is the title, description, placeholder or help text, cut to 80 characters. `value` only for text fields, cut to 200. Never for secure fields.
-- `act_result{id, ok, error?, t_done}`. A press or a Mail script that did not answer in time says "the app did not answer: it may have worked". Typing that Robin's settings cut off halfway says "the app did not answer: it may have part of the text".
+- `act_result{id, ok, error?, t_done}`. A press or a Mail script that did not answer in time says "the app did not answer: it may have worked". Typing that Robin's settings, another app or a stop cut off halfway says "the app did not answer: it may have part of the text".
 - `user_input{kind, t}`.
 - `choice{id, ok, option?}`: the answer to a `choice_card` (a button, Enter or Esc). No answer before `ttl_ms` counts as `no`. A click on a question's option `i` sends `ok: true, option: i`.
 
@@ -247,7 +250,7 @@ Skill results come back as `act_result{id, ok, error?, data?}`. `data` goes to t
 ## 5. P6 Reach
 
 - `~/Robin/me.md`: what Robin knows about the user. Robin reads it at start and on change, and passes it to the planner. Robin proposes additions as a card ("Remember that Dana is your manager?"), and writes only after Accept.
-- `~/Robin/rules.md`: Markdown with sections `## Never`, `## Ask first`, `## Quiet hours`, `## Ignore apps`, `## When`. Robin reloads it on change. `Never` and `Ask first` lines tighten the safety policy. `Ignore apps` adds to the capture denylist: those windows are left out of every screenshot. `When` lines are proactive rules. When `## Quiet hours` or `## When` has lines Robin cannot follow, one card says how many, at start and after each change. Nothing loosens the policy: an `## Allowed` section has no effect.
+- `~/Robin/rules.md`: Markdown with sections `## Never`, `## Ask first`, `## Quiet hours`, `## Ignore apps`, `## When`. Robin reloads it on change. `Never` and `Ask first` lines tighten the safety policy. `Ignore apps` adds to the capture denylist: those windows are left out of every screenshot, and no step opens or uses those apps, a skill or a connector included. Any name people use for the app will do. `When` lines are proactive rules. When Robin cannot follow a line, does not know a heading or cannot find an ignored app, one card says how many, at start and after each change. Nothing loosens the policy: an `## Allowed` section has no effect.
 - Drag in and out: files or text dropped on the presence mark become the subject of the next request ("Robin, summarise this"). A finished result card can be dragged into another app as text.
 - Devices: a phone pairs by scanning a QR code with a one-time key (X25519 key exchange, then ChaCha20-Poly1305 for every message). Messages go through a relay that sees only ciphertext. The relay is a small binary (`robin-relay`) the user runs on a host they choose. A task is identified by an id and its last completed step, so it continues after the Mac changes network (Wi-Fi to VPN) when the connection comes back.
 - Relay over the internet: `robin-relay` serves TLS with `--tls-cert` and `--tls-key` (PEM, rustls with *ring*). `robin-relay --gen-cert DIR` writes a self-signed `cert.pem` (mode 0644) and `key.pem` (mode 0600), never overwritten, and prints `sha256=<hex>`. With a key file that its group or others can read, the relay prints `warning tls_key_readable` and still starts. A non-loopback bind needs TLS. `--allow-public` is gone: it exits with "plain public relays were removed; use --tls-cert/--tls-key (see --gen-cert)". Plain TCP is loopback only, on the relay and in the clients. robind and `robin-phone` take `tls://host:port#sha256=<hex>` (pinned, no CA needed), `tls://host:port` (Mozilla roots via `webpki-roots`) or `tcp://127.0.0.1:port`. A pin mismatch fails closed with `TlsPin` and never falls back to plain. TCP keepalive and a 10 s ping with a 30 s silence limit end a connection stranded by a network change within about 30 s, also while writes are pending. The relay caps connections at 256 in all and 16 per IP address. The client then redials with backoff and the phone resumes by task id and last completed step. Codes and wire: [PROTOCOL.md](PROTOCOL.md) (Phone link).

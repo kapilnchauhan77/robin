@@ -5,6 +5,8 @@ One rule per line. `Never` and `Ask first` lines can only make Robin stricter th
 A line matches an action when all of its main words appear in the action's description ("send money" matches "Send money to Dana").
 To limit a `Never` or `Ask first` line to one app, end it with "in" and the app's name in backticks, as below.
 It then counts while that app is in front, and when Robin uses that app or a connector of that name from another one.
+Under `Ignore apps`, write the app's name as you know it ("Chrome", "Zoom"). Robin does not read, open or use that app.
+A card tells you when Robin cannot follow a line, does not know a heading or cannot find an app.
 
 ## Never
 - send money

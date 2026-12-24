@@ -48,3 +48,19 @@ ts	id	event	commit	hash	note	result
 2026-12-24T16:17:10Z	settings-values	sync	3e51ea3	394f25c842b2b1db	The release change in settings.rs after the merge: RulesState::new takes the installed apps. The value checks are unchanged. Read and run again.	holds
 2026-12-24T16:17:13Z	new-messages-answered	sync	3e51ea3	56d51508d5b55128	The release changes in main.rs, engine.rs after the merge: closed answers, paused mark, stored names, voice in effect. The arms of the new messages are unchanged. Read and run again.	holds
 2026-12-24T16:17:16Z	app-contracts	sync	3e51ea3	376c1fe9f287feb8	The release changes in Hands.swift and SettingsModel.swift after the merge: post, typed part of a text, sign-in problems. No message is read differently. Read and run again.	holds
+2026-12-24T18:18:48Z	hands-safety	add	9b3d7c5	fa1baf54547115ff	Every event of an action is preceded by a check of the app in front, a macOS alert, a password field and the user's own input: text or keys stop with wrong_app, alert, secure or interrupted, a stopped drag is let go where it began, and undo puts a text back only while the field shows what Robin left	unchecked
+2026-12-24T18:18:49Z	screen-reading	add	9b3d7c5	20ba8a9625fb0c60	In a task a control keeps its id and no id names two controls, a list that lacks rows says so and comes with a picture, and a look after an action is answered once the change is there and stands still, or at its limit	unchecked
+2026-12-24T18:18:50Z	task-openers	add	9b3d7c5	b1076d8613045dc8	A task opens https, mail and local http links, folders and documents at once. Everything that could run something comes back as needs_ok unless the act carries the OK, and a codex link is refused always	unchecked
+2026-12-24T18:18:51Z	marks-one-by-one	add	9b3d7c5	e39539ca38230aa8	At most twelve marks are up. New ones replace the old unless they are added, only takes the latest of its kind, and the X takes the mark under the pointer and no other	unchecked
+2026-12-24T18:44:10Z	hands-safety	run	9b3d7c5	fa1baf54547115ff	exit 0, 291.4 s	holds
+2026-12-24T19:12:05Z	hands-safety	mutate	9b3d7c5	fa1baf54547115ff	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/hands-safety.txt	killed 4 of 4
+2026-12-24T19:16:39Z	screen-reading	run	9b3d7c5	20ba8a9625fb0c60	exit 0, 220.6 s	holds
+2026-12-24T19:34:01Z	screen-reading	mutate	9b3d7c5	20ba8a9625fb0c60	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/screen-reading.txt	killed 4 of 4
+2026-12-24T19:51:36Z	task-openers	run	9b3d7c5	b1076d8613045dc8	exit 0, 429.7 s	holds
+2026-12-24T20:36:35Z	task-openers	mutate	9b3d7c5	b1076d8613045dc8	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/task-openers.txt	killed 3 of 3
+2026-12-24T21:06:19Z	marks-one-by-one	run	9b3d7c5	e39539ca38230aa8	exit 0, 579.1 s	holds
+2026-12-24T21:46:40Z	marks-one-by-one	mutate	9b3d7c5	e39539ca38230aa8	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/marks-one-by-one.txt	killed 3 of 3
+2026-12-24T22:11:08Z	card-and-esc	run	9b3d7c5	dfcc72af22b6ab3c	exit 0, 182.7 s	holds
+2026-12-24T22:25:21Z	app-contracts	run	9b3d7c5	4872d8bad8556c5b	exit 0, 118.3 s	holds
+2026-12-24T22:27:26Z	card-and-esc	sync	9b3d7c5	dfcc72af22b6ab3c	Read the changes in Overlay.swift (the card keeps clear of every mark, the round button is shared) and Ink.swift (a list of marks). Esc and clear_ink still close all, and Esc with nothing up still does nothing here	holds
+2026-12-24T22:27:27Z	app-contracts	sync	9b3d7c5	4872d8bad8556c5b	Read the changes in Hands.swift. An act without expect keeps its old errors and gets no after, and every act of contracts.json is read	holds

@@ -230,7 +230,7 @@ pub fn find_wake(text: &str) -> Option<String> {
 pub struct Follow {
     last_end: Option<f64>,
     talk_until: Option<f64>,
-    /// The `last_end` that an answer set.
+    /// The `last_end` that a question or its answer set.
     answer_end: Option<f64>,
 }
 
@@ -243,12 +243,12 @@ impl Follow {
         self.talk_until = Some(now + TALK_MS);
         self.answered(now);
     }
-    /// An answer came, or was said to its end: the window runs from here.
+    /// A question was asked, or its answer came or was said to its end: the window runs from here.
     pub fn answered(&mut self, now: f64) {
         self.last_end = Some(now);
         self.answer_end = Some(now);
     }
-    /// The user closed the answer: what it opened is over. The window of a later command stays.
+    /// The user closed the answer: what it and its question opened is over. The window of a later command stays.
     pub fn close_answer(&mut self) {
         self.talk_until = None;
         if self.last_end == self.answer_end {

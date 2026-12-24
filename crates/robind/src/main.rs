@@ -3065,11 +3065,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             Incoming::CardClosed { id } => {
                                 eprintln!("robind: card_closed {id}");
-                                // Not an older answer: the newest one keeps its conversation.
-                                if b.screen.newest_answer(&id) {
+                                let outs = b.look.on_card_closed(now, &id);
+                                // The question still running, or the newest whole answer. After Esc on an older one the
+                                // newest keeps its conversation.
+                                if !outs.is_empty() || b.screen.newest_answer(&id) {
                                     engine.answer_closed();
                                 }
-                                b.look.on_card_closed(now, &id)
+                                outs
                             }
                             Incoming::Choice { id, ok, option, text, why } => {
                                 b.screen.answered(&id);

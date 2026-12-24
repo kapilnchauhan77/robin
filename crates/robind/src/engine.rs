@@ -1478,7 +1478,9 @@ impl Engine {
                     if asks {
                         self.talk_chain = if follow_q { self.talk_chain + 1 } else { 0 };
                     }
-                    if !follow_q {
+                    if asks && !follow_q {
+                        self.follow.answered(now); // its window goes with its answer when the user closes that
+                    } else if !follow_q {
                         self.follow.touch(now);
                     }
                     self.idle_at = None;

@@ -33,8 +33,12 @@ impl Drop for Home {
 }
 
 fn bench(home: &Home, press: &str, args: &[&str]) -> Output {
+    bench_with(home, "none", press, args)
+}
+
+fn bench_with(home: &Home, draw: &str, press: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_hands-bench"))
-        .args(["--fixtures", CASES, "--draw", "none", "--idle-ms", "0", "--claude", FAKE])
+        .args(["--fixtures", CASES, "--draw", draw, "--idle-ms", "0", "--claude", FAKE])
         .args(args)
         .env("HOME", &home.0)
         .env("FAKE_PRESS", press)
@@ -44,8 +48,12 @@ fn bench(home: &Home, press: &str, args: &[&str]) -> Output {
 }
 
 fn records(o: &Output) -> Vec<Value> {
+    records_after(o, 0)
+}
+
+fn records_after(o: &Output, status: i32) -> Vec<Value> {
     let text = String::from_utf8_lossy(&o.stdout);
-    assert!(o.status.success(), "{:?}: {}", o.status, String::from_utf8_lossy(&o.stderr));
+    assert_eq!(o.status.code(), Some(status), "{}", String::from_utf8_lossy(&o.stderr));
     text.lines().map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}"))).collect()
 }
 
@@ -62,9 +70,9 @@ fn one_turn_is_measured_and_no_word_of_it_is_kept() {
     assert_eq!((turns.len(), of(&r, "task").len(), of(&r, "summary").len()), (1, 0, 1));
     let t = turns[0];
     assert_eq!((&t["app"], &t["case"], &t["goal"], &t["round"], &t["order"], &t["path"]), (&json!("robin"), &json!("C1"), &json!(2), &json!(7), &json!("ABBA"), &json!("model")));
-    assert_eq!((&t["valid"], &t["load1"].as_f64().unwrap().max(42.0)), (&json!(false), &t["load1"].as_f64().unwrap()), "not a run that counts, and it says under which load");
+    assert_eq!((&t["valid"], &t["load1"]), (&json!(false), &json!(42.0)), "not a run that counts, and it says under which load");
     assert_eq!((&t["correct"], &t["commands"], &t["commands_ok"], &t["dropped"]), (&json!(true), &json!(1), &json!(1), &json!(0)));
-    assert_eq!((&t["session"], &t["model"], &t["bad_format"]), (&json!("spare"), &json!("fake-1"), &json!(false)));
+    assert_eq!((&t["session"], &t["model"], &t["bad_format"]), (&json!("spare"), &json!("fake-haiku"), &json!(false)));
     assert_eq!((&t["input_tokens"], &t["cache_read_tokens"], &t["cache_write_tokens"], &t["output_tokens"]), (&json!(10), &json!(20), &json!(30), &json!(5)));
     // The warm-up, and the next one when it was already over.
     let warm = t["warm_tokens"].as_u64().unwrap();
@@ -99,7 +107,46 @@ fn a_run_that_counts_is_refused_under_load() {
     assert_eq!((o.status.code(), o.stdout.len()), (Some(3), 0));
     assert!(String::from_utf8_lossy(&o.stderr).contains("load average"));
     let r = records(&bench(&home, "", &["--case", "C6", "--assume-load", "50"]));
-    assert!(r.len() == 6 && r.iter().all(|r| r["valid"] == false && r["load1"].as_f64() >= Some(50.0)));
+    assert!(r.len() == 6 && r.iter().all(|r| r["valid"] == false && r["load1"] == 50.0 && r["assumed_load"] == true));
+    let o = bench(&home, "", &["--case", "C6", "--valid", "--assume-load", "nan"]);
+    assert_eq!((o.status.code(), o.stdout.len()), (Some(3), 0), "a load that is not known is not a quiet Mac");
+    let o = bench(&home, "Wikipedia", &["--case", "C1", "--goals", "2", "--path", "model", "--valid", "--assume-load", "1"]);
+    assert_eq!((o.status.code(), o.stdout.len()), (Some(2), 0), "no pictures, nothing that counts");
+}
+
+#[test]
+fn a_load_that_rises_in_the_middle_of_a_goal_ends_the_run() {
+    let home = Home::new("rise");
+    let draw = home.0.join("draw");
+    std::fs::write(&draw, format!("#!/bin/sh\nwhile read -r l; do echo {}; done\n", "QUJD".repeat(50))).unwrap();
+    std::fs::set_permissions(&draw, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    // One reading before the start, one after each of the three turns, one after the goal.
+    let run = |load: &str| bench_with(&home, draw.to_str().unwrap(), "Water the plants|Call the school", &["--case", "C5", "--path", "model", "--valid", "--assume-load", load]);
+    let r = records(&run("4.9,10"));
+    assert_eq!((of(&r, "turn").len(), of(&r, "task").len(), of(&r, "summary").len()), (3, 1, 1));
+    assert!(r.iter().all(|r| r["valid"] == true), "the load never went over 10");
+    for (load, turns, tasks) in [("4.9,1,60", 2, 0), ("4.9,1,nan", 2, 0), ("4.9,1,1,60", 3, 1), ("4.9,1,1,1,60", 3, 1)] {
+        let r = records_after(&run(load), 3);
+        assert_eq!((of(&r, "turn").len(), of(&r, "task").len()), (turns, tasks), "{load}");
+        assert!(r.iter().all(|r| r["valid"] == false), "{load}: also what came before does not count");
+    }
+    let r = records_after(&bench(&home, "", &["--case", "C7", "--valid", "--assume-load", "4.9,60"]), 3);
+    assert!(r.len() > 200 && r.iter().all(|r| r["valid"] == false && r["load1"] == 60.0));
+}
+
+#[test]
+fn a_task_names_every_model_that_did_a_part_of_it() {
+    let home = Home::new("models");
+    // Six rows: from the fifth action on Robin asks its strong model.
+    let rows = "Fix the gate|Sort the photos|Fold the laundry|Read chapter two|Water the plants|Call the school";
+    let task = |path: &str| {
+        let r = records(&bench(&home, rows, &["--case", "C5", "--path", path]));
+        let t = of(&r, "task")[0];
+        assert_eq!(t["actions"], 6, "{t}");
+        t["models"].clone()
+    };
+    assert_eq!(task("shipped"), json!(["fake-haiku low", "fake-sonnet medium"]));
+    assert_eq!(task("model"), json!(["fake-haiku low"]), "both apps on one model");
 }
 
 #[test]

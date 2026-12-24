@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # A stand-in for `claude -p` in stream-json mode that does a Hands task. FAKE_PRESS holds labels, split by "|": each
-# turn presses the first of them that is on the screen, each once, and says it is done when none is left.
+# turn presses the first of them that is on the screen, each once, and says it is done when none is left. Its name has
+# the model it was started with.
 import json, os, re, sys
 
 inited = False
@@ -19,7 +20,7 @@ for line in sys.stdin:
         continue
     if not inited:
         inited = True
-        out({"type": "system", "subtype": "init", "apiKeySource": "none", "model": "fake-1"})
+        out({"type": "system", "subtype": "init", "apiKeySource": "none", "model": "fake-" + sys.argv[sys.argv.index("--model") + 1]})
     content = m["message"]["content"]
     text = content if isinstance(content, str) else next(c["text"] for c in content if c["type"] == "text")
     warm = "Goal: " not in text

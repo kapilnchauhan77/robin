@@ -2,9 +2,12 @@
 //!
 //! `hands-bench --case C1 [--goals 1,3] [--path shipped|model] [--draw PROGRAM|none] [--idle-ms 3000] [--valid]`
 //! prints one JSON line per turn, one per task and one summary. `shipped` says the goal to the engine first, as Robin
-//! does; `model` goes straight to Hands. C1 to C5 use the real `Hands`, a real `Pool` and the signed-in `claude`
-//! (`--claude PATH`). C6 and C7 need no model. `--valid` marks the records as ones that count and is refused under
-//! load. Records hold numbers, case ids and fixed codes, never a goal, a label or an answer.
+//! does; `model` goes straight to Hands and stays on `--model` and `--effort` where Robin would change to its strong
+//! model. C1 to C5 use the real `Hands`, a real `Pool` and the signed-in `claude` (`--claude PATH`). C6 and C7 need no
+//! model. `--valid` marks the records as ones that count. It is refused under load and without pictures, and a load that
+//! rises during the run ends it with 3: its records then say `"valid":false`. They are printed at the end, all at once.
+//! `--assume-load 1,1,60` is for tests: one number per reading in place of the real load, and the records say so. Records
+//! hold numbers, case ids and fixed codes, never a goal, a label or an answer.
 //!
 //! `hands-bench --world C1 --goal 1` is the made-up app for another runner: one JSON request per line on stdin
 //! (`{"do":"look","picture":true}`, `{"do":"act","action":{…}}`, `{"do":"ask","text":"…"}`), one answer per line.
@@ -18,7 +21,8 @@ use robind::hands::{self, Answer, Hands, Hook, Tier, Trust};
 use robind::hands_bench::{self as bench, Case, Did, First, World};
 use robind::ipc::Outgoing;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -184,8 +188,11 @@ impl Drop for Draw {
 // MARK: options
 
 struct Opts {
-    count: bool,
-    assume: f64,
+    load: RefCell<bench::Load>,
+    /// The load is made up (`--assume-load`).
+    assumed: bool,
+    /// The records of a run that counts, until its end shows that it does.
+    held: Option<RefCell<Vec<Value>>>,
     mode: String,
     round: u32,
     order: String,
@@ -196,13 +203,40 @@ struct Opts {
 }
 
 impl Opts {
-    fn load(&self) -> f64 {
-        bench::load1().max(self.assume)
+    fn base(&self, kind: &str, case: &str) -> Value {
+        let load = self.load.borrow();
+        let mut b = json!({"kind": kind, "app": "robin", "rev": self.rev, "case": case, "mode": self.mode, "round": self.round, "order": self.order,
+            "load1": (load.last() * 100.0).round() / 100.0, "valid": load.counts()});
+        if self.assumed {
+            b["assumed_load"] = true.into();
+        }
+        b
     }
 
-    fn base(&self, kind: &str, case: &str) -> Value {
-        json!({"kind": kind, "app": "robin", "rev": self.rev, "case": case, "mode": self.mode, "round": self.round, "order": self.order,
-            "load1": (self.load() * 100.0).round() / 100.0, "valid": self.count})
+    /// Reads the load. False when the run has to end.
+    fn quiet(&self) -> bool {
+        self.load.borrow_mut().check()
+    }
+
+    fn emit(&self, base: Value, more: Value) -> Value {
+        let rec = with(base, more);
+        match &self.held {
+            Some(h) => h.borrow_mut().push(rec.clone()),
+            None => print(&rec),
+        }
+        rec
+    }
+
+    /// Prints what was held back. A run that the load ended does not count, from its first record on.
+    fn finish(self) {
+        let load = self.load.into_inner();
+        for mut rec in self.held.into_iter().flat_map(RefCell::into_inner) {
+            rec["valid"] = load.counts().into();
+            print(&rec);
+        }
+        if load.over() {
+            die(3, &format!("the load average went over {} or is not known, the run ended there and does not count", bench::LOAD_END));
+        }
     }
 }
 
@@ -213,11 +247,9 @@ fn with(mut base: Value, more: Value) -> Value {
     base
 }
 
-fn emit(base: Value, more: Value) -> Value {
-    let base = with(base, more);
-    println!("{base}");
+fn print(rec: &Value) {
+    println!("{rec}");
     let _ = std::io::stdout().flush();
-    base
 }
 
 /// The commit this was built from, with `+` when the sources have changes.
@@ -267,10 +299,10 @@ impl Turn {
         self.wrong == 0 && self.end.unwrap_or(self.right > 0)
     }
 
-    fn emit(&self, base: Value) -> Value {
+    fn emit(&self, o: &Opts, base: Value) -> Value {
         let mut b = with(base, self.rec.clone());
         b["turn"] = self.n.into();
-        emit(b, json!({"commands": self.commands, "commands_ok": self.right, "dropped": self.dropped, "correct": self.correct()}))
+        o.emit(b, json!({"commands": self.commands, "commands_ok": self.right, "dropped": self.dropped, "correct": self.correct()}))
     }
 }
 
@@ -295,7 +327,7 @@ async fn run_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw,
         First::Instant(a) if o.mode == "shipped" => {
             let mut t = Turn { n: 1, rec: json!({"path": "instant", "first_command_ms": first_ms, "turn_ms": first_ms}), ..Turn::default() };
             t.did(w.act(&a));
-            recs.push(t.emit(base()));
+            recs.push(t.emit(o, base()));
             return recs;
         }
         First::Task(h) => h,
@@ -318,12 +350,14 @@ async fn run_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw,
     let (mut drawn, mut settle, mut acted) = (0.0, vec![], None::<Instant>);
     let (mut cur, mut totals) = (None::<Turn>, (0u32, 0u32, 0u32));
     let mut bad_before = false;
+    // Every model and effort that took a part, as "model effort".
+    let mut models = BTreeSet::new();
     let mut end: Option<(&'static str, bool)> = None;
     let mut out = h.on_hook(now_ms(), &hook);
     let close = |cur: &mut Option<Turn>, totals: &mut (u32, u32, u32), recs: &mut Vec<Value>| {
         if let Some(t) = cur.take() {
             *totals = (totals.0 + 1, totals.1 + t.commands, totals.2 + t.wrong);
-            recs.push(t.emit(base()));
+            recs.push(t.emit(o, base()));
         }
     };
     loop {
@@ -373,8 +407,12 @@ async fn run_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw,
             continue;
         }
         let jobs = h.take_jobs();
-        if end.is_some() || case.single && cur.is_some() || !jobs.is_empty() {
+        if cur.is_some() && (end.is_some() || case.single || !jobs.is_empty()) {
+            let quiet = o.quiet();
             close(&mut cur, &mut totals, &mut recs);
+            if !quiet && end.is_none() {
+                break; // a goal that was cut off has no record of its own
+            }
         }
         if end.is_none() && totals.0 >= bench::MAX_TURNS {
             end = Some(("limit", false));
@@ -385,7 +423,7 @@ async fn run_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw,
         if let Some((how, right)) = end {
             let mut b = o.base("task", &case.case);
             b["goal"] = goal.into();
-            recs.push(emit(b, json!({"path": "model", "turns": totals.0, "actions": totals.1, "wrong": totals.2, "task_ms": (ms(started) - drawn).round(),
+            recs.push(o.emit(b, json!({"path": "model", "models": models, "turns": totals.0, "actions": totals.1, "wrong": totals.2, "task_ms": (ms(started) - drawn).round(),
                 "settle_ms": bench::pct(&settle, 0.5), "end": how, "correct": right && totals.2 == 0})));
             break;
         }
@@ -397,8 +435,9 @@ async fn run_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw,
         };
 
         let strong = job.tier == Tier::Strong;
+        let (model, effort) = if strong && o.mode == "shipped" { ("sonnet", "medium") } else { (o.model.as_str(), o.effort.as_str()) };
         if strong && pools.strong.is_none() {
-            pools.strong = Some(open_pool(&pools.brain, "sonnet", "medium"));
+            pools.strong = Some(open_pool(&pools.brain, model, effort));
         }
         let pool = if strong { pools.strong.as_ref().expect("made above") } else { &pools.fast };
         let (image_bytes, text_chars) = sizes(&job.content);
@@ -424,10 +463,15 @@ async fn run_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw,
         side.read();
         let k = if failed { Tokens::default() } else { side.turns.pop().unwrap_or_default() };
         side.turns.clear();
+        // A turn that failed names no model. On the strong one it still took its time.
+        let ran = if strong && k.model.is_empty() { model } else { &k.model };
+        if !ran.is_empty() {
+            models.insert(format!("{ran} {effort}"));
+        }
         let bad = matches!(parsed, Some(Err(_)));
         let mut t = Turn {
             n: totals.0 + 1,
-            rec: json!({"path": "model", "backend": "claude", "model": k.model, "effort": if strong { "medium" } else { &o.effort }, "session": k.session,
+            rec: json!({"path": "model", "backend": "claude", "model": k.model, "effort": effort, "session": k.session,
                 "wait_session_ms": wait, "first_token_ms": first_token, "first_command_ms": first_command, "turn_ms": turn_ms, "bad_format": bad,
                 "retries": u32::from(bad_before), "input_tokens": k.input, "cache_read_tokens": k.read, "cache_write_tokens": k.write,
                 "output_tokens": k.output, "warm_tokens": std::mem::take(&mut side.warm_tokens), "image_bytes": image_bytes, "text_chars": text_chars}),
@@ -456,7 +500,7 @@ fn summary(o: &Opts, case: &str, recs: &[Value]) {
             json!({"n": v.len(), "p50": bench::pct(&v, 0.5), "p95": bench::pct(&v, 0.95)})
         };
         let share = |v: &[&Value]| (!v.is_empty()).then(|| v.iter().filter(|r| r["correct"] == true).count() as f64 / v.len() as f64);
-        emit(o.base("summary", case), json!({"path": path, "turns": turns.len(), "turns_correct": share(&turns), "first_command_ms": of(&turns, "first_command_ms"),
+        o.emit(o.base("summary", case), json!({"path": path, "turns": turns.len(), "turns_correct": share(&turns), "first_command_ms": of(&turns, "first_command_ms"),
             "turn_ms": of(&turns, "turn_ms"), "tasks": tasks.len(), "tasks_correct": share(&tasks), "task_ms": of(&tasks, "task_ms")}));
     }
 }
@@ -515,15 +559,24 @@ fn main() {
         return serve(case, goal, &mut Draw::start(&program()));
     }
 
-    let mut o = Opts {
-        count: false, assume: num("--assume-load", 0.0), mode: get("--path").unwrap_or_else(|| "shipped".into()), round: num("--round", 1.0) as u32,
+    let assumed = get("--assume-load").map(|v| v.split(',').map(|x| x.parse().unwrap_or_else(|_| die(2, "--assume-load needs numbers"))).collect::<Vec<f64>>());
+    let is_assumed = assumed.is_some();
+    let mut at = 0;
+    let average = move || match &assumed {
+        None => bench::load1(),
+        Some(v) => {
+            at += 1;
+            v[(at - 1).min(v.len() - 1)]
+        }
+    };
+    let o = Opts {
+        load: RefCell::new(bench::Load::start(has("--valid"), average).unwrap_or_else(|e| die(3, &e))), assumed: is_assumed, held: has("--valid").then(RefCell::default), mode: get("--path").unwrap_or_else(|| "shipped".into()), round: num("--round", 1.0) as u32,
         order: get("--order").unwrap_or_default(), rev: revision(), model: get("--model").unwrap_or_else(|| "haiku".into()),
         effort: get("--effort").unwrap_or_else(|| "low".into()), idle: Duration::from_millis(num("--idle-ms", 3000.0) as u64),
     };
     if !matches!(o.mode.as_str(), "shipped" | "model") {
         die(2, "--path is shipped or model");
     }
-    o.count = bench::admit(has("--valid"), o.load()).unwrap_or_else(|e| die(3, &e));
     let name = get("--case").unwrap_or_else(|| die(2, "--case C1 to C7 is needed"));
     match name.as_str() {
         "C6" => {
@@ -531,19 +584,20 @@ fn main() {
             for &c in &s.change_ms {
                 for &walk in &s.walk_ms {
                     let r = bench::settle(c, walk);
-                    emit(o.base("settle", "C6"), json!({"change_ms": c, "walk_ms": walk, "delay_ms": r.delay_ms, "looks": r.looks, "correct": r.delay_ms.is_some()}));
+                    o.emit(o.base("settle", "C6"), json!({"change_ms": c, "walk_ms": walk, "delay_ms": r.delay_ms, "looks": r.looks, "correct": r.delay_ms.is_some()}));
                 }
             }
         }
         "C7" => {
             let p: bench::Phrases = serde_json::from_str(&read(&name)).unwrap_or_else(|e| die(2, &e.to_string()));
             let all: Vec<bench::Heard> = p.phrases.iter().map(|(say, want, _)| bench::hear(&p.apps, say, want)).collect();
+            o.quiet();
             for (i, r) in all.iter().enumerate() {
-                emit(o.base("phrase", "C7"), json!({"goal": i + 1, "path": if r.instant { "instant" } else { "model" }, "dispatch_ms": r.ms, "correct": r.correct}));
+                o.emit(o.base("phrase", "C7"), json!({"goal": i + 1, "path": if r.instant { "instant" } else { "model" }, "dispatch_ms": r.ms, "correct": r.correct}));
             }
             let t: Vec<f64> = all.iter().filter(|r| r.instant && r.correct).map(|r| r.ms).collect();
             let share = |f: fn(&bench::Heard) -> bool| all.iter().filter(|r| f(r)).count() as f64 / all.len() as f64;
-            emit(o.base("summary", "C7"), json!({"n": all.len(), "instant": share(|r| r.instant && r.correct), "wrong": share(|r| !r.correct),
+            o.emit(o.base("summary", "C7"), json!({"n": all.len(), "instant": share(|r| r.instant && r.correct), "wrong": share(|r| !r.correct),
                 "dispatch_ms": {"n": t.len(), "p50": bench::pct(&t, 0.5), "p95": bench::pct(&t, 0.95)}}));
         }
         _ => {
@@ -552,6 +606,9 @@ fn main() {
                 None => (1..=case.goals.len()).collect(),
                 Some(g) => g.split(',').map(|x| x.parse().ok().filter(|n| (1..=case.goals.len()).contains(n)).unwrap_or_else(|| die(2, "no such goal"))).collect(),
             };
+            if has("--valid") && program() == "none" {
+                die(2, "a run that counts needs pictures: --draw none is for tests");
+            }
             let mut draw = Draw::start(&program());
             let real = get("--claude").map(PathBuf::from).or_else(brain::find_claude).unwrap_or_else(|| die(2, "no claude"));
             let tmp = std::env::temp_dir().join(format!("hands-bench-{}.jsonl", std::process::id()));
@@ -559,6 +616,7 @@ fn main() {
             let _ = std::fs::remove_file(&tmp);
         }
     }
+    o.finish();
 }
 
 fn drive(o: &Opts, case: &Case, goals: &[usize], draw: &mut Draw, real: &Path, side: &Path) {
@@ -573,11 +631,10 @@ fn drive(o: &Opts, case: &Case, goals: &[usize], draw: &mut Draw, real: &Path, s
         let mut pools = Pools { fast: open_pool(&brain, &o.model, &o.effort), strong: None, brain };
         let mut recs = vec![];
         for &g in goals {
-            if o.count && o.load() > bench::LOAD_END {
-                eprintln!("hands-bench: the load average went over {}, the block ends here", bench::LOAD_END);
+            recs.extend(run_goal(o, &mut side, &mut pools, draw, case, g).await);
+            if !o.quiet() {
                 break;
             }
-            recs.extend(run_goal(o, &mut side, &mut pools, draw, case, g).await);
         }
         summary(o, &case.case, &recs);
     });

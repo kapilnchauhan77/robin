@@ -31,7 +31,45 @@ pub fn admit(count: bool, load: f64) -> Result<bool, String> {
     Ok(count)
 }
 
-/// The 1-minute load average.
+/// The load average over one run (a block). A load that rises in the middle of a goal ends the run, and nothing of it
+/// counts: the average lags, so what was measured before it rose is not trusted either.
+pub struct Load {
+    read: Box<dyn FnMut() -> f64>,
+    last: f64,
+    count: bool,
+    over: bool,
+}
+
+impl Load {
+    /// Err when the run was asked to count and may not (see [`admit`]).
+    pub fn start(count: bool, mut read: impl FnMut() -> f64 + 'static) -> Result<Load, String> {
+        let last = read();
+        Ok(Load { count: admit(count, last)?, read: Box::new(read), last, over: false })
+    }
+
+    /// Reads it again. False when the run has to end: it was to count, and the load is over [`LOAD_END`] or not known.
+    pub fn check(&mut self) -> bool {
+        self.last = (self.read)();
+        if self.count && (self.last.is_nan() || self.last > LOAD_END) {
+            (self.count, self.over) = (false, true);
+        }
+        !self.over
+    }
+
+    pub fn last(&self) -> f64 {
+        self.last
+    }
+
+    pub fn counts(&self) -> bool {
+        self.count
+    }
+
+    pub fn over(&self) -> bool {
+        self.over
+    }
+}
+
+/// The 1-minute load average, NaN when it is not known.
 pub fn load1() -> f64 {
     let mut l = [0f64; 1];
     // SAFETY: getloadavg writes at most the one value asked for.

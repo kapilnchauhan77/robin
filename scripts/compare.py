@@ -2,12 +2,13 @@
 """Runs Robin's speed bench and another app's runner in turn and prints one table (docs/HANDS.md, "Speed bench").
 
   compare.py run --robin target/release/hands-bench --other PATH --out FOLDER [--cases C1,C2] [--paths shipped,model]
-             [--goals 1] [--rounds 20] [--idle-ms 3000] [--draw PROGRAM|none] [--claude PATH] [--other-rev TEXT] [--valid]
+             [--goals 1] [--rounds 20] [--idle-ms 3000] [--draw PROGRAM] [--claude PATH] [--other-rev TEXT] [--valid]
   compare.py table RECORDS.jsonl... [--against OLDER.jsonl]
 
 `run` starts each program once per round, in the order A B B A, and writes `records.jsonl` and `table.md` to a new
 folder in --out. The other runner takes the same options, reads the same case files and prints the same records.
-Each round of C1 to C5 makes model calls on the signed-in account.
+Each round of C1 to C5 makes model calls on the signed-in account. Without --draw it builds the program that draws the
+screens (evals/hands/bench/draw.swift). `--draw none` sends no pictures and is for tests: not together with --valid.
 `table` prints the table of older runs. With --against it ends with 1 when a time of Robin got more than 10% worse.
 """
 import argparse
@@ -25,6 +26,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CASES = os.path.join(HERE, "..", "evals", "hands", "bench")
 # The fewest right rounds that count: single turns, and whole tasks.
 MIN_ROUNDS = {"turn": 20, "task": 10}
+# What was measured over this load average does not count, whatever its record says.
+LOAD_END = 10
 WORSE = 1.10
 
 
@@ -71,15 +74,32 @@ def cells(records):
     return out
 
 
+def counts(r):
+    """Measured on a quiet Mac, as far as the record can tell. A made-up load is for tests."""
+    load = r.get("load1")
+    return r["valid"] is True and isinstance(load, (int, float)) and load <= LOAD_END and not r.get("assumed_load")
+
+
+def models(rs):
+    """Every "model effort" that did a part of these turns or tasks."""
+    out = set()
+    for r in rs:
+        if r["kind"] == "task":
+            out.update(r.get("models", []))
+        elif r["kind"] == "turn" and r.get("model"):
+            out.add("%s %s" % (r["model"], r["effort"]))
+    return sorted(out)
+
+
 def side(rs, measure):
     """One app's part of a row. A time counts only when the commands were right."""
     if not rs:
-        return {"n": 0, "path": "none", "times": [], "right": None}
+        return {"n": 0, "path": "none", "models": [], "times": [], "right": None}
     if rs[0]["kind"] == "phrase":  # how many are answered at once is a row of its own
         rs = [r for r in rs if r["path"] == "instant"] or rs
     paths = sorted({r["path"] for r in rs if "path" in r}) or ["no model"]
-    times = [r[measure] for r in rs if r["correct"] and r.get(measure) is not None]
-    return {"n": len(rs), "path": "+".join(paths), "times": times, "right": sum(r["correct"] for r in rs) / len(rs)}
+    timed = [r for r in rs if r["correct"] and r.get(measure) is not None]
+    return {"n": len(rs), "path": "+".join(paths), "models": models(timed), "times": [r[measure] for r in timed], "right": sum(r["correct"] for r in rs) / len(rs)}
 
 
 def rows(records):
@@ -96,12 +116,14 @@ def rows(records):
             row["verdict"] = "other path"
         else:
             row["low"], row["high"] = interval(a["times"], b["times"])
-            counted = all(r["valid"] for rs in by.values() for r in rs)
+            counted = all(counts(r) for rs in by.values() for r in rs)
             fewest = min(len(a["times"]), len(b["times"]))
             if kind == "settle":  # a moved clock: no load, no noise
                 row["verdict"] = verdict(row["low"], row["high"], pct(b["times"], 0.5))
             elif not counted:
                 row["verdict"] = "not valid"
+            elif a["models"] != b["models"] or kind in MIN_ROUNDS and "model" in a["path"] and not a["models"]:
+                row["verdict"] = "other model"  # or one that no record names
             elif fewest < MIN_ROUNDS.get(kind, 20):
                 row["verdict"] = "too few rounds"
             else:
@@ -119,7 +141,7 @@ def show_ms(v):
 def show_side(s):
     if not s["n"]:
         return ["-", "-", "-", "-"]
-    return [s["path"], show_ms(pct(s["times"], 0.5)), show_ms(pct(s["times"], 0.95)), "%.0f%% of %d" % (100 * s["right"], s["n"])]
+    return [": ".join([s["path"]] + ([", ".join(s["models"])] if s["models"] else [])), show_ms(pct(s["times"], 0.5)), show_ms(pct(s["times"], 0.95)), "%.0f%% of %d" % (100 * s["right"], s["n"])]
 
 
 def table(records):
@@ -184,16 +206,25 @@ def plan(a):
     return out
 
 
+def drawing(folder):
+    """Builds the program that draws the screens, for both apps."""
+    out = os.path.join(folder, "bench-draw")
+    subprocess.run(["swiftc", "-O", os.path.join(CASES, "draw.swift"), "-o", out], check=True)
+    return out
+
+
 def run(a):
     folder = os.path.join(a.out, time.strftime("%Y%m%d-%H%M%S"))
     os.makedirs(folder)
     env, failed = clean_env(), 0
-    with tempfile.TemporaryDirectory() as empty, open(os.path.join(folder, "records.jsonl"), "w") as f:
+    pictures = any(c not in ("C6", "C7") for c in a.cases.split(","))
+    with tempfile.TemporaryDirectory() as empty, tempfile.TemporaryDirectory() as built, open(os.path.join(folder, "records.jsonl"), "w") as f:
+        draw = a.draw or (drawing(built) if pictures else "none")
         for app, args in plan(a):
             if app == "robin":
-                cmd = [a.robin] + args + ["--draw", a.draw]
+                cmd = [a.robin] + args + ["--draw", draw]
             else:
-                cmd = [a.other] + args + ["--draw", a.draw, "--world", os.path.abspath(a.robin), "--cwd", empty, "--rev", a.other_rev]
+                cmd = [a.other] + args + ["--draw", draw, "--world", os.path.abspath(a.robin), "--cwd", empty, "--rev", a.other_rev]
             cmd += ["--claude", a.claude or shutil.which("claude") or "claude"]
             p = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
             # An app keeps the records of the rounds it did.
@@ -223,7 +254,7 @@ def main():
     r.add_argument("--goals")
     r.add_argument("--rounds", type=int, default=20)
     r.add_argument("--idle-ms", type=int, default=3000)
-    r.add_argument("--draw", default="none")
+    r.add_argument("--draw")
     r.add_argument("--claude")
     r.add_argument("--other-rev", default="")
     r.add_argument("--fixtures", default=CASES)
@@ -233,6 +264,8 @@ def main():
     t.add_argument("--against")
     a = p.parse_args()
     if a.do == "run":
+        if a.valid and a.draw == "none":
+            p.error("a run that counts needs pictures: leave --draw out, or name the program")
         return run(a)
     now = read(a.records)
     print(table(now))

@@ -6,7 +6,7 @@ use robind::brain::{hands_on_claude, Brain, Pool, Session, TurnEv};
 use robind::hands::{self, Hands, Tier};
 use robind::look::{self, Look};
 use robind::diagram::{self, DgIn};
-use robind::dot;
+use robind::dot::{self, DOut, Dot};
 use robind::diagram::split::{Part, Splitter};
 use robind::engine::{Engine, Out};
 use robind::guide::{self, Guides};
@@ -134,6 +134,9 @@ enum Ev {
     CodemapDone(String, Result<(PathBuf, String, codemap::Map, codemap::Stats), String>),
     /// The user's project folders, for "Robin, how does <name> work".
     Projects(Vec<(PathBuf, bool)>),
+    /// The text of a request for the dot is on the clipboard, or not: its reference, whether that worked, and whether
+    /// the dot's web page opens after it.
+    DotCopied(String, bool, bool),
     /// settings.json changed on disk.
     Settings,
     /// A sign-in check answered: which AI, the check's number and what it found.
@@ -290,6 +293,9 @@ struct Brains {
     speech: robind::engine::Speech,
     /// What is on screen, so a job's start card does not replace it.
     screen: jobs::Screen,
+    /// Region "dot": the requests for the user's dot, and what puts text on the clipboard (None: not the app's own daemon).
+    dot: Dot,
+    pbcopy: Option<PathBuf>,
     next_job: u64,
     /// Explain tours: the glance that finds the project in front (its id and deadline), the "which project?" card,
     /// the user's project folders. `eval`: no tours that need code, no jobs.
@@ -410,6 +416,8 @@ impl Brains {
             eprintln!("robind: remember_people changed");
             self.set_remember(now, new.remember_people.value);
         }
+        // Region "dot".
+        self.dot.set_settings(new.dot_channel.value, new.dot_confirmed.value.as_deref());
         outs
     }
 
@@ -693,7 +701,7 @@ impl Brains {
             guide: self.guide.showing(),
             monitor: self.monitor.showing(),
             agents: self.agents.showing(),
-            asked: self.jobs.asked_card_up(&self.screen, now_ms(), [self.forget_card.as_ref().map(|f| f.0.as_str()), self.explain_card.as_ref().map(|c| c.0.as_str())]),
+            asked: self.jobs.asked_card_up(&self.screen, now_ms(), [self.forget_card.as_ref().map(|f| f.0.as_str()), self.explain_card.as_ref().map(|c| c.0.as_str()), self.dot.card()]),
         }
     }
 
@@ -844,6 +852,10 @@ impl Brains {
                 JOut::Discard(jobs::Then::Tour { root, doc, .. }) => self.recent.forget(&doc.map_or(root.clone(), |d| root.join(d))),
                 // The project the words name, else the one in front. A lone common word ("work") asks first: that
                 // project or the one in front (an empty path on the card).
+                JOut::Dot { reference, end } => {
+                    let r = self.dot.on_codex(now_ms(), &reference, end);
+                    res.extend(self.dot_outs(r));
+                }
                 JOut::StartHeavy { goal, kind } => match kind {
                     jobs::Kind::Codemap => {
                         if self.folders.is_empty() {
@@ -873,6 +885,42 @@ impl Brains {
                     if !say.is_empty() {
                         res.push(Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&say), text: say, error: false }));
                     }
+                }
+            }
+        }
+        res
+    }
+
+    // Region "dot".
+    fn dot_outs(&mut self, outs: Vec<DOut>) -> Vec<Out> {
+        let mut res = vec![];
+        for o in outs {
+            match o {
+                DOut::Send(m) => res.push(Out::Send(m)),
+                DOut::Audit(v) => {
+                    eprintln!("robind: dot {} {} {}", v["event"].as_str().unwrap_or(""), v["ref"].as_str().unwrap_or(""), v["state"].as_str().unwrap_or(""));
+                    res.push(Out::Audit(v));
+                }
+                DOut::Codex { reference, words } => {
+                    let r = self.jobs.for_dot(now_ms(), &reference, &words);
+                    res.extend(self.jobs_outs(r));
+                }
+                DOut::Here { goal } => res.extend(self.jobs_outs(vec![JOut::DoHere(jobs::Here::Hands { goal })])),
+                DOut::Jobs(h) => res.push(Out::Jobs(h)),
+                DOut::Copy { reference, text, page } => {
+                    let (tx, program) = (self.ev_tx.clone(), self.pbcopy.clone());
+                    std::thread::spawn(move || {
+                        let ok = program.is_some_and(|p| dot::copy(&p, &text));
+                        let _ = tx.send(Ev::DotCopied(reference, ok, page));
+                    });
+                }
+                DOut::OpenChat { id } => {
+                    let app = [PathBuf::from("/Applications/ChatGPT.app"), home_dir().join("Applications/ChatGPT.app")].into_iter().find(|p| p.exists());
+                    let action = match app {
+                        Some(p) => robind::ipc::Action::OpenApp { path: p.to_string_lossy().into_owned() },
+                        None => robind::ipc::Action::OpenUrl { url: dot::WEB_PAGE.into() },
+                    };
+                    res.push(Out::Send(Outgoing::Action { id, action }));
                 }
             }
         }
@@ -1171,6 +1219,7 @@ impl Brains {
                     // A hand-off or a message is a job (docs/JOBS.md): its card, ETA and status come from jobs.rs.
                     if let Some((kind, label)) = &job.track {
                         self.jobs.set_screen_free(!self.busy() && self.screen.free(now_ms()));
+                        self.jobs.claim(job.stdin.as_deref().filter(|_| *kind == jobs::Kind::Research));
                         let r = self.jobs.start(now_ms(), &job.id, *kind, label, 0, jobs::Then::Agents, None);
                         res.extend(self.jobs_outs(r));
                         // jobs.rs refused it (no room): it never runs.
@@ -1383,6 +1432,16 @@ const NOTIFY_WAIT: Duration = Duration::from_secs(90);
 const AMBIENT_DETECT_WAIT: Duration = Duration::from_secs(30);
 const AMBIENT_ANSWER_WAIT: Duration = Duration::from_secs(90);
 const MONITOR_WAIT: Duration = Duration::from_secs(30);
+
+/// Puts text on the clipboard. The socket tests put a fake in its place, so that they never touch the user's clipboard.
+/// Not in a release build: there no variable can take its place.
+fn pbcopy() -> PathBuf {
+    #[cfg(debug_assertions)]
+    if let Some(fake) = std::env::var_os("ROBIN_PBCOPY") {
+        return fake.into();
+    }
+    "/usr/bin/pbcopy".into()
+}
 
 /// The model a lesson asks for on Claude (`ROBIN_TEACH_MODEL`); on Codex every role uses `ROBIN_CODEX_MODEL`.
 fn teach_model() -> String {
@@ -1690,7 +1749,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         explain_glance: None, explain_card: None, folders: vec![], eval: eval_mode,
         voice_on: applied.speak_answers.value, settings: settings_live, brain: applied.brain.value, applied, connectors_rev: connectors.state().rev, connectors,
         codex_check: Checked::default(), claude_check: Checked::default(), sign_in: None, activity, watch: Watch::default(),
+        // Region "dot".
+        dot: Dot::open(home_run.then(|| home_dir().join("Robin/outbox")), now_ms()), pbcopy: home_run.then(pbcopy),
     };
+    b.dot.set_eval(eval_mode);
+    b.dot.set_settings(b.applied.dot_channel.value, b.applied.dot_confirmed.value.as_deref());
     eprintln!("robind: contacts {}", b.contacts.as_ref().map_or(0, Contacts::len));
     eprintln!("robind: history {}", b.history.as_ref().map_or(0, History::len));
     // An eval drives the desktop alone: no demo Run card, no guide over the socket.
@@ -2349,6 +2412,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let r = b.agents.on_hook(now_ms(), h, g);
                     queue.extend(b.agents_outs(r));
                 }
+                // Nothing runs here, and a request is with the dot: that is what "how's it going" means.
+                Out::Jobs(jobs::Hook::Status) if b.jobs.running() == 0 && b.dot.asked_about(now_ms()) => queue.push_back(Out::Dot(dot::Hook::Status)),
                 Out::Jobs(h) => {
                     eprintln!("robind: jobs {}", match h {
                         jobs::Hook::Status => "status",
@@ -2358,18 +2423,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let r = b.jobs.on_hook(now_ms(), &h);
                     queue.extend(b.jobs_outs(r));
                 }
-                // Region "dot": work handed to the user's dot. Without a dot it is a job here: Codex answers, read only,
-                // as for any request that needs a long job.
+                // Region "dot": work handed to the user's dot.
                 Out::Dot(h) => {
-                    let r = match h {
-                        dot::Hook::Ask { words, rule, .. } => {
-                            eprintln!("robind: dot ask rule={rule}");
-                            b.jobs.heavy(now_ms(), &words, jobs::Kind::Research, "", jobs::Here::Hands { goal: words.clone() })
-                        }
-                        dot::Hook::Cancel => b.jobs.on_hook(now_ms(), &jobs::Hook::Cancel),
-                        dot::Hook::Status => b.jobs.on_hook(now_ms(), &jobs::Hook::Status),
-                    };
-                    queue.extend(b.jobs_outs(r));
+                    let r = b.dot.on_hook(now_ms(), h);
+                    queue.extend(b.dot_outs(r));
                 }
                 // Region "write jobs": a coding job that may change files.
                 Out::WhatNext => {
@@ -2568,6 +2625,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         engine.set_tour(b.teach.touring());
         engine.set_jobs(b.jobs.running() > 0);
         b.jobs.set_lesson(b.teach.active());
+        b.dot.set_free(client.is_some() && !b.teach.active() && b.screen.waiting(now_ms()).is_none_or(|id| b.dot.owns(id)));
         engine.set_last_task_end(b.hands.last_ended_at());
         engine.set_front_app(b.front.as_deref());
         // The history graph is reloaded when a refresh replaced it (its mtime, checked at most once a minute).
@@ -2581,7 +2639,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let alone_at = alone_since.map(|t| t + ALONE_EXIT_MS);
         let strong_idle = b.strong.as_ref().and_then(Pool::idle_deadline);
         let offers_at = b.mem.as_ref().and(b.offers.next_deadline());
-        let deadline = [b.watch_deadline(), engine.next_deadline(), split.deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at, offers_at, b.inbox.next_deadline(), b.ambient.next_deadline(), b.monitor.next_deadline(), b.notify.next_deadline(), b.guide.next_deadline(), b.teach.next_deadline(), b.agents.next_deadline(now_ms()), b.jobs.next_deadline(), b.explain_glance.as_ref().map(|g| g.1)]
+        let deadline = [b.watch_deadline(), engine.next_deadline(), split.deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at, offers_at, b.inbox.next_deadline(), b.ambient.next_deadline(), b.monitor.next_deadline(), b.notify.next_deadline(), b.guide.next_deadline(), b.teach.next_deadline(), b.agents.next_deadline(now_ms()), b.jobs.next_deadline(), b.dot.next_deadline(), b.explain_glance.as_ref().map(|g| g.1)]
             .into_iter()
             .flatten()
             .reduce(f64::min);
@@ -2663,6 +2721,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 b.jobs.set_screen_free(screen.free(now_ms()));
                 let r = b.jobs.tick(now_ms(), busy);
                 outs.extend(b.jobs_outs(r));
+                let r = b.dot.tick(now_ms());
+                outs.extend(b.dot_outs(r));
                 outs.extend(b.watch_tick(now_ms()));
                 // The front window never answered: ask which project.
                 if b.explain_glance.as_ref().is_some_and(|g| now_ms() + 0.5 >= g.1) {
@@ -2683,6 +2743,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             outs.extend(b.hands.on_disconnect(now_ms()));
                             let r = b.teach.on_disconnect(now_ms());
                             outs.extend(teach_outs(&mut b, r, &dg));
+                            let r = b.dot.on_disconnect(now_ms());
+                            outs.extend(b.dot_outs(r));
                             flush(outs, &None, &mut audit, &mut b, &dg);
                         } else {
                             eprintln!("robind: connection {id}");
@@ -2727,6 +2789,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             outs.extend(b.hands.on_disconnect(now_ms()));
                             let r = b.teach.on_disconnect(now_ms());
                             outs.extend(teach_outs(&mut b, r, &dg));
+                            let r = b.dot.on_disconnect(now_ms());
+                            outs.extend(b.dot_outs(r));
                             flush(outs, &None, &mut audit, &mut b, &dg);
                         }
                     }
@@ -2942,6 +3006,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         outs.extend(teach_outs(&mut b, t, &dg));
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
+                    Ev::DotCopied(reference, ok, page) => {
+                        let r = b.dot.on_copied(now_ms(), &reference, ok, page);
+                        let outs = b.dot_outs(r);
+                        flush(outs, &client, &mut audit, &mut b, &dg);
+                    }
                     Ev::JobSteps(id, n) => b.jobs.progress(&id, n),
                     Ev::CodemapDone(id, res) => {
                         b.job_runs.retain(|(j, _)| *j != id);
@@ -3112,7 +3181,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             Incoming::Bar { .. } => vec![],
                             Incoming::Task { .. } => vec![],
                             // Region "dot".
-                            Incoming::DotDrafted { .. } => vec![],
+                            Incoming::DotDrafted { reference, ok, code } => {
+                                let r = b.dot.on_drafted(now, &reference, ok, code.as_deref());
+                                b.dot_outs(r)
+                            }
                             // Region "words".
                             Incoming::Listen { .. } => vec![],
                             // Nothing takes typed words yet, and the bar must not wait for an answer.
@@ -3161,6 +3233,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                             outs.push(Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: !done }));
                                         }
                                         outs
+                                    }
+                                    // Region "dot".
+                                    _ if b.dot.owns(&id) => {
+                                        let r = b.dot.on_choice(now, &id, ok, option, why.as_deref());
+                                        b.dot_outs(r)
                                     }
                                     _ if b.jobs.owns(&id) => {
                                         let r = b.jobs.on_choice(now, &id, ok, option);

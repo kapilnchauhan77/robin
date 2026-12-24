@@ -693,6 +693,7 @@ mod home {
         }
         program(&dir.join("security"), &format!("echo {}", "0123456789abcdef".repeat(4)));
         program(&dir.join("codex"), FAKE_CODEX);
+        program(&dir.join("pbcopy"), &format!("cat > '{}'", dir.join("copied").display()));
         let app = dir.join("Library/Application Support/Robin");
         std::fs::create_dir_all(&app).unwrap();
         let (sock, audit, out, err) = (app.join("s"), dir.join("audit.jsonl"), dir.join("out"), dir.join("err"));
@@ -705,6 +706,7 @@ mod home {
             .env("ROBIN_CLAUDE", dir.join("no-claude"))
             .env("ROBIN_CODEX", dir.join("codex"))
             .env("ROBIN_SECURITY", dir.join("security"))
+            .env("ROBIN_PBCOPY", dir.join("pbcopy"))
             .env("ROBIN_LOOK_SPARES", "0")
             .stdout(std::fs::File::create(&out).unwrap())
             .stderr(std::fs::File::create(&err).unwrap())
@@ -888,5 +890,70 @@ mod home {
         for (file, text) in [("stdout", out), ("stderr", err), ("audit", audit)] {
             assert!(!text.contains(MARK), "{file}: {text}");
         }
+    }
+
+    /// A request in the outbox, as robind writes it.
+    fn outbox(words: &str) -> String {
+        serde_json::json!({"ref": "R-7K2Q", "words": words, "channel": "link", "rule": 1, "state": "waiting_for_ok", "t_created": now_ms(), "t_sent": null}).to_string()
+    }
+
+    /// Clicks the button with this label.
+    fn click(s: &mut UnixStream, card: &serde_json::Value, label: &str) {
+        let i = card["options"].as_array().unwrap().iter().position(|o| o == label).unwrap_or_else(|| panic!("no {label}: {card}"));
+        send(s, serde_json::json!({"type":"choice","id":card["id"],"ok":true,"option":i}));
+    }
+
+    #[test]
+    fn a_request_for_the_dot_opens_one_link_also_when_robind_dies_after_it() {
+        const FILE: &str = "Robin/outbox/R-7K2Q.json";
+        let mut h = start(&[(FILE, &outbox("book a table for four"))]);
+        let card = next(&mut h.s, "choice_card", 8000).expect("it waited for an answer before the restart");
+        assert!(card["text"].as_str().unwrap().contains("book a table for four") && card["click_only"] == true, "{card}");
+        click(&mut h.s, &card, "Open in ChatGPT");
+        let draft = next(&mut h.s, "dot_draft", 5000).unwrap();
+        assert_eq!(draft, serde_json::json!({"type": "dot_draft", "ref": "R-7K2Q", "text": "book a table for four\n\nReply in this thread. [R-7K2Q]"}));
+        h.d.child.kill().unwrap();
+        let left = std::fs::read_to_string(h.d.dir.join(FILE)).unwrap();
+
+        let mut h = start(&[(FILE, &left)]);
+        let card = next(&mut h.s, "choice_card", 8000).unwrap();
+        assert_eq!(card["text"], "I\u{2019}m not sure ChatGPT opened.");
+        assert!(next(&mut h.s, "dot_draft", 2000).is_none(), "no second link");
+        // The answer of the first one was only late.
+        send(&mut h.s, serde_json::json!({"type":"dot_drafted","ref":"R-7K2Q","ok":true}));
+        let card = next(&mut h.s, "choice_card", 5000).unwrap();
+        click(&mut h.s, &card, "It\u{2019}s there");
+        assert_eq!(next(&mut h.s, "settings_set", 5000).unwrap()["key"], "dot_confirmed");
+        assert!(!std::fs::read_to_string(h.d.dir.join(FILE)).unwrap().contains("table"), "the words left the disk");
+    }
+
+    #[test]
+    fn no_word_for_the_dot_reaches_a_log_the_audit_file_or_an_address() {
+        const MARK: &str = "zebrafinch";
+        let mut h = start(&[("Robin/outbox/R-7K2Q.json", &outbox(&format!("book {MARK} for four")))]);
+        let card = next(&mut h.s, "choice_card", 8000).unwrap();
+        click(&mut h.s, &card, "Open in ChatGPT");
+        next(&mut h.s, "dot_draft", 5000).unwrap();
+        send(&mut h.s, serde_json::json!({"type":"dot_drafted","ref":"R-7K2Q","ok":false,"code":"no_app"}));
+        let open = next(&mut h.s, "action", 5000).expect("the page to paste into");
+        assert!(open.to_string().contains("https://chatgpt.com/dots\""), "{open}");
+        assert_eq!(std::fs::read_to_string(h.d.dir.join("copied")).unwrap(), format!("book {MARK} for four\n\nReply in this thread. [R-7K2Q]"));
+        let card = next(&mut h.s, "choice_card", 5000).unwrap();
+        // Codex takes it from here.
+        click(&mut h.s, &card, "Ask Codex");
+        let started = next(&mut h.s, "choice_card", 15_000).expect("the job says that it started");
+        assert!(started["text"].as_str().unwrap().contains("It can read and answer. It can\u{2019}t send or book anything."), "{started}");
+        // This Codex always fails. The card with its error stays until the user closes it.
+        let error = next(&mut h.s, "choice_card", 15_000).expect("what went wrong");
+        send(&mut h.s, serde_json::json!({"type":"choice","id":error["id"],"ok":false}));
+        let kept = next(&mut h.s, "choice_card", 15_000).expect("a card about the failed run");
+        assert_eq!((kept["text"].as_str(), &kept["options"]), (Some("Codex gave no answer. I kept your request."), &serde_json::json!(["Try again", "Copy text"])));
+        // SAFETY: the pid is this test's own child, not yet waited for.
+        unsafe { libc::kill(h.d.child.id() as i32, libc::SIGTERM) };
+        h.d.child.wait().unwrap();
+        for p in [&h.out, &h.err, &h.audit] {
+            assert!(!std::fs::read_to_string(p).unwrap().contains(MARK), "{}", p.display());
+        }
+        assert!(std::fs::read_to_string(&h.audit).unwrap().contains("R-7K2Q"), "the records name the request");
     }
 }

@@ -60,3 +60,6 @@ ts	id	event	commit	hash	note	result
 2026-12-24T18:03:40Z	return-on-card	run	8b7d039	6114858d3021e73a	exit 0, 172.9 s	holds
 2026-12-24T18:18:42Z	return-on-card	mutate	8b7d039	6114858d3021e73a	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/return-on-card.txt	killed 2 of 2
 2026-12-24T18:18:51Z	card-and-esc	sync	8b7d039	50d827836e1e95b0	Return needs the keyboard on the card, which return-on-card checks. The choice panel leaves the screen at once so the keyboard goes back. Answer card, Esc and ink did not change	holds
+2026-12-24T18:24:13Z	screen-blocks	add	3ec67ae	cbb62198a98fe65e	What ambient, monitor and a lesson read on the screen reaches a model only inside a block whose tag has a random word	unchecked
+2026-12-24T18:30:30Z	screen-blocks	mutate	3ec67ae	cbb62198a98fe65e	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/screen-blocks.txt	killed 3 of 3
+2026-12-24T18:30:31Z	screen-blocks	run	3ec67ae	cbb62198a98fe65e	exit 0, 102.4 s	holds

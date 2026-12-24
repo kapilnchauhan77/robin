@@ -68,6 +68,12 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
         next()
     }
 
+    /// The user closed answer `id`: neither it nor the news of a job that it started is said any more.
+    func close(answer id: String) {
+        close("an.\(id)")
+        close("jb.\(id)")
+    }
+
     /// The user closed what `id` says: it stops at once, or is never said. The others are still said in full.
     func close(_ id: String) {
         closed.insert(id)

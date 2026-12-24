@@ -74,7 +74,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
             self.daemon.send(["type": "user_input", "kind": "esc", "t": nowMs()])
         }
         ink.onAnswerClosed = { [weak self] id in
-            self?.voice.close("an.\(id)")
+            self?.voice.close(answer: id)
             self?.daemon.send(["type": "card_closed", "id": id])
         }
         presence.onScreensChanged = { [weak self] in self?.choice.relayout() }

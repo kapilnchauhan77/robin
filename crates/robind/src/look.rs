@@ -824,7 +824,7 @@ pub struct Look {
     /// An answer card went out since the engine last asked (it opens a conversation; an error card does not).
     answered: bool,
     /// See [`Look::take_heavy`].
-    heavy: Option<(String, String, crate::jobs::Kind, String)>,
+    heavy: Option<(String, String, crate::jobs::Kind, crate::jobs::Here)>,
     /// `rules.md` and `me.md` (P6), the front app, and a dropped subject for the next question.
     rules: Arc<Rules>,
     me: Arc<Me>,
@@ -1115,7 +1115,8 @@ impl Look {
                     }
                 }
                 if let Some((why, kind)) = a.heavy {
-                    self.heavy = Some((r.asked.clone().unwrap_or_else(|| r.question.clone()), why, kind, a.say.clone()));
+                    let here = crate::jobs::Here::Look { id: r.id.clone(), say: a.say.clone() };
+                    self.heavy = Some((r.asked.clone().unwrap_or_else(|| r.question.clone()), why, kind, here));
                 }
                 r.say = Some(a.say);
             }
@@ -1262,7 +1263,7 @@ impl Look {
     /// A confirmed question is running: its answer is not on screen yet.
     /// An answer card went out since the last call.
     /// A question the model said needs a job: the question, why, the kind and the short answer it gave.
-    pub fn take_heavy(&mut self) -> Option<(String, String, crate::jobs::Kind, String)> {
+    pub fn take_heavy(&mut self) -> Option<(String, String, crate::jobs::Kind, crate::jobs::Here)> {
         self.heavy.take()
     }
 
@@ -1483,8 +1484,9 @@ mod tests {
         assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::AnswerCard { text, .. } if text == "It is a Rust daemon.")));
         // Said aloud as an answer (`an.`), without the word "Robin".
         assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Speak { id, text } if id.starts_with("an.") && text == "It is a Rust daemon.")), "{o:?}");
-        let (q, why, kind, say) = l.take_heavy().unwrap();
-        assert_eq!((why.as_str(), kind, say.as_str()), ("needs the whole repository", crate::jobs::Kind::Codemap, "It is a Rust daemon."));
+        let (q, why, kind, here) = l.take_heavy().unwrap();
+        assert_eq!((why.as_str(), kind), ("needs the whole repository", crate::jobs::Kind::Codemap));
+        assert_eq!(here, crate::jobs::Here::Look { id, say: "It is a Rust daemon.".into() });
         assert!(q.contains("codebase"));
         assert_eq!(l.take_heavy(), None);
         assert_eq!(parse_answer(r#"{"say":"x","heavy":{"kind":"handoff"}}"#, 1.0, 1.0).unwrap().heavy, Some(("it needs a deeper look".into(), crate::jobs::Kind::Research)));

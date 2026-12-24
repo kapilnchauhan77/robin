@@ -363,6 +363,15 @@ struct AppTests {
         v.close("an.l4")
         await soon("robind hears that it was not said") { w.spoke.last == "an.l4 false" }
         check(synth.saying == nil, "Esc just before its first sound stops it too")
+        v.speak(id: "an.l5", text: "Five")
+        v.speak(id: "jb.l5", text: "Job of five")
+        await soon("an answer that starts a job is said") { synth.saying == "Five" }
+        v.close(answer: "l5")
+        v.close(answer: "l6")
+        v.speak(id: "jb.l6", text: "Job of six")
+        v.speak(id: "an.l7", text: "Seven")
+        await soon("Esc on an answer keeps the news of its job unsaid, waiting or still to come") { synth.saying == "Seven" }
+        check(w.spoke.contains("jb.l5 false"), "robind hears that the news was not said")
         v.newDaemon()
         v.speak(id: "an.l1", text: "New")
         await soon("a new robind's first answer is said") { synth.saying == "New" }

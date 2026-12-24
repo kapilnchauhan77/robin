@@ -28,6 +28,7 @@ struct Tests {
         settingsFileTests()
         settingsTests()
         growingAnswer()
+        jobOfAnAnswer()
         growingCardStaysInPlace()
         print(failed == 0 ? "ok" : "\(failed) failed")
         exit(failed == 0 ? 0 : 1)
@@ -58,21 +59,32 @@ struct Tests {
 
     static func growingAnswer() {
         var a = GrowingAnswer()
-        check(a.more("l1", "It") && a.more("l1", "It is") && a.end("l1", "It is."), "the text grows and its card ends it")
-        check(!a.more("l1", "It is"), "text after its card is dropped")
-        check(a.more("l2", "It"), "the next question starts fresh")
+        check(a.more("l1") && a.more("l1") && a.end("l1", "It is.") == "It is.", "the text grows and its card ends it")
+        check(!a.more("l1"), "text after its card is dropped")
+        check(a.more("l2"), "the next question starts fresh")
         check(a.closeByUser(ink: nil) == ["l2"], "Esc closes the text that grows")
-        check(!a.more("l2", "It is") && !a.end("l2", "It is."), "text the user closed does not come back, nor its card")
-        check(a.end(nil, "Done.") && a.closeByUser(ink: nil).isEmpty, "Esc on another card closes no answer")
-        check(a.more("l3", "It"), "the next question still shows")
+        check(!a.more("l2") && a.end("l2", "It is.") == nil, "text the user closed does not come back, nor its card")
+        check(a.end(nil, "Done.") == "Done." && a.closeByUser(ink: nil).isEmpty, "Esc on another card closes no answer")
+        check(a.more("l3"), "the next question still shows")
         a.close()
-        check(!a.more("l3", "It is") && a.end("l3", "It is."), "a cleared text does not grow on, and its card shows")
-        check(a.closeByUser(ink: nil) == ["l3"] && !a.end("l3", "It is."), "Esc closes the whole answer too")
-        check(a.more("l4", "It") && a.end(nil, "Italy won.") && !a.more("l4", "It is"), "another card is not overwritten by more text")
-        check(a.closeByUser(ink: nil).isEmpty && a.end("l4", "It is."), "and Esc on it leaves the answer that is still coming")
-        check(a.end(nil, "It is.\n\nI started a job.") && a.closeByUser(ink: nil) == ["l4"], "a job's card that shows the answer again is that answer")
-        check(a.end("l5", "It is.") && a.end(nil, "Lunch at noon.") && a.closeByUser(ink: nil).isEmpty, "Esc on a card that covered the answer does not close it")
-        check(a.closeByUser(ink: "l6") == ["l6"] && !a.more("l6", "It") && !a.end("l6", "It is."), "Esc on an answer's marks closes the text to come")
+        check(!a.more("l3") && a.end("l3", "It is.") != nil, "a cleared text does not grow on, and its card shows")
+        check(a.closeByUser(ink: nil) == ["l3"] && a.end("l3", "It is.") == nil, "Esc closes the whole answer too")
+        check(a.more("l4") && a.end(nil, "Done.") != nil && !a.more("l4"), "another card is not overwritten by more text")
+        check(a.closeByUser(ink: nil).isEmpty && a.end("l4", "It is.") != nil, "and Esc on it leaves the answer that is still coming")
+        check(a.end(nil, "Which project?") != nil && a.closeByUser(ink: nil) == ["l4"], "Esc on a card that covers the answer closes the answer")
+        check(a.closeByUser(ink: "l6") == ["l6"] && !a.more("l6") && a.end("l6", "It is.") == nil, "Esc on an answer's marks closes the text to come")
+    }
+
+    static func jobOfAnAnswer() {
+        let answer = "It is.\n\nIt has parts.", both = answer + "\n\nI started a job."
+        var a = GrowingAnswer()
+        check(a.end("l1", answer) != nil && a.end("l1", both) == both, "a job's card shows the answer again")
+        check(a.closeByUser(ink: nil) == ["l1"], "and Esc on it closes the answer")
+        check(a.end("l2", answer) != nil && a.closeByUser(ink: nil) == ["l2"] && a.end("l2", both) == "I started a job.", "a closed answer does not come back with its job")
+        check(a.closeByUser(ink: nil).isEmpty, "the news of the job is not the answer")
+        check(a.more("l3") && a.closeByUser(ink: nil) == ["l3"] && a.end("l3", answer) == nil, "closed while it grew, no paragraph of it shows")
+        check(a.end("l3", both) == "I started a job.", "nor does it come back with its job")
+        check(a.end("l4", answer) != nil && a.end("l3", both) != nil && a.closeByUser(ink: nil) == ["l4"], "Esc then closes the newer answer under it")
     }
 
     /// A panel that is laid out but never comes on the screen.

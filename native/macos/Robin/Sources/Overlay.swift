@@ -66,14 +66,15 @@ struct GrowingAnswer {
     /// The answer whose text came last, and whether more of it may still show.
     private var id: String?
     private var open = false
-    /// The answer that Esc closes, and its text so far.
-    private var shown: (id: String, text: String)?
-    private var closed: Set<String> = []
+    /// The answer that Esc closes, and its text once that is whole.
+    private var shown: (id: String, whole: String?)?
+    /// What the user closed, by id: the whole text, or nil while only a part of it came.
+    private var closed: [String: String?] = [:]
 
     /// More of answer `id` came. False: another card, a clear or the user took it down, so it must not come back.
-    mutating func more(_ id: String, _ text: String) -> Bool {
-        if id != self.id { self.id = id; open = !closed.contains(id) }
-        if open { shown = (id, text) }
+    mutating func more(_ id: String) -> Bool {
+        if id != self.id { self.id = id; open = closed[id] == nil }
+        if open { shown = (id, nil) }
         return open
     }
 
@@ -86,22 +87,30 @@ struct GrowingAnswer {
     /// Esc. `ink`: the id of the marks that are up, which belong to an answer too. Returns what the user closed.
     mutating func closeByUser(ink: String?) -> [String] {
         let ids = Set([shown?.id, ink].compactMap { $0 })
-        closed.formUnion(ids)
+        for id in ids where closed[id] == nil { closed.updateValue(id == shown?.id ? shown?.whole : nil, forKey: id) }
         close()
         return ids.sorted()
     }
 
-    /// A whole card came, with the id of its answer. False: the user closed that answer, so its card stays away. A card
-    /// without an id is another one, unless it begins with the answer: a job that an answer started shows it again.
-    mutating func end(_ id: String?, _ text: String) -> Bool {
-        if let id {
-            if closed.contains(id) { return false }
+    /// A whole card came, with the id of its answer. Returns what to show of it. nil: nothing, the user closed that
+    /// answer. A job that an answer started comes as the answer and the news of the job: of a closed one only the news.
+    /// A card without an id covers the answer, which Esc still closes, unless its text is still arriving.
+    mutating func end(_ id: String?, _ text: String) -> String? {
+        var text = text
+        if let id, let seen = closed[id] {
+            guard let seen, text.hasPrefix(seen + "\n\n") else {
+                closed.updateValue(text, forKey: id)
+                return nil
+            }
+            text = String(text.dropFirst(seen.count + 2))
+        } else if let id {
             shown = (id, text)
-        } else if let s = shown, open || !text.hasPrefix(s.text) {
-            shown = nil
+            open = false
+            return text
         }
+        if open { shown = nil }
         open = false
-        return true
+        return text
     }
 }
 
@@ -222,14 +231,14 @@ final class InkOverlay {
     /// `id`: the question that this card answers.
     func showCard(_ text: String, ttlMs: Double, error: Bool, id: String? = nil) {
         if !card.isShowing { answer.close() }
-        guard answer.end(id, text) else { log("card \(id ?? "") dropped (closed by the user)"); return }
+        guard let text = answer.end(id, text) else { log("card \(id ?? "") dropped (closed by the user)"); return }
         card.show(text, ttlMs: ttlMs, error: error, ends: id != nil)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in self?.afterDraw?() }
     }
 
     /// The answer to screen question `id` so far. Empty: it ends without words.
     func growCard(id: String, _ text: String) {
-        guard answer.more(id, text) else { return }
+        guard answer.more(id) else { return }
         if text.isEmpty { answer.close(); card.hide() } else { card.grow(text) }
     }
 

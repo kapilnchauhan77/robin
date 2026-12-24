@@ -91,8 +91,8 @@ pub enum Then {
 pub enum Here {
     /// Run the task in Hands after all, with no heavy offer this time.
     Hands { goal: String },
-    /// Show Look's answer.
-    Look { say: String },
+    /// Show Look's answer `id`.
+    Look { id: String, say: String },
 }
 
 /// Voice: "Robin, how's the job going?", "Robin, cancel the job" (wake word needed, the engine checks).
@@ -375,7 +375,7 @@ pub struct Jobs {
     pending: Option<(Then, f64)>,
     /// Look's short answer to the question whose job is about to start, and when it came: the job's plain start card
     /// takes that answer's place, so it repeats it.
-    answer: Option<(String, f64)>,
+    answer: Option<(String, String, f64)>,
     /// "The code map is ready. Start now?": its card and what to run.
     ready: Option<(String, Then)>,
     /// The cancel card: its id and the jobs it offers, in option order.
@@ -522,9 +522,14 @@ impl Jobs {
     }
 
     fn speak(&mut self, out: &mut Vec<JOut>, text: &str) {
+        self.speak_as(out, None, text);
+    }
+
+    fn speak_as(&mut self, out: &mut Vec<JOut>, id: Option<String>, text: &str) {
         if self.voice && !self.eval && !self.lesson {
             self.next += 1;
-            out.push(JOut::Send(Outgoing::Speak { id: format!("jb.s{}", self.next), text: speech_text(text) }));
+            let id = id.unwrap_or_else(|| format!("jb.s{}", self.next));
+            out.push(JOut::Send(Outgoing::Speak { id, text: speech_text(text) }));
         }
     }
 
@@ -533,7 +538,9 @@ impl Jobs {
     #[allow(clippy::too_many_arguments)]
     pub fn start(&mut self, now: f64, id: &str, kind: Kind, label: &str, files: u32, then: Then, key: Option<String>) -> Vec<JOut> {
         let mut out = vec![];
-        let answer = self.answer.take().filter(|a| now - a.1 < ANSWER_KEEP_MS);
+        let answer = self.answer.take().filter(|a| now - a.2 < ANSWER_KEEP_MS);
+        // With the answer's id: Esc on that answer ends this too.
+        let speech = answer.as_ref().map(|a| format!("jb.{}", a.0));
         if let Some(why) = self.refuse(kind, key.as_deref()) {
             if !self.eval {
                 out.push(JOut::Send(Outgoing::Card { text: why, ttl_ms: CARD_TTL_MS, error: true }));
@@ -555,15 +562,16 @@ impl Jobs {
             out.push(JOut::Send(Outgoing::LessonCard { id: cid, text: text.clone(), yes: "Cancel job".into(), no: "OK".into(), ttl_ms: STATUS_TTL_MS, keys: false, input: false, options: vec![] }));
         } else {
             // A choice card would replace the card or answer on screen: a plain card instead.
-            let mut card = format!("{text} Say \u{201c}Robin, cancel the job\u{201d} to stop it.");
-            let mut ttl_ms = CARD_TTL_MS;
-            if let Some((say, _)) = answer {
-                card = format!("{say}\n\n{card}");
-                ttl_ms = crate::look::card_ttl(&card);
-            }
-            out.push(JOut::Send(Outgoing::Card { text: card, ttl_ms, error: false }));
+            let card = format!("{text} Say \u{201c}Robin, cancel the job\u{201d} to stop it.");
+            out.push(JOut::Send(match answer {
+                Some((id, say, _)) => {
+                    let text = format!("{say}\n\n{card}");
+                    Outgoing::AnswerCard { id, ttl_ms: crate::look::card_ttl(&text), text, error: false }
+                }
+                None => Outgoing::Card { text: card, ttl_ms: CARD_TTL_MS, error: false },
+            }));
         }
-        self.speak(&mut out, &text);
+        self.speak_as(&mut out, speech, &text);
         out.push(JOut::Audit(json!({"t": now, "kind": "jobs", "event": "start", "job": id, "job_kind": kind.as_str(), "eta_ms": eta.round(), "running": self.jobs.len()})));
         out
     }
@@ -749,7 +757,7 @@ impl Jobs {
             return self.offer(now, goal, kind, why, here);
         }
         self.answer = match here {
-            Here::Look { say } if !say.is_empty() => Some((say, now)),
+            Here::Look { id, say } if !say.is_empty() => Some((id, say, now)),
             _ => None,
         };
         vec![JOut::StartHeavy { goal: goal.to_string(), kind }, JOut::Audit(json!({"t": now, "kind": "jobs", "event": "auto_start", "job_kind": kind.as_str()}))]
@@ -871,7 +879,7 @@ mod tests {
     fn cards(o: &[JOut]) -> Vec<String> {
         o.iter()
             .filter_map(|x| match x {
-                JOut::Send(Outgoing::Card { text, .. } | Outgoing::AmbientCard { text, .. } | Outgoing::LessonCard { text, .. }) => Some(text.clone()),
+                JOut::Send(Outgoing::Card { text, .. } | Outgoing::AnswerCard { text, .. } | Outgoing::AmbientCard { text, .. } | Outgoing::LessonCard { text, .. }) => Some(text.clone()),
                 _ => None,
             })
             .collect()
@@ -1132,7 +1140,7 @@ mod tests {
         let ask = |id: &str| Outgoing::LessonCard { id: id.into(), text: "?".into(), yes: String::new(), no: "Cancel".into(), ttl_ms: 1000, keys: false, input: false, options: vec![] };
         let mut j = Jobs::new(None);
         j.start(0.0, "cm1", Kind::Codemap, "reading robin", 0, tour(), None);
-        let offer = card_id(&j.offer(0.0, "g", Kind::Research, "", Here::Look { say: "x".into() }));
+        let offer = card_id(&j.offer(0.0, "g", Kind::Research, "", Here::Look { id: "l1".into(), say: "x".into() }));
         j.start(0.0, "cm2", Kind::Codemap, "reading robin", 0, tour(), None);
         j.finish(1.0, "cm2", true, None, true);
         let ready = card_id(&j.tick(2.0, false));
@@ -1153,13 +1161,16 @@ mod tests {
 
     #[test]
     fn a_job_started_by_an_answer_keeps_the_answer_on_its_card() {
-        let look = || Here::Look { say: "It is a Rust daemon.".into() };
+        let look = || Here::Look { id: "l1".into(), say: "It is a Rust daemon.".into() };
         let mut j = Jobs::new(None);
         j.set_screen_free(false);
         j.heavy(0.0, "what does this do", Kind::Research, "", look());
         let o = j.start(500.0, "r1", Kind::Research, "researching it", 0, Then::Agents, None);
         assert!(cards(&o)[0].starts_with("It is a Rust daemon.\n\nThis needs a deeper look"), "{o:?}");
         assert!(!spoken(&o)[0].contains("daemon"), "Look says it itself");
+        // Esc on the answer ends the card and the speech with its id.
+        assert!(o.iter().any(|x| matches!(x, JOut::Send(Outgoing::AnswerCard { id, .. }) if id == "l1")), "{o:?}");
+        assert!(o.iter().any(|x| matches!(x, JOut::Send(Outgoing::Speak { id, .. }) if id == "jb.l1")), "{o:?}");
         // Never on another job's card.
         let o = j.start(600.0, "r2", Kind::Research, "researching more", 0, Then::Agents, None);
         assert!(!cards(&o)[0].contains("daemon"), "{o:?}");
@@ -1263,9 +1274,9 @@ mod tests {
         assert!(o.iter().any(|x| matches!(x, JOut::Send(Outgoing::LessonCard { keys: false, options, no, .. }) if options == &["Start job", "Do it here"] && no == "Cancel")));
         let id = card_id(&o);
         assert_eq!(j.on_choice(1.0, &id, true, Some(0))[0], JOut::StartHeavy { goal: "compare all the vector databases".into(), kind: Kind::Research });
-        let o = j.offer(2.0, "g", Kind::Research, "", Here::Look { say: "It is X.".into() });
-        assert_eq!(j.on_choice(3.0, &card_id(&o), true, Some(1))[0], JOut::DoHere(Here::Look { say: "It is X.".into() }));
-        let o = j.offer(4.0, "g", Kind::Research, "", Here::Look { say: "x".into() });
+        let o = j.offer(2.0, "g", Kind::Research, "", Here::Look { id: "l1".into(), say: "It is X.".into() });
+        assert_eq!(j.on_choice(3.0, &card_id(&o), true, Some(1))[0], JOut::DoHere(Here::Look { id: "l1".into(), say: "It is X.".into() }));
+        let o = j.offer(4.0, "g", Kind::Research, "", Here::Look { id: "l1".into(), say: "x".into() });
         assert!(!j.on_choice(5.0, &card_id(&o), false, None).iter().any(|x| matches!(x, JOut::StartHeavy { .. } | JOut::DoHere(_))));
     }
 
@@ -1304,6 +1315,6 @@ mod tests {
         assert!(cards(&j.start(0.0, "cm1", Kind::Codemap, "x", 0, tour(), None)).is_empty());
         assert_eq!(j.running(), 0);
         assert!(j.on_hook(0.0, &Hook::Status).is_empty());
-        assert!(j.offer(0.0, "g", Kind::Research, "", Here::Look { say: "x".into() }).is_empty());
+        assert!(j.offer(0.0, "g", Kind::Research, "", Here::Look { id: "l1".into(), say: "x".into() }).is_empty());
     }
 }

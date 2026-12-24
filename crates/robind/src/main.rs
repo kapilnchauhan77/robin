@@ -847,7 +847,7 @@ impl Brains {
                     self.hands.set_no_heavy();
                     res.push(Out::Hands(hands::Hook::Start { utt: 0, goal, speech_end: None, trust: Default::default() }));
                 }
-                JOut::DoHere(jobs::Here::Look { say }) => {
+                JOut::DoHere(jobs::Here::Look { say, .. }) => {
                     if !say.is_empty() {
                         res.push(Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&say), text: say, error: false }));
                     }
@@ -2020,8 +2020,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     if v["kind"] == "look" {
-                        if let Some((q, why, kind, say)) = b.look.take_heavy() {
-                            let r = b.jobs.heavy(now_ms(), &q, kind, &why, jobs::Here::Look { say });
+                        if let Some((q, why, kind, here)) = b.look.take_heavy() {
+                            let r = b.jobs.heavy(now_ms(), &q, kind, &why, here);
                             queue.extend(b.jobs_outs(r));
                         }
                     }

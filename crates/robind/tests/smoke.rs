@@ -44,6 +44,8 @@ fn robind(dir: &Path) -> Command {
         // The fake Claude only: no Codex app-server in tests.
         .env("ROBIN_BRAIN", "claude")
         .env("ROBIN_CLAUDE", Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_claude.py"))
+        // An open settings window asks both how they are signed in: never the user's own codex.
+        .env("ROBIN_CODEX", dir.join("codex"))
         .env("ROBIN_LOOK_SPARES", "0")
         .stderr(std::process::Stdio::null());
     c
@@ -199,8 +201,8 @@ fn an_open_settings_window_hears_of_a_change_until_it_closes() {
     send(&mut s, serde_json::json!({"type":"settings_watch","id":1,"on":true}));
     assert_eq!(next(&mut s, "settings_state", 2000).unwrap()["reply_to"], 1);
     std::fs::write(d.dir.join("settings.json"), "{\"ambient_help\": true}").unwrap();
-    let m = next(&mut s, "settings_state", 5000).expect("told of an edit by hand");
-    assert_eq!((&m["reply_to"], &m["settings"]["ambient_help"]["value"]), (&serde_json::Value::Null, &true.into()));
+    let m = state_when(&mut s, "an edit by hand is in use", |m| m["settings"]["ambient_help"]["value"] == true);
+    assert_eq!(m["reply_to"], serde_json::Value::Null);
     send(&mut s, serde_json::json!({"type":"settings_watch","id":2,"on":false}));
     std::thread::sleep(Duration::from_millis(100));
     std::fs::write(d.dir.join("settings.json"), "{}").unwrap();
@@ -255,4 +257,429 @@ fn robin_quiet_mutes_answers_and_stays_after_a_restart_once_the_app_wrote_it() {
     d.child = run(&d.dir);
     let mut s = connect(&sock);
     assert!(!answer_is_spoken(&mut s, 1), "still muted after a restart");
+}
+
+/// The next `settings_state` that `want` holds for: an open settings window gets each change within a second.
+fn state_when(s: &mut UnixStream, what: &str, want: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
+    let until = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < until {
+        match next(s, "settings_state", 1000) {
+            Some(m) if want(&m) => return m,
+            _ => {}
+        }
+    }
+    panic!("no settings_state where {what}");
+}
+
+/// The answer to request `id`: its `ok` and `code`.
+fn done(s: &mut UnixStream, id: i64) -> (bool, Option<String>) {
+    let m = next(s, "settings_done", 20_000).expect("an answer");
+    assert_eq!(m["id"], id, "{m}");
+    (m["ok"].as_bool().unwrap(), m["code"].as_str().map(String::from))
+}
+
+fn code(c: &str) -> (bool, Option<String>) {
+    (false, Some(c.into()))
+}
+
+const DONE: (bool, Option<String>) = (true, None);
+
+/// The `kind: settings` records of the audit file, as event and result.
+fn settings_audit(audit: &Path) -> Vec<(String, bool)> {
+    std::fs::read_to_string(audit)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|v| v["kind"] == "settings")
+        .map(|v| {
+            assert_eq!(v.as_object().unwrap().len(), 4, "only t, kind, event and ok: {v}");
+            (v["event"].as_str().unwrap().into(), v["ok"].as_bool().unwrap())
+        })
+        .collect()
+}
+
+fn program(path: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A codex whose sign-in works once the file `finish` is there. Until then a child does the waiting, as in the real one,
+/// and the file `pids` has both process ids.
+const FAKE_CODEX: &str = r#"case "$*" in
+"login status") if [ -e "$HOME/account" ]; then echo "Logged in using ChatGPT" >&2; else echo "Not logged in" >&2; exit 1; fi ;;
+login) if [ -e "$HOME/finish" ]; then touch "$HOME/account"; exit 0; fi
+  sleep 300 & echo $$ $! > "$HOME/pids.tmp"; mv "$HOME/pids.tmp" "$HOME/pids"; wait ;;
+*) exit 9 ;;
+esac"#;
+
+/// The process ids of the fake sign-in that runs. They are read once.
+fn pids(dir: &Path) -> Vec<i32> {
+    let until = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < until {
+        if let Ok(t) = std::fs::read_to_string(dir.join("pids")) {
+            std::fs::remove_file(dir.join("pids")).unwrap();
+            return t.split_whitespace().map(|p| p.parse().unwrap()).collect();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("the sign-in did not start");
+}
+
+fn up(pid: i32) -> bool {
+    // SAFETY: signal 0 only asks whether the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+fn gone(pids: &[i32]) -> bool {
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until {
+        if !pids.iter().any(|p| up(*p)) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+#[test]
+fn an_open_settings_window_hears_how_each_ai_is_signed_in() {
+    let dir = temp_dir();
+    program(&dir.join("codex"), "echo 'Logged in using an API key - sk-xx***xx' >&2");
+    program(&dir.join("claude"), r#"echo '{"loggedIn": false, "authMethod": "none"}'; exit 1"#);
+    let child = robind(&dir).env("ROBIN_CLAUDE", dir.join("claude")).arg("--audit").arg(dir.join("audit.jsonl")).spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    let ai = |m: &serde_json::Value| (m["ai"]["codex"]["state"].clone(), m["ai"]["claude"]["state"].clone());
+    let checking = ("checking".into(), "checking".into());
+    assert_eq!(ai(&next(&mut s, "settings_state", 2000).unwrap()), checking);
+    send(&mut s, serde_json::json!({"type":"settings_watch","id":1,"on":true}));
+    assert_eq!(ai(&next(&mut s, "settings_state", 2000).unwrap()), checking, "the answer does not wait for the checks");
+    let known = ("api_key".into(), "signed_out".into());
+    state_when(&mut s, "both checks answered", |m| ai(m) == known);
+    // A window that opens again shows what is known, not `checking`.
+    send(&mut s, serde_json::json!({"type":"settings_watch","id":2,"on":true}));
+    assert_eq!(ai(&next(&mut s, "settings_state", 2000).unwrap()), known);
+}
+
+#[test]
+fn a_sign_in_ends_with_its_child_on_cancel_and_when_the_app_goes() {
+    let dir = temp_dir();
+    program(&dir.join("codex"), FAKE_CODEX);
+    let audit = dir.join("audit.jsonl");
+    let child = robind(&dir).arg("--audit").arg(&audit).spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    let codex = |m: &serde_json::Value, state: &str| m["ai"]["codex"]["state"] == state;
+    send(&mut s, serde_json::json!({"type":"settings_watch","id":1,"on":true}));
+    state_when(&mut s, "Codex is signed out", |m| codex(m, "signed_out"));
+
+    send(&mut s, serde_json::json!({"type":"ai_sign_in","id":2,"ai":"codex"}));
+    let kids = pids(&d.dir);
+    assert!(kids.len() == 2 && kids.iter().all(|k| up(*k)));
+    state_when(&mut s, "the sign-in runs", |m| codex(m, "signing_in"));
+    send(&mut s, serde_json::json!({"type":"ai_sign_in","id":3,"ai":"claude"}));
+    assert_eq!(done(&mut s, 3), code("busy"));
+    send(&mut s, serde_json::json!({"type":"ai_sign_in_cancel","id":4}));
+    assert_eq!(done(&mut s, 4), DONE);
+    assert_eq!(done(&mut s, 2), code("cancelled"));
+    assert!(gone(&kids), "still runs after Cancel");
+    state_when(&mut s, "Codex is signed out again", |m| codex(m, "signed_out"));
+
+    send(&mut s, serde_json::json!({"type":"ai_sign_in","id":5,"ai":"codex"}));
+    let kids = pids(&d.dir);
+    drop(s);
+    assert!(gone(&kids), "still runs without the app");
+
+    let mut s = connect(&d.dir.join("r.sock"));
+    // The lost one is over once its check answered. Its answer never reaches the new connection.
+    let until = Instant::now() + Duration::from_secs(20);
+    while settings_audit(&audit).len() < 3 {
+        assert!(Instant::now() < until, "the lost sign-in never ended");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    send(&mut s, serde_json::json!({"type":"ai_sign_in_cancel","id":6}));
+    assert_eq!(done(&mut s, 6), DONE, "also when nothing runs");
+    std::fs::write(d.dir.join("finish"), "").unwrap();
+    send(&mut s, serde_json::json!({"type":"ai_sign_in","id":7,"ai":"codex"}));
+    assert_eq!(done(&mut s, 7), DONE);
+    send(&mut s, serde_json::json!({"type":"settings_watch","id":8,"on":true}));
+    assert!(codex(&next(&mut s, "settings_state", 2000).unwrap(), "ready"));
+    let want = [false, false, false, true].map(|ok| ("sign_in".to_string(), ok));
+    assert_eq!(settings_audit(&audit), want, "busy, cancelled, lost, signed in");
+}
+
+/// A codex that has an account once `~/.codex/auth.json` is there, which works when the file says "new". Its app-server
+/// looks in its own CODEX_HOME, so only through Robin's link.
+const CODEX_WITH_SERVER: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+own = os.path.join(os.environ["HOME"], ".codex", "auth.json")
+args = " ".join(sys.argv[1:])
+if args == "login status":
+    print("Logged in using ChatGPT" if os.path.exists(own) else "Not logged in", file=sys.stderr)
+elif args == "login":
+    os.makedirs(os.path.dirname(own), exist_ok=True)
+    with open(own + ".new", "w") as f:
+        f.write("new")
+    os.replace(own + ".new", own)
+elif args == "app-server":
+    for line in sys.stdin:
+        m = json.loads(line)
+        if "id" not in m:
+            continue
+        link = os.path.join(os.environ["CODEX_HOME"], "auth.json")
+        works = os.path.exists(link) and open(link).read() == "new"
+        account = {"account": {"type": "chatgpt"} if works else None}
+        print(json.dumps({"id": m["id"], "result": account if m["method"] == "account/read" else {}}), flush=True)
+"#;
+
+/// Starts robind on that codex, signed out, runs `sign_in` and waits for Codex to be ready without a question asked.
+/// `old`: there is an account already, which no longer works.
+fn codex_is_ready_after(old: bool, sign_in: impl FnOnce(&mut UnixStream, &Path)) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir();
+    if old {
+        std::fs::create_dir(dir.join(".codex")).unwrap();
+        std::fs::write(dir.join(".codex/auth.json"), "old").unwrap();
+    }
+    std::fs::write(dir.join("codex"), CODEX_WITH_SERVER).unwrap();
+    std::fs::set_permissions(dir.join("codex"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let child = robind(&dir).env("ROBIN_BRAIN", "codex").env_remove("CODEX_HOME").arg("--audit").arg(dir.join("audit.jsonl")).spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    let codex = |m: &serde_json::Value, state: &str| m["ai"]["codex"]["state"] == state;
+    send(&mut s, serde_json::json!({"type":"settings_watch","id":1,"on":true}));
+    state_when(&mut s, "Codex is signed out", |m| codex(m, "signed_out"));
+    sign_in(&mut s, &d.dir);
+    state_when(&mut s, "Codex is ready", |m| codex(m, "ready"));
+}
+
+#[test]
+fn after_a_sign_in_codex_answers_at_once() {
+    codex_is_ready_after(true, |s, _| {
+        send(s, serde_json::json!({"type":"ai_sign_in","id":2,"ai":"codex"}));
+        assert_eq!(done(s, 2), DONE);
+    });
+}
+
+#[test]
+fn a_sign_in_in_terminal_counts_once_the_window_asks_again() {
+    codex_is_ready_after(false, |s, dir| {
+        assert!(Command::new(dir.join("codex")).arg("login").env("HOME", dir).status().unwrap().success());
+        // The window uses a check of the last ten seconds.
+        std::thread::sleep(Duration::from_millis(10_100));
+        send(s, serde_json::json!({"type":"settings_watch","id":2,"on":true}));
+    });
+}
+
+#[test]
+fn a_run_without_the_users_stores_says_so() {
+    let (_d, mut s, audit) = start();
+    send(&mut s, serde_json::json!({"type":"people_list","id":1}));
+    assert_eq!(next(&mut s, "people_names", 2000).unwrap(), serde_json::json!({"type":"people_names","id":1,"names":[],"more":0}));
+    send(&mut s, serde_json::json!({"type":"people_forget","id":2,"name":"Jonas Berg"}));
+    assert_eq!(done(&mut s, 2), code("off"));
+    send(&mut s, serde_json::json!({"type":"people_clear","id":3}));
+    assert_eq!(done(&mut s, 3), code("off"));
+    send(&mut s, serde_json::json!({"type":"activity_erase","id":4}));
+    assert_eq!(done(&mut s, 4), code("off"));
+    send(&mut s, serde_json::json!({"type":"ai_sign_in","id":5,"ai":"codex"}));
+    assert_eq!(done(&mut s, 5), code("not_installed"));
+    let want = ["people_forget", "people_clear", "activity_erase", "sign_in"].map(|e| (e.to_string(), false));
+    assert_eq!(settings_audit(&audit), want);
+}
+
+// robind on its default socket under a made-up home: only there it opens connectors, names and memory. A fake answers
+// for the Keychain, which only a debug build takes (`memory::run_security`).
+#[cfg(debug_assertions)]
+mod home {
+    use super::*;
+
+    struct Home {
+        d: Daemon,
+        s: UnixStream,
+        audit: PathBuf,
+        out: PathBuf,
+        err: PathBuf,
+    }
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// A new home with `files` in it, and robind on it.
+    fn start(files: &[(&str, &str)]) -> Home {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        // Under /tmp: a socket path has room for 103 bytes, and the usual temporary folder takes half of them.
+        let dir = PathBuf::from(format!("/tmp/rb{}.{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, text) in files {
+            write(&dir.join(name), text);
+        }
+        program(&dir.join("security"), &format!("echo {}", "0123456789abcdef".repeat(4)));
+        program(&dir.join("codex"), FAKE_CODEX);
+        let app = dir.join("Library/Application Support/Robin");
+        std::fs::create_dir_all(&app).unwrap();
+        let (sock, audit, out, err) = (app.join("s"), dir.join("audit.jsonl"), dir.join("out"), dir.join("err"));
+        // Not `robind(&dir)`: its socket argument stands already.
+        let child = Command::new(env!("CARGO_BIN_EXE_robind"))
+            .arg("--socket").arg(&sock).arg("--audit").arg(&audit)
+            .env("HOME", &dir)
+            .env_remove("ROBIN_SETTINGS")
+            .env("ROBIN_BRAIN", "claude")
+            .env("ROBIN_CLAUDE", dir.join("no-claude"))
+            .env("ROBIN_CODEX", dir.join("codex"))
+            .env("ROBIN_SECURITY", dir.join("security"))
+            .env("ROBIN_LOOK_SPARES", "0")
+            .stdout(std::fs::File::create(&out).unwrap())
+            .stderr(std::fs::File::create(&err).unwrap())
+            .spawn()
+            .unwrap();
+        let d = Daemon { child, dir };
+        let s = connect(&sock);
+        Home { d, s, audit, out, err }
+    }
+
+    fn seen(names: &[&str]) -> String {
+        names.iter().enumerate().map(|(i, n)| serde_json::json!({"t": 1000 + i, "name": n, "kind": "person", "app": "Slack"}).to_string() + "\n").collect()
+    }
+
+    fn state(s: &mut UnixStream, id: i64) -> serde_json::Value {
+        send(s, serde_json::json!({"type":"settings_reload","id":id}));
+        let m = next(s, "settings_state", 5000).unwrap();
+        if m["reply_to"] == id { m } else { next(s, "settings_state", 5000).unwrap() }
+    }
+
+    fn names(s: &mut UnixStream, id: i64) -> (Vec<String>, i64) {
+        send(s, serde_json::json!({"type":"people_list","id":id}));
+        let m = next(s, "people_names", 5000).unwrap();
+        assert_eq!(m["id"], id);
+        (m["names"].as_array().unwrap().iter().map(|n| n.as_str().unwrap().into()).collect(), m["more"].as_i64().unwrap())
+    }
+
+    #[test]
+    fn people_are_listed_forgotten_and_cleared() {
+        // Mira was seen in two apps and is one person.
+        let rows = seen(&["Mira Holt", "Jonas Berg", "Ada Quill"]) + &seen(&["Mira Holt"]).replace("Slack", "Messages");
+        let mut h = start(&[("Robin/history/interactions.jsonl", &rows)]);
+        let (s, history) = (&mut h.s, h.d.dir.join("Robin/history"));
+        assert_eq!(state(s, 1)["people"], serde_json::json!({"state": "on", "count": 3}));
+        assert_eq!(names(s, 2), (vec!["Ada Quill".into(), "Jonas Berg".into(), "Mira Holt".into()], 0));
+
+        send(s, serde_json::json!({"type":"people_forget","id":3,"name":"Nobody Here"}));
+        assert_eq!(done(s, 3), code("not_found"));
+        send(s, serde_json::json!({"type":"people_forget","id":4,"name":"Jonas Berg"}));
+        assert_eq!(done(s, 4), DONE);
+        assert_eq!(names(s, 5).0, ["Ada Quill", "Mira Holt"]);
+        let forgotten = std::fs::read_to_string(history.join("forgotten.json")).unwrap();
+        assert_eq!(forgotten, "[\"jonas berg\"]");
+        assert!(!std::fs::read_to_string(history.join("interactions.jsonl")).unwrap().contains("Jonas"));
+
+        send(s, serde_json::json!({"type":"people_clear","id":6}));
+        assert_eq!(done(s, 6), DONE);
+        assert_eq!(names(s, 7), (vec![], 0));
+        assert_eq!(state(s, 8)["people"]["count"], 0);
+        assert_eq!(std::fs::read_to_string(history.join("forgotten.json")).unwrap(), forgotten, "a cleared name can return");
+
+        // Nobody is forgotten while the list of forgotten names cannot be read.
+        std::fs::write(history.join("forgotten.json"), "[\"jonas berg\",").unwrap();
+        send(s, serde_json::json!({"type":"people_forget","id":9,"name":"Mira Holt"}));
+        assert_eq!(done(s, 9), code("io"));
+        let got: Vec<_> = settings_audit(&h.audit).into_iter().filter(|(e, _)| e != "reload").collect();
+        assert_eq!(got, [("people_forget", false), ("people_forget", true), ("people_clear", true), ("people_forget", false)].map(|(e, ok)| (e.to_string(), ok)));
+    }
+
+    #[test]
+    fn a_long_list_of_people_says_how_many_it_left_out() {
+        let many: Vec<String> = (0..503).map(|i| format!("Person {i:03}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let mut h = start(&[("Robin/history/interactions.jsonl", &seen(&many))]);
+        let (list, more) = names(&mut h.s, 1);
+        assert_eq!((list.len(), list.last().map(String::as_str), more), (500, Some("Person 499"), 3));
+    }
+
+    #[test]
+    fn connectors_show_their_tools_and_activity_can_be_erased() {
+        let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_mcp.py");
+        let config = serde_json::json!({"mcpServers": {
+            "notes": {"command": "/usr/bin/env", "args": ["python3", fake]},
+            "broken": {"command": "/no/such/program"},
+            "web": {"url": "https://example.com"},
+        }});
+        let mut h = start(&[("Robin/mcp.json", &config.to_string()), ("Robin/rules.md", "## When\n- when I open Calendar, mute Slack\n")]);
+        let s = &mut h.s;
+        let first = state(s, 1);
+        assert_eq!(first["connectors"]["skipped"], 1);
+        assert_eq!(first["connectors"]["servers"], serde_json::json!([
+            {"name": "broken", "state": "not_started", "tools": 0}, {"name": "notes", "state": "not_started", "tools": 0}]));
+        assert_eq!(first["activity"], serde_json::json!({"state": "on", "app_switches": 0, "facts": 0, "lesson_concepts": 0}));
+
+        send(s, serde_json::json!({"type":"settings_watch","id":2,"on":true}));
+        // Ambient help asks the connectors for their tools.
+        send(s, serde_json::json!({"type":"ambient","on":true}));
+        let known = serde_json::json!([{"name": "broken", "state": "failed", "tools": 0}, {"name": "notes", "state": "ok", "tools": 5}]);
+        state_when(s, "the connectors were asked", |m| m["connectors"]["servers"] == known);
+
+        send(s, serde_json::json!({"type":"front_app","name":"Notes","bundle_id":"com.example.notes"}));
+        send(s, serde_json::json!({"type":"front_app","name":"Calendar","bundle_id":"com.example.calendar"}));
+        let card = next(s, "choice_card", 5000).expect("the rule's card")["id"].clone();
+        // The timeline has the rule's own row too, which is no switch.
+        state_when(s, "two switches are kept", |m| m["activity"]["app_switches"] == 2);
+        send(s, serde_json::json!({"type":"activity_erase","id":3}));
+        assert_eq!(next(s, "dismiss_choice", 2000).unwrap()["id"], card);
+        assert_eq!(done(s, 3), DONE);
+        state_when(s, "nothing is kept", |m| m["activity"]["app_switches"] == 0);
+        assert_eq!(settings_audit(&h.audit).last(), Some(&("activity_erase".to_string(), true)));
+    }
+
+    #[test]
+    fn nothing_the_user_wrote_reaches_a_log_or_the_audit_file() {
+        const MARK: &str = "zebrafinch";
+        let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_mcp.py");
+        let config = serde_json::json!({"mcpServers": {"notes": {"command": "/usr/bin/env", "args": ["python3", fake], "env": {"TOKEN": MARK}}}});
+        let name = format!("{MARK} Holt");
+        let settings = format!(r#"{{"ambient_help": "{MARK}", "{MARK}": "{MARK}", "speak_answers": false}}"#);
+        let mut h = start(&[
+            ("Robin/settings.json", &settings),
+            ("Robin/rules.md", &format!("## Never\n- send {MARK} in `{MARK}`\n\n## Quiet hours\n- {MARK}\n")),
+            ("Robin/me.md", &format!("I am {MARK}.\n")),
+            ("Robin/mcp.json", &config.to_string()),
+            ("Robin/history/interactions.jsonl", &seen(&[&name, "Mira Holt"])),
+        ]);
+        program(&h.d.dir.join("codex"), &format!("echo {MARK}; echo {MARK} >&2"));
+        let s = &mut h.s;
+        send(s, serde_json::json!({"type":"settings_watch","id":1,"on":true}));
+        let m = state_when(s, "the check answered", |m| m["ai"]["codex"]["state"] == "unknown");
+        assert!(m["settings"]["speak_answers"]["value"] == false && m["rules"]["never"].to_string().contains(MARK), "the files are read: {m}");
+        send(s, serde_json::json!({"type":"ambient","on":true}));
+        state_when(s, "the connector runs", |m| m["connectors"]["servers"][0]["state"] == "ok");
+        send(s, serde_json::json!({"type":"rule_check","id":2,"text":format!("send {MARK}")}));
+        next(s, "rule_checked", 2000).unwrap();
+        assert_eq!(names(s, 3).0.len(), 2);
+        send(s, serde_json::json!({"type":"ai_sign_in","id":4,"ai":"codex"}));
+        assert_eq!(done(s, 4), code("not_signed_in"));
+        send(s, serde_json::json!({"type":"people_forget","id":5,"name":name}));
+        assert_eq!(done(s, 5), DONE);
+        send(s, serde_json::json!({"type":"people_forget","id":6,"name":MARK}));
+        assert_eq!(done(s, 6), code("not_found"));
+        // A file that breaks says so in the log.
+        for f in ["settings.json", "mcp.json"] {
+            std::fs::write(h.d.dir.join("Robin").join(f), format!("{{\"{MARK}\": ")).unwrap();
+        }
+        state(s, 7);
+        send(s, serde_json::json!({"type":"people_clear","id":8}));
+        assert_eq!(done(s, 8), DONE);
+        // Shut down as launchd does: what is said on the way out counts too.
+        // SAFETY: the pid is this test's own child, not yet waited for.
+        unsafe { libc::kill(h.d.child.id() as i32, libc::SIGTERM) };
+        h.d.child.wait().unwrap();
+
+        let read = |p: &Path| String::from_utf8_lossy(&std::fs::read(p).unwrap()).to_lowercase();
+        let (out, err, audit) = (read(&h.out), read(&h.err), read(&h.audit));
+        assert!(err.contains("sign-in codex ended") && audit.contains("people_forget"), "both are written: {err}");
+        for (file, text) in [("stdout", out), ("stderr", err), ("audit", audit)] {
+            assert!(!text.contains(MARK), "{file}: {text}");
+        }
+    }
 }

@@ -2,9 +2,10 @@
 //!
 //! Both run the AI's own program. What it prints may name an account, so it is read for a few fixed words and dropped:
 //! never logged, never passed on.
-use crate::agents::{Agent, Group};
+use crate::agents::Group;
+use crate::settings::{Ai, AiStatus};
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::{Child, Command};
@@ -18,8 +19,6 @@ pub const SIGN_IN_LIMIT: Duration = Duration::from_secs(300);
 /// What Robin knows about an AI's account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Account {
-    /// The check has not answered yet. [`check`] never returns it.
-    Checking,
     SignedIn,
     SignedOut,
     /// Signed in with an API key, which Robin does not use.
@@ -29,11 +28,33 @@ pub enum Account {
     Unknown,
 }
 
+impl From<Account> for AiStatus {
+    fn from(a: Account) -> AiStatus {
+        match a {
+            Account::SignedIn => AiStatus::Ready,
+            Account::SignedOut => AiStatus::SignedOut,
+            Account::ApiKey => AiStatus::ApiKey,
+            Account::NotInstalled => AiStatus::NotInstalled,
+            Account::Unknown => AiStatus::Unknown,
+        }
+    }
+}
+
 /// What the AI's program gets from robind: its own environment, with this PATH and without `remove`.
 #[derive(Debug, Clone, Default)]
 pub struct RunEnv {
     pub path: OsString,
     pub remove: Vec<String>,
+}
+
+/// The AI's own program as robind finds it, and what it gets.
+pub fn program(ai: Ai) -> (Option<PathBuf>, RunEnv) {
+    let (program, env): (_, fn(&Path) -> RunEnv) = match ai {
+        Ai::Codex => (crate::codex::find_codex(), crate::codex::account_env),
+        Ai::Claude => (crate::brain::find_claude(), crate::brain::account_env),
+    };
+    let env = program.as_deref().map(env).unwrap_or_default();
+    (program, env)
 }
 
 /// The program in its own process group (both are often a wrapper whose child does the work), with nothing to read.
@@ -51,15 +72,15 @@ fn group(child: &Child) -> Group {
 }
 
 /// Asks the AI's own program whether it is signed in. `program` is None when it is not installed.
-pub async fn check(ai: Agent, program: Option<&Path>, env: &RunEnv) -> Account {
+pub async fn check(ai: Ai, program: Option<&Path>, env: &RunEnv) -> Account {
     check_within(ai, program, env, CHECK_LIMIT).await
 }
 
-async fn check_within(ai: Agent, program: Option<&Path>, env: &RunEnv, limit: Duration) -> Account {
+async fn check_within(ai: Ai, program: Option<&Path>, env: &RunEnv, limit: Duration) -> Account {
     let Some(program) = program else { return Account::NotInstalled };
     let args: &[&str] = match ai {
-        Agent::Codex => &["login", "status"],
-        Agent::Claude => &["auth", "status", "--json"],
+        Ai::Codex => &["login", "status"],
+        Ai::Claude => &["auth", "status", "--json"],
     };
     let child = match command(program, args, env).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
         Ok(c) => c,
@@ -75,8 +96,8 @@ async fn check_within(ai: Agent, program: Option<&Path>, env: &RunEnv, limit: Du
     kill.0 = None;
     match ai {
         // Codex answers on stderr.
-        Agent::Codex => codex_account(&format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))),
-        Agent::Claude => claude_account(&String::from_utf8_lossy(&out.stdout)),
+        Ai::Codex => codex_account(&format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))),
+        Ai::Claude => claude_account(&String::from_utf8_lossy(&out.stdout)),
     }
 }
 
@@ -136,10 +157,10 @@ pub struct SignIn {
 
 impl SignIn {
     /// Starts it. The program opens the browser itself. The error is a `settings_done.code`.
-    pub fn start(ai: Agent, program: Option<&Path>, env: &RunEnv) -> Result<SignIn, &'static str> {
+    pub fn start(ai: Ai, program: Option<&Path>, env: &RunEnv) -> Result<SignIn, &'static str> {
         let args: &[&str] = match ai {
-            Agent::Codex => &["login"],
-            Agent::Claude => &["auth", "login"],
+            Ai::Codex => &["login"],
+            Ai::Claude => &["auth", "login"],
         };
         let program = program.ok_or("not_installed")?;
         let child = command(program, args, env).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|_| "not_installed")?;
@@ -179,7 +200,6 @@ impl SignIn {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
 
     /// A fake program that runs `script`, in a folder of its own that is also the whole PATH it gets.
     fn fake(name: &str, script: &str) -> (tempfile::TempDir, PathBuf, RunEnv) {
@@ -192,8 +212,8 @@ mod tests {
     }
 
     /// The limit is not under test here, and a busy Mac may start a shell slowly.
-    async fn asked(ai: Agent, script: &str) -> Account {
-        let (_d, p, env) = fake(ai.as_str(), script);
+    async fn asked(ai: Ai, script: &str) -> Account {
+        let (_d, p, env) = fake(ai.name(), script);
         check_within(ai, Some(&p), &env, Duration::from_secs(60)).await
     }
 
@@ -210,7 +230,7 @@ mod tests {
             ("Error checking login status: no such file", 1, Account::Unknown),
             ("", 0, Account::Unknown),
         ] {
-            assert_eq!(asked(Agent::Codex, &says(text, code)).await, want, "{text}");
+            assert_eq!(asked(Ai::Codex, &says(text, code)).await, want, "{text}");
         }
     }
 
@@ -227,17 +247,17 @@ mod tests {
             (r#"{"loggedIn": true}"#, 0, Account::Unknown),
             ("Logged in", 0, Account::Unknown),
         ] {
-            assert_eq!(asked(Agent::Claude, &says(text, code)).await, want, "{text}");
+            assert_eq!(asked(Ai::Claude, &says(text, code)).await, want, "{text}");
         }
     }
 
     #[tokio::test]
     async fn a_program_that_is_not_there_is_not_installed() {
         let (d, _, env) = fake("codex", "");
-        assert_eq!(check(Agent::Codex, None, &env).await, Account::NotInstalled);
-        assert_eq!(check(Agent::Claude, Some(&d.path().join("claude")), &env).await, Account::NotInstalled);
-        assert_eq!(SignIn::start(Agent::Codex, None, &env).err(), Some("not_installed"));
-        assert_eq!(SignIn::start(Agent::Claude, Some(&d.path().join("claude")), &env).err(), Some("not_installed"));
+        assert_eq!(check(Ai::Codex, None, &env).await, Account::NotInstalled);
+        assert_eq!(check(Ai::Claude, Some(&d.path().join("claude")), &env).await, Account::NotInstalled);
+        assert_eq!(SignIn::start(Ai::Codex, None, &env).err(), Some("not_installed"));
+        assert_eq!(SignIn::start(Ai::Claude, Some(&d.path().join("claude")), &env).err(), Some("not_installed"));
     }
 
     #[tokio::test]
@@ -247,11 +267,11 @@ mod tests {
         std::fs::write(d.path().join("answer"), "#!/bin/sh\necho 'Logged in using ChatGPT'\n").unwrap();
         std::fs::set_permissions(d.path().join("answer"), std::fs::Permissions::from_mode(0o755)).unwrap();
         let limit = Duration::from_secs(60);
-        assert_eq!(check_within(Agent::Codex, Some(&p), &env, limit).await, Account::Unknown, "HOME is still set");
+        assert_eq!(check_within(Ai::Codex, Some(&p), &env, limit).await, Account::Unknown, "HOME is still set");
         env.remove = vec!["HOME".into()];
-        assert_eq!(check_within(Agent::Codex, Some(&p), &env, limit).await, Account::SignedIn);
+        assert_eq!(check_within(Ai::Codex, Some(&p), &env, limit).await, Account::SignedIn);
         env.path = "/usr/bin:/bin".into();
-        assert_eq!(check_within(Agent::Codex, Some(&p), &env, limit).await, Account::Unknown, "answer is not on this PATH");
+        assert_eq!(check_within(Ai::Codex, Some(&p), &env, limit).await, Account::Unknown, "answer is not on this PATH");
     }
 
     /// A program whose child does the work, as the real ones, and that says both process ids in the file `pids`.
@@ -285,7 +305,7 @@ mod tests {
     async fn a_check_with_no_answer_ends_with_its_child_after_five_seconds() {
         let (d, p, env) = fake("claude", WITH_CHILD);
         let kids = tokio::select! {
-            a = check_within(Agent::Claude, Some(&p), &env, Duration::from_secs(3600)) => panic!("answered: {a:?}"),
+            a = check_within(Ai::Claude, Some(&p), &env, Duration::from_secs(3600)) => panic!("answered: {a:?}"),
             k = pids(d.path()) => k,
         };
         assert_eq!(kids.len(), 2);
@@ -293,14 +313,14 @@ mod tests {
         // Paused time jumps to the limit as soon as only the limit is left to wait for.
         tokio::time::pause();
         let t = Instant::now();
-        assert_eq!(check(Agent::Claude, Some(&p), &env).await, Account::Unknown);
+        assert_eq!(check(Ai::Claude, Some(&p), &env).await, Account::Unknown);
         assert_eq!(t.elapsed().as_secs(), 5);
     }
 
     #[tokio::test]
     async fn cancel_ends_the_sign_in_and_its_child() {
         let (d, p, env) = fake("codex", &format!("[ \"$*\" = login ] || exit 9\n{WITH_CHILD}"));
-        let mut s = SignIn::start(Agent::Codex, Some(&p), &env).unwrap();
+        let mut s = SignIn::start(Ai::Codex, Some(&p), &env).unwrap();
         // The main loop drops a wait whenever something else happens, and waits again.
         let kids = tokio::select! {
             e = s.wait() => panic!("ended: {e:?}"),
@@ -317,7 +337,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_the_handle_ends_the_sign_in_and_its_child() {
         let (d, p, env) = fake("claude", &format!("[ \"$*\" = 'auth login' ] || exit 9\n{WITH_CHILD}"));
-        let s = SignIn::start(Agent::Claude, Some(&p), &env).unwrap();
+        let s = SignIn::start(Ai::Claude, Some(&p), &env).unwrap();
         let kids = pids(d.path()).await;
         assert!(kids.len() == 2 && kids.iter().all(|k| up(*k)));
         drop(s);
@@ -327,9 +347,9 @@ mod tests {
     #[tokio::test]
     async fn a_sign_in_ends_by_itself_or_after_three_hundred_seconds() {
         let (_d, p, env) = fake("codex", "exit 1");
-        assert_eq!(SignIn::start(Agent::Codex, Some(&p), &env).unwrap().wait().await, End::Finished);
+        assert_eq!(SignIn::start(Ai::Codex, Some(&p), &env).unwrap().wait().await, End::Finished);
         let (d, p, env) = fake("codex", WITH_CHILD);
-        let mut s = SignIn::start(Agent::Codex, Some(&p), &env).unwrap();
+        let mut s = SignIn::start(Ai::Codex, Some(&p), &env).unwrap();
         let kids = pids(d.path()).await;
         tokio::time::pause();
         let t = Instant::now();

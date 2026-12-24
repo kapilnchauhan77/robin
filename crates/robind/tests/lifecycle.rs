@@ -57,6 +57,7 @@ fn start(d: PathBuf, delay: f64) -> Daemon {
         // An empty home: the user's own rules, notes and settings stay out of it.
         .env("HOME", &d)
         .env("ROBIN_CLAUDE", fake)
+        .env("ROBIN_CODEX", d.join("no-codex"))
         // The fake Claude only: no Codex app-server in tests.
         .env("ROBIN_BRAIN", "claude")
         .env("FAKE_LOG", d.join("fake.log"))

@@ -41,21 +41,15 @@ pub struct ServerSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct McpConfig {
     pub servers: BTreeMap<String, ServerSpec>,
-    /// Entries left out because they have no `command`.
-    pub skipped: usize,
 }
 
 impl McpConfig {
     pub fn parse(text: &str) -> Result<McpConfig, String> {
         let v: Value = serde_json::from_str(text).map_err(|_| "config_json".to_string())?;
         let mut servers = BTreeMap::new();
-        let mut skipped = 0;
         if let Some(map) = v.get("mcpServers").and_then(|m| m.as_object()) {
             for (name, s) in map {
-                let Some(command) = s.get("command").and_then(|c| c.as_str()) else {
-                    skipped += 1;
-                    continue;
-                };
+                let Some(command) = s.get("command").and_then(|c| c.as_str()) else { continue };
                 let args = s.get("args").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
                 let env = s
                     .get("env")
@@ -65,7 +59,7 @@ impl McpConfig {
                 servers.insert(name.clone(), ServerSpec { command: command.to_string(), args, env });
             }
         }
-        Ok(McpConfig { servers, skipped })
+        Ok(McpConfig { servers })
     }
 
     /// A missing file is an empty config. A file that is not valid JSON is an error.
@@ -362,9 +356,6 @@ pub struct Hub {
     slots: Arc<BTreeMap<String, Mutex<Slot>>>,
     /// Each server as [`Hub::states`] last read it, for while its slot is locked.
     seen: Arc<std::sync::Mutex<BTreeMap<String, (ServerRun, usize)>>>,
-    /// Why the file could not be used, and its entries without a `command`.
-    file_error: Option<String>,
-    skipped: usize,
     call_timeout: Duration,
     idle_stop: Duration,
 }
@@ -376,26 +367,11 @@ impl Hub {
 
     pub fn with_timings(config: McpConfig, call_timeout: Duration, idle_stop: Duration) -> Hub {
         let slots = config.servers.into_iter().map(|(n, spec)| (n, Mutex::new(Slot { spec, conn: None, starts: 0, tools: None, list_failed: None, start_failed: false }))).collect();
-        Hub { slots: Arc::new(slots), seen: Arc::default(), file_error: None, skipped: config.skipped, call_timeout, idle_stop }
+        Hub { slots: Arc::new(slots), seen: Arc::default(), call_timeout, idle_stop }
     }
 
     pub fn from_file(path: &Path) -> Result<Hub, String> {
         Ok(Hub::new(McpConfig::load(path)?))
-    }
-
-    /// Like [`Self::from_file`], but a file that cannot be used gives a hub without servers that knows why.
-    pub fn open(path: &Path) -> Hub {
-        Hub::from_file(path).unwrap_or_else(|e| Hub { file_error: Some(e), ..Hub::new(McpConfig::default()) })
-    }
-
-    /// Why `mcp.json` could not be used: "config_json" (not JSON) or "config_read".
-    pub fn file_error(&self) -> Option<&str> {
-        self.file_error.as_deref()
-    }
-
-    /// How many entries of `mcp.json` have no `command`.
-    pub fn skipped(&self) -> usize {
-        self.skipped
     }
 
     /// Every server and what it did so far. Starts nothing and waits for nothing: a server that is busy, for example
@@ -725,7 +701,7 @@ mod tests {
         }
         let mut servers = BTreeMap::new();
         servers.insert("fake".to_string(), ServerSpec { command: "python3".into(), args: vec![script.into()], env });
-        McpConfig { servers, skipped: 0 }
+        McpConfig { servers }
     }
 
     fn starts(p: &Path) -> usize {
@@ -871,7 +847,7 @@ mod tests {
     async fn a_server_that_will_not_start_is_an_error_not_a_hang() {
         let mut servers = BTreeMap::new();
         servers.insert("ghost".to_string(), ServerSpec { command: "/nonexistent/robin-mcp".into(), ..Default::default() });
-        let hub = Hub::new(McpConfig { servers, skipped: 0 });
+        let hub = Hub::new(McpConfig { servers });
         assert_eq!(hub.call("ghost", "x", json!({})).await, Err(McpError::Start));
     }
 
@@ -949,21 +925,6 @@ mod tests {
         hub.call("fake", "echo", json!({"text": "a"})).await.unwrap();
         assert_eq!(hub.states(), vec![state("fake", ServerRun::Ok, n)]);
         hub.shutdown().await;
-    }
-
-    #[test]
-    fn the_hub_knows_what_is_wrong_with_its_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("mcp.json");
-        assert_eq!((Hub::open(&p).file_error(), Hub::open(&p).skipped()), (None, 0), "no file: nothing is wrong");
-        std::fs::write(&p, r#"{"mcpServers": {"a": {"command": "x"}, "b": {"url": "https://example.com"}, "c": {"command": 1}}}"#).unwrap();
-        let hub = Hub::open(&p);
-        assert_eq!((hub.file_error(), hub.skipped(), hub.server_names()), (None, 2, vec!["a".to_string()]));
-        std::fs::write(&p, r#"{"mcpServers": {"a": "#).unwrap();
-        let hub = Hub::open(&p);
-        assert_eq!((hub.file_error(), hub.states()), (Some("config_json"), vec![]));
-        std::fs::write(&p, [0xff, 0xfe]).unwrap();
-        assert_eq!(Hub::open(&p).file_error(), Some("config_read"));
     }
 
     #[tokio::test]

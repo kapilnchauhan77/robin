@@ -10,6 +10,7 @@
 //! The Claude CLI must report `apiKeySource: "none"` (the subscription). Every API-key variable is removed from its env.
 use crate::codex::{self, Codex};
 use crate::settings::Ai;
+use crate::sign_in::RunEnv;
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -278,9 +279,12 @@ impl Brain {
         codex.or_else(|| self.faults.0.borrow().get(ai.name()).map(|f| f.code.clone()))
     }
 
-    /// Forgets that failure, after a sign-in that worked.
-    pub fn clear_fault(&self, ai: Ai) {
+    /// The user signed in to this AI: its last failure is forgotten, and Codex starts again at once.
+    pub fn signed_in(&self, ai: Ai) {
         self.faults.0.borrow_mut().remove(ai.name());
+        if let Some(c) = self.codex.as_ref().filter(|_| ai == Ai::Codex) {
+            c.signed_in();
+        }
     }
 
     fn primary_name(&self) -> &'static str {
@@ -444,6 +448,11 @@ pub(crate) fn claude_path(claude: &Path) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
     let path = std::env::var("PATH").unwrap_or_default();
     format!("{dir}:{path}:{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+}
+
+/// What `claude auth login` and `claude auth status` get: the PATH and the removed variables of every `claude` here.
+pub fn account_env(claude: &Path) -> RunEnv {
+    RunEnv { path: claude_path(claude).into(), remove: STRIP_ENV.iter().map(|k| k.to_string()).collect() }
 }
 
 /// One `claude -p` process.
@@ -838,7 +847,7 @@ mod tests {
         assert_eq!(faults(), (down(), down()));
         s.turn(text("q"), |_| {}).await.unwrap();
         assert_eq!(faults(), (down(), None), "Claude answered");
-        base.clear_fault(Ai::Codex);
+        base.signed_in(Ai::Codex);
         assert_eq!(faults(), (None, None));
     }
 

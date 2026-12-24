@@ -28,8 +28,9 @@ use robind::reach::endpoint::{self, Inbound};
 use robind::reach::Msg;
 use robind::remote::{self, Remote};
 use robind::rules::{self, FileStatus, Live, Me, Rules};
+use robind::sign_in::{self, Account, End, SignIn};
 use robind::settings::{
-    self, Activity, ActivityStatus, Ai, AiStates, AiStatus, Connectors, JobState, MeState, People, PeopleStatus, RulesState, Server, ServerState, Settings, State, Work,
+    self, Activity, ActivityStatus, Ai, AiStates, AiStatus, Connectors, JobState, MeState, People, PeopleStatus, RulesState, Server, Settings, State, Work,
 };
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
@@ -132,6 +133,8 @@ enum Ev {
     Projects(Vec<(PathBuf, bool)>),
     /// settings.json changed on disk.
     Settings,
+    /// A sign-in check answered: which AI, the check's number and what it found.
+    Account(Ai, u32, Account),
 }
 
 /// The code an explain tour is about.
@@ -160,6 +163,52 @@ struct Watch {
 
 /// While the settings window is open, a change reaches it at most this often.
 const WATCH_MS: f64 = 1000.0;
+/// An opened settings window uses a sign-in check that is younger than this. Longer than a check takes
+/// (`sign_in::CHECK_LIMIT`), so two never run at once for it.
+const CHECK_AGAIN_MS: f64 = 10_000.0;
+/// People in one `people_names`.
+const MAX_NAMES: usize = 500;
+
+/// The sign-in checks of one AI: what the newest one said (`Checking` until one answered), how many were started and
+/// when the last one was.
+struct Checked {
+    state: AiStatus,
+    n: u32,
+    at: f64,
+}
+
+impl Default for Checked {
+    fn default() -> Self {
+        Checked { state: AiStatus::Checking, n: 0, at: f64::NEG_INFINITY }
+    }
+}
+
+/// The sign-in that runs, from `ai_sign_in` until the check after it answered.
+struct SigningIn {
+    ai: Ai,
+    /// Whom to answer. None once the connection that asked is gone.
+    reply_to: Option<i64>,
+    run: SignIn,
+    /// How it ended, and the number of the check after it.
+    ended: Option<(End, u32)>,
+}
+
+/// Waits until the program of a sign-in ends. Without one that runs it waits for ever.
+async fn sign_in_end(s: &mut Option<SigningIn>) -> End {
+    match s {
+        Some(s) if s.ended.is_none() => s.run.wait().await,
+        _ => std::future::pending().await,
+    }
+}
+
+fn settings_done(id: i64, code: Option<&'static str>) -> Out {
+    Out::Send(Outgoing::SettingsDone { id, ok: code.is_none(), code })
+}
+
+/// The audit record of one action in the settings window: never a name or a value.
+fn settings_audit(now: f64, event: &str, ok: bool) -> Out {
+    Out::Audit(serde_json::json!({"t": now, "kind": "settings", "event": event, "ok": ok}))
+}
 
 /// The model-backed parts: Look and its pool, Hands and its two tiers (the strong one started on first use),
 /// and what P4 to P6 add around them.
@@ -220,9 +269,9 @@ struct Brains {
     /// mcp.json for the settings window (its entries without a command), and its `rev` when the hub read it.
     connectors: Arc<Live<usize>>,
     connectors_rev: String,
-    /// What the last sign-in check said about each AI. `Checking` until one answered.
-    codex_check: AiStatus,
-    claude_check: AiStatus,
+    codex_check: Checked,
+    claude_check: Checked,
+    sign_in: Option<SigningIn>,
     /// Why there is no `mem`, or `On`.
     activity: ActivityStatus,
     watch: Watch,
@@ -350,11 +399,177 @@ impl Brains {
         let brain = Brain::current();
         let state = |installed: bool, check: AiStatus, ai: Ai| {
             let last = brain.fault(ai).map_or(AiStatus::Ready, |code| AiStatus::of_error(&code));
-            if installed { check.min(last) } else { AiStatus::NotInstalled }
+            if !installed {
+                AiStatus::NotInstalled
+            } else if self.sign_in.as_ref().is_some_and(|s| s.ai == ai) {
+                AiStatus::SigningIn
+            } else {
+                check.min(last)
+            }
         };
-        let codex = state(robind::codex::find_codex().is_some(), self.codex_check, Ai::Codex);
-        let claude = state(robind::brain::find_claude().is_some(), self.claude_check, Ai::Claude);
+        let codex = state(robind::codex::find_codex().is_some(), self.codex_check.state, Ai::Codex);
+        let claude = state(robind::brain::find_claude().is_some(), self.claude_check.state, Ai::Claude);
         AiStates::new(codex, claude, &brain.order())
+    }
+
+    fn checked(&mut self, ai: Ai) -> &mut Checked {
+        match ai {
+            Ai::Codex => &mut self.codex_check,
+            Ai::Claude => &mut self.claude_check,
+        }
+    }
+
+    /// Asks the AI's own program whether it is signed in, beside the loop: the answer is `Ev::Account`. Returns the
+    /// check's number.
+    fn check_account(&mut self, now: f64, ai: Ai) -> u32 {
+        let c = self.checked(ai);
+        c.n += 1;
+        c.at = now;
+        let (n, tx) = (c.n, self.ev_tx.clone());
+        let (program, env) = sign_in::program(ai);
+        tokio::spawn(async move {
+            let _ = tx.send(Ev::Account(ai, n, sign_in::check(ai, program.as_deref(), &env).await));
+        });
+        n
+    }
+
+    /// The settings window opened: how both AIs are signed in, unless that was asked a moment ago.
+    fn check_accounts(&mut self, now: f64) {
+        for ai in [Ai::Codex, Ai::Claude] {
+            if now - self.checked(ai).at >= CHECK_AGAIN_MS {
+                self.check_account(now, ai);
+            }
+        }
+    }
+
+    /// A check answered. The one after a sign-in decides whether that worked, not how the program ended.
+    fn on_account(&mut self, now: f64, ai: Ai, n: u32, account: Account) -> Vec<Out> {
+        let c = self.checked(ai);
+        // An older check that answers late says nothing new.
+        let was = (c.n == n).then(|| std::mem::replace(&mut c.state, account.into()));
+        let ended = self.sign_in.take_if(|s| s.ai == ai && s.ended.is_some_and(|e| e.1 == n));
+        // Also a sign-in outside Robin, in Terminal.
+        if account == Account::SignedIn && (ended.is_some() || matches!(was, Some(AiStatus::SignedOut | AiStatus::ApiKey))) {
+            Brain::current().signed_in(ai);
+        }
+        let Some((s, (end, _))) = ended.and_then(|s| s.ended.map(|e| (s, e))) else { return vec![] };
+        let code = sign_in::done_code(end, account);
+        eprintln!("robind: sign-in {} ended ({})", ai.name(), code.unwrap_or("ok"));
+        let mut outs = vec![settings_audit(now, "sign_in", code.is_none())];
+        outs.extend(s.reply_to.map(|id| settings_done(id, code)));
+        outs
+    }
+
+    fn start_sign_in(&mut self, now: f64, id: i64, ai: Ai) -> Vec<Out> {
+        let (program, env) = sign_in::program(ai);
+        let r = if self.sign_in.is_some() { Err("busy") } else { SignIn::start(ai, program.as_deref(), &env) };
+        match r {
+            Ok(run) => {
+                eprintln!("robind: sign-in {} started", ai.name());
+                self.sign_in = Some(SigningIn { ai, reply_to: Some(id), run, ended: None });
+                vec![]
+            }
+            Err(code) => vec![settings_audit(now, "sign_in", false), settings_done(id, Some(code))],
+        }
+    }
+
+    /// The program of the sign-in ended: now the check decides.
+    fn on_sign_in_end(&mut self, now: f64, end: End) {
+        let Some(ai) = self.sign_in.as_ref().map(|s| s.ai) else { return };
+        let n = self.check_account(now, ai);
+        if let Some(s) = &mut self.sign_in {
+            s.ended = Some((end, n));
+        }
+    }
+
+    /// The app went away: its settings window is closed, and a sign-in nobody waits for ends.
+    fn close_settings(&mut self) {
+        self.watch = Watch::default();
+        if let Some(s) = &mut self.sign_in {
+            s.reply_to = None;
+            s.run.cancel();
+        }
+    }
+
+    /// Forgets the people with these names (normalised) for good, in the names seen on screen and in the history graph.
+    /// False when a file could not be written.
+    fn forget_people(&mut self, now: f64, names: &[String]) -> (bool, Vec<Out>) {
+        let mut outs = vec![];
+        let mut ok = true;
+        if let Some(c) = self.contacts.as_mut() {
+            let removed = c.forget(now, names).unwrap_or_else(|e| {
+                ok = false;
+                eprintln!("robind: contacts forget failed: {}", e.kind());
+                0
+            });
+            outs.push(Out::Audit(serde_json::json!({"t": now, "kind": "contacts_forget", "removed": removed})));
+        }
+        // Also after a failure above: contacts.rs tries its files again by itself.
+        if let Some(h) = self.history.as_mut() {
+            let r = h.forget_people(names, self.contacts.as_mut());
+            if let Err(e) = &r {
+                ok = false;
+                eprintln!("robind: history forget failed: {}", e.kind());
+            }
+            let gone = r.as_ref().map_or(0, |n| *n);
+            outs.push(Out::Audit(serde_json::json!({"t": now, "kind": "history", "event": "forget", "counts": {"entities": gone}, "ms": 0, "ok": r.is_ok()})));
+        }
+        self.names_dirty = true;
+        (ok, outs)
+    }
+
+    /// The names Robin has seen, for the settings window's list.
+    fn people_names(&self, id: i64) -> Out {
+        let mut names = self.contacts.as_ref().map(Contacts::names).unwrap_or_default();
+        let more = names.len().saturating_sub(MAX_NAMES);
+        names.truncate(MAX_NAMES);
+        names.iter_mut().for_each(settings::cut);
+        Out::Send(Outgoing::PeopleNames { id, names, more })
+    }
+
+    /// "Forget Jonas" from that list, without the card of the spoken command: the window asked already.
+    fn people_forget(&mut self, now: f64, id: i64, name: &str) -> Vec<Out> {
+        let mut outs = vec![];
+        let code = match self.contacts.as_ref().map(|c| history::forget_names(self.history.as_ref(), c, name)) {
+            None => Some("off"),
+            Some(Err(code)) => Some(code),
+            Some(Ok(names)) => {
+                let (ok, o) = self.forget_people(now, &names);
+                outs = o;
+                (!ok).then_some("io")
+            }
+        };
+        outs.extend([settings_audit(now, "people_forget", code.is_none()), settings_done(id, code)]);
+        outs
+    }
+
+    fn people_clear(&mut self, now: f64, id: i64) -> Vec<Out> {
+        let code = match self.contacts.as_mut().map(|c| c.clear(now)) {
+            None => Some("off"),
+            Some(Err(e)) => {
+                eprintln!("robind: contacts clear failed: {}", e.kind());
+                Some("io")
+            }
+            Some(Ok(())) => None,
+        };
+        self.names_dirty = true;
+        vec![settings_audit(now, "people_clear", code.is_none()), settings_done(id, code)]
+    }
+
+    fn activity_erase(&mut self, now: f64, id: i64) -> Vec<Out> {
+        let mut outs = vec![];
+        let code = match self.mem.as_mut() {
+            None => Some("off"),
+            Some(m) => {
+                outs = self.offers.end_card(now, m);
+                m.erase().err().map(|_| {
+                    eprintln!("robind: memory erase failed");
+                    "io"
+                })
+            }
+        };
+        outs.extend([settings_audit(now, "activity_erase", code.is_none()), settings_done(id, code)]);
+        outs
     }
 
     /// Everything the settings window shows (docs/PROTOCOL.md).
@@ -362,12 +577,12 @@ impl Brains {
         let (rules, me, s) = (self.rules.get(), self.me.get(), (now / 1000.0) as i64);
         let connectors = self.connectors.state();
         let restart = [("brain", self.applied.brain.value != self.brain), ("connectors", connectors.rev != self.connectors_rev)];
-        let servers = self.hub.as_ref().map(Hub::server_names).unwrap_or_default();
+        let servers = self.hub.as_ref().map(Hub::states).unwrap_or_default();
         let mut jobs: Vec<&jobs::Job> = self.job_runs.iter().chain(&self.agent_runs).filter_map(|(id, _)| self.jobs.get(id)).collect();
         jobs.sort_by(|a, b| a.started.total_cmp(&b.started));
         let people = match &self.contacts {
             None => People { state: PeopleStatus::Off, count: 0 },
-            Some(c) => People { state: if history::read_forgotten(c.dir()).is_ok() { PeopleStatus::On } else { PeopleStatus::Damaged }, count: c.len() },
+            Some(c) => People { state: if history::read_forgotten(c.dir()).is_ok() { PeopleStatus::On } else { PeopleStatus::Damaged }, count: c.count() },
         };
         let counts = self.mem.as_ref().and_then(|m| m.counts().ok());
         State {
@@ -381,7 +596,7 @@ impl Brains {
             connectors: Connectors::new(
                 connectors.state,
                 *self.connectors.get(),
-                servers.into_iter().map(|name| Server { name, state: ServerState::NotStarted, tools: 0 }).collect(),
+                servers.into_iter().map(|s| Server { name: s.name, state: s.state.into(), tools: s.tools }).collect(),
             ),
             rules: RulesState::new(self.rules.state(), &rules, proactive::in_quiet_hours(&rules, s, proactive::local_offset_secs(s))),
             me: MeState::new(self.me.state(), &me),
@@ -392,9 +607,9 @@ impl Brains {
             people,
             activity: Activity {
                 state: self.activity,
-                app_switches: counts.as_ref().map_or(0, |c| c.timeline),
+                app_switches: counts.as_ref().map_or(0, |c| c.app_switches),
                 facts: counts.as_ref().map_or(0, |c| c.facts),
-                lesson_concepts: 0,
+                lesson_concepts: counts.as_ref().map_or(0, |c| c.lesson_concepts),
             },
         }
         .fit(robind::ipc::MAX_FRAME - 64)
@@ -1424,7 +1639,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         jobs: Jobs::new(Some(jobs::history_path(&home_dir()))), job_runs: Vec::new(), recent: codemap::Recent::default(), speech: Default::default(), screen: Default::default(), next_job: 0,
         explain_glance: None, explain_card: None, folders: vec![], eval: eval_mode,
         voice_on: applied.speak_answers.value, settings: settings_live, brain: applied.brain.value, applied, connectors_rev: connectors.state().rev, connectors,
-        codex_check: AiStatus::Checking, claude_check: AiStatus::Checking, activity, watch: Watch::default(),
+        codex_check: Checked::default(), claude_check: Checked::default(), sign_in: None, activity, watch: Watch::default(),
     };
     eprintln!("robind: contacts {}", b.contacts.as_ref().map_or(0, Contacts::len));
     eprintln!("robind: history {}", b.history.as_ref().map_or(0, History::len));
@@ -2267,7 +2482,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         // The history graph is reloaded when a refresh replaced it (its mtime, checked at most once a minute).
         b.history_poll(now_ms(), false);
         if std::mem::take(&mut b.names_dirty) {
-            engine.set_known_names(b.contacts.as_ref().map(Contacts::names).unwrap_or_default());
+            engine.set_known_names(b.contacts.as_ref().map(Contacts::known_names).unwrap_or_default());
             let names = b.history.as_ref().map(History::names).unwrap_or_default();
             eprintln!("robind: history names={}", names.len());
             engine.set_history_names(names);
@@ -2292,6 +2507,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 flush(vec![o], &client, &mut audit, &mut b, &dg);
             }
+            end = sign_in_end(&mut b.sign_in) => b.on_sign_in_end(now_ms(), end),
             _ = tokio::time::sleep(sleep) => {
                 let now = now_ms();
                 if alone_at.is_some_and(|t| now + 0.5 >= t) {
@@ -2385,8 +2601,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         connected = true;
                         app_pid = None;
                         pid_check_at = None;
-                        // Its settings window is closed.
-                        b.watch = Watch::default();
+                        b.close_settings();
                         // A new app numbers its utterances from the start: what the drawing heard so far goes now.
                         let held = split.reset();
                         hear(now_ms(), held, &mut engine, &client, &mut audit, &mut b, &dg);
@@ -2409,7 +2624,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Ev::Closed(id) => {
                         if client.as_ref().is_some_and(|c| c.id == id) {
                             eprintln!("robind: connection {id} closed");
-                            b.watch = Watch::default();
+                            b.close_settings();
                             if let Some(c) = client.take() { c.kill(); }
                             // The app's pid stays watched: if it died, there is no need to wait the 5 s.
                             alone_since = Some(now_ms());
@@ -2660,6 +2875,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let outs = b.notify_outs(r);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
+                    Ev::Account(ai, n, account) => {
+                        let outs = b.on_account(now_ms(), ai, n, account);
+                        flush(outs, &client, &mut audit, &mut b, &dg);
+                    }
                     Ev::Settings => {
                         let outs = b.apply_settings(now_ms());
                         flush(outs, &client, &mut audit, &mut b, &dg);
@@ -2808,29 +3027,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     _ if b.forget_card.as_ref().is_some_and(|f| f.0 == id) => {
                                         let (_, name, names) = b.forget_card.take().unwrap_or_default();
                                         let mut outs = vec![];
-                                        let mut failed = false;
                                         if ok && (b.contacts.is_some() || b.history.is_some()) {
-                                            if let Some(c) = b.contacts.as_mut() {
-                                                let removed = c.forget(now, &names).unwrap_or_else(|e| {
-                                                    failed = true;
-                                                    eprintln!("robind: contacts forget failed: {}", e.kind());
-                                                    0
-                                                });
-                                                outs.push(Out::Audit(serde_json::json!({"t": now, "kind": "contacts_forget", "removed": removed})));
-                                            }
-                                            // Also after a failure above: contacts.rs tries its files again by itself.
-                                            if let Some(h) = b.history.as_mut() {
-                                                let r = h.forget_people(&names, b.contacts.as_mut());
-                                                if let Err(e) = &r {
-                                                    failed = true;
-                                                    eprintln!("robind: history forget failed: {}", e.kind());
-                                                }
-                                                let gone = r.as_ref().map_or(0, |n| *n);
-                                                outs.push(Out::Audit(serde_json::json!({"t": now, "kind": "history", "event": "forget", "counts": {"entities": gone}, "ms": 0, "ok": r.is_ok()})));
-                                            }
-                                            b.names_dirty = true;
-                                            let text = if failed { format!("Robin couldn\u{2019}t remove everything about {name}. Say it again to retry.") } else { format!("Forgot {name}.") };
-                                            outs.push(Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: failed }));
+                                            let (done, o) = b.forget_people(now, &names);
+                                            outs.extend(o);
+                                            let text = if done { format!("Forgot {name}.") } else { format!("Robin couldn\u{2019}t remove everything about {name}. Say it again to retry.") };
+                                            outs.push(Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: !done }));
                                         }
                                         outs
                                     }
@@ -2897,12 +3098,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             Incoming::Ambient { on } => b.set_ambient(now, on),
                             Incoming::SettingsWatch { id, on } => {
                                 b.watch.on = on;
-                                if on { vec![b.send_state(now, Some(id))] } else { vec![] }
+                                if on {
+                                    b.check_accounts(now);
+                                    vec![b.send_state(now, Some(id))]
+                                } else {
+                                    vec![]
+                                }
                             }
                             Incoming::SettingsReload { id } => {
                                 let ok = b.reload_files();
                                 let mut outs = b.apply_settings(now);
-                                outs.push(Out::Audit(serde_json::json!({"t": now, "kind": "settings", "event": "reload", "ok": ok})));
+                                outs.push(settings_audit(now, "reload", ok));
                                 outs.push(b.send_state(now, Some(id)));
                                 outs
                             }
@@ -2911,6 +3117,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 r.words.iter_mut().chain(&mut r.app).for_each(settings::cut);
                                 vec![Out::Send(Outgoing::RuleChecked { id, words: r.words, app: r.app })]
                             }
+                            Incoming::AiSignIn { id, ai } => b.start_sign_in(now, id, ai),
+                            Incoming::AiSignInCancel { id } => {
+                                if let Some(s) = &mut b.sign_in {
+                                    s.run.cancel();
+                                }
+                                vec![settings_done(id, None)]
+                            }
+                            Incoming::PeopleList { id } => vec![b.people_names(id)],
+                            Incoming::PeopleForget { id, name } => b.people_forget(now, id, &name),
+                            Incoming::PeopleClear { id } => b.people_clear(now, id),
+                            Incoming::ActivityErase { id } => b.activity_erase(now, id),
                             // Only on the eval socket.
                             Incoming::InjectTranscript { .. } => vec![],
                             Incoming::Notification { .. } if eval_mode || !b.applied.notification_summaries.value => vec![],
@@ -2963,9 +3180,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 eprintln!("robind: ink_shown {id} snapped={snapped}");
                                 b.look.on_ink_shown(now, &id, t_shown, snapped)
                             }
-                            // No sign-in, names or activity handler in this robind yet: like any message it does not know.
-                            Incoming::AiSignIn { .. } | Incoming::AiSignInCancel { .. } | Incoming::PeopleList { .. } | Incoming::PeopleForget { .. }
-                            | Incoming::PeopleClear { .. } | Incoming::ActivityErase { .. } | Incoming::Unknown => vec![],
+                            Incoming::Unknown => vec![],
                         };
                         log_outs(&outs);
                         flush(outs, &client, &mut audit, &mut b, &dg);
@@ -3003,8 +3218,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         flush(vec![o], &None, &mut audit, &mut b, &dg);
     }
     accept.abort();
-    // The next app kills a daemon that is slow to go, so first what must not outlive it: agent and job runs, then the
-    // connectors, one second at most.
+    // The next app kills a daemon that is slow to go, so first what must not outlive it: a sign-in, agent and job runs,
+    // then the connectors, one second at most.
+    b.sign_in = None;
     for (_, h) in b.agent_runs.drain(..).chain(b.job_runs.drain(..)) {
         h.abort();
     }

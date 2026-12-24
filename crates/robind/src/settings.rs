@@ -3,6 +3,7 @@
 //! Only the app writes the file. robind reads it through [`Live`](crate::rules::Live) and never logs a value of it: key
 //! names, state codes and counts only.
 use crate::brain::codex_selected;
+use crate::mcp::ServerRun;
 use crate::rules::{FileState, FileStatus, Format, Me, Quiet, Rule, Rules, ME_CAP_BYTES};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -223,6 +224,16 @@ pub enum ServerState {
     NotStarted,
     Ok,
     Failed,
+}
+
+impl From<ServerRun> for ServerState {
+    fn from(r: ServerRun) -> ServerState {
+        match r {
+            ServerRun::NotStarted => ServerState::NotStarted,
+            ServerRun::Ok => ServerState::Ok,
+            ServerRun::Failed => ServerState::Failed,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

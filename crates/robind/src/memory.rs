@@ -51,6 +51,12 @@ pub type SecurityRunner = fn(&[&str], Option<&str>) -> Result<(i32, String), Str
 const KEYCHAIN_WAIT: Duration = Duration::from_secs(10);
 
 fn run_security(args: &[&str], stdin: Option<&str>) -> Result<(i32, String), String> {
+    // The socket tests put a fake in its place, so that they never ask the user's Keychain. Not in a release build:
+    // there no variable can take the place of the program that reads the key.
+    #[cfg(debug_assertions)]
+    if let Ok(fake) = std::env::var("ROBIN_SECURITY") {
+        return run_within(&fake, args, stdin, KEYCHAIN_WAIT);
+    }
     run_within("/usr/bin/security", args, stdin, KEYCHAIN_WAIT)
 }
 
@@ -198,6 +204,8 @@ pub struct SuggestionRec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Counts {
     pub timeline: i64,
+    /// The timeline rows that are app switches.
+    pub app_switches: i64,
     pub facts: i64,
     pub suggestions: i64,
     /// Concepts in the lessons, over all topics.
@@ -379,7 +387,7 @@ impl Memory {
     /// Row counts only, for the audit log.
     pub fn counts(&self) -> Result<Counts, String> {
         let n = |t: &str| self.conn.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string());
-        Ok(Counts { timeline: n("timeline")?, facts: n("facts")?, suggestions: n("suggestions")?, lesson_concepts: n("lessons")? })
+        Ok(Counts { timeline: n("timeline")?, app_switches: n("timeline WHERE kind = 'app'")?, facts: n("facts")?, suggestions: n("suggestions")?, lesson_concepts: n("lessons")? })
     }
 
     /// Deletes everything kept: timeline, facts, suggestions and lessons. Then the file is written anew, because deleted
@@ -558,7 +566,7 @@ mod tests {
         assert_eq!(s[0].outcome, Some(Outcome::Dismissed));
         assert_eq!(s[0].trigger, "app_opened:Zoom");
         assert!(!m.set_outcome(999, Outcome::Accepted).unwrap());
-        assert_eq!(m.counts().unwrap(), Counts { timeline: 0, facts: 0, suggestions: 1, lesson_concepts: 0 });
+        assert_eq!(m.counts().unwrap(), Counts { timeline: 0, app_switches: 0, facts: 0, suggestions: 1, lesson_concepts: 0 });
     }
 
     #[test]
@@ -573,18 +581,18 @@ mod tests {
         const MARK: &str = "zebra-marker";
         let text = format!("{MARK} {}", "x".repeat(200));
         for t in 0..200 {
-            m.record_event(t, "app", &text, "").unwrap();
+            m.record_event(t, if t % 2 == 0 { "app" } else { "command" }, &text, "").unwrap();
             m.add_fact(&text, "user", t).unwrap();
             m.add_suggestion(&format!("{text}{t}"), t).unwrap();
             m.lesson_record("rust", &text, &format!("{text}{t}"), true, true, t).unwrap();
         }
-        assert_eq!(m.counts().unwrap(), Counts { timeline: 200, facts: 200, suggestions: 200, lesson_concepts: 200 });
+        assert_eq!(m.counts().unwrap(), Counts { timeline: 200, app_switches: 100, facts: 200, suggestions: 200, lesson_concepts: 200 });
         let found = || {
             ["memory.db", "memory.db-wal"].iter().any(|f| std::fs::read(d.path().join(f)).is_ok_and(|b| b.windows(MARK.len()).any(|w| w == MARK.as_bytes())))
         };
         assert!(found(), "it was on disk");
         m.erase().unwrap();
-        assert_eq!(m.counts().unwrap(), Counts { timeline: 0, facts: 0, suggestions: 0, lesson_concepts: 0 });
+        assert_eq!(m.counts().unwrap(), Counts { timeline: 0, app_switches: 0, facts: 0, suggestions: 0, lesson_concepts: 0 });
         assert!(!found());
         // It still works afterwards.
         m.add_fact("new", "user", 1).unwrap();

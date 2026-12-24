@@ -21,6 +21,12 @@ final class DotLink {
                 NSWorkspace.shared.open([link], withApplicationAt: app, configuration: .init()) { _, e in c.resume(returning: e == nil) }
             }
         }
+        /// Brings that app to the front, and says whether macOS did.
+        var front: @MainActor @Sendable (URL) async -> Bool = { app in
+            await withCheckedContinuation { c in
+                NSWorkspace.shared.openApplication(at: app, configuration: .init()) { _, e in c.resume(returning: e == nil) }
+            }
+        }
     }
 
     nonisolated static let bundle = "com.openai.codex"
@@ -45,6 +51,7 @@ final class DotLink {
     func draft(_ d: DotDraft) { Task { await open(d) } }
 
     func open(_ d: DotDraft) async {
+        if d.text.isEmpty { return await front(d.ref) }
         // Opened before, by this app or the one before it. Whether the text arrived then, nobody knows, and robind says
         // so when no answer comes.
         guard !opened.contains(d.ref) else { return log("dot \(d.ref) not opened again") }
@@ -55,6 +62,13 @@ final class DotLink {
         guard mac.sinceKey() >= Self.quiet else { return answer(d.ref, .typing) }
         guard !opened.contains(d.ref), remember(d.ref) else { return answer(d.ref, .refused) }
         answer(d.ref, await mac.open(link, app) ? nil : .refused)
+    }
+
+    /// No text: the user wants to look at ChatGPT. The same app as for a link, or none.
+    private func front(_ ref: String) async {
+        guard let app = mac.app() else { return answer(ref, .noApp) }
+        guard await mac.genuine(app) else { return answer(ref, .notOpenAI) }
+        answer(ref, await mac.front(app) ? nil : .refused)
     }
 
     /// `problem` nil: macOS opened the link, nothing more.

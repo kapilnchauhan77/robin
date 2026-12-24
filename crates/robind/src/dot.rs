@@ -12,6 +12,7 @@ use crate::ipc::Outgoing;
 use crate::jobs;
 use crate::settings::DotChannel;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -28,8 +29,13 @@ const ASK_TTL_MS: u64 = 60_000;
 const LATER_TTL_MS: u64 = 120_000;
 /// How often a waiting card looks whether the screen is free.
 const RETRY_MS: f64 = 1000.0;
+/// Lines of text on one card. The app draws ten and cuts the rest, and a line in another script is higher.
+const CARD_LINES: usize = 8;
+/// The width of a line on the card, in points.
+const LINE_PT: f64 = 480.0;
 /// A card another one took the place of comes back this often.
 const COMES_BACK: u8 = 2;
+const FOR_DOT: &str = "This sounds like work for your dot.";
 const NOTHING_RAN: &str = "Nothing has run.";
 const NO_ANSWER: &str = "Codex gave no answer.";
 const NOT_SAVED: &str = "I couldn\u{2019}t save your request, so I sent nothing.";
@@ -114,6 +120,9 @@ struct Entry {
     words: String,
     /// The words are not needed on disk any more. They stay in memory, so that "Ask Codex" still works.
     wiped: bool,
+    /// Tells the same words again from other ones once they are gone ([`mark`]). Only for [`SAME_MS`]: a short sentence
+    /// can be guessed from it.
+    same: Option<String>,
     channel: Channel,
     rule: u8,
     state: State,
@@ -131,7 +140,29 @@ impl Entry {
 
     fn to_json(&self) -> Value {
         let words = if self.wiped { "" } else { &self.words };
-        json!({"ref": self.reference, "words": words, "channel": self.channel.as_str(), "rule": self.rule, "state": self.state.as_str(), "t_created": self.t_created, "t_sent": self.t_sent})
+        let mut v = json!({"ref": self.reference, "words": words, "channel": self.channel.as_str(), "rule": self.rule, "state": self.state.as_str(), "t_created": self.t_created, "t_sent": self.t_sent});
+        if let Some(m) = &self.same {
+            v["same"] = m.as_str().into();
+        }
+        v
+    }
+
+    /// The words leave the disk with the next save.
+    fn wipe(&mut self) {
+        if !self.wiped {
+            let mut salt = [0u8; 16];
+            getrandom::fill(&mut salt).expect("system random");
+            self.same = Some(mark(&hex(&salt), &sentence(&self.words)));
+            self.wiped = true;
+        }
+    }
+
+    /// `key`: what `sentence` makes of the words asked for now.
+    fn is_same(&self, key: &str) -> bool {
+        if self.words.is_empty() {
+            return self.same.as_ref().is_some_and(|m| m.split_once('.').is_some_and(|(salt, _)| mark(salt, key) == *m));
+        }
+        sentence(&self.words) == key
     }
 
     fn parse(v: &Value) -> Option<Entry> {
@@ -139,6 +170,7 @@ impl Entry {
         Some(Entry {
             reference: v["ref"].as_str().filter(|r| is_reference(r))?.into(),
             wiped: words.is_empty(),
+            same: v["same"].as_str().map(Into::into),
             words,
             channel: [Channel::Link, Channel::Codex].into_iter().find(|c| v["channel"] == c.as_str())?,
             rule: v["rule"].as_u64()? as u8,
@@ -148,6 +180,21 @@ impl Entry {
             why: "",
         })
     }
+}
+
+/// What makes two requests the same: not the case, the spaces or the mark at the end. A point or a colon inside counts,
+/// or a corrected amount would pass for the one before it.
+fn sentence(words: &str) -> String {
+    let s = words.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    s.trim_end_matches(['.', '!', '?', '\u{2026}', ' ']).into()
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn mark(salt: &str, key: &str) -> String {
+    format!("{salt}.{}", hex(&Sha256::digest(format!("{salt}{key}"))))
 }
 
 /// No letter or digit that is easily read as another one.
@@ -185,6 +232,10 @@ enum Button {
     Open,
     Here,
     Codex,
+    /// A request too long for one card: the rest of it.
+    Next,
+    /// Back to its beginning.
+    First,
     There,
     Copy,
     /// Bring ChatGPT to the front, with no text.
@@ -199,6 +250,8 @@ impl Button {
             Button::Here => "Do it here",
             Button::Codex if channel == Channel::Codex => "Try again",
             Button::Codex => "Ask Codex",
+            Button::Next => "Next part",
+            Button::First => "First part",
             Button::There => "It\u{2019}s there",
             Button::Copy => "Copy text",
             Button::Chat if k == Kind::Status => "Open dot",
@@ -211,6 +264,7 @@ impl Button {
             Button::Open => "open",
             Button::Here => "here",
             Button::Codex => "codex",
+            Button::Next | Button::First => "part",
             Button::There => "there",
             Button::Copy => "copy",
             Button::Chat => "chatgpt",
@@ -222,7 +276,8 @@ impl Button {
 impl Kind {
     fn buttons(self) -> &'static [Button] {
         match self {
-            Kind::Ask => &[Button::Open, Button::Here, Button::Codex],
+            // The part button is last, so it has the same place on each part, and a second click there hands nothing over.
+            Kind::Ask => &[Button::Open, Button::Here, Button::Codex, Button::Next, Button::First],
             Kind::There => &[Button::There, Button::Codex, Button::Copy],
             Kind::Press | Kind::Copied => &[Button::Codex],
             Kind::Unsure => &[Button::Chat, Button::Copy, Button::Codex],
@@ -242,8 +297,6 @@ pub enum DOut {
     Here { goal: String },
     /// Put `text` on the clipboard, then [`Dot::on_copied`]. `page`: the dot's web page opens after that.
     Copy { reference: String, text: String, page: bool },
-    /// Bring the ChatGPT app to the front, or the dot's web page without the app. `id`: of the action.
-    OpenChat { id: String },
     /// The dot has nothing: it is about a job here.
     Jobs(jobs::Hook),
 }
@@ -252,6 +305,8 @@ struct Card {
     id: String,
     reference: String,
     kind: Kind,
+    /// Which part of a long request it shows, from 0.
+    part: usize,
     /// The app has answered or closed it by then.
     until: f64,
     /// How often it came back.
@@ -273,6 +328,10 @@ pub struct Dot {
     look_at: f64,
     /// An app is connected, and no card of another part waits for its answer.
     free: bool,
+    /// Nothing the user may be reading is on the screen, and no answer or task is on its way.
+    quiet: bool,
+    /// The app was asked to bring ChatGPT to the front, under this name.
+    chat: Option<String>,
     next: u64,
     eval: bool,
     /// Seconds east of UTC at a time.
@@ -287,7 +346,7 @@ impl Dot {
     /// Reads the outbox. What a stopped robind left on its way may have gone out, so it is `unknown` from now on.
     pub fn open(dir: Option<PathBuf>, now: f64) -> Dot {
         let mut d = Dot {
-            entries: vec![], dir, channel: DotChannel::Link, confirmed: false, confirmed_on: None, card: None, due: vec![], look_at: now, free: false, next: 0, eval: false,
+            entries: vec![], dir, channel: DotChannel::Link, confirmed: false, confirmed_on: None, card: None, due: vec![], look_at: now, free: false, quiet: false, chat: None, next: 0, eval: false,
             offset: crate::proactive::local_offset_secs,
         };
         d.load(now);
@@ -310,6 +369,7 @@ impl Dot {
                 d.later(now, &r, card, 0);
             }
         }
+        d.forget_marks(now);
         d
     }
 
@@ -339,8 +399,11 @@ impl Dot {
         self.eval = on;
     }
 
-    pub fn set_free(&mut self, on: bool) {
-        self.free = on;
+    /// `free`: a card can take the screen, no other part's card waits for its answer. `quiet`: nor would it take away
+    /// anything else. Only a card that answers the user at once goes by `free` alone.
+    pub fn set_screen(&mut self, free: bool, quiet: bool) {
+        self.free = free;
+        self.quiet = free && quiet;
     }
 
     /// From settings.json. `confirmed`: the day the user said that a text arrived.
@@ -377,7 +440,8 @@ impl Dot {
         let sending = self.entries.iter().filter(|e| e.state == State::Sending).filter_map(|e| e.t_sent).map(|t| t + DRAFTED_MS);
         let old = self.entries.iter().map(|e| e.t_created + KEEP_MS);
         let card = (!self.due.is_empty()).then_some(self.look_at);
-        sending.chain(old).chain(card).reduce(f64::min)
+        let marks = self.entries.iter().filter(|e| e.same.is_some()).map(|e| e.t_created + SAME_MS);
+        sending.chain(old).chain(card).chain(marks).reduce(f64::min)
     }
 
     pub fn on_hook(&mut self, now: f64, h: Hook) -> Vec<DOut> {
@@ -397,8 +461,8 @@ impl Dot {
         if words.is_empty() {
             return out.push(plain("What should your dot do? Say \u{201c}Robin, ask my dot to \u{2026}\u{201d}.", false));
         }
-        let key = crate::apps::normalize(words);
-        if let Some(e) = self.entries.iter().rev().find(|e| !e.state.over() && now - e.t_created < SAME_MS && crate::apps::normalize(&e.words) == key) {
+        let key = sentence(words);
+        if let Some(e) = self.entries.iter().rev().find(|e| !e.state.over() && now - e.t_created < SAME_MS && e.is_same(&key)) {
             let r = e.reference.clone();
             out.push(self.audit(now, "again", &r, json!({})));
             return self.show_open(now, &r, out);
@@ -415,7 +479,7 @@ impl Dot {
             (_, true) => (Channel::Link, State::Sending),
             (_, false) => (Channel::Link, State::WaitingForOk),
         };
-        self.entries.push(Entry { reference: reference.clone(), words: words.into(), wiped: false, channel, rule, state: State::WaitingForOk, t_created: now, t_sent: None, why: "" });
+        self.entries.push(Entry { reference: reference.clone(), words: words.into(), wiped: false, same: None, channel, rule, state: State::WaitingForOk, t_created: now, t_sent: None, why: "" });
         match state {
             State::Queued => self.codex(now, &reference, out),
             State::Sending => self.send(now, &reference, out),
@@ -440,6 +504,7 @@ impl Dot {
             // Nobody needs the words any more.
             self.entries[i].words.clear();
             self.entries[i].wiped = true;
+            self.entries[i].same = None;
             self.due.retain(|d| d.0 != reference);
         }
         let saved = self.save(i);
@@ -476,6 +541,9 @@ impl Dot {
     fn codex(&mut self, now: f64, reference: &str, out: &mut Vec<DOut>) {
         let Some(i) = self.at(reference) else { return };
         self.entries[i].channel = Channel::Codex;
+        // On disk again until Codex has answered: its run ends with robind.
+        self.entries[i].wiped = self.entries[i].words.is_empty();
+        self.entries[i].same = None;
         self.set(now, reference, State::Queued, out);
         out.push(DOut::Codex { reference: reference.into(), words: self.entries[i].words.clone() });
     }
@@ -483,20 +551,29 @@ impl Dot {
     /// The app's answer to `dot_draft`. A late one still counts, until the user went another way.
     pub fn on_drafted(&mut self, now: f64, reference: &str, ok: bool, code: Option<&str>) -> Vec<DOut> {
         let mut out = vec![];
+        if self.chat.take_if(|c| c == reference).is_some() {
+            if !ok {
+                self.web_page(&mut out);
+            }
+            return out;
+        }
         let Some(i) = self.at(reference).filter(|i| self.entries[*i].channel == Channel::Link && matches!(self.entries[*i].state, State::Sending | State::Unknown)) else { return out };
         let in_time = self.entries[i].state == State::Sending;
         out.push(self.audit(now, "drafted", reference, json!({"ok": ok, "code": code.filter(|c| ["no_app", "not_openai", "refused", "typing"].contains(c))})));
         self.due.retain(|d| d.0 != reference);
         match code {
             _ if ok => {
-                self.entries[i].wiped = self.confirmed;
+                if self.confirmed {
+                    self.entries[i].wipe();
+                }
                 self.set(now, reference, State::Drafted, &mut out);
-                self.show(now, reference, if self.confirmed { Kind::Press } else { Kind::There }, &mut out);
+                let kind = if self.confirmed { Kind::Press } else { Kind::There };
+                if in_time { self.show(now, reference, kind, &mut out) } else { self.show_unasked(now, reference, kind, &mut out) }
             }
             // A key was pressed just before, so the next one would have gone to ChatGPT. Nothing was opened.
             Some("typing") => {
                 if self.set(now, reference, State::WaitingForOk, &mut out) {
-                    self.show(now, reference, Kind::Ask, &mut out);
+                    if in_time { self.show(now, reference, Kind::Ask, &mut out) } else { self.show_unasked(now, reference, Kind::Ask, &mut out) }
                 }
             }
             _ => {
@@ -510,11 +587,16 @@ impl Dot {
                 if in_time {
                     out.push(DOut::Copy { reference: reference.into(), text: self.entries[i].message(), page: true });
                 } else {
-                    self.show(now, reference, Kind::Kept, &mut out);
+                    self.show_unasked(now, reference, Kind::Kept, &mut out);
                 }
             }
         }
         out
+    }
+
+    fn web_page(&mut self, out: &mut Vec<DOut>) {
+        self.next += 1;
+        out.push(DOut::Send(Outgoing::Action { id: format!("dot.w{}", self.next), action: crate::ipc::Action::OpenUrl { url: WEB_PAGE.into() } }));
     }
 
     /// The text is on the clipboard, or not.
@@ -523,8 +605,7 @@ impl Dot {
         let Some(i) = self.at(reference).filter(|i| !self.entries[*i].state.over()) else { return out };
         match (ok, page) {
             (true, true) => {
-                self.next += 1;
-                out.push(DOut::Send(Outgoing::Action { id: format!("dot.w{}", self.next), action: crate::ipc::Action::OpenUrl { url: WEB_PAGE.into() } }));
+                self.web_page(&mut out);
                 self.show(now, reference, Kind::Copied, &mut out);
             }
             (true, false) => out.push(plain("I copied your request. Paste it to your dot.", false)),
@@ -568,7 +649,7 @@ impl Dot {
     /// The app went. The link it was opening may or may not have opened, and its card is gone.
     pub fn on_disconnect(&mut self, now: f64) -> Vec<DOut> {
         let mut out = vec![];
-        self.free = false;
+        self.set_screen(false, false);
         for r in self.on_the_way() {
             self.unsure(now, &r, &mut out);
         }
@@ -584,7 +665,7 @@ impl Dot {
         let Some(i) = self.at(reference) else { return };
         self.entries[i].state = State::Unknown;
         out.push(self.audit(now, "state", reference, json!({})));
-        self.show(now, reference, Kind::Unsure, out);
+        self.show_unasked(now, reference, Kind::Unsure, out);
     }
 
     fn on_the_way(&self) -> Vec<String> {
@@ -605,14 +686,24 @@ impl Dot {
                 let _ = std::fs::remove_file(p);
             }
         }
+        self.forget_marks(now);
         if now + 0.5 >= self.look_at && !self.due.is_empty() {
             self.look_at = now + RETRY_MS;
-            if self.free && self.card.as_ref().is_none_or(|c| now >= c.until) {
+            if self.quiet && self.card.as_ref().is_none_or(|c| now >= c.until) {
                 let (r, k, n) = self.due.remove(0);
-                self.put(now, &r, k, n, &mut out);
+                self.put(now, &r, k, n, 0, &mut out);
             }
         }
         out
+    }
+
+    /// The same words are a new request by now, so nothing has to know them any more.
+    fn forget_marks(&mut self, now: f64) {
+        for i in 0..self.entries.len() {
+            if now + 0.5 >= self.entries[i].t_created + SAME_MS && self.entries[i].same.take().is_some() {
+                self.save(i);
+            }
+        }
     }
 
     /// The card for a request the user asks about or repeats, by what became of it.
@@ -656,12 +747,22 @@ impl Dot {
         }
     }
 
-    /// Shows the card now, or as soon as no other part's card waits for its answer.
+    /// Shows the card that answers the user now, or once nothing else is on the screen when another part's card waits for
+    /// its answer.
     fn show(&mut self, now: f64, reference: &str, kind: Kind, out: &mut Vec<DOut>) {
         if !self.free {
             return self.later(now, reference, kind, 0);
         }
-        self.put(now, reference, kind, 0, out);
+        self.put(now, reference, kind, 0, 0, out);
+    }
+
+    /// A card the user did not just ask for. In the app it takes away an answer and its ink, so it waits until nothing is
+    /// there to read. It may take the place of the card about the same request.
+    fn show_unasked(&mut self, now: f64, reference: &str, kind: Kind, out: &mut Vec<DOut>) {
+        if self.quiet && self.card.as_ref().is_none_or(|c| c.reference == reference || now >= c.until) {
+            return self.put(now, reference, kind, 0, 0, out);
+        }
+        self.later(now, reference, kind, 0);
     }
 
     fn later(&mut self, now: f64, reference: &str, kind: Kind, n: u8) {
@@ -670,7 +771,7 @@ impl Dot {
         self.look_at = now + RETRY_MS;
     }
 
-    fn put(&mut self, now: f64, reference: &str, kind: Kind, n: u8, out: &mut Vec<DOut>) {
+    fn put(&mut self, now: f64, reference: &str, kind: Kind, n: u8, part: usize, out: &mut Vec<DOut>) {
         let Some(i) = self.at(reference) else { return };
         self.due.retain(|d| d.0 != reference);
         if let Some(c) = self.card.take() {
@@ -685,21 +786,24 @@ impl Dot {
         }
         let e = &self.entries[i];
         let text = match kind {
-            Kind::Ask => format!("This sounds like work for your dot.\n\n{}", e.message()),
+            Kind::Ask => parts(&e.message()).swap_remove(part),
             Kind::There => "Is your text in your dot\u{2019}s message box?".into(),
             Kind::Press => "It\u{2019}s in your dot\u{2019}s message box. Press Return there to send it.".into(),
             Kind::Unsure => "I\u{2019}m not sure ChatGPT opened.".into(),
             Kind::Kept if e.why == NOT_SAVED => e.why.into(),
-            Kind::Kept => format!("{} I kept your request.", if e.why.is_empty() { NOTHING_RAN } else { e.why }),
+            Kind::Kept => {
+                let kept = if e.words.is_empty() { "I don\u{2019}t have your words any more. Please say it again." } else { "I kept your request." };
+                format!("{} {kept}", if e.why.is_empty() { NOTHING_RAN } else { e.why })
+            }
             Kind::Copied => format!("{} I copied your request and opened your dot\u{2019}s page. Paste it there.", e.why),
             Kind::Status => format!("I put this in your dot\u{2019}s message box {}. I can\u{2019}t see what happened after that.{}", self.when(now, e.t_sent.unwrap_or(e.t_created)), quoted(&e.words)),
         };
         // Without the words there is nothing to copy or to ask: they went from the disk before a restart.
-        let options: Vec<String> = shown(kind, e).map(|b| b.label(kind, e.channel).into()).collect();
+        let options: Vec<String> = shown(kind, e, part).map(|b| b.label(kind, e.channel).into()).collect();
         let (no, ttl_ms) = if kind == Kind::Ask { ("Cancel", ASK_TTL_MS) } else { ("Close", LATER_TTL_MS) };
         self.next += 1;
         let id = format!("dot.c{}", self.next);
-        self.card = Some(Card { id: id.clone(), reference: reference.into(), kind, until: now + ttl_ms as f64 + 2000.0, n });
+        self.card = Some(Card { id: id.clone(), reference: reference.into(), kind, part, until: now + ttl_ms as f64 + 2000.0, n });
         out.push(DOut::Send(Outgoing::ChoiceCard { id, text, yes: String::new(), no: no.into(), ttl_ms, options, click_only: true }));
     }
 
@@ -714,7 +818,7 @@ impl Dot {
             }
             return out;
         }
-        let Some(b) = option.filter(|_| ok).and_then(|o| shown(c.kind, &self.entries[i]).nth(o)) else {
+        let Some(b) = option.filter(|_| ok).and_then(|o| shown(c.kind, &self.entries[i], c.part).nth(o)) else {
             // Cancel or Esc says no. Time that ran out says nothing: the request waits until the user asks for it.
             if c.kind == Kind::Ask && !ok && why.is_none() {
                 self.set(now, &r, State::Dropped, &mut out);
@@ -730,6 +834,7 @@ impl Dot {
                 out.push(DOut::Here { goal });
             }
             Button::Codex => self.codex(now, &r, &mut out),
+            Button::Next | Button::First => self.put(now, &r, Kind::Ask, c.n, if b == Button::Next { c.part + 1 } else { 0 }, &mut out),
             Button::There => {
                 self.confirmed = true;
                 let day = crate::contacts::date(self.local(now));
@@ -740,8 +845,11 @@ impl Dot {
             }
             Button::Copy => out.push(DOut::Copy { reference: r, text: self.entries[i].message(), page: false }),
             Button::Chat => {
+                // The app finds ChatGPT and checks who signed it, as for a request. No text: only to the front.
                 self.next += 1;
-                out.push(DOut::OpenChat { id: format!("dot.w{}", self.next) });
+                let name = format!("chat{}", self.next);
+                out.push(DOut::Send(Outgoing::DotDraft { reference: name.clone(), text: String::new() }));
+                self.chat = Some(name);
                 if c.kind == Kind::Unsure {
                     self.show(now, &r, Kind::There, &mut out);
                 }
@@ -757,7 +865,7 @@ impl Dot {
     fn wipe_drafted(&mut self) {
         for i in 0..self.entries.len() {
             if self.confirmed && self.entries[i].state == State::Drafted && !self.entries[i].wiped {
-                self.entries[i].wiped = true;
+                self.entries[i].wipe();
                 self.save(i);
             }
         }
@@ -800,10 +908,63 @@ impl Dot {
     }
 }
 
-/// The buttons of a card, without those that need words which are gone.
-fn shown(kind: Kind, e: &Entry) -> impl Iterator<Item = Button> + use<> {
+/// The buttons of a card on this part of a long request, without those that need words which are gone.
+fn shown(kind: Kind, e: &Entry, part: usize) -> impl Iterator<Item = Button> + use<> {
     let words = !e.words.is_empty();
-    kind.buttons().iter().copied().filter(move |b| words || !matches!(b, Button::Codex | Button::Copy))
+    let last = if kind == Kind::Ask { parts(&e.message()).len() - 1 } else { 0 };
+    kind.buttons().iter().copied().filter(move |b| match b {
+        Button::Codex | Button::Copy => words,
+        Button::Next => part < last,
+        Button::First => last > 0 && part == last,
+        _ => true,
+    })
+}
+
+/// The text of the card that asks: the whole message, on as many cards as it takes. The app cuts a card that is too
+/// long, and the user must be able to read all that leaves the Mac.
+fn parts(message: &str) -> Vec<String> {
+    let whole = format!("{FOR_DOT}\n\n{message}");
+    if lines(&whole).len() <= CARD_LINES {
+        return vec![whole];
+    }
+    // Two lines are for the heading.
+    let texts: Vec<String> = lines(message).chunks(CARD_LINES - 2).map(|l| l.concat().trim().to_string()).filter(|t| !t.is_empty()).collect();
+    let n = texts.len();
+    texts.into_iter().enumerate().map(|(i, t)| if i == 0 { format!("{FOR_DOT} Part 1 of {n}.\n\n{t}") } else { format!("Part {} of {n}.\n\n{t}", i + 1) }).collect()
+}
+
+/// Cuts a text into lines that the app does not make longer: the widths are a little more than those of its letters.
+fn lines(text: &str) -> Vec<&str> {
+    let width = |c: char| match c {
+        ' ' | 'i' | 'j' | 'l' | 't' | 'f' | 'r' | 'I' | '\'' | ',' | '.' | ':' | ';' | '!' | '|' | '/' | '\\' | '(' | ')' | '[' | ']' | '{' | '}' => 5.5,
+        'm' | 'M' | 'W' | '@' | '%' => 14.0,
+        'A'..='Z' | 'w' | '&' => 11.0,
+        '!'..='~' => 9.5,
+        '\t' => 28.0,
+        _ => 24.0,
+    };
+    let (mut all, mut start, mut space, mut w) = (vec![], 0, None, 0.0);
+    for (i, c) in text.char_indices() {
+        let end = i + c.len_utf8();
+        if matches!(c, '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}') {
+            all.push(&text[start..end]);
+            (start, space, w) = (end, None, 0.0);
+            continue;
+        }
+        if c == ' ' || c == '\t' {
+            // Spaces at the end of a line hang over it.
+            space = Some(end);
+        } else if w + width(c) > LINE_PT {
+            let cut = space.unwrap_or(i);
+            all.push(&text[start..cut]);
+            (start, space, w) = (cut, None, text[cut..i].chars().map(width).sum());
+        }
+        w += width(c);
+    }
+    if start < text.len() {
+        all.push(&text[start..]);
+    }
+    all
 }
 
 fn quoted(words: &str) -> String {
@@ -842,7 +1003,7 @@ mod tests {
     fn open(dir: &Path, now: f64) -> Dot {
         let mut d = Dot::open(Some(dir.into()), now);
         d.offset = |_| 0;
-        d.set_free(true);
+        d.set_screen(true, true);
         d
     }
 
@@ -873,7 +1034,7 @@ mod tests {
     fn click(d: &mut Dot, now: f64, label: &str) -> Vec<DOut> {
         let c = d.card.as_ref().expect("a card is up");
         let e = &d.entries[d.at(&c.reference).unwrap()];
-        let i = shown(c.kind, e).position(|b| b.label(c.kind, e.channel) == label).expect("the card has that button");
+        let i = shown(c.kind, e, c.part).position(|b| b.label(c.kind, e.channel) == label).expect("the card has that button");
         let id = c.id.clone();
         d.on_choice(now, &id, true, Some(i), None)
     }
@@ -902,6 +1063,69 @@ mod tests {
         let o = ask(&mut d, T + 100_000.0, "Book a table for four.", true);
         assert!(drafts(&o).is_empty() && card(&o).is_some(), "the card about the first one, no second link");
         assert_eq!(drafts(&ask(&mut d, T + 130_000.0, WORDS, true)).len(), 1, "later it is a new request");
+    }
+
+    #[test]
+    fn a_corrected_request_is_a_new_one() {
+        let mut d = open(&folder("corrected"), T);
+        for (first, then) in [("send Dana 1.50 euros", "send Dana 150 euros"), ("meet Dana at 1:30", "meet Dana at 13:0")] {
+            assert_eq!(drafts(&ask(&mut d, T, first, true)).len(), 1);
+            assert_eq!(drafts(&ask(&mut d, T + 5_000.0, then, true)).len(), 1, "{then}");
+            assert!(drafts(&ask(&mut d, T + 6_000.0, &format!(" {}  ", then.to_uppercase()), true)).is_empty(), "{then} again");
+        }
+    }
+
+    #[test]
+    fn the_same_words_open_one_link_also_when_they_left_the_disk_before_a_restart() {
+        let dir = folder("again");
+        let mut d = open(&dir, T);
+        d.set_settings(DotChannel::Link, Some("2026-12-22"));
+        let r = drafts(&ask(&mut d, T, WORDS, true)).remove(0).0;
+        d.on_drafted(T, &r, true, None);
+        let text = file(&dir, &r).to_string();
+        assert!(WORDS.split(' ').filter(|w| w.len() > 3).all(|w| !text.contains(w)), "{text}");
+
+        let mut d = open(&dir, T + 60_000.0);
+        d.set_settings(DotChannel::Link, Some("2026-12-22"));
+        let o = ask(&mut d, T + 60_000.0, "Book a table for four.", true);
+        assert!(drafts(&o).is_empty() && card(&o).unwrap().0.contains("Press Return there"));
+        assert_eq!(drafts(&ask(&mut d, T + 61_000.0, "book a table for five", true)).len(), 1);
+        // After two minutes nothing on the disk tells what it was.
+        assert_eq!(d.next_deadline(), Some(T + 71_000.0));
+        d.tick(T + SAME_MS);
+        assert_eq!(file(&dir, &r).get("same"), None);
+        d.on_disconnect(T + SAME_MS);
+        assert_eq!(drafts(&ask(&mut d, T + SAME_MS, WORDS, true)).len(), 1, "a new request by then");
+    }
+
+    /// The cards for long requests. The app's tests show each of them on its card and find nothing cut (DotTests.swift).
+    #[test]
+    fn a_long_request_can_be_read_to_its_end_before_it_leaves() {
+        let fixture: Value = serde_json::from_str(include_str!("../tests/fixtures/dot_cards.json")).unwrap();
+        for c in fixture.as_array().unwrap() {
+            let words = c["words"].as_str().unwrap();
+            let mut d = open(&folder("long"), T);
+            let mut o = ask(&mut d, T, words, false);
+            let r = d.entries[0].reference.clone();
+            let (mut cards, mut read) = (vec![], String::new());
+            loop {
+                let (text, buttons) = card(&o).unwrap();
+                read += text.split_once("\n\n").unwrap().1;
+                cards.push(text.replace(&r, "R-7K2Q"));
+                let end = buttons.last().unwrap() == "First part";
+                assert_eq!(buttons[..3], ["Open in ChatGPT", "Do it here", "Ask Codex"]);
+                o = click(&mut d, T, if end { "First part" } else { "Next part" });
+                assert!(drafts(&o).is_empty());
+                if end {
+                    break;
+                }
+            }
+            assert_eq!(card(&o).unwrap().0.replace(&r, "R-7K2Q"), cards[0]);
+            assert_eq!(json!(cards), c["cards"]);
+            let bare = |s: &str| s.split_whitespace().collect::<String>();
+            assert_eq!(bare(&read), bare(&d.entries[0].message()), "every word was on a card");
+            assert_eq!(drafts(&click(&mut d, T, "Open in ChatGPT"))[0].1, d.entries[0].message(), "and it goes as it was asked");
+        }
     }
 
     #[test]
@@ -950,8 +1174,19 @@ mod tests {
         assert!(drafts(&o).is_empty() && file(&dir, &r)["state"] == "unknown");
         // ChatGPT comes to the front with no text, and the question is whether the first one arrived.
         let o = click(&mut d, T + 12_000.0, "Open ChatGPT");
-        assert!(o.iter().any(|o| matches!(o, DOut::OpenChat { .. })) && drafts(&o).is_empty());
+        let (chat, text) = drafts(&o).remove(0);
+        assert!(text.is_empty() && chat != r, "the app brings it to the front: {chat}");
         assert_eq!(card(&o).unwrap().1[0], "It\u{2019}s there");
+        assert!(d.on_drafted(T + 12_100.0, &chat, true, None).is_empty(), "that says nothing about the request");
+        assert_eq!(d.entries[0].state, State::Unknown);
+        // Without OpenAI's app the page opens instead, for the newest click and once.
+        let id = d.card().unwrap().to_string();
+        d.on_choice(T, &id, false, None, None);
+        d.on_hook(T + 12_200.0, Hook::Status);
+        let chat = drafts(&click(&mut d, T + 12_300.0, "Open ChatGPT")).remove(0).0;
+        let o = d.on_drafted(T + 12_400.0, &chat, false, Some("not_openai"));
+        assert!(matches!(&o[..], [DOut::Send(Outgoing::Action { action: crate::ipc::Action::OpenUrl { url }, .. })] if url == WEB_PAGE), "{o:?}");
+        assert!(d.on_drafted(T + 12_500.0, &chat, false, Some("no_app")).is_empty());
         // The answer came late.
         d.on_drafted(T + 13_000.0, &r, true, None);
         assert_eq!(file(&dir, &r)["state"], "drafted");
@@ -989,7 +1224,7 @@ mod tests {
         let r = drafts(&ask(&mut d, T, WORDS, true)).remove(0).0;
         assert!(card(&d.on_disconnect(T + 200.0)).is_none(), "nobody would see it");
         assert!(d.tick(T + 3_000.0).is_empty());
-        d.set_free(true);
+        d.set_screen(true, true);
         let o = d.tick(T + 5_000.0);
         assert!(card(&o).unwrap().0.starts_with("I\u{2019}m not sure") && drafts(&o).is_empty());
         assert_eq!(d.entries[0].reference, r);
@@ -1020,6 +1255,42 @@ mod tests {
         d.set_settings(DotChannel::Link, None);
         let r = drafts(&ask(&mut d, T, "water the plants", true)).remove(0).0;
         assert_eq!(card(&d.on_drafted(T, &r, true, None)).unwrap().1[0], "It\u{2019}s there");
+    }
+
+    #[test]
+    fn codex_asked_after_the_dot_keeps_the_words_over_a_restart() {
+        let dir = folder("codexlater");
+        let mut d = open(&dir, T);
+        d.set_settings(DotChannel::Link, Some("2026-12-22"));
+        let r = drafts(&ask(&mut d, T, WORDS, true)).remove(0).0;
+        d.on_drafted(T, &r, true, None);
+        click(&mut d, T, "Ask Codex");
+        d.on_codex(T, &r, jobs::DotJob::Started);
+
+        let mut d = open(&dir, T + 5_000.0);
+        let o = d.tick(T + 6_000.0);
+        assert_eq!(card(&o).unwrap(), ("Codex gave no answer. I kept your request.".into(), vec!["Try again".into(), "Copy text".into()]));
+        assert!(click(&mut d, T + 7_000.0, "Try again").contains(&DOut::Codex { reference: r.clone(), words: WORDS.into() }));
+
+        // A file whose words are gone: the card does not say that they are kept.
+        std::fs::write(dir.join(format!("{r}.json")), json!({"ref": r, "words": "", "channel": "codex", "rule": 1, "state": "sent", "t_created": T, "t_sent": T}).to_string()).unwrap();
+        let o = open(&dir, T + 5_000.0).tick(T + 6_000.0);
+        assert_eq!(card(&o).unwrap(), ("Codex gave no answer. I don\u{2019}t have your words any more. Please say it again.".into(), vec![]));
+    }
+
+    #[test]
+    fn a_card_that_comes_by_itself_leaves_an_answer_on_the_screen() {
+        let mut d = open(&folder("reading"), T);
+        let r = drafts(&ask(&mut d, T, WORDS, true)).remove(0).0;
+        d.set_screen(true, false);
+        assert!(card(&d.tick(T + 10_000.0)).is_none(), "the user reads an answer");
+        assert!(card(&d.on_drafted(T + 11_000.0, &r, true, None)).is_none(), "the app's answer came late");
+        assert!(card(&d.on_hook(T + 11_500.0, Hook::Status)).is_some(), "but the user who asks sees it at once");
+        let id = d.card().unwrap().to_string();
+        d.on_choice(T + 11_600.0, &id, false, None, Some("replaced"));
+        assert!(card(&d.tick(T + 13_000.0)).is_none());
+        d.set_screen(true, true);
+        assert!(card(&d.tick(T + 15_000.0)).is_some());
     }
 
     #[test]
@@ -1089,10 +1360,10 @@ mod tests {
     #[test]
     fn a_card_waits_for_a_free_screen_and_comes_back_twice() {
         let mut d = open(&folder("screen"), T);
-        d.set_free(false);
+        d.set_screen(false, false);
         assert!(card(&ask(&mut d, T, WORDS, false)).is_none());
         assert!(d.tick(T + 1_000.0).is_empty());
-        d.set_free(true);
+        d.set_screen(true, true);
         let mut shown = 0;
         for s in 2..20 {
             if card(&d.tick(T + s as f64 * 1_000.0)).is_some() {

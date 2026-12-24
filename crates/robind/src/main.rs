@@ -892,6 +892,13 @@ impl Brains {
     }
 
     // Region "dot".
+    /// `screen`: with what is about to be sent.
+    fn dot_screen(&mut self, connected: bool, screen: &jobs::Screen) {
+        let now = now_ms();
+        let free = connected && !self.teach.active() && screen.waiting(now).is_none_or(|id| self.dot.owns(id));
+        self.dot.set_screen(free, !self.busy() && !screen.reading(now));
+    }
+
     fn dot_outs(&mut self, outs: Vec<DOut>) -> Vec<Out> {
         let mut res = vec![];
         for o in outs {
@@ -913,14 +920,6 @@ impl Brains {
                         let ok = program.is_some_and(|p| dot::copy(&p, &text));
                         let _ = tx.send(Ev::DotCopied(reference, ok, page));
                     });
-                }
-                DOut::OpenChat { id } => {
-                    let app = [PathBuf::from("/Applications/ChatGPT.app"), home_dir().join("Applications/ChatGPT.app")].into_iter().find(|p| p.exists());
-                    let action = match app {
-                        Some(p) => robind::ipc::Action::OpenApp { path: p.to_string_lossy().into_owned() },
-                        None => robind::ipc::Action::OpenUrl { url: dot::WEB_PAGE.into() },
-                    };
-                    res.push(Out::Send(Outgoing::Action { id, action }));
                 }
             }
         }
@@ -2625,7 +2624,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         engine.set_tour(b.teach.touring());
         engine.set_jobs(b.jobs.running() > 0);
         b.jobs.set_lesson(b.teach.active());
-        b.dot.set_free(client.is_some() && !b.teach.active() && b.screen.waiting(now_ms()).is_none_or(|id| b.dot.owns(id)));
+        let screen = b.screen.clone();
+        b.dot_screen(client.is_some(), &screen);
         engine.set_last_task_end(b.hands.last_ended_at());
         engine.set_front_app(b.front.as_deref());
         // The history graph is reloaded when a refresh replaced it (its mtime, checked at most once a minute).
@@ -2721,6 +2721,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 b.jobs.set_screen_free(screen.free(now_ms()));
                 let r = b.jobs.tick(now_ms(), busy);
                 outs.extend(b.jobs_outs(r));
+                for o in &outs {
+                    if let Out::Send(m) = o {
+                        screen.sent(now_ms(), m);
+                    }
+                }
+                b.dot_screen(client.is_some(), &screen);
                 let r = b.dot.tick(now_ms());
                 outs.extend(b.dot_outs(r));
                 outs.extend(b.watch_tick(now_ms()));

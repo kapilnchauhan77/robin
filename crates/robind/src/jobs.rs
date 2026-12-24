@@ -461,7 +461,12 @@ impl Screen {
     }
 
     pub fn free(&self, now: f64) -> bool {
-        self.choice.as_ref().is_none_or(|c| c.1 <= now) && now >= self.shown_until
+        self.waiting(now).is_none() && !self.reading(now)
+    }
+
+    /// An answer, another card without buttons or ink is up.
+    pub fn reading(&self, now: f64) -> bool {
+        now < self.shown_until
     }
 }
 

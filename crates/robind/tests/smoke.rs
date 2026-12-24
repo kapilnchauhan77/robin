@@ -928,6 +928,22 @@ mod home {
     }
 
     #[test]
+    fn a_dot_card_that_comes_by_itself_leaves_the_card_the_user_is_reading() {
+        let mut h = start(&[("Robin/outbox/R-7K2Q.json", &outbox("book a table for four"))]);
+        let card = next(&mut h.s, "choice_card", 8000).unwrap();
+        click(&mut h.s, &card, "Open in ChatGPT");
+        next(&mut h.s, "dot_draft", 5000).unwrap();
+        // The app does not say whether the link opened. Shortly before robind gives up on that, the user says something.
+        std::thread::sleep(Duration::from_millis(8000));
+        send(&mut h.s, transcript(1, "Robin, quiet.", true, Some(now_ms() - 50.0)));
+        let ttl = next(&mut h.s, "card", 1800).expect("what the user reads")["ttl_ms"].as_u64().unwrap();
+        let up = Instant::now();
+        let card = next(&mut h.s, "choice_card", 15_000).unwrap();
+        assert_eq!(card["text"], "I\u{2019}m not sure ChatGPT opened.");
+        assert!(up.elapsed() + Duration::from_millis(200) >= Duration::from_millis(ttl), "after {:?} of {ttl} ms", up.elapsed());
+    }
+
+    #[test]
     fn no_word_for_the_dot_reaches_a_log_the_audit_file_or_an_address() {
         const MARK: &str = "zebrafinch";
         let mut h = start(&[("Robin/outbox/R-7K2Q.json", &outbox(&format!("book {MARK} for four")))]);

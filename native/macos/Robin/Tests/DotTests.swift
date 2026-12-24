@@ -10,6 +10,8 @@ extension Tests {
         noLinkOpensWhen()
         theLinkHoldsTheWholeText()
         onlyOpenAIsAppGetsTheWords()
+        withoutATextTheSameAppComesToTheFront()
+        noPartOfARequestIsCut()
     }
 
     // MARK: dot
@@ -17,7 +19,7 @@ extension Tests {
     /// A Mac with ChatGPT on it that notes what was opened.
     @MainActor final class FakeMac {
         var app: URL? = URL(fileURLWithPath: "/Applications/ChatGPT.app"), genuine = true, sinceKey = 60.0, opens = true
-        private(set) var links: [URL] = []
+        private(set) var links: [URL] = [], fronts: [URL] = []
         /// The file of opened drafts, as the opener found it.
         private(set) var onDisk: String?
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("robin-dot-\(UUID().uuidString)/dot-opened.json")
@@ -31,11 +33,11 @@ extension Tests {
                 self.links.append(link)
                 self.onDisk = try? String(contentsOf: self.file, encoding: .utf8)
                 return self.opens
-            }), file: other ?? file) { self.sent.append($0) }
+            }, front: { self.fronts.append($0); return self.opens }), file: other ?? file) { self.sent.append($0) }
         }
 
-        func draft(_ l: DotLink, _ ref: String = "R-7K2Q") {
-            guard let d = DotDraft(["ref": ref, "text": "book a table"]) else { return Tests.check(false, "a draft") }
+        func draft(_ l: DotLink, _ ref: String = "R-7K2Q", text: String = "book a table") {
+            guard let d = DotDraft(["ref": ref, "text": text]) else { return Tests.check(false, "a draft") }
             var done = false
             Task { await l.open(d); done = true }
             let end = Date().addingTimeInterval(20)
@@ -97,6 +99,40 @@ extension Tests {
             check(DotLink.signed(gpt, DotLink.bundle, by: "2DC432GLL2"), "OpenAI's own app passes")
             check(!DotLink.signed(gpt, DotLink.bundle, by: "AAAAAAAAAA"), "another team does not")
         }
+    }
+
+    static func withoutATextTheSameAppComesToTheFront() {
+        let mac = FakeMac()
+        // Wherever it is stored and whatever its file is called.
+        let app = URL(fileURLWithPath: "/Volumes/Other/Renamed.app")
+        mac.app = app
+        // The user just clicked a button of Robin's: a key before that does not matter.
+        mac.sinceKey = 0.1
+        mac.draft(mac.link(), "chat1", text: "")
+        check(mac.fronts == [app] && mac.links.isEmpty && same(mac.sent.last, ["type": "dot_drafted", "ref": "chat1", "ok": true]), "to the front, and no link: \(mac.sent)")
+        mac.genuine = false
+        mac.draft(mac.link(), "chat2", text: "")
+        check(mac.fronts.count == 1 && mac.sent.last?["code"] as? String == "not_openai", "another app called ChatGPT stays where it is")
+        mac.app = nil
+        mac.draft(mac.link(), "chat3", text: "")
+        check(mac.fronts.count == 1 && mac.sent.last?["code"] as? String == "no_app", "robind opens the page then")
+    }
+
+    /// The cards robind makes of long requests (`a_long_request_can_be_read_to_its_end_before_it_leaves` in dot.rs).
+    static func noPartOfARequestIsCut() {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../../../crates/robind/tests/fixtures/dot_cards.json")
+        let all = (try? JSONSerialization.jsonObject(with: Data(contentsOf: url))) as? [[String: Any]] ?? []
+        let cards = all.flatMap { $0["cards"] as? [String] ?? [] }
+        check(all.count == 6 && cards.count > 12, "the fixture: \(cards.count) cards")
+        func height(_ text: String) -> CGFloat {
+            let card = Card(panel: HiddenPanel(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: true))
+            card.show(text, ttlMs: 60_000, error: false)
+            return card.panel.frame.height
+        }
+        // A card this high may have been cut.
+        let most = height(String(repeating: "line\n", count: 40))
+        for c in cards { check(height(c) < most, "cut: \(c.prefix(60))") }
+        check(height((all.first?["words"] as? String) ?? "") == most, "on one card it would be")
     }
 
     // MARK: mail

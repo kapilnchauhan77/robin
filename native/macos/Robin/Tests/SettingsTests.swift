@@ -830,6 +830,17 @@ extension Tests {
         r.put("Four.", r.files.me)
         r.tell()
         check(within { r.model.meText == "Four." } && r.model.meProblem == nil, "an outside change follows")
+
+        // Nobody may read it any more. robind goes on with the version from before.
+        var s = r.state(), me = s["me"] as! [String: Any]
+        me["file"] = ["state": "unreadable", "in_use": "older", "rev": SettingsFile.rev(Data("Four.".utf8))]
+        s["me"] = me
+        chmod(r.files.me.path, 0)
+        r.model.receive(s)
+        check(within { r.model.meProblem == .unreadable } && r.model.meText == "Four.", "the row says so before anything is typed")
+        chmod(r.files.me.path, 0o600)
+        r.tell()
+        check(within { r.model.meProblem == nil }, "readable again")
         r.model.setVisible(false)
     }
 

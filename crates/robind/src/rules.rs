@@ -422,9 +422,10 @@ fn rev(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
-/// The file's time and size, None when there is no file. A link to nothing is there but cannot be read.
+/// The file's time and size, None when there is no file. A link to nothing is there but cannot be read. Opens the file:
+/// one that may no longer be read keeps its time and size.
 fn stat(path: &Path) -> Result<Option<Stamp>, FileStatus> {
-    match std::fs::metadata(path) {
+    match std::fs::File::open(path).and_then(|f| f.metadata()) {
         Ok(m) => m.modified().map(|t| Some((t, m.len()))).map_err(|_| FileStatus::Unreadable),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::fs::symlink_metadata(path).is_err() => Ok(None),
         Err(_) => Err(FileStatus::Unreadable),
@@ -818,6 +819,12 @@ mod tests {
         assert_eq!(state(&live), (FileStatus::Unreadable, InUse::None));
         mode(0o600);
         assert!(live.poll_now(), "tried again without an edit");
+        mode(0o000);
+        assert!(!live.poll_now());
+        assert_eq!(state(&live), (FileStatus::Unreadable, InUse::Older), "closed while it is in use");
+        mode(0o600);
+        assert!(live.poll_now());
+        assert_eq!(state(&live), (FileStatus::Ok, InUse::File));
     }
 
     #[test]

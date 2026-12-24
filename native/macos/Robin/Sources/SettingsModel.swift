@@ -925,8 +925,8 @@ final class SettingsModel: ObservableObject {
         if s != state { state = s }
         if s.rules.file.ok { writtenQuiet = nil }
         settle(s)
-        // me.md was changed outside while nothing here waits to be saved.
-        if visible, meLoaded, meProblem == .unreadable ? s.me.file.ok : s.me.file.rev != meBase { openMe() }
+        // me.md was changed outside while nothing here waits to be saved. One that robind can't read keeps its old `rev`.
+        if visible, meLoaded, meProblem == .unreadable ? s.me.file.ok : s.me.file.broken || s.me.file.rev != meBase { openMe() }
         valuesChanged()
         answer(new.replyTo, .state(new))
         // robind did not answer the check of a rule being written: again, now that it is there.

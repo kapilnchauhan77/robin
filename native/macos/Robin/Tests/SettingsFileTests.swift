@@ -121,6 +121,7 @@ extension Tests {
         robinsHandsStayOffItsOwnSettings(daemon, socket)
         typingThatSettingsCutOffSaysSo(daemon)
         actionsLandOnlyWhereTheyWereJudged(daemon, socket)
+        aWindowThatWasNotReadInFullSaysSo()
         nothingHappensInAnIgnoredApp(daemon, socket)
         whatStillWaitsStopsWithTheTask(daemon, socket)
         keysInSettings(daemon, socket)
@@ -685,8 +686,52 @@ extension Tests {
         front = 2
         for a in [key, click, byPoint, ["kind": "type", "text": "a"]] { check(error(a) == "another app is in front" && events.isEmpty, "another app came to the front") }
 
+        // A key that presses the focused button, and typing, go to the control robind saw with the focus.
+        front = 1
+        var hasFocus = true
+        hands.focused = { _ in hasFocus }
+        let into: [[String: Any]] = [["kind": "key", "keys": "space", "into": "e1"], ["kind": "type", "text": "a", "into": "e1"]]
+        for a in into { check(error(a) == "none" && events == [.keyDown, .keyUp], "it still has the focus") }
+        now = "Place order"
+        for a in into { check(error(a) == "the control changed" && events.isEmpty, "the page gave the focused button another label") }
+        now = "Continue"
+        hasFocus = false
+        for a in into { check(error(a) == "another control has the focus" && events.isEmpty, "the page moved the focus") }
+
         check(AXSnapshot.sameLabel("Pause, 0:42", "Pause, 0:43") && AXSnapshot.sameLabel("1:59:59 left", "2:00 left"), "a clock in a label runs on")
         check(!AXSnapshot.sameLabel("Pay 5 euros", "Pay 500 euros"), "an amount does not")
+    }
+
+    static func aWindowThatWasNotReadInFullSaysSo() {
+        // A chain of groups down to `depth`, and in the last one a button with a group beside it whose text is one level deeper.
+        func walk(depth: Int, groupY: CGFloat = 60, extra: Int = 0) -> AXWalk {
+            func node(_ role: String, _ y: CGFloat, _ label: String? = nil, _ kids: [pid_t] = []) -> AXSnapshot.Attrs {
+                var a = AXSnapshot.Attrs()
+                (a.role, a.title, a.value) = (role, label, label)
+                a.frame = CGRect(x: 100, y: y, width: 200, height: 20)
+                a.children = kids.map(AXUIElementCreateApplication)
+                return a
+            }
+            var tree: [pid_t: AXSnapshot.Attrs] = [:]
+            for d in 0..<depth { tree[pid_t(d + 1)] = node("AXGroup", 100, nil, [pid_t(d + 2)]) }
+            tree[pid_t(depth)]?.children = [900, 901].map(AXUIElementCreateApplication) + (0..<extra).map { AXUIElementCreateApplication(pid_t(2000 + $0)) }
+            tree[900] = node("AXButton", 100, "OK")
+            tree[901] = node("AXGroup", groupY, nil, [902])
+            tree[902] = node("AXStaticText", groupY, "Delete this repository?")
+            var out = AXWalk()
+            AXSnapshot.list(AXUIElementCreateApplication(1), visible: CGRect(x: 0, y: 0, width: 1000, height: 1000), deadline: CFAbsoluteTimeGetCurrent() + 5, into: &out) { el in
+                var pid: pid_t = 0
+                AXUIElementGetPid(el, &pid)
+                return tree[pid]
+            }
+            return out
+        }
+        let labels = { (w: AXWalk) in w.elements.compactMap { $0["label"] as? String } }
+        let whole = walk(depth: 13), deep = walk(depth: 14)
+        check(!whole.cut && labels(whole) == ["OK", "Delete this repository?"], "all of it is there")
+        check(deep.cut && labels(deep) == ["OK"], "the question beside the button is nested too deep")
+        check(!walk(depth: 14, groupY: 700).cut, "what is missing is far from any button")
+        check(walk(depth: 13, extra: 299).cut, "more children than are read")
     }
 
     static func nothingHappensInAnIgnoredApp(_ d: Daemon, _ s: FakeSocket) {
@@ -714,6 +759,18 @@ extension Tests {
         // The step waits for the browser's extension, which is not there.
         setenv("ROBIN_BROWSER_SOCK", dir.appendingPathComponent("b.sock").path, 1)
         check(outcome(hands, s, ["kind": "skill", "name": "browser.tabs"]) { hands.cancel("1") } == "stopped", "a step that waits for the browser")
+
+        // The app was busy: the step and the stop both waited for it.
+        let button = AXUIElementCreateApplication(9_999_991)
+        var events = 0
+        hands.post = { _ in events += 1 }
+        hands.trusted = { true }
+        hands.owner = { _ in [] }
+        hands.hit = { _ in button }
+        hands.frontPid = { 1 }
+        for a: [String: Any] in [["kind": "click", "x": 5.0, "y": 5.0], ["kind": "key", "keys": "cmd+return"], ["kind": "open_url", "url": "http://example.com"]] {
+            check(outcome(hands, s, a) { hands.cancel("1") } == "stopped" && events == 0, "a step that has not begun")
+        }
 
         var typed = 0, done = false, said: String?
         let typing = ActStop()

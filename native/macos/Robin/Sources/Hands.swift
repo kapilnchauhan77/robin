@@ -153,6 +153,8 @@ final class Hands {
     var hit: @MainActor (CGPoint) -> AXUIElement? = Hands.element(at:)
     /// The label an element has now.
     var label: (AXUIElement) -> String? = AXSnapshot.label(of:)
+    /// Whether an element has the keyboard focus now.
+    var focused: (AXUIElement) -> Bool = AXSnapshot.isFocused
     private var running: [String: ActStop] = [:]
 
     init(daemon: Daemon, actions: Actions) {
@@ -192,6 +194,8 @@ final class Hands {
     // MARK: dispatch
 
     private func perform(_ kind: String, _ a: [String: Any], _ exclude: [String], _ stop: ActStop) async throws -> HOutcome {
+        // The stop came while the app was busy. What follows, up to the first event, runs in one go: no later stop fits in.
+        if stop.isSet { throw HErr(ActStop.error) }
         switch kind {
         case "wait":
             let ms = min(3000, max(0, (a["ms"] as? Double) ?? 0))
@@ -235,10 +239,12 @@ final class Hands {
             try await setValue(a, stop)
         case "type":
             guard let text = a["text"] as? String else { throw HErr("missing text") }
+            try focusStays(a)
             try guardSecureFocus()
             try await typeText(text, stop)
         case "key":
             guard let k = a["keys"] as? String, let combo = KeyParser.parse(k, .current()) else { throw HErr("unknown key") }
+            try focusStays(a)
             if combo.printable, combo.flags.intersection([.maskCommand, .maskControl]).isEmpty { try guardSecureFocus() }
             postKey(combo.code, combo.flags)
         case "click":
@@ -307,6 +313,14 @@ final class Hands {
     private func unchanged(_ e: AXEntry) throws {
         guard let now = label(e.el) else { throw HErr("element is gone or its app did not respond") }
         guard AXSnapshot.sameLabel(now, e.label) else { throw HErr("the control changed") }
+    }
+
+    /// `into`: the control that had the focus when robind judged a key or a text. It goes nowhere else.
+    private func focusStays(_ a: [String: Any]) throws {
+        guard a["into"] != nil else { return }
+        let e = try entry(a, "into")
+        try unchanged(e)
+        guard focused(e.el) else { throw HErr("another control has the focus") }
     }
 
     private func focus(_ e: AXEntry) throws {

@@ -217,9 +217,12 @@ enum Kind {
 
 impl Session {
     /// Starts the CLI. Events go to `tx` tagged with `id`. `cwd` should be a directory with no CLAUDE.md.
-    pub fn spawn(id: u64, claude: &Path, model: &str, cwd: &Path, tx: UnboundedSender<(u64, Event)>) -> std::io::Result<Session> {
+    pub fn spawn(id: u64, claude: &Path, model: &str, effort: &str, cwd: &Path, tx: UnboundedSender<(u64, Event)>) -> std::io::Result<Session> {
+        if !crate::brain::may_run(claude) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
         let mut cmd = Command::new(claude);
-        cmd.args(["-p", "--model", model, "--effort", "low", "--system-prompt", SYSTEM, "--tools", ""])
+        cmd.args(["-p", "--model", model, "--effort", effort, "--system-prompt", SYSTEM, "--tools", ""])
             .args(["--settings", r#"{"disableAllHooks":true,"alwaysThinkingEnabled":false}"#, "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"])
             .args(["--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages", "--verbose"])
             .current_dir(cwd)
@@ -270,14 +273,15 @@ impl Session {
 
     /// A drawing conversation on the Codex app-server. It reports the ChatGPT sign-in as the account (the
     /// app-server checked it at start: a signed-out or API-key Codex is never up), then streams each reply.
-    pub fn spawn_codex(id: u64, codex: crate::codex::Codex, tx: UnboundedSender<(u64, Event)>) -> Session {
+    pub fn spawn_codex(id: u64, codex: crate::codex::Codex, model: &str, effort: &str, tx: UnboundedSender<(u64, Event)>) -> Session {
         let (in_tx, mut in_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let home = Arc::new(OnceLock::new());
         let at = home.clone();
         let unasked = Arc::new(AtomicBool::new(false));
         let quiet = unasked.clone();
+        let (model, effort) = (model.to_string(), effort.to_string());
         let task = tokio::spawn(async move {
-            let mut th = match codex.thread(SYSTEM, "low").await {
+            let mut th = match codex.thread(&model, SYSTEM, &effort).await {
                 Ok(t) => t,
                 Err(_) => {
                     let _ = tx.send((id, Event::Exited));
@@ -382,7 +386,7 @@ mod tests {
             std::fs::set_permissions(d.path().join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let _s = Session::spawn(1, &d.path().join("claude"), "m", d.path(), tx).unwrap();
+        let _s = Session::spawn(1, &d.path().join("claude"), "m", "low", d.path(), tx).unwrap();
         let (_, ev) = rx.recv().await.unwrap();
         assert!(matches!(ev, Event::Result { is_error: false, .. }), "{ev:?}");
     }
@@ -392,7 +396,7 @@ mod tests {
         let f = crate::codex::fake::Fake::new();
         let c = crate::codex::Codex::with_backoff(f.launch(), PathBuf::from("/tmp"), "m", "low", std::time::Duration::from_millis(40));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut s = Session::spawn_codex(7, c, tx);
+        let mut s = Session::spawn_codex(7, c, "", "low", tx);
         s.initialize().await.unwrap();
         let (sid, ev) = rx.recv().await.unwrap();
         assert_eq!(sid, 7);
@@ -429,7 +433,7 @@ mod tests {
         f.die_after_turns = 1;
         let c = crate::codex::Codex::with_backoff(f.launch(), PathBuf::from("/tmp"), "m", "low", std::time::Duration::from_millis(40));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut s = Session::spawn_codex(3, c, tx);
+        let mut s = Session::spawn_codex(3, c, "", "low", tx);
         assert!(s.is_codex());
         s.send("hi").await.unwrap();
         while !matches!(rx.recv().await, Some((_, Event::Result { .. }))) {}

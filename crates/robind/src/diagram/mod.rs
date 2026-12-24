@@ -17,6 +17,7 @@ pub mod trigger;
 use crate::apps::normalize;
 use crate::attention::{about_person, find_wake, split_wake, talk_before_name, FOLLOW_MS};
 use crate::audit;
+use crate::brain::Step;
 use crate::engine::Out;
 use crate::ipc::{Outgoing, PresenceState, Transcript};
 use board::{Board, BoardEvent};
@@ -56,7 +57,8 @@ pub const ROTATE_TURNS: u32 = 12;
 /// The next session starts warming this many turns in, so it is ready by ROTATE_TURNS.
 pub const PREWARM_TURNS: u32 = 10;
 const MAX_FAILURES: u32 = 3;
-/// After a Codex drawing session fails (its app-server died or hung), new sessions use Claude for this long.
+/// After a drawing session fails (its AI died, hung or refused), new sessions use the other AI for this long, where the
+/// role has one.
 const CODEX_OFF_MS: f64 = 60_000.0;
 /// How often the spare session is looked at while nobody draws: one on an app-server that was replaced keeps the old
 /// process alive.
@@ -83,6 +85,11 @@ fn debug_text() -> bool {
     *ON.get_or_init(|| std::env::var("ROBIN_DIAGRAM_DEBUG").is_ok_and(|v| v == "1"))
 }
 
+/// Small edits of the graph need no more than low effort, unless the user asked for it.
+fn effort(s: &Step) -> &str {
+    if s.effort.is_empty() { "low" } else { &s.effort }
+}
+
 fn now_ms() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
 }
@@ -104,37 +111,39 @@ pub enum DgIn {
     /// A message for the lesson board page (teach.rs tours): a callout (C1) or the code panel (C2). Kept for pages
     /// that connect later. Dropped when no lesson board is up.
     LessonMsg(Value),
+    /// Another model draws from the next drawing on. One that is running keeps the session it has.
+    Models(Models),
     /// The app connected or went away: its utterance numbers start again. What was heard so far goes to the model.
     Reset,
     Shutdown,
 }
 
-pub struct Config {
+/// Who draws.
+#[derive(Clone, Default)]
+pub struct Models {
+    /// The models of the drawing, first to last (`providers::chain`).
+    pub steps: Vec<Step>,
     pub claude: Option<PathBuf>,
-    /// The warm Codex app-server: drawing uses it while it is up, Claude otherwise.
+    /// The warm Codex app-server.
     pub codex: Option<crate::codex::Codex>,
-    /// Keep one warm Codex session ready for the next drawing (`ROBIN_DIAGRAM_SPARE`, on unless it is 0).
+}
+
+pub struct Config {
+    pub ai: Models,
+    /// Keep one warm session ready for the next drawing while Codex draws (`ROBIN_DIAGRAM_SPARE`, on unless it is 0).
     pub spare: bool,
-    pub model: String,
     pub boards_dir: PathBuf,
     pub assets: Option<PathBuf>,
     /// Print the board URL instead of opening it in the default browser (tests).
     pub no_open: bool,
 }
 
-/// The Claude model that draws when Codex does not.
-pub fn claude_model() -> String {
-    std::env::var("ROBIN_DIAGRAM_MODEL").unwrap_or_else(|_| "haiku".into())
-}
-
 impl Config {
-    pub fn from_env() -> Config {
+    pub fn from_env(ai: Models) -> Config {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         Config {
-            claude: session::find_claude(),
-            codex: crate::brain::Brain::current().codex(),
+            ai,
             spare: !std::env::var("ROBIN_DIAGRAM_SPARE").is_ok_and(|v| v == "0"),
-            model: claude_model(),
             boards_dir: std::env::var_os("ROBIN_BOARDS_DIR").map(PathBuf::from).unwrap_or_else(|| home.join("Robin/boards")),
             assets: board::find_assets(),
             no_open: std::env::var("ROBIN_BOARD_NO_OPEN").is_ok_and(|v| v == "1"),
@@ -1362,6 +1371,7 @@ struct Ctl {
     idle_at: Option<f64>,
     cwd: PathBuf,
     codex_off_until: f64,
+    claude_off_until: f64,
     /// A new drawing asked for while the last one finishes, and everything after it: taken once that is saved.
     waiting: Vec<DgIn>,
     /// One warm Codex session for the next drawing. Nobody waits for it: when it fails it is only thrown away.
@@ -1406,12 +1416,15 @@ async fn run(
         idle_at: None,
         cwd,
         codex_off_until: 0.0,
+        claude_off_until: 0.0,
         waiting: Vec::new(),
         spare: None,
         spare_at: None,
     };
     // Its thread waits for the app-server, which is starting now too.
-    c.make_spare(now_ms());
+    if c.wants_spare() {
+        c.make_spare(now_ms());
+    }
     loop {
         let sleep = c.deadline().map(|d| Duration::from_secs_f64(((d - now_ms()).max(0.0)) / 1000.0)).unwrap_or(Duration::from_secs(3600));
         tokio::select! {
@@ -1488,16 +1501,50 @@ impl Ctl {
         d
     }
 
+    /// The model a session that starts now asks: the first one whose AI works. When none does, one that is there.
+    fn step(&self, now: f64) -> Option<Step> {
+        let there = |s: &&Step| self.there(s);
+        let works = |s: &&Step| if s.backend == "codex" { self.codex_works(now) } else { now >= self.claude_off_until };
+        let mut steps = self.cfg.ai.steps.iter().filter(there);
+        let last = steps.clone().last();
+        steps.find(works).or(last).cloned()
+    }
+
+    /// The AI of this step is on this Mac.
+    fn there(&self, s: &Step) -> bool {
+        match s.backend.as_str() {
+            "codex" => self.cfg.ai.codex.is_some(),
+            "claude" => self.cfg.ai.claude.is_some(),
+            _ => false,
+        }
+    }
+
+    /// The AI of a session failed: it is left alone for a while. True when the other one takes over.
+    fn take_over(&mut self, codex: bool, now: f64) -> bool {
+        let other = if codex { "claude" } else { "codex" };
+        let yes = self.cfg.ai.steps.iter().any(|s| s.backend == other && self.there(s)) && (codex || self.codex_works(now));
+        if codex {
+            self.codex_off_until = now + CODEX_OFF_MS;
+        } else if yes {
+            self.claude_off_until = now + CODEX_OFF_MS;
+        }
+        yes
+    }
+
+    /// The AI to name when no session starts.
+    fn ai_name(&self) -> &'static str {
+        if self.cfg.ai.steps.iter().any(|s| s.backend == "claude") { "Claude" } else { "Codex" }
+    }
+
     async fn spawn_session(&mut self, first: &str, seed_rev: u64) -> Option<Slot> {
         self.next_sid += 1;
-        let codex = self.cfg.codex.clone().filter(|c| c.is_up() && now_ms() >= self.codex_off_until);
-        let spawned = match codex {
-            Some(c) => Ok(Session::spawn_codex(self.next_sid, c, self.sess_tx.clone())),
-            None => {
-                let claude = self.cfg.claude.clone()?;
-                let _ = std::fs::create_dir_all(&self.cwd);
-                Session::spawn(self.next_sid, &claude, &self.cfg.model, &self.cwd, self.sess_tx.clone())
-            }
+        let step = self.step(now_ms())?;
+        let spawned = if let Some(c) = self.cfg.ai.codex.clone().filter(|_| step.backend == "codex") {
+            Ok(Session::spawn_codex(self.next_sid, c, &step.model, effort(&step), self.sess_tx.clone()))
+        } else {
+            let claude = self.cfg.ai.claude.clone()?;
+            let _ = std::fs::create_dir_all(&self.cwd);
+            Session::spawn(self.next_sid, &claude, &step.model, effort(&step), &self.cwd, self.sess_tx.clone())
         };
         match spawned {
             Ok(s) => {
@@ -1525,12 +1572,45 @@ impl Ctl {
         self.st.as_ref().is_none_or(|st| st.lesson)
     }
 
+    /// The model of the spare: the drawing's first one, when that is Codex. A Claude process is not kept.
+    fn spare_step(&self) -> Option<&Step> {
+        self.cfg.ai.steps.first().filter(|s| s.backend == "codex" && self.cfg.spare && self.there(s))
+    }
+
+    fn wants_spare(&self) -> bool {
+        self.spare_step().is_some()
+    }
+
+    /// Another model draws. Only a change of the model the spare is on costs the spare, and a new one is warmed at once.
+    fn set_models(&mut self, ai: Models, now: f64) {
+        let old = self.spare_step().cloned();
+        if self.cfg.ai.steps != ai.steps {
+            // The user chose again: every AI gets another try.
+            (self.codex_off_until, self.claude_off_until) = (0.0, 0.0);
+        }
+        self.cfg.ai = ai;
+        let on = |s: &Slot| self.cfg.ai.codex.as_ref().is_some_and(|c| s.s.is_on(c));
+        if self.spare_step() == old.as_ref() && self.spare.as_ref().is_none_or(on) {
+            return;
+        }
+        self.drop_spare();
+        self.spare_at = None;
+        if self.wants_spare() {
+            if self.nobody_draws() {
+                self.make_spare(now);
+            } else {
+                // `check_spare` makes it when the drawing is over.
+                self.spare_at = Some(now);
+            }
+        }
+    }
+
     /// Warms a session on Codex for the next drawing.
     fn make_spare(&mut self, now: f64) {
         self.spare_at = None;
-        let Some(codex) = self.cfg.codex.clone().filter(|_| self.cfg.spare) else { return };
+        let Some((codex, step)) = self.cfg.ai.codex.clone().zip(self.spare_step().cloned()) else { return };
         self.next_sid += 1;
-        let s = Session::spawn_codex(self.next_sid, codex, self.sess_tx.clone());
+        let s = Session::spawn_codex(self.next_sid, codex, &step.model, effort(&step), self.sess_tx.clone());
         s.set_unasked(true);
         self.spare = Some(Slot::new(s, WARM_TURN, 0));
         self.spare_at = Some(now + SPARE_CHECK_MS);
@@ -1543,18 +1623,18 @@ impl Ctl {
     }
 
     fn codex_works(&self, now: f64) -> bool {
-        self.cfg.codex.as_ref().is_some_and(|c| c.is_up()) && now >= self.codex_off_until
+        self.cfg.ai.codex.as_ref().is_some_and(|c| c.is_up()) && now >= self.codex_off_until
     }
 
     /// A drawing that starts now can use the spare.
     fn spare_good(&self, now: f64) -> bool {
-        let (Some(s), Some(codex)) = (&self.spare, &self.cfg.codex) else { return false };
+        let (Some(s), Some(codex)) = (&self.spare, &self.cfg.ai.codex) else { return false };
         self.codex_works(now) && s.s.is_on(codex) && now - s.started < if s.ready { SPARE_MAX_AGE_MS } else { SPARE_WARM_MS }
     }
 
     /// While nobody draws: a spare is there, and it is a good one.
     fn check_spare(&mut self, now: f64) {
-        self.spare_at = (self.cfg.spare && self.cfg.codex.is_some()).then_some(now + SPARE_CHECK_MS);
+        self.spare_at = self.wants_spare().then_some(now + SPARE_CHECK_MS);
         if self.spare_good(now) {
             return;
         }
@@ -1638,6 +1718,7 @@ impl Ctl {
             DgIn::LessonOps(ops) => self.lesson_ops(&ops).await,
             DgIn::LessonEnd => self.end_lesson(),
             DgIn::LessonMsg(m) => self.lesson_msg(&m).await,
+            DgIn::Models(ai) => self.set_models(ai, now_ms()),
             DgIn::Shutdown => self.stop("shutdown", None),
         }
         // Somebody speaks up: the quiet before a waiting end begins again after that.
@@ -1688,8 +1769,12 @@ impl Ctl {
             self.send_next().await;
             return;
         }
-        if self.cfg.claude.is_none() && self.cfg.codex.is_none() {
-            self.fail_start("claude_cli_missing", "Claude CLI not found");
+        if !self.cfg.ai.steps.iter().any(|s| self.there(s)) {
+            let (why, label) = match self.ai_name() {
+                "Claude" => ("claude_cli_missing", "Claude CLI not found"),
+                _ => ("codex_cli_missing", "Codex CLI not found"),
+            };
+            self.fail_start(why, label);
             return;
         }
         let Some(assets) = self.cfg.assets.clone() else {
@@ -1730,7 +1815,7 @@ impl Ctl {
         };
         if slot.is_none() {
             self.st = None;
-            self.fail_start("claude_start", "Claude did not start");
+            self.fail_start("claude_start", &format!("{} did not start", self.ai_name()));
             return;
         }
         self.st.as_mut().unwrap().cur = slot;
@@ -2217,6 +2302,13 @@ impl Ctl {
                         }
                     }
                 }
+                Err(Some(_)) if !slot.s.is_codex() && self.take_over(false, now) => {
+                    if is_cur {
+                        self.session_failed(now, "sign_in").await;
+                    } else if let Some(n) = self.st.as_mut().and_then(|st| st.next.take()) {
+                        n.s.kill();
+                    }
+                }
                 Err(p) => {
                     eprintln!("robind: claude account not usable ({}): refusing", if p.is_some() { "signed out" } else { "API key or other provider" });
                     match p {
@@ -2231,10 +2323,9 @@ impl Ctl {
                     let codex = slot.s.is_codex();
                     eprintln!("robind: {} error: {p:?}", if codex { "codex" } else { "claude" });
                     let why = if p == Problem::SignIn { "sign_in" } else { "limit" };
-                    if codex && self.cfg.claude.is_some() {
-                        // Claude may still work: it takes over.
-                        self.codex_off_until = now + CODEX_OFF_MS;
-                        if let Some(n) = st.next.take_if(|n| n.s.is_codex()) {
+                    if self.take_over(codex, now) {
+                        // The other AI may still work.
+                        if let Some(n) = self.st.as_mut().and_then(|st| st.next.take_if(|n| n.s.is_codex() == codex)) {
                             n.s.kill();
                         }
                         if is_cur {
@@ -2340,11 +2431,12 @@ impl Ctl {
                 self.finish_stop_if_done();
             }
             Event::Exited => {
-                if slot.s.is_codex() {
-                    self.codex_off_until = now + CODEX_OFF_MS;
-                }
+                let codex = slot.s.is_codex();
                 if is_next {
                     st.next = None;
+                }
+                self.take_over(codex, now);
+                if is_next {
                     return;
                 }
                 self.session_failed(now, "exited").await;
@@ -2356,7 +2448,9 @@ impl Ctl {
     /// takes a change back is not, once the turn changed something: the person is told.
     async fn session_failed(&mut self, now: f64, why: &'static str) {
         let Some(st) = self.st.as_mut() else { return };
+        let mut on = "Claude";
         if let Some(old) = st.cur.take() {
+            on = if old.s.is_codex() { "Codex" } else { on };
             old.s.kill();
         }
         st.failures += 1;
@@ -2383,7 +2477,7 @@ impl Ctl {
             st.drawing.push(t);
         }
         if st.failures >= MAX_FAILURES {
-            self.stop("failed", Some("Drawing stopped: Claude failed"));
+            self.stop("failed", Some(&format!("Drawing stopped: {on} failed")));
             return;
         }
         if st.stopping.is_some() {
@@ -2399,7 +2493,7 @@ impl Ctl {
             let rev = st.graph.rev;
             let slot = self.spawn_session(&seed, rev).await;
             if slot.is_none() {
-                self.stop("claude_start", Some("Claude did not start"));
+                self.stop("claude_start", Some(&format!("{} did not start", self.ai_name())));
                 return;
             }
             if let Some(st) = self.st.as_mut() {
@@ -3008,6 +3102,11 @@ mod tests {
         assert_eq!(&s[4..5], "-");
     }
 
+    /// Automatic: Codex, then Claude.
+    fn usual(claude: Option<PathBuf>, codex: Option<crate::codex::Codex>) -> Models {
+        Models { steps: vec![Step::new("codex", "", ""), Step::new("claude", "haiku", "")], claude, codex }
+    }
+
     fn ctl() -> Ctl {
         ctl_out().0
     }
@@ -3018,11 +3117,11 @@ mod tests {
         let (board_tx, _) = mpsc::channel(4);
         let (opened_tx, _) = mpsc::unbounded_channel();
         let (saver, _) = std::sync::mpsc::channel::<SaveJob>();
-        let cfg = Config { claude: None, codex: None, spare: true, model: "haiku".into(), boards_dir: std::env::temp_dir(), assets: None, no_open: true };
+        let cfg = Config { ai: usual(None, None), spare: true, boards_dir: std::env::temp_dir(), assets: None, no_open: true };
         let c = Ctl {
             cfg, out, active: Arc::new(AtomicBool::new(false)), label: Arc::new(std::sync::Mutex::new(String::new())),
             names: Arc::new(std::sync::Mutex::new(Names::default())), sess_tx, board_tx, board: None, st: None, save: Saver::default(), saver,
-            opened_tx, next_sid: 0, idle_at: None, cwd: std::env::temp_dir(), codex_off_until: 0.0, waiting: Vec::new(),
+            opened_tx, next_sid: 0, idle_at: None, cwd: std::env::temp_dir(), codex_off_until: 0.0, claude_off_until: 0.0, waiting: Vec::new(),
             spare: None, spare_at: None,
         };
         (c, seen)
@@ -3032,11 +3131,11 @@ mod tests {
     async fn codex_ctl(f: &crate::codex::fake::Fake) -> (Ctl, UnboundedReceiver<Out>, UnboundedReceiver<(u64, Event)>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("robin-spare-{}", board::random_token()));
         let codex = crate::codex::Codex::with_backoff(f.launch(), dir.clone(), "m", "low", Duration::from_millis(40));
-        drop(codex.thread("s", "low").await.unwrap());
+        drop(codex.thread("", "s", "low").await.unwrap());
         let (mut c, seen) = ctl_out();
         let (sess_tx, events) = mpsc::unbounded_channel();
         c.sess_tx = sess_tx;
-        c.cfg = Config { codex: Some(codex), boards_dir: dir.clone(), assets: Some(dir.clone()), ..c.cfg };
+        c.cfg = Config { ai: usual(None, Some(codex)), boards_dir: dir.clone(), assets: Some(dir.clone()), ..c.cfg };
         (c, seen, events, dir)
     }
 
@@ -3103,15 +3202,15 @@ mod tests {
                 "old" => spare.started -= SPARE_MAX_AGE_MS,
                 "stuck" => (spare.ready, spare.started) = (false, spare.started - SPARE_WARM_MS),
                 "recycled" => {
-                    let codex = c.cfg.codex.clone().unwrap();
+                    let codex = c.cfg.ai.codex.clone().unwrap();
                     for _ in 0..crate::codex::RECYCLE_AFTER {
-                        drop(codex.thread("s", "low").await.unwrap());
+                        drop(codex.thread("", "s", "low").await.unwrap());
                     }
                     assert_eq!(codex.launches(), 2);
                 }
                 _ => {
                     c.codex_off_until = now_ms() + CODEX_OFF_MS;
-                    c.cfg.claude = Some("/usr/bin/true".into());
+                    c.cfg.ai.claude = Some("/usr/bin/true".into());
                 }
             }
             c.start(None).await;
@@ -3129,9 +3228,9 @@ mod tests {
         c.make_spare(now_ms());
         until(&mut c, &mut events, |c| c.spare.as_ref().unwrap().ready).await;
         let sid = c.spare.as_ref().unwrap().s.id;
-        let codex = c.cfg.codex.clone().unwrap();
+        let codex = c.cfg.ai.codex.clone().unwrap();
         for _ in 0..crate::codex::RECYCLE_AFTER {
-            drop(codex.thread("s", "low").await.unwrap());
+            drop(codex.thread("", "s", "low").await.unwrap());
         }
         c.spare_at = Some(0.0);
         c.tick().await;
@@ -3165,7 +3264,7 @@ mod tests {
         c.on_session(sid, Event::Result { is_error: false, problem: None }).await;
         assert!(c.spare.is_none());
         // Codex itself was not there: looked at again soon.
-        c.cfg.codex.as_ref().unwrap().stop();
+        c.cfg.ai.codex.as_ref().unwrap().stop();
         c.make_spare(now_ms());
         let sid = c.spare.as_ref().unwrap().s.id;
         c.on_session(sid, Event::Exited).await;
@@ -3178,8 +3277,8 @@ mod tests {
         for first in ["stall", "limit"] {
             let f = crate::codex::fake::Fake::new();
             let (mut c, _seen, mut events, _) = codex_ctl(&f).await;
-            let codex = c.cfg.codex.clone().unwrap();
-            let look = codex.thread("look", "low").await.unwrap();
+            let codex = c.cfg.ai.codex.clone().unwrap();
+            let look = codex.thread("", "look", "low").await.unwrap();
             c.make_spare(now_ms());
             c.spare.as_mut().unwrap().first = Some(first.into());
             until(&mut c, &mut events, |c| c.spare.is_none()).await;
@@ -3196,7 +3295,7 @@ mod tests {
         c.make_spare(now_ms());
         c.spare.as_mut().unwrap().first = Some("hang".into());
         until(&mut c, &mut events, |c| c.spare.is_none()).await;
-        assert!(!c.cfg.codex.as_ref().unwrap().is_up());
+        assert!(!c.cfg.ai.codex.as_ref().unwrap().is_up());
         assert!(c.spare_at.unwrap() > now_ms() + SPARE_CHECK_MS, "each one is a billed turn");
     }
 
@@ -3209,7 +3308,7 @@ mod tests {
         until(&mut c, &mut events, |c| c.spare.as_ref().unwrap().first.is_none()).await;
         let _s = c.take_spare(now_ms()).unwrap();
         while events.recv().await.unwrap().1 != Event::Exited {}
-        assert!(!c.cfg.codex.as_ref().unwrap().is_up());
+        assert!(!c.cfg.ai.codex.as_ref().unwrap().is_up());
     }
 
     #[tokio::test]
@@ -3224,13 +3323,13 @@ mod tests {
             let (cli, heard) = (dir.join("claude"), dir.join("heard"));
             std::fs::write(&cli, format!("#!/bin/sh\nexec /bin/cat >>'{}'\n", heard.display())).unwrap();
             std::fs::set_permissions(&cli, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-            c.cfg.claude = Some(cli);
-            let codex = c.cfg.codex.clone().unwrap();
+            c.cfg.ai.claude = Some(cli);
+            let codex = c.cfg.ai.codex.clone().unwrap();
             codex.set_fallback(true);
             c.make_spare(now_ms());
             until(&mut c, &mut events, |c| c.spare.as_ref().unwrap().ready).await;
             let spare = c.spare.as_ref().unwrap().s.id;
-            let mut question = codex.thread("look", "low").await.unwrap();
+            let mut question = codex.thread("", "look", "low").await.unwrap();
             f.seen.lock().unwrap().turns_as = Some(refusal);
             if seen_by == "question" {
                 assert!(question.turn(vec![json!({"type": "text", "text": "what is this"})], |_| {}).await.is_err());
@@ -3291,13 +3390,95 @@ mod tests {
     async fn no_spare_on_claude_or_when_it_is_turned_off() {
         let f = crate::codex::fake::Fake::new();
         let (mut c, ..) = codex_ctl(&f).await;
-        let codex = c.cfg.codex.take();
+        let codex = c.cfg.ai.codex.take();
         for (codex, spare) in [(None, true), (codex, false)] {
-            c.cfg = Config { codex, spare, ..c.cfg };
+            c.cfg = Config { ai: usual(None, codex), spare, ..c.cfg };
             c.make_spare(now_ms());
             c.spare_at = Some(0.0);
             c.tick().await;
             assert!(c.spare.is_none() && c.spare_at.is_none());
+        }
+    }
+
+    fn steps(names: &[(&str, &str)]) -> Vec<Step> {
+        names.iter().map(|(ai, model)| Step::new(ai, model, "")).collect()
+    }
+
+    /// The change reaches the drawing as the daemon sends it.
+    async fn models_are(c: &mut Ctl, names: &[(&str, &str)]) {
+        let ai = Models { steps: steps(names), ..c.cfg.ai.clone() };
+        c.take(DgIn::Models(ai)).await;
+    }
+
+    #[tokio::test]
+    async fn the_next_drawing_is_on_the_picked_model_and_the_running_one_keeps_its_session() {
+        let f = crate::codex::fake::Fake::new();
+        let (mut c, _seen, mut events, dir) = codex_ctl(&f).await;
+        c.make_spare(now_ms());
+        until(&mut c, &mut events, |c| c.spare.as_ref().unwrap().ready).await;
+        let warm = c.spare.as_ref().unwrap().s.id;
+        models_are(&mut c, &[("codex", ""), ("claude", "sonnet")]).await;
+        assert_eq!(c.spare.as_ref().unwrap().s.id, warm, "a change behind the first model costs no warm session");
+        c.start(None).await;
+        models_are(&mut c, &[("codex", "sol")]).await;
+        assert_eq!(c.st.as_ref().unwrap().cur.as_ref().unwrap().s.id, warm);
+        assert!(!f.models().contains(&"sol".to_string()), "nothing new while someone draws: {:?}", f.models());
+        c.stop("asked", None);
+        c.tick().await;
+        until(&mut c, &mut events, |c| c.spare.as_ref().unwrap().ready).await;
+        assert_eq!(f.models().last().map(String::as_str), Some("sol"));
+        let next = c.spare.as_ref().unwrap().s.id;
+        c.start(None).await;
+        assert_eq!(c.st.as_ref().unwrap().cur.as_ref().unwrap().s.id, next, "and it was warm");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_drawing_picked_for_claude_warms_no_codex_and_never_starts_on_it() {
+        let f = crate::codex::fake::Fake::new();
+        let (mut c, _seen, mut events, dir) = codex_ctl(&f).await;
+        c.make_spare(now_ms());
+        until(&mut c, &mut events, |c| c.spare.as_ref().unwrap().ready).await;
+        let asked = f.models().len();
+        c.cfg.ai.claude = Some("/bin/cat".into());
+        models_are(&mut c, &[("claude", "sonnet")]).await;
+        c.spare_at = c.spare_at.map(|_| 0.0);
+        c.tick().await;
+        assert!(c.spare.is_none());
+        c.start(None).await;
+        assert!(!c.st.as_ref().unwrap().cur.as_ref().unwrap().s.is_codex());
+        assert_eq!(f.models().len(), asked);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The person is told which AI is at its limit. The other one is asked only when the chain names it.
+    #[tokio::test]
+    async fn a_picked_drawing_model_at_its_limit_moves_to_the_other_ai_only_when_allowed() {
+        let limit = || Event::Result { is_error: true, problem: Some(Problem::Limit) };
+        let codex = ("codex", "sol");
+        let claude = ("claude", "sonnet");
+        for (chain, moves, label) in [
+            (vec![codex], false, "Codex limit reached"),
+            (vec![claude], false, "Claude limit reached"),
+            (vec![codex, claude], true, ""),
+            (vec![claude, codex], true, ""),
+        ] {
+            let f = crate::codex::fake::Fake::new();
+            let (mut c, mut seen, _events, dir) = codex_ctl(&f).await;
+            c.cfg.ai.claude = Some("/bin/cat".into());
+            c.cfg.spare = false;
+            models_are(&mut c, &chain).await;
+            c.start(None).await;
+            let cur = c.st.as_ref().unwrap().cur.as_ref().unwrap();
+            let (sid, on_codex) = (cur.s.id, cur.s.is_codex());
+            assert_eq!(on_codex, chain[0].0 == "codex");
+            marks(&mut seen);
+            c.on_session(sid, limit()).await;
+            let now_on = c.st.as_ref().map(|st| st.cur.as_ref().unwrap().s.is_codex());
+            assert_eq!(now_on, moves.then_some(!on_codex), "{chain:?}");
+            let told = marks(&mut seen).into_iter().find(|m| m.0 == PresenceState::Error).and_then(|m| m.1);
+            assert_eq!(told.as_deref().unwrap_or(""), label, "{chain:?}");
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -3412,7 +3593,7 @@ mod tests {
         assert!(st.graph.nodes.is_empty() && st.queue.is_empty() && st.recent.is_empty());
         assert!(st.tracker.tick(now_ms()).is_empty());
         // Its session dies: the turn is not sent again.
-        c.cfg.claude = Some("/usr/bin/true".into());
+        c.cfg.ai.claude = Some("/usr/bin/true".into());
         c.session_failed(now_ms(), "exited").await;
         assert!(c.st.as_ref().is_none_or(|st| st.queue.is_empty()));
     }
@@ -3430,7 +3611,7 @@ mod tests {
             st.graph.apply(&parse_line(&format!(r#"{{"node":{{"id":"{l}","label":"{l}"}}}}"#)).unwrap().unwrap()).unwrap();
         }
         st.cur = Some(Slot {
-            s: Session::spawn_codex(1, codex, mpsc::unbounded_channel().0), ready: true, init_ok: true, started: now_ms(), turns: 1,
+            s: Session::spawn_codex(1, codex, "", "low", mpsc::unbounded_channel().0), ready: true, init_ok: true, started: now_ms(), turns: 1,
             first_token_ms: vec![], seed_rev: 0, warm_left: 0, first: None,
         });
         st.turn = Some(turn(vec![piece("the db is slow", false)]));
@@ -3486,13 +3667,13 @@ mod tests {
         let codex = crate::codex::Codex::with_backoff(f.launch(), std::env::temp_dir(), "m", "low", Duration::from_millis(40));
         let limit = || Event::Result { is_error: true, problem: Some(Problem::Limit) };
         let slot = |id| Slot {
-            s: Session::spawn_codex(id, codex.clone(), mpsc::unbounded_channel().0), ready: true, init_ok: true, started: now_ms(), turns: 1,
+            s: Session::spawn_codex(id, codex.clone(), "", "low", mpsc::unbounded_channel().0), ready: true, init_ok: true, started: now_ms(), turns: 1,
             first_token_ms: vec![], seed_rev: 0, warm_left: 0, first: None,
         };
         let (mut c, mut seen) = ctl_out();
         c.next_sid = 1;
-        c.cfg.codex = Some(codex.clone());
-        c.cfg.claude = Some(cli);
+        c.cfg.ai.codex = Some(codex.clone());
+        c.cfg.ai.claude = Some(cli);
         c.st = Some(Active::new(now_ms(), "u".into(), false));
         let st = c.st.as_mut().unwrap();
         st.cur = Some(slot(1));
@@ -3503,7 +3684,7 @@ mod tests {
         assert_eq!(texts(&st.queue), vec!["the web app calls the api"]);
         assert!(marks(&mut seen).is_empty());
         // With no Claude CLI the drawing ends and names Codex.
-        c.cfg.claude = None;
+        c.cfg.ai.claude = None;
         c.st.as_mut().unwrap().cur = Some(slot(9));
         c.on_session(9, limit()).await;
         assert!(c.st.is_none());
@@ -3526,7 +3707,7 @@ mod tests {
         let (mut c, seen) = ctl_out();
         let mut st = Active::new(now_ms(), "u".into(), false);
         st.cur = Some(Slot {
-            s: Session::spawn_codex(1, codex, mpsc::unbounded_channel().0), ready: true, init_ok: true, started: now_ms(), turns: 1,
+            s: Session::spawn_codex(1, codex, "", "low", mpsc::unbounded_channel().0), ready: true, init_ok: true, started: now_ms(), turns: 1,
             first_token_ms: vec![], seed_rev: 0, warm_left: 0, first: None,
         });
         st.turn = Some(turn(pieces));
@@ -3733,7 +3914,7 @@ mod tests {
     async fn an_end_counts_once_its_turn_was_answered_not_when_the_session_broke() {
         let (mut c, _seen) = asked(vec![piece("that is enough for now", true)]);
         // Something that starts, for the next session.
-        c.cfg.claude = Some("/bin/cat".into());
+        c.cfg.ai.claude = Some("/bin/cat".into());
         c.on_session(1, Event::Delta(format!("{END}\n"))).await;
         c.on_session(1, Event::Exited).await;
         let st = c.st.as_ref().expect("still drawing");
@@ -3884,7 +4065,7 @@ mod tests {
             (vec![("Robin from support sends more of them back.", false)], true, vec!["Robin from support sends more of them back."]),
         ] {
             let (mut c, mut seen) = asked(said.iter().map(|(t, request)| piece(t, *request)).collect());
-            c.cfg.claude = Some(cli.clone());
+            c.cfg.ai.claude = Some(cli.clone());
             if drew {
                 c.on_session(1, Event::Delta(format!("{}\n", r#"{"node":{"id":"a","label":"Ledger"}}"#))).await;
             }

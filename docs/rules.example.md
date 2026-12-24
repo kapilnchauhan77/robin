@@ -4,6 +4,7 @@ Copy this file to `~/Robin/rules.md` and edit it. Robin reloads it within 2 seco
 One rule per line. `Never` and `Ask first` lines can only make Robin stricter than its built-in safety policy.
 A line matches an action when all of its main words appear in the action's description ("send money" matches "Send money to Dana").
 To limit a `Never` or `Ask first` line to one app, end it with "in" and the app's name in backticks, as below.
+It then counts while that app is in front, and when Robin uses that app or a connector of that name from another one.
 
 ## Never
 - send money

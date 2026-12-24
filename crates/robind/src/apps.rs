@@ -135,6 +135,11 @@ impl AppIndex {
         self.entries.iter().find(|e| e.norm == norm)
     }
 
+    /// `name` is an installed app's own name, in any letter case.
+    pub fn has(&self, name: &str) -> bool {
+        self.entries.iter().any(|e| e.name.to_lowercase() == name.to_lowercase())
+    }
+
     /// Unique app whose name words start with the target words (whole words). When none does, the unique one whose
     /// name ends with them ("chrome" is Google Chrome, "settings" is System Settings).
     pub fn loose(&self, norm: &str) -> Option<&AppEntry> {

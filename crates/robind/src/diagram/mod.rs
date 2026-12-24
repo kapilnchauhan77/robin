@@ -1342,7 +1342,7 @@ impl Ctl {
             min(st.page_check_at);
             min(st.status_until);
             min(st.tracker.deadline());
-            if st.end_waits && st.turn.is_none() {
+            if st.end_waits && st.turn.is_none() && st.stopping.is_none() {
                 let now = now_ms();
                 if st.nothing_against_end(now) {
                     min(Some(st.end_clear.map_or(0.0, |t| t + END_CLEAR_MS)));
@@ -3662,6 +3662,23 @@ mod tests {
         c.on_transcript(&tr(6, "Robin, also", false, None), true).await;
         c.tick().await;
         assert!(c.st.as_ref().expect("he speaks").end_clear.is_none());
+    }
+
+    /// "Stop drawing" while an end waits and a new session warms up: nothing is due before the stop's own limit.
+    #[tokio::test]
+    async fn a_stop_while_an_end_waits_does_not_keep_the_loop_busy() {
+        let (mut c, _seen) = end_waits(&["looks good"]).await;
+        let st = c.st.as_mut().unwrap();
+        st.turn = None;
+        st.queue = vec![piece("The gateway sends orders to the ledger.", false)];
+        st.cur.as_mut().unwrap().ready = false;
+        c.take(DgIn::Cmd(DiagramCmd::Stop)).await;
+        c.st.as_mut().expect("the talk still waits for the session").page_check_at = None;
+        for _ in 0..3 {
+            let due = c.deadline().unwrap();
+            assert!(due > now_ms() + STOP_FINISH_MS / 2.0, "it wakes up in {} ms", due - now_ms());
+            c.tick().await;
+        }
     }
 
     #[tokio::test]

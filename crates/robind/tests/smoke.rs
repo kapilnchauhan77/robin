@@ -284,6 +284,42 @@ fn robin_quiet_shows_while_the_app_cannot_write_it_and_a_repaired_file_ends_it()
     assert!(answer_is_spoken(&mut s, 2));
 }
 
+#[test]
+fn what_did_i_miss_says_when_notification_summaries_are_off() {
+    let (d, mut s, _) = start();
+    let mut ask = |u: i64| {
+        send(&mut s, transcript(u, "Robin, what did I miss?", true, Some(now_ms() - 50.0)));
+        next(&mut s, "card", 5000).expect("an answer")["text"].as_str().unwrap().to_string()
+    };
+    assert_eq!(ask(1), "Notification summaries are off, so I can\u{2019}t tell. Turn them on in Settings, Privacy.");
+    std::fs::write(d.dir.join("settings.json"), "{\"notification_summaries\": true}").unwrap();
+    let t0 = Instant::now();
+    let mut u = 2;
+    // What came while they were off was not read, so not "Nothing needs you".
+    while ask(u) != "No notifications since you turned summaries on. I can\u{2019}t tell what came before." {
+        assert!(t0.elapsed() < Duration::from_secs(10), "the setting is on now");
+        std::thread::sleep(Duration::from_millis(200));
+        u += 1;
+    }
+}
+
+#[test]
+fn a_paused_task_still_says_so_after_another_command() {
+    let (_d, mut s, _) = start();
+    let mut say = |u: i64, text: &str| send(&mut s, transcript(u, text, true, Some(now_ms() - 50.0)));
+    say(1, "Robin, type hello");
+    say(2, "Robin, wait");
+    say(3, "Robin, open Calculator");
+    let id = next(&mut s, "action", 5000).expect("the app opens")["id"].clone();
+    send(&mut s, serde_json::json!({"type":"action_result","id":id,"ok":true,"error":null,"t_done":now_ms()}));
+    let mut marks = vec![];
+    while let Some(m) = next(&mut s, "presence", 2500) {
+        marks.push((m["state"].as_str().unwrap().to_string(), m["label"].as_str().unwrap_or("").to_string()));
+    }
+    let paused = ("heard".to_string(), "Paused. Say \u{201C}go on\u{201D}".to_string());
+    assert!(marks.len() > 1 && marks.last() == Some(&paused), "{marks:?}");
+}
+
 /// The next `settings_state` that `want` holds for: an open settings window gets each change within a second.
 fn state_when(s: &mut UnixStream, what: &str, want: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
     let until = Instant::now() + Duration::from_secs(20);
@@ -640,7 +676,7 @@ mod home {
         assert_eq!(done(s, 4), DONE);
         assert_eq!(names(s, 5).0, ["Ada Quill", "Mira Holt"]);
         let forgotten = std::fs::read_to_string(history.join("forgotten.json")).unwrap();
-        assert_eq!(forgotten, "[\"jonas berg\"]");
+        assert_eq!(forgotten, "[\"chat:jonas berg\"]");
         assert!(!std::fs::read_to_string(history.join("interactions.jsonl")).unwrap().contains("Jonas"));
 
         send(s, serde_json::json!({"type":"people_clear","id":6}));

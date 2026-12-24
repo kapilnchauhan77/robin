@@ -225,6 +225,11 @@ fn open_private(path: &Path, append: bool) -> std::io::Result<fs::File> {
     o.open(path)
 }
 
+/// The forgotten names, for the conversations: here a name that is only a chat's counts like any other.
+fn names_only(forgotten: Vec<String>) -> Vec<String> {
+    forgotten.into_iter().map(|f| f.strip_prefix(crate::history::CHAT_ONLY).map(String::from).unwrap_or(f)).collect()
+}
+
 /// Whether the forgotten names have `name` (normalised).
 fn is_in(forgotten: &Option<Vec<String>>, name: &str) -> bool {
     forgotten.iter().flatten().any(|f| f == name)
@@ -254,7 +259,7 @@ impl Contacts {
     /// Loads the store once the forgotten names can be read.
     fn ready(&mut self) -> std::io::Result<()> {
         if self.forgotten.is_none() {
-            let forgotten = crate::history::read_forgotten(&self.dir)?;
+            let forgotten = names_only(crate::history::read_forgotten(&self.dir)?);
             self.load(&forgotten);
             self.forgotten = Some(forgotten);
             self.known.retain(|n| !is_in(&self.forgotten, n));
@@ -522,7 +527,7 @@ impl Contacts {
     /// forgotten again, and the next write tries again too.
     pub fn forget(&mut self, now: f64, names: &[String]) -> std::io::Result<usize> {
         self.ready()?;
-        self.forgotten = Some(crate::history::add_forgotten(&self.dir, names)?);
+        self.forgotten = Some(names_only(crate::history::add_forgotten(&self.dir, names)?));
         self.known.retain(|k| !is_in(&self.forgotten, k));
         let before = self.rows.len();
         self.sweep = true;

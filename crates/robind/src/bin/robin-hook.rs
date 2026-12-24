@@ -59,16 +59,17 @@ fn default_files(home: &Path) -> (PathBuf, PathBuf) {
     (home.join(".claude/settings.json"), codex.join("config.toml"))
 }
 
-/// Whether the file has Robin's hook. None when it cannot be read or parsed.
-fn has_hook(path: &Path, is_claude: bool) -> Option<bool> {
+/// Whether the file has Robin's hook, with a program `there` says yes to. None when it cannot be read or parsed.
+fn has_hook(path: &Path, is_claude: bool, there: fn(&Path) -> bool) -> Option<bool> {
     let text = ah::read_file(path).ok()?;
-    if is_claude { ah::claude_has(&text) } else { ah::codex_has(&text) }
+    if is_claude { ah::claude_has(&text, there) } else { ah::codex_has(&text, there) }
 }
 
 fn status() -> serde_json::Value {
     let home = home();
     let (claude, codex) = default_files(&home);
-    let word = |path: &Path, is_claude| match has_hook(path, is_claude) {
+    // A hook whose program is gone (Robin.app was moved) never runs: off, so the window offers to install it again.
+    let word = |path: &Path, is_claude| match has_hook(path, is_claude, Path::is_file) {
         Some(true) => "on",
         Some(false) => "off",
         None => "unreadable",
@@ -160,7 +161,7 @@ fn install(add: bool, args: &[String]) -> i32 {
         }
         // The settings window goes by the exit code: it says what the file has now, whatever was skipped above.
         if only.is_some() && !dry {
-            code = i32::from(has_hook(&path, is_claude) != Some(add));
+            code = i32::from(has_hook(&path, is_claude, |_| true) != Some(add));
         }
     }
     if dry {

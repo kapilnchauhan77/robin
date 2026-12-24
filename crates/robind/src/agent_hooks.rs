@@ -398,21 +398,32 @@ pub fn codex_chains(text: &str) -> bool {
 
 // MARK: status
 
-/// `settings.json` has Robin's hook, for every event. None when it is not a JSON object.
-pub fn claude_has(text: &str) -> Option<bool> {
+/// The program of a command as [`claude_command`] writes it. None for one the user wrote another way.
+fn claude_program(cmd: &str) -> Option<PathBuf> {
+    let quoted = cmd.trim_end().strip_suffix(" claude")?.strip_prefix('\'')?.strip_suffix('\'')?;
+    Some(quoted.replace(r"'\''", "'").into())
+}
+
+/// `settings.json` has Robin's hook, for every event, and `there` says yes to its program. None when it is not a JSON
+/// object.
+pub fn claude_has(text: &str, there: impl Fn(&Path) -> bool) -> Option<bool> {
     if text.trim().is_empty() {
         return Some(false);
     }
     let v: Value = serde_json::from_str(text).ok().filter(Value::is_object)?;
-    Some(CLAUDE_EVENTS.iter().all(|e| v["hooks"][*e].as_array().is_some_and(|g| g.iter().any(is_ours_group))))
+    let runs = |g: &Value| {
+        let mut programs = g["hooks"].as_array().into_iter().flatten().filter_map(|x| claude_program(x["command"].as_str()?));
+        is_ours_group(g) && programs.all(|p| there(&p))
+    };
+    Some(CLAUDE_EVENTS.iter().all(|e| v["hooks"][*e].as_array().is_some_and(|g| g.iter().any(runs))))
 }
 
-/// `config.toml` has Robin's `notify`. None when it is not TOML. A `notify` that install would leave alone is not
-/// Robin's, so the answer is no.
-pub fn codex_has(text: &str) -> Option<bool> {
+/// `config.toml` has Robin's `notify`, and `there` says yes to its program. None when it is not TOML. A `notify` that
+/// install would leave alone is not Robin's, so the answer is no.
+pub fn codex_has(text: &str, there: impl Fn(&Path) -> bool) -> Option<bool> {
     let doc = toml_edit::ImDocument::parse(text).ok()?;
     let at = |i: usize| doc.as_table().get("notify")?.as_array()?.get(i)?.as_str();
-    Some(at(0).is_some_and(|p| p.ends_with("/robin-hook")) && at(1) == Some("codex"))
+    Some(at(0).is_some_and(|p| p.ends_with("/robin-hook") && there(Path::new(p))) && at(1) == Some("codex"))
 }
 
 // MARK: files

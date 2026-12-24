@@ -129,6 +129,8 @@ final class Hands {
     private let source: CGEventSource?
     /// The process of the app in front.
     var frontPid: () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+    /// Sends one key event to the Mac.
+    var post: (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) }
 
     init(daemon: Daemon, actions: Actions) {
         self.daemon = daemon
@@ -306,7 +308,7 @@ final class Hands {
                 ev.keyboardSetUnicodeString(stringLength: chars.count, unicodeString: &chars)
             }
             mark(ev)
-            ev.post(tap: .cghidEventTap)
+            post(ev)
         }
     }
 
@@ -318,7 +320,7 @@ final class Hands {
         return .maskShift
     }
 
-    private func typeText(_ text: String) async throws {
+    func typeText(_ text: String) async throws {
         var br: CGEventFlags = []
         if text.contains(where: \.isNewline) {
             let sys = AXUIElementCreateSystemWide()
@@ -327,12 +329,17 @@ final class Hands {
             br = Hands.lineBreak(role: role, app: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
         }
         var chunk = ""
-        func flush() { if !chunk.isEmpty { postKey(0, [], unicode: chunk); chunk = "" } }
+        var typed = false
+        func key(_ code: CGKeyCode, _ flags: CGEventFlags, unicode: String? = nil) { typed = true; postKey(code, flags, unicode: unicode) }
+        func flush() { if !chunk.isEmpty { key(0, [], unicode: chunk); chunk = "" } }
         for ch in text {
-            // The settings window can come to the front while Robin types.
-            if chunk.isEmpty { try refuseOwn("type", [:]) }
-            if ch.isNewline { flush(); postKey(36, br); try? await Task.sleep(nanoseconds: 5_000_000); continue }
-            if ch == "\t" { flush(); postKey(48, []); continue }
+            // The settings window can come to the front while Robin types. robind must know that a part is there: the
+            // whole text again would double it (`unknown_outcome` in hands.rs goes by these first words).
+            if chunk.isEmpty {
+                do { try refuseOwn("type", [:]) } catch { throw typed ? HErr("the app did not answer: it may have part of the text") : error }
+            }
+            if ch.isNewline { flush(); key(36, br); try? await Task.sleep(nanoseconds: 5_000_000); continue }
+            if ch == "\t" { flush(); key(48, []); continue }
             chunk.append(ch)
             if chunk.utf16.count >= 16 { flush(); try? await Task.sleep(nanoseconds: 5_000_000) }
         }

@@ -385,7 +385,9 @@ impl Brains {
         }
         if new.notification_summaries.value != old.notification_summaries.value {
             eprintln!("robind: notification_summaries changed");
-            if !new.notification_summaries.value {
+            if new.notification_summaries.value {
+                self.notify.turned_on(now);
+            } else {
                 outs.extend(self.drop_notifications(now));
             }
         }
@@ -2155,6 +2157,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 label: Some(dg.resting_label()),
                             }
                         }
+                        // While a task is paused, it rests on what the user has to say.
+                        robind::ipc::Outgoing::Presence { state: robind::ipc::PresenceState::Idle, .. } => b.hands.pause_mark().unwrap_or(m),
                         m => m,
                     };
                     if let robind::ipc::Outgoing::Card { ttl_ms, .. } | robind::ipc::Outgoing::AnswerCard { ttl_ms, .. } = &m {
@@ -2287,6 +2291,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("robind: notify {}", if h == notify::Hook::Ask { "ask" } else { "act" });
                     let now = now_ms();
                     let r = match &h {
+                        // Nothing was read: "Nothing needs you" could be false.
+                        notify::Hook::Ask if !b.applied.notification_summaries.value => {
+                            let text = "Notification summaries are off, so I can\u{2019}t tell. Turn them on in Settings, Privacy.".to_string();
+                            vec![NOut::Send(Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: false })]
+                        }
                         notify::Hook::Ask => {
                             let busy = b.busy();
                             b.notify.ask(now, busy)

@@ -426,6 +426,8 @@ pub struct Notify {
     checking: bool,
     /// A queued card waits on a gate that changes without telling this module: look again then.
     recheck: Option<f64>,
+    /// When the user turned summaries on, when Robin ran already: what came before was not read.
+    on_at: Option<f64>,
 }
 
 impl Default for Notify {
@@ -447,8 +449,13 @@ impl Notify {
         Notify {
             buf: vec![], next_id: 0, next_job: 0, job: None, batch_from: None, last_input: 0.0, hold_until: 0.0, queued: vec![],
             headline: String::new(), card: None, next_card: 0, last_unasked: None, unseen_at: None, follow: None, asked: None,
-            checking: false, recheck: None,
+            checking: false, recheck: None, on_at: None,
         }
+    }
+
+    /// The setting was turned on while Robin runs.
+    pub fn turned_on(&mut self, now: f64) {
+        self.on_at = Some(now);
     }
 
     /// Notifications in the buffer.
@@ -711,6 +718,7 @@ impl Notify {
         let all: Vec<u64> = self.buf.iter().map(|e| e.note.id).collect();
         let ids = self.ranked(&all);
         let undecided = self.buf.iter().filter(|e| matches!(e.state, State::Undecided)).count();
+        let new_on = self.on_at.is_some_and(|t| now - t < KEEP_MS);
         let mut text = match (ids.len(), self.buf.len()) {
             // Not judged, so never "nothing needs you": which ones, instead.
             (0, n) if undecided > 0 => {
@@ -722,8 +730,12 @@ impl Notify {
                 }
                 t
             }
+            (0, 0) if new_on => "No notifications since you turned summaries on. I can\u{2019}t tell what came before.".to_string(),
             (0, 0) => "Nothing needs you. No notifications since Robin started.".to_string(),
-            (0, n) => format!("Nothing needs you. {n} notification{} today, none urgent.", if n == 1 { "" } else { "s" }),
+            (0, n) => {
+                let since = if new_on { "since you turned summaries on" } else { "today" };
+                format!("Nothing needs you. {n} notification{} {since}, none urgent.", if n == 1 { "" } else { "s" })
+            }
             (k, _) => format!("{}.", count(k)),
         };
         for l in self.lines(&ids) {
@@ -1097,6 +1109,9 @@ mod tests {
         let mut nf = Notify::new();
         decided(&mut nf, &["later", "ignore"], &free());
         assert_eq!(answer(&nf.ask(T0 + 100_000.0, false)).unwrap(), "Nothing needs you. 2 notifications today, none urgent.");
+        // Summaries were turned on a moment ago: not a word that would cover what came before.
+        nf.turned_on(T0);
+        assert_eq!(answer(&nf.ask(T0 + 100_000.0, false)).unwrap(), "Nothing needs you. 2 notifications since you turned summaries on, none urgent.");
         // New ones not decided yet: a job, and its end answers, even with nothing urgent.
         let r = rules("");
         let mut nf = Notify::new();

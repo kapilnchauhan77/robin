@@ -33,7 +33,7 @@ nonisolated func panelSharing() -> NSWindow.SharingType {
 /// Esc while ink or the answer card is up. A hot key registered only while one is visible: Esc is never taken otherwise,
 /// and no keyboard monitoring (Input Monitoring) is needed.
 @MainActor
-final class EscKey {
+class EscKey {
     nonisolated(unsafe) private static var target: EscKey?
     private var ref: EventHotKeyRef?
     private var installed = false
@@ -96,8 +96,10 @@ struct GrowingAnswer {
 final class InkOverlay {
     private var panels: [CGDirectDisplayID: NSPanel] = [:]
     private var gen = 0
-    private let esc = EscKey()
-    private let card = Card()
+    private let esc: EscKey
+    private let card: Card
+    /// Esc keys of Robin's own that are on their way to an app.
+    private var ownEsc = 0
     private var answer = GrowingAnswer()
     private var inkUp = false
     private var inkId = ""
@@ -119,9 +121,11 @@ final class InkOverlay {
     /// Called once all marks are drawn (for the docs snapshot in test mode).
     var afterDraw: (() -> Void)?
 
-    init() {
+    init(card: Card = Card(), esc: EscKey = EscKey()) {
+        self.card = card
+        self.esc = esc
         esc.onPress = { [weak self] in
-            guard let self else { return }
+            guard let self, self.ownEsc == 0 else { return }
             let closed = self.answer.close(byUser: true)
             self.clear()
             if let closed { self.onTextClosed?(closed) }
@@ -153,7 +157,17 @@ final class InkOverlay {
     /// ink of a choice card that leaves Esc to the user's app.
     private func syncEsc() {
         let inkTakes = inkUp && choice?.isUp(inkId) != true
-        if (inkTakes || card.isShowing) && choice?.takesKeys != true { esc.enable() } else { esc.disable() }
+        if (inkTakes || card.isShowing) && choice?.takesKeys != true && ownEsc == 0 { esc.enable() } else { esc.disable() }
+    }
+
+    /// A task is about to press Esc in an app: the hot key must not take it, and the card and ink stay.
+    func letEscThrough() {
+        ownEsc += 1
+        syncEsc()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.ownEsc -= 1
+            self?.syncEsc()
+        }
     }
 
     /// The choice card `id` went, by any route: so does the ink that came with it, and only that.

@@ -29,6 +29,7 @@ struct Tests {
         settingsTests()
         growingAnswer()
         growingCardStaysInPlace()
+        aTasksOwnEscLeavesTheAnswer()
         print(failed == 0 ? "ok" : "\(failed) failed")
         exit(failed == 0 ? 0 : 1)
     }
@@ -70,6 +71,33 @@ struct Tests {
     }
 
     /// A panel that is laid out but never comes on the screen.
+    /// Registers no hot key.
+    final class TestEsc: EscKey {
+        var taken = false
+        override func enable() { taken = true }
+        override func disable() { taken = false }
+    }
+
+    static func aTasksOwnEscLeavesTheAnswer() {
+        let esc = TestEsc()
+        let ink = InkOverlay(card: Card(panel: HiddenPanel(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: true)), esc: esc)
+        var closed: [String] = [], presses = 0
+        ink.onTextClosed = { closed.append($0) }
+        ink.onEsc = { presses += 1 }
+        ink.growCard(id: "l1", "A shopping")
+        check(esc.taken, "Esc closes a growing answer")
+        ink.letEscThrough()
+        check(!esc.taken, "the task's own Esc goes to the app")
+        ink.growCard(id: "l1", "A shopping list")
+        esc.onPress?()
+        check(!esc.taken && closed.isEmpty && presses == 0, "more text does not take it back, and nothing is closed")
+        let end = Date().addingTimeInterval(5)
+        while !esc.taken && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+        check(esc.taken, "then the user's Esc counts again")
+        esc.onPress?()
+        check(closed == ["l1"] && presses == 1 && !esc.taken, "and closes the answer")
+    }
+
     final class HiddenPanel: NSPanel {
         override func orderFrontRegardless() {}
     }

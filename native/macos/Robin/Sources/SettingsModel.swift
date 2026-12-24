@@ -700,8 +700,7 @@ final class SettingsModel: ObservableObject {
     /// Changed by voice: robind has it in memory already.
     private var spoken: Set<SettingKey> = []
 
-    /// `done`: written when the user began to quit. The save that comes later only waits for robind.
-    private struct Edit { var id: Int, row: RowID, what: RulesEdit, done = false }
+    private struct Edit { var id: Int, row: RowID, what: RulesEdit }
     private var edits: [Edit] = [] { willSet { objectWillChange.send() } }
     private var waitingEdits: [Edit] = []
     /// What could not be written, for "Try again" and for the next edit of the row.
@@ -1400,11 +1399,10 @@ final class SettingsModel: ObservableObject {
     private func saveRules() async {
         guard let url = files?.rules else { return }
         while !waitingEdits.isEmpty {
-            let batch = waitingEdits.filter(\.done) + waitingEdits.filter { !$0.done }, done = waitingEdits.count(where: \.done)
+            let batch = waitingEdits
             waitingEdits = []
-            let what = batch.dropFirst(done).map(\.what), old = writtenQuiet ?? state?.rules.quiet.first?.text
-            let (rev, bad) = await onDisk { SettingsModel.apply(what, oldQuiet: old, to: url) }
-            let faults = Dictionary(uniqueKeysWithValues: bad.map { ($0.key + done, $0.value) })
+            let what = batch.map(\.what), old = writtenQuiet ?? state?.rules.quiet.first?.text
+            let (rev, faults) = await onDisk { SettingsModel.apply(what, oldQuiet: old, to: url) }
             for (i, f) in faults.sorted(by: { $0.key < $1.key }) {
                 let e = batch[i]
                 edits.removeAll { $0.id == e.id }
@@ -1643,22 +1641,16 @@ final class SettingsModel: ObservableObject {
         return Question(title: "Quit without saving \(lost.map(\.0).joined(separator: " and "))?", text: lost.map(\.1).joined(separator: " "), button: "Quit")
     }
 
-    /// What waits behind a change that robind has not confirmed. nil: all of it is written.
+    /// What waits behind a change that robind has not confirmed. nil: all of it is written. It stays in line: when the quit
+    /// is cancelled, writing it once more changes nothing.
     private func changesBeforeQuit(_ files: RobinFiles) -> (String, String)? {
-        let values = waiting, todo = waitingEdits.filter { !$0.done }, what = todo.map(\.what)
-        if values.isEmpty && todo.isEmpty { return nil }
-        // The changes before them are in the file by the time these are made.
-        let ids = Set(waitingEdits.map(\.id))
-        var old = writtenQuiet ?? state?.rules.quiet.first?.text
-        for e in edits where !ids.contains(e.id) { if case .quiet(let t) = e.what { old = t } }
+        let values = waiting, what = waitingEdits.map(\.what), old = writtenQuiet ?? state?.rules.quiet.first?.text
+        if values.isEmpty && what.isEmpty { return nil }
         let (set, faults) = disk.sync {
             (values.allSatisfy { (try? SettingsFile.set($0.key.rawValue, $0.value.json, at: files.settings)) != nil },
              what.isEmpty ? [:] : SettingsModel.apply(what, oldQuiet: old, to: files.rules).faults)
         }
-        for (i, e) in todo.enumerated() where faults[i] == nil {
-            if let at = waitingEdits.firstIndex(where: { $0.id == e.id }) { waitingEdits[at].done = true }
-            if case .quiet(let t) = e.what { writtenQuiet = .some(t) }
-        }
+        for (i, e) in what.enumerated() where faults[i] == nil { if case .quiet(let t) = e { writtenQuiet = .some(t) } }
         let bad = (set ? [] : ["settings.json"]) + (faults.isEmpty ? [] : ["rules.md"])
         return bad.isEmpty ? nil : ("your last changes", "Robin couldn’t save them in \(bad.joined(separator: " and ")).")
     }

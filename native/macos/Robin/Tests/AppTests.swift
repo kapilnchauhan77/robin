@@ -425,6 +425,17 @@ struct AppTests {
         for _ in 0..<12 { try? await Task.sleep(for: .milliseconds(100)); hear(e, 0, at: nowMs()) }
         check(told == 1, "the user is told once (\(told))")
         check(!w.transcripts.contains { $0["final"] as? Bool == true }, "and no part of it is sent as an order")
+
+        // One that the next recogniser hears nothing of.
+        e.forceFinal = {}
+        e.handle("Robin quit", final: false, parts: [("Robin quit", 0.1, 0.5)])
+        hear(e, 0.2, at: nowMs())
+        e.recogniserFailed()
+        let last = e.keepAudio(goOn: true)
+        e.release(to: AsyncStream<AnalyzerInput>.makeStream().1)
+        e.took(20, by: last)
+        for _ in 0..<20 { try? await Task.sleep(for: .milliseconds(100)); hear(e, 0, at: nowMs()) }
+        check(told == 2, "nor is one that the next recogniser did not hear passed over (\(told))")
     }
 
     /// Paused and resumed while kept audio is queued.

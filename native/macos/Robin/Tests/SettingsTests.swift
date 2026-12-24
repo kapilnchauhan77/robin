@@ -104,7 +104,10 @@ private final class FakeRobind {
         (try? JSONSerialization.jsonObject(with: Data(contentsOf: files.settings))) as? [String: Any] ?? [:]
     }
     func text(_ u: URL) -> String? { (try? Data(contentsOf: u)).map { String(decoding: $0, as: UTF8.self) } }
-    func put(_ s: String, _ u: URL) { try? Data(s.utf8).write(to: u) }
+    func put(_ s: String, _ u: URL) {
+        try? FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? Data(s.utf8).write(to: u)
+    }
 
     /// The longest list that robind sends.
     var most = 200
@@ -995,7 +998,7 @@ extension Tests {
         check(good(), "a setting, an ignored app and the quiet hours are on the disk")
         // Quit was cancelled.
         r.answer = .right
-        check(within { r.model.notes[.apps] == .saved && r.model.notes[.quiet] == .saved } && good(), "and are not written a second time")
+        check(within { r.model.notes[.apps] == .saved && r.model.notes[.quiet] == .saved } && good(), "and are there once")
         check(r.model.quiet == .on(1320, 360) && r.model.ignoredApps == ["Passwords"], "the window shows them")
     }
 

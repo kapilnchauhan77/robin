@@ -48,3 +48,19 @@ ts	id	event	commit	hash	note	result
 2026-12-24T16:17:10Z	settings-values	sync	3e51ea3	394f25c842b2b1db	The release change in settings.rs after the merge: RulesState::new takes the installed apps. The value checks are unchanged. Read and run again.	holds
 2026-12-24T16:17:13Z	new-messages-answered	sync	3e51ea3	56d51508d5b55128	The release changes in main.rs, engine.rs after the merge: closed answers, paused mark, stored names, voice in effect. The arms of the new messages are unchanged. Read and run again.	holds
 2026-12-24T16:17:16Z	app-contracts	sync	3e51ea3	376c1fe9f287feb8	The release changes in Hands.swift and SettingsModel.swift after the merge: post, typed part of a text, sign-in problems. No message is read differently. Read and run again.	holds
+2026-12-24T17:50:23Z	mail-draft-once	add	45f28d9	3c62a506dc8521c6	A mail draft is handed to Mail once. Only when macOS did not let Robin control Mail may the same draft be sent again	unchecked
+2026-12-24T17:50:26Z	dot-link-once	add	45f28d9	2d3c047460187e36	The link to the dot opens at most once for a reference, only in an app signed by OpenAI, not within a second after a key press, and carries the whole text as one value	unchecked
+2026-12-24T17:50:29Z	dot-outbox	add	45f28d9	260061fb6207f656	A request for the dot is on disk before anything leaves the Mac, is never sent again by itself after a lost answer or a restart, is answered by click only, and always comes to an end the user can see	unchecked
+2026-12-24T17:50:32Z	dot-journey	add	45f28d9	4c945aa0440f8235	robind takes the app's answer about the link, offers the way on after a refusal and after a restart, and writes none of the words to a log, the audit file or an address	unchecked
+2026-12-24T18:20:10Z	dot-journey	mutate	a2642b5	4c945aa0440f8235	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/dot-journey.txt	killed 3 of 3
+2026-12-24T18:29:39Z	mail-draft-once	mutate	a2642b5	3c62a506dc8521c6	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/mail-draft-once.txt	killed 3 of 3
+2026-12-24T18:34:04Z	dot-outbox	mutate	3812395	260061fb6207f656	killed 9, survived 0, invalid 0. 9 planted. Report in verify/mutation/dot-outbox.txt	killed 9 of 9
+2026-12-24T18:44:07Z	dot-link-once	mutate	3812395	2d3c047460187e36	killed 5, survived 0, invalid 0. 5 planted. Report in verify/mutation/dot-link-once.txt	killed 5 of 5
+2026-12-24T19:07:20Z	dot-outbox	run	1781171	260061fb6207f656	exit 0, 44.5 s	holds
+2026-12-24T19:08:05Z	dot-journey	run	1781171	4c945aa0440f8235	exit 0, 32 s	holds
+2026-12-24T19:08:38Z	new-messages-answered	run	1781171	5b588b51958192f0	exit 0, 3.6 s	holds
+2026-12-24T19:08:43Z	mail-draft-once	run	1781171	3c62a506dc8521c6	exit 0, 151.2 s	holds
+2026-12-24T19:11:15Z	dot-link-once	run	1781171	2d3c047460187e36	exit 0, 152.5 s	holds
+2026-12-24T19:13:49Z	app-contracts	run	1781171	8372559bf561ed72	exit 0, 153.2 s	holds
+2026-12-24T19:16:28Z	new-messages-answered	sync	1781171	5b588b51958192f0	dot.rs and the region dot of main.rs are new code: the outbox and the link. The typed words test still gets its answer at once and the audit holds none of the text	holds
+2026-12-24T19:16:29Z	app-contracts	sync	1781171	8372559bf561ed72	DotLink.swift now asks the Mac through a function the tests replace, checks the signature and notes the opened reference. The messages and answers in contracts.json are the same	holds

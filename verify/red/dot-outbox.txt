@@ -1,0 +1,40 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- dot::tests jobs::tests
+# defect: crates/robind/src/dot.rs:401 edit: the same words make a second draft
+# exit: 101
+# digest: 288f8d4bfa0aa62d
+FAIL  dot-outbox. a planted defect made the check fail at crates/robind/src/dot.rs:401: edit: the same words make a second draft (exit 101)
+warning: constant `SAME_MS` is never used
+  --> crates/robind/src/dot.rs:22:7
+   |
+22 | const SAME_MS: f64 = 120_000.0;
+   |       ^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+
+running 36 tests
+.robind: outbox not saved (entity already exists)
+robind: outbox not saved (entity already exists)
+robind: outbox not saved (entity already exists)
+robind: outbox not saved (entity already exists)
+robind: outbox not saved (entity already exists)
+robind: outbox not saved (entity already exists)
+..... 6/36
+dot::tests::asked_by_name_the_dot_gets_the_words_and_nothing_else --- FAILED
+.............................
+failures:
+
+---- dot::tests::asked_by_name_the_dot_gets_the_words_and_nothing_else stdout ----
+
+thread 'dot::tests::asked_by_name_the_dot_gets_the_words_and_nothing_else' (90779462) panicked at crates/robind/src/dot.rs:903:9:
+the card about the first one, no second link
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    dot::tests::asked_by_name_the_dot_gets_the_words_and_nothing_else
+
+test result: FAILED. 35 passed; 1 failed; 0 ignored; 0 measured; 1002 filtered out; finished in 0.17s
+
+error: test failed, to rerun pass `-p robind --lib`

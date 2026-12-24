@@ -1,0 +1,61 @@
+# made by 100x verify mutate
+# command: ./scripts/test-swift.sh
+# defect: native/macos/Robin/Sources/DotLink.swift:56 edit: the opened link is not noted
+# exit: 1
+# digest: 1c0676ec892c8697
+FAIL  dot-link-once. a planted defect made the check fail at native/macos/Robin/Sources/DotLink.swift:56: edit: the opened link is not noted (exit 1)
+2026-12-25 00:05:13.900 [robin] dot d7 typing
+2026-12-25 00:05:13.900 [robin] dot d7 opened
+2026-12-25 00:05:14.012 [robin] card shown chars=11 at -1976,1571 112x39 ttl=60000ms
+2026-12-25 00:05:14.013 [robin] card hidden
+2026-12-25 00:05:14.045 [robin] card hidden
+2026-12-25 00:05:14.045 [robin] card l1 dropped (closed by the user)
+2026-12-25 00:05:14.071 [robin] card shown chars=5 at -1956,1571 72x39 ttl=60000ms
+2026-12-25 00:05:14.071 [robin] card hidden
+2026-12-25 00:05:14.187 [robin] card shown chars=22 at -2005,1571 169x39 ttl=60000ms
+2026-12-25 00:05:14.212 [robin] card shown chars=13 at -1979,1571 117x39 ttl=60000ms
+2026-12-25 00:05:14.212 [robin] card hidden
+2026-12-25 00:05:14.224 [robin] card l2 dropped (closed by the user)
+2026-12-25 00:05:14.762 [robin] card shown chars=11 at -1976,1571 112x39 ttl=60000ms
+2026-12-25 00:05:14.762 [robin] card hidden
+2026-12-25 00:05:14.787 [robin] card hidden
+2026-12-25 00:05:14.813 [robin] card hidden
+2026-12-25 00:05:14.814 [robin] skill mail.compose ok=true ms=0
+2026-12-25 00:05:14.814 [robin] skill mail.send_draft ok=false ms=0
+2026-12-25 00:05:14.814 [robin] skill mail.send_draft ok=false ms=0
+2026-12-25 00:05:14.814 [robin] skill mail.compose ok=true ms=0
+2026-12-25 00:05:14.814 [robin] skill mail.send_draft ok=true ms=0
+2026-12-25 00:05:14.814 [robin] skill mail.compose ok=true ms=0
+2026-12-25 00:05:14.814 [robin] skill mail.send_draft ok=false ms=0
+2026-12-25 00:05:14.814 [robin] skill mail.send_draft ok=true ms=0
+2026-12-25 00:05:14.814 [robin] skill mail.compose ok=true ms=0
+2026-12-25 00:05:14.814 [robin] skill mail.send_draft ok=false ms=0
+2026-12-25 00:05:14.814 [robin] skill mail.send_draft ok=true ms=0
+2026-12-25 00:05:14.814 [robin] skill mail.send_draft ok=false ms=0
+2026-12-25 00:05:14.814 [robin] skill mail.send_draft ok=false ms=0
+2026-12-25 00:05:14.814 [robin] skill mail.compose ok=true ms=0
+2026-12-25 00:05:14.814 [robin] skill mail.send_draft ok=true ms=0
+2026-12-25 00:05:14.847 [robin] dot R-7K2Q opened
+2026-12-25 00:05:14.852 [robin] dot R-7K2Q opened
+2026-12-25 00:05:14.862 [robin] dot R-7K2Q opened
+2026-12-25 00:05:14.885 [robin] dot R-2222 opened
+2026-12-25 00:05:14.892 [robin] dot R-7K2Q no_app
+2026-12-25 00:05:14.908 [robin] dot R-7K2Q not_openai
+2026-12-25 00:05:14.922 [robin] dot R-7K2Q opened
+2026-12-25 00:05:14.942 [robin] dot R-7K2Q refused
+2026-12-25 00:05:14.953 [robin] dot R-7K2Q typing
+2026-12-25 00:05:14.961 [robin] dot R-7K2Q opened
+2026-12-25 00:05:15.127 [robin] card shown chars=6 at -1958,1571 76x39 ttl=8000ms
+2026-12-25 00:05:15.130 [robin] card hidden
+2026-12-25 00:05:15.186 [robin] card shown chars=22 at -2180,1571 520x39 ttl=8000ms
+2026-12-25 00:05:15.186 [robin] card hidden
+2026-12-25 00:05:15.190 [robin] card shown chars=22 at -2180,-295 520x39 ttl=8000ms
+2026-12-25 00:05:15.190 [robin] card hidden
+2026-12-25 00:05:15.196 [robin] card shown chars=22 at -2180,646 520x39 ttl=8000ms
+2026-12-25 00:05:15.203 [robin] card shown chars=6 at -1958,1571 76x39 ttl=8000ms
+2026-12-25 00:05:15.742 [robin] card hidden
+FAILED line 52: it was noted before it opened
+FAILED line 56: not a second time, also after a restart of the app
+FAILED line 58: the next request opens
+FAILED line 72: a link that cannot be noted would open again after a restart
+4 failed

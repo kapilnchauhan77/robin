@@ -43,6 +43,7 @@ final class RunningAct {
     let id: String
     let expect: Expect?
     var task: String?
+    var step = 0
     /// The app that gets the keys: the one robind judged, or the one in front when the action began.
     var pid: pid_t?
     /// Clicks and keys of the user before it began.
@@ -139,20 +140,19 @@ enum KeyParser {
     ]
     private static let fkeys: [Int] = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64, 79, 80, 90]
 
+    static let modifiers: [String: CGEventFlags] = [
+        "cmd": .maskCommand, "command": .maskCommand, "meta": .maskCommand, "shift": .maskShift, "alt": .maskAlternate, "option": .maskAlternate,
+        "opt": .maskAlternate, "ctrl": .maskControl, "control": .maskControl, "fn": .maskSecondaryFn,
+    ]
+
     static func parse(_ s: String, _ layout: KeyLayout) -> KeyCombo? {
         let parts = s.lowercased().split(separator: "+", omittingEmptySubsequences: false)
             .map { $0.trimmingCharacters(in: .whitespaces) }
         guard let key = parts.last, !key.isEmpty else { return nil }
         var flags: CGEventFlags = []
         for m in parts.dropLast() {
-            switch m {
-            case "cmd", "command", "meta": flags.insert(.maskCommand)
-            case "shift": flags.insert(.maskShift)
-            case "alt", "option", "opt": flags.insert(.maskAlternate)
-            case "ctrl", "control": flags.insert(.maskControl)
-            case "fn": flags.insert(.maskSecondaryFn)
-            default: return nil
-            }
+            guard let f = modifiers[m] else { return nil }
+            flags.insert(f)
         }
         if let c = named[key] {
             let nav: Set<String> = ["forwarddelete", "del", "left", "right", "down", "up", "home", "end", "pageup", "pgup", "pagedown", "pgdn"]
@@ -197,9 +197,22 @@ final class Hands {
     lazy var answer: ([String: Any]) -> Void = { [daemon] in daemon.send($0) }
     /// Sends one key or mouse event to the Mac.
     var post: (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) }
-    /// `pointer_speed`: how the pointer goes to a click. Not used yet: it is there at once.
-    enum PointerSpeed: String { case instant, fast, balanced, slow }
+    /// `pointer_speed`: how the pointer goes to a click.
+    enum PointerSpeed: String {
+        case instant, fast, balanced, slow
+        var ms: Double { switch self { case .instant: 0; case .fast: 70; case .balanced: 180; case .slow: 450 } }
+    }
     var pointerSpeed = PointerSpeed.instant
+    /// Texts from before Robin changed them, in memory only and only for the running task.
+    private var before: (task: String?, texts: [TextBefore]) = (nil, [])
+    private struct TextBefore {
+        let step: Int
+        let field: AXUIElement
+        let old: String
+        let new: String
+        /// `new` took the place of all of `old`, or was typed somewhere in it.
+        let all: Bool
+    }
 
     init(daemon: Daemon, actions: Actions) {
         self.daemon = daemon
@@ -216,6 +229,8 @@ final class Hands {
         let kind = a["kind"] as? String ?? ""
         let act = RunningAct(id, (m["expect"] as? [String: Any]).map(Expect.init), pid: frontPid())
         act.task = m["task"] as? String
+        act.step = m["step"] as? Int ?? 0
+        if before.task != act.task { before = (act.task, []) }
         let t0 = nowMs()
         running[id] = act
         Task { @MainActor in
@@ -292,21 +307,44 @@ final class Hands {
             try mayGoOn(act, keys: false)
             try focus(e, act)
         case "set_value":
-            try await setValue(a, act)
+            return HOutcome(ok: true, undo: try await setValue(a, act))
         case "type":
             guard let text = a["text"] as? String else { throw HErr("missing text") }
+            try await inFront(act)
+            // Once a text went to several fields there is no telling what was typed where.
+            let field = text.contains("\t") ? nil : ax.focused(frontPid()), old = field.flatMap(plainText)
             try await typeText(text, act)
+            guard let field, let old else { return HOutcome(ok: true) }
+            return HOutcome(ok: true, undo: keep(TextBefore(step: act.step, field: field, old: old, new: text, all: false), act))
+        case "undo":
+            try await undo(a["step"] as? Int ?? -1, act)
+        case "menu":
+            try await menu(a["path"] as? [String] ?? [], act)
         case "key":
-            guard let k = a["keys"] as? String, let combo = KeyParser.parse(k, .current()) else { throw HErr("unknown key") }
+            let names = (a["keys"] as? [String]) ?? (a["keys"] as? String).map { [$0] } ?? [], layout = KeyLayout.current()
+            // All of them first: half a list is worse than none.
+            let combos = names.compactMap { KeyParser.parse($0, layout) }
+            guard !names.isEmpty, combos.count == names.count, names.count <= 50 else { throw HErr("unknown key") }
             try await inFront(act)
             try mayGoOn(act, keys: true)
             try asJudged(act, nil)
-            if combo.printable, combo.flags.intersection([.maskCommand, .maskControl]).isEmpty { try guardSecureFocus(act) }
-            postKey(combo.code, combo.flags)
+            for (i, combo) in combos.enumerated() {
+                if i > 0 { await pause(10) }
+                try mayGoOn(act, keys: true)
+                if combo.printable, combo.flags.intersection([.maskCommand, .maskControl]).isEmpty { try guardSecureFocus(act) }
+                postKey(combo.code, combo.flags)
+            }
         case "click":
             try await click(a, act)
         case "scroll":
-            try scroll(a, act)
+            try await scroll(a, act)
+        case "move":
+            let p = try await point(a, act)
+            try await glide(to: p, act)
+            try mayGoOn(act, keys: false)
+            mouse(.mouseMoved, p)
+        case "drag":
+            try await drag(a, act)
         default:
             throw HErr("unknown kind")
         }
@@ -315,20 +353,17 @@ final class Hands {
 
     /// Robin must not change its own settings or answer its own cards.
     private func refuseOwn(_ kind: String, _ a: [String: Any]) throws {
-        guard ["type", "key", "click", "scroll", "press", "focus", "set_value"].contains(kind) else { return }
+        guard ["type", "key", "click", "scroll", "press", "focus", "set_value", "move", "drag", "menu", "undo"].contains(kind) else { return }
         var own = frontPid() == getpid()
         // A panel of Robin's can have the keyboard while another app is in front (a lesson's answer field).
-        if kind == "type" || kind == "key" { own = own || NSApp?.keyWindow != nil }
-        let target = try? entry(a)
-        if let target {
-            own = own || ax.pid(target.el) == getpid()
+        if ["type", "key", "undo"].contains(kind) { own = own || NSApp?.keyWindow != nil }
+        // The pointer reaches the window at a point, whatever app is in front.
+        let pointer = ["click", "scroll", "move", "drag"].contains(kind) || kind == "set_value" && a["el"] == nil
+        for place in kind == "drag" ? ["from", "to"].map({ end(a, $0) }) : [a] {
+            let target = try? entry(place)
+            if let target { own = own || ax.pid(target.el) == getpid() }
+            if pointer, let p = target.map(center) ?? given(place) ?? (kind == "scroll" ? self.pointer() : nil) { own = own || ownsPoint(p) }
         }
-        // Click and scroll go to the window at a point, whatever app is in front.
-        if kind == "click" {
-            if let x = a["x"] as? Double, let y = a["y"] as? Double { own = own || ownsPoint(CGPoint(x: x, y: y)) }
-            if let target { own = own || ownsPoint(center(target)) }
-        }
-        if kind == "scroll", let p = target.map(center) ?? CGEvent(source: nil)?.location { own = own || ownsPoint(p) }
         if own { throw HErr(ownInFront) }
     }
 
@@ -522,10 +557,12 @@ final class Hands {
 
     // MARK: set_value, type, key
 
-    private func setValue(_ a: [String: Any], _ act: RunningAct) async throws {
-        let e = try entry(a)
+    /// True: `undo` can take it back.
+    private func setValue(_ a: [String: Any], _ act: RunningAct) async throws -> Bool {
         guard let text = a["text"] as? String else { throw HErr("missing text") }
-        guard let n = ax.node(e.el) else { throw HErr("element is gone") }
+        if a["el"] == nil { return try await setValue(at: a, text, act) }
+        let e = try entry(a)
+        guard let n = ax.node(e.el) else { throw act.error("changed", old: "element is gone") }
         if e.secure || n.secure { throw act.error("secure", old: "secure field") }
         guard AXSnapshot.textRoles.contains(e.role) else { throw HErr("not a text field") }
         try await inFront(act)
@@ -535,10 +572,101 @@ final class Hands {
         _ = try await place(e, act, pointer: false)
         try mayGoOn(act, keys: true)
         try focus(e, act)
-        // A web page can miss a value that was set without keys.
-        if !inWebPage(e.el), ax.canSet(e.el, kAXValueAttribute), ax.set(e.el, kAXValueAttribute, text as CFString) == .success,
-           ax.string(e.el, kAXValueAttribute) == text { return }
-        try await typeOver(e.el, text, act)
+        let old = plainText(e.el)
+        if !put(text, into: e.el) { try await typeOver(e.el, text, act) }
+        return old.map { keep(TextBefore(step: act.step, field: e.el, old: $0, new: text, all: true), act) } ?? false
+    }
+
+    /// For a field that is in no list: a click puts the keyboard there.
+    private func setValue(at a: [String: Any], _ text: String, _ act: RunningAct) async throws -> Bool {
+        try await click(a, act)
+        act.compared = true
+        guard let p = given(a) else { throw HErr("missing point") }
+        func there() -> AXUIElement? { ax.focused(frontPid()).flatMap { ax.node($0)?.frame?.contains(p) ?? false ? $0 : nil } }
+        for _ in 0..<15 where there() == nil { await pause(20) }
+        guard let field = there(), let n = ax.node(field) else { throw HErr("not a text field") }
+        if n.secure { throw act.error("secure", old: "secure field") }
+        guard AXSnapshot.textRoles.contains(n.role) else { throw HErr("not a text field") }
+        let old = plainText(field)
+        try await typeOver(field, text, act)
+        return old.map { keep(TextBefore(step: act.step, field: field, old: $0, new: text, all: true), act) } ?? false
+    }
+
+    /// Sets a value without keys. False: it did not arrive, or a web page would not hear of it.
+    private func put(_ text: String, into el: AXUIElement) -> Bool {
+        !inWebPage(el) && ax.canSet(el, kAXValueAttribute) && ax.set(el, kAXValueAttribute, text as CFString) == .success
+            && ax.string(el, kAXValueAttribute) == text
+    }
+
+    // MARK: undo
+
+    /// The text of a field that is not secure.
+    private func plainText(_ el: AXUIElement) -> String? {
+        guard let n = ax.node(el), !n.secure, AXSnapshot.textRoles.contains(n.role), let v = n.value, v.utf16.count <= 100_000 else { return nil }
+        return v
+    }
+
+    private func keep(_ t: TextBefore, _ act: RunningAct) -> Bool {
+        guard act.task != nil, act.step > 0 else { return false }
+        before.texts = before.texts.suffix(49) + [t]
+        return true
+    }
+
+    /// Puts back the text from before. Only when the field shows what Robin left there: whatever came after it is the
+    /// user's, or the app's.
+    private func undo(_ step: Int, _ act: RunningAct) async throws {
+        guard before.task == act.task, let i = before.texts.lastIndex(where: { $0.step == step }) else { throw HErr("cannot_undo") }
+        let t = before.texts[i]
+        guard let now = plainText(t.field), Hands.left(now, old: t.old, new: t.new, all: t.all) else { throw HErr("cannot_undo") }
+        try await inFront(act)
+        try mayGoOn(act, keys: true)
+        try asJudged(act, nil)
+        act.compared = true
+        if !put(t.old, into: t.field) {
+            guard ax.set(t.field, kAXFocusedAttribute, kCFBooleanTrue) == .success else { throw HErr("cannot_undo") }
+            try await typeOver(t.field, t.old, act)
+        }
+        before.texts.remove(at: i)
+    }
+
+    /// `now` is what a field shows after `new` was typed into `old`, over a selection or not.
+    nonisolated static func left(_ now: String, old: String, new: String, all: Bool) -> Bool {
+        // Apps keep a line break in their own way.
+        func lines(_ s: String) -> [Character] { s.map { $0.isNewline ? "\n" : $0 } }
+        let now = lines(now), old = lines(old), new = lines(new)
+        if all { return now == new }
+        guard !new.isEmpty, now.count >= new.count else { return false }
+        for i in 0...(now.count - new.count) where i <= old.count && now[i..<(i + new.count)].elementsEqual(new) {
+            let rest = now[(i + new.count)...]
+            if i + rest.count <= old.count, old.prefix(i).elementsEqual(now.prefix(i)), old.suffix(rest.count).elementsEqual(rest) { return true }
+        }
+        return false
+    }
+
+    // MARK: menu
+
+    /// Chooses from the menu bar without opening a menu on the screen.
+    private func menu(_ path: [String], _ act: RunningAct) async throws {
+        guard path.count > 1 else { throw HErr("no_menu") }
+        try await inFront(act)
+        guard let pid = act.pid ?? frontPid(), let bar = ax.element(ax.app(pid), kAXMenuBarAttribute) else { throw HErr("no_menu") }
+        func plain(_ s: String) -> String { s.replacingOccurrences(of: "…", with: "").trimmingCharacters(in: CharacterSet(charactersIn: ". \t\n")).lowercased() }
+        var item: AXUIElement?, items = ax.node(bar)?.children ?? []
+        for title in path {
+            if let item { items = (ax.node(item)?.children ?? []).flatMap { ax.node($0)?.children ?? [] } }
+            item = items.first { ax.string($0, kAXTitleAttribute).map(plain) == plain(title) }
+            if item == nil || plain(title).isEmpty { throw HErr("no_menu") }
+        }
+        guard let item, var n = ax.node(item), !n.children.contains(where: { ax.string($0, kAXRoleAttribute) == "AXMenu" }) else { throw HErr("no_menu") }
+        for _ in 0..<15 where !n.enabled {
+            await pause(20)
+            n = ax.node(item) ?? n
+        }
+        guard n.enabled else { throw HErr("disabled") }
+        try asJudged(act, item)
+        try mayGoOn(act, keys: false)
+        let r = ax.press(item)
+        guard r == .success else { throw refused(r, act) }
     }
 
     /// Selects all in `field` and types over it. Waits up to 300 ms for the keyboard to be there: Cmd-A anywhere else
@@ -645,33 +773,115 @@ final class Hands {
 
     // MARK: pointer
 
-    private func mouse(_ type: CGEventType, _ p: CGPoint) {
-        guard let ev = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: p, mouseButton: .left) else { return }
-        if type != .mouseMoved { ev.setIntegerValueField(.mouseEventClickState, value: 1) }
+    /// Where the pointer is now.
+    var pointer: () -> CGPoint = { CGEvent(source: nil)?.location ?? .zero }
+
+    private func mouse(_ type: CGEventType, _ p: CGPoint, _ button: CGMouseButton = .left, count: Int = 1, _ mods: CGEventFlags = []) {
+        guard let ev = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: p, mouseButton: button) else { return }
+        if type != .mouseMoved { ev.setIntegerValueField(.mouseEventClickState, value: Int64(count)) }
+        ev.flags = mods
         mark(ev)
         post(ev)
     }
 
-    private func click(_ a: [String: Any], _ act: RunningAct) async throws {
-        var p = CGPoint(x: a["x"] as? Double ?? .nan, y: a["y"] as? Double ?? .nan)
+    private func given(_ a: [String: Any]) -> CGPoint? {
+        guard let x = a["x"] as? Double, let y = a["y"] as? Double else { return nil }
+        return CGPoint(x: x, y: y)
+    }
+
+    /// One end of a drag, as an action of its own.
+    private func end(_ a: [String: Any], _ name: String) -> [String: Any] {
+        var e = a[name] as? [String: Any] ?? [:]
+        (e["task"], e["snapshot"]) = (a["task"], a["snapshot"])
+        return e
+    }
+
+    /// The place on the screen that an action means. `judged`: it is the one that robind judged.
+    private func point(_ a: [String: Any], _ act: RunningAct, judged: Bool = true) async throws -> CGPoint {
         try await inFront(act)
-        if a["el"] != nil {
-            let e = try entry(a)
-            try asJudged(act, e.el)
-            let now = try await place(e, act, pointer: true)
-            // A point on an element moves with it.
-            if p.x.isNaN || p.y.isNaN { p = now } else { p = CGPoint(x: p.x + now.x - e.frame.midX, y: p.y + now.y - e.frame.midY) }
-            guard let hit = ax.at(p), inside(hit, e.el) else { throw act.error("covered", old: "a different element is at that point") }
-        } else {
-            guard !p.x.isNaN, !p.y.isNaN else { throw HErr("missing point") }
+        guard a["el"] != nil else {
+            guard let p = given(a) else { throw HErr("missing point") }
+            guard displays().contains(where: { $0.contains(p) }) else { throw HErr("off_screen") }
             guard let hit = ax.at(p) else { throw HErr("no element at point") }
-            try asJudged(act, judged(act, hit))
+            if judged { try asJudged(act, self.judged(act, hit)) }
+            return p
         }
+        let e = try entry(a)
+        if judged { try asJudged(act, e.el) }
+        let now = try await place(e, act, pointer: true)
+        // A point on an element moves with it.
+        guard let at = given(a) else { return now }
+        let p = CGPoint(x: at.x + now.x - e.frame.midX, y: at.y + now.y - e.frame.midY)
+        guard let hit = ax.at(p), inside(hit, e.el) else { throw act.error("covered", old: "a different element is at that point") }
+        return p
+    }
+
+    /// Moves the pointer there in small steps, when the user wants to see it.
+    private func glide(to p: CGPoint, _ act: RunningAct) async throws {
+        let from = pointer(), steps = Int(pointerSpeed.ms / 10)
+        guard steps > 0 else { return }
+        for i in 1...steps {
+            try mayGoOn(act, keys: false)
+            let t = Double(i) / Double(steps), k = t * t * (3 - 2 * t)
+            mouse(.mouseMoved, CGPoint(x: from.x + (p.x - from.x) * k, y: from.y + (p.y - from.y) * k))
+            await pause(10)
+        }
+    }
+
+    private func click(_ a: [String: Any], _ act: RunningAct) async throws {
+        let (button, down, up): (CGMouseButton, CGEventType, CGEventType)
+        switch a["button"] as? String ?? "left" {
+        case "left": (button, down, up) = (.left, .leftMouseDown, .leftMouseUp)
+        case "right": (button, down, up) = (.right, .rightMouseDown, .rightMouseUp)
+        case "middle": (button, down, up) = (.center, .otherMouseDown, .otherMouseUp)
+        default: throw HErr("unknown button")
+        }
+        var mods: CGEventFlags = []
+        for m in a["mods"] as? [String] ?? [] {
+            guard let f = KeyParser.modifiers[m.lowercased()] else { throw HErr("unknown key") }
+            mods.insert(f)
+        }
+        var p = try await point(a, act)
+        if pointerSpeed != .instant {
+            try await glide(to: p, act)
+            // The screen had time to change.
+            p = try await point(a, act)
+        }
+        for n in 1...min(3, max(1, a["count"] as? Int ?? 1)) {
+            if n > 1 { await pause(40) }
+            try mayGoOn(act, keys: false)
+            if n == 1 { mouse(.mouseMoved, p) }
+            mouse(down, p, button, count: n, mods)
+            await pause(30)
+            mouse(up, p, button, count: n, mods)
+        }
+    }
+
+    /// Holds the button down all the way. When it has to stop, it goes back and lets go where it began.
+    private func drag(_ a: [String: Any], _ act: RunningAct) async throws {
+        let to = try await point(end(a, "to"), act, judged: false), from = try await point(end(a, "from"), act)
+        try await glide(to: from, act)
         try mayGoOn(act, keys: false)
-        mouse(.mouseMoved, p)
-        mouse(.leftMouseDown, p)
-        await pause(30)
-        mouse(.leftMouseUp, p)
+        mouse(.mouseMoved, from)
+        mouse(.leftMouseDown, from)
+        do {
+            // An app takes a moment to see the start of a drag, and the place where it ends.
+            await pause(100)
+            let steps = 20
+            for i in 1...steps {
+                try mayGoOn(act, keys: false)
+                let k = Double(i) / Double(steps)
+                mouse(.leftMouseDragged, CGPoint(x: from.x + (to.x - from.x) * k, y: from.y + (to.y - from.y) * k))
+                await pause(12)
+            }
+            await pause(80)
+            try mayGoOn(act, keys: false)
+        } catch {
+            mouse(.leftMouseDragged, from)
+            mouse(.leftMouseUp, from)
+            throw error
+        }
+        mouse(.leftMouseUp, to)
     }
 
     /// The element at a point that robind meant: the one there, or one around it. macOS names the innermost, such as the
@@ -687,30 +897,42 @@ final class Hands {
         return hit
     }
 
-    private func scroll(_ a: [String: Any], _ act: RunningAct) throws {
-        let dir = a["dir"] as? String ?? "down"
-        let amount = Int32(min(10, max(1, (a["amount"] as? Double) ?? 3)))
-        var at = CGEvent(source: nil)?.location ?? .zero
-        try mayGoOn(act, keys: false)
-        if a["el"] != nil {
-            at = center(try entry(a))
-            mouse(.mouseMoved, at)
-        }
-        let lines = amount * 3
-        var v: Int32 = 0, h: Int32 = 0
-        switch dir {
-        case "up": v = lines
-        case "down": v = -lines
-        case "left": h = lines
-        case "right": h = -lines
+    private func scroll(_ a: [String: Any], _ act: RunningAct) async throws {
+        var left = Int32(min(100, max(1, a["lines"] as? Double ?? min(10, max(1, a["amount"] as? Double ?? 3)) * 3)))
+        let v: Int32, h: Int32
+        switch a["dir"] as? String ?? "down" {
+        case "up": (v, h) = (1, 0)
+        case "down": (v, h) = (-1, 0)
+        case "left": (v, h) = (0, 1)
+        case "right": (v, h) = (0, -1)
         default: throw HErr("bad direction")
         }
-        guard let ev = CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2, wheel1: v, wheel2: h, wheel3: 0) else {
-            throw HErr("scroll failed")
+        try await inFront(act)
+        try mayGoOn(act, keys: false)
+        var at = pointer()
+        if a["el"] != nil {
+            let e = try entry(a)
+            try asJudged(act, e.el)
+            at = center(e)
+            mouse(.mouseMoved, at)
+        } else {
+            try asJudged(act, nil)
+            // The wheel turns what is under the pointer, which can be another app.
+            if act.expect != nil, let f = ScreenWindow.front(of: act.pid, windows())?.frame, !f.contains(at) {
+                at = CGPoint(x: f.midX, y: f.midY)
+                mouse(.mouseMoved, at)
+            }
         }
-        ev.location = at
-        mark(ev)
-        post(ev)
+        while left > 0 {
+            try mayGoOn(act, keys: false)
+            let n = min(left, 10)
+            guard let ev = CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2, wheel1: v * n, wheel2: h * n, wheel3: 0) else { throw HErr("scroll failed") }
+            ev.location = at
+            mark(ev)
+            post(ev)
+            left -= n
+            if left > 0 { await pause(15) }
+        }
     }
 
     // MARK: open_app by name

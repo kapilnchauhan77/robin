@@ -186,6 +186,163 @@ extension Tests {
         aClickFollowsItsElement()
         theAnswerSaysWhatIsInFront()
         aCancelStopsWhatTakesTime()
+        everyClickIsTheOneThatWasAskedFor()
+        aDragThatStopsGoesBack()
+        theWheelTurnsOverTheRightWindow()
+        aListOfKeysIsCheckedAsAWhole()
+        aMenuItemIsChosenByItsPath()
+        aFieldAtAPointGetsItsText()
+        undoPutsBackOnlyWhatRobinChanged()
+        robinsOwnWindowsAreLeftAlone()
+    }
+
+    static func everyClickIsTheOneThatWasAskedFor() {
+        let r = HandsRig(), s = r.screen, row = s.add("AXRow", "Report")
+        r.look(["e1": row])
+        check(r.act(["kind": "click", "el": "e1", "button": "right"])["ok"] as? Bool == true && s.events == ["move 140,110", "right down 140,110 x1", "up 140,110"], "right button")
+        s.events = []
+        r.act(["kind": "click", "x": 140.0, "y": 110.0, "button": "middle", "mods": ["cmd"]])
+        check(s.events == ["move 140,110", "middle down 140,110 x1 cmd", "up 140,110"], "middle button with Command")
+        s.events = []
+        r.act(["kind": "click", "el": "e1", "count": 3])
+        check(s.events.filter { $0.contains("down") } == (1...3).map { "left down 140,110 x\($0)" }, "a triple click counts up")
+        s.events = []
+        for bad in [["button": "side"], ["mods": ["hyper"]]] as [[String: Any]] {
+            check(r.act(bad.merging(["kind": "click", "el": "e1"]) { $1 })["ok"] as? Bool == false && s.events.isEmpty, "\(bad): no other click in its place")
+        }
+        check(r.act(["kind": "click", "x": 5000.0, "y": 10.0])["error"] as? String == "off_screen", "a point on no display")
+        r.act(["kind": "move", "el": "e1"])
+        check(s.events == ["move 140,110"], "a move presses nothing")
+
+        // The user sees the pointer go there, and the click lands where the element is when it arrives.
+        s.events = []
+        r.hands.pointer = { CGPoint(x: 0, y: 0) }
+        r.hands.pointerSpeed = .fast
+        r.onPause = { n in if n == 7 { s.change(row) { $0.frame = CGRect(x: 100, y: 200, width: 80, height: 20) } } }
+        r.act(["kind": "click", "el": "e1"])
+        let xs = s.events.prefix(7).compactMap { Int($0.dropFirst(5).prefix { $0 != "," }) }
+        check(xs.count == 7 && xs == xs.sorted() && xs[0] > 0 && xs[0] < 20 && xs[6] == 140, "it glides: \(xs)")
+        check(s.events.contains("left down 140,210 x1"), "to the element's place on arrival")
+    }
+
+    static func aDragThatStopsGoesBack() {
+        let r = HandsRig(), s = r.screen
+        let file = s.add("AXImage", "Letter", CGRect(x: 0, y: 0, width: 20, height: 20)), bin = s.add("AXGroup", "Bin", CGRect(x: 200, y: 100, width: 20, height: 20))
+        r.look(["e1": file, "e2": bin])
+        let drag: [String: Any] = ["kind": "drag", "from": ["el": "e1"], "to": ["el": "e2"]]
+        check(r.act(drag)["ok"] as? Bool == true, "a drag")
+        check(s.events.prefix(2) == ["move 10,10", "left down 10,10 x1"] && s.events.suffix(2) == ["drag 210,110", "up 210,110"], "from one to the other")
+        check(s.events.filter { $0.hasPrefix("drag") }.count > 5, "in steps that an app can follow")
+        s.events = []
+        r.onPause = { n in if n == 8 { UserTouch.happened() } }
+        check(r.act(drag)["error"] as? String == "interrupted" && s.events.suffix(2) == ["drag 10,10", "up 10,10"], "the user's click brings it back to where it was")
+        s.events = []
+        r.onPause = { _ in }
+        check(r.act(["kind": "drag", "from": ["el": "e1"], "to": ["x": 9000.0, "y": 1.0]])["error"] as? String == "off_screen" && s.events.isEmpty, "nothing is picked up without a place to go")
+    }
+
+    static func theWheelTurnsOverTheRightWindow() {
+        let r = HandsRig(), s = r.screen
+        func turned() -> Int { s.events.compactMap { $0.hasPrefix("scroll ") ? Int($0.dropFirst(7).prefix { $0 != "," }) : nil }.reduce(0, +) }
+        r.hands.pointer = { CGPoint(x: 1300, y: 800) }
+        r.windows = [ScreenWindow(id: 41, pid: 4242, frame: CGRect(x: 0, y: 0, width: 800, height: 600))]
+        check(r.act(["kind": "scroll", "dir": "down", "lines": 45], expect: ["pid": 4242])["ok"] as? Bool == true && turned() == -45, "45 lines: \(turned())")
+        check(s.events.first == "move 400,300", "over the window of the app, not over the one under the pointer")
+        s.events = []
+        r.act(["kind": "scroll", "dir": "up", "amount": 2.0], expect: nil)
+        check(turned() == 6 && !s.events.contains { $0.hasPrefix("move") }, "as an older robind asks")
+        s.events = []
+        r.onPause = { n in if n == 2 { UserTouch.happened() } }
+        check(r.act(["kind": "scroll", "dir": "down", "lines": 100])["error"] as? String == "interrupted" && turned() == -20, "a long one ends at the user's click")
+    }
+
+    static func aListOfKeysIsCheckedAsAWhole() {
+        let r = HandsRig(), s = r.screen, pass = s.add("AXTextField", "PIN") { $0.subrole = "AXSecureTextField" }
+        check(r.act(["kind": "key", "keys": ["down", "down", "return"]])["ok"] as? Bool == true && s.events == ["key 125", "key 125", "key 36"], "in order")
+        s.events = []
+        for bad in [["down", "nokey"], Array(repeating: "down", count: 51), []] {
+            check(r.act(["kind": "key", "keys": bad])["error"] as? String == "unknown key" && s.events.isEmpty, "\(bad.count) keys with a wrong one, or too many: none is pressed")
+        }
+        r.onPause = { n in if n == 1 { s.focus = pass } }
+        check(r.act(["kind": "key", "keys": ["tab", "1", "2"]])["error"] as? String == "secure" && s.events == ["key 48"], "no letter goes into a password field that Tab reached")
+        s.focus = nil
+        s.events = []
+        r.onPause = { n in if n == 2 { r.front = 7 } }
+        check(r.act(["kind": "key", "keys": ["down", "down", "down"]])["error"] as? String == "wrong_app" && s.events.count == 2, "and none into another app")
+    }
+
+    static func aMenuItemIsChosenByItsPath() {
+        let r = HandsRig(), s = r.screen, bar = s.add("AXMenuBar")
+        s.link(s.app(FakeScreen.app), kAXMenuBarAttribute, bar)
+        func menu(_ title: String, in p: AXUIElement) -> AXUIElement { s.add("AXMenu", in: s.add("AXMenuItem", title, in: p)) }
+        let file = menu("File", in: bar), export = menu("Export", in: file)
+        s.add("AXMenuItem", "Save As…", in: file)
+        s.add("AXMenuItem", "PDF", in: export)
+        let print = s.add("AXMenuItem", "Print…", in: file) { $0.enabled = false }
+        check(r.act(["kind": "menu", "path": ["file", "Save as..."]])["ok"] as? Bool == true && s.pressed == ["Save As…"], "with the dots and capitals of the user")
+        check(r.act(["kind": "menu", "path": ["File", "Export", "PDF"]])["ok"] as? Bool == true && s.pressed.last == "PDF" && s.events.isEmpty, "in a menu of a menu, and none opens on the screen")
+        let n = s.pressed.count
+        for path in [["File", "Close"], ["Export", "PDF"], ["File", "Export"], ["File"], ["File", ""], []] {
+            check(r.act(["kind": "menu", "path": path])["error"] as? String == "no_menu" && s.pressed.count == n, "\(path): there is none")
+        }
+        check(r.act(["kind": "menu", "path": ["File", "Print"]])["error"] as? String == "disabled" && s.pressed.count == n, "a grey one")
+        s.change(print) { $0.enabled = true }
+        r.front = 7
+        check(r.act(["kind": "menu", "path": ["File", "Print"]], expect: ["pid": 4242])["error"] as? String == "wrong_app" && s.pressed.count == n, "not while another app is in front")
+        r.front = FakeScreen.app
+        check(r.act(["kind": "menu", "path": ["File", "Export", "PDF"]], expect: ["pid": 4242, "label": "HTML"])["error"] as? String == "changed" && s.pressed.count == n, "nor another item than the judged one")
+    }
+
+    static func aFieldAtAPointGetsItsText() {
+        let r = HandsRig(), s = r.screen
+        let cell = s.add("AXTextField", nil, value: "old"), pass = s.add("AXTextField", nil, CGRect(x: 100, y: 300, width: 80, height: 20)) { $0.subrole = "AXSecureTextField" }
+        s.add("AXButton", "Go", CGRect(x: 100, y: 500, width: 80, height: 20))
+        check(r.act(["kind": "set_value", "x": 110.0, "y": 110.0, "text": "new"])["ok"] as? Bool == true && s.text(cell) == "new", "the text takes the place of the old one")
+        check(r.act(["kind": "set_value", "x": 110.0, "y": 310.0, "text": "geheim"])["error"] as? String == "secure" && s.text(pass) == nil, "never in a password field")
+        s.focus = cell
+        check(r.act(["kind": "set_value", "x": 110.0, "y": 510.0, "text": "lost"])["ok"] as? Bool == false && s.text(cell) == "new", "nor in the field that had the keyboard before")
+    }
+
+    static func undoPutsBackOnlyWhatRobinChanged() {
+        let r = HandsRig(), s = r.screen
+        let page = s.add("AXWebArea"), city = s.add("AXTextField", "City", value: "Bonn"), web = s.add("AXTextField", "Town", value: "Ghent", in: page), pass = s.add("AXTextField", "PIN") { $0.subrole = "AXSecureTextField" }
+        r.look(["e1": city, "e2": web, "e3": pass])
+        for (id, el, old) in [("e1", city, "Bonn"), ("e2", web, "Ghent")] {
+            check(r.act(["kind": "set_value", "el": id, "text": "Delft"])["undo"] as? Bool == true && s.text(el) == "Delft", "\(id): robind hears that it can be undone")
+            check(r.act(["kind": "undo", "step": 1])["ok"] as? Bool == true && s.text(el) == old, "\(id): the old text is back")
+            check(r.act(["kind": "undo", "step": 1])["error"] as? String == "cannot_undo", "\(id): once")
+        }
+        s.focus = city
+        check(r.act(["kind": "type", "text": " on Rhine"])["undo"] as? Bool == true && s.text(city) == "Bonn on Rhine", "typed text")
+        r.act(["kind": "undo", "step": 1])
+        check(s.text(city) == "Bonn", "goes again")
+        r.act(["kind": "type", "text": "!"])
+        s.change(city) { $0.value = "Bonn! and more" }
+        check(r.act(["kind": "undo", "step": 1])["error"] as? String == "cannot_undo" && s.text(city) == "Bonn! and more", "what the user wrote after it stays")
+        s.change(city) { $0.value = "Bonn!" }
+        r.hands.handle(["type": "act", "id": "h2.1", "task": "h2", "step": 1, "action": ["kind": "wait", "ms": 0]])
+        check(r.act(["kind": "undo", "step": 1])["error"] as? String == "cannot_undo", "a new task forgets the texts of the one before")
+        s.focus = pass
+        check(r.act(["kind": "undo", "step": 7])["error"] as? String == "cannot_undo", "a step that changed no text")
+        for (now, old, new, yes) in [("abXYZ", "ab", "XYZ", true), ("aXYZb", "ab", "XYZ", true), ("aXb", "a12b", "X", true), ("a\r\nb", "a", "\nb", true),
+                                     ("abXYZ?", "ab", "XYZ", false), ("cXYZ", "ab", "XYZ", false), ("ab", "ab", "XYZ", false), ("abab", "ab", "ab", true)] {
+            check(Hands.left(now, old: old, new: new, all: false) == yes, "\(now) from \(old) and \(new)")
+        }
+    }
+
+    static func robinsOwnWindowsAreLeftAlone() {
+        let r = HandsRig(), s = r.screen, card = s.add("AXButton", "Yes", of: getpid()), file = s.add("AXImage", "Letter", CGRect(x: 0, y: 0, width: 20, height: 20))
+        r.look(["e1": card, "e2": file])
+        r.hands.ownsPoint = { $0.x > 1000 }
+        let to: [String: Any] = ["x": 1100.0, "y": 50.0]
+        for a in [["kind": "click", "el": "e1"], ["kind": "move", "el": "e1"], ["kind": "drag", "from": ["el": "e2"], "to": to], ["kind": "drag", "from": to, "to": ["el": "e2"]],
+                  to.merging(["kind": "set_value", "text": "no"]) { $1 }, to.merging(["kind": "click", "button": "right"]) { $1 }] as [[String: Any]] {
+            check(r.act(a)["error"] as? String == ownInFront && s.events.isEmpty, "\(a["kind"]!) on a window of Robin's")
+        }
+        r.front = getpid()
+        for a in [["kind": "menu", "path": ["Robin", "Settings"]], ["kind": "undo", "step": 1], ["kind": "key", "keys": ["down"]]] as [[String: Any]] {
+            check(r.act(a, expect: nil)["error"] as? String == ownInFront, "\(a["kind"]!) while Robin is in front")
+        }
     }
 
     static func aTabIntoAPasswordFieldStopsTheText() {

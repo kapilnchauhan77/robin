@@ -38,3 +38,13 @@ ts	id	event	commit	hash	note	result
 2026-12-24T14:41:48Z	fake-robind-task	run	ca9d828	421da7b5fb17fdb2	exit 0, 48.9 s	holds
 2026-12-24T14:50:40Z	fake-robind-task	mutate	ca9d828	421da7b5fb17fdb2	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/fake-robind-task.txt	killed 3 of 3
 2026-12-24T15:02:26Z	card-and-esc	mutate	d66f960	da4e59275f15c3fc	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/card-and-esc.txt	killed 4 of 4
+2026-12-24T15:02:43Z	card-and-esc	amend	3e51ea3	da4e59275f15c3fc	was {"property":"Esc is Robin's only while an answer card or ink is up and no card with buttons takes it. One Esc or clear_ink closes both, an answer still arriving is reported closed, and a click-only card ignores Return","covers":"native/macos/Robin/Sources/Overlay.swift,native/macos/Robin/Sources/Ink.swift","command":"./scripts/test-swift.sh","level":"sampled"} evidence: The release fixes (rel/merge, docs/PROTOCOL.md card_closed) close a whole answer with Esc too, and let a task's own Esc through to the app	unchecked
+2026-12-24T16:06:40Z	wire-contracts	run	3e51ea3	f799e3c3d7acacec	exit 0, 124.7 s	holds
+2026-12-24T16:08:46Z	settings-values	run	3e51ea3	394f25c842b2b1db	exit 0, 7.8 s	holds
+2026-12-24T16:08:56Z	new-messages-answered	run	3e51ea3	56d51508d5b55128	exit 0, 36.6 s	holds
+2026-12-24T16:09:34Z	card-and-esc	run	3e51ea3	da4e59275f15c3fc	exit 0, 194.5 s	holds
+2026-12-24T16:12:51Z	app-contracts	run	3e51ea3	376c1fe9f287feb8	exit 0, 206.2 s	holds
+2026-12-24T16:17:06Z	wire-contracts	sync	3e51ea3	f799e3c3d7acacec	The release changes in ipc.rs and look.rs after the merge: AnswerCard for every whole answer, closing by marks, Here::Look with the answer's id. The message shapes are unchanged. Read and run again.	holds
+2026-12-24T16:17:10Z	settings-values	sync	3e51ea3	394f25c842b2b1db	The release change in settings.rs after the merge: RulesState::new takes the installed apps. The value checks are unchanged. Read and run again.	holds
+2026-12-24T16:17:13Z	new-messages-answered	sync	3e51ea3	56d51508d5b55128	The release changes in main.rs, engine.rs after the merge: closed answers, paused mark, stored names, voice in effect. The arms of the new messages are unchanged. Read and run again.	holds
+2026-12-24T16:17:16Z	app-contracts	sync	3e51ea3	376c1fe9f287feb8	The release changes in Hands.swift and SettingsModel.swift after the merge: post, typed part of a text, sign-in problems. No message is read differently. Read and run again.	holds

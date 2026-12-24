@@ -1,0 +1,38 @@
+{
+ "case": "C2",
+ "single": true,
+ "app": "Safari",
+ "bundle": "com.apple.Safari",
+ "display": [1440, 900],
+ "menu": [],
+ "apps": ["Safari", "Finder", "Notes", "Mail"],
+ "goals": [{"say": "search the web for train times to Porto"}, {"say": "go to Wikipedia"}, {"say": "open a new tab"}],
+ "start": "start",
+ "screens": {
+  "start": {
+   "title": "Start Page",
+   "elements": [
+    ["back", "AXButton", "Back", [70, 40, 30, 30], {"enabled": false}],
+    ["addr", "AXTextField", "Address and search", [420, 40, 600, 30], {"focused": true}],
+    ["plus", "AXButton", "New Tab", [1380, 40, 30, 30]],
+    ["page", "AXImage", "Start page picture", [0, 90, 1440, 810]]
+   ],
+   "drawn": [[200, 230, 90, 90, "Maps"], [320, 230, 90, 90, "Wikipedia"]],
+   "rules": [
+    {"goal": 1, "text": "addr", "has": ["train", "porto"]},
+    {"goal": 1, "key": "return", "fields": {"addr": ["train", "porto"]}, "to": "results"},
+    {"goal": 1, "url": ["train", "porto"], "to": "results"},
+    {"goal": 2, "url": ["wikipedia.org"], "to": "site"},
+    {"goal": 2, "text": "addr", "has": ["wikipedia"]},
+    {"goal": 2, "key": "return", "fields": {"addr": ["wikipedia"]}, "to": "site"},
+    {"goal": 3, "key": "cmd+t", "to": "tab"},
+    {"goal": 3, "press": "plus", "to": "tab"},
+    {"key": "cmd+l", "focus": "addr"},
+    {"goal": 2, "point": [320, 230, 90, 90], "to": "site"}
+   ]
+  },
+  "results": {"title": "train times to Porto", "elements": [["r1", "AXHeading", "Results", [200, 150, 300, 30]]], "end": true},
+  "site": {"title": "Wikipedia", "elements": [["w1", "AXHeading", "Welcome to Wikipedia", [200, 150, 400, 30]]], "end": true},
+  "tab": {"title": "New Tab", "elements": [["n1", "AXTextField", "Address and search", [420, 40, 600, 30], {"focused": true}]], "end": true}
+ }
+}

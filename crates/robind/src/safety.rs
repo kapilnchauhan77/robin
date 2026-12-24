@@ -382,9 +382,9 @@ fn pastes(keys: &str) -> bool {
     key == "v" && has_mod(&mods, CMD)
 }
 
-/// A button or menu item that pastes: "Paste", "Paste and Match Style".
+/// A button or menu item that only pastes: "Paste", "Paste and Match Style", not "Paste and Send".
 fn paste_label(label: &str) -> bool {
-    risk_text(label).split_whitespace().next() == Some("paste")
+    risk_text(label).split_whitespace().next() == Some("paste") && !label_risky(label)
 }
 
 /// Whether the user asked for `verb` in `goal` ("paste it here"), not against it ("don\u{2019}t paste").
@@ -744,6 +744,8 @@ mod tests {
         for c in [keys("cmd+v", body), press("Paste"), Check::Menu { path: "Edit > Paste" }] {
             assert!(goal_allows(&c, "paste it here", "Notes") && !goal_allows(&c, "copy it here", "Notes") && !goal_allows(&c, "do not paste it", "Notes"), "{c:?}");
         }
+        assert_eq!(judge(&press("Paste and Send")), ASK);
+        assert!(!goal_allows(&press("Paste and Send"), "paste it here", "Notes"), "it also sends");
         assert!(goal_allows(&keys("j", None), "press J in Mail", "Mail") && !goal_allows(&keys("k", None), "press J in Mail", "Mail"));
     }
 

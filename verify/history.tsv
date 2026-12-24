@@ -39,3 +39,12 @@ ts	id	event	commit	hash	note	result
 2026-12-24T16:58:42Z	risk-words-languages	run	4cac051	85ebf7a7563094bf	exit 0, 212.1 s	holds
 2026-12-24T17:47:57Z	risk-words-languages	sync	4cac051	85ebf7a7563094bf	Reread both files after the review fixes. Order nouns with a confirm or cancel verb, clung pronouns, words joined by & or /, icons with a count and the class of a label are in the property as written. 18 defects planted on the changed lines in a copy of the two files were caught.	holds
 2026-12-24T18:15:50Z	risk-words-languages	mutate	4cac051	85ebf7a7563094bf	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/risk-words-languages.txt	killed 1 of 1
+2026-12-24T21:03:19Z	board-hand-work	add	63d8f82	f9bd6b67282ca9fd	What the user draws, moves, renames or deletes on the board page stays through a redraw, an undo, a reload, a second tab and the closing of the tab: a page draws and sends nothing before it has taken in the scene robind keeps, and it joins the elements of every tab by their version	unchecked
+2026-12-24T21:03:28Z	board-hand-work	run	63d8f82	f9bd6b67282ca9fd	exit 0, 162.8 s	holds
+2026-12-24T21:24:44Z	board-hand-work	mutate	63d8f82	f9bd6b67282ca9fd	killed 6, survived 6, invalid 0. 12 planted of 256 possible, seed 1. Report in verify/mutation/board-hand-work.txt	killed 6 of 12
+2026-12-24T21:31:10Z	board-hand-work	mutate	63d8f82	f9bd6b67282ca9fd	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/board-hand-work.txt	killed 1 of 1
+2026-12-24T21:57:53Z	board-saved	add	63d8f82	b98306728ee3efbb	The page of a drawing gets the newest scene of the drawing before anything else, the file is written with what the page shows when the drawing ends, and when a change is missing in it Robin says so; what the user moves, renames, deletes or undoes on the board stays until Robin is asked for something else	unchecked
+2026-12-24T22:19:59Z	board-saved	run	0e16bb0	b98306728ee3efbb	exit 0, 29.2 s	holds
+2026-12-24T22:22:45Z	board-saved	mutate	0e16bb0	b98306728ee3efbb	killed 6, survived 0, invalid 0. 6 planted. Report in verify/mutation/board-saved.txt	killed 6 of 6
+2026-12-24T22:22:46Z	title-box	run	0e16bb0	8cc932d7912539fe	exit 0, 51.3 s	holds
+2026-12-24T22:23:45Z	title-box	sync	0e16bb0	8cc932d7912539fe	Read the changes: a box is asked for by an order that names all of it, a deletion and a removal can be undone, an order for one more box is not folded. The rule for a node that only names the subject is the same	holds

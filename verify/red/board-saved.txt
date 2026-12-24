@@ -1,0 +1,57 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$HOME/.cache/robin-build/target-final-drawing} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- diagram::graph::tests a_page_gets_what_the_last_one the_file_of_a_drawing robin_says_when_the_file a_board_tab_closed what_the_user_changes_after a_box_renamed_by_hand a_next_session_that_may_not
+# defect: crates/robind/src/diagram/board.rs:422 edit: a page that connects does not get the kept scene
+# exit: 101
+# digest: 9f02d3ecd686ab56
+FAIL  board-saved. a planted defect made the check fail at crates/robind/src/diagram/board.rs:422: edit: a page that connects does not get the kept scene (exit 101)
+running 38 tests
+.......... 10/38
+diagram::board::tests::a_page_gets_what_the_last_one_had_before_the_graph_and_other_pages_get_each_scene --- FAILED
+....................robind: codex error: SignIn
+... 34/38
+diagram::tests::robin_says_when_the_file_misses_the_last_changes_and_when_it_has_them_after_all --- FAILED
+diagram::tests::a_board_tab_closed_while_robin_draws_is_said_until_a_page_draws_again --- FAILED
+diagram::tests::the_file_of_a_drawing_gets_its_last_shapes_before_the_next_one_opens --- FAILED
+diagram::tests::what_the_user_changes_after_stop_drawing_is_kept_for_the_next_page_and_the_file --- FAILED
+
+failures:
+
+---- diagram::board::tests::a_page_gets_what_the_last_one_had_before_the_graph_and_other_pages_get_each_scene stdout ----
+
+thread 'diagram::board::tests::a_page_gets_what_the_last_one_had_before_the_graph_and_other_pages_get_each_scene' (96507914) panicked at crates/robind/src/diagram/board.rs:641:9:
+assertion `left == right` failed
+  left: "{\"type\":\"graph\"}"
+ right: "{\"type\":\"scene\",\"data\":null}"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- diagram::tests::robin_says_when_the_file_misses_the_last_changes_and_when_it_has_them_after_all stdout ----
+
+thread 'diagram::tests::robin_says_when_the_file_misses_the_last_changes_and_when_it_has_them_after_all' (96507950) panicked at crates/robind/src/diagram/mod.rs:4161:90:
+called `Result::unwrap()` on an `Err` value: Elapsed(())
+
+---- diagram::tests::a_board_tab_closed_while_robin_draws_is_said_until_a_page_draws_again stdout ----
+
+thread 'diagram::tests::a_board_tab_closed_while_robin_draws_is_said_until_a_page_draws_again' (96507946) panicked at crates/robind/src/diagram/mod.rs:4161:90:
+called `Result::unwrap()` on an `Err` value: Elapsed(())
+
+---- diagram::tests::the_file_of_a_drawing_gets_its_last_shapes_before_the_next_one_opens stdout ----
+
+thread 'diagram::tests::the_file_of_a_drawing_gets_its_last_shapes_before_the_next_one_opens' (96507951) panicked at crates/robind/src/diagram/mod.rs:4161:90:
+called `Result::unwrap()` on an `Err` value: Elapsed(())
+
+---- diagram::tests::what_the_user_changes_after_stop_drawing_is_kept_for_the_next_page_and_the_file stdout ----
+
+thread 'diagram::tests::what_the_user_changes_after_stop_drawing_is_kept_for_the_next_page_and_the_file' (96507956) panicked at crates/robind/src/diagram/mod.rs:4161:90:
+called `Result::unwrap()` on an `Err` value: Elapsed(())
+
+
+failures:
+    diagram::board::tests::a_page_gets_what_the_last_one_had_before_the_graph_and_other_pages_get_each_scene
+    diagram::tests::a_board_tab_closed_while_robin_draws_is_said_until_a_page_draws_again
+    diagram::tests::robin_says_when_the_file_misses_the_last_changes_and_when_it_has_them_after_all
+    diagram::tests::the_file_of_a_drawing_gets_its_last_shapes_before_the_next_one_opens
+    diagram::tests::what_the_user_changes_after_stop_drawing_is_kept_for_the_next_page_and_the_file
+
+test result: FAILED. 33 passed; 5 failed; 0 ignored; 0 measured; 1033 filtered out; finished in 5.03s
+
+error: test failed, to rerun pass `-p robind --lib`

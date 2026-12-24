@@ -1582,6 +1582,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let hands_brain = Brain::current().for_hands(hands_on_claude(std::env::var("ROBIN_HANDS_BRAIN").ok().as_deref()));
     let fast = Pool::with_options(hands_brain.clone(), &fast_model, hands::SYSTEM, 1, now_ms(), "low", hands::WARM);
     let hands = Hands::new(AppIndex::scan(default_roots()));
+    hands.apps().read_names_ahead();
     match fast.active() {
         ("codex", m) => eprintln!("robind: hands model codex {m} (strong tier at medium effort)"),
         _ => eprintln!("robind: hands models {fast_model} / {strong_model}"),

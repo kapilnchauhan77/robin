@@ -142,7 +142,7 @@ impl Rule {
     fn matches(&self, desc_words: &HashSet<String>, apps: &[String], installed: &AppIndex) -> bool {
         let all = |words: &[String]| !words.is_empty() && words.iter().all(|w| desc_words.contains(&stem(w)));
         let Some(app) = &self.app else { return all(&self.words) };
-        let concerned = apps.iter().map(|a| a.trim()).any(|a| a.is_empty() || a.to_lowercase() == app.to_lowercase());
+        let concerned = apps.iter().map(|a| a.trim()).any(|a| a.is_empty() || installed.same(a, app));
         concerned && all(&self.words) || !installed.has(app) && all(&keywords(&self.text))
     }
 

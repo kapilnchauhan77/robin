@@ -60,6 +60,12 @@ func wordCount(_ s: String) -> Int {
     s.split(whereSeparator: { $0.isWhitespace }).count
 }
 
+/// An app's name without the invisible marks for the direction of writing that some have (WhatsApp starts with one). robind
+/// compares names, so every name it gets from the app or from the settings window is one of these.
+func plainName(_ s: String) -> String {
+    String(String.UnicodeScalarView(s.unicodeScalars.filter { !$0.properties.isBidiControl })).trimmingCharacters(in: .whitespaces)
+}
+
 struct Flags {
     var audioFile: String?
     var exitAfter: Double?

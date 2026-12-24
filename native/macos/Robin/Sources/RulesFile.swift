@@ -7,7 +7,7 @@ enum RulesFile {
     enum Section: String { case never = "never", askFirst = "ask first", ignoreApps = "ignore apps", quiet = "quiet hours" }
 
     /// `badLine`: it would not read back as one item. `openComment`: a comment that never ends hides every place for the
-    /// line. `gone`: the line to replace is not in the file any more.
+    /// line. `gone`: the line to replace or to remove is not in the file any more.
     enum Problem: Error { case badLine, openComment, gone }
 
     /// Adds an item after the last one of the section, in the section's own bullet style. A section that is not there is
@@ -38,11 +38,24 @@ enum RulesFile {
         return joined(lines)
     }
 
+    /// robind sends no more of a line than this.
+    private static let longest = 200
+    /// A line as robind lists it.
+    static func listed(_ line: String) -> String { string(Text(line.unicodeScalars.prefix(longest))) }
+
     /// Deletes every line of the section that says `item`, wherever the section goes on. A comment on such a line stays.
-    static func remove(_ item: String, from section: Section, in text: String) -> String {
+    /// An `item` as long as the longest that robind sends can be the start of a line. It counts when only one line has it.
+    static func remove(_ item: String, from section: Section, in text: String) throws -> String {
         var lines = parse(text)
-        let want = value(trim(Array(item.unicodeScalars)), section)
-        let cut = lines.indices.filter { lines[$0].section == section.rawValue && !lines[$0].item.isEmpty && value(lines[$0], section) == want }
+        let given = Array(item.unicodeScalars), items = lines.indices.filter { lines[$0].section == section.rawValue && !lines[$0].item.isEmpty }
+        var want = value(trim(given), section)
+        if given.count == longest {
+            let longer = Set(items.map { value(lines[$0], section) }.filter { $0.starts(with: given) })
+            guard longer.count == 1 else { throw Problem.gone }
+            want = longer.first!
+        }
+        let cut = items.filter { value(lines[$0], section) == want }
+        guard !cut.isEmpty else { throw Problem.gone }
         for i in cut.reversed() {
             let seen = Set(lines[i].seen)
             let comment = trim(lines[i].raw.indices.filter { !seen.contains($0) }.map { lines[i].raw[$0] })
@@ -57,7 +70,7 @@ enum RulesFile {
     /// The one range of the quiet hours. No `old` adds `new`, no `new` removes `old`, both put `new` in the place of `old`.
     static func setQuiet(old: String?, new: String?, in text: String) throws -> String {
         guard let old else { return try new.map { try add($0, to: .quiet, in: text) } ?? text }
-        guard let new else { return remove(old, from: .quiet, in: text) }
+        guard let new else { return try remove(old, from: .quiet, in: text) }
         let item = try checked(new)
         var lines = parse(text)
         let want = trim(Array(old.unicodeScalars))

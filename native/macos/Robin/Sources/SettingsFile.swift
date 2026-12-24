@@ -90,27 +90,36 @@ enum SettingsFile {
         }
     }
 
+    /// UserDefaults. `movedKey`: false while the choices of someone who used Robin before settings.json are not in it yet,
+    /// true when there is nothing to take over any more. `oldAmbientKey`: where the old menu kept Ambient help.
+    static let movedKey = "settingsMigrated", oldAmbientKey = "ambientHelp"
+
     /// The first settings.json, written before robind starts, so that nothing changes for someone who used Robin before
-    /// there was one. A new user gets an empty object. `ambientHelp`: what the menu saved in UserDefaults, nil when it
-    /// never did. False when the write failed: the next launch tries again.
+    /// there was one. A new user gets an empty object, and so does everyone whose file is gone later: what was chosen
+    /// long ago must not come back. False when the write failed: the next launch tries again.
     @discardableResult
-    static func firstRun(at url: URL, support: URL, ambientHelp: Bool?) -> Bool {
-        guard missing(url) else { return true }
+    static func firstRun(at url: URL, support: URL, defaults: UserDefaults) -> Bool {
         func has(_ name: String) -> Bool { FileManager.default.fileExists(atPath: support.appendingPathComponent(name).path) }
-        let quiet = has("voice_off")
-        var json: [String: Any] = [:]
-        if ambientHelp != nil || quiet || has("audit.jsonl") {
-            json["ambient_help"] = ambientHelp ?? false
-            json["notification_summaries"] = true   // they always ran before
-            if quiet { json["speak_answers"] = false }
+        let ambient = defaults.object(forKey: oldAmbientKey) as? Bool, quiet = has("voice_off")
+        // Asked once: from the first launch on robind keeps an audit file for a new user too.
+        if defaults.object(forKey: movedKey) == nil { defaults.set(ambient == nil && !quiet && !has("audit.jsonl"), forKey: movedKey) }
+        if missing(url) {
+            var json: [String: Any] = [:]
+            if !defaults.bool(forKey: movedKey) {
+                json["ambient_help"] = ambient ?? false
+                json["notification_summaries"] = true   // they always ran before
+                if quiet { json["speak_answers"] = false }
+            }
+            do { _ = try save(json, to: url) } catch {
+                log("first settings not written (\((error as NSError).code))")
+                return false
+            }
+            log("first settings written keys=\(json.count)")
+            if quiet { try? FileManager.default.removeItem(at: support.appendingPathComponent("voice_off")) }
         }
-        do { _ = try save(json, to: url) } catch {
-            log("first settings not written (\((error as NSError).code))")
-            return false
-        }
-        // The key says it now. Kept until here, so a failed write loses nothing.
-        if quiet { try? FileManager.default.removeItem(at: support.appendingPathComponent("voice_off")) }
-        log("first settings written keys=\(json.count)")
+        // The file says it now. The old places were kept until here, so a failed write loses nothing.
+        defaults.set(true, forKey: movedKey)
+        defaults.removeObject(forKey: oldAmbientKey)
         return true
     }
 

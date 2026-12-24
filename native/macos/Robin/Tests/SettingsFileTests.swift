@@ -102,6 +102,7 @@ extension Tests {
         ruleTable()
         ruleLinesThatAreRefused()
         quietHours()
+        appNames()
         agentAlerts()
         voices()
         heardAndLevel()
@@ -240,34 +241,57 @@ extension Tests {
         check(bytes(draft) == text && mode(draft) == 0o600, "a draft is private")
     }
 
+    /// UserDefaults in memory: no test may write to the real ones.
+    private final class Kept: UserDefaults {
+        var values: [String: Any]
+        init(_ v: [String: Any] = [:]) { values = v; super.init(suiteName: nil)! }
+        override func object(forKey k: String) -> Any? { values[k] }
+        override func bool(forKey k: String) -> Bool { values[k] as? Bool ?? false }
+        override func set(_ v: Any?, forKey k: String) { values[k] = v }
+        override func set(_ v: Bool, forKey k: String) { values[k] = v }
+        override func removeObject(forKey k: String) { values[k] = nil }
+    }
+
     /// W12
     static func firstRunValues() {
-        func run(_ name: String, ambient: Bool?, files: [String]) -> (json: [String: Any]?, support: URL, file: URL) {
+        func run(_ name: String, ambient: Bool?, files: [String]) -> (json: [String: Any]?, support: URL, file: URL, kept: Kept) {
             let s = folder(name + "/support"), f = dir.appendingPathComponent(name + "/Robin/settings.json")
+            let kept = Kept(ambient.map { ["ambientHelp": $0] } ?? [:])
             for n in files { put("", s.appendingPathComponent(n)) }
-            SettingsFile.firstRun(at: f, support: s, ambientHelp: ambient)
-            return (try? SettingsFile.read(f).json, s, f)
+            SettingsFile.firstRun(at: f, support: s, defaults: kept)
+            return (try? SettingsFile.read(f).json, s, f, kept)
         }
         let new = run("new", ambient: nil, files: [])
         check(new.json?.isEmpty == true && mode(new.file) == 0o600, "a new user has an empty object")
         let used = run("used", ambient: nil, files: ["audit.jsonl"]).json as? [String: Bool]
         check(used == ["ambient_help": false, "notification_summaries": true], "someone who used Robin keeps the summaries")
-        let on = run("on", ambient: true, files: []).json as? [String: Bool]
-        check(on == ["ambient_help": true, "notification_summaries": true], "and Ambient help")
+        let on = run("on", ambient: true, files: [])
+        check(on.json as? [String: Bool] == ["ambient_help": true, "notification_summaries": true], "and Ambient help")
+        // Turned off in Settings since, and then the file was deleted.
+        put("", on.support.appendingPathComponent("audit.jsonl"))
+        try? FileManager.default.removeItem(at: on.file)
+        SettingsFile.firstRun(at: on.file, support: on.support, defaults: on.kept)
+        check((try? SettingsFile.read(on.file).json)?.isEmpty == true, "the choice from before settings.json does not come back when the file is gone")
         let quiet = run("quiet", ambient: false, files: ["audit.jsonl", "voice_off"])
         check(quiet.json as? [String: Bool] == ["ambient_help": false, "notification_summaries": true, "speak_answers": false], "\"Robin, quiet\" stays")
         check(names(quiet.support) == ["audit.jsonl"], "and its old file goes")
         put(#"{"speak_answers":true}"#, quiet.file)
-        SettingsFile.firstRun(at: quiet.file, support: quiet.support, ambientHelp: true)
+        SettingsFile.firstRun(at: quiet.file, support: quiet.support, defaults: Kept(["ambientHelp": true]))
         check(bytes(quiet.file) == #"{"speak_answers":true}"#, "a file that is there is left alone")
         // The disk takes no file: nothing is lost, and the next launch does it.
-        let s = folder("full/support"), home = folder("full/home"), f = home.appendingPathComponent("Robin/settings.json")
+        let s = folder("full/support"), home = folder("full/home"), f = home.appendingPathComponent("Robin/settings.json"), kept = Kept(["ambientHelp": true])
         put("", s.appendingPathComponent("voice_off"))
         chmod(home.path, 0o500)
-        check(!SettingsFile.firstRun(at: f, support: s, ambientHelp: nil) && names(s) == ["voice_off"], "a failed write keeps voice_off")
+        check(!SettingsFile.firstRun(at: f, support: s, defaults: kept) && names(s) == ["voice_off"], "a failed write keeps voice_off")
+        let s2 = folder("full/new"), new2 = Kept()
+        check(!SettingsFile.firstRun(at: f, support: s2, defaults: new2), "a new user on a full disk")
         chmod(home.path, 0o700)
-        check(SettingsFile.firstRun(at: f, support: s, ambientHelp: nil) && names(s) == [], "and the next one works")
-        check((try? SettingsFile.read(f).json["speak_answers"]) as? Bool == false, "with its value")
+        check(SettingsFile.firstRun(at: f, support: s, defaults: kept) && names(s) == [], "and the next one works")
+        check((try? SettingsFile.read(f).json) as? [String: Bool] == ["ambient_help": true, "notification_summaries": true, "speak_answers": false], "with the values")
+        // robind ran meanwhile and began its audit file: still a new user.
+        put("", s2.appendingPathComponent("audit.jsonl"))
+        try? FileManager.default.removeItem(at: f)
+        check(SettingsFile.firstRun(at: f, support: s2, defaults: new2) && (try? SettingsFile.read(f).json)?.isEmpty == true, "the second launch does not take a new user for an old one")
     }
 
     // MARK: rules.md
@@ -301,7 +325,7 @@ extension Tests {
         for (name, before, after) in table {
             let added = (try? RulesFile.add("zqrule", to: .never, in: before)) ?? "refused"
             check(added.utf8.elementsEqual(after.utf8), "add, \(name): \(added.debugDescription)")
-            let back = RulesFile.remove("zqrule", from: .never, in: added)
+            let back = (try? RulesFile.remove("zqrule", from: .never, in: added)) ?? "refused"
             check(back.utf8.elementsEqual(before.utf8), "add and remove, \(name): \(back.debugDescription)")
         }
         let missing: [(String, String)] = [
@@ -319,15 +343,21 @@ extension Tests {
             ("- <!-- x -->a\n* a\n1. a\na\n- a b\n", "<!-- x -->\n- a b\n", "every line that says it, and no other"),
             ("- b\n- a", "- b", "the last line"),
             ("- b\n## Allowed\n- a\n## never\n- a\n", "- b\n## Allowed\n- a\n## never\n", "where the section goes on, not in another"),
-            ("- \u{e9}\n- e\u{301}\n", "- \u{e9}\n- e\u{301}\n", "nothing when no line says it"),
         ]
         for (before, after, what) in removed {
-            let got = RulesFile.remove("a", from: .never, in: "## Never\n" + before)
+            let got = (try? RulesFile.remove("a", from: .never, in: "## Never\n" + before)) ?? "refused"
             check(got.utf8.elementsEqual(("## Never\n" + after).utf8), "remove: \(what): \(got.debugDescription)")
         }
-        check(RulesFile.remove("e\u{301}", from: .never, in: "## Never\n- \u{e9}\n- e\u{301}\n").utf8.elementsEqual("## Never\n- \u{e9}\n".utf8), "the same letter in other bytes is another rule")
+        check((try? RulesFile.remove("e\u{301}", from: .never, in: "## Never\n- \u{e9}\n- e\u{301}\n"))?.utf8.elementsEqual("## Never\n- \u{e9}\n".utf8) == true, "the same letter in other bytes is another rule")
+        check(fails { _ = try RulesFile.remove("a", from: .never, in: "## Never\n- b\n## Allowed\n- a\n") }, "a line that is not there is not removed without a word")
+        // robind lists 200 characters of a line. The cut can be after a space.
+        let start = String(repeating: "x", count: 199) + " ", long = "## Never\n- \(start)one\n- b\n"
+        check(RulesFile.listed(start + "one") == start, "what robind lists")
+        check((try? RulesFile.remove(start, from: .never, in: long)) == "## Never\n- b\n", "a long rule goes by its start")
+        check(fails { _ = try RulesFile.remove(start, from: .never, in: long + "- \(start)two\n") }, "not when two rules start like that")
+        check(fails { _ = try RulesFile.remove("xxx", from: .never, in: long) }, "a short text is no start of a line")
         let apps = "## Ignore apps\n- `Key Chain`\n"
-        check(RulesFile.remove("Key Chain", from: .ignoreApps, in: apps) == "## Ignore apps\n", "an app in backticks")
+        check((try? RulesFile.remove("Key Chain", from: .ignoreApps, in: apps)) == "## Ignore apps\n", "an app in backticks")
         check((try? RulesFile.add("Key Chain", to: .ignoreApps, in: apps)) == apps, "an app that is there is not added again")
         check((try? RulesFile.add("send in `Mail`", to: .never, in: "## Never\n- send in Mail\n")) == "## Never\n- send in Mail\n- send in `Mail`\n", "a rule for one app is another rule")
     }
@@ -411,6 +441,33 @@ extension Tests {
         check(levels.isEmpty, "nothing after the window closed")
     }
 
+    // MARK: names of apps
+
+    static func appNames() {
+        let d = folder("apps")
+        func app(_ file: String, _ info: [String: String]?) -> URL {
+            let u = d.appendingPathComponent(file + ".app"), c = u.appendingPathComponent("Contents")
+            try? FileManager.default.createDirectory(at: c, withIntermediateDirectories: true)
+            if let info { try? PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0).write(to: c.appendingPathComponent("Info.plist")) }
+            return u
+        }
+        _ = app("zqcode Studio", ["CFBundleIdentifier": "test.a", "CFBundleDisplayName": "zqcode", "CFBundleName": "zqother"])
+        _ = app("zqterm", ["CFBundleIdentifier": "test.b", "CFBundleName": "zqterm2"])
+        _ = app("zqplain", ["CFBundleIdentifier": "test.c", "CFBundleName": ""])
+        _ = app("zqchat", ["CFBundleIdentifier": "test.d", "CFBundleDisplayName": "\u{200E}zqchat"])
+        let local = app("zqcal", ["CFBundleIdentifier": "test.e", "CFBundleName": "zqcal"])
+        for l in Locale.preferredLanguages.prefix(1) {
+            let r = local.appendingPathComponent("Contents/Resources/\(l).lproj")
+            try? FileManager.default.createDirectory(at: r, withIntermediateDirectories: true)
+            put(#""CFBundleName" = "zqkalender";"#, r.appendingPathComponent("InfoPlist.strings"))
+        }
+        let runs = app("zqfile", ["CFBundleIdentifier": "test.f", "CFBundleName": "zqbundle"])
+        let list = InstalledApps.names(in: [d.path, "/none"], running: [(runs, "zqrunning"), (nil, "\u{200F}zqloose"), (nil, "Robin")])
+        check(list == ["zqchat", "zqcode", "zqkalender", "zqloose", "zqplain", "zqrunning", "zqterm2"], "the names of running apps, not of files: \(list)")
+        check(ScreenLook.ignored(["\u{200E}ZQchat", nil], ["zqchat"]) && ScreenLook.ignored(["zqchat"], ["\u{200E}zqchat"]), "invisible marks and case hide no app from the list")
+        check(!ScreenLook.ignored([nil, "zqcode"], ["zqchat"]), "another app stays in the picture")
+    }
+
     // MARK: Robin and its own settings
 
     private static func messages(_ d: Daemon, _ s: FakeSocket, _ types: String, _ work: () -> Void) -> [[String: Any]] {
@@ -436,9 +493,9 @@ extension Tests {
     }
 
     static func stoppedNotifications(_ d: Daemon, _ s: FakeSocket) {
-        let w = NotificationWatcher(daemon: d), b = [Banner(app: "Mail", title: "zqname", body: "")]
+        let w = NotificationWatcher(daemon: d), b = [Banner(app: "\u{200E}Mail", title: "zqname", body: "")]
         w.start()
-        check(messages(d, s, "notification") { w.deliver(b) }.count == 1, "a banner")
+        check(messages(d, s, "notification") { w.deliver(b) }.map { $0["app"] as? String } == ["Mail"], "a banner, with the name that a rule has")
         w.stop()
         check(messages(d, s, "notification") { w.deliver([Banner(app: "Mail", title: "other", body: "")]) }.isEmpty, "one that was being read at the stop is not sent")
         w.start()

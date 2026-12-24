@@ -211,33 +211,31 @@ struct RobinFiles: Sendable {
     var draft: URL
     var mcp: URL
     var teach: URL
-    var codexSignIn: URL
 
     /// The same folder robind reads: `$HOME/Robin`, with ROBIN_SETTINGS for tests.
     static func standard(_ env: [String: String] = ProcessInfo.processInfo.environment, support: URL = supportDir()) -> RobinFiles {
         let home = URL(fileURLWithPath: env["HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? NSHomeDirectory(), isDirectory: true)
-        return RobinFiles(settings: own(env), dir: home.appendingPathComponent("Robin", isDirectory: true), support: support, home: home)
+        return RobinFiles(settings: own(env), dir: home.appendingPathComponent("Robin", isDirectory: true), support: support)
     }
 
     /// The files of a test run: ROBIN_SETTINGS and what is beside it, never the user's. nil without it.
     static func test(_ env: [String: String] = ProcessInfo.processInfo.environment) -> RobinFiles? {
         guard let f = own(env) else { return nil }
         let dir = f.deletingLastPathComponent()
-        return RobinFiles(settings: f, dir: dir, support: dir, home: dir)
+        return RobinFiles(settings: f, dir: dir, support: dir)
     }
 
     private static func own(_ env: [String: String]) -> URL? {
         env["ROBIN_SETTINGS"].flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : URL(fileURLWithPath: $0) }
     }
 
-    private init(settings own: URL?, dir: URL, support: URL, home: URL) {
+    private init(settings own: URL?, dir: URL, support: URL) {
         settings = own ?? dir.appendingPathComponent("settings.json")
         rules = dir.appendingPathComponent("rules.md")
         me = dir.appendingPathComponent("me.md")
         draft = support.appendingPathComponent("me.draft")
         mcp = dir.appendingPathComponent("mcp.json")
         teach = dir.appendingPathComponent("teach.md")
-        codexSignIn = home.appendingPathComponent("Library/Caches/Robin/codex/auth.json")
     }
 }
 
@@ -251,7 +249,7 @@ func counted(_ n: Int, _ one: String, _ many: String? = nil) -> String { "\(n) \
 
 /// What a button of the Status tab does.
 enum Act: Equatable {
-    case allowMicrophone, openMicrophone, showRules, showSettings, showSignIn, restartRobin
+    case allowMicrophone, openMicrophone, showRules, showSettings, restartRobin
     case signIn(AIName), cancelSignIn, get(AIName)
 
     /// robind does it, so it needs a connection.
@@ -402,11 +400,10 @@ extension AIState {
 
     func button(_ a: AIName) -> ActButton? {
         switch self {
-        case .signedOut, .unknown: ActButton(title: "Sign in to \(a.title)", act: .signIn(a))
+        case .signedOut, .outOfSync, .unknown: ActButton(title: "Sign in to \(a.title)", act: .signIn(a))
         case .signingIn: ActButton(title: "Cancel sign-in", act: .cancelSignIn)
         case .notInstalled: ActButton(title: a == .codex ? "Get Codex" : "Get Claude Code", act: .get(a))
         case .apiKey: ActButton(title: a == .codex ? "Sign in with ChatGPT" : "Sign in to Claude", act: .signIn(a))
-        case .outOfSync: ActButton(title: "Show the file", act: .showSignIn)
         case .limit, .offline, .failed, .checking, .ready: nil
         }
     }
@@ -559,6 +556,8 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var nowMinute = 0
     @Published private(set) var notes: [RowID: Note] = [:]
     @Published private(set) var switching: AIName?
+    /// Why the last sign-in did not work, when robind's state can't show it.
+    @Published private(set) var signInProblem: [AIName: String] = [:]
     /// "Allow Screen Recording" was pressed: macOS applies it only to a new process.
     @Published private(set) var screenAsked = false
     @Published private(set) var agents: AgentState?
@@ -885,6 +884,10 @@ final class SettingsModel: ObservableObject {
         s.replyTo = nil
         fresh = true
         if stopped { stopped = false }
+        // No sign-in runs any more, or this AI has an account now.
+        for (a, why) in signInProblem where s.state(of: a) == .ready || (why == SettingsModel.signInBusy && s.signingIn == nil) {
+            signInProblem[a] = nil
+        }
         if s != state { state = s }
         if s.rules.file.ok { writtenQuiet = nil }
         settle(s)
@@ -1116,11 +1119,25 @@ final class SettingsModel: ObservableObject {
     }
 
     func signIn(_ a: AIName, replacingKey: Bool = false) {
-        guard live else { return }
+        // A second click, before robind said that the sign-in runs.
+        guard live, !signInAsked.contains(a) else { return }
         if state?.state(of: a) == .apiKey && !replacingKey { sheet = .replaceKey(a); return }
-        // robind says how it goes in `settings_state`: signing in, then what the check found.
-        Task { _ = await request("ai_sign_in", ["ai": a.rawValue], within: times.signIn) }
+        signInProblem[a] = nil
+        signInAsked.insert(a)
+        // robind says how it goes in `settings_state`: signing in, then what the check found. These two it can't say there.
+        Task {
+            let reply = await request("ai_sign_in", ["ai": a.rawValue], within: times.signIn)
+            signInAsked.remove(a)
+            guard case .done(false, let code)? = reply else { return }
+            let why = code == "busy" ? SettingsModel.signInBusy : code == "timeout" ? "The sign-in took too long. Try again." : nil
+            guard let why else { return }
+            signInProblem[a] = why
+            tell(why)
+        }
     }
+    /// robind has not answered these yet.
+    private var signInAsked: Set<AIName> = []
+    static let signInBusy = "Another sign-in is running. Finish or cancel it first."
 
     // MARK: buttons
 
@@ -1132,7 +1149,6 @@ final class SettingsModel: ObservableObject {
         case .openMicrophone: openPrivacy("Microphone")
         case .showRules: if let files { reveal(files.rules) }
         case .showSettings: if let files { reveal(files.settings) }
-        case .showSignIn: if let files { reveal(files.codexSignIn) }
         case .restartRobin: relaunch()
         case .signIn(let a): signIn(a)
         case .cancelSignIn: Task { _ = await request("ai_sign_in_cancel") }

@@ -2,6 +2,8 @@
 
 Every function found by the audit of 22 Dec 2026, read at commit `00cbbac`, before the fixes. Issue ids are explained in [ISSUES.md](ISSUES.md). "ok" means no issue was found, "-" means no bottleneck.
 
+Some functions added after the audit (settings window, sign-in, streaming answers) are listed at the end, under "Added after the audit". Those rows were written by hand on 24 Dec 2026, were not audited and are not in the section counts.
+
 ## agents (107 functions)
 
 
@@ -1270,7 +1272,7 @@ Every function found by the audit of 22 Dec 2026, read at commit `00cbbac`, befo
 | `agents_gate` | Builds the gate for agent cards | - | ok |
 | `agents_outs` | Applies agent output: scans, runs, opens, cards | process spawns and folder scans off the loop | ok |
 | `ambient_outs` | Applies ambient output: checks, answers, cancels | model calls | ok |
-| `voice_off_path` | Path of the mute marker file | - | ok |
+| `voice_off_path` | Path of the old `voice_off` mute marker file. Removed since: `speak_answers` in settings.json replaces the marker, and the app moves it there on the first start | - | ok |
 | `speech_muted` | Decides whether answer or job speech is dropped | - | ok |
 | `home_dir` | The user's home folder | - | ok |
 | `ps_parent` | Parent pid and executable of a process | ps spawn without a timeout, off the loop | ok |
@@ -2246,3 +2248,211 @@ Every function found by the audit of 22 Dec 2026, read at commit `00cbbac`, befo
 | `open_in_editor` | Opens the shown file in the learner's editor | Process spawn (main.rs) | TCH-24 |
 | `forget_text` | Text after progress was forgotten | - | ok |
 | `review_text` | Lists due concepts and suggests a quiz phrase | - | TCH-13 |
+
+## Added after the audit
+
+Written by hand on 24 Dec 2026 from the code. Not audited.
+
+### `crates/robind/src/settings.rs`
+
+| Function | Purpose |
+|---|---|
+| `name` | The backend name of an AI |
+| `key` | One key of the file: its value, or the default when it is missing or refused |
+| `parse` | Reads settings.json, with `ROBIN_BRAIN` over the file |
+| `parse_env` | `parse` with the process environment |
+| `without_file` | The settings without a file, for the eval tools |
+| `format` | How `Live` reads settings.json |
+| `path` | Where settings.json is: `ROBIN_SETTINGS`, the user's file, or none |
+| `robin_file` | `~/Robin/<name>` in the app's own daemon |
+| `connectors_format` | How `Live` reads mcp.json |
+| `skipped_connectors` | Counts entries of mcp.json that have no command |
+| `of_error` | (AiStatus) What a failed conversation's error code says about the AI |
+| `usable` | Whether a question can go to the AI |
+| `AiStates::new` | Both AIs and the one the next question goes to |
+| `from` | (ServerState) Converts the hub's server state |
+| `Connectors::new` | Connector state for the settings message |
+| `RulesState::new` | Rules state for the settings message |
+| `MeState::new` | me.md state for the settings message |
+| `of_error` | (ActivityStatus) Why the activity database did not open |
+| `cut` | Cuts a string to 200 characters |
+| `fit` | Trims the state to its limits and to one socket frame |
+
+### `crates/robind/src/sign_in.rs`
+
+| Function | Purpose |
+|---|---|
+| `from` | Turns an account result into the AI's state |
+| `program` | Finds the AI's program and its environment |
+| `command` | Builds the command in its own process group |
+| `group` | Kill handle for the child's process group |
+| `check` | Asks the AI's program whether it is signed in |
+| `check_within` | `check` with a time limit |
+| `codex_account` | Reads `codex login status` output |
+| `claude_account` | Reads `claude auth status --json` output |
+| `done_code` | The `settings_done` code of a sign-in |
+| `start` | Starts `codex login` or `claude auth login` |
+| `cancel` | Ends a running sign-in |
+| `stop` | Records why it ended and kills the group |
+| `wait` | Waits for the sign-in, 5 minutes at most |
+
+### `crates/robind/src/codex.rs`
+
+| Function | Purpose |
+|---|---|
+| `account_env` | What `codex login` and `codex login status` get |
+| `signed_in` | Ends the pause and starts a new app-server |
+| `fault` | Why there is no running app-server, as a code |
+
+### `crates/robind/src/brain.rs`
+
+| Function | Purpose |
+|---|---|
+| `note` | Records or clears the last failure of an AI |
+| `order` | The AIs a question can go to, in order |
+| `fault` | Why the last request to an AI failed |
+| `signed_in` | Forgets an AI's failure after a sign-in |
+| `account_env` | What `claude auth login` and `claude auth status` get |
+
+### `crates/robind/src/look.rs`
+
+| Function | Purpose |
+|---|---|
+| `partial_say` | The answer text of a reply that is still streaming |
+| `string_end` | Where a JSON string ends in partial text |
+| `next` | (SayStream) Which pieces of a streaming answer go to the card |
+| `clip_say` | Trims and cuts the answer as shown |
+| `card` | The card that ends a request |
+| `on_say` | Puts the answer so far on the card |
+| `on_card_closed` | Ends a question whose growing text the user closed |
+
+### `crates/robind/src/main.rs`
+
+| Function | Purpose |
+|---|---|
+| `sign_in_end` | Waits for the running sign-in |
+| `settings_done` | Builds the `settings_done` reply |
+| `settings_audit` | Audit record of one settings window action |
+| `apply_settings` | Puts changed keys of settings.json into effect |
+| `set_ambient` | Turns ambient help and the monitor on or off |
+| `drop_notifications` | Drops notifications when summaries are turned off |
+| `set_remember` | Starts or stops remembering people |
+| `reload_files` | Reads the files in ~/Robin now |
+| `ai_states` | The state of both AIs |
+| `check_account` | Starts an account check beside the loop |
+| `check_accounts` | Checks both accounts when the window opens |
+| `on_account` | Takes a check's answer and finishes a sign-in |
+| `start_sign_in` | Starts a sign-in, one at a time |
+| `on_sign_in_end` | Checks the account after the sign-in program ends |
+| `close_settings` | Closes the window state and cancels a sign-in |
+| `people_names` | The remembered names, for the window |
+| `people_forget` | Forgets one name from the window |
+| `people_clear` | Clears the remembered names |
+| `activity_erase` | Erases the activity database's records |
+| `settings_state` | Everything the settings window shows |
+| `send_state` | Sends `settings_state` |
+| `watch_tick` | Sends the state again when it changed |
+| `watch_deadline` | When to look again, none with the window closed |
+| `lessons_silent` | Whether teach.md says `voice: off` |
+
+### `native/macos/Robin/Sources/SettingsModel.swift`
+
+| Function | Purpose |
+|---|---|
+| `init(from:)` | Reads an unknown AI state as `unknown` |
+| `confirms` | Whether robind uses the version with this `rev` |
+| `decode` | Decodes `settings_state` |
+| `state(of:)` | The state of one AI |
+| `read(mail:)` | Reads the permissions without a prompt |
+| `mailDenied` | Whether Mail automation was refused |
+| `name, installed, gone` | Voice names for the voice menu |
+| `names` | Names of installed and running apps |
+| `standard, test, own` | The files in ~/Robin, or a test run's |
+| `clock, counted` | Formats a time and a count |
+| `of, connected, stillRuns` | The headline on Status |
+| `contains` | Whether a time is in quiet hours |
+| `reason, text, button` | The words and button for an AI state |
+| `headlineMayChange, tell, setVisible, windowClosed, sendWatch` | Window visibility, VoiceOver and the watch on robind |
+| `refresh, refreshForMenu, refreshSlow, clockTick` | Reads permissions, login item, voices, apps and the clock |
+| `focusHeadlineButton` | Gives the headline button the keyboard |
+| `onDisk` | Runs file work off the main thread |
+| `setPaused, ears, heard, hearing` | Listening state from the app |
+| `connected, disconnected, helperStopped` | Connection state |
+| `request, answer, receive, take` | Requests to robind and their replies |
+| `begin, onRetry, end, later, tryAgain, checkAgain` | The saving note beside a row |
+| `confirmed, holds` | Whether robind has what was written |
+| `value, isOn, problem, set` | Reads and changes one setting |
+| `saveSettings, notSaved` | Writes settings.json, one write at a time |
+| `pick, switchTo, finishSwitch, restartNow` | Switches the AI and restarts robind |
+| `signIn` | Starts a sign-in, asking first before it replaces an API key |
+| `show, perform` | What a button does |
+| `openPrivacy, openSoundInput, openConnectors, showTeach, showMe, allowScreen` | Opens System Settings or a file |
+| `rules, range, setQuiet, ignore, stopIgnoring, removeRule, isMissing` | Rules, quiet hours and ignored apps as shown |
+| `changeDraft, addRule` | The rule being typed |
+| `edit, saveRules, apply, notSavedText` | Writes rules.md |
+| `readMe, openMe, show, editMe, saveMeNow, writeMe, keep, saveMe, notSavedMe, keepDraft, useFile, keepMine, saveBeforeQuit` | The me.md editor, with a draft when a save fails |
+| `alerts, alertsOn, setAlerts` | Coding agent alert switches |
+| `setOpenAtLogin` | Open at login |
+| `showNames, loadNames` | The list of remembered names |
+| `confirm, cancelSheet, remove` | The question sheets: forget, clear, erase |
+| `value, problem` | (SettingsState) One key of the state |
+| `has, holds` | Whether the rules list shows an edit |
+| `file` | The file behind a row |
+| `fixture` | A model that shows a file and does nothing |
+
+### `native/macos/Robin/Sources/SettingsWindow.swift`
+
+| Function | Purpose |
+|---|---|
+| `init, open, select` | Builds and opens the window on a tab |
+| `windowDidChangeOcclusionState, windowDidBecomeKey, windowWillClose` | Tells the model when the window is visible |
+| `toolbar methods, pickTab` | The three tabs |
+| `installMenu, openFromMenu, quit, closeFromMenu, pickNumber, validateMenuItem` | Keys that work while the window has the keyboard |
+| `parse, after, run, draw` | `--settings` fixture and screenshot mode |
+
+### `native/macos/Robin/Sources/SettingsFile.swift`
+
+| Function | Purpose |
+|---|---|
+| `rev` | First 16 hex digits of the SHA-256 |
+| `text, read` | Reads a file and its `rev` |
+| `set, save, write` | Changes one key and writes the file whole |
+| `firstRun` | Writes the first settings.json |
+| `missing, lastError, check` | File system helpers |
+
+### `native/macos/Robin/Sources/RulesFile.swift`
+
+| Function | Purpose |
+|---|---|
+| `add, remove, setQuiet` | Edits rules.md and keeps the other lines |
+| `parse, find, withoutBullet, styled, value, checked, insert, trim, string, joined` | Line handling for those edits |
+
+### `native/macos/Robin/Sources/AgentAlerts.swift`
+
+| Function | Purpose |
+|---|---|
+| `status` | `robin-hook status --json` |
+| `set` | `robin-hook install` or `uninstall` for one agent |
+| `run` | Runs robin-hook, 10 s at most |
+
+### `native/macos/Robin/Sources/SettingsGeneral.swift, SettingsPrivacy.swift, SettingsStatus.swift, SettingsRows.swift`
+
+| Function | Purpose |
+|---|---|
+| `view builders` | The rows and controls of the three tabs |
+| `fault, fileName` | (SettingsRows) A row's red text and file name |
+
+### `native/macos/Robin/Sources/App.swift, Daemon.swift, Hands.swift`
+
+| Function | Purpose |
+|---|---|
+| `buildSettings, applySettings, openAtLaunch, openSettings` | Connects the settings window to the app |
+| `restartHelper, planStart` | Stops robind and starts it again |
+| `refuseOwn, isOwn` | Keeps Robin from changing its own settings or answering its own cards |
+
+### `native/macos/Robin/Sources/Overlay.swift`
+
+| Function | Purpose |
+|---|---|
+| `more, close, end` | Which answer text may be on the card while it arrives |
+| `showCard, growCard, newDaemon, show, grow, appear, hide` | Shows and grows the answer card |

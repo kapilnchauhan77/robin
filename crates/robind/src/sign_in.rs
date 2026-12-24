@@ -7,6 +7,7 @@ use crate::settings::{Ai, AiStatus};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
 use tokio::process::{Child, Command};
 use tokio::time::Instant;
@@ -146,10 +147,54 @@ pub fn done_code(end: End, account: Account) -> Option<&'static str> {
     }
 }
 
+/// The process group of the running sign-in, 0 for none, for an end of robind that drops nothing.
+static RUNNING: AtomicI32 = AtomicI32::new(0);
+
+/// Ends the running sign-in and everything it started. For any thread, right before robind ends at once.
+pub fn end_running() {
+    drop(Group(Some(RUNNING.swap(0, Ordering::SeqCst))));
+}
+
+/// A panic aborts a release robind, and an abort drops nothing: the sign-in ends first.
+pub fn end_on_panic() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        end_running();
+        report(info);
+    }));
+}
+
+/// The sign-in's process group, which `RUNNING` names for as long as this lives. Dropping it ends the group.
+struct Running(Group);
+
+impl Running {
+    fn new(group: Group) -> Running {
+        RUNNING.store(group.0.unwrap_or(0), Ordering::SeqCst);
+        Running(group)
+    }
+
+    /// The program ended by itself: the group's id is free again.
+    fn over(mut self) {
+        self.forget();
+        self.0 .0 = None;
+    }
+
+    /// Only its own id: a newer sign-in may have put its there.
+    fn forget(&self) {
+        let _ = RUNNING.compare_exchange(self.0 .0.unwrap_or(0), 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.forget();
+    }
+}
+
 /// A running `codex login` or `claude auth login`. Dropping it ends the program and everything it started.
 pub struct SignIn {
-    // Before `child`, so dropped before it: see `check_within`.
-    kill: Group,
+    // Before `child`, so dropped before it: see `check_within`. None once it ended.
+    kill: Option<Running>,
     child: Child,
     deadline: Instant,
     end: Option<End>,
@@ -164,7 +209,7 @@ impl SignIn {
         };
         let program = program.ok_or("not_installed")?;
         let child = command(program, args, env).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|_| "not_installed")?;
-        Ok(SignIn { kill: group(&child), child, deadline: Instant::now() + SIGN_IN_LIMIT, end: None })
+        Ok(SignIn { kill: Some(Running::new(group(&child))), child, deadline: Instant::now() + SIGN_IN_LIMIT, end: None })
     }
 
     /// Ends the program and what it started. [`Self::wait`] then returns [`End::Cancelled`].
@@ -175,7 +220,7 @@ impl SignIn {
     fn stop(&mut self, end: End) {
         if self.end.is_none() {
             self.end = Some(end);
-            drop(std::mem::replace(&mut self.kill, Group(None)));
+            self.kill = None;
         }
     }
 
@@ -184,8 +229,9 @@ impl SignIn {
         if self.end.is_none() {
             match tokio::time::timeout_at(self.deadline, self.child.wait()).await {
                 Ok(_) => {
-                    // Its group id is free again now.
-                    self.kill.0 = None;
+                    if let Some(k) = self.kill.take() {
+                        k.over();
+                    }
                     self.end = Some(End::Finished);
                 }
                 Err(_) => self.stop(End::Timeout),
@@ -357,6 +403,39 @@ mod tests {
         assert!((290..=300).contains(&t.elapsed().as_secs()), "counted from the start");
         tokio::time::resume();
         assert!(gone(&kids).await);
+    }
+
+    /// A robind that ends without dropping its sign-in, which `dir` holds the program of.
+    async fn end_at_once(how: &str, dir: &Path) {
+        end_on_panic();
+        let env = RunEnv { path: dir.into(), remove: vec![] };
+        // As in a release build, where a panic drops nothing.
+        std::mem::forget(SignIn::start(Ai::Codex, Some(&dir.join("codex")), &env).unwrap());
+        pids(dir).await;
+        if how == "watchdog" {
+            crate::watchdog::exit();
+        }
+        panic!("the loop broke");
+    }
+
+    #[tokio::test]
+    async fn the_sign_in_ends_with_a_robind_that_is_stuck_or_panics() {
+        // This test starts itself again as that robind.
+        if let (Ok(how), Some(dir)) = (std::env::var("ROBIN_TEST_END"), std::env::var_os("ROBIN_TEST_DIR")) {
+            return end_at_once(&how, Path::new(&dir)).await;
+        }
+        for (how, code) in [("watchdog", 70), ("panic", 101)] {
+            let (d, ..) = fake("codex", WITH_CHILD);
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "sign_in::tests::the_sign_in_ends_with_a_robind_that_is_stuck_or_panics"])
+                .env("ROBIN_TEST_END", how)
+                .env("ROBIN_TEST_DIR", d.path())
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(code), "{how}");
+            let kids = pids(d.path()).await;
+            assert!(kids.len() == 2 && gone(&kids).await, "{how}: still runs");
+        }
     }
 
     #[test]

@@ -361,13 +361,21 @@ impl Brains {
         self.names_dirty = true;
     }
 
+    /// The names on disk while Robin adds none to them (`remember_people` is off): what the user wants gone goes from
+    /// there too. Open it for one request only, so nothing is remembered with it.
+    fn stored_names(&self) -> Option<Contacts> {
+        Contacts::start(self.contacts.is_none(), self.names_dir.clone())
+    }
+
     /// Puts the settings.json read last into effect: only the keys that changed. A new `brain` waits for a restart, and
     /// `voice` is the app's.
     fn apply_settings(&mut self, now: f64) -> Vec<Out> {
         let new = self.settings.get();
         let old = std::mem::replace(&mut self.applied, new.clone());
         let mut outs = vec![];
-        if new.speak_answers.value != old.speak_answers.value {
+        // With what is in effect, which "Robin, quiet" may have changed. The same file again changes nothing: the app may
+        // not have written that yet.
+        if !Arc::ptr_eq(&new, &old) && new.speak_answers.value != self.voice_on {
             self.voice_on = new.speak_answers.value;
             eprintln!("robind: speak_answers changed");
         }
@@ -377,7 +385,9 @@ impl Brains {
         }
         if new.notification_summaries.value != old.notification_summaries.value {
             eprintln!("robind: notification_summaries changed");
-            if !new.notification_summaries.value {
+            if new.notification_summaries.value {
+                self.notify.turned_on(now);
+            } else {
                 outs.extend(self.drop_notifications(now));
             }
         }
@@ -450,9 +460,15 @@ impl Brains {
         // An older check that answers late says nothing new.
         let was = (c.n == n).then(|| std::mem::replace(&mut c.state, account.into()));
         let ended = self.sign_in.take_if(|s| s.ai == ai && s.ended.is_some_and(|e| e.1 == n));
-        // Also a sign-in outside Robin, in Terminal.
-        if account == Account::SignedIn && (ended.is_some() || matches!(was, Some(AiStatus::SignedOut | AiStatus::ApiKey))) {
-            Brain::current().signed_in(ai);
+        // Also a sign-in outside Robin, in Terminal: an earlier check or the last request found no account. While Robin's
+        // copy is out of sync the user's own Codex has an account all along, so only a new start can tell
+        // (`codex::link_auth`). At most one new start per check, and a check runs only for the user, so an account that is
+        // refused again starts no loop.
+        let no_account = |s: AiStatus| matches!(s, AiStatus::SignedOut | AiStatus::ApiKey);
+        let brain = Brain::current();
+        let outside = was.is_some_and(|s| no_account(s) || brain.fault(ai).is_some_and(|code| code == "codex_auth_split" || no_account(AiStatus::of_error(&code))));
+        if account == Account::SignedIn && (ended.is_some() || outside) {
+            brain.signed_in(ai);
         }
         let Some((s, (end, _))) = ended.and_then(|s| s.ended.map(|e| (s, e))) else { return vec![] };
         let code = sign_in::done_code(end, account);
@@ -498,7 +514,8 @@ impl Brains {
     fn forget_people(&mut self, now: f64, names: &[String]) -> (bool, Vec<Out>) {
         let mut outs = vec![];
         let mut ok = true;
-        if let Some(c) = self.contacts.as_mut() {
+        let mut stored = self.stored_names();
+        if let Some(c) = self.contacts.as_mut().or(stored.as_mut()) {
             let removed = c.forget(now, names).unwrap_or_else(|e| {
                 ok = false;
                 eprintln!("robind: contacts forget failed: {}", e.kind());
@@ -532,7 +549,8 @@ impl Brains {
     /// "Forget Jonas" from that list, without the card of the spoken command: the window asked already.
     fn people_forget(&mut self, now: f64, id: i64, name: &str) -> Vec<Out> {
         let mut outs = vec![];
-        let code = match self.contacts.as_ref().map(|c| history::forget_names(self.history.as_ref(), c, name)) {
+        let stored = self.stored_names();
+        let code = match self.contacts.as_ref().or(stored.as_ref()).map(|c| history::forget_names(self.history.as_ref(), c, name)) {
             None => Some("off"),
             Some(Err(code)) => Some(code),
             Some(Ok(names)) => {
@@ -546,7 +564,8 @@ impl Brains {
     }
 
     fn people_clear(&mut self, now: f64, id: i64) -> Vec<Out> {
-        let code = match self.contacts.as_mut().map(|c| c.clear(now)) {
+        let mut stored = self.stored_names();
+        let code = match self.contacts.as_mut().or(stored.as_mut()).map(|c| c.clear(now)) {
             None => Some("off"),
             Some(Err(e)) => {
                 eprintln!("robind: contacts clear failed: {}", e.kind());
@@ -587,11 +606,14 @@ impl Brains {
             Some(c) => People { state: if history::read_forgotten(c.dir()).is_ok() { PeopleStatus::On } else { PeopleStatus::Damaged }, count: c.count() },
         };
         let counts = self.mem.as_ref().and_then(|m| m.counts().ok());
+        // What is in effect: after "Robin, quiet" the file says otherwise until the app wrote it, if it can.
+        let mut settings = (*self.applied).clone();
+        settings.speak_answers.value = self.voice_on;
         State {
             v: 1,
             reply_to,
             settings_file: self.settings.state(),
-            settings: (*self.applied).clone(),
+            settings,
             restart_needed: restart.into_iter().filter(|r| r.1).map(|r| r.0).collect(),
             lessons_silent: lessons_silent(),
             ai: self.ai_states(),
@@ -600,7 +622,7 @@ impl Brains {
                 *self.connectors.get(),
                 servers.into_iter().map(|s| Server { name: s.name, state: s.state.into(), tools: s.tools }).collect(),
             ),
-            rules: RulesState::new(self.rules.state(), &rules, proactive::in_quiet_hours(&rules, s, proactive::local_offset_secs(s))),
+            rules: RulesState::new(self.rules.state(), &rules, self.hands.apps(), proactive::in_quiet_hours(&rules, s, proactive::local_offset_secs(s))),
             me: MeState::new(self.me.state(), &me),
             work: Work {
                 busy: self.busy(),
@@ -829,7 +851,7 @@ impl Brains {
                     self.hands.set_no_heavy();
                     res.push(Out::Hands(hands::Hook::Start { utt: 0, goal, speech_end: None, trust: Default::default() }));
                 }
-                JOut::DoHere(jobs::Here::Look { say }) => {
+                JOut::DoHere(jobs::Here::Look { say, .. }) => {
                     if !say.is_empty() {
                         res.push(Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&say), text: say, error: false }));
                     }
@@ -2002,8 +2024,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     if v["kind"] == "look" {
-                        if let Some((q, why, kind, say)) = b.look.take_heavy() {
-                            let r = b.jobs.heavy(now_ms(), &q, kind, &why, jobs::Here::Look { say });
+                        if let Some((q, why, kind, here)) = b.look.take_heavy() {
+                            let r = b.jobs.heavy(now_ms(), &q, kind, &why, here);
                             queue.extend(b.jobs_outs(r));
                         }
                     }
@@ -2135,6 +2157,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 label: Some(dg.resting_label()),
                             }
                         }
+                        // While a task is paused, it rests on what the user has to say.
+                        robind::ipc::Outgoing::Presence { state: robind::ipc::PresenceState::Idle, .. } => b.hands.pause_mark().unwrap_or(m),
                         m => m,
                     };
                     if let robind::ipc::Outgoing::Card { ttl_ms, .. } | robind::ipc::Outgoing::AnswerCard { ttl_ms, .. } = &m {
@@ -2147,7 +2171,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Out::ForgetContact { name } => {
                     // "Robin, forget Siddarth": a click-only card first (Enter or Esc meant for an app never forgets).
                     // The history graph too (history.rs): resolved like a question, so the card names the entity it means.
-                    match history::forget_ask(b.history.as_ref(), b.contacts.as_ref(), &name) {
+                    let stored = b.stored_names();
+                    match history::forget_ask(b.history.as_ref(), b.contacts.as_ref().or(stored.as_ref()), &name) {
                         Ok((name, names, text)) => {
                             let id = format!("cf{}", (now_ms() as u64) % 1_000_000);
                             if let Some((old, ..)) = b.forget_card.replace((id.clone(), name, names)) {
@@ -2163,13 +2188,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Out::History(h) => {
                     let now = now_ms();
                     b.history_poll(now, false);
+                    let mut answer = None;
                     let text = match (h, b.history.as_mut()) {
                         (_, None) => "Your history is not available in this run.".to_string(),
                         (history::Hook::Ask { name }, Some(hi)) => {
                             let (text, facts) = history::answer(hi, b.contacts.as_ref(), &name);
                             eprintln!("robind: history ask facts={facts}");
                             if facts > 0 {
-                                queue.push_back(Out::Send(robind::ipc::Outgoing::Speak { id: format!("an.h{}", (now as u64) % 1_000_000), text: jobs::speech_text(&text) }));
+                                let id = format!("h{}", (now as u64) % 1_000_000);
+                                queue.push_back(Out::Send(robind::ipc::Outgoing::Speak { id: format!("an.{id}"), text: jobs::speech_text(&text) }));
+                                answer = Some(id);
                             }
                             queue.push_back(Out::Audit(serde_json::json!({"t": now, "kind": "history", "event": "ask", "counts": {"facts": facts}, "ms": (now_ms() - now).round(), "ok": facts > 0})));
                             text
@@ -2207,7 +2235,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     };
-                    queue.push_back(Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: false }));
+                    let ttl_ms = look::card_ttl(&text);
+                    queue.push_back(Out::Send(match answer {
+                        Some(id) => robind::ipc::Outgoing::AnswerCard { id, text, ttl_ms, error: false },
+                        None => robind::ipc::Outgoing::Card { text, ttl_ms, error: false },
+                    }));
                 }
                 Out::Guide(h) => {
                     eprintln!("robind: guide {h:?}");
@@ -2266,6 +2298,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("robind: notify {}", if h == notify::Hook::Ask { "ask" } else { "act" });
                     let now = now_ms();
                     let r = match &h {
+                        // Nothing was read: "Nothing needs you" could be false.
+                        notify::Hook::Ask if !b.applied.notification_summaries.value => {
+                            let text = "Notification summaries are off, so I can\u{2019}t tell. Turn them on in Settings, Privacy.".to_string();
+                            vec![NOut::Send(Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: false })]
+                        }
                         notify::Hook::Ask => {
                             let busy = b.busy();
                             b.notify.ask(now, busy)
@@ -2437,6 +2474,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut rules_told: std::sync::Weak<rules::Rules> = Default::default();
     let outs = b.set_ambient(now_ms(), b.applied.ambient_help.value);
     flush(outs, &client, &mut audit, &mut b, &dg);
+    robind::sign_in::end_on_panic();
     // Not before: startup may wait for a Keychain prompt.
     robind::watchdog::start(robind::watchdog::EVERY, robind::watchdog::MISSED, robind::watchdog::exit);
     loop {
@@ -2451,7 +2489,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         b.look.set_context(rules_now, me_now);
         spawn_jobs(&mut b, &ev_tx);
         if client.is_some() && Brain::current().codex().is_some_and(|c| c.take_auth_split()) {
-            let text = "Robin\u{2019}s ChatGPT sign-in is out of sync. Run codex login, then delete auth.json in ~/Library/Caches/Robin/codex.";
+            let text = "Robin\u{2019}s ChatGPT sign-in is out of sync. Run codex login, then ask again.";
             flush(vec![Out::Send(robind::ipc::Outgoing::Card { text: text.into(), ttl_ms: 15_000, error: true })], &client, &mut audit, &mut b, &dg);
         }
         // A task, question or demo started: the monitor's card goes, so its "Show me" cannot replace that work.
@@ -2932,7 +2970,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 if let Some(text) = b.speech.done(&id) {
                                     engine.spoke(now, &text);
                                     // A spoken answer used up some of the follow-up window: it runs from the speech's end.
-                                    if id.starts_with("an.") {
+                                    // One that was stopped opens nothing.
+                                    if ok && id.starts_with("an.") {
                                         engine.answer_spoken(now);
                                     }
                                 }
@@ -3037,7 +3076,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             Incoming::CardClosed { id } => {
                                 eprintln!("robind: card_closed {id}");
-                                b.look.on_card_closed(now, &id)
+                                let outs = b.look.on_card_closed(now, &id);
+                                // The question still running, or the newest whole answer. After Esc on an older one the
+                                // newest keeps its conversation.
+                                if !outs.is_empty() || b.screen.newest_answer(&id) {
+                                    engine.answer_closed();
+                                }
+                                outs
                             }
                             Incoming::Choice { id, ok, option, text, why } => {
                                 b.screen.answered(&id);
@@ -3048,7 +3093,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     _ if b.forget_card.as_ref().is_some_and(|f| f.0 == id) => {
                                         let (_, name, names) = b.forget_card.take().unwrap_or_default();
                                         let mut outs = vec![];
-                                        if ok && (b.contacts.is_some() || b.history.is_some()) {
+                                        if ok {
                                             let (done, o) = b.forget_people(now, &names);
                                             outs.extend(o);
                                             let text = if done { format!("Forgot {name}.") } else { format!("Robin couldn\u{2019}t remove everything about {name}. Say it again to retry.") };
@@ -3134,7 +3179,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 outs
                             }
                             Incoming::RuleCheck { id, text } => {
-                                let mut r = rules::check(&text);
+                                let mut r = rules::check(&text, b.hands.apps());
                                 r.words.iter_mut().chain(&mut r.app).for_each(settings::cut);
                                 vec![Out::Send(Outgoing::RuleChecked { id, words: r.words, app: r.app })]
                             }

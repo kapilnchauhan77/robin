@@ -35,7 +35,7 @@ pub const ERR_NO_SCREEN: &str = "Allow Screen Recording in Robin’s settings, t
 /// Granted after launch: macOS shows this process the wallpaper only until it restarts.
 pub const ERR_RESTART: &str = "Screen Recording is on, but Robin sees only the desktop until it restarts. Say \u{201C}Robin, restart\u{201D}.";
 pub const ERR_CAPTURE: &str = "I couldn't capture the screen. If you just allowed Screen Recording, say \u{201C}Robin, restart\u{201D}.";
-pub const ERR_AX_DENIED: &str = "Robin needs Accessibility for that. Allow it in System Settings > Privacy & Security > Accessibility, then try again.";
+pub const ERR_AX_DENIED: &str = "Allow Accessibility in Robin’s settings, then try again.";
 pub const ERR_NO_DISPLAY: &str = "I can't find the display under the pointer. Try again.";
 pub const ERR_ENCODE: &str = "I couldn't read the screenshot. Try again.";
 pub const ERR_MODEL: &str = "I couldn't work that out. Try again.";
@@ -824,7 +824,7 @@ pub struct Look {
     /// An answer card went out since the engine last asked (it opens a conversation; an error card does not).
     answered: bool,
     /// See [`Look::take_heavy`].
-    heavy: Option<(String, String, crate::jobs::Kind, String)>,
+    heavy: Option<(String, String, crate::jobs::Kind, crate::jobs::Here)>,
     /// `rules.md` and `me.md` (P6), the front app, and a dropped subject for the next question.
     rules: Arc<Rules>,
     me: Arc<Me>,
@@ -1086,10 +1086,11 @@ impl Look {
         out
     }
 
-    /// The user closed the growing text: the rest is not wanted either, as after "Robin, clear". Nothing is said, no
-    /// job starts, and the daemon ends the model's turn. Too late once the whole answer went out.
+    /// The user closed the growing text or the marks: the rest is not wanted either, as after "Robin, clear". Nothing is
+    /// said, no job starts, and the daemon ends the model's turn. Once the whole answer went out only the app can stop
+    /// its speech.
     pub fn on_card_closed(&mut self, now: f64, id: &str) -> Vec<Out> {
-        let Some(i) = self.reqs.iter().position(|r| r.id == id && r.growing && !r.card_sent) else { return vec![] };
+        let Some(i) = self.reqs.iter().position(|r| r.id == id && (r.growing || r.ink_sent) && !r.card_sent) else { return vec![] };
         let r = self.reqs.remove(i);
         let mut out = self.on_hook(now, &Hook::Clear);
         out.push(Out::Audit(self.record(now, &r, Some("closed"))));
@@ -1114,7 +1115,8 @@ impl Look {
                     }
                 }
                 if let Some((why, kind)) = a.heavy {
-                    self.heavy = Some((r.asked.clone().unwrap_or_else(|| r.question.clone()), why, kind, a.say.clone()));
+                    let here = crate::jobs::Here::Look { id: r.id.clone(), say: a.say.clone() };
+                    self.heavy = Some((r.asked.clone().unwrap_or_else(|| r.question.clone()), why, kind, here));
                 }
                 r.say = Some(a.say);
             }
@@ -1199,7 +1201,7 @@ impl Look {
                 // Said aloud too unless muted (the daemon drops `an.` speech then, and during a lesson).
                 send(out, Outgoing::Speak { id: format!("an.{}", r.id), text: crate::jobs::speech_text(&say) });
                 let ttl = card_ttl(&say);
-                send(out, r.card(say, ttl, false));
+                send(out, Outgoing::AnswerCard { id: r.id.clone(), text: say, ttl_ms: ttl, error: false });
                 r.t_text.get_or_insert(now);
                 self.answered = true;
             } else if r.growing {
@@ -1261,7 +1263,7 @@ impl Look {
     /// A confirmed question is running: its answer is not on screen yet.
     /// An answer card went out since the last call.
     /// A question the model said needs a job: the question, why, the kind and the short answer it gave.
-    pub fn take_heavy(&mut self) -> Option<(String, String, crate::jobs::Kind, String)> {
+    pub fn take_heavy(&mut self) -> Option<(String, String, crate::jobs::Kind, crate::jobs::Here)> {
         self.heavy.take()
     }
 
@@ -1479,11 +1481,12 @@ mod tests {
         let mut l = Look::new("haiku");
         let id = asked(&mut l, 1, "how does this whole codebase work", 0.0);
         let o = l.on_model_done(900.0, &id, 1, Ok(r#"{"marks":[],"say":"It is a Rust daemon.","heavy":{"why":"needs the whole repository","kind":"codemap"}}"#.into()));
-        assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Card { text, .. } if text == "It is a Rust daemon.")));
+        assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::AnswerCard { text, .. } if text == "It is a Rust daemon.")));
         // Said aloud as an answer (`an.`), without the word "Robin".
         assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Speak { id, text } if id.starts_with("an.") && text == "It is a Rust daemon.")), "{o:?}");
-        let (q, why, kind, say) = l.take_heavy().unwrap();
-        assert_eq!((why.as_str(), kind, say.as_str()), ("needs the whole repository", crate::jobs::Kind::Codemap, "It is a Rust daemon."));
+        let (q, why, kind, here) = l.take_heavy().unwrap();
+        assert_eq!((why.as_str(), kind), ("needs the whole repository", crate::jobs::Kind::Codemap));
+        assert_eq!(here, crate::jobs::Here::Look { id, say: "It is a Rust daemon.".into() });
         assert!(q.contains("codebase"));
         assert_eq!(l.take_heavy(), None);
         assert_eq!(parse_answer(r#"{"say":"x","heavy":{"kind":"handoff"}}"#, 1.0, 1.0).unwrap().heavy, Some(("it needs a deeper look".into(), crate::jobs::Kind::Research)));
@@ -1546,7 +1549,7 @@ mod tests {
         assert!(l.wants(&id, 1), "the marks are up, the answer is still coming");
         let o = l.on_model_done(5600.0, &id, 1, Ok(ANSWER.into()));
         assert!(!l.wants(&id, 1));
-        assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Card { text, error: false, .. } if text == "Here.")));
+        assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::AnswerCard { text, error: false, .. } if text == "Here.")));
         assert!(audits(&o).is_empty(), "waits for ink_shown");
         let o = l.on_ink_shown(5700.0, &id, 5500.0, 1);
         let a = audits(&o)[0];
@@ -1644,7 +1647,7 @@ mod tests {
         let o = l.on_model_done(800.0, &id, 1, Ok("{\"marks\":[],\"say\":\"A calendar for December.\"}".into()));
         assert!(!sends(&o).iter().any(|m| matches!(m, Outgoing::Ink { .. })));
         // the model's words are the answer: always shown as the card
-        assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Card { text, error: false, .. } if text == "A calendar for December.")));
+        assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::AnswerCard { text, error: false, .. } if text == "A calendar for December.")));
         assert_eq!(audits(&o)[0]["marks"], 0);
         assert!(audits(&o)[0]["ms"]["speech_end_to_ink"].is_null());
         // no marks and no words: an error card, never silence
@@ -1691,7 +1694,7 @@ mod tests {
         let id = asked(&mut l, 1, "where is x", 0.0);
         let o = l.on_model_done(20.0, &id, 1, Ok(ANSWER.into()));
         assert!(sends(&o).iter().all(|m| match m {
-            Outgoing::Ink { ttl_ms, .. } | Outgoing::Card { ttl_ms, .. } => *ttl_ms == INK_TTL_MS,
+            Outgoing::Ink { ttl_ms, .. } | Outgoing::AnswerCard { ttl_ms, .. } => *ttl_ms == INK_TTL_MS,
             _ => true,
         }));
         // the app never confirms: recorded after SHOWN_WAIT_MS
@@ -1782,10 +1785,10 @@ mod tests {
         assert_eq!(audits(&o)[0]["ms"]["speech_end_to_first_text"], 600.0);
         assert!(!audits(&o)[0].to_string().contains("calendar"));
         assert!(l.on_say(950.0, &id, 1, "It is a calendar".into()).is_empty(), "late text");
-        // An answer that came whole: its card is the first text, sent as before.
+        // An answer that came whole: its card is the first text, with the id that Esc closes.
         let id = asked(&mut l, 2, "what am i looking at", 1000.0);
         let o = l.on_model_done(1800.0, &id, 1, Ok(r#"{"say":"Mail."}"#.into()));
-        assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Card { .. })));
+        assert!(sends(&o).contains(&&end_card(&id, "Mail.", card_ttl("Mail."), false)), "{o:?}");
         assert_eq!(audits(&o)[0]["ms"]["speech_end_to_first_text"], 800.0);
     }
 
@@ -1839,12 +1842,17 @@ mod tests {
         assert!(!l.busy() && !l.wants(&id, 1), "the model's turn ends");
         assert!(l.on_model_done(900.0, &id, 1, Ok(answer.into())).is_empty());
         assert!(l.take_heavy().is_none() && !l.take_answered());
-        // The whole answer went out just before the message came: it stands, and is recorded once.
+        // Its marks were up and the user closed those: the text still to come is not said either.
         let id = asked(&mut l, 2, "where is x", 1000.0);
-        l.on_say(1600.0, &id, 1, "It".into());
-        l.on_model_done(1900.0, &id, 1, Ok(ANSWER.into()));
-        assert!(l.on_card_closed(1910.0, &id).is_empty() && l.take_answered());
-        assert_eq!(audits(&l.on_ink_shown(1950.0, &id, 1940.0, 0))[0]["ok"], true);
+        l.on_marks(1500.0, &id, 1, "[{\"kind\":\"box\",\"x\":1,\"y\":1,\"w\":5,\"h\":5}]");
+        assert!(sends(&l.on_card_closed(1600.0, &id)).contains(&&Outgoing::ClearInk) && !l.busy());
+        assert!(l.on_model_done(1900.0, &id, 1, Ok(ANSWER.into())).is_empty() && !l.take_answered());
+        // The whole answer went out just before the message came: it stands, and is recorded once.
+        let id = asked(&mut l, 3, "where is x", 2000.0);
+        l.on_say(2600.0, &id, 1, "It".into());
+        l.on_model_done(2900.0, &id, 1, Ok(ANSWER.into()));
+        assert!(l.on_card_closed(2910.0, &id).is_empty() && l.take_answered());
+        assert_eq!(audits(&l.on_ink_shown(2950.0, &id, 2940.0, 0))[0]["ok"], true);
     }
 
     #[test]

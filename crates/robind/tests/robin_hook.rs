@@ -121,6 +121,30 @@ fn a_file_that_cannot_be_read_is_unreadable_and_left_alone() {
 }
 
 #[test]
+fn a_hook_whose_app_was_moved_is_off_and_install_repairs_it() {
+    // A quote in the path is written another way in Claude's command.
+    let mut h = Home::new("it's/build");
+    h.put(CODEX, "notify = [\"/bin/echo\", \"done\"]\n");
+    assert_eq!(h.run(&["install"]).0, 0);
+    assert_eq!(h.status(), json!({"claude": "on", "codex": "on", "can_install": false}));
+
+    std::fs::create_dir_all(h.path("Applications")).unwrap();
+    std::fs::rename(h.path("it's/build/Robin.app"), h.path("Applications/Robin.app")).unwrap();
+    h.hook = h.path("Applications/Robin.app/Contents/MacOS/robin-hook");
+    assert_eq!(h.status(), json!({"claude": "off", "codex": "off", "can_install": true}));
+
+    assert_eq!(h.run(&["install", "--only", "claude"]).0, 0);
+    assert_eq!(h.run(&["install", "--only", "codex"]).0, 0);
+    assert_eq!(h.status(), json!({"claude": "on", "codex": "on", "can_install": true}));
+    assert!(!h.text(CLAUDE).contains("build") && !h.text(CODEX).contains("build"));
+    // Taking a hook out works also when its program is gone.
+    std::fs::rename(h.path("Applications/Robin.app"), h.path("Robin.app")).unwrap();
+    h.hook = h.path("Robin.app/Contents/MacOS/robin-hook");
+    assert_eq!((h.run(&["uninstall", "--only", "claude"]).0, h.run(&["uninstall", "--only", "codex"]).0), (0, 0));
+    assert_eq!(h.text(CODEX), "notify = [\"/bin/echo\", \"done\"]\n");
+}
+
+#[test]
 fn half_a_hook_is_off_and_install_completes_it() {
     let h = Home::new("Applications");
     assert_eq!(h.run(&["install", "--only", "claude"]).0, 0);

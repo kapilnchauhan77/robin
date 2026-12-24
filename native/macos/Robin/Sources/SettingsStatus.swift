@@ -128,7 +128,6 @@ struct StatusTab: View {
         let answers = model.state?.answering == a && model.state?.picked != a
         let words = known?.text(answeringForOther: answers) ?? (model.stopped ? "Unknown" : "Checking…")
         var sub = "", error: String?
-        if known == .outOfSync { sub = "Delete it, then restart Robin." }
         if picked && model.brainFixed { sub = "Fixed by ROBIN_BRAIN, which Robin was started with" }
         if picked && !switching {
             error = model.fault(.brain) ?? (model.waitsForRestart && !model.restarting && model.notes[.brain] == nil ? a.didNotRestart : nil)
@@ -138,7 +137,7 @@ struct StatusTab: View {
                 .disabled(!model.live || model.brainFixed)
                 .padding(.leading, 12)
                 .padding(.trailing, -2)
-            SettingsRow(title: a.title, sub: sub, error: error, spoken: "\(a.title), \(picked ? "picked, " : "")\(words)") {
+            SettingsRow(title: a.title, sub: sub, error: error ?? model.signInProblem[a], spoken: "\(a.title), \(picked ? "picked, " : "")\(words)") {
                 if switching { BusyLabel(text: "Switching…") } else {
                     if picked { SaveLabel(model: model, row: .brain) }
                     if error != nil, model.notes[.brain] == nil { PushButton("Restart Robin") { model.relaunch() } }

@@ -235,8 +235,10 @@ impl Offers {
         self.finish(now, outcome, mem)
     }
 
-    /// The user erases what Robin keeps: the card goes and ends as expired.
+    /// The user erases what Robin keeps: the card goes and ends as expired, and of what was held back for later
+    /// only the clock times of the user's own rules stay.
     pub fn end_card(&mut self, now: f64, mem: &Memory) -> Vec<Out> {
+        self.held.forget_activity();
         let Some(c) = &self.card else { return vec![] };
         let mut out = vec![Out::Send(Outgoing::DismissChoice { id: c.id.clone() })];
         out.extend(self.finish(now, Outcome::Expired, mem));
@@ -449,6 +451,27 @@ mod tests {
         assert!(o.iter().any(|x| matches!(x, Out::Audit(v) if v["outcome"] == "expired")));
         assert_eq!(of.held(), 0, "a clock time is held only when a task takes its card");
         assert!(of.end_card(NINE + 62_000.0, &m).is_empty());
+    }
+
+    #[test]
+    fn of_what_quiet_hours_held_back_erasing_the_activity_leaves_only_the_clock_rules() {
+        for erased in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let mut m = mem(&d);
+            let r = rules("## When\n- when I open Zoom, mute Slack\n- at 09:01, open the standup doc\n## Quiet hours\n- 08:00-09:30\n");
+            let mut of = offers();
+            of.tick(NINE, &r, &m, false);
+            of.on_trigger(NINE, &opened("Zoom", NINE), &r, &m, false);
+            of.tick(NINE + 60_000.0, &r, &m, false);
+            assert_eq!(of.held(), 2);
+            if erased {
+                assert!(of.end_card(NINE + 61_000.0, &m).is_empty(), "no card is up");
+                m.erase().unwrap();
+            }
+            let o = of.tick(NINE + 31.0 * 60_000.0, &r, &m, false);
+            let want = if erased { "When at 09:01, open the standup doc?" } else { "When I open Zoom, mute Slack?" };
+            assert_eq!(card(&o).unwrap().1, want);
+        }
     }
 
     #[test]

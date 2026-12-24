@@ -185,9 +185,9 @@ The riskiest assumption is the Skydive loop: conversation, then attention, then 
 | P6 Reach | Passed, with a stand-in phone | 21 Dec 10:15–10:18: a `robin-phone` task (TextEdit, 3 steps) ran on the Mac through the TLS relay on omarch-dev over Tailscale (pinned certificate). Kapil turned a second VPN on at 10:17:46, mid-task, and the task finished (`done 3`). The link did not need to redial, because the Tailscale path survived; redial and resume are covered by tests. Still missing: a real phone app, since the phone was the CLI stand-in on the Mac. `robin-pair` is the Mac-side pairing step. The mic crash on an audio device change found during the test is fixed (8e83bdf) |
 | Later | Windows, a plugin runtime if MCP proves too limited | Decided after P6 |
 
-## 7. Status and open work (23 Dec 2026)
+## 7. Status and open work (24 Dec 2026)
 
-This section keeps track of what is done, what is being built and what waits on someone, so nothing is lost between sessions. The code audit of 22 Dec, with every function, its bottleneck and its issues, is in [audit/](audit/README.md).
+This section keeps track of what is done, what is being built and what waits on someone, so nothing is lost between sessions. The code audit of 22 Dec, with every function, its bottleneck and its issues, is in [audit/](audit/README.md). Settings, sign-in and streaming functions added since are listed at the end of [audit/FUNCTIONS.md](audit/FUNCTIONS.md) and were not part of that audit.
 
 ### 7.1 Exit tests
 
@@ -207,6 +207,8 @@ This section keeps track of what is done, what is being built and what waits on 
 | Warm Codex brain (gpt-6.1-terra) for Look, ambient, monitor, notify, diagram and teach | Done | Hands stays on Claude because terra scored 14 of 20 |
 | Live monitor and guide ("Robin, what next?", stuck cards) | Done | |
 | Clarifying questions (Hands asks on a card) | Done | See 7.3 |
+| Settings window: Status, General, Privacy | Built | Permissions, the AI and its sign-in, connectors, voice, quiet hours, agent alerts, about you, ignored apps, rules, remembered names and activity. The app writes `settings.json`, `rules.md` and `me.md`, and robind confirms the version it read (`docs/PROTOCOL.md`, Settings) |
+| Screen answers on the card while they arrive | Built | Speech waits for the whole answer. Esc on the growing text ends the question |
 | Teaching mode (`docs/TEACH.md`) | Done | Starts on "teach me …", "start teaching mode", "lesson on …" and similar phrases |
 | Agent hub: list Claude and Codex sessions, show a card when one waits for Kapil, pass a message after an OK, hand complex questions to ChatGPT (default) or Claude in a project folder (an existing one, or a new `~/Robin/projects/<name>`), report the result on a card | Done, hooks installed | `docs/AGENTS.md`. Resumed runs are limited to their folder (Codex workspace-write, checked with a real resume). `Robin.app/Contents/MacOS/robin-hook install --dry-run` shows the lines it adds |
 | Explain tour and heavy jobs (Kapil, 21 Dec) | Built, not yet tried live by Kapil | "Explain your code": a Codex job reads the repo into a checked code map (cached per commit). Robin draws the architecture one part at a time, with a callout and spoken explanation, then asks one question per part and re-explains on a wrong answer. Next it shows each part's code in its own code panel, with notes above the lines and "Open in editor", then goes deeper. Heavy tasks become Codex jobs: Robin says it started one, gives an ETA, updates on request and on its own, and continues when the job is done. Robin speaks explanations aloud, and "quiet" mutes it |

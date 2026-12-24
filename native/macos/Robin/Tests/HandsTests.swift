@@ -192,14 +192,21 @@ extension Tests {
 
     static func handsTests() {
         aTabIntoAPasswordFieldStopsTheText()
+        textWaitsUntilTheNextFieldHasTheKeyboard()
+        nothingIsPastedIntoAPasswordField()
+        aLongTextIsNotReadAgainAtEveryPart()
         theUsersClickStopsTheText()
         theUsersClicksAndKeysCount()
         keysGoOnlyToTheAppTheyWereMeantFor()
         aValueIsSetOnlyInItsField()
         nothingIsPressedWhenTheScreenIsNotTheJudgedOne()
         aControlThatCannotBeUsedSaysWhy()
+        aButtonThatWakesUpAsAnotherOneIsLeftAlone()
+        whatIsHalfInSightIsUsedWhereItShows()
         aClickFollowsItsElement()
         theAnswerSaysWhatIsInFront()
+        theAnswerWaitsForTheNewFocus()
+        aNewRobindGetsNothingOfTheOldOne()
         aCancelStopsWhatTakesTime()
         everyClickIsTheOneThatWasAskedFor()
         aDragThatStopsGoesBack()
@@ -270,6 +277,17 @@ extension Tests {
         s.events = []
         r.onPause = { n in if n == 2 { UserTouch.happened() } }
         check(r.act(["kind": "scroll", "dir": "down", "lines": 100])["error"] as? String == "interrupted" && turned() == -20, "a long one ends at the user's click")
+        r.onPause = { _ in }
+        s.events = []
+        let win = s.add("AXWindow", "Letters", CGRect(x: 0, y: 0, width: 800, height: 600)), list = s.add("AXScrollArea", nil, CGRect(x: 0, y: 100, width: 400, height: 400), in: win) { $0.enabled = false }
+        r.look(["e1": list])
+        check(r.act(["kind": "scroll", "dir": "down", "lines": 5, "el": "e1"])["ok"] as? Bool == true && s.events.first == "move 200,300" && turned() == -5, "over the list that was named, also a grey one")
+        s.events = []
+        let over = s.add("AXWindow", "Alert", CGRect(x: 100, y: 200, width: 300, height: 200))
+        check(r.act(["kind": "scroll", "dir": "down", "el": "e1"])["error"] as? String == "covered" && s.events.isEmpty, "not what lies over it")
+        s.nodes[s.key(over)] = nil
+        s.change(list) { $0.frame = CGRect(x: 0, y: 700, width: 400, height: 400) }
+        check(r.act(["kind": "scroll", "dir": "down", "el": "e1"])["error"] as? String == "off_screen" && s.events.isEmpty, "nor one that is out of sight")
     }
 
     static func aListOfKeysIsCheckedAsAWhole() {
@@ -546,14 +564,14 @@ extension Tests {
         r.look(["e7": pin])
         r.windows = [ScreenWindow(id: 41, pid: 4242, frame: CGRect(x: 0, y: 0, width: 800, height: 600))]
         s.focus = pin
-        var a = r.act(["kind": "key", "keys": "tab"])
+        var a = r.act(["kind": "key", "keys": "home"])
         let after = a["after"] as? [String: Any], focus = after?["focus"] as? [String: Any]
         check(after?["pid"] as? Int == 4242 && after?["window"] as? Int == 41 && after?["title"] as? String == "Letter to Dana", "app, window and title")
         check(after?["layer"] as? String == "sheet" && after?["dialog"] as? String == "Delete this letter? It cannot be brought back." && after?["default"] as? String == "Delete", "the question on top, and what Return does")
         check(focus?["id"] as? String == "e7" && focus?["secure"] as? Bool == true && focus?["label"] as? String == "PIN", "where the keyboard is")
         a = r.act(["kind": "press", "el": "e9"])
         check(a["ok"] as? Bool == false && a["after"] != nil, "also when the action failed")
-        check(r.act(["kind": "key", "keys": "tab"], expect: nil)["after"] == nil, "an older robind does not get it")
+        check(r.act(["kind": "key", "keys": "home"], expect: nil)["after"] == nil, "an older robind does not get it")
     }
 
     static func aCancelStopsWhatTakesTime() {
@@ -570,5 +588,149 @@ extension Tests {
         check(r.act(["kind": "wait", "ms": 60_000], id: "h2.5")["ok"] as? Bool == true && waited == 15_000, "a wait is 15 seconds at most, and a cancel from before does not count")
         waited = 0
         check(r.act(["kind": "wait", "ms": 400]) { UserTouch.happened() }["ok"] as? Bool == true && waited == 400, "the user's click does not end a wait")
+    }
+
+    static func textWaitsUntilTheNextFieldHasTheKeyboard() {
+        let r = HandsRig(), s = r.screen
+        let name = s.add("AXTextField", "Name", value: ""), town = s.add("AXTextField", "Town", value: ""), pass = s.add("AXTextField", "Password") { $0.subrole = "AXSecureTextField" }
+        /// The app moves the keyboard at the 30th wait after each Tab.
+        func slowly(_ order: [AXUIElement?]) {
+            (s.focus, s.events) = (order[0], [])
+            var due: [Int] = [], seen = 0, at = 0
+            r.onPause = { n in
+                let tabs = s.events.filter { $0 == "key 48" }.count
+                if tabs > seen { due.append(n + 30); seen = tabs }
+                if let d = due.first, n >= d { due.removeFirst(); at += 1; s.focus = order[at] }
+            }
+        }
+        slowly([name, pass])
+        var a = r.act(["kind": "type", "text": "Dana\tgeheim"])
+        check(a["error"] as? String == "secure" && a["typed"] as? Int == 5 && s.text(name) == "Dana" && s.text(pass) == nil, "a password field that comes 300 ms after the Tab gets nothing, and neither does the one before")
+        slowly([name, town, pass])
+        a = r.act(["kind": "type", "text": "\t\tgeheim"])
+        check(a["error"] as? String == "secure" && s.text(town) == "" && s.text(pass) == nil, "with two Tabs the second place counts")
+        slowly([name, pass])
+        a = r.act(["kind": "key", "keys": ["tab", "1"]])
+        check(a["error"] as? String == "secure" && s.events == ["key 48"], "a digit after a Tab waits too")
+        slowly([name, town])
+        s.change(name) { $0.value = "" }
+        a = r.act(["kind": "type", "text": "Dana\tDelft"])
+        check(a["ok"] as? Bool == true && s.text(name) == "Dana" && s.text(town) == "Delft", "a plain field gets its text")
+
+        // Nobody says where the keyboard went, or it stays.
+        for to in [nil, name] as [AXUIElement?] {
+            slowly([name, to])
+            s.change(name) { $0.value = "" }
+            a = r.act(["kind": "type", "text": "Dana\tDelft"])
+            check(a["error"] as? String == "changed" && a["typed"] as? Int == 5 && s.text(name) == "Dana", "focus \(to == nil ? "unknown" : "unchanged"): the text ends there")
+        }
+        slowly([name, name])
+        check(r.act(["kind": "type", "text": "Dana\tDelft"], expect: nil)["error"] as? String == appHasPart, "as an older robind knows it")
+
+        // A text of many lines keeps the keyboard and takes the Tab.
+        let note = s.add("AXTextArea", "Note", value: "")
+        s.focus = note
+        s.events = []
+        var tabs = 0
+        r.onPause = { _ in if s.events.filter({ $0 == "key 48" }).count > tabs { tabs += 1; s.change(note) { $0.value! += "\t" } } }
+        r.hands.frontApp = { "com.apple.TextEdit" }
+        a = r.act(["kind": "type", "text": "a\tb\nc"])
+        check(a["ok"] as? Bool == true && s.text(note) == "a\tb\nc", "a table in a text goes on: \(s.text(note) ?? "")")
+        for (now, was, typed, yes) in [("ab    ", "ab", "", true), ("ab c", "ab", " c", false), ("ab", "a", "b", false), ("ab c  ", "ab", " c", true)] {
+            check(Hands.took(now, was, typed) == yes, "'\(now)' after '\(typed)' and a Tab in '\(was)'")
+        }
+    }
+
+    static func nothingIsPastedIntoAPasswordField() {
+        let r = HandsRig(), s = r.screen, bar = s.add("AXMenuBar")
+        s.link(s.app(FakeScreen.app), kAXMenuBarAttribute, bar)
+        let edit = s.add("AXMenu", in: s.add("AXMenuItem", "Bearbeiten", in: bar))
+        s.texts[s.key(s.add("AXMenuItem", "Einsetzen", in: edit))] = [kAXMenuItemCmdCharAttribute: "V"]
+        s.add("AXMenuItem", "Paste as Text", in: edit)
+        let pass = s.add("AXTextField", "PIN") { $0.subrole = "AXSecureTextField" }, name = s.add("AXTextField", "Name")
+        let all: [[String: Any]] = [["kind": "key", "keys": ["cmd+v"]], ["kind": "key", "keys": ["cmd+shift+alt+v"]], ["kind": "menu", "path": ["Bearbeiten", "Einsetzen"]], ["kind": "menu", "path": ["Bearbeiten", "Paste as text"]]]
+        s.focus = pass
+        for a in all { check(r.act(a)["error"] as? String == "secure" && s.events.isEmpty && s.pressed.isEmpty, "\(a)") }
+        s.focus = name
+        for a in all { check(r.act(a)["ok"] as? Bool == true, "\(a) in a plain field") }
+        check(s.events.count == 2 && s.pressed == ["Einsetzen", "Paste as Text"], "each is done there")
+    }
+
+    static func aLongTextIsNotReadAgainAtEveryPart() {
+        let r = HandsRig(), s = r.screen, note = s.add("AXTextArea", "Note", value: "")
+        s.focus = note
+        let text = String(repeating: "abcd efg", count: 200)
+        check(r.act(["kind": "type", "text": text])["ok"] as? Bool == true && s.text(note) == text, "a long text")
+        check(s.reads[s.key(note), default: 0] < 10, "the whole field is read \(s.reads[s.key(note), default: 0]) times for 100 parts")
+    }
+
+    static func aButtonThatWakesUpAsAnotherOneIsLeftAlone() {
+        let r = HandsRig(), s = r.screen, next = s.add("AXButton", "Next")
+        r.look(["e1": next])
+        r.onPause = { n in if n == 5 { s.change(next) { $0.title = "Pay"; $0.enabled = true } } }
+        for kind in ["press", "click", "move"] {
+            s.change(next) { $0.title = "Next"; $0.enabled = false }
+            check(r.act(["kind": kind, "el": "e1"], expect: ["role": "AXButton", "label": "Next"])["error"] as? String == "changed" && s.pressed.isEmpty && s.events.isEmpty, "\(kind): it was judged as Next, and says Pay now")
+        }
+        // The pointer glides to it, and meanwhile it turns.
+        let bin = s.add("AXGroup", "Bin", CGRect(x: 600, y: 300, width: 40, height: 40))
+        r.look(["e1": next, "e2": bin])
+        s.change(next) { $0.title = "Next"; $0.enabled = true }
+        r.hands.pointer = { .zero }
+        r.hands.pointerSpeed = .fast
+        r.act(["kind": "drag", "from": ["el": "e1"], "to": ["el": "e2"]], expect: ["role": "AXButton", "label": "Next"])
+        check(!s.events.contains { $0.contains("down") }, "nor is it dragged")
+    }
+
+    static func whatIsHalfInSightIsUsedWhereItShows() {
+        let r = HandsRig(), s = r.screen, win = s.add("AXWindow", "Letters", CGRect(x: 0, y: 0, width: 800, height: 600))
+        let list = s.add("AXScrollArea", nil, CGRect(x: 0, y: 100, width: 800, height: 400), in: win)
+        // Only its first 20 points of 200 show in the list.
+        let row = s.add("AXRow", "Report", CGRect(x: 0, y: 480, width: 400, height: 200), in: list)
+        // The window is half out of the display.
+        let wide = s.add("AXWindow", "Wide", CGRect(x: 1300, y: 0, width: 1000, height: 90)), bar = s.add("AXGroup", "Bar", CGRect(x: 1340, y: 10, width: 900, height: 40), in: wide)
+        r.look(["e1": row, "e2": bar])
+        for (id, at) in [("e1", "200,490"), ("e2", "1390,30")] {
+            s.events = []
+            check(r.act(["kind": "press", "el": id])["ok"] as? Bool == true, "\(id): pressed")
+            check(r.act(["kind": "click", "el": id])["ok"] as? Bool == true && s.events.contains("left down \(at) x1"), "\(id): clicked where it shows: \(s.events)")
+        }
+        s.events = []
+        check(r.act(["kind": "click", "el": "e1", "x": 10.0, "y": 485.0])["ok"] as? Bool == true && s.events.contains("left down 10,485 x1"), "a point on the part that shows")
+        s.events = []
+        check(r.act(["kind": "click", "el": "e1", "x": 10.0, "y": 550.0])["error"] as? String == "off_screen" && s.events.isEmpty, "a point on the hidden part")
+    }
+
+    static func theAnswerWaitsForTheNewFocus() {
+        let r = HandsRig(), s = r.screen
+        let no = s.add("AXButton", "Cancel"), yes = s.add("AXButton", "Delete", CGRect(x: 300, y: 100, width: 80, height: 20))
+        func focus(_ key: String) -> Any? {
+            s.focus = no
+            return (r.act(["kind": "key", "keys": [key]])["after"] as? [String: Any])?["focus"]
+        }
+        for key in ["tab", "shift+tab", "right", "esc"] {
+            r.onPause = { n in if n == 8 { s.focus = yes } }
+            check((focus(key) as? [String: Any])?["label"] as? String == "Delete", "\(key): the button that has the keyboard 80 ms later")
+            r.onPause = { _ in }
+            check(focus(key) is NSNull, "\(key): not said when nothing moved")
+        }
+        check((focus("home") as? [String: Any])?["label"] as? String == "Cancel", "another key leaves it where it is")
+    }
+
+    static func aNewRobindGetsNothingOfTheOldOne() {
+        let r = HandsRig(), s = r.screen, note = s.add("AXTextField", "Note", value: "old")
+        r.look(["e1": note])
+        check(r.act(["kind": "set_value", "el": "e1", "text": ""])["undo"] as? Bool == true, "the old robind could undo")
+        s.focus = note
+        r.onPause = { n in if n == 2 { r.hands.daemonGone() } }
+        let text = String(repeating: "abcd", count: 20)
+        r.hands.handle(sent(["type": "act", "id": "h1.2", "task": "h1", "step": 2, "action": ["kind": "type", "text": text], "expect": [:]]))
+        check(within { s.text(note)?.count == 32 }, "it was typing")
+        // The same id as the one that was running.
+        r.onPause = { _ in }
+        check(r.act(["kind": "wait", "ms": 500], id: "h1.2")["ok"] as? Bool == true && r.answers.count == 1, "the new one hears only of its own action")
+        check(s.text(note)?.count == 32, "and the typing ended with the connection")
+        check(r.act(["kind": "press", "el": "e1"])["error"] as? String == "unknown element" && s.pressed.isEmpty, "an id of the old one names nothing")
+        check(r.act(["kind": "undo", "step": 1])["error"] as? String == "cannot_undo" && s.text(note)?.count == 32, "nor can its step be undone")
     }
 }

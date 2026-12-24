@@ -52,6 +52,10 @@ final class RunningAct {
     var typed = 0
     /// `expect` was compared already, before the first event.
     var compared = false
+    /// What had the keyboard when Tab, an arrow or Esc was pressed. nil: nothing was pressed that moves it.
+    var left: Keyboard?
+    /// The robind that asked is gone: nobody waits for the answer.
+    var dropped = false
     /// When the windows were last looked through for a macOS alert.
     var alertAt = -Double.infinity
 
@@ -69,7 +73,21 @@ final class RunningAct {
     func error(_ code: String, old: String? = nil) -> HErr { HErr(expect == nil ? old ?? code : code) }
 }
 
-struct KeyCombo { let code: CGKeyCode; let flags: CGEventFlags; let printable: Bool }
+/// What has the keyboard at one moment.
+struct Keyboard { let field: AXUIElement?; let text: String? }
+
+struct KeyCombo {
+    let code: CGKeyCode
+    let flags: CGEventFlags
+    let printable: Bool
+    /// Cmd-V, with any other modifier.
+    var pastes = false
+
+    /// It puts text where the keyboard is.
+    var writes: Bool { pastes || printable && flags.intersection([.maskCommand, .maskControl]).isEmpty }
+    /// Tab, an arrow or Esc: another control can have the keyboard after it.
+    var movesFocus: Bool { [48, 53, 123, 124, 125, 126].contains(code) }
+}
 
 /// Where each character is on a keyboard layout: "a" is another key on a French keyboard than on a US one, and Cmd with
 /// the US position of "a" would be Cmd-Q there.
@@ -154,6 +172,7 @@ enum KeyParser {
             guard let f = modifiers[m] else { return nil }
             flags.insert(f)
         }
+        let pastes = key == "v" && flags.contains(.maskCommand)
         if let c = named[key] {
             let nav: Set<String> = ["forwarddelete", "del", "left", "right", "down", "up", "home", "end", "pageup", "pgup", "pagedown", "pgdn"]
             if nav.contains(key) { flags.insert(.maskSecondaryFn) }
@@ -165,9 +184,9 @@ enum KeyParser {
         }
         if key.count == 1, let ch = key.first, let (c, shift) = layout.key(ch, cmd: flags.contains(.maskCommand)) {
             if shift { flags.insert(.maskShift) }
-            return KeyCombo(code: c, flags: flags, printable: true)
+            return KeyCombo(code: c, flags: flags, printable: true, pastes: pastes)
         }
-        if key.count == 1, let ch = key.first, let c = chars[ch] { return KeyCombo(code: CGKeyCode(c), flags: flags, printable: true) }
+        if key.count == 1, let ch = key.first, let c = chars[ch] { return KeyCombo(code: CGKeyCode(c), flags: flags, printable: true, pastes: pastes) }
         return nil
     }
 }
@@ -242,8 +261,12 @@ final class Hands {
             catch { out = HOutcome(ok: false, error: "failed") }
             if !out.ok && act.typed > 0 { out.typed = act.typed }
             // An older robind, which sends no `expect`, does not read it.
-            if act.expect != nil { out.after = self.inFrontNow(act.task) }
-            self.running[id] = nil
+            if act.expect != nil {
+                let arrived = await self.focusMoved(act)
+                out.after = self.inFrontNow(act.task, focus: arrived)
+            }
+            if self.running[id] === act { self.running[id] = nil }
+            if act.dropped { return }
             let r = out.message(id)
             log("act \(id) kind=\(kind) ok=\(r["ok"] as? Bool ?? false) ms=\(Int(nowMs() - t0))")
             self.answer(r)
@@ -254,6 +277,15 @@ final class Hands {
     func cancel(_ id: String) {
         log("act_cancel \(id)")
         running[id]?.cancelled = true
+    }
+
+    /// The connection to robind is gone, and with it the only one that could stop an action. The next robind may use the
+    /// same ids and task names: it gets no answer, no element and no `undo` from before.
+    func daemonGone() {
+        for act in running.values { (act.cancelled, act.dropped) = (true, true) }
+        running = [:]
+        before = (nil, [])
+        store.forget()
     }
 
     /// The action presses Esc: robind stops a task or lesson when the user does, so that one must not count.
@@ -300,7 +332,6 @@ final class Hands {
         case "press":
             let e = try entry(a)
             try await inFront(act)
-            try asJudged(act, e.el)
             _ = try await place(e, act, pointer: false)
             try mayGoOn(act, keys: false)
             let r = ax.press(e.el)
@@ -333,10 +364,16 @@ final class Hands {
             try await inFront(act)
             try mayGoOn(act, keys: true)
             try asJudged(act, nil)
+            var now = Keyboard(field: nil, text: nil)
             for (i, combo) in combos.enumerated() {
                 if i > 0 { await pause(10) }
+                // Each Tab has to arrive before the next key: two at once can be told from one only by where they end.
+                if i > 0, [48, 36].contains(combos[i - 1].code), combos[i...].contains(where: \.writes) { try await nextField(now, "", act) }
+                else if i > 0, combos[i - 1].code == 48, combo.movesFocus { _ = await focusMoved(act) }
                 try mayGoOn(act, keys: true)
-                if combo.printable, combo.flags.intersection([.maskCommand, .maskControl]).isEmpty { try guardSecureFocus(act) }
+                if combo.writes { try guardSecureFocus(act) }
+                now = keyboard()
+                if combo.movesFocus { act.left = now }
                 postKey(combo.code, combo.flags)
             }
         case "click":
@@ -369,7 +406,7 @@ final class Hands {
         for place in kind == "drag" ? ["from", "to"].map({ end(a, $0) }) : [a] {
             let target = try? entry(place)
             if let target { own = own || ax.pid(target.el) == getpid() }
-            if pointer, let p = target.map(center) ?? given(place) ?? (kind == "scroll" ? self.pointer() : nil) { own = own || ownsPoint(p) }
+            if pointer, let p = target.flatMap({ spot($0, ax.node($0.el)?.frame ?? $0.frame, given(place)) }) ?? given(place) ?? (kind == "scroll" ? self.pointer() : nil) { own = own || ownsPoint(p) }
         }
         if own { throw HErr(ownInFront) }
     }
@@ -432,16 +469,18 @@ final class Hands {
             .flatMap(ax.node).map { AXSnapshot.label($0, ax) }
     }
 
-    /// Where the element is now. Throws when it cannot be used: greyed out for 300 ms, scrolled away, or under something.
-    private func place(_ e: AXEntry, _ act: RunningAct, pointer: Bool) async throws -> CGPoint {
+    /// Where to use the element now. Throws when it is not the judged one (`judged`), and when it cannot be used: greyed
+    /// out for 300 ms (`enabled`), scrolled away, or under something. `at`: a point on it, from the look.
+    private func place(_ e: AXEntry, _ act: RunningAct, pointer: Bool, at: CGPoint? = nil, judged: Bool = true, enabled: Bool = true) async throws -> CGPoint {
         guard var n = ax.node(e.el) else { throw act.error("changed", old: "element is gone") }
-        for _ in 0..<15 where !n.enabled {
+        for _ in 0..<15 where enabled && !n.enabled {
             await pause(20)
             n = ax.node(e.el) ?? n
         }
-        guard n.enabled else { throw HErr("disabled") }
-        let f = n.frame ?? e.frame, p = CGPoint(x: f.midX, y: f.midY)
-        guard f.width > 0, f.height > 0, displays().contains(where: { $0.contains(p) }), !scrolledAway(e.el, p) else { throw HErr("off_screen") }
+        // After the wait: a button that wakes up can have another label.
+        if judged { try asJudged(act, e.el) }
+        guard n.enabled || !enabled else { throw HErr("disabled") }
+        guard let p = spot(e, n.frame ?? e.frame, at) else { throw HErr("off_screen") }
         guard let hit = ax.at(p) else {
             if pointer { throw HErr("no element at point") }
             return p
@@ -454,22 +493,44 @@ final class Hands {
         return p
     }
 
-    /// The point is outside a list or window that holds the element. A menu may be larger than its window.
-    private func scrolledAway(_ el: AXUIElement, _ p: CGPoint) -> Bool {
-        var cur = el
+    /// The middle of the part of the element that can be seen, or the point `at` on it, which moves with it. nil: it
+    /// cannot be seen there. `f`: the frame it has now.
+    private func spot(_ e: AXEntry, _ f: CGRect, _ at: CGPoint?) -> CGPoint? {
+        guard let seen = visible(e.el, f) else { return nil }
+        guard let at else { return CGPoint(x: seen.midX, y: seen.midY) }
+        let p = CGPoint(x: at.x + f.midX - e.frame.midX, y: at.y + f.midY - e.frame.midY)
+        return seen.contains(p) ? p : nil
+    }
+
+    /// The part that is on a display and inside the lists and the window around it. A menu may be larger than its window.
+    private func visible(_ el: AXUIElement, _ f: CGRect) -> CGRect? {
+        var part = displays().map { $0.intersection(f) }.max { $0.width * $0.height < $1.width * $1.height } ?? .null, cur = el
         for _ in 0..<40 {
-            guard let up = ax.element(cur, kAXParentAttribute), let n = ax.node(up) else { return false }
-            if ["AXMenu", "AXPopover"].contains(n.role) { return false }
-            if ["AXScrollArea", "AXWindow", "AXSheet"].contains(n.role), let f = n.frame, !f.contains(p) { return true }
-            if n.role == "AXWindow" { return false }
+            guard let up = ax.element(cur, kAXParentAttribute), let n = ax.node(up), !["AXMenu", "AXPopover"].contains(n.role) else { break }
+            if ["AXScrollArea", "AXWindow", "AXSheet"].contains(n.role), let around = n.frame { part = part.intersection(around) }
+            if n.role == "AXWindow" { break }
             cur = up
+        }
+        return part.width > 0 && part.height > 0 ? part : nil
+    }
+
+    /// Tab, an arrow or Esc was pressed: waits up to 150 ms until something else has the keyboard and keeps it. False:
+    /// nothing did, so what has it now may be about to lose it.
+    private func focusMoved(_ act: RunningAct) async -> Bool {
+        guard let left = act.left else { return true }
+        var last: AXUIElement?
+        for _ in 0..<15 where !act.stopped {
+            await pause(10)
+            let now = ax.focused(frontPid())
+            if let now, left.field.map({ !CFEqual($0, now) }) ?? true, let last, CFEqual(last, now) { return true }
+            last = now
         }
         return false
     }
 
     /// What is in front right after an action, for robind to compare with what it planned on. nil when the app does not
-    /// say within 15 ms.
-    private func inFrontNow(_ task: String?) -> After? {
+    /// say within 15 ms. `focus` false: where the keyboard goes is not known yet, so nothing is said of it.
+    private func inFrontNow(_ task: String?, focus known: Bool) -> After? {
         let end = CFAbsoluteTimeGetCurrent() + 0.015, ax = quickAX
         guard let pid = frontPid() else { return nil }
         let app = ax.app(pid), win = ax.element(app, kAXFocusedWindowAttribute)
@@ -477,7 +538,7 @@ final class Hands {
         a.title = win.flatMap { ax.string($0, kAXTitleAttribute) }.map { String($0.prefix(120)) }
         a.defaultButton = defaultButton(ax)
         let focus = ax.element(app, kAXFocusedUIElementAttribute)
-        if let focus, let n = ax.node(focus) {
+        if known, let focus, let n = ax.node(focus) {
             a.focus = .init(id: store.id(of: focus, task: task), role: AXSnapshot.role(n), label: AXSnapshot.label(n, ax, until: end), secure: n.secure,
                             text: n.secure || AXSnapshot.textRoles.contains(n.role))
         }
@@ -536,11 +597,10 @@ final class Hands {
 
     /// Refuses typing while the focused element is a secure field (or the focus cannot be read under secure input).
     private func guardSecureFocus(_ act: RunningAct) throws {
-        if let f = ax.focused(frontPid()) {
-            if ax.node(f)?.secure ?? secureInput() { throw act.error("secure", old: "secure field") }
-        } else if secureInput() {
-            throw act.error("secure", old: "secure field")
-        }
+        // Only these two: this runs every 16 characters, and all of a field can be a long text.
+        let field = ax.focused(frontPid()), role = field.flatMap { ax.string($0, kAXRoleAttribute) }
+        let secure = role == nil ? secureInput() : role == "AXSecureTextField" || field.flatMap { ax.string($0, kAXSubroleAttribute) } == "AXSecureTextField"
+        if secure { throw act.error("secure", old: "secure field") }
     }
 
     /// The keyboard is in `e`, or in something inside it.
@@ -557,11 +617,6 @@ final class Hands {
         return false
     }
 
-    private func center(_ e: AXEntry) -> CGPoint {
-        let f = ax.node(e.el)?.frame ?? e.frame
-        return CGPoint(x: f.midX, y: f.midY)
-    }
-
     // MARK: set_value, type, key
 
     /// True: `undo` can take it back.
@@ -574,9 +629,8 @@ final class Hands {
         guard AXSnapshot.textRoles.contains(e.role) else { throw HErr("not a text field") }
         try await inFront(act)
         try mayGoOn(act, keys: true)
-        try asJudged(act, e.el)
-        act.compared = true
         _ = try await place(e, act, pointer: false)
+        act.compared = true
         try mayGoOn(act, keys: true)
         try focus(e, act)
         let old = plainText(e.el)
@@ -672,6 +726,8 @@ final class Hands {
         guard n.enabled else { throw HErr("disabled") }
         try asJudged(act, item)
         try mayGoOn(act, keys: false)
+        // Paste puts text where the keyboard is. The key is the same in every language.
+        if ax.string(item, kAXMenuItemCmdCharAttribute)?.lowercased() == "v" || plain(path.last ?? "").hasPrefix("paste") { try guardSecureFocus(act) }
         let r = ax.press(item)
         guard r == .success else { throw refused(r, act) }
     }
@@ -743,18 +799,28 @@ final class Hands {
 
     private func typeParts(_ text: String, _ act: RunningAct) async throws {
         try guardSecureFocus(act)
-        var br: CGEventFlags = []
+        var br: CGEventFlags = [], oneLine = false
         if text.contains(where: \.isNewline) {
             let role = ax.focused(frontPid()).flatMap { ax.string($0, kAXRoleAttribute) }
             br = Hands.lineBreak(role: role, app: frontApp())
+            // Shift-Return stays in its field, and so does Return in a text of many lines.
+            oneLine = br.isEmpty && role != kAXTextAreaRole
         }
-        var chunk = ""
+        /// `line`: what was typed since the last Tab or Return.
+        var chunk = "", line = "", waiting: Keyboard?
+        func arrive() async throws {
+            guard let old = waiting else { return }
+            try await nextField(old, line, act)
+            (waiting, line, act.left) = (nil, "", nil)
+        }
         func flush() async throws {
             guard !chunk.isEmpty else { return }
+            try await arrive()
             try mayGoOn(act, keys: true)
             try guardSecureFocus(act)
             postKey(0, [], unicode: chunk)
             act.typed += chunk.unicodeScalars.count
+            line += chunk
             chunk = ""
             await pause(5)
         }
@@ -765,17 +831,50 @@ final class Hands {
                 continue
             }
             try await flush()
+            try await arrive()
             try mayGoOn(act, keys: true)
-            let before = ax.focused(frontPid())
+            if ch == "\t" || oneLine { waiting = keyboard() }
+            if ch == "\t" { act.left = waiting }
             postKey(ch == "\t" ? 48 : 36, ch == "\t" ? [] : br)
             act.typed += ch.unicodeScalars.count
             await pause(5)
-            // The next field may be one for a password: wait until the keyboard is there. Shift-Return stays in its field.
-            if ch == "\t" || br.isEmpty {
-                for _ in 0..<15 where before.map({ old in ax.focused(frontPid()).map { CFEqual($0, old) } ?? false }) ?? true { await pause(10) }
-            }
         }
         try await flush()
+    }
+
+    /// What has the keyboard now. The text of a password field is not read.
+    private func keyboard() -> Keyboard {
+        let field = ax.focused(frontPid())
+        return Keyboard(field: field, text: field.flatMap(writing))
+    }
+
+    private func writing(_ field: AXUIElement) -> String? {
+        ax.string(field, kAXRoleAttribute) == "AXSecureTextField" || ax.string(field, kAXSubroleAttribute) == "AXSecureTextField" ? nil : ax.string(field, kAXValueAttribute)
+    }
+
+    /// After Tab or Return, before more text: the next field may be one for a password. Waits up to 500 ms until another
+    /// field has the keyboard, or `old` took the key as a character, and throws when neither happens. `typed`: what
+    /// `old` was sent just before the key. An app that never says what has the keyboard gets all of the wait.
+    private func nextField(_ old: Keyboard, _ typed: String, _ act: RunningAct) async throws {
+        var last: AXUIElement?
+        for _ in 0..<50 {
+            await pause(10)
+            if act.stopped { throw HErr("interrupted") }
+            guard let field = old.field else { continue }
+            let now = ax.focused(frontPid())
+            if let now, !CFEqual(now, field), let last, CFEqual(last, now) { return }
+            last = now
+            if let now, CFEqual(now, field), let was = old.text, let text = writing(field), Hands.took(text, was, typed) { return }
+        }
+        if old.field != nil { throw HErr("changed") }
+    }
+
+    /// `now` holds one more Tab or line break than `was`, or the spaces an editor puts in for a Tab. `typed` can have
+    /// arrived in between.
+    nonisolated static func took(_ now: String, _ was: String, _ typed: String) -> Bool {
+        func breaks(_ s: String) -> Int { s.lazy.filter { $0 == "\t" || $0.isNewline }.count }
+        func blanks(_ s: String) -> Int { s.lazy.filter(\.isWhitespace).count }
+        return breaks(now) > breaks(was) || blanks(now) > blanks(was) + blanks(typed)
     }
 
     // MARK: pointer
@@ -813,14 +912,7 @@ final class Hands {
             if judged { try asJudged(act, self.judged(act, hit)) }
             return p
         }
-        let e = try entry(a)
-        if judged { try asJudged(act, e.el) }
-        let now = try await place(e, act, pointer: true)
-        // A point on an element moves with it.
-        guard let at = given(a) else { return now }
-        let p = CGPoint(x: at.x + now.x - e.frame.midX, y: at.y + now.y - e.frame.midY)
-        guard let hit = ax.at(p), inside(hit, e.el) else { throw act.error("covered", old: "a different element is at that point") }
-        return p
+        return try await place(try entry(a), act, pointer: true, at: given(a), judged: judged)
     }
 
     /// Moves the pointer there in small steps, when the user wants to see it.
@@ -867,8 +959,12 @@ final class Hands {
 
     /// Holds the button down all the way. When it has to stop, it goes back and lets go where it began.
     private func drag(_ a: [String: Any], _ act: RunningAct) async throws {
-        let to = try await point(end(a, "to"), act, judged: false), from = try await point(end(a, "from"), act)
-        try await glide(to: from, act)
+        var to = try await point(end(a, "to"), act, judged: false), from = try await point(end(a, "from"), act)
+        if pointerSpeed != .instant {
+            try await glide(to: from, act)
+            // The screen had time to change.
+            (to, from) = (try await point(end(a, "to"), act, judged: false), try await point(end(a, "from"), act))
+        }
         try mayGoOn(act, keys: false)
         mouse(.mouseMoved, from)
         mouse(.leftMouseDown, from)
@@ -919,9 +1015,8 @@ final class Hands {
         try mayGoOn(act, keys: false)
         var at = pointer()
         if a["el"] != nil {
-            let e = try entry(a)
-            try asJudged(act, e.el)
-            at = center(e)
+            // A grey list can be scrolled.
+            at = try await place(try entry(a), act, pointer: true, enabled: false)
             mouse(.mouseMoved, at)
         } else {
             try asJudged(act, nil)

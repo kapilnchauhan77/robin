@@ -111,7 +111,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
             else { self.presence.fromDaemon(state: "idle", label: nil) }
             if wasBusy || asked { self.overlay.showCard("I restarted. Please ask again.", ttlMs: 8000, error: false) }
         }
-        daemon.onDisconnect = { [weak self] in MainActor.assumeIsolated { self?.model.disconnected() } }
+        daemon.onDisconnect = { [weak self] in
+            MainActor.assumeIsolated {
+                self?.model.disconnected()
+                self?.hands.daemonGone()
+                self?.screenLook.daemonGone()
+            }
+        }
         daemon.onStuck = { [weak self] text in
             MainActor.assumeIsolated {
                 self?.model.helperStopped()

@@ -20,7 +20,10 @@ struct AppTests {
         pausedWordsAreNotJoinedToLaterOnes()
         await nothingEndsWhileKeptAudioIsQueued()
         await keptOrderOverMusicStillEnds()
+        await ordersInKeptAudioStaySeparate()
+        await onlyQuietOrTheNameSeparatesKeptWords()
         await keptAudioReachesTheRecogniserInOrder()
+        await robinsVoiceIsNotKept()
         await silentRecogniserDoesNotKeepRobinWaiting()
         bannerOnScreenIsReportedOnce()
         repeatedBannersAreStillReported()
@@ -202,6 +205,66 @@ struct AppTests {
         e.took(0.1, by: n)
         try? await Task.sleep(for: .milliseconds(1800))
         check(w.transcripts.map { $0["final"] as? Bool } == [false, true], "a final from kept audio closes the utterance once the queue is empty")
+    }
+
+    /// Hands the recogniser's finals to an Ears whose 10 s of kept audio are queued, then empties the queue.
+    private static func kept(_ finals: [[Ears.Part]]) async -> (before: Int, sent: [[String: Any]], heardFrom: Double) {
+        let w = await Wire()
+        let e = Ears(daemon: w.daemon, audioFile: nil)
+        let n = e.keepAudio()
+        for _ in 0..<100 { e.yield(piece(0)) }
+        let start = nowMs() - 10_000
+        e.release(to: AsyncStream<AnalyzerInput>.makeStream().1)
+        for f in finals { e.handle(f.map(\.text).joined(), final: true, parts: f) }
+        try? await Task.sleep(for: .milliseconds(100))
+        let before = w.transcripts.filter { $0["final"] as? Bool == true }.count
+        e.took(10, by: n)
+        try? await Task.sleep(for: .milliseconds(1800))
+        return (before, w.transcripts.filter { $0["final"] as? Bool == true }, start)
+    }
+
+    static func ordersInKeptAudioStaySeparate() async {
+        let r = await kept([[("Robin, open ", 0.2, 1.5), ("Notes", 1.5, 1.9)], [(" Robin, open ", 4.2, 5.2), ("Notes", 5.2, 5.8)],
+                            [(" and I will be there", 8.0, 9.0)]])
+        check(r.before == 0, "no order is sent as final while audio is queued")
+        check(r.sent.map { $0["text"] as? String } == ["Robin, open Notes", "Robin, open Notes", "and I will be there"],
+              "an order, the same again and later talk are three utterances")
+        let ends = r.sent.prefix(2).map { ($0["t_speech_end"] as? Double ?? 0) - r.heardFrom }
+        check(zip(ends, [1900, 5800]).allSatisfy { abs($0 - $1) < 200 }, "each with the time it was said")
+    }
+
+    static func onlyQuietOrTheNameSeparatesKeptWords() async {
+        var r = await kept([[("Robin, open ", 0.2, 1.5), ("Notes ", 1.5, 1.9), ("Robin, open ", 2.7, 3.7), ("Calculator", 3.7, 4.5)]])
+        check(r.sent.map { $0["text"] as? String } == ["Robin, open Notes", "Robin, open Calculator"], "two orders in one result are two utterances")
+        r = await kept([[("Robin, open ", 0.2, 1.0), ("Notes", 2.5, 3.1)]])
+        check(r.sent.map { $0["text"] as? String } == ["Robin, open Notes"], "an unsure time inside a result does not cut an order")
+        let (e, h) = ears()
+        for _ in 0..<50 { e.yield(piece(0)) }
+        e.handle("Robin open Mail", final: true, parts: [("Robin open Mail", 3, 4)])
+        _ = e.keepAudio(); e.yield(piece(0))                // the recogniser failed: a new one, its time starts at 0
+        e.release(to: AsyncStream<AnalyzerInput>.makeStream().1)
+        e.handle("lovely weather", final: true, parts: [("lovely weather", 0.1, 0.8)])
+        e.took(0.1, by: 1)
+        check(h.texts.last == "lovely weather", "quiet is seen also across a restart of the recogniser")
+        r = await kept([[("Robin", 0.2, 1.2)], [(" open ", 2.9, 3.0), ("Google", 3.0, 3.5)], [(" Chrome", 3.8, 4.2)]])
+        check(r.sent.map { $0["text"] as? String } == ["Robin open Google Chrome"], "a lone name keeps the order after it, and a short pause cuts nothing")
+    }
+
+    static func robinsVoiceIsNotKept() async {
+        let d = Daemon()
+        let e = Ears(daemon: d, audioFile: nil)
+        _ = e.keepAudio()
+        e.yield(piece(900))
+        d.setSpeaking(true); e.yield(piece(900))
+        d.setSpeaking(false); e.yield(piece(900))           // the room still sounds
+        try? await Task.sleep(for: .milliseconds(600)); e.yield(piece(900))
+        let (stream, cont) = AsyncStream<AnalyzerInput>.makeStream()
+        e.release(to: cont)
+        d.setSpeaking(true); e.yield(piece(900))            // live: the text carries `speaking`
+        cont.finish()
+        var levels: [Int] = []
+        for await i in stream { let b = i.buffer; withExtendedLifetime(b) { levels.append(Int(b.int16ChannelData![0][1599])) } }
+        check(levels == [900, 0, 0, 900, 900], "Robin's own voice is silence in the kept audio (\(levels))")
     }
 
     static func keptAudioReachesTheRecogniserInOrder() async {

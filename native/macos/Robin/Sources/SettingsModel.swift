@@ -78,6 +78,13 @@ struct SettingsState: Decodable, Equatable, Sendable {
         var quietNow: Bool
         var unreadQuiet: Int
         var unreadWhen: Int
+        /// The lists that are longer in rules.md than here: "never", "ask_first" or "ignore_apps". nil: an older robind, which
+        /// doesn't say.
+        var cutLists: [String]?
+
+        func isCut(_ s: RulesFile.Section) -> Bool {
+            cutLists?.contains(s.rawValue.replacingOccurrences(of: " ", with: "_")) ?? false
+        }
     }
     struct Me: Decodable, Equatable, Sendable { var file: FileState, bytes: Int, limit: Int }
     struct Work: Decodable, Equatable, Sendable {
@@ -234,31 +241,43 @@ struct RobinFiles: Sendable {
     var draft: URL
     var mcp: URL
     var teach: URL
+    /// robind's own, beside the draft.
+    var forgotten: URL
+    var activity: URL
+    /// Where `robin-hook` adds its hook.
+    var claude: URL
+    var codex: URL
 
     /// The same folder robind reads: `$HOME/Robin`, with ROBIN_SETTINGS for tests.
     static func standard(_ env: [String: String] = ProcessInfo.processInfo.environment, support: URL = supportDir()) -> RobinFiles {
         let home = URL(fileURLWithPath: env["HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? NSHomeDirectory(), isDirectory: true)
-        return RobinFiles(settings: own(env), dir: home.appendingPathComponent("Robin", isDirectory: true), support: support)
+        var f = RobinFiles(settings: own(env), dir: home.appendingPathComponent("Robin", isDirectory: true), support: support, home: home)
+        if let c = env["CODEX_HOME"] { f.codex = URL(fileURLWithPath: c, isDirectory: true).appendingPathComponent("config.toml") }
+        return f
     }
 
     /// The files of a test run: ROBIN_SETTINGS and what is beside it, never the user's. nil without it.
     static func test(_ env: [String: String] = ProcessInfo.processInfo.environment) -> RobinFiles? {
         guard let f = own(env) else { return nil }
         let dir = f.deletingLastPathComponent()
-        return RobinFiles(settings: f, dir: dir, support: dir)
+        return RobinFiles(settings: f, dir: dir, support: dir, home: dir)
     }
 
     private static func own(_ env: [String: String]) -> URL? {
         env["ROBIN_SETTINGS"].flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : URL(fileURLWithPath: $0) }
     }
 
-    private init(settings own: URL?, dir: URL, support: URL) {
+    private init(settings own: URL?, dir: URL, support: URL, home: URL) {
         settings = own ?? dir.appendingPathComponent("settings.json")
         rules = dir.appendingPathComponent("rules.md")
         me = dir.appendingPathComponent("me.md")
         draft = support.appendingPathComponent("me.draft")
         mcp = dir.appendingPathComponent("mcp.json")
         teach = dir.appendingPathComponent("teach.md")
+        forgotten = support.appendingPathComponent("forgotten.json")
+        activity = support.appendingPathComponent("memory.db")
+        claude = home.appendingPathComponent(".claude/settings.json")
+        codex = home.appendingPathComponent(".codex/config.toml")
     }
 }
 
@@ -681,9 +700,12 @@ final class SettingsModel: ObservableObject {
     /// Changed by voice: robind has it in memory already.
     private var spoken: Set<SettingKey> = []
 
-    private struct Edit { var id: Int, row: RowID, what: RulesEdit }
+    /// `done`: written when the user began to quit. The save that comes later only waits for robind.
+    private struct Edit { var id: Int, row: RowID, what: RulesEdit, done = false }
     private var edits: [Edit] = [] { willSet { objectWillChange.send() } }
     private var waitingEdits: [Edit] = []
+    /// What could not be written, for "Try again" and for the next edit of the row.
+    private var notWritten: [RowID: [RulesEdit]] = [:]
     private var savingRules = false
     private var nextEdit = 0
     /// The quiet hours written last, until robind's list has them.
@@ -1229,6 +1251,7 @@ final class SettingsModel: ObservableObject {
     func openSoundInput() { if let u = URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension?input") { open(u) } }
     func openConnectors() { if let files { open(files.mcp) } }
     func showTeach() { if let files { reveal(files.teach) } }
+    func showForgotten() { if let files { reveal(files.forgotten) } }
     func showMe() { if let files { reveal(files.me) } }
 
     func allowScreen() {
@@ -1253,6 +1276,8 @@ final class SettingsModel: ObservableObject {
         }
         return list
     }
+    /// rules.md has more of these than robind lists.
+    func isCut(_ s: RulesFile.Section) -> Bool { rulesReadable && state?.rules.isCut(s) == true }
     /// The words of rules that robind has not listed yet.
     private var addedWords: [String: [String]] = [:]
 
@@ -1314,6 +1339,7 @@ final class SettingsModel: ObservableObject {
         if d.action.isEmpty && (d.other != old.other || d.app != old.app || !old.action.isEmpty) { d.words = nil }
         guard d != old else { return }
         draft = d
+        addWhenChecked = nil
         checkWords()
     }
 
@@ -1328,11 +1354,16 @@ final class SettingsModel: ObservableObject {
             let r = await request("rule_check", ["text": d.line])
             guard !Task.isCancelled else { return }
             wordCheck = nil
-            if case .words(let w)? = r, draft == d { draft.words = w }
+            guard case .words(let w)? = r, draft == d else { return }
+            draft.words = w
+            if addWhenChecked == d { addWhenChecked = nil; addRule() }
         }
     }
+    /// Return came before robind had checked the words of this draft.
+    private var addWhenChecked: RuleDraft?
 
     func addRule() {
+        if draft.action.isEmpty && draft.words == nil { addWhenChecked = draft }
         guard draft.usable, live, rulesReadable else { return }
         let line = draft.line, section: RulesFile.Section = draft.never ? .never : .askFirst
         addedWords[line] = draft.words ?? draft.action.split(separator: " ").map(String.init)
@@ -1341,35 +1372,47 @@ final class SettingsModel: ObservableObject {
         if !rules(section).contains(where: { $0.text == RulesFile.listed(line) }) { edit(.rules, .add(line, section)) }
     }
 
+    /// With the changes of this row that could not be written before. Of the quiet hours only the last counts.
     private func edit(_ row: RowID, _ what: RulesEdit) {
+        edit(row, all: (row == .quiet ? [] : (notWritten[row] ?? []).filter { $0 != what }) + [what])
+    }
+
+    private func edit(_ row: RowID, all: [RulesEdit]) {
         guard files != nil else { return }
-        nextEdit += 1
-        let e = Edit(id: nextEdit, row: row, what: what)
+        notWritten[row] = nil
         // An older change of this row that robind never confirmed gives way.
         if notes[row] == .unconfirmed { edits.removeAll { $0.row == row } }
-        edits.append(e)
-        waitingEdits.append(e)
+        for what in all {
+            nextEdit += 1
+            let e = Edit(id: nextEdit, row: row, what: what)
+            edits.append(e)
+            waitingEdits.append(e)
+        }
         begin(row)
         guard !savingRules else { return }
         savingRules = true
         Task { await saveRules() }
     }
 
-    private enum Fault: Sendable { case unreadable, unwritable, refused, gone }
+    private enum Fault: Sendable { case unreadable, unwritable, refused, gone, unclear }
 
     /// Each edit is made to the file as it is now, so a change made in an editor is kept.
     private func saveRules() async {
         guard let url = files?.rules else { return }
         while !waitingEdits.isEmpty {
-            let batch = waitingEdits
+            let batch = waitingEdits.filter(\.done) + waitingEdits.filter { !$0.done }, done = waitingEdits.count(where: \.done)
             waitingEdits = []
-            let what = batch.map(\.what), old = writtenQuiet ?? state?.rules.quiet.first?.text
-            let (rev, faults) = await onDisk { SettingsModel.apply(what, oldQuiet: old, to: url) }
-            for (i, f) in faults {
+            let what = batch.dropFirst(done).map(\.what), old = writtenQuiet ?? state?.rules.quiet.first?.text
+            let (rev, bad) = await onDisk { SettingsModel.apply(what, oldQuiet: old, to: url) }
+            let faults = Dictionary(uniqueKeysWithValues: bad.map { ($0.key + done, $0.value) })
+            for (i, f) in faults.sorted(by: { $0.key < $1.key }) {
                 let e = batch[i]
                 edits.removeAll { $0.id == e.id }
-                end(e.row, .failed(notSavedText(e.row, f)))
-                onRetry(e.row) { $0.edit(e.row, e.what) }
+                // The same again would be refused again: the file is what helps.
+                let again = f != .refused && f != .unclear
+                if again { notWritten[e.row] = (e.row == .quiet ? [] : notWritten[e.row] ?? []) + [e.what] }
+                end(e.row, .failed(notSavedText(e.row, f), show: !again))
+                onRetry(e.row) { $0.edit(e.row, all: $0.notWritten[e.row] ?? []) }
             }
             let written = batch.indices.filter { faults[$0] == nil }.map { batch[$0] }
             guard !written.isEmpty else { continue }
@@ -1399,7 +1442,11 @@ final class SettingsModel: ObservableObject {
                     text = try RulesFile.setQuiet(old: quiet, new: new, in: text)
                     quiet = new
                 }
-            } catch RulesFile.Problem.gone { faults[i] = .gone } catch { faults[i] = .refused }
+            } catch RulesFile.Problem.gone {
+                // A line to remove that is not there any more: done.
+                if case .remove = e { continue }
+                faults[i] = .gone
+            } catch RulesFile.Problem.unclear { faults[i] = .unclear } catch { faults[i] = .refused }
         }
         let data = Data(text.utf8)
         if faults.count < edits.count && text != before {
@@ -1413,6 +1460,7 @@ final class SettingsModel: ObservableObject {
         case .unreadable: return "Not saved. Robin can’t read rules.md."
         case .refused: return "Not saved. rules.md can’t hold this line."
         case .gone: return "Not saved. rules.md changed outside this window."
+        case .unclear: return "Not removed. More than one line in rules.md starts like this."
         case .unwritable where row == .quiet:
             if case .on(let a, let b) = quiet { return "Not saved. The old hours still apply: \(clock(a)) to \(clock(b))." }
             return "Not saved. Quiet hours are still off."
@@ -1445,7 +1493,10 @@ final class SettingsModel: ObservableObject {
             show(t, rev: rev)
             // The first line of a draft names the version of me.md that it was made from.
             guard let kept, let nl = kept.firstIndex(of: "\n") else { return }
-            meText = String(kept[kept.index(after: nl)...])
+            let mine = String(kept[kept.index(after: nl)...])
+            // It is in the file already.
+            if Data(mine.utf8) == Data(meText.utf8) { return disk.async { try? FileManager.default.removeItem(at: files.draft) } }
+            meText = mine
             meBase = String(kept[..<nl])
             meDirty = true
             if meBase != rev { meProblem = .changed } else {
@@ -1482,10 +1533,12 @@ final class SettingsModel: ObservableObject {
 
     /// Never writes over a version the text did not come from.
     nonisolated private static func writeMe(_ text: String, base: String, to url: URL) -> MeResult {
-        guard case .text(_, let rev) = readMe(url) else { return .unreadable }
-        guard rev == base else { return .changed }
+        guard case .text(let now, let rev) = readMe(url) else { return .unreadable }
         if rev.isEmpty && text.isEmpty { return .nothing }
         let data = Data(text.utf8)
+        // There already: also when Robin quits before it took the answer of its last write.
+        if !rev.isEmpty && Data(now.utf8) == data { return .written(rev) }
+        guard rev == base else { return .changed }
         do { try SettingsFile.write(data, to: url, mode: nil) } catch { return .failed }
         return .written(SettingsFile.rev(data))
     }
@@ -1541,9 +1594,17 @@ final class SettingsModel: ObservableObject {
         await keepDraft(files)
     }
 
-    private func keepDraft(_ files: RobinFiles) async {
+    @discardableResult
+    private func keepDraft(_ files: RobinFiles) async -> Bool {
         let t = meText, base = meBase
-        _ = await onDisk { SettingsModel.keep(t, base: base, at: files.draft) }
+        return await onDisk { SettingsModel.keep(t, base: base, at: files.draft) }
+    }
+
+    /// The question about me.md can't be answered now. With the text in the draft, `openMe` asks again once the file can be
+    /// read.
+    private func cantReadMe(_ files: RobinFiles) async {
+        meProblem = .unreadable
+        if await keepDraft(files) { meDirty = false; openMe() }
     }
 
     static let changedText = "me.md changed outside this window."
@@ -1553,11 +1614,12 @@ final class SettingsModel: ObservableObject {
         guard let files, meProblem == .changed else { return }
         Task {
             let file = await onDisk { () -> MeFile in
-                try? FileManager.default.removeItem(at: files.draft)
-                return SettingsModel.readMe(files.me)
+                let f = SettingsModel.readMe(files.me)
+                if case .text = f { try? FileManager.default.removeItem(at: files.draft) }
+                return f
             }
-            meDirty = false
-            if case .text(let t, let rev) = file { show(t, rev: rev) } else { meProblem = .unreadable }
+            guard case .text(let t, let rev) = file else { return await cantReadMe(files) }
+            show(t, rev: rev)
         }
     }
 
@@ -1565,16 +1627,44 @@ final class SettingsModel: ObservableObject {
     func keepMine() {
         guard let files, meProblem == .changed else { return }
         Task {
-            guard case .text(_, let rev) = await onDisk({ SettingsModel.readMe(files.me) }) else { return }
+            guard case .text(_, let rev) = await onDisk({ SettingsModel.readMe(files.me) }) else { return await cantReadMe(files) }
             meBase = rev
             meProblem = nil
             await saveMe()
         }
     }
 
-    /// Robin quits: what was typed goes to the disk before this returns. False when it is nowhere on it.
-    func saveBeforeQuit() -> Bool {
-        guard let files, meDirty else { return true }
+    /// Robin quits: what was changed and typed goes to the disk before this returns. The question to ask when a part of it is
+    /// nowhere on it.
+    func saveBeforeQuit() -> Question? {
+        guard let files else { return nil }
+        let lost = [changesBeforeQuit(files), meBeforeQuit(files) ? nil : ("About you", "Robin can’t write your text to me.md or anywhere else on this Mac.")].compactMap { $0 }
+        if lost.isEmpty { return nil }
+        return Question(title: "Quit without saving \(lost.map(\.0).joined(separator: " and "))?", text: lost.map(\.1).joined(separator: " "), button: "Quit")
+    }
+
+    /// What waits behind a change that robind has not confirmed. nil: all of it is written.
+    private func changesBeforeQuit(_ files: RobinFiles) -> (String, String)? {
+        let values = waiting, todo = waitingEdits.filter { !$0.done }, what = todo.map(\.what)
+        if values.isEmpty && todo.isEmpty { return nil }
+        // The changes before them are in the file by the time these are made.
+        let ids = Set(waitingEdits.map(\.id))
+        var old = writtenQuiet ?? state?.rules.quiet.first?.text
+        for e in edits where !ids.contains(e.id) { if case .quiet(let t) = e.what { old = t } }
+        let (set, faults) = disk.sync {
+            (values.allSatisfy { (try? SettingsFile.set($0.key.rawValue, $0.value.json, at: files.settings)) != nil },
+             what.isEmpty ? [:] : SettingsModel.apply(what, oldQuiet: old, to: files.rules).faults)
+        }
+        for (i, e) in todo.enumerated() where faults[i] == nil {
+            if let at = waitingEdits.firstIndex(where: { $0.id == e.id }) { waitingEdits[at].done = true }
+            if case .quiet(let t) = e.what { writtenQuiet = .some(t) }
+        }
+        let bad = (set ? [] : ["settings.json"]) + (faults.isEmpty ? [] : ["rules.md"])
+        return bad.isEmpty ? nil : ("your last changes", "Robin couldn’t save them in \(bad.joined(separator: " and ")).")
+    }
+
+    private func meBeforeQuit(_ files: RobinFiles) -> Bool {
+        guard meDirty else { return true }
         let out = meOut, base = meBase, shown = meText, blocked = meProblem != nil
         return disk.sync {
             if !blocked {
@@ -1735,7 +1825,8 @@ extension SettingsState {
             }
         }
         return switch e {
-        case .add(let t, let s): holds(t, s)
+        // A list that is cut can't show it. That robind read this version of the file is all there is to know then.
+        case .add(let t, let s): holds(t, s) || rules.isCut(s)
         case .remove(let t, .never, let cut): !rules.never.contains { $0.isLine(t, cut: cut) }
         case .remove(let t, .askFirst, let cut): !rules.askFirst.contains { $0.isLine(t, cut: cut) }
         case .remove(let t, let s, _): !holds(t, s)
@@ -1749,6 +1840,9 @@ extension RowID {
         switch self {
         case .quiet, .apps, .rules: f.rules
         case .me: f.me
+        case .activity: f.activity
+        case .claudeCode: f.claude
+        case .codexAlerts: f.codex
         default: f.settings
         }
     }

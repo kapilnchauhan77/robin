@@ -106,6 +106,9 @@ private final class FakeRobind {
     func text(_ u: URL) -> String? { (try? Data(contentsOf: u)).map { String(decoding: $0, as: UTF8.self) } }
     func put(_ s: String, _ u: URL) { try? Data(s.utf8).write(to: u) }
 
+    /// The longest list that robind sends.
+    var most = 200
+
     /// The state of the files as they are now.
     func state(_ reply: Int? = nil, rev: String? = nil) -> [String: Any] {
         func file(_ u: URL) -> [String: Any] {
@@ -126,12 +129,14 @@ private final class FakeRobind {
             if line.hasPrefix("## ") { heading = line.dropFirst(3).lowercased() }
             if line.hasPrefix("- ") { lists[heading, default: []].append(String(line.dropFirst(2))) }
         }
+        let long = lists.filter { $0.value.count > most }.keys.map { $0.replacingOccurrences(of: " ", with: "_") }
+        lists = lists.mapValues { Array($0.prefix(most)) }
         func rules(_ k: String) -> [[String: Any]] { (lists[k] ?? []).map { ["text": String($0.prefix(200)), "words": ["send"], "app": NSNull()].merging($0.count > 200 ? ["cut": true] : [:]) { a, _ in a } } }
         s["rules"] = ["file": file(files.rules), "never": rules("never"), "ask_first": rules("ask first"), "ignore_apps": lists["ignore apps"] ?? [],
                       "quiet": (lists["quiet hours"] ?? []).map { t -> [String: Any] in
                           let n = t.split { ":-".contains($0) }.map { Int($0)! }
                           return ["text": t, "start": n[0] * 60 + n[1], "end": n[2] * 60 + n[3]]
-                      }, "quiet_now": false, "unread_quiet": 0, "unread_when": 0]
+                      }, "quiet_now": false, "unread_quiet": 0, "unread_when": 0, "cut_lists": long]
         s["me"] = ["file": file(files.me), "bytes": text(files.me)?.utf8.count ?? 0, "limit": 16_384] as [String: Any]
         s["reply_to"] = reply ?? NSNull()
         return s
@@ -177,6 +182,12 @@ extension Tests {
             try aboutYou()
             try aSlowAnswerHoldsUpNoFile()
             try aboutYouChangedOutside()
+            try aboutYouThatCantBeRead()
+            try aboutYouThatIsSavedAlready()
+            try aQuitWritesWhatWaits()
+            try aFailedRuleIsNotForgotten()
+            try aListThatIsCut()
+            try damagedFilesAreShown()
             try aLostConnection()
             try namesAreForgotten()
         } catch { check(false, "the settings tests could not run: \(error)") }
@@ -216,6 +227,7 @@ extension Tests {
         check(s.busy == ["drawing", "job"] && s.ai.fallback == true && s.rules.never[0].cut == nil, "what a restart stops, and the other AI")
         let old = try decoded(change(fixture) { $0["busy"] = nil; $0["ai"] = change($0["ai"] as! [String: Any]) { $0["fallback"] = nil } })
         check(old.busy == nil && old.ai.fallback == nil && old.rules == s.rules, "an older robind sends neither")
+        check(s.rules.cutLists == [] && (try? decoded(change(fixture) { $0["rules"] = change($0["rules"] as! [String: Any]) { $0["cut_lists"] = nil } })) != nil, "nor which lists are cut")
         check(s.rules.never.map(\.app) == ["Mail", nil] && s.rules.askFirst[0].words == ["post", "slack"] && s.rules.quiet[0].end == 420, "rules")
         check(s.connectors.servers.map(\.tools) == [6, 0, 0] && s.work.jobs[0].etaMs == 1_766_500_240_000 && s.activity.lessonConcepts == 23 && s.people.count == 38, "the rest")
         let newer = change(fixture) {
@@ -232,7 +244,7 @@ extension Tests {
     static func aTestRunHasItsOwnFiles() {
         check(RobinFiles.test(["HOME": "/Users/mira"]) == nil && RobinFiles.test(["HOME": "/Users/mira", "ROBIN_SETTINGS": " "]) == nil, "none without ROBIN_SETTINGS")
         let f = RobinFiles.test(["HOME": "/Users/mira", "ROBIN_SETTINGS": "/tmp/t/s.json"])
-        let all = [f?.settings, f?.rules, f?.me, f?.draft, f?.mcp, f?.teach].map { $0?.path ?? "" }
+        let all = [f?.settings, f?.rules, f?.me, f?.draft, f?.mcp, f?.teach, f?.forgotten, f?.activity, f?.claude, f?.codex].map { $0?.path ?? "" }
         check(all[0] == "/tmp/t/s.json" && all.allSatisfy { $0.hasPrefix("/tmp/t/") }, "all beside it, none of the user's: \(all)")
     }
 
@@ -765,8 +777,8 @@ extension Tests {
         r.tell()
         r.put("## Never\n- delete invoice\n", r.files.rules)
         r.removeRule("delete")
-        check(within { r.model.notes[.rules] == .failed("Not saved. rules.md changed outside this window.") }, "a line that an editor changed")
-        check(r.model.rules(.never).map(\.text) == ["delete"] && r.text(r.files.rules) == "## Never\n- delete invoice\n", "is still listed, and the file stays")
+        check(within { r.model.notes[.rules] == .saved }, "a line that is gone already needs no removing")
+        check(r.model.rules(.never).map(\.text) == ["delete invoice"] && r.text(r.files.rules) == "## Never\n- delete invoice\n", "the editor's own line stays, and is listed")
 
         // robind lists the first 200 characters of a line.
         r.put("", r.files.rules)
@@ -781,6 +793,13 @@ extension Tests {
         check(r.model.rules(.never).count == 1, "and listed once")
         r.removeRule(String(long.prefix(200)))
         check(within { r.model.rules(.never).isEmpty && r.model.notes[.rules] == .saved } && r.text(r.files.rules)?.contains("invoice") == false, "and removed whole")
+
+        // Two lines with the same first 200 characters.
+        let two = "## Never\n- \(long) one\n- \(long) two\n"
+        r.put(two, r.files.rules)
+        r.tell()
+        r.removeRule(String(long.prefix(200)))
+        check(within { r.model.notes[.rules] == .failed("Not removed. More than one line in rules.md starts like this.", show: true) } && r.text(r.files.rules) == two, "which one is meant can't be told: the file is offered")
     }
 
     static func aRuleNeedsAUsableWord() throws {
@@ -797,6 +816,17 @@ extension Tests {
         r.model.changeDraft { $0.never = false }
         r.model.addRule()
         check(within { r.model.notes[.rules] == .saved } && r.model.rules(.askFirst).map(\.text) == ["send invoice"], "added to Ask first")
+
+        // Return right after the last key.
+        r.model.changeDraft { $0.action = ""; $0.other = "send this invoice" }
+        r.model.addRule()
+        check(within { r.model.rules(.never).map(\.text) == ["send this invoice"] } && r.model.draft == RuleDraft(), "added as soon as robind has looked at the words")
+        r.model.changeDraft { $0.action = ""; $0.other = "send an invoice" }
+        r.model.addRule()
+        r.model.changeDraft { $0.other = "send an invoice to" }
+        within { r.model.draft.usable }
+        within(0.1)
+        check(r.model.rules(.never).count == 1 && r.model.draft.other == "send an invoice to", "but not when the user types on")
     }
 
     static func aboutYou() throws {
@@ -815,9 +845,14 @@ extension Tests {
         check(within { r.text(r.files.me) == "I am Mira.\r\n" }, "saved when the window closes")
         within { r.model.notes[.me] == .saved }
         r.model.editMe("I live in Lisbon.\n")
-        check(r.model.saveBeforeQuit() && r.text(r.files.me) == "I live in Lisbon.\r\n", "saved before Robin quits")
+        check(r.model.saveBeforeQuit() == nil && r.text(r.files.me) == "I live in Lisbon.\r\n", "saved before Robin quits")
         r.model.editMe(String(repeating: "é", count: 8193))
         check(r.model.meUnread == 2, "the limit counts bytes")
+        let folders = [r.files.me, r.files.draft].map { $0.deletingLastPathComponent().path }
+        try FileManager.default.createDirectory(atPath: folders[1], withIntermediateDirectories: true)
+        folders.forEach { chmod($0, 0o500) }
+        check(r.model.saveBeforeQuit() == Question(title: "Quit without saving About you?", text: "Robin can’t write your text to me.md or anywhere else on this Mac.", button: "Quit"), "a text that is on no disk is not lost without a question")
+        folders.forEach { chmod($0, 0o700) }
     }
 
     static func aSlowAnswerHoldsUpNoFile() throws {
@@ -832,7 +867,7 @@ extension Tests {
         check(within { r.model.meLoaded }, "me.md is shown before the list of apps is there")
         r.model.editMe("I live in Lisbon.")
         let start = Date()
-        check(r.model.saveBeforeQuit() && r.text(r.files.me) == "I live in Lisbon.", "saved")
+        check(r.model.saveBeforeQuit() == nil && r.text(r.files.me) == "I live in Lisbon.", "saved")
         check(Date().timeIntervalSince(start) < 2, "and Robin quits without waiting for the apps")
         apps.signal()
         check(within { r.model.installedApps?.map(\.name) == ["Mail"] }, "which come later")
@@ -886,6 +921,132 @@ extension Tests {
         r.tell()
         check(within { r.model.meProblem == nil }, "readable again")
         r.model.setVisible(false)
+    }
+
+    static func aboutYouThatCantBeRead() throws {
+        let r = try FakeRobind()
+        defer { r.remove() }
+        r.put("One.", r.files.me)
+        r.tell()
+        r.model.setVisible(true)
+        within { r.model.meLoaded }
+        for (press, name) in [({ $0.keepMine() }, "Keep mine"), ({ $0.useFile() }, "Use the file")] as [((SettingsModel) -> Void, String)] {
+            r.put("From an editor.", r.files.me)
+            r.model.editMe("Mine.")
+            within { r.model.meProblem == .changed }
+            chmod(r.files.me.path, 0)
+            press(r.model)
+            check(within { r.model.meProblem == .unreadable }, "\(name) says that Robin can't read the file")
+            check(within { r.text(r.files.draft)?.hasSuffix("\nMine.") ?? false } && r.model.saveBeforeQuit() == nil, "and what was typed is on the disk")
+            chmod(r.files.me.path, 0o600)
+            r.tell()
+            check(within { r.model.meProblem == .changed } && r.model.meText == "Mine.", "readable again, the question is back")
+            r.model.useFile()
+            check(within { r.model.meText == "From an editor." && r.model.meProblem == nil } && r.text(r.files.draft) == nil, "and can be answered")
+            r.put("One.", r.files.me)
+            r.tell()
+            within { r.model.meText == "One." }
+        }
+        r.model.setVisible(false)
+    }
+
+    /// Robin quit just after a write, before it knew of it.
+    static func aboutYouThatIsSavedAlready() throws {
+        let r = try FakeRobind()
+        defer { r.remove() }
+        r.put("One.", r.files.me)
+        r.tell()
+        r.model.times.meQuiet = 60
+        r.model.setVisible(true)
+        within { r.model.meLoaded }
+        r.model.editMe("Two.")
+        r.put("Two.", r.files.me)
+        check(r.model.saveBeforeQuit() == nil && r.text(r.files.draft) == nil, "a text that is in the file leaves no draft")
+        r.put("0000000000000000\nTwo.", r.files.draft)          // one that an older Robin left
+        r.model = SettingsModel(files: r.files)
+        r.start()
+        r.model.setVisible(true)
+        check(within { r.model.meLoaded && r.text(r.files.draft) == nil } && r.model.meText == "Two." && r.model.meProblem == nil && r.model.notes[.me] == nil, "nor a question at the next start")
+        r.model.setVisible(false)
+    }
+
+    static func aQuitWritesWhatWaits() throws {
+        let r = try FakeRobind()
+        defer { r.remove() }
+        r.answer = .none
+        r.model.times.answer = 1
+        r.model.set(.speakAnswers, .bool(false))
+        r.model.setQuiet(from: 1320, to: 420)
+        within { r.sent.count { $0["type"] as? String == "settings_reload" } == 2 }
+        r.model.set(.ambientHelp, .bool(true))
+        r.model.ignore("Passwords")
+        r.model.setQuiet(from: 1320, to: 360)
+        within(0.05)
+        check(r.settings()["ambient_help"] == nil && r.text(r.files.rules)?.contains("Passwords") == false, "they wait for robind's answer to the first ones")
+        let folder = r.files.rules.deletingLastPathComponent().path
+        chmod(folder, 0o500)
+        check(r.model.saveBeforeQuit() == Question(title: "Quit without saving your last changes?", text: "Robin couldn’t save them in settings.json and rules.md.", button: "Quit"), "the user is asked when they can't be written")
+        chmod(folder, 0o700)
+        check(r.model.saveBeforeQuit() == nil, "nothing is lost")
+        func good() -> Bool {
+            let t = r.text(r.files.rules) ?? ""
+            return r.settings()["ambient_help"] as? Bool == true && t.components(separatedBy: "Passwords").count == 2 && t.contains("22:00-06:00") && !t.contains("07:00")
+        }
+        check(good(), "a setting, an ignored app and the quiet hours are on the disk")
+        // Quit was cancelled.
+        r.answer = .right
+        check(within { r.model.notes[.apps] == .saved && r.model.notes[.quiet] == .saved } && good(), "and are not written a second time")
+        check(r.model.quiet == .on(1320, 360) && r.model.ignoredApps == ["Passwords"], "the window shows them")
+    }
+
+    static func aFailedRuleIsNotForgotten() throws {
+        let r = try FakeRobind()
+        defer { r.remove() }
+        r.put("", r.files.rules)
+        r.tell()
+        let folder = r.files.rules.deletingLastPathComponent().path
+        func add(_ action: String) { r.model.changeDraft { $0.action = action }; r.model.addRule() }
+        let no = Note.failed("Not saved. Robin can’t write to rules.md.")
+        chmod(folder, 0o500)
+        add("send"); within { r.model.notes[.rules] == no }
+        add("delete"); within { r.model.notes[.rules] == no && r.seen[.rules]?.count(where: { $0 == no }) == 2 }
+        chmod(folder, 0o700)
+        r.model.tryAgain(.rules)
+        check(within { r.model.notes[.rules] == .saved } && r.model.rules(.never).map(\.text) == ["send", "delete"], "Try again writes both rules")
+        chmod(folder, 0o500)
+        add("type"); within { r.model.notes[.rules] == no }
+        chmod(folder, 0o700)
+        add("open")
+        check(within { r.model.notes[.rules] == .saved } && r.model.rules(.never).map(\.text) == ["send", "delete", "type", "open"], "and so does the next rule")
+        r.words = { _ in ["send"] }
+        r.model.changeDraft { $0.action = ""; $0.other = "send <!-- this" }
+        r.model.addRule()
+        check(within { r.model.notes[.rules] == .failed("Not saved. rules.md can’t hold this line.", show: true) }, "a line that can never be saved offers the file, not another try")
+    }
+
+    static func aListThatIsCut() throws {
+        let r = try FakeRobind()
+        defer { r.remove() }
+        r.most = 2
+        r.put("## Never\n- send\n- delete\n## Ignore apps\n- Mail\n", r.files.rules)
+        r.tell()
+        check(!r.model.isCut(.never), "all of it is listed")
+        r.model.changeDraft { $0.action = "type" }
+        r.model.addRule()
+        check(within { r.model.notes[.rules] == .saved } && r.text(r.files.rules)?.contains("- type\n") == true, "a rule that no longer fits in the list is saved")
+        check(r.model.isCut(.never) && !r.model.isCut(.askFirst) && !r.model.isCut(.ignoreApps), "and the window knows that rules.md has more")
+    }
+
+    static func damagedFilesAreShown() throws {
+        let r = try FakeRobind()
+        defer { r.remove() }
+        var shown: [String] = []
+        r.model.reveal = { shown.append($0.lastPathComponent) }
+        r.model.showForgotten()
+        for row in [RowID.activity, .claudeCode, .codexAlerts] { r.model.show(row) }
+        check(shown == ["forgotten.json", "memory.db", "settings.json", "config.toml"], "each row has the file that it can't read: \(shown)")
+        let f = RobinFiles.standard(["HOME": "/Users/mira", "CODEX_HOME": "/tmp/c"], support: URL(fileURLWithPath: "/tmp/s"))
+        check([f.forgotten, f.activity, f.claude, f.codex].map(\.path) == ["/tmp/s/forgotten.json", "/tmp/s/memory.db", "/Users/mira/.claude/settings.json", "/tmp/c/config.toml"], "where robind and robin-hook have them")
     }
 
     static func aLostConnection() throws {

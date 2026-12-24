@@ -498,6 +498,7 @@ impl Graph {
                     return Ok(false);
                 }
                 let mut label = label.as_ref();
+                let mut folded = false;
                 if !self.known(&id) {
                     let l = label.cloned().unwrap_or_else(|| title(&id));
                     // "User" (a person) and "User Service" (a box) are two things: a different kind folds only under
@@ -508,6 +509,7 @@ impl Graph {
                     if let Some(to) = twin {
                         // A second name for something already drawn: changes go to that node.
                         self.alias.insert(id, to.clone());
+                        folded = true;
                         id = to;
                         label = None; // keep the name it was drawn with
                     }
@@ -522,7 +524,8 @@ impl Graph {
                         return Err("too many groups".into());
                     }
                 }
-                if let Some(n) = self.all_mut().find(|n| n.id == *id) {
+                let drawn = self.all_mut().find(|n| n.id == *id);
+                if let Some(n) = drawn {
                     if let Some(l) = label.filter(|_| !n.user_label) {
                         changed |= n.label != *l;
                         n.label = l.clone();
@@ -535,7 +538,9 @@ impl Graph {
                         changed |= n.group != *g;
                         n.group = g.clone();
                     }
-                    return Ok(changed && shown);
+                    // An arrow may have come before it, under this name.
+                    let connected = folded && self.release_waiting();
+                    return Ok(changed && shown || connected);
                 }
                 if self.all().count() >= MAX_NODES {
                     return Err("too many nodes".into());
@@ -734,7 +739,8 @@ impl Graph {
         self.edges.push(e);
     }
 
-    fn release_waiting(&mut self) {
+    /// Draws the arrows that waited for a node. True when one was drawn.
+    fn release_waiting(&mut self) -> bool {
         let waiting: Vec<Edge> = std::mem::take(&mut self.waiting)
             .into_iter()
             .map(|e| Edge { from: self.resolve(&e.from), to: self.resolve(&e.to), label: e.label })
@@ -742,11 +748,14 @@ impl Graph {
             .collect();
         let (ready, keep): (Vec<_>, Vec<_>) = waiting.into_iter().partition(|e| self.known(&e.from) && self.known(&e.to));
         self.waiting = keep;
+        let before = self.edges.len();
         for e in ready {
-            if self.edges.len() < MAX_EDGES && !self.edges.iter().any(|x| x.from == e.from && x.to == e.to) {
+            let deleted = matches!(self.user_edges.get(&(e.from.clone(), e.to.clone())), Some(HandEdge::Deleted { .. }));
+            if !deleted && self.edges.len() < MAX_EDGES && !self.edges.iter().any(|x| x.from == e.from && x.to == e.to) {
                 self.connect(e);
             }
         }
+        self.edges.len() > before
     }
 
     /// What the board draws and what a new model session is seeded with.
@@ -987,10 +996,15 @@ mod tests {
                 so_far.pop();
             }
         }
+        // The model can use a second id for the box, as a session does that never saw it.
+        const SECOND: &str = r#"{"node":{"id":"svc","label":"Checkout"}}"#;
+        const ITS_CALL: &str = r#"{"edge":{"from":"svc","to":"stripe"}}"#;
         for title in [TITLE, LONGER] {
-            let mut all = Vec::new();
+            let (mut all, mut two) = (Vec::new(), Vec::new());
             orders(&[title, CHECKOUT, STRIPE, CALLS], &mut Vec::new(), &mut all);
-            assert_eq!(all.len(), 24);
+            orders(&[title, SECOND, STRIPE, ITS_CALL], &mut Vec::new(), &mut two);
+            assert_eq!((all.len(), two.len()), (24, 24));
+            all.extend(two.into_iter().map(|o| [&[CHECKOUT][..], &o[..]].concat()));
             for o in all {
                 let (_, nodes, edges) = board(&after(&o));
                 assert_eq!((nodes, edges), (vec!["Checkout Service".to_string(), "Stripe".into()], vec!["checkout>stripe".to_string()]), "{o:?}");
@@ -1005,6 +1019,11 @@ mod tests {
             // It stands where it would have been without the title.
             assert_eq!(g.nodes[0].id, "checkout");
         }
+        // The page is told of an arrow between boxes it has that waited for the second name.
+        let mut g = after(&[CHECKOUT, STRIPE, ITS_CALL]);
+        let rev = g.rev;
+        assert_eq!((g.apply(&op(SECOND)), g.rev > rev), (Ok(true), true));
+        assert_eq!(board(&g).2, ["checkout>stripe"]);
     }
 
     #[test]
@@ -1156,6 +1175,14 @@ mod tests {
             g.allow(o);
             assert!(g.apply(o).unwrap(), "{o:?}");
         }
+    }
+
+    #[test]
+    fn an_arrow_deleted_by_hand_does_not_come_back_under_a_second_name() {
+        let mut g = after(&[CHECKOUT, STRIPE, CALLS]);
+        g.user_edit(&UserEdit::EdgeDeleted { from: "checkout".into(), to: "stripe".into() });
+        send(&mut g, &[r#"{"edge":{"from":"svc","to":"stripe"}}"#, r#"{"node":{"id":"svc","label":"Checkout"}}"#]);
+        assert!(g.edges.is_empty());
     }
 
     #[test]

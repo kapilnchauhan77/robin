@@ -22,9 +22,12 @@ struct AppTests {
         await keptOrderOverMusicStillEnds()
         await ordersInKeptAudioStaySeparate()
         await onlyQuietOrTheNameSeparatesKeptWords()
+        await questionMarkStaysWithItsQuestion()
         await keptAudioReachesTheRecogniserInOrder()
         await robinsVoiceIsNotKept()
         await silentRecogniserDoesNotKeepRobinWaiting()
+        await lateFinalIsNotASecondOrder()
+        await speakerGoingOnDoesNotHoldTheOrder()
         bannerOnScreenIsReportedOnce()
         repeatedBannersAreStillReported()
         print(failed == 0 ? "all passed" : "\(failed) failed")
@@ -207,15 +210,20 @@ struct AppTests {
         check(w.transcripts.map { $0["final"] as? Bool } == [false, true], "a final from kept audio closes the utterance once the queue is empty")
     }
 
-    /// Hands the recogniser's finals to an Ears whose 10 s of kept audio are queued, then empties the queue.
+    /// The recogniser's finals, each first as a result that is not final.
     private static func kept(_ finals: [[Ears.Part]]) async -> (before: Int, sent: [[String: Any]], heardFrom: Double) {
+        await kept(results: finals.flatMap { [($0, false), ($0, true)] })
+    }
+
+    /// Hands the results to an Ears whose 10 s of kept audio are queued, then empties the queue.
+    private static func kept(results: [([Ears.Part], final: Bool)]) async -> (before: Int, sent: [[String: Any]], heardFrom: Double) {
         let w = await Wire()
         let e = Ears(daemon: w.daemon, audioFile: nil)
         let n = e.keepAudio()
         for _ in 0..<100 { e.yield(piece(0)) }
         let start = nowMs() - 10_000
         e.release(to: AsyncStream<AnalyzerInput>.makeStream().1)
-        for f in finals { e.handle(f.map(\.text).joined(), final: true, parts: f) }
+        for (r, final) in results { e.handle(r.map(\.text).joined(), final: final, parts: r) }
         try? await Task.sleep(for: .milliseconds(100))
         let before = w.transcripts.filter { $0["final"] as? Bool == true }.count
         e.took(10, by: n)
@@ -248,6 +256,28 @@ struct AppTests {
         check(h.texts.last == "lovely weather", "quiet is seen also across a restart of the recogniser")
         r = await kept([[("Robin", 0.2, 1.2)], [(" open ", 2.9, 3.0), ("Google", 3.0, 3.5)], [(" Chrome", 3.8, 4.2)]])
         check(r.sent.map { $0["text"] as? String } == ["Robin open Google Chrome"], "a lone name keeps the order after it, and a short pause cuts nothing")
+    }
+
+    /// The recogniser sends the "?" on its own, with a time after the quiet, or in front of the next words.
+    static func questionMarkStaysWithItsQuestion() async {
+        let q: [Ears.Part] = [("Robin, did I ", 0.2, 1.1), ("miss anything", 1.1, 1.9)]
+        let mark: Ears.Part = ("?", 3.4, 4.1)
+        let order: [Ears.Part] = [(" Robin, open ", 4.2, 5.2), ("Notes", 5.2, 5.8)]
+        for (how, results) in [("alone", [(q, true), ([mark], false), ([mark], true), (order, true)]),
+                               ("that comes twice", [(q, true), ([mark], true), ([mark], true), (order, true)]),
+                               ("that never becomes final", [(q, true), ([mark], false), (order, false), (order, true)]),
+                               ("before the next order", [(q, true), ([mark] + order, false), ([mark] + order, true)]),
+                               ("after its question in one result", [(q + [mark] + order, true)])] {
+            let r = await kept(results: results)
+            check(r.sent.map { $0["text"] as? String } == ["Robin, did I miss anything?", "Robin, open Notes"],
+                  "a question mark \(how) stays with its question, and the order after it is a second utterance")
+        }
+        let (e, h) = ears()
+        e.handle("Robin", final: true)
+        try? await Task.sleep(for: .milliseconds(1700))     // closed
+        e.handle(".", final: true)
+        try? await Task.sleep(for: .milliseconds(1700))
+        check(h.texts == ["Robin", "Robin"], "a full stop that comes after its utterance is not another one (\(h.texts))")
     }
 
     static func robinsVoiceIsNotKept() async {
@@ -300,6 +330,72 @@ struct AppTests {
         }
         try? await Task.sleep(for: .milliseconds(100))
         check(w.transcripts.contains { $0["t_speech_end"] is Double }, "after the limit an order is answered as usual")
+    }
+
+    /// "Robin open Mail", then quiet. The finalise returns, and its result comes `late` ms after that (nil: never).
+    private static func finalised(resultAfter late: Int?) async -> [[String: Any]] {
+        let w = await Wire()
+        let e = Ears(daemon: w.daemon, audioFile: nil)
+        e.forceFinal = {
+            Task {
+                guard let late else { return }
+                try? await Task.sleep(for: .milliseconds(late))
+                e.handle("Robin open Mail", final: true)
+            }
+        }
+        hear(e, 0.2, at: nowMs())
+        e.handle("Robin open Mail", final: false)
+        for _ in 0..<6 { try? await Task.sleep(for: .milliseconds(100)); hear(e, 0, at: nowMs()) }
+        for _ in 0..<50 where w.transcripts.last?["final"] as? Bool != true { try? await Task.sleep(for: .milliseconds(100)) }
+        try? await Task.sleep(for: .milliseconds(1700))     // a second utterance would be closed by now
+        return w.transcripts
+    }
+
+    static func lateFinalIsNotASecondOrder() async {
+        for late in [20, 500] {
+            let sent = await finalised(resultAfter: late)
+            check(sent.filter { $0["final"] as? Bool == true }.map { $0["text"] as? String } == ["Robin open Mail"]
+                  && Set(sent.compactMap { $0["utterance"] as? Int }).count == 1,
+                  "a final \(late) ms after the finalise returned gives one final and no second utterance")
+        }
+        let none = await finalised(resultAfter: nil)
+        check(none.last?["text"] as? String == "Robin open Mail" && none.last?["final"] as? Bool == true, "without any final the order is still sent")
+    }
+
+    /// An order, 600 ms of quiet, then `results` arrive (ms after the finalise returned, text, final, start in the audio).
+    /// Returns the texts of the finals, and how long after the finalise the first came.
+    private static func goesOn(_ order: String, _ results: [(ms: Int, text: String, final: Bool, start: Double)]) async -> (finals: [String?], after: Double) {
+        let w = await Wire()
+        let e = Ears(daemon: w.daemon, audioFile: nil)
+        for _ in 0..<20 { e.yield(piece(0)) }               // 2 s of audio
+        nonisolated(unsafe) var returned = 0.0
+        e.forceFinal = {
+            guard returned == 0 else { return }
+            for r in results where r.ms <= 0 { e.handle(r.text, final: r.final, parts: [(r.text, r.start, r.start + 0.2)]) }
+            returned = nowMs()
+            Task {
+                for r in results where r.ms > 0 {
+                    try? await Task.sleep(for: .milliseconds(returned + Double(r.ms) - nowMs()))
+                    e.handle(r.text, final: r.final, parts: [(r.text, r.start, r.start + 0.2)])
+                }
+            }
+        }
+        hear(e, 0.2, at: nowMs())
+        e.handle(order, final: false, parts: [(order, 0.2, 1.2)])
+        for _ in 0..<10 { try? await Task.sleep(for: .milliseconds(100)); hear(e, 0, at: nowMs()) }
+        try? await Task.sleep(for: .milliseconds(2500))
+        let f = w.transcripts.filter { $0["final"] as? Bool == true }
+        return (f.map { $0["text"] as? String }, (f.first?["t_heard"] as? Double ?? .infinity) - returned)
+    }
+
+    static func speakerGoingOnDoesNotHoldTheOrder() async {
+        var r = await goesOn("draw a circle", [(0, "draw a circle", true, 0.2), (0, "and", false, 1.9), (700, "and then we go home", true, 1.9)])
+        check(r.finals == ["draw a circle", "and then we go home"] && r.after < 300,
+              "an order is sent when it is complete, though the speaker goes on (\(Int(r.after)) ms)")
+        r = await goesOn("Robin open Google", [(0, "Robin open Google", true, 0.2), (0, "Chrome", false, 1.3), (300, "Chrome", true, 1.3)])
+        check(r.finals == ["Robin open Google Chrome"], "but the last word said before the finalise is waited for")
+        r = await goesOn("Robin what is this", [(0, "Robin what is this", true, 0.2), (0, "?", false, 2.1), (100, "?", true, 2.1)])
+        check(r.finals == ["Robin what is this?"], "and so is the question mark")
     }
 
     @MainActor static func bannerOnScreenIsReportedOnce() {

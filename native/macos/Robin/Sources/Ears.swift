@@ -128,6 +128,8 @@ final class Ears: @unchecked Sendable {
     private var committed = ""
     /// The latest result not final yet.
     private var volatileText = ""
+    /// When its first word starts in the audio (seconds). 0: not known.
+    private var volatileStart = 0.0
     /// A forced finalise is running for the current utterance: it closes the utterance when it returns.
     private var finalizing = false
     /// The last speech-end time seen, to tell the daemon when speech starts again.
@@ -207,7 +209,14 @@ final class Ears: @unchecked Sendable {
     private var restartScheduled = false
 
     // Kept for the whole session so the analyzer is not torn down when run() returns.
-    private var analyzer: SpeechAnalyzer?
+    private var analyzer: SpeechAnalyzer? {
+        didSet {
+            guard let an = analyzer else { forceFinal = nil; return }
+            forceFinal = { try? await an.finalize(through: nil) }
+        }
+    }
+    /// Tells the recogniser to finalise what it has. A test puts its own here. nil: no recogniser.
+    var forceFinal: (@Sendable () async -> Void)?
     private var transcriber: DictationTranscriber?
     private var inputCont: AsyncStream<AnalyzerInput>.Continuation?
     private var reader: Task<Void, Never>?
@@ -434,7 +443,9 @@ final class Ears: @unchecked Sendable {
             return keepAudio()
         }
         openAudio(fmt)
-        let an = SpeechAnalyzer(modules: [tr])
+        // High priority: the forced finalise takes 53 ms instead of 85 (p50), and far less when the Mac is busy. Its result
+        // is then more often still on its way when it returns: see `speechEndChanged`.
+        let an = SpeechAnalyzer(modules: [tr], options: .init(priority: .high, modelRetention: .processLifetime))
         // Load the model now, so the first command after launch is not slow.
         do { try await an.prepareToAnalyze(in: fmt) } catch { log("prepare failed: \(error.localizedDescription)") }
         do { try await an.setContext(Vocabulary.context()) }
@@ -562,8 +573,12 @@ final class Ears: @unchecked Sendable {
     // MARK: results
 
     private static func join(_ a: String, _ b: String) -> String {
-        a.isEmpty ? b : b.isEmpty ? a : a + " " + b
+        a.isEmpty ? b : b.isEmpty ? a : hasWords(b) ? a + " " + b : a.hasSuffix(b) ? a : a + b
     }
+
+    /// The recogniser can send the "?" of a question as a result of its own, with a time after the quiet. A piece without
+    /// letters or digits belongs to the text before it. A forced finalise can send the same one again.
+    private static func hasWords(_ t: String) -> Bool { t.contains { $0.isLetter || $0.isNumber } }
 
     /// Quiet after speech before the utterance is closed, by what it says so far.
     private func finalizeMs(_ text: String) -> Double {
@@ -587,14 +602,21 @@ final class Ears: @unchecked Sendable {
     /// result that are not in `ended`. Inside a result the times of words can be off by a second ("Robin … open Notes"
     /// can put "open" before the quiet), so there only the wake word starts something new. Under the lock.
     private func endEarlier(_ parts: [Part], final: Bool) -> String {
-        var t = "", at = committedEnd
-        for (i, p) in parts.enumerated() {
-            let before = Ears.join(committed, t.trimmingCharacters(in: .whitespacesAndNewlines))
-            if i == 0 || (final && Ears.startsWithWake(p.text)), !before.isEmpty, !Ears.isWakeOnly(before),
+        var t = "", at = committedEnd, first = true
+        for p in parts {
+            guard Ears.hasWords(p.text) else {
+                if !committed.isEmpty || !t.isEmpty { t += p.text }     // else its text is in `ended`
+                continue
+            }
+            // A "?" that was the whole result before this one is not reported again.
+            let mark = t.isEmpty && !Ears.hasWords(volatileText) ? volatileText : ""
+            let before = Ears.join(committed, t.trimmingCharacters(in: .whitespacesAndNewlines) + mark)
+            if first || (final && Ears.startsWithWake(p.text)), !before.isEmpty, !Ears.isWakeOnly(before),
                (p.start - at) * 1000 >= finalizeMs(before) {
                 ended.append((before, givenAt - (given - at) * 1000))
                 committed = ""; volatileText = ""; t = ""
             }
+            first = false
             t += p.text; at = p.end
         }
         return t.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -620,10 +642,12 @@ final class Ears: @unchecked Sendable {
             t = endEarlier(parts, final: final)
             if !behind { sendEnded() }
         }
+        // Its text was sent: alone it is no utterance.
+        if committed.isEmpty && !Ears.hasWords(t) { t = "" }
         if traceText { log("trace result u=\(utterance) final=\(final) end=\(end.map { String(Int($0)) } ?? "-") heard=\(Int(heard)) text=\(t)") }
         if final {
             committed = Ears.join(committed, t)
-            committedEnd = parts.last?.end ?? committedEnd
+            committedEnd = parts.last { Ears.hasWords($0.text) }?.end ?? committedEnd
             volatileText = ""
             // A forced finalise closes the utterance when it returns (right after its results). A final the
             // recogniser made on its own closes it only if the speaker has been quiet long enough already.
@@ -637,6 +661,7 @@ final class Ears: @unchecked Sendable {
             }
         } else {
             volatileText = t
+            volatileStart = parts.first { Ears.hasWords($0.text) }?.start ?? 0
             sendPartial(Ears.join(committed, t), end: end, heard: heard)
         }
     }
@@ -725,16 +750,18 @@ final class Ears: @unchecked Sendable {
         }
         lastEndSeen = end
         guard let end, !behind else { return }
-        if finalizeAfterMs > 0, !lastText.isEmpty, finalizedUtterance != utterance, let an = analyzer,
+        if finalizeAfterMs > 0, !lastText.isEmpty, finalizedUtterance != utterance, let forceFinal,
            nowMs() - end >= finalizeMs(lastText) {
             finalizedUtterance = utterance
             finalizing = true
-            let u = utterance
+            // Quiet for 400 ms or more by now, and the time given for a new word can be 0.1 s early.
+            let u = utterance, new = given - 0.2
             Task { [self] in
-                try? await an.finalize(through: nil)
-                // Its final result has been handled by now, or, just after the kept audio, is some ms late: closed
-                // without it, the utterance would come once more. Then close it with all of it.
-                for _ in 0..<30 where lock.withLock({ utterance == u && !volatileText.isEmpty }) { try? await Task.sleep(for: .milliseconds(10)) }
+                await forceFinal()
+                // Its final result has been handled by now, or is late (some ms, once 0.5 s on a busy Mac): closed without
+                // it, the utterance would come once more, and the order would run twice. Then close it with all of it.
+                // A new word: the speaker goes on, and all results of the finalise are here.
+                for _ in 0..<100 where lock.withLock({ utterance == u && !volatileText.isEmpty && (committed.isEmpty || volatileStart < new) }) { try? await Task.sleep(for: .milliseconds(10)) }
                 lock.withLock { if utterance == u && finalizing { close(end: end, heard: nowMs(), afterFinalize: true) } }
             }
         }

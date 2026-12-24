@@ -27,9 +27,9 @@ const WEEK_SECS: i64 = 7 * 86_400;
 const REOPEN_MS: f64 = 30.0 * 60_000.0;
 
 /// The front app became `name` (was `prev`): a timeline row and an `app_opened` trigger, unless it is the same app or
-/// one on the `## Ignore apps` list (an ignored app leaves no trace).
+/// one on the `## Ignore apps` list (an ignored app leaves no trace), which any may be while the rules are unknown.
 pub fn records_app_switch(rules: &Rules, prev: Option<&str>, name: &str) -> bool {
-    !name.is_empty() && prev != Some(name) && !rules.ignores_app(name)
+    !name.is_empty() && prev != Some(name) && !rules.unknown && !rules.ignores_app(name)
 }
 
 struct Card {

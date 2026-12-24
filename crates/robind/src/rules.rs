@@ -57,7 +57,8 @@ pub struct Rules {
     pub when: Vec<(String, String)>,
     /// Lines under `## Quiet hours` and `## When` that Robin cannot follow. The daemon tells the user ([`Rules::problem`]).
     pub unread: (usize, usize),
-    /// rules.md is there and cannot be read, so what it says is not known.
+    /// rules.md is there and cannot be read, so what it says is not known. Any app may be one to ignore: what the user did
+    /// not ask for reads none, and no name is saved.
     pub unknown: bool,
 }
 
@@ -242,7 +243,7 @@ impl Rules {
     /// The card for a file Robin cannot read, or for lines it cannot follow: how many and where, never what they say.
     pub fn problem(&self) -> Option<String> {
         if self.unknown {
-            return Some("I can\u{2019}t read rules.md. Until you fix it, I ask before every step, and ignored apps and quiet hours don\u{2019}t apply.".into());
+            return Some("I can\u{2019}t read rules.md. Until you fix it, I ask before every step, save no names, skip notifications and look at apps only when you ask, ignored ones too. Quiet hours don\u{2019}t apply.".into());
         }
         let part = |n: usize, section: &str| (n > 0).then(|| format!("{n} {} under {section}", if n == 1 { "line" } else { "lines" }));
         let parts: Vec<String> = [part(self.unread.0, "Quiet hours"), part(self.unread.1, "When")].into_iter().flatten().collect();

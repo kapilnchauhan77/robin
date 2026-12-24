@@ -164,6 +164,11 @@ pub struct Gate<'a> {
 }
 
 impl Gate<'_> {
+    /// No look that the user did not ask for: also while it is unknown which apps they ignore.
+    fn front_unread(&self) -> bool {
+        self.rules.unknown || self.front_ignored()
+    }
+
     fn front_ignored(&self) -> bool {
         self.front.is_none_or(|a| a.is_empty() || ignored_app(self.rules, a))
     }
@@ -336,7 +341,7 @@ impl Monitor {
             return;
         }
         let Some(app) = app.filter(|a| !a.is_empty()) else { return };
-        if ignored_app(rules, app) {
+        if rules.unknown || ignored_app(rules, app) {
             self.glance = None;
             self.switches.clear();
             return;
@@ -374,7 +379,7 @@ impl Monitor {
     pub fn on_screen(&mut self, now: f64, s: &Screen, gate: &Gate) -> Vec<MOut> {
         let asked = self.asked.take_if(|(id, _)| *id == s.id);
         if self.on || asked.is_some() {
-            self.keep_glance(now, s, gate.rules);
+            self.keep_glance(now, s, gate.rules, asked.is_some());
         }
         match asked {
             Some((_, t)) => self.start_asked(now, t, gate),
@@ -382,9 +387,9 @@ impl Monitor {
         }
     }
 
-    fn keep_glance(&mut self, now: f64, s: &Screen, rules: &Rules) {
+    fn keep_glance(&mut self, now: f64, s: &Screen, rules: &Rules, asked: bool) {
         let app = s.front_app.clone().unwrap_or_default();
-        if s.error.is_some() || app.is_empty() || ignored_app(rules, &app) {
+        if s.error.is_some() || app.is_empty() || rules.unknown && !asked || ignored_app(rules, &app) {
             self.glance = None;
             return;
         }
@@ -466,7 +471,7 @@ impl Monitor {
         if self.checking.as_ref().is_some_and(|c| now - c.started > JOB_WAIT_MS) {
             self.checking = None;
         }
-        if gate.front_ignored() {
+        if gate.front_unread() {
             self.glance = None;
             self.pending.clear();
             return out;
@@ -631,7 +636,7 @@ impl Monitor {
             Some(v) if !v.stuck || v.next_step.is_empty() => "not_stuck",
             Some(v) if v.confidence < self.threshold(c.signal) => "low",
             Some(v) if self.topics.contains_key(&topic_hash(&v.next_step)) => "dup",
-            Some(_) if !self.on || !self.may_show(gate) || gate.front_ignored() => "held",
+            Some(_) if !self.on || !self.may_show(gate) || gate.front_unread() => "held",
             Some(_) => "card",
         };
         let mut out = match (result, &v) {
@@ -1301,6 +1306,19 @@ mod tests {
         let mut m = on();
         let (id, _) = checks(&undo3(&mut m, &r, T0))[0].clone();
         assert_eq!(m.set_on(T0 + 6000.0, false), vec![MOut::Cancel { id }]);
+    }
+
+    #[test]
+    fn unknown_rules_stop_every_look_but_the_one_asked_for() {
+        let r = Rules { unknown: true, ..rules() };
+        let mut m = on();
+        m.on_screen(T0, &screen("amb1", "Pages", "Report", &["Draft"]), &gate(&r));
+        assert!(!m.has_glance());
+        assert!(checks(&undo3(&mut m, &r, T0)).is_empty());
+        let t = T0 + 60_000.0;
+        let gid = sends(&m.ask(t, &gate(&r))).into_iter().find_map(|s| if let Outgoing::Glance { id, .. } = s { Some(id) } else { None }).expect("the user asked");
+        let (_, content) = checks(&m.on_screen(t + 100.0, &screen(&gid, "Pages", "Report", &["Export"]), &gate(&r)))[0].clone();
+        assert!(content.contains("Export"));
     }
 
     #[test]

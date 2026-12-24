@@ -2382,6 +2382,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             let text = "Notification summaries are off, so I can\u{2019}t tell. Turn them on in Settings, Privacy.".to_string();
                             vec![NOut::Send(Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: false })]
                         }
+                        // They were dropped.
+                        notify::Hook::Ask if b.rules.get().unknown => {
+                            let text = "I can\u{2019}t read rules.md, so I skip notifications and can\u{2019}t tell.".to_string();
+                            vec![NOut::Send(Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: false })]
+                        }
                         notify::Hook::Ask => {
                             let busy = b.busy();
                             b.notify.ask(now, busy)
@@ -3300,8 +3305,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             Incoming::Screen(mut sc) => {
                                 sc.front_app = sc.front_app.map(|a| b.rules.get().name_of(&a, &sc.names));
                                 eprintln!("robind: screen {} image={} elements={} error={}", sc.id, sc.image_b64.as_ref().map_or(0, String::len), sc.elements.len(), sc.error.is_some());
-                                // G2: a conversation on screen is remembered by name only (never an ignored app).
-                                let ignored = sc.front_app.as_deref().is_some_and(|a| b.rules.get().ignores_app(a));
+                                // G2: a conversation on screen is remembered by name only (never an ignored app, and
+                                // nobody while it is unknown which apps those are).
+                                let rules = b.rules.get();
+                                let ignored = rules.unknown || sc.front_app.as_deref().is_some_and(|a| rules.ignores_app(a));
                                 if let (Some(c), Some(seen), false) = (b.contacts.as_mut(), contacts::from_screen(&sc), ignored) {
                                     let n = c.len();
                                     if let Err(e) = c.record(now, &seen) {

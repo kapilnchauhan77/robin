@@ -142,7 +142,7 @@ FileState:
 | field | values |
 |---|---|
 | `state` | `ok`, `missing`, `unreadable` (no permission, a link to nothing, any read error), `not_text` (not UTF-8), `not_json` (settings and connectors only), `too_big` (settings only) |
-| `in_use` | `file`: this version. `older`: a version read earlier. `none`: nothing from the file. When `rules.md` or `settings.json` is there and can't be read, Robin then asks before every Hands step (rules) or saves no names (settings), and one card names the file. Robin never writes over it |
+| `in_use` | `file`: this version. `older`: a version read earlier. `none`: nothing from the file. When `rules.md` or `settings.json` is there and can't be read, Robin then saves no names (either file), and for `rules.md` also asks before every Hands step, drops notifications, writes no app switch to the timeline and reads no window unless the user asked, and one card names the file. Robin never writes over it |
 | `rev` | of the version in use: the first 16 characters of the lower-case hex SHA-256 of the file's bytes, `""` for none |
 
 robind uses an AI that is installed or signed in while it runs without a restart. With the window open it checks a newly installed one by itself.

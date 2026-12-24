@@ -983,6 +983,35 @@ mod home {
         assert_eq!((&m["settings"]["remember_people"]["value"], &m["people"]["state"]), (&true.into(), &"on".into()), "repaired");
     }
 
+    /// Any app may be one that the user told Robin to ignore.
+    #[test]
+    fn while_the_rules_cannot_be_read_no_app_is_read_unasked() {
+        let mut h = start(&[("Robin/rules.md/x", ""), ("Robin/settings.json", r#"{"ambient_help": true, "notification_summaries": true}"#)]);
+        let (s, home) = (&mut h.s, h.d.dir.join("Robin"));
+        let chat = |id: &str| serde_json::json!({"type":"screen","id":id,"front_app":"Slack","window_title":"Dana Holt (DM) - Acme - Slack"});
+        assert!(next(s, "card", 5000).unwrap()["text"].as_str().unwrap().contains("save no names, skip notifications"));
+        send(s, serde_json::json!({"type":"front_app","name":"Slack","bundle_id":null}));
+        send(s, transcript(1, "we could look at the new plan tomorrow", true, Some(now_ms() - 50.0)));
+        for title in ["Dana", "Mira"] {
+            send(s, serde_json::json!({"type":"notification","app":"Slack","title":title,"body":"hi","t":now_ms()}));
+        }
+        send(s, chat("x"));
+        // Ambient help looks every 5 s at most.
+        assert_eq!(next(s, "capture_screen", 7000), None);
+        assert_eq!(state(s, 1)["activity"]["app_switches"], 0);
+        assert!(!home.join("history/interactions.jsonl").exists(), "no name is saved");
+        let log = std::fs::read_to_string(&h.err).unwrap();
+        assert_eq!(log.matches("robind: notification (buffered 0)").count(), 2, "both dropped");
+        send(s, transcript(2, "Robin, what did I miss?", true, Some(now_ms() - 50.0)));
+        assert!(next(s, "card", 5000).unwrap()["text"].as_str().unwrap().contains("can\u{2019}t read rules.md"));
+
+        std::fs::remove_dir_all(home.join("rules.md")).unwrap();
+        write(&home.join("rules.md"), "## Ignore apps\n- Notes\n");
+        let look = next(s, "capture_screen", 10_000).expect("repaired: Slack is not on the list");
+        send(s, chat(look["id"].as_str().unwrap()));
+        file_when(&home.join("history/interactions.jsonl"), |t| t.contains("Dana Holt"));
+    }
+
     #[test]
     fn a_long_list_of_people_says_how_many_it_left_out() {
         let many: Vec<String> = (0..503).map(|i| format!("Person {i:03}")).collect();

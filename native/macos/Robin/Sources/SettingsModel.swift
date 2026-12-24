@@ -334,7 +334,7 @@ struct Headline: Equatable {
             if file.inUse == "older" {
                 return Headline(code: 4, title: "Robin can’t read rules.md", line: "The version from before still applies until Robin restarts.", button: show)
             }
-            return Headline(code: 3, title: "Robin can’t read rules.md", line: "Until you fix it, Robin asks before every step. Ignored apps and quiet hours don’t apply.", button: show)
+            return Headline(code: 3, title: "Robin can’t read rules.md", line: "Until you fix it, Robin asks before every step, saves no names, skips notifications and looks at apps only when you ask, ignored ones too. Quiet hours don’t apply.", button: show)
         }
         switch f.mic {
         case .notAsked:

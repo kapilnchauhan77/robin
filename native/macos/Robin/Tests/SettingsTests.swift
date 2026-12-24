@@ -460,7 +460,7 @@ extension Tests {
         f = facts(); f.stopped = true
         expect(f, 2, "Robin has stopped", "Nothing you say is acted on.", .restartRobin, "Restart Robin")
         expect(facts(rules { $0["file"] = broken("none") }), 3, "Robin can’t read rules.md",
-               "Until you fix it, Robin asks before every step. Ignored apps and quiet hours don’t apply.", .showRules, "Show rules.md")
+               "Until you fix it, Robin asks before every step, saves no names, skips notifications and looks at apps only when you ask, ignored ones too. Quiet hours don’t apply.", .showRules, "Show rules.md")
         expect(facts(rules { $0["file"] = broken("older") }), 4, "Robin can’t read rules.md",
                "The version from before still applies until Robin restarts.", .showRules, "Show rules.md")
         f = facts(); f.mic = .notAsked

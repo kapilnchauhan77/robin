@@ -72,3 +72,23 @@ ts	id	event	commit	hash	note	result
 2026-12-24T19:19:23Z	settings-values	sync	78b671a	e3f504f355215df2	Read the diff: the model variables are read with the settings, and an AI set in the environment wins over the picks. The checks of values are as before	holds
 2026-12-24T19:19:24Z	new-messages-answered	sync	78b671a	5923913ea8e3e7bc	Read the diff of main.rs: only the wiring of the models changed, not the reading or answering of messages	holds
 2026-12-24T19:23:49Z	codex-no-tools	mutate	78b671a	ee3865efdced8faa	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/codex-no-tools.txt	killed 1 of 1
+2026-12-24T21:59:11Z	failed-model-card	add	ca8bea2	0b9879249bf9988c	When the only model of a question or a task fails for a reason that asking again does not fix, it ends at once with a card that says why, nothing reaches another AI before the user's click, the click runs that one request on the AI it names, and the record names the AI that was asked	unchecked
+2026-12-24T21:59:13Z	drawing-models	amend	ca8bea2	c2e6932b67d8e6fd	was {"property":"Another model for the drawing replaces only a warm session that is on another model, a running drawing keeps its session, and a model at its limit hands over only to an AI in its chain","covers":"crates/robind/src/diagram/mod.rs,crates/robind/src/diagram/session.rs","command":"CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- diagram::tests::the_next_drawing diagram::tests::a_drawing_picked diagram::tests::a_picked_drawing diagram::tests::codex_refusing","level":"sampled"} evidence: A drawing that only Codex can draw used to end on one crash or one slow first text	unchecked
+2026-12-24T22:11:17Z	model-order	mutate	0faf2a1	627499f8de381e2d	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/model-order.txt	killed 4 of 4
+2026-12-24T22:16:54Z	drawing-models	mutate	0faf2a1	c2e6932b67d8e6fd	killed 5, survived 0, invalid 0. 5 planted. Report in verify/mutation/drawing-models.txt	killed 5 of 5
+2026-12-24T22:16:56Z	failed-model-card	run	0faf2a1	0b9879249bf9988c	exit 0, 40.4 s	holds
+2026-12-24T22:17:38Z	model-order	run	0faf2a1	627499f8de381e2d	exit 0, 58.8 s	holds
+2026-12-24T22:18:38Z	drawing-models	run	0faf2a1	c2e6932b67d8e6fd	exit 0, 18.3 s	holds
+2026-12-24T22:18:57Z	live-models	run	0faf2a1	e1d2980c8894fc8f	exit 0, 3.6 s	holds
+2026-12-24T22:19:02Z	codex-no-tools	run	0faf2a1	d407643fef2718b6	exit 0, 0.3 s	holds
+2026-12-24T22:19:03Z	codex-lifecycle	run	0faf2a1	d407643fef2718b6	exit 0, 4.7 s	holds
+2026-12-24T22:19:09Z	wire-contracts	run	0faf2a1	d75807eced60d91e	exit 0, 0.4 s	holds
+2026-12-24T22:19:11Z	new-messages-answered	run	0faf2a1	8f0401c9a0f56251	exit 0, 1.1 s	holds
+2026-12-24T22:19:24Z	model-order	sync	0faf2a1	627499f8de381e2d	Added the reported source of a renamed pick, the models a card offers, and the two sentences for a missing Codex and an unknown AI. The order of the settings did not change.	holds
+2026-12-24T22:19:25Z	live-models	sync	0faf2a1	e1d2980c8894fc8f	Added the card about a failed model beside it. Which model the next request asks did not change.	holds
+2026-12-24T22:19:26Z	codex-no-tools	sync	0faf2a1	d407643fef2718b6	Added only retry_in and two behaviours of the fake server.	holds
+2026-12-24T22:19:28Z	codex-lifecycle	sync	0faf2a1	d407643fef2718b6	retry_in only reads the wait. Starts, pauses and the backoff did not change.	holds
+2026-12-24T22:19:29Z	wire-contracts	sync	0faf2a1	d75807eced60d91e	look.rs has four more error texts and asking(). No message changed.	holds
+2026-12-24T22:19:33Z	new-messages-answered	sync	0faf2a1	8f0401c9a0f56251	Typed words reach the engine as before. The changes are in the arms for failed models.	holds
+2026-12-24T22:33:02Z	failed-model-card	mutate	0faf2a1	0b9879249bf9988c	killed 6, survived 1, invalid 0. 7 planted. Report in verify/mutation/failed-model-card.txt	killed 6 of 7
+2026-12-24T22:48:23Z	failed-model-card	mutate	0faf2a1	0b9879249bf9988c	killed 7, survived 0, invalid 0. 7 planted. Report in verify/mutation/failed-model-card.txt	killed 7 of 7

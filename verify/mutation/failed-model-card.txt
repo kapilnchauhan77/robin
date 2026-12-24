@@ -1,0 +1,22 @@
+$ CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --test smoke -- a_question_goes_to_claude a_task_for_a_missing_codex a_task_on_a_model_that_is_gone an_answer_after_a_fallback
+mutate failed-model-card
+files crates/robind/src/look.rs, crates/robind/src/main.rs
+planted 7 edits from the list you wrote.
+killed    7. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     7 of 7 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    crates/robind/src/look.rs:63  edit: a task asks a model that is gone again and again. exit 101
+  killed    crates/robind/src/main.rs:2656  edit: an answer after a fallback is recorded with the other AI. exit 101
+  killed    crates/robind/src/main.rs:565  edit: the click asks the same AI again. exit 101
+  killed    crates/robind/src/main.rs:547  edit: Cancel sends the screen to the other AI. exit 101
+  killed    crates/robind/src/main.rs:2975  edit: a failed question shows no button. exit 101
+  killed    crates/robind/src/main.rs:2983  edit: a failed task shows no button. exit 101
+  killed    crates/robind/src/main.rs:542  edit: Return sends the screen to another company. exit 101

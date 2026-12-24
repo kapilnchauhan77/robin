@@ -2766,6 +2766,11 @@ mod tests {
             ("so I think that was everything and you can stop drawing now because we have to go on with the budget Robin", true),
             ("Robin I think that was everything for the day from my side and from the side of the team in the north so you can stop drawing now because we have to go on with the budget", true),
             ("so I think that was not everything and please do not stop drawing now because we have to go on with the budget Robin", false),
+            // A "not" that says why it ends does not take the end back.
+            ("I would say we stop drawing here we do not need more boxes Robin", true),
+            ("that was all Robin finish the diagram I won't add anything else", true),
+            ("so that was the last part of the shop for today and we can stop drawing now we do not need any more boxes Robin", true),
+            ("please do not stop drawing here we need more boxes Robin", false),
         ] {
             for turn_runs in [false, true] {
                 let r = said_slowly(said, turn_runs);

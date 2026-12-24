@@ -1080,6 +1080,15 @@ fn button(s: &mut UnixStream) -> (serde_json::Value, String, String) {
     (m["id"].clone(), m["text"].as_str().unwrap().into(), m["yes"].as_str().unwrap().into())
 }
 
+/// For 1.5 s Robin asks for no picture of the screen: no question starts.
+fn no_screen(s: &mut UnixStream) {
+    let end = Instant::now() + Duration::from_millis(1500);
+    while let Some(left) = end.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
+        let Some(m) = recv(s, left) else { return };
+        assert_ne!(m["type"], "capture_screen", "a question started");
+    }
+}
+
 /// The records of this kind in the audit file: whether it went well or how it ended, and who was asked.
 fn asked(d: &Daemon, kind: &str) -> Vec<String> {
     let records = std::fs::read_to_string(d.dir.join("audit.jsonl")).unwrap_or_default();
@@ -1100,7 +1109,7 @@ fn a_question_goes_to_claude_after_the_click_and_only_this_one() {
     assert_eq!(says(&card), limit);
     // "Robin, yes" is no click.
     send(&mut s, transcript(2, "Yes.", true, Some(now_ms() - 50.0)));
-    std::thread::sleep(Duration::from_millis(1500));
+    no_screen(&mut s);
     assert_eq!(told(&d, "turn look"), [""; 0], "nothing reached Claude before the click");
 
     send(&mut s, serde_json::json!({"type":"choice","id":card.0,"ok":true}));
@@ -1116,7 +1125,7 @@ fn a_question_goes_to_claude_after_the_click_and_only_this_one() {
     assert_eq!(says(&card), limit);
     send(&mut s, serde_json::json!({"type":"choice","id":card.0,"ok":false,"why":"click"}));
     send(&mut s, serde_json::json!({"type":"choice","id":card.0,"ok":true}));
-    std::thread::sleep(Duration::from_millis(1500));
+    no_screen(&mut s);
     assert_eq!(told(&d, "turn look").len(), 1);
     until_true("three records", || asked(&d, "look").len() >= 3);
     assert_eq!(asked(&d, "look"), ["false codex", "true claude", "false codex"]);

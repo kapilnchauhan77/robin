@@ -1,0 +1,31 @@
+$ python3 -B scripts/test_compare.py
+mutate bench-verdicts
+files scripts/compare.py
+planted 16 edits from the list you wrote.
+killed    16. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     16 of 16 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    scripts/compare.py:45  edit: a win when only part of the interval is below 0. exit 1
+  killed    scripts/compare.py:47  edit: half a second slower is no worse. exit 1
+  killed    scripts/compare.py:49  edit: a loss is not said. exit 1
+  killed    scripts/compare.py:80  edit: the time of a wrong turn counts. exit 1
+  killed    scripts/compare.py:94  edit: instant against a model. exit 1
+  killed    scripts/compare.py:102  edit: records that do not count get a verdict. exit 1
+  killed    scripts/compare.py:104  edit: one round is enough. exit 1
+  killed    scripts/compare.py:26  edit: one task round is enough. exit 1
+  killed    scripts/compare.py:27  edit: a slower release passes. exit 1
+  killed    scripts/compare.py:146  edit: another path counts as slower. exit 1
+  killed    scripts/compare.py:153  edit: the same app always goes first. exit 1
+  killed    scripts/compare.py:158  edit: the session around it leaks in. exit 1
+  killed    scripts/compare.py:33  edit: one value too high. exit 1
+  killed    scripts/compare.py:242  edit: --against never fails. exit 1
+  killed    scripts/compare.py:212  edit: a failed runner is not reported. exit 1
+  killed    scripts/compare.py:91  edit: a missed change wins. exit 1

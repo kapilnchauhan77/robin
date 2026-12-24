@@ -1,0 +1,27 @@
+# made by 100x verify mutate
+# command: cargo test -q -p robind --lib --test hands_tools -- hands_eval:: look_ plan_
+# defect: crates/robind/src/hands_eval.rs:169 edit: look shows a password
+# exit: 101
+# digest: daaaa5282776f6a8
+FAIL  hands-eval-look-plan. a planted defect made the check fail at crates/robind/src/hands_eval.rs:169: edit: look shows a password (exit 101)
+running 13 tests
+....... 7/13
+hands_eval::tests::look_lists_what_robin_sees_and_no_password --- FAILED
+.....
+failures:
+
+---- hands_eval::tests::look_lists_what_robin_sees_and_no_password stdout ----
+
+thread 'hands_eval::tests::look_lists_what_robin_sees_and_no_password' (84026270) panicked at crates/robind/src/hands_eval.rs:311:9:
+assertion `left == right` failed
+  left: "Mail  New message  5 elements\ne1 AXTextField \"Subject\" [100,80,600,30] value=\"Friday\" focused\ne2 AXSecureTextField \"Password\" [100,120,600,30] value=\"hunter2\" password\ne3 AXButton \"Send\" [20,40,80,30]\ne4 AXButton \"Bold\" [200,40,30,30] off\ne5 AXButton \"Attach\" [300,40,60,30]\n"
+ right: "Mail  New message  5 elements\ne1 AXTextField \"Subject\" [100,80,600,30] value=\"Friday\" focused\ne2 AXSecureTextField \"Password\" [100,120,600,30] password\ne3 AXButton \"Send\" [20,40,80,30]\ne4 AXButton \"Bold\" [200,40,30,30] off\ne5 AXButton \"Attach\" [300,40,60,30]\n"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hands_eval::tests::look_lists_what_robin_sees_and_no_password
+
+test result: FAILED. 12 passed; 1 failed; 0 ignored; 0 measured; 994 filtered out; finished in 0.35s
+
+error: test failed, to rerun pass `-p robind --lib`

@@ -12,3 +12,30 @@ ts	id	event	commit	hash	note	result
 2026-12-20T12:17:24Z	brain-fallback	run	622e36e	54d9cfa2e12ac683	exit 0, 0.5 s	holds
 2026-12-20T12:17:38Z	codex-no-tools	sync	622e36e	470183b01e8c996d	Read codex.rs and brain.rs after the recycle change and the test fix; the check is green and failed on a seeded defect	holds
 2026-12-20T12:17:40Z	brain-fallback	sync	622e36e	54d9cfa2e12ac683	Read codex.rs and brain.rs after the recycle change and the test fix; the check is green and failed on a seeded defect	holds
+2026-12-24T09:26:46Z	bench-verdicts	add	e84b2c4	31c4d9e4ebcc507f	compare.py gives Win only when the whole 95% interval of Robin's p50 minus the other's is below 0 on the same kind of path, never from records that are not valid, too few or wrong, and ends with 1 when a p50 of Robin is more than 10% worse than before	unchecked
+2026-12-24T09:26:46Z	bench-judge	add	e84b2c4	0f5fcd7cf10fb01d	A run asked to count is refused at load 5 or more or when the load is unknown, and a command of a bench task is right only when the made-up app does what the goal needs on the screen the model saw	unchecked
+2026-12-24T09:26:47Z	bench-records	add	e84b2c4	c7351bf6f45dd231	A record of hands-bench holds numbers, case ids and fixed codes, never a goal, a label or an answer, and a whole task counts only with the right end and no wrong command	unchecked
+2026-12-24T09:26:47Z	hands-eval-look-plan	add	e84b2c4	c401c5b6334a21d1	hands-eval look never prints a password's value, plan prints the daemon's own verdict on the model's step and sends nothing to an app, both refuse when the output is not a terminal, and every shipped task is well formed	unchecked
+2026-12-24T09:26:47Z	bench-verdicts	run	e84b2c4	31c4d9e4ebcc507f	exit 0, 1.2 s	holds
+2026-12-24T09:27:08Z	bench-verdicts	mutate	e84b2c4	31c4d9e4ebcc507f	killed 13, survived 3, invalid 0. 16 planted. Report in verify/mutation/bench-verdicts.txt	killed 13 of 16
+2026-12-24T09:27:44Z	bench-verdicts	mutate	e84b2c4	31c4d9e4ebcc507f	killed 16, survived 0, invalid 0. 16 planted. Report in verify/mutation/bench-verdicts.txt	killed 16 of 16
+2026-12-24T09:37:35Z	bench-judge	run	e84b2c4	0f5fcd7cf10fb01d	exit 101, 0.2 s	broken
+2026-12-24T09:37:36Z	bench-records	run	e84b2c4	5147b99a35e43343	exit 101, 0.2 s	broken
+2026-12-24T09:37:37Z	hands-eval-look-plan	run	e84b2c4	c401c5b6334a21d1	exit 101, 0.2 s	broken
+2026-12-24T10:31:55Z	bench-judge	run	e84b2c4	0f5fcd7cf10fb01d	exit 0, 244.2 s	holds
+2026-12-24T11:00:34Z	bench-judge	mutate	e84b2c4	0f5fcd7cf10fb01d	killed 9, survived 0, invalid 0. 9 planted. Report in verify/mutation/bench-judge.txt	killed 9 of 9
+2026-12-24T11:00:36Z	bench-records	run	e84b2c4	5147b99a35e43343	exit 0, 46.5 s	holds
+2026-12-24T11:02:30Z	bench-records	mutate	95555cc	5147b99a35e43343	killed 2, survived 1, invalid 0. 3 planted. Report in verify/mutation/bench-records.txt	killed 2 of 3
+2026-12-24T11:02:32Z	hands-eval-look-plan	run	95555cc	c401c5b6334a21d1	exit 0, 1.6 s	holds
+2026-12-24T11:13:23Z	hands-eval-look-plan	mutate	95555cc	c401c5b6334a21d1	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/hands-eval-look-plan.txt	killed 3 of 3
+2026-12-24T11:14:10Z	bench-verdicts	run	95555cc	80f992e433b0af22	exit 0, 9.1 s	holds
+2026-12-24T11:14:25Z	bench-records	sync	95555cc	5147b99a35e43343	read: only how a claude result line is recognised changed, no new field in a record	holds
+2026-12-24T11:15:04Z	bench-verdicts	sync	95555cc	80f992e433b0af22	both runners get the same claude path, tested; verdict rules unchanged	holds
+2026-12-24T11:15:10Z	waived-evals-hands-bench-draw-swift	waive	95555cc		draws the made-up screen as a picture: layout only, checked by eye	waived
+2026-12-24T11:15:16Z	waived-scripts-test-compare-py	waive	95555cc		tests of compare.py	waived
+2026-12-24T11:15:23Z	waived-crates-robind-src-lib-rs	waive	95555cc		a list of modules	waived
+2026-12-24T12:20:59Z	bench-judge	run	ef31aa1	41c76ca3c7a2e00d	timed out after 600 s, 600.2 s	broken
+2026-12-24T12:39:22Z	bench-records	mutate	ef31aa1	5147b99a35e43343	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/bench-records.txt	killed 3 of 3
+2026-12-24T12:49:53Z	bench-judge	run	ef31aa1	41c76ca3c7a2e00d	timed out after 600 s, 600.3 s	broken
+2026-12-24T13:21:24Z	bench-judge	run	ef31aa1	41c76ca3c7a2e00d	exit 0, 65.6 s	holds
+2026-12-24T13:22:31Z	bench-judge	sync	ef31aa1	41c76ca3c7a2e00d	read: a clippy form in settle, same values	holds

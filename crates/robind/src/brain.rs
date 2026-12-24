@@ -230,10 +230,12 @@ impl Step {
 #[derive(Clone, Default)]
 pub struct Ais(Rc<AisInner>);
 
+/// An AI, and a number that changes when another program takes its place.
+type Program = (Rc<dyn Backend>, u32);
+
 #[derive(Default)]
 struct AisInner {
-    /// With a number that changes when another program takes the AI's place.
-    backends: RefCell<BTreeMap<&'static str, (Rc<dyn Backend>, u32)>>,
+    backends: RefCell<BTreeMap<&'static str, Program>>,
     /// Where `claude` was found last (None: never looked), and which `codex` runs.
     claude_at: RefCell<Option<Option<PathBuf>>>,
     codex_at: RefCell<Option<PathBuf>>,
@@ -1185,7 +1187,7 @@ mod tests {
     #[tokio::test]
     async fn a_step_that_names_a_model_and_an_effort_wins_over_the_caller() {
         let claude = fake("claude", false, 0);
-        let b = brain(&[claude.clone()]).with_chain(vec![Step::new("claude", "opus", "high")]);
+        let b = brain(&[claude.clone() as Rc<dyn Backend>]).with_chain(vec![Step::new("claude", "opus", "high")]);
         b.open("haiku", "sys", "low", None).await.unwrap();
         assert_eq!(*claude.asked.borrow(), [("opus".to_string(), "high".to_string())]);
         assert_eq!(b.active("haiku"), ("claude", "opus".into()));
@@ -1201,7 +1203,7 @@ mod tests {
         assert_eq!(b.open("haiku", "sys", "low", None).await.err().unwrap(), "codex_signed_out");
         assert_eq!(claude.opened.get(), 0, "nothing went to the company the user did not pick");
         // This robind does not have the AI at all.
-        let gone = brain(&[claude.clone()]).with_chain(vec![Step::new("codex", "sol", "")]);
+        let gone = brain(&[claude.clone() as Rc<dyn Backend>]).with_chain(vec![Step::new("codex", "sol", "")]);
         assert!(!gone.available());
         assert_eq!(gone.open("haiku", "sys", "low", None).await.err().unwrap(), "codex_missing");
         assert_eq!(claude.opened.get(), 0);
@@ -1454,7 +1456,7 @@ while read l; do say new; echo '{"type":"result","result":"new"}'; done
                 let (p, claude, codex) = warm_pool().await;
                 p.set_chain(vec![Step::new("claude", "haiku", ""), Step::new("codex", "", "")], 1.0);
                 p.set_chain(vec![Step::new("claude", "haiku", "")], 2.0);
-                assert_eq!(p.ready_or_warming(), 2);
+                warmed(&p).await;
                 assert_eq!(claude.opened.get(), 2, "nothing was opened again");
                 // The kept spare follows the new chain: no other AI after the pick.
                 claude.fail_turns.set(1);

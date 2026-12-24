@@ -784,8 +784,8 @@ impl Guides {
             .map(|(_, e)| e.frame);
         if let Some(f) = found {
             self.next += 1;
-            let mark = Mark { kind: MarkKind::Rect, x: f.x, y: f.y, w: f.w, h: f.h, text: None };
-            out.push(Out::Send(Outgoing::Ink { id: format!("gi{}", self.next), marks: vec![mark], ttl_ms: DWELL_MAX_MS as u64 + 2000 }));
+            let mark = Mark::new(MarkKind::Rect, f, None);
+            out.push(Out::Send(Outgoing::Ink { id: format!("gi{}", self.next), marks: vec![mark], ttl_ms: DWELL_MAX_MS as u64 + 2000, add: false }));
         }
         let dwell = s.say.as_ref().map_or(DWELL_MIN_MS, |t| (DWELL_MIN_MS + 40.0 * t.chars().count() as f64).min(DWELL_MAX_MS));
         r.phase = Phase::Showing { until: now + dwell };
@@ -1343,7 +1343,7 @@ mod tests {
         let hook = o.into_iter().find_map(|x| if let Out::Hands(h) = x { Some(h) } else { None }).unwrap();
         let mut h = Hands::new(crate::apps::AppIndex::from_entries(vec![]));
         let o = h.on_hook(0.0, &hook);
-        let cap = o.iter().find_map(|x| if let Out::Send(Outgoing::CaptureScreen { id, ax: true }) = x { Some(id.clone()) } else { None }).unwrap();
+        let cap = o.iter().find_map(|x| if let Out::Send(Outgoing::CaptureScreen { id, ax: true, .. }) = x { Some(id.clone()) } else { None }).unwrap();
         let send = Element { id: "e1".into(), role: "AXButton".into(), label: "Send".into(), frame: Rect { x: 110.0, y: 10.0, w: 60.0, h: 20.0 }, enabled: true, ..Default::default() };
         let sc = Screen {
             id: cap, image_b64: Some("QUJD".into()), width: 1280.0, height: 800.0, display: Some(Rect { x: 100.0, y: 0.0, w: 640.0, h: 400.0 }),

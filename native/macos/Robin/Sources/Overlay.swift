@@ -1,13 +1,13 @@
 import AppKit
 import Carbon.HIToolbox
 
-private func rgb(_ v: UInt32, _ a: CGFloat = 1) -> NSColor {
+func rgb(_ v: UInt32, _ a: CGFloat = 1) -> NSColor {
     NSColor(srgbRed: CGFloat(v >> 16 & 255) / 255, green: CGFloat(v >> 8 & 255) / 255, blue: CGFloat(v & 255) / 255, alpha: a)
 }
 
-private let crimson = rgb(0xD7263D)
-private let gold = rgb(0xE9B949)
-private let glass = NSColor(srgbRed: 0.08, green: 0.09, blue: 0.10, alpha: 0.86)
+let crimson = rgb(0xD7263D)
+let gold = rgb(0xE9B949)
+let glass = NSColor(srgbRed: 0.08, green: 0.09, blue: 0.10, alpha: 0.86)
 
 /// Test mode only (--audio-file or --screen-image) with ROBIN_PANEL_CAPTURABLE=1: panels may be captured.
 nonisolated func panelSharing() -> NSWindow.SharingType {
@@ -16,7 +16,7 @@ nonisolated func panelSharing() -> NSWindow.SharingType {
     return (test && ProcessInfo.processInfo.environment["ROBIN_PANEL_CAPTURABLE"] == "1") ? .readOnly : .none
 }
 
-@MainActor private func makePanel(_ frame: NSRect, level: NSWindow.Level) -> NSPanel {
+@MainActor func makePanel(_ frame: NSRect, level: NSWindow.Level) -> NSPanel {
     let p = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     p.level = level
     p.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
@@ -31,7 +31,7 @@ nonisolated func panelSharing() -> NSWindow.SharingType {
 }
 
 /// Esc while ink or the answer card is up. A hot key registered only while one is visible: Esc is never taken otherwise,
-/// and no keyboard monitoring (Input Monitoring) is needed.
+/// and no keyboard monitoring (Input Monitoring) is needed. Not final: the tests' key takes no key from the Mac they run on.
 @MainActor
 class EscKey {
     nonisolated(unsafe) private static var target: EscKey?
@@ -114,21 +114,26 @@ struct GrowingAnswer {
     }
 }
 
-/// Robin's ink: one transparent, click-through, non-activating panel per display, above normal windows.
-/// Marks arrive in Quartz points (global, top-left origin).
+/// The card with buttons, as the answer card and Esc see it.
 @MainActor
-final class InkOverlay {
-    private var panels: [CGDirectDisplayID: NSPanel] = [:]
-    private var gen = 0
+protocol CardWithButtons: AnyObject {
+    var frame: NSRect? { get }
+    /// Enter and Esc answer the card that is up.
+    var takesKeys: Bool { get }
+    func isUp(_ id: String) -> Bool
+}
+
+/// The answer card, and the Esc key for that card and for the ink. Esc, `clear_ink` and a new robind close both.
+@MainActor
+final class AnswerOverlay {
+    let ink: Ink
     private let esc: EscKey
     private let card: Card
     /// Esc keys of Robin's own that are on their way to an app.
     private var ownEsc = 0
     private var answer = GrowingAnswer()
-    private var inkUp = false
-    private var inkId = ""
-    /// The card with buttons: this overlay's card keeps clear of it, and ink with its id goes when it goes.
-    weak var choice: ChoiceCard?
+    /// The answer card keeps clear of it, and ink with its id goes when it goes.
+    weak var choice: CardWithButtons?
     /// Esc went to the hot key, so no key monitor saw it.
     var onEsc: (() -> Void)?
     /// Esc closed this answer: nothing of it may be said any more.
@@ -140,39 +145,29 @@ final class InkOverlay {
         get { card.screen }
         set { card.screen = newValue }
     }
-    private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
-    var onShown: ((String, Int) -> Void)?
-    /// Called once all marks are drawn (for the docs snapshot in test mode).
+    /// Called once all marks are drawn or a card is up (for the docs snapshot in test mode).
     var afterDraw: (() -> Void)?
 
-    init(card: Card = Card(), esc: EscKey = EscKey()) {
+    /// The tests bring panels that never come on the screen, and a key of their own.
+    init(ink: Ink = Ink(), card: Card = Card(), esc: EscKey = EscKey()) {
+        self.ink = ink
         self.card = card
         self.esc = esc
         esc.onPress = { [weak self] in
             guard let self, self.ownEsc == 0 else { return }
             if !self.card.isShowing { self.answer.close() }
-            let closed = self.answer.closeByUser(ink: self.inkUp ? self.inkId : nil)
+            let closed = self.answer.closeByUser(ink: self.ink.isUp ? self.ink.id : nil)
             self.clear()
             closed.forEach { self.onAnswerClosed?($0) }
             self.onEsc?()
         }
         card.keepClear = { [weak self] in self?.choice?.frame }
         card.onVisibility = { [weak self] in self?.syncEsc() }
+        ink.onChange = { [weak self] in self?.syncEsc() }
+        ink.afterDraw = { [weak self] in self?.afterDraw?() }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.clear(); self?.panels.values.forEach { $0.orderOut(nil) }; self?.panels = [:] }
+            MainActor.assumeIsolated { self?.clear(); self?.ink.dropPanels() }
         }
-    }
-
-    private func panel(for s: NSScreen) -> NSPanel {
-        let id = Coords.displayID(s)
-        if let p = panels[id], p.frame == s.frame { return p }
-        panels[id]?.orderOut(nil)
-        let p = makePanel(s.frame, level: NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue - 1))
-        let v = NSView(frame: NSRect(origin: .zero, size: s.frame.size))
-        v.wantsLayer = true
-        p.contentView = v
-        panels[id] = p
-        return p
     }
 
     /// A new question: whatever is still being prepared for an older one is stale.
@@ -181,7 +176,7 @@ final class InkOverlay {
     /// Esc is registered while ink or the card is visible, but never while a choice card answers to Esc, nor for the
     /// ink of a choice card that leaves Esc to the user's app.
     private func syncEsc() {
-        let inkTakes = inkUp && choice?.isUp(inkId) != true
+        let inkTakes = ink.isUp && choice?.isUp(ink.id) != true
         if (inkTakes || card.isShowing) && choice?.takesKeys != true && ownEsc == 0 { esc.enable() } else { esc.disable() }
     }
 
@@ -197,49 +192,15 @@ final class InkOverlay {
 
     /// The choice card `id` went, by any route: so does the ink that came with it, and only that.
     func choiceGone(_ id: String) {
-        if inkUp && inkId == id { card.avoid = []; removeInk(animated: true) }
+        if ink.isUp && ink.id == id { card.avoid = []; ink.remove(animated: true) }
         syncEsc()
     }
 
-    func show(id: String, marks: [[String: Any]], snapped: Int, ttlMs: Double) {
-        removeInk(animated: false)
-        gen += 1
-        let g = gen
-        inkId = id
-        // Where the ink is (AppKit global points, with room for the stroke and a label): the card keeps clear of it.
-        card.avoid = marks.compactMap { m in
-            guard let x = m["x"] as? Double, let y = m["y"] as? Double else { return nil }
-            return Coords.toAppKit(CGRect(x: x, y: y, width: m["w"] as? Double ?? 0, height: m["h"] as? Double ?? 0)).insetBy(dx: -24, dy: -40)
-        }
+    /// Draws the marks, and moves the card off them.
+    func draw(id: String, marks: [[String: Any]], snapped: Int, ttlMs: Double, add: Bool = false) {
+        ink.show(id: id, marks: marks, snapped: snapped, ttlMs: ttlMs, add: add)
+        card.avoid = Ink.frames(marks)
         card.relayout()
-        for s in NSScreen.screens {
-            let rects = marks.compactMap { m -> (String, CGRect, String?)? in
-                guard let k = m["kind"] as? String, let x = m["x"] as? Double, let y = m["y"] as? Double else { return nil }
-                let r = Coords.toAppKit(CGRect(x: x, y: y, width: m["w"] as? Double ?? 0, height: m["h"] as? Double ?? 0))
-                guard s.frame.intersects(r.insetBy(dx: -2, dy: -2)) else { return nil }
-                return (k, r.offsetBy(dx: -s.frame.minX, dy: -s.frame.minY), m["text"] as? String)
-            }
-            if rects.isEmpty { continue }
-            let p = panel(for: s)
-            guard let root = p.contentView?.layer else { continue }
-            root.sublayers?.forEach { $0.removeFromSuperlayer() }
-            root.opacity = 1
-            for (i, (k, r, text)) in rects.enumerated() {
-                draw(kind: k, rect: r, text: text, in: root, bounds: CGRect(origin: .zero, size: s.frame.size), delay: Double(i) * 0.08)
-            }
-            p.orderFrontRegardless()
-            inkUp = true
-        }
-        syncEsc()
-        DispatchQueue.main.async { [weak self] in self?.onShown?(id, snapped) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
-            guard let self, self.gen == g else { return }
-            self.afterDraw?()
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + ttlMs / 1000) { [weak self] in
-            guard let self, self.gen == g else { return }
-            self.removeInk(animated: true)
-        }
     }
 
     /// `id`: the question that this card answers.
@@ -261,7 +222,7 @@ final class InkOverlay {
         requestGen += 1
         answer.close()
         card.avoid = []
-        removeInk(animated: true)
+        ink.remove(animated: true)
         card.hide()
     }
 
@@ -272,146 +233,6 @@ final class InkOverlay {
     }
 
     var cardPanel: NSPanel { card.panel }
-    var inkPanels: [NSPanel] { Array(panels.values) }
-
-    private func removeInk(animated: Bool) {
-        gen += 1
-        let g = gen
-        inkUp = false
-        syncEsc()
-        for p in panels.values {
-            guard let root = p.contentView?.layer, !(root.sublayers ?? []).isEmpty else { continue }
-            if animated && !reduceMotion {
-                CATransaction.begin()
-                CATransaction.setAnimationDuration(0.3)
-                CATransaction.setCompletionBlock { [weak self] in
-                    MainActor.assumeIsolated {
-                        guard let self, self.gen == g else { return }
-                        root.sublayers?.forEach { $0.removeFromSuperlayer() }
-                        p.orderOut(nil)
-                    }
-                }
-                root.opacity = 0
-                CATransaction.commit()
-            } else {
-                root.sublayers?.forEach { $0.removeFromSuperlayer() }
-                p.orderOut(nil)
-            }
-        }
-    }
-
-    // MARK: drawing
-
-    private func stroke(_ path: CGPath, in root: CALayer, delay: Double, width: CGFloat = 4) {
-        let l = CAShapeLayer()
-        l.path = path
-        l.fillColor = nil
-        l.strokeColor = crimson.cgColor
-        l.lineWidth = width
-        l.lineCap = .round
-        l.lineJoin = .round
-        l.shadowColor = crimson.cgColor
-        l.shadowOpacity = 0.85
-        l.shadowRadius = 7
-        l.shadowOffset = .zero
-        root.addSublayer(l)
-        guard !reduceMotion else { return }
-        let a = CABasicAnimation(keyPath: "strokeEnd")
-        a.fromValue = 0
-        a.toValue = 1
-        a.duration = 0.25
-        a.beginTime = CACurrentMediaTime() + delay
-        a.fillMode = .backwards
-        a.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        l.add(a, forKey: "draw")
-    }
-
-    private func draw(kind: String, rect r: CGRect, text: String?, in root: CALayer, bounds: CGRect, delay: Double) {
-        var anchor = r  // where a label goes
-        switch kind {
-        case "circle":
-            // A slightly loose hand-drawn loop around the element: overshoots its start a little.
-            let pad: CGFloat = 8
-            var e = r.insetBy(dx: -pad, dy: -pad)
-            if e.width < 36 { e = e.insetBy(dx: -(36 - e.width) / 2, dy: 0) }
-            if e.height < 30 { e = e.insetBy(dx: 0, dy: -(30 - e.height) / 2) }
-            let p = CGMutablePath()
-            let c = CGPoint(x: e.midX, y: e.midY)
-            let steps = 64
-            for i in 0...steps {
-                let t = Double(i) / Double(steps) * 2.15 * Double.pi + 2.4
-                let wobble = 1 + 0.035 * sin(Double(i) / Double(steps) * 6)
-                let pt = CGPoint(x: c.x + e.width / 2 * CGFloat(cos(t) * wobble), y: c.y + e.height / 2 * CGFloat(sin(t) * wobble))
-                if i == 0 { p.move(to: pt) } else { p.addLine(to: pt) }
-            }
-            stroke(p, in: root, delay: delay)
-            anchor = e
-        case "box":
-            let e = r.insetBy(dx: -6, dy: -6)
-            stroke(CGPath(roundedRect: e, cornerWidth: 8, cornerHeight: 8, transform: nil), in: root, delay: delay)
-            anchor = e
-        case "underline":
-            let p = CGMutablePath()
-            p.move(to: CGPoint(x: r.minX, y: r.minY - 4))
-            p.addLine(to: CGPoint(x: r.maxX, y: r.minY - 5))
-            stroke(p, in: root, delay: delay)
-        case "arrow":
-            // Comes in from the side with more room, toward the middle of the screen, and stops just short of the box.
-            let c = CGPoint(x: r.midX, y: r.midY)
-            var dx = bounds.midX - c.x, dy = bounds.midY - c.y
-            let len = max(1, (dx * dx + dy * dy).squareRoot())
-            dx /= len; dy /= len
-            let reach = max(r.width, r.height) / 2 + 10
-            let tip = CGPoint(x: c.x + dx * reach, y: c.y + dy * reach)
-            let tail = CGPoint(x: tip.x + dx * 110, y: tip.y + dy * 110)
-            let p = CGMutablePath()
-            p.move(to: tail)
-            p.addQuadCurve(to: tip, control: CGPoint(x: (tail.x + tip.x) / 2 - dy * 18, y: (tail.y + tip.y) / 2 + dx * 18))
-            let ang = atan2(-dy, -dx)
-            for s in [-0.5, 0.5] {
-                p.move(to: tip)
-                p.addLine(to: CGPoint(x: tip.x - 16 * cos(ang + s), y: tip.y - 16 * sin(ang + s)))
-            }
-            stroke(p, in: root, delay: delay)
-            anchor = CGRect(x: tail.x - 1, y: tail.y - 1, width: 2, height: 2)
-        default:  // label
-            break
-        }
-        if let t = text, !t.isEmpty { label(t, near: anchor, kind: kind, in: root, bounds: bounds, delay: delay + 0.2) }
-    }
-
-    private func label(_ text: String, near a: CGRect, kind: String, in root: CALayer, bounds: CGRect, delay: Double) {
-        let font = NSFont.systemFont(ofSize: 14, weight: .semibold)
-        let str = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: gold])
-        let size = str.size()
-        let w = ceil(size.width) + 20, h = ceil(size.height) + 10
-        var x = a.midX - w / 2
-        var y = a.maxY + 8  // above
-        if kind == "label" { y = a.minY }
-        if y + h > bounds.maxY - 4 { y = a.minY - h - 8 }  // no room above: below
-        x = min(max(x, bounds.minX + 6), bounds.maxX - w - 6)
-        y = min(max(y, bounds.minY + 6), bounds.maxY - h - 6)
-        let bg = CALayer()
-        bg.frame = CGRect(x: x, y: y, width: w, height: h)
-        bg.backgroundColor = glass.cgColor
-        bg.cornerRadius = h / 2
-        bg.borderWidth = 1
-        bg.borderColor = gold.withAlphaComponent(0.35).cgColor
-        let tl = CATextLayer()
-        tl.string = str
-        tl.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
-        tl.frame = CGRect(x: 10, y: (h - ceil(size.height)) / 2, width: ceil(size.width) + 2, height: ceil(size.height))
-        bg.addSublayer(tl)
-        root.addSublayer(bg)
-        guard !reduceMotion else { return }
-        let f = CABasicAnimation(keyPath: "opacity")
-        f.fromValue = 0
-        f.toValue = 1
-        f.duration = 0.15
-        f.beginTime = CACurrentMediaTime() + delay
-        f.fillMode = .backwards
-        bg.add(f, forKey: "in")
-    }
 }
 
 /// The answer text, on dark glass under the presence mark: at most 3 lines, fades with the ink.
@@ -654,12 +475,15 @@ extension NSWindow {
 /// still does.
 struct ChoiceKeys {
     enum Use { case yes, no, none }
+    init(clickOnly: Bool = false) { self.clickOnly = clickOnly }
     private var typed = false
+    /// The card asks for a click: Return says nothing. Esc still says no.
+    var clickOnly = false
 
     /// `plain`: without Cmd, Ctrl or Option. `age`: seconds since the card appeared.
     mutating func press(_ code: UInt16, plain: Bool, repeated: Bool, age: TimeInterval) -> Use {
         switch code {
-        case 36, 76: return plain && !repeated && !typed && age > 1 ? .yes : .none
+        case 36, 76: return plain && !repeated && !typed && !clickOnly && age > 1 ? .yes : .none
         case 53: return plain && !repeated && age > 0.25 ? .no : .none
         default: typed = true; return .none
         }
@@ -673,7 +497,7 @@ struct ChoiceKeys {
 /// With `options` (a task's question, at most 4) each option is a button answered with `choice{ok:true, option}`.
 /// With `input` (a lesson's question, docs/TEACH.md) a text field above the buttons: Return sends `choice{ok:true, text}`.
 @MainActor
-final class ChoiceCard {
+final class ChoiceCard: CardWithButtons {
     private let daemon: Daemon
     private let card = Card()
     private var yesPanel: NSPanel?
@@ -714,8 +538,8 @@ final class ChoiceCard {
     }
 
     /// `keys: false` (an unasked ambient card): only a click answers it, so Enter and Esc stay with the user's app.
-    /// An empty `yes` shows the `no` button only, and Enter does not answer it.
-    func show(id: String, text: String, yes: String, no: String, ttlMs: Double, keys: Bool = true, options: [String] = [], input: Bool = false) {
+    /// An empty `yes` shows the `no` button only, and Enter does not answer it. `clickOnly`: Enter does not either, Esc does.
+    func show(id: String, text: String, yes: String, no: String, ttlMs: Double, keys: Bool = true, clickOnly: Bool = false, options: [String] = [], input: Bool = false) {
         if let old = currentId { answer(old, false, why: "replaced") }
         gen += 1
         let g = gen
@@ -750,7 +574,7 @@ final class ChoiceCard {
             NSAnimationContext.runAnimationGroup { c in c.duration = 0.18; p.animator().alphaValue = 1 }
         }
         shownAt = Date()
-        self.keys = ChoiceKeys()
+        self.keys = ChoiceKeys(clickOnly: clickOnly)
         if keys { installKeys() } else { removeKeys() }
         log("choice card \(id) shown chars=\(text.count) ttl=\(Int(ttlMs))ms")
         DispatchQueue.main.asyncAfter(deadline: .now() + ttlMs / 1000) { [weak self] in

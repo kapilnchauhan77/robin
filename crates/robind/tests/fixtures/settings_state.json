@@ -9,7 +9,26 @@
     "voice": { "value": null, "source": "default", "problem": null },
     "ambient_help": { "value": false, "source": "default", "problem": "type" },
     "notification_summaries": { "value": true, "source": "file", "problem": null },
-    "remember_people": { "value": true, "source": "default", "problem": null }
+    "remember_people": { "value": true, "source": "default", "problem": null },
+    "model_fallback": { "value": false, "source": "default", "problem": null },
+    "effort": { "value": "auto", "source": "default", "problem": null },
+    "claude_path": { "value": null, "source": "default", "problem": null },
+    "codex_path": { "value": null, "source": "default", "problem": null },
+    "providers": { "value": {"custom": {"base_url": "https://llm.example.com/v1", "model": "org/model", "images": "auto"}}, "source": "file", "problem": null },
+    "speech_pause_ms": { "value": 900, "source": "file", "problem": null },
+    "max_steps": { "value": 40, "source": "default", "problem": null },
+    "take_over": { "value": "wait", "source": "default", "problem": null },
+    "instant_commands": { "value": true, "source": "default", "problem": null },
+    "screenshots": { "value": "auto", "source": "default", "problem": null },
+    "screenshot_width": { "value": 1280, "source": "default", "problem": null },
+    "pointer_speed": { "value": "instant", "source": "default", "problem": null },
+    "keep_drawings": { "value": false, "source": "default", "problem": null },
+    "shortcut": { "value": "ctrl+alt+space", "source": "default", "problem": null },
+    "talk_key": { "value": "", "source": "default", "problem": "value" },
+    "dot_channel": { "value": "link", "source": "default", "problem": null },
+    "dot_address": { "value": null, "source": "default", "problem": null },
+    "dot_from": { "value": null, "source": "default", "problem": null },
+    "dot_confirmed": { "value": null, "source": "default", "problem": null }
   },
   "restart_needed": ["connectors"],
   "lessons_silent": false,
@@ -18,6 +37,20 @@
     "codex": { "state": "limit" },
     "claude": { "state": "ready" }
   },
+  "models": {
+    "hands": { "value": "claude/sonnet", "source": "file", "problem": null, "active": "claude/sonnet" },
+    "answers": { "value": null, "source": "default", "problem": null, "active": "codex/gpt-6.1-terra" },
+    "drawing": { "value": null, "source": "default", "problem": "value", "active": null }
+  },
+  "choices": [
+    { "value": null, "name": "Automatic", "note": "Haiku, then Sonnet when it gets hard", "group": "", "ready": true, "why": null, "roles": ["hands", "answers", "drawing"] },
+    { "value": "claude/opus", "name": "Opus", "note": "Best for hard tasks, slowest", "group": "Claude", "ready": false, "why": "signed_out", "roles": ["hands", "answers"] },
+    { "value": "openai/gpt", "name": "GPT", "note": "", "group": "OpenAI", "ready": false, "why": "no_key", "roles": ["hands"] }
+  ],
+  "providers": [
+    { "id": "gemini", "state": "ready", "has_key": true, "origin": "https://generativelanguage.googleapis.com", "approved": true, "where": "internet", "tested": false },
+    { "id": "custom", "state": "not_approved", "has_key": false, "origin": null, "approved": false, "where": null, "tested": false }
+  ],
   "connectors": {
     "state": "ok",
     "skipped": 1,

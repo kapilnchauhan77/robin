@@ -1578,7 +1578,7 @@ impl Teach {
         }
         let id = format!("{}.c{}", l.id, l.turns);
         l.step = Step::Capturing { id: id.clone(), until: now + CAPTURE_WAIT_MS, event };
-        out.push(TOut::Send(Outgoing::CaptureScreen { id, ax: true }));
+        out.push(TOut::Send(Outgoing::CaptureScreen { id, ax: true, look: Default::default() }));
         presence(out, PresenceState::Acting, "Thinking\u{2026}");
     }
 
@@ -1819,7 +1819,7 @@ impl Teach {
             card(out, said.clone());
         }
         if !marks.is_empty() {
-            out.push(TOut::Send(Outgoing::Ink { id: format!("{}.i{}", l.id, l.turns), marks: marks.clone(), ttl_ms: CARD_TTL_MS }));
+            out.push(TOut::Send(Outgoing::Ink { id: format!("{}.i{}", l.id, l.turns), marks: marks.clone(), ttl_ms: CARD_TTL_MS, add: false }));
         }
         if !t.board.is_empty() && !l.board_off {
             l.board_used = true;
@@ -2139,10 +2139,10 @@ fn resolve_marks(g: &Geo, raw: &[RawMark]) -> Vec<Mark> {
         let y = t.y.clamp(d.y, d.y + d.h);
         let t = Rect { x, y, w: t.w.min(d.x + d.w - x).max(1.0), h: t.h.min(d.y + d.h - y).max(1.0) };
         let r = |v: f64| (v * 10.0).round() / 10.0;
-        out.push(Mark { kind: m.style, x: r(t.x), y: r(t.y), w: r(t.w), h: r(t.h), text: None });
+        out.push(Mark::new(m.style, Rect { x: r(t.x), y: r(t.y), w: r(t.w), h: r(t.h) }, None));
         if !m.note.is_empty() {
             let n = note_above(t, note_width(&m.note), NOTE_H, NOTE_GAP, d);
-            out.push(Mark { kind: MarkKind::Label, x: r(n.x), y: r(n.y), w: r(n.w), h: r(n.h), text: Some(m.note.clone()) });
+            out.push(Mark::new(MarkKind::Label, Rect { x: r(n.x), y: r(n.y), w: r(n.w), h: r(n.h) }, Some(m.note.clone())));
         }
     }
     out

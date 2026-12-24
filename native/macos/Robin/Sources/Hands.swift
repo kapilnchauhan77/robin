@@ -9,6 +9,24 @@ struct HOutcome: @unchecked Sendable {
     var ok: Bool
     var error: String?
     var data: Any?
+    /// `act` kind `undo` can take this action back.
+    var undo = false
+    /// What was in front right after it. nil: not looked at, or not known in time.
+    var after: After?
+    /// With the error `interrupted`: the characters that were typed.
+    var typed: Int?
+
+    /// `act_result`.
+    func message(_ id: String) -> [String: Any] {
+        var r: [String: Any] = ["type": "act_result", "id": id, "ok": ok, "t_done": nowMs()]
+        if let error { r["error"] = error }
+        if let data { r["data"] = data }
+        if undo { r["undo"] = true }
+        if let after { r["after"] = after.json }
+        if let typed { r["typed"] = typed }
+        if !JSONSerialization.isValidJSONObject(r) { r["data"] = nil; r["ok"] = false; r["error"] = "unserialisable data" }
+        return r
+    }
 }
 
 /// The app took the action but did not say so in time. robind counts it as unknown and never repeats it blindly.
@@ -131,6 +149,9 @@ final class Hands {
     var frontPid: () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
     /// Sends one key event to the Mac.
     var post: (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) }
+    /// `pointer_speed`: how the pointer goes to a click. Not used yet: it is there at once.
+    enum PointerSpeed: String { case instant, fast, balanced, slow }
+    var pointerSpeed = PointerSpeed.instant
 
     init(daemon: Daemon, actions: Actions) {
         self.daemon = daemon
@@ -144,24 +165,33 @@ final class Hands {
         var a = m["action"] as? [String: Any] ?? [:]
         if let s = m["snapshot"] as? String { a["snapshot"] = s } // robind sends it beside the action
         let kind = a["kind"] as? String ?? ""
+        let expect = (m["expect"] as? [String: Any]).map(Expect.init)
         let t0 = nowMs()
         Task { @MainActor in
             var out: HOutcome
-            do { out = try await self.perform(kind, a) }
+            do { out = try await self.perform(kind, a, expect) }
             catch let e as HErr { out = HOutcome(ok: false, error: e.msg) }
             catch { out = HOutcome(ok: false, error: "failed") }
-            var r: [String: Any] = ["type": "act_result", "id": id, "ok": out.ok, "t_done": nowMs()]
-            if let e = out.error { r["error"] = e }
-            if let d = out.data { r["data"] = d }
-            if !JSONSerialization.isValidJSONObject(r) { r["data"] = nil; r["ok"] = false; r["error"] = "unserialisable data" }
+            let r = out.message(id)
             log("act \(id) kind=\(kind) ok=\(r["ok"] as? Bool ?? false) ms=\(Int(nowMs() - t0))")
             self.daemon.send(r)
         }
     }
 
+    /// `act_cancel`: an action that takes time stops half way and answers `interrupted`. Not used yet: every action runs
+    /// to its end, as it does for a robind that sends no `act_cancel`.
+    func cancel(_ id: String) { log("act_cancel \(id)") }
+
+    /// The action presses Esc: robind stops a task or lesson when the user does, so that one must not count.
+    static func pressesEsc(_ action: [String: Any]?) -> Bool {
+        let keys = (action?["keys"] as? [String]) ?? (action?["keys"] as? String).map { [$0] } ?? []
+        return keys.contains { ["esc", "escape"].contains($0.lowercased()) }
+    }
+
     // MARK: dispatch
 
-    private func perform(_ kind: String, _ a: [String: Any]) async throws -> HOutcome {
+    /// `expect`: not compared yet.
+    private func perform(_ kind: String, _ a: [String: Any], _ expect: Expect?) async throws -> HOutcome {
         switch kind {
         case "wait":
             let ms = min(3000, max(0, (a["ms"] as? Double) ?? 0))

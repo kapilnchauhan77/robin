@@ -33,7 +33,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
     /// Off until the user turns it on. macOS remembers it, and System Settings can turn it off too.
     private let loginItem = NSMenuItem(title: "Open at login", action: #selector(toggleLogin), keyEquivalent: "")
     private var screenLook: ScreenLook!
-    private var ink: InkOverlay!
+    private var overlay: AnswerOverlay!
+    private var ink: Ink { overlay.ink }
+    private var bar: BarLink!
+    private var dot: DotLink!
     private var hands: Hands!
     private var choice: ChoiceCard!
     private var userInput: UserInputMonitor!
@@ -53,7 +56,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         actions = Actions(daemon: daemon)
         front = FrontApp(daemon: daemon)
         screenLook = ScreenLook(daemon: daemon, fixedImage: flags.screenImage)
-        ink = InkOverlay()
+        overlay = AnswerOverlay()
+        bar = BarLink { [weak self] in self?.daemon.send($0) }
+        dot = DotLink { [weak self] in self?.daemon.send($0) }
         hands = Hands(daemon: daemon, actions: actions)
         choice = ChoiceCard(daemon: daemon)
         voice = Voice(daemon: daemon, silent: flags.audioFile != nil)
@@ -63,12 +68,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         // P5 notification summary: banners go to robind (not in the test modes, where the screen is not real).
         // It runs while `notification_summaries` is on (applySettings).
         notifications = NotificationWatcher(daemon: daemon)
-        ink.cardScreen = { [weak self] in self?.presence.currentScreen }
-        ink.choice = choice
-        choice.onGone = { [weak self] id in self?.ink.choiceGone(id) }
+        overlay.cardScreen = { [weak self] in self?.presence.currentScreen }
+        overlay.choice = choice
+        choice.onGone = { [weak self] id in self?.overlay.choiceGone(id) }
         // The hot key takes Esc from the input monitor, and robind counts Esc presses to stop a task or lesson.
-        ink.onEsc = { [weak self] in self?.daemon.send(["type": "user_input", "kind": "esc", "t": nowMs()]) }
-        ink.onAnswerClosed = { [weak self] id in
+        overlay.onEsc = { [weak self] in self?.daemon.send(["type": "user_input", "kind": "esc", "t": nowMs()]) }
+        overlay.onAnswerClosed = { [weak self] id in
             self?.voice.close(answer: id)
             self?.daemon.send(["type": "card_closed", "id": id])
         }
@@ -77,12 +82,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
             self?.daemon.send(["type": "ink_shown", "id": id, "t_shown": nowMs(), "snapped": snapped])
         }
         if let out = ProcessInfo.processInfo.environment["ROBIN_INK_SNAPSHOT"], let bg = flags.screenImage {
-            ink.afterDraw = { [weak self] in
+            overlay.afterDraw = { [weak self] in
                 guard let self else { return }
                 let p = NSEvent.mouseLocation
                 let s = NSScreen.screens.first { NSMouseInRect(p, $0.frame, false) } ?? NSScreen.screens[0]
-                InkSnapshot.write(to: out, background: bg, screen: s, ink: self.ink.inkPanels,
-                                  glassy: [self.ink.cardPanel, self.presence.panelForSnapshot])
+                InkSnapshot.write(to: out, background: bg, screen: s, ink: self.ink.allPanels,
+                                  glassy: [self.overlay.cardPanel, self.presence.panelForSnapshot])
             }
         }
         daemon.onTranscriptSent = { [weak self] t in
@@ -100,10 +105,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
             // Nor does it know of the old one's task, question or drawing.
             let wasBusy = self.presence.isBusy
             let asked = self.choice.dismissAll()
-            self.ink.newDaemon()
+            self.overlay.newDaemon()
+            self.bar.newDaemon()
             if let p = self.earsProblem { self.presence.fromDaemon(state: "error", label: p) }
             else { self.presence.fromDaemon(state: "idle", label: nil) }
-            if wasBusy || asked { self.ink.showCard("I restarted. Please ask again.", ttlMs: 8000, error: false) }
+            if wasBusy || asked { self.overlay.showCard("I restarted. Please ask again.", ttlMs: 8000, error: false) }
         }
         daemon.onDisconnect = { [weak self] in MainActor.assumeIsolated { self?.model.disconnected() } }
         daemon.onStuck = { [weak self] text in
@@ -233,6 +239,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
     /// The parts of the app that follow a setting. The rest is robind's.
     private func applySettings() {
         presence.setAmbient(model.isOn(.ambientHelp))
+        ears.pauseMs = model.number(.speechPauseMs)
+        hands.pointerSpeed = model.text(.pointerSpeed).flatMap(Hands.PointerSpeed.init) ?? .instant
+        ink.keepDrawings = model.isOn(.keepDrawings)
         voice.chosen = if case .text(let id) = model.value(.voice) { id } else { nil }
         // Not in the test modes, where the screen is not real.
         if model.isOn(.notificationSummaries) && flags.audioFile == nil && flags.screenImage == nil { notifications.start() } else { notifications.stop() }
@@ -253,7 +262,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
     }
 
     private func route(_ m: [String: Any]) {
-        if model.receive(m) { return }
+        if model.receive(m) || bar.receive(m) { return }
         switch m["type"] as? String {
         case "presence":
             let s = m["state"] as? String ?? "idle"
@@ -266,16 +275,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
             log("capture_screen \(id)")
             // An ambient glance reads text only: no screenshot, and it must not make a question's ink stale.
             if m["ax_only"] as? Bool ?? false { screenLook.capture(id: id, ax: true, axOnly: true); return }
-            ink.newRequest()
-            screenLook.capture(id: id, ax: m["ax"] as? Bool ?? false, exclude: m["exclude"] as? [String] ?? [])
+            overlay.newRequest()
+            screenLook.capture(id: id, ax: m["ax"] as? Bool ?? false, exclude: m["exclude"] as? [String] ?? [], look: TaskLook(m))
         case "ink":
             guard let id = m["id"] as? String, let marks = m["marks"] as? [[String: Any]] else { return }
-            let ttl = m["ttl_ms"] as? Double ?? 8000
+            let ttl = m["ttl_ms"] as? Double ?? 8000, add = m["add"] as? Bool ?? false
             let box = MessageDict(["marks": marks])
             let count = marks.count
             // A fixed test screenshot is not the real screen: nothing to snap to.
             let snap = flags.screenImage == nil
-            let g = ink.requestGen
+            let g = overlay.requestGen
             DispatchQueue.global(qos: .userInteractive).async { [weak self] in
                 let raw = box.value["marks"] as? [[String: Any]] ?? []
                 let (snapped, n) = snap ? Snapper.snap(raw) : (raw, 0)
@@ -284,26 +293,28 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
                     MainActor.assumeIsolated {
                         guard let self else { return }
                         // Cleared (Robin, clear / Esc) or a new question started while snapping: stale.
-                        guard g == self.ink.requestGen, !self.choice.isGone(id) else { log("ink \(id) dropped (stale)"); return }
+                        guard g == self.overlay.requestGen, !self.choice.isGone(id) else { log("ink \(id) dropped (stale)"); return }
                         log("ink \(id) marks=\(count) snapped=\(n)")
-                        self.ink.show(id: id, marks: out.value["marks"] as? [[String: Any]] ?? [], snapped: n, ttlMs: ttl)
+                        self.overlay.draw(id: id, marks: out.value["marks"] as? [[String: Any]] ?? [], snapped: n, ttlMs: ttl, add: add)
                     }
                 }
             }
         case "card":
             guard let t = m["text"] as? String else { return }
-            ink.showCard(t, ttlMs: m["ttl_ms"] as? Double ?? 8000, error: m["error"] as? Bool ?? false, id: m["id"] as? String)
+            overlay.showCard(t, ttlMs: m["ttl_ms"] as? Double ?? 8000, error: m["error"] as? Bool ?? false, id: m["id"] as? String)
         case "card_text":
             guard let id = m["id"] as? String, let t = m["text"] as? String else { return }
-            ink.growCard(id: id, t)
+            overlay.growCard(id: id, t)
         case "act":
-            if let a = m["action"] as? [String: Any], let k = a["keys"] as? String, ["esc", "escape"].contains(k.lowercased()) { ink.letEscThrough() }
+            if Hands.pressesEsc(m["action"] as? [String: Any]) { overlay.letEscThrough() }
             hands.handle(m)
+        case "act_cancel":
+            if let id = m["id"] as? String { hands.cancel(id) }
         case "choice_card":
             guard let id = m["id"] as? String, let t = m["text"] as? String else { return }
-            ink.clear()  // an older answer card or ink would sit where the buttons are, and Esc must reach the choice
+            overlay.clear()  // an older answer card or ink would sit where the buttons are, and Esc must reach the choice
             choice.show(id: id, text: t, yes: m["yes"] as? String ?? "Yes", no: m["no"] as? String ?? "No",
-                        ttlMs: m["ttl_ms"] as? Double ?? 60000, keys: m["keys"] as? Bool ?? true,
+                        ttlMs: m["ttl_ms"] as? Double ?? 60000, keys: m["keys"] as? Bool ?? true, clickOnly: m["click_only"] as? Bool ?? false,
                         options: m["options"] as? [String] ?? [], input: m["input"] as? Bool ?? false)
         case "speak":
             guard let id = m["id"] as? String, let t = m["text"] as? String else { return }
@@ -311,10 +322,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         case "speak_stop":
             voice.stop()
         case "clear_ink":
-            ink.clear()  // a choice card stays: only its own `dismiss_choice` takes it down
+            if let kind = m["only"] as? String { ink.remove(only: kind); return }
+            overlay.clear()  // a choice card stays: only its own `dismiss_choice` takes it down
         case "dismiss_choice":
             guard let id = m["id"] as? String else { return }
             choice.dismiss(id: id)
+        case "dot_draft":
+            if let d = DotDraft(m) { dot.draft(d) }
         default: break
         }
     }

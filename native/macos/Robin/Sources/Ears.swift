@@ -142,6 +142,8 @@ final class Ears: @unchecked Sendable {
     private var pauses = 0
     /// What Robin waits for before it can listen (microphone access, the speech model): the status after a resume.
     private var waitingFor: String?
+    /// `speech_pause_ms`. Not used yet: `finalizeAfterMs` ends a sentence.
+    var pauseMs: Double?
     /// The recogniser closes an utterance only after about 1.5 s of quiet. After this much quiet following speech the
     /// analyzer is told to finalise at once, so the final text (which quit needs) arrives soon after the speaker
     /// stops. Not sooner: a finalise freezes the text, and a short pause inside a sentence then locks in words the

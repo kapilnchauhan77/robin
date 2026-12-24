@@ -12,3 +12,25 @@ ts	id	event	commit	hash	note	result
 2026-12-20T12:17:24Z	brain-fallback	run	622e36e	54d9cfa2e12ac683	exit 0, 0.5 s	holds
 2026-12-20T12:17:38Z	codex-no-tools	sync	622e36e	470183b01e8c996d	Read codex.rs and brain.rs after the recycle change and the test fix; the check is green and failed on a seeded defect	holds
 2026-12-20T12:17:40Z	brain-fallback	sync	622e36e	54d9cfa2e12ac683	Read codex.rs and brain.rs after the recycle change and the test fix; the check is green and failed on a seeded defect	holds
+2026-12-24T07:25:35Z	card-and-esc	add	0d1a3f2	388963bd2f8f96ee	Esc is Robin's only while an answer card or ink is up and no card with buttons takes it. One Esc or clear_ink closes both, an answer still arriving is reported closed, and a click-only card ignores Return	unchecked
+2026-12-24T07:25:36Z	app-contracts	add	0d1a3f2	77e8602ea8589ea2	Every message of tests/fixtures/contracts.json is read by the app with each field, the app's answers equal the fixtures robind reads, and a message or state of an older robind keeps the old behaviour	unchecked
+2026-12-24T07:25:37Z	wire-contracts	add	0d1a3f2	41d9ae070742b78b	Each new message has exactly the names and shapes of tests/fixtures/contracts.json, a word of a newer app costs only itself, a result goes only to the part whose id it has, and a mark the app cannot draw is not sent	unchecked
+2026-12-24T07:25:39Z	settings-values	add	0d1a3f2	d87eb861904bfe6f	A value of settings.json that is out of range, a provider address where none may be set, an address with a login in it, a program another user can change and mail without both addresses are refused with a reason, and the default stays	unchecked
+2026-12-24T07:25:40Z	screen-line	add	0d1a3f2	d423c3b577c4adb4	A string from the screen becomes one line without quotes, tag openers or characters a person cannot see, and is never longer than asked	unchecked
+2026-12-24T07:25:41Z	new-messages-answered	add	0d1a3f2	0c74aee61868c4f3	robind takes every new message of the app without losing the connection, answers typed words at once, and writes none of their text to the audit	unchecked
+2026-12-24T07:44:15Z	app-contracts	mutate	0d1a3f2	77e8602ea8589ea2	killed 5, survived 2, invalid 0. 7 planted. Report in verify/mutation/app-contracts.txt	killed 5 of 7
+2026-12-24T09:12:35Z	card-and-esc	mutate	0d1a3f2	388963bd2f8f96ee	killed 5, survived 0, invalid 0. 5 planted. Report in verify/mutation/card-and-esc.txt	killed 5 of 5
+2026-12-24T09:24:45Z	app-contracts	mutate	d94cdf0	b465f6a679b66960	killed 6, survived 0, invalid 0. 6 planted. Report in verify/mutation/app-contracts.txt	killed 6 of 6
+2026-12-24T11:09:12Z	wire-contracts	mutate	d94cdf0	6dc38ea0af6ce837	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/wire-contracts.txt	killed 4 of 4
+2026-12-24T11:51:40Z	settings-values	mutate	d94cdf0	d87eb861904bfe6f	killed 5, survived 0, invalid 0. 5 planted. Report in verify/mutation/settings-values.txt	killed 5 of 5
+2026-12-24T12:28:30Z	screen-line	mutate	d94cdf0	d423c3b577c4adb4	killed 2 (1 by a timeout), survived 0, invalid 0. 2 planted. Report in verify/mutation/screen-line.txt	killed 2 of 2
+2026-12-24T13:21:10Z	screen-line	mutate	d94cdf0	d423c3b577c4adb4	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/screen-line.txt	killed 2 of 2
+2026-12-24T13:33:53Z	new-messages-answered	mutate	d94cdf0	0c74aee61868c4f3	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/new-messages-answered.txt	killed 1 of 1
+2026-12-24T14:08:23Z	wire-contracts	run	d94cdf0	6dc38ea0af6ce837	exit 0, 28.7 s	holds
+2026-12-24T14:10:32Z	settings-values	run	d94cdf0	d87eb861904bfe6f	exit 0, 0.6 s	holds
+2026-12-24T14:12:18Z	screen-line	run	d94cdf0	d423c3b577c4adb4	exit 0, 0.3 s	holds
+2026-12-24T14:13:40Z	new-messages-answered	run	d94cdf0	0c74aee61868c4f3	exit 0, 16.3 s	holds
+2026-12-24T14:14:54Z	card-and-esc	run	d94cdf0	388963bd2f8f96ee	exit 0, 107.5 s	holds
+2026-12-24T14:17:31Z	app-contracts	run	d94cdf0	b465f6a679b66960	exit 0, 97.3 s	holds
+2026-12-24T14:19:24Z	wire-contracts	sync	d94cdf0	6dc38ea0af6ce837	ipc.rs and look.rs of the first contracts commit: new messages, act_owner, the three new marks. Read and run again.	holds
+2026-12-24T14:19:25Z	app-contracts	sync	d94cdf0	b465f6a679b66960	Contracts.swift and its test: a no-op number check removed, a false setting value added to the test. Read and run again.	holds

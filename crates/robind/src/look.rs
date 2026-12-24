@@ -141,6 +141,52 @@ pub struct Screen {
     /// With `ax: true`: `denied` when Robin may not use Accessibility (then `elements` is empty).
     #[serde(default)]
     pub ax_error: Option<String>,
+    // The fields below come with `capture_screen{task}` (docs/PROTOCOL.md, "Looks of a task").
+    #[serde(default)]
+    pub task: Option<String>,
+    #[serde(default)]
+    pub pid: Option<i64>,
+    #[serde(default)]
+    pub bundle_id: Option<String>,
+    /// The front window's number at the window server.
+    #[serde(default)]
+    pub window: Option<i64>,
+    /// Of role, label, value and state of all listed elements. Never logged.
+    #[serde(default)]
+    pub hash: Option<String>,
+    /// More elements were there than the list holds.
+    #[serde(default)]
+    pub cut: bool,
+    /// None without `settle`.
+    #[serde(default)]
+    pub settled: Option<Settled>,
+    #[serde(default)]
+    pub waited_ms: f64,
+    #[serde(default)]
+    pub walk_ms: f64,
+    /// A macOS alert is on top.
+    #[serde(default)]
+    pub alert: bool,
+    /// The titles of the front app's menus.
+    #[serde(default)]
+    pub menus: Vec<String>,
+    /// The names of the running apps with a window, without the ignored ones.
+    #[serde(default)]
+    pub running: Vec<String>,
+    /// What the picture shows, in global points. None: the whole display.
+    #[serde(default)]
+    pub crop: Option<Rect>,
+}
+
+/// How a look with `settle` ended.
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Settled {
+    Changed,
+    Unchanged,
+    /// It still moved at the limit. Also any word this robind does not know.
+    #[serde(other)]
+    Cap,
 }
 
 impl Screen {
@@ -174,6 +220,14 @@ pub struct Element {
     /// A selected row or cell (the open chat in a sidebar).
     #[serde(default)]
     pub selected: bool,
+    /// `on`, `off`, `mixed`, the chosen text of a pop-up or a slider's number, always as text.
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub layer: crate::ipc::Layer,
+    /// The text of the dialog the element is in, at most 200 characters.
+    #[serde(default)]
+    pub dialog: Option<String>,
 }
 
 fn yes() -> bool {
@@ -189,6 +243,12 @@ pub enum MarkKind {
     Arrow,
     Underline,
     Label,
+    /// A see-through band over text.
+    Highlight,
+    /// A text beside `el` or a point.
+    Note,
+    /// A line through `points`.
+    Path,
 }
 
 /// A mark. From the model: image pixels. To the app: global screen points. `x, y` is the top-left of the box.
@@ -201,6 +261,25 @@ pub struct Mark {
     pub h: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// An element id of the running task: the app draws at the element's live place.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub el: Option<String>,
+    /// `#RRGGBB`. None: Robin's own colour.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// The number of a step, drawn at the mark.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub n: Option<u32>,
+    /// `path`: its points, in the same coordinates as `x, y`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<Pt>,
+}
+
+impl Mark {
+    /// A mark at `r`, with nothing else set.
+    pub fn new(kind: MarkKind, r: Rect, text: Option<String>) -> Mark {
+        Mark { kind, x: r.x, y: r.y, w: r.w, h: r.h, text, el: None, color: None, n: None, points: vec![] }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -627,6 +706,10 @@ pub fn parse_marks(v: &Value, img_w: f64, img_h: f64) -> Vec<Mark> {
     arr.iter()
         .filter_map(|m| {
             let kind: MarkKind = serde_json::from_value(m.get("kind")?.clone()).ok()?;
+            // No prompt offers these three yet, so one in an answer is a mistake.
+            if matches!(kind, MarkKind::Highlight | MarkKind::Note | MarkKind::Path) {
+                return None;
+            }
             let (x, y) = (num(m, "x")?, num(m, "y")?);
             let w = num(m, "w").unwrap_or(0.0).max(0.0);
             let h = num(m, "h").unwrap_or(0.0).max(0.0);
@@ -643,7 +726,7 @@ pub fn parse_marks(v: &Value, img_w: f64, img_h: f64) -> Vec<Mark> {
             let y0 = y.clamp(0.0, img_h);
             let x1 = (x + w).clamp(0.0, img_w);
             let y1 = (y + h).clamp(0.0, img_h);
-            Some(Mark { kind, x: x0, y: y0, w: (x1 - x0).max(0.0), h: (y1 - y0).max(0.0), text })
+            Some(Mark::new(kind, Rect { x: x0, y: y0, w: (x1 - x0).max(0.0), h: (y1 - y0).max(0.0) }, text))
         })
         .take(MAX_MARKS)
         .collect()
@@ -681,7 +764,7 @@ pub fn named_element(say: &str, question: &str, els: &[Element], d: Rect) -> Opt
     if top.next().is_some() {
         return None;
     }
-    Some(Mark { kind: MarkKind::Rect, x: e.frame.x, y: e.frame.y, w: e.frame.w, h: e.frame.h, text: None })
+    Some(Mark::new(MarkKind::Rect, e.frame, None))
 }
 
 /// The answer as it is shown: trimmed, and cut when it is too long.
@@ -720,7 +803,8 @@ pub fn to_points(m: &Mark, img_w: f64, img_h: f64, display: Rect) -> Mark {
     let fx = if img_w > 0.0 { display.w / img_w } else { 1.0 };
     let fy = if img_h > 0.0 { display.h / img_h } else { 1.0 };
     let r = |v: f64| (v * 10.0).round() / 10.0;
-    Mark { kind: m.kind, x: r(display.x + m.x * fx), y: r(display.y + m.y * fy), w: r(m.w * fx), h: r(m.h * fy), text: m.text.clone() }
+    let points = m.points.iter().map(|p| Pt { x: r(display.x + p.x * fx), y: r(display.y + p.y * fy) }).collect();
+    Mark { x: r(display.x + m.x * fx), y: r(display.y + m.y * fy), w: r(m.w * fx), h: r(m.h * fy), points, ..m.clone() }
 }
 
 /// Small base64 encoder (standard alphabet, padded). Used by tools and tests; the daemon passes the app's base64 on.
@@ -895,7 +979,7 @@ impl Look {
     fn new_req(&mut self, now: f64, utt: i64, question: String, confirmed: bool, speech_end: Option<f64>, out: &mut Vec<Out>) {
         self.next += 1;
         let id = format!("l{}", self.next);
-        send(out, Outgoing::CaptureScreen { id: id.clone(), ax: false });
+        send(out, Outgoing::CaptureScreen { id: id.clone(), ax: false, look: Default::default() });
         // The elements come from a separate text-only glance, so the screenshot stays the pointer's display.
         send(out, Outgoing::Glance { id: format!("{id}{AX_SUFFIX}"), ax: true, ax_only: true });
         let deadline = now + if confirmed { SCREEN_WAIT_MS } else { SPEC_KEEP_MS };
@@ -1190,7 +1274,7 @@ impl Look {
         let r = &mut self.reqs[i];
         if let (Some(m), false) = (&r.marks, r.ink_sent) {
             if !m.is_empty() {
-                send(out, Outgoing::Ink { id: r.id.clone(), marks: m.clone(), ttl_ms: INK_TTL_MS });
+                send(out, Outgoing::Ink { id: r.id.clone(), marks: m.clone(), ttl_ms: INK_TTL_MS, add: false });
                 r.ink_sent = true; // the time it showed comes from ink_shown
             }
         }
@@ -1331,7 +1415,7 @@ mod tests {
         let a = parse_answer(t, 1280.0, 720.0).unwrap();
         assert_eq!(a.say, "It is there.");
         assert_eq!(a.marks.len(), 3, "{:?}", a.marks);
-        assert_eq!(a.marks[0], Mark { kind: MarkKind::Circle, x: 10.0, y: 20.0, w: 30.0, h: 40.0, text: Some("Save".into()) });
+        assert_eq!(a.marks[0], Mark::new(MarkKind::Circle, Rect { x: 10.0, y: 20.0, w: 30.0, h: 40.0 }, Some("Save".into())));
         // starts left of the image: moved in and cut; sticks out below: cut
         assert_eq!((a.marks[1].kind, a.marks[1].x, a.marks[1].w, a.marks[1].y, a.marks[1].h), (MarkKind::Rect, 0.0, 50.0, 700.0, 20.0));
         assert_eq!((a.marks[2].x, a.marks[2].w, a.marks[2].h), (1200.0, 80.0, 0.0));
@@ -1412,10 +1496,18 @@ mod tests {
     }
 
     #[test]
+    fn a_mark_that_an_answer_cannot_draw_is_left_out() {
+        let marks = parse_marks(&json!([{"kind": "highlight", "x": 1, "y": 1, "w": 9, "h": 9}, {"kind": "circle", "x": 1, "y": 1, "w": 9, "h": 9}]), 1280.0, 720.0);
+        assert_eq!(marks.iter().map(|m| m.kind).collect::<Vec<_>>(), [MarkKind::Circle]);
+    }
+
+    #[test]
     fn mapping_retina_and_negative_x() {
-        let m = Mark { kind: MarkKind::Circle, x: 640.0, y: 100.0, w: 64.0, h: 32.0, text: None };
+        let m = Mark::new(MarkKind::Circle, Rect { x: 640.0, y: 100.0, w: 64.0, h: 32.0 }, None);
         // Built-in Retina: 1512x982 points, 3024x1964 pixels, sent downscaled to 1280 wide.
         let d = Rect { x: 0.0, y: 0.0, w: 1512.0, h: 982.0 };
+        let line = Mark { points: vec![Pt { x: 0.0, y: 0.0 }, Pt { x: 640.0, y: 831.3 }], ..m.clone() };
+        assert_eq!(to_points(&line, 1280.0, 831.3, d).points, [Pt { x: 0.0, y: 0.0 }, Pt { x: 756.0, y: 982.0 }], "a line keeps to its mark");
         let p = to_points(&m, 1280.0, 831.3, d);
         assert_eq!((p.x, p.w), (756.0, 75.6));
         assert!((p.y - 118.1).abs() < 0.11);
@@ -1718,7 +1810,7 @@ mod tests {
         let r = Rules::parse("## Ignore apps\n- Signal\n- 1Password\n");
         let v = |m: &Outgoing, r: &Rules| serde_json::from_slice::<Value>(&frame(m, r).unwrap()).unwrap();
         for ax in [false, true] {
-            let m = Outgoing::CaptureScreen { id: "l1".into(), ax };
+            let m = Outgoing::CaptureScreen { id: "l1".into(), ax, look: Default::default() };
             let f = v(&m, &r);
             assert_eq!((&f["type"], &f["id"], &f["exclude"]), (&json!("capture_screen"), &json!("l1"), &json!(["Signal", "1Password"])));
             assert!(v(&m, &Rules::default()).get("exclude").is_none());

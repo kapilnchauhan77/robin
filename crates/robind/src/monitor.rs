@@ -657,12 +657,12 @@ impl Monitor {
             (v.next_step.clone(), "Show me".to_string(), "Dismiss".to_string())
         };
         let mut out = vec![MOut::Send(if asked {
-            Outgoing::ChoiceCard { id: id.clone(), text, yes, no, ttl_ms: CARD_TTL_MS, options: vec![] }
+            Outgoing::ChoiceCard { id: id.clone(), text, yes, no, ttl_ms: CARD_TTL_MS, options: vec![], click_only: false }
         } else {
             Outgoing::AmbientCard { id: id.clone(), text, yes, no, ttl_ms: CARD_TTL_MS, keys: false }
         })];
         if let Some(m) = v.highlight.as_deref().and_then(|l| self.mark_for(l, gate.front)) {
-            out.push(MOut::Send(Outgoing::Ink { id, marks: vec![m], ttl_ms: CARD_TTL_MS }));
+            out.push(MOut::Send(Outgoing::Ink { id, marks: vec![m], ttl_ms: CARD_TTL_MS, add: false }));
         }
         out
     }
@@ -673,7 +673,7 @@ impl Monitor {
         let want = label.trim();
         let e = g.elements.iter().find(|e| !want.is_empty() && e.label.trim().eq_ignore_ascii_case(want))?;
         let f = e.frame;
-        Some(Mark { kind: MarkKind::Rect, x: f.x - 4.0, y: f.y - 4.0, w: f.w + 8.0, h: f.h + 8.0, text: None })
+        Some(Mark::new(MarkKind::Rect, crate::look::Rect { x: f.x - 4.0, y: f.y - 4.0, w: f.w + 8.0, h: f.h + 8.0 }, None))
     }
 
     /// The card `id` is the monitor's (its `choice` goes to [`Monitor::on_choice`]).

@@ -6,6 +6,7 @@ use robind::brain::{hands_on_claude, Brain, Pool, Session, TurnEv};
 use robind::hands::{self, Hands, Tier};
 use robind::look::{self, Look};
 use robind::diagram::{self, DgIn};
+use robind::dot;
 use robind::diagram::split::{Part, Splitter};
 use robind::engine::{Engine, Out};
 use robind::guide::{self, Guides};
@@ -16,7 +17,7 @@ use robind::history_build;
 use robind::agents::{self, Agents, GOut};
 use robind::codemap;
 use robind::jobs::{self, JOut, Jobs};
-use robind::ipc::{read_frame, write_frame, Incoming, Outgoing};
+use robind::ipc::{act_owner, read_frame, write_frame, ActOwner, Incoming, Outgoing, TypedAs};
 use robind::dropped::{Inbox, Subject};
 use robind::mcp::{self, Hub, ToolInfo};
 use robind::memory::{self, KeychainKey, Memory};
@@ -30,7 +31,7 @@ use robind::remote::{self, Remote};
 use robind::rules::{self, FileStatus, Live, Me, Rules};
 use robind::sign_in::{self, Account, End, SignIn};
 use robind::settings::{
-    self, Activity, ActivityStatus, Ai, AiStates, AiStatus, Connectors, JobState, MeState, People, PeopleStatus, RulesState, Server, Settings, State, Work,
+    self, Activity, ActivityStatus, Ai, AiStates, AiStatus, Connectors, JobState, MeState, ModelState, Models, People, PeopleStatus, RulesState, Server, Settings, State, Work,
 };
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
@@ -367,6 +368,20 @@ impl Brains {
         Contacts::start(self.contacts.is_none(), self.names_dir.clone())
     }
 
+    // Region "models" (with the pool setup in `run`): which model each role asks, a change of it while robind runs, and
+    // what the settings window shows of both.
+
+    /// The model each role asks now. The picks in settings.json are shown and not used yet.
+    fn models(&self) -> Models {
+        let name = |(backend, model): (&str, String)| Brain::current().available().then(|| format!("{backend}/{model}"));
+        let s = &self.applied;
+        Models {
+            hands: ModelState::new(&s.model_hands, name(self.fast.active())),
+            answers: ModelState::new(&s.model_answers, name(self.pool.active())),
+            drawing: ModelState::new(&s.model_drawing, name(Brain::current().active(&diagram::claude_model()))),
+        }
+    }
+
     /// Puts the settings.json read last into effect: only the keys that changed. A new `brain` waits for a restart, and
     /// `voice` is the app's.
     fn apply_settings(&mut self, now: f64) -> Vec<Out> {
@@ -617,6 +632,9 @@ impl Brains {
             restart_needed: restart.into_iter().filter(|r| r.1).map(|r| r.0).collect(),
             lessons_silent: lessons_silent(),
             ai: self.ai_states(),
+            models: self.models(),
+            choices: vec![],
+            providers: vec![],
             connectors: Connectors::new(
                 connectors.state,
                 *self.connectors.get(),
@@ -1547,6 +1565,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let home_run = socket_path.parent() == Some(default_dir.as_path()) && !eval_mode;
     let settings_live = Live::open(&settings::path(home_run), settings::format());
     let applied = settings_live.get();
+    // Region "models": the brain and the pools.
     // Every model call goes through this brain: the warm Codex app-server starts now.
     Brain::from_env(applied.brain.value).install();
     let look_model = std::env::var("ROBIN_LOOK_MODEL").ok().filter(|m| !m.is_empty()).unwrap_or_else(|| "haiku".into());
@@ -1829,6 +1848,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             wanted
         });
+        // Region "hands": the model turns of tasks.
         for job in b.hands.take_jobs() {
             let strong = b.hands.near_strong() || job.tier == Tier::Strong;
             if strong && b.strong.is_none() {
@@ -1861,6 +1881,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             });
             b.model_jobs.push((key.0, key.1, h.abort_handle()));
         }
+        // End of region "hands".
         for job in b.look.take_jobs() {
             let (pool, tx) = (b.pool.clone(), ev_tx.clone());
             let key = (job.id.clone(), job.attempt);
@@ -2081,6 +2102,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let _ = dg.tx.send(DgIn::Request { text, speech_end });
                 }
                 Out::Send(m) if speech_muted(&m, b.voice_on, b.teach.active()) => {}
+                // Region "words": what is said or typed to Robin.
                 Out::Voice(on) => {
                     b.voice_on = on;
                     eprintln!("robind: speak_answers changed by voice");
@@ -2089,7 +2111,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     } else if on { "I\u{2019}ll say my answers aloud again." } else { "Muted. Say \u{201c}Robin, speak\u{201d} to hear my answers again." };
                     queue.push_back(Out::Send(robind::ipc::Outgoing::Card { text: text.into(), ttl_ms: 5000, error: false }));
                     // The app writes it to settings.json, so it outlives a restart.
-                    queue.push_back(Out::Send(Outgoing::SettingsSet { key: "speak_answers", value: on }));
+                    queue.push_back(Out::Send(Outgoing::SettingsSet { key: "speak_answers", value: on.into() }));
                 }
                 Out::Send(m) => {
                     b.speech.sent(&m);
@@ -2336,6 +2358,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let r = b.jobs.on_hook(now_ms(), &h);
                     queue.extend(b.jobs_outs(r));
                 }
+                // Region "dot": work handed to the user's dot. Without a dot it is a job here: Codex answers, read only,
+                // as for any request that needs a long job.
+                Out::Dot(h) => {
+                    let r = match h {
+                        dot::Hook::Ask { words, rule, .. } => {
+                            eprintln!("robind: dot ask rule={rule}");
+                            b.jobs.heavy(now_ms(), &words, jobs::Kind::Research, "", jobs::Here::Hands { goal: words.clone() })
+                        }
+                        dot::Hook::Cancel => b.jobs.on_hook(now_ms(), &jobs::Hook::Cancel),
+                        dot::Hook::Status => b.jobs.on_hook(now_ms(), &jobs::Hook::Status),
+                    };
+                    queue.extend(b.jobs_outs(r));
+                }
+                // Region "write jobs": a coding job that may change files.
                 Out::WhatNext => {
                     eprintln!("robind: monitor ask");
                     let now = now_ms();
@@ -2416,11 +2452,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     fn look_kind(m: &robind::ipc::Outgoing) -> Option<String> {
         use robind::ipc::Outgoing as O;
         match m {
-            O::CaptureScreen { id, ax } => Some(format!("capture_screen {id} ax={ax}")),
+            O::CaptureScreen { id, ax, .. } => Some(format!("capture_screen {id} ax={ax}")),
             O::Ink { id, marks, .. } => Some(format!("ink {id} marks={}", marks.len())),
             O::Card { error, .. } | O::AnswerCard { error, .. } => Some(format!("card error={error}")),
             O::ClearInk => Some("clear_ink".into()),
             O::DismissChoice { id } => Some(format!("dismiss_choice {id}")),
+            O::ClearMark { .. } => Some("clear_ink one".into()),
+            O::ActCancel { id } => Some(format!("act_cancel {id}")),
             O::Act { id, action, .. } => Some(format!("act {id} {}", action["kind"].as_str().unwrap_or(""))),
             O::ChoiceCard { id, .. } => Some(format!("choice_card {id}")),
             O::Glance { id, .. } => Some(format!("glance {id}")),
@@ -2442,6 +2480,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+
+    // Region "words".
 
     /// The parts of what was said (diagram/split.rs), one after the other: what an order changes, such as drawing being
     /// on, counts for the words after it.
@@ -2704,6 +2744,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let outs = b.look.on_model_done(now_ms(), &id, n, res);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
+                    // Region "hands".
                     Ev::HandsDone(id, n, res) => {
                         eprintln!("robind: hands {id}.{n} model {}", if res.is_ok() { "ok" } else { "failed" });
                         let outs = b.hands.on_model_done(now_ms(), &id, n, res);
@@ -3056,10 +3097,30 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 outs
                             }
-                            Incoming::ActResult { id, ok, error, t_done: _, data } => {
+                            Incoming::ActResult { id, ok, error, t_done: _, data, undo: _, after: _, typed: _ } => {
                                 eprintln!("robind: act_result {id} ok={ok}");
-                                b.hands.on_act_result(now, &id, ok, error.as_deref(), data.as_ref())
+                                match act_owner(&id) {
+                                    // Region "hands".
+                                    Some(ActOwner::Hands) => b.hands.on_act_result(now, &id, ok, error.as_deref(), data.as_ref()),
+                                    // Region "dot".
+                                    Some(ActOwner::Dot) => vec![],
+                                    None => vec![],
+                                }
                             }
+                            // Region "hands": the bar and its buttons.
+                            Incoming::Prepare => vec![],
+                            Incoming::Bar { .. } => vec![],
+                            Incoming::Task { .. } => vec![],
+                            // Region "dot".
+                            Incoming::DotDrafted { .. } => vec![],
+                            // Region "words".
+                            Incoming::Listen { .. } => vec![],
+                            // Nothing takes typed words yet, and the bar must not wait for an answer.
+                            Incoming::Typed { id, .. } => vec![Out::Send(Outgoing::TypedOk { id, taken: TypedAs::Refused })],
+                            // Region "providers".
+                            Incoming::ProviderKeyChanged { .. } => vec![],
+                            Incoming::ProviderTest { .. } => vec![],
+                            Incoming::ProviderModels { .. } => vec![],
                             Incoming::UserInput { kind, key, .. } => {
                                 // Pointer, click, scroll and key reports arrive up to ten a second each: not logged.
                                 if kind == "esc" || key.is_some() {

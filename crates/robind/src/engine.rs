@@ -73,6 +73,8 @@ pub enum Out {
     History(crate::history::Hook),
     /// Jobs (jobs.rs): "Robin, how's the job going?", "Robin, cancel the job".
     Jobs(crate::jobs::Hook),
+    /// Work for the user's dot (dot.rs).
+    Dot(crate::dot::Hook),
     /// "Robin, quiet" (false) / "Robin, speak" (true): whether answers and job news are said aloud. A tour has its own.
     Voice(bool),
 }

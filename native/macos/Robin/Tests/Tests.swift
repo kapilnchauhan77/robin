@@ -27,6 +27,7 @@ struct Tests {
         aHeadsetThatSwitchesIsReopenedAtOnce()
         settingsFileTests()
         settingsTests()
+        contractTests()
         growingAnswer()
         jobOfAnAnswer()
         growingCardStaysInPlace()
@@ -88,7 +89,6 @@ struct Tests {
         check(a.end("l4", answer) != nil && a.end("l3", both) != nil && a.closeByUser(ink: nil) == ["l4"], "Esc then closes the newer answer under it")
     }
 
-    /// A panel that is laid out but never comes on the screen.
     /// Registers no hot key.
     final class TestEsc: EscKey {
         var taken = false
@@ -98,15 +98,15 @@ struct Tests {
 
     static func aTasksOwnEscLeavesTheAnswer() {
         let esc = TestEsc()
-        let ink = InkOverlay(card: Card(panel: HiddenPanel(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: true)), esc: esc)
+        let overlay = AnswerOverlay(card: Card(panel: HiddenPanel(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: true)), esc: esc)
         var closed: [String] = [], presses = 0
-        ink.onAnswerClosed = { closed.append($0) }
-        ink.onEsc = { presses += 1 }
-        ink.growCard(id: "l1", "A shopping")
+        overlay.onAnswerClosed = { closed.append($0) }
+        overlay.onEsc = { presses += 1 }
+        overlay.growCard(id: "l1", "A shopping")
         check(esc.taken, "Esc closes a growing answer")
-        ink.letEscThrough()
+        overlay.letEscThrough()
         check(!esc.taken, "the task's own Esc goes to the app")
-        ink.growCard(id: "l1", "A shopping list")
+        overlay.growCard(id: "l1", "A shopping list")
         esc.onPress?()
         check(!esc.taken && closed.isEmpty && presses == 0, "more text does not take it back, and nothing is closed")
         let end = Date().addingTimeInterval(5)
@@ -116,6 +116,7 @@ struct Tests {
         check(closed == ["l1"] && presses == 1 && !esc.taken, "and closes the answer")
     }
 
+    /// A panel that is laid out but never comes on the screen.
     final class HiddenPanel: NSPanel {
         override func orderFrontRegardless() {}
     }

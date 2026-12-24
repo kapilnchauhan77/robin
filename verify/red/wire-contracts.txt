@@ -1,0 +1,27 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- ipc::tests look::tests
+# defect: crates/robind/src/ipc.rs:342 edit: a result of another part goes to a task
+# exit: 101
+# digest: d8a1d987762d8579
+FAIL  wire-contracts. a planted defect made the check fail at crates/robind/src/ipc.rs:342: edit: a result of another part goes to a task (exit 101)
+running 48 tests
+.... 4/48
+ipc::tests::a_result_goes_to_the_part_that_sent_the_action --- FAILED
+...........................................
+failures:
+
+---- ipc::tests::a_result_goes_to_the_part_that_sent_the_action stdout ----
+
+thread 'ipc::tests::a_result_goes_to_the_part_that_sent_the_action' (83982689) panicked at crates/robind/src/ipc.rs:976:13:
+assertion `left == right` failed: hx3.7
+  left: Some(Hands)
+ right: None
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    ipc::tests::a_result_goes_to_the_part_that_sent_the_action
+
+test result: FAILED. 47 passed; 1 failed; 0 ignored; 0 measured; 956 filtered out; finished in 0.50s
+
+error: test failed, to rerun pass `-p robind --lib`

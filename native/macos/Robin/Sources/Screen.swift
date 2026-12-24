@@ -79,7 +79,8 @@ final class ScreenLook {
         return names.contains { n in list.contains { $0.caseInsensitiveCompare(plainName(n ?? "")) == .orderedSame } }
     }
 
-    func capture(id: String, ax: Bool = false, axOnly: Bool = false, exclude: [String] = []) {
+    /// `look`: what a task asks for. Not used yet: every look is answered at once, with a picture `maxWidth` wide.
+    func capture(id: String, ax: Bool = false, axOnly: Bool = false, exclude: [String] = [], look: TaskLook = TaskLook()) {
         let pointer = NSEvent.mouseLocation
         // A task (ax) looks at the display with the front app's window, where it acts and where the element walk reads;
         // a question looks at the display the pointer is on.

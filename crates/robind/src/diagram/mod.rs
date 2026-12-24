@@ -2046,7 +2046,10 @@ impl Ctl {
         let no_mark = old > 0 && !pieces[old..].iter().any(|p| p.request || p.maybe);
         // A box somebody asks for is shown now if the drawing holds it back. The model hears of it in the note.
         let had = st.graph.shapes();
-        let shown = pieces.iter().filter(|p| (p.request || p.maybe) && phrase::asks_box(&p.text)).fold(false, |on, p| st.graph.ask(&p.text) || on);
+        let mut shown = false;
+        for p in pieces.iter().filter(|p| (p.request || p.maybe) && phrase::asks_box(&p.text)) {
+            shown |= st.graph.ask(&p.text);
+        }
         let shapes = st.graph.shapes() as i64 - had as i64;
         let note = (st.graph.rev != cur.seed_rev).then_some(&st.graph);
         let mut notes = std::mem::take(&mut st.notes);

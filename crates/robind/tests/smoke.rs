@@ -507,9 +507,14 @@ fn install(dir: &Path, name: &str, script: &str) {
 #[test]
 fn an_ai_installed_while_robin_runs_answers_without_a_restart() {
     let dir = temp_dir();
+    std::fs::create_dir(dir.join("assets")).unwrap();
+    std::fs::write(dir.join("assets/index.html"), "<!doctype html>").unwrap();
     let child = robind(&dir)
         .env("ROBIN_BRAIN", "codex")
         .env("ROBIN_CLAUDE", dir.join("claude"))
+        .env("ROBIN_BOARD_NO_OPEN", "1")
+        .env("ROBIN_BOARD_DIR", dir.join("assets"))
+        .env("ROBIN_BOARDS_DIR", dir.join("boards"))
         .env_remove("CODEX_HOME")
         .env("FAKE_SAY", "A shopping list.")
         .arg("--audit").arg(dir.join("audit.jsonl"))
@@ -529,6 +534,9 @@ fn an_ai_installed_while_robin_runs_answers_without_a_restart() {
     let m = state_when(&mut s, "Claude is ready", |m| ai(m) == ["not_installed", "ready"]);
     assert_eq!(answers(&m), ("claude".into(), true));
     assert!(answer_is_spoken(&mut s, 1), "Claude answers");
+    send(&mut s, transcript(2, "Robin, start a diagram.", true, Some(now_ms() - 50.0)));
+    let drawing = std::iter::from_fn(|| next(&mut s, "presence", 5000)).find(|m| m["state"] == "drawing" || m["state"] == "error");
+    assert_eq!(drawing.expect("an answer")["state"], "drawing", "Claude draws");
 
     std::fs::create_dir(d.dir.join(".codex")).unwrap();
     std::fs::write(d.dir.join(".codex/auth.json"), "new").unwrap();

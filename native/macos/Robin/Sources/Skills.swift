@@ -27,29 +27,30 @@ enum Skills {
     private static var composed: Set<Int> = []
     private static let store = EKEventStore()
 
-    static func run(_ name: String, _ args: [String: Any], _ done: @escaping @MainActor (Bool, String?, Any?) -> Void) {
+    /// `stop`: what still waits when it is set (a permission prompt, another script, the next file) does not happen.
+    static func run(_ name: String, _ args: [String: Any], _ stop: ActStop = ActStop(), _ done: @escaping @MainActor (Bool, String?, Any?) -> Void) {
         let t0 = Date()
         let finish: SkillDone = { ok, err, data in
             log("skill \(name) ok=\(ok) ms=\(Int(Date().timeIntervalSince(t0) * 1000))")
             done(ok, err, data)
         }
         switch name {
-        case "mail.compose": mailCompose(args, finish)
-        case "mail.send_draft": mailSendDraft(args, finish)
-        case "mail.unread": mailUnread(args, finish)
-        case "calendar.today": calendarToday(args, finish)
-        case "calendar.create": calendarCreate(args, finish)
+        case "mail.compose": mailCompose(args, stop, finish)
+        case "mail.send_draft": mailSendDraft(args, stop, finish)
+        case "mail.unread": mailUnread(args, stop, finish)
+        case "calendar.today": calendarToday(args, stop, finish)
+        case "calendar.create": calendarCreate(args, stop, finish)
         case "finder.reveal": finderReveal(args, finish)
         case "finder.find": finderFind(args, finish)
         case "finder.new_folder": finderNewFolder(args, finish)
-        case "finder.trash": finderTrash(args, finish)
-        case "browser.tabs": browser("tabs", [:], 10, finish)
+        case "finder.trash": finderTrash(args, stop, finish)
+        case "browser.tabs": browser("tabs", [:], 10, stop, finish)
         case "browser.open":
             guard let u = SkillArgs.httpsURL(args["url"]) else { return finish(false, "url must be a valid https address", nil) }
-            browser("open", ["url": u], 15, finish)
+            browser("open", ["url": u], 15, stop, finish)
         case "browser.read":
             guard let tab = SkillArgs.optionalTab(args["tab"]) else { return finish(false, "tab must be a tab id", nil) }
-            browser("read", tab.map { ["tab": $0] } ?? [:], 20, finish)
+            browser("read", tab.map { ["tab": $0] } ?? [:], 20, stop, finish)
         case "browser.click":
             let sel = SkillArgs.string(args["selector"], max: 300), text = SkillArgs.string(args["text"], max: 200)
             guard (sel == nil) != (text == nil) else { return finish(false, "give either selector or text", nil) }
@@ -58,14 +59,14 @@ enum Skills {
             if let sel { a["selector"] = sel }
             if let text { a["text"] = text }
             if let tab { a["tab"] = tab }
-            browser("click", a, 15, finish)
+            browser("click", a, 15, stop, finish)
         case "browser.fill":
             guard let sel = SkillArgs.string(args["selector"], max: 300) else { return finish(false, "selector is required", nil) }
             guard let text = SkillArgs.string(args["text"], max: 10_000, allowEmpty: true, multiline: true) else { return finish(false, "text is required (up to 10000 characters)", nil) }
             guard let tab = SkillArgs.optionalTab(args["tab"]) else { return finish(false, "tab must be a tab id", nil) }
             var a: [String: Any] = ["selector": sel, "text": text]
             if let tab { a["tab"] = tab }
-            browser("fill", a, 15, finish)
+            browser("fill", a, 15, stop, finish)
         default:
             finish(false, "unknown skill", nil)
         }
@@ -78,7 +79,7 @@ enum Skills {
 
     private static let mailNotAllowed = "Allow Robin to control Mail: System Settings > Privacy & Security > Automation."
 
-    private static func mailCompose(_ args: [String: Any], _ done: @escaping SkillDone) {
+    private static func mailCompose(_ args: [String: Any], _ stop: ActStop, _ done: @escaping SkillDone) {
         guard let to = SkillArgs.emails(args["to"]) else { return done(false, "to must be a list of up to 20 email addresses", nil) }
         guard let subject = SkillArgs.string(args["subject"], max: 500, allowEmpty: true) else { return done(false, "subject must be text up to 500 characters on one line", nil) }
         guard let body = SkillArgs.string(args["body"], max: 20_000, allowEmpty: true, multiline: true) else { return done(false, "body must be text up to 20000 characters", nil) }
@@ -98,7 +99,7 @@ enum Skills {
         """
         let list = NSAppleEventDescriptor.list()
         for (i, a) in to.enumerated() { list.insert(NSAppleEventDescriptor(string: a), at: i + 1) }
-        AppleScriptCall.run(src, handler: "compose", [list, NSAppleEventDescriptor(string: subject), NSAppleEventDescriptor(string: body)], notAllowed: mailNotAllowed) { r in
+        AppleScriptCall.run(src, handler: "compose", [list, NSAppleEventDescriptor(string: subject), NSAppleEventDescriptor(string: body)], notAllowed: mailNotAllowed, stop) { r in
             switch r {
             case .failure(let e): done(false, e.message, nil)
             case .success(let d):
@@ -109,7 +110,7 @@ enum Skills {
         }
     }
 
-    private static func mailSendDraft(_ args: [String: Any], _ done: @escaping SkillDone) {
+    private static func mailSendDraft(_ args: [String: Any], _ stop: ActStop, _ done: @escaping SkillDone) {
         guard let id = SkillArgs.int(args["id"], 1...Int(Int32.max), default: nil) else { return done(false, "id must be the id mail.compose returned", nil) }
         guard composed.contains(id) else { return done(false, "that draft was not composed by Robin in this run", nil) }
         let src = """
@@ -123,7 +124,7 @@ enum Skills {
             return "sent"
         end sendDraft
         """
-        AppleScriptCall.run(src, handler: "sendDraft", [NSAppleEventDescriptor(int32: Int32(id))], notAllowed: mailNotAllowed) { r in
+        AppleScriptCall.run(src, handler: "sendDraft", [NSAppleEventDescriptor(int32: Int32(id))], notAllowed: mailNotAllowed, stop) { r in
             switch r {
             case .failure(let e):
                 let gone = e.message.contains("Can\u{2019}t get") || e.message.contains("Can't get")
@@ -135,7 +136,7 @@ enum Skills {
         }
     }
 
-    private static func mailUnread(_ args: [String: Any], _ done: @escaping SkillDone) {
+    private static func mailUnread(_ args: [String: Any], _ stop: ActStop, _ done: @escaping SkillDone) {
         guard let limit = SkillArgs.int(args["limit"], 1...20, default: 10) else { return done(false, "limit must be 1 to 20", nil) }
         let src = """
         on unread(maxCount)
@@ -154,7 +155,7 @@ enum Skills {
             return out
         end unread
         """
-        AppleScriptCall.run(src, handler: "unread", [NSAppleEventDescriptor(int32: Int32(limit))], notAllowed: mailNotAllowed) { r in
+        AppleScriptCall.run(src, handler: "unread", [NSAppleEventDescriptor(int32: Int32(limit))], notAllowed: mailNotAllowed, stop) { r in
             switch r {
             case .failure(let e): done(false, e.message, nil)
             case .success(let d):
@@ -178,13 +179,17 @@ enum Skills {
     private static let calendarOff = "Calendar access is off. Open Robin’s settings to allow it."
 
     /// Runs `body` once Robin has full calendar access, asking the first time.
-    private static func withCalendar(_ done: @escaping SkillDone, _ body: @escaping @MainActor () -> Void) {
+    private static func withCalendar(_ stop: ActStop, _ done: @escaping SkillDone, _ body: @escaping @MainActor () -> Void) {
         switch EKEventStore.authorizationStatus(for: .event) {
         case .fullAccess:
             body()
         case .notDetermined:
             store.requestFullAccessToEvents { granted, _ in
-                Task { @MainActor in granted ? body() : done(false, calendarOff, nil) }
+                Task { @MainActor in
+                    // The prompt can stay open for minutes.
+                    if stop.isSet { return done(false, ActStop.error, nil) }
+                    granted ? body() : done(false, calendarOff, nil)
+                }
             }
         default:
             done(false, calendarOff, nil)
@@ -198,9 +203,9 @@ enum Skills {
         return d
     }
 
-    private static func calendarToday(_ args: [String: Any], _ done: @escaping SkillDone) {
+    private static func calendarToday(_ args: [String: Any], _ stop: ActStop, _ done: @escaping SkillDone) {
         guard let days = SkillArgs.int(args["days"], 1...31, default: 1) else { return done(false, "days must be 1 to 31", nil) }
-        withCalendar(done) {
+        withCalendar(stop, done) {
             let cal = Calendar.current
             let now = Date()
             guard let end = cal.date(byAdding: .day, value: days, to: cal.startOfDay(for: now)) else { return done(false, "bad date range", nil) }
@@ -210,7 +215,7 @@ enum Skills {
         }
     }
 
-    private static func calendarCreate(_ args: [String: Any], _ done: @escaping SkillDone) {
+    private static func calendarCreate(_ args: [String: Any], _ stop: ActStop, _ done: @escaping SkillDone) {
         guard let title = SkillArgs.string(args["title"], max: 200) else { return done(false, "title is required (one line, up to 200 characters)", nil) }
         guard let start = SkillArgs.date(args["start"]), let end = SkillArgs.date(args["end"]) else { return done(false, "start and end must be ISO 8601 times such as 2026-12-21T15:00:00", nil) }
         guard end > start, end.timeIntervalSince(start) <= 14 * 86_400 else { return done(false, "end must be after start, within 14 days", nil) }
@@ -219,7 +224,7 @@ enum Skills {
             guard let n = SkillArgs.string(args["notes"], max: 5000, allowEmpty: true, multiline: true) else { return done(false, "notes must be text up to 5000 characters", nil) }
             notes = n
         }
-        withCalendar(done) {
+        withCalendar(stop, done) {
             guard let target = store.defaultCalendarForNewEvents else { return done(false, "no calendar accepts new events", nil) }
             let e = EKEvent(eventStore: store)
             e.calendar = target
@@ -276,30 +281,44 @@ enum Skills {
         }
     }
 
-    private static func finderTrash(_ args: [String: Any], _ done: SkillDone) {
+    private static func finderTrash(_ args: [String: Any], _ stop: ActStop, _ done: @escaping SkillDone) {
         guard let raw = args["paths"] as? [Any], !raw.isEmpty, raw.count <= 20 else { return done(false, "paths must be a list of 1 to 20 paths", nil) }
         var paths: [String] = []
         for r in raw {
             guard let p = SkillArgs.absolutePath(r) else { return done(false, "every path must be an absolute path", nil) }
-            if let why = SkillArgs.trashRefusal(p, home: NSHomeDirectory()) { return done(false, why, nil) }
-            guard (try? FileManager.default.attributesOfItem(atPath: p)) != nil else { return done(false, "no such file or folder", nil) }
             paths.append(p)
         }
-        // Nothing is removed for good: trashItem moves to the Trash and can be put back.
-        var trashed: [String] = [], failed: [String] = []
-        for p in paths {
-            do { try FileManager.default.trashItem(at: URL(fileURLWithPath: p), resultingItemURL: nil); trashed.append(p) }
-            catch { failed.append(p) }
+        trash(paths, stop, done)
+    }
+
+    /// Off the main thread: a slow disk must not freeze the cards or a stop. Nothing is removed for good: `trashItem`
+    /// moves to the Trash and can be put back.
+    static func trash(_ paths: [String], _ stop: ActStop, refusal: @escaping @Sendable (String) -> String? = trashRefusal,
+                      move: @escaping @Sendable (String) throws -> Void = { try FileManager.default.trashItem(at: URL(fileURLWithPath: $0), resultingItemURL: nil) },
+                      _ done: @escaping SkillDone) {
+        Task.detached(priority: .userInitiated) {
+            for p in paths { if let why = refusal(p) { return await done(false, why, nil) } }
+            var trashed: [String] = [], failed: [String] = []
+            for p in paths {
+                if stop.isSet { failed.append(p); continue }
+                do { try move(p); trashed.append(p) } catch { failed.append(p) }
+            }
+            let (moved, rest) = (trashed, failed)
+            await MainActor.run {
+                done(rest.isEmpty, rest.isEmpty ? nil : "moved \(moved.count) of \(paths.count) to the Trash", ["trashed": moved, "failed": rest])
+            }
         }
-        let data: [String: Any] = ["trashed": trashed, "failed": failed]
-        if failed.isEmpty { done(true, nil, data) }
-        else { done(false, "moved \(trashed.count) of \(paths.count) to the Trash", data) }
+    }
+
+    nonisolated private static func trashRefusal(_ p: String) -> String? {
+        if let why = SkillArgs.trashRefusal(p, home: NSHomeDirectory()) { return why }
+        return (try? FileManager.default.attributesOfItem(atPath: p)) == nil ? "no such file or folder" : nil
     }
 
     // MARK: Browser
 
-    private static func browser(_ cmd: String, _ args: [String: Any], _ timeout: TimeInterval, _ done: @escaping SkillDone) {
-        BrowserBridge.shared.request(cmd: cmd, args: args, timeout: timeout, done: done)
+    private static func browser(_ cmd: String, _ args: [String: Any], _ timeout: TimeInterval, _ stop: ActStop, _ done: @escaping SkillDone) {
+        BrowserBridge.shared.request(cmd: cmd, args: args, timeout: timeout, stop: stop, done: done)
     }
 }
 
@@ -447,10 +466,10 @@ enum AppleScriptCall {
 
     @MainActor
     static func run(_ source: String, handler: String, _ params: [NSAppleEventDescriptor], notAllowed: String,
-                    _ done: @escaping @MainActor (Result<NSAppleEventDescriptor, SkillScriptError>) -> Void) {
+                    _ stop: ActStop, _ done: @escaping @MainActor (Result<NSAppleEventDescriptor, SkillScriptError>) -> Void) {
         let p = Box(value: params)
         queue.async {
-            let r = Box(value: execute(source, handler: handler, p.value, notAllowed: notAllowed))
+            let r = Box(value: stop.isSet ? .failure(.init(message: ActStop.error)) : execute(source, handler: handler, p.value, notAllowed: notAllowed))
             DispatchQueue.main.async { MainActor.assumeIsolated { done(r.value) } }
         }
     }
@@ -635,18 +654,19 @@ final class BrowserBridge: @unchecked Sendable {
     /// Text for a timed-out click, fill or open. The daemon and the model must not treat it as "did not happen".
     static let unknownOutcome = "the browser did not answer: it may or may not have happened. Do not repeat it; check the page first"
 
-    func request(cmd: String, args: [String: Any], timeout: TimeInterval, done: @escaping SkillDone) {
+    func request(cmd: String, args: [String: Any], timeout: TimeInterval, stop: ActStop = ActStop(), done: @escaping SkillDone) {
         let id = UUID().uuidString
         guard var line = try? JSONSerialization.data(withJSONObject: ["id": id, "cmd": cmd, "args": args] as [String: Any]) else {
             return fail(done, "bad arguments")
         }
         line.append(10)
         if let e = start() { return fail(done, e) }
-        attempt(id: id, cmd: cmd, line: line, timeout: timeout, done: done, until: Date().addingTimeInterval(3))
+        attempt(id: id, cmd: cmd, line: line, timeout: timeout, stop: stop, done: done, until: Date().addingTimeInterval(3))
     }
 
     /// Waits up to 3 s for the extension's host to connect (Chrome starts it, then it finds the socket within a second).
-    private func attempt(id: String, cmd: String, line: Data, timeout: TimeInterval, done: @escaping SkillDone, until: Date) {
+    private func attempt(id: String, cmd: String, line: Data, timeout: TimeInterval, stop: ActStop, done: @escaping SkillDone, until: Date) {
+        if stop.isSet { return fail(done, ActStop.error) }
         lock.lock()
         if let fd = hosts.last {
             pending[id] = Pending(fd: fd, done: done)
@@ -663,7 +683,7 @@ final class BrowserBridge: @unchecked Sendable {
             return fail(done, "Robin\u{2019}s Chrome extension is not connected. Install it (README, Skills P3) and keep Chrome open.")
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + 0.25) { [self] in
-            attempt(id: id, cmd: cmd, line: line, timeout: timeout, done: done, until: until)
+            attempt(id: id, cmd: cmd, line: line, timeout: timeout, stop: stop, done: done, until: until)
         }
     }
 

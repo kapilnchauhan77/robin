@@ -7,6 +7,8 @@ struct AXEntry {
     let role: String
     let secure: Bool
     let frame: CGRect
+    /// As the daemon got it.
+    var label = ""
 }
 
 /// Result of one walk: the JSON rows for the daemon and the live references behind them.
@@ -24,6 +26,10 @@ struct AXWalk: @unchecked Sendable {
     var document: String?
     /// The front window's frame (global points): a chat's sidebar is read only inside its left part.
     var frame: CGRect?
+    /// The process it read.
+    var pid: pid_t?
+    /// The window has more elements than there was time or room for.
+    var cut = false
 }
 
 /// The element references of the latest snapshot (taken by a `capture_screen` with `ax: true`).
@@ -31,11 +37,14 @@ struct AXWalk: @unchecked Sendable {
 final class ElementStore {
     static let shared = ElementStore()
     private(set) var snapshot = ""
+    /// The process its elements are from.
+    private(set) var pid: pid_t?
     private var entries: [String: AXEntry] = [:]
 
     func replace(_ w: AXWalk) -> String {
         snapshot = "s\(Int(nowMs()))"
         entries = w.entries
+        pid = w.pid
         return snapshot
     }
 
@@ -166,6 +175,27 @@ enum AXSnapshot {
         return nil
     }
 
+    private nonisolated static func label(_ a: Attrs, deadline: CFAbsoluteTime) -> String {
+        var label = [a.title, a.desc, a.placeholder, a.help].compactMap { $0 }
+            .first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) ?? ""
+        if a.role == "AXStaticText" { label = a.value ?? label }
+        if label.isEmpty, labelFromChild.contains(a.role) { label = childText(a.children, depth: 2, deadline: deadline) ?? "" }
+        return String(label.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+    }
+
+    /// The label an element has now. Nil: it is gone, or its app does not answer.
+    nonisolated static func label(of el: AXUIElement) -> String? {
+        AXUIElementSetMessagingTimeout(el, 0.25)
+        defer { AXUIElementSetMessagingTimeout(el, 0) }  // back to the usual one
+        return fetch(el).map { label($0, deadline: CFAbsoluteTimeGetCurrent() + 0.25) }
+    }
+
+    /// Whether two labels are of the same control. A time in one ("Pause, 0:42") runs on.
+    nonisolated static func sameLabel(_ a: String, _ b: String) -> Bool {
+        func still(_ s: String) -> String { s.replacingOccurrences(of: #"\d+(:\d\d)+"#, with: "0:00", options: .regularExpression) }
+        return a == b || still(a) == still(b)
+    }
+
     /// Chromium and Electron apps build their tree only when asked.
     private nonisolated static func prepare(_ app: AXUIElement, pid: pid_t) -> Bool {
         lock.lock()
@@ -211,6 +241,7 @@ enum AXSnapshot {
         var out = AXWalk()
         guard AXIsProcessTrusted() else { out.trusted = false; return out }
         guard let pid, pid != getpid() else { out.empty = "no_app"; return out }
+        out.pid = pid
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.05)
         if prepare(app, pid: pid) { Thread.sleep(forTimeInterval: 0.04) }
@@ -231,13 +262,7 @@ enum AXSnapshot {
             if let f = a.frame, f.width > 0, f.height > 0, !f.intersects(visible) { return }
             if a.subrole == "AXSecureTextField" { a.role = "AXSecureTextField" }
             if let r = rank(a.role), let f = a.frame, f.width >= 2, f.height >= 2 {
-                var label = [a.title, a.desc, a.placeholder, a.help].compactMap { $0 }
-                    .first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) ?? ""
-                if a.role == "AXStaticText" { label = a.value ?? label }
-                if label.isEmpty, labelFromChild.contains(a.role) {
-                    label = childText(a.children, depth: 2, deadline: deadline) ?? ""
-                }
-                label = String(label.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+                let label = label(a, deadline: deadline)
                 if a.role != "AXStaticText" || !label.isEmpty {
                     cands.append(Cand(el: el, rank: r, order: cands.count, a: a, label: label))
                 }
@@ -249,6 +274,7 @@ enum AXSnapshot {
             }
         }
         visit(win, depth: 0)
+        out.cut = nodes > maxNodes || cands.count > maxElements || CFAbsoluteTimeGetCurrent() > deadline
 
         cands.sort { $0.rank != $1.rank ? $0.rank < $1.rank : $0.order < $1.order }
         for (i, c) in cands.prefix(maxElements).enumerated() {
@@ -267,7 +293,7 @@ enum AXSnapshot {
             }
             if c.a.selected { row["selected"] = true }
             out.elements.append(row)
-            out.entries[id] = AXEntry(el: c.el, role: c.a.role, secure: secure, frame: f)
+            out.entries[id] = AXEntry(el: c.el, role: c.a.role, secure: secure, frame: f, label: c.label)
         }
         out.ms = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
         return out

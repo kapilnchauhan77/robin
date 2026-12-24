@@ -179,6 +179,7 @@ final class ScreenLook {
             var b = base
             b["elements"] = w.elements
             b["snapshot"] = ElementStore.shared.replace(w)
+            if w.cut { b["elements_cut"] = true }
             if let d = w.document { b["document"] = d }
             if let t = w.title, !t.isEmpty { b["window_title"] = t }
             if let f = w.frame { b["window_frame"] = ["x": f.minX.rounded(), "y": f.minY.rounded(), "w": f.width.rounded(), "h": f.height.rounded()] }

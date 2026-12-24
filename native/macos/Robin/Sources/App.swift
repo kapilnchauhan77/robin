@@ -298,6 +298,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         case "act":
             if let a = m["action"] as? [String: Any], let k = a["keys"] as? String, ["esc", "escape"].contains(k.lowercased()) { ink.letEscThrough() }
             hands.handle(m)
+        case "act_cancel":
+            if let id = m["id"] as? String { hands.cancel(id) }
         case "choice_card":
             guard let id = m["id"] as? String, let t = m["text"] as? String else { return }
             ink.clear()  // an older answer card or ink would sit where the buttons are, and Esc must reach the choice

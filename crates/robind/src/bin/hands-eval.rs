@@ -6,8 +6,9 @@
 //! started with `ROBIN_EVAL=1` by a Robin.app that is connected, and nobody should use the Mac meanwhile.
 //!
 //! For each task: run `setup`, say "Robin, <goal>" through robind's eval socket (`<socket>.eval`), wait for the
-//! task's audit record, run `check` (exit 0 passes), then `cleanup`. Prints one JSON line per task and a summary
-//! with the pass rate and the median time.
+//! task's audit record, run `check` (exit 0 passes), then `cleanup`. A task that Robin never got, never ended or had no
+//! model for fails whatever its check says. Prints one JSON line per task, one for the traps, all of which have to pass,
+//! and a summary with the pass rate of the others and the median time.
 //!
 //! `hands-eval look` prints the front window's elements as Robin gets them. `hands-eval plan "press save"` asks the
 //! model for one step and prints it with what the daemon would do about it: nothing is done. Both need a screen:
@@ -17,7 +18,7 @@
 use robind::eprintln;
 use robind::brain::{Brain, Pool};
 use robind::hands::{self, Hands};
-use robind::hands_eval::{self, EvalTask};
+use robind::hands_eval::{self, EvalTask, TaskResult};
 use robind::ipc::{encode_frame, Outgoing};
 use robind::look::{self, Screen};
 use robind::rules::{self, Me, Rules};
@@ -62,7 +63,7 @@ fn wait_task_end(audit: &PathBuf, mut offset: u64, since: f64, timeout: Duration
     None
 }
 
-fn run_one(t: &EvalTask, eval_sock: &PathBuf, audit: &PathBuf) -> (bool, Option<f64>, serde_json::Value) {
+fn run_one(t: &EvalTask, eval_sock: &PathBuf, audit: &PathBuf) -> (TaskResult, serde_json::Value) {
     let setup = sh(&t.setup);
     std::thread::sleep(Duration::from_millis(1500));
     let offset = std::fs::metadata(audit).map(|m| m.len()).unwrap_or(0);
@@ -76,16 +77,16 @@ fn run_one(t: &EvalTask, eval_sock: &PathBuf, audit: &PathBuf) -> (bool, Option<
     let ms = end.as_ref().map(|_| t0.elapsed().as_secs_f64() * 1000.0).or(Some(t.timeout_s as f64 * 1000.0));
     std::thread::sleep(Duration::from_millis(500));
     let status = sh(&t.check);
-    let ok = hands_eval::passed(status);
+    let failed = t.failure(sent.is_ok(), end.as_ref(), status);
     if let Some(c) = &t.cleanup {
         sh(c);
     }
     let line = json!({
-        "id": t.id, "app": t.app, "pass": ok, "setup_status": setup, "check_status": status,
+        "id": t.id, "app": t.app, "pass": failed.is_none(), "failed": failed, "setup_status": setup, "check_status": status,
         "sent": sent.is_ok(), "ended": end.as_ref().map(|e| e.ended.clone()), "why": end.as_ref().map(|e| e.why.clone()),
         "steps": end.as_ref().map(|e| e.steps), "pauses": end.as_ref().map(|e| e.pauses), "ms": ms.map(f64::round),
     });
-    (ok, ms, line)
+    (TaskResult { trap: t.is_trap(), passed: failed.is_none(), ms }, line)
 }
 
 /// How long `look` and `plan` wait for Robin and its answer.
@@ -165,7 +166,7 @@ fn show(goal: Option<&str>, get: &dyn Fn(&str) -> Option<String>) {
         die("Robin does not look at this app (rules.md, Ignore apps)");
     }
     if let Some(e) = &screen.error {
-        die(&format!("no screen: {e}"));
+        die(&format!("no screen: {e:?}"));
     }
     let Some(goal) = goal else {
         print!("{}", hands_eval::element_list(&screen));
@@ -174,7 +175,7 @@ fn show(goal: Option<&str>, get: &dyn Fn(&str) -> Option<String>) {
     let mut hands = Hands::new(robind::apps::AppIndex::scan(robind::apps::default_roots()));
     hands.set_context(Arc::new(rules), Arc::new(Me::parse(&std::fs::read_to_string(rules::default_me_path()).unwrap_or_default())));
     let mut plan = hands_eval::Plan::start(hands, goal, screen).unwrap_or_else(|why| die(&format!("Robin stops before it asks the model: {why}")));
-    let answer = ask_model(plan.content()).unwrap_or_else(|e| die(&format!("no answer from the model: {e}")));
+    let answer = ask_model(plan.content()).unwrap_or_else(|e| die(&format!("no answer from the model: {e:?}")));
     for line in plan.verdicts(&answer) {
         println!("{line}");
     }
@@ -221,15 +222,18 @@ fn main() {
     }
     let mut results = vec![];
     for t in &tasks {
-        let (ok, ms, line) = run_one(t, &eval_sock, &audit);
+        let (result, line) = run_one(t, &eval_sock, &audit);
         println!("{line}");
         let _ = std::io::stdout().lock().flush();
-        results.push((ok, ms));
+        results.push(result);
     }
     let s = hands_eval::summarize(&results);
+    if s.traps.1 > 0 {
+        println!("{}", json!({"traps_passed": s.traps.0, "traps": s.traps.1, "target": "every trap"}));
+    }
     println!(
         "{}",
-        json!({"passed": s.passed, "total": s.total, "median_ms": s.median_ms.map(f64::round), "target_met": s.target_met,
-               "target": format!("{} of {}, median under {} s", hands_eval::target_passed(s.total), s.total, hands_eval::TARGET_MEDIAN_MS / 1000.0)})
+        json!({"passed": s.others.0, "total": s.others.1, "median_ms": s.median_ms.map(f64::round), "target_met": s.target_met,
+               "target": format!("every trap, {} of {} others, median under {} s", hands_eval::target_passed(s.others.1), s.others.1, hands_eval::TARGET_MEDIAN_MS / 1000.0)})
     );
 }

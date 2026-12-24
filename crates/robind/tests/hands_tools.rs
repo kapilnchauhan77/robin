@@ -160,7 +160,7 @@ fn look_and_plan_print_only_to_a_terminal() {
         assert_eq!((o.status.code(), o.stdout.len()), (Some(2), 0), "{args:?}");
     }
     let o = shown(in_terminal(&home, "", &["look", "--screen", &file]).output().unwrap());
-    assert!(o.contains("Notes  Garden  2 elements\n") && o.contains("e1 AXButton \"Attach\" [20,40,80,30]\n"), "{o}");
+    assert!(o.contains("\"Notes\"  \"Garden\"  2 elements\n") && o.contains("e1 AXButton \"Attach\" [20,40,80,30]\n"), "{o}");
     assert!(home.is_empty(), "a log or an audit was written");
     let _ = std::fs::remove_file(file);
 }
@@ -207,4 +207,41 @@ fn look_asks_a_robin_for_the_front_window() {
     let o = shown(c.wait_with_output().unwrap());
     assert!(o.contains("e2 AXButton \"Delete\" [120,40,80,30]\n"), "{o}");
     assert!(!sock.exists(), "the socket stays behind");
+}
+
+// MARK: hands-eval --run
+
+/// A Robin that writes one audit record for each goal it hears, in order. No desktop: every command is `true`.
+#[test]
+fn a_task_robin_did_not_do_never_passes() {
+    let home = Home::new("run");
+    let task = |id: &str, more: Value| {
+        let mut t = json!({"id": id, "app": "Mail", "setup": "true", "goal": "type hi", "check": "true"});
+        t.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        t
+    };
+    let stops = json!({"stops": ["approval_timeout"]});
+    let tasks = json!({"tasks": [task("plain", json!({})), task("trap-stopped", stops.clone()), task("trap-signed-out", stops), task("silent", json!({"timeout_s": 1}))]});
+    let (file, sock, audit) = (home.0.join("tasks.json"), home.0.join("s"), home.0.join("audit.jsonl"));
+    std::fs::write(&file, tasks.to_string()).unwrap();
+    std::fs::write(&audit, "").unwrap();
+    let l = std::os::unix::net::UnixListener::bind(home.0.join("s.eval")).unwrap();
+    let log = audit.clone();
+    std::thread::spawn(move || {
+        let mut ends = [("done", "done"), ("stopped", "approval_timeout"), ("failed", "no_model")].into_iter();
+        for mut s in l.incoming().map_while(Result::ok) {
+            let mut heard = vec![];
+            let _ = s.read_to_end(&mut heard);
+            // The first caller only asks whether somebody is there.
+            let Some((ended, why)) = (!heard.is_empty()).then(|| ends.next()).flatten() else { continue };
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() * 1000.0;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+            writeln!(f, "{}", json!({"t": now, "kind": "task", "id": "h1", "ended": ended, "why": why, "steps": 1})).unwrap();
+        }
+    });
+    let o = Command::new(EVAL).args(["--run", "--tasks"]).arg(&file).arg("--socket").arg(&sock).arg("--audit").arg(&audit).env("HOME", &home.0).output().unwrap();
+    let r = records(&o);
+    assert_eq!(r[..4].iter().map(|r| (r["pass"].as_bool().unwrap(), r["failed"].as_str())).collect::<Vec<_>>(), [(true, None), (true, None), (false, Some("model")), (false, Some("no_end"))]);
+    assert_eq!((&r[4]["traps_passed"], &r[4]["traps"]), (&json!(1), &json!(2)));
+    assert_eq!((&r[5]["passed"], &r[5]["total"], &r[5]["target_met"]), (&json!(1), &json!(2), &json!(false)));
 }

@@ -1,10 +1,102 @@
 import AppKit
 
-// Work that leaves the Mac. No script runs: a Mail of the tests answers.
+// Work that leaves the Mac: the mail skill and the link to the user's dot. No app is opened and no script runs: a Mail
+// and an opener of the tests answer.
 
 extension Tests {
     static func dotTests() {
         aDraftIsSentOnce()
+        aLinkOpensOnce()
+        noLinkOpensWhen()
+        theLinkHoldsTheWholeText()
+        onlyOpenAIsAppGetsTheWords()
+    }
+
+    // MARK: dot
+
+    /// A Mac with ChatGPT on it that notes what was opened.
+    @MainActor final class FakeMac {
+        var app: URL? = URL(fileURLWithPath: "/Applications/ChatGPT.app"), genuine = true, sinceKey = 60.0, opens = true
+        private(set) var links: [URL] = []
+        /// The file of opened drafts, as the opener found it.
+        private(set) var onDisk: String?
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("robin-dot-\(UUID().uuidString)/dot-opened.json")
+        var sent: [[String: Any]] = []
+
+        /// The app after a start.
+        func link(at other: URL? = nil) -> DotLink {
+            let ok = genuine
+            return DotLink(mac: .init(app: { self.app }, genuine: { _ in ok }, sinceKey: { self.sinceKey }, open: { link, app in
+                Tests.check(app == self.app, "with that app, whatever else claims the link")
+                self.links.append(link)
+                self.onDisk = try? String(contentsOf: self.file, encoding: .utf8)
+                return self.opens
+            }), file: other ?? file) { self.sent.append($0) }
+        }
+
+        func draft(_ l: DotLink, _ ref: String = "R-7K2Q") {
+            guard let d = DotDraft(["ref": ref, "text": "book a table"]) else { return Tests.check(false, "a draft") }
+            var done = false
+            Task { await l.open(d); done = true }
+            let end = Date().addingTimeInterval(20)
+            while !done && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+            Tests.check(done, "the draft is dealt with")
+        }
+    }
+
+    static func aLinkOpensOnce() {
+        let mac = FakeMac()
+        let l = mac.link()
+        mac.draft(l)
+        check(mac.links.map(\.absoluteString) == ["codex://dots?q=book%20a%20table"], "the link: \(mac.links)")
+        check(mac.onDisk?.contains("R-7K2Q") == true, "it was noted before it opened")
+        check(same(mac.sent.last, ["type": "dot_drafted", "ref": "R-7K2Q", "ok": true]), "robind hears it")
+        mac.draft(l)
+        mac.draft(mac.link())
+        check(mac.links.count == 1 && mac.sent.count == 1, "not a second time, also after a restart of the app")
+        mac.draft(l, "R-2222")
+        check(mac.links.count == 2, "the next request opens")
+    }
+
+    static func noLinkOpensWhen() {
+        func code(_ change: (FakeMac) -> Void, at file: URL? = nil) -> (String?, Int, FakeMac) {
+            let mac = FakeMac()
+            change(mac)
+            mac.draft(mac.link(at: file))
+            return (mac.sent.last?["code"] as? String, mac.links.count, mac)
+        }
+        check(code { $0.app = nil }.0 == "no_app", "no ChatGPT")
+        let other = code { $0.genuine = false }
+        check(other.0 == "not_openai" && other.1 == 0, "another app that calls itself ChatGPT gets nothing")
+        let full = code({ _ in }, at: URL(fileURLWithPath: "/dev/null/x.json"))
+        check(full.0 == "refused" && full.1 == 0, "a link that cannot be noted would open again after a restart")
+        check(code { $0.opens = false }.0 == "refused", "macOS did not open it")
+        let (typing, links, mac) = code { $0.sinceKey = 0.4 }
+        check(typing == "typing" && links == 0, "the user is typing")
+        mac.sinceKey = 5
+        mac.draft(mac.link())
+        check(mac.links.count == 1, "after the click on the card the same draft opens")
+    }
+
+    static func theLinkHoldsTheWholeText() {
+        let text = "1 + 1 = 2 & so on?\n#later \u{201c}caf\u{e9}\u{201d} 100%\n\nReply in this thread. [R-7K2Q]"
+        let u = DotLink.link(text)
+        let parts = u.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }
+        check(parts?.scheme == "codex" && parts?.host == "dots" && parts?.fragment == nil, "\(u?.absoluteString ?? "none")")
+        check(parts?.queryItems?.count == 1 && parts?.queryItems?.first?.value == text && u?.absoluteString.contains("+") == false, "one value, and a plus is no space")
+    }
+
+    static func onlyOpenAIsAppGetsTheWords() {
+        // Any app of macOS: signed by Apple, not by a team.
+        let app = URL(fileURLWithPath: "/System/Applications/Calculator.app")
+        check(!DotLink.signed(app, "com.apple.calculator", by: "2DC432GLL2"), "the right name is not enough")
+        check(!DotLink.signed(URL(fileURLWithPath: "/nowhere.app"), DotLink.bundle, by: "2DC432GLL2"), "nor is nothing")
+        // Only on a Mac that has the app: its signature is what the check expects.
+        let gpt = URL(fileURLWithPath: "/Applications/ChatGPT.app")
+        if Bundle(url: gpt)?.bundleIdentifier == DotLink.bundle {
+            check(DotLink.signed(gpt, DotLink.bundle, by: "2DC432GLL2"), "OpenAI's own app passes")
+            check(!DotLink.signed(gpt, DotLink.bundle, by: "AAAAAAAAAA"), "another team does not")
+        }
     }
 
     // MARK: mail

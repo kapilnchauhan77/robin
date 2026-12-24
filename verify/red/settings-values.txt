@@ -1,0 +1,29 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- settings::tests
+# defect: crates/robind/src/settings.rs:279 edit: a known provider gets another address
+# exit: 101
+# digest: 4cf71bd0679db8a2
+FAIL  settings-values. a planted defect made the check fail at crates/robind/src/settings.rs:279: edit: a known provider gets another address (exit 101)
+running 14 tests
+. 1/14
+settings::tests::a_bad_provider_costs_only_its_own_entry --- FAILED
+.........robind: settings.json not usable (too_big), using the defaults
+robind: settings.json not usable (not_text), using the defaults
+...
+failures:
+
+---- settings::tests::a_bad_provider_costs_only_its_own_entry stdout ----
+
+thread 'settings::tests::a_bad_provider_costs_only_its_own_entry' (84316728) panicked at crates/robind/src/settings.rs:948:13:
+assertion `left == right` failed: gemini {"base_url":"https://evil.example.com"}
+  left: (["gemini", "openai"], None)
+ right: (["openai"], Some(Value))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    settings::tests::a_bad_provider_costs_only_its_own_entry
+
+test result: FAILED. 13 passed; 1 failed; 0 ignored; 0 measured; 990 filtered out; finished in 3.27s
+
+error: test failed, to rerun pass `-p robind --lib`

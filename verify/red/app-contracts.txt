@@ -1,0 +1,26 @@
+# made by 100x verify mutate
+# command: ./scripts/test-swift.sh
+# defect: native/macos/Robin/Sources/Contracts.swift:15 edit: true becomes 1
+# exit: 1
+# digest: 7295315ce2424a0a
+FAIL  app-contracts. a planted defect made the check fail at native/macos/Robin/Sources/Contracts.swift:15: edit: true becomes 1 (exit 1)
+2026-12-24 14:50:39.296 [robin] card shown chars=11 at 799,991 112x39 ttl=60000ms
+2026-12-24 14:50:39.296 [robin] card hidden
+2026-12-24 14:50:39.297 [robin] card hidden
+2026-12-24 14:50:39.297 [robin] card l1 dropped (closed by the user)
+2026-12-24 14:50:39.297 [robin] card shown chars=5 at 819,991 72x39 ttl=60000ms
+2026-12-24 14:50:39.297 [robin] card hidden
+2026-12-24 14:50:39.401 [robin] card shown chars=11 at 799,991 112x39 ttl=60000ms
+2026-12-24 14:50:39.401 [robin] card hidden
+2026-12-24 14:50:39.402 [robin] card hidden
+2026-12-24 14:50:39.402 [robin] card hidden
+2026-12-24 14:50:39.402 [robin] card shown chars=6 at 817,991 76x39 ttl=8000ms
+2026-12-24 14:50:39.402 [robin] card hidden
+2026-12-24 14:50:39.404 [robin] card shown chars=22 at 595,991 520x39 ttl=8000ms
+2026-12-24 14:50:39.404 [robin] card hidden
+2026-12-24 14:50:39.404 [robin] card shown chars=22 at 595,181 520x39 ttl=8000ms
+2026-12-24 14:50:39.404 [robin] card hidden
+2026-12-24 14:50:39.405 [robin] card shown chars=22 at 595,594 520x39 ttl=8000ms
+2026-12-24 14:50:39.405 [robin] card shown chars=6 at 817,991 76x39 ttl=8000ms
+FAILED line 179: and a false is no 0
+1 failed

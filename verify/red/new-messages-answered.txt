@@ -1,0 +1,24 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --test smoke -- typed_words
+# defect: crates/robind/src/main.rs:3080 edit: the bar waits for ever
+# exit: 101
+# digest: bfb69ba771ba244f
+FAIL  new-messages-answered. a planted defect made the check fail at crates/robind/src/main.rs:3080: edit: the bar waits for ever (exit 101)
+running 1 test
+typed_words_are_answered_and_every_new_message_is_taken --- FAILED
+
+failures:
+
+---- typed_words_are_answered_and_every_new_message_is_taken stdout ----
+
+thread 'typed_words_are_answered_and_every_new_message_is_taken' (86274416) panicked at crates/robind/tests/smoke.rs:206:47:
+an answer
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    typed_words_are_answered_and_every_new_message_is_taken
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 14 filtered out; finished in 2.91s
+
+error: test failed, to rerun pass `-p robind --test smoke`

@@ -1,11 +1,11 @@
-$ PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- risk_words safety:: a_never_send
+$ PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- risk_words safety:: a_never_send a_dialog_that_deletes
 mutate risk-words-languages
-files crates/robind/src/safety.rs
-planted 1 edits from the list you wrote.
-killed    1. The check failed on a planted defect.
+files crates/robind/src/safety.rs, crates/robind/src/risk_words.rs
+planted 7 edits from the list you wrote.
+killed    7. The check failed on a planted defect.
 survived  0. The check passed with the defect in place.
 invalid   0. The edit left code that does not parse, so it was not run.
-score     1 of 1 caught of the defects that ran, 100%.
+score     7 of 7 caught of the defects that ran, 100%.
 
 What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
 A count is about the defects planted and says nothing about the ones that were not.
@@ -13,4 +13,10 @@ Edits are single and come from a fixed list, so a defect that needs two is not m
 The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
 
 every defect
-  killed    crates/robind/src/safety.rs:246  edit: a label is read as the text a confirm button answers. exit 101
+  killed    crates/robind/src/safety.rs:307  edit: a refusal asks and a yes does not. exit 101
+  killed    crates/robind/src/safety.rs:300  edit: a button that refuses beside it no longer shows a dialog. exit 101
+  killed    crates/robind/src/safety.rs:279  edit: Close beside Close your account? counts as a refusal. exit 101
+  killed    crates/robind/src/safety.rs:510  edit: Cmd-D in a Don't Save dialog goes through. exit 101
+  killed    crates/robind/src/safety.rs:428  edit: Cmd-Shift-Q goes through. exit 101
+  killed    crates/robind/src/safety.rs:520  edit: Space with an unknown focus goes through. exit 101
+  killed    crates/robind/src/risk_words.rs:36  edit: the German sign out buttons go through. exit 101

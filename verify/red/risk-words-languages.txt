@@ -1,27 +1,45 @@
 # made by 100x verify mutate
-# command: PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- risk_words safety:: a_never_send
-# defect: crates/robind/src/safety.rs:246 edit: a label is read as the text a confirm button answers
+# command: PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- risk_words safety:: a_never_send a_dialog_that_deletes
+# defect: crates/robind/src/safety.rs:307 edit: a refusal asks and a yes does not
 # exit: 101
-# digest: 36142cf78977154c
-FAIL  risk-words-languages. a planted defect made the check fail at crates/robind/src/safety.rs:246: edit: a label is read as the text a confirm button answers (exit 101)
-running 22 tests
-..................... 21/22
-risk_words::tests::a_button_that_sends_deletes_or_pays_asks_in_every_language --- FAILED
-
+# digest: 3a4a1431c3aa2f76
+FAIL  risk-words-languages. a planted defect made the check fail at crates/robind/src/safety.rs:307: edit: a refusal asks and a yes does not (exit 101)
+running 27 tests
+hands::tests::a_dialog_that_deletes_or_discards_waits_for_the_ok_whatever_its_button_or_key --- FAILED
+.. 3/27
+risk_words::tests::a_dialog_in_another_language_lets_only_a_refusal_through --- FAILED
+...... 10/27
+safety::tests::a_dialog_that_asks_something_risky_lets_only_a_refusal_through --- FAILED
+................
 failures:
 
----- risk_words::tests::a_button_that_sends_deletes_or_pays_asks_in_every_language stdout ----
+---- hands::tests::a_dialog_that_deletes_or_discards_waits_for_the_ok_whatever_its_button_or_key stdout ----
 
-thread 'risk_words::tests::a_button_that_sends_deletes_or_pays_asks_in_every_language' (90696794) panicked at crates/robind/src/risk_words.rs:458:9:
-assertion `left == right` failed
-  left: [("send", "Verwijderd bericht verzenden")]
- right: []
+thread 'hands::tests::a_dialog_that_deletes_or_discards_waits_for_the_ok_whatever_its_button_or_key' (96420623) panicked at crates/robind/src/hands.rs:2852:9:
+assertion failed: !run(press.clone(),
+        dialog("Go ahead", "Options", "Blog posts", "Delete 3 files?"))
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
+---- risk_words::tests::a_dialog_in_another_language_lets_only_a_refusal_through stdout ----
+
+thread 'risk_words::tests::a_dialog_in_another_language_lets_only_a_refusal_through' (96420666) panicked at crates/robind/src/risk_words.rs:679:17:
+assertion `left == right` failed: Möchten Sie 3 Fotos löschen? Ja, ich bin sicher
+  left: Allow
+ right: Ask(Consequential)
+
+---- safety::tests::a_dialog_that_asks_something_risky_lets_only_a_refusal_through stdout ----
+
+thread 'safety::tests::a_dialog_that_asks_something_risky_lets_only_a_refusal_through' (96420696) panicked at crates/robind/src/safety.rs:657:13:
+assertion `left == right` failed: Yes, I'm sure
+  left: Allow
+ right: Ask(Consequential)
+
 
 failures:
-    risk_words::tests::a_button_that_sends_deletes_or_pays_asks_in_every_language
+    hands::tests::a_dialog_that_deletes_or_discards_waits_for_the_ok_whatever_its_button_or_key
+    risk_words::tests::a_dialog_in_another_language_lets_only_a_refusal_through
+    safety::tests::a_dialog_that_asks_something_risky_lets_only_a_refusal_through
 
-test result: FAILED. 21 passed; 1 failed; 0 ignored; 0 measured; 983 filtered out; finished in 0.34s
+test result: FAILED. 24 passed; 3 failed; 0 ignored; 0 measured; 1035 filtered out; finished in 1.19s
 
 error: test failed, to rerun pass `-p robind --lib`

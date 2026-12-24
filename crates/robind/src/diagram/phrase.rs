@@ -2,7 +2,7 @@
 //! "stop drawing" and "start a diagram", and where a new clause shows that the talk goes on. Words are normalised.
 //! Only what is clear is decided here, so that it is quick. The rest goes to the model (`asks_end` checks its answer).
 
-use super::graph::names;
+use super::graph::{label_words, same_thing, same_words, telling_words};
 use crate::apps::normalize;
 
 /// Sounds that are no words.
@@ -308,10 +308,6 @@ pub fn box_order(text: &str, opens: bool) -> BoxOrder {
 }
 
 fn clause_order(w: &[String], opens: bool) -> BoxOrder {
-    const BOXES: &[&str] = &["box", "boxes", "shape", "shapes", "node", "nodes", "block", "bubble"];
-    const DRAWS: &[&str] = &["draw", "create", "make", "sketch", "show", "bring", "restore"];
-    // These put a part into the picture, so the thing after them is no picture: "add the payment process".
-    const ADDS: &[&str] = &["add", "include", "insert", "put", "place"];
     const PICTURE: &[&str] = &["diagram", "drawing", "flowchart", "map", "chart", "picture", "whiteboard", "title"];
     const SUBJECT: &[&str] = &["flow", "process", "architecture", "overview"];
     const AWAY: &[&str] = &["remove", "delete", "drop", "erase", "hide", "take", "undo", "without", "dont", "not", "never"];
@@ -349,13 +345,125 @@ fn clause_order(w: &[String], opens: bool) -> BoxOrder {
 /// These words ask for the box `label`, which the model draws in its answer to them. `request`: they were said to Robin
 /// for sure.
 pub fn asks_for(text: &str, opens: bool, request: bool, label: &str) -> bool {
-    // "Draw a box for it": the model knows for what.
-    let it = || text.split_whitespace().any(|w| matches!(normalize(w).as_str(), "it" | "that" | "this"));
     match box_order(text, opens) {
-        BoxOrder::Yes => names(text, label) || it(),
-        BoxOrder::Perhaps => request && names(text, label),
+        BoxOrder::Yes => orders(text, label) || clauses(text).iter().any(|w| for_it(w)),
+        BoxOrder::Perhaps => request && clauses(text).iter().any(|w| names_box(w, label)),
         BoxOrder::No => false,
     }
+}
+
+const BOXES: &[&str] = &["box", "boxes", "shape", "shapes", "node", "nodes", "block", "bubble"];
+const DRAWS: &[&str] = &["draw", "create", "make", "sketch", "show", "bring", "restore"];
+/// These put a part into the picture, so the thing after them is no picture: "add the payment process".
+const ADDS: &[&str] = &["add", "include", "insert", "put", "place"];
+
+fn clauses(text: &str) -> Vec<Vec<&str>> {
+    text.split(['.', ',', ';', ':', '!', '?']).map(|c| c.split_whitespace().filter(|w| !normalize(w).is_empty()).collect()).collect()
+}
+
+/// The word at `i` can stand beside the name of a box and is no part of it: "there", "please", "connected".
+fn beside(w: &[&str], i: usize) -> bool {
+    const BESIDE: &[&str] = &[
+        "there", "here", "too", "again", "now", "please", "first", "then", "so", "back", "today", "right", "left", "top", "bottom", "side", "middle", "corner", "once", "twice",
+        "up", "down", "somewhere", "instead", "thanks", "thank", "connected", "linked", "joined", "attached", "colored", "coloured", "placed", "marked", "yes", "exactly",
+        "one", "new", "another", "second", "third", "extra", "additional", "more", "big", "small", "need", "want", "have", "get", "could", "should", "must", "us", "me",
+        "diagram", "drawing", "picture", "board", "whiteboard", "connect", "using",
+    ];
+    let x = normalize(w[i]);
+    let x = x.as_str();
+    // "The checkout service calls Stripe" goes on, and "order returns" is a name. So is "order message".
+    let does = DOES.contains(&x) && w.get(i + 1).is_some_and(|n| !BOXES.contains(&normalize(n).as_str()));
+    let known = [BESIDE, BOXES, DRAWS, ADDS, TAKES, THE, WHO, IS, LEADS].iter().any(|l| l.contains(&x)) && !matches!(x, "message" | "note" | "text");
+    known || does || is_um(x) || is_name(x) || is_speaker(x) || takes_back(x)
+}
+
+/// Which words of the clause `w` are of the name `label`. "Payment" in "payment gateway" is not of "Payment Service":
+/// the name there goes on to another thing.
+fn of_name(w: &[&str], label: &str) -> Vec<bool> {
+    let name = label_words(label);
+    let mut is: Vec<bool> = w.iter().map(|x| label_words(x)).map(|x| !x.is_empty() && x.iter().all(|x| name.contains(x))).collect();
+    let mut i = 0;
+    while i < w.len() {
+        let end = (i..w.len()).find(|&k| !is[k]).unwrap_or(w.len());
+        if end > i && end < w.len() && !beside(w, end) && !same_thing(&w[i..=end].join(" "), label) {
+            is[i..end].fill(false);
+        }
+        i = end + 1;
+    }
+    is
+}
+
+fn said(w: &[&str], is: &[bool]) -> Vec<String> {
+    w.iter().zip(is).filter(|(_, is)| **is).flat_map(|(x, _)| label_words(x)).collect()
+}
+
+/// The clause names the box `label`: all of its name is there, but for the generic words, and not a longer name.
+fn names_box(w: &[&str], label: &str) -> bool {
+    let (said, name) = (said(w, &of_name(w, label)), telling_words(label));
+    !name.is_empty() && name.iter().all(|x| said.contains(x))
+}
+
+/// The order `text` can mean the box `label`: it names it, or it says a word of the name and nothing else that tells
+/// ("add a checkout box" for "Checkout Flow", and not "add a checkout database").
+pub fn orders(text: &str, label: &str) -> bool {
+    clauses(text).iter().any(|w| {
+        let is = of_name(w, label);
+        let said = said(w, &is);
+        let part = || telling_words(label).iter().any(|x| said.contains(x)) && (0..w.len()).all(|i| is[i] || beside(w, i));
+        names_box(w, label) || part()
+    })
+}
+
+/// "Draw a box for it", "put that on the board": the model knows what is meant. Not "add a queue to this".
+fn for_it(c: &[&str]) -> bool {
+    let w: Vec<String> = c.iter().map(|x| normalize(x)).collect();
+    let is = |list: &[&str], i: Option<usize>| i.and_then(|i| w.get(i)).is_some_and(|x| list.contains(&x.as_str()));
+    (1..w.len()).filter(|&i| is(&["it", "that", "this"], Some(i))).any(|i| {
+        let object = is(DRAWS, Some(i - 1)) || is(ADDS, Some(i - 1));
+        let whose = is(&["for", "of"], Some(i - 1)) && (is(BOXES, i.checked_sub(2)) || is(&["one"], i.checked_sub(2)));
+        (object || whose) && (i + 1 == w.len() || beside(c, i + 1))
+    })
+}
+
+/// The order `text` asks for one more box with the name `label`, though the box `there` has a name like it: "add another
+/// box called Redis", "a second worker box". Also by an exact name of its own: "add a box called Redis" beside "Redis Cache".
+pub fn orders_another(text: &str, label: &str, there: &str) -> bool {
+    const MORE: &[&str] = &["another", "second", "third", "fourth", "extra", "additional"];
+    clauses(text).iter().any(|c| {
+        let w: Vec<String> = c.iter().map(|x| normalize(x)).collect();
+        let is = of_name(c, label);
+        // The name begins at `j`, with all of its words that tell.
+        let name = |j: usize| {
+            let end = (j..w.len()).find(|&k| !is[k]).unwrap_or(w.len());
+            let words = said(&c[j..end], &is[j..end]);
+            (telling_words(label).iter().all(|x| words.contains(x))).then(|| c[j..end].join(" "))
+        };
+        (0..w.len()).any(|i| {
+            let before = i.checked_sub(1).map_or("", |k| w[k].as_str());
+            let more = MORE.contains(&w[i].as_str()) || w[i] == "more" && before == "one" || w[i] == "new" && !matches!(before, "the" | "our" | "this" | "that");
+            let from = (i + 1..w.len()).find(|&k| !BOXES.contains(&w[k].as_str()) && !matches!(w[k].as_str(), "called" | "named" | "for" | "the")).unwrap_or(w.len());
+            let called = matches!(w[i].as_str(), "called" | "named") && !same_words(label, there);
+            more && name(from).is_some() || called && name(i + 1).is_some_and(|n| same_words(&n, label))
+        })
+    })
+}
+
+/// `text` gives the box `now` the name `new`: "rename sign in to welcome", "sign in should say welcome". Not "connect
+/// login to redis", when the model sends the old name along.
+pub fn renames(text: &str, now: &str, new: &str) -> bool {
+    const RENAMES: &[&str] = &["rename", "renamed", "relabel"];
+    const CHANGES: &[&str] = &["change", "make", "should", "now", "say", "says", "be", "replace", "instead", "call", "called", "name", "named", "label", "labelled", "labeled"];
+    let w: Vec<String> = text.split_whitespace().map(normalize).collect();
+    let words = label_words(text);
+    let all = |l: &str| !label_words(l).is_empty() && label_words(l).iter().all(|x| words.contains(x));
+    let any = |list: &[&str]| w.iter().any(|x| list.contains(&x.as_str()));
+    // "Change it to welcome", "it should be called welcome".
+    let it = w.windows(2).any(|p| match p[0].as_str() {
+        "change" | "call" | "name" | "label" => matches!(p[1].as_str(), "it" | "that" | "this"),
+        "be" | "is" | "its" => matches!(p[1].as_str(), "called" | "named" | "labelled" | "labeled"),
+        _ => false,
+    });
+    all(new) && (any(RENAMES) || it || any(CHANGES) && all(now))
 }
 
 /// Robin's name, a normalised word.
@@ -372,20 +480,20 @@ const TAKES: &[&str] = &[
     "those", "each", "every", "all", "both", "but", "towards", "without", "within", "per", "via", "off", "out", "along", "against", "showing", "show",
 ];
 const THE: &[&str] = &["the", "a", "an", "our", "my", "their", "each", "every", "all", "these", "those", "this", "some", "no", "its", "his", "her", "your"];
+const IS: &[&str] = &[
+    "is", "are", "was", "were", "has", "have", "had", "does", "did", "do", "will", "can", "could", "would", "may", "might", "isnt", "arent", "wasnt", "cant",
+    "wont", "doesnt", "never", "always",
+];
+const DOES: &[&str] = &[
+    "sends", "goes", "calls", "runs", "reads", "writes", "stores", "checks", "gets", "takes", "works", "opens", "finds", "comes", "keeps", "uses", "talks",
+    "handles", "feeds", "holds", "pulls", "pushes", "returns", "creates", "makes", "owns", "picks", "puts", "gives", "asks", "tells", "waits", "starts", "ends",
+    "shows", "moves", "looks", "needs", "wants", "says", "sits", "happens", "means",
+];
 const WHO: &[&str] = &["it", "we", "i", "they", "he", "she", "there", "you"];
 
 /// A clause of its own begins at `k`: "the balancer is managed by …", "and then the queue sends it", "it never writes".
 /// The words so far then end there. In doubt they stay together.
 pub fn clause(w: &[String], k: usize) -> bool {
-    const IS: &[&str] = &[
-        "is", "are", "was", "were", "has", "have", "had", "does", "did", "do", "will", "can", "could", "would", "may", "might", "isnt", "arent", "wasnt", "cant",
-        "wont", "doesnt", "never", "always",
-    ];
-    const DOES: &[&str] = &[
-        "sends", "goes", "calls", "runs", "reads", "writes", "stores", "checks", "gets", "takes", "works", "opens", "finds", "comes", "keeps", "uses", "talks",
-        "handles", "feeds", "holds", "pulls", "pushes", "returns", "creates", "makes", "owns", "picks", "puts", "gives", "asks", "tells", "waits", "starts", "ends",
-        "shows", "moves", "looks", "needs", "wants", "says", "sits", "happens", "means",
-    ];
     // A relative clause, or something else begins.
     const BREAKS: &[&str] = &["that", "which", "who", "where", "and", "or", "to", "from", "with", "called", "named", "the", "a", "an", "so", "if", "when", "while"];
     let word = |i: usize| w.get(i).map_or("", String::as_str);

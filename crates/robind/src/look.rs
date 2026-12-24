@@ -31,7 +31,7 @@ const MAX_LABEL: usize = 40;
 const MAX_SAY: usize = 600;
 
 pub const ERR_IGNORED: &str = "That app is on your ignore list in rules.md, so I didn\u{2019}t look.";
-pub const ERR_NO_SCREEN: &str = "Allow Screen Recording for Robin in System Settings, then say \u{201C}Robin, restart\u{201D}.";
+pub const ERR_NO_SCREEN: &str = "Allow Screen Recording in Robin’s settings, then say \u{201C}Robin, restart\u{201D}.";
 /// Granted after launch: macOS shows this process the wallpaper only until it restarts.
 pub const ERR_RESTART: &str = "Screen Recording is on, but Robin sees only the desktop until it restarts. Say \u{201C}Robin, restart\u{201D}.";
 pub const ERR_CAPTURE: &str = "I couldn't capture the screen. If you just allowed Screen Recording, say \u{201C}Robin, restart\u{201D}.";

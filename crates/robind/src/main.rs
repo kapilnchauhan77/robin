@@ -1592,6 +1592,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let _ = lock.set_len(0);
         let _ = (&lock).write_all(format!("{}\n", std::process::id()).as_bytes());
     }
+    // An earlier robind that was killed could not end its agents: they would go on in a project with nobody to stop them.
+    let left = agents::keep_runs_in(lock_path.with_file_name("runs"));
+    if left > 0 {
+        eprintln!("robind: ended {left} agent run(s) that an earlier robind left behind");
+    }
 
     let mut audit = Audit::open(&audit_path)?;
     let mut engine = Engine::new(AppIndex::scan(default_roots()));

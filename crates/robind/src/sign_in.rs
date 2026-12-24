@@ -150,12 +150,14 @@ pub fn done_code(end: End, account: Account) -> Option<&'static str> {
 /// The process group of the running sign-in, 0 for none, for an end of robind that drops nothing.
 static RUNNING: AtomicI32 = AtomicI32::new(0);
 
-/// Ends the running sign-in and everything it started. For any thread, right before robind ends at once.
+/// Ends the running sign-in, the agents' runs and everything they started. For any thread, right before robind ends at
+/// once.
 pub fn end_running() {
     drop(Group(Some(RUNNING.swap(0, Ordering::SeqCst))));
+    crate::agents::end_runs();
 }
 
-/// A panic aborts a release robind, and an abort drops nothing: the sign-in ends first.
+/// A panic aborts a release robind, and an abort drops nothing: what must not outlive it ends first.
 pub fn end_on_panic() {
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

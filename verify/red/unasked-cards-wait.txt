@@ -1,29 +1,37 @@
 # made by 100x verify mutate
-# command: PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$HOME/.cache/robin-build/target-final-rust cargo test -q -p robind --lib --test smoke -- an_update_waits two_updates the_screen_says a_result_waits a_trigger_under a_card_nobody_asked news_that_comes
-# defect: crates/robind/src/main.rs:725 edit: held_back forgets the screen
+# command: PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$HOME/.cache/robin-build/target-final-rust cargo test -q -p robind --lib --test smoke -- an_update_waits two_updates the_screen_says a_result_waits a_trigger_under a_card_nobody_asked an_agents_card_waits news_that_comes
+# defect: crates/robind/src/main.rs:2725 edit: the cards of a question or task that ends go out after the unasked parts looked at the screen
 # exit: 101
-# digest: 4a096f577fac717b
-FAIL  unasked-cards-wait. a planted defect made the check fail at crates/robind/src/main.rs:725: edit: held_back forgets the screen (exit 101)
+# digest: f8ee0df38565f3ca
+FAIL  unasked-cards-wait. a planted defect made the check fail at crates/robind/src/main.rs:2725: edit: the cards of a question or task that ends go out after the unasked parts looked at the screen (exit 101)
 running 5 tests
 .....
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 1063 filtered out; finished in 0.09s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 1063 filtered out; finished in 0.17s
 
 
-running 2 tests
-a_card_nobody_asked_for_waits_until_the_answer_has_gone --- FAILED
-.
+running 3 tests
+an_agents_card_waits_until_the_error_of_a_question_that_ran_out_of_time_was_read --- FAILED
+. 2/3
+news_that_comes_while_an_answer_is_on_its_way_waits_until_it_was_read --- FAILED
+
 failures:
 
----- a_card_nobody_asked_for_waits_until_the_answer_has_gone stdout ----
+---- an_agents_card_waits_until_the_error_of_a_question_that_ran_out_of_time_was_read stdout ----
 
-thread 'a_card_nobody_asked_for_waits_until_the_answer_has_gone' (95964717) panicked at crates/robind/tests/smoke.rs:390:5:
-3.006203459s
+thread 'an_agents_card_waits_until_the_error_of_a_question_that_ran_out_of_time_was_read' (97025067) panicked at crates/robind/tests/smoke.rs:420:5:
+21µs
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
+---- news_that_comes_while_an_answer_is_on_its_way_waits_until_it_was_read stdout ----
+
+thread 'news_that_comes_while_an_answer_is_on_its_way_waits_until_it_was_read' (97025068) panicked at crates/robind/tests/smoke.rs:818:43:
+then the news
+
 
 failures:
-    a_card_nobody_asked_for_waits_until_the_answer_has_gone
+    an_agents_card_waits_until_the_error_of_a_question_that_ran_out_of_time_was_read
+    news_that_comes_while_an_answer_is_on_its_way_waits_until_it_was_read
 
-test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 27 filtered out; finished in 13.65s
+test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 27 filtered out; finished in 22.65s
 
 error: test failed, to rerun pass `-p robind --test smoke`

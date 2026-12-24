@@ -9,7 +9,7 @@ struct Banner: Sendable {
 }
 
 /// P5 notification summary: reads Notification Center banners (process `com.apple.notificationcenterui`) through
-/// Accessibility and sends `notification{app, title, body, t}` to robind. A light poll every 2 s: with no banner on
+/// Accessibility and sends `notification{app, names, title, body, t}` to robind. A light poll every 2 s: with no banner on
 /// screen it reads one attribute. robind decides what to ignore (rules.md `## Ignore apps`); the app only reads.
 /// The log gets counts only, never what a banner says.
 @MainActor
@@ -59,11 +59,10 @@ final class NotificationWatcher {
     }
 
     /// A banner has one of the app's names, and the list of ignored apps can have another.
-    private func name(_ banner: String) -> String {
-        let shown = AppNames(name: plainName(banner)), ignored = rules()?.ignoreApps ?? []
-        if ignored.isEmpty || shown.name.isEmpty { return shown.name }
-        if let e = shown.entry(in: ignored) { return e }
-        return running().first { $0.entry(in: [shown.name]) != nil }?.entry(in: ignored) ?? shown.name
+    private func names(_ banner: String) -> AppNames {
+        var a = AppNames(name: plainName(banner))
+        if !a.name.isEmpty { a.others = running().first { $0.entry(in: [a.name]) != nil }?.all ?? [] }
+        return a
     }
 
     func deliver(_ banners: [Banner]) {
@@ -73,7 +72,8 @@ final class NotificationWatcher {
         var sent = 0
         for b in fresh(banners, now: now) {
             if b.app.caseInsensitiveCompare("Robin") == .orderedSame { continue }
-            daemon.send(["type": "notification", "app": name(b.app), "title": b.title, "body": String(b.body.prefix(1000)), "t": now])
+            let app = names(b.app)
+            daemon.send(["type": "notification", "app": app.entry(in: rules()?.ignoreApps ?? []) ?? app.name, "names": app.all, "title": b.title, "body": String(b.body.prefix(1000)), "t": now])
             sent += 1
         }
         if sent > 0 { log("notifications sent=\(sent)") }

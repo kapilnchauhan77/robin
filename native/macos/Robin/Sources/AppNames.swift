@@ -1,7 +1,7 @@
 import AppKit
 
 /// An app can have three names: that of its file ("iTerm"), the one it shows, and the one macOS gives it while it runs
-/// ("iTerm2"). A line in rules.md can have any of them, and robind compares it with the one name that it gets from here.
+/// ("iTerm2"). A line in rules.md can have any of them, so robind gets them all.
 struct AppNames: Equatable, Sendable {
     /// The one macOS gives it while it runs.
     var name: String
@@ -9,7 +9,8 @@ struct AppNames: Equatable, Sendable {
     var file = ""
     var others: [String] = []
 
-    var all: [String] { [name, file] + others }
+    /// Each name once, the one it runs with first.
+    var all: [String] { ([name, file] + others).reduce(into: []) { if !$1.isEmpty && !$0.contains($1) { $0.append($1) } } }
 }
 
 extension AppNames {
@@ -35,10 +36,10 @@ extension AppNames {
     }
 
     /// The line of the list that has one of these names, as it stands there.
-    func entry(in list: [String]) -> String? { list.first { line in all.contains { !$0.isEmpty && sameName($0, line) } } }
+    func entry(in list: [String]) -> String? { list.first { line in all.contains { sameName($0, line) } } }
 
-    /// What robind gets as the name of this app. The name it runs with, unless rules.md has it under another one: then that
-    /// one, so the line counts.
+    /// `name` in what robind gets, next to `names` with all of them: a robind that reads only this one compares it alone.
+    /// The name it runs with, unless rules.md has the app under another one: then that one, so the line counts.
     func forRobind(_ r: SettingsState.Rules?) -> String {
         guard let r else { return name }
         if let e = entry(in: r.ignoreApps) { return e }

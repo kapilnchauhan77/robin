@@ -472,6 +472,7 @@ extension Tests {
         check(ScreenLook.ignored(["zq\u{2060}ch\u{AD}at"], ["zqchat"]), "any invisible format character")
 
         // What robind gets for the app in front, by the lines of rules.md. "zqterm" is the file, "zqterm2" what runs.
+        // `rules` are those that robind knows as a rule for one app: it knows only the names of files.
         func sent(_ name: String, ignore: [String] = [], rules: [String] = []) -> String? {
             let never = rules.map { ["text": "zqrule", "words": ["zqrule"], "app": $0] as [String: Any] }
             let s = try? decoded(change(healthy()) { $0["rules"] = change($0["rules"] as! [String: Any]) { $0["ignore_apps"] = ignore; $0["never"] = never; $0["ask_first"] = [] } })
@@ -480,7 +481,8 @@ extension Tests {
         check(sent("zqterm2") == "zqterm2" && sent("zqterm2", ignore: ["zqplain"], rules: ["zqplain"]) == "zqterm2", "the name it runs with")
         check(sent("zqterm2", ignore: ["zqterm"]) == "zqterm" && sent("zqcode", ignore: ["ZQother"]) == "ZQother", "an ignored app under any of its names")
         check(sent("zqchat", ignore: ["\u{200E}zqchat"]) == "\u{200E}zqchat", "as the line has it, because robind compares each character")
-        check(sent("zqterm2", rules: ["zqterm"]) == "zqterm" && sent("zqterm2", rules: ["zqterm", "ZQterm2"]) == "zqterm2", "a rule for the file's name, unless one has the name it runs with")
+        check(sent("zqterm2", rules: ["zqterm"]) == "zqterm" && sent("zqchat", rules: ["ZQchat"]) == "zqchat", "a rule for the file's name, spelled by macOS when it is the one it runs with")
+        check(all.first { $0.name == "zqterm2" }?.all == ["zqterm2", "zqterm"] && all.first { $0.name == "zqcode" }?.all == ["zqcode", "zqcode Studio", "zqother"], "each name once")
         check(sent("zqcode", rules: ["zqother"]) == "zqcode", "robind keeps the name that it knows some apps by")
         check(sent("zqrunning", ignore: ["zqfile"]) == "zqfile" && sent("zqrunning", ignore: ["zqbundle"]) == "zqbundle", "an app that runs")
     }
@@ -550,7 +552,7 @@ extension Tests {
     /// V11. What goes over the socket when rules.md has the app under another name than the one it runs with.
     static func namesInTheRules(_ d: Daemon, _ s: FakeSocket) {
         guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.processIdentifier != getpid() && $0.bundleURL?.pathExtension == "app" && !($0.localizedName ?? "").isEmpty }) else { return check(false, "an app runs") }
-        let front = FrontApp(daemon: d), entry = "\u{200E}" + AppNames(app).file.uppercased()
+        let front = FrontApp(daemon: d), all = AppNames(app).all, entry = "\u{200E}" + AppNames(app).file.uppercased()
         var rules = try? decoded(healthy()).rules
         rules?.ignoreApps = []
         front.rules = { rules }
@@ -560,13 +562,26 @@ extension Tests {
         check(names { front.rulesChanged() } == [entry], "robind learns at once that the app in front is an ignored one")
         check(names { front.rulesChanged() }.isEmpty, "and only once")
 
+        // Two lines can have two names of one app, and at a start, or after an edit with the window closed, the app does not
+        // have the lines that robind has. So robind gets every name each time, whatever the app has of rules.md.
+        for r in [nil, rules] {
+            rules = r
+            let m = messages(d, s, "front_app") { front.report(app) }
+            check(m.count == 1 && m[0]["names"] as? [String] == all && all.contains(plainName(app.localizedName ?? "")) && all.contains(AppNames(app).file), "every name of the app in front")
+        }
+        // No such picture: the answer comes without one.
+        let look = ScreenLook(daemon: d, fixedImage: "/none")
+        look.frontApp = { AppNames(name: "zqterm2", file: "zqterm") }
+        check(messages(d, s, "screen") { look.capture(id: "zq") }.map { $0["names"] as? [String] } == [["zqterm2", "zqterm"]], "and with a look")
+
         let w = NotificationWatcher(daemon: d)
         w.rules = { rules }
         w.running = { [AppNames(name: "zqterm2", file: "zqterm")] }
         w.start()
         rules?.ignoreApps = ["zqterm"]
-        let sent = messages(d, s, "notification") { w.deliver([Banner(app: "zqterm2", title: "zqname", body: ""), Banner(app: "zqplain", title: "zqname", body: "")]) }
-        check(sent.map { $0["app"] as? String } == ["zqterm", "zqplain"], "a banner of an ignored app has the name in the list")
+        let sent = messages(d, s, "notification") { w.deliver(["zqterm2", "zqplain", ""].map { Banner(app: $0, title: "zqname", body: "") }) }
+        check(sent.map { $0["app"] as? String } == ["zqterm", "zqplain", ""], "a banner of an ignored app has the name in the list")
+        check(sent.map { $0["names"] as? [String] } == [["zqterm2", "zqterm"], ["zqplain"], []], "and all that robind may have in a newer one")
         w.stop()
     }
 

@@ -77,8 +77,9 @@ final class FrontApp {
         // A robind that just started knows no app yet, so it gets the one from before.
         guard let app = app?.processIdentifier == getpid() ? last : app else { return }
         last = app
-        sent = AppNames(app).forRobind(rules())
-        daemon.send(["type": "front_app", "name": sent, "bundle_id": app.bundleIdentifier as Any? ?? NSNull()])
+        let names = AppNames(app)
+        sent = names.forRobind(rules())
+        daemon.send(["type": "front_app", "name": sent, "names": names.all, "bundle_id": app.bundleIdentifier as Any? ?? NSNull()])
     }
     /// rules.md may have the app in front under another name now.
     func rulesChanged() {

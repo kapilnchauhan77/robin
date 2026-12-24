@@ -9,7 +9,7 @@
 //! The conversations are written test text, never anything a user said.
 use robind::brain::Brain;
 use robind::diagram::graph::{parse_line, Graph, Op};
-use robind::diagram::phrase::asks_end;
+use robind::diagram::phrase::{asks_box, asks_end};
 use robind::diagram::{END_WAITS, MAYBE};
 use robind::diagram::session::{find_claude, Event, LineBuf, Session};
 use serde_json::{json, Value};
@@ -135,6 +135,10 @@ async fn main() {
         let (mut asked, mut ended, mut elsewhere) = (false, false, false);
         for turn in c["turns"].as_array().unwrap() {
             let text = turn.as_str().unwrap();
+            let order = text.strip_prefix(MAYBE).or(text.strip_prefix("Request: "));
+            if let Some(o) = order.filter(|o| asks_box(o)) {
+                g.ask(o);
+            }
             let t0 = Instant::now();
             s.send(&text.replacen(ENDED, &format!("({END_WAITS})"), 1)).await.unwrap();
             let mut lines = LineBuf::default();

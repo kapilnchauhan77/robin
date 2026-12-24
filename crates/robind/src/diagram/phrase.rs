@@ -259,6 +259,20 @@ fn takes_back(w: &str) -> bool {
     )
 }
 
+/// `text`, said to Robin or maybe to Robin, orders a box: "draw a box for the checkout service", "add a checkout box", "so
+/// Robin, add the checkout service". Not when it names the picture ("draw the checkout flow") or takes something away.
+pub fn asks_box(text: &str) -> bool {
+    const BOXES: &[&str] = &["box", "boxes", "shape", "shapes", "node", "nodes", "block", "bubble"];
+    const DRAWS: &[&str] = &["draw", "add", "include", "insert", "create", "make", "sketch", "put", "place", "show", "bring"];
+    const PICTURE: &[&str] = &["diagram", "drawing", "flowchart", "flow", "process", "architecture", "map", "chart", "picture", "overview", "whiteboard", "title"];
+    const AWAY: &[&str] = &["remove", "delete", "drop", "erase", "hide", "take", "undo", "without", "dont", "not", "never", "no"];
+    let w: Vec<String> = text.split_whitespace().map(normalize).filter(|w| !w.is_empty()).collect();
+    let has = |list: &[&str]| w.iter().any(|x| list.contains(&x.as_str()));
+    let begins = |w: &[String]| w.get(leads(w)).is_some_and(|x| DRAWS.contains(&x.as_str()));
+    let after_name = w.iter().position(|x| is_name(x)).map_or(&w[..0], |i| &w[i + 1..]);
+    !has(AWAY) && (has(BOXES) || !has(PICTURE) && (begins(&w) || begins(after_name)))
+}
+
 /// Robin's name, a normalised word.
 pub fn is_name(w: &str) -> bool {
     matches!(w, "robin" | "robyn")
@@ -387,6 +401,22 @@ mod tests {
         ] {
             let (order, rest) = (words(order), words(rest));
             assert_eq!(clause(&[&order[..], &rest[..]].concat(), order.len()), is, "{order:?} {rest:?}");
+        }
+    }
+
+    #[test]
+    fn an_order_for_a_box_is_told_from_the_name_of_the_picture() {
+        for yes in [
+            "draw a box for the checkout service", "Please add a checkout box.", "add the checkout service", "can we have a box for the checkout service",
+            "so Robin, add a checkout box there", "we need the stock too, Robin, please put the checkout service next to it",
+        ] {
+            assert!(asks_box(yes), "{yes}");
+        }
+        for no in [
+            "start a diagram of the checkout service. Make that the title.", "draw the checkout flow", "publish the invoice event and let the mailer pick it up",
+            "remove the checkout box", "don't add a box for the checkout service", "Robin likes the checkout service", "the shops add the orders, Robin, undo that",
+        ] {
+            assert!(!asks_box(no), "{no}");
         }
     }
 }

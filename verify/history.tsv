@@ -63,3 +63,10 @@ ts	id	event	commit	hash	note	result
 2026-12-24T18:24:13Z	screen-blocks	add	3ec67ae	cbb62198a98fe65e	What ambient, monitor and a lesson read on the screen reaches a model only inside a block whose tag has a random word	unchecked
 2026-12-24T18:30:30Z	screen-blocks	mutate	3ec67ae	cbb62198a98fe65e	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/screen-blocks.txt	killed 3 of 3
 2026-12-24T18:30:31Z	screen-blocks	run	3ec67ae	cbb62198a98fe65e	exit 0, 102.4 s	holds
+2026-12-24T19:57:42Z	new-messages-answered	run	7393797	aab21376fe33ada5	exit 0, 94.9 s	holds
+2026-12-24T20:09:21Z	asking-words	run	7393797	f93d4f1cba45ae9c	exit 0, 88.5 s	holds
+2026-12-24T20:20:51Z	task-steer	run	7393797	e3b123c1bf15b2fc	exit 0, 7.6 s	holds
+2026-12-24T20:31:07Z	typed-words	run	7393797	0046db201ca33f55	exit 0, 9.7 s	holds
+2026-12-24T21:12:20Z	task-steer	mutate	7393797	e3b123c1bf15b2fc	killed 8, survived 1, invalid 0. 9 planted. Report in verify/mutation/task-steer.txt	killed 8 of 9
+2026-12-24T21:29:41Z	typed-words	mutate	7393797	0046db201ca33f55	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/typed-words.txt	killed 2 of 2
+2026-12-24T21:43:58Z	asking-words	mutate	7393797	f93d4f1cba45ae9c	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/asking-words.txt	killed 4 of 4

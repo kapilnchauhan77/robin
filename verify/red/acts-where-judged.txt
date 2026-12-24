@@ -1,0 +1,17 @@
+Seeded defects, by hand, ten in one copy of Hands.swift and Skills.swift (no label check, no check of the app in front, no ignored window or browser, no stop between steps)
+FAILED line 640: another app came to the front halfway
+FAILED line 677: the page gave the button another label
+FAILED line 679: nobody can say what the button is now
+FAILED line 682: another control moved under the point
+FAILED line 686: another app came to the front
+FAILED line 702: the window at the point is an ignored app's
+FAILED line 703: the app in front is another one
+FAILED line 704: a window of an app that is not on the list
+FAILED line 705: the app in front is ignored
+FAILED line 709: a page would open in an ignored browser
+FAILED line 716: a step that waits for the browser
+FAILED line 726: the rest of a text
+FAILED line 738: a script behind a slow one
+FAILED line 748: the files after the stop stay, and the cards do not freeze
+FAILED line 749: it says what is done
+FAILED line 753: nothing moves when one path is refused

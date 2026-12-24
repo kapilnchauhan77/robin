@@ -174,6 +174,21 @@ fn stop_drawing_finishes_the_turn_in_flight_and_talk_before_the_wake_word_is_dra
 }
 
 #[test]
+fn the_rest_of_an_order_that_was_cut_reaches_the_model_with_its_start() {
+    let d = start(dir("cut"), 0.1);
+    let mut s = connect(&d, std::process::id());
+    let mut got = Vec::new();
+    start_drawing(&d, &mut s, &mut got);
+    let order = "Robin please add a box called returns and a box called refunds and a box called complaints and connect all of them to the ledger and to the mailer for the evening report";
+    let mut partial = said(2, order);
+    partial["final"] = json!(false);
+    send(&mut s, partial);
+    assert!(wait_model(&d, 5.0, |m| m.iter().any(|t| t.contains("Request: ") && t.contains("called refunds"))), "{:?}", model_saw(&d));
+    send(&mut s, said(2, order));
+    assert!(wait_model(&d, 8.0, |m| m.iter().any(|t| t.contains(&format!("Heard, may hold a request to you: {order}")))), "{:?}", model_saw(&d));
+}
+
+#[test]
 fn an_end_in_other_words_saves_the_drawing_and_a_new_one_can_start() {
     let d = start(dir("model-end"), 0.3);
     let mut s = connect(&d, std::process::id());

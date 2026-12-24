@@ -151,6 +151,7 @@ extension Tests {
             try settingsThatCantBeWritten()
             try changesInARow()
             try switchingTheAI()
+            try aSignInThatDidNotWork()
             try rulesAreAddedToTheFileAsItIs()
             try aRuleNeedsAUsableWord()
             try aboutYou()
@@ -397,6 +398,37 @@ extension Tests {
         r.model.pick(.codex)
         check(within { r.restarts == 4 && r.model.switching == nil } && !r.model.stopped && r.model.live, "a robind that is still there has not stopped")
         check(r.model.waitsForRestart && r.model.headline.line == "Codex is picked, but Robin didn’t restart." && r.model.notes[.brain] == nil, "and the headline says what happened")
+    }
+
+    static func aSignInThatDidNotWork() throws {
+        let r = try FakeRobind()
+        defer { r.remove() }
+        func now(_ codex: String, _ claude: String) {
+            r.model.receive(change(r.state()) { $0["ai"] = ["answering": "none", "codex": ["state": codex], "claude": ["state": claude]] })
+        }
+        func press(_ a: AIName, _ code: String) {
+            r.sent = []
+            r.model.signIn(a)
+            within { !r.sent.isEmpty }
+            r.model.receive(["type": "settings_done", "id": r.sent.first?["id"] as? Int ?? -1, "ok": false, "code": code])
+            within(0.05)
+        }
+        now("signing_in", "signed_out")
+        press(.claude, "busy")
+        check(r.model.signInProblem == [.claude: "Another sign-in is running. Finish or cancel it first."], "another sign-in runs: \(r.model.signInProblem)")
+        now("signing_in", "signed_out")
+        check(r.model.signInProblem[.claude] != nil, "it still runs")
+        now("signed_out", "signed_out")
+        check(r.model.signInProblem.isEmpty, "it is over")
+
+        press(.codex, "timeout")
+        now("signed_out", "signed_out")
+        check(r.model.signInProblem == [.codex: "The sign-in took too long. Try again."], "the state after it does not hide why")
+        press(.codex, "cancelled")
+        check(r.model.signInProblem.isEmpty, "a new try starts clean, and the user knows of a cancel")
+        press(.codex, "timeout")
+        now("ready", "signed_out")
+        check(r.model.signInProblem.isEmpty, "signed in after all, in Terminal")
     }
 
     static func rulesAreAddedToTheFileAsItIs() throws {

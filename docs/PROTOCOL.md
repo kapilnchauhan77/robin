@@ -68,7 +68,7 @@ Action kinds in v1:
 
 ### AX snapshot (`capture_screen` with `ax: true`)
 
-`elements`: at most 200 controls of the frontmost app's focused window that are visible on the captured display, actionable roles first (buttons, text fields and areas, search fields, checkboxes, radios, pop-ups, menu items, links, tabs, rows and cells, sliders, then static text). Each: `id` (`e1`…), `role` (AX role; a secure field is `AXSecureTextField`), `label` (title, description, placeholder, help, or the first child text, at most 80 chars; for static text its text), `value` (text fields only, at most 200 chars, never for secure fields), `frame` `{x,y,w,h}` (global points, top-left origin, the ink's space), `enabled`, `focused`, `secure` (true only for secure fields), `selected` (only when true: a selected row or cell, such as the open chat in a sidebar). `snapshot`: an id for this list. Ids are valid until the next `ax: true` capture replaces them. The walk has a 150 ms budget and depth 14, so a big window may be cut. `ax_error: "denied"` when Accessibility is not allowed (then `elements` is empty). A task then ends (`why` `ax_denied`) with a plain card naming System Settings > Privacy & Security > Accessibility, and nothing goes to the model. Electron and Chromium apps get `AXManualAccessibility` and `AXEnhancedUserInterface` set at the first walk. Their tree may fill in only after that first walk.
+`elements`: at most 200 controls of the frontmost app's focused window that are visible on the captured display, actionable roles first (buttons, text fields and areas, search fields, checkboxes, radios, pop-ups, menu items, links, tabs, rows and cells, sliders, then static text). Each: `id` (`e1`…), `role` (AX role; a secure field is `AXSecureTextField`), `label` (title, description, placeholder, help, or the first child text, at most 80 chars; for static text its text), `value` (text fields only, at most 200 chars, never for secure fields), `frame` `{x,y,w,h}` (global points, top-left origin, the ink's space), `enabled`, `focused`, `secure` (true only for secure fields), `selected` (only when true: a selected row or cell, such as the open chat in a sidebar). `snapshot`: an id for this list. Ids are valid until the next `ax: true` capture replaces them. The walk has a 150 ms budget and depth 14, so a big window may be cut. `ax_error: "denied"` when Accessibility is not allowed (then `elements` is empty). A task then ends (`why` `ax_denied`) with a plain card pointing to Robin's settings, where Status has the button, and nothing goes to the model. Electron and Chromium apps get `AXManualAccessibility` and `AXEnhancedUserInterface` set at the first walk. Their tree may fill in only after that first walk.
 
 ## Settings
 
@@ -152,7 +152,7 @@ AI state, the first that fits:
 | `checking` | no result yet |
 | `signed_out` | |
 | `api_key` | signed in with an API key, which Robin refuses |
-| `out_of_sync` | Robin's copy of the Codex sign-in is a real file (`codex_auth_split`) |
+| `out_of_sync` | Robin's copy of the Codex sign-in is a real file, and the user has not signed in since (`codex_auth_split`) |
 | `limit` | the last request hit the usage limit |
 | `offline` | the last request found no network |
 | `failed` | the last request failed in another way |

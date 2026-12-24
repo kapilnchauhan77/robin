@@ -163,7 +163,8 @@ pub fn user_auth() -> PathBuf {
 
 /// Robin's `auth.json` is a link to the user's own, so a token refresh by either side is seen by both. A real file
 /// there means the link was replaced (Codex wrote its own copy): the two sign-ins may have split. It is left as it is,
-/// Codex counts as unavailable (`codex_auth_split`) and Claude answers until the user signs in again and removes it.
+/// Codex counts as unavailable (`codex_auth_split`) and Claude answers until the user signs in again. Then the user's
+/// file is the newer one, and the copy moves aside in Robin's folder. Neither file is read, and none is deleted.
 /// Robin never writes to the user's Codex home.
 pub fn link_auth(link: &Path, target: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(link) {
@@ -174,7 +175,14 @@ pub fn link_auth(link: &Path, target: &Path) -> Result<(), String> {
             // Removing a symlink never touches the file it points to.
             std::fs::remove_file(link).map_err(|_| "codex_home".to_string())?;
         }
-        Ok(_) => return Err("codex_auth_split".into()),
+        Ok(own) => {
+            let signed_in_since = matches!((std::fs::metadata(target).and_then(|m| m.modified()), own.modified()), (Ok(user), Ok(own)) if user > own);
+            if !(own.is_file() && signed_in_since) {
+                return Err("codex_auth_split".into());
+            }
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+            std::fs::rename(link, link.with_file_name(format!("auth.json.old-{t}"))).map_err(|_| "codex_home".to_string())?;
+        }
         Err(_) => {}
     }
     std::os::unix::fs::symlink(target, link).map_err(|_| "codex_home".to_string())
@@ -1425,6 +1433,36 @@ mod tests {
         std::fs::write(&link, "{\"tokens\":\"robin-copy\"}").unwrap();
         assert_eq!(link_auth(&link, &target).unwrap_err(), "codex_auth_split");
         assert_eq!(std::fs::read_to_string(&link).unwrap(), "{\"tokens\":\"robin-copy\"}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_sign_in_newer_than_robins_own_copy_is_linked_and_the_copy_kept() {
+        let d = scratch("split-relogin");
+        let (link, target) = (d.join("auth.json"), d.join("user-auth.json"));
+        let write = |p: &Path, text: &str, secs: u64| {
+            std::fs::write(p, text).unwrap();
+            let t = std::time::UNIX_EPOCH + Duration::from_secs(secs);
+            std::fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+        };
+        write(&target, "first", 1000);
+        for (copy, sign_in, at) in [("copy one", "second", 2000), ("copy two", "third", 4000)] {
+            let _ = std::fs::remove_file(&link);
+            // Codex refreshed into Robin's own copy: that one may be the only sign-in that still works.
+            write(&link, copy, at);
+            assert_eq!(link_auth(&link, &target).unwrap_err(), "codex_auth_split");
+            assert_eq!(std::fs::read_to_string(&link).unwrap(), copy);
+            write(&target, sign_in, at + 1000);
+            assert_eq!(link_auth(&link, &target), Ok(()));
+            assert_eq!(std::fs::read_link(&link).unwrap(), target);
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), sign_in);
+        }
+        let mut kept: Vec<String> = std::fs::read_dir(&d).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("auth.json.old-"))
+            .map(|e| std::fs::read_to_string(e.path()).unwrap())
+            .collect();
+        kept.sort();
+        assert_eq!(kept, ["copy one", "copy two"], "a second one never replaces the first");
         let _ = std::fs::remove_dir_all(&d);
     }
 

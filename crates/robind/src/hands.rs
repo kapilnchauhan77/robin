@@ -3059,7 +3059,8 @@ mod tests {
     fn in_use(kind: &str, every: usize, answer: &str, els: impl Fn(usize) -> Vec<Element>) -> (u32, Option<usize>, Vec<String>) {
         let mut h = hands();
         let mut o = h.on_hook(0.0, &Hook::Start { utt: 1, goal: "type hello".into(), speech_end: Some(0.0), trust: Default::default() });
-        let (mut shot, mut turn): (Option<(usize, String)>, Option<(usize, Job)>) = (None, None);
+        let mut shot: Option<(usize, String)> = None;
+        let mut turn: Option<(usize, Job)> = None;
         let (mut shots, mut turns, mut marks) = (0, 0, vec![]);
         for t in (0..=MAX_MS as usize).step_by(10) {
             let now = t as f64;
@@ -3681,7 +3682,7 @@ mod tests {
         let o = h.on_screen(10.0, &Screen { ax_error: Some("denied".into()), ..screen(&cap(&o), vec![]) });
         assert!(h.take_jobs().is_empty(), "nothing goes to the model");
         assert_eq!(card(&o).as_deref(), Some(look::ERR_AX_DENIED));
-        assert!(look::ERR_AX_DENIED.contains("System Settings > Privacy & Security > Accessibility"));
+        assert!(look::ERR_AX_DENIED.contains("Robin’s settings"), "the button is there");
         assert_eq!(task_rec(&o).unwrap()["why"], "ax_denied");
         assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Card { error: false, .. })), "a plain card");
         // the field parses from the app's message

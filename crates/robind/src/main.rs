@@ -2451,7 +2451,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         b.look.set_context(rules_now, me_now);
         spawn_jobs(&mut b, &ev_tx);
         if client.is_some() && Brain::current().codex().is_some_and(|c| c.take_auth_split()) {
-            let text = "Robin\u{2019}s ChatGPT sign-in is out of sync. Run codex login, then delete auth.json in ~/Library/Caches/Robin/codex.";
+            let text = "Robin\u{2019}s ChatGPT sign-in is out of sync. Run codex login, then ask again.";
             flush(vec![Out::Send(robind::ipc::Outgoing::Card { text: text.into(), ttl_ms: 15_000, error: true })], &client, &mut audit, &mut b, &dg);
         }
         // A task, question or demo started: the monitor's card goes, so its "Show me" cannot replace that work.

@@ -542,6 +542,8 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var nowMinute = 0
     @Published private(set) var notes: [RowID: Note] = [:]
     @Published private(set) var switching: AIName?
+    /// Why the last sign-in did not work, when robind's state can't show it.
+    @Published private(set) var signInProblem: [AIName: String] = [:]
     /// "Allow Screen Recording" was pressed: macOS applies it only to a new process.
     @Published private(set) var screenAsked = false
     @Published private(set) var agents: AgentState?
@@ -862,6 +864,12 @@ final class SettingsModel: ObservableObject {
         s.replyTo = nil
         fresh = true
         if stopped { stopped = false }
+        // The other AI's sign-in is over, or this one has an account now.
+        for (a, why) in signInProblem {
+            let other: AIName = a == .codex ? .claude : .codex
+            let over = state?.state(of: other) == .signingIn && s.state(of: other) != .signingIn
+            if s.state(of: a) == .ready || (why == SettingsModel.signInBusy && over) { signInProblem[a] = nil }
+        }
         if s != state { state = s }
         if s.rules.file.ok { writtenQuiet = nil }
         // me.md was changed outside while nothing here waits to be saved.
@@ -1073,9 +1081,17 @@ final class SettingsModel: ObservableObject {
     func signIn(_ a: AIName, replacingKey: Bool = false) {
         guard live else { return }
         if state?.state(of: a) == .apiKey && !replacingKey { sheet = .replaceKey(a); return }
-        // robind says how it goes in `settings_state`: signing in, then what the check found.
-        Task { _ = await request("ai_sign_in", ["ai": a.rawValue], within: times.signIn) }
+        signInProblem[a] = nil
+        // robind says how it goes in `settings_state`: signing in, then what the check found. These two it can't say there.
+        Task {
+            guard case .done(false, let code)? = await request("ai_sign_in", ["ai": a.rawValue], within: times.signIn) else { return }
+            let why = code == "busy" ? SettingsModel.signInBusy : code == "timeout" ? "The sign-in took too long. Try again." : nil
+            guard let why else { return }
+            signInProblem[a] = why
+            tell(why)
+        }
     }
+    static let signInBusy = "Another sign-in is running. Finish or cancel it first."
 
     // MARK: buttons
 

@@ -76,7 +76,7 @@ enum Skills {
 
     // MARK: Mail
 
-    private static let mailNotAllowed = "Allow Robin to control Mail: System Settings > Privacy & Security > Automation."
+    private static let mailNotAllowed = "Robin may not control Mail. Open Robin’s settings to allow it."
 
     private static func mailCompose(_ args: [String: Any], _ done: @escaping SkillDone) {
         guard let to = SkillArgs.emails(args["to"]) else { return done(false, "to must be a list of up to 20 email addresses", nil) }
@@ -175,7 +175,7 @@ enum Skills {
 
     // MARK: Calendar (EventKit)
 
-    private static let calendarOff = "Calendar access is off. Allow Robin in System Settings > Privacy & Security > Calendars (Full Access)."
+    private static let calendarOff = "Calendar access is off. Open Robin’s settings to allow it."
 
     /// Runs `body` once Robin has full calendar access, asking the first time.
     private static func withCalendar(_ done: @escaping SkillDone, _ body: @escaping @MainActor () -> Void) {

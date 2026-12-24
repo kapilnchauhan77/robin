@@ -112,7 +112,7 @@ Skills are app recipes that beat the pointer. They run inside `Robin.app` (`nati
 | `finder.trash` | moves up to 20 items to the Trash (never deletes for good). Refuses system folders, your home folder and its top-level folders, and `~/Library` | delete | none |
 | `browser.tabs`, `browser.open`, `browser.read`, `browser.click`, `browser.fill` | list tabs, open an https page, read the page text (20 KB), click by CSS selector or visible text, fill a text field (never password or file fields) | read, write, read, write, write | the Chrome extension below |
 
-Arguments are checked before anything runs, and text you say never becomes AppleScript source: scripts are fixed and values are passed as handler parameters. If a permission is denied the skill answers with a plain error ("Allow Robin to control Mail: System Settings > Privacy & Security > Automation.").
+Arguments are checked before anything runs, and text you say never becomes AppleScript source: scripts are fixed and values are passed as handler parameters. If a permission is denied the skill answers with a plain error ("Robin may not control Mail. Open Robin’s settings to allow it.").
 
 ### Browser extension
 

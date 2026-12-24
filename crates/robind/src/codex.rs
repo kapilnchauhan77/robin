@@ -639,6 +639,13 @@ impl Codex {
         });
     }
 
+    /// How long new conversations are still refused: the wait after a crash or a failed start, or a pause. None: one
+    /// can open now.
+    pub fn retry_in(&self) -> Option<Duration> {
+        let up = self.is_up();
+        self.st().retry_at.filter(|_| !up).map(|t| t.saturating_duration_since(Instant::now())).filter(|d| !d.is_zero())
+    }
+
     fn paused(&self) -> bool {
         self.st().paused_until.is_some_and(|t| Instant::now() < t)
     }
@@ -933,6 +940,8 @@ pub(crate) mod fake {
         /// The `model` of each `thread/start`, and the `effort` of each `turn/start`.
         pub models: Vec<String>,
         pub efforts: Vec<String>,
+        /// What each turn was sent.
+        pub texts: Vec<String>,
         /// While set, every turn behaves as this text would, whatever was sent.
         pub turns_as: Option<&'static str>,
     }
@@ -1004,6 +1013,7 @@ pub(crate) mod fake {
                 "turn/start" => {
                     turns += 1;
                     seen.lock().unwrap().efforts.push(m["params"]["effort"].as_str().unwrap_or("").to_string());
+                    seen.lock().unwrap().texts.push(m["params"]["input"][0]["text"].as_str().unwrap_or("").to_string());
                     if m["params"]["input"][0]["text"] == "late" {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
@@ -1020,6 +1030,8 @@ pub(crate) mod fake {
                     let done = |status: &str, err: Value| n("turn/completed", json!({"turn": {"id": tu, "status": status, "error": err}}));
                     match text.as_str() {
                         "hang" => {}
+                        // The process ends in the middle of the turn.
+                        "die" => return,
                         // Says something, then goes on until it is stopped. "deaf" does not even stop.
                         "chat" | "deaf" => {
                             deaf = text == "deaf";

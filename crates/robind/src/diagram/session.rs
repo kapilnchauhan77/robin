@@ -211,8 +211,14 @@ pub struct Session {
 enum Kind {
     Claude { child: Child, stdin: ChildStdin },
     /// A thread on the warm Codex app-server, driven by its own task: messages in, the same events out.
-    /// `home`: the app-server process it is on, once the thread is open. `unasked`: as in `codex::Thread`.
-    Codex { tx: tokio::sync::mpsc::UnboundedSender<String>, task: tokio::task::JoinHandle<()>, home: Arc<OnceLock<crate::codex::Home>>, unasked: Arc<AtomicBool> },
+    /// `home`: the app-server process it is on, once the thread is open. `unasked` and `alone`: as in `codex::Thread`.
+    Codex {
+        tx: tokio::sync::mpsc::UnboundedSender<String>,
+        task: tokio::task::JoinHandle<()>,
+        home: Arc<OnceLock<crate::codex::Home>>,
+        unasked: Arc<AtomicBool>,
+        alone: Arc<AtomicBool>,
+    },
 }
 
 impl Session {
@@ -279,6 +285,8 @@ impl Session {
         let at = home.clone();
         let unasked = Arc::new(AtomicBool::new(false));
         let quiet = unasked.clone();
+        let alone = Arc::new(AtomicBool::new(false));
+        let last = alone.clone();
         let (model, effort) = (model.to_string(), effort.to_string());
         let task = tokio::spawn(async move {
             let mut th = match codex.thread(&model, SYSTEM, &effort).await {
@@ -299,6 +307,7 @@ impl Session {
                     let _ = tx.send((id, Event::Init { api_key_source: "none".into() }));
                 }
                 let mut prev = String::new();
+                th.alone = last.load(Ordering::SeqCst);
                 let r = th
                     .turn(crate::codex::input(&Value::String(text)), |t| {
                         if let Some(new) = t.and_then(|t| new_text(&mut prev, t)) {
@@ -319,13 +328,20 @@ impl Session {
                 let _ = tx.send((id, Event::Result { is_error: r.is_err(), problem }));
             }
         });
-        Session { id, kind: Kind::Codex { tx: in_tx, task, home, unasked } }
+        Session { id, kind: Kind::Codex { tx: in_tx, task, home, unasked, alone } }
     }
 
     /// Whether it only warms up and nobody waits for it: then a turn that fails does not pause Codex.
     pub fn set_unasked(&self, yes: bool) {
         if let Kind::Codex { unasked, .. } = &self.kind {
             unasked.store(yes, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether no other AI can take the drawing over: then a slow turn is not given up before its first text.
+    pub fn set_alone(&self, yes: bool) {
+        if let Kind::Codex { alone, .. } = &self.kind {
+            alone.store(yes, Ordering::SeqCst);
         }
     }
 

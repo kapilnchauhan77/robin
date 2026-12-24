@@ -1,0 +1,25 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- engine::tests::typed engine::tests::pasted
+# defect: crates/robind/src/engine.rs:1835 edit: typing loses the open sentence
+# exit: 101
+# digest: 2835217ac6574ba7
+FAIL  typed-words. a planted defect made the check fail at crates/robind/src/engine.rs:1835: edit: typing loses the open sentence (exit 101)
+running 3 tests
+. 1/3
+engine::tests::typed_words_start_a_task_and_the_open_sentence_goes_on --- FAILED
+.
+failures:
+
+---- engine::tests::typed_words_start_a_task_and_the_open_sentence_goes_on stdout ----
+
+thread 'engine::tests::typed_words_start_a_task_and_the_open_sentence_goes_on' (89795677) panicked at crates/robind/src/engine.rs:4985:38:
+index out of bounds: the len is 0 but the index is 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    engine::tests::typed_words_start_a_task_and_the_open_sentence_goes_on
+
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 1021 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p robind --lib`

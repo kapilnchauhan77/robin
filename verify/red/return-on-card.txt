@@ -1,0 +1,28 @@
+# made by 100x verify mutate
+# command: ./scripts/test-swift.sh
+# defect: native/macos/Robin/Sources/Overlay.swift:453 edit: Return in another app approves
+# exit: 1
+# digest: c07eb66ddd8adb8c
+FAIL  return-on-card. a planted defect made the check fail at native/macos/Robin/Sources/Overlay.swift:453: edit: Return in another app approves (exit 1)
+2026-12-24 23:47:24.659 [robin] card shown chars=11 at -1976,1571 112x39 ttl=60000ms
+2026-12-24 23:47:24.659 [robin] card hidden
+2026-12-24 23:47:24.664 [robin] card hidden
+2026-12-24 23:47:24.665 [robin] card l1 dropped (closed by the user)
+2026-12-24 23:47:24.666 [robin] card shown chars=5 at -1956,1571 72x39 ttl=60000ms
+2026-12-24 23:47:24.666 [robin] card hidden
+2026-12-24 23:47:24.770 [robin] card shown chars=11 at -1976,1571 112x39 ttl=60000ms
+2026-12-24 23:47:24.770 [robin] card hidden
+2026-12-24 23:47:24.773 [robin] card hidden
+2026-12-24 23:47:24.774 [robin] card hidden
+2026-12-24 23:47:24.778 [robin] card shown chars=6 at -1958,1571 76x39 ttl=8000ms
+2026-12-24 23:47:24.778 [robin] card hidden
+2026-12-24 23:47:24.803 [robin] card shown chars=22 at -2180,1571 520x39 ttl=8000ms
+2026-12-24 23:47:24.803 [robin] card hidden
+2026-12-24 23:47:24.807 [robin] card shown chars=22 at -2180,-295 520x39 ttl=8000ms
+2026-12-24 23:47:24.807 [robin] card hidden
+2026-12-24 23:47:24.808 [robin] card shown chars=22 at -2180,646 520x39 ttl=8000ms
+2026-12-24 23:47:24.808 [robin] card shown chars=6 at -1958,1571 76x39 ttl=8000ms
+FAILED line 138: Return in another app does not
+FAILED line 556: Return in another window answers no card
+FAILED line 557: Return on the card approves, Esc in another window refuses
+3 failed

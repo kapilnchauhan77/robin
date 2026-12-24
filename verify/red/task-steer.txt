@@ -1,0 +1,25 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- hands::tests
+# defect: crates/robind/src/hands.rs:1582 edit: a connector call that may have worked is cancelled
+# exit: 101
+# digest: e39c46d2930b74cc
+FAIL  task-steer. a planted defect made the check fail at crates/robind/src/hands.rs:1582: edit: a connector call that may have worked is cancelled (exit 101)
+running 74 tests
+......................................................................... 73/74
+hands::tests::words_added_during_an_action_wait_for_its_end --- FAILED
+
+failures:
+
+---- hands::tests::words_added_during_an_action_wait_for_its_end stdout ----
+
+thread 'hands::tests::words_added_during_an_action_wait_for_its_end' (89644805) panicked at crates/robind/src/hands.rs:4351:9:
+assertion failed: h.on_hook(20.0, &steer("only the open ones")).is_empty()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hands::tests::words_added_during_an_action_wait_for_its_end
+
+test result: FAILED. 73 passed; 1 failed; 0 ignored; 0 measured; 950 filtered out; finished in 0.17s
+
+error: test failed, to rerun pass `-p robind --lib`

@@ -1,0 +1,27 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- safety::tests
+# defect: crates/robind/src/safety.rs:197 edit: an invisible character splits a risk word
+# exit: 101
+# digest: 3759c59c4e508882
+FAIL  asking-words. a planted defect made the check fail at crates/robind/src/safety.rs:197: edit: an invisible character splits a risk word (exit 101)
+running 17 tests
+. 1/17
+safety::tests::a_risk_word_hidden_by_invisible_or_foreign_letters_still_asks --- FAILED
+...............
+failures:
+
+---- safety::tests::a_risk_word_hidden_by_invisible_or_foreign_letters_still_asks stdout ----
+
+thread 'safety::tests::a_risk_word_hidden_by_invisible_or_foreign_letters_still_asks' (90123916) panicked at crates/robind/src/safety.rs:756:13:
+assertion `left == right` failed: "Se\u{200b}nd"
+  left: Allow
+ right: Ask(Consequential)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    safety::tests::a_risk_word_hidden_by_invisible_or_foreign_letters_still_asks
+
+test result: FAILED. 16 passed; 1 failed; 0 ignored; 0 measured; 1007 filtered out; finished in 0.06s
+
+error: test failed, to rerun pass `-p robind --lib`

@@ -1,0 +1,22 @@
+$ CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- safety::tests
+mutate asking-words
+files crates/robind/src/safety.rs
+planted 7 edits from the list you wrote.
+killed    7. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     7 of 7 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    crates/robind/src/safety.rs:197  edit: an invisible character splits a risk word. exit 101
+  killed    crates/robind/src/safety.rs:197  edit: a look-alike letter hides a risk word. exit 101
+  killed    crates/robind/src/safety.rs:370  edit: Cmd-Q, log out and lock run without an OK. exit 101
+  killed    crates/robind/src/safety.rs:504  edit: Space presses an unknown control. exit 101
+  killed    crates/robind/src/safety.rs:492  edit: a paste runs without an OK. exit 101
+  killed    crates/robind/src/safety.rs:404  edit: a goal without the app's name allows quitting. exit 101
+  killed    crates/robind/src/safety.rs:387  edit: a goal to paste also allows Paste and Send. exit 101

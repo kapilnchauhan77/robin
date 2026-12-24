@@ -28,6 +28,8 @@ struct AppTests {
         await silentRecogniserDoesNotKeepRobinWaiting()
         await lateFinalIsNotASecondOrder()
         await speakerGoingOnDoesNotHoldTheOrder()
+        await aClosedAnswerIsNotSaid()
+        await otherSpeechIsSaidInFull()
         bannerOnScreenIsReportedOnce()
         repeatedBannersAreStillReported()
         print(failed == 0 ? "all passed" : "\(failed) failed")
@@ -126,6 +128,10 @@ struct AppTests {
         private var got: [[String: Any]] = []
         let daemon = Daemon()
         var transcripts: [[String: Any]] { lock.withLock { got.filter { $0["type"] as? String == "transcript" } } }
+        /// What robind hears of the speech, such as "an.l1 true".
+        var spoke: [String] {
+            lock.withLock { got.filter { $0["type"] as? String == "spoke" }.map { "\($0["id"] as? String ?? "") \($0["ok"] as? Bool ?? false)" } }
+        }
 
         init() async {
             // Never the socket of the Robin in use.
@@ -396,6 +402,92 @@ struct AppTests {
         check(r.finals == ["Robin open Google Chrome"], "but the last word said before the finalise is waited for")
         r = await goesOn("Robin what is this", [(0, "Robin what is this", true, 0.2), (0, "?", false, 2.1), (100, "?", true, 2.1)])
         check(r.finals == ["Robin what is this?"], "and so is the question mark")
+    }
+
+    /// A synthesizer without a sound. As the real one, it starts a moment after it was given something, ignores a stop
+    /// before that, and a later stop cancels all it was given.
+    private final class MuteSynth: AVSpeechSynthesizer, @unchecked Sendable {
+        private var given: [AVSpeechUtterance] = []
+        private(set) var saying: String?
+        override func speak(_ u: AVSpeechUtterance) {
+            given.append(u)
+            if given.count == 1 { start() }
+        }
+        private func start() {
+            nonisolated(unsafe) let me = self  // only ever used on the main queue
+            DispatchQueue.main.async {
+                guard let u = me.given.first else { return }
+                me.saying = u.speechString
+                me.delegate?.speechSynthesizer?(me, didStart: u)
+            }
+        }
+        override func stopSpeaking(at boundary: AVSpeechBoundary) -> Bool {
+            guard saying != nil else { return false }
+            let all = given
+            (given, saying) = ([], nil)
+            for u in all { delegate?.speechSynthesizer?(self, didCancel: u) }
+            return true
+        }
+        func finish() {
+            let u = given.removeFirst()
+            saying = nil
+            delegate?.speechSynthesizer?(self, didFinish: u)
+            if !given.isEmpty { start() }
+        }
+    }
+
+    /// The voice hears of its synthesizer on the main queue, and robind over the socket.
+    @MainActor private static func soon(_ what: String, _ holds: () -> Bool) async {
+        for _ in 0..<250 where !holds() { try? await Task.sleep(for: .milliseconds(20)) }
+        check(holds(), what)
+    }
+
+    @MainActor static func aClosedAnswerIsNotSaid() async {
+        let w = await Wire(), synth = MuteSynth()
+        let v = Voice(daemon: w.daemon, silent: false, synth: synth)
+        v.speak(id: "an.l1", text: "One")
+        await soon("an answer is said") { synth.saying == "One" }
+        v.close("an.l1")
+        check(synth.saying == nil, "Esc while it is said stops it")
+        v.close("an.l2")
+        v.speak(id: "an.l2", text: "Two")
+        v.speak(id: "an.l3", text: "Three")
+        await soon("Esc before its speech came keeps it unsaid, and the next answer is said") { synth.saying == "Three" }
+        synth.finish()
+        await soon("robind hears once of each") { w.spoke == ["an.l1 false", "an.l2 false", "an.l3 true"] }
+        v.speak(id: "an.l4", text: "Four")
+        v.close("an.l4")
+        await soon("robind hears that it was not said") { w.spoke.last == "an.l4 false" }
+        check(synth.saying == nil, "Esc just before its first sound stops it too")
+        v.speak(id: "an.l5", text: "Five")
+        v.speak(id: "jb.l5", text: "Job of five")
+        await soon("an answer that starts a job is said") { synth.saying == "Five" }
+        v.close(answer: "l5")
+        v.close(answer: "l6")
+        v.speak(id: "jb.l6", text: "Job of six")
+        v.speak(id: "an.l7", text: "Seven")
+        await soon("Esc on an answer keeps the news of its job unsaid, waiting or still to come") { synth.saying == "Seven" }
+        check(w.spoke.contains("jb.l5 false"), "robind hears that the news was not said")
+        v.newDaemon()
+        v.speak(id: "an.l1", text: "New")
+        await soon("a new robind's first answer is said") { synth.saying == "New" }
+    }
+
+    @MainActor static func otherSpeechIsSaidInFull() async {
+        let w = await Wire(), synth = MuteSynth()
+        let v = Voice(daemon: w.daemon, silent: false, synth: synth)
+        for (id, text) in [("an.l1", "One"), ("an.l2", "Two"), ("an.l3", "Three"), ("an.l4", "Four")] { v.speak(id: id, text: text) }
+        await soon("the first is said") { synth.saying == "One" }
+        v.close("an.l1")
+        await soon("Esc on the older answer goes on with the newer one") { synth.saying == "Two" }
+        v.close("an.l3")
+        check(synth.saying == "Two", "Esc on a waiting answer does not cut the one being said")
+        synth.finish()
+        await soon("nor is it said later") { synth.saying == "Four" }
+        v.close("an.l2")
+        check(synth.saying == "Four", "Esc on an answer that was said stops nothing")
+        synth.finish()
+        await soon("robind hears what was said") { w.spoke == ["an.l1 false", "an.l3 false", "an.l2 true", "an.l4 true"] }
     }
 
     @MainActor static func bannerOnScreenIsReportedOnce() {

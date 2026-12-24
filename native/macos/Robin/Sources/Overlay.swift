@@ -61,32 +61,56 @@ class EscKey {
     }
 }
 
-/// Which answer text may be on the card while it arrives (`card_text`, one id per screen question).
+/// Which answer is on the card, while its text arrives (`card_text`, one id per question) and once it is whole.
 struct GrowingAnswer {
+    /// The answer whose text came last, and whether more of it may still show.
     private var id: String?
     private var open = false
-    private var dismissed = false
+    /// The answer that Esc closes, and its text once that is whole.
+    private var shown: (id: String, whole: String?)?
+    /// What the user closed, by id: the whole text, or nil while only a part of it came.
+    private var closed: [String: String?] = [:]
 
-    /// More of answer `id` came. False: another card or a clear took its place, so it must not come back.
+    /// More of answer `id` came. False: another card, a clear or the user took it down, so it must not come back.
     mutating func more(_ id: String) -> Bool {
-        if id != self.id { self.id = id; open = true; dismissed = false }
+        if id != self.id { self.id = id; open = closed[id] == nil }
+        if open { shown = (id, nil) }
         return open
     }
 
-    /// The card went, or shows something else now. `byUser`: Esc on the text itself. Returns the id of the text the
-    /// user closed, if one was growing.
-    @discardableResult
-    mutating func close(byUser: Bool = false) -> String? {
-        defer { open = false }
-        guard open && byUser else { return nil }
-        dismissed = true
-        return id
+    /// The card went, or shows something else now.
+    mutating func close() {
+        open = false
+        shown = nil
     }
 
-    /// A whole card came, with the id of the text it ends. False: the user closed that text, so its card stays away.
-    mutating func end(_ id: String?) -> Bool {
-        defer { open = false }
-        return id == nil || id != self.id || !dismissed
+    /// Esc. `ink`: the id of the marks that are up, which belong to an answer too. Returns what the user closed.
+    mutating func closeByUser(ink: String?) -> [String] {
+        let ids = Set([shown?.id, ink].compactMap { $0 })
+        for id in ids where closed[id] == nil { closed.updateValue(id == shown?.id ? shown?.whole : nil, forKey: id) }
+        close()
+        return ids.sorted()
+    }
+
+    /// A whole card came, with the id of its answer. Returns what to show of it. nil: nothing, the user closed that
+    /// answer. A job that an answer started comes as the answer and the news of the job: of a closed one only the news.
+    /// A card without an id covers the answer, which Esc still closes, unless its text is still arriving.
+    mutating func end(_ id: String?, _ text: String) -> String? {
+        var text = text
+        if let id, let seen = closed[id] {
+            guard let seen, text.hasPrefix(seen + "\n\n") else {
+                closed.updateValue(text, forKey: id)
+                return nil
+            }
+            text = String(text.dropFirst(seen.count + 2))
+        } else if let id {
+            shown = (id, text)
+            open = false
+            return text
+        }
+        if open { shown = nil }
+        open = false
+        return text
     }
 }
 
@@ -107,8 +131,8 @@ final class InkOverlay {
     weak var choice: ChoiceCard?
     /// Esc went to the hot key, so no key monitor saw it.
     var onEsc: (() -> Void)?
-    /// Esc closed an answer that was still arriving: robind must not say the rest of it.
-    var onTextClosed: ((String) -> Void)?
+    /// Esc closed this answer: nothing of it may be said any more.
+    var onAnswerClosed: ((String) -> Void)?
     /// Bumped by clear (Robin, clear / Esc) and by each new request: ink prepared for an older one is dropped.
     private(set) var requestGen = 0
     /// The screen the presence mark is on: the card goes there too.
@@ -126,9 +150,10 @@ final class InkOverlay {
         self.esc = esc
         esc.onPress = { [weak self] in
             guard let self, self.ownEsc == 0 else { return }
-            let closed = self.answer.close(byUser: true)
+            if !self.card.isShowing { self.answer.close() }
+            let closed = self.answer.closeByUser(ink: self.inkUp ? self.inkId : nil)
             self.clear()
-            if let closed { self.onTextClosed?(closed) }
+            closed.forEach { self.onAnswerClosed?($0) }
             self.onEsc?()
         }
         card.keepClear = { [weak self] in self?.choice?.frame }
@@ -217,9 +242,10 @@ final class InkOverlay {
         }
     }
 
-    /// `id`: the screen question whose growing text this card ends.
+    /// `id`: the question that this card answers.
     func showCard(_ text: String, ttlMs: Double, error: Bool, id: String? = nil) {
-        guard answer.end(id) else { log("card \(id ?? "") dropped (closed by the user)"); return }
+        if !card.isShowing { answer.close() }
+        guard let text = answer.end(id, text) else { log("card \(id ?? "") dropped (closed by the user)"); return }
         card.show(text, ttlMs: ttlMs, error: error, ends: id != nil)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in self?.afterDraw?() }
     }

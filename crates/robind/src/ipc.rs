@@ -130,7 +130,8 @@ pub enum Incoming {
         #[serde(default)]
         why: Option<String>,
     },
-    /// The user closed (Esc) the answer to screen question `id` while its text was still arriving (`card_text`).
+    /// The user closed (Esc) answer `id` (from `card_text`, `card` or `ink`), whole or still arriving. The app says no
+    /// more of it. Ink that is not an answer's comes with its id too.
     CardClosed {
         id: String,
     },
@@ -323,8 +324,8 @@ pub enum Outgoing {
         ttl_ms: u64,
         error: bool,
     },
-    /// The card that ends the growing text of screen question `id` (`CardText`): the app drops it when the user closed
-    /// that text. An app from before `card_text` ignores the id and shows it.
+    /// The whole answer `id`, said aloud as `an.<id>`, or the card that ends its growing text (`CardText`): the app
+    /// drops it when the user closed that answer. An app from before `card_text` ignores the id and shows it.
     #[serde(rename = "card")]
     AnswerCard {
         id: String,

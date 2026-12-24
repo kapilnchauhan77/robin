@@ -68,7 +68,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         choice.onGone = { [weak self] id in self?.ink.choiceGone(id) }
         // The hot key takes Esc from the input monitor, and robind counts Esc presses to stop a task or lesson.
         ink.onEsc = { [weak self] in self?.daemon.send(["type": "user_input", "kind": "esc", "t": nowMs()]) }
-        ink.onTextClosed = { [weak self] id in self?.daemon.send(["type": "card_closed", "id": id]) }
+        ink.onAnswerClosed = { [weak self] id in
+            self?.voice.close(answer: id)
+            self?.daemon.send(["type": "card_closed", "id": id])
+        }
         presence.onScreensChanged = { [weak self] in self?.choice.relayout() }
         ink.onShown = { [weak self] id, snapped in
             self?.daemon.send(["type": "ink_shown", "id": id, "t_shown": nowMs(), "snapped": snapped])
@@ -93,8 +96,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
             guard let self else { return }
             self.front.report()
             self.model.connected()
-            self.voice.stop()  // a new robind knows nothing of what the old one queued
-            // Nor of its task, question or drawing.
+            self.voice.newDaemon()
+            // Nor does it know of the old one's task, question or drawing.
             let wasBusy = self.presence.isBusy
             let asked = self.choice.dismissAll()
             self.ink.newDaemon()

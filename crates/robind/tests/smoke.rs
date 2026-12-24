@@ -211,10 +211,20 @@ fn an_open_settings_window_hears_of_a_change_until_it_closes() {
 
 /// Asks about the screen and returns whether the answer on the card was also said.
 fn answer_is_spoken(s: &mut UnixStream, utterance: i64) -> bool {
-    send(s, transcript(utterance, "Robin, what does this window say?", true, Some(now_ms() - 50.0)));
+    answer(s, utterance).1
+}
+
+/// Asks about the screen, which the app sends.
+fn ask(s: &mut UnixStream, utterance: i64, words: &str) {
+    send(s, transcript(utterance, words, true, Some(now_ms() - 50.0)));
     let id = next(s, "capture_screen", 5000).expect("a look")["id"].clone();
     send(s, serde_json::json!({"type":"screen","id":id,"image_b64":"QUJDRA==","media_type":"image/jpeg","width":100,"height":100,
         "display":{"x":0,"y":0,"w":100,"h":100},"scale":1,"pointer":{"x":1,"y":1},"front_app":"Notes","t_captured":now_ms()}));
+}
+
+/// Asks what the window says. The answer's id, and whether it was sent to be said.
+fn answer(s: &mut UnixStream, utterance: i64) -> (String, bool) {
+    ask(s, utterance, "Robin, what does this window say?");
     let mut spoken = false;
     let until = Instant::now() + Duration::from_secs(10);
     while Instant::now() < until {
@@ -223,12 +233,57 @@ fn answer_is_spoken(s: &mut UnixStream, utterance: i64) -> bool {
             Some(m) if m["type"] == "speak" => spoken |= m["id"].as_str().unwrap().starts_with("an."),
             Some(m) if m["type"] == "card" => {
                 assert_eq!(m["text"], "A shopping list.");
-                return spoken;
+                return (m["id"].as_str().expect("the answer has an id to close").to_string(), spoken);
             }
             _ => {}
         }
     }
     panic!("no answer");
+}
+
+/// The app reports Esc after robind sent the whole answer, the order in which the conversation used to open.
+#[test]
+fn after_esc_on_an_answer_talk_in_the_room_is_not_for_robin() {
+    let dir = temp_dir();
+    let child = robind(&dir).arg("--audit").arg(dir.join("audit.jsonl")).env("FAKE_SAY", "A shopping list.").spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    let closed_then_spoke = |s: &mut UnixStream, closed: &str, said: &str, ok: bool| {
+        send(s, serde_json::json!({"type":"card_closed","id":closed}));
+        send(s, serde_json::json!({"type":"spoke","id":format!("an.{said}"),"ok":ok}));
+    };
+    let causes = |s: &mut UnixStream, utterance: i64, words: &str, what: &str| {
+        send(s, transcript(utterance, words, true, Some(now_ms() - 50.0)));
+        next(s, what, 1500).is_some()
+    };
+    let (first, spoken) = answer(&mut s, 1);
+    assert!(spoken);
+    closed_then_spoke(&mut s, &first, &first, false);
+    assert!(!causes(&mut s, 2, "What is in the second line?", "capture_screen"), "no question is asked");
+    assert!(!causes(&mut s, 3, "open Calculator", "action"), "no app opens");
+    let (second, _) = answer(&mut s, 4);
+    closed_then_spoke(&mut s, &first, &second, true);
+    assert!(causes(&mut s, 5, "What is in the second line?", "capture_screen"), "Esc on an older answer leaves the newer one its conversation");
+}
+
+/// Esc while the text still arrives, on the first question and on a follow-up in an open conversation.
+#[test]
+fn after_esc_on_a_growing_answer_talk_in_the_room_is_not_for_robin() {
+    let dir = temp_dir();
+    let child = robind(&dir).arg("--audit").arg(dir.join("audit.jsonl")).env("FAKE_SAY", "A shopping list.").env("FAKE_HOLD", "2").spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    let opens_an_app_after_esc = |s: &mut UnixStream, utterance: i64| {
+        let id = next(s, "card_text", 10_000).expect("the text grows")["id"].clone();
+        send(s, serde_json::json!({"type":"card_closed","id":id}));
+        send(s, transcript(utterance, "open Calculator", true, Some(now_ms() - 50.0)));
+        next(s, "action", 1500).is_some()
+    };
+    ask(&mut s, 1, "Robin, what does this window say?");
+    assert!(!opens_an_app_after_esc(&mut s, 2), "the first question");
+    answer(&mut s, 3);
+    ask(&mut s, 4, "What is in the second line?");
+    assert!(!opens_an_app_after_esc(&mut s, 5), "a follow-up");
 }
 
 #[test]

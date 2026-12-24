@@ -851,7 +851,7 @@ impl Brains {
                     self.hands.set_no_heavy();
                     res.push(Out::Hands(hands::Hook::Start { utt: 0, goal, speech_end: None, trust: Default::default() }));
                 }
-                JOut::DoHere(jobs::Here::Look { say }) => {
+                JOut::DoHere(jobs::Here::Look { say, .. }) => {
                     if !say.is_empty() {
                         res.push(Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&say), text: say, error: false }));
                     }
@@ -2024,8 +2024,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     if v["kind"] == "look" {
-                        if let Some((q, why, kind, say)) = b.look.take_heavy() {
-                            let r = b.jobs.heavy(now_ms(), &q, kind, &why, jobs::Here::Look { say });
+                        if let Some((q, why, kind, here)) = b.look.take_heavy() {
+                            let r = b.jobs.heavy(now_ms(), &q, kind, &why, here);
                             queue.extend(b.jobs_outs(r));
                         }
                     }
@@ -2188,13 +2188,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Out::History(h) => {
                     let now = now_ms();
                     b.history_poll(now, false);
+                    let mut answer = None;
                     let text = match (h, b.history.as_mut()) {
                         (_, None) => "Your history is not available in this run.".to_string(),
                         (history::Hook::Ask { name }, Some(hi)) => {
                             let (text, facts) = history::answer(hi, b.contacts.as_ref(), &name);
                             eprintln!("robind: history ask facts={facts}");
                             if facts > 0 {
-                                queue.push_back(Out::Send(robind::ipc::Outgoing::Speak { id: format!("an.h{}", (now as u64) % 1_000_000), text: jobs::speech_text(&text) }));
+                                let id = format!("h{}", (now as u64) % 1_000_000);
+                                queue.push_back(Out::Send(robind::ipc::Outgoing::Speak { id: format!("an.{id}"), text: jobs::speech_text(&text) }));
+                                answer = Some(id);
                             }
                             queue.push_back(Out::Audit(serde_json::json!({"t": now, "kind": "history", "event": "ask", "counts": {"facts": facts}, "ms": (now_ms() - now).round(), "ok": facts > 0})));
                             text
@@ -2232,7 +2235,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     };
-                    queue.push_back(Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: false }));
+                    let ttl_ms = look::card_ttl(&text);
+                    queue.push_back(Out::Send(match answer {
+                        Some(id) => robind::ipc::Outgoing::AnswerCard { id, text, ttl_ms, error: false },
+                        None => robind::ipc::Outgoing::Card { text, ttl_ms, error: false },
+                    }));
                 }
                 Out::Guide(h) => {
                     eprintln!("robind: guide {h:?}");
@@ -2963,7 +2970,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 if let Some(text) = b.speech.done(&id) {
                                     engine.spoke(now, &text);
                                     // A spoken answer used up some of the follow-up window: it runs from the speech's end.
-                                    if id.starts_with("an.") {
+                                    // One that was stopped opens nothing.
+                                    if ok && id.starts_with("an.") {
                                         engine.answer_spoken(now);
                                     }
                                 }
@@ -3068,7 +3076,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             Incoming::CardClosed { id } => {
                                 eprintln!("robind: card_closed {id}");
-                                b.look.on_card_closed(now, &id)
+                                let outs = b.look.on_card_closed(now, &id);
+                                // The question still running, or the newest whole answer. After Esc on an older one the
+                                // newest keeps its conversation.
+                                if !outs.is_empty() || b.screen.newest_answer(&id) {
+                                    engine.answer_closed();
+                                }
+                                outs
                             }
                             Incoming::Choice { id, ok, option, text, why } => {
                                 b.screen.answered(&id);

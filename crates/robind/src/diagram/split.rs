@@ -1047,6 +1047,8 @@ mod tests {
         maybe: Vec<String>,
         /// All that was handed to the model.
         all: Vec<Piece>,
+        /// How often the person was asked for the name of what to remove.
+        asked: usize,
         outs: Vec<Out>,
         /// The most parts that came of one text.
         most: usize,
@@ -1058,11 +1060,15 @@ mod tests {
                 AppEntry::new("/System/Applications/Notes.app".into(), Some("com.apple.Notes")),
             ]));
             let names = Names { shapes: shapes.iter().map(|s| s.to_string()).collect(), others: vec![] };
-            Rig { split: Splitter::default(), engine, tracker: Tracker::new(), names, drawing: true, talk: vec![], orders: vec![], maybe: vec![], all: vec![], outs: vec![], most: 0 }
+            Rig { split: Splitter::default(), engine, tracker: Tracker::new(), names, drawing: true, talk: vec![], orders: vec![], maybe: vec![], all: vec![], asked: 0, outs: vec![], most: 0 }
         }
 
         fn pieces(&mut self, p: Vec<Piece>) {
             for p in p {
+                if p.no_name {
+                    self.asked += 1;
+                    continue;
+                }
                 self.all.push(p.clone());
                 if p.maybe {
                     self.maybe.push(p.text.clone());
@@ -1178,12 +1184,11 @@ mod tests {
             r.say(1000.0, 1, "Payments calls Orders. Robin. Remove the", false, Some(950.0));
             r.say(1400.0, 1, &format!("Payments calls Orders. Robin. {last}"), true, Some(950.0));
             r.wait(at);
-            r.orders
+            (r.orders, r.asked)
         };
-        assert!(run("Remove them.", 2400.0).is_empty(), "it waits for the word that was cut");
-        let o = run("Remove them.", 20_000.0);
-        assert!(o.len() == 1 && o[0].starts_with("remove the") && !o[0].contains("them"), "{o:?}");
-        assert_eq!(run("Remove the cache.", 2400.0), ["remove the cache"]);
+        assert_eq!(run("Remove them.", 2400.0), (vec![], 0), "it waits for the word that was cut");
+        assert_eq!(run("Remove them.", 20_000.0), (vec![], 1));
+        assert_eq!(run("Remove the cache.", 2400.0), (vec!["remove the cache".to_string()], 0));
         // The app connects again, and the order is said once more in one go: nothing was cut from it.
         let mut r = Rig::new(&["Payments", "Orders"]);
         r.say(0.0, 1, "Payments calls Orders. Robin. Remove the", false, Some(950.0));
@@ -2174,7 +2179,8 @@ mod tests {
             r.tracker.on_voice(at - 200.0);
             r.say(at, 2, then, true, Some(at));
             r.wait(at + 12_000.0);
-            r.all.iter().map(|p| (p.text.clone(), p.request)).collect::<Vec<_>>()
+            let name = (0..r.asked).map(|_| ("(asked for the name)".to_string(), false));
+            name.chain(r.all.iter().map(|p| (p.text.clone(), p.request))).collect::<Vec<_>>()
         };
         let one = |t: &str, request| (t.to_string(), request);
         for (heard, last, then, first) in [
@@ -2186,10 +2192,13 @@ mod tests {
             assert_eq!(run(&[heard], last, then, 2500.0), [one(first, true), one(then, false)], "{heard} | {last}");
         }
         assert_eq!(run(&["Robin thanks"], "Robin, thanks, we need a", "cache.", 2500.0), [one("thanks we need a …", false), one("cache.", false)]);
-        // Too late to be its last words. "The" was heard: the order says that a word is missing, and never "them", which
-        // would delete everything that was just named.
-        assert_eq!(run(&["Robin remove the"], "Robin, remove them.", "cache", 9000.0), [one("remove the …", true), one("cache", false)]);
-        assert_eq!(run(&["Robin also get rid of the"], "Robin, also get rid of them.", "cache", 9000.0)[0].0, "also get rid of the …");
+        // Too late to be its last words, or a sentence of its own. "The" was heard, so a word is missing: "them" would
+        // delete everything that was just named, and the order does not go at all.
+        let no_name = one("(asked for the name)", false);
+        assert_eq!(run(&["Robin remove the"], "Robin, remove them.", "cache", 9000.0), [no_name.clone(), one("cache", false)]);
+        assert_eq!(run(&["Robin also get rid of the"], "Robin, also get rid of them.", "cache", 9000.0), [no_name.clone(), one("cache", false)]);
+        let talk = "The ledger feeds the mailer.";
+        assert_eq!(run(&["Robin remove the"], "Robin, remove them.", talk, 2500.0), [no_name, one(talk, false)]);
         assert_eq!(run(&["Robin remove"], "Robin, remove them.", "cache", 9000.0), [one("remove them", true), one("cache", false)]);
         // A sentence after it is talk: "them" stays whole.
         assert_eq!(run(&["Robin remove"], "Robin, remove them.", "The ledger feeds the mailer.", 2500.0)[0].0, "remove them");
@@ -2211,6 +2220,104 @@ mod tests {
         r.say(2400.0, 2, "Orders database and", false, None);
         r.wait(6500.0);
         assert_eq!(r.all.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), ["connect payments to the …", "Orders database and"]);
+    }
+
+    /// The recogniser showed "the" for a moment and then "that": the order is whole.
+    #[test]
+    fn a_whole_order_that_looked_cut_goes_soon_and_runs_once() {
+        // One sentence said `times` times, 1.5 s apart, and what reached the model `after` ms.
+        let run = |partial: &str, order: &str, times: i64, after: f64| {
+            let mut r = Rig::new(&[]);
+            for i in 0..times {
+                let at = i as f64 * 1500.0;
+                r.say(at, i + 1, &format!("Robin {partial}"), false, None);
+                r.say(at + 400.0, i + 1, &format!("Robin, {order}."), true, Some(at));
+            }
+            r.wait(after);
+            r.orders
+        };
+        assert_eq!(run("undo the", "undo that", 1, 400.0), ["undo that"]);
+        for order in ["remove that", "delete it", "connect them", "make it like this"] {
+            let partial = format!("{} the", order.rsplit_once(' ').unwrap().0);
+            assert_eq!(run(&partial, order, 1, 2500.0), [order]);
+            assert_eq!(run(&partial, order, 2, 12_000.0), [order], "said again while it was held");
+        }
+        // "Remove them", and again without a "the" in it: it was meant so.
+        let mut r = Rig::new(&[]);
+        r.say(0.0, 1, "Robin remove the", false, None);
+        r.say(400.0, 1, "Robin, remove them.", true, Some(0.0));
+        r.say(3000.0, 2, "Robin, remove them.", true, Some(2900.0));
+        r.wait(12_000.0);
+        assert_eq!((r.orders, r.asked), (vec!["remove them".to_string()], 0));
+        // The whole order comes after the part that was held.
+        let mut r = Rig::new(&[]);
+        r.say(0.0, 1, "Robin, add another box to the", true, Some(0.0));
+        r.say(1500.0, 2, "Robin, please add another box to the ledger.", true, Some(1400.0));
+        r.wait(12_000.0);
+        assert_eq!(r.orders, ["please add another box to the ledger"]);
+        // In an utterance that goes on: it does not wait for the end of it.
+        let mut r = Rig::new(&[]);
+        r.say(0.0, 1, "The gateway is slow, Robin, undo the", false, None);
+        r.say(100.0, 1, "The gateway is slow, Robin, undo that", false, Some(100.0));
+        r.wait(2500.0);
+        assert!(r.all.iter().any(|p| p.text.contains("undo that")), "{:?}", r.all);
+    }
+
+    /// "Remove them", heard so from the start, and then the removal of something else: both go, in one utterance or two.
+    #[test]
+    fn an_order_with_them_is_not_replaced_by_the_next_one() {
+        for (partial, held, next) in [
+            ("remove", "remove them", "remove the gateway too"), ("delete", "delete them", "delete the title of the board"), ("connect the", "connect them", "connect the gateway to the ledger"),
+        ] {
+            for apart in [false, true] {
+                let mut r = Rig::new(&[]);
+                let talk = "The kiosk and the scanner feed the hub.";
+                r.say(0.0, 1, &format!("{talk} Robin, {partial}"), false, None);
+                if apart {
+                    r.say(500.0, 1, &format!("{talk} Robin, {held}."), true, Some(400.0));
+                    r.say(2500.0, 2, &format!("Robin, {next}."), true, Some(2400.0));
+                } else {
+                    r.say(500.0, 1, &format!("{talk} Robin, {held}. Robin, {next}."), true, Some(400.0));
+                }
+                r.wait(12_000.0);
+                let went: Vec<&str> = r.orders.iter().map(|o| o.trim_end_matches(" …")).collect();
+                assert_eq!((went, r.asked), (vec![held, next], 0), "in two utterances: {apart}");
+            }
+        }
+    }
+
+    /// "Robin, remove the" is held. What comes next is its last word, the same order with the name, or another order.
+    #[test]
+    fn what_follows_a_cut_removal_is_taken_for_what_it_is() {
+        // What went to the model, and how often the name was asked for.
+        let run = |cut: &str, next: &str| {
+            let mut r = Rig::new(&["Label Printer", "Queue"]);
+            r.tracker.shapes = r.names.shapes.clone();
+            r.say(0.0, 1, &format!("Robin, {cut}"), false, None);
+            r.say(400.0, 1, &format!("Robin, {cut}m."), true, Some(0.0));
+            r.say(2500.0, 2, next, true, Some(2400.0));
+            r.wait(14_000.0);
+            (r.all.iter().map(|p| (p.text.trim_end_matches('.').to_lowercase(), p.request)).collect::<Vec<_>>(), r.asked)
+        };
+        let sent = |t: &[&str], asked: usize| (t.iter().map(|t| (t.to_string(), true)).collect::<Vec<_>>(), asked);
+        // The name is a word that also begins orders.
+        for name in ["switch", "label", "set", "label printer"] {
+            let want = (vec![("remove the …".to_string(), true), (name.to_string(), false)], 0);
+            assert_eq!(run("remove the", &format!("{name}.")), want);
+            assert_eq!(run("remove the", &format!("Robin, {name}.")), want);
+        }
+        assert_eq!(run("remove the", "Robin, zoom in."), sent(&["remove the …", "zoom in"], 0));
+        // An order is no name, also when it names a shape.
+        assert_eq!(run("remove the", "Robin, add a queue."), sent(&["add a queue"], 1));
+        assert_eq!(run("remove the", "Robin, undo."), sent(&["undo"], 1));
+        // The name comes with the order: nobody is asked for it.
+        assert_eq!(run("remove the", "Robin, remove Payments."), sent(&["remove payments"], 0));
+        assert_eq!(run("remove the", "Robin, delete Payments."), sent(&["delete payments"], 0));
+        assert_eq!(run("add a cache and remove the", "Robin, remove Payments."), sent(&["add a cache", "remove payments"], 0));
+        assert_eq!(run("remove the line between payments and the", "Robin, remove the line between Payments and Orders."), sent(&["remove the line between payments and orders"], 0));
+        // One more removal, or another one: the first one still has no name.
+        assert_eq!(run("remove the", "Robin, remove the gateway too."), sent(&["remove the gateway too"], 1));
+        assert_eq!(run("remove the line between payments and the", "Robin, remove Refunds."), sent(&["remove refunds"], 1));
     }
 
     /// Whatever is said to Robin first, the words after it that name something reach the drawing, however they arrive.

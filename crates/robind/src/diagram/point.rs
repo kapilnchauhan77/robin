@@ -106,6 +106,12 @@ pub fn talked_about(text: &str, names: &Names) -> Option<usize> {
     best.map(|(_, i)| i)
 }
 
+/// `name` is a label on the board, or words of one.
+pub fn on_board(name: &str, shapes: &[String]) -> bool {
+    let name = words(name);
+    shapes.iter().map(|l| words(l)).any(|l| name.iter().all(|w| l.contains(w)))
+}
+
 /// The one shape `name` can mean, and whether that is its whole label.
 fn named(name: &str, names: &Names) -> Option<(usize, bool)> {
     let bare = |s: &str| -> Vec<String> { words(s).into_iter().filter(|w| !matches!(w.as_str(), "the" | "a" | "an" | "our" | "my")).collect() };

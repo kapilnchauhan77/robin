@@ -9,7 +9,7 @@
 //! The conversations are written test text, never anything a user said.
 use robind::brain::Brain;
 use robind::diagram::graph::{parse_line, Graph, Op};
-use robind::diagram::phrase::{asks_box, asks_end};
+use robind::diagram::phrase::{asks_end, asks_for, box_order, BoxOrder};
 use robind::diagram::{END_WAITS, MAYBE};
 use robind::diagram::session::{find_claude, Event, LineBuf, Session};
 use serde_json::{json, Value};
@@ -136,9 +136,8 @@ async fn main() {
         for turn in c["turns"].as_array().unwrap() {
             let text = turn.as_str().unwrap();
             let order = text.strip_prefix(MAYBE).or(text.strip_prefix("Request: "));
-            if let Some(o) = order.filter(|o| asks_box(o)) {
-                g.ask(o);
-            }
+            let (opens, request) = (g.is_blank(), !text.starts_with(MAYBE));
+            g.begin_turn(order.filter(|o| box_order(o, opens) == BoxOrder::Yes));
             let t0 = Instant::now();
             s.send(&text.replacen(ENDED, &format!("({END_WAITS})"), 1)).await.unwrap();
             let mut lines = LineBuf::default();
@@ -151,7 +150,11 @@ async fn main() {
                     elsewhere |= op == Op::Elsewhere;
                     if op != Op::Skip {
                         *ops += 1;
-                        if g.apply(&op) == Ok(true) {
+                        let done = match order {
+                            Some(o) => g.apply_asked(&op, |label| asks_for(o, opens, request, label)),
+                            None => g.apply(&op),
+                        };
+                        if done == Ok(true) {
                             *changed += 1;
                         }
                     }

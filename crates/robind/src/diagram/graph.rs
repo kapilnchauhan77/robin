@@ -65,9 +65,13 @@ pub struct Node {
     /// Asked for ("Robin, highlight Payments"): drawn in a highlight colour until another highlight replaces it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub highlight: bool,
-    /// It had an arrow or a highlight, or the user moved or renamed it: it is shown whatever the title says.
+    /// It had an arrow or a highlight, somebody asked for it, or the user moved or renamed it: it is shown whatever the
+    /// title says.
     #[serde(skip)]
     part: bool,
+    /// An earlier turn left it held: it is the subject also for a longer title.
+    #[serde(skip)]
+    subject: bool,
     /// Its place among the nodes, in the order they came.
     #[serde(skip)]
     seq: u64,
@@ -304,11 +308,21 @@ fn heads_title(label: &str, title: &str) -> bool {
     label_words(label).len() > 1 && !thing.is_empty() && whole.ends_with(&thing)
 }
 
-/// An order in these words can mean the box `label`: a word of the name is in it, a generic one only when there is no other.
-fn orders(order: &HashSet<String>, label: &str) -> bool {
+/// The words that tell the box `label` from others: a generic one only when there is no other.
+fn telling_words(label: &str) -> Vec<String> {
     let own = own_words(label);
-    let words = if own.is_empty() { label_words(label) } else { own };
-    words.iter().any(|w| order.contains(w))
+    if own.is_empty() { label_words(label) } else { own }
+}
+
+/// An order in these words can mean the box `label`: a word of the name is in it.
+fn orders(order: &HashSet<String>, label: &str) -> bool {
+    telling_words(label).iter().any(|w| order.contains(w))
+}
+
+/// `text` names the box `label`: all of its name is in it, but for the generic words.
+pub fn names(text: &str, label: &str) -> bool {
+    let (said, name) = (label_words(text), telling_words(label));
+    !name.is_empty() && name.iter().all(|w| said.contains(w))
 }
 
 /// A change the user made to one of Robin's shapes on the board.
@@ -346,8 +360,10 @@ pub struct Graph {
     /// Nodes that only name the subject: the title says it, so they are not on the board. One comes onto it when it gets
     /// an arrow, a highlight or company in a group, when somebody asks for its box, or when the title no longer names it.
     held: Vec<Node>,
-    /// The words of the orders for a box ("add a checkout box"): what they name is shown.
+    /// The words of the orders for a box ("add a checkout box") in the turn that runs: what they name is shown.
     asked: Vec<HashSet<String>>,
+    /// The boxes that were taken off the board, by id, with their labels: an undo shows them again.
+    removed: HashMap<String, String>,
     /// How many nodes came so far.
     came: u64,
     /// Ids the model used for something already drawn -> the id it is drawn under.
@@ -404,17 +420,38 @@ impl Graph {
         }
     }
 
-    /// Somebody asked for a box in these words: it is shown, also when the title names it. True when one came onto the
-    /// board (and `rev` went up).
-    pub fn ask(&mut self, text: &str) -> bool {
-        self.asked.push(label_words(text).into_iter().collect());
+    /// Nothing is drawn yet, and nothing is known.
+    pub fn is_blank(&self) -> bool {
+        self.title.is_none() && self.all().next().is_none()
+    }
+
+    /// A new turn of the model begins. `orders`: the words in it that ask for a box. That box is shown now, or once the
+    /// model sends it in this turn, also when the title names it. True when one came onto the board (and `rev` went up).
+    pub fn begin_turn<'a>(&mut self, orders: impl IntoIterator<Item = &'a str>) -> bool {
+        for n in &mut self.held {
+            n.subject = true;
+        }
+        self.asked = orders.into_iter().map(|o| label_words(o).into_iter().collect()).collect();
         let changed = self.settle(false);
         self.rev += u64::from(changed);
         changed
     }
 
-    fn was_asked_for(&self, n: &Node) -> bool {
-        self.asked.iter().any(|order| orders(order, &n.label))
+    /// Applies an op that answers words said to Robin. The box of the node is shown whatever the title says when they ask
+    /// for it (`asks_for`, given its label), and when it was on the board before: an undo brings it back.
+    pub fn apply_asked(&mut self, op: &Op, asks_for: impl Fn(&str) -> bool) -> Result<bool, String> {
+        let changed = self.apply(op)?;
+        let Op::Node { id, .. } = op else { return Ok(changed) };
+        let id = self.resolve(id);
+        let Some(label) = self.all().find(|n| n.id == id && !n.part).map(|n| n.label.clone()) else { return Ok(changed) };
+        let was_there = self.removed.iter().any(|(i, l)| *i == id || same_words(l, &label));
+        if !was_there && !asks_for(&label) {
+            return Ok(changed);
+        }
+        self.all_mut().filter(|n| n.id == id).for_each(|n| n.part = true);
+        let shown = self.settle(false);
+        self.rev += u64::from(shown);
+        Ok(changed || shown)
     }
 
     /// Another node is in its group, or in a group that stands for it.
@@ -424,19 +461,24 @@ impl Graph {
     }
 
     /// The ids of the nodes that only name the subject. A title that is longer than the label counts only while there is
-    /// nothing else to draw: "Fraud Checker" is a new part under "Order Fraud Checker" once the talk is under way.
+    /// nothing else to draw: "Fraud Checker" is a new part under "Order Fraud Checker" once the talk is under way. A node
+    /// that an earlier turn left held stays the subject as long as the title has its name in it.
     fn subjects(&self) -> HashSet<String> {
         let Some(title) = &self.title else { return HashSet::new() };
-        let alone = |n: &Node| !n.part && !self.was_asked_for(n) && !self.has_company(n);
-        let named: Vec<(&Node, bool)> =
-            self.all().map(|n| (n, same_thing(&n.label, title))).filter(|(n, same)| (*same || heads_title(&n.label, title)) && alone(n)).collect();
+        let sure = |n: &Node| same_thing(&n.label, title) || n.subject && names(title, &n.label);
+        let alone = |n: &Node| !n.part && !self.has_company(n);
+        let named: Vec<(&Node, bool)> = self.all().map(|n| (n, sure(n))).filter(|(n, sure)| (*sure || heads_title(&n.label, title)) && alone(n)).collect();
         let only = named.len() == self.all().count();
-        named.into_iter().filter(|(_, same)| *same || only).map(|(n, _)| n.id.clone()).collect()
+        named.into_iter().filter(|(_, sure)| *sure || only).map(|(n, _)| n.id.clone()).collect()
     }
 
     /// Brings the held nodes that are more than the subject now onto the board, each in its place. `hide`: also takes
-    /// the ones that only name the subject off it, which only a new title from the model does. True when the board changed.
+    /// the ones that only name the subject off it, which only a new title from the model does. What the orders of the turn
+    /// name is a part from now on. True when the board changed.
     fn settle(&mut self, hide: bool) -> bool {
+        for n in self.nodes.iter_mut().chain(&mut self.held) {
+            n.part |= self.asked.iter().any(|order| orders(order, &n.label));
+        }
         if self.held.is_empty() && !hide {
             return false;
         }
@@ -451,6 +493,7 @@ impl Graph {
             self.held.extend(gone);
         }
         for mut n in show {
+            n.subject = false;
             // Its group comes with it, if there is room for one more.
             n.group = n.group.filter(|g| self.ensure_group(g).is_ok());
             self.nodes.insert(self.nodes.partition_point(|x| x.seq < n.seq), n);
@@ -556,6 +599,7 @@ impl Graph {
                     user_label: false,
                     highlight: false,
                     part: false,
+                    subject: false,
                     seq: self.came,
                 });
                 self.release_waiting();
@@ -565,10 +609,11 @@ impl Graph {
                 let id = &self.resolve(id);
                 let Some(n) = self.all().find(|n| n.id == *id).cloned() else { return Ok(false) };
                 let shown = self.has_node(id);
+                if shown {
+                    self.removed.insert(id.clone(), n.label);
+                }
                 self.nodes.retain(|n| n.id != *id);
                 self.held.retain(|n| n.id != *id);
-                // An order for this box is over.
-                self.asked.retain(|order| !orders(order, &n.label));
                 self.edges.retain(|e| e.from != *id && e.to != *id);
                 self.waiting.retain(|e| e.from != *id && e.to != *id);
                 Ok(shown)
@@ -681,6 +726,7 @@ impl Graph {
                 self.nodes.retain(|n| n.id != *id);
                 self.edges.retain(|e| e.from != *id && e.to != *id);
                 self.user_deleted.insert(id.clone());
+                self.removed.insert(id.clone(), label.clone());
                 Some(format!("The user deleted {id} (\"{label}\") from the board. Do not draw it again unless somebody asks you for it."))
             }
             UserEdit::EdgeDeleted { from, to } => {
@@ -1039,8 +1085,26 @@ mod tests {
         // A part that comes up while the talk is under way is no subject, though the new title ends with its name.
         const FRAUD: &str = r#"{"node":{"id":"fraud","label":"Fraud Checker"}}"#;
         const ORDERS: &str = r#"{"title":"Order Fraud Checker"}"#;
-        assert_eq!(boxes(&after(&[STRIPE, FRAUD, ORDERS])), ["Fraud Checker", "Stripe"]);
+        for ops in [[STRIPE, FRAUD, ORDERS], [ORDERS, STRIPE, FRAUD]] {
+            assert_eq!(boxes(&after(&ops)), ["Fraud Checker", "Stripe"]);
+        }
         assert_eq!(boxes(&after(&[ORDERS, FRAUD, STRIPE])), ["Fraud Checker", "Stripe"]);
+    }
+
+    #[test]
+    fn the_subject_of_an_opening_stays_off_the_board_while_the_talk_goes_on() {
+        for title in [TITLE, LONGER] {
+            let mut g = after(&[title, CHECKOUT]);
+            // Other parts, with an arrow between them, and titles that still name it.
+            for later in [STRIPE, r#"{"node":{"id":"bank"}}"#, r#"{"edge":{"from":"stripe","to":"bank"}}"#, r#"{"title":"Checkout Service Architecture"}"#, r#"{"title":"Checkout Flow"}"#] {
+                assert!(!g.begin_turn([]));
+                send(&mut g, &[later]);
+                assert!(!boxes(&g).contains(&"Checkout Service".to_string()), "{title} {later}");
+            }
+            g.begin_turn([]);
+            send(&mut g, &[CALLS]);
+            assert_eq!(boxes(&g), ["Bank", "Checkout Service", "Stripe"]);
+        }
     }
 
     #[test]
@@ -1090,18 +1154,60 @@ mod tests {
     fn a_box_somebody_asked_for_is_shown_though_the_title_names_it() {
         // Asked for before the model sends it, and after.
         let mut g = after(&[TITLE]);
-        assert!(!g.ask("draw a box for the checkout service"));
+        assert!(!g.begin_turn(["draw a box for the checkout service"]));
         send(&mut g, &[CHECKOUT]);
         assert_eq!(boxes(&g), ["Checkout Service"]);
         let mut g = after(&[LONGER, CHECKOUT]);
         let rev = g.rev;
-        assert!(!g.ask("add a box called Service") && boxes(&g).is_empty(), "another box");
-        assert!(g.ask("add a checkout box") && g.rev > rev);
+        assert!(!g.begin_turn(["add a box called Service"]) && boxes(&g).is_empty(), "another box");
+        assert!(g.begin_turn(["add a checkout box"]) && g.rev > rev);
+        g.begin_turn([]);
         send(&mut g, &[TITLE]);
         assert_eq!(boxes(&g), ["Checkout Service"]);
-        // Once it was taken away again the order is over.
+        // Once it was taken away again the order is over: mere talk about it does not bring it back.
         send(&mut g, &[r#"{"del":"checkout"}"#, CHECKOUT]);
         assert!(boxes(&g).is_empty());
+        // The order holds for a box that is there already, whatever goes and whatever title comes later.
+        for ops in [[CHECKOUT, r#"{"node":{"id":"form","label":"Checkout Form"}}"#], [r#"{"node":{"id":"form","label":"Checkout Form"}}"#, CHECKOUT]] {
+            let mut g = after(&ops);
+            g.begin_turn(["draw a box for the checkout service"]);
+            g.begin_turn([]);
+            send(&mut g, &[r#"{"del":"form"}"#, TITLE]);
+            assert_eq!(boxes(&g), ["Checkout Service"]);
+        }
+    }
+
+    #[test]
+    fn a_box_that_was_taken_away_comes_back_with_an_undo() {
+        const DEL: &str = r#"{"del":"checkout"}"#;
+        let by_hand = UserEdit::Deleted { id: "checkout".into() };
+        for title_first in [true, false] {
+            for hand in [true, false] {
+                let mut g = Graph::default();
+                if title_first {
+                    send(&mut g, &[TITLE, CHECKOUT, r#"{"highlight":["checkout"]}"#]);
+                } else {
+                    send(&mut g, &[CHECKOUT]);
+                }
+                if hand {
+                    g.user_edit(&by_hand);
+                } else {
+                    send(&mut g, &[DEL]);
+                }
+                send(&mut g, &[TITLE, STRIPE]);
+                // "Undo that": the model sends the box again, and nothing in the words names it.
+                let rev = g.rev;
+                g.allow(&op(CHECKOUT));
+                assert_eq!(g.apply_asked(&op(CHECKOUT), |_| false), Ok(true));
+                assert!(g.rev > rev);
+                assert_eq!(boxes(&g), ["Checkout Service", "Stripe"], "{title_first} {hand}");
+            }
+        }
+        // One that was never on the board does not come with an undo of something else.
+        let mut g = after(&[TITLE, CHECKOUT, STRIPE, r#"{"del":"stripe"}"#]);
+        assert_eq!(g.apply_asked(&op(CHECKOUT), |_| false), Ok(false));
+        assert_eq!(g.apply_asked(&op(STRIPE), |_| false), Ok(true));
+        assert_eq!(boxes(&g), ["Stripe"]);
     }
 
     #[test]
@@ -1209,6 +1315,7 @@ mod tests {
         const FLOW: &str = r#"{"title":"Order Flow"}"#;
         let mut g = after(&[TITLE, CHECKOUT]);
         let mut by_hand = g.clone();
+        g.begin_turn([]);
         send(&mut g, &[FLOW]);
         assert_eq!(boxes(&g), ["Checkout Service"]);
         // A title typed on the board changes the title and nothing else, so an undo is one too. The next drawing counts it.

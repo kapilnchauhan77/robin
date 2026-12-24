@@ -1,27 +1,60 @@
 # Brains: which model answers
 
-Every model call in robind (Look, both Hands tiers, ambient detect and answer, the running user monitor, the notification summary and the live diagram) goes through `brain.rs`. Everything except Hands runs on Codex by default. Hands runs on Claude (`ROBIN_HANDS_BRAIN`). Suggestion cards use no model.
+Every model call in robind (Look, both Hands tiers, ambient detect and answer, the running user monitor, the notification summary and the live diagram) goes through `brain.rs`. `providers.rs` names the models each role asks. By default tasks (Hands) run on Claude and everything else on Codex. Suggestion cards use no model.
 
-| Setting | Default | Meaning |
+## Which model answers
+
+Each role takes the first row that is set. Every key of settings.json applies without a restart.
+
+| Order | Tasks | Answers | Drawing |
+| --- | --- | --- | --- |
+| 1. Environment | `ROBIN_HANDS_BRAIN`, with `ROBIN_HANDS_FAST` and `ROBIN_HANDS_STRONG` for the two tiers | `ROBIN_BRAIN`, with `ROBIN_LOOK_MODEL` (Claude) or `ROBIN_CODEX_MODEL` | `ROBIN_BRAIN`, with `ROBIN_DIAGRAM_MODEL` (Claude) or `ROBIN_CODEX_MODEL` |
+| 2. The user's pick | `model_hands` | `model_answers` | `model_drawing` |
+| 3. `brain` | not used | `brain` | `brain` |
+| 4. Automatic | Claude: Haiku, then Sonnet when it gets hard | Codex | Codex |
+
+- A file with only `brain` moves answers and drawing, never tasks. With `brain` on `claude` nothing goes to Codex, unless a variable or a pick names it.
+- A variable that names only a model changes the name inside the AI that was chosen. It never chooses the AI, and it also renames a picked model of that AI.
+- A picked model serves both tiers of a task: Robin never changes it.
+- "Answers" is questions about the screen, lessons, ambient help, the monitor and the notification summary. Under Automatic the last four ask for a Claude model of their own (`ROBIN_TEACH_MODEL` and so on) when Codex does not answer.
+- `effort`: `auto` is low, and medium for the strong model of a task. Another value goes to tasks, questions about the screen and the drawing. Lessons and background work keep their own effort, because their time limits are short.
+- `claude_path` and `codex_path` name the program, after `ROBIN_CLAUDE` and `ROBIN_CODEX`. It must be a program that no other user can change, checked when the setting is read and again right before each start. A chosen program that cannot be used is not replaced by another one.
+
+A change reaches the next request. A running answer, task or drawing keeps its model: another model for tasks waits until the task ends or a new one begins, and a drawing takes it when it next needs a fresh session. The warm sessions of a role are replaced only when its first model, or that model's program, is another one. The other roles keep theirs. The Codex app-server runs only while some role asks it, and starts or ends with such a change.
+
+### When a model fails
+
+Automatic asks the other signed-in AI, as described under Fallback. A model the user picked has no fallback: its failure is shown, and the card can offer "Use Claude this time", which sends that one request on the user's click (`providers::trouble`, `providers::this_time`, `Pool::once`). With `model_fallback` on, a pick also falls back to the signed-in AIs, except a pick at an address of the user's own (`ollama`, `lmstudio`, `custom`, `custom-openai`): what was meant for this Mac never goes to a company.
+
+Once the user saw text of an answer, a failed turn is not asked again on any model.
+
+### Conversations
+
+`Session::interrupt` ends a turn whose caller went away and throws away its late text, so none of it is in the next turn. When that takes longer than 1 s it returns false, and the caller takes another session. `Session::tokens` tells what the last turn used, and `Session::context` how much the model can hold (200,000 tokens until the AI says so).
+
+## Variables
+
+| Variable | Default | Meaning |
 | --- | --- | --- |
-| `brain` in `~/Robin/settings.json`, or `ROBIN_BRAIN` | `codex` | `codex` uses OpenAI through the user's Codex CLI. `claude` uses `claude -p` as before. `ROBIN_BRAIN` wins over the file. Read at start: a later change waits for a restart ([PROTOCOL.md](PROTOCOL.md), Settings). Picking the other AI in Settings, Status writes the key and restarts robind. |
-| `ROBIN_HANDS_BRAIN` | `claude` | Where both Hands tiers run. `claude` is `claude -p` with Haiku (fast, low effort) and Sonnet (strong, medium effort), set by `ROBIN_HANDS_FAST` and `ROBIN_HANDS_STRONG`. `codex` runs them on the warm app-server like every other role. Read once at start. If `claude` is not installed, Hands use Codex and the log says `robind: hands claude unavailable (no_claude), using codex` once. If `claude` is signed out or at its limit, the conversation moves to Codex (see Fallback). Task audit records name the backend and model Hands actually use. Why Claude: hands-eval scored 14/20 on `gpt-6.1-terra` against 19/20 on Claude (20 Dec 2026). |
-| `ROBIN_CODEX_MODEL` | `gpt-6.1-terra` | The model for every role. The Claude model settings (`ROBIN_LOOK_MODEL`, `ROBIN_HANDS_FAST`, ...) apply only on Claude. |
+| `ROBIN_BRAIN` | not set | `codex` or `claude`, for answers and drawing. |
+| `ROBIN_HANDS_BRAIN` | not set | `claude` or `codex`, for tasks. `codex` runs both tiers on the warm app-server, with Claude as the fallback. Why Claude is the default: hands-eval scored 14/20 on `gpt-6.1-terra` against 19/20 on Claude (20 Dec 2026). If `claude` is not installed, tasks use Codex. Task audit records name the backend and model Hands actually use. |
+| `ROBIN_HANDS_FAST`, `ROBIN_HANDS_STRONG`, `ROBIN_LOOK_MODEL`, `ROBIN_DIAGRAM_MODEL` | `haiku`, `sonnet`, `haiku`, `haiku` | Claude's models. |
+| `ROBIN_CODEX_MODEL` | `gpt-6.1-terra` | Codex's model, for every role. |
 | `ROBIN_CODEX_EFFORT` | `low` | Reasoning effort. A caller that asks for more gets it: the Hands strong tier asks for `medium`. It takes over when the fast tier gives two unusable answers, repeats an action or passes 4 steps. |
 | `ROBIN_TEACH_MODEL` | `sonnet` | The Claude model for lesson turns ([TEACH.md](TEACH.md)), effort medium. On Codex lessons use `ROBIN_CODEX_MODEL` at medium effort. |
-| `ROBIN_CODEX` | PATH, then `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin` | The `codex` binary. |
+| `ROBIN_CODEX`, `ROBIN_CLAUDE` | PATH, then `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin` | The programs. |
 
 ## Codex app-server
 
-robind starts one `codex app-server` (stdio, JSON-RPC lines) when the daemon starts and keeps it running. If the process dies, robind restarts it after a backoff that starts at 1 s, doubles on each failure and stops growing at 60 s. It keeps trying until a start works, except when the user has to sign in first: then the next question tries again. A good turn resets the backoff. The app-server runs in its own process group, and robind kills the whole group when it lets the process go.
+robind starts one `codex app-server` (stdio, JSON-RPC lines) when the daemon starts, if a role asks Codex, and keeps it running. If the process dies, robind restarts it after a backoff that starts at 1 s, doubles on each failure and stops growing at 60 s. It keeps trying until a start works, except when the user has to sign in first: then the next question tries again. A good turn resets the backoff. The app-server runs in its own process group, and robind kills the whole group when it lets the process go.
 
 Protocol calls used (codex-cli 0.179, from `codex app-server generate-json-schema`):
 
 1. `initialize` with `clientInfo`, then the `initialized` notification.
 2. `account/read`. The account must be `type: "chatgpt"`. If it is missing (signed out) or is an API key, Codex counts as unavailable.
-3. `thread/start` with `model`, `baseInstructions` (the role's system prompt replaces Codex's own), `approvalPolicy: "never"`, `sandbox: "read-only"` and `ephemeral: true`.
+3. `thread/start` with `model` (each conversation its own: the picked one or `ROBIN_CODEX_MODEL`), `baseInstructions` (the role's system prompt replaces Codex's own), `approvalPolicy: "never"`, `sandbox: "read-only"` and `ephemeral: true`.
 4. `turn/start` with `threadId`, `input` (`text` items, and `image` items as `data:` URLs, so no screenshot is written to disk) and `effort`. Replies stream as `item/agentMessage/delta`. The final text is the `agentMessage` in `item/completed`, and the turn ends with `turn/completed` (`status`).
-5. `turn/interrupt` when a turn's future is dropped: a timeout, Esc, a cancelled ambient answer or a stopped drawing. A turn dropped before `turn/start` answered is interrupted as soon as its id arrives.
+5. `turn/interrupt` when a turn's future is dropped: a timeout, Esc, a cancelled ambient answer or a stopped drawing. A turn dropped before `turn/start` answered is interrupted as soon as its id arrives. A thread that goes on after a dropped turn first waits for that turn's `turn/completed`.
 6. `thread/unsubscribe` when a conversation ends.
 
 Each conversation is its own ephemeral thread, so a screenshot is in exactly one conversation. Ephemeral threads write nothing to disk. `thread/unsubscribe` does not unload an ended thread: it stayed listed in `thread/loaded/list` 40 s later (0.179; `thread/delete` and `thread/archive` refuse ephemeral threads). So after 25 conversations (`RECYCLE_AFTER`) new ones go to a fresh app-server, and the old process exits when its last open thread ends. An ended conversation therefore stays in that process's memory for at most about 25 more conversations. Starting a thread on the warm server takes 10 to 200 ms, so Look (2) and Hands (1) keep spare threads, but no warm-up turn is billed. The live diagram keeps one spare thread that did run its short warm-up turn, because that turn takes seconds: one turn at start, after each drawing, and every 4 hours. When that turn fails, Codex is not paused, and it is tried again after 10 minutes. Robin looks at it once a minute and replaces it when its app-server was, so it does not keep an old process alive. Threads are not reused across questions. The live diagram keeps its own rule: a fresh thread, seeded with the graph, takes over after 12 turns.
@@ -49,9 +82,11 @@ The risk: ChatGPT refresh tokens are single use. If Codex refreshes the tokens b
 
 ### Fallback
 
-When Codex is missing, signed out, backing off, or its first turn of a conversation fails, that conversation runs on the existing Claude path. Codex waits stay well below every caller's timeout (Look 20 s, Hands 30 s), so the Claude retry has time: a request waits at most 5 s, a start (launch, `initialize`, account check) 4 s, opening a conversation 6 s. A request on a process that already ended fails at once, and a pool drops warm threads of an ended process. A turn that fails on the sign-in (`codex_signed_out`) or the usage limit (`codex_limit`) sends new conversations to Claude for 5 minutes. A turn with no answer text after 10 s (20 s above low effort) stops with `codex_timeout` and sends them there for 1 minute. The app-server then starts again on its own, so new drawings return to Codex too. After a sign-in or limit pause it starts with the next question instead, or as soon as the settings window sees that the user signed in again. If `claude` is not installed, a slow turn has only its caller's timeout and does not pause Codex, and the app-server starts again on its own after any pause. While Codex is paused, pools drop their warm Codex threads. A pool also drops a warm `claude` that ended, and gives up on a warm-up after 30 s. When the other backend is not installed, the first one's limit, sign-in or connection error stays the reason. A usage limit and a needed sign-in show a card that names Codex or Claude, no network shows its own card, and a task ends at once on them. Both CLIs retry a failed connection for longer than the callers wait, so the second connection failure without an HTTP status in one turn ends it (`codex_offline`, `claude_offline`). The log says why once per outage with a code only, for example `robind: brain codex unavailable (codex_signed_out), using claude`, and says `brain codex back` when Codex works again. Hands work the other way round: Claude first, and Codex when Claude cannot open or fails the first turn. If the server refuses a request (`codex_error`, for example an idle thread it unloaded), robind first tries once more on a fresh Codex thread. A failure after the first turn is not retried on Claude, because Claude would not have the conversation so far. The live diagram uses Codex while the app-server is up and Claude otherwise. A drawing session whose app-server died or did not answer ends, and the next session runs on Claude for 60 s.
+This is what happens where a role has another AI to ask. When Codex is missing, signed out, backing off, or its first turn of a conversation fails, that conversation runs on the existing Claude path. Codex waits stay well below every caller's timeout (Look 20 s, Hands 30 s), so the Claude retry has time: a request waits at most 5 s, a start (launch, `initialize`, account check) 4 s, opening a conversation 6 s. A request on a process that already ended fails at once, and a pool drops warm threads of an ended process. A turn that fails on the sign-in (`codex_signed_out`) or the usage limit (`codex_limit`) sends new conversations to Claude for 5 minutes. A turn with no answer text after 10 s (20 s above low effort) stops with `codex_timeout` and sends them there for 1 minute. The app-server then starts again on its own, so new drawings return to Codex too. After a sign-in or limit pause it starts with the next question instead, or as soon as the settings window sees that the user signed in again. If `claude` is not installed, a slow turn has only its caller's timeout and does not pause Codex, and the app-server starts again on its own after any pause. While Codex is paused, pools drop their warm Codex threads. A pool also drops a warm `claude` that ended, and gives up on a warm-up after 30 s. When the other backend is not installed, the first one's limit, sign-in or connection error stays the reason. A usage limit and a needed sign-in show a card that names Codex or Claude, no network shows its own card, and a task ends at once on them. Both CLIs retry a failed connection for longer than the callers wait, so the second connection failure without an HTTP status in one turn ends it (`codex_offline`, `claude_offline`). The log says why once per outage with a code only, for example `robind: brain codex unavailable (codex_signed_out), using claude`, and says `brain codex back` when Codex works again. Hands work the other way round: Claude first, and Codex when Claude cannot open or fails the first turn. If the server refuses a request (`codex_error`, for example an idle thread it unloaded), robind first tries once more on a fresh Codex thread. A failure after the first turn is not retried on Claude, because Claude would not have the conversation so far. The live diagram asks the first of its models whose AI works. A drawing session whose AI died, did not answer or refused ends, and the next session runs on the other AI for 60 s. A Codex pause counts for every role: after a turn without an answer, a role that asks only Codex fails with `codex_timeout` until the pause ends.
 
-Logs and audit hold no content. Errors are codes (`codex_down`, `codex_timeout`, `codex_signed_out`, `codex_api_key`, `codex_auth_split`, `codex_limit`, `codex_offline`, `claude_limit`, `claude_signed_out`, `claude_offline`, `no_claude`, `tool_refused`, `model`), and the server's error text is never kept. Audit records of kind `look`, `task`, `ambient`, `monitor` and `notify` gain `backend` (`codex` or `claude`) and `model`.
+A model the AI does not know (`codex_no_model`, `claude_no_model`) and a busy server (`codex_busy`, `claude_busy`) fail that request only. They say nothing about the AI, so other requests still go to it.
+
+Logs and audit hold no content. Errors are codes (`codex_down`, `codex_timeout`, `codex_signed_out`, `codex_api_key`, `codex_auth_split`, `codex_limit`, `codex_offline`, `codex_no_model`, `codex_busy`, `codex_missing`, `claude_no_model`, `claude_busy`, `no_provider`, `claude_limit`, `claude_signed_out`, `claude_offline`, `no_claude`, `tool_refused`, `model`), and the server's error text is never kept. Audit records of kind `look`, `task`, `ambient`, `monitor` and `notify` gain `backend` (`codex` or `claude`) and `model`.
 
 ## Latency on this Mac (20 Dec 2026)
 

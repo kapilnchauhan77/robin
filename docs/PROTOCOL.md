@@ -205,13 +205,13 @@ Daemon to app:
 
 | Key | JSON type | Default | Takes effect |
 |---|---|---|---|
-| `brain` | `"codex"` or `"claude"` | `"codex"` | after robind restarts. `ROBIN_BRAIN` wins over it |
+| `brain` | `"codex"` or `"claude"` | `"codex"` | for the next request. For answers and drawing without a pick of their own. `ROBIN_BRAIN` wins over it and over those picks |
 | `speak_answers` | bool | `true` | at once |
 | `voice` | string (an `AVSpeechSynthesisVoice` identifier, at most 200 characters) or null (the best installed voice) | `null` | next sentence, in the app |
 | `ambient_help` | bool | `false` | at once |
 | `notification_summaries` | bool | `false` | at once |
 | `remember_people` | bool | `true` | at once |
-| `model_hands`, `model_answers`, `model_drawing` | `"provider/model"`, split at the first slash, or null (Automatic) | `null` | for the next request |
+| `model_hands`, `model_answers`, `model_drawing` | `"provider/model"`, split at the first slash, or null (Automatic) | `null` | for the next request. A running task keeps its model. `ROBIN_HANDS_BRAIN` wins over `model_hands`, `ROBIN_BRAIN` over the other two ([BRAINS.md](BRAINS.md)) |
 | `model_fallback` | bool | `false` | at once |
 | `effort` | `"auto"`, `"low"`, `"medium"` or `"high"` | `"auto"` | for the next request |
 | `claude_path`, `codex_path` | full path of a program that no other user can change, or null (found by itself) | `null` | for the next request |
@@ -230,7 +230,7 @@ Daemon to app:
 | `dot_address`, `dot_from` | a mail address or null | `null` | at once |
 | `dot_confirmed` | a date (`"2026-01-31"`) or null | `null` | at once |
 
-The keys from `model_hands` on are read, checked and reported. robind and the app use each one as soon as the part it belongs to is built, and until then Robin behaves as without it.
+The keys from `providers` on are read, checked and reported. robind and the app use each one as soon as the part it belongs to is built, and until then Robin behaves as without it.
 
 A key names a character, a digit, `f1` to `f20`, `space`, `return`, `tab`, `escape`, `delete`, `left`, `right`, `up`, `down` or `plus`. A bad entry of `providers` costs only that entry, and the key then reports the `problem` beside the other entries.
 
@@ -270,10 +270,10 @@ Daemon to app:
 | `reply_to` | int or null | the `id` this answers |
 | `settings_file` | FileState | |
 | `settings` | object | every key of the table above but `model_hands`, `model_answers` and `model_drawing`, each `{"value", "source", "problem"}`. `source`: `env`, `file` or `default`. `problem`: null, `type` (wrong JSON type, also `null` for a key that has no `null` in the table) or `value` (not allowed). It tells the file's fault also when the environment sets the key. The `value` of `speak_answers` is the one in effect, which "Robin, quiet" and "Robin, speak" change before the file has it |
-| `models` | object | `hands`, `answers` and `drawing`, each `{"value", "source", "problem", "active"}`: the setting as above, and `active`, the `provider/model` of the next request, or null when no model can be asked |
-| `choices` | array | the rows of the model picker: `{"value", "name", "note", "group", "ready", "why", "roles"}`. `value` null: Automatic. `why`: null, a state of `ai` below, or a provider's code. `roles`: those of `hands`, `answers` and `drawing` it can be picked for. Empty in this robind |
+| `models` | object | `hands`, `answers` and `drawing`, each `{"value", "source", "problem", "active"}`: the setting as above, and `active`, the `provider/model` of the next request, or null when no model can be asked. With `source` `env` the `value` is that model too. While a task runs, `active` of `hands` is the model it keeps |
+| `choices` | array | the rows of the model picker: `{"value", "name", "note", "group", "ready", "why", "roles"}`. `value` null: Automatic. `why`: null, a state of `ai` below, or a provider's code. `roles`: those of `hands`, `answers` and `drawing` it can be picked for. The rows are Automatic, Haiku, Sonnet, Opus, Codex and a pick that is none of them |
 | `providers` | array | `{"id", "state", "has_key", "origin", "approved", "where", "tested"}`. `state`: `ready` or a provider's code. `origin`: scheme, host and port in use, null when no address is set. `approved`: the Keychain holds the user's consent for `origin`. `where`: `this_mac` (loopback only), `network`, `internet`, or null without an address. `tested`: Robin's makers ran it with a real key. Empty in this robind |
-| `restart_needed` | array | `brain`: the picked AI is not the one robind started with. `connectors`: mcp.json changed since robind started |
+| `restart_needed` | array | `connectors`: mcp.json changed since robind started |
 | `lessons_silent` | bool | teach.md says `voice: off`, which also silences job news and explanations |
 | `ai.answering` | string | `codex`, `claude` or `none`: the AI the next question goes to |
 | `ai.codex.state`, `ai.claude.state` | string | below |

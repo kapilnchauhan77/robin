@@ -44,7 +44,7 @@ private final class World {
     var got: [[String: Any]] = []
     /// Every note of each row, in order.
     var notes: [RowID: [Note]] = [:]
-    var connections = 0
+    var connections = 0, connected = false
     private var watching: AnyCancellable?
     private var utterance = 0
     /// What the screen shows when robind asks.
@@ -92,10 +92,14 @@ private final class World {
         daemon.onMessage = { [weak self] m in MainActor.assumeIsolated { self?.route(m) } }
         daemon.onConnect = { [weak self] in MainActor.assumeIsolated {
             self?.connections += 1
+            self?.connected = true
             self?.model.connected()
             self?.front()
         } }
-        daemon.onDisconnect = { [weak self] in MainActor.assumeIsolated { self?.model.disconnected() } }
+        daemon.onDisconnect = { [weak self] in MainActor.assumeIsolated {
+            self?.connected = false
+            self?.model.disconnected()
+        } }
         daemon.onStuck = { [weak self] _ in MainActor.assumeIsolated { self?.model.helperStopped() } }
         daemon.start(spawn: true)
         guard await until(60, { model.state != nil }) else { return check(false, "robind starts and the model has its state") }
@@ -238,15 +242,17 @@ private final class World {
         got = []
         say("Robin, what did I miss?")
         let none = await next { type($0) == "card" }
-        check(none?["text"] as? String == "Nothing needs you. No notifications since Robin started." && !asked().contains { $0.text.contains("offbanner") },
-              "summaries off: a banner is not kept and no AI sees it")
+        check(none?["text"] as? String == "Notification summaries are off, so I can\u{2019}t tell. Turn them on in Settings, Privacy.", "summaries off: Robin says that it can't tell")
         check(await saved(.summaries) { model.set(.notificationSummaries, .bool(true)) }, "summaries on: saved")
         input(); banners("onbanner")
         check(await until(20) { asked().contains { $0.text.contains("onbanner") } }, "five banners go to an AI")
+        check(!asked().contains { $0.text.contains("offbanner") }, "and none that came while they were off")
         check(await saved(.summaries) { model.set(.notificationSummaries, .bool(false)) }, "off again: saved")
+        _ = await saved(.summaries) { model.set(.notificationSummaries, .bool(true)) }
         got = []
         say("Robin, what did I miss?")
-        check(await next { type($0) == "card" }?["text"] as? String == "Nothing needs you. No notifications since Robin started.", "the ones it had are gone")
+        check(await next { type($0) == "card" }?["text"] as? String == "No notifications since you turned summaries on. I can\u{2019}t tell what came before.", "the ones it had are gone")
+        _ = await saved(.summaries) { model.set(.notificationSummaries, .bool(false)) }
     }
 
     private func people() async {
@@ -475,7 +481,8 @@ private final class World {
         Darwin.kill(p, SIGKILL)
         await until { connections == n && !model.live || connections > n || notes[row]?.contains(.unconfirmed) == true }
         let said = notes[row] ?? []
-        check(await until(30) { connections > n && model.live && pid() != p }, "robind is back and the window works")
+        // The killed one can still take a connection for a moment: only one with the new process counts.
+        check(await until(30) { connected && model.live && ![0, p].contains(pid()) }, "robind is back and the window works")
         return said
     }
 
@@ -497,22 +504,23 @@ private final class World {
         check(!said.contains(.saved) && model.meText == text && read(files.me) == text, "killed during a save of me.md: the text is in the window and the file (\(said.map(word)))")
         check(await until { model.notes[.me] == nil && model.meProblem == nil }, "its row is quiet")
 
-        // A name to clear.
+        // A name to clear. The controls may have left others.
+        let others = model.state?.people.count ?? 0
         title = "Dana \(mark) (DM) - Acme - Slack"
         front(AppNames(name: "Slack"))
         _ = await ask()
         title = ""
         front(AppNames(name: "Notes"))
-        await until { (model.state?.people.count ?? 0) > 0 }
+        await until { (model.state?.people.count ?? 0) > others }
         // It is written with the next names or at the end, and this end comes without one.
-        await until(70) { read(path("Robin/history/interactions.jsonl")).contains(mark) }
+        await until(70) { read(path("Robin/history/interactions.jsonl")).contains("Dana \(mark)") }
         let count = model.state?.people.count ?? 0
         said = await kill(during: .people, { model.confirm(.clearNames(count)) }, { true })
-        check(count > 0 && !said.contains(.saved), "killed during a clear: it never said it worked (\(said.map(word)))")
+        check(count > others && !said.contains(.saved), "killed during a clear: it never said it worked (\(said.map(word)))")
         check(model.notes[.people] == .failed(SettingsModel.noAnswer), "the row says that robind did not confirm it")
         check(model.state?.people.count == count, "the names are still counted (\(model.state?.people.count ?? -1) of \(count))")
         model.tryAgain(.people)
-        check(await until { model.state?.people.count == 0 && model.notes[.people] == nil }, "Try again clears them")
+        check(await until { model.state?.people.count == 0 && model.notes[.people] == nil }, "Try again clears them (\(model.state?.people.count ?? -1) left, \(notes[.people]?.map(word) ?? []))")
 
         said = await kill(during: .brain, { model.pick(.claude) }, { json()["brain"] as? String == "claude" })
         check(!said.contains(.saved), "killed during a switch of the AI: it never said Saved (\(said.map(word)))")
@@ -604,7 +612,10 @@ private final class World {
         check(await until(20) { let s = model.state; return (0..<20).allSatisfy { i in s?.rules.never.contains { $0.text == "press editor\(i)" } == true && s?.rules.never.contains { $0.text == "press window\(i)" } == true } },
               "20 lines of an editor and 20 of the window: robind has them all")
         let now = read(files.rules)
-        check(now.contains(old.trimmingCharacters(in: .newlines)), "and what was there before")
+        // The window adds to the sections that are there, so the old lines need not stay side by side.
+        var rest = now.split(separator: "\n")[...]
+        let kept = old.split(separator: "\n").allSatisfy { line in rest.firstIndex(of: line).map { rest = rest[($0 + 1)...]; return true } ?? false }
+        check(kept, "and what was there before, in its order")
         check(await until { model.notes[.rules] == nil && model.notes[.apps] == nil }, "every row is quiet")
 
         // me.md: the window never writes over a version it did not show.

@@ -42,7 +42,7 @@ pub enum Source {
     Default,
 }
 
-/// What is wrong with a key in the file. The key then uses its default.
+/// What is wrong with a key in the file. The key then uses its default, and `remember_people` is off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Problem {
@@ -91,6 +91,11 @@ pub fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Setting
         brain.value = if codex_selected(Some(&v)) { Ai::Codex } else { Ai::Claude };
         brain.source = Source::Env;
     }
+    let mut remember_people = flag("remember_people", true);
+    if remember_people.problem.is_some() {
+        // The user wrote something here, and it may have been "no".
+        remember_people.value = false;
+    }
     Ok(Settings {
         brain,
         speak_answers: flag("speak_answers", true),
@@ -102,7 +107,7 @@ pub fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Setting
         }),
         ambient_help: flag("ambient_help", false),
         notification_summaries: flag("notification_summaries", false),
-        remember_people: flag("remember_people", true),
+        remember_people,
     })
 }
 
@@ -486,12 +491,13 @@ mod tests {
             ("voice", json!(long), "value"),
             ("ambient_help", json!(1), "type"),
             ("notification_summaries", json!([]), "type"),
-            ("remember_people", json!({}), "type"),
+            ("remember_people", json!("false"), "type"),
         ] {
             let mut file = good.clone();
             file[name] = bad;
             let mut want = all.clone();
-            want[name] = json!({"value": defaults[name]["value"], "source": "default", "problem": problem});
+            let value = if name == "remember_people" { json!(false) } else { defaults[name]["value"].clone() };
+            want[name] = json!({"value": value, "source": "default", "problem": problem});
             assert_eq!(serde_json::to_value(read(file)).unwrap(), want, "{name}");
         }
         assert_eq!(read(json!({"voice": "é".repeat(200)})).voice.problem, None, "characters are counted, not bytes");

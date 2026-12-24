@@ -81,9 +81,9 @@ Action kinds in v1:
 | `voice` | string (an `AVSpeechSynthesisVoice` identifier, at most 200 characters) or null (the best installed voice) | `null` | next sentence, in the app |
 | `ambient_help` | bool | `false` | at once |
 | `notification_summaries` | bool | `false` | at once |
-| `remember_people` | bool | `true`; `false` while the file can't be read and no version from before is in use | at once |
+| `remember_people` | bool | `true`; `false` when the value is not a bool, and while the file can't be read and no version from before is in use | at once |
 
-The environment variable wins over the file, and the file over the default. A blank variable does not count. A bad value costs only its own key: it uses the default and reports a `problem`. robind ignores unknown keys. A file that can't be read or parsed changes nothing while robind runs. At start every key then uses its default.
+The environment variable wins over the file, and the file over the default. A blank variable does not count. A bad value costs only its own key: it uses the default (`remember_people`: `false`, with `source` `default`) and reports a `problem`, which the settings window shows on that key's row. robind ignores unknown keys. A file that can't be read or parsed changes nothing while robind runs. At start every key then uses its default.
 
 `id` is an integer the app chooses, from 1 upwards, unique in one connection. A string is at most 200 characters and a list at most 200 entries unless stated: the sender cuts them. Nobody logs a value, a rule, a name or a file's text.
 

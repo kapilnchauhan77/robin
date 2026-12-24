@@ -890,3 +890,158 @@ mod home {
         }
     }
 }
+
+/// A `claude` that writes what it runs to `log` in the home folder: "start look haiku" for a process and "turn look haiku"
+/// for a question or a step of a task, each followed by "pid" and its process. A step only waits, so its task goes on.
+const CLAUDE_THAT_TELLS: &str = r##"#!/usr/bin/env python3
+import json, os, sys
+if "--model" not in sys.argv:
+    sys.exit(1)
+model = sys.argv[sys.argv.index("--model") + 1]
+role = "hands" if any("Robin's hands" in a for a in sys.argv) else "look"
+def log(what):
+    with open(os.path.join(os.environ["HOME"], "log"), "a") as f:
+        f.write(f"{what} {role} {model}\npid {what} {role} {os.getpid()}\n")
+def out(o):
+    print(json.dumps(o), flush=True)
+log("start")
+for line in sys.stdin:
+    m = json.loads(line)
+    if m["type"] == "control_request":
+        out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {"account": {"subscriptionType": "Max", "apiProvider": "firstParty"}}}})
+        continue
+    text = json.dumps(m)
+    say = "{}"
+    if "Warm-up" not in text and "(Nobody" not in text:
+        log("turn")
+        say = json.dumps({"say": "Waiting", "action": {"kind": "wait", "ms": 100}, "done": False} if role == "hands" else {"marks": [], "say": "A shopping list."})
+    out({"type": "system", "subtype": "init", "apiKeySource": "none"})
+    out({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": say}}})
+    out({"type": "result", "is_error": False, "result": say})
+"##;
+
+/// robind on that `claude`, with this settings.json and the models it names.
+fn with_models(settings: serde_json::Value, codex: &str) -> (Daemon, UnixStream) {
+    let dir = temp_dir();
+    for (name, text) in [("claude", CLAUDE_THAT_TELLS), ("codex", codex), ("settings.json", &settings.to_string())] {
+        use std::os::unix::fs::PermissionsExt;
+        if !text.is_empty() {
+            std::fs::write(dir.join(name), text).unwrap();
+            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let child = robind(&dir)
+        .arg("--audit").arg(dir.join("audit.jsonl"))
+        .env_remove("ROBIN_BRAIN")
+        .env("ROBIN_CLAUDE", dir.join("claude"))
+        .env("ROBIN_LOOK_SPARES", "1")
+        .spawn()
+        .unwrap();
+    let d = Daemon { child, dir };
+    let s = connect(&d.dir.join("r.sock"));
+    (d, s)
+}
+
+/// The lines of `log` that begin with `what`.
+fn told(d: &Daemon, what: &str) -> Vec<String> {
+    std::fs::read_to_string(d.dir.join("log")).unwrap_or_default().lines().filter_map(|l| l.strip_prefix(what)).map(|l| l.trim().to_string()).collect()
+}
+
+/// Reads messages and sends the screen for each look, until `want` holds for one of them.
+fn play(s: &mut UnixStream, what: &str, mut want: impl FnMut(&serde_json::Value) -> bool) -> serde_json::Value {
+    let until = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < until {
+        let Some(m) = recv(s, Duration::from_secs(1)) else { continue };
+        if m["type"] == "capture_screen" {
+            send(s, serde_json::json!({"type":"screen","id":m["id"],"image_b64":"QUJDRA==","media_type":"image/jpeg","width":100,"height":100,
+                "display":{"x":0,"y":0,"w":100,"h":100},"scale":1,"pointer":{"x":1,"y":1},"front_app":"Notes","t_captured":now_ms()}));
+        }
+        if want(&m) {
+            return m;
+        }
+    }
+    panic!("never: {what}");
+}
+
+/// The app writes settings.json and asks robind to read it. Returns the state that answers.
+fn set(d: &Daemon, s: &mut UnixStream, id: i64, settings: serde_json::Value) -> serde_json::Value {
+    std::fs::write(d.dir.join("settings.json"), settings.to_string()).unwrap();
+    send(s, serde_json::json!({"type":"settings_reload","id":id}));
+    play(s, "the reload is answered", |m| m["type"] == "settings_state" && m["reply_to"] == id)
+}
+
+fn until_true(what: &str, yes: impl Fn() -> bool) {
+    let until = Instant::now() + Duration::from_secs(20);
+    while !yes() {
+        assert!(Instant::now() < until, "never: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_picked_model_answers_the_next_question_and_costs_no_other_role_its_warm_session() {
+    let (d, mut s) = with_models(serde_json::json!({}), "");
+    until_true("the first session is warm", || !told(&d, "start").is_empty());
+    let m = set(&d, &mut s, 1, serde_json::json!({"model_hands": "claude/opus", "model_drawing": "claude/sonnet"}));
+    assert_eq!((&m["models"]["hands"]["active"], &m["models"]["drawing"]["active"]), (&"claude/opus".into(), &"claude/sonnet".into()));
+    assert_eq!(m["models"]["answers"], serde_json::json!({"value": null, "source": "default", "problem": null, "active": "claude/haiku"}));
+    answer(&mut s, 1);
+    assert_eq!(told(&d, "turn"), ["look haiku"]);
+    assert_eq!(told(&d, "pid turn look"), [told(&d, "pid start look")[0].as_str()], "the session that was warm before the change answered");
+
+    let m = set(&d, &mut s, 2, serde_json::json!({"model_answers": "claude/sonnet"}));
+    assert_eq!(m["models"]["answers"], serde_json::json!({"value": "claude/sonnet", "source": "file", "problem": null, "active": "claude/sonnet"}));
+    assert_eq!(m["restart_needed"], serde_json::json!([]));
+    assert!(m["choices"].as_array().unwrap().iter().any(|c| c["value"] == "claude/sonnet" && c["name"] == "Sonnet"));
+    answer(&mut s, 2);
+    assert_eq!(told(&d, "turn"), ["look haiku", "look sonnet"]);
+}
+
+#[test]
+fn a_running_task_keeps_its_model_and_the_next_task_has_the_new_one() {
+    let (d, mut s) = with_models(serde_json::json!({}), "");
+    let steps = |d: &Daemon| told(d, "turn hands");
+    send(&mut s, transcript(1, "Robin, type hello", true, Some(now_ms() - 50.0)));
+    play(&mut s, "the task has its first step", |_| !steps(&d).is_empty());
+    let m = set(&d, &mut s, 1, serde_json::json!({"model_hands": "claude/opus"}));
+    assert_eq!((&m["models"]["hands"]["value"], &m["models"]["hands"]["active"]), (&"claude/opus".into(), &"claude/haiku".into()), "picked, and not running yet");
+    let n = steps(&d).len();
+    play(&mut s, "the task goes on", |_| steps(&d).len() >= n + 2);
+    assert!(steps(&d).iter().all(|m| m == "haiku"), "{:?}", steps(&d));
+    // A new request replaces the task: it starts on the new model.
+    let n = steps(&d).len();
+    send(&mut s, transcript(2, "Robin, stop", true, Some(now_ms() - 50.0)));
+    std::thread::sleep(Duration::from_millis(300));
+    send(&mut s, transcript(3, "Robin, type goodbye", true, Some(now_ms() - 50.0)));
+    play(&mut s, "the next task has a step", |_| steps(&d).iter().skip(n).any(|m| m != "haiku"));
+    assert_eq!(steps(&d).last().unwrap(), "opus");
+}
+
+/// A signed-in codex that writes its process id when its app-server starts and never says a word in a turn.
+const CODEX_THAT_TELLS: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+if sys.argv[1:] != ["app-server"]:
+    sys.exit(1)
+own = os.path.join(os.environ["HOME"], "pids")
+with open(own + ".new", "w") as f:
+    f.write(str(os.getpid()))
+os.rename(own + ".new", own)
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" in m:
+        print(json.dumps({"id": m["id"], "result": {"account": {"type": "chatgpt"}, "thread": {"id": "t"}, "turn": {"id": "u"}}}), flush=True)
+"#;
+
+#[test]
+fn codex_runs_only_while_a_role_asks_it() {
+    let (d, mut s) = with_models(serde_json::json!({"brain": "claude"}), CODEX_THAT_TELLS);
+    set(&d, &mut s, 1, serde_json::json!({"brain": "claude", "model_answers": "claude/sonnet"}));
+    until_true("the new model is warm", || told(&d, "start").iter().any(|m| m == "look sonnet"));
+    assert!(!d.dir.join("pids").exists(), "nobody asks Codex");
+    let m = set(&d, &mut s, 2, serde_json::json!({"brain": "claude", "model_drawing": "codex/sol"}));
+    assert_eq!(m["models"]["drawing"]["active"], "codex/sol");
+    let codex = pids(&d.dir);
+    assert!(up(codex[0]));
+    set(&d, &mut s, 3, serde_json::json!({"brain": "claude"}));
+    assert!(gone(&codex), "the app-server of an AI that no role asks ends");
+}

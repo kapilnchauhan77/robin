@@ -34,6 +34,7 @@ final class Daemon: @unchecked Sendable {
     private let sendQueue = DispatchQueue(label: "robin.daemon.send")
     private var pending = 0                   // frames queued but not yet written (guarded by lock)
     private var dropped = 0                   // frames dropped because the socket was down or the queue was full
+    private var commandLost = false           // one of them was said to Robin (guarded by lock)
     private var spawned = false               // this app starts robind (not --no-daemon)
     private var failures = 0                  // robind starts in a row that ended within 10 s (guarded by lock)
     private var nextStart: DispatchWorkItem?  // the planned start of robind, while none runs (used on supervise)
@@ -271,6 +272,9 @@ final class Daemon: @unchecked Sendable {
     /// than the audio, and here it would cut off a quick answer.
     var voiceInRoom: Bool { lock.lock(); defer { lock.unlock() }; return nowMs() < speakingUntil - 1000 }
 
+    /// Something said to Robin did not reach robind since the last call: the user has to say it again.
+    func takeLostCommand() -> Bool { lock.withLock { defer { commandLost = false }; return commandLost } }
+
     /// Thread-safe and never blocks the caller: encodes here, writes on a private serial queue.
     /// Dropped (and counted) when the socket is down or the backlog is large.
     func send(_ message: [String: Any]) {
@@ -281,6 +285,8 @@ final class Daemon: @unchecked Sendable {
             if speaking { obj["speaking"] = true }
         }
         guard let body = try? JSONSerialization.data(withJSONObject: obj) else { return }
+        // Something said to Robin, whole.
+        let command = obj["type"] as? String == "transcript" && obj["final"] as? Bool == true && Ears.toRobin(obj["text"] as? String ?? "") != nil
         var out = Data()
         let n = UInt32(body.count)
         out.append(contentsOf: [UInt8(n >> 24 & 255), UInt8(n >> 16 & 255), UInt8(n >> 8 & 255), UInt8(n & 255)])
@@ -289,6 +295,7 @@ final class Daemon: @unchecked Sendable {
         lock.lock()
         if fd < 0 || pending >= 512 {
             dropped += 1
+            if command { commandLost = true }
             let d = dropped
             lock.unlock()
             if d == 1 || d % 100 == 0 { log("dropped \(d) message(s): daemon not reachable") }
@@ -306,7 +313,7 @@ final class Daemon: @unchecked Sendable {
                 if w <= 0 { ok = false } else { off += w }
             }
             writeLock.unlock()
-            lock.lock(); pending -= 1; if !ok { dropped += 1 }; lock.unlock()
+            lock.lock(); pending -= 1; if !ok { dropped += 1; if command { commandLost = true } }; lock.unlock()
         }
     }
 }

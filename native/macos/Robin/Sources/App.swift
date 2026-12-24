@@ -42,7 +42,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
     private var model: SettingsModel!
     private var settings: SettingsWindow!
     /// Why Robin cannot hear, while it cannot.
-    private var earsProblem: String?
+    private let earsWatch = EarsWatch()
     /// UserDefaults. `pausedKey`: a pause lasts until the user ends it. `shownKey`: the window opened by itself once.
     /// `reopenKey`: a restart from the window opens it again.
     private static let pausedKey = "listeningPaused", shownKey = "settingsShown", reopenKey = "settingsReopen"
@@ -102,10 +102,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
             // Nor of its task, question or drawing.
             let wasBusy = self.presence.isBusy
             let asked = self.choice.dismissAll()
+            let lost = self.daemon.takeLostCommand()
             self.ink.newDaemon()
-            if let p = self.earsProblem { self.presence.fromDaemon(state: "error", label: p) }
+            if let p = self.earsWatch.problem { self.presence.fromDaemon(state: "error", label: p) }
             else { self.presence.fromDaemon(state: "idle", label: nil) }
-            if wasBusy || asked { self.ink.showCard("I restarted. Please ask again.", ttlMs: 8000, error: false) }
+            if wasBusy || asked || lost { self.ink.showCard("I restarted. Please ask again.", ttlMs: 8000, error: false) }
         }
         daemon.onDisconnect = { [weak self] in MainActor.assumeIsolated { self?.model.disconnected() } }
         daemon.onStuck = { [weak self] text in
@@ -120,21 +121,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         }
         daemon.start(spawn: !flags.noDaemon)
 
+        earsWatch.changed = { [weak self] in self?.model.ears($0) }
         ears = Ears(daemon: daemon, audioFile: flags.audioFile)
         ears.onStatus = { [weak self] s in
             DispatchQueue.main.async {
-                guard let self else { return }
-                // The faults that `onProblem` doesn't report.
-                let deaf = ["No microphone", "Microphone unavailable", "Speech recognition stopped", "Speech model unavailable"].contains(s)
-                self.model.ears(self.earsProblem ?? (deaf ? s : nil))
+                MainActor.assumeIsolated { self?.earsWatch.status(s) }
             }
         }
         ears.onProblem = { [weak self] p in
             DispatchQueue.main.async {
                 guard let self else { return }
-                let old = self.earsProblem
-                self.earsProblem = p
-                self.model.ears(p)
+                let old = self.earsWatch.problem
+                self.earsWatch.hasProblem(p)
                 if let p { self.presence.fromDaemon(state: "error", label: p) } else if let old { self.presence.clearError(old) }
             }
         }

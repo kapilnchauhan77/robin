@@ -106,6 +106,7 @@ extension Tests {
         agentAlerts()
         voices()
         heardAndLevel()
+        aMicrophoneThatDoesNotStart()
         setenv("ROBIN_SOCKET", dir.appendingPathComponent("a.sock").path, 1)
         guard socketPath().hasPrefix(dir.path) else { return check(false, "the tests have their own socket") }
         let socket = FakeSocket(socketPath()), daemon = Daemon()
@@ -114,6 +115,7 @@ extension Tests {
         daemon.start(spawn: false)
         check(wait { connected }, "the app connects")
         frontAppIsNeverRobin(daemon, socket)
+        aCommandThatIsLost(daemon)
         stoppedNotifications(daemon, socket)
         robinsHandsStayOffItsOwnSettings(daemon, socket)
         keysInSettings(daemon, socket)
@@ -468,6 +470,44 @@ extension Tests {
         check(!ScreenLook.ignored([nil, "zqcode"], ["zqchat"]), "another app stays in the picture")
     }
 
+    /// V32. The status lines are those of `Ears`.
+    static func aMicrophoneThatDoesNotStart() {
+        let w = EarsWatch(), late = "The microphone is not ready yet"
+        var now: String?
+        w.patience = 0.2
+        w.changed = { now = $0 }
+        w.status("Starting microphone")
+        w.status("Listening, still loading")
+        pump(0.4)
+        check(now == nil, "sound came: a quiet room is no fault")
+        w.status("Switching microphone")
+        for _ in 0..<8 { pump(0.05); w.status("Switching microphone") }
+        check(now == late, "tries that go on for longer than that are one")
+        w.status("Starting microphone")
+        check(now == late, "and another try is not sound")
+        w.status("Listening")
+        check(now == nil, "sound is")
+        w.status("Starting microphone")
+        w.status("Paused")
+        pump(0.4)
+        check(now == nil, "a pause waits for nothing")
+        w.status("No microphone")
+        w.status("Switching microphone")
+        pump(0.4)
+        check(now == "No microphone", "the fault that is known stays until sound comes")
+        w.status("Listening")
+        // The speech model is late, so `Ears` does not say that it listens.
+        w.status("Starting microphone")
+        w.hasProblem("Downloading speech model…")
+        pump(0.4)
+        check(now == "Downloading speech model…", "a problem comes first")
+        w.hasProblem(nil)
+        check(now == nil, "it is over, and sound may be there")
+        w.status("Listening")
+        pump(0.4)
+        check(now == nil, "it was")
+    }
+
     // MARK: Robin and its own settings
 
     private static func messages(_ d: Daemon, _ s: FakeSocket, _ types: String, _ work: () -> Void) -> [[String: Any]] {
@@ -490,6 +530,21 @@ extension Tests {
         check(messages(d, s, "front_app") { activate(other) }.map { $0["bundle_id"] as? String } == [other.bundleIdentifier], "another one is")
         check(messages(d, s, "front_app") { activate(.current) }.isEmpty, "and stays it when Settings comes to the front")
         check(messages(d, s, "front_app") { front.report(.current) }.map { $0["bundle_id"] as? String } == [other.bundleIdentifier], "also for a robind that just started")
+    }
+
+    /// V33
+    static func aCommandThatIsLost(_ connected: Daemon) {
+        func say(_ d: Daemon, _ text: String, final: Bool = true) { d.send(["type": "transcript", "utterance": 1, "text": text, "final": final]) }
+        let away = Daemon()
+        say(away, "Robin, open zqspoken", final: false)
+        say(away, "I saw a robin, zqspoken")
+        away.send(["type": "front_app", "name": "Robin"])
+        check(!away.takeLostCommand(), "talk in the room is not for Robin")
+        say(away, "Okay. Robin, open zqspoken")
+        check(away.takeLostCommand() && !away.takeLostCommand(), "a command that robind did not get, told once")
+        say(connected, "Robin, open zqspoken")
+        pump(0.1)
+        check(!connected.takeLostCommand(), "one that it got")
     }
 
     static func stoppedNotifications(_ d: Daemon, _ s: FakeSocket) {

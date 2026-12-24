@@ -373,6 +373,8 @@ Reviewed on `ff2da43`, after three fix rounds. Fixed after that, each with a tes
 
 ## Open in the release
 
+"The release" is `c316763` of 23 Dec 2026. Later versions change several of these.
+
 Found in the reviews of the last drawing change and in the check of the release build. Released with these open: each needs unusual timing or wording.
 
 | Id | Severity | File | Issue | State |

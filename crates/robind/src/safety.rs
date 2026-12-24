@@ -191,10 +191,50 @@ fn latin(c: char) -> char {
     }
 }
 
+/// Letters that carry their mark in one code point (NFC), by the Latin letter a person reads under it. The Latin ones
+/// in lower case only.
+const MARKED: &[(char, &str)] = &[
+    ('a', "àáâãäåāăąǎǟǡǻȁȃȧΆάӐӑӒӓḁạảấầẩẫậắằẳẵặἀἁἂἃἄἅἆἇἈἉἊἋἌἍἎἏὰάᾀᾁᾂᾃᾄᾅᾆᾇᾈᾉᾊᾋᾌᾍᾎᾏᾰᾱᾲᾳᾴᾶᾷᾸᾹᾺΆᾼ"),
+    ('b', "ḃḅḇ"),
+    ('c', "çćĉċčḉ"),
+    ('d', "ďḋḍḏḑḓđ"),
+    ('e', "èéêëēĕėęěȅȇȩΈЀѐӖӗḕḗḙḛḝẹẻẽếềểễệἘἙἚἛἜἝῈΈ"),
+    ('f', "ḟ"),
+    ('g', "ĝğġģǧǵḡ"),
+    ('h', "ĥȟΉḣḥḧḩḫẖἨἩἪἫἬἭἮἯᾘᾙᾚᾛᾜᾝᾞᾟῊΉῌħ"),
+    ('i', "ìíîïĩīĭįİǐȉȋΊΐΪίϊЇїḭḯỉịἰἱἲἳἴἵἶἷἸἹἺἻἼἽἾἿὶίῐῑῒΐῖῗῘῙῚΊ"),
+    ('j', "ĵǰ"),
+    ('k', "ķǩЌќḱḳḵ"),
+    ('l', "ĺļľḷḹḻḽł"),
+    ('m', "ḿṁṃ"),
+    ('n', "ñńņňǹṅṇṉṋ"),
+    ('o', "òóôõöōŏőơǒǫǭȍȏȫȭȯȱΌόӦӧṍṏṑṓọỏốồổỗộớờởỡợὀὁὂὃὄὅὈὉὊὋὌὍὸόῸΌøǿ"),
+    ('p', "ṕṗῤῥῬ"),
+    ('r', "ŕŗřȑȓṙṛṝṟ"),
+    ('s', "śŝşšșṡṣṥṧṩ"),
+    ('t', "ţťțṫṭṯṱẗŧ"),
+    ('u', "ùúûüũūŭůűųưǔǖǘǚǜȕȗΰϋύṳṵṷṹṻụủứừửữựὐὑὒὓὔὕὖὗὺύῠῡῢΰῦῧ"),
+    ('v', "Ѷѷṽṿ"),
+    ('w', "ŵẁẃẅẇẉẘ"),
+    ('x', "ẋẍ"),
+    ('y', "ýÿŷȳΎΫЎўӮӯӰӱӲӳẏẙỳỵỷỹὙὛὝὟῨῩῪΎ"),
+    ('z', "źżžẑẓẕ"),
+];
+
+/// A letter without the marks that are part of it: ń gives n, as n with a mark of its own is.
+fn bare(c: char) -> char {
+    if c.is_ascii() || c as u32 >= 0x2000 {
+        return c;
+    }
+    let base = |c: char| MARKED.iter().find(|(_, all)| all.contains(c)).map(|(b, _)| *b);
+    base(c).or_else(|| base(c.to_lowercase().next()?)).unwrap_or(c)
+}
+
 /// `text` as a person reads it: without the characters that show nothing or only sit on a letter, which would split a
 /// risk word, and with look-alike letters as Latin ones. A word that is really Russian or Greek stays no risk word.
 fn as_seen(text: &str) -> String {
-    text.chars().filter(|c| !crate::listing::invisible(*c) && !matches!(c, '\u{300}'..='\u{36f}')).map(latin).collect()
+    let mark = |c: char| matches!(c, '\u{300}'..='\u{36f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}');
+    text.chars().filter(|c| !crate::listing::invisible(*c) && !mark(*c)).map(|c| latin(bare(c))).collect()
 }
 
 /// The words of a label or title: "Don\u{2019}t Save" is "dont save", "Delete/Remove" is "delete remove".
@@ -411,6 +451,19 @@ fn asked_to_quit(goal: &str, app: &str) -> bool {
     })
 }
 
+/// Whether the words after "press" name `key`: "the letter j", "j in Mail", "a, then b", but not "a button".
+fn names_key(mut rest: &[&str], key: &str) -> bool {
+    while let [first, more @ ..] = rest {
+        if !matches!(*first, "the" | "key" | "letter" | "shift") {
+            break;
+        }
+        rest = more;
+    }
+    // "Type a to-do list": what may follow the letter a is less.
+    let ends = |w: &str| matches!(w, "key" | "in" | "and" | "then" | "now" | "once" | "twice" | "again" | "please") || key != "a" && matches!(w, "on" | "to" | "for" | "when" | "after" | "before");
+    rest.first() == Some(&key) && rest.get(1).is_none_or(|w| ends(w))
+}
+
 /// Whether the user's own `goal` already says yes to what `judge` asks about: to quit the app in front by Cmd-Q, by its
 /// button or by its menu item, to paste, or to press one letter. Never for anything else that asks.
 pub fn goal_allows(c: &Check, goal: &str, app: &str) -> bool {
@@ -422,7 +475,7 @@ pub fn goal_allows(c: &Check, goal: &str, app: &str) -> bool {
     match *c {
         Check::Key { keys, .. } if types_a_letter(keys) => {
             let key = split_keys(keys).1;
-            risk_text(goal).split_whitespace().any(|w| w == key)
+            asked(goal, &["press", "hit", "type"], |rest| names_key(rest, &key))
         }
         Check::Key { keys, .. } if pastes(keys) => paste(),
         Check::Key { keys, .. } => {
@@ -746,13 +799,20 @@ mod tests {
         }
         assert_eq!(judge(&press("Paste and Send")), ASK);
         assert!(!goal_allows(&press("Paste and Send"), "paste it here", "Notes"), "it also sends");
-        assert!(goal_allows(&keys("j", None), "press J in Mail", "Mail") && !goal_allows(&keys("k", None), "press J in Mail", "Mail"));
+        for (goal, key) in [("press J in Mail", "j"), ("open Mail and hit the letter j twice", "j"), ("press the j key", "shift+j"), ("press j to go down", "j"), ("type a, then b", "a")] {
+            assert!(goal_allows(&keys(key, None), goal, "Mail"), "{goal}");
+        }
+        for (goal, key) in [("press J in Mail", "k"), ("write a reply to Dana", "a"), ("do not press j", "j"), ("type a reply", "a"), ("press a button in Mail", "a"), ("type a to-do list", "a"), ("type I am late", "i")] {
+            assert!(!goal_allows(&keys(key, None), goal, "Mail"), "{goal}");
+        }
     }
 
     #[test]
     fn a_risk_word_hidden_by_invisible_or_foreign_letters_still_asks() {
         // "Send" with a zero-width space, a soft hyphen, a mark under a letter, Cyrillic, full-width and mathematical letters
-        for l in ["Se\u{200b}nd", "S\u{ad}end", "Sen\u{323}d", "Ѕеnd", "\u{ff33}\u{ff45}\u{ff4e}\u{ff44}", "\u{1d5e6}\u{1d5f2}\u{1d5fb}\u{1d5f1}", "Рау", "Βuy", "Q\u{2060}uit"] {
+        for l in ["Se\u{200b}nd", "S\u{ad}end", "Sen\u{323}d", "Ѕеnd", "\u{ff33}\u{ff45}\u{ff4e}\u{ff44}", "\u{1d5e6}\u{1d5f2}\u{1d5fb}\u{1d5f1}", "Рау", "Βuy", "Q\u{2060}uit",
+            // the mark in one code point with its letter: Latin in both cases, Greek, Cyrillic, and a mark of another block
+            "Se\u{144}d", "\u{15a}END", "D\u{e9}l\u{e8}te", "P\u{3cc}st", "\u{420}\u{430}\u{45e}", "Se\u{1ab0}nd"] {
             assert_eq!(judge(&press(l)), ASK, "{l:?}");
         }
         assert_eq!(press_class(&t("AXButton", "D\u{435}lete").unwrap(), "x"), Some("delete"));

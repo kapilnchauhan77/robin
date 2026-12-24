@@ -910,10 +910,11 @@ impl Engine {
         let norm = normalize(&t.text);
         // A stop, or a no to the OK it waits for, while a task is up.
         let ends_task = |r: &str| matches!(crate::hands::reply(r, self.hands), Some(crate::hands::Hook::Stop | crate::hands::Hook::Deny));
-        // "Open his chat, Robin": the name at the end counts when the rest is a command, a correction (G4) or a stop.
+        // "Open his chat, Robin": the name at the end counts when the rest is a command, a correction (G4), a stop or a "wait".
         let wake_rest = self.named(&t.text).or_else(|| {
             let r = crate::attention::trailing_wake(&t.text).filter(|_| t.is_final && !tells_about_robin(&t.text))?;
             let ok = grammar::parse(&r).is_some() || crate::hands::task_goal(&r, true).is_some() || crate::teach::start(&r).is_some() || ends_task(&r)
+                || crate::hands::reply(&r, self.hands) == Some(crate::hands::Hook::Pause)
                 || (crate::attention::is_correction(&r) && !crate::look::is_dismissal(&r) && self.task_recent(now, CORRECTION_MS));
             ok.then_some(r)
         });
@@ -2162,7 +2163,7 @@ fn stops_drawing(cmd: &str) -> bool {
 
 /// Said with the wake word while Robin speaks: "stop" and "quiet" stop the speech ("quiet" mutes the tour), "pause",
 /// "skip" and "next" also stop it and act on the lesson. "Stop" and "cancel" also stop a running task, or refuse the
-/// OK it waits for. The lesson's other controls count by name ("stop the tour"). Anything else: None.
+/// OK it waits for, and "wait" pauses it. The lesson's other controls count by name ("stop the tour"). Anything else: None.
 fn speaking_control(rest: &str, mode: crate::teach::Mode, tour: bool, hands: crate::hands::Mode) -> Option<Vec<Out>> {
     use crate::hands::Hook as HH;
     use crate::teach::{Hook as TH, Mode as TM, Nav};
@@ -2175,7 +2176,7 @@ fn speaking_control(rest: &str, mode: crate::teach::Mode, tour: bool, hands: cra
     if !tour && voice_cmd(&cmd) == Some(false) {
         return Some(vec![Out::Send(Outgoing::SpeakStop), Out::Voice(false)]);
     }
-    let task = crate::hands::reply(&cmd, hands).filter(|h| matches!(h, HH::Stop | HH::Deny));
+    let task = crate::hands::reply(&cmd, hands).filter(|h| matches!(h, HH::Stop | HH::Deny) || *h == HH::Pause && !lesson);
     if task.is_some() || crate::hands::is_stop(&cmd) {
         return Some(std::iter::once(Out::Send(Outgoing::SpeakStop)).chain(task.map(Out::Hands)).collect());
     }
@@ -4210,9 +4211,29 @@ mod tests {
         assert_eq!(hooks(M::Waiting, "Yes, please."), [H::Approve]);
         // Room talk stops nothing that runs.
         assert_eq!(hooks(M::Running, "Please stop."), []);
+        assert_eq!(hooks(M::Running, "Wait."), []);
+        for line in ["Robin, wait.", "Wait, Robin.", "Hold on, Robin."] {
+            assert_eq!(hooks(M::Running, line), [H::Pause], "{line}");
+            assert_eq!(hooks(M::Paused, line), [H::Pause], "it no longer goes on by itself: {line}");
+        }
         // A correction is a new plan, not a stop. An answer that only begins like one is the answer.
         assert!(matches!(&hooks(M::Running, "Robin, no, don't click that one, it's the other.")[..], [H::Start { .. }]));
         assert!(matches!(&hooks(M::Asking, "No, the second one.")[..], [H::Answer { .. }]));
+    }
+
+    #[test]
+    fn go_on_said_as_the_task_goes_on_by_itself_is_no_question_and_no_error() {
+        for line in ["Robin, go on.", "Robin, continue.", "Robin, keep going."] {
+            let mut e = eng();
+            e.set_hands(-10_000.0, crate::hands::Mode::Running);
+            let o = e.on_transcript(0.0, &tr(1, line, true, Some(0.0), 0.0));
+            assert_eq!(hands_hooks(&o), [&crate::hands::Hook::Resume], "{line}");
+            assert!(looks(&o).is_empty() && !states(&o).contains(&PresenceState::Error), "{line}: {o:?}");
+        }
+        // Without the name it is room talk.
+        let mut e = eng();
+        e.set_hands(-10_000.0, crate::hands::Mode::Running);
+        assert!(hands_hooks(&e.on_transcript(0.0, &tr(1, "Go on.", true, Some(0.0), 0.0))).is_empty());
     }
 
     #[test]
@@ -4471,6 +4492,15 @@ mod tests {
         assert_eq!(hooks(Mode::Waiting, "Robin, no, don't send it."), [Hook::Deny]);
         assert_eq!(hooks(Mode::Running, "Robin, stop talking."), [], "only the speech");
         assert_eq!(hooks(Mode::Waiting, "Robin, yes."), [], "words over the speech never approve");
+        for mode in [Mode::Running, Mode::Paused] {
+            assert_eq!(hooks(mode, "Robin, wait."), [Hook::Pause], "{mode:?}");
+        }
+        // A lesson keeps its own "pause", as it does when Robin is silent.
+        let mut e = eng();
+        e.set_hands(-1000.0, Mode::Running);
+        e.set_teach(crate::teach::Mode::Waiting);
+        let o = e.on_transcript(0.0, &sp(1, "Robin, pause."));
+        assert_eq!(o, [Out::Send(Outgoing::SpeakStop), Out::Teach(crate::teach::Hook::Pause)]);
     }
 
     #[test]

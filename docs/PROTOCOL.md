@@ -68,11 +68,11 @@ Action kinds in v1:
 
 ### AX snapshot (`capture_screen` with `ax: true`)
 
-`elements`: at most 200 controls of the frontmost app's focused window that are visible on the captured display, actionable roles first (buttons, text fields and areas, search fields, checkboxes, radios, pop-ups, menu items, links, tabs, rows and cells, sliders, then static text). Each: `id` (`e1`…), `role` (AX role; a secure field is `AXSecureTextField`), `label` (title, description, placeholder, help, or the first child text, at most 80 chars; for static text its text), `value` (text fields only, at most 200 chars, never for secure fields), `frame` `{x,y,w,h}` (global points, top-left origin, the ink's space), `enabled`, `focused`, `secure` (true only for secure fields), `selected` (only when true: a selected row or cell, such as the open chat in a sidebar). `snapshot`: an id for this list. Ids are valid until the next `ax: true` capture replaces them. The walk has a 150 ms budget and depth 14, so a big window may be cut. `ax_error: "denied"` when Accessibility is not allowed (then `elements` is empty). A task then ends (`why` `ax_denied`) with a plain card pointing to Robin's settings, where Status has the button, and nothing goes to the model. Electron and Chromium apps get `AXManualAccessibility` and `AXEnhancedUserInterface` set at the first walk. Their tree may fill in only after that first walk.
+`elements`: at most 200 elements of the frontmost app (300 for a look with `task`, see Looks of a task) that are visible on the captured display, a third of them text at most. What lies on top comes first: an open menu, the dialog that has the keyboard, the focused window, other dialogs. In each of them the actionable roles come first (buttons, text fields and areas, search fields, checkboxes, radios, pop-ups, menu items, links, tabs, rows and cells, sliders, then static text). Each: `id` (`e1`…), `role` (AX role; a secure field is `AXSecureTextField`), `label` (title, description, placeholder, help, or the first child text, at most 80 chars; for static text its text), `value` (text fields only, at most 200 chars, never for secure fields), `frame` `{x,y,w,h}` (global points, top-left origin, the ink's space), `enabled`, `focused`, `secure` (true only for secure fields), `selected` (only when true: a selected row or cell, such as the open chat in a sidebar). `snapshot`: an id for this list. Ids are valid until the next `ax: true` capture replaces them, and in a task as long as the element is there. The walk ends after 150 ms, 6000 elements or depth 40, so a big window may be cut. The focused element is always listed. `ax_error: "denied"` when Accessibility is not allowed (then `elements` is empty). A task then ends (`why` `ax_denied`) with a plain card pointing to Robin's settings, where Status has the button, and nothing goes to the model. Electron and Chromium apps get `AXManualAccessibility` and `AXEnhancedUserInterface` set at the first walk. Their tree may fill in only after that first walk.
 
 ## Tasks, words, providers and the dot
 
-Both sides read `crates/robind/tests/fixtures/contracts.json` in their tests: one example of each message below. Each side ignores a type or a field that it does not know, and a word it does not know costs only its own field. The app accepts every field here. Where the part that uses one is not built yet, the app does what it does without that field.
+Both sides read `crates/robind/tests/fixtures/contracts.json` in their tests: one example of each message below. Each side ignores a type or a field that it does not know, and a word it does not know costs only its own field. The app accepts every field here. Without `expect` in an `act` the app answers with the old phrases and sends no `after`.
 
 Nobody logs a label, a title, typed or heard words, a `hash`, the text of a dialog or the text for the dot.
 
@@ -94,12 +94,12 @@ Nobody logs a label, a title, typed or heard words, a `hash`, the text of a dial
 | `task` | string | as asked |
 | `pid`, `window` | int or null | the front process and the window server's number of its front window |
 | `bundle_id` | string or null | |
-| `hash` | string | hex, of role, label, value and state of all listed elements |
+| `hash` | string | hex, of all listed elements: role, label, value, state, layer, dialog, and whether each is enabled, selected or has the keyboard |
 | `cut` | bool | there were more elements than the list holds |
 | `settled` | string or null | `changed`, `unchanged`, or `cap`: it still moved at `max_ms`. Null without `settle`. Unknown: `cap` |
 | `waited_ms`, `walk_ms` | float | how long the app waited, and how long one walk took |
 | `alert` | bool | a macOS alert is on top |
-| `menus` | strings | the titles in the menu bar |
+| `menus` | strings | the titles in the menu bar. Only for a look with `task` |
 | `running` | strings | the running apps with a window, without those under `## Ignore apps` |
 | `crop` | `{x,y,w,h}` or null | what the picture shows, in global points. Null: the whole display |
 
@@ -121,16 +121,16 @@ and each element `state` (string: `on`, `off`, `mixed`, the chosen text of a pop
 | `click` | `el`, or `x` and `y`. Optional: `button` (`left`, `right`, `middle`), `count` (1 to 3), `mods` (`cmd`, `shift`, `alt`, `ctrl`) |
 | `press`, `focus` | `el` |
 | `move` | `el`, or `x` and `y` |
-| `drag` | `from` and `to`, each `{"el"}` or `{"x","y"}` |
+| `drag` | `from` and `to`, each `{"el"}` or `{"x","y"}`. One that is stopped goes back and lets go where it began |
 | `scroll` | `dir`, `lines` (1 to 100), `el` (optional). `amount` still works |
 | `type` | `text` |
 | `set_value` | `text`, and `el`, or `x` and `y`: click there, check for a text field that is not secure, select all, type |
 | `key` | `keys`: an array with repeats written out, at most 50. Only arrows, Tab, Page keys, Home and End share one `act`. One string still works |
-| `menu` | `path`: an array of titles |
-| `undo` | `step`: the action to take back |
-| `wait` | `ms`, at most 15000 |
+| `menu` | `path`: an array of titles, compared without case and final dots. No menu opens on the screen |
+| `undo` | `step`: the action to take back. Only a `set_value` or `type` of this task, and only while the field shows what Robin left in it |
+| `wait` | `ms`, at most 15000. Only `act_cancel` ends it early |
 | `open_app`, `skill` | as above |
-| `open_url` | `url`: `https`, `mailto`, or `http` for this Mac and private network addresses. Any other scheme needs `asked: true`, which robind sets only after an OK |
+| `open_url` | `url`: `https`, `mailto`, or `http` for this Mac and private network addresses. Any other scheme is answered `needs_ok` until it comes with `asked: true`, which robind sets only after an OK. A `codex:` link is always `refused` |
 | `open_path` | `path`: a folder or a document. A script, a program or a file that macOS would run is answered `needs_ok`. After the OK robind sends the same action with `asked: true` |
 
 `act_result` gains:
@@ -139,17 +139,19 @@ and each element `state` (string: `on`, `off`, `mixed`, the chosen text of a pop
 |---|---|---|
 | `undo` | bool, sent only when true | `undo` can take this action back |
 | `after` | object, on failure too | what was in front right after the action. Missing: the app could not tell in time |
-| `typed` | int, with `error: "interrupted"` | how many characters were typed |
+| `typed` | int, on failure only | how many characters were typed before it stopped (Unicode scalar values) |
 
 `after` is `{"pid", "app", "window", "title", "layer", "dialog", "focus", "default"}`: `layer` as in an element, `dialog` the text of the dialog or sheet on top, `default` the label of the default button, and `focus` null or `{"id", "role", "label", "secure", "text"}`, where `id` is null when the task's last look did not list the element and `text` says that text can be typed into it.
 
 Error codes besides the phrases above: `changed` (the screen is not what `expect` says), `disabled`, `covered`, `off_screen`, `wrong_app`, `alert`, `secure`, `interrupted`, `no_menu`, `cannot_undo`, `needs_ok` and `unknown` (the app did not answer, so it may have worked).
 
+Before each event, and every 16 characters of a text, the app looks again: a click or key of the user or `act_cancel` ends in `interrupted`, another app in front in `wrong_app`, a password field in `secure`.
+
 An `act_result` goes to the part of robind that asked, by the letters before the number in its `id`: `h` for Hands, `dot` for the dot. Any other id is dropped.
 
 ### Marks
 
-A mark of `ink` can also have `el` (the element's live place counts, not `x`, `y`, `w` and `h`), `color` (`#RRGGBB`), `n` (the number of a step) and `points` (a list of `{x,y}` in global points, for `path`). More kinds: `highlight`, `note` and `path`.
+A mark of `ink` can also have `el` (the element's live place counts, not `x`, `y`, `w` and `h`), `color` (`#RRGGBB`), `n` (the number of a step) and `points` (a list of `{x,y}` in global points, for `path`). More kinds: `highlight`, `note` (its `text` near the target, or at the top of the screen without one) and `path`. At most 12 marks are up, the oldest goes first. An unknown colour is Robin's red. The user can take one mark away with the X that comes up beside the pointer. robind is not told. With `keep_drawings` the marks stay after `ttl_ms`.
 
 ### New messages
 

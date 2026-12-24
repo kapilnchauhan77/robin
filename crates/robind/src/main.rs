@@ -377,7 +377,9 @@ impl Brains {
         }
         if new.notification_summaries.value != old.notification_summaries.value {
             eprintln!("robind: notification_summaries changed");
-            if !new.notification_summaries.value {
+            if new.notification_summaries.value {
+                self.notify.turned_on(now);
+            } else {
                 outs.extend(self.drop_notifications(now));
             }
         }

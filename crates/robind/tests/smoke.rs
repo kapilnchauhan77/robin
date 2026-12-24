@@ -270,7 +270,8 @@ fn what_did_i_miss_says_when_notification_summaries_are_off() {
     std::fs::write(d.dir.join("settings.json"), "{\"notification_summaries\": true}").unwrap();
     let t0 = Instant::now();
     let mut u = 2;
-    while !ask(u).starts_with("Nothing needs you.") {
+    // What came while they were off was not read, so not "Nothing needs you".
+    while ask(u) != "No notifications since you turned summaries on. I can\u{2019}t tell what came before." {
         assert!(t0.elapsed() < Duration::from_secs(10), "the setting is on now");
         std::thread::sleep(Duration::from_millis(200));
         u += 1;

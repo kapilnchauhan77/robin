@@ -2462,7 +2462,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 b.monitor.on_transcript(&t.text, t.is_final, robin);
                 // During a lesson the learner's answers are not talk for a board the lesson draws on.
                 let lesson = matches!(b.teach.mode(), teach::Mode::Waiting | teach::Mode::Thinking);
-                let _ = dg.tx.send(DgIn::Transcript { t, robin: robin || lesson });
+                let _ = dg.tx.send(DgIn::Transcript { t, robin: robin || lesson, goes_on: p.goes_on });
             }
             log_outs(&outs);
             flush(outs, client, audit, b, dg);

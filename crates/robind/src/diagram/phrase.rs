@@ -202,7 +202,7 @@ pub fn start(w: &[String]) -> Option<String> {
 
 /// `text`, said to Robin or maybe to Robin, can end the drawing: a word for an end is in it and nothing takes it back.
 /// The model decides what was meant, and this keeps a wrong answer from ending a drawing nobody spoke of ending.
-/// `named`: only the words near the name count.
+/// `named`: only the words near the name count, or a plain end of the drawing ("you can stop drawing now") anywhere.
 pub fn asks_end(text: &str, named: bool) -> bool {
     const NEAR: usize = 12;
     const ENDS: &[&str] = &[
@@ -212,16 +212,38 @@ pub fn asks_end(text: &str, named: bool) -> bool {
     const PHRASES: &[&str] = &["thats it", "that is it", "thats all", "that is all", "that will be all", "thatll be all", "no more", "call it", "all set", "good for now", "all good", "will do", "were good", "we are good", "call that", "put the pen down"];
     let w: Vec<String> = text.split_whitespace().map(normalize).filter(|w| !w.is_empty()).collect();
     let near = |i: usize| !named || w.iter().enumerate().any(|(n, x)| is_name(x) && n.abs_diff(i) <= NEAR);
-    let ends = |i: usize| near(i) && (ENDS.contains(&w[i].as_str()) || PHRASES.iter().any(|p| starts(&w[i..], p).is_some()));
+    let end = |i: usize| ENDS.contains(&w[i].as_str()) || PHRASES.iter().any(|p| starts(&w[i..], p).is_some());
+    let near_end = |i: usize| near(i) && end(i);
     // "Don't stop", "we are not done yet". Not "we don't need any more, stop".
-    let taken_back = |i: usize| {
+    let taken_back = |i: usize, ends: &dyn Fn(usize) -> bool| {
         let more = (i + 1..w.len().min(i + 6)).take_while(|&j| !ends(j)).any(|j| matches!(w[j].as_str(), "more" | "anymore" | "anything" | "else"));
         // "We are done here, aren't we", "don't you think": a question at the end. "Finish this before lunch": when.
         let asked = w[i].ends_with("nt") && w.get(i + 1).is_some_and(|x| matches!(x.as_str(), "we" | "you" | "it" | "they" | "i")) && w.len() <= i + 3 && !(i..w.len()).any(ends);
         let when = w[i] == "before" && (0..i).any(ends) && !(i..w.len()).any(ends);
-        near(i) && takes_back(&w[i]) && !more && !((asked || when) && (0..i).any(ends))
+        takes_back(&w[i]) && !more && !((asked || when) && (0..i).any(ends))
     };
-    (0..w.len()).any(ends) && !(0..w.len()).any(taken_back)
+    // The last plain end of the drawing. "Please do not stop drawing": its clause takes it back.
+    let plain = (0..w.len()).rev().find(|&i| named && ends_drawing(&w, i));
+    let kept = plain.is_some_and(|i| {
+        let clause = (i + 1..w.len()).take(8).take_while(|&j| !matches!(w[j].as_str(), "because" | "since" | "as" | "so" | "and"));
+        (i.saturating_sub(5)..i).chain(clause).any(|j| taken_back(j, &end))
+    });
+    match plain {
+        Some(i) if near(i) && kept => false,
+        Some(i) if !near(i) && !kept => true,
+        _ => (0..w.len()).any(near_end) && !(0..w.len()).any(|i| near(i) && taken_back(i, &near_end)),
+    }
+}
+
+/// The word at `i` ends the drawing with the next few words: "stop drawing", "finish the diagram", "wrap this up".
+fn ends_drawing(w: &[String], i: usize) -> bool {
+    const WHAT: &[&str] = &["drawing", "diagram", "sketching", "sketch", "picture", "whiteboard"];
+    let next = &w[i + 1..w.len().min(i + 4)];
+    match w[i].as_str() {
+        "stop" | "end" | "finish" | "close" | "quit" | "exit" | "leave" | "done" => next.iter().any(|x| WHAT.contains(&x.as_str())),
+        "wrap" => next.iter().any(|x| x == "up"),
+        _ => false,
+    }
 }
 
 /// Words that end a conversation: thanks, a compliment, a goodbye.
@@ -448,6 +470,13 @@ mod tests {
         // In talk only what is said near the name.
         assert!(asks_end("the queue feeds the workers, and Robin, I guess we are finished here", true));
         assert!(!asks_end("Robin likes this part. The shop takes the order, then it asks the bank for the money, and the job is done", true));
+        for t in [
+            "we can stop drawing here can't we Robin",
+            "Robin I think we finish the drawing before lunch",
+            "please do not stop drawing the trucks because the people in the back want to see where they all go in the evening okay now we are done here Robin",
+        ] {
+            assert!(asks_end(t, true), "{t}");
+        }
     }
 
     #[test]

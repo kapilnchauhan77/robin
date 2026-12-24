@@ -51,9 +51,11 @@ pub struct View {
 }
 
 /// An utterance for the engine and the drawing. `cut`: it is a piece of one of the app's, which may start less.
+/// `goes_on`: the first words of an order that nothing ended (ORDER_WORDS). The next part may belong to it.
 pub struct Part {
     pub t: Transcript,
     pub cut: bool,
+    pub goes_on: bool,
 }
 
 /// The utterance of the app that is being said.
@@ -106,6 +108,8 @@ struct Order {
     inside: bool,
     /// Not complete: a pause must be longer to end it.
     slow: bool,
+    /// Only its first words: nothing ended it.
+    long: bool,
     state: State,
     /// How the engine hears it, when it was said in a way only this file knows: "uh Robin, um stop the drawing".
     say: Option<String>,
@@ -669,7 +673,7 @@ fn name_last(text: &str, a: usize, b: usize, sp: &[(usize, usize)], p: usize, v:
     })?;
     let follows = !rest.is_empty() || !text[b..].trim().is_empty();
     let state = if follows || last { State::Over } else { State::Whole };
-    Some(Order { start: a + sp[k].0, end: a + sp[p].1, apart: a + sp[k].0 > 0, inside: false, slow: false, state, say: Some(said) })
+    Some(Order { start: a + sp[k].0, end: a + sp[p].1, apart: a + sp[k].0 > 0, inside: false, slow: false, long: false, state, say: Some(said) })
 }
 
 /// The order `w` as the engine knows it.
@@ -728,7 +732,7 @@ fn order_from(text: &str, all: &[(usize, usize)], i: usize, (kind, start, skip):
         // "The queue is slow, Robin, uh stop drawing": in other words the order goes alone, so the talk is a part of its own.
         let talk = say.is_some() && skip > 1 && !phrase::is_lead(&said.n[..skip - 1]);
         let start = if talk { start + said.w[skip - 1].0 } else { start };
-        Some(Order { start, end, apart: apart || talk, inside: kind == Kind::Inside, slow, state, say })
+        Some(Order { start, end, apart: apart || talk, inside: kind == Kind::Inside, slow, long: false, state, say })
     };
     // How it stands when only a pause can end it.
     let open = if goes_on(e) { State::Growing } else { State::Whole };
@@ -747,7 +751,7 @@ fn order_from(text: &str, all: &[(usize, usize)], i: usize, (kind, start, skip):
         _ => {}
     }
     if !last && newest && n >= LONG_ORDER {
-        return at(start + said.w[ORDER_WORDS - 1].1, State::Over);
+        return at(start + said.w[ORDER_WORDS - 1].1, State::Over).map(|o| Order { long: true, ..o });
     }
     at(end, if over { State::Over } else { open })
 }
@@ -799,7 +803,7 @@ impl Splitter {
     fn hear(&mut self, now: f64, t: &Transcript, view: View, o: &mut Open) -> Vec<Part> {
         if o.done {
             // Said after its end: the engine drops it, as it always did.
-            return if o.cut { Vec::new() } else { vec![Part { t: Transcript { utterance: o.number, ..t.clone() }, cut: false }] };
+            return if o.cut { Vec::new() } else { vec![Part { t: Transcript { utterance: o.number, ..t.clone() }, cut: false, goes_on: false }] };
         }
         if t.text != o.last.text {
             o.changed = now;
@@ -807,7 +811,7 @@ impl Splitter {
         let mut parts = Vec::new();
         if view.drawing && view.ran == Some(o.number) && align::words(&t.text).len() > align::words(&o.last.text).len() {
             // A command in it ran on a pause: it ends there, and what is said now is talk.
-            parts.push(Part { t: Transcript { utterance: o.number, text: Self::rest(o).trim().to_string(), is_final: true, ..o.last.clone() }, cut: true });
+            parts.push(Part { t: Transcript { utterance: o.number, text: Self::rest(o).trim().to_string(), is_final: true, ..o.last.clone() }, cut: true, goes_on: false });
             (o.used, o.cut, o.seen) = (align::words(&o.last.text), true, false);
             o.number = self.new_number();
         }
@@ -852,11 +856,11 @@ impl Splitter {
         let rest = &rest[..hold.unwrap_or(rest.len())];
         if o.cut || hold.is_some() {
             if !rest.trim().is_empty() || o.seen {
-                parts.push(Part { t: Transcript { utterance: o.number, text: rest.trim().to_string(), ..t.clone() }, cut: o.cut });
+                parts.push(Part { t: Transcript { utterance: o.number, text: rest.trim().to_string(), ..t.clone() }, cut: o.cut, goes_on: false });
                 o.seen = true;
             }
         } else {
-            parts.push(Part { t: Transcript { utterance: o.number, ..t.clone() }, cut: false });
+            parts.push(Part { t: Transcript { utterance: o.number, ..t.clone() }, cut: false, goes_on: false });
             o.seen = true;
         }
         if t.is_final && !o.used.is_empty() {
@@ -880,13 +884,13 @@ impl Splitter {
             return None;
         }
         (o.free, o.seen) = (true, true);
-        Some(Part { t: Transcript { utterance: o.number, text: Self::rest(o).trim().to_string(), ..o.last.clone() }, cut: o.cut })
+        Some(Part { t: Transcript { utterance: o.number, text: Self::rest(o).trim().to_string(), ..o.last.clone() }, cut: o.cut, goes_on: false })
     }
 
     /// An utterance that gets no final ends with `text`, so that words said after a bare "Robin." are not lost.
     fn ended(o: &Open, text: &str) -> Part {
         // Nothing left is not a command that was not understood.
-        Part { t: Transcript { utterance: o.number, text: text.to_string(), is_final: !text.is_empty(), ..o.last.clone() }, cut: true }
+        Part { t: Transcript { utterance: o.number, text: text.to_string(), is_final: !text.is_empty(), ..o.last.clone() }, cut: true, goes_on: false }
     }
 
     /// The text not used yet.
@@ -912,7 +916,7 @@ impl Splitter {
         let ran = over && !align::found(&o.last.text, &o.used) && o.ran.iter().filter(|r| **r == key).count() >= times;
         let mut give = |o: &mut Open, text: &str| {
             if !text.trim().is_empty() {
-                parts.push(Part { t: Transcript { utterance: o.number, text: text.trim().to_string(), is_final: true, ..o.last.clone() }, cut: true });
+                parts.push(Part { t: Transcript { utterance: o.number, text: text.trim().to_string(), is_final: true, ..o.last.clone() }, cut: true, goes_on: false });
                 o.number = self.new_number();
                 o.seen = false;
             }
@@ -929,6 +933,9 @@ impl Splitter {
                     Some(say) if !order.apart => give(o, &format!("{} {say}", &rest[..order.start])),
                     Some(say) => give(o, say),
                     None => give(o, own),
+                }
+                if let Some(p) = parts.last_mut() {
+                    p.goes_on = order.long;
                 }
                 o.ran.push(key);
             }
@@ -1047,6 +1054,8 @@ mod tests {
         maybe: Vec<String>,
         /// All that was handed to the model.
         all: Vec<Piece>,
+        /// How many words of it are new, by the tracker's own count.
+        sent: usize,
         /// How often the person was asked for the name of what to remove.
         asked: usize,
         outs: Vec<Out>,
@@ -1060,11 +1069,14 @@ mod tests {
                 AppEntry::new("/System/Applications/Notes.app".into(), Some("com.apple.Notes")),
             ]));
             let names = Names { shapes: shapes.iter().map(|s| s.to_string()).collect(), others: vec![] };
-            Rig { split: Splitter::default(), engine, tracker: Tracker::new(), names, drawing: true, talk: vec![], orders: vec![], maybe: vec![], all: vec![], asked: 0, outs: vec![], most: 0 }
+            Rig { split: Splitter::default(), engine, tracker: Tracker::new(), names, drawing: true, talk: vec![], orders: vec![], maybe: vec![], all: vec![], sent: 0, asked: 0, outs: vec![], most: 0 }
         }
 
         fn pieces(&mut self, p: Vec<Piece>) {
-            for p in p {
+            // Words that a piece repeats, because the name came after them, are not talk again.
+            let words: usize = p.iter().filter(|p| !p.request).map(|p| p.words).sum();
+            let mut again = words.saturating_sub(self.tracker.sent_words - std::mem::replace(&mut self.sent, self.tracker.sent_words));
+            for mut p in p {
                 if p.no_name {
                     self.asked += 1;
                     continue;
@@ -1072,6 +1084,9 @@ mod tests {
                 self.all.push(p.clone());
                 if p.maybe {
                     self.maybe.push(p.text.clone());
+                }
+                if p.note.is_some() {
+                    p.text = p.text.split_whitespace().skip(std::mem::take(&mut again)).collect::<Vec<_>>().join(" ");
                 }
                 if p.request { self.orders.push(p.text) } else { self.talk.push(p.text) }
             }
@@ -1084,8 +1099,11 @@ mod tests {
                 self.engine.set_board(&self.names);
                 let (outs, heard) = self.engine.hear(now, &p);
                 if let (Some((t, robin)), true) = (heard, self.drawing) {
-                    let p = self.tracker.on_transcript(now, &t, robin);
-                    self.pieces(p);
+                    let pieces = self.tracker.on_transcript(now, &t, robin);
+                    self.pieces(pieces);
+                    if p.goes_on {
+                        self.tracker.order_goes_on(now);
+                    }
                 }
                 for o in outs {
                     match &o {
@@ -2760,5 +2778,158 @@ mod tests {
             }
         }
         println!("words {} orders {} longest call {:.2} ms at word {}", w.join(" ").split(' ').count(), r.orders.len(), longest.0, longest.1);
+    }
+
+    /// Said word by word as speech recognition sends it, and what of it the drawing got.
+    fn said_slowly(said: &str, turn_runs: bool) -> Rig {
+        let mut r = Rig::new(&[]);
+        r.tracker.turn_runs = turn_runs;
+        let w: Vec<&str> = said.split(' ').collect();
+        for n in 1..=w.len() {
+            r.say(n as f64 * 330.0, 1, &w[..n].join(" "), false, None);
+        }
+        let end = w.len() as f64 * 330.0;
+        r.say(end + 900.0, 1, said, true, Some(end));
+        r.wait(end + 20_000.0);
+        r
+    }
+
+    #[test]
+    fn an_order_in_a_long_sentence_is_for_robin_wherever_the_name_is() {
+        let ring = "highlight the payment service and the order service";
+        let people = "the new people in the room";
+        let monday = "who have not seen any of this before and who start on monday";
+        let late = format!("it would be nice if you could for {people} {monday} {ring}");
+        for (said, order) in [
+            // the name last
+            (format!("it would be nice if you could {ring} for {people} Robin"), ring),
+            ("we talked about it for a long time and in the end the team wants you to put a cache between the gateway and the ledger because the ledger is slow when everybody orders at noon Robin".into(), "put a cache between the gateway and the ledger"),
+            (format!("it would be nice if you could {ring} for {people} {monday} with the team in the north and with the team in the south of the country because they asked us for it twice last week Robin"), ring),
+            // in the middle, with the order before it and after it
+            (format!("it would be nice if you could {ring} Robin because {people} have not seen any of this before and they start on monday"), ring),
+            (format!("so the gateway calls the ledger every night and Robin {late}"), &late),
+            // first
+            (format!("Robin {late}"), &late),
+        ] {
+            for turn_runs in [false, true] {
+                let r = said_slowly(&said, turn_runs);
+                let marked: Vec<&str> = r.all.iter().filter(|p| p.request || p.maybe).map(|p| p.text.as_str()).collect();
+                // In one line: the model does not carry out an order that comes in halves.
+                assert_eq!(marked.iter().filter(|t| t.contains(order)).count(), 1, "turn_runs={turn_runs} {:?}", r.all);
+                // What it repeats comes with a word about that, and nothing is lost.
+                let sent = crate::diagram::turn_message(&r.all, None, &[]);
+                let lines = sent.lines().filter(|l| !l.starts_with('(')).filter_map(|l| l.split_once(": ")).map(|l| l.1).collect::<Vec<_>>().join(" ");
+                let (body, once) = (said.trim_start_matches("Robin "), [r.orders.clone(), r.talk.clone()].concat().join(" "));
+                assert_eq!(once.to_lowercase(), body.to_lowercase(), "turn_runs={turn_runs} {sent}");
+                assert_eq!(sent.contains("(The next line begins with words you got "), lines.len() != body.len(), "turn_runs={turn_runs} {sent}");
+                assert_eq!((r.tracker.sent_words, r.tracker.heard_words + r.tracker.robin_words), (r.tracker.heard_words, said.split(' ').count()));
+            }
+        }
+    }
+
+    #[test]
+    fn an_end_in_a_long_sentence_counts_wherever_the_name_is() {
+        for (said, ends) in [
+            ("so I think that was everything and you can stop drawing now because we have to go on with the budget Robin", true),
+            ("Robin I think that was everything for the day from my side and from the side of the team in the north so you can stop drawing now because we have to go on with the budget", true),
+            ("so I think that was not everything and please do not stop drawing now because we have to go on with the budget Robin", false),
+            // A "not" that says why it ends does not take the end back.
+            ("I would say we stop drawing here we do not need more boxes Robin", true),
+            ("that was all Robin finish the diagram I won't add anything else", true),
+            ("so that was the last part of the shop for today and we can stop drawing now we do not need any more boxes Robin", true),
+            ("please do not stop drawing here we need more boxes Robin", false),
+        ] {
+            for turn_runs in [false, true] {
+                let r = said_slowly(said, turn_runs);
+                assert_eq!(r.all.iter().any(|p| p.may_end), ends, "turn_runs={turn_runs} {:?}", r.all);
+            }
+        }
+    }
+
+    #[test]
+    fn talk_near_the_name_stays_talk() {
+        // About a person, and a sentence of its own.
+        let r = said_slowly("Robin from support reads the log every morning and then the team in the north checks the stock and writes the order to the ledger and the ledger tells the mailer and the mailer writes to the customer", false);
+        assert_eq!(r.maybe.len(), 1, "{:?}", r.maybe);
+        let r = said_slowly("so could you put the ledger to the left of the gateway for us Robin. The web shop sends each order to the gateway and the gateway checks the stock and then it writes the order to the ledger", false);
+        assert!(r.all.len() > 2 && r.all.iter().filter(|p| p.maybe).all(|p| p.text.contains("Robin")), "{:?}", r.all);
+    }
+
+    #[test]
+    fn an_earlier_robin_in_the_sentence_does_not_cut_the_order_in_two() {
+        let ring = "highlight the payment service and the order service";
+        let shop = "the web shop sends the order to the stock service and the stock service checks the shelf and then it tells the packer and the packer packs it and hands it to the driver and the driver brings it to the customer and the customer signs for it and the driver goes back to the depot";
+        let layout = "move the driver to the left of the packer because it is easier to read that way";
+        for (said, order) in [
+            // a person first
+            (format!("Robin from support asked about it twice yesterday and the day before in the big meeting with the others so I think it would be nice if you could {ring} for the new people in the room Robin"), ring),
+            ("Robin from support asked about it and I would like you to put a cache between the shop and the stock service for the evening rush Robin".into(), "put a cache between the shop and the stock service"),
+            (format!("Robin from support asked about it yesterday and Robin could you for all of the people who have not seen any of this before and who start on monday with the team in the north {ring}"), ring),
+            // called long before
+            (format!("so listen Robin {shop} and it would be nice if you could for all of us {layout} Robin"), layout),
+        ] {
+            for turn_runs in [false, true] {
+                let r = said_slowly(&said, turn_runs);
+                assert_eq!(r.all.iter().filter(|p| (p.request || p.maybe) && p.text.contains(order)).count(), 1, "turn_runs={turn_runs} {:?}", r.all);
+                assert_eq!(r.tracker.sent_words + r.tracker.robin_words, said.split(' ').count(), "{:?}", r.all);
+            }
+        }
+        // "Undo" may be done already: only what comes after it goes a second time.
+        let cache = "put a cache between the shop and the stock service";
+        for turn_runs in [false, true] {
+            let r = said_slowly(&format!("Robin from support said undo the last change and {cache} for the evening rush Robin"), turn_runs);
+            let sent = crate::diagram::turn_message(&r.all, None, &[]);
+            assert_eq!((sent.matches("undo").count(), sent.matches(cache).count()), (1, 1), "turn_runs={turn_runs} {sent}");
+        }
+    }
+
+    #[test]
+    fn a_long_order_is_repeated_only_when_it_was_cut_and_can_not_run_twice() {
+        // The app ended it: it is whole, and the talk after it is talk.
+        let mut r = Rig::new(&[]);
+        r.say(1000.0, 1, "Robin please add a box called returns and a box called refunds and a box called complaints and connect all of them to the customer and to the depot", true, Some(900.0));
+        r.say(3000.0, 2, "after that the customer sends a parcel back and the driver takes it to the depot", true, Some(2900.0));
+        r.wait(20_000.0);
+        assert_eq!((r.orders.len(), r.maybe.len()), (1, 0), "{:?}", r.all);
+        assert_eq!(crate::diagram::turn_message(&r.all, None, &[]).matches("a box called returns").count(), 1);
+        // Cut after 25 words. A box with a name comes again with the rest, "a second box" does not: that would be a third.
+        for (what, times) in [("a box called depot", 2), ("a second box", 1), ("two more boxes", 1), ("three boxes", 1)] {
+            let r = said_slowly(&format!("Robin please add {what} for the parcels next to the first one and connect it to the warehouse in the north and to the truck and to the driver"), false);
+            let sent = crate::diagram::turn_message(&r.all, None, &[]);
+            assert_eq!(sent.matches(what).count(), times, "{sent}");
+            // The rest of the order is not taken for talk.
+            assert!(r.all.last().is_some_and(|p| p.maybe && p.note.is_some() && p.text.ends_with("to the driver")), "{sent}");
+        }
+    }
+
+    #[test]
+    fn words_that_wait_for_the_name_go_once() {
+        for (first, gone) in [
+            ("I think you could undo that and", ""),
+            // The model has the start of it, and not the end.
+            ("we looked at the picture of the web shop again this morning and all of us think that it would help if you could undo that and", "we looked at the picture"),
+        ] {
+            let mut r = Rig::new(&[]);
+            let (mut now, mut said) = (0.0, String::new());
+            for w in first.split(' ') {
+                now += 330.0;
+                said = format!("{said} {w}").trim().into();
+                r.say(now, 1, &said, false, Some(now));
+            }
+            // A pause that ends on "and", and the voice again before the words go.
+            r.wait(now + 1550.0);
+            r.tracker.on_voice(now + 1550.0);
+            for w in "please also make the title bigger Robin".split(' ') {
+                now += 330.0;
+                said = format!("{said} {w}");
+                r.say(now + 1550.0, 1, &said, false, None);
+            }
+            r.say(now + 2500.0, 1, &said, true, Some(now + 1550.0));
+            r.wait(now + 20_000.0);
+            let last = r.all.last().unwrap();
+            assert_eq!((last.text.as_str(), last.maybe, last.note.is_some()), (said.as_str(), true, !gone.is_empty()), "{:?}", r.all);
+            assert_eq!(r.all.len(), 1 + usize::from(!gone.is_empty()), "{:?}", r.all);
+            assert_eq!(r.tracker.sent_words, said.split(' ').count());
+        }
     }
 }

@@ -2263,6 +2263,29 @@ mod tests {
         assert!(r.all.iter().any(|p| p.text.contains("undo that")), "{:?}", r.all);
     }
 
+    /// "Remove them", heard so from the start, and then the removal of something else: both go, in one utterance or two.
+    #[test]
+    fn an_order_with_them_is_not_replaced_by_the_next_one() {
+        for (partial, held, next) in [
+            ("remove", "remove them", "remove the gateway too"), ("delete", "delete them", "delete the title of the board"), ("connect the", "connect them", "connect the gateway to the ledger"),
+        ] {
+            for apart in [false, true] {
+                let mut r = Rig::new(&[]);
+                let talk = "The kiosk and the scanner feed the hub.";
+                r.say(0.0, 1, &format!("{talk} Robin, {partial}"), false, None);
+                if apart {
+                    r.say(500.0, 1, &format!("{talk} Robin, {held}."), true, Some(400.0));
+                    r.say(2500.0, 2, &format!("Robin, {next}."), true, Some(2400.0));
+                } else {
+                    r.say(500.0, 1, &format!("{talk} Robin, {held}. Robin, {next}."), true, Some(400.0));
+                }
+                r.wait(12_000.0);
+                let went: Vec<&str> = r.orders.iter().map(|o| o.trim_end_matches(" …")).collect();
+                assert_eq!((went, r.asked), (vec![held, next], 0), "in two utterances: {apart}");
+            }
+        }
+    }
+
     /// "Robin, remove the" is held. What comes next is its last word, the same order with the name, or another order.
     #[test]
     fn what_follows_a_cut_removal_is_taken_for_what_it_is() {

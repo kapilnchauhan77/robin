@@ -505,10 +505,13 @@ fn wants_label(order: &str) -> bool {
 }
 
 /// `text` says the order `held` again, or all of it now: "remove that" and "please remove that", "add a" and "add a
-/// cache". "Them" and "the" are the same here, as the recogniser makes one of the other.
+/// cache". "Them" and "the" are the same here, as the recogniser makes one of the other. Not where "them" was held and
+/// more comes now: "remove the gateway" is another order than "remove them".
 fn says_again(text: &str, held: &str) -> bool {
-    let words = |t: &str| order_words(t).into_iter().map(|w| if w == "them" { "the".into() } else { w }).collect::<Vec<String>>();
-    words(text).starts_with(&words(held))
+    let (new, old) = (order_words(text), order_words(held));
+    let them = (new.len() > old.len() && old.last().is_some_and(|w| w == "them")).then(|| old.len() - 1);
+    let article = |w: &str| matches!(w, "the" | "them");
+    new.len() >= old.len() && old.iter().zip(&new).enumerate().all(|(i, (a, b))| a == b || them != Some(i) && article(a) && article(b))
 }
 
 /// Carried out twice, the order does more, or takes itself back: "undo that", "add another box", "swap the two".

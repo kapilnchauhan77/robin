@@ -225,6 +225,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         model.visibleChanged = { [weak self] on in
             self?.ears.onLevel = on ? { v in MainActor.assumeIsolated { self?.model.hearing(v) } } : nil
         }
+        model.openWindow = { [weak self] in self?.settings.open($0) }
         // What robind has of rules.md decides which of an app's names it gets.
         let rules = { [weak self] in self?.model.state?.rules }
         front.rules = rules
@@ -361,9 +362,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
     @objc private func toggleAmbient() { model.set(.ambientHelp, .bool(!model.isOn(.ambientHelp))) }
 
     @objc private func toggleLogin() {
-        model.setOpenAtLogin(model.login != .on)
-        // Turned off in System Settings before: only the user can allow it again, there.
-        if model.login == .needsApproval { model.openLoginSettings() }
+        model.toggleLogin()
     }
 
     /// Unknown until robind has said it: a press would write the opposite of nothing.

@@ -14,6 +14,9 @@ private final class FakeRobind {
     var answer = Answer.right
     var sent: [[String: Any]] = []
     var busy = false
+    /// `busy` and the two AIs of the state, when a test needs others.
+    var stops: [String]?
+    var ai: [String: Any]?
     /// The AI this process was started with.
     var runs = "codex"
     var restarts = 0
@@ -115,14 +118,15 @@ private final class FakeRobind {
         s["settings"] = v
         s["settings_file"] = file(files.settings)
         s["restart_needed"] = (mine["brain"] as? String ?? "codex") == runs ? [] : ["brain"]
-        s["ai"] = ["answering": runs, "codex": ["state": "ready"], "claude": ["state": "ready"]]
+        s["ai"] = ai ?? ["answering": runs, "codex": ["state": "ready"], "claude": ["state": "ready"]]
         s["work"] = ["busy": busy, "jobs": []] as [String: Any]
+        s["busy"] = stops ?? (busy ? ["task"] : [])
         var lists: [String: [String]] = [:], heading = ""
         for line in (text(files.rules) ?? "").split(separator: "\n") {
             if line.hasPrefix("## ") { heading = line.dropFirst(3).lowercased() }
-            if line.hasPrefix("- ") { lists[heading, default: []].append(String(line.dropFirst(2).prefix(200))) }
+            if line.hasPrefix("- ") { lists[heading, default: []].append(String(line.dropFirst(2))) }
         }
-        func rules(_ k: String) -> [[String: Any]] { (lists[k] ?? []).map { ["text": $0, "words": ["send"], "app": NSNull()] } }
+        func rules(_ k: String) -> [[String: Any]] { (lists[k] ?? []).map { ["text": String($0.prefix(200)), "words": ["send"], "app": NSNull()].merging($0.count > 200 ? ["cut": true] : [:]) { a, _ in a } } }
         s["rules"] = ["file": file(files.rules), "never": rules("never"), "ask_first": rules("ask first"), "ignore_apps": lists["ignore apps"] ?? [],
                       "quiet": (lists["quiet hours"] ?? []).map { t -> [String: Any] in
                           let n = t.split { ":-".contains($0) }.map { Int($0)! }
@@ -133,6 +137,12 @@ private final class FakeRobind {
         return s
     }
     func tell(_ reply: Int? = nil, rev: String? = nil) { model.receive(state(reply, rev: rev)) }
+
+    /// The minus beside a rule of the list.
+    func removeRule(_ text: String) {
+        guard let rule = model.rules(.never).first(where: { $0.text == text }) else { return Tests.check(false, "the rule is listed") }
+        model.removeRule(rule, .never)
+    }
 }
 
 extension Tests {
@@ -146,6 +156,14 @@ extension Tests {
         do {
             try aStateFromANewerRobind()
             aTestRunHasItsOwnFiles()
+            try whatTheRowsSay()
+            try aRestartAsksFirst()
+            try anotherEditorPicksTheSameAI()
+            openAtLoginFromTheMenu()
+            try appsWithTwoNames()
+            try longRules()
+            try wordsAreCheckedAgain()
+            try anEmptiedTextLeavesNoDraft()
             headlines()
             try savedNeedsRobindsAnswer()
             try robindHasTheLastWord()
@@ -194,6 +212,9 @@ extension Tests {
         let s = try decoded(fixture)
         check(s.replyTo == 7 && s.settingsFile.rev == "0f1e2d3c4b5a6978" && s.picked == .codex && s.answering == .claude && s.state(of: .codex) == .limit, "file and AI")
         check(s.settings.ambientHelp.problem == "type" && s.settings.voice.value == nil && s.settings.speakAnswers.value, "settings")
+        check(s.busy == ["drawing", "job"] && s.ai.fallback == true && s.rules.never[0].cut == nil, "what a restart stops, and the other AI")
+        let old = try decoded(change(fixture) { $0["busy"] = nil; $0["ai"] = change($0["ai"] as! [String: Any]) { $0["fallback"] = nil } })
+        check(old.busy == nil && old.ai.fallback == nil && old.rules == s.rules, "an older robind sends neither")
         check(s.rules.never.map(\.app) == ["Mail", nil] && s.rules.askFirst[0].words == ["post", "slack"] && s.rules.quiet[0].end == 420, "rules")
         check(s.connectors.servers.map(\.tools) == [6, 0, 0] && s.work.jobs[0].etaMs == 1_766_500_240_000 && s.activity.lessonConcepts == 23 && s.people.count == 38, "the rest")
         let newer = change(fixture) {
@@ -212,6 +233,195 @@ extension Tests {
         let f = RobinFiles.test(["HOME": "/Users/mira", "ROBIN_SETTINGS": "/tmp/t/s.json"])
         let all = [f?.settings, f?.rules, f?.me, f?.draft, f?.mcp, f?.teach, f?.codexSignIn].map { $0?.path ?? "" }
         check(all[0] == "/tmp/t/s.json" && all.allSatisfy { $0.hasPrefix("/tmp/t/") }, "all beside it, none of the user's: \(all)")
+    }
+
+    static func whatTheRowsSay() throws {
+        // A value of "brain" that robind can't use.
+        let r = try FakeRobind()
+        defer { r.remove() }
+        func brain(_ problem: Any, restart: Bool = false) {
+            r.model.receive(change(r.state()) {
+                $0["settings"] = change($0["settings"] as! [String: Any]) { $0["brain"] = ["value": "codex", "source": "default", "problem": problem] }
+                $0["restart_needed"] = restart ? ["brain"] : []
+            })
+        }
+        brain("value")
+        check(r.model.brainFault == "settings.json has a value here that Robin can’t use, so it uses Codex." && r.model.didNotRestart == nil, "the row says so, and offers no restart, which would not help")
+        brain("value", restart: true)
+        check(r.model.brainFault == "Codex is picked, but Robin didn’t restart." && r.model.didNotRestart != nil, "a restart that is due comes first")
+        brain(NSNull())
+        check(r.model.brainFault == nil, "a good value")
+
+        // The text below the two AIs.
+        func below(_ brain: String, _ fallback: Bool?, hands: Bool = false) throws -> String {
+            try decoded(change(healthy()) {
+                $0["settings"] = change($0["settings"] as! [String: Any]) { $0["brain"] = ["value": brain, "source": "file", "problem": NSNull()] }
+                $0["ai"] = change($0["ai"] as! [String: Any]) { $0["fallback"] = fallback }
+            }).whoAnswers(handsOnCodex: hands)
+        }
+        let other = "If the one you pick can’t answer, Robin uses the other."
+        check(try below("codex", true) == other + " Tasks that click and type go to Claude first.", "robind has another AI")
+        check(try below("codex", true, hands: true) == other, "tasks on Codex")
+        check(try below("claude", false) == "Robin uses only Claude." && below("codex", false) == "Robin uses only Codex.", "no promise that robind doesn't keep")
+        check(try below("codex", nil).isEmpty, "nor one that it doesn't know of")
+
+        // Names of people while Robin learns no new ones.
+        let learns = "From Slack, Teams, WhatsApp and Messages. Never what was said."
+        check(PrivacyTab.names(.init(state: "off", count: 38)) == "Off. Names saved before stay on this Mac.", "names that are still stored")
+        check(PrivacyTab.names(.init(state: "off", count: 0)) == learns && PrivacyTab.names(.init(state: "on", count: 38)) == learns, "nothing stored, or on")
+    }
+
+    static func aRestartAsksFirst() throws {
+        let r = try FakeRobind()
+        defer { r.remove() }
+        var relaunched = 0
+        r.model.relaunch = { relaunched += 1 }
+        func asks(_ what: Restart, _ text: String, at l: Int = #line) {
+            r.tell()
+            r.model.restart(what)
+            check(r.model.sheet?.question == Question(title: "Restart Robin now?", text: text, button: "Restart now"), "asks: \(String(describing: r.model.sheet))", line: l)
+            check(r.restarts == 0 && relaunched == 0 && r.model.live, "and nothing has stopped yet", line: l)
+        }
+        r.stops = ["drawing"]
+        asks(.robind, "This stops what Robin is doing: 1 drawing.")
+        r.model.cancelSheet()
+        check(r.model.sheet == nil && r.restarts == 0, "Cancel")
+        r.stops = ["drawing", "task", "job"]
+        asks(.app, "This stops what Robin is doing: 1 drawing, 1 task and 1 job.")
+        r.stops = ["task"]
+        r.ai = ["answering": "codex", "codex": ["state": "ready"], "claude": ["state": "signing_in"]]
+        asks(.robind, "This stops what Robin is doing: 1 task. It also stops the sign-in to Claude.")
+        // The sign-in alone, and the same question for the other AI.
+        r.stops = []
+        asks(.robind, "This stops the sign-in to Claude.")
+        r.model.cancelSheet()
+        r.model.pick(.claude)
+        check(r.model.sheet == .switchAI(.claude, stops: "This stops the sign-in to Claude.") && r.settings().isEmpty, "a switch during the sign-in")
+
+        r.model.cancelSheet()
+        r.model.restart(.robind)
+        if let s = r.model.sheet { r.model.confirm(s) }
+        check(within { r.restarts == 1 && r.model.live }, "Restart now")
+        r.ai = nil
+        r.tell()
+        r.model.restart(.app)
+        check(r.model.sheet == nil && relaunched == 1, "nothing to stop, nothing to ask")
+        r.stops = ["job"]
+        r.tell()
+        r.model.restart(.app)
+        if let s = r.model.sheet { r.model.confirm(s) }
+        check(relaunched == 2, "the whole app after the question")
+        // The last state is no news of a robind that has ended.
+        r.model.helperStopped()
+        r.model.perform(.restartRobin)
+        check(r.model.sheet == nil && relaunched == 3, "a robind that has stopped is started at once")
+    }
+
+    static func anotherEditorPicksTheSameAI() throws {
+        let r = try FakeRobind()
+        defer { r.remove() }
+        r.busy = true
+        r.tell()
+        r.model.pick(.claude)
+        r.put(#"{"brain": "claude"}"#, r.files.settings)
+        r.tell()
+        if let s = r.model.sheet { r.model.confirm(s) }
+        check(within { r.model.switching == nil && r.model.live } && r.restarts == 1, "Switch now ends, with robind on the new AI")
+        check(r.model.state?.answering == .claude && !r.model.waitsForRestart && r.model.headline.code != 1, "and the window can be used")
+    }
+
+    static func openAtLoginFromTheMenu() {
+        let m = SettingsModel(files: nil)
+        var now = LoginState.off, opened: [SettingsModel.Tab] = [], system = 0, takes: LoginState? = nil
+        m.readLogin = { now }
+        m.setLogin = { _ in if let takes { now = takes } }
+        m.openWindow = { opened.append($0) }
+        m.openLoginSettings = { system += 1 }
+        m.toggleLogin()
+        check(opened == [.general] && system == 0 && m.fault(.login) == "Not saved. macOS didn’t accept it.", "macOS refused: the window opens where it says so")
+        takes = .needsApproval
+        m.toggleLogin()
+        check(opened == [.general] && system == 1, "macOS asks for an approval: its own settings")
+        now = .off
+        m.refresh()
+        takes = .on
+        m.toggleLogin()
+        check(m.login == .on && opened == [.general] && system == 1, "it worked: no window")
+    }
+
+    // V11: a line that was saved with the name of the app's file.
+    static func appsWithTwoNames() throws {
+        let r = try FakeRobind()
+        defer { r.remove() }
+        r.put("## Ignore apps\n- Bankly\n- Gone\n", r.files.rules)
+        r.tell()
+        r.model.readApps = { [AppNames(name: "Bankly2", file: "Bankly"), AppNames(name: "Chatty")] }
+        r.model.refreshSlow()
+        check(within { r.model.installedApps != nil } && !r.model.isMissing("Bankly") && r.model.isMissing("Gone"), "the app is on this Mac, under its other name")
+        check(r.model.appsToIgnore == ["Chatty"], "and it is not offered a second time")
+        r.model.ignore("\u{200E}bankly")
+        check(r.model.notes[.apps] == nil && r.model.ignoredApps == ["Bankly", "Gone"], "nor added with other invisible characters")
+    }
+
+    static func longRules() throws {
+        let r = try FakeRobind()
+        defer { r.remove() }
+        // One rule is as long as what robind lists of a line, and the other starts with it.
+        let whole = String(repeating: "invoice ", count: 24) + "invoices"
+        check(whole.count == 200, "200 characters")
+        r.put("## Never\n- \(whole)\n- \(whole) now\n", r.files.rules)
+        r.tell()
+        guard let short = r.model.rules(.never).first(where: { $0.cut != true }), let long = r.model.rules(.never).first(where: { $0.cut == true }) else { return check(false, "robind marks the long one") }
+        r.model.removeRule(short, .never)
+        check(within { r.text(r.files.rules) == "## Never\n- \(whole) now\n" }, "the whole rule goes, not the longer one")
+        check(within { r.model.notes[.rules] == .saved } && r.model.rules(.never) == [long], "and the longer one stays in the list")
+        r.put("## Never\n- \(whole)\n- \(whole) now\n", r.files.rules)
+        r.tell()
+        within { r.model.notes[.rules] == nil }
+        r.model.removeRule(long, .never)
+        check(within { r.text(r.files.rules) == "## Never\n- \(whole)\n" }, "and the longer one alone")
+    }
+
+    static func wordsAreCheckedAgain() throws {
+        let r = try FakeRobind()
+        defer { r.remove() }
+        r.words = { _ in ["send", "invoice"] }
+        // robind is away while the rule is typed.
+        let robind = r.model.send
+        r.model.send = { _ in }
+        r.model.times.answer = 60
+        r.model.disconnected()
+        r.model.changeDraft { $0.action = ""; $0.other = "send invoice" }
+        within(0.1)
+        check(!r.model.draft.usable, "no answer yet")
+        r.model.send = robind
+        r.model.connected()
+        r.tell()
+        check(within { r.model.draft.words == ["send", "invoice"] } && r.model.draft.usable, "Add rule works once robind is back, without another key")
+        let asked = r.sent.count { $0["type"] as? String == "rule_check" }
+        r.tell()
+        within(0.1)
+        check(asked == 1 && r.sent.count { $0["type"] as? String == "rule_check" } == 1, "and robind is asked once")
+    }
+
+    static func anEmptiedTextLeavesNoDraft() throws {
+        let r = try FakeRobind()
+        defer { r.remove() }
+        r.model.setVisible(true)
+        within { r.model.meLoaded }
+        let folder = r.files.me.deletingLastPathComponent().path
+        chmod(folder, 0o500)
+        r.model.editMe("I am Mira.")
+        check(within { r.text(r.files.draft)?.hasSuffix("\nI am Mira.") ?? false }, "a text that can't be saved is kept as a draft")
+        r.model.editMe("")
+        check(within { r.text(r.files.draft) == nil }, "emptied again, the draft is gone")
+        chmod(folder, 0o700)
+        r.model.windowClosed()
+        r.model = SettingsModel(files: r.files)
+        r.start()
+        r.model.setVisible(true)
+        check(within { r.model.meLoaded } && r.model.meText.isEmpty, "and the text does not come back the next time")
+        r.model.setVisible(false)
     }
 
     // W2
@@ -257,6 +467,10 @@ extension Tests {
         expect(facts(ai("none", "ready", "signing_in")), 9, "Finish signing in to Claude", "Your browser is open.", .cancelSignIn, "Cancel sign-in")
         expect(facts(ai("none", "signed_out", "not_installed")), 10, "Robin has no AI to answer with", "Codex is signed out.", .signIn(.codex), "Sign in to Codex")
         expect(facts(ai("none", "not_installed", "signed_out")), 10, "Robin has no AI to answer with", "Codex isn’t installed.", .get(.codex), "Get Codex")
+        let past = "Robin couldn’t answer last time"
+        expect(facts(ai("none", "offline", "offline")), 10, past, "Codex had no internet connection. Ask again.")
+        expect(facts(ai("none", "failed")), 10, past, "Codex’s last request failed. Ask again.")
+        expect(facts(ai("none", "limit", "signed_out")), 10, past, "Codex was at its limit. Ask again later.")
         expect(facts { $0["settings_file"] = broken("older") }, 11, "Robin can’t read settings.json", "Your last settings still apply.", .showSettings, "Show settings.json")
         expect(facts { $0["settings_file"] = broken("none") }, 11, "Robin can’t read settings.json", "Every setting is at its default.", .showSettings, "Show settings.json")
         expect(facts(ai("claude", "limit")), 12, listening, "Codex is at its limit, so Claude answers.")
@@ -413,9 +627,8 @@ extension Tests {
         r.busy = true
         r.tell()
         r.model.pick(.claude)
-        check(r.model.sheet == .switchAI(.claude, tasks: 1, jobs: 0) && r.settings().isEmpty && r.model.picked == .codex, "a running task is not stopped without a question")
-        check(r.model.sheet?.question?.text == "This stops what Robin is doing: 1 task.", "the question names it")
-        r.model.confirm(.switchAI(.claude, tasks: 1, jobs: 0))
+        check(r.model.sheet == .switchAI(.claude, stops: "This stops what Robin is doing: 1 task.") && r.settings().isEmpty && r.model.picked == .codex, "a running task is not stopped without a question")
+        r.model.confirm(.switchAI(.claude, stops: "This stops what Robin is doing: 1 task."))
         check(within { r.model.notes[.brain] == .saved } && r.restarts == 1 && r.settings()["brain"] as? String == "claude", "written, then restarted")
         check(r.model.picked == .claude && r.model.live && !r.model.waitsForRestart, "and robind runs with it")
 
@@ -459,7 +672,7 @@ extension Tests {
         check(r.model.rules(.never).map(\.text) == ["send in `Mail`"] && r.model.draft == RuleDraft(), "listed at once, and the pickers start again")
         check(within { r.model.notes[.rules] == .saved }, "saved")
         check(r.model.rules(.never).map(\.text).contains("delete") && r.text(r.files.rules)!.hasPrefix("# My rules\n## never\n- delete\n"), "the editor's rule is still there")
-        r.model.removeRule("send in `Mail`", .never)
+        r.removeRule("send in `Mail`")
         check(within { r.model.notes[.rules] == .saved && r.model.rules(.never).map(\.text) == ["delete"] }, "removed")
         let before = r.text(r.files.rules)
         r.model.changeDraft { $0.action = "delete" }
@@ -495,7 +708,7 @@ extension Tests {
         r.put("## Never\n- delete\n", r.files.rules)
         r.tell()
         r.put("## Never\n- delete invoice\n", r.files.rules)
-        r.model.removeRule("delete", .never)
+        r.removeRule("delete")
         check(within { r.model.notes[.rules] == .failed("Not saved. rules.md changed outside this window.") }, "a line that an editor changed")
         check(r.model.rules(.never).map(\.text) == ["delete"] && r.text(r.files.rules) == "## Never\n- delete invoice\n", "is still listed, and the file stays")
 
@@ -510,7 +723,7 @@ extension Tests {
         check(r.model.rules(.never).map(\.text) == [String(long.prefix(200))], "a long rule is listed as robind will list it")
         check(within { r.model.notes[.rules] == .saved } && r.text(r.files.rules)?.contains(long) == true, "saved whole")
         check(r.model.rules(.never).count == 1, "and listed once")
-        r.model.removeRule(String(long.prefix(200)), .never)
+        r.removeRule(String(long.prefix(200)))
         check(within { r.model.rules(.never).isEmpty && r.model.notes[.rules] == .saved } && r.text(r.files.rules)?.contains("invoice") == false, "and removed whole")
     }
 

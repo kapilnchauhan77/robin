@@ -65,8 +65,8 @@ struct PrivacyTab: View {
         SettingsGroup(title: "Rules",
                       foot: "Rules cover tasks where Robin clicks, types or uses a connector. Direct commands such as “Robin, open Safari” are not checked. Robin always asks before it sends, pays or deletes.") {
             if model.rulesReadable {
-                ForEach(model.rules(.never), id: \.text) { rule($0, "Never ", .never) }
-                ForEach(model.rules(.askFirst), id: \.text) { rule($0, "Ask first: ", .askFirst) }
+                ForEach(model.rules(.never), id: \.self) { rule($0, "Never ", .never) }
+                ForEach(model.rules(.askFirst), id: \.self) { rule($0, "Ask first: ", .askFirst) }
             } else {
                 SettingsRow(title: "Unknown", dim: true)
             }
@@ -81,7 +81,7 @@ struct PrivacyTab: View {
         // The app's name is in backticks in the file.
         let title = start + r.text.replacingOccurrences(of: "`", with: "")
         return SettingsRow(title: title, sub: PrivacyTab.words(r.words) ?? PrivacyTab.example) {
-            RemoveButton(name: "Remove \(title)") { model.removeRule(r.text, s) }.disabled(!editable)
+            RemoveButton(name: "Remove \(title)") { model.removeRule(r, s) }.disabled(!editable)
         }
     }
 
@@ -167,7 +167,7 @@ struct PrivacyTab: View {
     private var people: some View {
         let p = model.state?.people, n = p?.count ?? 0
         return SettingsRow(title: "Names of people you talk with",
-                           sub: p?.state == "damaged" ? "Off. Robin can’t read forgotten.json." : "From Slack, Teams, WhatsApp and Messages. Never what was said.",
+                           sub: PrivacyTab.names(p),
                            error: model.fault(.people) ?? model.problem(.rememberPeople)) {
             SaveLabel(model: model, row: .people)
             if n > 0 {
@@ -176,6 +176,12 @@ struct PrivacyTab: View {
             }
             SettingSwitch(model: model, key: .rememberPeople, name: "Names of people you talk with")
         }
+    }
+
+    static func names(_ p: SettingsState.People?) -> String {
+        if p?.state == "damaged" { return "Off. Robin can’t read forgotten.json." }
+        if let p, p.state == "off", p.count > 0 { return "Off. Names saved before stay on this Mac." }
+        return "From Slack, Teams, WhatsApp and Messages. Never what was said."
     }
 
     private var activity: some View {
@@ -189,7 +195,7 @@ struct PrivacyTab: View {
         }
         return SettingsRow(title: "Activity", sub: sub, error: model.fault(.activity)) {
             SaveLabel(model: model, row: .activity)
-            if a?.state == "keychain" { PushButton("Try again") { Task { await model.restartNow() } }.disabled(!model.live) }
+            if a?.state == "keychain" { PushButton("Try again") { model.restart(.robind) }.disabled(!model.live) }
             if let a, a.state == "on" {
                 PushButton("Erase activity…") { model.sheet = .eraseActivity(switches: a.appSwitches, facts: a.facts, concepts: a.lessonConcepts) }.disabled(!model.live)
             }

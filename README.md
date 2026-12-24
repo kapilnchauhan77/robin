@@ -22,6 +22,14 @@ scripts/build.sh                      # builds robind (Rust) and Robin.app (Swif
 open build/Robin.app                  # menu bar bird; say "Robin, open Calculator"
 ```
 
+## First start
+
+To keep Robin, move `build/Robin.app` to `/Applications` and open it there. The first start opens the settings window on Status.
+
+1. Press "Allow microphone" and accept the macOS prompt. Robin does not listen before that.
+2. Under "AI that answers", press "Sign in to Codex" or "Sign in to Claude" if it is signed out, and finish in the browser within 5 minutes. "Get Codex" or "Get Claude Code" shows when the command line tool is missing.
+3. For questions about the screen, press "Allow Screen Recording", then restart Robin. For clicking and typing, press "Allow Accessibility".
+
 `Robin --audio-file <wav>` feeds a recording at real-time pace instead of the microphone. `scripts/exit-test-report.py` summarises the audit log at `~/Library/Application Support/Robin/audit.jsonl`, which holds actions and timings, never what was said. `scripts/test-swift.sh` runs the Swift app's logic tests. `Robin --settings <status|general|privacy> --settings-fixture <file.json>` opens the settings window on a made-up state and does nothing else. With `--settings-shot <file.png>` it draws the window into a picture instead and quits. `--settings-size 620x720` and `--appearance light` or `dark` go with it.
 
 ## Settings
@@ -66,7 +74,7 @@ Not yet tested: the live microphone (permission prompt, device changes, real voi
 
 ## Look: ask about the screen
 
-Say "Robin, where is the search box?", "Robin, show me the merge button", "Robin, point to Wi-Fi", "Robin, what's this?" or "Robin, how do I make a new note?". Robin captures the display your pointer is on, asks Claude, circles the answer on screen in crimson ink and shows a one or two sentence answer under the presence mark. It also reads: "Robin, read the last message", "Robin, summarize this email", "Robin, who messaged me?" (up to four sentences, with the part it read boxed). Anything else said to Robin that is not a command goes to Look too. Right after Robin acted (8 s), a pointing question or "read the…", "summarize…" works without "Robin", and after it answers you are in a conversation for 20 s: ask the next question without "Robin". The ink fades after 8 s and the text after 8 to 40 s, by its length. "Robin, clear" or Esc removes them sooner. Esc is only taken while ink is showing.
+Say "Robin, where is the search box?", "Robin, show me the merge button", "Robin, point to Wi-Fi", "Robin, what's this?" or "Robin, how do I make a new note?". Robin captures the display your pointer is on, asks the model, circles the answer on screen in crimson ink and shows a one or two sentence answer under the presence mark. The text grows on the card while it arrives, and Esc on it ends the question. It also reads: "Robin, read the last message", "Robin, summarize this email", "Robin, who messaged me?" (up to four sentences, with the part it read boxed). Anything else said to Robin that is not a command goes to Look too. Right after Robin acted (8 s), a pointing question or "read the…", "summarize…" works without "Robin", and after it answers you are in a conversation for 20 s: ask the next question without "Robin". The ink fades after 8 s and the text after 8 to 40 s, by its length. "Robin, clear" or Esc removes them sooner. Esc is only taken while ink is showing.
 
 - **Permissions.** Nothing is asked at launch. Press "Allow Screen Recording" in Settings, Status. macOS applies the grant only after a restart: say "Robin, restart" or use "Restart Robin" in the menu. Until then a question shows a card saying so, never an answer about the wallpaper. With Accessibility allowed, marks snap to the exact button under them.
 - **Model.** By default OpenAI `gpt-6.1-terra` through one warm Codex app-server on your ChatGPT sign-in, never an API key (`ROBIN_CODEX_MODEL`, `ROBIN_CODEX_EFFORT`; see [docs/BRAINS.md](docs/BRAINS.md)). Two spare threads wait for questions (`ROBIN_LOOK_SPARES`), and one warmed session waits for the next drawing (`ROBIN_DIAGRAM_SPARE=0` turns it off). With `ROBIN_BRAIN=claude`, or when Codex is missing or signed out, Claude Code (`claude -p`) on your Claude subscription answers instead: default `haiku`, `ROBIN_LOOK_MODEL=sonnet` changes it, two warmed processes of about 150 MB each. The table below measured the Claude models.
@@ -159,7 +167,7 @@ Privacy: the picture stays in memory, at most 600 characters, and is cleared whe
 
 ### Notification summary (P5)
 
-Turn on "Notification summaries" in Settings, Privacy (off by default). When a banner appears (Mail, Slack, Teams or any app), Robin reads it through Accessibility, batches what came in over the next minute, and asks Claude what needs you. If something does, one card shows the headline and up to three lines like "Dana: slides for the board → send her the slides". Say "do it" or "reply to her" right after and Robin starts that as a task, with any send still waiting for your OK. "Robin, what did I miss?" always answers, also with "Nothing needs you".
+Turn on "Notification summaries" in Settings, Privacy (off by default). When a banner appears (Mail, Slack, Teams or any app), Robin reads it through Accessibility, batches what came in over the next minute, and asks the model what needs you. If something does, one card shows the headline and up to three lines like "Dana: slides for the board → send her the slides". Say "do it" or "reply to her" right after and Robin starts that as a task, with any send still waiting for your OK. "Robin, what did I miss?" always answers, also with "Nothing needs you".
 
 Privacy: notifications stay in memory for 24 hours and are never written to disk, the memory database, logs or the audit file, which records counts per app and per priority. Apps in `## Ignore apps` are dropped on arrival. Limits: at most one unasked summary every 10 minutes, none in quiet hours or while a task or another card is up. Verified: the banner reader on macOS 27 with a real banner. Not yet tested end to end with real Mail, Slack or Teams banners. Details: [docs/HANDS.md](docs/HANDS.md) section 4.2.
 

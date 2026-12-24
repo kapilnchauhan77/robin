@@ -55,5 +55,8 @@ extension Tests {
         answer = { _ in .success(NSAppleEventDescriptor(string: "sent")) }
         check(send(id)?.ok == true && send(id)?.ok == false && sends == 5, "sent once after the user allowed it")
         check(send(9999)?.error == "that draft was not composed by Robin in this run", "a draft of someone else")
+        // Mail was quit and gives the number of a sent draft to a new one.
+        composed = Int32(id) - 1
+        check(draft() == id && send(id)?.ok == true && sends == 6, "a new draft with an old number goes out")
     }
 }

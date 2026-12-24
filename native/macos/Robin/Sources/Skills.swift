@@ -108,6 +108,8 @@ enum Skills {
             case .success(let d):
                 let id = Int(d.int32Value)
                 composed.insert(id)
+                // Mail counts from the start again after it was quit: this is another draft.
+                handedOver.remove(id)
                 done(true, nil, ["id": id])
             }
         }

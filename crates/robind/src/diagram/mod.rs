@@ -3720,7 +3720,7 @@ mod tests {
         c.st.as_mut().expect("the talk still waits for the session").page_check_at = None;
         for _ in 0..3 {
             let due = c.deadline().unwrap();
-            assert!(due > now_ms() + STOP_FINISH_MS / 2.0, "it wakes up in {} ms", due - now_ms());
+            assert!(due > now_ms() + 1000.0, "it wakes up in {} ms", due - now_ms());
             c.tick().await;
         }
     }

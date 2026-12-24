@@ -163,19 +163,26 @@ fn words_risky(text: &str) -> bool {
     has(RISK_WORDS) || has(&["confirm"]) && has(NOUN_VERBS) || RISK_PHRASES.iter().any(|p| padded.contains(&format!(" {p} ")))
 }
 
-/// A label or question that comments, merges or books: the word starts it ("Book now", not "Book reviews") or ends it
-/// ("Squash and merge", "Add comment"; "Review and book", not "The Jungle Book").
+/// "Sign in" and "Share price": they only open an account's page or name a thing. "Sign out" is in `RISK_PHRASES`.
+fn opens_only(word: &str, next: Option<&&str>) -> bool {
+    matches!((word, next), ("sign", Some(&("in" | "up" | "on" | "language"))) | ("share", Some(&("price" | "prices" | "options" | "settings"))))
+}
+
+/// A label or question that comments, merges or books: the word starts it ("Book now", not "Book reviews"), follows "and"
+/// ("Save & share with Dana") or ends it ("Squash and merge", "Add comment"; not "The Jungle Book").
 fn noun_or_verb(text: &str) -> bool {
-    let n = risk_text(text);
+    let n = risk_text(&plain(text).replace(['&', '/'], " and ").replace(" + ", " and "));
     let w: Vec<&str> = n.split_whitespace().collect();
+    let verb = |i: usize| (i == 0 || w[i - 1] == "and") && NOUN_VERBS.contains(&w[i]) && !opens_only(w[i], w.get(i + 1)) && w.get(i + 1).is_none_or(|next| !NOUN_NEXT.contains(next));
+    if (0..w.len()).any(verb) {
+        return true;
+    }
     match w[..] {
-        [] => false,
-        [one] => NOUN_VERBS.contains(&one),
-        // They only open an account's page. "Dollar sign" and "market share" are nouns.
-        ["sign", "in" | "up" | "on" | "language", ..] | ["share", "price" | "prices" | "options" | "settings", ..] => false,
-        [first, next, ..] if NOUN_VERBS.contains(&first) && !NOUN_NEXT.contains(&next) => true,
-        [.., before, "book" | "sign" | "share"] => matches!(before, "to" | "and"),
+        // "Sign in to comment". "Dollar sign" and "market share" are nouns.
+        [first, next, ..] if opens_only(first, Some(&next)) => false,
+        [.., before, "book" | "sign" | "share"] => before == "to",
         [.., last] => NOUN_VERBS.contains(&last),
+        [] => false,
     }
 }
 
@@ -187,7 +194,7 @@ fn inflected(n: &str) -> Option<&'static str> {
 
 /// As `words_risky`, for the other languages. `question`: a title or text that a confirm button answers.
 fn foreign_risky(text: &str, question: bool) -> bool {
-    matches!(said(text, question), Some(Said::Risk(_) | Said::Mixed))
+    matches!(said(text, question), Some(Said::Risk(_) | Said::Mixed | Said::Final))
 }
 
 /// As `words_risky`, for the label of a control (never a window title).
@@ -236,7 +243,7 @@ pub fn press_class(t: &Target, window: &str) -> Option<&'static str> {
         return None;
     }
     let from = if label_risky(t.label) {
-        t.label
+        return class_of(t.label, false);
     } else if posts_reply(t) {
         return Some("send");
     } else if confirm_label(t.label) && title_risky(window) {
@@ -246,7 +253,7 @@ pub fn press_class(t: &Target, window: &str) -> Option<&'static str> {
     } else {
         return None;
     };
-    class_of(from)
+    class_of(from, true)
 }
 
 /// The class of keys that send or delete when pressed in `focused`.
@@ -257,9 +264,11 @@ pub fn key_class(keys: &str, focused: Option<Target>) -> Option<&'static str> {
     risky_keys(keys).then_some("send")
 }
 
-fn class_of(text: &str) -> Option<&'static str> {
+/// `question` as in `foreign_risky`.
+fn class_of(text: &str, question: bool) -> Option<&'static str> {
     // First: "Post löschen" deletes.
-    if let Some(Said::Risk(class)) = said(text, true) {
+    let foreign = said(text, question);
+    if let Some(Said::Risk(class)) = foreign {
         return Some(class);
     }
     let n = risk_text(text);
@@ -283,7 +292,10 @@ fn class_of(text: &str) -> Option<&'static str> {
     if padded.contains(" accept invitation ") {
         return Some("send");
     }
-    inflected(&n).and_then(class_of).or_else(|| n.split_whitespace().any(|w| matches!(w, "share" | "sign")).then_some("send"))
+    let w: Vec<&str> = n.split_whitespace().collect();
+    let shares = |i: usize| w[i] == "share" || w[i] == "sign" && !matches!(w.get(i + 1), Some(&("in" | "up" | "on" | "out")));
+    let verb = inflected(&n).and_then(|verb| class_of(verb, false)).or_else(|| (0..w.len()).any(shares).then_some("send"));
+    verb.or((foreign == Some(Said::Final)).then_some("delete"))
 }
 
 /// L17: a search field or an address bar. Typing there and pressing Return needs no OK.

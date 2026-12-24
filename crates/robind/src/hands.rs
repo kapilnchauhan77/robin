@@ -3658,7 +3658,7 @@ mod tests {
 
     #[test]
     fn a_never_send_rule_refuses_the_button_in_another_language() {
-        for (label, refused) in [("Senden", true), ("送信", true), ("Abbrechen", false)] {
+        for (label, refused) in [("Senden", true), ("送信", true), ("Definitief indienen", true), ("Abbrechen", false)] {
             let mut h = hands();
             h.set_context(Arc::new(Rules::parse("## Never\n- send\n")), Arc::default());
             let o = h.on_hook(0.0, &Hook::Start { utt: 1, goal: "press the button".into(), speech_end: None, trust: Default::default() });

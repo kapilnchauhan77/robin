@@ -28,6 +28,10 @@ struct AppTests {
         await silentRecogniserDoesNotKeepRobinWaiting()
         await aFailedRecogniserLosesNoWord()
         await anOrderThatIsTooOldIsNotSentInPart()
+        await anOrderSentJustBeforeAFailureIsNotHeardAgain()
+        await aSecondFailureLosesNoWord()
+        await onlyTheOpenOrderHasToBeInTheKeptAudio()
+        await anOrderHeardAgainWithoutTheNameIsNotSentInPart()
         await anOrderAfterAPauseIsWhole()
         await lateFinalIsNotASecondOrder()
         await speakerGoingOnDoesNotHoldTheOrder()
@@ -436,6 +440,125 @@ struct AppTests {
         e.took(20, by: last)
         for _ in 0..<20 { try? await Task.sleep(for: .milliseconds(100)); hear(e, 0, at: nowMs()) }
         check(told == 2, "nor is one that the next recogniser did not hear passed over (\(told))")
+    }
+
+    private static func finals(_ w: Wire) -> [String?] {
+        w.transcripts.filter { $0["final"] as? Bool == true }.map { $0["text"] as? String }
+    }
+
+    /// An Ears whose recogniser has worked through `kept` pieces of 100 ms, numbered from 1. `said`: Robin says the order
+    /// was not heard.
+    private static func running(kept: Int, said: @escaping () -> Void = {}) async -> (Wire, Ears) {
+        let w = await Wire()
+        w.daemon.onNotHeard = said
+        let e = Ears(daemon: w.daemon, audioFile: nil)
+        let n = e.keepAudio()
+        for i in 0..<kept { hear(e, 0.2, at: nowMs()); e.yield(piece(Int16(i + 1))) }
+        e.release(to: AsyncStream<AnalyzerInput>.makeStream().1)
+        if kept > 0 { e.took(Double(kept) / 10, by: n) }
+        return (w, e)
+    }
+
+    /// What the next recogniser gets, and its number.
+    private static func next(_ e: Ears) async -> (audio: [Int], n: Int) {
+        let n = e.keepAudio(goOn: true)
+        let (stream, cont) = AsyncStream<AnalyzerInput>.makeStream()
+        e.release(to: cont)
+        return (await levels(stream, cont), n)
+    }
+
+    /// The finalise that ends the order also ends the recogniser: no audio comes between the two.
+    static func anOrderSentJustBeforeAFailureIsNotHeardAgain() async {
+        let (w, e) = await running(kept: 0)
+        for i in 1...20 { e.yield(piece(Int16(i))) }
+        let order: [Ears.Part] = [("Robin open Mail", 0.2, 1.2)]
+        e.forceFinal = { e.handle("Robin open Mail", final: true, parts: order) }
+        hear(e, 0.2, at: nowMs())
+        e.handle("Robin open Mail", final: false, parts: order)
+        for _ in 0..<6 { try? await Task.sleep(for: .milliseconds(100)); hear(e, 0, at: nowMs()) }
+        e.recogniserFailed()
+        check(finals(w) == ["Robin open Mail"], "the order is sent before the recogniser fails (\(finals(w)))")
+        let again = await next(e).audio
+        check(again == [19, 20], "the next recogniser does not hear it, so it does not run twice (\(again))")
+    }
+
+    static func aSecondFailureLosesNoWord() async {
+        let (_, e) = await running(kept: 0)
+        for i in 1...20 { e.yield(piece(Int16(i))) }
+        e.handle("Robin open", final: false, parts: [("Robin open", 0.2, 1.2)])
+        e.recogniserFailed()
+        _ = await next(e)
+        for i in 21...25 { e.yield(piece(Int16(i))) }
+        e.recogniserFailed()                                // before it heard any word
+        let again = await next(e).audio
+        check(again == Array(1...25), "the third recogniser hears the whole order too (\(again))")
+    }
+
+    static func onlyTheOpenOrderHasToBeInTheKeptAudio() async {
+        nonisolated(unsafe) var told = 0
+        // Two orders in one result: the first is sent, the second is open.
+        var (w, e) = await running(kept: 45) { told += 1 }
+        let two: [Ears.Part] = [("Robin, open ", 0.2, 1.5), ("Notes ", 1.5, 1.9), ("Robin, open ", 2.7, 3.7), ("Calc", 3.7, 4.4)]
+        e.handle(two.map(\.text).joined(), final: true, parts: two)
+        e.recogniserFailed()
+        var again = await next(e).audio
+        try? await Task.sleep(for: .milliseconds(50))
+        check(finals(w) == ["Robin, open Notes"] && told == 0 && (20...27).contains(again.first ?? 0) && again.last == 45,
+              "the open order is heard again, and the user is not asked to repeat it (told \(told), \(again.count) pieces)")
+
+        // 16 s of talk without a pause before the order.
+        (w, e) = await running(kept: 0) { told += 1 }
+        for i in 1...180 { e.yield(piece(Int16(i))) }
+        let talk: [Ears.Part] = [("So we went home.", 0.5, 16.0)]
+        e.handle("So we went home.", final: true, parts: talk)
+        e.handle("Robin, open Mail", final: false, parts: [("Robin, open Mail", 16.5, 17.8)])
+        e.recogniserFailed()
+        again = await next(e).audio
+        try? await Task.sleep(for: .milliseconds(50))
+        check(told == 0 && again == Array(31...180), "an order after long talk is heard again (told \(told), \(again.count) pieces)")
+    }
+
+    /// "Robin, open" was heard when the recogniser failed. The next one makes something else of the same audio.
+    static func anOrderHeardAgainWithoutTheNameIsNotSentInPart() async {
+        let talk: [Ears.Part] = [("Yes, sure", 0.2, 0.9)]
+        for (what, before, results, sent, tells) in [
+            ("without the name", false, [[("open Mail", 2.4, 3.2)]], [""], 1),
+            ("without the name, after other talk", true, [talk, [("open Mail", 2.4, 3.2)]], ["Yes, sure", ""], 1),
+            ("not at all, after other talk", true, [talk], ["Yes, sure", ""], 1),
+            ("whole, after other talk", true, [talk, [("Robin, open Mail", 2.1, 3.2)]], ["Yes, sure", "Robin, open Mail"], 0),
+        ] as [(String, Bool, [[Ears.Part]], [String], Int)] {
+            nonisolated(unsafe) var told = 0
+            let (w, e) = await running(kept: 0) { told += 1 }
+            for _ in 0..<40 { e.yield(piece(1)) }
+            hear(e, 0.2, at: nowMs())
+            if before { e.handle("Yes, sure.", final: true, parts: [("Yes, sure.", 0.2, 0.9)]) }
+            e.handle("Robin, open", final: false, parts: [("Robin, open", 2.1, 2.8)])
+            e.recogniserFailed()
+            let n = await next(e).n
+            e.forceFinal = {}
+            for r in results { e.handle(r.map(\.text).joined(), final: true, parts: r) }
+            e.took(4, by: n)
+            for _ in 0..<20 { try? await Task.sleep(for: .milliseconds(100)); hear(e, 0, at: nowMs()) }
+            check(finals(w) == sent && told == tells, "an order heard again \(what): sent \(finals(w)), told \(told)")
+        }
+
+        // robind opened Mail on the pause, before the failure.
+        nonisolated(unsafe) var told = 0, came = 0
+        let (w, e) = await running(kept: 0) { told += 1 }
+        w.daemon.onMessage = { _ in came += 1 }
+        for _ in 0..<20 { e.yield(piece(1)) }
+        hear(e, 0.2, at: nowMs())
+        e.handle("Robin, open Mail", final: false, parts: [("Robin, open Mail", 0.2, 1.2)])
+        for _ in 0..<50 where w.transcripts.isEmpty { try? await Task.sleep(for: .milliseconds(20)) }
+        w.send(["type": "action", "id": "a1", "kind": "open_app"])
+        for _ in 0..<50 where came == 0 { try? await Task.sleep(for: .milliseconds(20)) }
+        e.recogniserFailed()
+        let n = await next(e).n
+        e.forceFinal = {}
+        e.handle("open Mail", final: true, parts: [("open Mail", 0.5, 1.2)])
+        e.took(2, by: n)
+        for _ in 0..<20 { try? await Task.sleep(for: .milliseconds(100)); hear(e, 0, at: nowMs()) }
+        check(came == 1 && finals(w).count == 1 && told == 0, "an order that ran already is not asked for again (told \(told))")
     }
 
     /// Paused and resumed while kept audio is queued.

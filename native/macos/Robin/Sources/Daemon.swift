@@ -42,6 +42,7 @@ final class Daemon: @unchecked Sendable {
     private var utteranceAt = 0.0             // ms: its first message was sent
     private var answeredAt = 0.0              // ms: the last message that can be an answer came
     private var unansweredAt: Double?         // ms: an order was written, and nothing came since its first message
+    private var actedAt = 0.0                 // ms: robind opened or quit something
     static let unansweredMaxMs = 20_000.0     // one older than this was ignored, not lost
     private var spawned = false               // this app starts robind (not --no-daemon)
     private var failures = 0                  // robind starts in a row that ended within 10 s (guarded by lock)
@@ -267,6 +268,7 @@ final class Daemon: @unchecked Sendable {
             if len > 1_048_576 { return }
             guard let body = len == 0 ? Data() : readExact(s, len) else { return }
             if let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] {
+                if obj["type"] as? String == "action" { lock.withLock { actedAt = nowMs() } }
                 if Daemon.answers(obj) { lock.withLock { answeredAt = nowMs(); unansweredAt = nil } }
                 let box = MessageBox(obj)
                 DispatchQueue.main.async { self.onMessage?(box.value) }
@@ -295,6 +297,9 @@ final class Daemon: @unchecked Sendable {
     var voiceInRoom: Bool { lock.lock(); defer { lock.unlock() }; return nowMs() < speakingUntil - 1000 }
 
     var connected: Bool { lock.withLock { fd >= 0 } }
+
+    /// robind ran the order of this utterance, which it does on a pause for something to open.
+    func acted(on u: Int) -> Bool { lock.withLock { utterance == u && actedAt >= utteranceAt } }
 
     /// Tells the user to say it again.
     func notHeard() { DispatchQueue.main.async { self.onNotHeard?() } }

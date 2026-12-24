@@ -242,9 +242,7 @@ final class Ears: @unchecked Sendable {
     private var recent: [AVAudioPCMBuffer] = []
     private var recentFrom = 0.0
     private var openFrom = 0.0
-    /// When the first word of the open utterance starts. nil: no word yet.
-    private var openStart: Double?
-    /// An order was open when the recogniser failed, and starts here in the kept audio.
+    /// An order was open when the recogniser failed, and starts here in the kept audio. nil once it is sent, or lost.
     private var orderAt: Double?
     /// The time given for a word can be this much early.
     private static let wordSlackS = 0.3
@@ -260,11 +258,14 @@ final class Ears: @unchecked Sendable {
     private var keptSince = 0.0
     /// Words of a result, with their time in the audio (seconds).
     typealias Part = (text: String, start: Double, end: Double)
+    /// The words of `committed` and of `volatileText`.
+    private var committedParts: [Part] = []
+    private var volatileParts: [Part] = []
     /// When the last word of `committed` ended.
     private var committedEnd = 0.0
-    /// Orders of the kept audio with quiet after them, when they ended, and the same in seconds of the audio. Sent once the
-    /// queue is empty.
-    private var ended: [(text: String, at: Double, to: Double)] = []
+    /// Orders of the kept audio with quiet after them: when they ended, the same in seconds of the audio, and where the
+    /// order to Robin in the text starts. Sent once the queue is empty.
+    private var ended: [(text: String, at: Double, to: Double, order: Double?)] = []
     private var givenAt = 0.0
     /// Counts recognisers: a late report of an old one is ignored.
     private var recogniser = 0
@@ -342,7 +343,7 @@ final class Ears: @unchecked Sendable {
     /// The next recogniser does not hear again what came before. Under the lock.
     private func forgetAudio() {
         recent = []; recentFrom = given; openFrom = given
-        openStart = nil; orderAt = nil
+        committedParts = []; volatileParts = []; orderAt = nil
     }
 
     /// Results until this finalise returns are from before the pause. Under the lock.
@@ -540,9 +541,11 @@ final class Ears: @unchecked Sendable {
         inputCont?.finish(); inputCont = nil
         var order: Double?
         if held == nil {
-            if orderAt != nil || Ears.toRobin(Ears.join(committed, volatileText)) != nil || ended.contains(where: { Ears.toRobin($0.text) != nil }) {
-                order = (openStart ?? orderAt ?? openFrom) - recentFrom
-            }
+            // An utterance can have ended since the last audio came: the next recogniser must not hear it, or it is sent twice.
+            trimRecent()
+            let heard = ended.compactMap(\.order).first ?? Ears.orderStart(committedParts + volatileParts)
+            if let at = [orderAt, heard].compactMap({ $0 }).min() { order = at - recentFrom }
+            else if Ears.toRobin(Ears.join(committed, volatileText)) != nil { order = openFrom - recentFrom }
             held = recent; heldFrom = recentFrom; heldDropped = 0
         }
         given -= heldFrom; heldFrom = 0; behind = true
@@ -559,9 +562,21 @@ final class Ears: @unchecked Sendable {
         log("open order lost")
         held = []; given = heldFrom
         forgetAudio()
+        if !daemon.acted(on: utterance) { daemon.notHeard() }
         utterance += 1; lastText = ""; sentEnd = nil
         keptUtterance = utterance; keptSince = nowMs()
+    }
+
+    /// `text` as it may be sent after a recogniser failed in the middle of an order. The next one can hear that order
+    /// without "Robin", or not at all. robind would run some of those (it has the name from before) and stay silent on the
+    /// others, so nothing is sent and the user is told, unless robind ran the order on a pause already. `to`: where the
+    /// text ends in the audio. Before the order it is other talk. Under the lock.
+    private func wholeOrder(_ text: String, to: Double?) -> String {
+        guard let at = orderAt, Ears.toRobin(text) != nil || to ?? .infinity > at + Ears.wordSlackS else { return text }
+        orderAt = nil
+        if Ears.toRobin(text) != nil || daemon.acted(on: utterance) { return text }
         daemon.notHeard()
+        return ""
     }
 
     /// Opens the microphone (or starts the test file). After a restart of the recogniser it is open already.
@@ -579,7 +594,7 @@ final class Ears: @unchecked Sendable {
 
     /// The analysis runs: it gets the kept audio first. Under the lock.
     func release(to cont: AsyncStream<AnalyzerInput>.Continuation) {
-        recent = held ?? []; recentFrom = heldFrom
+        recent = held ?? []; recentFrom = heldFrom; openFrom = heldFrom
         for b in recent { cont.yield(AnalyzerInput(buffer: b)) }
         log("recogniser started, \(Int((given - heldFrom) * 1000)) ms of audio kept, \(heldDropped) pieces dropped")
         held = nil; inputCont = cont; dropUntil = 0
@@ -700,13 +715,14 @@ final class Ears: @unchecked Sendable {
 
     /// In kept audio nothing is finalised, so two orders with quiet between them would come as one, which robind cannot
     /// run. The audio time of the words shows that quiet: what is before it goes to `ended`. Returns the words of this
-    /// result that are not in `ended`. Inside a result the times of words can be off by a second ("Robin … open Notes"
-    /// can put "open" before the quiet), so there only the wake word starts something new. Under the lock.
-    private func endEarlier(_ parts: [Part], final: Bool) -> String {
-        var t = "", at = committedEnd, first = true
+    /// result that are not in `ended`, as text and one by one. Inside a result the times of words can be off by a second
+    /// ("Robin … open Notes" can put "open" before the quiet), so there only the wake word starts something new. Under the
+    /// lock.
+    private func endEarlier(_ parts: [Part], final: Bool) -> (String, [Part]) {
+        var t = "", rest: [Part] = [], at = committedEnd, first = true
         for p in parts {
             guard Ears.hasWords(p.text) else {
-                if !committed.isEmpty || !t.isEmpty { t += p.text }     // else its text is in `ended`
+                if !committed.isEmpty || !t.isEmpty { t += p.text; rest.append(p) }     // else its text is in `ended`
                 continue
             }
             // A "?" that was the whole result before this one is not reported again.
@@ -714,43 +730,43 @@ final class Ears: @unchecked Sendable {
             let before = Ears.join(committed, t.trimmingCharacters(in: .whitespacesAndNewlines) + mark)
             if first || (final && Ears.startsWithWake(p.text)), !before.isEmpty, !Ears.isWakeOnly(before),
                (p.start - at) * 1000 >= finalizeMs(before) {
-                ended.append((before, givenAt - (given - at) * 1000, at))
-                committed = ""; volatileText = ""; t = ""
+                ended.append((before, givenAt - (given - at) * 1000, at, Ears.orderStart(committedParts + rest)))
+                committed = ""; volatileText = ""; t = ""; committedParts = []; rest = []
             }
             first = false
-            t += p.text; at = p.end
+            t += p.text; rest.append(p); at = p.end
         }
-        return t.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (t.trimmingCharacters(in: .whitespacesAndNewlines), rest)
     }
 
     /// Under the lock.
     private func sendEnded() {
         if ended.isEmpty { return }
-        for e in ended { sendFinal(e.text, end: e.at, heard: nowMs(), to: e.to + 0.2) }
+        for e in ended { sendFinal(wholeOrder(e.text, to: e.to), end: e.at, heard: nowMs(), to: e.to + 0.2) }
         ended = []; finalizing = false
         keptUtterance = utterance
     }
 
     func handle(_ text: String, final: Bool, parts: [Part] = []) {
         let heard = nowMs()
-        var t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var t = text.trimmingCharacters(in: .whitespacesAndNewlines), words = parts
         let quiet = tracker.speechEndMs
         lock.lock(); defer { lock.unlock() }
         if paused || heard < dropUntil { return }
         let end = utterance == keptUtterance ? nil : quiet
         if !t.isEmpty { results += 1 }
         if utterance == keptUtterance && !t.isEmpty && !parts.isEmpty {
-            t = endEarlier(parts, final: final)
+            (t, words) = endEarlier(parts, final: final)
             if !behind { sendEnded() }
         }
         // Its text was sent: alone it is no utterance.
         if committed.isEmpty && !Ears.hasWords(t) { t = "" }
-        if openStart == nil && !t.isEmpty { openStart = parts.first { Ears.hasWords($0.text) }?.start }
         if traceText { log("trace result u=\(utterance) final=\(final) end=\(end.map { String(Int($0)) } ?? "-") heard=\(Int(heard)) text=\(t)") }
         if final {
             committed = Ears.join(committed, t)
             committedEnd = parts.last { Ears.hasWords($0.text) }?.end ?? committedEnd
-            volatileText = ""
+            committedParts += words
+            volatileText = ""; volatileParts = []
             // A forced finalise closes the utterance when it returns (right after its results). A final the
             // recogniser made on its own closes it only if the speaker has been quiet long enough already.
             if !finalizing, let e = end, heard - e >= finalizeMs(committed) {
@@ -762,7 +778,7 @@ final class Ears: @unchecked Sendable {
                 if !finalizing { closeIfNothingNew(utterance, results, after: max(1500, finalizeMs(committed))) }
             }
         } else {
-            volatileText = t
+            volatileText = t; volatileParts = words
             volatileStart = parts.first { Ears.hasWords($0.text) }?.start ?? 0
             sendPartial(Ears.join(committed, t), end: end, heard: heard)
         }
@@ -794,19 +810,20 @@ final class Ears: @unchecked Sendable {
     /// `finalized`: the audio time that a finalise covered. A not-final result that came after the finalise's own results
     /// is new speech, and the recogniser reports it again in the next utterance, so it is left out.
     private func close(end: Double?, heard: Double, finalized: Double? = nil) {
-        let full = finalized != nil && !committed.isEmpty ? committed : Ears.join(committed, volatileText)
-        committed = ""; volatileText = ""; finalizing = false
+        let alone = finalized != nil && !committed.isEmpty
+        let full = alone ? committed : Ears.join(committed, volatileText)
+        let last = (alone ? committedParts : committedParts + volatileParts).last { Ears.hasWords($0.text) }?.end
+        committed = ""; volatileText = ""; committedParts = []; volatileParts = []; finalizing = false
         if full.isEmpty && lastText.isEmpty { return }
-        // This recogniser heard nothing of the order that was open when the one before it failed.
-        if full.isEmpty && orderAt != nil { daemon.notHeard() }
-        sendFinal(full, end: end, heard: heard, to: finalized ?? given - 0.2)
+        sendFinal(wholeOrder(full, to: last), end: end, heard: heard, to: finalized ?? given - 0.2)
     }
 
     /// `to`: the audio time up to which everything is sent. Under the lock.
     private func sendFinal(_ full: String, end: Double?, heard: Double, to: Double) {
         let u = utterance
-        utterance += 1; lastText = ""; sentEnd = end
-        openFrom = max(openFrom, to); openStart = nil; orderAt = nil
+        // With an order still to come, the quiet has to end the next one too, or nobody hears that it was lost.
+        utterance += 1; lastText = orderAt == nil ? "" : lastText; sentEnd = end
+        openFrom = max(openFrom, to)
         if let s = Ears.toRobin(full) { DispatchQueue.main.async { self.onHeard?(s) } }
         if traceText { log("trace u=\(u) final=true end=\(end.map { String(Int($0)) } ?? "-") heard=\(Int(heard)) text=\(full)") }
         log("transcript u=\(u) words=\(wordCount(full)) final=true")
@@ -817,6 +834,15 @@ final class Ears: @unchecked Sendable {
     /// The text from the first sentence that begins with the wake word: "Okay. Robin, quit Mail." gives "Robin, quit Mail."
     static func toRobin(_ text: String) -> String? {
         text.range(of: #"(?is)(?:^|(?<=[.?!]\s))(?:(?:hey|ok|okay),?\s+)?rob[iy]n\b.*"#, options: .regularExpression).map { String(text[$0]) }
+    }
+
+    /// When the order that `toRobin` finds in these words starts. nil: none.
+    static func orderStart(_ parts: [Part]) -> Double? {
+        func order(from i: Int) -> String? {
+            toRobin(parts[i...].map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }.joined(separator: " "))
+        }
+        guard let whole = order(from: 0) else { return nil }
+        return parts.indices.last { order(from: $0) == whole }.map { parts[$0].start }
     }
 
     /// The sound level of the audio that goes to the recogniser.
@@ -877,8 +903,16 @@ final class Ears: @unchecked Sendable {
                      "t_speech_end": end, "t_heard": nowMs()])
     }
 
+    private func seconds(_ b: AVAudioPCMBuffer) -> Double { Double(b.frameLength) / b.format.sampleRate }
+
+    /// Under the lock.
+    private func trimRecent() {
+        while let old = recent.first, recentFrom + seconds(old) <= openFrom || given - recentFrom > Ears.heldMaxS {
+            recentFrom += seconds(old); recent.removeFirst()
+        }
+    }
+
     func yield(_ buf: AVAudioPCMBuffer) {
-        func seconds(_ b: AVAudioPCMBuffer) -> Double { Double(b.frameLength) / b.format.sampleRate }
         lock.lock(); defer { lock.unlock() }
         given += seconds(buf); givenAt = nowMs()
         // The text of kept audio is sent seconds later, when robind cannot tell any more that it was Robin's own voice.
@@ -891,9 +925,7 @@ final class Ears: @unchecked Sendable {
         if held == nil {
             inputCont?.yield(AnalyzerInput(buffer: buf))
             recent.append(keep)
-            while let old = recent.first, recentFrom + seconds(old) <= openFrom || given - recentFrom > Ears.heldMaxS {
-                recentFrom += seconds(old); recent.removeFirst()
-            }
+            trimRecent()
             return
         }
         held?.append(keep)

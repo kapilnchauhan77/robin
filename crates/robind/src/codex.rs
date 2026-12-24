@@ -215,11 +215,14 @@ pub fn launcher(bin: PathBuf, home: PathBuf) -> Launch {
     Arc::new(move || {
         link_auth(&home.join("auth.json"), &user_auth())?;
         let user_home = std::env::var("HOME").unwrap_or_default();
-        let mut cmd = Command::new(&bin);
+        // Codex may be in another folder by now: the user removed this copy and installed it another way.
+        let moved = if bin.is_file() { None } else { Some(find_codex().ok_or("codex_missing")?) };
+        let bin = moved.as_ref().unwrap_or(&bin);
+        let mut cmd = Command::new(bin);
         cmd.arg("app-server")
             .env_clear()
             .env("HOME", &user_home)
-            .env("PATH", codex_path(&bin))
+            .env("PATH", codex_path(bin))
             .env("CODEX_HOME", &home)
             .env("LANG", std::env::var("LANG").unwrap_or_else(|_| "en_US.UTF-8".into()))
             .env("TMPDIR", std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into()))

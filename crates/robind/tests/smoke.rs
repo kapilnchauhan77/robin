@@ -637,6 +637,102 @@ fn an_ai_installed_while_robin_runs_answers_without_a_restart() {
     assert_eq!(answers(&m), ("codex".into(), true), "the picked one takes over");
 }
 
+/// The file `name` once it is there and `want` holds for it.
+fn file_when(path: &Path, want: impl Fn(&str) -> bool) -> String {
+    let until = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < until {
+        if let Some(t) = std::fs::read_to_string(path).ok().filter(|t| want(t)) {
+            return t;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("{path:?}: {:?}", std::fs::read_to_string(path));
+}
+
+#[test]
+fn codex_moved_to_another_folder_while_robin_runs_starts_from_there() {
+    let dir = temp_dir();
+    std::fs::create_dir(dir.join(".codex")).unwrap();
+    std::fs::write(dir.join(".codex/auth.json"), "new").unwrap();
+    // The app-server says its process id and where it is.
+    let script = CODEX_WITH_SERVER.replace("elif args == \"app-server\":\n", "elif args == \"app-server\":\n    with open(os.path.join(os.environ[\"HOME\"], \"servers\"), \"a\") as f:\n        f.write(f\"{os.getpid()} {sys.argv[0]}\\n\")\n");
+    let folders = ["a", "b"].map(|f| dir.join(f));
+    for f in &folders {
+        std::fs::create_dir(f).unwrap();
+    }
+    install(&folders[0], "codex", &script);
+    let path = std::env::join_paths(folders.iter().cloned().chain(["/usr/bin".into(), "/bin".into()])).unwrap();
+    let child = robind(&dir).env("ROBIN_BRAIN", "codex").env_remove("ROBIN_CODEX").env_remove("CODEX_HOME").env("PATH", path).arg("--audit").arg(dir.join("audit.jsonl")).spawn().unwrap();
+    let d = Daemon { child, dir };
+    let _s = connect(&d.dir.join("r.sock"));
+    let first = file_when(&d.dir.join("servers"), |t| t.ends_with('\n'));
+    let (pid, from) = first.trim().split_once(' ').unwrap();
+    assert_eq!(Path::new(from), folders[0].join("codex"));
+
+    // The new one is there first, so that Robin never looks further, for the user's own.
+    install(&folders[1], "codex", &script);
+    std::fs::remove_file(folders[0].join("codex")).unwrap();
+    // SAFETY: the fake app-server of this test.
+    unsafe { libc::kill(pid.parse().unwrap(), libc::SIGKILL) };
+    let all = file_when(&d.dir.join("servers"), |t| t.lines().count() > 1 && t.ends_with('\n'));
+    assert!(all.lines().nth(1).unwrap().ends_with("/b/codex"), "{all}");
+}
+
+#[test]
+fn a_robind_that_was_killed_leaves_no_agent_at_work_once_the_next_one_runs() {
+    let dir = temp_dir();
+    std::fs::create_dir_all(dir.join("Robin/docs")).unwrap();
+    std::fs::write(dir.join("Robin/docs/travel-guide.md"), "Book early.\n").unwrap();
+    program(&dir.join("codex"), &FAKE_CODEX.replace("\n*) exit 9", "\nexec*) sleep 300 & echo $$ $! > \"$HOME/pids.tmp\"; mv \"$HOME/pids.tmp\" \"$HOME/pids\"; wait ;;\n*) exit 9"));
+    let run = |dir: &Path| robind(dir).env_remove("CODEX_HOME").arg("--audit").arg(dir.join("audit.jsonl")).spawn().unwrap();
+    let child = run(&dir);
+    let mut d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    send(&mut s, transcript(1, "Robin, what does the travel guide say about booking?", true, Some(now_ms() - 50.0)));
+    let kids = pids(&d.dir);
+    let notes = d.dir.join("runs");
+    assert_eq!(std::fs::read_dir(&notes).unwrap().count(), 1);
+    // As the app does with one that is slow to go. Nothing in robind runs any more.
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+    assert!(kids.len() == 2 && kids.iter().all(|k| up(*k)), "the test needs a run that robind could not end");
+
+    d.child = run(&d.dir);
+    assert!(gone(&kids), "still works in the project");
+    let _s = connect(&d.dir.join("r.sock"));
+    assert_eq!(std::fs::read_dir(&notes).unwrap().count(), 0);
+}
+
+#[test]
+fn a_sign_in_that_a_slow_check_confirms_worked() {
+    let dir = temp_dir();
+    // The check is quick until the sign-in made an account.
+    program(&dir.join("codex"), &FAKE_CODEX.replace("if [ -e \"$HOME/account\" ]; then echo", "if [ -e \"$HOME/account\" ]; then sleep 7; echo"));
+    std::fs::write(dir.join("finish"), "").unwrap();
+    let child = robind(&dir).arg("--audit").arg(dir.join("audit.jsonl")).spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    send(&mut s, serde_json::json!({"type":"ai_sign_in","id":1,"ai":"codex"}));
+    assert_eq!(done(&mut s, 1), DONE);
+}
+
+#[test]
+fn a_sign_in_that_no_check_can_judge_ends_the_old_fault() {
+    let dir = temp_dir();
+    std::fs::create_dir(dir.join(".codex")).unwrap();
+    std::fs::write(dir.join(".codex/auth.json"), "old").unwrap();
+    install(&dir, "codex", &CODEX_WITH_SERVER.replace("Logged in using ChatGPT", "Signed in with something new"));
+    let child = robind(&dir).env("ROBIN_BRAIN", "codex").env_remove("CODEX_HOME").arg("--audit").arg(dir.join("audit.jsonl")).spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    send(&mut s, serde_json::json!({"type":"settings_watch","id":1,"on":true}));
+    // The app-server found no account.
+    state_when(&mut s, "Codex is signed out", |m| codex_is(m, "signed_out"));
+    send(&mut s, serde_json::json!({"type":"ai_sign_in","id":2,"ai":"codex"}));
+    assert_eq!(done(&mut s, 2), code("unknown"));
+    state_when(&mut s, "nothing says signed out any more", |m| codex_is(m, "unknown"));
+}
+
 fn sign_in_in_terminal(dir: &Path) {
     assert!(Command::new(dir.join("codex")).arg("login").env("HOME", dir).status().unwrap().success());
 }

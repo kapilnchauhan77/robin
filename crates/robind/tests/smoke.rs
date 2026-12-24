@@ -369,6 +369,18 @@ fn card(s: &mut UnixStream, ms: u64) -> Option<(String, Instant)> {
     next(s, "card", ms).map(|m| (m["text"].as_str().unwrap().to_string(), Instant::now()))
 }
 
+/// The next card of any kind.
+fn recv_card(s: &mut UnixStream, ms: u64) -> Option<serde_json::Value> {
+    let until = Instant::now() + Duration::from_millis(ms);
+    while let Some(left) = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
+        let m = recv(s, left)?;
+        if ["card", "choice_card", "ambient_card"].iter().any(|k| m["type"] == *k) {
+            return Some(m);
+        }
+    }
+    None
+}
+
 /// "A shopping list." is on screen for 8 s.
 const ANSWER_UP: Duration = Duration::from_millis(7500);
 
@@ -389,6 +401,24 @@ fn a_card_nobody_asked_for_waits_until_the_answer_has_gone() {
     assert_eq!(text, "I can\u{2019}t follow 1 line under Quiet hours in rules.md.");
     assert!(at - shown > ANSWER_UP, "{:?}", at - shown);
     assert_eq!(card(&mut s, 3000), None, "once");
+}
+
+#[test]
+fn an_agents_card_waits_until_the_error_of_a_question_that_ran_out_of_time_was_read() {
+    let (d, mut s, _) = start();
+    send(&mut s, transcript(1, "Robin, what does this window say?", true, Some(now_ms() - 50.0)));
+    next(&mut s, "capture_screen", 5000).expect("a look");
+    // The screen never comes. An agent asks for the user meanwhile.
+    let mut hook = UnixStream::connect(d.dir.join("agents.sock")).unwrap();
+    send(&mut hook, serde_json::json!({"type":"agent_event","agent":"codex","session":"s1","cwd":"/work/api","kind":"needs_input"}));
+    let error = recv_card(&mut s, 10_000).expect("the question ends");
+    let shown = Instant::now();
+    assert_eq!((&error["type"], &error["error"]), (&"card".into(), &true.into()), "{error}");
+    let agent = recv_card(&mut s, 20_000).expect("the agent's card comes later");
+    assert_eq!(agent["text"], "Codex in api is waiting for you.");
+    let up = Duration::from_millis(error["ttl_ms"].as_u64().unwrap() - 500);
+    assert!(shown.elapsed() > up, "{:?}", shown.elapsed());
+    assert_eq!(recv_card(&mut s, 3000), None, "once");
 }
 
 #[test]

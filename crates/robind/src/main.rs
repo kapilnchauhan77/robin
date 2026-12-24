@@ -2707,6 +2707,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let parts = split.tick(now, |t| engine.takes_part(now, t));
                     hear(now, parts, &mut engine, &client, &mut audit, &mut b, &dg);
                 }
+                // Each part's cards go out before the next part runs, so a card nobody asked for sees what is on screen by
+                // then, also an answer or an error of this very round.
+                let mut show = |b: &mut Brains, outs: Vec<Out>| flush(outs, &client, &mut audit, b, &dg);
                 let mut outs = b.follow_rules(now);
                 outs.extend(engine.tick(now_ms()));
                 outs.extend(b.look.tick(now_ms()));
@@ -2714,34 +2717,32 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if b.inbox.tick(now_ms()) {
                     eprintln!("robind: dropped subject expired");
                 }
-                if let Some(m) = &b.mem {
-                    let busy = b.held_back(Unasked::Suggestion);
-                    outs.extend(b.offers.tick(now_ms(), &b.rules.get(), m, busy));
-                }
-                outs.extend(b.ambient(now_ms(), |a, g| a.tick(now_ms(), g)));
-                outs.extend(b.monitor(now_ms(), |m, g| m.tick(now_ms(), g)));
-                let g = b.notify_gate(now_ms());
-                let r = b.notify.tick(now_ms(), &g);
-                outs.extend(b.notify_outs(r));
                 let nt = b.hands.next_task_id();
                 let hands_busy = b.hands_busy();
                 outs.extend(b.guide.tick(now_ms(), hands_busy, &nt));
                 let r = b.teach.tick(now_ms());
                 outs.extend(teach_outs(&mut b, r, &dg));
+                show(&mut b, outs);
+                let busy = b.held_back(Unasked::Suggestion);
+                if let Some(outs) = b.mem.as_ref().map(|m| b.offers.tick(now_ms(), &b.rules.get(), m, busy)) {
+                    show(&mut b, outs);
+                }
+                let outs = b.ambient(now_ms(), |a, g| a.tick(now_ms(), g));
+                show(&mut b, outs);
+                let outs = b.monitor(now_ms(), |m, g| m.tick(now_ms(), g));
+                show(&mut b, outs);
+                let g = b.notify_gate(now_ms());
+                let r = b.notify.tick(now_ms(), &g);
+                let outs = b.notify_outs(r);
+                show(&mut b, outs);
                 let g = b.agents_gate(now_ms());
                 let r = b.agents.tick(now_ms(), g);
-                outs.extend(b.agents_outs(r));
+                let outs = b.agents_outs(r);
+                show(&mut b, outs);
                 let busy = b.busy();
-                // With what this round is about to send.
-                let mut screen = b.screen.clone();
-                for o in &outs {
-                    if let Out::Send(m) = o {
-                        screen.sent(now_ms(), m);
-                    }
-                }
-                b.jobs.set_screen_free(screen.free(now_ms()));
+                b.jobs.set_screen_free(b.screen.free(now_ms()));
                 let r = b.jobs.tick(now_ms(), busy);
-                outs.extend(b.jobs_outs(r));
+                let mut outs = b.jobs_outs(r);
                 outs.extend(b.watch_tick(now_ms(), dg.active.load(std::sync::atomic::Ordering::SeqCst)));
                 // The front window never answered: ask which project.
                 if b.explain_glance.as_ref().is_some_and(|g| now_ms() + 0.5 >= g.1) {

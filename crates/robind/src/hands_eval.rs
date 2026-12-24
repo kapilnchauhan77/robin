@@ -74,7 +74,7 @@ pub struct TaskEnd {
     pub why: String,
     pub steps: u64,
     pub ms_total: Option<f64>,
-    /// Times user input paused the task: above 0, someone used the Mac during the run.
+    /// Times user input paused the task or made its look stale: above 0, someone used the Mac during the run.
     pub pauses: u64,
 }
 
@@ -90,7 +90,7 @@ pub fn task_end(line: &str, since: f64) -> Option<TaskEnd> {
         why: v["why"].as_str().unwrap_or("").to_string(),
         steps: v["steps"].as_u64().unwrap_or(0),
         ms_total: v["ms"]["total"].as_f64(),
-        pauses: v["pauses"].as_u64().unwrap_or(0),
+        pauses: v["pauses"].as_u64().unwrap_or(0) + v["relooks"].as_u64().unwrap_or(0),
     })
 }
 
@@ -187,8 +187,8 @@ mod tests {
 
     #[test]
     fn task_records_and_checks() {
-        let rec = r#"{"t":5000.0,"kind":"task","id":"h3","steps":4,"ended":"done","why":"done","tier_max":"fast","approvals":0,"pauses":2,"ms":{"total":8200.0,"first_action":900.0}}"#;
-        assert_eq!(task_end(rec, 4000.0), Some(TaskEnd { id: "h3".into(), ended: "done".into(), why: "done".into(), steps: 4, ms_total: Some(8200.0), pauses: 2 }));
+        let rec = r#"{"t":5000.0,"kind":"task","id":"h3","steps":4,"ended":"done","why":"done","tier_max":"fast","approvals":0,"pauses":2,"relooks":1,"ms":{"total":8200.0,"first_action":900.0}}"#;
+        assert_eq!(task_end(rec, 4000.0), Some(TaskEnd { id: "h3".into(), ended: "done".into(), why: "done".into(), steps: 4, ms_total: Some(8200.0), pauses: 3 }));
         assert_eq!(task_end(rec, 6000.0), None, "older than the injection");
         assert_eq!(task_end(r#"{"t":5000.0,"kind":"act","task":"h3"}"#, 0.0), None);
         assert_eq!(task_end(r#"{"t":5000.0,"kind":"task","id":"h2","why":"replaced"}"#, 0.0), None);

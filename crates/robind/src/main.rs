@@ -2471,8 +2471,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let answered = b.look.take_answered();
         engine.set_look_busy(now_ms(), b.look.busy(), answered);
         engine.set_hands(now_ms(), b.hands.mode());
-        // P6: a phone task that now waits for someone at the Mac says so on the phone.
-        if let Some((r, tx)) = b.remote.as_mut() {
+        // P6: a phone task that now waits for someone at the Mac says so on the phone (not a pause that ends by itself).
+        if let Some((r, tx)) = b.remote.as_mut().filter(|_| !b.hands.resumes_itself()) {
             if let Some(m) = r.on_mode(b.hands.mode()) {
                 let _ = tx.send(m);
             }

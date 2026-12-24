@@ -194,7 +194,14 @@ final class Ears: @unchecked Sendable {
     private var restartScheduled = false
 
     // Kept for the whole session so the analyzer is not torn down when run() returns.
-    private var analyzer: SpeechAnalyzer?
+    private var analyzer: SpeechAnalyzer? {
+        didSet {
+            guard let an = analyzer else { forceFinal = nil; return }
+            forceFinal = { try? await an.finalize(through: nil) }
+        }
+    }
+    /// Tells the recogniser to finalise what it has. A test puts its own here. nil: no recogniser.
+    var forceFinal: (@Sendable () async -> Void)?
     private var transcriber: DictationTranscriber?
     private var inputCont: AsyncStream<AnalyzerInput>.Continuation?
     private var reader: Task<Void, Never>?
@@ -407,7 +414,9 @@ final class Ears: @unchecked Sendable {
             return keepAudio()
         }
         openAudio(fmt)
-        let an = SpeechAnalyzer(modules: [tr])
+        // High priority: the forced finalise takes 53 ms instead of 85 (p50), and far less when the Mac is busy. Its result
+        // is then more often still on its way when it returns: see `speechEndChanged`.
+        let an = SpeechAnalyzer(modules: [tr], options: .init(priority: .high, modelRetention: .processLifetime))
         // Load the model now, so the first command after launch is not slow.
         do { try await an.prepareToAnalyze(in: fmt) } catch { log("prepare failed: \(error.localizedDescription)") }
         do { try await an.setContext(Vocabulary.context()) }
@@ -678,16 +687,16 @@ final class Ears: @unchecked Sendable {
         }
         lastEndSeen = end
         guard let end, !behind else { return }
-        if finalizeAfterMs > 0, !lastText.isEmpty, finalizedUtterance != utterance, let an = analyzer,
+        if finalizeAfterMs > 0, !lastText.isEmpty, finalizedUtterance != utterance, let forceFinal,
            nowMs() - end >= finalizeMs(lastText) {
             finalizedUtterance = utterance
             finalizing = true
             let u = utterance
             Task { [self] in
-                try? await an.finalize(through: nil)
-                // Its final result has been handled by now, or, just after the kept audio, is some ms late: closed
-                // without it, the utterance would come once more. Then close it with all of it.
-                for _ in 0..<30 where lock.withLock({ utterance == u && !volatileText.isEmpty }) { try? await Task.sleep(for: .milliseconds(10)) }
+                await forceFinal()
+                // Its final result has been handled by now, or is late (some ms, once 0.5 s on a busy Mac): closed without
+                // it, the utterance would come once more, and the order would run twice. Then close it with all of it.
+                for _ in 0..<100 where lock.withLock({ utterance == u && !volatileText.isEmpty }) { try? await Task.sleep(for: .milliseconds(10)) }
                 lock.withLock { if utterance == u && finalizing { close(end: end, heard: nowMs(), afterFinalize: true) } }
             }
         }

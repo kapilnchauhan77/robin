@@ -25,6 +25,7 @@ struct AppTests {
         await keptAudioReachesTheRecogniserInOrder()
         await robinsVoiceIsNotKept()
         await silentRecogniserDoesNotKeepRobinWaiting()
+        await lateFinalIsNotASecondOrder()
         bannerOnScreenIsReportedOnce()
         repeatedBannersAreStillReported()
         print(failed == 0 ? "all passed" : "\(failed) failed")
@@ -300,6 +301,36 @@ struct AppTests {
         }
         try? await Task.sleep(for: .milliseconds(100))
         check(w.transcripts.contains { $0["t_speech_end"] is Double }, "after the limit an order is answered as usual")
+    }
+
+    /// "Robin open Mail", then quiet. The finalise returns, and its result comes `late` ms after that (nil: never).
+    private static func finalised(resultAfter late: Int?) async -> [[String: Any]] {
+        let w = await Wire()
+        let e = Ears(daemon: w.daemon, audioFile: nil)
+        e.forceFinal = {
+            Task {
+                guard let late else { return }
+                try? await Task.sleep(for: .milliseconds(late))
+                e.handle("Robin open Mail", final: true)
+            }
+        }
+        hear(e, 0.2, at: nowMs())
+        e.handle("Robin open Mail", final: false)
+        for _ in 0..<6 { try? await Task.sleep(for: .milliseconds(100)); hear(e, 0, at: nowMs()) }
+        for _ in 0..<50 where w.transcripts.last?["final"] as? Bool != true { try? await Task.sleep(for: .milliseconds(100)) }
+        try? await Task.sleep(for: .milliseconds(1700))     // a second utterance would be closed by now
+        return w.transcripts
+    }
+
+    static func lateFinalIsNotASecondOrder() async {
+        for late in [20, 500] {
+            let sent = await finalised(resultAfter: late)
+            check(sent.filter { $0["final"] as? Bool == true }.map { $0["text"] as? String } == ["Robin open Mail"]
+                  && Set(sent.compactMap { $0["utterance"] as? Int }).count == 1,
+                  "a final \(late) ms after the finalise returned gives one final and no second utterance")
+        }
+        let none = await finalised(resultAfter: nil)
+        check(none.last?["text"] as? String == "Robin open Mail" && none.last?["final"] as? Bool == true, "without any final the order is still sent")
     }
 
     @MainActor static func bannerOnScreenIsReportedOnce() {

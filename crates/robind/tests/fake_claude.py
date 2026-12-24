@@ -3,7 +3,7 @@
 # account and draws one node per "Heard:" or "Request:" line. To "we are finished" said to Robin it answers with an end,
 # as the real model does. FAKE_LOG: append each user message. FAKE_DELAY:
 # seconds to wait before answering a real turn (warm-ups answer at once). FAKE_SAY: answer every real turn as a question
-# about the screen, with this text and no marks.
+# about the screen, with this text and no marks. FAKE_TASK: plan a task that types this text and is done after it.
 import json, os, re, sys, time
 
 log = os.environ.get("FAKE_LOG")
@@ -49,5 +49,8 @@ for line in sys.stdin:
     body = "\n".join(json.dumps(o) for o in ops) or '{"skip":true}'
     if not warm and os.environ.get("FAKE_SAY"):
         body = json.dumps({"marks": [], "say": os.environ["FAKE_SAY"]})
+    if not warm and os.environ.get("FAKE_TASK"):
+        body = json.dumps({"say": "Typed it.", "done": True} if "1. type" in text else
+                          {"say": "Typing", "action": {"kind": "type", "text": os.environ["FAKE_TASK"], "src": "user"}})
     out({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": body + "\n"}}})
     out({"type": "result", "is_error": False, "result": body})

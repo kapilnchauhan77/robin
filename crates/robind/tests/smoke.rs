@@ -203,11 +203,61 @@ fn typed_words_are_answered_and_every_new_message_is_taken() {
     for m in sent["to_daemon"].as_object().unwrap().values() {
         send(&mut s, m.clone());
     }
-    assert_eq!(next(&mut s, "typed_ok", 2000).expect("an answer"), serde_json::json!({"type": "typed_ok", "id": "t1", "as": "refused"}));
+    assert_eq!(next(&mut s, "typed_ok", 2000).expect("an answer"), serde_json::json!({"type": "typed_ok", "id": "t1", "as": "task"}));
     send(&mut s, serde_json::json!({"type": "settings_reload", "id": 5}));
     assert_eq!(state_when(&mut s, "the connection stays", |m| m["reply_to"] == 5)["v"], 1);
     let log = std::fs::read_to_string(&audit).unwrap();
     assert!(!log.contains("Dana") && !log.contains("9f3a0c12") && !log.contains("Delete this note"), "{log}");
+}
+
+/// A whole task that types "hello": `ask` starts it. Returns the states it told of, by phase.
+fn typed_hello(ask: serde_json::Value) -> Vec<String> {
+    let dir = temp_dir();
+    let (audit, log) = (dir.join("audit.jsonl"), dir.join("log"));
+    let child = robind(&dir).arg("--audit").arg(&audit).env("FAKE_TASK", "hello").stderr(std::fs::File::create(&log).unwrap()).spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    send(&mut s, ask);
+    let (mut phases, mut typed) = (vec![], 0);
+    let until = Instant::now() + Duration::from_secs(30);
+    let end = loop {
+        assert!(Instant::now() < until, "no end: {phases:?}, typed {typed}");
+        let Some(m) = recv(&mut s, Duration::from_secs(10)) else { continue };
+        match m["type"].as_str().unwrap() {
+            "capture_screen" => send(&mut s, serde_json::json!({"type": "screen", "id": m["id"], "image_b64": "QUJDRA==", "media_type": "image/jpeg",
+                "width": 100, "height": 100, "display": {"x": 0, "y": 0, "w": 100, "h": 100}, "scale": 1, "front_app": "Notes",
+                "window_title": "Untitled", "snapshot": "s1", "t_captured": now_ms(),
+                "elements": [{"id": "e1", "role": "AXTextArea", "label": "Body", "frame": {"x": 0, "y": 0, "w": 90, "h": 90}, "focused": true, "enabled": true}]})),
+            "act" => {
+                assert_eq!((m["action"]["kind"].as_str(), m["action"]["text"].as_str()), (Some("type"), Some("hello")));
+                typed += 1;
+                send(&mut s, serde_json::json!({"type": "act_result", "id": m["id"], "ok": true, "t_done": now_ms()}));
+            }
+            "task_state" => {
+                phases.push(m["phase"].as_str().unwrap().to_string());
+                if phases.last().is_some_and(|p| p != "working") {
+                    break m;
+                }
+            }
+            _ => {}
+        }
+    };
+    assert_eq!((typed, end["say"].as_str(), end["actions"].as_u64()), (1, Some("Typed it."), Some(1)));
+    for f in [&audit, &log] {
+        let text = std::fs::read_to_string(f).unwrap();
+        assert!(!text.is_empty() && !text.contains("hello") && !text.contains("Typed it"), "{text}");
+    }
+    phases.dedup();
+    phases
+}
+
+#[test]
+fn a_typed_task_and_a_spoken_one_run_to_their_end_and_no_log_has_their_words() {
+    // An app that knows `typed`, and one from before it, which sends speech and drops `task_state`.
+    for ask in [serde_json::json!({"type": "typed", "id": "t1", "text": "open Notes and write hello", "pasted": [], "t": now_ms()}),
+        transcript(1, "Robin, write hello", true, Some(now_ms()))] {
+        assert_eq!(typed_hello(ask), ["working", "done"]);
+    }
 }
 
 #[test]

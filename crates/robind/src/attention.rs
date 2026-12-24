@@ -226,7 +226,7 @@ pub fn find_wake(text: &str) -> Option<String> {
 }
 
 /// Tracks the end of the last utterance that was for Robin and ran a command.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Follow {
     last_end: Option<f64>,
     talk_until: Option<f64>,

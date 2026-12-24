@@ -1,12 +1,13 @@
 import AppKit
 import ApplicationServices
-import AVFoundation
 import ServiceManagement
 
 @main
 struct RobinMain {
     @MainActor static func main() {
-        LogFile.redirectStderr()
+        if let f = SettingsFixture.parse(CommandLine.arguments) { f.run() }
+        // A test run keeps the stderr it was given.
+        if !Flags.parse().testRun { LogFile.redirectStderr() }
         let app = NSApplication.shared
         let delegate = AppController()
         app.delegate = delegate
@@ -16,7 +17,7 @@ struct RobinMain {
 }
 
 @MainActor
-final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation {
     private let flags = Flags.parse()
     private let daemon = Daemon()
     private var presence: PresenceMark!
@@ -24,13 +25,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var front: FrontApp!
     private var ears: Ears!
     private var statusItem: NSStatusItem!
-    private let statusLine = NSMenuItem(title: "Starting", action: nil, keyEquivalent: "")
+    /// The headline of the settings window.
+    private let statusLine = NSMenuItem(title: "Starting…", action: nil, keyEquivalent: "")
     private let pauseItem = NSMenuItem(title: "Pause listening", action: #selector(togglePause), keyEquivalent: "")
-    private var paused = false
-    /// P5 ambient help: off by default, remembered across launches.
+    /// P5 ambient help: `ambient_help` of settings.json, off by default.
     private let ambientItem = NSMenuItem(title: "Ambient help", action: #selector(toggleAmbient), keyEquivalent: "")
-    private static let ambientKey = "ambientHelp"
-    private var ambientOn: Bool { UserDefaults.standard.bool(forKey: AppController.ambientKey) }
     /// Off until the user turns it on. macOS remembers it, and System Settings can turn it off too.
     private let loginItem = NSMenuItem(title: "Open at login", action: #selector(toggleLogin), keyEquivalent: "")
     private var screenLook: ScreenLook!
@@ -40,12 +39,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var userInput: UserInputMonitor!
     private var notifications: NotificationWatcher!
     private var voice: Voice!
-    private let screenItem = NSMenuItem(title: "Allow Screen Recording (to ask about the screen)\u{2026}", action: #selector(openScreenSettings), keyEquivalent: "")
-    private let axItem = NSMenuItem(title: "Allow Accessibility (exact pointing)\u{2026}", action: #selector(askAccessibility), keyEquivalent: "")
-    private let micItem = NSMenuItem(title: "Allow Microphone (to hear you)\u{2026}", action: #selector(openMicSettings), keyEquivalent: "")
-    private var axHintShown = false
+    private var model: SettingsModel!
+    private var settings: SettingsWindow!
     /// Why Robin cannot hear, while it cannot.
     private var earsProblem: String?
+    /// UserDefaults. `pausedKey`: a pause lasts until the user ends it. `shownKey`: the window opened by itself once.
+    /// `reopenKey`: a restart from the window opens it again.
+    private static let pausedKey = "listeningPaused", shownKey = "settingsShown", reopenKey = "settingsReopen"
     /// When robind last asked for an Esc key press: that one is Robin's own.
     private var ownEscAt = 0.0
 
@@ -55,7 +55,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         actions = Actions(daemon: daemon)
         front = FrontApp(daemon: daemon)
         screenLook = ScreenLook(daemon: daemon, fixedImage: flags.screenImage)
-        screenLook.onHint = { [weak self] s in self?.statusLine.title = s }
         ink = InkOverlay()
         hands = Hands(daemon: daemon, actions: actions)
         choice = ChoiceCard(daemon: daemon)
@@ -64,8 +63,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         userInput = UserInputMonitor(daemon: daemon)
         userInput.start()
         // P5 notification summary: banners go to robind (not in the test modes, where the screen is not real).
+        // It runs while `notification_summaries` is on (applySettings).
         notifications = NotificationWatcher(daemon: daemon)
-        if flags.audioFile == nil && flags.screenImage == nil { notifications.start() }
         ink.cardScreen = { [weak self] in self?.presence.currentScreen }
         ink.choice = choice
         choice.onGone = { [weak self] id in self?.ink.choiceGone(id) }
@@ -90,13 +89,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         daemon.onTranscriptSent = { [weak self] t in
             DispatchQueue.main.async { self?.presence.setTranscript(t) }
         }
+        buildSettings()
         buildMenu()
 
         daemon.onMessage = { [weak self] m in self?.route(m) }
         daemon.onConnect = { [weak self] in
             guard let self else { return }
             self.front.report()
-            self.daemon.send(["type": "ambient", "on": self.ambientOn])
+            self.model.connected()
             self.voice.stop()  // a new robind knows nothing of what the old one queued
             // Nor of its task, question or drawing.
             let wasBusy = self.presence.isBusy
@@ -106,30 +106,42 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             else { self.presence.fromDaemon(state: "idle", label: nil) }
             if wasBusy || asked { self.ink.showCard("I restarted. Please ask again.", ttlMs: 8000, error: false) }
         }
-        presence.setAmbient(ambientOn)
+        daemon.onDisconnect = { [weak self] in MainActor.assumeIsolated { self?.model.disconnected() } }
         daemon.onStuck = { [weak self] text in
             MainActor.assumeIsolated {
-                self?.statusLine.title = text
+                self?.model.helperStopped()
                 self?.presence.fromDaemon(state: "error", label: text)
             }
         }
+        // Before robind reads it.
+        if !flags.testRun {
+            let old = UserDefaults.standard.object(forKey: "ambientHelp") == nil ? nil : UserDefaults.standard.bool(forKey: "ambientHelp")
+            SettingsFile.firstRun(at: RobinFiles.standard().settings, support: supportDir(), ambientHelp: old)
+        }
         daemon.start(spawn: !flags.noDaemon)
 
-        // Look needs Screen Recording. Ask once at launch (macOS shows its prompt only the first time), so it is
-        // granted before the first question. Never in test mode.
-        if flags.audioFile == nil && flags.screenImage == nil { ScreenLook.requestIfNeeded() }
-
         ears = Ears(daemon: daemon, audioFile: flags.audioFile)
-        ears.onStatus = { [weak self] s in DispatchQueue.main.async { self?.statusLine.title = s } }
+        ears.onStatus = { [weak self] s in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                // The faults that `onProblem` doesn't report.
+                let deaf = ["No microphone", "Microphone unavailable", "Speech recognition stopped", "Speech model unavailable"].contains(s)
+                self.model.ears(self.earsProblem ?? (deaf ? s : nil))
+            }
+        }
         ears.onProblem = { [weak self] p in
             DispatchQueue.main.async {
                 guard let self else { return }
                 let old = self.earsProblem
                 self.earsProblem = p
+                self.model.ears(p)
                 if let p { self.presence.fromDaemon(state: "error", label: p) } else if let old { self.presence.clearError(old) }
             }
         }
+        ears.onHeard = { [weak self] s in MainActor.assumeIsolated { self?.model.heard(s) } }
+        if !flags.testRun && UserDefaults.standard.bool(forKey: AppController.pausedKey) { model.setPaused(true) }
         ears.start()
+        openAtLaunch()
 
         if let t = flags.exitAfter {
             DispatchQueue.main.asyncAfter(deadline: .now() + t) { NSApp.terminate(nil) }
@@ -140,7 +152,110 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         daemon.shutdown()
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if model.saveBeforeQuit() { return .terminateNow }
+        let a = NSAlert()
+        a.messageText = "Quit without saving About you?"
+        a.informativeText = "Robin can\u{2019}t write your text to me.md or anywhere else on this Mac."
+        a.addButton(withTitle: "Cancel")
+        a.addButton(withTitle: "Quit")
+        NSApp.activate()
+        return a.runModal() == .alertFirstButtonReturn ? .terminateCancel : .terminateNow
+    }
+
+    func applicationDidBecomeActive(_ n: Notification) {
+        if model.visible { model.refresh() }
+    }
+
+    // MARK: settings
+
+    private func buildSettings() {
+        model = SettingsModel(files: flags.testRun ? .test() : .standard())
+        model.send = { [weak self] m in self?.daemon.send(m) }
+        model.open = { NSWorkspace.shared.open($0) }
+        model.reveal = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
+        model.requestMicrophone = { [weak self] in self?.ears.requestMicrophone() }
+        model.requestScreen = { ScreenLook.requestIfNeeded() }
+        model.requestAccessibility = {
+            let opts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+            if !AXIsProcessTrustedWithOptions(opts), let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                NSWorkspace.shared.open(u)
+            }
+        }
+        model.relaunch = {
+            UserDefaults.standard.set(true, forKey: AppController.reopenKey)
+            Relaunch.now()
+            // Still here: the user chose not to quit.
+            UserDefaults.standard.removeObject(forKey: AppController.reopenKey)
+        }
+        model.restartHelper = { [weak self] done in
+            guard let self else { return done(false) }
+            self.daemon.restartHelper { done($0) }
+        }
+        model.pauseChanged = { [weak self] on in
+            guard let self else { return }
+            if !self.flags.testRun { UserDefaults.standard.set(on, forKey: AppController.pausedKey) }
+            self.pauseItem.title = on ? "Resume listening" : "Pause listening"
+            self.ears.setPaused(on)
+            self.presence.paused = on
+        }
+        model.playSample = { [weak self] in self?.voice.playSample("Hello, I\u{2019}m Robin.") }
+        model.readPermissions = { Permissions.read(mail: $0) }
+        model.readAgents = { await AgentAlerts.status().map { AgentState(claude: $0.claude, codex: $0.codex, canInstall: $0.canInstall) } }
+        model.setAgent = { await AgentAlerts.set($0, on: $1) }
+        model.readLogin = {
+            switch SMAppService.mainApp.status {
+            case .enabled: .on
+            case .requiresApproval: .needsApproval
+            default: .off
+            }
+        }
+        model.setLogin = { on in
+            do { if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() } }
+            catch { log("open at login failed: \((error as NSError).code)") }
+        }
+        model.openLoginSettings = { SMAppService.openSystemSettingsLoginItems() }
+        model.readVoices = { VoiceOption.installed() }
+        model.readBestVoice = { Voice.voice(nil)?.name ?? "" }
+        model.readApps = { InstalledApps.names() }
+        model.announce = { text in
+            NSAccessibility.post(element: NSApp.mainWindow ?? NSApp as Any, notification: .announcementRequested,
+                                 userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
+        }
+        model.valuesChanged = { [weak self] in self?.applySettings() }
+        model.headlineChanged = { [weak self] h in self?.statusLine.title = h.title }
+        model.visibleChanged = { [weak self] on in
+            self?.ears.onLevel = on ? { v in MainActor.assumeIsolated { self?.model.hearing(v) } } : nil
+        }
+        settings = SettingsWindow(model: model, remembers: !flags.testRun)
+        settings.installMenu()
+        model.refresh()
+    }
+
+    /// The parts of the app that follow a setting. The rest is robind's.
+    private func applySettings() {
+        presence.setAmbient(model.isOn(.ambientHelp))
+        voice.chosen = if case .text(let id) = model.value(.voice) { id } else { nil }
+        // Not in the test modes, where the screen is not real.
+        if model.isOn(.notificationSummaries) && flags.audioFile == nil && flags.screenImage == nil { notifications.start() } else { notifications.stop() }
+    }
+
+    /// Opens by itself after a restart from the window, and once for someone who was never asked for the microphone.
+    private func openAtLaunch() {
+        guard !flags.testRun else { return }
+        let d = UserDefaults.standard
+        if d.bool(forKey: AppController.reopenKey) {
+            d.removeObject(forKey: AppController.reopenKey)
+            settings.open()
+        } else if model.permissions.mic == .notAsked && !d.bool(forKey: AppController.shownKey) {
+            d.set(true, forKey: AppController.shownKey)
+            model.focusHeadlineButton()
+            settings.open(.status)
+        }
+    }
+
     private func route(_ m: [String: Any]) {
+        if model.receive(m) { return }
         switch m["type"] as? String {
         case "presence":
             let s = m["state"] as? String ?? "idle"
@@ -174,10 +289,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         guard g == self.ink.requestGen, !self.choice.isGone(id) else { log("ink \(id) dropped (stale)"); return }
                         log("ink \(id) marks=\(count) snapped=\(n)")
                         self.ink.show(id: id, marks: out.value["marks"] as? [[String: Any]] ?? [], snapped: n, ttlMs: ttl)
-                        if !Snapper.allowed && !self.axHintShown {
-                            self.axHintShown = true
-                            self.statusLine.title = "Tip: allow Accessibility in this menu for exact pointing"
-                        }
                     }
                 }
             }
@@ -216,62 +327,40 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         img?.isTemplate = true
         statusItem.button?.image = img
         let menu = NSMenu()
-        statusLine.isEnabled = false
-        menu.addItem(statusLine)
-        menu.addItem(.separator())
-        pauseItem.target = self
-        menu.addItem(pauseItem)
-        ambientItem.target = self
-        ambientItem.state = ambientOn ? .on : .off
-        menu.addItem(ambientItem)
-        loginItem.target = self
-        menu.addItem(loginItem)
-        micItem.target = self
-        menu.addItem(micItem)
-        screenItem.target = self
-        axItem.target = self
-        menu.addItem(screenItem)
-        menu.addItem(axItem)
         menu.delegate = self
-        let restart = NSMenuItem(title: "Restart Robin", action: #selector(restartApp), keyEquivalent: "")
-        restart.target = self
-        menu.addItem(restart)
-        let audit = NSMenuItem(title: "Open audit log", action: #selector(openAudit), keyEquivalent: "")
-        audit.target = self
-        menu.addItem(audit)
+        func add(_ title: String, _ s: Selector, _ key: String = "") {
+            menu.addItem(NSMenuItem(title: title, action: s, keyEquivalent: key))
+        }
+        menu.addItem(statusLine)   // no action: never enabled
+        add("Settings\u{2026}", #selector(openSettings), ",")
         menu.addItem(.separator())
-        let quit = NSMenuItem(title: "Quit Robin", action: #selector(quitApp), keyEquivalent: "q")
-        quit.target = self
-        menu.addItem(quit)
+        menu.addItem(pauseItem)
+        menu.addItem(ambientItem)
+        menu.addItem(loginItem)
+        menu.addItem(.separator())
+        add("Restart Robin", #selector(restartApp))
+        add("Open audit log", #selector(openAudit))
+        menu.addItem(.separator())
+        add("Quit Robin", #selector(quitApp), "q")
+        for i in menu.items where i.action != nil { i.target = self }
         statusItem.menu = menu
     }
 
-    @objc private func togglePause() {
-        paused.toggle()
-        pauseItem.title = paused ? "Resume listening" : "Pause listening"
-        ears.setPaused(paused)
-        presence.paused = paused
-    }
+    @objc private func openSettings() { settings.open() }
+
+    @objc private func togglePause() { model.setPaused(!model.paused) }
 
     /// Ambient help: Robin listens to room talk and reads the front window's text to offer facts unasked.
-    @objc private func toggleAmbient() {
-        let on = !ambientOn
-        UserDefaults.standard.set(on, forKey: AppController.ambientKey)
-        ambientItem.state = on ? .on : .off
-        presence.setAmbient(on)
-        daemon.send(["type": "ambient", "on": on])
-    }
+    @objc private func toggleAmbient() { model.set(.ambientHelp, .bool(!model.isOn(.ambientHelp))) }
 
     @objc private func toggleLogin() {
-        let s = SMAppService.mainApp
-        do { if s.status == .enabled { try s.unregister() } else { try s.register() } }
-        catch {
-            log("open at login failed: \((error as NSError).code)")
-            if s.status != .requiresApproval { statusLine.title = "Could not change \u{201C}Open at login\u{201D}" }
-        }
+        model.setOpenAtLogin(model.login != .on)
         // Turned off in System Settings before: only the user can allow it again, there.
-        if s.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+        if model.login == .needsApproval { model.openLoginSettings() }
     }
+
+    /// Unknown until robind has said it: a press would write the opposite of nothing.
+    func validateMenuItem(_ i: NSMenuItem) -> Bool { i !== ambientItem || model.state != nil }
 
     @objc private func openAudit() {
         let dir = supportDir()
@@ -286,27 +375,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Menu item and "Robin, restart": a new Screen Recording permission only takes effect in a new process.
     @objc private func restartApp() { Relaunch.now() }
 
-    /// Permission items show only while the permission is missing.
+    /// What macOS says may have changed since the last look.
     func menuWillOpen(_ menu: NSMenu) {
-        micItem.isHidden = flags.audioFile != nil || AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
-        screenItem.isHidden = flags.screenImage != nil || ScreenLook.screenAllowed
-        axItem.isHidden = Snapper.allowed
-        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
-    }
-
-    @objc private func openMicSettings() {
-        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") { NSWorkspace.shared.open(u) }
-    }
-
-    @objc private func openScreenSettings() {
-        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") { NSWorkspace.shared.open(u) }
-    }
-
-    /// Only from this menu item, never on its own.
-    @objc private func askAccessibility() {
-        let opts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-        if !AXIsProcessTrustedWithOptions(opts), let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(u)
-        }
+        model.refreshForMenu()
+        statusLine.title = model.headline.title
+        ambientItem.state = model.isOn(.ambientHelp) ? .on : .off
+        loginItem.state = model.login == .on ? .on : .off
     }
 }

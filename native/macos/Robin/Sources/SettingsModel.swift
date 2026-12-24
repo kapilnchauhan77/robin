@@ -1,0 +1,1685 @@
+import AppKit
+import ApplicationServices
+import AVFoundation
+import Combine
+import EventKit
+
+// MARK: what robind says (docs/PROTOCOL.md, `settings_state`)
+
+enum AIName: String, Decodable, CaseIterable, Sendable {
+    case codex, claude
+    var title: String { self == .codex ? "Codex" : "Claude" }
+    /// Written, but the robind that runs was started with the other one.
+    var didNotRestart: String { "\(title) is picked, but Robin didn’t restart." }
+}
+
+enum AIState: String, Decodable, Sendable {
+    case notInstalled = "not_installed", signingIn = "signing_in", checking, signedOut = "signed_out", apiKey = "api_key"
+    case outOfSync = "out_of_sync", limit, offline, failed, unknown, ready
+
+    /// A state this app doesn't know yet is `unknown`: one new word must not hide the rest of the message.
+    init(from d: Decoder) throws {
+        self = AIState(rawValue: try d.singleValueContainer().decode(String.self)) ?? .unknown
+    }
+}
+
+struct FileState: Decodable, Equatable, Sendable {
+    var state: String
+    var inUse: String
+    var rev: String
+    var ok: Bool { state == "ok" }
+    var broken: Bool { state != "ok" && state != "missing" }
+    /// robind uses the version with this `rev`, as it is on the disk.
+    func confirms(_ r: String) -> Bool { ok && rev == r }
+}
+
+struct SettingsState: Decodable, Equatable, Sendable {
+    struct Val<T: Decodable & Equatable & Sendable>: Decodable, Equatable, Sendable {
+        var value: T
+        var source: String
+        var problem: String?
+    }
+    struct Values: Decodable, Equatable, Sendable {
+        var brain: Val<String>
+        var speakAnswers: Val<Bool>
+        var voice: Val<String?>
+        var ambientHelp: Val<Bool>
+        var notificationSummaries: Val<Bool>
+        var rememberPeople: Val<Bool>
+    }
+    struct AI: Decodable, Equatable, Sendable {
+        struct One: Decodable, Equatable, Sendable { var state: AIState }
+        var answering: String
+        var codex: One
+        var claude: One
+    }
+    struct Connectors: Decodable, Equatable, Sendable {
+        struct Server: Decodable, Equatable, Sendable { var name: String, state: String, tools: Int }
+        var state: String
+        var skipped: Int
+        var servers: [Server]
+    }
+    struct Rules: Decodable, Equatable, Sendable {
+        struct Rule: Decodable, Equatable, Sendable { var text: String, words: [String], app: String? }
+        struct Quiet: Decodable, Equatable, Sendable { var text: String, start: Int, end: Int }
+        var file: FileState
+        var never: [Rule]
+        var askFirst: [Rule]
+        var ignoreApps: [String]
+        var quiet: [Quiet]
+        var quietNow: Bool
+        var unreadQuiet: Int
+        var unreadWhen: Int
+    }
+    struct Me: Decodable, Equatable, Sendable { var file: FileState, bytes: Int, limit: Int }
+    struct Work: Decodable, Equatable, Sendable {
+        struct Job: Decodable, Equatable, Sendable { var label: String, startedMs: Double, etaMs: Double? }
+        var busy: Bool
+        var jobs: [Job]
+    }
+    struct People: Decodable, Equatable, Sendable { var state: String, count: Int }
+    struct Activity: Decodable, Equatable, Sendable { var state: String, appSwitches: Int, facts: Int, lessonConcepts: Int }
+
+    var replyTo: Int?
+    var settingsFile: FileState
+    var settings: Values
+    var restartNeeded: [String]
+    var lessonsSilent: Bool
+    var ai: AI
+    var connectors: Connectors
+    var rules: Rules
+    var me: Me
+    var work: Work
+    var people: People
+    var activity: Activity
+
+    static func decode(_ data: Data) throws -> SettingsState {
+        let d = JSONDecoder()
+        d.keyDecodingStrategy = .convertFromSnakeCase
+        return try d.decode(SettingsState.self, from: data)
+    }
+
+    var picked: AIName { AIName(rawValue: settings.brain.value) ?? .codex }
+    var answering: AIName? { AIName(rawValue: ai.answering) }
+    func state(of a: AIName) -> AIState { a == .codex ? ai.codex.state : ai.claude.state }
+    var signingIn: AIName? { AIName.allCases.first { state(of: $0) == .signingIn } }
+}
+
+// MARK: what macOS and the app say
+
+struct Permissions: Equatable, Sendable {
+    enum Mic: String, Decodable, Sendable { case notAsked = "not_asked", denied, allowed }
+    var mic = Mic.notAsked
+    var micName = ""
+    var screen = false
+    var accessibility = false
+    var calendarDenied = false
+    var mailDenied = false
+
+    /// Asks macOS without ever showing a prompt. `mail`: checked elsewhere, because that answer can take a while.
+    static func read(mail: Bool) -> Permissions {
+        var p = Permissions()
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: p.mic = .allowed
+        case .notDetermined: p.mic = .notAsked
+        default: p.mic = .denied
+        }
+        if p.mic == .allowed { p.micName = AVCaptureDevice.default(for: .audio)?.localizedName ?? "" }
+        p.screen = CGPreflightScreenCaptureAccess()
+        p.accessibility = AXIsProcessTrusted()
+        p.calendarDenied = [.denied, .restricted, .writeOnly].contains(EKEventStore.authorizationStatus(for: .event))
+        p.mailDenied = mail
+        return p
+    }
+
+    /// True when the user said no to "Robin wants to control Mail". Unknown while Mail is closed.
+    static func mailDenied() -> Bool {
+        let t = NSAppleEventDescriptor(bundleIdentifier: "com.apple.mail")
+        guard let d = t.aeDesc else { return false }
+        return AEDeterminePermissionToAutomateTarget(d, typeWildCard, typeWildCard, false) == OSStatus(errAEEventNotPermitted)
+    }
+}
+
+struct VoiceOption: Equatable, Sendable {
+    var id: String
+    var name: String
+
+    static func name(_ name: String, _ quality: AVSpeechSynthesisVoiceQuality) -> String {
+        // Some names end with their quality already.
+        if name.hasSuffix(")") { return name }
+        switch quality {
+        case .premium: return "\(name) (Premium)"
+        case .enhanced: return "\(name) (Enhanced)"
+        default: return name
+        }
+    }
+
+    static func installed() -> [VoiceOption] {
+        AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix("en") }
+            .sorted { ($0.quality.rawValue, $1.name) > ($1.quality.rawValue, $0.name) }
+            .map { VoiceOption(id: $0.identifier, name: name($0.name, $0.quality)) }
+    }
+
+    /// The name inside the identifier of a voice that is gone: "com.apple.voice.premium.en-US.Ava".
+    static func gone(_ id: String) -> String {
+        let last = id.split(separator: ".").last.map(String.init) ?? id
+        return name(last, id.contains(".premium.") ? .premium : id.contains(".enhanced.") ? .enhanced : .default)
+    }
+}
+
+enum InstalledApps {
+    /// The names macOS shows, of the apps in the usual folders and of those that run. robind compares them with the name of
+    /// the front app.
+    static func names() -> [String] {
+        let fm = FileManager.default
+        let dirs = ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities", NSHomeDirectory() + "/Applications"]
+        var names = Set<String>()
+        for d in dirs {
+            for f in (try? fm.contentsOfDirectory(atPath: d)) ?? [] where f.hasSuffix(".app") {
+                let n = fm.displayName(atPath: "\(d)/\(f)")
+                names.insert(n.hasSuffix(".app") ? String(n.dropLast(4)) : n)
+            }
+        }
+        for a in NSWorkspace.shared.runningApplications where a.activationPolicy == .regular { a.localizedName.map { _ = names.insert($0) } }
+        names.remove("Robin")
+        return names.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+}
+
+/// The files the window edits or shows.
+struct RobinFiles: Sendable {
+    var settings: URL
+    var rules: URL
+    var me: URL
+    var draft: URL
+    var mcp: URL
+    var teach: URL
+    var codexSignIn: URL
+
+    /// The same folder robind reads: `$HOME/Robin`, with ROBIN_SETTINGS for tests.
+    static func standard(_ env: [String: String] = ProcessInfo.processInfo.environment, support: URL = supportDir()) -> RobinFiles {
+        let home = URL(fileURLWithPath: env["HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? NSHomeDirectory(), isDirectory: true)
+        return RobinFiles(settings: own(env), dir: home.appendingPathComponent("Robin", isDirectory: true), support: support, home: home)
+    }
+
+    /// The files of a test run: ROBIN_SETTINGS and what is beside it, never the user's. nil without it.
+    static func test(_ env: [String: String] = ProcessInfo.processInfo.environment) -> RobinFiles? {
+        guard let f = own(env) else { return nil }
+        let dir = f.deletingLastPathComponent()
+        return RobinFiles(settings: f, dir: dir, support: dir, home: dir)
+    }
+
+    private static func own(_ env: [String: String]) -> URL? {
+        env["ROBIN_SETTINGS"].flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : URL(fileURLWithPath: $0) }
+    }
+
+    private init(settings own: URL?, dir: URL, support: URL, home: URL) {
+        settings = own ?? dir.appendingPathComponent("settings.json")
+        rules = dir.appendingPathComponent("rules.md")
+        me = dir.appendingPathComponent("me.md")
+        draft = support.appendingPathComponent("me.draft")
+        mcp = dir.appendingPathComponent("mcp.json")
+        teach = dir.appendingPathComponent("teach.md")
+        codexSignIn = home.appendingPathComponent("Library/Caches/Robin/codex/auth.json")
+    }
+}
+
+/// "22:00". Midnight as the end of a range is 1440 minutes.
+func clock(_ minutes: Int) -> String { String(format: "%02d:%02d", minutes / 60, minutes % 60) }
+
+/// "1 name", "38 names".
+func counted(_ n: Int, _ one: String, _ many: String? = nil) -> String { "\(n) \(n == 1 ? one : many ?? one + "s")" }
+
+// MARK: headline
+
+/// What a button of the Status tab does.
+enum Act: Equatable {
+    case allowMicrophone, openMicrophone, showRules, showSettings, showSignIn, restartRobin
+    case signIn(AIName), cancelSignIn, get(AIName)
+
+    /// robind does it, so it needs a connection.
+    var needsRobind: Bool {
+        switch self {
+        case .signIn, .cancelSignIn: true
+        default: false
+        }
+    }
+}
+
+struct ActButton: Equatable {
+    var title: String
+    var act: Act
+}
+
+struct Headline: Equatable {
+    /// The row of the table in the spec, H1 to H14. 0: robind has not answered yet.
+    var code: Int
+    var title: String
+    var line = ""
+    var button: ActButton?
+
+    /// Robin can't do its work until the user acts: the window opens on Status.
+    var opensStatus: Bool { (2...7).contains(code) || code == 10 }
+
+    struct Facts {
+        var state: SettingsState?
+        var mic = Permissions.Mic.allowed
+        var restarting = false
+        var stopped = false
+        /// No connection for over 3 s.
+        var offline = false
+        var earsProblem: String?
+        var paused = false
+        var minuteOfDay = 0
+    }
+
+    /// The first thing that applies wins.
+    static func of(_ f: Facts) -> Headline {
+        if f.restarting { return Headline(code: 1, title: "Restarting…") }
+        if f.stopped {
+            return Headline(code: 2, title: "Robin has stopped", line: "Nothing you say is acted on.",
+                            button: ActButton(title: "Restart Robin", act: .restartRobin))
+        }
+        var h = connected(f)
+        // Robin can't hear for its own reason: that stays the thing to solve.
+        if f.offline && f.state != nil && !(5...7).contains(h.code) {
+            h.line = "Reconnecting…"
+            if h.button?.act.needsRobind == true { h.button = nil }
+        }
+        return h
+    }
+
+    private static func connected(_ f: Facts) -> Headline {
+        let s = f.state
+        if let file = s?.rules.file, file.broken {
+            let show = ActButton(title: "Show rules.md", act: .showRules)
+            if file.inUse == "older" {
+                return Headline(code: 4, title: "Robin can’t read rules.md", line: "The version from before still applies until Robin restarts.", button: show)
+            }
+            return Headline(code: 3, title: "Your rules are off", line: "Robin can’t read rules.md, so no rule, ignored app or quiet hour applies.", button: show)
+        }
+        switch f.mic {
+        case .notAsked:
+            return Headline(code: 5, title: "Robin can’t hear you yet", line: "It needs the microphone to hear its name.",
+                            button: ActButton(title: "Allow microphone", act: .allowMicrophone))
+        case .denied:
+            return Headline(code: 6, title: "Robin can’t hear you", line: "Turn on Robin under Microphone in System Settings.",
+                            button: ActButton(title: "Open System Settings", act: .openMicrophone))
+        case .allowed: break
+        }
+        if let p = f.earsProblem { return Headline(code: 7, title: "Robin can’t hear you", line: p) }
+        if f.paused { return Headline(code: 8, title: "Listening is paused", line: stillRuns(s)) }
+        guard let s else { return Headline(code: 0, title: "Starting…") }
+        // A lost connection ends the sign-in too.
+        if let a = s.signingIn, !f.offline {
+            return Headline(code: 9, title: "Finish signing in to \(a.title)", line: "Your browser is open.",
+                            button: ActButton(title: "Cancel sign-in", act: .cancelSignIn))
+        }
+        let picked = s.picked, state = s.state(of: picked)
+        guard let answering = s.answering else {
+            return Headline(code: 10, title: "Robin has no AI to answer with", line: state.reason(picked).map { $0 + "." } ?? "",
+                            button: state.button(picked))
+        }
+        if s.settingsFile.broken {
+            return Headline(code: 11, title: "Robin can’t read settings.json",
+                            line: s.settingsFile.inUse == "none" ? "Every setting is at its default." : "Your last settings still apply.",
+                            button: ActButton(title: "Show settings.json", act: .showSettings))
+        }
+        let on = "Robin is listening"
+        if answering != picked {
+            if s.restartNeeded.contains("brain") { return Headline(code: 12, title: on, line: picked.didNotRestart) }
+            return Headline(code: 12, title: on, line: (state.reason(picked).map { $0 + ", so " } ?? "") + "\(answering.title) answers.")
+        }
+        if s.rules.quietNow, let q = s.rules.quiet.first(where: { $0.contains(f.minuteOfDay) }) {
+            return Headline(code: 13, title: on, line: "Quiet hours until \(clock(q.end % 1440)). Robin still answers you.")
+        }
+        return Headline(code: 14, title: on, line: "Say “Robin”, then what you want.")
+    }
+
+    /// A pause stops the microphone only.
+    private static func stillRuns(_ s: SettingsState?) -> String {
+        switch (s?.settings.ambientHelp.value ?? false, s?.settings.notificationSummaries.value ?? false) {
+        case (true, true): "Ambient help and notification summaries still run."
+        case (true, false): "Ambient help still runs."
+        case (false, true): "Notification summaries still run."
+        case (false, false): ""
+        }
+    }
+}
+
+extension SettingsState.Rules.Quiet {
+    func contains(_ m: Int) -> Bool { start <= end ? (start..<end).contains(m) : m >= start || m < end }
+}
+
+extension AIState {
+    /// Why this AI does not answer, as the first part of a sentence. nil: it could.
+    func reason(_ a: AIName) -> String? {
+        switch self {
+        case .notInstalled: "\(a.title) isn’t installed"
+        case .signingIn: "\(a.title) is waiting for your browser"
+        case .signedOut: "\(a.title) is signed out"
+        case .apiKey: "\(a.title) is signed in with an API key, which Robin doesn’t use"
+        case .outOfSync: "\(a.title)’s sign-in is out of sync"
+        case .limit: "\(a.title) is at its limit"
+        case .offline: "\(a.title) has no internet connection"
+        case .failed: "\(a.title)’s last request failed"
+        case .checking, .unknown, .ready: nil
+        }
+    }
+
+    func text(answeringForOther: Bool) -> String {
+        switch self {
+        case .notInstalled: "Not installed"
+        case .signingIn: "Waiting for your browser"
+        case .checking: "Checking…"
+        case .signedOut: "Signed out"
+        case .apiKey: "Signed in with an API key, which Robin doesn’t use"
+        case .outOfSync: "Sign-in out of sync"
+        case .limit: "At its limit"
+        case .offline: "No internet connection"
+        case .failed: "The last request failed"
+        case .unknown: "Robin can’t tell if it is signed in"
+        case .ready: answeringForOther ? "Signed in, answering now" : "Signed in"
+        }
+    }
+
+    func button(_ a: AIName) -> ActButton? {
+        switch self {
+        case .signedOut, .unknown: ActButton(title: "Sign in to \(a.title)", act: .signIn(a))
+        case .signingIn: ActButton(title: "Cancel sign-in", act: .cancelSignIn)
+        case .notInstalled: ActButton(title: a == .codex ? "Get Codex" : "Get Claude Code", act: .get(a))
+        case .apiKey: ActButton(title: a == .codex ? "Sign in with ChatGPT" : "Sign in to Claude", act: .signIn(a))
+        case .outOfSync: ActButton(title: "Show the file", act: .showSignIn)
+        case .limit, .offline, .failed, .checking, .ready: nil
+        }
+    }
+}
+
+// MARK: saving
+
+enum SettingKey: String, CaseIterable, Sendable {
+    case brain, voice
+    case speakAnswers = "speak_answers", ambientHelp = "ambient_help"
+    case notificationSummaries = "notification_summaries", rememberPeople = "remember_people"
+
+    var row: RowID {
+        switch self {
+        case .brain: .brain
+        case .voice: .voice
+        case .speakAnswers: .speak
+        case .ambientHelp: .ambient
+        case .notificationSummaries: .summaries
+        case .rememberPeople: .people
+        }
+    }
+}
+
+enum SettingValue: Equatable, Sendable {
+    case bool(Bool), text(String), null
+    var json: Any {
+        switch self {
+        case .bool(let b): b
+        case .text(let t): t
+        case .null: NSNull()
+        }
+    }
+}
+
+/// The rows that can say how a save went.
+enum RowID: String, CaseIterable, Sendable {
+    case brain, speak, voice, ambient, summaries, people, quiet, apps, rules, me, login, claudeCode, codexAlerts, activity
+}
+
+enum Note: Equatable, Sendable {
+    /// Sent. `slow` after 300 ms, when it gets a text.
+    case saving(slow: Bool)
+    case saved
+    /// Not saved, and why. `show`: trying again can't help while the file is as it is, so the button shows it.
+    case failed(String, show: Bool = false)
+    /// Written, but robind has not said that it uses it.
+    case unconfirmed
+}
+
+enum RulesEdit: Equatable, Sendable {
+    case add(String, RulesFile.Section)
+    case remove(String, RulesFile.Section)
+    /// The one range, nil for none.
+    case quiet(String?)
+}
+
+/// The rule being put together. Nothing is saved before "Add rule".
+struct RuleDraft: Equatable {
+    static let actions: [(line: String, title: String)] = [
+        ("send", "send messages or mail"), ("send money", "pay or send money"), ("delete", "delete"), ("type", "type text"),
+        ("open", "open an app or page"),
+    ]
+    var never = true
+    /// Empty: other words, in `other`.
+    var action = "send"
+    var other = ""
+    /// Empty: in any app.
+    var app = ""
+    /// The words of `other` that count. nil: not checked yet.
+    var words: [String]?
+
+    /// What goes into rules.md.
+    var line: String {
+        let what = action.isEmpty ? other.trimmingCharacters(in: .whitespacesAndNewlines) : action
+        return app.isEmpty ? what : "\(what) in `\(app)`"
+    }
+    var usable: Bool { !action.isEmpty || words?.isEmpty == false }
+}
+
+/// A question, or the list of names, on top of the window.
+enum Sheet: Equatable, Identifiable {
+    case switchAI(AIName, tasks: Int, jobs: Int), replaceKey(AIName)
+    case names, forget(String), clearNames(Int), eraseActivity(switches: Int, facts: Int, concepts: Int)
+    /// One sheet whose content changes, so "Forget Jonas?" does not close the list first.
+    var id: Int { 0 }
+}
+
+struct Question: Equatable {
+    var title: String
+    var text: String
+    var button: String
+}
+
+extension Sheet {
+    /// nil for the list of names.
+    var question: Question? {
+        switch self {
+        case .names: return nil
+        case .switchAI(let a, let tasks, let jobs):
+            let parts = (tasks > 0 ? [counted(tasks, "task")] : []) + (jobs > 0 ? [counted(jobs, "job")] : [])
+            return Question(title: "Switch to \(a.title) now?", text: "This stops what Robin is doing: \(parts.joined(separator: " and ")).", button: "Switch now")
+        case .replaceKey(let a):
+            let title = a == .codex ? "Sign in with ChatGPT" : "Sign in to Claude"
+            return Question(title: "\(title)?", text: "This replaces the API key that \(a.title) uses now.", button: title)
+        case .forget(let name):
+            return Question(title: "Forget \(name)?", text: "Robin won’t learn this name again.", button: "Forget \(name)")
+        case .clearNames(let n):
+            return Question(title: "Clear \(counted(n, "name"))?",
+                            text: "Robin learns a name again the next time you talk with that person. You can’t undo this.",
+                            button: "Clear \(counted(n, "name"))")
+        case .eraseActivity(let s, let f, let c):
+            return Question(title: "Erase all activity?",
+                            text: "This removes \(counted(s, "app switch", "app switches")), \(counted(f, "fact")) and your progress in \(counted(c, "lesson concept")). You can’t undo this.",
+                            button: "Erase activity")
+        }
+    }
+}
+
+struct AgentState: Equatable, Sendable {
+    var claude: String
+    var codex: String
+    var canInstall: Bool
+}
+
+enum LoginState: String, Decodable, Sendable { case on, off, needsApproval = "needs_approval" }
+
+// MARK: the model
+
+/// The level of the microphone, apart from the model: it changes 15 times a second and only the meter needs it.
+@MainActor
+final class MicLevel: ObservableObject {
+    @Published var value: Float = 0
+}
+
+/// Everything the settings window and the menu show, and every change they make. It writes no log line with a value, a
+/// name or a text. All it does outside itself goes through the closures below. Without them (fixtures and tests) nothing
+/// is sent, opened or started, and without `files` nothing is written.
+@MainActor
+final class SettingsModel: ObservableObject {
+    @Published private(set) var state: SettingsState?
+    @Published private(set) var permissions = Permissions()
+    @Published private(set) var paused = false
+    /// Why Robin can't hear, while it can't (`Ears.onProblem`).
+    @Published private(set) var earsProblem: String?
+    @Published private(set) var restarting = false
+    @Published private(set) var stopped = false
+    @Published private(set) var offline = false
+    @Published private(set) var minuteOfDay = 0
+    @Published private(set) var nowMinute = 0
+    @Published private(set) var notes: [RowID: Note] = [:]
+    @Published private(set) var switching: AIName?
+    /// "Allow Screen Recording" was pressed: macOS applies it only to a new process.
+    @Published private(set) var screenAsked = false
+    @Published private(set) var agents: AgentState?
+    @Published private(set) var agentsChanged: Set<RowID> = []
+    @Published private(set) var login = LoginState.off
+    @Published private(set) var voices: [VoiceOption] = []
+    @Published private(set) var bestVoice = ""
+    /// Names of the apps on this Mac and of those that run. nil: not looked up yet.
+    @Published private(set) var installedApps: [String]?
+    @Published private(set) var names: (list: [String], more: Int)?
+    @Published private(set) var namesProblem: String?
+    @Published var sheet: Sheet?
+    @Published var tab = Tab.status
+    @Published private(set) var draft = RuleDraft()
+    @Published private(set) var meText = ""
+    @Published private(set) var meProblem: MeProblem?
+    @Published private(set) var meLoaded = false
+    /// The headline's button takes the keyboard when the window opens (first run).
+    @Published private(set) var focusHeadline = false
+    let level = MicLevel()
+    /// The last sentence that began with "Robin". In memory only.
+    private(set) var lastHeard: String? { willSet { if visible { objectWillChange.send() } } }
+
+    enum Tab: String, CaseIterable, Sendable {
+        case status, general, privacy
+        var title: String { rawValue.capitalized }
+    }
+    enum MeProblem: Equatable, Sendable { case changed, unreadable }
+
+    var send: ([String: Any]) -> Void = { _ in }
+    var open: (URL) -> Void = { _ in }
+    var reveal: (URL) -> Void = { _ in }
+    var requestMicrophone: () -> Void = {}
+    var requestScreen: () -> Void = {}
+    var requestAccessibility: () -> Void = {}
+    /// Starts the whole app again, with this window open.
+    var relaunch: () -> Void = {}
+    /// Starts robind again. The answer says whether this app is connected to the new one. It comes after that connection's
+    /// `connected()`.
+    var restartHelper: (@escaping (Bool) -> Void) -> Void = { $0(false) }
+    var pauseChanged: (Bool) -> Void = { _ in }
+    var playSample: () -> Void = {}
+    var readPermissions: ((_ mailDenied: Bool) -> Permissions)?
+    var readAgents: () async -> AgentState? = { nil }
+    var setAgent: (_ agent: String, _ on: Bool) async -> Bool = { _, _ in false }
+    var readLogin: () -> LoginState = { .off }
+    var setLogin: (Bool) -> Void = { _ in }
+    var openLoginSettings: () -> Void = {}
+    var readVoices: (@Sendable () -> [VoiceOption])?
+    /// The voice Robin takes when none is picked.
+    var readBestVoice: () -> String = { "" }
+    var readApps: (@Sendable () -> [String])?
+    /// Spoken by VoiceOver.
+    var announce: (String) -> Void = { _ in }
+    /// A new `settings_state` is in use, or the user pressed a switch: the mark, the notification reader and the voice follow.
+    var valuesChanged: () -> Void = {}
+    var headlineChanged: (Headline) -> Void = { _ in }
+    /// Closed or covered, the microphone's level is not measured.
+    var visibleChanged: (Bool) -> Void = { _ in }
+
+    /// Times in seconds. Tests make them short.
+    struct Times {
+        var slow = 0.3, saved = 2.0, answer = 5.0, restart = 15.0, lost = 3.0, wordCheck = 0.15, meQuiet = 1.0, signIn = 330.0
+    }
+    var times = Times()
+
+    private let files: RobinFiles?
+    private let disk = DispatchQueue(label: "robin.settings.files", qos: .userInitiated)
+    private(set) var visible = false
+    private var watch: Timer?
+    private var mailDenied = false
+    private var nextID = 0
+    private var replies: [Int: CheckedContinuation<Reply?, Never>] = [:]
+    /// The robind of the current connection has sent its state.
+    private var fresh = false
+    private var lostCheck: Task<Void, Never>?
+
+    /// What the controls show until robind confirms it.
+    private var pending: [SettingKey: SettingValue] = [:] { willSet { objectWillChange.send() } }
+    private var waiting: [SettingKey: SettingValue] = [:]
+    private var savingSettings = false
+    /// Changed by voice: robind has it in memory already.
+    private var spoken: Set<SettingKey> = []
+
+    private struct Edit { var id: Int, row: RowID, what: RulesEdit }
+    private var edits: [Edit] = [] { willSet { objectWillChange.send() } }
+    private var waitingEdits: [Edit] = []
+    private var savingRules = false
+    private var nextEdit = 0
+    /// The quiet hours written last, until robind's list has them.
+    private var writtenQuiet: String??
+
+    private var noteTurn: [RowID: Int] = [:]
+    private var retries: [RowID: () -> Void] = [:]
+
+    private var meBase = ""
+    private var meCRLF = false
+    private var meDirty = false
+    private var savingMe = false
+    private var meTimer: Task<Void, Never>?
+    private var wordCheck: Task<Void, Never>?
+    private var watching: AnyCancellable?
+    private var headlineDue = false
+    private var lastHeadline: Headline?
+
+    init(files: RobinFiles?) {
+        self.files = files
+        watching = objectWillChange.sink { [weak self] in self?.headlineMayChange() }
+        clockTick()
+    }
+
+    // MARK: headline
+
+    var headline: Headline {
+        Headline.of(Headline.Facts(state: state, mic: permissions.mic, restarting: restarting || switching != nil, stopped: stopped, offline: offline,
+                                   earsProblem: earsProblem, paused: paused, minuteOfDay: minuteOfDay))
+    }
+
+    /// Robin acts on what it hears.
+    var canHear: Bool { permissions.mic == .allowed && !paused && earsProblem == nil && !stopped && !restarting }
+    /// robind is there to do what a control asks.
+    var live: Bool { state != nil && !offline && !stopped && !restarting && switching == nil }
+
+    /// Looked at once after all changes of one event.
+    private func headlineMayChange() {
+        guard !headlineDue else { return }
+        headlineDue = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.headlineDue = false
+            let h = self.headline
+            guard h != self.lastHeadline else { return }
+            let first = self.lastHeadline == nil
+            self.lastHeadline = h
+            self.headlineChanged(h)
+            if !first { self.tell([h.title, h.line].filter { !$0.isEmpty }.joined(separator: ". ")) }
+        }
+    }
+
+    /// VoiceOver says it, while the window is there to be read.
+    private func tell(_ s: String) { if visible { announce(s) } }
+
+    // MARK: window
+
+    /// The window came on screen, or is closed or fully covered. Covered, nothing is read, asked or drawn.
+    func setVisible(_ on: Bool) {
+        guard on != visible else { return }
+        visible = on
+        visibleChanged(on)
+        sendWatch()
+        watch?.invalidate()
+        watch = nil
+        guard on else {
+            focusHeadline = false
+            agentsChanged = []
+            level.value = 0
+            return
+        }
+        refresh()
+        refreshSlow()
+        openMe()
+        let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.refresh() } }
+        RunLoop.main.add(t, forMode: .common)
+        watch = t
+    }
+
+    /// The window closes: the text goes to the disk now, not one second after the last key.
+    func windowClosed() {
+        sheet = nil
+        if meDirty { Task { await saveMe() } }
+        setVisible(false)
+    }
+
+    private func sendWatch() {
+        nextID += 1
+        send(["type": "settings_watch", "id": nextID, "on": visible])
+    }
+
+    /// Permissions and the clock. Cheap: it runs every second while the window is visible.
+    func refresh() {
+        clockTick()
+        guard let read = readPermissions else { return }
+        let p = read(mailDenied)
+        if p != permissions { permissions = p }
+    }
+
+    /// The menu shows the headline and two switches. robind's answer comes while it is open.
+    func refreshForMenu() {
+        refresh()
+        let l = readLogin()
+        if l != login { login = l }
+        if !visible { Task { _ = await request("settings_reload") } }
+    }
+
+    /// What takes longer to ask: when the window opens and when the user comes back from System Settings.
+    func refreshSlow() {
+        let l = readLogin()
+        if l != login { login = l }
+        Task {
+            if readPermissions != nil {
+                let denied = await onDisk { Permissions.mailDenied() }
+                if denied != mailDenied { mailDenied = denied; refresh() }
+            }
+            if let v = readVoices {
+                let all = await onDisk(v), best = readBestVoice()
+                if all != voices { voices = all }
+                if best != bestVoice { bestVoice = best }
+            }
+            if let a = readApps {
+                let list = await onDisk(a)
+                if list != installedApps { installedApps = list }
+            }
+            let g = await readAgents()
+            if g != agents { agents = g }
+        }
+    }
+
+    private func clockTick() {
+        let now = Date(), c = Calendar.current.dateComponents([.hour, .minute], from: now)
+        let m = (c.hour ?? 0) * 60 + (c.minute ?? 0)
+        if m != minuteOfDay { minuteOfDay = m }
+        let n = Int(now.timeIntervalSince1970 / 60)
+        if n != nowMinute { nowMinute = n }
+    }
+
+    func focusHeadlineButton() { focusHeadline = true }
+
+    /// Off the main thread, one after the other: a write waits for the disk.
+    private func onDisk<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { c in disk.async { c.resume(returning: work()) } }
+    }
+
+    // MARK: from the app
+
+    func setPaused(_ on: Bool) {
+        guard on != paused else { return }
+        paused = on
+        if on { level.value = 0 }
+        pauseChanged(on)
+    }
+
+    func ears(_ problem: String?) { if problem != earsProblem { earsProblem = problem } }
+    func heard(_ sentence: String) { if sentence != lastHeard { lastHeard = sentence } }
+    func hearing(_ v: Float) { if visible { level.value = v } }
+
+    func connected() {
+        fresh = false
+        lostCheck?.cancel()
+        if offline { offline = false }
+        if stopped { stopped = false }
+        if visible { sendWatch() }
+    }
+
+    func disconnected() {
+        fresh = false
+        let open = replies
+        replies = [:]
+        for c in open.values { c.resume(returning: nil) }
+        lostCheck?.cancel()
+        lostCheck = Task { [weak self, times] in
+            try? await Task.sleep(for: .seconds(times.lost))
+            if !Task.isCancelled { self?.offline = true }
+        }
+    }
+
+    /// robind keeps quitting.
+    func helperStopped() { if !stopped { stopped = true } }
+
+    // MARK: requests
+
+    enum Reply: Sendable {
+        case state(SettingsState), words([String]), names([String], Int), done(Bool, String?)
+    }
+
+    /// nil: no answer in time, or the connection ended.
+    private func request(_ type: String, _ fields: [String: Any] = [:], within s: Double? = nil) async -> Reply? {
+        nextID += 1
+        let id = nextID, limit = s ?? times.answer
+        var m = fields
+        m["type"] = type
+        m["id"] = id
+        return await withCheckedContinuation { c in
+            replies[id] = c
+            send(m)
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(limit))
+                self?.answer(id, nil)
+            }
+        }
+    }
+
+    private func answer(_ id: Int?, _ r: Reply?) {
+        if let id { replies.removeValue(forKey: id)?.resume(returning: r) }
+    }
+
+    /// A message of robind's for this window (docs/PROTOCOL.md). False: not one of them.
+    @discardableResult
+    func receive(_ m: [String: Any]) -> Bool {
+        let id = m["id"] as? Int
+        switch m["type"] as? String {
+        case "settings_state":
+            do { take(try SettingsState.decode(try JSONSerialization.data(withJSONObject: m))) }
+            catch { log("settings_state not readable") }
+        case "settings_set":
+            guard let k = (m["key"] as? String).flatMap(SettingKey.init) else { return true }
+            let v: SettingValue? = m["value"] is NSNull ? .null : (m["value"] as? Bool).map { .bool($0) } ?? (m["value"] as? String).map { .text($0) }
+            if let v { set(k, v, bySpeech: true) }
+        case "rule_checked": answer(id, .words(m["words"] as? [String] ?? []))
+        case "people_names": answer(id, .names(m["names"] as? [String] ?? [], m["more"] as? Int ?? 0))
+        case "settings_done": answer(id, .done(m["ok"] as? Bool ?? false, m["code"] as? String))
+        default: return false
+        }
+        return true
+    }
+
+    private func take(_ new: SettingsState) {
+        var s = new
+        s.replyTo = nil
+        fresh = true
+        if stopped { stopped = false }
+        if s != state { state = s }
+        if s.rules.file.ok { writtenQuiet = nil }
+        // me.md was changed outside while nothing here waits to be saved.
+        if visible, meLoaded, meProblem == .unreadable ? s.me.file.ok : s.me.file.rev != meBase { openMe() }
+        valuesChanged()
+        answer(new.replyTo, .state(new))
+    }
+
+    // MARK: notes beside a row
+
+    private func begin(_ row: RowID) {
+        let turn = (noteTurn[row] ?? 0) + 1
+        noteTurn[row] = turn
+        notes[row] = .saving(slow: false)
+        retries[row] = nil
+        later(row, turn, times.slow) { $0.notes[row] = .saving(slow: true) }
+    }
+
+    private func onRetry(_ row: RowID, _ act: @escaping (SettingsModel) -> Void) {
+        retries[row] = { [weak self] in if let self { act(self) } }
+    }
+
+    private func end(_ row: RowID, _ n: Note?) {
+        let turn = (noteTurn[row] ?? 0) + 1
+        noteTurn[row] = turn
+        notes[row] = n
+        switch n {
+        case .saved:
+            tell("Saved")
+            later(row, turn, times.saved) { $0.notes[row] = nil }
+        case .failed(let why, _): tell(why)
+        case .unconfirmed: tell(SettingsModel.unconfirmedText)
+        case .saving, nil: break
+        }
+    }
+
+    private func later(_ row: RowID, _ turn: Int, _ s: Double, _ act: @escaping @MainActor (SettingsModel) -> Void) {
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(s))
+            if let self, self.noteTurn[row] == turn { act(self) }
+        }
+    }
+
+    static let unconfirmedText = "Written, but Robin hasn’t confirmed it."
+
+    /// "Try again" beside a change that was not saved.
+    func tryAgain(_ row: RowID) { retries[row]?() }
+
+    /// "Check again": robind reads the files now and says which version it uses.
+    func checkAgain(_ row: RowID) {
+        guard let files else { return }
+        begin(row)
+        Task {
+            let url = row.file(files)
+            let rev = await onDisk { (try? Data(contentsOf: url)).map(SettingsFile.rev) }
+            let ok = await confirmed(rev, row.usesFile)
+            guard ok else { return end(row, .unconfirmed) }
+            if row == .brain { return finishSwitch(confirmed: true) }
+            let held = holds(row)
+            pending = pending.filter { $0.key.row != row }
+            edits.removeAll { $0.row == row }
+            // Another change came after ours: the control shows what is there now, and that was not saved here.
+            end(row, held ? .saved : nil)
+        }
+    }
+
+    /// The rule for "Saved": the answer to our own request names the version we wrote.
+    private func confirmed(_ rev: String?, _ file: KeyPath<SettingsState, FileState>) async -> Bool {
+        guard let rev, case .state(let s)? = await request("settings_reload") else { return false }
+        return s[keyPath: file].confirms(rev)
+    }
+
+    /// robind's state has what this row still waits for.
+    private func holds(_ row: RowID) -> Bool {
+        guard let state else { return false }
+        return pending.allSatisfy { $0.key.row != row || state.value($0.key) == $0.value } && edits.allSatisfy { $0.row != row || state.has($0.what) }
+    }
+
+    // MARK: settings.json
+
+    func value(_ k: SettingKey) -> SettingValue {
+        pending[k] ?? state?.value(k) ?? k.standard
+    }
+    func isOn(_ k: SettingKey) -> Bool { value(k) == .bool(true) }
+
+    /// robind can't use what the file has for this key.
+    func problem(_ k: SettingKey) -> String? {
+        guard pending[k] == nil, let state, state.problem(k) != nil else { return nil }
+        let used = switch state.value(k) {
+        case .bool(let on): on ? "On" : "Off"
+        case .text(let t): AIName(rawValue: t)?.title ?? "the best installed voice"
+        case .null: "the best installed voice"
+        }
+        return "settings.json has a value here that Robin can’t use, so it uses \(used)."
+    }
+
+    func set(_ k: SettingKey, _ v: SettingValue, bySpeech: Bool = false) {
+        guard files != nil, bySpeech || v != value(k) || notes[k.row] != nil else { return }
+        if bySpeech { spoken.insert(k) } else { spoken.remove(k) }
+        pending[k] = v
+        waiting[k] = v
+        begin(k.row)
+        valuesChanged()
+        guard !savingSettings else { return }
+        savingSettings = true
+        Task { await saveSettings() }
+    }
+
+    /// One write at a time. What changes meanwhile goes in the next one.
+    private func saveSettings() async {
+        guard let files else { return }
+        while !waiting.isEmpty {
+            let batch = waiting
+            waiting = [:]
+            let url = files.settings
+            let (rev, written, readable) = await onDisk { () -> (String?, Set<SettingKey>, Bool) in
+                var rev: String?, done: Set<SettingKey> = []
+                for (k, v) in batch {
+                    do { rev = try SettingsFile.set(k.rawValue, v.json, at: url); done.insert(k) }
+                    catch { return (rev, done, (try? SettingsFile.read(url)) != nil) }
+                }
+                return (rev, done, true)
+            }
+            for (k, v) in batch where !written.contains(k) && waiting[k] == nil {
+                notSaved(k, v, readable: readable)
+            }
+            guard !written.isEmpty else { continue }
+            let ok = await confirmed(rev, \.settingsFile)
+            for k in written where waiting[k] == nil {
+                if k == .brain { finishSwitch(confirmed: ok); continue }
+                spoken.remove(k)
+                if ok { pending[k] = nil }
+                end(k.row, ok ? .saved : .unconfirmed)
+            }
+            valuesChanged()
+        }
+        savingSettings = false
+    }
+
+    private func notSaved(_ k: SettingKey, _ v: SettingValue, readable: Bool) {
+        let why = readable ? "Robin can’t write to settings.json." : "Robin can’t read settings.json."
+        if k == .brain { switching = nil }
+        // robind uses what was said until it restarts, so the control keeps showing it.
+        let said = spoken.contains(k)
+        if !said { pending[k] = nil }
+        end(k.row, .failed(said ? "Applies until Robin restarts. \(why)" : "Not saved. \(why)", show: !readable))
+        onRetry(k.row) { m in
+            if k == .brain, case .text(let t) = v, let a = AIName(rawValue: t) { m.switchTo(a) } else { m.set(k, v, bySpeech: said) }
+        }
+        valuesChanged()
+    }
+
+    // MARK: the AI that answers
+
+    /// The one the radio buttons show.
+    var picked: AIName {
+        if let switching { return switching }
+        if case .text(let t) = value(.brain) { return AIName(rawValue: t) ?? .codex }
+        return .codex
+    }
+    /// ROBIN_BRAIN decides, whatever the file says.
+    var brainFixed: Bool { state?.settings.brain.source == "env" }
+
+    func pick(_ a: AIName) {
+        guard a != picked, live, !brainFixed, switching == nil, let state else { return }
+        let tasks = state.work.busy ? 1 : 0, jobs = state.work.jobs.count
+        if tasks + jobs > 0 { sheet = .switchAI(a, tasks: tasks, jobs: jobs) } else { switchTo(a) }
+    }
+
+    private func switchTo(_ a: AIName) {
+        guard files != nil else { return }
+        switching = a
+        set(.brain, .text(a.rawValue))
+    }
+
+    private func finishSwitch(confirmed ok: Bool) {
+        let a = picked
+        guard ok else {
+            switching = nil
+            return end(.brain, .unconfirmed)
+        }
+        Task {
+            // Back to the AI robind runs with: nothing to restart.
+            if waitsForRestart { await restartNow() }
+            switching = nil
+            pending[.brain] = nil
+            end(.brain, waitsForRestart ? nil : .saved)
+            if waitsForRestart { tell(a.didNotRestart) }
+        }
+    }
+
+    /// robind still runs with the AI from before.
+    var waitsForRestart: Bool { state?.restartNeeded.contains("brain") ?? false }
+
+    /// Restarts robind and waits for its first state. After 15 s without one it counts as stopped.
+    func restartNow() async {
+        guard !restarting else { return }
+        restarting = true
+        // A new connection alone says nothing: while the old robind ends, the app can reach that one again.
+        var back: Bool?
+        restartHelper { back = $0 }
+        let end = Date().addingTimeInterval(times.restart)
+        while Date() < end && back != false && !(back == true && fresh) { try? await Task.sleep(for: .milliseconds(50)) }
+        restarting = false
+        // Still there means that it was not restarted. A robind that comes later clears this.
+        if !fresh { stopped = true }
+    }
+
+    func signIn(_ a: AIName, replacingKey: Bool = false) {
+        guard live else { return }
+        if state?.state(of: a) == .apiKey && !replacingKey { sheet = .replaceKey(a); return }
+        // robind says how it goes in `settings_state`: signing in, then what the check found.
+        Task { _ = await request("ai_sign_in", ["ai": a.rawValue], within: times.signIn) }
+    }
+
+    // MARK: buttons
+
+    func show(_ row: RowID) { if let files { reveal(row.file(files)) } }
+
+    func perform(_ a: Act) {
+        switch a {
+        case .allowMicrophone: requestMicrophone()
+        case .openMicrophone: openPrivacy("Microphone")
+        case .showRules: if let files { reveal(files.rules) }
+        case .showSettings: if let files { reveal(files.settings) }
+        case .showSignIn: if let files { reveal(files.codexSignIn) }
+        case .restartRobin: relaunch()
+        case .signIn(let a): signIn(a)
+        case .cancelSignIn: Task { _ = await request("ai_sign_in_cancel") }
+        case .get(let a):
+            if let u = URL(string: a == .codex ? "https://developers.openai.com/codex/cli" : "https://code.claude.com/docs/en/setup") { open(u) }
+        }
+    }
+
+    func openPrivacy(_ pane: String) {
+        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_\(pane)") { open(u) }
+    }
+    func openSoundInput() { if let u = URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension?input") { open(u) } }
+    func openConnectors() { if let files { open(files.mcp) } }
+    func showTeach() { if let files { reveal(files.teach) } }
+    func showMe() { if let files { reveal(files.me) } }
+
+    func allowScreen() {
+        screenAsked = true
+        requestScreen()
+    }
+
+    // MARK: rules.md
+
+    var rulesReadable: Bool { state.map { !$0.rules.file.broken } ?? false }
+
+    /// robind's list with the changes that are on their way.
+    func rules(_ s: RulesFile.Section) -> [SettingsState.Rules.Rule] {
+        var list = s == .never ? state?.rules.never ?? [] : state?.rules.askFirst ?? []
+        for e in edits {
+            switch e.what {
+            case .add(let t, s) where !list.contains { $0.text == t }: list.append(.init(text: t, words: addedWords[t] ?? [], app: nil))
+            case .remove(let t, s): list.removeAll { $0.text == t }
+            default: break
+            }
+        }
+        return list
+    }
+    /// The words of rules that robind has not listed yet.
+    private var addedWords: [String: [String]] = [:]
+
+    var ignoredApps: [String] {
+        var list = state?.rules.ignoreApps ?? []
+        for e in edits {
+            switch e.what {
+            case .add(let t, .ignoreApps) where !list.contains(t): list.append(t)
+            case .remove(let t, .ignoreApps): list.removeAll { $0 == t }
+            default: break
+            }
+        }
+        return list
+    }
+
+    enum Quiet: Equatable { case unknown, off, on(Int, Int), ranges(Int), unread(Int) }
+    var quiet: Quiet {
+        guard let r = state?.rules, rulesReadable else { return .unknown }
+        for e in edits.reversed() {
+            if case .quiet(let t) = e.what { return t.flatMap(SettingsModel.range).map { .on($0, $1) } ?? .off }
+        }
+        if r.unreadQuiet > 0 { return .unread(r.unreadQuiet) }
+        if r.quiet.count > 1 { return .ranges(r.quiet.count) }
+        return r.quiet.first.map { .on($0.start, $0.end) } ?? .off
+    }
+    private static func range(_ s: String) -> (Int, Int)? {
+        let n = s.split(whereSeparator: { ":-".contains($0) }).compactMap { Int($0) }
+        return n.count == 4 ? (n[0] * 60 + n[1], n[2] * 60 + n[3]) : nil
+    }
+    private var lastQuiet = (22 * 60, 7 * 60)
+
+    func setQuiet(on: Bool) {
+        if case .on(let a, let b) = quiet { lastQuiet = (a, b) }
+        edit(.quiet, .quiet(on ? "\(clock(lastQuiet.0))-\(clock(lastQuiet.1))" : nil))
+    }
+    func setQuiet(from a: Int, to b: Int) { edit(.quiet, .quiet("\(clock(a))-\(clock(b))")) }
+
+    func ignore(_ app: String) {
+        guard !ignoredApps.contains(where: { $0.caseInsensitiveCompare(app) == .orderedSame }) else { return }
+        edit(.apps, .add(app, .ignoreApps))
+    }
+    func stopIgnoring(_ app: String) { edit(.apps, .remove(app, .ignoreApps)) }
+    func removeRule(_ text: String, _ s: RulesFile.Section) { edit(.rules, .remove(text, s)) }
+
+    /// A name with no app on this Mac. False while that is not known.
+    func isMissing(_ app: String) -> Bool {
+        installedApps.map { list in !list.contains { $0.caseInsensitiveCompare(app) == .orderedSame } } ?? false
+    }
+
+    func changeDraft(_ change: (inout RuleDraft) -> Void) {
+        let old = draft
+        var d = draft
+        change(&d)
+        if d.action.isEmpty && (d.other != old.other || d.app != old.app || !old.action.isEmpty) { d.words = nil }
+        guard d != old else { return }
+        draft = d
+        guard d.action.isEmpty, d.words == nil else { return }
+        wordCheck?.cancel()
+        wordCheck = Task { [times] in
+            try? await Task.sleep(for: .seconds(times.wordCheck))
+            guard !Task.isCancelled, !d.other.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            guard case .words(let w)? = await request("rule_check", ["text": d.line]), draft == d else { return }
+            draft.words = w
+        }
+    }
+
+    func addRule() {
+        guard draft.usable, live, rulesReadable else { return }
+        let line = draft.line, section: RulesFile.Section = draft.never ? .never : .askFirst
+        addedWords[line] = draft.words ?? draft.action.split(separator: " ").map(String.init)
+        draft = RuleDraft()
+        // There already: nothing to write.
+        if !rules(section).contains(where: { $0.text == line }) { edit(.rules, .add(line, section)) }
+    }
+
+    private func edit(_ row: RowID, _ what: RulesEdit) {
+        guard files != nil else { return }
+        nextEdit += 1
+        let e = Edit(id: nextEdit, row: row, what: what)
+        // An older change of this row that robind never confirmed gives way.
+        if notes[row] == .unconfirmed { edits.removeAll { $0.row == row } }
+        edits.append(e)
+        waitingEdits.append(e)
+        begin(row)
+        guard !savingRules else { return }
+        savingRules = true
+        Task { await saveRules() }
+    }
+
+    private enum Fault: Sendable { case unreadable, unwritable, refused, gone }
+
+    /// Each edit is made to the file as it is now, so a change made in an editor is kept.
+    private func saveRules() async {
+        guard let url = files?.rules else { return }
+        while !waitingEdits.isEmpty {
+            let batch = waitingEdits
+            waitingEdits = []
+            let what = batch.map(\.what), old = writtenQuiet ?? state?.rules.quiet.first?.text
+            let (rev, faults) = await onDisk { SettingsModel.apply(what, oldQuiet: old, to: url) }
+            for (i, f) in faults {
+                let e = batch[i]
+                edits.removeAll { $0.id == e.id }
+                end(e.row, .failed(notSavedText(e.row, f)))
+                onRetry(e.row) { $0.edit(e.row, e.what) }
+            }
+            let written = batch.indices.filter { faults[$0] == nil }.map { batch[$0] }
+            guard !written.isEmpty else { continue }
+            if case .quiet(let t)? = written.last(where: { if case .quiet = $0.what { true } else { false } })?.what { writtenQuiet = .some(t) }
+            let ok = await confirmed(rev, \.rules.file)
+            for row in Set(written.map(\.row)) where !waitingEdits.contains(where: { $0.row == row }) && !faults.contains(where: { batch[$0.key].row == row }) {
+                let mine = written.filter { $0.row == row }
+                // Of two changes to the quiet hours only the last counts.
+                let good = ok && (row == .quiet ? Array(mine.suffix(1)) : mine).allSatisfy { state?.has($0.what) == true }
+                if good { edits.removeAll { $0.row == row } }
+                end(row, good ? .saved : .unconfirmed)
+            }
+        }
+        savingRules = false
+    }
+
+    nonisolated private static func apply(_ edits: [RulesEdit], oldQuiet: String?, to url: URL) -> (rev: String?, faults: [Int: Fault]) {
+        func all(_ f: Fault) -> [Int: Fault] { Dictionary(uniqueKeysWithValues: edits.indices.map { ($0, f) }) }
+        guard let before = try? SettingsFile.text(url)?.text ?? "" else { return (nil, all(.unreadable)) }
+        var text = before, quiet = oldQuiet, faults: [Int: Fault] = [:]
+        for (i, e) in edits.enumerated() {
+            do {
+                switch e {
+                case .add(let t, let s): text = try RulesFile.add(t, to: s, in: text)
+                case .remove(let t, let s): text = RulesFile.remove(t, from: s, in: text)
+                case .quiet(let new):
+                    text = try RulesFile.setQuiet(old: quiet, new: new, in: text)
+                    quiet = new
+                }
+            } catch RulesFile.Problem.gone { faults[i] = .gone } catch { faults[i] = .refused }
+        }
+        let data = Data(text.utf8)
+        if faults.count < edits.count && text != before {
+            do { try SettingsFile.write(data, to: url, mode: nil) } catch { return (nil, all(.unwritable)) }
+        }
+        return (SettingsFile.rev(data), faults)
+    }
+
+    private func notSavedText(_ row: RowID, _ f: Fault) -> String {
+        switch f {
+        case .unreadable: return "Not saved. Robin can’t read rules.md."
+        case .refused: return "Not saved. rules.md can’t hold this line."
+        case .gone: return "Not saved. rules.md changed outside this window."
+        case .unwritable where row == .quiet:
+            if case .on(let a, let b) = quiet { return "Not saved. The old hours still apply: \(clock(a)) to \(clock(b))." }
+            return "Not saved. Quiet hours are still off."
+        case .unwritable: return "Not saved. Robin can’t write to rules.md."
+        }
+    }
+
+    // MARK: me.md
+
+    /// The part of a text over the limit, in bytes.
+    var meUnread: Int { max(0, meText.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count - meLimit) }
+    var meLimit: Int { state?.me.limit ?? 16_384 }
+
+    private enum MeFile: Sendable { case text(String, rev: String), unreadable }
+    nonisolated private static func readMe(_ url: URL) -> MeFile {
+        do {
+            guard let (t, rev) = try SettingsFile.text(url) else { return .text("", rev: "") }
+            return .text(t, rev: rev)
+        } catch { return .unreadable }
+    }
+
+    /// Shows the file, or the text that could not be saved last time. A text that waits to be saved stays.
+    private func openMe() {
+        guard let files, !meDirty, !savingMe else { return }
+        Task {
+            let (file, kept) = await onDisk { (SettingsModel.readMe(files.me), try? String(contentsOf: files.draft, encoding: .utf8)) }
+            guard !meDirty, !savingMe else { return }
+            meLoaded = true
+            guard case .text(let t, let rev) = file else { meProblem = .unreadable; return }
+            show(t, rev: rev)
+            // The first line of a draft names the version of me.md that it was made from.
+            guard let kept, let nl = kept.firstIndex(of: "\n") else { return }
+            meText = String(kept[kept.index(after: nl)...])
+            meBase = String(kept[..<nl])
+            meDirty = true
+            if meBase != rev { meProblem = .changed } else {
+                end(.me, .failed("Not saved yet"))
+                onRetry(.me) { $0.saveMeNow() }
+            }
+        }
+    }
+
+    private func show(_ t: String, rev: String) {
+        // The text area writes "\n". A file with "\r\n" on every line gets them back when it is saved.
+        let lines = t.utf8.count(where: { $0 == 10 }), crlf = t.replacingOccurrences(of: "\r\n", with: "\n")
+        meCRLF = lines > 0 && t.utf8.count - crlf.utf8.count == lines
+        meText = meCRLF ? crlf : t
+        meBase = rev
+        meDirty = false
+        meProblem = nil
+    }
+
+    func editMe(_ t: String) {
+        guard meLoaded, meProblem != .unreadable, t != meText else { return }
+        meText = t
+        meDirty = true
+        meTimer?.cancel()
+        meTimer = Task { [weak self, times] in
+            try? await Task.sleep(for: .seconds(times.meQuiet))
+            if !Task.isCancelled { await self?.saveMe() }
+        }
+    }
+
+    private func saveMeNow() { Task { await saveMe() } }
+
+    private enum MeResult: Sendable { case written(String), nothing, changed, unreadable, failed }
+
+    /// Never writes over a version the text did not come from.
+    nonisolated private static func writeMe(_ text: String, base: String, to url: URL) -> MeResult {
+        guard case .text(_, let rev) = readMe(url) else { return .unreadable }
+        guard rev == base else { return .changed }
+        if rev.isEmpty && text.isEmpty { return .nothing }
+        let data = Data(text.utf8)
+        do { try SettingsFile.write(data, to: url, mode: nil) } catch { return .failed }
+        return .written(SettingsFile.rev(data))
+    }
+
+    /// False when the draft could not be written either.
+    nonisolated private static func keep(_ text: String, base: String, at url: URL) -> Bool {
+        (try? SettingsFile.write(Data("\(base)\n\(text)".utf8), to: url, mode: 0o600)) != nil
+    }
+
+    private var meOut: String { meCRLF ? meText.replacingOccurrences(of: "\n", with: "\r\n") : meText }
+
+    private func saveMe() async {
+        guard let files, !savingMe else { return }
+        savingMe = true
+        defer { savingMe = false }
+        while meDirty && meProblem == nil {
+            meTimer?.cancel()
+            begin(.me)
+            let out = meOut, base = meBase
+            let r = await onDisk { () -> MeResult in
+                let r = SettingsModel.writeMe(out, base: base, to: files.me)
+                if case .written = r { try? FileManager.default.removeItem(at: files.draft) }
+                return r
+            }
+            // Typed during the write or the wait: that goes in the next round.
+            switch r {
+            case .written(let rev):
+                meBase = rev
+                guard meOut == out else { continue }
+                meDirty = false
+                let ok = await confirmed(rev, \.me.file)
+                if !meDirty { end(.me, ok ? .saved : .unconfirmed) }
+            case .nothing:
+                if meOut == out { meDirty = false }
+                end(.me, nil)
+            case .changed:
+                meProblem = .changed
+                end(.me, nil)
+                tell(SettingsModel.changedText)
+            case .unreadable: return await notSavedMe("Not saved. Robin can’t read me.md.", files)
+            case .failed: return await notSavedMe("Not saved. Robin can’t write to me.md.", files)
+            }
+        }
+        if meDirty { await keepDraft(files) }
+    }
+
+    private func notSavedMe(_ why: String, _ files: RobinFiles) async {
+        end(.me, .failed(why))
+        onRetry(.me) { $0.saveMeNow() }
+        await keepDraft(files)
+    }
+
+    private func keepDraft(_ files: RobinFiles) async {
+        let t = meText, base = meBase
+        _ = await onDisk { SettingsModel.keep(t, base: base, at: files.draft) }
+    }
+
+    static let changedText = "me.md changed outside this window."
+
+    /// "Use the file": what was typed here goes.
+    func useFile() {
+        guard let files, meProblem == .changed else { return }
+        Task {
+            let file = await onDisk { () -> MeFile in
+                try? FileManager.default.removeItem(at: files.draft)
+                return SettingsModel.readMe(files.me)
+            }
+            meDirty = false
+            if case .text(let t, let rev) = file { show(t, rev: rev) } else { meProblem = .unreadable }
+        }
+    }
+
+    /// "Keep mine": written over the version that is there now.
+    func keepMine() {
+        guard let files, meProblem == .changed else { return }
+        Task {
+            guard case .text(_, let rev) = await onDisk({ SettingsModel.readMe(files.me) }) else { return }
+            meBase = rev
+            meProblem = nil
+            await saveMe()
+        }
+    }
+
+    /// Robin quits: what was typed goes to the disk before this returns. False when it is nowhere on it.
+    func saveBeforeQuit() -> Bool {
+        guard let files, meDirty else { return true }
+        let out = meOut, base = meBase, shown = meText, blocked = meProblem != nil
+        return disk.sync {
+            if !blocked {
+                switch SettingsModel.writeMe(out, base: base, to: files.me) {
+                case .written, .nothing:
+                    try? FileManager.default.removeItem(at: files.draft)
+                    return true
+                default: break
+                }
+            }
+            return SettingsModel.keep(shown, base: base, at: files.draft)
+        }
+    }
+
+    // MARK: agents, login
+
+    func alerts(_ row: RowID) -> String? { row == .claudeCode ? agents?.claude : agents?.codex }
+    private var pendingAgents: [RowID: Bool] = [:]
+    func alertsOn(_ row: RowID) -> Bool { pendingAgents[row] ?? (alerts(row) == "on") }
+
+    func setAlerts(_ row: RowID, _ on: Bool) {
+        guard pendingAgents[row] == nil else { return }
+        pendingAgents[row] = on
+        agentsChanged.remove(row)
+        begin(row)
+        Task {
+            let ok = await setAgent(row == .claudeCode ? "claude" : "codex", on)
+            let now = await readAgents()
+            pendingAgents[row] = nil
+            agents = now
+            if ok {
+                agentsChanged.insert(row)
+                end(row, nil)
+                tell("Applies to new sessions")
+            } else {
+                end(row, .failed("Not saved. Robin can’t change its settings file."))
+                onRetry(row) { $0.setAlerts(row, on) }
+            }
+        }
+    }
+
+    func setOpenAtLogin(_ on: Bool) {
+        setLogin(on)
+        login = readLogin()
+        if (login == .on) == on || login == .needsApproval { end(.login, nil) } else {
+            end(.login, .failed("Not saved. macOS didn’t accept it."))
+            onRetry(.login) { $0.setOpenAtLogin(on) }
+        }
+    }
+
+    // MARK: names and activity
+
+    func showNames() {
+        sheet = .names
+        loadNames()
+    }
+
+    func loadNames() {
+        names = nil
+        namesProblem = nil
+        Task {
+            if case .names(let list, let more)? = await request("people_list") { names = (list, more) } else { namesProblem = "Robin hasn’t answered." }
+        }
+    }
+
+    /// The button of a question was pressed.
+    func confirm(_ s: Sheet) {
+        sheet = nil
+        switch s {
+        case .switchAI(let a, _, _): switchTo(a)
+        case .replaceKey(let a): signIn(a, replacingKey: true)
+        case .names: break
+        case .forget(let name):
+            sheet = .names
+            Task {
+                let r = await request("people_forget", ["name": name])
+                loadNames()
+                // `not_found`: gone already, which is what was asked.
+                if case .done(let ok, let code)? = r, ok || code == "not_found" { return }
+                namesProblem = r == nil ? SettingsModel.noAnswer : "Not forgotten. Robin can’t write its files."
+                tell(namesProblem ?? "")
+            }
+        case .clearNames: remove("people_clear", .people, "Not cleared. Robin can’t write its files.")
+        case .eraseActivity: remove("activity_erase", .activity, "Not erased. Robin can’t write its files.")
+        }
+    }
+
+    /// Cancel, Return or Esc.
+    func cancelSheet() {
+        if case .forget = sheet { sheet = .names } else { sheet = nil }
+    }
+
+    static let noAnswer = "Robin hasn’t confirmed it."
+
+    private func remove(_ type: String, _ row: RowID, _ failed: String) {
+        begin(row)
+        Task {
+            // The new count in `settings_state` shows that it worked.
+            if case .done(let ok, _)? = await request(type) { if ok { end(row, nil); return }; end(row, .failed(failed)) }
+            else { end(row, .failed(SettingsModel.noAnswer)) }
+            onRetry(row) { $0.remove(type, row, failed) }
+        }
+    }
+}
+
+extension SettingKey {
+    /// What applies while nothing is known.
+    var standard: SettingValue {
+        switch self {
+        case .brain: .text("codex")
+        case .voice: .null
+        case .speakAnswers, .rememberPeople: .bool(true)
+        case .ambientHelp, .notificationSummaries: .bool(false)
+        }
+    }
+}
+
+extension SettingsState {
+    func value(_ k: SettingKey) -> SettingValue {
+        switch k {
+        case .brain: .text(settings.brain.value)
+        case .voice: settings.voice.value.map { .text($0) } ?? .null
+        case .speakAnswers: .bool(settings.speakAnswers.value)
+        case .ambientHelp: .bool(settings.ambientHelp.value)
+        case .notificationSummaries: .bool(settings.notificationSummaries.value)
+        case .rememberPeople: .bool(settings.rememberPeople.value)
+        }
+    }
+
+    func problem(_ k: SettingKey) -> String? {
+        switch k {
+        case .brain: settings.brain.problem
+        case .voice: settings.voice.problem
+        case .speakAnswers: settings.speakAnswers.problem
+        case .ambientHelp: settings.ambientHelp.problem
+        case .notificationSummaries: settings.notificationSummaries.problem
+        case .rememberPeople: settings.rememberPeople.problem
+        }
+    }
+
+    /// The list from robind shows this edit.
+    func has(_ e: RulesEdit) -> Bool {
+        func holds(_ t: String, _ s: RulesFile.Section) -> Bool {
+            switch s {
+            case .never: rules.never.contains { $0.text == t }
+            case .askFirst: rules.askFirst.contains { $0.text == t }
+            case .ignoreApps: rules.ignoreApps.contains { $0.caseInsensitiveCompare(t) == .orderedSame }
+            case .quiet: rules.quiet.contains { $0.text == t }
+            }
+        }
+        return switch e {
+        case .add(let t, let s): holds(t, s)
+        case .remove(let t, let s): !holds(t, s)
+        case .quiet(let t): t.map { holds($0, .quiet) } ?? rules.quiet.isEmpty
+        }
+    }
+}
+
+extension RowID {
+    func file(_ f: RobinFiles) -> URL {
+        switch self {
+        case .quiet, .apps, .rules: f.rules
+        case .me: f.me
+        default: f.settings
+        }
+    }
+    var usesFile: KeyPath<SettingsState, FileState> {
+        switch self {
+        case .quiet, .apps, .rules: \.rules.file
+        case .me: \.me.file
+        default: \.settingsFile
+        }
+    }
+}
+
+// MARK: fixture mode (`--settings-fixture`)
+
+extension SettingsModel {
+    /// The second field of a fixture, `app`: what macOS and the app say, and the state of single controls.
+    struct Fixture: Decodable {
+        struct Voice: Decodable { var id: String, name: String }
+        struct Agents: Decodable { var claude: String, codex: String, canInstall: Bool }
+        struct Saving: Decodable { var state: String, text: String? }
+        var mic: Permissions.Mic?
+        var micName: String?
+        var screen, accessibility, calendarDenied, mailDenied: Bool?
+        var screenAsked: Bool?
+        var paused, restarting, stopped, offline, focusHeadline: Bool?
+        var earsProblem: String?
+        var lastHeard: String?
+        var level: Float?
+        var minuteOfDay: Int?
+        var nowMs: Double?
+        var me: String?
+        var meChanged: Bool?
+        var login: LoginState?
+        var agents: Agents?
+        var agentsChanged: [String]?
+        var voices: [Voice]?
+        var bestVoice: String?
+        var apps: [String]?
+        /// `saving`, `saved`, `failed` with its text, or `unconfirmed`, by the name of a row.
+        var saves: [String: Saving]?
+        /// The words of a rule being written, none of which counts.
+        var otherWords: String?
+        var asksToClearNames: Bool?
+    }
+
+    /// A model that shows a file and does nothing: no closure is set, and without `files` nothing is written.
+    static func fixture(_ data: Data) throws -> SettingsModel {
+        struct Outer: Decodable { var app: Fixture? }
+        let d = JSONDecoder()
+        d.keyDecodingStrategy = .convertFromSnakeCase
+        let m = SettingsModel(files: nil), f = try d.decode(Outer.self, from: data).app
+        m.state = try SettingsState.decode(data)
+        m.meLoaded = true
+        guard let f else { return m }
+        m.permissions = Permissions(mic: f.mic ?? .allowed, micName: f.micName ?? "", screen: f.screen ?? true, accessibility: f.accessibility ?? true,
+                                    calendarDenied: f.calendarDenied ?? false, mailDenied: f.mailDenied ?? false)
+        m.screenAsked = f.screenAsked ?? false
+        m.paused = f.paused ?? false
+        m.restarting = f.restarting ?? false
+        m.stopped = f.stopped ?? false
+        m.offline = f.offline ?? false
+        m.focusHeadline = f.focusHeadline ?? false
+        m.earsProblem = f.earsProblem
+        m.lastHeard = f.lastHeard
+        m.level.value = f.level ?? 0
+        if let v = f.minuteOfDay { m.minuteOfDay = v }
+        if let v = f.nowMs { m.nowMinute = Int(v / 60_000) }
+        m.meText = f.me ?? ""
+        m.meProblem = f.meChanged == true ? .changed : nil
+        m.login = f.login ?? .off
+        m.agents = f.agents.map { AgentState(claude: $0.claude, codex: $0.codex, canInstall: $0.canInstall) }
+        m.agentsChanged = Set((f.agentsChanged ?? []).compactMap(RowID.init))
+        m.voices = (f.voices ?? []).map { VoiceOption(id: $0.id, name: $0.name) }
+        m.bestVoice = f.bestVoice ?? ""
+        m.installedApps = f.apps
+        for (k, v) in f.saves ?? [:] {
+            guard let row = RowID(rawValue: k) else { continue }
+            switch v.state {
+            case "saving": m.notes[row] = .saving(slow: true)
+            case "saved": m.notes[row] = .saved
+            case "failed": m.notes[row] = .failed(v.text ?? "")
+            default: m.notes[row] = .unconfirmed
+            }
+        }
+        if let w = f.otherWords { m.draft = RuleDraft(action: "", other: w, words: []) }
+        if f.asksToClearNames == true, let n = m.state?.people.count { m.sheet = .clearNames(n) }
+        return m
+    }
+}

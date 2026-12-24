@@ -24,8 +24,6 @@ private struct Shot: @unchecked Sendable { let image: CGImage }
 final class ScreenLook {
     private let daemon: Daemon
     private let fixedImage: String?
-    var onHint: ((String) -> Void)?
-    private var requestedOnce = false
     nonisolated static let maxWidth = 1280
 
     init(daemon: Daemon, fixedImage: String?) {
@@ -35,7 +33,8 @@ final class ScreenLook {
 
     static var screenAllowed: Bool { CGPreflightScreenCaptureAccess() }
 
-    /// Asks for Screen Recording if it is not granted. macOS shows its prompt only once per app.
+    /// Asks for Screen Recording if it is not granted: the button in Settings, and nothing else. macOS shows its prompt
+    /// only once per app.
     static func requestIfNeeded() {
         if !screenAllowed { log("screen recording not granted: asking"); _ = CGRequestScreenCaptureAccess() }
     }
@@ -120,15 +119,7 @@ final class ScreenLook {
             base["t_captured"] = nowMs()
             return send(Shot(image: src), base, walk)
         }
-        guard ScreenLook.screenAllowed else {
-            if !requestedOnce {
-                requestedOnce = true
-                // Shows the system prompt once. After that the menu item opens System Settings.
-                _ = CGRequestScreenCaptureAccess()
-            }
-            onHint?("Allow Screen Recording in this menu, then restart Robin")
-            return fail(id, "denied", base)
-        }
+        guard ScreenLook.screenAllowed else { return fail(id, "denied", base) }
         let pxW = Int(bounds.width * screen.backingScaleFactor)
         let pxH = Int(bounds.height * screen.backingScaleFactor)
         Task { @MainActor in

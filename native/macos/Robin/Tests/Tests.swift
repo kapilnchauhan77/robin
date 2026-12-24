@@ -14,6 +14,7 @@ struct Tests {
     }
 
     static func main() {
+        runAsHelper()
         shortcutsFollowTheLayout()
         approvalKeys()
         approvalClicks()
@@ -24,6 +25,8 @@ struct Tests {
         speechEnd()
         skillArguments()
         aHeadsetThatSwitchesIsReopenedAtOnce()
+        settingsFileTests()
+        settingsTests()
         print(failed == 0 ? "ok" : "\(failed) failed")
         exit(failed == 0 ? 0 : 1)
     }

@@ -97,9 +97,22 @@ final class Ears: @unchecked Sendable {
     var onStatus: ((String) -> Void)?
     /// Why Robin cannot hear at all, for the mark (at most 40 characters). nil: it can again.
     var onProblem: ((String?) -> Void)?
+    /// The sentence that began with "Robin", once it is over (main queue). For the settings window, which keeps the last
+    /// one in memory: never logged.
+    var onHeard: ((String) -> Void)?
+    /// How loud the microphone is, from 0 (a quiet room) to 1, about 15 times a second (main queue). Set only while someone
+    /// looks at it: without it nothing is measured. 0 when listening is paused.
+    var onLevel: ((Float) -> Void)? {
+        get { lock.withLock { levelTo } }
+        set { lock.withLock { levelTo = newValue } }
+    }
 
     private let tracker = EnergyTracker()
     private let lock = NSLock()           // guards everything below
+    private var levelTo: ((Float) -> Void)?
+    private var levelAt = 0.0
+    /// The pause between two looks at the microphone permission, cut short by requestMicrophone().
+    private var permissionWait: Task<Void, Never>?
     private var paused = false
     private var utterance = 1
     private var lastText = ""
@@ -208,6 +221,16 @@ final class Ears: @unchecked Sendable {
 
     func start() { Task { await run() } }
 
+    /// macOS asks for the microphone. Only a press on "Allow microphone" calls this, never Robin on its own. After a yes
+    /// Robin starts to listen at once.
+    func requestMicrophone() {
+        Task { [self] in
+            let ok = await AVCaptureDevice.requestAccess(for: .audio)
+            log("microphone asked ok=\(ok)")
+            if ok { lock.withLock { permissionWait }?.cancel() }
+        }
+    }
+
     func setPaused(_ p: Bool) {
         lock.lock()
         paused = p
@@ -224,7 +247,7 @@ final class Ears: @unchecked Sendable {
             guard micReady else { scheduleMicRebuild(); return }
             do { try e.start() } catch { log("resume failed: \(error.localizedDescription)"); scheduleMicRebuild() }
         }
-        if p { onStatus?("Paused") }
+        if p { sendLevel(0); onStatus?("Paused") }
         else { onStatus?(audioFile != nil ? "Listening (test audio)" : waiting ?? "Starting microphone") }
     }
 
@@ -260,11 +283,15 @@ final class Ears: @unchecked Sendable {
 
     private func run() async {
         if audioFile == nil {
-            let ok = await AVCaptureDevice.requestAccess(for: .audio)
-            if !ok {
-                log("microphone denied")
+            // Never asked, or refused: the settings window offers the button for each.
+            if AVCaptureDevice.authorizationStatus(for: .audio) != .authorized {
+                log("microphone not allowed")
                 wait(for: "Microphone access needed")
-                while AVCaptureDevice.authorizationStatus(for: .audio) != .authorized { try? await Task.sleep(for: .seconds(3)) }
+                while AVCaptureDevice.authorizationStatus(for: .audio) != .authorized {
+                    let t = Task<Void, Never> { try? await Task.sleep(for: .seconds(3)) }
+                    lock.withLock { permissionWait = t }
+                    await t.value
+                }
                 log("microphone allowed")
                 lock.withLock { waitingFor = nil }
                 onProblem?(nil)
@@ -477,17 +504,37 @@ final class Ears: @unchecked Sendable {
         if full.isEmpty && lastText.isEmpty { return }
         let u = utterance
         utterance += 1; lastText = ""; sentEnd = end
+        if let s = Ears.toRobin(full) { DispatchQueue.main.async { self.onHeard?(s) } }
         if traceText { log("trace u=\(u) final=true end=\(end.map { String(Int($0)) } ?? "-") heard=\(Int(heard)) text=\(full)") }
         log("transcript u=\(u) words=\(wordCount(full)) final=true")
         daemon.send(["type": "transcript", "utterance": u, "text": full, "final": true,
                      "t_speech_end": end as Any? ?? NSNull(), "t_heard": heard])
     }
 
+    /// The text from the first sentence that begins with the wake word: "Okay. Robin, quit Mail." gives "Robin, quit Mail."
+    static func toRobin(_ text: String) -> String? {
+        text.range(of: #"(?is)(?:^|(?<=[.?!]\s))(?:(?:hey|ok|okay),?\s+)?rob[iy]n\b.*"#, options: .regularExpression).map { String(text[$0]) }
+    }
+
     /// The sound level of the audio that goes to the recogniser.
     func hear(_ p: UnsafePointer<Float>, count: Int, rate: Double, arrivalMs: Double) {
         tracker.feed(p, count: count, rate: rate, arrivalMs: arrivalMs)
         speechEndChanged()
+        let due = lock.withLock { () -> Bool in
+            guard levelTo != nil, count > 0, arrivalMs - levelAt >= 66 else { return false }
+            levelAt = arrivalMs
+            return true
+        }
+        guard due else { return }
+        var sum: Float = 0
+        for i in 0..<count { sum += p[i] * p[i] }
+        // -50 dB is a quiet room, -10 dB a loud voice close by.
+        let db = 10 * log10(max(sum / Float(count), 1e-9))
+        sendLevel(min(1, max(0, (db + 50) / 40)))
     }
+
+    /// Read again on the main queue: a level that arrives after the window closed goes nowhere.
+    private func sendLevel(_ v: Float) { DispatchQueue.main.async { self.onLevel?(v) } }
 
     /// The recogniser often has the whole command before 100 ms of quiet has passed, so the text it sent carried no
     /// speech-end time. When that time becomes known, the same text goes again with it.

@@ -546,11 +546,11 @@ final class Ears: @unchecked Sendable {
     // MARK: results
 
     private static func join(_ a: String, _ b: String) -> String {
-        a.isEmpty ? b : b.isEmpty ? a : hasWords(b) ? a + " " + b : a + b
+        a.isEmpty ? b : b.isEmpty ? a : hasWords(b) ? a + " " + b : a.hasSuffix(b) ? a : a + b
     }
 
     /// The recogniser can send the "?" of a question as a result of its own, with a time after the quiet. A piece without
-    /// letters or digits belongs to the text before it.
+    /// letters or digits belongs to the text before it. A forced finalise can send the same one again.
     private static func hasWords(_ t: String) -> Bool { t.contains { $0.isLetter || $0.isNumber } }
 
     /// Quiet after speech before the utterance is closed, by what it says so far.

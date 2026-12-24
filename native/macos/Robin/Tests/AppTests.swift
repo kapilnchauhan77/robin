@@ -264,6 +264,7 @@ struct AppTests {
         let mark: Ears.Part = ("?", 3.4, 4.1)
         let order: [Ears.Part] = [(" Robin, open ", 4.2, 5.2), ("Notes", 5.2, 5.8)]
         for (how, results) in [("alone", [(q, true), ([mark], false), ([mark], true), (order, true)]),
+                               ("that comes twice", [(q, true), ([mark], true), ([mark], true), (order, true)]),
                                ("that never becomes final", [(q, true), ([mark], false), (order, false), (order, true)]),
                                ("before the next order", [(q, true), ([mark] + order, false), ([mark] + order, true)]),
                                ("after its question in one result", [(q + [mark] + order, true)])] {

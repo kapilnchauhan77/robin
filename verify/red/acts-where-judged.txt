@@ -15,3 +15,9 @@ FAIL line 738: a script behind a slow one
 FAIL line 748: the files after the stop stay, and the cards do not freeze
 FAIL line 749: it says what is done
 FAIL line 753: nothing moves when one path is refused
+Seeded defects, by hand, three in one copy of Hands.swift and AXSnapshot.swift (no look at the stop before a step, no check of the focus, no flag for what is nested too deep)
+FAIL line 696: the page gave the focused button another label
+FAIL line 699: the page moved the focus
+FAIL line 732: the question beside the button is nested too deep
+FAIL line 734: more children than are read
+FAIL line 772: a step that has not begun

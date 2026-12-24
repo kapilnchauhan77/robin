@@ -21,3 +21,10 @@ test hands::tests::the_card_for_a_draft_says_who_gets_which_mail ... FAILED
 test result: FAILED. 142 passed; 11 failed; 0 ignored; 0 measured; 914 filtered out; finished in 1.18s
 test rules::tests::a_heading_counts_as_people_write_it_and_an_unknown_one_is_reported ... FAILED
 test rules::tests::an_ignored_app_is_found_by_the_name_a_person_writes ... FAILED
+
+Seeded defects, by hand, eleven in three copies of rules.rs and hands.rs (an unknown heading ends nothing or counts nothing, no other wordings, no focus in keys and typing, an old draft under the same id, no count of further recipients)
+test hands::tests::a_never_rule_refuses_other_words_for_the_same_thing ... FAILED
+test hands::tests::the_card_for_a_draft_says_who_gets_which_mail ... FAILED
+test hands::tests::typing_and_keys_name_the_control_with_the_focus_they_were_judged_by ... FAILED
+test rules::tests::lines_under_an_unknown_heading_are_never_mixed_into_a_section_in_silence ... FAILED
+test result: FAILED. 104 passed; 4 failed; 0 ignored; 0 measured; 961 filtered out; finished in 0.15s

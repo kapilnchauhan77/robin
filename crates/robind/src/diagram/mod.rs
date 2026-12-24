@@ -3967,6 +3967,13 @@ mod tests {
         // The next order is no name.
         let (cards, _, sent) = after("remove them", async |c| c.on_request("add a queue", Some(now_ms())).await).await;
         assert_eq!((cards, sent), (vec![REMOVE_WHAT.to_string()], vec!["add a queue".to_string()]));
+        // Unless it is on the board: the model gets the order and the name.
+        let (cards, _, sent) = after("remove them", async |c| {
+            c.st.as_mut().unwrap().turn = Some(turn(vec![]));
+            answer(c, 1, r#"{"node":{"id":"a","label":"Label Printer"}}"#).await;
+            c.on_request("label printer", Some(now_ms())).await;
+        }).await;
+        assert_eq!((cards, sent), (vec![], vec!["remove the …".to_string(), "label printer".to_string()]));
         // The drawing ends: no order is taken any more, so none is asked for.
         let (cards, marks, sent) = after("remove them", async |c| c.ask_stop().await).await;
         assert_eq!((cards, sent), (vec![NOT_REMOVED.to_string()], vec![]));

@@ -73,6 +73,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
             guard let self, nowMs() - self.ownEscAt > 500 else { return }
             self.daemon.send(["type": "user_input", "kind": "esc", "t": nowMs()])
         }
+        ink.onTextClosed = { [weak self] id in self?.daemon.send(["type": "card_closed", "id": id]) }
         presence.onScreensChanged = { [weak self] in self?.choice.relayout() }
         ink.onShown = { [weak self] id, snapped in
             self?.daemon.send(["type": "ink_shown", "id": id, "t_shown": nowMs(), "snapped": snapped])
@@ -101,7 +102,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
             // Nor of its task, question or drawing.
             let wasBusy = self.presence.isBusy
             let asked = self.choice.dismissAll()
-            self.ink.clear()
+            self.ink.newDaemon()
             if let p = self.earsProblem { self.presence.fromDaemon(state: "error", label: p) }
             else { self.presence.fromDaemon(state: "idle", label: nil) }
             if wasBusy || asked { self.ink.showCard("I restarted. Please ask again.", ttlMs: 8000, error: false) }
@@ -294,7 +295,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
             }
         case "card":
             guard let t = m["text"] as? String else { return }
-            ink.showCard(t, ttlMs: m["ttl_ms"] as? Double ?? 8000, error: m["error"] as? Bool ?? false)
+            ink.showCard(t, ttlMs: m["ttl_ms"] as? Double ?? 8000, error: m["error"] as? Bool ?? false, id: m["id"] as? String)
+        case "card_text":
+            guard let id = m["id"] as? String, let t = m["text"] as? String else { return }
+            ink.growCard(id: id, t)
         case "act":
             if let a = m["action"] as? [String: Any], let k = a["keys"] as? String, ["esc", "escape"].contains(k.lowercased()) { ownEscAt = nowMs() }
             hands.handle(m)

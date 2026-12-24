@@ -404,7 +404,9 @@ impl Screen {
                 self.choice = Some((id.clone(), now + *ttl_ms as f64));
                 self.shown_until = 0.0;
             }
-            Outgoing::Card { ttl_ms, .. } | Outgoing::Ink { ttl_ms, .. } => self.shown_until = self.shown_until.max(now + *ttl_ms as f64),
+            // An answer that is still arriving: the next piece, or its card, comes within the second.
+            Outgoing::CardText { .. } => self.shown_until = self.shown_until.max(now + 1000.0),
+            Outgoing::Card { ttl_ms, .. } | Outgoing::AnswerCard { ttl_ms, .. } | Outgoing::Ink { ttl_ms, .. } => self.shown_until = self.shown_until.max(now + *ttl_ms as f64),
             Outgoing::ClearInk => self.shown_until = 0.0,
             Outgoing::DismissChoice { id } => self.answered(id),
             _ => {}
@@ -1211,6 +1213,11 @@ mod tests {
         // A Look answer: its card and ink until they expire.
         s.sent(2000.0, &Outgoing::Card { text: "It is the Export button.".into(), ttl_ms: 8000, error: false });
         assert!(!s.free(9000.0) && s.free(10_000.0));
+        // An answer still arriving, then its card.
+        s.sent(10_100.0, &Outgoing::CardText { id: "l1".into(), text: "It is".into() });
+        assert!(!s.free(10_200.0));
+        s.sent(10_200.0, &Outgoing::AnswerCard { id: "l1".into(), text: "It is here.".into(), ttl_ms: 8000, error: false });
+        assert!(!s.free(18_000.0) && s.free(18_200.0));
         // A Hands approval: until dismissed.
         s.sent(11_000.0, &Outgoing::ChoiceCard { id: "h1".into(), text: "Press Send?".into(), yes: "Send".into(), no: "Cancel".into(), ttl_ms: 60_000, options: vec![] });
         assert!(!s.free(12_000.0));

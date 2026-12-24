@@ -27,6 +27,8 @@ struct Tests {
         aHeadsetThatSwitchesIsReopenedAtOnce()
         settingsFileTests()
         settingsTests()
+        growingAnswer()
+        growingCardStaysInPlace()
         print(failed == 0 ? "ok" : "\(failed) failed")
         exit(failed == 0 ? 0 : 1)
     }
@@ -52,6 +54,52 @@ struct Tests {
         check(!settled((0, 0), (0, 0)) && !settled((0, 1), (48000, 1)), "a device without a rate is still switching")
         check(!settled((24000, 1), (48000, 1)) && !settled((48000, 2), (48000, 1)), "a stale format is not settled")
         check(settled((48000, 1), (48000, 1)) && settled((48000, 1), (48000, 3), any: true), "the same format is, and voice processing may add channels")
+    }
+
+    static func growingAnswer() {
+        var a = GrowingAnswer()
+        check(a.more("l1") && a.more("l1") && a.end("l1"), "the text grows and its card ends it")
+        check(!a.more("l1"), "text after its card is dropped")
+        check(a.more("l2"), "the next question starts fresh")
+        check(a.close(byUser: true) == "l2", "robind hears which text the user closed")
+        check(!a.more("l2") && !a.end("l2"), "text the user closed does not come back, nor its card")
+        check(a.end(nil) && a.more("l3"), "other cards and the next question still show")
+        check(a.close() == nil && !a.more("l3") && a.end("l3"), "a cleared text does not grow on, and its card shows")
+        check(a.close(byUser: true) == nil && a.end("l3"), "Esc on the whole answer is not Esc on a growing one")
+        check(a.more("l4") && a.end(nil) && !a.more("l4") && a.end("l4"), "another card is not overwritten by more text, only by the whole answer")
+    }
+
+    /// A panel that is laid out but never comes on the screen.
+    final class HiddenPanel: NSPanel {
+        override func orderFrontRegardless() {}
+    }
+
+    static func growingCardStaysInPlace() {
+        let card = Card(panel: HiddenPanel(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: true))
+        let long = String(repeating: "Words that fill the card. ", count: 60)
+        func top() -> [CGFloat] { [card.panel.frame.minX, card.panel.frame.maxY, card.panel.frame.width] }
+        card.show("Short.", ttlMs: 8000, error: false)
+        let short = card.panel.frame
+        // Marks: none, one that only a long text reaches, and one that also takes the bottom of the screen.
+        let below = NSRect(x: short.midX, y: short.minY - 40, width: 10, height: 10)
+        let s = NSScreen.main?.visibleFrame ?? .zero
+        for avoid in [[], [below], [below, NSRect(x: s.midX, y: s.minY + 100, width: 10, height: 10)]] {
+            card.hide()
+            card.avoid = avoid
+            card.grow("It is")
+            let at = top()
+            for t in ["It is the Save button.", String(long.prefix(250)), long] {
+                card.grow(t)
+                check(top() == at, "the text does not move as it grows")
+                check(!avoid.contains { $0.intersects(card.panel.frame) }, "the marks stay clear")
+            }
+            card.grow("It is the Save button.")
+            card.show("It is the Save button.", ttlMs: 8000, error: false, ends: true)
+            check(top() == at, "nor when the whole answer ends it")
+        }
+        card.avoid = []
+        card.show("Short.", ttlMs: 8000, error: false)
+        check(card.panel.frame == short, "another card has its own size and place")
     }
 
     static func layout(_ id: String) -> KeyLayout? {

@@ -90,6 +90,8 @@ enum Ev {
     /// From a Look model task: first token time, the marks array (complete), or the whole answer.
     LookFirst(String, u32, f64),
     LookMarks(String, u32, String),
+    /// The answer's text so far.
+    LookSay(String, u32, String),
     LookDone(String, u32, Result<String, String>),
     /// From a Hands model task: the whole answer to one plan.
     HandsDone(String, u32, Result<String, String>),
@@ -1843,6 +1845,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let h = tokio::task::spawn_local(async move {
                 let (id, n) = (job.id.clone(), job.attempt);
                 let mut marks_sent = false;
+                let mut say = look::SayStream::default();
                 let res = async {
                     let mut s = pool.take(now_ms()).await?;
                     let turn = s.turn(job.content, |e| match e {
@@ -1855,6 +1858,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     marks_sent = true;
                                     let _ = tx.send(Ev::LookMarks(id.clone(), n, m.to_string()));
                                 }
+                            }
+                            if let Some(s) = say.next(now_ms(), t) {
+                                let _ = tx.send(Ev::LookSay(id.clone(), n, s));
                             }
                         }
                     });
@@ -2131,7 +2137,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         m => m,
                     };
-                    if let robind::ipc::Outgoing::Card { ttl_ms, .. } = &m {
+                    if let robind::ipc::Outgoing::Card { ttl_ms, .. } | robind::ipc::Outgoing::AnswerCard { ttl_ms, .. } = &m {
                         b.guide.hold(now_ms(), *ttl_ms);
                     }
                     if let (Some(c), Ok(buf)) = (client, look::frame(&m, &b.rules.get())) {
@@ -2375,7 +2381,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         match m {
             O::CaptureScreen { id, ax } => Some(format!("capture_screen {id} ax={ax}")),
             O::Ink { id, marks, .. } => Some(format!("ink {id} marks={}", marks.len())),
-            O::Card { error, .. } => Some(format!("card error={error}")),
+            O::Card { error, .. } | O::AnswerCard { error, .. } => Some(format!("card error={error}")),
             O::ClearInk => Some("clear_ink".into()),
             O::DismissChoice { id } => Some(format!("dismiss_choice {id}")),
             O::Act { id, action, .. } => Some(format!("act {id} {}", action["kind"].as_str().unwrap_or(""))),
@@ -2649,6 +2655,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Ev::LookFirst(id, n, t) => b.look.on_first_token(t, &id, n),
                     Ev::LookMarks(id, n, m) => {
                         let outs = b.look.on_marks(now_ms(), &id, n, &m);
+                        flush(outs, &client, &mut audit, &mut b, &dg);
+                    }
+                    Ev::LookSay(id, n, s) => {
+                        let outs = b.look.on_say(now_ms(), &id, n, s);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                     Ev::LookDone(id, n, res) => {
@@ -3024,6 +3034,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 o.extend(b.guide.on_user_input(now, &kind, key.as_deref()));
                                 o.extend(b.hands.on_user_input(now, &kind, key.as_deref()));
                                 o
+                            }
+                            Incoming::CardClosed { id } => {
+                                eprintln!("robind: card_closed {id}");
+                                b.look.on_card_closed(now, &id)
                             }
                             Incoming::Choice { id, ok, option, text, why } => {
                                 b.screen.answered(&id);

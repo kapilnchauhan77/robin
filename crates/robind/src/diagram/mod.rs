@@ -179,8 +179,8 @@ pub fn spawn(cfg: Config, out: UnboundedSender<Out>) -> Handle {
 // Speech that starts again before the boundary (a `voice` message from the app, or new words) holds the buffer
 // until that utterance ends, so "and" + "then the API" go together. An utterance can also go on for minutes (the app
 // keeps it open over short pauses): its text is taken in parts, after a pause (COMMIT_LATE_MS), at a finished
-// sentence, or every LONG_WORDS words (LONG_WORDS_FREE while the model has nothing to do), and what comes later is the
-// next part. Requests to Robin ("Robin, add a box called Payments") go at once, after whatever was said before them.
+// sentence, or every LONG_WORDS words (`long_words`: fewer while the model has nothing to do), and what comes later is
+// the next part. Requests to Robin ("Robin, add a box called Payments") go at once, after whatever was said before them.
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Piece {
@@ -247,6 +247,11 @@ pub const COMMIT_LATE_MS: f64 = 1500.0;
 pub const LONG_WORDS: usize = 30;
 /// The same while no turn runs: nothing is gained by waiting, and at 30 words the speaker sees nothing for 11 s.
 pub const LONG_WORDS_FREE: usize = 20;
+/// How many words of `rest` make a stretch that goes. Words that begin as an order wait longer: in two pieces they are
+/// talk, and the model does not do what they ask. The engine counts with the same limit.
+pub fn long_words(rest: &str, turn_runs: bool) -> usize {
+    if turn_runs || crate::engine::begins_as_order(&normalize(rest)) { LONG_WORDS } else { LONG_WORDS_FREE }
+}
 /// The newest words of an utterance still being spoken stay back: the recogniser may still change them.
 const HOLD_BACK_WORDS: usize = 5;
 /// A finished sentence this long is sent while the speaker goes on.
@@ -629,7 +634,7 @@ impl Tracker {
             if self.buf_words() >= BOUNDARY_WORDS {
                 out.extend(self.flush());
             }
-        } else if let Some(n) = settled_words(self.open_text(), if self.turn_runs { LONG_WORDS } else { LONG_WORDS_FREE }) {
+        } else if let Some(n) = settled_words(self.open_text(), long_words(self.open_text(), self.turn_runs)) {
             // Someone explaining does not stop for the drawing: what is settled goes while they talk.
             self.take(now, Some(n));
             out.extend(self.flush());
@@ -1403,7 +1408,9 @@ impl Ctl {
         self.spare_at = None;
         let Some(codex) = self.cfg.codex.clone().filter(|_| self.cfg.spare) else { return };
         self.next_sid += 1;
-        self.spare = Some(Slot::new(Session::spawn_codex(self.next_sid, codex, self.sess_tx.clone()), WARM_TURN, 0));
+        let s = Session::spawn_codex(self.next_sid, codex, self.sess_tx.clone());
+        s.set_unasked(true);
+        self.spare = Some(Slot::new(s, WARM_TURN, 0));
         self.spare_at = Some(now + SPARE_CHECK_MS);
     }
 
@@ -1445,6 +1452,7 @@ impl Ctl {
             return None;
         }
         let s = self.spare.take()?;
+        s.s.set_unasked(false);
         eprintln!("robind: diagram session {} was a spare, ready={} age={:.0} s", s.s.id, s.ready, (now - s.started) / 1000.0);
         Some(s)
     }
@@ -1469,11 +1477,14 @@ impl Ctl {
             }
             Event::Exited => false,
         };
+        // Its thread was open: the account came, and the first message went after it.
+        let opened = slot.first.is_none();
         if !ok {
             eprintln!("robind: spare diagram session failed");
             self.drop_spare();
-            // On a busy Mac the app-server can miss its first start: the next one is made soon after it is up.
-            self.spare_at = Some(now + if self.codex_works(now) { SPARE_RETRY_MS } else { SPARE_CHECK_MS });
+            // On a busy Mac the app-server can miss its first start: the next one is made soon after it is up. After a
+            // turn that failed it is not: each one is billed.
+            self.spare_at = Some(now + if opened || self.codex_works(now) { SPARE_RETRY_MS } else { SPARE_CHECK_MS });
         } else if slot.ready {
             eprintln!("robind: spare diagram session {} ready in {:.0} ms", slot.s.id, now - slot.started);
         }
@@ -2883,7 +2894,7 @@ mod tests {
     /// Runs the session events until `done`.
     async fn until(c: &mut Ctl, events: &mut UnboundedReceiver<(u64, Event)>, done: impl Fn(&Ctl) -> bool) {
         while !done(c) {
-            let (sid, ev) = tokio::time::timeout(Duration::from_secs(10), events.recv()).await.expect("no more events").unwrap();
+            let (sid, ev) = tokio::time::timeout(Duration::from_secs(30), events.recv()).await.expect("no more events").unwrap();
             c.on_session(sid, ev).await;
         }
     }
@@ -3011,6 +3022,45 @@ mod tests {
         c.on_session(sid, Event::Exited).await;
         assert!(c.spare.is_none() && c.spare_at.unwrap() <= now_ms() + SPARE_CHECK_MS);
         assert!(marks(&mut seen).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_spare_that_fails_leaves_codex_to_the_questions_people_ask() {
+        for first in ["stall", "limit"] {
+            let f = crate::codex::fake::Fake::new();
+            let (mut c, _seen, mut events, _) = codex_ctl(&f).await;
+            let codex = c.cfg.codex.clone().unwrap();
+            let look = codex.thread("look", "low").await.unwrap();
+            c.make_spare(now_ms());
+            c.spare.as_mut().unwrap().first = Some(first.into());
+            until(&mut c, &mut events, |c| c.spare.is_none()).await;
+            assert_eq!(turns_run(&f), 1);
+            assert!(codex.is_up() && look.alive(), "{first}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_spare_whose_app_server_died_in_its_turn_is_not_made_again_soon() {
+        let mut f = crate::codex::fake::Fake::new();
+        f.die_after_turns = 1;
+        let (mut c, _seen, mut events, _) = codex_ctl(&f).await;
+        c.make_spare(now_ms());
+        c.spare.as_mut().unwrap().first = Some("hang".into());
+        until(&mut c, &mut events, |c| c.spare.is_none()).await;
+        assert!(!c.cfg.codex.as_ref().unwrap().is_up());
+        assert!(c.spare_at.unwrap() > now_ms() + SPARE_CHECK_MS, "each one is a billed turn");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_spare_that_a_drawing_took_pauses_codex_as_any_session_does() {
+        let f = crate::codex::fake::Fake::new();
+        let (mut c, _seen, mut events, _) = codex_ctl(&f).await;
+        c.make_spare(now_ms());
+        c.spare.as_mut().unwrap().first = Some("stall".into());
+        until(&mut c, &mut events, |c| c.spare.as_ref().unwrap().first.is_none()).await;
+        let _s = c.take_spare(now_ms()).unwrap();
+        while events.recv().await.unwrap().1 != Event::Exited {}
+        assert!(!c.cfg.codex.as_ref().unwrap().is_up());
     }
 
     #[tokio::test]

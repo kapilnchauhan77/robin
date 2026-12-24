@@ -3,6 +3,7 @@
 use serde_json::{json, Value};
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -210,8 +211,8 @@ pub struct Session {
 enum Kind {
     Claude { child: Child, stdin: ChildStdin },
     /// A thread on the warm Codex app-server, driven by its own task: messages in, the same events out.
-    /// `home`: the app-server process it is on, once the thread is open.
-    Codex { tx: tokio::sync::mpsc::UnboundedSender<String>, task: tokio::task::JoinHandle<()>, home: Arc<OnceLock<crate::codex::Home>> },
+    /// `home`: the app-server process it is on, once the thread is open. `unasked`: as in `codex::Thread`.
+    Codex { tx: tokio::sync::mpsc::UnboundedSender<String>, task: tokio::task::JoinHandle<()>, home: Arc<OnceLock<crate::codex::Home>>, unasked: Arc<AtomicBool> },
 }
 
 impl Session {
@@ -273,6 +274,8 @@ impl Session {
         let (in_tx, mut in_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let home = Arc::new(OnceLock::new());
         let at = home.clone();
+        let unasked = Arc::new(AtomicBool::new(false));
+        let quiet = unasked.clone();
         let task = tokio::spawn(async move {
             let mut th = match codex.thread(SYSTEM, "low").await {
                 Ok(t) => t,
@@ -282,6 +285,7 @@ impl Session {
                 }
             };
             let _ = at.set(th.home());
+            th.unasked = quiet;
             let s = |v: &str| Some(v.to_string());
             let acct = Account { api_key_source: s("none"), token_source: s("codex"), subscription: s("chatgpt"), provider: s("firstParty") };
             let _ = tx.send((id, Event::Account(acct)));
@@ -311,7 +315,14 @@ impl Session {
                 let _ = tx.send((id, Event::Result { is_error: r.is_err(), problem }));
             }
         });
-        Session { id, kind: Kind::Codex { tx: in_tx, task, home } }
+        Session { id, kind: Kind::Codex { tx: in_tx, task, home, unasked } }
+    }
+
+    /// Whether it only warms up and nobody waits for it: then a turn that fails does not pause Codex.
+    pub fn set_unasked(&self, yes: bool) {
+        if let Kind::Codex { unasked, .. } = &self.kind {
+            unasked.store(yes, Ordering::SeqCst);
+        }
     }
 
     pub fn is_codex(&self) -> bool {

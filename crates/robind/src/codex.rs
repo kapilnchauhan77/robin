@@ -615,7 +615,7 @@ impl Codex {
         let id = r["thread"]["id"].as_str().ok_or("codex_error")?.to_string();
         let (tx, rx) = mpsc::unbounded_channel();
         conn.threads.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), tx);
-        Ok(Thread { codex: self.clone(), conn, id, rx, effort: self.effort_for(effort) })
+        Ok(Thread { codex: self.clone(), conn, id, rx, effort: self.effort_for(effort), unasked: Arc::default() })
     }
 }
 
@@ -704,6 +704,8 @@ pub struct Thread {
     id: String,
     rx: mpsc::UnboundedReceiver<Value>,
     effort: String,
+    /// Nobody waits for its turns yet: one that fails does not take Codex away from the questions people do ask.
+    pub unasked: Arc<AtomicBool>,
 }
 
 impl Thread {
@@ -718,6 +720,12 @@ impl Thread {
     /// False once its app-server process ended, or while Codex is paused: a turn on it fails.
     pub fn alive(&self) -> bool {
         self.conn.is_alive() && !self.codex.paused()
+    }
+
+    fn pause(&self, code: &str, factor: u32) {
+        if !self.unasked.load(Ordering::SeqCst) {
+            self.codex.pause(code, factor);
+        }
     }
 
     /// Sends one user message and streams the reply text (`on(Some(text so far))`, `on(None)` before the first
@@ -740,7 +748,7 @@ impl Thread {
                 Some(by) => match tokio::time::timeout_at(by, self.rx.recv()).await {
                     Ok(m) => m,
                     Err(_) => {
-                        self.codex.pause("codex_timeout", STALL_PAUSE_FACTOR);
+                        self.pause("codex_timeout", STALL_PAUSE_FACTOR);
                         return Err("codex_timeout".into());
                     }
                 },
@@ -789,7 +797,7 @@ impl Thread {
                     }
                     let e = error_code(&p["turn"]);
                     if matches!(e.as_str(), "codex_signed_out" | "codex_limit") {
-                        self.codex.pause(&e, PAUSE_FACTOR);
+                        self.pause(&e, PAUSE_FACTOR);
                     }
                     return Err(e);
                 }

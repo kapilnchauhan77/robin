@@ -582,15 +582,28 @@ const SHAPE_NOUNS: &[&str] = &[
     "line", "lines", "step", "steps", "group", "title", "diagram", "board",
 ];
 
-/// While drawing, words not said to Robin that are still an order for the board: "draw a circle", "let's draw a
-/// mouse", "connect login to home". `norm`: the normalised utterance. `labels`: the board's labels, normalised.
-fn talk_request(norm: &str, labels: &[String]) -> Option<String> {
+/// The words from the verb of an order on: "okay let's draw a mouse" is "draw a mouse".
+fn order_part(norm: &str) -> &str {
     let mut c = strip_lead(norm);
     for p in ["lets ", "let us ", "go ahead and ", "i want you to ", "now "] {
         if let Some(r) = c.strip_prefix(p) {
             c = strip_lead(r);
         }
     }
+    c
+}
+
+/// Words not said to Robin, and maybe not over, that may turn out to be an order for the board (`talk_request`, or one
+/// to point at shapes).
+pub fn begins_as_order(norm: &str) -> bool {
+    let first = order_part(norm).split_whitespace().next().unwrap_or("");
+    first == "point" || [TALK_DRAW_VERBS, TALK_SHAPE_VERBS, POINT_VERBS].iter().any(|v| v.contains(&first))
+}
+
+/// While drawing, words not said to Robin that are still an order for the board: "draw a circle", "let's draw a
+/// mouse", "connect login to home". `norm`: the normalised utterance. `labels`: the board's labels, normalised.
+fn talk_request(norm: &str, labels: &[String]) -> Option<String> {
+    let c = order_part(norm);
     let mut w = c.split_whitespace();
     let first = w.next()?;
     w.next()?;
@@ -1392,9 +1405,9 @@ impl Engine {
             }
         }
         // The drawing took this text as talk already (no final came in time): an order in it must not be drawn twice.
-        // The engine does not know if a turn runs, so it takes the lower limit: at worst the order goes as talk.
+        // The engine does not know if a turn runs: for words that begin as an order the limit is the same.
         u.talk_taken |= u.talk_se.is_some_and(|se| now + 100.0 >= se + crate::diagram::COMMIT_LATE_MS)
-            || crate::diagram::settled_words(&u.talk_text, crate::diagram::LONG_WORDS_FREE).is_some();
+            || crate::diagram::settled_words(&u.talk_text, crate::diagram::long_words(&u.talk_text, false)).is_some();
         let late_talk = u.talk_taken;
         if t.text != u.talk_text {
             u.talk_text = t.text.clone();
@@ -3725,11 +3738,34 @@ mod tests {
         assert!(requests(&o).is_empty(), "{o:?}");
         assert!(!e.addressed(1), "the rest still reaches the drawing as talk");
         // the same without a pause: the drawing takes a part of long talk
-        let long = "draw a box for the app that sends every order to the gateway which checks it and stores it in";
-        assert_eq!(long.split(' ').count(), crate::diagram::LONG_WORDS_FREE);
+        let long = "draw a box for the app that sends every order to the gateway which checks it and signs it and sends it on to the worker that stores it in";
+        assert_eq!(long.split(' ').count(), crate::diagram::LONG_WORDS);
         e.on_transcript(20_000.0, &tr(2, long, false, None, 20_000.0));
         let o = e.on_transcript(21_000.0, &tr(2, &format!("{long} the database."), true, Some(20_900.0), 21_000.0));
         assert!(requests(&o).is_empty(), "{o:?}");
+    }
+
+    #[test]
+    fn a_long_order_without_the_name_is_still_a_request() {
+        for order in [
+            "highlight the payment service and the order service and the warehouse and the email worker and the customer because those five are new",
+            "okay let's remove the arrow from the payment service to the old warehouse because the orders go to the new one in Lyon now",
+        ] {
+            let w: Vec<&str> = order.split(' ').collect();
+            let mut e = eng();
+            e.set_drawing(true);
+            let mut k = crate::diagram::Tracker::new();
+            for n in 1..=w.len() {
+                let now = n as f64 * 300.0;
+                let t = tr(1, &w[..n].join(" "), n == w.len(), (n == w.len()).then_some(now), now);
+                let o = e.on_transcript(now, &t);
+                if n < w.len() {
+                    assert!(k.on_transcript(now, &t, false).is_empty(), "the drawing took a part of it at {n} words");
+                } else {
+                    assert_eq!(requests(&o).len(), 1, "{o:?}");
+                }
+            }
+        }
     }
 
     #[test]

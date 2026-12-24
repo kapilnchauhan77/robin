@@ -19,3 +19,7 @@ ts	id	event	commit	hash	note	result
 2026-12-24T13:52:03Z	risk-words-languages	mutate	e70e345	ab14a21ea884f406	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/risk-words-languages.txt	killed 1 of 1
 2026-12-24T14:03:16Z	risk-words-languages	run	e70e345	27a36e026cd13816	exit 0, 34.5 s	holds
 2026-12-24T14:08:30Z	risk-words-languages	sync	aff926d	27a36e026cd13816	read risk_words.rs and safety.rs after the last run: one table, one matching function, and the calls from judge and press_class	holds
+2026-12-24T16:20:06Z	risk-words-languages	run	86634ce	6f3c766e525a7556	exit 0, 83.5 s	holds
+2026-12-24T16:58:42Z	risk-words-languages	run	4cac051	85ebf7a7563094bf	exit 0, 212.1 s	holds
+2026-12-24T17:47:57Z	risk-words-languages	sync	4cac051	85ebf7a7563094bf	Reread both files after the review fixes. Order nouns with a confirm or cancel verb, clung pronouns, words joined by & or /, icons with a count and the class of a label are in the property as written. 18 defects planted on the changed lines in a copy of the two files were caught.	holds
+2026-12-24T18:15:50Z	risk-words-languages	mutate	4cac051	85ebf7a7563094bf	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/risk-words-languages.txt	killed 1 of 1

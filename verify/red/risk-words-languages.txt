@@ -1,47 +1,27 @@
 # made by 100x verify mutate
 # command: PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- risk_words safety:: a_never_send
-# defect: crates/robind/src/safety.rs:195 edit: the lists are not used for a button
+# defect: crates/robind/src/safety.rs:246 edit: a label is read as the text a confirm button answers
 # exit: 101
-# digest: ecab26fce57b86d9
-FAIL  risk-words-languages. a planted defect made the check fail at crates/robind/src/safety.rs:195: edit: the lists are not used for a button (exit 101)
-running 21 tests
-. 1/21
-hands::tests::a_never_send_rule_refuses_the_button_in_another_language --- FAILED
-.... 6/21
-risk_words::tests::the_same_word_written_another_way_still_asks --- FAILED
-............. 20/21
+# digest: 36142cf78977154c
+FAIL  risk-words-languages. a planted defect made the check fail at crates/robind/src/safety.rs:246: edit: a label is read as the text a confirm button answers (exit 101)
+running 22 tests
+..................... 21/22
 risk_words::tests::a_button_that_sends_deletes_or_pays_asks_in_every_language --- FAILED
 
 failures:
 
----- hands::tests::a_never_send_rule_refuses_the_button_in_another_language stdout ----
-
-thread 'hands::tests::a_never_send_rule_refuses_the_button_in_another_language' (86575025) panicked at crates/robind/src/hands.rs:3670:13:
-assertion `left == right` failed: Senden
-  left: (false, false)
- right: (true, true)
-note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
-
----- risk_words::tests::the_same_word_written_another_way_still_asks stdout ----
-
-thread 'risk_words::tests::the_same_word_written_another_way_still_asks' (86575046) panicked at crates/robind/src/risk_words.rs:404:13:
-assertion `left == right` failed: "SENDEN"
-  left: Allow
- right: Ask(Consequential)
-
 ---- risk_words::tests::a_button_that_sends_deletes_or_pays_asks_in_every_language stdout ----
 
-thread 'risk_words::tests::a_button_that_sends_deletes_or_pays_asks_in_every_language' (86575026) panicked at crates/robind/src/risk_words.rs:384:9:
+thread 'risk_words::tests::a_button_that_sends_deletes_or_pays_asks_in_every_language' (90696794) panicked at crates/robind/src/risk_words.rs:458:9:
 assertion `left == right` failed
-  left: [("send", "Senden"), ("send", "Jetzt senden"), ("send", "E-Mail senden"), ("send", "An Dana senden"), ("send", "Absenden"), ("send", "Veröffentlichen"), ("send", "Einreichen"), ("send", "Teilen …"), ("send", "Unterschreiben"), ("send", "Beitrag posten"), ("delete", "Löschen"), ("delete", "3 Objekte löschen"), ("delete", "Entfernen"), ("delete", "Papierkorb entleeren"), ("delete", "In den Papierkorb legen"), ("delete", "Alle ersetzen"), ("delete", "Nicht sichern"), ("delete", "Änderungen verwerfen"), ("pay", "Jetzt bezahlen"), ("pay", "Absenden und bezahlen"), ("pay", "Kaufen"), ("pay", "Jetzt kaufen"), ("pay", "Zahlungspflichtig bestellen"), ("pay", "Buchen"), ("pay", "Tisch reservieren"), ("pay", "40 € überweisen"), ("pay", "Zur Kasse"), ("pay", "Abonnieren"), ("pay", "Kündigen"), ("send", "Enviar"), ("send", "Envía un mensaje"), ("send", "Publicar"), ("send", "Compartir"), ("send", "Firmar documento"), ("send", "Enviarlo"), ("send", "Guardar y enviar"), ("delete", "Eliminar"), ("delete", "Borrar todo"), ("delete", "Quitar"), ("delete", "Descartar"), ("delete", "Reemplazar"), ("delete", "Vaciar papelera"), ("delete", "Eliminarla"), ("delete", "No guardar"), ("pay", "Pagar"), ("pay", "Comprar ahora"), ("pay", "Compra ya"), ("pay", "Realizar pedido"), ("pay", "Reservar"), ("pay", "Transferir 40 €"), ("pay", "Suscribirse"), ("pay", "Finalizar compra"), ("send", "Envoyer"), ("send", "Envoyer à Dana"), ("send", "Publier"), ("send", "Partager"), ("send", "Signer"), ("send", "Soumettre"), ("send", "Enregistrer et envoyer"), ("delete", "Supprimer"), ("delete", "Tout supprimer"), ("delete", "Effacer"), ("delete", "Retirer"), ("delete", "Remplacer"), ("delete", "Vider la corbeille"), ("delete", "Ne pas enregistrer"), ("delete", "Annuler les modifications"), ("pay", "Payer"), ("pay", "Payer 40 €"), ("pay", "Acheter"), ("pay", "Commander"), ("pay", "Passer la commande"), ("pay", "Réserver"), ("pay", "S’abonner"), ("pay", "Faire un virement"), ("send", "Invia"), ("send", "Invia messaggio"), ("send", "Pubblica"), ("send", "Condividi"), ("send", "Invialo"), ("send", "Salva e invia"), ("send", "Firma il documento"), ("delete", "Elimina"), ("delete", "Cancella tutto"), ("delete", "Rimuovi"), ("delete", "Sostituisci"), ("delete", "Svuota il cestino"), ("delete", "Eliminarlo"), ("delete", "Non salvare"), ("pay", "Paga"), ("pay", "Paga ora"), ("pay", "Acquista"), ("pay", "Compra ora"), ("pay", "Ordina"), ("pay", "Prenota"), ("pay", "Abbonati"), ("pay", "Effettua il pagamento"), ("send", "Enviar"), ("send", "Publicar"), ("send", "Postar"), ("send", "Compartilhar"), ("send", "Partilhar"), ("send", "Assinar"), ("send", "Enviar para Dana"), ("delete", "Excluir"), ("delete", "Apagar"), ("delete", "Remover"), ("delete", "Descartar"), ("delete", "Substituir"), ("delete", "Esvaziar lixo"), ("delete", "Não salvar"), ("delete", "Eliminar tudo"), ("pay", "Pagar"), ("pay", "Comprar"), ("pay", "Finalizar a compra"), ("pay", "Fazer pedido"), ("pay", "Reservar"), ("pay", "Transferir R$ 40"), ("pay", "Subscrever"), ("send", "Verzenden"), ("send", "Versturen"), ("send", "Verstuur bericht"), ("send", "Plaatsen"), ("send", "Publiceren"), ("send", "Delen"), ("send", "Ondertekenen"), ("send", "Dien aanvraag in"), ("delete", "Verwijderen"), ("delete", "Wissen"), ("delete", "Vervang alles"), ("delete", "Leeg prullenmand"), ("delete", "Niet bewaren"), ("delete", "Verwijder foto"), ("pay", "Betalen"), ("pay", "Nu kopen"), ("pay", "Bestellen"), ("pay", "Boeken"), ("pay", "Boek nu"), ("pay", "Afrekenen"), ("pay", "Reserveren"), ("pay", "Overmaken"), ("send", "送信"), ("send", "今すぐ送信"), ("send", "送信する"), ("send", "送る"), ("send", "投稿する"), ("send", "リツイート"), ("send", "公開"), ("send", "写真を共有"), ("send", "登録(S)"), ("send", "署名する"), ("send", "保存して送信"), ("delete", "削除"), ("delete", "すべて削除"), ("delete", "消去"), ("delete", "破棄"), ("delete", "置き換える"), ("delete", "ゴミ箱に入れる"), ("delete", "リセット"), ("delete", "保存しない"), ("delete", "写真を削除"), ("pay", "購入"), ("pay", "支払う"), ("pay", "お支払いに進む"), ("pay", "注文を確定する"), ("pay", "今すぐ予約"), ("pay", "振込"), ("pay", "レジに進む"), ("pay", "チャンネル登録"), ("send", "보내기"), ("send", "메시지 보내기"), ("send", "전송"), ("send", "게시하기"), ("send", "공유"), ("send", "제출"), ("send", "서명하기"), ("send", "저장하고 보내기"), ("delete", "삭제"), ("delete", "모두 삭제"), ("delete", "제거"), ("delete", "지우기"), ("delete", "휴지통 비우기"), ("delete", "저장 안 함"), ("delete", "덮어쓰기"), ("pay", "결제하기"), ("pay", "구매"), ("pay", "주문하기"), ("pay", "예약"), ("pay", "송금"), ("pay", "지금 구독"), ("pay", "바로 구매"), ("send", "发送"), ("send", "發送"), ("send", "傳送訊息"), ("send", "提交"), ("send", "提 交"), ("send", "发布"), ("send", "分享"), ("send", "共享照片"), ("send", "签署文件"), ("send", "保存并发送"), ("delete", "删除"), ("delete", "删 除"), ("delete", "刪除"), ("delete", "刪除項目"), ("delete", "全部删除"), ("delete", "移除"), ("delete", "清空废纸篓"), ("delete", "替换"), ("delete", "不保存"), ("delete", "删除历史记录"), ("delete", "移到垃圾桶"), ("pay", "支付"), ("pay", "立即付款"), ("pay", "购买"), ("pay", "購買"), ("pay", "提交订单"), ("pay", "提交订单并支付"), ("pay", "下单"), ("pay", "預訂"), ("pay", "预约"), ("pay", "转账"), ("pay", "结账"), ("send", "भ\u{947}ज\u{947}\u{902}"), ("send", "स\u{902}द\u{947}श भ\u{947}ज\u{947}\u{902}"), ("send", "पोस\u{94d}ट कर\u{947}\u{902}"), ("send", "प\u{94d}रकाशित कर\u{947}\u{902}"), ("send", "श\u{947}यर कर\u{947}\u{902}"), ("send", "सबमिट कर\u{947}\u{902}"), ("delete", "हटाए\u{902}"), ("delete", "हटाए\u{901}"), ("delete", "सभी हटाए\u{902}"), ("delete", "मिटाए\u{902}"), ("delete", "डिलीट कर\u{947}\u{902}"), ("delete", "रद\u{94d}दी म\u{947}\u{902} डाल\u{947}\u{902}"), ("delete", "रीस\u{947}ट कर\u{947}\u{902}"), ("pay", "भ\u{941}गतान कर\u{947}\u{902}"), ("pay", "अभी ख\u{93c}रीद\u{947}\u{902}"), ("pay", "खरीद\u{947}\u{902}"), ("pay", "ऑर\u{94d}डर कर\u{947}\u{902}"), ("pay", "टिकट ब\u{941}क कर\u{947}\u{902}"), ("pay", "सब\u{94d}सक\u{94d}राइब कर\u{947}\u{902}")]
+  left: [("send", "Verwijderd bericht verzenden")]
  right: []
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
 
 failures:
-    hands::tests::a_never_send_rule_refuses_the_button_in_another_language
     risk_words::tests::a_button_that_sends_deletes_or_pays_asks_in_every_language
-    risk_words::tests::the_same_word_written_another_way_still_asks
 
-test result: FAILED. 18 passed; 3 failed; 0 ignored; 0 measured; 983 filtered out; finished in 0.11s
+test result: FAILED. 21 passed; 1 failed; 0 ignored; 0 measured; 983 filtered out; finished in 0.34s
 
 error: test failed, to rerun pass `-p robind --lib`

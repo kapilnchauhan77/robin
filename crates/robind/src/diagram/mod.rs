@@ -194,13 +194,15 @@ pub struct Piece {
     pub maybe: bool,
     /// The model may end the drawing over this: it can be for Robin, and speaks of an end (`phrase::asks_end`).
     pub may_end: bool,
+    /// Not for the model: a removal whose last word never came. The person is asked for the name.
+    pub no_name: bool,
 }
 
 impl Piece {
     fn new(text: String, speech_end: Option<f64>, request: bool) -> Piece {
         let maybe = !request && norm_words(&text).iter().any(|w| phrase::is_name(w));
         let may_end = (request || maybe) && phrase::asks_end(&text, maybe);
-        Piece { words: text.split_whitespace().count(), text, speech_end, request, maybe, may_end }
+        Piece { words: text.split_whitespace().count(), text, speech_end, request, maybe, may_end, no_name: false }
     }
 
     /// Said after an end was asked for, it may be a wish to go on: the model tells. A mere goodbye is none.
@@ -218,7 +220,7 @@ struct Unfinished {
     utterance: Option<i64>,
     /// It is whole as it is, unless "them" was "the …" (`Tracker::guessed`).
     guessed: bool,
-    /// Its last word is missing for certain ("remove the …"): it is marked as cut whatever follows.
+    /// Its last word is missing for certain ("remove the …"): the model gets it only with a few words that may be that one.
     cut: bool,
     /// How long it waits for its last words.
     wait: f64,
@@ -432,6 +434,18 @@ fn with_the(order: &str) -> String {
     format!("{}the", &t[..t.rfind(char::is_whitespace).map_or(0, |i| i + 1)])
 }
 
+/// A removal whose last word never came: what else the order asks for ("add a queue and" …), and a piece that is not for
+/// the model.
+fn without_name(p: Piece) -> Vec<Piece> {
+    let w: Vec<&str> = p.text.split_whitespace().collect();
+    let joint = |x: &&str| matches!(*x, "and" | "then");
+    let end = w.iter().rposition(joint).map_or(0, |i| w[..i].iter().rposition(|x| !joint(x)).map_or(0, |n| n + 1));
+    let before = w[..end].join(" ");
+    // "Now then", "okay and" ask for nothing.
+    let asks = order_words(&format!("{before} x")).len() > 1;
+    asks.then(|| Piece::new(before, p.speech_end, true)).into_iter().chain([Piece { no_name: true, ..p }]).collect()
+}
+
 /// What was said after an order is a few words that may end it ("cache", "the old payments box."), no sentence.
 fn is_fragment(text: &str) -> bool {
     let first = text.split_inclusive(['.', ',', ';', ':', '?', '!']).next().unwrap_or("");
@@ -488,12 +502,16 @@ impl Tracker {
     }
 
     /// The unfinished order. `more`: what was said next, which goes right after it.
-    fn finish_order(&mut self, more: Option<&str>) -> Option<Piece> {
-        let mut u = self.unfinished.take()?;
-        if u.cut || more.is_some_and(|m| !u.guessed || is_fragment(m)) {
+    fn finish_order(&mut self, more: Option<&str>) -> Vec<Piece> {
+        let Some(mut u) = self.unfinished.take() else { return Vec::new() };
+        // "Add a queue" is the next order, not the name that is missing.
+        if u.cut && !more.is_some_and(|m| is_fragment(m) && !crate::engine::draw_verb_first(&normalize(m))) {
+            return without_name(u.piece);
+        }
+        if more.is_some_and(|m| !u.guessed || is_fragment(m)) {
             u.piece.text.push_str(CUT_SHORT);
         }
-        Some(u.piece)
+        vec![u.piece]
     }
 
     /// What was heard, now.
@@ -914,6 +932,11 @@ const END_CLEAR_MS: f64 = 800.0;
 
 /// The answer to words said to Robin that ask for something else ("email the summary to the team").
 const NOT_FOR_DRAWING: &str = "That is not for the drawing. Say “stop drawing” first, then ask again.";
+
+/// The answer to "remove the …" when the name never came: nothing is guessed.
+const REMOVE_WHAT: &str = "Remove what? Say “Robin, remove” and the name.";
+/// The same when the drawing is ending, where no order is taken any more.
+const NOT_REMOVED: &str = "I missed what to remove, so it is still there.";
 
 /// Before talk that may hold a request. The system prompt says what to do with it.
 pub const MAYBE: &str = "Heard, may hold a request to you: ";
@@ -1946,14 +1969,25 @@ impl Ctl {
         self.enqueue(pieces).await;
     }
 
+    /// A card about an order that the model does not get. No turn follows for it, so "Drawing that…" goes now.
+    fn tell(&self, text: &str) {
+        self.send(Out::Send(Outgoing::Card { text: text.into(), ttl_ms: 4000, error: false }));
+        self.presence(PresenceState::Drawing, Some(&self.resting_label()));
+    }
+
     async fn enqueue(&mut self, pieces: Vec<Piece>) {
         self.enqueue_pieces(pieces);
         self.send_next().await;
     }
 
     fn enqueue_pieces(&mut self, pieces: Vec<Piece>) {
-        let Some(st) = self.st.as_mut() else { return };
         for p in pieces {
+            let Some(st) = self.st.as_mut() else { return };
+            if p.no_name {
+                let text = if st.stopping.is_some() { NOT_REMOVED } else { REMOVE_WHAT };
+                self.tell(text);
+                continue;
+            }
             st.recent.push_back(p.text.clone());
             while st.recent.len() > RECENT_PIECES {
                 st.recent.pop_front();
@@ -3769,6 +3803,51 @@ mod tests {
             assert!(!removes_them(o), "{o}");
         }
         assert!(adds_up("swap the two") && adds_up("undo that") && !adds_up("remove the cache"));
+    }
+
+    /// "Robin, remove them" that was heard as "remove the" first, and no name after it.
+    #[tokio::test]
+    async fn a_removal_whose_name_never_came_is_asked_for() {
+        // What the person sees, and what went to the model, after the removal and what is said next.
+        async fn after(order: &str, next: impl AsyncFnOnce(&mut Ctl)) -> (Vec<String>, Vec<(PresenceState, Option<String>)>, Vec<String>) {
+            let (mut c, mut seen) = asked(vec![]);
+            c.st.as_mut().unwrap().turn = None;
+            let end = now_ms();
+            let partial = order.strip_suffix('m').unwrap();
+            c.on_transcript(&tr(5, &format!("Robin, {partial}"), false, None), true).await;
+            c.on_transcript(&tr(5, &format!("Robin, {order}"), true, Some(end)), true).await;
+            c.on_request(order, Some(end)).await;
+            assert!(seen.try_recv().is_err(), "it waits for the name");
+            next(&mut c).await;
+            let (mut cards, mut marks) = (vec![], vec![]);
+            while let Ok(o) = seen.try_recv() {
+                match o {
+                    Out::Send(Outgoing::Card { text, .. }) => cards.push(text),
+                    Out::Send(Outgoing::Presence { state, label }) => marks.push((state, label)),
+                    _ => {}
+                }
+            }
+            let sent = c.st.iter().flat_map(|st| st.turn.iter().flat_map(|t| &t.pieces).chain(&st.queue)).map(|p| p.text.clone()).collect();
+            (cards, marks, sent)
+        }
+        async fn quiet(c: &mut Ctl) {
+            let p = c.st.as_mut().unwrap().tracker.tick(now_ms() + MAX_HOLD_MS);
+            c.enqueue(p).await;
+        }
+        let resting = || vec![(PresenceState::Drawing, Some(DRAWING_LABEL.to_string()))];
+        assert_eq!(after("remove them", quiet).await, (vec![REMOVE_WHAT.to_string()], resting(), vec![]));
+        // The rest of the order is done.
+        for (order, rest) in [("add a queue and then remove them", vec!["add a queue"]), ("remove payments and them", vec!["remove payments"]), ("now then remove them", vec![])] {
+            let (cards, _, sent) = after(order, quiet).await;
+            assert_eq!((cards.as_slice(), sent), ([REMOVE_WHAT.to_string()].as_slice(), rest.into_iter().map(String::from).collect()), "{order}");
+        }
+        // The next order is no name.
+        let (cards, _, sent) = after("remove them", async |c| c.on_request("add a queue", Some(now_ms())).await).await;
+        assert_eq!((cards, sent), (vec![REMOVE_WHAT.to_string()], vec!["add a queue".to_string()]));
+        // The drawing ends: no order is taken any more, so none is asked for.
+        let (cards, marks, sent) = after("remove them", async |c| c.ask_stop().await).await;
+        assert_eq!((cards, sent), (vec![NOT_REMOVED.to_string()], vec![]));
+        assert_eq!(marks.last().unwrap().1.as_deref(), Some("Finishing\u{2026}"));
     }
 
     #[test]

@@ -23,6 +23,7 @@ private struct Shot: @unchecked Sendable { let image: CGImage }
 @MainActor
 final class ScreenLook {
     private let daemon: Daemon
+    var frontApp: () -> AppNames = { NSWorkspace.shared.frontmostApplication.map { AppNames($0) } ?? AppNames(name: "") }
     private let fixedImage: String?
     nonisolated static let maxWidth = 1280
 
@@ -75,8 +76,7 @@ final class ScreenLook {
 
     /// One of an app's names is on the user's list.
     nonisolated static func ignored(_ names: [String?], _ list: [String]) -> Bool {
-        let list = list.map(plainName)
-        return names.contains { n in list.contains { $0.caseInsensitiveCompare(plainName(n ?? "")) == .orderedSame } }
+        names.contains { n in list.contains { sameName($0, n ?? "") } }
     }
 
     func capture(id: String, ax: Bool = false, axOnly: Bool = false, exclude: [String] = []) {
@@ -87,14 +87,14 @@ final class ScreenLook {
         let screen = (ax ? ScreenLook.screenHolding(pid: NSWorkspace.shared.frontmostApplication?.processIdentifier) : nil) ?? underPointer
         let did = Coords.displayID(screen)
         let bounds = CGDisplayBounds(did)  // Quartz points
-        let front = plainName(NSWorkspace.shared.frontmostApplication?.localizedName ?? "")
+        let front = frontApp()
         let q = Coords.toQuartz(pointer)
         let walk: Task<AXWalk, Never>? = ax
             ? AXSnapshot.start(display: bounds, pid: NSWorkspace.shared.frontmostApplication?.processIdentifier) : nil
         var base: [String: Any] = [
             "type": "screen", "id": id,
             "display": ["x": bounds.minX, "y": bounds.minY, "w": bounds.width, "h": bounds.height],
-            "scale": screen.backingScaleFactor, "pointer": ["x": q.x, "y": q.y], "front_app": front,
+            "scale": screen.backingScaleFactor, "pointer": ["x": q.x, "y": q.y], "front_app": front.name, "names": front.all,
         ]
         // P5 ambient glance: the front window's text elements only. No screenshot, and the element references are not
         // kept (a running task's snapshot stays as it was). Never Robin's own windows.
@@ -136,8 +136,9 @@ final class ScreenLook {
                 }
                 // Robin itself and the user's ignored apps, also when they are only visible behind the front one.
                 let hidden = content.applications.filter { app in
-                    let names = [app.applicationName, NSRunningApplication(processIdentifier: app.processID)?.localizedName]
-                    return app.processID == getpid() || ScreenLook.ignored(names, exclude)
+                    if app.processID == getpid() || exclude.isEmpty { return app.processID == getpid() }
+                    let names = NSRunningApplication(processIdentifier: app.processID).map { AppNames($0).all } ?? []
+                    return ScreenLook.ignored([app.applicationName] + names, exclude)
                 }
                 // Granted after launch, macOS still gives this process the wallpaper only, with no windows in its
                 // list. robind compares the two counts and asks for a restart instead of asking the model.

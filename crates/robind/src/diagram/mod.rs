@@ -95,6 +95,8 @@ fn now_ms() -> f64 {
 
 pub enum DgIn {
     Cmd(DiagramCmd),
+    /// The AIs there are now, before a start: one may have been installed since robind started.
+    Ais { claude: Option<PathBuf>, codex: Option<crate::codex::Codex> },
     /// Every transcript message. `robin`: the engine acted on this utterance (a normal Robin command). `goes_on`: it is
     /// the start of a long order, and what comes next may belong to it (`split::Part`).
     Transcript { t: Transcript, robin: bool, goes_on: bool },
@@ -1801,6 +1803,10 @@ impl Ctl {
         }
         match m {
             DgIn::Cmd(DiagramCmd::Start { topic }) => self.start(topic).await,
+            DgIn::Ais { claude, codex } => {
+                self.cfg.claude = self.cfg.claude.take().or(claude);
+                self.cfg.codex = self.cfg.codex.take().or(codex);
+            }
             DgIn::Cmd(DiagramCmd::Stop) => self.ask_stop().await,
             DgIn::Cmd(DiagramCmd::Clear) => self.clear_board(),
             DgIn::Reset => self.reset().await,
@@ -3319,6 +3325,21 @@ mod tests {
         c.spare_at = Some(0.0);
         c.tick().await;
         assert_eq!(c.spare.as_ref().unwrap().s.id, next, "a good one stays");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_ai_installed_since_robind_started_draws() {
+        let f = crate::codex::fake::Fake::new();
+        let (mut c, _seen, mut events, dir) = codex_ctl(&f).await;
+        c.cfg.codex = None;
+        c.start(Some("the checkout flow".into())).await;
+        assert!(c.st.is_none(), "there is no AI to draw with");
+        // Robin starts it for this drawing: its app-server is not up yet.
+        let codex = crate::codex::Codex::with_backoff(f.launch(), dir.clone(), "m", "low", Duration::from_millis(40));
+        c.take(DgIn::Ais { claude: None, codex: Some(codex) }).await;
+        c.start(Some("the checkout flow".into())).await;
+        until(&mut c, &mut events, |c| c.st.as_ref().unwrap().turn.is_some()).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 

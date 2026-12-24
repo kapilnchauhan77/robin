@@ -63,9 +63,12 @@ pub enum Incoming {
         pid: i64,
     },
     Transcript(Transcript),
+    /// `names`: every name the app has ("iTerm" is its file, "iTerm2" what runs), as in `screen` and `notification`.
     FrontApp {
         #[serde(default)]
         name: String,
+        #[serde(default)]
+        names: Vec<String>,
         #[serde(default)]
         bundle_id: Option<String>,
     },
@@ -159,6 +162,8 @@ pub enum Incoming {
     Notification {
         #[serde(default)]
         app: String,
+        #[serde(default)]
+        names: Vec<String>,
         #[serde(default)]
         title: String,
         #[serde(default)]

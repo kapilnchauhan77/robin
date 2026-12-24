@@ -112,6 +112,9 @@ pub struct Screen {
     pub pointer: Option<Pt>,
     #[serde(default)]
     pub front_app: Option<String>,
+    /// Every name the front app has.
+    #[serde(default)]
+    pub names: Vec<String>,
     /// Set instead of the image when capture failed: `denied` or a short reason.
     #[serde(default)]
     pub error: Option<String>,

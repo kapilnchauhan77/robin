@@ -353,3 +353,32 @@ fn orders_inside_one_long_utterance_run_once_and_the_talk_around_them_is_drawn_o
     assert_eq!(ends[0]["pointed"], 1, "{}", ends[0]);
     assert!(!audit.contains("gateway") && !audit.contains("Invoices"), "what was said is in the audit");
 }
+
+#[test]
+fn the_settings_window_hears_what_a_restart_would_stop() {
+    let d = start(dir("busy"), 0.0);
+    let mut s = connect(&d, 1);
+    let mut id = 0;
+    let mut hears = |s: &mut UnixStream, want: Value| {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            id += 1;
+            send(s, json!({"type":"settings_reload","id":id}));
+            let mut got = Vec::new();
+            assert!(wait_for(s, &mut got, 5.0, |g| g.iter().any(|m| m["reply_to"] == id)), "no answer");
+            let busy = &got.iter().find(|m| m["reply_to"] == id).unwrap()["busy"];
+            if *busy == want {
+                return;
+            }
+            assert!(Instant::now() < until, "{busy}, not {want}");
+        }
+    };
+    hears(&mut s, json!([]));
+    start_drawing(&d, &mut s, &mut Vec::new());
+    hears(&mut s, json!(["drawing"]));
+    send(&mut s, said(2, "Robin, stop drawing."));
+    hears(&mut s, json!([]));
+    // A question that waits for its screenshot.
+    send(&mut s, said(3, "Robin, what does this window say?"));
+    hears(&mut s, json!(["task"]));
+}

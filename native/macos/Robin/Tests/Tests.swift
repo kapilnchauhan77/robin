@@ -31,6 +31,7 @@ struct Tests {
         handsTests()
         readingTests()
         settleTests()
+        openerTests()
         growingAnswer()
         jobOfAnAnswer()
         growingCardStaysInPlace()

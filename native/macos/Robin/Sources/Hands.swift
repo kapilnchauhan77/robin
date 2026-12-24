@@ -176,7 +176,7 @@ enum KeyParser {
 @MainActor
 final class Hands {
     private let daemon: Daemon
-    private let actions: Actions
+    let actions: Actions
     private let store = ElementStore.shared
     private let source: CGEventSource?
     /// The process of the app in front.
@@ -279,8 +279,11 @@ final class Hands {
                 actions.openApp(path: path) { ok, err in c.resume(returning: HOutcome(ok: ok, error: err)) }
             }
         case "open_url":
-            let (ok, err) = actions.openURL(a["url"] as? String)
-            return HOutcome(ok: ok, error: err)
+            try actions.opener.link(a["url"] as? String ?? "", asked: a["asked"] as? Bool ?? false)
+            return HOutcome(ok: true)
+        case "open_path":
+            try actions.opener.path(a["path"] as? String ?? "", asked: a["asked"] as? Bool ?? false)
+            return HOutcome(ok: true)
         case "skill":
             guard let name = a["name"] as? String else { throw HErr("missing name") }
             let args = a["args"] as? [String: Any] ?? [:]

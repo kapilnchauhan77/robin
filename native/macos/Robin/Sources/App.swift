@@ -215,7 +215,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         model.openLoginSettings = { SMAppService.openSystemSettingsLoginItems() }
         model.readVoices = { VoiceOption.installed() }
         model.readBestVoice = { Voice.voice(nil)?.name ?? "" }
-        model.readApps = { InstalledApps.names() }
+        model.readApps = { InstalledApps.all() }
         model.announce = { text in
             NSAccessibility.post(element: NSApp.mainWindow ?? NSApp as Any, notification: .announcementRequested,
                                  userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
@@ -225,6 +225,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         model.visibleChanged = { [weak self] on in
             self?.ears.onLevel = on ? { v in MainActor.assumeIsolated { self?.model.hearing(v) } } : nil
         }
+        // What robind has of rules.md decides which of an app's names it gets.
+        let rules = { [weak self] in self?.model.state?.rules }
+        front.rules = rules
+        screenLook.rules = rules
+        notifications.rules = rules
         settings = SettingsWindow(model: model, remembers: !flags.testRun)
         settings.installMenu()
         model.refresh()
@@ -232,6 +237,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
 
     /// The parts of the app that follow a setting. The rest is robind's.
     private func applySettings() {
+        front.rulesChanged()
         presence.setAmbient(model.isOn(.ambientHelp))
         voice.chosen = if case .text(let id) = model.value(.voice) { id } else { nil }
         // Not in the test modes, where the screen is not real.

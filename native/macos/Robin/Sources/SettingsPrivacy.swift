@@ -50,7 +50,7 @@ struct PrivacyTab: View {
             SettingsRow(title: empty, error: model.fault(.apps), dim: true, spoken: empty.isEmpty ? "Add app" : empty) {
                 SaveLabel(model: model, row: .apps)
                 MenuButton(name: "Add app…") {
-                    ForEach((model.installedApps ?? []).filter { !model.ignoredApps.contains($0) }, id: \.self) { app in
+                    ForEach(model.appsToIgnore, id: \.self) { app in
                         Button(app) { model.ignore(app) }
                     }
                 }
@@ -106,7 +106,7 @@ struct PrivacyTab: View {
                         MenuButton(name: "Action", value: RuleDraft.actions.first { $0.line == d.action }?.title) { actions }
                     }
                     PopUp(name: "App", shown: d.app.isEmpty ? "in any app" : "in \(d.app)", picked: d.app,
-                          choices: [("", "in any app")] + (model.installedApps ?? []).map { ($0, "in \($0)") }) { v in model.changeDraft { $0.app = v } }
+                          choices: [("", "in any app")] + (model.installedApps ?? []).map { ($0.name, "in \($0.name)") }) { v in model.changeDraft { $0.app = v } }
                 }
                 PushButton("Add rule") { model.addRule() }.disabled(!d.usable || !editable)
             }

@@ -168,38 +168,32 @@ struct VoiceOption: Equatable, Sendable {
 }
 
 enum InstalledApps {
-    /// The names of the apps in the usual folders and of those that run.
-    static func names() -> [String] {
+    /// The apps in the usual folders and those that run.
+    static func all() -> [AppNames] {
         let dirs = ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities", NSHomeDirectory() + "/Applications"]
         let running = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
-        return names(in: dirs, running: running.compactMap { a in a.localizedName.map { (a.bundleURL, $0) } })
+        return all(in: dirs, running: running.compactMap { a in a.localizedName.map { (a.bundleURL, $0) } })
     }
 
     /// Each app by the name it has while it runs: robind compares a line in rules.md with that one, and Finder can show another.
-    static func names(in dirs: [String], running: [(app: URL?, name: String)]) -> [String] {
-        var found: [String: String] = [:]
+    static func all(in dirs: [String], running: [(app: URL?, name: String)]) -> [AppNames] {
+        var found: [String: AppNames] = [:]
         for d in dirs {
             for f in (try? FileManager.default.contentsOfDirectory(atPath: d)) ?? [] where f.hasSuffix(".app") {
                 let u = URL(fileURLWithPath: "\(d)/\(f)")
-                found[u.resolvingSymlinksInPath().path] = nameWhenRunning(u)
+                found[u.resolvingSymlinksInPath().path] = AppNames(at: u)
             }
         }
-        for a in running { found[a.app?.resolvingSymlinksInPath().path ?? a.name] = a.name }
-        return Set(found.values.map(plainName)).subtracting(["Robin", ""]).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-    }
-
-    /// What macOS will call the app at `u`, in the user's language.
-    private static func nameWhenRunning(_ u: URL) -> String {
-        let file = u.deletingPathExtension().lastPathComponent
-        guard let b = Bundle(url: u) else { return file }
-        let languages = Locale.preferredLanguages.map { Locale.Language(identifier: $0) }
-        for key in ["CFBundleDisplayName", "CFBundleName"] {
-            // Not `localizedInfoDictionary`: that one follows the languages of Robin, which has English only.
-            let name = b.localizedString(forKey: key, value: b.infoDictionary?[key] as? String, table: "InfoPlist", localizations: languages)
-            // The key itself: the app has no such name.
-            if !name.isEmpty && name != key { return name }
+        for a in running {
+            let path = a.app?.resolvingSymlinksInPath().path ?? a.name
+            var app = found[path] ?? a.app.map { AppNames(at: $0) } ?? AppNames(name: "")
+            app.others.append(app.name)
+            app.name = plainName(a.name)
+            found[path] = app
         }
-        return file
+        // Two apps with one name are one line in the list.
+        let one = Dictionary(found.values.map { ($0.name, $0) }) { a, b in AppNames(name: a.name, file: a.file, others: a.others + b.all) }
+        return one.values.filter { !["Robin", ""].contains($0.name) }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 }
 
@@ -566,8 +560,8 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var login = LoginState.off
     @Published private(set) var voices: [VoiceOption] = []
     @Published private(set) var bestVoice = ""
-    /// Names of the apps on this Mac and of those that run. nil: not looked up yet.
-    @Published private(set) var installedApps: [String]?
+    /// The apps on this Mac and those that run. nil: not looked up yet.
+    @Published private(set) var installedApps: [AppNames]?
     @Published private(set) var names: (list: [String], more: Int)?
     @Published private(set) var namesProblem: String?
     @Published var sheet: Sheet?
@@ -610,7 +604,7 @@ final class SettingsModel: ObservableObject {
     var readVoices: (@Sendable () -> [VoiceOption])?
     /// The voice Robin takes when none is picked.
     var readBestVoice: () -> String = { "" }
-    var readApps: (@Sendable () -> [String])?
+    var readApps: (@Sendable () -> [AppNames])?
     /// Spoken by VoiceOver.
     var announce: (String) -> Void = { _ in }
     /// A new `settings_state` is in use, or the user pressed a switch: the mark, the notification reader and the voice follow.
@@ -1209,7 +1203,7 @@ final class SettingsModel: ObservableObject {
     func setQuiet(from a: Int, to b: Int) { edit(.quiet, .quiet("\(clock(a))-\(clock(b))")) }
 
     func ignore(_ app: String) {
-        guard !ignoredApps.contains(where: { $0.caseInsensitiveCompare(app) == .orderedSame }) else { return }
+        guard !ignoredApps.contains(where: { sameName($0, app) }) else { return }
         edit(.apps, .add(app, .ignoreApps))
     }
     func stopIgnoring(_ app: String) { edit(.apps, .remove(app, .ignoreApps)) }
@@ -1217,8 +1211,10 @@ final class SettingsModel: ObservableObject {
 
     /// A name with no app on this Mac. False while that is not known.
     func isMissing(_ app: String) -> Bool {
-        installedApps.map { list in !list.contains { $0.caseInsensitiveCompare(app) == .orderedSame } } ?? false
+        installedApps.map { list in !list.contains { $0.entry(in: [app]) != nil } } ?? false
     }
+    /// The apps that are not on the list, also not under another of their names.
+    var appsToIgnore: [String] { (installedApps ?? []).filter { $0.entry(in: ignoredApps) == nil }.map(\.name) }
 
     func changeDraft(_ change: (inout RuleDraft) -> Void) {
         let old = draft
@@ -1715,7 +1711,7 @@ extension SettingsModel {
         m.agentsChanged = Set((f.agentsChanged ?? []).compactMap(RowID.init))
         m.voices = (f.voices ?? []).map { VoiceOption(id: $0.id, name: $0.name) }
         m.bestVoice = f.bestVoice ?? ""
-        m.installedApps = f.apps
+        m.installedApps = f.apps?.map { AppNames(name: $0) }
         for (k, v) in f.saves ?? [:] {
             guard let row = RowID(rawValue: k) else { continue }
             switch v.state {

@@ -60,11 +60,14 @@ func wordCount(_ s: String) -> Int {
     s.split(whereSeparator: { $0.isWhitespace }).count
 }
 
-/// An app's name without the invisible marks for the direction of writing that some have (WhatsApp starts with one). robind
-/// compares names, so every name it gets from the app or from the settings window is one of these.
+/// An app's name without the invisible format characters that some have (WhatsApp starts with one). robind compares names,
+/// so every name it gets from the app or from the settings window is one of these.
 func plainName(_ s: String) -> String {
-    String(String.UnicodeScalarView(s.unicodeScalars.filter { !$0.properties.isBidiControl })).trimmingCharacters(in: .whitespaces)
+    String(String.UnicodeScalarView(s.unicodeScalars.filter { $0.properties.generalCategory != .format })).trimmingCharacters(in: .whitespaces)
 }
+
+/// The same name, whatever its case and its invisible characters.
+func sameName(_ a: String, _ b: String) -> Bool { plainName(a).caseInsensitiveCompare(plainName(b)) == .orderedSame }
 
 struct Flags {
     var audioFile: String?

@@ -115,6 +115,7 @@ extension Tests {
         daemon.start(spawn: false)
         check(wait { connected }, "the app connects")
         frontAppIsNeverRobin(daemon, socket)
+        namesInTheRules(daemon, socket)
         aCommandThatIsLost(daemon)
         stoppedNotifications(daemon, socket)
         robinsHandsStayOffItsOwnSettings(daemon, socket)
@@ -464,10 +465,24 @@ extension Tests {
             put(#""CFBundleName" = "zqkalender";"#, r.appendingPathComponent("InfoPlist.strings"))
         }
         let runs = app("zqfile", ["CFBundleIdentifier": "test.f", "CFBundleName": "zqbundle"])
-        let list = InstalledApps.names(in: [d.path, "/none"], running: [(runs, "zqrunning"), (nil, "\u{200F}zqloose"), (nil, "Robin")])
+        let all = InstalledApps.all(in: [d.path, "/none"], running: [(runs, "zqrunning"), (nil, "\u{200F}zqloose"), (nil, "Robin")]), list = all.map(\.name)
         check(list == ["zqchat", "zqcode", "zqkalender", "zqloose", "zqplain", "zqrunning", "zqterm2"], "the names of running apps, not of files: \(list)")
         check(ScreenLook.ignored(["\u{200E}ZQchat", nil], ["zqchat"]) && ScreenLook.ignored(["zqchat"], ["\u{200E}zqchat"]), "invisible marks and case hide no app from the list")
         check(!ScreenLook.ignored([nil, "zqcode"], ["zqchat"]), "another app stays in the picture")
+        check(ScreenLook.ignored(["zq\u{2060}ch\u{AD}at"], ["zqchat"]), "any invisible format character")
+
+        // What robind gets for the app in front, by the lines of rules.md. "zqterm" is the file, "zqterm2" what runs.
+        func sent(_ name: String, ignore: [String] = [], rules: [String] = []) -> String? {
+            let never = rules.map { ["text": "zqrule", "words": ["zqrule"], "app": $0] as [String: Any] }
+            let s = try? decoded(change(healthy()) { $0["rules"] = change($0["rules"] as! [String: Any]) { $0["ignore_apps"] = ignore; $0["never"] = never; $0["ask_first"] = [] } })
+            return all.first { $0.name == name }?.forRobind(s?.rules)
+        }
+        check(sent("zqterm2") == "zqterm2" && sent("zqterm2", ignore: ["zqplain"], rules: ["zqplain"]) == "zqterm2", "the name it runs with")
+        check(sent("zqterm2", ignore: ["zqterm"]) == "zqterm" && sent("zqcode", ignore: ["ZQother"]) == "ZQother", "an ignored app under any of its names")
+        check(sent("zqchat", ignore: ["\u{200E}zqchat"]) == "\u{200E}zqchat", "as the line has it, because robind compares each character")
+        check(sent("zqterm2", rules: ["zqterm"]) == "zqterm" && sent("zqterm2", rules: ["zqterm", "ZQterm2"]) == "zqterm2", "a rule for the file's name, unless one has the name it runs with")
+        check(sent("zqcode", rules: ["zqother"]) == "zqcode", "robind keeps the name that it knows some apps by")
+        check(sent("zqrunning", ignore: ["zqfile"]) == "zqfile" && sent("zqrunning", ignore: ["zqbundle"]) == "zqbundle", "an app that runs")
     }
 
     /// V32. The status lines are those of `Ears`.
@@ -530,6 +545,29 @@ extension Tests {
         check(messages(d, s, "front_app") { activate(other) }.map { $0["bundle_id"] as? String } == [other.bundleIdentifier], "another one is")
         check(messages(d, s, "front_app") { activate(.current) }.isEmpty, "and stays it when Settings comes to the front")
         check(messages(d, s, "front_app") { front.report(.current) }.map { $0["bundle_id"] as? String } == [other.bundleIdentifier], "also for a robind that just started")
+    }
+
+    /// V11. What goes over the socket when rules.md has the app under another name than the one it runs with.
+    static func namesInTheRules(_ d: Daemon, _ s: FakeSocket) {
+        guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.processIdentifier != getpid() && $0.bundleURL?.pathExtension == "app" && !($0.localizedName ?? "").isEmpty }) else { return check(false, "an app runs") }
+        let front = FrontApp(daemon: d), entry = "\u{200E}" + AppNames(app).file.uppercased()
+        var rules = try? decoded(healthy()).rules
+        rules?.ignoreApps = []
+        front.rules = { rules }
+        func names(_ work: () -> Void) -> [String?] { messages(d, s, "front_app", work).map { $0["name"] as? String } }
+        check(names { front.report(app) } == [plainName(app.localizedName ?? "")], "the name it runs with")
+        rules?.ignoreApps = [entry]
+        check(names { front.rulesChanged() } == [entry], "robind learns at once that the app in front is an ignored one")
+        check(names { front.rulesChanged() }.isEmpty, "and only once")
+
+        let w = NotificationWatcher(daemon: d)
+        w.rules = { rules }
+        w.running = { [AppNames(name: "zqterm2", file: "zqterm")] }
+        w.start()
+        rules?.ignoreApps = ["zqterm"]
+        let sent = messages(d, s, "notification") { w.deliver([Banner(app: "zqterm2", title: "zqname", body: ""), Banner(app: "zqplain", title: "zqname", body: "")]) }
+        check(sent.map { $0["app"] as? String } == ["zqterm", "zqplain"], "a banner of an ignored app has the name in the list")
+        w.stop()
     }
 
     /// V33

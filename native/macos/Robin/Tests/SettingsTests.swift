@@ -558,7 +558,7 @@ extension Tests {
         r.tell()
         r.model.times.meQuiet = 60
         let apps = DispatchSemaphore(value: 0)
-        r.model.readApps = { _ = apps.wait(timeout: .now() + 6); return ["Mail"] }
+        r.model.readApps = { _ = apps.wait(timeout: .now() + 6); return [AppNames(name: "Mail")] }
         r.model.setVisible(true)
         check(within { r.model.meLoaded }, "me.md is shown before the list of apps is there")
         r.model.editMe("I live in Lisbon.")
@@ -566,7 +566,7 @@ extension Tests {
         check(r.model.saveBeforeQuit() && r.text(r.files.me) == "I live in Lisbon.", "saved")
         check(Date().timeIntervalSince(start) < 2, "and Robin quits without waiting for the apps")
         apps.signal()
-        check(within { r.model.installedApps == ["Mail"] }, "which come later")
+        check(within { r.model.installedApps?.map(\.name) == ["Mail"] }, "which come later")
         r.model.setVisible(false)
     }
 

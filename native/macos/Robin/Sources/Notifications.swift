@@ -23,6 +23,10 @@ final class NotificationWatcher {
     private let queue = DispatchQueue(label: "robin.notifications", qos: .utility)
     private var reading = false
 
+    /// What robind has of rules.md.
+    var rules: () -> SettingsState.Rules? = { nil }
+    var running: () -> [AppNames] = { NSWorkspace.shared.runningApplications.filter { $0.activationPolicy != .prohibited }.map { AppNames($0) } }
+
     init(daemon: Daemon) { self.daemon = daemon }
 
     func start() {
@@ -54,6 +58,14 @@ final class NotificationWatcher {
         }
     }
 
+    /// A banner has one of the app's names, and the list of ignored apps can have another.
+    private func name(_ banner: String) -> String {
+        let shown = AppNames(name: plainName(banner)), ignored = rules()?.ignoreApps ?? []
+        if ignored.isEmpty || shown.name.isEmpty { return shown.name }
+        if let e = shown.entry(in: ignored) { return e }
+        return running().first { $0.entry(in: [shown.name]) != nil }?.entry(in: ignored) ?? shown.name
+    }
+
     func deliver(_ banners: [Banner]) {
         reading = false
         guard timer != nil else { return }
@@ -61,7 +73,7 @@ final class NotificationWatcher {
         var sent = 0
         for b in fresh(banners, now: now) {
             if b.app.caseInsensitiveCompare("Robin") == .orderedSame { continue }
-            daemon.send(["type": "notification", "app": plainName(b.app), "title": b.title, "body": String(b.body.prefix(1000)), "t": now])
+            daemon.send(["type": "notification", "app": name(b.app), "title": b.title, "body": String(b.body.prefix(1000)), "t": now])
             sent += 1
         }
         if sent > 0 { log("notifications sent=\(sent)") }

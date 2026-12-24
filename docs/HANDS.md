@@ -143,7 +143,7 @@ Daemon → app:
 App → daemon:
 
 - `screen{…, elements: [{id, role, label, value?, frame{x,y,w,h}, enabled, focused, secure?}], snapshot}`: at most 200 elements from the front window, visible on screen, actionable roles first. `label` is the title, description, placeholder or help text, cut to 80 characters. `value` only for text fields, cut to 200. Never for secure fields.
-- `act_result{id, ok, error?, t_done}`. A press or a Mail script that did not answer in time says "the app did not answer: it may have worked".
+- `act_result{id, ok, error?, t_done}`. A press or a Mail script that did not answer in time says "the app did not answer: it may have worked". Typing that Robin's settings cut off halfway says "the app did not answer: it may have part of the text".
 - `user_input{kind, t}`.
 - `choice{id, ok, option?}`: the answer to a `choice_card` (a button, Enter or Esc). No answer before `ttl_ms` counts as `no`. A click on a question's option `i` sends `ok: true, option: i`.
 

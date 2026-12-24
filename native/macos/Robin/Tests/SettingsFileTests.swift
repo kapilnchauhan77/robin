@@ -115,6 +115,7 @@ extension Tests {
         frontAppIsNeverRobin(daemon, socket)
         stoppedNotifications(daemon, socket)
         robinsHandsStayOffItsOwnSettings(daemon, socket)
+        typingThatSettingsCutOffSaysSo(daemon)
         keysInSettings(daemon, socket)
         restarts()
     }
@@ -467,6 +468,34 @@ extension Tests {
         walk.entries = ["e1": AXEntry(el: AXUIElementCreateApplication(getpid()), role: "AXButton", secure: false, frame: .zero)]
         let snapshot = ElementStore.shared.replace(walk)
         for k in ["press", "focus", "set_value", "click", "scroll"] { check(error(["kind": k, "el": "e1", "snapshot": snapshot, "dir": "none"]) == own, "\(k) on a control of Robin's") }
+    }
+
+    /// No key reaches the Mac: the events end in `typed`.
+    static func typingThatSettingsCutOffSaysSo(_ d: Daemon) {
+        let hands = Hands(daemon: d, actions: Actions(daemon: d))
+        var typed = ""
+        hands.post = { ev in
+            guard ev.type == .keyDown else { return }
+            var n = 0, chars = [UniChar](repeating: 0, count: 32)
+            ev.keyboardGetUnicodeString(maxStringLength: 32, actualStringLength: &n, unicodeString: &chars)
+            typed += String(utf16CodeUnits: chars, count: n)
+        }
+        func error() -> String? {
+            typed = ""
+            var done = false, said: String?
+            Task { @MainActor in
+                do { try await hands.typeText("The first part. The second part.") } catch { said = (error as? HErr)?.msg }
+                done = true
+            }
+            check(wait { done }, "typing ends")
+            return said
+        }
+        hands.frontPid = { 1 }
+        check(error() == nil && typed == "The first part. The second part.", "all of it")
+        hands.frontPid = { typed.isEmpty ? 1 : getpid() }
+        check(error() == "the app did not answer: it may have part of the text" && typed == "The first part. ", "Settings came to the front halfway")
+        hands.frontPid = { getpid() }
+        check(error() == "Robin's own settings are in front" && typed.isEmpty, "nothing was typed")
     }
 
     /// W9 and S3. The panels stay off the screen, and no key of the real keyboard counts.

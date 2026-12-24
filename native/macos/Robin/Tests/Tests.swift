@@ -30,6 +30,7 @@ struct Tests {
         contractTests()
         handsTests()
         readingTests()
+        settleTests()
         growingAnswer()
         jobOfAnAnswer()
         growingCardStaysInPlace()

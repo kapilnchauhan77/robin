@@ -1,40 +1,33 @@
 # made by 100x verify mutate
 # command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- dot::tests jobs::tests
-# defect: crates/robind/src/dot.rs:401 edit: the same words make a second draft
+# defect: crates/robind/src/dot.rs:545 edit: the words stay off the disk while Codex runs
 # exit: 101
-# digest: 288f8d4bfa0aa62d
-FAIL  dot-outbox. a planted defect made the check fail at crates/robind/src/dot.rs:401: edit: the same words make a second draft (exit 101)
-warning: constant `SAME_MS` is never used
-  --> crates/robind/src/dot.rs:22:7
-   |
-22 | const SAME_MS: f64 = 120_000.0;
-   |       ^^^^^^^
-   |
-   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
-
-
-running 36 tests
-.robind: outbox not saved (entity already exists)
+# digest: e2e96a3dc9a2598a
+FAIL  dot-outbox. a planted defect made the check fail at crates/robind/src/dot.rs:545: edit: the words stay off the disk while Codex runs (exit 101)
+running 41 tests
+.....robind: outbox not saved (entity already exists)
 robind: outbox not saved (entity already exists)
 robind: outbox not saved (entity already exists)
 robind: outbox not saved (entity already exists)
 robind: outbox not saved (entity already exists)
 robind: outbox not saved (entity already exists)
-..... 6/36
-dot::tests::asked_by_name_the_dot_gets_the_words_and_nothing_else --- FAILED
-.............................
+... 8/41
+dot::tests::codex_asked_after_the_dot_keeps_the_words_over_a_restart --- FAILED
+................................
 failures:
 
----- dot::tests::asked_by_name_the_dot_gets_the_words_and_nothing_else stdout ----
+---- dot::tests::codex_asked_after_the_dot_keeps_the_words_over_a_restart stdout ----
 
-thread 'dot::tests::asked_by_name_the_dot_gets_the_words_and_nothing_else' (90779462) panicked at crates/robind/src/dot.rs:903:9:
-the card about the first one, no second link
+thread 'dot::tests::codex_asked_after_the_dot_keeps_the_words_over_a_restart' (95325863) panicked at crates/robind/src/dot.rs:1272:9:
+assertion `left == right` failed
+  left: ("Codex gave no answer. I don’t have your words any more. Please say it again.", [])
+ right: ("Codex gave no answer. I kept your request.", ["Try again", "Copy text"])
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
 
 failures:
-    dot::tests::asked_by_name_the_dot_gets_the_words_and_nothing_else
+    dot::tests::codex_asked_after_the_dot_keeps_the_words_over_a_restart
 
-test result: FAILED. 35 passed; 1 failed; 0 ignored; 0 measured; 1002 filtered out; finished in 0.17s
+test result: FAILED. 40 passed; 1 failed; 0 ignored; 0 measured; 1002 filtered out; finished in 0.32s
 
 error: test failed, to rerun pass `-p robind --lib`

@@ -1,11 +1,11 @@
 $ ./scripts/test-swift.sh
 mutate dot-link-once
 files native/macos/Robin/Sources/DotLink.swift
-planted 5 edits from the list you wrote.
-killed    5. The check failed on a planted defect.
+planted 2 edits from the list you wrote.
+killed    2. The check failed on a planted defect.
 survived  0. The check passed with the defect in place.
 invalid   0. The edit left code that does not parse, so it was not run.
-score     5 of 5 caught of the defects that ran, 100%.
+score     2 of 2 caught of the defects that ran, 100%.
 
 What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
 A count is about the defects planted and says nothing about the ones that were not.
@@ -13,8 +13,5 @@ Edits are single and come from a fixed list, so a defect that needs two is not m
 The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
 
 every defect
-  killed    native/macos/Robin/Sources/DotLink.swift:56  edit: the opened link is not noted. exit 1
-  killed    native/macos/Robin/Sources/DotLink.swift:53  edit: any app with the name gets the words. exit 1
-  killed    native/macos/Robin/Sources/DotLink.swift:55  edit: a key pressed just before does not stop it. exit 1
-  killed    native/macos/Robin/Sources/DotLink.swift:80  edit: a character of the text can start another value. exit 1
-  killed    native/macos/Robin/Sources/DotLink.swift:90  edit: any team can sign it. exit 1
+  killed    native/macos/Robin/Sources/DotLink.swift:54  edit: a click on Open ChatGPT opens an empty link. exit 1
+  killed    native/macos/Robin/Sources/DotLink.swift:70  edit: an app of someone else that is called ChatGPT comes up. exit 1

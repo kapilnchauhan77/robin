@@ -1,11 +1,11 @@
 $ CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- dot::tests jobs::tests
 mutate dot-outbox
-files crates/robind/src/dot.rs, crates/robind/src/jobs.rs
-planted 9 edits from the list you wrote.
-killed    9. The check failed on a planted defect.
+files crates/robind/src/dot.rs
+planted 10 edits from the list you wrote.
+killed    10. The check failed on a planted defect.
 survived  0. The check passed with the defect in place.
 invalid   0. The edit left code that does not parse, so it was not run.
-score     9 of 9 caught of the defects that ran, 100%.
+score     10 of 10 caught of the defects that ran, 100%.
 
 What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
 A count is about the defects planted and says nothing about the ones that were not.
@@ -13,12 +13,13 @@ Edits are single and come from a fixed list, so a defect that needs two is not m
 The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
 
 every defect
-  killed    crates/robind/src/dot.rs:401  edit: the same words make a second draft. exit 101
-  killed    crates/robind/src/dot.rs:298  edit: a restart offers to open it again. exit 101
-  killed    crates/robind/src/dot.rs:446  edit: a request that is not on disk is sent. exit 101
-  killed    crates/robind/src/dot.rs:703  edit: Return answers the card. exit 101
-  killed    crates/robind/src/dot.rs:492  edit: the words stay on the disk. exit 101
-  killed    crates/robind/src/dot.rs:510  edit: a page opens long after. exit 101
-  killed    crates/robind/src/dot.rs:497  edit: typing counts as a refusal. exit 101
-  killed    crates/robind/src/jobs.rs:626  edit: another job is taken for the one of the dot. exit 101
-  killed    crates/robind/src/jobs.rs:646  edit: a failed run counts as an answer. exit 101
+  killed    crates/robind/src/dot.rs:545  edit: the words stay off the disk while Codex runs. exit 101
+  killed    crates/robind/src/dot.rs:795  edit: a card says that lost words are kept. exit 101
+  killed    crates/robind/src/dot.rs:163  edit: after a restart the same words open a second link. exit 101
+  killed    crates/robind/src/dot.rs:464  edit: the amount that was corrected is taken for the first one. exit 101
+  killed    crates/robind/src/dot.rs:703  edit: the hash of the words stays on the disk. exit 101
+  killed    crates/robind/src/dot.rs:692  edit: a waiting card takes an answer away. exit 101
+  killed    crates/robind/src/dot.rs:762  edit: a late card takes an answer away. exit 101
+  killed    crates/robind/src/dot.rs:33  edit: a long request is one card that the app cuts. exit 101
+  killed    crates/robind/src/dot.rs:958  edit: words are cut at the end of a line. exit 101
+  killed    crates/robind/src/dot.rs:555  edit: without the app the button does nothing. exit 101

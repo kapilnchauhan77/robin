@@ -1,34 +1,25 @@
 # made by 100x verify mutate
 # command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --test smoke -- dot
-# defect: crates/robind/src/main.rs:3185 edit: robind takes a refusal for an opened link
+# defect: crates/robind/src/main.rs:899 edit: a card of the dot takes away what the user reads
 # exit: 101
-# digest: 1ce128d638575ab0
-FAIL  dot-journey. a planted defect made the check fail at crates/robind/src/main.rs:3185: edit: robind takes a refusal for an opened link (exit 101)
-warning: unused variable: `ok`
-    --> crates/robind/src/main.rs:3184:63
-     |
-3184 | ...                   Incoming::DotDrafted { reference, ok, code } => {
-     |                                                         ^^ help: try ignoring the field: `ok: _`
-     |
-     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
-
-
-running 2 tests
-. 1/2
-home::no_word_for_the_dot_reaches_a_log_the_audit_file_or_an_address --- FAILED
+# digest: c4face861e36648c
+FAIL  dot-journey. a planted defect made the check fail at crates/robind/src/main.rs:899: edit: a card of the dot takes away what the user reads (exit 101)
+running 3 tests
+.. 2/3
+home::a_dot_card_that_comes_by_itself_leaves_the_card_the_user_is_reading --- FAILED
 
 failures:
 
----- home::no_word_for_the_dot_reaches_a_log_the_audit_file_or_an_address stdout ----
+---- home::a_dot_card_that_comes_by_itself_leaves_the_card_the_user_is_reading stdout ----
 
-thread 'home::no_word_for_the_dot_reaches_a_log_the_audit_file_or_an_address' (90749238) panicked at crates/robind/tests/smoke.rs:938:51:
-the page to paste into
+thread 'home::a_dot_card_that_comes_by_itself_leaves_the_card_the_user_is_reading' (95566943) panicked at crates/robind/tests/smoke.rs:943:9:
+after 1.98569675s of 5000 ms
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
 
 failures:
-    home::no_word_for_the_dot_reaches_a_log_the_audit_file_or_an_address
+    home::a_dot_card_that_comes_by_itself_leaves_the_card_the_user_is_reading
 
-test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 23 filtered out; finished in 7.14s
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 23 filtered out; finished in 12.86s
 
 error: test failed, to rerun pass `-p robind --test smoke`

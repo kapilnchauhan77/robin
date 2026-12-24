@@ -129,7 +129,8 @@ final class ScreenLook {
         let front = plainName(NSWorkspace.shared.frontmostApplication?.localizedName ?? "")
         let q = Coords.toQuartz(pointer)
         let walk: Task<AXWalk, Never>? = ax
-            ? AXSnapshot.start(display: bounds, pid: NSWorkspace.shared.frontmostApplication?.processIdentifier) : nil
+            ? AXSnapshot.start(display: bounds, pid: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                               reach: axOnly ? .window : look.task == nil ? .app : .task) : nil
         var base: [String: Any] = [
             "type": "screen", "id": id,
             "display": ["x": bounds.minX, "y": bounds.minY, "w": bounds.width, "h": bounds.height],
@@ -144,7 +145,7 @@ final class ScreenLook {
             Task { @MainActor in
                 let w = await walk.value
                 var b = base
-                b["elements"] = w.elements
+                b["elements"] = w.rows.enumerated().map { $1.json("e\($0 + 1)") }
                 if let t = w.title, !t.isEmpty { b["window_title"] = t }
                 if let f = w.frame { b["window_frame"] = ["x": f.minX.rounded(), "y": f.minY.rounded(), "w": f.width.rounded(), "h": f.height.rounded()] }
                 if !w.trusted { b["error"] = "ax_denied" }
@@ -215,13 +216,14 @@ final class ScreenLook {
         Task { @MainActor in
             let w = await walk.value
             var b = base
-            b["elements"] = w.elements
-            b["snapshot"] = ElementStore.shared.replace(w)
+            let (snapshot, elements) = ElementStore.shared.replace(w)
+            b["elements"] = elements
+            b["snapshot"] = snapshot
             if let d = w.document { b["document"] = d }
             if let t = w.title, !t.isEmpty { b["window_title"] = t }
             if let f = w.frame { b["window_frame"] = ["x": f.minX.rounded(), "y": f.minY.rounded(), "w": f.width.rounded(), "h": f.height.rounded()] }
             if !w.trusted { b["ax_error"] = "denied" }
-            log("ax snapshot elements=\(w.elements.count) ms=\(w.ms)\(w.empty.map { " empty=\($0)" } ?? "")")
+            log("ax snapshot elements=\(w.rows.count) ms=\(w.ms)\(w.empty.map { " empty=\($0)" } ?? "")")
             self.encodeAndSend(shot, b)
         }
     }

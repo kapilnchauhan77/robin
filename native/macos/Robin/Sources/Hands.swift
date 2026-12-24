@@ -42,6 +42,7 @@ let ownInFront = "Robin's own settings are in front"
 final class RunningAct {
     let id: String
     let expect: Expect?
+    var task: String?
     /// The app that gets the keys: the one robind judged, or the one in front when the action began.
     var pid: pid_t?
     /// Clicks and keys of the user before it began.
@@ -211,8 +212,10 @@ final class Hands {
         guard let id = m["id"] as? String else { return }
         var a = m["action"] as? [String: Any] ?? [:]
         if let s = m["snapshot"] as? String { a["snapshot"] = s } // robind sends it beside the action
+        a["task"] = m["task"]
         let kind = a["kind"] as? String ?? ""
         let act = RunningAct(id, (m["expect"] as? [String: Any]).map(Expect.init), pid: frontPid())
+        act.task = m["task"] as? String
         let t0 = nowMs()
         running[id] = act
         Task { @MainActor in
@@ -222,7 +225,7 @@ final class Hands {
             catch { out = HOutcome(ok: false, error: "failed") }
             if !out.ok && act.typed > 0 { out.typed = act.typed }
             // An older robind, which sends no `expect`, does not read it.
-            if act.expect != nil { out.after = self.inFrontNow() }
+            if act.expect != nil { out.after = self.inFrontNow(act.task) }
             self.running[id] = nil
             let r = out.message(id)
             log("act \(id) kind=\(kind) ok=\(r["ok"] as? Bool ?? false) ms=\(Int(nowMs() - t0))")
@@ -424,7 +427,7 @@ final class Hands {
 
     /// What is in front right after an action, for robind to compare with what it planned on. nil when the app does not
     /// say within 15 ms.
-    private func inFrontNow() -> After? {
+    private func inFrontNow(_ task: String?) -> After? {
         let end = CFAbsoluteTimeGetCurrent() + 0.015, ax = quickAX
         guard let pid = frontPid() else { return nil }
         let app = ax.app(pid), win = ax.element(app, kAXFocusedWindowAttribute)
@@ -433,7 +436,7 @@ final class Hands {
         a.defaultButton = defaultButton(ax)
         let focus = ax.element(app, kAXFocusedUIElementAttribute)
         if let focus, let n = ax.node(focus) {
-            a.focus = .init(id: store.id(of: focus), role: AXSnapshot.role(n), label: AXSnapshot.label(n, ax, until: end), secure: n.secure,
+            a.focus = .init(id: store.id(of: focus, task: task), role: AXSnapshot.role(n), label: AXSnapshot.label(n, ax, until: end), secure: n.secure,
                             text: n.secure || AXSnapshot.textRoles.contains(n.role))
         }
         // The dialog around the keyboard, or a sheet that did not take it.
@@ -460,8 +463,9 @@ final class Hands {
     // MARK: elements
 
     private func entry(_ a: [String: Any]) throws -> AXEntry {
-        if let s = a["snapshot"] as? String, s != store.snapshot { throw HErr("stale snapshot") }
-        guard let id = a["el"] as? String, let e = store.entry(id) else { throw HErr("unknown element") }
+        let task = a["task"] as? String
+        if let s = a["snapshot"] as? String, s != store.snapshot(task: task) { throw HErr("stale snapshot") }
+        guard let id = a["el"] as? String, let e = store.entry(id, task: task) else { throw HErr("unknown element") }
         return e
     }
 

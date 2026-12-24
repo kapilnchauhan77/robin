@@ -29,6 +29,7 @@ struct Tests {
         settingsTests()
         contractTests()
         handsTests()
+        readingTests()
         growingAnswer()
         jobOfAnAnswer()
         growingCardStaysInPlace()

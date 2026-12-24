@@ -153,9 +153,10 @@ extension Tests {
         /// The elements of a look, as `act` names them.
         func look(_ els: [String: AXUIElement]) {
             var w = AXWalk()
-            for (id, el) in els {
-                let n = screen.node(el)!
-                w.entries[id] = AXEntry(el: el, role: n.secure ? "AXSecureTextField" : n.role, secure: n.secure, frame: n.frame ?? .zero)
+            let by = Dictionary(uniqueKeysWithValues: els.map { (Int($0.key.dropFirst())!, $0.value) })
+            for i in 1...by.keys.max()! {
+                guard let el = by[i], let n = screen.node(el) else { w.rows.append(ListedElement(el: AXUIElementCreateApplication(pid_t(800_000 + i)))); continue }
+                w.rows.append(ListedElement(el: el, role: AXSnapshot.role(n), frame: n.frame ?? .zero, secure: n.secure))
             }
             _ = ElementStore.shared.replace(w)
         }

@@ -522,8 +522,8 @@ extension Tests {
         hands.frontPid = { 1 }
         for k in kinds where k != "type" { check(error(["kind": k, "keys": "none", "dir": "none"]) != own, "\(k) with another app in front") }
         var walk = AXWalk()
-        walk.entries = ["e1": AXEntry(el: AXUIElementCreateApplication(getpid()), role: "AXButton", secure: false, frame: .zero)]
-        let snapshot = ElementStore.shared.replace(walk)
+        walk.rows = [ListedElement(el: AXUIElementCreateApplication(getpid()), role: "AXButton")]
+        let snapshot = ElementStore.shared.replace(walk).snapshot
         for k in ["press", "focus", "set_value", "click", "scroll"] { check(error(["kind": k, "el": "e1", "snapshot": snapshot, "dir": "none"]) == own, "\(k) on a control of Robin's") }
     }
 

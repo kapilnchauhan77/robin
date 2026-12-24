@@ -9,10 +9,63 @@ struct AXEntry {
     let frame: CGRect
 }
 
-/// Result of one walk: the JSON rows for the daemon and the live references behind them.
+/// One row of the list that robind gets.
+struct ListedElement: @unchecked Sendable {
+    var el: AXUIElement
+    var role = "", label = ""
+    var frame = CGRect.zero
+    var enabled = true, focused = false, selected = false, secure = false
+    /// Of a text field, never of a secure one.
+    var value: String?
+    var state: String?
+    var layer = Layer.window
+    /// The text of the dialog it is in.
+    var dialog: String?
+
+    var entry: AXEntry { AXEntry(el: el, role: role, secure: secure, frame: frame) }
+
+    func json(_ id: String) -> [String: Any] {
+        var m: [String: Any] = [
+            "id": id, "role": role, "label": label, "enabled": enabled, "focused": focused,
+            "frame": ["x": frame.minX.rounded(), "y": frame.minY.rounded(), "w": frame.width.rounded(), "h": frame.height.rounded()],
+        ]
+        if secure { m["secure"] = true }
+        if let value {
+            m["value"] = String(value.prefix(200))
+            m["value_len"] = value.utf16.count  // the whole length: typing past the cut still shows
+        }
+        if selected { m["selected"] = true }
+        if let state { m["state"] = state }
+        if layer != .window { m["layer"] = layer.rawValue }
+        if let dialog { m["dialog"] = dialog }
+        return m
+    }
+
+    /// Tells two states of the element apart. `focus`: whether the keyboard counts.
+    func digest(focus: Bool = true) -> UInt64 {
+        var h = Fnv()
+        for t in [role, label, value ?? "", state ?? "", layer.rawValue, dialog ?? ""] { h.add(t) }
+        h.add([enabled, selected, focus && focused].map { $0 ? "1" : "0" }.joined())
+        return h.value
+    }
+}
+
+/// FNV-1a: the same words give the same number, also after a restart.
+struct Fnv {
+    private(set) var value: UInt64 = 0xcbf2_9ce4_8422_2325
+    mutating func add(_ s: String) {
+        for b in s.utf8 { value = (value ^ UInt64(b)) &* 0x100_0000_01b3 }
+        value = (value ^ 0x1f) &* 0x100_0000_01b3
+    }
+}
+
+/// Result of one walk.
 struct AXWalk: @unchecked Sendable {
-    var elements: [[String: Any]] = []
-    var entries: [String: AXEntry] = [:]
+    var rows: [ListedElement] = []
+    /// There was more than the list holds, or than the walk had time for.
+    var cut = false
+    /// The titles in the menu bar.
+    var menus: [String] = []
     var ms = 0
     var trusted = true
     /// Why the walk read nothing (`no_app`, `no_window`, `off_display`), for the log.
@@ -24,25 +77,89 @@ struct AXWalk: @unchecked Sendable {
     var document: String?
     /// The front window's frame (global points): a chat's sidebar is read only inside its left part.
     var frame: CGRect?
+
+    /// Of role, label, value and state of all rows. `except`: a field that Robin typed into. Its text does not count
+    /// then, and neither does where the keyboard is, which came along.
+    func hash(except own: AXUIElement? = nil) -> String {
+        var h = Fnv()
+        for r in rows where own.map({ !CFEqual($0, r.el) }) ?? true { h.add(String(r.digest(focus: own == nil), radix: 16)) }
+        return String(h.value, radix: 16)
+    }
 }
 
-/// The element references of the latest snapshot (taken by a `capture_screen` with `ax: true`).
+/// The elements that `act` names, by the ids robind got for them.
 @MainActor
 final class ElementStore {
     static let shared = ElementStore()
-    private(set) var snapshot = ""
-    private var entries: [String: AXEntry] = [:]
 
-    func replace(_ w: AXWalk) -> String {
-        snapshot = "s\(Int(nowMs()))"
-        entries = w.entries
-        return snapshot
+    /// The looks of one task. The same control keeps its id, and an id is never given to another one.
+    private final class Known {
+        var snapshot = ""
+        var entries: [String: AXEntry] = [:]
+        var last = AXWalk()
+        var ids: [AXKey: (id: String, role: String)] = [:]
+        var previous: [(id: String, row: ListedElement)] = []
+        var count = 0
+    }
+    private var tasks: [(name: String, known: Known)] = []
+    /// The latest look without a task.
+    private let plain = Known()
+    private var latest: Known
+
+    init() { latest = plain }
+
+    private func known(_ task: String?) -> Known? { task.flatMap { t in tasks.first { $0.name == t }?.known } }
+
+    /// Keeps the elements of a look, and returns what `screen` says of them.
+    func replace(_ w: AXWalk, task: String? = nil) -> (snapshot: String, elements: [[String: Any]]) {
+        let k: Known
+        if let task {
+            k = known(task) ?? {
+                let new = Known()
+                tasks = tasks.suffix(3) + [(task, new)]
+                return new
+            }()
+        } else {
+            k = plain
+            (k.count, k.ids, k.previous) = (0, [:], [])
+        }
+        latest = k
+        let names = ids(w.rows, k)
+        k.snapshot = "s\(Int(nowMs()))"
+        k.last = w
+        k.entries = Dictionary(uniqueKeysWithValues: zip(names, w.rows.map(\.entry)))
+        k.previous = Array(zip(names, w.rows)).map { ($0, $1) }
+        // Only a very long task gets here. Its older controls would get a new id.
+        if k.ids.count > 5000 { k.ids = [:] }
+        for (id, r) in k.previous { k.ids[AXKey(r.el)] = (id, r.role) }
+        return (k.snapshot, k.previous.map { $0.row.json($0.id) })
     }
 
-    func entry(_ id: String) -> AXEntry? { entries[id] }
+    /// The same accessibility object first. An app that builds its controls anew gets the id by role, label and place.
+    private func ids(_ rows: [ListedElement], _ k: Known) -> [String] {
+        var out = rows.map { r in k.ids[AXKey(r.el)].flatMap { $0.role == r.role ? $0.id : nil } }
+        var taken = Set(out.compactMap { $0 })
+        for (i, r) in rows.enumerated() where out[i] == nil {
+            func away(_ o: ListedElement) -> CGFloat { hypot(o.frame.midX - r.frame.midX, o.frame.midY - r.frame.midY) }
+            let same = k.previous.filter { !taken.contains($0.id) && $0.row.role == r.role && $0.row.label == r.label && away($0.row) < 24 }
+            if let best = same.min(by: { away($0.row) < away($1.row) }) {
+                out[i] = best.id
+            } else {
+                k.count += 1
+                out[i] = "e\(k.count)"
+            }
+            taken.insert(out[i]!)
+        }
+        return out.map { $0! }
+    }
 
+    /// `task`: whose look it was. nil, or a task without a look: the latest one.
+    func entry(_ id: String, task: String? = nil) -> AXEntry? { (known(task) ?? latest).entries[id] }
+    func snapshot(task: String? = nil) -> String { (known(task) ?? latest).snapshot }
     /// The id of a control in the last look. nil: it was not listed.
-    func id(of el: AXUIElement) -> String? { entries.first { CFEqual($0.value.el, el) }?.key }
+    func id(of el: AXUIElement, task: String? = nil) -> String? { (known(task) ?? latest).entries.first { CFEqual($0.value.el, el) }?.key }
+    /// The last look of a task.
+    func last(task: String) -> AXWalk? { known(task)?.last }
 }
 
 /// What one accessibility object says about itself, read in one call.
@@ -146,12 +263,24 @@ enum AXu {
     }
 }
 
-/// Reads the front window's controls. Frames are global points, top-left origin, the space the ink uses.
+/// Reads the front app's controls. Frames are global points, top-left origin, the space the ink uses.
 enum AXSnapshot {
-    nonisolated static let maxElements = 200
     nonisolated static let budget: CFAbsoluteTime = 0.150
-    nonisolated static let maxDepth = 14
-    nonisolated static let maxNodes = 3000
+    nonisolated static let maxDepth = 40
+    nonisolated static let maxNodes = 6000
+
+    /// How much one look reads.
+    enum Reach: Sendable {
+        /// The window with the keyboard and what is in it.
+        case window
+        /// Also an open menu, the app's other dialogs and the window behind a dialog.
+        case app
+        /// Also the titles in the menu bar, and more rows: robind's older looks take 200.
+        case task
+
+        /// A third of the rows is kept for text.
+        var rows: Int { self == .task ? 300 : 200 }
+    }
 
     nonisolated(unsafe) private static var checkedPids = Set<pid_t>()
     private static let lock = NSLock()
@@ -163,7 +292,7 @@ enum AXSnapshot {
     ].map { $0 as CFString }
 
     /// Actionable roles first, in the order HANDS.md 1.6 lists them; static text last.
-    private nonisolated static func rank(_ role: String) -> Int? {
+    fileprivate nonisolated static func rank(_ role: String) -> Int? {
         switch role {
         case "AXButton", "AXMenuButton": return 0
         case "AXTextField", "AXTextArea", "AXComboBox", "AXSecureTextField": return 1
@@ -176,13 +305,14 @@ enum AXSnapshot {
         case "AXTab": return 8
         case "AXRow", "AXCell": return 9
         case "AXSlider", "AXIncrementor", "AXDisclosureTriangle", "AXSegmentedControl": return 10
-        case "AXStaticText": return 11
+        case "AXMenuBarItem": return 11
+        case "AXStaticText": return 12
         default: return nil
         }
     }
 
     /// Controls whose children are not walked (their label is read from a child text instead).
-    private nonisolated static let leaves: Set<String> = [
+    fileprivate nonisolated static let leaves: Set<String> = [
         "AXButton", "AXMenuButton", "AXPopUpButton", "AXCheckBox", "AXSwitch", "AXRadioButton", "AXLink", "AXTab",
         "AXMenuItem", "AXStaticText", "AXImage", "AXTextField", "AXTextArea", "AXSecureTextField", "AXSearchField",
         "AXComboBox", "AXSlider", "AXScrollBar", "AXIncrementor", "AXDisclosureTriangle",
@@ -190,7 +320,7 @@ enum AXSnapshot {
     nonisolated static let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"]
     private nonisolated static let labelFromChild: Set<String> = [
         "AXButton", "AXMenuButton", "AXPopUpButton", "AXCheckBox", "AXSwitch", "AXRadioButton", "AXLink", "AXTab",
-        "AXMenuItem", "AXRow", "AXCell",
+        "AXMenuItem", "AXMenuBarItem", "AXRow", "AXCell",
     ]
 
     nonisolated static func fetch(_ el: AXUIElement) -> AXNode? {
@@ -270,7 +400,7 @@ enum AXSnapshot {
         return joined(parts)
     }
 
-    private nonisolated static func joined(_ parts: [String]) -> String {
+    fileprivate nonisolated static func joined(_ parts: [String]) -> String {
         String(parts.flatMap { $0.split(whereSeparator: \.isWhitespace) }.joined(separator: " ").prefix(200))
     }
 
@@ -291,86 +421,212 @@ enum AXSnapshot {
         return true
     }
 
-    private nonisolated static func window(_ app: AXUIElement) -> AXUIElement? {
-        if let w = AXu.element(app, kAXFocusedWindowAttribute) ?? AXu.element(app, kAXMainWindowAttribute) { return w }
-        var v: CFTypeRef?
-        if AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &v) == .success,
-           let list = v as? [AnyObject], let first = list.first, CFGetTypeID(first) == AXUIElementGetTypeID() {
-            return (first as! AXUIElement)
-        }
-        return nil
+    private nonisolated static func window(_ app: AXUIElement, _ ax: any AXAccess) -> AXUIElement? {
+        ax.element(app, kAXFocusedWindowAttribute) ?? ax.element(app, kAXMainWindowAttribute) ?? ax.elements(app, kAXWindowsAttribute).first
     }
 
-    private struct Cand {
-        let el: AXUIElement
-        let rank: Int
-        let order: Int
-        var a: AXNode
-        var label: String
+    /// What a switch, a pop-up, a slider or a menu item says of itself.
+    fileprivate nonisolated static func state(_ a: AXNode, _ el: AXUIElement, _ ax: any AXAccess) -> String? {
+        switch a.role {
+        case "AXCheckBox", "AXRadioButton", "AXSwitch", "AXDisclosureTriangle":
+            return a.number.map { $0 == 0 ? "off" : $0 == 1 ? "on" : "mixed" }
+        case "AXPopUpButton":
+            return a.value.map { String($0.prefix(80)) }
+        case "AXSlider", "AXIncrementor":
+            return a.number.map { String(format: "%g", ($0 * 100).rounded() / 100) }
+        case "AXMenuItem":
+            return ax.string(el, kAXMenuItemMarkCharAttribute).flatMap { $0.isEmpty ? nil : $0 == "-" ? "mixed" : "on" }
+        default:
+            return nil
+        }
     }
 
     /// Starts the walk off the main thread so it overlaps the screen capture.
-    static func start(display: CGRect, pid: pid_t?) -> Task<AXWalk, Never> {
-        Task.detached(priority: .userInitiated) { walk(display: display, pid: pid) }
+    static func start(display: CGRect, pid: pid_t?, reach: Reach) -> Task<AXWalk, Never> {
+        Task.detached(priority: .userInitiated) { walk(display: display, pid: pid, reach: reach) }
     }
 
-    nonisolated static func walk(display: CGRect, pid: pid_t?) -> AXWalk {
-        let t0 = CFAbsoluteTimeGetCurrent()
+    nonisolated static func walk(display: CGRect, pid: pid_t?, reach: Reach, ax: any AXAccess = MacAX(wait: 0.05), trusted: Bool = AXIsProcessTrusted(),
+                                 clock: @escaping () -> CFAbsoluteTime = CFAbsoluteTimeGetCurrent) -> AXWalk {
+        let t0 = clock()
         var out = AXWalk()
-        guard AXIsProcessTrusted() else { out.trusted = false; return out }
+        guard trusted else { out.trusted = false; return out }
         guard let pid, pid != getpid() else { out.empty = "no_app"; return out }
-        let ax = MacAX(wait: 0.05), app = ax.app(pid)
+        let app = ax.app(pid)
         if prepare(app, pid: pid) { Thread.sleep(forTimeInterval: 0.04) }
-        guard let win = window(app) else { out.empty = "no_window"; return out }
-        out.title = AXu.string(win, kAXTitleAttribute).map { String($0.prefix(120)) }
-        out.document = AXu.string(win, kAXDocumentAttribute).flatMap { $0.hasPrefix("file://") ? String($0.prefix(1024)) : nil }
-        var visible = display
-        if let wf = AXu.frame(win) { visible = display.intersection(wf); out.frame = wf }
-        guard !visible.isNull, visible.width > 1, visible.height > 1 else { out.empty = "off_display"; return out }
-        let deadline = t0 + budget
-        var cands: [Cand] = []
-        var nodes = 0
+        let win = window(app, ax)
+        if let win {
+            out.title = ax.string(win, kAXTitleAttribute).map { String($0.prefix(120)) }
+            out.document = ax.string(win, kAXDocumentAttribute).flatMap { $0.hasPrefix("file://") ? String($0.prefix(1024)) : nil }
+            out.frame = ax.node(win)?.frame
+        } else if reach == .window {
+            out.empty = "no_window"
+            return out
+        }
+        let w = Walker(display: display, reach: reach, ax: ax, late: { clock() - t0 > budget })
+        w.read(app, win)
+        if win == nil && w.found.isEmpty { out.empty = "no_window"; return out }
+        if let f = out.frame, w.found.isEmpty, display.intersection(f).width <= 1 || display.intersection(f).height <= 1 { out.empty = "off_display"; return out }
+        (out.rows, out.cut) = w.list(reach.rows)
+        out.menus = w.menus
+        out.ms = Int((clock() - t0) * 1000)
+        return out
+    }
 
-        func visit(_ el: AXUIElement, depth: Int) {
-            nodes += 1
-            if nodes > maxNodes || CFAbsoluteTimeGetCurrent() > deadline { return }
-            guard var a = ax.node(el) else { return }
-            if let f = a.frame, f.width > 0, f.height > 0, !f.intersects(visible) { return }
-            if a.subrole == "AXSecureTextField" { a.role = "AXSecureTextField" }
-            if let r = rank(a.role), let f = a.frame, f.width >= 2, f.height >= 2 {
-                let label = label(a, ax, until: deadline)
-                if a.role != "AXStaticText" || !label.isEmpty {
-                    cands.append(Cand(el: el, rank: r, order: cands.count, a: a, label: label))
+    /// One walk. The parts are read in the order they matter: when the time is up, the ones behind are missing.
+    private final class Walker {
+        enum Part: Int { case menu, dialog, window, other, bar }
+        /// The dialog or menu that is being read.
+        final class Place {
+            let part: Part
+            let layer: Layer
+            var text: [String] = []
+            init(_ part: Part, _ layer: Layer) { (self.part, self.layer) = (part, layer) }
+            var dialog: String? { [.window, .menu, .menubar].contains(layer) || text.isEmpty ? nil : AXSnapshot.joined(text) }
+        }
+        struct Found {
+            var row: ListedElement
+            let place: Place
+            let rank: Int
+        }
+
+        let display: CGRect, reach: Reach, ax: any AXAccess, late: () -> Bool
+        var found: [Found] = []
+        var menus: [String] = []
+        private var nodes = 0
+        /// The walk did not get everywhere.
+        private var short = false
+        private var focus: AXUIElement?
+        /// Read already, or to be read in another part.
+        private var done = Set<AXKey>()
+        private var focusListed = false
+
+        init(display: CGRect, reach: Reach, ax: any AXAccess, late: @escaping () -> Bool) {
+            (self.display, self.reach, self.ax, self.late) = (display, reach, ax, late)
+        }
+
+        func read(_ app: AXUIElement, _ win: AXUIElement?) {
+            focus = ax.element(app, kAXFocusedUIElementAttribute)
+            // What lies on top around the keyboard.
+            var top: AXUIElement?, topLayer = Layer.window, cur = focus ?? win
+            for _ in 0..<maxDepth {
+                guard let el = cur, let n = ax.node(el) else { break }
+                if let l = AXSnapshot.layer(n) { (top, topLayer) = (el, l); break }
+                if n.role == "AXWindow" { break }
+                cur = ax.element(el, kAXParentAttribute)
+            }
+            var titles: [(el: AXUIElement, node: AXNode)] = []
+            if reach != .window {
+                // The first menu is the Apple menu.
+                if let bar = ax.element(app, kAXMenuBarAttribute), let n = ax.node(bar) {
+                    titles = n.children.dropFirst().prefix(30).compactMap { el in ax.node(el).map { (el, $0) } }
+                    for t in titles where t.node.selected { t.node.children.forEach(menu) }
+                }
+                if let n = ax.node(app) { n.children.forEach(menu) }
+                if let top, topLayer == .menu { menu(top) }
+            }
+            if let win, top == nil, let sheet = ax.node(win)?.children.first(where: { ax.string($0, kAXRoleAttribute) == "AXSheet" }) {
+                // It holds up its window also when it did not take the keyboard.
+                (top, topLayer) = (sheet, .sheet)
+            }
+            if let top, topLayer != .menu { visit(top, 0, display, Place(.dialog, topLayer), root: true) }
+            for w in [win, reach == .window ? nil : ax.element(app, kAXMainWindowAttribute)] { w.map { visit($0, 0, display, Place(.window, .window), root: true) } }
+            if reach != .window {
+                for w in ax.elements(app, kAXWindowsAttribute).prefix(12) where !done.contains(AXKey(w)) {
+                    if let n = ax.node(w), let l = AXSnapshot.layer(n) { visit(w, 0, display, Place(.other, l), root: true) }
                 }
             }
-            guard depth < maxDepth, !leaves.contains(a.role) else { return }
-            for c in a.children.prefix(300) {
-                visit(c, depth: depth + 1)
-                if nodes > maxNodes || CFAbsoluteTimeGetCurrent() > deadline { return }
+            if reach == .task {
+                let bar = Place(.bar, .menubar)
+                for t in titles {
+                    let label = AXSnapshot.label(t.node, ax)
+                    guard !label.isEmpty else { continue }
+                    menus.append(label)
+                    add(t.el, t.node, bar, label)
+                }
+            }
+            // A text area of a web page is often a plain group, which is no control by its role.
+            if !focusListed, let focus, let n = ax.node(focus), n.frame.map({ $0.width >= 2 && $0.height >= 2 }) ?? false, !["", "AXWindow", "AXApplication", "AXMenu"].contains(n.role) {
+                add(focus, n, Place(top == nil ? .window : .dialog, topLayer), AXSnapshot.label(n, ax), rank: 1)
             }
         }
-        visit(win, depth: 0)
 
-        cands.sort { $0.rank != $1.rank ? $0.rank < $1.rank : $0.order < $1.order }
-        for (i, c) in cands.prefix(maxElements).enumerated() {
-            let id = "e\(i + 1)"
-            let f = c.a.frame ?? .zero
-            let secure = c.a.role == "AXSecureTextField"
-            var row: [String: Any] = [
-                "id": id, "role": c.a.role, "label": c.label,
-                "frame": ["x": f.minX.rounded(), "y": f.minY.rounded(), "w": f.width.rounded(), "h": f.height.rounded()],
-                "enabled": c.a.enabled, "focused": c.a.focused,
-            ]
-            if secure { row["secure"] = true }
-            else if textRoles.contains(c.a.role), let v = c.a.value {
-                row["value"] = String(v.prefix(200))
-                row["value_len"] = v.utf16.count  // the whole length: typing past the cut still shows
-            }
-            if c.a.selected { row["selected"] = true }
-            out.elements.append(row)
-            out.entries[id] = AXEntry(el: c.el, role: c.a.role, secure: secure, frame: f)
+        private func menu(_ el: AXUIElement) {
+            guard let n = ax.node(el), n.role == "AXMenu", (n.frame?.width ?? 0) > 1, (n.frame?.height ?? 0) > 1 else { return }
+            visit(el, 0, display, Place(.menu, .menu), root: true)
         }
-        out.ms = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
-        return out
+
+        private func visit(_ el: AXUIElement, _ depth: Int, _ area: CGRect, _ place: Place, root: Bool = false) {
+            nodes += 1
+            if nodes > maxNodes || late() { short = true; return }
+            guard let a = ax.node(el) else { return }
+            var place = place
+            if root || AXSnapshot.layer(a) != nil { guard done.insert(AXKey(el)).inserted else { return } }
+            if !root, let l = AXSnapshot.layer(a) { place = Place(l == .menu ? .menu : .other, l) }
+            // A dialog may reach over the edge of its window, and a menu does.
+            var area = AXSnapshot.layer(a) == nil ? area : display
+            if let f = a.frame, f.width > 0, f.height > 0, !f.intersects(area) { return }
+            let role = AXSnapshot.role(a)
+            if let f = a.frame, f.width >= 2, f.height >= 2 {
+                if ["AXScrollArea", "AXWindow", "AXSheet"].contains(role) { area = area.intersection(f) }
+                if let r = AXSnapshot.rank(role) {
+                    let label = AXSnapshot.label(a, ax)
+                    if role == "AXStaticText" { a.value.map { place.text.append($0) } }
+                    if role != "AXStaticText" || !label.isEmpty { add(el, a, place, label, rank: r) }
+                }
+            }
+            if leaves.contains(role) {
+                // The open list of a pop-up, or the submenu under the pointer.
+                if ["AXPopUpButton", "AXMenuButton"].contains(role) || role == "AXMenuItem" && a.selected { a.children.prefix(3).forEach(menu) }
+                return
+            }
+            var kids = a.children
+            // Only the rows on the screen: a mailbox has thousands.
+            if ["AXTable", "AXOutline"].contains(role) {
+                let rows = ax.elements(el, kAXVisibleRowsAttribute)
+                if !rows.isEmpty { kids = rows }
+            } else if role == "AXList" {
+                let seen = ax.elements(el, kAXVisibleChildrenAttribute)
+                if !seen.isEmpty { kids = seen }
+            }
+            if kids.isEmpty { return }
+            if depth >= maxDepth || kids.count > 500 { short = true }
+            if depth >= maxDepth { return }
+            for c in kids.prefix(500) {
+                visit(c, depth + 1, area, place)
+                if nodes > maxNodes || late() { return }
+            }
+        }
+
+        private func add(_ el: AXUIElement, _ a: AXNode, _ place: Place, _ label: String, rank: Int = 11) {
+            let focused = focus.map { CFEqual($0, el) } ?? a.focused
+            if focused { focusListed = true }
+            let role = AXSnapshot.role(a)
+            found.append(Found(row: ListedElement(el: el, role: role, label: label, frame: a.frame ?? .zero, enabled: a.enabled, focused: focused,
+                                                  selected: a.selected, secure: a.secure, value: !a.secure && textRoles.contains(role) ? a.value : nil,
+                                                  state: AXSnapshot.state(a, el, ax), layer: place.layer),
+                               place: place, rank: rank))
+        }
+
+        /// The rows, what matters first, and whether some are missing. The element with the keyboard is always there.
+        func list(_ max: Int) -> ([ListedElement], Bool) {
+            let sorted = found.enumerated().sorted {
+                ($0.element.place.part.rawValue, $0.element.rank, $0.offset) < ($1.element.place.part.rawValue, $1.element.rank, $1.offset)
+            }.map(\.element)
+            let isText = { (f: Found) in f.row.role == "AXStaticText" }
+            let texts = sorted.filter(isText).count, share = min(texts, max / 3)
+            var controls = min(sorted.count - texts, max - share), text = min(texts, max - controls)
+            var kept = sorted.filter { f in
+                if isText(f) { text -= 1; return text >= 0 }
+                controls -= 1
+                return controls >= 0
+            }
+            if let f = sorted.first(where: { $0.row.focused }), !kept.contains(where: { $0.row.focused }), let last = kept.lastIndex(where: { !isText($0) }) { kept[last] = f }
+            return (kept.map { f in
+                var r = f.row
+                r.dialog = f.place.dialog
+                return r
+            }, short || kept.count < sorted.count)
+        }
     }
 }

@@ -3262,7 +3262,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 outs
                             }
                             Incoming::RuleCheck { id, text } => {
-                                let mut r = rules::check(&text, b.hands.apps());
+                                let mut r = b.hands.check_rule(&text);
                                 r.words.iter_mut().chain(&mut r.app).for_each(settings::cut);
                                 vec![Out::Send(Outgoing::RuleChecked { id, words: r.words, app: r.app })]
                             }

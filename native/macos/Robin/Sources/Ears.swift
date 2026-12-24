@@ -48,6 +48,11 @@ final class EnergyTracker: @unchecked Sendable {
         return e
     }
 
+    func loud(since t: Double) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return lastLoudEndMs.map { $0 > t } ?? false
+    }
+
     /// Forgets the speech heard so far (listening was paused). The room's level stays.
     func reset() {
         lock.lock(); defer { lock.unlock() }
@@ -184,6 +189,10 @@ final class Ears: @unchecked Sendable {
         return !["the", "a", "an", "to", "my", "please"].contains(w.last!)
     }
 
+    private static func startsWithWake(_ text: String) -> Bool {
+        words(text).first { !["hey", "ok", "okay"].contains($0) }.map { $0 == "robin" || $0 == "robyn" } ?? false
+    }
+
     private static func isWakeOnly(_ text: String) -> Bool {
         let w = text.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init)
         guard let last = w.last, last == "robin" || last == "robyn" else { return false }
@@ -204,6 +213,36 @@ final class Ears: @unchecked Sendable {
     private var reader: Task<Void, Never>?
     private var format: AVAudioFormat?
     private var converter: AVAudioConverter?
+
+    // A recogniser takes 0.5 to 7 s to load the vocabulary, at launch and after its restart. The microphone is open
+    // from before that, and what is said meanwhile is kept and worked through first. All under the lock.
+    /// The kept audio. nil: the analysis runs and gets the audio at once.
+    private var held: [AVAudioPCMBuffer]?
+    /// Memory, and an order older than this is no longer expected to run.
+    static let heldMaxS = 15.0
+    private var heldDropped = 0
+    /// Seconds of audio for this recogniser.
+    private var given = 0.0
+    /// Kept audio is still queued. Speech-end times come from the clock, so for that audio they are seconds old, and a
+    /// finalise now cuts in the middle of it, or never returns when no more audio comes: neither is used.
+    private var behind = false
+    /// The recogniser did not say in time that it is through. Then Robin goes on as usual.
+    private var behindUntil = 0.0
+    var behindMaxMs = 10_000.0
+    /// The utterance that began in kept audio. Its text can still lack the last words when its speech-end time is known
+    /// (robind would open "Google" for "Google Chrome"), so only a finalise ends it, and only its final has the time.
+    private var keptUtterance = 0
+    private var keptSince = 0.0
+    /// Words of a result, with their time in the audio (seconds).
+    typealias Part = (text: String, start: Double, end: Double)
+    /// When the last word of `committed` ended.
+    private var committedEnd = 0.0
+    /// Orders of the kept audio with quiet after them, and when they ended. Sent once the queue is empty.
+    private var ended: [(text: String, at: Double)] = []
+    private var givenAt = 0.0
+    /// Counts recognisers: a late report of an old one is ignored.
+    private var recogniser = 0
+    private var feeding: Task<Void, Never>?     // the test file
 
     // Mic engine state lives on micQueue.
     private let micQueue = DispatchQueue(label: "robin.ears.mic")
@@ -237,8 +276,8 @@ final class Ears: @unchecked Sendable {
         let waiting = waitingFor
         if p { dropOpenUtterance() } else {
             flowing = false
-            // A finalise that never returns must not keep Robin deaf.
-            if dropUntil == .infinity { dropUntil = nowMs() + 1000 }
+            // A finalise that never returns must not keep Robin deaf. While behind it has not begun yet.
+            if dropUntil == .infinity && !behind { dropUntil = nowMs() + 1000 }
         }
         lock.unlock()
         micQueue.async { [self] in
@@ -253,22 +292,43 @@ final class Ears: @unchecked Sendable {
 
     /// Paused: what was being said is not acted on, now or after the resume. Under the lock.
     private func dropOpenUtterance() {
-        committed = ""; volatileText = ""; lastText = ""
+        committed = ""; volatileText = ""; lastText = ""; ended = []
         lastEndSeen = nil; sentEnd = nil; finalizing = false
         utterance += 1
         tracker.reset()
         pauses += 1
+        if behind {
+            keptUtterance = utterance
+            // Not analysed yet: thrown away. Else the finalise waits for `caughtUp`.
+            if held != nil { held = []; given = 0 } else { dropUntil = .infinity }
+            return
+        }
+        finaliseDropped()
+    }
+
+    /// Results until this finalise returns are from before the pause. Under the lock.
+    private func finaliseDropped() {
         guard let an = analyzer else { return }
         let n = pauses
-        dropUntil = .infinity
+        dropUntil = paused ? .infinity : nowMs() + 1000
         Task { [self] in
             try? await an.finalize(through: nil)
-            lock.withLock { if pauses == n { dropUntil = 0 } }
+            // Its last result can come some ms after it returns.
+            lock.withLock { if pauses == n { dropUntil = nowMs() + 50 } }
         }
     }
 
     /// The menu keeps saying "Paused" while paused, whatever the microphone or the model does.
     private func status(_ s: String) { if !isPaused { onStatus?(s) } }
+
+    /// Audio comes in. Until the kept audio is worked through, answers take longer.
+    private func listening() {
+        let s: String? = lock.withLock {
+            guard flowing, waitingFor == nil else { return nil }
+            return behind || analyzer == nil ? "Listening, still loading" : "Listening"
+        }
+        if let s { status(s) }
+    }
 
     /// Robin cannot hear until this is solved.
     private func wait(for s: String) {
@@ -305,22 +365,16 @@ final class Ears: @unchecked Sendable {
             pause = min(pause * 2, 60)
         }
         waitOver()
-        if let f = audioFile {
+        if audioFile != nil {
             onStatus?("Listening (test audio)")
-            guard let fmt = lockedFormat() else { return }
-            await feedFile(f, fmt: fmt)
+            await feeding?.value
             let (c, a, r) = lock.withLock { (inputCont, analyzer, reader) }
             c?.finish()
             try? await a?.finalizeAndFinishThroughEndOfInput()
             await r?.value
             lock.withLock { close(end: tracker.speechEndMs, heard: nowMs()) }
-        } else {
-            status("Starting microphone")
-            micQueue.async { [self] in startMic() }
-        }
+        } else { listening() }
     }
-
-    private func lockedFormat() -> AVAudioFormat? { lock.lock(); defer { lock.unlock() }; return format }
 
     // MARK: analyzer
 
@@ -354,7 +408,9 @@ final class Ears: @unchecked Sendable {
         log("speech locale \(loc.identifier(.bcp47))")
         // DictationTranscriber, not SpeechTranscriber: only it honours AnalysisContext.contextualStrings
         // (measured: "Excalidraw" heard as "Excalidra"/"Excalibur" by SpeechTranscriber with or without context).
-        let tr = DictationTranscriber(locale: loc, preset: .progressiveShortDictation)
+        var preset = DictationTranscriber.Preset.progressiveShortDictation
+        preset.attributeOptions.insert(.audioTimeRange)     // for `endEarlier`
+        let tr = DictationTranscriber(locale: loc, preset: preset)
         let installed = await DictationTranscriber.installedLocales
         do {
             if let req = try await AssetInventory.assetInstallationRequest(supporting: [tr]) {
@@ -371,19 +427,32 @@ final class Ears: @unchecked Sendable {
         guard let fmt = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [tr]) else {
             log("no analyzer format"); status("Speech model unavailable"); return false
         }
+        let kept = lock.withLock { () -> Int in
+            format = fmt
+            // The tap converter depends on the format: `openAudio` builds it again.
+            converter = nil
+            return keepAudio()
+        }
+        openAudio(fmt)
         let an = SpeechAnalyzer(modules: [tr])
         // Load the model now, so the first command after launch is not slow.
         do { try await an.prepareToAnalyze(in: fmt) } catch { log("prepare failed: \(error.localizedDescription)") }
         do { try await an.setContext(Vocabulary.context()) }
         catch { log("vocabulary context failed: \(error.localizedDescription)") }
+        // The end of this range is the audio the analyzer has taken, also in silence, when no results come.
+        await an.setVolatileRangeChangedHandler { [weak self] range, _, _ in self?.took(range.end.seconds, by: kept) }
         let (stream, cont) = AsyncStream<AnalyzerInput>.makeStream()
         do { try await an.start(inputSequence: stream) }
-        catch { log("analyzer start failed: \(error.localizedDescription)"); status("Speech model unavailable"); return false }
+        catch {
+            log("analyzer start failed: \(error.localizedDescription)"); status("Speech model unavailable")
+            lock.withLock { held = nil; behind = false }
+            return false
+        }
 
         let live = audioFile == nil
         let task = Task { [self] in
             var failed = false
-            do { for try await r in tr.results { handle(String(r.text.characters), final: r.isFinal) } }
+            do { for try await r in tr.results { handle(String(r.text.characters), final: r.isFinal, parts: Ears.parts(r)) } }
             catch { failed = true; log("results error: \(error.localizedDescription)") }
             if live && !Task.isCancelled {
                 if !failed { log("results stream ended unexpectedly") }
@@ -392,11 +461,70 @@ final class Ears: @unchecked Sendable {
             }
         }
         lock.withLock {
-            analyzer = an; transcriber = tr; inputCont = cont; reader = task; format = fmt
-            converter = nil
+            analyzer = an; transcriber = tr; reader = task
             dropUntil = 0
+            release(to: cont)
         }
         return true
+    }
+
+    // MARK: audio kept while the recogniser loads
+
+    /// A new recogniser is loading: keep the audio for it. Returns its number. Under the lock.
+    func keepAudio() -> Int {
+        committedEnd -= given       // the audio time starts again at 0
+        held = []; heldDropped = 0; given = 0; behind = true
+        keptUtterance = utterance; keptSince = nowMs()
+        finalizing = false; finalizedUtterance = 0      // a finalise of the old one ends nothing here
+        recogniser += 1
+        return recogniser
+    }
+
+    /// Opens the microphone (or starts the test file). After a restart of the recogniser it is open already.
+    private func openAudio(_ fmt: AVAudioFormat) {
+        if let f = audioFile {
+            if feeding == nil { feeding = Task { [self] in await feedFile(f, fmt: fmt) } }
+            return
+        }
+        micQueue.async { [self] in
+            if engine != nil { rebuildConverter(); return }
+            status("Starting microphone")
+            startMic()
+        }
+    }
+
+    /// The analysis runs: it gets the kept audio first. Under the lock.
+    func release(to cont: AsyncStream<AnalyzerInput>.Continuation) {
+        for b in held ?? [] { cont.yield(AnalyzerInput(buffer: b)) }
+        log("recogniser started, \(Int(given * 1000)) ms of audio kept, \(heldDropped) pieces dropped")
+        held = nil; inputCont = cont
+        behindUntil = nowMs() + behindMaxMs
+        if given == 0 { caughtUp() }
+    }
+
+    /// Recogniser `n` has taken `s` seconds of audio. All of it, not nearly all: with one piece still queued a finalise
+    /// waits for the next audio, and after a pause none comes.
+    func took(_ s: Double, by n: Int) {
+        lock.lock(); defer { lock.unlock() }
+        if behind && held == nil && n == recogniser && s > given - 0.01 { caughtUp() }
+    }
+
+    /// Under the lock.
+    private func caughtUp() {
+        behind = false
+        log("kept audio worked through")
+        sendEnded()
+        sendPartial(Ears.join(committed, volatileText), end: nil, heard: nowMs())
+        if dropUntil == .infinity {
+            keptUtterance = 0
+            finaliseDropped()
+        } else if lastText.isEmpty && !tracker.loud(since: keptSince) {
+            keptUtterance = 0       // silence so far
+        } else if !committed.isEmpty && volatileText.isEmpty {
+            // The recogniser's own final came while behind, when nothing may close.
+            closeIfNothingNew(utterance, results, after: max(1500, finalizeMs(committed)))
+        }
+        Task { [self] in listening() }
     }
 
     /// Restart after 1 s, but never more than once per 10 s.
@@ -422,9 +550,7 @@ final class Ears: @unchecked Sendable {
             if await prepareAnalyzer() {
                 lock.withLock { restartScheduled = false }
                 waitOver()
-                // The tap converter depends on the analyzer format: rebuild it.
-                micQueue.async { [self] in rebuildConverter() }
-                status("Starting microphone")
+                listening()
             } else {
                 wait(for: "Speech model unavailable, retrying")
                 lock.withLock { restartScheduled = false }
@@ -447,16 +573,57 @@ final class Ears: @unchecked Sendable {
             : Ears.isCommandShaped(text) ? finalizeCommandMs : finalizeAfterMs
     }
 
-    func handle(_ text: String, final: Bool) {
+    private static func parts(_ r: DictationTranscriber.Result) -> [Part] {
+        var at = r.range.start.seconds
+        return r.text.runs.map {
+            let start = $0.audioTimeRange?.start.seconds ?? at
+            at = $0.audioTimeRange?.end.seconds ?? at
+            return (String(r.text[$0.range].characters), start, at)
+        }
+    }
+
+    /// In kept audio nothing is finalised, so two orders with quiet between them would come as one, which robind cannot
+    /// run. The audio time of the words shows that quiet: what is before it goes to `ended`. Returns the words of this
+    /// result that are not in `ended`. Inside a result the times of words can be off by a second ("Robin … open Notes"
+    /// can put "open" before the quiet), so there only the wake word starts something new. Under the lock.
+    private func endEarlier(_ parts: [Part], final: Bool) -> String {
+        var t = "", at = committedEnd
+        for (i, p) in parts.enumerated() {
+            let before = Ears.join(committed, t.trimmingCharacters(in: .whitespacesAndNewlines))
+            if i == 0 || (final && Ears.startsWithWake(p.text)), !before.isEmpty, !Ears.isWakeOnly(before),
+               (p.start - at) * 1000 >= finalizeMs(before) {
+                ended.append((before, givenAt - (given - at) * 1000))
+                committed = ""; volatileText = ""; t = ""
+            }
+            t += p.text; at = p.end
+        }
+        return t.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Under the lock.
+    private func sendEnded() {
+        if ended.isEmpty { return }
+        for e in ended { sendFinal(e.text, end: e.at, heard: nowMs()) }
+        ended = []; finalizing = false
+        keptUtterance = utterance
+    }
+
+    func handle(_ text: String, final: Bool, parts: [Part] = []) {
         let heard = nowMs()
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let end = tracker.speechEndMs
+        var t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let quiet = tracker.speechEndMs
         lock.lock(); defer { lock.unlock() }
         if paused || heard < dropUntil { return }
+        let end = utterance == keptUtterance ? nil : quiet
         if !t.isEmpty { results += 1 }
+        if utterance == keptUtterance && !t.isEmpty && !parts.isEmpty {
+            t = endEarlier(parts, final: final)
+            if !behind { sendEnded() }
+        }
         if traceText { log("trace result u=\(utterance) final=\(final) end=\(end.map { String(Int($0)) } ?? "-") heard=\(Int(heard)) text=\(t)") }
         if final {
             committed = Ears.join(committed, t)
+            committedEnd = parts.last?.end ?? committedEnd
             volatileText = ""
             // A forced finalise closes the utterance when it returns (right after its results). A final the
             // recogniser made on its own closes it only if the speaker has been quiet long enough already.
@@ -478,14 +645,15 @@ final class Ears: @unchecked Sendable {
         Task { [self] in
             try? await Task.sleep(for: .milliseconds(ms))
             lock.withLock {
-                if utterance == u && results == seen && !finalizing { close(end: tracker.speechEndMs, heard: nowMs()) }
+                if utterance == u && results == seen && !finalizing && !behind { close(end: tracker.speechEndMs, heard: nowMs()) }
             }
         }
     }
 
     /// Under the lock.
     private func sendPartial(_ full: String, end: Double?, heard: Double) {
-        if full.isEmpty || full == lastText { return }
+        // The number of this utterance is known only when those before it are sent.
+        if full.isEmpty || full == lastText || !ended.isEmpty { return }
         lastText = full
         sentEnd = end
         if traceText { log("trace u=\(utterance) final=false end=\(end.map { String(Int($0)) } ?? "-") heard=\(Int(heard)) text=\(full)") }
@@ -502,6 +670,11 @@ final class Ears: @unchecked Sendable {
         let full = afterFinalize && !committed.isEmpty ? committed : Ears.join(committed, volatileText)
         committed = ""; volatileText = ""; finalizing = false
         if full.isEmpty && lastText.isEmpty { return }
+        sendFinal(full, end: end, heard: heard)
+    }
+
+    /// Under the lock.
+    private func sendFinal(_ full: String, end: Double?, heard: Double) {
         let u = utterance
         utterance += 1; lastText = ""; sentEnd = end
         if let s = Ears.toRobin(full) { DispatchQueue.main.async { self.onHeard?(s) } }
@@ -541,6 +714,7 @@ final class Ears: @unchecked Sendable {
     private func speechEndChanged() {
         let end = tracker.speechEndMs
         lock.lock(); defer { lock.unlock() }
+        if behind && held == nil && nowMs() > behindUntil { caughtUp() }
         if end == nil {
             // Speech started again after a pause: tell the daemon now, before any words are recognised.
             if lastEndSeen != nil {
@@ -550,7 +724,7 @@ final class Ears: @unchecked Sendable {
             return
         }
         lastEndSeen = end
-        guard let end else { return }
+        guard let end, !behind else { return }
         if finalizeAfterMs > 0, !lastText.isEmpty, finalizedUtterance != utterance, let an = analyzer,
            nowMs() - end >= finalizeMs(lastText) {
             finalizedUtterance = utterance
@@ -558,20 +732,30 @@ final class Ears: @unchecked Sendable {
             let u = utterance
             Task { [self] in
                 try? await an.finalize(through: nil)
-                // Every final result of this finalise has been handled by now: close the utterance with all of it.
+                // Its final result has been handled by now, or, just after the kept audio, is some ms late: closed
+                // without it, the utterance would come once more. Then close it with all of it.
+                for _ in 0..<30 where lock.withLock({ utterance == u && !volatileText.isEmpty }) { try? await Task.sleep(for: .milliseconds(10)) }
                 lock.withLock { if utterance == u && finalizing { close(end: end, heard: nowMs(), afterFinalize: true) } }
             }
         }
         // Read and recheck under one lock: an utterance that was closed already has lastText == "".
-        guard end != sentEnd, !lastText.isEmpty else { return }
+        guard end != sentEnd, !lastText.isEmpty, utterance != keptUtterance else { return }
         sentEnd = end
         daemon.send(["type": "transcript", "utterance": utterance, "text": lastText, "final": false,
                      "t_speech_end": end, "t_heard": nowMs()])
     }
 
-    private func yield(_ buf: AVAudioPCMBuffer) {
-        lock.lock(); let c = inputCont; lock.unlock()
-        c?.yield(AnalyzerInput(buffer: buf))
+    func yield(_ buf: AVAudioPCMBuffer) {
+        func seconds(_ b: AVAudioPCMBuffer) -> Double { Double(b.frameLength) / b.format.sampleRate }
+        lock.lock(); defer { lock.unlock() }
+        given += seconds(buf); givenAt = nowMs()
+        guard held != nil else { inputCont?.yield(AnalyzerInput(buffer: buf)); return }
+        // The text of kept audio is sent seconds later, when robind cannot tell any more that it was Robin's own voice.
+        if daemon.voiceInRoom {
+            for b in UnsafeMutableAudioBufferListPointer(buf.mutableAudioBufferList) { if let d = b.mData { memset(d, 0, Int(b.mDataByteSize)) } }
+        }
+        held?.append(buf)
+        while given > Ears.heldMaxS, let old = held?.first { given -= seconds(old); held?.removeFirst(); heldDropped += 1 }
     }
 
     // MARK: file
@@ -721,7 +905,7 @@ final class Ears: @unchecked Sendable {
             let c = converter, fm = format
             let first = !flowing; flowing = true
             lock.unlock()
-            if first { status("Listening"); log("mic audio flowing") }
+            if first { listening(); log("mic audio flowing") }
             if let c, let fm, let out = convert(buf, c, fm) { yield(out) }
         }
         micReady = true

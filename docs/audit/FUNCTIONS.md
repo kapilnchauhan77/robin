@@ -196,6 +196,7 @@ Every function found by the audit of 22 Dec 2026, read at commit `00cbbac`, befo
 | `readExact` | Reads exactly n bytes from the socket | blocking read on its thread | ok |
 | `readLoop` | Reads framed JSON and delivers it on main | blocking read; JSON parse per frame | ok |
 | `setSpeaking` | Marks transcripts as heard while Robin speaks, plus tail | - | ok |
+| `voiceInRoom` | Says whether audio arriving now can hold Robin's voice | - | ok |
 | `send` | Queues a framed JSON message for robind | serial queue, drops at 512 pending | ok |
 
 ### `native/macos/Robin/Sources/Ears.swift`
@@ -208,24 +209,33 @@ Every function found by the audit of 22 Dec 2026, read at commit `00cbbac`, befo
 | `isQuitShaped` | Says whether text looks like a quit command | O(n) per result | ok |
 | `isQuestionShaped` | Says whether text looks like a question | O(n) per result | ok |
 | `isCommandShaped` | Says whether text looks like an open command | O(n) per result | ok |
+| `startsWithWake` | Says whether text begins with the wake word | text scan | ok |
 | `isWakeOnly` | Says whether text is only the wake word | O(n) per result | ok |
 | `init` | Stores daemon and optional test audio file | - | ok |
 | `start` | Starts the listening task | - | ok |
 | `setPaused` | Pauses or resumes the mic engine | engine start on micQueue | APP-13,APP-15 |
 | `run` | Asks for the mic, prepares recogniser, starts audio | may download the speech model | APP-10 |
-| `lockedFormat` | Reads the analyzer audio format under the lock | - | ok |
 | `isInstalled` | Checks whether a locale's speech model is installed | - | ok |
 | `speechLocale` | Picks the English variant for the user's region | awaits supported locale list | ok |
 | `prepareAnalyzer` | Prepares the regional recogniser, falling back to en-US | may download twice | APP-10 |
 | `prepareAnalyzer` | Installs model, starts analyzer and its result reader | model download and load; vocabulary read | APP-10 |
+| `keepAudio` | Starts keeping audio for a recogniser that is loading | at most 15 s in memory | ok |
+| `openAudio` | Opens the mic or test file as soon as the audio format is known | - | ok |
+| `release` | Hands the kept audio to the started recogniser | - | ok |
+| `took` | Notes how much audio the recogniser has taken | runs per audio piece | ok |
+| `caughtUp` | Ends the time in which nothing is finalised or closed | - | ok |
 | `scheduleAnalyzerRestart` | Restarts a failed analyzer with a minimum gap | up to 10 s delay, model reload | ok |
 | `join` | Joins two pieces of recognised text | - | ok |
+| `parts` | Words of a result with their time in the audio | - | ok |
+| `endEarlier` | Separates orders with quiet between them in kept audio | text scan per result | ok |
+| `sendEnded` | Sends those orders as finals, in order | under lock | ok |
 | `finalizeMs` | Chooses the quiet time needed before closing | text scans per frame while quiet | ok |
 | `handle` | Folds a recogniser result into the open utterance | under lock; O(n) text work | APP-1 |
 | `sendPartial` | Sends changed utterance text as a partial | resends the full text each time | APP-1 |
-| `close` | Sends the final text and opens the next utterance | under lock | APP-15 |
+| `close` | Ends the utterance with all its text | under lock | APP-15 |
+| `sendFinal` | Sends the final text and opens the next utterance | under lock | ok |
 | `speechEndChanged` | Sends speech-end time and forces the recogniser to finalise | runs per mic buffer; async finalise | APP-1 |
-| `yield` | Feeds a converted buffer to the analyzer | - | ok |
+| `yield` | Feeds a converted buffer to the analyzer, or keeps it while that loads, without Robin's own voice | - | ok |
 | `feedFile` | Plays a test audio file into the pipeline | reads the whole file into memory | ok |
 | `convert` | Converts a mic buffer to the analyzer format | resampling per buffer | ok |
 | `startMic` | Creates the audio engine and watches device changes | on micQueue | APP-4 |

@@ -267,6 +267,10 @@ final class Daemon: @unchecked Sendable {
         lock.lock(); speakingUntil = on ? .infinity : nowMs() + 1500; lock.unlock()
     }
 
+    /// Audio that arrives now can hold Robin's voice. 500 ms after it, not 1500: that is for the text, which comes later
+    /// than the audio, and here it would cut off a quick answer.
+    var voiceInRoom: Bool { lock.lock(); defer { lock.unlock() }; return nowMs() < speakingUntil - 1000 }
+
     /// Thread-safe and never blocks the caller: encodes here, writes on a private serial queue.
     /// Dropped (and counted) when the socket is down or the backlog is large.
     func send(_ message: [String: Any]) {

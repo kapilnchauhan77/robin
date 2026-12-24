@@ -120,7 +120,7 @@ private final class FakeRobind {
         var lists: [String: [String]] = [:], heading = ""
         for line in (text(files.rules) ?? "").split(separator: "\n") {
             if line.hasPrefix("## ") { heading = line.dropFirst(3).lowercased() }
-            if line.hasPrefix("- ") { lists[heading, default: []].append(String(line.dropFirst(2))) }
+            if line.hasPrefix("- ") { lists[heading, default: []].append(String(line.dropFirst(2).prefix(200))) }
         }
         func rules(_ k: String) -> [[String: Any]] { (lists[k] ?? []).map { ["text": $0, "words": ["send"], "app": NSNull()] } }
         s["rules"] = ["file": file(files.rules), "never": rules("never"), "ask_first": rules("ask first"), "ignore_apps": lists["ignore apps"] ?? [],
@@ -148,12 +148,15 @@ extension Tests {
             aTestRunHasItsOwnFiles()
             headlines()
             try savedNeedsRobindsAnswer()
+            try robindHasTheLastWord()
             try settingsThatCantBeWritten()
             try changesInARow()
             try switchingTheAI()
             try rulesAreAddedToTheFileAsItIs()
+            try aRuleThatIsNotInTheFile()
             try aRuleNeedsAUsableWord()
             try aboutYou()
+            try aSlowAnswerHoldsUpNoFile()
             try aboutYouChangedOutside()
             try aLostConnection()
             try namesAreForgotten()
@@ -293,9 +296,14 @@ extension Tests {
             r.model.set(.speakAnswers, .bool(on))
             check(within { r.model.notes[.speak] == .unconfirmed }, "\(what): not confirmed")
             within(0.5)
-            check(r.model.notes[.speak] == .unconfirmed && !(r.seen[.speak] ?? []).contains(.saved), "\(what): never saved")
+            // The late one says at least what applies, so there is nothing left to check.
+            let after: Note? = if case .late = a { nil } else { .unconfirmed }
+            check(r.model.notes[.speak] == after && !(r.seen[.speak] ?? []).contains(.saved), "\(what): never saved")
             check(r.model.isOn(.speakAnswers) == on, "\(what): the switch shows what is in the file")
         }
+        r.answer = .none
+        r.model.set(.speakAnswers, .bool(!r.model.isOn(.speakAnswers)))
+        within { r.model.notes[.speak] == .unconfirmed }
         r.answer = .right
         r.model.checkAgain(.speak)
         check(within { r.model.notes[.speak] == .saved }, "Check again finds it")
@@ -309,6 +317,46 @@ extension Tests {
         r.answer = .right
         r.model.checkAgain(.people)
         check(within { r.model.notes[.people] == nil } && r.model.isOn(.rememberPeople) && !r.seen[.people]!.contains(.saved), "the value of the file, without Saved")
+    }
+
+    /// A value that waits here must not hide for good what robind says.
+    static func robindHasTheLastWord() throws {
+        let r = try FakeRobind()
+        defer { r.remove() }
+        // Not confirmed, and then changed in an editor.
+        r.answer = .none
+        r.model.set(.speakAnswers, .bool(false))
+        check(within { r.model.notes[.speak] == .unconfirmed }, "not confirmed")
+        r.put(#"{"speak_answers": true}"#, r.files.settings)
+        r.tell()
+        check(r.model.isOn(.speakAnswers) && r.model.notes[.speak] == nil, "the switch follows the file")
+        r.model.ignore("Passwords")
+        check(within { r.model.notes[.apps] == .unconfirmed } && r.model.ignoredApps == ["Passwords"], "a line in rules.md")
+        r.put("## Ignore apps\n", r.files.rules)
+        r.tell()
+        check(r.model.ignoredApps.isEmpty && r.model.notes[.apps] == nil, "the list follows too")
+        // A state that comes while the answer is still awaited is not the last word.
+        r.answer = .noReplyTo
+        r.model.times.answer = 60
+        r.model.set(.speakAnswers, .bool(false))
+        within { r.sent.last?["type"] as? String == "settings_reload" && r.settings()["speak_answers"] as? Bool == false }
+        r.put(#"{"speak_answers": true}"#, r.files.settings)
+        r.tell()
+        check(!r.model.isOn(.speakAnswers) && r.model.notes[.speak] != nil, "a change that is being saved stays")
+
+        // Said, not written, and then robind starts again and reads the file.
+        let v = try FakeRobind()
+        defer { v.remove() }
+        let folder = v.files.settings.deletingLastPathComponent().path
+        chmod(folder, 0o500)
+        v.model.receive(["type": "settings_set", "key": "speak_answers", "value": false])
+        check(within { v.model.notes[.speak] == .failed("Applies until Robin restarts. Robin can’t write to settings.json.") }, "by voice")
+        v.tell()
+        check(!v.model.isOn(.speakAnswers) && v.model.notes[.speak] != nil, "it applies while this robind runs")
+        v.model.disconnected()
+        v.model.connected()
+        v.tell()
+        check(v.model.isOn(.speakAnswers) && v.model.notes[.speak] == nil, "and no longer once it has started again")
     }
 
     static func settingsThatCantBeWritten() throws {
@@ -441,6 +489,31 @@ extension Tests {
         check((try? Data(contentsOf: r.files.rules)) == Data([0xFF, 0xFE, 0x2D]), "and the file is not touched")
     }
 
+    static func aRuleThatIsNotInTheFile() throws {
+        let r = try FakeRobind()
+        defer { r.remove() }
+        r.put("## Never\n- delete\n", r.files.rules)
+        r.tell()
+        r.put("## Never\n- delete invoice\n", r.files.rules)
+        r.model.removeRule("delete", .never)
+        check(within { r.model.notes[.rules] == .failed("Not saved. rules.md changed outside this window.") }, "a line that an editor changed")
+        check(r.model.rules(.never).map(\.text) == ["delete"] && r.text(r.files.rules) == "## Never\n- delete invoice\n", "is still listed, and the file stays")
+
+        // robind lists the first 200 characters of a line.
+        r.put("", r.files.rules)
+        r.tell()
+        let long = String(repeating: "invoice ", count: 30) + "now"
+        r.words = { _ in ["invoice"] }
+        r.model.changeDraft { $0.action = ""; $0.other = long }
+        within { r.model.draft.usable }
+        r.model.addRule()
+        check(r.model.rules(.never).map(\.text) == [String(long.prefix(200))], "a long rule is listed as robind will list it")
+        check(within { r.model.notes[.rules] == .saved } && r.text(r.files.rules)?.contains(long) == true, "saved whole")
+        check(r.model.rules(.never).count == 1, "and listed once")
+        r.model.removeRule(String(long.prefix(200)), .never)
+        check(within { r.model.rules(.never).isEmpty && r.model.notes[.rules] == .saved } && r.text(r.files.rules)?.contains("invoice") == false, "and removed whole")
+    }
+
     static func aRuleNeedsAUsableWord() throws {
         let r = try FakeRobind()
         defer { r.remove() }
@@ -476,6 +549,25 @@ extension Tests {
         check(r.model.saveBeforeQuit() && r.text(r.files.me) == "I live in Lisbon.\r\n", "saved before Robin quits")
         r.model.editMe(String(repeating: "é", count: 8193))
         check(r.model.meUnread == 2, "the limit counts bytes")
+    }
+
+    static func aSlowAnswerHoldsUpNoFile() throws {
+        let r = try FakeRobind()
+        defer { r.remove() }
+        r.put("I am Mira.", r.files.me)
+        r.tell()
+        r.model.times.meQuiet = 60
+        let apps = DispatchSemaphore(value: 0)
+        r.model.readApps = { _ = apps.wait(timeout: .now() + 6); return ["Mail"] }
+        r.model.setVisible(true)
+        check(within { r.model.meLoaded }, "me.md is shown before the list of apps is there")
+        r.model.editMe("I live in Lisbon.")
+        let start = Date()
+        check(r.model.saveBeforeQuit() && r.text(r.files.me) == "I live in Lisbon.", "saved")
+        check(Date().timeIntervalSince(start) < 2, "and Robin quits without waiting for the apps")
+        apps.signal()
+        check(within { r.model.installedApps == ["Mail"] }, "which come later")
+        r.model.setVisible(false)
     }
 
     // W7

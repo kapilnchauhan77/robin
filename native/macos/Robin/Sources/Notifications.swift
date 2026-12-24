@@ -61,7 +61,7 @@ final class NotificationWatcher {
         var sent = 0
         for b in fresh(banners, now: now) {
             if b.app.caseInsensitiveCompare("Robin") == .orderedSame { continue }
-            daemon.send(["type": "notification", "app": b.app, "title": b.title, "body": String(b.body.prefix(1000)), "t": now])
+            daemon.send(["type": "notification", "app": plainName(b.app), "title": b.title, "body": String(b.body.prefix(1000)), "t": now])
             sent += 1
         }
         if sent > 0 { log("notifications sent=\(sent)") }

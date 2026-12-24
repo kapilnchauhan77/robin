@@ -22,7 +22,7 @@ scripts/build.sh                      # builds robind (Rust) and Robin.app (Swif
 open build/Robin.app                  # menu bar bird; say "Robin, open Calculator"
 ```
 
-`Robin --audio-file <wav>` feeds a recording at real-time pace instead of the microphone. `scripts/exit-test-report.py` summarises the audit log at `~/Library/Application Support/Robin/audit.jsonl`, which holds actions and timings, never what was said. `scripts/test-swift.sh` runs the Swift app's logic tests. `Robin --settings <status|general|privacy> --settings-fixture <file.json>` opens the settings window on a made-up state and does nothing else. With `--settings-shot <file.png>` it draws the window into a picture instead and quits. `--settings-size 620x720` and `--appearance light` or `dark` go with it.
+`Robin --audio-file <wav>` feeds a recording at real-time pace instead of the microphone. `scripts/exit-test-report.py` summarises the audit log at `~/Library/Application Support/Robin/audit.jsonl`, which holds actions and timings, never what was said. `scripts/test-swift.sh` runs the Swift app's logic tests. `Robin --settings <status|general|privacy> --settings-fixture <file.json>` opens the settings window on a made-up state and does nothing else. With `--settings-shot <file.png>` it draws the window into a picture instead and quits. `--settings-size 620x720`, `--settings-scale 1` for a display without Retina and `--appearance light` or `dark` go with it.
 
 ## Settings
 

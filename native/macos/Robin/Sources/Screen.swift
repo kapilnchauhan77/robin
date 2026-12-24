@@ -73,6 +73,12 @@ final class ScreenLook {
         return NSScreen.screens.filter { area($0) > 0 }.max { area($0) < area($1) }
     }
 
+    /// One of an app's names is on the user's list.
+    nonisolated static func ignored(_ names: [String?], _ list: [String]) -> Bool {
+        let list = list.map(plainName)
+        return names.contains { n in list.contains { $0.caseInsensitiveCompare(plainName(n ?? "")) == .orderedSame } }
+    }
+
     func capture(id: String, ax: Bool = false, axOnly: Bool = false, exclude: [String] = []) {
         let pointer = NSEvent.mouseLocation
         // A task (ax) looks at the display with the front app's window, where it acts and where the element walk reads;
@@ -81,7 +87,7 @@ final class ScreenLook {
         let screen = (ax ? ScreenLook.screenHolding(pid: NSWorkspace.shared.frontmostApplication?.processIdentifier) : nil) ?? underPointer
         let did = Coords.displayID(screen)
         let bounds = CGDisplayBounds(did)  // Quartz points
-        let front = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
+        let front = plainName(NSWorkspace.shared.frontmostApplication?.localizedName ?? "")
         let q = Coords.toQuartz(pointer)
         let walk: Task<AXWalk, Never>? = ax
             ? AXSnapshot.start(display: bounds, pid: NSWorkspace.shared.frontmostApplication?.processIdentifier) : nil
@@ -131,7 +137,7 @@ final class ScreenLook {
                 // Robin itself and the user's ignored apps, also when they are only visible behind the front one.
                 let hidden = content.applications.filter { app in
                     let names = [app.applicationName, NSRunningApplication(processIdentifier: app.processID)?.localizedName]
-                    return app.processID == getpid() || names.contains { n in exclude.contains { $0.caseInsensitiveCompare(n ?? "") == .orderedSame } }
+                    return app.processID == getpid() || ScreenLook.ignored(names, exclude)
                 }
                 // Granted after launch, macOS still gives this process the wallpaper only, with no windows in its
                 // list. robind compares the two counts and asks for a restart instead of asking the model.

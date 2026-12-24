@@ -168,21 +168,38 @@ struct VoiceOption: Equatable, Sendable {
 }
 
 enum InstalledApps {
-    /// The names macOS shows, of the apps in the usual folders and of those that run. robind compares them with the name of
-    /// the front app.
+    /// The names of the apps in the usual folders and of those that run.
     static func names() -> [String] {
-        let fm = FileManager.default
         let dirs = ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities", NSHomeDirectory() + "/Applications"]
-        var names = Set<String>()
+        let running = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+        return names(in: dirs, running: running.compactMap { a in a.localizedName.map { (a.bundleURL, $0) } })
+    }
+
+    /// Each app by the name it has while it runs: robind compares a line in rules.md with that one, and Finder can show another.
+    static func names(in dirs: [String], running: [(app: URL?, name: String)]) -> [String] {
+        var found: [String: String] = [:]
         for d in dirs {
-            for f in (try? fm.contentsOfDirectory(atPath: d)) ?? [] where f.hasSuffix(".app") {
-                let n = fm.displayName(atPath: "\(d)/\(f)")
-                names.insert(n.hasSuffix(".app") ? String(n.dropLast(4)) : n)
+            for f in (try? FileManager.default.contentsOfDirectory(atPath: d)) ?? [] where f.hasSuffix(".app") {
+                let u = URL(fileURLWithPath: "\(d)/\(f)")
+                found[u.resolvingSymlinksInPath().path] = nameWhenRunning(u)
             }
         }
-        for a in NSWorkspace.shared.runningApplications where a.activationPolicy == .regular { a.localizedName.map { _ = names.insert($0) } }
-        names.remove("Robin")
-        return names.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        for a in running { found[a.app?.resolvingSymlinksInPath().path ?? a.name] = a.name }
+        return Set(found.values.map(plainName)).subtracting(["Robin", ""]).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    /// What macOS will call the app at `u`, in the user's language.
+    private static func nameWhenRunning(_ u: URL) -> String {
+        let file = u.deletingPathExtension().lastPathComponent
+        guard let b = Bundle(url: u) else { return file }
+        let languages = Locale.preferredLanguages.map { Locale.Language(identifier: $0) }
+        for key in ["CFBundleDisplayName", "CFBundleName"] {
+            // Not `localizedInfoDictionary`: that one follows the languages of Robin, which has English only.
+            let name = b.localizedString(forKey: key, value: b.infoDictionary?[key] as? String, table: "InfoPlist", localizations: languages)
+            // The key itself: the app has no such name.
+            if !name.isEmpty && name != key { return name }
+        }
+        return file
     }
 }
 
@@ -609,7 +626,10 @@ final class SettingsModel: ObservableObject {
     var times = Times()
 
     private let files: RobinFiles?
+    /// Reads and writes of the user's files, one after the other. Quit waits for it, so nothing slow may be on it.
     private let disk = DispatchQueue(label: "robin.settings.files", qos: .userInitiated)
+    /// What macOS may take long to answer.
+    private let lookups = DispatchQueue(label: "robin.settings.lookups", qos: .userInitiated)
     private(set) var visible = false
     private var watch: Timer?
     private var mailDenied = false
@@ -742,16 +762,16 @@ final class SettingsModel: ObservableObject {
         if l != login { login = l }
         Task {
             if readPermissions != nil {
-                let denied = await onDisk { Permissions.mailDenied() }
+                let denied = await run(on: lookups) { Permissions.mailDenied() }
                 if denied != mailDenied { mailDenied = denied; refresh() }
             }
             if let v = readVoices {
-                let all = await onDisk(v), best = readBestVoice()
+                let all = await run(on: lookups, v), best = readBestVoice()
                 if all != voices { voices = all }
                 if best != bestVoice { bestVoice = best }
             }
             if let a = readApps {
-                let list = await onDisk(a)
+                let list = await run(on: lookups, a)
                 if list != installedApps { installedApps = list }
             }
             let g = await readAgents()
@@ -769,10 +789,11 @@ final class SettingsModel: ObservableObject {
 
     func focusHeadlineButton() { focusHeadline = true }
 
-    /// Off the main thread, one after the other: a write waits for the disk.
-    private func onDisk<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
-        await withCheckedContinuation { c in disk.async { c.resume(returning: work()) } }
+    /// Off the main thread.
+    private func run<T: Sendable>(on queue: DispatchQueue, _ work: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { c in queue.async { c.resume(returning: work()) } }
     }
+    private func onDisk<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T { await run(on: disk, work) }
 
     // MARK: from the app
 
@@ -792,6 +813,8 @@ final class SettingsModel: ObservableObject {
         lostCheck?.cancel()
         if offline { offline = false }
         if stopped { stopped = false }
+        // What was said and not saved ended with the robind that heard it.
+        for k in unsavedSpeech { forget(k.row) }
         if visible { sendWatch() }
     }
 
@@ -864,10 +887,32 @@ final class SettingsModel: ObservableObject {
         if stopped { stopped = false }
         if s != state { state = s }
         if s.rules.file.ok { writtenQuiet = nil }
+        settle(s)
         // me.md was changed outside while nothing here waits to be saved.
         if visible, meLoaded, meProblem == .unreadable ? s.me.file.ok : s.me.file.rev != meBase { openMe() }
         valuesChanged()
         answer(new.replyTo, .state(new))
+    }
+
+    /// robind has spoken again after a save that it did not confirm in time: what it says now is what applies, also when
+    /// that is not what was picked here.
+    private func settle(_ s: SettingsState) {
+        for (row, n) in notes where n == .unconfirmed { forget(row) }
+        // Said and not saved, but somebody wrote it to the file since. Otherwise robind's list still has the old value.
+        for k in unsavedSpeech where pending[k] == s.value(k) { forget(k.row) }
+    }
+
+    /// Changed by voice, and the file could not be written.
+    private var unsavedSpeech: [SettingKey] {
+        spoken.filter { if case .failed = notes[$0.row] { true } else { false } }
+    }
+
+    /// The row shows what robind says, without a note.
+    private func forget(_ row: RowID) {
+        pending = pending.filter { $0.key.row != row }
+        spoken = spoken.filter { $0.row != row }
+        edits.removeAll { $0.row == row }
+        end(row, nil)
     }
 
     // MARK: notes beside a row
@@ -1118,7 +1163,8 @@ final class SettingsModel: ObservableObject {
         var list = s == .never ? state?.rules.never ?? [] : state?.rules.askFirst ?? []
         for e in edits {
             switch e.what {
-            case .add(let t, s) where !list.contains { $0.text == t }: list.append(.init(text: t, words: addedWords[t] ?? [], app: nil))
+            case .add(let t, s) where !list.contains { $0.text == RulesFile.listed(t) }:
+                list.append(.init(text: RulesFile.listed(t), words: addedWords[t] ?? [], app: nil))
             case .remove(let t, s): list.removeAll { $0.text == t }
             default: break
             }
@@ -1197,7 +1243,7 @@ final class SettingsModel: ObservableObject {
         addedWords[line] = draft.words ?? draft.action.split(separator: " ").map(String.init)
         draft = RuleDraft()
         // There already: nothing to write.
-        if !rules(section).contains(where: { $0.text == line }) { edit(.rules, .add(line, section)) }
+        if !rules(section).contains(where: { $0.text == RulesFile.listed(line) }) { edit(.rules, .add(line, section)) }
     }
 
     private func edit(_ row: RowID, _ what: RulesEdit) {
@@ -1253,7 +1299,7 @@ final class SettingsModel: ObservableObject {
             do {
                 switch e {
                 case .add(let t, let s): text = try RulesFile.add(t, to: s, in: text)
-                case .remove(let t, let s): text = RulesFile.remove(t, from: s, in: text)
+                case .remove(let t, let s): text = try RulesFile.remove(t, from: s, in: text)
                 case .quiet(let new):
                     text = try RulesFile.setQuiet(old: quiet, new: new, in: text)
                     quiet = new
@@ -1573,8 +1619,9 @@ extension SettingsState {
 
     /// The list from robind shows this edit.
     func has(_ e: RulesEdit) -> Bool {
-        func holds(_ t: String, _ s: RulesFile.Section) -> Bool {
-            switch s {
+        func holds(_ line: String, _ s: RulesFile.Section) -> Bool {
+            let t = RulesFile.listed(line)
+            return switch s {
             case .never: rules.never.contains { $0.text == t }
             case .askFirst: rules.askFirst.contains { $0.text == t }
             case .ignoreApps: rules.ignoreApps.contains { $0.caseInsensitiveCompare(t) == .orderedSame }

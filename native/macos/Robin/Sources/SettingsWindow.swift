@@ -242,6 +242,8 @@ struct SettingsFixture {
     var tab = SettingsModel.Tab.status
     var shot: String?
     var size: NSSize?
+    /// Pixels per point of the picture.
+    var scale = 2
     var dark: Bool?
 
     /// nil: Robin starts as usual.
@@ -250,7 +252,8 @@ struct SettingsFixture {
         guard let file = after("--settings-fixture") else { return nil }
         let n = after("--settings-size")?.split(separator: "x").compactMap { Double($0) } ?? []
         return SettingsFixture(file: file, tab: after("--settings").flatMap(SettingsModel.Tab.init) ?? .status, shot: after("--settings-shot"),
-                               size: n.count == 2 ? NSSize(width: n[0], height: n[1]) : nil, dark: after("--appearance").map { $0 == "dark" })
+                               size: n.count == 2 ? NSSize(width: n[0], height: n[1]) : nil, scale: after("--settings-scale") == "1" ? 1 : 2,
+                               dark: after("--appearance").map { $0 == "dark" })
     }
 
     func run() -> Never {
@@ -263,7 +266,7 @@ struct SettingsFixture {
         let app = NSApplication.shared
         app.setActivationPolicy(shot == nil ? .accessory : .prohibited)
         if let dark { app.appearance = NSAppearance(named: dark ? .darkAqua : .aqua) }
-        let c = SettingsWindow(model: model, remembers: false, window: shot == nil ? NSWindow() : ShotWindow(), flat: shot != nil)
+        let c = SettingsWindow(model: model, remembers: false, window: shot == nil ? NSWindow() : ShotWindow(scale: scale), flat: shot != nil)
         if let size, let w = c.window { w.setFrame(NSRect(origin: w.frame.origin, size: size), display: false) }
         guard let shot, let w = c.window else {
             c.installMenu()
@@ -281,11 +284,11 @@ struct SettingsFixture {
         exit(0)
     }
 
-    /// The whole window with its title bar, at two pixels per point.
+    /// The whole window with its title bar.
     private func draw(_ w: NSWindow) throws -> Data {
         guard let v = w.contentView?.superview,
-              let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(v.bounds.width) * 2, pixelsHigh: Int(v.bounds.height) * 2, bitsPerSample: 8,
-                                         samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+              let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(v.bounds.width) * scale, pixelsHigh: Int(v.bounds.height) * scale,
+                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
         else { throw CocoaError(.fileWriteUnknown) }
         rep.size = v.bounds.size
         v.cacheDisplay(in: v.bounds, to: rep)
@@ -294,8 +297,14 @@ struct SettingsFixture {
     }
 }
 
-/// Drawn as the window with the keyboard, which it never is.
+/// Drawn as the window with the keyboard, which it never is, on a display with `scale` pixels per point.
 private final class ShotWindow: NSWindow {
+    private var scale = 2
+    convenience init(scale: Int) {
+        self.init()
+        self.scale = scale
+    }
+    override var backingScaleFactor: CGFloat { CGFloat(scale) }
     override var isKeyWindow: Bool { true }
     override var isMainWindow: Bool { true }
 }

@@ -60,6 +60,7 @@ struct SettingsGroup<Rows: View>: View {
     var title = ""
     var foot = ""
     @ViewBuilder var rows: Rows
+    @Environment(\.displayScale) private var scale
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -69,7 +70,8 @@ struct SettingsGroup<Rows: View>: View {
             Group(subviews: rows) { list in
                 VStack(spacing: 0) {
                     ForEach(list) { row in
-                        if row.id != list.first?.id { Rectangle().fill(Look.line).frame(height: 0.5).padding(.horizontal, 12) }
+                        // One pixel of the display: half a point would be rounded to nothing on some rows without Retina.
+                        if row.id != list.first?.id { Rectangle().fill(Look.line).frame(height: 1 / scale).padding(.horizontal, 12) }
                         row
                     }
                 }

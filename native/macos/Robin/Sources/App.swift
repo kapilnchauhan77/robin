@@ -115,8 +115,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         }
         // Before robind reads it.
         if !flags.testRun {
-            let old = UserDefaults.standard.object(forKey: "ambientHelp") == nil ? nil : UserDefaults.standard.bool(forKey: "ambientHelp")
-            SettingsFile.firstRun(at: RobinFiles.standard().settings, support: supportDir(), ambientHelp: old)
+            SettingsFile.firstRun(at: RobinFiles.standard().settings, support: supportDir(), defaults: .standard)
         }
         daemon.start(spawn: !flags.noDaemon)
 

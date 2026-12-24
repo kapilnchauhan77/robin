@@ -55,6 +55,8 @@ pub struct Target<'a> {
     pub near: &'a str,
     /// A text field on the screen that is no search field holds text: "Reply" may post it.
     pub draft: bool,
+    /// The app could not list all of the window, so the text that says what this confirms may be missing.
+    pub cut_off: bool,
 }
 
 /// What the action is, for the rules.
@@ -232,7 +234,7 @@ pub fn consequential(t: &Target, window: &str) -> bool {
     }
     // A sheet or alert often has no title: then nothing says what its OK confirms. In another language it always asks:
     // the text beside it is read for the words of `risk_words` only.
-    label_risky(t.label) || posts_reply(t) || (confirm_label(t.label) && (said(t.label, false).is_some() || window.trim().is_empty() || title_risky(window) || asks(t.near)))
+    label_risky(t.label) || posts_reply(t) || (confirm_label(t.label) && (said(t.label, false).is_some() || window.trim().is_empty() || title_risky(window) || asks(t.near) || t.cut_off))
 }
 
 /// The class of what pressing this does (`send`, `delete`, `pay`), from the words that make it consequential, for the

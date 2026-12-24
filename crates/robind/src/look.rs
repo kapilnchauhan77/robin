@@ -60,14 +60,14 @@ pub fn model_down(code: &str) -> Option<&'static str> {
     }
 }
 
-/// The frame for the app. `capture_screen` also names the ignored apps (`exclude`): the app leaves their windows out of
-/// the screenshot, also when they are visible behind the front one.
+/// The frame for the app. `capture_screen` and `act` also name the ignored apps (`exclude`): the app leaves their windows
+/// out of the screenshot, also when they are visible behind the front one, and does nothing in them.
 pub fn frame(m: &Outgoing, rules: &Rules) -> serde_json::Result<Vec<u8>> {
-    if !matches!(m, Outgoing::CaptureScreen { .. }) || rules.ignore_apps.is_empty() {
+    if !matches!(m, Outgoing::CaptureScreen { .. } | Outgoing::Act { .. }) || rules.ignore_apps.is_empty() {
         return serde_json::to_vec(m);
     }
     let mut v = serde_json::to_value(m)?;
-    v["exclude"] = json!(rules.ignore_apps);
+    v["exclude"] = json!(rules.ignored_names());
     serde_json::to_vec(&v)
 }
 
@@ -129,6 +129,9 @@ pub struct Screen {
     /// With `capture_screen{ax: true}`: the front window's elements (at most 200) and the snapshot they belong to.
     #[serde(default)]
     pub elements: Vec<Element>,
+    /// The window has more elements than the app listed.
+    #[serde(default)]
+    pub elements_cut: bool,
     #[serde(default)]
     pub snapshot: Option<String>,
     /// The front window's title, when the app sends it (otherwise the `AXWindow` element's label is used).
@@ -1717,7 +1720,7 @@ mod tests {
     }
 
     #[test]
-    fn every_capture_names_the_ignored_apps() {
+    fn every_capture_and_step_names_the_ignored_apps() {
         let r = Rules::parse("## Ignore apps\n- Signal\n- 1Password\n");
         let v = |m: &Outgoing, r: &Rules| serde_json::from_slice::<Value>(&frame(m, r).unwrap()).unwrap();
         for ax in [false, true] {
@@ -1726,6 +1729,8 @@ mod tests {
             assert_eq!((&f["type"], &f["id"], &f["exclude"]), (&json!("capture_screen"), &json!("l1"), &json!(["Signal", "1Password"])));
             assert!(v(&m, &Rules::default()).get("exclude").is_none());
         }
+        let step = Outgoing::Act { id: "h1.1".into(), task: "h1".into(), step: 1, snapshot: None, action: json!({"kind": "scroll"}) };
+        assert_eq!(v(&step, &r)["exclude"], json!(["Signal", "1Password"]));
         assert!(v(&Outgoing::ClearInk, &r).get("exclude").is_none());
     }
 

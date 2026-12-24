@@ -4468,7 +4468,7 @@ mod tests {
         assert!(!runs("quit Mail", "no, read it first"));
         // The same when the task is done again, with the added words at the end of its goal.
         let again = |goal: &str| acts_at_once_on(goal, Trust::User, quit, std_els());
-        assert!(again("read my mail\nnow quit Mail") && !again("quit Mail\nno, read it first"));
+        assert!(again("read my mail\nnow quit Mail") && !again("quit Mail now\nno, read it first"));
     }
 
     #[test]

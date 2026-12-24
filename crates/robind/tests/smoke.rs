@@ -893,6 +893,7 @@ mod home {
 
 /// A `claude` that writes what it runs to `log` in the home folder: "start look haiku" for a process and "turn look haiku"
 /// for a question or a step of a task, each followed by "pid" and its process. A step only waits, so its task goes on.
+/// It does not know the model "gone".
 const CLAUDE_THAT_TELLS: &str = r##"#!/usr/bin/env python3
 import json, os, sys
 if "--model" not in sys.argv:
@@ -912,8 +913,14 @@ for line in sys.stdin:
         continue
     text = json.dumps(m)
     say = "{}"
-    if "Warm-up" not in text and "(Nobody" not in text:
+    asked = "Warm-up" not in text and "(Nobody" not in text
+    if asked:
         log("turn")
+    if model == "gone":
+        out({"type": "assistant", "error": "model_not_found", "message": {}})
+        out({"type": "result", "is_error": True, "result": "It may not exist or you may not have access to it"})
+        continue
+    if asked:
         say = json.dumps({"say": "Waiting", "action": {"kind": "wait", "ms": 100}, "done": False} if role == "hands" else {"marks": [], "say": "A shopping list."})
     out({"type": "system", "subtype": "init", "apiKeySource": "none"})
     out({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": say}}})
@@ -1044,4 +1051,117 @@ fn codex_runs_only_while_a_role_asks_it() {
     assert!(up(codex[0]));
     set(&d, &mut s, 3, serde_json::json!({"brain": "claude"}));
     assert!(gone(&codex), "the app-server of an AI that no role asks ends");
+}
+
+/// A signed-in codex at its usage limit. It writes "open codex" to `log` for each conversation and "turn codex" for each
+/// turn.
+const CODEX_AT_ITS_LIMIT: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+if sys.argv[1:] != ["app-server"]:
+    sys.exit(1)
+def out(o):
+    print(json.dumps(o), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" in m:
+        out({"id": m["id"], "result": {"account": {"type": "chatgpt"}, "thread": {"id": "t%s" % m["id"]}, "turn": {"id": "u"}}})
+    said = {"thread/start": "open codex\n", "turn/start": "turn codex\n"}.get(m.get("method"))
+    if said:
+        with open(os.path.join(os.environ["HOME"], "log"), "a") as f:
+            f.write(said)
+    if m.get("method") == "turn/start":
+        out({"method": "turn/completed", "params": {"threadId": m["params"]["threadId"], "turn": {"id": "u", "status": "failed", "error": {"message": "x", "codexErrorInfo": "usageLimitExceeded"}}}})
+"#;
+
+/// The card with a button that ends a request: its id, text and button.
+fn button(s: &mut UnixStream) -> (serde_json::Value, String, String) {
+    let m = play(s, "a card with a button", |m| m["type"] == "choice_card");
+    assert_eq!(m["click_only"], true, "neither Return nor a spoken yes sends the screen to another company");
+    (m["id"].clone(), m["text"].as_str().unwrap().into(), m["yes"].as_str().unwrap().into())
+}
+
+/// The records of this kind in the audit file: whether it went well or how it ended, and who was asked.
+fn asked(d: &Daemon, kind: &str) -> Vec<String> {
+    let records = std::fs::read_to_string(d.dir.join("audit.jsonl")).unwrap_or_default();
+    let records = records.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).filter(|r| r["kind"] == kind);
+    records.map(|r| format!("{} {}", r["ok"].as_bool().map_or(r["ended"].to_string(), |ok| ok.to_string()), r["backend"].as_str().unwrap_or("nobody"))).collect()
+}
+
+/// A picked AI at its limit: Robin says so, and the other AI gets the question only when the user clicks.
+#[test]
+fn a_question_goes_to_claude_after_the_click_and_only_this_one() {
+    let (d, mut s) = with_models(serde_json::json!({"model_answers": "codex/sol"}), CODEX_AT_ITS_LIMIT);
+    until_true("Codex is warm", || !told(&d, "open codex").is_empty());
+    let question = |s: &mut UnixStream, n: i64| send(s, transcript(n, "Robin, what does this window say?", true, Some(now_ms() - 50.0)));
+    let says = |c: &(serde_json::Value, String, String)| (c.1.clone(), c.2.clone());
+    let limit = ("Codex is at its limit.".to_string(), "Use Claude this time".to_string());
+    question(&mut s, 1);
+    let card = button(&mut s);
+    assert_eq!(says(&card), limit);
+    // "Robin, yes" is no click.
+    send(&mut s, transcript(2, "Yes.", true, Some(now_ms() - 50.0)));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(told(&d, "turn look"), [""; 0], "nothing reached Claude before the click");
+
+    send(&mut s, serde_json::json!({"type":"choice","id":card.0,"ok":true}));
+    play(&mut s, "the answer of Claude", |m| {
+        assert_ne!(m["type"], "settings_set", "the pick stays");
+        m["type"] == "card" && m["text"] == "A shopping list."
+    });
+    assert_eq!(told(&d, "turn look").len(), 1);
+
+    // The next question is for the picked AI again. Cancel sends it nowhere, and so does a late click.
+    question(&mut s, 3);
+    let card = button(&mut s);
+    assert_eq!(says(&card), limit);
+    send(&mut s, serde_json::json!({"type":"choice","id":card.0,"ok":false,"why":"click"}));
+    send(&mut s, serde_json::json!({"type":"choice","id":card.0,"ok":true}));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(told(&d, "turn look").len(), 1);
+    until_true("three records", || asked(&d, "look").len() >= 3);
+    assert_eq!(asked(&d, "look"), ["false codex", "true claude", "false codex"]);
+}
+
+/// The audit file is how the user checks where their screen went.
+#[test]
+fn an_answer_after_a_fallback_is_recorded_with_the_ai_that_gave_it() {
+    let (d, mut s) = with_models(serde_json::json!({}), CODEX_AT_ITS_LIMIT);
+    until_true("Codex is warm", || !told(&d, "open codex").is_empty());
+    answer(&mut s, 1);
+    assert!(!told(&d, "turn codex").is_empty(), "Codex was asked first");
+    until_true("a record", || !asked(&d, "look").is_empty());
+    assert_eq!(asked(&d, "look"), ["true claude"]);
+}
+
+#[test]
+fn a_task_for_a_missing_codex_ends_at_once_and_claude_does_it_after_the_click() {
+    let (d, mut s) = with_models(serde_json::json!({"model_hands": "codex/sol"}), "");
+    send(&mut s, transcript(1, "Robin, type hello", true, Some(now_ms() - 50.0)));
+    let (id, text, yes) = button(&mut s);
+    assert_eq!((text.as_str(), yes.as_str()), ("Codex isn\u{2019}t installed.", "Use Claude this time"));
+    assert_eq!(told(&d, "turn hands"), [""; 0]);
+    send(&mut s, serde_json::json!({"type":"choice","id":id,"ok":true}));
+    play(&mut s, "Claude does the task", |_| told(&d, "turn hands").len() >= 2);
+    assert_eq!(told(&d, "turn hands")[0], "haiku");
+    send(&mut s, transcript(2, "Robin, stop", true, Some(now_ms() - 50.0)));
+    until_true("two records", || asked(&d, "task").len() == 2);
+    assert_eq!(asked(&d, "task")[1], "\"stopped\" claude");
+}
+
+/// The same model cannot do the next step either: the task used to ask it four times and then say "Try again".
+#[test]
+fn a_task_on_a_model_that_is_gone_ends_at_once_and_goes_on_with_the_model_the_user_picks() {
+    let (d, mut s) = with_models(serde_json::json!({"model_hands": "claude/gone"}), "");
+    send(&mut s, transcript(1, "Robin, type hello", true, Some(now_ms() - 50.0)));
+    let (id, text, yes) = button(&mut s);
+    assert_eq!((text.as_str(), yes.as_str()), ("Claude doesn\u{2019}t know that model.", "Pick a model"));
+    assert!(told(&d, "turn hands").len() <= 1, "{:?}", told(&d, "turn hands"));
+    send(&mut s, serde_json::json!({"type":"choice","id":id,"ok":true}));
+    let m = play(&mut s, "the models", |m| m["type"] == "choice_card");
+    let models: Vec<&str> = m["options"].as_array().unwrap().iter().map(|o| o.as_str().unwrap()).collect();
+    let sonnet = models.iter().position(|m| *m == "Sonnet").expect("Sonnet is ready");
+    send(&mut s, serde_json::json!({"type":"choice","id":m["id"],"ok":true,"option":sonnet}));
+    let m = play(&mut s, "the pick is saved", |m| m["type"] == "settings_set");
+    assert_eq!((&m["key"], &m["value"]), (&"model_hands".into(), &"claude/sonnet".into()));
+    play(&mut s, "Sonnet does the task", |_| told(&d, "turn hands").iter().any(|m| m == "sonnet"));
 }

@@ -3,6 +3,7 @@
 
 use crate::brain::{find_claude, Step};
 use crate::codex::{find_codex, DEFAULT_MODEL};
+use crate::look;
 use crate::settings::{split_model, Ai, AiStatus, Choice, Effort, ModelState, ProviderCode, Role, Settings, Source, Val, Why, OWN_ADDRESS};
 
 /// What robind knows of the two signed-in AIs.
@@ -45,10 +46,32 @@ pub fn strong(s: &Settings, ready: &States) -> Vec<Step> {
     steps(Role::Hands, Tier::Strong, s, ready)
 }
 
-/// One signed-in AI on its usual model for `role`, for "Use Claude this time" (`Pool::once`): the user's click, so no
+/// The models of one request: the first ones, and those that take over when a task gets hard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Once {
+    pub first: Vec<Step>,
+    pub strong: Vec<Step>,
+}
+
+/// One signed-in AI on its usual models for `role`, for "Use Claude this time" (`Pool::once`): the user's click, so no
 /// other AI is asked after it.
-pub fn this_time(ai: Ai, role: Role, s: &Settings) -> Vec<Step> {
-    vec![usual(ai, role, Tier::Fast, s)]
+pub fn this_time(ai: Ai, role: Role, s: &Settings) -> Once {
+    Once { first: vec![usual(ai, role, Tier::Fast, s)], strong: vec![usual(ai, role, Tier::Strong, s)] }
+}
+
+/// The model the user picked on a card (`provider/model`), alone.
+pub fn picked(value: &str, s: &Settings) -> Option<Once> {
+    let (provider, model) = split_model(value)?;
+    let steps = vec![step(provider, model, s)];
+    Some(Once { first: steps.clone(), strong: steps })
+}
+
+/// The models to offer when the one of `role` cannot be used: name and value. At most as many as a card has buttons.
+pub fn instead(role: Role, s: &Settings, ready: &States) -> Vec<(String, String)> {
+    const BUTTONS: usize = 4;
+    let failed = pick(role, s).value.as_deref();
+    let good = choices(s, ready).into_iter().filter(|c| c.ready && c.roles.contains(&role) && c.value.as_deref() != failed);
+    good.filter_map(|c| Some((c.name, c.value?))).take(BUTTONS).collect()
 }
 
 /// The models of every role with these settings.
@@ -161,9 +184,13 @@ fn automatic(role: Role, s: &Settings, ready: &States) -> Vec<Ai> {
     }
 }
 
-/// A role's pick for the settings window. `active` is the model that runs: when the environment chose, it is the value.
+/// A role's pick for the settings window. `active` is the model that runs: when the environment chose it, or its name
+/// inside the picked AI, it is the value.
 pub fn state(role: Role, s: &Settings, active: Option<String>) -> ModelState {
     let mut m = ModelState::new(pick(role, s), active);
+    if m.value.as_deref().and_then(split_model).and_then(|(p, _)| ai_of(p)).is_some_and(|ai| named(ai, role, Tier::Fast, s).is_some()) {
+        m.source = Source::Env;
+    }
     if m.source == Source::Env {
         m.value = m.active.clone();
     }
@@ -323,6 +350,10 @@ impl Offer {
 /// The error code of a turn (docs/BRAINS.md) as words. None for one that says nothing the user can act on, and for a
 /// missing sign-in, which has its own card.
 pub fn trouble(code: &str, ready: &States) -> Option<Trouble> {
+    let fixed = |say: &str, code, offer| Some(Trouble { code, say: say.into(), offer });
+    if code == "no_provider" {
+        return fixed(look::ERR_NO_PROVIDER, ProviderCode::NoModel, Offer::PickModel);
+    }
     let (name, what) = code.split_once('_')?;
     let (ai, other) = match ai_of(name)? {
         Ai::Codex => (Ai::Codex, Ai::Claude),
@@ -334,7 +365,8 @@ pub fn trouble(code: &str, ready: &States) -> Option<Trouble> {
         "limit" => (ProviderCode::Limit, format!("{n} is at its limit."), instead),
         "busy" => (ProviderCode::Overloaded, format!("{n} is busy."), instead),
         "offline" => (ProviderCode::Offline, format!("I can\u{2019}t reach {n}."), Offer::TryAgain),
-        "no_model" => (ProviderCode::NoModel, format!("{n} doesn\u{2019}t know that model."), Offer::PickModel),
+        "no_model" => return fixed(look::model_down(code)?, ProviderCode::NoModel, Offer::PickModel),
+        "missing" => return fixed(look::model_down(code)?, ProviderCode::NotRunning, instead),
         _ => return None,
     };
     Some(Trouble { code, say, offer })
@@ -443,7 +475,19 @@ mod tests {
     #[test]
     fn use_claude_this_time_asks_claude_and_nobody_after_it() {
         let s = read(json!({"model_hands": "codex/sol", "model_fallback": true}), &[]);
-        assert_eq!(names(this_time(Ai::Claude, Role::Hands, &s)), "claude/haiku");
+        let once = this_time(Ai::Claude, Role::Hands, &s);
+        assert_eq!((names(once.first), names(once.strong)), ("claude/haiku".into(), "claude/sonnet".into()));
+    }
+
+    #[test]
+    fn a_card_offers_only_other_models_that_are_ready_for_the_role() {
+        let s = read(json!({"model_answers": "claude/opus", "model_drawing": "codex/sol", "model_fallback": true}), &[]);
+        let of = |role, ready: &States| instead(role, &s, ready).into_iter().map(|m| m.1).collect::<Vec<_>>().join(" ");
+        assert_eq!(of(Role::Answers, &READY), "claude/haiku claude/sonnet codex/gpt-6.1-terra");
+        assert_eq!(of(Role::Drawing, &READY), "claude/haiku claude/sonnet codex/gpt-6.1-terra");
+        assert_eq!(of(Role::Answers, &States { claude: AiStatus::SignedOut, ..READY }), "codex/gpt-6.1-terra");
+        let once = picked("claude/sonnet", &s).unwrap();
+        assert_eq!((names(once.first), names(once.strong)), ("claude/sonnet".into(), "claude/sonnet".into()), "and nobody after it");
     }
 
     #[test]
@@ -454,6 +498,26 @@ mod tests {
         assert_eq!((hands.value, hands.source, hands.active), (running.clone(), Source::Env, running.clone()));
         let answers = state(Role::Answers, &s, running);
         assert_eq!((answers.value, answers.source), (None, Source::Default), "Automatic");
+    }
+
+    /// Otherwise the window says that Opus is picked while Haiku does the tasks.
+    #[test]
+    fn a_name_from_the_environment_that_replaced_a_pick_is_shown_as_set_there() {
+        let env = [("ROBIN_HANDS_FAST", "haiku"), ("ROBIN_LOOK_MODEL", "l"), ("ROBIN_DIAGRAM_MODEL", "d"), ("ROBIN_CODEX_MODEL", "sol")];
+        for (role, key, pick, runs) in [
+            (Role::Hands, "model_hands", "claude/opus", "claude/haiku"),
+            (Role::Answers, "model_answers", "claude/opus", "claude/l"),
+            (Role::Drawing, "model_drawing", "claude/opus", "claude/d"),
+            (Role::Answers, "model_answers", "codex/b", "codex/sol"),
+        ] {
+            let told = |env: &[(&str, &str)]| {
+                let s = read(json!({key: pick}), env);
+                let m = state(role, &s, Some(names(chain(role, &s, &READY))));
+                (m.value.unwrap_or_default(), m.source, m.active.unwrap_or_default())
+            };
+            assert_eq!(told(&env), (runs.into(), Source::Env, runs.into()), "{key} {pick}");
+            assert_eq!(told(&[]), (pick.into(), Source::File, pick.into()), "{key} {pick} without it");
+        }
     }
 
     #[test]
@@ -505,6 +569,8 @@ mod tests {
         assert_eq!(told("claude_busy", &READY), is("Claude is busy.", "Use Codex this time"));
         assert_eq!(told("claude_offline", &READY), is("I can\u{2019}t reach Claude.", "Try again"));
         assert_eq!(told("codex_no_model", &READY), is("Codex doesn\u{2019}t know that model.", "Pick a model"));
+        assert_eq!(told("codex_missing", &READY), is("Codex isn\u{2019}t installed.", "Use Claude this time"));
+        assert_eq!(told("no_provider", &READY), is("Robin can\u{2019}t use that model.", "Pick a model"));
         let gone = States { claude: AiStatus::NotInstalled, ..READY };
         assert_eq!(told("codex_limit", &gone), is("Codex is at its limit.", "Try again"), "no button that cannot work");
         for own_card in ["codex_signed_out", "no_claude", "model", "model_timeout"] {

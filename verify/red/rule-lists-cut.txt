@@ -1,0 +1,26 @@
+# made by 100x verify mutate
+# command: PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- settings::tests::a_state_too_large
+# defect: crates/robind/src/settings.rs:419 edit: a list that is cut only for the size of the frame is not named
+# exit: 101
+# digest: 40dca7a26aa4438a
+FAIL  rule-lists-cut. a planted defect made the check fail at crates/robind/src/settings.rs:419: edit: a list that is cut only for the size of the frame is not named (exit 101)
+running 1 test
+settings::tests::a_state_too_large_for_a_frame_loses_list_entries_not_the_connection --- FAILED
+
+failures:
+
+---- settings::tests::a_state_too_large_for_a_frame_loses_list_entries_not_the_connection stdout ----
+
+thread 'settings::tests::a_state_too_large_for_a_frame_loses_list_entries_not_the_connection' (95351536) panicked at crates/robind/src/settings.rs:626:9:
+assertion `left == right` failed: also one that is cut only for the size of the frame
+  left: ["never", "ignore_apps"]
+ right: ["never", "ask_first", "ignore_apps"]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    settings::tests::a_state_too_large_for_a_frame_loses_list_entries_not_the_connection
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1056 filtered out; finished in 0.16s
+
+error: test failed, to rerun pass `-p robind --lib`

@@ -39,3 +39,6 @@ ts	id	event	commit	hash	note	result
 2026-12-24T16:58:42Z	risk-words-languages	run	4cac051	85ebf7a7563094bf	exit 0, 212.1 s	holds
 2026-12-24T17:47:57Z	risk-words-languages	sync	4cac051	85ebf7a7563094bf	Reread both files after the review fixes. Order nouns with a confirm or cancel verb, clung pronouns, words joined by & or /, icons with a count and the class of a label are in the property as written. 18 defects planted on the changed lines in a copy of the two files were caught.	holds
 2026-12-24T18:15:50Z	risk-words-languages	mutate	4cac051	85ebf7a7563094bf	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/risk-words-languages.txt	killed 1 of 1
+2026-12-24T21:01:29Z	rule-lists-cut	add	fec7f44	c9d26474a7bdcb07	settings_state fits in one frame, and cut_lists names exactly the rule lists (never, ask_first, ignore_apps) that have more entries in rules.md than in the message, whether they were cut at 200 entries or for the size of the frame	unchecked
+2026-12-24T21:26:11Z	rule-lists-cut	run	fec7f44	c9d26474a7bdcb07	exit 0, 181.3 s	holds
+2026-12-24T21:30:54Z	rule-lists-cut	mutate	fec7f44	c9d26474a7bdcb07	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/rule-lists-cut.txt	killed 1 of 1

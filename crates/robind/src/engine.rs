@@ -1868,8 +1868,13 @@ impl Engine {
     /// came without the wake word (`set_look_busy`).
     pub fn answer_spoken(&mut self, now: f64) {
         if self.talk_chain < 3 {
-            self.follow.touch(now);
+            self.follow.answered(now);
         }
+    }
+
+    /// The user closed (Esc) the newest answer: no conversation follows it.
+    pub fn answer_closed(&mut self) {
+        self.follow.close_answer();
     }
 
     fn remember_echo(&mut self, utt: i64) {
@@ -4360,6 +4365,20 @@ mod tests {
         e.on_transcript(60_000.0, &tr(1, "Robin, who is Siddarth?", true, Some(60_000.0), 60_000.0));
         e.answer_spoken(64_000.0);
         assert!(e.follow.is_open(64_100.0));
+    }
+
+    #[test]
+    fn closing_an_answer_ends_the_conversation_it_opened_but_not_a_newer_commands_window() {
+        let mut e = eng();
+        e.set_look_busy(0.0, true, false);
+        e.set_look_busy(1000.0, false, true); // answered
+        e.answer_closed();
+        assert!(!e.follow.is_open(1100.0));
+        e.set_look_busy(2000.0, true, false);
+        e.set_look_busy(3000.0, false, true);
+        e.follow.touch(4000.0); // a command while the answer is up
+        e.answer_closed();
+        assert!(e.follow.is_open(11_900.0) && !e.follow.is_talking(4100.0));
     }
 
     #[test]

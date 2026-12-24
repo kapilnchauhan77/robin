@@ -395,10 +395,15 @@ pub struct Jobs {
 pub struct Screen {
     choice: Option<(String, f64)>,
     shown_until: f64,
+    /// The newest whole answer.
+    answer: Option<String>,
 }
 
 impl Screen {
     pub fn sent(&mut self, now: f64, m: &Outgoing) {
+        if let Outgoing::AnswerCard { id, error: false, .. } = m {
+            self.answer = Some(id.clone());
+        }
         match m {
             Outgoing::ChoiceCard { id, ttl_ms, .. } | Outgoing::LessonCard { id, ttl_ms, .. } | Outgoing::AmbientCard { id, ttl_ms, .. } => {
                 self.choice = Some((id.clone(), now + *ttl_ms as f64));
@@ -411,6 +416,11 @@ impl Screen {
             Outgoing::DismissChoice { id } => self.answered(id),
             _ => {}
         }
+    }
+
+    /// `id` is the newest whole answer.
+    pub fn newest_answer(&self, id: &str) -> bool {
+        self.answer.as_deref() == Some(id)
     }
 
     /// The app answered choice card `id` (or it was dismissed): it is gone.

@@ -1456,7 +1456,8 @@ impl Hands {
             presence(out, PresenceState::Acting, label);
             self.look(now, out);
         } else if t.running() {
-            // It went on by itself just before: the mark says what it does.
+            // It went on by itself just before, or an action runs and the pause after it is off: the mark says what it does.
+            t.pause_after_act = None;
             presence(out, PresenceState::Acting, label);
         }
     }
@@ -3305,6 +3306,22 @@ mod tests {
 
     #[test]
     fn labels_fit_the_mark() {
+
+    #[test]
+    fn go_on_said_while_an_action_runs_takes_back_the_pause_after_it() {
+        for (wait, back) in [(true, true), (false, true), (true, false)] {
+            let mut h = hands();
+            let j = started(&mut h, 0.0);
+            let (id, _) = act(&h.on_model_done(1000.0, &j.id, j.attempt, Ok(TYPE_USER.into()))).unwrap();
+            if wait { h.on_hook(1100.0, &Hook::Pause) } else { h.on_user_input(1100.0, "click", None) };
+            if back {
+                assert_eq!(mark(&h.on_hook(2000.0, &Hook::Resume)).as_deref(), Some("Typing\u{2026}"));
+            }
+            h.on_act_result(3000.0, &id, true, None, None);
+            let o = h.tick(3000.0 + STEP_WAIT_MS);
+            assert_eq!(o.iter().any(|m| matches!(m, Out::Send(Outgoing::CaptureScreen { .. }))), back, "{wait} {back}: {o:?}");
+        }
+    }
         assert_eq!(doing("Pressing", "Send"), "Pressing Send\u{2026}");
         assert!(doing("Pressing", &"x".repeat(100)).chars().count() <= MAX_LABEL);
         assert_eq!(cut("abc", 3), "abc");

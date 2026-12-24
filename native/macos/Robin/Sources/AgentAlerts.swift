@@ -23,7 +23,7 @@ enum AgentAlerts {
     /// `agent`: "claude" or "codex". True when its file is as asked afterwards.
     static func set(_ agent: String, on: Bool) async -> Bool {
         let ok = await run([on ? "install" : "uninstall", "--only", agent]) != nil
-        log("agent alerts \(agent) on=\(on) ok=\(ok)")
+        log("agent alerts \(agent) ok=\(ok)")
         return ok
     }
 

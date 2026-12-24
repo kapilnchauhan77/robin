@@ -17,7 +17,8 @@ private final class FakeRobind {
     /// The AI this process was started with.
     var runs = "codex"
     var restarts = 0
-    var comesBack = true
+    enum Restart { case works, never, refused, reachesTheOldOneFirst }
+    var restart = Restart.works
     /// Words that count, for `rule_check`.
     var words: (String) -> [String] = { _ in [] }
     var peopleDone: [String: Any]? = ["ok": true]
@@ -47,12 +48,17 @@ private final class FakeRobind {
         model.restartHelper = { [weak self] done in
             guard let self else { return }
             restarts += 1
-            guard comesBack else { return }
+            if restart == .refused { return done(false) }
             model.disconnected()
-            runs = settings()["brain"] as? String ?? "codex"
+            if restart == .never { return }
+            guard restart == .reachesTheOldOneFirst else { return startAgain(done) }
             model.connected()
             tell()
-            done(true)
+            Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(200))
+                self?.model.disconnected()
+                self?.startAgain(done)
+            }
         }
         seen = [:]
         watching = model.$notes.sink { [weak self] all in
@@ -60,6 +66,13 @@ private final class FakeRobind {
             for (row, n) in all where seen[row]?.last != n { seen[row, default: []].append(n) }
         }
         model.connected()
+        tell()
+    }
+
+    private func startAgain(_ done: (Bool) -> Void) {
+        runs = settings()["brain"] as? String ?? "codex"
+        model.connected()
+        done(true)
         tell()
     }
 
@@ -124,8 +137,15 @@ private final class FakeRobind {
 
 extension Tests {
     static func settingsTests() {
+        // The names, rules, texts and values of these tests, in small letters (W13).
+        let said = ["jonas", "priya", "passwords", "invoice", "mira", "lisbon", "editor", "mail", "com.example", "22:00", "speak_answers", "ambient_help"]
+        logHasNone(of: said, but: ["settings_state not readable"], settingsModelTests)
+    }
+
+    private static func settingsModelTests() {
         do {
             try aStateFromANewerRobind()
+            aTestRunHasItsOwnFiles()
             headlines()
             try savedNeedsRobindsAnswer()
             try settingsThatCantBeWritten()
@@ -181,6 +201,14 @@ extension Tests {
         check(n.state(of: .codex) == .unknown && n.state(of: .claude) == .ready && n.rules == s.rules, "new words from a newer robind hide nothing else")
         // A key that the contract requires and that is missing must not pass as a default.
         check((try? decoded(change(fixture) { $0["rules"] = nil })) == nil, "half a message is not a state")
+        check(SettingsModel(files: nil).receive(change(fixture) { $0["rules"] = nil }), "and it is not for another part of the app")
+    }
+
+    static func aTestRunHasItsOwnFiles() {
+        check(RobinFiles.test(["HOME": "/Users/mira"]) == nil && RobinFiles.test(["HOME": "/Users/mira", "ROBIN_SETTINGS": " "]) == nil, "none without ROBIN_SETTINGS")
+        let f = RobinFiles.test(["HOME": "/Users/mira", "ROBIN_SETTINGS": "/tmp/t/s.json"])
+        let all = [f?.settings, f?.rules, f?.me, f?.draft, f?.mcp, f?.teach, f?.codexSignIn].map { $0?.path ?? "" }
+        check(all[0] == "/tmp/t/s.json" && all.allSatisfy { $0.hasPrefix("/tmp/t/") }, "all beside it, none of the user's: \(all)")
     }
 
     // W2
@@ -345,7 +373,7 @@ extension Tests {
 
         r.busy = false
         r.tell()
-        r.comesBack = false
+        r.restart = .never
         r.model.pick(.codex)
         check(within { r.model.headline.code == 1 } && !r.model.live, "Restarting…")
         check(within { r.model.headline.code == 2 }, "a robind that does not come back has stopped")
@@ -354,6 +382,21 @@ extension Tests {
         r.model.connected()
         r.tell()
         check(r.model.headline.code == 14 && r.model.live, "a late start counts")
+
+        // While the old robind ends the app can reach it once more: it still runs with the AI from before.
+        r.restart = .reachesTheOldOneFirst
+        r.model.pick(.claude)
+        within { r.restarts == 3 }
+        within(0.1)
+        check(r.model.headline.code == 1, "the old robind is not the new one")
+        check(within { r.model.notes[.brain] == .saved } && r.model.state?.answering == .claude, "the new one is")
+
+        // The answer ends the waiting.
+        r.model.times.restart = 60
+        r.restart = .refused
+        r.model.pick(.codex)
+        check(within { r.restarts == 4 && r.model.switching == nil } && !r.model.stopped && r.model.live, "a robind that is still there has not stopped")
+        check(r.model.waitsForRestart && r.model.headline.line == "Codex is picked, but Robin didn’t restart." && r.model.notes[.brain] == nil, "and the headline says what happened")
     }
 
     static func rulesAreAddedToTheFileAsItIs() throws {
@@ -382,6 +425,14 @@ extension Tests {
         check(r.model.ignoredApps == ["Passwords"], "robind compares names without case")
         r.model.stopIgnoring("Passwords")
         check(within { r.model.ignoredApps.isEmpty && r.model.notes[.apps] == .saved }, "no longer ignored")
+
+        // An editor took the range away that the pickers still show.
+        r.put("## Quiet hours\n- 22:00-07:00\n", r.files.rules)
+        r.tell()
+        r.put("## Quiet hours\n", r.files.rules)
+        r.model.setQuiet(from: 1380, to: 420)
+        check(within { r.model.notes[.quiet] == .failed("Not saved. rules.md changed outside this window.") }, "not put back")
+        check(r.text(r.files.rules) == "## Quiet hours\n", "and the editor's file stays")
 
         // A file that is there but not text must not be replaced by a new one with one rule.
         try Data([0xFF, 0xFE, 0x2D]).write(to: r.files.rules)
@@ -495,7 +546,7 @@ extension Tests {
         r.model.confirm(.forget("Jonas Weber"))
         within(0.2)
         check(r.model.namesProblem == nil, "a name that is gone already is forgotten")
-        r.peopleDone = ["ok": false, "code": "write"]
+        r.peopleDone = ["ok": false, "code": "io"]
         r.model.confirm(.clearNames(1))
         check(within { r.model.notes[.people] == .failed("Not cleared. Robin can’t write its files.") }, "not cleared")
         r.peopleDone = nil

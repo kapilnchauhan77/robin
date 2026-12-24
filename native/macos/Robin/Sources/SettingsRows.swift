@@ -418,9 +418,18 @@ struct RemoveButton: View {
 }
 
 extension View {
-    /// The plate of a text field or text area.
-    func fieldPlate() -> some View {
+    /// The plate of a text field or text area. The plain fields draw no focus ring of their own.
+    func fieldPlate(focused: Bool) -> some View {
         background(Look.field, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             .overlay { RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Look.fieldEdge, lineWidth: 0.5) }
+            .focusRing(focused)
+    }
+
+    func focusRing(_ on: Bool) -> some View {
+        overlay {
+            if on {
+                RoundedRectangle(cornerRadius: 6, style: .continuous).inset(by: -1.5).stroke(Color(nsColor: .keyboardFocusIndicatorColor), lineWidth: 3)
+            }
+        }
     }
 }

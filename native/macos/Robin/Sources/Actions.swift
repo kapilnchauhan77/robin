@@ -89,5 +89,7 @@ enum Relaunch {
                        Bundle.main.bundlePath, String(getpid())]
         do { try p.run(); log("relaunching") } catch { log("relaunch failed: \(error.localizedDescription)"); return }
         NSApp.terminate(nil)
+        // Still here: the user chose not to quit. A later quit must not open Robin again.
+        p.terminate()
     }
 }

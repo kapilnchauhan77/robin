@@ -50,8 +50,9 @@ final class FakeSocket: @unchecked Sendable {
 }
 
 extension Tests {
-    /// Words that stand for a setting, a rule, a name, me.md and speech. No log line may have one (W13).
-    private static let markers = ["zqsetting", "zqrule", "zqname", "zqabout", "zqspoken", "zqhook"]
+    /// Words that stand for a setting, a rule, a name, me.md and speech, and what a printed value of settings.json would
+    /// have in it. No log line may have one (W13).
+    private static let markers = ["zqsetting", "zqrule", "zqname", "zqabout", "zqspoken", "zqhook", "ambient_help", "speak_answers", "summaries", "on=true", "on=false"]
     private static let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("rs-\(getpid())")
     private static let programs = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS")
 
@@ -73,11 +74,26 @@ extension Tests {
     static func settingsFileTests() {
         try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try! FileManager.default.createDirectory(at: programs, withIntermediateDirectories: true)
-        let logFile = dir.appendingPathComponent("log").path
-        let keep = dup(STDERR_FILENO), l = open(logFile, O_WRONLY | O_CREAT | O_APPEND, 0o600)
-        dup2(l, STDERR_FILENO)
         defer { try? FileManager.default.removeItem(at: dir) }
+        logHasNone(of: markers, but: ["transcript", "agent alerts", "first settings written"], settingsFileParts)
+    }
 
+    /// Runs `work` with the log in a file, and looks at every line of it afterwards.
+    static func logHasNone(of words: [String], but there: [String], _ work: () -> Void) {
+        let f = FileManager.default.temporaryDirectory.appendingPathComponent("robin-log-\(getpid())")
+        let keep = dup(STDERR_FILENO), l = open(f.path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0o600)
+        dup2(l, STDERR_FILENO)
+        close(l)
+        work()
+        dup2(keep, STDERR_FILENO)
+        close(keep)
+        let log = ((try? String(contentsOf: f, encoding: .utf8)) ?? "").lowercased()
+        try? FileManager.default.removeItem(at: f)
+        for w in there { check(log.contains(w), "the log has \(w), so it was written during these tests") }
+        for w in words { check(!log.contains(w), "\(w) is in the log") }
+    }
+
+    private static func settingsFileParts() {
         settingsKeepWhatTheyDoNotChange()
         settingsThatCanNotBeRead()
         aFailedWriteChangesNothing()
@@ -101,11 +117,6 @@ extension Tests {
         robinsHandsStayOffItsOwnSettings(daemon, socket)
         keysInSettings(daemon, socket)
         restarts()
-
-        dup2(keep, STDERR_FILENO)
-        let log = (try? String(contentsOfFile: logFile, encoding: .utf8)) ?? ""
-        check(log.contains("transcript") && log.contains("agent alerts"), "the log was written during these tests")
-        for m in markers { check(!log.lowercased().contains(m), "\(m) is in the log") }
     }
 
     private static func wait(_ s: Double = 20, _ ok: () -> Bool) -> Bool {

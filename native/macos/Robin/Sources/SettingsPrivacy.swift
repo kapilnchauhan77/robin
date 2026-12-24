@@ -2,6 +2,7 @@ import SwiftUI
 
 struct PrivacyTab: View {
     @ObservedObject var model: SettingsModel
+    @FocusState private var onWords: Bool
     private static let example = "Name an action and what it touches, for example: send invoice"
 
     var body: some View {
@@ -139,6 +140,8 @@ struct PrivacyTab: View {
                 .font(.body)
                 .foregroundStyle(Look.text)
                 .labelsHidden()
+                .focused($onWords)
+                .onAppear { onWords = true }
                 .onSubmit { model.addRule() }
             Menu { actions } label: { Image(systemName: "chevron.down").font(.system(size: 9, weight: .medium)).foregroundStyle(Look.quiet) }
                 .menuStyle(.button)
@@ -149,7 +152,7 @@ struct PrivacyTab: View {
         }
         .padding(.horizontal, 8)
         .frame(width: 170, height: 24)
-        .fieldPlate()
+        .fieldPlate(focused: onWords)
     }
 
     // MARK: kept

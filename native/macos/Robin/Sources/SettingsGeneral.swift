@@ -2,6 +2,7 @@ import SwiftUI
 
 struct GeneralTab: View {
     @ObservedObject var model: SettingsModel
+    @FocusState private var onMe: Bool
 
     var body: some View {
         SettingsGroup {
@@ -118,7 +119,8 @@ struct GeneralTab: View {
                     .padding(.horizontal, 4)
                     .padding(.vertical, 7)
                     .frame(height: 86)
-                    .fieldPlate()
+                    .focused($onMe)
+                    .fieldPlate(focused: onMe)
                     .disabled(!model.meLoaded || model.meProblem == .unreadable)
                     .accessibilityLabel("About you")
                 RowLayout {

@@ -30,7 +30,13 @@ struct StatusTab: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 HStack(spacing: 8) {
                     if let b = h.button {
+                        // A button takes the keyboard only with "Keyboard navigation" on in System Settings, and never Return.
                         PushButton(b.title, accent: true) { model.perform(b.act) }
+                            .focusable(false)
+                            .focusable(interactions: .edit)
+                            .focusEffectDisabled()
+                            .focusRing(onHeadline)
+                            .onKeyPress(keys: [.return, .space], phases: .down) { _ in model.perform(b.act); return .handled }
                             .focused($onHeadline)
                             .onAppear { if model.focusHeadline { onHeadline = true } }
                     }

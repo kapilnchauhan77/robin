@@ -6,7 +6,8 @@ import ServiceManagement
 struct RobinMain {
     @MainActor static func main() {
         if let f = SettingsFixture.parse(CommandLine.arguments) { f.run() }
-        LogFile.redirectStderr()
+        // A test run keeps the stderr it was given.
+        if !Flags.parse().testRun { LogFile.redirectStderr() }
         let app = NSApplication.shared
         let delegate = AppController()
         app.delegate = delegate
@@ -113,7 +114,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
             }
         }
         // Before robind reads it.
-        if !testRun {
+        if !flags.testRun {
             let old = UserDefaults.standard.object(forKey: "ambientHelp") == nil ? nil : UserDefaults.standard.bool(forKey: "ambientHelp")
             SettingsFile.firstRun(at: RobinFiles.standard().settings, support: supportDir(), ambientHelp: old)
         }
@@ -138,7 +139,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
             }
         }
         ears.onHeard = { [weak self] s in MainActor.assumeIsolated { self?.model.heard(s) } }
-        if !testRun && UserDefaults.standard.bool(forKey: AppController.pausedKey) { model.setPaused(true) }
+        if !flags.testRun && UserDefaults.standard.bool(forKey: AppController.pausedKey) { model.setPaused(true) }
         ears.start()
         openAtLaunch()
 
@@ -168,15 +169,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
 
     // MARK: settings
 
-    /// A run with test audio, a test screen, or a robind that is not the user's: none of the user's settings is read or
-    /// written, and no window opens by itself.
-    private var testRun: Bool {
-        flags.audioFile != nil || flags.screenImage != nil || flags.noDaemon || ProcessInfo.processInfo.environment["ROBIN_SOCKET"] != nil
-    }
-
     private func buildSettings() {
-        let ownFile = ProcessInfo.processInfo.environment["ROBIN_SETTINGS"] != nil
-        model = SettingsModel(files: testRun && !ownFile ? nil : .standard())
+        model = SettingsModel(files: flags.testRun ? .test() : .standard())
         model.send = { [weak self] m in self?.daemon.send(m) }
         model.open = { NSWorkspace.shared.open($0) }
         model.reveal = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
@@ -191,6 +185,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         model.relaunch = {
             UserDefaults.standard.set(true, forKey: AppController.reopenKey)
             Relaunch.now()
+            // Still here: the user chose not to quit.
+            UserDefaults.standard.removeObject(forKey: AppController.reopenKey)
         }
         model.restartHelper = { [weak self] done in
             guard let self else { return done(false) }
@@ -198,7 +194,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         }
         model.pauseChanged = { [weak self] on in
             guard let self else { return }
-            if !self.testRun { UserDefaults.standard.set(on, forKey: AppController.pausedKey) }
+            if !self.flags.testRun { UserDefaults.standard.set(on, forKey: AppController.pausedKey) }
             self.pauseItem.title = on ? "Resume listening" : "Pause listening"
             self.ears.setPaused(on)
             self.presence.paused = on
@@ -231,7 +227,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         model.visibleChanged = { [weak self] on in
             self?.ears.onLevel = on ? { v in MainActor.assumeIsolated { self?.model.hearing(v) } } : nil
         }
-        settings = SettingsWindow(model: model, remembers: !testRun)
+        settings = SettingsWindow(model: model, remembers: !flags.testRun)
         settings.installMenu()
         model.refresh()
     }
@@ -246,7 +242,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
 
     /// Opens by itself after a restart from the window, and once for someone who was never asked for the microphone.
     private func openAtLaunch() {
-        guard !testRun else { return }
+        guard !flags.testRun else { return }
         let d = UserDefaults.standard
         if d.bool(forKey: AppController.reopenKey) {
             d.removeObject(forKey: AppController.reopenKey)

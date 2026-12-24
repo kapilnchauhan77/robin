@@ -67,6 +67,10 @@ struct Flags {
     /// Test mode: this image stands in for the screen in `capture_screen` (no Screen Recording needed).
     var screenImage: String?
 
+    /// A run with test audio, a test screen, or a robind that is not the user's: none of the user's files is read or
+    /// written, and no window opens by itself.
+    var testRun: Bool { audioFile != nil || screenImage != nil || noDaemon || ProcessInfo.processInfo.environment["ROBIN_SOCKET"] != nil }
+
     static func parse() -> Flags {
         var f = Flags()
         let a = CommandLine.arguments

@@ -199,12 +199,28 @@ struct RobinFiles: Sendable {
     /// The same folder robind reads: `$HOME/Robin`, with ROBIN_SETTINGS for tests.
     static func standard(_ env: [String: String] = ProcessInfo.processInfo.environment, support: URL = supportDir()) -> RobinFiles {
         let home = URL(fileURLWithPath: env["HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? NSHomeDirectory(), isDirectory: true)
-        let dir = home.appendingPathComponent("Robin", isDirectory: true)
-        let own = env["ROBIN_SETTINGS"].flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : URL(fileURLWithPath: $0) }
-        return RobinFiles(settings: own ?? dir.appendingPathComponent("settings.json"), rules: dir.appendingPathComponent("rules.md"),
-                          me: dir.appendingPathComponent("me.md"), draft: support.appendingPathComponent("me.draft"),
-                          mcp: dir.appendingPathComponent("mcp.json"), teach: dir.appendingPathComponent("teach.md"),
-                          codexSignIn: home.appendingPathComponent("Library/Caches/Robin/codex/auth.json"))
+        return RobinFiles(settings: own(env), dir: home.appendingPathComponent("Robin", isDirectory: true), support: support, home: home)
+    }
+
+    /// The files of a test run: ROBIN_SETTINGS and what is beside it, never the user's. nil without it.
+    static func test(_ env: [String: String] = ProcessInfo.processInfo.environment) -> RobinFiles? {
+        guard let f = own(env) else { return nil }
+        let dir = f.deletingLastPathComponent()
+        return RobinFiles(settings: f, dir: dir, support: dir, home: dir)
+    }
+
+    private static func own(_ env: [String: String]) -> URL? {
+        env["ROBIN_SETTINGS"].flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : URL(fileURLWithPath: $0) }
+    }
+
+    private init(settings own: URL?, dir: URL, support: URL, home: URL) {
+        settings = own ?? dir.appendingPathComponent("settings.json")
+        rules = dir.appendingPathComponent("rules.md")
+        me = dir.appendingPathComponent("me.md")
+        draft = support.appendingPathComponent("me.draft")
+        mcp = dir.appendingPathComponent("mcp.json")
+        teach = dir.appendingPathComponent("teach.md")
+        codexSignIn = home.appendingPathComponent("Library/Caches/Robin/codex/auth.json")
     }
 }
 
@@ -563,7 +579,8 @@ final class SettingsModel: ObservableObject {
     var requestAccessibility: () -> Void = {}
     /// Starts the whole app again, with this window open.
     var relaunch: () -> Void = {}
-    /// Starts robind again. The answer says whether it is back.
+    /// Starts robind again. The answer says whether this app is connected to the new one. It comes after that connection's
+    /// `connected()`.
     var restartHelper: (@escaping (Bool) -> Void) -> Void = { $0(false) }
     var pauseChanged: (Bool) -> Void = { _ in }
     var playSample: () -> Void = {}
@@ -598,8 +615,7 @@ final class SettingsModel: ObservableObject {
     private var mailDenied = false
     private var nextID = 0
     private var replies: [Int: CheckedContinuation<Reply?, Never>] = [:]
-    /// Connections so far, and whether the current one has sent its state.
-    private var connections = 0
+    /// The robind of the current connection has sent its state.
     private var fresh = false
     private var lostCheck: Task<Void, Never>?
 
@@ -772,7 +788,6 @@ final class SettingsModel: ObservableObject {
     func hearing(_ v: Float) { if visible { level.value = v } }
 
     func connected() {
-        connections += 1
         fresh = false
         lostCheck?.cancel()
         if offline { offline = false }
@@ -781,6 +796,7 @@ final class SettingsModel: ObservableObject {
     }
 
     func disconnected() {
+        fresh = false
         let open = replies
         replies = [:]
         for c in open.values { c.resume(returning: nil) }
@@ -845,6 +861,7 @@ final class SettingsModel: ObservableObject {
         var s = new
         s.replyTo = nil
         fresh = true
+        if stopped { stopped = false }
         if s != state { state = s }
         if s.rules.file.ok { writtenQuiet = nil }
         // me.md was changed outside while nothing here waits to be saved.
@@ -1043,12 +1060,14 @@ final class SettingsModel: ObservableObject {
     func restartNow() async {
         guard !restarting else { return }
         restarting = true
-        let before = connections
-        restartHelper { _ in }   // the new connection says it, also when it comes late
+        // A new connection alone says nothing: while the old robind ends, the app can reach that one again.
+        var back: Bool?
+        restartHelper { back = $0 }
         let end = Date().addingTimeInterval(times.restart)
-        while Date() < end && !(connections > before && fresh) { try? await Task.sleep(for: .milliseconds(50)) }
+        while Date() < end && back != false && !(back == true && fresh) { try? await Task.sleep(for: .milliseconds(50)) }
         restarting = false
-        if !(connections > before && fresh) { stopped = true }
+        // Still there means that it was not restarted. A robind that comes later clears this.
+        if !fresh { stopped = true }
     }
 
     func signIn(_ a: AIName, replacingKey: Bool = false) {
@@ -1195,7 +1214,7 @@ final class SettingsModel: ObservableObject {
         Task { await saveRules() }
     }
 
-    private enum Fault: Sendable { case unreadable, unwritable, refused }
+    private enum Fault: Sendable { case unreadable, unwritable, refused, gone }
 
     /// Each edit is made to the file as it is now, so a change made in an editor is kept.
     private func saveRules() async {
@@ -1239,7 +1258,7 @@ final class SettingsModel: ObservableObject {
                     text = try RulesFile.setQuiet(old: quiet, new: new, in: text)
                     quiet = new
                 }
-            } catch { faults[i] = .refused }
+            } catch RulesFile.Problem.gone { faults[i] = .gone } catch { faults[i] = .refused }
         }
         let data = Data(text.utf8)
         if faults.count < edits.count && text != before {
@@ -1252,6 +1271,7 @@ final class SettingsModel: ObservableObject {
         switch f {
         case .unreadable: return "Not saved. Robin can’t read rules.md."
         case .refused: return "Not saved. rules.md can’t hold this line."
+        case .gone: return "Not saved. rules.md changed outside this window."
         case .unwritable where row == .quiet:
             if case .on(let a, let b) = quiet { return "Not saved. The old hours still apply: \(clock(a)) to \(clock(b))." }
             return "Not saved. Quiet hours are still off."

@@ -1119,6 +1119,30 @@ fn rule_words(p: &Planned, app: &str, window: &str, risk: Option<&str>) -> Strin
     format!("{what} {} in {app} {window}", risk.unwrap_or(""))
 }
 
+/// The app an action works in wherever the user is, by the names a line for one app in rules.md may give it: the app of a
+/// skill, the one it opens, or a connector's server ("slack-work" is Slack's).
+fn acts_on(p: &Planned) -> Vec<String> {
+    match &p.action {
+        Action::OpenApp { .. } => vec![p.label.clone()],
+        Action::Skill { name, .. } => {
+            let app = match name.split('.').next() {
+                Some("mail") => "Mail",
+                Some("calendar") => "Calendar",
+                Some("finder") => "Finder",
+                // The extension is Chrome's.
+                Some("browser") => "Google Chrome",
+                _ => return vec![],
+            };
+            vec![app.into()]
+        }
+        Action::Tool { server, .. } => {
+            let words = server.replace(['_', '-', '.'], " ");
+            words.split_whitespace().chain([server.as_str(), words.trim()]).filter(|w| !w.is_empty()).map(String::from).collect()
+        }
+        _ => vec![],
+    }
+}
+
 fn status_label(p: &Planned) -> String {
     match &p.action {
         Action::Press { .. } => doing("Pressing", &p.label),
@@ -1168,6 +1192,11 @@ impl Hands {
     /// The connector tools the planner may call.
     pub fn set_tools(&mut self, tools: Vec<ToolInfo>) {
         self.tools = tools;
+    }
+
+    /// The installed apps, by which rules.md is read.
+    pub fn apps(&self) -> &AppIndex {
+        &self.apps
     }
 
     /// The latest `rules.md` and `me.md`.
@@ -1750,7 +1779,9 @@ impl Hands {
         let p = Planned { action, wire, label, sig };
         // rules.md `## Never` / `## Ask first`: only ever stricter.
         let risk = self.declared_risk(&p.action);
-        let verdict = match (self.rules.tightens(&rule_words(&p, app, &window, risk.or(class)), app), verdict) {
+        let mut apps = acts_on(&p);
+        apps.push(app.into());
+        let verdict = match (self.rules.tightens(&rule_words(&p, app, &window, risk.or(class)), &apps, &self.apps), verdict) {
             (_, Verdict::Refuse(w)) => Verdict::Refuse(w),
             (Some(Decision::Refuse), _) => Verdict::Refuse(Why::Rule),
             (Some(Decision::Ask), Verdict::Allow) => Verdict::Ask(Why::Rule),
@@ -2857,6 +2888,37 @@ mod tests {
         let o = h.on_hook(100.0, &Hook::Start { utt: 2, goal: "type hello".into(), speech_end: None, trust: Default::default() });
         let o = h.on_screen(200.0, &Screen { front_app: Some("1Password".into()), ..screen(&cap(&o), std_els()) });
         assert!(h.take_jobs().is_empty() && card(&o).as_deref() == Some(ERR_IGNORED));
+    }
+
+    #[test]
+    fn a_rule_for_one_app_follows_the_app_an_action_works_in() {
+        use crate::mcp::ToolRisk;
+        let refused = |rules: &str, front: Option<&str>, action: &str| {
+            let mut h = Hands::new(AppIndex::from_entries(["Mail", "Notes", "Slack", "Google Chrome"].map(|n| AppEntry::new(format!("/Applications/{n}.app").into(), None)).into()));
+            h.set_tools(vec![ToolInfo { server: "slack-work".into(), ..tool("send_message", ToolRisk::Send) }]);
+            h.set_context(Arc::new(Rules::parse(rules)), Arc::new(Me::default()));
+            let o = h.on_hook(0.0, &Hook::Start { utt: 1, goal: "do it".into(), speech_end: None, trust: Default::default() });
+            h.on_screen(50.0, &Screen { front_app: front.map(String::from), ..screen(&cap(&o), std_els()) });
+            let j = h.take_jobs().pop().unwrap();
+            let o = h.on_model_done(100.0, &j.id, j.attempt, Ok(format!(r#"{{"action":{action}}}"#)));
+            card(&o).as_deref() == Some(ERR_RULE)
+        };
+        const MAIL: &str = "## Never\n- send in `Mail`\n";
+        const SLACK: &str = "## Never\n- send in `Slack`\n";
+        let draft = r#"{"kind":"skill","name":"mail.send_draft","args":{}}"#;
+        let message = r#"{"kind":"tool","server":"slack-work","name":"send_message","args":{"text":"hi"}}"#;
+        assert!(refused(MAIL, Some("Notes"), draft), "Mail sends it, whatever is in front");
+        assert!(!refused(SLACK, Some("Notes"), draft));
+        assert!(refused(SLACK, Some("Notes"), message));
+        assert!(!refused(MAIL, Some("Notes"), message), "another app than the rule's");
+        assert!(refused("## Never\n- open in `Slack`\n", Some("Notes"), r#"{"kind":"open_app","name":"slack"}"#));
+        assert!(refused("## Never\n- fill in `Google Chrome`\n", Some("Notes"), r#"{"kind":"skill","name":"browser.fill","args":{}}"#));
+        assert!(refused(MAIL, None, r#"{"kind":"press","el":"e1"}"#), "the front app is not known");
+        assert!(!refused(MAIL, Some("Notes"), r#"{"kind":"press","el":"e1"}"#));
+        // Not an app: the folder counts as a word again.
+        let trash = |path: &str| format!(r#"{{"kind":"skill","name":"finder.trash","args":{{"paths":["{path}"]}}}}"#);
+        const FOLDER: &str = "## Never\n- delete files in `Downloads`\n";
+        assert!(refused(FOLDER, Some("Notes"), &trash("~/Downloads/a.txt")));
     }
 
     #[test]

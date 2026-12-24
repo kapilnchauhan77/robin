@@ -36,6 +36,7 @@ pub fn start(every: Duration, missed: u32, stuck: impl FnOnce() + Send + 'static
 
 /// Leaves at once: whatever the stuck thread holds (a lock, the board) cannot be waited for.
 pub fn exit() {
+    crate::sign_in::end_running();
     let m = b"robind: the main loop is stuck, exiting so the app starts a new one\n";
     // SAFETY: writes a static buffer to stderr, then ends the process without running exit handlers.
     unsafe {

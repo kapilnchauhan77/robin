@@ -359,13 +359,21 @@ impl Brains {
         self.names_dirty = true;
     }
 
+    /// The names on disk while Robin adds none to them (`remember_people` is off): what the user wants gone goes from
+    /// there too. Open it for one request only, so nothing is remembered with it.
+    fn stored_names(&self) -> Option<Contacts> {
+        Contacts::start(self.contacts.is_none(), self.names_dir.clone())
+    }
+
     /// Puts the settings.json read last into effect: only the keys that changed. A new `brain` waits for a restart, and
     /// `voice` is the app's.
     fn apply_settings(&mut self, now: f64) -> Vec<Out> {
         let new = self.settings.get();
         let old = std::mem::replace(&mut self.applied, new.clone());
         let mut outs = vec![];
-        if new.speak_answers.value != old.speak_answers.value {
+        // With what is in effect, which "Robin, quiet" may have changed. The same file again changes nothing: the app may
+        // not have written that yet.
+        if !Arc::ptr_eq(&new, &old) && new.speak_answers.value != self.voice_on {
             self.voice_on = new.speak_answers.value;
             eprintln!("robind: speak_answers changed");
         }
@@ -448,9 +456,13 @@ impl Brains {
         // An older check that answers late says nothing new.
         let was = (c.n == n).then(|| std::mem::replace(&mut c.state, account.into()));
         let ended = self.sign_in.take_if(|s| s.ai == ai && s.ended.is_some_and(|e| e.1 == n));
-        // Also a sign-in outside Robin, in Terminal.
-        if account == Account::SignedIn && (ended.is_some() || matches!(was, Some(AiStatus::SignedOut | AiStatus::ApiKey))) {
-            Brain::current().signed_in(ai);
+        // Also a sign-in outside Robin, in Terminal: an earlier check or the last request found no account. At most one
+        // new start per check, and a check runs only for the user, so an account that is refused again starts no loop.
+        let no_account = |s: AiStatus| matches!(s, AiStatus::SignedOut | AiStatus::ApiKey);
+        let brain = Brain::current();
+        let outside = was.is_some_and(|s| no_account(s) || brain.fault(ai).is_some_and(|code| no_account(AiStatus::of_error(&code))));
+        if account == Account::SignedIn && (ended.is_some() || outside) {
+            brain.signed_in(ai);
         }
         let Some((s, (end, _))) = ended.and_then(|s| s.ended.map(|e| (s, e))) else { return vec![] };
         let code = sign_in::done_code(end, account);
@@ -496,7 +508,8 @@ impl Brains {
     fn forget_people(&mut self, now: f64, names: &[String]) -> (bool, Vec<Out>) {
         let mut outs = vec![];
         let mut ok = true;
-        if let Some(c) = self.contacts.as_mut() {
+        let mut stored = self.stored_names();
+        if let Some(c) = self.contacts.as_mut().or(stored.as_mut()) {
             let removed = c.forget(now, names).unwrap_or_else(|e| {
                 ok = false;
                 eprintln!("robind: contacts forget failed: {}", e.kind());
@@ -530,7 +543,8 @@ impl Brains {
     /// "Forget Jonas" from that list, without the card of the spoken command: the window asked already.
     fn people_forget(&mut self, now: f64, id: i64, name: &str) -> Vec<Out> {
         let mut outs = vec![];
-        let code = match self.contacts.as_ref().map(|c| history::forget_names(self.history.as_ref(), c, name)) {
+        let stored = self.stored_names();
+        let code = match self.contacts.as_ref().or(stored.as_ref()).map(|c| history::forget_names(self.history.as_ref(), c, name)) {
             None => Some("off"),
             Some(Err(code)) => Some(code),
             Some(Ok(names)) => {
@@ -544,7 +558,8 @@ impl Brains {
     }
 
     fn people_clear(&mut self, now: f64, id: i64) -> Vec<Out> {
-        let code = match self.contacts.as_mut().map(|c| c.clear(now)) {
+        let mut stored = self.stored_names();
+        let code = match self.contacts.as_mut().or(stored.as_mut()).map(|c| c.clear(now)) {
             None => Some("off"),
             Some(Err(e)) => {
                 eprintln!("robind: contacts clear failed: {}", e.kind());
@@ -585,11 +600,14 @@ impl Brains {
             Some(c) => People { state: if history::read_forgotten(c.dir()).is_ok() { PeopleStatus::On } else { PeopleStatus::Damaged }, count: c.count() },
         };
         let counts = self.mem.as_ref().and_then(|m| m.counts().ok());
+        // What is in effect: after "Robin, quiet" the file says otherwise until the app wrote it, if it can.
+        let mut settings = (*self.applied).clone();
+        settings.speak_answers.value = self.voice_on;
         State {
             v: 1,
             reply_to,
             settings_file: self.settings.state(),
-            settings: (*self.applied).clone(),
+            settings,
             restart_needed: restart.into_iter().filter(|r| r.1).map(|r| r.0).collect(),
             lessons_silent: lessons_silent(),
             ai: self.ai_states(),
@@ -598,7 +616,7 @@ impl Brains {
                 *self.connectors.get(),
                 servers.into_iter().map(|s| Server { name: s.name, state: s.state.into(), tools: s.tools }).collect(),
             ),
-            rules: RulesState::new(self.rules.state(), &rules, proactive::in_quiet_hours(&rules, s, proactive::local_offset_secs(s))),
+            rules: RulesState::new(self.rules.state(), &rules, self.hands.apps(), proactive::in_quiet_hours(&rules, s, proactive::local_offset_secs(s))),
             me: MeState::new(self.me.state(), &me),
             work: Work {
                 busy: self.busy(),
@@ -2134,7 +2152,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Out::ForgetContact { name } => {
                     // "Robin, forget Siddarth": a click-only card first (Enter or Esc meant for an app never forgets).
                     // The history graph too (history.rs): resolved like a question, so the card names the entity it means.
-                    match history::forget_ask(b.history.as_ref(), b.contacts.as_ref(), &name) {
+                    let stored = b.stored_names();
+                    match history::forget_ask(b.history.as_ref(), b.contacts.as_ref().or(stored.as_ref()), &name) {
                         Ok((name, names, text)) => {
                             let id = format!("cf{}", (now_ms() as u64) % 1_000_000);
                             if let Some((old, ..)) = b.forget_card.replace((id.clone(), name, names)) {
@@ -2424,6 +2443,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut rules_told: std::sync::Weak<rules::Rules> = Default::default();
     let outs = b.set_ambient(now_ms(), b.applied.ambient_help.value);
     flush(outs, &client, &mut audit, &mut b, &dg);
+    robind::sign_in::end_on_panic();
     // Not before: startup may wait for a Keychain prompt.
     robind::watchdog::start(robind::watchdog::EVERY, robind::watchdog::MISSED, robind::watchdog::exit);
     loop {
@@ -3027,7 +3047,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     _ if b.forget_card.as_ref().is_some_and(|f| f.0 == id) => {
                                         let (_, name, names) = b.forget_card.take().unwrap_or_default();
                                         let mut outs = vec![];
-                                        if ok && (b.contacts.is_some() || b.history.is_some()) {
+                                        if ok {
                                             let (done, o) = b.forget_people(now, &names);
                                             outs.extend(o);
                                             let text = if done { format!("Forgot {name}.") } else { format!("Robin couldn\u{2019}t remove everything about {name}. Say it again to retry.") };
@@ -3113,7 +3133,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 outs
                             }
                             Incoming::RuleCheck { id, text } => {
-                                let mut r = rules::check(&text);
+                                let mut r = rules::check(&text, b.hands.apps());
                                 r.words.iter_mut().chain(&mut r.app).for_each(settings::cut);
                                 vec![Out::Send(Outgoing::RuleChecked { id, words: r.words, app: r.app })]
                             }

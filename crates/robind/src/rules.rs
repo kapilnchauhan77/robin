@@ -5,6 +5,7 @@
 //! (mtime polling every 2 s, no extra dependencies). `Never` and `Ask first` lines tighten the safety
 //! policy through [`Rules::tightens`]. Nothing here creates either file. A missing file is an empty rule set.
 //! [`Live`] also reads settings.json and mcp.json (settings.rs). Nothing here logs the content of a file.
+use crate::apps::AppIndex;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -129,22 +130,40 @@ impl Rule {
             Some((what, app)) => (what, Some(app.to_string())),
             None => (line, None),
         };
-        let words = raw_words(what).into_iter().filter(|w| w.len() > 1 && !STOP.contains(&w.as_str())).collect();
-        Rule { text: line.to_string(), words, app }
+        Rule { text: line.to_string(), words: keywords(what), app }
     }
 
-    /// A line matches an action description when every keyword of the line is in the description, and the front app is
-    /// the line's own when it names one.
-    fn matches(&self, desc_words: &HashSet<String>, front_app: &str) -> bool {
-        self.app.as_ref().is_none_or(|a| a.to_lowercase() == front_app.trim().to_lowercase())
-            && !self.words.is_empty()
-            && self.words.iter().all(|w| desc_words.contains(&stem(w)))
+    /// A line matches an action description when every keyword of the line is in the description. A line for one app
+    /// also needs that app among `apps`, the ones the action concerns: "" is one Robin does not know, which may be it.
+    ///
+    /// A name in backticks that is no installed app is most likely a folder, a channel or a typo ("delete files in
+    /// `Downloads`"). Such a line also matches by all its words, as one without backticks does, so it never stops
+    /// counting in silence.
+    fn matches(&self, desc_words: &HashSet<String>, apps: &[String], installed: &AppIndex) -> bool {
+        let all = |words: &[String]| !words.is_empty() && words.iter().all(|w| desc_words.contains(&stem(w)));
+        let Some(app) = &self.app else { return all(&self.words) };
+        let concerned = apps.iter().map(|a| a.trim()).any(|a| a.is_empty() || a.to_lowercase() == app.to_lowercase());
+        concerned && all(&self.words) || !installed.has(app) && all(&keywords(&self.text))
+    }
+
+    /// The line as the settings window shows it: without an app when the name is none Robin knows, and then with every
+    /// word that has to match.
+    pub fn shown(&self, installed: &AppIndex) -> Rule {
+        match &self.app {
+            Some(app) if !installed.has(app) => Rule { text: self.text.clone(), words: keywords(&self.text), app: None },
+            _ => self.clone(),
+        }
     }
 }
 
+/// The words of a line that take part in a match, as the user wrote them.
+fn keywords(line: &str) -> Vec<String> {
+    raw_words(line).into_iter().filter(|w| w.len() > 1 && !STOP.contains(&w.as_str())).collect()
+}
+
 /// What robind makes of one rule line, read as rules.md itself is.
-pub fn check(line: &str) -> Rule {
-    Rules::parse(&format!("## Never\n- {line}")).never.into_iter().next().unwrap_or_default()
+pub fn check(line: &str, installed: &AppIndex) -> Rule {
+    Rules::parse(&format!("## Never\n- {line}")).never.first().map(|r| r.shown(installed)).unwrap_or_default()
 }
 
 impl Rules {
@@ -219,17 +238,16 @@ impl Rules {
         (!parts.is_empty()).then(|| format!("I can\u{2019}t follow {} in rules.md.", parts.join(" and ")))
     }
 
-    /// The tightest verdict the user's rules give on a described action ("send an email to Dana") in `front_app`.
-    /// `None` means the rules say nothing, so the normal risk policy applies. This only tightens.
-    pub fn tightens(&self, action_desc: &str, front_app: &str) -> Option<Decision> {
+    /// The tightest verdict the user's rules give on a described action ("send an email to Dana") that concerns `apps`:
+    /// the front app and the one it acts on. `None` means the rules say nothing, so the normal risk policy applies.
+    /// This only tightens.
+    pub fn tightens(&self, action_desc: &str, apps: &[String], installed: &AppIndex) -> Option<Decision> {
         let dw: HashSet<String> = words(action_desc).into_iter().collect();
-        if self.never.iter().any(|l| l.matches(&dw, front_app)) {
+        let any = |lines: &[Rule]| lines.iter().any(|l| l.matches(&dw, apps, installed));
+        if any(&self.never) {
             return Some(Decision::Refuse);
         }
-        if self.ask_first.iter().any(|l| l.matches(&dw, front_app)) {
-            return Some(Decision::Ask);
-        }
-        None
+        any(&self.ask_first).then_some(Decision::Ask)
     }
 
     /// App names are compared case-insensitively. Used to extend the capture denylist.
@@ -472,7 +490,9 @@ impl<T: Send + Sync + 'static> Live<T> {
         };
         match read {
             Ok((value, rev)) => {
-                let same = last.1.in_use != InUse::None && last.1.rev == rev;
+                // A file that could not be used and is as before again counts as new: what was changed meanwhile without
+                // it ("Robin, quiet") gives way to it.
+                let same = last.1.state == FileStatus::Ok && last.1.rev == rev;
                 *last = (stamp, FileState { state: FileStatus::Ok, in_use: InUse::File, rev });
                 if !same {
                     *self.cur.write().unwrap() = Arc::new(value);
@@ -537,11 +557,21 @@ pub fn watch_me(path: &Path) -> Arc<Live<Me>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::apps::AppEntry;
 
     const SAMPLE: &str = "# Rules\n\n<!-- comment\nspanning lines -->\n## Never\n- send money\n- delete files outside Downloads\n\n## Ask first\n* email anyone\n1. post on Slack\n\n## Allowed\n- open apps\n\n## Quiet hours\n- 22:00-07:00\n- 1pm to 2:30pm\n\n## Ignore apps\n- 1Password\n- `Keychain Access`\n\n## When\n- when a meeting starts, open the notes doc\n- app opened Zoom -> mute Slack\n- at 09:00: open Mail\n";
 
     fn texts(rules: &[Rule]) -> Vec<&str> {
         rules.iter().map(|r| r.text.as_str()).collect()
+    }
+
+    fn installed() -> AppIndex {
+        AppIndex::from_entries(["Mail", "Messages", "Slack"].map(|n| AppEntry::new(format!("/Applications/{n}.app").into(), None)).into())
+    }
+
+    /// What the rules say about an action in `front_app`.
+    fn verdict(r: &Rules, action_desc: &str, front_app: &str) -> Option<Decision> {
+        r.tightens(action_desc, &[front_app.into()], &installed())
     }
 
     #[test]
@@ -573,42 +603,42 @@ mod tests {
     #[test]
     fn tightens_refuse_beats_ask() {
         let r = Rules::parse(SAMPLE);
-        assert_eq!(r.tightens("Send money to Dana", ""), Some(Decision::Refuse));
+        assert_eq!(verdict(&r, "Send money to Dana", ""), Some(Decision::Refuse));
         // "anyone" is a stop word, so the line asks first before any email.
-        assert_eq!(r.tightens("send an email to Dana", ""), Some(Decision::Ask));
-        assert_eq!(r.tightens("email", ""), Some(Decision::Ask));
-        assert_eq!(r.tightens("open Calculator", ""), None);
-        assert_eq!(r.tightens("Post this on Slack", ""), Some(Decision::Ask));
-        assert_eq!(r.tightens("delete the files outside Downloads", ""), Some(Decision::Refuse));
-        assert_eq!(r.tightens("delete files in Downloads", ""), None);
+        assert_eq!(verdict(&r, "send an email to Dana", ""), Some(Decision::Ask));
+        assert_eq!(verdict(&r, "email", ""), Some(Decision::Ask));
+        assert_eq!(verdict(&r, "open Calculator", ""), None);
+        assert_eq!(verdict(&r, "Post this on Slack", ""), Some(Decision::Ask));
+        assert_eq!(verdict(&r, "delete the files outside Downloads", ""), Some(Decision::Refuse));
+        assert_eq!(verdict(&r, "delete files in Downloads", ""), None);
         let both = Rules::parse("## Never\n- email boss\n## Ask first\n- email\n");
-        assert_eq!(both.tightens("email boss", ""), Some(Decision::Refuse));
-        assert_eq!(both.tightens("email Dana", ""), Some(Decision::Ask));
+        assert_eq!(verdict(&both, "email boss", ""), Some(Decision::Refuse));
+        assert_eq!(verdict(&both, "email Dana", ""), Some(Decision::Ask));
     }
 
     #[test]
     fn plural_and_empty_lines() {
         let r = Rules::parse("## Never\n- delete emails\n- the\n");
-        assert_eq!(r.tightens("delete an email", ""), Some(Decision::Refuse));
+        assert_eq!(verdict(&r, "delete an email", ""), Some(Decision::Refuse));
         // A line of only stop words never matches everything.
-        assert_eq!(r.tightens("anything at all", ""), None);
+        assert_eq!(verdict(&r, "anything at all", ""), None);
     }
 
     #[test]
     fn stems_and_synonyms_fail_safe() {
         let r = Rules::parse("## Ask first\n- Ask first before reading my mail\n## Never\n- paying anyone\n- deleting messages\n");
-        assert_eq!(r.tightens("mail.unread", ""), Some(Decision::Ask));
-        assert_eq!(r.tightens("read unread email", ""), Some(Decision::Ask));
-        assert_eq!(r.tightens("purchase a ticket", ""), Some(Decision::Refuse));
-        assert_eq!(r.tightens("buy shoes", ""), Some(Decision::Refuse));
-        assert_eq!(r.tightens("remove the email", ""), Some(Decision::Refuse));
-        assert_eq!(r.tightens("trash message", ""), Some(Decision::Refuse));
-        assert_eq!(r.tightens("I deleted a message", ""), Some(Decision::Refuse));
+        assert_eq!(verdict(&r, "mail.unread", ""), Some(Decision::Ask));
+        assert_eq!(verdict(&r, "read unread email", ""), Some(Decision::Ask));
+        assert_eq!(verdict(&r, "purchase a ticket", ""), Some(Decision::Refuse));
+        assert_eq!(verdict(&r, "buy shoes", ""), Some(Decision::Refuse));
+        assert_eq!(verdict(&r, "remove the email", ""), Some(Decision::Refuse));
+        assert_eq!(verdict(&r, "trash message", ""), Some(Decision::Refuse));
+        assert_eq!(verdict(&r, "I deleted a message", ""), Some(Decision::Refuse));
         let s = Rules::parse("## Ask first\n- sending email\n");
-        assert_eq!(s.tightens("send_message to Dana", ""), Some(Decision::Ask));
-        assert_eq!(s.tightens("sent an email", ""), Some(Decision::Ask));
-        assert_eq!(s.tightens("open Calendar", ""), None);
-        assert_eq!(s.tightens("read the news", ""), None);
+        assert_eq!(verdict(&s, "send_message to Dana", ""), Some(Decision::Ask));
+        assert_eq!(verdict(&s, "sent an email", ""), Some(Decision::Ask));
+        assert_eq!(verdict(&s, "open Calendar", ""), None);
+        assert_eq!(verdict(&s, "read the news", ""), None);
     }
 
     #[test]
@@ -723,7 +753,7 @@ mod tests {
         assert_eq!(texts(&live.get().never), ["buy things"]);
 
         std::fs::write(&p, "## Never\n- buy things\n").unwrap();
-        assert!(!live.poll_now(), "the same text again changes nothing");
+        assert!(live.poll_now(), "the file counts again, also with the same text");
         assert_eq!(live.state(), good);
 
         std::fs::remove_file(&p).unwrap();
@@ -790,18 +820,31 @@ mod tests {
     fn a_line_can_be_for_one_app() {
         let r = Rules::parse("## Never\n- send in `Mail`\n## Ask first\n- post in `Slack`\n- write in the log\n");
         assert_eq!(r.never[0], Rule { text: "send in `Mail`".into(), words: vec!["send".into()], app: Some("Mail".into()) });
-        assert_eq!(r.tightens("press Send Mail", "mail"), Some(Decision::Refuse), "the app's name in any letter case");
-        assert_eq!(r.tightens("press Send Messages", "Messages"), None, "Mail and Messages share a stem");
-        assert_eq!(r.tightens("press Send", ""), None);
-        assert_eq!(r.tightens("press Post", "Slack"), Some(Decision::Ask));
-        assert_eq!(r.tightens("press Post", "Safari"), None);
-        assert_eq!(r.tightens("write log", "Safari"), Some(Decision::Ask), "no backticks: a line for every app");
+        assert_eq!(verdict(&r, "press Send Mail", "mail"), Some(Decision::Refuse), "the app's name in any letter case");
+        assert_eq!(verdict(&r, "press Send Messages", "Messages"), None, "Mail and Messages share a stem");
+        assert_eq!(verdict(&r, "press Send", ""), Some(Decision::Refuse), "it may be Mail that is in front");
+        assert_eq!(verdict(&r, "press Post", "Slack"), Some(Decision::Ask));
+        assert_eq!(verdict(&r, "press Post", "Safari"), None);
+        assert_eq!(verdict(&r, "write log", "Safari"), Some(Decision::Ask), "no backticks: a line for every app");
+        let both = |a: &str, b: &str| r.tightens("send", &[a.into(), b.into()], &installed());
+        assert_eq!((both("Safari", "Mail"), both("Safari", "Messages")), (Some(Decision::Refuse), None), "the app acted on counts as the front app does");
+    }
+
+    #[test]
+    fn a_name_in_backticks_that_is_no_app_counts_as_words() {
+        let r = Rules::parse("## Never\n- delete files in `Downloads`\n- post in `Sketchpad`\n");
+        assert_eq!(verdict(&r, "delete files ~/Downloads/a.txt", "Finder"), Some(Decision::Refuse));
+        assert_eq!(verdict(&r, "delete files ~/Desktop/a.txt", "Finder"), None);
+        assert_eq!(verdict(&r, "press Post", "Sketchpad"), Some(Decision::Refuse), "an app in front that is not in the usual folders");
     }
 
     #[test]
     fn the_words_that_count_are_shown_as_the_user_wrote_them() {
+        let check = |line: &str| check(line, &installed());
         assert_eq!(check("Email all the Messages in `Mail`"), Rule { text: "Email all the Messages in `Mail`".into(), words: vec!["email".into(), "messages".into()], app: Some("Mail".into()) });
         assert_eq!(check("send in Mail"), Rule { text: "send in Mail".into(), words: vec!["send".into(), "mail".into()], app: None });
+        let folder = "delete files in `Downloads`";
+        assert_eq!(check(folder), Rule { text: folder.into(), words: vec!["delete".into(), "files".into(), "downloads".into()], app: None }, "no app");
         assert_eq!(check("a the of").words, Vec::<String>::new(), "it can never match");
         assert!(check("  ").words.is_empty());
     }

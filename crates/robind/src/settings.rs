@@ -2,6 +2,7 @@
 //!
 //! Only the app writes the file. robind reads it through [`Live`](crate::rules::Live) and never logs a value of it: key
 //! names, state codes and counts only.
+use crate::apps::AppIndex;
 use crate::brain::codex_selected;
 use crate::mcp::ServerRun;
 use crate::rules::{FileState, FileStatus, Format, Me, Quiet, Rule, Rules, ME_CAP_BYTES};
@@ -271,11 +272,12 @@ pub struct RulesState {
 }
 
 impl RulesState {
-    pub fn new(file: FileState, r: &Rules, quiet_now: bool) -> RulesState {
+    pub fn new(file: FileState, r: &Rules, installed: &AppIndex, quiet_now: bool) -> RulesState {
+        let shown = |lines: &[Rule]| lines.iter().map(|l| l.shown(installed)).collect();
         RulesState {
             file,
-            never: r.never.clone(),
-            ask_first: r.ask_first.clone(),
+            never: shown(&r.never),
+            ask_first: shown(&r.ask_first),
             ignore_apps: r.ignore_apps.clone(),
             quiet: r.quiet.clone(),
             quiet_now,
@@ -543,6 +545,7 @@ mod tests {
     /// The state of the contract's example.
     fn example() -> State {
         let rules = Rules::parse("## Never\n- send in `Mail`\n- send money\n## Ask first\n- post on Slack\n## Quiet hours\n- 22:00-07:00\n## Ignore apps\n- Passwords\n- Bankly\n## When\n- when a meeting starts, open the notes doc\n");
+        let installed = AppIndex::from_entries(vec![crate::apps::AppEntry::new("/System/Applications/Mail.app".into(), None)]);
         let server = |name: &str, state, tools| Server { name: name.into(), state, tools };
         State {
             v: 1,
@@ -553,7 +556,7 @@ mod tests {
             lessons_silent: false,
             ai: AiStates::new(AiStatus::Limit, AiStatus::Ready, &["codex", "claude"]),
             connectors: Connectors::new(FileStatus::Ok, 1, vec![server("calendar", ServerState::Ok, 6), server("tickets", ServerState::Failed, 0), server("wiki", ServerState::NotStarted, 0)]),
-            rules: RulesState::new(file("8899aabbccddeeff"), &rules, false),
+            rules: RulesState::new(file("8899aabbccddeeff"), &rules, &installed, false),
             me: MeState::new(FileState::default(), &Me::parse("")),
             work: Work { busy: false, jobs: vec![JobState { label: "Code map of robin".into(), started_ms: 1_766_500_000_000, eta_ms: 1_766_500_240_000 }] },
             people: People { state: PeopleStatus::On, count: 38 },
@@ -570,7 +573,7 @@ mod tests {
     #[test]
     fn a_state_too_large_for_a_frame_loses_list_entries_not_the_connection() {
         let mut s = example();
-        s.rules.never = (0..500).map(|_| crate::rules::check(&"\u{1}é".repeat(300))).collect();
+        s.rules.never = (0..500).map(|_| crate::rules::check(&"\u{1}é".repeat(300), &AppIndex::from_entries(vec![]))).collect();
         s.rules.ignore_apps = vec!["é".repeat(300); 500];
         let all = s.clone().fit(usize::MAX);
         assert_eq!((all.rules.never.len(), all.rules.ignore_apps.len()), (200, 200));

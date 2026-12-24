@@ -153,7 +153,7 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     fs::rename(&tmp, path)
 }
 
-/// Before a name in `forgotten.json` that is only a chat's: the history graph keeps what it has by that name.
+/// Before a name in `forgotten.json` that is a chat's: of the history graph only a person with exactly that name goes.
 pub const CHAT_ONLY: &str = "chat:";
 
 /// The forgotten names (normalised). A missing file is none; a damaged one is an error, never an empty list, so no
@@ -422,15 +422,16 @@ fn forget_keys(e: &Entity) -> Vec<String> {
 
 /// Removes every entity whose name, multi-word alias or e-mail address is forgotten, every Person named only by the first word of
 /// a forgotten full name ("Nikhil" for Nikhil Sen), every meeting, event or topic whose name has a forgotten full name or
-/// address in it, and the relations that touch them. What stays loses the properties, aliases and sources that name one.
+/// address in it, and the relations that touch them. A name with [`CHAT_ONLY`] removes only the Person of exactly that name. What stays loses the properties, aliases and sources that name one.
 /// Returns how many entities went.
 pub fn apply_forgotten(g: &mut Graph, forgotten: &[String]) -> usize {
     let firsts: HashSet<&str> = forgotten.iter().filter(|f| f.split_whitespace().count() >= 2).filter_map(|f| f.split_whitespace().next()).collect();
     let named = |e: &Entity| matches!(e.kind.as_str(), "Meeting" | "Event" | "Topic") && mentions(&e.name, forgotten);
+    let chat = |e: &Entity| e.kind == "Person" && forgotten.contains(&format!("{CHAT_ONLY}{}", normalize(&e.name)));
     let gone: HashSet<String> = g
         .entities
         .iter()
-        .filter(|e| named(e) || forget_keys(e).iter().any(|k| forgotten.contains(k)) || (e.kind == "Person" && firsts.contains(normalize(&e.name).as_str())))
+        .filter(|e| named(e) || chat(e) || forget_keys(e).iter().any(|k| forgotten.contains(k)) || (e.kind == "Person" && firsts.contains(normalize(&e.name).as_str())))
         .map(|e| e.id.clone())
         .collect();
     g.entities.retain(|e| !gone.contains(&e.id));
@@ -1083,7 +1084,7 @@ pub fn forget_names(h: Option<&History>, c: &Contacts, name: &str) -> Result<Vec
     }
     let exact = normalize(name);
     let found = h.and_then(|h| h.find(name).map(|i| &h.graph.entities[i]));
-    if found.is_none_or(|e| e.kind == "Person" && normalize(&e.name) == exact) {
+    if found.is_some_and(|e| e.kind == "Person" && normalize(&e.name) == exact) {
         if let Ok((_, names, _)) = forget_ask(h, Some(c), name) {
             return Ok(names);
         }
@@ -1091,9 +1092,9 @@ pub fn forget_names(h: Option<&History>, c: &Contacts, name: &str) -> Result<Vec
     if c.stored(std::slice::from_ref(&exact)).is_none() {
         return Err("not_found");
     }
-    // A project, an organisation or someone's other name stays in the graph.
-    let shared = h.is_some_and(|h| h.graph.entities.iter().any(|e| forget_keys(e).contains(&exact)));
-    Ok(vec![if shared { format!("{CHAT_ONLY}{exact}") } else { exact }])
+    // Everyone and everything else stays in the graph: a project or someone's other name, and "Asha" when the chat is
+    // "Asha, Kunal".
+    Ok(vec![format!("{CHAT_ONLY}{exact}")])
 }
 
 /// "Forget X" before its click-only card: the name it shows, every name to forget (normalised) and the card's text. Err
@@ -1509,7 +1510,7 @@ mod tests {
             c.record(0.0, &chat("Nikhil", "WhatsApp")).unwrap();
             assert_eq!(forget_ask(Some(&h), Some(&c), "Nikhil").unwrap_err(), which);
             // Picked in the list of names it is that chat, and nobody of the graph.
-            assert_eq!(forget_names(Some(&h), &c, "Nikhil"), Ok(vec!["nikhil".into()]));
+            assert_eq!(forget_names(Some(&h), &c, "Nikhil"), Ok(vec!["chat:nikhil".into()]));
             assert!(answer(&h, None, "Stripe").0.starts_with("Stripe Inc (Organisation)"));
         }
         // Forgetting one of them leaves the other, now and at the next refresh.
@@ -1555,7 +1556,8 @@ mod tests {
         g.entities[1].aliases = vec!["Nik Sen".into()];
         g.entities[3].aliases = vec!["Swift Audit Tool".into()];
         g.entities.push(ent("m", "Meeting", "Plan with Nikhil Sen", "obsidian/x.md"));
-        for name in ["Nikhil", "Nik Sen", "SwiftAudit", "Swift Audit Tool", "Norvex"] {
+        g.entities.push(ent("n", "Meeting", "Lunch with Jo Rao", "obsidian/x.md"));
+        for name in ["Nikhil", "Nik Sen", "SwiftAudit", "Swift Audit Tool", "Norvex", "Jo, Kunal", "Jo Rao"] {
             let (d, mut h) = hist(&g);
             let mut c = Contacts::open(d.path().join("h"));
             c.record(0.0, &chat(name, "WhatsApp")).unwrap();
@@ -1568,7 +1570,11 @@ mod tests {
             c.record(172_800_000.0, &chat(name, "WhatsApp")).unwrap();
             assert_eq!(c.names(), ["Asha"], "{name}");
             let mut again = g.clone();
-            assert_eq!(apply_forgotten(&mut again, &read_forgotten(&d.path().join("h")).unwrap()), 0, "{name}");
+            let forgotten = read_forgotten(&d.path().join("h")).unwrap();
+            assert_eq!(apply_forgotten(&mut again, &forgotten), 0, "{name}");
+            // Someone of exactly that name in a later note is not learned.
+            again.entities.push(ent("z", "Person", name, "obsidian/y.md"));
+            assert_eq!(apply_forgotten(&mut again, &forgotten), 1, "{name}");
             assert_eq!(History::open(d.path().join("h")).len(), g.entities.len(), "{name}");
         }
         // Their own full name is them, with everything that names them.

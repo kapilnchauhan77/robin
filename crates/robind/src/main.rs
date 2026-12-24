@@ -123,6 +123,8 @@ enum Ev {
     AgentNoWindow(Option<i32>, String),
     /// `robin-history refresh` ended: its exit code and when it started.
     HistoryDone(Option<i32>, f64),
+    /// News that nobody asked for: its card, and what is said with it.
+    News(Vec<Outgoing>),
     /// `graph.json` read and parsed on a worker thread (None: unreadable, the loaded graph stays).
     HistoryLoaded(Option<history::Loaded>),
     /// Explain tours (docs/TEACH.md section 9): the code to explain, found off the loop.
@@ -291,6 +293,8 @@ struct Brains {
     speech: robind::engine::Speech,
     /// What is on screen, so a job's start card does not replace it.
     screen: jobs::Screen,
+    /// What waits for the screen ([`Brains::when_free`]).
+    later: std::collections::VecDeque<Ev>,
     next_job: u64,
     /// Explain tours: the glance that finds the project in front (its id and deadline), the "which project?" card,
     /// the user's project folders. `eval`: no tours that need code, no jobs.
@@ -707,9 +711,45 @@ impl Brains {
         }
     }
 
-    /// A busy Robin or another unasked card: `me` must not show its card now.
+    /// A busy Robin, another unasked card, or an answer or ink that is still on screen: `me` must not show its card now.
+    /// A demo's Run card counts the time of the answer itself ([`Guides::hold`]).
     fn held_back(&self, me: Unasked) -> bool {
+        self.taken(me) || (me != Unasked::Guide && !self.screen.free(now_ms()))
+    }
+
+    /// As [`Brains::held_back`], without the answer on screen.
+    fn taken(&self, me: Unasked) -> bool {
         self.busy() || self.cards_up().besides(me)
+    }
+
+    /// Something is on screen, or an answer is on its way there.
+    fn reading(&self, now: f64) -> bool {
+        self.look.busy() || !self.screen.free(now)
+    }
+
+    /// A card that nobody asked for never takes the place of what is on screen: `ev`, which would show one, waits here
+    /// until the screen is free. The loop then sends it again, one at a time, so each comes once.
+    fn when_free(&mut self, now: f64, ev: Ev) -> Option<Ev> {
+        let unasked = match &ev {
+            Ev::News(_) | Ev::AmbientAnswer(_, Ok(_)) => true,
+            Ev::MonitorChecked(id, Ok(_)) => !self.monitor.asked_for(*id),
+            _ => false,
+        };
+        if unasked && self.reading(now) {
+            self.later.push_back(ev);
+            return None;
+        }
+        Some(ev)
+    }
+
+    /// Sends the cards among `outs` once the screen is free, with what is said. The rest is for now.
+    fn news(&self, outs: Vec<Out>) -> Vec<Out> {
+        let (cards, rest): (Vec<Out>, Vec<Out>) = outs.into_iter().partition(|o| matches!(o, Out::Send(Outgoing::Card { .. } | Outgoing::Speak { .. })));
+        let cards: Vec<Outgoing> = cards.into_iter().filter_map(|o| if let Out::Send(m) = o { Some(m) } else { None }).collect();
+        if !cards.is_empty() {
+            let _ = self.ev_tx.send(Ev::News(cards));
+        }
+        rest
     }
 
     /// When `graph.json` changed (a refresh replaced it), reads and parses it on a worker thread: the result comes back
@@ -835,7 +875,7 @@ impl Brains {
         let s = (now / 1000.0) as i64;
         notify::Gate {
             busy: self.busy(),
-            card_up: self.cards_up().besides(Unasked::Notify),
+            card_up: self.cards_up().besides(Unasked::Notify) || !self.screen.free(now),
             quiet: proactive::in_quiet_hours(&self.rules.get(), s, proactive::local_offset_secs(s)),
         }
     }
@@ -1711,7 +1751,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         contacts: Contacts::start(applied.remember_people.value, names_dir.clone()), names_dir, stored_count: 0, names_dirty: true, forget_card: None,
         history: History::start(home_run, history::default_dir()), history_job: None,
         agent_runs: Vec::new(),
-        jobs: Jobs::new(Some(jobs::history_path(&home_dir()))), job_runs: Vec::new(), recent: codemap::Recent::default(), speech: Default::default(), screen: Default::default(), next_job: 0,
+        jobs: Jobs::new(Some(jobs::history_path(&home_dir()))), job_runs: Vec::new(), recent: codemap::Recent::default(), speech: Default::default(), screen: Default::default(), later: Default::default(), next_job: 0,
         explain_glance: None, explain_card: None, folders: vec![], eval: eval_mode,
         voice_on: applied.speak_answers.value, settings: settings_live, brain: applied.brain.value, applied, connectors_rev: connectors.state().rev, connectors,
         codex_check: Checked::default(), claude_check: Checked::default(), sign_in: None, activity, watch: Watch::default(),
@@ -2544,7 +2584,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         spawn_jobs(&mut b, &ev_tx);
         if client.is_some() && Brain::current().codex().is_some_and(|c| c.take_auth_split()) {
             let text = "Robin\u{2019}s ChatGPT sign-in is out of sync. Run codex login, then ask again.";
-            flush(vec![Out::Send(robind::ipc::Outgoing::Card { text: text.into(), ttl_ms: 15_000, error: true })], &client, &mut audit, &mut b, &dg);
+            b.news(vec![Out::Send(robind::ipc::Outgoing::Card { text: text.into(), ttl_ms: 15_000, error: true })]);
+        }
+        if client.is_some() && !b.reading(now_ms()) {
+            if let Some(ev) = b.later.pop_front() {
+                let _ = b.ev_tx.send(ev);
+            }
         }
         // A task, question or demo started: the monitor's card goes, so its "Show me" cannot replace that work.
         let busy = b.busy();
@@ -2595,7 +2640,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let alone_at = alone_since.map(|t| t + ALONE_EXIT_MS);
         let strong_idle = b.strong.as_ref().and_then(Pool::idle_deadline);
         let offers_at = b.mem.as_ref().and(b.offers.next_deadline());
-        let deadline = [b.watch_deadline(), engine.next_deadline(), split.deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at, offers_at, b.inbox.next_deadline(), b.ambient.next_deadline(), b.monitor.next_deadline(), b.notify.next_deadline(), b.guide.next_deadline(), b.teach.next_deadline(), b.agents.next_deadline(now_ms()), b.jobs.next_deadline(), b.explain_glance.as_ref().map(|g| g.1)]
+        let deadline = [b.watch_deadline(), engine.next_deadline(), split.deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at, offers_at, b.inbox.next_deadline(), b.ambient.next_deadline(), b.monitor.next_deadline(), b.notify.next_deadline(), b.guide.next_deadline(), b.teach.next_deadline(), b.agents.next_deadline(now_ms()), b.jobs.next_deadline(), b.screen.frees_at(now_ms()), b.explain_glance.as_ref().map(|g| g.1)]
             .into_iter()
             .flatten()
             .reduce(f64::min);
@@ -2687,7 +2732,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             ev = ev_rx.recv() => {
                 let Some(ev) = ev else { break };
+                let Some(ev) = b.when_free(now_ms(), ev) else { continue };
                 match ev {
+                    Ev::News(cards) => flush(cards.into_iter().map(Out::Send).collect(), &client, &mut audit, &mut b, &dg),
                     Ev::Connected { id, tx, reader, writer } => {
                         if let Some(old) = client.take() {
                             eprintln!("robind: connection {} replaced by {id}", old.id);
@@ -2888,8 +2935,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 None => {
                                     if let Some(text) = h.load_failed(client.is_some()) {
-                                        let card = Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: true });
-                                        flush(vec![card], &client, &mut audit, &mut b, &dg);
+                                        let _ = b.ev_tx.send(Ev::News(vec![robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: true }]));
                                     }
                                 }
                             }
@@ -2916,6 +2962,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             Out::Audit(serde_json::json!({"t": now, "kind": "history", "event": "refresh_done", "counts": counts, "ms": (now - t0).round(), "ok": done == history_build::Done::Ok})),
                             Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: done == history_build::Done::Failed }),
                         ];
+                        let outs = b.news(outs);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                     Ev::AgentEventLive(e, live) => {
@@ -2936,10 +2983,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         b.agent_runs.retain(|(j, _)| *j != id);
                         let busy = b.busy();
                         let r = b.jobs.finish(now_ms(), &id, res.is_ok(), None, busy);
-                        let mut outs = b.jobs_outs(r);
+                        let outs = b.jobs_outs(r);
+                        // First, as it takes the job's start card down: the result can then show at once.
+                        flush(outs, &client, &mut audit, &mut b, &dg);
                         let g = b.agents_gate(now_ms());
                         let r = b.agents.on_job_done(now_ms(), &id, res, g);
-                        outs.extend(b.agents_outs(r));
+                        let outs = b.agents_outs(r);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                     Ev::AgentNoWindow(pid, cwd) => {
@@ -2974,7 +3023,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         // Nor over the user's own drawing: the tour would take every word said to it.
                         let busy = b.busy() || dg.active.load(std::sync::atomic::Ordering::SeqCst);
                         let r = b.jobs.finish(now_ms(), &id, why.is_none(), why.as_deref(), busy);
-                        let outs = b.jobs_outs(r);
+                        let mut outs = b.jobs_outs(r);
+                        if why.is_some() {
+                            outs = b.news(outs);
+                        }
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                     Ev::NotifyDecided(id, res) => {
@@ -3074,7 +3126,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     let _ = m.record_event(s, "app", &name, &memory::detail_hash(bundle_id.as_deref().unwrap_or("")));
                                     let busy = b.held_back(Unasked::Suggestion);
                                     let trig = Trigger { kind: TriggerKind::AppOpened, name, t: s };
-                                    if opened {
+                                    if opened && busy && !b.taken(Unasked::Suggestion) && !b.offers.showing() {
+                                        b.offers.wait(&trig, m);
+                                    } else if opened {
                                         outs.extend(b.offers.on_trigger(now, &trig, &b.rules.get(), m, busy));
                                     }
                                 }

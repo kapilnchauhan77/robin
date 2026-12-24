@@ -364,6 +364,33 @@ fn what_did_i_miss_says_when_notification_summaries_are_off() {
     }
 }
 
+/// The next plain card's text, and when it came.
+fn card(s: &mut UnixStream, ms: u64) -> Option<(String, Instant)> {
+    next(s, "card", ms).map(|m| (m["text"].as_str().unwrap().to_string(), Instant::now()))
+}
+
+/// "A shopping list." is on screen for 8 s.
+const ANSWER_UP: Duration = Duration::from_millis(7500);
+
+#[test]
+fn a_card_nobody_asked_for_waits_until_the_answer_has_gone() {
+    let dir = temp_dir();
+    let child = robind(&dir).env("FAKE_SAY", "A shopping list.").spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    answer(&mut s, 1);
+    let shown = Instant::now();
+    std::fs::create_dir_all(d.dir.join("Robin")).unwrap();
+    std::fs::write(d.dir.join("Robin/rules.md"), "## Quiet hours\n- when I sleep\n").unwrap();
+    // The rules are read within 2 s. A message then wakes the daemon, which still waits, and after it nothing does.
+    std::thread::sleep(Duration::from_secs(3));
+    send(&mut s, serde_json::json!({"type":"settings_reload","id":2}));
+    let (text, at) = card(&mut s, 20_000).expect("it comes later");
+    assert_eq!(text, "I can\u{2019}t follow 1 line under Quiet hours in rules.md.");
+    assert!(at - shown > ANSWER_UP, "{:?}", at - shown);
+    assert_eq!(card(&mut s, 3000), None, "once");
+}
+
 #[test]
 fn a_paused_task_still_says_so_after_another_command() {
     let (_d, mut s, _) = start();
@@ -684,6 +711,31 @@ fn a_sign_in_in_terminal_counts_when_the_window_opens_for_the_first_time() {
     sign_in_in_terminal(&d.dir);
     send(&mut s, serde_json::json!({"type":"settings_watch","id":1,"on":true}));
     state_when(&mut s, "Codex is ready", |m| codex_is(m, "ready"));
+}
+
+#[test]
+fn news_that_comes_while_an_answer_is_on_its_way_waits_until_it_was_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir();
+    for (name, text) in SPLIT {
+        std::fs::create_dir_all(dir.join(name).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    // Codex finds its sign-in out of sync only once the question is there. Claude answers instead.
+    let wait = "elif args == \"app-server\":\n    import time\n    while not os.path.exists(os.path.join(os.environ[\"HOME\"], \"asked\")):\n        time.sleep(0.02)\n";
+    std::fs::write(dir.join("codex"), CODEX_WITH_SERVER.replace("elif args == \"app-server\":\n", wait)).unwrap();
+    std::fs::set_permissions(dir.join("codex"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let child = robind(&dir).env("ROBIN_BRAIN", "codex").env_remove("CODEX_HOME").env("FAKE_SAY", "A shopping list.").env("FAKE_DELAY", "2").spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    ask(&mut s, 1, "Robin, what does this window say?");
+    std::fs::write(d.dir.join("asked"), "").unwrap();
+    let (text, shown) = card(&mut s, 30_000).expect("the answer first");
+    assert_eq!(text, "A shopping list.");
+    let (text, at) = card(&mut s, 20_000).expect("then the news");
+    assert_eq!(text, "Robin\u{2019}s ChatGPT sign-in is out of sync. Run codex login, then ask again.");
+    assert!(at - shown > ANSWER_UP, "{:?}", at - shown);
+    assert_eq!(card(&mut s, 3000), None, "once");
 }
 
 #[test]

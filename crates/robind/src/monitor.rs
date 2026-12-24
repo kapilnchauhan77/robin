@@ -330,6 +330,11 @@ impl Monitor {
         }
     }
 
+    /// The user asked for check `id` ("what next?").
+    pub fn asked_for(&self, id: u64) -> bool {
+        self.checking.as_ref().is_some_and(|c| c.id == id && c.asked)
+    }
+
     /// The front app changed. An ignored app drops the screen text and breaks the switching pattern.
     pub fn on_front_app(&mut self, now: f64, rules: &Rules, app: Option<&str>) {
         if !self.on {

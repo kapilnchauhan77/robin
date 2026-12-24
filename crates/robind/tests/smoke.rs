@@ -609,7 +609,7 @@ mod home {
         assert_eq!(done(s, 4), DONE);
         assert_eq!(names(s, 5).0, ["Ada Quill", "Mira Holt"]);
         let forgotten = std::fs::read_to_string(history.join("forgotten.json")).unwrap();
-        assert_eq!(forgotten, "[\"jonas berg\"]");
+        assert_eq!(forgotten, "[\"chat:jonas berg\"]");
         assert!(!std::fs::read_to_string(history.join("interactions.jsonl")).unwrap().contains("Jonas"));
 
         send(s, serde_json::json!({"type":"people_clear","id":6}));

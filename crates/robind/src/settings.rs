@@ -179,9 +179,10 @@ impl AiStatus {
         }
     }
 
-    /// A question can go to it, as far as robind knows.
+    /// The next question goes to it, as far as robind knows. Also after a failure that says nothing about the next one:
+    /// robind asks again.
     pub fn usable(self) -> bool {
-        matches!(self, AiStatus::Ready | AiStatus::Checking | AiStatus::Unknown)
+        matches!(self, AiStatus::Ready | AiStatus::Checking | AiStatus::Unknown | AiStatus::Failed | AiStatus::Offline)
     }
 }
 
@@ -202,20 +203,23 @@ pub enum Answering {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AiStates {
     pub answering: Answering,
+    /// The other AI answers when the picked one can't.
+    pub fallback: bool,
     pub codex: AiState,
     pub claude: AiState,
 }
 
 impl AiStates {
-    /// `order`: the AIs the running brain asks, first to last (`Brain::order`).
-    pub fn new(codex: AiStatus, claude: AiStatus, order: &[&str]) -> AiStates {
+    /// `order`: the AIs the running brain asks, first to last (`Brain::order`). `falls_back`: Claude is its second one
+    /// (`Brain::falls_back`).
+    pub fn new(codex: AiStatus, claude: AiStatus, order: &[&str], falls_back: bool) -> AiStates {
         let usable = |ai: &&&str| (if **ai == Ai::Codex.name() { codex } else { claude }).usable();
         let answering = match order.iter().find(usable) {
             Some(ai) if *ai == Ai::Codex.name() => Answering::Codex,
             Some(_) => Answering::Claude,
             None => Answering::None,
         };
-        AiStates { answering, codex: AiState { state: codex }, claude: AiState { state: claude } }
+        AiStates { answering, fallback: falls_back && claude.usable(), codex: AiState { state: codex }, claude: AiState { state: claude } }
     }
 }
 
@@ -259,11 +263,21 @@ impl Connectors {
     }
 }
 
+/// A line under `## Never` or `## Ask first`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RuleState {
+    #[serde(flatten)]
+    pub rule: Rule,
+    /// `text` is only the start of the line: the file has more.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RulesState {
     pub file: FileState,
-    pub never: Vec<Rule>,
-    pub ask_first: Vec<Rule>,
+    pub never: Vec<RuleState>,
+    pub ask_first: Vec<RuleState>,
     pub ignore_apps: Vec<String>,
     pub quiet: Vec<Quiet>,
     pub quiet_now: bool,
@@ -273,7 +287,7 @@ pub struct RulesState {
 
 impl RulesState {
     pub fn new(file: FileState, r: &Rules, installed: &AppIndex, quiet_now: bool) -> RulesState {
-        let shown = |lines: &[Rule]| lines.iter().map(|l| l.shown(installed)).collect();
+        let shown = |lines: &[Rule]| lines.iter().map(|l| RuleState { rule: l.shown(installed), cut: false }).collect();
         RulesState {
             file,
             never: shown(&r.never),
@@ -367,6 +381,8 @@ pub struct State {
     pub connectors: Connectors,
     pub rules: RulesState,
     pub me: MeState,
+    /// What a restart of robind would stop: "drawing", "task" and "job".
+    pub busy: Vec<&'static str>,
     pub work: Work,
     pub people: People,
     pub activity: Activity,
@@ -384,9 +400,11 @@ impl State {
     /// connection.
     pub fn fit(mut self, max: usize) -> State {
         for r in self.rules.never.iter_mut().chain(&mut self.rules.ask_first) {
-            cut(&mut r.text);
-            r.words.iter_mut().chain(&mut r.app).for_each(cut);
-            r.words.truncate(MAX_LIST);
+            r.cut = r.rule.text.chars().nth(MAX_CHARS).is_some();
+            cut(&mut r.rule.text);
+            let rule = &mut r.rule;
+            rule.words.iter_mut().chain(&mut rule.app).for_each(cut);
+            rule.words.truncate(MAX_LIST);
         }
         self.rules.ignore_apps.iter_mut().for_each(cut);
         self.rules.quiet.iter_mut().for_each(|q| cut(&mut q.text));
@@ -518,10 +536,24 @@ mod tests {
     fn the_first_usable_ai_of_the_running_brain_answers() {
         use AiStatus::*;
         let both = ["codex", "claude"];
-        assert_eq!(AiStates::new(Ready, Ready, &both).answering, Answering::Codex);
-        assert_eq!(AiStates::new(Ready, Checking, &["claude", "codex"]).answering, Answering::Claude);
-        assert_eq!(AiStates::new(Limit, Unknown, &both).answering, Answering::Claude);
-        assert_eq!(AiStates::new(Ready, NotInstalled, &["claude"]).answering, Answering::None, "a brain on Claude alone never asks Codex");
+        assert_eq!(AiStates::new(Ready, Ready, &both, true).answering, Answering::Codex);
+        assert_eq!(AiStates::new(Ready, Checking, &["claude", "codex"], true).answering, Answering::Claude);
+        assert_eq!(AiStates::new(Limit, Unknown, &both, true).answering, Answering::Claude);
+        assert_eq!(AiStates::new(Ready, NotInstalled, &["claude"], true).answering, Answering::None, "a brain on Claude alone never asks Codex");
+        for failed in [Failed, Offline] {
+            assert_eq!(AiStates::new(failed, NotInstalled, &both, true).answering, Answering::Codex, "{failed:?}: the next question goes to it again");
+        }
+    }
+
+    #[test]
+    fn the_other_ai_is_a_fallback_only_when_robind_would_use_it() {
+        use AiStatus::*;
+        let both = ["codex", "claude"];
+        assert!(AiStates::new(Ready, Ready, &both, true).fallback);
+        for claude in [NotInstalled, SignedOut, Limit] {
+            assert!(!AiStates::new(Ready, claude, &both, true).fallback, "{claude:?}");
+        }
+        assert!(!AiStates::new(Ready, Ready, &["claude"], false).fallback, "robind on Claude never asks Codex");
     }
 
     #[test]
@@ -554,10 +586,11 @@ mod tests {
             settings: read(json!({"brain": "codex", "ambient_help": "yes", "notification_summaries": true})),
             restart_needed: vec!["connectors"],
             lessons_silent: false,
-            ai: AiStates::new(AiStatus::Limit, AiStatus::Ready, &["codex", "claude"]),
+            ai: AiStates::new(AiStatus::Limit, AiStatus::Ready, &["codex", "claude"], true),
             connectors: Connectors::new(FileStatus::Ok, 1, vec![server("calendar", ServerState::Ok, 6), server("tickets", ServerState::Failed, 0), server("wiki", ServerState::NotStarted, 0)]),
             rules: RulesState::new(file("8899aabbccddeeff"), &rules, &installed, false),
             me: MeState::new(FileState::default(), &Me::parse("")),
+            busy: vec!["drawing", "job"],
             work: Work { busy: false, jobs: vec![JobState { label: "Code map of robin".into(), started_ms: 1_766_500_000_000, eta_ms: 1_766_500_240_000 }] },
             people: People { state: PeopleStatus::On, count: 38 },
             activity: Activity { state: ActivityStatus::On, app_switches: 412, facts: 9, lesson_concepts: 23 },
@@ -573,12 +606,15 @@ mod tests {
     #[test]
     fn a_state_too_large_for_a_frame_loses_list_entries_not_the_connection() {
         let mut s = example();
-        s.rules.never = (0..500).map(|_| crate::rules::check(&"\u{1}é".repeat(300), &AppIndex::from_entries(vec![]))).collect();
+        let long = RuleState { rule: crate::rules::check(&"\u{1}é".repeat(300), &AppIndex::from_entries(vec![])), cut: false };
+        s.rules.never = vec![long; 500];
         s.rules.ignore_apps = vec!["é".repeat(300); 500];
         let all = s.clone().fit(usize::MAX);
         assert_eq!((all.rules.never.len(), all.rules.ignore_apps.len()), (200, 200));
         assert_eq!(all.rules.ignore_apps[0].chars().count(), 200);
-        assert_eq!(all.rules.never[0].text.chars().count(), 200);
+        assert_eq!(all.rules.never[0].rule.text.chars().count(), 200);
+        let sent = serde_json::to_value(&all.rules).unwrap();
+        assert_eq!((&sent["never"][0]["cut"], &sent["ask_first"][0]["cut"]), (&json!(true), &Value::Null), "the window finds the whole line in the file");
         let small = s.fit(50_000);
         assert!(serde_json::to_vec(&small).unwrap().len() <= 50_000);
         assert!(!small.rules.never.is_empty());

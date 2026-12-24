@@ -301,6 +301,8 @@ struct Brains {
     /// eval or a run outside the app's own folder, which has no `names_dir`.
     contacts: Option<Contacts>,
     names_dir: Option<PathBuf>,
+    /// How many names are stored while `contacts` is None: read when that changes, not each second a window is open.
+    stored_count: usize,
     /// The names changed: the engine gets them again.
     names_dirty: bool,
     /// The "Forget <name>?" card up: its id, the name it shows and every name to forget (`history::forget_ask`).
@@ -358,11 +360,16 @@ impl Brains {
         if let (Some(c), Some(h)) = (self.contacts.as_mut(), &self.history) {
             c.set_known(h.people());
         }
+        self.count_stored();
         self.names_dirty = true;
     }
 
-    /// The names on disk while Robin adds none to them (`remember_people` is off): what the user wants gone goes from
-    /// there too. Open it for one request only, so nothing is remembered with it.
+    fn count_stored(&mut self) {
+        self.stored_count = self.stored_names().map_or(0, |c| c.count());
+    }
+
+    /// The names on disk while Robin adds none to them (`remember_people` is off): the user can see them, and what they
+    /// want gone goes from there too. Open it for one request only, so nothing is remembered with it.
     fn stored_names(&self) -> Option<Contacts> {
         Contacts::start(self.contacts.is_none(), self.names_dir.clone())
     }
@@ -407,6 +414,8 @@ impl Brains {
 
     fn ai_states(&self) -> AiStates {
         let brain = Brain::current();
+        // Codex, installed while this robind runs, starts here: what follows is about the one it uses.
+        brain.look();
         let state = |installed: bool, check: AiStatus, ai: Ai| {
             let last = brain.fault(ai).map_or(AiStatus::Ready, |code| AiStatus::of_error(&code));
             if !installed {
@@ -419,7 +428,7 @@ impl Brains {
         };
         let codex = state(robind::codex::find_codex().is_some(), self.codex_check.state, Ai::Codex);
         let claude = state(robind::brain::find_claude().is_some(), self.claude_check.state, Ai::Claude);
-        AiStates::new(codex, claude, &brain.order())
+        AiStates::new(codex, claude, &brain.order(), brain.falls_back())
     }
 
     fn checked(&mut self, ai: Ai) -> &mut Checked {
@@ -447,6 +456,17 @@ impl Brains {
     fn check_accounts(&mut self, now: f64) {
         for ai in [Ai::Codex, Ai::Claude] {
             if now - self.checked(ai).at >= CHECK_AGAIN_MS {
+                self.check_account(now, ai);
+            }
+        }
+    }
+
+    /// A program that was missing at its last check is there now: checked again, so the window does not wait for the next
+    /// time it opens.
+    fn check_installed(&mut self, now: f64) {
+        for ai in [Ai::Codex, Ai::Claude] {
+            let c = self.checked(ai);
+            if c.state == AiStatus::NotInstalled && now - c.at >= CHECK_AGAIN_MS && sign_in::program(ai).0.is_some() {
                 self.check_account(now, ai);
             }
         }
@@ -529,13 +549,15 @@ impl Brains {
             let gone = r.as_ref().map_or(0, |n| *n);
             outs.push(Out::Audit(serde_json::json!({"t": now, "kind": "history", "event": "forget", "counts": {"entities": gone}, "ms": 0, "ok": r.is_ok()})));
         }
+        self.count_stored();
         self.names_dirty = true;
         (ok, outs)
     }
 
     /// The names Robin has seen, for the settings window's list.
     fn people_names(&self, id: i64) -> Out {
-        let mut names = self.contacts.as_ref().map(Contacts::names).unwrap_or_default();
+        let stored = self.stored_names();
+        let mut names = self.contacts.as_ref().or(stored.as_ref()).map(Contacts::names).unwrap_or_default();
         let more = names.len().saturating_sub(MAX_NAMES);
         names.truncate(MAX_NAMES);
         names.iter_mut().for_each(settings::cut);
@@ -569,6 +591,7 @@ impl Brains {
             }
             Some(Ok(())) => None,
         };
+        self.count_stored();
         self.names_dirty = true;
         vec![settings_audit(now, "people_clear", code.is_none()), settings_done(id, code)]
     }
@@ -590,7 +613,7 @@ impl Brains {
     }
 
     /// Everything the settings window shows (docs/PROTOCOL.md).
-    fn settings_state(&self, now: f64, reply_to: Option<i64>) -> State {
+    fn settings_state(&self, now: f64, drawing: bool, reply_to: Option<i64>) -> State {
         let (rules, me, s) = (self.rules.get(), self.me.get(), (now / 1000.0) as i64);
         let connectors = self.connectors.state();
         let restart = [("brain", self.applied.brain.value != self.brain), ("connectors", connectors.rev != self.connectors_rev)];
@@ -598,7 +621,7 @@ impl Brains {
         let mut jobs: Vec<&jobs::Job> = self.job_runs.iter().chain(&self.agent_runs).filter_map(|(id, _)| self.jobs.get(id)).collect();
         jobs.sort_by(|a, b| a.started.total_cmp(&b.started));
         let people = match &self.contacts {
-            None => People { state: PeopleStatus::Off, count: 0 },
+            None => People { state: PeopleStatus::Off, count: self.stored_count },
             Some(c) => People { state: if history::read_forgotten(c.dir()).is_ok() { PeopleStatus::On } else { PeopleStatus::Damaged }, count: c.count() },
         };
         let counts = self.mem.as_ref().and_then(|m| m.counts().ok());
@@ -620,6 +643,7 @@ impl Brains {
             ),
             rules: RulesState::new(self.rules.state(), &rules, self.hands.apps(), proactive::in_quiet_hours(&rules, s, proactive::local_offset_secs(s))),
             me: MeState::new(self.me.state(), &me),
+            busy: [("drawing", drawing), ("task", self.busy()), ("job", !jobs.is_empty())].into_iter().filter(|b| b.1).map(|b| b.0).collect(),
             work: Work {
                 busy: self.busy(),
                 jobs: jobs.into_iter().map(|j| JobState { label: j.label.clone(), started_ms: j.started as i64, eta_ms: (j.started + j.eta_ms) as i64 }).collect(),
@@ -635,21 +659,23 @@ impl Brains {
         .fit(robind::ipc::MAX_FRAME - 64)
     }
 
-    fn send_state(&mut self, now: f64, reply_to: Option<i64>) -> Out {
-        let state = self.settings_state(now, reply_to);
+    /// `drawing`: a diagram is being drawn, which its own task does.
+    fn send_state(&mut self, now: f64, drawing: bool, reply_to: Option<i64>) -> Out {
+        let state = self.settings_state(now, drawing, reply_to);
         self.watch.sent = Some(State { reply_to: None, ..state.clone() });
         self.watch.next = now + WATCH_MS;
         Out::Send(Outgoing::SettingsState(Box::new(state)))
     }
 
     /// While the settings window is open: the state again, when it changed.
-    fn watch_tick(&mut self, now: f64) -> Option<Out> {
+    fn watch_tick(&mut self, now: f64, drawing: bool) -> Option<Out> {
         if self.watch_deadline().is_none_or(|t| now + 0.5 < t) {
             return None;
         }
         self.watch.next = now + WATCH_MS;
         self.connectors.poll_now();
-        let state = self.settings_state(now, None);
+        self.check_installed(now);
+        let state = self.settings_state(now, drawing, None);
         if self.watch.sent.as_ref() == Some(&state) {
             return None;
         }
@@ -1660,7 +1686,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         look, pool, hands, fast, strong: None, strong_model, hands_brain, hub, tools_asked: false, mem, offers: Offers::new(),
         rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, tool_call: None, ambient_job: None, ambient_check: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![], model_jobs: vec![],
         notify: Notify::new(), notify_card: None, notify_job: None, notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, agents: Agents::new(home_dir()), ev_tx: ev_tx.clone(),
-        contacts: Contacts::start(applied.remember_people.value, names_dir.clone()), names_dir, names_dirty: true, forget_card: None,
+        contacts: Contacts::start(applied.remember_people.value, names_dir.clone()), names_dir, stored_count: 0, names_dirty: true, forget_card: None,
         history: History::start(home_run, history::default_dir()), history_job: None,
         agent_runs: Vec::new(),
         jobs: Jobs::new(Some(jobs::history_path(&home_dir()))), job_runs: Vec::new(), recent: codemap::Recent::default(), speech: Default::default(), screen: Default::default(), next_job: 0,
@@ -1668,6 +1694,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         voice_on: applied.speak_answers.value, settings: settings_live, brain: applied.brain.value, applied, connectors_rev: connectors.state().rev, connectors,
         codex_check: Checked::default(), claude_check: Checked::default(), sign_in: None, activity, watch: Watch::default(),
     };
+    b.count_stored();
     eprintln!("robind: contacts {}", b.contacts.as_ref().map_or(0, Contacts::len));
     eprintln!("robind: history {}", b.history.as_ref().map_or(0, History::len));
     // An eval drives the desktop alone: no demo Run card, no guide over the socket.
@@ -2069,6 +2096,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if matches!(c, diagram::DiagramCmd::Start { .. }) {
                         // Drawing from now: a request said while the account is checked is queued, not refused.
                         dg.active.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let brain = Brain::current();
+                        brain.look();
+                        let _ = dg.tx.send(DgIn::Ais { claude: robind::brain::find_claude(), codex: brain.codex() });
                     }
                     let _ = dg.tx.send(DgIn::Cmd(c));
                 }
@@ -2605,7 +2635,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 b.jobs.set_screen_free(screen.free(now_ms()));
                 let r = b.jobs.tick(now_ms(), busy);
                 outs.extend(b.jobs_outs(r));
-                outs.extend(b.watch_tick(now_ms()));
+                outs.extend(b.watch_tick(now_ms(), dg.active.load(std::sync::atomic::Ordering::SeqCst)));
                 // The front window never answered: ask which project.
                 if b.explain_glance.as_ref().is_some_and(|g| now_ms() + 0.5 >= g.1) {
                     b.explain_glance = None;
@@ -2651,7 +2681,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         if let Some(text) = mem_off.take() {
                             flush(vec![Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: true })], &client, &mut audit, &mut b, &dg);
                         }
-                        let state = b.send_state(now_ms(), None);
+                        let state = b.send_state(now_ms(), dg.active.load(std::sync::atomic::Ordering::SeqCst), None);
                         flush(vec![state], &client, &mut audit, &mut b, &dg);
                     }
                     Ev::Closed(id) => {
@@ -3141,7 +3171,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 b.watch.on = on;
                                 if on {
                                     b.check_accounts(now);
-                                    vec![b.send_state(now, Some(id))]
+                                    vec![b.send_state(now, dg.active.load(std::sync::atomic::Ordering::SeqCst), Some(id))]
                                 } else {
                                     vec![]
                                 }
@@ -3150,7 +3180,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 let ok = b.reload_files();
                                 let mut outs = b.apply_settings(now);
                                 outs.push(settings_audit(now, "reload", ok));
-                                outs.push(b.send_state(now, Some(id)));
+                                outs.push(b.send_state(now, dg.active.load(std::sync::atomic::Ordering::SeqCst), Some(id)));
                                 outs
                             }
                             Incoming::RuleCheck { id, text } => {

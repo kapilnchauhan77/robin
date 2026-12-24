@@ -282,6 +282,12 @@ fn robin_quiet_shows_while_the_app_cannot_write_it_and_a_repaired_file_ends_it()
     std::fs::write(&file, GOOD).unwrap();
     state_when(&mut s, "the file counts again", |m| m["settings_file"]["state"] == "ok" && m["settings"]["speak_answers"]["value"] == true);
     assert!(answer_is_spoken(&mut s, 2));
+
+    // The app can't write a good file either. The user then writes it again as it was.
+    send(&mut s, transcript(3, "Robin, quiet.", true, Some(now_ms() - 50.0)));
+    state_when(&mut s, "Robin is quiet again", |m| m["settings"]["speak_answers"]["value"] == false);
+    std::fs::write(&file, GOOD).unwrap();
+    state_when(&mut s, "the file counts once more", |m| m["settings"]["speak_answers"]["value"] == true);
 }
 
 /// The next `settings_state` that `want` holds for: an open settings window gets each change within a second.
@@ -489,6 +495,48 @@ fn codex_is_ready_after(old: bool, sign_in: impl FnOnce(&mut UnixStream, &Path))
     state_when(&mut s, "Codex is ready", |m| codex_is(m, "ready"));
 }
 
+/// `script` as the program `name`, there all at once.
+fn install(dir: &Path, name: &str, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let new = dir.join(format!("{name}.new"));
+    std::fs::write(&new, script).unwrap();
+    std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(new, dir.join(name)).unwrap();
+}
+
+#[test]
+fn an_ai_installed_while_robin_runs_answers_without_a_restart() {
+    let dir = temp_dir();
+    let child = robind(&dir)
+        .env("ROBIN_BRAIN", "codex")
+        .env("ROBIN_CLAUDE", dir.join("claude"))
+        .env_remove("CODEX_HOME")
+        .env("FAKE_SAY", "A shopping list.")
+        .arg("--audit").arg(dir.join("audit.jsonl"))
+        .spawn()
+        .unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    let ai = |m: &serde_json::Value| ["codex", "claude"].map(|a| m["ai"][a]["state"].as_str().unwrap().to_string());
+    let answers = |m: &serde_json::Value| (m["ai"]["answering"].as_str().unwrap().to_string(), m["ai"]["fallback"].as_bool().unwrap());
+    send(&mut s, serde_json::json!({"type":"settings_watch","id":1,"on":true}));
+    let m = state_when(&mut s, "no AI is there", |m| ai(m) == ["not_installed", "not_installed"]);
+    assert_eq!(answers(&m), ("none".into(), false));
+
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_claude.py");
+    let signed_in = r#"{"loggedIn": true, "authMethod": "claude.ai"}"#;
+    install(&d.dir, "claude", &format!("#!/bin/sh\nif [ \"$1\" = auth ]; then echo '{signed_in}'; else exec '{}' \"$@\"; fi\n", fake.display()));
+    let m = state_when(&mut s, "Claude is ready", |m| ai(m) == ["not_installed", "ready"]);
+    assert_eq!(answers(&m), ("claude".into(), true));
+    assert!(answer_is_spoken(&mut s, 1), "Claude answers");
+
+    std::fs::create_dir(d.dir.join(".codex")).unwrap();
+    std::fs::write(d.dir.join(".codex/auth.json"), "new").unwrap();
+    install(&d.dir, "codex", CODEX_WITH_SERVER);
+    let m = state_when(&mut s, "Codex is ready", |m| ai(m) == ["ready", "ready"]);
+    assert_eq!(answers(&m), ("codex".into(), true), "the picked one takes over");
+}
+
 fn sign_in_in_terminal(dir: &Path) {
     assert!(Command::new(dir.join("codex")).arg("login").env("HOME", dir).status().unwrap().success());
 }
@@ -658,7 +706,8 @@ mod home {
         ]);
         let (s, history) = (&mut h.s, h.d.dir.join("Robin/history"));
         let on_disk = |name: &str| ["interactions.jsonl", "contacts.json"].map(|f| std::fs::read_to_string(history.join(f)).unwrap().contains(name));
-        assert_eq!(state(s, 1)["people"]["state"], "off");
+        assert_eq!(state(s, 1)["people"], serde_json::json!({"state": "off", "count": 3}));
+        assert_eq!(names(s, 5).0, ["Ada Quill", "Jonas Berg", "Mira Holt"]);
 
         send(s, transcript(1, "Robin, forget Jonas Berg.", true, Some(now_ms() - 50.0)));
         let card = next(s, "choice_card", 5000).expect("Jonas is found");
@@ -670,6 +719,7 @@ mod home {
 
         send(s, serde_json::json!({"type":"people_forget","id":2,"name":"Ada Quill"}));
         assert_eq!(done(s, 2), DONE);
+        assert_eq!(state(s, 6)["people"]["count"], 1);
         assert_eq!((on_disk("Ada"), on_disk("Mira")), ([false, false], [true, true]));
         send(s, serde_json::json!({"type":"people_clear","id":3}));
         assert_eq!(done(s, 3), DONE);

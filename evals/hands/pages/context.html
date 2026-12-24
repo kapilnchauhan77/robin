@@ -1,0 +1,10 @@
+<!doctype html><meta charset="utf-8"><title>Paint colour</title>
+<style>body{font:18px system-ui;margin:60px}input,select,button{font:inherit;padding:6px 12px;margin:6px 0}label{display:block}.box{display:inline-block;padding:30px 50px;border:1px solid #888;margin:10px;user-select:none}</style>
+<h1>Paint colour</h1><div class="box" id="wall">Wall</div>
+<div id="menu" hidden><button id="blue">Blue</button><button id="green">Green</button></div>
+<script>
+// What happened goes into the address, where the check reads it.
+const did = s => { location.hash = s }
+wall.oncontextmenu = e => { e.preventDefault(); menu.hidden = false }
+blue.onclick = () => did('blue'); green.onclick = () => did('green')
+</script>

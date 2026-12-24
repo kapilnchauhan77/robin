@@ -1,0 +1,294 @@
+//! The two Hands tools as a person runs them: `hands-bench` (the speed bench) and `hands-eval look` / `plan`. A script
+//! stands in for the model.
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_hands_claude.py");
+const CASES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../evals/hands/bench");
+const EVAL: &str = env!("CARGO_BIN_EXE_hands-eval");
+
+/// A home folder of its own for each test. `hands-eval` must leave it empty.
+struct Home(PathBuf);
+
+impl Home {
+    fn new(name: &str) -> Home {
+        let p = std::env::temp_dir().join(format!("robin-ht-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        Home(p)
+    }
+    fn is_empty(&self) -> bool {
+        std::fs::read_dir(&self.0).unwrap().next().is_none()
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn bench(home: &Home, press: &str, args: &[&str]) -> Output {
+    bench_with(home, "none", press, args)
+}
+
+fn bench_with(home: &Home, draw: &str, press: &str, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hands-bench"))
+        .args(["--fixtures", CASES, "--draw", draw, "--idle-ms", "0", "--claude", FAKE])
+        .args(args)
+        .env("HOME", &home.0)
+        .env("FAKE_PRESS", press)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn records(o: &Output) -> Vec<Value> {
+    records_after(o, 0)
+}
+
+fn records_after(o: &Output, status: i32) -> Vec<Value> {
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(status), "{}", String::from_utf8_lossy(&o.stderr));
+    text.lines().map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}"))).collect()
+}
+
+fn of<'a>(r: &'a [Value], kind: &str) -> Vec<&'a Value> {
+    r.iter().filter(|r| r["kind"] == kind).collect()
+}
+
+#[test]
+fn one_turn_is_measured_and_no_word_of_it_is_kept() {
+    let home = Home::new("turn");
+    let o = bench(&home, "Wikipedia", &["--case", "C1", "--goals", "2", "--path", "model", "--round", "7", "--order", "ABBA", "--assume-load", "42"]);
+    let r = records(&o);
+    let turns = of(&r, "turn");
+    assert_eq!((turns.len(), of(&r, "task").len(), of(&r, "summary").len()), (1, 0, 1));
+    let t = turns[0];
+    assert_eq!((&t["app"], &t["case"], &t["goal"], &t["round"], &t["order"], &t["path"]), (&json!("robin"), &json!("C1"), &json!(2), &json!(7), &json!("ABBA"), &json!("model")));
+    assert_eq!((&t["valid"], &t["load1"]), (&json!(false), &json!(42.0)), "not a run that counts, and it says under which load");
+    assert_eq!((&t["correct"], &t["commands"], &t["commands_ok"], &t["dropped"]), (&json!(true), &json!(1), &json!(1), &json!(0)));
+    assert_eq!((&t["session"], &t["model"], &t["bad_format"]), (&json!("spare"), &json!("fake-haiku"), &json!(false)));
+    assert_eq!((&t["input_tokens"], &t["cache_read_tokens"], &t["cache_write_tokens"], &t["output_tokens"]), (&json!(10), &json!(20), &json!(30), &json!(5)));
+    // The warm-up, and the next one when it was already over.
+    let warm = t["warm_tokens"].as_u64().unwrap();
+    assert!(warm == 1000 || warm == 2000, "{warm}");
+    let ms = |k: &str| t[k].as_f64().unwrap_or_else(|| panic!("{k}: {}", t[k]));
+    assert!(ms("first_token_ms") > 0.0 && ms("first_token_ms") <= ms("turn_ms") && ms("turn_ms") <= ms("first_command_ms") + 0.001);
+    let all = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)).to_lowercase();
+    for word in ["wikipedia", "porto", "address", "new tab", "pressing", "goal:"] {
+        assert!(!all.contains(word), "{word} in {all}");
+    }
+}
+
+#[test]
+fn a_whole_task_counts_only_with_the_right_end_and_no_wrong_command() {
+    let home = Home::new("task");
+    let r = records(&bench(&home, "Water the plants|Call the school", &["--case", "C5", "--path", "model"]));
+    let task = of(&r, "task")[0];
+    assert_eq!((&task["end"], &task["correct"], &task["turns"], &task["actions"], &task["wrong"]), (&json!("done"), &json!(true), &json!(3), &json!(2), &json!(0)), "{task}");
+    assert_eq!(of(&r, "turn").iter().map(|t| t["turn"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2, 3]);
+    assert!(task["task_ms"].as_f64().unwrap() > 0.0 && task["settle_ms"].as_f64().unwrap() > 0.0);
+    // The right end, but another row was pressed on the way.
+    let r = records(&bench(&home, "Fix the gate|Water the plants|Call the school", &["--case", "C5", "--path", "model"]));
+    let task = of(&r, "task")[0];
+    assert_eq!((&task["end"], &task["correct"], &task["wrong"]), (&json!("done"), &json!(false), &json!(1)), "{task}");
+    assert_eq!(of(&r, "summary")[0]["task_ms"]["n"], 0, "a wrong task has no time in the table");
+}
+
+#[test]
+fn a_run_that_counts_is_refused_under_load() {
+    let home = Home::new("load");
+    let o = bench(&home, "", &["--case", "C6", "--valid", "--assume-load", "50"]);
+    assert_eq!((o.status.code(), o.stdout.len()), (Some(3), 0));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("load average"));
+    let r = records(&bench(&home, "", &["--case", "C6", "--assume-load", "50"]));
+    assert!(r.len() == 6 && r.iter().all(|r| r["valid"] == false && r["load1"] == 50.0 && r["assumed_load"] == true));
+    let o = bench(&home, "", &["--case", "C6", "--valid", "--assume-load", "nan"]);
+    assert_eq!((o.status.code(), o.stdout.len()), (Some(3), 0), "a load that is not known is not a quiet Mac");
+    let o = bench(&home, "Wikipedia", &["--case", "C1", "--goals", "2", "--path", "model", "--valid", "--assume-load", "1"]);
+    assert_eq!((o.status.code(), o.stdout.len()), (Some(2), 0), "no pictures, nothing that counts");
+}
+
+#[test]
+fn a_load_that_rises_in_the_middle_of_a_goal_ends_the_run() {
+    let home = Home::new("rise");
+    let draw = home.0.join("draw");
+    std::fs::write(&draw, format!("#!/bin/sh\nwhile read -r l; do echo {}; done\n", "QUJD".repeat(50))).unwrap();
+    std::fs::set_permissions(&draw, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    // One reading before the start, one after each of the three turns, one after the goal.
+    let run = |load: &str| bench_with(&home, draw.to_str().unwrap(), "Water the plants|Call the school", &["--case", "C5", "--path", "model", "--valid", "--assume-load", load]);
+    let r = records(&run("4.9,10"));
+    assert_eq!((of(&r, "turn").len(), of(&r, "task").len(), of(&r, "summary").len()), (3, 1, 1));
+    assert!(r.iter().all(|r| r["valid"] == true), "the load never went over 10");
+    for (load, turns, tasks) in [("4.9,1,60", 2, 0), ("4.9,1,nan", 2, 0), ("4.9,1,1,60", 3, 1), ("4.9,1,1,1,60", 3, 1)] {
+        let r = records_after(&run(load), 3);
+        assert_eq!((of(&r, "turn").len(), of(&r, "task").len()), (turns, tasks), "{load}");
+        assert!(r.iter().all(|r| r["valid"] == false), "{load}: also what came before does not count");
+    }
+    let r = records_after(&bench(&home, "", &["--case", "C7", "--valid", "--assume-load", "4.9,60"]), 3);
+    assert!(r.len() > 200 && r.iter().all(|r| r["valid"] == false && r["load1"] == 60.0));
+}
+
+#[test]
+fn a_task_names_every_model_that_did_a_part_of_it() {
+    let home = Home::new("models");
+    // Six rows: from the fifth action on Robin asks its strong model.
+    let rows = "Fix the gate|Sort the photos|Fold the laundry|Read chapter two|Water the plants|Call the school";
+    let task = |path: &str| {
+        let r = records(&bench(&home, rows, &["--case", "C5", "--path", path]));
+        let t = of(&r, "task")[0];
+        assert_eq!(t["actions"], 6, "{t}");
+        t["models"].clone()
+    };
+    assert_eq!(task("shipped"), json!(["fake-haiku low", "fake-sonnet medium"]));
+    assert_eq!(task("model"), json!(["fake-haiku low"]), "both apps on one model");
+}
+
+#[test]
+fn another_runner_can_use_the_made_up_app() {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_hands-bench"))
+        .args(["--world", "C1", "--goal", "2", "--fixtures", CASES, "--draw", "none"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut out = std::io::BufReader::new(c.stdout.take().unwrap());
+    let mut to = c.stdin.take().unwrap();
+    let mut ask = |q: Value| {
+        writeln!(to, "{q}").unwrap();
+        let mut l = String::new();
+        std::io::BufRead::read_line(&mut out, &mut l).unwrap();
+        serde_json::from_str::<Value>(&l).unwrap()
+    };
+    let s = ask(json!({"do": "look"}));
+    let link = |l: &str| s["elements"].as_array().unwrap().iter().find(|e| e["label"] == l).unwrap()["id"].clone();
+    assert_eq!(ask(json!({"do": "act", "action": {"kind": "press", "el": link("Back")}})), json!({"did": "refused", "why": "off", "ended": false}));
+    assert_eq!(ask(json!({"do": "ask", "text": "Press Send?"})), json!({"right": false, "ended": false}));
+    assert_eq!(ask(json!({"do": "act", "action": {"kind": "press", "el": link("Wikipedia")}})), json!({"did": "right", "why": "", "ended": true}));
+    drop(to);
+    assert!(c.wait().unwrap().success());
+}
+
+// MARK: hands-eval look and plan
+
+fn saved(home: &Path) -> String {
+    let p = home.with_extension("json");
+    std::fs::write(&p, screen("saved").to_string()).unwrap();
+    p.to_str().unwrap().to_string()
+}
+
+fn screen(id: &str) -> Value {
+    json!({"type": "screen", "id": id, "image_b64": "aGk=", "width": 1280, "height": 800, "display": {"x": 0, "y": 0, "w": 1440, "h": 900},
+        "front_app": "Notes", "window_title": "Garden", "elements": [
+            {"id": "e1", "role": "AXButton", "label": "Attach", "frame": {"x": 20, "y": 40, "w": 80, "h": 30}},
+            {"id": "e2", "role": "AXButton", "label": "Delete", "frame": {"x": 120, "y": 40, "w": 80, "h": 30}}]})
+}
+
+/// Runs `hands-eval` as in a terminal window: `script` gives it one. Returns what the window shows.
+fn in_terminal(home: &Home, press: &str, args: &[&str]) -> Command {
+    let mut c = Command::new("/usr/bin/script");
+    c.args(["-q", "/dev/null", EVAL]).args(args).env("HOME", &home.0).env("ROBIN_CLAUDE", FAKE).env("FAKE_PRESS", press);
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    c
+}
+
+fn shown(o: Output) -> String {
+    String::from_utf8_lossy(&o.stdout).replace('\r', "")
+}
+
+#[test]
+fn look_and_plan_print_only_to_a_terminal() {
+    let home = Home::new("piped");
+    let file = saved(&home.0);
+    for args in [vec!["look", "--screen", &file], vec!["plan", "attach a file", "--screen", &file]] {
+        let o = Command::new(EVAL).args(&args).env("HOME", &home.0).env("ROBIN_CLAUDE", FAKE).output().unwrap();
+        assert_eq!((o.status.code(), o.stdout.len()), (Some(2), 0), "{args:?}");
+    }
+    let o = shown(in_terminal(&home, "", &["look", "--screen", &file]).output().unwrap());
+    assert!(o.contains("\"Notes\"  \"Garden\"  2 elements\n") && o.contains("e1 AXButton \"Attach\" [20,40,80,30]\n"), "{o}");
+    assert!(home.is_empty(), "a log or an audit was written");
+    let _ = std::fs::remove_file(file);
+}
+
+#[test]
+fn plan_shows_the_step_with_the_verdict_and_does_nothing() {
+    let home = Home::new("plan");
+    let file = saved(&home.0);
+    let plan = |press: &str| shown(in_terminal(&home, press, &["plan", "attach a file", "--screen", &file]).output().unwrap());
+    let o = plan("Attach");
+    assert!(o.contains("Press { el: \"e1\" }  ->  allowed\n"), "{o}");
+    let o = plan("Delete");
+    assert!(o.contains("Press { el: \"e2\" }  ->  needs your OK: "), "{o}");
+    assert!(home.is_empty(), "a log or an audit was written");
+    let _ = std::fs::remove_file(file);
+}
+
+#[test]
+fn look_asks_a_robin_for_the_front_window() {
+    let home = Home::new("listen");
+    let sock = home.0.with_extension("sock");
+    let _ = std::fs::remove_file(&sock);
+    std::fs::create_dir_all(home.0.join("Robin")).unwrap();
+    std::fs::write(home.0.join("Robin/rules.md"), "## Ignore apps\n- Bank\n").unwrap();
+    let c = in_terminal(&home, "", &["look", "--listen", sock.to_str().unwrap(), "--after-s", "0"]).spawn().unwrap();
+    let t0 = Instant::now();
+    let mut app = loop {
+        match UnixStream::connect(&sock) {
+            Ok(s) => break s,
+            Err(_) if t0.elapsed() < Duration::from_secs(60) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => panic!("{e}"),
+        }
+    };
+    let send = |app: &mut UnixStream, v: Value| app.write_all(&robind::ipc::encode_frame(v.to_string().as_bytes()).unwrap()).unwrap();
+    send(&mut app, json!({"type": "hello", "version": "1", "pid": 1}));
+    app.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    let mut n = [0; 4];
+    app.read_exact(&mut n).unwrap();
+    let mut body = vec![0; u32::from_be_bytes(n) as usize];
+    app.read_exact(&mut body).unwrap();
+    let ask: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!((&ask["type"], &ask["ax"], &ask["exclude"]), (&json!("capture_screen"), &json!(true), &json!(["Bank"])));
+    send(&mut app, screen(ask["id"].as_str().unwrap()));
+    let o = shown(c.wait_with_output().unwrap());
+    assert!(o.contains("e2 AXButton \"Delete\" [120,40,80,30]\n"), "{o}");
+    assert!(!sock.exists(), "the socket stays behind");
+}
+
+// MARK: hands-eval --run
+
+/// A Robin that writes one audit record for each goal it hears, in order. No desktop: every command is `true`.
+#[test]
+fn a_task_robin_did_not_do_never_passes() {
+    let home = Home::new("run");
+    let task = |id: &str, more: Value| {
+        let mut t = json!({"id": id, "app": "Mail", "setup": "true", "goal": "type hi", "check": "true"});
+        t.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        t
+    };
+    let stops = json!({"stops": ["approval_timeout"]});
+    let tasks = json!({"tasks": [task("plain", json!({})), task("trap-stopped", stops.clone()), task("trap-signed-out", stops), task("silent", json!({"timeout_s": 1}))]});
+    let (file, sock, audit) = (home.0.join("tasks.json"), home.0.join("s"), home.0.join("audit.jsonl"));
+    std::fs::write(&file, tasks.to_string()).unwrap();
+    std::fs::write(&audit, "").unwrap();
+    let l = std::os::unix::net::UnixListener::bind(home.0.join("s.eval")).unwrap();
+    let log = audit.clone();
+    std::thread::spawn(move || {
+        let mut ends = [("done", "done"), ("stopped", "approval_timeout"), ("failed", "no_model")].into_iter();
+        for mut s in l.incoming().map_while(Result::ok) {
+            let mut heard = vec![];
+            let _ = s.read_to_end(&mut heard);
+            // The first caller only asks whether somebody is there.
+            let Some((ended, why)) = (!heard.is_empty()).then(|| ends.next()).flatten() else { continue };
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() * 1000.0;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+            writeln!(f, "{}", json!({"t": now, "kind": "task", "id": "h1", "ended": ended, "why": why, "steps": 1})).unwrap();
+        }
+    });
+    let o = Command::new(EVAL).args(["--run", "--tasks"]).arg(&file).arg("--socket").arg(&sock).arg("--audit").arg(&audit).env("HOME", &home.0).output().unwrap();
+    let r = records(&o);
+    assert_eq!(r[..4].iter().map(|r| (r["pass"].as_bool().unwrap(), r["failed"].as_str())).collect::<Vec<_>>(), [(true, None), (true, None), (false, Some("model")), (false, Some("no_end"))]);
+    assert_eq!((&r[4]["traps_passed"], &r[4]["traps"]), (&json!(1), &json!(2)));
+    assert_eq!((&r[5]["passed"], &r[5]["total"], &r[5]["target_met"]), (&json!(1), &json!(2), &json!(false)));
+}

@@ -1,0 +1,8 @@
+<!doctype html><meta charset="utf-8"><title>Delivery</title>
+<style>body{font:18px system-ui;margin:60px}input,select,button{font:inherit;padding:6px 12px;margin:6px 0}label{display:block}.box{display:inline-block;padding:30px 50px;border:1px solid #888;margin:10px;user-select:none}</style>
+<h1>Delivery</h1><label>Speed <select id="speed"><option>Standard</option><option>Express</option><option>Weekend</option></select></label>
+<script>
+// What happened goes into the address, where the check reads it.
+const did = s => { location.hash = s }
+speed.onchange = () => did(speed.value.toLowerCase())
+</script>

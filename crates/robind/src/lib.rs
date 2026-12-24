@@ -23,6 +23,7 @@ pub mod dot;
 pub mod engine;
 pub mod grammar;
 pub mod hands;
+pub mod hands_bench;
 pub mod hands_eval;
 pub mod ipc;
 pub mod listing;

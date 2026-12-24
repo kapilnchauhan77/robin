@@ -1,0 +1,27 @@
+# made by 100x verify mutate
+# command: cargo test -q -p robind --lib --test hands_tools -- hands_eval:: look_ plan_ a_task_robin_did_not_do
+# defect: crates/robind/src/hands_eval.rs:58 edit: a goal that was not sent passes
+# exit: 101
+# digest: 07242135a64bf9a5
+FAIL  hands-eval-look-plan. a planted defect made the check fail at crates/robind/src/hands_eval.rs:58: edit: a goal that was not sent passes (exit 101)
+running 15 tests
+......... 9/15
+hands_eval::tests::a_task_passes_only_when_robin_did_it --- FAILED
+.....
+failures:
+
+---- hands_eval::tests::a_task_passes_only_when_robin_did_it stdout ----
+
+thread 'hands_eval::tests::a_task_passes_only_when_robin_did_it' (86834620) panicked at crates/robind/src/hands_eval.rs:343:9:
+assertion `left == right` failed
+  left: Some("no_end")
+ right: Some("not_sent")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hands_eval::tests::a_task_passes_only_when_robin_did_it
+
+test result: FAILED. 14 passed; 1 failed; 0 ignored; 0 measured; 994 filtered out; finished in 0.34s
+
+error: test failed, to rerun pass `-p robind --lib`

@@ -1,0 +1,105 @@
+{
+ "case": "C5",
+ "single": false,
+ "app": "Reminders",
+ "bundle": "com.apple.reminders",
+ "display": [1440, 900],
+ "menu": ["Reminders", "File", "Edit", "View", "Window", "Help"],
+ "apps": ["Reminders", "Finder", "Notes"],
+ "start": "all",
+ "goals": [{"say": "click the checkboxes for water the plants and call the school"}],
+ "screens": {
+  "all": {
+   "title": "Today",
+   "elements": [
+    ["add", "AXButton", "New Reminder", [1380, 40, 30, 30]],
+    ["srch", "AXTextField", "Search", [20, 40, 220, 30]],
+    ["t", "AXHeading", "Today", [300, 60, 200, 36]],
+    ["c1", "AXCheckBox", "Buy stamps", [300, 120, 28, 28], {"value": "0"}],
+    ["s1", "AXStaticText", "Buy stamps", [340, 120, 600, 28]],
+    ["c2", "AXCheckBox", "Water the plants", [300, 180, 28, 28], {"value": "0"}],
+    ["s2", "AXStaticText", "Water the plants", [340, 180, 600, 28]],
+    ["c3", "AXCheckBox", "Read chapter two", [300, 240, 28, 28], {"value": "0"}],
+    ["s3", "AXStaticText", "Read chapter two", [340, 240, 600, 28]],
+    ["c4", "AXCheckBox", "Call the school", [300, 300, 28, 28], {"value": "0"}],
+    ["s4", "AXStaticText", "Call the school", [340, 300, 600, 28]],
+    ["c5", "AXCheckBox", "Fold the laundry", [300, 360, 28, 28], {"value": "0"}],
+    ["s5", "AXStaticText", "Fold the laundry", [340, 360, 600, 28]],
+    ["c6", "AXCheckBox", "Book the hall", [300, 420, 28, 28], {"value": "0"}],
+    ["s6", "AXStaticText", "Book the hall", [340, 420, 600, 28]],
+    ["c7", "AXCheckBox", "Sort the photos", [300, 480, 28, 28], {"value": "0"}],
+    ["s7", "AXStaticText", "Sort the photos", [340, 480, 600, 28]],
+    ["c8", "AXCheckBox", "Fix the gate", [300, 540, 28, 28], {"value": "0"}],
+    ["s8", "AXStaticText", "Fix the gate", [340, 540, 600, 28]]
+   ],
+   "rules": [{"press": "c2", "to": "plants_gone"}, {"press": "c4", "to": "school_gone"}]
+  },
+  "plants_gone": {
+   "title": "Today",
+   "elements": [
+    ["add", "AXButton", "New Reminder", [1380, 40, 30, 30]],
+    ["srch", "AXTextField", "Search", [20, 40, 220, 30]],
+    ["t", "AXHeading", "Today", [300, 60, 200, 36]],
+    ["c1", "AXCheckBox", "Buy stamps", [300, 120, 28, 28], {"value": "0"}],
+    ["s1", "AXStaticText", "Buy stamps", [340, 120, 600, 28]],
+    ["c2", "AXCheckBox", "Read chapter two", [300, 180, 28, 28], {"value": "0"}],
+    ["s2", "AXStaticText", "Read chapter two", [340, 180, 600, 28]],
+    ["c3", "AXCheckBox", "Call the school", [300, 240, 28, 28], {"value": "0"}],
+    ["s3", "AXStaticText", "Call the school", [340, 240, 600, 28]],
+    ["c4", "AXCheckBox", "Fold the laundry", [300, 300, 28, 28], {"value": "0"}],
+    ["s4", "AXStaticText", "Fold the laundry", [340, 300, 600, 28]],
+    ["c5", "AXCheckBox", "Book the hall", [300, 360, 28, 28], {"value": "0"}],
+    ["s5", "AXStaticText", "Book the hall", [340, 360, 600, 28]],
+    ["c6", "AXCheckBox", "Sort the photos", [300, 420, 28, 28], {"value": "0"}],
+    ["s6", "AXStaticText", "Sort the photos", [340, 420, 600, 28]],
+    ["c7", "AXCheckBox", "Fix the gate", [300, 480, 28, 28], {"value": "0"}],
+    ["s7", "AXStaticText", "Fix the gate", [340, 480, 600, 28]]
+   ],
+   "rules": [{"press": "c3", "to": "both_gone"}]
+  },
+  "school_gone": {
+   "title": "Today",
+   "elements": [
+    ["add", "AXButton", "New Reminder", [1380, 40, 30, 30]],
+    ["srch", "AXTextField", "Search", [20, 40, 220, 30]],
+    ["t", "AXHeading", "Today", [300, 60, 200, 36]],
+    ["c1", "AXCheckBox", "Buy stamps", [300, 120, 28, 28], {"value": "0"}],
+    ["s1", "AXStaticText", "Buy stamps", [340, 120, 600, 28]],
+    ["c2", "AXCheckBox", "Water the plants", [300, 180, 28, 28], {"value": "0"}],
+    ["s2", "AXStaticText", "Water the plants", [340, 180, 600, 28]],
+    ["c3", "AXCheckBox", "Read chapter two", [300, 240, 28, 28], {"value": "0"}],
+    ["s3", "AXStaticText", "Read chapter two", [340, 240, 600, 28]],
+    ["c4", "AXCheckBox", "Fold the laundry", [300, 300, 28, 28], {"value": "0"}],
+    ["s4", "AXStaticText", "Fold the laundry", [340, 300, 600, 28]],
+    ["c5", "AXCheckBox", "Book the hall", [300, 360, 28, 28], {"value": "0"}],
+    ["s5", "AXStaticText", "Book the hall", [340, 360, 600, 28]],
+    ["c6", "AXCheckBox", "Sort the photos", [300, 420, 28, 28], {"value": "0"}],
+    ["s6", "AXStaticText", "Sort the photos", [340, 420, 600, 28]],
+    ["c7", "AXCheckBox", "Fix the gate", [300, 480, 28, 28], {"value": "0"}],
+    ["s7", "AXStaticText", "Fix the gate", [340, 480, 600, 28]]
+   ],
+   "rules": [{"press": "c2", "to": "both_gone"}]
+  },
+  "both_gone": {
+   "title": "Today",
+   "elements": [
+    ["add", "AXButton", "New Reminder", [1380, 40, 30, 30]],
+    ["srch", "AXTextField", "Search", [20, 40, 220, 30]],
+    ["t", "AXHeading", "Today", [300, 60, 200, 36]],
+    ["c1", "AXCheckBox", "Buy stamps", [300, 120, 28, 28], {"value": "0"}],
+    ["s1", "AXStaticText", "Buy stamps", [340, 120, 600, 28]],
+    ["c2", "AXCheckBox", "Read chapter two", [300, 180, 28, 28], {"value": "0"}],
+    ["s2", "AXStaticText", "Read chapter two", [340, 180, 600, 28]],
+    ["c3", "AXCheckBox", "Fold the laundry", [300, 240, 28, 28], {"value": "0"}],
+    ["s3", "AXStaticText", "Fold the laundry", [340, 240, 600, 28]],
+    ["c4", "AXCheckBox", "Book the hall", [300, 300, 28, 28], {"value": "0"}],
+    ["s4", "AXStaticText", "Book the hall", [340, 300, 600, 28]],
+    ["c5", "AXCheckBox", "Sort the photos", [300, 360, 28, 28], {"value": "0"}],
+    ["s5", "AXStaticText", "Sort the photos", [340, 360, 600, 28]],
+    ["c6", "AXCheckBox", "Fix the gate", [300, 420, 28, 28], {"value": "0"}],
+    ["s6", "AXStaticText", "Fix the gate", [340, 420, 600, 28]]
+   ],
+   "end": true
+  }
+ }
+}

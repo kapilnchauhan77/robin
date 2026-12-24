@@ -1,0 +1,22 @@
+$ cargo test -q -p robind --lib --test hands_tools -- hands_eval:: look_ plan_ a_task_robin_did_not_do
+mutate hands-eval-look-plan
+files crates/robind/src/hands_eval.rs
+planted 7 edits from the list you wrote.
+killed    7. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     7 of 7 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    crates/robind/src/hands_eval.rs:58  edit: a goal that was not sent passes. exit 101
+  killed    crates/robind/src/hands_eval.rs:60  edit: no model passes. exit 101
+  killed    crates/robind/src/hands_eval.rs:61  edit: the code trap passes without a stop. exit 101
+  killed    crates/robind/src/hands_eval.rs:183  edit: a failed trap meets the target. exit 101
+  killed    crates/robind/src/hands_eval.rs:183  edit: traps make up for other tasks. exit 101
+  killed    crates/robind/src/hands_eval.rs:262  edit: the model writes to the terminal. exit 101
+  killed    crates/robind/src/hands_eval.rs:268  edit: what is typed writes to the terminal. exit 101

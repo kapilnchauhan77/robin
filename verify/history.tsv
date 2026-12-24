@@ -21,14 +21,41 @@ ts	id	event	commit	hash	note	result
 2026-12-24T07:44:15Z	app-contracts	mutate	0d1a3f2	77e8602ea8589ea2	killed 5, survived 2, invalid 0. 7 planted. Report in verify/mutation/app-contracts.txt	killed 5 of 7
 2026-12-24T09:12:35Z	card-and-esc	mutate	0d1a3f2	388963bd2f8f96ee	killed 5, survived 0, invalid 0. 5 planted. Report in verify/mutation/card-and-esc.txt	killed 5 of 5
 2026-12-24T09:24:45Z	app-contracts	mutate	d94cdf0	b465f6a679b66960	killed 6, survived 0, invalid 0. 6 planted. Report in verify/mutation/app-contracts.txt	killed 6 of 6
+2026-12-24T09:26:46Z	bench-verdicts	add	e84b2c4	31c4d9e4ebcc507f	compare.py gives Win only when the whole 95% interval of Robin's p50 minus the other's is below 0 on the same kind of path, never from records that are not valid, too few or wrong, and ends with 1 when a p50 of Robin is more than 10% worse than before	unchecked
+2026-12-24T09:26:46Z	bench-judge	add	e84b2c4	0f5fcd7cf10fb01d	A run asked to count is refused at load 5 or more or when the load is unknown, and a command of a bench task is right only when the made-up app does what the goal needs on the screen the model saw	unchecked
+2026-12-24T09:26:47Z	bench-records	add	e84b2c4	c7351bf6f45dd231	A record of hands-bench holds numbers, case ids and fixed codes, never a goal, a label or an answer, and a whole task counts only with the right end and no wrong command	unchecked
+2026-12-24T09:26:47Z	hands-eval-look-plan	add	e84b2c4	c401c5b6334a21d1	hands-eval look never prints a password's value, plan prints the daemon's own verdict on the model's step and sends nothing to an app, both refuse when the output is not a terminal, and every shipped task is well formed	unchecked
+2026-12-24T09:26:47Z	bench-verdicts	run	e84b2c4	31c4d9e4ebcc507f	exit 0, 1.2 s	holds
+2026-12-24T09:27:08Z	bench-verdicts	mutate	e84b2c4	31c4d9e4ebcc507f	killed 13, survived 3, invalid 0. 16 planted. Report in verify/mutation/bench-verdicts.txt	killed 13 of 16
+2026-12-24T09:27:44Z	bench-verdicts	mutate	e84b2c4	31c4d9e4ebcc507f	killed 16, survived 0, invalid 0. 16 planted. Report in verify/mutation/bench-verdicts.txt	killed 16 of 16
+2026-12-24T09:37:35Z	bench-judge	run	e84b2c4	0f5fcd7cf10fb01d	exit 101, 0.2 s	broken
+2026-12-24T09:37:36Z	bench-records	run	e84b2c4	5147b99a35e43343	exit 101, 0.2 s	broken
+2026-12-24T09:37:37Z	hands-eval-look-plan	run	e84b2c4	c401c5b6334a21d1	exit 101, 0.2 s	broken
+2026-12-24T10:31:55Z	bench-judge	run	e84b2c4	0f5fcd7cf10fb01d	exit 0, 244.2 s	holds
+2026-12-24T11:00:34Z	bench-judge	mutate	e84b2c4	0f5fcd7cf10fb01d	killed 9, survived 0, invalid 0. 9 planted. Report in verify/mutation/bench-judge.txt	killed 9 of 9
+2026-12-24T11:00:36Z	bench-records	run	e84b2c4	5147b99a35e43343	exit 0, 46.5 s	holds
+2026-12-24T11:02:30Z	bench-records	mutate	95555cc	5147b99a35e43343	killed 2, survived 1, invalid 0. 3 planted. Report in verify/mutation/bench-records.txt	killed 2 of 3
+2026-12-24T11:02:32Z	hands-eval-look-plan	run	95555cc	c401c5b6334a21d1	exit 0, 1.6 s	holds
 2026-12-24T11:09:12Z	wire-contracts	mutate	d94cdf0	6dc38ea0af6ce837	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/wire-contracts.txt	killed 4 of 4
+2026-12-24T11:13:23Z	hands-eval-look-plan	mutate	95555cc	c401c5b6334a21d1	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/hands-eval-look-plan.txt	killed 3 of 3
+2026-12-24T11:14:10Z	bench-verdicts	run	95555cc	80f992e433b0af22	exit 0, 9.1 s	holds
+2026-12-24T11:14:25Z	bench-records	sync	95555cc	5147b99a35e43343	read: only how a claude result line is recognised changed, no new field in a record	holds
+2026-12-24T11:15:04Z	bench-verdicts	sync	95555cc	80f992e433b0af22	both runners get the same claude path, tested; verdict rules unchanged	holds
+2026-12-24T11:15:10Z	waived-evals-hands-bench-draw-swift	waive	95555cc		draws the made-up screen as a picture: layout only, checked by eye	waived
+2026-12-24T11:15:16Z	waived-scripts-test-compare-py	waive	95555cc		tests of compare.py	waived
+2026-12-24T11:15:23Z	waived-crates-robind-src-lib-rs	waive	95555cc		a list of modules	waived
 2026-12-24T11:18:43Z	risk-words-languages	add	e70e345	53d81082f41925a1	Pressing a button that sends, posts, shares, signs, deletes or pays in English, German, Spanish, French, Italian, Portuguese, Dutch, Japanese, Korean, Chinese or Hindi, a button that confirms in one of the ten other languages, or a button with no readable name returns Ask with the class send, delete or pay where one is known, however the word is written (case, accents, composed or decomposed, full width, look-alike letters, unseen characters), while the listed everyday buttons return Allow	unchecked
 2026-12-24T11:33:54Z	risk-words-languages	run	e70e345	53d81082f41925a1	exit 0, 463.8 s	holds
 2026-12-24T11:51:40Z	settings-values	mutate	d94cdf0	d87eb861904bfe6f	killed 5, survived 0, invalid 0. 5 planted. Report in verify/mutation/settings-values.txt	killed 5 of 5
 2026-12-24T12:19:17Z	risk-words-languages	amend	e70e345	85e205431dc6a037	was {"property":"Pressing a button that sends, posts, shares, signs, deletes or pays in English, German, Spanish, French, Italian, Portuguese, Dutch, Japanese, Korean, Chinese or Hindi, a button that confirms in one of the ten other languages, or a button with no readable name returns Ask with the class send, delete or pay where one is known, however the word is written (case, accents, composed or decomposed, full width, look-alike letters, unseen characters), while the listed everyday buttons return Allow","covers":"crates/robind/src/risk_words.rs","command":"PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- risk_words safety:: a_never_send","level":"sampled"} evidence: the rule lives in both files, the first add kept only one path	unchecked
+2026-12-24T12:20:59Z	bench-judge	run	ef31aa1	41c76ca3c7a2e00d	timed out after 600 s, 600.2 s	broken
 2026-12-24T12:28:30Z	screen-line	mutate	d94cdf0	d423c3b577c4adb4	killed 2 (1 by a timeout), survived 0, invalid 0. 2 planted. Report in verify/mutation/screen-line.txt	killed 2 of 2
+2026-12-24T12:39:22Z	bench-records	mutate	ef31aa1	5147b99a35e43343	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/bench-records.txt	killed 3 of 3
+2026-12-24T12:49:53Z	bench-judge	run	ef31aa1	41c76ca3c7a2e00d	timed out after 600 s, 600.3 s	broken
 2026-12-24T13:05:17Z	risk-words-languages	run	e70e345	ab14a21ea884f406	exit 0, 73.5 s	holds
 2026-12-24T13:21:10Z	screen-line	mutate	d94cdf0	d423c3b577c4adb4	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/screen-line.txt	killed 2 of 2
+2026-12-24T13:21:24Z	bench-judge	run	ef31aa1	41c76ca3c7a2e00d	exit 0, 65.6 s	holds
+2026-12-24T13:22:31Z	bench-judge	sync	ef31aa1	41c76ca3c7a2e00d	read: a clippy form in settle, same values	holds
 2026-12-24T13:33:53Z	new-messages-answered	mutate	d94cdf0	0c74aee61868c4f3	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/new-messages-answered.txt	killed 1 of 1
 2026-12-24T13:52:03Z	risk-words-languages	mutate	e70e345	ab14a21ea884f406	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/risk-words-languages.txt	killed 1 of 1
 2026-12-24T14:03:16Z	risk-words-languages	run	e70e345	27a36e026cd13816	exit 0, 34.5 s	holds
@@ -36,9 +63,18 @@ ts	id	event	commit	hash	note	result
 2026-12-24T14:08:05Z	app-rules	run	2b58f06	d9bf6dc81cc141dd	exit 0, 28.8 s	holds
 2026-12-24T14:08:23Z	wire-contracts	run	d94cdf0	6dc38ea0af6ce837	exit 0, 28.7 s	holds
 2026-12-24T14:08:30Z	risk-words-languages	sync	aff926d	27a36e026cd13816	read risk_words.rs and safety.rs after the last run: one table, one matching function, and the calls from judge and press_class	holds
+2026-12-24T14:08:31Z	bench-verdicts	amend	fd71ba3	e782018bcf135dab	was {"property":"compare.py gives Win only when the whole 95% interval of Robin's p50 minus the other's is below 0 on the same kind of path, never from records that are not valid, too few or wrong, and ends with 1 when a p50 of Robin is more than 10% worse than before","covers":"scripts/compare.py","command":"python3 -B scripts/test_compare.py","level":"sampled"} evidence: A review found that compare.py trusted the valid mark without the load of the record, did not see that Robin changed to another model, and ran with a 2-byte picture unless told otherwise	unchecked
+2026-12-24T14:08:32Z	bench-judge	amend	fd71ba3	cd7075770a6183d7	was {"property":"A run asked to count is refused at load 5 or more or when the load is unknown, and a command of a bench task is right only when the made-up app does what the goal needs on the screen the model saw","covers":"crates/robind/src/hands_bench.rs","command":"cargo test -q -p robind --lib -- hands_bench::","level":"sampled"} evidence: A review found that the load was read only before each goal and that a load that is not a number was taken for a quiet Mac	unchecked
+2026-12-24T14:08:33Z	bench-records	amend	fd71ba3	e155866994736566	was {"property":"A record of hands-bench holds numbers, case ids and fixed codes, never a goal, a label or an answer, and a whole task counts only with the right end and no wrong command","covers":"crates/robind/src/bin/hands-bench.rs","command":"cargo test -q -p robind --test hands_tools -- one_turn whole_task run_that_counts another_runner","level":"sampled"} evidence: A review found that records kept their valid mark when the load rose in the middle of a goal, and that a task did not say that Robin had changed its model	unchecked
+2026-12-24T14:08:34Z	hands-eval-look-plan	amend	fd71ba3	b74d84be3872b48b	was {"property":"hands-eval look never prints a password's value, plan prints the daemon's own verdict on the model's step and sends nothing to an app, both refuse when the output is not a terminal, and every shipped task is well formed","covers":"crates/robind/src/hands_eval.rs,crates/robind/src/bin/hands-eval.rs,evals/hands/tasks.json","command":"cargo test -q -p robind --lib --test hands_tools -- hands_eval:: look_ plan_","level":"sampled"} evidence: A review found that a trap passed although Robin never got to it, that three failed traps still met the target, and that a window title could write to the terminal	unchecked
+2026-12-24T14:08:35Z	bench-verdicts	run	fd71ba3	e782018bcf135dab	exit 0, 2.6 s	holds
 2026-12-24T14:08:41Z	app-rules	amend	2b58f06	8ab36737a15450cd	was {"property":"A Never line for one app refuses an action on that app under its file name or running name, on its page in a browser with an unread counter, in a browser tab Robin does not know, and through a connector whose name is not clearly another product's","covers":"crates/robind/src/apps.rs","command":"CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/Volumes/Elements/offload/robin-build/target-core cargo test -q -p robind --lib -- a_rule_ an_app_is_known","level":"sampled"} evidence: covers the three files the rule goes through	unchecked
+2026-12-24T14:09:01Z	bench-verdicts	mutate	fd71ba3	e782018bcf135dab	killed 8, survived 0, invalid 0. 8 planted. Report in verify/mutation/bench-verdicts.txt	killed 8 of 8
 2026-12-24T14:10:30Z	app-rules	run	2b58f06	8ab36737a15450cd	exit 0, 1.2 s	holds
 2026-12-24T14:10:32Z	settings-values	run	d94cdf0	d87eb861904bfe6f	exit 0, 0.6 s	holds
+2026-12-24T14:10:35Z	bench-judge	run	fd71ba3	cd7075770a6183d7	exit 0, 72.1 s	holds
+2026-12-24T14:11:49Z	bench-records	run	fd71ba3	e155866994736566	exit 0, 13.5 s	holds
+2026-12-24T14:12:04Z	hands-eval-look-plan	run	fd71ba3	b74d84be3872b48b	exit 0, 10.5 s	holds
 2026-12-24T14:12:18Z	screen-line	run	d94cdf0	d423c3b577c4adb4	exit 0, 0.3 s	holds
 2026-12-24T14:12:49Z	title-box	add	e01848f	38cc52e050874e6c	A node that only names the subject of the drawing is held off the board, and every node with an arrow, a highlight, company in its group, a change by hand or an order for its box is on it, whatever the order of the ops; the page, the file, the seed and the mark agree	unchecked
 2026-12-24T14:13:40Z	new-messages-answered	run	d94cdf0	0c74aee61868c4f3	exit 0, 16.3 s	holds
@@ -47,7 +83,10 @@ ts	id	event	commit	hash	note	result
 2026-12-24T14:17:31Z	app-contracts	run	d94cdf0	b465f6a679b66960	exit 0, 97.3 s	holds
 2026-12-24T14:19:24Z	wire-contracts	sync	d94cdf0	6dc38ea0af6ce837	ipc.rs and look.rs of the first contracts commit: new messages, act_owner, the three new marks. Read and run again.	holds
 2026-12-24T14:19:25Z	app-contracts	sync	d94cdf0	b465f6a679b66960	Contracts.swift and its test: a no-op number check removed, a false setting value added to the test. Read and run again.	holds
+2026-12-24T14:21:04Z	bench-judge	mutate	fd71ba3	cd7075770a6183d7	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/bench-judge.txt	killed 4 of 4
+2026-12-24T14:22:57Z	bench-records	mutate	fd71ba3	e155866994736566	killed 7, survived 0, invalid 0. 7 planted. Report in verify/mutation/bench-records.txt	killed 7 of 7
 2026-12-24T14:32:41Z	title-box	run	e01848f	99cc1d022874605d	exit 0, 58.7 s	holds
+2026-12-24T14:35:47Z	hands-eval-look-plan	mutate	fd71ba3	b74d84be3872b48b	killed 7, survived 0, invalid 0. 7 planted. Report in verify/mutation/hands-eval-look-plan.txt	killed 7 of 7
 2026-12-24T14:37:28Z	fake-robind-task	add	ca9d828	421da7b5fb17fdb2	The task of scripts/fake-robind.py pauses while the bar has the keyboard, also on its last step, goes on when the bar lets go, and ignores a task button the protocol does not have	unchecked
 2026-12-24T14:40:41Z	title-box	mutate	e01848f	99cc1d022874605d	killed 15, survived 0, invalid 0. 15 planted. Report in verify/mutation/title-box.txt	killed 15 of 15
 2026-12-24T14:40:57Z	title-box	sync	e01848f	99cc1d022874605d	Read graph.rs settle, subjects and connect, phrase.rs asks_box, and send_next and on_line in mod.rs. The only change since the row was added is a fold written as a loop.	holds

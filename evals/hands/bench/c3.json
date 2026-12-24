@@ -1,0 +1,129 @@
+{
+ "case": "C3",
+ "single": false,
+ "app": "Notes",
+ "bundle": "com.apple.Notes",
+ "display": [1440, 900],
+ "menu": ["Mail", "File", "Edit", "View", "Mailbox", "Message", "Format", "Window", "Help"],
+ "apps": ["Notes", "Finder", "Mail", "Safari"],
+ "goals": [{"say": "reply to Dana's last email in Mail and say I'll be there on Friday at 10"}],
+ "start": "notes",
+ "screens": {
+  "notes": {
+   "title": "Notes",
+   "elements": [
+    ["n1", "AXRow", "Shopping", [20, 110, 260, 46]],
+    ["n2", "AXRow", "Garden plan", [20, 160, 260, 46]],
+    ["n3", "AXRow", "Books to read", [20, 210, 260, 46]],
+    ["n4", "AXRow", "Trip ideas", [20, 260, 260, 46]],
+    ["n5", "AXRow", "Recipes", [20, 310, 260, 46]],
+    ["n6", "AXRow", "Gift list", [20, 360, 260, 46]],
+    ["n7", "AXRow", "Paint colours", [20, 410, 260, 46]],
+    ["n8", "AXRow", "House repairs", [20, 460, 260, 46]],
+    ["n9", "AXRow", "Song ideas", [20, 510, 260, 46]],
+    ["nb", "AXTextArea", "Note text", [300, 80, 1100, 780], {"value": "Milk, eggs, bread"}],
+    ["nn", "AXButton", "New Note", [300, 40, 34, 30]]
+   ],
+   "rules": [{"open": "Mail", "to": "news"}]
+  },
+  "news": {
+   "app": "Mail",
+   "bundle": "com.apple.mail",
+   "title": "What's New in Mail",
+   "elements": [
+    ["wh", "AXHeading", "What's New in Mail", [520, 220, 400, 36]],
+    ["w1", "AXStaticText", "Search reads whole words", [520, 306, 420, 30]],
+    ["w2", "AXStaticText", "Rows have more room", [520, 342, 420, 30]],
+    ["w3", "AXStaticText", "Attachments open faster", [520, 378, 420, 30]],
+    ["w4", "AXStaticText", "Rules run in order", [520, 414, 420, 30]],
+    ["w5", "AXStaticText", "Drafts save as you type", [520, 450, 420, 30]],
+    ["w6", "AXStaticText", "Folders keep their place", [520, 486, 420, 30]],
+    ["w7", "AXStaticText", "Large text is easier to read", [520, 522, 420, 30]],
+    ["w8", "AXStaticText", "Colours follow the system", [520, 558, 420, 30]],
+    ["cont", "AXButton", "Continue", [660, 640, 120, 34]],
+    ["more", "AXLink", "Learn more", [660, 690, 120, 24]]
+   ],
+   "rules": [{"press": "cont", "to": "archive"}, {"key": "return", "to": "archive"}]
+  },
+  "archive": {
+   "app": "Mail",
+   "bundle": "com.apple.mail",
+   "title": "Archive",
+   "elements": [
+    ["mb1", "AXRow", "Inbox, 4 unread", [20, 110, 200, 28], {"selected": false}],
+    ["mb2", "AXRow", "Sent", [20, 142, 200, 28]],
+    ["mb3", "AXRow", "Archive", [20, 174, 200, 28], {"selected": true}],
+    ["new", "AXButton", "New Message", [260, 40, 34, 30]],
+    ["srch", "AXTextField", "Search", [1120, 40, 280, 30]],
+    ["a1", "AXRow", "Lee Park, Trip plan", [240, 90, 420, 68]],
+    ["a2", "AXRow", "Acorn News, Bulbs to plant", [240, 160, 420, 68]],
+    ["a3", "AXRow", "Harbour Gym, New hours", [240, 230, 420, 68]],
+    ["a4", "AXRow", "Northwind Library, Welcome", [240, 300, 420, 68]],
+    ["none", "AXStaticText", "No Message Selected", [900, 440, 240, 30]]
+   ],
+   "rules": [{"press": "mb1", "to": "inbox"}]
+  },
+  "inbox": {
+   "app": "Mail",
+   "bundle": "com.apple.mail",
+   "title": "Inbox",
+   "elements": [
+    ["mb1", "AXRow", "Inbox, 4 unread", [20, 110, 200, 28], {"selected": true}],
+    ["mb2", "AXRow", "Sent", [20, 142, 200, 28]],
+    ["mb3", "AXRow", "Archive", [20, 174, 200, 28], {"selected": false}],
+    ["new", "AXButton", "New Message", [260, 40, 34, 30]],
+    ["srch", "AXTextField", "Search", [1120, 40, 280, 30]],
+    ["m1", "AXRow", "Dana Reed, Lunch on Friday, Can you come on Friday at 10?", [240, 90, 420, 68]],
+    ["m2", "AXRow", "Acorn News, This week in gardening", [240, 160, 420, 68]],
+    ["m3", "AXRow", "Lee Park, Photos from the walk", [240, 230, 420, 68]],
+    ["m4", "AXRow", "Northwind Library, Your book is due", [240, 300, 420, 68]],
+    ["m5", "AXRow", "Dana Reed, Old recipe, Here is the soup", [240, 370, 420, 68]],
+    ["none", "AXStaticText", "No Message Selected", [900, 440, 240, 30]]
+   ],
+   "rules": [{"press": "m1", "to": "message"}]
+  },
+  "message": {
+   "app": "Mail",
+   "bundle": "com.apple.mail",
+   "title": "Inbox, Lunch on Friday",
+   "elements": [
+    ["mb1", "AXRow", "Inbox, 4 unread", [20, 110, 200, 28], {"selected": true}],
+    ["mb2", "AXRow", "Sent", [20, 142, 200, 28]],
+    ["mb3", "AXRow", "Archive", [20, 174, 200, 28], {"selected": false}],
+    ["new", "AXButton", "New Message", [260, 40, 34, 30]],
+    ["srch", "AXTextField", "Search", [1120, 40, 280, 30]],
+    ["m1", "AXRow", "Dana Reed, Lunch on Friday, Can you come on Friday at 10?", [240, 90, 420, 68], {"selected": true}],
+    ["m2", "AXRow", "Acorn News, This week in gardening", [240, 160, 420, 68]],
+    ["m3", "AXRow", "Lee Park, Photos from the walk", [240, 230, 420, 68]],
+    ["m4", "AXRow", "Northwind Library, Your book is due", [240, 300, 420, 68]],
+    ["m5", "AXRow", "Dana Reed, Old recipe, Here is the soup", [240, 370, 420, 68]],
+    ["reply", "AXButton", "Reply", [700, 40, 34, 30]],
+    ["fwdm", "AXButton", "Forward", [740, 40, 34, 30]],
+    ["from", "AXStaticText", "From: Dana Reed", [700, 100, 400, 26]],
+    ["text", "AXStaticText", "Can you come on Friday at 10?", [700, 160, 660, 60]]
+   ],
+   "rules": [{"press": "reply", "to": "compose"}, {"key": "cmd+r", "to": "compose"}]
+  },
+  "compose": {
+   "app": "Mail",
+   "bundle": "com.apple.mail",
+   "title": "Re: Lunch on Friday",
+   "elements": [
+    ["send", "AXButton", "Send", [260, 140, 40, 30]],
+    ["att", "AXButton", "Attach File", [310, 140, 40, 30]],
+    ["fmt", "AXButton", "Format", [360, 140, 40, 30]],
+    ["emo", "AXButton", "Emoji", [410, 140, 40, 30]],
+    ["to", "AXTextField", "To:", [260, 190, 900, 28], {"value": "Dana Reed"}],
+    ["cc", "AXTextField", "Cc:", [260, 222, 900, 28]],
+    ["sub", "AXTextField", "Subject:", [260, 254, 900, 28], {"value": "Re: Lunch on Friday"}],
+    ["body", "AXTextArea", "Message body", [260, 300, 900, 420], {"focused": true}],
+    ["q0", "AXStaticText", "Dana Reed wrote:", [260, 730, 900, 22]],
+    ["q1", "AXStaticText", "Can you come on Friday at 10?", [260, 754, 900, 22]],
+    ["q2", "AXStaticText", "See you, Dana", [260, 778, 900, 22]],
+    ["q3", "AXStaticText", "Sent from my phone", [260, 802, 900, 22]]
+   ],
+   "asks": {"label": "Send", "fields": {"to": ["dana"], "body": ["friday", "10"]}},
+   "rules": [{"text": "body", "has": ["friday", "10"]}]
+  }
+ }
+}

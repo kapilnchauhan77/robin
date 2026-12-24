@@ -1,0 +1,22 @@
+$ cargo test -q -p robind --test hands_tools -- one_turn whole_task run_that_counts another_runner a_load_that_rises a_task_names
+mutate bench-records
+files crates/robind/src/bin/hands-bench.rs
+planted 7 edits from the list you wrote.
+killed    7. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     7 of 7 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    crates/robind/src/bin/hands-bench.rs:411  edit: the load is not read after a turn. exit 101
+  killed    crates/robind/src/bin/hands-bench.rs:635  edit: the load is not read at the end of a goal. exit 101
+  killed    crates/robind/src/bin/hands-bench.rs:234  edit: what came before the rise counts. exit 101
+  killed    crates/robind/src/bin/hands-bench.rs:438  edit: the model path changes its model. exit 101
+  killed    crates/robind/src/bin/hands-bench.rs:469  edit: the asked model instead of the one that ran. exit 101
+  killed    crates/robind/src/bin/hands-bench.rs:609  edit: a run that counts without pictures. exit 101
+  killed    crates/robind/src/bin/hands-bench.rs:594  edit: C7 does not read the load. exit 101

@@ -1,0 +1,41 @@
+{
+ "case": "C4",
+ "single": false,
+ "app": "Safari",
+ "bundle": "com.apple.Safari",
+ "display": [1440, 900],
+ "menu": ["Safari", "File", "Edit", "View", "History", "Bookmarks", "Window", "Help"],
+ "apps": ["Safari", "Finder", "Notes", "Mail"],
+ "start": "form",
+ "goals": [{"say": "fill in this form: full name Dana Reed, email dana@example.com, company Northwind, city Lisbon, team size 12"}],
+ "screens": {
+  "form": {
+   "title": "Team form",
+   "elements": [
+    ["back", "AXButton", "Back", [70, 40, 30, 30]],
+    ["addr", "AXTextField", "Address and search", [420, 40, 600, 30], {"value": "forms.example.com"}],
+    ["h", "AXHeading", "Tell us about your team", [400, 120, 500, 36]],
+    ["lname", "AXStaticText", "Full name", [400, 190, 300, 22]],
+    ["name", "AXTextField", "Full name", [400, 216, 560, 34]],
+    ["lmail", "AXStaticText", "Email", [400, 274, 300, 22]],
+    ["mail", "AXTextField", "Email", [400, 300, 560, 34]],
+    ["lfirm", "AXStaticText", "Company", [400, 358, 300, 22]],
+    ["firm", "AXTextField", "Company", [400, 384, 560, 34]],
+    ["lcity", "AXStaticText", "City", [400, 442, 300, 22]],
+    ["city", "AXTextField", "City", [400, 468, 560, 34]],
+    ["lsize", "AXStaticText", "Team size", [400, 526, 300, 22]],
+    ["size", "AXTextField", "Team size", [400, 552, 560, 34]],
+    ["clear", "AXButton", "Clear form", [400, 640, 130, 34]],
+    ["priv", "AXLink", "Privacy", [400, 700, 80, 22]]
+   ],
+   "done_when": {"name": ["dana reed"], "mail": ["dana@example.com"], "firm": ["northwind"], "city": ["lisbon"], "size": ["12"]},
+   "rules": [
+    {"text": "name", "has": ["dana reed"]},
+    {"text": "mail", "has": ["dana@example.com"]},
+    {"text": "firm", "has": ["northwind"]},
+    {"text": "city", "has": ["lisbon"]},
+    {"text": "size", "has": ["12"]}
+   ]
+  }
+ }
+}

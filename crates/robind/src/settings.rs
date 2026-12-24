@@ -76,6 +76,9 @@ pub struct Settings {
     pub model_answers: Val<Option<String>>,
     #[serde(skip)]
     pub model_drawing: Val<Option<String>>,
+    /// The models that environment variables name.
+    #[serde(skip)]
+    pub named: Named,
     /// Another model may answer when the picked one cannot.
     pub model_fallback: Val<bool>,
     pub effort: Val<Effort>,
@@ -102,6 +105,21 @@ pub struct Settings {
     pub dot_from: Val<Option<String>>,
     /// The day the user said that the text was in the dot's message box, as `2026-01-31`.
     pub dot_confirmed: Val<Option<String>>,
+}
+
+/// The environment variables that choose a model besides `ROBIN_BRAIN`. A blank one counts as not set.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Named {
+    /// `ROBIN_HANDS_BRAIN`: the AI for tasks.
+    pub hands: Option<Ai>,
+    /// `ROBIN_HANDS_FAST` and `ROBIN_HANDS_STRONG`: Claude's model for the two tiers of a task.
+    pub fast: Option<String>,
+    pub strong: Option<String>,
+    /// `ROBIN_LOOK_MODEL` and `ROBIN_DIAGRAM_MODEL`: Claude's model for answers and for the drawing.
+    pub look: Option<String>,
+    pub drawing: Option<String>,
+    /// `ROBIN_CODEX_MODEL`: the model for every role on Codex.
+    pub codex: Option<String>,
 }
 
 /// How hard a model thinks. `Auto` follows the tier.
@@ -312,11 +330,25 @@ pub fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Setting
         "claude" => Ok(Ai::Claude),
         _ => Err(Problem::Value),
     });
-    if let Some(v) = env("ROBIN_BRAIN").filter(|v| !v.trim().is_empty()) {
+    let env = |k: &str| env(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let named = Named {
+        hands: env("ROBIN_HANDS_BRAIN").map(|v| if v.eq_ignore_ascii_case("codex") { Ai::Codex } else { Ai::Claude }),
+        fast: env("ROBIN_HANDS_FAST"),
+        strong: env("ROBIN_HANDS_STRONG"),
+        look: env("ROBIN_LOOK_MODEL"),
+        drawing: env("ROBIN_DIAGRAM_MODEL"),
+        codex: env("ROBIN_CODEX_MODEL"),
+    };
+    if let Some(v) = env("ROBIN_BRAIN") {
         brain.value = if codex_selected(Some(&v)) { Ai::Codex } else { Ai::Claude };
         brain.source = Source::Env;
     }
-    let model = |name: &str| key(&file, name, None, |v| text_or_none(v, |s| split_model(s).is_some()));
+    // An AI set in the environment wins over the pick in the file. `providers::state` names its model.
+    let model = |name: &str, set: bool| {
+        let pick = key(&file, name, None, |v| text_or_none(v, |s| split_model(s).is_some()));
+        if set { Val { value: None, source: Source::Env, ..pick } } else { pick }
+    };
+    let brain_set = brain.source == Source::Env;
     let program = |name: &str| key(&file, name, None, |v| text_or_none(v, |s| safe_program(Path::new(s))));
     let number = |name: &str, default: u32, ok: fn(u32) -> bool| key(&file, name, default, |v| whole(v, ok));
     let keys = |name: &str, default: &str| {
@@ -341,9 +373,10 @@ pub fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Setting
         ambient_help: flag("ambient_help", false),
         notification_summaries: flag("notification_summaries", false),
         remember_people: flag("remember_people", true),
-        model_hands: model("model_hands"),
-        model_answers: model("model_answers"),
-        model_drawing: model("model_drawing"),
+        model_hands: model("model_hands", named.hands.is_some()),
+        model_answers: model("model_answers", brain_set),
+        model_drawing: model("model_drawing", brain_set),
+        named,
         model_fallback: flag("model_fallback", false),
         effort: key(&file, "effort", Effort::Auto, word),
         claude_path: program("claude_path"),
@@ -734,7 +767,7 @@ pub struct State {
     pub lessons_silent: bool,
     pub ai: AiStates,
     pub models: Models,
-    /// The model picker's rows. Empty until robind knows any.
+    /// The model picker's rows.
     pub choices: Vec<Choice>,
     pub providers: Vec<ProviderState>,
     pub connectors: Connectors,

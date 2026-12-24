@@ -58,15 +58,21 @@ struct Tests {
 
     static func growingAnswer() {
         var a = GrowingAnswer()
-        check(a.more("l1") && a.more("l1") && a.end("l1"), "the text grows and its card ends it")
-        check(!a.more("l1"), "text after its card is dropped")
-        check(a.more("l2"), "the next question starts fresh")
-        check(a.close(byUser: true) == "l2", "robind hears which text the user closed")
-        check(!a.more("l2") && !a.end("l2"), "text the user closed does not come back, nor its card")
-        check(a.end(nil) && a.more("l3"), "other cards and the next question still show")
-        check(a.close() == nil && !a.more("l3") && a.end("l3"), "a cleared text does not grow on, and its card shows")
-        check(a.close(byUser: true) == nil && a.end("l3"), "Esc on the whole answer is not Esc on a growing one")
-        check(a.more("l4") && a.end(nil) && !a.more("l4") && a.end("l4"), "another card is not overwritten by more text, only by the whole answer")
+        check(a.more("l1", "It") && a.more("l1", "It is") && a.end("l1", "It is."), "the text grows and its card ends it")
+        check(!a.more("l1", "It is"), "text after its card is dropped")
+        check(a.more("l2", "It"), "the next question starts fresh")
+        check(a.closeByUser(ink: nil) == ["l2"], "Esc closes the text that grows")
+        check(!a.more("l2", "It is") && !a.end("l2", "It is."), "text the user closed does not come back, nor its card")
+        check(a.end(nil, "Done.") && a.closeByUser(ink: nil).isEmpty, "Esc on another card closes no answer")
+        check(a.more("l3", "It"), "the next question still shows")
+        a.close()
+        check(!a.more("l3", "It is") && a.end("l3", "It is."), "a cleared text does not grow on, and its card shows")
+        check(a.closeByUser(ink: nil) == ["l3"] && !a.end("l3", "It is."), "Esc closes the whole answer too")
+        check(a.more("l4", "It") && a.end(nil, "Italy won.") && !a.more("l4", "It is"), "another card is not overwritten by more text")
+        check(a.closeByUser(ink: nil).isEmpty && a.end("l4", "It is."), "and Esc on it leaves the answer that is still coming")
+        check(a.end(nil, "It is.\n\nI started a job.") && a.closeByUser(ink: nil) == ["l4"], "a job's card that shows the answer again is that answer")
+        check(a.end("l5", "It is.") && a.end(nil, "Lunch at noon.") && a.closeByUser(ink: nil).isEmpty, "Esc on a card that covered the answer does not close it")
+        check(a.closeByUser(ink: "l6") == ["l6"] && !a.more("l6", "It") && !a.end("l6", "It is."), "Esc on an answer's marks closes the text to come")
     }
 
     /// A panel that is laid out but never comes on the screen.

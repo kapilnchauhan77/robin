@@ -7,17 +7,23 @@ import AVFoundation
 @MainActor
 final class Voice: NSObject, AVSpeechSynthesizerDelegate {
     private let daemon: Daemon
-    private let synth = AVSpeechSynthesizer()
+    private let synth: AVSpeechSynthesizer
     /// The identifier of the voice picked in Settings. nil: the best installed one.
     var chosen: String?
     /// Test audio runs (--audio-file) say nothing aloud: every utterance counts as said at once.
     private let silent: Bool
     /// Said or waiting, in order. An id leaves when it is reported to robind. A sample has none.
     private var queue: [(id: String?, utterance: AVSpeechUtterance)] = []
+    /// The one the synthesizer has. It gets the next one after it ended this one: a stop takes all that it was given.
+    private var given: AVSpeechUtterance?
+    /// What the user closed: never said, also when its `speak` comes later.
+    private var closed: Set<String> = []
 
-    init(daemon: Daemon, silent: Bool) {
+    /// `synth`: the tests bring one that makes no sound.
+    init(daemon: Daemon, silent: Bool, synth: AVSpeechSynthesizer = AVSpeechSynthesizer()) {
         self.daemon = daemon
         self.silent = silent
+        self.synth = synth
         super.init()
         synth.delegate = self
     }
@@ -43,6 +49,7 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     func speak(id: String, text: String) {
+        if closed.contains(id) { log("speak \(id) dropped (closed by the user)"); return reply(id, false) }
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if silent || t.isEmpty { log("speak \(id) skipped"); return reply(id, true) }
         log("speak \(id) chars=\(t.count)")
@@ -58,7 +65,28 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
         let u = AVSpeechUtterance(string: text)
         u.voice = Voice.voice(chosen)
         queue.append((id, u))
-        synth.speak(u)
+        next()
+    }
+
+    /// The user closed what `id` says: it stops at once, or is never said. The others are still said in full.
+    func close(_ id: String) {
+        closed.insert(id)
+        guard let i = queue.firstIndex(where: { $0.id == id }) else { return }
+        if queue.remove(at: i).utterance === given { synth.stopSpeaking(at: .immediate) }
+        log("speak \(id) closed")
+        reply(id, false)
+    }
+
+    /// A new robind knows nothing of what the old one queued, and counts its questions from 1 again.
+    func newDaemon() {
+        stop()
+        closed = []
+    }
+
+    private func next() {
+        guard given == nil else { return }
+        given = queue.first?.utterance
+        if let given { synth.speak(given) } else { daemon.setSpeaking(false) }
     }
 
     /// Stops at once. The utterance being said and every one waiting are reported as not said.
@@ -78,15 +106,17 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     /// Matched by the utterance object itself: the callback holds it, so a finished utterance's address is never a
-    /// new one's. One that stop() already reported is not in the queue any more and is ignored.
+    /// new one's. One that stop() or close() already reported is not in the queue any more. The synthesizer ignores a stop
+    /// that comes before it started, so such a one is stopped here, before its first sound.
     private func started(_ u: AVSpeechUtterance) {
-        if queue.contains(where: { $0.utterance === u }) { daemon.setSpeaking(true) }
+        if queue.contains(where: { $0.utterance === u }) { daemon.setSpeaking(true) } else { synth.stopSpeaking(at: .immediate) }
     }
 
     private func ended(_ u: AVSpeechUtterance, ok: Bool) {
-        guard let i = queue.firstIndex(where: { $0.utterance === u }) else { return }
-        let id = queue.remove(at: i).id
-        if queue.isEmpty { daemon.setSpeaking(false) }
+        if given === u { given = nil }
+        let i = queue.firstIndex { $0.utterance === u }
+        let id = i.flatMap { queue.remove(at: $0).id }
+        next()
         reply(id, ok)
     }
 

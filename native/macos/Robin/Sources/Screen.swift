@@ -502,7 +502,8 @@ enum Snapper {
         var n = 0
         let me = getpid()
         let out = marks.map { m -> [String: Any] in
-            guard let kind = m["kind"] as? String, kind != "label",
+            // With `el` it is known which element is meant.
+            guard let kind = m["kind"] as? String, !["label", "note", "path"].contains(kind), m["el"] == nil,
                   let x = m["x"] as? Double, let y = m["y"] as? Double,
                   let w = m["w"] as? Double, let h = m["h"] as? Double else { return m }
             let box = CGRect(x: x, y: y, width: w, height: h)

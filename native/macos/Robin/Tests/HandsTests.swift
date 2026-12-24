@@ -131,6 +131,7 @@ extension Tests {
         /// Called at every wait inside an action, with how many there were.
         var onPause: (Int) -> Void = { _ in }
         private var pauses = 0
+        var rings: [CGPoint] = []
         private(set) var answers: [[String: Any]] = []
 
         init() {
@@ -147,6 +148,7 @@ extension Tests {
             hands.windows = { [unowned self] in windows }
             hands.post = { [unowned self] in screen.take($0) }
             hands.pause = { [unowned self] _ in pauses += 1; onPause(pauses); await Task.yield() }
+            hands.ring = { [unowned self] in rings.append($0) }
             hands.answer = { [unowned self] in answers.append($0) }
         }
 
@@ -200,6 +202,7 @@ extension Tests {
         let r = HandsRig(), s = r.screen, row = s.add("AXRow", "Report")
         r.look(["e1": row])
         check(r.act(["kind": "click", "el": "e1", "button": "right"])["ok"] as? Bool == true && s.events == ["move 140,110", "right down 140,110 x1", "up 140,110"], "right button")
+        check(r.rings == [CGPoint(x: 140, y: 110)], "the user sees where")
         s.events = []
         r.act(["kind": "click", "x": 140.0, "y": 110.0, "button": "middle", "mods": ["cmd"]])
         check(s.events == ["move 140,110", "middle down 140,110 x1 cmd", "up 140,110"], "middle button with Command")

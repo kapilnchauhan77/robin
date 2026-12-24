@@ -32,6 +32,7 @@ struct Tests {
         readingTests()
         settleTests()
         openerTests()
+        inkTests()
         growingAnswer()
         jobOfAnAnswer()
         growingCardStaysInPlace()

@@ -203,6 +203,8 @@ final class Hands {
         var ms: Double { switch self { case .instant: 0; case .fast: 70; case .balanced: 180; case .slow: 450 } }
     }
     var pointerSpeed = PointerSpeed.instant
+    /// Shows where Robin clicked.
+    var ring: (CGPoint) -> Void = { ClickRing.show(at: $0) }
     /// Texts from before Robin changed them, in memory only and only for the running task.
     private var before: (task: String?, texts: [TextBefore]) = (nil, [])
     private struct TextBefore {
@@ -362,6 +364,8 @@ final class Hands {
         if ["type", "key", "undo"].contains(kind) { own = own || NSApp?.keyWindow != nil }
         // The pointer reaches the window at a point, whatever app is in front.
         let pointer = ["click", "scroll", "move", "drag"].contains(kind) || kind == "set_value" && a["el"] == nil
+        // The X on a drawing is for the user.
+        if pointer { Ink.live?.hideClose() }
         for place in kind == "drag" ? ["from", "to"].map({ end(a, $0) }) : [a] {
             let target = try? entry(place)
             if let target { own = own || ax.pid(target.el) == getpid() }
@@ -858,6 +862,7 @@ final class Hands {
             await pause(30)
             mouse(up, p, button, count: n, mods)
         }
+        ring(p)
     }
 
     /// Holds the button down all the way. When it has to stop, it goes back and lets go where it began.

@@ -5,7 +5,7 @@
 //! (mtime polling every 2 s, no extra dependencies). `Never` and `Ask first` lines tighten the safety
 //! policy through [`Rules::tightens`]. Nothing here creates either file. A missing file is an empty rule set.
 //! [`Live`] also reads settings.json and mcp.json (settings.rs). Nothing here logs the content of a file.
-use crate::apps::AppIndex;
+use crate::apps::{normalize, AppIndex};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -57,7 +57,26 @@ pub struct Rules {
     pub when: Vec<(String, String)>,
     /// Lines under `## Quiet hours` and `## When` that Robin cannot follow. The daemon tells the user ([`Rules::problem`]).
     pub unread: (usize, usize),
+    /// Lines under a heading Robin does not know, and list items above the first one.
+    pub unplaced: usize,
+    /// What `ignore_apps` means on this Mac.
+    found: Found,
 }
+
+/// The apps that the lines under `## Ignore apps` mean, by every name to compare, and how many of those lines name no app
+/// Robin can find. None: not looked up yet ([`Rules::find_apps`]). No part of what the file says, so any two are equal.
+#[derive(Debug, Clone, Default)]
+struct Found(Arc<RwLock<Option<Lookup>>>);
+
+/// The names, and the count of lines without an app.
+type Lookup = (Vec<String>, usize);
+
+impl PartialEq for Found {
+    fn eq(&self, _: &Found) -> bool {
+        true
+    }
+}
+impl Eq for Found {}
 
 pub fn default_rules_path() -> PathBuf {
     home().join("Robin").join("rules.md")
@@ -75,7 +94,7 @@ fn home() -> PathBuf {
 const STOP: &[&str] = &[
     "the", "and", "any", "all", "for", "with", "without", "ask", "asking", "ever", "never", "always", "first", "without", "my", "me",
     "to", "of", "a", "an", "on", "in", "at", "or", "is", "it", "do", "not", "dont", "don", "t", "unless", "before", "without", "robin",
-    "anything", "anyone", "everyone", "someone", "please", "that", "this",
+    "anything", "anyone", "everyone", "someone", "please", "that", "this", "thing", "things", "stuff", "something", "everything",
 ];
 
 fn raw_words(s: &str) -> Vec<String> {
@@ -114,7 +133,7 @@ fn stem(w: &str) -> String {
         "unread" => "read",
         "email" | "messag" | "msg" => "mail",
         "sent" => "send",
-        "remov" | "trash" => "delet",
+        "remov" | "trash" | "eras" | "discard" => "delet",
         "paid" | "purchas" | "buy" | "bought" => "pay",
         _ => return w,
     }
@@ -162,6 +181,37 @@ fn plain_name(s: &str) -> String {
     s.chars().filter(shown).collect::<String>().trim().to_lowercase()
 }
 
+/// An app's name to compare: "Bücher" in either Unicode form and "zoom.us" as "Zoom.us.app".
+fn name_key(s: &str) -> String {
+    Some(normalize(s)).filter(|n| !n.is_empty()).unwrap_or_else(|| plain_name(s))
+}
+
+/// A line under `## Ignore apps` without what people put around a name: "\"Mail\".", "1Password.app".
+fn app_name(line: &str) -> &str {
+    let around = |c: char| c.is_whitespace() || "\"'`*_.,;:\u{201c}\u{201d}\u{201e}\u{2018}\u{2019}\u{ab}\u{bb}".contains(c);
+    let name = line.trim_matches(around);
+    let cut = name.len().saturating_sub(4);
+    if name.get(cut..).is_some_and(|end| end.eq_ignore_ascii_case(".app")) { name[..cut].trim_matches(around) } else { name }
+}
+
+/// Some of Apple's own apps are outside the folders Robin opens apps from.
+fn system_app(name: &str) -> bool {
+    ["/System/Library/CoreServices", "/System/Library/CoreServices/Applications"].iter().any(|d| Path::new(d).join(format!("{name}.app")).exists())
+}
+
+/// The section a heading starts, also when it is written a little differently: "Never:", "Never do", "Ignored apps".
+fn section_of(heading: &str) -> Option<&'static str> {
+    Some(match raw_words(heading).join(" ").as_str() {
+        "never" | "never do" | "never do this" | "never do these" => "never",
+        "ask first" | "ask me first" | "always ask" | "always ask first" => "ask first",
+        "allowed" | "allow" => "allowed",
+        "quiet hours" | "quiet hour" | "quiet times" | "quiet time" => "quiet hours",
+        "ignore apps" | "ignore app" | "ignored apps" | "ignored app" | "apps to ignore" | "ignore these apps" => "ignore apps",
+        "when" => "when",
+        _ => return None,
+    })
+}
+
 /// The words of a line that take part in a match, as the user wrote them.
 fn keywords(line: &str) -> Vec<String> {
     raw_words(line).into_iter().filter(|w| w.len() > 1 && !STOP.contains(&w.as_str())).collect()
@@ -175,9 +225,11 @@ pub fn check(line: &str, installed: &AppIndex) -> Rule {
 impl Rules {
     pub fn parse(text: &str) -> Rules {
         let mut r = Rules::default();
-        let mut section = String::new();
+        // The section and whether a heading started it at all.
+        let (mut section, mut headed) = (None, false);
         let mut in_comment = false;
-        for raw in text.lines() {
+        // An editor may start the file with a byte order mark.
+        for raw in text.trim_start_matches('\u{feff}').lines() {
             let mut line = raw.trim().to_string();
             if in_comment {
                 if let Some(i) = line.find("-->") {
@@ -198,22 +250,23 @@ impl Rules {
                 }
             }
             let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            if let Some(h) = line.strip_prefix('#') {
-                let h = h.trim_start_matches('#').trim();
-                // Only `##` headings start a section. A `#` title line does not.
-                if line.starts_with("##") {
-                    section = h.to_lowercase();
-                }
+            // Nothing, or a line drawn across the page.
+            if line.chars().all(|c| matches!(c, '-' | '=' | '*' | '_')) {
                 continue;
             }
             let item = strip_bullet(line);
+            // "# Never", "**Never**" and "Never:" start a section too. A `#` title that names none does not end one.
+            let known = if item == line { section_of(line) } else { None };
+            if known.is_some() || line.starts_with('#') {
+                if known.is_some() || line.starts_with("##") {
+                    (section, headed) = (known, true);
+                }
+                continue;
+            }
             if item.is_empty() {
                 continue;
             }
-            match section.as_str() {
+            match section.unwrap_or("") {
                 "never" => r.never.push(Rule::parse(item)),
                 "ask first" => r.ask_first.push(Rule::parse(item)),
                 "allowed" => r.allowed.push(item.to_string()),
@@ -231,7 +284,7 @@ impl Rules {
                     }
                     r.when.extend(w);
                 }
-                _ => {}
+                _ => r.unplaced += (headed || item != line) as usize,
             }
         }
         r
@@ -239,9 +292,57 @@ impl Rules {
 
     /// The card for lines Robin cannot follow: how many and where, never what they say.
     pub fn problem(&self) -> Option<String> {
-        let part = |n: usize, section: &str| (n > 0).then(|| format!("{n} {} under {section}", if n == 1 { "line" } else { "lines" }));
-        let parts: Vec<String> = [part(self.unread.0, "Quiet hours"), part(self.unread.1, "When")].into_iter().flatten().collect();
-        (!parts.is_empty()).then(|| format!("I can\u{2019}t follow {} in rules.md.", parts.join(" and ")))
+        let wordless = |rules: &[Rule]| rules.iter().filter(|r| r.words.is_empty()).count();
+        let places = [
+            (wordless(&self.never), "Never"),
+            (wordless(&self.ask_first), "Ask first"),
+            (self.unread.0, "Quiet hours"),
+            (self.unread.1, "When"),
+            (self.unplaced, "a heading I don\u{2019}t know"),
+        ];
+        let parts: Vec<String> = places.iter().filter(|(n, _)| *n > 0).map(|(n, at)| format!("{n} {} under {at}", if *n == 1 { "line" } else { "lines" })).collect();
+        let listed = match parts.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            _ => parts.concat(),
+        };
+        let mut said = vec![];
+        if !listed.is_empty() {
+            said.push(format!("I can\u{2019}t follow {listed} in rules.md."));
+        }
+        let lost = self.found.0.read().unwrap().as_ref().map_or(0, |f| f.1);
+        if lost > 0 {
+            said.push(format!("I can\u{2019}t find {lost} {} under Ignore apps in rules.md.", if lost == 1 { "app" } else { "apps" }));
+        }
+        (!said.is_empty()).then(|| said.join(" "))
+    }
+
+    /// Looks up the apps that the lines under `## Ignore apps` mean, so that "Chrome" is Google Chrome and "Zoom" is
+    /// zoom.us. Until then a line counts as written. Returns how many lines name no app Robin can find.
+    pub fn find_apps(&self, installed: &AppIndex) -> usize {
+        let (mut names, mut lost) = (vec![], 0);
+        for line in &self.ignore_apps {
+            let whole = app_name(line);
+            // "Zoom, Slack" on one line.
+            let parts = if installed.meant(whole).is_empty() { whole.split([',', ';']).map(app_name).collect() } else { vec![whole] };
+            let mut all = true;
+            for name in parts.into_iter().filter(|n| !n.is_empty()) {
+                let meant = installed.meant(name);
+                all &= !meant.is_empty() || system_app(name);
+                names.push(name.to_string());
+                names.extend(meant);
+            }
+            lost += !all as usize;
+        }
+        *self.found.0.write().unwrap() = Some((names, lost));
+        lost
+    }
+
+    /// Every name under which an app is ignored: as written, and the apps found for it.
+    pub fn ignored_names(&self) -> Vec<String> {
+        match &*self.found.0.read().unwrap() {
+            Some((names, _)) => names.clone(),
+            None => self.ignore_apps.iter().map(|l| app_name(l).to_string()).collect(),
+        }
     }
 
     /// The tightest verdict the user's rules give on a described action ("send an email to Dana") that concerns `apps`:
@@ -256,9 +357,10 @@ impl Rules {
         any(&self.ask_first).then_some(Decision::Ask)
     }
 
-    /// App names are compared case-insensitively. Used to extend the capture denylist.
+    /// An app on the ignore list, by any of the names in [`Rules::ignored_names`]. Used to extend the capture denylist.
     pub fn ignores_app(&self, app: &str) -> bool {
-        self.ignore_apps.iter().any(|a| plain_name(a) == plain_name(app))
+        let key = name_key(app);
+        !key.is_empty() && self.ignored_names().iter().any(|a| name_key(a) == key)
     }
 
     /// What Robin calls the app that runs as `name` and has all of `names`: the one on the ignore list, so that
@@ -617,10 +719,42 @@ mod tests {
     }
 
     #[test]
-    fn heading_is_case_insensitive_and_unknown_sections_are_ignored() {
-        let r = Rules::parse("## NEVER\n- buy things\n## Notes\n- whatever\n");
-        assert_eq!(texts(&r.never), vec!["buy things"]);
-        assert!(r.allowed.is_empty());
+    fn a_heading_counts_as_people_write_it_and_an_unknown_one_is_reported() {
+        for heading in ["## NEVER", "## Never:", "## Never do", "# Never", "### Never", "**Never**", "Never:", "\u{feff}## Never"] {
+            let r = Rules::parse(&format!("{heading}\n- buy things\n"));
+            assert_eq!((texts(&r.never), r.problem()), (vec!["buy things"], None), "{heading}");
+        }
+        for heading in ["## Ignored apps", "## Ignore app", "## Apps to ignore"] {
+            assert!(Rules::parse(&format!("{heading}\n- Mail\n")).ignores_app("Mail"), "{heading}");
+        }
+        let said = |text: &str| Rules::parse(text).problem();
+        assert_eq!(said("## Nver\n- send\n- pay\n").as_deref(), Some("I can\u{2019}t follow 2 lines under a heading I don\u{2019}t know in rules.md."));
+        assert!(said("- send\n").is_some(), "no heading at all");
+        assert!(said("## Never\n- it\n").is_some(), "a line without a word to go by");
+        let r = Rules::parse("Some notes for myself.\n\n## Never\n- send\n\n---\n# More\n- pay\n");
+        assert_eq!((texts(&r.never), r.problem()), (vec!["send", "pay"], None), "a title does not end a section");
+    }
+
+    #[test]
+    fn an_ignored_app_is_found_by_the_name_a_person_writes() {
+        // The file system gives "\u{fc}" as two characters.
+        let names = ["Mail", "Proton Mail", "zoom.us", "Microsoft Outlook", "Microsoft Teams", "Google Chrome", "Visual Studio Code", "1Password", "Adobe Photoshop 2026", "Bu\u{308}cher"];
+        let apps = AppIndex::from_entries(names.map(|n| AppEntry::new(format!("/Applications/{n}.app").into(), None)).into());
+        let read = |line: &str| {
+            let r = Rules::parse(&format!("## Ignore apps\n- {line}\n"));
+            r.find_apps(&apps);
+            r
+        };
+        for (line, app) in [
+            ("Zoom", "zoom.us"), ("Outlook", "Microsoft Outlook"), ("Chrome", "Google Chrome"), ("VS Code", "Visual Studio Code"), ("1Password.app", "1Password"), ("\"Mail\"", "Mail"),
+            ("Mail.", "Mail"), ("the Mail app", "Mail"), ("MS Teams", "Microsoft Teams"), ("Photoshop", "Adobe Photoshop 2026"), ("B\u{fc}cher", "Bu\u{308}cher"), ("Slack, Zoom", "zoom.us"),
+        ] {
+            assert!(read(line).ignores_app(app) && read(line).ignored_names().contains(&app.to_string()), "{line}");
+        }
+        assert!(!read("Mail").ignores_app("Proton Mail") && !read("Chrome").ignores_app("Mail"));
+        assert_eq!(read("Chrome").problem(), None);
+        assert_eq!(read("Zomo").problem().as_deref(), Some("I can\u{2019}t find 1 app under Ignore apps in rules.md."));
+        assert!(read("Zomo").ignores_app("Zomo"), "it still counts as written");
     }
 
     #[test]

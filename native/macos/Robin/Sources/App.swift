@@ -74,6 +74,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self, nowMs() - self.ownEscAt > 500 else { return }
             self.daemon.send(["type": "user_input", "kind": "esc", "t": nowMs()])
         }
+        ink.onTextClosed = { [weak self] id in self?.daemon.send(["type": "card_closed", "id": id]) }
         presence.onScreensChanged = { [weak self] in self?.choice.relayout() }
         ink.onShown = { [weak self] id, snapped in
             self?.daemon.send(["type": "ink_shown", "id": id, "t_shown": nowMs(), "snapped": snapped])

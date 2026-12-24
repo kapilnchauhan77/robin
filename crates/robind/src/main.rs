@@ -2592,6 +2592,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 o.extend(b.hands.on_user_input(now, &kind, key.as_deref()));
                                 o
                             }
+                            Incoming::CardClosed { id } => {
+                                eprintln!("robind: card_closed {id}");
+                                b.look.on_card_closed(now, &id)
+                            }
                             Incoming::Choice { id, ok, option, text, why } => {
                                 b.screen.answered(&id);
                                 // Another card took this one's place: the user never answered it, so it is not a dismissal.

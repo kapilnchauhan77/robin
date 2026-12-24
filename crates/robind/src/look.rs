@@ -1086,6 +1086,16 @@ impl Look {
         out
     }
 
+    /// The user closed the growing text: the rest is not wanted either, as after "Robin, clear". Nothing is said, no
+    /// job starts, and the daemon ends the model's turn. Too late once the whole answer went out.
+    pub fn on_card_closed(&mut self, now: f64, id: &str) -> Vec<Out> {
+        let Some(i) = self.reqs.iter().position(|r| r.id == id && r.growing && !r.card_sent) else { return vec![] };
+        let r = self.reqs.remove(i);
+        let mut out = self.on_hook(now, &Hook::Clear);
+        out.push(Out::Audit(self.record(now, &r, Some("closed"))));
+        out
+    }
+
     /// The model finished: its whole text, or an error code (see [`model_down`], `model`, `model_timeout`).
     pub fn on_model_done(&mut self, now: f64, id: &str, attempt: u32, result: Result<String, String>) -> Vec<Out> {
         let mut out = vec![];
@@ -1813,6 +1823,28 @@ mod tests {
             assert!(l.on_say(40_100.0, &id, 1, "It is in".into()).is_empty());
             assert!(l.on_model_done(40_200.0, &id, 1, Ok(ANSWER.into())).is_empty());
         }
+    }
+
+    #[test]
+    fn an_answer_closed_while_it_grows_is_not_said_and_starts_no_job() {
+        let answer = r#"{"marks":[],"say":"It is long.","heavy":{"why":"many files","kind":"research"}}"#;
+        let mut l = Look::new("haiku");
+        let id = asked(&mut l, 1, "what am i looking at", 0.0);
+        assert!(l.on_card_closed(500.0, &id).is_empty() && l.busy(), "no text yet: nothing to close");
+        l.on_say(600.0, &id, 1, "It is".into());
+        assert!(l.on_card_closed(650.0, "l99").is_empty() && l.busy(), "another question");
+        let o = l.on_card_closed(700.0, &id);
+        assert!(matches!(sends(&o)[..], [Outgoing::ClearInk, Outgoing::Presence { state: PresenceState::Idle, .. }]), "{o:?}");
+        assert_eq!((audits(&o).len(), &audits(&o)[0]["error"]), (1, &json!("closed")));
+        assert!(!l.busy() && !l.wants(&id, 1), "the model's turn ends");
+        assert!(l.on_model_done(900.0, &id, 1, Ok(answer.into())).is_empty());
+        assert!(l.take_heavy().is_none() && !l.take_answered());
+        // The whole answer went out just before the message came: it stands, and is recorded once.
+        let id = asked(&mut l, 2, "where is x", 1000.0);
+        l.on_say(1600.0, &id, 1, "It".into());
+        l.on_model_done(1900.0, &id, 1, Ok(ANSWER.into()));
+        assert!(l.on_card_closed(1910.0, &id).is_empty() && l.take_answered());
+        assert_eq!(audits(&l.on_ink_shown(1950.0, &id, 1940.0, 0))[0]["ok"], true);
     }
 
     #[test]

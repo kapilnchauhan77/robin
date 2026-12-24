@@ -73,10 +73,14 @@ struct GrowingAnswer {
         return open
     }
 
-    /// The card went, or shows something else now. `byUser`: Esc on the text itself.
-    mutating func close(byUser: Bool = false) {
-        if open && byUser { dismissed = true }
-        open = false
+    /// The card went, or shows something else now. `byUser`: Esc on the text itself. Returns the id of the text the
+    /// user closed, if one was growing.
+    @discardableResult
+    mutating func close(byUser: Bool = false) -> String? {
+        defer { open = false }
+        guard open && byUser else { return nil }
+        dismissed = true
+        return id
     }
 
     /// A whole card came, with the id of the text it ends. False: the user closed that text, so its card stays away.
@@ -101,6 +105,8 @@ final class InkOverlay {
     weak var choice: ChoiceCard?
     /// Esc went to the hot key, so no key monitor saw it.
     var onEsc: (() -> Void)?
+    /// Esc closed an answer that was still arriving: robind must not say the rest of it.
+    var onTextClosed: ((String) -> Void)?
     /// Bumped by clear (Robin, clear / Esc) and by each new request: ink prepared for an older one is dropped.
     private(set) var requestGen = 0
     /// The screen the presence mark is on: the card goes there too.
@@ -114,7 +120,13 @@ final class InkOverlay {
     var afterDraw: (() -> Void)?
 
     init() {
-        esc.onPress = { [weak self] in self?.answer.close(byUser: true); self?.clear(); self?.onEsc?() }
+        esc.onPress = { [weak self] in
+            guard let self else { return }
+            let closed = self.answer.close(byUser: true)
+            self.clear()
+            if let closed { self.onTextClosed?(closed) }
+            self.onEsc?()
+        }
         card.keepClear = { [weak self] in self?.choice?.frame }
         card.onVisibility = { [weak self] in self?.syncEsc() }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
@@ -194,7 +206,7 @@ final class InkOverlay {
     /// `id`: the screen question whose growing text this card ends.
     func showCard(_ text: String, ttlMs: Double, error: Bool, id: String? = nil) {
         guard answer.end(id) else { log("card \(id ?? "") dropped (closed by the user)"); return }
-        card.show(text, ttlMs: ttlMs, error: error)
+        card.show(text, ttlMs: ttlMs, error: error, ends: id != nil)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in self?.afterDraw?() }
     }
 
@@ -375,8 +387,10 @@ final class Card {
     var keepClear: (() -> NSRect?)?
     private var current: (String, Bool)?
     private(set) var isShowing = false
-    /// The text is still arriving: full width, so the words already there do not move sideways with each new one.
-    private var growing = false
+    /// The text arrived bit by bit: full width, and the place of the longest text, so that words already there stay
+    /// where they are with each new one and when the whole answer ends it.
+    private var grown = false
+    private lazy var lineH = ceil(text.font.map(NSLayoutManager().defaultLineHeight) ?? 0)
     var onVisibility: (() -> Void)?
     var screen: (() -> NSScreen?)?
     /// Room kept under the text for buttons, a minimum width, and a callback with the placed frame (choice card).
@@ -386,8 +400,9 @@ final class Card {
     /// Dragging the text out ends an answer card. A choice card stays: its buttons still need their text.
     var hideAfterDrag = true
 
-    init() {
-        panel = makePanel(NSRect(x: 0, y: 0, width: 300, height: 40), level: .statusBar)
+    /// `panel`: the tests bring one that never comes on the screen.
+    init(panel: NSPanel = makePanel(NSRect(x: 0, y: 0, width: 300, height: 40), level: .statusBar)) {
+        self.panel = panel
         effect.material = .hudWindow
         effect.appearance = NSAppearance(named: .darkAqua)
         effect.state = .active
@@ -440,12 +455,15 @@ final class Card {
     /// Under the presence mark, unless that covers a mark: then at the bottom of the screen.
     private func place(_ w: CGFloat, _ h: CGFloat) {
         guard let (screen, topY) = top() else { return }
-        var f = NSRect(x: (screen.frame.midX - w / 2).rounded(), y: topY - h, width: w, height: h)
+        // The room the card may take: a grown text keeps its top edge while it gets longer.
+        let room = grown ? max(h, lineH * CGFloat(Card.maxLines) + 22 + extraBottom) : h
+        var f = NSRect(x: (screen.frame.midX - w / 2).rounded(), y: topY - room, width: w, height: room)
         let avoid = self.avoid + [keepClear?()].compactMap { $0 }
         if avoid.contains(where: { $0.intersects(f) }) {
             f.origin.y = screen.visibleFrame.minY + 28
-            if avoid.contains(where: { $0.intersects(f) }) { f.origin.y = screen.visibleFrame.midY - h / 2 }
+            if avoid.contains(where: { $0.intersects(f) }) { f.origin.y = screen.visibleFrame.midY - room / 2 }
         }
+        f = NSRect(x: f.minX, y: f.maxY - h, width: w, height: h)
         panel.setFrame(f, display: true)
         onPlaced?(f)
     }
@@ -461,15 +479,16 @@ final class Card {
         text.textColor = error ? rgb(0xFF8A8A) : NSColor.white.withAlphaComponent(0.95)
         text.preferredMaxLayoutWidth = maxW - 32
         let fit = size(s)
-        let w = growing ? maxW : max(fit.width + 32, minWidth), h = fit.height + 22 + extraBottom
+        let w = grown ? maxW : max(fit.width + 32, minWidth), h = fit.height + 22 + extraBottom
         text.frame = NSRect(x: 16, y: 11 + extraBottom, width: fit.width + 1, height: fit.height)
         effect.frame = NSRect(x: 0, y: 0, width: w, height: h)
         place(w, h)
     }
 
-    func show(_ s: String, ttlMs: Double, error: Bool) {
+    /// `ends`: this is the whole of the text that grew on the card.
+    func show(_ s: String, ttlMs: Double, error: Bool, ends: Bool = false) {
         guard top() != nil else { log("card dropped: no screen"); return }
-        growing = false
+        grown = grown && isShowing && ends
         text.cell?.setAccessibilityElement(true)
         current = (s, error)
         layout(s, error: error)
@@ -482,7 +501,7 @@ final class Card {
     /// The answer so far, on the card that is up or on a new one. `show` ends it with the whole text and its own time.
     func grow(_ s: String) {
         guard top() != nil else { return }
-        growing = true
+        grown = true
         // VoiceOver gets the whole answer once, from `show`, not each piece of it.
         text.cell?.setAccessibilityElement(false)
         current = (s, false)

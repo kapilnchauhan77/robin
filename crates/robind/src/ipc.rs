@@ -130,6 +130,10 @@ pub enum Incoming {
         #[serde(default)]
         why: Option<String>,
     },
+    /// The user closed (Esc) the answer to screen question `id` while its text was still arriving (`card_text`).
+    CardClosed {
+        id: String,
+    },
     /// Files or text dropped on the presence mark (P6): the subject of the next request. Never logged.
     Dropped {
         #[serde(default)]
@@ -440,6 +444,8 @@ mod tests {
         // An app from before `card_text` must still read this one as a plain card.
         let v = serde_json::to_value(Outgoing::AnswerCard { id: "l3".into(), text: "It is here.".into(), ttl_ms: 8000, error: false }).unwrap();
         assert_eq!(v, serde_json::json!({"type": "card", "id": "l3", "text": "It is here.", "ttl_ms": 8000, "error": false}));
+        let m: Incoming = serde_json::from_str(r#"{"type":"card_closed","id":"l3"}"#).unwrap();
+        assert_eq!(m, Incoming::CardClosed { id: "l3".into() });
     }
 
     #[test]

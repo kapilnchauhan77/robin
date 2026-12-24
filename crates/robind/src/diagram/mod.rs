@@ -70,6 +70,9 @@ const SPARE_AGAIN_MS: f64 = 5000.0;
 const SPARE_MAX_AGE_MS: f64 = 4.0 * 3_600_000.0;
 /// A spare still warming up after this long may be stuck. A start opens its own session then.
 const SPARE_WARM_MS: f64 = 6000.0;
+/// Without Claude, a new drawing waits this long for a Codex that is still starting, and tries it again this often.
+const CODEX_WAIT_MS: f64 = 20_000.0;
+const CODEX_AGAIN_MS: f64 = 1000.0;
 const RECENT_PIECES: usize = 4;
 
 pub const DRAWING_LABEL: &str = "Drawing… (say “stop drawing” to end)";
@@ -992,6 +995,9 @@ const REMOVE_WHAT: &str = "Remove what? Say “Robin, remove” and the name.";
 /// The same when the drawing is ending, where no order is taken any more.
 const NOT_REMOVED: &str = "I missed what to remove, so it is still there.";
 
+/// The card when Codex kept missing its start and there is no Claude.
+const CODEX_LATE: &str = "Codex did not start in time. Say “Robin, start a diagram” to try again.";
+
 /// Before talk that may hold a request. The system prompt says what to do with it.
 pub const MAYBE: &str = "Heard, may hold a request to you: ";
 
@@ -1162,6 +1168,10 @@ struct Active {
     end_waits: bool,
     /// Since when nothing speaks against that end.
     end_clear: Option<f64>,
+    /// Claude may not be used: signed out, or not on the user's subscription.
+    no_claude: bool,
+    /// When to try Codex again, which is still starting.
+    codex_at: Option<f64>,
 }
 
 impl Active {
@@ -1212,6 +1222,8 @@ impl Active {
             before_point: 0,
             end_waits: false,
             end_clear: None,
+            no_claude: false,
+            codex_at: None,
             missed: VecDeque::new(),
             lines: LineBuf::default(),
             url,
@@ -1441,6 +1453,7 @@ impl Ctl {
         if let Some(st) = &self.st {
             min(st.page_check_at);
             min(st.status_until);
+            min(st.codex_at);
             min(st.tracker.deadline());
             if st.end_waits && st.turn.is_none() && st.stopping.is_none() {
                 let now = now_ms();
@@ -1468,11 +1481,15 @@ impl Ctl {
 
     async fn spawn_session(&mut self, first: &str, seed_rev: u64) -> Option<Slot> {
         self.next_sid += 1;
-        let codex = self.cfg.codex.clone().filter(|c| c.is_up() && now_ms() >= self.codex_off_until);
+        let now = now_ms();
+        let claude = self.claude();
+        // Without Claude a new drawing always asks Codex: the user may have signed in since it last refused.
+        let ask = claude.is_none() && self.is_new(now) && now >= self.codex_off_until;
+        let codex = self.cfg.codex.clone().filter(|c| self.codex_works(now) || ask && c.fault().as_deref() != Some("codex_limit"));
         let spawned = match codex {
             Some(c) => Ok(Session::spawn_codex(self.next_sid, c, self.sess_tx.clone())),
             None => {
-                let claude = self.cfg.claude.clone()?;
+                let claude = claude?;
                 let _ = std::fs::create_dir_all(&self.cwd);
                 Session::spawn(self.next_sid, &claude, &self.cfg.model, &self.cwd, self.sess_tx.clone())
             }
@@ -1530,6 +1547,31 @@ impl Ctl {
         now >= self.codex_off_until && self.cfg.codex.as_ref().is_some_and(|c| !refuses(c))
     }
 
+    fn is_new(&self, now: f64) -> bool {
+        self.st.as_ref().is_some_and(|st| now < st.started + CODEX_WAIT_MS)
+    }
+
+    /// The drawing is new and can still wait for a Codex that is starting.
+    fn codex_comes(&self, now: f64) -> bool {
+        self.is_new(now) && self.codex_may_start(now)
+    }
+
+    /// The Claude CLI, unless this drawing met one it may not use.
+    fn claude(&self) -> Option<PathBuf> {
+        self.cfg.claude.clone().filter(|_| !self.st.as_ref().is_some_and(|st| st.no_claude))
+    }
+
+    /// Neither Codex nor Claude serves the new drawing: what the mark says, and a card with what to do about it.
+    fn no_model(&self) -> &'static str {
+        let Some(codex) = self.cfg.codex.as_ref().filter(|_| self.claude().is_none()) else { return "Claude did not start" };
+        let text = match codex.fault().as_deref() {
+            None | Some("codex_timeout" | "codex_down" | "codex_error") => CODEX_LATE,
+            Some(e) => crate::look::model_down(e).unwrap_or(crate::look::ERR_NO_CLAUDE),
+        };
+        self.send(Out::Send(Outgoing::Card { text: text.into(), ttl_ms: crate::look::card_ttl(text), error: true }));
+        "Codex did not start"
+    }
+
     /// A drawing that starts now can use the spare.
     fn spare_good(&self, now: f64) -> bool {
         let (Some(s), Some(codex)) = (&self.spare, &self.cfg.codex) else { return false };
@@ -1565,7 +1607,9 @@ impl Ctl {
 
     /// The spare for a drawing that starts now. One that is no good is thrown away.
     fn take_spare(&mut self, now: f64) -> Option<Slot> {
-        if !self.spare_good(now) {
+        // Its app-server is starting: without Claude nothing is faster.
+        let opening = self.spare.as_ref().is_some_and(|s| s.first.is_some()) && self.claude().is_none() && self.codex_comes(now);
+        if !opening && !self.spare_good(now) {
             self.drop_spare();
             return None;
         }
@@ -1724,8 +1768,9 @@ impl Ctl {
             None => self.spawn_session(WARM_TURN, 0).await,
         };
         if slot.is_none() {
+            let label = self.no_model();
             self.st = None;
-            self.fail_start("claude_start", "Claude did not start");
+            self.fail_start("claude_start", label);
             return;
         }
         self.st.as_mut().unwrap().cur = slot;
@@ -2159,6 +2204,7 @@ impl Ctl {
         if self.spare.as_ref().is_some_and(|s| s.s.id == sid) {
             return self.on_spare(now, ev).await;
         }
+        let no_claude = self.claude().is_none();
         let Some(st) = self.st.as_mut() else { return };
         let is_cur = st.cur.as_ref().is_some_and(|s| s.s.id == sid);
         let is_next = st.next.as_ref().is_some_and(|s| s.s.id == sid);
@@ -2203,6 +2249,14 @@ impl Ctl {
                             eprintln!("robind: diagram session write failed: {e}");
                         }
                     }
+                }
+                // Codex is up or still starting: the drawing goes there, and Claude is not asked again.
+                Err(_) if is_cur && self.codex_comes(now) => {
+                    let st = self.st.as_mut().unwrap();
+                    if let Some(old) = st.cur.take() {
+                        old.s.kill();
+                    }
+                    (st.no_claude, st.codex_at) = (true, Some(now));
                 }
                 Err(p) => {
                     eprintln!("robind: claude account not usable ({}): refusing", if p.is_some() { "signed out" } else { "API key or other provider" });
@@ -2327,6 +2381,18 @@ impl Ctl {
                 self.finish_stop_if_done();
             }
             Event::Exited => {
+                // The app-server is not up yet and nothing was sent: the talk waits for the next try.
+                if is_cur && slot.s.is_codex() && slot.first.is_some() && no_claude {
+                    if self.codex_comes(now) {
+                        let st = self.st.as_mut().unwrap();
+                        st.cur = None;
+                        st.codex_at = Some(now + CODEX_AGAIN_MS);
+                    } else {
+                        let label = self.no_model();
+                        self.stop("claude_start", Some(label));
+                    }
+                    return;
+                }
                 if slot.s.is_codex() {
                     self.codex_off_until = now + CODEX_OFF_MS;
                 }
@@ -2598,6 +2664,15 @@ impl Ctl {
         }
         if self.nobody_draws() && self.spare_at.is_some_and(|t| now + 0.5 >= t) {
             self.check_spare(now);
+        }
+        if self.st.as_mut().is_some_and(|st| st.codex_at.take_if(|t| now + 0.5 >= *t).is_some()) {
+            let slot = self.spawn_session(WARM_TURN, 0).await;
+            if slot.is_none() {
+                let label = self.no_model();
+                self.stop("claude_start", Some(label));
+                return;
+            }
+            self.st.as_mut().unwrap().cur = slot;
         }
         let Some(st) = self.st.as_mut() else { return };
         if !st.lesson && now >= st.last_speech + IDLE_END_MS {
@@ -3182,6 +3257,81 @@ mod tests {
             assert!(c.spare.is_none() && c.spare_at.unwrap() > now_ms());
         }
         assert_eq!(c.cfg.codex.as_ref().unwrap().launches(), 1);
+    }
+
+    /// Runs the session events and the timers until `done`.
+    async fn run_until(c: &mut Ctl, events: &mut UnboundedReceiver<(u64, Event)>, done: impl Fn(&Ctl) -> bool) {
+        for _ in 0..1500 {
+            if done(c) {
+                return;
+            }
+            if let Ok(Some((sid, ev))) = tokio::time::timeout(Duration::from_millis(20), events.recv()).await {
+                c.on_session(sid, ev).await;
+            }
+            c.tick().await;
+        }
+        panic!("it never came");
+    }
+
+    #[tokio::test]
+    async fn a_drawing_that_starts_before_codex_does_waits_for_it_and_draws_what_was_said() {
+        for why in ["no Claude", "no Claude, no spare", "Claude signed out"] {
+            let f = crate::codex::fake::Fake::new();
+            f.fail_launches.store(1, Ordering::SeqCst);
+            let (mut c, mut seen, mut events, dir) = cold_codex_ctl(&f);
+            if why != "no Claude, no spare" {
+                c.make_spare(now_ms());
+            }
+            if why == "Claude signed out" {
+                std::fs::create_dir_all(&dir).unwrap();
+                let cli = dir.join("claude");
+                std::fs::write(&cli, "#!/bin/sh\nexec /bin/cat >/dev/null\n").unwrap();
+                std::fs::set_permissions(&cli, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+                c.cfg.claude = Some(cli);
+            }
+            c.start(Some("the checkout flow".into())).await;
+            let said = "the web app calls the api and the api writes every order into the database";
+            c.on_transcript(&tr(1, said, true, Some(now_ms())), false).await;
+            if why == "Claude signed out" {
+                let sid = c.st.as_ref().unwrap().cur.as_ref().unwrap().s.id;
+                c.on_session(sid, Event::Account(session::Account { provider: Some("firstParty".into()), ..Default::default() })).await;
+            }
+            run_until(&mut c, &mut events, |c| c.st.as_ref().expect(why).turns > 0 && c.st.as_ref().unwrap().queue.is_empty()).await;
+            run_until(&mut c, &mut events, |_| f.seen.lock().unwrap().asked.join("\n").contains(said)).await;
+            let asked = f.seen.lock().unwrap().asked.join("\n");
+            for x in ["start a diagram of the checkout flow", said] {
+                assert_eq!(asked.matches(x).count(), 1, "{why}: {x:?} in {asked:?}");
+            }
+            assert!(marks(&mut seen).iter().all(|m| m.0 != PresenceState::Error), "{why}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_drawing_that_no_model_can_serve_says_what_to_do() {
+        for (account, card) in [("", crate::look::ERR_CODEX_SIGNED_OUT), ("apiKey", crate::look::ERR_NO_CLAUDE), ("hangs", CODEX_LATE)] {
+            let mut f = crate::codex::fake::Fake::new();
+            (f.account, f.hang_start) = (account, account == "hangs");
+            let (mut c, mut seen, mut events, dir) = cold_codex_ctl(&f);
+            c.cfg.spare = false;
+            let codex = c.cfg.codex.clone().unwrap();
+            for launches in 1..=2 {
+                c.start(None).await;
+                if account == "hangs" {
+                    // The wait is over when this start fails.
+                    c.st.as_mut().unwrap().started -= CODEX_WAIT_MS;
+                }
+                run_until(&mut c, &mut events, |c| c.st.is_none()).await;
+                assert_eq!(codex.launches(), launches, "said again, Codex is asked again");
+                let shown: Vec<Outgoing> = std::iter::from_fn(|| seen.try_recv().ok()).filter_map(|o| if let Out::Send(m) = o { Some(m) } else { None }).collect();
+                let cards: Vec<_> = shown.iter().filter_map(|m| if let Outgoing::Card { text, error: true, .. } = m { Some(text.as_str()) } else { None }).collect();
+                assert_eq!(cards, [card]);
+                assert!(shown.iter().any(|m| matches!(m, Outgoing::Presence { state: PresenceState::Error, label: Some(l) } if l == "Codex did not start")));
+                // The backoff after a failed start.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[tokio::test]

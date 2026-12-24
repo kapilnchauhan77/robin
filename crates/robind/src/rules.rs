@@ -57,7 +57,8 @@ pub struct Rules {
     pub when: Vec<(String, String)>,
     /// Lines under `## Quiet hours` and `## When` that Robin cannot follow. The daemon tells the user ([`Rules::problem`]).
     pub unread: (usize, usize),
-    /// Lines under a heading Robin does not know, and list items above the first one.
+    /// Lines under a heading Robin does not know, also when they still count for the section around it, and list items
+    /// above the first heading.
     pub unplaced: usize,
     /// What `ignore_apps` means on this Mac.
     found: Found,
@@ -140,6 +141,20 @@ fn stem(w: &str) -> String {
     .to_string()
 }
 
+/// What a line of these words is about when it is written with more of them than the action needs: "make payments" and
+/// "move files to trash" are `pay` and `delet` with files.
+fn core(words: &[String]) -> Vec<String> {
+    const ACTS: &[&str] = &["pay", "order", "delet", "send", "sign", "post", "publish", "shar", "submit"];
+    let light = |w: &String| matches!(w.as_str(), "mak" | "plac" | "mov" | "put");
+    let moves = words.iter().any(light);
+    let words = words.iter().map(|w| match w.as_str() {
+        "payment" => "pay".into(),
+        "bin" if moves => "delet".into(),
+        _ => w.clone(),
+    }).collect::<Vec<String>>();
+    if words.iter().any(|w| ACTS.contains(&w.as_str())) { words.into_iter().filter(|w| !light(w)).collect() } else { words }
+}
+
 impl Rule {
     fn parse(line: &str) -> Rule {
         // " in `Mail`" at the end is the app, not two more words: "Mail" and "Messages" have the same stem, so as a
@@ -152,14 +167,18 @@ impl Rule {
         Rule { text: line.to_string(), words: keywords(what), app }
     }
 
-    /// A line matches an action description when every keyword of the line is in the description. A line for one app
-    /// also needs that app among `apps`, the ones the action concerns: "" is one Robin does not know, which may be it.
+    /// A line matches an action description when every keyword of the line, or of its [`core`], is in the description. A
+    /// line for one app also needs that app among `apps`, the ones the action concerns: "" is one Robin does not know,
+    /// which may be it.
     ///
     /// A name in backticks that is no installed app is most likely a folder, a channel or a typo ("delete files in
     /// `Downloads`"). Such a line also matches by all its words, as one without backticks does, so it never stops
     /// counting in silence.
     fn matches(&self, desc_words: &HashSet<String>, apps: &[String], installed: &AppIndex) -> bool {
-        let all = |words: &[String]| !words.is_empty() && words.iter().all(|w| desc_words.contains(&stem(w)));
+        let all = |words: &[String]| {
+            let stems: Vec<String> = words.iter().map(|w| stem(w)).collect();
+            !stems.is_empty() && [&core(&stems), &stems].iter().any(|l| l.iter().all(|w| desc_words.contains(w)))
+        };
         let Some(app) = &self.app else { return all(&self.words) };
         let concerned = apps.iter().map(|a| a.trim()).any(|a| a.is_empty() || installed.same(a, app));
         concerned && all(&self.words) || !installed.has(app) && all(&keywords(&self.text))
@@ -225,8 +244,11 @@ pub fn check(line: &str, installed: &AppIndex) -> Rule {
 impl Rules {
     pub fn parse(text: &str) -> Rules {
         let mut r = Rules::default();
-        // The section and whether a heading started it at all.
-        let (mut section, mut headed) = (None, false);
+        // The section and how much the last heading weighs, 0 before the first one: "Never:" 1, "**Never**" 2, "# Never" 3,
+        // "## Never" 4.
+        let (mut section, mut headed) = (None, 0);
+        // Below a lighter heading in that section, which Robin does not know.
+        let mut below = false;
         let mut in_comment = false;
         // An editor may start the file with a byte order mark.
         for raw in text.trim_start_matches('\u{feff}').lines() {
@@ -255,17 +277,22 @@ impl Rules {
                 continue;
             }
             let item = strip_bullet(line);
-            // "# Never", "**Never**" and "Never:" start a section too. A `#` title that names none does not end one.
+            // "# Never", "**Never**" and "Never:" start a section too. A heading that names none ends the section of one
+            // that weighs no more: a `#` title does not end what `##` started.
             let known = if item == line { section_of(line) } else { None };
-            if known.is_some() || line.starts_with('#') {
-                if known.is_some() || line.starts_with("##") {
-                    (section, headed) = (known, true);
-                }
+            let bold = line.len() > 4 && ["**", "__"].iter().any(|m| line.starts_with(m) && line.trim_end_matches(':').ends_with(m));
+            let weight = if line.starts_with("##") { 4 } else if line.starts_with('#') { 3 } else if bold { 2 } else { 1 };
+            let heading = item == line && (weight > 1 || line.ends_with(':'));
+            if known.is_some() || weight == 4 || heading && headed > 0 && weight >= headed {
+                (section, headed, below) = (known, weight, false);
                 continue;
             }
-            if item.is_empty() {
+            if weight == 3 || item.is_empty() {
                 continue;
             }
+            // Nobody can say whether these lines are still the section's. They count for it, and the card tells.
+            r.unplaced += (below && !heading) as usize;
+            below |= heading && section.is_some();
             match section.unwrap_or("") {
                 "never" => r.never.push(Rule::parse(item)),
                 "ask first" => r.ask_first.push(Rule::parse(item)),
@@ -284,7 +311,7 @@ impl Rules {
                     }
                     r.when.extend(w);
                 }
-                _ => r.unplaced += (headed || item != line) as usize,
+                _ => r.unplaced += (headed > 0 || item != line) as usize,
             }
         }
         r
@@ -733,6 +760,28 @@ mod tests {
         assert!(said("## Never\n- it\n").is_some(), "a line without a word to go by");
         let r = Rules::parse("Some notes for myself.\n\n## Never\n- send\n\n---\n# More\n- pay\n");
         assert_eq!((texts(&r.never), r.problem()), (vec!["send", "pay"], None), "a title does not end a section");
+    }
+
+    #[test]
+    fn lines_under_an_unknown_heading_are_never_mixed_into_a_section_in_silence() {
+        let card = |n: usize| Some(format!("I can\u{2019}t follow {n} {} under a heading I don\u{2019}t know in rules.md.", if n == 1 { "line" } else { "lines" }));
+        for (text, never, ask) in [
+            ("# Never\n- pay\n# Programs to skip\n- Mail\n", vec!["pay"], vec![]),
+            ("# Allowed\n- open notes\n# Do not do\n- send mail\n", vec![], vec![]),
+            ("# Ask first\n- pay\n# Don't\n- delete\n", vec![], vec!["pay"]),
+            ("**Never**\n- pay\n**Programs to skip**\n- Mail\n", vec!["pay"], vec![]),
+            ("Never:\n- pay\nPrograms to skip:\n- Mail\n", vec!["pay"], vec![]),
+        ] {
+            let r = Rules::parse(text);
+            assert_eq!((texts(&r.never), texts(&r.ask_first), r.problem()), (never, ask, card(1)), "{text}");
+        }
+        // Inside a section it may be a group of its lines: they still refuse, and the card tells.
+        for heading in ["Money:", "**Money**"] {
+            let r = Rules::parse(&format!("## Never\n- send\n{heading}\n- pay\n- buy\n"));
+            assert_eq!((verdict(&r, "press Pay now", "Shop"), r.problem()), (Some(Decision::Refuse), card(2)), "{heading}");
+        }
+        let r = Rules::parse("## Never\n**send money**\n**delete files**\n");
+        assert_eq!((texts(&r.never), r.problem()), (vec!["**send money**", "**delete files**"], None), "lines that are only bold");
     }
 
     #[test]

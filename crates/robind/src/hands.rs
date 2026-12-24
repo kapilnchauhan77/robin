@@ -612,6 +612,12 @@ fn nav_keys(k: &str) -> bool {
     matches!(k, "tab" | "shift+tab" | "down" | "up" | "left" | "right" | "space" | "pagedown" | "pageup")
 }
 
+/// Keys whose effect depends on the control that has the focus: they press it, submit it or delete what is in it.
+fn on_focus(k: &str) -> bool {
+    let key = k.rsplit('+').next().unwrap_or(k).trim();
+    ["space", "return", "enter", "delete", "backspace", "del", "forwarddelete"].iter().any(|n| key.eq_ignore_ascii_case(n))
+}
+
 // MARK: task state
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1157,6 +1163,8 @@ const FIRST_ARGS: &[&str] = &[
 ];
 /// Most arguments on a card. It says how many more there are.
 const MAX_CARD_ARGS: usize = 6;
+/// Most characters of a list on a card (recipients, files), in whole entries.
+const MAX_CARD_LIST: usize = 80;
 
 /// One argument in words. A list or an object gives its values, and what is nested deeper shows as "\u{2026}".
 fn arg_text(v: &Value, depth: u32) -> String {
@@ -1177,13 +1185,27 @@ fn arg_text(v: &Value, depth: u32) -> String {
     }
 }
 
+/// An argument on a card. A list shows the entries that fit and says how many more there are.
+fn card_arg(v: &Value) -> String {
+    let Value::Array(l) = v else { return cut(&arg_text(v, 1), 40) };
+    let all: Vec<String> = l.iter().map(|x| arg_text(x, x.is_object() as u32)).filter(|x| !x.is_empty()).collect();
+    let mut text = String::new();
+    for (i, x) in all.iter().enumerate() {
+        if i > 0 && text.chars().count() + x.chars().count() + 2 > MAX_CARD_LIST {
+            return format!("{text} and {} more", all.len() - i);
+        }
+        text = if i == 0 { cut(x, MAX_CARD_LIST) } else { format!("{text}, {x}") };
+    }
+    text
+}
+
 /// " with to: dana@x.com, subject: Lunch and 2 more": the main arguments of a skill or tool call, for its card.
 fn card_args(args: &Value) -> String {
     let Some(o) = args.as_object() else { return String::new() };
     let rank = |k: &str| FIRST_ARGS.iter().position(|f| f.eq_ignore_ascii_case(k)).unwrap_or(FIRST_ARGS.len());
-    let mut a: Vec<(&String, String)> = o.iter().map(|(k, v)| (k, arg_text(v, 1))).filter(|(_, t)| !t.is_empty()).collect();
+    let mut a: Vec<(&String, String)> = o.iter().map(|(k, v)| (k, card_arg(v))).filter(|(_, t)| !t.is_empty()).collect();
     a.sort_by_key(|(k, _)| rank(k));
-    let shown: Vec<String> = a.iter().take(MAX_CARD_ARGS).map(|(k, v)| format!("{}: {}", cut(k, 20), cut(v, 40))).collect();
+    let shown: Vec<String> = a.iter().take(MAX_CARD_ARGS).map(|(k, v)| format!("{}: {v}", cut(k, 20))).collect();
     let more = a.len().saturating_sub(MAX_CARD_ARGS);
     match (shown.is_empty(), more) {
         (true, _) => String::new(),
@@ -1223,20 +1245,31 @@ fn in_downloads(path: &str) -> bool {
     rel.is_some_and(|r| r.to_lowercase().starts_with("downloads/") && !r.split('/').any(|c| c == ".."))
 }
 
-/// How a button that signs something starts in other languages. `risk_words` counts it as `send`, but "never sign" is not
-/// about every Send.
-const SIGN_LABELS: &[&str] =
-    &[" unterschreib", " unterzeich", " signier", " firma", " signer", " sottoscriv", " assina", " onderteken", "\u{7f72}\u{540d}", "\u{30b5}\u{30a4}\u{30f3}", "\u{c11c}\u{ba85}"];
+/// How a button that signs something starts, also in other languages. `risk_words` counts it as `send`, but "never sign" is
+/// not about every Send.
+const SIGN_LABELS: &[&str] = &[
+    " sign ", " unterschreib", " unterzeich", " signier", " firma", " f\u{ed}rma", " signer", " signez", " sottoscriv", " assinar", " assina ", " assine", " onderteken",
+    "\u{7f72}\u{540d}", "\u{7b7e}\u{7f72}", "\u{7c3d}\u{7f72}", "\u{7b7e}\u{5b57}", "\u{7c3d}\u{5b57}", "\u{7b7e}\u{540d}", "\u{7c3d}\u{540d}",
+    "\u{30b5}\u{30a4}\u{30f3}", "\u{c11c}\u{ba85}", "\u{939}\u{938}\u{94d}\u{924}\u{93e}\u{915}\u{94d}\u{937}\u{930}", "\u{938}\u{93e}\u{907}\u{928}",
+];
 
-/// Other words people write in a rule for an action of this class: "post" and "share" also stop a Send button.
-fn class_words(class: &str, label: &str) -> String {
+/// Other words people write in a rule for an action of this class: "post" and "share" also stop a Send button. A button
+/// that says only "Delete" may delete files, and what is signed is a document.
+fn class_words(class: &str, label: &str, app: &str) -> String {
+    let words = plain_words(label);
     match class {
         "send" => {
-            let label = format!(" {}", plain_words(label).join(" "));
+            // The words, and the label itself: Hindi signs split a word.
+            let label = format!(" {} {}", words.join(" "), label.to_lowercase());
             let sign = SIGN_LABELS.iter().any(|w| label.contains(w));
-            format!("send post publish share submit{}", if sign { " sign" } else { "" })
+            format!("send post publish share submit{}", if sign { " sign document contract agreement form" } else { "" })
         }
         "pay" => "pay order".into(),
+        "delete" => {
+            let named = words.iter().filter(|w| !matches!(w.as_str(), "move" | "to" | "now" | "all" | "permanently")).count();
+            let files = if words.is_empty() { plain_words(app).iter().any(|w| w == "finder") } else { named <= 1 };
+            format!("delete{}", if files { " file folder document item" } else { "" })
+        }
         c => c.into(),
     }
 }
@@ -1284,7 +1317,7 @@ fn rule_words(p: &Planned, app: &str, window: &str, risk: Option<&str>) -> Strin
             }
         }
     }
-    format!("{what} {} in {app} {window}", risk.map(|c| class_words(c, &p.label)).unwrap_or_default())
+    format!("{what} {} in {app} {window}", risk.map(|c| class_words(c, &p.label, app)).unwrap_or_default())
 }
 
 /// Is it a browser, by its name?
@@ -2010,11 +2043,16 @@ impl Hands {
                 let f = t.focused();
                 if let Some(f) = f {
                     label = f.label.clone();
+                    wire["into"] = json!(f.id);
                 }
                 safety::judge(&Check::Text { src: t.text_src(*src, f, text), target: f.map(|e| t.target(e)), text, window: &window, app })
             }
             Action::Key { keys } => {
                 wire["keys"] = json!(keys);
+                // What these keys do depends on the control that has the focus: the app sends them only while it has it.
+                if let Some(f) = t.focused().filter(|_| on_focus(keys)) {
+                    wire["into"] = json!(f.id);
+                }
                 class = safety::key_class(keys, t.focused().map(target)).or_else(|| t.focused().and_then(|f| safety::press_class(&t.target(f), &window)));
                 safety::judge(&Check::Key { keys, focused: t.focused().map(|e| t.target(e)), window: &window, app })
             }
@@ -2307,6 +2345,8 @@ impl Hands {
             st.error = (!ok).then(|| error.unwrap_or("failed").chars().take(MAX_STEP_ERROR).collect());
         }
         if let (true, Some(mail), Some(id)) = (ok, t.writing.take(), data.map(|d| arg_text(&d["id"], 1)).filter(|i| !i.is_empty())) {
+            // Mail gives an id again after it was reopened.
+            self.drafts.retain(|(d, _)| *d != id);
             self.drafts.push((id, mail));
             let old = self.drafts.len().saturating_sub(MAX_DRAFTS);
             self.drafts.drain(..old);
@@ -4214,10 +4254,14 @@ mod tests {
         for (rule, label) in [
             ("share", "Teilen"), ("sign", "Unterschreiben"), ("sign contracts for me", "Sign contract"), ("post in Mail", "Send"), ("publish", "Post"), ("erase", "Delete"),
             ("discard things", "Delete"), ("buy things", "Buy now"), ("order anything", "Pay now"),
+            ("payments", "Pay now"), ("payment", "Pay now"), ("make payments", "Pay now"), ("make purchases", "Buy now"), ("place an order", "Buy now"),
+            ("move to trash", "Delete"), ("move files to the trash", "Delete"), ("delete files", "Delete"), ("delete files", "Move to Bin"), ("sign documents", "Sign"),
+            ("sign", "Signez ici"), ("sign", "Assine"), ("sign", "\u{7b7e}\u{7f72}"), ("sign", "\u{7c3d}\u{7f72}"), ("sign", "\u{7b7e}\u{540d}"),
+            ("sign documents", "\u{939}\u{938}\u{94d}\u{924}\u{93e}\u{915}\u{94d}\u{937}\u{930} \u{915}\u{930}\u{947}\u{902}"),
         ] {
             assert!(refused(rule, label), "{rule}: {label}");
         }
-        for (rule, label) in [("sign", "Send"), ("erase", "Send"), ("buy things", "Bold"), ("share", "Delete")] {
+        for (rule, label) in [("sign", "Send"), ("erase", "Send"), ("buy things", "Bold"), ("share", "Delete"), ("delete files", "Delete message"), ("make payments", "Send"), ("move money", "Delete"), ("sign", "Cancelar assinatura")] {
             assert!(!refused(rule, label), "{rule}: {label}");
         }
     }
@@ -4275,6 +4319,13 @@ mod tests {
         let o = next(&mut h, 2000.0, r#"{"kind":"skill","name":"mail.send_draft","args":{"id":123}}"#);
         let text = sends(&o).iter().find_map(|m| if let Outgoing::ChoiceCard { text, .. } = m { Some(text.clone()) } else { None }).unwrap();
         assert!(text.starts_with("Run mail.send_draft with to: dana@example.com, subject: Lunch. "), "{text}");
+        // Mail was reopened and gives the same id to another draft: the card is about the one that would go now.
+        let cid = choice_id(&planned(&mut h, "", std_els(), r#"{"kind":"skill","name":"mail.compose","args":{"to":["dana.miller@example.com","boss@example.com","team@example.com","everyone@example.com"],"subject":"Plan","body":"Hi"}}"#)).unwrap();
+        let (id, _) = act(&h.on_choice(1000.0, &cid, true, None)).unwrap();
+        h.on_act_result(1100.0, &id, true, None, Some(&json!({"id": 123})));
+        let o = next(&mut h, 2000.0, r#"{"kind":"skill","name":"mail.send_draft","args":{"id":123}}"#);
+        let text = sends(&o).iter().find_map(|m| if let Outgoing::ChoiceCard { text, .. } = m { Some(text.clone()) } else { None }).unwrap();
+        assert!(text.starts_with("Run mail.send_draft with to: dana.miller@example.com, boss@example.com, team@example.com and 1 more, subject: Plan. "), "{text}");
         // A draft Robin did not write gets no card: nobody could say what it sends.
         let o = planned(&mut h, "", std_els(), r#"{"kind":"skill","name":"mail.send_draft","args":{"id":124}}"#);
         assert!(choice_id(&o).is_none() && act(&o).is_none() && h.mode() == Mode::Running);
@@ -4303,6 +4354,20 @@ mod tests {
         let o = planned(&mut hands(), "", std_els(), r#"{"kind":"click","x":220,"y":40}"#);
         let (_, wire) = act(&o).unwrap();
         assert_eq!((wire["under"].as_str(), wire.get("el")), (Some("e2"), None));
+    }
+
+    #[test]
+    fn typing_and_keys_name_the_control_with_the_focus_they_were_judged_by() {
+        // "Next" has the focus: space presses it without the OK.
+        let into = |action: &str| {
+            let mut next = el("e1", "AXButton", "Next", 10.0, 10.0);
+            next.focused = true;
+            let (_, wire) = act(&planned(&mut hands(), "", vec![next], action)).unwrap();
+            wire["into"].as_str().map(String::from)
+        };
+        assert_eq!(into(r#"{"kind":"key","keys":"space"}"#).as_deref(), Some("e1"));
+        assert_eq!(into(r#"{"kind":"type","text":"do it","src":"user"}"#).as_deref(), Some("e1"));
+        assert_eq!(into(r#"{"kind":"key","keys":"cmd+n"}"#), None, "a new window, whatever has the focus");
     }
 
     #[test]

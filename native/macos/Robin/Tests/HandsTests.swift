@@ -23,7 +23,7 @@ final class FakeScreen: AXAccess, @unchecked Sendable {
     var onPress: (AXUIElement) -> Void = { _ in }
     /// What came of keys and the mouse, in order.
     var events: [String] = []
-    /// Called at every question that an app has to answer, and how often all of an element was read.
+    /// Called at every question that an app has to answer, and how often all of an element, or its text, was read.
     var onAsk: () -> Void = {}
     private(set) var reads: [pid_t: Int] = [:]
     private var last: pid_t = 900_000
@@ -66,6 +66,7 @@ final class FakeScreen: AXAccess, @unchecked Sendable {
     func elements(_ el: AXUIElement, _ attr: String) -> [AXUIElement] { onAsk(); return lists[key(el)]?[attr] ?? [] }
     func string(_ el: AXUIElement, _ attr: String) -> String? {
         onAsk()
+        if attr == kAXValueAttribute { reads[key(el), default: 0] += 1 }
         let n = nodes[key(el)]
         switch attr {
         case kAXRoleAttribute: return n?.role
@@ -662,6 +663,9 @@ extension Tests {
         let text = String(repeating: "abcd efg", count: 200)
         check(r.act(["kind": "type", "text": text])["ok"] as? Bool == true && s.text(note) == text, "a long text")
         check(s.reads[s.key(note), default: 0] < 10, "the whole field is read \(s.reads[s.key(note), default: 0]) times for 100 parts")
+        let before = s.reads[s.key(note), default: 0]
+        r.act(["kind": "key", "keys": Array(repeating: "down", count: 50)])
+        check(s.reads[s.key(note), default: 0] - before < 10, "and \(s.reads[s.key(note), default: 0] - before) times for 50 arrows")
     }
 
     static func aButtonThatWakesUpAsAnotherOneIsLeftAlone() {

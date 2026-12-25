@@ -372,7 +372,7 @@ final class Hands {
                 else if i > 0, combos[i - 1].code == 48, combo.movesFocus { _ = await focusMoved(act) }
                 try mayGoOn(act, keys: true)
                 if combo.writes { try guardSecureFocus(act) }
-                now = keyboard()
+                now = keyboard(text: [48, 36].contains(combo.code))
                 if combo.movesFocus { act.left = now }
                 postKey(combo.code, combo.flags)
             }
@@ -833,7 +833,7 @@ final class Hands {
             try await flush()
             try await arrive()
             try mayGoOn(act, keys: true)
-            if ch == "\t" || oneLine { waiting = keyboard() }
+            if ch == "\t" || oneLine { waiting = keyboard(text: true) }
             if ch == "\t" { act.left = waiting }
             postKey(ch == "\t" ? 48 : 36, ch == "\t" ? [] : br)
             act.typed += ch.unicodeScalars.count
@@ -842,10 +842,10 @@ final class Hands {
         try await flush()
     }
 
-    /// What has the keyboard now. The text of a password field is not read.
-    private func keyboard() -> Keyboard {
+    /// What has the keyboard now, with its text when that is needed. The text of a password field is not read.
+    private func keyboard(text: Bool) -> Keyboard {
         let field = ax.focused(frontPid())
-        return Keyboard(field: field, text: field.flatMap(writing))
+        return Keyboard(field: field, text: text ? field.flatMap(writing) : nil)
     }
 
     private func writing(_ field: AXUIElement) -> String? {

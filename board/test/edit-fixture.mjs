@@ -256,6 +256,49 @@ await feed(graph);
 await settle();
 check('an undone drag puts the shape back', (await sent('edit')).length === 2 && Math.abs((await middle('rb-n-mail'))[1] - uy) < 3, await edits());
 
+// Robin draws one thing after the other, and the user goes on working on the board.
+const more = (n) => ({ ...graph, nodes: [...Array.from({ length: n }, (_, i) => ({ id: `new${i}`, label: `New part ${i}`, kind: 'box' })), ...graph.nodes] });
+for (const ms of [0, 100, 200]) {
+  const during = async (g, keys) => {
+    await feed(g);
+    await page.waitForTimeout(ms);
+    await page.keyboard.press(keys);
+    await settle();
+    await page.waitForTimeout(300);
+  };
+  await open();
+  await pick('rb-n-mail');
+  await during(more(1), 'Shift+ArrowDown');
+  const to = (await sent('edit')).at(-1);
+  const stands = (await scene()).find((e) => e.id === 'rb-n-mail');
+  check(`a shape moved with the keys ${ms} ms after a change by Robin stays there`, to?.id === 'mail' && to.y !== undefined && Math.abs(stands.y - to.y) < 1, await edits());
+  await during(more(2), 'Delete');
+  check('and a deletion', (await last()) === '{"type":"edit","id":"mail","deleted":true}' && !(await shows('rb-n-mail')) && (await shows('rb-n-new1')), await edits());
+  await during(more(3), 'Meta+Z');
+  check('and its undo', (await last()) === '{"type":"edit","id":"mail","deleted":false}' && (await shows('rb-n-mail')) && (await shows('rb-n-new2')), await edits());
+}
+
+await open();
+const type = async (x, y, text) => {
+  await page.mouse.dblclick(x, y);
+  await page.keyboard.type(text);
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(600);
+};
+await type(...(await middle('rb-e-db--mail')), 'sends');
+check('a label the user gives an arrow is sent', (await edits()) === '[{"type":"edit","from":"db","to":"mail","label":"sends"}]', await edits());
+const frameBox = await page.evaluate(() => window.__robinScreenBox('rb-g-be'));
+await type(frameBox.x + frameBox.w / 2, frameBox.y + frameBox.h - 12, 'Ours');
+await feed({ ...graph, title: 'Store' }); // on its way before robind knew
+await settle();
+const texts = (await scene()).filter((e) => e.type === 'text' && !e.isDeleted);
+/** Excalidraw draws a text in a shape only when the shape names it. */
+const seen = (t) => texts.filter((e) => e.text === t && (!e.containerId || bound.get(e.containerId)?.some((b) => b.id === e.id))).length;
+const bound = new Map((await scene()).map((e) => [e.id, e.boundElements]));
+check('and shows when Robin draws again, as does a text in the frame of a group', seen('sends') === 1 && seen('Ours') === 1 && (await sent('edit')).length === 1, JSON.stringify(texts.map((e) => [e.text, e.containerId])));
+await retype('rb-et-db--mail', 'mails');
+check('and can be changed again', (await last()) === '{"type":"edit","from":"db","to":"mail","label":"mails"}', await edits());
+
 await open();
 await retype('rb-gt-be', 'Servers');
 check('a group name edit is sent', (await last()) === '{"type":"edit","group":"be","label":"Servers"}', await edits());
@@ -314,7 +357,7 @@ robind.on('connection', (ws) => {
     for (const p of r.pages) if (p !== ws) p.send(r.scene);
   });
   ws.send(r.scene);
-  ws.send(JSON.stringify({ type: 'graph', rev: 1, graph }));
+  ws.send(JSON.stringify({ type: 'graph', rev: r.rev, graph: r.graph }));
 });
 const visit = async () => {
   const p = await browser.newPage({ viewport: { width: 1440, height: 900 } });
@@ -334,7 +377,7 @@ const box = async (p, x, y) => {
 };
 const onPage = (p, id) => p.evaluate((i) => Boolean(window.__robinScreenBox(i)), id);
 await page.close();
-room = { scene: '{"type":"scene","data":null}', got: [], pages: new Set() };
+room = { scene: '{"type":"scene","data":null}', got: [], pages: new Set(), rev: 1, graph };
 page = await visit();
 await box(page, 300, 650);
 await until(() => room.got.some((m) => added(m).length === 1));
@@ -380,7 +423,35 @@ const x = await page.evaluate((i) => window.__robinScreenBox(i).x, other);
 for (const p of room.pages) p.send(JSON.stringify({ type: 'scene', rev: 1, data: JSON.stringify(late) }));
 await page.waitForTimeout(500);
 check('an older scene does not move anything back', (await page.evaluate((i) => window.__robinScreenBox(i).x, other)) === x);
+
+// Text that is typed in one tab while Robin draws in both.
+await page.mouse.click(300, 820);
+await page.keyboard.press('t');
+await page.mouse.click(900, 780);
+await page.keyboard.type('Note');
+await page.keyboard.press('Escape');
+const noteIn = (m) => added(m).find((e) => e.text?.startsWith('Note'));
+await until(() => noteIn(room.got.at(-1)));
+const note = noteIn(room.got.at(-1)).id;
+await second.waitForFunction((id) => window.__robinScreenBox(id), note);
+await page.waitForTimeout(1500);
+const noteAt = await page.evaluate((i) => { const b = window.__robinScreenBox(i); return [b.x + b.w / 2, b.y + b.h / 2]; }, note);
+await page.mouse.dblclick(...noteAt);
+await page.keyboard.press('End');
+await page.keyboard.type('s');
+for (let i = 1; i <= 12; i++) {
+  Object.assign(room, { rev: room.rev + 1, graph: more(i % 6) });
+  for (const p of room.pages) p.send(JSON.stringify({ type: 'graph', rev: room.rev, graph: room.graph }));
+  await page.waitForTimeout(400);
+}
+await page.keyboard.press('Escape');
+await page.waitForTimeout(3000);
+check('text typed in one tab while Robin draws in two is kept', noteIn(JSON.parse(room.scene))?.text === 'Notes', noteIn(JSON.parse(room.scene))?.text);
 await second.close();
+Object.assign(room, { rev: room.rev + 1, graph });
+for (const p of room.pages) p.send(JSON.stringify({ type: 'graph', rev: room.rev, graph }));
+await page.waitForFunction(() => window.__robinCheck().shapes === 4);
+await page.waitForTimeout(600);
 
 await box(page, 800, 650);
 await page.mouse.dblclick(1100, 760);
@@ -390,7 +461,7 @@ await page.goto('about:blank');
 await until(() => room.got.length);
 await page.waitForTimeout(300);
 const closing = room.got.length ? added(room.got.at(-1)) : [];
-check('a closed tab leaves its last changes', closing.length === 5 && closing.some((e) => e.text === 'Not ready'), JSON.stringify(closing.map((e) => e.type)));
+check('a closed tab leaves its last changes', closing.length === 6 && closing.some((e) => e.text === 'Not ready'), JSON.stringify(closing.map((e) => e.type)));
 
 await browser.close();
 robind.close();

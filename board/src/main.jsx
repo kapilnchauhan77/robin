@@ -5,7 +5,7 @@ import { createRoot } from 'react-dom/client';
 import { Excalidraw, CaptureUpdateAction, restoreElements, serializeAsJSON } from '@excalidraw/excalidraw';
 import '@excalidraw/excalidraw/index.css';
 import { layoutToFit } from './layout.js';
-import { buildElements, bounds, ids, isRobin, tween } from './scene.js';
+import { PREFIX, buildElements, bounds, ids, isRobin, tween } from './scene.js';
 import { normalizeCallout, normalizeCode, normalizePoint } from './code.js';
 import { Callout, CodePanel, Ring, panelCss } from './panel.jsx';
 
@@ -14,6 +14,7 @@ const SAVE_DEBOUNCE_MS = 800;
 const USER_VIEW_HOLD_MS = 15000;
 const EDIT_DEBOUNCE_MS = 300;
 const FRAME_WAIT_MS = 250; // a page that is covered may get no frames
+const KEY_STEP = 5; // how far an arrow key with Shift moves a shape
 const MAX_LABEL = 48; // as robind cuts it (graph.rs)
 const MAX_SCENE = 60 * 2 ** 20; // robind takes messages up to 64 MB
 
@@ -31,9 +32,9 @@ let showCode = () => {};
 
 let latest = null; // {rev, graph} not yet drawn
 let busy = false;
-let settled = true; // the scene shows `shown` exactly (the last animation finished)
-// id -> Robin element as last drawn (target state). Always copies: Excalidraw changes the elements of the scene in place.
+// id -> Robin element as last written to the scene. Always copies: Excalidraw changes the elements of the scene in place.
 let shown = new Map();
+let written = 0; // sceneVersion() after that
 let userViewAt = 0;
 let saveTimer = null;
 let editTimer = null;
@@ -83,7 +84,8 @@ function sendScene(asked = false) {
     if (e.isDeleted) gone.set(e.id, Math.max(e.version, gone.get(e.id) ?? 0));
     else gone.delete(e.id);
   }
-  const elements = goal ? withOthers(goal) : all;
+  // While Robin draws, a new shape is still faint.
+  const elements = goal ? withOthers(goal) : busy || latest ? all.map((e) => (isRobin(e) ? { ...e, opacity: 100 } : e)) : all;
   const scene = (files) => serializeAsJSON(elements, api.getAppState(), files, 'local');
   let data = scene(api.getFiles());
   if (data.length > MAX_SCENE) {
@@ -149,6 +151,8 @@ function mergeScene({ data, rev = 0, gone: goneThere = {} }) {
   };
   own(here, (el, behind) => mine.set(el.id, { el, behind }));
   own(there, (el, behind) => {
+    // robind has a label from the page where it was typed.
+    if (inRobins(el) && !inFrame(el)) return;
     const was = mine.get(el.id)?.el;
     if (was ? !newer(el, was) : gone.get(el.id) >= el.version) return;
     mine.set(el.id, { el, behind });
@@ -191,16 +195,23 @@ function sendNow(closing = false) {
   sendScene();
 }
 
+/** A text the user typed into one of Robin's shapes. */
+const inRobins = (e) => !isRobin(e) && e.type === 'text' && Boolean(e.containerId?.startsWith(PREFIX));
+const inFrame = (e) => e.containerId.startsWith('rb-g-');
+const labelled = new Map(); // id of such a text -> the label robind got from it
+
 const plain = (t) => String(t ?? '').replace(/\s+/g, ' ').trim();
 const cut = (label) => [...label].slice(0, MAX_LABEL).join('').trim();
 
 /**
  * Finds what the user changed on Robin's shapes since Robin drew them: a label or the title edited, a shape, an arrow, a
- * group or the title deleted, a deletion undone, a shape moved with the keys or by an undo (findMoves finds drags).
+ * group or the title deleted, a deletion undone, a shape moved with the keys or by an undo (findMoves finds drags), a
+ * label typed on an arrow that had none.
  * robind keeps the change (moved shapes stay put, edited labels stay) and tells the model.
  */
 function findEdits(force = false) {
-  if ((busy && !force) || !settled || !api) return;
+  if ((busy && !force) || !api) return;
+  const aim = new Map(goal?.map((e) => [e.id, e]));
   const now = new Map(api.getSceneElementsIncludingDeleted().map((e) => [e.id, e]));
   const gone = (id) => { const el = now.get(id); return !el || el.isDeleted; };
   const labelOf = (el) => (!el || el.isDeleted ? '' : cut(plain(el.originalText ?? el.text)));
@@ -219,8 +230,14 @@ function findEdits(force = false) {
       }
       if (title && relabelled && !was.isDeleted) edit(target, { label });
       const still = !pointerDown && !atPointerDown.size && el.width === was.width && el.height === was.height;
-      const moved = node && still && (Math.abs(el.x - was.x) > 0.5 || Math.abs(el.y - was.y) > 0.5);
-      if (moved) edit(target, { x: Math.round(el.x), y: Math.round(el.y) });
+      // A shape that is back goes where it was.
+      const moved = node && still && !was.isDeleted && (Math.abs(el.x - was.x) > 0.5 || Math.abs(el.y - was.y) > 0.5);
+      if (moved) {
+        // A step with the keys while the shape is on its way counts from where it goes.
+        const [dx, dy, to] = [el.x - was.x, el.y - was.y, aim.get(id)];
+        const step = to && Math.max(Math.abs(dx), Math.abs(dy)) <= KEY_STEP;
+        edit(target, { x: Math.round(step ? to.x + dx : el.x), y: Math.round(step ? to.y + dy : el.y) });
+      }
       if (was.isDeleted || (title && relabelled) || moved) shown.set(id, { ...el });
     } else if (id.startsWith('rb-nt-')) {
       if (label && relabelled) {
@@ -247,11 +264,21 @@ function findEdits(force = false) {
       shown.set(id, gone(id) ? { ...was, isDeleted: true } : { ...el });
     }
   }
+  const typing = api.getAppState().editingTextElement?.id;
+  for (const el of now.values()) {
+    if (!inRobins(el) || inFrame(el) || el.id === typing || gone(el.containerId)) continue;
+    const edge = edgeOf.get(el.containerId);
+    const label = labelOf(el);
+    if (label === (labelled.get(el.id) ?? '') || (!edge && !label)) continue;
+    edit(edge ? { from: edge.from, to: edge.to } : { id: el.containerId.slice(5) }, { label });
+    labelled.set(el.id, label);
+  }
 }
 
 let editsSent = 0;
 function edit(target, e) {
   editsSent++;
+  goal = null; // it is without this edit
   send({ type: 'edit', ...target, ...e });
   const key = JSON.stringify(target);
   const l = { ...localEdits.get(key), target };
@@ -344,61 +371,88 @@ function findMoves(held = false) {
 /** The user is dragging or typing on the board: Robin's redraw waits until they finish. */
 const userBusy = () => pointerDown || Boolean(api?.getAppState().editingTextElement);
 
-/** The scene with `robins` for Robin's elements. What the user added stays in front of them, unless they sent it behind. */
+/**
+ * The scene with `robins` for Robin's elements. What the user added stays in front of them, unless they sent it behind.
+ * It keeps its index and version, or another tab would take it for a newer one: only Robin's elements get new indexes.
+ */
 function withOthers(robins) {
   const all = api.getSceneElementsIncludingDeleted();
   const first = Math.max(0, all.findIndex(isRobin));
-  return [...all.slice(0, first), ...robins, ...all.slice(first).filter((e) => !isRobin(e))];
+  const others = (list) => list.filter((e) => !isRobin(e)).map((e) => {
+    if (e.isDeleted || !inRobins(e)) return e;
+    // Robin's frames hold no text: it stands on its own.
+    if (inFrame(e)) return { ...e, containerId: null, version: e.version + 1 };
+    // Robin draws this label now.
+    return labelled.has(e.id) ? { ...e, isDeleted: true, version: e.version + 1 } : e;
+  });
+  return [...others(all.slice(0, first)), ...robins.map((e) => ({ ...e, index: undefined })), ...others(all.slice(first))];
+}
+
+const sceneVersion = () => api.getSceneElementsIncludingDeleted().reduce((sum, e) => sum + e.version, 0);
+
+/** Puts Robin's elements on the board. `shown` is always what is there: any difference is the user's. */
+function write(robins, appState) {
+  api.updateScene({ elements: withOthers(robins), appState, captureUpdate: CaptureUpdateAction.NEVER });
+  labelled.clear();
+  // What the user deleted is remembered: they may undo that.
+  shown = new Map([...[...shown].filter(([, e]) => e.isDeleted), ...robins.map((e) => [e.id, e])]);
+  written = sceneVersion();
+  // The pointer is down: what Robin moved here is not the user's move.
+  if (atPointerDown.size) atPointerDown = shapePositions();
+}
+
+/** The user changed something since `edits` were sent, or is about to: Robin must not draw over it. */
+function userActed(edits) {
+  if (userBusy()) return true;
+  if (sceneVersion() !== written) {
+    findEdits(true);
+    written = sceneVersion();
+  }
+  return editsSent !== edits;
 }
 
 async function draw() {
   if (busy || !latest || !api || !loaded) return;
-  if (userBusy()) {
-    setTimeout(draw, 200);
-    return;
-  }
   busy = true;
   try {
     while (latest) {
+      if (userBusy()) {
+        setTimeout(draw, 200);
+        break;
+      }
       // The user may have changed something since the last check: keep it before redrawing over it.
       findEdits(true);
-      const { rev } = latest;
-      const graph = withLocalEdits(latest.graph);
+      const job = latest;
+      const edits = editsSent;
+      const graph = withLocalEdits(job.graph);
       latest = null;
       for (const { from, to } of graph.edges) for (const id of [ids.edge(from, to), ids.edgeText(from, to)]) edgeOf.set(id, { from, to });
       const lay = await layoutToFit(graph, paneWidth(), window.innerHeight - 70);
       const target = restoreElements(buildElements(graph, lay, shown), null, { refreshDimensions: false, repairBindings: false });
-      const from = new Map([...shown].map(([k, v]) => [k, v]));
+      const from = new Map(shown);
       const view = fitView(target);
       const t0 = performance.now();
-      settled = false;
-      [goal, drawnRev] = [target, rev];
       let first = true;
       for (;;) {
+        if (userActed(edits)) {
+          // Once more, with what they did.
+          latest ??= job;
+          break;
+        }
+        if (first) [goal, drawnRev] = [target, job.rev];
         const f = document.hidden ? 1 : Math.min(1, (performance.now() - t0) / TWEEN_MS);
-        const ease = 1 - (1 - f) ** 3;
-        api.updateScene({
-          elements: withOthers(tween(from, target, ease)),
-          appState: first ? view : undefined,
-          captureUpdate: CaptureUpdateAction.NEVER,
-        });
-        // The pointer is down: what Robin moved here is not the user's move.
-        if (atPointerDown.size) atPointerDown = shapePositions();
+        write(tween(from, target, 1 - (1 - f) ** 3), first ? view : undefined);
+        if (f >= 1) goal = null;
         await frame();
         if (first) {
           // Painted: the new shapes are on screen (existing ones start moving to their new places).
           await frame();
-          send({ type: 'drawn', rev, t: Date.now() });
+          if (!job.drawn) send({ type: 'drawn', rev: job.rev, t: Date.now() });
+          job.drawn = true;
           first = false;
         }
-        if (f >= 1 || latest) {
-          settled = f >= 1;
-          break;
-        }
+        if (f >= 1 || latest) break;
       }
-      if (settled) goal = null;
-      // What the user deleted is remembered: they may undo that.
-      shown = new Map([...[...shown].filter(([, e]) => e.isDeleted), ...target.map((e) => [e.id, { ...e }])]);
       scheduleSave();
     }
   } catch (e) {

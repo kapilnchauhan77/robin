@@ -547,7 +547,7 @@ extension Tests {
         check(m.map { $0["name"] as? String } == [runs] && m.map { $0["names"] as? [String] } == [AppNames(app).all] && AppNames(app).all.first == runs, "the app in front")
         // No such picture: the answer comes without one.
         let look = ScreenLook(daemon: d, fixedImage: "/none")
-        look.frontApp = { AppNames(name: "zqterm2", file: "zqterm") }
+        look.names = { _ in AppNames(name: "zqterm2", file: "zqterm") }
         let seen = messages(d, s, "screen") { look.capture(id: "zq") }
         check(seen.map { $0["front_app"] as? String } == ["zqterm2"] && seen.map { $0["names"] as? [String] } == [["zqterm2", "zqterm"]], "a look")
 
@@ -604,14 +604,15 @@ extension Tests {
         hands.frontPid = { 1 }
         for k in kinds where k != "type" { check(error(["kind": k, "keys": "none", "dir": "none"]) != own, "\(k) with another app in front") }
         var walk = AXWalk()
-        walk.entries = ["e1": AXEntry(el: AXUIElementCreateApplication(getpid()), role: "AXButton", secure: false, frame: .zero)]
-        let snapshot = ElementStore.shared.replace(walk)
+        walk.rows = [ListedElement(el: AXUIElementCreateApplication(getpid()), role: "AXButton")]
+        let snapshot = ElementStore.shared.replace(walk).snapshot
         for k in ["press", "focus", "set_value", "click", "scroll"] { check(error(["kind": k, "el": "e1", "snapshot": snapshot, "dir": "none"]) == own, "\(k) on a control of Robin's") }
     }
 
     /// No key reaches the Mac: the events end in `typed`.
     static func typingThatSettingsCutOffSaysSo(_ d: Daemon) {
         let hands = Hands(daemon: d, actions: Actions(daemon: d))
+        (hands.ax, hands.windows, hands.secureInput) = (FakeScreen(), { [] }, { false })
         var typed = ""
         hands.post = { ev in
             guard ev.type == .keyDown else { return }

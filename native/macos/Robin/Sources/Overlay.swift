@@ -201,7 +201,7 @@ final class AnswerOverlay {
     /// Draws the marks, and moves the card off them.
     func draw(id: String, marks: [[String: Any]], snapped: Int, ttlMs: Double, add: Bool = false) {
         ink.show(id: id, marks: marks, snapped: snapped, ttlMs: ttlMs, add: add)
-        card.avoid = Ink.frames(marks)
+        card.avoid = ink.frames
         card.relayout()
     }
 
@@ -417,7 +417,7 @@ final class Card {
 
 /// A pill button in its own small panel, so the card around it stays click-through.
 @MainActor
-private final class ChoiceButton: NSView {
+final class ChoiceButton: NSView {
     let title: String
     let primary: Bool
     var onClick: (() -> Void)?

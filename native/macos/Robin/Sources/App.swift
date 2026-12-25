@@ -72,7 +72,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         overlay.choice = choice
         choice.onGone = { [weak self] id in self?.overlay.choiceGone(id) }
         // The hot key takes Esc from the input monitor, and robind counts Esc presses to stop a task or lesson.
-        overlay.onEsc = { [weak self] in self?.daemon.send(["type": "user_input", "kind": "esc", "t": nowMs()]) }
+        overlay.onEsc = { [weak self] in UserTouch.happened(); self?.daemon.send(["type": "user_input", "kind": "esc", "t": nowMs()]) }
         overlay.onAnswerClosed = { [weak self] id in
             self?.voice.close(answer: id)
             self?.daemon.send(["type": "card_closed", "id": id])
@@ -112,7 +112,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
             else { self.presence.fromDaemon(state: "idle", label: nil) }
             if wasBusy || asked || lost { self.overlay.showCard("I restarted. Please ask again.", ttlMs: 8000, error: false) }
         }
-        daemon.onDisconnect = { [weak self] in MainActor.assumeIsolated { self?.model.disconnected() } }
+        daemon.onDisconnect = { [weak self] in
+            MainActor.assumeIsolated {
+                self?.model.disconnected()
+                self?.hands.daemonGone()
+                self?.screenLook.daemonGone()
+            }
+        }
         daemon.onStuck = { [weak self] text in
             MainActor.assumeIsolated {
                 self?.model.helperStopped()

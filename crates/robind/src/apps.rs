@@ -161,6 +161,12 @@ impl AppIndex {
         true
     }
 
+    /// As if the last scan was long ago.
+    #[cfg(test)]
+    pub fn age(&mut self) {
+        self.last_scan = None;
+    }
+
     pub fn exact(&self, norm: &str) -> Option<&AppEntry> {
         self.entries.iter().find(|e| e.norm == norm)
     }

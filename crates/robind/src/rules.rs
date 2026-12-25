@@ -57,6 +57,9 @@ pub struct Rules {
     pub when: Vec<(String, String)>,
     /// Lines under `## Quiet hours` and `## When` that Robin cannot follow. The daemon tells the user ([`Rules::problem`]).
     pub unread: (usize, usize),
+    /// rules.md is there and cannot be read, so what it says is not known. Any app may be one to ignore: what the user did
+    /// not ask for reads none, and no name is saved.
+    pub unknown: bool,
 }
 
 pub fn default_rules_path() -> PathBuf {
@@ -237,8 +240,11 @@ impl Rules {
         r
     }
 
-    /// The card for lines Robin cannot follow: how many and where, never what they say.
+    /// The card for a file Robin cannot read, or for lines it cannot follow: how many and where, never what they say.
     pub fn problem(&self) -> Option<String> {
+        if self.unknown {
+            return Some("I can\u{2019}t read rules.md. Until you fix it, I ask before every step, save no names, skip notifications and look at apps only when you ask, ignored ones too. Quiet hours don\u{2019}t apply.".into());
+        }
         let part = |n: usize, section: &str| (n > 0).then(|| format!("{n} {} under {section}", if n == 1 { "line" } else { "lines" }));
         let parts: Vec<String> = [part(self.unread.0, "Quiet hours"), part(self.unread.1, "When")].into_iter().flatten().collect();
         (!parts.is_empty()).then(|| format!("I can\u{2019}t follow {} in rules.md.", parts.join(" and ")))
@@ -246,14 +252,14 @@ impl Rules {
 
     /// The tightest verdict the user's rules give on a described action ("send an email to Dana") that concerns `apps`:
     /// the front app and the one it acts on. `None` means the rules say nothing, so the normal risk policy applies.
-    /// This only tightens.
+    /// This only tightens. While the rules are unknown, every action that has words needs the OK.
     pub fn tightens(&self, action_desc: &str, apps: &[String], installed: &AppIndex) -> Option<Decision> {
         let dw: HashSet<String> = words(action_desc).into_iter().collect();
         let any = |lines: &[Rule]| lines.iter().any(|l| l.matches(&dw, apps, installed));
         if any(&self.never) {
             return Some(Decision::Refuse);
         }
-        any(&self.ask_first).then_some(Decision::Ask)
+        (any(&self.ask_first) || self.unknown && !dw.is_empty()).then_some(Decision::Ask)
     }
 
     /// App names are compared case-insensitively. Used to extend the capture denylist.
@@ -440,6 +446,8 @@ pub struct Format<T> {
     pub empty: &'static str,
     /// Larger files are not read.
     pub max_bytes: u64,
+    /// Makes the value of `empty` the careful one, for a file that is there and cannot be read: what it says is unknown.
+    pub unread: fn(&mut T),
 }
 
 /// A value parsed from a file that is reloaded when the file changes. A file that cannot be used changes nothing: the
@@ -453,7 +461,8 @@ pub struct Live<T> {
 }
 
 impl<T: Send + Sync + 'static> Live<T> {
-    /// Loads once now. A missing or unusable file gives the value of `format.empty`. Nothing is created on disk.
+    /// Loads once now. A missing file gives the value of `format.empty`, an unusable one that of `format.unread`. Nothing
+    /// is created on disk.
     pub fn open(path: &Path, format: Format<T>) -> Arc<Live<T>> {
         let first = Self::nothing(&format);
         let live = Arc::new(Live { path: path.to_path_buf(), format, cur: RwLock::new(Arc::new(first)), last: RwLock::default() });
@@ -471,6 +480,12 @@ impl<T: Send + Sync + 'static> Live<T> {
 
     pub fn state(&self) -> FileState {
         self.last.read().unwrap().1.clone()
+    }
+
+    /// The file is there and cannot be used, and there is no earlier version to go on with.
+    pub fn unread(&self) -> bool {
+        let s = self.state();
+        s.in_use == InUse::None && s.state != FileStatus::Missing
     }
 
     /// Checks the file's mtime and size and reparses on change. Returns true when the value was replaced.
@@ -491,7 +506,7 @@ impl<T: Send + Sync + 'static> Live<T> {
         }
         let (stamp, read) = match found {
             Ok(None) => {
-                let had = last.1.in_use != InUse::None;
+                let had = last.1.state != FileStatus::Missing;
                 *last = Default::default();
                 if had {
                     *self.cur.write().unwrap() = Arc::new(Self::nothing(&self.format));
@@ -522,9 +537,16 @@ impl<T: Send + Sync + 'static> Live<T> {
                 }
                 // A read error may pass without the file changing: tried again on the next poll. Its text will not.
                 last.0 = stamp.filter(|_| e != FileStatus::Unreadable);
+                // Once per damage: another error of the same file is no news.
+                let news = in_use == InUse::None && last.1.state == FileStatus::Missing;
                 last.1.state = e;
                 last.1.in_use = in_use;
-                false
+                if news {
+                    let mut v = Self::nothing(&self.format);
+                    (self.format.unread)(&mut v);
+                    *self.cur.write().unwrap() = Arc::new(v);
+                }
+                news
             }
         }
     }
@@ -560,11 +582,11 @@ impl<T: Send + Sync + 'static> Live<T> {
 pub const POLL_EVERY: Duration = Duration::from_secs(2);
 
 pub fn watch_rules(path: &Path) -> Arc<Live<Rules>> {
-    Live::open(path, Format { parse: |t| Ok(Rules::parse(t)), empty: "", max_bytes: u64::MAX })
+    Live::open(path, Format { parse: |t| Ok(Rules::parse(t)), empty: "", max_bytes: u64::MAX, unread: |r| r.unknown = true })
 }
 
 pub fn watch_me(path: &Path) -> Arc<Live<Me>> {
-    Live::open(path, Format { parse: |t| Ok(Me::parse(t)), empty: "", max_bytes: u64::MAX })
+    Live::open(path, Format { parse: |t| Ok(Me::parse(t)), empty: "", max_bytes: u64::MAX, unread: |_| {} })
 }
 
 #[cfg(test)]

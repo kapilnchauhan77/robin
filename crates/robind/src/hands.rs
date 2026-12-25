@@ -6,7 +6,7 @@
 //! Pure: time is passed in, output is returned. Model work is handed out as jobs the caller runs (brain.rs).
 //! Privacy: the screenshot, the element labels, the goal and anything typed stay in memory for the task only. The
 //! audit records kinds, counts and timings (section 1.7).
-use crate::apps::{normalize, AppIndex};
+use crate::apps::{normalize, AppEntry, AppIndex};
 use crate::dropped::Subject;
 use crate::engine::Out;
 use crate::ipc::{Outgoing, PresenceState};
@@ -1382,6 +1382,29 @@ impl Hands {
         &self.apps
     }
 
+    /// Reads the installed apps again after a miss, at most once a minute. True when it did.
+    fn rescan_apps(&mut self) -> bool {
+        let ran = self.apps.maybe_rescan();
+        if ran {
+            self.apps.read_names_ahead();
+        }
+        ran
+    }
+
+    /// What a line of rules.md counts for. A name in backticks that is no app may be one installed since.
+    pub fn check_rule(&mut self, line: &str) -> crate::rules::Rule {
+        let r = crate::rules::check(line, &self.apps);
+        if r.app.is_none() && line.contains('`') && self.rescan_apps() {
+            return crate::rules::check(line, &self.apps);
+        }
+        r
+    }
+
+    fn installed(&self, name: &str) -> Option<&AppEntry> {
+        let norm = normalize(name);
+        self.apps.exact(&norm).or_else(|| self.apps.loose(&norm))
+    }
+
     /// The latest `rules.md` and `me.md`.
     pub fn set_context(&mut self, rules: Arc<Rules>, me: Arc<Me>) {
         self.rules = rules;
@@ -1972,8 +1995,7 @@ impl Hands {
                 Verdict::Allow
             }
             Action::OpenApp { name } => {
-                let norm = normalize(name);
-                let Some(e) = self.apps.exact(&norm).or_else(|| self.apps.loose(&norm)) else {
+                let Some(e) = self.installed(name) else {
                     return Checked::Bad(format!("no app called {name}"));
                 };
                 label = e.name.clone();
@@ -2073,6 +2095,10 @@ impl Hands {
                 t.paused_by.push("settings");
                 return t.hold(now, None, PAUSED_SETTINGS, out);
             }
+        }
+        // An app installed since the last scan, as for "open <app>" alone.
+        if matches!(&action, Action::OpenApp { name } if self.installed(name).is_none()) {
+            self.rescan_apps();
         }
         let planned = match self.check(action) {
             Checked::Bad(why) => return self.bad_answer(now, &why, out),
@@ -2373,7 +2399,6 @@ impl Hands {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::apps::AppEntry;
 
     fn hands() -> Hands {
         Hands::new(AppIndex::from_entries(vec![AppEntry::new("/System/Applications/Notes.app".into(), Some("com.apple.Notes"))]))
@@ -3691,6 +3716,51 @@ mod tests {
         let o = h.on_hook(100.0, &Hook::Start { utt: 2, goal: "type hello".into(), speech_end: None, trust: Default::default() });
         let o = h.on_screen(200.0, &Screen { front_app: Some("1Password".into()), ..screen(&cap(&o), std_els()) });
         assert!(h.take_jobs().is_empty() && card(&o).as_deref() == Some(ERR_IGNORED));
+    }
+
+    /// The same task, with a harmless step: whether it waits for the user's OK.
+    fn step_waits(live: &crate::rules::Live<Rules>) -> bool {
+        let mut h = hands();
+        h.set_context(live.get(), Default::default());
+        let j = started(&mut h, 0.0);
+        let o = h.on_model_done(10.0, &j.id, j.attempt, Ok(TYPE_USER.into()));
+        assert_eq!(act(&o).is_none(), h.mode() == Mode::Waiting);
+        act(&o).is_none()
+    }
+
+    #[test]
+    fn while_rules_md_cannot_be_read_every_step_waits_for_the_ok() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("rules.md");
+        std::fs::write(&p, [0xff]).unwrap();
+        let live = crate::rules::watch_rules(&p);
+        assert!(step_waits(&live), "a rule may be about it");
+        std::fs::write(&p, "## Never\n- press bold\n").unwrap();
+        assert!(live.reload() && !step_waits(&live), "repaired: no rule is about it");
+        std::fs::remove_file(&p).unwrap();
+        assert!(live.reload() && !step_waits(&live), "no file, no rules");
+        std::fs::write(&p, [0xff]).unwrap();
+        assert!(live.reload() && step_waits(&live), "damaged while Robin runs, with no rules from before");
+        std::fs::remove_file(&p).unwrap();
+        assert!(live.reload() && !step_waits(&live), "the damaged file is gone");
+    }
+
+    #[test]
+    fn a_task_opens_an_app_installed_after_robin_started() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("Notes.app")).unwrap();
+        let mut h = Hands::new(AppIndex::scan(vec![d.path().into()]));
+        std::fs::create_dir(d.path().join("Sketchpad.app")).unwrap();
+        let line = "delete files in `Sketchpad`";
+        assert_eq!(h.check_rule(line).app, None, "it looks at most once a minute");
+        h.apps.age();
+        assert_eq!(h.check_rule(line).app.as_deref(), Some("Sketchpad"));
+
+        std::fs::create_dir(d.path().join("Easel.app")).unwrap();
+        h.apps.age();
+        let j = started(&mut h, 0.0);
+        let o = h.on_model_done(10.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"open_app","name":"Easel"}}"#.into()));
+        assert_eq!(act(&o).expect("it opens").1["path"], json!(d.path().join("Easel.app")));
     }
 
     /// Whether `rules` end a task whose first `action` comes with `front` in front.

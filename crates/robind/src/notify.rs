@@ -586,13 +586,13 @@ impl Notify {
 
     /// A banner from the app. Ignored apps (rules.md `## Ignore apps`) and Robin's own are dropped unseen. `app` is ""
     /// when the app could not tell which app it came from: kept, as "unknown", but only while no app is ignored. With an
-    /// ignore list it may come from one of those.
+    /// ignore list it may come from one of those. While the rules are unknown any may, so all are dropped.
     pub fn on_note(&mut self, now: f64, app: &str, title: &str, body: &str, rules: &Rules, gate: &Gate) -> Vec<NOut> {
         let app = cut(app, APP_MAX);
         let title = cut(title, TITLE_MAX);
         let body = cut(body, BODY_MAX);
         let maybe_ignored = app.is_empty() && !rules.ignore_apps.is_empty();
-        if app.eq_ignore_ascii_case("robin") || rules.ignores_app(&app) || maybe_ignored || (title.is_empty() && body.is_empty()) {
+        if rules.unknown || app.eq_ignore_ascii_case("robin") || rules.ignores_app(&app) || maybe_ignored || (title.is_empty() && body.is_empty()) {
             return vec![];
         }
         // The same banner again within 10 minutes (a redraw, a second read) is one notification.

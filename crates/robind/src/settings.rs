@@ -42,7 +42,7 @@ pub enum Source {
     Default,
 }
 
-/// What is wrong with a key in the file. The key then uses its default.
+/// What is wrong with a key in the file. The key then uses its default, and `remember_people` is off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Problem {
@@ -91,6 +91,11 @@ pub fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Setting
         brain.value = if codex_selected(Some(&v)) { Ai::Codex } else { Ai::Claude };
         brain.source = Source::Env;
     }
+    let mut remember_people = flag("remember_people", true);
+    if remember_people.problem.is_some() {
+        // The user wrote something here, and it may have been "no".
+        remember_people.value = false;
+    }
     Ok(Settings {
         brain,
         speak_answers: flag("speak_answers", true),
@@ -102,7 +107,7 @@ pub fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Setting
         }),
         ambient_help: flag("ambient_help", false),
         notification_summaries: flag("notification_summaries", false),
-        remember_people: flag("remember_people", true),
+        remember_people,
     })
 }
 
@@ -117,8 +122,12 @@ pub fn without_file() -> Settings {
 
 /// settings.json for [`Live`](crate::rules::Live).
 pub fn format() -> Format<Settings> {
-    Format { parse: parse_env, empty: "{}", max_bytes: MAX_BYTES }
+    // The file may say that no names are to be saved.
+    Format { parse: parse_env, empty: "{}", max_bytes: MAX_BYTES, unread: |s| s.remember_people.value = false }
 }
+
+/// The card for a settings.json that cannot be read, with no version from before to go on with.
+pub const UNREAD: &str = "I can\u{2019}t read settings.json. Until you fix it, every setting is at its default and I save no names.";
 
 /// `ROBIN_SETTINGS` (tests), else the user's file in the app's own daemon (`home_run`). Any other run gets a path that
 /// names no file, so it never reads the user's settings.
@@ -136,7 +145,7 @@ pub fn robin_file(home_run: bool, name: &str) -> PathBuf {
 
 /// mcp.json for [`Live`](crate::rules::Live): only how many entries have no `command`, never what an entry says.
 pub fn connectors_format() -> Format<usize> {
-    Format { parse: skipped_connectors, empty: "{}", max_bytes: u64::MAX }
+    Format { parse: skipped_connectors, empty: "{}", max_bytes: u64::MAX, unread: |_| {} }
 }
 
 fn skipped_connectors(text: &str) -> Result<usize, FileStatus> {
@@ -332,7 +341,7 @@ pub struct Work {
 pub enum PeopleStatus {
     On,
     Off,
-    /// `forgotten.json` cannot be read.
+    /// `forgotten.json` or `interactions.jsonl` cannot be read.
     Damaged,
 }
 
@@ -482,12 +491,13 @@ mod tests {
             ("voice", json!(long), "value"),
             ("ambient_help", json!(1), "type"),
             ("notification_summaries", json!([]), "type"),
-            ("remember_people", json!({}), "type"),
+            ("remember_people", json!("false"), "type"),
         ] {
             let mut file = good.clone();
             file[name] = bad;
             let mut want = all.clone();
-            want[name] = json!({"value": defaults[name]["value"], "source": "default", "problem": problem});
+            let value = if name == "remember_people" { json!(false) } else { defaults[name]["value"].clone() };
+            want[name] = json!({"value": value, "source": "default", "problem": problem});
             assert_eq!(serde_json::to_value(read(file)).unwrap(), want, "{name}");
         }
         assert_eq!(read(json!({"voice": "é".repeat(200)})).voice.problem, None, "characters are counted, not bytes");
@@ -504,7 +514,7 @@ mod tests {
         let p = dir.path().join("settings.json");
         let open = |bytes: &[u8]| {
             std::fs::write(&p, bytes).unwrap();
-            Live::open(&p, Format { parse: |t| parse(t, &no_env), empty: "{}", max_bytes: MAX_BYTES })
+            Live::open(&p, Format { parse: |t| parse(t, &no_env), ..format() })
         };
         let of_size = |n: usize| format!("{{\"speak_answers\":false{}}}", " ".repeat(n - 23)).into_bytes();
         assert_eq!(open(&of_size(65 * 1024)).state().state, FileStatus::TooBig);

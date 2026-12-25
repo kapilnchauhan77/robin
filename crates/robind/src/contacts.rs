@@ -199,7 +199,8 @@ pub struct Contacts {
     /// Person names from the history graph, normalised.
     known: Vec<String>,
     /// Names the user told Robin to forget (normalised, `forgotten.json`): never recorded or taken from the graph again.
-    /// None while that file cannot be read: nothing is loaded or recorded then, and `ready` tries again.
+    /// None while that file or `interactions.jsonl` cannot be read: nothing is loaded, recorded or written then, and
+    /// `ready` tries again.
     forgotten: Option<Vec<String>>,
     dirty: bool,
     /// `interactions.jsonl` may still name someone forgotten: the next write removes those lines too.
@@ -247,20 +248,20 @@ impl Contacts {
         dir.filter(|_| record).map(Contacts::open)
     }
 
-    /// Reads what is stored (`load`). Nothing while `forgotten.json` is damaged.
+    /// Reads what is stored (`load`). Nothing while `forgotten.json` or `interactions.jsonl` cannot be read.
     pub fn open(dir: PathBuf) -> Self {
         let mut c = Contacts { dir, rows: BTreeMap::new(), known: vec![], forgotten: None, dirty: false, sweep: false, last_write: None };
         if let Err(e) = c.ready() {
-            eprintln!("robind: forgotten names not readable: {}", e.kind());
+            eprintln!("robind: names not readable: {}", e.kind());
         }
         c
     }
 
-    /// Loads the store once the forgotten names can be read.
-    fn ready(&mut self) -> std::io::Result<()> {
+    /// Loads the store once its files can be read.
+    pub fn ready(&mut self) -> std::io::Result<()> {
         if self.forgotten.is_none() {
             let forgotten = names_only(crate::history::read_forgotten(&self.dir)?);
-            self.load(&forgotten);
+            self.load(&forgotten)?;
             self.forgotten = Some(forgotten);
             self.known.retain(|n| !is_in(&self.forgotten, n));
             // A forgotten name is still on disk (a forget that could not finish, or an older version): it goes now.
@@ -274,9 +275,13 @@ impl Contacts {
     }
 
     /// Reads the interactions (the source, without forgotten names), then `contacts.json` for later `last_seen` times.
-    /// A missing or broken file reads as empty, a broken line is skipped.
-    fn load(&mut self, forgotten: &[String]) {
-        let bytes = fs::read(self.dir.join("interactions.jsonl")).unwrap_or_default();
+    /// Missing interactions are none, and a broken line is skipped. Interactions that cannot be read are an error, never
+    /// an empty list: `contacts.json` would be written without them, and a forget would find nobody.
+    fn load(&mut self, forgotten: &[String]) -> std::io::Result<()> {
+        let bytes = match fs::read(self.dir.join("interactions.jsonl")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            r => r.unwrap_or_default(),
+        };
         for v in String::from_utf8_lossy(&bytes).lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
             if v["name"].as_str().is_some_and(|n| forgotten.contains(&normalize(n))) {
                 self.sweep = true;
@@ -299,6 +304,19 @@ impl Contacts {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Whether the store was read: until then its names are unknown, not none.
+    pub fn loaded(&self) -> bool {
+        self.forgotten.is_some()
+    }
+
+    /// Tries to read the store. What to tell the user when it still can't be read.
+    pub fn damaged(&mut self) -> Option<String> {
+        self.ready().err()?;
+        let interactions = || "Robin can\u{2019}t read the names it saved, so it can\u{2019}t forget one. Check ~/Robin/history/interactions.jsonl.".to_string();
+        Some(crate::history::forgotten_damaged(&self.dir).unwrap_or_else(interactions))
     }
 
     /// The people in the history graph (normalised), when it was loaded or changed.
@@ -329,7 +347,7 @@ impl Contacts {
 
     /// A conversation was on screen at `now` (unix ms). Appends the day's first sighting, and rewrites
     /// `contacts.json` when a minute has passed since the last write. A forgotten name is never recorded again,
-    /// and nothing is while the forgotten names cannot be read.
+    /// and nothing is while the store cannot be read.
     pub fn record(&mut self, now: f64, s: &Seen) -> std::io::Result<()> {
         if self.ready().is_err() {
             return Ok(());
@@ -611,6 +629,31 @@ mod tests {
         Seen { name: name.into(), kind: Kind::Person, app: app.into() }
     }
     const DAY: f64 = 86_400_000.0;
+
+    #[test]
+    fn names_that_cannot_be_read_are_not_written_over() {
+        let d = tmp();
+        let dir = d.path().join("history");
+        let t0 = 1_766_300_000_000.0;
+        let mut c = Contacts::open(dir.clone());
+        c.record(t0, &seen("Dana Holt", "Slack")).unwrap();
+        let (rows, graph) = (dir.join("interactions.jsonl"), dir.join("contacts.json"));
+        let kept = fs::read(&graph).unwrap();
+        // A folder in its place reads as an error, also for root.
+        fs::rename(&rows, dir.join("aside")).unwrap();
+        fs::create_dir(&rows).unwrap();
+        let mut c = Contacts::open(dir.clone());
+        c.record(t0 + DAY, &seen("Mira Holt", "Slack")).unwrap();
+        c.flush(t0 + DAY, true).unwrap();
+        assert!(c.forget(t0 + DAY, &["dana holt".into()]).is_err() && c.clear(t0 + DAY).is_err());
+        assert_eq!(fs::read(&graph).unwrap(), kept);
+        assert!(c.damaged().unwrap().contains("interactions.jsonl"));
+
+        fs::remove_dir(&rows).unwrap();
+        fs::rename(dir.join("aside"), &rows).unwrap();
+        c.record(t0 + DAY, &seen("Mira Holt", "Slack")).unwrap();
+        assert_eq!(c.names(), ["Dana Holt", "Mira Holt"], "both, once it can be read");
+    }
 
     #[test]
     fn a_sighting_persists_across_a_restart_with_dedupe_and_days() {

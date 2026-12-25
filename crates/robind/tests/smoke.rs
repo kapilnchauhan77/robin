@@ -747,6 +747,106 @@ fn an_ai_installed_while_robin_runs_answers_without_a_restart() {
     assert_eq!(answers(&m), ("codex".into(), true), "the picked one takes over");
 }
 
+/// The file `name` once it is there and `want` holds for it.
+fn file_when(path: &Path, want: impl Fn(&str) -> bool) -> String {
+    let until = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < until {
+        if let Some(t) = std::fs::read_to_string(path).ok().filter(|t| want(t)) {
+            return t;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("{path:?}: {:?}", std::fs::read_to_string(path));
+}
+
+#[test]
+fn codex_moved_to_another_folder_while_robin_runs_starts_from_there() {
+    let dir = temp_dir();
+    std::fs::create_dir(dir.join(".codex")).unwrap();
+    std::fs::write(dir.join(".codex/auth.json"), "new").unwrap();
+    // The app-server says its process id and where it is.
+    let script = CODEX_WITH_SERVER.replace("elif args == \"app-server\":\n", "elif args == \"app-server\":\n    with open(os.path.join(os.environ[\"HOME\"], \"servers\"), \"a\") as f:\n        f.write(f\"{os.getpid()} {sys.argv[0]}\\n\")\n");
+    let folders = ["a", "b"].map(|f| dir.join(f));
+    for f in &folders {
+        std::fs::create_dir(f).unwrap();
+    }
+    install(&folders[0], "codex", &script);
+    let path = std::env::join_paths(folders.iter().cloned().chain(["/usr/bin".into(), "/bin".into()])).unwrap();
+    let child = robind(&dir).env("ROBIN_BRAIN", "codex").env_remove("ROBIN_CODEX").env_remove("CODEX_HOME").env("PATH", path).arg("--audit").arg(dir.join("audit.jsonl")).spawn().unwrap();
+    let d = Daemon { child, dir };
+    let _s = connect(&d.dir.join("r.sock"));
+    let first = file_when(&d.dir.join("servers"), |t| t.ends_with('\n'));
+    let (pid, from) = first.trim().split_once(' ').unwrap();
+    assert_eq!(Path::new(from), folders[0].join("codex"));
+
+    // The new one is there first, so that Robin never looks further, for the user's own.
+    install(&folders[1], "codex", &script);
+    std::fs::remove_file(folders[0].join("codex")).unwrap();
+    // SAFETY: the fake app-server of this test.
+    unsafe { libc::kill(pid.parse().unwrap(), libc::SIGKILL) };
+    let all = file_when(&d.dir.join("servers"), |t| t.lines().count() > 1 && t.ends_with('\n'));
+    assert!(all.lines().nth(1).unwrap().ends_with("/b/codex"), "{all}");
+}
+
+#[test]
+fn a_robind_that_was_killed_leaves_no_agent_at_work_once_the_next_one_runs() {
+    let dir = temp_dir();
+    std::fs::create_dir_all(dir.join("Robin/docs")).unwrap();
+    std::fs::write(dir.join("Robin/docs/travel-guide.md"), "Book early.\n").unwrap();
+    program(&dir.join("codex"), &FAKE_CODEX.replace("\n*) exit 9", "\nexec*) sleep 300 & echo $$ $! > \"$HOME/pids.tmp\"; mv \"$HOME/pids.tmp\" \"$HOME/pids\"; wait ;;\n*) exit 9"));
+    let run = |dir: &Path| robind(dir).env_remove("CODEX_HOME").arg("--audit").arg(dir.join("audit.jsonl")).spawn().unwrap();
+    let child = run(&dir);
+    let mut d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    send(&mut s, transcript(1, "Robin, what does the travel guide say about booking?", true, Some(now_ms() - 50.0)));
+    let kids = pids(&d.dir);
+    let notes = d.dir.join("runs");
+    assert_eq!(std::fs::read_dir(&notes).unwrap().count(), 1);
+    // As the app does with one that is slow to go. Nothing in robind runs any more.
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+    assert!(kids.len() == 2 && kids.iter().all(|k| up(*k)), "the test needs a run that robind could not end");
+
+    d.child = run(&d.dir);
+    assert!(gone(&kids), "still works in the project");
+    let _s = connect(&d.dir.join("r.sock"));
+    assert_eq!(std::fs::read_dir(&notes).unwrap().count(), 0);
+}
+
+#[test]
+fn a_sign_in_that_a_slow_check_confirms_worked() {
+    let dir = temp_dir();
+    // The check is quick until the sign-in made an account.
+    program(&dir.join("codex"), &FAKE_CODEX.replace("if [ -e \"$HOME/account\" ]; then echo", "if [ -e \"$HOME/account\" ]; then sleep 13; echo"));
+    std::fs::write(dir.join("finish"), "").unwrap();
+    let child = robind(&dir).arg("--audit").arg(dir.join("audit.jsonl")).spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    send(&mut s, serde_json::json!({"type":"ai_sign_in","id":1,"ai":"codex"}));
+    // The window opens again during that check, later than it uses a check for.
+    std::thread::sleep(Duration::from_millis(10_800));
+    send(&mut s, serde_json::json!({"type":"settings_watch","id":2,"on":true}));
+    assert_eq!(done(&mut s, 1), DONE);
+    state_when(&mut s, "Codex is ready", |m| codex_is(m, "ready"));
+}
+
+#[test]
+fn a_sign_in_that_no_check_can_judge_ends_the_old_fault() {
+    let dir = temp_dir();
+    std::fs::create_dir(dir.join(".codex")).unwrap();
+    std::fs::write(dir.join(".codex/auth.json"), "old").unwrap();
+    install(&dir, "codex", &CODEX_WITH_SERVER.replace("Logged in using ChatGPT", "Signed in with something new"));
+    let child = robind(&dir).env("ROBIN_BRAIN", "codex").env_remove("CODEX_HOME").arg("--audit").arg(dir.join("audit.jsonl")).spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    send(&mut s, serde_json::json!({"type":"settings_watch","id":1,"on":true}));
+    // The app-server found no account.
+    state_when(&mut s, "Codex is signed out", |m| codex_is(m, "signed_out"));
+    send(&mut s, serde_json::json!({"type":"ai_sign_in","id":2,"ai":"codex"}));
+    assert_eq!(done(&mut s, 2), code("unknown"));
+    state_when(&mut s, "nothing says signed out any more", |m| codex_is(m, "unknown"));
+}
+
 fn sign_in_in_terminal(dir: &Path) {
     assert!(Command::new(dir.join("codex")).arg("login").env("HOME", dir).status().unwrap().success());
 }
@@ -975,6 +1075,79 @@ mod home {
     }
 
     #[test]
+    fn names_that_cannot_be_read_are_not_taken_for_none() {
+        const GRAPH: &str = r#"{"relations": [{"properties": {"name": "Dana Holt", "app": "Slack", "last_seen_unix": 1000}}]}"#;
+        // A folder in the file's place: a read error, also for root.
+        let mut h = start(&[("Robin/history/interactions.jsonl/x", ""), ("Robin/history/contacts.json", GRAPH)]);
+        let (s, history) = (&mut h.s, h.d.dir.join("Robin/history"));
+        assert_eq!(state(s, 1)["people"]["state"], "damaged");
+        send(s, serde_json::json!({"type":"people_forget","id":2,"name":"Dana Holt"}));
+        assert_eq!(done(s, 2), code("io"));
+        send(s, transcript(1, "Robin, forget Dana Holt.", true, Some(now_ms() - 50.0)));
+        let card = next(s, "card", 5000).unwrap();
+        assert!(card["text"].as_str().unwrap().contains("Robin/history/interactions.jsonl"), "{card}");
+        assert_eq!(std::fs::read_to_string(history.join("contacts.json")).unwrap(), GRAPH);
+
+        std::fs::remove_dir_all(history.join("interactions.jsonl")).unwrap();
+        write(&history.join("interactions.jsonl"), &seen(&["Dana Holt"]));
+        assert_eq!(state(s, 3)["people"], serde_json::json!({"state": "on", "count": 1}), "repaired");
+        send(s, serde_json::json!({"type":"people_forget","id":4,"name":"Dana Holt"}));
+        assert_eq!(done(s, 4), DONE);
+    }
+
+    #[test]
+    fn files_that_cannot_be_read_at_start_are_told_once_and_nobody_is_remembered_meanwhile() {
+        const BROKEN: &str = r#"{"remember_people": false, "#;
+        let mut h = start(&[("Robin/settings.json", BROKEN), ("Robin/rules.md/x", "")]);
+        let s = &mut h.s;
+        let settings = h.d.dir.join("Robin/settings.json");
+        let card = next(s, "card", 5000).expect("a card says so");
+        let text = card["text"].as_str().unwrap();
+        assert!(text.contains("can\u{2019}t read settings.json") && text.contains("can\u{2019}t read rules.md"), "{text}");
+        let m = state(s, 1);
+        assert_eq!((&m["settings_file"]["in_use"], &m["rules"]["file"]["in_use"]), (&"none".into(), &"none".into()));
+        assert_eq!((&m["settings"]["remember_people"]["value"], &m["people"]["state"]), (&false.into(), &"off".into()));
+        // Damaged in another way: the user knows already.
+        write(&settings, "\u{0}");
+        state(s, 2);
+        assert_eq!(next(s, "card", 1000), None, "told once");
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), "\u{0}", "left as it is");
+
+        write(&settings, "{}");
+        let m = state(s, 3);
+        assert_eq!((&m["settings"]["remember_people"]["value"], &m["people"]["state"]), (&true.into(), &"on".into()), "repaired");
+    }
+
+    /// Any app may be one that the user told Robin to ignore.
+    #[test]
+    fn while_the_rules_cannot_be_read_no_app_is_read_unasked() {
+        let mut h = start(&[("Robin/rules.md/x", ""), ("Robin/settings.json", r#"{"ambient_help": true, "notification_summaries": true}"#)]);
+        let (s, home) = (&mut h.s, h.d.dir.join("Robin"));
+        let chat = |id: &str| serde_json::json!({"type":"screen","id":id,"front_app":"Slack","window_title":"Dana Holt (DM) - Acme - Slack"});
+        assert!(next(s, "card", 5000).unwrap()["text"].as_str().unwrap().contains("save no names, skip notifications"));
+        send(s, serde_json::json!({"type":"front_app","name":"Slack","bundle_id":null}));
+        send(s, transcript(1, "we could look at the new plan tomorrow", true, Some(now_ms() - 50.0)));
+        for title in ["Dana", "Mira"] {
+            send(s, serde_json::json!({"type":"notification","app":"Slack","title":title,"body":"hi","t":now_ms()}));
+        }
+        send(s, chat("x"));
+        // Ambient help looks every 5 s at most.
+        assert_eq!(next(s, "capture_screen", 7000), None);
+        assert_eq!(state(s, 1)["activity"]["app_switches"], 0);
+        assert!(!home.join("history/interactions.jsonl").exists(), "no name is saved");
+        let log = std::fs::read_to_string(&h.err).unwrap();
+        assert_eq!(log.matches("robind: notification (buffered 0)").count(), 2, "both dropped");
+        send(s, transcript(2, "Robin, what did I miss?", true, Some(now_ms() - 50.0)));
+        assert!(next(s, "card", 5000).unwrap()["text"].as_str().unwrap().contains("can\u{2019}t read rules.md"));
+
+        std::fs::remove_dir_all(home.join("rules.md")).unwrap();
+        write(&home.join("rules.md"), "## Ignore apps\n- Notes\n");
+        let look = next(s, "capture_screen", 10_000).expect("repaired: Slack is not on the list");
+        send(s, chat(look["id"].as_str().unwrap()));
+        file_when(&home.join("history/interactions.jsonl"), |t| t.contains("Dana Holt"));
+    }
+
+    #[test]
     fn a_long_list_of_people_says_how_many_it_left_out() {
         let many: Vec<String> = (0..503).map(|i| format!("Person {i:03}")).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
@@ -1076,7 +1249,7 @@ mod home {
         next(s, "rule_checked", 2000).unwrap();
         assert_eq!(names(s, 3).0.len(), 2);
         send(s, serde_json::json!({"type":"ai_sign_in","id":4,"ai":"codex"}));
-        assert_eq!(done(s, 4), code("not_signed_in"));
+        assert_eq!(done(s, 4), code("unknown"));
         send(s, serde_json::json!({"type":"people_forget","id":5,"name":name}));
         assert_eq!(done(s, 5), DONE);
         send(s, serde_json::json!({"type":"people_forget","id":6,"name":MARK}));

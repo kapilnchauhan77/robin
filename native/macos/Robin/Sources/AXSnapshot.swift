@@ -24,6 +24,8 @@ struct AXWalk: @unchecked Sendable {
     var document: String?
     /// The front window's frame (global points): a chat's sidebar is read only inside its left part.
     var frame: CGRect?
+    /// The role of the focused element, which `elements` may lack (a web page, a field of one point).
+    var focusedRole: String?
 }
 
 /// The element references of the latest snapshot (taken by a `capture_screen` with `ax: true`).
@@ -217,6 +219,9 @@ enum AXSnapshot {
         guard let win = window(app) else { out.empty = "no_window"; return out }
         out.title = AXu.string(win, kAXTitleAttribute).map { String($0.prefix(120)) }
         out.document = AXu.string(win, kAXDocumentAttribute).flatMap { $0.hasPrefix("file://") ? String($0.prefix(1024)) : nil }
+        out.focusedRole = AXu.element(app, kAXFocusedUIElementAttribute).flatMap {
+            AXu.isSecure($0) ? "AXSecureTextField" : AXu.string($0, kAXRoleAttribute)
+        }
         var visible = display
         if let wf = AXu.frame(win) { visible = display.intersection(wf); out.frame = wf }
         guard !visible.isNull, visible.width > 1, visible.height > 1 else { out.empty = "off_display"; return out }

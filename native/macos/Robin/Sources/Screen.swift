@@ -180,6 +180,7 @@ final class ScreenLook {
             b["elements"] = w.elements
             b["snapshot"] = ElementStore.shared.replace(w)
             if let d = w.document { b["document"] = d }
+            if let r = w.focusedRole { b["focused_role"] = r }
             if let t = w.title, !t.isEmpty { b["window_title"] = t }
             if let f = w.frame { b["window_frame"] = ["x": f.minX.rounded(), "y": f.minY.rounded(), "w": f.width.rounded(), "h": f.height.rounded()] }
             if !w.trusted { b["ax_error"] = "denied" }

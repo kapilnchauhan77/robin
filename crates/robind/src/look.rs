@@ -141,6 +141,9 @@ pub struct Screen {
     /// files only in its folder.
     #[serde(default)]
     pub document: Option<String>,
+    /// With `ax: true`: the role of the focused element, also when `elements` lacks it (a web page).
+    #[serde(default)]
+    pub focused_role: Option<String>,
     /// With `ax: true`: `denied` when Robin may not use Accessibility (then `elements` is empty).
     #[serde(default)]
     pub ax_error: Option<String>,

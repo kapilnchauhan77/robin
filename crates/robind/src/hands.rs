@@ -961,6 +961,11 @@ impl Task {
     fn focused(&self) -> Option<&Element> {
         self.screen.as_ref()?.elements.iter().find(|e| e.focused)
     }
+    /// Where keys and typed text go: the focused element, or a field the list lacks. None: not a field, or not known.
+    fn focus(&self) -> Option<Target<'_>> {
+        let unlisted = || Some(Target { role: self.screen.as_ref()?.focused_role.as_deref()?, ..Default::default() }).filter(|t| safety::takes_letters(*t) || safety::is_secure(t));
+        self.focused().map(|e| self.target(e)).or_else(unlisted)
+    }
     /// The smallest element whose frame holds the point (global points).
     fn element_at(&self, x: f64, y: f64) -> Option<&Element> {
         self.screen.as_ref()?.elements.iter().filter(|e| e.role != "AXWindow" && contains(e.frame, x, y, 0.0)).min_by(|a, b| (a.frame.w * a.frame.h).total_cmp(&(b.frame.w * b.frame.h)))
@@ -1929,12 +1934,12 @@ impl Hands {
                 if let Some(f) = f {
                     label = f.label.clone();
                 }
-                safety::judge(&Check::Text { src: t.text_src(*src, f, text), target: f.map(|e| t.target(e)), text, window: &window, app })
+                safety::judge(&Check::Text { src: t.text_src(*src, f, text), target: t.focus(), text, window: &window, app })
             }
             Action::Key { keys } => {
                 wire["keys"] = json!(keys);
-                class = safety::key_class(keys, t.focused().map(target), t.discards()).or_else(|| t.focused().and_then(|f| safety::press_class(&t.target(f), &window)));
-                safety::judge(&Check::Key { keys, focused: t.focused().map(|e| t.target(e)), window: &window, app, discards: t.discards() })
+                class = safety::key_class(keys, t.focus(), t.discards()).or_else(|| t.focus().and_then(|f| safety::press_class(&f, &window)));
+                safety::judge(&Check::Key { keys, focused: t.focus(), window: &window, app, discards: t.discards() })
             }
             Action::Click { x, y, .. } => {
                 let (mut gx, mut gy) = to_global(*x, *y, sc.width, sc.height, d);
@@ -2864,6 +2869,48 @@ mod tests {
             run(json!({"kind": "type", "text": " ", "src": "robin"}), vec![b])
         };
         assert!(!typed("Send") && typed("Bold"));
+    }
+
+    #[test]
+    fn a_letter_waits_for_the_ok_on_a_web_page_and_not_in_a_field_the_list_lacks() {
+        // As the app sends it: controls only. The page that has the focus, or a field of one point, is not among them.
+        let run = |role: Option<&str>, answer: serde_json::Value| {
+            let mut h = hands();
+            let o = h.on_hook(0.0, &Hook::Start { utt: 1, goal: "do it".into(), speech_end: None, trust: Default::default() });
+            let mut sc = json!({"id": cap(&o), "image_b64": "QUJD", "width": 1280, "height": 800, "scale": 2, "display": {"x": 0, "y": 0, "w": 640, "h": 400}, "front_app": "Google Chrome",
+                "window_title": "Inbox", "snapshot": "s1", "elements": [{"id": "e1", "role": "AXButton", "label": "Compose", "frame": {"x": 10, "y": 10, "w": 60, "h": 20}, "enabled": true, "focused": false}]});
+            if let Some(r) = role {
+                sc["focused_role"] = json!(r);
+            }
+            h.on_screen(10.0, &serde_json::from_value(sc).unwrap());
+            let j = h.take_jobs().pop().unwrap();
+            act(&h.on_model_done(20.0, &j.id, j.attempt, Ok(json!({"action": answer}).to_string()))).is_some()
+        };
+        for keys in ["#", "e", "shift+3"] {
+            let key = |role| run(role, json!({"kind": "key", "keys": keys}));
+            assert_eq!((key(Some("AXWebArea")), key(None), key(Some("AXTextArea"))), (false, false, true), "{keys}");
+        }
+        let typed = |role| run(role, json!({"kind": "type", "text": "#", "src": "robin"}));
+        assert_eq!((typed(Some("AXWebArea")), typed(None), typed(Some("AXTextArea")), typed(Some("AXSecureTextField"))), (false, false, true, false));
+    }
+
+    #[test]
+    fn a_question_in_a_mail_does_not_stop_the_buttons_beside_it() {
+        let run = |els: Vec<Element>, el: &str| {
+            let mut h = hands();
+            let o = h.on_hook(0.0, &Hook::Start { utt: 1, goal: "do it".into(), speech_end: None, trust: Default::default() });
+            h.on_screen(10.0, &screen(&cap(&o), els));
+            let j = h.take_jobs().pop().unwrap();
+            act(&h.on_model_done(20.0, &j.id, j.attempt, Ok(json!({"action": {"kind": "press", "el": el}}).to_string()))).is_some()
+        };
+        let mail = || vec![el("e1", "AXButton", "Archive", 400.0, 180.0), el("e2", "AXRow", "Dana Smith", 150.0, 200.0), el("e3", "AXStaticText", "Send me the file?", 150.0, 150.0)];
+        assert!(run(mail(), "e1") && run(mail(), "e2"));
+        // The browser's question before it leaves a page.
+        let leave = |label| vec![el("e1", "AXButton", label, 400.0, 300.0), el("e2", "AXButton", "Cancel", 250.0, 300.0), el("e3", "AXStaticText", "Leave site?", 150.0, 150.0), el("e4", "AXStaticText", "Changes you made may not be saved.", 150.0, 200.0)];
+        assert!(!run(leave("Leave"), "e1") && run(leave("Leave"), "e2"));
+        // The question about saving counts, not the warning under it.
+        let save = |label| vec![el("e1", "AXButton", label, 400.0, 300.0), el("e2", "AXButton", "Cancel", 250.0, 300.0), el("e3", "AXStaticText", "Do you want to save the changes to report.docx?", 150.0, 150.0), el("e4", "AXStaticText", "Your changes will be lost if you don\u{2019}t save them.", 150.0, 200.0)];
+        assert!(!run(save("No"), "e1") && run(save("Yes"), "e1") && run(save("No"), "e2"));
     }
 
     #[test]

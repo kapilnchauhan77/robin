@@ -167,6 +167,8 @@ pub struct Job {
     key: Option<String>,
     half_told: bool,
     late: u32,
+    /// A half-way (false) or late (true) card that waits for the screen, and when to look again.
+    news: Option<(bool, f64)>,
 }
 
 impl Job {
@@ -438,6 +440,11 @@ impl Screen {
     pub fn free(&self, now: f64) -> bool {
         self.choice.as_ref().is_none_or(|c| c.1 <= now) && now >= self.shown_until
     }
+
+    /// When what is on screen now is over at the latest, for what waits until then.
+    pub fn frees_at(&self, now: f64) -> Option<f64> {
+        (!self.free(now)).then(|| self.choice.as_ref().map_or(0.0, |c| c.1).max(self.shown_until))
+    }
 }
 
 impl Jobs {
@@ -549,7 +556,7 @@ impl Jobs {
         }
         let eta = self.eta(kind, files);
         let label: String = label.chars().take(60).collect();
-        self.jobs.push(Job { id: id.into(), kind, label: label.clone(), started: now, eta_ms: eta, steps: 0, state: State::Running, size: size_bucket(kind, files), then, key, half_told: false, late: 0 });
+        self.jobs.push(Job { id: id.into(), kind, label: label.clone(), started: now, eta_ms: eta, steps: 0, state: State::Running, size: size_bucket(kind, files), then, key, half_told: false, late: 0, news: None });
         let lead = if kind == Kind::Message { "I\u{2019}ve started a job" } else { "This needs a deeper look, so I\u{2019}ve started a job" };
         let text = format!("{lead}: {label}. About {} min.", minutes(eta));
         if self.screen_free {
@@ -625,10 +632,12 @@ impl Jobs {
 
     /// Half way through the ETA a short card says it still runs; past the ETA, a new ETA of at least 3 min, again
     /// each time it runs late, until the daemon's time limit ends the job. `busy`: a lesson or task owns the screen,
-    /// so the card is skipped (the news is still there when asked).
+    /// so the card is skipped (the news is still there when asked). While something else is on screen it waits, one card
+    /// at a time.
     pub fn tick(&mut self, now: f64, busy: bool) -> Vec<JOut> {
         let mut out = vec![];
         let mut say = vec![];
+        let mut free = self.screen_free;
         for j in self.jobs.iter_mut() {
             let elapsed = now - j.started;
             if elapsed >= j.eta_ms {
@@ -637,18 +646,28 @@ impl Jobs {
                 let left = (j.eta_ms * 0.5).max(LATE_EVERY_MS);
                 j.eta_ms = elapsed + left;
                 out.push(JOut::Audit(json!({"t": now, "kind": "jobs", "event": "late", "job": j.id, "job_kind": j.kind.as_str(), "ms": elapsed.round(), "eta_ms": j.eta_ms.round(), "late": j.late})));
-                if !busy {
-                    let text = format!("{}: taking longer than expected, now about {} min.", capital(&j.label), minutes(left));
-                    out.push(JOut::Send(Outgoing::Card { text: text.clone(), ttl_ms: CARD_TTL_MS, error: false }));
-                    say.push(text);
-                }
+                j.news = (!busy).then_some((true, now));
             } else if !j.half_told && elapsed >= j.eta_ms / 2.0 {
                 j.half_told = true;
-                if !busy {
-                    let text = format!("Still working on {}: {}.", j.label, left_text(elapsed, j.eta_ms - elapsed));
-                    out.push(JOut::Send(Outgoing::Card { text, ttl_ms: CARD_TTL_MS, error: false }));
-                }
+                j.news = (!busy).then_some((false, now));
             }
+            let Some((late, at)) = &mut j.news else { continue };
+            if busy || !free {
+                *at = now + READY_RETRY_MS;
+                continue;
+            }
+            let left = j.eta_ms - elapsed;
+            let text = if *late {
+                format!("{}: taking longer than expected, now about {} min.", capital(&j.label), minutes(left))
+            } else {
+                format!("Still working on {}: {}.", j.label, left_text(elapsed, left))
+            };
+            if *late {
+                say.push(text.clone());
+            }
+            out.push(JOut::Send(Outgoing::Card { text, ttl_ms: CARD_TTL_MS, error: false }));
+            j.news = None;
+            free = false;
         }
         for s in say {
             self.speak(&mut out, &s);
@@ -682,6 +701,7 @@ impl Jobs {
         self.jobs
             .iter()
             .map(|j| if !j.half_told { j.started + j.eta_ms / 2.0 } else { j.started + j.eta_ms })
+            .chain(self.jobs.iter().filter_map(|j| j.news.map(|n| n.1)))
             .chain(self.pending.as_ref().map(|p| p.1))
             .reduce(f64::min)
     }
@@ -1032,6 +1052,49 @@ mod tests {
         let rec = o.iter().find_map(|x| if let JOut::Audit(v) = x { Some(v.clone()) } else { None }).unwrap();
         assert_eq!((rec["event"].as_str(), rec["ms"].as_f64(), rec["ok"].as_bool()), (Some("done"), Some(280_000.0), Some(true)));
         assert_eq!(j.next_deadline(), None);
+    }
+
+    #[test]
+    fn an_update_waits_for_the_screen_and_comes_once_with_the_time_left_then() {
+        let mut j = Jobs::new(None);
+        j.start(0.0, "cm1", Kind::Codemap, "reading robin", 0, tour(), None);
+        j.set_screen_free(false);
+        assert!(cards(&j.tick(45_000.0, false)).is_empty(), "an answer is up");
+        assert_eq!(j.next_deadline(), Some(45_000.0 + READY_RETRY_MS));
+        j.set_screen_free(true);
+        assert_eq!(cards(&j.tick(50_000.0, false)), vec!["Still working on reading robin: about 1 min left."]);
+        assert!(j.tick(51_000.0, false).is_empty(), "once");
+        // Half-way and late both pass under one long answer: only the late one is news, and is said with its card.
+        let mut j = Jobs::new(None);
+        j.start(0.0, "cm1", Kind::Codemap, "reading robin", 0, tour(), None);
+        j.set_screen_free(false);
+        assert!(cards(&j.tick(45_000.0, false)).is_empty());
+        let o = j.tick(90_000.0, false);
+        assert!(cards(&o).is_empty() && spoken(&o).is_empty(), "{o:?}");
+        assert_eq!(j.get("cm1").unwrap().eta_ms, 270_000.0, "the estimate moves at once");
+        j.set_screen_free(true);
+        let o = j.tick(160_000.0, false);
+        assert_eq!((cards(&o), spoken(&o).len()), (vec!["Reading robin: taking longer than expected, now about 2 min.".to_string()], 1));
+        assert!(j.tick(161_000.0, false).is_empty());
+    }
+
+    #[test]
+    fn two_updates_do_not_take_each_others_place() {
+        let mut j = Jobs::new(None);
+        j.start(0.0, "cm1", Kind::Codemap, "reading robin", 0, tour(), None);
+        j.start(0.0, "cm2", Kind::Codemap, "reading notchling", 0, tour(), None);
+        let o = j.tick(45_000.0, false);
+        assert_eq!(cards(&o), vec!["Still working on reading robin: about 1 min left."]);
+        assert_eq!(cards(&j.tick(46_000.0, false)), vec!["Still working on reading notchling: about 1 min left."]);
+    }
+
+    #[test]
+    fn the_screen_says_when_it_is_free_again() {
+        let mut s = Screen::default();
+        assert_eq!((s.free(0.0), s.frees_at(0.0)), (true, None));
+        s.sent(0.0, &Outgoing::AnswerCard { id: "l1".into(), text: "x".into(), ttl_ms: 8000, error: false });
+        let at = s.frees_at(10.0).expect("an answer is up");
+        assert!(at >= 8000.0 && !s.free(at - 1.0) && s.free(at) && s.frees_at(at).is_none());
     }
 
     #[test]

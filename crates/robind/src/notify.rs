@@ -38,6 +38,8 @@ pub const PRESENT_MS: f64 = 120_000.0;
 pub const CHECKING: &str = "Checking your notifications\u{2026}";
 /// At most this many notifications go to one decision.
 pub const JOB_MAX: usize = 20;
+/// A question starts no further decision once it has waited this long: banners that keep coming never hold it up.
+const ASK_MORE_MS: f64 = 30_000.0;
 /// At most one unasked summary card in this time.
 pub const CARD_GAP_MS: f64 = 600_000.0;
 pub const CARD_TTL_MS: u64 = 30_000;
@@ -389,6 +391,8 @@ struct Job {
     started: f64,
     /// The user asked: answer when it ends, whatever it found.
     asked: Option<f64>,
+    /// Its headline may be shown: every notification in it still counts.
+    headline: bool,
 }
 
 struct Card {
@@ -420,20 +424,28 @@ pub struct Notify {
     unseen_at: Option<f64>,
     /// The top item of the last summary shown, and until when "do it" counts.
     follow: Option<(u64, f64)>,
-    /// An on-demand question waiting for a job that runs, with when it was asked.
-    asked: Option<f64>,
     /// The mark says [`CHECKING`].
     checking: bool,
     /// A queued card waits on a gate that changes without telling this module: look again then.
     recheck: Option<f64>,
     /// When the user turned summaries on, when Robin ran already: what came before was not read.
     on_at: Option<f64>,
+    /// When Robin started, with summaries on: what came before is not in the buffer.
+    started_at: Option<f64>,
+    /// Every name of the apps in the buffer, by the one they are kept under: the ignore list may use another.
+    names: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for Notify {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Asked while summaries are off: nothing was read, so "Nothing needs you" could be false.
+pub fn off_card() -> NOut {
+    let text = "Notification summaries are off, so I can\u{2019}t tell. Turn them on in Settings, Privacy.".to_string();
+    NOut::Send(Outgoing::Card { ttl_ms: crate::look::card_ttl(&text), text, error: false })
 }
 
 fn audit(event: &str, extra: Value) -> NOut {
@@ -448,14 +460,70 @@ impl Notify {
     pub fn new() -> Self {
         Notify {
             buf: vec![], next_id: 0, next_job: 0, job: None, batch_from: None, last_input: 0.0, hold_until: 0.0, queued: vec![],
-            headline: String::new(), card: None, next_card: 0, last_unasked: None, unseen_at: None, follow: None, asked: None,
-            checking: false, recheck: None, on_at: None,
+            headline: String::new(), card: None, next_card: 0, last_unasked: None, unseen_at: None, follow: None,
+            checking: false, recheck: None, on_at: None, started_at: None, names: BTreeMap::new(),
         }
     }
 
     /// The setting was turned on while Robin runs.
     pub fn turned_on(&mut self, now: f64) {
         self.on_at = Some(now);
+    }
+
+    /// Robin starts now.
+    pub fn started(now: f64) -> Self {
+        Notify { started_at: Some(now), ..Self::new() }
+    }
+
+    /// The setting was turned off, so this one ends: a question that waits for the model gets its answer now, and the
+    /// mark stops saying [`CHECKING`], unless a task or question (`busy`) has it.
+    pub fn turned_off(&self, busy: bool) -> Vec<NOut> {
+        let mut out = vec![];
+        if self.checking && !busy {
+            out.push(NOut::Send(Outgoing::Presence { state: PresenceState::Idle, label: None }));
+        }
+        if self.job.as_ref().is_some_and(|j| j.asked.is_some()) {
+            out.push(off_card());
+        }
+        out
+    }
+
+    /// The ignore list changed: what was read from an app that is on it now goes, also from an open card. So does a
+    /// banner that names no app, as in [`Notify::on_note`]. The id of a card to take down, and what its end gives.
+    pub fn on_rules(&mut self, now: f64, rules: &Rules) -> (Option<String>, Vec<NOut>) {
+        let gone: Vec<u64> = self.buf.iter().filter(|e| {
+            let app = &e.note.app;
+            let known = self.names.get(app).map(Vec::as_slice).unwrap_or_default();
+            if app.is_empty() { !rules.ignore_apps.is_empty() } else { rules.ignores_app(&rules.name_of(app, known)) }
+        }).map(|e| e.note.id).collect();
+        if gone.is_empty() {
+            return (None, vec![]);
+        }
+        // A headline is about its whole batch: it may tell of one that goes.
+        self.headline.clear();
+        if let Some(j) = &mut self.job {
+            j.headline = false;
+        }
+        let mut card = None;
+        let mut out = vec![];
+        if let Some(c) = self.card.take_if(|c| c.ids.iter().any(|id| gone.contains(id))) {
+            out.push(audit("card_end", json!({"outcome": "expired", "ms": (now - c.shown).round()})));
+            // Its other items are still for the user: they show again.
+            self.queued.extend(c.ids);
+            self.last_unasked = None;
+            card = Some(c.id);
+        }
+        self.buf.retain(|e| !gone.contains(&e.note.id));
+        self.prune(now);
+        self.set_recheck(now);
+        (card, out)
+    }
+
+    /// `app` (as given to [`Notify::on_note`]) has all of `names`.
+    pub fn app_names(&mut self, app: &str, names: Vec<String>) {
+        if !names.is_empty() {
+            self.names.insert(cut(app, APP_MAX), names);
+        }
     }
 
     /// Notifications in the buffer.
@@ -554,7 +622,7 @@ impl Notify {
         notes.reverse();
         // Older new ones past the cap wait for the next batch.
         self.batch_from = self.buf.iter().find(|e| e.state == State::New).map(|e| e.note.t);
-        self.job = Some(Job { id, started: now, asked });
+        self.job = Some(Job { id, started: now, asked, headline: true });
         vec![NOut::Decide { id, notes }]
     }
 
@@ -677,15 +745,20 @@ impl Notify {
             let fresh: Vec<u64> = s.items.iter().filter(|i| i.priority.needs_user()).map(|i| i.id).collect();
             if !fresh.is_empty() {
                 // One batch's headline does not speak for another's items.
-                self.headline = if self.queued.is_empty() { s.headline.clone() } else { String::new() };
+                self.headline = if self.queued.is_empty() && job.headline { s.headline.clone() } else { String::new() };
                 self.queued.extend(fresh);
             }
+        }
+        // Asked, with more that nobody judged yet: the answer waits for those too, for a while. After that, or a failure,
+        // it says so instead.
+        if job.asked.is_some_and(|t| now - t < ASK_MORE_MS) && summary.is_some() && self.buf.iter().any(|e| e.state == State::New) {
+            out.extend(self.start_job(now, job.asked, false));
+            return out;
         }
         if std::mem::take(&mut self.checking) && !gate.busy {
             out.push(NOut::Send(Outgoing::Presence { state: PresenceState::Idle, label: None }));
         }
-        let asked = job.asked.or(self.asked.take());
-        if let Some(t) = asked {
+        if let Some(t) = job.asked {
             out.extend(self.answer(now, t));
         } else {
             out.extend(self.try_show(now, gate));
@@ -700,7 +773,7 @@ impl Notify {
         let waiting = self.buf.iter().any(|e| matches!(e.state, State::New | State::Undecided));
         let mut out = match (&mut self.job, waiting) {
             (Some(j), _) => {
-                // The running job answers; what came after it is decided right after.
+                // The running job answers, after another one for what came since.
                 j.asked.get_or_insert(now);
                 vec![]
             }
@@ -717,14 +790,15 @@ impl Notify {
     fn answer(&mut self, now: f64, asked: f64) -> Vec<NOut> {
         let all: Vec<u64> = self.buf.iter().map(|e| e.note.id).collect();
         let ids = self.ranked(&all);
-        let undecided = self.buf.iter().filter(|e| matches!(e.state, State::Undecided)).count();
+        let unjudged = |e: &&Entry| matches!(e.state, State::New | State::Undecided);
+        let undecided = self.buf.iter().filter(unjudged).count();
         let new_on = self.on_at.is_some_and(|t| now - t < KEEP_MS);
         let mut text = match (ids.len(), self.buf.len()) {
             // Not judged, so never "nothing needs you": which ones, instead.
             (0, n) if undecided > 0 => {
                 let of = if undecided == n { String::new() } else { format!("{undecided} of ") };
                 let mut t = format!("I couldn\u{2019}t check {of}your {}. Ask again to retry.", if n == 1 { "notification".into() } else { format!("{n} notifications") });
-                for e in self.buf.iter().rev().filter(|e| e.state == State::Undecided).take(CARD_LINES) {
+                for e in self.buf.iter().rev().filter(unjudged).take(CARD_LINES) {
                     let what = if e.note.title.is_empty() { &e.note.body } else { &e.note.title };
                     t.push_str(&format!("\n{}: {}", if e.note.app.is_empty() { "Unknown app" } else { &e.note.app }, cut(what, 80)));
                 }
@@ -733,7 +807,13 @@ impl Notify {
             (0, 0) if new_on => "No notifications since you turned summaries on. I can\u{2019}t tell what came before.".to_string(),
             (0, 0) => "Nothing needs you. No notifications since Robin started.".to_string(),
             (0, n) => {
-                let since = if new_on { "since you turned summaries on" } else { "today" };
+                let since = if new_on {
+                    "since you turned summaries on"
+                } else if self.started_at.is_some_and(|t| now - t < KEEP_MS) {
+                    "since Robin started"
+                } else {
+                    "today"
+                };
                 format!("Nothing needs you. {n} notification{} {since}, none urgent.", if n == 1 { "" } else { "s" })
             }
             (k, _) => format!("{}.", count(k)),
@@ -946,7 +1026,7 @@ mod tests {
     fn the_buffer_is_capped_cut_and_forgets_after_a_day() {
         let r = rules("");
         let mut nf = Notify::new();
-        nf.job = Some(Job { id: 99, started: T0, asked: None }); // keep batching out of the way
+        nf.job = Some(Job { id: 99, started: T0, asked: None, headline: true }); // keep batching out of the way
         for k in 0..(MAX_ITEMS + 30) {
             nf.on_note(T0 + k as f64, "Mail", &format!("m{k}"), &"x".repeat(5000), &r, &free());
         }
@@ -1112,6 +1192,12 @@ mod tests {
         // Summaries were turned on a moment ago: not a word that would cover what came before.
         nf.turned_on(T0);
         assert_eq!(answer(&nf.ask(T0 + 100_000.0, false)).unwrap(), "Nothing needs you. 2 notifications since you turned summaries on, none urgent.");
+        // What came before Robin started was not read either, as long as "today" would take it in.
+        for (hours, since) in [(1.0, "since Robin started"), (25.0, "today")] {
+            let mut nf = Notify::started(T0 - hours * 3_600_000.0);
+            decided(&mut nf, &["later", "ignore"], &free());
+            assert_eq!(answer(&nf.ask(T0 + 100_000.0, false)).unwrap(), format!("Nothing needs you. 2 notifications {since}, none urgent."));
+        }
         // New ones not decided yet: a job, and its end answers, even with nothing urgent.
         let r = rules("");
         let mut nf = Notify::new();
@@ -1135,6 +1221,76 @@ mod tests {
         let o = nf.on_decided(T0 + BATCH_WAIT_MS + 900.0, id, Ok(reply(&[(notes[0].id, "now")])), &Gate { busy: true, ..Gate::default() });
         assert!(answer(&o).unwrap().starts_with("1 thing needs you.\nDana:"));
         assert!(card(&o).is_none(), "answered, so not shown again unasked");
+    }
+
+    #[test]
+    fn an_ask_waits_for_what_came_after_the_running_batch() {
+        let r = rules("");
+        let ask = |last: Result<&str, &str>| {
+            let mut nf = Notify::new();
+            nf.on_user_input(T0);
+            nf.on_note(T0, "Mail", "Newsletter", "deals", &r, &free());
+            let (id, notes) = decide(&nf.tick(T0 + BATCH_WAIT_MS, &free())).unwrap();
+            let t = T0 + BATCH_WAIT_MS + 10.0;
+            nf.on_note(t, "Slack", "Sam", "prod is down", &r, &free());
+            nf.ask(t + 10.0, false);
+            let o = nf.on_decided(t + 900.0, id, Ok(reply(&[(notes[0].id, "ignore")])), &free());
+            assert_eq!(answer(&o), None, "not \u{201c}Nothing needs you\u{201d} while one is unread");
+            assert!(!o.iter().any(|x| matches!(x, NOut::Send(Outgoing::Presence { .. }))), "still checking");
+            let (id, notes) = decide(&o).expect("the rest");
+            assert_eq!(notes.iter().map(|n| n.app.as_str()).collect::<Vec<_>>(), ["Slack"]);
+            let res = last.map(|p| reply(&[(notes[0].id, p)])).map_err(String::from);
+            answer(&nf.on_decided(t + 1800.0, id, res, &free())).expect("an answer")
+        };
+        assert!(ask(Ok("now")).starts_with("1 thing needs you.\nDana:"));
+        assert!(ask(Err("model_timeout")).starts_with("I couldn\u{2019}t check 1 of your 2 notifications."));
+        // Banners that keep coming do not put the answer off for ever.
+        let mut nf = Notify::new();
+        nf.on_note(T0, "Mail", "Newsletter", "deals", &r, &free());
+        let (id, notes) = decide(&nf.ask(T0, false)).unwrap();
+        nf.on_note(T0 + 20.0, "Slack", "Sam", "prod is down", &r, &free());
+        let o = nf.on_decided(T0 + ASK_MORE_MS, id, Ok(reply(&[(notes[0].id, "ignore")])), &free());
+        assert_eq!(answer(&o).unwrap(), "I couldn\u{2019}t check 1 of your 2 notifications. Ask again to retry.\nSlack: Sam");
+        // The model fails while more is unread: it is said now, for all of them.
+        let mut nf = Notify::new();
+        nf.on_note(T0, "Mail", "x", "y", &r, &free());
+        let (id, _) = decide(&nf.ask(T0 + 10.0, false)).unwrap();
+        nf.on_note(T0 + 20.0, "Slack", "Sam", "prod is down", &r, &free());
+        let o = nf.on_decided(T0 + 900.0, id, Err("model_timeout".into()), &free());
+        assert_eq!(answer(&o).unwrap(), "I couldn\u{2019}t check your 2 notifications. Ask again to retry.\nSlack: Sam\nMail: x");
+    }
+
+    #[test]
+    fn what_was_read_from_an_app_goes_when_it_comes_onto_the_ignore_list() {
+        let mut nf = Notify::new();
+        nf.on_user_input(T0);
+        // Kept under the name the app runs as. The list has another of its names.
+        nf.app_names("Slack", vec!["Slack".into(), "Slack for Mac".into()]);
+        nf.on_note(T0, "Slack", "Sam", "prod is down", &rules(""), &free());
+        nf.on_note(T0, "Mail", "Dana", "the slides", &rules(""), &free());
+        let (id, notes) = decide(&nf.tick(T0 + BATCH_WAIT_MS, &free())).unwrap();
+        let t = T0 + BATCH_WAIT_MS + 3000.0;
+        let (cid, text) = card(&nf.on_decided(t, id, Ok(reply(&[(notes[0].id, "now"), (notes[1].id, "today")])), &free())).unwrap();
+        assert!(text.starts_with("Dana needs the slides"));
+        assert_eq!(nf.on_rules(t + 10.0, &rules("## Ignore apps\n- Signal\n")), (None, vec![]));
+        assert!(nf.owns(&cid) && nf.len() == 2);
+
+        let (gone, o) = nf.on_rules(t + 1000.0, &rules("## Ignore apps\n- Slack for Mac\n"));
+        assert_eq!((gone, nf.len()), (Some(cid), 1), "the open card quotes it");
+        assert_eq!(audits(&o)[0]["outcome"], "expired");
+        // The other app's item is still for the user, without the headline that was about both.
+        let (_, again) = card(&tick_present(&mut nf, t + 2000.0, &free())).expect("shown again");
+        assert!(!again.contains("Dana needs the slides") && again.lines().count() == 2, "{again}");
+
+        // Also from a batch that is with the model: its headline may be about the app.
+        let mut nf = Notify::new();
+        nf.on_user_input(T0);
+        nf.on_note(T0, "Slack", "Sam", "prod is down", &rules(""), &free());
+        nf.on_note(T0, "Mail", "Dana", "the slides", &rules(""), &free());
+        let (id, notes) = decide(&nf.tick(T0 + BATCH_WAIT_MS, &free())).unwrap();
+        nf.on_rules(t - 1000.0, &rules("## Ignore apps\n- Slack\n"));
+        let (_, text) = card(&nf.on_decided(t, id, Ok(reply(&[(notes[0].id, "now"), (notes[1].id, "today")])), &free())).unwrap();
+        assert!(!text.contains("Dana needs the slides") && text.lines().count() == 2, "{text}");
     }
 
     #[test]

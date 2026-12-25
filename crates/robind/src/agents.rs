@@ -966,6 +966,10 @@ impl Agents {
             }
             Pending::Result { .. } => true,
         });
+        // An answer or ink is still up.
+        if !gate.screen_free {
+            return vec![];
+        }
         // A result was asked for: it shows even in quiet hours.
         if let Some(i) = self.pending.iter().position(|p| matches!(p, Pending::Result { .. })) {
             let Pending::Result { mut text, file, retried, ask, again } = self.pending.remove(i) else { unreachable!() };
@@ -986,7 +990,7 @@ impl Agents {
             self.set_card(now, id, shown);
             return m.map(GOut::Send).into_iter().collect();
         }
-        if gate.quiet || !gate.screen_free {
+        if gate.quiet {
             return vec![];
         }
         if !self.quiet.is_empty() {
@@ -2122,6 +2126,21 @@ mod tests {
         let o = a.on_job_done(3.0, &job.id, Err(auth_error("codex_auth_split")), FREE);
         assert!(card_text(&o).starts_with("ChatGPT (long-enough-question) did not answer (Sign-in out of sync. Run codex login, then ask again)."), "{}", card_text(&o));
         assert_eq!(auth_error("codex_home"), "cannot prepare Codex");
+    }
+
+    #[test]
+    fn a_result_waits_for_the_answer_on_screen_but_not_for_quiet_hours() {
+        let mut a = Agents::new(PathBuf::from("/h"));
+        let o = a.on_hook(0.0, Hook::Ask { agent: None, question: "a long enough question".into() }, Gate::default());
+        let o = a.on_scanned(1.0, scan_id(&o), vec![], None, Gate::default());
+        let job = run_of(&a.on_choice(2.0, &card_id(&o), pick(0), FREE));
+        let reading = Gate { screen_free: false, ..FREE };
+        assert!(sends(&a.on_job_done(3.0, &job.id, done("forty two"), reading)).is_empty(), "the user reads something else");
+        let at = a.next_deadline(3.0).expect("it looks again");
+        assert!(sends(&a.tick(at, reading)).is_empty());
+        let o = a.tick(at + 1.0, Gate { quiet: true, ..FREE });
+        assert!(card_text(&o).contains("forty two"));
+        assert!(sends(&a.tick(at + 2.0, FREE)).is_empty(), "once");
     }
 
     #[test]

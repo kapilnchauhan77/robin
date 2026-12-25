@@ -55,7 +55,7 @@ robin-hook status --json         # one line for the settings window, writes noth
 - **done**: "Codex in api finished." Open (Claude) and Dismiss, 20 seconds.
 - These are unasked cards (`offers::Unasked::Agents`): they wait while Robin is busy (a task, a question, a demo, a lesson) or another card, an answer or ink is still up, and no other unasked card replaces any card of this module, asked for or not. One card per session per 5 minutes for "waiting", per 10 minutes for "finished". Two events of one session while waiting become one card. A held "waiting" event older than an hour is dropped, a "finished" one after 5 minutes, and either one when its session has moved on since. "Waiting" cards come first. More than 2 "finished" events held at once become one card: "30 agents finished." with **Show agents**. A "waiting" card covered by another card, Robin's own included, comes back when the screen is free, until an hour after the event arrived. A card with no answer 2 seconds after its time limit counts as lost and holds nothing up.
 - Events of a session Robin is resuming are dropped. The user's other sessions in that folder, and a session whose copy is at work, still show.
-- **Results** (a reply or an answer) are shown once more if they time out unseen or another card covers them, then not again.
+- **Results** (a reply or an answer) wait for the same things as the cards above, but not for quiet hours to end. They are shown once more if they time out unseen or another card covers them, then not again.
 - **Quiet hours** (`rules.md`): events are held and counted. When quiet hours end, one card: "While it was quiet: 2 agents waited for you, 1 finished." with **Show agents**, at most a minute later.
 
 ## 4. Voice

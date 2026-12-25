@@ -330,6 +330,24 @@ impl Monitor {
         }
     }
 
+    /// An app was put on the ignore list. The picture may tell of its window, and nothing says which part, so all of it
+    /// goes, with a model turn that would write it again.
+    pub fn on_ignored(&mut self, rules: &Rules) -> Vec<MOut> {
+        self.summary.clear();
+        self.changed_text.clear();
+        self.dirty = true;
+        self.glance.take_if(|g| ignored_app(rules, &g.app));
+        self.switches.clear();
+        let refresh = self.refreshing.take().map(|(id, _)| id);
+        let check = self.checking.take_if(|c| !c.asked).map(|c| c.id);
+        refresh.into_iter().chain(check).map(|id| MOut::Cancel { id }).collect()
+    }
+
+    /// The user asked for check `id` ("what next?").
+    pub fn asked_for(&self, id: u64) -> bool {
+        self.checking.as_ref().is_some_and(|c| c.id == id && c.asked)
+    }
+
     /// The front app changed. An ignored app drops the screen text and breaks the switching pattern.
     pub fn on_front_app(&mut self, now: f64, rules: &Rules, app: Option<&str>) {
         if !self.on {
@@ -1174,6 +1192,27 @@ mod tests {
         let mut m = on();
         m.on_screen(T0, &screen("amb1", "Pages", "Report", &["Quarterly report draft"]), &gate(&r));
         assert!(refreshes(&m.tick(T0 + 5000.0, &Gate { busy: true, ..gate(&r) })).is_empty());
+    }
+
+    #[test]
+    fn an_app_put_on_the_ignore_list_takes_the_picture_with_it() {
+        let r = rules();
+        let mut m = on();
+        let g = Gate { front: Some("Signal"), ..gate(&r) };
+        m.on_screen(T0 + 1000.0, &screen("amb1", "Signal", "Dana", &[PRIVATE]), &g);
+        let f = refreshes(&m.tick(T0 + 5000.0, &g));
+        m.on_refresh_done(f[0].0, Ok(format!("Writing to Dana about {PRIVATE}.")));
+        // The next turn runs, with the last picture in it.
+        m.on_front_app(T0 + 25_000.0, &r, Some("Pages"));
+        let f = refreshes(&m.tick(T0 + 65_000.0, &gate(&r)));
+        assert!(f[0].1.contains(PRIVATE));
+        let r = Rules::parse("## Ignore apps\n- Signal\n");
+        assert_eq!(m.on_ignored(&r), vec![MOut::Cancel { id: f[0].0 }]);
+        m.on_refresh_done(f[0].0, Ok(format!("Writing to Dana about {PRIVATE}.")));
+        assert_eq!(m.summary_chars(), 0);
+        let c = checks(&undo3(&mut m, &r, T0 + 70_000.0));
+        assert!(!c[0].1.contains(PRIVATE) && !c[0].1.contains("Dana"), "nothing of it goes to the model again");
+        assert!(!m.asked_for(c[0].0), "nobody asked for this one");
     }
 
     #[test]

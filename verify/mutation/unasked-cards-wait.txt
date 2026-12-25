@@ -1,0 +1,16 @@
+$ PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$HOME/.cache/robin-build/target-final-rust cargo test -q -p robind --lib --test smoke -- an_update_waits two_updates the_screen_says a_result_waits a_trigger_under a_card_nobody_asked an_agents_card_waits news_that_comes
+mutate unasked-cards-wait
+files crates/robind/src/main.rs
+planted 1 edits from the list you wrote.
+killed    1. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     1 of 1 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    crates/robind/src/main.rs:2725  edit: the cards of a question or task that ends go out after the unasked parts looked at the screen. exit 101

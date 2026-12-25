@@ -123,6 +123,8 @@ enum Ev {
     AgentNoWindow(Option<i32>, String),
     /// `robin-history refresh` ended: its exit code and when it started.
     HistoryDone(Option<i32>, f64),
+    /// News that nobody asked for: its card, and what is said with it.
+    News(Vec<Outgoing>),
     /// `graph.json` read and parsed on a worker thread (None: unreadable, the loaded graph stays).
     HistoryLoaded(Option<history::Loaded>),
     /// Explain tours (docs/TEACH.md section 9): the code to explain, found off the loop.
@@ -231,6 +233,8 @@ struct Brains {
     offers: Offers,
     /// P6: `rules.md`, `me.md`, a dropped subject, the phone link and the front app.
     rules: Arc<Live<Rules>>,
+    /// The rules that [`Brains::follow_rules`] saw last.
+    rules_seen: Arc<Rules>,
     me: Arc<Live<Me>>,
     inbox: Inbox,
     remote: Option<(Remote, mpsc::UnboundedSender<Msg>)>,
@@ -291,6 +295,8 @@ struct Brains {
     speech: robind::engine::Speech,
     /// What is on screen, so a job's start card does not replace it.
     screen: jobs::Screen,
+    /// What waits for the screen ([`Brains::when_free`]).
+    later: std::collections::VecDeque<Ev>,
     next_job: u64,
     /// Explain tours: the glance that finds the project in front (its id and deadline), the "which project?" card,
     /// the user's project folders. `eval`: no tours that need code, no jobs.
@@ -340,13 +346,15 @@ impl Brains {
         outs
     }
 
-    /// Notification summaries were turned off: what was read so far goes, and an open card ends as expired.
+    /// Notification summaries were turned off: what was read so far goes, an open card ends as expired, and a question
+    /// that waits for them is told.
     fn drop_notifications(&mut self, now: f64) -> Vec<Out> {
         if let Some(h) = self.notify_job.take() {
             h.abort();
         }
         let card = self.notify_card.take().filter(|id| self.notify.owns(id));
-        let r = self.notify.replaced(now);
+        let mut r = self.notify.replaced(now);
+        r.extend(self.notify.turned_off(self.busy()));
         let mut outs = self.notify_outs(r);
         outs.extend(card.map(|id| Out::Send(Outgoing::DismissChoice { id })));
         self.notify = Notify::new();
@@ -387,6 +395,10 @@ impl Brains {
         if !Arc::ptr_eq(&new, &old) && new.speak_answers.value != self.voice_on {
             self.voice_on = new.speak_answers.value;
             eprintln!("robind: speak_answers changed");
+            // A lesson has its own mute.
+            if !self.voice_on && !self.teach.active() {
+                outs.push(Out::Send(Outgoing::SpeakStop));
+            }
         }
         if new.ambient_help.value != old.ambient_help.value {
             eprintln!("robind: ambient_help changed");
@@ -707,9 +719,60 @@ impl Brains {
         }
     }
 
-    /// A busy Robin or another unasked card: `me` must not show its card now.
+    /// A busy Robin, another unasked card, or an answer or ink that is still on screen: `me` must not show its card now.
+    /// A demo's Run card counts the time of the answer itself ([`Guides::hold`]).
     fn held_back(&self, me: Unasked) -> bool {
+        self.taken(me) || (me != Unasked::Guide && !self.screen.free(now_ms()))
+    }
+
+    /// As [`Brains::held_back`], without the answer on screen.
+    fn taken(&self, me: Unasked) -> bool {
         self.busy() || self.cards_up().besides(me)
+    }
+
+    /// Something is on screen, or an answer is on its way there.
+    fn reading(&self, now: f64) -> bool {
+        self.look.busy() || !self.screen.free(now)
+    }
+
+    /// A card that nobody asked for never takes the place of what is on screen: `ev`, which would show one, waits here
+    /// until the screen is free. The loop then sends it again, one at a time, so each comes once.
+    fn when_free(&mut self, now: f64, ev: Ev) -> Option<Ev> {
+        let unasked = match &ev {
+            Ev::News(_) | Ev::AmbientAnswer(_, Ok(_)) => true,
+            Ev::MonitorChecked(id, Ok(_)) => !self.monitor.asked_for(*id),
+            _ => false,
+        };
+        if unasked && self.reading(now) {
+            self.later.push_back(ev);
+            return None;
+        }
+        Some(ev)
+    }
+
+    /// Sends the cards among `outs` once the screen is free, with what is said. The rest is for now.
+    fn news(&self, outs: Vec<Out>) -> Vec<Out> {
+        let (cards, rest): (Vec<Out>, Vec<Out>) = outs.into_iter().partition(|o| matches!(o, Out::Send(Outgoing::Card { .. } | Outgoing::Speak { .. })));
+        let cards: Vec<Outgoing> = cards.into_iter().filter_map(|o| if let Out::Send(m) = o { Some(m) } else { None }).collect();
+        if !cards.is_empty() {
+            let _ = self.ev_tx.send(Ev::News(cards));
+        }
+        rest
+    }
+
+    /// An app came onto the ignore list: what was already read from it goes before anything uses it again.
+    fn follow_rules(&mut self, now: f64) -> Vec<Out> {
+        let rules = self.rules.get();
+        let old = std::mem::replace(&mut self.rules_seen, rules.clone());
+        if rules.ignore_apps.iter().all(|a| old.ignore_apps.contains(a)) {
+            return vec![];
+        }
+        let (card, r) = self.notify.on_rules(now, &rules);
+        let mut outs = self.notify_outs(r);
+        outs.extend(card.map(|id| Out::Send(Outgoing::DismissChoice { id })));
+        let r = self.monitor.on_ignored(&rules);
+        outs.extend(self.monitor_outs(r));
+        outs
     }
 
     /// When `graph.json` changed (a refresh replaced it), reads and parses it on a worker thread: the result comes back
@@ -835,7 +898,7 @@ impl Brains {
         let s = (now / 1000.0) as i64;
         notify::Gate {
             busy: self.busy(),
-            card_up: self.cards_up().besides(Unasked::Notify),
+            card_up: self.cards_up().besides(Unasked::Notify) || !self.screen.free(now),
             quiet: proactive::in_quiet_hours(&self.rules.get(), s, proactive::local_offset_secs(s)),
         }
     }
@@ -1706,12 +1769,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let names_dir = Contacts::default_dir().filter(|_| home_run);
     let mut b = Brains {
         look, pool, hands, fast, strong: None, strong_model, hands_brain, hub, tools_asked: false, mem, offers: Offers::new(),
-        rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, front_sent: Default::default(), tool_call: None, ambient_job: None, ambient_check: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![], model_jobs: vec![],
-        notify: Notify::new(), notify_card: None, notify_job: None, notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, agents: Agents::new(home_dir()), ev_tx: ev_tx.clone(),
+        rules_seen: rules_live.get(), rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, front_sent: Default::default(), tool_call: None, ambient_job: None, ambient_check: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![], model_jobs: vec![],
+        notify: Notify::started(now_ms()), notify_card: None, notify_job: None, notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, agents: Agents::new(home_dir()), ev_tx: ev_tx.clone(),
         contacts: Contacts::start(applied.remember_people.value, names_dir.clone()), names_dir, stored_count: 0, names_dirty: true, forget_card: None,
         history: History::start(home_run, history::default_dir()), history_job: None,
         agent_runs: Vec::new(),
-        jobs: Jobs::new(Some(jobs::history_path(&home_dir()))), job_runs: Vec::new(), recent: codemap::Recent::default(), speech: Default::default(), screen: Default::default(), next_job: 0,
+        jobs: Jobs::new(Some(jobs::history_path(&home_dir()))), job_runs: Vec::new(), recent: codemap::Recent::default(), speech: Default::default(), screen: Default::default(), later: Default::default(), next_job: 0,
         explain_glance: None, explain_card: None, folders: vec![], eval: eval_mode,
         voice_on: applied.speak_answers.value, settings: settings_live, brain: applied.brain.value, applied, connectors_rev: connectors.state().rev, connectors,
         codex_check: Checked::default(), claude_check: Checked::default(), sign_in: None, activity, watch: Watch::default(),
@@ -2346,11 +2409,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("robind: notify {}", if h == notify::Hook::Ask { "ask" } else { "act" });
                     let now = now_ms();
                     let r = match &h {
-                        // Nothing was read: "Nothing needs you" could be false.
-                        notify::Hook::Ask if !b.applied.notification_summaries.value => {
-                            let text = "Notification summaries are off, so I can\u{2019}t tell. Turn them on in Settings, Privacy.".to_string();
-                            vec![NOut::Send(Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: false })]
-                        }
+                        notify::Hook::Ask if !b.applied.notification_summaries.value => vec![notify::off_card()],
                         notify::Hook::Ask => {
                             let busy = b.busy();
                             b.notify.ask(now, busy)
@@ -2544,7 +2603,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         spawn_jobs(&mut b, &ev_tx);
         if client.is_some() && Brain::current().codex().is_some_and(|c| c.take_auth_split()) {
             let text = "Robin\u{2019}s ChatGPT sign-in is out of sync. Run codex login, then ask again.";
-            flush(vec![Out::Send(robind::ipc::Outgoing::Card { text: text.into(), ttl_ms: 15_000, error: true })], &client, &mut audit, &mut b, &dg);
+            b.news(vec![Out::Send(robind::ipc::Outgoing::Card { text: text.into(), ttl_ms: 15_000, error: true })]);
+        }
+        if client.is_some() && !b.reading(now_ms()) {
+            if let Some(ev) = b.later.pop_front() {
+                let _ = b.ev_tx.send(ev);
+            }
         }
         // A task, question or demo started: the monitor's card goes, so its "Show me" cannot replace that work.
         let busy = b.busy();
@@ -2595,7 +2659,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let alone_at = alone_since.map(|t| t + ALONE_EXIT_MS);
         let strong_idle = b.strong.as_ref().and_then(Pool::idle_deadline);
         let offers_at = b.mem.as_ref().and(b.offers.next_deadline());
-        let deadline = [b.watch_deadline(), engine.next_deadline(), split.deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at, offers_at, b.inbox.next_deadline(), b.ambient.next_deadline(), b.monitor.next_deadline(), b.notify.next_deadline(), b.guide.next_deadline(), b.teach.next_deadline(), b.agents.next_deadline(now_ms()), b.jobs.next_deadline(), b.explain_glance.as_ref().map(|g| g.1)]
+        let deadline = [b.watch_deadline(), engine.next_deadline(), split.deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at, offers_at, b.inbox.next_deadline(), b.ambient.next_deadline(), b.monitor.next_deadline(), b.notify.next_deadline(), b.guide.next_deadline(), b.teach.next_deadline(), b.agents.next_deadline(now_ms()), b.jobs.next_deadline(), b.screen.frees_at(now_ms()), b.explain_glance.as_ref().map(|g| g.1)]
             .into_iter()
             .flatten()
             .reduce(f64::min);
@@ -2643,40 +2707,42 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let parts = split.tick(now, |t| engine.takes_part(now, t));
                     hear(now, parts, &mut engine, &client, &mut audit, &mut b, &dg);
                 }
-                let mut outs = engine.tick(now_ms());
+                // Each part's cards go out before the next part runs, so a card nobody asked for sees what is on screen by
+                // then, also an answer or an error of this very round.
+                let mut show = |b: &mut Brains, outs: Vec<Out>| flush(outs, &client, &mut audit, b, &dg);
+                let mut outs = b.follow_rules(now);
+                outs.extend(engine.tick(now_ms()));
                 outs.extend(b.look.tick(now_ms()));
                 outs.extend(b.hands.tick(now_ms()));
                 if b.inbox.tick(now_ms()) {
                     eprintln!("robind: dropped subject expired");
                 }
-                if let Some(m) = &b.mem {
-                    let busy = b.held_back(Unasked::Suggestion);
-                    outs.extend(b.offers.tick(now_ms(), &b.rules.get(), m, busy));
-                }
-                outs.extend(b.ambient(now_ms(), |a, g| a.tick(now_ms(), g)));
-                outs.extend(b.monitor(now_ms(), |m, g| m.tick(now_ms(), g)));
-                let g = b.notify_gate(now_ms());
-                let r = b.notify.tick(now_ms(), &g);
-                outs.extend(b.notify_outs(r));
                 let nt = b.hands.next_task_id();
                 let hands_busy = b.hands_busy();
                 outs.extend(b.guide.tick(now_ms(), hands_busy, &nt));
                 let r = b.teach.tick(now_ms());
                 outs.extend(teach_outs(&mut b, r, &dg));
+                show(&mut b, outs);
+                let busy = b.held_back(Unasked::Suggestion);
+                if let Some(outs) = b.mem.as_ref().map(|m| b.offers.tick(now_ms(), &b.rules.get(), m, busy)) {
+                    show(&mut b, outs);
+                }
+                let outs = b.ambient(now_ms(), |a, g| a.tick(now_ms(), g));
+                show(&mut b, outs);
+                let outs = b.monitor(now_ms(), |m, g| m.tick(now_ms(), g));
+                show(&mut b, outs);
+                let g = b.notify_gate(now_ms());
+                let r = b.notify.tick(now_ms(), &g);
+                let outs = b.notify_outs(r);
+                show(&mut b, outs);
                 let g = b.agents_gate(now_ms());
                 let r = b.agents.tick(now_ms(), g);
-                outs.extend(b.agents_outs(r));
+                let outs = b.agents_outs(r);
+                show(&mut b, outs);
                 let busy = b.busy();
-                // With what this round is about to send.
-                let mut screen = b.screen.clone();
-                for o in &outs {
-                    if let Out::Send(m) = o {
-                        screen.sent(now_ms(), m);
-                    }
-                }
-                b.jobs.set_screen_free(screen.free(now_ms()));
+                b.jobs.set_screen_free(b.screen.free(now_ms()));
                 let r = b.jobs.tick(now_ms(), busy);
-                outs.extend(b.jobs_outs(r));
+                let mut outs = b.jobs_outs(r);
                 outs.extend(b.watch_tick(now_ms(), dg.active.load(std::sync::atomic::Ordering::SeqCst)));
                 // The front window never answered: ask which project.
                 if b.explain_glance.as_ref().is_some_and(|g| now_ms() + 0.5 >= g.1) {
@@ -2687,7 +2753,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             ev = ev_rx.recv() => {
                 let Some(ev) = ev else { break };
+                let outs = b.follow_rules(now_ms());
+                flush(outs, &client, &mut audit, &mut b, &dg);
+                let Some(ev) = b.when_free(now_ms(), ev) else { continue };
                 match ev {
+                    Ev::News(cards) => flush(cards.into_iter().map(Out::Send).collect(), &client, &mut audit, &mut b, &dg),
                     Ev::Connected { id, tx, reader, writer } => {
                         if let Some(old) = client.take() {
                             eprintln!("robind: connection {} replaced by {id}", old.id);
@@ -2888,8 +2958,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 None => {
                                     if let Some(text) = h.load_failed(client.is_some()) {
-                                        let card = Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: true });
-                                        flush(vec![card], &client, &mut audit, &mut b, &dg);
+                                        let _ = b.ev_tx.send(Ev::News(vec![robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: true }]));
                                     }
                                 }
                             }
@@ -2916,6 +2985,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             Out::Audit(serde_json::json!({"t": now, "kind": "history", "event": "refresh_done", "counts": counts, "ms": (now - t0).round(), "ok": done == history_build::Done::Ok})),
                             Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: done == history_build::Done::Failed }),
                         ];
+                        let outs = b.news(outs);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                     Ev::AgentEventLive(e, live) => {
@@ -2936,10 +3006,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         b.agent_runs.retain(|(j, _)| *j != id);
                         let busy = b.busy();
                         let r = b.jobs.finish(now_ms(), &id, res.is_ok(), None, busy);
-                        let mut outs = b.jobs_outs(r);
+                        let outs = b.jobs_outs(r);
+                        // First, as it takes the job's start card down: the result can then show at once.
+                        flush(outs, &client, &mut audit, &mut b, &dg);
                         let g = b.agents_gate(now_ms());
                         let r = b.agents.on_job_done(now_ms(), &id, res, g);
-                        outs.extend(b.agents_outs(r));
+                        let outs = b.agents_outs(r);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                     Ev::AgentNoWindow(pid, cwd) => {
@@ -2974,7 +3046,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         // Nor over the user's own drawing: the tour would take every word said to it.
                         let busy = b.busy() || dg.active.load(std::sync::atomic::Ordering::SeqCst);
                         let r = b.jobs.finish(now_ms(), &id, why.is_none(), why.as_deref(), busy);
-                        let outs = b.jobs_outs(r);
+                        let mut outs = b.jobs_outs(r);
+                        if why.is_some() {
+                            outs = b.news(outs);
+                        }
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                     Ev::NotifyDecided(id, res) => {
@@ -3074,7 +3149,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     let _ = m.record_event(s, "app", &name, &memory::detail_hash(bundle_id.as_deref().unwrap_or("")));
                                     let busy = b.held_back(Unasked::Suggestion);
                                     let trig = Trigger { kind: TriggerKind::AppOpened, name, t: s };
-                                    if opened {
+                                    if opened && busy && !b.taken(Unasked::Suggestion) && !b.offers.showing() {
+                                        b.offers.wait(&trig, m);
+                                    } else if opened {
                                         outs.extend(b.offers.on_trigger(now, &trig, &b.rules.get(), m, busy));
                                     }
                                 }
@@ -3251,7 +3328,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 // Counts only: the app name, title and text are never logged.
                                 eprintln!("robind: notification (buffered {})", b.notify.len());
                                 let g = b.notify_gate(now);
-                                let r = b.notify.on_note(now, &b.rules.get().name_of(&app, &names), &title, &body, &b.rules.get(), &g);
+                                let rules = b.rules.get();
+                                let app = rules.name_of(&app, &names);
+                                if !rules.ignores_app(&app) {
+                                    b.notify.app_names(&app, names);
+                                }
+                                let r = b.notify.on_note(now, &app, &title, &body, &rules, &g);
                                 b.notify_outs(r)
                             }
                             Incoming::ActionResult { id, ok, error, t_done } => {

@@ -364,6 +364,116 @@ fn what_did_i_miss_says_when_notification_summaries_are_off() {
     }
 }
 
+/// The next plain card's text, and when it came.
+fn card(s: &mut UnixStream, ms: u64) -> Option<(String, Instant)> {
+    next(s, "card", ms).map(|m| (m["text"].as_str().unwrap().to_string(), Instant::now()))
+}
+
+/// The next card of any kind.
+fn recv_card(s: &mut UnixStream, ms: u64) -> Option<serde_json::Value> {
+    let until = Instant::now() + Duration::from_millis(ms);
+    while let Some(left) = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
+        let m = recv(s, left)?;
+        if ["card", "choice_card", "ambient_card"].iter().any(|k| m["type"] == *k) {
+            return Some(m);
+        }
+    }
+    None
+}
+
+/// "A shopping list." is on screen for 8 s.
+const ANSWER_UP: Duration = Duration::from_millis(7500);
+
+#[test]
+fn a_card_nobody_asked_for_waits_until_the_answer_has_gone() {
+    let dir = temp_dir();
+    let child = robind(&dir).env("FAKE_SAY", "A shopping list.").spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    answer(&mut s, 1);
+    let shown = Instant::now();
+    std::fs::create_dir_all(d.dir.join("Robin")).unwrap();
+    std::fs::write(d.dir.join("Robin/rules.md"), "## Quiet hours\n- when I sleep\n").unwrap();
+    // The rules are read within 2 s. A message then wakes the daemon, which still waits, and after it nothing does.
+    std::thread::sleep(Duration::from_secs(3));
+    send(&mut s, serde_json::json!({"type":"settings_reload","id":2}));
+    let (text, at) = card(&mut s, 20_000).expect("it comes later");
+    assert_eq!(text, "I can\u{2019}t follow 1 line under Quiet hours in rules.md.");
+    assert!(at - shown > ANSWER_UP, "{:?}", at - shown);
+    assert_eq!(card(&mut s, 3000), None, "once");
+}
+
+#[test]
+fn an_agents_card_waits_until_the_error_of_a_question_that_ran_out_of_time_was_read() {
+    let (d, mut s, _) = start();
+    send(&mut s, transcript(1, "Robin, what does this window say?", true, Some(now_ms() - 50.0)));
+    next(&mut s, "capture_screen", 5000).expect("a look");
+    // The screen never comes. An agent asks for the user meanwhile.
+    let mut hook = UnixStream::connect(d.dir.join("agents.sock")).unwrap();
+    send(&mut hook, serde_json::json!({"type":"agent_event","agent":"codex","session":"s1","cwd":"/work/api","kind":"needs_input"}));
+    let error = recv_card(&mut s, 10_000).expect("the question ends");
+    let shown = Instant::now();
+    assert_eq!((&error["type"], &error["error"]), (&"card".into(), &true.into()), "{error}");
+    let agent = recv_card(&mut s, 20_000).expect("the agent's card comes later");
+    assert_eq!(agent["text"], "Codex in api is waiting for you.");
+    let up = Duration::from_millis(error["ttl_ms"].as_u64().unwrap() - 500);
+    assert!(shown.elapsed() > up, "{:?}", shown.elapsed());
+    assert_eq!(recv_card(&mut s, 3000), None, "once");
+}
+
+#[test]
+fn a_question_that_waits_for_its_answer_is_told_when_summaries_are_turned_off() {
+    let dir = temp_dir();
+    std::fs::write(dir.join("settings.json"), "{\"notification_summaries\": true}").unwrap();
+    let child = robind(&dir).env("FAKE_DELAY", "60").spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    send(&mut s, serde_json::json!({"type":"notification","app":"Mail","title":"Dana","body":"The slides, please.","t":now_ms()}));
+    send(&mut s, transcript(1, "Robin, what did I miss?", true, Some(now_ms() - 50.0)));
+    while next(&mut s, "presence", 5000).expect("it checks")["label"] != "Checking your notifications\u{2026}" {}
+    std::fs::write(d.dir.join("settings.json"), "{\"notification_summaries\": false}").unwrap();
+    send(&mut s, serde_json::json!({"type":"settings_reload","id":2}));
+    assert_eq!(next(&mut s, "presence", 5000).expect("the mark ends")["state"], "idle");
+    let (text, _) = card(&mut s, 5000).expect("an answer");
+    assert_eq!(text, "Notification summaries are off, so I can\u{2019}t tell. Turn them on in Settings, Privacy.");
+}
+
+#[test]
+fn a_notification_is_forgotten_when_its_app_comes_onto_the_ignore_list() {
+    let dir = temp_dir();
+    std::fs::write(dir.join("settings.json"), "{\"notification_summaries\": true}").unwrap();
+    let child = robind(&dir).env("FAKE_DELAY", "1").spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    let mut u = 0;
+    let mut miss = |s: &mut UnixStream| {
+        u += 1;
+        send(s, transcript(u, "Robin, what did I miss?", true, Some(now_ms() - 50.0)));
+        card(s, 20_000).expect("an answer").0
+    };
+    send(&mut s, serde_json::json!({"type":"notification","app":"Signal","title":"Dana","body":"See you at 8.","t":now_ms()}));
+    assert!(miss(&mut s).ends_with("\nSignal: Dana"));
+    std::fs::create_dir_all(d.dir.join("Robin")).unwrap();
+    std::fs::write(d.dir.join("Robin/rules.md"), "## Ignore apps\n- Signal\n").unwrap();
+    let t0 = Instant::now();
+    while miss(&mut s) != "Nothing needs you. No notifications since Robin started." {
+        assert!(t0.elapsed() < Duration::from_secs(20), "the rules are read within 2 s");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+#[test]
+fn turning_spoken_answers_off_stops_the_one_being_said() {
+    let dir = temp_dir();
+    let child = robind(&dir).env("FAKE_SAY", "A shopping list.").spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    assert!(answer_is_spoken(&mut s, 1));
+    std::fs::write(d.dir.join("settings.json"), "{\"speak_answers\": false}").unwrap();
+    send(&mut s, serde_json::json!({"type":"settings_reload","id":2}));
+    next(&mut s, "speak_stop", 5000).expect("the voice stops");
+}
+
 #[test]
 fn a_paused_task_still_says_so_after_another_command() {
     let (_d, mut s, _) = start();
@@ -684,6 +794,31 @@ fn a_sign_in_in_terminal_counts_when_the_window_opens_for_the_first_time() {
     sign_in_in_terminal(&d.dir);
     send(&mut s, serde_json::json!({"type":"settings_watch","id":1,"on":true}));
     state_when(&mut s, "Codex is ready", |m| codex_is(m, "ready"));
+}
+
+#[test]
+fn news_that_comes_while_an_answer_is_on_its_way_waits_until_it_was_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir();
+    for (name, text) in SPLIT {
+        std::fs::create_dir_all(dir.join(name).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    // Codex finds its sign-in out of sync only once the question is there. Claude answers instead.
+    let wait = "elif args == \"app-server\":\n    import time\n    while not os.path.exists(os.path.join(os.environ[\"HOME\"], \"asked\")):\n        time.sleep(0.02)\n";
+    std::fs::write(dir.join("codex"), CODEX_WITH_SERVER.replace("elif args == \"app-server\":\n", wait)).unwrap();
+    std::fs::set_permissions(dir.join("codex"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let child = robind(&dir).env("ROBIN_BRAIN", "codex").env_remove("CODEX_HOME").env("FAKE_SAY", "A shopping list.").env("FAKE_DELAY", "2").spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    ask(&mut s, 1, "Robin, what does this window say?");
+    std::fs::write(d.dir.join("asked"), "").unwrap();
+    let (text, shown) = card(&mut s, 30_000).expect("the answer first");
+    assert_eq!(text, "A shopping list.");
+    let (text, at) = card(&mut s, 20_000).expect("then the news");
+    assert_eq!(text, "Robin\u{2019}s ChatGPT sign-in is out of sync. Run codex login, then ask again.");
+    assert!(at - shown > ANSWER_UP, "{:?}", at - shown);
+    assert_eq!(card(&mut s, 3000), None, "once");
 }
 
 #[test]

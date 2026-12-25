@@ -942,13 +942,19 @@ impl Look {
         self.jobs.push(Job { id: r.id.clone(), attempt: r.attempt, content });
     }
 
+    /// The question that runs or was just answered goes, with its answer, its ink and the job it asked for.
+    fn drop_question(&mut self, out: &mut Vec<Out>) {
+        self.reqs.retain(|r| !r.confirmed);
+        self.heavy = None;
+        send(out, Outgoing::ClearInk);
+    }
+
     pub fn on_hook(&mut self, now: f64, h: &Hook) -> Vec<Out> {
         let mut out = vec![];
         match h {
             Hook::Woke => {}
             Hook::Clear => {
-                self.reqs.retain(|r| !r.confirmed);
-                send(&mut out, Outgoing::ClearInk);
+                self.drop_question(&mut out);
                 presence(&mut out, PresenceState::Idle, None);
                 self.idle_at = None;
             }
@@ -963,6 +969,7 @@ impl Look {
                 if self.ignored(self.front_app.as_deref()) {
                     self.reqs.retain(|r| r.utt != utt || r.confirmed);
                     if *is_final {
+                        self.drop_question(&mut out);
                         self.subject = None;
                         send(&mut out, Outgoing::Card { text: ERR_IGNORED.into(), ttl_ms: INK_TTL_MS, error: false });
                         presence(&mut out, PresenceState::Done, Some(""));
@@ -973,8 +980,7 @@ impl Look {
                 }
                 if *is_final {
                     // A new question replaces whatever was on screen or still running.
-                    self.reqs.retain(|r| !r.confirmed);
-                    send(&mut out, Outgoing::ClearInk);
+                    self.drop_question(&mut out);
                 }
                 match self.reqs.iter().position(|r| r.utt == utt && !r.confirmed) {
                     Some(i) => {
@@ -1109,14 +1115,19 @@ impl Look {
         let (w, h, d) = r.img().unwrap_or((1.0, 1.0, Rect::default()));
         match result.and_then(|t| parse_answer(&t, w, h)) {
             Ok(a) => {
-                if r.marks.is_none() {
-                    r.marks = Some(a.marks.iter().map(|m| to_points(m, w, h, d)).collect());
+                let mut marks: Vec<Mark> = a.marks.iter().map(|m| to_points(m, w, h, d)).collect();
+                if marks.is_empty() {
+                    marks.extend(named_element(&a.say, r.asked.as_deref().unwrap_or(&r.question), &r.ax, d));
                 }
-                if !r.ink_sent && r.marks.as_ref().is_some_and(Vec::is_empty) {
-                    if let Some(m) = named_element(&a.say, r.asked.as_deref().unwrap_or(&r.question), &r.ax, d) {
-                        r.marks = Some(vec![m]);
+                // The ink up is of a model that failed before the end: the one that answered marks something else, or nothing.
+                if r.ink_sent && r.marks.as_ref() != Some(&marks) {
+                    r.ink_sent = false; // deliver sends the right ones, which replace it
+                    if marks.is_empty() {
+                        r.shown = None;
+                        send(&mut out, Outgoing::ClearInk);
                     }
                 }
+                r.marks = Some(marks);
                 if let Some((why, kind)) = a.heavy {
                     let here = crate::jobs::Here::Look { id: r.id.clone(), say: a.say.clone() };
                     self.heavy = Some((r.asked.clone().unwrap_or_else(|| r.question.clone()), why, kind, here));
@@ -1282,6 +1293,7 @@ impl Look {
     pub fn on_disconnect(&mut self, now: f64) -> Vec<Out> {
         let reqs = std::mem::take(&mut self.reqs);
         self.idle_at = None;
+        self.heavy = None;
         self.jobs.clear();
         reqs.iter().filter(|r| r.confirmed).map(|r| Out::Audit(self.record(now, r, Some("disconnected")))).collect()
     }
@@ -1856,6 +1868,64 @@ mod tests {
         l.on_model_done(2900.0, &id, 1, Ok(ANSWER.into()));
         assert!(l.on_card_closed(2910.0, &id).is_empty() && l.take_answered());
         assert_eq!(audits(&l.on_ink_shown(2950.0, &id, 2940.0, 0))[0]["ok"], true);
+    }
+
+    #[test]
+    fn a_job_that_an_answer_asked_for_goes_with_that_answer() {
+        let answer = r#"{"marks":[],"say":"It is long.","heavy":{"why":"many files","kind":"research"}}"#;
+        for by in ["clear", "a new question", "a question about an ignored app", "disconnect"] {
+            let mut l = Look::new("haiku");
+            l.set_context(Arc::new(Rules::parse("## Ignore apps\n- Signal\n")), Arc::new(Me::parse("")));
+            let id = asked(&mut l, 1, "how does this whole codebase work", 0.0);
+            l.on_model_done(900.0, &id, 1, Ok(answer.into()));
+            match by {
+                "clear" => drop(l.on_hook(1000.0, &Hook::Clear)),
+                "a new question" => drop(l.on_hook(1000.0, &ask(2, "whats this", true, 1000.0))),
+                "disconnect" => drop(l.on_disconnect(1000.0)),
+                _ => {
+                    l.set_front_app(Some("Signal".into()));
+                    l.on_hook(1000.0, &ask(2, "whats this", true, 1000.0));
+                }
+            }
+            assert_eq!(l.take_heavy(), None, "{by}");
+        }
+    }
+
+    #[test]
+    fn a_question_about_an_ignored_app_ends_the_one_before() {
+        let mut l = Look::new("haiku");
+        l.set_context(Arc::new(Rules::parse("## Ignore apps\n- Signal\n")), Arc::new(Me::parse("")));
+        let id = asked(&mut l, 1, "where is x", 0.0);
+        l.on_marks(500.0, &id, 1, "[{\"kind\":\"box\",\"x\":1,\"y\":1,\"w\":5,\"h\":5}]");
+        l.set_front_app(Some("Signal".into()));
+        let o = l.on_hook(1000.0, &ask(2, "whats this", true, 1000.0));
+        assert!(matches!(sends(&o)[..2], [Outgoing::ClearInk, Outgoing::Card { text, .. }] if text == ERR_IGNORED), "{o:?}");
+        assert!(!l.busy() && l.on_model_done(1500.0, &id, 1, Ok(ANSWER.into())).is_empty(), "the older answer does not cover it");
+    }
+
+    #[test]
+    fn the_marks_on_screen_are_those_of_the_model_that_answered() {
+        let failed = "[{\"kind\":\"box\",\"x\":1,\"y\":1,\"w\":5,\"h\":5}]";
+        // Codex marked x, then failed. Claude's answer marks another place.
+        let mut l = Look::new("haiku");
+        let id = asked(&mut l, 1, "where is x", 0.0);
+        l.on_marks(500.0, &id, 1, failed);
+        l.on_ink_shown(600.0, &id, 590.0, 0);
+        let o = l.on_model_done(900.0, &id, 1, Ok(ANSWER.into()));
+        assert!(matches!(sends(&o)[0], Outgoing::Ink { id: i, marks, .. } if *i == id && marks.len() == 1 && marks[0].x == 100.0), "{o:?}");
+        assert!(!sends(&o).contains(&&Outgoing::ClearInk));
+        assert_eq!((audits(&o)[0]["marks"].as_u64(), l.busy()), (Some(1), false));
+        // Claude marks nothing: the old mark goes before the answer comes, and nothing more is waited for.
+        let id = asked(&mut l, 2, "where is y", 2000.0);
+        l.on_marks(2500.0, &id, 1, failed);
+        let o = l.on_model_done(2900.0, &id, 1, Ok(r#"{"marks":[],"say":"It is not here."}"#.into()));
+        assert!(matches!(sends(&o)[..], [Outgoing::ClearInk, Outgoing::Speak { .. }, Outgoing::AnswerCard { .. }, ..]), "{o:?}");
+        assert_eq!((audits(&o)[0]["marks"].as_u64(), l.busy()), (Some(0), false));
+        // The same marks again are not drawn twice.
+        let id = asked(&mut l, 3, "where is z", 4000.0);
+        l.on_marks(4500.0, &id, 1, "[{\"kind\":\"circle\",\"x\":100,\"y\":50,\"w\":20,\"h\":10}]");
+        let o = l.on_model_done(4900.0, &id, 1, Ok(ANSWER.into()));
+        assert!(!sends(&o).iter().any(|m| matches!(m, Outgoing::Ink { .. } | Outgoing::ClearInk)), "{o:?}");
     }
 
     #[test]

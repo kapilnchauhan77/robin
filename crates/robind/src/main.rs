@@ -233,8 +233,8 @@ struct Brains {
     offers: Offers,
     /// P6: `rules.md`, `me.md`, a dropped subject, the phone link and the front app.
     rules: Arc<Live<Rules>>,
-    /// The rules that [`Brains::follow_rules`] saw last.
-    rules_seen: Arc<Rules>,
+    /// The apps that were ignored when [`Brains::follow_rules`] ran last.
+    ignored_seen: rules::Ignored,
     me: Arc<Live<Me>>,
     inbox: Inbox,
     remote: Option<(Remote, mpsc::UnboundedSender<Msg>)>,
@@ -782,15 +782,19 @@ impl Brains {
         rest
     }
 
-    /// An app came onto the ignore list: what was already read from it goes before anything uses it again.
+    /// Runs before anything uses the rules: when more apps are ignored than before, what was already read from them goes.
+    /// That is after a new line, when an app of the list is found only now, and when the rules cannot be read any more.
     fn follow_rules(&mut self, now: f64) -> Vec<Out> {
         let rules = self.rules.get();
-        let old = std::mem::replace(&mut self.rules_seen, rules.clone());
-        if rules.ignore_apps.iter().all(|a| old.ignore_apps.contains(a)) {
+        // This looks up the apps that the lines mean: "Zoom" is also what came from zoom.us. A file that was read again
+        // needs it whatever line changed.
+        self.hands.set_context(rules.clone(), self.me.get());
+        let ignored = rules.ignored();
+        let more = ignored.more_than(&self.ignored_seen);
+        self.ignored_seen = ignored;
+        if !more {
             return vec![];
         }
-        // This looks up the apps that the new lines mean: "Zoom" is also what came from zoom.us.
-        self.hands.set_context(rules.clone(), self.me.get());
         let (card, r) = self.notify.on_rules(now, &rules);
         let mut outs = self.notify_outs(r);
         outs.extend(card.map(|id| Out::Send(Outgoing::DismissChoice { id })));
@@ -1797,9 +1801,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("robind: removed {swept} stale code map answer file(s)");
     }
     let names_dir = Contacts::default_dir().filter(|_| home_run);
+    // This looks up the apps on the ignore list: `ignored_seen` starts with all of their names.
+    hands.set_context(rules_live.get(), me_live.get());
     let mut b = Brains {
         look, pool, hands, fast, strong: None, strong_model, hands_brain, hub, tools_asked: false, mem, offers: Offers::new(),
-        rules_seen: rules_live.get(), rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, front_sent: Default::default(), tool_call: None, ambient_job: None, ambient_check: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![], model_jobs: vec![],
+        ignored_seen: rules_live.get().ignored(), rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, front_sent: Default::default(), tool_call: None, ambient_job: None, ambient_check: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![], model_jobs: vec![],
         notify: Notify::started(now_ms()), notify_card: None, notify_job: None, notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, agents: Agents::new(home_dir()), ev_tx: ev_tx.clone(),
         contacts: Contacts::start(applied.remember_people.value, names_dir.clone()), names_dir, stored_count: 0, names_dirty: true, forget_card: None,
         history: History::start(home_run, history::default_dir()), history_job: None,
@@ -2446,8 +2452,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         notify::Hook::Ask if !b.applied.notification_summaries.value => vec![notify::off_card()],
                         // They were dropped.
                         notify::Hook::Ask if b.rules.get().unknown => {
-                            let text = "I can\u{2019}t read rules.md, so I skip notifications and can\u{2019}t tell.".to_string();
-                            vec![NOut::Send(Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: false })]
+                            vec![notify::unread_card()]
                         }
                         notify::Hook::Ask => {
                             let busy = b.busy();

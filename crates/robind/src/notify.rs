@@ -393,6 +393,8 @@ struct Job {
     asked: Option<f64>,
     /// Its headline may be shown: every notification in it still counts.
     headline: bool,
+    /// The user asked, and then the rules could not be read any more: the answer says so.
+    unread: bool,
 }
 
 struct Card {
@@ -448,6 +450,12 @@ pub fn off_card() -> NOut {
     NOut::Send(Outgoing::Card { ttl_ms: crate::look::card_ttl(&text), text, error: false })
 }
 
+/// Asked while rules.md cannot be read: what came was dropped.
+pub fn unread_card() -> NOut {
+    let text = "I can\u{2019}t read rules.md, so I skip notifications and can\u{2019}t tell.".to_string();
+    NOut::Send(Outgoing::Card { ttl_ms: crate::look::card_ttl(&text), text, error: false })
+}
+
 fn audit(event: &str, extra: Value) -> NOut {
     let mut v = json!({"kind": "notify", "event": event});
     if let (Some(m), Value::Object(e)) = (v.as_object_mut(), extra) {
@@ -488,13 +496,14 @@ impl Notify {
         out
     }
 
-    /// The ignore list changed: what was read from an app that is on it now goes, also from an open card. So does a
-    /// banner that names no app, as in [`Notify::on_note`]. The id of a card to take down, and what its end gives.
+    /// More apps are ignored than before: what was read from one of them goes, also from an open card. So does a banner
+    /// that names no app, and everything while the rules are unknown, as in [`Notify::on_note`]. The id of a card to take
+    /// down, and what its end gives.
     pub fn on_rules(&mut self, now: f64, rules: &Rules) -> (Option<String>, Vec<NOut>) {
         let gone: Vec<u64> = self.buf.iter().filter(|e| {
             let app = &e.note.app;
             let known = self.names.get(app).map(Vec::as_slice).unwrap_or_default();
-            if app.is_empty() { !rules.ignore_apps.is_empty() } else { rules.ignores_app(&rules.name_of(app, known)) }
+            rules.unknown || if app.is_empty() { !rules.ignore_apps.is_empty() } else { rules.ignores_app(&rules.name_of(app, known)) }
         }).map(|e| e.note.id).collect();
         if gone.is_empty() {
             return (None, vec![]);
@@ -503,6 +512,7 @@ impl Notify {
         self.headline.clear();
         if let Some(j) = &mut self.job {
             j.headline = false;
+            j.unread |= rules.unknown && j.asked.is_some();
         }
         let mut card = None;
         let mut out = vec![];
@@ -622,7 +632,7 @@ impl Notify {
         notes.reverse();
         // Older new ones past the cap wait for the next batch.
         self.batch_from = self.buf.iter().find(|e| e.state == State::New).map(|e| e.note.t);
-        self.job = Some(Job { id, started: now, asked, headline: true });
+        self.job = Some(Job { id, started: now, asked, headline: true, unread: false });
         vec![NOut::Decide { id, notes }]
     }
 
@@ -751,14 +761,16 @@ impl Notify {
         }
         // Asked, with more that nobody judged yet: the answer waits for those too, for a while. After that, or a failure,
         // it says so instead.
-        if job.asked.is_some_and(|t| now - t < ASK_MORE_MS) && summary.is_some() && self.buf.iter().any(|e| e.state == State::New) {
+        if !job.unread && job.asked.is_some_and(|t| now - t < ASK_MORE_MS) && summary.is_some() && self.buf.iter().any(|e| e.state == State::New) {
             out.extend(self.start_job(now, job.asked, false));
             return out;
         }
         if std::mem::take(&mut self.checking) && !gate.busy {
             out.push(NOut::Send(Outgoing::Presence { state: PresenceState::Idle, label: None }));
         }
-        if let Some(t) = job.asked {
+        if job.unread {
+            out.push(unread_card());
+        } else if let Some(t) = job.asked {
             out.extend(self.answer(now, t));
         } else {
             out.extend(self.try_show(now, gate));
@@ -1026,7 +1038,7 @@ mod tests {
     fn the_buffer_is_capped_cut_and_forgets_after_a_day() {
         let r = rules("");
         let mut nf = Notify::new();
-        nf.job = Some(Job { id: 99, started: T0, asked: None, headline: true }); // keep batching out of the way
+        nf.job = Some(Job { id: 99, started: T0, asked: None, headline: true, unread: false }); // keep batching out of the way
         for k in 0..(MAX_ITEMS + 30) {
             nf.on_note(T0 + k as f64, "Mail", &format!("m{k}"), &"x".repeat(5000), &r, &free());
         }
@@ -1291,6 +1303,40 @@ mod tests {
         nf.on_rules(t - 1000.0, &rules("## Ignore apps\n- Slack\n"));
         let (_, text) = card(&nf.on_decided(t, id, Ok(reply(&[(notes[0].id, "now"), (notes[1].id, "today")])), &free())).unwrap();
         assert!(!text.contains("Dana needs the slides") && text.lines().count() == 2, "{text}");
+    }
+
+    #[test]
+    fn what_was_read_goes_when_the_rules_can_no_longer_be_read() {
+        let mut unknown = rules("");
+        unknown.unknown = true;
+        let with_model = || {
+            let mut nf = Notify::new();
+            nf.on_user_input(T0);
+            nf.on_note(T0, "Signal", "Dana", "see you at 8", &rules(""), &free());
+            nf.on_note(T0, "", "Sam", "prod is down", &rules(""), &free());
+            let (id, notes) = decide(&nf.tick(T0 + BATCH_WAIT_MS, &free())).unwrap();
+            (nf, id, reply(&[(notes[0].id, "now"), (notes[1].id, "today")]))
+        };
+        let t = T0 + BATCH_WAIT_MS + 3000.0;
+        // From an open card.
+        let (mut nf, id, says) = with_model();
+        let (cid, _) = card(&nf.on_decided(t, id, Ok(says), &free())).unwrap();
+        let (gone, o) = nf.on_rules(t + 1000.0, &unknown);
+        assert_eq!((gone, nf.len(), nf.follow_open(t + 1000.0)), (Some(cid), 0, false));
+        assert_eq!(audits(&o)[0]["outcome"], "expired");
+        assert!(card(&tick_present(&mut nf, t + 2000.0, &free())).is_none());
+
+        // From a batch that is with the model.
+        let (mut nf, id, says) = with_model();
+        nf.on_rules(t - 1000.0, &unknown);
+        assert!(card(&nf.on_decided(t, id, Ok(says), &free())).is_none());
+        assert!(card(&tick_present(&mut nf, t + 2000.0, &free())).is_none());
+
+        // The user waits for that one: "nothing needs you" would be a guess.
+        let (mut nf, id, says) = with_model();
+        nf.ask(t - 2000.0, false);
+        nf.on_rules(t - 1000.0, &unknown);
+        assert_eq!(answer(&nf.on_decided(t, id, Ok(says), &free())).unwrap(), "I can\u{2019}t read rules.md, so I skip notifications and can\u{2019}t tell.");
     }
 
     #[test]

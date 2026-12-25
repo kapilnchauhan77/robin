@@ -335,13 +335,13 @@ impl Monitor {
         }
     }
 
-    /// An app was put on the ignore list. The picture may tell of its window, and nothing says which part, so all of it
+    /// More apps are ignored than before, every one while the rules are unknown. The picture may tell of its window, and nothing says which part, so all of it
     /// goes, with a model turn that would write it again.
     pub fn on_ignored(&mut self, rules: &Rules) -> Vec<MOut> {
         self.summary.clear();
         self.changed_text.clear();
         self.dirty = true;
-        self.glance.take_if(|g| ignored_app(rules, &g.app));
+        self.glance.take_if(|g| rules.unknown || ignored_app(rules, &g.app));
         self.switches.clear();
         let refresh = self.refreshing.take().map(|(id, _)| id);
         let check = self.checking.take_if(|c| !c.asked).map(|c| c.id);
@@ -1355,6 +1355,11 @@ mod tests {
         m.on_screen(T0, &screen("amb1", "Pages", "Report", &["Draft"]), &gate(&r));
         assert!(!m.has_glance());
         assert!(checks(&undo3(&mut m, &r, T0)).is_empty());
+        // What was read before goes too.
+        m.on_screen(T0 + 10_000.0, &screen("amb2", "Pages", "Report", &["Draft"]), &gate(&rules()));
+        assert!(m.has_glance());
+        m.on_ignored(&r);
+        assert!(!m.has_glance());
         let t = T0 + 60_000.0;
         let gid = sends(&m.ask(t, &gate(&r))).into_iter().find_map(|s| if let Outgoing::Glance { id, .. } = s { Some(id) } else { None }).expect("the user asked");
         let (_, content) = checks(&m.on_screen(t + 100.0, &screen(&gid, "Pages", "Report", &["Export"]), &gate(&r)))[0].clone();

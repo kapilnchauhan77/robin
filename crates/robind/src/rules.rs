@@ -75,6 +75,23 @@ struct Found(Arc<RwLock<Option<Lookup>>>);
 /// The names, and the count of lines without an app.
 type Lookup = (Vec<String>, usize);
 
+/// Which apps are ignored at one time ([`Rules::ignored`]).
+#[derive(Debug, Default)]
+pub struct Ignored {
+    names: Vec<String>,
+    /// The list has a line.
+    any: bool,
+    /// Every app may be one.
+    unknown: bool,
+}
+
+impl Ignored {
+    /// An app may be ignored now that was not in `old`.
+    pub fn more_than(&self, old: &Ignored) -> bool {
+        self.unknown && !old.unknown || self.any && !old.any || self.names.iter().any(|n| !old.names.contains(n))
+    }
+}
+
 impl PartialEq for Found {
     fn eq(&self, _: &Found) -> bool {
         true
@@ -376,6 +393,11 @@ impl Rules {
             Some((names, _)) => names.clone(),
             None => self.ignore_apps.iter().map(|l| app_name(l).to_string()).collect(),
         }
+    }
+
+    /// What [`Rules::ignores_app`] goes by now. It grows without a change of the file when an app of the list is installed.
+    pub fn ignored(&self) -> Ignored {
+        Ignored { names: self.ignored_names(), any: !self.ignore_apps.is_empty(), unknown: self.unknown }
     }
 
     /// The tightest verdict the user's rules give on a described action ("send an email to Dana") that concerns `apps`:
@@ -826,6 +848,25 @@ mod tests {
         assert_eq!(read("Chrome").problem(), None);
         assert_eq!(read("Zomo").problem().as_deref(), Some("I can\u{2019}t find 1 app under Ignore apps in rules.md."));
         assert!(read("Zomo").ignores_app("Zomo"), "it still counts as written");
+    }
+
+    #[test]
+    fn more_apps_are_ignored_after_a_new_line_a_new_app_or_a_file_that_cannot_be_read() {
+        let apps = |names: &[&str]| AppIndex::from_entries(names.iter().map(|n| AppEntry::new(format!("/Applications/{n}.app").into(), None)).collect());
+        let read = |lines: &str| {
+            let r = Rules::parse(&format!("## Ignore apps\n{lines}"));
+            r.find_apps(&apps(&["Mail"]));
+            r
+        };
+        let before = read("- Zoom\n- Mail\n");
+        let old = before.ignored();
+        for (now, more) in [(read("- Mail\n- Zoom\n"), false), (read("- Mail\n"), false), (read("- Zoom\n- Signal\n"), true), (Rules { unknown: true, ..read("") }, true)] {
+            assert_eq!(now.ignored().more_than(&old), more, "{:?}", now.ignore_apps);
+            assert!(!now.ignored().more_than(&now.ignored()));
+        }
+        // The file is the same. Zoom was installed since.
+        before.find_apps(&apps(&["Mail", "zoom.us"]));
+        assert!(before.ignored().more_than(&old));
     }
 
     #[test]

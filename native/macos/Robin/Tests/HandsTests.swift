@@ -594,13 +594,13 @@ extension Tests {
     static func textWaitsUntilTheNextFieldHasTheKeyboard() {
         let r = HandsRig(), s = r.screen
         let name = s.add("AXTextField", "Name", value: ""), town = s.add("AXTextField", "Town", value: ""), pass = s.add("AXTextField", "Password") { $0.subrole = "AXSecureTextField" }
-        /// The app moves the keyboard at the 30th wait after each Tab.
+        /// The app moves the keyboard at the 30th wait after each Tab, and stays at each place for a while.
         func slowly(_ order: [AXUIElement?]) {
             (s.focus, s.events) = (order[0], [])
             var due: [Int] = [], seen = 0, at = 0
             r.onPause = { n in
                 let tabs = s.events.filter { $0 == "key 48" }.count
-                if tabs > seen { due.append(n + 30); seen = tabs }
+                if tabs > seen { due.append(max(n + 30, (due.last ?? 0) + 10)); seen = tabs }
                 if let d = due.first, n >= d { due.removeFirst(); at += 1; s.focus = order[at] }
             }
         }

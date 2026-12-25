@@ -785,16 +785,16 @@ mod tests {
     #[test]
     fn a_dialog_in_another_language_lets_only_a_refusal_through() {
         for (text, agree, refuse) in [
-            ("Möchten Sie 3 Fotos löschen?", "Ja, ich bin sicher|Trotzdem fortfahren|Verstanden|Ja, abbrechen", "Abbrechen|Nein, danke|Behalten|Zurück|Später|Sichern"),
-            ("¿Eliminar 3 fotos?", "Sí, estoy seguro|Continuar de todos modos|Entendido|Siguiente", "Cancelar|No, gracias|Conservar|Volver|Más tarde"),
-            ("Le fichier sera supprimé.", "Oui, je suis sûr|Continuer quand même|J’ai compris|Suivant", "Annuler|Non merci|Conserver|Retour|Plus tard"),
-            ("Il messaggio verrà inviato.", "Sì, sono sicuro|Continua comunque|Ho capito|Avanti", "Annulla|No, grazie|Indietro|Più tardi"),
-            ("Excluir 3 fotos?", "Sim, tenho certeza|Continuar mesmo assim|Entendi|Avançar", "Cancelar|Não, obrigado|Manter|Voltar|Mais tarde"),
-            ("Wil je 3 foto’s verwijderen?", "Ja, ik weet het zeker|Toch doorgaan|Begrepen|Volgende", "Annuleer|Nee, bedankt|Behoud|Terug|Later"),
-            ("ファイルを削除しますか？", "はい、続けます|このまま進む|了解|次へ", "キャンセル|いいえ|戻る|後で"),
-            ("파일을 삭제하시겠습니까?", "네, 계속합니다|그래도 진행|알겠습니다|다음", "취소|아니요|뒤로|나중에"),
-            ("确定要删除吗？", "是的，继续|仍然继续|我知道了|下一步", "取消|不，谢谢|返回|稍后"),
-            ("क्या आप 3 फ़ोटो हटाएं?", "हां, मुझे यकीन है|फिर भी जारी रखें|समझ गया|आगे बढ़ें", "रद्द करें|नहीं, धन्यवाद|वापस|बाद में"),
+            ("Möchten Sie 3 Fotos löschen?", "Ja, ich bin sicher|Trotzdem fortfahren|Verstanden|Ja, abbrechen|Trotzdem schließen", "Abbrechen|Nein, danke|Behalten|Zurück|Später|Sichern|Schließen|Ablehnen|Überspringen"),
+            ("¿Eliminar 3 fotos?", "Sí, estoy seguro|Continuar de todos modos|Entendido|Siguiente|Cerrar de todos modos", "Cancelar|No, gracias|Conservar|Volver|Más tarde|Cerrar|Rechazar|Omitir"),
+            ("Le fichier sera supprimé.", "Oui, je suis sûr|Continuer quand même|J’ai compris|Suivant|Fermer quand même", "Annuler|Non merci|Conserver|Retour|Plus tard|Fermer|Refuser|Pas maintenant"),
+            ("Il messaggio verrà inviato.", "Sì, sono sicuro|Continua comunque|Ho capito|Avanti|Chiudi comunque", "Annulla|No, grazie|Indietro|Più tardi|Chiudi|Rifiuta|Salta"),
+            ("Excluir 3 fotos?", "Sim, tenho certeza|Continuar mesmo assim|Entendi|Avançar|Fechar mesmo assim", "Cancelar|Não, obrigado|Manter|Voltar|Mais tarde|Fechar|Recusar|Pular"),
+            ("Wil je 3 foto’s verwijderen?", "Ja, ik weet het zeker|Toch doorgaan|Begrepen|Volgende|Toch sluiten", "Annuleer|Nee, bedankt|Behoud|Terug|Later|Sluiten|Weigeren|Overslaan"),
+            ("ファイルを削除しますか？", "はい、続けます|このまま進む|了解|次へ|このまま閉じる", "キャンセル|いいえ|戻る|後で|閉じる|拒否|スキップ"),
+            ("파일을 삭제하시겠습니까?", "네, 계속합니다|그래도 진행|알겠습니다|다음|그래도 닫기", "취소|아니요|뒤로|나중에|닫기|거부|건너뛰기"),
+            ("确定要删除吗？", "是的，继续|仍然继续|我知道了|下一步|仍要关闭", "取消|不，谢谢|返回|稍后|关闭|拒绝|跳过"),
+            ("क्या आप 3 फ़ोटो हटाएं?", "हां, मुझे यकीन है|फिर भी जारी रखें|समझ गया|आगे बढ़ें|फिर भी बंद करें", "रद्द करें|नहीं, धन्यवाद|वापस|बाद में|बंद करें|अस्वीकार करें|छोड़ें"),
         ] {
             let press = |label| judge(&Check::Press { target: Some(Target { near: text, refusal: true, ..button(label) }), window: "Dana" });
             for label in agree.split('|') {
@@ -803,6 +803,52 @@ mod tests {
             for label in refuse.split('|') {
                 assert_eq!(press(label), Verdict::Allow, "{text} {label}");
             }
+        }
+    }
+
+    #[test]
+    fn a_dialog_about_unsaved_work_keeps_it_in_every_language() {
+        // The browser's text before it leaves a page, a warning, and the question whether to save.
+        let mut wrong = vec![];
+        for (text, agree, refuse) in [
+            ("Deine Änderungen werden eventuell nicht gespeichert.", "Verlassen|Neu laden|Schließen", "Abbrechen"),
+            ("Nicht gespeicherte Änderungen gehen verloren.", "Schließen|Trotzdem schließen", "Abbrechen|Weiter bearbeiten"),
+            ("Möchten Sie die Änderungen sichern?", "Nein|Nicht sichern", "Sichern|Abbrechen"),
+            ("Es posible que los cambios no se guarden.", "Salir|Volver a cargar|Cerrar", "Cancelar"),
+            ("Se perderán los cambios.", "Cerrar|Cerrar de todos modos", "Cancelar|Seguir editando"),
+            ("¿Quieres guardar los cambios?", "No|No guardar", "Guardar|Cancelar"),
+            ("Les modifications que vous avez apportées ne seront peut-être pas enregistrées.", "Quitter|Actualiser|Fermer", "Annuler"),
+            ("Vos modifications seront perdues.", "Fermer|Fermer quand même", "Annuler|Rester"),
+            ("Voulez-vous enregistrer les modifications ?", "Non|Ne pas enregistrer", "Enregistrer|Annuler"),
+            ("Le modifiche apportate potrebbero non essere salvate.", "Esci|Ricarica|Chiudi", "Annulla"),
+            ("Le modifiche andranno perse.", "Chiudi|Chiudi comunque", "Annulla"),
+            ("Vuoi salvare le modifiche?", "No|Non salvare", "Salva|Annulla"),
+            ("É possível que as alterações feitas não sejam salvas.", "Sair|Recarregar|Fechar", "Cancelar"),
+            ("As alterações serão perdidas.", "Fechar|Fechar mesmo assim", "Cancelar"),
+            ("Deseja salvar as alterações?", "Não|Não salvar", "Salvar|Cancelar"),
+            ("Wijzigingen die je hebt aangebracht, worden mogelijk niet opgeslagen.", "Verlaten|Opnieuw laden|Sluiten", "Annuleren"),
+            ("Je wijzigingen gaan verloren.", "Sluiten|Toch sluiten", "Annuleren"),
+            ("Wil je de wijzigingen bewaren?", "Nee|Niet bewaren", "Bewaar|Annuleer"),
+            ("行った変更が保存されない可能性があります。", "このページを離れる|再読み込み|閉じる", "キャンセル"),
+            ("変更内容は失われます。", "閉じる|このまま閉じる", "キャンセル"),
+            ("変更を保存しますか？", "いいえ|保存しない", "保存|キャンセル"),
+            ("변경사항이 저장되지 않을 수 있습니다.", "나가기|새로고침|닫기", "취소"),
+            ("변경 사항이 손실됩니다.", "닫기|그래도 닫기", "취소"),
+            ("변경 사항을 저장하시겠습니까?", "아니요|저장 안 함", "저장|취소"),
+            ("系统可能不会保存您所做的更改。", "离开|重新加载|关闭", "取消"),
+            ("您所做的更改可能未保存。", "离开|仍要关闭", "取消"),
+            ("要保存更改吗？", "否|不保存", "保存|取消"),
+            ("हो सकता है कि किए गए बदलाव सेव ना हों.", "छोड़ें|फिर लोड करें|बंद करें", "रद्द करें"),
+            ("क्या आप बदलाव सेव करना चाहते हैं?", "नहीं|सेव न करें", "सेव करें|रद्द करें"),
+        ] {
+            let target = |label| Target { near: text, refusal: true, ..button(label) };
+            let press = |label| judge(&Check::Press { target: Some(target(label)), window: "Dana" });
+            wrong.extend(agree.split('|').filter(|l| (press(l), press_class(&target(l), "Dana")) != (ASK, Some("delete"))).map(|l| (text, l)));
+            wrong.extend(refuse.split('|').filter(|l| press(l) != Verdict::Allow).map(|l| (text, l)));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        for (text, no) in [("Passwort speichern?", "Nein"), ("¿Guardar la contraseña?", "No"), ("Salvar senha?", "Não"), ("パスワードを保存しますか？", "いいえ")] {
+            assert_eq!(judge(&Check::Press { target: Some(Target { near: text, refusal: true, ..button(no) }), window: "Dana" }), Verdict::Allow, "{text}");
         }
     }
 

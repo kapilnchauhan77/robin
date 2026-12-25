@@ -411,13 +411,15 @@ pub fn press_class(t: &Target, window: &str) -> Option<&'static str> {
     if PASSIVE_ROLES.contains(&t.role) {
         return None;
     }
+    let asked = || answers(t, window).and_then(|from| class_of(from, true));
     if label_risky(t.label) {
-        return class_of(t.label, false);
+        // "Esci" is "Sign out" and "Leave": beside lost work it deletes.
+        return class_of(t.label, false).or_else(asked);
     }
     if posts_reply(t) {
         return Some("send");
     }
-    answers(t, window).and_then(|from| class_of(from, true))
+    asked()
 }
 
 /// The class of keys that send or delete when pressed in `focused`. `discards` as in `Check::Key`.

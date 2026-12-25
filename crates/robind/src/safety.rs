@@ -3,7 +3,7 @@
 //! The daemon decides what needs the user's OK from the target element's label and role, the window title and
 //! where each text argument came from. The model's word never counts.
 use crate::apps::normalize;
-use crate::risk_words::{agrees, declines, letters, nameless, plain, said, saves, Said};
+use crate::risk_words::{agrees, declines, letters, loses, nameless, names, negates, plain, said, saves, saves_work, shuts, Said};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Risk {
@@ -134,21 +134,35 @@ const INFLECTED: &[(&str, &str, bool)] = &[
     ("booked", "book", true), ("transferred", "transfer", true), ("sold", "sell", true), ("unsubscribed", "unsubscribe", true), ("uninstalled", "uninstall", true),
     ("deactivated", "deactivate", true), ("shared", "share", true), ("refunded", "refund", true), ("wiped", "wipe", false), ("lost", "discard", true),
 ];
-/// Phrases that do it too, with their class (`press_class`; signing out has none).
+/// Phrases that do it too, with their class (`press_class`; signing out has none). Articles are left out (`FILLERS`).
 const RISK_PHRASES: &[(&str, &str)] = &[
-    ("sign out", ""), ("log out", ""), ("log off", ""), ("signout", ""), ("logout", ""), ("logoff", ""), ("sign me out", ""), ("log me out", ""), ("end session", ""),
-    ("empty trash", "delete"), ("move to trash", "delete"), ("empty bin", "delete"), ("move to bin", "delete"), ("recycle bin", "delete"), ("throw away", "delete"),
-    ("dont save", "delete"), ("do not save", "delete"), ("without saving", "delete"), ("revert changes", "delete"), ("undo all changes", "delete"), ("cancel changes", "delete"),
-    ("lose changes", "delete"), ("clear all", "delete"), ("clear everything", "delete"), ("clear history", "delete"), ("clear browsing", "delete"), ("clear data", "delete"),
-    ("clear chat", "delete"), ("clear conversation", "delete"), ("clear messages", "delete"), ("clear cart", "delete"), ("drop table", "delete"), ("drop database", "delete"),
-    ("drop column", "delete"), ("format disk", "delete"), ("format drive", "delete"), ("close account", "delete"), ("close my account", "delete"), ("terminate account", "delete"), ("terminate instance", "delete"),
-    ("cancel account", "delete"), ("cancel my account", "delete"),
-    ("check out", "pay"), ("place bid", "pay"), ("place a bid", "pay"), ("bid now", "pay"), ("add funds", "pay"), ("add money", "pay"), ("cash out", "pay"), ("top up", "pay"),
+    ("sign out", ""), ("log out", ""), ("log off", ""), ("signout", ""), ("logout", ""), ("logoff", ""), ("sign me out", ""), ("log me out", ""), ("end session", ""), ("end all sessions", ""),
+    ("move to trash", "delete"), ("move to bin", "delete"), ("recycle bin", "delete"), ("throw away", "delete"),
+    ("dont save", "delete"), ("do not save", "delete"), ("dont keep", "delete"), ("do not keep", "delete"), ("without saving", "delete"), ("without keeping", "delete"), ("revert changes", "delete"),
+    ("undo changes", "delete"), ("undo all changes", "delete"), ("cancel changes", "delete"), ("reject changes", "delete"), ("reject all changes", "delete"),
+    ("lose changes", "delete"), ("clear all", "delete"), ("clear everything", "delete"), ("clear browsing", "delete"), ("clear data", "delete"),
+    ("drop table", "delete"), ("drop database", "delete"), ("factory settings", "delete"), ("factory defaults", "delete"),
+    ("drop column", "delete"), ("format disk", "delete"), ("format drive", "delete"), ("close account", "delete"), ("terminate account", "delete"), ("terminate instance", "delete"),
+    ("cancel account", "delete"), ("confirm deletion", "delete"), ("confirm removal", "delete"),
+    ("check out", "pay"), ("place bid", "pay"), ("bid now", "pay"), ("add funds", "pay"), ("add money", "pay"), ("cash out", "pay"), ("top up", "pay"),
     ("give now", "pay"), ("renew subscription", "pay"), ("renew membership", "pay"), ("renew now", "pay"), ("renew plan", "pay"), ("wire money", "pay"), ("start subscription", "pay"), ("start trial", "pay"), ("start free trial", "pay"),
-    ("start my free trial", "pay"), ("cancel subscription", "pay"), ("cancel membership", "pay"), ("set up autopay", "pay"), ("start autopay", "pay"), ("turn on autopay", "pay"), ("enable autopay", "pay"),
+    ("cancel subscription", "pay"), ("cancel membership", "pay"), ("cancel plan", "pay"), ("cancel trial", "pay"), ("cancel free trial", "pay"), ("end subscription", "pay"), ("end membership", "pay"), ("end plan", "pay"), ("end trial", "pay"),
+    ("stop subscription", "pay"), ("confirm subscription", "pay"), ("make donation", "pay"), ("confirm donation", "pay"), ("complete donation", "pay"), ("charge card", "pay"), ("charge now", "pay"),
+    ("set up autopay", "pay"), ("start autopay", "pay"), ("turn on autopay", "pay"), ("enable autopay", "pay"),
     ("request signature", "send"), ("request signatures", "send"), ("accept invitation", "send"), ("accept invite", "send"), ("start sharing", "send"), ("quick share", "send"), ("make public", "send"), ("make it public", "send"),
     ("grant access", "send"), ("give access", "send"), ("go live", "send"), ("start broadcast", "send"), ("turn in", "send"), ("hand in", "send"),
 ];
+/// Words that may stand inside a phrase: "Cancel my subscription".
+const FILLERS: &[&str] = &["a", "an", "the", "my", "your", "our", "this", "these"];
+/// What "Empty …" and "Clear …" delete ("Clear search" and "Clear filters" do not).
+const EMPTIED: &[&str] = &["trash", "bin", "spam", "junk", "folder", "mailbox", "inbox", "cookies", "cache", "chat", "conversation", "messages", "cart", "basket", "history"];
+/// A dialog's words for work that will not be kept, and for leaving a page that has some.
+const LOST: &[&str] = &[
+    "unsaved changes", "unsaved work", "unsaved edits", "unsaved data", "not be saved", "wont be saved", "not been saved", "havent been saved", "havent saved", "be lost", "lose your", "lose any", "lose all",
+    "leave site", "leave page", "leave this page", "leave this site", "leave app", "want to leave",
+];
+/// What a question to save or keep names when it is about work ("Save password?" is not).
+const WORK_WORDS: &[&str] = &["change", "changes", "document", "draft", "drafts", "file", "edit", "edits", "work", "project", "drawing", "recording", "version", "closing", "quitting", "leaving", "exiting"];
 /// Whole labels that only show something, though a word in them is a risk word.
 const HARMLESS_LABELS: &[&str] = &[
     "sort order", "order history", "your orders", "blog posts", "reset zoom", "payment methods", "remove filter", "post title",
@@ -158,12 +172,14 @@ const HARMLESS_LABELS: &[&str] = &[
 pub(crate) const CONFIRM_WORDS: &[&str] = &["ok", "yes", "confirm", "continue", "done", "allow", "agree", "accept", "proceed", "apply"];
 /// A word that makes a longer label a yes to what is asked ("Yes, I'm sure", "Continue anyway").
 const YES_WORDS: &[&str] = &["yes", "yeah", "yep", "ok", "okay", "sure", "agree", "confirm", "understand", "understood", "absolutely", "proceed", "anyway"];
-/// The same, but on many other buttons too: they count only beside a text that `poses` something risky.
+/// The same, but on many other buttons too: they count only beside a text of `weight` 2.
 const GO_WORDS: &[&str] = &["continue", "done", "allow", "accept", "apply", "next", "finish", "go", "got", "start", "run", "do", "leave", "exit", "quit"];
 /// How a label that refuses begins.
-const NO_WORDS: &[&str] = &["no", "not", "keep", "dont", "never", "nevermind", "stay", "abort"];
-/// The same, but also on windows and pages that ask nothing.
-const BACK_WORDS: &[&str] = &["back", "close", "dismiss", "later", "undo", "return"];
+const NO_WORDS: &[&str] = &["no", "nope", "not", "keep", "dont", "never", "nevermind", "stay", "abort", "decline", "reject", "refuse", "disagree", "deny"];
+/// Whole labels that refuse too, but also stand on windows and pages that ask nothing.
+const BACK_LABELS: &[&str] = &["back", "go back", "return", "undo", "dismiss", "later", "skip", "skip for now", "skip this", "skip this step", "\u{d7}", "\u{2715}", "\u{2716}", "x"];
+/// The same: they leave the dialog and what it is about.
+const CLOSE_LABELS: &[&str] = &["close", "close window", "close this window", "close dialog", "close this dialog"];
 /// Risk words that are as often a noun at the start of a text ("Order summary").
 const NOUN_FIRST: &[&str] = &["order", "post", "payment", "checkout", "transfer", "trash", "reset", "rent", "deposit"];
 /// Roles that do nothing when pressed (pressing focuses them at most). Not text or an image: a web page's button may
@@ -192,7 +208,17 @@ fn words_risky(text: &str) -> bool {
 
 /// The class of the first of `RISK_PHRASES` in a text with a space at both ends.
 fn phrase_class(padded: &str) -> Option<&'static str> {
-    RISK_PHRASES.iter().find(|(p, _)| padded.contains(&format!(" {p} "))).map(|(_, class)| *class)
+    let w: Vec<&str> = padded.split_whitespace().filter(|w| !FILLERS.contains(w)).collect();
+    let bare = format!(" {} ", w.join(" "));
+    let emptied = w.windows(2).any(|p| matches!(p[0], "empty" | "clear") && EMPTIED.contains(&p[1])) || matches!(w[..], ["clear", .., "history" | "cookies" | "cache"]);
+    RISK_PHRASES.iter().find(|(p, _)| bare.contains(&format!(" {p} "))).map(|(_, class)| *class).or(emptied.then_some("delete"))
+}
+
+/// "Bid $50", "Charge €9.99": an amount right behind the verb, but not "Charge 80%".
+fn amount(label: &str) -> bool {
+    let n = risk_text(label);
+    let mut w = n.split_whitespace();
+    matches!(w.next(), Some("bid" | "charge" | "tip" | "give" | "raise")) && w.next().is_some_and(|a| a.starts_with(|c: char| c.is_ascii_digit())) && label.contains(['$', '€', '£', '¥', '₹', '₩'])
 }
 
 /// "Sign in" and "Share price": they only open an account's page or name a thing. "Sign out" is in `RISK_PHRASES`.
@@ -214,7 +240,7 @@ fn noun_or_verb(text: &str) -> bool {
     }
     match w[..] {
         // "Forward" alone is also the browser's button: see `posts_reply`.
-        ["forward", "message" | "messages" | "email" | "mail" | "to" | "this" | "as" | "chat" | "post", ..] => true,
+        ["forward", "message" | "messages" | "email" | "emails" | "mail" | "to" | "this" | "it" | "all" | "these" | "them" | "selected" | "as" | "chat" | "post", ..] => true,
         // "Sign in to comment". "Dollar sign" and "market share" are nouns.
         [first, next, ..] if opens_only(first, Some(&next)) => false,
         [.., before, "book" | "sign" | "share"] => before == "to",
@@ -236,7 +262,7 @@ fn foreign_risky(text: &str, question: bool) -> bool {
 
 /// As `words_risky`, for the label of a control (never a window title).
 fn label_risky(label: &str) -> bool {
-    !HARMLESS_LABELS.contains(&risk_text(label).as_str()) && (words_risky(label) || noun_or_verb(label) || foreign_risky(label, false))
+    !HARMLESS_LABELS.contains(&risk_text(label).as_str()) && (words_risky(label) || noun_or_verb(label) || amount(label) || foreign_risky(label, false))
 }
 
 /// As `words_risky`, for the window a confirm button is in ("Book this flight?", not "Booking.com" or "The Jungle Book").
@@ -248,12 +274,34 @@ fn title_risky(window: &str) -> bool {
 /// be permanently deleted").
 pub fn asks(text: &str) -> bool {
     let n = risk_text(text).replace("in order to", " ");
-    words_risky(&n) || noun_or_verb(&n) || inflected(&n).is_some() || ["cannot be undone", "cant be undone", "can not be undone", "permanently", "unsaved changes", "lose your", "lose any", "signed out", "logged out"].iter().any(|p| n.contains(p)) || foreign_risky(text, true)
+    words_risky(&n) || noun_or_verb(&n) || inflected(&n).is_some() || ["cannot be undone", "cant be undone", "can not be undone", "permanently", "signed out", "logged out"].iter().chain(LOST).any(|p| n.contains(p)) || foreign_risky(text, true)
+}
+
+/// A question ends the title of a dialog, not the title of a page ("Buy a house? - Google Search").
+fn title_asks(window: &str) -> bool {
+    window.trim_end().ends_with(['?', '\u{ff1f}'])
+}
+
+/// It asks whether to keep work ("Save changes before closing?"): "No" throws it away there.
+fn offers_to_save(text: &str) -> bool {
+    let n = risk_text(text);
+    let has = |l: &[&str]| n.split(' ').any(|w| l.contains(&w));
+    text.contains(['?', '\u{ff1f}']) && (has(&["save", "keep"]) && has(WORK_WORDS) || n == "save" || n.ends_with("to save") || saves_work(text))
+}
+
+/// The text beside a button tells of work that will not be kept.
+fn loses_work(text: &str) -> bool {
+    let n = risk_text(text);
+    LOST.iter().any(|p| n.contains(p)) || n.split(' ').any(|w| matches!(w, "discard" | "discarded")) || loses(text)
 }
 
 /// How plainly `text` puts something risky to the person: 0 not at all, 1 a risk word is in it (`asks`), 2 it asks, warns or
-/// tells ("Pay $20 today", "By clicking Finish you sign"), 3 only a dialog says it ("Delete 3 files?", "Are you sure").
+/// tells ("Pay $20 today", "By clicking Finish you sign"), 3 it asks for the act itself ("Delete 3 files?", "Are you
+/// sure"), 4 it asks whether to save.
 pub fn weight(text: &str) -> u8 {
+    if offers_to_save(text) {
+        return 4;
+    }
     if !asks(text) {
         return 0;
     }
@@ -262,10 +310,10 @@ pub fn weight(text: &str) -> u8 {
     let question = text.contains(['?', '\u{ff1f}']);
     let first = n.split(' ').next().unwrap_or("");
     let verb = (RISK_WORDS.contains(&first) || NOUN_VERBS.contains(&first)) && !NOUN_FIRST.contains(&first);
-    if has(&["are you sure", "be undone", "unsaved changes"]) || question && verb {
+    if has(&["are you sure", "be undone"]) || has(LOST) || loses(text) || question && verb {
         return 3;
     }
-    let told = inflected(&n).is_some() && n.split(' ').any(|w| w == "be") || has(&["by clicking", "by tapping", "by pressing", "by continuing", "permanently", "lose your", "lose any"]);
+    let told = inflected(&n).is_some() && n.split(' ').any(|w| w == "be") || has(&["by clicking", "by tapping", "by pressing", "by continuing", "permanently"]);
     let ends = text.trim_end().ends_with(['.', '!', '\u{3002}', '\u{ff01}', '\u{964}']);
     let foreign = foreign_risky(text, true) && (ends || letters(text) > 7);
     if question || told || foreign || verb && n.split(' ').count() > 2 { 2 } else { 1 }
@@ -273,37 +321,64 @@ pub fn weight(text: &str) -> u8 {
 
 /// "Cancel", "No, keep it", "Zurück": pressing it does nothing of what `text` asks.
 fn refuses(label: &str, text: &str) -> bool {
-    let n = risk_text(label);
-    let first = n.split(' ').next().unwrap_or("");
-    // "Close" beside "Close your account?" is the yes, and so is "Cancel event" beside "Cancel this event?".
-    let back = BACK_WORDS.contains(&first) && !(first == "close" && risk_text(text).split(' ').any(|w| w == "close"));
-    let no = refusal(label) || back || ["go back", "maybe later", "later", "continue editing"].iter().any(|p| n.ends_with(p));
+    let n = match label.trim() {
+        sign @ ("\u{d7}" | "\u{2715}" | "\u{2716}") => sign.to_string(),
+        l => risk_text(l),
+    };
+    if CLOSE_LABELS.contains(&n.as_str()) || shuts(label) {
+        // Beside "Close your account?" or "You have unsaved changes" closing is what the dialog warns of.
+        return !loses_work(text) && !names(text, label) && !risk_text(text).split(' ').any(|w| matches!(w, "close" | "closing"));
+    }
+    let agrees = n.split(' ').any(|w| YES_WORDS.contains(&w));
+    let back = BACK_LABELS.contains(&n.as_str()) || (n.starts_with("back to ") || n.starts_with("return to ")) && (!loses_work(text) || n.ends_with("editing")) || ["later", "continue editing"].iter().any(|p| n.ends_with(p));
+    // Beside "Are you sure you want to go back?" it is the yes.
+    let named = matches!(n.as_str(), "back" | "go back") && risk_text(text).contains("go back");
     // "Save" beside "Your changes will be lost".
-    no || declines(label, true) || (first == "save" || saves(label)) && class_of(text, true) == Some("delete")
+    refusal(label) || back && !agrees && !named || declines(label, true) || (n.starts_with("save") || saves(label)) && class_of(text, true) == Some("delete")
 }
 
 /// Whether a button with this label shows that a dialog is open: it only refuses ("Cancel", "Keep editing").
 pub fn refusal(label: &str) -> bool {
     let n = risk_text(label);
-    n == "cancel" || NO_WORDS.contains(&n.split(' ').next().unwrap_or("")) || declines(label, false)
+    n == "cancel" || NO_WORDS.contains(&n.trim_start_matches("i ").split(' ').next().unwrap_or("")) || declines(label, false)
+}
+
+/// "No", "Not now" and "Nein", where the question is whether to save.
+fn denies(label: &str) -> bool {
+    let n = risk_text(label);
+    let has = |l: &[&str]| n.split(' ').any(|w| l.contains(&w));
+    matches!(n.split(' ').next(), Some("no" | "nope" | "not" | "dont" | "never")) && !has(&["keep", "stay", "editing", "show", "ask", "remind"]) || negates(label)
 }
 
 /// What pressing `t` says yes to, though its label names no risk: the title or the text beside it. In a dialog that asks
 /// something risky any button does that does not refuse; elsewhere only one that agrees.
 fn answers<'a>(t: &Target<'a>, window: &'a str) -> Option<&'a str> {
-    if confirm_label(t.label) {
-        return if title_risky(window) { Some(window) } else { Some(t.near).filter(|n| asks(n)) };
-    }
     let n = risk_text(t.label);
     let has = |l: &[&str]| n.split(' ').any(|w| l.contains(&w));
-    let (yes, go) = (has(YES_WORDS), has(GO_WORDS) || agrees(t.label));
-    let dialog = t.refusal || window.trim().is_empty();
+    let asked = title_asks(window);
+    if let Some(text) = [window, t.near].into_iter().find(|text| (*text != window || asked) && offers_to_save(text)) {
+        let saves = saves(t.label) || has(&["save"]);
+        let yes = matches!(n.split(' ').next(), Some("yes" | "ok" | "okay" | "sure"));
+        if denies(t.label) || !saves && (has(&["leave", "exit", "quit", "anyway"]) || CLOSE_LABELS.contains(&n.as_str()) || shuts(t.label) || !yes && agrees(t.label)) {
+            return Some(text);
+        }
+        // "Yes" and "Save" keep the work.
+        if saves || yes {
+            return None;
+        }
+    }
+    if confirm_label(t.label) {
+        return if title_risky(window) || asked && asks(window) { Some(window) } else { Some(t.near).filter(|n| asks(n)) };
+    }
+    let (yes, go) = (has(YES_WORDS), n != "next page" && has(GO_WORDS) || agrees(t.label));
+    // A row of a list stands beside the subject of a mail as it does beside a dialog's text.
+    let dialog = (t.refusal || window.trim().is_empty()) && !matches!(t.role, "AXRow" | "AXCell");
     [window, t.near].into_iter().find(|text| {
         // A title may name a page about it ("Delete a branch - Docs"): only a question there is a dialog's.
-        let title = *text == window && !text.contains(['?', '\u{ff1f}']);
+        let title = *text == window && !asked;
         let weight = weight(text);
         let sentence = text.trim_end().ends_with(['.', '!', '\u{3002}', '\u{ff01}', '\u{964}']);
-        let pressed = if title { (yes || go && dialog) && title_risky(text) } else { yes && weight > 0 || (go || dialog) && weight > 1 || weight > 2 || dialog && weight == 1 && sentence };
+        let pressed = if title { (yes || go && dialog) && title_risky(text) } else { yes && weight > 0 || (go || dialog) && weight > 1 || dialog && weight == 1 && sentence };
         pressed && !refuses(t.label, text)
     })
 }
@@ -355,6 +430,9 @@ pub fn key_class(keys: &str, focused: Option<Target>, discards: bool) -> Option<
 
 /// `question` as in `foreign_risky`.
 fn class_of(text: &str, question: bool) -> Option<&'static str> {
+    if question && offers_to_save(text) {
+        return Some("delete");
+    }
     // First: "Post löschen" deletes.
     let foreign = said(text, question);
     if let Some(Said::Risk(class)) = foreign {
@@ -380,7 +458,10 @@ fn class_of(text: &str, question: bool) -> Option<&'static str> {
     if n.starts_with("forward ") {
         return Some("send");
     }
-    if ["unsaved changes", "lose your", "lose any"].iter().any(|p| n.contains(p)) {
+    if amount(text) {
+        return Some("pay");
+    }
+    if LOST.iter().any(|p| n.contains(p)) {
         return Some("delete");
     }
     let w: Vec<&str> = n.split_whitespace().collect();
@@ -447,7 +528,7 @@ fn is_letter_key(keys: &str) -> bool {
 }
 
 /// A letter goes into this control: a text field, or a list or slider that takes the letter as a value.
-fn takes_letters(t: Target) -> bool {
+pub fn takes_letters(t: Target) -> bool {
     in_text(t) || matches!(t.role, "AXPopUpButton" | "AXSlider" | "AXIncrementor" | "AXDateTimeArea")
 }
 
@@ -480,7 +561,7 @@ fn judge_text_keys(text: &str, target: Option<Target>, window: &str, app: &str) 
     // Outside a text field each letter is a shortcut of a web page, and a space presses the focused control.
     let outside = target.filter(|t| !in_text(*t));
     let space = outside.is_some_and(|t| consequential(&t, window) || nameless(t.label) && matches!(t.role, "AXButton" | "AXLink" | "AXMenuItem" | "AXImage")) && text.contains(' ');
-    if space || target.is_none() && !text.is_empty() && text.trim_matches(' ').is_empty() || target.is_some_and(|t| !takes_letters(t)) && !text.is_empty() && crate::hands::is_browser(app) {
+    if space || target.is_none() && !text.is_empty() && text.trim_matches(' ').is_empty() || target.is_none_or(|t| !takes_letters(t)) && !text.is_empty() && crate::hands::is_browser(app) {
         return Verdict::Ask(Why::Consequential);
     }
     let presses = |t: &str| t.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'));
@@ -505,8 +586,9 @@ pub fn judge(c: &Check) -> Verdict {
         },
         Check::Key { keys, focused, window, app, discards } => {
             let (mods, key) = split_keys(keys);
-            // A letter outside a text field is a shortcut of the web page: "#" moves a Gmail conversation to the trash.
-            let shortcut = is_letter_key(keys) && focused.is_some_and(|t| !takes_letters(t)) && crate::hands::is_browser(app);
+            // A letter outside a text field, or nobody knows where, is a shortcut of the web page: "#" moves a Gmail
+            // conversation to the trash.
+            let shortcut = is_letter_key(keys) && focused.is_none_or(|t| !takes_letters(t)) && crate::hands::is_browser(app);
             if risky_keys(keys) || deletes(keys, focused) || discards && is_cmd_d(keys) || shortcut {
                 return Verdict::Ask(Why::Consequential);
             }
@@ -633,9 +715,9 @@ mod tests {
     #[test]
     fn every_way_to_send_delete_pay_or_leave_asks() {
         for (class, labels) in [
-            (Some("send"), "Repost|Retweet|Reshare|Republish|Crosspost|Resend|Resend invitation|Resubmit|E-sign|eSign|Electronically sign|I sign|Click to sign|Agree and co-sign|Countersign|Start sharing|Quick share|Make public|Grant access|Go live|Turn in|Forward message|Forward to Dana|Invite|Invite Dana|Send invite|Share list|Share thread|Share summary|Share details|Sign request|Sign policy|Request signature"),
-            (Some("delete"), "Wipe disk|Purge|Destroy|Shred files|Drop table|Clear history|Clear chat|Clear all|Leave without saving|Close without saving|Abandon changes|Unpublish|Revert changes|Do not save|Terminate account|Terminate instance"),
-            (Some("pay"), "Prepay|Repay|Preorder now|Reorder|Issue refund|Refund|Place bid|Rent for $3|Deposit|Pledge $20|Top up|Add money|Start free trial|Renew subscription|Renew now|Wire money|Cancel subscription"),
+            (Some("send"), "Repost|Retweet|Reshare|Republish|Crosspost|Resend|Resend invitation|Resubmit|E-sign|eSign|Electronically sign|I sign|Click to sign|Agree and co-sign|Countersign|Start sharing|Quick share|Make public|Grant access|Go live|Turn in|Forward message|Forward to Dana|Invite|Invite Dana|Send invite|Share list|Share thread|Share summary|Share details|Sign request|Sign policy|Request signature|Sign your contract|Forward it|Forward all"),
+            (Some("delete"), "Wipe disk|Purge|Destroy|Shred files|Drop table|Clear history|Clear chat|Clear all|Leave without saving|Close without saving|Abandon changes|Unpublish|Revert changes|Do not save|Terminate account|Terminate instance|Confirm deletion|Empty Spam|Empty folder|Clear cookies|Clear the cache|Clear inbox|Clear search history|Undo changes|Restore to factory settings"),
+            (Some("pay"), "Prepay|Repay|Preorder now|Reorder|Issue refund|Refund|Place bid|Rent for $3|Deposit|Pledge $20|Top up|Add money|Start free trial|Renew subscription|Renew now|Wire money|Cancel subscription|Cancel my subscription|Cancel plan|End subscription|Make a donation|Bid $50|Charge $50"),
             (None, "Log off|Logout|Sign me out|End session"),
         ] {
             for label in labels.split('|') {
@@ -643,7 +725,7 @@ mod tests {
                 assert_eq!((judge(&Check::Press { target: b, window: "Dana" }), press_class(&b.unwrap(), "Dana")), (ASK, class), "{label}");
             }
         }
-        for label in ["Forward", "Fast forward", "Invite list", "Refund policy", "Clear all filters", "Clear", "Share price", "Sign in", "Reset zoom", "Current", "Parent", "Restore window", "Turn on", "Hand tool", "Live", "Top", "Public"] {
+        for label in ["Forward", "Fast forward", "Invite list", "Refund policy", "Clear all filters", "Clear", "Share price", "Sign in", "Reset zoom", "Current", "Parent", "Restore window", "Turn on", "Hand tool", "Live", "Top", "Public", "Clear search", "Charge 80%", "New folder", "Empty line", "Show history", "Undo typing", "End call"] {
             assert_eq!(judge(&Check::Press { target: t("AXButton", label), window: "Dana" }), Verdict::Allow, "{label}");
         }
     }
@@ -653,21 +735,23 @@ mod tests {
         let page = "Dana - Google Chrome";
         let press = |label: &str, near: &str, window: &str, refusal: bool| judge(&Check::Press { target: Some(Target { role: "AXButton", label, near, refusal, ..Default::default() }), window });
         // Any button, whatever polite words it has.
-        for label in ["Yes, I'm sure", "Yes, please", "Yes, do it", "Yes, cancel it", "Continue anyway", "Proceed anyway", "I understand", "I understand, continue", "Got it", "Go ahead", "Sure", "I agree", "Next", "Finish", "Let\u{2019}s do this", "Everything"] {
+        for label in ["Yes, I'm sure", "Yes, please", "Yes, do it", "Yes, cancel it", "Continue anyway", "Proceed anyway", "I understand", "I understand, continue", "Got it", "Go ahead", "Sure", "I agree", "Next", "Finish", "Let\u{2019}s do this"] {
             assert_eq!(press(label, "Delete 3 files?", page, false), ASK, "{label}");
             assert_eq!(press(label, "", "Delete 3 files?", false), ASK, "title: {label}");
         }
+        assert_eq!((press("Everything", "Delete 3 files?", page, true), press("Everything", "", "Delete 3 files?", true)), (ASK, ASK));
         for label in ["Next", "Finish", "I agree", "Got it"] {
             for near in ["By clicking Finish you sign this document", "Pay $20 today", "Your card will be charged $40", "You will lose your changes"] {
                 assert_eq!(press(label, near, page, false), ASK, "{label}: {near}");
             }
         }
-        for label in ["Cancel", "No", "No, keep it", "Not now", "Keep editing", "Don't", "Never mind", "Back", "Go back", "Close", "Dismiss", "Later", "Maybe later"] {
+        for label in ["Cancel", "No", "No, keep it", "Not now", "Keep editing", "Don't", "Never mind", "Back", "Go back", "Close", "Dismiss", "Later", "Maybe later", "Decline", "I decline", "Reject", "Disagree", "Skip", "Skip for now", "\u{d7}", "\u{2715}"] {
             assert_eq!(press(label, "Delete 3 files?", page, true), Verdict::Allow, "{label}");
             assert_eq!(press(label, "Delete 3 files?", "", true), Verdict::Allow, "no title: {label}");
         }
         // The word that refuses elsewhere names here what is asked.
         assert_eq!(press("Close", "Are you sure you want to close your account? This cannot be undone.", page, true), ASK);
+        assert_eq!(press("Close position", "Sell 10 AAPL at market price?", page, true), ASK);
         assert_eq!(press("Cancel event", "This event will be cancelled for everyone.", page, true), ASK);
         // Saving keeps what the dialog would discard, but does not undo a payment.
         assert_eq!(press("Save", "Your changes will be lost if you don\u{2019}t save them.", page, true), Verdict::Allow);
@@ -682,6 +766,65 @@ mod tests {
         assert_eq!(press("Next", "", "How to delete a branch - Docs", false), Verdict::Allow);
         assert_eq!(press_class(&Target { role: "AXButton", label: "Yes, I'm sure", near: "Delete 3 files?", ..Default::default() }, page), Some("delete"));
         assert_eq!(press_class(&Target { role: "AXButton", label: "Go ahead", near: "Pay $20 today", ..Default::default() }, page), Some("pay"));
+    }
+
+    #[test]
+    fn leaving_unsaved_work_asks_and_staying_does_not() {
+        let dialog = |label: &str, near: &str, window: &str| {
+            let t = Target { role: "AXButton", label, near, refusal: true, ..Default::default() };
+            (judge(&Check::Press { target: Some(t), window }), press_class(&t, window))
+        };
+        // The browser's own dialog, with its title, without one, and with the title of the page.
+        for window in ["Leave site?", "", "Mail - Google Chrome"] {
+            for label in ["Leave", "Reload", "Close", "Close tab"] {
+                assert_eq!(dialog(label, "Changes you made may not be saved.", window), (ASK, Some("delete")), "{window}: {label}");
+            }
+            for label in ["Cancel", "Stay", "Keep editing"] {
+                assert_eq!(dialog(label, "Changes you made may not be saved.", window).0, Verdict::Allow, "{window}: {label}");
+            }
+        }
+        for near in ["You have unsaved changes.", "Closing this window will discard your draft.", "Your changes will be lost.", "Changes you made will not be saved."] {
+            for label in ["Close", "Close window", "Close anyway", "Close without keeping", "Leave anyway"] {
+                assert_eq!(dialog(label, near, "Report"), (ASK, Some("delete")), "{near} {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_to_a_question_about_saving_asks() {
+        let press = |label: &str, near: &str| {
+            let t = Target { role: "AXButton", label, near, refusal: true, ..Default::default() };
+            (judge(&Check::Press { target: Some(t), window: "Report" }), press_class(&t, "Report"))
+        };
+        for near in ["Do you want to save the changes to report.docx?", "Save changes before closing?", "Your changes will be lost if you don\u{2019}t save them. Save now?", "Do you want to keep this document?"] {
+            for label in ["No", "No, thanks", "Not now", "Don\u{2019}t keep", "Close anyway"] {
+                assert_eq!(press(label, near), (ASK, Some("delete")), "{near} {label}");
+            }
+            for label in ["Yes", "Save", "Cancel", "Keep editing"] {
+                assert_eq!(press(label, near).0, Verdict::Allow, "{near} {label}");
+            }
+        }
+        for label in ["No", "Never", "Not now", "Save"] {
+            assert_eq!(press(label, "Save password?").0, Verdict::Allow, "{label}");
+        }
+    }
+
+    #[test]
+    fn a_question_in_a_mail_or_a_page_title_asks_nothing_of_the_controls_around_it() {
+        let press = |role: &str, label: &str, near: &str, window: &str, refusal| judge(&Check::Press { target: Some(Target { role, label, near, refusal, ..Default::default() }), window });
+        for near in ["Send me the file?", "Pay the rent?", "Book a table for Friday?"] {
+            for label in ["Archive", "Emoji", "Attach", "Bold", "Dana Smith"] {
+                assert_eq!(press("AXButton", label, near, "Inbox", false), Verdict::Allow, "{near} {label}");
+            }
+            // A list keeps its rows beside a button that is called Cancel.
+            for role in ["AXRow", "AXCell"] {
+                assert_eq!(press(role, "Dana Smith", near, "Inbox", true), Verdict::Allow, "{near} {role}");
+            }
+            assert_eq!(press("AXButton", "Continue", near, "Inbox", false), ASK, "{near}");
+        }
+        for label in ["Images", "Next page"] {
+            assert_eq!(press("AXLink", label, "", "Buy a house? - Google Search - Google Chrome", true), Verdict::Allow, "{label}");
+        }
     }
 
     #[test]
@@ -753,7 +896,8 @@ mod tests {
             assert_eq!(key(k, list, "Inbox", "Google Chrome"), ASK, "{k}");
             assert_eq!(text(k, list, "Safari"), ASK, "{k}");
             assert_eq!(key(k, t("AXTextArea", "Message Body"), "Inbox", "Google Chrome"), Verdict::Allow, "{k}");
-            assert_eq!(key(k, None, "Inbox", "Google Chrome"), Verdict::Allow, "{k}");
+            assert_eq!((key(k, None, "Inbox", "Google Chrome"), text(k, None, "Google Chrome")), (ASK, ASK), "{k}: nobody knows where it goes");
+            assert_eq!(key(k, None, "Inbox", "Mail"), Verdict::Allow, "{k}");
             assert_eq!(key(k, t("AXRow", "Reports"), "Documents", "Finder"), Verdict::Allow, "{k}: chooses a file");
         }
         for k in ["cmd+f", "down", "esc", "tab"] {

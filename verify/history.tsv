@@ -132,14 +132,38 @@ ts	id	event	commit	hash	note	result
 2026-12-24T17:58:30Z	screen-line	sync	8b7d039	2cea5a59a2f6647a	invisible() is used by safety.rs too, and Block wraps screen text in a tag with a random word. one_line did not change	holds
 2026-12-24T17:58:31Z	wire-contracts	sync	8b7d039	30bdc40a29738160	look.rs puts what is on the screen in a block and says which setting mends a failed task. The messages did not change	holds
 2026-12-24T17:58:33Z	new-messages-answered	sync	8b7d039	4d9b95e150318b21	Typed words, task and bar act now. The smoke test reads the answer and the audit	holds
+2026-12-24T18:01:39Z	brain-fallback	amend	eaf88cf	50b41def1018956d	was {"property":"When Codex cannot open or fails a conversation's first turn the answer comes from Claude, a refused request is retried once on a fresh Codex thread, a later-turn failure is returned unreplayed, and the fallback log line carries only a code","covers":"crates/robind/src/brain.rs","command":"CARGO_TARGET_DIR=/Users/kapil/Desktop/open/robin/target PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- brain::tests","level":"sampled"} evidence: Models are picked per role and change without a restart (docs/BRAINS.md)	unchecked
+2026-12-24T18:01:40Z	codex-lifecycle	amend	eaf88cf	ee3865efdced8faa	was {"property":"A dropped Codex turn sends turn/interrupt, a dropped thread sends thread/unsubscribe, failed starts back off without relaunching, a dead process is relaunched after the backoff, and new conversations move to a fresh process after RECYCLE_AFTER threads","covers":"crates/robind/src/codex.rs","command":"CARGO_TARGET_DIR=/Users/kapil/Desktop/open/robin/target PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- codex::tests::a_dropped codex::tests::each_conversation codex::tests::failed_starts codex::tests::a_dead_process codex::tests::new_conversations","level":"sampled"} evidence: Models are picked per role and change without a restart (docs/BRAINS.md)	unchecked
+2026-12-24T18:01:41Z	model-order	add	eaf88cf	4fd780358a16c5d9	The environment, the user's pick, brain and Automatic name the models of a role in this order, brain claude sends nothing to Codex, and a pick has another AI after it only with model_fallback and never when it is at an address of the user's own	unchecked
+2026-12-24T18:01:42Z	drawing-models	add	eaf88cf	0994a21d7c3c5bbd	Another model for the drawing replaces only a warm session that is on another model, a running drawing keeps its session, and a model at its limit hands over only to an AI in its chain	unchecked
+2026-12-24T18:01:43Z	live-models	add	eaf88cf	be6147deecd2bc83	robind asks the model settings.json names for the next request without a restart, a running task keeps its model, and the Codex app-server runs only while a role asks it	unchecked
 2026-12-24T18:03:36Z	return-on-card	add	8b7d039	6114858d3021e73a	Return approves only while the card or the bar of Robin has the keyboard and its text field is empty. In any other window it answers no card, and Esc, a click and a spoken answer work as before	unchecked
 2026-12-24T18:03:40Z	return-on-card	run	8b7d039	6114858d3021e73a	exit 0, 172.9 s	holds
+2026-12-24T18:10:52Z	brain-fallback	mutate	eaf88cf	50b41def1018956d	killed 5, survived 1, invalid 0. 6 planted. Report in verify/mutation/brain-fallback.txt	killed 5 of 6
+2026-12-24T18:15:22Z	codex-lifecycle	mutate	eaf88cf	ee3865efdced8faa	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/codex-lifecycle.txt	killed 2 of 2
 2026-12-24T18:15:50Z	risk-words-languages	mutate	4cac051	85ebf7a7563094bf	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/risk-words-languages.txt	killed 1 of 1
 2026-12-24T18:18:42Z	return-on-card	mutate	8b7d039	6114858d3021e73a	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/return-on-card.txt	killed 2 of 2
 2026-12-24T18:18:51Z	card-and-esc	sync	8b7d039	50d827836e1e95b0	Return needs the keyboard on the card, which return-on-card checks. The choice panel leaves the screen at once so the keyboard goes back. Answer card, Esc and ink did not change	holds
+2026-12-24T18:20:14Z	live-models	mutate	eaf88cf	be6147deecd2bc83	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/live-models.txt	killed 4 of 4
 2026-12-24T18:24:13Z	screen-blocks	add	3ec67ae	cbb62198a98fe65e	What ambient, monitor and a lesson read on the screen reaches a model only inside a block whose tag has a random word	unchecked
 2026-12-24T18:30:30Z	screen-blocks	mutate	3ec67ae	cbb62198a98fe65e	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/screen-blocks.txt	killed 3 of 3
 2026-12-24T18:30:31Z	screen-blocks	run	3ec67ae	cbb62198a98fe65e	exit 0, 102.4 s	holds
+2026-12-24T18:55:02Z	brain-fallback	mutate	eaf88cf	a3f058d1faa7cc6e	killed 6, survived 0, invalid 0. 6 planted. Report in verify/mutation/brain-fallback.txt	killed 6 of 6
+2026-12-24T18:59:16Z	model-order	mutate	78b671a	4fd780358a16c5d9	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/model-order.txt	killed 4 of 4
+2026-12-24T19:01:23Z	drawing-models	mutate	78b671a	0994a21d7c3c5bbd	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/drawing-models.txt	killed 3 of 3
+2026-12-24T19:01:39Z	codex-no-tools	amend	78b671a	ee3865efdced8faa	was {"property":"A Codex turn that starts any item other than userMessage, agentMessage or reasoning, or receives a server request, ends with tool_refused and sends turn/interrupt; a ChatGPT account is required (signed out or API key is refused)","covers":"crates/robind/src/codex.rs","command":"CARGO_TARGET_DIR=/Users/kapil/Desktop/open/robin/target PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- codex::tests::a_tool_or codex::tests::signed_out","level":"sampled"} evidence: Same promise. The command now builds in the caller's own folder	unchecked
+2026-12-24T19:15:27Z	codex-no-tools	run	78b671a	ee3865efdced8faa	exit 0, 59.9 s	holds
+2026-12-24T19:16:28Z	codex-lifecycle	run	78b671a	ee3865efdced8faa	exit 0, 11.3 s	holds
+2026-12-24T19:16:41Z	brain-fallback	run	78b671a	a3f058d1faa7cc6e	exit 0, 4.3 s	holds
+2026-12-24T19:16:46Z	settings-values	run	78b671a	e3f504f355215df2	exit 0, 0.7 s	holds
+2026-12-24T19:16:49Z	new-messages-answered	run	78b671a	5923913ea8e3e7bc	exit 0, 38.4 s	holds
+2026-12-24T19:17:30Z	model-order	run	78b671a	4fd780358a16c5d9	exit 0, 36.2 s	holds
+2026-12-24T19:18:07Z	drawing-models	run	78b671a	0994a21d7c3c5bbd	exit 0, 43.8 s	holds
+2026-12-24T19:18:53Z	live-models	run	78b671a	be6147deecd2bc83	exit 0, 6 s	holds
+2026-12-24T19:19:21Z	brain-fallback	sync	78b671a	a3f058d1faa7cc6e	Read the whole diff of brain.rs: chains per role, interrupt, tokens, no second ask after text, spares replaced only for the role that changed	holds
+2026-12-24T19:19:23Z	settings-values	sync	78b671a	e3f504f355215df2	Read the diff: the model variables are read with the settings, and an AI set in the environment wins over the picks. The checks of values are as before	holds
+2026-12-24T19:19:24Z	new-messages-answered	sync	78b671a	5923913ea8e3e7bc	Read the diff of main.rs: only the wiring of the models changed, not the reading or answering of messages	holds
+2026-12-24T19:23:49Z	codex-no-tools	mutate	78b671a	ee3865efdced8faa	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/codex-no-tools.txt	killed 1 of 1
 2026-12-24T19:57:42Z	new-messages-answered	run	7393797	aab21376fe33ada5	exit 0, 94.9 s	holds
 2026-12-24T20:09:21Z	asking-words	run	7393797	f93d4f1cba45ae9c	exit 0, 88.5 s	holds
 2026-12-24T20:20:51Z	task-steer	run	7393797	e3b123c1bf15b2fc	exit 0, 7.6 s	holds
@@ -153,3 +177,23 @@ ts	id	event	commit	hash	note	result
 2026-12-24T21:57:40Z	typed-words	sync	4b9bb63	0046db201ca33f55	Read on_typed: a paste joins the task only alone or beside words for the task	holds
 2026-12-24T21:57:41Z	asking-words	sync	4b9bb63	f93d4f1cba45ae9c	Read names_key, bare and as_seen: a letter key needs the user to say to press it, and a mark in one code point is dropped	holds
 2026-12-24T21:57:43Z	new-messages-answered	sync	4b9bb63	aab21376fe33ada5	Read the change of on_typed and again: typed_ok and the audit are as before	holds
+2026-12-24T21:59:11Z	failed-model-card	add	ca8bea2	0b9879249bf9988c	When the only model of a question or a task fails for a reason that asking again does not fix, it ends at once with a card that says why, nothing reaches another AI before the user's click, the click runs that one request on the AI it names, and the record names the AI that was asked	unchecked
+2026-12-24T21:59:13Z	drawing-models	amend	ca8bea2	c2e6932b67d8e6fd	was {"property":"Another model for the drawing replaces only a warm session that is on another model, a running drawing keeps its session, and a model at its limit hands over only to an AI in its chain","covers":"crates/robind/src/diagram/mod.rs,crates/robind/src/diagram/session.rs","command":"CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- diagram::tests::the_next_drawing diagram::tests::a_drawing_picked diagram::tests::a_picked_drawing diagram::tests::codex_refusing","level":"sampled"} evidence: A drawing that only Codex can draw used to end on one crash or one slow first text	unchecked
+2026-12-24T22:11:17Z	model-order	mutate	0faf2a1	627499f8de381e2d	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/model-order.txt	killed 4 of 4
+2026-12-24T22:16:54Z	drawing-models	mutate	0faf2a1	c2e6932b67d8e6fd	killed 5, survived 0, invalid 0. 5 planted. Report in verify/mutation/drawing-models.txt	killed 5 of 5
+2026-12-24T22:16:56Z	failed-model-card	run	0faf2a1	0b9879249bf9988c	exit 0, 40.4 s	holds
+2026-12-24T22:17:38Z	model-order	run	0faf2a1	627499f8de381e2d	exit 0, 58.8 s	holds
+2026-12-24T22:18:38Z	drawing-models	run	0faf2a1	c2e6932b67d8e6fd	exit 0, 18.3 s	holds
+2026-12-24T22:18:57Z	live-models	run	0faf2a1	e1d2980c8894fc8f	exit 0, 3.6 s	holds
+2026-12-24T22:19:02Z	codex-no-tools	run	0faf2a1	d407643fef2718b6	exit 0, 0.3 s	holds
+2026-12-24T22:19:03Z	codex-lifecycle	run	0faf2a1	d407643fef2718b6	exit 0, 4.7 s	holds
+2026-12-24T22:19:09Z	wire-contracts	run	0faf2a1	d75807eced60d91e	exit 0, 0.4 s	holds
+2026-12-24T22:19:11Z	new-messages-answered	run	0faf2a1	8f0401c9a0f56251	exit 0, 1.1 s	holds
+2026-12-24T22:19:24Z	model-order	sync	0faf2a1	627499f8de381e2d	Added the reported source of a renamed pick, the models a card offers, and the two sentences for a missing Codex and an unknown AI. The order of the settings did not change.	holds
+2026-12-24T22:19:25Z	live-models	sync	0faf2a1	e1d2980c8894fc8f	Added the card about a failed model beside it. Which model the next request asks did not change.	holds
+2026-12-24T22:19:26Z	codex-no-tools	sync	0faf2a1	d407643fef2718b6	Added only retry_in and two behaviours of the fake server.	holds
+2026-12-24T22:19:28Z	codex-lifecycle	sync	0faf2a1	d407643fef2718b6	retry_in only reads the wait. Starts, pauses and the backoff did not change.	holds
+2026-12-24T22:19:29Z	wire-contracts	sync	0faf2a1	d75807eced60d91e	look.rs has four more error texts and asking(). No message changed.	holds
+2026-12-24T22:19:33Z	new-messages-answered	sync	0faf2a1	8f0401c9a0f56251	Typed words reach the engine as before. The changes are in the arms for failed models.	holds
+2026-12-24T22:33:02Z	failed-model-card	mutate	0faf2a1	0b9879249bf9988c	killed 6, survived 1, invalid 0. 7 planted. Report in verify/mutation/failed-model-card.txt	killed 6 of 7
+2026-12-24T22:48:23Z	failed-model-card	mutate	0faf2a1	0b9879249bf9988c	killed 7, survived 0, invalid 0. 7 planted. Report in verify/mutation/failed-model-card.txt	killed 7 of 7

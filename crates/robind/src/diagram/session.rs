@@ -211,15 +211,24 @@ pub struct Session {
 enum Kind {
     Claude { child: Child, stdin: ChildStdin },
     /// A thread on the warm Codex app-server, driven by its own task: messages in, the same events out.
-    /// `home`: the app-server process it is on, once the thread is open. `unasked`: as in `codex::Thread`.
-    Codex { tx: tokio::sync::mpsc::UnboundedSender<String>, task: tokio::task::JoinHandle<()>, home: Arc<OnceLock<crate::codex::Home>>, unasked: Arc<AtomicBool> },
+    /// `home`: the app-server process it is on, once the thread is open. `unasked` and `alone`: as in `codex::Thread`.
+    Codex {
+        tx: tokio::sync::mpsc::UnboundedSender<String>,
+        task: tokio::task::JoinHandle<()>,
+        home: Arc<OnceLock<crate::codex::Home>>,
+        unasked: Arc<AtomicBool>,
+        alone: Arc<AtomicBool>,
+    },
 }
 
 impl Session {
     /// Starts the CLI. Events go to `tx` tagged with `id`. `cwd` should be a directory with no CLAUDE.md.
-    pub fn spawn(id: u64, claude: &Path, model: &str, cwd: &Path, tx: UnboundedSender<(u64, Event)>) -> std::io::Result<Session> {
+    pub fn spawn(id: u64, claude: &Path, model: &str, effort: &str, cwd: &Path, tx: UnboundedSender<(u64, Event)>) -> std::io::Result<Session> {
+        if !crate::brain::may_run(claude) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
         let mut cmd = Command::new(claude);
-        cmd.args(["-p", "--model", model, "--effort", "low", "--system-prompt", SYSTEM, "--tools", ""])
+        cmd.args(["-p", "--model", model, "--effort", effort, "--system-prompt", SYSTEM, "--tools", ""])
             .args(["--settings", r#"{"disableAllHooks":true,"alwaysThinkingEnabled":false}"#, "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"])
             .args(["--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages", "--verbose"])
             .current_dir(cwd)
@@ -270,14 +279,17 @@ impl Session {
 
     /// A drawing conversation on the Codex app-server. It reports the ChatGPT sign-in as the account (the
     /// app-server checked it at start: a signed-out or API-key Codex is never up), then streams each reply.
-    pub fn spawn_codex(id: u64, codex: crate::codex::Codex, tx: UnboundedSender<(u64, Event)>) -> Session {
+    pub fn spawn_codex(id: u64, codex: crate::codex::Codex, model: &str, effort: &str, tx: UnboundedSender<(u64, Event)>) -> Session {
         let (in_tx, mut in_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let home = Arc::new(OnceLock::new());
         let at = home.clone();
         let unasked = Arc::new(AtomicBool::new(false));
         let quiet = unasked.clone();
+        let alone = Arc::new(AtomicBool::new(false));
+        let last = alone.clone();
+        let (model, effort) = (model.to_string(), effort.to_string());
         let task = tokio::spawn(async move {
-            let mut th = match codex.thread_for(SYSTEM, "low", quiet).await {
+            let mut th = match codex.thread_for(&model, SYSTEM, &effort, quiet).await {
                 Ok(t) => t,
                 Err(_) => {
                     let _ = tx.send((id, Event::Exited));
@@ -294,6 +306,7 @@ impl Session {
                     let _ = tx.send((id, Event::Init { api_key_source: "none".into() }));
                 }
                 let mut prev = String::new();
+                th.alone = last.load(Ordering::SeqCst);
                 let r = th
                     .turn(crate::codex::input(&Value::String(text)), |t| {
                         if let Some(new) = t.and_then(|t| new_text(&mut prev, t)) {
@@ -314,13 +327,20 @@ impl Session {
                 let _ = tx.send((id, Event::Result { is_error: r.is_err(), problem }));
             }
         });
-        Session { id, kind: Kind::Codex { tx: in_tx, task, home, unasked } }
+        Session { id, kind: Kind::Codex { tx: in_tx, task, home, unasked, alone } }
     }
 
     /// Whether it only warms up and nobody waits for it: then a turn that fails does not pause Codex.
     pub fn set_unasked(&self, yes: bool) {
         if let Kind::Codex { unasked, .. } = &self.kind {
             unasked.store(yes, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether no other AI can take the drawing over: then a slow turn is not given up before its first text.
+    pub fn set_alone(&self, yes: bool) {
+        if let Kind::Codex { alone, .. } = &self.kind {
+            alone.store(yes, Ordering::SeqCst);
         }
     }
 
@@ -381,7 +401,7 @@ mod tests {
             std::fs::set_permissions(d.path().join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let _s = Session::spawn(1, &d.path().join("claude"), "m", d.path(), tx).unwrap();
+        let _s = Session::spawn(1, &d.path().join("claude"), "m", "low", d.path(), tx).unwrap();
         let (_, ev) = rx.recv().await.unwrap();
         assert!(matches!(ev, Event::Result { is_error: false, .. }), "{ev:?}");
     }
@@ -391,7 +411,7 @@ mod tests {
         let f = crate::codex::fake::Fake::new();
         let c = crate::codex::Codex::with_backoff(f.launch(), PathBuf::from("/tmp"), "m", "low", std::time::Duration::from_millis(40));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut s = Session::spawn_codex(7, c, tx);
+        let mut s = Session::spawn_codex(7, c, "", "low", tx);
         s.initialize().await.unwrap();
         let (sid, ev) = rx.recv().await.unwrap();
         assert_eq!(sid, 7);
@@ -428,7 +448,7 @@ mod tests {
         f.die_after_turns = 1;
         let c = crate::codex::Codex::with_backoff(f.launch(), PathBuf::from("/tmp"), "m", "low", std::time::Duration::from_millis(40));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut s = Session::spawn_codex(3, c, tx);
+        let mut s = Session::spawn_codex(3, c, "", "low", tx);
         assert!(s.is_codex());
         s.send("hi").await.unwrap();
         while !matches!(rx.recv().await, Some((_, Event::Result { .. }))) {}

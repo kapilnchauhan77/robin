@@ -2,7 +2,7 @@ use robind::eprintln;
 use robind::ambient::{self, AOut, Ambient, Gate};
 use robind::apps::{default_roots, AppIndex};
 use robind::audit::Audit;
-use robind::brain::{hands_on_claude, Brain, Pool, Session, TurnEv};
+use robind::brain::{self, Brain, Pool, Session, TurnEv};
 use robind::hands::{self, Hands, Tier};
 use robind::look::{self, Look};
 use robind::diagram::{self, DgIn};
@@ -25,13 +25,14 @@ use robind::monitor::{self, MOut, Monitor};
 use robind::notify::{self, Decide, NOut, Notify};
 use robind::offers::{CardsUp, Offers, Unasked};
 use robind::proactive::{self, Trigger, TriggerKind};
+use robind::providers::{self, Chains, States};
 use robind::reach::endpoint::{self, Inbound};
 use robind::reach::Msg;
 use robind::remote::{self, Remote};
 use robind::rules::{self, FileStatus, Live, Me, Rules};
 use robind::sign_in::{self, Account, End, SignIn};
 use robind::settings::{
-    self, Activity, ActivityStatus, Ai, AiStates, AiStatus, Connectors, JobState, MeState, ModelState, Models, People, PeopleStatus, RulesState, Server, Settings, State, Work,
+    self, Activity, ActivityStatus, Ai, AiStates, AiStatus, Connectors, JobState, MeState, Models, People, PeopleStatus, Role, RulesState, Server, Settings, State, Work,
 };
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
@@ -213,6 +214,38 @@ fn settings_audit(now: f64, event: &str, ok: bool) -> Out {
     Out::Audit(serde_json::json!({"t": now, "kind": "settings", "event": event, "ok": ok}))
 }
 
+fn first_model(steps: &[brain::Step]) -> String {
+    steps.first().map(|s| s.model.clone()).unwrap_or_default()
+}
+
+/// Who draws, for the live diagram: it runs its own sessions.
+fn drawing_models(c: &Chains) -> diagram::Models {
+    diagram::Models { steps: c.drawing.clone(), claude: brain::find_claude(), codex: Brain::current().codex() }
+}
+
+/// The last question, or the last task the user started on this Mac, so that a card about its model can ask it again. In
+/// memory only, and never logged.
+struct Asked {
+    /// The question or task it became (`l3`, `h2`).
+    id: String,
+    /// The question as the engine handed it over, and what was dropped for it. None for a task: Hands keeps its last one
+    /// with the words that were added to it (`Hands::again`).
+    what: Option<(Out, Option<Subject>)>,
+    /// The user chose a model for this one request: its pool, and the one for when a task gets hard.
+    once: Option<(Pool, Pool)>,
+}
+
+/// The card up about a model that failed: its id, the role, its button, and the models it lists (`provider/model`).
+struct ModelCard {
+    id: String,
+    role: Role,
+    offer: providers::Offer,
+    models: Vec<String>,
+}
+
+/// How long a card about a failed model waits for a click.
+const MODEL_CARD_MS: u64 = 30_000;
+
 /// The model-backed parts: Look and its pool, Hands and its two tiers (the strong one started on first use),
 /// and what P4 to P6 add around them.
 struct Brains {
@@ -222,8 +255,21 @@ struct Brains {
     fast: Pool,
     strong: Option<Pool>,
     strong_model: String,
-    /// The brain both Hands tiers open on (`ROBIN_HANDS_BRAIN`, default Claude).
+    /// The brain the strong tier opens on.
     hands_brain: Brain,
+    /// The models every role asks now. `hands_wait`: another model for tasks waits for the end of this one: the id the
+    /// next task gets (`Hands::next_task_id`).
+    chains: Chains,
+    hands_wait: Option<String>,
+    /// Which AIs were on this Mac when `chains` was made.
+    found: States,
+    question: Option<Asked>,
+    task: Option<Asked>,
+    model_card: Option<ModelCard>,
+    /// The user's click: the models that the request asked again next runs on.
+    once: Option<providers::Once>,
+    /// The live diagram, to tell it about another model (None while robind starts).
+    drawing: Option<mpsc::UnboundedSender<DgIn>>,
     /// P4: the MCP hub (only with `~/Robin/mcp.json`), and whether its tools were asked for.
     hub: Option<Hub>,
     tools_asked: bool,
@@ -269,8 +315,6 @@ struct Brains {
     /// settings.json, and the version of it that is in effect.
     settings: Arc<Live<Settings>>,
     applied: Arc<Settings>,
-    /// The AI this robind started with: another pick needs a restart.
-    brain: Ai,
     /// mcp.json for the settings window (its entries without a command), and its `rev` when the hub read it.
     connectors: Arc<Live<usize>>,
     connectors_rev: String,
@@ -380,23 +424,186 @@ impl Brains {
     // Region "models" (with the pool setup in `run`): which model each role asks, a change of it while robind runs, and
     // what the settings window shows of both.
 
-    /// The model each role asks now. The picks in settings.json are shown and not used yet.
+    /// The model each role asks now.
     fn models(&self) -> Models {
-        let name = |(backend, model): (&str, String)| Brain::current().available().then(|| format!("{backend}/{model}"));
         let s = &self.applied;
+        let name = |there: bool, (backend, model): (&str, String)| there.then(|| format!("{backend}/{model}"));
+        let brain = Brain::current().with_chain(self.chains.drawing.clone());
+        // The one after an AI that failed last, as `Pool::active` says for the others.
+        let works = |st: &&brain::Step| [Ai::Codex, Ai::Claude].iter().any(|a| a.name() == st.backend && brain.ais().installed(&st.backend) && brain.fault(*a).is_none());
+        let first = brain.steps().iter().find(works).cloned();
+        let drawing = first.map_or_else(|| brain.active(""), |st| brain.with_chain(vec![st]).active(""));
         Models {
-            hands: ModelState::new(&s.model_hands, name(self.fast.active())),
-            answers: ModelState::new(&s.model_answers, name(self.pool.active())),
-            drawing: ModelState::new(&s.model_drawing, name(Brain::current().active(&diagram::claude_model()))),
+            hands: providers::state(Role::Hands, s, name(self.fast.available(), self.fast.active())),
+            answers: providers::state(Role::Answers, s, name(self.pool.available(), self.pool.active())),
+            drawing: providers::state(Role::Drawing, s, name(brain.available(), drawing)),
         }
     }
 
-    /// Puts the settings.json read last into effect: only the keys that changed. A new `brain` waits for a restart, and
-    /// `voice` is the app's.
+    /// The next request of each role goes to the model the settings name now. What did not change keeps its warm
+    /// sessions, and a task keeps its models: another one for tasks waits for [`Brains::new_task_models`].
+    fn apply_models(&mut self, now: f64) {
+        let s = &self.applied;
+        brain::choose_programs(s.codex_path.value.as_ref().map(PathBuf::from), s.claude_path.value.as_ref().map(PathBuf::from));
+        self.found = States::found();
+        let mut new = Chains::of(s, &self.found);
+        let (hands, strong) = (new.hands.clone(), new.strong.clone());
+        self.hands_wait = None;
+        if (&hands, &strong) != (&self.chains.hands, &self.chains.strong) && self.hands.mode() != hands::Mode::Idle {
+            // Codex goes on for the task that runs on it.
+            (new.hands, new.strong) = (self.chains.hands.clone(), self.chains.strong.clone());
+            self.hands_wait = Some(self.hands.next_task_id());
+        }
+        let codex = new.ask_codex() || Chains { hands, strong, ..new.clone() }.ask_codex();
+        let current = Brain::current();
+        let moved = current.ais().refresh(codex);
+        if new.background != self.chains.background {
+            current.with_chain(new.background.clone()).install();
+        }
+        if moved || new.drawing != self.chains.drawing {
+            if let Some(tx) = &self.drawing {
+                let _ = tx.send(DgIn::Models(drawing_models(&new)));
+            }
+        }
+        if new != self.chains {
+            eprintln!("robind: models changed");
+        }
+        self.pool.set_chain(new.answers.clone(), now);
+        self.fast.set_chain(new.hands.clone(), now);
+        if let Some(p) = &self.strong {
+            p.set_chain(new.strong.clone(), now);
+        }
+        self.strong_model = first_model(&new.strong);
+        self.hands_brain = current.with_chain(new.strong.clone());
+        self.chains = new;
+    }
+
+    /// An AI was installed or Claude went since the last look: the roles ask the models they have with it. A Codex that
+    /// runs is kept when its program goes.
+    fn look_for_ais(&mut self, now: f64) {
+        let found = States::found();
+        if found.claude != self.found.claude || (found.codex != self.found.codex && found.codex == AiStatus::Ready) {
+            self.apply_models(now);
+        }
+        self.found = found;
+    }
+
+    /// The task that kept its models is over, or another one began: tasks use the models of the settings.
+    fn new_task_models(&mut self, now: f64) {
+        let over = |next: &String| self.hands.mode() == hands::Mode::Idle || self.hands.next_task_id() != *next;
+        if self.hands_wait.as_ref().is_some_and(over) {
+            // `apply_models` would see the new task and wait again.
+            let mine = Chains::of(&self.applied, &States::found());
+            (self.chains.hands, self.chains.strong) = (mine.hands, mine.strong);
+            self.apply_models(now);
+        }
+    }
+
+    /// Remembers a request in case its model fails. The card about an older one goes, and so does its button.
+    fn remember(&mut self, now: f64, role: Role, id: String, what: Option<(Out, Option<Subject>)>) -> Option<Out> {
+        let once = self.once.take().map(|o| match role {
+            // Its own effort for the model of hard tasks, as `spawn_jobs` asks for.
+            Role::Hands => {
+                let strong = first_model(&o.strong);
+                (self.fast.once(o.first, now), Pool::with_options(self.hands_brain.with_chain(o.strong), &strong, hands::SYSTEM, 0, now, "medium", hands::WARM))
+            }
+            _ => (self.pool.once(o.first, now), self.pool.once(o.strong, now)),
+        });
+        let asked = Some(Asked { id, what, once });
+        if role == Role::Hands {
+            self.task = asked;
+        } else {
+            self.question = asked;
+        }
+        self.drop_model_card()
+    }
+
+    fn drop_model_card(&mut self) -> Option<Out> {
+        self.model_card.take().map(|c| Out::Send(Outgoing::DismissChoice { id: c.id }))
+    }
+
+    /// The pools of a request that runs on a model of its own.
+    fn once_pools(&self, id: &str) -> Option<&(Pool, Pool)> {
+        [&self.question, &self.task].into_iter().flatten().find(|a| a.id == id)?.once.as_ref()
+    }
+
+    /// When `outs` end the last question or task because its model failed, the error card gets the button that helps, if
+    /// there is one. `code`: of the task's last turn (the record of a question has its own). Only for what was said on
+    /// this Mac: nobody is there to click for a task from the phone.
+    fn model_failed(&mut self, now: f64, code: Option<&str>, mut outs: Vec<Out>) -> Vec<Out> {
+        // Not for a question whose marks are up (its record has no error): a card with buttons would take them down.
+        let ended = outs.iter().find_map(|o| match o {
+            Out::Audit(v) if v["kind"] == "look" && self.question.is_some() => Some((Role::Answers, v["error"].as_str()?.to_string())),
+            Out::Audit(v) if v["ended"] == "failed" && self.task.as_ref().is_some_and(|t| v["id"] == t.id.as_str()) => Some((Role::Hands, code?.to_string())),
+            _ => None,
+        });
+        let Some((role, code)) = ended else { return outs };
+        let card = outs.iter().position(|o| matches!(o, Out::Send(Outgoing::Card { error: true, .. } | Outgoing::AnswerCard { error: true, .. })));
+        let ready = self.model_states();
+        let (Some(at), Some(t)) = (card, providers::trouble(&code, &ready)) else { return outs };
+        if t.offer == providers::Offer::PickModel && providers::instead(role, &self.applied, &ready).is_empty() {
+            return outs;
+        }
+        // The half of an answer that is up already goes.
+        let half = match &outs[at] {
+            Out::Send(Outgoing::AnswerCard { id, .. }) => Some(Out::Send(Outgoing::CardText { id: id.clone(), text: String::new() })),
+            _ => None,
+        };
+        let card = self.model_choice(now, role, t.offer, t.say, vec![]);
+        outs.splice(at..=at, half.into_iter().chain([card]));
+        outs
+    }
+
+    fn model_choice(&mut self, now: f64, role: Role, offer: providers::Offer, text: String, models: Vec<(String, String)>) -> Out {
+        let id = format!("mc{}", (now as u64) % 1_000_000);
+        let (options, values): (Vec<String>, Vec<String>) = models.into_iter().unzip();
+        let yes = if options.is_empty() { offer.label().into() } else { String::new() };
+        self.model_card = Some(ModelCard { id: id.clone(), role, offer, models: values });
+        // A click only: the screen goes to another company.
+        Out::Send(Outgoing::ChoiceCard { id, text, yes, no: "Cancel".into(), ttl_ms: MODEL_CARD_MS, options, click_only: true })
+    }
+
+    /// The answer to the card about a failed model: the same request again, on the model it names. True: it is the last
+    /// task, which the caller starts.
+    fn on_model_card(&mut self, now: f64, ok: bool, option: Option<usize>) -> (Vec<Out>, bool) {
+        let Some(c) = self.model_card.take().filter(|_| ok) else { return (vec![], false) };
+        let mut outs = vec![];
+        let once = match (c.offer, option.and_then(|i| c.models.get(i))) {
+            (providers::Offer::PickModel, None) => {
+                let models = providers::instead(c.role, &self.applied, &self.model_states());
+                let text = if c.role == Role::Hands { "Which model for tasks from now on?" } else { "Which model for questions from now on?" };
+                return (vec![self.model_choice(now, c.role, c.offer, text.into(), models)], false);
+            }
+            (providers::Offer::PickModel, Some(value)) => {
+                // The app writes it to settings.json and says so: later requests are on it then. This one is now.
+                let key = if c.role == Role::Hands { "model_hands" } else { "model_answers" };
+                outs.push(Out::Send(Outgoing::SettingsSet { key, value: value.as_str().into() }));
+                providers::picked(value, &self.applied)
+            }
+            (providers::Offer::Use(ai), _) => Some(providers::this_time(ai, c.role, &self.applied)),
+            (providers::Offer::TryAgain, _) => None,
+        };
+        let Some(a) = (if c.role == Role::Hands { self.task.take() } else { self.question.take() }) else { return (vec![], false) };
+        self.once = once;
+        let Some((what, subject)) = a.what else { return (outs, true) };
+        if let Some(s) = subject {
+            self.inbox.put(now, s);
+        }
+        outs.push(what);
+        (outs, false)
+    }
+
+    fn model_states(&self) -> States {
+        let s = self.ai_states();
+        States { codex: s.codex.state, claude: s.claude.state }
+    }
+
+    /// Puts the settings.json read last into effect: only the keys that changed. `voice` is the app's.
     fn apply_settings(&mut self, now: f64) -> Vec<Out> {
         let new = self.settings.get();
         let old = std::mem::replace(&mut self.applied, new.clone());
         let mut outs = vec![];
+        self.apply_models(now);
         // With what is in effect, which "Robin, quiet" may have changed. The same file again changes nothing: the app may
         // not have written that yet.
         if !Arc::ptr_eq(&new, &old) && new.speak_answers.value != self.voice_on {
@@ -434,7 +641,7 @@ impl Brains {
     fn ai_states(&self) -> AiStates {
         let brain = Brain::current();
         // Codex, installed while this robind runs, starts here: what follows is about the one it uses.
-        brain.look();
+        brain.ais().look();
         let state = |installed: bool, check: AiStatus, ai: Ai| {
             let last = brain.fault(ai).map_or(AiStatus::Ready, |code| AiStatus::of_error(&code));
             if !installed {
@@ -447,7 +654,7 @@ impl Brains {
         };
         let codex = state(robind::codex::find_codex().is_some(), self.codex_check.state, Ai::Codex);
         let claude = state(robind::brain::find_claude().is_some(), self.claude_check.state, Ai::Claude);
-        AiStates::new(codex, claude, &brain.order(), brain.falls_back())
+        AiStates::new(codex, claude, &brain.order(), brain.fallback())
     }
 
     fn checked(&mut self, ai: Ai) -> &mut Checked {
@@ -637,7 +844,9 @@ impl Brains {
     fn settings_state(&self, now: f64, drawing: bool, reply_to: Option<i64>) -> State {
         let (rules, me, s) = (self.rules.get(), self.me.get(), (now / 1000.0) as i64);
         let connectors = self.connectors.state();
-        let restart = [("brain", self.applied.brain.value != self.brain), ("connectors", connectors.rev != self.connectors_rev)];
+        let restart = [("connectors", connectors.rev != self.connectors_rev)];
+        let ai = self.ai_states();
+        let choices = providers::choices(&self.applied, &States { codex: ai.codex.state, claude: ai.claude.state });
         let servers = self.hub.as_ref().map(Hub::states).unwrap_or_default();
         let mut jobs: Vec<&jobs::Job> = self.job_runs.iter().chain(&self.agent_runs).filter_map(|(id, _)| self.jobs.get(id)).collect();
         jobs.sort_by(|a, b| a.started.total_cmp(&b.started));
@@ -656,9 +865,9 @@ impl Brains {
             settings,
             restart_needed: restart.into_iter().filter(|r| r.1).map(|r| r.0).collect(),
             lessons_silent: lessons_silent(),
-            ai: self.ai_states(),
+            ai,
             models: self.models(),
-            choices: vec![],
+            choices,
             providers: vec![],
             connectors: Connectors::new(
                 connectors.state,
@@ -699,6 +908,7 @@ impl Brains {
         self.watch.next = now + WATCH_MS;
         self.connectors.poll_now();
         self.check_installed(now);
+        self.look_for_ais(now);
         let state = self.settings_state(now, drawing, None);
         if self.watch.sent.as_ref() == Some(&state) {
             return None;
@@ -721,7 +931,7 @@ impl Brains {
             guide: self.guide.showing(),
             monitor: self.monitor.showing(),
             agents: self.agents.showing(),
-            asked: self.jobs.asked_card_up(&self.screen, now_ms(), [self.forget_card.as_ref().map(|f| f.0.as_str()), self.explain_card.as_ref().map(|c| c.0.as_str())]),
+            asked: self.jobs.asked_card_up(&self.screen, now_ms(), [self.forget_card.as_ref().map(|f| f.0.as_str()), self.explain_card.as_ref().map(|c| c.0.as_str()), self.model_card.as_ref().map(|c| c.id.as_str())]),
         }
     }
 
@@ -1609,23 +1819,27 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let settings_live = Live::open(&settings::path(home_run), settings::format());
     let applied = settings_live.get();
     // Region "models": the brain and the pools.
-    // Every model call goes through this brain: the warm Codex app-server starts now.
-    Brain::from_env(applied.brain.value).install();
-    let look_model = std::env::var("ROBIN_LOOK_MODEL").ok().filter(|m| !m.is_empty()).unwrap_or_else(|| "haiku".into());
+    // The warm Codex app-server starts now when a role asks it. Everything but Look, tasks and the drawing asks the
+    // installed brain.
+    brain::choose_programs(applied.codex_path.value.as_ref().map(PathBuf::from), applied.claude_path.value.as_ref().map(PathBuf::from));
+    let found = States::found();
+    let chains = Chains::of(&applied, &found);
+    let ais = brain::Ais::default();
+    ais.refresh(chains.ask_codex());
+    ais.brain(chains.background.clone()).install();
     let spares = std::env::var("ROBIN_LOOK_SPARES").ok().and_then(|s| s.parse().ok()).unwrap_or(2usize);
-    let pool = Pool::new(&look_model, look::SYSTEM, spares, now_ms());
+    let look_model = applied.named.look.clone().unwrap_or_else(|| "haiku".into());
+    let pool = Pool::with_brain(ais.brain(chains.answers.clone()), &look_model, look::SYSTEM, spares, now_ms());
     let look = Look::new(&look_model);
-    let env_model = |k: &str, d: &str| std::env::var(k).ok().filter(|m| !m.is_empty()).unwrap_or_else(|| d.into());
-    let fast_model = env_model("ROBIN_HANDS_FAST", "haiku");
-    let strong_model = env_model("ROBIN_HANDS_STRONG", "sonnet");
+    let strong_model = first_model(&chains.strong);
     // Warmed on the first wake word, like Look's.
-    let hands_brain = Brain::current().for_hands(hands_on_claude(std::env::var("ROBIN_HANDS_BRAIN").ok().as_deref()));
-    let fast = Pool::with_options(hands_brain.clone(), &fast_model, hands::SYSTEM, 1, now_ms(), "low", hands::WARM);
+    let hands_brain = ais.brain(chains.strong.clone());
+    let fast = Pool::with_options(ais.brain(chains.hands.clone()), &first_model(&chains.hands), hands::SYSTEM, 1, now_ms(), "low", hands::WARM);
     let hands = Hands::new(AppIndex::scan(default_roots()));
     hands.apps().read_names_ahead();
     match fast.active() {
         ("codex", m) => eprintln!("robind: hands model codex {m} (strong tier at medium effort)"),
-        _ => eprintln!("robind: hands models {fast_model} / {strong_model}"),
+        (_, m) => eprintln!("robind: hands models {m} / {strong_model}"),
     }
     if pool.available() {
         pool.fill();
@@ -1724,7 +1938,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let names_dir = Contacts::default_dir().filter(|_| home_run);
     let mut b = Brains {
-        look, pool, hands, fast, strong: None, strong_model, hands_brain, hub, tools_asked: false, mem, offers: Offers::new(),
+        look, pool, hands, fast, strong: None, strong_model, hands_brain, chains, found, hands_wait: None, question: None, task: None, model_card: None, once: None, drawing: None, hub, tools_asked: false, mem, offers: Offers::new(),
         rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, front_sent: Default::default(), tool_call: None, ambient_job: None, ambient_check: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![], model_jobs: vec![],
         notify: Notify::new(), notify_card: None, notify_job: None, notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, agents: Agents::new(home_dir()), ev_tx: ev_tx.clone(),
         contacts: Contacts::start(applied.remember_people.value, names_dir.clone()), names_dir, stored_count: 0, names_dirty: true, forget_card: None,
@@ -1732,7 +1946,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         agent_runs: Vec::new(),
         jobs: Jobs::new(Some(jobs::history_path(&home_dir()))), job_runs: Vec::new(), recent: codemap::Recent::default(), speech: Default::default(), screen: Default::default(), next_job: 0,
         explain_glance: None, explain_card: None, folders: vec![], eval: eval_mode,
-        voice_on: applied.speak_answers.value, settings: settings_live, brain: applied.brain.value, applied, connectors_rev: connectors.state().rev, connectors,
+        voice_on: applied.speak_answers.value, settings: settings_live, applied, connectors_rev: connectors.state().rev, connectors,
         codex_check: Checked::default(), claude_check: Checked::default(), sign_in: None, activity, watch: Watch::default(),
     };
     b.count_stored();
@@ -1880,7 +2094,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // P0: the diagram controller runs as its own task. Its presence, actions and audit records come back here.
     let (dg_out_tx, mut dg_out_rx) = mpsc::unbounded_channel::<Out>();
-    let dg = diagram::spawn(diagram::Config::from_env(), dg_out_tx);
+    let dg = diagram::spawn(diagram::Config::from_env(drawing_models(&b.chains)), dg_out_tx);
+    b.drawing = Some(dg.tx.clone());
 
     /// Runs each model job Look asked for: a warmed session, the answer streamed back as events.
     fn spawn_jobs(b: &mut Brains, ev_tx: &mpsc::UnboundedSender<Ev>) {
@@ -1895,14 +2110,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         });
         // Region "hands": the model turns of tasks.
         for job in b.hands.take_jobs() {
-            let strong = b.hands.near_strong() || job.tier == Tier::Strong;
+            let once = b.once_pools(&job.id).map(|(fast, strong)| if job.tier == Tier::Strong { strong.clone() } else { fast.clone() });
+            let strong = once.is_none() && (b.hands.near_strong() || job.tier == Tier::Strong);
             if strong && b.strong.is_none() {
                 eprintln!("robind: hands strong model {} starting", b.strong_model);
                 b.strong = Some(Pool::with_options(b.hands_brain.clone(), &b.strong_model, hands::SYSTEM, 1, now_ms(), "medium", hands::WARM));
             }
-            let pool = match (job.tier, &b.strong) {
-                (Tier::Strong, Some(p)) => p.clone(),
-                (_, p) => {
+            let pool = match (once, job.tier, &b.strong) {
+                (Some(p), ..) => p,
+                (_, Tier::Strong, Some(p)) => p.clone(),
+                (_, _, p) => {
                     // The next steps may need it: warm by then.
                     if let Some(p) = p.as_ref().filter(|_| strong) {
                         p.wake(now_ms());
@@ -1928,7 +2145,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         // End of region "hands".
         for job in b.look.take_jobs() {
-            let (pool, tx) = (b.pool.clone(), ev_tx.clone());
+            let pool = b.once_pools(&job.id).map_or(&b.pool, |p| &p.0).clone();
+            let tx = ev_tx.clone();
             let key = (job.id.clone(), job.attempt);
             let h = tokio::task::spawn_local(async move {
                 let (id, n) = (job.id.clone(), job.attempt);
@@ -2139,9 +2357,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if matches!(c, diagram::DiagramCmd::Start { .. }) {
                         // Drawing from now: a request said while the account is checked is queued, not refused.
                         dg.active.store(true, std::sync::atomic::Ordering::SeqCst);
-                        let brain = Brain::current();
-                        brain.look();
-                        let _ = dg.tx.send(DgIn::Ais { claude: robind::brain::find_claude(), codex: brain.codex() });
+                        b.look_for_ais(now_ms());
+                        let _ = dg.tx.send(DgIn::Models(drawing_models(&b.chains)));
                     }
                     let _ = dg.tx.send(DgIn::Cmd(c));
                 }
@@ -2430,6 +2647,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if b.pool.idle_deadline().is_none() {
                         eprintln!("robind: look model waking up");
                     }
+                    b.look_for_ais(now_ms());
                     b.pool.wake(now_ms());
                     b.fast.wake(now_ms());
                     // P4: the connector tools, listed once (this starts the servers; idle ones stop after 10 minutes).
@@ -2443,26 +2661,40 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 Out::Look(h) => {
+                    let mut subject = None;
                     // P6: what was dropped goes with the next confirmed question.
                     if let look::Hook::Ask { question: Some(q), is_final: true, .. } = &h {
                         let sj = b.inbox.take(now_ms());
-                        b.look.set_subject(sj);
+                        b.look.set_subject(sj.clone());
                         let hc = b.history_context(q, &mut queue);
                         b.look.set_history(hc);
+                        subject = Some(sj);
                     }
-                    queue.extend(b.look.on_hook(now_ms(), &h))
+                    let mut outs = b.look.on_hook(now_ms(), &h);
+                    if let (Some(sj), look::Hook::Ask { utt, question, .. }) = (subject, h) {
+                        // The end of the speech is long ago when it is asked again: no time is measured from it.
+                        let what = Out::Look(look::Hook::Ask { utt, question, is_final: true, speech_end: None });
+                        // Empty where Robin does not look: then no model is asked.
+                        let id = b.look.asking().unwrap_or_default().to_string();
+                        queue.extend(b.remember(now_ms(), Role::Answers, id, Some((what, sj))));
+                        // The guess of this question may have failed before its last word.
+                        outs = b.model_failed(now_ms(), None, outs);
+                    }
+                    queue.extend(outs)
                 }
                 Out::Hands(h) => {
                     // P6: what was dropped goes only with a task the user started here by voice or by typing, never with
                     // a phone task or an accepted suggestion (and it stays for the next request made here).
-                    let sj = if h.by_voice() { b.inbox.take(now_ms()) } else { None };
-                    hands_hook(b, &h, sj, &mut queue);
+                    let here = h.by_voice();
+                    let sj = if here { b.inbox.take(now_ms()) } else { None };
+                    hands_hook(b, &h, sj, here, &mut queue);
                 }
             }
         }
     }
 
-    fn hands_hook(b: &mut Brains, h: &hands::Hook, subject: Option<Subject>, queue: &mut std::collections::VecDeque<Out>) {
+    /// `here`: the user started the task on this Mac, so a card about its model can ask them.
+    fn hands_hook(b: &mut Brains, h: &hands::Hook, subject: Option<Subject>, here: bool, queue: &mut std::collections::VecDeque<Out>) {
         eprintln!("robind: hands {}", match h {
             hands::Hook::Start { goal, .. } => format!("start words={}", goal.split_whitespace().count()),
             hands::Hook::Answer { text, .. } => format!("answer words={}", text.split_whitespace().count()),
@@ -2470,7 +2702,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             other => format!("{other:?}").to_lowercase(),
         });
         if let hands::Hook::Start { goal, .. } = h {
+            b.look_for_ais(now_ms());
             b.hands.set_subject(subject);
+            let id = if here { b.hands.next_task_id() } else { String::new() };
+            queue.extend(b.remember(now_ms(), Role::Hands, id, None));
             // G2: the people and chats whose names the goal mentions, for the planner.
             let people = b.contacts.as_ref().map(|c| c.lookup(goal)).unwrap_or_default();
             eprintln!("robind: contacts matched={}", people.len());
@@ -2481,9 +2716,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         queue.extend(b.hands.on_hook(now_ms(), h));
     }
 
+    /// The last task once more, when none runs.
+    fn task_again(b: &mut Brains, queue: &mut std::collections::VecDeque<Out>) {
+        if let Some((h, subject)) = b.hands.again() {
+            hands_hook(b, &h, subject, true, queue);
+        }
+        // For that task only.
+        b.once = None;
+    }
+
     /// `task_state` for the app, when a task changed.
     fn task_states(b: &mut Brains) -> Vec<Out> {
-        b.hands.set_models(model_name(&b.fast.active().1), model_name(&b.hands_brain.active(&b.strong_model).1));
+        let (fast, strong) = match b.task.as_ref().and_then(|t| t.once.as_ref()) {
+            Some((fast, strong)) => (fast.active(), strong.active()),
+            None => (b.fast.active(), b.hands_brain.active(&b.strong_model)),
+        };
+        b.hands.set_models(model_name(&fast.1), model_name(&strong.1));
         b.hands.take_states(now_ms()).into_iter().map(|s| Out::Send(Outgoing::TaskState(Box::new(s)))).collect()
     }
 
@@ -2499,8 +2747,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     /// Model-backed records name the backend and model in use (never content).
     fn stamp_backend(v: serde_json::Value, b: &Brains) -> serde_json::Value {
         let asked = match v["kind"].as_str() {
-            Some("look") => b.pool.model(),
-            Some("task") => return stamp(v, b.fast.active()),
+            Some("look") => {
+                let id = b.question.as_ref().map_or("", |q| &q.id);
+                return stamp(v, b.once_pools(id).map_or(&b.pool, |p| &p.0).active());
+            }
+            Some("task") => {
+                let pool = b.once_pools(v["id"].as_str().unwrap_or("")).map_or(&b.fast, |p| &p.0);
+                return stamp(v, pool.active());
+            }
             Some("ambient") => ambient_model("ROBIN_AMBIENT_ANSWER", "sonnet"),
             Some("monitor") => monitor_model(),
             Some("notify") => b.notify_model.clone(),
@@ -2601,6 +2855,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let outs = b.set_front(now_ms(), &name);
             flush(outs, &client, &mut audit, &mut b, &dg);
         }
+        // Before a new task's first job: that one is on the new model already.
+        b.new_task_models(now_ms());
         spawn_jobs(&mut b, &ev_tx);
         let states = task_states(&mut b);
         if !states.is_empty() {
@@ -2757,6 +3013,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             eprintln!("robind: connection {} replaced by {id}", old.id);
                             old.kill();
                             let mut outs = engine.on_disconnect(now_ms());
+                            b.model_card = None;
                             outs.extend(b.look.on_disconnect(now_ms()));
                             outs.extend(b.hands.on_disconnect(now_ms()));
                             let r = b.teach.on_disconnect(now_ms());
@@ -2801,6 +3058,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             hear(now_ms(), held, &mut engine, &client, &mut audit, &mut b, &dg);
                             let _ = dg.tx.send(DgIn::Reset);
                             let mut outs = engine.on_disconnect(now_ms());
+                            b.model_card = None;
                             outs.extend(b.look.on_disconnect(now_ms()));
                             outs.extend(b.hands.on_disconnect(now_ms()));
                             let r = b.teach.on_disconnect(now_ms());
@@ -2820,12 +3078,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Ev::LookDone(id, n, res) => {
                         eprintln!("robind: look {id}.{n} model {}", if res.is_ok() { "ok" } else { "failed" });
                         let outs = b.look.on_model_done(now_ms(), &id, n, res);
+                        let outs = b.model_failed(now_ms(), None, outs);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                     // Region "hands".
                     Ev::HandsDone(id, n, res) => {
                         eprintln!("robind: hands {id}.{n} model {}", if res.is_ok() { "ok" } else { "failed" });
+                        let code = res.as_ref().err().cloned();
                         let outs = b.hands.on_model_done(now_ms(), &id, n, res);
+                        let outs = b.model_failed(now_ms(), code.as_deref(), outs);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                     Ev::ToolDone(id, res) => {
@@ -3191,9 +3452,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     TaskDo::GoOn => vec![Out::Hands(hands::Hook::Resume)],
                                     TaskDo::Again => {
                                         let mut queue = std::collections::VecDeque::new();
-                                        if let Some((h, subject)) = b.hands.again() {
-                                            hands_hook(&mut b, &h, subject, &mut queue);
-                                        }
+                                        task_again(&mut b, &mut queue);
                                         queue.into()
                                     }
                                     TaskDo::Unknown => vec![],
@@ -3270,6 +3529,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                             outs.push(Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: !done }));
                                         }
                                         outs
+                                    }
+                                    _ if b.model_card.as_ref().is_some_and(|c| c.id == id) => {
+                                        let (outs, again) = b.on_model_card(now, ok, option);
+                                        let mut queue = std::collections::VecDeque::from(outs);
+                                        if again {
+                                            task_again(&mut b, &mut queue);
+                                        }
+                                        queue.into()
                                     }
                                     _ if b.jobs.owns(&id) => {
                                         let r = b.jobs.on_choice(now, &id, ok, option);
@@ -3432,6 +3699,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let _ = c.flush(now_ms(), true);
     }
     let mut outs = engine.on_shutdown(now_ms());
+    b.model_card = None;
     outs.extend(b.look.on_disconnect(now_ms()));
     outs.extend(b.hands.on_disconnect(now_ms()));
     let r = b.teach.on_disconnect(now_ms());

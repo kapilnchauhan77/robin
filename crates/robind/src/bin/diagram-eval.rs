@@ -117,8 +117,8 @@ async fn main() {
         total += 1;
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut s = match &codex {
-            Some(c) => Session::spawn_codex(ci as u64, c.clone(), tx),
-            None => Session::spawn(ci as u64, &claude, &model, &cwd, tx).expect("spawn claude"),
+            Some(c) => Session::spawn_codex(ci as u64, c.clone(), "", "low", tx),
+            None => Session::spawn(ci as u64, &claude, &model, "low", &cwd, tx).expect("spawn claude"),
         };
         s.initialize().await.unwrap();
         // The account answer comes first; nothing is billed before it.

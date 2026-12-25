@@ -1,0 +1,27 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- providers::tests
+# defect: crates/robind/src/providers.rs:191 edit: the window says that the picked model runs while a variable renamed it
+# exit: 101
+# digest: d964f478c1f4bdc1
+FAIL  model-order. a planted defect made the check fail at crates/robind/src/providers.rs:191: edit: the window says that the picked model runs while a variable renamed it (exit 101)
+running 13 tests
+.... 4/13
+providers::tests::a_name_from_the_environment_that_replaced_a_pick_is_shown_as_set_there --- FAILED
+........
+failures:
+
+---- providers::tests::a_name_from_the_environment_that_replaced_a_pick_is_shown_as_set_there stdout ----
+
+thread 'providers::tests::a_name_from_the_environment_that_replaced_a_pick_is_shown_as_set_there' (96207981) panicked at crates/robind/src/providers.rs:515:13:
+assertion `left == right` failed: model_hands claude/opus
+  left: ("claude/opus", File, "claude/haiku")
+ right: ("claude/haiku", Env, "claude/haiku")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    providers::tests::a_name_from_the_environment_that_replaced_a_pick_is_shown_as_set_there
+
+test result: FAILED. 12 passed; 1 failed; 0 ignored; 0 measured; 1041 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p robind --lib`

@@ -1,0 +1,26 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --test smoke -- a_picked_model a_running_task codex_runs_only
+# defect: crates/robind/src/main.rs:412 edit: a running task changes its model
+# exit: 101
+# digest: fb0ce23eae53e9bd
+FAIL  live-models. a planted defect made the check fail at crates/robind/src/main.rs:412: edit: a running task changes its model (exit 101)
+running 3 tests
+a_running_task_keeps_its_model_and_the_next_task_has_the_new_one --- FAILED
+..
+failures:
+
+---- a_running_task_keeps_its_model_and_the_next_task_has_the_new_one stdout ----
+
+thread 'a_running_task_keeps_its_model_and_the_next_task_has_the_new_one' (90725242) panicked at crates/robind/tests/smoke.rs:1007:5:
+assertion `left == right` failed: picked, and not running yet
+  left: (String("claude/opus"), String("claude/opus"))
+ right: (String("claude/opus"), String("claude/haiku"))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    a_running_task_keeps_its_model_and_the_next_task_has_the_new_one
+
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 23 filtered out; finished in 1.27s
+
+error: test failed, to rerun pass `-p robind --test smoke`

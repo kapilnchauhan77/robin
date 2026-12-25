@@ -711,9 +711,10 @@ final class ChoiceCard: CardWithButtons {
     }
 
     /// A card with keys or an answer field, or a click-only one that follows a request: a lesson's (`l`), forget a
-    /// contact (`cf`) or a topic (`tf`), pick a project or document (`ex.c`), cancel or start a job (`jb.c`, `jb.o`).
+    /// contact (`cf`) or a topic (`tf`), pick a project or document (`ex.c`), cancel or start a job (`jb.c`, `jb.o`), a
+    /// model that failed (`mc`).
     nonisolated static func askedFor(_ id: String, keys: Bool, input: Bool) -> Bool {
-        keys || input || ["l", "cf", "tf", "ex.c", "jb.c", "jb.o"].contains { id.hasPrefix($0) }
+        keys || input || ["l", "cf", "tf", "ex.c", "jb.c", "jb.o", "mc"].contains { id.hasPrefix($0) }
     }
 
     private func installKeys() {

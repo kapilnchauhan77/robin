@@ -222,7 +222,7 @@ struct Tests {
 
     static func askedForCards() {
         check(ChoiceCard.askedFor("l4.q2", keys: false, input: true), "a lesson's question")
-        for id in ["l4.h2", "cf12", "tf3", "ex.c1", "jb.c2", "jb.o3"] { check(ChoiceCard.askedFor(id, keys: false, input: false), "\(id) was asked for") }
+        for id in ["l4.h2", "cf12", "tf3", "ex.c1", "jb.c2", "jb.o3", "mc4"] { check(ChoiceCard.askedFor(id, keys: false, input: false), "\(id) was asked for") }
         for id in ["p1", "n1", "amb1", "mon1", "gd1", "ag1"] { check(!ChoiceCard.askedFor(id, keys: false, input: false), "\(id) came unasked") }
     }
 

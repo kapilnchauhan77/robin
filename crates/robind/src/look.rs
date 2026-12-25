@@ -45,6 +45,10 @@ pub const ERR_CLAUDE_LIMIT: &str = "Claude's usage limit is reached. Try again l
 pub const ERR_CODEX_LIMIT: &str = "Codex's usage limit is reached. Try again later.";
 pub const ERR_CLAUDE_SIGNED_OUT: &str = "Claude Code is signed out. Sign in to Claude Code, then try again.";
 pub const ERR_CODEX_SIGNED_OUT: &str = "Codex is signed out. Sign in to Codex, then try again.";
+pub const ERR_CLAUDE_NO_MODEL: &str = "Claude doesn\u{2019}t know that model.";
+pub const ERR_CODEX_NO_MODEL: &str = "Codex doesn\u{2019}t know that model.";
+pub const ERR_CODEX_MISSING: &str = "Codex isn\u{2019}t installed.";
+pub const ERR_NO_PROVIDER: &str = "Robin can\u{2019}t use that model.";
 pub const ERR_OFFLINE: &str = "I can't reach the model. Check your internet connection, then try again.";
 
 /// The card for a model error that asking again now does not fix (codes from brain.rs and codex.rs). `None` for the
@@ -57,6 +61,10 @@ pub fn model_down(code: &str) -> Option<&'static str> {
         "claude_signed_out" => Some(ERR_CLAUDE_SIGNED_OUT),
         "codex_signed_out" => Some(ERR_CODEX_SIGNED_OUT),
         "claude_offline" | "codex_offline" => Some(ERR_OFFLINE),
+        "claude_no_model" => Some(ERR_CLAUDE_NO_MODEL),
+        "codex_no_model" => Some(ERR_CODEX_NO_MODEL),
+        "codex_missing" => Some(ERR_CODEX_MISSING),
+        "no_provider" => Some(ERR_NO_PROVIDER),
         _ => None,
     }
 }
@@ -64,8 +72,8 @@ pub fn model_down(code: &str) -> Option<&'static str> {
 /// What Settings can mend about the end of a task with this card ([`model_down`]).
 pub fn fix_of(card: &str) -> Option<crate::ipc::TaskFix> {
     match card {
-        ERR_NO_CLAUDE | ERR_CLAUDE_SIGNED_OUT | ERR_CODEX_SIGNED_OUT => Some(crate::ipc::TaskFix::SignIn),
-        ERR_CLAUDE_LIMIT | ERR_CODEX_LIMIT => Some(crate::ipc::TaskFix::Provider),
+        ERR_NO_CLAUDE | ERR_CLAUDE_SIGNED_OUT | ERR_CODEX_SIGNED_OUT | ERR_CODEX_MISSING => Some(crate::ipc::TaskFix::SignIn),
+        ERR_CLAUDE_LIMIT | ERR_CODEX_LIMIT | ERR_CLAUDE_NO_MODEL | ERR_CODEX_NO_MODEL | ERR_NO_PROVIDER => Some(crate::ipc::TaskFix::Provider),
         _ => None,
     }
 }
@@ -1364,6 +1372,11 @@ impl Look {
 
     pub fn take_answered(&mut self) -> bool {
         std::mem::take(&mut self.answered)
+    }
+
+    /// The id of the question that is being answered.
+    pub fn asking(&self) -> Option<&str> {
+        self.reqs.iter().find(|r| r.confirmed && !r.card_sent).map(|r| r.id.as_str())
     }
 
     pub fn busy(&self) -> bool {

@@ -1,0 +1,26 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --test smoke -- a_question_goes_to_claude a_task_for_a_missing_codex a_task_on_a_model_that_is_gone an_answer_after_a_fallback
+# defect: crates/robind/src/look.rs:63 edit: a task asks a model that is gone again and again
+# exit: 101
+# digest: 8361d60305e3dada
+FAIL  failed-model-card. a planted defect made the check fail at crates/robind/src/look.rs:63: edit: a task asks a model that is gone again and again (exit 101)
+running 4 tests
+...test a_task_on_a_model_that_is_gone_ends_at_once_and_goes_on_with_the_model_the_user_picks has been running for over 60 seconds
+ 3/4
+a_task_on_a_model_that_is_gone_ends_at_once_and_goes_on_with_the_model_the_user_picks --- FAILED
+
+failures:
+
+---- a_task_on_a_model_that_is_gone_ends_at_once_and_goes_on_with_the_model_the_user_picks stdout ----
+
+thread 'a_task_on_a_model_that_is_gone_ends_at_once_and_goes_on_with_the_model_the_user_picks' (96712259) panicked at crates/robind/tests/smoke.rs:970:5:
+never: a card with a button
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    a_task_on_a_model_that_is_gone_ends_at_once_and_goes_on_with_the_model_the_user_picks
+
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 26 filtered out; finished in 61.16s
+
+error: test failed, to rerun pass `-p robind --test smoke`

@@ -1,18 +1,40 @@
-FAIL  brain-fallback. a defect seeded by hand made the check fail (exit 101)
-Defect seeded by hand: Session::turn never falls back on a failed first turn (crates/robind/src/brain.rs).
-$ cargo test -q -p robind --lib -- brain::tests
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- brain::tests
+# defect: crates/robind/src/brain.rs:639 edit: an answer that began is asked again on another model
+# exit: 101
+# digest: 8d83ae3ca85c8516
+FAIL  brain-fallback. a planted defect made the check fail at crates/robind/src/brain.rs:639: edit: an answer that began is asked again on another model (exit 101)
+running 31 tests
+robind: brain codex unavailable (codex_down), using claude
+....robind: brain codex unavailable (codex_down), using claude
+. 5/31
+brain::tests::a_turn_is_not_asked_again_once_the_person_saw_text --- FAILED
+robind: brain codex unavailable (codex_timeout), using claude
+..robind: model warm-up failed (model_timeout)
+.robind: brain codex unavailable (codex_signed_out), using claude
+...robind: brain codex unavailable (codex_signed_out), using claude
+...i......robind: brain claude unavailable (codex_down), using codex
+robind: brain claude back
+.robind: brain codex unavailable (codex_down), using claude
+...robind: brain claude unavailable (codex_down), using codex
+robind: brain claude back
+.robind: brain codex unavailable (codex_signed_out), using claude
+robind: brain codex unavailable (codex_down), using claude
+....
+failures:
+
+---- brain::tests::a_turn_is_not_asked_again_once_the_person_saw_text stdout ----
+
+thread 'brain::tests::a_turn_is_not_asked_again_once_the_person_saw_text' (91311160) panicked at crates/robind/src/brain.rs:1218:9:
+assertion `left == right` failed
+  left: ("codex_down", ["ha", "ha"])
+ right: ("codex_down", ["ha"])
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
-
----- brain::tests::a_failed_first_codex_turn_is_asked_again_on_claude_but_a_later_one_is_not stdout ----
-
-thread 'brain::tests::a_failed_first_codex_turn_is_asked_again_on_claude_but_a_later_one_is_not' (1265022) panicked at crates/robind/src/brain.rs:614:22:
-called `Result::unwrap()` on an `Err` value: "codex_down"
 
 
 failures:
-    brain::tests::a_failed_first_codex_turn_is_asked_again_on_claude_but_a_later_one_is_not
-    brain::tests::a_refused_request_is_asked_once_more_on_a_fresh_codex_thread
+    brain::tests::a_turn_is_not_asked_again_once_the_person_saw_text
 
-test result: FAILED. 5 passed; 2 failed; 0 ignored; 0 measured; 359 filtered out; finished in 0.00s
+test result: FAILED. 29 passed; 1 failed; 1 ignored; 0 measured; 1018 filtered out; finished in 4.07s
 
 error: test failed, to rerun pass `-p robind --lib`

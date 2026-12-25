@@ -460,7 +460,7 @@ impl Jobs {
     /// A card the user asked for is on screen and unanswered: one of the jobs' cards or one of `others` ("Forget X?",
     /// "Which project?"). No unasked card replaces it. Read from the screen, as an id kept for a card that the app never
     /// answered would hold every unasked card back.
-    pub fn asked_card_up(&self, screen: &Screen, now: f64, others: [Option<&str>; 2]) -> bool {
+    pub fn asked_card_up<const N: usize>(&self, screen: &Screen, now: f64, others: [Option<&str>; N]) -> bool {
         screen.waiting(now).is_some_and(|id| self.owns(id) || others.contains(&Some(id)))
     }
 

@@ -1,0 +1,74 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- diagram::tests::the_next_drawing diagram::tests::a_drawing_picked diagram::tests::a_picked_drawing diagram::tests::codex_refusing diagram::tests::a_drawing_on_codex_alone diagram::tests::a_drawing_that_only_codex diagram::tests::a_slow_turn_is_given_up
+# defect: crates/robind/src/diagram/mod.rs:1564 edit: a slow turn is given up early though no other AI can draw
+# exit: 101
+# digest: 391a44749ad8ccf9
+FAIL  drawing-models. a planted defect made the check fail at crates/robind/src/diagram/mod.rs:1564: edit: a slow turn is given up early though no other AI can draw (exit 101)
+running 7 tests
+robind: spare diagram session 1 ready in 3 ms
+robind: board http://127.0.0.1:65231/d51938e89598068faa72de0852ea8a60/
+robind: codex error: Limit
+robind: board http://127.0.0.1:65233/43d220c5ab03618bf9c254cc1bf7eacf/
+robind: board http://127.0.0.1:65230/ddc2b01882e738de6922248f6ce3ecbe/
+robind: board http://127.0.0.1:65232/b5d20e5a369268cb6c1f83e53da74c73/
+.robind: board http://127.0.0.1:65234/c4b7f1fdabf95c105886c44427af167b/
+robind: diagram session 1 ready in 2 ms
+robind: diagram session 1 ready in 2 ms
+robind: diagram session 1 ready in 1 ms
+robind: codex app-server stopped, restarting in 40 ms
+robind: codex error: Limit
+robind: diagram waits 40 ms for codex (codex_down)
+robind: diagram turn s1#1 ops=0 changed=0 first_op=null drawn=null
+robind: board http://127.0.0.1:65230/6603066e0f78e2fa0ff45e828435a9e1/
+robind: board http://127.0.0.1:65235/b1b50f03719838fbbeac740ab011e9b2/
+robind: claude error: Limit
+. 2/7
+diagram::tests::a_slow_turn_is_given_up_early_only_when_another_ai_can_draw_instead --- FAILED
+robind: board http://127.0.0.1:65236/9f510af4b27baf603247901b49b53638/
+robind: codex error: Limit
+robind: spare diagram session 1 ready in 2 ms
+robind: spare diagram session 1 ready in 2 ms
+robind: diagram session 1 was a spare, ready=true age=0 s
+robind: board http://127.0.0.1:65237/a7d6fedb6e936c0469ed0dec8e29e1de/
+robind: spare diagram session 2 ready in 1 ms
+robind: diagram session 2 was a spare, ready=true age=0 s
+robind: board http://127.0.0.1:65237/4e7308129d95330a920eee46d28659ad/
+robind: board http://127.0.0.1:65239/b6815fffac40cde5c5b3660739ce54ab/
+robind: board http://127.0.0.1:65238/4c2fd4cceca3f409755dac61a5941769/
+robind: claude error: Limit
+..robind: diagram session 2 ready in 1 ms
+robind: diagram session 2 ready in 3 ms
+robind: diagram turn s2#1 ops=0 changed=0 first_op=null drawn=null
+.robind: spare diagram session 1 ready in 1 ms
+robind: board http://127.0.0.1:65241/e4c73f3791f07b5a8d7f3965105a76d1/
+robind: diagram session 2 ready in 1 ms
+robind: spare diagram session 1 ready in 1 ms
+robind: diagram session 1 was a spare, ready=true age=0 s
+robind: board http://127.0.0.1:65242/37e58cb9d89e1f30ad7b3a43046d0519/
+robind: codex error: Limit
+robind: diagram turn s1#1 ops=0 changed=0 first_op=null drawn=null
+robind: diagram session 2 ready in 1 ms
+robind: spare diagram session 1 ready in 2 ms
+robind: diagram session 1 was a spare, ready=true age=0 s
+robind: board http://127.0.0.1:65244/6990816101e6638f602b1a779a9926a1/
+robind: codex error: SignIn
+robind: diagram turn s1#1 ops=0 changed=0 first_op=null drawn=null
+robind: diagram session 2 ready in 1 ms
+.
+failures:
+
+---- diagram::tests::a_slow_turn_is_given_up_early_only_when_another_ai_can_draw_instead stdout ----
+
+thread 'diagram::tests::a_slow_turn_is_given_up_early_only_when_another_ai_can_draw_instead' (96400173) panicked at crates/robind/src/diagram/mod.rs:3622:13:
+assertion `left == right` failed: [("codex", "sol")] Ok(Some((1, Exited)))
+  left: false
+ right: true
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    diagram::tests::a_slow_turn_is_given_up_early_only_when_another_ai_can_draw_instead
+
+test result: FAILED. 6 passed; 1 failed; 0 ignored; 0 measured; 1047 filtered out; finished in 1.16s
+
+error: test failed, to rerun pass `-p robind --lib`

@@ -1,0 +1,588 @@
+//! Which model each role asks (docs/BRAINS.md, "Which model answers"), the rows of the model picker, the words that pick
+//! one by voice, and what the user is told when a model fails. Codex and Claude, the two signed-in AIs.
+
+use crate::brain::{find_claude, Step};
+use crate::codex::{find_codex, DEFAULT_MODEL};
+use crate::look;
+use crate::settings::{split_model, Ai, AiStatus, Choice, Effort, ModelState, ProviderCode, Role, Settings, Source, Val, Why, OWN_ADDRESS};
+
+/// What robind knows of the two signed-in AIs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct States {
+    pub codex: AiStatus,
+    pub claude: AiStatus,
+}
+
+impl States {
+    /// Which of the two programs are on this Mac. That is all a chain depends on, so a sign-in costs no warm session.
+    pub fn found() -> States {
+        let of = |there: bool| if there { AiStatus::Ready } else { AiStatus::NotInstalled };
+        States { codex: of(find_codex().is_some()), claude: of(find_claude().is_some()) }
+    }
+
+    fn of(&self, ai: Ai) -> AiStatus {
+        match ai {
+            Ai::Codex => self.codex,
+            Ai::Claude => self.claude,
+        }
+    }
+}
+
+/// Which model of a task: the first one, or the one that takes over when it gets hard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tier {
+    Fast,
+    Strong,
+}
+
+/// The models `role` asks, first to last: the environment, then the pick in the file, then `brain` (never for tasks),
+/// then Automatic. For tasks these are the ones a task starts with.
+pub fn chain(role: Role, s: &Settings, ready: &States) -> Vec<Step> {
+    steps(role, Tier::Fast, s, ready)
+}
+
+/// The models that take over when a task gets hard. A model the user picked stays.
+pub fn strong(s: &Settings, ready: &States) -> Vec<Step> {
+    steps(Role::Hands, Tier::Strong, s, ready)
+}
+
+/// The models of one request: the first ones, and those that take over when a task gets hard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Once {
+    pub first: Vec<Step>,
+    pub strong: Vec<Step>,
+}
+
+/// One signed-in AI on its usual models for `role`, for "Use Claude this time" (`Pool::once`): the user's click, so no
+/// other AI is asked after it.
+pub fn this_time(ai: Ai, role: Role, s: &Settings) -> Once {
+    Once { first: vec![usual(ai, role, Tier::Fast, s)], strong: vec![usual(ai, role, Tier::Strong, s)] }
+}
+
+/// The model the user picked on a card (`provider/model`), alone.
+pub fn picked(value: &str, s: &Settings) -> Option<Once> {
+    let (provider, model) = split_model(value)?;
+    let steps = vec![step(provider, model, s)];
+    Some(Once { first: steps.clone(), strong: steps })
+}
+
+/// The models to offer when the one of `role` cannot be used: name and value. At most as many as a card has buttons.
+pub fn instead(role: Role, s: &Settings, ready: &States) -> Vec<(String, String)> {
+    const BUTTONS: usize = 4;
+    let failed = pick(role, s).value.as_deref();
+    let good = choices(s, ready).into_iter().filter(|c| c.ready && c.roles.contains(&role) && c.value.as_deref() != failed);
+    good.filter_map(|c| Some((c.name, c.value?))).take(BUTTONS).collect()
+}
+
+/// The models of every role with these settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chains {
+    /// The two tiers of a task.
+    pub hands: Vec<Step>,
+    pub strong: Vec<Step>,
+    pub answers: Vec<Step>,
+    /// Lessons, ambient help, notifications and the monitor: the AI of the answers. Without a pick each asks for a Claude
+    /// model of its own, and `effort` leaves them alone, because their time limits are short.
+    pub background: Vec<Step>,
+    pub drawing: Vec<Step>,
+}
+
+impl Chains {
+    pub fn of(s: &Settings, ready: &States) -> Chains {
+        let mut own = s.clone();
+        own.named.look = None;
+        own.effort.value = Effort::Auto;
+        Chains {
+            hands: chain(Role::Hands, s, ready),
+            strong: strong(s, ready),
+            answers: chain(Role::Answers, s, ready),
+            background: chain(Role::Answers, &own, ready),
+            drawing: chain(Role::Drawing, s, ready),
+        }
+    }
+
+    /// Some role asks Codex: its app-server has to run.
+    pub fn ask_codex(&self) -> bool {
+        [&self.hands, &self.strong, &self.answers, &self.background, &self.drawing].into_iter().flatten().any(|s| s.backend == Ai::Codex.name())
+    }
+}
+
+fn pick(role: Role, s: &Settings) -> &Val<Option<String>> {
+    match role {
+        Role::Hands => &s.model_hands,
+        Role::Answers => &s.model_answers,
+        Role::Drawing => &s.model_drawing,
+    }
+}
+
+/// The name an environment variable gives the model of `ai` for this role.
+fn named(ai: Ai, role: Role, tier: Tier, s: &Settings) -> Option<&String> {
+    let n = &s.named;
+    match (ai, role, tier) {
+        (Ai::Codex, ..) => n.codex.as_ref(),
+        (Ai::Claude, Role::Hands, Tier::Fast) => n.fast.as_ref(),
+        (Ai::Claude, Role::Hands, Tier::Strong) => n.strong.as_ref(),
+        (Ai::Claude, Role::Answers, _) => n.look.as_ref(),
+        (Ai::Claude, Role::Drawing, _) => n.drawing.as_ref(),
+    }
+}
+
+fn step(backend: &str, model: &str, s: &Settings) -> Step {
+    let effort = match s.effort.value {
+        // The caller's own: low, and medium for the strong model of a task.
+        Effort::Auto => "",
+        Effort::Low => "low",
+        Effort::Medium => "medium",
+        Effort::High => "high",
+    };
+    Step::new(backend, model, effort)
+}
+
+/// The model `ai` runs for a role when the user picked none.
+fn usual(ai: Ai, role: Role, tier: Tier, s: &Settings) -> Step {
+    let default = match (ai, role, tier) {
+        (Ai::Codex, ..) => DEFAULT_MODEL,
+        (Ai::Claude, Role::Hands, Tier::Strong) => "sonnet",
+        // Lessons, ambient help and the monitor each ask for a Claude model of their own.
+        (Ai::Claude, Role::Answers, _) => "",
+        (Ai::Claude, ..) => "haiku",
+    };
+    step(ai.name(), named(ai, role, tier, s).map_or(default, String::as_str), s)
+}
+
+fn steps(role: Role, tier: Tier, s: &Settings, ready: &States) -> Vec<Step> {
+    let usual = |ai: Ai| usual(ai, role, tier, s);
+    if let Some((provider, model)) = pick(role, s).value.as_deref().and_then(split_model) {
+        let ai = ai_of(provider);
+        let mut v = vec![match ai {
+            Some(ai) => step(provider, named(ai, role, tier, s).map_or(model, String::as_str), s),
+            None => step(provider, model, s),
+        }];
+        // Only to an AI the user signed in to, and never from an address or a Mac of the user's own.
+        if s.model_fallback.value && !OWN_ADDRESS.contains(&provider) {
+            let mut others = automatic(role, s, ready);
+            others.extend([Ai::Codex, Ai::Claude].into_iter().filter(|a| !others.contains(a)).collect::<Vec<_>>());
+            v.extend(others.into_iter().filter(|a| Some(*a) != ai).map(usual));
+        }
+        return v;
+    }
+    automatic(role, s, ready).into_iter().map(usual).collect()
+}
+
+fn ai_of(provider: &str) -> Option<Ai> {
+    [Ai::Codex, Ai::Claude].into_iter().find(|a| a.name() == provider)
+}
+
+/// The AIs of a role without a pick, first to last.
+fn automatic(role: Role, s: &Settings, ready: &States) -> Vec<Ai> {
+    // Claude alone, where `brain` says so: nothing goes to Codex then unless a variable or a pick says it.
+    let others = if s.brain.value == Ai::Claude { vec![Ai::Claude] } else { vec![Ai::Codex, Ai::Claude] };
+    match (role, s.named.hands) {
+        (Role::Hands, Some(Ai::Codex)) => vec![Ai::Codex, Ai::Claude],
+        (Role::Hands, _) if s.brain.value == Ai::Codex && ready.claude != AiStatus::NotInstalled => vec![Ai::Claude, Ai::Codex],
+        _ => others,
+    }
+}
+
+/// A role's pick for the settings window. `active` is the model that runs: when the environment chose it, or its name
+/// inside the picked AI, it is the value.
+pub fn state(role: Role, s: &Settings, active: Option<String>) -> ModelState {
+    let mut m = ModelState::new(pick(role, s), active);
+    if m.value.as_deref().and_then(split_model).and_then(|(p, _)| ai_of(p)).is_some_and(|ai| named(ai, role, Tier::Fast, s).is_some()) {
+        m.source = Source::Env;
+    }
+    if m.source == Source::Env {
+        m.value = m.active.clone();
+    }
+    m
+}
+
+/// The rows of the model picker.
+pub fn choices(s: &Settings, ready: &States) -> Vec<Choice> {
+    const ALL: [Role; 3] = [Role::Hands, Role::Answers, Role::Drawing];
+    let row = |ai: Ai, model: &str, name: &str, note: &str, roles: &[Role]| {
+        let state = ready.of(ai);
+        Choice {
+            value: Some(format!("{}/{model}", ai.name())),
+            name: name.into(),
+            note: note.into(),
+            group: title(ai).into(),
+            ready: state.usable(),
+            why: (!state.usable()).then_some(Why::Ai(state)),
+            roles: roles.into(),
+        }
+    };
+    let codex = s.named.codex.as_deref().unwrap_or(DEFAULT_MODEL);
+    let any = ready.codex.usable() || ready.claude.usable();
+    let rest = if s.brain.value == Ai::Claude { "Claude" } else { "Codex" };
+    let mut v = vec![
+        Choice {
+            value: None,
+            name: "Automatic".into(),
+            note: format!("Haiku, then Sonnet when a task gets hard. {rest} for the rest"),
+            group: String::new(),
+            ready: any,
+            why: (!any).then_some(Why::Ai(ready.claude)),
+            roles: ALL.into(),
+        },
+        row(Ai::Claude, "haiku", "Haiku", "Fastest", &ALL),
+        row(Ai::Claude, "sonnet", "Sonnet", "Better at long tasks", &ALL),
+        row(Ai::Claude, "opus", "Opus", "Best for hard tasks, slowest", &ALL[..2]),
+        row(Ai::Codex, codex, "Codex", "Uses your ChatGPT account", &ALL),
+    ];
+    // A model the user wrote into the file: the picker shows what is picked.
+    for role in ALL {
+        let Some(picked) = pick(role, s).value.as_deref() else { continue };
+        let Some((ai, model)) = split_model(picked).and_then(|(p, m)| Some((ai_of(p)?, m))) else { continue };
+        match v.iter_mut().find(|c| c.value.as_deref() == Some(picked)) {
+            Some(c) if !c.roles.contains(&role) => c.roles.push(role),
+            Some(_) => {}
+            None => v.push(row(ai, model, model, "", &[role])),
+        }
+    }
+    v
+}
+
+fn title(ai: Ai) -> &'static str {
+    match ai {
+        Ai::Codex => "Codex",
+        Ai::Claude => "Claude",
+    }
+}
+
+/// What a whole phrase about models asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Spoken {
+    /// "Use Sonnet", "use Haiku for tasks", "go back to automatic".
+    Use {
+        choice: Choice,
+        /// None: the user named no role.
+        role: Option<Role>,
+        /// "This time": the next request only, and nothing is saved.
+        once: bool,
+    },
+    /// "Which model are you using?"
+    Which,
+}
+
+/// `words` when the whole of it is about models, else None: "use Sonnet to write a poem" is an ordinary request. The
+/// caller looks at `choice.ready` and `choice.roles` before it uses one.
+pub fn spoken(words: &str, choices: &[Choice]) -> Option<Spoken> {
+    let clean: String = words.to_lowercase().chars().map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '/') { c } else { ' ' }).collect();
+    let mut t: Vec<&str> = clean.split_whitespace().map(|w| w.trim_matches('.')).filter(|w| !w.is_empty()).collect();
+    let starts = |t: &mut Vec<&str>, p: &str| {
+        let p: Vec<&str> = p.split(' ').collect();
+        let yes = t.starts_with(&p);
+        if yes {
+            t.drain(..p.len());
+        }
+        yes
+    };
+    let ends = |t: &mut Vec<&str>, p: &str| {
+        let p: Vec<&str> = p.split(' ').collect();
+        let yes = t.ends_with(&p);
+        if yes {
+            t.truncate(t.len() - p.len());
+        }
+        yes
+    };
+    for p in ["hey", "robin", "please"] {
+        starts(&mut t, p);
+    }
+    ends(&mut t, "please");
+    if ["which model are you using", "what model are you using", "which model are you on", "what model are you on"].contains(&t.join(" ").as_str()) {
+        return Some(Spoken::Which);
+    }
+    let _ = ["go back to", "switch back to", "switch to", "change to", "use"].iter().any(|p| starts(&mut t, p));
+    let (mut once, mut role) = (false, None);
+    // In either order: "use Sonnet for tasks this time".
+    for _ in 0..2 {
+        once |= ["just this time", "this time", "just once", "once"].iter().any(|p| ends(&mut t, p));
+        for (p, r) in [("for tasks", Role::Hands), ("for answers", Role::Answers), ("for questions", Role::Answers), ("for drawing", Role::Drawing), ("for drawings", Role::Drawing)] {
+            if role.is_none() && ends(&mut t, p) {
+                role = Some(r);
+            }
+        }
+    }
+    starts(&mut t, "the");
+    ends(&mut t, "model");
+    let name = t.join(" ");
+    let value = match name.as_str() {
+        "fast" | "fastest" => Some("claude/haiku"),
+        "smart" | "smartest" | "best" => Some("claude/opus"),
+        _ => None,
+    };
+    let is = |c: &&Choice| {
+        let model = c.value.as_deref().and_then(split_model).map(|(_, m)| m.to_lowercase());
+        value.map_or(c.name.to_lowercase() == name || model.as_ref() == Some(&name), |v| c.value.as_deref() == Some(v))
+    };
+    let choice = choices.iter().find(is)?.clone();
+    Some(Spoken::Use { choice, role, once })
+}
+
+/// What a card says when a model failed, and its button.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trouble {
+    pub code: ProviderCode,
+    pub say: String,
+    pub offer: Offer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offer {
+    /// "Use Claude this time": one request ([`this_time`]).
+    Use(Ai),
+    TryAgain,
+    PickModel,
+}
+
+impl Offer {
+    pub fn label(self) -> &'static str {
+        match self {
+            Offer::Use(Ai::Claude) => "Use Claude this time",
+            Offer::Use(Ai::Codex) => "Use Codex this time",
+            Offer::TryAgain => "Try again",
+            Offer::PickModel => "Pick a model",
+        }
+    }
+}
+
+/// The error code of a turn (docs/BRAINS.md) as words. None for one that says nothing the user can act on, and for a
+/// missing sign-in, which has its own card.
+pub fn trouble(code: &str, ready: &States) -> Option<Trouble> {
+    let fixed = |say: &str, code, offer| Some(Trouble { code, say: say.into(), offer });
+    if code == "no_provider" {
+        return fixed(look::ERR_NO_PROVIDER, ProviderCode::NoModel, Offer::PickModel);
+    }
+    let (name, what) = code.split_once('_')?;
+    let (ai, other) = match ai_of(name)? {
+        Ai::Codex => (Ai::Codex, Ai::Claude),
+        Ai::Claude => (Ai::Claude, Ai::Codex),
+    };
+    let instead = if ready.of(other).usable() { Offer::Use(other) } else { Offer::TryAgain };
+    let n = title(ai);
+    let (code, say, offer) = match what {
+        "limit" => (ProviderCode::Limit, format!("{n} is at its limit."), instead),
+        "busy" => (ProviderCode::Overloaded, format!("{n} is busy."), instead),
+        "offline" => (ProviderCode::Offline, format!("I can\u{2019}t reach {n}."), Offer::TryAgain),
+        "no_model" => return fixed(look::model_down(code)?, ProviderCode::NoModel, Offer::PickModel),
+        "missing" => return fixed(look::model_down(code)?, ProviderCode::NotRunning, instead),
+        _ => return None,
+    };
+    Some(Trouble { code, say, offer })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::parse;
+    use serde_json::{json, Value};
+
+    const READY: States = States { codex: AiStatus::Ready, claude: AiStatus::Ready };
+
+    fn read(file: Value, env: &[(&str, &str)]) -> Settings {
+        parse(&file.to_string(), &|k| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())).unwrap()
+    }
+
+    /// The chain as text: `claude/haiku codex/gpt-6.1-terra`.
+    fn names(steps: Vec<Step>) -> String {
+        steps.iter().map(|s| format!("{}/{}{}", s.backend, s.model, if s.effort.is_empty() { String::new() } else { format!("@{}", s.effort) })).collect::<Vec<_>>().join(" ")
+    }
+
+    fn all(s: &Settings, ready: &States) -> [String; 4] {
+        [names(chain(Role::Hands, s, ready)), names(strong(s, ready)), names(chain(Role::Answers, s, ready)), names(chain(Role::Drawing, s, ready))]
+    }
+
+    /// The table "Which model answers" of docs/BRAINS.md, row by row: tasks, their strong model, answers, drawing.
+    #[test]
+    fn the_first_setting_that_is_set_names_the_model_of_each_role() {
+        let picks = json!({"model_hands": "claude/opus", "model_answers": "claude/sonnet", "model_drawing": "claude/haiku", "brain": "codex"});
+        let mut claude_picks = picks.clone();
+        claude_picks["model_answers"] = json!("codex/sol");
+        claude_picks["model_drawing"] = json!("codex/sol");
+        let terra = |s: &str| s.replace("terra", "gpt-6.1-terra");
+        for (why, file, env, want) in [
+            // 1: the environment, over every key of the file
+            ("tasks on Codex", picks.clone(), vec![("ROBIN_HANDS_BRAIN", "codex")], ["codex/terra claude/haiku", "codex/terra claude/sonnet", "claude/sonnet", "claude/haiku"]),
+            ("tasks on Claude, both tiers named", picks.clone(), vec![("ROBIN_HANDS_BRAIN", "claude"), ("ROBIN_HANDS_FAST", "f"), ("ROBIN_HANDS_STRONG", "s")], ["claude/f codex/terra", "claude/s codex/terra", "claude/sonnet", "claude/haiku"]),
+            ("the rest on Codex", picks.clone(), vec![("ROBIN_BRAIN", "codex"), ("ROBIN_CODEX_MODEL", "sol")], ["claude/opus", "claude/opus", "codex/sol claude/", "codex/sol claude/haiku"]),
+            ("the rest on Claude", claude_picks, vec![("ROBIN_BRAIN", "claude"), ("ROBIN_LOOK_MODEL", "l")], ["claude/opus", "claude/opus", "claude/l", "claude/haiku"]),
+            // 2: the pick, alone
+            ("picks", picks.clone(), vec![], ["claude/opus", "claude/opus", "claude/sonnet", "claude/haiku"]),
+            ("picks on Codex", json!({"model_hands": "codex/a", "model_answers": "codex/b", "model_drawing": "codex/c", "brain": "claude"}), vec![], ["codex/a", "codex/a", "codex/b", "codex/c"]),
+            // 3: a file with only `brain` moves answers and drawing, never tasks
+            ("only brain claude", json!({"brain": "claude"}), vec![], ["claude/haiku", "claude/sonnet", "claude/", "claude/haiku"]),
+            ("only brain codex", json!({"brain": "codex"}), vec![], ["claude/haiku codex/terra", "claude/sonnet codex/terra", "codex/terra claude/", "codex/terra claude/haiku"]),
+            // 4: Automatic
+            ("nothing", json!({}), vec![], ["claude/haiku codex/terra", "claude/sonnet codex/terra", "codex/terra claude/", "codex/terra claude/haiku"]),
+            // A variable that names only a model changes the name inside the chosen AI and nothing else.
+            ("names only", json!({}), vec![("ROBIN_HANDS_FAST", "f"), ("ROBIN_LOOK_MODEL", "l"), ("ROBIN_CODEX_MODEL", "sol")], ["claude/f codex/sol", "claude/sonnet codex/sol", "codex/sol claude/l", "codex/sol claude/haiku"]),
+            ("names only, over a pick", json!({"model_hands": "claude/opus", "model_answers": "codex/b"}), vec![("ROBIN_HANDS_FAST", "f"), ("ROBIN_LOOK_MODEL", "l")], ["claude/f", "claude/opus", "codex/b", "codex/terra claude/haiku"]),
+            ("blank variables", json!({}), vec![("ROBIN_HANDS_BRAIN", " "), ("ROBIN_BRAIN", ""), ("ROBIN_CODEX_MODEL", "")], ["claude/haiku codex/terra", "claude/sonnet codex/terra", "codex/terra claude/", "codex/terra claude/haiku"]),
+        ] {
+            assert_eq!(all(&read(file, &env), &READY), want.map(terra), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_pick_is_left_for_another_signed_in_ai_only_when_the_user_allowed_it() {
+        let s = |pick: &str, on: bool| read(json!({"model_hands": pick, "model_answers": pick, "model_fallback": on}), &[]);
+        let hands = |s: &Settings| names(chain(Role::Hands, s, &READY));
+        assert_eq!(hands(&s("claude/opus", false)), "claude/opus");
+        assert_eq!(hands(&s("claude/opus", true)), "claude/opus codex/gpt-6.1-terra");
+        assert_eq!(hands(&s("codex/sol", true)), "codex/sol claude/haiku");
+        assert_eq!(names(chain(Role::Answers, &s("gemini/x", true), &READY)), "gemini/x codex/gpt-6.1-terra claude/");
+        for own in ["ollama/x", "lmstudio/x", "custom/x", "custom-openai/x"] {
+            assert_eq!(hands(&s(own, true)), own, "the screen stays where the user sent it");
+        }
+    }
+
+    #[test]
+    fn without_claude_code_tasks_ask_codex_first_and_a_sign_in_changes_no_chain() {
+        let s = read(json!({}), &[]);
+        let gone = States { claude: AiStatus::NotInstalled, ..READY };
+        assert_eq!(names(chain(Role::Hands, &s, &gone)), "codex/gpt-6.1-terra claude/haiku");
+        for state in [AiStatus::Checking, AiStatus::SignedOut, AiStatus::Limit, AiStatus::Offline] {
+            assert_eq!(all(&s, &States { codex: state, claude: state }), all(&s, &READY), "a warm session stays: {state:?}");
+        }
+    }
+
+    #[test]
+    fn hands_ask_claude_first_once_it_is_installed() {
+        let s = read(json!({}), &[]);
+        let order = |claude: AiStatus| Chains::of(&s, &States { claude, ..READY }).hands.iter().map(|s| s.backend.clone()).collect::<Vec<_>>();
+        assert_eq!(order(AiStatus::NotInstalled), ["codex", "claude"]);
+        assert_eq!(order(AiStatus::Ready), ["claude", "codex"]);
+    }
+
+    #[test]
+    fn an_effort_the_user_set_goes_to_every_role_and_auto_leaves_it_to_the_tier() {
+        let s = read(json!({"effort": "high", "model_answers": "claude/opus"}), &[]);
+        assert_eq!(all(&s, &READY), ["claude/haiku@high codex/gpt-6.1-terra@high", "claude/sonnet@high codex/gpt-6.1-terra@high", "claude/opus@high", "codex/gpt-6.1-terra@high claude/haiku@high"]);
+    }
+
+    /// Their own time limits are short, and `ROBIN_LOOK_MODEL` names the model for questions only.
+    #[test]
+    fn background_work_follows_the_ai_and_the_pick_but_no_effort() {
+        let of = |file: Value| names(Chains::of(&read(file, &[("ROBIN_LOOK_MODEL", "l")]), &READY).background);
+        assert_eq!(of(json!({"effort": "high"})), "codex/gpt-6.1-terra claude/");
+        assert_eq!(of(json!({"effort": "high", "model_answers": "claude/sonnet"})), "claude/sonnet");
+    }
+
+    #[test]
+    fn the_codex_app_server_runs_only_while_a_role_asks_it() {
+        let asks = |file: Value| Chains::of(&read(file, &[]), &READY).ask_codex();
+        assert!(asks(json!({})));
+        assert!(!asks(json!({"brain": "claude"})));
+        assert!(!asks(json!({"model_hands": "claude/haiku", "model_answers": "claude/sonnet", "model_drawing": "claude/haiku"})));
+        for role in ["model_hands", "model_answers", "model_drawing"] {
+            assert!(asks(json!({"brain": "claude", role: "codex/sol"})), "{role}");
+        }
+    }
+
+    #[test]
+    fn use_claude_this_time_asks_claude_and_nobody_after_it() {
+        let s = read(json!({"model_hands": "codex/sol", "model_fallback": true}), &[]);
+        let once = this_time(Ai::Claude, Role::Hands, &s);
+        assert_eq!((names(once.first), names(once.strong)), ("claude/haiku".into(), "claude/sonnet".into()));
+    }
+
+    #[test]
+    fn a_card_offers_only_other_models_that_are_ready_for_the_role() {
+        let s = read(json!({"model_answers": "claude/opus", "model_drawing": "codex/sol", "model_fallback": true}), &[]);
+        let of = |role, ready: &States| instead(role, &s, ready).into_iter().map(|m| m.1).collect::<Vec<_>>().join(" ");
+        assert_eq!(of(Role::Answers, &READY), "claude/haiku claude/sonnet codex/gpt-6.1-terra");
+        assert_eq!(of(Role::Drawing, &READY), "claude/haiku claude/sonnet codex/gpt-6.1-terra");
+        assert_eq!(of(Role::Answers, &States { claude: AiStatus::SignedOut, ..READY }), "codex/gpt-6.1-terra");
+        let once = picked("claude/sonnet", &s).unwrap();
+        assert_eq!((names(once.first), names(once.strong)), ("claude/sonnet".into(), "claude/sonnet".into()), "and nobody after it");
+    }
+
+    #[test]
+    fn a_model_from_the_environment_is_shown_as_the_value() {
+        let s = read(json!({"model_hands": "claude/opus"}), &[("ROBIN_HANDS_BRAIN", "codex")]);
+        let running = Some("codex/gpt-6.1-terra".to_string());
+        let hands = state(Role::Hands, &s, running.clone());
+        assert_eq!((hands.value, hands.source, hands.active), (running.clone(), Source::Env, running.clone()));
+        let answers = state(Role::Answers, &s, running);
+        assert_eq!((answers.value, answers.source), (None, Source::Default), "Automatic");
+    }
+
+    /// Otherwise the window says that Opus is picked while Haiku does the tasks.
+    #[test]
+    fn a_name_from_the_environment_that_replaced_a_pick_is_shown_as_set_there() {
+        let env = [("ROBIN_HANDS_FAST", "haiku"), ("ROBIN_LOOK_MODEL", "l"), ("ROBIN_DIAGRAM_MODEL", "d"), ("ROBIN_CODEX_MODEL", "sol")];
+        for (role, key, pick, runs) in [
+            (Role::Hands, "model_hands", "claude/opus", "claude/haiku"),
+            (Role::Answers, "model_answers", "claude/opus", "claude/l"),
+            (Role::Drawing, "model_drawing", "claude/opus", "claude/d"),
+            (Role::Answers, "model_answers", "codex/b", "codex/sol"),
+        ] {
+            let told = |env: &[(&str, &str)]| {
+                let s = read(json!({key: pick}), env);
+                let m = state(role, &s, Some(names(chain(role, &s, &READY))));
+                (m.value.unwrap_or_default(), m.source, m.active.unwrap_or_default())
+            };
+            assert_eq!(told(&env), (runs.into(), Source::Env, runs.into()), "{key} {pick}");
+            assert_eq!(told(&[]), (pick.into(), Source::File, pick.into()), "{key} {pick} without it");
+        }
+    }
+
+    #[test]
+    fn the_picker_says_which_models_are_ready_and_why_one_is_not() {
+        let signed_out = States { claude: AiStatus::SignedOut, ..READY };
+        let v = serde_json::to_value(choices(&read(json!({"model_drawing": "claude/opus", "model_hands": "claude/x-1"}), &[]), &signed_out)).unwrap();
+        let row = |name: &str| v.as_array().unwrap().iter().find(|c| c["name"] == name).unwrap_or_else(|| panic!("no {name}")).clone();
+        assert_eq!((&row("Automatic")["value"], &row("Automatic")["ready"]), (&json!(null), &json!(true)));
+        assert_eq!((&row("Haiku")["value"], &row("Haiku")["ready"], &row("Haiku")["why"]), (&json!("claude/haiku"), &json!(false), &json!("signed_out")));
+        assert_eq!((&row("Codex")["value"], &row("Codex")["ready"], &row("Codex")["why"]), (&json!("codex/gpt-6.1-terra"), &json!(true), &json!(null)));
+        assert_eq!(row("Opus")["roles"], json!(["hands", "answers", "drawing"]), "a pick from the file is on the list of its role");
+        assert_eq!((&row("x-1")["value"], &row("x-1")["roles"]), (&json!("claude/x-1"), &json!(["hands"])));
+    }
+
+    #[test]
+    fn a_whole_phrase_picks_a_model_and_a_longer_request_does_not() {
+        let rows = choices(&read(json!({}), &[]), &READY);
+        let ask = |w: &str| match spoken(w, &rows) {
+            Some(Spoken::Use { choice, role, once }) => format!("{} {role:?} {once}", choice.value.unwrap_or("auto".into())),
+            Some(Spoken::Which) => "which".into(),
+            None => "no".into(),
+        };
+        for (words, want) in [
+            ("Robin, use Sonnet.", "claude/sonnet None false"),
+            ("use Haiku for tasks", "claude/haiku Some(Hands) false"),
+            ("Use the smart model", "claude/opus None false"),
+            ("the fast model", "claude/haiku None false"),
+            ("use Sonnet this time", "claude/sonnet None true"),
+            ("use sonnet for questions this time, please", "claude/sonnet Some(Answers) true"),
+            ("go back to automatic", "auto None false"),
+            ("switch to codex for drawings", "codex/gpt-6.1-terra Some(Drawing) false"),
+            ("use gpt-6.1-terra", "codex/gpt-6.1-terra None false"),
+            ("which model are you using?", "which"),
+            ("use Opus for drawing", "claude/opus Some(Drawing) false"),
+            ("use Sonnet to write a poem", "no"),
+            ("use the calculator", "no"),
+            ("use", "no"),
+            ("", "no"),
+        ] {
+            assert_eq!(ask(words), want, "{words}");
+        }
+    }
+
+    #[test]
+    fn a_failed_model_is_told_with_the_one_button_that_helps() {
+        let told = |code: &str, ready: &States| trouble(code, ready).map(|t| (t.say, t.offer.label()));
+        let is = |say: &str, button| Some((say.to_string(), button));
+        assert_eq!(told("codex_limit", &READY), is("Codex is at its limit.", "Use Claude this time"));
+        assert_eq!(told("claude_busy", &READY), is("Claude is busy.", "Use Codex this time"));
+        assert_eq!(told("claude_offline", &READY), is("I can\u{2019}t reach Claude.", "Try again"));
+        assert_eq!(told("codex_no_model", &READY), is("Codex doesn\u{2019}t know that model.", "Pick a model"));
+        assert_eq!(told("codex_missing", &READY), is("Codex isn\u{2019}t installed.", "Use Claude this time"));
+        assert_eq!(told("no_provider", &READY), is("Robin can\u{2019}t use that model.", "Pick a model"));
+        let gone = States { claude: AiStatus::NotInstalled, ..READY };
+        assert_eq!(told("codex_limit", &gone), is("Codex is at its limit.", "Try again"), "no button that cannot work");
+        for own_card in ["codex_signed_out", "no_claude", "model", "model_timeout"] {
+            assert_eq!(told(own_card, &READY), None, "{own_card}");
+        }
+    }
+}

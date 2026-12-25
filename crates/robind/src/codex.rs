@@ -6,6 +6,7 @@
 //! item other than a message or reasoning is interrupted and fails. Server requests (approvals, tool calls) are refused.
 //! Nothing content-bearing is logged: errors are short codes.
 use crate::agents::Group;
+use crate::brain::Tokens;
 use crate::sign_in::RunEnv;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -73,10 +74,11 @@ const FIRST_TEXT_WAIT_MORE: Duration = Duration::from_secs(20);
 pub const RECYCLE_AFTER: u32 = 25;
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 
-/// `ROBIN_CODEX`, then `codex` on PATH, then the usual install places (a login item gets a bare PATH).
+/// The one that is set (`ROBIN_CODEX`, then `codex_path` in settings.json), then `codex` on PATH, then the usual
+/// install places (a login item gets a bare PATH).
 pub fn find_codex() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("ROBIN_CODEX").map(PathBuf::from) {
-        return p.is_file().then_some(p);
+    if let Some(p) = crate::brain::set_program(crate::settings::Ai::Codex) {
+        return p;
     }
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let path_dirs = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();
@@ -213,6 +215,9 @@ pub type Launch = Arc<dyn Fn() -> Result<(Writer, Reader, Option<Child>), String
 /// its environment (no API keys, tokens or other secrets of the user's shell) and umask 077.
 pub fn launcher(bin: PathBuf, home: PathBuf) -> Launch {
     Arc::new(move || {
+        if !crate::brain::may_run(&bin) {
+            return Err("codex_missing".into());
+        }
         link_auth(&home.join("auth.json"), &user_auth())?;
         let user_home = std::env::var("HOME").unwrap_or_default();
         let mut cmd = Command::new(&bin);
@@ -635,6 +640,13 @@ impl Codex {
         });
     }
 
+    /// How long new conversations are still refused: the wait after a crash or a failed start, or a pause. None: one
+    /// can open now.
+    pub fn retry_in(&self) -> Option<Duration> {
+        let up = self.is_up();
+        self.st().retry_at.filter(|_| !up).map(|t| t.saturating_duration_since(Instant::now())).filter(|d| !d.is_zero())
+    }
+
     fn paused(&self) -> bool {
         self.st().paused_until.is_some_and(|t| Instant::now() < t)
     }
@@ -652,28 +664,29 @@ impl Codex {
         st.last_err == "codex_auth_split" && !std::mem::replace(&mut st.split_told, true)
     }
 
-    /// A new conversation: an ephemeral thread with `system` as its only instructions. Bounded by OPEN_WAIT.
-    pub async fn thread(&self, system: &str, effort: &str) -> Result<Thread, String> {
-        self.thread_for(system, effort, Arc::default()).await
+    /// A new conversation: an ephemeral thread on `model` (empty: the usual one) with `system` as its only instructions.
+    /// Bounded by OPEN_WAIT.
+    pub async fn thread(&self, model: &str, system: &str, effort: &str) -> Result<Thread, String> {
+        self.thread_for(model, system, effort, Arc::default()).await
     }
 
     /// `unasked`: as in `Thread`. The start of the app-server counts too, when this thread needs one.
-    pub async fn thread_for(&self, system: &str, effort: &str, unasked: Arc<AtomicBool>) -> Result<Thread, String> {
-        tokio::time::timeout(OPEN_WAIT, self.open_thread(system, effort, unasked)).await.unwrap_or_else(|_| Err("codex_timeout".into()))
+    pub async fn thread_for(&self, model: &str, system: &str, effort: &str, unasked: Arc<AtomicBool>) -> Result<Thread, String> {
+        tokio::time::timeout(OPEN_WAIT, self.open_thread(model, system, effort, unasked)).await.unwrap_or_else(|_| Err("codex_timeout".into()))
     }
 
-    async fn open_thread(&self, system: &str, effort: &str, unasked: Arc<AtomicBool>) -> Result<Thread, String> {
+    async fn open_thread(&self, model: &str, system: &str, effort: &str, unasked: Arc<AtomicBool>) -> Result<Thread, String> {
         let conn = self.conn(&unasked).await?;
         conn.started.fetch_add(1, Ordering::SeqCst);
         let params = json!({
-            "model": self.inner.model, "baseInstructions": system, "approvalPolicy": "never", "sandbox": "read-only",
+            "model": if model.is_empty() { &self.inner.model } else { model }, "baseInstructions": system, "approvalPolicy": "never", "sandbox": "read-only",
             "ephemeral": true, "cwd": self.inner.cwd,
         });
         let r = conn.call("thread/start", params).await?;
         let id = r["thread"]["id"].as_str().ok_or("codex_error")?.to_string();
         let (tx, rx) = mpsc::unbounded_channel();
         conn.threads.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), tx);
-        Ok(Thread { codex: self.clone(), conn, id, rx, effort: self.effort_for(effort), unasked })
+        Ok(Thread { codex: self.clone(), conn, id, rx, effort: self.effort_for(effort), unasked, alone: false, running: None, tokens: None, context: None })
     }
 }
 
@@ -707,7 +720,11 @@ pub fn input(content: &Value) -> Vec<Value> {
 /// A failed turn's reason as a code: the error's text is never kept.
 fn error_code(turn: &Value) -> String {
     let info = turn["error"]["codexErrorInfo"].to_string().to_lowercase();
-    if info.contains("usagelimit") || info.contains("ratelimit") {
+    if info.contains("modelnotfound") {
+        "codex_no_model".into()
+    } else if info.contains("serveroverloaded") {
+        "codex_busy".into()
+    } else if info.contains("usagelimit") || info.contains("ratelimit") {
         "codex_limit".into()
     } else if info.contains("unauthorized") {
         "codex_signed_out".into()
@@ -769,9 +786,37 @@ pub struct Thread {
     effort: String,
     /// Nobody waits for its turns yet: one that fails does not take Codex away from the questions people do ask.
     pub unasked: Arc<AtomicBool>,
+    /// No other AI takes its turn over: the caller's own timeout is the only limit.
+    pub alone: bool,
+    /// The turn that has not ended on the server, and its id once that came.
+    running: Option<Option<String>>,
+    /// What the last turn used, and what the model can hold.
+    tokens: Option<Tokens>,
+    context: Option<u32>,
 }
 
 impl Thread {
+    pub fn tokens(&self) -> Option<Tokens> {
+        self.tokens
+    }
+
+    /// The tokens the model can hold, once a turn told.
+    pub fn context(&self) -> Option<u32> {
+        self.context
+    }
+
+    /// Waits until a dropped turn ended on the server ([`Interrupt`] asked for that) and throws away what it still said.
+    /// False when its process ended.
+    pub async fn settle(&mut self) -> bool {
+        while let Some(turn) = &self.running {
+            let Some(m) = self.rx.recv().await else { return false };
+            if m["method"] == "turn/completed" && turn.as_deref().is_none_or(|t| m["params"]["turn"]["id"] == t) {
+                self.running = None;
+            }
+        }
+        true
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -794,18 +839,29 @@ impl Thread {
     /// Sends one user message and streams the reply text (`on(Some(text so far))`, `on(None)` before the first
     /// token). Returns the final answer.
     pub async fn turn(&mut self, input: Vec<Value>, mut on: impl FnMut(Option<&str>)) -> Result<String, String> {
+        match tokio::time::timeout(crate::brain::INTERRUPT_WAIT, self.settle()).await {
+            Ok(true) => {}
+            Ok(false) => return Err("codex_down".into()),
+            Err(_) => return Err("codex_timeout".into()),
+        }
         while self.rx.try_recv().is_ok() {}
+        self.tokens = None;
         let params = json!({"threadId": self.id, "input": input, "effort": self.effort});
         let (req, rx) = self.conn.request("turn/start", params)?;
         let mut guard = Interrupt { conn: &self.conn, thread: &self.id, req, rx, turn: None, armed: true };
-        let r = wait(&mut guard.rx).await?;
-        let turn_id = r["turn"]["id"].as_str().ok_or("codex_error")?.to_string();
+        self.running = Some(None);
+        let r = wait(&mut guard.rx).await;
+        if r.as_ref().is_err_and(|e| e == "codex_error") {
+            // Refused: no turn runs.
+            self.running = None;
+        }
+        let turn_id = r?["turn"]["id"].as_str().ok_or("codex_error")?.to_string();
         guard.turn = Some(turn_id.clone());
+        self.running = Some(Some(turn_id.clone()));
         let (mut text, mut done_text, mut first) = (String::new(), None::<String>, true);
         let mut offline = 0;
         let more = matches!(self.effort.as_str(), "medium" | "high" | "xhigh");
-        // No other backend: the caller's own timeout is the only limit.
-        let by = self.codex.has_fallback().then(|| Instant::now() + if more { FIRST_TEXT_WAIT_MORE } else { FIRST_TEXT_WAIT });
+        let by = (!self.alone && self.codex.has_fallback()).then(|| Instant::now() + if more { FIRST_TEXT_WAIT_MORE } else { FIRST_TEXT_WAIT });
         loop {
             let next = match by.filter(|_| first && done_text.is_none()) {
                 Some(by) => match tokio::time::timeout_at(by, self.rx.recv()).await {
@@ -852,8 +908,15 @@ impl Thread {
                 "item/completed" if p["item"]["type"] == "agentMessage" => {
                     done_text = p["item"]["text"].as_str().map(str::to_string);
                 }
+                "thread/tokenUsage/updated" => {
+                    let u = &p["tokenUsage"];
+                    let n = |k: &str| u["last"][k].as_u64().unwrap_or(0);
+                    self.tokens = Some(Tokens { input: n("inputTokens"), cached: n("cachedInputTokens"), output: n("outputTokens") });
+                    self.context = u["modelContextWindow"].as_u64().and_then(|n| u32::try_from(n).ok()).or(self.context);
+                }
                 "turn/completed" => {
                     guard.armed = false;
+                    self.running = None;
                     if p["turn"]["status"] == "completed" {
                         self.codex.turn_ok();
                         return Ok(done_text.unwrap_or(text));
@@ -885,8 +948,11 @@ pub(crate) mod fake {
     #[derive(Default)]
     pub struct Seen {
         pub methods: Vec<String>,
-        /// The text of every turn.
-        pub asked: Vec<String>,
+        /// The `model` of each `thread/start`, and the `effort` of each `turn/start`.
+        pub models: Vec<String>,
+        pub efforts: Vec<String>,
+        /// What each turn was sent.
+        pub texts: Vec<String>,
         /// While set, every turn behaves as this text would, whatever was sent.
         pub turns_as: Option<&'static str>,
     }
@@ -911,6 +977,14 @@ pub(crate) mod fake {
             self.seen.lock().unwrap().methods.clone()
         }
 
+        pub fn models(&self) -> Vec<String> {
+            self.seen.lock().unwrap().models.clone()
+        }
+
+        pub fn efforts(&self) -> Vec<String> {
+            self.seen.lock().unwrap().efforts.clone()
+        }
+
         pub fn launch(&self) -> Launch {
             let (seen, fails, account, die, hang) = (self.seen.clone(), self.fail_launches.clone(), self.account, self.die_after_turns, self.hang_start);
             Arc::new(move || {
@@ -928,7 +1002,7 @@ pub(crate) mod fake {
 
     async fn serve(r: tokio::io::DuplexStream, mut w: tokio::io::DuplexStream, seen: Arc<Mutex<Seen>>, account: &'static str, die: u64, hang: bool) {
         let mut lines = BufReader::new(r).lines();
-        let (mut threads, mut turns) = (0u64, 0u64);
+        let (mut threads, mut turns, mut deaf) = (0u64, 0u64, false);
         while let Ok(Some(l)) = lines.next_line().await {
             let m: Value = serde_json::from_str(&l).unwrap();
             let method = m["method"].as_str().unwrap_or("").to_string();
@@ -944,11 +1018,13 @@ pub(crate) mod fake {
                 }
                 "thread/start" => {
                     threads += 1;
+                    seen.lock().unwrap().models.push(m["params"]["model"].as_str().unwrap_or("").to_string());
                     out.push(json!({"id": id, "result": {"thread": {"id": format!("th{threads}")}}}));
                 }
                 "turn/start" => {
                     turns += 1;
-                    seen.lock().unwrap().asked.push(m["params"]["input"][0]["text"].as_str().unwrap_or("").into());
+                    seen.lock().unwrap().efforts.push(m["params"]["effort"].as_str().unwrap_or("").to_string());
+                    seen.lock().unwrap().texts.push(m["params"]["input"][0]["text"].as_str().unwrap_or("").to_string());
                     if m["params"]["input"][0]["text"] == "late" {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
@@ -965,6 +1041,16 @@ pub(crate) mod fake {
                     let done = |status: &str, err: Value| n("turn/completed", json!({"turn": {"id": tu, "status": status, "error": err}}));
                     match text.as_str() {
                         "hang" => {}
+                        // The process ends in the middle of the turn.
+                        "die" => return,
+                        // Says something, then goes on until it is stopped. "deaf" does not even stop.
+                        "chat" | "deaf" => {
+                            deaf = text == "deaf";
+                            out.push(n("item/started", json!({"turnId": tu, "item": {"type": "agentMessage"}})));
+                            out.push(n("item/agentMessage/delta", json!({"turnId": tu, "delta": "early "})));
+                        }
+                        "nomodel" => out.push(done("failed", json!({"message": "x", "codexErrorInfo": "modelNotFound"}))),
+                        "full" => out.push(done("failed", json!({"message": "x", "codexErrorInfo": "serverOverloaded"}))),
                         "tool" => out.push(n("item/started", json!({"turnId": tu, "item": {"type": "commandExecution"}}))),
                         "ask" => out.push(json!({"id": "srv1", "method": "item/commandExecution/requestApproval", "params": {"threadId": th}})),
                         "fail" => out.push(done("failed", json!({"message": "SECRET-CONTENT leaked", "codexErrorInfo": "other"}))),
@@ -990,8 +1076,18 @@ pub(crate) mod fake {
                             out.push(n("item/agentMessage/delta", json!({"turnId": tu, "delta": "re:"})));
                             out.push(n("item/agentMessage/delta", json!({"turnId": tu, "delta": t})));
                             out.push(n("item/completed", json!({"turnId": tu, "item": {"type": "agentMessage", "text": format!("re:{t}")}})));
+                            let last = json!({"inputTokens": 1200, "cachedInputTokens": 1000, "outputTokens": 7});
+                            out.push(n("thread/tokenUsage/updated", json!({"turnId": tu, "tokenUsage": {"last": last, "modelContextWindow": 272000}})));
                             out.push(done("completed", Value::Null));
                         }
+                    }
+                }
+                "turn/interrupt" => {
+                    out.push(json!({"id": id, "result": {}}));
+                    if !deaf {
+                        let (th, tu) = (&m["params"]["threadId"], &m["params"]["turnId"]);
+                        out.push(json!({"method": "item/agentMessage/delta", "params": {"threadId": th, "turnId": tu, "delta": "late"}}));
+                        out.push(json!({"method": "turn/completed", "params": {"threadId": th, "turn": {"id": tu, "status": "interrupted"}}}));
                     }
                 }
                 _ => {
@@ -1029,7 +1125,7 @@ mod tests {
     async fn a_turn_streams_and_returns_the_final_text() {
         let f = Fake::new();
         let c = codex(&f);
-        let mut t = c.thread("sys", "low").await.unwrap();
+        let mut t = c.thread("", "sys", "low").await.unwrap();
         let mut seen = vec![];
         let r = t.turn(vec![json!({"type": "text", "text": "hi"})], |s| seen.push(s.map(str::to_string))).await;
         assert_eq!(r.unwrap(), "re:hi");
@@ -1038,11 +1134,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn codex_runs_the_model_a_conversation_asks_for() {
+        let f = Fake::new();
+        let c = codex(&f);
+        let mut picked = c.thread("gpt-6.1-sol", "sys", "medium").await.unwrap();
+        let mut usual = c.thread("", "sys", "low").await.unwrap();
+        assert_eq!(ask(&mut picked, "a").await.unwrap(), "re:a");
+        assert_eq!(ask(&mut usual, "b").await.unwrap(), "re:b");
+        assert_eq!((f.models(), f.efforts()), (vec!["gpt-6.1-sol".into(), DEFAULT_MODEL.to_string()], vec!["medium".into(), "low".to_string()]));
+        assert_eq!(c.launches(), 1, "both on the one warm process");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_model_and_a_busy_server_have_their_own_codes() {
+        let f = Fake::new();
+        let c = codex(&f);
+        for (say, want) in [("nomodel", "codex_no_model"), ("full", "codex_busy")] {
+            assert_eq!(ask(&mut c.thread("x", "sys", "low").await.unwrap(), say).await.unwrap_err(), want);
+        }
+        assert!(c.thread("", "sys", "low").await.is_ok(), "neither pauses Codex for the other conversations");
+    }
+
+    #[tokio::test]
+    async fn a_turn_tells_what_it_used() {
+        let f = Fake::new();
+        let mut t = codex(&f).thread("", "sys", "low").await.unwrap();
+        assert_eq!((t.tokens(), t.context()), (None, None));
+        ask(&mut t, "hi").await.unwrap();
+        assert_eq!((t.tokens(), t.context()), (Some(Tokens { input: 1200, cached: 1000, output: 7 }), Some(272_000)));
+        let _ = ask(&mut t, "fail").await;
+        assert_eq!(t.tokens(), None, "not the numbers of an earlier turn");
+    }
+
+    #[tokio::test]
     async fn each_conversation_is_its_own_thread_and_is_unloaded_when_dropped() {
         let f = Fake::new();
         let c = codex(&f);
-        let a = c.thread("sys", "low").await.unwrap();
-        let b = c.thread("sys", "low").await.unwrap();
+        let a = c.thread("", "sys", "low").await.unwrap();
+        let b = c.thread("", "sys", "low").await.unwrap();
         assert_ne!(a.id(), b.id());
         drop(a);
         drop(b);
@@ -1055,7 +1184,7 @@ mod tests {
     async fn a_dropped_turn_is_interrupted_on_the_server() {
         let f = Fake::new();
         let c = codex(&f);
-        let mut t = c.thread("sys", "low").await.unwrap();
+        let mut t = c.thread("", "sys", "low").await.unwrap();
         let r = tokio::time::timeout(Duration::from_millis(80), ask(&mut t, "hang")).await;
         assert!(r.is_err(), "still running when cancelled");
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1066,9 +1195,9 @@ mod tests {
     async fn a_tool_or_a_server_request_fails_the_turn_and_interrupts_it() {
         let f = Fake::new();
         let c = codex(&f);
-        let mut t = c.thread("sys", "low").await.unwrap();
+        let mut t = c.thread("", "sys", "low").await.unwrap();
         assert_eq!(ask(&mut t, "tool").await.unwrap_err(), "tool_refused");
-        let mut t = c.thread("sys", "low").await.unwrap();
+        let mut t = c.thread("", "sys", "low").await.unwrap();
         assert_eq!(ask(&mut t, "ask").await.unwrap_err(), "tool_refused");
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(f.methods().iter().filter(|m| *m == "turn/interrupt").count(), 2);
@@ -1078,7 +1207,7 @@ mod tests {
     async fn a_failed_turn_is_a_code_without_its_text() {
         let f = Fake::new();
         let c = codex(&f);
-        let mut t = c.thread("sys", "low").await.unwrap();
+        let mut t = c.thread("", "sys", "low").await.unwrap();
         let e = ask(&mut t, "fail").await.unwrap_err();
         assert_eq!(e, "model");
         assert!(!e.contains("SECRET"));
@@ -1089,7 +1218,7 @@ mod tests {
         let f = Fake::new();
         let c = codex(&f);
         for (say, want) in [("offline", Err("codex_offline")), ("unreachable", Err("codex_offline")), ("busy", Err("model")), ("blip", Ok(""))] {
-            let mut t = c.thread("sys", "low").await.unwrap();
+            let mut t = c.thread("", "sys", "low").await.unwrap();
             let r = tokio::time::timeout(Duration::from_secs(2), ask(&mut t, say)).await.expect("ends");
             assert_eq!(r.as_deref().map_err(String::as_str), want, "{say}");
         }
@@ -1101,9 +1230,9 @@ mod tests {
     async fn signed_out_or_api_key_is_refused() {
         let mut f = Fake::new();
         f.account = "";
-        assert_eq!(codex(&f).thread("s", "low").await.err().unwrap(), "codex_signed_out");
+        assert_eq!(codex(&f).thread("", "s", "low").await.err().unwrap(), "codex_signed_out");
         f.account = "apiKey";
-        assert_eq!(codex(&f).thread("s", "low").await.err().unwrap(), "codex_api_key");
+        assert_eq!(codex(&f).thread("", "s", "low").await.err().unwrap(), "codex_api_key");
     }
 
     #[tokio::test]
@@ -1111,12 +1240,12 @@ mod tests {
         let f = Fake::new();
         f.fail_launches.store(1, Ordering::SeqCst);
         let c = codex(&f);
-        assert_eq!(c.thread("s", "low").await.err().unwrap(), "codex_missing");
+        assert_eq!(c.thread("", "s", "low").await.err().unwrap(), "codex_missing");
         // Within the backoff: no new launch, the same error at once.
-        assert_eq!(c.thread("s", "low").await.err().unwrap(), "codex_missing");
+        assert_eq!(c.thread("", "s", "low").await.err().unwrap(), "codex_missing");
         assert_eq!(c.launches(), 1);
         tokio::time::sleep(Duration::from_millis(60)).await;
-        assert!(c.thread("s", "low").await.is_ok());
+        assert!(c.thread("", "s", "low").await.is_ok());
         assert_eq!(c.launches(), 2);
     }
 
@@ -1125,7 +1254,7 @@ mod tests {
         let mut f = Fake::new();
         f.die_after_turns = 1;
         let c = codex(&f);
-        let mut t = c.thread("s", "low").await.unwrap();
+        let mut t = c.thread("", "s", "low").await.unwrap();
         // The fake answers, then closes the pipe.
         let _ = ask(&mut t, "hi").await;
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1141,12 +1270,12 @@ mod tests {
     async fn new_conversations_move_to_a_fresh_process_after_recycle_after() {
         let f = Fake::new();
         let c = codex(&f);
-        let open = c.thread("s", "low").await.unwrap();
+        let open = c.thread("", "s", "low").await.unwrap();
         for _ in 1..RECYCLE_AFTER {
-            drop(c.thread("s", "low").await.unwrap());
+            drop(c.thread("", "s", "low").await.unwrap());
         }
         assert_eq!(c.launches(), 1);
-        let mut next = c.thread("s", "low").await.unwrap();
+        let mut next = c.thread("", "s", "low").await.unwrap();
         assert_eq!(c.launches(), 2, "a fresh process for the next conversation");
         assert_eq!(ask(&mut next, "hi").await.unwrap(), "re:hi");
         drop(open);
@@ -1159,8 +1288,8 @@ mod tests {
         let mut f = Fake::new();
         f.die_after_turns = 1;
         let c = codex(&f);
-        let mut a = c.thread("s", "low").await.unwrap();
-        let mut spare = c.thread("s", "low").await.unwrap();
+        let mut a = c.thread("", "s", "low").await.unwrap();
+        let mut spare = c.thread("", "s", "low").await.unwrap();
         let _ = ask(&mut a, "hi").await;
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!spare.alive(), "a pool can see it and drop it");
@@ -1175,11 +1304,11 @@ mod tests {
         f.hang_start = true;
         let c = codex(&f);
         let t0 = Instant::now();
-        assert_eq!(c.thread("s", "low").await.err().unwrap(), "codex_timeout");
+        assert_eq!(c.thread("", "s", "low").await.err().unwrap(), "codex_timeout");
         assert!(t0.elapsed() < START_WAIT + Duration::from_millis(500), "{:?}", t0.elapsed());
         // Backing off: the next caller fails at once.
         let t1 = Instant::now();
-        assert_eq!(c.thread("s", "low").await.err().unwrap(), "codex_timeout");
+        assert_eq!(c.thread("", "s", "low").await.err().unwrap(), "codex_timeout");
         assert!(t1.elapsed() < Duration::from_millis(50));
         assert!(RPC_WAIT.as_millis() as f64 * 2.0 < crate::look::MODEL_WAIT_MS);
     }
@@ -1189,12 +1318,12 @@ mod tests {
         let f = Fake::new();
         let c = codex(&f);
         for _ in 0..RECYCLE_AFTER {
-            drop(c.thread("s", "low").await.unwrap());
+            drop(c.thread("", "s", "low").await.unwrap());
         }
         f.fail_launches.store(5, Ordering::SeqCst);
-        let mut t = c.thread("s", "low").await.expect("the used-up process serves");
+        let mut t = c.thread("", "s", "low").await.expect("the used-up process serves");
         assert_eq!(ask(&mut t, "hi").await.unwrap(), "re:hi");
-        drop(c.thread("s", "low").await.unwrap());
+        drop(c.thread("", "s", "low").await.unwrap());
         assert_eq!(c.launches(), 2, "one failed launch, then no new attempt within the backoff");
     }
 
@@ -1202,7 +1331,7 @@ mod tests {
     async fn a_turn_dropped_before_turn_start_answers_is_interrupted_when_it_does() {
         let f = Fake::new();
         let c = codex(&f);
-        let mut t = c.thread("s", "low").await.unwrap();
+        let mut t = c.thread("", "s", "low").await.unwrap();
         assert!(tokio::time::timeout(Duration::from_millis(30), ask(&mut t, "late")).await.is_err());
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(f.methods().contains(&"turn/interrupt".to_string()), "{:?}", f.methods());
@@ -1212,9 +1341,9 @@ mod tests {
     async fn a_sign_in_failure_sends_new_conversations_to_claude_for_a_while() {
         let f = Fake::new();
         let c = codex(&f);
-        let mut t = c.thread("s", "low").await.unwrap();
+        let mut t = c.thread("", "s", "low").await.unwrap();
         assert_eq!(ask(&mut t, "unauth").await.unwrap_err(), "codex_signed_out");
-        assert_eq!(c.thread("s", "low").await.err().unwrap(), "codex_signed_out", "no new first turn that fails the same way");
+        assert_eq!(c.thread("", "s", "low").await.err().unwrap(), "codex_signed_out", "no new first turn that fails the same way");
         assert!(!c.is_up());
         assert_eq!(c.launches(), 1);
     }
@@ -1223,11 +1352,11 @@ mod tests {
     async fn the_usage_limit_pauses_codex_and_its_spare_threads() {
         let f = Fake::new();
         let c = codex(&f);
-        let mut t = c.thread("s", "low").await.unwrap();
-        let spare = c.thread("s", "low").await.unwrap();
+        let mut t = c.thread("", "s", "low").await.unwrap();
+        let spare = c.thread("", "s", "low").await.unwrap();
         assert_eq!(ask(&mut t, "limit").await.unwrap_err(), "codex_limit");
         assert!(!spare.alive(), "a pool drops it instead of failing the next question on it");
-        assert_eq!(c.thread("s", "low").await.err().unwrap(), "codex_limit");
+        assert_eq!(c.thread("", "s", "low").await.err().unwrap(), "codex_limit");
         assert_eq!(c.launches(), 1);
     }
 
@@ -1236,7 +1365,7 @@ mod tests {
         let f = Fake::new();
         // A pause of more than a minute: only the sign-in can end it here.
         let c = Codex::with_backoff(f.launch(), PathBuf::from("/tmp"), DEFAULT_MODEL, DEFAULT_EFFORT, Duration::from_secs(60));
-        let mut t = c.thread("s", "low").await.unwrap();
+        let mut t = c.thread("", "s", "low").await.unwrap();
         assert_eq!(ask(&mut t, "unauth").await.unwrap_err(), "codex_signed_out");
         assert_eq!(c.fault().as_deref(), Some("codex_signed_out"));
         c.signed_in();
@@ -1248,7 +1377,7 @@ mod tests {
         .await
         .expect("up without a question");
         assert_eq!((c.launches(), c.fault()), (2, None));
-        let mut t = c.thread("s", "low").await.unwrap();
+        let mut t = c.thread("", "s", "low").await.unwrap();
         assert_eq!(ask(&mut t, "hi").await.unwrap(), "re:hi");
         // One that runs is replaced too: it may have the old account.
         c.signed_in();
@@ -1266,18 +1395,18 @@ mod tests {
         for (effort, wait) in [("low", FIRST_TEXT_WAIT), ("medium", FIRST_TEXT_WAIT_MORE)] {
             let f = Fake::new();
             let c = codex(&f);
-            let mut t = c.thread("s", effort).await.unwrap();
+            let mut t = c.thread("", "s", effort).await.unwrap();
             let t0 = Instant::now();
             let r = tokio::time::timeout(Duration::from_secs(60), ask(&mut t, "stall")).await;
             assert_eq!(r.expect("gives up"), Err("codex_timeout".into()));
             assert!(t0.elapsed() >= wait && t0.elapsed() < wait + Duration::from_secs(1), "{effort} {:?}", t0.elapsed());
-            assert_eq!(c.thread("s", "low").await.err().unwrap(), "codex_timeout", "at once");
+            assert_eq!(c.thread("", "s", "low").await.err().unwrap(), "codex_timeout", "at once");
             assert!(!c.is_up());
             tokio::time::sleep(Duration::from_secs(3)).await;
             assert!(f.methods().contains(&"turn/interrupt".to_string()));
             assert!(c.is_up(), "back after the pause without a question: a drawing only checks this");
             assert_eq!(c.launches(), 2);
-            assert!(c.thread("s", "low").await.is_ok());
+            assert!(c.thread("", "s", "low").await.is_ok());
         }
     }
 
@@ -1287,7 +1416,7 @@ mod tests {
             let f = Fake::new();
             let c = codex(&f);
             c.set_fallback(claude);
-            let mut t = c.thread("s", "low").await.unwrap();
+            let mut t = c.thread("", "s", "low").await.unwrap();
             assert_eq!(ask(&mut t, "limit").await.unwrap_err(), "codex_limit");
             assert!(!c.is_up());
             tokio::time::sleep(Duration::from_secs(13)).await;
@@ -1300,7 +1429,7 @@ mod tests {
         let mut f = Fake::new();
         f.die_after_turns = 1;
         let c = codex(&f);
-        let mut t = c.thread("s", "low").await.unwrap();
+        let mut t = c.thread("", "s", "low").await.unwrap();
         f.fail_launches.store(3, Ordering::SeqCst);
         let _ = ask(&mut t, "hi").await;
         // Backoffs of 40, 80, 160 and 320 ms.
@@ -1317,10 +1446,10 @@ mod tests {
     async fn a_split_sign_in_is_told_once() {
         let c = Codex::with_backoff(Arc::new(|| Err("codex_auth_split".into())), PathBuf::from("/tmp"), DEFAULT_MODEL, DEFAULT_EFFORT, Duration::from_millis(1));
         assert!(!c.take_auth_split(), "nothing failed yet");
-        let _ = c.thread("s", "low").await;
+        let _ = c.thread("", "s", "low").await;
         assert!(c.take_auth_split());
         tokio::time::sleep(Duration::from_millis(10)).await;
-        let _ = c.thread("s", "low").await;
+        let _ = c.thread("", "s", "low").await;
         assert!(!c.take_auth_split());
     }
 
@@ -1330,9 +1459,9 @@ mod tests {
         let now = split.clone();
         let launch: Launch = Arc::new(move || if now.load(Ordering::SeqCst) { Err("codex_auth_split".into()) } else { launch() });
         let c = Codex::with_backoff(launch, PathBuf::from("/tmp"), DEFAULT_MODEL, DEFAULT_EFFORT, Duration::from_secs(60));
-        assert_eq!(c.thread("s", "low").await.err().unwrap(), "codex_auth_split");
+        assert_eq!(c.thread("", "s", "low").await.err().unwrap(), "codex_auth_split");
         split.store(false, Ordering::SeqCst);
-        assert!(c.thread("s", "low").await.is_ok());
+        assert!(c.thread("", "s", "low").await.is_ok());
     }
 
     #[tokio::test]
@@ -1347,7 +1476,7 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let c = Codex::new(launcher(bin, home.clone()), home.clone(), DEFAULT_MODEL, DEFAULT_EFFORT);
         let kid = tokio::select! {
-            r = c.thread("s", "low") => panic!("answered: {:?}", r.err()),
+            r = c.thread("", "s", "low") => panic!("answered: {:?}", r.err()),
             k = async {
                 loop {
                     if let Ok(t) = std::fs::read_to_string(home.join("kid")) {
@@ -1373,7 +1502,7 @@ mod tests {
     async fn a_context_compaction_is_not_a_tool() {
         let f = Fake::new();
         let c = codex(&f);
-        let mut t = c.thread("s", "low").await.unwrap();
+        let mut t = c.thread("", "s", "low").await.unwrap();
         assert_eq!(ask(&mut t, "compact").await.unwrap(), "re:compact");
     }
 
@@ -1533,7 +1662,7 @@ mod tests {
         let home = robin_home().unwrap();
         let c = Codex::new(launcher(bin, home.clone()), home, DEFAULT_MODEL, DEFAULT_EFFORT);
         let t0 = std::time::Instant::now();
-        let mut t = c.thread("You answer with strict JSON only.", "low").await.expect("thread");
+        let mut t = c.thread("", "You answer with strict JSON only.", "low").await.expect("thread");
         let warm_ms = t0.elapsed().as_millis();
         let q = json!([{"type": "text", "text": "Is 17 a prime number? Reply {\"prime\":true|false}"}]);
         let t1 = std::time::Instant::now();
@@ -1547,18 +1676,18 @@ mod tests {
             {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}},
             {"type": "text", "text": "In the left sidebar, which item is directly below Bluetooth? Reply {\"item\":\"<label>\"}"},
         ]);
-        let mut t = c.thread("You answer with strict JSON only.", "low").await.expect("thread");
+        let mut t = c.thread("", "You answer with strict JSON only.", "low").await.expect("thread");
         let t2 = std::time::Instant::now();
         let a = t.turn(input(&q), |_| {}).await.expect("image turn");
         println!("image turn {} ms: {a}", t2.elapsed().as_millis());
         assert!(a.contains("Network"), "{a}");
 
-        let mut t = c.thread("You answer in plain text.", "low").await.expect("thread");
+        let mut t = c.thread("", "You answer in plain text.", "low").await.expect("thread");
         let long = json!([{"type": "text", "text": "Write the numbers from 1 to 600 in words, separated by commas."}]);
         let r = tokio::time::timeout(Duration::from_millis(1500), t.turn(input(&long), |_| {})).await;
         assert!(r.is_err(), "cancelled while running");
         drop(t);
-        let mut t = c.thread("You answer with strict JSON only.", "low").await.expect("thread after cancel");
+        let mut t = c.thread("", "You answer with strict JSON only.", "low").await.expect("thread after cancel");
         let q = json!([{"type": "text", "text": "Reply {\"ok\":true}"}]);
         let t3 = std::time::Instant::now();
         let a = t.turn(input(&q), |_| {}).await.expect("turn after cancel");

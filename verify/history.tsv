@@ -125,6 +125,10 @@ ts	id	event	commit	hash	note	result
 2026-12-24T17:44:09Z	title-box	mutate	e02986a	4311a863e598d528	killed 29, survived 0, invalid 0. 29 planted. Report in verify/mutation/title-box.txt	killed 29 of 29
 2026-12-24T17:44:32Z	app-rules	sync	69818c2	05d94a434fb7ff9e	Read the names change in hands.rs check and in rules.rs name_of, plain_name and stat: a rule for one app now also counts under each name in the screen message	holds
 2026-12-24T17:47:57Z	risk-words-languages	sync	4cac051	85ebf7a7563094bf	Reread both files after the review fixes. Order nouns with a confirm or cancel verb, clung pronouns, words joined by & or /, icons with a count and the class of a label are in the property as written. 18 defects planted on the changed lines in a copy of the two files were caught.	holds
+2026-12-24T17:50:23Z	mail-draft-once	add	45f28d9	3c62a506dc8521c6	A mail draft is handed to Mail once. Only when macOS did not let Robin control Mail may the same draft be sent again	unchecked
+2026-12-24T17:50:26Z	dot-link-once	add	45f28d9	2d3c047460187e36	The link to the dot opens at most once for a reference, only in an app signed by OpenAI, not within a second after a key press, and carries the whole text as one value	unchecked
+2026-12-24T17:50:29Z	dot-outbox	add	45f28d9	260061fb6207f656	A request for the dot is on disk before anything leaves the Mac, is never sent again by itself after a lost answer or a restart, is answered by click only, and always comes to an end the user can see	unchecked
+2026-12-24T17:50:32Z	dot-journey	add	45f28d9	4c945aa0440f8235	robind takes the app's answer about the link, offers the way on after a refusal and after a restart, and writes none of the words to a log, the audit file or an address	unchecked
 2026-12-24T17:51:26Z	asking-words	mutate	8b7d039	22fea5270489aaff	killed 7, survived 0, invalid 0. 7 planted. Report in verify/mutation/asking-words.txt	killed 7 of 7
 2026-12-24T17:51:29Z	asking-words	run	8b7d039	22fea5270489aaff	exit 0, 7.6 s	holds
 2026-12-24T17:51:39Z	card-and-esc	run	8b7d039	50d827836e1e95b0	exit 0, 188.3 s	holds
@@ -144,16 +148,28 @@ ts	id	event	commit	hash	note	result
 2026-12-24T18:15:50Z	risk-words-languages	mutate	4cac051	85ebf7a7563094bf	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/risk-words-languages.txt	killed 1 of 1
 2026-12-24T18:18:42Z	return-on-card	mutate	8b7d039	6114858d3021e73a	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/return-on-card.txt	killed 2 of 2
 2026-12-24T18:18:51Z	card-and-esc	sync	8b7d039	50d827836e1e95b0	Return needs the keyboard on the card, which return-on-card checks. The choice panel leaves the screen at once so the keyboard goes back. Answer card, Esc and ink did not change	holds
+2026-12-24T18:20:10Z	dot-journey	mutate	a2642b5	4c945aa0440f8235	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/dot-journey.txt	killed 3 of 3
 2026-12-24T18:20:14Z	live-models	mutate	eaf88cf	be6147deecd2bc83	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/live-models.txt	killed 4 of 4
 2026-12-24T18:24:13Z	screen-blocks	add	3ec67ae	cbb62198a98fe65e	What ambient, monitor and a lesson read on the screen reaches a model only inside a block whose tag has a random word	unchecked
+2026-12-24T18:29:39Z	mail-draft-once	mutate	a2642b5	3c62a506dc8521c6	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/mail-draft-once.txt	killed 3 of 3
 2026-12-24T18:30:30Z	screen-blocks	mutate	3ec67ae	cbb62198a98fe65e	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/screen-blocks.txt	killed 3 of 3
 2026-12-24T18:30:31Z	screen-blocks	run	3ec67ae	cbb62198a98fe65e	exit 0, 102.4 s	holds
+2026-12-24T18:34:04Z	dot-outbox	mutate	3812395	260061fb6207f656	killed 9, survived 0, invalid 0. 9 planted. Report in verify/mutation/dot-outbox.txt	killed 9 of 9
+2026-12-24T18:44:07Z	dot-link-once	mutate	3812395	2d3c047460187e36	killed 5, survived 0, invalid 0. 5 planted. Report in verify/mutation/dot-link-once.txt	killed 5 of 5
 2026-12-24T18:55:02Z	brain-fallback	mutate	eaf88cf	a3f058d1faa7cc6e	killed 6, survived 0, invalid 0. 6 planted. Report in verify/mutation/brain-fallback.txt	killed 6 of 6
 2026-12-24T18:59:16Z	model-order	mutate	78b671a	4fd780358a16c5d9	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/model-order.txt	killed 4 of 4
 2026-12-24T19:01:23Z	drawing-models	mutate	78b671a	0994a21d7c3c5bbd	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/drawing-models.txt	killed 3 of 3
 2026-12-24T19:01:39Z	codex-no-tools	amend	78b671a	ee3865efdced8faa	was {"property":"A Codex turn that starts any item other than userMessage, agentMessage or reasoning, or receives a server request, ends with tool_refused and sends turn/interrupt; a ChatGPT account is required (signed out or API key is refused)","covers":"crates/robind/src/codex.rs","command":"CARGO_TARGET_DIR=/Users/kapil/Desktop/open/robin/target PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- codex::tests::a_tool_or codex::tests::signed_out","level":"sampled"} evidence: Same promise. The command now builds in the caller's own folder	unchecked
+2026-12-24T19:07:20Z	dot-outbox	run	1781171	260061fb6207f656	exit 0, 44.5 s	holds
+2026-12-24T19:08:05Z	dot-journey	run	1781171	4c945aa0440f8235	exit 0, 32 s	holds
+2026-12-24T19:08:38Z	new-messages-answered	run	1781171	5b588b51958192f0	exit 0, 3.6 s	holds
+2026-12-24T19:08:43Z	mail-draft-once	run	1781171	3c62a506dc8521c6	exit 0, 151.2 s	holds
+2026-12-24T19:11:15Z	dot-link-once	run	1781171	2d3c047460187e36	exit 0, 152.5 s	holds
+2026-12-24T19:13:49Z	app-contracts	run	1781171	8372559bf561ed72	exit 0, 153.2 s	holds
 2026-12-24T19:15:27Z	codex-no-tools	run	78b671a	ee3865efdced8faa	exit 0, 59.9 s	holds
 2026-12-24T19:16:28Z	codex-lifecycle	run	78b671a	ee3865efdced8faa	exit 0, 11.3 s	holds
+2026-12-24T19:16:28Z	new-messages-answered	sync	1781171	5b588b51958192f0	dot.rs and the region dot of main.rs are new code: the outbox and the link. The typed words test still gets its answer at once and the audit holds none of the text	holds
+2026-12-24T19:16:29Z	app-contracts	sync	1781171	8372559bf561ed72	DotLink.swift now asks the Mac through a function the tests replace, checks the signature and notes the opened reference. The messages and answers in contracts.json are the same	holds
 2026-12-24T19:16:41Z	brain-fallback	run	78b671a	a3f058d1faa7cc6e	exit 0, 4.3 s	holds
 2026-12-24T19:16:46Z	settings-values	run	78b671a	e3f504f355215df2	exit 0, 0.7 s	holds
 2026-12-24T19:16:49Z	new-messages-answered	run	78b671a	5923913ea8e3e7bc	exit 0, 38.4 s	holds
@@ -168,9 +184,24 @@ ts	id	event	commit	hash	note	result
 2026-12-24T20:09:21Z	asking-words	run	7393797	f93d4f1cba45ae9c	exit 0, 88.5 s	holds
 2026-12-24T20:20:51Z	task-steer	run	7393797	e3b123c1bf15b2fc	exit 0, 7.6 s	holds
 2026-12-24T20:31:07Z	typed-words	run	7393797	0046db201ca33f55	exit 0, 9.7 s	holds
+2026-12-24T20:37:00Z	dot-outbox	run	5e8b802	89600e95c2451e1a	exit 0, 147 s	holds
+2026-12-24T20:39:29Z	dot-journey	run	5e8b802	c293bc64937b6bc9	exit 0, 67.7 s	holds
+2026-12-24T20:40:40Z	new-messages-answered	run	5e8b802	e7f87faa2799823b	exit 0, 9.1 s	holds
+2026-12-24T20:40:51Z	wire-contracts	run	5e8b802	d40ea5086753218b	exit 0, 1.3 s	holds
+2026-12-24T20:40:56Z	dot-link-once	run	5e8b802	c153fd96ffb2f6d2	exit 0, 262.6 s	holds
+2026-12-24T20:45:22Z	app-contracts	run	5e8b802	8f866ea3bed7ee45	exit 0, 360.4 s	holds
 2026-12-24T21:12:20Z	task-steer	mutate	7393797	e3b123c1bf15b2fc	killed 8, survived 1, invalid 0. 9 planted. Report in verify/mutation/task-steer.txt	killed 8 of 9
 2026-12-24T21:29:41Z	typed-words	mutate	7393797	0046db201ca33f55	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/typed-words.txt	killed 2 of 2
+2026-12-24T21:37:19Z	dot-outbox	mutate	5e8b802	89600e95c2451e1a	killed 10, survived 0, invalid 0. 10 planted. Report in verify/mutation/dot-outbox.txt	killed 10 of 10
+2026-12-24T21:38:54Z	dot-journey	mutate	5e8b802	c293bc64937b6bc9	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/dot-journey.txt	killed 1 of 1
 2026-12-24T21:43:58Z	asking-words	mutate	7393797	f93d4f1cba45ae9c	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/asking-words.txt	killed 4 of 4
+2026-12-24T21:45:00Z	dot-link-once	mutate	5e8b802	c153fd96ffb2f6d2	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/dot-link-once.txt	killed 2 of 2
+2026-12-24T21:45:32Z	dot-outbox	sync	5e8b802	89600e95c2451e1a	Codex after the dot writes the words again, a salted hash knows the same words after a restart, a long request is shown in parts and cards that come by themselves wait for an answer on the screen. Ten defects planted there, ten caught	holds
+2026-12-24T21:45:34Z	dot-journey	sync	5e8b802	c293bc64937b6bc9	The loop tells the dot whether an answer is on the screen, and Open ChatGPT goes to the app as a draft without a text	holds
+2026-12-24T21:45:35Z	dot-link-once	sync	5e8b802	c153fd96ffb2f6d2	A draft without a text brings the same signed app to the front and opens no link. With a text nothing changed	holds
+2026-12-24T21:45:38Z	app-contracts	sync	5e8b802	8f866ea3bed7ee45	DotLink.swift takes an empty text. The messages and answers in contracts.json are the same	holds
+2026-12-24T21:45:40Z	wire-contracts	sync	5e8b802	d40ea5086753218b	ipc.rs: only the comment of DotDraft changed	holds
+2026-12-24T21:45:42Z	new-messages-answered	sync	5e8b802	e7f87faa2799823b	dot.rs and the region dot of main.rs changed. The typed words still get their answer at once	holds
 2026-12-24T21:55:31Z	task-steer	mutate	acb9fff	5aa7c3cabb6de456	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/task-steer.txt	killed 1 of 1
 2026-12-24T21:55:32Z	task-steer	run	acb9fff	5aa7c3cabb6de456	exit 0, 29.2 s	holds
 2026-12-24T21:57:39Z	task-steer	sync	4b9bb63	5aa7c3cabb6de456	Read plan_content, whole_goal, judge, again and end: step words and the refusal reason are in the block, added words go with the goal, a paste stays content	holds

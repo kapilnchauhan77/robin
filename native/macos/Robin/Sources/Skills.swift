@@ -25,6 +25,10 @@ enum Skills {
 
     /// Ids of Mail messages composed by `mail.compose` in this run. `mail.send_draft` sends only these.
     private static var composed: Set<Int> = []
+    /// Drafts that went to Mail to be sent. Mail may have sent one without an answer, so none is sent a second time.
+    private static var handedOver: Set<Int> = []
+    /// Runs a script in Mail. Tests put a Mail of their own here.
+    static var mail = AppleScriptCall.run
     private static let store = EKEventStore()
 
     static func run(_ name: String, _ args: [String: Any], _ done: @escaping @MainActor (Bool, String?, Any?) -> Void) {
@@ -98,12 +102,14 @@ enum Skills {
         """
         let list = NSAppleEventDescriptor.list()
         for (i, a) in to.enumerated() { list.insert(NSAppleEventDescriptor(string: a), at: i + 1) }
-        AppleScriptCall.run(src, handler: "compose", [list, NSAppleEventDescriptor(string: subject), NSAppleEventDescriptor(string: body)], notAllowed: mailNotAllowed) { r in
+        mail(src, "compose", [list, NSAppleEventDescriptor(string: subject), NSAppleEventDescriptor(string: body)], mailNotAllowed) { r in
             switch r {
             case .failure(let e): done(false, e.message, nil)
             case .success(let d):
                 let id = Int(d.int32Value)
                 composed.insert(id)
+                // Mail counts from the start again after it was quit: this is another draft.
+                handedOver.remove(id)
                 done(true, nil, ["id": id])
             }
         }
@@ -111,7 +117,9 @@ enum Skills {
 
     private static func mailSendDraft(_ args: [String: Any], _ done: @escaping SkillDone) {
         guard let id = SkillArgs.int(args["id"], 1...Int(Int32.max), default: nil) else { return done(false, "id must be the id mail.compose returned", nil) }
-        guard composed.contains(id) else { return done(false, "that draft was not composed by Robin in this run", nil) }
+        guard !handedOver.contains(id) else { return done(false, "that draft may already have been sent. Do not send it again. Look in the Sent mailbox first", nil) }
+        guard composed.remove(id) != nil else { return done(false, "that draft was not composed by Robin in this run", nil) }
+        handedOver.insert(id)
         let src = """
         on sendDraft(theId)
             tell application "Mail"
@@ -123,14 +131,14 @@ enum Skills {
             return "sent"
         end sendDraft
         """
-        AppleScriptCall.run(src, handler: "sendDraft", [NSAppleEventDescriptor(int32: Int32(id))], notAllowed: mailNotAllowed) { r in
+        mail(src, "sendDraft", [NSAppleEventDescriptor(int32: Int32(id))], mailNotAllowed) { r in
             switch r {
             case .failure(let e):
+                // macOS did not let Robin near Mail, so nothing was sent.
+                if e.message == mailNotAllowed, handedOver.remove(id) != nil { composed.insert(id) }
                 let gone = e.message.contains("Can\u{2019}t get") || e.message.contains("Can't get")
                 done(false, gone ? "the draft is no longer open in Mail" : e.message, nil)
-            case .success:
-                composed.remove(id)
-                done(true, nil, ["sent": true])
+            case .success: done(true, nil, ["sent": true])
             }
         }
     }
@@ -154,7 +162,7 @@ enum Skills {
             return out
         end unread
         """
-        AppleScriptCall.run(src, handler: "unread", [NSAppleEventDescriptor(int32: Int32(limit))], notAllowed: mailNotAllowed) { r in
+        mail(src, "unread", [NSAppleEventDescriptor(int32: Int32(limit))], mailNotAllowed) { r in
             switch r {
             case .failure(let e): done(false, e.message, nil)
             case .success(let d):

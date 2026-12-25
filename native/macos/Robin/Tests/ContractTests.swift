@@ -10,7 +10,7 @@ extension Tests {
         let all = (try? JSONSerialization.jsonObject(with: Data(contentsOf: url))) as? [String: [String: [String: Any]]]
         return all?[side] ?? [:]
     }
-    private static func same(_ a: [String: Any]?, _ b: [String: Any]?) -> Bool {
+    static func same(_ a: [String: Any]?, _ b: [String: Any]?) -> Bool {
         guard let a, let b else { return false }
         return (a as NSDictionary).isEqual(to: b)
     }
@@ -119,11 +119,9 @@ extension Tests {
 
     static func dotDrafts() {
         var sent: [[String: Any]] = []
-        let dot = DotLink { sent.append($0) }
+        let dot = DotLink(file: URL(fileURLWithPath: "/dev/null")) { sent.append($0) }
         guard let d = DotDraft(contracts("to_app")["dot_draft"] ?? [:]) else { return check(false, "a draft for the dot") }
         check(d == DotDraft(["ref": "d7", "text": "Plan a dinner with Dana for eight"]), "its text")
-        dot.draft(d)
-        check(sent.count == 1 && same(sent.first, ["type": "dot_drafted", "ref": "d7", "ok": false, "code": "no_app"]), "robind hears at once that no link was opened")
         dot.answer("d7", .typing)
         check(same(sent.last, contracts("to_daemon")["dot_drafted"]), "why not")
         dot.answer("d7", nil)

@@ -1,0 +1,25 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --test smoke -- dot
+# defect: crates/robind/src/main.rs:899 edit: a card of the dot takes away what the user reads
+# exit: 101
+# digest: c4face861e36648c
+FAIL  dot-journey. a planted defect made the check fail at crates/robind/src/main.rs:899: edit: a card of the dot takes away what the user reads (exit 101)
+running 3 tests
+.. 2/3
+home::a_dot_card_that_comes_by_itself_leaves_the_card_the_user_is_reading --- FAILED
+
+failures:
+
+---- home::a_dot_card_that_comes_by_itself_leaves_the_card_the_user_is_reading stdout ----
+
+thread 'home::a_dot_card_that_comes_by_itself_leaves_the_card_the_user_is_reading' (95566943) panicked at crates/robind/tests/smoke.rs:943:9:
+after 1.98569675s of 5000 ms
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    home::a_dot_card_that_comes_by_itself_leaves_the_card_the_user_is_reading
+
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 23 filtered out; finished in 12.86s
+
+error: test failed, to rerun pass `-p robind --test smoke`

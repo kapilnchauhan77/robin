@@ -165,7 +165,7 @@ App to daemon:
 | `provider_key_changed` | `provider` (string) | the Keychain item of this provider was written or removed |
 | `provider_test` | `id` (int), `provider`, `model` (strings) | ask this model one small question. Answered with `provider_done` |
 | `provider_models` | `id` (int), `provider` | list its models. Answered with `provider_done` |
-| `dot_drafted` | `ref` (string), `ok` (bool), `code` (only when not ok) | the answer to `dot_draft`. `ok`: macOS opened the link, nothing more. `code`: `no_app`, `not_openai`, `refused`, or `typing` (a key was pressed in the last second, so nothing was opened) |
+| `dot_drafted` | `ref` (string), `ok` (bool), `code` (only when not ok) | the answer to `dot_draft`. `ok`: macOS opened the link, or for an empty `text` the app, nothing more. `code`: `no_app`, `not_openai`, `refused`, or `typing` (a key was pressed in the last second, so nothing was opened) |
 
 Daemon to app:
 
@@ -177,7 +177,7 @@ Daemon to app:
 | `task_state` | below | a task changed. Sent on each change, never on a timer |
 | `heard` | `utt` (int), `text`, `stage` | the words of one sentence to Robin. `live`: they still change. `sent`: Robin acts on them. `joined`: taken as more words for the sentence before |
 | `provider_done` | `id`, `ok`, `code` (a provider's code or null), `first_ms` (int or null: from the question to the first word), `models` (strings, empty for `provider_test`) | an answer |
-| `dot_draft` | `ref`, `text` | put this text in the message box of the user's dot. The app builds the link itself and opens it at most once for one `ref`, also after a restart of either side |
+| `dot_draft` | `ref`, `text` | put this text in the message box of the user's dot. The app builds the link itself and opens it at most once for one `ref`, also after a restart of either side. An empty `text` opens no link: the same app only comes to the front |
 
 `choice_card` gains `click_only` (bool, sent only when true): neither Return nor a spoken yes answers it. Esc still says no. `ink` gains `add` (bool, sent only when true): keep the marks that are up. `settings_set.value` can be any JSON value.
 

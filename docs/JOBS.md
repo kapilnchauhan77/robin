@@ -46,6 +46,27 @@ Wake word needed.
 
 `audit.jsonl`: `{kind:"jobs", event, job, job_kind, ...}`. Events: `start` (`eta_ms`, `running`), `done` and `failed` (`ms`, `eta_ms`, `ok`, `steps`), `late` (`eta_ms`, `late`: how many times), `status` (`running`), `cancelled`, `auto_start` (a heavy request started its job), `offer`. Ids and counts only: never a label, goal, question, path, document name or answer. A question on a document also writes `{kind:"agents", event:"doc_question", found}` (how many documents fit) and its `result` carries `doc: true`. Logs say `codemap <id> components=<n> kept_files=<n> dropped=<n>`. Eval runs (`ROBIN_EVAL=1`) start no jobs, speak nothing and write no job records.
 
-## 6. Not verified live
+## 6. The user's dot
+
+A dot is the user's agent in ChatGPT. OpenAI offers no interface for it, only a link that fills the message box of the ChatGPT app. dot.rs keeps the requests, `DotLink.swift` opens the link.
+
+- The message is the user's own words, then "Reply in this thread." and a reference like `[R-7K2Q]`. Nothing from the screen, the history, files or connectors goes with it.
+- "Ask my dot to ..." opens the link at once. When Robin chose the dot, or a key was pressed in the last second, a card shows the whole message first: "This sounds like work for your dot." with **Open in ChatGPT** / **Do it here** / **Ask Codex** / **Cancel**. A message too long for one card comes in parts: "Part 1 of 3." and **Next part**, on the last one **First part**. Every card about the dot is answered by click only, because the click moves the keyboard to ChatGPT, where the next Return sends.
+- Robin never presses Return in ChatGPT. That key is the user's OK.
+- After the link opened: "Is your text in your dot's message box?" with **It's there** / **Ask Codex** / **Copy text**. Robin cannot see whether it arrived: without a dot ChatGPT drops the text. "It's there" sets `dot_confirmed` in settings.json, and from then on the card only says to press Return.
+- The app says nothing within 10 seconds, or it or robind stopped in between: "I'm not sure ChatGPT opened." with **Open ChatGPT** (no text, and the same app or the web page) / **Copy text** / **Ask Codex**. No link opens a second time. robind writes `sending` before it asks the app, and the app notes the reference in `dot-opened.json` before it opens the link.
+- The app opens the link only with the app `com.openai.codex` signed by OpenAI's team. Without it, or when macOS does not open the link, the message is copied and `https://chatgpt.com/dots` opens. The text is never in an address.
+- The same words within 2 minutes show the open card and make no second draft, also after a restart. Case, spaces and the mark at the end do not count. Any other difference does, such as a decimal point: a corrected request is a new one.
+- **Ask Codex** gives the same words to Codex on this Mac as a research job (section 2), read only. Its start card says "It can read and answer. It can't send or book anything." When it fails or cannot start: "Nothing has run. I kept your request." or "Codex gave no answer. I kept your request." with **Try again** / **Copy text**. `dot_channel: "off"` goes there straight away. `"email"` uses the link until sending mail is built.
+- "How's it going?" with no job running, within an hour of a request, tells about the dot: "I put this in your dot's message box at 14:05. I can't see what happened after that." with **Open dot** / **Done** / **Ask Codex**.
+- A card waits until no other card waits for its answer and no lesson runs. One that does not follow at once from what the user said or clicked also waits until no answer, ink or task is there, because a card with buttons takes an answer off the screen. One that another card replaced comes back, twice at most.
+
+Each request is a file `~/Robin/outbox/<reference>.json` (0600, folder 0700) with the words, the state and two times. The words are deleted when the link was opened and the user has confirmed the dot once, when Codex answered, and when the user ends the request. **Ask Codex** writes them again until Codex has answered. For the rest of the 2 minutes a salted hash of deleted words stays, to know the same request again. The file goes after 7 days. A request that cannot be written there is not sent.
+
+`audit.jsonl`: `{kind:"dot", event, ref, state, channel, rule}`. Events: `state`, `drafted` (`ok`, `code`), `button` (`button`), `status`, `again`, `not_saved`. Never the words. Eval runs hand nothing over.
+
+## 7. Not verified live
 
 Unit tests cover the phrases, ETA defaults and median, the history file's mode and contents, the start card, its Cancel button and speech, the limits (also for document questions and started research), the half-way and late cards past 3 updates, the overdue status, no speech during a lesson, the ready card that waits while busy and its replacement, status, cancel, read-only heavy requests starting at once, the project named in a request, the secret filter, the answer file's removal and eval mode, and for documents the phrases, matching, the job's arguments, the answer card and the cited lines, on fixture files. One real code map ran on this repository (see the handover); no real document map or document question has run. Not yet run through the app: the speech, the cards and a real cancel.
+
+The dot: tests cover the states, the cards, restarts and the link with a stand-in for macOS. No link has been opened in the real ChatGPT app, so it is not known that the text arrives there. engine.rs does not know "ask my dot to ..." yet: until it sends `dot::Hook::Ask`, no spoken or typed words reach this part.

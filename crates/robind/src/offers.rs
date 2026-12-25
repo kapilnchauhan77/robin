@@ -87,7 +87,8 @@ pub struct CardsUp {
     pub guide: bool,
     pub monitor: bool,
     pub agents: bool,
-    /// A card the user asked for: "Forget X?", "Which project?", a job's cards ([`crate::jobs::Jobs::asked_card_up`]).
+    /// A card the user asked for: "Forget X?", "Which project?", a failed model's, the dot's or a job's
+    /// ([`crate::jobs::Jobs::asked_card_up`]).
     pub asked: bool,
 }
 

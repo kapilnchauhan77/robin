@@ -29,6 +29,7 @@ struct Tests {
         settingsFileTests()
         settingsTests()
         contractTests()
+        dotTests()
         growingAnswer()
         jobOfAnAnswer()
         growingCardStaysInPlace()

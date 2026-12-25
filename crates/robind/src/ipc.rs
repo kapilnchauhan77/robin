@@ -692,7 +692,8 @@ pub enum Outgoing {
         /// `provider_models`: the names, as `provider_test` takes them.
         models: Vec<String>,
     },
-    /// Put this text in the message box of the user's dot. One `ref` opens the link at most once. Never logged.
+    /// Put this text in the message box of the user's dot. One `ref` opens the link at most once. An empty
+    /// text opens no link: ChatGPT only comes to the front. Never logged.
     DotDraft {
         #[serde(rename = "ref")]
         reference: String,

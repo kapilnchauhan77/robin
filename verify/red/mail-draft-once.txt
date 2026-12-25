@@ -1,0 +1,59 @@
+# made by 100x verify mutate
+# command: ./scripts/test-swift.sh
+# defect: native/macos/Robin/Sources/Skills.swift:122 edit: a second try is not told that the draft may have gone
+# exit: 1
+# digest: 2b84416a923b98fe
+FAIL  mail-draft-once. a planted defect made the check fail at native/macos/Robin/Sources/Skills.swift:122: edit: a second try is not told that the draft may have gone (exit 1)
+2026-12-24 23:55:22.131 [robin] dot d7 typing
+2026-12-24 23:55:22.132 [robin] dot d7 opened
+2026-12-24 23:55:22.331 [robin] card shown chars=11 at -1976,1571 112x39 ttl=60000ms
+2026-12-24 23:55:22.332 [robin] card hidden
+2026-12-24 23:55:22.373 [robin] card hidden
+2026-12-24 23:55:22.373 [robin] card l1 dropped (closed by the user)
+2026-12-24 23:55:22.396 [robin] card shown chars=5 at -1956,1571 72x39 ttl=60000ms
+2026-12-24 23:55:22.398 [robin] card hidden
+2026-12-24 23:55:22.530 [robin] card shown chars=22 at -2005,1571 169x39 ttl=60000ms
+2026-12-24 23:55:22.562 [robin] card shown chars=13 at -1979,1571 117x39 ttl=60000ms
+2026-12-24 23:55:22.563 [robin] card hidden
+2026-12-24 23:55:22.565 [robin] card l2 dropped (closed by the user)
+2026-12-24 23:55:23.156 [robin] card shown chars=11 at -1976,1571 112x39 ttl=60000ms
+2026-12-24 23:55:23.159 [robin] card hidden
+2026-12-24 23:55:23.207 [robin] card hidden
+2026-12-24 23:55:23.255 [robin] card hidden
+2026-12-24 23:55:23.255 [robin] skill mail.compose ok=true ms=0
+2026-12-24 23:55:23.255 [robin] skill mail.send_draft ok=false ms=0
+2026-12-24 23:55:23.255 [robin] skill mail.send_draft ok=false ms=0
+2026-12-24 23:55:23.255 [robin] skill mail.compose ok=true ms=0
+2026-12-24 23:55:23.255 [robin] skill mail.send_draft ok=true ms=0
+2026-12-24 23:55:23.255 [robin] skill mail.compose ok=true ms=0
+2026-12-24 23:55:23.255 [robin] skill mail.send_draft ok=false ms=0
+2026-12-24 23:55:23.255 [robin] skill mail.send_draft ok=true ms=0
+2026-12-24 23:55:23.258 [robin] skill mail.compose ok=true ms=2
+2026-12-24 23:55:23.258 [robin] skill mail.send_draft ok=false ms=0
+2026-12-24 23:55:23.258 [robin] skill mail.send_draft ok=false ms=0
+2026-12-24 23:55:23.258 [robin] skill mail.send_draft ok=false ms=0
+2026-12-24 23:55:23.258 [robin] skill mail.compose ok=true ms=0
+2026-12-24 23:55:23.258 [robin] skill mail.send_draft ok=true ms=0
+2026-12-24 23:55:23.346 [robin] dot R-7K2Q opened
+2026-12-24 23:55:23.357 [robin] dot R-7K2Q not opened again
+2026-12-24 23:55:23.372 [robin] dot R-7K2Q not opened again
+2026-12-24 23:55:23.383 [robin] dot R-2222 opened
+2026-12-24 23:55:23.395 [robin] dot R-7K2Q no_app
+2026-12-24 23:55:23.411 [robin] dot R-7K2Q not_openai
+2026-12-24 23:55:23.424 [robin] dot R-7K2Q refused
+2026-12-24 23:55:23.443 [robin] dot R-7K2Q refused
+2026-12-24 23:55:23.463 [robin] dot R-7K2Q typing
+2026-12-24 23:55:23.477 [robin] dot R-7K2Q opened
+2026-12-24 23:55:23.630 [robin] card shown chars=6 at -1958,1571 76x39 ttl=8000ms
+2026-12-24 23:55:23.634 [robin] card hidden
+2026-12-24 23:55:23.760 [robin] card shown chars=22 at -2180,1571 520x39 ttl=8000ms
+2026-12-24 23:55:23.761 [robin] card hidden
+2026-12-24 23:55:23.810 [robin] card shown chars=22 at -2180,-295 520x39 ttl=8000ms
+2026-12-24 23:55:23.810 [robin] card hidden
+2026-12-24 23:55:23.822 [robin] card shown chars=22 at -2180,646 520x39 ttl=8000ms
+2026-12-24 23:55:23.822 [robin] card shown chars=6 at -1958,1571 76x39 ttl=8000ms
+2026-12-24 23:55:24.365 [robin] card hidden
+FAILED line 134: and says why: that draft was not composed by Robin in this run
+FAILED line 148: sent once after the user allowed it
+FAILED line 152: a new draft with an old number goes out
+3 failed

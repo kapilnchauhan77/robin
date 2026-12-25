@@ -167,6 +167,8 @@ pub struct Job {
     key: Option<String>,
     half_told: bool,
     late: u32,
+    /// The request for the user's dot that Codex answers instead (its reference, dot.rs).
+    dot: Option<String>,
 }
 
 impl Job {
@@ -190,6 +192,26 @@ pub enum JOut {
     DoHere(Here),
     /// The map a "ready" card offered will not be used (Later, expired, replaced): the daemon forgets it.
     Discard(Then),
+    /// What became of a request for the user's dot that Codex got ([`Jobs::for_dot`]).
+    Dot { reference: String, end: DotJob },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DotJob {
+    /// No job started for it.
+    Refused,
+    Started,
+    Answered,
+    Failed,
+    Cancelled,
+}
+
+/// A request for the dot on its way to Codex: its job has not started yet.
+struct ForDot {
+    reference: String,
+    words: String,
+    /// No job by then: none will come.
+    until: f64,
 }
 
 /// A size bucket for the ETA history: by files for a code map, by lines for a document, one bucket for the rest.
@@ -386,6 +408,9 @@ pub struct Jobs {
     lesson: bool,
     /// Nothing is on screen that a choice card would replace ([`Screen`]): the start card can have its Cancel button.
     screen_free: bool,
+    for_dot: Vec<ForDot>,
+    /// The next job to start is for this one of them.
+    claimed: Option<String>,
 }
 
 /// What robind last put on screen, so a job's start card does not replace it: a choice card (in the app a new one
@@ -431,12 +456,17 @@ impl Screen {
     }
 
     /// The choice card on screen that still waits for an answer.
-    fn waiting(&self, now: f64) -> Option<&str> {
+    pub fn waiting(&self, now: f64) -> Option<&str> {
         self.choice.as_ref().filter(|c| c.1 > now).map(|c| c.0.as_str())
     }
 
     pub fn free(&self, now: f64) -> bool {
-        self.choice.as_ref().is_none_or(|c| c.1 <= now) && now >= self.shown_until
+        self.waiting(now).is_none() && !self.reading(now)
+    }
+
+    /// An answer, another card without buttons or ink is up.
+    pub fn reading(&self, now: f64) -> bool {
+        now < self.shown_until
     }
 }
 
@@ -444,7 +474,7 @@ impl Jobs {
     /// `path`: the history file (None in tests): read now, written after each finished job.
     pub fn new(path: Option<PathBuf>) -> Jobs {
         let history = path.as_deref().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| parse_history(&t)).unwrap_or_default();
-        Jobs { jobs: vec![], history, path, eval: false, voice: true, next: 0, pending: None, answer: None, ready: None, cancel: None, offer: None, lesson: false, screen_free: true }
+        Jobs { jobs: vec![], history, path, eval: false, voice: true, next: 0, pending: None, answer: None, ready: None, cancel: None, offer: None, lesson: false, screen_free: true, for_dot: vec![], claimed: None }
     }
 
     /// An eval run: no jobs, no speech.
@@ -458,8 +488,8 @@ impl Jobs {
     }
 
     /// A card the user asked for is on screen and unanswered: one of the jobs' cards or one of `others` ("Forget X?",
-    /// "Which project?"). No unasked card replaces it. Read from the screen, as an id kept for a card that the app never
-    /// answered would hold every unasked card back.
+    /// "Which project?", a failed model's, the dot's). No unasked card replaces it. Read from the screen, as an id kept
+    /// for a card that the app never answered would hold every unasked card back.
     pub fn asked_card_up<const N: usize>(&self, screen: &Screen, now: f64, others: [Option<&str>; N]) -> bool {
         screen.waiting(now).is_some_and(|id| self.owns(id) || others.contains(&Some(id)))
     }
@@ -541,17 +571,28 @@ impl Jobs {
         let answer = self.answer.take().filter(|a| now - a.2 < ANSWER_KEEP_MS);
         // With the answer's id: Esc on that answer ends this too.
         let speech = answer.as_ref().map(|a| format!("jb.{}", a.0));
+        let dot = self.claimed.take();
         if let Some(why) = self.refuse(kind, key.as_deref()) {
-            if !self.eval {
+            if let Some(reference) = dot {
+                // Its own card says that nothing ran.
+                out.push(JOut::Dot { reference, end: DotJob::Refused });
+            } else if !self.eval {
                 out.push(JOut::Send(Outgoing::Card { text: why, ttl_ms: CARD_TTL_MS, error: true }));
             }
             return out;
         }
         let eta = self.eta(kind, files);
         let label: String = label.chars().take(60).collect();
-        self.jobs.push(Job { id: id.into(), kind, label: label.clone(), started: now, eta_ms: eta, steps: 0, state: State::Running, size: size_bucket(kind, files), then, key, half_told: false, late: 0 });
+        self.jobs.push(Job { id: id.into(), kind, label: label.clone(), started: now, eta_ms: eta, steps: 0, state: State::Running, size: size_bucket(kind, files), then, key, half_told: false, late: 0, dot: dot.clone() });
         let lead = if kind == Kind::Message { "I\u{2019}ve started a job" } else { "This needs a deeper look, so I\u{2019}ve started a job" };
-        let text = format!("{lead}: {label}. About {} min.", minutes(eta));
+        let text = match dot {
+            // The dot could have sent or booked something. The user hears that this cannot.
+            Some(reference) => {
+                out.push(JOut::Dot { reference, end: DotJob::Started });
+                format!("Codex is looking into this. It can read and answer. It can\u{2019}t send or book anything. About {} min.", minutes(eta))
+            }
+            None => format!("{lead}: {label}. About {} min.", minutes(eta)),
+        };
         if self.screen_free {
             self.next += 1;
             let cid = format!("jb.c{}", self.next);
@@ -576,6 +617,20 @@ impl Jobs {
         out
     }
 
+    /// Codex answers a request for the user's dot, read only. What becomes of it comes as [`JOut::Dot`].
+    pub fn for_dot(&mut self, now: f64, reference: &str, words: &str) -> Vec<JOut> {
+        if !self.room() {
+            return vec![JOut::Dot { reference: reference.into(), end: DotJob::Refused }];
+        }
+        self.for_dot.push(ForDot { reference: reference.into(), words: words.into(), until: now + ANSWER_KEEP_MS });
+        vec![JOut::StartHeavy { goal: words.into(), kind: Kind::Research }]
+    }
+
+    /// A run with `prompt` is about to start: is it the one for the dot?
+    pub fn claim(&mut self, prompt: Option<&str>) {
+        self.claimed = self.for_dot.iter().position(|d| Some(d.words.as_str()) == prompt).map(|i| self.for_dot.remove(i).reference);
+    }
+
     /// The job reported `steps` events so far.
     pub fn progress(&mut self, id: &str, steps: u32) {
         if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
@@ -592,6 +647,9 @@ impl Jobs {
         j.state = if ok { State::Done } else { State::Failed };
         let ms = (now - j.started).max(0.0);
         out.push(JOut::Audit(json!({"t": now, "kind": "jobs", "event": j.state.as_str(), "job": id, "job_kind": j.kind.as_str(), "ms": ms.round(), "eta_ms": j.eta_ms.round(), "ok": ok, "steps": j.steps})));
+        if let Some(reference) = j.dot.take() {
+            out.push(JOut::Dot { reference, end: if ok { DotJob::Answered } else { DotJob::Failed } });
+        }
         if ok {
             self.history.push((j.kind, j.size, ms));
             let same: Vec<usize> = self.history.iter().enumerate().filter(|(_, h)| h.0 == j.kind && h.1 == j.size).map(|(i, _)| i).collect();
@@ -629,6 +687,9 @@ impl Jobs {
     pub fn tick(&mut self, now: f64, busy: bool) -> Vec<JOut> {
         let mut out = vec![];
         let mut say = vec![];
+        while let Some(i) = self.for_dot.iter().position(|d| now + 0.5 >= d.until) {
+            out.push(JOut::Dot { reference: self.for_dot.remove(i).reference, end: DotJob::Refused });
+        }
         for j in self.jobs.iter_mut() {
             let elapsed = now - j.started;
             if elapsed >= j.eta_ms {
@@ -683,6 +744,7 @@ impl Jobs {
             .iter()
             .map(|j| if !j.half_told { j.started + j.eta_ms / 2.0 } else { j.started + j.eta_ms })
             .chain(self.pending.as_ref().map(|p| p.1))
+            .chain(self.for_dot.iter().map(|d| d.until))
             .reduce(f64::min)
     }
 
@@ -816,6 +878,7 @@ impl Jobs {
             };
             let j = self.jobs.remove(i);
             out.push(JOut::Kill { id: j.id.clone() });
+            out.extend(j.dot.map(|reference| JOut::Dot { reference, end: DotJob::Cancelled }));
             out.push(JOut::Send(Outgoing::Card { text: format!("Cancelled the job: {}.", j.label), ttl_ms: 5000, error: false }));
             out.push(JOut::Audit(json!({"t": now, "kind": "jobs", "event": State::Cancelled.as_str(), "job": j.id, "job_kind": j.kind.as_str(), "ms": (now - j.started).max(0.0).round(), "eta_ms": j.eta_ms.round(), "ok": false})));
         }
@@ -1316,5 +1379,40 @@ mod tests {
         assert_eq!(j.running(), 0);
         assert!(j.on_hook(0.0, &Hook::Status).is_empty());
         assert!(j.offer(0.0, "g", Kind::Research, "", Here::Look { id: "l1".into(), say: "x".into() }).is_empty());
+    }
+
+    #[test]
+    fn a_request_for_the_dot_goes_to_codex_and_says_what_codex_cannot_do() {
+        let end = |o: &[JOut]| o.iter().filter_map(|o| if let JOut::Dot { reference, end } = o { Some((reference.clone(), *end)) } else { None }).collect::<Vec<_>>();
+        let mut j = Jobs::new(None);
+        assert_eq!(j.for_dot(0.0, "R-7K2Q", "book a table"), [JOut::StartHeavy { goal: "book a table".into(), kind: Kind::Research }]);
+        // Another question starts first.
+        j.claim(Some("why is the sky blue"));
+        assert!(end(&j.start(0.0, "a", Kind::Research, "asking Codex", 0, Then::Agents, None)).is_empty());
+        j.claim(Some("book a table"));
+        let o = j.start(0.0, "b", Kind::Research, "asking Codex", 0, Then::Agents, None);
+        assert_eq!(end(&o), [("R-7K2Q".into(), DotJob::Started)]);
+        assert!(cards(&o)[0].contains("It can read and answer. It can\u{2019}t send or book anything."), "{o:?}");
+        assert!(end(&j.finish(1.0, "a", true, None, false)).is_empty());
+        assert_eq!(end(&j.finish(1.0, "b", true, None, false)), [("R-7K2Q".into(), DotJob::Answered)]);
+
+        for (id, last) in [("c", DotJob::Failed), ("d", DotJob::Cancelled)] {
+            j.for_dot(2.0, id, "book a table");
+            j.claim(Some("book a table"));
+            let o = j.start(2.0, id, Kind::Research, "asking Codex", 0, Then::Agents, None);
+            let cid = o.iter().find_map(|o| if let JOut::Send(Outgoing::LessonCard { id, .. }) = o { Some(id.clone()) } else { None }).unwrap();
+            let o = if last == DotJob::Failed { j.finish(3.0, id, false, None, false) } else { j.on_choice(3.0, &cid, true, None) };
+            assert_eq!(end(&o), [(id.to_string(), last)]);
+        }
+
+        // No run came of it, or there is no room: the request is told, so that it does not wait for ever.
+        j.for_dot(10.0, "R-2222", "book a table");
+        assert_eq!(j.next_deadline(), Some(10.0 + ANSWER_KEEP_MS));
+        assert!(end(&j.tick(29_000.0, false)).is_empty());
+        assert_eq!(end(&j.tick(10.0 + ANSWER_KEEP_MS, false)), [("R-2222".into(), DotJob::Refused)]);
+        for id in ["e", "f"] {
+            j.start(40_000.0, id, Kind::Research, "asking Codex", 0, Then::Agents, None);
+        }
+        assert_eq!(j.for_dot(40_000.0, "R-3333", "book a table"), [JOut::Dot { reference: "R-3333".into(), end: DotJob::Refused }]);
     }
 }

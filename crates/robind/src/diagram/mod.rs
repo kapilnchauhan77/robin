@@ -1715,7 +1715,6 @@ impl Ctl {
             let _ = std::fs::create_dir_all(&self.cwd);
             Session::spawn(self.next_sid, &claude, &step.model, effort(&step), &self.cwd, self.sess_tx.clone())
         };
-        };
         match spawned {
             Ok(s) => {
                 let mut slot = Slot::new(s, first, seed_rev);

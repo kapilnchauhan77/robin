@@ -2,12 +2,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+use unicode_normalization::UnicodeNormalization;
 
 const RESCAN_MIN: Duration = Duration::from_secs(60);
 
-/// Lowercase, drop ".app", drop punctuation, collapse spaces.
+/// Lowercase, one Unicode form (the file system may give an accent as its own character), drop ".app", drop punctuation,
+/// collapse spaces.
 pub fn normalize(s: &str) -> String {
-    let lower = s.to_lowercase();
+    let lower: String = s.to_lowercase().nfc().collect();
     let lower = lower.strip_suffix(".app").unwrap_or(&lower);
     let cleaned: String = lower
         .chars()
@@ -15,6 +17,12 @@ pub fn normalize(s: &str) -> String {
         .collect();
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
+
+/// Names people use that are no part of the app's own.
+const KNOWN_AS: &[(&str, &str)] =
+    &[("vs code", "visual studio code"), ("vscode", "visual studio code"), ("imessage", "messages"), ("system preferences", "system settings")];
+/// Words around a name that are not in it: "the Mail app", "Apple Notes", "MS Teams".
+const NAME_LEADS: &[&str] = &["the ", "apple ", "ms "];
 
 #[derive(Debug, Clone)]
 pub struct AppEntry {
@@ -179,6 +187,34 @@ impl AppIndex {
 
     fn names(&self) -> &[Vec<String>] {
         self.names.get_or_init(|| read_names(&self.entries))
+    }
+
+    /// When the apps were last read from disk.
+    pub fn scanned(&self) -> Option<Instant> {
+        self.last_scan
+    }
+
+    /// The installed apps a person means by `name`, by the names of their files: the app of that name, else the one that
+    /// runs as it, else each with those words in its name ("Chrome", "Photoshop").
+    pub fn meant(&self, name: &str) -> Vec<String> {
+        let said = normalize(name);
+        let said = KNOWN_AS.iter().find(|(n, _)| *n == said).map_or(said.as_str(), |(_, n)| n);
+        let short = NAME_LEADS.iter().find_map(|l| said.strip_prefix(l)).unwrap_or(said);
+        let short = short.strip_suffix(" app").unwrap_or(short);
+        if short.is_empty() {
+            return vec![];
+        }
+        let files = |test: &dyn Fn(&AppEntry) -> bool| self.entries.iter().filter(|e| test(e)).map(|e| e.name.clone()).collect::<Vec<_>>();
+        for name in [said, short] {
+            let mut found = files(&|e| e.file_names().iter().any(|n| n == name));
+            if found.is_empty() {
+                found = self.named(|n| n == name);
+            }
+            if !found.is_empty() {
+                return found;
+            }
+        }
+        files(&|e| format!(" {} ", e.norm).contains(&format!(" {short} ")))
     }
 
     /// `name` is an installed app's, by its file or as it is called while it runs.

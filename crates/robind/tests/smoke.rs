@@ -463,6 +463,22 @@ fn a_notification_is_forgotten_when_its_app_comes_onto_the_ignore_list() {
 }
 
 #[test]
+fn a_notification_is_also_forgotten_when_the_list_has_an_everyday_name_of_its_app() {
+    let dir = temp_dir();
+    std::fs::write(dir.join("settings.json"), "{\"notification_summaries\": true}").unwrap();
+    let child = robind(&dir).spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    send(&mut s, serde_json::json!({"type":"notification","app":"Mail","title":"Dana","body":"The slides, please.","t":now_ms()}));
+    std::fs::create_dir_all(d.dir.join("Robin")).unwrap();
+    std::fs::write(d.dir.join("Robin/rules.md"), "## Ignore apps\n- the Mail app\n").unwrap();
+    // The rules are read within 2 s, while nothing else wakes the daemon.
+    std::thread::sleep(Duration::from_secs(3));
+    send(&mut s, transcript(1, "Robin, what did I miss?", true, Some(now_ms() - 50.0)));
+    assert_eq!(card(&mut s, 20_000).expect("an answer").0, "Nothing needs you. No notifications since Robin started.");
+}
+
+#[test]
 fn turning_spoken_answers_off_stops_the_one_being_said() {
     let dir = temp_dir();
     let child = robind(&dir).env("FAKE_SAY", "A shopping list.").spawn().unwrap();

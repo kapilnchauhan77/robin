@@ -1349,7 +1349,8 @@ mod tests {
 
     #[test]
     fn unknown_rules_stop_every_look_but_the_one_asked_for() {
-        let r = Rules { unknown: true, ..rules() };
+        let mut r = rules();
+        r.unknown = true;
         let mut m = on();
         m.on_screen(T0, &screen("amb1", "Pages", "Report", &["Draft"]), &gate(&r));
         assert!(!m.has_glance());

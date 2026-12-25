@@ -7,3 +7,24 @@ test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 996 filtered out
 error: test failed, to rerun pass `-p robind --lib`
 FAIL apps::tests::an_app_is_known_by_the_name_it_runs_under
 FAIL hands::tests::a_rule_holds_for_the_name_an_app_runs_under
+
+Seeded defects, by hand, thirteen in one copy of rules.rs and hands.rs (no name lookup, no synonyms, no second read of rules.md, no check of the app in front, no act_cancel and others)
+test hands::tests::a_click_by_point_names_the_control_it_was_judged_by ... FAILED
+test hands::tests::a_confirm_button_asks_when_the_window_was_not_read_in_full ... FAILED
+test hands::tests::a_never_rule_refuses_other_words_for_the_same_thing ... FAILED
+test hands::tests::a_never_rule_saved_while_the_card_is_up_refuses_the_ok ... FAILED
+test hands::tests::a_step_planned_for_one_app_does_not_run_in_the_app_that_came_to_the_front ... FAILED
+test hands::tests::a_step_the_task_no_longer_waits_for_is_called_off ... FAILED
+test hands::tests::an_ignored_app_is_not_opened_or_used_from_another_app ... FAILED
+test hands::tests::the_app_ends_a_task_whose_step_would_land_in_an_ignored_app ... FAILED
+test hands::tests::the_card_for_a_draft_says_who_gets_which_mail ... FAILED
+test result: FAILED. 142 passed; 11 failed; 0 ignored; 0 measured; 914 filtered out; finished in 1.18s
+test rules::tests::a_heading_counts_as_people_write_it_and_an_unknown_one_is_reported ... FAILED
+test rules::tests::an_ignored_app_is_found_by_the_name_a_person_writes ... FAILED
+
+Seeded defects, by hand, eleven in three copies of rules.rs and hands.rs (an unknown heading ends nothing or counts nothing, no other wordings, no focus in keys and typing, an old draft under the same id, no count of further recipients)
+test hands::tests::a_never_rule_refuses_other_words_for_the_same_thing ... FAILED
+test hands::tests::the_card_for_a_draft_says_who_gets_which_mail ... FAILED
+test hands::tests::typing_and_keys_name_the_control_with_the_focus_they_were_judged_by ... FAILED
+test rules::tests::lines_under_an_unknown_heading_are_never_mixed_into_a_section_in_silence ... FAILED
+test result: FAILED. 104 passed; 4 failed; 0 ignored; 0 measured; 961 filtered out; finished in 0.15s

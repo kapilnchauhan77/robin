@@ -270,7 +270,8 @@ pub enum Outgoing {
         ax_only: bool,
     },
     /// Do one task step (docs/HANDS.md 1.6). `action`: one row of the action table, `el` an element id of
-    /// `snapshot`, `x, y` in global screen points.
+    /// `snapshot`, `x, y` in global screen points, `under` the element a click by point was judged by. The frame also names
+    /// the ignored apps (`look::frame`).
     Act {
         id: String,
         task: String,
@@ -278,6 +279,10 @@ pub enum Outgoing {
         #[serde(skip_serializing_if = "Option::is_none")]
         snapshot: Option<String>,
         action: serde_json::Value,
+    },
+    /// The task no longer waits for `act{id}`: what the app has not done of it yet, it leaves undone.
+    ActCancel {
+        id: String,
     },
     /// A card with two buttons. Enter presses `yes`, Esc presses `no`. Answered with `choice{id, ok}`; no answer
     /// before `ttl_ms` counts as no.

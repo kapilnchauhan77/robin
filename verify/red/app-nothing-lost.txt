@@ -1,117 +1,105 @@
 # made by 100x verify mutate
 # command: scripts/test-swift.sh
-# defect: native/macos/Robin/Sources/Ears.swift:309 edit: what is said right after a pause does not wait for the audio from before it
+# defect: native/macos/Robin/Sources/Ears.swift:551 edit: the next recogniser hears an order again that was sent just before the failure
 # exit: 1
-# digest: c3c3a9b83900ba91
-FAIL  app-nothing-lost. a planted defect made the check fail at native/macos/Robin/Sources/Ears.swift:309: edit: what is said right after a pause does not wait for the audio from before it (exit 1)
-2026-12-25 03:26:20.474 [robin] transcript u=1 words=5 final=false
-2026-12-25 03:26:20.582 [robin] kept audio worked through
-2026-12-25 03:26:20.582 [robin] transcript u=1 words=5 final=true
-2026-12-25 03:26:20.582 [robin] transcript u=2 words=3 final=false
-2026-12-25 03:26:22.107 [robin] transcript u=2 words=3 final=true
-2026-12-25 03:26:22.422 [robin] connected
-2026-12-25 03:26:22.454 [robin] recogniser started, 9999 ms of audio kept, 0 pieces dropped
-2026-12-25 03:26:22.556 [robin] kept audio worked through
-2026-12-25 03:26:22.558 [robin] transcript u=1 words=5 final=true
-2026-12-25 03:26:22.558 [robin] transcript u=2 words=3 final=false
-2026-12-25 03:26:24.079 [robin] transcript u=2 words=3 final=true
-2026-12-25 03:26:24.479 [robin] transcript u=1 words=1 final=false
-2026-12-25 03:26:24.479 [robin] dropped 1 message(s): daemon not reachable
-2026-12-25 03:26:26.039 [robin] transcript u=1 words=1 final=true
-2026-12-25 03:26:28.111 [robin] recogniser started, 14999 ms of audio kept, 50 pieces dropped
-2026-12-25 03:26:28.762 [robin] recogniser started, 400 ms of audio kept, 0 pieces dropped
-2026-12-25 03:26:28.767 [robin] connected
-2026-12-25 03:26:28.769 [robin] recogniser started, 100 ms of audio kept, 0 pieces dropped
-2026-12-25 03:26:29.125 [robin] kept audio worked through
-2026-12-25 03:26:29.336 [robin] transcript u=1 words=3 final=false
-2026-12-25 03:26:29.865 [robin] connected
-2026-12-25 03:26:29.868 [robin] recogniser started, 0 ms of audio kept, 0 pieces dropped
-2026-12-25 03:26:29.868 [robin] kept audio worked through
-2026-12-25 03:26:29.875 [robin] transcript u=1 words=3 final=false
-2026-12-25 03:26:31.431 [robin] transcript u=1 words=3 final=true
-2026-12-25 03:26:31.621 [robin] transcript u=2 words=3 final=false
-2026-12-25 03:26:32.878 [robin] recogniser started, 3200 ms of audio kept, 0 pieces dropped
-2026-12-25 03:26:32.879 [robin] transcript u=2 words=4 final=false
-2026-12-25 03:26:32.880 [robin] kept audio worked through
-2026-12-25 03:26:34.425 [robin] transcript u=2 words=4 final=true
-2026-12-25 03:26:34.791 [robin] connected
-2026-12-25 03:26:34.792 [robin] recogniser started, 0 ms of audio kept, 0 pieces dropped
-2026-12-25 03:26:34.792 [robin] kept audio worked through
-2026-12-25 03:26:34.801 [robin] transcript u=1 words=2 final=false
-2026-12-25 03:26:34.917 [robin] open order lost
-2026-12-25 03:26:34.923 [robin] recogniser started, 1600 ms of audio kept, 9 pieces dropped
-2026-12-25 03:26:34.923 [robin] kept audio worked through
-2026-12-25 03:26:36.193 [robin] transcript u=2 words=2 final=false
-2026-12-25 03:26:36.194 [robin] recogniser started, 1600 ms of audio kept, 0 pieces dropped
-2026-12-25 03:26:36.194 [robin] kept audio worked through
-2026-12-25 03:26:36.917 [robin] transcript u=2 words=0 final=true
-2026-12-25 03:26:38.279 [robin] connected
-2026-12-25 03:26:38.287 [robin] recogniser started, 3000 ms of audio kept, 0 pieces dropped
-2026-12-25 03:26:38.599 [robin] kept audio worked through
-2026-12-25 03:26:40.516 [robin] connected
-2026-12-25 03:26:40.517 [robin] transcript u=1 words=3 final=false
-2026-12-25 03:26:40.969 [robin] transcript u=1 words=3 final=true
-2026-12-25 03:26:42.974 [robin] connected
-2026-12-25 03:26:42.975 [robin] transcript u=1 words=3 final=false
-2026-12-25 03:26:43.898 [robin] transcript u=1 words=3 final=true
-2026-12-25 03:26:45.729 [robin] connected
-2026-12-25 03:26:45.729 [robin] transcript u=1 words=3 final=false
-2026-12-25 03:26:47.346 [robin] transcript u=1 words=3 final=true
-2026-12-25 03:26:49.160 [robin] connected
-2026-12-25 03:26:49.163 [robin] transcript u=1 words=3 final=false
-2026-12-25 03:26:49.797 [robin] transcript u=1 words=4 final=false
-2026-12-25 03:26:49.797 [robin] transcript u=1 words=3 final=true
-2026-12-25 03:26:50.525 [robin] transcript u=2 words=5 final=true
-2026-12-25 03:26:52.856 [robin] connected
-2026-12-25 03:26:52.866 [robin] transcript u=1 words=3 final=false
-2026-12-25 03:26:53.287 [robin] transcript u=1 words=4 final=false
-2026-12-25 03:26:53.602 [robin] transcript u=1 words=4 final=true
-2026-12-25 03:26:56.463 [robin] connected
-2026-12-25 03:26:56.473 [robin] transcript u=1 words=4 final=false
-2026-12-25 03:26:57.415 [robin] transcript u=1 words=4 final=false
-2026-12-25 03:26:57.530 [robin] transcript u=1 words=4 final=true
-2026-12-25 03:27:00.169 [robin] connected
-2026-12-25 03:27:00.177 [robin] speak an.l1 chars=3
-2026-12-25 03:27:00.850 [robin] speak an.l1 closed
-2026-12-25 03:27:00.850 [robin] speak an.l2 dropped (closed by the user)
-2026-12-25 03:27:00.850 [robin] speak an.l3 chars=5
-2026-12-25 03:27:01.058 [robin] speak an.l4 chars=4
-2026-12-25 03:27:01.202 [robin] speak an.l4 closed
-2026-12-25 03:27:01.235 [robin] speak an.l5 chars=4
-2026-12-25 03:27:01.394 [robin] speak jb.l5 chars=11
-2026-12-25 03:27:01.584 [robin] speak an.l5 closed
-2026-12-25 03:27:01.585 [robin] speak jb.l5 closed
-2026-12-25 03:27:01.585 [robin] speak jb.l6 dropped (closed by the user)
-2026-12-25 03:27:01.585 [robin] speak an.l7 chars=5
-2026-12-25 03:27:01.732 [robin] speak_stop 1
-2026-12-25 03:27:01.732 [robin] speak an.l1 chars=3
-2026-12-25 03:27:01.935 [robin] connected
-2026-12-25 03:27:01.940 [robin] speak an.l1 chars=3
-2026-12-25 03:27:02.062 [robin] speak an.l2 chars=3
-2026-12-25 03:27:02.196 [robin] speak an.l3 chars=5
-2026-12-25 03:27:02.339 [robin] speak an.l4 chars=4
-2026-12-25 03:27:02.491 [robin] speak an.l1 closed
-2026-12-25 03:27:02.514 [robin] speak an.l3 closed
-2026-12-25 03:27:02.566 [robin] connected
-2026-12-25 03:27:03.167 [robin] speak an.l1 chars=3
-2026-12-25 03:27:03.513 [robin] connected
-2026-12-25 03:27:03.533 [robin] dropped 1 message(s): daemon not reachable
-2026-12-25 03:27:03.536 [robin] dropped 100 message(s): daemon not reachable
-2026-12-25 03:27:03.562 [robin] connected
-2026-12-25 03:27:03.589 [robin] disconnected
-2026-12-25 03:27:03.589 [robin] connected
-2026-12-25 03:27:03.639 [robin] disconnected
-2026-12-25 03:27:03.639 [robin] connected
-2026-12-25 03:27:03.687 [robin] disconnected
-2026-12-25 03:27:03.688 [robin] connected
-2026-12-25 03:27:03.738 [robin] disconnected
-2026-12-25 03:27:03.738 [robin] connected
-2026-12-25 03:27:03.776 [robin] disconnected
-2026-12-25 03:27:03.776 [robin] connected
-2026-12-25 03:27:03.890 [robin] disconnected
-2026-12-25 03:27:03.898 [robin] connected
-2026-12-25 03:27:03.917 [robin] connected
-2026-12-25 03:27:03.923 [robin] notifications sent=2
+# digest: 74bbe9b019f6848b
+FAIL  app-nothing-lost. a planted defect made the check fail at native/macos/Robin/Sources/Ears.swift:551: edit: the next recogniser hears an order again that was sent just before the failure (exit 1)
+2026-12-25 08:07:46.220 [robin] transcript u=1 words=2 final=false
+2026-12-25 08:07:46.221 [robin] transcript u=1 words=4 final=false
+2026-12-25 08:07:46.221 [robin] recogniser started, 4000 ms of audio kept, 0 pieces dropped
+2026-12-25 08:07:46.222 [robin] transcript u=1 words=2 final=false
+2026-12-25 08:07:46.222 [robin] kept audio worked through
+2026-12-25 08:07:46.855 [robin] transcript u=1 words=2 final=true
+2026-12-25 08:07:46.957 [robin] transcript u=2 words=0 final=true
+2026-12-25 08:07:48.320 [robin] connected
+2026-12-25 08:07:48.321 [robin] recogniser started, 0 ms of audio kept, 0 pieces dropped
+2026-12-25 08:07:48.321 [robin] kept audio worked through
+2026-12-25 08:07:48.330 [robin] transcript u=1 words=2 final=false
+2026-12-25 08:07:48.330 [robin] transcript u=1 words=4 final=false
+2026-12-25 08:07:48.330 [robin] recogniser started, 4000 ms of audio kept, 0 pieces dropped
+2026-12-25 08:07:48.331 [robin] transcript u=1 words=2 final=false
+2026-12-25 08:07:48.331 [robin] kept audio worked through
+2026-12-25 08:07:48.331 [robin] transcript u=1 words=2 final=true
+2026-12-25 08:07:48.331 [robin] transcript u=2 words=3 final=false
+2026-12-25 08:07:48.754 [robin] transcript u=2 words=3 final=true
+2026-12-25 08:07:50.418 [robin] connected
+2026-12-25 08:07:50.419 [robin] recogniser started, 0 ms of audio kept, 0 pieces dropped
+2026-12-25 08:07:50.419 [robin] kept audio worked through
+2026-12-25 08:07:50.423 [robin] transcript u=1 words=3 final=false
+2026-12-25 08:07:50.467 [robin] recogniser started, 2000 ms of audio kept, 0 pieces dropped
+2026-12-25 08:07:50.468 [robin] transcript u=1 words=2 final=false
+2026-12-25 08:07:50.468 [robin] kept audio worked through
+2026-12-25 08:07:51.099 [robin] transcript u=1 words=2 final=true
+2026-12-25 08:07:52.572 [robin] connected
+2026-12-25 08:07:52.582 [robin] recogniser started, 3000 ms of audio kept, 0 pieces dropped
+2026-12-25 08:07:52.640 [robin] recogniser started, 1999 ms of audio kept, 0 pieces dropped
+2026-12-25 08:07:52.895 [robin] transcript u=2 words=3 final=false
+2026-12-25 08:07:52.895 [robin] kept audio worked through
+2026-12-25 08:07:54.487 [robin] transcript u=2 words=3 final=true
+2026-12-25 08:07:54.707 [robin] connected
+2026-12-25 08:07:54.707 [robin] transcript u=1 words=3 final=false
+2026-12-25 08:07:55.152 [robin] transcript u=1 words=3 final=true
+2026-12-25 08:07:57.147 [robin] connected
+2026-12-25 08:07:57.148 [robin] transcript u=1 words=3 final=false
+2026-12-25 08:07:58.072 [robin] transcript u=1 words=3 final=true
+2026-12-25 08:07:59.904 [robin] connected
+2026-12-25 08:07:59.905 [robin] transcript u=1 words=3 final=false
+2026-12-25 08:08:01.504 [robin] transcript u=1 words=3 final=true
+2026-12-25 08:08:03.376 [robin] connected
+2026-12-25 08:08:03.379 [robin] transcript u=1 words=3 final=false
+2026-12-25 08:08:04.008 [robin] transcript u=1 words=4 final=false
+2026-12-25 08:08:04.008 [robin] transcript u=1 words=3 final=true
+2026-12-25 08:08:04.755 [robin] transcript u=2 words=5 final=true
+2026-12-25 08:08:06.950 [robin] connected
+2026-12-25 08:08:06.958 [robin] transcript u=1 words=3 final=false
+2026-12-25 08:08:07.383 [robin] transcript u=1 words=4 final=false
+2026-12-25 08:08:07.693 [robin] transcript u=1 words=4 final=true
+2026-12-25 08:08:10.633 [robin] connected
+2026-12-25 08:08:10.639 [robin] transcript u=1 words=4 final=false
+2026-12-25 08:08:11.584 [robin] transcript u=1 words=4 final=false
+2026-12-25 08:08:11.689 [robin] transcript u=1 words=4 final=true
+2026-12-25 08:08:14.281 [robin] connected
+2026-12-25 08:08:14.286 [robin] speak an.l1 chars=3
+2026-12-25 08:08:14.482 [robin] speak an.l1 closed
+2026-12-25 08:08:14.482 [robin] speak an.l2 dropped (closed by the user)
+2026-12-25 08:08:14.482 [robin] speak an.l3 chars=5
+2026-12-25 08:08:14.731 [robin] speak an.l4 chars=4
+2026-12-25 08:08:14.836 [robin] speak an.l4 closed
+2026-12-25 08:08:14.873 [robin] speak an.l5 chars=4
+2026-12-25 08:08:15.016 [robin] speak jb.l5 chars=11
+2026-12-25 08:08:15.149 [robin] speak an.l5 closed
+2026-12-25 08:08:15.150 [robin] speak jb.l5 closed
+2026-12-25 08:08:15.150 [robin] speak jb.l6 dropped (closed by the user)
+2026-12-25 08:08:15.150 [robin] speak an.l7 chars=5
+2026-12-25 08:08:15.328 [robin] speak_stop 1
+2026-12-25 08:08:15.329 [robin] speak an.l1 chars=3
+2026-12-25 08:08:15.444 [robin] connected
+2026-12-25 08:08:15.444 [robin] speak an.l1 chars=3
+2026-12-25 08:08:15.544 [robin] speak an.l2 chars=3
+2026-12-25 08:08:15.637 [robin] speak an.l3 chars=5
+2026-12-25 08:08:15.726 [robin] speak an.l4 chars=4
+2026-12-25 08:08:15.837 [robin] speak an.l1 closed
+2026-12-25 08:08:15.862 [robin] speak an.l3 closed
+2026-12-25 08:08:15.915 [robin] connected
+2026-12-25 08:08:16.299 [robin] speak an.l1 chars=3
+2026-12-25 08:08:16.556 [robin] connected
+2026-12-25 08:08:16.568 [robin] dropped 1 message(s): daemon not reachable
+2026-12-25 08:08:16.569 [robin] dropped 100 message(s): daemon not reachable
+2026-12-25 08:08:16.592 [robin] connected
+2026-12-25 08:08:16.615 [robin] disconnected
+2026-12-25 08:08:16.615 [robin] connected
+2026-12-25 08:08:16.665 [robin] disconnected
+2026-12-25 08:08:16.665 [robin] connected
+2026-12-25 08:08:16.713 [robin] disconnected
+2026-12-25 08:08:16.713 [robin] connected
+2026-12-25 08:08:16.758 [robin] disconnected
+2026-12-25 08:08:16.759 [robin] connected
+2026-12-25 08:08:16.780 [robin] disconnected
+2026-12-25 08:08:16.780 [robin] connected
+2026-12-25 08:08:16.851 [robin] disconnected
+2026-12-25 08:08:16.851 [robin] connected
+2026-12-25 08:08:16.853 [robin] connected
+2026-12-25 08:08:16.854 [robin] notifications sent=2
 ok    speech over a steady sound ends when the speech ends
 ok    a long talk does not make softer words count as quiet
 ok    new words within 1.5 s keep the utterance open
@@ -148,7 +136,19 @@ ok    of an order that is too old the rest is not heard either (16)
 ok    the user is told once (1)
 ok    and no part of it is sent as an order
 ok    nor is one that the next recogniser did not hear passed over (2)
-FAIL  an order right after the resume is sent whole, and nothing from before the pause
+ok    the order is sent before the recogniser fails ([Optional("Robin open Mail")])
+FAIL  the next recogniser does not hear it, so it does not run twice ([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20])
+ok    the third recogniser hears the whole order too ([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25])
+FAIL  the open order is heard again, and the user is not asked to repeat it (told 0, 45 pieces)
+ok    an order long after other talk is heard again (told 0, 150 pieces)
+ok    an order after long quiet is heard again (told 0, 149 pieces)
+ok    the talk before an order is not taken for it ([Optional("Yes, sure"), Optional("Robin, open Mail")], told 0)
+ok    an order heard again without the name: sent [Optional("")], told 1
+ok    an order heard again without the name, after other talk: sent [Optional("Yes, sure"), Optional("")], told 1
+ok    an order heard again not at all, after other talk: sent [Optional("Yes, sure"), Optional("")], told 1
+ok    an order heard again whole, after other talk: sent [Optional("Yes, sure"), Optional("Robin, open Mail")], told 0
+ok    an order that ran already is not asked for again (told 0)
+ok    an order right after the resume is sent whole, and nothing from before the pause
 ok    all its audio reached the recogniser
 ok    a final 20 ms after the finalise returned gives one final and no second utterance
 ok    a final 500 ms after the finalise returned gives one final and no second utterance
@@ -203,4 +203,4 @@ ok    and can press it
 ok    a banner that stays on screen is new once
 ok    the same banner 11 minutes after it went is new
 ok    banners with the same text are reported again after 10 minutes (12)
-1 failed
+2 failed

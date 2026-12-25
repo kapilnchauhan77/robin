@@ -48,3 +48,6 @@ ts	id	event	commit	hash	note	result
 2026-12-24T21:31:21Z	app-nothing-lost	add	41debff	01605726e00398ec	An order is sent to robind once and whole or not at all, and the user is told when it was not heard (failed recogniser, pause, full queue, robind ended without a sign of it); a change made in Settings is written or shown as not saved with a way to try again, also when Robin quits	unchecked
 2026-12-24T21:50:00Z	app-nothing-lost	run	41debff	01605726e00398ec	exit 0, 137.2 s	holds
 2026-12-24T21:57:04Z	app-nothing-lost	mutate	41debff	01605726e00398ec	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/app-nothing-lost.txt	killed 1 of 1
+2026-12-25T01:25:58Z	app-nothing-lost	run	3a507b2	e9091af99b72170b	exit 0, 218.4 s	holds
+2026-12-25T01:46:06Z	app-nothing-lost	sync	3a507b2	e9091af99b72170b	Read the changes in Ears.swift and Daemon.swift: audio of an utterance that was sent is dropped before the next recogniser gets the rest, an order heard again without the name goes out as an empty final and the user is told unless robind ran it, and the start of an open order is estimated from when its result came	holds
+2026-12-25T02:43:57Z	app-nothing-lost	mutate	3a507b2	e9091af99b72170b	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/app-nothing-lost.txt	killed 3 of 3

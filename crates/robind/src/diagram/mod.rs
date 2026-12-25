@@ -1256,6 +1256,8 @@ struct Turn {
     end: bool,
     /// The model said a part of it is for something other than the drawing.
     elsewhere: bool,
+    /// The model sent another name for something the user named by hand, which nobody asked for.
+    kept_name: bool,
 }
 
 fn ms(a: Option<f64>, b: Option<f64>) -> Value {
@@ -2008,8 +2010,8 @@ impl Ctl {
         }
     }
 
-    /// After a turn: what it did, for a moment, then the resting label.
-    fn turn_label(&mut self, now: f64, shapes: i64) {
+    /// After a turn: what it did, for a moment, then the resting label. `kept_name`: a name the user gave by hand stayed.
+    fn turn_label(&mut self, now: f64, shapes: i64, kept_name: bool) {
         let resting = self.resting_label();
         self.set_resting(&resting);
         let Some(st) = self.st.as_mut() else { return };
@@ -2019,6 +2021,7 @@ impl Ctl {
         }
         let text = match shapes {
             0 if st.graph.nodes.is_empty() => "Nothing to draw yet".to_string(),
+            0 if kept_name => "Kept the name you typed".to_string(),
             0 => "Nothing new to draw".to_string(),
             1 => "Drew 1 shape".to_string(),
             n => format!("Drew {n} shapes"),
@@ -2469,6 +2472,7 @@ impl Ctl {
             no_mark,
             end: false,
             elsewhere: false,
+            kept_name: false,
         });
         if shown {
             self.changed(now);
@@ -2626,7 +2630,7 @@ impl Ctl {
                     st.skipped += u32::from(turn.failed.is_none());
                 }
                 st.failures = 0;
-                let (changed, cleared) = (turn.changed, turn.cleared);
+                let (changed, cleared, kept_name) = (turn.changed, turn.cleared, turn.kept_name);
                 let shapes = if changed == 0 { 0 } else { turn.shapes.max(1) };
                 // Asked again whether it still holds: the user may have said more since.
                 // An end that a request stopped holds again when that request was not for the drawing, and nothing else was said to
@@ -2650,7 +2654,7 @@ impl Ctl {
                     return;
                 }
                 if !cleared {
-                    self.turn_label(now, shapes);
+                    self.turn_label(now, shapes, kept_name);
                 }
                 let st = self.st.as_mut().unwrap();
                 let cur = st.cur.as_mut().unwrap();
@@ -2873,7 +2877,12 @@ impl Ctl {
         let asks = turn.pieces.iter().filter(|p| p.request || named(p)).map(|p| p.text.as_str());
         if asks.clone().next().is_some() {
             st.graph.allow(&op);
-            st.graph.allow_said(&op, asks);
+            if let Some(note) = st.graph.allow_said(&op, asks) {
+                turn.kept_name = true;
+                if !st.notes.contains(&note) {
+                    st.notes.push(note);
+                }
+            }
         }
         let had = st.graph.shapes() as i64;
         let to_robin = || turn.pieces.iter().filter(|p| p.request || p.maybe);
@@ -3891,7 +3900,7 @@ mod tests {
     fn turn(pieces: Vec<Piece>) -> Turn {
         Turn {
             sid: 1, n: 1, sent: now_ms(), speech_end: None, pieces, first_token: None, first_op: None, first_rev: None, ops: 0, changed: 0,
-            shapes: 0, bad_lines: 0, done: None, drawn: None, failed: None, cleared: false, no_mark: false, end: false, elsewhere: false,
+            shapes: 0, bad_lines: 0, done: None, drawn: None, failed: None, cleared: false, no_mark: false, end: false, elsewhere: false, kept_name: false,
         }
     }
 
@@ -4021,6 +4030,18 @@ mod tests {
             c.on_line(1.0, &node(sent));
             assert_eq!(c.st.as_ref().unwrap().graph.nodes[0].label, want, "{order}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_person_and_the_model_hear_that_a_name_given_by_hand_stayed() {
+        let (mut c, mut seen) = asked(vec![piece("make the login page like login", true)]);
+        let st = c.st.as_mut().unwrap();
+        st.graph.apply(&parse_line(r#"{"node":{"id":"login","label":"Login"}}"#).unwrap().unwrap()).unwrap();
+        c.on_board(BoardEvent::Edit(graph::UserEdit::Renamed { id: "login".into(), label: "Login Page".into() }));
+        c.on_line(1.0, r#"{"node":{"id":"login","label":"Login"}}"#);
+        c.on_session(1, Event::Result { is_error: false, problem: None }).await;
+        assert_eq!(marks(&mut seen).last().and_then(|(_, t)| t.clone()).as_deref(), Some("Kept the name you typed"));
+        assert!(c.st.as_ref().unwrap().notes.iter().any(|n| n.contains("\"Login Page\" by hand")));
     }
 
     #[tokio::test]
@@ -4252,7 +4273,7 @@ mod tests {
         d.c.tick().await;
         assert_eq!(marks(&mut d.seen), [(PresenceState::Error, Some(NO_PAGE_LABEL.into()))]);
         // The turn ends: the mark does not say "Drew 1 shape", which nobody sees.
-        d.c.turn_label(now_ms(), 1);
+        d.c.turn_label(now_ms(), 1, false);
         assert!(marks(&mut d.seen).is_empty());
         assert_eq!(*d.c.label.lock().unwrap(), NO_PAGE_LABEL);
         d.page = open_page(&d.url).await;

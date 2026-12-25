@@ -63,6 +63,9 @@ pub struct Node {
     /// The user renamed it on the board: the model's labels no longer apply.
     #[serde(skip)]
     pub user_label: bool,
+    /// The names it had before the user renamed it: people go on saying them.
+    #[serde(skip)]
+    older: Vec<String>,
     /// Asked for ("Robin, highlight Payments"): drawn in a highlight colour until another highlight replaces it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub highlight: bool,
@@ -94,6 +97,9 @@ pub struct Group {
     /// The user named it on the board: the model's labels no longer apply.
     #[serde(skip)]
     user_label: bool,
+    /// The names it had before that.
+    #[serde(skip)]
+    older: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -376,9 +382,9 @@ pub struct Graph {
     /// Nodes that only name the subject: the title says it, so they are not on the board. One comes onto it when it gets
     /// an arrow, a highlight or company in a group, when somebody asks for its box, or when the title no longer names it.
     held: Vec<Node>,
-    /// The orders for a box ("add a checkout box") in the turn that runs: what they name is shown. `true`: it asked for
-    /// one more box of a name that was there, and has it.
-    asked: Vec<(String, bool)>,
+    /// The orders for a box ("add a checkout box") in the turn that runs: what they name is shown. With
+    /// the names of which they asked for one more, and have it.
+    asked: Vec<(String, Vec<String>)>,
     /// The boxes that were taken off the board, by id: an undo shows them again as they were.
     removed: HashMap<String, Node>,
     /// How many nodes came so far.
@@ -447,14 +453,18 @@ impl Graph {
     }
 
     /// The words said to Robin ask for the name or the group in `op`: the one the user gave by hand goes. Other orders
-    /// leave it, as the model often sends an old name along.
-    pub fn allow_said<'a>(&mut self, op: &Op, said: impl Iterator<Item = &'a str> + Clone) {
-        let renamed = |now: &str, new: &str| said.clone().any(|t| phrase::renames(t, now, new));
+    /// leave it, as the model often sends an old name along. Then this returns a note for the model.
+    pub fn allow_said<'a>(&mut self, op: &Op, said: impl Iterator<Item = &'a str> + Clone) -> Option<String> {
+        let renamed = |now: &str, older: &[String], new: &str| said.clone().any(|t| phrase::renames(t, now, older, new));
+        let kept = |id: &str, now: &str| Some(format!("The user named {id} \"{now}\" by hand, so it keeps that name. It changes only when they ask for another one."));
         match op {
             Op::Node { id, label, group, .. } => {
                 let id = self.resolve(id);
                 if let (Some(n), Some(l)) = (self.all_mut().find(|n| n.id == id), label) {
-                    n.user_label &= !renamed(&n.label, l);
+                    n.user_label &= !renamed(&n.label, &n.older, l);
+                    if n.user_label && !same_words(&n.label, l) {
+                        return kept(&n.id, &n.label);
+                    }
                 }
                 if let Some(Some(g)) = group {
                     if self.groups_gone.get(g).is_some_and(|(_, x)| said.clone().any(|t| names(t, &x.label))) {
@@ -464,11 +474,15 @@ impl Graph {
             }
             Op::Group { id, label } => {
                 if let Some(g) = self.groups.iter_mut().find(|g| g.id == *id) {
-                    g.user_label &= !renamed(&g.label, label);
+                    g.user_label &= !renamed(&g.label, &g.older, label);
+                    if g.user_label && !same_words(&g.label, label) {
+                        return kept(&g.id, &g.label);
+                    }
                 }
             }
             _ => {}
         }
+        None
     }
 
     /// Nothing is drawn yet, and nothing is known.
@@ -482,7 +496,7 @@ impl Graph {
         for n in &mut self.held {
             n.subject = true;
         }
-        self.asked = orders.into_iter().map(|o| (o.to_string(), false)).collect();
+        self.asked = orders.into_iter().map(|o| (o.to_string(), Vec::new())).collect();
         let changed = self.settle(false);
         self.rev += u64::from(changed);
         changed
@@ -575,7 +589,7 @@ impl Graph {
         if self.groups.len() >= MAX_GROUPS {
             return Err("too many groups".into());
         }
-        self.groups.push(Group { id: id.into(), label: title(id), user_label: false });
+        self.groups.push(Group { id: id.into(), label: title(id), user_label: false, older: Vec::new() });
         Ok(true)
     }
 
@@ -610,10 +624,10 @@ impl Graph {
                     let exact = |n: &&Node| same(n) && same_words(&n.label, &l);
                     let twin = self.all().find(exact).or_else(|| self.all().find(same)).map(|n| (n.id.clone(), n.label.clone()));
                     if let Some((to, name)) = twin {
-                        let more = |(order, had): &(String, bool)| !had && phrase::orders_another(order, &l, &name);
+                        let more = |(order, had): &(String, Vec<String>)| had.iter().filter(|h| same_words(h, &l)).count() < phrase::orders_more(order, &l, &name);
                         if let Some(at) = self.asked.iter().position(more).filter(|_| self.has_node(&to)) {
                             // "Add another box called Redis": one more, and one only.
-                            self.asked[at].1 = true;
+                            self.asked[at].1.push(l);
                         } else {
                             // A second name for something already drawn: changes go to that node.
                             self.alias.insert(id, (to.clone(), name));
@@ -660,7 +674,7 @@ impl Graph {
                 self.came += 1;
                 // Back after it was taken off: in the place and with the name the user gave it.
                 let was = self.removed.get(id).filter(|n| label.is_none_or(|l| same_words(l, &n.label)));
-                let (pin, user_label) = was.map_or((None, false), |n| (n.pin, n.user_label));
+                let (pin, user_label, older) = was.map_or((None, false, Vec::new()), |n| (n.pin, n.user_label, n.older.clone()));
                 let name = was.filter(|_| user_label || label.is_none()).map(|n| &n.label).or(label);
                 self.held.push(Node {
                     id: id.clone(),
@@ -669,6 +683,7 @@ impl Graph {
                     group: group.clone().flatten(),
                     pin,
                     user_label,
+                    older,
                     highlight: false,
                     part: false,
                     subject: false,
@@ -746,7 +761,7 @@ impl Graph {
                 if self.groups.len() >= MAX_GROUPS {
                     return Err("too many groups".into());
                 }
-                self.groups.push(Group { id: id.clone(), label: label.clone(), user_label: false });
+                self.groups.push(Group { id: id.clone(), label: label.clone(), user_label: false, older: Vec::new() });
                 Ok(true)
             }
             Op::Highlight { ids } => {
@@ -803,7 +818,7 @@ impl Graph {
                 if n.label == label {
                     return None;
                 }
-                n.label = label.clone();
+                n.older.push(std::mem::replace(&mut n.label, label.clone()));
                 n.user_label = true;
                 n.part = true;
                 Some(format!("The user renamed {id} to \"{label}\" on the board."))
@@ -902,7 +917,7 @@ impl Graph {
                 if g.label == label {
                     return None;
                 }
-                g.label = label.clone();
+                g.older.push(std::mem::replace(&mut g.label, label.clone()));
                 g.user_label = true;
                 Some(match label.is_empty() {
                     false => format!("The user renamed the group {id} to \"{label}\" on the board."),
@@ -1473,6 +1488,69 @@ mod tests {
     }
 
     #[test]
+    fn an_order_that_names_the_held_box_shows_it_whatever_else_it_says() {
+        let shown = |title: &str, order: &str| {
+            let (title, node) = (format!(r#"{{"title":"{title}"}}"#), format!(r#"{{"node":{{"id":"t","label":"{title}"}}}}"#));
+            let mut g = after(&[&title, &node, WEB]);
+            asked(&mut g, order, &[&node]);
+            boxes(&g).len() == 2
+        };
+        for order in [
+            "add the checkout service underneath stripe", "add checkout service handling payments", "draw the checkout service pointing to Stripe",
+            "add the checkout service directly under web", "add a checkout service hosted on aws", "add the checkout service beneath the web box",
+        ] {
+            assert!(shown("Checkout Service", order) && phrase::box_order(order, false) == phrase::BoxOrder::Yes, "{order}");
+        }
+        for order in [
+            "add a green checkout box", "add a checkout box between cart and stripe", "add a box for checkout under the web box", "add checkout and connect it to web",
+            "add a cart box under the web box and a checkout box", "add cart on the left and checkout on the right", "draw a big round checkout circle", "add a checkout step after the cart",
+        ] {
+            assert!(shown("Checkout Flow", order) && phrase::box_order(order, false) == phrase::BoxOrder::Yes, "{order}");
+        }
+        for order in [
+            "add a checkout database", "add a guest checkout box", "add a cart box next to checkout", "add a queue for checkout", "add web and connect it to checkout",
+            "add a checkout processing box", "add cart under web and checkout",
+        ] {
+            assert!(!shown("Checkout Flow", order), "{order}");
+        }
+        assert!(!shown("Checkout Service", "add a checkout gateway under stripe"));
+    }
+
+    #[test]
+    fn a_name_given_by_hand_goes_only_when_the_words_give_another_one() {
+        let named = |hand: &str, order: &str, sent: &str| {
+            let mut g = after(&[WEB, LOGIN, r#"{"node":{"id":"redis","label":"Redis"}}"#]);
+            g.user_edit(&UserEdit::Renamed { id: "login".into(), label: hand.into() });
+            asked(&mut g, order, &[&format!(r#"{{"node":{{"id":"login","label":"{sent}"}}}}"#)]);
+            g.nodes[1].label.clone()
+        };
+        for order in [
+            "now connect the login page to redis", "make the login page red", "the login page should call redis", "make login red", "connect the login page to the box that says login",
+            "change the connection from web to login", "the arrow from web to the login page should say login", "put login next to the login page", "rename web to shop",
+        ] {
+            assert_eq!(named("Login Page", order, "Login"), "Login Page", "{order}");
+        }
+        for order in ["connect login to redis", "rename web to login and connect sign in to it", "change web to login", "add a box and call it login", "sign in should be red", "the web box should be called login"] {
+            assert_eq!(named("Sign in", order, "Login"), "Sign in", "{order}");
+        }
+        for order in [
+            "rename sign in to welcome", "change login to welcome", "turn sign in into welcome", "update sign in to welcome", "use welcome for sign in", "give sign in the title welcome",
+            "sign in must read welcome", "Robin, call it welcome", "it should be called welcome", "it's called welcome now", "make sign in say welcome", "change the name of sign in to welcome",
+            "replace sign in with welcome", "write welcome in sign in", "change the left box to welcome", "connect web to redis. Then rename the sign in box to welcome",
+        ] {
+            assert_eq!(named("Sign in", order, "Welcome"), "Welcome", "{order}");
+        }
+        assert_eq!(named("Orders", "now connect the orders API to redis", "Orders API"), "Orders");
+        assert_eq!(named("Login Page", "rename the login page to login", "Login"), "Login");
+        assert_eq!(named("Sign in", "rename sign in back", "Login"), "Login");
+        // As the model spells it.
+        assert_eq!(named("Sign in", "rename sign in to 2 factor", "Two Factor"), "Two Factor");
+        assert_eq!(named("Sign in", "rename sign in to pay pal checks", "PayPal Checks"), "PayPal Checks");
+        assert_eq!(named("Sign in", "rename sign in to jon's page", "John's Page"), "John's Page");
+        assert_eq!(named("Sign in", "rename web to jon's page", "John's Page"), "Sign in");
+    }
+
+    #[test]
     fn an_undone_deletion_brings_the_shape_back_with_its_arrows_and_talk_may_change_it_again() {
         let mut g = after(&[CHECKOUT, STRIPE, CALLS, WEB, r#"{"edge":{"from":"web","to":"checkout","label":"opens"}}"#]);
         let (nodes, was) = (g.nodes.clone(), g.edges.clone());
@@ -1520,9 +1598,16 @@ mod tests {
             asked(&mut g, order, &[&node("b", new), &node("c", new)]);
             assert_eq!(boxes(&g), [new, there], "{order}");
         }
-        let mut g = after(&[r#"{"node":{"id":"a","label":"Worker"}}"#]);
-        asked(&mut g, "connect the worker to the queue", &[r#"{"node":{"id":"b","label":"Worker"}}"#]);
-        assert_eq!(boxes(&g), ["Worker"]);
+        // As many as were asked for.
+        for (order, want) in [
+            ("connect the worker to the queue", 1), ("add more detail to the worker", 1), ("add two more workers", 3), ("add another two workers", 3), ("duplicate the worker", 2),
+            ("add a copy of the worker", 2), ("add another box, a worker", 2), ("add a second worker and a third worker", 3), ("add another queue, and connect the worker to it", 1),
+        ] {
+            let mut g = after(&[r#"{"node":{"id":"a","label":"Worker"}}"#]);
+            asked(&mut g, order, &["b", "c", "d"].map(|id| format!(r#"{{"node":{{"id":"{id}","label":"Worker"}}}}"#)).each_ref().map(String::as_str));
+            assert_eq!(boxes(&g).len(), want, "{order}");
+            assert!(want == 1 || phrase::box_order(order, false) == phrase::BoxOrder::Yes, "{order}");
+        }
     }
 
     #[test]

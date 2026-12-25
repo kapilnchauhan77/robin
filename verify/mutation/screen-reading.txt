@@ -1,6 +1,6 @@
 $ ./scripts/test-swift.sh
 mutate screen-reading
-files native/macos/Robin/Sources/AXSnapshot.swift, native/macos/Robin/Sources/Settle.swift, native/macos/Robin/Sources/Screen.swift
+files native/macos/Robin/Sources/Screen.swift, native/macos/Robin/Sources/AXSnapshot.swift
 planted 4 edits from the list you wrote.
 killed    4. The check failed on a planted defect.
 survived  0. The check passed with the defect in place.
@@ -13,7 +13,7 @@ Edits are single and come from a fixed list, so a defect that needs two is not m
 The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
 
 every defect
-  killed    native/macos/Robin/Sources/AXSnapshot.swift:142  edit: an element listed twice gets one id twice. exit 133
-  killed    native/macos/Robin/Sources/AXSnapshot.swift:149  edit: an id is given again. exit 133
-  killed    native/macos/Robin/Sources/Settle.swift:66  edit: a page that still fills in is reported. exit 1
-  killed    native/macos/Robin/Sources/Screen.swift:345  edit: a list that was cut counts as enough. exit 1
+  killed    native/macos/Robin/Sources/Screen.swift:240  edit: the picture is taken with the wrong read. exit 1
+  killed    native/macos/Robin/Sources/Screen.swift:228  edit: old pictures are taken to their end. exit 1
+  killed    native/macos/Robin/Sources/AXSnapshot.swift:495  edit: rows are missing and nothing says so. exit 1
+  killed    native/macos/Robin/Sources/AXSnapshot.swift:549  edit: looking for a dialog takes all of the time. exit 1

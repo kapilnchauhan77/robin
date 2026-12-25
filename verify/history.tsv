@@ -64,3 +64,14 @@ ts	id	event	commit	hash	note	result
 2026-12-24T22:25:21Z	app-contracts	run	9b3d7c5	4872d8bad8556c5b	exit 0, 118.3 s	holds
 2026-12-24T22:27:26Z	card-and-esc	sync	9b3d7c5	dfcc72af22b6ab3c	Read the changes in Overlay.swift (the card keeps clear of every mark, the round button is shared) and Ink.swift (a list of marks). Esc and clear_ink still close all, and Esc with nothing up still does nothing here	holds
 2026-12-24T22:27:27Z	app-contracts	sync	9b3d7c5	4872d8bad8556c5b	Read the changes in Hands.swift. An act without expect keeps its old errors and gets no after, and every act of contracts.json is read	holds
+2026-12-24T23:17:47Z	hands-safety	run	a6ca6d4	917251625ed41455	exit 0, 115.6 s	holds
+2026-12-24T23:19:43Z	screen-reading	run	a6ca6d4	2bdd4f4c521d55e7	exit 0, 114.7 s	holds
+2026-12-24T23:21:38Z	app-contracts	run	a6ca6d4	92766efc2777fc20	exit 0, 114.9 s	holds
+2026-12-25T01:54:38Z	hands-safety	mutate	221294c	9905f82ae2921d61	killed 4, survived 1, invalid 0. 5 planted. Report in verify/mutation/hands-safety.txt	killed 4 of 5
+2026-12-25T02:31:57Z	hands-safety	mutate	3060fd0	9905f82ae2921d61	killed 5, survived 0, invalid 0. 5 planted. Report in verify/mutation/hands-safety.txt	killed 5 of 5
+2026-12-25T03:10:53Z	screen-reading	mutate	3060fd0	2bdd4f4c521d55e7	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/screen-reading.txt	killed 4 of 4
+2026-12-25T03:53:04Z	hands-safety	run	3060fd0	9905f82ae2921d61	exit 0, 177.5 s	holds
+2026-12-25T03:56:03Z	app-contracts	run	3060fd0	7245b6ac304fff8e	exit 0, 135.4 s	holds
+2026-12-25T03:58:38Z	hands-safety	sync	3060fd0	9905f82ae2921d61	Read the changes in Hands.swift. Paste counts as text, text after Tab or a one-line Return waits up to 500 ms for the next field and ends with changed otherwise, expect is compared after the wait for a grey control, and a lost connection stops the running acts without an answer	holds
+2026-12-25T03:58:40Z	screen-reading	sync	3060fd0	2bdd4f4c521d55e7	Read the changes in AXSnapshot, Screen and Settle. Every question to the app counts in the 150 ms and a refused one sets cut, text has kept places only in a task, and one look keeps one picture that belongs to the elements it sends	holds
+2026-12-25T03:58:41Z	app-contracts	sync	3060fd0	7245b6ac304fff8e	Read the changes in Hands.swift. An act without expect keeps its old errors and gets no after, after.focus is null when the focus has not moved, and no field was added or renamed	holds

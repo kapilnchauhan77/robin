@@ -1,11 +1,11 @@
-$ CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$HOME/.cache/robin-build/target-final-drawing} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- diagram::graph::tests a_page_gets_what_the_last_one the_file_of_a_drawing robin_says_when_the_file a_board_tab_closed what_the_user_changes_after a_box_renamed_by_hand a_next_session_that_may_not
+$ CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$HOME/.cache/robin-build/target-final-drawing} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- diagram::graph::tests a_page_gets_what_the_last_one the_file_of_a_drawing robin_says_when_the_file a_board_tab_closed what_the_user_changes_after a_box_renamed_by_hand a_next_session_that_may_not the_person_and_the_model_hear
 mutate board-saved
-files crates/robind/src/diagram/board.rs, crates/robind/src/diagram/mod.rs, crates/robind/src/diagram/graph.rs
-planted 6 edits from the list you wrote.
-killed    6. The check failed on a planted defect.
+files crates/robind/src/diagram/mod.rs
+planted 1 edits from the list you wrote.
+killed    1. The check failed on a planted defect.
 survived  0. The check passed with the defect in place.
 invalid   0. The edit left code that does not parse, so it was not run.
-score     6 of 6 caught of the defects that ran, 100%.
+score     1 of 1 caught of the defects that ran, 100%.
 
 What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
 A count is about the defects planted and says nothing about the ones that were not.
@@ -13,9 +13,4 @@ Edits are single and come from a fixed list, so a defect that needs two is not m
 The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
 
 every defect
-  killed    crates/robind/src/diagram/board.rs:422  edit: a page that connects does not get the kept scene. exit 101
-  killed    crates/robind/src/diagram/mod.rs:1458  edit: the mark says saved though the last changes are missing. exit 101
-  killed    crates/robind/src/diagram/mod.rs:2320  edit: edits after stop drawing are lost. exit 101
-  killed    crates/robind/src/diagram/mod.rs:2876  edit: a box named by hand keeps its name though Robin is asked for another. exit 101
-  killed    crates/robind/src/diagram/graph.rs:819  edit: an undone deletion comes back without its arrows. exit 101
-  killed    crates/robind/src/diagram/graph.rs:687  edit: a second name outlives its box. exit 101
+  killed    crates/robind/src/diagram/mod.rs:2881  edit: nobody hears that the name stayed. exit 101

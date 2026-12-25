@@ -1,9 +1,9 @@
 # made by 100x verify mutate
 # command: cd board && { [ -e node_modules ] || ln -s "$BOARD_MODULES" node_modules; } && node build.mjs && node test/edit-fixture.mjs
-# defect: board/src/main.jsx:131 edit: an older version wins
+# defect: board/src/main.jsx:388 edit: Robin's redraw makes the user's elements newer
 # exit: 1
-# digest: 80a519d430e97405
-FAIL  board-hand-work. a planted defect made the check fail at board/src/main.jsx:131: edit: an older version wins (exit 1)
+# digest: 53ba0a179998908a
+FAIL  board-hand-work. a planted defect made the check fail at board/src/main.jsx:388: edit: Robin's redraw makes the user's elements newer (exit 1)
 board: built dist/
 ok   a deleted arrow is sent with its ends
 ok   a redraw does not bring it back
@@ -27,23 +27,12 @@ ok   an edit and the scene made offline are sent on connecting again
 ok   an undone deletion of a shape is sent
 ok   and sent again until robind has it, once
 ok   and the shape and its arrow stay
-ok   a shape moved with the keys is kept there
-ok   also when Robin draws again
-ok   an undone drag puts the shape back
-ok   a group name edit is sent
-ok   and stays
-ok   a deleted group name is sent
-ok   and nothing is drawn for it
-ok   a deleted group is sent
-ok   a deleted title is sent
-ok   a redraw brings neither back
-ok   an undone title deletion is sent
-ok   and that of a group
-ok   robind gets the scene at once when it asks for it
-ok   and with what is still being drawn
-ok   a reload brings back what the user drew
-ok   with the pictures
-ok   two tabs show the same, also what one of them deletes
-ok   an undo too, and then they are quiet
-FAIL an older scene does not move anything back
-ok   a closed tab leaves its last changes
+FAIL a shape moved with the keys is kept there  []
+file://<project>/board/test/edit-fixture.mjs:246
+check('also when Robin draws again', Math.abs((await scene()).find((e) => e.id === 'rb-n-mail').x - keyed.x) < 1);
+                                                                                                          ^
+
+TypeError: Cannot read properties of undefined (reading 'x')
+    at file://<project>/board/test/edit-fixture.mjs:246:107
+
+Node.js v26.13.1

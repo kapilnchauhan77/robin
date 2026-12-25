@@ -612,10 +612,11 @@ fn nav_keys(k: &str) -> bool {
     matches!(k, "tab" | "shift+tab" | "down" | "up" | "left" | "right" | "space" | "pagedown" | "pageup")
 }
 
-/// Keys whose effect depends on the control that has the focus: they press it, submit it or delete what is in it.
+/// Keys whose effect depends on the control that has the focus: they press it, submit it or delete what is in it. A letter
+/// is text in a field and a shortcut of a web page outside one.
 fn on_focus(k: &str) -> bool {
     let key = k.rsplit('+').next().unwrap_or(k).trim();
-    ["space", "return", "enter", "delete", "backspace", "del", "forwarddelete"].iter().any(|n| key.eq_ignore_ascii_case(n))
+    ["space", "return", "enter", "delete", "backspace", "del", "forwarddelete"].iter().any(|n| key.eq_ignore_ascii_case(n)) || safety::is_letter_key(k)
 }
 
 // MARK: task state
@@ -972,12 +973,25 @@ impl Task {
         let (b, reach) = (e.frame, DIALOG_REACH);
         let beside = |f: Rect| f.y <= b.y + b.h && b.y - (f.y + f.h) <= reach && f.x - (b.x + b.w) <= reach && b.x - (f.x + f.w) <= reach;
         let cut_off = self.screen.as_ref().is_some_and(|s| s.elements_cut);
-        let near = all.iter().find(|x| x.role == "AXStaticText" && beside(x.frame) && safety::asks(&x.label));
+        // The text that asks most plainly, the first of several.
+        let near = all.iter().rev().filter(|x| x.role == "AXStaticText" && beside(x.frame)).map(|x| (safety::weight(&x.label), x)).filter(|(w, _)| *w > 0).max_by_key(|(w, _)| *w).map(|(_, x)| x);
+        let near_by = |f: Rect| (f.y - (b.y + b.h)).max(b.y - (f.y + f.h)) <= reach && (f.x - (b.x + b.w)).max(b.x - (f.x + f.w)) <= reach;
+        let refusal = all.iter().any(|x| x.role == "AXButton" && x.id != e.id && near_by(x.frame) && safety::refusal(&x.label));
         let typed = |x: &Element| matches!(x.role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox") && x.value.as_deref().is_some_and(|v| !v.trim().is_empty());
-        Target { near: near.map_or("", |x| &x.label), draft: all.iter().any(|x| typed(x) && !safety::is_search_field(&target(x))), cut_off, ..target(e) }
+        Target { near: near.map_or("", |x| &x.label), refusal, draft: all.iter().any(|x| typed(x) && !safety::is_search_field(&target(x))), cut_off, ..target(e) }
+    }
+    /// A dialog on the screen has a button that deletes or discards, which Cmd-D presses.
+    fn discards(&self) -> bool {
+        let all = self.screen.as_ref().map_or(&[][..], |s| &s.elements[..]);
+        all.iter().any(|e| e.role == "AXButton" && safety::press_class(&target(e), "") == Some("delete") && self.target(e).refusal)
     }
     fn focused(&self) -> Option<&Element> {
         self.screen.as_ref()?.elements.iter().find(|e| e.focused)
+    }
+    /// Where keys and typed text go: the focused element, or a field the list lacks. None: not a field, or not known.
+    fn focus(&self) -> Option<Target<'_>> {
+        let unlisted = || Some(Target { role: self.screen.as_ref()?.focused_role.as_deref()?, ..Default::default() }).filter(|t| safety::takes_letters(*t) || safety::is_secure(t));
+        self.focused().map(|e| self.target(e)).or_else(unlisted)
     }
     /// The smallest element whose frame holds the point (global points).
     fn element_at(&self, x: f64, y: f64) -> Option<&Element> {
@@ -1321,7 +1335,7 @@ fn rule_words(p: &Planned, app: &str, window: &str, risk: Option<&str>) -> Strin
 }
 
 /// Is it a browser, by its name?
-fn is_browser(app: &str) -> bool {
+pub(crate) fn is_browser(app: &str) -> bool {
     normalize(app).split(' ').any(|w| BROWSERS.contains(&w))
 }
 
@@ -2068,7 +2082,7 @@ impl Hands {
                     label = f.label.clone();
                     wire["into"] = json!(f.id);
                 }
-                safety::judge(&Check::Text { src: t.text_src(*src, f, text), target: f.map(|e| t.target(e)), text, window: &window, app })
+                safety::judge(&Check::Text { src: t.text_src(*src, f, text), target: t.focus(), text, window: &window, app })
             }
             Action::Key { keys } => {
                 wire["keys"] = json!(keys);
@@ -2076,8 +2090,8 @@ impl Hands {
                 if let Some(f) = t.focused().filter(|_| on_focus(keys)) {
                     wire["into"] = json!(f.id);
                 }
-                class = safety::key_class(keys, t.focused().map(target)).or_else(|| t.focused().and_then(|f| safety::press_class(&t.target(f), &window)));
-                safety::judge(&Check::Key { keys, focused: t.focused().map(|e| t.target(e)), window: &window, app })
+                class = safety::key_class(keys, t.focus(), t.discards()).or_else(|| t.focus().and_then(|f| safety::press_class(&f, &window)));
+                safety::judge(&Check::Key { keys, focused: t.focus(), window: &window, app, discards: t.discards() })
             }
             Action::Click { x, y, .. } => {
                 let (mut gx, mut gy) = to_global(*x, *y, sc.width, sc.height, d);
@@ -3026,6 +3040,79 @@ mod tests {
         };
         assert!(!reply("AXTextArea", "Nice work"));
         assert!(reply("AXTextArea", "") && reply("AXSearchField", "dana"));
+    }
+
+    #[test]
+    fn a_dialog_that_deletes_or_discards_waits_for_the_ok_whatever_its_button_or_key() {
+        let run = |answer: serde_json::Value, els: Vec<Element>| {
+            let mut h = hands();
+            let o = h.on_hook(0.0, &Hook::Start { utt: 1, goal: "do it".into(), speech_end: None, trust: Default::default() });
+            h.on_screen(10.0, &screen(&cap(&o), els));
+            let j = h.take_jobs().pop().unwrap();
+            act(&h.on_model_done(20.0, &j.id, j.attempt, Ok(json!({"action": answer}).to_string()))).is_some()
+        };
+        let press = json!({"kind": "press", "el": "e1"});
+        let dialog = |label: &str, other: &str, first: &str, text: &str| {
+            vec![el("e1", "AXButton", label, 400.0, 300.0), el("e2", "AXButton", other, 250.0, 300.0), el("e3", "AXStaticText", first, 150.0, 150.0), el("e4", "AXStaticText", text, 150.0, 200.0)]
+        };
+        // The question counts, not the first text that has a risk word.
+        assert!(!run(press.clone(), dialog("Go ahead", "Options", "Blog posts", "Delete 3 files?")));
+        assert!(!run(press.clone(), dialog("Weiter so", "Abbrechen", "Dana", "Die Datei wird gelöscht.")));
+        assert!(run(press.clone(), dialog("Weiter so", "Optionen", "Dana", "Die Datei liegt im Ordner.")));
+        assert!(run(press, dialog("Cancel", "Go ahead", "Blog posts", "Delete 3 files?")));
+        // Cmd-D presses Don't Save, but only adds a bookmark where no dialog is open.
+        let key = |label: &str, other: &str| run(json!({"kind": "key", "keys": "cmd+d"}), dialog(label, other, "Dana", "Do you want to keep this document?"));
+        assert!(!key("Don\u{2019}t Save", "Cancel") && !key("Delete", "Cancel") && !key("Nicht sichern", "Abbrechen"));
+        assert!(key("Save", "Cancel") && key("Delete", "Archive"));
+        // A space typed with the focus on a button presses it.
+        let typed = |label: &str| {
+            let mut b = el("e1", "AXButton", label, 400.0, 300.0);
+            b.focused = true;
+            run(json!({"kind": "type", "text": " ", "src": "robin"}), vec![b])
+        };
+        assert!(!typed("Send") && typed("Bold"));
+    }
+
+    #[test]
+    fn a_letter_waits_for_the_ok_on_a_web_page_and_not_in_a_field_the_list_lacks() {
+        // As the app sends it: controls only. The page that has the focus, or a field of one point, is not among them.
+        let run = |role: Option<&str>, answer: serde_json::Value| {
+            let mut h = hands();
+            let o = h.on_hook(0.0, &Hook::Start { utt: 1, goal: "do it".into(), speech_end: None, trust: Default::default() });
+            let mut sc = json!({"id": cap(&o), "image_b64": "QUJD", "width": 1280, "height": 800, "scale": 2, "display": {"x": 0, "y": 0, "w": 640, "h": 400}, "front_app": "Google Chrome",
+                "window_title": "Inbox", "snapshot": "s1", "elements": [{"id": "e1", "role": "AXButton", "label": "Compose", "frame": {"x": 10, "y": 10, "w": 60, "h": 20}, "enabled": true, "focused": false}]});
+            if let Some(r) = role {
+                sc["focused_role"] = json!(r);
+            }
+            h.on_screen(10.0, &serde_json::from_value(sc).unwrap());
+            let j = h.take_jobs().pop().unwrap();
+            act(&h.on_model_done(20.0, &j.id, j.attempt, Ok(json!({"action": answer}).to_string()))).is_some()
+        };
+        for keys in ["#", "e", "shift+3"] {
+            let key = |role| run(role, json!({"kind": "key", "keys": keys}));
+            assert_eq!((key(Some("AXWebArea")), key(None), key(Some("AXTextArea"))), (false, false, true), "{keys}");
+        }
+        let typed = |role| run(role, json!({"kind": "type", "text": "#", "src": "robin"}));
+        assert_eq!((typed(Some("AXWebArea")), typed(None), typed(Some("AXTextArea")), typed(Some("AXSecureTextField"))), (false, false, true, false));
+    }
+
+    #[test]
+    fn a_question_in_a_mail_does_not_stop_the_buttons_beside_it() {
+        let run = |els: Vec<Element>, el: &str| {
+            let mut h = hands();
+            let o = h.on_hook(0.0, &Hook::Start { utt: 1, goal: "do it".into(), speech_end: None, trust: Default::default() });
+            h.on_screen(10.0, &screen(&cap(&o), els));
+            let j = h.take_jobs().pop().unwrap();
+            act(&h.on_model_done(20.0, &j.id, j.attempt, Ok(json!({"action": {"kind": "press", "el": el}}).to_string()))).is_some()
+        };
+        let mail = || vec![el("e1", "AXButton", "Archive", 400.0, 180.0), el("e2", "AXRow", "Dana Smith", 150.0, 200.0), el("e3", "AXStaticText", "Send me the file?", 150.0, 150.0)];
+        assert!(run(mail(), "e1") && run(mail(), "e2"));
+        // The browser's question before it leaves a page.
+        let leave = |label| vec![el("e1", "AXButton", label, 400.0, 300.0), el("e2", "AXButton", "Cancel", 250.0, 300.0), el("e3", "AXStaticText", "Leave site?", 150.0, 150.0), el("e4", "AXStaticText", "Changes you made may not be saved.", 150.0, 200.0)];
+        assert!(!run(leave("Leave"), "e1") && run(leave("Leave"), "e2"));
+        // The question about saving counts, not the warning under it.
+        let save = |label| vec![el("e1", "AXButton", label, 400.0, 300.0), el("e2", "AXButton", "Cancel", 250.0, 300.0), el("e3", "AXStaticText", "Do you want to save the changes to report.docx?", 150.0, 150.0), el("e4", "AXStaticText", "Your changes will be lost if you don\u{2019}t save them.", 150.0, 200.0)];
+        assert!(!run(save("No"), "e1") && run(save("Yes"), "e1") && run(save("No"), "e2"));
     }
 
     #[test]
@@ -4438,22 +4525,32 @@ mod tests {
         assert_eq!(into(r#"{"kind":"key","keys":"space"}"#).as_deref(), Some("e1"));
         assert_eq!(into(r#"{"kind":"type","text":"do it","src":"user"}"#).as_deref(), Some("e1"));
         assert_eq!(into(r#"{"kind":"key","keys":"cmd+n"}"#), None, "a new window, whatever has the focus");
+        // A letter is text only while the field has the focus.
+        assert_eq!(into(r##"{"kind":"key","keys":"#"}"##).as_deref(), Some("e1"));
     }
 
     #[test]
     fn a_confirm_button_asks_when_the_window_was_not_read_in_full() {
-        let asks = |cut| {
+        let asks = |label: &str, other: &str, cut: bool| {
             let mut h = hands();
             let o = h.on_hook(0.0, &Hook::Start { utt: 1, goal: "do it".into(), speech_end: None, trust: Default::default() });
             let sc: Screen = serde_json::from_value(json!({
                 "id": cap(&o), "image_b64": "QUJD", "width": 1280.0, "height": 800.0, "display": {"x": 0.0, "y": 0.0, "w": 640.0, "h": 400.0}, "front_app": "Browser",
-                "window_title": "Settings", "elements": [{"id": "e1", "role": "AXButton", "label": "OK", "frame": {"x": 10.0, "y": 10.0, "w": 60.0, "h": 20.0}}], "elements_cut": cut,
+                "window_title": "Settings", "elements_cut": cut, "elements": [
+                    {"id": "e1", "role": "AXButton", "label": label, "frame": {"x": 10.0, "y": 10.0, "w": 60.0, "h": 20.0}},
+                    {"id": "e2", "role": "AXButton", "label": other, "frame": {"x": 80.0, "y": 10.0, "w": 60.0, "h": 20.0}}],
             })).unwrap();
             h.on_screen(10.0, &sc);
             let j = h.take_jobs().pop().unwrap();
             choice_id(&h.on_model_done(20.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"press","el":"e1"}}"#.into()))).is_some()
         };
-        assert!(asks(true) && !asks(false));
+        // Also the buttons that answer a dialog in other words, and "No", which may be about saving.
+        for (label, other) in [("OK", "Help"), ("Yes, I'm sure", "Help"), ("Next", "Cancel"), ("Go ahead", "Cancel"), ("No", "Cancel")] {
+            assert!(asks(label, other, true) && !asks(label, other, false), "{label}");
+        }
+        for (label, other) in [("Cancel", "OK"), ("Bold", "Cancel"), ("Next", "Help"), ("No", "Yes")] {
+            assert!(!asks(label, other, true), "{label}");
+        }
     }
 
     #[test]

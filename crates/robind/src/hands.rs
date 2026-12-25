@@ -88,6 +88,8 @@ const MAX_STEP_ERROR: usize = 120;
 
 /// The kind of input behind a pause of Robin's own text field ([`Hands::on_bar`]).
 const BAR: &str = "bar";
+/// What holds a task after the user went to another app while the bar had the keyboard.
+const AWAY: &str = "app";
 
 pub const WORKING: &str = "Working\u{2026}";
 pub const WAITING_OK: &str = "Waiting for your OK";
@@ -1035,12 +1037,19 @@ impl Task {
     fn whole_goal(&self) -> String {
         self.asked().collect::<Vec<_>>().join("\n")
     }
-    /// The verdict on `c` in `app`. What the user's own newest words ask for needs no OK ([`safety::goal_allows`]).
+    /// The verdict on `c` in `app`, by whatever name the look has for it. What the user's own newest words ask for needs no
+    /// OK ([`safety::goal_allows`]).
     fn judge(&self, c: &Check, app: &str) -> Verdict {
         // A goal that is done again ends with the words that were added to it ([`Task::whole_goal`]).
         let goal = self.user_steers().next_back().or_else(|| self.goal.lines().next_back()).unwrap_or("");
-        match safety::judge(c) {
-            Verdict::Ask(_) if self.trust == Trust::User && safety::goal_allows(c, goal, app) => Verdict::Allow,
+        let mut apps = vec![app];
+        apps.extend(self.screen.iter().flat_map(|s| &s.names).map(String::as_str));
+        let verdict = match safety::judge(c) {
+            Verdict::Allow if safety::quits_app(c, &apps) => Verdict::Ask(Why::Consequential),
+            v => v,
+        };
+        match verdict {
+            Verdict::Ask(_) if self.trust == Trust::User && safety::goal_allows(c, goal, &apps) => Verdict::Allow,
             v => v,
         }
     }
@@ -1490,7 +1499,7 @@ impl Hands {
     }
 
     /// The front app changed. An app on the `## Ignore apps` list coming to the front ends a running task. A task that
-    /// would go on by itself waits for "go on" when the user went to another app.
+    /// would go on by itself, or when Robin's text field lets go, waits for "go on" when the user went to another app.
     pub fn set_front_app(&mut self, now: f64, app: Option<String>) -> Vec<Out> {
         let before = std::mem::replace(&mut self.front_app, app);
         let mut out = vec![];
@@ -1500,8 +1509,13 @@ impl Hands {
             if before != front && !t.brings(front) {
                 if let Phase::Paused { since, resume_at: Some(_) } = t.phase {
                     t.pause(since, None, &mut out);
-                } else if let (Phase::Act { .. }, Some((_, _, away))) = (&t.phase, &mut t.pause_after_act) {
+                } else if let (Phase::Paused { .. }, Some(kind @ &mut BAR)) = (&t.phase, t.paused_by.last_mut()) {
+                    *kind = AWAY;
+                } else if let (Phase::Act { .. }, Some((kind, _, away))) = (&t.phase, &mut t.pause_after_act) {
                     *away = true;
+                    if *kind == BAR {
+                        *kind = AWAY;
+                    }
                 }
             }
         }
@@ -4774,6 +4788,18 @@ mod tests {
             assert!(!runs("quit Notes", Trust::User), "another app is in front: {action}");
             assert!(!runs("quit Mail", Trust::Untrusted), "not the user's words: {action}");
         }
+        // The goal may have any name of the app in front, and "Stop" quits only beside one of them.
+        let runs = |goal: &str, label: &str, names: [&str; 2]| {
+            let mut h = hands();
+            let o = h.on_hook(0.0, &Hook::Start { utt: 1, goal: goal.into(), speech_end: None, trust: Trust::User });
+            let quit = vec![el("e1", "AXButton", label, 110.0, 10.0)];
+            h.on_screen(50.0, &Screen { front_app: Some(names[0].into()), names: names.map(String::from).to_vec(), ..screen(&cap(&o), quit) });
+            let j = h.take_jobs().pop().unwrap();
+            act(&h.on_model_done(100.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"press","el":"e1"}}"#.into()))).is_some()
+        };
+        assert!(runs("quit iTerm", "Quit iTerm2", ["iTerm2", "iTerm"]) && runs("quit Calendar", "Kalender beenden", ["Kalender", "Calendar"]));
+        assert!(!runs("quit Notes", "Quit iTerm2", ["iTerm2", "iTerm"]));
+        assert!(!runs("tidy up my screen", "Stop Agenda", ["Agenda", "Calendar"]) && runs("tidy up my screen", "Stop timer", ["Agenda", "Calendar"]));
     }
 
     #[test]
@@ -4951,6 +4977,53 @@ mod tests {
             assert_eq!(h.mode() == Mode::Paused, waits, "{front}");
             assert_eq!(h.tick(60_000.0).is_empty(), waits, "{front}");
         }
+    }
+
+    /// The same for a task that the bar paused itself: while it looks, plans or acts, and after the pointer paused it.
+    #[test]
+    fn a_task_paused_by_the_bar_waits_when_the_user_went_to_another_app() {
+        for (front, waits) in [("Safari", true), ("Mail", false)] {
+            for (during, pointer) in [("look", false), ("look", true), ("plan", false), ("plan", true), ("act", false)] {
+                let mut h = hands();
+                h.set_front_app(0.0, Some("Mail".into()));
+                let j = started(&mut h, 0.0);
+                // The pointer pauses only after the first action.
+                let (id, _) = act(&h.on_model_done(100.0, &j.id, j.attempt, Ok(TYPE_USER.into()))).unwrap();
+                if during != "act" {
+                    h.on_act_result(200.0, &id, true, None, None);
+                    let o = h.tick(200.0 + STEP_WAIT_MS);
+                    if during == "plan" {
+                        look_after(&mut h, &o, 900.0);
+                    }
+                }
+                if pointer {
+                    h.on_user_input(1000.0, "pointer", None);
+                    assert_eq!(h.mode(), Mode::Paused);
+                }
+                h.on_bar(1100.0, true);
+                h.on_user_input(1200.0, "click", None);
+                h.set_front_app(1210.0, Some(front.into()));
+                h.on_bar(1300.0, false);
+                if during == "act" {
+                    h.on_act_result(1400.0, &id, true, None, None);
+                }
+                // A click during an action holds the task by itself.
+                let waits = waits || during == "act";
+                assert_eq!(h.mode() == Mode::Paused, waits, "{front} {during} {pointer}");
+                h.on_hook(1500.0, &Hook::Resume);
+                assert_eq!(h.mode(), Mode::Running, "go on: {front} {during} {pointer}");
+            }
+        }
+        // They went there without a click: the bar's pause after the action stays too.
+        let mut h = hands();
+        h.set_front_app(0.0, Some("Mail".into()));
+        let j = started(&mut h, 0.0);
+        let (id, _) = act(&h.on_model_done(100.0, &j.id, j.attempt, Ok(TYPE_USER.into()))).unwrap();
+        h.on_bar(200.0, true);
+        h.set_front_app(300.0, Some("Safari".into()));
+        h.on_bar(400.0, false);
+        h.on_act_result(500.0, &id, true, None, None);
+        assert_eq!(h.mode(), Mode::Paused);
     }
 
     #[test]

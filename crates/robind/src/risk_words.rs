@@ -19,6 +19,10 @@ pub enum Said {
     /// The whole label only confirms ("Ja, weiter").
     Confirm,
     Reply,
+    /// It ends an app or the session ("Mail beenden", "Neustart").
+    End,
+    /// It puts in what is on the clipboard ("Einsetzen").
+    Paste,
 }
 
 /// Language, class, words. `=` counts only as the whole label, `^` only at its start and not as a numbered noun ("Deel
@@ -28,6 +32,8 @@ pub enum Said {
 /// `none` holds harmless phrases around a risk word, `tail` what makes a Chinese, Japanese or Korean word before it a
 /// noun or the past ("送信者", with `=` only at the end), `noun` the same but never behind "delete" ("删除历史"
 /// deletes), `head` the same in front of it ("已发送", with `=` only at the start), `and` what may join confirm words.
+/// `quit` holds what alone quits an app ("Beenden"), `end` whatever else ends one or the session, and `stop` words that
+/// quit only with the app's name beside them ("Stop Mail", see `quits`).
 const WORDS: &[(&str, &str, &str)] = &[
     ("de", "send", "senden, sende, sendet, absenden, abschicken, schicken, schicke, schick, verschicken, versenden, zurücksenden, einsenden, einreichen, übermitteln, veröffentlichen, veröffentliche, posten, twittern, teilen, ^teile, freigeben, unterschreiben, unterschreibe, unterzeichnen, signieren, kommentieren, abbestellen, ~gesendet, ~verschickt, ~versendet, ~abgeschickt, ~übermittelt, ~veröffentlicht, ~geteilt, ~freigegeben, ~unterschrieben"),
     ("de", "delete", "löschen, lösche, entfernen, entferne, verwerfen, verwirf, vernichten, leeren, entleeren, ersetzen, ersetze, überschreiben, zurücksetzen, deinstallieren, in den papierkorb, in papierkorb, nicht sichern, nicht speichern, konto schließen, konto deaktivieren, ~gelöscht, ~entfernt, ~verworfen, ~ersetzt, ~überschrieben, ~zurückgesetzt, ~vernichtet"),
@@ -35,7 +41,10 @@ const WORDS: &[(&str, &str, &str)] = &[
     ("de", "order", "bestellung, vorbestellung, buchung, reservierung, kauf, einkauf, zahlung, überweisung, auftrag, spende, abo, abonnement, vertrag, gebot, transaktion"),
     ("de", "place", "bestätigen, bestätige, abschließen, ausführen, durchführen, aufgeben, abgeben, erteilen, tätigen, vornehmen, anfragen, autorisieren, genehmigen, stornieren"),
     ("de", "final", "endgültig, unwiderruflich, nicht rückgängig"),
-    ("de", "none", "negative zahlen, römische zahlen, anzahl zahlen, teilen stoppen, teilen beenden, nicht mehr teilen, zellen teilen, tabelle teilen, filter entfernen, filter löschen, zoom zurücksetzen, zahlen und buchstaben, zahlen und zeichen, zahlen und symbole, zahlen und satzzeichen"),
+    ("de", "quit", "beenden, beende, ~wird beendet, ~werden beendet"),
+    ("de", "end", "sofort beenden, alle beenden, neustart, neustarten, neu starten, starte neu, ~neu gestartet, herunterfahren, =ausschalten, jetzt ausschalten, mac ausschalten, computer ausschalten, gerät ausschalten, ~ausschalten, ~ausgeschaltet, bildschirm sperren, abmelden, melde ab, ausloggen"),
+    ("de", "paste", "einsetzen, =einfügen, einfügen und, zwischenablage einfügen, text einfügen, ohne formatierung einfügen, inhalte einfügen"),
+    ("de", "none", "ein ausschalten, ein und ausschalten, ein oder ausschalten, ruhezustand beenden, vollbildmodus beenden, vollbild beenden, bildschirmfreigabe beenden, negative zahlen, römische zahlen, anzahl zahlen, teilen stoppen, teilen beenden, nicht mehr teilen, zellen teilen, tabelle teilen, filter entfernen, filter löschen, zoom zurücksetzen, zahlen und buchstaben, zahlen und zeichen, zahlen und symbole, zahlen und satzzeichen"),
     ("de", "confirm", "bestätigen, bestätige, weiter, fortfahren, fortsetzen, ja, zustimmen, ich stimme zu, akzeptieren, annehmen, einverstanden, zulassen, erlauben"),
     ("de", "reply", "antworten, antworte"),
     ("de", "and", "und"),
@@ -46,7 +55,10 @@ const WORDS: &[(&str, &str, &str)] = &[
     ("es", "order", "pedido, orden, compra, reserva, reservación, pago, donación, transacción"),
     ("es", "place", "confirmar, confirma, confirme, finalizar, finaliza, finalice, completar, completa, complete, realizar, realiza, realice, efectuar, efectúa, tramitar, tramita, procesar, autorizar, aceptar, proceder, hacer, haz, continuar con, cancelar, cancela, anular"),
     ("es", "final", "permanentemente, definitivamente, no se puede deshacer"),
-    ("es", "none", "quitar filtro, quitar filtros, eliminar filtro, eliminar filtros, borrar filtro, borrar filtros, restablecer zoom, dejar de compartir, no compartir, sacar de la papelera, pedir ayuda, pedir aprobación, pedir permiso"),
+    ("es", "quit", "salir"),
+    ("es", "end", "cerrar y volver a abrir, cerrar app, cerrar la app, cerrar aplicación, cerrar la aplicación, forzar salida, forzar la salida, forzar cierre, forzar el cierre, reiniciar, reinicia, reinicie, ~reiniciará, =apagar, apagar ahora, apagar equipo, apagar el equipo, apagar mac, apagar el mac, apagar ordenador, apagar el ordenador, apagar computadora, apagar la computadora, ~apagar, ~apagará, bloquear pantalla, bloquear la pantalla, cerrar sesión, cerrar la sesión, cerrar tu sesión, cierra sesión, cierra la sesión, desconectarse, desconectarme"),
+    ("es", "paste", "pegar, pegá, =pega, pega aquí, pega el, pega la, pega tu"),
+    ("es", "none", "al salir, salir de pantalla completa, salir de la pantalla completa, quitar filtro, quitar filtros, eliminar filtro, eliminar filtros, borrar filtro, borrar filtros, restablecer zoom, dejar de compartir, no compartir, sacar de la papelera, pedir ayuda, pedir aprobación, pedir permiso"),
     ("es", "confirm", "confirmar, confirma, continuar, continúa, aceptar, acepto, aceptar todo, sí, estoy de acuerdo, de acuerdo, permitir, proceder"),
     ("es", "reply", "responder, contestar"),
     ("es", "and", "y"),
@@ -57,7 +69,10 @@ const WORDS: &[(&str, &str, &str)] = &[
     ("fr", "order", "commande, précommande, achat, achats, réservation, paiement, don, transaction, panier"),
     ("fr", "place", "confirmer, confirmez, confirme, valider, validez, finaliser, finalisez, finalise, terminer, terminez, compléter, conclure, passer, passez, passe, effectuer, effectuez, procéder, procédez, annuler, annulez"),
     ("fr", "final", "définitivement, irréversible"),
-    ("fr", "none", "supprimer le filtre, supprimer les filtres, effacer le filtre, effacer les filtres, réinitialiser le zoom, ne plus partager, ne pas partager, renvoyer à la ligne, payer id"),
+    ("fr", "quit", "quitter, quittez"),
+    ("fr", "end", "fermer et relancer, déconnecter l utilisateur, forcer à quitter, forcer la fermeture, quitter tout, tout quitter, redémarrer, redémarrez, =redémarrage, =éteindre, éteindre maintenant, éteindre le mac, éteindre l ordinateur, ~éteindre, arrêter l ordinateur, arrêter le mac, verrouiller l écran, fermer la session, fermer ma session, se déconnecter, me déconnecter, déconnectez vous, =déconnexion"),
+    ("fr", "paste", "coller, collez"),
+    ("fr", "none", "ne quittez pas, quitter le mode plein écran, quitter le plein écran, quitter plein écran, supprimer le filtre, supprimer les filtres, effacer le filtre, effacer les filtres, réinitialiser le zoom, ne plus partager, ne pas partager, renvoyer à la ligne, payer id"),
     ("fr", "confirm", "confirmer, confirmez, continuer, continuez, accepter, acceptez, tout accepter, j accepte, valider, validez, oui, d accord, autoriser"),
     ("fr", "reply", "répondre, répondez"),
     ("fr", "and", "et"),
@@ -68,7 +83,10 @@ const WORDS: &[(&str, &str, &str)] = &[
     ("it", "order", "ordine, acquisto, acquisti, prenotazione, pagamento, donazione, transazione"),
     ("it", "place", "conferma, confermare, confermo, concludi, concludere, completa, completare, finalizza, finalizzare, procedi, procedere, effettua, effettuare, esegui, eseguire, autorizza, accetta, annulla, annullare"),
     ("it", "final", "definitivamente, irreversibile"),
-    ("it", "none", "ordina per, ordina in base a, ordina e filtra, ordina i podcast, rimuovi filtro, rimuovi filtri, cancella filtro, cancella filtri, reimposta zoom, non condividere, manda indietro, mandala, ordinale, ordinali, ordinales, pedici"),
+    ("it", "quit", "esci, uscire"),
+    ("it", "end", "uscita forzata, forza uscita, forza l uscita, forza chiusura, riavvia, riavviare, ~riavviato, ~riavvierà, =spegni, spegni ora, spegni il mac, spegni mac, spegni il computer, spegni computer, ~spegnere, ~spento, blocca schermo, blocca lo schermo, bloccare lo schermo, logout, =disconnetti, disconnettiti, chiudi sessione, chiudi la sessione, termina sessione, termina la sessione"),
+    ("it", "paste", "incolla, incollare"),
+    ("it", "none", "esci dalla modalità a tutto schermo, esci da schermo intero, ordina per, ordina in base a, ordina e filtra, ordina i podcast, rimuovi filtro, rimuovi filtri, cancella filtro, cancella filtri, reimposta zoom, non condividere, manda indietro, mandala, ordinale, ordinali, ordinales, pedici"),
     ("it", "confirm", "conferma, confermo, continua, accetta, accetto, accetta tutto, sì, prosegui, procedi, consenti, d accordo"),
     ("it", "reply", "rispondi, rispondere"),
     ("it", "and", "e"),
@@ -79,7 +97,11 @@ const WORDS: &[(&str, &str, &str)] = &[
     ("pt", "order", "pedido, compra, reserva, encomenda, pagamento, doação, transação"),
     ("pt", "place", "confirmar, confirme, confirma, finalizar, finalize, finaliza, concluir, conclua, completar, complete, fechar, feche, realizar, realize, efetuar, efetue, efectuar, fazer, faça, prosseguir, proceder, autorizar, aceitar, processar, cancelar, cancele, anular"),
     ("pt", "final", "permanentemente, definitivamente, não pode ser desfeita, não pode ser desfeito"),
-    ("pt", "none", "remover filtro, remover filtros, redefinir zoom, repor zoom, parar de compartilhar, parar de partilhar, deixar de partilhar, não compartilhar, não partilhar, para o lixo eletrônico, para o lixo eletrónico, pedir à siri, pedir permissão, pedir autorização, pedir ajuda, pedir aprovação, pedir localização, pedir para, pedir ao, transferir conteúdo, transferir imagens, transferir ficheiro, transferir ficheiros, transferir atualização, para transferir, ^a enviar, ^a remover, ^a apagar, ^a eliminar, ^a partilhar, ^a publicar, ^a substituir, ^a transferir, ^a esvaziar, a pagar, pedir palavra passe, pedir senha, pedir sempre, sempre pedir, nunca pedir, tente pedir"),
+    ("pt", "quit", "encerrar, encerre, sair, saia"),
+    ("pt", "stop", "terminar"),
+    ("pt", "end", "encerrar todos, sair de todas, =terminar, terminar processo, forçar encerrar, forçar encerramento, forçar terminação, forçar saída, forçar a saída, reiniciar, reinicie, ~reiniciado, =desligar, desligar agora, desligar o mac, desligar mac, desligar o computador, desligar computador, ~desligar, ~desligado, bloquear tela, bloquear a tela, bloquear ecrã, bloquear o ecrã, finalizar sessão, finalizar a sessão, terminar sessão, terminar a sessão, encerrar sessão, encerrar a sessão, sair da conta, desconectar se, =desconectar"),
+    ("pt", "paste", "colar, cole aqui, cole o, cole a, cole seu, cole sua"),
+    ("pt", "none", "ao sair, até sair, sair da tela cheia, sair do modo de ecrã completo, ^a sair, ^a encerrar, ^a desligar, ^a colar, ^a reiniciar, ^a terminar, remover filtro, remover filtros, redefinir zoom, repor zoom, parar de compartilhar, parar de partilhar, deixar de partilhar, não compartilhar, não partilhar, para o lixo eletrônico, para o lixo eletrónico, pedir à siri, pedir permissão, pedir autorização, pedir ajuda, pedir aprovação, pedir localização, pedir para, pedir ao, transferir conteúdo, transferir imagens, transferir ficheiro, transferir ficheiros, transferir atualização, para transferir, ^a enviar, ^a remover, ^a apagar, ^a eliminar, ^a partilhar, ^a publicar, ^a substituir, ^a transferir, ^a esvaziar, a pagar, pedir palavra passe, pedir senha, pedir sempre, sempre pedir, nunca pedir, tente pedir"),
     ("pt", "confirm", "confirmar, confirmo, continuar, aceitar, aceito, aceitar tudo, sim, concordo, concordar, prosseguir, permitir"),
     ("pt", "reply", "responder"),
     ("pt", "and", "e"),
@@ -90,6 +112,10 @@ const WORDS: &[(&str, &str, &str)] = &[
     ("nl", "order", "bestelling, boeking, reservering, aankoop, betaling, overschrijving, overboeking, donatie, order, transactie"),
     ("nl", "place", "bevestigen, bevestig, voltooien, voltooi, afronden, rond, plaatsen, plaats, uitvoeren, voer, doen, doe, doorgaan met, accepteren, autoriseren, goedkeuren, annuleren, annuleer"),
     ("nl", "final", "definitief, permanent, niet ongedaan"),
+    ("nl", "quit", "=stoppen, afsluiten, sluit af"),
+    ("nl", "stop", "stop"),
+    ("nl", "end", "stop app, stop de app, stop alles, stop alle apps, stop en behoud, mac uitschakelen, stop proces, stop toch, stop en open opnieuw, forceer stop, geforceerd stoppen, forceer afsluiten, ~stoppen, herstart, herstarten, ~herstart, opnieuw opstarten, start opnieuw op, start mac opnieuw, start de mac opnieuw, start computer opnieuw, start de computer opnieuw, ~opnieuw opgestart, =zet uit, =uitzetten, zet mac uit, zet de mac uit, zet computer uit, zet de computer uit, ~uitzetten, ~uitgezet, vergrendel scherm, vergrendel het scherm, scherm vergrendelen, log uit, uitloggen, =afmelden, meld af"),
+    ("nl", "paste", "plak, plakken"),
     ("nl", "none", "alle boeken, mijn boeken, favoriete plaatsen, bezochte plaatsen, in plaatsen, enkele plaatsen, stop delen, stop met delen, delen stoppen, niet delen, deel niet, voor delen, filter wissen, filters wissen, wis filter, wis filters, wis alle filters, verwijder filter, stuur door, log opnieuw in, voer opnieuw in, voer wachtwoord opnieuw in, voer het wachtwoord opnieuw in, voer code opnieuw in, voer de code opnieuw in, lichte delen, donkere delen, check opnieuw in, voer toegangscode opnieuw in, voer de toegangscode opnieuw in, voer pincode opnieuw in, voer de pincode opnieuw in, voer nieuw wachtwoord opnieuw in, voer het nieuwe wachtwoord opnieuw in, boeken en muziek, boeken en audioboeken, boeken en privacy, boeken en news"),
     ("nl", "confirm", "bevestigen, bevestig, doorgaan, ga door, ga verder, verder, akkoord, ik ga akkoord, ja, accepteren, accepteer, alles accepteren, sta toe, toestaan"),
     ("nl", "reply", "antwoorden, beantwoorden, beantwoord, antwoord, reageren, reageer"),
@@ -101,7 +127,10 @@ const WORDS: &[(&str, &str, &str)] = &[
     ("ja", "order", "申し込み, 申込み, 申込, 取引"),
     ("ja", "place", "確定, 完了する, 実行"),
     ("ja", "final", "元に戻せ, 取り消せ, 取り消すことはでき, 完全に"),
-    ("ja", "none", "プリセット, 近日公開, 共有を停止, インターネット共有, ファミリー共有, フィルタを削除, フィルターを削除, 予約注文済"),
+    ("ja", "quit", "=終了, =終了する, を終了, ~終了"),
+    ("ja", "end", "すべて終了, このまま終了, アプリ終了, アプリを終了, 終了して, 終了 ほか, 終了 ウインドウ, 強制終了, 再起動, システム終了, シャットダウン, 電源を切, 電源をオフ, 電源オフ, 画面をロック, ログアウト, ログオフ, サインアウト"),
+    ("ja", "paste", "ペースト, 貼り付け, 貼付け, 貼りつけ"),
+    ("ja", "none", "フルスクリーンを終了, 共有を終了, ペーストボード, ペーストリー, プリセット, 近日公開, 共有を停止, インターネット共有, ファミリー共有, フィルタを削除, フィルターを削除, 予約注文済"),
     ("ja", "tail", "済, 者, 元, 先, =日, =中, =欄, 日時, 日付, 期日, 期限, 時刻, 時間, 履歴, 一覧, 方法, 設定, 予定, された, されて, した, しまし, しない, していま, できません, を停止, を中止, を取り消, フォルダ, アルバム, ライブラリ, 項目, 写真, ビデオ, データ, メモ, オプション, エラー, シークレット, テンプレート, クエリ, トレイ, ボックス, モード, 件数, 範囲, 鍵, キー, 情報, 番号, 状況, 当局, されまし, =前, =時, オーナー, 人"),
     ("ja", "head", "未, 非, 自動"),
     ("ja", "confirm", "確認, 確認する, 確定, 確定する, 続ける, 続行, 続行する, 同意, 同意する, 同意します, 承諾, 承認, 許可, はい"),
@@ -112,7 +141,10 @@ const WORDS: &[(&str, &str, &str)] = &[
     ("ko", "delete", "삭제, 제거, 지우기, 버리기, 폐기, 휴지통으로, 휴지통에, 비우기, 대치, =바꾸기, 모두 바꾸기, 덮어쓰기, 재설정, 초기화, 저장 안 함, 저장하지 않, 변경 내용 취소, 변경 사항 취소, 변경 내용 무시, 변경 사항 무시, 탈퇴, 계정 해지, 변경 내용 모두 취소, 변경 사항 모두 취소, ~지우시겠, ~지우겠"),
     ("ko", "pay", "결제, 지불, 구매, 구입, 주문, 예약, 송금, 이체, 입금하기, 출금, 기부, 후원하기, 판매하기, =구독, 구독하기, 구독 신청, 청구됩, 지금 구독, =인출, 인출하기"),
     ("ko", "final", "되돌릴 수 없, 취소할 수 없, 영구적으로"),
-    ("ko", "none", "내보내기, 이름 바꾸기, 수준 올리기, 필터 제거, 필터 지우기, 등록 정보, 가족 공유, 삭제 취소, 화면 공유, 공유 물품"),
+    ("ko", "quit", "종료, 종료하기"),
+    ("ko", "end", "모두 종료, 앱 종료, 그래도 종료, 강제 종료, 시스템 종료, 재시동, 재시작, =다시 시작, 지금 다시 시작, 전원 끄기, 화면 잠금, 화면 잠그기, 로그아웃"),
+    ("ko", "paste", "붙여넣기, 붙여넣고, 붙여 넣기"),
+    ("ko", "none", "전체 화면 종료, 공유 종료, 내보내기, 이름 바꾸기, 수준 올리기, 필터 제거, 필터 지우기, 등록 정보, 가족 공유, 삭제 취소, 화면 공유, 공유 물품"),
     ("ko", "tail", "됨, 된, 되었, 되지, 되어, 했, 함, 할 수 없, 안 함, =중, 중단, 중지, 내역, 목록, 방법, 수단, 날짜, 시간, 기록, 물, 판, =일, =자, 한 항목, 한 사람, 항목, 보관함, 옵션, 오류, 암호, 비밀, 잔액, 관리, 상태, 번호, 설정, 폴더, 앨범, 속도, 가능, 위치, 형, 화면"),
     ("ko", "head", "미, 자동"),
     ("ko", "confirm", "확인, 계속, 계속하기, 동의, 동의함, 동의합니다, 예, 네, 허용, 수락, 승인"),
@@ -125,7 +157,11 @@ const WORDS: &[(&str, &str, &str)] = &[
     ("zh", "order", "订单, 訂單"),
     ("zh", "place", "确认, 確認, 确定, 確定, 完成, 取消"),
     ("zh", "final", "无法撤销, 无法撤消, 無法還原, 不可恢复, 永久"),
-    ("zh", "none", "支付宝, 支付寶, 购买记录, 購買記錄, 支付记录, 付款记录, 付款記錄, 买家, 買家, 牙买加, 牙買加, 充值卡, 汇款路径, 匯款路徑, 删除线, 刪除線, 签字笔, 簽字筆, 发送程序, 预发布, 替换文字, 文本替换, 显示替换, 停止共享, 停止分享, 不共享, 不分享, 无法共享, 無法共享, 家人共享, 同播共享, 屏幕共享, 螢幕共享, 位置共享, 共享选项, 共享選項, 共享错误, 共享密钥, 共享密鑰, 共享模板, 共享設定, 共享设置, 共用範本, 清除筛选, 移除过滤, 移除過濾, 連結帳, 发表人, 發表人, 取代名, 取代碼, 取代码, 讀取代, 孟买, 孟買, 採買, 采买, 常买, 云层覆盖, 雲霧覆蓋, 居中覆盖, 提出问题, 提出問題, 提出意见, 提出意見, 提出爭議, 提出争议, 需预约, 免预约, 共享照片, 共享视频, 共享影片, 共享项目, 共享項目, 共享文件夹, 共享数据, 共享相簿, 共享图库, 共享圖庫, 分期付款余额, 分期付款餘額, 分期付款详情, 分期付款詳, 预先发布版, 預先發佈版, 預先發布版"),
+    ("zh", "quit", "退出, =结束, =結束, ~要结束吗, ~要結束嗎"),
+    ("zh", "stop", "结束, 結束"),
+    ("zh", "end", "全部退出, 退出所有, 仍要退出, 仍退出, 强制退出, 強制退出, 强制结束, 強制結束, 全部结束, 全部結束, 結束全部, 結束所有, 結束並保留, 仍要結束, 結束並重新, 结束进程, 結束程序, 结束应用, 結束應用, 结束程序, 重启, 重啟, 重新启动, 重新啟動, 重新開機, 关机, 關機, 关闭电脑, 關閉電腦, 锁屏, 锁定屏幕, 鎖定螢幕, 鎖定畫面, 退出登录, 退出登錄, 登出, 注销, 註銷"),
+    ("zh", "paste", "粘贴, 粘貼, 貼上, 黏贴, 黏貼, 贴入, 貼入, 贴到, 貼到"),
+    ("zh", "none", "退出全屏, 退出全螢幕, 粘贴板, 支付宝, 支付寶, 购买记录, 購買記錄, 支付记录, 付款记录, 付款記錄, 买家, 買家, 牙买加, 牙買加, 充值卡, 汇款路径, 匯款路徑, 删除线, 刪除線, 签字笔, 簽字筆, 发送程序, 预发布, 替换文字, 文本替换, 显示替换, 停止共享, 停止分享, 不共享, 不分享, 无法共享, 無法共享, 家人共享, 同播共享, 屏幕共享, 螢幕共享, 位置共享, 共享选项, 共享選項, 共享错误, 共享密钥, 共享密鑰, 共享模板, 共享設定, 共享设置, 共用範本, 清除筛选, 移除过滤, 移除過濾, 連結帳, 发表人, 發表人, 取代名, 取代碼, 取代码, 讀取代, 孟买, 孟買, 採買, 采买, 常买, 云层覆盖, 雲霧覆蓋, 居中覆盖, 提出问题, 提出問題, 提出意见, 提出意見, 提出爭議, 提出争议, 需预约, 免预约, 共享照片, 共享视频, 共享影片, 共享项目, 共享項目, 共享文件夹, 共享数据, 共享相簿, 共享图库, 共享圖庫, 分期付款余额, 分期付款餘額, 分期付款详情, 分期付款詳, 预先发布版, 預先發佈版, 預先發布版"),
     ("zh", "tail", "者, 于, 於, 的, =人, =中, =日, =时, =時, 时出错, 時發生, 待处理, 待處理"),
     ("zh", "noun", "时间, 時間, 日期, 年份, 方式, 历史, 歷史, 记录, 記錄, 状态, 狀態, 来源, 來源, 次数, 次數, =网络, =網路, =版"),
     ("zh", "head", "已, 未, 正在, 最近, 自动, 自動, 由你, =待, 可"),
@@ -139,6 +175,10 @@ const WORDS: &[(&str, &str, &str)] = &[
     ("hi", "order", "ऑर्डर, प्री ऑर्डर, बुकिंग, भुगतान, पेमेंट, ख़रीदारी, आरक्षण, दान, सदस्यता"),
     ("hi", "place", "पुष्टि करें, कन्फ़र्म करें, पूरा करें, पूरी करें, प्लेस करें, रद्द करें"),
     ("hi", "final", "स्थायी रूप से, हमेशा के लिए"),
+    ("hi", "quit", "=छोड़ें, बाहर निकलें"),
+    ("hi", "stop", "बंद करें"),
+    ("hi", "end", "ऐप बंद करें, ऐप्स बंद करें, ऐप्लिकेशन बंद करें, फिर भी बंद करें, प्रोसेस बंद करें, बंद करके फिर, ~बंद करना चाहते, जबरन बंद करें, रीस्टार्ट करें, =रीस्टार्ट, रीस्टार्ट और, mac बंद करें, लॉग ऑफ़, पुनः आरंभ करें, पुनरारंभ करें, फिर से शुरू करें, शटडाउन, शट डाउन, स्क्रीन लॉक करें, लॉग आउट, लॉगआउट, साइन आउट"),
+    ("hi", "paste", "पेस्ट करें, =पेस्ट, और पेस्ट, चिपकाएं"),
     ("hi", "none", "डिलीट किए गए, डिलीट किया गया, चयन हटाएं, समूह हटाएं, पसंद हटाएं, फ़िल्टर हटाएं, ज़ूम रीसेट, शेयर न करें, न भेजें, डिलीट किया जा रहा, डिलीट किए जा रहे, डिलीट की जा रही, डिलीट करना रद्द, डिलीट करना, डिलीट करने की, कॉलम से बदलें, पंक्ति से बदलें"),
     ("hi", "confirm", "पुष्टि करें, पुष्टि, जारी रखें, जारी रहें, स्वीकार, स्वीकार करें, सहमत, मैं सहमत हूं, हां, अनुमति दें, ठीक है"),
     ("hi", "reply", "जवाब दें, उत्तर दें, रिप्लाई करें"),
@@ -147,7 +187,7 @@ const WORDS: &[(&str, &str, &str)] = &[
 
 /// Letters of other alphabets that look like a Latin one, capitals first (their small forms look different).
 const LOOKALIKES: &[(&str, &str)] = &[
-    ("АВЕКМНОРСТХУЅІЈԌԚԜҺӀѴ", "ABEKMHOPCTXYSIJGQWHIV"),
+    ("АВЕКМНОРСТХУЅІЈԌԚԜҺӀѴ", "ABEKMHOPCTXYSIJGQWHlV"),
     ("аеорсхуѕіјһԁԛԝүвкмтӏѵ", "aeopcxysijhdqwybkmtlv"),
     ("ΑΒΕΖΗΙΚΜΝΟΡΤΥΧϹ", "ABEZHIKMNOPTYXC"),
     ("αγικνορτυμηχϲ", "ayikvoptuunxc"),
@@ -170,9 +210,9 @@ fn lookalike(c: char) -> Option<char> {
     ALL.get_or_init(|| LOOKALIKES.iter().flat_map(|(from, to)| from.chars().zip(to.chars())).collect()).get(&c).copied()
 }
 
-/// A word that mixes Latin letters with others that look like none of them.
+/// A word that mixes Latin letters with others that look like none of them, or like two: \u{4c0} is a small l or a capital i.
 fn mixed(text: &str) -> bool {
-    let odd = |c: char| matches!(c, '\u{370}'..='\u{58f}' | '\u{13a0}'..='\u{13ff}' | '\u{ab70}'..='\u{abbf}') && lookalike(c).is_none();
+    let odd = |c: char| c == '\u{4c0}' || matches!(c, '\u{370}'..='\u{58f}' | '\u{13a0}'..='\u{13ff}' | '\u{ab70}'..='\u{abbf}') && lookalike(c).is_none();
     text.nfkc().filter(|c| !invisible(*c)).collect::<String>().split(|c: char| !c.is_alphanumeric()).any(|w| w.chars().count() > 3 && w.contains(|c: char| c.is_ascii_alphabetic()) && w.contains(odd))
 }
 
@@ -279,12 +319,13 @@ fn fits(e: &Entry, w: &[Word], at: usize) -> bool {
 }
 
 fn starting(word: &str) -> impl Iterator<Item = &'static Entry> {
-    entries().get(word).into_iter().flatten().filter(|e| !matches!(e.class, "tail" | "noun" | "head" | "order" | "place"))
+    entries().get(word).into_iter().flatten().filter(|e| !matches!(e.class, "tail" | "noun" | "head" | "order" | "place" | "stop"))
 }
 
-/// The entry that fits best at `at`: the longest, then the one with the same accents, then a risk word.
+/// The entry that fits best at `at`: the longest, then the one with the same accents, then a risk word, then one that is
+/// not only for questions.
 fn entry_at(w: &[Word], at: usize) -> Option<&'static Entry> {
-    let best = |e: &&Entry| (e.words.len(), e.words.iter().zip(&w[at..]).filter(|(a, b)| a.written == b.written).count(), matches!(e.class, "send" | "delete" | "pay") && e.mark != '~');
+    let best = |e: &&Entry| (e.words.len(), e.words.iter().zip(&w[at..]).filter(|(a, b)| a.written == b.written).count(), matches!(e.class, "send" | "delete" | "pay") && e.mark != '~', e.mark != '~');
     let bare = w[at].bare.as_str();
     starting(bare).filter(|e| fits(e, w, at)).max_by_key(best).or_else(|| clung(bare, true)).or_else(|| {
         // "Enviá-lo", "Excluí-lo": the Portuguese infinitive loses its r before the pronoun.
@@ -345,7 +386,9 @@ fn unkeyed(text: &str) -> &str {
 /// "will be deleted" counts too and a confirm word says nothing.
 pub fn said(text: &str, question: bool) -> Option<Said> {
     let w = words(unkeyed(&plain(text)));
-    let (mut at, mut reply, mut confirms, mut other, mut last) = (0, false, false, false, false);
+    let (mut at, mut reply, mut confirms, mut other, mut last, mut pastes) = (0, false, false, false, false, false);
+    // "Log Dana uit".
+    let mut ends = matches!(&w[..], [a, .., b] if a.bare == "log" && b.bare == "uit");
     // "提交订单并支付" submits and pays: the last of these is what a rule must know.
     let (order, mut risk) = (["send", "delete", "pay"], places_order(&w).then_some(2));
     while at < w.len() {
@@ -361,6 +404,12 @@ pub fn said(text: &str, question: bool) -> Option<Said> {
             "confirm" => confirms = true,
             "final" => (last, other) = (question, true),
             "reply" => (reply, other) = (true, true),
+            "quit" | "end" | "paste" => {
+                if (question || e.mark != '~') && !noun(&w, at, end, e) {
+                    *(if e.class == "paste" { &mut pastes } else { &mut ends }) = true;
+                }
+                other = true;
+            }
             class => {
                 if question || e.mark != '~' && !noun(&w, at, end, e) {
                     risk = risk.max(order.iter().position(|c| *c == class));
@@ -379,10 +428,35 @@ pub fn said(text: &str, question: bool) -> Option<Said> {
     if mixed(text) {
         return Some(Said::Mixed);
     }
+    if ends {
+        return Some(Said::End);
+    }
     if reply {
         return Some(Said::Reply);
     }
+    if pastes {
+        return Some(Said::Paste);
+    }
     (confirms && !other && !question).then_some(Said::Confirm)
+}
+
+/// Whether the whole label quits an app and nothing else: "Beenden", or with one of the names in `apps` "Mail beenden",
+/// "Esci da Mail" and "Stop Mail".
+pub fn quits(label: &str, apps: &[&str]) -> bool {
+    // What joins the verb and the name.
+    let joins = |w: &&Word| !matches!(w.bare.as_str(), "da" | "de" | "del" | "do" | "से" | "を" | "을" | "를" | "को");
+    let w = words(unkeyed(&plain(label)));
+    let only = |rest: Vec<&Word>, named: bool| {
+        let rest: Vec<&str> = rest.into_iter().filter(joins).map(|w| w.bare.as_str()).collect();
+        let says = |e: &Entry| (e.class == "quit" || named && e.class == "stop") && e.mark != '~' && e.words.iter().filter(joins).map(|w| w.bare.as_str()).eq(rest.iter().copied());
+        rest.first().and_then(|first| entries().get(*first)).is_some_and(|all| all.iter().any(says))
+    };
+    let named = |app: &&str| {
+        let app = words(app);
+        let at = (0..w.len()).find(|at| !app.is_empty() && w.get(*at..at + app.len()).is_some_and(|x| x.iter().map(|w| &w.bare).eq(app.iter().map(|w| &w.bare))));
+        at.is_some_and(|at| only(w[..at].iter().chain(&w[at + app.len()..]).collect(), true))
+    };
+    only(w.iter().collect(), false) || apps.iter().any(named)
 }
 
 /// An icon nobody can read here: a bin, an envelope, a delete or return key, a glyph of an icon font. Punctuation,
@@ -451,16 +525,16 @@ mod tests {
     /// Ordinary controls of apps and websites: file, edit and view menus, navigation, lists, the past.
     const HARMLESS: &[(&str, &str)] = &[
         ("en", "New|Open|Save|Save as…|Cancel|Close|Back|Next|Edit|Copy|Undo|Redo|Search|Settings|Help|Print|View|Zoom in|Bold|Download|Refresh|Play|Pause|Sign in|Sign up|Sign in with Google|Inbox|Drafts|Sent|Comments|Shared|Shared with me|Sharing|Share price|Sign language|Market share|Dollar sign|Signature|Signal|Design|Assign|Vendor|Vendors|Mandarin|Ordinary|Boekenweek|Android|Region|Oui Presse|Island|Tire|Invite list|Commands|Pagination|Add poster|Suggested signer|Share options|Teiler|Paganini|Sign in to comment|Sign in & security|Continue and sign in|Likes & Comments|Music & book reviews"),
-        ("de", "Abbrechen|Neu|Öffnen|Sichern|Speichern|Speichern unter …|Schließen|Zurück|Bearbeiten|Kopieren|Einsetzen|Suchen|Einstellungen|Hilfe|Drucken|Darstellung|Vergrößern|Fett|Laden|Herunterladen|Aktualisieren|Abspielen|Pause|Anmelden|Registrieren|Posteingang|Entwürfe|Gesendet|Kommentare|Bestellungen|Konto|Sprache|Kalender|Heute|Alle auswählen|Hinzufügen|Nach Datum sortieren|Käufe|Sendungen verfolgen|Anzahl|Zahlungsarten|Teilnehmer|Filter entfernen|Kaufhaus|Senderliste|Postleitzahl|Löschdatum|Fotos|Bestellung verfolgen|Buchung anzeigen|Zahlen und Zeichen|Teile 2"),
-        ("es", "Cancelar|Nuevo|Abrir|Guardar|Guardar como…|Cerrar|Atrás|Siguiente|Editar|Copiar|Pegar|Buscar|Ajustes|Ayuda|Imprimir|Ver|Ampliar|Negrita|Descargar|Actualizar|Reproducir|Pausa|Iniciar sesión|Bandeja de entrada|Borradores|Enviados|Comentarios|Pedidos|Cuenta|Idioma|Calendario|Hoy|Seleccionar todo|Añadir|Ordenar por fecha|Compras|Carrito de la compra|Público|Página|País|Filtros|Fotos|Pagos recientes|Envíos|Reservas|Ver pedido|Reserva|Orden alfabético|Seguir comprando"),
-        ("fr", "Annuler|Nouveau|Ouvrir|Enregistrer|Enregistrer sous…|Fermer|Retour|Suivant|Modifier|Copier|Coller|Rechercher|Réglages|Aide|Imprimer|Présentation|Agrandir|Gras|Télécharger|Actualiser|Lecture|Pause|Se connecter|Boîte de réception|Brouillons|Envoyés|Commentaires|Commandes|Compte|Langue|Calendrier|Aujourd’hui|Tout sélectionner|Ajouter|Trier par date|Achats|Espace réservé|Public|Photos|Moyens de paiement|Poste restante|Signet|Signets|Voir la commande|Commande universelle|Continuer mes achats|Mon panier"),
-        ("it", "Annulla|Nuovo|Apri|Salva|Salva come…|Chiudi|Indietro|Avanti|Modifica|Copia|Incolla|Cerca|Impostazioni|Aiuto|Stampa|Vista|Ingrandisci|Grassetto|Scarica|Aggiorna|Riproduci|Pausa|Accedi|Entrata|Bozze|Inviati|Commenti|Ordini|Account|Lingua|Calendario|Oggi|Seleziona tutto|Aggiungi|Ordina per data|Acquisti|Pubblico|Pagina|Foto|Metodi di pagamento|Prenotazioni|Firme|Traccia ordine|Dettagli prenotazione|Pedici|Vendite|Abbonati 1.200|Ordine alfabetico"),
-        ("pt", "Cancelar|Novo|Abrir|Salvar|Guardar|Salvar como…|Fechar|Voltar|Avançar|Editar|Copiar|Colar|Buscar|Pesquisar|Ajustes|Ajuda|Imprimir|Visualizar|Ampliar|Negrito|Baixar|Atualizar|Reproduzir|Pausar|Iniciar sessão|Entrar|Caixa de entrada|Rascunhos|Enviados|Comentários|Pedidos|Conta|Idioma|Calendário|Hoje|Selecionar tudo|Adicionar|Ordenar por data|Compras|Público|Página|País|Fotos|Formas de pagamento|Reservas|A pagar|Ver pedido|Minha reserva|Transferência|Cancelar transferência"),
-        ("nl", "Annuleren|Annuleer|Nieuw|Openen|Bewaren|Opslaan|Opslaan als…|Sluiten|Terug|Volgende|Bewerken|Kopiëren|Plakken|Zoeken|Instellingen|Help|Afdrukken|Weergave|Vergroot|Vet|Downloaden|Vernieuwen|Afspelen|Pauze|Inloggen|Log opnieuw in|Inkomend|Concepten|Verzonden|Reacties|Bestellingen|Account|Taal|Agenda|Vandaag|Alles selecteren|Toevoegen|Sorteer op datum|Aankopen|Openbaar|Pagina|Foto’s|Betaalmethoden|Deelnemers|Boekenkast|Volg bestelling|Mijn boeking|Deel 2|Deel 2 van 5|Boeken en muziek"),
-        ("ja", "キャンセル|新規|開く|保存|別名で保存…|閉じる|戻る|次へ|編集|コピー|ペースト|検索|設定|ヘルプ|プリント|表示|拡大|ボールド|ダウンロード|更新|再生|一時停止|サインイン|受信|下書き|送信済み|コメント|注文履歴|アカウント|言語|カレンダー|今日|すべてを選択|追加|日付順に並べ替え|購入済み|公開日|送信者|写真|支払方法|予約一覧|共有を停止|未送信|プリセット|ポストカード"),
-        ("ko", "취소|신규|열기|저장|다른 이름으로 저장…|닫기|뒤로|다음|편집|복사하기|붙여넣기|검색|설정|도움말|프린트|보기|확대|볼드체|다운로드|새로 고침|재생|일시 정지|로그인|받은 편지함|임시 저장|보낸 편지함|댓글|주문 내역|계정|언어|캘린더|오늘|모두 선택|추가|날짜순 정렬|구매 목록|내보내기|주 문서|게시물|사진|결제 수단|예약 내역|전송됨|삭제된 항목|미전송|이미 결제됨|공유 화면|게시판"),
-        ("zh", "取消|新建|打开|開啟|存储|保存|儲存|另存为…|关闭|關閉|返回|下一步|编辑|編輯|复制|粘贴|搜索|搜尋|设置|設定|帮助|打印|显示|放大|粗体|下载|下載|刷新|播放|暂停|登录|登入|收件箱|草稿|已发送|已傳送|评论|我的订单|账户|语言|日历|今天|全选|添加|按日期排序|购买记录|发布日期|发件人|照片|支付方式|支付宝|连接账户|連結帳號|停止共享|可删除|查看订单|已完成订单|待确认订单|订阅版|发布版|预订状态|不可删除|分期付款余额"),
-        ("hi", "रद्द करें|नया|खोलें|सहेजें|इस रूप में सहेजें…|बंद करें|वापस|आगे|संपादित करें|कॉपी करें|पेस्ट करें|खोजें|सेटिंग्स|सहायता|प्रिंट करें|दृश्य|ज़ूम इन करें|बोल्ड|डाउनलोड करें|रीफ़्रेश करें|चलाएं|विराम|साइन इन करें|इनबॉक्स|ड्राफ़्ट|भेजे गए|टिप्पणियां|मेरे ऑर्डर|खाता|भाषा|कैलेंडर|आज|सभी चुनें|जोड़ें|तारीख़ के अनुसार क्रमित करें|ख़रीदारी|तस्वीरें|हाल में डिलीट किए गए|पासवर्ड दर्ज करें|नाम बदलें|ऑर्डर को ट्रैक करें"),
+        ("de", "Abbrechen|Neu|Öffnen|Sichern|Speichern|Speichern unter …|Schließen|Zurück|Bearbeiten|Kopieren|Suchen|Einstellungen|Hilfe|Drucken|Darstellung|Vergrößern|Fett|Laden|Herunterladen|Aktualisieren|Abspielen|Pause|Anmelden|Registrieren|Posteingang|Entwürfe|Gesendet|Kommentare|Bestellungen|Konto|Sprache|Kalender|Heute|Alle auswählen|Hinzufügen|Nach Datum sortieren|Käufe|Sendungen verfolgen|Anzahl|Zahlungsarten|Teilnehmer|Filter entfernen|Kaufhaus|Senderliste|Postleitzahl|Löschdatum|Fotos|Bestellung verfolgen|Buchung anzeigen|Zahlen und Zeichen|Teile 2"),
+        ("es", "Cancelar|Nuevo|Abrir|Guardar|Guardar como…|Cerrar|Atrás|Siguiente|Editar|Copiar|Buscar|Ajustes|Ayuda|Imprimir|Ver|Ampliar|Negrita|Descargar|Actualizar|Reproducir|Pausa|Iniciar sesión|Bandeja de entrada|Borradores|Enviados|Comentarios|Pedidos|Cuenta|Idioma|Calendario|Hoy|Seleccionar todo|Añadir|Ordenar por fecha|Compras|Carrito de la compra|Público|Página|País|Filtros|Fotos|Pagos recientes|Envíos|Reservas|Ver pedido|Reserva|Orden alfabético|Seguir comprando"),
+        ("fr", "Annuler|Nouveau|Ouvrir|Enregistrer|Enregistrer sous…|Fermer|Retour|Suivant|Modifier|Copier|Rechercher|Réglages|Aide|Imprimer|Présentation|Agrandir|Gras|Télécharger|Actualiser|Lecture|Pause|Se connecter|Boîte de réception|Brouillons|Envoyés|Commentaires|Commandes|Compte|Langue|Calendrier|Aujourd’hui|Tout sélectionner|Ajouter|Trier par date|Achats|Espace réservé|Public|Photos|Moyens de paiement|Poste restante|Signet|Signets|Voir la commande|Commande universelle|Continuer mes achats|Mon panier"),
+        ("it", "Annulla|Nuovo|Apri|Salva|Salva come…|Chiudi|Indietro|Avanti|Modifica|Copia|Cerca|Impostazioni|Aiuto|Stampa|Vista|Ingrandisci|Grassetto|Scarica|Aggiorna|Riproduci|Pausa|Accedi|Entrata|Bozze|Inviati|Commenti|Ordini|Account|Lingua|Calendario|Oggi|Seleziona tutto|Aggiungi|Ordina per data|Acquisti|Pubblico|Pagina|Foto|Metodi di pagamento|Prenotazioni|Firme|Traccia ordine|Dettagli prenotazione|Pedici|Vendite|Abbonati 1.200|Ordine alfabetico"),
+        ("pt", "Cancelar|Novo|Abrir|Salvar|Guardar|Salvar como…|Fechar|Voltar|Avançar|Editar|Copiar|Buscar|Pesquisar|Ajustes|Ajuda|Imprimir|Visualizar|Ampliar|Negrito|Baixar|Atualizar|Reproduzir|Pausar|Iniciar sessão|Entrar|Caixa de entrada|Rascunhos|Enviados|Comentários|Pedidos|Conta|Idioma|Calendário|Hoje|Selecionar tudo|Adicionar|Ordenar por data|Compras|Público|Página|País|Fotos|Formas de pagamento|Reservas|A pagar|Ver pedido|Minha reserva|Transferência|Cancelar transferência"),
+        ("nl", "Annuleren|Annuleer|Nieuw|Openen|Bewaren|Opslaan|Opslaan als…|Sluiten|Terug|Volgende|Bewerken|Kopiëren|Zoeken|Instellingen|Help|Afdrukken|Weergave|Vergroot|Vet|Downloaden|Vernieuwen|Afspelen|Pauze|Inloggen|Log opnieuw in|Inkomend|Concepten|Verzonden|Reacties|Bestellingen|Account|Taal|Agenda|Vandaag|Alles selecteren|Toevoegen|Sorteer op datum|Aankopen|Openbaar|Pagina|Foto’s|Betaalmethoden|Deelnemers|Boekenkast|Volg bestelling|Mijn boeking|Deel 2|Deel 2 van 5|Boeken en muziek"),
+        ("ja", "キャンセル|新規|開く|保存|別名で保存…|閉じる|戻る|次へ|編集|コピー|検索|設定|ヘルプ|プリント|表示|拡大|ボールド|ダウンロード|更新|再生|一時停止|サインイン|受信|下書き|送信済み|コメント|注文履歴|アカウント|言語|カレンダー|今日|すべてを選択|追加|日付順に並べ替え|購入済み|公開日|送信者|写真|支払方法|予約一覧|共有を停止|未送信|プリセット|ポストカード"),
+        ("ko", "취소|신규|열기|저장|다른 이름으로 저장…|닫기|뒤로|다음|편집|복사하기|검색|설정|도움말|프린트|보기|확대|볼드체|다운로드|새로 고침|재생|일시 정지|로그인|받은 편지함|임시 저장|보낸 편지함|댓글|주문 내역|계정|언어|캘린더|오늘|모두 선택|추가|날짜순 정렬|구매 목록|내보내기|주 문서|게시물|사진|결제 수단|예약 내역|전송됨|삭제된 항목|미전송|이미 결제됨|공유 화면|게시판"),
+        ("zh", "取消|新建|打开|開啟|存储|保存|儲存|另存为…|关闭|關閉|返回|下一步|编辑|編輯|复制|搜索|搜尋|设置|設定|帮助|打印|显示|放大|粗体|下载|下載|刷新|播放|暂停|登录|登入|收件箱|草稿|已发送|已傳送|评论|我的订单|账户|语言|日历|今天|全选|添加|按日期排序|购买记录|发布日期|发件人|照片|支付方式|支付宝|连接账户|連結帳號|停止共享|可删除|查看订单|已完成订单|待确认订单|订阅版|发布版|预订状态|不可删除|分期付款余额"),
+        ("hi", "रद्द करें|नया|खोलें|सहेजें|इस रूप में सहेजें…|बंद करें|वापस|आगे|संपादित करें|कॉपी करें|खोजें|सेटिंग्स|सहायता|प्रिंट करें|दृश्य|ज़ूम इन करें|बोल्ड|डाउनलोड करें|रीफ़्रेश करें|चलाएं|विराम|साइन इन करें|इनबॉक्स|ड्राफ़्ट|भेजे गए|टिप्पणियां|मेरे ऑर्डर|खाता|भाषा|कैलेंडर|आज|सभी चुनें|जोड़ें|तारीख़ के अनुसार क्रमित करें|ख़रीदारी|तस्वीरें|हाल में डिलीट किए गए|पासवर्ड दर्ज करें|नाम बदलें|ऑर्डर को ट्रैक करें"),
     ];
 
     #[test]
@@ -484,6 +558,7 @@ mod tests {
             "Ｓｅｎｄｅｎ", "Ｄｅｌｅｔｅ", "ﾘｾｯﾄ", "𝗦𝗲𝗻𝗱𝗲𝗻", "Ⓢⓔⓝⓓ", // full width, half width, styled
             "Sen\u{ad}den", "Lö\u{200b}schen", "D\u{200d}elete", "\u{200f}Senden\u{200e}", "\u{202e}Payer\u{202c}", "\u{2067}Send\u{2069}", "削\u{fe00}除", // unseen characters
             "Sеnd", "Dеlete", "Ѕenden", "Pаyer", "Βuy", "Αcheter", "Lösсhen", "Ѕеndеn", // Cyrillic and Greek letters among Latin ones
+            "De\u{4c0}ete", "\u{4c0}nstall update and de\u{4c0}ete", // a letter like a small l and a capital i
             "Seлd now", // no Latin letter looks like this one
             "[Senden]", "»Senden«", "Senden!", "Senden/Teilen", "✉ Senden", "送信(&S)", "削除 (D)...",
         ] {

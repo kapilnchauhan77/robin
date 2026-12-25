@@ -39,7 +39,8 @@
     "quiet": [{ "text": "22:00-07:00", "start": 1320, "end": 420 }],
     "quiet_now": false,
     "unread_quiet": 0,
-    "unread_when": 1
+    "unread_when": 1,
+    "cut_lists": []
   },
   "me": { "file": { "state": "missing", "in_use": "none", "rev": "" }, "bytes": 0, "limit": 16384 },
   "busy": ["drawing", "job"],

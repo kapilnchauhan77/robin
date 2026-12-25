@@ -46,6 +46,7 @@ struct PrivacyTab: View {
                     RemoveButton(name: "Remove \(app) from ignored apps") { model.stopIgnoring(app) }.disabled(!editable)
                 }
             }
+            if model.isCut(.ignoreApps) { more }
             let empty = !model.rulesReadable ? "Unknown" : model.ignoredApps.isEmpty ? "No apps" : ""
             SettingsRow(title: empty, error: model.fault(.apps), dim: true, spoken: empty.isEmpty ? "Add app" : empty) {
                 SaveLabel(model: model, row: .apps)
@@ -67,6 +68,7 @@ struct PrivacyTab: View {
             if model.rulesReadable {
                 ForEach(model.rules(.never), id: \.self) { rule($0, "Never ", .never) }
                 ForEach(model.rules(.askFirst), id: \.self) { rule($0, "Ask first: ", .askFirst) }
+                if model.isCut(.never) || model.isCut(.askFirst) { more }
             } else {
                 SettingsRow(title: "Unknown", dim: true)
             }
@@ -75,6 +77,11 @@ struct PrivacyTab: View {
             }
             draft
         }
+    }
+
+    /// robind lists only so many.
+    private var more: some View {
+        SettingsRow(title: "The rest is in rules.md", dim: true) { PushButton("Show rules.md") { model.show(.rules) } }
     }
 
     private func rule(_ r: SettingsState.Rules.Rule, _ start: String, _ s: RulesFile.Section) -> some View {
@@ -170,6 +177,7 @@ struct PrivacyTab: View {
                            sub: PrivacyTab.names(p),
                            error: model.fault(.people) ?? model.problem(.rememberPeople)) {
             SaveLabel(model: model, row: .people)
+            if p?.state == "damaged" { PushButton("Show the folder") { model.showHistory() } }
             if n > 0 {
                 PushButton("Show \(counted(n, "name"))") { model.showNames() }.disabled(!model.live)
                 PushButton("Clear \(counted(n, "name"))…") { model.sheet = .clearNames(n) }.disabled(!model.live)
@@ -196,6 +204,7 @@ struct PrivacyTab: View {
         return SettingsRow(title: "Activity", sub: sub, error: model.fault(.activity)) {
             SaveLabel(model: model, row: .activity)
             if a?.state == "keychain" { PushButton("Try again") { model.restart(.robind) }.disabled(!model.live) }
+            if a?.state == "damaged" { PushButton("Show \(model.fileName(.activity))") { model.show(.activity) } }
             if let a, a.state == "on" {
                 PushButton("Erase activity…") { model.sheet = .eraseActivity(switches: a.appSwitches, facts: a.facts, concepts: a.lessonConcepts) }.disabled(!model.live)
             }

@@ -102,6 +102,7 @@ struct GeneralTab: View {
             SaveLabel(model: model, row: row)
             if model.agentsChanged.contains(row) { Text("Applies to new sessions").font(.body).foregroundStyle(Look.quiet) }
             if state == nil { StateLabel(.off, "Unknown") }
+            if state == "unreadable" { PushButton("Show \(model.fileName(row))") { model.show(row) } }
             // Taking the hook out works from any folder.
             SwitchControl(name, model.alertsOn(row)) { model.setAlerts(row, $0) }
                 .disabled(blocked && !model.alertsOn(row) || state == nil || state == "unreadable")

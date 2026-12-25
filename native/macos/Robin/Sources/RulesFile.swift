@@ -7,8 +7,8 @@ enum RulesFile {
     enum Section: String { case never = "never", askFirst = "ask first", ignoreApps = "ignore apps", quiet = "quiet hours" }
 
     /// `badLine`: it would not read back as one item. `openComment`: a comment that never ends hides every place for the
-    /// line. `gone`: the line to replace or to remove is not in the file any more.
-    enum Problem: Error { case badLine, openComment, gone }
+    /// line. `gone`: the line to replace or to remove is not in the file any more. `unclear`: more than one can be meant.
+    enum Problem: Error { case badLine, openComment, gone, unclear }
 
     /// Adds an item after the last one of the section, in the section's own bullet style. A section that is not there is
     /// added at the end. An item that is there already is not added twice.
@@ -52,7 +52,7 @@ enum RulesFile {
         var want = value(trim(given), section)
         if given.count == longest, cut != false {
             let longer = Set(items.map { value(lines[$0], section) }.filter { $0.starts(with: given) && (cut != true || $0.count > longest) })
-            guard longer.count == 1 else { throw Problem.gone }
+            guard longer.count == 1 else { throw longer.isEmpty ? Problem.gone : Problem.unclear }
             want = longer.first!
         }
         let found = items.filter { value(lines[$0], section) == want }

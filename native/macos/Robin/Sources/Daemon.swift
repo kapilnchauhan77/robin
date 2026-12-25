@@ -21,6 +21,8 @@ final class Daemon: @unchecked Sendable {
     var onDisconnect: (() -> Void)?
     /// Every transcript message sent (any thread), for the live display in the presence mark.
     var onTranscriptSent: ((String) -> Void)?
+    /// Something said to Robin was not heard whole, or did not reach a robind that runs (main queue).
+    var onNotHeard: (() -> Void)?
     /// robind keeps failing to start: shown to the user (main queue).
     var onStuck: ((String) -> Void)?
     static let stuckText = "Helper is stuck. Quit and reopen Robin."  // the mark shows 40 characters
@@ -35,6 +37,13 @@ final class Daemon: @unchecked Sendable {
     private var pending = 0                   // frames queued but not yet written (guarded by lock)
     private var dropped = 0                   // frames dropped because the socket was down or the queue was full
     private var commandLost = false           // one of them was said to Robin (guarded by lock)
+    // Which order robind took and gave no sign of yet (all guarded by lock).
+    private var utterance = 0                 // of the last transcript message
+    private var utteranceAt = 0.0             // ms: its first message was sent
+    private var answeredAt = 0.0              // ms: the last message that can be an answer came
+    private var unansweredAt: Double?         // ms: an order was written, and nothing came since its first message
+    private var actedAt = 0.0                 // ms: robind opened or quit something
+    static let unansweredMaxMs = 20_000.0     // one older than this was ignored, not lost
     private var spawned = false               // this app starts robind (not --no-daemon)
     private var failures = 0                  // robind starts in a row that ended within 10 s (guarded by lock)
     private var nextStart: DispatchWorkItem?  // the planned start of robind, while none runs (used on supervise)
@@ -229,7 +238,11 @@ final class Daemon: @unchecked Sendable {
             DispatchQueue.main.async { self.onConnect?() }
             for r in back { r.finish(true) }
             readLoop(s)
-            lock.lock(); if fd == s { fd = -1 }; lock.unlock()
+            lock.lock()
+            if fd == s { fd = -1 }
+            if let t = unansweredAt, nowMs() - t < Daemon.unansweredMaxMs { commandLost = true }
+            unansweredAt = nil
+            lock.unlock()
             _ = Darwin.shutdown(s, SHUT_RDWR)
             writeLock.lock(); close(s); writeLock.unlock()
             log("disconnected")
@@ -255,9 +268,20 @@ final class Daemon: @unchecked Sendable {
             if len > 1_048_576 { return }
             guard let body = len == 0 ? Data() : readExact(s, len) else { return }
             if let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] {
+                if obj["type"] as? String == "action" { lock.withLock { actedAt = nowMs() } }
+                if Daemon.answers(obj) { lock.withLock { answeredAt = nowMs(); unansweredAt = nil } }
                 let box = MessageBox(obj)
                 DispatchQueue.main.async { self.onMessage?(box.value) }
             }
+        }
+    }
+
+    /// Not what robind sends without being asked: the settings, and the quiet look at the window in front.
+    private static func answers(_ m: [String: Any]) -> Bool {
+        switch m["type"] as? String ?? "" {
+        case "settings_state", "rule_checked", "people_names", "settings_done": false
+        case "capture_screen": m["ax_only"] as? Bool != true
+        default: true
         }
     }
 
@@ -272,7 +296,16 @@ final class Daemon: @unchecked Sendable {
     /// than the audio, and here it would cut off a quick answer.
     var voiceInRoom: Bool { lock.lock(); defer { lock.unlock() }; return nowMs() < speakingUntil - 1000 }
 
-    /// Something said to Robin did not reach robind since the last call: the user has to say it again.
+    var connected: Bool { lock.withLock { fd >= 0 } }
+
+    /// robind ran the order of this utterance, which it does on a pause for something to open.
+    func acted(on u: Int) -> Bool { lock.withLock { utterance == u && actedAt >= utteranceAt } }
+
+    /// Tells the user to say it again.
+    func notHeard() { DispatchQueue.main.async { self.onNotHeard?() } }
+
+    /// Something said to Robin did not reach robind since the last call, or robind ended before it gave a sign of it: the
+    /// user has to say it again.
     func takeLostCommand() -> Bool { lock.withLock { defer { commandLost = false }; return commandLost } }
 
     /// Thread-safe and never blocks the caller: encodes here, writes on a private serial queue.
@@ -281,7 +314,10 @@ final class Daemon: @unchecked Sendable {
         var obj = message
         if obj["type"] as? String == "transcript" {
             if let t = obj["text"] as? String { onTranscriptSent?(t) }
-            lock.lock(); let speaking = nowMs() < speakingUntil; lock.unlock()
+            lock.lock()
+            let speaking = nowMs() < speakingUntil
+            if let u = obj["utterance"] as? Int, u != utterance { utterance = u; utteranceAt = nowMs() }
+            lock.unlock()
             if speaking { obj["speaking"] = true }
         }
         guard let body = try? JSONSerialization.data(withJSONObject: obj) else { return }
@@ -295,13 +331,15 @@ final class Daemon: @unchecked Sendable {
         lock.lock()
         if fd < 0 || pending >= 512 {
             dropped += 1
-            if command { commandLost = true }
+            // robind runs, but does not read: no new connection comes that would tell the user.
+            if command { if fd < 0 { commandLost = true } else { notHeard() } }
             let d = dropped
             lock.unlock()
             if d == 1 || d % 100 == 0 { log("dropped \(d) message(s): daemon not reachable") }
             return
         }
         pending += 1
+        let began = utteranceAt
         lock.unlock()
         sendQueue.async { [self] in
             writeLock.lock()
@@ -313,7 +351,12 @@ final class Daemon: @unchecked Sendable {
                 if w <= 0 { ok = false } else { off += w }
             }
             writeLock.unlock()
-            lock.lock(); pending -= 1; if !ok { dropped += 1; if command { commandLost = true } }; lock.unlock()
+            lock.lock()
+            pending -= 1
+            if !ok { dropped += 1; if command { commandLost = true } }
+            // The connection can have ended since the write: then the same.
+            else if command, answeredAt < began { if fd == s { unansweredAt = nowMs() } else { commandLost = true } }
+            lock.unlock()
         }
     }
 }

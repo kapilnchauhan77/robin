@@ -594,7 +594,7 @@ final class Card {
 
 /// A pill button in its own small panel, so the card around it stays click-through.
 @MainActor
-private final class ChoiceButton: NSView {
+final class ChoiceButton: NSView {
     let title: String
     let primary: Bool
     var onClick: (() -> Void)?
@@ -615,6 +615,12 @@ private final class ChoiceButton: NSView {
     override func mouseUp(with event: NSEvent) {
         if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?() }
     }
+
+    // It draws itself, so VoiceOver has to be told what it is.
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .button }
+    override func accessibilityLabel() -> String? { title }
+    override func accessibilityPerformPress() -> Bool { onClick?(); return onClick != nil }
 
     override func draw(_ dirty: NSRect) {
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: bounds.height / 2, yRadius: bounds.height / 2)

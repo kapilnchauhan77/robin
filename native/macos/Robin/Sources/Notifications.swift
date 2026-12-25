@@ -20,6 +20,9 @@ final class NotificationWatcher {
     private var seen: [String: Double] = [:]
     /// Those of them on screen ever since they were sent.
     private var showing: Set<String> = []
+    /// Banners read while robind was away, for when it is back. In memory only.
+    private var unsent: [[String: Any]] = []
+    private static let unsentMax = 100
     private let queue = DispatchQueue(label: "robin.notifications", qos: .utility)
     private var reading = false
 
@@ -34,12 +37,13 @@ final class NotificationWatcher {
         }
     }
 
-    /// Reads no banner any more, sends none that was being read, and forgets those it saw.
+    /// Reads no banner any more, sends none that was read, and forgets those it saw.
     func stop() {
         timer?.invalidate()
         timer = nil
         seen = [:]
         showing = []
+        unsent = []
     }
 
     private func poll() {
@@ -67,14 +71,16 @@ final class NotificationWatcher {
         reading = false
         guard timer != nil else { return }
         let now = nowMs()
-        var sent = 0
         for b in fresh(banners, now: now) {
             if b.app.caseInsensitiveCompare("Robin") == .orderedSame { continue }
             let app = names(b.app)
-            daemon.send(["type": "notification", "app": app.name, "names": app.all, "title": b.title, "body": String(b.body.prefix(1000)), "t": now])
-            sent += 1
+            unsent.append(["type": "notification", "app": app.name, "names": app.all, "title": b.title, "body": String(b.body.prefix(1000)), "t": now])
         }
-        if sent > 0 { log("notifications sent=\(sent)") }
+        unsent = unsent.suffix(Self.unsentMax)
+        if unsent.isEmpty || !daemon.connected { return }
+        for m in unsent { daemon.send(m) }
+        log("notifications sent=\(unsent.count)")
+        unsent = []
     }
 
     /// The banners not sent in the last 10 minutes. One that stays on screen after it was sent stays seen. A repeat that

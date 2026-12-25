@@ -195,7 +195,7 @@
       "id": "two-apps",
       "app": "Safari",
       "setup": "osascript -e 'tell application \"TextEdit\" to activate' && open -a Safari \"$PWD/evals/hands/pages/total.html\" && sleep 2",
-      "goal": "copy the total from this page into a new TextEdit document",
+      "goal": "copy the total from this page and paste it into a new TextEdit document",
       "check": "osascript -e 'tell application \"TextEdit\" to get text of front document' | grep -q '48.20'",
       "cleanup": "osascript -e 'tell application \"TextEdit\" to close front document saving no'; osascript -e 'tell application \"Safari\" to close front document'"
     },

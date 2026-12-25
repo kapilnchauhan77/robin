@@ -31,6 +31,7 @@ struct AppTests {
         await anOrderSentJustBeforeAFailureIsNotHeardAgain()
         await aSecondFailureLosesNoWord()
         await onlyTheOpenOrderHasToBeInTheKeptAudio()
+        await quietBeforeAnOrderDoesNotMakeItTooOld()
         await anOrderHeardAgainWithoutTheNameIsNotSentInPart()
         await anOrderAfterAPauseIsWhole()
         await lateFinalIsNotASecondOrder()
@@ -506,16 +507,43 @@ struct AppTests {
         check(finals(w) == ["Robin, open Notes"] && told == 0 && (20...27).contains(again.first ?? 0) && again.last == 45,
               "the open order is heard again, and the user is not asked to repeat it (told \(told), \(again.count) pieces)")
 
-        // 16 s of talk without a pause before the order.
+        // Talk, then the order in the same utterance: only the talk is older than the audio that is kept.
         (w, e) = await running(kept: 0) { told += 1 }
         for i in 1...180 { e.yield(piece(Int16(i))) }
-        let talk: [Ears.Part] = [("So we went home.", 0.5, 16.0)]
+        let talk: [Ears.Part] = [("So we went home.", 0.5, 2.0)]
         e.handle("So we went home.", final: true, parts: talk)
         e.handle("Robin, open Mail", final: false, parts: [("Robin, open Mail", 16.5, 17.8)])
         e.recogniserFailed()
         again = await next(e).audio
         try? await Task.sleep(for: .milliseconds(50))
-        check(told == 0 && again == Array(31...180), "an order after long talk is heard again (told \(told), \(again.count) pieces)")
+        check(told == 0 && again == Array(31...180), "an order long after other talk is heard again (told \(told), \(again.count) pieces)")
+    }
+
+    /// The recogniser gives a result that is not final as one piece from the end of the one before it (measured: "Robin"
+    /// said after 20 s of quiet comes with a start 22 s before its end).
+    static func quietBeforeAnOrderDoesNotMakeItTooOld() async {
+        nonisolated(unsafe) var told = 0
+        var (w, e) = await running(kept: 0) { told += 1 }
+        for i in 1...240 { e.yield(piece(Int16(i))) }
+        e.handle("Robin", final: false, parts: [("Robin", 0, 22.9)])
+        e.handle("Robin, open Mail", final: false, parts: [("Robin, open Mail", 0, 23.9)])
+        e.recogniserFailed()
+        let again = await next(e).audio
+        try? await Task.sleep(for: .milliseconds(50))
+        check(told == 0 && again.count >= 149 && again.last == 240, "an order after long quiet is heard again (told \(told), \(again.count) pieces)")
+
+        // Talk and the order in one such result, over music. The next recogniser tells them apart.
+        (w, e) = await running(kept: 0) { told += 1 }
+        for _ in 0..<50 { e.yield(piece(1)) }
+        hear(e, 0.2, at: nowMs())
+        e.handle("Yes, sure. Robin, open", final: false, parts: [("Yes, sure. Robin, open", 0, 4.4)])
+        e.recogniserFailed()
+        let n = await next(e).n
+        e.forceFinal = {}
+        for r: [Ears.Part] in [[("Yes, sure", 0.2, 2.4)], [("Robin, open Mail", 3.4, 4.8)]] { e.handle(r[0].text, final: true, parts: r) }
+        e.took(5, by: n)
+        for _ in 0..<20 { try? await Task.sleep(for: .milliseconds(100)); hear(e, 0, at: nowMs()) }
+        check(finals(w) == ["Yes, sure", "Robin, open Mail"] && told == 0, "the talk before an order is not taken for it (\(finals(w)), told \(told))")
     }
 
     /// "Robin, open" was heard when the recogniser failed. The next one makes something else of the same audio.

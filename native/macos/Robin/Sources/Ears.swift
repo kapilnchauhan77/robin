@@ -258,9 +258,15 @@ final class Ears: @unchecked Sendable {
     private var keptSince = 0.0
     /// Words of a result, with their time in the audio (seconds).
     typealias Part = (text: String, start: Double, end: Double)
-    /// The words of `committed` and of `volatileText`.
+    /// The words of `committed`.
     private var committedParts: [Part] = []
-    private var volatileParts: [Part] = []
+    /// When the last word of the newest result ended. nil: none in the open utterance.
+    private var openEnd: Double?
+    /// When the first order to Robin in the open utterance starts, or up to `nameLagS` earlier. A result begins where the
+    /// one before it ended, with all the quiet or talk before the name, and one that is not final has no other time.
+    private var orderFrom: Double?
+    /// "Robin" is in a result about 1 s after it began.
+    private static let nameLagS = 3.0
     /// When the last word of `committed` ended.
     private var committedEnd = 0.0
     /// Orders of the kept audio with quiet after them: when they ended, the same in seconds of the audio, and where the
@@ -343,7 +349,7 @@ final class Ears: @unchecked Sendable {
     /// The next recogniser does not hear again what came before. Under the lock.
     private func forgetAudio() {
         recent = []; recentFrom = given; openFrom = given
-        committedParts = []; volatileParts = []; orderAt = nil
+        committedParts = []; openEnd = nil; orderFrom = nil; orderAt = nil
     }
 
     /// Results until this finalise returns are from before the pause. Under the lock.
@@ -543,7 +549,7 @@ final class Ears: @unchecked Sendable {
         if held == nil {
             // An utterance can have ended since the last audio came: the next recogniser must not hear it, or it is sent twice.
             trimRecent()
-            let heard = ended.compactMap(\.order).first ?? Ears.orderStart(committedParts + volatileParts)
+            let heard = ended.compactMap(\.order).first ?? orderFrom
             if let at = [orderAt, heard].compactMap({ $0 }).min() { order = at - recentFrom }
             else if Ears.toRobin(Ears.join(committed, volatileText)) != nil { order = openFrom - recentFrom }
             held = recent; heldFrom = recentFrom; heldDropped = 0
@@ -640,7 +646,7 @@ final class Ears: @unchecked Sendable {
     private func caughtUp() {
         behind = false
         log("kept audio worked through")
-        sendEnded()
+        sendEnded(open: Ears.join(committed, volatileText))
         sendPartial(Ears.join(committed, volatileText), end: nil, heard: nowMs())
         if dropUntil == .infinity {
             keptUtterance = 0
@@ -730,8 +736,8 @@ final class Ears: @unchecked Sendable {
             let before = Ears.join(committed, t.trimmingCharacters(in: .whitespacesAndNewlines) + mark)
             if first || (final && Ears.startsWithWake(p.text)), !before.isEmpty, !Ears.isWakeOnly(before),
                (p.start - at) * 1000 >= finalizeMs(before) {
-                ended.append((before, givenAt - (given - at) * 1000, at, Ears.orderStart(committedParts + rest)))
-                committed = ""; volatileText = ""; t = ""; committedParts = []; rest = []
+                ended.append((before, givenAt - (given - at) * 1000, at, orderStart(committedParts + rest)))
+                committed = ""; volatileText = ""; t = ""; committedParts = []; rest = []; orderFrom = nil
             }
             first = false
             t += p.text; rest.append(p); at = p.end
@@ -739,10 +745,14 @@ final class Ears: @unchecked Sendable {
         return (t.trimmingCharacters(in: .whitespacesAndNewlines), rest)
     }
 
-    /// Under the lock.
-    private func sendEnded() {
+    /// `open`: the text after them. Under the lock.
+    private func sendEnded(open: String) {
         if ended.isEmpty { return }
-        for e in ended { sendFinal(wholeOrder(e.text, to: e.to), end: e.at, heard: nowMs(), to: e.to + 0.2) }
+        for (i, e) in ended.enumerated() {
+            // With an order to Robin after it, this is the talk before that one.
+            let talk = Ears.toRobin(open) != nil || ended[(i + 1)...].contains { $0.order != nil }
+            sendFinal(wholeOrder(e.text, to: talk ? -.infinity : e.to), end: e.at, heard: nowMs(), to: e.to + 0.2)
+        }
         ended = []; finalizing = false
         keptUtterance = utterance
     }
@@ -757,16 +767,18 @@ final class Ears: @unchecked Sendable {
         if !t.isEmpty { results += 1 }
         if utterance == keptUtterance && !t.isEmpty && !parts.isEmpty {
             (t, words) = endEarlier(parts, final: final)
-            if !behind { sendEnded() }
+            if !behind { sendEnded(open: Ears.join(committed, t)) }
         }
         // Its text was sent: alone it is no utterance.
         if committed.isEmpty && !Ears.hasWords(t) { t = "" }
+        orderFrom = orderStart(committedParts + words)
+        openEnd = words.last { Ears.hasWords($0.text) }?.end ?? openEnd
         if traceText { log("trace result u=\(utterance) final=\(final) end=\(end.map { String(Int($0)) } ?? "-") heard=\(Int(heard)) text=\(t)") }
         if final {
             committed = Ears.join(committed, t)
             committedEnd = parts.last { Ears.hasWords($0.text) }?.end ?? committedEnd
             committedParts += words
-            volatileText = ""; volatileParts = []
+            volatileText = ""
             // A forced finalise closes the utterance when it returns (right after its results). A final the
             // recogniser made on its own closes it only if the speaker has been quiet long enough already.
             if !finalizing, let e = end, heard - e >= finalizeMs(committed) {
@@ -778,7 +790,7 @@ final class Ears: @unchecked Sendable {
                 if !finalizing { closeIfNothingNew(utterance, results, after: max(1500, finalizeMs(committed))) }
             }
         } else {
-            volatileText = t; volatileParts = words
+            volatileText = t
             volatileStart = parts.first { Ears.hasWords($0.text) }?.start ?? 0
             sendPartial(Ears.join(committed, t), end: end, heard: heard)
         }
@@ -812,8 +824,8 @@ final class Ears: @unchecked Sendable {
     private func close(end: Double?, heard: Double, finalized: Double? = nil) {
         let alone = finalized != nil && !committed.isEmpty
         let full = alone ? committed : Ears.join(committed, volatileText)
-        let last = (alone ? committedParts : committedParts + volatileParts).last { Ears.hasWords($0.text) }?.end
-        committed = ""; volatileText = ""; committedParts = []; volatileParts = []; finalizing = false
+        let last = alone ? committedEnd : openEnd
+        committed = ""; volatileText = ""; committedParts = []; openEnd = nil; orderFrom = nil; finalizing = false
         if full.isEmpty && lastText.isEmpty { return }
         sendFinal(wholeOrder(full, to: last), end: end, heard: heard, to: finalized ?? given - 0.2)
     }
@@ -836,13 +848,13 @@ final class Ears: @unchecked Sendable {
         text.range(of: #"(?is)(?:^|(?<=[.?!]\s))(?:(?:hey|ok|okay),?\s+)?rob[iy]n\b.*"#, options: .regularExpression).map { String(text[$0]) }
     }
 
-    /// When the order that `toRobin` finds in these words starts. nil: none.
-    static func orderStart(_ parts: [Part]) -> Double? {
+    /// When the order that `toRobin` finds in these words of the open utterance starts. nil: none. Under the lock.
+    private func orderStart(_ parts: [Part]) -> Double? {
         func order(from i: Int) -> String? {
-            toRobin(parts[i...].map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }.joined(separator: " "))
+            Ears.toRobin(parts[i...].map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }.joined(separator: " "))
         }
         guard let whole = order(from: 0) else { return nil }
-        return parts.indices.last { order(from: $0) == whole }.map { parts[$0].start }
+        return parts.indices.last { order(from: $0) == whole }.map { max(parts[$0].start, orderFrom ?? parts[$0].end - Ears.nameLagS) }
     }
 
     /// The sound level of the audio that goes to the recogniser.

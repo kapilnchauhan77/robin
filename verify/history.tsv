@@ -228,3 +228,7 @@ ts	id	event	commit	hash	note	result
 2026-12-24T22:19:33Z	new-messages-answered	sync	0faf2a1	8f0401c9a0f56251	Typed words reach the engine as before. The changes are in the arms for failed models.	holds
 2026-12-24T22:33:02Z	failed-model-card	mutate	0faf2a1	0b9879249bf9988c	killed 6, survived 1, invalid 0. 7 planted. Report in verify/mutation/failed-model-card.txt	killed 6 of 7
 2026-12-24T22:48:23Z	failed-model-card	mutate	0faf2a1	0b9879249bf9988c	killed 7, survived 0, invalid 0. 7 planted. Report in verify/mutation/failed-model-card.txt	killed 7 of 7
+2026-12-26T07:57:14Z	drawing-spare	add	67e6ece	3bfab9093fd1059f	Changing the model preserves the running drawing, retires a spare for the old model and restarts a waiting drawing now. Failure of a spare leaves the current drawing usable without a warning or a retry on every turn.	unchecked
+2026-12-26T08:39:18Z	drawing-spare	run	de4ac82	3bfab9093fd1059f	exit 0, 476.2 s	holds
+2026-12-26T09:25:34Z	drawing-spare	mutate	de4ac82	3bfab9093fd1059f	killed 3 (3 by a timeout), survived 0, invalid 0. 3 planted. Report in verify/mutation/drawing-spare.txt	killed 3 of 3
+2026-12-26T10:25:34Z	drawing-spare	mutate	de4ac82	3bfab9093fd1059f	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/drawing-spare.txt	killed 3 of 3

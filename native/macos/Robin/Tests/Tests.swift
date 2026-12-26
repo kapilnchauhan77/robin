@@ -26,6 +26,12 @@ struct Tests {
             print(failed == 0 ? "ok" : "\(failed) failed")
             exit(failed == 0 ? 0 : 1)
         }
+        // ROBIN_ONLY=tasks runs the tests of the Tasks tab alone.
+        if ProcessInfo.processInfo.environment["ROBIN_ONLY"] == "tasks" {
+            tasksTests()
+            print(failed == 0 ? "ok" : "\(failed) failed")
+            exit(failed == 0 ? 0 : 1)
+        }
         shortcutsFollowTheLayout()
         approvalKeys()
         whoHasTheKeyboard()
@@ -39,6 +45,7 @@ struct Tests {
         aHeadsetThatSwitchesIsReopenedAtOnce()
         settingsFileTests()
         settingsTests()
+        tasksTests()
         providerTests()
         contractTests()
         dotTests()

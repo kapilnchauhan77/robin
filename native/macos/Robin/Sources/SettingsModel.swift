@@ -302,7 +302,7 @@ enum InstalledApps {
             found[path] = app
         }
         // Two apps with one name are one line in the list.
-        let one = Dictionary(found.values.map { ($0.name, $0) }) { a, b in AppNames(name: a.name, file: a.file, others: a.others + b.all) }
+        let one = Dictionary(found.values.map { ($0.name, $0) }) { a, b in AppNames(name: a.name, file: a.file, others: a.others + b.all, bundleID: a.bundleID.isEmpty ? b.bundleID : a.bundleID) }
         return one.values.filter { !["Robin", ""].contains($0.name) }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 }
@@ -312,6 +312,8 @@ struct RobinFiles: Sendable {
     var settings: URL
     var rules: URL
     var me: URL
+    /// The user's notes for single apps (`AppNotes`).
+    var apps: URL
     var draft: URL
     var mcp: URL
     var teach: URL
@@ -345,6 +347,7 @@ struct RobinFiles: Sendable {
         settings = own ?? dir.appendingPathComponent("settings.json")
         rules = dir.appendingPathComponent("rules.md")
         me = dir.appendingPathComponent("me.md")
+        apps = dir.appendingPathComponent("apps.md")
         draft = support.appendingPathComponent("me.draft")
         mcp = dir.appendingPathComponent("mcp.json")
         teach = dir.appendingPathComponent("teach.md")
@@ -582,6 +585,7 @@ enum RowID: String, CaseIterable, Sendable {
     case brain, speak, voice, ambient, summaries, people, quiet, apps, rules, me, login, claudeCode, codexAlerts, activity
     case modelHands, modelAnswers, modelDrawing, modelFallback, effort, claudePath, codexPath, providers
     case speechPause, maxSteps, takeOver, instantCommands, screenshots, screenshotWidth, pointerSpeed, keepDrawings, shortcut, talkKey, dot
+    case appNotes
 }
 
 enum Note: Equatable, Sendable {
@@ -630,6 +634,8 @@ enum Sheet: Equatable, Identifiable {
     /// `stops`: what ends with it (`SettingsState.stops`).
     case switchAI(AIName, stops: String), restart(Restart, stops: String), replaceKey(AIName)
     case names, forget(String), clearNames(Int), eraseActivity(switches: Int, facts: Int, concepts: Int)
+    /// The notes of one app in apps.md: its ID, the name the window shows and how many notes go.
+    case removeApp(id: String, name: String, notes: Int)
     /// The sheet of one provider (`ProviderSetup`).
     case provider(String)
     /// One sheet whose content changes, so "Forget Jonas?" does not close the list first.
@@ -661,6 +667,10 @@ extension Sheet {
             return Question(title: "Clear \(counted(n, "name"))?",
                             text: "Robin learns a name again the next time you talk with that person. You can’t undo this.",
                             button: "Clear \(counted(n, "name"))")
+        case .removeApp(_, let name, let n):
+            return Question(title: "Remove the notes for \(name)?",
+                            text: "Robin goes back to its own note for this app, if it has one." + (n > 0 ? " Your \(counted(n, "note")) \(n == 1 ? "is" : "are") deleted from apps.md." : ""),
+                            button: "Remove \(name)")
         case .eraseActivity(let s, let f, let c):
             return Question(title: "Erase all activity?",
                             text: "This removes \(counted(s, "app switch", "app switches")), \(counted(f, "fact")) and your progress in \(counted(c, "lesson concept")). You can’t undo this.",
@@ -723,6 +733,10 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var meText = ""
     @Published private(set) var meProblem: MeProblem?
     @Published private(set) var meLoaded = false
+    /// apps.md as it was read last. nil: not read yet.
+    @Published private(set) var apps: AppNotes.Read?
+    /// The notes being written for one app. Nothing of it is on the disk before "Save".
+    @Published private(set) var appDraft: AppDraft?
     /// The headline's button takes the keyboard when the window opens (first run).
     @Published private(set) var focusHeadline = false
     let level = MicLevel()
@@ -807,6 +821,7 @@ final class SettingsModel: ObservableObject {
     private var noteTurn: [RowID: Int] = [:]
     private var retries: [RowID: () -> Void] = [:]
 
+    private var savingApps = false
     private var meBase = ""
     private var meCRLF = false
     private var meDirty = false
@@ -873,6 +888,7 @@ final class SettingsModel: ObservableObject {
         refresh()
         refreshSlow()
         openMe()
+        loadApps()
         let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.refresh() } }
         RunLoop.main.add(t, forMode: .common)
         watch = t
@@ -908,6 +924,7 @@ final class SettingsModel: ObservableObject {
 
     /// What takes longer to ask: when the window opens and when the user comes back from System Settings.
     func refreshSlow() {
+        loadApps()
         let l = readLogin()
         if l != login { login = l }
         Task {
@@ -1197,10 +1214,12 @@ final class SettingsModel: ObservableObject {
     /// robind can't use what the file has for this key.
     func problem(_ k: SettingKey) -> String? {
         guard pending[k] == nil, let state, state.problem(k) != nil else { return nil }
+        // A model that can't be used is not set: the next row of docs/BRAINS.md decides.
+        if k == .modelHands || k == .modelAnswers || k == .modelDrawing { return "settings.json has a model here that Robin can’t use, so it ignores it." }
         let used = switch state.value(k) {
         case .bool(let on): on ? "On" : "Off"
-        case .text(let t): AIName(rawValue: t)?.title ?? "the best installed voice"
-        case .null: "the best installed voice"
+        case .text(let t): AIName(rawValue: t)?.title ?? (k == .voice ? "the best installed voice" : "the standard value")
+        case .null: k == .voice ? "the best installed voice" : "the standard value"
         case .number, .list, .object: "the standard value"
         }
         return "settings.json has a value here that Robin can’t use, so it uses \(used)."
@@ -1236,6 +1255,7 @@ final class SettingsModel: ObservableObject {
 
     /// The rows of the model picker for tasks, and the pick (`model_hands`). The bar draws the same ones.
     var taskModels: [BarPick] { BarPick.rows(state?.choices ?? []) }
+    func models(for role: ModelRole) -> [BarPick] { BarPick.rows(state?.choices ?? [], for: role.rawValue) }
     var taskModel: String? { text(.modelHands) }
     func pickTaskModel(_ v: String?) { set(.modelHands, v.map { .text($0) } ?? .null) }
 
@@ -1627,6 +1647,197 @@ final class SettingsModel: ObservableObject {
         }
     }
 
+    // MARK: apps.md
+
+    /// What is typed for one app. Nothing is written before "Save".
+    struct AppDraft: Equatable, Sendable {
+        var id: String
+        var text = ""
+        /// The notes the user saw when the edit began. nil: the app was not in the file.
+        var base: [String]?
+        var saving = false
+        /// apps.md has this app otherwise than when the edit began.
+        var conflict = false
+
+        var notes: [String] { AppNotes.notes(of: text) }
+        /// What stops a save, as words.
+        var problem: String? { AppNotes.check(notes).map(AppNotes.words) }
+        var usable: Bool { problem == nil && !saving && !conflict }
+    }
+
+    /// Reads apps.md. It never writes: the file is created by the first "Save", and not before.
+    func loadApps() {
+        guard let files else { return }
+        Task {
+            let r = await onDisk { SettingsModel.readAppNotes(files.apps) }
+            if !savingApps && r != apps { apps = r }
+        }
+    }
+
+    nonisolated private static func readAppNotes(_ url: URL) -> AppNotes.Read {
+        // A file that is far too big is not read at all.
+        var st = stat()
+        if stat(url.path, &st) == 0, st.st_size > AppNotes.fileLimit { return .tooBig }
+        do {
+            guard let (text, _) = try SettingsFile.text(url) else { return .missing }
+            return AppNotes.read(text)
+        } catch { return .unreadable }
+    }
+
+    /// The name the window shows for an app.
+    func appTitle(_ id: String) -> String {
+        installedApps?.first { !$0.bundleID.isEmpty && AppNotes.same($0.bundleID, id) }?.name ?? id
+    }
+
+    /// The apps on this Mac that have no entry yet.
+    var appsToAdd: [AppNames] {
+        let have = apps?.items ?? []
+        var seen: Set<String> = []
+        return (installedApps ?? []).filter { a in
+            !a.bundleID.isEmpty && !have.contains { AppNotes.same($0.id, a.bundleID) } && seen.insert(a.bundleID.lowercased()).inserted
+        }
+    }
+
+    /// Entries can be added, changed or removed: there is a file to write, it can be read, and nothing is being written.
+    var appsEditable: Bool { files != nil && apps?.editable == true && !savingApps }
+
+    /// "Add app…": the editor opens empty. An app that has an entry opens that one. Not before "Save" does anything change,
+    /// because an entry with no note turns off Robin's own.
+    func addApp(_ id: String) {
+        guard appsEditable, appDraft == nil, AppNotes.isID(id) else { return }
+        if let e = apps?.items.first(where: { AppNotes.same($0.id, id) }) { return editApp(e.id) }
+        end(.appNotes, nil)
+        appDraft = AppDraft(id: id, base: nil)
+    }
+
+    func editApp(_ id: String) {
+        guard appsEditable, appDraft == nil, let e = apps?.items.first(where: { AppNotes.same($0.id, id) }), e.locked == nil else { return }
+        end(.appNotes, nil)
+        appDraft = AppDraft(id: e.id, text: e.notes.joined(separator: "\n"), base: e.notes)
+    }
+
+    func changeAppDraft(_ text: String) {
+        guard appDraft?.saving == false, text != appDraft?.text else { return }
+        appDraft?.text = text
+    }
+
+    func cancelAppDraft() {
+        guard appDraft?.saving == false else { return }
+        appDraft = nil
+        end(.appNotes, nil)
+    }
+
+    func saveApp() {
+        guard appsEditable, let files, let d = appDraft, d.usable else { return }
+        writeApps(.set(d.id, d.notes, expecting: d.base), files, draft: true)
+    }
+
+    /// The question before the notes of an app are deleted.
+    func askToRemoveApp(_ id: String) {
+        guard appsEditable, appDraft == nil, let e = apps?.items.first(where: { AppNotes.same($0.id, id) }), e.locked != .twice else { return }
+        sheet = .removeApp(id: e.id, name: appTitle(e.id), notes: e.notes.count)
+    }
+
+    private func removeApp(_ id: String) {
+        guard appsEditable, let files, let e = apps?.items.first(where: { AppNotes.same($0.id, id) }) else { return }
+        writeApps(.remove(e.id, expecting: e.notes), files, draft: false)
+    }
+
+    /// "Use the file": what was typed goes, and the file is read again.
+    func useAppFile() {
+        guard appDraft?.conflict == true else { return }
+        appDraft = nil
+        end(.appNotes, nil)
+        loadApps()
+    }
+
+    /// "Keep mine": what was typed is written over the section as it is now.
+    func keepMyApp() {
+        guard let files, let d = appDraft, d.conflict, !savingApps else { return }
+        Task {
+            let fresh = await onDisk { SettingsModel.readAppNotes(files.apps) }
+            apps = fresh
+            let now = fresh.items.first { AppNotes.same($0.id, d.id) }
+            guard fresh.editable, now?.locked == nil else {
+                return end(.appNotes, .failed(now?.locked == nil ? "Not saved. Robin can’t use apps.md as it is now." : AppNotes.words(.twice), show: true))
+            }
+            appDraft?.base = now?.notes
+            appDraft?.conflict = false
+            saveApp()
+        }
+    }
+
+    private enum AppsWrite: Sendable {
+        case written(AppNotes.Read), unchanged(AppNotes.Read), mismatch(AppNotes.Read)
+        case refused(AppNotes.Failure), tooBig, unreadable, failed
+    }
+
+    /// Reads the file as it is now, makes the one edit and writes it all at once. A change by somebody else to another
+    /// section stays. The section itself must be as the user saw it.
+    nonisolated private static func writeApps(_ edit: AppNotes.Edit, to url: URL) -> AppsWrite {
+        var st = stat()
+        if stat(url.path, &st) == 0, st.st_size > AppNotes.fileLimit { return .tooBig }
+        let current: String, rev: String
+        do { (current, rev) = try SettingsFile.text(url) ?? ("", "") } catch { return .unreadable }
+        let out: String
+        switch AppNotes.apply(edit, to: current) {
+        case .failure(let f): return .refused(f)
+        case .success(let t): out = t
+        }
+        if out == current { return .unchanged(readAppNotes(url)) }
+        // Written over nothing that was not read: the file is the one that was.
+        guard ((try? SettingsFile.text(url)) ?? nil)?.rev ?? "" == rev else { return .refused(.changed) }
+        do { try SettingsFile.write(Data(out.utf8), to: url, mode: nil) } catch { return .failed }
+        let back = readAppNotes(url)
+        let holds: Bool
+        switch edit {
+        case .set(let id, let notes, _): holds = back.items.first { AppNotes.same($0.id, id) }?.notes == notes
+        case .remove(let id, _): holds = !back.items.contains { AppNotes.same($0.id, id) }
+        }
+        return holds ? .written(back) : .mismatch(back)
+    }
+
+    private func writeApps(_ edit: AppNotes.Edit, _ files: RobinFiles, draft: Bool) {
+        savingApps = true
+        if draft { appDraft?.saving = true }
+        begin(.appNotes)
+        Task {
+            let r = await onDisk { SettingsModel.writeApps(edit, to: files.apps) }
+            savingApps = false
+            if draft { appDraft?.saving = false }
+            @MainActor func failed(_ why: String, show: Bool = false) {
+                end(.appNotes, .failed(why, show: show))
+                if !show { onRetry(.appNotes) { m in draft ? m.saveApp() : m.retryRemoveApp(edit) } }
+            }
+            switch r {
+            case .written(let back):
+                apps = back
+                if draft { appDraft = nil }
+                end(.appNotes, .saved)
+            case .unchanged(let back):
+                apps = back
+                if draft { appDraft = nil }
+                end(.appNotes, nil)
+            case .mismatch(let back):
+                apps = back
+                failed("Robin wrote apps.md, but it doesn’t read back as saved.", show: true)
+            case .refused(.changed):
+                loadApps()
+                if draft { appDraft?.conflict = true; end(.appNotes, nil); tell(AppNotes.words(.changed)) }
+                else { failed("Not removed. \(AppNotes.words(.changed))", show: true) }
+            case .refused(let f): loadApps(); failed(draft ? AppNotes.words(f) : "Not removed. \(AppNotes.words(f))", show: f == .twice)
+            case .tooBig: apps = .tooBig; failed("apps.md is over 64 KiB, which is more than Robin reads. Shorten it in the file.", show: true)
+            case .unreadable: apps = .unreadable; failed("Not saved. Robin can’t read apps.md.", show: true)
+            case .failed: failed("Not saved. Robin can’t write to apps.md.")
+            }
+        }
+    }
+
+    private func retryRemoveApp(_ edit: AppNotes.Edit) {
+        guard case .remove(let id, _) = edit else { return }
+        removeApp(id)
+    }
+
     // MARK: me.md
 
     /// The part of a text over the limit, in bytes.
@@ -1898,6 +2109,7 @@ final class SettingsModel: ObservableObject {
         case .restart(let r, _): restartWithoutAsking(r)
         case .replaceKey(let a): signIn(a, replacingKey: true)
         case .names, .provider: break
+        case .removeApp(let id, _, _): removeApp(id)
         case .forget(let name):
             sheet = .names
             Task {
@@ -2016,6 +2228,7 @@ extension RowID {
         switch self {
         case .quiet, .apps, .rules: f.rules
         case .me: f.me
+        case .appNotes: f.apps
         case .activity: f.activity
         case .claudeCode: f.claude
         case .codexAlerts: f.codex
@@ -2064,7 +2277,12 @@ extension SettingsModel {
         var asksToClearNames: Bool?
         /// The id of a provider whose sheet is open.
         var providerSheet: String?
+        /// The text of apps.md, as it would be read.
+        var appsMd: String?
+        /// The notes being written for one app: its ID and the typed text.
+        var appDraft: AppDraftFixture?
     }
+    struct AppDraftFixture: Decodable { var id: String, text: String }
 
     /// A model that shows a file and does nothing: no closure is set, and without `files` nothing is written.
     static func fixture(_ data: Data) throws -> SettingsModel {
@@ -2095,7 +2313,11 @@ extension SettingsModel {
         m.agentsChanged = Set((f.agentsChanged ?? []).compactMap(RowID.init))
         m.voices = (f.voices ?? []).map { VoiceOption(id: $0.id, name: $0.name) }
         m.bestVoice = f.bestVoice ?? ""
-        m.installedApps = f.apps?.map { AppNames(name: $0) }
+        // "Mail=com.apple.mail": the name, and the bundle ID where there is one.
+        m.installedApps = f.apps?.map { a in
+            let p = a.split(separator: "=", maxSplits: 1).map(String.init)
+            return AppNames(name: p[0], bundleID: p.count > 1 ? p[1] : "")
+        }
         for (k, v) in f.saves ?? [:] {
             guard let row = RowID(rawValue: k) else { continue }
             switch v.state {
@@ -2108,6 +2330,11 @@ extension SettingsModel {
         if let w = f.otherWords { m.draft = RuleDraft(action: "", other: w, words: []) }
         if f.asksToClearNames == true, let n = m.state?.people.count { m.sheet = .clearNames(n) }
         if let id = f.providerSheet { m.providerSetup.open(id) }
+        if let t = f.appsMd { m.apps = AppNotes.read(t) }
+        if let d = f.appDraft {
+            let base = m.apps?.items.first { AppNotes.same($0.id, d.id) }?.notes
+            m.appDraft = AppDraft(id: d.id, text: d.text, base: base)
+        }
         return m
     }
 }

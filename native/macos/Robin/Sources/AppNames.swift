@@ -8,6 +8,8 @@ struct AppNames: Equatable, Sendable {
     /// That of its file. Empty: it has none.
     var file = ""
     var others: [String] = []
+    /// The app's bundle ID, as apps.md names it. Empty: it has none.
+    var bundleID = ""
 
     /// Each name once, the one it runs with first.
     var all: [String] { ([name, file] + others).reduce(into: []) { if !$1.isEmpty && !$0.contains($1) { $0.append($1) } } }
@@ -19,6 +21,7 @@ extension AppNames {
         file = plainName(u.deletingPathExtension().lastPathComponent)
         name = file
         guard let b = Bundle(url: u) else { return }
+        bundleID = b.bundleIdentifier ?? ""
         let languages = Locale.preferredLanguages.map { Locale.Language(identifier: $0) }
         let keys = ["CFBundleDisplayName", "CFBundleName"], raw = keys.compactMap { b.infoDictionary?[$0] as? String }
         // Not `localizedInfoDictionary`: that one follows the languages of Robin, which has English only.

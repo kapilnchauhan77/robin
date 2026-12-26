@@ -199,6 +199,7 @@ mod tests {
 
         let mut g = Graph::default();
         for op in [json!({"title":"Shop"}), json!({"group":{"id":"pay","label":"Payments"}}),
+                   json!({"node":{"id":"cart","label":"Checkout"}}),
                    json!({"node":{"id":"api","label":"Payments API","group":"pay"}})] {
             g.apply(&parse_op(&op).unwrap()).unwrap();
         }
@@ -207,9 +208,11 @@ mod tests {
         let edit = |label: &str| parse_edit(&json!({"type":"edit","group":"pay","label":label})).unwrap();
         g.user_edit(&edit("")).unwrap();
         let names = Names::of(&g);
+        assert_eq!(asked(order, &names), Some(vec![1]), "the second shape is the only match");
+        assert_eq!(asked("point at checkout", &names), Some(vec![0]));
         assert_eq!(names.others, ["Shop"], "only the title remains beside the shapes");
-        assert_eq!(asked(order, &names), Some(vec![0]));
         g.user_edit(&edit("Payments")).unwrap();
+        assert_eq!(asked("point at checkout", &Names::of(&g)), Some(vec![0]));
         assert_eq!(asked(order, &Names::of(&g)), None, "the group has its name back");
     }
 

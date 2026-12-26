@@ -338,3 +338,6 @@ ts	id	event	commit	hash	note	result
 2026-12-26T08:39:18Z	drawing-spare	run	de4ac82	3bfab9093fd1059f	exit 0, 476.2 s	holds
 2026-12-26T09:25:34Z	drawing-spare	mutate	de4ac82	3bfab9093fd1059f	killed 3 (3 by a timeout), survived 0, invalid 0. 3 planted. Report in verify/mutation/drawing-spare.txt	killed 3 of 3
 2026-12-26T10:25:34Z	drawing-spare	mutate	de4ac82	3bfab9093fd1059f	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/drawing-spare.txt	killed 3 of 3
+2026-12-26T11:11:58Z	drawing-spare	run	f13ee77	ff48df3f77fb2d64	exit 0, 120.9 s	holds
+2026-12-26T11:18:41Z	drawing-spare	mutate	f13ee77	ff48df3f77fb2d64	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/drawing-spare.txt	killed 1 of 1
+2026-12-26T11:19:08Z	drawing-spare	sync	f13ee77	ff48df3f77fb2d64	Checked the merged fallback and unexpected exit paths. The working drawing survives a failed spare. The model-change and recovery tests passed. Restoring per-turn retries after an exit failed the public session-count assertion.	holds

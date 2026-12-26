@@ -1,11 +1,11 @@
 $ CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- diagram::tests::a_next_session_that_cannot_run diagram::tests::a_next_session_of_the_old_model diagram::tests::a_drawing_that_waits_for_a_crashed_codex
 mutate drawing-spare
 files crates/robind/src/diagram/mod.rs
-planted 3 edits from the list you wrote.
-killed    3. The check failed on a planted defect.
+planted 1 edits from the list you wrote.
+killed    1. The check failed on a planted defect.
 survived  0. The check passed with the defect in place.
 invalid   0. The edit left code that does not parse, so it was not run.
-score     3 of 3 caught of the defects that ran, 100%.
+score     1 of 1 caught of the defects that ran, 100%.
 
 What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
 A count is about the defects planted and says nothing about the ones that were not.
@@ -13,6 +13,4 @@ Edits are single and come from a fixed list, so a defect that needs two is not m
 The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
 
 every defect
-  killed    crates/robind/src/diagram/mod.rs:1771  edit: Keep the next session on the old model after the user switches.. exit 101
-  killed    crates/robind/src/diagram/mod.rs:1775  edit: Delay a waiting drawing after the user picks a working model.. exit 101
-  killed    crates/robind/src/diagram/mod.rs:2696  edit: Try to launch a failing spare on every turn.. exit 101
+  killed    crates/robind/src/diagram/mod.rs:2835  edit: Restart a failed spare at every turn after an unexpected exit with no fallback.. exit 101

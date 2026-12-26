@@ -1,75 +1,104 @@
 # made by 100x verify mutate
 # command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- diagram::tests::a_next_session_that_cannot_run diagram::tests::a_next_session_of_the_old_model diagram::tests::a_drawing_that_waits_for_a_crashed_codex
-# defect: crates/robind/src/diagram/mod.rs:1771 edit: Keep the next session on the old model after the user switches.
+# defect: crates/robind/src/diagram/mod.rs:2835 edit: Restart a failed spare at every turn after an unexpected exit with no fallback.
 # exit: 101
-# digest: 5a46a5f5e90b83b1
-FAIL  drawing-spare. a planted defect made the check fail at crates/robind/src/diagram/mod.rs:1771: edit: Keep the next session on the old model after the user switches. (exit 101)
+# digest: 60a73719839c6e8d
+FAIL  drawing-spare. a planted defect made the check fail at crates/robind/src/diagram/mod.rs:2835: edit: Restart a failed spare at every turn after an unexpected exit with no fallback. (exit 101)
+warning: constant `RUN_MS_PER_TURN` is never used
+  --> crates/robind/src/hands/lines.rs:32:7
+   |
+32 | const RUN_MS_PER_TURN: f64 = 8000.0;
+   |       ^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `started` is never read
+   --> crates/robind/src/hands/lines.rs:326:5
+    |
+306 | pub(super) struct Run {
+    |                   --- field in this struct
+...
+326 |     started: f64,
+    |     ^^^^^^^
+
+
 running 3 tests
-robind: board http://127.0.0.1:55562/8df1ab5da5d22460251e73e2f74b7f14/
-robind: board http://127.0.0.1:55561/4da34d18b58428c05606c041f23eeecd/
-robind: board http://127.0.0.1:55560/217104004971ac70f42e94410864b510/
-robind: diagram session 1 ready in 1 ms
-robind: diagram session 1 ready in 1 ms
-robind: diagram session 1 ready in 1 ms
+robind: board http://127.0.0.1:56085/9e12679012e5631b77fc0e4b1c6da14d/
+robind: board http://127.0.0.1:56086/393d8de3a490ee81786e4af96f05ba89/
+robind: board http://127.0.0.1:56087/397b217b7aeb50bc45791bfb9417063d/
+robind: diagram session 1 ready in 8 ms
+robind: diagram session 1 ready in 8 ms
+robind: diagram session 1 ready in 8 ms
 robind: diagram turn s1#11 ops=0 changed=0 first_op=null drawn=null
 robind: codex app-server stopped, restarting in 40 ms
-robind: diagram waits 40 ms for codex (codex_down)
+robind: diagram waits 37 ms for codex (codex_down)
 robind: diagram turn s1#1 ops=0 changed=0 first_op=null drawn=null
+robind: board http://127.0.0.1:56088/7e667c26143fcadc4884c1a94c86b187/
 robind: diagram turn s1#11 ops=0 changed=0 first_op=null drawn=null
-robind: claude account not usable (signed out): refusing
-diagram::tests::a_next_session_of_the_old_model_is_not_used_after_another_one_was_picked --- FAILED
-.robind: diagram turn s1#12 ops=0 changed=0 first_op=null drawn=null
+robind: diagram turn s1#12 ops=0 changed=0 first_op=null drawn=null
+.robind: diagram session 1 ready in 7 ms
+robind: diagram turn s1#11 ops=0 changed=0 first_op=null drawn=null
 robind: diagram turn s1#13 ops=0 changed=0 first_op=null drawn=null
-robind: board http://127.0.0.1:55563/9d5404c4a37d11f311f4ff81e937dc6e/
-robind: diagram session 1 ready in 1 ms
+robind: diagram session 2 ready in 15 ms
+robind: board http://127.0.0.1:56089/618073e25641ef55019a03c528c29168/
+robind: diagram session 1 ready in 2 ms
+robind: diagram turn s1#13 ops=0 changed=0 first_op=null drawn=null
 robind: diagram turn s1#11 ops=0 changed=0 first_op=null drawn=null
-robind: claude account not usable (API key or other provider): refusing
 robind: diagram turn s1#12 ops=0 changed=0 first_op=null drawn=null
 robind: diagram turn s1#13 ops=0 changed=0 first_op=null drawn=null
-robind: board http://127.0.0.1:55564/8be1b896ac2841e22c87f0e55584c665/
+robind: board http://127.0.0.1:56091/3a24932fb1ad4bc4d941922796181921/
+robind: board http://127.0.0.1:56090/6f4bd96d79e584aba1f0e8c32a6cb53b/
+robind: diagram session 1 ready in 2 ms
 robind: diagram session 1 ready in 1 ms
+robind: diagram turn s1#11 ops=0 changed=0 first_op=null drawn=null
 robind: diagram turn s1#11 ops=0 changed=0 first_op=null drawn=null
 robind: claude reports apiKeySource=ANTHROPIC_API_KEY; refusing
 robind: diagram turn s1#12 ops=0 changed=0 first_op=null drawn=null
+robind: board http://127.0.0.1:56092/ad801168dc2cf228a0e3fd4489cf67b6/
 robind: diagram turn s1#13 ops=0 changed=0 first_op=null drawn=null
-robind: board http://127.0.0.1:55565/5b19f833b77ac134fe7f11436a155e12/
-robind: diagram session 1 ready in 1 ms
+robind: diagram session 1 ready in 3 ms
+robind: diagram turn s1#11 ops=0 changed=0 first_op=null drawn=null
+robind: diagram session 2 ready in 9 ms
+robind: board http://127.0.0.1:56093/ab3677f3ab8712ebb885a7fd7948cbc7/
+robind: diagram turn s1#13 ops=0 changed=0 first_op=null drawn=null
+robind: diagram session 1 ready in 5 ms
 robind: diagram turn s1#11 ops=0 changed=0 first_op=null drawn=null
 robind: claude error: SignIn
 robind: diagram turn s1#12 ops=0 changed=0 first_op=null drawn=null
+robind: board http://127.0.0.1:56094/00078da7d9825c426d99eae3227b4fb0/
 robind: diagram turn s1#13 ops=0 changed=0 first_op=null drawn=null
-robind: board http://127.0.0.1:55566/e38fdb542cd94d8fa5c51bd26f57665f/
-robind: diagram session 1 ready in 1 ms
+robind: diagram session 1 ready in 2 ms
 robind: diagram turn s1#11 ops=0 changed=0 first_op=null drawn=null
+robind: board http://127.0.0.1:56095/57771141da84fb760d7a53091598596e/
+robind: diagram session 1 ready in 4 ms
+robind: diagram turn s1#11 ops=0 changed=0 first_op=null drawn=null
+robind: board http://127.0.0.1:56096/2e38f9c9e1d4809edf83f1f455e12f8e/
 robind: claude error: Limit
 robind: diagram turn s1#12 ops=0 changed=0 first_op=null drawn=null
+robind: diagram session 1 ready in 3 ms
+robind: diagram turn s1#11 ops=0 changed=0 first_op=null drawn=null
+robind: diagram session 2 ready in 7 ms
 robind: diagram turn s1#13 ops=0 changed=0 first_op=null drawn=null
-robind: board http://127.0.0.1:55567/91b98faa2fcdfe8a252db819971c186d/
-robind: diagram session 1 ready in 1 ms
+robind: diagram turn s2#1 ops=0 changed=0 first_op=null drawn=null
+.robind: board http://127.0.0.1:56097/be3acbd69dd4daf9793e8adbb56cf708/
+robind: diagram session 1 ready in 2 ms
 robind: diagram turn s1#11 ops=0 changed=0 first_op=null drawn=null
 robind: diagram turn s1#12 ops=0 changed=0 first_op=null drawn=null
-robind: diagram turn s1#13 ops=0 changed=0 first_op=null drawn=null
-robind: board http://127.0.0.1:55568/f0c4e2c4e0a78376ad41fb65e37439ed/
-robind: diagram session 1 ready in 1 ms
-robind: diagram turn s1#11 ops=0 changed=0 first_op=null drawn=null
-robind: codex error: Limit
-robind: diagram turn s1#12 ops=0 changed=0 first_op=null drawn=null
-robind: diagram turn s1#13 ops=0 changed=0 first_op=null drawn=null
-.
+ 2/3
+diagram::tests::a_next_session_that_cannot_run_does_not_end_a_drawing_whose_session_works --- FAILED
+
 failures:
 
----- diagram::tests::a_next_session_of_the_old_model_is_not_used_after_another_one_was_picked stdout ----
+---- diagram::tests::a_next_session_that_cannot_run_does_not_end_a_drawing_whose_session_works stdout ----
 
-thread 'diagram::tests::a_next_session_of_the_old_model_is_not_used_after_another_one_was_picked' (132601455) panicked at crates/robind/src/diagram/mod.rs:4161:17:
-assertion `left == right` failed: [("claude", "sonnet")] warm=false
-  left: (Some(1), Some(2))
- right: (Some(1), None)
+thread 'diagram::tests::a_next_session_that_cannot_run_does_not_end_a_drawing_whose_session_works' (133503968) panicked at crates/robind/src/diagram/mod.rs:4263:13:
+the AI that just failed is not asked again after every turn: [("claude", "sonnet")] Exited
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
 
 failures:
-    diagram::tests::a_next_session_of_the_old_model_is_not_used_after_another_one_was_picked
+    diagram::tests::a_next_session_that_cannot_run_does_not_end_a_drawing_whose_session_works
 
-test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 1167 filtered out; finished in 0.04s
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 1331 filtered out; finished in 0.21s
 
 error: test failed, to rerun pass `-p robind --lib`

@@ -24,7 +24,7 @@
 use crate::brain::{Backend, Conversation, LocalFut, TurnEv};
 use crate::http::{self, Auth, Fail, Limits, Origin, Request, Secret};
 use crate::http_model::{blocks_of, classify, fail, visible, ProviderHub};
-use crate::providers::{self, OPENCODE};
+use crate::providers::OPENCODE;
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
@@ -1055,7 +1055,7 @@ FAKE_OC_PORT="$5" FAKE_OC_REC="$REC" FAKE_OC_MODE='{mode}' exec '{me}' --exact o
         w.hub.find_opencode_with(Rc::new(|| None));
         assert_eq!(state().state, crate::settings::ProviderStatus::Not(crate::settings::ProviderCode::NotRunning));
         assert!(!w.started());
-        assert!(providers::table("opencode").is_none(), "no table walk reaches it");
+        assert!(crate::providers::table("opencode").is_none(), "no table walk reaches it");
     }
 
     #[test]

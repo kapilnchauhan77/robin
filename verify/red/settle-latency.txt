@@ -1,0 +1,36 @@
+# made by 100x verify mutate
+# command: ./scripts/test-swift.sh --settle
+# defect: native/macos/Robin/Sources/Settle.swift:59 edit: the probe is paced from the start, so it spins after the first interval
+# exit: 1
+# digest: c7faad62cbce31f0
+FAIL  settle-latency. a planted defect made the check fail at native/macos/Robin/Sources/Settle.swift:59: edit: the probe is paced from the start, so it spins after the first interval (exit 1)
+FAILED line 57: screen probes must advance the clock
+FAILED line 81: after the last stage: ["Result 1", "Result 2"]
+FAILED line 82: and soon after it: 1568.0 ms
+FAILED line 57: screen probes must advance the clock
+FAILED line 85: without `stable` the first change is enough
+FAILED line 57: screen probes must advance the clock
+FAILED line 91: an app without a window yet is still opening
+FAILED line 57: screen probes must advance the clock
+FAILED line 101: read at the start, when the app told of something, three times anyway, and at the end: [0.0, 1040.0]
+FAILED line 57: screen probes must advance the clock
+FAILED line 101: read at the start, when the app told of something, three times anyway, and at the end: [0.0, 1040.0]
+FAILED line 57: screen probes must advance the clock
+FAILED line 109: at the next of the fixed times: 1068.0 ms
+FAILED line 57: screen probes must advance the clock
+FAILED line 113: sooner when the app tells: 1068.0 ms
+FAILED line 57: screen probes must advance the clock
+FAILED line 57: screen probes must advance the clock
+FAILED line 123: without `own` the text is one
+FAILED line 57: screen probes must advance the clock
+FAILED line 57: screen probes must advance the clock
+FAILED line 141: answered 984.0 ms after the change at 80.0 ms with a walk of 24.0 ms, walks at [0.0, 1040.0]
+FAILED line 57: screen probes must advance the clock
+FAILED line 141: answered 764.0 ms after the change at 300.0 ms with a walk of 24.0 ms, walks at [0.0, 1040.0]
+FAILED line 57: screen probes must advance the clock
+FAILED line 141: answered 920.0 ms after the change at 300.0 ms with a walk of 110.0 ms, walks at [0.0, 1110.0]
+FAILED line 57: screen probes must advance the clock
+FAILED line 141: answered 164.0 ms after the change at 900.0 ms with a walk of 24.0 ms, walks at [0.0, 1040.0]
+FAILED line 57: screen probes must advance the clock
+FAILED line 141: answered 320.0 ms after the change at 900.0 ms with a walk of 110.0 ms, walks at [0.0, 1110.0]
+29 failed

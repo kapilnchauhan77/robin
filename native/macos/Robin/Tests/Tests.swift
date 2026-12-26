@@ -20,9 +20,14 @@ struct Tests {
             let tab = ProcessInfo.processInfo.environment["ROBIN_SHOT_TAB"] ?? "general"
             SettingsFixture.parse(["--settings", tab, "--settings-fixture", f, "--settings-shot", png, "--settings-size", "620x720", "--settings-scale", "2", "--appearance", ProcessInfo.processInfo.environment["ROBIN_SHOT_APPEARANCE"] ?? "light"])?.run()
         }
-        // ROBIN_ONLY=providers runs the tests of the provider sheet alone.
-        if ProcessInfo.processInfo.environment["ROBIN_ONLY"] == "providers" {
-            providerTests()
+        if let group = ProcessInfo.processInfo.environment["ROBIN_ONLY"] {
+            switch group {
+            case "providers": providerTests()
+            case "bar": barTests()
+            case "dot": dotTests()
+            case "settle": settleTests()
+            default: print("Unknown test group."); exit(2)
+            }
             print(failed == 0 ? "ok" : "\(failed) failed")
             exit(failed == 0 ? 0 : 1)
         }

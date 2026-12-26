@@ -14,5 +14,9 @@ swiftc -Onone -parse-as-library -swift-version 6 -suppress-warnings -o "$OUT/tes
   native/macos/Robin/Tests/BarLogicTests.swift native/macos/Robin/Tests/BarTests.swift
 # A home and a socket of their own: no test may reach the files or the robind of whoever runs this.
 mkdir "$OUT/home"
+unset ROBIN_ONLY
+case "${1:-}" in
+  --bar|--dot|--settle) export ROBIN_ONLY="${1#--}" ;;
+esac
 HOME="$OUT/home" ROBIN_SOCKET="$OUT/none.sock" ROBIN_SETTINGS="$OUT/home/settings.json" "$OUT/tests"
-scripts/test-app.sh
+if [ -z "${ROBIN_ONLY:-}" ]; then scripts/test-app.sh; fi

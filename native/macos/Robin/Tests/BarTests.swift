@@ -90,6 +90,7 @@ extension Tests {
         theBarTakesNoKeyboard()
         theClockRunsOnlyWhereItIsSeen()
         theButtons()
+        readableOverLightAndDarkWindows()
         clicksPassThrough()
         keysAreTakenOrRefused()
         returnEscAndUpInTheField()
@@ -244,6 +245,50 @@ extension Tests {
         check(r.settings == 1, "Settings\u{2026}")
         r.bar.stopTask()
         check(r.sent.all.last?["do"] as? String == "stop", "the menu's Stop task")
+    }
+
+    /// Sample the background between the two rows of the rendered panel. A layer snapshot lacks the
+    /// window server's blur, so use the same glass over white and near-black as the bar comparison images.
+    private static func readableOverLightAndDarkWindows() {
+        let r = Rig()
+        r.bar.open(keyboard: false)
+        defer { r.bar.close() }
+        r.state("failed")
+        guard let view = r.panel.contentView, let layer = view.layer,
+              let message = view.subviews.compactMap({ $0 as? NSTextField }).first(where: {
+                  !$0.isHidden && !$0.stringValue.isEmpty && $0.stringValue == r.bar.currentFace.status
+              }), let error = message.textColor else {
+            check(false, "a failed task has a visible message")
+            return
+        }
+        view.layoutSubtreeIfNeeded()
+        view.displayIfNeeded()
+        let w = Int(view.bounds.width) * 2, h = Int(view.bounds.height) * 2
+        func luminance(_ red: Double, _ green: Double, _ blue: Double) -> Double {
+            func linear(_ c: Double) -> Double { c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4) }
+            return 0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue)
+        }
+        for white: CGFloat in [1, 0.08] {
+            let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            ctx.scaleBy(x: 2, y: 2)
+            for color in [NSColor(white: white, alpha: 1), glass] {
+                ctx.setFillColor(color.cgColor)
+                ctx.fill(view.bounds)
+            }
+            layer.render(in: ctx)
+            let pixel = ctx.data!.assumingMemoryBound(to: UInt8.self).advanced(by: ((h / 2) * w + w / 2) * 4)
+            let bg = (0..<3).map { Double(pixel[$0]) / 255 }
+            let background = luminance(bg[0], bg[1], bg[2])
+            for (label, color) in [("error", error), ("history", barQuiet)] {
+                let ink = color.usingColorSpace(.sRGB)!
+                let alpha = Double(ink.alphaComponent)
+                func over(_ c: CGFloat, _ channel: Int) -> Double { alpha * Double(c) + (1 - alpha) * bg[channel] }
+                let text = luminance(over(ink.redComponent, 0), over(ink.greenComponent, 1), over(ink.blueComponent, 2))
+                let ratio = (text + 0.05) / (background + 0.05)
+                check(ratio >= 4.5, "\(label) contrast over \(white) was \(ratio), expected at least 4.5")
+            }
+        }
     }
 
     private static func clicksPassThrough() {

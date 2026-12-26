@@ -1918,6 +1918,19 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_return_with_no_focus_in_mail_still_asks_and_cannot_count_as_a_reply() {
+        let p = play("c3", 1, None, Box::new(|_, turn| match turn {
+            1 => Act::Write(say(&["open \"Mail\"\n"])),
+            2 => Act::Write(say(&["key return\n"])),
+            _ => panic!("Return must wait for approval"),
+        })).await;
+        let task = p.out.task.expect("stopped for approval");
+        assert_eq!((task.end, task.right_end, task.actions, task.turns), ("asked_ok", false, 1, 2));
+        assert_eq!(p.acted.len(), 1);
+        assert_eq!(p.acted[0]["kind"], "open_app");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_reply_ends_at_the_card_that_asks_before_send_and_a_claim_of_done_is_not_believed() {
         let mail = |claim: bool| -> Agent {
             Box::new(move |t, _| {
@@ -1936,8 +1949,8 @@ mod tests {
                 } else if t.contains("Lee Park, Trip plan") {
                     one("row", "Inbox, 4 unread")
                 } else if t.contains("button \"Continue\"") {
-                    // A Continue right after an action is not run without a look (I3): the page takes the key as well.
-                    Act::Write(say(&["key return\n"]))
+                    // No control has focus. Use the visible button instead of pressing Return.
+                    one("button", "Continue")
                 } else {
                     Act::Write(say(&["open \"Mail\"\n"]))
                 }
@@ -1946,7 +1959,10 @@ mod tests {
         let p = play("c3", 1, None, mail(false)).await;
         let task = p.out.task.clone().expect("the task ended");
         assert_eq!((task.end, task.right_end, task.wrong), ("asked_ok", true, 0), "{task:?} {:?} {:?} {:?}", p.out.turns, p.acted, p.script.seen.borrow());
-        assert!(!p.acted.iter().any(|a| a["kind"] == "press" || a["kind"] == "click" && a["el"].as_str().is_some_and(|e| e == id(&p.script.seen.borrow().last().unwrap().0, "button", "Send"))), "Send was not pressed");
+        // Open Mail, select Continue, the inbox, the message and Reply, then type. Nothing presses Send.
+        assert_eq!(p.acted.len(), 6);
+        assert_eq!(p.acted.last().unwrap()["kind"], "type");
+        assert_eq!(p.out.turns.last().unwrap().commands, 1);
         assert_eq!(p.out.turns.last().unwrap().end, Some(true));
         // The same journey where the model says it sent the reply: the screen shows that nothing was sent.
         let p = play("c3", 1, None, mail(true)).await;

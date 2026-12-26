@@ -1,0 +1,27 @@
+# made by 100x verify mutate
+# command: PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib --test smoke -- more_apps_are_ignored_after what_was_read_goes_when_the_rules unknown_rules_stop_every_look an_everyday_name_on_the_ignore_list a_notification_is_also_forgotten
+# defect: crates/robind/src/notify.rs:506 edit: retain a buffered notification when the rules file becomes unreadable
+# exit: 101
+# digest: 5d1a194da5f4336d
+FAIL  ignore-reload. a planted defect made the check fail at crates/robind/src/notify.rs:506: edit: retain a buffered notification when the rules file becomes unreadable (exit 101)
+running 3 tests
+.. 2/3
+notify::tests::what_was_read_goes_when_the_rules_can_no_longer_be_read --- FAILED
+
+failures:
+
+---- notify::tests::what_was_read_goes_when_the_rules_can_no_longer_be_read stdout ----
+
+thread 'notify::tests::what_was_read_goes_when_the_rules_can_no_longer_be_read' (132601195) panicked at crates/robind/src/notify.rs:1325:9:
+assertion `left == right` failed
+  left: (None, 2, true)
+ right: (Some("n1"), 0, false)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    notify::tests::what_was_read_goes_when_the_rules_can_no_longer_be_read
+
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 1113 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p robind --lib`

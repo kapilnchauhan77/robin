@@ -1122,21 +1122,14 @@ impl Brains {
     /// That is after a new line, when an app of the list is found only now, and when the rules cannot be read any more.
     fn follow_rules(&mut self, now: f64) -> Vec<Out> {
         let rules = self.rules.get();
-        // This looks up the apps that the lines mean: "Zoom" is also what came from zoom.us. A file that was read again
-        // needs it whatever line changed.
-        self.hands.set_context(rules.clone(), self.me.get());
+        let changed = follow(now, &rules, self.me.get(), &mut self.hands, &mut self.ignored_seen, &mut self.notify, &mut self.monitor);
         self.dot.follow_rules(&rules);
-        let ignored = rules.ignored();
-        let more = ignored.more_than(&self.ignored_seen);
-        self.ignored_seen = ignored;
-        if !more {
+        let Some(f) = changed else {
             return vec![];
-        }
-        let (card, r) = self.notify.on_rules(now, &rules);
-        let mut outs = self.notify_outs(r);
-        outs.extend(card.map(|id| Out::Send(Outgoing::DismissChoice { id })));
-        let r = self.monitor.on_ignored(&rules);
-        outs.extend(self.monitor_outs(r));
+        };
+        let mut outs = self.notify_outs(f.notify);
+        outs.extend(f.card.map(|id| Out::Send(Outgoing::DismissChoice { id })));
+        outs.extend(self.monitor_outs(f.monitor));
         outs
     }
 
@@ -4100,11 +4093,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 eprintln!("robind: notification (buffered {})", b.notify.len());
                                 let g = b.notify_gate(now);
                                 let rules = b.rules.get();
-                                let app = rules.name_of(&app, &names);
-                                if !rules.unknown && !rules.ignores_app(&app) {
-                                    b.notify.app_names(&app, names);
-                                }
-                                let r = b.notify.on_note(now, &app, &title, &body, &rules, &g);
+                                let r = take_note(&mut b.notify, &rules, now, &app, names, &title, &body, &g);
                                 b.notify_outs(r)
                             }
                             Incoming::ActionResult { id, ok, error, t_done } => {
@@ -4247,6 +4236,37 @@ fn task_picture_policy_uses_the_current_settings_on_the_wire() {
     assert_eq!((look.task.as_deref(), look.picture, look.width), (Some("h1"), Some(Picture::No), Some(1568)));
 }
 
+/// What [`follow`] takes away: a card to take down, and the output of what went from the notifications and the monitor.
+struct Followed {
+    card: Option<String>,
+    notify: Vec<NOut>,
+    monitor: Vec<MOut>,
+}
+
+/// The part of [`Brains::follow_rules`] that decides: `rules` are the ones in use now.
+fn follow(now: f64, rules: &Arc<Rules>, me: Arc<Me>, hands: &mut Hands, seen: &mut rules::Ignored, notify: &mut Notify, monitor: &mut Monitor) -> Option<Followed> {
+    // This looks up the apps that the lines mean: "Zoom" is also what came from zoom.us. A file that was read again
+    // needs it whatever line changed.
+    hands.set_context(rules.clone(), me);
+    let ignored = rules.ignored();
+    let more = ignored.more_than(seen);
+    *seen = ignored;
+    if !more {
+        return None;
+    }
+    let (card, notify) = notify.on_rules(now, rules);
+    Some(Followed { card, notify, monitor: monitor.on_ignored(rules) })
+}
+
+/// A banner from the app, by the name that the rules of now have for it. Where it goes unseen is [`Notify::on_note`].
+fn take_note(notify: &mut Notify, rules: &Rules, now: f64, app: &str, names: Vec<String>, title: &str, body: &str, gate: &notify::Gate) -> Vec<NOut> {
+    let app = rules.name_of(app, &names);
+    if !rules.unknown && !rules.ignores_app(&app) {
+        notify.app_names(&app, names);
+    }
+    notify.on_note(now, &app, title, body, rules, gate)
+}
+
 #[cfg(test)]
 mod voice_tests {
     use super::speech_muted;
@@ -4281,5 +4301,90 @@ mod accept_tests {
         .await;
         assert_eq!(got, 3);
         assert_eq!(t0.elapsed(), ACCEPT_RETRY * 2);
+    }
+}
+
+/// The first event after rules.md changed, with the real parser, `Live`, `Hands`, `Notify` and `Monitor` and an app index
+/// of two apps. Nothing here waits for the loop's tick, which would look the apps up before the event does.
+#[cfg(test)]
+mod reload_tests {
+    use super::{follow, take_note};
+    use robind::apps::{AppEntry, AppIndex};
+    use robind::hands::Hands;
+    use robind::look::Screen;
+    use robind::monitor::{self, Monitor};
+    use robind::notify::{self, Notify};
+    use robind::rules::{self, Live, Me, Rules};
+    use std::sync::Arc;
+
+    const T0: f64 = 1_798_189_200_000.0;
+
+    /// The daemon's rules, its apps and what it keeps, started on `first`.
+    struct Daemon {
+        file: std::path::PathBuf,
+        live: Arc<Live<Rules>>,
+        hands: Hands,
+        seen: rules::Ignored,
+        notify: Notify,
+        monitor: Monitor,
+        _home: tempfile::TempDir,
+    }
+
+    impl Daemon {
+        fn start(first: &str) -> Daemon {
+            let home = tempfile::tempdir().unwrap();
+            let file = home.path().join("rules.md");
+            std::fs::write(&file, first).unwrap();
+            let live = rules::watch_rules(&file);
+            let apps = AppIndex::from_entries(["zoom.us", "Slack", "Mail"].map(|n| AppEntry::new(format!("/Applications/{n}.app").into(), None)).into());
+            let mut hands = Hands::new(apps);
+            // As at the start of the daemon.
+            hands.set_context(live.get(), Arc::new(Me::default()));
+            let mut monitor = Monitor::new(false);
+            monitor.set_on(T0, true);
+            Daemon { file, seen: live.get().ignored(), live, hands, notify: Notify::started(T0), monitor, _home: home }
+        }
+
+        /// The file changed, and the poller replaced the rules. No event has come since.
+        fn rewrite(&self, text: &str) {
+            std::fs::write(&self.file, text).unwrap();
+            assert!(self.live.poll_now());
+        }
+
+        /// What the loop does when an event wakes it: the rules are followed, then the event is handled with them.
+        fn banner(&mut self, now: f64, app: &str) {
+            let rules = self.live.get();
+            follow(now, &rules, Arc::new(Me::default()), &mut self.hands, &mut self.seen, &mut self.notify, &mut self.monitor);
+            let rules = self.live.get();
+            take_note(&mut self.notify, &rules, now, app, vec![app.to_string()], "Dana", "Join in 5", &notify::Gate::default());
+        }
+
+        fn glance(&mut self, app: &str) {
+            let rules = self.live.get();
+            let s = Screen { id: "amb1".into(), front_app: Some(app.into()), window_title: Some("Call".into()), ..Default::default() };
+            self.monitor.on_screen(T0, &s, &monitor::Gate { busy: false, card_up: false, quiet: false, rules: &rules, front: Some(app), talk: "" });
+        }
+    }
+
+    #[test]
+    fn the_first_banner_after_an_unrelated_line_changed_is_dropped_from_an_app_the_list_names_by_its_everyday_name() {
+        let mut d = Daemon::start("## Ignore apps\n- Zoom\n");
+        d.rewrite("## Ignore apps\n- Zoom\n\n## Never\n- pay\n");
+        d.banner(T0 + 1000.0, "zoom.us");
+        assert_eq!(d.notify.len(), 0, "kept a banner of an ignored app");
+        // The same event keeps what is not ignored.
+        d.banner(T0 + 2000.0, "Mail");
+        assert_eq!(d.notify.len(), 1);
+    }
+
+    #[test]
+    fn what_was_read_from_an_app_goes_with_the_first_event_after_the_list_names_it_by_its_everyday_name() {
+        let mut d = Daemon::start("## Ignore apps\n- Slack\n");
+        d.banner(T0 + 1000.0, "zoom.us");
+        d.glance("zoom.us");
+        assert_eq!((d.notify.len(), d.monitor.has_glance()), (1, true), "before the line");
+        d.rewrite("## Ignore apps\n- Slack\n- Zoom\n");
+        d.banner(T0 + 2000.0, "zoom.us");
+        assert_eq!((d.notify.len(), d.monitor.has_glance()), (0, false), "kept what an ignored app showed");
     }
 }

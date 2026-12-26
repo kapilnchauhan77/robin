@@ -77,3 +77,6 @@ ts	id	event	commit	hash	note	result
 2026-12-25T02:43:57Z	app-nothing-lost	mutate	3a507b2	e9091af99b72170b	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/app-nothing-lost.txt	killed 3 of 3
 2026-12-25T03:00:35Z	risk-words-languages	mutate	ce75f14	9a9078054ff7ffad	killed 10, survived 0, invalid 0. 10 planted. Report in verify/mutation/risk-words-languages.txt	killed 10 of 10
 2026-12-25T03:01:01Z	risk-words-languages	sync	b5d71de	9a9078054ff7ffad	Read the change: dialogs about lost work, questions about saving, fillers inside phrases, unknown focus in a browser. Check run and 10 of 10 defects caught.	holds
+2026-12-26T07:57:14Z	focus-dialog	add	7081833	bcd0eccc9f014dbe	An unlisted field must still have focus for text or keys, and a search must come from the user. A Never rule follows the question a button answers. Closing or reloading beside a refusal in a partly read dialog needs approval.	unchecked
+2026-12-26T08:40:43Z	focus-dialog	run	4a40f87	bcd0eccc9f014dbe	exit 0, 474.1 s	holds
+2026-12-26T10:20:01Z	focus-dialog	mutate	4a40f87	bcd0eccc9f014dbe	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/focus-dialog.txt	killed 4 of 4

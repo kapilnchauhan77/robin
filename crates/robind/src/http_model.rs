@@ -14,6 +14,7 @@ use crate::settings::{Images, Provider, ProviderCode, ProviderState, ProviderSta
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -168,6 +169,41 @@ struct Inner {
     loaded: Cell<bool>,
     limits: Cell<Limits>,
     retry: Cell<Retry>,
+    /// Where OpenCode's program is, looked at and never run (`opencode::find_opencode`).
+    opencode_at: RefCell<Rc<dyn Fn() -> Option<PathBuf>>>,
+    /// What refusals taught, by provider, address and model: the lowest effort a model took, and the context it held. Ids
+    /// and numbers only, and only for this run of robind.
+    learned: RefCell<HashMap<String, Learned>>,
+}
+
+/// What one model at one address told robind about itself by refusing a request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Learned {
+    /// The lowest effort it takes: 0 `low`, 1 `medium`, 2 `high`, 3 none (the field is left out).
+    floor: u8,
+    /// Tokens it said it cannot hold more than. 0: it said nothing.
+    context: u32,
+}
+
+const EFFORTS: [&str; 3] = ["low", "medium", "high"];
+
+/// The providers whose OpenAI-style wire takes `reasoning_effort`, as their documents say, and an address of the user's own
+/// that speaks that way. Another one is never sent the field and so never learns anything about it: a model that rejects
+/// the field costs one request, and these are the ones where that is a price worth paying.
+fn takes_effort(row: &Row) -> bool {
+    row.wire == Wire::OpenAi && ["openai", "gemini", "groq", "custom-openai"].contains(&row.id)
+}
+
+/// What a 400 about `reasoning_effort` asks for: another level, or no field at all. None when the answer is about
+/// something else.
+fn effort_refusal(text: &str) -> Option<bool> {
+    let t = text.to_lowercase();
+    if !(t.contains("reasoning_effort") || t.contains("reasoning effort")) {
+        return None;
+    }
+    let unknown = ["unknown parameter", "unsupported parameter", "unknown name", "unrecognized", "extra inputs", "additional properties", "not permitted"].iter().any(|k| t.contains(k));
+    // true: the value was refused, so the next level may do. false: the field itself was.
+    Some(t.contains("value") && !unknown)
 }
 
 fn account(row: &Row, origin: &Origin) -> String {
@@ -184,7 +220,42 @@ impl ProviderHub {
             loaded: Cell::new(false),
             limits: Cell::new(Limits::default()),
             retry: Cell::new(Retry::default()),
+            opencode_at: RefCell::new(Rc::new(crate::opencode::find_opencode)),
+            learned: RefCell::default(),
         }))
+    }
+
+    /// Another way to find OpenCode's program (tests).
+    #[cfg(test)]
+    pub fn find_opencode_with(&self, f: Rc<dyn Fn() -> Option<PathBuf>>) {
+        *self.0.opencode_at.borrow_mut() = f;
+    }
+
+    /// OpenCode's program, when there is one that no other user can change. It is only looked for, never run.
+    pub fn opencode_program(&self) -> Option<PathBuf> {
+        (self.0.opencode_at.borrow())()
+    }
+
+    /// The model company OpenCode may use: the part of `providers.opencode.model` before its slash, else `opencode`.
+    pub fn opencode_provider(&self) -> String {
+        let model = self.default_model(providers::OPENCODE.id);
+        model.split_once('/').map_or(providers::OPENCODE.id, |(p, _)| p).to_string()
+    }
+
+    /// The Keychain item of the user's consent to run OpenCode for one model company: `opencode local:<company>`, value
+    /// `none`. No other value counts, and no key is ever read for it.
+    fn opencode_account(company: &str) -> String {
+        format!("{} local:{company}", providers::OPENCODE.id)
+    }
+
+    /// Pictures go to OpenCode only when the user wrote `on`: how it takes them is not known from a run.
+    pub fn opencode_images(&self) -> bool {
+        self.images(&providers::OPENCODE) == Images::On
+    }
+
+    /// The user allowed OpenCode to run for `company` and to send it what a request holds.
+    pub async fn opencode_consent(&self, company: &str) -> bool {
+        matches!(self.item(&ProviderHub::opencode_account(company)).await, Ok(Some(Item::Consent)))
     }
 
     /// The Keychain of this Mac.
@@ -217,13 +288,46 @@ impl ProviderHub {
         own.or(row.base).and_then(Origin::parse)
     }
 
+    /// The key of what was learned: provider, address and model. A new address or a new model starts from nothing.
+    fn learned_key(row: &Row, origin: &Origin, model: &str) -> String {
+        format!("{} {} {model}", row.id, origin.canonical())
+    }
+
+    /// The effort to send: the one asked for, raised to what this model took, or none.
+    fn effort_for(&self, key: &str, row: &Row, asked: &str) -> Option<&'static str> {
+        if !takes_effort(row) {
+            return None;
+        }
+        let want = EFFORTS.iter().position(|e| *e == asked)?;
+        let floor = self.0.learned.borrow().get(key).map_or(0, |l| l.floor);
+        EFFORTS.get(want.max(usize::from(floor))).copied()
+    }
+
+    /// A refusal of `sent`: the next level is the lowest to try, or the field is left out from now on.
+    fn learn_effort(&self, key: &str, sent: &str, value_refused: bool) {
+        let at = EFFORTS.iter().position(|e| *e == sent).unwrap_or(2);
+        let mut all = self.0.learned.borrow_mut();
+        let l = all.entry(key.to_string()).or_default();
+        l.floor = if value_refused { (at as u8 + 1).min(3) } else { 3 };
+    }
+
+    /// What a model said it holds, or what the table says: never more than either.
+    fn held(&self, key: &str, known: u32) -> u32 {
+        let said = self.0.learned.borrow().get(key).map_or(0, |l| l.context);
+        if said == 0 { known } else { known.min(said) }
+    }
+
+    fn learn_context(&self, key: &str, tokens: u32) {
+        self.0.learned.borrow_mut().entry(key.to_string()).or_default().context = tokens;
+    }
+
     fn images(&self, row: &Row) -> Images {
         self.0.cfg.borrow().map.get(row.id).map(|p| p.images).unwrap_or_default()
     }
 
     /// The model of a pick that names none: the user's setting, else the table's.
     pub fn default_model(&self, id: &str) -> String {
-        let (cfg, row) = (self.0.cfg.borrow(), providers::table(id));
+        let (cfg, row) = (self.0.cfg.borrow(), providers::row_of(id));
         cfg.map.get(id).and_then(|p| p.model.clone()).or_else(|| row.map(|r| r.model.to_string())).unwrap_or_default()
     }
 
@@ -261,6 +365,11 @@ impl ProviderHub {
                 let _ = self.item(&account(row, &o)).await;
             }
         }
+        if only.is_none_or(|o| o == providers::OPENCODE.id) {
+            let account = ProviderHub::opencode_account(&self.opencode_provider());
+            self.0.items.borrow_mut().remove(&account);
+            let _ = self.item(&account).await;
+        }
         self.0.loaded.set(true);
     }
 
@@ -295,13 +404,13 @@ impl ProviderHub {
         Ok(Route { row, origin, key })
     }
 
-    fn fault(&self, row: &Row, what: &str) {
+    pub(crate) fn fault(&self, row: &Row, what: &str) {
         if let Some(c) = providers::code_of(what) {
             self.0.faults.borrow_mut().insert(row.id, c);
         }
     }
 
-    fn worked(&self, row: &Row) {
+    pub(crate) fn worked(&self, row: &Row) {
         self.0.faults.borrow_mut().remove(row.id);
     }
 
@@ -310,7 +419,7 @@ impl ProviderHub {
         if !self.0.loaded.get() {
             return vec![];
         }
-        TABLE
+        let mut all: Vec<ProviderState> = TABLE
             .iter()
             .map(|row| {
                 let origin = self.address(row);
@@ -339,7 +448,28 @@ impl ProviderHub {
                     tested: row.tested,
                 }
             })
-            .collect()
+            .collect();
+        all.push(self.opencode_state());
+        all
+    }
+
+    /// OpenCode's entry: its program is there (looked at, never run), the user allowed it for the model company in use, and
+    /// the last request did not fail. It has no address and no key. Whatever it sends leaves the Mac, because the model
+    /// company is on the internet.
+    fn opencode_state(&self) -> ProviderState {
+        let row = &providers::OPENCODE;
+        let item = self.0.items.borrow().get(&ProviderHub::opencode_account(&self.opencode_provider())).and_then(|c| c.item.clone());
+        let approved = matches!(item, Some(Item::Consent));
+        let state = if self.opencode_program().is_none() {
+            ProviderStatus::Not(ProviderCode::NotRunning)
+        } else if !approved {
+            ProviderStatus::Not(ProviderCode::NotApproved)
+        } else if let Some(c) = self.0.faults.borrow().get(row.id) {
+            ProviderStatus::Not(*c)
+        } else {
+            ProviderStatus::Ready
+        };
+        ProviderState { id: row.id.into(), state, has_key: false, origin: None, approved, place: Some(Where::Internet), tested: row.tested }
     }
 
     /// The names of the models of a provider, as `provider_test` takes them.
@@ -383,7 +513,7 @@ impl ProviderHub {
         if model.is_empty() {
             return Err(code(id, "no_model"));
         }
-        let mut conv = Conv::new(self.clone(), row, &route, &model, "You are a connection test. Answer in one word.");
+        let mut conv = Conv::new(self.clone(), row, &route, &model, "You are a connection test. Answer in one word.", String::new());
         conv.alone = true;
         let (t0, mut first) = (Instant::now(), None);
         let r = conv
@@ -406,7 +536,7 @@ impl ProviderHub {
 }
 
 /// The kind of a failed request, as a code.
-fn fail(f: Fail) -> &'static str {
+pub(crate) fn fail(f: Fail) -> &'static str {
     match f {
         Fail::Refused => "not_approved",
         Fail::NotRunning => "not_running",
@@ -480,8 +610,8 @@ impl Backend for HttpBackend {
 
     /// A conversation that opens makes no request, so a warm-up message is not sent: nothing of the user's leaves until
     /// a turn asks for it.
-    fn open(&self, model: &str, system: &str, _effort: &str, _warm: Option<&str>) -> LocalFut<'static, Result<Box<dyn Conversation>, String>> {
-        let (hub, row, model, system) = (self.hub.clone(), self.row, model.to_string(), system.to_string());
+    fn open(&self, model: &str, system: &str, effort: &str, _warm: Option<&str>) -> LocalFut<'static, Result<Box<dyn Conversation>, String>> {
+        let (hub, row, model, system, effort) = (self.hub.clone(), self.row, model.to_string(), system.to_string(), effort.to_string());
         Box::pin(async move {
             let route = hub.route(row.id).await.map_err(|w| {
                 hub.fault(row, w);
@@ -490,7 +620,7 @@ impl Backend for HttpBackend {
             if model.is_empty() {
                 return Err(code(row.id, "no_model"));
             }
-            Ok(Box::new(Conv::new(hub, row, &route, &model, &system)) as Box<dyn Conversation>)
+            Ok(Box::new(Conv::new(hub, row, &route, &model, &system, effort)) as Box<dyn Conversation>)
         })
     }
 }
@@ -512,12 +642,18 @@ struct Conv {
     alone: bool,
     sees: bool,
     context: u32,
+    /// The effort the caller asked for. Whether and how it is sent is the hub's to say (`effort_for`).
+    effort: String,
+    /// What this provider, address and model taught the hub (`learned_key`).
+    key: String,
 }
 
 impl Conv {
-    fn new(hub: ProviderHub, row: &'static Row, route: &Route, model: &str, system: &str) -> Conv {
+    fn new(hub: ProviderHub, row: &'static Row, route: &Route, model: &str, system: &str, effort: String) -> Conv {
         let sees = providers::sees_images(row, hub.images(row), model);
-        let context = if row.context > 0 { row.context } else { CONTEXT_UNKNOWN };
+        let key = ProviderHub::learned_key(row, &route.origin, model);
+        // The table's number, else the conservative one, and never more than the model itself said it holds.
+        let context = hub.held(&key, if row.context > 0 { row.context } else { CONTEXT_UNKNOWN });
         Conv {
             hub,
             row,
@@ -531,6 +667,8 @@ impl Conv {
             alone: false,
             sees,
             context,
+            effort,
+            key,
         }
     }
 
@@ -576,12 +714,23 @@ impl Conv {
         }
         self.history.push(json!({"role": "user", "content": blocks}));
         let (mut said, mut attempt, started) = (false, 0, Instant::now());
+        // A refusal that teaches something is answered at once, within these: the effort field has three steps, and the
+        // context shrinks once.
+        let (mut lessons, mut shrunk) = (0, false);
         self.partial.clear();
         self.tokens = None;
         self.open_turn = true;
         let result = loop {
             match self.once(&mut said, on).await {
                 Ok(text) => break Ok(text),
+                Err(e) if e.what == "effort" && lessons < 4 => lessons += 1,
+                Err(e) if e.what == "too_large" && !shrunk && self.context >= 4000 && self.history.len() > 1 => {
+                    // The model holds less than was assumed: half, and asked again with the older turns left out. It is
+                    // remembered for this provider, address and model.
+                    shrunk = true;
+                    self.context /= 2;
+                    self.hub.learn_context(&self.key, self.context);
+                }
                 Err(e) => {
                     let spread = {
                         let mut b = [0u8; 1];
@@ -625,7 +774,8 @@ impl Conv {
             return Err(Failed::of("not_approved"));
         }
         self.fit()?;
-        let body = encode(self.row, &self.model, &self.system, &self.history);
+        let effort = self.hub.effort_for(&self.key, self.row, &self.effort);
+        let body = encode_with(self.row, &self.model, &self.system, &self.history, effort);
         let accept = if self.row.wire == Wire::Ollama { "application/x-ndjson" } else { "text/event-stream" };
         let path = match self.row.wire {
             Wire::Anthropic => "/v1/messages",
@@ -637,7 +787,13 @@ impl Conv {
         let mut resp = http::send(&route.origin, &req, &limits).await.map_err(|f| Failed::of(fail(f)))?;
         if resp.status != 200 {
             let raw = resp.body.all(8192).await.unwrap_or_default();
-            let what = classify(resp.status, &String::from_utf8_lossy(&raw));
+            let text = String::from_utf8_lossy(&raw);
+            if let (Some(sent), 400 | 422, Some(value)) = (effort, resp.status, effort_refusal(&text)) {
+                self.hub.learn_effort(&self.key, sent, value);
+                eprintln!("robind: provider {} refused its effort field ({})", self.row.id, if value { "value" } else { "field" });
+                return Err(Failed::of("effort"));
+            }
+            let what = classify(resp.status, &text);
             let after = resp.header("retry-after").and_then(|v| v.trim().parse::<u64>().ok()).map(Duration::from_secs);
             eprintln!("robind: provider {} answered status {} ({what})", self.row.id, resp.status);
             self.hub.note_failure(&route, what);
@@ -734,7 +890,7 @@ fn assistant(text: &str) -> Value {
 }
 
 /// The blocks of a message: text and pictures only, whether the caller gave a list of blocks or plain text.
-fn blocks_of(content: Value) -> Vec<Value> {
+pub(crate) fn blocks_of(content: Value) -> Vec<Value> {
     match content {
         Value::String(s) => vec![json!({"type": "text", "text": s})],
         Value::Array(a) => a
@@ -769,6 +925,11 @@ fn drop_pictures(m: &mut Value) {
 
 /// The body of a request for `wire`.
 pub fn encode(row: &Row, model: &str, system: &str, history: &[Value]) -> Vec<u8> {
+    encode_with(row, model, system, history, None)
+}
+
+/// The body of a request with an effort, for a wire that has the field (the OpenAI style).
+fn encode_with(row: &Row, model: &str, system: &str, history: &[Value], effort: Option<&str>) -> Vec<u8> {
     let v = match row.wire {
         Wire::Anthropic => {
             let mut messages = history.to_vec();
@@ -804,7 +965,11 @@ pub fn encode(row: &Row, model: &str, system: &str, history: &[Value]) -> Vec<u8
             }
             // OpenAI's own models take `max_completion_tokens`, the others `max_tokens`.
             let limit = if row.id == "openai" { "max_completion_tokens" } else { "max_tokens" };
-            json!({"model": model, "messages": messages, "stream": true, "stream_options": {"include_usage": true}, limit: MAX_OUT})
+            let mut v = json!({"model": model, "messages": messages, "stream": true, "stream_options": {"include_usage": true}, limit: MAX_OUT});
+            if let Some(e) = effort {
+                v["reasoning_effort"] = json!(e);
+            }
+            v
         }
         Wire::Ollama => {
             let mut messages = vec![];
@@ -1476,7 +1641,8 @@ mod tests {
         let w = world(json!({"providers": {"custom": {"base_url": fake.url(), "images": "on"}}}));
         approve(&w, &fake, "custom");
         let backend = HttpBackend::new(w.hub.clone(), providers::table("custom").unwrap());
-        let mut conv = backend.open("m", "system ".repeat(300).as_str(), "", None).await.unwrap();
+        // A model that sees pictures: the screen goes with every step.
+        let mut conv = backend.open("claude-m", "system ".repeat(300).as_str(), "", None).await.unwrap();
         let picture = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}});
         for step in 0..20 {
             let text = format!("step {step}: {}", "the screen lists many controls. ".repeat(80));
@@ -1570,7 +1736,8 @@ mod tests {
         assert_eq!(tell(&by("custom")), (ProviderStatus::Not(ProviderCode::NotApproved), false, false, Some(Where::Internet), Some("https://llm.example.com:443".into())));
         assert_eq!(by("custom-openai").origin, None, "no address is guessed");
         assert!(w.hub.states().iter().all(|p| !p.tested), "nobody ran one with a real key");
-        assert_eq!(w.hub.states().len(), TABLE.len());
+        assert_eq!(w.hub.states().len(), TABLE.len() + 1, "the table, and OpenCode after it");
+        assert_eq!(w.hub.states().last().map(|p| p.id.as_str()), Some("opencode"));
         assert!(!format!("{:?}", w.hub.states()).contains(MARKER));
     }
 
@@ -1598,6 +1765,153 @@ mod tests {
             (418, "", "model"),
         ] {
             assert_eq!(classify(status, text), want, "{status} {text}");
+        }
+    }
+
+    /// A turn of `text` on `model` with `effort`, in a conversation of its own.
+    async fn turn_on(w: &World, id: &str, model: &str, effort: &str, text: &str) -> (Result<String, String>, Box<dyn Conversation>) {
+        let backend = HttpBackend::new(w.hub.clone(), providers::table(id).unwrap());
+        let mut conv = backend.open(model, "system text", effort, None).await.unwrap();
+        let r = conv.turn(json!([{"type": "text", "text": text}]), &mut |_| {}).await;
+        (r, conv)
+    }
+
+    fn sent(fake: &Fake, i: usize) -> Value {
+        serde_json::from_slice(&fake.requests()[i].body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_model_that_refuses_the_effort_field_is_asked_again_without_it_and_remembered_for_its_address_and_model() {
+        let refuse = status(400, "", r#"{"error":{"message":"Unsupported parameter: 'reasoning_effort' is not supported with this model.","type":"invalid_request_error"}}"#);
+        let fake = Fake::start(vec![refuse, ok_stream(&openai_ok(&["one"])), ok_stream(&openai_ok(&["two"])), ok_stream(&openai_ok(&["three"]))]);
+        let w = world(at(&fake, "custom-openai"));
+        approve(&w, &fake, "custom-openai");
+        assert_eq!(turn_on(&w, "custom-openai", "m", "low", "hi").await.0.as_deref(), Ok("one"));
+        assert_eq!(sent(&fake, 0)["reasoning_effort"], "low");
+        assert!(sent(&fake, 1).get("reasoning_effort").is_none(), "asked again without it");
+        // Another conversation on the same model leaves it out at once. Another model starts from nothing.
+        assert_eq!(turn_on(&w, "custom-openai", "m", "low", "hi").await.0.as_deref(), Ok("two"));
+        assert!(sent(&fake, 2).get("reasoning_effort").is_none());
+        assert_eq!(turn_on(&w, "custom-openai", "n", "low", "hi").await.0.as_deref(), Ok("three"));
+        assert_eq!(sent(&fake, 3)["reasoning_effort"], "low");
+        assert_eq!(fake.requests().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_model_that_refuses_the_value_is_given_the_next_level_and_at_last_none() {
+        let value = || status(400, "", r#"{"error":{"message":"Invalid value: 'x'. Supported values for reasoning_effort are 'medium' and 'high'."}}"#);
+        let fake = Fake::start(vec![value(), value(), value(), ok_stream(&openai_ok(&["ok"]))]);
+        let w = world(at(&fake, "custom-openai"));
+        approve(&w, &fake, "custom-openai");
+        assert_eq!(turn_on(&w, "custom-openai", "m", "low", "hi").await.0.as_deref(), Ok("ok"));
+        let levels: Vec<Option<String>> = (0..4).map(|i| sent(&fake, i)["reasoning_effort"].as_str().map(String::from)).collect();
+        assert_eq!(levels, [Some("low".into()), Some("medium".into()), Some("high".into()), None]);
+        // What a model took stays the floor: a strong tier that asks `medium` after a `low` was refused is not sent `low`.
+        assert_eq!(w.hub.effort_for(&ProviderHub::learned_key(providers::table("custom-openai").unwrap(), &Origin::parse(&fake.url()).unwrap(), "m"), providers::table("custom-openai").unwrap(), "low"), None);
+    }
+
+    #[tokio::test]
+    async fn an_error_that_is_not_about_the_effort_field_teaches_nothing() {
+        let other = status(400, "", r#"{"error":{"message":"messages: text content blocks must be non-empty"}}"#);
+        let fake = Fake::start(vec![other, ok_stream(&openai_ok(&["ok"]))]);
+        let w = world(at(&fake, "custom-openai"));
+        approve(&w, &fake, "custom-openai");
+        assert_eq!(turn_on(&w, "custom-openai", "m", "low", "hi").await.0, Err("custom-openai_model".into()));
+        assert_eq!(turn_on(&w, "custom-openai", "m", "low", "hi").await.0.as_deref(), Ok("ok"));
+        assert_eq!(sent(&fake, 1)["reasoning_effort"], "low", "still sent");
+    }
+
+    #[tokio::test]
+    async fn only_the_openai_style_wire_gets_an_effort_and_only_a_level_that_exists() {
+        let fake = Fake::start(vec![ok_stream(&anthropic_ok(&["a"])), ok_stream(&openai_ok(&["b"])), ok_stream(&openai_ok(&["c"]))]);
+        let w = world(at(&fake, "custom"));
+        approve(&w, &fake, "custom");
+        turn_on(&w, "custom", "m", "high", "hi").await.0.unwrap();
+        let v = sent(&fake, 0);
+        assert!(v.get("reasoning_effort").is_none() && v.get("thinking").is_none() && v.get("effort").is_none(), "{v}");
+        let fake = Fake::start(vec![ok_stream(&openai_ok(&["b"])), ok_stream(&openai_ok(&["c"]))]);
+        let w = world(at(&fake, "custom-openai"));
+        approve(&w, &fake, "custom-openai");
+        turn_on(&w, "custom-openai", "m", "extreme", "hi").await.0.unwrap();
+        turn_on(&w, "custom-openai", "m", "", "hi").await.0.unwrap();
+        assert!(sent(&fake, 0).get("reasoning_effort").is_none() && sent(&fake, 1).get("reasoning_effort").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_model_that_holds_less_than_assumed_is_asked_again_with_less_and_remembered() {
+        let big = "x".repeat(30_000);
+        let too_big = status(400, "", r#"{"error":{"message":"This model's maximum context length is 8192 tokens. Please reduce the length."}}"#);
+        let fake = Fake::start(vec![ok_stream(&openai_ok(&["one"])), too_big, ok_stream(&openai_ok(&["two"])), ok_stream(&openai_ok(&["three"]))]);
+        let w = world(at(&fake, "custom-openai"));
+        approve(&w, &fake, "custom-openai");
+        let backend = HttpBackend::new(w.hub.clone(), providers::table("custom-openai").unwrap());
+        let mut conv = backend.open("m", "system text", "", None).await.unwrap();
+        assert_eq!(conv.context(), Some(CONTEXT_UNKNOWN), "no number is made up");
+        conv.turn(json!([{"type": "text", "text": big}]), &mut |_| {}).await.unwrap();
+        assert_eq!(conv.turn(json!("next"), &mut |_| {}).await.as_deref(), Ok("two"));
+        assert_eq!(conv.context(), Some(CONTEXT_UNKNOWN / 2));
+        // The retry left the old turn out: only the question is there.
+        assert_eq!(sent(&fake, 2)["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "user").count(), 1);
+        // The next conversation of that model starts from what was learned. Another model does not.
+        let again = backend.open("m", "system text", "", None).await.unwrap();
+        assert_eq!(again.context(), Some(CONTEXT_UNKNOWN / 2));
+        let other = backend.open("n", "system text", "", None).await.unwrap();
+        assert_eq!(other.context(), Some(CONTEXT_UNKNOWN));
+        assert_eq!(fake.requests().len(), 3, "one request was asked again, and no more");
+    }
+
+    #[tokio::test]
+    async fn a_new_address_after_a_picker_change_never_gets_the_words_of_the_old_conversation() {
+        let old = Fake::start(vec![ok_stream(&anthropic_ok(&["old answer"])), ok_stream(&anthropic_ok(&["more"]))]);
+        let new = Fake::start(vec![ok_stream(&anthropic_ok(&["new answer"]))]);
+        let w = world(at(&old, "custom"));
+        approve(&w, &old, "custom");
+        approve(&w, &new, "custom");
+        let backend = HttpBackend::new(w.hub.clone(), providers::table("custom").unwrap());
+        let mut first = backend.open("claude-m", "system one", "", None).await.unwrap();
+        first.turn(json!([{"type": "text", "text": "SECRET-SCREEN-TEXT"}, {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "SECRETPIXELS"}}]), &mut |_| {}).await.unwrap();
+        // The user picks the same provider at another address.
+        w.hub.set(&parse(&at(&new, "custom").to_string(), &|_| None).unwrap());
+        let mut second = backend.open("claude-m", "system two", "", None).await.unwrap();
+        second.turn(json!("a new question"), &mut |_| {}).await.unwrap();
+        let body = String::from_utf8(new.requests()[0].body.clone()).unwrap();
+        for leaked in ["SECRET-SCREEN-TEXT", "SECRETPIXELS", "old answer", "system one"] {
+            assert!(!body.contains(leaked), "{leaked} reached the new address");
+        }
+        assert_eq!(sent(&new, 0)["messages"].as_array().unwrap().len(), 1);
+        // The old conversation does not move there either, and the old address is not asked again.
+        assert_eq!(first.turn(json!("and again"), &mut |_| {}).await, Err("custom_not_approved".into()));
+        assert_eq!((old.requests().len(), new.requests().len()), (1, 1));
+    }
+
+    #[test]
+    fn no_row_of_the_table_states_a_context_that_was_not_read_from_its_documents() {
+        // PK3b: the table fills a context size only from a provider's document. Until then 16,000 counts, and Ollama is the
+        // one that is asked for a size of its own.
+        for r in &TABLE {
+            assert_eq!(r.context, if r.id == "ollama" { OLLAMA_CONTEXT } else { 0 }, "{}", r.id);
+        }
+        assert_eq!(CONTEXT_UNKNOWN, 16_000);
+    }
+
+    #[tokio::test]
+    async fn the_hidden_reasoning_fields_of_every_wire_are_never_text_and_a_tool_call_is_never_an_answer() {
+        let openai_think = format!("data: {}\n\n{}", json!({"choices": [{"delta": {"reasoning_content": "SECRET-THOUGHT"}, "finish_reason": null}]}), openai_ok(&["click #1\n", "done"]));
+        let ollama_think = format!("{}\n{}", json!({"message": {"role": "assistant", "thinking": "SECRET-THOUGHT", "content": ""}, "done": false}), ollama_ok(&["click #1\n", "done"]));
+        for (id, body) in [("custom-openai", openai_think), ("ollama", ollama_think)] {
+            let fake = Fake::start(vec![ok_stream(&body)]);
+            let w = world(at(&fake, id));
+            approve(&w, &fake, id);
+            let (r, evs) = ask(&w, id).await;
+            assert_eq!(r.as_deref(), Ok("click #1\ndone"), "{id}");
+            assert!(evs.iter().all(|e| !e.contains("SECRET")), "{id}: {evs:?}");
+        }
+        // The wire says the model stopped to call a tool: that is no answer, whatever text came before it.
+        for (id, body) in [("custom", anthropic_ok(&["click #1\n"]).replace("end_turn", "tool_use")), ("custom-openai", openai_ok(&["click #1\n"]).replace("\"stop\"", "\"tool_calls\""))] {
+            let fake = Fake::start(vec![ok_stream(&body)]);
+            let w = world(at(&fake, id));
+            approve(&w, &fake, id);
+            assert_eq!(ask(&w, id).await.0, Err(format!("{id}_model")), "{id}");
         }
     }
 }

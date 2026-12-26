@@ -1237,7 +1237,8 @@ fn is_nudge(kind: &str) -> bool {
 /// The user message for one plan: the screenshot and the text around it.
 fn plan_content(t: &Task, sc: &Screen, me: &Me, tools: &[ToolInfo]) -> Value {
     let (w, h) = (sc.width, sc.height);
-    let d = sc.display.unwrap_or_default();
+    let d = sc.crop.or(sc.display).unwrap_or_default();
+    let picture = sc.image_b64.as_deref().filter(|b| !b.is_empty());
     let mut text = String::new();
     if !me.text.is_empty() {
         text += &format!("About the user (their own notes):\n{}\n", me.text);
@@ -1252,7 +1253,11 @@ fn plan_content(t: &Task, sc: &Screen, me: &Me, tools: &[ToolInfo]) -> Value {
             text += &format!("- {x}\n");
         }
     }
-    text += &format!("Screenshot: {}x{} px.\n", w.round(), h.round());
+    if picture.is_some() {
+        text += &format!("Screenshot: {}x{} px.\n", w.round(), h.round());
+    } else {
+        text += "No screenshot. Use element IDs, never bare coordinates.\n";
+    }
     // Everything Robin did not write goes into the block, each string of the screen on its line.
     let mut b = String::new();
     for (x, _) in t.steers.iter().filter(|(_, by)| *by != Trust::User) {
@@ -1283,13 +1288,16 @@ fn plan_content(t: &Task, sc: &Screen, me: &Me, tools: &[ToolInfo]) -> Value {
     if !title.is_empty() {
         b += &format!("Window: {}\n", one_line(&title, 80));
     }
-    b += "Elements (id role \"label\" [x,y,w,h] in screenshot pixels):\n";
+    b += if picture.is_some() { "Elements (id role \"label\" [x,y,w,h] in screenshot pixels):\n" } else { "Elements (id role \"label\"):\n" };
     if sc.elements.is_empty() {
         b += "(none: use clicks and keys)\n";
     }
     for e in sc.elements.iter().take(MAX_ELEMENTS) {
-        let r = to_pixels(e.frame, w, h, d);
-        b += &format!("{} {} \"{}\" [{},{},{},{}]", e.id, one_line(&e.role, 40), one_line(&e.label, 80), r.x, r.y, r.w, r.h);
+        b += &format!("{} {} \"{}\"", e.id, one_line(&e.role, 40), one_line(&e.label, 80));
+        if picture.is_some() {
+            let r = to_pixels(e.frame, w, h, d);
+            b += &format!(" [{},{},{},{}]", r.x, r.y, r.w, r.h);
+        }
         if let Some(v) = e.value.as_deref().filter(|_| !e.secure) {
             b += &format!(" value=\"{}\"", one_line(v, 200));
         }
@@ -1339,9 +1347,10 @@ fn plan_content(t: &Task, sc: &Screen, me: &Me, tools: &[ToolInfo]) -> Value {
         text += "Your last answer could not be used. Answer with one valid action.\n";
     }
     text += &format!("Actions left: {}.", MAX_ACTIONS.saturating_sub(t.actions));
+    let Some(data) = picture else { return json!([{"type": "text", "text": text}]) };
     let media = sc.media_type.as_deref().filter(|m| *m == "image/png").unwrap_or("image/jpeg");
     json!([
-        {"type": "image", "source": {"type": "base64", "media_type": media, "data": sc.image_b64.as_deref().unwrap_or("")}},
+        {"type": "image", "source": {"type": "base64", "media_type": media, "data": data}},
         {"type": "text", "text": text}
     ])
 }
@@ -1819,10 +1828,8 @@ impl Hands {
         // A phrase done at once needs the focus and the window, not a picture: no screen recording, no wait for one.
         let look = if t.quick.is_some() {
             crate::ipc::TaskLook { task: Some(t.id.clone()), picture: Some(crate::ipc::Picture::No), ..Default::default() }
-        } else if t.ln.on {
-            lines::task_look(t, &self.cfg)
         } else {
-            Default::default()
+            lines::task_look(t, &self.cfg)
         };
         send(out, Outgoing::CaptureScreen { id: cap.clone(), ax: true, look });
         t.phase = Phase::Look { cap };
@@ -1873,6 +1880,7 @@ impl Hands {
             end: Some(why.to_string()),
             fix: match why {
                 "ax_denied" | "no_screen" => Some(TaskFix::Permission),
+                "screenshots" => Some(TaskFix::Screenshots),
                 "no_model" => card.and_then(|(c, _)| look::fix_of(c)),
                 _ => None,
             },
@@ -2257,9 +2265,10 @@ impl Hands {
         let quick = self.task.as_ref().is_some_and(|t| t.quick.is_some());
         let ok_img = quick || sc.image_b64.as_deref().is_some_and(|b| !b.is_empty()) && sc.width >= 1.0 && sc.height >= 1.0;
         let ok_display = quick || sc.display.is_some_and(|d| d.w > 0.0 && d.h > 0.0);
-        // In a line task the app can answer with just the accessibility list. A supplied image still has to be valid.
-        let list_only = self.task.as_ref().is_some_and(|t| t.ln.on && sc.task.as_deref() == Some(&t.id))
-            && sc.image_b64.is_none() && !sc.elements.is_empty();
+        // Only an answer to this task can omit the picture. An old app may still supply one.
+        let never = self.cfg.screenshots == crate::settings::Screenshots::Never;
+        let list_only = self.task.as_ref().is_some_and(|t| (t.ln.on || never || !self.cfg.images) && sc.task.as_deref() == Some(&t.id))
+            && sc.image_b64.is_none() && (!sc.elements.is_empty() || never);
         let err = match sc.error.as_deref() {
             Some("denied") => Some(("no_screen", look::ERR_NO_SCREEN)),
             Some("no_display") => Some(("no_display", look::ERR_NO_DISPLAY)),
@@ -2283,6 +2292,10 @@ impl Hands {
             self.end(now, "failed", "ax_denied", Some((look::ERR_AX_DENIED, false)), &mut out);
             return out;
         }
+        if !quick && never && sc.elements.is_empty() {
+            self.end(now, "failed", "screenshots", Some(("I need to see the screen for this. Turn on Screenshots in Settings.", true)), &mut out);
+            return out;
+        }
         let mut held = None;
         if let Some(t) = self.task.as_mut() {
             held = t.held.take().filter(|a| t.still_holds(a, sc));
@@ -2298,7 +2311,12 @@ impl Hands {
                 t.last_sig = None;
                 t.repeats = 0;
             }
-            t.screen = Some(sc.clone());
+            let mut latest = sc.clone();
+            if never || quick {
+                // A late reply may include an image this task cannot use.
+                latest.image_b64 = None;
+            }
+            t.screen = Some(latest);
             if t.ln.on {
                 lines::on_look(t, sc);
             }
@@ -2516,7 +2534,12 @@ impl Hands {
                 t.judge(&Check::Key { keys, focused: t.focus(), window: &window, app, discards: t.discards() }, app)
             }
             Action::Click { x, y, .. } => {
-                let (mut gx, mut gy) = to_global(*x, *y, sc.width, sc.height, d);
+                let (mut gx, mut gy) = if sc.image_b64.is_none() {
+                    let Some(e) = el else { return Checked::Bad("a click without a picture needs an element".into()) };
+                    center(e.frame)
+                } else {
+                    to_global(*x, *y, sc.width, sc.height, d)
+                };
                 // L8: a click lands on the element it names; a point outside it goes to its centre.
                 if let Some(e) = el {
                     if !contains(e.frame, gx, gy, 4.0) {
@@ -5992,6 +6015,47 @@ mod tests {
         let rec = task_rec(&done).unwrap();
         assert_eq!((rec["ended"].as_str(), rec["why"].as_str(), rec["steps"].as_u64()), (Some("done"), Some("quick"), Some(1)));
         assert!(!rec.to_string().contains("undo"), "no word of the user in the record");
+    }
+
+    #[test]
+    fn instant_keys_on_a_canvas_need_accessibility_but_never_a_picture() {
+        use crate::settings::Screenshots;
+        for fmt in [Format::Json, Format::Lines] {
+            for policy in [Screenshots::Never, Screenshots::Always] {
+                for denied in [false, true] {
+                    let mut h = hands();
+                    h.set_format(fmt);
+                    h.set_screenshots(policy);
+                    let hook = quick_hook("next tab", key("cmd+shift+]"), crate::grammar::Where::Tabbed, false);
+                    let start = h.on_hook(0.0, &hook);
+                    let id = cap(&start);
+                    let look = sends(&start).into_iter().find_map(|o| match o {
+                        Outgoing::CaptureScreen { look, .. } => Some(look),
+                        _ => None,
+                    }).unwrap();
+                    assert_eq!(look.picture, Some(crate::ipc::Picture::No));
+                    let mut sc = bare_screen(&id, "Safari", "Canvas", vec![]);
+                    if denied {
+                        sc.ax_error = Some("denied".into());
+                    } else if policy == Screenshots::Always {
+                        // An older app can still supply a picture even when none was requested.
+                        sc.image_b64 = Some("QUJDRA==".into());
+                    }
+                    let out = h.on_screen(50.0, &sc);
+                    if denied {
+                        assert!(act(&out).is_none() && h.mode() == Mode::Idle);
+                        assert_eq!(task_rec(&out).unwrap()["why"], "ax_denied");
+                    } else {
+                        let (aid, action) = act(&out).expect("a key needs the active window, not pixels");
+                        assert_eq!(action["keys"], "cmd+shift+]");
+                        assert!(h.task.as_ref().unwrap().screen.as_ref().unwrap().image_b64.is_none());
+                        let done = h.on_act_result(80.0, &aid, true, None, None);
+                        assert_eq!(task_rec(&done).unwrap()["ended"], "done");
+                    }
+                    assert!(h.take_jobs().is_empty());
+                }
+            }
+        }
     }
 
     #[test]

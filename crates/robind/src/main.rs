@@ -111,6 +111,7 @@ fn hands_settings(hands: &mut Hands, s: &Settings) {
     hands.set_max_steps(s.max_steps.value);
     hands.set_take_over(s.take_over.value);
     hands.set_screenshots(s.screenshots.value);
+    hands.set_picture_width(s.screenshot_width.value);
 }
 
 /// A message without its pictures, for a model that cannot see them.
@@ -4267,6 +4268,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         robind::relaunch::reopen_after_crash(t, &lock_path).await;
     }
     Ok(())
+}
+
+#[test]
+fn task_picture_policy_uses_the_current_settings_on_the_wire() {
+    use robind::engine::Out;
+    use robind::ipc::{Outgoing, Picture};
+    let mut h = Hands::new(AppIndex::from_entries(vec![]));
+    let settings = robind::settings::parse(r#"{"screenshots":"never","screenshot_width":1568}"#, &|_| None).unwrap();
+    hands_settings(&mut h, &settings);
+    let out = h.on_hook(1000.0, &hands::Hook::Start { utt: 1, goal: "make a note".into(), speech_end: None, trust: Default::default() });
+    let look = out.iter().find_map(|o| match o { Out::Send(Outgoing::CaptureScreen { look, .. }) => Some(look), _ => None }).unwrap();
+    assert_eq!((look.task.as_deref(), look.picture, look.width), (Some("h1"), Some(Picture::No), Some(1568)));
 }
 
 #[cfg(test)]

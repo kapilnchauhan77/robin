@@ -87,6 +87,19 @@ impl Hands {
     }
     pub fn set_screenshots(&mut self, s: Screenshots) {
         self.cfg.screenshots = s;
+        if s == Screenshots::Never {
+            // The choice may arrive after capture but before the worker takes its next turn.
+            if let Some(screen) = self.task.as_mut().and_then(|t| t.screen.as_mut()) {
+                screen.image_b64 = None;
+            }
+            for job in &mut self.jobs {
+                for content in std::iter::once(&mut job.content).chain(job.fresh.as_mut()) {
+                    if let Some(parts) = content.as_array_mut() {
+                        parts.retain(|part| part["type"] != "image");
+                    }
+                }
+            }
+        }
     }
     pub fn set_max_steps(&mut self, n: u32) {
         self.cfg.max_steps = n.clamp(5, 200);
@@ -538,12 +551,16 @@ pub(super) fn on_look(t: &mut Task, sc: &Screen) {
 
 /// The fields of a look of this task (3.1): ids that stay, a picture when needed, and the wait for a change.
 pub(super) fn task_look(t: &mut Task, cfg: &Config) -> TaskLook {
+    // The legacy default has no task-specific capture fields. An explicit setting must still apply.
+    if !t.ln.on && cfg.images && cfg.screenshots == Screenshots::Auto && cfg.width == 1280 {
+        return TaskLook::default();
+    }
     let first = t.ln.hash.is_none() && t.caps <= 1;
     let picture = match cfg.screenshots {
         _ if !cfg.images => Picture::No,
         Screenshots::Never => Picture::No,
         Screenshots::Always => Picture::Yes,
-        Screenshots::Auto if t.ln.picture => Picture::Yes,
+        Screenshots::Auto if !t.ln.on || t.ln.picture => Picture::Yes,
         Screenshots::Auto => Picture::Auto,
     };
     let stable = std::mem::take(&mut t.ln.stable);
@@ -2169,6 +2186,56 @@ mod tests {
         let job = start(&mut h, "tidy up", 1000.0);
         assert_eq!(job.content.as_array().unwrap().len(), 1);
         assert!(job.content[0]["text"].as_str().unwrap().contains("[20,20,120,40]"));
+    }
+
+    #[test]
+    fn task_picture_policy_blocks_a_late_reply_and_a_queued_turn_in_both_formats() {
+        for format in [Format::Json, Format::Lines] {
+            for when in ["before", "during", "queued"] {
+                let mut h = hands();
+                h.set_format(format);
+                h.set_picture_width(1024);
+                h.set_screenshots(if when == "before" { Screenshots::Never } else { Screenshots::Always });
+                let o = h.on_hook(1000.0, &Hook::Start { utt: 1, goal: "open a note".into(), speech_end: None, trust: Default::default() });
+                let (id, look) = cap(&o).unwrap();
+                assert_eq!(look.width, Some(1024), "{format:?}");
+                assert_eq!(look.picture, Some(if when == "before" { Picture::No } else { Picture::Yes }));
+                let mut sc = screen(&id, "Notes", notes_els());
+                if when == "before" {
+                    sc.image_b64 = None;
+                    (sc.width, sc.height) = (0.0, 0.0);
+                }
+                if when == "during" {
+                    h.set_screenshots(Screenshots::Never);
+                }
+                h.on_screen(1100.0, &sc);
+                if when == "queued" {
+                    h.set_screenshots(Screenshots::Never);
+                }
+                let job = h.take_jobs().pop().expect("the task can continue on its list");
+                for content in std::iter::once(&job.content).chain(job.fresh.as_ref()) {
+                    let blocks = content.as_array().unwrap();
+                    assert!(blocks.iter().all(|b| b["type"] == "text"), "{format:?} {when}");
+                    assert!(blocks.iter().any(|b| b["text"].as_str().is_some_and(|s| s.contains("Note body"))));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn task_picture_policy_offers_settings_for_a_canvas_without_sending_it() {
+        for format in [Format::Json, Format::Lines] {
+            let mut h = hands();
+            h.set_format(format);
+            h.set_screenshots(Screenshots::Never);
+            let request = h.on_hook(1000.0, &Hook::Start { utt: 1, goal: "inspect the chart".into(), speech_end: None, trust: Default::default() });
+            let mut sc = screen(&cap(&request).unwrap().0, "Chart", vec![]);
+            sc.image_b64 = None;
+            let out = h.on_screen(1100.0, &sc);
+            assert!(h.take_jobs().is_empty() && acts(&out).is_empty());
+            assert_eq!(card(&out).as_deref(), Some("I need to see the screen for this. Turn on Screenshots in Settings."));
+            assert_eq!(h.take_states(1100.0).last().and_then(|s| s.fix), Some(TaskFix::Screenshots));
+        }
     }
 
     #[test]

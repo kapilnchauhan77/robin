@@ -39,6 +39,7 @@ pub mod proactive;
 pub mod providers;
 pub mod usage;
 pub mod reach;
+pub mod route;
 pub mod rules;
 pub mod settings;
 pub mod dropped;

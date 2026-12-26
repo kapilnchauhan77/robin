@@ -75,6 +75,9 @@ pub enum Out {
     Jobs(crate::jobs::Hook),
     /// Work for the user's dot (dot.rs).
     Dot(crate::dot::Hook),
+    /// The user said where the next task runs: here ("do it here"). The task that follows is not offered to a job or the
+    /// dot, whatever the planner thinks of its size.
+    Here,
     /// "Robin, quiet" (false) / "Robin, speak" (true): whether answers and job news are said aloud. A tour has its own.
     Voice(bool),
 }
@@ -198,8 +201,26 @@ pub struct Engine {
     typed: bool,
     /// How many texts were typed: each is an utterance of its own, with an id far above those of the microphone.
     typed_count: i64,
+    /// The front app's name as the app gave it, for the router (route.rs).
+    front_name: String,
+    /// When the user's last words for the running task ended (speech end), for the 3 s in which words without the wake
+    /// word join it ([`STEER_MS`]).
+    task_words_end: Option<f64>,
+    /// The last words sent to the dot or to Codex, for the [`STEER_MS`] in which more words may follow them.
+    cont: Option<Cont>,
 }
 
+/// Words that went to a place outside the screen: a sentence cut in the middle by a pause goes on there, whole.
+struct Cont {
+    to_dot: bool,
+    words: String,
+    end: f64,
+}
+
+/// Words without the wake word join a running task when they begin within this long after the user's last words for it.
+pub const STEER_MS: f64 = 3000.0;
+/// After the microphone button or Cmd-D the next sentence needs no "Robin" for this long.
+pub const LISTEN_MS: f64 = 10_000.0;
 /// The first utterance id of typed text.
 const TYPED_IDS: i64 = 1 << 40;
 /// Pasted text alone says nothing about what to do with it.
@@ -647,6 +668,11 @@ fn actions_in(out: &[Out]) -> usize {
     out.iter().filter(|o| matches!(o, Out::Send(Outgoing::Action { .. }))).count()
 }
 
+/// The words of a sentence to Robin, for the bar (`heard`). Only for what was said: typed words are on screen already.
+fn heard(typed: bool, utt: i64, text: &str, stage: crate::ipc::HeardStage) -> Option<Out> {
+    (!typed && !text.trim().is_empty()).then(|| Out::Send(Outgoing::Heard { utt, text: text.trim().to_string(), stage }))
+}
+
 /// Words for the running task, as the user typed them.
 fn steer(text: &str) -> Out {
     Out::Hands(crate::hands::Hook::Steer { text: text.trim().to_string(), trust: crate::hands::Trust::User })
@@ -711,7 +737,7 @@ impl Engine {
             finished: Vec::new(), next_id: 0, wake_follow_until: None, look_busy: false, drawing: false,
             cut: false, board: Names::default(), board_labels: Vec::new(), talk_chain: 0, hands: crate::hands::Mode::Idle, waiting_since: None, opened_at: None,
             notify_follow: None, job_question: None, guide: crate::guide::Mode::Idle, teach: crate::teach::Mode::Idle, tour: false, jobs_on: false, projects: vec![], known_names: vec![], history_names: vec![], last_task_end: None, dismissed: false, front_chat: false,
-            echo_utts: vec![], spoken: None, typed: false, typed_count: 0,
+            echo_utts: vec![], spoken: None, typed: false, typed_count: 0, front_name: String::new(), task_words_end: None, cont: None,
         }
     }
 
@@ -731,6 +757,18 @@ impl Engine {
     /// The front app's name: in a chat app "open X" opens the chat X.
     pub fn set_front_app(&mut self, app: Option<&str>) {
         self.front_chat = app.is_some_and(|a| CHAT_APPS.contains(&a));
+        self.front_name = app.unwrap_or("").to_string();
+    }
+
+    /// The microphone button or Cmd-D (`listen`): the next sentence needs no "Robin", for [`LISTEN_MS`]. `false` ends it.
+    pub fn listen(&mut self, now: f64, on: bool) -> Vec<Out> {
+        if !on {
+            self.wake_follow_until = None;
+            return vec![];
+        }
+        self.wake_follow_until = Some(now + LISTEN_MS);
+        self.idle_at = Some(now + LISTEN_MS);
+        vec![Out::Send(Outgoing::Presence { state: PresenceState::Listening, label: Some("Listening\u{2026}".into()) })]
     }
 
     /// A task runs, or ended within `ms`: a correction may refine it.
@@ -1396,6 +1434,106 @@ impl Engine {
                 return out;
             }
         }
+        // More words for what just left for the dot or Codex: a pause cut the sentence ("ask my dot" ... "to book the flight",
+        // "every Monday send my files" ... "to Sam"). They go there whole, within [`STEER_MS`], by the user's words only.
+        // The dot shows its card first (`named: false`), so words nobody meant are read before they are sent.
+        if t.is_final && !u.acted && !u.about_robin && !self.drawing && self.teach == crate::teach::Mode::Idle && wake_rest.is_none() && !u.wake_follow && !self.typed {
+            let cmd = norm.clone();
+            let recent = self.cont.as_ref().is_some_and(|c| u.first - c.end <= STEER_MS && u.first >= c.end);
+            let order = grammar::command(&cmd, &mut self.index).is_some() || crate::look::question_shaped(&cmd, t.text.contains('?')) || crate::look::is_dismissal(&cmd);
+            if recent && !order && !asks_only_fillers(&cmd) && !asks_nothing(&cmd) {
+                let c = self.cont.take().unwrap();
+                let rest = t.text.trim();
+                let rest = if c.words.is_empty() { rest.strip_prefix("to ").or_else(|| rest.strip_prefix("To ")).unwrap_or(rest) } else { rest };
+                let words = if c.words.is_empty() { rest.to_string() } else { format!("{} {}", c.words, rest) };
+                u.acted = true;
+                u.for_robin = true;
+                u.final_seen = true;
+                self.idle_at = None;
+                self.follow.touch(now);
+                self.cont = Some(Cont { to_dot: c.to_dot, words: words.clone(), end: t.t_speech_end.unwrap_or(now) });
+                out.extend(heard(false, u.id, rest, crate::ipc::HeardStage::Joined));
+                out.push(if c.to_dot {
+                    Out::Dot(crate::dot::Hook::Ask { words, rule: 4, named: false })
+                } else {
+                    Out::Agents(crate::agents::Hook::Ask { agent: Some(crate::agents::Agent::Codex), question: words })
+                });
+                self.close_utt(now, &mut out);
+                return out;
+            }
+        }
+        // Words that go on with a running task: "and put the date in it", "also use the blue one". With the wake word they
+        // start with and, then, also, but, or or with. Without it they must begin within [`STEER_MS`] of the user's last words
+        // for the task, and then the task counts as untrusted, so a consequential step still asks. Only final text, and
+        // never a short reply to a card or a question a task waits on (taken above).
+        if t.is_final && !u.acted && !u.about_robin && !self.drawing && self.teach == crate::teach::Mode::Idle && self.hands != crate::hands::Mode::Idle && !self.typed {
+            let named = wake_rest.is_some() || u.wake_follow;
+            let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
+            let joins = cmd.split_whitespace().count() >= 2 && matches!(cmd.split_whitespace().next(), Some("and" | "then" | "also" | "but" | "or" | "with"));
+            let recent = self.task_words_end.is_some_and(|e| u.first - e <= STEER_MS && u.first >= e);
+            let order = grammar::command(&cmd, &mut self.index).is_some() || crate::look::question_shaped(&cmd, t.text.contains('?')) || crate::look::is_dismissal(&cmd);
+            let trust = if named { crate::hands::Trust::User } else { crate::hands::Trust::Untrusted };
+            if (named && joins || !named && recent && !asks_nothing(&cmd) && !order) && !asks_only_fillers(&cmd) {
+                u.acted = true;
+                u.for_robin = true;
+                u.final_seen = true;
+                self.idle_at = None;
+                self.follow.touch(now);
+                let text = if named { crate::hands::raw_goal(&t.text, &cmd) } else { t.text.trim().to_string() };
+                self.task_words_end = Some(t.t_speech_end.unwrap_or(now));
+                out.extend(heard(false, u.id, &text, crate::ipc::HeardStage::Joined));
+                out.push(Out::Hands(crate::hands::Hook::Steer { text, trust }));
+                self.close_utt(now, &mut out);
+                return out;
+            }
+        }
+        // Where the request goes (route.rs, docs/AGENTS.md section 5): after the grammar and the coding agents, before the
+        // planner. Only the user's own words are routed: said with the wake word, or typed (what was pasted never gets
+        // here). A running task is left alone unless the user named the place themselves.
+        if t.is_final && !u.acted && !u.about_robin && !self.drawing && self.teach == crate::teach::Mode::Idle && (wake_rest.is_some() || u.wake_follow || self.typed) {
+            use crate::route::{self, Route};
+            let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
+            let goal = crate::hands::raw_goal(&t.text, &cmd);
+            let plain = grammar::parse(&cmd).and_then(|p| grammar::resolve(&p, &mut self.index)).is_none()
+                && !crate::look::is_dismissal(&cmd) && !is_restart(&cmd) && crate::diagram::trigger::parse(&cmd).is_none();
+            let d = route::decide(&goal, &self.front_name, &self.projects, crate::hands::Trust::User);
+            let running = self.hands != crate::hands::Mode::Idle;
+            let sent = match &d.route {
+                _ if !plain => None,
+                Route::Dot { rule } if d.named || !running => Some(Out::Dot(crate::dot::Hook::Ask { words: d.words.clone(), rule: *rule, named: d.named })),
+                Route::Codex { .. } if (d.named || !running) && d.words.split_whitespace().count() >= 2 => {
+                    Some(Out::Agents(crate::agents::Hook::Ask { agent: Some(crate::agents::Agent::Codex), question: d.words.clone() }))
+                }
+                _ => None,
+            };
+            let here = plain && sent.is_none() && d.named && d.route == Route::Here && !running && !d.words.is_empty()
+                && (self.typed || crate::hands::task_goal(&normalize(&d.words), true).is_some());
+            if sent.is_some() || here {
+                u.acted = true;
+                u.for_robin = true;
+                u.final_seen = true;
+                self.idle_at = None;
+                self.follow.touch(now);
+                self.talk_chain = 0;
+                self.dismissed = false;
+                match sent {
+                    Some(o) => {
+                        presence(&mut out, &mut self.idle_at, PresenceState::Idle, None);
+                        out.extend(heard(self.typed, u.id, &d.words, crate::ipc::HeardStage::Sent));
+                        self.cont = Some(Cont { to_dot: matches!(o, Out::Dot(_)), words: d.words.clone(), end: t.t_speech_end.unwrap_or(now) });
+                        out.push(o);
+                    }
+                    None => {
+                        out.extend(heard(self.typed, u.id, &d.words, crate::ipc::HeardStage::Sent));
+                        out.push(Out::Here);
+                        self.task_words_end = Some(t.t_speech_end.unwrap_or(now));
+                        out.push(Out::Hands(crate::hands::Hook::Start { utt: u.id, goal: d.words.clone(), speech_end: t.t_speech_end, trust: crate::hands::Trust::User }));
+                    }
+                }
+                self.close_utt(now, &mut out);
+                return out;
+            }
+        }
         // Notifications (notify.rs): "Robin, what did I miss?" always; "Robin, do it" / "Robin, reply to her" right after
         // a summary, when no task waits for an OK (there "do it" approves). Always with the wake word: room talk must not
         // start a task from a notification.
@@ -1554,6 +1692,7 @@ impl Engine {
         }
         let said = wake_rest.clone().unwrap_or_else(|| norm.clone());
         let mut dispatch = false;
+        let had_wake = wake_rest.is_some();
         let mut request: Option<String> = None;
         // A request from words not said to Robin: it must not open the follow-up window, or room talk could open apps.
         let mut talk_req = false;
@@ -1698,14 +1837,21 @@ impl Engine {
             self.talk_chain = 0;
             self.idle_at = None;
             self.dismissed = false;
-            // Typed while a task runs, it adds to that task ("add milk too").
-            if self.typed && self.hands != crate::hands::Mode::Idle {
-                out.push(steer(&t.text));
+            // Typed while a task runs, it adds to that task ("add milk too"). So do words with the wake word that are no
+            // order of their own: "Robin, make it bold" ("Robin, open Slack" is the grammar's and replaces the task).
+            let named_now = had_wake || u.wake_follow;
+            if self.hands != crate::hands::Mode::Idle && (self.typed || named_now && !open_goal) {
+                let text = if self.typed { t.text.clone() } else { crate::hands::raw_goal(&t.text, &goal) };
+                self.task_words_end = Some(t.t_speech_end.unwrap_or(now));
+                out.extend(heard(self.typed, u.id, &text, crate::ipc::HeardStage::Joined));
+                out.push(steer(&text));
                 self.close_utt(now, &mut out);
                 return out;
             }
             let goal = crate::hands::raw_goal(&t.text, &goal);
             let trust = if untrusted { crate::hands::Trust::Untrusted } else { crate::hands::Trust::User };
+            self.task_words_end = Some(t.t_speech_end.unwrap_or(now));
+            out.extend(heard(self.typed, u.id, &goal, crate::ipc::HeardStage::Sent));
             out.push(Out::Hands(crate::hands::Hook::Start { utt: u.id, goal, speech_end: t.t_speech_end, trust }));
         } else if open && crate::look::is_dismissal(&said) {
             // "Robin, thanks" / "Robin, stop it": clear what is on screen, take no screenshot.
@@ -5060,5 +5206,417 @@ mod tests {
             e.set_hands(-1000.0, mode);
             assert_eq!(hands_hooks(&e.on_typed(0.0, text, &[pasted])).into_iter().cloned().collect::<Vec<_>>(), want, "{text}");
         }
+    }
+
+    // The router and the steering rules (PK5).
+
+    fn dots(o: &[Out]) -> Vec<(String, u8, bool)> {
+        o.iter().filter_map(|x| if let Out::Dot(crate::dot::Hook::Ask { words, rule, named }) = x { Some((words.clone(), *rule, *named)) } else { None }).collect()
+    }
+
+    fn codex(o: &[Out]) -> Vec<String> {
+        o.iter().filter_map(|x| if let Out::Agents(crate::agents::Hook::Ask { agent: Some(crate::agents::Agent::Codex), question }) = x { Some(question.clone()) } else { None }).collect()
+    }
+
+    fn steers(o: &[Out]) -> Vec<(String, crate::hands::Trust)> {
+        hands_hooks(o).into_iter().filter_map(|h| if let crate::hands::Hook::Steer { text, trust } = h { Some((text.clone(), *trust)) } else { None }).collect()
+    }
+
+    /// What left the engine for a place other than the screen: dot, Codex, or nothing.
+    fn leaves(o: &[Out]) -> bool {
+        !dots(o).is_empty() || !codex(o).is_empty()
+    }
+
+    fn said(e: &mut Engine, at: f64, utt: i64, text: &str) -> Vec<Out> {
+        e.on_transcript(at, &tr(utt, text, true, Some(at - 20.0), at))
+    }
+
+    #[test]
+    fn a_scheduled_request_goes_to_the_dot_by_voice_and_typing_and_asks() {
+        let want = vec![("every Monday send my files to Sam".to_string(), 4u8, false)];
+        let mut e = eng();
+        let o = said(&mut e, 1000.0, 1, "Robin, every Monday send my files to Sam.");
+        assert_eq!(dots(&o), want, "{o:?}");
+        assert!(hands_hooks(&o).is_empty() && actions(&o).is_empty(), "the planner never sees it: {o:?}");
+        assert_eq!(typed_as(&o), TypedAs::Handoff);
+        let mut e = eng();
+        let o = e.on_typed(0.0, "every Monday send my files to Sam", &[]);
+        assert_eq!(dots(&o), want);
+        assert_eq!(typed_as(&o), TypedAs::Handoff);
+        // Tomorrow at the start, keep an eye on, and the words of the user in their own spelling.
+        for (text, goal) in [
+            ("tomorrow at 9 email Dana the totals", "tomorrow at 9 email Dana the totals"),
+            ("Keep an eye on the flight price to Lisbon", "Keep an eye on the flight price to Lisbon"),
+            ("back up Sam's photos every night", "back up Sam's photos every night"),
+        ] {
+            let o = eng().on_typed(0.0, text, &[]);
+            assert_eq!(dots(&o), vec![(goal.to_string(), 4, false)], "{text}");
+        }
+        // Rules 3 and 4 never name the dot: the dot's own card asks before anything leaves.
+        assert!(dots(&e.on_typed(1.0, "every Friday back up my notes folder to the drive", &[])).iter().all(|d| !d.2));
+    }
+
+    #[test]
+    fn a_dot_the_user_names_opens_without_the_card_and_without_its_name() {
+        let mut e = eng();
+        let o = said(&mut e, 1000.0, 1, "Robin, ask my dot to book the flight to Lisbon.");
+        assert_eq!(dots(&o), vec![("book the flight to Lisbon".to_string(), 1, true)], "{o:?}");
+        let o = eng().on_typed(0.0, "tell my dot to back up my photos every night", &[]);
+        assert_eq!(dots(&o), vec![("back up my photos every night".to_string(), 1, true)]);
+        let o = eng().on_typed(0.0, "ask my dot", &[]);
+        assert_eq!(dots(&o), vec![(String::new(), 1, true)], "dot.rs answers what to ask");
+    }
+
+    #[test]
+    fn a_known_project_job_goes_to_codex_through_the_hand_off_card() {
+        let mut e = eng();
+        e.set_project_names(vec!["robin".into(), "Nori Kitchen".into()]);
+        let o = said(&mut e, 1000.0, 1, "Robin, fix the failing tests in robin.");
+        assert_eq!(codex(&o), vec!["fix the failing tests in robin".to_string()], "{o:?}");
+        assert!(hands_hooks(&o).is_empty() && dots(&o).is_empty());
+        assert_eq!(typed_as(&o), TypedAs::Handoff);
+        let o = e.on_typed(0.0, "review the changes in the nori kitchen project", &[]);
+        assert_eq!(codex(&o).len(), 1);
+        // The user asks Codex themselves.
+        let o = e.on_typed(0.0, "have codex refactor the router in robin", &[]);
+        assert_eq!(codex(&o), vec!["refactor the router in robin".to_string()]);
+        // No known project, or no code verb: the planner.
+        for text in ["fix the failing tests in zorblax", "write a poem about robin", "send Sam the review of robin"] {
+            let o = e.on_typed(0.0, text, &[]);
+            assert!(!leaves(&o), "{text}: {o:?}");
+        }
+    }
+
+    #[test]
+    fn what_must_stay_on_this_mac_stays_by_voice_and_typing() {
+        let all = [
+            "reply to Sam that I'll come tomorrow",
+            "write to Sam that I'll come tomorrow",
+            "add a meeting tomorrow at 3",
+            "add lunch tomorrow at one to my calendar",
+            "remind me when I get home to call Dana",
+            "copy the total from Numbers into Slack",
+        ];
+        for text in all {
+            let mut e = eng();
+            e.set_project_names(vec!["robin".into()]);
+            let o = said(&mut e, 1000.0, 1, &format!("Robin, {text}."));
+            assert!(!leaves(&o), "{text}: {o:?}");
+            assert!(goal(&o).is_some(), "{text} is still a task for the planner: {o:?}");
+            let mut e = eng();
+            let o = e.on_typed(0.0, text, &[]);
+            assert!(!leaves(&o), "{text}: {o:?}");
+            assert_eq!(typed_as(&o), TypedAs::Task, "{text}");
+        }
+    }
+
+    #[test]
+    fn quoted_words_and_the_text_of_a_message_never_reach_the_dot() {
+        for text in [
+            "reply to Priya \"every Monday at nine\"",
+            "type \"every Monday send my files\" into the box",
+            "send Sam a message saying every Friday I'm out",
+            "email Sam that tomorrow at 3 works",
+            "write 'keep an eye on the build' in my notes",
+        ] {
+            let o = eng().on_typed(0.0, text, &[]);
+            assert!(!leaves(&o), "{text}: {o:?}");
+        }
+    }
+
+    #[test]
+    fn do_it_here_starts_the_task_here_without_a_job_and_without_the_phrase() {
+        let mut e = eng();
+        let o = said(&mut e, 1000.0, 1, "Robin, send the report to Sam every Monday, do it here.");
+        assert_eq!(o.iter().filter(|x| **x == Out::Here).count(), 1, "{o:?}");
+        assert_eq!(goal(&o).as_deref(), Some("send the report to Sam every Monday"));
+        assert!(!leaves(&o));
+        assert!(o.iter().position(|x| *x == Out::Here) < o.iter().position(|x| matches!(x, Out::Hands(_))), "the choice comes before the task");
+        let o = eng().on_typed(0.0, "back up my photos every night but don't ask my dot", &[]);
+        assert!(!leaves(&o) && !o.contains(&Out::Here), "a refusal of the dot is no way to a task here: {o:?}");
+        assert_eq!(goal(&o).as_deref(), Some("back up my photos every night but don't ask my dot"));
+    }
+
+    #[test]
+    fn pasted_text_never_reaches_the_router_or_a_dot() {
+        use crate::hands::Trust;
+        // The user's own words say what to do with the paste.
+        let text = "send this every Monday send my files to Sam";
+        let o = eng().on_typed(0.0, text, &[(10, 43)]);
+        assert!(!leaves(&o), "{o:?}");
+        assert_eq!(goal(&o).as_deref(), Some("send this"));
+        // Pasted alone: nothing runs.
+        let o = eng().on_typed(0.0, "every Monday send my files to Sam", &[(0, 33)]);
+        assert_eq!(o, [Out::Send(Outgoing::Card { text: PASTED_ONLY.into(), ttl_ms: 6000, error: false })]);
+        // A dot request beside a paste carries only the typed words.
+        let o = eng().on_typed(0.0, "ask my dot to summarize Dear Dana, every Monday I pay", &[(28, 54)]);
+        assert_eq!(dots(&o), vec![("summarize".to_string(), 1, true)], "{o:?}");
+        // A running task gets the paste as untrusted words, and no router rule sees it.
+        let mut e = eng();
+        e.set_hands(-1000.0, crate::hands::Mode::Running);
+        let o = e.on_typed(0.0, "add this too every Monday send my files", &[(13, 40)]);
+        assert!(!leaves(&o));
+        assert_eq!(steers(&o), vec![("add this too".to_string(), Trust::User), ("every Monday send my files".to_string(), Trust::Untrusted)]);
+    }
+
+    #[test]
+    fn no_router_rule_runs_on_unfinished_or_unaddressed_words() {
+        // A partial never leaves, whatever it says.
+        for text in ["Robin, every Monday send my files to Sam", "Robin, ask my dot to book the flight", "Robin, fix the tests in robin"] {
+            let mut e = eng();
+            e.set_project_names(vec!["robin".into()]);
+            let o = e.on_transcript(1000.0, &tr(1, text, false, Some(990.0), 1000.0));
+            assert!(!leaves(&o) && hands_hooks(&o).is_empty(), "{text}: {o:?}");
+            let o = e.on_transcript(1700.0, &tr(1, text, false, Some(990.0), 1700.0));
+            assert!(!leaves(&o) && hands_hooks(&o).is_empty() && o.iter().all(|x| !matches!(x, Out::Look(_))), "{text} 700 ms on: {o:?}");
+        }
+        // Room talk without the name, and a conversation window without it, never reach the dot.
+        let mut e = eng();
+        let o = said(&mut e, 1000.0, 1, "every Monday send my files to Sam");
+        assert!(!leaves(&o) && hands_hooks(&o).is_empty(), "{o:?}");
+        let mut e = eng();
+        e.set_look_busy(0.0, false, true);
+        let o = said(&mut e, 2000.0, 1, "every Monday send my files to Sam");
+        assert!(!leaves(&o), "a window of conversation sends nothing away: {o:?}");
+        // Talk about Robin.
+        let o = said(&mut eng(), 3000.0, 1, "Robin said every Monday send my files to Sam");
+        assert!(!leaves(&o), "{o:?}");
+    }
+
+    #[test]
+    fn the_microphone_button_makes_the_next_sentence_addressed_for_ten_seconds() {
+        let mut e = eng();
+        let o = e.listen(1000.0, true);
+        assert!(matches!(&o[..], [Out::Send(Outgoing::Presence { state: PresenceState::Listening, .. })]));
+        let o = said(&mut e, 1000.0 + LISTEN_MS, 1, "every Monday send my files to Sam");
+        assert_eq!(dots(&o).len(), 1, "at the very end of the window: {o:?}");
+        let mut e = eng();
+        e.listen(1000.0, true);
+        let o = said(&mut e, 1000.0 + LISTEN_MS + 1.0, 1, "every Monday send my files to Sam");
+        assert!(!leaves(&o) && hands_hooks(&o).is_empty(), "a millisecond later: {o:?}");
+        let mut e = eng();
+        e.listen(1000.0, true);
+        e.listen(1500.0, false);
+        let o = said(&mut e, 2000.0, 1, "every Monday send my files to Sam");
+        assert!(!leaves(&o), "the button pressed again: {o:?}");
+        // It covers one sentence.
+        let mut e = eng();
+        e.listen(0.0, true);
+        assert_eq!(dots(&said(&mut e, 1000.0, 1, "ask my dot to book the flight")).len(), 1);
+        assert!(!leaves(&said(&mut e, 2000.0, 2, "every Monday send my files to Sam")), "the second sentence needs the name");
+    }
+
+    #[test]
+    fn a_running_task_is_left_alone_unless_the_user_names_the_place() {
+        use crate::hands::{Mode, Trust};
+        for mode in [Mode::Running, Mode::Waiting, Mode::Paused] {
+            let mut e = eng();
+            e.set_hands(-1000.0, mode);
+            let o = e.on_typed(0.0, "every Monday send my files to Sam", &[]);
+            assert!(!leaves(&o), "{mode:?}: typed words add to the task: {o:?}");
+            assert_eq!(steers(&o), vec![("every Monday send my files to Sam".to_string(), Trust::User)], "{mode:?}");
+            let o = e.on_typed(1.0, "ask my dot to book the flight", &[]);
+            assert_eq!(dots(&o), vec![("book the flight".to_string(), 1, true)], "{mode:?}: a named place is a separate order");
+            assert!(steers(&o).is_empty(), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn words_that_go_on_with_a_running_task_steer_it() {
+        use crate::hands::{Mode, Trust};
+        for (text, want) in [
+            ("Robin, and put the date in it.", "and put the date in it"), ("Robin, then save it as a PDF", "then save it as a PDF"),
+            ("Robin, also use the blue one", "also use the blue one"), ("Robin, but not on Friday", "but not on Friday"),
+            ("Robin, or just the first page", "or just the first page"), ("Robin, with a red border", "with a red border"),
+        ] {
+            for mode in [Mode::Running, Mode::Waiting] {
+                let mut e = eng();
+                e.set_hands(-1000.0, mode);
+                let o = said(&mut e, 1000.0, 1, text);
+                assert_eq!(steers(&o), vec![(want.to_string(), Trust::User)], "{mode:?} {text}: {o:?}");
+                assert!(!leaves(&o) && actions(&o).is_empty());
+            }
+        }
+        // The same words after the end of the task are no steer.
+        let mut e = eng();
+        let o = said(&mut e, 1000.0, 1, "Robin, and put the date in it");
+        assert!(steers(&o).is_empty(), "{o:?}");
+        // Named words that are no order of their own go on with the task, and an app to open replaces it.
+        let mut e = eng();
+        e.set_hands(-1000.0, Mode::Running);
+        let o = said(&mut e, 1000.0, 1, "Robin, make it bold");
+        assert_eq!(steers(&o), vec![("make it bold".to_string(), Trust::User)], "{o:?}");
+        let o = said(&mut e, 5000.0, 2, "Robin, open Calculator");
+        assert!(steers(&o).is_empty() && actions(&o).len() == 1, "{o:?}");
+    }
+
+    #[test]
+    fn words_without_the_name_join_a_task_only_within_three_seconds_and_untrusted() {
+        use crate::hands::{Mode, Trust};
+        let started = |e: &mut Engine| {
+            let o = said(e, 1000.0, 1, "Robin, make a new note that says milk");
+            assert!(goal(&o).is_some(), "{o:?}");
+            e.set_hands(1000.0, Mode::Running);
+        };
+        // The user stopped speaking at 980. Their next words begin at `first`.
+        for (first, joined) in [(980.0 + 2999.0, true), (980.0 + 3000.0, true), (980.0 + 3001.0, false), (980.0 + 500.0, true), (980.0 + 20_000.0, false)] {
+            let mut e = eng();
+            started(&mut e);
+            let o = said(&mut e, first, 2, "and put the date in it too");
+            let got = steers(&o);
+            if joined {
+                assert_eq!(got, vec![("and put the date in it too".to_string(), Trust::Untrusted)], "{first}: {o:?}");
+            } else {
+                assert!(got.is_empty() && hands_hooks(&o).is_empty(), "{first}: {o:?}");
+            }
+        }
+        // Not after the end, not from a card's yes or no, not a question, and not an order of its own.
+        let mut e = eng();
+        started(&mut e);
+        e.set_hands(1500.0, Mode::Idle);
+        assert!(steers(&said(&mut e, 2000.0, 2, "and put the date in it too")).is_empty(), "after the end");
+        let mut e = eng();
+        started(&mut e);
+        e.set_hands(1500.0, Mode::Waiting);
+        let o = said(&mut e, 2000.0, 2, "yes");
+        assert!(steers(&o).is_empty() && hands_hooks(&o) == [&crate::hands::Hook::Approve], "a yes is an answer to the card: {o:?}");
+        let o = said(&mut e, 2500.0, 3, "also use the blue one");
+        assert_eq!(steers(&o), vec![("also use the blue one".to_string(), Trust::Untrusted)], "with a card up: {o:?}");
+        let mut e = eng();
+        started(&mut e);
+        assert!(steers(&said(&mut e, 2000.0, 2, "what is this?")).is_empty(), "a question");
+    }
+
+    #[test]
+    fn steer_words_are_sent_once_and_only_when_final() {
+        use crate::hands::Mode;
+        let mut e = eng();
+        e.set_hands(-1000.0, Mode::Running);
+        let o = e.on_transcript(1000.0, &tr(1, "Robin, and put the date in", false, Some(990.0), 1000.0));
+        assert!(hands_hooks(&o).is_empty(), "an unfinished sentence is not sent: {o:?}");
+        let o = e.on_transcript(1800.0, &tr(1, "Robin, and put the date in it", true, Some(1700.0), 1800.0));
+        assert_eq!(steers(&o).len(), 1);
+        let o = e.on_transcript(1900.0, &tr(1, "Robin, and put the date in it", true, Some(1700.0), 1900.0));
+        assert!(steers(&o).is_empty(), "the same final again sends nothing: {o:?}");
+    }
+
+    #[test]
+    fn a_hundred_typed_phrases_go_where_the_router_says() {
+        // Dot, Codex, Task (planner), None.
+        #[derive(Debug, PartialEq)]
+        enum W { Dot, Codex, Task, Nothing }
+        let cases = [
+            ("every monday send my files to sam", W::Dot), ("send my files to sam every monday", W::Dot), ("every morning email sam the numbers", W::Dot),
+            ("each friday clean up my downloads", W::Dot), ("tomorrow at 7 pm email the team the agenda", W::Dot), ("tonight back up my laptop", W::Dot),
+            ("on monday morning pull the numbers", W::Dot), ("in an hour check the deploy", W::Dot), ("keep an eye on the flight price", W::Dot),
+            ("watch for new emails from the bank", W::Dot), ("while im away check the inbox", W::Dot), ("whenever a ticket comes in label it", W::Dot),
+            ("weekly send the metrics to the team", W::Dot), ("check the status page hourly", W::Dot), ("twice a week back up the photos", W::Dot),
+            ("ask my dot to check the flight price", W::Dot), ("tell my dot to back up my photos", W::Dot), ("every 15 minutes check the queue", W::Dot),
+            ("fix the failing tests in robin", W::Codex), ("run the tests in robin", W::Codex), ("build robin", W::Codex), ("review the changes in alfredx", W::Codex),
+            ("commit the work in freefall", W::Codex), ("ask codex to fix the tests in robin", W::Codex), ("have codex review the router in robin", W::Codex),
+            ("reply to sam that ill come tomorrow", W::Task), ("write to sam that ill come tomorrow", W::Task), ("add a meeting tomorrow at 3", W::Task),
+            ("add lunch tomorrow at one to my calendar", W::Task), ("remind me when i get home to call dana", W::Task), ("copy the total from numbers into slack", W::Task),
+            ("email sam the report", W::Task), ("email sam the report every monday", W::Task), ("send the report to sam", W::Task), ("message priya about lunch tomorrow", W::Task),
+            ("text dana that i am running late", W::Task), ("tell sam i will be in every tuesday", W::Task), ("tell sam that every tuesday is fine", W::Task),
+            ("let sam know i am out tomorrow at 3", W::Task), ("write a note every monday", W::Task), ("add milk to my list", W::Task), ("put a reminder every day at nine", W::Task),
+            ("remind me tomorrow at 3 to call dana", W::Task), ("set an alarm for tomorrow at 7", W::Task), ("schedule a call with priya every friday", W::Task),
+            ("book a meeting tomorrow at noon", W::Task), ("create an event every month", W::Task), ("click save", W::Task), ("scroll down", W::Task),
+            ("every monday click the refresh button", W::Task), ("copy this to the clipboard", W::Task), ("paste it every morning", W::Task), ("send this to dana", W::Task),
+            ("do it here every monday send my files to sam", W::Task), ("back up my photos every night do it here", W::Task), ("every monday send my files to sam dont ask my dot", W::Task),
+            ("fix the failing tests", W::Task), ("fix the build in zorblax", W::Task), ("fix the typo in this paragraph", W::Task), ("summarize this page", W::Task),
+            ("make a new note that says milk", W::Task), ("turn on do not disturb", W::Task), ("rename the file to final", W::Task), ("sort my downloads by date", W::Task),
+            ("draft a reply to the landlord", W::Task), ("order a pizza", W::Task), ("play my morning playlist", W::Task), ("write a poem about monday", W::Task),
+            ("translate this into french", W::Task), ("create a pull request", W::Task), ("make a list of tasks for tomorrow", W::Task), ("find the contract from last year", W::Task),
+            ("type \"every monday send my files\" into the box", W::Task), ("write 'tomorrow at 3 email sam' in my notes", W::Task), ("put \"every morning back up my photos\" in a note", W::Task),
+            ("add \"keep an eye on the build\" to my reminders", W::Task), ("say \"whenever i leave\" to sam", W::Task), ("reply with \"tomorrow at 3\"", W::Task),
+            ("email sam that every monday works for me", W::Task), ("send sam a message saying every friday at 5 im out", W::Task), ("text dana saying tomorrow at 3 is fine", W::Task),
+            ("write to sam: every day this week im in", W::Task), ("reply to sam with the message tomorrow at 3 works", W::Task), ("let sam know ill be in every tuesday", W::Task),
+            ("close this window every night", W::Task), ("fill in the form on screen", W::Task), ("drag these files to the folder", W::Task), ("select the highlighted rows", W::Task),
+            ("schedule a call with priya tomorrow at 4", W::Task), ("every friday add a meeting with the team", W::Task), ("remind me every morning to take my pills", W::Task),
+            ("set a timer for 10 minutes", W::Task), ("write a note every friday", W::Task), ("jot down the idea", W::Task), ("every day add a note to my journal", W::Task),
+            ("forward this to dana", W::Task), ("reply to sam", W::Task), ("write to the team", W::Task), ("send sam the build for robin", W::Task),
+            ("run the tests in work", W::Task), ("send the review of robin to sam", W::Task), ("give me a build of robin", W::Task), ("write a summary of the weekly report", W::Task),
+            ("buy a ticket for friday", W::Task), ("find a flight for next week", W::Task), ("make a list of daily habits", W::Task),
+        ];
+        assert!(cases.len() >= 100, "{} phrases", cases.len());
+        let mut wrong = vec![];
+        for (text, want) in &cases {
+            let mut e = eng();
+            e.set_project_names(vec!["robin".into(), "alfredx".into(), "freefall".into()]);
+            let o = e.on_typed(0.0, text, &[]);
+            let got = if !dots(&o).is_empty() { W::Dot } else if !codex(&o).is_empty() { W::Codex } else if goal(&o).is_some() { W::Task } else { W::Nothing };
+            if got != *want {
+                wrong.push(format!("{text}: {got:?}, wanted {want:?}"));
+            }
+            // By voice the same words end in the same place.
+            let mut e = eng();
+            e.set_project_names(vec!["robin".into(), "alfredx".into(), "freefall".into()]);
+            let o = said(&mut e, 1000.0, 1, &format!("Robin, {text}"));
+            let voice = if !dots(&o).is_empty() { W::Dot } else if !codex(&o).is_empty() { W::Codex } else if goal(&o).is_some() { W::Task } else { W::Nothing };
+            // Said, a few phrases are no task: the grammar's own ("click save" reads as no verb Robin knows by voice).
+            if voice != *want && !(*want == W::Task && voice == W::Nothing) {
+                wrong.push(format!("by voice {text}: {voice:?}, wanted {want:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    #[test]
+    fn sentences_cut_by_a_pause_reach_the_task_whole() {
+        use crate::hands::Mode;
+        let rows: Vec<Value> = serde_json::from_str(include_str!("../../../evals/voice/pauses.json")).unwrap();
+        assert_eq!(rows.len(), 32);
+        let words = |s: &str| normalize(s);
+        let (mut split, mut total, mut wrong) = (0, 0, vec![]);
+        for row in &rows {
+            let (first, rest, own, dangling) = (row["first"].as_str().unwrap(), row["rest"].as_str().unwrap(), row["gap_ms"].as_f64().unwrap(), row["dangling"].as_bool().unwrap());
+            let whole = format!("{first} {rest}");
+            for gap in [own, 700.0, 800.0] {
+                total += 1;
+                let mut e = eng();
+                e.set_project_names(vec!["robin".into(), "alfredx".into()]);
+                let mut got: Vec<String> = vec![];
+                let take = |o: &[Out], got: &mut Vec<String>| {
+                    for x in o {
+                        match x {
+                            Out::Hands(crate::hands::Hook::Start { goal, .. }) => got.push(goal.clone()),
+                            Out::Hands(crate::hands::Hook::Steer { text, .. }) => got.push(text.clone()),
+                            // What the dot or Codex has now is all the words so far.
+                            Out::Dot(crate::dot::Hook::Ask { words, .. }) | Out::Agents(crate::agents::Hook::Ask { question: words, .. }) => {
+                                got.clear();
+                                got.push(words.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                };
+                // Waiting longer after a word that needs more (Ears.quietMs): one piece. Otherwise the pause splits it.
+                if dangling && gap < 1300.0 {
+                    let o = said(&mut e, 10_000.0, 1, &whole);
+                    take(&o, &mut got);
+                } else {
+                    split += 1;
+                    let o = said(&mut e, 10_000.0, 1, first);
+                    if goal(&o).is_some() {
+                        e.set_hands(10_000.0, Mode::Running);
+                    }
+                    take(&o, &mut got);
+                    let at = 10_000.0 - 20.0 + gap;
+                    let o = e.on_transcript(at + 400.0, &tr(2, rest, true, Some(at + 380.0), at + 400.0));
+                    // The next words begin `gap` after the first ended.
+                    let _ = at;
+                    take(&o, &mut got);
+                }
+                let delivered = words(&got.join(" "));
+                let want = words(&whole);
+                let want = want.strip_prefix("robin ").unwrap_or(&want).to_string();
+                if delivered != want {
+                    wrong.push(format!("{first} | {rest} at {gap}: {delivered}"));
+                }
+            }
+        }
+        eprintln!("sentences cut by a pause: {split} of {total} runs were split, none lost");
+        assert!(wrong.is_empty(), "{} of {total} not whole:\n{}", wrong.len(), wrong.join("\n"));
+        assert!(split > 0 && split < total, "some runs are cut and some are not");
     }
 }

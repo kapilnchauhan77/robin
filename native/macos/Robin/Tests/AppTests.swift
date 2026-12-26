@@ -28,6 +28,8 @@ struct AppTests {
         await silentRecogniserDoesNotKeepRobinWaiting()
         await lateFinalIsNotASecondOrder()
         await speakerGoingOnDoesNotHoldTheOrder()
+        await theSentenceIsSentAfterTheSettingsPause()
+        await theTalkKeyHoldsTheSentenceUntilItIsLetGo()
         await aClosedAnswerIsNotSaid()
         await otherSpeechIsSaidInFull()
         bannerOnScreenIsReportedOnce()
@@ -402,6 +404,53 @@ struct AppTests {
         check(r.finals == ["Robin open Google Chrome"], "but the last word said before the finalise is waited for")
         r = await goesOn("Robin what is this", [(0, "Robin what is this", true, 0.2), (0, "?", false, 2.1), (100, "?", true, 2.1)])
         check(r.finals == ["Robin what is this?"], "and so is the question mark")
+    }
+
+    /// `text` said, then quiet: how many ms later the recogniser is told to finalise (nil: not within `within` ms).
+    private static func finalisedAfter(_ text: String, pause: Double?, key: Bool = false, letGoAt: Double? = nil, within: Double = 2700) async -> Double? {
+        let (e, _) = ears()
+        e.pauseMs = pause
+        nonisolated(unsafe) var asked: Double?
+        e.forceFinal = { asked = nowMs() }
+        hear(e, 0.2, at: nowMs())
+        e.handle(text, final: false)
+        if key { e.talkKey(down: true) }
+        let start = nowMs()
+        var released = false
+        while nowMs() - start < within && asked == nil {
+            try? await Task.sleep(for: .milliseconds(20))
+            hear(e, 0, at: nowMs())
+            if let at = letGoAt, !released, nowMs() - start >= at { released = true; e.talkKey(down: false) }
+        }
+        return asked.map { $0 - start }
+    }
+
+    /// `speech_pause_ms` and the words so far decide when the sentence is sent (Ears.quietMs).
+    static func theSentenceIsSentAfterTheSettingsPause() async {
+        func near(_ got: Double?, _ want: Double) -> Bool { got.map { $0 >= want - 60 && $0 <= want + 450 } ?? false }
+        let task = "Robin make a new note that says milk"
+        let plain = await finalisedAfter(task, pause: nil)
+        check(near(plain, 700), "a task is sent after 700 ms without a setting (\(plain.map { Int($0) } ?? -1) ms)")
+        let slow = await finalisedAfter(task, pause: 1500)
+        check(near(slow, 1500), "and after the setting when there is one (\(slow.map { Int($0) } ?? -1) ms)")
+        let open = await finalisedAfter("Robin open Notes", pause: 1500)
+        check(near(open, 400), "an exact open is not slowed by it (\(open.map { Int($0) } ?? -1) ms)")
+        let quit = await finalisedAfter("Robin quit Mail", pause: 400)
+        check(near(quit, 700), "a quit waits 700 ms at the shortest setting (\(quit.map { Int($0) } ?? -1) ms)")
+        let more = await finalisedAfter("Robin write to Sam and", pause: nil)
+        check(near(more, 1300), "'and' at the end gives 600 ms more (\(more.map { Int($0) } ?? -1) ms)")
+        let capped = await finalisedAfter("Robin write to Sam and", pause: 1700)
+        check(near(capped, 2000), "never more than 2 s (\(capped.map { Int($0) } ?? -1) ms)")
+    }
+
+    /// With the talk key down, quiet ends nothing. Letting go ends the sentence at once.
+    static func theTalkKeyHoldsTheSentenceUntilItIsLetGo() async {
+        let held = await finalisedAfter("Robin make a new note that says milk", pause: nil, key: true, within: 1800)
+        check(held == nil, "no pause ends a sentence while the talk key is down")
+        let letGo = await finalisedAfter("Robin make a new note that says milk", pause: nil, key: true, letGoAt: 1500)
+        check(letGo.map { $0 >= 1450 && $0 <= 1800 } ?? false, "letting go ends it at once (\(letGo.map { Int($0) } ?? -1) ms)")
+        let after = await finalisedAfter("Robin make a new note that says milk", pause: nil)
+        check(after.map { $0 >= 640 && $0 <= 1150 } ?? false, "and with the key up the pause is back (\(after.map { Int($0) } ?? -1) ms)")
     }
 
     /// A synthesizer without a sound. As the real one, it starts a moment after it was given something, ignores a stop

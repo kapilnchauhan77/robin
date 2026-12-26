@@ -22,7 +22,10 @@ enum Vocabulary {
                    // Drawing: with these, 41 of 54 spoken orders came out right in six voices, 34 without.
                    "Robin, point at", "Robin, point at the", "Robin, point to", "Robin, point to the",
                    "Robin, highlight", "Robin, highlight the", "Robin, circle the", "Robin, where is the",
-                   "Robin, start a diagram", "Robin, start drawing", "Robin, stop drawing"]
+                   "Robin, start a diagram", "Robin, start drawing", "Robin, stop drawing",
+                   // The router's names for a place: the dot, Codex, "here".
+                   "Robin, ask my dot", "ask my dot to", "tell my dot to", "Robin, ask Codex", "ask Codex to", "do it here",
+                   "every Monday", "every morning", "every night", "keep an eye on", "whenever"]
         var seen: Set<String> = ["robin"]
         for d in dirs {
             for n in (try? fm.contentsOfDirectory(atPath: d)) ?? [] where n.hasSuffix(".app") {

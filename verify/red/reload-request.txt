@@ -1,0 +1,26 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 SLOTS=2 SLOT_WAIT=43200 slot rtk bypass cargo test -q --offline --locked -p robind --lib -- engine::tests::a_whole_phrase_to_reload engine::tests::reload_is_the_browsers engine::tests::a_phrase_for_one_app
+# defect: crates/robind/src/engine.rs:2401 edit: Let a polite reload in Mail start a model task
+# exit: 101
+# digest: 2081d3da478ff809
+FAIL  reload-request. a planted defect made the check fail at crates/robind/src/engine.rs:2401: edit: Let a polite reload in Mail start a model task (exit 101)
+running 2 tests
+engine::tests::a_whole_phrase_to_reload_outside_a_browser_never_becomes_a_planner_request --- FAILED
+.
+failures:
+
+---- engine::tests::a_whole_phrase_to_reload_outside_a_browser_never_becomes_a_planner_request stdout ----
+
+thread 'engine::tests::a_whole_phrase_to_reload_outside_a_browser_never_becomes_a_planner_request' (141675678) panicked at crates/robind/src/engine.rs:6234:13:
+assertion `left == right` failed: Robin, reload: [Look(Woke), Look(Ask { utt: 1099511627777, question: None, is_final: true, speech_end: Some(1000.0) }), Hands(Start { utt: 1099511627777, goal: "Robin, reload", speech_end: Some(1000.0), trust: User })]
+  left: Task
+ right: Refused
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    engine::tests::a_whole_phrase_to_reload_outside_a_browser_never_becomes_a_planner_request
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 1596 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p robind --lib`

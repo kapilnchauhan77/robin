@@ -31,6 +31,7 @@
     "provider_key_changed": {"type": "provider_key_changed", "provider": "gemini"},
     "provider_test": {"type": "provider_test", "id": 4, "provider": "gemini", "model": "gemini-3-flash"},
     "provider_models": {"type": "provider_models", "id": 5, "provider": "ollama"},
-    "dot_drafted": {"type": "dot_drafted", "ref": "d7", "ok": false, "code": "typing"}
+    "dot_drafted": {"type": "dot_drafted", "ref": "d7", "ok": false, "code": "typing"},
+    "dot_test": {"type": "dot_test"}
   }
 }

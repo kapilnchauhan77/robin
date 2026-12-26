@@ -18,7 +18,13 @@ struct Tests {
         // A picture of the settings window from a fixture, drawn offscreen like `--settings-shot` (verify/provider-ui/).
         if let f = ProcessInfo.processInfo.environment["ROBIN_SHOT_FIXTURE"], let png = ProcessInfo.processInfo.environment["ROBIN_SHOT_OUT"] {
             let tab = ProcessInfo.processInfo.environment["ROBIN_SHOT_TAB"] ?? "general"
-            SettingsFixture.parse(["--settings", tab, "--settings-fixture", f, "--settings-shot", png, "--settings-size", "620x720", "--settings-scale", "2", "--appearance", ProcessInfo.processInfo.environment["ROBIN_SHOT_APPEARANCE"] ?? "light"])?.run()
+            SettingsFixture.parse(["--settings", tab, "--settings-fixture", f, "--settings-shot", png, "--settings-size", ProcessInfo.processInfo.environment["ROBIN_SHOT_SIZE"] ?? "620x720", "--settings-scale", "2", "--appearance", ProcessInfo.processInfo.environment["ROBIN_SHOT_APPEARANCE"] ?? "light"])?.run()
+        }
+        // ROBIN_ONLY=status runs the tests of the Status tab's setup alone (verify/status-ui.sh).
+        if ProcessInfo.processInfo.environment["ROBIN_ONLY"] == "status" {
+            statusSetupTests()
+            print(failed == 0 ? "ok" : "\(failed) failed")
+            exit(failed == 0 ? 0 : 1)
         }
         // ROBIN_ONLY=providers runs the tests of the provider sheet alone.
         if ProcessInfo.processInfo.environment["ROBIN_ONLY"] == "providers" {
@@ -40,6 +46,7 @@ struct Tests {
         settingsFileTests()
         settingsTests()
         providerTests()
+        statusSetupTests()
         contractTests()
         dotTests()
         handsTests()

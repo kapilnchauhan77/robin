@@ -755,6 +755,11 @@ final class SettingsModel: ObservableObject {
     var setLogin: (Bool) -> Void = { _ in }
     var openLoginSettings: () -> Void = {}
     var openWindow: (Tab) -> Void = { _ in }
+    /// "Try it" of the dot: the fixed hello goes into the ChatGPT app's message box, as a link, and the answer says why not
+    /// or nil when macOS opened it. Fixtures and tests open nothing.
+    var tryDot: @MainActor (_ ref: String, _ text: String) async -> DotLink.Problem? = { _, _ in .refused }
+    /// The addresses of the accounts in Mail (`mail.accounts`). Asked only after the user's click, and never starts Mail.
+    var mailAccounts: @MainActor (@escaping SkillDone) -> Void = { $0(false, "not_running", nil) }
     var readVoices: (@Sendable () -> [VoiceOption])?
     /// The voice Robin takes when none is picked.
     var readBestVoice: () -> String = { "" }
@@ -1058,6 +1063,35 @@ final class SettingsModel: ObservableObject {
         return .saved(confirmed: await confirmed(rev, \.settingsFile))
     }
 
+
+    /// Several keys of settings.json in one write: all of them or none, and every other key stays, the unknown ones too.
+    /// `remove` takes keys out. On the same queue as every other write of the file.
+    func writeKeys(set values: [SettingKey: SettingValue], remove names: [SettingKey] = []) async -> KeysWrite {
+        guard let url = files?.settings else { return .cannotWrite }
+        nonisolated(unsafe) let json = Dictionary(uniqueKeysWithValues: values.map { ($0.key.rawValue, $0.value.json) })
+        let gone = names.map(\.rawValue)
+        let (rev, failed) = await onDisk { () -> (String?, KeysWrite?) in
+            do { return (try SettingsFile.setKeys(json, remove: gone, at: url), nil) }
+            catch { return (nil, (try? SettingsFile.read(url)) != nil ? .cannotWrite : .cannotRead) }
+        }
+        if let failed { return failed }
+        return .saved(confirmed: await confirmed(rev, \.settingsFile))
+    }
+
+    /// What settings.json holds for this key now. nil: nothing, or the file can't be read.
+    func fileValue(_ k: SettingKey) async -> SettingValue? {
+        guard let url = files?.settings else { return nil }
+        return await onDisk { (try? SettingsFile.read(url).json[k.rawValue]).flatMap(SettingValue.init(json:)) }
+    }
+
+    enum KeysWrite: Equatable, Sendable {
+        /// In the file. `confirmed`: robind says that it has read this version.
+        case saved(confirmed: Bool)
+        case cannotRead, cannotWrite
+    }
+
+    /// What the Status tab sets up besides providers: program paths and the dot.
+    private(set) lazy var statusSetup = StatusSetup(model: self)
 
     /// Asks this model one small question. nil: robind did not answer.
     func testProvider(_ provider: String, model: String) async -> ProviderDone? {
@@ -1969,6 +2003,15 @@ extension SettingsState {
         case .modelAnswers: pick(models?.answers)
         case .modelDrawing: pick(models?.drawing)
         default: settings.newer[k]?.value ?? k.standard
+        }
+    }
+
+    /// robind sends this key. An older one does not, and then the app can neither show nor confirm it.
+    func reports(_ k: SettingKey) -> Bool {
+        switch k {
+        case .brain, .voice, .speakAnswers, .ambientHelp, .notificationSummaries, .rememberPeople: true
+        case .modelHands, .modelAnswers, .modelDrawing: models != nil
+        default: settings.newer[k] != nil
         }
     }
 

@@ -182,6 +182,7 @@ App to daemon:
 | `provider_test` | `id` (int), `provider`, `model` (strings) | ask this model one small question. Answered with `provider_done` |
 | `provider_models` | `id` (int), `provider` | list its models. Answered with `provider_done` |
 | `dot_drafted` | `ref` (string), `ok` (bool), `code` (only when not ok) | the answer to `dot_draft`. `ok`: macOS opened the link, or for an empty `text` the app, nothing more. `code`: `no_app`, `not_openai`, `refused`, or `typing` (a key was pressed in the last second, so nothing was opened) |
+| `dot_test` | | "Send a test email" in the settings window, after the user's click. With `dot_channel: "email"` and both addresses set, robind shows the card of an email to the dot with the fixed text `Hello from Robin`, the two addresses and a click-only Send email button, and sends nothing before that click. With any other channel it sends nothing, starts no draft and no job, and says on a card that email is not set up. The same text twice within 2 minutes is one request. Nothing the dot answers marks anything as confirmed |
 
 Daemon to app:
 

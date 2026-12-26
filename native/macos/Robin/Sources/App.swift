@@ -245,6 +245,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
             catch { log("open at login failed: \((error as NSError).code)") }
         }
         model.openLoginSettings = { SMAppService.openSystemSettingsLoginItems() }
+        // "Try it" opens the fixed hello with the same checks as a draft of robind, and never tells robind about it.
+        model.tryDot = { [weak self] ref, text in await self?.dot.tryOpen(text, ref: ref) ?? .refused }
+        model.mailAccounts = { Skills.run("mail.accounts", [:], ActStop(), $0) }
         model.readVoices = { VoiceOption.installed() }
         model.readBestVoice = { Voice.voice(nil)?.name ?? "" }
         model.readApps = { InstalledApps.all() }

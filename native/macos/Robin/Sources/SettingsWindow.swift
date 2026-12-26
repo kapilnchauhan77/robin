@@ -149,7 +149,7 @@ struct SettingsRoot: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 switch model.tab {
-                case .status: StatusTab(model: model)
+                case .status: StatusTab(model: model).onDisappear { model.statusSetup.leave() }
                 case .general: GeneralTab(model: model)
                 case .tasks: TasksTab(model: model)
                 case .privacy: PrivacyTab(model: model)

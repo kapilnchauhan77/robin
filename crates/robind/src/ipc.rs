@@ -276,6 +276,9 @@ pub enum Incoming {
         #[serde(default)]
         code: Option<String>,
     },
+    /// "Send a test email" in the settings window, after the user's click. With the email channel set up robind shows the
+    /// card of an email to the dot, which waits for its own click. Otherwise nothing leaves and a card says so.
+    DotTest,
     #[serde(other)]
     Unknown,
 }
@@ -966,6 +969,7 @@ mod tests {
         assert_eq!(read("provider_test"), Incoming::ProviderTest { id: 4, provider: "gemini".into(), model: "gemini-3-flash".into() });
         assert_eq!(read("provider_models"), Incoming::ProviderModels { id: 5, provider: "ollama".into() });
         assert_eq!(read("dot_drafted"), Incoming::DotDrafted { reference: "d7".into(), ok: false, code: Some("typing".into()) });
+        assert_eq!(read("dot_test"), Incoming::DotTest);
         assert!(sent.is_empty(), "not read: {:?}", sent.keys());
     }
 

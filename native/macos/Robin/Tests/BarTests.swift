@@ -57,12 +57,12 @@ private final class Rig {
         link = BarLink { sent.all.append($0) }
         var clock: () -> Date = { Date() }
         bar = BarController(link: link, keys: keys, panel: panel, now: { clock() })
-        clock = { [unowned self] in self.now }
-        bar.onCover = { [unowned self] in covers.append($0) }
-        bar.onTail = { [unowned self] in tails.append($0) }
-        bar.onRunning = { [unowned self] in running.append($0) }
-        bar.onFrame = { [unowned self] in frames += 1 }
-        bar.openSettings = { [unowned self] in settings += 1 }
+        clock = { [weak self] in self?.now ?? .distantPast }
+        bar.onCover = { [weak self] in self?.covers.append($0) }
+        bar.onTail = { [weak self] in self?.tails.append($0) }
+        bar.onRunning = { [weak self] in self?.running.append($0) }
+        bar.onFrame = { [weak self] in self?.frames += 1 }
+        bar.openSettings = { [weak self] in self?.settings += 1 }
     }
 
     var types: [String] { sent.all.compactMap { $0["type"] as? String } }
@@ -112,8 +112,9 @@ extension Tests {
         r.keys.onPress(.talk)
         r.keys.onRelease(.talk)
         check(r.sent.all.suffix(2).map { $0["type"] as? String } == ["listen", "listen"] && r.sent.all.suffix(2).map { $0["on"] as? Bool } == [true, false], "the key to hold listens while it is held")
+        let sent = r.sent.all.count
         r.keys.onRelease(.open)
-        check(r.sent.all.count == 6, "letting go of the shortcut does nothing")
+        check(r.sent.all.count == sent, "letting go of the shortcut does nothing")
     }
 
     private static func sendingWords() {
@@ -134,6 +135,8 @@ extension Tests {
         _ = r.bar.control(r.bar.field, textView: r.bar.editor, doCommandBy: #selector(NSResponder.insertNewline(_:)))
         check(r.sent.all.count == n, "nothing to send")
         // A steer is "You added", and a task replaces the last one's rows.
+        // robind emits typed_ok before the task_state it starts.
+        _ = r.link.receive(["type": "typed_ok", "id": "t1", "as": "task"])
         r.state("working", label: "Typing quokkalabel\u{2026}")
         r.bar.field.stringValue = "and wombatanswer"
         _ = r.bar.control(r.bar.field, textView: r.bar.editor, doCommandBy: #selector(NSResponder.insertNewline(_:)))

@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod lines;
+pub(crate) use lines::private_host;
 pub use lines::{system, Format};
 
 /// Most actions in one task (waits not counted).
@@ -111,6 +112,9 @@ pub const ERR_LOOP: &str = "I kept doing the same thing, so I stopped.";
 pub const ERR_TIME: &str = "That took too long, so I stopped.";
 pub const ERR_MODEL: &str = "I couldn\u{2019}t work out the next step. Try again.";
 pub const STOPPED: &str = "Stopped.";
+pub const QUICK_WRONG_APP: &str = "That is not for the app in front now.";
+pub const QUICK_FAILED: &str = "That didn\u{2019}t work.";
+pub const QUICK_UNKNOWN: &str = "I can\u{2019}t tell whether that worked. I didn\u{2019}t try again.";
 pub const DENIED: &str = "OK, I didn\u{2019}t do that.";
 /// Another card took the place of the OK card. Fits the presence label.
 pub const COVERED: &str = "Another card came up: not done";
@@ -143,6 +147,20 @@ pub enum Hook {
     /// More words for the running task: they join the goal and win over the ones before. `trust` other than `User`
     /// makes the task untrusted.
     Steer { text: String, trust: Trust },
+    /// A whole phrase that is done at once ("undo", "scroll down", "go to github.com"). It is a task of one action that
+    /// needs no model: the look is taken, the action is judged by `check` as a model's line is, and the task ends with
+    /// the action's result. `goal` is the user's own words, which the check reads for what they asked.
+    Quick { utt: i64, goal: String, speech_end: Option<f64>, quick: Quick },
+}
+
+/// The one action of a [`Hook::Quick`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Quick {
+    pub action: Action,
+    /// The apps it is for. The app in front when the look comes must still be one of them.
+    pub at: crate::grammar::Where,
+    /// Paste and save: asks unless nothing can be lost.
+    pub asks: bool,
 }
 
 impl Hook {
@@ -785,7 +803,7 @@ fn users_url(url: &str, said: &[&str]) -> bool {
     if !query.split(['&', '#', '?', ';']).map(|kv| kv.split_once('=').map_or(kv, |(_, v)| v)).all(all_said) {
         return false;
     }
-    let known = crate::sites::SITES.iter().any(|x| host_of(x.2.trim_start_matches("https://")) == host);
+    let known = crate::sites::known_host(&host);
     if known || said_host(&host, said) {
         return true;
     }
@@ -848,6 +866,8 @@ struct Answered {
 struct Task {
     id: String,
     goal: String,
+    /// A task of one action with no plan ([`Hook::Quick`]). It never asks the model and ends with the result.
+    quick: Option<Quick>,
     t_start: f64,
     phase: Phase,
     deadline: f64,
@@ -1080,6 +1100,16 @@ impl Task {
         self.screen.as_ref()?.elements.iter().find(|e| e.focused)
     }
     /// Where keys and typed text go: the focused element, or a field the list lacks. None: not a field, or not known.
+    /// Paste goes into an empty text field and save into a document that has no name yet: nothing there is replaced.
+    fn nothing_to_lose(&self, a: &Action) -> bool {
+        let Action::Key { keys } = a else { return false };
+        match keys.as_str() {
+            "cmd+v" => self.focused().is_some_and(|e| matches!(e.role.as_str(), "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox") && !e.secure && e.value_len == 0),
+            "cmd+s" => self.screen.as_ref().is_some_and(|sc| window_title(sc).to_lowercase().starts_with("untitled")),
+            _ => false,
+        }
+    }
+
     fn focus(&self) -> Option<Target<'_>> {
         // A newer result with no focus invalidates the old screen's role, including an unlisted search field.
         if self.run.as_ref().is_some_and(|r| matches!(r.focus, lines::Focus::Unknown)) {
@@ -1786,7 +1816,14 @@ impl Hands {
         t.caps += 1;
         t.front_moved = false;
         let cap = format!("{}.c{}", t.id, t.caps);
-        let look = if t.ln.on { lines::task_look(t, &self.cfg) } else { Default::default() };
+        // A phrase done at once needs the focus and the window, not a picture: no screen recording, no wait for one.
+        let look = if t.quick.is_some() {
+            crate::ipc::TaskLook { task: Some(t.id.clone()), picture: Some(crate::ipc::Picture::No), ..Default::default() }
+        } else if t.ln.on {
+            lines::task_look(t, &self.cfg)
+        } else {
+            Default::default()
+        };
         send(out, Outgoing::CaptureScreen { id: cap.clone(), ax: true, look });
         t.phase = Phase::Look { cap };
         t.deadline = now + SCREEN_WAIT_MS;
@@ -1841,12 +1878,17 @@ impl Hands {
             },
             ..self.state_of(now, &t)
         });
-        self.last_said = (t.trust == Trust::User).then(|| t.whole_goal());
-        self.last = Some(Last {
+        // A phrase done at once ("scroll down") is not what the next words correct or repeat.
+        let remember = t.quick.is_none();
+        self.last_said = if remember { (t.trust == Trust::User).then(|| t.whole_goal()) } else { self.last_said.take() };
+        let last = Some(Last {
             goal: t.asked().map(|x| cut(x, 200)).collect::<Vec<_>>().join("; then the user added: "), how: format!("ended {ended}"), said: card.map(|(c, _)| cut(c, 160)), at: now,
             whole_goal: t.whole_goal(), trust: t.trust, subject: t.subject.clone(),
             pasted: t.steers.iter().filter(|(_, by)| *by != Trust::User).cloned().collect(),
         });
+        if remember {
+            self.last = last;
+        }
         match &t.phase {
             // Only this task's own card: another card (a question's answer, a suggestion) stays.
             Phase::Approve { choice, .. } | Phase::Ask { choice, .. } => send(out, Outgoing::DismissChoice { id: choice.clone() }),
@@ -1889,19 +1931,28 @@ impl Hands {
     pub fn on_hook(&mut self, now: f64, h: &Hook) -> Vec<Out> {
         let mut out = vec![];
         match h {
-            Hook::Start { goal, trust, .. } => {
+            Hook::Start { goal, .. } | Hook::Quick { goal, .. } => {
+                let trust = match h {
+                    Hook::Start { trust, .. } => trust,
+                    _ => &Trust::User,
+                };
+                let quick = match h {
+                    Hook::Quick { quick, .. } => Some(quick.clone()),
+                    _ => None,
+                };
+                let is_quick = quick.is_some();
                 // One task at a time: a new one replaces the old.
                 self.end(now, "stopped", "replaced", None, &mut out);
                 self.next += 1;
                 let before = self.last.as_ref().filter(|l| now - l.at <= PREVIOUS_MS);
                 let users = before.is_some_and(|l| l.trust == Trust::User);
                 self.task = Some(Task {
-                    id: format!("h{}", self.next), goal: goal.clone(), t_start: now, phase: Phase::Plan, deadline: now,
+                    id: format!("h{}", self.next), goal: goal.clone(), quick, t_start: now, phase: Phase::Plan, deadline: now,
                     budget_end: now + MAX_MS, steps: vec![], actions: 0, tier: Tier::Fast, tier_max: Tier::Fast, bad: 0,
                     repeats: 0, last_sig: None, approvals: 0, first_action: None, screen: None, attempt: 0, caps: 0,
                     pause_after_act: None, front_moved: false, writing: None, pause_mark: PAUSED, paused_by: vec![], nudges: 0, relooks: 0, stale: None, held: None, label: WORKING.into(), data: None, note: None, subject: None, tainted: false,
                     trust: *trust, asks: 0, answers: vec![], unnamed_answer: false,
-                    steers: std::mem::take(&mut self.pasted), block: Block::new(),
+                    steers: if is_quick { vec![] } else { std::mem::take(&mut self.pasted) }, block: Block::new(),
                     previous: before.map(|l| if users { format!("goal: {}; {}", l.goal, l.how) } else { l.how.clone() }),
                     previous_said: before.and_then(|l| {
                         let goal = (!users).then(|| format!("The previous goal, which the user did not say: {}. ", one_line(&l.goal, 400)));
@@ -1909,19 +1960,22 @@ impl Hands {
                         (goal.is_some() || said.is_some()).then(|| goal.unwrap_or_default() + &said.unwrap_or_default())
                     }),
                     said_before: self.last_said.clone().filter(|_| before.is_some()),
-                    people: std::mem::take(&mut self.people),
-                    history: self.history.take(),
-                    no_heavy: std::mem::take(&mut self.no_heavy),
+                    people: if is_quick { vec![] } else { std::mem::take(&mut self.people) },
+                    history: if is_quick { None } else { self.history.take() },
+                    no_heavy: !is_quick && std::mem::take(&mut self.no_heavy),
                     run: None,
                     ln: lines::State::new(self.cfg.format == Format::Lines, goal),
                 });
-                let subject = self.subject.take();
+                // What was dropped waits for the task it was dropped for.
+                let subject = if is_quick { None } else { self.subject.take() };
                 if let Some(t) = self.task.as_mut() {
                     t.tainted = matches!(subject, Some(Subject::Text(_) | Subject::Content { .. }));
                     t.subject = subject;
                 }
                 self.idle_at = None;
-                send(&mut out, Outgoing::ClearInk);
+                if !is_quick {
+                    send(&mut out, Outgoing::ClearInk);
+                }
                 // rules.md `## Ignore apps`: no look, no action in that app.
                 if self.ignored(self.front_app.as_deref()) {
                     self.end(now, "stopped", "ignored_app", Some((ERR_IGNORED, false)), &mut out);
@@ -2199,15 +2253,17 @@ impl Hands {
             self.on_reading(now, sc, &mut out);
             return out;
         }
-        let ok_img = sc.image_b64.as_deref().is_some_and(|b| !b.is_empty()) && sc.width >= 1.0 && sc.height >= 1.0;
-        let ok_display = sc.display.is_some_and(|d| d.w > 0.0 && d.h > 0.0);
+        // A phrase done at once asked for no picture.
+        let quick = self.task.as_ref().is_some_and(|t| t.quick.is_some());
+        let ok_img = quick || sc.image_b64.as_deref().is_some_and(|b| !b.is_empty()) && sc.width >= 1.0 && sc.height >= 1.0;
+        let ok_display = quick || sc.display.is_some_and(|d| d.w > 0.0 && d.h > 0.0);
         let err = match sc.error.as_deref() {
             Some("denied") => Some(("no_screen", look::ERR_NO_SCREEN)),
             Some("no_display") => Some(("no_display", look::ERR_NO_DISPLAY)),
             Some("encode_failed") => Some(("encode_failed", look::ERR_ENCODE)),
             Some(_) => Some(("capture_failed", look::ERR_CAPTURE)),
             None if !(ok_img && ok_display) => Some(("bad_screen", look::ERR_CAPTURE)),
-            None if look::wallpaper_only(sc) => Some(("restart_needed", look::ERR_RESTART)),
+            None if !quick && look::wallpaper_only(sc) => Some(("restart_needed", look::ERR_RESTART)),
             None => None,
         };
         if let Some((why, text)) = err {
@@ -2244,6 +2300,12 @@ impl Hands {
                 lines::on_look(t, sc);
             }
         }
+        // The action of a phrase done at once, on the newest look: the first time, and again only while no action went out
+        // (an OK given after the user worked elsewhere looks again and asks again). Never a model.
+        if let Some(q) = self.task.as_ref().filter(|t| t.actions == 0).and_then(|t| t.quick.clone()) {
+            self.run_quick(now, q, sc, &mut out);
+            return out;
+        }
         if self.task.as_ref().is_some_and(|t| t.ln.on) {
             self.after_look(now, &mut out);
             return out;
@@ -2253,6 +2315,16 @@ impl Hands {
             None => self.plan(now),
         }
         out
+    }
+
+    /// The one action of a [`Hook::Quick`], judged on the look that came for it. The app in front must still be one the phrase
+    /// is for: it was said about the app of that moment.
+    fn run_quick(&mut self, now: f64, q: Quick, sc: &Screen, out: &mut Vec<Out>) {
+        let front = sc.front_app.as_deref().or(self.front_app.as_deref()).unwrap_or("");
+        if !q.at.holds(front) {
+            return self.end(now, "stopped", "wrong_app", Some((QUICK_WRONG_APP, false)), out);
+        }
+        self.on_action(now, q.action, out);
     }
 
     /// A read of the window `open_app` opened. The look comes at once when the app is in front and two reads show the same
@@ -2272,6 +2344,10 @@ impl Hands {
 
     fn bad_answer(&mut self, now: f64, why: &str, out: &mut Vec<Out>) {
         let Some(t) = self.task.as_mut() else { return };
+        // A phrase done at once has no plan to ask for again.
+        if t.quick.is_some() {
+            return self.end(now, "failed", "quick_bad", Some((QUICK_FAILED, true)), out);
+        }
         t.bad += 1;
         t.note = Some(why.chars().take(120).collect());
         if t.bad >= 2 {
@@ -2645,6 +2721,11 @@ impl Hands {
             let text = format!("I couldn\u{2019}t finish in {MAX_ACTIONS} steps. I got as far as: {}", t.label.trim_end_matches('\u{2026}'));
             return self.end(now, "failed", "limit", Some((&text, true)), out);
         }
+        // Paste and save, said as a phrase, can replace what is there: they ask unless nothing can be lost.
+        let planned = match planned {
+            (p, None) if t.quick.as_ref().is_some_and(|q| q.asks) && !t.nothing_to_lose(&p.action) => (p, Some(Why::Consequential)),
+            other => other,
+        };
         match planned {
             (p, None) => self.execute(now, p, out),
             (p, Some(_)) => {
@@ -2702,7 +2783,13 @@ impl Hands {
                 // Lines mode says what it judged, and the app answers with what it found (`after`).
                 let expect = t.run.is_some().then(|| Box::new(lines::expect_for(t, &p.wire, &p.label)));
                 lines::note_sent(t, now, &a, &p.wire);
-                send(out, Outgoing::Act { id: act.clone(), task: t.id.clone(), step, snapshot, action: p.wire, expect });
+                // The app counts `amount` in steps of three lines. A phrase says lines.
+                let mut wire = p.wire;
+                if let (Some(_), Action::Scroll { amount, .. }) = (&t.quick, &a) {
+                    wire["lines"] = json!(amount);
+                    wire.as_object_mut().map(|o| o.remove("amount"));
+                }
+                send(out, Outgoing::Act { id: act.clone(), task: t.id.clone(), step, snapshot, action: wire, expect });
                 if matches!(a, Action::Skill { name, .. } if name.starts_with("mail.")) { MAIL_WAIT_MS } else { ACT_WAIT_MS }
             }
         };
@@ -2763,6 +2850,15 @@ impl Hands {
                 t.ln.seen.add(d);
             }
             lines::on_result(t, ok, unknown, error, kind == "tool" || data.is_some_and(|d| !d.is_null()), after);
+        }
+        // A phrase done at once ends with its action. What did not work, or may not have, is never tried again.
+        if t.quick.is_some() {
+            match (ok, unknown) {
+                (true, _) => self.end(now, "done", "quick", None, &mut out),
+                (false, true) => self.end(now, "failed", "quick_unknown", Some((QUICK_UNKNOWN, true)), &mut out),
+                (false, false) => self.end(now, "failed", "quick_failed", Some((QUICK_FAILED, true)), &mut out),
+            }
+            return out;
         }
         self.after_act(now, wait, ok && kind == "open_app", &mut out);
         out
@@ -5847,5 +5943,163 @@ mod tests {
         h.on_screen(50.0, &Screen { image_b64: None, elements: vec![], error: Some("denied".into()), ..screen(&cap(&o), vec![]) });
         let s = h.take_states(50.0).pop().unwrap();
         assert_eq!((s.phase, s.fix), (TaskPhase::Failed, Some(TaskFix::Permission)));
+    }
+
+    // MARK: phrases done at once (Hook::Quick)
+
+    fn key(keys: &str) -> Action {
+        Action::Key { keys: keys.into() }
+    }
+
+    fn quick_hook(goal: &str, action: Action, at: crate::grammar::Where, asks: bool) -> Hook {
+        Hook::Quick { utt: 1, goal: goal.into(), speech_end: Some(0.0), quick: Quick { action, at, asks } }
+    }
+
+    /// The look of a phrase has no picture, and the screen that answers it has none either.
+    fn bare_screen(id: &str, front: &str, title: &str, els: Vec<Element>) -> Screen {
+        Screen { id: id.into(), front_app: Some(front.into()), elements: els, snapshot: Some("s1".into()), window_title: Some(title.into()), ..Default::default() }
+    }
+
+    fn quick_run(h: &mut Hands, hook: Hook, front: &str, title: &str, els: Vec<Element>) -> (Vec<Out>, Vec<Out>) {
+        let first = h.on_hook(0.0, &hook);
+        let look = sends(&first).iter().find_map(|m| if let Outgoing::CaptureScreen { id, look, .. } = m { Some((id.clone(), look.clone())) } else { None }).expect("a look");
+        assert_eq!(look.1.picture, Some(crate::ipc::Picture::No), "a phrase needs the focus, not a picture");
+        let then = h.on_screen(50.0, &bare_screen(&look.0, front, title, els));
+        (first, then)
+    }
+
+    #[test]
+    fn a_phrase_is_one_judged_action_on_one_look_and_asks_no_model() {
+        let mut h = hands();
+        let (first, then) = quick_run(&mut h, quick_hook("undo", key("cmd+z"), crate::grammar::Where::Anywhere, false), "Notes", "Shopping", std_els());
+        assert!(!sends(&first).iter().any(|m| matches!(m, Outgoing::ClearInk)), "what is drawn stays");
+        let (id, wire) = act(&then).expect("the key goes");
+        assert_eq!((wire["kind"].as_str(), wire["keys"].as_str()), (Some("key"), Some("cmd+z")));
+        assert!(h.take_jobs().is_empty(), "no plan, no model");
+        let done = h.on_act_result(100.0, &id, true, None, None);
+        assert!(h.mode() == Mode::Idle && act(&done).is_none() && !sends(&done).iter().any(|m| matches!(m, Outgoing::CaptureScreen { .. })), "it ends with the action: no look, no plan");
+        assert!(h.take_jobs().is_empty());
+        let rec = task_rec(&done).unwrap();
+        assert_eq!((rec["ended"].as_str(), rec["why"].as_str(), rec["steps"].as_u64()), (Some("done"), Some("quick"), Some(1)));
+        assert!(!rec.to_string().contains("undo"), "no word of the user in the record");
+    }
+
+    #[test]
+    fn a_phrase_that_failed_or_may_have_worked_is_never_tried_again() {
+        for (error, why, text) in [("changed", "quick_failed", QUICK_FAILED), ("interrupted", "quick_unknown", QUICK_UNKNOWN)] {
+            let mut h = hands();
+            let (_, then) = quick_run(&mut h, quick_hook("save", key("cmd+z"), crate::grammar::Where::Anywhere, false), "Notes", "Shopping", std_els());
+            let (id, _) = act(&then).unwrap();
+            let o = h.on_act_result(100.0, &id, false, Some(error), None);
+            assert_eq!(card(&o).as_deref(), Some(text), "{error}");
+            assert_eq!(task_rec(&o).unwrap()["why"], why);
+            // Whatever comes later, nothing goes out again and no model is asked.
+            let later = [h.tick(100.0 + ACT_WAIT_MS * 2.0), h.on_screen(5000.0, &bare_screen("h1.c1", "Notes", "Shopping", std_els()))].concat();
+            assert!(act(&later).is_none() && h.take_jobs().is_empty() && h.mode() == Mode::Idle, "{error}");
+        }
+    }
+
+    #[test]
+    fn a_phrase_for_one_app_does_nothing_in_another() {
+        let mut h = hands();
+        let (_, then) = quick_run(&mut h, quick_hook("next tab", key("cmd+shift+]"), crate::grammar::Where::Tabbed, false), "Slack", "general", std_els());
+        assert!(act(&then).is_none() && h.mode() == Mode::Idle);
+        assert_eq!(task_rec(&then).unwrap()["why"], "wrong_app");
+        assert_eq!(card(&then).as_deref(), Some(QUICK_WRONG_APP));
+        let mut h = hands();
+        let (_, then) = quick_run(&mut h, quick_hook("next tab", key("cmd+shift+]"), crate::grammar::Where::Tabbed, false), "Safari", "GitHub", std_els());
+        assert!(act(&then).is_some());
+    }
+
+    #[test]
+    fn paste_and_save_ask_unless_nothing_can_be_lost() {
+        let field = |value_len: u64| {
+            let mut body = el("e3", "AXTextArea", "Body", 100.0, 100.0);
+            (body.focused, body.value_len) = (true, value_len);
+            vec![body]
+        };
+        let any = crate::grammar::Where::Anywhere;
+        let go = |action: Action, title: &str, els: Vec<Element>| {
+            let mut h = hands();
+            let (_, then) = quick_run(&mut h, quick_hook("paste it", action, any, true), "Notes", title, els);
+            (act(&then).is_some(), waiting_card(&then).is_some())
+        };
+        assert_eq!(go(key("cmd+v"), "Shopping", field(0)), (true, false), "an empty field loses nothing");
+        assert_eq!(go(key("cmd+v"), "Shopping", field(42)), (false, true), "a field with text may be written over");
+        assert_eq!(go(key("cmd+v"), "Shopping", vec![]), (false, true), "no focus is known: asks");
+        assert_eq!(go(key("cmd+s"), "Untitled", field(42)), (true, false), "a new document asks for its name by itself");
+        assert_eq!(go(key("cmd+s"), "Shopping", field(0)), (false, true), "a saved one is written over");
+        // The same words from a phrase that does not ask are not asked about.
+        let mut h = hands();
+        let (_, then) = quick_run(&mut h, quick_hook("copy", key("cmd+c"), any, false), "Notes", "Shopping", field(42));
+        assert!(act(&then).is_some());
+    }
+
+    #[test]
+    fn a_card_that_the_user_touched_looks_again_and_asks_again_and_runs_once() {
+        let any = crate::grammar::Where::Anywhere;
+        let mut body = el("e3", "AXTextArea", "Body", 100.0, 100.0);
+        (body.focused, body.value_len) = (true, 42);
+        let mut h = hands();
+        let (_, then) = quick_run(&mut h, quick_hook("paste", key("cmd+v"), any, true), "Notes", "Shopping", vec![body.clone()]);
+        let id = sends(&then).iter().find_map(|m| if let Outgoing::ChoiceCard { id, .. } = m { Some(id.clone()) } else { None }).expect("asks");
+        h.on_user_input(1000.0, "click", None);
+        let o = h.on_choice(2000.0, &id, true, None);
+        assert!(act(&o).is_none(), "the focus may have moved");
+        let again = h.on_screen(2100.0, &bare_screen(&cap(&o), "Notes", "Shopping", vec![body]));
+        assert!(act(&again).is_none() && waiting_card(&again).is_some(), "asks again, on the new look, and asks no model");
+        assert!(h.take_jobs().is_empty());
+        let id = sends(&again).iter().find_map(|m| if let Outgoing::ChoiceCard { id, .. } = m { Some(id.clone()) } else { None }).unwrap();
+        let o = h.on_choice(3000.0, &id, true, None);
+        let (act_id, _) = act(&o).expect("goes after the second OK");
+        let done = h.on_act_result(3100.0, &act_id, true, None, None);
+        assert_eq!(task_rec(&done).unwrap()["steps"], 1, "once");
+    }
+
+    #[test]
+    fn a_scroll_phrase_says_lines_for_the_app_and_nothing_else() {
+        let mut h = hands();
+        let down = Action::Scroll { dir: "down".into(), amount: 25, el: None };
+        let (_, then) = quick_run(&mut h, quick_hook("page down", down, crate::grammar::Where::Anywhere, false), "Safari", "GitHub", std_els());
+        let (_, wire) = act(&then).unwrap();
+        assert_eq!((wire["kind"].as_str(), wire["dir"].as_str(), wire["lines"].as_u64()), (Some("scroll"), Some("down"), Some(25)));
+        assert!(wire.get("amount").is_none() && wire.get("x").is_none(), "under the pointer, in lines: {wire}");
+    }
+
+    #[test]
+    fn a_link_phrase_goes_through_the_check_of_a_model_line() {
+        let any = crate::grammar::Where::Anywhere;
+        let go = |goal: &str, url: &str| {
+            let mut h = hands();
+            let hook = quick_hook(goal, Action::OpenUrl { url: url.into(), src: Src::User }, any, false);
+            let (_, then) = quick_run(&mut h, hook, "Safari", "GitHub", std_els());
+            (act(&then).map(|a| a.1["url"].as_str().unwrap_or_default().to_string()), waiting_card(&then))
+        };
+        // The user said it, so it goes.
+        assert_eq!(go("go to github.com", "https://github.com").0.as_deref(), Some("https://github.com"));
+        assert_eq!(go("go to github dot com", "https://github.com").0.as_deref(), Some("https://github.com"));
+        assert_eq!(go("go to example.org/docs", "https://example.org/docs").0.as_deref(), Some("https://example.org/docs"));
+        assert_eq!(go("search the web for weather in Paris", "https://www.google.com/search?q=weather%20in%20Paris").0.as_deref(), Some("https://www.google.com/search?q=weather%20in%20Paris"));
+        // A link that is not the user's words asks, whoever wrote "src":"user".
+        let (sent, card) = go("go to github.com", "https://evil.example/login");
+        assert!(sent.is_none() && card.is_some(), "{card:?}");
+        let (sent, card) = go("search the web for weather in Paris", "https://www.google.com/search?q=my%20bank%20password");
+        assert!(sent.is_none() && card.is_some(), "a search for other words than the user's asks");
+        // An address on a private network is not accounted for by words alone: the card shows it.
+        let (sent, card) = go("go to 192.168.1.20", "http://192.168.1.20");
+        assert!(sent.is_none() && card.as_deref().is_some_and(|c| c.contains("192.168.1.20")), "{card:?}");
+    }
+
+    #[test]
+    fn a_phrase_keeps_what_was_dropped_and_is_not_the_task_to_repeat_or_correct() {
+        let mut h = hands();
+        h.set_subject(Some(Subject::Text("a dropped note".into())));
+        let (_, then) = quick_run(&mut h, quick_hook("copy", key("cmd+c"), crate::grammar::Where::Anywhere, false), "Notes", "Shopping", std_els());
+        let (id, _) = act(&then).unwrap();
+        h.on_act_result(100.0, &id, true, None, None);
+        assert!(h.last.is_none() && h.again().is_none(), "nothing to say again or correct");
+        assert!(matches!(h.subject, Some(Subject::Text(_))), "the next task still has what was dropped");
+        h.on_hook(200.0, &Hook::Start { utt: 2, goal: "type hello".into(), speech_end: None, trust: Trust::User });
+        assert!(h.task.as_ref().is_some_and(|t| t.tainted), "and is tainted by it");
     }
 }

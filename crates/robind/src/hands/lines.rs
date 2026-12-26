@@ -691,7 +691,7 @@ struct Extra {
     keyboard: bool,
 }
 
-fn private_host(host: &str) -> bool {
+pub(crate) fn private_host(host: &str) -> bool {
     let h = host.to_lowercase();
     if h == "localhost" || h == "::1" || h == "[::1]" || h.ends_with(".local") {
         return true;

@@ -271,6 +271,7 @@ fn a_phrase_that_robin_does_at_once_runs_as_shipped_with_no_model_and_the_check_
         let turns = of(&r, "turn");
         assert_eq!(turns.len(), 3, "{format}");
         assert_eq!(turns.iter().map(|t| t["via"].as_str().unwrap()).collect::<Vec<_>>(), ["quick", "direct", "quick"], "{format}");
+        assert_eq!(turns.iter().map(|t| t["goal"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2, 3], "{format}");
         for t in &turns {
             assert_eq!((&t["path"], &t["correct"], &t["commands"], &t["commands_ok"], &t["dropped"], &t["format"]), (&json!("instant"), &json!(true), &json!(1), &json!(1), &json!(0), &json!(format)), "{t}");
             assert!(t.get("session").is_none() && t.get("input_tokens").is_none(), "no model took a part: {t}");
@@ -310,9 +311,13 @@ fn the_phrases_of_c7_are_heard_with_the_app_in_front_and_say_what_was_dispatched
     assert_eq!(phrases.len(), 200);
     assert!(phrases.iter().all(|p| p["did"].is_string() && p["quick"].is_boolean() && p["missed"].is_boolean() && p["dispatch_ms"].is_number()));
     assert!(phrases.iter().any(|p| p["quick"] == true && p["did"] == "key"), "Safari's tab keys go as quick actions");
+    assert!(phrases.iter().all(|p| p["path"] == if p["did"] == "none" { "model" } else { "instant" }), "a phrase is answered at once or left to the model");
+    assert_eq!(phrases.iter().map(|p| p["goal"].as_u64().unwrap()).collect::<Vec<_>>(), (1..=200).collect::<Vec<u64>>());
     let s = of(&r, "summary")[0];
     assert_eq!(s["n"], 200);
     assert!(s["missed"].is_number() && s["quick"].is_number() && s["wrong"].is_number(), "{s}");
+    let t = &s["dispatch_ms"];
+    assert!(t["n"].as_u64().unwrap() > 0 && t["p50"].is_number() && t["p95"].as_f64() >= t["p50"].as_f64(), "{s}");
 }
 
 // MARK: hands-eval look and plan

@@ -1231,6 +1231,12 @@ pub struct QuickRun {
 /// phrase is for ends the task, an action that needs the user's OK stops at the card, and what the app refuses is not tried
 /// again. Nothing here starts a model.
 pub fn run_quick(case: &Case, goal: usize, hook: &Hook) -> Result<QuickRun, String> {
+    run_quick_with(case, goal, hook, &mut |_| {})
+}
+
+/// [`run_quick`], with `before_act` done to the made-up app between the look and the command: what the user does elsewhere in
+/// that moment.
+fn run_quick_with(case: &Case, goal: usize, hook: &Hook, before_act: &mut dyn FnMut(&mut World)) -> Result<QuickRun, String> {
     let (mut w, mut h) = (World::new(case.clone(), goal), Hands::new(case.app_index()));
     let mut run = QuickRun::default();
     let mut clock = 1000.0;
@@ -1264,6 +1270,7 @@ pub fn run_quick(case: &Case, goal: usize, hook: &Hook) -> Result<QuickRun, Stri
             }
             Out::Send(Outgoing::Act { id, action, expect, .. }) => {
                 run.first_command_ms.get_or_insert(run.hands_ms);
+                before_act(&mut w);
                 let (d, after) = w.act_with(&action, expect.as_deref());
                 run.commands += 1;
                 match d {
@@ -1271,10 +1278,9 @@ pub fn run_quick(case: &Case, goal: usize, hook: &Hook) -> Result<QuickRun, Stri
                     Did::Wrong => run.wrong += 1,
                     Did::Refused(_) => run.dropped += 1,
                 }
-                // The words of the app for each way a command can be refused (docs/PROTOCOL.md, `act_result`).
+                // A key, a scroll and a link name no element: the app refuses them only when the window is another one
+                // (docs/PROTOCOL.md, `act_result`).
                 let error = match d {
-                    Did::Refused("off") => Some("disabled"),
-                    Did::Refused("no_field") => Some("not a text field"),
                     Did::Refused("changed") => Some("changed"),
                     Did::Refused(_) => Some("element is gone"),
                     _ => None,
@@ -1515,9 +1521,11 @@ mod tests {
         let site = heard("com.apple.Safari", "open github", "url:github.com");
         assert_eq!((site.correct, site.kind), (true, "url"));
         assert!(!heard("com.apple.Safari", "open github", "app:Github").correct);
-        // "More" and "page down" have no scroll behind them: the engine starts with none.
+        // A page command supplies its own direction. "More" depends on an earlier scroll.
         let page = heard("com.apple.Safari", "page down", "scroll:down");
-        assert_eq!((page.instant, page.missed), (false, true), "no earlier scroll is made up");
+        assert_eq!((page.instant, page.correct, page.missed), (true, true, false));
+        let more = heard("com.apple.Safari", "more", "scroll:down");
+        assert_eq!((more.instant, more.missed), (false, true), "no earlier scroll is made up");
     }
 
     #[test]
@@ -1530,6 +1538,19 @@ mod tests {
         assert!(all.iter().all(|h| !(h.missed && h.instant)));
         // A phrase that is dispatched says what it was, and one that is not says none.
         assert!(all.iter().all(|h| (h.kind == "none") == !h.instant));
+    }
+
+    #[test]
+    fn what_is_dispatched_by_an_action_the_file_does_not_know_is_named_other_and_is_never_right() {
+        let restart = Out::Send(Outgoing::Action { id: "a1".into(), action: Do::RestartApp });
+        let click = Out::Hands(Hook::Quick {
+            utt: 0, goal: String::new(), speech_end: None,
+            quick: crate::hands::Quick { action: Action::Click { x: 1.0, y: 1.0, el: None }, at: crate::grammar::Where::Anywhere, asks: false },
+        });
+        let seen: Vec<(bool, String)> = dispatched(&[restart, click], &[]).into_iter().map(|d| (d.quick, d.effect)).collect();
+        assert_eq!(seen, [(false, "restart".to_string()), (true, "other:click".to_string())]);
+        assert_eq!((kind_of("restart"), kind_of("other:click"), kind_of("key:cmd+t")), ("other", "other", "key"));
+        assert!(!same("restart", "model") && !same("other:click", "key:cmd+t"));
     }
 
     fn notes_case(goal: &str, elements: &str, asks: &str) -> Case {
@@ -1566,6 +1587,23 @@ mod tests {
         let wrong = run_quick(&case("c1"), 1, &hook).unwrap();
         assert_eq!((wrong.commands, wrong.right, wrong.wrong), (1, 0, 1));
         assert_eq!(wrong.end, Some(("done", false)), "it ended, but not where the goal needs");
+    }
+
+    #[test]
+    fn a_quick_action_for_a_window_that_changed_before_the_command_is_refused_and_not_tried_again() {
+        let c = Case::parse(
+            r#"{"case":"X","single":true,"app":"Safari","bundle":"com.apple.Safari","display":[1440,900],"menu":[],"apps":["Safari","Notes"],"goals":[{"say":"open a new tab"}],"start":"s",
+            "screens":{"s":{"title":"Start","elements":[],"rules":[{"key":"cmd+t","to":"s"}],"end":true},"t":{"app":"Notes","bundle":"com.apple.Notes","title":"Other","elements":[]}}}"#,
+        )
+        .unwrap();
+        let (f, _) = first(&c, "open a new tab").unwrap();
+        let First::Quick(hook) = f else { panic!("not a quick action: {f:?}") };
+        // The window is the same: the key goes.
+        assert_eq!(run_quick(&c, 1, &hook).unwrap().end, Some(("done", true)));
+        // The user went to another app after the look: the app refuses, nothing else is pressed and no model is asked.
+        let run = run_quick_with(&c, 1, &hook, &mut |w| w.show("t")).unwrap();
+        assert_eq!((run.commands, run.right, run.wrong, run.dropped, run.jobs), (1, 0, 0, 1, 0), "{run:?}");
+        assert_eq!((run.end, run.why.as_deref()), (Some(("failed", false)), Some("quick_failed")));
     }
 
     #[test]

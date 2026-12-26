@@ -1,0 +1,24 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- hands::lines::tests
+# defect: crates/robind/src/hands/lines.rs:962 edit: a goal Robin read is handed on
+# exit: 101
+# digest: e6b8289edc14a93e
+FAIL  lines-commands. a planted defect made the check fail at crates/robind/src/hands/lines.rs:962: edit: a goal Robin read is handed on (exit 101)
+running 62 tests
+hands::lines::tests::a_goal_robin_read_is_never_handed_on_and_a_task_that_read_the_screen_asks_first --- FAILED
+.............................................................
+failures:
+
+---- hands::lines::tests::a_goal_robin_read_is_never_handed_on_and_a_task_that_read_the_screen_asks_first stdout ----
+
+thread 'hands::lines::tests::a_goal_robin_read_is_never_handed_on_and_a_task_that_read_the_screen_asks_first' (139559951) panicked at crates/robind/src/hands/lines.rs:3362:9:
+a request Robin read must never offer a handoff: [Send(Presence { state: Acting, label: Some("Waiting for your OK") }), Send(ChoiceCard { id: "c1", text: "Hand this task over to your dot. What you asked for goes with it. Click “Hand over” or say “yes”.", yes: "Hand over", no: "Cancel", ttl_ms: 60000, options: [], click_only: false })]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hands::lines::tests::a_goal_robin_read_is_never_handed_on_and_a_task_that_read_the_screen_asks_first
+
+test result: FAILED. 61 passed; 1 failed; 0 ignored; 0 measured; 1424 filtered out; finished in 0.25s
+
+error: test failed, to rerun pass `-p robind --lib`

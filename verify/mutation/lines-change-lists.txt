@@ -1,0 +1,17 @@
+$ CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- listing::tests hands::lines::tests::l1_ hands::lines::tests::a_gone_id hands::lines::tests::a_window_that_is hands::lines::tests::a_password_field hands::lines::tests::each_message hands::lines::tests::the_kept_conversation hands::lines::tests::a_later_message
+mutate lines-change-lists
+files crates/robind/src/listing.rs
+planted 2 edits from the list you wrote.
+killed    2. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     2 of 2 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    crates/robind/src/listing.rs:210  edit: Include the raw field value in a change list even when the field is private.. exit 101
+  killed    crates/robind/src/listing.rs:188  edit: a list that mostly changed is still sent as changes. exit 101

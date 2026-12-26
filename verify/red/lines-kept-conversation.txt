@@ -1,0 +1,57 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- hands::worker::tests hands::lines::tests::each_message hands::lines::tests::the_kept_conversation
+# defect: crates/robind/src/hands/worker.rs:152 edit: a conversation that did not hear the message before takes changes to a list it never saw
+# exit: 101
+# digest: 17fb519cc86ff9b1
+FAIL  lines-kept-conversation. a planted defect made the check fail at crates/robind/src/hands/worker.rs:152: edit: a conversation that did not hear the message before takes changes to a list it never saw (exit 101)
+warning: variable does not need to be mutable
+    --> crates/robind/src/hands/lines.rs:2776:13
+     |
+2776 |         let mut sc = |id: &str| {
+     |             ----^^
+     |             |
+     |             help: remove this `mut`
+     |
+     = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `after`
+   --> crates/robind/src/hands/worker.rs:150:66
+    |
+150 |     fn take(&self, id: &str, tier: Tier, key: &(String, String), after: Option<u32>) -> Option<Kept> {
+    |                                                                  ^^^^^ help: if this is intentional, prefix it with an underscore: `_after`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `started` is never read
+   --> crates/robind/src/hands/lines.rs:381:5
+    |
+361 | pub(super) struct Run {
+    |                   --- field in this struct
+...
+381 |     started: f64,
+    |     ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+
+running 8 tests
+....... 7/8
+hands::worker::tests::changes_go_only_to_a_conversation_that_heard_the_message_before --- FAILED
+
+failures:
+
+---- hands::worker::tests::changes_go_only_to_a_conversation_that_heard_the_message_before stdout ----
+
+thread 'hands::worker::tests::changes_go_only_to_a_conversation_that_heard_the_message_before' (135923782) panicked at crates/robind/src/hands/worker.rs:470:17:
+assertion `left == right` failed
+  left: (1, Some("turn:changes"))
+ right: (2, Some("turn:whole"))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hands::worker::tests::changes_go_only_to_a_conversation_that_heard_the_message_before
+
+test result: FAILED. 7 passed; 1 failed; 0 ignored; 0 measured; 1361 filtered out; finished in 0.03s
+
+error: test failed, to rerun pass `-p robind --lib`

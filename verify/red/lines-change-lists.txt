@@ -1,0 +1,35 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- listing::tests hands::lines::tests::l1_ hands::lines::tests::a_gone_id hands::lines::tests::a_window_that_is hands::lines::tests::a_password_field hands::lines::tests::each_message hands::lines::tests::the_kept_conversation hands::lines::tests::a_later_message
+# defect: crates/robind/src/listing.rs:210 edit: Include the raw field value in a change list even when the field is private.
+# exit: 101
+# digest: c0030b54a1f61394
+FAIL  lines-change-lists. a planted defect made the check fail at crates/robind/src/listing.rs:210: edit: Include the raw field value in a change list even when the field is private. (exit 101)
+running 21 tests
+......... 9/21
+hands::lines::tests::l1_a_kept_conversation_hears_what_changed_and_a_new_one_hears_the_whole_list --- FAILED
+...... 16/21
+listing::tests::a_password_field_is_in_no_change_list_with_its_value_its_emptiness_or_its_length --- FAILED
+....
+failures:
+
+---- hands::lines::tests::l1_a_kept_conversation_hears_what_changed_and_a_new_one_hears_the_whole_list stdout ----
+
+thread 'hands::lines::tests::l1_a_kept_conversation_hears_what_changed_and_a_new_one_hears_the_whole_list' (139580268) panicked at crates/robind/src/hands/lines.rs:3118:9:
+a password's value is in no list
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- listing::tests::a_password_field_is_in_no_change_list_with_its_value_its_emptiness_or_its_length stdout ----
+
+thread 'listing::tests::a_password_field_is_in_no_change_list_with_its_value_its_emptiness_or_its_length' (139580343) panicked at crates/robind/src/listing.rs:440:9:
+assertion `left == right` failed: a new value of a password field is no change
+  left: "~ e8 password field \"Password\"hunter2hunter2\n"
+ right: "nothing in the list changed\n"
+
+
+failures:
+    hands::lines::tests::l1_a_kept_conversation_hears_what_changed_and_a_new_one_hears_the_whole_list
+    listing::tests::a_password_field_is_in_no_change_list_with_its_value_its_emptiness_or_its_length
+
+test result: FAILED. 19 passed; 2 failed; 0 ignored; 0 measured; 1465 filtered out; finished in 0.20s
+
+error: test failed, to rerun pass `-p robind --lib`

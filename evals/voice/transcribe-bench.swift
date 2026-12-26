@@ -1,0 +1,33 @@
+import AVFoundation
+import Foundation
+import Speech
+
+/// `--transcribe-bench <clipdir> --locale en-IN`: the offline voice bench, see bench.swift and README.md.
+/// The recogniser is configured as in Robin's Ears.swift (`prepareAnalyzer`): DictationTranscriber with
+/// `progressiveShortDictation` and `audioTimeRange`. No vocabulary or other context is given, and a fresh analyzer
+/// reads each clip. A model that is not on this Mac is refused before any clip, never fetched.
+@main
+enum TranscribeBench {
+    static func main() async {
+        let speech = Bench.Speech(
+            installed: { await DictationTranscriber.installedLocales.map { $0.identifier(.bcp47) } },
+            transcribe: { url, locale in
+                var preset = DictationTranscriber.Preset.progressiveShortDictation
+                preset.attributeOptions.insert(.audioTimeRange)
+                let transcriber = DictationTranscriber(locale: locale, preset: preset)
+                let file = try AVAudioFile(forReading: url)
+                let analyzer = SpeechAnalyzer(modules: [transcriber], options: .init(priority: .high, modelRetention: .processLifetime))
+                // Each final result is one stretch of the clip, so the final texts together are the clip once.
+                let finals = Task { () -> [String] in
+                    var texts: [String] = []
+                    for try await r in transcriber.results where r.isFinal { texts.append(String(r.text.characters)) }
+                    return texts
+                }
+                do { try await analyzer.start(inputAudioFile: file, finishAfterFile: true) } catch { finals.cancel(); throw error }
+                return try await finals.value.joined(separator: " ")
+            })
+        let (code, text) = await Bench.run(Array(CommandLine.arguments.dropFirst()), speech: speech)
+        (code == 0 ? FileHandle.standardOutput : FileHandle.standardError).write(Data((text + "\n").utf8))
+        exit(code)
+    }
+}

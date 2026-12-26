@@ -35,7 +35,9 @@ final class PresenceMark {
                 panel.alphaValue = 0
                 shown = false
             } else if state != "idle" || ambientRest {
-                apply(state: state, label: nil)
+                // Heard and error keep their words only in the label that apply gets: hand them back, or the bar's
+                // closing would erase them. Listening, acting, drawing and drop rebuild or keep theirs.
+                apply(state: state, label: state == "heard" || state == "error" ? currentLabel : nil)
             }
         }
     }
@@ -70,9 +72,15 @@ final class PresenceMark {
     private var heardGen = 0
     private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
-    init() {
-        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 30, height: 30),
-                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    /// Where the pointer is, to pick the display the mark appears on.
+    private let pointer: () -> NSPoint
+
+    /// `panel`, `pointer` and `watchDrags` are for tests: a panel that is never ordered onto a screen, a pointer that is
+    /// somewhere set, and no global mouse monitor. The app calls `PresenceMark()`.
+    init(panel given: NSPanel? = nil, pointer: @escaping () -> NSPoint = { NSEvent.mouseLocation }, watchDrags: Bool = true) {
+        self.pointer = pointer
+        self.panel = given ?? NSPanel(contentRect: NSRect(x: 0, y: 0, width: 30, height: 30),
+                                      styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.level = .statusBar
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
         panel.ignoresMouseEvents = true
@@ -132,7 +140,7 @@ final class PresenceMark {
         effect.addSubview(content)
         effect.addSubview(border)
         panel.contentView = effect
-        setUpDrops()
+        setUpDrops(monitor: watchDrags)
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -147,11 +155,12 @@ final class PresenceMark {
     /// The mark ignores the mouse, and is hidden while idle, so it cannot receive a drop by itself. A global monitor
     /// (mouse events need no permission) notices a drag of files or text that starts in another app. While one is under
     /// way the mark shows "Drop here" and takes mouse events, and it goes back to click-through when the drag ends.
-    private func setUpDrops() {
+    private func setUpDrops(monitor: Bool) {
         effect.registerForDraggedTypes([.fileURL, .URL, .string])
         effect.onEnter = { [weak self] in self?.border.layer?.borderColor = NSColor.white.withAlphaComponent(0.65).cgColor }
         effect.onExit = { [weak self] in self?.border.layer?.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor }
         effect.onDrop = { [weak self] pb in self?.accept(pb) ?? false }
+        guard monitor else { return }
         dragMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] e in
             let t = e.type
             MainActor.assumeIsolated { self?.mouse(t) }
@@ -399,7 +408,7 @@ final class PresenceMark {
         screen = attached
         lastWidth = width
         if !shown || pickScreen || screen == nil {
-            let mouse = NSEvent.mouseLocation
+            let mouse = pointer()
             screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
         }
         // Another display: appear there, do not fly across.

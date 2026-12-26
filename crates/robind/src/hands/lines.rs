@@ -712,7 +712,7 @@ struct Extra {
     keyboard: bool,
 }
 
-fn private_host(authority: &str) -> bool {
+pub(crate) fn private_host(authority: &str) -> bool {
     let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
         let Some((address, tail)) = v6.split_once(']') else { return false };
         if !tail.is_empty() && !tail.starts_with(':') { return false; }

@@ -18,6 +18,9 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
     private var given: AVSpeechUtterance?
     /// What the user closed: never said, also when its `speak` comes later.
     private var closed: Set<String> = []
+    /// Answers closed whole: what robind says of them later still (`an.l7.2`, the rest of an answer whose first sentence
+    /// went ahead) is never said either.
+    private var closedAnswers: Set<String> = []
 
     /// `synth`: the tests bring one that makes no sound.
     init(daemon: Daemon, silent: Bool, synth: AVSpeechSynthesizer = AVSpeechSynthesizer()) {
@@ -49,7 +52,7 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     func speak(id: String, text: String) {
-        if closed.contains(id) { log("speak \(id) dropped (closed by the user)"); return reply(id, false) }
+        if closed.contains(id) || closedAnswers.contains(where: { id.hasPrefix($0) }) { log("speak \(id) dropped (closed by the user)"); return reply(id, false) }
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if silent || t.isEmpty { log("speak \(id) skipped"); return reply(id, true) }
         log("speak \(id) chars=\(t.count)")
@@ -77,6 +80,10 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
     func close(answer id: String) {
         close("an.\(id)")
         close("jb.\(id)")
+        // The first sentence of an answer is `an.<id>`. The rest comes as `an.<id>.2` once the answer is whole: waiting or still to come.
+        let rest = "an.\(id)."
+        closedAnswers.insert(rest)
+        for item in queue { if let queued = item.id, queued.hasPrefix(rest) { close(queued) } }
     }
 
     /// The user closed what `id` says: it stops at once, or is never said. The others are still said in full.
@@ -92,6 +99,7 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
     func newDaemon() {
         stop()
         closed = []
+        closedAnswers = []
     }
 
     private func next() {

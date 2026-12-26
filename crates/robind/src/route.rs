@@ -486,6 +486,116 @@ pub fn decide(goal: &str, front_app: &str, projects: &[String], trust: Trust) ->
     here(false, whole)
 }
 
+// MARK: models by voice
+
+use crate::providers::Spoken;
+use crate::settings::{Choice, Models, Role};
+
+/// What a spoken model phrase does and says. Nothing is applied here: the caller writes the settings, keeps the model for
+/// the next request and shows the card.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelReply {
+    /// What the card says: the new state, in the user's words for the roles.
+    pub say: String,
+    /// The settings the app writes: the key of the role and the model, or null for Automatic. They stay.
+    pub set: Vec<(&'static str, serde_json::Value)>,
+    /// "This time": the model for the next request of the role (any role when None), kept for that one only. A None model
+    /// is Automatic: an earlier pick for the next request is taken back.
+    pub once: Option<(Option<String>, Option<Role>)>,
+    /// The model is not set up: the bar offers Settings.
+    pub fix: bool,
+}
+
+fn noun(r: Role) -> &'static str {
+    match r {
+        Role::Hands => "tasks",
+        Role::Answers => "answers",
+        Role::Drawing => "drawing",
+    }
+}
+
+fn key(r: Role) -> &'static str {
+    match r {
+        Role::Hands => "model_hands",
+        Role::Answers => "model_answers",
+        Role::Drawing => "model_drawing",
+    }
+}
+
+fn list(roles: &[Role]) -> String {
+    let n: Vec<&str> = roles.iter().map(|r| noun(*r)).collect();
+    match n.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        Some((last, _)) => last.to_string(),
+        None => String::new(),
+    }
+}
+
+/// `value` as the user reads it: "claude/sonnet" is Sonnet.
+fn named(value: Option<&str>, choices: &[Choice]) -> String {
+    match value {
+        None => "Automatic".into(),
+        Some(v) => choices.iter().find(|c| c.value.as_deref() == Some(v)).map_or_else(|| v.rsplit('/').next().unwrap_or(v).to_string(), |c| c.name.clone()),
+    }
+}
+
+/// The answer to a spoken model phrase. `running`: a task runs now. It keeps the model it began with, and the card says so.
+pub fn model_reply(said: &Spoken, models: &Models, choices: &[Choice], running: bool) -> ModelReply {
+    let reply = |say: String| ModelReply { say, set: vec![], once: None, fix: false };
+    let (choice, role, once) = match said {
+        Spoken::Which => {
+            let one = |label: &str, m: &crate::settings::ModelState| match (&m.value, &m.active) {
+                (Some(v), _) => format!("{label}: {}.", named(Some(v), choices)),
+                (None, Some(a)) => format!("{label}: automatic, now {}.", named(Some(a), choices)),
+                (None, None) => format!("{label}: automatic, none ready."),
+            };
+            return reply(format!("{} {} {}", one("Tasks", &models.hands), one("Answers", &models.answers), one("Drawing", &models.drawing)));
+        }
+        Spoken::Use { choice, role, once } => (choice, *role, *once),
+    };
+    let name = &choice.name;
+    if !choice.ready {
+        return ModelReply { fix: true, ..reply(format!("{name} isn\u{2019}t set up.")) };
+    }
+    if let Some(r) = role.filter(|r| !choice.roles.contains(r)) {
+        return reply(format!("{name} can\u{2019}t do {}.", noun(r)));
+    }
+    let keeps = |r: Role| {
+        let m = match r {
+            Role::Hands => &models.hands,
+            Role::Answers => &models.answers,
+            Role::Drawing => &models.drawing,
+        };
+        running.then(|| m.active.as_deref().map(|a| named(Some(a), choices))).flatten()
+    };
+    if once {
+        // The drawing runs all the time: there is no next request of it.
+        if role == Some(Role::Drawing) {
+            return reply("The drawing model can\u{2019}t be changed for one time.".into());
+        }
+        let what = match role {
+            Some(Role::Hands) => "task",
+            Some(_) => "answer",
+            None => "request",
+        };
+        let note = keeps(role.unwrap_or(Role::Hands)).filter(|_| role != Some(Role::Answers)).map(|a| format!(" This task keeps {a}.")).unwrap_or_default();
+        let say = match &choice.value {
+            Some(_) => format!("{name} for the next {what}, then back to what you picked.{note}"),
+            None => format!("Automatic for the next {what}.{note}"),
+        };
+        return ModelReply { once: Some((choice.value.clone(), role)), ..reply(say) };
+    }
+    let roles: Vec<Role> = role.map_or_else(|| choice.roles.clone(), |r| vec![r]);
+    let set = roles.iter().map(|r| (key(*r), choice.value.clone().map_or(serde_json::Value::Null, serde_json::Value::String))).collect();
+    let where_ = list(&roles);
+    let note = if roles.contains(&Role::Hands) { keeps(Role::Hands).map(|a| format!(" The task that runs keeps {a}.")).unwrap_or_default() } else { String::new() };
+    let say = match &choice.value {
+        Some(_) => format!("{name} for {where_} from now on.{note}"),
+        None => format!("Back to automatic for {where_} from now on.{note}"),
+    };
+    ModelReply { set, ..reply(say) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -943,5 +1053,102 @@ mod tests {
         assert_eq!((d.route.clone(), d.words.as_str()), (DOT4, "Every Monday, send Sam's files to Dana."));
         let d = decide("  Ask my dot to Send the Q3 report  ", "Safari", &projects(), Trust::User);
         assert_eq!(d.words, "Send the Q3 report");
+    }
+
+    // MARK: models by voice
+
+    fn choice(value: Option<&str>, name: &str, ready: bool, roles: &[Role]) -> Choice {
+        Choice { value: value.map(Into::into), name: name.into(), note: String::new(), group: String::new(), ready, why: None, roles: roles.to_vec() }
+    }
+
+    fn choices() -> Vec<Choice> {
+        let all = [Role::Hands, Role::Answers, Role::Drawing];
+        vec![
+            choice(None, "Automatic", true, &all),
+            choice(Some("claude/haiku"), "Haiku", true, &all),
+            choice(Some("claude/sonnet"), "Sonnet", true, &all),
+            choice(Some("claude/opus"), "Opus", false, &all[..2]),
+            choice(Some("codex/gpt-6"), "Codex", true, &all),
+        ]
+    }
+
+    fn state(value: Option<&str>, active: Option<&str>) -> crate::settings::ModelState {
+        crate::settings::ModelState { value: value.map(Into::into), source: crate::settings::Source::File, problem: None, active: active.map(Into::into) }
+    }
+
+    fn models() -> Models {
+        Models { hands: state(None, Some("claude/haiku")), answers: state(Some("claude/sonnet"), Some("claude/sonnet")), drawing: state(None, Some("codex/gpt-6")) }
+    }
+
+    fn said(words: &str) -> ModelReply {
+        let spoken = crate::providers::spoken(words, &choices()).expect(words);
+        model_reply(&spoken, &models(), &choices(), false)
+    }
+
+    #[test]
+    fn a_plain_pick_is_the_default_of_every_role_the_model_can_do() {
+        let r = said("use Sonnet");
+        assert_eq!(r.set, [("model_hands", "claude/sonnet".into()), ("model_answers", "claude/sonnet".into()), ("model_drawing", "claude/sonnet".into())]);
+        assert_eq!((r.once, r.fix), (None, false));
+        assert_eq!(r.say, "Sonnet for tasks, answers and drawing from now on.");
+        // Opus does not draw: only the roles it has.
+        let r = model_reply(&Spoken::Use { choice: choice(Some("claude/opus"), "Opus", true, &[Role::Hands, Role::Answers]), role: None, once: false }, &models(), &choices(), false);
+        assert_eq!(r.set.iter().map(|s| s.0).collect::<Vec<_>>(), ["model_hands", "model_answers"]);
+        assert_eq!(r.say, "Opus for tasks and answers from now on.");
+    }
+
+    #[test]
+    fn a_role_changes_that_role_alone_and_automatic_is_null() {
+        assert_eq!(said("use Haiku for tasks").set, [("model_hands", "claude/haiku".into())]);
+        assert_eq!(said("use Haiku for answers").set, [("model_answers", "claude/haiku".into())]);
+        let r = said("go back to automatic");
+        assert_eq!(r.set.iter().map(|s| (s.0, s.1.is_null())).collect::<Vec<_>>(), [("model_hands", true), ("model_answers", true), ("model_drawing", true)]);
+        assert_eq!(r.say, "Back to automatic for tasks, answers and drawing from now on.");
+        assert_eq!(said("go back to automatic for tasks").say, "Back to automatic for tasks from now on.");
+    }
+
+    #[test]
+    fn this_time_keeps_the_next_request_only_and_saves_nothing() {
+        let r = said("use Sonnet this time");
+        assert_eq!((r.set.is_empty(), r.once.clone()), (true, Some((Some("claude/sonnet".into()), None))));
+        assert_eq!(r.say, "Sonnet for the next request, then back to what you picked.");
+        let r = said("use Haiku for tasks this time");
+        assert_eq!(r.once, Some((Some("claude/haiku".into()), Some(Role::Hands))));
+        assert_eq!(said("use automatic this time").once, Some((None, None)));
+        // The drawing runs all the time: there is no next one.
+        let r = said("use Sonnet for drawing just this time");
+        assert_eq!((r.once, r.set.len()), (None, 0));
+        assert_eq!(r.say, "The drawing model can\u{2019}t be changed for one time.");
+    }
+
+    #[test]
+    fn a_task_that_runs_keeps_its_model_and_the_card_says_so() {
+        let spoken = crate::providers::spoken("use Sonnet for tasks", &choices()).unwrap();
+        let r = model_reply(&spoken, &models(), &choices(), true);
+        assert_eq!(r.say, "Sonnet for tasks from now on. The task that runs keeps Haiku.");
+        let once = crate::providers::spoken("use Sonnet for tasks this time", &choices()).unwrap();
+        assert_eq!(model_reply(&once, &models(), &choices(), true).say, "Sonnet for the next task, then back to what you picked. This task keeps Haiku.");
+        // Nothing runs: nothing to say about it. And answers are not a task.
+        let answers = crate::providers::spoken("use Haiku for answers", &choices()).unwrap();
+        assert_eq!(model_reply(&answers, &models(), &choices(), true).say, "Haiku for answers from now on.");
+    }
+
+    #[test]
+    fn a_model_that_is_not_ready_or_cannot_do_it_changes_nothing() {
+        let r = said("use Opus");
+        assert_eq!((r.say.as_str(), r.fix, r.set.is_empty(), r.once), ("Opus isn\u{2019}t set up.", true, true, None));
+        assert!(said("use Opus this time").fix);
+        let ready = choice(Some("claude/opus"), "Opus", true, &[Role::Hands, Role::Answers]);
+        let r = model_reply(&Spoken::Use { choice: ready, role: Some(Role::Drawing), once: false }, &models(), &choices(), false);
+        assert_eq!((r.say.as_str(), r.fix, r.set.is_empty()), ("Opus can\u{2019}t do drawing.", false, true));
+    }
+
+    #[test]
+    fn which_model_names_every_role_and_whether_it_was_picked() {
+        let r = said("which model are you using");
+        assert_eq!(r.say, "Tasks: automatic, now Haiku. Answers: Sonnet. Drawing: automatic, now Codex.");
+        assert!(r.set.is_empty() && r.once.is_none() && !r.fix);
+        let none = Models { hands: state(None, None), answers: state(None, None), drawing: state(None, None) };
+        assert_eq!(model_reply(&Spoken::Which, &none, &choices(), false).say, "Tasks: automatic, none ready. Answers: automatic, none ready. Drawing: automatic, none ready.");
     }
 }

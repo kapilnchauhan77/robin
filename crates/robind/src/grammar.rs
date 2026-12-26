@@ -255,6 +255,184 @@ pub fn resolve(p: &Parsed, index: &mut AppIndex) -> Option<Resolved> {
     None
 }
 
+// MARK: instant commands
+
+/// Where a keyboard command makes sense: the app in front when the user says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Where {
+    Anywhere,
+    Browser,
+    /// Browsers, Finder, Terminal and iTerm: the apps with tabs.
+    Tabbed,
+    /// Back and forward: browsers and Finder.
+    BrowserOrFinder,
+}
+
+impl Where {
+    pub fn holds(self, app: &str) -> bool {
+        let n = normalize(app);
+        let finder = n == "finder";
+        match self {
+            Where::Anywhere => true,
+            Where::Browser => crate::hands::is_browser(app),
+            Where::BrowserOrFinder => crate::hands::is_browser(app) || finder,
+            Where::Tabbed => crate::hands::is_browser(app) || finder || matches!(n.as_str(), "terminal" | "iterm" | "iterm2"),
+        }
+    }
+}
+
+/// A whole phrase that is done at once: no model, no plan. It still passes the daemon's check as an action does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Instant {
+    /// `asks`: paste and save can replace something, so they ask unless nothing can be lost ([`crate::hands`]).
+    Key { keys: &'static str, at: Where, asks: bool },
+    Scroll { dir: &'static str, lines: u32 },
+    /// "again", "more", "page down": only within [`REPEAT_MS`] of the last scroll. A direction or an amount left out is
+    /// the last one's.
+    Repeat { dir: Option<&'static str>, lines: Option<u32> },
+    /// An address, or the search page.
+    Url { url: String },
+    /// "Remove the arrow": the newest arrow of the ink goes.
+    ClearArrow,
+}
+
+/// How long after a scroll "again", "more" and "page down" still mean it.
+pub const REPEAT_MS: f64 = 15_000.0;
+
+const SCROLL_PLAIN: u32 = 5;
+const SCROLL_PAGE: u32 = 25;
+
+/// Phrases that press one key. Browsers say `reload` too: there it is the page's, elsewhere it is Robin's own restart.
+const KEYS: &[(&[&str], &str, Where, bool)] = &[
+    (&["undo"], "cmd+z", Where::Anywhere, false),
+    (&["redo"], "cmd+shift+z", Where::Anywhere, false),
+    (&["copy", "copy that"], "cmd+c", Where::Anywhere, false),
+    (&["select all"], "cmd+a", Where::Anywhere, false),
+    (&["find"], "cmd+f", Where::Anywhere, false),
+    (&["zoom in"], "cmd+=", Where::Anywhere, false),
+    (&["zoom out"], "cmd+-", Where::Anywhere, false),
+    (&["new window", "open a new window"], "cmd+n", Where::Anywhere, false),
+    (&["paste", "paste it"], "cmd+v", Where::Anywhere, true),
+    (&["save", "save it"], "cmd+s", Where::Anywhere, true),
+    (&["new tab", "open a new tab", "open new tab"], "cmd+t", Where::Tabbed, false),
+    (&["close tab", "close this tab", "close the tab"], "cmd+w", Where::Tabbed, false),
+    // Cmd-Shift-T hides the tab bar in Finder: a closed tab comes back only in a browser.
+    (&["reopen closed tab"], "cmd+shift+t", Where::Browser, false),
+    (&["next tab"], "cmd+shift+]", Where::Tabbed, false),
+    (&["previous tab"], "cmd+shift+[", Where::Tabbed, false),
+    (&["reload", "reload the page", "refresh", "refresh the page"], "cmd+r", Where::Browser, false),
+    (&["go back"], "cmd+[", Where::BrowserOrFinder, false),
+    (&["go forward"], "cmd+]", Where::BrowserOrFinder, false),
+];
+
+fn strip_courtesy(norm: &str) -> Vec<&str> {
+    let mut t: Vec<&str> = norm.split_whitespace().collect();
+    loop {
+        let before = t.len();
+        for pre in [&["please"][..], &["can", "you"], &["could", "you"], &["would", "you"], &["will", "you"]] {
+            if t.starts_with(pre) {
+                t.drain(..pre.len());
+            }
+        }
+        while t.last() == Some(&"please") {
+            t.pop();
+        }
+        if t.len() == before {
+            return t;
+        }
+    }
+}
+
+/// The instant command that `raw` is the whole of, in the user's spelling. Whole phrase only: "undo the last paragraph"
+/// and "scroll down and read it" are tasks. The caller checks [`Instant::at`] against the app in front, who said it
+/// (the wake word, the microphone button, typed), and the 15 s of [`Instant::Repeat`].
+pub fn instant(raw: &str) -> Option<Instant> {
+    let norm = normalize(raw);
+    let t = strip_courtesy(&norm);
+    let phrase = t.join(" ");
+    if let Some(k) = KEYS.iter().find(|k| k.0.contains(&phrase.as_str())) {
+        return Some(Instant::Key { keys: k.1, at: k.2, asks: k.3 });
+    }
+    match phrase.as_str() {
+        "again" => return Some(Instant::Repeat { dir: None, lines: None }),
+        "more" => return Some(Instant::Repeat { dir: None, lines: Some(SCROLL_PLAIN) }),
+        "a little more" | "a bit more" => return Some(Instant::Repeat { dir: None, lines: Some(2) }),
+        "page up" => return Some(Instant::Repeat { dir: Some("up"), lines: Some(SCROLL_PAGE) }),
+        "page down" => return Some(Instant::Repeat { dir: Some("down"), lines: Some(SCROLL_PAGE) }),
+        "remove the arrow" | "remove arrow" | "clear the arrow" | "clear arrow" => return Some(Instant::ClearArrow),
+        _ => {}
+    }
+    if let Some((&"scroll", rest)) = t.split_first() {
+        let (dir, more) = rest.split_first()?;
+        let dir = ["up", "down", "left", "right"].into_iter().find(|d| d == dir)?;
+        let lines = match more.join(" ").as_str() {
+            "" => SCROLL_PLAIN,
+            "a bit" | "a little" | "a little bit" => 2,
+            "a lot" => 15,
+            "more" => SCROLL_PLAIN,
+            "a page" => SCROLL_PAGE,
+            _ => return None,
+        };
+        return Some(Instant::Scroll { dir, lines });
+    }
+    link(raw)
+}
+
+/// "go to X", "open X", "search the web for X", "google X": an address, or a search. An app or a site by its name is the
+/// grammar's own ([`parse`], [`resolve`]).
+fn link(raw: &str) -> Option<Instant> {
+    let words: Vec<&str> = raw.split_whitespace().collect();
+    let low: Vec<String> = words.iter().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase()).collect();
+    let starts = |p: &[&str], from: usize| low.len() > from + p.len() && low[from..].iter().zip(p).all(|(a, b)| a.as_str() == *b);
+    // Courtesy words in front are the user's manners, not part of the address.
+    let mut from = 0;
+    for pre in [&["please"][..], &["can", "you"], &["could", "you"], &["would", "you"], &["will", "you"]] {
+        if starts(pre, from) {
+            from += pre.len();
+        }
+    }
+    let mut end = words.len();
+    if low[..end].last().is_some_and(|w| w == "please") {
+        end -= 1;
+    }
+    let rest = |n: usize| words[from + n..end].join(" ");
+    for p in [&["search", "the", "web", "for"][..], &["search", "web", "for"], &["google"]] {
+        if starts(p, from) {
+            return crate::sites::search_url(&rest(p.len())).map(|url| Instant::Url { url });
+        }
+    }
+    for p in [&["go", "to"][..], &["open", "up"], &["switch", "to"], &["open"], &["launch"], &["start"]] {
+        if starts(p, from) {
+            let target = rest(p.len());
+            return crate::sites::address(target.strip_prefix("the ").unwrap_or(&target)).map(|url| Instant::Url { url });
+        }
+    }
+    None
+}
+
+/// "go to Safari", "switch to Safari", "open up Safari": the same as "open Safari", when the rest names an app or site
+/// exactly. Anything else after those words ("go to the next slide and click Send") stays as the user said it.
+pub fn open_word(cmd: String, index: &mut AppIndex) -> String {
+    for lead in ["go to ", "switch to ", "open up "] {
+        if let Some(rest) = cmd.strip_prefix(lead) {
+            let open = format!("open {rest}");
+            if parse(&open).and_then(|p| resolve(&p, index)).is_some_and(|r| r.is_exact()) {
+                return open;
+            }
+        }
+    }
+    cmd
+}
+
+impl Instant {
+    pub fn at(&self) -> Where {
+        match self {
+            Instant::Key { at, .. } => *at,
+            _ => Where::Anywhere,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,5 +574,127 @@ mod tests {
         assert!(run("open the").is_none());
         assert!(run("hello there").is_none());
         assert!(run("opened calculator").is_none());
+    }
+
+    // MARK: instant commands
+
+    fn key(s: &str) -> Option<(&'static str, Where, bool)> {
+        match instant(s) {
+            Some(Instant::Key { keys, at, asks }) => Some((keys, at, asks)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_whole_phrase_is_a_key_and_nothing_longer_is() {
+        assert_eq!(key("undo"), Some(("cmd+z", Where::Anywhere, false)));
+        assert_eq!(key("Redo."), Some(("cmd+shift+z", Where::Anywhere, false)));
+        assert_eq!(key("copy that"), Some(("cmd+c", Where::Anywhere, false)));
+        assert_eq!(key("please select all"), Some(("cmd+a", Where::Anywhere, false)));
+        assert_eq!(key("can you zoom in please"), Some(("cmd+=", Where::Anywhere, false)));
+        assert_eq!(key("zoom out"), Some(("cmd+-", Where::Anywhere, false)));
+        assert_eq!(key("open a new window"), Some(("cmd+n", Where::Anywhere, false)));
+        assert_eq!(key("find"), Some(("cmd+f", Where::Anywhere, false)));
+        assert_eq!(key("paste it"), Some(("cmd+v", Where::Anywhere, true)));
+        assert_eq!(key("save"), Some(("cmd+s", Where::Anywhere, true)));
+        assert_eq!(key("open new tab"), Some(("cmd+t", Where::Tabbed, false)));
+        assert_eq!(key("close this tab"), Some(("cmd+w", Where::Tabbed, false)));
+        assert_eq!(key("reopen closed tab"), Some(("cmd+shift+t", Where::Browser, false)));
+        assert_eq!(key("next tab"), Some(("cmd+shift+]", Where::Tabbed, false)));
+        assert_eq!(key("previous tab"), Some(("cmd+shift+[", Where::Tabbed, false)));
+        assert_eq!(key("refresh the page"), Some(("cmd+r", Where::Browser, false)));
+        assert_eq!(key("go back"), Some(("cmd+[", Where::BrowserOrFinder, false)));
+        assert_eq!(key("go forward"), Some(("cmd+]", Where::BrowserOrFinder, false)));
+        // Anything more is a task for the planner: the whole phrase or nothing.
+        for longer in [
+            "undo the last paragraph", "copy that to Slack", "paste it into the notes and send", "save it as report", "find the invoice from March", "new tab with github", "close tab and quit",
+            "reload the build", "go back to the start of the document", "zoom in on the chart", "select all the rows with errors", "undo undo",
+        ] {
+            assert_eq!(instant(longer), None, "{longer}");
+        }
+    }
+
+    #[test]
+    fn where_a_key_command_holds_is_the_app_in_front() {
+        let apps = ["Safari", "Google Chrome", "Arc", "Finder", "Terminal", "iTerm2", "Slack", "Notes", ""];
+        let at = |w: Where| apps.iter().filter(|a| w.holds(a)).copied().collect::<Vec<_>>();
+        assert_eq!(at(Where::Anywhere).len(), apps.len());
+        assert_eq!(at(Where::Browser), ["Safari", "Google Chrome", "Arc"]);
+        assert_eq!(at(Where::BrowserOrFinder), ["Safari", "Google Chrome", "Arc", "Finder"]);
+        assert_eq!(at(Where::Tabbed), ["Safari", "Google Chrome", "Arc", "Finder", "Terminal", "iTerm2"]);
+    }
+
+    #[test]
+    fn scroll_has_a_direction_and_an_amount_of_lines() {
+        let s = |t: &str| match instant(t) {
+            Some(Instant::Scroll { dir, lines }) => Some((dir, lines)),
+            _ => None,
+        };
+        assert_eq!(s("scroll down"), Some(("down", 5)));
+        assert_eq!(s("Scroll up."), Some(("up", 5)));
+        assert_eq!(s("scroll left"), Some(("left", 5)));
+        assert_eq!(s("scroll right"), Some(("right", 5)));
+        assert_eq!(s("scroll down a bit"), Some(("down", 2)));
+        assert_eq!(s("scroll down a little"), Some(("down", 2)));
+        assert_eq!(s("scroll up a lot"), Some(("up", 15)));
+        assert_eq!(s("scroll down more"), Some(("down", 5)));
+        assert_eq!(s("scroll down a page"), Some(("down", 25)));
+        for no in ["scroll", "scroll sideways", "scroll down to the pricing section", "scroll down and click buy", "scroll down a few times", "scrolling down"] {
+            assert_eq!(s(no), None, "{no}");
+        }
+    }
+
+    #[test]
+    fn again_and_more_are_only_a_repeat_for_the_engine_to_time() {
+        let r = |t: &str| match instant(t) {
+            Some(Instant::Repeat { dir, lines }) => Some((dir, lines)),
+            _ => None,
+        };
+        assert_eq!(r("again"), Some((None, None)));
+        assert_eq!(r("more"), Some((None, Some(5))));
+        assert_eq!(r("a little more"), Some((None, Some(2))));
+        assert_eq!(r("a bit more"), Some((None, Some(2))));
+        assert_eq!(r("page down"), Some((Some("down"), Some(25))));
+        assert_eq!(r("page up"), Some((Some("up"), Some(25))));
+        assert_eq!(r("again and again"), None);
+        assert_eq!(r("more coffee"), None);
+    }
+
+    #[test]
+    fn addresses_and_searches_are_links_and_names_are_not() {
+        let u = |t: &str| match instant(t) {
+            Some(Instant::Url { url }) => Some(url),
+            _ => None,
+        };
+        assert_eq!(u("go to github.com").as_deref(), Some("https://github.com"));
+        assert_eq!(u("go to github dot com").as_deref(), Some("https://github.com"));
+        assert_eq!(u("open up example.org").as_deref(), Some("https://example.org"));
+        assert_eq!(u("switch to localhost:3000").as_deref(), Some("http://localhost:3000"));
+        assert_eq!(u("open 192.168.1.1").as_deref(), Some("http://192.168.1.1"));
+        assert_eq!(u("please go to docs.rs"), None, "an ending that is a file type");
+        assert_eq!(u("search the web for weather in Paris").as_deref(), Some("https://www.google.com/search?q=weather%20in%20Paris"));
+        assert_eq!(u("google rust lifetimes").as_deref(), Some("https://www.google.com/search?q=rust%20lifetimes"));
+        // Not an address: the grammar's app and site names, files, other schemes, a sentence.
+        for no in ["go to github", "open notes.md", "open build.sh", "go to sleep", "open file:///etc/passwd", "open javascript:alert(1)", "go to github.com and star the repo", "search the web for", "google", "open ~/Desktop", "go to Dana's chat"] {
+            assert_eq!(u(no), None, "{no}");
+        }
+    }
+
+    #[test]
+    fn remove_the_arrow_is_for_the_ink() {
+        assert_eq!(instant("remove the arrow"), Some(Instant::ClearArrow));
+        assert_eq!(instant("remove the arrows and the box"), None);
+    }
+
+    #[test]
+    fn go_to_switch_to_and_open_up_are_open_for_a_name_that_is_exact() {
+        let mut i = idx();
+        for (said, want) in [("go to calculator", "open calculator"), ("switch to calculator", "open calculator"), ("open up calculator", "open calculator"), ("go to github", "open github")] {
+            assert_eq!(open_word(said.into(), &mut i), want, "{said}");
+        }
+        // Not exact, or not a name: left as said, and the task keeps the user's own words.
+        for said in ["go to the next slide and click send", "switch to dark mode", "go to sleep", "go to calc", "open calculator", "go to"] {
+            assert_eq!(open_word(said.into(), &mut i), said, "{said}");
+        }
     }
 }

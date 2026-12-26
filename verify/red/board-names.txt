@@ -1,0 +1,26 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- diagram::point::tests::clearing_a_group_label
+# defect: crates/robind/src/diagram/graph.rs:920 edit: Report the group name as cleared but leave its old value competing with the second shape.
+# exit: 101
+# digest: d2f7131c5ff92026
+FAIL  board-names. a planted defect made the check fail at crates/robind/src/diagram/graph.rs:920: edit: Report the group name as cleared but leave its old value competing with the second shape. (exit 101)
+running 1 test
+diagram::point::tests::clearing_a_group_label_releases_its_name_for_pointing --- FAILED
+
+failures:
+
+---- diagram::point::tests::clearing_a_group_label_releases_its_name_for_pointing stdout ----
+
+thread 'diagram::point::tests::clearing_a_group_label_releases_its_name_for_pointing' (133547067) panicked at crates/robind/src/diagram/point.rs:211:9:
+assertion `left == right` failed: the second shape is the only match
+  left: None
+ right: Some([1])
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    diagram::point::tests::clearing_a_group_label_releases_its_name_for_pointing
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1119 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p robind --lib`

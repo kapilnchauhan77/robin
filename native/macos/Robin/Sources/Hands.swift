@@ -155,6 +155,8 @@ final class Hands {
     var label: (AXUIElement) -> String? = AXSnapshot.label(of:)
     /// Whether an element has the keyboard focus now.
     var focused: (AXUIElement) -> Bool = AXSnapshot.isFocused
+    /// The element that has it in an app now.
+    var focusedElement: (pid_t) -> AXUIElement? = AXSnapshot.focusedElement(of:)
     private var running: [String: ActStop] = [:]
 
     init(daemon: Daemon, actions: Actions) {
@@ -320,7 +322,10 @@ final class Hands {
         guard a["into"] != nil else { return }
         let e = try entry(a, "into")
         try unchanged(e)
-        guard focused(e.el) else { throw HErr("another control has the focus") }
+        // One that the list lacks may not say itself that it has the focus: its app did.
+        let unlisted = a["into"] as? String == AXWalk.focusId
+        let stays = unlisted ? store.pid.flatMap(focusedElement).map { CFEqual($0, e.el) } ?? false : focused(e.el)
+        guard stays else { throw HErr("another control has the focus") }
     }
 
     private func focus(_ e: AXEntry) throws {

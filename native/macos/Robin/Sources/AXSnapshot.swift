@@ -30,8 +30,11 @@ struct AXWalk: @unchecked Sendable {
     var pid: pid_t?
     /// The window has more elements than there was time or room for, or some beside a button are nested too deep.
     var cut = false
-    /// The role of the focused element, which `elements` may lack (a web page, a field of one point).
+    /// The role of the focused element, which `elements` may lack (a web page, a field of one point). The element itself
+    /// is in `entries`, under `focusId`.
     var focusedRole: String?
+    /// robind names the focused element so when `elements` lacks it (`UNLISTED` in hands.rs).
+    static let focusId = "focus"
 }
 
 /// The element references of the latest snapshot (taken by a `capture_screen` with `ax: true`).
@@ -200,6 +203,13 @@ enum AXSnapshot {
         return AXUIElementCopyAttributeValue(el, kAXFocusedAttribute as CFString, &v) == .success && (v as? NSNumber)?.boolValue == true
     }
 
+    /// The element that has the focus in an app now, as the walk reads it.
+    nonisolated static func focusedElement(of pid: pid_t) -> AXUIElement? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.25)
+        return AXu.element(app, kAXFocusedUIElementAttribute)
+    }
+
     /// Whether two labels are of the same control. A time in one ("Pause, 0:42") runs on.
     nonisolated static func sameLabel(_ a: String, _ b: String) -> Bool {
         func still(_ s: String) -> String { s.replacingOccurrences(of: #"\d+(:\d\d)+"#, with: "0:00", options: .regularExpression) }
@@ -258,15 +268,22 @@ enum AXSnapshot {
         guard let win = window(app) else { out.empty = "no_window"; return out }
         out.title = AXu.string(win, kAXTitleAttribute).map { String($0.prefix(120)) }
         out.document = AXu.string(win, kAXDocumentAttribute).flatMap { $0.hasPrefix("file://") ? String($0.prefix(1024)) : nil }
-        out.focusedRole = AXu.element(app, kAXFocusedUIElementAttribute).flatMap {
-            AXu.isSecure($0) ? "AXSecureTextField" : AXu.string($0, kAXRoleAttribute)
-        }
+        if let f = AXu.element(app, kAXFocusedUIElementAttribute) { keepFocus(f, deadline: t0 + budget, into: &out) }
         var visible = display
         if let wf = AXu.frame(win) { visible = display.intersection(wf); out.frame = wf }
         guard !visible.isNull, visible.width > 1, visible.height > 1 else { out.empty = "off_display"; return out }
         list(win, visible: visible, deadline: t0 + budget, into: &out)
         out.ms = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
         return out
+    }
+
+    /// Keeps the element that has the focus, so that `act` can check that it still does. `read` as in `list`.
+    nonisolated static func keepFocus(_ el: AXUIElement, deadline: CFAbsoluteTime, into out: inout AXWalk, read: (AXUIElement) -> Attrs? = fetch) {
+        guard let a = read(el), !a.role.isEmpty else { return }
+        let secure = a.role == "AXSecureTextField" || a.subrole == "AXSecureTextField"
+        let role = secure ? "AXSecureTextField" : a.role
+        out.focusedRole = role
+        out.entries[AXWalk.focusId] = AXEntry(el: el, role: role, secure: secure, frame: a.frame ?? .zero, label: label(a, deadline: deadline))
     }
 
     /// How far beside a confirm button robind looks for the text it confirms (`DIALOG_REACH` in hands.rs), in points.

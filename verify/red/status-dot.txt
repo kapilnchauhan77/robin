@@ -1,0 +1,8 @@
+# made by 100x verify mutate
+# command: bash verify/status-ui.sh
+# defect: native/macos/Robin/Sources/StatusSetup.swift:344 edit: Query an ignored mail account.
+# exit: 1
+# digest: 537e06ffd823c8c8
+FAIL  status-dot. a planted defect made the check fail at native/macos/Robin/Sources/StatusSetup.swift:344: edit: Query an ignored mail account. (exit 1)
+FAILED line 402: When Mail is ignored, looking up accounts stops before Robin asks Mail
+1 failed

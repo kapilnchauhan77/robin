@@ -1,0 +1,35 @@
+$ ./scripts/test-language.sh
+mutate voice-language-choice
+files native/macos/Robin/Sources/VoiceLanguage.swift, native/macos/Robin/Sources/Tongues.swift, native/macos/Robin/Sources/VoiceChoice.swift
+planted 20 edits from the list you wrote.
+killed    20. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     20 of 20 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    native/macos/Robin/Sources/VoiceLanguage.swift:33  edit: A chosen language downloads by itself.. exit 1
+  killed    native/macos/Robin/Sources/VoiceLanguage.swift:34  edit: The old recogniser is not kept when the new language fails.. exit 1
+  killed    native/macos/Robin/Sources/VoiceLanguage.swift:47  edit: A missing model is not reported.. exit 1
+  killed    native/macos/Robin/Sources/VoiceLanguage.swift:52  edit: A fallback to another recogniser is silent.. exit 1
+  killed    native/macos/Robin/Sources/VoiceLanguage.swift:359  edit: The value is written without proof that the recogniser starts.. exit 1
+  killed    native/macos/Robin/Sources/VoiceLanguage.swift:365  edit: A language set by hand is not followed after its download.. exit 1
+  killed    native/macos/Robin/Sources/VoiceLanguage.swift:362  edit: A late result keeps a place that nobody uses.. exit 1
+  killed    native/macos/Robin/Sources/VoiceLanguage.swift:279  edit: A language is picked for a robind that only knows English.. exit 1
+  killed    native/macos/Robin/Sources/VoiceLanguage.swift:213  edit: A change of the setting from outside leaves the old download going.. exit 1
+  killed    native/macos/Robin/Sources/VoiceLanguage.swift:264  edit: The same pair is said again and again.. exit 1
+  killed    native/macos/Robin/Sources/VoiceLanguage.swift:253  edit: The place of the language that was just reserved is released at once.. exit 1
+  killed    native/macos/Robin/Sources/VoiceLanguage.swift:246  edit: robind is not told that nothing listens.. exit 1
+  killed    native/macos/Robin/Sources/VoiceLanguage.swift:220  edit: An older robind gets a recogniser in another language.. exit 1
+  killed    native/macos/Robin/Sources/VoiceLanguage.swift:228  edit: A place is reserved for a model that is not installed.. exit 1
+  killed    native/macos/Robin/Sources/VoiceLanguage.swift:392  edit: A failed try looks like a model that was never asked for.. exit 1
+  killed    native/macos/Robin/Sources/Tongues.swift:122  edit: A language that is not offered is English without a word.. exit 1
+  killed    native/macos/Robin/Sources/Tongues.swift:67  edit: A language that was not checked is offered.. exit 1
+  killed    native/macos/Robin/Sources/Tongues.swift:37  edit: A table of another version is read.. exit 1
+  killed    native/macos/Robin/Sources/VoiceChoice.swift:18  edit: An English voice says a German text.. exit 1
+  killed    native/macos/Robin/Sources/VoiceChoice.swift:21  edit: The exact region is not preferred.. exit 1

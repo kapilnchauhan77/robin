@@ -1,0 +1,12 @@
+# made by 100x verify mutate
+# command: bash verify/status-ui.sh
+# defect: native/macos/Robin/Sources/StatusSetup.swift:20 edit: Treat a relative program name as a full path.
+# exit: 1
+# digest: 1a598cdf924aa0a4
+FAIL  status-programs. a planted defect made the check fail at native/macos/Robin/Sources/StatusSetup.swift:20: edit: Treat a relative program name as a full path. (exit 1)
+FAILED line 138: not a full path
+FAILED line 230: a name that is not a path writes and asks nothing
+FAILED line 231: and says what is wrong
+FAILED line 233: cleared
+FAILED line 234: the key is out of the file, the rest stays
+5 failed

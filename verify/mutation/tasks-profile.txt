@@ -1,0 +1,19 @@
+$ bash verify/tasks.sh
+mutate tasks-profile
+files native/macos/Robin/Sources/SettingsTasks.swift, native/macos/Robin/Sources/SettingsModel.swift, native/macos/Robin/Sources/AppNames.swift
+planted 4 edits from the list you wrote.
+killed    4. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     4 of 4 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    native/macos/Robin/Sources/SettingsTasks.swift:192  edit: Lock the task role instead of the two roles controlled by the brain setting.. exit 1
+  killed    native/macos/Robin/Sources/SettingsTasks.swift:181  edit: Overwrite the task model on an answer change.. exit 1
+  killed    native/macos/Robin/Sources/SettingsModel.swift:1890  edit: Hide the conflict after someone changes the app file.. exit 1
+  killed    native/macos/Robin/Sources/AppNames.swift:24  edit: Associate notes with a file name instead of the bundle ID.. exit 1

@@ -1,0 +1,47 @@
+$ verify/app-notes.sh
+mutate tasks-app-notes-text
+files native/macos/Robin/Sources/AppNotes.swift
+planted 27 edits from the list you wrote.
+killed    26. The check failed on a planted defect.
+survived  1. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     26 of 27 caught of the defects that ran, 96.3%.
+
+survivors. Each is a defect the check did not notice.
+  native/macos/Robin/Sources/AppNotes.swift:88  edit: a typed bullet leaves a space in the note
+
+next. Read each survivor: is it a gap in the check, or an edit that changes nothing? For a gap, add a case that fails with that defect in, then run this again. --min <percent> makes a lower score exit 1.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    native/macos/Robin/Sources/AppNotes.swift:9  edit: one note too many is passed. exit 1
+  killed    native/macos/Robin/Sources/AppNotes.swift:9  edit: one character too many is passed. exit 1
+  killed    native/macos/Robin/Sources/AppNotes.swift:9  edit: one app too many is passed. exit 1
+  killed    native/macos/Robin/Sources/AppNotes.swift:9  edit: one byte too many is passed. exit 1
+  killed    native/macos/Robin/Sources/AppNotes.swift:62  edit: a file of exactly 64 KiB is refused. exit 1
+  killed    native/macos/Robin/Sources/AppNotes.swift:116  edit: a 61st app is added. exit 1
+  killed    native/macos/Robin/Sources/AppNotes.swift:149  edit: a result of exactly 64 KiB is refused. exit 1
+  killed    native/macos/Robin/Sources/AppNotes.swift:99  edit: 12 notes are refused. exit 1
+  killed    native/macos/Robin/Sources/AppNotes.swift:97  edit: a note of exactly 200 characters is refused. exit 1
+  killed    native/macos/Robin/Sources/AppNotes.swift:115  edit: an app that appeared meanwhile is added a second time. exit 1
+  killed    native/macos/Robin/Sources/AppNotes.swift:125  edit: a section that changed is written over. exit 1
+  killed    native/macos/Robin/Sources/AppNotes.swift:124  edit: an app that is there twice is edited. exit 1
+  killed    native/macos/Robin/Sources/AppNotes.swift:118  edit: a last line with no ending runs into the new heading. exit 1
+  killed    native/macos/Robin/Sources/AppNotes.swift:119  edit: no blank line before a new heading. exit 1
+  killed    native/macos/Robin/Sources/AppNotes.swift:129  edit: new notes land one line late. exit 133
+  killed    native/macos/Robin/Sources/AppNotes.swift:128  edit: old notes are removed from the top and the wrong lines go. exit 1
+  killed    native/macos/Robin/Sources/AppNotes.swift:197  edit: a file with no line ending gets CRLF. exit 1
+  killed    native/macos/Robin/Sources/AppNotes.swift:89  edit: a lone dash becomes a note. exit 1
+  survived  native/macos/Robin/Sources/AppNotes.swift:88  edit: a typed bullet leaves a space in the note
+  killed    native/macos/Robin/Sources/AppNotes.swift:77  edit: a word with no dot is an app. exit 1
+  killed    native/macos/Robin/Sources/AppNotes.swift:80  edit: an app in other letters is another app. exit 1
+  killed    native/macos/Robin/Sources/AppNotes.swift:139  edit: removing what is gone fails. exit 1
+  killed    native/macos/Robin/Sources/AppNotes.swift:69  edit: a section of 12 notes is locked. exit 1
+  killed    native/macos/Robin/Sources/AppNotes.swift:68  edit: an app that is there twice is listed twice. exit 1
+  killed    native/macos/Robin/Sources/AppNotes.swift:142  edit: removing an app takes the wrong lines. exit 1
+  killed    native/macos/Robin/Sources/AppNotes.swift:199  edit: a heading with spaces around it is no app. exit 1
+  killed    native/macos/Robin/Sources/AppNotes.swift:77  edit: an ID with letters beyond ASCII is an app. exit 1

@@ -1,0 +1,8 @@
+# made by 100x verify mutate
+# command: bash verify/tasks.sh
+# defect: native/macos/Robin/Sources/SettingsTasks.swift:192 edit: Lock the task role instead of the two roles controlled by the brain setting.
+# exit: 1
+# digest: aea1950c771015d5
+FAIL  tasks-profile. a planted defect made the check fail at native/macos/Robin/Sources/SettingsTasks.swift:192: edit: Lock the task role instead of the two roles controlled by the brain setting. (exit 1)
+FAILED line 347: ROBIN_BRAIN holds answers and drawing, not tasks
+1 failed

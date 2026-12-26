@@ -1,0 +1,13 @@
+# made by 100x verify mutate
+# command: ./scripts/test-language.sh
+# defect: native/macos/Robin/Sources/Vocabulary.swift:71 edit: A name is in the list twice.
+# exit: 1
+# digest: 46618eb88785d304
+FAIL  voice-words-at-cap. a planted defect made the check fail at native/macos/Robin/Sources/Vocabulary.swift:71: edit: A name is in the list twice. (exit 1)
+2026-12-26 21:26:15.075 [robin] voice language de did not install
+2026-12-26 21:26:15.086 [robin] voice language de did not start
+2026-12-26 21:26:15.099 [robin] voice language de did not install
+2026-12-26 21:26:15.105 [robin] voice language de did not install
+FAILED line 468: below the cap everything is there, once
+FAILED line 470: with nothing added or lost
+2 failed

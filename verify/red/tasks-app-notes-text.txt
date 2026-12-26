@@ -1,0 +1,9 @@
+# made by 100x verify mutate
+# command: verify/app-notes.sh
+# defect: native/macos/Robin/Sources/AppNotes.swift:9 edit: one note too many is passed
+# exit: 1
+# digest: b6f6542e96b33d82
+FAIL  tasks-app-notes-text. a planted defect made the check fail at native/macos/Robin/Sources/AppNotes.swift:9: edit: one note too many is passed (exit 1)
+FAILED line 34: 13 notes are more than Robin reads
+FAILED line 72: 12 notes at most
+2 failed

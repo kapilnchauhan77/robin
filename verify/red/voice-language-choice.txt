@@ -1,0 +1,18 @@
+# made by 100x verify mutate
+# command: ./scripts/test-language.sh
+# defect: native/macos/Robin/Sources/VoiceLanguage.swift:33 edit: A chosen language downloads by itself.
+# exit: 1
+# digest: fd1c84e05f85918f
+FAIL  voice-language-choice. a planted defect made the check fail at native/macos/Robin/Sources/VoiceLanguage.swift:33: edit: A chosen language downloads by itself. (exit 1)
+2026-12-26 21:25:01.320 [robin] voice language de did not install
+2026-12-26 21:25:01.335 [robin] voice language de did not start
+2026-12-26 21:25:01.349 [robin] voice language de did not install
+2026-12-26 21:25:01.356 [robin] voice language de did not install
+FAILED line 191: a language never downloads, and the old recogniser follows it
+FAILED line 193: the old one is another language: it does not download either
+FAILED line 195: at launch too
+FAILED line 209: a model that is not here is never started: the old recogniser stays, and it is said why
+FAILED line 210: one that does not start leaves the old one, and says so
+FAILED line 211: one that starts is the recogniser, with nothing to say
+FAILED line 213: at launch with a language whose model went: English listens, flagged
+7 failed

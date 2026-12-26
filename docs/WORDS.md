@@ -73,10 +73,10 @@ Whole phrase only, with the name, after the microphone button, or typed (`provid
 
 | Said | Effect | Kept |
 |---|---|---|
-| "use X" | `model_hands`, `model_answers` and `model_drawing` for every role that X can do | settings.json, written by the app |
+| "use X" | Tasks and answers when supported. Name drawing explicitly to change it. | settings.json, written by the app |
 | "use X for tasks / answers / drawing" | that role alone | settings.json |
-| "use X this time", "… for tasks this time" | the next request (of that role) alone, as one model with no fallback or escalation | until used. A pick of one role is not used up by another |
-| "go back to automatic" | null for the roles | settings.json |
+| "use X this time", "… for answers this time" | The next local task or, when named, the next answer uses X alone. | A new choice for that role replaces it. Other roles keep their choices. |
+| "go back to automatic" | Reset all three roles and cancel pending choices. | settings.json |
 | "which model are you using?" | each role: the pick, or "automatic, now" and the model | |
 
 A running task keeps its model, and the card says which ("The task that runs keeps Haiku."). A model that is not set up changes nothing and answers "Opus isn't set up." with a Settings button (a `task_state` with `fix: "provider"`: there is no card with a Settings button yet). A model that cannot do the role answers "Opus can't do drawing." A one-time pick of the drawing model is refused: it runs all the time. A longer request that names a model ("use Sonnet to write a poem") is a task and changes nothing. The settings stay untouched until the app has written them: the card says what will hold.

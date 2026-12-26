@@ -19,6 +19,7 @@ extension Tests {
                 try aSectionChangedMeanwhile()
                 try removingAnEntryAsks()
                 try filesThatCantBeUsed()
+                try aMissingFileThatTurnsUnreadableBeforeTheLastCheck()
                 try aFailedWriteKeepsTheText()
                 try modelRowsFollowRobind()
                 try picksKeepOtherSettings()
@@ -278,6 +279,38 @@ extension Tests {
         away.model.changeAppDraft("no robind needed")
         away.model.saveApp()
         check(within { away.apps == "## com.apple.mail\n- no robind needed\n" }, "a file is written without a connection to robind")
+    }
+
+    /// The file is missing at the first read and cannot be read at the last check before the write. That is not "still missing":
+    /// nothing is written, and the bytes that appeared stay.
+    private static func aMissingFileThatTurnsUnreadableBeforeTheLastCheck() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("robin-tasks-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("apps.md")
+        let invalid = Data([0x23, 0x23, 0x20, 0xFF, 0xFE, 0x0A])
+        var reads = 0
+        let r = SettingsModel.writeApps(.set("com.apple.mail", [lantern], expecting: nil), to: url) { u in
+            reads += 1
+            if reads == 2 { try invalid.write(to: u) }
+            return try SettingsFile.text(u)
+        }
+        check({ if case .unreadable = r { true } else { false } }(), "a file that cannot be read at the last check is reported as unreadable, not as still missing")
+        check(reads == 2, "the file is read at the start and again before the write, and not after")
+        check((try? Data(contentsOf: url)) == invalid, "the bytes that appeared are kept")
+        check(try FileManager.default.contentsOfDirectory(atPath: dir.path) == ["apps.md"], "no temporary file is left")
+
+        // A first read that fails while the file is there, and a last check that finds it readable again: not an empty file.
+        let kept = Data("## com.slack.app\n- S\n".utf8)
+        try kept.write(to: url)
+        var tries = 0
+        let again = SettingsModel.writeApps(.set("com.apple.mail", [lantern], expecting: nil), to: url) { u in
+            tries += 1
+            if tries == 1 { throw POSIXError(.EACCES) }
+            return try SettingsFile.text(u)
+        }
+        check({ if case .unreadable = again { true } else { false } }(), "a first read that fails is reported as unreadable, not as an empty file")
+        check((try? Data(contentsOf: url)) == kept, "and the file is not written over")
     }
 
     private static func aFailedWriteKeepsTheText() throws {

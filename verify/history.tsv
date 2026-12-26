@@ -437,3 +437,9 @@ ts	id	event	commit	hash	note	result
 2026-12-26T19:01:27Z	typed-language-ok	mutate	5658a11	04d6df26ac2325ab	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/typed-language-ok.txt	killed 3 of 3
 2026-12-26T19:01:30Z	voice-language-yes	run	5658a11	bf214b960e70f8f0	exit 0, 55.4 s	holds
 2026-12-26T19:10:50Z	voice-language-yes	mutate	5658a11	bf214b960e70f8f0	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/voice-language-yes.txt	killed 3 of 3
+2026-12-26T19:33:43Z	app-notes-last-read-unreadable	add	78a9c83	2802c859d264cef5	When apps.md is missing at the first read and cannot be read at the last check before the write, an app notes save reports it as unreadable, makes no write, and the bytes that appeared stay as they were.	unchecked
+2026-12-26T20:07:19Z	app-notes-last-read-unreadable	run	78a9c83	2802c859d264cef5	exit 0, 72.2 s	holds
+2026-12-26T21:47:35Z	app-notes-last-read-unreadable	mutate	78a9c83	2802c859d264cef5	killed 3, survived 1, invalid 0. 4 planted. Report in verify/mutation/app-notes-last-read-unreadable.txt	killed 3 of 4
+2026-12-26T21:48:02Z	app-notes-last-read-unreadable	amend	78a9c83	2802c859d264cef5	was {"property":"When apps.md is missing at the first read and cannot be read at the last check before the write, an app notes save reports it as unreadable, makes no write, and the bytes that appeared stay as they were.","covers":"native/macos/Robin/Sources/SettingsModel.swift","command":"./verify/tasks.sh","level":"sampled"} evidence: The mutation run showed that the first read failing is also not covered when the last check can read the file; the test now covers both reads.	unchecked
+2026-12-26T22:06:48Z	app-notes-last-read-unreadable	run	78a9c83	2802c859d264cef5	exit 0, 40.3 s	holds
+2026-12-26T22:10:06Z	app-notes-last-read-unreadable	mutate	78a9c83	2802c859d264cef5	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/app-notes-last-read-unreadable.txt	killed 4 of 4

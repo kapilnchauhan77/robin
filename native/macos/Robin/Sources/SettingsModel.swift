@@ -1829,18 +1829,19 @@ final class SettingsModel: ObservableObject {
         }
     }
 
-    private enum AppsWrite: Sendable {
+    enum AppsWrite: Sendable {
         case written(AppNotes.Read), unchanged(AppNotes.Read), mismatch(AppNotes.Read)
         case refused(AppNotes.Failure), tooBig, unreadable, failed
     }
 
     /// Reads the file as it is now, makes the one edit and writes it all at once. A change by somebody else to another
-    /// section stays. The section itself must be as the user saw it.
-    nonisolated private static func writeApps(_ edit: AppNotes.Edit, to url: URL) -> AppsWrite {
+    /// section stays. The section itself must be as the user saw it. `read` is the one read of the file, made again just
+    /// before the write: a test changes the file between the two.
+    nonisolated static func writeApps(_ edit: AppNotes.Edit, to url: URL, read: (URL) throws -> (text: String, rev: String)? = SettingsFile.text) -> AppsWrite {
         var st = stat()
         if stat(url.path, &st) == 0, st.st_size > AppNotes.fileLimit { return .tooBig }
         let current: String, rev: String
-        do { (current, rev) = try SettingsFile.text(url) ?? ("", "") } catch { return .unreadable }
+        do { (current, rev) = try read(url) ?? ("", "") } catch { return .unreadable }
         let out: String
         switch AppNotes.apply(edit, to: current) {
         case .failure(let f): return .refused(f)
@@ -1849,7 +1850,7 @@ final class SettingsModel: ObservableObject {
         if out == current { return .unchanged(readAppNotes(url)) }
         // Written over nothing that was not read: the file is the one that was.
         do {
-            guard try SettingsFile.text(url)?.rev ?? "" == rev else { return .refused(.changed) }
+            guard try read(url)?.rev ?? "" == rev else { return .refused(.changed) }
         } catch { return .unreadable }
         do { try SettingsFile.write(Data(out.utf8), to: url, mode: nil) } catch { return .failed }
         let back = readAppNotes(url)

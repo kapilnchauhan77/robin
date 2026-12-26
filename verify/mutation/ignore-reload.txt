@@ -1,16 +1,11 @@
-$ PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib --test smoke -- more_apps_are_ignored_after what_was_read_goes_when_the_rules unknown_rules_stop_every_look an_everyday_name_on_the_ignore_list a_notification_is_also_forgotten
+$ PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib --bin robind --test smoke -- more_apps_are_ignored_after what_was_read_goes_when_the_rules unknown_rules_stop_every_look an_everyday_name_on_the_ignore_list a_notification_is_also_forgotten reload_tests
 mutate ignore-reload
-files crates/robind/src/notify.rs, crates/robind/src/monitor.rs, crates/robind/src/rules.rs, crates/robind/src/main.rs
-planted 4 edits from the list you wrote.
-killed    3. The check failed on a planted defect.
-survived  1. The check passed with the defect in place.
+files crates/robind/src/main.rs
+planted 1 edits from the list you wrote.
+killed    1. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
 invalid   0. The edit left code that does not parse, so it was not run.
-score     3 of 4 caught of the defects that ran, 75%.
-
-survivors. Each is a defect the check did not notice.
-  crates/robind/src/main.rs:791  edit: skip alias resolution after reloading a nonempty ignore list
-
-next. Read each survivor: is it a gap in the check, or an edit that changes nothing? For a gap, add a case that fails with that defect in, then run this again. --min <percent> makes a lower score exit 1.
+score     1 of 1 caught of the defects that ran, 100%.
 
 What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
 A count is about the defects planted and says nothing about the ones that were not.
@@ -18,7 +13,4 @@ Edits are single and come from a fixed list, so a defect that needs two is not m
 The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
 
 every defect
-  killed    crates/robind/src/notify.rs:506  edit: retain a buffered notification when the rules file becomes unreadable. exit 101
-  killed    crates/robind/src/monitor.rs:344  edit: keep a screen observation after a rules read error. exit 101
-  killed    crates/robind/src/rules.rs:91  edit: miss a transition from no ignored applications to unreadable rules. exit 101
-  survived  crates/robind/src/main.rs:791  edit: skip alias resolution after reloading a nonempty ignore list
+  killed    crates/robind/src/main.rs:3517  edit: skip alias resolution after reloading a nonempty ignore list. exit 101

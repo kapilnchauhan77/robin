@@ -251,6 +251,70 @@ fn another_runner_can_use_the_made_up_app() {
     assert!(c.wait().unwrap().success());
 }
 
+/// The shipped path where no `claude` exists: whatever needs a session or a warm-up cannot run.
+fn bench_without_claude(home: &Home, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hands-bench"))
+        .args(["--fixtures", CASES, "--draw", "none", "--idle-ms", "0", "--claude", "/nonexistent/claude", "--assume-load", "4"])
+        .args(args)
+        .env("HOME", &home.0)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_phrase_that_robin_does_at_once_runs_as_shipped_with_no_model_and_the_check_of_a_line() {
+    let home = Home::new("instant");
+    for format in ["json", "lines"] {
+        // Search the web (a link), go to Wikipedia (the grammar's own) and open a new tab (a key, with Safari in front).
+        let r = records(&bench_without_claude(&home, &["--case", "C1", "--path", "shipped", "--format", format]));
+        let turns = of(&r, "turn");
+        assert_eq!(turns.len(), 3, "{format}");
+        assert_eq!(turns.iter().map(|t| t["via"].as_str().unwrap()).collect::<Vec<_>>(), ["quick", "direct", "quick"], "{format}");
+        for t in &turns {
+            assert_eq!((&t["path"], &t["correct"], &t["commands"], &t["commands_ok"], &t["dropped"], &t["format"]), (&json!("instant"), &json!(true), &json!(1), &json!(1), &json!(0), &json!(format)), "{t}");
+            assert!(t.get("session").is_none() && t.get("input_tokens").is_none(), "no model took a part: {t}");
+        }
+        let ms = |t: &Value, k: &str| t[k].as_f64().unwrap_or_else(|| panic!("{k}: {t}"));
+        for t in [turns[0], turns[2]] {
+            // One interval: the engine, then Hands up to its command. The parts are never added to it a second time.
+            assert_eq!((&t["ended"], &t["why"], &t["model_jobs"]), (&json!("done"), &json!("quick"), &json!(0)), "{t}");
+            assert!(ms(t, "first_command_ms") >= ms(t, "engine_ms") && ms(t, "first_command_ms") <= ms(t, "turn_ms") + 1e-6, "{t}");
+            assert!((ms(t, "turn_ms") - ms(t, "engine_ms") - ms(t, "hands_ms")).abs() < 1e-6, "{t}");
+        }
+        assert_eq!(ms(turns[1], "first_command_ms"), ms(turns[1], "turn_ms"));
+        let all = r.iter().map(Value::to_string).collect::<String>().to_lowercase();
+        for word in ["wikipedia", "porto", "new tab", "train"] {
+            assert!(!all.contains(word), "{word} in {all}");
+        }
+    }
+}
+
+#[test]
+fn the_model_path_asks_a_model_even_for_a_phrase_that_robin_does_at_once() {
+    let home = Home::new("model-only");
+    let r = records(&bench(&home, "New Tab", &["--case", "C1", "--goals", "3", "--path", "model", "--assume-load", "4"]));
+    let t = of(&r, "turn")[0];
+    assert_eq!((&t["path"], &t["session"], &t["model"], &t["correct"]), (&json!("model"), &json!("spare"), &json!("fake-haiku"), &json!(true)), "{t}");
+    assert!(t.get("via").is_none(), "{t}");
+    // As shipped, the same goal needs no model.
+    let r = records(&bench_without_claude(&home, &["--case", "C1", "--goals", "3", "--path", "shipped"]));
+    assert_eq!(of(&r, "turn")[0]["via"], "quick");
+}
+
+#[test]
+fn the_phrases_of_c7_are_heard_with_the_app_in_front_and_say_what_was_dispatched() {
+    let home = Home::new("c7");
+    let r = records(&bench_without_claude(&home, &["--case", "C7"]));
+    let phrases = of(&r, "phrase");
+    assert_eq!(phrases.len(), 200);
+    assert!(phrases.iter().all(|p| p["did"].is_string() && p["quick"].is_boolean() && p["missed"].is_boolean() && p["dispatch_ms"].is_number()));
+    assert!(phrases.iter().any(|p| p["quick"] == true && p["did"] == "key"), "Safari's tab keys go as quick actions");
+    let s = of(&r, "summary")[0];
+    assert_eq!(s["n"], 200);
+    assert!(s["missed"].is_number() && s["quick"].is_number() && s["wrong"].is_number(), "{s}");
+}
+
 // MARK: hands-eval look and plan
 
 fn saved(home: &Path) -> String {

@@ -260,6 +260,74 @@ fn a_typed_task_and_a_spoken_one_run_to_their_end_and_no_log_has_their_words() {
     }
 }
 
+/// Hands in lines mode through the real daemon, a fake `claude` and a fake app: the first line of a turn runs while the model
+/// still writes the rest, the next turn goes to the same conversation and hears only what changed, and no log has a word
+/// of the task.
+#[test]
+fn a_lines_task_runs_a_line_while_the_model_still_writes_and_its_next_turn_hears_only_what_changed() {
+    let dir = temp_dir();
+    let (audit, log, model) = (dir.join("audit.jsonl"), dir.join("log"), dir.join("model.log"));
+    let turns = serde_json::json!([["click e1\n", "look\n"], ["done \"Made it bold.\"\n"]]);
+    let child = robind(&dir)
+        .arg("--audit").arg(&audit)
+        .env("ROBIN_HANDS_FORMAT", "lines")
+        .env("FAKE_LINES", turns.to_string())
+        .env("FAKE_HOLD", "1.5")
+        .env("FAKE_LINES_LOG", &model)
+        .stderr(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    send(&mut s, serde_json::json!({"type": "typed", "id": "t1", "text": "press the Bold button", "pasted": [], "t": now_ms()}));
+    let (mut looks, mut acts, mut phases) = (0, vec![], vec![]);
+    let began = Instant::now();
+    let until = began + Duration::from_secs(40);
+    let end = loop {
+        assert!(Instant::now() < until, "no end: looks {looks}, acts {acts:?}, phases {phases:?}");
+        let Some(m) = recv(&mut s, Duration::from_secs(10)) else { continue };
+        match m["type"].as_str().unwrap() {
+            "capture_screen" => {
+                looks += 1;
+                // The second look shows the button pressed.
+                let state = if looks > 1 { serde_json::json!("on") } else { serde_json::Value::Null };
+                send(&mut s, serde_json::json!({"type": "screen", "id": m["id"], "task": m["task"], "image_b64": "QUJDRA==", "media_type": "image/jpeg",
+                    "width": 100, "height": 100, "display": {"x": 0, "y": 0, "w": 100, "h": 100}, "scale": 1, "front_app": "Notes", "pid": 1, "window": 1,
+                    "window_title": "Untitled", "snapshot": format!("s{looks}"), "hash": format!("h{looks}"), "t_captured": now_ms(),
+                    "elements": [{"id": "e1", "role": "AXButton", "label": "Bold", "state": state, "frame": {"x": 10, "y": 10, "w": 30, "h": 10}, "enabled": true},
+                        {"id": "e2", "role": "AXButton", "label": "Italic", "frame": {"x": 50, "y": 10, "w": 30, "h": 10}, "enabled": true}]}));
+            }
+            "act" => {
+                acts.push(m["action"]["kind"].as_str().unwrap().to_string());
+                assert_eq!((m["action"]["kind"].as_str(), m["action"]["el"].as_str()), (Some("press"), Some("e1")));
+                let written = std::fs::read_to_string(&model).unwrap_or_default();
+                assert!(written.contains("turn 0") && !written.contains("end 0"), "the line ran while the model still wrote, {:?} after the ask: {written}", began.elapsed());
+                send(&mut s, serde_json::json!({"type": "act_result", "id": m["id"], "ok": true, "t_done": now_ms(),
+                    "after": {"pid": 1, "app": "Notes", "window": 1, "title": "Untitled"}}));
+            }
+            "task_state" => {
+                phases.push(m["phase"].as_str().unwrap().to_string());
+                if phases.last().is_some_and(|p| p != "working") {
+                    break m;
+                }
+            }
+            _ => {}
+        }
+    };
+    assert_eq!((acts.len(), looks, end["phase"].as_str(), end["say"].as_str()), (1, 2, Some("done"), Some("Made it bold.")), "{phases:?}");
+    let written: Vec<String> = std::fs::read_to_string(&model).unwrap().lines().map(String::from).collect();
+    let first = |what: &str| written.iter().find(|l| l.starts_with(what)).unwrap_or_else(|| panic!("{what} in {written:?}")).clone();
+    let (t0, t1) = (first("turn 0"), first("turn 1"));
+    let pid = |l: &str| l.split_whitespace().nth(3).unwrap().to_string();
+    assert_eq!(pid(&t0), pid(&t1), "the task kept its conversation: {written:?}");
+    assert!(t0.ends_with("goal True changes False"), "{t0}");
+    assert!(t1.ends_with("goal False changes True"), "the next turn hears only what changed: {t1}");
+    for f in [&audit, &log] {
+        let text = std::fs::read_to_string(f).unwrap().to_lowercase();
+        assert!(!text.is_empty() && !text.contains("bold") && !text.contains("made it"), "{text}");
+    }
+}
+
 #[test]
 fn an_open_settings_window_hears_of_a_change_until_it_closes() {
     let (d, mut s, _audit) = start();

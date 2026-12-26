@@ -129,8 +129,10 @@ func tests() async {
     guard let cli = ProcessInfo.processInfo.environment["BENCH_CLI"] else { check(false, "BENCH_CLI names the built command line"); return }
     func launch(_ a: [String]) -> (Int32, String, String) {
         let proc = Process(), out = Pipe(), err = Pipe()
-        proc.executableURL = URL(fileURLWithPath: cli); proc.arguments = a
-        proc.environment = ["HOME": root.path, "CFFIXED_USER_HOME": root.path, "TMPDIR": root.path]
+        proc.executableURL = URL(fileURLWithPath: "transcribe-bench.sh").absoluteURL
+        proc.currentDirectoryURL = root
+        proc.arguments = a
+        proc.environment = ["TRANSCRIBE_BENCH_BIN": cli, "HOME": root.path, "CFFIXED_USER_HOME": root.path, "TMPDIR": root.path, "PATH": "/usr/bin:/bin"]
         proc.standardOutput = out; proc.standardError = err
         try! proc.run(); proc.waitUntilExit()
         return (proc.terminationStatus, String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self),
@@ -138,7 +140,7 @@ func tests() async {
     }
     let one = folder([good])
     for (name, a, why) in [("no arguments", [String](), "usage"), ("empty reference", args(folder([("zebra", text("."), wav())])), "no words"),
-                           ("locale without a model", args(one, "xx-ZZ"), "not installed")] {
+                           ("relative folder and locale without a model", ["--transcribe-bench", one.lastPathComponent, "--locale", "xx-ZZ"], "not installed")] {
         let (code, out, err) = launch(a)
         check(code == 2 && out.isEmpty && err.contains(why) && !err.contains("zebra") && !err.contains(root.path), "command line refuses: \(name)")
     }

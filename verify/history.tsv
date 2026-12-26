@@ -522,4 +522,10 @@ ts	id	event	commit	hash	note	result
 2026-12-26T20:19:56Z	status-dot	sync	d16814a	1152fd63bb7c94f7	DotLink and StatusSetup are unchanged from 63aea05. The status tests passed with simulated link and email outcomes and caught all three altered transitions.	holds
 2026-12-26T20:23:18Z	opencode-contained	mutate	9c5a2f7	625b5d73a6d1696b	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/opencode-contained.txt	killed 3 of 3
 2026-12-26T20:23:44Z	opencode-contained	sync	9c5a2f7	625b5d73a6d1696b	A synthetic picture reached the loopback server only with approval enabled on that same session. Revocation blocked the next picture. The test caught all three scoped faults including refusal of an approved image.	holds
+2026-12-26T20:33:22Z	instant-grammar	run	03bc171	5908727a6997a417	exit 0, 156.1 s	holds
+2026-12-26T20:54:56Z	instant-grammar	mutate	03bc171	5908727a6997a417	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/instant-grammar.txt	killed 3 of 3
+2026-12-26T20:54:59Z	quick-phrase-path	run	03bc171	7fbc60e644224192	exit 0, 233.7 s	holds
 2026-12-26T21:01:58Z	screen-size	mutate	0311c07	f205a16c8164a6a7	killed 12, survived 0, invalid 0. 12 planted. Report in verify/mutation/screen-size.txt	killed 12 of 12
+2026-12-26T21:14:26Z	quick-phrase-path	mutate	03bc171	7fbc60e644224192	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/quick-phrase-path.txt	killed 2 of 2
+2026-12-26T21:15:00Z	instant-grammar	sync	03bc171	5908727a6997a417	Page up and page down set a direction and a full page on the first request. Only a recognised browser accepts reload. The grammar tests caught all three changed-line faults at 03bc171.	holds
+2026-12-26T21:15:03Z	quick-phrase-path	sync	03bc171	7fbc60e644224192	At 03bc171 direct web search, immediate paging, browser reload and explicit restart were exercised with synthetic input. Both changes to restart handling failed the tests. A separate test covers a missing app name between recognition and action.	holds

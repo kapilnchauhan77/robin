@@ -1,0 +1,19 @@
+# made by 100x verify mutate
+# command: ./scripts/test-swift.sh --bar
+# defect: native/macos/Robin/Sources/Bar.swift:277 edit: Leave the status and history text over untinted glass.
+# exit: 1
+# digest: 7dca65ab11c31bb5
+FAIL  bar-contrast. a planted defect made the check fail at native/macos/Robin/Sources/Bar.swift:277: edit: Leave the status and history text over untinted glass. (exit 1)
+2026-12-27 00:08:04.431 [robin] card shown chars=5 at -1958,1571 75x39 ttl=8000ms
+2026-12-27 00:08:04.431 [robin] card hidden
+2026-12-27 00:08:04.435 [robin] card shown chars=5 at -1958,1557 75x39 ttl=8000ms
+2026-12-27 00:08:04.435 [robin] card hidden
+2026-12-27 00:08:04.436 [robin] card shown chars=5 at -1958,1513 75x39 ttl=8000ms
+2026-12-27 00:08:04.436 [robin] card hidden
+2026-12-27 00:08:04.442 [robin] card shown chars=5 at -1958,1571 75x39 ttl=8000ms
+2026-12-27 00:08:04.442 [robin] card hidden
+FAILED line 289: error contrast over 1.0 was 2.901758402174768, expected at least 4.5
+FAILED line 289: history contrast over 1.0 was 3.932369911584861, expected at least 4.5
+FAILED line 289: error contrast over 0.08 was 2.901758402174768, expected at least 4.5
+FAILED line 289: history contrast over 0.08 was 3.932369911584861, expected at least 4.5
+4 failed

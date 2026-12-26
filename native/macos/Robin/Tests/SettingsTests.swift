@@ -22,6 +22,8 @@ private final class FakeRobind {
     var restarts = 0
     enum Restart { case works, never, refused, reachesTheOldOneFirst }
     var restart = Restart.works
+    /// A robind that applies every key at once and says its models and choices (docs/BRAINS.md). The default is an older one.
+    var appliesAtOnce = false
     /// Words that count, for `rule_check`.
     var words: (String) -> [String] = { _ in [] }
     var peopleDone: [String: Any]? = ["ok": true]
@@ -123,7 +125,8 @@ private final class FakeRobind {
         for (k, value) in mine { v[k] = ["value": value, "source": "file", "problem": NSNull()] }
         s["settings"] = v
         s["settings_file"] = file(files.settings)
-        s["restart_needed"] = (mine["brain"] as? String ?? "codex") == runs ? [] : ["brain"]
+        s["restart_needed"] = appliesAtOnce || (mine["brain"] as? String ?? "codex") == runs ? [] : ["brain"]
+        if !appliesAtOnce { s["models"] = nil; s["choices"] = nil }
         s["ai"] = ai ?? ["answering": runs, "codex": ["state": "ready"], "claude": ["state": "ready"]]
         s["work"] = ["busy": busy, "jobs": []] as [String: Any]
         s["busy"] = stops ?? (busy ? ["task"] : [])
@@ -178,6 +181,7 @@ extension Tests {
             try settingsThatCantBeWritten()
             try changesInARow()
             try switchingTheAI()
+            try aSwitchThatStopsNothingAsksNothing()
             try aSignInThatDidNotWork()
             try rulesAreAddedToTheFileAsItIs()
             try aRuleThatIsNotInTheFile()
@@ -269,10 +273,12 @@ extension Tests {
         check(r.model.brainFault == nil, "a good value")
 
         // The text below the two AIs.
-        func below(_ brain: String, _ fallback: Bool?, hands: Bool = false) throws -> String {
+        func below(_ brain: String, _ fallback: Bool?, hands: Bool = false, picks: (hands: String?, answers: String?) = (nil, nil)) throws -> String {
             try decoded(change(healthy()) {
                 $0["settings"] = change($0["settings"] as! [String: Any]) { $0["brain"] = ["value": brain, "source": "file", "problem": NSNull()] }
                 $0["ai"] = change($0["ai"] as! [String: Any]) { $0["fallback"] = fallback }
+                func model(_ value: String?) -> [String: Any] { ["value": value ?? NSNull(), "source": value == nil ? "default" : "file", "problem": NSNull(), "active": value ?? NSNull()] }
+                $0["models"] = ["hands": model(picks.hands), "answers": model(picks.answers), "drawing": model(nil)]
             }).whoAnswers(handsOnCodex: hands)
         }
         let other = "If the one you pick can’t answer, Robin uses the other."
@@ -280,6 +286,12 @@ extension Tests {
         check(try below("codex", true, hands: true) == other, "tasks on Codex")
         check(try below("claude", false) == "Robin uses only Claude." && below("codex", false) == "Robin uses only Codex.", "no promise that robind doesn't keep")
         check(try below("codex", nil).isEmpty, "nor one that it doesn't know of")
+        // A model picked for tasks runs them, whatever the first AI for tasks would have been.
+        check(try below("codex", true, picks: ("claude/sonnet", nil)) == other + " Tasks that click and type use Sonnet.", "tasks on the pick")
+        check(try below("claude", false, hands: true, picks: ("codex/gpt-6.1-terra", nil)) == "Robin uses only Claude. Tasks that click and type use gpt-6.1-terra.", "a pick that is not a row of the picker")
+        // A model picked for answers is the one that answers, and it has no other AI unless the fallback is on.
+        check(try below("codex", false, picks: (nil, "claude/opus")) == "Answers use Opus. Robin asks no other AI.", "answers on the pick")
+        check(try below("codex", true, picks: (nil, "claude/opus")) == "Answers use Opus. If it can’t answer, Robin uses another AI. Tasks that click and type go to Claude first.", "with the fallback")
 
         // Names of people while Robin learns no new ones.
         let learns = "From Slack, Teams, WhatsApp and Messages. Never what was said."
@@ -687,6 +699,21 @@ extension Tests {
         r.model.pick(.codex)
         check(within { r.restarts == 4 && r.model.switching == nil } && !r.model.stopped && r.model.live, "a robind that is still there has not stopped")
         check(r.model.waitsForRestart && r.model.headline.line == "Codex is picked, but Robin didn’t restart." && r.model.notes[.brain] == nil, "and the headline says what happened")
+    }
+
+    /// robind applies a pick to the next request: nothing stops, so nothing is asked. Only an older one restarts.
+    static func aSwitchThatStopsNothingAsksNothing() throws {
+        let r = try FakeRobind()
+        defer { r.remove() }
+        r.appliesAtOnce = true
+        r.busy = true
+        r.tell()
+        r.model.pick(.claude)
+        check(r.model.sheet == nil && within { r.model.notes[.brain] == .saved } && r.settings()["brain"] as? String == "claude", "a running task is no reason to ask")
+        check(r.restarts == 0 && r.model.picked == .claude && r.model.live, "robind was not restarted")
+        // The restart button still tells what a restart stops.
+        r.model.restart(.robind)
+        check(r.model.sheet == .restart(.robind, stops: "This stops what Robin is doing: 1 task."), "a restart does")
     }
 
     static func aSignInThatDidNotWork() throws {

@@ -8,8 +8,12 @@ struct GeneralTab: View {
         SettingsGroup {
             speak
             voice
+            SpeechPauseRow(model: model)
         }
         SettingsGroup {
+            KeyRow(model: model, key: .shortcut, row: .shortcut, title: "Open Robin with",
+                   sub: "Opens the command bar where you type. Press it again to close.")
+            KeyRow(model: model, key: .talkKey, row: .talkKey, title: "Hold to talk", sub: "Hold these keys and talk. Robin needs no name.")
             login
             quiet
         }

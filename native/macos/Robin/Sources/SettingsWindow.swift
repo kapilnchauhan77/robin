@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// The settings window: three tabs over one model, opened from the menu bar.
+/// The settings window: four tabs over one model, opened from the menu bar.
 @MainActor
 final class SettingsWindow: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NSMenuItemValidation {
     private let model: SettingsModel
@@ -94,6 +94,7 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate, NSToolbarDeleg
         let symbol = switch tab {
         case .status: "waveform.path.ecg"
         case .general: "slider.horizontal.3"
+        case .tasks: "checklist"
         case .privacy: "lock"
         }
         i.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tab.title)
@@ -150,6 +151,7 @@ struct SettingsRoot: View {
                 switch model.tab {
                 case .status: StatusTab(model: model)
                 case .general: GeneralTab(model: model)
+                case .tasks: TasksTab(model: model)
                 case .privacy: PrivacyTab(model: model)
                 }
             }

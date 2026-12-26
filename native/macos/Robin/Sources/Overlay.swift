@@ -47,7 +47,11 @@ class EscKey {
             installed = true
             EscKey.target = self
             var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-            InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
+            InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
+                // The keys of the command bar (Bar.swift) come through here too: only id 1 is Esc.
+                var id = EventHotKeyID()
+                GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
+                guard id.id == 1 else { return OSStatus(eventNotHandledErr) }
                 DispatchQueue.main.async { MainActor.assumeIsolated { EscKey.target?.onPress?() } }
                 return noErr
             }, 1, &spec, nil, nil)
@@ -147,6 +151,12 @@ final class AnswerOverlay {
         get { card.screen }
         set { card.screen = newValue }
     }
+    var markHeight: (() -> CGFloat)? {
+        get { card.markHeight }
+        set { card.markHeight = newValue }
+    }
+    /// The bar under which the card sits grew or went: the card moves.
+    func relayout() { if card.isShowing { card.relayout() } }
     /// Called once all marks are drawn or a card is up (for the docs snapshot in test mode).
     var afterDraw: (() -> Void)?
 
@@ -256,6 +266,8 @@ final class Card {
     private lazy var lineH = ceil(text.font.map(NSLayoutManager().defaultLineHeight) ?? 0)
     var onVisibility: (() -> Void)?
     var screen: (() -> NSScreen?)?
+    /// The height of what the card sits under: the mark's 30, or the open command bar's.
+    var markHeight: (() -> CGFloat)?
     /// Room kept under the text for buttons, a minimum width, and a callback with the placed frame (choice card).
     var extraBottom: CGFloat = 0
     var minWidth: CGFloat = 0
@@ -298,7 +310,7 @@ final class Card {
     private func top() -> (NSScreen, CGFloat)? {
         guard let s = screen?() ?? NSScreen.main else { return nil }
         let pillTop = s.safeAreaInsets.top > 0 ? s.frame.maxY - s.safeAreaInsets.top - 6 : s.visibleFrame.maxY - 6
-        return (s, pillTop - 30 - 8)
+        return (s, pillTop - (markHeight?() ?? 30) - 8)
     }
 
     /// A read or summarized answer runs to several lines.
@@ -549,6 +561,10 @@ final class ChoiceCard: CardWithButtons {
     var screen: (() -> NSScreen?)? {
         get { card.screen }
         set { card.screen = newValue }
+    }
+    var markHeight: (() -> CGFloat)? {
+        get { card.markHeight }
+        set { card.markHeight = newValue }
     }
 
     init(daemon: Daemon) {

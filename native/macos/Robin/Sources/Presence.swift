@@ -25,6 +25,24 @@ final class PresenceMark {
     /// The words of the current utterance (local display only), shown while listening.
     private var transcript = ""
     var panelForSnapshot: NSPanel { panel }
+    /// The open command bar is the mark: it shows the same states, so the mark steps aside while it is open.
+    var covered = false {
+        didSet {
+            guard covered != oldValue else { return }
+            if covered {
+                gen += 1
+                panel.orderOut(nil)
+                panel.alphaValue = 0
+                shown = false
+            } else if state != "idle" || ambientRest {
+                apply(state: state, label: nil)
+            }
+        }
+    }
+    /// Step and time of a task that the user minimised the bar over: "Step 3 \u{00B7} 0:12". Only while the mark is working.
+    var tail: String? {
+        didSet { if tail != oldValue && state == "acting" && !covered { apply(state: state, label: nil) } }
+    }
     /// P6 drag-in: files or text dropped on the mark, as the `dropped` message for robind (the app sends it).
     var onDrop: (([String: Any]) -> Void)?
     private var dragMonitor: Any?
@@ -324,8 +342,9 @@ final class PresenceMark {
         case "heard", "error": currentLabel = String((text ?? "").prefix(40))
         default: if let t = text { currentLabel = String(t.prefix(40)) }
         }
-        let hasLabel = !currentLabel.isEmpty
-        label.stringValue = currentLabel
+        let shownLabel = [currentLabel, state == "acting" ? tail ?? "" : ""].filter { !$0.isEmpty }.joined(separator: " \u{00B7} ")
+        let hasLabel = !shownLabel.isEmpty
+        label.stringValue = shownLabel
         label.isHidden = !hasLabel
         label.textColor = state == "error" ? hex(0xFF8A8A) : NSColor.white.withAlphaComponent(0.92)
 
@@ -362,14 +381,19 @@ final class PresenceMark {
         show(width: w, pickScreen: wasResting && !resting)
     }
 
+    /// The top edge of the mark on a display: under the notch or the menu bar. The command bar opens at the same edge.
+    static func top(of s: NSScreen) -> CGFloat {
+        s.safeAreaInsets.top > 0 ? s.frame.maxY - s.safeAreaInsets.top - 6 : s.visibleFrame.maxY - 6
+    }
+
     private func frame(width: CGFloat) -> NSRect {
         guard let s = screen ?? NSScreen.main else { return NSRect(x: 0, y: 0, width: width, height: height) }
-        let top = s.safeAreaInsets.top > 0 ? s.frame.maxY - s.safeAreaInsets.top - 6 : s.visibleFrame.maxY - 6
-        return NSRect(x: (s.frame.midX - width / 2).rounded(), y: top - height, width: width, height: height)
+        return NSRect(x: (s.frame.midX - width / 2).rounded(), y: PresenceMark.top(of: s) - height, width: width, height: height)
     }
 
     /// The mark goes to the display with the pointer when it appears or wakes from resting, or when its own is gone.
     private func show(width: CGFloat, pickScreen: Bool = false) {
+        if covered { lastWidth = width; return }
         gen += 1
         let old = screen
         screen = attached

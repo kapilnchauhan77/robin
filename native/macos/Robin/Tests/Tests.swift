@@ -36,6 +36,8 @@ struct Tests {
         openerTests()
         inkTests()
         pauseTests()
+        barLogicTests()
+        barTests()
         growingAnswer()
         jobOfAnAnswer()
         growingCardStaysInPlace()

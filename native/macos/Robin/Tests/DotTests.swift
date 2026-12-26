@@ -260,7 +260,9 @@ extension Tests {
         check(run("mail.dot_send", other).error == "not_allowed", "macOS did not allow it")
         answer = { _ in .success(NSAppleEventDescriptor(string: "sent")) }
         check(run("mail.dot_send", other).ok, "and after the user allowed it, it goes")
-        check(calls.filter { $0.handler == "dotSend" }.count == 3, "three scripts: one that went, two that did not")
+        let subjects = calls.filter { $0.handler == "dotSend" }.compactMap { $0.params.first }
+        check(subjects == ["Robin R-AB23", "Robin R-CD45", "Robin R-CD45", "Robin R-CD45"],
+              "Only the second message can retry, after two refusals and before acceptance")
 
         // Mail took it and did not answer: nobody knows, so it stays closed to a second try.
         var silent = ask; silent["ref"] = "R-EF67"

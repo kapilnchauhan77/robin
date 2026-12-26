@@ -3156,7 +3156,7 @@ mod tests {
         let bin = dir.join("fake-agent");
         std::fs::write(&bin, "#!/bin/sh\nsleep 300 &\necho $$ $! > pids.tmp\nmv pids.tmp pids\nwait\n").unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let job = Job { id: "j".into(), agent: Agent::Claude, args: vec![], stdin: None, cwd: dir.into(), mkdir: false, answer_file: dir.join("a.md"), robin_codex_home: false, claude_json: false, timeout_ms: 3_600_000.0, track: None };
+        let job = Job { id: "j".into(), agent: Agent::Claude, args: vec![], stdin: None, cwd: dir.into(), mkdir: false, answer_file: dir.join("a.md"), robin_codex_home: false, claude_json: false, timeout_ms: 3_600_000.0, track: None, copy_of: None };
         (job, bin)
     }
 

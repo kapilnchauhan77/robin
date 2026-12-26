@@ -1841,13 +1841,6 @@ fn ps_parent(pid: i32) -> Option<(i32, String)> {
     Some((pp.trim().parse().ok()?, exe.trim().to_string()))
 }
 
-/// One agent run (docs/AGENTS.md): the agent's own CLI in the folder, prompt on stdin, with `ROBIN_AGENT_JOB` set so its hooks
-/// stay quiet, the usual tool folders on PATH (a login item gets a bare one), killed at the time limit. The answer:
-/// Codex's `-o` file or the standard output, saved to the answer file when there is one. Untrusted: shown only.
-async fn run_agent_job(job: agents::Job) -> Result<agents::Done, String> {
-    run_agent_job_counting(job, |_| {}).await
-}
-
 /// PATH with the usual tool folders first.
 fn tool_path(home: &std::path::Path) -> std::ffi::OsString {
     let mut path: Vec<PathBuf> = [".local/bin", ".cargo/bin", ".bun/bin"].iter().map(|d| home.join(d)).collect();
@@ -1856,7 +1849,9 @@ fn tool_path(home: &std::path::Path) -> std::ffi::OsString {
     std::env::join_paths(path).unwrap_or_default()
 }
 
-/// [`run_agent_job`], counting the output lines (Codex `--json` events) as the job's progress.
+/// One agent run (docs/AGENTS.md): the agent's own CLI in the folder, prompt on stdin, with `ROBIN_AGENT_JOB` set so its hooks
+/// stay quiet, the usual tool folders on PATH (a login item gets a bare one), killed at the time limit. The answer:
+/// Codex's `-o` file or the standard output, saved to the answer file when there is one. Untrusted: shown only.
 async fn run_agent_job_counting(job: agents::Job, on_line: impl FnMut(u32)) -> Result<agents::Done, String> {
     let bin = match job.agent {
         agents::Agent::Claude => robind::brain::find_claude(),

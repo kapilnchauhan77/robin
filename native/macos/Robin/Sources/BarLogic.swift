@@ -311,3 +311,126 @@ struct Shortcut: Equatable, Sendable {
             | (mods.contains(.cmd) ? UInt32(cmdKey) : 0) | (mods.contains(.shift) ? UInt32(shiftKey) : 0)
     }
 }
+
+// MARK: place of the bar and the mark
+
+/// The three places along the top of a display where the bar and the mark sit (docs/ui.md U15, S19).
+enum BarAnchor: String, CaseIterable, Sendable {
+    case left, center, right
+
+    /// What VoiceOver offers to move the bar there.
+    var action: String {
+        switch self {
+        case .left: "Move bar left"
+        case .center: "Move bar to center"
+        case .right: "Move bar right"
+        }
+    }
+}
+
+/// One display, as far as the place of the bar depends on it.
+struct BarScreen: Equatable, Sendable {
+    var frame: CGRect
+    /// Without the menu bar and the Dock.
+    var visible: CGRect
+    /// The notch's height, 0 without one.
+    var topInset: CGFloat
+
+    /// The top edge of the mark and the bar: under the notch or the menu bar.
+    var top: CGFloat { topInset > 0 ? frame.maxY - topInset - 6 : visible.maxY - 6 }
+}
+
+enum BarPlace {
+    /// The UserDefaults key of the anchor.
+    static let key = "barAnchor"
+    /// The least between the bar and the edge of what is visible.
+    static let margin: CGFloat = 12
+
+    /// What was chosen, centre when nothing or something unknown is kept.
+    static func stored(_ d: UserDefaults) -> BarAnchor { d.string(forKey: key).flatMap(BarAnchor.init(rawValue:)) ?? .center }
+    static func store(_ a: BarAnchor, in d: UserDefaults) { d.set(a.rawValue, forKey: key) }
+
+    /// The left edge of something `width` wide, kept inside what is visible.
+    static func clamp(x: CGFloat, width: CGFloat, on s: BarScreen) -> CGFloat {
+        min(max(x, s.visible.minX), max(s.visible.minX, s.visible.maxX - width))
+    }
+
+    /// The left edge at an anchor. The middle is the display's, which is where the notch is.
+    static func x(_ a: BarAnchor, width: CGFloat, on s: BarScreen) -> CGFloat {
+        switch a {
+        case .left: clamp(x: s.visible.minX + margin, width: width, on: s)
+        case .center: clamp(x: (s.frame.midX - width / 2).rounded(), width: width, on: s)
+        case .right: clamp(x: (s.visible.maxX - margin - width).rounded(), width: width, on: s)
+        }
+    }
+
+    /// The anchor nearest to where the middle of the bar was let go. A tie is the centre.
+    static func nearest(midX: CGFloat, width: CGFloat, on s: BarScreen) -> BarAnchor {
+        var best = BarAnchor.center
+        var gap = abs(midX - (x(.center, width: width, on: s) + width / 2))
+        for a in [BarAnchor.left, .right] {
+            let g = abs(midX - (x(a, width: width, on: s) + width / 2))
+            if g < gap { best = a; gap = g }
+        }
+        return best
+    }
+
+    /// The display a point is on, as NSMouseInRect decides it (not flipped: the top edge belongs to the display, the bottom
+    /// one does not). nil: in no display.
+    static func screen(at p: CGPoint, in frames: [CGRect]) -> Int? {
+        frames.firstIndex { p.x >= $0.minX && p.x < $0.maxX && p.y > $0.minY && p.y <= $0.maxY }
+    }
+}
+
+/// A pull on the glass of the bar: along the top of the display, and only once it has gone a few points, so that a click on
+/// the glass stays a click.
+struct BarDrag: Equatable, Sendable {
+    static let slop: CGFloat = 4
+    private let mouse: CGFloat, left: CGFloat
+    private(set) var moved = false
+
+    init(mouseX: CGFloat, left: CGFloat) { mouse = mouseX; self.left = left }
+
+    /// The left edge of the bar while the pointer is at `x`. nil while it is still a click.
+    mutating func move(to x: CGFloat, width: CGFloat, on s: BarScreen) -> CGFloat? {
+        if !moved {
+            guard abs(x - mouse) >= BarDrag.slop else { return nil }
+            moved = true
+        }
+        return BarPlace.clamp(x: left + x - mouse, width: width, on: s)
+    }
+}
+
+// MARK: sound level
+
+/// How the dot of a listening mark or bar shows the microphone (docs/ui.md UI24).
+enum MicDot {
+    /// The dot grows by this much at the loudest.
+    static let grow: CGFloat = 0.75
+
+    /// The size of the dot, 1 for its own, at a level from 0 (a quiet room) to 1. With Reduce Motion it never changes.
+    static func scale(level: Float, reduceMotion: Bool) -> CGFloat {
+        guard !reduceMotion, level.isFinite else { return 1 }
+        return 1 + grow * CGFloat(min(1, max(0, level)))
+    }
+}
+
+/// Who looks at the microphone's level. Ears measures only while somebody does: the first to ask starts it, the last to leave
+/// stops it. The level comes from the audio Robin listens to anyway: nothing here opens the microphone.
+@MainActor
+final class LevelFeed {
+    private var users: [String: @MainActor (Float) -> Void] = [:]
+    /// Told when the first user came (true) and when the last one went (false).
+    var measuring: (Bool) -> Void = { _ in }
+
+    var isMeasuring: Bool { !users.isEmpty }
+
+    /// `f` nil: `who` no longer looks.
+    func use(_ who: String, _ f: (@MainActor (Float) -> Void)?) {
+        let was = isMeasuring
+        if let f { users[who] = f } else { users.removeValue(forKey: who) }
+        if isMeasuring != was { measuring(isMeasuring) }
+    }
+
+    func send(_ level: Float) { for f in users.values { f(level) } }
+}

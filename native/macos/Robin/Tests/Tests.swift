@@ -28,7 +28,9 @@ struct Tests {
                 appNames()
                 tasksTests()
             case "mark": markReturnTests()
-            case "bar": barTests()
+            case "bar":
+                barTests()
+                barPlaceTests()
             case "dot": dotTests()
             case "settle": settleTests()
             default: print("Unknown test group."); exit(2)
@@ -62,6 +64,7 @@ struct Tests {
         pauseTests()
         barLogicTests()
         barTests()
+        barPlaceTests()
         growingAnswer()
         jobOfAnAnswer()
         growingCardStaysInPlace()

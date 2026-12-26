@@ -123,6 +123,12 @@ final class BarController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     var openSettings: () -> Void = {}
     /// The display the mark is on.
     var screen: () -> NSScreen? = { NSScreen.main }
+    /// That display as the place of the bar needs it. The tests bring a made-up one.
+    var geometry: (() -> BarScreen?)?
+    /// The bar opens where the pointer is: the mark goes to that display first, unless it shows something.
+    var beforeOpen: () -> Void = {}
+    /// Somebody needs the microphone's level (true), or no longer does (false): the dot of a listening bar.
+    var onWantsLevel: (Bool) -> Void = { _ in }
     /// The height or the presence of the bar changed: cards under it move.
     var onFrame: () -> Void = {}
     /// The mark covered by an open bar, and what it says while the bar is minimised.
@@ -131,6 +137,11 @@ final class BarController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     /// A task started or ended (the menu item "Stop task").
     var onRunning: (Bool) -> Void = { _ in }
     private let now: () -> Date
+    private let reduceMotion: () -> Bool
+    /// Where the anchor is kept. nil: nowhere (a test run keeps no preference of the user's).
+    private let defaults: UserDefaults?
+    /// Where the bar sits along the top of the display.
+    private(set) var anchor: BarAnchor
 
     // MARK: state
     private(set) var mode = Mode.closed
@@ -154,7 +165,7 @@ final class BarController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     // MARK: windows and timers
     let panel: BarPanel
-    private let effect = NSVisualEffectView()
+    private let effect = BarGlass()
     private let tint = CALayer()
     private let dot = CALayer()
     private let arc = CAShapeLayer()
@@ -178,23 +189,30 @@ final class BarController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private var listenWork: DispatchWorkItem?
     private var reconnectWork: DispatchWorkItem?
     private var face = BarFace.of(.init())
-    private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+    private var drag: BarDrag?
+    private var wantsLevel = false
 
     static let width: CGFloat = 520
     static let row: CGFloat = 44
     static let radius: CGFloat = 14
 
     /// `panel`: the tests bring one that never comes on the screen.
-    init(link: BarLink, keys: GlobalKeys, panel: BarPanel = BarController.makePanel(), now: @escaping () -> Date = Date.init) {
+    init(link: BarLink, keys: GlobalKeys, panel: BarPanel = BarController.makePanel(), now: @escaping () -> Date = Date.init,
+         defaults: UserDefaults? = nil, reduceMotion: @escaping () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }) {
         self.link = link
         self.keys = keys
         self.panel = panel
         self.now = now
+        self.defaults = defaults
+        self.reduceMotion = reduceMotion
+        anchor = defaults.map(BarPlace.stored) ?? .center
         super.init()
         build()
         link.onTask = { [weak self] t in self?.taskChanged(t) }
         link.onHeard = { [weak self] h in self?.heardWords(h) }
         link.onTyped = { [weak self] id, how in self?.typedTaken(id, how) }
+        effect.onPull = { [weak self] phase, x in self?.pull(phase, x: x) }
+        panel.setAccessibilityCustomActions(accessibilityActions())
         keys.onPress = { [weak self] slot in self?.keyPressed(slot) }
         keys.onRelease = { [weak self] slot in self?.keyReleased(slot) }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
@@ -259,6 +277,38 @@ final class BarController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     func toggle() {
         if mode == .open && hasKeyboard { close() } else if mode == .open { takeKeyboard() } else { open(keyboard: true) }
     }
+
+    /// What "Try it" of the Status tab made of the bar.
+    enum Prefill: Equatable {
+        /// The words are in the field, not sent.
+        case put
+        /// The field holds the user's own words: they stay.
+        case keptDraft
+        /// A task or an approval is on: the bar shows it and nothing is written.
+        case busy
+    }
+
+    /// Opens the bar with `text` in the field and sends nothing. A draft, a running task and an approval are never written over.
+    @discardableResult
+    func prefill(_ text: String) -> Prefill {
+        if running || approvalUp() {
+            open(keyboard: false)
+            return .busy
+        }
+        open(keyboard: true)
+        guard field.stringValue.isEmpty, editor.string.isEmpty else { return .keptDraft }
+        field.stringValue = text
+        editor.string = text
+        editor.setSelectedRange(NSRange(location: text.utf16.count, length: 0))
+        refresh()
+        return .put
+    }
+
+    /// An approval card is up.
+    var approvalUp: () -> Bool = { ChoiceCard.takesEsc }
+
+    /// The pick of the model changed somewhere else (the menu bar): the button says it.
+    func pickerChanged() { refresh() }
 
     // MARK: window
 
@@ -357,6 +407,7 @@ final class BarController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     func open(keyboard: Bool) {
         let was = mode
+        if was == .closed { beforeOpen() }
         mode = .open
         endGoneIfOld()
         refresh()
@@ -364,9 +415,9 @@ final class BarController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         if was != .open {
             onCover(true)
             onTail(nil)
-            panel.alphaValue = reduceMotion ? 1 : 0
+            panel.alphaValue = reduceMotion() ? 1 : 0
             panel.orderFrontRegardless()
-            if !reduceMotion { NSAnimationContext.runAnimationGroup { $0.duration = 0.12; panel.animator().alphaValue = 1 } }
+            if !reduceMotion() { NSAnimationContext.runAnimationGroup { $0.duration = 0.12; panel.animator().alphaValue = 1 } }
             onFrame()
         }
         if keyboard { takeKeyboard() }
@@ -387,6 +438,7 @@ final class BarController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     private func hide(to m: Mode) {
         mode = m
+        drag = nil
         giveBack()
         cancelClose()
         panel.orderOut(nil)
@@ -662,7 +714,7 @@ final class BarController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                 guard let self else { return }
                 self.closeWork = nil
                 guard self.mode == .open, self.task?.phase.ended == true else { return }
-                if self.hovering || self.hasKeyboard || !self.field.stringValue.isEmpty { return self.arm(after: 2) }
+                if self.hovering || self.hasKeyboard || self.dragging || !self.field.stringValue.isEmpty { return self.arm(after: 2) }
                 self.close()
             }
         }
@@ -675,22 +727,7 @@ final class BarController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private func showModelMenu() {
         let rows = picker.rows(), picked = picker.picked()
         let menu = NSMenu()
-        menu.autoenablesItems = false
-        menu.addItem(NSMenuItem.sectionHeader(title: "Model for tasks"))
-        for r in rows {
-            let item = NSMenuItem(title: r.name, action: #selector(modelPicked(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = r.value ?? ""
-            item.state = r.value == picked ? .on : .off
-            item.isEnabled = r.ready
-            let second = r.ready ? r.note : (r.reason ?? "")
-            let s = NSMutableAttributedString(string: r.name, attributes: [.font: NSFont.menuFont(ofSize: 0)])
-            if !second.isEmpty {
-                s.append(NSAttributedString(string: "\n" + second, attributes: [.font: NSFont.menuFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]))
-            }
-            item.attributedTitle = s
-            menu.addItem(item)
-        }
+        ModelMenu.fill(menu, rows: rows, picked: picked, target: self, action: #selector(modelPicked(_:)))
         menu.addItem(.separator())
         let settings = NSMenuItem(title: "Settings\u{2026}", action: #selector(menuSettings), keyEquivalent: "")
         settings.target = self
@@ -750,6 +787,7 @@ final class BarController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let c = BarFace.Context(task: shownTask, typing: hasKeyboard && !field.stringValue.isEmpty, escArmed: escArmedAt != nil,
                                 reconnecting: reconnecting, heard: heard?.text)
         face = BarFace.of(c)
+        syncLevel()
         guard mode != .closed || panel.isVisible else { return }
         layout()
         announce()
@@ -845,12 +883,12 @@ final class BarController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         CATransaction.commit()
         arc.removeAnimation(forKey: "spin")
         dot.removeAnimation(forKey: "pulse")
-        if f.spinning && !reduceMotion && mode == .open {
+        if f.spinning && !reduceMotion() && mode == .open {
             let a = CABasicAnimation(keyPath: "transform.rotation.z")
             a.fromValue = 0; a.toValue = -2 * Double.pi; a.duration = 0.9; a.repeatCount = .infinity
             arc.add(a, forKey: "spin")
         }
-        if f.dot == .listening && !reduceMotion && mode == .open {
+        if f.dot == .listening && !reduceMotion() && mode == .open {
             let a = CABasicAnimation(keyPath: "opacity")
             a.fromValue = 0.5; a.toValue = 1.0; a.duration = 0.6; a.autoreverses = true; a.repeatCount = .infinity
             dot.add(a, forKey: "pulse")
@@ -897,13 +935,79 @@ final class BarController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     // MARK: place
 
-    /// Where the mark sits: the top edge is the mark's, the middle is the display's.
+    /// Where the mark sits: the top edge is the mark's, the left edge is the anchor's. While the bar is pulled it keeps its place.
     func place() {
-        guard let s = screen() ?? NSScreen.main else { return }
+        guard let g = geometry?() ?? (screen() ?? NSScreen.main).map(BarScreen.init) else { return }
         let h = BarController.row * (face.twoRows ? 2 : 1) + (historyIsOpen ? histHeight(shownHistory) : 0)
-        let f = NSRect(x: (s.frame.midX - BarController.width / 2).rounded(), y: PresenceMark.top(of: s) - h, width: BarController.width, height: h)
+        let x = dragging ? BarPlace.clamp(x: panel.frame.minX, width: BarController.width, on: g) : BarPlace.x(anchor, width: BarController.width, on: g)
+        let f = NSRect(x: x, y: g.top - h, width: BarController.width, height: h)
         if mode == .open { panel.setFrame(f, display: true) } else { panel.setFrame(f, display: false) }
     }
+
+    // MARK: pull
+
+    /// The glass is being pulled, not only pressed.
+    var dragging: Bool { drag?.moved == true }
+
+    /// A press, a move or a let-go of the pointer on the glass, `x` in screen coordinates. Only the glass sends it: the field, the
+    /// buttons and the history take their own presses. It never takes the keyboard, and the app under the bar hears nothing.
+    func pull(_ phase: BarGlass.Phase, x: CGFloat) {
+        guard mode == .open, let g = geometry?() ?? (screen() ?? NSScreen.main).map(BarScreen.init) else { drag = nil; return }
+        switch phase {
+        case .down:
+            drag = BarDrag(mouseX: x, left: panel.frame.minX)
+        case .moved:
+            guard var d = drag else { return }
+            let left = d.move(to: x, width: panel.frame.width, on: g)
+            drag = d
+            if let left { panel.setFrameOrigin(NSPoint(x: left, y: panel.frame.minY)) }
+        case .up:
+            guard let d = drag else { return }
+            drag = nil
+            if d.moved { setAnchor(BarPlace.nearest(midX: panel.frame.midX, width: panel.frame.width, on: g)) }
+        }
+    }
+
+    /// The bar goes to an anchor, and stays there the next time: the mark and the cards follow it.
+    func setAnchor(_ a: BarAnchor) {
+        if a != anchor, let defaults { BarPlace.store(a, in: defaults) }
+        anchor = a
+        panel.setAccessibilityCustomActions(accessibilityActions())
+        place()
+        onFrame()
+    }
+
+    /// VoiceOver's way to the other two places, for whoever can not pull.
+    private func accessibilityActions() -> [NSAccessibilityCustomAction] {
+        BarAnchor.allCases.filter { $0 != anchor }.map { a in
+            NSAccessibilityCustomAction(name: a.action) { [weak self] in MainActor.assumeIsolated { self?.setAnchor(a) }; return true }
+        }
+    }
+
+    // MARK: sound level
+
+    /// The listening dot is on screen: the bar is open and shows what Robin hears.
+    private func syncLevel() {
+        let want = mode == .open && face.dot == .listening
+        guard want != wantsLevel else { return }
+        wantsLevel = want
+        if !want { dot.transform = CATransform3DIdentity }
+        onWantsLevel(want)
+    }
+
+    /// The microphone's level, 0 to 1, about 15 times a second, while `onWantsLevel(true)` stands.
+    func level(_ v: Float) {
+        guard wantsLevel else { return }
+        let s = MicDot.scale(level: v, reduceMotion: reduceMotion())
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.07)
+        dot.transform = CATransform3DMakeScale(s, s, 1)
+        CATransaction.commit()
+    }
+
+    /// The size of the dot, for the tests: 1 is its own.
+    var dotScale: CGFloat { dot.transform.m11 }
+    var isListeningToLevel: Bool { wantsLevel }
 
     @objc func mouseEntered(with event: NSEvent) { hovering = true }
     @objc func mouseExited(with event: NSEvent) { hovering = false }

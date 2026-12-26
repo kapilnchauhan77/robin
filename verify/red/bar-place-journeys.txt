@@ -1,0 +1,26 @@
+# made by 100x verify mutate
+# command: ./scripts/test-swift.sh --bar
+# defect: native/macos/Robin/Sources/Presence.swift:444 edit: A mark that shows a task flies to another display.
+# exit: 1
+# digest: 46e01bd4b25d70fe
+FAIL  bar-place-journeys. a planted defect made the check fail at native/macos/Robin/Sources/Presence.swift:444: edit: A mark that shows a task flies to another display. (exit 1)
+2026-12-27 04:51:34.445 [robin] card shown chars=5 at -1958,1571 75x39 ttl=8000ms
+2026-12-27 04:51:34.445 [robin] card hidden
+2026-12-27 04:51:34.446 [robin] card shown chars=5 at -1958,1557 75x39 ttl=8000ms
+2026-12-27 04:51:34.446 [robin] card hidden
+2026-12-27 04:51:34.452 [robin] card shown chars=5 at -1958,1513 75x39 ttl=8000ms
+2026-12-27 04:51:34.452 [robin] card hidden
+2026-12-27 04:51:34.453 [robin] card shown chars=5 at -1958,1571 75x39 ttl=8000ms
+2026-12-27 04:51:34.453 [robin] card hidden
+2026-12-27 04:51:34.576 [robin] card shown chars=5 at -1958,1571 75x39 ttl=8000ms
+2026-12-27 04:51:34.576 [robin] card hidden
+2026-12-27 04:51:34.577 [robin] card shown chars=5 at -1958,1571 75x39 ttl=8000ms
+2026-12-27 04:51:34.577 [robin] card hidden
+2026-12-27 04:51:34.578 [robin] card shown chars=5 at -3828,1571 75x39 ttl=8000ms
+2026-12-27 04:51:34.578 [robin] card hidden
+2026-12-27 04:51:34.578 [robin] card shown chars=5 at -87,1571 75x39 ttl=8000ms
+2026-12-27 04:51:34.578 [robin] card hidden
+2026-12-27 04:51:34.626 [robin] bar typed chars=15 pasted=0
+FAILED line 273: an active task stays on its original display
+FAILED line 276: once hidden, the mark can follow the pointer to the other display
+2 failed

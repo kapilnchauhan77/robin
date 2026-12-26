@@ -34,6 +34,7 @@ struct StatusTab: View {
                     if let b = h.button {
                         // A button takes the keyboard only with "Keyboard navigation" on in System Settings, and never Return.
                         PushButton(b.title, accent: true) { model.perform(b.act) }
+                            .accessibilityHint(b.act == .tryBar ? "Puts “\(model.tryWords ?? "")” in the bar. Nothing is sent." : "")
                             .focusable(false)
                             .focusable(interactions: .edit)
                             .focusEffectDisabled()
@@ -215,6 +216,7 @@ struct StatusTab: View {
         if let t = model.language.sayingTongue {
             SettingsGroup(title: "Say this") {
                 ForEach(t.sayThis(), id: \.self) { SettingsRow(title: "\u{201C}\($0)\u{201D}", dim: !model.canHear, low: true) }
+                shortcut
             }
         } else {
             SettingsGroup(title: "Say this, in English") {
@@ -223,8 +225,14 @@ struct StatusTab: View {
                 phrase("make a new note that says milk", p.accessibility ? nil : "Needs Accessibility")
                 phrase("what’s on my calendar today?", p.calendarDenied ? "Needs Calendar" : nil)
                 phrase("what can you do?")
+                shortcut
             }
         }
+    }
+
+    /// The way in that needs no voice. Where there is none, there is nothing to teach.
+    @ViewBuilder private var shortcut: some View {
+        if let line = model.shortcutLine { SettingsRow(title: line, low: true) }
     }
 
     /// While Robin can't hear, no phrase works and the headline says why.

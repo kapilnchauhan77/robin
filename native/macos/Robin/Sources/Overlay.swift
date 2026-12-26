@@ -155,6 +155,10 @@ final class AnswerOverlay {
         get { card.markHeight }
         set { card.markHeight = newValue }
     }
+    var anchor: (() -> BarAnchor)? {
+        get { card.anchor }
+        set { card.anchor = newValue }
+    }
     /// The bar under which the card sits grew or went: the card moves.
     func relayout() { if card.isShowing { card.relayout() } }
     /// Called once all marks are drawn or a card is up (for the docs snapshot in test mode).
@@ -268,6 +272,8 @@ final class Card {
     var screen: (() -> NSScreen?)?
     /// The height of what the card sits under: the mark's 30, or the open command bar's.
     var markHeight: (() -> CGFloat)?
+    /// Where along the top the bar sits: the card sits under it, at the same place.
+    var anchor: (() -> BarAnchor)?
     /// Room kept under the text for buttons, a minimum width, and a callback with the placed frame (choice card).
     var extraBottom: CGFloat = 0
     var minWidth: CGFloat = 0
@@ -332,7 +338,7 @@ final class Card {
         guard let (screen, topY) = top() else { return }
         // The room the card may take: a grown text keeps its top edge while it gets longer.
         let room = grown ? max(h, lineH * CGFloat(Card.maxLines) + 22 + extraBottom) : h
-        var f = NSRect(x: (screen.frame.midX - w / 2).rounded(), y: topY - room, width: w, height: room)
+        var f = NSRect(x: BarPlace.x(anchor?() ?? .center, width: w, on: BarScreen(screen)), y: topY - room, width: w, height: room)
         let avoid = self.avoid + [keepClear?()].compactMap { $0 }
         if avoid.contains(where: { $0.intersects(f) }) {
             f.origin.y = screen.visibleFrame.minY + 28
@@ -565,6 +571,10 @@ final class ChoiceCard: CardWithButtons {
     var markHeight: (() -> CGFloat)? {
         get { card.markHeight }
         set { card.markHeight = newValue }
+    }
+    var anchor: (() -> BarAnchor)? {
+        get { card.anchor }
+        set { card.anchor = newValue }
     }
 
     init(daemon: Daemon) {

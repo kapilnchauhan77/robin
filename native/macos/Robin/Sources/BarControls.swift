@@ -223,3 +223,54 @@ enum MenuIcon {
         return out
     }
 }
+
+/// The glass of the bar. A press on the glass itself, where no control is, and a pull along the display move the bar. The
+/// controls, the field and the history take their own presses, so a pull never starts on them and text stays selectable.
+@MainActor
+final class BarGlass: NSVisualEffectView {
+    enum Phase { case down, moved, up }
+    /// The phase and the pointer's x in screen coordinates.
+    var onPull: ((Phase, CGFloat) -> Void)?
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    /// The first press works even when the bar's window is not the key one: it never becomes it for this.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { onPull?(.down, screenX(event)) }
+    override func mouseDragged(with event: NSEvent) { onPull?(.moved, screenX(event)) }
+    override func mouseUp(with event: NSEvent) { onPull?(.up, screenX(event)) }
+
+    private func screenX(_ e: NSEvent) -> CGFloat { window?.convertPoint(toScreen: e.locationInWindow).x ?? e.locationInWindow.x }
+}
+
+/// The model menu of the bar and of the menu bar: one list and one set of words. A row that is not ready is greyed with its reason.
+@MainActor
+enum ModelMenu {
+    static let title = "Model for tasks"
+
+    /// `menu` holds the heading and the rows and nothing else. It never enables an item by itself: a row that is not ready stays grey.
+    static func fill(_ menu: NSMenu, rows: [BarPick], picked: String?, target: AnyObject, action: Selector) {
+        menu.autoenablesItems = false
+        menu.removeAllItems()
+        for item in items(rows: rows, picked: picked, target: target, action: action) { menu.addItem(item) }
+    }
+
+    /// The heading and a row for each choice. `action` gets the item, whose `representedObject` is the value ("" for Automatic).
+    static func items(rows: [BarPick], picked: String?, target: AnyObject, action: Selector) -> [NSMenuItem] {
+        var out = [NSMenuItem.sectionHeader(title: title)]
+        for r in rows {
+            let item = NSMenuItem(title: r.name, action: action, keyEquivalent: "")
+            item.target = target
+            item.representedObject = r.value ?? ""
+            item.state = r.value == picked ? .on : .off
+            item.isEnabled = r.ready
+            let second = r.ready ? r.note : (r.reason ?? "")
+            let s = NSMutableAttributedString(string: r.name, attributes: [.font: NSFont.menuFont(ofSize: 0)])
+            if !second.isEmpty {
+                s.append(NSAttributedString(string: "\n" + second, attributes: [.font: NSFont.menuFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]))
+            }
+            item.attributedTitle = s
+            out.append(item)
+        }
+        return out
+    }
+}

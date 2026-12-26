@@ -5,7 +5,7 @@ import AppKit
 // is a list of the messages sent to it.
 
 @MainActor
-private final class FakeKeys: GlobalKeys {
+final class BarFakeKeys: GlobalKeys {
     var onPress: (BarKey) -> Void = { _ in }
     var onRelease: (BarKey) -> Void = { _ in }
     var on: [BarKey: Shortcut] = [:]
@@ -21,7 +21,7 @@ private final class FakeKeys: GlobalKeys {
 }
 
 /// A panel that is never ordered onto the screen, and a keyboard that it has or has not.
-private final class FakePanel: BarPanel {
+final class BarFakePanel: BarPanel {
     var fronted = 0, keyed = 0, outs = 0
     var key = false
     override func orderFrontRegardless() { fronted += 1 }
@@ -40,23 +40,23 @@ private final class FakePanel: BarPanel {
 }
 
 @MainActor
-private final class Rig {
+final class BarRig {
     final class Sent { var all: [[String: Any]] = [] }
     let sent = Sent()
-    let keys = FakeKeys()
-    let panel: FakePanel
+    let keys = BarFakeKeys()
+    let panel: BarFakePanel
     let link: BarLink
     let bar: BarController
     var now = Date(timeIntervalSince1970: 1_000_000)
     var covers: [Bool] = [], tails: [String?] = [], running: [Bool] = [], frames = 0, settings = 0
 
-    init() {
-        panel = FakePanel(contentRect: NSRect(x: 0, y: 0, width: 520, height: 44), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+    init(defaults: UserDefaults? = nil, reduceMotion: Bool = false) {
+        panel = BarFakePanel(contentRect: NSRect(x: 0, y: 0, width: 520, height: 44), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
         BarController.configure(panel)
         let sent = sent
         link = BarLink { sent.all.append($0) }
         var clock: () -> Date = { Date() }
-        bar = BarController(link: link, keys: keys, panel: panel, now: { clock() })
+        bar = BarController(link: link, keys: keys, panel: panel, now: { clock() }, defaults: defaults, reduceMotion: { reduceMotion })
         clock = { [weak self] in self?.now ?? .distantPast }
         bar.onCover = { [weak self] in self?.covers.append($0) }
         bar.onTail = { [weak self] in self?.tails.append($0) }
@@ -100,7 +100,7 @@ extension Tests {
     // MARK: keys and focus
 
     private static func theShortcut() {
-        let r = Rig()
+        let r = BarRig()
         r.keys.onPress(.open)
         check(r.bar.mode == .open && r.panel.keyed == 1 && r.bar.hasKeyboard && r.covers == [true], "the shortcut opens the bar with the keyboard")
         check(r.types == ["bar"] && r.sent.all[0]["focus"] as? Bool == true, "and robind hears that the bar has it")
@@ -120,7 +120,7 @@ extension Tests {
     }
 
     private static func sendingWords() {
-        let r = Rig()
+        let r = BarRig()
         r.bar.open(keyboard: true)
         r.bar.field.stringValue = "  open zebramarker  "
         check(r.bar.control(r.bar.field, textView: r.bar.editor, doCommandBy: #selector(NSResponder.insertNewline(_:))), "Return is taken by the field")
@@ -156,7 +156,7 @@ extension Tests {
     }
 
     private static func pastedWords() {
-        let r = Rig()
+        let r = BarRig()
         let e = r.bar.editor
         let pb = NSPasteboard(name: NSPasteboard.Name("robin-bar-test-\(UUID().uuidString)"))
         defer { pb.releaseGlobally() }
@@ -177,7 +177,7 @@ extension Tests {
     }
 
     private static func robindIsAway() {
-        let r = Rig()
+        let r = BarRig()
         r.bar.open(keyboard: true)
         r.bar.setReconnecting(true)
         r.bar.field.stringValue = "keep this"
@@ -192,7 +192,7 @@ extension Tests {
     }
 
     private static func theBarTakesNoKeyboard() {
-        let r = Rig()
+        let r = BarRig()
         r.bar.open(keyboard: false)
         for (phase, label) in [("working", "Typing\u{2026}"), ("waiting", ""), ("asking", ""), ("failed", ""), ("done", "")] { r.state(phase, label: label) }
         check(r.panel.keyed == 0 && !r.bar.hasKeyboard, "a question, an OK, an error and the end never take the keyboard")
@@ -209,7 +209,7 @@ extension Tests {
     }
 
     private static func theClockRunsOnlyWhereItIsSeen() {
-        let r = Rig()
+        let r = BarRig()
         r.state("working", step: 3, ms: 9_000)
         check(!r.bar.hasClockTimer && r.tails.allSatisfy { $0 == nil }, "a closed bar costs no timer")
         r.bar.open(keyboard: false)
@@ -230,7 +230,7 @@ extension Tests {
     }
 
     private static func theButtons() {
-        let r = Rig()
+        let r = BarRig()
         r.bar.open(keyboard: false)
         r.state("paused")
         r.bar.press(.goOn)
@@ -251,7 +251,7 @@ extension Tests {
     /// Sample the background between the two rows of the rendered panel. A layer snapshot lacks the
     /// window server's blur, so use the same glass over white and near-black as the bar comparison images.
     private static func readableOverLightAndDarkWindows() {
-        let r = Rig()
+        let r = BarRig()
         r.bar.open(keyboard: false)
         defer { r.bar.close() }
         r.state("failed")
@@ -293,7 +293,7 @@ extension Tests {
     }
 
     private static func clicksPassThrough() {
-        let r = Rig()
+        let r = BarRig()
         check(!r.panel.ignoresMouseEvents, "the bar takes clicks")
         r.bar.letClicksThrough()
         check(r.panel.ignoresMouseEvents == false, "a closed bar has nothing to let through")
@@ -309,7 +309,7 @@ extension Tests {
     }
 
     private static func keysAreTakenOrRefused() {
-        let r = Rig()
+        let r = BarRig()
         check(r.bar.applyKey(.open, "ctrl+alt+space") == .on && r.keys.on[.open]?.text == "ctrl+alt+space" && r.bar.openKey?.text == "ctrl+alt+space", "the shortcut")
         check(r.bar.applyKey(.open, "ctrl+alt+space") == .on && r.keys.calls == 1, "the same text is registered once")
         r.keys.taken = ["cmd+space"]
@@ -322,7 +322,7 @@ extension Tests {
     }
 
     private static func returnEscAndUpInTheField() {
-        let r = Rig()
+        let r = BarRig()
         r.bar.open(keyboard: true)
         check(!r.bar.control(r.bar.field, textView: r.bar.editor, doCommandBy: #selector(NSResponder.moveUp(_:))) && !r.bar.historyIsOpen, "Up with no rows is the field's")
         func esc() { _ = r.bar.control(r.bar.field, textView: r.bar.editor, doCommandBy: #selector(NSResponder.cancelOperation(_:))) }
@@ -388,7 +388,7 @@ extension Tests {
 // MARK: the mark under the bar
 
 /// The mark's panel is never ordered onto a screen: it only says whether it would be on one.
-private final class MarkPanel: NSPanel {
+final class MarkPanel: NSPanel {
     var on = false, fronted = 0, outs = 0
     override func orderFrontRegardless() { fronted += 1; on = true }
     override func orderOut(_ sender: Any?) { outs += 1; on = false }
@@ -396,13 +396,13 @@ private final class MarkPanel: NSPanel {
 
 /// The real PresenceMark in that panel, with no mouse monitor and the pointer where the test puts it.
 @MainActor
-private final class MarkRig {
+final class MarkRig {
     let panel = MarkPanel(contentRect: NSRect(x: 0, y: 0, width: 30, height: 30), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
     let mark: PresenceMark
     let screen = NSScreen.screens.last
-    init() {
+    init(reduceMotion: Bool = false) {
         let at = NSScreen.screens.last.map { NSPoint(x: $0.frame.midX, y: $0.frame.midY) } ?? .zero
-        mark = PresenceMark(panel: panel, pointer: { at }, watchDrags: false)
+        mark = PresenceMark(panel: panel, pointer: { at }, watchDrags: false, reduceMotion: { reduceMotion })
     }
 
     private func fields(_ v: NSView) -> [NSTextField] { (v as? NSTextField).map { [$0] } ?? v.subviews.flatMap(fields) }

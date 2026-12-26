@@ -11,6 +11,10 @@ extension Tests {
         theClock()
         theHistory()
         shortcutKeys()
+        theThreePlaces()
+        pullingTheGlass()
+        theDotFollowsTheSound()
+        whoLooksAtTheLevel()
     }
 
     private static func task(_ phase: String, label: String = "", step: Int = 3, ms: Double = 12_000, fix: String? = nil, say: String? = nil) -> TaskState {
@@ -146,5 +150,97 @@ extension Tests {
         check(c.carbonModifiers == UInt32(0x1000 | 0x0800), "Carbon's control and option")
         check(c.menuKey == " " && c.menuMask == (1 << 18 | 1 << 19), "the menu item shows it")
         check(Shortcut("cmd+shift+f2")?.menuKey == "\u{F705}" && Shortcut("cmd+left")?.menuKey == "\u{F702}", "function and arrow keys in a menu")
+    }
+
+    // MARK: place, pull and sound level
+
+    /// A display of 1440 by 900 at the origin with a menu bar of 24, a notched one next to it on the left (negative coordinates),
+    /// and a tall one above with a Dock on each side.
+    private static let plain = BarScreen(frame: CGRect(x: 0, y: 0, width: 1440, height: 900), visible: CGRect(x: 0, y: 0, width: 1440, height: 876), topInset: 0)
+    private static let notched = BarScreen(frame: CGRect(x: -1512, y: -40, width: 1512, height: 982), visible: CGRect(x: -1512, y: -40, width: 1512, height: 944), topInset: 38)
+    private static let docked = BarScreen(frame: CGRect(x: 100, y: 900, width: 1000, height: 800), visible: CGRect(x: 180, y: 900, width: 880, height: 776), topInset: 0)
+
+    static func theThreePlaces() {
+        let w: CGFloat = 520
+        check(BarPlace.x(.center, width: w, on: plain) == 460 && BarPlace.x(.left, width: w, on: plain) == 12 && BarPlace.x(.right, width: w, on: plain) == 908, "three places on the main display")
+        check(BarPlace.x(.center, width: w, on: notched) == -1016 && BarPlace.x(.left, width: w, on: notched) == -1500 && BarPlace.x(.right, width: w, on: notched) == -532, "a display left of the main one has negative edges: \(BarPlace.x(.left, width: w, on: notched))")
+        check(BarPlace.x(.left, width: w, on: docked) == 192 && BarPlace.x(.right, width: w, on: docked) == 528 && BarPlace.x(.center, width: w, on: docked) == 340, "the side places keep clear of a Dock on either side")
+        let small = BarScreen(frame: CGRect(x: 0, y: 0, width: 400, height: 300), visible: CGRect(x: 0, y: 0, width: 400, height: 276), topInset: 0)
+        check(BarAnchor.allCases.allSatisfy { BarPlace.x($0, width: w, on: small) == 0 }, "a display narrower than the bar: all three are its left edge")
+        check(BarPlace.clamp(x: 5000, width: w, on: plain) == 920 && BarPlace.clamp(x: -5000, width: w, on: plain) == 0 && BarPlace.clamp(x: 300, width: w, on: plain) == 300, "the bar never leaves what is visible")
+        check(plain.top == 870 && notched.top == 898 && docked.top == 1670, "under the menu bar, or under the notch: \(notched.top)")
+        for a in BarAnchor.allCases {
+            let x = BarPlace.x(a, width: w, on: notched)
+            check(BarPlace.nearest(midX: x + w / 2, width: w, on: notched) == a, "\(a) is nearest to itself")
+        }
+        check(BarPlace.nearest(midX: 700, width: w, on: plain) == .center && BarPlace.nearest(midX: 500, width: w, on: plain) == .center, "near the middle: centre")
+        check(BarPlace.nearest(midX: 273, width: w, on: plain) == .left && BarPlace.nearest(midX: 1200, width: w, on: plain) == .right, "near an edge: that edge")
+        check(BarPlace.nearest(midX: 496, width: w, on: plain) == .center && BarPlace.nearest(midX: 495, width: w, on: plain) == .left, "halfway between 272 and 720 is the centre, a point short of it the edge")
+        let suite = "robin.test.place.\(UUID().uuidString)"
+        let d = UserDefaults(suiteName: suite)!
+        defer { d.removePersistentDomain(forName: suite) }
+        check(BarPlace.stored(d) == .center, "nothing kept: centre")
+        for a in BarAnchor.allCases { BarPlace.store(a, in: d); check(BarPlace.stored(d) == a, "\(a) is kept") }
+        d.set("middle", forKey: BarPlace.key)
+        check(BarPlace.stored(d) == .center, "a word nobody knows: centre")
+        d.set(3, forKey: BarPlace.key)
+        check(BarPlace.stored(d) == .center, "a number: centre")
+        let frames = [plain.frame, notched.frame, docked.frame]
+        check(BarPlace.screen(at: CGPoint(x: -10, y: 100), in: frames) == 1 && BarPlace.screen(at: CGPoint(x: 10, y: 100), in: frames) == 0 && BarPlace.screen(at: CGPoint(x: 500, y: 1000), in: frames) == 2, "the display that has the pointer, by its coordinates")
+        check(BarPlace.screen(at: CGPoint(x: 10, y: 900), in: frames) == 0 && BarPlace.screen(at: CGPoint(x: 10, y: 0), in: frames) == nil, "the pointer on the top edge is in that display, on the bottom edge it is not")
+        check(BarPlace.screen(at: CGPoint(x: 1440, y: 100), in: frames) == nil && BarPlace.screen(at: CGPoint(x: 0, y: 100), in: frames) == 0, "right edge out, left edge in")
+        check(BarPlace.screen(at: CGPoint(x: 5000, y: 5000), in: frames) == nil && BarPlace.screen(at: .zero, in: []) == nil, "in no display")
+    }
+
+    static func pullingTheGlass() {
+        let w: CGFloat = 520
+        var d = BarDrag(mouseX: 700, left: 460)
+        check(d.move(to: 702, width: w, on: plain) == nil && !d.moved, "two points is a click")
+        check(d.move(to: 704, width: w, on: plain) == 464 && d.moved, "four points is a pull")
+        check(d.move(to: 701, width: w, on: plain) == 461, "and once it is one, it follows the pointer back")
+        check(d.move(to: 5000, width: w, on: plain) == 920 && d.move(to: -5000, width: w, on: plain) == 0, "it follows the pointer only as far as the display")
+        var back = BarDrag(mouseX: 700, left: 460)
+        check(back.move(to: 696, width: w, on: plain) == 456 && back.move(to: 697, width: w, on: plain) == 457, "to the left")
+        var click = BarDrag(mouseX: 700, left: 460)
+        for x in [701, 699, 702, 698, 700] { check(click.move(to: CGFloat(x), width: w, on: plain) == nil, "a shaky click is not a pull") }
+        check(!click.moved, "and does not become one")
+    }
+
+    static func theDotFollowsTheSound() {
+        check(MicDot.scale(level: 0, reduceMotion: false) == 1 && MicDot.scale(level: 1, reduceMotion: false) == 1.75, "from its own size to three quarters more")
+        check(MicDot.scale(level: 0.5, reduceMotion: false) == 1.375, "half")
+        check(MicDot.scale(level: 2, reduceMotion: false) == 1.75 && MicDot.scale(level: -1, reduceMotion: false) == 1, "a level out of range is held to it")
+        check(MicDot.scale(level: .nan, reduceMotion: false) == 1 && MicDot.scale(level: .infinity, reduceMotion: false) == 1, "no number, no change")
+        check([0, 0.25, 0.5, 1].allSatisfy { MicDot.scale(level: $0, reduceMotion: true) == 1 }, "with Reduce Motion nothing grows")
+        var last: CGFloat = 0
+        for i in 0...20 {
+            let s = MicDot.scale(level: Float(i) / 20, reduceMotion: false)
+            check(s >= last, "a louder sound is never a smaller dot")
+            last = s
+        }
+    }
+
+    static func whoLooksAtTheLevel() {
+        let feed = LevelFeed()
+        var told: [Bool] = [], a: [Float] = [], b: [Float] = []
+        feed.measuring = { told.append($0) }
+        feed.send(0.5)
+        check(told.isEmpty && !feed.isMeasuring, "nobody looks: nothing is measured")
+        feed.use("settings") { a.append($0) }
+        check(told == [true] && feed.isMeasuring, "the first one starts it")
+        feed.use("bar") { b.append($0) }
+        feed.use("bar") { b.append($0 + 1) }
+        check(told == [true], "a second one, or the same one again, changes nothing")
+        feed.send(0.25)
+        check(a == [0.25] && b == [1.25], "each gets the level, a user once: \(a) \(b)")
+        feed.use("settings", nil)
+        feed.send(0.75)
+        check(told == [true] && a == [0.25] && b == [1.25, 1.75], "one leaves, the other still hears")
+        feed.use("settings", nil)
+        check(told == [true], "leaving twice is leaving once")
+        feed.use("bar", nil)
+        check(told == [true, false] && !feed.isMeasuring, "the last one stops it")
+        feed.send(1)
+        check(a.count == 1 && b.count == 2, "and nothing is heard after")
     }
 }

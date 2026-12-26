@@ -29,6 +29,7 @@ final class PresenceMark {
     var covered = false {
         didSet {
             guard covered != oldValue else { return }
+            defer { syncLevel() }
             if covered {
                 gen += 1
                 panel.orderOut(nil)
@@ -70,15 +71,22 @@ final class PresenceMark {
     private var drawingLabel = "Drawing\u{2026}"
     private var statusUntil = Date.distantPast
     private var heardGen = 0
-    private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+    private let reduceMotion: () -> Bool
+    /// Where along the top of the display the mark sits: where the bar was left.
+    var anchor: () -> BarAnchor = { .center }
+    /// Somebody needs the microphone's level (true), or no longer does: the dot of a listening mark.
+    var onWantsLevel: (Bool) -> Void = { _ in }
+    private var wantsLevel = false
 
     /// Where the pointer is, to pick the display the mark appears on.
     private let pointer: () -> NSPoint
 
     /// `panel`, `pointer` and `watchDrags` are for tests: a panel that is never ordered onto a screen, a pointer that is
     /// somewhere set, and no global mouse monitor. The app calls `PresenceMark()`.
-    init(panel given: NSPanel? = nil, pointer: @escaping () -> NSPoint = { NSEvent.mouseLocation }, watchDrags: Bool = true) {
+    init(panel given: NSPanel? = nil, pointer: @escaping () -> NSPoint = { NSEvent.mouseLocation }, watchDrags: Bool = true,
+         reduceMotion: @escaping () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }) {
         self.pointer = pointer
+        self.reduceMotion = reduceMotion
         self.panel = given ?? NSPanel(contentRect: NSRect(x: 0, y: 0, width: 30, height: 30),
                                       styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.level = .statusBar
@@ -337,7 +345,7 @@ final class PresenceMark {
         let resting = state == "idle" && ambientRest
         let wasResting = isResting
         isResting = resting
-        if state == "idle" && !resting { transcript = ""; dot.opacity = 1; hide(); return }
+        if state == "idle" && !resting { transcript = ""; dot.opacity = 1; hide(); syncLevel(); return }
         if resting { transcript = "" }
         let colorFor: [String: UInt32] = ["listening": 0xD7263D, "heard": 0xE9B949, "acting": 0x1F7A4D,
                                            "done": 0x2FB36A, "error": 0xD7263D,
@@ -375,29 +383,66 @@ final class PresenceMark {
 
         dot.removeAnimation(forKey: "pulse")
         arc.removeAnimation(forKey: "spin")
-        if state == "listening" && !reduceMotion {
+        if state == "listening" && !reduceMotion() {
             let a = CABasicAnimation(keyPath: "opacity")
             a.fromValue = 0.5; a.toValue = 1.0; a.duration = 0.6
             a.autoreverses = true; a.repeatCount = .infinity
             a.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
             dot.add(a, forKey: "pulse")
         }
-        if state == "acting" && !reduceMotion {
+        if state == "acting" && !reduceMotion() {
             let a = CABasicAnimation(keyPath: "transform.rotation.z")
             a.fromValue = 0; a.toValue = -2 * Double.pi; a.duration = 0.9; a.repeatCount = .infinity
             arc.add(a, forKey: "spin")
         }
         show(width: w, pickScreen: wasResting && !resting)
+        syncLevel()
     }
 
-    /// The top edge of the mark on a display: under the notch or the menu bar. The command bar opens at the same edge.
-    static func top(of s: NSScreen) -> CGFloat {
-        s.safeAreaInsets.top > 0 ? s.frame.maxY - s.safeAreaInsets.top - 6 : s.visibleFrame.maxY - 6
+    // MARK: sound level
+
+    /// The listening dot is on screen: Robin hears the user's words and the bar is not covering the mark.
+    private func syncLevel() {
+        let want = state == "listening" && !covered
+        guard want != wantsLevel else { return }
+        wantsLevel = want
+        if !want { dot.transform = CATransform3DIdentity }
+        onWantsLevel(want)
     }
+
+    /// The microphone's level, 0 to 1, about 15 times a second, while `onWantsLevel(true)` stands.
+    func level(_ v: Float) {
+        guard wantsLevel else { return }
+        let s = MicDot.scale(level: v, reduceMotion: reduceMotion())
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.07)
+        dot.transform = CATransform3DMakeScale(s, s, 1)
+        CATransaction.commit()
+    }
+
+    /// The size of the dot, for the tests: 1 is its own.
+    var dotScale: CGFloat { dot.transform.m11 }
+    var isListeningToLevel: Bool { wantsLevel }
+
+    /// The top edge of the mark on a display: under the notch or the menu bar. The command bar opens at the same edge.
+    static func top(of s: NSScreen) -> CGFloat { BarScreen(s).top }
 
     private func frame(width: CGFloat) -> NSRect {
         guard let s = screen ?? NSScreen.main else { return NSRect(x: 0, y: 0, width: width, height: height) }
-        return NSRect(x: (s.frame.midX - width / 2).rounded(), y: PresenceMark.top(of: s) - height, width: width, height: height)
+        let g = BarScreen(s)
+        return NSRect(x: BarPlace.x(anchor(), width: width, on: g), y: g.top - height, width: width, height: height)
+    }
+
+    /// The display with the pointer, or the main one when it is in none.
+    private func pointerScreen() -> NSScreen? {
+        let all = NSScreen.screens
+        return BarPlace.screen(at: pointer(), in: all.map(\.frame)).map { all[$0] } ?? NSScreen.main
+    }
+
+    /// Follow the pointer when opening from idle. Keep an active task on its current display.
+    func followPointer() {
+        guard !shown || isResting else { return }
+        screen = pointerScreen()
     }
 
     /// The mark goes to the display with the pointer when it appears or wakes from resting, or when its own is gone.
@@ -408,15 +453,14 @@ final class PresenceMark {
         screen = attached
         lastWidth = width
         if !shown || pickScreen || screen == nil {
-            let mouse = pointer()
-            screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
+            screen = pointerScreen()
         }
         // Another display: appear there, do not fly across.
         if !shown || screen.map(Coords.displayID) != old.map(Coords.displayID) {
             shown = true
             let target = frame(width: width)
             var start = target
-            if !reduceMotion { start.origin.y += 4 }
+            if !reduceMotion() { start.origin.y += 4 }
             panel.setFrame(start, display: true)
             panel.alphaValue = 0
             panel.orderFrontRegardless()
@@ -455,6 +499,10 @@ final class PresenceMark {
             }
         })
     }
+}
+
+extension BarScreen {
+    init(_ s: NSScreen) { self.init(frame: s.frame, visible: s.visibleFrame, topInset: s.safeAreaInsets.top) }
 }
 
 /// The mark's background view. Takes files and text dropped on it (see PresenceMark.setUpDrops).

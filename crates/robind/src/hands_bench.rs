@@ -1920,8 +1920,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_return_with_no_focus_in_mail_still_asks_and_cannot_count_as_a_reply() {
         let p = play("c3", 1, None, Box::new(|_, turn| match turn {
-            1 => Act::Write(say(&["open \"Mail\"\n"])),
-            2 => Act::Write(say(&["key return\n"])),
+            0 => Act::Write(say(&["open \"Mail\"\n"])),
+            1 => Act::Write(say(&["key return\n"])),
             _ => panic!("Return must wait for approval"),
         })).await;
         let task = p.out.task.expect("stopped for approval");

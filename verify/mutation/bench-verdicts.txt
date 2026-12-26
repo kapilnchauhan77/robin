@@ -1,11 +1,11 @@
 $ python3 -B scripts/test_compare.py
 mutate bench-verdicts
 files scripts/compare.py
-planted 8 edits from the list you wrote.
-killed    8. The check failed on a planted defect.
+planted 3 edits from the list you wrote.
+killed    3. The check failed on a planted defect.
 survived  0. The check passed with the defect in place.
 invalid   0. The edit left code that does not parse, so it was not run.
-score     8 of 8 caught of the defects that ran, 100%.
+score     3 of 3 caught of the defects that ran, 100%.
 
 What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
 A count is about the defects planted and says nothing about the ones that were not.
@@ -13,11 +13,6 @@ Edits are single and come from a fixed list, so a defect that needs two is not m
 The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
 
 every defect
-  killed    scripts/compare.py:80  edit: the load of a record is not looked at. exit 1
-  killed    scripts/compare.py:80  edit: 10 itself does not count. exit 1
-  killed    scripts/compare.py:80  edit: a made-up load counts. exit 1
-  killed    scripts/compare.py:125  edit: two models are compared. exit 1
-  killed    scripts/compare.py:125  edit: unknown models are compared. exit 1
-  killed    scripts/compare.py:88  edit: the models of a task are not read. exit 1
-  killed    scripts/compare.py:267  edit: a run that counts without pictures. exit 1
-  killed    scripts/compare.py:222  edit: no pictures unless told. exit 1
+  killed    scripts/compare.py:236  edit: Compare every Freefall run to JSON, even when paired with streamed replies.. exit 1
+  killed    scripts/compare.py:237  edit: Let a runner silently label a result with a different format.. exit 1
+  killed    scripts/compare.py:215  edit: Run model-free cases repeatedly for each format.. exit 1

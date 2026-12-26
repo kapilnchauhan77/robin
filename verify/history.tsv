@@ -588,3 +588,8 @@ ts	id	event	commit	hash	note	result
 2026-12-26T22:11:08Z	bench-instant-engine	run	d5fd429	18f1c50ad2530560	exit 0, 0.5 s	holds
 2026-12-26T22:11:22Z	sequence-order	sync	d5fd429	cc66380454d40af8	In the combined build, continue on the informational screen, risky actions and the reply up to Send all passed. The added path checks do not change the purchase guard.	holds
 2026-12-26T22:11:23Z	bench-instant-engine	sync	d5fd429	18f1c50ad2530560	The updated tests expect immediate paging and exercise refused actions on a changed window. They passed in the combined adapter. The previous mutation report still records two unchecked defensive output labels.	holds
+2026-12-26T22:44:58Z	instant-window	mutate	d8961cf	c10174a861badb34	killed 1, survived 2, invalid 0. 3 planted. Report in verify/mutation/instant-window.txt	killed 1 of 3
+2026-12-26T22:44:59Z	instant-window	run	d8961cf	c10174a861badb34	exit 0, 78.2 s	holds
+2026-12-26T23:14:12Z	instant-window	mutate	d8961cf	d98b32e8bd8384dd	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/instant-window.txt	killed 3 of 3
+2026-12-26T23:14:13Z	instant-window	run	d8961cf	d98b32e8bd8384dd	exit 0, 97.1 s	holds
+2026-12-26T23:16:11Z	instant-window	sync	d8961cf	d98b32e8bd8384dd	Read the run_quick change and the new tests: a look naming no app, an empty app or a non-browser app stops with wrong_app; no cached-app fallback. Mutation on lines 2514-2517: 3 of 3 caught.	holds

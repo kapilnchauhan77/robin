@@ -278,6 +278,11 @@ extension Tests {
                 $0["settings"] = change($0["settings"] as! [String: Any]) { $0["brain"] = ["value": brain, "source": "file", "problem": NSNull()] }
                 $0["ai"] = change($0["ai"] as! [String: Any]) { $0["fallback"] = fallback }
                 func model(_ value: String?) -> [String: Any] { ["value": value ?? NSNull(), "source": value == nil ? "default" : "file", "problem": NSNull(), "active": value ?? NSNull()] }
+                // The small wire fixture omits Sonnet. Supply its picker row when testing a displayed picker name.
+                var choices = $0["choices"] as! [[String: Any]]
+                choices.append(["value": "claude/sonnet", "name": "Sonnet", "note": "", "group": "Claude",
+                                "ready": true, "why": NSNull(), "roles": ["hands", "answers", "drawing"]])
+                $0["choices"] = choices
                 $0["models"] = ["hands": model(picks.hands), "answers": model(picks.answers), "drawing": model(nil)]
             }).whoAnswers(handsOnCodex: hands)
         }

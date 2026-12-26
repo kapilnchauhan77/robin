@@ -477,7 +477,7 @@ final class BarController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         if t.phase.ended { cancelClose(); scheduleClose() } else { cancelClose() }
         refresh()
         updateClock()
-        onRunning(!t.phase.ended)
+        onRunning(!t.phase.ended && t.phase != .paused && t.phase != .pausedShort)
     }
 
     private func heardWords(_ h: HeardWords) {
@@ -514,7 +514,9 @@ final class BarController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         case .stop: link.press(.stop)
         case .goOn: link.press(.goOn)
         case .again:
+            cancelClose()
             endGone = true
+            refresh()
             link.press(.again)
         case .settings: openSettings()
         }
@@ -712,7 +714,10 @@ final class BarController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private func updateClock() {
         let need = mode != .closed && task?.phase == .working && !endGone
         if need && clockTimer == nil {
-            clockTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
+            clockTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] timer in
+                guard let self else { timer.invalidate(); return }
+                MainActor.assumeIsolated { self.tick() }
+            }
         } else if !need, let t = clockTimer {
             t.invalidate()
             clockTimer = nil

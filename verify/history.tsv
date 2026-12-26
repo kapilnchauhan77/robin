@@ -428,3 +428,6 @@ ts	id	event	commit	hash	note	result
 2026-12-26T18:51:58Z	mark-returns	run	c17d632	1e9979ae734c3ae5	exit 0, 44.4 s	holds
 2026-12-26T18:53:34Z	ignore-reload	mutate	dc7f031	120915841ee5670e	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/ignore-reload.txt	killed 1 of 1
 2026-12-26T18:57:27Z	mark-returns	mutate	c17d632	1e9979ae734c3ae5	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/mark-returns.txt	killed 3 of 3
+2026-12-26T18:57:29Z	bench-verdicts	run	c5e5223	bce0174c112f41d6	exit 0, 4.6 s	holds
+2026-12-26T18:57:51Z	bench-verdicts	mutate	c5e5223	bce0174c112f41d6	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/bench-verdicts.txt	killed 3 of 3
+2026-12-26T18:58:40Z	bench-verdicts	sync	c5e5223	bce0174c112f41d6	Checked that streams and JSON stay in separate paired rows, a mismatched Robin format stops the comparison, and model-free cases run only once. The format tests detected all three planted errors.	holds

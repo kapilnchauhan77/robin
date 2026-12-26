@@ -883,10 +883,10 @@ impl Engine {
     }
 
     /// Whether an English yes may be taken from `t`: by the OK card, a job's question or a notification (W8). Said, it needs
-    /// the three languages to agree as the card came up (W3, W4). Typed, only English chosen lets an English yes count.
+    /// the three languages to agree as the card came up (W3, W4). A typed yes must be in English and have no paste beside it.
     fn english_yes_ok(&self, t: &Transcript) -> bool {
         if self.typed {
-            return self.voice.typed_lang(&self.tables) == "en";
+            return !self.typed_pasted && self.voice.typed_lang(&self.tables) == "en";
         }
         let stamp = if self.hands == crate::hands::Mode::Waiting {
             match &self.card {
@@ -1566,7 +1566,7 @@ impl Engine {
                 u.acted = true;
                 u.for_robin = true;
                 u.final_seen = true;
-                if named {
+                if named && !self.typed_pasted {
                     out.push(Out::Send(Outgoing::Card { text: NO_SPOKEN_YES.into(), ttl_ms: 4000, error: false }));
                 }
                 self.close_utt(now, &mut out);
@@ -2266,7 +2266,7 @@ impl Engine {
                                 eprintln!("robind: approval begun before its card dropped utt={id}");
                             } else if heard_ok {
                                 out.push(Out::Hands(H::Approve));
-                            } else {
+                            } else if !self.typed_pasted {
                                 eprintln!("robind: spoken yes refused: language utt={id}");
                                 out.push(Out::Send(Outgoing::Card { text: NO_SPOKEN_YES.into(), ttl_ms: 4000, error: false }));
                             }

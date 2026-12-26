@@ -408,3 +408,13 @@ ts	id	event	commit	hash	note	result
 2026-12-26T16:51:08Z	task-picture	sync	1511d4c	8d149f5e18944380	The unsigned screenshot cases failed before 1511d4c. Both formats passed after it. Four defects in capture and dispatch were caught, and the 147 task checks passed.	holds
 2026-12-26T17:36:34Z	once-by-role	run	31fa2db	acaccc6b8eaa4ac3	exit 0, 156.6 s	holds
 2026-12-26T17:45:05Z	once-by-role	mutate	31fa2db	acaccc6b8eaa4ac3	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/once-by-role.txt	killed 3 of 3
+2026-12-26T11:47:33Z	instant-grammar	add	7754e34	8ae7109ad3c6ded4	A phrase is an instant command only when all of it is in the table: a longer sentence, a name that is an app or known site, a file-like name, an unsafe scheme or a doubtful number is none, and an address opens with https unless it is this Mac or a private network	unchecked
+2026-12-26T11:47:35Z	quick-phrase-path	add	7754e34	9eddf66b3902963e	A whole phrase said to Robin, by the microphone button or typed with nothing pasted, becomes one checked action with no model: never from room talk, pasted text, a stale again, the wrong app or a running task, and a failed or unknown result is never tried again	unchecked
+2026-12-26T11:47:45Z	first-sentence-speech	add	7754e34	9a6b7a6e6a562b44	The first complete sentence of an answer is spoken once as soon as it is complete, the rest only once when the answer is whole, nothing twice, and closing or clearing the answer stops what began	unchecked
+2026-12-26T13:49:10Z	instant-grammar	run	7754e34	8ae7109ad3c6ded4	timed out after 600 s, 600.2 s	broken
+2026-12-26T13:59:20Z	quick-phrase-path	run	7754e34	9eddf66b3902963e	exit 0, 495.8 s	holds
+2026-12-26T14:10:20Z	first-sentence-speech	run	7754e34	9a6b7a6e6a562b44	exit 0, 91.2 s	holds
+2026-12-26T17:49:52Z	instant-grammar	run	7754e34	8ae7109ad3c6ded4	exit 0, 129 s	holds
+2026-12-26T18:01:29Z	instant-grammar	mutate	7754e34	8ae7109ad3c6ded4	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/instant-grammar.txt	killed 3 of 3
+2026-12-26T18:27:54Z	quick-phrase-path	mutate	7754e34	9eddf66b3902963e	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/quick-phrase-path.txt	killed 4 of 4
+2026-12-26T18:36:48Z	first-sentence-speech	mutate	7754e34	9a6b7a6e6a562b44	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/first-sentence-speech.txt	killed 3 of 3

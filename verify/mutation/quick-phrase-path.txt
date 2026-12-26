@@ -1,0 +1,19 @@
+$ CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q --locked --offline -p robind --lib -- engine::tests::a_whole_phrase engine::tests::the_phrase_must engine::tests::typed_phrases engine::tests::a_phrase_for_one_kind engine::tests::reload_is_the engine::tests::again_and_more engine::tests::nothing_goes_while engine::tests::a_phrase_the_recogniser engine::tests::an_address_is_a_link engine::tests::remove_the_arrow engine::tests::a_model_phrase_reaches hands::tests::a_phrase hands::tests::paste_and_save hands::tests::a_card_that_the_user_touched hands::tests::a_scroll_phrase hands::tests::a_link_phrase
+mutate quick-phrase-path
+files crates/robind/src/engine.rs, crates/robind/src/hands.rs
+planted 4 edits from the list you wrote.
+killed    4. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     4 of 4 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    crates/robind/src/engine.rs:1528  edit: Run a shortcut from a sentence that includes pasted text.. exit 101
+  killed    crates/robind/src/engine.rs:2096  edit: Continue a scroll after the repeat window closes.. exit 101
+  killed    crates/robind/src/hands.rs:2327  edit: Let a shortcut act in an unrelated app.. exit 101
+  killed    crates/robind/src/hands.rs:2729  edit: Apply paste or save without asking even when it replaces text.. exit 101

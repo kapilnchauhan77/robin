@@ -1,0 +1,53 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q --locked --offline -p robind --lib -- look::tests::the_first look::tests::an_answer_of_one look::tests::closing_or_clearing look::tests::the_answer_grows
+# defect: crates/robind/src/look.rs:954 edit: Speak an abbreviation as a complete sentence.
+# exit: 101
+# digest: 5e11db789fbb84f8
+FAIL  first-sentence-speech. a planted defect made the check fail at crates/robind/src/look.rs:954: edit: Speak an abbreviation as a complete sentence. (exit 101)
+warning: unused variable: `abbreviation`
+   --> crates/robind/src/look.rs:952:13
+    |
+952 | ...   let abbreviation = c == '.' && (ABBR.contains(&word.as_str()) || word.contains('.') || word.chars().count() == 1 && word.char...
+    |           ^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_abbreviation`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `RUN_MS_PER_TURN` is never used
+  --> crates/robind/src/hands/lines.rs:32:7
+   |
+32 | const RUN_MS_PER_TURN: f64 = 8000.0;
+   |       ^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `started` is never read
+   --> crates/robind/src/hands/lines.rs:326:5
+    |
+306 | pub(super) struct Run {
+    |                   --- field in this struct
+...
+326 |     started: f64,
+    |     ^^^^^^^
+
+
+running 5 tests
+.... 4/5
+look::tests::the_first_sentence_ends_where_the_next_one_surely_begins --- FAILED
+
+failures:
+
+---- look::tests::the_first_sentence_ends_where_the_next_one_surely_begins stdout ----
+
+thread 'look::tests::the_first_sentence_ends_where_the_next_one_surely_begins' (138705877) panicked at crates/robind/src/look.rs:2187:13:
+assertion `left == right` failed: "Dr. Smith wrote this"
+  left: Some("Dr.")
+ right: None
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    look::tests::the_first_sentence_ends_where_the_next_one_surely_begins
+
+test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 1441 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p robind --lib`

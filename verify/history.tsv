@@ -459,6 +459,7 @@ ts	id	event	commit	hash	note	result
 2026-12-26T18:58:40Z	bench-verdicts	sync	c5e5223	bce0174c112f41d6	Checked that streams and JSON stay in separate paired rows, a mismatched Robin format stops the comparison, and model-free cases run only once. The format tests detected all three planted errors.	holds
 2026-12-26T19:01:27Z	typed-language-ok	mutate	5658a11	04d6df26ac2325ab	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/typed-language-ok.txt	killed 3 of 3
 2026-12-26T19:01:30Z	voice-language-yes	run	5658a11	bf214b960e70f8f0	exit 0, 55.4 s	holds
+2026-12-26T19:07:10Z	notes-save	add	dcb9da2	0f3e8b6a73545ccd	The first save creates missing app notes. An unreadable file prevents editing. If it becomes unreadable during editing, Save reports the failure and preserves the original bytes and the draft.	unchecked
 2026-12-26T19:10:50Z	voice-language-yes	mutate	5658a11	bf214b960e70f8f0	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/voice-language-yes.txt	killed 3 of 3
 2026-12-26T19:26:10Z	model-by-voice	run	aa3b8c2	fe2193ff697cc646	exit 0, 323.2 s	holds
 2026-12-26T19:37:31Z	lines-commands	mutate	0e20805	9f4e64545e08ab64	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/lines-commands.txt	killed 1 of 1
@@ -467,4 +468,6 @@ ts	id	event	commit	hash	note	result
 2026-12-26T19:41:10Z	settle-latency	run	4317e10	e8d66019608e61c9	exit 0, 62.7 s	holds
 2026-12-26T19:44:58Z	settle-latency	mutate	4317e10	e8d66019608e61c9	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/settle-latency.txt	killed 3 of 3
 2026-12-26T19:46:28Z	model-by-voice	mutate	aa3b8c2	fe2193ff697cc646	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/model-by-voice.txt	killed 3 of 3
+2026-12-26T19:46:30Z	notes-save	run	dcb9da2	0f3e8b6a73545ccd	exit 0, 71.6 s	holds
 2026-12-26T19:47:01Z	model-by-voice	sync	aa3b8c2	fe2193ff697cc646	Checked the role selector on aa3b8c2. Invalid models do not replace a ready one and a request for one role leaves the other roles unchanged. The affected tests caught all three injected routing faults.	holds
+2026-12-26T19:51:21Z	notes-save	mutate	dcb9da2	0f3e8b6a73545ccd	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/notes-save.txt	killed 2 of 2

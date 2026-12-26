@@ -1,0 +1,34 @@
+$ evals/voice/test-transcribe-bench.sh
+mutate voice-bench-refusals
+files evals/voice/bench.swift
+planted 19 edits from the list you wrote.
+killed    19. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     19 of 19 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    evals/voice/bench.swift:33  edit: curly apostrophes no longer straightened. exit 1
+  killed    evals/voice/bench.swift:34  edit: slash no longer breaks words. exit 1
+  killed    evals/voice/bench.swift:26  edit: fifty no longer a digit. exit 1
+  killed    evals/voice/bench.swift:53  edit: an insertion costs 2. exit 1
+  killed    evals/voice/bench.swift:59  edit: a match counted as a substitution. exit 1
+  killed    evals/voice/bench.swift:70  edit: rank rounds down. exit 1
+  killed    evals/voice/bench.swift:159  edit: one error counts as exact. exit 1
+  killed    evals/voice/bench.swift:119  edit: reverse name order. exit 1
+  killed    evals/voice/bench.swift:156  edit: time not measured. exit 1
+  killed    evals/voice/bench.swift:94  edit: p90 as p95. exit 1
+  killed    evals/voice/bench.swift:147  edit: installed model not checked. exit 1
+  killed    evals/voice/bench.swift:123  edit: empty reference accepted. exit 1
+  killed    evals/voice/bench.swift:125  edit: empty audio accepted. exit 1
+  killed    evals/voice/bench.swift:118  edit: unpaired clips accepted. exit 133
+  killed    evals/voice/bench.swift:116  edit: empty folder accepted. exit 1
+  killed    evals/voice/bench.swift:121  edit: path in a message. exit 1
+  killed    evals/voice/bench.swift:155  edit: error text in a message. exit 1
+  killed    evals/voice/bench.swift:140  edit: repeated locale accepted. exit 1
+  killed    evals/voice/bench.swift:155  edit: wrong locale used. exit 1

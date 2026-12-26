@@ -1,0 +1,8 @@
+# made by 100x verify mutate
+# command: SLOTS=2 SLOT_WAIT=43200 slot rtk proxy bash evals/voice/test-transcribe-bench.sh
+# defect: evals/voice/transcribe-bench.sh:5 edit: Resolve a relative clip folder inside the source tree.
+# exit: 1
+# digest: 9bbaa960502e9391
+FAIL  voice-folder. a planted defect made the check fail at evals/voice/transcribe-bench.sh:5: edit: Resolve a relative clip folder inside the source tree. (exit 1)
+FAIL: command line refuses: relative folder and locale without a model
+1 bench check(s) failed

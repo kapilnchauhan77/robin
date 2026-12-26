@@ -1,0 +1,8 @@
+# made by 100x verify mutate
+# command: evals/voice/test-transcribe-bench.sh
+# defect: evals/voice/bench.swift:33 edit: curly apostrophes no longer straightened
+# exit: 1
+# digest: 69c6e4b4a1359944
+FAIL  voice-bench-refusals. a planted defect made the check fail at evals/voice/bench.swift:33: edit: curly apostrophes no longer straightened (exit 1)
+FAIL: words are normalised
+1 bench check(s) failed

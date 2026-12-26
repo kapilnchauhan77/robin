@@ -1,0 +1,36 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- what_goes_to_a_field_the_list_lacks search_text_for_a_field_the_list_lacks a_never_rule_goes_by_what_the_dialog a_confirm_button_asks_when_the_window
+# defect: crates/robind/src/hands.rs:1001 edit: Send text to whichever field now has focus when a field was missing from the list.
+# exit: 101
+# digest: e9d05549a929225d
+FAIL  focus-dialog. a planted defect made the check fail at crates/robind/src/hands.rs:1001: edit: Send text to whichever field now has focus when a field was missing from the list. (exit 101)
+warning: constant `UNLISTED` is never used
+   --> crates/robind/src/hands.rs:964:7
+    |
+964 | const UNLISTED: &str = "focus";
+    |       ^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+
+running 4 tests
+. 1/4
+hands::tests::what_goes_to_a_field_the_list_lacks_names_it --- FAILED
+..
+failures:
+
+---- hands::tests::what_goes_to_a_field_the_list_lacks_names_it stdout ----
+
+thread 'hands::tests::what_goes_to_a_field_the_list_lacks_names_it' (132535178) panicked at crates/robind/src/hands.rs:3129:13:
+assertion `left == right` failed: Google Chrome AXTextArea delete
+  left: Null
+ right: "focus"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hands::tests::what_goes_to_a_field_the_list_lacks_names_it
+
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 1096 filtered out; finished in 0.37s
+
+error: test failed, to rerun pass `-p robind --lib`

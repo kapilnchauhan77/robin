@@ -394,7 +394,6 @@ pub(super) struct Run {
     line: u16,
     ran: u32,
     prose: u32,
-    started: f64,
     wait_until: Option<f64>,
     /// A key or text waits for the app that was opened to come to the front until then (I22).
     front_until: Option<f64>,
@@ -417,7 +416,7 @@ pub(super) struct Run {
 }
 
 impl Run {
-    fn new(sc: &Screen, now: f64) -> Self {
+    fn new(sc: &Screen) -> Self {
         Run {
             stream: Stream::Open,
             shut: false,
@@ -433,7 +432,6 @@ impl Run {
             line: 0,
             ran: 0,
             prose: 0,
-            started: now,
             wait_until: None,
             front_until: None,
             opened: None,
@@ -1079,7 +1077,7 @@ impl Hands {
         let fresh = content(t, sc, &self.me, &self.tools, &self.cfg, true, None, &all_notes);
         let content = if first { fresh.clone() } else { content(t, sc, &self.me, &self.tools, &self.cfg, false, delta.as_deref(), new_note.as_slice()) };
         let told = told_of(sc);
-        let run = Run::new(sc, now);
+        let run = Run::new(sc);
         // The message after the first goes on from the one before: a conversation that did not hear that one cannot take it.
         let after = (!first).then_some(t.ln.sent);
         t.ln.sent += 1;

@@ -35,6 +35,8 @@ const MAX_MARKS: u32 = 40;
 const MAX_SAYS: u32 = 6;
 /// The plan on which the strong model takes over a long task (T4).
 const STRONG_PLAN: u32 = 6;
+/// B18: failed turns in a row that made no progress end the task.
+const STUCK_TURNS: u32 = 3;
 
 /// The run time a task may use, in lines mode: 8 s for each allowed turn (I14). JSON tasks keep `MAX_MS`.
 pub(super) fn run_budget(max_steps: u32) -> f64 {
@@ -181,6 +183,14 @@ pub(super) struct State {
     own: Option<String>,
     /// Lines that failed or were refused, for the automatic model rule (T2).
     failed: u32,
+    /// B18: failed turns in a row without progress, and a hash of the command and error of the last failure. Hashes only:
+    /// nothing the screen or the user wrote is kept here.
+    stuck: u32,
+    last_fail: Option<u64>,
+    /// The failure of the batch that just ended, with the `hash` of the look it acted on, until the next look judges it.
+    fail_now: Option<(u64, Option<String>)>,
+    /// Steers and answers when `stuck` was last valid: new words from the user start a new count.
+    course: usize,
     /// `done` that needed one more turn (2.5).
     claims: u32,
     /// A `done` that waits for the next look to be proved.
@@ -237,6 +247,10 @@ impl State {
             stable: false,
             own: None,
             failed: 0,
+            stuck: 0,
+            last_fail: None,
+            fail_now: None,
+            course: 0,
             claims: 0,
             proof: None,
             had_dialog: false,
@@ -411,6 +425,11 @@ pub(super) struct Run {
     note: Option<String>,
     last_error: Option<&'static str>,
     sigs: Vec<String>,
+    /// B18: what the line in flight is (its signature, or its wire form when it has none), a failure of it that counts, and
+    /// whether a UI action worked.
+    cur_key: Option<String>,
+    failed: Option<u64>,
+    acted_ok: bool,
     /// The user clicked or pressed a key while `take_over` is `off`: after the line in flight, look again.
     look_next: bool,
 }
@@ -446,6 +465,9 @@ impl Run {
             note: None,
             last_error: None,
             sigs: vec![],
+            cur_key: None,
+            failed: None,
+            acted_ok: false,
             look_next: false,
         }
     }
@@ -522,6 +544,36 @@ fn error_code(e: &str) -> &'static str {
         .into_iter()
         .find(|c| e == *c || e.starts_with(&format!("{c}:")))
         .unwrap_or("failed")
+}
+
+/// B18: a hash of a failed line and its error code, for comparing one failure with the next without keeping either.
+fn fail_key(line: &str, code: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (line, code).hash(&mut h);
+    h.finish()
+}
+
+/// B18: the count of failed turns without progress after one more failed turn. It grows when the same line failed the same
+/// way as last time, when the fresh look is the one the action used, and when the two cannot be compared. A different
+/// failure on a screen that moved starts again.
+fn stuck_after(count: u32, last: Option<u64>, key: u64, acted: Option<&str>, fresh: Option<&str>, unchanged: bool) -> u32 {
+    let same_screen = unchanged || acted.zip(fresh).is_none_or(|(a, b)| a == b);
+    if last == Some(key) || same_screen {
+        count + 1
+    } else {
+        0
+    }
+}
+
+/// B18: what the user added or answered since the count started is a new course: the failures before it are not held
+/// against the new words.
+fn note_course(t: &mut Task) {
+    let course = t.steers.len() + t.answers.len();
+    if course != t.ln.course {
+        t.ln.course = course;
+        (t.ln.stuck, t.ln.last_fail, t.ln.fail_now) = (0, None, None);
+    }
 }
 
 // MARK: task helpers
@@ -1498,6 +1550,7 @@ impl Hands {
         }
         // I15: the same thing again. Within a batch and across them.
         let mut repeated = false;
+        let run = t.run.as_mut().unwrap();
         if let Some(sig) = &planned.sig {
             if t.last_sig.as_ref().is_some_and(|l| l.repeats(sig)) {
                 t.repeats += 1;
@@ -1506,14 +1559,16 @@ impl Hands {
                 t.repeats = 0;
             }
             t.last_sig = Some(sig.clone());
-            let run = t.run.as_mut().unwrap();
-            run.sigs.push(format!("{}|{}|{}", sig.kind, sig.arg, sig.what.as_ref().map_or(String::new(), |w| format!("{}:{}", w.0, w.1))));
+            let line_sig = format!("{}|{}|{}", sig.kind, sig.arg, sig.what.as_ref().map_or(String::new(), |w| format!("{}:{}", w.0, w.1)));
+            run.cur_key = Some(line_sig.clone());
+            run.sigs.push(line_sig);
+        } else {
+            run.cur_key = Some(planned.wire.to_string());
         }
         if repeated {
             return self.end_loop(now, out);
         }
         let _ = kind;
-        let run = t.run.as_mut().unwrap();
         run.end_after |= extra.ends;
         match why {
             None => {
@@ -1559,6 +1614,13 @@ impl Hands {
             stop = true;
         }
         let run = t.run.as_mut().unwrap();
+        // B18: only a confirmed failure of a real action counts. A result that may have happened, or one the user's own
+        // takeover caused, says nothing about whether the model is stuck.
+        if ok && !run.data {
+            run.acted_ok = true;
+        } else if !ok && !unknown && code != Some("interrupted") {
+            run.failed = Some(fail_key(run.cur_key.as_deref().unwrap_or_default(), code.unwrap_or("failed")));
+        }
         // I7: a tool or data skill answer ends the batch. An app that sent no `after` gives one line a batch.
         if run.data || run.no_after || run.end_after {
             stop = true;
@@ -1637,6 +1699,13 @@ impl Hands {
             }
             return self.start_batch(now, out);
         }
+        // B18: a turn that failed is judged by the look that follows. A turn whose action worked is progress.
+        note_course(t);
+        if let Some(key) = run.failed {
+            t.ln.fail_now = Some((key, t.ln.hash.clone()));
+        } else if run.acted_ok {
+            (t.ln.stuck, t.ln.last_fail) = (0, None);
+        }
         if let Some(text) = run.done.clone() {
             // A batch that only said `done` is answered from the look the model had.
             if run.ran == 0 {
@@ -1669,6 +1738,16 @@ impl Hands {
         let sc = t.screen.clone();
         if let Some(sc) = &sc {
             t.ln.had_dialog = has_dialog(sc);
+        }
+        note_course(t);
+        if let Some((key, acted)) = t.ln.fail_now.take() {
+            let fresh = sc.as_ref().and_then(|s| s.hash.as_deref());
+            let unchanged = sc.as_ref().is_some_and(|s| matches!(s.settled, Some(Settled::Unchanged)));
+            t.ln.stuck = stuck_after(t.ln.stuck, t.ln.last_fail, key, acted.as_deref(), fresh, unchanged);
+            t.ln.last_fail = Some(key);
+            if t.ln.stuck >= STUCK_TURNS {
+                return self.end(now, "failed", "loop", Some((ERR_LOOP, true)), out);
+            }
         }
         let Some(proof) = t.ln.proof.take() else { return self.start_batch(now, out) };
         let sc = sc.unwrap_or_default();
@@ -2084,6 +2163,8 @@ mod tests {
     use super::*;
     use crate::apps::AppEntry;
     use crate::lang::Feed;
+
+    mod stuck;
 
     fn hands() -> Hands {
         let mut h = Hands::new(AppIndex::from_entries(vec![AppEntry::new("/System/Applications/Notes.app".into(), Some("com.apple.Notes"))]));

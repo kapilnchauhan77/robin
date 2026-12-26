@@ -1,0 +1,25 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- hands::lines::tests::stuck::
+# defect: crates/robind/src/hands/lines.rs:1566 edit: Lose the target of a failed command without a signature.
+# exit: 101
+# digest: 3098eac1365fb4f5
+FAIL  stuck-no-progress. a planted defect made the check fail at crates/robind/src/hands/lines.rs:1566: edit: Lose the target of a failed command without a signature. (exit 101)
+running 13 tests
+.......... 10/13
+hands::lines::tests::stuck::different_commands_that_fail_with_the_same_error_on_a_moving_screen_are_not_stuck --- FAILED
+..
+failures:
+
+---- hands::lines::tests::stuck::different_commands_that_fail_with_the_same_error_on_a_moving_screen_are_not_stuck stdout ----
+
+thread 'hands::lines::tests::stuck::different_commands_that_fail_with_the_same_error_on_a_moving_screen_are_not_stuck' (142780750) panicked at crates/robind/src/hands/lines/tests/stuck.rs:92:9:
+turn 8: another command is another failure
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hands::lines::tests::stuck::different_commands_that_fail_with_the_same_error_on_a_moving_screen_are_not_stuck
+
+test result: FAILED. 12 passed; 1 failed; 0 ignored; 0 measured; 1573 filtered out; finished in 0.13s
+
+error: test failed, to rerun pass `-p robind --lib`

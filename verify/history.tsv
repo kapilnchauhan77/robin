@@ -422,3 +422,12 @@ ts	id	event	commit	hash	note	result
 2026-12-26T18:36:48Z	first-sentence-speech	mutate	7754e34	9a6b7a6e6a562b44	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/first-sentence-speech.txt	killed 3 of 3
 2026-12-26T18:38:04Z	bar-contrast	mutate	f3cf27f	45072a5c5e2e1bc3	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/bar-contrast.txt	killed 1 of 1
 2026-12-26T18:38:38Z	bar-contrast	sync	bc5ef27	45072a5c5e2e1bc3	The tint is a sublayer under the controls and follows the full bar frame. The offscreen regression caught its removal and both appearances exceed 4.5 to 1.	holds
+2026-12-26T20:23:59Z	stuck-no-progress	add	6b24425	a1630d972d023f07	A task whose action failed ends with the loop card on the third failed turn in a row that made no progress: the same line and error as last time, a fresh look that matches the one the action used, or a look that cannot be compared. A different failure on a changed screen, a turn whose UI action worked, new words from the user and a new task start the count again. A result that may have happened and a user takeover are never counted.	unchecked
+2026-12-26T21:24:57Z	stuck-no-progress	run	6b24425	a1630d972d023f07	exit 0, 120.7 s	holds
+2026-12-26T22:00:58Z	stuck-no-progress	mutate	6b24425	a1630d972d023f07	killed 12, survived 4, invalid 0. 16 planted. Report in verify/mutation/stuck-no-progress.txt	killed 12 of 16
+2026-12-26T22:55:04Z	stuck-no-progress	mutate	6b24425	2c194ab65c9262fb	killed 17, survived 0, invalid 0. 17 planted. Report in verify/mutation/stuck-no-progress.txt	killed 17 of 17
+2026-12-26T23:16:26Z	stuck-no-progress	run	6b24425	2c194ab65c9262fb	exit 0, 0.7 s	holds
+2026-12-26T23:16:27Z	stuck-no-progress	sync	6b24425	2c194ab65c9262fb	Read the diff of lines.rs against 6b24425: stuck count, key, course reset and the look judgement; 13 tests pass, 17 of 17 scoped defects killed	holds
+2026-12-26T23:41:22Z	stuck-no-progress	run	6b24425	0408dc0669e3bc8b	exit 0, 37.6 s	holds
+2026-12-26T23:43:30Z	stuck-no-progress	mutate	6b24425	0408dc0669e3bc8b	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/stuck-no-progress.txt	killed 2 of 2
+2026-12-26T23:44:06Z	stuck-no-progress	sync	6b24425	0408dc0669e3bc8b	Checked the 6b24425 delta for resetting and advancing the failed-turn counter. Signed actions use the existing signature. Only unsigned actions need the wire encoding. Focused checks passed and both targeted variants failed when the identity logic was changed.	holds

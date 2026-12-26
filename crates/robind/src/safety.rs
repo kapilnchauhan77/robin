@@ -3,7 +3,7 @@
 //! The daemon decides what needs the user's OK from the target element's label and role, the window title and
 //! where each text argument came from. The model's word never counts.
 use crate::apps::normalize;
-use crate::risk_words::{as_seen, nameless, plain, said, Said};
+use crate::risk_words::{as_seen, nameless, plain, quits, said, Said};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Risk {
@@ -202,28 +202,28 @@ fn foreign_risky(text: &str, question: bool) -> bool {
     matches!(said(text, question), Some(Said::Risk(_) | Said::Mixed | Said::Final))
 }
 
-/// "Quit Notes", "Force Quit\u{2026}", "Restart Now", "Lock Screen".
-fn ends(text: &str) -> bool {
+/// "Quit Notes", "Force Quit\u{2026}", "Restart Now", "Lock Screen", "Mail beenden". `question` as in `foreign_risky`.
+fn ends(text: &str, question: bool) -> bool {
     let n = risk_text(text);
     let padded = format!(" {n} ");
-    n.split_whitespace().any(|w| ENDING_WORDS.contains(&w)) || ENDING_PHRASES.iter().any(|p| padded.contains(&format!(" {p} ")))
+    n.split_whitespace().any(|w| ENDING_WORDS.contains(&w)) || ENDING_PHRASES.iter().any(|p| padded.contains(&format!(" {p} "))) || said(text, question) == Some(Said::End)
 }
 
 /// As `words_risky`, for the label of a control (never a window title).
 fn label_risky(label: &str) -> bool {
-    !HARMLESS_LABELS.contains(&risk_text(label).as_str()) && (words_risky(label) || noun_or_verb(label) || ends(label) || foreign_risky(label, false))
+    !HARMLESS_LABELS.contains(&risk_text(label).as_str()) && (words_risky(label) || noun_or_verb(label) || ends(label, false) || foreign_risky(label, false))
 }
 
 /// As `words_risky`, for the window a confirm button is in ("Book this flight?", not "Booking.com" or "The Jungle Book").
 fn title_risky(window: &str) -> bool {
-    words_risky(window) || noun_or_verb(window) || ends(window) || foreign_risky(window, true)
+    words_risky(window) || noun_or_verb(window) || ends(window, true) || foreign_risky(window, true)
 }
 
 /// Text on the screen that makes the confirm button beside it consequential ("Delete this repository?", "All files will
 /// be permanently deleted").
 pub fn asks(text: &str) -> bool {
     let n = risk_text(text).replace("in order to", " ");
-    words_risky(&n) || noun_or_verb(&n) || ends(&n) || inflected(&n).is_some() || ["cannot be undone", "cant be undone", "can not be undone", "permanently"].iter().any(|p| n.contains(p)) || foreign_risky(text, true)
+    words_risky(&n) || noun_or_verb(&n) || ends(text, true) || inflected(&n).is_some() || ["cannot be undone", "cant be undone", "can not be undone", "permanently"].iter().any(|p| n.contains(p)) || foreign_risky(text, true)
 }
 
 /// "OK", "Yes", "Confirm and continue", "Bestätigen".
@@ -364,9 +364,19 @@ fn pastes(keys: &str) -> bool {
     key == "v" && has_mod(&mods, CMD)
 }
 
-/// A button or menu item that only pastes: "Paste", "Paste and Match Style", not "Paste and Send".
+/// A button or menu item that only pastes: "Paste", "Paste and Match Style", "Einsetzen", not "Paste and Send".
 fn paste_label(label: &str) -> bool {
-    risk_text(label).split_whitespace().next() == Some("paste") && !label_risky(label)
+    (risk_text(label).split_whitespace().next() == Some("paste") || said(label, false) == Some(Said::Paste)) && !label_risky(label)
+}
+
+/// Whether this presses a control that only quits the app with one of the names in `apps`, in a language whose word for it
+/// says so only beside the name ("Stop Mail" in Dutch).
+pub fn quits_app(c: &Check, apps: &[&str]) -> bool {
+    match *c {
+        Check::Press { target: Some(t), .. } => !PASSIVE_ROLES.contains(&t.role) && quits(t.label, apps),
+        Check::Key { keys, focused: Some(t), window, .. } if split_keys(keys).1 == "space" => quits_app(&Check::Press { target: Some(t), window }, apps),
+        _ => false,
+    }
 }
 
 /// Whether the user asked for `verb` in `goal` ("paste it here"), not against it ("don\u{2019}t paste").
@@ -378,7 +388,7 @@ fn asked(goal: &str, verb: &[&str], then: impl Fn(&[&str]) -> bool) -> bool {
     })
 }
 
-/// Whether the user's own `goal` asks to quit `app`: "quit Notes", "save it and close the Chrome app". "Close the
+/// Whether the user's own `goal` asks in English to quit `app`: "quit Notes", "save it and close the Chrome app". "Close the
 /// Chrome tab" is not that.
 fn asked_to_quit(goal: &str, app: &str) -> bool {
     let app = risk_text(app);
@@ -407,12 +417,14 @@ fn names_key(mut rest: &[&str], key: &str) -> bool {
 }
 
 /// Whether the user's own `goal` already says yes to what `judge` asks about: to quit the app in front by Cmd-Q, by its
-/// button or by its menu item, to paste, or to press one letter. Never for anything else that asks.
-pub fn goal_allows(c: &Check, goal: &str, app: &str) -> bool {
+/// button or by its menu item, to paste, or to press one letter. Never for anything else that asks. `apps`: every name
+/// that the app in front has ("iTerm2" is also iTerm).
+pub fn goal_allows(c: &Check, goal: &str, apps: &[&str]) -> bool {
     let paste = || asked(goal, &["paste"], |_| true);
+    let asked_to_quit = || apps.iter().any(|app| asked_to_quit(goal, app));
     let quit = |label: &str| {
-        let (label, app) = (risk_text(label), risk_text(app));
-        (label == "quit" || label == format!("quit {app}")) && asked_to_quit(goal, &app)
+        let n = risk_text(label);
+        (n == "quit" || apps.iter().any(|app| n == format!("quit {}", risk_text(app))) || quits(label, apps)) && asked_to_quit()
     };
     match *c {
         Check::Key { keys, .. } if types_a_letter(keys) => {
@@ -422,7 +434,7 @@ pub fn goal_allows(c: &Check, goal: &str, app: &str) -> bool {
         Check::Key { keys, .. } if pastes(keys) => paste(),
         Check::Key { keys, .. } => {
             let (mods, key) = split_keys(keys);
-            key == "q" && mods.len() == 1 && has_mod(&mods, CMD) && asked_to_quit(goal, app)
+            key == "q" && mods.len() == 1 && has_mod(&mods, CMD) && asked_to_quit()
         }
         Check::Press { target: Some(t), .. } => quit(t.label) || paste_label(t.label) && paste(),
         Check::Menu { path } => path.rsplit('>').next().is_some_and(|l| quit(l) || paste_label(l) && paste()),
@@ -504,7 +516,12 @@ pub fn judge(c: &Check) -> Verdict {
             // The first part only opens the menu. A submenu says what its items do ("Delete > Selected Rows").
             let parts: Vec<&str> = path.split('>').collect();
             let items = if parts.len() > 1 { &parts[1..] } else { &parts[..] };
-            items.iter().map(|l| judge(&Check::Press { target: Some(Target { role: "AXMenuItem", label: l, ..Default::default() }), window: "" })).find(|v| *v != Verdict::Allow).unwrap_or(Verdict::Allow)
+            let judged = |l: &&str| {
+                let press = Check::Press { target: Some(Target { role: "AXMenuItem", label: l, ..Default::default() }), window: "" };
+                // The first menu has the app's name.
+                if quits_app(&press, &parts[..1]) { Verdict::Ask(Why::Consequential) } else { judge(&press) }
+            };
+            items.iter().map(judged).find(|v| *v != Verdict::Allow).unwrap_or(Verdict::Allow)
         }
         Check::Text { src, target, text, window, app } => {
             if target.is_some_and(|t| is_secure(&t)) {
@@ -695,7 +712,48 @@ mod tests {
         }
         let ok = |window, near| judge(&Check::Press { target: Some(Target { role: "AXButton", label: "OK", near, ..Default::default() }), window });
         assert_eq!((ok("Restart now?", ""), ok("Updates", "Your Mac will restart.")), (ASK, ASK));
-        assert_eq!(key("return", t("AXTextArea", ""), "how to quit.txt", "TextEdit"), Verdict::Allow, "the name of a document");
+        for name in ["how to quit.txt", "Neustart.txt"] {
+            assert_eq!(key("return", t("AXTextArea", ""), name, "TextEdit"), Verdict::Allow, "the name of a document: {name}");
+        }
+    }
+
+    /// Labels that macOS itself has, and what a dialog says beside its OK.
+    #[test]
+    fn ending_an_app_or_the_session_and_pasting_ask_in_every_listed_language() {
+        let ending = ["Mail beenden", "Neustart …", "Herunterfahren", "Ausschalten", "Bildschirm sperren", "Sofort beenden", "Dana abmelden", "Salir", "Reiniciar", "Apagar equipo", "Bloquear pantalla", "Cerrar sesión",
+            "Quitter", "Redémarrer", "Éteindre", "Verrouiller l’écran", "Fermer la session", "Esci da Mail", "Riavvia", "Spegni", "Blocca schermo", "Logout", "Encerrar Mail", "Sair do Mail", "Reiniciar…", "Desligar", "Bloquear Tela", "Finalizar Sessão",
+            "Forceer stop", "Stoppen", "終了", "Herstart", "Zet uit", "Vergrendel scherm", "Log uit", "Log Dana uit", "Mailを終了", "再起動", "システム終了", "画面をロック", "ログアウト",
+            "Mail 종료", "재시동", "시스템 종료", "화면 잠금", "로그아웃", "退出Mail", "重新启动", "关机", "锁定屏幕", "退出登录", "रीस्टार्ट करें", "शटडाउन करें", "स्क्रीन लॉक करें", "लॉग आउट करें"];
+        for l in ending {
+            assert_eq!(judge(&press(l)), ASK, "{l}");
+            assert_eq!(judge(&Check::Menu { path: &format!("Apple > {l}") }), ASK, "{l}");
+        }
+        for l in ["Einsetzen", "Pegar", "Coller", "Incolla", "Colar", "Plak", "ペースト", "붙여넣기", "粘贴", "貼上", "पेस्ट करें"] {
+            assert_eq!(judge(&press(l)), Verdict::Ask(Why::Provenance), "{l}");
+            assert_eq!(judge(&Check::Menu { path: &format!("Edit > {l}") }), Verdict::Ask(Why::Provenance), "{l}");
+        }
+        assert_eq!(judge(&press("Einsetzen und senden")), ASK);
+        let ok = |near| judge(&Check::Press { target: Some(Target { role: "AXButton", label: "OK", near, ..Default::default() }), window: "Mail" });
+        for near in ["Möchten Sie Mail wirklich beenden?", "Dein Mac wird neu gestartet.", "¿Seguro que quieres salir de Mail?", "Voulez-vous vraiment quitter Mail ?", "Uscire da Mail?", "Deseja encerrar o Mail?", "Weet je zeker dat je Mail wilt stoppen?", "Mailを終了しますか?", "Mail을 종료하겠습니까?", "要退出Mail吗?", "क्या आप Mail को बंद करना चाहते हैं?"] {
+            assert_eq!(ok(near), ASK, "{near}");
+            assert!(asks(near), "{near}");
+        }
+        assert_eq!(ok("Mail ist auf dem neuesten Stand."), Verdict::Allow);
+        // They only leave a view, set a time or name a thing.
+        for l in ["Ruhezustand beenden", "Salir de pantalla completa", "Quitter le mode plein écran", "Sair da Tela Cheia", "終了日", "종료일", "退出全屏", "結束時間", "Neue Mail", "Stop", "Stop Sharing", "बंद करें", "Abbrechen"] {
+            assert_eq!(judge(&press(l)), Verdict::Allow, "{l}");
+        }
+        // Words that quit only beside the name of the app.
+        for l in ["Stop Mail", "結束Mail", "Mail बंद करें"] {
+            assert_eq!(judge(&Check::Menu { path: &format!("Mail > {l}") }), ASK, "{l}");
+            assert!(quits_app(&press(l), &["Mail"]) && !quits_app(&press(l), &["Notes"]) && goal_allows(&press(l), "quit Mail", &["Mail"]), "{l}");
+        }
+        for l in ["Beenden", "Mail beenden", "Salir de Mail", "Quitter Mail", "Esci da Mail", "Sair do Mail", "Mailを終了", "Mail 종료", "退出Mail"] {
+            assert!(goal_allows(&press(l), "quit Mail", &["Mail"]) && !goal_allows(&press(l), "quit Notes", &["Mail"]), "{l}");
+        }
+        for l in ["Sofort beenden", "Notes beenden", "Mail beenden und löschen", "Neustart"] {
+            assert!(!goal_allows(&press(l), "quit Mail", &["Mail"]), "{l}");
+        }
     }
 
     #[test]
@@ -711,16 +769,22 @@ mod tests {
     #[test]
     fn the_users_goal_answers_only_for_quitting_the_app_in_front() {
         let menu = Check::Menu { path: "Notes > Quit Notes" };
-        let all = |goal, app| [press("Quit"), press("Quit Notes"), keys("cmd+q", None), menu].map(|c| goal_allows(&c, goal, app));
+        let all = |goal, app| [press("Quit"), press("Quit Notes"), keys("cmd+q", None), menu].map(|c| goal_allows(&c, goal, &[app]));
         for goal in ["quit Notes", "write it down, then close the Notes app"] {
             assert_eq!(all(goal, "Notes"), [true; 4], "{goal}");
         }
-        assert!(goal_allows(&keys("cmd+q", None), "close Chrome", "Google Chrome"));
+        assert!(goal_allows(&keys("cmd+q", None), "close Chrome", &["Google Chrome"]));
         for (goal, app) in [("quit Notes", "Mail"), ("open Notes", "Notes"), ("don't quit Notes", "Notes"), ("close the note in Notes", "Notes"), ("close the Notes window", "Notes"), ("quit", "")] {
             assert_eq!(all(goal, app), [false; 4], "{goal} {app}");
         }
         for c in [keys("shift+cmd+q", None), keys("alt+cmd+esc", None), keys("cmd+return", None), press("Force Quit Notes"), press("Send"), press("Quit and Delete"), Check::Menu { path: "Apple > Shut Down" }] {
-            assert!(!goal_allows(&c, "quit Notes", "Notes"), "{c:?}");
+            assert!(!goal_allows(&c, "quit Notes", &["Notes"]), "{c:?}");
+        }
+        // The app may have more names than the one it runs under, and its button any of them.
+        for (names, label, goal) in [(["iTerm2", "iTerm"], "Quit iTerm2", "quit iTerm"), (["Kalender", "Calendar"], "Kalender beenden", "quit Calendar")] {
+            for c in [press(label), keys("cmd+q", None)] {
+                assert!(goal_allows(&c, goal, &names) && !goal_allows(&c, goal, &names[..1]) && !goal_allows(&c, "quit Mail", &names), "{c:?}");
+            }
         }
     }
 
@@ -736,16 +800,16 @@ mod tests {
             assert_eq!(judge(&Check::Menu { path }), COPIED, "{path}");
         }
         assert_eq!(judge(&press("Paste")), COPIED);
-        for c in [keys("cmd+v", body), press("Paste"), Check::Menu { path: "Edit > Paste" }] {
-            assert!(goal_allows(&c, "paste it here", "Notes") && !goal_allows(&c, "copy it here", "Notes") && !goal_allows(&c, "do not paste it", "Notes"), "{c:?}");
+        for c in [keys("cmd+v", body), press("Paste"), press("Einsetzen"), Check::Menu { path: "Edit > Paste" }] {
+            assert!(goal_allows(&c, "paste it here", &["Notes"]) && !goal_allows(&c, "copy it here", &["Notes"]) && !goal_allows(&c, "do not paste it", &["Notes"]), "{c:?}");
         }
         assert_eq!(judge(&press("Paste and Send")), ASK);
-        assert!(!goal_allows(&press("Paste and Send"), "paste it here", "Notes"), "it also sends");
+        assert!(!goal_allows(&press("Paste and Send"), "paste it here", &["Notes"]), "it also sends");
         for (goal, key) in [("press J in Mail", "j"), ("open Mail and hit the letter j twice", "j"), ("press the j key", "shift+j"), ("press j to go down", "j"), ("type a, then b", "a")] {
-            assert!(goal_allows(&keys(key, None), goal, "Mail"), "{goal}");
+            assert!(goal_allows(&keys(key, None), goal, &["Mail"]), "{goal}");
         }
         for (goal, key) in [("press J in Mail", "k"), ("write a reply to Dana", "a"), ("do not press j", "j"), ("type a reply", "a"), ("press a button in Mail", "a"), ("type a to-do list", "a"), ("type I am late", "i")] {
-            assert!(!goal_allows(&keys(key, None), goal, "Mail"), "{goal}");
+            assert!(!goal_allows(&keys(key, None), goal, &["Mail"]), "{goal}");
         }
     }
 

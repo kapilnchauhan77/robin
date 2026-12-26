@@ -1421,3 +1421,163 @@ fn a_task_that_goes_on_with_another_model_has_the_words_that_were_added_to_it() 
     play(&mut s, "Sonnet does the task", |_| told(&d, "milk hands").iter().any(|m| m == "sonnet"));
     assert_eq!(told(&d, "turn hands sonnet"), [""; 0], "it knew of the milk from its first step");
 }
+
+// MARK: providers over HTTP (docs/BRAINS.md, "Providers")
+
+/// A provider on this Mac: the answer for each path, and the head and body of every request.
+struct Loopback {
+    port: u16,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>,
+}
+
+fn loopback(answers: Vec<(&'static str, String)>) -> Loopback {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { continue };
+            let (answers, log) = (answers.clone(), log.clone());
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let end = loop {
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break p + 4;
+                    }
+                    match conn.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                let want = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())).unwrap_or(0);
+                while buf.len() < end + want {
+                    match conn.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                log.lock().unwrap().push((head.lines().next().unwrap_or("").to_string(), buf[end..end + want].to_vec()));
+                let path = head.split_whitespace().nth(1).unwrap_or("");
+                let body = answers.iter().find(|(p, _)| *p == path).map(|(_, b)| b.clone());
+                let reply = match body {
+                    Some(b) => format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len()),
+                    None => "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string(),
+                };
+                let _ = conn.write_all(reply.as_bytes());
+            });
+        }
+    });
+    Loopback { port, seen }
+}
+
+impl Loopback {
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// The bodies of the requests that went to `path`.
+    fn bodies(&self, path: &str) -> Vec<serde_json::Value> {
+        let all = self.seen.lock().unwrap();
+        all.iter().filter(|(head, _)| head.split_whitespace().nth(1) == Some(path)).map(|(_, b)| serde_json::from_slice(b).unwrap_or(serde_json::Value::Null)).collect()
+    }
+
+    fn requests(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+}
+
+/// robind with this settings.json, no Codex, a `security` that holds the user's consent for the address of each
+/// provider in `allowed` (as `ollama http://127.0.0.1:1234`), and its log in the file `err`.
+fn with_providers(settings: serde_json::Value, allowed: &[String]) -> (Daemon, UnixStream) {
+    let dir = temp_dir();
+    std::fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
+    program(&dir.join("claude"), "exit 1");
+    let items: String = allowed.iter().map(|a| format!("*\"{a} -w\"*) echo none;; ")).collect();
+    program(&dir.join("security"), &format!("case \"$*\" in {items}*\"Robin provider\"*) exit 44;; *) echo {};; esac", "0123456789abcdef".repeat(4)));
+    let child = robind(&dir)
+        .arg("--audit").arg(dir.join("audit.jsonl"))
+        .env_remove("ROBIN_BRAIN")
+        .env("ROBIN_CLAUDE", dir.join("claude"))
+        .env("ROBIN_SECURITY", dir.join("security"))
+        .env("ROBIN_LOOK_SPARES", "0")
+        .stderr(std::fs::File::create(dir.join("err")).unwrap())
+        .spawn()
+        .unwrap();
+    let d = Daemon { child, dir };
+    let s = connect(&d.dir.join("r.sock"));
+    (d, s)
+}
+
+fn ollama_says(text: &str) -> String {
+    format!("{}\n{}\n", serde_json::json!({"message": {"role": "assistant", "content": text}, "done": false}), r#"{"done":true,"done_reason":"stop","prompt_eval_count":40,"eval_count":9}"#)
+}
+
+#[test]
+fn a_question_goes_to_the_provider_the_user_set_up_and_its_list_and_test_reach_it() {
+    let said = ollama_says("{\"marks\":[],\"say\":\"A shopping list.\"}");
+    let fake = loopback(vec![("/api/chat", said), ("/api/tags", r#"{"models":[{"name":"gemma4"},{"name":"qwen3-vl:8b"}]}"#.to_string())]);
+    let settings = serde_json::json!({"model_answers": "ollama/gemma4", "providers": {"ollama": {"base_url": fake.url(), "images": "on"}}});
+    let (d, mut s) = with_providers(settings, &[format!("ollama {}", fake.url())]);
+
+    // The settings window: the provider is ready for the address the user allowed, and its model is on the picker.
+    send(&mut s, serde_json::json!({"type":"settings_watch","id":1,"on":true}));
+    let state = play(&mut s, "the Keychain was read", |m| m["type"] == "settings_state" && m["providers"].as_array().is_some_and(|p| !p.is_empty()));
+    let row = |id: &str| state["providers"].as_array().unwrap().iter().find(|p| p["id"] == id).unwrap().clone();
+    assert_eq!(row("ollama"), serde_json::json!({"id":"ollama","state":"ready","has_key":false,"origin":fake.url(),"approved":true,"where":"this_mac","tested":false}));
+    assert_eq!(row("gemini")["state"], "no_key");
+    assert_eq!(row("custom")["origin"], serde_json::Value::Null, "an address nobody set is not guessed");
+    let pick = state["choices"].as_array().unwrap().iter().find(|c| c["value"] == "ollama/gemma4").expect("the model is on the picker").clone();
+    assert_eq!(pick["ready"], true);
+    assert!(pick["roles"].as_array().unwrap().contains(&"answers".into()), "a model that reads the screen can answer questions");
+    assert_eq!(state["models"]["answers"]["active"], "ollama/gemma4");
+
+    // A question about the screen is answered by it, with the screen as the one picture of the request.
+    answer(&mut s, 1);
+    let chat = fake.bodies("/api/chat");
+    assert_eq!(chat.len(), 1);
+    assert_eq!((chat[0]["model"].as_str(), chat[0]["stream"].as_bool(), chat[0]["think"].as_bool()), (Some("gemma4"), Some(true), Some(false)));
+    let last = chat[0]["messages"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!((last["role"].as_str(), last["images"].clone()), (Some("user"), serde_json::json!(["QUJDRA=="])));
+    until_true("a record", || !asked(&d, "look").is_empty());
+    assert_eq!(asked(&d, "look"), ["true ollama"]);
+
+    // The model list and the test reach the daemon, and each answers with its own id.
+    send(&mut s, serde_json::json!({"type":"provider_models","id":7,"provider":"ollama"}));
+    let m = play(&mut s, "the list", |m| m["type"] == "provider_done" && m["id"] == 7);
+    assert_eq!((&m["ok"], &m["code"], &m["models"]), (&true.into(), &serde_json::Value::Null, &serde_json::json!(["gemma4", "qwen3-vl:8b"])));
+    send(&mut s, serde_json::json!({"type":"provider_test","id":8,"provider":"ollama","model":"gemma4"}));
+    let t = play(&mut s, "the test", |m| m["type"] == "provider_done" && m["id"] == 8);
+    assert_eq!((&t["ok"], t["first_ms"].is_u64()), (&true.into(), true));
+    let test = fake.bodies("/api/chat").pop().unwrap();
+    assert!(!test.to_string().contains("window") && !test.to_string().contains("QUJDRA"), "the test holds nothing of the user's");
+    send(&mut s, serde_json::json!({"type":"provider_models","id":9,"provider":"nobody"}));
+    let n = play(&mut s, "an unknown provider", |m| m["type"] == "provider_done" && m["id"] == 9);
+    assert_eq!((&n["ok"], &n["code"]), (&false.into(), &"no_model".into()));
+
+    // The log holds no word of the question or of the answer.
+    let log = std::fs::read_to_string(d.dir.join("err")).unwrap();
+    for word in ["shopping", "window say", "QUJDRA"] {
+        assert!(!log.contains(word), "{word} is in the log");
+    }
+}
+
+#[test]
+fn an_address_nobody_allowed_gets_no_request_and_the_card_says_where_to_mend_it() {
+    let said = ollama_says("{\"marks\":[],\"say\":\"A shopping list.\"}");
+    let (old, new) = (loopback(vec![("/api/chat", said.clone())]), loopback(vec![("/api/chat", said)]));
+    let at = |f: &Loopback| serde_json::json!({"model_answers": "ollama/gemma4", "providers": {"ollama": {"base_url": f.url(), "images": "on"}}});
+    let (d, mut s) = with_providers(at(&old), &[format!("ollama {}", old.url())]);
+    answer(&mut s, 1);
+    assert_eq!(old.requests(), 1);
+
+    // settings.json names another address. The consent belongs to the old one.
+    let state = set(&d, &mut s, 2, at(&new));
+    assert_eq!(state["models"]["answers"]["value"], "ollama/gemma4");
+    send(&mut s, transcript(3, "Robin, what does this window say?", true, Some(now_ms() - 50.0)));
+    let card = play(&mut s, "the card", |m| m["type"] == "card" && m["error"] == true);
+    assert_eq!(card["text"], "You haven\u{2019}t allowed Robin to send your screen to that address. Review it in Robin\u{2019}s settings.");
+    assert_eq!((old.requests(), new.requests()), (1, 0), "the new host got nothing at all");
+}

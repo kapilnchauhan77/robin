@@ -25,6 +25,7 @@ use robind::monitor::{self, MOut, Monitor};
 use robind::notify::{self, Decide, NOut, Notify};
 use robind::offers::{CardsUp, Offers, Unasked};
 use robind::proactive::{self, Trigger, TriggerKind};
+use robind::http_model::ProviderHub;
 use robind::providers::{self, Chains, States};
 use robind::reach::endpoint::{self, Inbound};
 use robind::reach::Msg;
@@ -32,7 +33,7 @@ use robind::remote::{self, Remote};
 use robind::rules::{self, FileStatus, Live, Me, Rules};
 use robind::sign_in::{self, Account, End, SignIn};
 use robind::settings::{
-    self, Activity, ActivityStatus, Ai, AiStates, AiStatus, Connectors, JobState, MeState, Models, People, PeopleStatus, Role, RulesState, Server, Settings, State, Work,
+    self, Activity, ActivityStatus, Ai, AiStates, AiStatus, Connectors, JobState, MeState, Models, People, PeopleStatus, ProviderCode, Role, RulesState, Server, Settings, State, Work,
 };
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
@@ -142,6 +143,8 @@ enum Ev {
     Settings,
     /// A sign-in check answered: which AI, the check's number and what it found.
     Account(Ai, u32, Account),
+    /// A connection test or a model list of a provider ended: `provider_done`.
+    Provider(Outgoing),
 }
 
 /// The code an explain tour is about.
@@ -266,6 +269,10 @@ struct Brains {
     hands_wait: Option<String>,
     /// Which AIs were on this Mac when `chains` was made.
     found: States,
+    /// The providers over HTTP: their addresses, the user's consent and keys from the Keychain, and why each failed last.
+    provider_hub: ProviderHub,
+    /// Connection tests and model lists that are running.
+    provider_jobs: u32,
     question: Option<Asked>,
     task: Option<Asked>,
     model_card: Option<ModelCard>,
@@ -462,7 +469,13 @@ impl Brains {
         }
         let codex = new.ask_codex() || Chains { hands, strong, ..new.clone() }.ask_codex();
         let current = Brain::current();
-        let moved = current.ais().refresh(codex);
+        let mut moved = current.ais().refresh(codex);
+        // A provider whose address changed has no consent at the new one, and keeps no conversation at the old.
+        let changed = self.provider_hub.set(s);
+        moved |= current.ais().use_providers(&self.provider_hub, &changed);
+        if !changed.is_empty() {
+            self.read_providers(None);
+        }
         if new.background != self.chains.background {
             current.with_chain(new.background.clone()).install();
         }
@@ -482,6 +495,56 @@ impl Brains {
         self.strong_model = first_model(&new.strong);
         self.hands_brain = current.with_chain(new.strong.clone());
         self.chains = new;
+    }
+
+    /// Reads the Keychain items of one provider, or of all, beside the loop. The settings window shows the result at its
+    /// next look for changes.
+    fn read_providers(&self, only: Option<&str>) {
+        let (hub, only) = (self.provider_hub.clone(), only.map(str::to_string));
+        tokio::task::spawn_local(async move { hub.refresh(only.as_deref()).await });
+    }
+
+    /// The app wrote or removed the Keychain item of a provider: what was read of it is dropped, and read again.
+    fn provider_key_changed(&mut self, provider: &str) {
+        let Some(row) = providers::table(provider) else { return };
+        self.provider_hub.forget(row.id);
+        eprintln!("robind: provider {} item changed", row.id);
+        self.read_providers(Some(row.id));
+    }
+
+    /// A connection test (`test`) or a model list of a provider. The answer is `provider_done` with the same id. It asks
+    /// the provider only with what the user set up: a test holds one fixed question and nothing else.
+    fn provider_job(&mut self, id: i64, provider: String, model: String, test: bool) -> Vec<Out> {
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(45);
+        const MAX_JOBS: u32 = 4;
+        let done = |ok: bool, code: Option<ProviderCode>, first_ms: Option<u64>, models: Vec<String>| Out::Send(Outgoing::ProviderDone { id, ok, code, first_ms, models });
+        let valid = providers::table(&provider).is_some() && (model.is_empty() || settings::split_model(&format!("{provider}/{model}")).is_some());
+        if !valid {
+            return vec![done(false, Some(ProviderCode::NoModel), None, vec![])];
+        }
+        if self.provider_jobs >= MAX_JOBS {
+            return vec![done(false, Some(ProviderCode::Overloaded), None, vec![])];
+        }
+        self.provider_jobs += 1;
+        let (hub, tx) = (self.provider_hub.clone(), self.ev_tx.clone());
+        tokio::task::spawn_local(async move {
+            let ran = tokio::time::timeout(LIMIT, async {
+                if test { hub.test(&provider, &model).await.map(|ms| (Some(ms), vec![])) } else { hub.models(&provider).await.map(|m| (None, m)) }
+            })
+            .await;
+            let ran = ran.unwrap_or_else(|_| Err(format!("{provider}_offline")));
+            // A code, a time and names of models: never what the provider said.
+            let kind = |e: &str| e.split_once('_').and_then(|(_, k)| providers::code_of(k));
+            let msg = match ran {
+                Ok((first_ms, models)) => Outgoing::ProviderDone { id, ok: true, code: None, first_ms, models },
+                Err(e) => {
+                    eprintln!("robind: provider {} {} failed ({})", provider, if test { "test" } else { "model list" }, e.split_once('_').map_or("model", |(_, k)| k));
+                    Outgoing::ProviderDone { id, ok: false, code: kind(&e), first_ms: None, models: vec![] }
+                }
+            };
+            let _ = tx.send(Ev::Provider(msg));
+        });
+        vec![]
     }
 
     /// An AI was installed or Claude went since the last look: the roles ask the models they have with it. A Codex that
@@ -547,7 +610,7 @@ impl Brains {
         let card = outs.iter().position(|o| matches!(o, Out::Send(Outgoing::Card { error: true, .. } | Outgoing::AnswerCard { error: true, .. })));
         let ready = self.model_states();
         let (Some(at), Some(t)) = (card, providers::trouble(&code, &ready)) else { return outs };
-        if t.offer == providers::Offer::PickModel && providers::instead(role, &self.applied, &ready).is_empty() {
+        if t.offer == providers::Offer::PickModel && providers::instead(role, &self.applied, &ready, &self.provider_hub.states()).is_empty() {
             return outs;
         }
         // The half of an answer that is up already goes.
@@ -576,7 +639,7 @@ impl Brains {
         let mut outs = vec![];
         let once = match (c.offer, option.and_then(|i| c.models.get(i))) {
             (providers::Offer::PickModel, None) => {
-                let models = providers::instead(c.role, &self.applied, &self.model_states());
+                let models = providers::instead(c.role, &self.applied, &self.model_states(), &self.provider_hub.states());
                 let text = if c.role == Role::Hands { "Which model for tasks from now on?" } else { "Which model for questions from now on?" };
                 return (vec![self.model_choice(now, c.role, c.offer, text.into(), models)], false);
             }
@@ -854,7 +917,8 @@ impl Brains {
         let connectors = self.connectors.state();
         let restart = [("connectors", connectors.rev != self.connectors_rev)];
         let ai = self.ai_states();
-        let choices = providers::choices(&self.applied, &States { codex: ai.codex.state, claude: ai.claude.state });
+        let provider_states = self.provider_hub.states();
+        let choices = providers::choices(&self.applied, &States { codex: ai.codex.state, claude: ai.claude.state }, &provider_states);
         let servers = self.hub.as_ref().map(Hub::states).unwrap_or_default();
         let mut jobs: Vec<&jobs::Job> = self.job_runs.iter().chain(&self.agent_runs).filter_map(|(id, _)| self.jobs.get(id)).collect();
         jobs.sort_by(|a, b| a.started.total_cmp(&b.started));
@@ -876,7 +940,7 @@ impl Brains {
             ai,
             models: self.models(),
             choices,
-            providers: vec![],
+            providers: provider_states,
             connectors: Connectors::new(
                 connectors.state,
                 *self.connectors.get(),
@@ -1884,6 +1948,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let chains = Chains::of(&applied, &found);
     let ais = brain::Ais::default();
     ais.refresh(chains.ask_codex());
+    let provider_hub = ProviderHub::real();
+    let changed = provider_hub.set(&applied);
+    ais.use_providers(&provider_hub, &changed);
     ais.brain(chains.background.clone()).install();
     let spares = std::env::var("ROBIN_LOOK_SPARES").ok().and_then(|s| s.parse().ok()).unwrap_or(2usize);
     let look_model = applied.named.look.clone().unwrap_or_else(|| "haiku".into());
@@ -1996,7 +2063,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let names_dir = Contacts::default_dir().filter(|_| home_run);
     let mut b = Brains {
-        look, pool, hands, fast, strong: None, strong_model, hands_brain, chains, found, hands_wait: None, question: None, task: None, model_card: None, once: None, drawing: None, hub, tools_asked: false, mem, offers: Offers::new(),
+        look, pool, hands, fast, strong: None, strong_model, hands_brain, chains, found, hands_wait: None, provider_hub, provider_jobs: 0, question: None, task: None, model_card: None, once: None, drawing: None, hub, tools_asked: false, mem, offers: Offers::new(),
         rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, front_sent: Default::default(), tool_call: None, ambient_job: None, ambient_check: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![], model_jobs: vec![],
         notify: Notify::new(), notify_card: None, notify_job: None, notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, agents: Agents::new(home_dir()), ev_tx: ev_tx.clone(),
         contacts: Contacts::start(applied.remember_people.value, names_dir.clone()), names_dir, stored_count: 0, names_dirty: true, forget_card: None,
@@ -3393,6 +3460,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let outs = b.apply_settings(now_ms());
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
+                    Ev::Provider(msg) => {
+                        b.provider_jobs = b.provider_jobs.saturating_sub(1);
+                        flush(vec![Out::Send(msg)], &client, &mut audit, &mut b, &dg);
+                    }
                     Ev::Inject(text) => {
                         eprintln!("robind: injected transcript words={}", text.split_whitespace().count());
                         engine.set_drawing(dg.active.load(std::sync::atomic::Ordering::SeqCst));
@@ -3564,9 +3635,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 outs
                             }
                             // Region "providers".
-                            Incoming::ProviderKeyChanged { .. } => vec![],
-                            Incoming::ProviderTest { .. } => vec![],
-                            Incoming::ProviderModels { .. } => vec![],
+                            Incoming::ProviderKeyChanged { provider } => {
+                                b.provider_key_changed(&provider);
+                                vec![]
+                            }
+                            Incoming::ProviderTest { id, provider, model } => b.provider_job(id, provider, model, true),
+                            Incoming::ProviderModels { id, provider } => b.provider_job(id, provider, String::new(), false),
                             Incoming::UserInput { kind, key, .. } => {
                                 // Pointer, click, scroll and key reports arrive up to ten a second each: not logged.
                                 if kind == "esc" || key.is_some() {
@@ -3686,6 +3760,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 b.watch.on = on;
                                 if on {
                                     b.check_accounts(now);
+                                    b.read_providers(None);
                                     vec![b.send_state(now, dg.active.load(std::sync::atomic::Ordering::SeqCst), Some(id))]
                                 } else {
                                     vec![]

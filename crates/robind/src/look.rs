@@ -49,6 +49,9 @@ pub const ERR_CLAUDE_NO_MODEL: &str = "Claude doesn\u{2019}t know that model.";
 pub const ERR_CODEX_NO_MODEL: &str = "Codex doesn\u{2019}t know that model.";
 pub const ERR_CODEX_MISSING: &str = "Codex isn\u{2019}t installed.";
 pub const ERR_NO_PROVIDER: &str = "Robin can\u{2019}t use that model.";
+pub const ERR_PROVIDER_NO_KEY: &str = "The model you picked needs a key. Add it in Robin\u{2019}s settings.";
+pub const ERR_PROVIDER_BAD_KEY: &str = "The provider refused your key. Change it in Robin\u{2019}s settings.";
+pub const ERR_PROVIDER_NOT_APPROVED: &str = "You haven\u{2019}t allowed Robin to send your screen to that address. Review it in Robin\u{2019}s settings.";
 pub const ERR_OFFLINE: &str = "I can't reach the model. Check your internet connection, then try again.";
 
 /// The card for a model error that asking again now does not fix (codes from brain.rs and codex.rs). `None` for the
@@ -65,6 +68,10 @@ pub fn model_down(code: &str) -> Option<&'static str> {
         "codex_no_model" => Some(ERR_CODEX_NO_MODEL),
         "codex_missing" => Some(ERR_CODEX_MISSING),
         "no_provider" => Some(ERR_NO_PROVIDER),
+        // A provider over HTTP (`gemini_no_key`): what Settings can mend.
+        c if c.ends_with("_no_key") => Some(ERR_PROVIDER_NO_KEY),
+        c if c.ends_with("_bad_key") => Some(ERR_PROVIDER_BAD_KEY),
+        c if c.ends_with("_not_approved") => Some(ERR_PROVIDER_NOT_APPROVED),
         _ => None,
     }
 }
@@ -73,7 +80,7 @@ pub fn model_down(code: &str) -> Option<&'static str> {
 pub fn fix_of(card: &str) -> Option<crate::ipc::TaskFix> {
     match card {
         ERR_NO_CLAUDE | ERR_CLAUDE_SIGNED_OUT | ERR_CODEX_SIGNED_OUT | ERR_CODEX_MISSING => Some(crate::ipc::TaskFix::SignIn),
-        ERR_CLAUDE_LIMIT | ERR_CODEX_LIMIT | ERR_CLAUDE_NO_MODEL | ERR_CODEX_NO_MODEL | ERR_NO_PROVIDER => Some(crate::ipc::TaskFix::Provider),
+        ERR_CLAUDE_LIMIT | ERR_CODEX_LIMIT | ERR_CLAUDE_NO_MODEL | ERR_CODEX_NO_MODEL | ERR_NO_PROVIDER | ERR_PROVIDER_NO_KEY | ERR_PROVIDER_BAD_KEY | ERR_PROVIDER_NOT_APPROVED => Some(crate::ipc::TaskFix::Provider),
         _ => None,
     }
 }
@@ -2031,5 +2038,14 @@ mod tests {
         for c in ["summarise this", "summarize this email", "summarise this email from my boss", "read the message", "what is the last message", "where is the send button", "whats the issue here", "whats the issue", "is there an issue with this code", "explain the issue on this page", "read my email here"] {
             assert!(question(c).is_some(), "{c}");
         }
+    }
+
+    #[test]
+    fn a_provider_without_a_key_a_refused_key_or_an_unallowed_address_sends_the_user_to_settings() {
+        for (code, card) in [("gemini_no_key", ERR_PROVIDER_NO_KEY), ("openai_bad_key", ERR_PROVIDER_BAD_KEY), ("ollama_not_approved", ERR_PROVIDER_NOT_APPROVED)] {
+            assert_eq!(model_down(code), Some(card));
+            assert_eq!(fix_of(card), Some(crate::ipc::TaskFix::Provider));
+        }
+        assert_eq!(model_down("gemini_limit"), None, "a limit is the card with buttons, not this one");
     }
 }

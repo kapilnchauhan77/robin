@@ -1,0 +1,22 @@
+$ ./scripts/test-swift.sh
+mutate acts-where-judged
+files native/macos/Robin/Sources/Hands.swift, native/macos/Robin/Sources/AXSnapshot.swift
+planted 7 edits from the list you wrote.
+killed    7. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     7 of 7 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    native/macos/Robin/Sources/Hands.swift:688  edit: Use stale focus after the app stops reporting any control.. exit 1
+  killed    native/macos/Robin/Sources/Hands.swift:689  edit: Send an approved key even when the field changes into a password field.. exit 1
+  killed    native/macos/Robin/Sources/Hands.swift:663  edit: Allow the hidden keyboard destination as an arbitrary press target.. exit 1
+  killed    native/macos/Robin/Sources/Hands.swift:679  edit: Allow an unnamed button to acquire a different action after the daemon judged it.. exit 1
+  killed    native/macos/Robin/Sources/AXSnapshot.swift:760  edit: Leave out the cut flag when the question next to the button was out of reach.. exit 1
+  killed    native/macos/Robin/Sources/Hands.swift:379  edit: Check only the foreground app when a click lands in another app.. exit 1
+  killed    native/macos/Robin/Sources/Hands.swift:307  edit: Report the old response to a new task cancellation.. exit 1

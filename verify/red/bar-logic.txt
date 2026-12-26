@@ -1,0 +1,8 @@
+# made by 100x verify mutate
+# command: ./scripts/test-bar.sh
+# defect: native/macos/Robin/Sources/BarLogic.swift:115 edit: Lose the request while disconnected.
+# exit: 1
+# digest: 658a87694f24e717
+FAIL  bar-logic. a planted defect made the check fail at native/macos/Robin/Sources/BarLogic.swift:115: edit: Lose the request while disconnected. (exit 1)
+FAILED line 69: Return waits for robind, and the words stay
+1 failed

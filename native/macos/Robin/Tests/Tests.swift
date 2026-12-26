@@ -20,26 +20,17 @@ struct Tests {
             let tab = ProcessInfo.processInfo.environment["ROBIN_SHOT_TAB"] ?? "general"
             SettingsFixture.parse(["--settings", tab, "--settings-fixture", f, "--settings-shot", png, "--settings-size", ProcessInfo.processInfo.environment["ROBIN_SHOT_SIZE"] ?? "620x720", "--settings-scale", "2", "--appearance", ProcessInfo.processInfo.environment["ROBIN_SHOT_APPEARANCE"] ?? "light"])?.run()
         }
-        // ROBIN_ONLY=status runs the tests of the Status tab's setup alone (verify/status-ui.sh).
-        if ProcessInfo.processInfo.environment["ROBIN_ONLY"] == "status" {
-            statusSetupTests()
-            print(failed == 0 ? "ok" : "\(failed) failed")
-            exit(failed == 0 ? 0 : 1)
-        }
         if let group = ProcessInfo.processInfo.environment["ROBIN_ONLY"] {
             switch group {
             case "providers": providerTests()
+            case "status": statusSetupTests()
+            case "tasks": tasksTests()
+            case "mark": markReturnTests()
             case "bar": barTests()
             case "dot": dotTests()
             case "settle": settleTests()
             default: print("Unknown test group."); exit(2)
             }
-            print(failed == 0 ? "ok" : "\(failed) failed")
-            exit(failed == 0 ? 0 : 1)
-        }
-        // ROBIN_ONLY=tasks runs the tests of the Tasks tab alone.
-        if ProcessInfo.processInfo.environment["ROBIN_ONLY"] == "tasks" {
-            tasksTests()
             print(failed == 0 ? "ok" : "\(failed) failed")
             exit(failed == 0 ? 0 : 1)
         }

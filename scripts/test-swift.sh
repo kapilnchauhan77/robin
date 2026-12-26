@@ -16,7 +16,10 @@ swiftc -Onone -parse-as-library -swift-version 6 -suppress-warnings -o "$OUT/tes
 mkdir "$OUT/home"
 unset ROBIN_ONLY
 case "${1:-}" in
-  --bar|--dot|--settle) export ROBIN_ONLY="${1#--}" ;;
+  --bar|--dot|--settle|--status|--tasks|--providers|--mark) export ROBIN_ONLY="${1#--}" ;;
 esac
-HOME="$OUT/home" ROBIN_SOCKET="$OUT/none.sock" ROBIN_SETTINGS="$OUT/home/settings.json" "$OUT/tests"
+if [ -n "${ROBIN_ONLY:-}" ] && [ -n "${ROBIN_KEEP_BIN:-}" ]; then
+  cp "$OUT/tests" "$ROBIN_KEEP_BIN"
+fi
+HOME="$OUT/home" CFFIXED_USER_HOME="$OUT/home" ROBIN_SOCKET="$OUT/none.sock" ROBIN_SETTINGS="$OUT/home/settings.json" "$OUT/tests"
 if [ -z "${ROBIN_ONLY:-}" ]; then scripts/test-app.sh; fi

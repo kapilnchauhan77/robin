@@ -334,3 +334,6 @@ ts	id	event	commit	hash	note	result
 2026-12-26T07:51:13Z	hands-safety	sync	a804061	65968762cd7a8735	Read Hands.swift and HandsTests.swift. Type and Paste recheck the receiver, stop if focus becomes uncertain and keep the typed count. The Swift suite caught all five scoped edits.	holds
 2026-12-26T07:51:14Z	screen-reading	sync	a804061	8686f0ea37fc81f7	Read AXSnapshot.swift. Keyboard focus distinguishes a busy app, no field and a field with a secure role. A failed role read no longer means an ordinary text field.	holds
 2026-12-26T07:51:14Z	app-contracts	sync	a804061	cf8e9300ac16092e	Read the typed and changed responses in PROTOCOL.md and Hands.swift. Failed key sequences report keys already sent, typing stops when focus is unknown and the earlier wire form remains valid.	holds
+2026-12-26T12:00:47Z	voice-remainder	add	11b3ff7	3628ae141eb718df	Closing an answer drops the queued and later parts of its speech, reports them as stopped and lets the next answer play. A new daemon can reuse the answer id.	unchecked
+2026-12-26T15:00:09Z	voice-remainder	run	11b3ff7	3628ae141eb718df	exit 0, 547.6 s	holds
+2026-12-26T15:25:49Z	voice-remainder	mutate	11b3ff7	3628ae141eb718df	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/voice-remainder.txt	killed 2 of 2

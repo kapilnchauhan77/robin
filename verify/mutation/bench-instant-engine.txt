@@ -1,0 +1,29 @@
+$ cargo test -q -p robind --lib -- hands_bench::tests::a_fresh_engine hands_bench::tests::what_is_dispatched hands_bench::tests::all_two_hundred hands_bench::tests::a_tab_phrase hands_bench::tests::a_quick_action hands_bench::tests::a_save_that hands_bench::tests::every_goal hands_bench::tests::phrases_are
+mutate bench-instant-engine
+files crates/robind/src/hands_bench.rs (lines 1066 to 1302)
+planted 8 of 354 possible edits (sampled, seed 26, at most 8).
+killed    6. The check failed on a planted defect.
+survived  2. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     6 of 8 caught of the defects that ran, 75%.
+
+survivors. Each is a defect the check did not notice.
+  crates/robind/src/hands_bench.rs:1131  word: "many" becomes "app"
+  crates/robind/src/hands_bench.rs:1292  word: "asked" becomes "restart"
+
+next. Read each survivor: is it a gap in the check, or an edit that changes nothing? For a gap, add a case that fails with that defect in, then run this again. --min <percent> makes a lower score exit 1.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    crates/robind/src/hands_bench.rs:1124  word: "key" becomes "scroll". exit 101
+  killed    crates/robind/src/hands_bench.rs:1125  word: "scroll" becomes "restart". exit 101
+  survived  crates/robind/src/hands_bench.rs:1131  word: "many" becomes "app"
+  killed    crates/robind/src/hands_bench.rs:1132  word: "other" becomes "setting". exit 101
+  killed    crates/robind/src/hands_bench.rs:1150  word: "quit" becomes "key". exit 101
+  killed    crates/robind/src/hands_bench.rs:1190  compare: > becomes >=. exit 101
+  survived  crates/robind/src/hands_bench.rs:1292  word: "asked" becomes "restart"
+  killed    crates/robind/src/hands_bench.rs:1296  word: "ended" becomes "app". exit 101

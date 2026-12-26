@@ -1,0 +1,48 @@
+# made by 100x verify mutate
+# command: cargo test -q -p robind --lib -- hands_bench::tests::a_fresh_engine hands_bench::tests::what_is_dispatched hands_bench::tests::all_two_hundred hands_bench::tests::a_tab_phrase hands_bench::tests::a_quick_action hands_bench::tests::a_save_that hands_bench::tests::every_goal hands_bench::tests::phrases_are
+# defect: crates/robind/src/hands_bench.rs:1124 word: "key" becomes "scroll"
+# exit: 101
+# digest: 8177c5df810d067e
+FAIL  bench-instant-engine. a planted defect made the check fail at crates/robind/src/hands_bench.rs:1124: word: "key" becomes "scroll" (exit 101)
+warning: field `started` is never read
+   --> crates/robind/src/hands/lines.rs:397:5
+    |
+377 | pub(super) struct Run {
+    |                   --- field in this struct
+...
+397 |     started: f64,
+    |     ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+
+running 10 tests
+hands_bench::tests::a_fresh_engine_hears_a_shortcut_only_with_the_app_in_front_that_has_it --- FAILED
+.... 5/10
+hands_bench::tests::what_is_dispatched_by_an_action_the_file_does_not_know_is_named_other_and_is_never_right --- FAILED
+....
+failures:
+
+---- hands_bench::tests::a_fresh_engine_hears_a_shortcut_only_with_the_app_in_front_that_has_it stdout ----
+
+thread 'hands_bench::tests::a_fresh_engine_hears_a_shortcut_only_with_the_app_in_front_that_has_it' (141514151) panicked at crates/robind/src/hands_bench.rs:1494:13:
+assertion `left == right` failed: com.apple.Safari
+  left: (true, true, "scroll", true, false)
+ right: (true, true, "key", true, false)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- hands_bench::tests::what_is_dispatched_by_an_action_the_file_does_not_know_is_named_other_and_is_never_right stdout ----
+
+thread 'hands_bench::tests::what_is_dispatched_by_an_action_the_file_does_not_know_is_named_other_and_is_never_right' (141514172) panicked at crates/robind/src/hands_bench.rs:1550:9:
+assertion `left == right` failed
+  left: ("other", "other", "scroll")
+ right: ("other", "other", "key")
+
+
+failures:
+    hands_bench::tests::a_fresh_engine_hears_a_shortcut_only_with_the_app_in_front_that_has_it
+    hands_bench::tests::what_is_dispatched_by_an_action_the_file_does_not_know_is_named_other_and_is_never_right
+
+test result: FAILED. 8 passed; 2 failed; 0 ignored; 0 measured; 1494 filtered out; finished in 0.20s
+
+error: test failed, to rerun pass `-p robind --lib`

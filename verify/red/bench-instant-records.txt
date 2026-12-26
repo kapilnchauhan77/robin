@@ -1,0 +1,37 @@
+# made by 100x verify mutate
+# command: cargo test -q -p robind --test hands_tools -- a_phrase_that_robin the_model_path the_phrases_of_c7 one_turn a_task_names
+# defect: crates/robind/src/bin/hands-bench.rs:700 word: "model" becomes "goal"
+# exit: 101
+# digest: e88883d97efe14ce
+FAIL  bench-instant-records. a planted defect made the check fail at crates/robind/src/bin/hands-bench.rs:700: word: "model" becomes "goal" (exit 101)
+warning: field `started` is never read
+   --> crates/robind/src/hands/lines.rs:397:5
+    |
+377 | pub(super) struct Run {
+    |                   --- field in this struct
+...
+397 |     started: f64,
+    |     ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+
+running 6 tests
+... 3/6
+the_phrases_of_c7_are_heard_with_the_app_in_front_and_say_what_was_dispatched --- FAILED
+..
+failures:
+
+---- the_phrases_of_c7_are_heard_with_the_app_in_front_and_say_what_was_dispatched stdout ----
+
+thread 'the_phrases_of_c7_are_heard_with_the_app_in_front_and_say_what_was_dispatched' (141574836) panicked at crates/robind/tests/hands_tools.rs:314:5:
+a phrase is answered at once or left to the model
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    the_phrases_of_c7_are_heard_with_the_app_in_front_and_say_what_was_dispatched
+
+test result: FAILED. 5 passed; 1 failed; 0 ignored; 0 measured; 11 filtered out; finished in 5.02s
+
+error: test failed, to rerun pass `-p robind --test hands_tools`

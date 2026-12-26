@@ -471,3 +471,9 @@ ts	id	event	commit	hash	note	result
 2026-12-26T19:46:30Z	notes-save	run	dcb9da2	0f3e8b6a73545ccd	exit 0, 71.6 s	holds
 2026-12-26T19:47:01Z	model-by-voice	sync	aa3b8c2	fe2193ff697cc646	Checked the role selector on aa3b8c2. Invalid models do not replace a ready one and a request for one role leaves the other roles unchanged. The affected tests caught all three injected routing faults.	holds
 2026-12-26T19:51:21Z	notes-save	mutate	dcb9da2	0f3e8b6a73545ccd	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/notes-save.txt	killed 2 of 2
+2026-12-26T20:33:22Z	instant-grammar	run	03bc171	5908727a6997a417	exit 0, 156.1 s	holds
+2026-12-26T20:54:56Z	instant-grammar	mutate	03bc171	5908727a6997a417	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/instant-grammar.txt	killed 3 of 3
+2026-12-26T20:54:59Z	quick-phrase-path	run	03bc171	7fbc60e644224192	exit 0, 233.7 s	holds
+2026-12-26T21:14:26Z	quick-phrase-path	mutate	03bc171	7fbc60e644224192	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/quick-phrase-path.txt	killed 2 of 2
+2026-12-26T21:15:00Z	instant-grammar	sync	03bc171	5908727a6997a417	Page up and page down set a direction and a full page on the first request. Only a recognised browser accepts reload. The grammar tests caught all three changed-line faults at 03bc171.	holds
+2026-12-26T21:15:03Z	quick-phrase-path	sync	03bc171	7fbc60e644224192	At 03bc171 direct web search, immediate paging, browser reload and explicit restart were exercised with synthetic input. Both changes to restart handling failed the tests. A separate test covers a missing app name between recognition and action.	holds

@@ -698,6 +698,30 @@ extension Tests {
         hasFocus = false
         for a in into { check(error(a) == "another control has the focus" && events.isEmpty, "the page moved the focus") }
 
+        // The same for a field that the list lacks. It need not say itself that it has the focus.
+        var field = AXSnapshot.Attrs(), focusedNow: AXUIElement? = other
+        (field.role, field.title) = ("AXTextArea", "Message")
+        walk = AXWalk()
+        walk.pid = 1
+        AXSnapshot.keepFocus(other, deadline: CFAbsoluteTimeGetCurrent() + 5, into: &walk) { _ in field }
+        check(walk.focusedRole == "AXTextArea" && walk.elements.isEmpty, "robind gets its role")
+        let unlisted = ElementStore.shared.replace(walk)
+        hands.focusedElement = { $0 == 1 ? focusedNow : nil }
+        now = "Message"
+        let toField: [[String: Any]] = [["kind": "key", "keys": "delete", "into": "focus"], ["kind": "type", "text": "a", "into": "focus"]]
+        func toFieldError(_ a: [String: Any]) -> String { events = []; return outcome(hands, s, a, snapshot: unlisted) }
+        for a in toField { check(toFieldError(a) == "none" && events == [.keyDown, .keyUp], "the field still has the focus") }
+        for gone in [button, nil] {
+            focusedNow = gone
+            for a in toField { check(toFieldError(a) == "another control has the focus" && events.isEmpty, "the page moved the focus off the field") }
+        }
+        focusedNow = other
+        now = "Search"
+        for a in toField { check(toFieldError(a) == "the control changed" && events.isEmpty, "the page made another field of it") }
+        field.subrole = "AXSecureTextField"
+        AXSnapshot.keepFocus(other, deadline: CFAbsoluteTimeGetCurrent() + 5, into: &walk) { _ in field }
+        check(walk.focusedRole == "AXSecureTextField", "a password field")
+
         check(AXSnapshot.sameLabel("Pause, 0:42", "Pause, 0:43") && AXSnapshot.sameLabel("1:59:59 left", "2:00 left"), "a clock in a label runs on")
         check(!AXSnapshot.sameLabel("Pay 5 euros", "Pay 500 euros"), "an amount does not")
     }

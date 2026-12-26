@@ -1133,6 +1133,7 @@ impl Brains {
         // This looks up the apps that the lines mean: "Zoom" is also what came from zoom.us. A file that was read again
         // needs it whatever line changed.
         self.hands.set_context(rules.clone(), self.me.get());
+        self.dot.follow_rules(&rules);
         let ignored = rules.ignored();
         let more = ignored.more_than(&self.ignored_seen);
         self.ignored_seen = ignored;
@@ -2272,6 +2273,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     b.count_stored();
     b.dot.set_eval(eval_mode);
+    b.dot.follow_rules(&b.rules.get());
     if home_run {
         b.agents.restore(now_ms());
     }

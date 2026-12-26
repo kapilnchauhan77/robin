@@ -261,7 +261,7 @@ enum Skills {
                     if not known then return "no_account"
                     set m to make new outgoing message with properties {visible:false, subject:subj, content:bodyText, sender:fromAddr}
                     tell m to make new to recipient at end of to recipients with properties {address:toAddr}
-                    send m
+                    if (send m) is false then return "not_sent"
                 end timeout
             end tell
             return "sent"
@@ -275,8 +275,13 @@ enum Skills {
                 if e.message == mailNotAllowed { dotHanded.remove(ref); return done(false, "not_allowed", nil) }
                 done(false, e.message, nil)
             case .success(let d):
-                if d.stringValue == "no_account" { dotHanded.remove(ref); return done(false, "no_account", nil) }
-                done(true, nil, ["sent": true])
+                switch d.stringValue {
+                case "sent": done(true, nil, ["sent": true])
+                case "no_account", "not_sent":
+                    dotHanded.remove(ref)
+                    done(false, d.stringValue, nil)
+                default: done(false, "unknown", nil)
+                }
             }
         }
     }

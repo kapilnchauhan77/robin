@@ -397,6 +397,7 @@ pub struct Dot {
     mail: Option<(String, String)>,
     /// The app is there: only then is Mail asked for anything.
     connected: bool,
+    mail_blocked: bool,
     /// What the app was asked to do in Mail and has not answered.
     acts: Vec<Act>,
     next_poll: f64,
@@ -430,7 +431,7 @@ impl Dot {
     pub fn open(dir: Option<PathBuf>, now: f64) -> Dot {
         let mut d = Dot {
             entries: vec![], dir, channel: DotChannel::Link, confirmed: false, confirmed_on: None, card: None, due: vec![], look_at: now, free: false, quiet: false, chat: None, next: 0, eval: false,
-            offset: crate::proactive::local_offset_secs, mail: None, connected: false, acts: vec![], next_poll: now,
+            offset: crate::proactive::local_offset_secs, mail: None, connected: false, mail_blocked: false, acts: vec![], next_poll: now,
         };
         d.load(now);
         for i in 0..d.entries.len() {
@@ -508,6 +509,10 @@ impl Dot {
         self.mail = address.zip(from).map(|(a, f)| (a.into(), f.into()));
     }
 
+    pub fn follow_rules(&mut self, rules: &crate::rules::Rules) {
+        self.mail_blocked = rules.unknown || rules.ignores_app("Mail") || rules.ignores_app("com.apple.mail");
+    }
+
     /// An app is connected. Mail is asked for replies only then.
     pub fn set_connected(&mut self, on: bool) {
         self.connected = on;
@@ -540,7 +545,7 @@ impl Dot {
         let acts = self.acts.iter().map(|a| a.until);
         let open = || self.entries.iter().filter(|e| e.channel == Channel::Mail && e.state == State::Sent);
         let late = open().filter_map(|e| e.t_sent.map(|t| if e.late_told { t + GIVE_UP_MS } else { t + LATE_MS }));
-        let poll = (self.connected && self.mail.is_some() && open().next().is_some() && !self.acts.iter().any(|a| a.what == Look::Replies)).then_some(self.next_poll);
+        let poll = (self.connected && !self.mail_blocked && self.mail.is_some() && open().next().is_some() && !self.acts.iter().any(|a| a.what == Look::Replies)).then_some(self.next_poll);
         sending.chain(old).chain(card).chain(marks).chain(acts).chain(late).chain(poll).reduce(f64::min)
     }
 
@@ -616,6 +621,14 @@ impl Dot {
 
     fn act(&mut self, now: f64, what: Look, reference: Option<&str>, skill: &str, args: Value, wait: f64, out: &mut Vec<DOut>) {
         self.next += 1;
+        if self.mail_blocked {
+            if let (Look::Send, Some(r)) = (what, reference) {
+                self.sent(now, r, false, "ignored_app", out);
+            } else if what == Look::Check {
+                out.push(plain("Robin cannot check Mail under the current app rules.", false));
+            }
+            return;
+        }
         let id = format!("dot{}", self.next);
         self.acts.push(Act { id: id.clone(), what, reference: reference.map(Into::into), until: now + wait });
         out.push(DOut::Send(Outgoing::Act { id, task: "dot".into(), step: 1, snapshot: None, action: json!({"kind": "skill", "name": skill, "args": args}), expect: None }));
@@ -690,6 +703,8 @@ impl Dot {
         // Mail refused before it took the message: nothing left the Mac.
         let why = match error {
             "not_allowed" => Some("macOS has not allowed Robin to control Mail."),
+            "ignored_app" => Some("Robin cannot use Mail under the current app rules."),
+            "not_sent" => Some("Mail declined to send the message."),
             "no_account" => Some("The sender is not an account in Mail."),
             "not_running" => Some("Mail is not running."),
             "bad_args" => Some("The request was not valid."),
@@ -705,7 +720,7 @@ impl Dot {
             return;
         };
         self.entries[i].why = why;
-        if late {
+        if late || error == "ignored_app" {
             self.set(now, reference, State::NotSent, out);
             return self.show_unasked(now, reference, Kind::Kept, out);
         }
@@ -790,7 +805,7 @@ impl Dot {
     /// Once a minute while an email is open, the app is there and Mail runs (the skill never starts it).
     fn poll(&mut self, now: f64, out: &mut Vec<DOut>) {
         let Some((from, _)) = self.mail.clone() else { return };
-        if !self.connected || self.eval || now + 0.5 < self.next_poll || self.acts.iter().any(|a| a.what == Look::Replies) {
+        if self.mail_blocked || !self.connected || self.eval || now + 0.5 < self.next_poll || self.acts.iter().any(|a| a.what == Look::Replies) {
             return;
         }
         let refs: Vec<String> = self.entries.iter().filter(|e| e.channel == Channel::Mail && e.state == State::Sent).flat_map(|e| std::iter::once(e.reference.clone()).chain(e.earlier.clone())).collect();
@@ -1894,6 +1909,22 @@ mod tests {
         all.extend(mail.serve(d, now + 150.0, &o));
         all.extend(o);
         (r, all)
+    }
+
+    #[test]
+    fn ignoring_mail_after_the_card_blocks_the_handoff() {
+        for (name, unread) in [("Mail", false), ("com.apple.mail", false), ("unread", true)] {
+            let mut d = mail_dot(&folder(name), T);
+            ask(&mut d, T, WORDS, true);
+            let mut rules = crate::rules::Rules::parse(&format!("## Ignore apps\n- {name}"));
+            rules.unknown = unread;
+            d.follow_rules(&rules);
+            let answer = click(&mut d, T + 1_000.0, "Send email");
+            assert!(acts(&answer).is_empty() && drafts(&answer).is_empty(), "{name}");
+            assert_eq!(d.entries[0].state, State::NotSent);
+            d.follow_rules(&crate::rules::Rules::default());
+            assert!(acts(&d.tick(T + 70_000.0)).is_empty(), "removing the rule cannot send it");
+        }
     }
 
     #[test]

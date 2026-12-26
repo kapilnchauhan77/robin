@@ -6,6 +6,7 @@ import AppKit
 extension Tests {
     static func dotTests() {
         aDraftIsSentOnce()
+        onlyTheDotMayAskMailToSendItsMessage()
         theDotsEmailGoesOnceAndNeverStartsMail()
         aReplyIsReturnedWithoutWhatItQuotes()
         aLinkOpensOnce()
@@ -189,6 +190,26 @@ extension Tests {
         composed = Int32(id) - 1
         check(draft() == id && send(id)?.ok == true && sends == 6, "a new draft with an old number goes out")
     }
+    static func onlyTheDotMayAskMailToSendItsMessage() {
+        let (mail, running) = (Skills.mail, Skills.mailRunning)
+        defer { Skills.mail = mail; Skills.mailRunning = running }
+        let rig = HandsRig()
+        var calls = 0
+        Skills.mailRunning = { true }
+        Skills.mail = { _, _, _, _, finish in
+            calls += 1
+            finish(.success(NSAppleEventDescriptor(string: "sent")))
+        }
+        let action: [String: Any] = ["kind": "skill", "name": "mail.dot_send",
+                                     "args": ["ref": "R-8GU2", "to": "dot@example.com", "from": "me@example.com", "body": "Check the draft."]]
+        let ordinary = rig.act(action, expect: nil)
+        check(ordinary["ok"] as? Bool == false && calls == 0, "the planner cannot send mail as the dot")
+        let stopped = rig.act(action, expect: nil, id: "dot30", task: "dot", during: { rig.hands.cancel("dot30") })
+        check(stopped["ok"] as? Bool == false && calls == 0, "a stopped hand-off never reached Mail")
+        let sent = rig.act(action, expect: nil, id: "dot31", task: "dot")
+        check(sent["ok"] as? Bool == true && calls == 1, "the approved hand-off went once")
+    }
+
     static func theDotsEmailGoesOnceAndNeverStartsMail() {
         typealias Answer = Result<NSAppleEventDescriptor, SkillScriptError>
         var calls: [(handler: String, params: [String])] = []
@@ -248,6 +269,15 @@ extension Tests {
         check(!r.ok && r.error == appSilent, "no answer is not a refusal")
         answer = { _ in .success(NSAppleEventDescriptor(string: "sent")) }
         check(run("mail.dot_send", silent).error == "already_handed", "and it is not sent again")
+
+        var refused = ask; refused["ref"] = "R-XT73"
+        answer = { _ in .success(NSAppleEventDescriptor(string: "not_sent")) }
+        let declined = run("mail.dot_send", refused)
+        check(!declined.ok && declined.error == "not_sent", "a false result from Mail is not a delivery")
+        var uncertain = ask; uncertain["ref"] = "R-KT73"
+        answer = { _ in .success(NSAppleEventDescriptor(string: "")) }
+        check(!run("mail.dot_send", uncertain).ok && run("mail.dot_send", uncertain).error == "already_handed",
+              "an unexpected answer is neither success nor permission to resend")
 
         // The look in Sent and Outbox only reads.
         for found in ["outbox", "sent", "none"] {

@@ -140,7 +140,8 @@ struct KeyRecorder: View {
         hint = nil
         recording = true
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
-            MainActor.assumeIsolated { handle(e) }
+            let used = MainActor.assumeIsolated { handle(e) == nil }
+            return used ? nil : e
         }
     }
 

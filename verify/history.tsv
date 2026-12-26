@@ -334,3 +334,8 @@ ts	id	event	commit	hash	note	result
 2026-12-26T07:51:13Z	hands-safety	sync	a804061	65968762cd7a8735	Read Hands.swift and HandsTests.swift. Type and Paste recheck the receiver, stop if focus becomes uncertain and keep the typed count. The Swift suite caught all five scoped edits.	holds
 2026-12-26T07:51:14Z	screen-reading	sync	a804061	8686f0ea37fc81f7	Read AXSnapshot.swift. Keyboard focus distinguishes a busy app, no field and a field with a secure role. A failed role read no longer means an ordinary text field.	holds
 2026-12-26T07:51:14Z	app-contracts	sync	a804061	cf8e9300ac16092e	Read the typed and changed responses in PROTOCOL.md and Hands.swift. Failed key sequences report keys already sent, typing stops when focus is unknown and the earlier wire form remains valid.	holds
+2026-12-26T10:38:33Z	task-picture	add	8be33f2	d24c2e533f82c44e	A task uses the selected width. Never suppresses pictures at capture and before model dispatch in either format, including a late reply. Text remains usable and a blank canvas offers Settings.	unchecked
+2026-12-26T11:27:26Z	task-picture	run	10651fb	2cdb8033db5e181e	timed out after 600 s, 600.4 s	broken
+2026-12-26T15:32:46Z	task-picture	run	1511d4c	8d149f5e18944380	exit 0, 179.1 s	holds
+2026-12-26T15:39:15Z	task-picture	mutate	1511d4c	8d149f5e18944380	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/task-picture.txt	killed 4 of 4
+2026-12-26T16:51:08Z	task-picture	sync	1511d4c	8d149f5e18944380	The unsigned screenshot cases failed before 1511d4c. Both formats passed after it. Four defects in capture and dispatch were caught, and the 147 task checks passed.	holds

@@ -1420,7 +1420,12 @@ mod tests {
         let backend = HttpBackend::new(w.hub.clone(), providers::table("custom").unwrap());
         let mut conv = backend.open("m", "s", "", None).await.unwrap();
         let mut heard = String::new();
-        let first = conv.turn(json!("one"), &mut |ev| if let TurnEv::Text(t) = ev { heard = t.to_string() });
+        let mut record = |ev: TurnEv<'_>| {
+            if let TurnEv::Text(t) = ev {
+                heard = t.to_string();
+            }
+        };
+        let first = conv.turn(json!("one"), &mut record);
         assert!(tokio::time::timeout(Duration::from_millis(150), first).await.is_err(), "the caller gave up");
         assert!(conv.interrupt().await);
         conv.turn(json!("two"), &mut |_| {}).await.unwrap();

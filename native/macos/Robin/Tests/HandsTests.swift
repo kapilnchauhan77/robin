@@ -23,6 +23,11 @@ final class FakeScreen: AXAccess, @unchecked Sendable {
     var onPress: (AXUIElement) -> Void = { _ in }
     /// What came of keys and the mouse, in order.
     var events: [String] = []
+    /// What an element does with Tab (48) or Return (36). False: what any field does.
+    var takes: [pid_t: (Int64) -> Bool] = [:]
+    /// The app says what has the keyboard. It is busy and answers no question.
+    var says = true
+    var hangs: () -> Bool = { false }
     /// Called at every question that an app has to answer, and how often all of an element, or its text, was read.
     var onAsk: () -> Void = {}
     private(set) var reads: [pid_t: Int] = [:]
@@ -53,6 +58,7 @@ final class FakeScreen: AXAccess, @unchecked Sendable {
 
     func node(_ el: AXUIElement) -> AXNode? {
         onAsk()
+        if hangs() { return nil }
         reads[key(el), default: 0] += 1
         guard var n = nodes[key(el)] else { return nil }
         n.focused = focus.map { CFEqual($0, el) } ?? false
@@ -60,12 +66,14 @@ final class FakeScreen: AXAccess, @unchecked Sendable {
     }
     func element(_ el: AXUIElement, _ attr: String) -> AXUIElement? {
         onAsk()
+        if hangs() { return nil }
         return links[key(el)]?[attr] ?? (attr == kAXFocusedUIElementAttribute ? focus : nil)
     }
     func link(_ el: AXUIElement, _ attr: String, _ to: AXUIElement?) { links[key(el), default: [:]][attr] = to }
-    func elements(_ el: AXUIElement, _ attr: String) -> [AXUIElement] { onAsk(); return lists[key(el)]?[attr] ?? [] }
+    func elements(_ el: AXUIElement, _ attr: String) -> [AXUIElement] { onAsk(); return hangs() ? [] : lists[key(el)]?[attr] ?? [] }
     func string(_ el: AXUIElement, _ attr: String) -> String? {
         onAsk()
+        if hangs() { return nil }
         if attr == kAXValueAttribute { reads[key(el), default: 0] += 1 }
         let n = nodes[key(el)]
         switch attr {
@@ -79,12 +87,20 @@ final class FakeScreen: AXAccess, @unchecked Sendable {
     func pid(_ el: AXUIElement) -> pid_t { owner[key(el)] ?? key(el) }
     /// The app itself is an element too, once a test made one with this number.
     func app(_ pid: pid_t) -> AXUIElement { AXUIElementCreateApplication(pid) }
-    func focused(_ pid: pid_t?) -> AXUIElement? { focus }
+    func kind(_ el: AXUIElement) -> (role: String, secure: Bool)? {
+        onAsk()
+        return hangs() ? nil : nodes[key(el)].map { ($0.role, $0.secure) }
+    }
+    func keyboard(_ pid: pid_t?) -> KeyFocus {
+        onAsk()
+        return hangs() ? .silent : says ? focus.map(KeyFocus.at) ?? .nobody : .nobody
+    }
     /// The last element made that holds the point: the ones made later lie on top.
     func at(_ p: CGPoint) -> AXUIElement? {
         nodes.filter { $0.value.frame?.contains(p) ?? false }.keys.max().map { AXUIElementCreateApplication($0) }
     }
     func press(_ el: AXUIElement) -> AXError {
+        if hangs() { return .cannotComplete }
         pressed.append(nodes[key(el)]?.title ?? "")
         if pressAnswer == .success { onPress(el) }
         return pressAnswer
@@ -107,11 +123,13 @@ final class FakeScreen: AXAccess, @unchecked Sendable {
             let code = ev.getIntegerValueField(.keyboardEventKeycode), cmd = ev.flags.contains(.maskCommand)
             events.append("\(cmd ? "cmd+" : "")\(ev.flags.contains(.maskShift) ? "shift+" : "")key \(code)")
             if cmd { allSelected = true; return }
+            if [36, 48].contains(code), let f = focus, takes[key(f)]?(code) ?? false { return }
             if code == 48 {
                 if let f = focus, let i = tabOrder.firstIndex(where: { CFEqual($0, f) }), i + 1 < tabOrder.count { focus = tabOrder[i + 1] }
                 return
             }
-            guard let f = focus, [0, 36, 51].contains(code) else { return }
+            // Arrows and other keys that write nothing have characters of their own.
+            guard let f = focus, [0, 36, 51].contains(code) || chars[0] >= 0x20 && chars[0] < 0xF700 && chars[0] != 0x7F else { return }
             if allSelected { nodes[key(f)]?.value = ""; allSelected = false }
             if code == 51 { return }
             let value = (nodes[key(f)]?.value ?? "") + (code == 36 ? "\n" : String(utf16CodeUnits: chars, count: n))
@@ -140,6 +158,33 @@ extension Tests {
         /// Called at every wait inside an action, with how many there were.
         var onPause: (Int) -> Void = { _ in }
         private var pauses = 0
+        /// Milliseconds since it was made. An event gets to the app `lag` ms after it was posted and never before the app
+        /// stops hanging. A question to an app that hangs takes 250 ms.
+        private(set) var time = 0.0
+        var lag = 0.0, hangsUntil = 0.0
+        private var coming: [(at: Double, event: CGEvent)] = []
+        /// Called with the key, after it was posted.
+        var onKey: (Int64) -> Void = { _ in }
+        /// Characters and keys that were posted.
+        private(set) var posted = 0
+
+        func pass(_ ms: Double) {
+            time += ms
+            while let e = coming.first, e.at <= time { coming.removeFirst(); screen.take(e.event) }
+        }
+        /// The app gets to do all that it was sent.
+        func settle() { pass(1_000_000) }
+
+        private func send(_ e: CGEvent) {
+            let at = max(time + lag, hangsUntil, coming.last?.at ?? 0)
+            at <= time ? screen.take(e) : coming.append((at, e))
+            guard e.type == .keyDown else { return }
+            var n = 0, chars = [UniChar](repeating: 0, count: 64)
+            e.keyboardGetUnicodeString(maxStringLength: 64, actualStringLength: &n, unicodeString: &chars)
+            let code = e.getIntegerValueField(.keyboardEventKeycode)
+            posted += code == 0 ? String(utf16CodeUnits: chars, count: n).unicodeScalars.count : 1
+            onKey(code)
+        }
         var rings: [CGPoint] = []
         private(set) var answers: [[String: Any]] = []
 
@@ -155,8 +200,11 @@ extension Tests {
             hands.frontPid = { [unowned self] in front }
             hands.frontApp = { "com.example.app" }
             hands.windows = { [unowned self] in windows }
-            hands.post = { [unowned self] in screen.take($0) }
-            hands.pause = { [unowned self] _ in pauses += 1; onPause(pauses); await Task.yield() }
+            screen.hangs = { [unowned self] in time < hangsUntil }
+            screen.onAsk = { [unowned self] in if time < hangsUntil { pass(min(250, hangsUntil - time)) } }
+            hands.clock = { [unowned self] in time }
+            hands.post = { [unowned self] in send($0) }
+            hands.pause = { [unowned self] in pass($0); pauses += 1; onPause(pauses); await Task.yield() }
             hands.ring = { [unowned self] in rings.append($0) }
             hands.answer = { [unowned self] in answers.append($0) }
         }
@@ -194,7 +242,13 @@ extension Tests {
     static func handsTests() {
         aTabIntoAPasswordFieldStopsTheText()
         textWaitsUntilTheNextFieldHasTheKeyboard()
+        noTextGetsPastAnAppThatHangsOrLags()
+        noFormGivesAPasswordFieldItsText()
+        anEditorThatKeepsTheKeyboardGetsAllOfTheText()
+        whatShowsThatAFieldTookTheKey()
+        noWaitIsLongerThanItsLimit()
         nothingIsPastedIntoAPasswordField()
+        noItemOfAnOpenMenuPastesIntoAPasswordField()
         aLongTextIsNotReadAgainAtEveryPart()
         theUsersClickStopsTheText()
         theUsersClicksAndKeysCount()
@@ -637,9 +691,299 @@ extension Tests {
         r.hands.frontApp = { "com.apple.TextEdit" }
         a = r.act(["kind": "type", "text": "a\tb\nc"])
         check(a["ok"] as? Bool == true && s.text(note) == "a\tb\nc", "a table in a text goes on: \(s.text(note) ?? "")")
-        for (now, was, typed, yes) in [("ab    ", "ab", "", true), ("ab c", "ab", " c", false), ("ab", "a", "b", false), ("ab c  ", "ab", " c", true)] {
-            check(Hands.took(now, was, typed) == yes, "'\(now)' after '\(typed)' and a Tab in '\(was)'")
+    }
+
+    /// A web page with a name, a reason of many lines, a town and a password, in the order of Tab.
+    @MainActor
+    struct Form {
+        let r = HandsRig(), page: AXUIElement, name: AXUIElement, reason: AXUIElement, town: AXUIElement, pass: AXUIElement
+        var s: FakeScreen { r.screen }
+
+        init() {
+            let s = r.screen
+            page = s.add("AXWebArea", in: s.add("AXWindow", "Sign in", CGRect(x: 0, y: 0, width: 800, height: 600)))
+            name = s.add("AXTextField", "Name", value: "", in: page)
+            reason = s.add("AXTextArea", "Reason", value: "", in: page)
+            town = s.add("AXTextField", "Town", value: "", in: page)
+            pass = s.add("AXTextField", "Password", in: page) { $0.subrole = "AXSecureTextField" }
         }
+
+        func order(_ fields: AXUIElement...) { (s.tabOrder, s.focus) = (fields, fields[0]) }
+    }
+
+    static func noTextGetsPastAnAppThatHangsOrLags() {
+        let text: [String: Any] = ["kind": "type", "text": "dana\tgeheim"], keys: [String: Any] = ["kind": "key", "keys": ["d", "tab", "1"]]
+        for action in [text, keys] {
+            // It hangs from the start, once it was sent the name, or once it was sent the Tab.
+            for after in [nil, 0, 48] as [Int64?] {
+                for ms in [100.0, 300, 700, 2000, 12_000] {
+                    let f = Form(), r = f.r
+                    f.order(f.name, f.pass)
+                    if after == nil { r.hangsUntil = ms }
+                    r.onKey = { if $0 == after || after == 0 && $0 == 2 { r.hangsUntil = r.time + ms } }
+                    let a = r.act(action), typed = a["typed"] as? Int ?? 0
+                    r.settle()
+                    let when = "\(action["kind"]!), hangs \(ms) ms after \(after.map(String.init) ?? "nothing")"
+                    check(f.s.text(f.pass) == nil, "\(when): the password field gets nothing")
+                    check(["secure", "changed"].contains(a["error"] as? String) && typed == r.posted, "\(when): and robind hears \(a["error"] ?? "nothing") after \(typed)")
+                }
+            }
+        }
+        // The same waits let a text go on once the app is back.
+        let f = Form()
+        f.order(f.name, f.town)
+        f.r.onKey = { if $0 == 48 { f.r.hangsUntil = f.r.time + 300 } }
+        check(f.r.act(["kind": "type", "text": "Dana\tDelft"])["ok"] as? Bool == true && f.s.text(f.name) == "Dana" && f.s.text(f.town) == "Delft", "300 ms do not end a text")
+
+        // An app that says it at first, then not, and gets to the password field after a second.
+        for quick in [true, false] {
+            let f = Form(), r = f.r
+            f.order(f.name, f.pass)
+            r.lag = 1000
+            r.onKey = { if $0 == (quick ? 0 : 48) { f.s.says = false } }
+            r.onPause = { _ in if r.time > 1000 { f.s.says = true } }
+            let a = r.act(["kind": "type", "text": "dana\tgeheim"])
+            r.settle()
+            check(a["error"] as? String == "changed" && f.s.text(f.pass) == nil, "a focus that is not said any more: \(a)")
+        }
+
+        // A line break typed before the Tab is not the Tab.
+        let g = Form()
+        g.order(g.reason, g.pass)
+        g.r.lag = 200
+        var a = g.r.act(["kind": "type", "text": "Too dear\nBye\tgeheim"])
+        g.r.settle()
+        check(a["error"] as? String == "secure" && g.s.text(g.reason) == "Too dear\nBye" && g.s.text(g.pass) == nil, "a page that is 200 ms behind")
+
+        // Nor is one that comes first, and that the page shows long before it gets to the Tab.
+        let n = Form()
+        n.order(n.reason, n.pass)
+        n.r.lag = 200
+        n.r.onKey = { if $0 == 36 { n.r.lag = 400 } }
+        a = n.r.act(["kind": "type", "text": "\n\tgeheim"])
+        n.r.settle()
+        check(a["error"] as? String == "secure" && n.s.text(n.reason) == "\n" && n.s.text(n.pass) == nil, "a line break alone before the Tab: \(a)")
+
+        // Four digits send the keyboard to the next field, and the Tab from there to the password.
+        for lag in [0.0, 50, 200, 700] {
+            let h = Form(), s = h.s
+            h.order(h.name, h.town, h.pass)
+            h.r.lag = lag
+            h.r.onPause = { _ in if s.text(h.name) == "1234", s.focus.map({ CFEqual($0, h.name) }) ?? false { s.focus = h.town } }
+            a = h.r.act(["kind": "type", "text": "1234\tgeheim"])
+            h.r.settle()
+            check(a["ok"] as? Bool == false && s.text(h.pass) == nil, "a field that moves on by itself, \(lag) ms behind")
+        }
+
+        // After Return a page that loads has the keyboard before its password field does.
+        let p = Form(), s = p.s
+        p.order(p.name)
+        s.takes[s.key(p.name)] = { _ in s.focus = p.page; return true }
+        a = p.r.act(["kind": "type", "text": "dana\ngeheim"])
+        check(a["error"] as? String == "changed" && a["typed"] as? Int == 5, "a page is not the next field")
+    }
+
+    /// 400 forms, texts, delays and pauses of the app, the same ones at every run.
+    static func noFormGivesAPasswordFieldItsText() {
+        var seed: UInt64 = 7
+        func any(_ n: Int) -> Int { seed = seed &* 6364136223846793005 &+ 1442695040888963407; return Int(seed >> 33) % n }
+        var done = 0
+        for i in 0..<400 {
+            let f = Form(), r = f.r, s = f.s
+            var fields = [f.name, f.reason, f.town].filter { _ in any(3) > 0 }
+            if fields.isEmpty { fields = [f.town] }
+            (s.tabOrder, s.focus) = (fields + [f.pass], fields[0])
+            for e in fields where any(4) == 0 { s.change(e) { $0.value = "ab" } }
+            let text = (0..<(2 + any(6))).map { _ in ["ab", "Dana ", "\t", "\t", "\n", "a longer part of a text", "x"][any(7)] }.joined()
+            r.lag = [0, 0, 20, 90, 200, 450, 600, 1500][any(8)]
+            // The app does not take the same time for each key.
+            let lag = r.lag, more = [0, 100, 250][any(3)]
+            r.onKey = { _ in r.lag = lag + Double(any(3) * more) }
+            let from = Double(any(600)), ms = [0.0, 0, 120, 400, 900, 3000][any(6)]
+            var hung = false
+            r.onPause = { _ in if !hung, r.time >= from { hung = true; r.hangsUntil = r.time + ms } }
+            // robind that sends no `expect` gets no `after`, whose questions would count here.
+            let a = r.act(["kind": "type", "text": text], expect: nil), took = r.time
+            r.settle()
+            if a["ok"] as? Bool == true { done += 1 }
+            check(s.text(f.pass) == nil, "form \(i), \(lag) ms behind or up to \(2 * more) more, hangs \(ms) ms at \(from): \(text.debugDescription) ends in the password field")
+            check(took < 8300 && (a["ok"] as? Bool == true ? text.unicodeScalars.count : a["typed"] as? Int ?? 0) == r.posted, "form \(i): \(took) ms, \(a["typed"] ?? 0) of \(r.posted)")
+        }
+        check(done > 60, "\(done) texts were typed to their end")
+    }
+
+    static func anEditorThatKeepsTheKeyboardGetsAllOfTheText() {
+        // One element is the editor of every cell. The page has a password field too.
+        for lag in [0.0, 30, 150] {
+            for next in ["", "old"] {
+                let f = Form(), s = f.s, r = f.r
+                var cells: [String] = []
+                f.order(f.reason, f.pass)
+                r.lag = lag
+                s.takes[s.key(f.reason)] = { _ in cells.append(s.text(f.reason) ?? ""); s.change(f.reason) { $0.value = next }; return true }
+                // The next cell is selected: what is typed takes the place of what is in it.
+                r.onPause = { _ in if next == "old", let t = s.text(f.reason), t.hasPrefix(next), t != next { s.change(f.reason) { $0.value = String(t.dropFirst(3)) } } }
+                let a = r.act(["kind": "type", "text": "Name\tTown\tPhone"])
+                r.settle()
+                check(a["ok"] as? Bool == true && cells == ["Name", "Town"] && s.text(f.reason)?.hasSuffix("Phone") == true, "cells that show '\(next)' next, \(lag) ms behind: \(cells) \(a)")
+            }
+            // A list whose field is empty again after each Return.
+            for action in [["kind": "type", "text": "milk\neggs\nbread\n"], ["kind": "key", "keys": ["5", "return", "6", "return", "7", "return"]]] as [[String: Any]] {
+                let f = Form(), s = f.s
+                var items = 0
+                f.order(f.name)
+                f.r.lag = lag
+                s.takes[s.key(f.name)] = { _ in items += 1; s.change(f.name) { $0.value = "" }; return true }
+                let a = f.r.act(action)
+                f.r.settle()
+                check(a["ok"] as? Bool == true && items == 3, "three things in a list, \(lag) ms behind: \(items) \(a)")
+            }
+        }
+        // A terminal does nothing with a Tab that completes nothing. What some apps have there has no text at all.
+        for (role, value) in [("AXTextArea", "$ "), ("AXTextArea", nil), ("AXGroup", nil)] as [(String, String?)] {
+            let r = HandsRig(), s = r.screen, win = s.add("AXWindow", "Shell", CGRect(x: 0, y: 0, width: 800, height: 600)), shell = s.add(role, value: value, in: win)
+            s.focus = shell
+            s.takes[s.key(shell)] = { _ in true }
+            check(r.act(["kind": "type", "text": "ls a\tb\tc"], expect: nil)["ok"] as? Bool == true && r.time < 500, "\(role) \(value ?? "without a text"): \(r.time) ms")
+            check(r.act(["kind": "key", "keys": ["l", "return", "x"]])["ok"] as? Bool == true, "\(role): two commands")
+            // With a password field in the same window nobody knows whether the Tab is still on its way.
+            s.add("AXTextField", "PIN", in: win) { $0.subrole = "AXSecureTextField" }
+            check(r.act(["kind": "type", "text": "ls\tb"])["error"] as? String == "changed", "\(role): not beside a password field")
+        }
+        // The app that never says what has the keyboard: 500 ms for each Tab, and it ends before robind gives up.
+        let f = Form(), r = f.r
+        f.order(f.name)
+        f.s.says = false
+        check(r.act(["kind": "type", "text": "a\tb\tc"], expect: nil)["ok"] as? Bool == true && r.time < 1200, "two Tabs, blind: \(r.time) ms")
+        let began = r.time, sent = r.posted
+        let a = r.act(["kind": "type", "text": String(repeating: "a\t", count: 40)])
+        check(a["error"] as? String == "changed" && a["typed"] as? Int == r.posted - sent && r.time - began <= 8000, "forty: \(a["typed"] ?? 0) characters in \(r.time - began) ms")
+        // Unless macOS says that a password field is in use.
+        r.hands.secureInput = { true }
+        check(r.act(["kind": "type", "text": "geheim"])["error"] as? String == "secure", "blind into a password field")
+        // It was busy and said nothing, so it is not one of those.
+        let g = Form()
+        g.order(g.name, g.pass)
+        (g.s.says, g.r.lag) = (false, 900)
+        g.r.onKey = { if $0 == 48 { g.r.hangsUntil = g.r.time + 700 } }
+        check(g.r.act(["kind": "type", "text": "a\tgeheim"])["error"] as? String == "changed", "blind, and busy after the Tab")
+    }
+
+    static func whatShowsThatAFieldTookTheKey() {
+        let table: [(now: String, was: String, typed: String?, lines: Bool, yes: Bool)] = [
+            // Blanks for a Tab, a Tab, a line break. More of what was typed is none of them.
+            ("ab    ", "ab", "", true, true), ("ab c", "ab", " c", true, false), ("ab", "a", "b", true, false), ("ab c  ", "ab", " c", true, true), ("a b ", "a b", "a b", true, true),
+            ("ab\t cd", "ab cd", "ab", true, true), ("ab\u{a0}", "ab ", "ab ", true, false),
+            // The line break was typed before the Tab.
+            ("Too dear\nBye", "Too dea", "Too dear\nBye", true, false), ("Too dear\r\nBye\t", "Too dea", "Too dear\nBye", true, true),
+            // Emptied, or another text in its place.
+            ("", "Name", "Name", false, true), ("Old", "Name", "Name", false, true), ("", "", "Name", false, false), ("", "?!", "?!", false, true),
+            // What was there before goes while the first letter arrives.
+            ("D", "Dana", "Dana", false, false), ("D", "Old town", "Dana", false, false), ("06", "06 12", "0612", false, false),
+            // The app writes it in its own way, or adds to it.
+            ("06 1234", "061234", "061234", false, false), ("DANA", "dana", "dana", false, false), ("dana@example.com", "dana", "dana", false, false),
+            // Nobody knows what was typed.
+            ("", "Name", nil, true, false),
+        ]
+        for t in table { check(Hands.took(t.now, t.was, t.typed, lines: t.lines) == t.yes, "'\(t.now)' after '\(t.typed ?? "?")' and a key in '\(t.was)'") }
+
+        // A field that groups digits, one that had the same text before, and one that writes a date in its own way.
+        for (before, shows) in [("", "06 1234"), ("061234", "061234"), ("", "6-12-34")] {
+            let f = Form(), s = f.s
+            f.order(f.name, f.town)
+            s.change(f.name) { $0.value = before }
+            f.r.onPause = { _ in if s.text(f.name) != before { s.change(f.name) { $0.value = shows } } }
+            check(f.r.act(["kind": "type", "text": "061234\tDelft"])["ok"] as? Bool == true && s.text(f.town) == "Delft", "'\(shows)' for 061234")
+        }
+    }
+
+    static func noWaitIsLongerThanItsLimit() {
+        // The app hangs for good at one moment. `limit`: from there to the answer.
+        func hang(_ action: [String: Any], _ limit: Double, _ what: String, at: @escaping (Form) -> Bool) {
+            let f = Form(), r = f.r, s = f.s
+            f.order(f.name, f.town)
+            let grey = s.add("AXButton", "Save", CGRect(x: 300, y: 100, width: 80, height: 20)) { $0.enabled = false }
+            r.look(["e1": grey, "e2": f.name])
+            var from: Double?
+            r.onPause = { _ in if from == nil, at(f) { from = r.time; r.hangsUntil = .infinity } }
+            let a = r.act(action, expect: nil)
+            check(a["ok"] as? Bool == false && from != nil && r.time - from! <= limit, "\(what): \(a["error"] ?? "no error") \(r.time - (from ?? 0)) ms after the app hung")
+        }
+        hang(["kind": "type", "text": "Dana\tDelft"], 760, "text after a Tab") { $0.s.events.contains("key 48") }
+        hang(["kind": "type", "text": String(repeating: "abcd", count: 20)], 760, "text") { $0.s.text($0.name)!.count == 32 }
+        hang(["kind": "key", "keys": ["tab", "1"]], 760, "keys after a Tab") { $0.s.events.contains("key 48") }
+        // The element, and then the front window, are asked for once more.
+        hang(["kind": "press", "el": "e1"], 1100, "a grey button") { _ in true }
+
+        // One Tab alone: the answer does not wait for an app that hangs.
+        let f = Form(), r = f.r
+        f.order(f.name, f.town)
+        var asked = 0
+        let ask = f.s.onAsk
+        f.s.onAsk = { if r.time < r.hangsUntil { asked += 1 }; ask() }
+        r.onKey = { _ in r.hangsUntil = .infinity }
+        check(r.act(["kind": "key", "keys": ["tab"]])["ok"] as? Bool == true && asked < 10, "\(asked) questions to an app that hangs after a Tab")
+    }
+
+    static func noItemOfAnOpenMenuPastesIntoAPasswordField() {
+        let f = Form(), r = f.r, s = f.s, bar = s.add("AXMenuBar", nil, CGRect(x: 0, y: 700, width: 800, height: 20))
+        s.link(s.app(FakeScreen.app), kAXMenuBarAttribute, bar)
+        let away = CGRect(x: 0, y: 740, width: 10, height: 10)
+        let edit = s.add("AXMenu", nil, away, in: s.add("AXMenuItem", "Bearbeiten", away, in: bar))
+        s.texts[s.key(s.add("AXMenuItem", "Einsetzen", away, in: edit))] = [kAXMenuItemCmdCharAttribute: "V"]
+        s.add("AXMenuItem", "Alles kopieren", away, in: edit)
+        // The menu that a right click opened.
+        let menu = s.add("AXMenu", nil, CGRect(x: 300, y: 300, width: 100, height: 100))
+        func item(_ title: String, _ y: CGFloat, _ more: [String: String] = [:]) -> AXUIElement {
+            let el = s.add("AXMenuItem", title, CGRect(x: 300, y: y, width: 100, height: 20), in: menu)
+            s.texts[s.key(el)] = more
+            return el
+        }
+        let pastes = ["e1": item("Paste", 300), "e2": item("Coller", 320, [kAXMenuItemCmdCharAttribute: "V"]), "e3": item("Incolla", 340, [kAXIdentifierAttribute: "paste:"]), "e4": item("Einsetzen", 360)]
+        let other = item("Nachschlagen", 380), button = s.add("AXButton", "Paste", CGRect(x: 500, y: 300, width: 60, height: 20)), grip = s.add("AXImage", "Grip", CGRect(x: 600, y: 300, width: 20, height: 20))
+        s.add("AXStaticText", value: "Paste", CGRect(x: 510, y: 300, width: 40, height: 20), in: button)
+        r.look(pastes.merging(["e5": button, "e6": other, "e7": grip]) { $1 })
+        let all = ["e1", "e2", "e3", "e4", "e5"]
+        func refused(_ a: [String: Any], _ why: String) {
+            s.events = []
+            let error = r.act(a)["error"] as? String
+            check(error == "secure" && s.events.isEmpty && s.pressed.isEmpty, "\(why): \(a) \(error ?? "done")")
+        }
+        s.focus = f.pass
+        for id in all {
+            refused(["kind": "press", "el": id], "over a password field")
+            refused(["kind": "click", "el": id], "over a password field")
+        }
+        refused(["kind": "click", "x": 520.0, "y": 310.0], "the word on the button")
+        refused(["kind": "drag", "from": ["el": "e7"], "to": ["el": "e1"]], "let go over it")
+        check(r.act(["kind": "press", "el": "e6"])["ok"] as? Bool == true && s.pressed == ["Nachschlagen"], "another item is pressed there")
+        s.pressed = []
+        // Return chooses the item that is picked in the open menu.
+        s.change(f.pass) { $0.children = [menu] }
+        s.lists[s.key(menu)] = [kAXSelectedChildrenAttribute: [pastes["e3"]!]]
+        refused(["kind": "key", "keys": ["return"]], "Return on it")
+        s.lists[s.key(menu)] = [kAXSelectedChildrenAttribute: [other]]
+        check(r.act(["kind": "key", "keys": ["return"]])["ok"] as? Bool == true, "Return on another")
+        // The menu itself has the keyboard. Only macOS knows then that a password field is behind it.
+        r.hands.secureInput = { true }
+        for el in [menu, pastes["e1"]!] {
+            s.focus = el
+            refused(["kind": "press", "el": "e4"], "the menu has the keyboard")
+        }
+        r.hands.secureInput = { false }
+        s.focus = f.name
+        for id in all {
+            check(r.act(["kind": "press", "el": id])["ok"] as? Bool == true && r.act(["kind": "click", "el": id])["ok"] as? Bool == true, "\(id) in a plain field")
+        }
+        check(s.pressed.count == all.count, "each is pressed there")
+        // It does not say what has the keyboard, though it did before.
+        s.focus = f.pass
+        s.pressed = []
+        r.hands.post = { _ in }
+        s.onPress = { _ in }
+        r.onPause = { _ in }
+        r.hangsUntil = r.time + 100_000
+        check(r.act(["kind": "press", "el": "e1"])["ok"] as? Bool == false && s.pressed.isEmpty, "an app that hangs")
     }
 
     static func nothingIsPastedIntoAPasswordField() {

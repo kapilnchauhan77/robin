@@ -13,7 +13,7 @@ struct HOutcome: @unchecked Sendable {
     var undo = false
     /// What was in front right after it. nil: not looked at, or not known in time.
     var after: After?
-    /// With the error `interrupted`: the characters that were typed.
+    /// On failure: the characters that were typed, or the keys of a list that were pressed.
     var typed: Int?
 
     /// `act_result`.
@@ -63,8 +63,12 @@ final class RunningAct {
     var pid: pid_t?
     /// Clicks and keys of the user before it began.
     private let touches = UserTouch.count
-    /// Characters typed so far, in Unicode scalars, as robind counts them.
+    /// Characters typed so far, in Unicode scalars, as robind counts them. For a list of keys: how many were pressed.
     var typed = 0
+    /// When it stops waiting and typing, on the clock of `Hands`. robind gives up on an action after 10 s and looks again.
+    var end = Double.infinity
+    /// The app said at least once what has the keyboard: when it does not say it now, it is busy.
+    var saw = false
     /// `expect` was compared already, before the first event.
     var compared = false
     /// What had the keyboard when Tab, an arrow or Esc was pressed. nil: nothing was pressed that moves it.
@@ -92,10 +96,13 @@ final class RunningAct {
 
     /// An error as this robind reads it: one that sends no `expect` knows only the older phrases.
     func error(_ code: String, old: String? = nil) -> HErr { HErr(expect == nil ? old ?? code : code) }
+
+    /// The app does not say, or not in time, where more text would go.
+    var stuck: HErr { error("changed", old: typed > 0 ? appHasPart : "app did not respond") }
 }
 
-/// What has the keyboard at one moment.
-struct Keyboard { let field: AXUIElement?; let text: String? }
+/// What has the keyboard at one moment. The text of a password field is not read.
+struct Keyboard { var field: AXUIElement?, role: String?, text: String? }
 
 struct KeyCombo {
     let code: CGKeyCode
@@ -239,6 +246,8 @@ final class Hands {
     var hit: (@MainActor (CGPoint) -> AXUIElement?)?
     var label: ((AXUIElement) -> String?)?
     var focused: ((AXUIElement) -> Bool)?
+    /// Milliseconds on a clock that only goes forward.
+    var clock: () -> Double = { ProcessInfo.processInfo.systemUptime * 1000 }
     /// Waits this many milliseconds.
     var pause: (Double) async -> Void = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000)) }
     private var running: [String: RunningAct] = [:]
@@ -282,6 +291,7 @@ final class Hands {
         let act = RunningAct(id, (m["expect"] as? [String: Any]).map(Expect.init), pid: frontPid())
         act.task = m["task"] as? String
         act.step = m["step"] as? Int ?? 0
+        act.end = clock() + 8000
         if before.task != act.task { before = (act.task, []) }
         let t0 = nowMs()
         running[id] = act
@@ -378,6 +388,8 @@ final class Hands {
             try await inFront(act)
             _ = try await place(e, act, pointer: false, labelled: true)
             try mayGoOn(act, keys: false)
+            try await guardPaste(e.el, act)
+            try mayGoOn(act, keys: false)
             let r = ax.press(e.el)
             guard r == .success else { throw refused(r, act) }
         case "focus":
@@ -410,18 +422,7 @@ final class Hands {
             try focusStays(a, act)
             try mayGoOn(act, keys: true)
             try asJudged(act, nil)
-            var now = Keyboard(field: nil, text: nil)
-            for (i, combo) in combos.enumerated() {
-                if i > 0 { await pause(10) }
-                // Each Tab has to arrive before the next key: two at once can be told from one only by where they end.
-                if i > 0, [48, 36].contains(combos[i - 1].code), combos[i...].contains(where: \.writes) { try await nextField(now, "", act) }
-                else if i > 0, combos[i - 1].code == 48, combo.movesFocus { _ = await focusMoved(act) }
-                try mayGoOn(act, keys: true)
-                if combo.writes { try guardSecureFocus(act) }
-                now = keyboard(text: [48, 36].contains(combo.code))
-                if combo.movesFocus { act.left = now }
-                postKey(combo.code, combo.flags)
-            }
+            try await press(combos, names, act)
         case "click":
             try await click(a, act)
         case "scroll":
@@ -484,10 +485,23 @@ final class Hands {
 
     // MARK: before each event
 
+    /// Looks again every `step` ms until `done`. False: it was not within `ms` by the clock, or the action has no time
+    /// left. The question that an app is answering then is the last one. `later`: the first look comes after a pause.
+    private func until(_ ms: Double, every step: Double = 20, later: Bool = false, _ act: RunningAct, _ done: () throws -> Bool) async throws -> Bool {
+        let end = min(clock() + ms, act.end)
+        if later { await pause(step) }
+        while true {
+            if act.stopped { throw HErr("interrupted") }
+            if try done() { return true }
+            if clock() >= end { return false }
+            await pause(step)
+        }
+    }
+
     /// An app that was just opened takes a moment to come to the front.
     private func inFront(_ act: RunningAct) async throws {
         guard act.expect?.pid != nil else { return }
-        for _ in 0..<25 where frontPid() != act.pid && !act.stopped { await pause(20) }
+        _ = try await until(500, act) { frontPid() == act.pid }
     }
 
     /// Called before every event. Throws when the user took over, or when the event would go to another app than the one
@@ -538,9 +552,11 @@ final class Hands {
     private func place(_ e: AXEntry, _ act: RunningAct, pointer: Bool, at: CGPoint? = nil, judged: Bool = true, enabled: Bool = true,
                        labelled: Bool = false) async throws -> CGPoint {
         guard var n = ax.node(e.el) else { throw act.error("changed", old: "element is gone") }
-        for _ in 0..<15 where enabled && !n.enabled {
-            await pause(20)
-            n = ax.node(e.el) ?? n
+        if enabled, !n.enabled {
+            _ = try await until(300, later: true, act) {
+                n = ax.node(e.el) ?? n
+                return n.enabled
+            }
         }
         // After the wait: a button that wakes up can have another label.
         if judged { try asJudged(act, e.el) }
@@ -585,13 +601,13 @@ final class Hands {
     private func focusMoved(_ act: RunningAct) async -> Bool {
         guard let left = act.left else { return true }
         var last: AXUIElement?
-        for _ in 0..<15 where !act.stopped {
-            await pause(10)
-            let now = ax.focused(frontPid())
-            if let now, left.field.map({ !CFEqual($0, now) }) ?? true, let last, CFEqual(last, now) { return true }
+        let moved = try? await until(150, every: 10, later: true, act) {
+            let now = quickAX.focused(frontPid()), before = last
             last = now
+            guard let now, let before else { return false }
+            return CFEqual(before, now) && left.field.map { !CFEqual($0, now) } ?? true
         }
-        return false
+        return moved ?? false
     }
 
     /// What is in front right after an action, for robind to compare with what it planned on. nil when the app does not
@@ -684,12 +700,96 @@ final class Hands {
         }
     }
 
-    /// Refuses typing while the focused element is a secure field (or the focus cannot be read under secure input).
-    private func guardSecureFocus(_ act: RunningAct) throws {
-        // Only these two: this runs every 16 characters, and all of a field can be a long text.
-        let field = ax.focused(frontPid()), role = field.flatMap { ax.string($0, kAXRoleAttribute) }
-        let secure = role == nil ? secureInput() : role == "AXSecureTextField" || field.flatMap { ax.string($0, kAXSubroleAttribute) } == "AXSecureTextField"
-        if secure { throw act.error("secure", old: "secure field") }
+    /// What has the keyboard, as the app says it now.
+    private func look(_ act: RunningAct) -> KeyFocus {
+        let f = ax.keyboard(frontPid())
+        if case .at = f { act.saw = true }
+        return f
+    }
+
+    /// The role of what has the keyboard, and whether it is for a password. A busy app gets up to 500 ms to say it, and
+    /// then the action ends: nothing is typed without knowing. Only an app that never says it is taken at the word of
+    /// macOS, which knows whether some password field is in use.
+    private func receiver(_ act: RunningAct) async throws -> (role: String?, secure: Bool) {
+        var found: (role: String?, secure: Bool)?
+        _ = try await until(500, every: 10, act) {
+            switch look(act) {
+            // Not all of the field: this runs every 16 characters, and it can be a long text.
+            case .at(let el): found = ax.kind(el).map { ($0.role, $0.secure) }
+            case .nobody: found = act.saw ? nil : (nil, secureInput())
+            case .silent: found = nil
+            }
+            return found != nil
+        }
+        guard var f = found else { throw act.stuck }
+        // An open menu says nothing of the field under it.
+        if ["AXMenu", "AXMenuItem"].contains(f.role) { f.secure = secureInput() }
+        return f
+    }
+
+    /// Refuses to put text into a password field.
+    private func guardSecureFocus(_ act: RunningAct) async throws {
+        if try await receiver(act).secure { throw act.error("secure", old: "secure field") }
+    }
+
+    /// Called right before text is typed.
+    private func mayType(_ act: RunningAct) async throws {
+        try mayGoOn(act, keys: true)
+        if clock() >= act.end { throw act.stuck }
+        try await guardSecureFocus(act)
+        // The app may have taken a while to answer.
+        try mayGoOn(act, keys: true)
+    }
+
+    // MARK: paste
+
+    /// Refuses to use `el` when that pastes into a password field: a menu item or a button, or something in one.
+    private func guardPaste(_ el: AXUIElement, _ act: RunningAct) async throws {
+        var cur = el
+        for i in 0..<5 {
+            guard let n = ax.node(cur) else {
+                if i == 0 { throw act.error("changed", old: "element is gone") }
+                return
+            }
+            if ["AXMenuItem", "AXButton", "AXMenuButton"].contains(n.role) {
+                let title = AXSnapshot.label(n, ax)
+                // The key and the name of the command are the same in every language.
+                if title.lowercased().hasPrefix("paste") || pasteKey(cur) || ax.string(cur, kAXIdentifierAttribute)?.lowercased().hasPrefix("paste") ?? false {
+                    try await guardSecureFocus(act)
+                } else if n.role == "AXMenuItem", try await receiver(act).secure, menuBarPastes(title) {
+                    throw act.error("secure", old: "secure field")
+                }
+                return
+            }
+            guard let up = ax.element(cur, kAXParentAttribute) else { return }
+            cur = up
+        }
+    }
+
+    private func pasteKey(_ item: AXUIElement) -> Bool { ax.string(item, kAXMenuItemCmdCharAttribute)?.lowercased() == "v" }
+
+    /// A menu that opens at a field shows no keys. The menu bar has the same word with its key. True also when the bar
+    /// cannot be read within 300 ms.
+    private func menuBarPastes(_ title: String) -> Bool {
+        let end = clock() + 300
+        guard let bar = frontPid().flatMap({ ax.element(ax.app($0), kAXMenuBarAttribute) }).flatMap(ax.node) else { return true }
+        for top in bar.children {
+            for menu in clock() < end ? ax.node(top)?.children ?? [] : [] {
+                for item in clock() < end ? ax.node(menu)?.children ?? [] : [] {
+                    if clock() >= end { return true }
+                    if pasteKey(item), ax.string(item, kAXTitleAttribute).map({ sameWords($0, title) }) ?? true { return true }
+                }
+            }
+        }
+        return clock() >= end
+    }
+
+    /// The item that Return chooses in a menu that is open over a password field, or that has the keyboard itself.
+    private func chosenItem(_ act: RunningAct) -> AXUIElement? {
+        guard let el = look(act).element, let k = ax.kind(el) else { return nil }
+        if k.role == "AXMenuItem" { return el }
+        let menu = k.role == "AXMenu" ? el : k.secure ? ax.node(el)?.children.first { ax.kind($0)?.role == "AXMenu" } : nil
+        return menu.flatMap { ax.elements($0, kAXSelectedChildrenAttribute).first }
     }
 
     /// The keyboard is in `e`, or in something inside it.
@@ -733,8 +833,12 @@ final class Hands {
         act.compared = true
         guard let p = given(a) else { throw HErr("missing point") }
         func there() -> AXUIElement? { ax.focused(frontPid()).flatMap { ax.node($0)?.frame?.contains(p) ?? false ? $0 : nil } }
-        for _ in 0..<15 where there() == nil { await pause(20) }
-        guard let field = there(), let n = ax.node(field) else { throw HErr("not a text field") }
+        var found: AXUIElement?
+        _ = try await until(300, act) {
+            found = there()
+            return found != nil
+        }
+        guard let field = found, let n = ax.node(field) else { throw HErr("not a text field") }
         if n.secure { throw act.error("secure", old: "secure field") }
         guard AXSnapshot.textRoles.contains(n.role) else { throw HErr("not a text field") }
         let old = plainText(field)
@@ -802,21 +906,26 @@ final class Hands {
         guard let pid = act.pid ?? frontPid(), let bar = ax.element(ax.app(pid), kAXMenuBarAttribute) else { throw HErr("no_menu") }
         func plain(_ s: String) -> String { s.replacingOccurrences(of: "…", with: "").trimmingCharacters(in: CharacterSet(charactersIn: ". \t\n")).lowercased() }
         var item: AXUIElement?, items = ax.node(bar)?.children ?? []
+        // An app that stops answering in the middle is not asked for all the others.
+        let end = clock() + 500
         for title in path {
-            if let item { items = (ax.node(item)?.children ?? []).flatMap { ax.node($0)?.children ?? [] } }
-            item = items.first { ax.string($0, kAXTitleAttribute).map(plain) == plain(title) }
+            if let item { items = (ax.node(item)?.children ?? []).flatMap { clock() < end ? ax.node($0)?.children ?? [] : [] } }
+            item = items.first { clock() < end && ax.string($0, kAXTitleAttribute).map(plain) == plain(title) }
+            if item == nil, clock() >= end { throw act.stuck }
             if item == nil || plain(title).isEmpty { throw HErr("no_menu") }
         }
         guard let item, var n = ax.node(item), !n.children.contains(where: { ax.string($0, kAXRoleAttribute) == "AXMenu" }) else { throw HErr("no_menu") }
-        for _ in 0..<15 where !n.enabled {
-            await pause(20)
-            n = ax.node(item) ?? n
+        if !n.enabled {
+            _ = try await until(300, later: true, act) {
+                n = ax.node(item) ?? n
+                return n.enabled
+            }
         }
         guard n.enabled else { throw HErr("disabled") }
         try asJudged(act, item)
         try mayGoOn(act, keys: false)
-        // Paste puts text where the keyboard is. The key is the same in every language.
-        if ax.string(item, kAXMenuItemCmdCharAttribute)?.lowercased() == "v" || plain(path.last ?? "").hasPrefix("paste") { try guardSecureFocus(act) }
+        try await guardPaste(item, act)
+        try mayGoOn(act, keys: false)
         let r = ax.press(item)
         guard r == .success else { throw refused(r, act) }
     }
@@ -824,10 +933,8 @@ final class Hands {
     /// Selects all in `field` and types over it. Waits up to 300 ms for the keyboard to be there: Cmd-A anywhere else
     /// would select, and the text replace, something the user never named.
     private func typeOver(_ field: AXUIElement, _ text: String, _ act: RunningAct) async throws {
-        for _ in 0..<15 where !hasFocus(field) { await pause(20) }
-        guard hasFocus(field) else { throw act.error("changed", old: "the field did not take the keyboard") }
-        try mayGoOn(act, keys: true)
-        try guardSecureFocus(act)
+        guard try await until(300, act, { hasFocus(field) }) else { throw act.error("changed", old: "the field did not take the keyboard") }
+        try await mayType(act)
         guard let all = KeyParser.parse("cmd+a", .current()) else { throw HErr("unknown key") }
         postKey(all.code, all.flags)
         await pause(60)
@@ -892,33 +999,27 @@ final class Hands {
     }
 
     private func typeParts(_ text: String, _ act: RunningAct) async throws {
-        try guardSecureFocus(act)
-        var br: CGEventFlags = [], oneLine = false
-        if text.contains(where: \.isNewline) {
-            let role = ax.focused(frontPid()).flatMap { ax.string($0, kAXRoleAttribute) }
-            br = Hands.lineBreak(role: role, app: frontApp())
-            // Shift-Return stays in its field, and so does Return in a text of many lines.
-            oneLine = br.isEmpty && role != kAXTextAreaRole
-        }
-        /// `line`: what was typed since the last Tab or Return.
-        var chunk = "", line = "", waiting: Keyboard?
+        try await guardSecureFocus(act)
+        /// `line`: what was typed since the last key that can move the keyboard. `start`: what had the keyboard before it.
+        var chunk = "", line = "", start = Keyboard(), pressed: (at: Keyboard, tab: Bool)?
+        if text.contains(where: { $0 == "\t" || $0.isNewline }) { start = keyboard(act) }
         func arrive() async throws {
-            guard let old = waiting else { return }
-            try await nextField(old, line, act)
-            (waiting, line, act.left) = (nil, "", nil)
+            guard let p = pressed else { return }
+            try await nextField(p.at, line, tab: p.tab, act)
+            (pressed, line, act.left) = (nil, "", nil)
+            start = keyboard(act)
         }
         func flush() async throws {
             guard !chunk.isEmpty else { return }
             try await arrive()
-            try mayGoOn(act, keys: true)
-            try guardSecureFocus(act)
+            try await mayType(act)
             postKey(0, [], unicode: chunk)
             act.typed += chunk.unicodeScalars.count
             line += chunk
             chunk = ""
             await pause(5)
         }
-        for ch in text {
+        for (i, ch) in zip(text.indices, text) {
             guard ch.isNewline || ch == "\t" else {
                 chunk.append(ch)
                 if chunk.utf16.count >= 16 { try await flush() }
@@ -926,49 +1027,208 @@ final class Hands {
             }
             try await flush()
             try await arrive()
+            var flags: CGEventFlags = [], moves = true
+            if ch != "\t" {
+                let role = try await receiver(act).role
+                flags = Hands.lineBreak(role: role, app: frontApp())
+                // Shift-Return stays in its field, and so does Return in a text of many lines.
+                moves = flags.isEmpty && role != kAXTextAreaRole
+            }
+            let more = text.index(after: i) < text.endIndex
+            let now = moves && more ? try await caughtUp(line, start, act) : keyboard(act)
             try mayGoOn(act, keys: true)
-            if ch == "\t" || oneLine { waiting = keyboard(text: true) }
-            if ch == "\t" { act.left = waiting }
-            postKey(ch == "\t" ? 48 : 36, ch == "\t" ? [] : br)
+            if moves { pressed = (now, ch == "\t") } else { line += "\n" }
+            if ch == "\t" { act.left = now }
+            postKey(ch == "\t" ? 48 : 36, flags)
             act.typed += ch.unicodeScalars.count
             await pause(5)
         }
         try await flush()
     }
 
-    /// What has the keyboard now, with its text when that is needed. The text of a password field is not read.
-    private func keyboard(text: Bool) -> Keyboard {
-        let field = ax.focused(frontPid())
-        return Keyboard(field: field, text: text ? field.flatMap(writing) : nil)
+    /// Presses a list of keys. `names`: as robind wrote them.
+    private func press(_ combos: [KeyCombo], _ names: [String], _ act: RunningAct) async throws {
+        /// As in `typeParts`. `line` nil: a key changed the text in a way that is not known here.
+        var line: String? = "", start = Keyboard(), pressed: (at: Keyboard, tab: Bool)?
+        /// Tab or Return, with a key behind it that writes.
+        func moves(_ i: Int) -> Bool { [48, 36].contains(combos[i].code) && combos[(i + 1)...].contains(where: \.writes) }
+        if combos.indices.contains(where: moves) { start = keyboard(act) }
+        for (i, combo) in combos.enumerated() {
+            if i > 0 { await pause(10) }
+            // Each Tab has to arrive before the next key: two at once can be told from one only by where they end.
+            if let p = pressed {
+                try await nextField(p.at, line, tab: p.tab, act)
+                (pressed, line, start) = (nil, "", keyboard(act))
+            } else if i > 0, combos[i - 1].code == 48, combo.movesFocus { _ = await focusMoved(act) }
+            if combo.writes { try await mayType(act) }
+            if [36, 49].contains(combo.code), let item = chosenItem(act) { try await guardPaste(item, act) }
+            var now = combo.movesFocus || moves(i) ? keyboard(act, text: false) : Keyboard()
+            // Return in a text of many lines stays there.
+            let stays = combo.code == 36 && now.role == kAXTextAreaRole
+            if moves(i), !stays {
+                now = try await caughtUp(line, start, act)
+                pressed = (now, combo.code == 48)
+            }
+            try mayGoOn(act, keys: true)
+            if combo.movesFocus { act.left = now }
+            postKey(combo.code, combo.flags)
+            act.typed += 1
+            if pressed != nil { continue }
+            let name = names[i].lowercased().split(separator: "+").last.map(String.init) ?? ""
+            if stays { line?.append("\n") }
+            else if combo.writes, !combo.pastes, !combo.flags.contains(.maskAlternate), name == "space" || name.count == 1 { line?.append(name == "space" ? " " : name) }
+            // Arrows, Home, End, the Page keys and Esc change no text.
+            else if line != "" || !(combo.movesFocus || [115, 116, 119, 121].contains(combo.code)) { line = nil }
+        }
     }
 
-    private func writing(_ field: AXUIElement) -> String? {
-        ax.string(field, kAXRoleAttribute) == "AXSecureTextField" || ax.string(field, kAXSubroleAttribute) == "AXSecureTextField" ? nil : ax.string(field, kAXValueAttribute)
+    /// What has the keyboard now. The text of a password field is not read.
+    private func keyboard(_ act: RunningAct, text: Bool = true) -> Keyboard {
+        guard let el = look(act).element else { return Keyboard() }
+        let k = ax.kind(el)
+        return Keyboard(field: el, role: k?.role, text: text && k?.secure == false ? ax.string(el, kAXValueAttribute) : nil)
+    }
+
+    private nonisolated static let oneLine: Set<String> = ["AXTextField", "AXSearchField", "AXComboBox"]
+
+    /// Before Tab or Return with more text behind it: waits up to 500 ms until the app shows what was typed so far, so
+    /// that the key is the only thing on its way, and returns what has the keyboard then. Throws when the app stays
+    /// behind. `start`: what had the keyboard before `typed`. `typed` nil: not known.
+    private func caughtUp(_ typed: String?, _ start: Keyboard, _ act: RunningAct) async throws -> Keyboard {
+        var found = Keyboard(), since = clock(), asked = false
+        let begin = clock()
+        let done = try await until(500, every: 10, act) {
+            let f = look(act)
+            guard let el = f.element else {
+                (found, since) = (Keyboard(), clock())
+                // An app that never says it.
+                return f.isNobody && !act.saw
+            }
+            guard let k = ax.kind(el) else { return false }
+            let now = Keyboard(field: el, role: k.role, text: k.secure ? nil : ax.string(el, kAXValueAttribute))
+            if found.field.map({ !CFEqual($0, el) }) ?? true || found.text != now.text { since = clock() }
+            found = now
+            // It has no text to compare with. Or it stopped answering: then it does not say what it is either.
+            guard let text = now.text else { return ax.kind(el) != nil }
+            let moved = start.field.map { !CFEqual($0, el) } ?? true
+            if !moved, let typed, typed.isEmpty || Hands.times(typed, in: text) > Hands.times(typed, in: start.text ?? "") { return true }
+            // The app wrote it in its own way, had the same text before, or went to the next field by itself.
+            let other = moved || typed.map { text != start.text || Hands.times($0, in: text) > 0 } ?? true
+            if other, clock() - since >= 200 { return true }
+            // An editor that never shows its text.
+            if !asked, clock() - begin >= 150 {
+                asked = true
+                return noPassword(around: el, page: true, act)
+            }
+            return false
+        }
+        guard done else { throw act.stuck }
+        return found
     }
 
     /// After Tab or Return, before more text: the next field may be one for a password. Waits up to 500 ms until another
-    /// field has the keyboard, or `old` took the key as a character, and throws when neither happens. `typed`: what
-    /// `old` was sent just before the key. An app that never says what has the keyboard gets all of the wait.
-    private func nextField(_ old: Keyboard, _ typed: String, _ act: RunningAct) async throws {
-        var last: AXUIElement?
-        for _ in 0..<50 {
-            await pause(10)
-            if act.stopped { throw HErr("interrupted") }
-            guard let field = old.field else { continue }
-            let now = ax.focused(frontPid())
-            if let now, !CFEqual(now, field), let last, CFEqual(last, now) { return }
+    /// field has the keyboard, or `old` shows that it took the key and kept the keyboard, and throws when neither
+    /// happens. `typed`: what `old` was sent before the key.
+    private func nextField(_ old: Keyboard, _ typed: String?, tab: Bool, _ act: RunningAct) async throws {
+        var last: AXUIElement?, was = old.text, took = false, silent = false, asked = false
+        let begin = clock()
+        let done = try await until(500, every: 10, later: true, act) {
+            let f = look(act), before = last
+            guard let now = f.element, let k = ax.kind(now) else {
+                if !f.isNobody { silent = true }
+                (last, took) = (nil, false)
+                return false
+            }
+            if k.secure { throw act.error("secure", old: "secure field") }
             last = now
-            if let now, CFEqual(now, field), let was = old.text, let text = writing(field), Hands.took(text, was, typed) { return }
+            if let field = old.field, !CFEqual(field, now) {
+                took = false
+                // A page that is still loading has the keyboard itself, until one of its fields takes it.
+                return k.role != "AXWebArea" && before.map { CFEqual($0, now) } ?? false
+            }
+            if old.field != nil, let text = ax.string(now, kAXValueAttribute) {
+                if let was, Hands.took(text, was, typed, lines: !Hands.oneLine.contains(k.role)) {
+                    if took { return true }
+                    took = true
+                } else { (was, took) = (text, false) }
+            }
+            // A Tab stays in its window. Return can bring up something new, but not in a canvas or a grid of an app.
+            let stays = tab || !Hands.oneLine.union(["AXButton", "AXLink", "AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXCheckBox", "AXRadioButton"]).contains(k.role)
+            if !asked, stays, clock() - begin >= (tab ? 150 : 350) {
+                asked = true
+                return noPassword(around: now, page: tab, act)
+            }
+            return false
         }
-        if old.field != nil { throw HErr("changed") }
+        // An app that never says what has the keyboard got all of the wait.
+        if !done, old.field != nil || act.saw || silent { throw act.stuck }
     }
 
-    /// `now` holds one more Tab or line break than `was`, or the spaces an editor puts in for a Tab. `typed` can have
-    /// arrived in between.
-    nonisolated static func took(_ now: String, _ was: String, _ typed: String) -> Bool {
-        func breaks(_ s: String) -> Int { s.lazy.filter { $0 == "\t" || $0.isNewline }.count }
-        func blanks(_ s: String) -> Int { s.lazy.filter(\.isWhitespace).count }
-        return breaks(now) > breaks(was) || blanks(now) > blanks(was) + blanks(typed)
+    /// The window around `el` has no field for a password, so the keyboard cannot go to one there. False also when the
+    /// app does not show all of the window within 150 ms. `page`: a web page may be in it.
+    private func noPassword(around el: AXUIElement, page: Bool, _ act: RunningAct) -> Bool {
+        let end = min(clock() + 150, act.end)
+        var top = el, role = ax.kind(el)?.role
+        while role != "AXWindow" {
+            guard role != nil, clock() < end, let up = ax.element(top, kAXParentAttribute) else { return false }
+            (top, role) = (up, clock() < end ? ax.kind(up)?.role : nil)
+        }
+        var todo = [top], met = false
+        while let cur = todo.popLast() {
+            guard clock() < end, let n = ax.node(cur), !n.secure else { return false }
+            // An empty page is one that the app does not show.
+            if n.role == "AXWebArea", !page || n.children.isEmpty { return false }
+            met = met || CFEqual(cur, el)
+            todo += n.children
+        }
+        return met
+    }
+
+    /// Letters and digits only: apps change capitals, blanks and quotes.
+    private nonisolated static func plain(_ s: String) -> String { String(s.lowercased().unicodeScalars.filter(CharacterSet.alphanumerics.contains).map(Character.init)) }
+
+    /// How often `text` shows `typed`.
+    private nonisolated static func times(_ typed: String, in text: String) -> Int {
+        let t = plain(typed)
+        return t.isEmpty ? text.components(separatedBy: typed).count - 1 : plain(text).components(separatedBy: t).count - 1
+    }
+
+    /// `now` shows that the field took a Tab or Return and kept the keyboard: it is empty, it has something else in place
+    /// of what was typed, or, in a field of many `lines`, a Tab, a line break or blanks follow it. Not when `now` can
+    /// come from `was` with only more of `typed` in it, over a selection or not: the key can still be on its way then.
+    nonisolated static func took(_ now: String, _ was: String, _ typed: String?, lines: Bool) -> Bool {
+        guard now != was, let typed else { return false }
+        let n = units(now), w = units(was), t = units(typed)
+        if late(n, w, t) { return false }
+        if n.isEmpty || lines && blanksFollow(n, w, t) { return true }
+        let a = plain(now), b = plain(was), c = plain(typed)
+        return !c.isEmpty && b.contains(c) && !a.contains(c) && !late(Array(a.utf16), Array(b.utf16), Array(c.utf16))
+    }
+
+    /// Apps keep line breaks and blanks in their own way.
+    private nonisolated static func units(_ s: String) -> [UInt16] {
+        s.replacingOccurrences(of: "\r\n", with: "\n").utf16.map { [0x0D, 0x2028, 0x2029].contains($0) ? 0x0A : $0 == 0xA0 ? 0x20 : $0 }
+    }
+
+    /// `now` is `was` with the beginning of `typed` in it, in place of a selection or of a shorter beginning.
+    private nonisolated static func late(_ now: [UInt16], _ was: [UInt16], _ typed: [UInt16]) -> Bool {
+        if now == was { return true }
+        let front = zip(now, was).prefix { $0 == $1 }.count, back = zip(now.reversed(), was.reversed()).prefix { $0 == $1 }.count
+        return (0...front).contains { i in
+            let n = max(1, now.count - i - min(back, was.count - i))
+            return n <= typed.count && i + n <= now.count && now[i..<(i + n)] == typed[..<n]
+        }
+    }
+
+    /// `now` is as `late` says, with blanks behind what was typed.
+    private nonisolated static func blanksFollow(_ now: [UInt16], _ was: [UInt16], _ typed: [UInt16]) -> Bool {
+        func blank(_ u: UInt16) -> Bool { [0x09, 0x0A, 0x20].contains(u) }
+        func cut(_ s: ArraySlice<UInt16>) -> ArraySlice<UInt16> { s.dropLast(s.reversed().prefix(while: blank).count) }
+        let front = zip(now, was).prefix { $0 == $1 }.count, rest = min(now.count, was.count) - front
+        let end = now.count - zip(now.reversed(), was.reversed()).prefix(rest).prefix { $0 == $1 }.count
+        let n = now[front..<end].reversed().prefix(while: blank).count
+        guard n > 0, cut(now[..<end]).reversed().starts(with: cut(typed[...]).reversed()) else { return false }
+        return (1...min(n, 64)).contains { late(Array(now[..<(end - $0)] + now[end...]), was, typed) }
     }
 
     // MARK: pointer
@@ -1047,6 +1307,7 @@ final class Hands {
             // The screen had time to change.
             p = try await point(a, act, labelled: true)
         }
+        if let el = ax.at(p) ?? (try? entry(a))?.el { try await guardPaste(el, act) }
         for n in 1...min(3, max(1, a["count"] as? Int ?? 1)) {
             if n > 1 { await pause(40) }
             try mayGoOn(act, keys: false)
@@ -1066,6 +1327,8 @@ final class Hands {
             // The screen had time to change.
             (to, from) = (try await point(end(a, "to"), act, judged: false), try await point(end(a, "from"), act))
         }
+        // Letting go over an item of an open menu chooses it.
+        if let el = ax.at(to) { try await guardPaste(el, act) }
         try mayGoOn(act, keys: false)
         mouse(.mouseMoved, from)
         mouse(.leftMouseDown, from)

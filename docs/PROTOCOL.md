@@ -140,13 +140,24 @@ and each element `state` (string: `on`, `off`, `mixed`, the chosen text of a pop
 |---|---|---|
 | `undo` | bool, sent only when true | `undo` can take this action back |
 | `after` | object, on failure too | what was in front right after the action. Missing: the app could not tell in time |
-| `typed` | int, on failure only | how many characters were typed before it stopped (Unicode scalar values) |
+| `typed` | int, on failure only | how many characters were typed before it stopped (Unicode scalar values). For `key`: how many keys of the list were pressed |
 
 `after` is `{"pid", "app", "window", "title", "layer", "dialog", "focus", "default"}`: `layer` as in an element, `dialog` the text of the dialog or sheet on top, `default` the label of the default button, and `focus` null or `{"id", "role", "label", "secure", "text"}`, where `id` is null when the task's last look did not list the element and `text` says that text can be typed into it. After Tab, an arrow or Esc the app waits up to 150 ms for another control to have the keyboard. When none has it by then, `focus` is null: where the keyboard is going is not known.
 
-Error codes besides the phrases above: `changed` (the screen is not what `expect` says), `disabled`, `covered`, `off_screen`, `wrong_app`, `alert`, `secure`, `interrupted`, `no_menu`, `cannot_undo`, `needs_ok` and `unknown` (the app did not answer, so it may have worked).
+Error codes besides the phrases above: `changed` (the screen is not what `expect` says, or the app does not show in time where more text would go), `disabled`, `covered`, `off_screen`, `wrong_app`, `alert`, `secure`, `interrupted`, `no_menu`, `cannot_undo`, `needs_ok` and `unknown` (the app did not answer, so it may have worked).
 
-Before each event, and every 16 characters of a text, the app looks again: a click or key of the user or `act_cancel` ends in `interrupted`, another app in front in `wrong_app`, a password field in `secure` (Cmd-V and a Paste menu item count as text). After a Tab, or a Return in a one-line field, more text waits up to 500 ms until another field has the keyboard, or until the field took the key as a character. Otherwise the text ends there with `changed`.
+Before each event, and every 16 characters of a text, the app looks again: a click or key of the user or `act_cancel` ends in `interrupted`, another app in front in `wrong_app`, a password field in `secure`. An app that is busy gets up to 500 ms to say what has the keyboard, and then the text ends with `changed`. For an app that never says it, macOS is asked whether a password field is in use, and then the text ends with `secure`.
+
+Paste counts as text: Cmd-V, `menu`, and a `press`, `click`, `drag` or Return on a Paste item or button. An item is known by its title, its key, its identifier, or the item of the menu bar with the same title.
+
+Tab, and Return in anything but a text area, can move the keyboard. When more text follows in the same action:
+
+1. Before the key the app waits up to 500 ms until the field shows what was typed so far.
+2. After the key it waits up to 500 ms until another field has the keyboard, or the same field shows that it took the key: it is empty, has other text in place of what was typed, or (not in a one-line field) has a Tab, a line break or blanks behind it.
+3. A field that shows neither gets the rest only when all of its window can be read within 150 ms and has no password field. For Return this holds only outside web pages, and not for one-line fields, buttons and links.
+4. For an app that never says what has the keyboard the wait is the full 500 ms, and then macOS is asked as above.
+
+Otherwise the action ends with `changed` and `typed`. Two Tabs in a row in a web page with one editor for all its cells end this way, because an empty cell shows nothing. A `type` or `key` stops the same way 8 s after it began when text is left, before robind gives up on it. Each limit is by the clock, and only a question that the app is answering at that moment can go past it, by up to 250 ms.
 
 An element that shows only in part is used in the middle of the part that shows. `expect` is compared after a greyed-out control woke up. When the connection ends, the app stops the running actions, answers none of them, and forgets the elements and the texts for `undo`.
 

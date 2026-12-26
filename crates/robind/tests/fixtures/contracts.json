@@ -34,6 +34,7 @@
     "provider_models": {"type": "provider_models", "id": 5, "provider": "ollama"},
     "dot_drafted": {"type": "dot_drafted", "ref": "d7", "ok": false, "code": "typing"},
     "speech": {"type": "speech", "lang": "de-DE", "wanted": "de-DE"},
-    "transcript_in": {"type": "transcript", "utterance": 5, "text": "Robin, ja", "final": true, "t_speech_end": 1000.5, "t_heard": 1100.5, "lang": "de-DE"}
+    "transcript_in": {"type": "transcript", "utterance": 5, "text": "Robin, ja", "final": true, "t_speech_end": 1000.5, "t_heard": 1100.5, "lang": "de-DE"},
+    "dot_test": {"type": "dot_test"}
   }
 }

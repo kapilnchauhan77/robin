@@ -5,7 +5,7 @@ import Security
 /// lives in the ChatGPT app, and a link is the only way in. The user presses Return there. Robin never does.
 @MainActor
 final class DotLink {
-    enum Problem: String { case noApp = "no_app", notOpenAI = "not_openai", refused, typing }
+    enum Problem: String, Error { case noApp = "no_app", notOpenAI = "not_openai", refused, typing }
 
     /// What this needs of the Mac. Tests put their own in its place: none of them may open a link or an app.
     struct Mac: Sendable {
@@ -55,13 +55,41 @@ final class DotLink {
         // Opened before, by this app or the one before it. Whether the text arrived then, nobody knows, and robind says
         // so when no answer comes.
         guard !opened.contains(d.ref) else { return log("dot \(d.ref) not opened again") }
-        guard let link = Self.link(d.text) else { return answer(d.ref, .refused) }
-        guard let app = mac.app() else { return answer(d.ref, .noApp) }
-        guard await mac.genuine(app) else { return answer(d.ref, .notOpenAI) }
+        switch await ready(d.text) {
+        case .failure(let p): return answer(d.ref, p)
+        case .success(let (link, app)):
+            guard !opened.contains(d.ref), remember(d.ref) else { return answer(d.ref, .refused) }
+            answer(d.ref, await mac.open(link, app) ? nil : .refused)
+        }
+    }
+
+    /// The checks before any link opens: a link that holds the whole text, the ChatGPT app, OpenAI's signature, and no key
+    /// pressed in the last second.
+    private func ready(_ text: String) async -> Result<(link: URL, app: URL), Problem> {
+        guard let link = Self.link(text) else { return .failure(.refused) }
+        guard let app = mac.app() else { return .failure(.noApp) }
+        guard await mac.genuine(app) else { return .failure(.notOpenAI) }
         // Last, as the check of the signature takes a moment.
-        guard mac.sinceKey() >= Self.quiet else { return answer(d.ref, .typing) }
-        guard !opened.contains(d.ref), remember(d.ref) else { return answer(d.ref, .refused) }
-        answer(d.ref, await mac.open(link, app) ? nil : .refused)
+        guard mac.sinceKey() >= Self.quiet else { return .failure(.typing) }
+        return .success((link, app))
+    }
+
+    /// The references of "Try it" in the settings window that opened a link. Only in memory: robind knows none of them, so
+    /// nothing is answered to it and a new start of the app can open nothing again.
+    private var tried: Set<String> = []
+
+    /// "Try it": the user clicked, and `text` is the fixed hello. The same checks as a draft of robind, and one link for one
+    /// `ref`. nil: macOS opened the link, nothing more.
+    func tryOpen(_ text: String, ref: String) async -> Problem? {
+        guard !text.isEmpty, !tried.contains(ref) else { return .refused }
+        switch await ready(text) {
+        case .failure(let p): log("dot try \(p.rawValue)"); return p
+        case .success(let (link, app)):
+            guard tried.insert(ref).inserted else { return .refused }
+            let ok = await mac.open(link, app)
+            log("dot try \(ok ? "opened" : "refused")")
+            return ok ? nil : .refused
+        }
     }
 
     /// No text: the user wants to look at ChatGPT. The same app as for a link, or none.

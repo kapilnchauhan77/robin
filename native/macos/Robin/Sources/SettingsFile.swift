@@ -40,6 +40,15 @@ enum SettingsFile {
         return try save(json, to: url)
     }
 
+    /// Changes several keys of the file as it is now in one write, and takes `names` out. Every other key stays, the ones
+    /// this app does not know too. Either all of it is on the disk or none. Returns the new `rev`.
+    static func setKeys(_ values: [String: Any], remove names: [String] = [], at url: URL) throws -> String {
+        var json = try read(url).json
+        for name in names { json[name] = nil }
+        for (k, v) in values { json[k] = v }
+        return try save(json, to: url)
+    }
+
     /// Changes one provider of `providers` as the file is now and keeps the others, and every other key. `set` and
     /// `remove` are fields of that one entry: a field of it that is in neither stays. A `providers` that is not an object
     /// is left alone (`notProviders`): what the user has there is not dropped. Returns the new `rev`.

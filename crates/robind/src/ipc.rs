@@ -288,6 +288,9 @@ pub enum Incoming {
         #[serde(default)]
         code: Option<String>,
     },
+    /// "Send a test email" in the settings window, after the user's click. With the email channel set up robind shows the
+    /// card of an email to the dot, which waits for its own click. Otherwise nothing leaves and a card says so.
+    DotTest,
     #[serde(other)]
     Unknown,
 }
@@ -1002,6 +1005,7 @@ mod tests {
         assert_eq!(read("speech"), Incoming::Speech { lang: "de-DE".into(), wanted: "de-DE".into() });
         let Incoming::Transcript(t) = read("transcript_in") else { panic!() };
         assert_eq!((t.utterance, t.text.as_str(), t.is_final, t.lang.as_deref()), (5, "Robin, ja", true, Some("de-DE")));
+        assert_eq!(read("dot_test"), Incoming::DotTest);
         assert!(sent.is_empty(), "not read: {:?}", sent.keys());
     }
 

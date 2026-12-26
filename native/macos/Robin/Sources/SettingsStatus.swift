@@ -10,6 +10,8 @@ struct StatusTab: View {
         hearing
         permissions
         ai
+        ProvidersGroup(model: model)
+        DotGroup(model: model, setup: model.statusSetup)
         working
         connectors
         phrases
@@ -110,7 +112,10 @@ struct StatusTab: View {
 
     private var ai: some View {
         SettingsGroup(title: "AI that answers", foot: aiFoot) {
-            ForEach(AIName.allCases, id: \.self) { a in aiRow(a) }
+            ForEach(AIName.allCases, id: \.self) { a in
+                aiRow(a)
+                ProgramRow(model: model, setup: model.statusSetup, ai: a)
+            }
         }
     }
 

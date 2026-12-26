@@ -1,6 +1,6 @@
 import SwiftUI
 
-// The "Providers" group of General and the sheet of one provider. The rows follow the AI rows of Status (name, state,
+// The "Providers" group of Status, after the AI rows, and the sheet of one provider. The rows follow the AI rows of Status (name, state,
 // one button, `SettingsStatus.swift` aiRow) and the sheet follows `SheetView`: a title, a sentence, fields, and buttons at
 // the foot, with Esc for the way out. What a click does is in `ProviderSetup`.
 

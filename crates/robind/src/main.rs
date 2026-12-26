@@ -3930,6 +3930,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 let r = b.dot.on_drafted(now, &reference, ok, code.as_deref());
                                 b.dot_outs(r)
                             }
+                            Incoming::DotTest => {
+                                let r = b.dot.on_hook(now, dot::Hook::Test);
+                                b.dot_outs(r)
+                            }
                             // Region "words".
                             Incoming::Listen { on } => {
                                 eprintln!("robind: listen {on}");

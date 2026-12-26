@@ -288,7 +288,9 @@ fn title_risky(window: &str) -> bool {
 /// be permanently deleted").
 pub fn asks(text: &str) -> bool {
     let n = risk_text(text).replace("in order to", " ");
-    words_risky(&n) || noun_or_verb(&n) || ends(text, true) || inflected(&n).is_some() || ["cannot be undone", "cant be undone", "can not be undone", "permanently", "signed out", "logged out"].iter().chain(LOST).any(|p| n.contains(p)) || foreign_risky(text, true)
+    // A sequence ends with "run in order". Only the final noun is about sequence. Keep every other warning.
+    let words = n.strip_suffix(" in order").filter(|s| matches!(s.rsplit_once(' '), Some((_, "run" | "runs")))).unwrap_or(&n);
+    words_risky(words) || noun_or_verb(&n) || ends(text, true) || inflected(&n).is_some() || ["cannot be undone", "cant be undone", "can not be undone", "permanently", "signed out", "logged out"].iter().chain(LOST).any(|p| n.contains(p)) || foreign_risky(text, true)
 }
 
 /// A question ends the title of a dialog, not the title of a page ("Buy a house? - Google Search").
@@ -875,6 +877,24 @@ mod tests {
         assert_eq!(judge(&Check::Press { target: Some(dialog), window: "acme/site - Google Chrome" }), ASK);
         // the model cannot talk its way past: a click with no known element asks in any window
         assert_eq!(judge(&Check::Press { target: None, window: "Untitled" }), Verdict::Ask(Why::Consequential));
+    }
+
+    #[test]
+    fn continue_distinguishes_execution_order_from_placing_an_order() {
+        let press = |near| judge(&Check::Press { target: Some(Target { role: "AXButton", label: "Continue", near, ..Default::default() }), window: "What's New in Mail" });
+        for notice in ["Rules run in order", "Each step runs in order."] {
+            assert_eq!(press(notice), Verdict::Allow, "{notice}");
+            assert_eq!(weight(notice), 0);
+        }
+        for warning in [
+            "Place your order", "Check in order #42", "Send the order?", "Your order will run in order",
+            "Pay now. Steps run in order", "Files will be deleted. Jobs run in order",
+            "Confirm transfer. Checks run in order", "Send the email. Jobs run in order",
+            "Rules run in order. Delete the original?", "Dateien löschen? Jobs run in order",
+        ] {
+            assert_eq!(press(warning), ASK, "{warning}");
+            assert!(weight(warning) > 0, "{warning}");
+        }
     }
 
     #[test]

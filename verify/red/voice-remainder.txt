@@ -1,0 +1,206 @@
+# made by 100x verify mutate
+# command: ./scripts/test-app.sh
+# defect: native/macos/Robin/Sources/Voice.swift:85 edit: Speak a later part of a dismissed answer.
+# exit: 1
+# digest: f1d8105cb0532851
+FAIL  voice-remainder. a planted defect made the check fail at native/macos/Robin/Sources/Voice.swift:85: edit: Speak a later part of a dismissed answer. (exit 1)
+2026-12-26 20:50:13.190 [robin] transcript u=1 words=4 final=false
+2026-12-26 20:50:13.190 [robin] transcript u=1 words=3 final=true
+2026-12-26 20:50:13.926 [robin] transcript u=2 words=5 final=true
+2026-12-26 20:50:16.107 [robin] connected
+2026-12-26 20:50:16.116 [robin] transcript u=1 words=3 final=false
+2026-12-26 20:50:16.534 [robin] transcript u=1 words=4 final=false
+2026-12-26 20:50:16.836 [robin] transcript u=1 words=4 final=true
+2026-12-26 20:50:19.751 [robin] connected
+2026-12-26 20:50:19.759 [robin] transcript u=1 words=4 final=false
+2026-12-26 20:50:20.705 [robin] transcript u=1 words=4 final=false
+2026-12-26 20:50:20.810 [robin] transcript u=1 words=4 final=true
+2026-12-26 20:50:23.327 [robin] transcript u=1 words=8 final=false
+2026-12-26 20:50:23.327 [robin] dropped 1 message(s): daemon not reachable
+2026-12-26 20:50:24.055 [robin] transcript u=1 words=8 final=false
+2026-12-26 20:50:24.055 [robin] dropped 1 message(s): daemon not reachable
+2026-12-26 20:50:25.197 [robin] transcript u=1 words=8 final=true
+2026-12-26 20:50:25.584 [robin] transcript u=1 words=3 final=false
+2026-12-26 20:50:25.584 [robin] dropped 1 message(s): daemon not reachable
+2026-12-26 20:50:26.013 [robin] transcript u=1 words=3 final=false
+2026-12-26 20:50:26.013 [robin] dropped 1 message(s): daemon not reachable
+2026-12-26 20:50:26.741 [robin] transcript u=1 words=8 final=true
+2026-12-26 20:50:26.756 [robin] transcript u=1 words=5 final=false
+2026-12-26 20:50:26.756 [robin] dropped 1 message(s): daemon not reachable
+2026-12-26 20:50:27.155 [robin] transcript u=1 words=3 final=true
+2026-12-26 20:50:27.877 [robin] transcript u=1 words=3 final=true
+2026-12-26 20:50:28.090 [robin] transcript u=1 words=5 final=false
+2026-12-26 20:50:28.090 [robin] dropped 1 message(s): daemon not reachable
+2026-12-26 20:50:29.254 [robin] transcript u=1 words=5 final=true
+2026-12-26 20:50:30.123 [robin] transcript u=1 words=8 final=false
+2026-12-26 20:50:30.123 [robin] dropped 1 message(s): daemon not reachable
+2026-12-26 20:50:31.265 [robin] transcript u=1 words=5 final=true
+2026-12-26 20:50:31.937 [robin] transcript u=1 words=8 final=false
+2026-12-26 20:50:31.937 [robin] dropped 1 message(s): daemon not reachable
+2026-12-26 20:50:33.499 [robin] transcript u=1 words=8 final=false
+2026-12-26 20:50:33.499 [robin] dropped 1 message(s): daemon not reachable
+2026-12-26 20:50:34.244 [robin] connected
+2026-12-26 20:50:34.266 [robin] speak an.l1 chars=3
+2026-12-26 20:50:34.575 [robin] speak an.l1 closed
+2026-12-26 20:50:34.575 [robin] speak an.l2 dropped (closed by the user)
+2026-12-26 20:50:34.575 [robin] speak an.l3 chars=5
+2026-12-26 20:50:34.677 [robin] transcript u=1 words=8 final=true
+2026-12-26 20:50:34.756 [robin] speak an.l4 chars=4
+2026-12-26 20:50:34.875 [robin] speak an.l4 closed
+2026-12-26 20:50:34.898 [robin] speak an.l5 chars=4
+2026-12-26 20:50:35.011 [robin] speak jb.l5 chars=11
+2026-12-26 20:50:35.142 [robin] speak an.l5 closed
+2026-12-26 20:50:35.142 [robin] speak jb.l5 closed
+2026-12-26 20:50:35.142 [robin] speak jb.l6 dropped (closed by the user)
+2026-12-26 20:50:35.142 [robin] speak an.l7 chars=5
+2026-12-26 20:50:35.286 [robin] speak an.l8 chars=22
+2026-12-26 20:50:35.405 [robin] speak an.l8.2 chars=16
+2026-12-26 20:50:35.456 [robin] transcript u=1 words=8 final=true
+2026-12-26 20:50:35.515 [robin] speak an.l8 closed
+2026-12-26 20:50:35.517 [robin] speak an.l8.2 closed
+2026-12-26 20:50:35.517 [robin] speak an.l8.3 chars=19
+2026-12-26 20:50:35.629 [robin] speak an.l9 chars=4
+2026-12-26 20:50:41.640 [robin] speak_stop 2
+2026-12-26 20:50:41.640 [robin] speak an.l1 chars=3
+2026-12-26 20:50:41.839 [robin] connected
+2026-12-26 20:50:41.839 [robin] speak an.l1 chars=3
+2026-12-26 20:50:42.254 [robin] speak an.l2 chars=3
+2026-12-26 20:50:42.374 [robin] speak an.l3 chars=5
+2026-12-26 20:50:42.689 [robin] speak an.l4 chars=4
+2026-12-26 20:50:43.035 [robin] speak an.l1 closed
+2026-12-26 20:50:43.060 [robin] speak an.l3 closed
+2026-12-26 20:50:43.108 [robin] connected
+2026-12-26 20:50:43.868 [robin] speak an.l1 chars=3
+2026-12-26 20:50:44.855 [robin] connected
+2026-12-26 20:50:44.868 [robin] dropped 1 message(s): daemon not reachable
+2026-12-26 20:50:44.871 [robin] dropped 100 message(s): daemon not reachable
+2026-12-26 20:50:44.913 [robin] connected
+2026-12-26 20:50:44.937 [robin] disconnected
+2026-12-26 20:50:44.937 [robin] connected
+2026-12-26 20:50:45.046 [robin] disconnected
+2026-12-26 20:50:45.046 [robin] connected
+2026-12-26 20:50:45.094 [robin] disconnected
+2026-12-26 20:50:45.094 [robin] connected
+2026-12-26 20:50:45.141 [robin] disconnected
+2026-12-26 20:50:45.141 [robin] connected
+2026-12-26 20:50:45.166 [robin] disconnected
+2026-12-26 20:50:45.166 [robin] connected
+2026-12-26 20:50:45.243 [robin] disconnected
+2026-12-26 20:50:45.243 [robin] connected
+2026-12-26 20:50:45.248 [robin] connected
+2026-12-26 20:50:45.248 [robin] notifications sent=2
+ok    speech over a steady sound ends when the speech ends
+ok    a long talk does not make softer words count as quiet
+ok    new words within 1.5 s keep the utterance open
+ok    a final with nothing after it closes the utterance
+ok    a final over music with a beat closes the utterance (20 of 20)
+ok    words from before a pause are gone after it
+ok    a final from kept audio ends nothing and carries no speech end
+ok    nor does the next one, just after the queue is empty
+ok    then the whole order is sent
+ok    with the time the speaker stopped
+ok    which no earlier message had
+ok    a final from kept audio closes the utterance once the queue is empty
+ok    no order is sent as final while audio is queued
+ok    an order, the same again and later talk are three utterances
+ok    each with the time it was said
+ok    two orders in one result are two utterances
+ok    an unsure time inside a result does not cut an order
+ok    a lone name keeps the order after it, and a short pause cuts nothing
+ok    a question mark alone stays with its question, and the order after it is a second utterance
+ok    a question mark that comes twice stays with its question, and the order after it is a second utterance
+ok    a question mark that never becomes final stays with its question, and the order after it is a second utterance
+ok    a question mark before the next order stays with its question, and the order after it is a second utterance
+ok    a question mark after its question in one result stays with its question, and the order after it is a second utterance
+ok    a full stop that comes after its utterance is not another one (["Robin", "Robin"])
+ok    the last 15 s of kept audio, then the live audio (151 pieces)
+ok    Robin's own voice is silence in the kept audio ([900, 0, 0, 900, 900])
+ok    after the limit an order is answered as usual
+ok    without a recogniser half an order is not sent ([Optional("Robin open Mail")])
+ok    the next recogniser hears the open sentence again, and nothing of the one before it ([19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50])
+ok    and the order is sent once and whole ([Optional("Robin open Mail"), Optional("Robin open Google Chrome")])
+ok    under the number it had, so robind cannot run it twice
+ok    an order that can still be heard whole is waited for
+ok    of an order that is too old the rest is not heard either (16)
+ok    the user is told once (1)
+ok    and no part of it is sent as an order
+ok    nor is one that the next recogniser did not hear passed over (2)
+ok    the order is sent before the recogniser fails ([Optional("Robin open Mail")])
+ok    the next recogniser does not hear it, so it does not run twice ([19, 20])
+ok    the third recogniser hears the whole order too ([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25])
+ok    the open order is heard again, and the user is not asked to repeat it (told 0, 25 pieces)
+ok    an order long after other talk is heard again (told 0, 150 pieces)
+ok    an order after long quiet is heard again (told 0, 149 pieces)
+ok    the talk before an order is not taken for it ([Optional("Yes, sure"), Optional("Robin, open Mail")], told 0)
+ok    an order heard again without the name: sent [Optional("")], told 1
+ok    an order heard again without the name, after other talk: sent [Optional("Yes, sure"), Optional("")], told 1
+ok    an order heard again not at all, after other talk: sent [Optional("Yes, sure"), Optional("")], told 1
+ok    an order heard again whole, after other talk: sent [Optional("Yes, sure"), Optional("Robin, open Mail")], told 0
+ok    an order that ran already is not asked for again (told 0)
+ok    an order right after the resume is sent whole, and nothing from before the pause
+ok    all its audio reached the recogniser
+ok    a final 20 ms after the finalise returned gives one final and no second utterance
+ok    a final 500 ms after the finalise returned gives one final and no second utterance
+ok    without any final the order is still sent
+ok    an order is sent when it is complete, though the speaker goes on (0 ms)
+ok    but the last word said before the finalise is waited for
+ok    and so is the question mark
+ok    a task is sent after 700 ms without a setting (703 ms)
+ok    and after the setting when there is one (1503 ms)
+ok    an exact open is not slowed by it (404 ms)
+ok    a quit waits 700 ms at the shortest setting (719 ms)
+ok    'and' at the end gives 600 ms more (1312 ms)
+ok    never more than 2 s (2008 ms)
+ok    no pause ends a sentence while the talk key is down
+ok    letting go ends it at once (1537 ms)
+ok    and with the key up the pause is back (720 ms)
+ok    an answer is said
+ok    Esc while it is said stops it
+ok    Esc before its speech came keeps it unsaid, and the next answer is said
+ok    robind hears once of each
+ok    robind hears that it was not said
+ok    Esc just before its first sound stops it too
+ok    an answer that starts a job is said
+ok    Esc on an answer keeps the news of its job unsaid, waiting or still to come
+ok    robind hears that the news was not said
+FAIL  the next answer follows Seven without any part of Eight
+FAIL  robind hears that the rest was not said
+ok    a new robind's first answer is said
+ok    the first is said
+ok    Esc on the older answer goes on with the newer one
+ok    Esc on a waiting answer does not cut the one being said
+ok    nor is it said later
+ok    Esc on an answer that was said stops nothing
+ok    robind hears what was said
+ok    a sample is said
+ok    the newest sample is said at once
+ok    and the answer after it
+ok    a sample does not cut off an answer
+ok    it comes after it
+ok    the user is told that an order was not heard, once
+ok    and not a second time as a restart
+ok    robind has it
+ok    robind sent nothing: the order is lost
+ok    robind has it
+ok    the app has the answer
+ok    robind sent only its settings: the order is lost
+ok    robind has it
+ok    the app has the answer
+ok    robind sent only a glance at the window: the order is lost
+ok    robind has it
+ok    the app has the answer
+ok    robind sent its state: the order is not lost
+ok    robind has it
+ok    robind sent nothing, and it was not for Robin: the order is not lost
+ok    robind has the first words
+ok    and acts on them
+ok    then it gets the rest
+ok    an order that ran before its last message is not lost
+ok    robind was not there yet
+ok    a banner read before robind was there reaches it later, once
+ok    VoiceOver finds the button and its name
+ok    and can press it
+ok    a banner that stays on screen is new once
+ok    the same banner 11 minutes after it went is new
+ok    banners with the same text are reported again after 10 minutes (12)
+2 failed

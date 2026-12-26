@@ -374,6 +374,7 @@ ts	id	event	commit	hash	note	result
 2026-12-26T11:53:05Z	provider-sheet	mutate	8be33f2	917de4f338545da6	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/provider-sheet.txt	killed 4 of 4
 2026-12-26T11:56:19Z	mail-dispatch	amend	5cd7f57	7c746da5798ecbf6	was {"property":"Only a Dot task can ask Mail to send its message. A stopped task does nothing, a missing response leaves the send uncertain, and the reference cannot be sent again.","covers":"native/macos/Robin/Sources/Skills.swift,native/macos/Robin/Sources/Hands.swift","command":"./scripts/test-swift.sh","level":"sampled"} evidence: The second Swift compilation reached its 600 s limit. DotTests drives the complete simulated Mail handoff, including Hands and the script adapter.	unchecked
 2026-12-26T12:00:08Z	provider-destination	run	8be33f2	3dfa054f65215736	exit 0, 375.2 s	holds
+2026-12-26T12:00:47Z	voice-remainder	add	11b3ff7	3628ae141eb718df	Closing an answer drops the queued and later parts of its speech, reports them as stopped and lets the next answer play. A new daemon can reuse the answer id.	unchecked
 2026-12-26T12:08:00Z	acts-where-judged	mutate	7adde94	b8711c27d2eb4433	killed 7, survived 0, invalid 0. 7 planted. Report in verify/mutation/acts-where-judged.txt	killed 7 of 7
 2026-12-26T12:08:34Z	line-tasks	sync	7adde94	09461166299f16df	Inspected line parsing, task stops, source labels and the screen list. A failed stream drains no queued actions and an action already in flight keeps its result. The ten changed-line faults failed the tests.	holds
 2026-12-26T12:08:38Z	input-routes	sync	7adde94	3e24f3bb86383b5e	Read the routing and interruption changes. Room talk, quoted words, typed submissions and corrections stay distinct through the join window. Seven planted route faults failed the tests.	holds
@@ -383,6 +384,8 @@ ts	id	event	commit	hash	note	result
 2026-12-26T12:32:17Z	instant-window	add	16437d6	78877c9bff9c776a	Tab shortcuts and scrolling check the original window. The app needs Accessibility but no screenshot, even over a canvas. No model request is made.	unchecked
 2026-12-26T14:19:34Z	mail-dispatch	run	5cd7f57	7c746da5798ecbf6	exit 0, 133.4 s	holds
 2026-12-26T14:35:06Z	mail-dispatch	mutate	5cd7f57	7c746da5798ecbf6	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/mail-dispatch.txt	killed 3 of 3
+2026-12-26T15:00:09Z	voice-remainder	run	11b3ff7	3628ae141eb718df	exit 0, 547.6 s	holds
+2026-12-26T15:25:49Z	voice-remainder	mutate	11b3ff7	3628ae141eb718df	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/voice-remainder.txt	killed 2 of 2
 2026-12-26T15:32:46Z	task-picture	run	1511d4c	8d149f5e18944380	exit 0, 179.1 s	holds
 2026-12-26T15:36:05Z	instant-window	run	16437d6	78877c9bff9c776a	exit 0, 132 s	holds
 2026-12-26T15:39:15Z	task-picture	mutate	1511d4c	8d149f5e18944380	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/task-picture.txt	killed 4 of 4

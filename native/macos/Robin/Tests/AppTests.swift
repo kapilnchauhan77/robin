@@ -796,7 +796,10 @@ struct AppTests {
         v.close(answer: "l8")
         v.speak(id: "an.l8.3", text: "Eight, later still.")
         v.speak(id: "an.l9", text: "Nine")
-        await soon("Esc on an answer also drops what follows its first sentence, waiting or still to come") { synth.saying == "Nine" || w.spoke.contains("an.l8.3 false") }
+        synth.finish()
+        await soon("the next answer follows Seven without any part of Eight") {
+            synth.saying == "Nine" && w.spoke.contains("an.l8.3 false")
+        }
         check(w.spoke.contains("an.l8.2 false") && w.spoke.contains("an.l8.3 false"), "robind hears that the rest was not said")
         v.newDaemon()
         v.speak(id: "an.l1", text: "New")

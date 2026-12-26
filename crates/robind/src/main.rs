@@ -87,39 +87,21 @@ fn now_ms() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
 }
 
-/// A task's conversation between two batches of lines.
-struct Kept {
-    session: Session,
-    tier: Tier,
-    opened: std::time::Instant,
-    turns: u32,
-}
-
-impl Kept {
-    /// Whether it can take the next batch: the same tier, alive, and not grown too long or too old (K1).
-    fn fits(&self, tier: Tier) -> bool {
-        self.tier == tier
-            && self.session.alive()
-            && self.turns < 20
-            && self.opened.elapsed() < Duration::from_secs(15 * 60)
-            && self.session.tokens().is_none_or(|t| t.input < 50_000)
-    }
-}
-
 /// Lines mode takes its limits from the settings: the steps, the picture rule and what the user's own use does.
 fn hands_settings(hands: &mut Hands, s: &Settings) {
     hands.set_max_steps(s.max_steps.value);
     hands.set_take_over(s.take_over.value);
     hands.set_screenshots(s.screenshots.value);
     hands.set_picture_width(s.screenshot_width.value);
+    // T1 to T4 change the model only when it is Automatic.
+    hands.set_automatic(s.model_hands.value.is_none());
 }
 
-/// A message without its pictures, for a model that cannot see them.
-fn without_images(content: serde_json::Value) -> serde_json::Value {
-    match content {
-        serde_json::Value::Array(parts) => serde_json::Value::Array(parts.into_iter().filter(|p| p["type"] != "image").collect()),
-        other => other,
-    }
+/// How a model turn in flight is stopped when nobody waits for its answer any more. A turn of lines mode is cancelled: it
+/// interrupts its conversation and keeps it (K6). Any other is aborted with its conversation.
+enum JobStop {
+    Abort(tokio::task::AbortHandle),
+    Cancel(robind::hands::worker::Cancel),
 }
 
 enum Ev {
@@ -353,9 +335,9 @@ struct Brains {
     monitor: Monitor,
     monitor_jobs: Vec<(u64, tokio::task::AbortHandle)>,
     /// Hands and Look model turns in flight (id, attempt), to abort when nobody waits for the answer any more.
-    model_jobs: Vec<(String, u32, tokio::task::AbortHandle)>,
+    model_jobs: Vec<(String, u32, JobStop)>,
     /// Lines mode: the conversation of each task between its batches. A turn that was dropped does not come back (K6).
-    kept: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, Kept>>>,
+    kept: robind::hands::worker::Keep,
     /// P5 notification summary (its card on screen and its decision job, to end both when it is turned off), and the
     /// engine that decides priorities.
     notify: Notify,
@@ -2154,7 +2136,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let strong_model = first_model(&chains.strong);
     // Warmed on the first wake word, like Look's.
     let hands_brain = ais.brain(chains.strong.clone());
-    let fast = Pool::with_options(ais.brain(chains.hands.clone()), &first_model(&chains.hands), hands::system(Format::from_env()), 1, now_ms(), "low", hands::WARM);
+    let fast = Pool::with_options(ais.brain(chains.hands.clone()), &first_model(&chains.hands), hands::system(Format::from_env()), hands::spares(Format::from_env()), now_ms(), "low", hands::WARM);
     let mut hands = Hands::new(AppIndex::scan(default_roots()));
     hands.set_format(Format::from_env());
     hands_settings(&mut hands, &applied);
@@ -2181,6 +2163,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let rules_live = rules::watch_rules(&rules::default_rules_path());
     let me_live = rules::watch_me(&rules::default_me_path());
     hands.watch(rules_live.clone());
+    hands.watch_app_notes(robind::app_notes::watch(&robind::app_notes::default_path()));
     let etx = ev_tx.clone();
     let mut background = vec![
         rules_live.spawn_poller(rules::POLL_EVERY, || {}),
@@ -2435,21 +2418,25 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     fn spawn_jobs(b: &mut Brains, ev_tx: &mpsc::UnboundedSender<Ev>) {
         // Stopped, replaced or answered: end the turn (its conversation goes with it).
         let (hands, look) = (&b.hands, &b.look);
+        let kept = b.kept.clone();
         b.model_jobs.retain(|(id, n, h)| {
             let wanted = hands.wants(id, *n) || look.wants(id, *n);
             if !wanted {
-                h.abort();
+                match h {
+                    JobStop::Abort(h) => h.abort(),
+                    JobStop::Cancel(c) => kept.stop(id, c),
+                }
             }
             wanted
         });
         // Region "hands": the model turns of tasks. A task that is over keeps no conversation.
-        b.kept.borrow_mut().retain(|id, _| b.hands.has_task(id));
+        b.kept.retain_tasks(|id| b.hands.has_task(id));
         for job in b.hands.take_jobs() {
             let once = b.once_pools(&job.id).map(|(fast, strong)| if job.tier == Tier::Strong { strong.clone() } else { fast.clone() });
             let strong = once.is_none() && (b.hands.near_strong() || job.tier == Tier::Strong);
             if strong && b.strong.is_none() {
                 eprintln!("robind: hands strong model {} starting", b.strong_model);
-                b.strong = Some(Pool::with_options(b.hands_brain.clone(), &b.strong_model, hands::system(b.hands.format()), 1, now_ms(), "medium", hands::WARM));
+                b.strong = Some(Pool::with_options(b.hands_brain.clone(), &b.strong_model, hands::system(b.hands.format()), hands::spares(b.hands.format()), now_ms(), "medium", hands::WARM));
             }
             let pool = match (once, job.tier, &b.strong) {
                 (Some(p), ..) => p,
@@ -2465,44 +2452,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let tx = ev_tx.clone();
             let key = (job.id.clone(), job.attempt);
             if b.hands.format() == Format::Lines {
-                // The lines the model writes run while it still writes: each complete line goes to Hands as an event.
-                let kept = b.kept.clone();
-                let h = tokio::task::spawn_local(async move {
+                // The lines the model writes run while it still writes: each complete line goes to Hands as an event. A turn
+                // that nobody waits for any more is cancelled, not aborted: see `hands::worker`.
+                let keep = b.kept.clone();
+                let cancel = robind::hands::worker::Cancel::new();
+                let stop = cancel.clone();
+                tokio::task::spawn_local(async move {
                     let (id, n) = (job.id.clone(), job.attempt);
-                    let mut feed = lang::Feed::new();
-                    let res = async {
-                        // The conversation of the task goes on when it can. Else a new one hears all of it again.
-                        let held = kept.borrow_mut().remove(&id).filter(|k| k.fits(job.tier));
-                        let (mut s, turns, opened, content) = match held {
-                            Some(k) => (k.session, k.turns, k.opened, job.content),
-                            None => (pool.take(now_ms()).await?, 0, std::time::Instant::now(), job.fresh.unwrap_or(job.content)),
-                        };
-                        let content = if s.sees_images() { content } else { without_images(content) };
-                        let turn = s.turn(content, |e| {
-                            if let TurnEv::Text(t) = e {
-                                for l in feed.push(t) {
-                                    let _ = tx.send(Ev::HandsLine(id.clone(), n, l));
-                                }
-                            }
-                        });
-                        tokio::time::timeout(Duration::from_secs_f64(hands::MODEL_WAIT_MS / 1000.0), turn).await.map_err(|_| "model_timeout".to_string())??;
-                        // The turn ended whole: what is left of the text is the last line.
-                        for l in feed.end(true) {
-                            let _ = tx.send(Ev::HandsLine(id.clone(), n, l));
-                        }
-                        kept.borrow_mut().insert(id.clone(), Kept { session: s, tier: job.tier, opened, turns: turns + 1 });
-                        Ok::<(), String>(())
-                    }
+                    let out = robind::hands::worker::run_turn(&keep, &pool, job, &cancel, now_ms, |l| {
+                        let _ = tx.send(Ev::HandsLine(id.clone(), n, l));
+                    })
                     .await;
-                    if res.is_err() {
-                        // What the model had written before it broke off: a line that is whole counts, the rest does not.
-                        for l in feed.end(false) {
-                            let _ = tx.send(Ev::HandsLine(id.clone(), n, l));
-                        }
+                    // A cancelled turn has nobody waiting for its end: Hands went on with a new attempt.
+                    if let robind::hands::worker::Outcome::Ended(res) = out {
+                        let _ = tx.send(Ev::HandsStreamEnd(id, n, res));
                     }
-                    let _ = tx.send(Ev::HandsStreamEnd(id, n, res));
                 });
-                b.model_jobs.push((key.0, key.1, h.abort_handle()));
+                b.model_jobs.push((key.0, key.1, JobStop::Cancel(stop)));
                 continue;
             }
             let h = tokio::task::spawn_local(async move {
@@ -2517,7 +2483,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .await;
                 let _ = tx.send(Ev::HandsDone(id, n, res));
             });
-            b.model_jobs.push((key.0, key.1, h.abort_handle()));
+            b.model_jobs.push((key.0, key.1, JobStop::Abort(h.abort_handle())));
         }
         // End of region "hands".
         for job in b.look.take_jobs() {
@@ -2553,7 +2519,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .await;
                 let _ = tx.send(Ev::LookDone(id, n, res));
             });
-            b.model_jobs.push((key.0, key.1, h.abort_handle()));
+            b.model_jobs.push((key.0, key.1, JobStop::Abort(h.abort_handle())));
         }
     }
 
@@ -3537,10 +3503,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     Ev::HandsStreamEnd(id, n, res) => {
                         eprintln!("robind: hands {id}.{n} stream {}", if res.is_ok() { "ok" } else { "failed" });
-                        // K6: a turn that nobody waits for any more is not kept. Its model thinks all its lines ran.
-                        if !b.hands.wants(&id, n) {
-                            b.kept.borrow_mut().remove(&id);
-                        }
                         let code = res.as_ref().err().cloned();
                         let outs = b.hands.on_stream_end(now_ms(), &id, n, res);
                         let outs = b.model_failed(now_ms(), code.as_deref(), outs);
@@ -3907,11 +3869,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 outs
                             }
-                            Incoming::ActResult { id, ok, error, t_done: _, data, undo: _, after, typed: _ } => {
+                            Incoming::ActResult { id, ok, error, t_done: _, data, undo, after, typed: _ } => {
                                 eprintln!("robind: act_result {id} ok={ok}");
                                 match act_owner(&id) {
                                     // Region "hands".
-                                    Some(ActOwner::Hands) => b.hands.on_act_done(now, &id, ok, error.as_deref(), data.as_ref(), after.as_deref()),
+                                    Some(ActOwner::Hands) => {
+                                        b.hands.note_undo(&id, ok, undo);
+                                        b.hands.on_act_done(now, &id, ok, error.as_deref(), data.as_ref(), after.as_deref())
+                                    }
                                     // Region "dot": what Mail did for an email to the dot, or found. Never logged.
                                     Some(ActOwner::Dot) => {
                                         let body = serde_json::json!({"error": error, "data": data});

@@ -22,7 +22,8 @@ use std::time::Instant;
 
 mod lines;
 pub(crate) use lines::private_host;
-pub use lines::{system, Format};
+pub use lines::{spares, system, Format};
+pub mod worker;
 
 /// Most actions in one task (waits not counted).
 pub const MAX_ACTIONS: u32 = 15;
@@ -192,7 +193,7 @@ impl Trust {
             !l.is_empty() && format!(" {g} ").contains(&format!(" {l} "))
         };
         match (self, action) {
-            (Trust::User, _) | (_, Action::Focus { .. } | Action::Scroll { .. } | Action::Wait { .. }) => true,
+            (Trust::User, _) | (_, Action::Focus { .. } | Action::Scroll { .. } | Action::Wait { .. } | Action::Move { .. }) => true,
             (Trust::Guide, Action::Press { .. } | Action::Click { .. } | Action::OpenApp { .. }) => named(),
             _ => false,
         }
@@ -437,6 +438,24 @@ pub enum Action {
     Skill { name: String, args: Value },
     Tool { server: String, name: String, args: Value },
     Wait { ms: u64 },
+    /// The pointer goes there and nothing is pressed (lines mode). It never changes an app (I29).
+    Move { el: Option<String>, x: f64, y: f64 },
+    /// Press at one end, move, let go at the other (lines mode).
+    Drag { from: End, to: End },
+    /// A menu item by its path, without opening the menu on the screen (lines mode).
+    Menu { path: Vec<String> },
+    /// Takes back the step `step` of this task, which the app said it can take back (lines mode).
+    Undo { step: u32 },
+    /// The task goes on elsewhere, with the user's own words (lines mode). Nothing is sent to the app.
+    Handoff { to: crate::lang::To },
+}
+
+/// One end of a drag: an element of the list, or a point of the picture.
+#[derive(Debug, Clone, PartialEq)]
+pub struct End {
+    pub el: Option<String>,
+    pub x: f64,
+    pub y: f64,
 }
 
 impl Action {
@@ -454,12 +473,17 @@ impl Action {
             Action::Skill { .. } => "skill",
             Action::Tool { .. } => "tool",
             Action::Wait { .. } => "wait",
+            Action::Move { .. } => "move",
+            Action::Drag { .. } => "drag",
+            Action::Menu { .. } => "menu",
+            Action::Undo { .. } => "undo",
+            Action::Handoff { .. } => "handoff",
         }
     }
     fn el(&self) -> Option<&str> {
         match self {
             Action::Press { el } | Action::SetValue { el, .. } | Action::Focus { el } => Some(el),
-            Action::Click { el, .. } | Action::Scroll { el, .. } => el.as_deref(),
+            Action::Click { el, .. } | Action::Scroll { el, .. } | Action::Move { el, .. } => el.as_deref(),
             _ => None,
         }
     }
@@ -676,6 +700,11 @@ pub struct Job {
     pub content: Value,
     /// Lines mode: the whole first message again, for a conversation that was replaced and has not heard the goal.
     pub fresh: Option<Value>,
+    /// Lines mode: the number of this message in the conversation of the task, and the number of the one it goes on from.
+    /// `content` only holds what came after message `after`, so a kept conversation that did not hear that one cannot
+    /// take it (it is replaced and gets `fresh`). `None`: the first message.
+    pub list: u32,
+    pub after: Option<u32>,
 }
 
 /// A checked action, ready to send.
@@ -873,6 +902,8 @@ struct Task {
     deadline: f64,
     /// When the time limit runs out (moved on by time paused or waiting for an OK).
     budget_end: f64,
+    /// How long a run lasts before the time limit: `MAX_MS`, or in lines mode 8 s for each allowed turn (I14).
+    budget_len: f64,
     steps: Vec<StepRec>,
     actions: u32,
     tier: Tier,
@@ -957,6 +988,9 @@ pub struct Hands {
     /// `rules.md` and `me.md` (P6), as last loaded.
     rules: Arc<Rules>,
     me: Arc<Me>,
+    /// `apps.md`, as last loaded: what the model is told about an app it sees (lines mode).
+    app_notes: Arc<crate::app_notes::AppNotes>,
+    app_live: Option<Arc<Live<crate::app_notes::AppNotes>>>,
     /// The front app as the app last reported it.
     front_app: Option<String>,
     /// A dropped subject for the next task (P6 drag-in).
@@ -1429,12 +1463,42 @@ fn describe(p: &Planned, app: &str) -> (String, String) {
             (format!("Type \u{201C}{}\u{201D} into {into}{inapp}.", cut(text, 60)), "Type it".into())
         }
         Action::OpenUrl { url, .. } => (format!("Open {}.", cut(url, 60)), "Open".into()),
+        Action::Drag { .. } => (format!("Drag {label}{inapp}."), "Drag".into()),
+        Action::Menu { .. } => (format!("Choose {label}{inapp}."), "Choose".into()),
+        Action::Handoff { .. } => (format!("Hand this task over to {label}. What you asked for goes with it."), "Hand over".into()),
         Action::Skill { name, args } => (format!("Run {name}{}.", card_args(p.shown.as_ref().unwrap_or(args))), "Do it".into()),
         Action::Tool { server, name, args } => (format!("Use {} on {}{}.", cut(name, 40), cut(server, 30), card_args(args)), "Do it".into()),
         a => (format!("{}{inapp}.", a.kind()), "Do it".into()),
     };
     // Not "press Return": that answers only a card that has the keyboard.
     (format!("{what} Click \u{201C}{yes}\u{201D} or say \u{201C}yes\u{201D}."), yes)
+}
+
+/// The stronger of two verdicts: a refusal, else a question, else yes.
+fn worse(a: Verdict, b: Verdict) -> Verdict {
+    match (&a, &b) {
+        (Verdict::Refuse(_), _) => a,
+        (_, Verdict::Refuse(_)) => b,
+        (Verdict::Ask(_), _) => a,
+        _ => b,
+    }
+}
+
+/// A place that takes what is dropped on it far from where it was: the Trash, an upload area, an attachment well.
+fn drops_somewhere_else(label: &str) -> bool {
+    let words = plain_words(label);
+    const PLACES: &[&str] = &["trash", "bin", "recycle", "papelera", "corbeille", "papierkorb", "cestino", "lixeira", "upload", "drop", "attach", "attachment", "browse"];
+    words.iter().any(|w| PLACES.contains(&w.as_str()))
+}
+
+/// How a hand-off target is called on a card.
+fn handoff_name(to: crate::lang::To) -> &'static str {
+    match to {
+        crate::lang::To::Codex => "Codex",
+        crate::lang::To::Research => "a research job",
+        crate::lang::To::Codemap => "a code map job",
+        crate::lang::To::Dot => "your dot",
+    }
 }
 
 /// `path` is in the user's Downloads folder, as far as its text tells.
@@ -1502,6 +1566,11 @@ fn rule_words(p: &Planned, app: &str, window: &str, risk: Option<&str>, asked: O
         Action::Skill { name, .. } => name.replace(['.', '_'], " "),
         Action::Tool { server, name, .. } => format!("{server} {}", name.replace(['_', '-', '.'], " ")),
         Action::Wait { .. } => String::new(),
+        Action::Move { .. } => "move pointer".into(),
+        Action::Drag { .. } => format!("drag move {}", p.label),
+        Action::Menu { .. } => format!("choose menu item press click {}", p.label),
+        Action::Undo { .. } => "undo".into(),
+        Action::Handoff { .. } => format!("hand over send share {}", p.label),
     };
     // What a browser skill opens, presses or types, as the same step on screen has it.
     if let Action::Skill { name, args } = &p.action {
@@ -1625,6 +1694,11 @@ fn status_label(p: &Planned) -> String {
         Action::OpenApp { name } => doing("Opening", name),
         Action::OpenUrl { .. } => doing("Opening the page", ""),
         Action::Wait { .. } => doing("Waiting", ""),
+        Action::Move { .. } => doing("Moving the pointer", ""),
+        Action::Drag { .. } => doing("Dragging", ""),
+        Action::Menu { .. } => doing("Choosing", &p.label),
+        Action::Undo { .. } => doing("Undoing", ""),
+        Action::Handoff { .. } => doing("Handing over", ""),
         Action::Skill { .. } | Action::Tool { .. } => WORKING.into(),
     }
 }
@@ -1643,7 +1717,7 @@ impl Hands {
     pub fn new(apps: AppIndex) -> Self {
         Self {
             task: None, jobs: vec![], next: 0, next_choice: 0, idle_at: None, last_esc: None, apps, tools: vec![],
-            rules: Arc::default(), me: Arc::default(), front_app: None, subject: None, pasted: vec![], last: None, last_said: None, people: vec![], history: None, gave_up: None, heavy: None, no_heavy: false,
+            rules: Arc::default(), me: Arc::default(), app_notes: Arc::default(), app_live: None, front_app: None, subject: None, pasted: vec![], last: None, last_said: None, people: vec![], history: None, gave_up: None, heavy: None, no_heavy: false,
             states: vec![], state: None, models: [None, None], cfg: lines::Config::default(),
             live: None, looked_up: None, drafts: vec![],
         }
@@ -1701,6 +1775,32 @@ impl Hands {
     pub fn set_context(&mut self, rules: Arc<Rules>, me: Arc<Me>) {
         self.set_rules(rules);
         self.me = me;
+    }
+
+    /// apps.md, read again before each batch of lines.
+    pub fn watch_app_notes(&mut self, live: Arc<Live<crate::app_notes::AppNotes>>) {
+        self.app_notes = live.get();
+        self.app_live = Some(live);
+    }
+
+    pub fn set_app_notes(&mut self, n: Arc<crate::app_notes::AppNotes>) {
+        self.app_notes = n;
+    }
+
+    /// The app answered step `id`. A step it says it can take back is the one `undo` takes back. Any other step that
+    /// changed something ends that: what came after it cannot be undone with it.
+    pub fn note_undo(&mut self, id: &str, ok: bool, undo: bool) {
+        let Some(t) = self.task.as_mut() else { return };
+        let harmless = t.steps.last().is_some_and(|s| s.harmless);
+        if let Phase::Act { act, step, .. } = &t.phase {
+            if act == id && ok {
+                if undo {
+                    t.ln.undoable.push(*step);
+                } else if !harmless {
+                    t.ln.undoable.clear();
+                }
+            }
+        }
     }
 
     /// rules.md itself, so that a line saved a moment ago counts for the next action.
@@ -1791,7 +1891,11 @@ impl Hands {
 
     /// The strong tier may take over soon, so it is worth warming.
     pub fn near_strong(&self) -> bool {
-        self.task.as_ref().is_some_and(|t| t.actions + 2 >= STRONG_AFTER || t.bad > 0)
+        match self.task.as_ref() {
+            Some(t) if t.ln.on => self.strong_soon(),
+            Some(t) => t.actions + 2 >= STRONG_AFTER || t.bad > 0,
+            None => false,
+        }
     }
 
     /// The screen `id` was asked for by a task.
@@ -1816,7 +1920,7 @@ impl Hands {
     }
 
     pub fn next_deadline(&self) -> Option<f64> {
-        let t = self.task.as_ref().map(|t| if t.running() { t.deadline.min(t.budget_end) } else { t.deadline });
+        let t = self.task.as_ref().map(|t| if t.running() && !(t.ln.on && matches!(t.phase, Phase::Act { .. })) { t.deadline.min(t.budget_end) } else { t.deadline });
         t.into_iter().chain(self.idle_at).reduce(f64::min)
     }
 
@@ -1846,7 +1950,7 @@ impl Hands {
         t.attempt += 1;
         let content = plan_content(t, sc, &self.me, &self.tools);
         t.note = None;
-        self.jobs.push(Job { id: t.id.clone(), attempt: t.attempt, tier: t.tier, content, fresh: None });
+        self.jobs.push(Job { id: t.id.clone(), attempt: t.attempt, tier: t.tier, content, fresh: None, list: 0, after: None });
         t.phase = Phase::Plan;
         t.deadline = now + MODEL_WAIT_MS;
     }
@@ -1954,9 +2058,10 @@ impl Hands {
                 self.next += 1;
                 let before = self.last.as_ref().filter(|l| now - l.at <= PREVIOUS_MS);
                 let users = before.is_some_and(|l| l.trust == Trust::User);
+                let budget0 = if self.cfg.format == Format::Lines { lines::run_budget(self.cfg.max_steps) } else { MAX_MS };
                 self.task = Some(Task {
                     id: format!("h{}", self.next), goal: goal.clone(), quick, t_start: now, phase: Phase::Plan, deadline: now,
-                    budget_end: now + MAX_MS, steps: vec![], actions: 0, tier: Tier::Fast, tier_max: Tier::Fast, bad: 0,
+                    budget_end: now + budget0, budget_len: budget0, steps: vec![], actions: 0, tier: Tier::Fast, tier_max: Tier::Fast, bad: 0,
                     repeats: 0, last_sig: None, approvals: 0, first_action: None, screen: None, attempt: 0, caps: 0,
                     pause_after_act: None, front_moved: false, writing: None, pause_mark: PAUSED, paused_by: vec![], nudges: 0, relooks: 0, stale: None, held: None, label: WORKING.into(), data: None, note: None, subject: None, tainted: false,
                     trust: *trust, asks: 0, answers: vec![], unnamed_answer: false,
@@ -2003,6 +2108,11 @@ impl Hands {
             Hook::Steer { text, trust } => self.steer(now, text, *trust, &mut out),
             Hook::Pause => self.interrupt(now, "voice", &mut out),
             Hook::Resume => {
+                // The bar's "Go on" on the limit card is the same answer as the card's own button.
+                if self.task.as_ref().is_some_and(|t| t.ln.limit_card && matches!(t.phase, Phase::Ask { .. })) {
+                    self.on_limit_answer(now, "go on", true, &mut out);
+                    return out;
+                }
                 if let Some(t) = self.task.as_mut() {
                     t.nudges = 0;
                 }
@@ -2099,11 +2209,12 @@ impl Hands {
             Phase::Paused { since, .. } | Phase::Approve { since, .. } | Phase::Ask { since, .. } => now - since,
             _ => 0.0,
         };
-        let paused = t.budget_end - (t.t_start + MAX_MS) + waited;
+        let paused = t.budget_end - (t.t_start + t.budget_len) + waited;
         let (phase, label, say) = match &t.phase {
             Phase::Paused { resume_at: Some(_), .. } => (TaskPhase::PausedShort, PAUSED_SHORT, None),
             Phase::Paused { .. } => (TaskPhase::Paused, PAUSED, None),
             Phase::Approve { .. } => (TaskPhase::Waiting, WAITING_OK, None),
+            Phase::Ask { .. } if t.ln.limit_card => (TaskPhase::Limit, WAITING_ANSWER, None),
             Phase::Ask { question, .. } => (TaskPhase::Asking, WAITING_ANSWER, Some(question.clone())),
             _ => (TaskPhase::Working, t.label.as_str(), None),
         };
@@ -2113,7 +2224,7 @@ impl Hands {
             label: label.to_string(),
             step: if t.ln.on { t.ln.turns } else { t.attempt },
             // One action a turn and the turn that says it is done. A turn that had to be asked again comes on top.
-            max: if t.ln.on { self.cfg.max_steps } else { (MAX_ACTIONS + 1).max(t.attempt) },
+            max: if t.ln.on { self.cfg.max_steps + t.ln.extra_turns } else { (MAX_ACTIONS + 1).max(t.attempt) },
             actions: t.actions,
             ms: (now - t.t_start - paused).max(0.0).round() as u64,
             first_ms: t.first_action.map(|f| (f - t.t_start).max(0.0).round() as u64),
@@ -2185,6 +2296,9 @@ impl Hands {
     fn answer(&mut self, now: f64, text: &str, named: bool, picked: bool, out: &mut Vec<Out>) {
         let Some(t) = self.task.as_mut() else { return };
         let Phase::Ask { .. } = t.phase else { return };
+        if t.ln.limit_card {
+            return self.on_limit_answer(now, text, picked, out);
+        }
         t.unnamed_answer |= !named;
         let Phase::Ask { choice, question, since, .. } = std::mem::replace(&mut t.phase, Phase::Plan) else { unreachable!() };
         t.answers.push(Answered { question, answer: cut(text.trim(), MAX_TEXT), picked });
@@ -2585,6 +2699,73 @@ impl Hands {
                 }
                 Verdict::Allow
             }
+            // The pointer goes there and nothing is pressed (I29).
+            Action::Move { x, y, .. } => {
+                let (gx, gy) = match el {
+                    Some(e) => center(e.frame),
+                    None => to_global(*x, *y, sc.width, sc.height, d),
+                };
+                at = Some((gx, gy));
+                if el.is_none() {
+                    wire["x"] = json!((gx * 10.0).round() / 10.0);
+                    wire["y"] = json!((gy * 10.0).round() / 10.0);
+                }
+                Verdict::Allow
+            }
+            // Either end with no name, or one that is the Trash, an upload area, another window or another app, asks.
+            Action::Drag { from, to } => {
+                let mut ends: Vec<(Option<&Element>, (f64, f64))> = vec![];
+                for e in [from, to] {
+                    match &e.el {
+                        Some(id) => match t.element(id) {
+                            Some(h) => ends.push((Some(h), center(h.frame))),
+                            None => return Checked::Bad(format!("no element {id}")),
+                        },
+                        None => {
+                            let g = to_global(e.x, e.y, sc.width, sc.height, d);
+                            ends.push((t.element_at(g.0, g.1), g));
+                        }
+                    }
+                }
+                let end_json = |e: &End, g: (f64, f64)| match &e.el {
+                    Some(id) => json!({"el": id}),
+                    None => json!({"x": (g.0 * 10.0).round() / 10.0, "y": (g.1 * 10.0).round() / 10.0}),
+                };
+                wire = json!({"kind": "drag", "from": end_json(from, ends[0].1), "to": end_json(to, ends[1].1)});
+                let name = |h: Option<&Element>| h.map(|h| one_line(&h.label, 30)).filter(|l| !l.is_empty()).unwrap_or_else(|| "a place".into());
+                label = format!("{} to {}", name(ends[0].0), name(ends[1].0));
+                at = Some(ends[0].1);
+                let mut v = Verdict::Allow;
+                for (hit, g) in &ends {
+                    let one = match hit {
+                        Some(h) if !h.label.trim().is_empty() => {
+                            let j = t.judge(&Check::Press { target: Some(t.target(h)), window: &window }, app);
+                            if j == Verdict::Allow && drops_somewhere_else(&h.label) { Verdict::Ask(Why::Consequential) } else { j }
+                        }
+                        _ => Verdict::Ask(Why::Consequential),
+                    };
+                    let outside = sc.window_frame.is_some_and(|w| !contains(w, g.0, g.1, 0.0));
+                    v = worse(v, if outside && one == Verdict::Allow { Verdict::Ask(Why::Consequential) } else { one });
+                }
+                v
+            }
+            // Every part of the path is judged (quit, log out, delete and the other asking words).
+            Action::Menu { path } => {
+                let joined = path.iter().map(|p| one_line(p, 80)).collect::<Vec<_>>().join(" > ");
+                wire["path"] = json!(path);
+                label = joined.clone();
+                t.judge(&Check::Menu { path: &joined }, app)
+            }
+            Action::Undo { step } => {
+                wire["step"] = json!(step);
+                Verdict::Allow
+            }
+            // Never sent to the app. The task goes on as another job, with the user's own words: a task that read text from
+            // outside asks first.
+            Action::Handoff { to } => {
+                label = handoff_name(*to).into();
+                if t.tainted || t.trust != Trust::User { Verdict::Ask(Why::Provenance) } else { Verdict::Allow }
+            }
             Action::OpenApp { name } => {
                 let Some(e) = self.installed(name) else {
                     return Checked::Bad(format!("no app called {name}"));
@@ -2629,7 +2810,7 @@ impl Hands {
         let verdict = match verdict {
             // An answer heard without the wake word may be room talk: on a task that read untrusted text, or whose goal
             // is not the user's, nothing after it but focus, scroll and wait runs without the OK.
-            Verdict::Allow if t.unnamed_answer && (t.tainted || t.trust != Trust::User) && !matches!(action, Action::Focus { .. } | Action::Scroll { .. } | Action::Wait { .. }) => {
+            Verdict::Allow if t.unnamed_answer && (t.tainted || t.trust != Trust::User) && !matches!(action, Action::Focus { .. } | Action::Scroll { .. } | Action::Wait { .. } | Action::Move { .. }) => {
                 Verdict::Ask(Why::Provenance)
             }
             Verdict::Allow if t.tainted && carries_text => Verdict::Ask(Why::Provenance),
@@ -2639,7 +2820,7 @@ impl Hands {
             v => v,
         };
         let sig = match &action {
-            Action::Wait { .. } | Action::Scroll { .. } => None,
+            Action::Wait { .. } | Action::Scroll { .. } | Action::Move { .. } => None,
             Action::Key { keys } if nav_keys(keys) => None,
             a => Some(Sig {
                 kind: a.kind(),
@@ -2651,6 +2832,9 @@ impl Hands {
                     Action::OpenUrl { url, .. } => url.clone(),
                     Action::Skill { name, args } => format!("{name}{args}"),
                     Action::Tool { server, name, args } => format!("{server}.{name}{args}"),
+                    Action::Menu { path } => path.join(">"),
+                    Action::Undo { step } => step.to_string(),
+                    Action::Handoff { to } => handoff_name(*to).to_string(),
                     a => a.text().unwrap_or("").to_string(),
                 },
             }),
@@ -2773,8 +2957,11 @@ impl Hands {
         if self.ignored(self.front_app.as_deref()) {
             return self.end(now, "stopped", "ignored_app", Some((ERR_IGNORED, false)), out);
         }
+        if let Action::Handoff { to } = p.action {
+            return self.hand_over(now, to, out);
+        }
         let harmless = match &p.action {
-            Action::Scroll { .. } | Action::Focus { .. } | Action::Wait { .. } => true,
+            Action::Scroll { .. } | Action::Focus { .. } | Action::Wait { .. } | Action::Move { .. } => true,
             a => self.declared_risk(a) == Some("read"),
         };
         let t = self.task.as_mut().unwrap();
@@ -3022,8 +3209,15 @@ impl Hands {
         }
         let Some(t) = self.task.as_mut() else { return out };
         if t.running() && now >= t.budget_end {
-            self.end(now, "timeout", "time", Some((ERR_TIME, true)), &mut out);
-            return out;
+            if !t.ln.on {
+                self.end(now, "timeout", "time", Some((ERR_TIME, true)), &mut out);
+                return out;
+            }
+            // Lines mode: the time limit shows the limit card. An action in flight finishes first.
+            if !matches!(t.phase, Phase::Act { .. }) {
+                self.limit(now, lines::LimitBy::Time, &mut out);
+                return out;
+            }
         }
         if now < t.deadline {
             return out;

@@ -15,6 +15,7 @@ pub fn log_line(mut line: String) {
 }
 
 pub mod ambient;
+pub mod app_notes;
 pub mod apps;
 pub mod attention;
 pub mod audit;

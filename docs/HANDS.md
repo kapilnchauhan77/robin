@@ -96,6 +96,38 @@ Questions. `{"action": {"kind": "ask", "question": "Which repo should the issue 
 
 `src` says where a text argument came from: `user` (the user's own words), `robin` (Robin composed it, such as a reply), or `screen` (copied from the screen, mail, a page or a service result).
 
+### 1.3a Lines mode (`hands/lines.rs`, `hands/worker.rs`, `listing.rs`, `app_notes.rs`)
+
+`ROBIN_HANDS_FORMAT=lines` selects it. JSON is the shipping default, set in one place: `Format::default()`. Anything other than `lines` is JSON.
+
+The model writes one command per line. Each line is judged by `Hands::check` right before it runs, on the newest facts, and runs while the model still writes. `check` has no default arm: a command that has no rule does not compile.
+
+**Change lists (L1 to L7).** The first message of a task, and the first message to a replaced conversation, carry the whole element list. Later messages to a kept conversation carry only what changed since the list the model last saw: `+` new, `~` changed, `-` gone, and an id that is not named did not change. The whole list is sent again for a new window, app or title, a cut list, an alert change, more than 200 elements, the ninth change list in a row and when more than 60% of the elements changed. Ids are only promised to stay when the app echoes `task` in `screen`; without it, the whole list goes every time. Each message of a task is numbered and names the one it goes on from (`Job::list`, `Job::after`). A kept conversation that did not hear that message, because its turn was dropped before it began, is replaced and hears the whole first message: it would otherwise get changes to a list it never saw. A password field is in no list with its value, its emptiness or its length. An id that is in no list is refused (`Checked::Bad`) and the model hears `failed (that target is not there)`.
+
+**Commands the daemon runs (step 5).**
+
+| Command | What happens |
+|---|---|
+| `move TARGET` | The pointer goes there, nothing is pressed. Never needs an OK. |
+| `drag TARGET TARGET` | Press at one end, let go at the other (`act` kind `drag`, each end `{el}` or `{x,y}`). Asks when an end has no name, is not on an element, is the Trash, an upload area, another window or another app. |
+| `menu "File > Save As"` | `act` kind `menu`, `path` an array. `safety::judge(Check::Menu)` judges the path: a quit, log out or delete in it asks. |
+| `say "text"` | A card and `speak` with the id `an.<task>s<n>`, so the "answers spoken" setting applies. Text that names the product is shown and not spoken. At most 6 a task. |
+| `circle`, `box`, `underline`, `highlight`, `arrow`, `note`, `draw` | `ink` with `add: true` and the ink time of a look. Picture pixels become global points; an element is drawn at its live frame through its `el`. At most 40 marks a task. A colour word or `#RRGGBB` becomes `#RRGGBB`; any other gives Robin's own colour. They work for a model that does not see pictures. |
+| `clear [shape]` | `clear_ink` for all, or the newest mark of a kind. |
+| `confirm "sentence"` | The next line that changes something asks first, on the card its own decision shows, with the sentence added after the daemon's facts. The model's hint only tightens a decision. A confirm with no such line after it is told to the model. |
+| `undo` | `act` kind `undo` with the step. Only for a step the app answered with `undo: true`, and only while nothing that changed something came after it. Else the line fails with "I can't undo that." |
+| `handoff dot\|codex\|research\|codemap` | The task ends and its goal goes on as another job through the router that listens to the user: `dot::Hook::Ask{named:false}` (the dot shows a card before it leaves), `agents::Hook::Ask` for Codex, a job offer for research and codemap. Only the user's own words go, never a line the model wrote. A goal Robin read (a notification) is not handed on. A task that read screen text or a tool result asks first. |
+
+**Looks in lines mode.** A look may come without a picture: the app sends one only when the look asked for it (`picture: yes`) or `auto` found it needed, so a look with the element list and the display is whole. A task whose batch is dropped (a steer, a take-over) tells the model the line that was in flight as "may have happened, do not repeat" and the lines behind it as "not run" (I10). A link in `open_url` is `https`, `mailto`, or `http` only to this Mac or a private network: the host is read after any port and with no user part, and an IPv4 name has exactly four numbers, so `127.0.0.1.example.com` and `localhost@example.com` are public.
+
+**The limit card (I14).** Three limits: `max_steps` turns, 4 actions for each allowed turn (never over 400) and 8 s of run time for each allowed turn (JSON tasks keep the 120 s). Each shows one card, "Go on" or "Stop", with the task phase `limit`. "Go on" adds `max_steps` turns and their run time; the wait for the answer is not run time. At 400 actions the task ends. The batch that was running is dropped and its late lines never run.
+
+**Automatic model (T1 to T4).** The strong model takes over for the rest of the task after an answer with no usable line, two failed or refused lines (a line that starts with a command and does not parse counts), the same batch twice, or the sixth plan, only when the model is Automatic (`model_hands` empty). Its conversation is warmed at the first failed line and two plans before the sixth, and never when the user picked a model. A model the user picked stays: a second answer with no usable line ends the task.
+
+**App notes.** `~/Robin/apps.md` (sections `## <bundle id>`, up to 12 lines of 200 characters, 60 sections, 64 KB) adds to the built-in notes of a few apps. The user's section wins, and an empty one hides the built-in note. A note goes into the message outside the screen block, once for each app, and again for a conversation that was replaced.
+
+**The kept conversation (K1 to K7, `hands/worker.rs`).** A task keeps one conversation. It is replaced after 20 turns, 50,000 input tokens (75% of a smaller context), 15 minutes, a change of tier or model, a turn that ran out of time, or an interrupt that did not finish in a second. A turn nobody waits for is cancelled, not aborted: its conversation is interrupted and kept, the next turn waits for that, and no line of the dropped turn reaches Hands. A replacement conversation hears the whole first message again. When a cancelled turn finishes its interrupt after a newer turn of the task was kept, the conversation that heard more stays. Lines mode keeps two warm conversations a tier, JSON one.
+
 ### 1.4 Safety (`safety.rs`)
 
 An action needs the user's OK when any of these hold:

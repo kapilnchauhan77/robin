@@ -2387,9 +2387,8 @@ impl Engine {
         out
     }
 
-    /// The instant command that `goal` is the whole of, as a task of one action for Hands (which judges it as it judges a
-    /// model's line), or the removal of the newest arrow. None: it is no instant command here and now: another app is in
-    /// front, a task runs, "again" comes too late, an app or site goes by its name (the grammar's own), or the setting is off.
+    /// Handle a complete shortcut, clear the newest arrow or explain why a reload needs a browser.
+    /// Hands checks each action. Return None when another handler can take the request.
     fn quick_for(&mut self, now: f64, goal: &str, cmd: &str) -> Option<Out> {
         use crate::grammar::Instant;
         use crate::hands::{Action, Hook, Quick};
@@ -2398,6 +2397,10 @@ impl Engine {
         }
         let said = grammar::instant(goal)?;
         if !said.at().holds(&self.front_name) {
+            // A polite or named reload has enough words to start a typed task. Keep it browser-only.
+            if matches!(said, Instant::Key { keys: "cmd+r", at: grammar::Where::Browser, .. }) {
+                return Some(Out::Send(Outgoing::Card { text: "Switch to a browser to reload the page.".into(), ttl_ms: 4000, error: false }));
+            }
             return None;
         }
         // A link that names an app or a site the grammar knows is the grammar's, with its own pause and checks.

@@ -1,0 +1,10 @@
+# made by 100x verify mutate
+# command: bash verify/provider-ui.sh
+# defect: native/macos/Robin/Sources/ProviderRules.swift:126 edit: Allow a plain local-network destination without its switch.
+# exit: 1
+# digest: 9c3a5b44de0081c6
+FAIL  provider-sheet. a planted defect made the check fail at native/macos/Robin/Sources/ProviderRules.swift:126: edit: Allow a plain local-network destination without its switch. (exit 1)
+FAILED line 154: http://192.168.1.5:1234 is refused
+FAILED line 379: nothing is written without the switch
+FAILED line 381: a key is never allowed over plain http
+3 failed

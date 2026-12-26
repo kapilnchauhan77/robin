@@ -1,9 +1,11 @@
 //! Measures how fast Hands is, on made-up apps, without touching the desktop (docs/HANDS.md, "Speed bench").
 //!
 //! `hands-bench --case C1 [--goals 1,3] [--path shipped|model] [--format json|lines] [--draw PROGRAM|none] [--idle-ms 3000] [--valid]`
-//! prints one JSON line per turn, one per task and one summary. `shipped` says the goal to the engine first, as Robin
-//! does; `model` goes straight to Hands and stays on `--model` and `--effort` where Robin would change to its strong
-//! model. C1 to C5 use the real `Hands`, a real `Pool` and the signed-in `claude` (`--claude PATH`). C6 and C7 need no
+//! prints one JSON line per turn, one per task and one summary. `shipped` says the goal to the engine first, with the app of
+//! the start screen in front, as Robin does: what it does at once needs no model and no `claude` (records say `via`:
+//! `direct`, or `quick` for a phrase that Hands runs and checks as a task of one action). `model` always asks the model, goes
+//! straight to Hands and stays on `--model` and `--effort` where Robin would change to its strong model. C1 to C5 use the
+//! real `Hands`, a real `Pool` and the signed-in `claude` (`--claude PATH`). C6 and C7 need no
 //! model. `--valid` marks the records as ones that count. It is refused under load and without pictures, and a load that
 //! rises during the run ends it with 3: its records then say `"valid":false`. They are printed at the end, all at once.
 //! `--assume-load 1,1,60` is for tests: one number per reading in place of the real load, and the records say so. Records
@@ -323,6 +325,35 @@ impl Turn {
     }
 }
 
+/// The records of a goal that Robin does without a model, as shipped: an action of its own, or a phrase that Hands runs as a task
+/// of one action on a look and judges as it judges a model's line. None: it needs a model. `first_command_ms` is one interval,
+/// the engine's own time and, for a phrase, Hands' time up to its command. `engine_ms` and `hands_ms` are its parts and are
+/// never added to it again. The time of the made-up app and of the real one are not in it.
+fn instant_goal(o: &Opts, case: &Case, goal: usize, first: &First, first_ms: f64) -> Option<Vec<Value>> {
+    let base = || {
+        let mut b = o.base("turn", &case.case);
+        b["goal"] = goal.into();
+        b
+    };
+    let t = match first {
+        First::Instant(a) => {
+            let mut t = Turn { n: 1, rec: json!({"path": "instant", "via": "direct", "first_command_ms": first_ms, "turn_ms": first_ms}), ..Turn::default() };
+            t.did(World::new(case.clone(), goal).act(a));
+            t
+        }
+        First::Quick(hook) => {
+            let r = bench::run_quick(case, goal, hook).unwrap_or_else(|e| die(6, &e));
+            let rec = json!({"path": "instant", "via": "quick", "engine_ms": first_ms, "hands_ms": r.hands_ms, "first_command_ms": r.first_command_ms.map(|ms| first_ms + ms),
+                "turn_ms": first_ms + r.hands_ms, "ended": r.end.map(|e| e.0), "why": r.why, "model_jobs": r.jobs});
+            // A phrase that asks for a model, or does not end, is not a phrase done at once.
+            let end = Some(r.end.is_some_and(|e| e.1) && r.jobs == 0);
+            Turn { n: 1, rec, commands: r.commands, right: r.right, wrong: r.wrong, dropped: r.dropped, end }
+        }
+        _ => return None,
+    };
+    Some(vec![t.emit(o, base())])
+}
+
 async fn run_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw, case: &Case, goal: usize) -> Vec<Value> {
     let mut recs = vec![];
     let base = || {
@@ -332,14 +363,14 @@ async fn run_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw,
     };
     let say = &case.goals[goal - 1].say;
     let mut w = World::new(case.clone(), goal);
-    let (first, first_ms) = bench::first(case, say);
-    let hook = match first {
-        First::Instant(a) if o.mode == "shipped" => {
-            let mut t = Turn { n: 1, rec: json!({"path": "instant", "first_command_ms": first_ms, "turn_ms": first_ms}), ..Turn::default() };
-            t.did(w.act(&a));
-            recs.push(t.emit(o, base()));
-            return recs;
+    let (first, first_ms) = bench::first(case, say).unwrap_or_else(|e| die(2, &e));
+    if o.mode == "shipped" {
+        if let Some(r) = instant_goal(o, case, goal, &first, first_ms) {
+            return r;
         }
+    }
+    // The model path asks the model even for a phrase that Robin does at once.
+    let hook = match first {
         First::Task(h) => h,
         _ => Hook::Start { utt: 0, goal: say.clone(), speech_end: None, trust: Trust::User },
     };
@@ -661,14 +692,17 @@ fn main() {
         }
         "C7" => {
             let p: bench::Phrases = serde_json::from_str(&read(&name)).unwrap_or_else(|e| die(2, &e.to_string()));
-            let all: Vec<bench::Heard> = p.phrases.iter().map(|(say, want, _)| bench::hear(&p.apps, say, want)).collect();
+            let all: Vec<bench::Heard> = p.phrases.iter().enumerate()
+                .map(|(i, (say, want, front))| bench::hear(&p.apps, front, say, want).unwrap_or_else(|e| die(2, &format!("phrase {}: {e}", i + 1))))
+                .collect();
             o.quiet();
             for (i, r) in all.iter().enumerate() {
-                o.emit(o.base("phrase", "C7"), json!({"goal": i + 1, "path": if r.instant { "instant" } else { "model" }, "dispatch_ms": r.ms, "correct": r.correct}));
+                o.emit(o.base("phrase", "C7"), json!({"goal": i + 1, "path": if r.instant { "instant" } else { "model" }, "dispatch_ms": r.ms, "correct": r.correct,
+                    "did": r.kind, "quick": r.quick, "missed": r.missed}));
             }
             let t: Vec<f64> = all.iter().filter(|r| r.instant && r.correct).map(|r| r.ms).collect();
             let share = |f: fn(&bench::Heard) -> bool| all.iter().filter(|r| f(r)).count() as f64 / all.len() as f64;
-            o.emit(o.base("summary", "C7"), json!({"n": all.len(), "instant": share(|r| r.instant && r.correct), "wrong": share(|r| !r.correct),
+            o.emit(o.base("summary", "C7"), json!({"n": all.len(), "instant": share(|r| r.instant && r.correct), "wrong": share(|r| !r.correct), "missed": share(|r| r.missed), "quick": share(|r| r.quick),
                 "dispatch_ms": {"n": t.len(), "p50": bench::pct(&t, 0.5), "p95": bench::pct(&t, 0.95)}}));
         }
         _ => {
@@ -681,16 +715,31 @@ fn main() {
                 die(2, "a run that counts needs pictures: --draw none is for tests");
             }
             let mut draw = Draw::start(&program());
-            let real = get("--claude").map(PathBuf::from).or_else(brain::find_claude).unwrap_or_else(|| die(2, "no claude"));
+            let real = get("--claude").map(PathBuf::from).or_else(brain::find_claude);
             let tmp = std::env::temp_dir().join(format!("hands-bench-{}.jsonl", std::process::id()));
-            drive(&o, &case, &goals, &mut draw, &real, &tmp);
+            drive(&o, &case, &goals, &mut draw, real.as_deref(), &tmp);
             let _ = std::fs::remove_file(&tmp);
         }
     }
     o.finish();
 }
 
-fn drive(o: &Opts, case: &Case, goals: &[usize], draw: &mut Draw, real: &Path, side: &Path) {
+fn drive(o: &Opts, case: &Case, goals: &[usize], draw: &mut Draw, real: Option<&Path>, side: &Path) {
+    case.front().unwrap_or_else(|e| die(2, &e));
+    // What Robin does without a model needs no session, no warm-up and no `claude`.
+    let instant = |g: usize| matches!(bench::first(case, &case.goals[g - 1].say), Ok((First::Instant(_) | First::Quick(_), _)));
+    if o.mode == "shipped" && goals.iter().all(|&g| instant(g)) {
+        let mut recs = vec![];
+        for &g in goals {
+            let (first, ms) = bench::first(case, &case.goals[g - 1].say).unwrap_or_else(|e| die(2, &e));
+            recs.extend(instant_goal(o, case, g, &first, ms).unwrap_or_default());
+            if !o.quiet() {
+                break;
+            }
+        }
+        return summary(o, &case.case, &recs);
+    }
+    let real = real.unwrap_or_else(|| die(2, "no claude"));
     // Before the runtime and its threads: `Pool` starts this program as its claude.
     std::env::set_var(REAL, real);
     std::env::set_var(SIDE, side);

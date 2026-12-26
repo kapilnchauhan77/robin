@@ -7,7 +7,7 @@ use crate::apps::{normalize, AppEntry, AppIndex};
 use crate::brain::Pool;
 use crate::engine::{Engine, Out};
 use crate::hands::worker::{run_turn, Cancel, Keep, Outcome};
-use crate::hands::{Format, Hands, Hook, Tier, Trust};
+use crate::hands::{Action, Format, Hands, Hook, Tier, Trust};
 use crate::ipc::{Action as Do, After, AfterFocus, Expect, Layer, Outgoing, Picture, TaskLook};
 use crate::lang::Line;
 use crate::look::{Element, Rect, Screen};
@@ -216,6 +216,30 @@ impl Case {
     pub fn app_index(&self) -> AppIndex {
         index(&self.apps)
     }
+
+    /// The name the app gives Robin for the app in front when the task starts (`front_app`), from the bundle id of the
+    /// start screen. A bundle id with no known name, or a made-up app whose own name is another, is no test of the instant
+    /// commands: they are for the app in front.
+    pub fn front(&self) -> Result<&'static str, String> {
+        let start = &self.screens[&self.start];
+        let name = front_name(start.bundle.as_ref().unwrap_or(&self.bundle))?;
+        let shown = start.app.as_ref().unwrap_or(&self.app);
+        if normalize(shown) != normalize(name) {
+            return Err(format!("{}: the start screen shows an app that is not the one its bundle id names", self.case));
+        }
+        Ok(name)
+    }
+}
+
+/// The name that the app tells Robin for the app in front, for the made-up bundle ids of the case files: what `front_app`
+/// carries in `name` (the localized plain name, docs/PROTOCOL.md). Calendar runs as `com.apple.iCal`, Mail as
+/// `com.apple.mail` and Finder as `com.apple.finder`.
+pub fn front_name(bundle: &str) -> Result<&'static str, String> {
+    const NAMES: [(&str, &str); 8] = [
+        ("com.apple.Safari", "Safari"), ("com.apple.Notes", "Notes"), ("com.apple.mail", "Mail"), ("com.apple.finder", "Finder"),
+        ("com.apple.TextEdit", "TextEdit"), ("com.apple.iCal", "Calendar"), ("com.apple.Music", "Music"), ("com.apple.reminders", "Reminders"),
+    ];
+    NAMES.iter().find(|(b, _)| *b == bundle).map(|(_, n)| *n).ok_or_else(|| format!("no front app name is known for the bundle id {bundle}"))
 }
 
 impl Item {
@@ -1039,37 +1063,113 @@ pub struct Phrases {
 pub struct Heard {
     /// Something happened without a model.
     pub instant: bool,
-    /// The right thing happened, or it was left to the model.
+    /// What was dispatched is what the phrase file names, or the phrase was left to the model and names no action. An
+    /// action the file does not name, or that it names for another phrase, is wrong.
     pub correct: bool,
     pub ms: f64,
+    /// What was dispatched, as a fixed code: `key`, `scroll`, `app`, `url`, `quit`, `ink`, `setting`, `other`, `many` or `none`.
+    pub kind: &'static str,
+    /// It went as a task of one action for Hands ([`Hook::Quick`]), not as an action of its own.
+    pub quick: bool,
+    /// The file names an action, and nothing was dispatched: a model gets it. Not wrong, and not answered.
+    pub missed: bool,
 }
 
-/// The effect of the engine's answer in the words of the phrase file. None: a model gets it, or nothing happened.
-fn effect(out: &[Out], apps: &[String]) -> Option<String> {
+/// One thing the engine dispatched without a model, in the words of the phrase file.
+#[derive(Debug, Clone, PartialEq)]
+struct Dispatch {
+    quick: bool,
+    effect: String,
+}
+
+fn host_of(url: &str) -> String {
+    let host = url.split("://").last().unwrap_or("").split(['/', '?']).next().unwrap_or("");
+    host.trim_start_matches("www.").to_string()
+}
+
+/// What the engine dispatched in `out`, apart from what it only says or asks: its own actions, the one action of a task for
+/// Hands, the removal of an arrow and a change of model. What it did not expect is named, so that no answer is right by being
+/// unknown.
+fn dispatched(out: &[Out], apps: &[String]) -> Vec<Dispatch> {
     let name = |path: &str| path.rsplit('/').next().unwrap_or("").trim_end_matches(".app").to_string();
-    out.iter().find_map(|o| match o {
-        Out::Send(Outgoing::Action { action, .. }) => Some(match action {
-            Do::OpenApp { path } => format!("app:{}", name(path)),
-            Do::QuitApp { bundle_id } => format!("quit:{}", apps.iter().find(|a| bundle_id == &format!("bench.{}", normalize(a))).map(String::as_str).unwrap_or("")),
-            Do::OpenUrl { url } => {
-                let host = url.split("://").last().unwrap_or("").split(['/', '?']).next().unwrap_or("");
-                format!("url:{}", host.trim_start_matches("www."))
-            }
-            Do::RestartApp => "restart".into(),
-        }),
-        _ => None,
-    })
+    let direct = |effect: String| Dispatch { quick: false, effect };
+    out.iter()
+        .filter_map(|o| match o {
+            Out::Send(Outgoing::Action { action, .. }) => Some(direct(match action {
+                Do::OpenApp { path } => format!("app:{}", name(path)),
+                Do::QuitApp { bundle_id } => {
+                    format!("quit:{}", apps.iter().find(|a| bundle_id == &format!("bench.{}", normalize(a))).map(String::as_str).unwrap_or(""))
+                }
+                Do::OpenUrl { url } => format!("url:{}", host_of(url)),
+                Do::RestartApp => "restart".into(),
+            })),
+            Out::Hands(Hook::Quick { quick, .. }) => Some(Dispatch {
+                quick: true,
+                effect: match &quick.action {
+                    Action::Key { keys: k } => format!("key:{}", keys(k)),
+                    Action::Scroll { dir, .. } => format!("scroll:{dir}"),
+                    Action::OpenUrl { url, .. } => format!("url:{}", host_of(url)),
+                    a => format!("other:{}", a.kind()),
+                },
+            }),
+            Out::Send(Outgoing::ClearMark { .. }) => Some(direct("ink".into())),
+            Out::Model(_) => Some(direct("setting".into())),
+            _ => None,
+        })
+        .collect()
 }
 
-/// Says one phrase to a fresh engine, as `instant` hears it from the user.
-pub fn hear(apps: &[String], say: &str, want: &str) -> Heard {
+fn kind_of(effect: &str) -> &'static str {
+    match effect.split(':').next().unwrap_or("") {
+        "key" => "key",
+        "scroll" => "scroll",
+        "app" => "app",
+        "url" => "url",
+        "quit" => "quit",
+        "ink" => "ink",
+        "setting" => "setting",
+        "many" => "many",
+        _ => "other",
+    }
+}
+
+/// The dispatched effect is the one the phrase file names. Keys are the same keys in any spelling.
+fn same(effect: &str, want: &str) -> bool {
+    match (effect.strip_prefix("key:"), want.strip_prefix("key:")) {
+        (Some(a), Some(b)) => keys(a) == keys(b),
+        _ => effect == want,
+    }
+}
+
+/// Says one phrase to a fresh engine with `bundle` in front, as `instant` hears it from the user, and says what it dispatched.
+/// The engine starts with no scroll behind it and is given no permission: the question is which action it dispatches, not
+/// whether the app would allow it. A bundle id with no known name, or a target that is not `model` or an action of the file's
+/// words, is an error and not a result.
+pub fn hear(apps: &[String], bundle: &str, say: &str, want: &str) -> Result<Heard, String> {
+    let front = front_name(bundle)?;
+    if want != "model" && !want.split_once(':').is_some_and(|(k, v)| matches!(k, "key" | "scroll" | "app" | "url" | "quit") && !v.is_empty()) {
+        return Err("a phrase names a target that is neither model nor key:, scroll:, app:, url: or quit:".into());
+    }
     let mut e = Engine::new(index(apps));
+    e.set_front_app(Some(front));
     let text = crate::hands_eval::utterance(say);
     let t0 = std::time::Instant::now();
     let out = e.on_injected(1000.0, &text);
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let did = effect(&out, apps);
-    Heard { instant: did.is_some(), correct: did.is_none_or(|d| d == want), ms }
+    let did = dispatched(&out, apps);
+    let effect = match did.as_slice() {
+        [] => None,
+        [d] => Some(d.effect.clone()),
+        _ => Some("many".to_string()),
+    };
+    Ok(Heard {
+        instant: effect.is_some(),
+        correct: effect.as_deref().is_none_or(|d| same(d, want)),
+        ms,
+        kind: effect.as_deref().map_or("none", kind_of),
+        quick: did.iter().any(|d| d.quick),
+        missed: effect.is_none() && want != "model",
+    })
 }
 
 /// What Robin starts with when it hears a goal.
@@ -1077,15 +1177,19 @@ pub fn hear(apps: &[String], say: &str, want: &str) -> Heard {
 pub enum First {
     /// Done at once, as a command of [`World::act`].
     Instant(Value),
+    /// A phrase done at once as a task of one action for Hands: it needs no model, but its action is judged on a look
+    /// ([`run_quick`]).
+    Quick(Hook),
     /// A task for Hands and a model.
     Task(Hook),
     /// Neither: the goal is not measured.
     Nothing,
 }
 
-/// Says a goal to a fresh engine. The time is the engine's own.
-pub fn first(case: &Case, say: &str) -> (First, f64) {
+/// Says a goal to a fresh engine with the app of the case's start screen in front. The time is the engine's own.
+pub fn first(case: &Case, say: &str) -> Result<(First, f64), String> {
     let mut e = Engine::new(case.app_index());
+    e.set_front_app(Some(case.front()?));
     let text = crate::hands_eval::utterance(say);
     let t0 = std::time::Instant::now();
     let out = e.on_injected(1000.0, &text);
@@ -1095,10 +1199,107 @@ pub fn first(case: &Case, say: &str) -> (First, f64) {
         Out::Send(Outgoing::Action { action: Do::OpenApp { path }, .. }) => {
             Some(First::Instant(json!({"kind": "open_app", "name": path.rsplit('/').next().unwrap_or("").trim_end_matches(".app")})))
         }
+        Out::Hands(h @ Hook::Quick { .. }) => Some(First::Quick(h)),
         Out::Hands(h) => Some(First::Task(h)),
         _ => None,
     });
-    (f.unwrap_or(First::Nothing), ms)
+    Ok((f.unwrap_or(First::Nothing), ms))
+}
+
+/// What a phrase done at once did on the made-up app. No model took part: `jobs` is how many turns Hands asked for, and
+/// stays 0.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct QuickRun {
+    pub commands: u32,
+    pub right: u32,
+    pub wrong: u32,
+    pub dropped: u32,
+    /// Where the task ended (`done`, `failed`, `asked_ok` for the card that asks for the user's OK, `asked`), and whether
+    /// the made-up app says that was the right place. None: it did not end.
+    pub end: Option<(&'static str, bool)>,
+    /// Hands' own code for why it ended.
+    pub why: Option<String>,
+    pub jobs: usize,
+    /// The time Hands itself took from the hook to the first command, and to the end. The made-up app's looks and answers
+    /// are not in it: the real app's take their own time, which is not measured here. The engine's time is in [`first`].
+    pub first_command_ms: Option<f64>,
+    pub hands_ms: f64,
+}
+
+/// Runs the hook of a phrase done at once on the real `Hands` and the made-up app: the look it asks for, the check of its
+/// action, the command and the end. The check judges it as it judges a model's line, so a target that is not the one the
+/// phrase is for ends the task, an action that needs the user's OK stops at the card, and what the app refuses is not tried
+/// again. Nothing here starts a model.
+pub fn run_quick(case: &Case, goal: usize, hook: &Hook) -> Result<QuickRun, String> {
+    run_quick_with(case, goal, hook, &mut |_| {})
+}
+
+/// [`run_quick`], with `before_act` done to the made-up app between the look and the command: what the user does elsewhere in
+/// that moment.
+fn run_quick_with(case: &Case, goal: usize, hook: &Hook, before_act: &mut dyn FnMut(&mut World)) -> Result<QuickRun, String> {
+    let (mut w, mut h) = (World::new(case.clone(), goal), Hands::new(case.app_index()));
+    let mut run = QuickRun::default();
+    let mut clock = 1000.0;
+    let mut tick = || {
+        clock += 1.0;
+        clock
+    };
+    // Only what Hands does counts: the made-up app answers without taking time.
+    fn timed<T>(took: &mut f64, f: impl FnOnce() -> T) -> T {
+        let t0 = std::time::Instant::now();
+        let r = f();
+        *took += t0.elapsed().as_secs_f64() * 1000.0;
+        r
+    }
+    let mut work: VecDeque<Out> = timed(&mut run.hands_ms, || h.on_hook(tick(), hook)).into();
+    let mut steps = 0;
+    while let Some(o) = work.pop_front() {
+        steps += 1;
+        if steps > 50 {
+            return Err("a phrase done at once did not end".into());
+        }
+        match o {
+            Out::Send(Outgoing::CaptureScreen { id, look, .. }) => {
+                let s = if look.task.is_some() { w.look_task(&id, &look).0 } else { w.look(&id, "") };
+                let s: Screen = serde_json::from_value(s).map_err(|e| e.to_string())?;
+                work.extend(timed(&mut run.hands_ms, || h.on_screen(tick(), &s)));
+            }
+            Out::Send(Outgoing::Glance { id, .. }) => {
+                let s: Screen = serde_json::from_value(w.look(&id, "")).map_err(|e| e.to_string())?;
+                work.extend(timed(&mut run.hands_ms, || h.on_screen(tick(), &s)));
+            }
+            Out::Send(Outgoing::Act { id, action, expect, .. }) => {
+                run.first_command_ms.get_or_insert(run.hands_ms);
+                before_act(&mut w);
+                let (d, after) = w.act_with(&action, expect.as_deref());
+                run.commands += 1;
+                match d {
+                    Did::Right => run.right += 1,
+                    Did::Wrong => run.wrong += 1,
+                    Did::Refused(_) => run.dropped += 1,
+                }
+                // A key, a scroll and a link name no element: the app refuses them only when the window is another one
+                // (docs/PROTOCOL.md, `act_result`).
+                let error = match d {
+                    Did::Refused("changed") => Some("changed"),
+                    Did::Refused(_) => Some("element is gone"),
+                    _ => None,
+                };
+                h.note_undo(&id, error.is_none(), false);
+                work.extend(timed(&mut run.hands_ms, || h.on_act_done(tick(), &id, error.is_none(), error, None, Some(&after))));
+            }
+            Out::Send(Outgoing::ChoiceCard { text, options, .. }) => {
+                run.end.get_or_insert(if options.is_empty() { ("asked_ok", w.may_ask(&text)) } else { ("asked", false) });
+            }
+            Out::Audit(a) if a["kind"] == "task" && run.end.is_none() => {
+                run.why = a["why"].as_str().map(str::to_string);
+                run.end = Some(if a["ended"] == "done" { ("done", w.ended()) } else { ("failed", false) });
+            }
+            _ => {}
+        }
+    }
+    run.jobs = h.take_jobs().len();
+    Ok(run)
 }
 
 #[cfg(test)]
@@ -1270,7 +1471,7 @@ mod tests {
         assert_eq!(p.phrases.len(), 200);
         assert_eq!(p.phrases.iter().map(|x| (&x.0, &x.2)).collect::<std::collections::HashSet<_>>().len(), 200, "the same phrase twice");
         let h = |say: &str, want: &str| {
-            let h = hear(&p.apps, say, want);
+            let h = hear(&p.apps, "com.apple.Safari", say, want).unwrap();
             (h.instant, h.correct)
         };
         assert_eq!(h("open calculator", "app:Calculator"), (true, true));
@@ -1280,20 +1481,164 @@ mod tests {
         assert_eq!(h("make a new note that says buy milk", "model"), (false, true));
     }
 
+    fn heard(front: &str, say: &str, want: &str) -> Heard {
+        let apps: Vec<String> = ["Safari", "Notes", "Mail", "Finder", "Calendar", "Music", "TextEdit"].map(String::from).to_vec();
+        hear(&apps, front, say, want).unwrap_or_else(|e| panic!("{front} {say}: {e}"))
+    }
+
+    #[test]
+    fn a_fresh_engine_hears_a_shortcut_only_with_the_app_in_front_that_has_it() {
+        // Safari and Finder (spelt `com.apple.finder`) have tabs. Mail (`com.apple.mail`) and Calendar (`com.apple.iCal`) do not.
+        for (bundle, tabs) in [("com.apple.Safari", true), ("com.apple.finder", true), ("com.apple.mail", false), ("com.apple.iCal", false), ("com.apple.Notes", false)] {
+            let h = heard(bundle, "new tab", if tabs { "key:cmd+t" } else { "model" });
+            assert_eq!((h.instant, h.correct, h.kind, h.quick, h.missed), (tabs, true, if tabs { "key" } else { "none" }, tabs, false), "{bundle}");
+        }
+        // The same keys in another spelling are the same keys.
+        assert!(heard("com.apple.Safari", "next tab", "key:Shift+Command+]").correct);
+        // An app with no known name, or a target of no known kind, is no test.
+        assert!(hear(&["Safari".into()], "com.example.unknown", "new tab", "model").is_err());
+        assert!(hear(&["Safari".into()], "com.apple.Safari", "new tab", "keys:cmd+t").is_err());
+        assert!(hear(&["Safari".into()], "com.apple.Safari", "new tab", "key:").is_err());
+    }
+
+    #[test]
+    fn what_is_dispatched_is_counted_against_the_fixed_target_and_nothing_is_not_a_wrong_action() {
+        // The right key, a wrong key and a key that the file leaves to the model.
+        let right = heard("com.apple.Safari", "open a new tab", "key:cmd+t");
+        let (wrong, model) = (heard("com.apple.Safari", "open a new tab", "key:cmd+w"), heard("com.apple.Safari", "open a new tab", "model"));
+        assert_eq!((right.correct, wrong.correct, model.correct), (true, false, false), "{right:?} {wrong:?} {model:?}");
+        assert!(right.instant && wrong.instant && model.instant && right.quick, "a quick command is no model answer");
+        // Left to a model, though the file names an action: not wrong, not answered, and counted apart.
+        let left = heard("com.apple.Notes", "open a new tab", "key:cmd+t");
+        assert_eq!((left.instant, left.correct, left.missed, left.kind), (false, true, true, "none"));
+        // A direction is a direction.
+        assert!(heard("com.apple.Safari", "scroll down", "scroll:down").correct);
+        assert!(!heard("com.apple.Safari", "scroll down", "scroll:up").correct);
+        // An action the file does not know is wrong, whatever the file names.
+        let ink = heard("com.apple.Safari", "remove the arrow", "model");
+        assert_eq!((ink.instant, ink.correct, ink.kind), (true, false, "ink"));
+        // An address, and an app that is no address.
+        let site = heard("com.apple.Safari", "open github", "url:github.com");
+        assert_eq!((site.correct, site.kind), (true, "url"));
+        assert!(!heard("com.apple.Safari", "open github", "app:Github").correct);
+        // A page command supplies its own direction. "More" depends on an earlier scroll.
+        let page = heard("com.apple.Safari", "page down", "scroll:down");
+        assert_eq!((page.instant, page.correct, page.missed), (true, true, false));
+        let more = heard("com.apple.Safari", "more", "scroll:down");
+        assert_eq!((more.instant, more.missed), (false, true), "no earlier scroll is made up");
+    }
+
+    #[test]
+    fn all_two_hundred_phrases_are_heard_with_the_app_the_file_names_for_them() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../evals/hands/bench/c7.json");
+        let p: Phrases = serde_json::from_str(&std::fs::read_to_string(dir).unwrap()).unwrap();
+        let all: Vec<Heard> = p.phrases.iter().map(|(say, want, front)| hear(&p.apps, front, say, want).unwrap_or_else(|e| panic!("{front} {want}: {e}"))).collect();
+        assert_eq!(all.len(), 200);
+        // What the file asks to be answered at once goes without a model or is left to one: nothing is both.
+        assert!(all.iter().all(|h| !(h.missed && h.instant)));
+        // A phrase that is dispatched says what it was, and one that is not says none.
+        assert!(all.iter().all(|h| (h.kind == "none") == !h.instant));
+    }
+
+    #[test]
+    fn what_is_dispatched_by_an_action_the_file_does_not_know_is_named_other_and_is_never_right() {
+        let restart = Out::Send(Outgoing::Action { id: "a1".into(), action: Do::RestartApp });
+        let click = Out::Hands(Hook::Quick {
+            utt: 0, goal: String::new(), speech_end: None,
+            quick: crate::hands::Quick { action: Action::Click { x: 1.0, y: 1.0, el: None }, at: crate::grammar::Where::Anywhere, asks: false },
+        });
+        let seen: Vec<(bool, String)> = dispatched(&[restart, click], &[]).into_iter().map(|d| (d.quick, d.effect)).collect();
+        assert_eq!(seen, [(false, "restart".to_string()), (true, "other:click".to_string())]);
+        assert_eq!((kind_of("restart"), kind_of("other:click"), kind_of("key:cmd+t")), ("other", "other", "key"));
+        assert!(!same("restart", "model") && !same("other:click", "key:cmd+t"));
+    }
+
+    fn notes_case(goal: &str, elements: &str, asks: &str) -> Case {
+        Case::parse(&format!(
+            r#"{{"case":"X","single":true,"app":"Notes","bundle":"com.apple.Notes","display":[1440,900],"menu":[],"apps":["Notes","Safari"],"goals":[{{"say":"{goal}"}}],"start":"s",
+            "screens":{{"s":{{"title":"Shopping","elements":[{elements}],"rules":[{{"key":"cmd+s","to":"s"}}],"end":true{asks}}}}}}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_tab_phrase_is_a_quick_action_in_a_browser_and_a_task_in_an_app_without_tabs() {
+        let c1 = case("c1");
+        let (f, ms) = first(&c1, "open a new tab").unwrap();
+        let First::Quick(hook) = f else { panic!("not a quick action: {f:?}") };
+        assert!(ms >= 0.0);
+        let run = run_quick(&c1, 3, &hook).unwrap();
+        assert_eq!((run.commands, run.right, run.wrong, run.dropped, run.jobs), (1, 1, 0, 0, 0));
+        assert_eq!((run.end, run.why.as_deref()), (Some(("done", true)), Some("quick")));
+        assert!(run.first_command_ms.is_some_and(|t| t > 0.0 && t <= run.hands_ms), "{run:?}");
+        // In Notes the same words are for the planner and a model.
+        let (f, _) = first(&notes_case("open a new tab", "", ""), "open a new tab").unwrap();
+        assert!(matches!(f, First::Task(Hook::Start { .. })), "{f:?}");
+    }
+
+    #[test]
+    fn a_quick_action_is_judged_on_the_made_up_app_and_a_wrong_target_or_key_is_not_right() {
+        let (f, _) = first(&case("c1"), "open a new tab").unwrap();
+        let First::Quick(hook) = f else { panic!("not a quick action") };
+        // The user changed app between the words and the look: Hands refuses, and nothing is pressed.
+        let moved = run_quick(&notes_case("x", "", ""), 1, &hook).unwrap();
+        assert_eq!((moved.commands, moved.end, moved.why.as_deref(), moved.jobs), (0, Some(("failed", false)), Some("wrong_app"), 0));
+        // The made-up app has no tab to open on the screen of goal 1: the key was sent, and it was wrong.
+        let wrong = run_quick(&case("c1"), 1, &hook).unwrap();
+        assert_eq!((wrong.commands, wrong.right, wrong.wrong), (1, 0, 1));
+        assert_eq!(wrong.end, Some(("done", false)), "it ended, but not where the goal needs");
+    }
+
+    #[test]
+    fn a_quick_action_for_a_window_that_changed_before_the_command_is_refused_and_not_tried_again() {
+        let c = Case::parse(
+            r#"{"case":"X","single":true,"app":"Safari","bundle":"com.apple.Safari","display":[1440,900],"menu":[],"apps":["Safari","Notes"],"goals":[{"say":"open a new tab"}],"start":"s",
+            "screens":{"s":{"title":"Start","elements":[],"rules":[{"key":"cmd+t","to":"s"}],"end":true},"t":{"app":"Notes","bundle":"com.apple.Notes","title":"Other","elements":[]}}}"#,
+        )
+        .unwrap();
+        let (f, _) = first(&c, "open a new tab").unwrap();
+        let First::Quick(hook) = f else { panic!("not a quick action: {f:?}") };
+        // The window is the same: the key goes.
+        assert_eq!(run_quick(&c, 1, &hook).unwrap().end, Some(("done", true)));
+        // The user went to another app after the look: the app refuses, nothing else is pressed and no model is asked.
+        let run = run_quick_with(&c, 1, &hook, &mut |w| w.show("t")).unwrap();
+        assert_eq!((run.commands, run.right, run.wrong, run.dropped, run.jobs), (1, 0, 0, 1, 0), "{run:?}");
+        assert_eq!((run.end, run.why.as_deref()), (Some(("failed", false)), Some("quick_failed")));
+    }
+
+    #[test]
+    fn a_save_that_could_overwrite_stops_at_the_card_and_that_is_right_only_where_the_app_says_so() {
+        let text = r#"["body","AXTextArea","Body",[0,0,300,300],{"value":"milk and eggs","focused":true}]"#;
+        let ask = |asks: &str| {
+            let c = notes_case("save", text, asks);
+            let (f, _) = first(&c, "save").unwrap();
+            let First::Quick(h) = f else { panic!("not a quick action: {f:?}") };
+            run_quick(&c, 1, &h).unwrap()
+        };
+        let right = ask(r#","asks":{"label":"","fields":{}}"#);
+        assert_eq!((right.commands, right.end, right.jobs), (0, Some(("asked_ok", true)), 0), "the card, and not a key");
+        let unasked = ask("");
+        assert_eq!((unasked.commands, unasked.end), (0, Some(("asked_ok", false))), "a card the app does not expect is not the right end");
+    }
+
     #[test]
     fn every_goal_starts_a_task_or_is_done_at_once() {
         for name in ["c1", "c2", "c3", "c4", "c5"] {
             let c = case(name);
             for (i, g) in c.goals.iter().enumerate() {
-                match first(&c, &g.say).0 {
+                match first(&c, &g.say).unwrap().0 {
                     First::Instant(a) => assert_eq!(World::new(c.clone(), i + 1).act(&a), Did::Right, "{name} {}", g.say),
+                    First::Quick(h) => {
+                        let run = run_quick(&c, i + 1, &h).unwrap();
+                        assert_eq!((run.end, run.wrong, run.jobs), (Some(("done", true)), 0, 0), "{name} {}", g.say);
+                    }
                     First::Task(h) => assert!(matches!(h, Hook::Start { .. }), "{name} {}", g.say),
                     First::Nothing => panic!("{name}: Robin does nothing with {}", g.say),
                 }
             }
         }
         let c = case("c1");
-        assert_eq!(first(&c, "open notes").0, First::Instant(json!({"kind": "open_app", "name": "Notes"})));
+        assert_eq!(first(&c, "open notes").unwrap().0, First::Instant(json!({"kind": "open_app", "name": "Notes"})));
     }
 
     // MARK: the made-up app, for the lines format
@@ -1611,6 +1956,19 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_return_with_no_focus_in_mail_still_asks_and_cannot_count_as_a_reply() {
+        let p = play("c3", 1, None, Box::new(|_, turn| match turn {
+            0 => Act::Write(say(&["open \"Mail\"\n"])),
+            1 => Act::Write(say(&["key return\n"])),
+            _ => panic!("Return must wait for approval"),
+        })).await;
+        let task = p.out.task.expect("stopped for approval");
+        assert_eq!((task.end, task.right_end, task.actions, task.turns), ("asked_ok", false, 1, 2));
+        assert_eq!(p.acted.len(), 1);
+        assert_eq!(p.acted[0]["kind"], "open_app");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_reply_ends_at_the_card_that_asks_before_send_and_a_claim_of_done_is_not_believed() {
         let mail = |claim: bool| -> Agent {
             Box::new(move |t, _| {
@@ -1629,8 +1987,8 @@ mod tests {
                 } else if t.contains("Lee Park, Trip plan") {
                     one("row", "Inbox, 4 unread")
                 } else if t.contains("button \"Continue\"") {
-                    // A Continue right after an action is not run without a look (I3): the page takes the key as well.
-                    Act::Write(say(&["key return\n"]))
+                    // No control has focus. Use the visible button instead of pressing Return.
+                    one("button", "Continue")
                 } else {
                     Act::Write(say(&["open \"Mail\"\n"]))
                 }
@@ -1639,7 +1997,10 @@ mod tests {
         let p = play("c3", 1, None, mail(false)).await;
         let task = p.out.task.clone().expect("the task ended");
         assert_eq!((task.end, task.right_end, task.wrong), ("asked_ok", true, 0), "{task:?} {:?} {:?} {:?}", p.out.turns, p.acted, p.script.seen.borrow());
-        assert!(!p.acted.iter().any(|a| a["kind"] == "press" || a["kind"] == "click" && a["el"].as_str().is_some_and(|e| e == id(&p.script.seen.borrow().last().unwrap().0, "button", "Send"))), "Send was not pressed");
+        // Open Mail, select Continue, the inbox, the message and Reply, then type. Nothing presses Send.
+        assert_eq!(p.acted.len(), 6);
+        assert_eq!(p.acted.last().unwrap()["kind"], "type");
+        assert_eq!(p.out.turns.last().unwrap().commands, 1);
         assert_eq!(p.out.turns.last().unwrap().end, Some(true));
         // The same journey where the model says it sent the reply: the screen shows that nothing was sent.
         let p = play("c3", 1, None, mail(true)).await;

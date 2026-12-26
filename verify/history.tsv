@@ -529,3 +529,7 @@ ts	id	event	commit	hash	note	result
 2026-12-26T21:14:26Z	quick-phrase-path	mutate	03bc171	7fbc60e644224192	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/quick-phrase-path.txt	killed 2 of 2
 2026-12-26T21:15:00Z	instant-grammar	sync	03bc171	5908727a6997a417	Page up and page down set a direction and a full page on the first request. Only a recognised browser accepts reload. The grammar tests caught all three changed-line faults at 03bc171.	holds
 2026-12-26T21:15:03Z	quick-phrase-path	sync	03bc171	7fbc60e644224192	At 03bc171 direct web search, immediate paging, browser reload and explicit restart were exercised with synthetic input. Both changes to restart handling failed the tests. A separate test covers a missing app name between recognition and action.	holds
+2026-12-26T21:28:27Z	bench-judge	run	6b8938c	18f1c50ad2530560	exit 0, 139.9 s	holds
+2026-12-26T21:30:50Z	bench-records	run	6b8938c	a995aa9ea60b73ed	exit 0, 10.5 s	holds
+2026-12-26T21:33:09Z	bench-judge	sync	6b8938c	18f1c50ad2530560	The 6b8938c benchmark uses a fresh engine for each case. The check covers load cutoffs, changed windows, incorrect actions, context-dependent repeats and approval at the end of Mail. Extra integration probes for missing app names and failed submits are separate product failures.	holds
+2026-12-26T21:33:11Z	bench-records	sync	6b8938c	a995aa9ea60b73ed	Compared the benchmark outputs with the unchanged cases. The record tests and three additional CLI checks passed. Timings from this development run are invalid.	holds

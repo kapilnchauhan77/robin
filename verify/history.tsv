@@ -498,3 +498,5 @@ ts	id	event	commit	hash	note	result
 2026-12-26T19:17:10Z	tasks-profile	sync	63aea05	0f79c9f41de4f53d	Checked the real model picker paths, the failed reads and the Save transition. The task tests passed after waiting for the invalid file. They caught all four edits affecting role selection, bundle IDs and draft conflicts.	holds
 2026-12-26T19:58:39Z	status-programs	mutate	63aea05	d94e552620ccf094	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/status-programs.txt	killed 2 of 2
 2026-12-26T20:08:23Z	status-dot	mutate	63aea05	1152fd63bb7c94f7	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/status-dot.txt	killed 3 of 3
+2026-12-26T20:19:55Z	status-programs	sync	d16814a	d94e552620ccf094	The integrated StatusSetup matches 63aea05. The status program tests passed and caught the two changes to how a path is saved or refused.	holds
+2026-12-26T20:19:56Z	status-dot	sync	d16814a	1152fd63bb7c94f7	DotLink and StatusSetup are unchanged from 63aea05. The status tests passed with simulated link and email outcomes and caught all three altered transitions.	holds

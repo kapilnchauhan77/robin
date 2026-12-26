@@ -1600,6 +1600,54 @@ fn a_picked_model_answers_the_next_question_and_costs_no_other_role_its_warm_ses
     assert_eq!(told(&d, "turn"), ["look haiku", "look sonnet"]);
 }
 
+/// Exercise the same messages as the app, with a local fake that logs the model it was actually asked to use.
+fn model_phrase(s: &mut UnixStream, id: i64, phrase: &str) -> Vec<String> {
+    send(s, transcript(id, phrase, true, Some(now_ms() - 50.0)));
+    let mut saved = vec![];
+    let m = play(s, "acknowledge the choice", |m| {
+        assert_ne!(m["type"], "capture_screen", "choosing a model must not ask it a question");
+        if m["type"] == "settings_set" {
+            saved.push(m["key"].as_str().unwrap().to_owned());
+        }
+        m["type"] == "card"
+    });
+    assert_ne!(m["error"], true);
+    saved
+}
+
+#[test]
+fn spoken_pick_keeps_drawing_separate_and_automatic_cancels_the_next_answer() {
+    let (d, mut s) = with_models(serde_json::json!({"model_drawing": "claude/opus"}), "");
+    assert_eq!(model_phrase(&mut s, 1, "Robin, use Sonnet"), ["model_hands", "model_answers"]);
+    set(&d, &mut s, 1, serde_json::json!({"model_hands": "claude/sonnet", "model_answers": "claude/sonnet", "model_drawing": "claude/opus"}));
+    assert!(model_phrase(&mut s, 2, "Robin, use Opus for answers this time").is_empty());
+    assert_eq!(model_phrase(&mut s, 3, "Robin, go back to automatic"), ["model_hands", "model_answers", "model_drawing"]);
+    set(&d, &mut s, 2, serde_json::json!({}));
+    answer(&mut s, 4);
+    assert_eq!(told(&d, "turn"), ["look haiku"], "the cancelled one-time choice cannot run");
+}
+
+#[test]
+fn spoken_pick_waits_for_a_task_across_a_question_and_expires_when_the_task_stops() {
+    let (d, mut s) = with_models(serde_json::json!({}), "");
+    assert!(model_phrase(&mut s, 1, "Robin, use Sonnet this time").is_empty());
+    answer(&mut s, 2);
+    assert_eq!(told(&d, "turn"), ["look haiku"], "a question cannot consume the next task's choice");
+    assert!(model_phrase(&mut s, 3, "Robin, use Opus for answers this time").is_empty());
+    answer(&mut s, 4);
+    assert_eq!(told(&d, "turn look"), ["haiku", "opus"]);
+    send(&mut s, transcript(5, "Robin, type hello", true, Some(now_ms() - 50.0)));
+    play(&mut s, "the first task starts", |_| !told(&d, "turn hands").is_empty());
+    assert_eq!(told(&d, "turn hands")[0], "sonnet", "another role cannot replace the pending task model");
+    send(&mut s, transcript(6, "Robin, stop", true, Some(now_ms() - 50.0)));
+    play(&mut s, "the first task stops", |m| m["type"] == "task_state" && m["phase"] == "stopped");
+    let count = told(&d, "turn hands").len();
+    send(&mut s, transcript(7, "Robin, type goodbye", true, Some(now_ms() - 50.0)));
+    play(&mut s, "the next task starts", |_| told(&d, "turn hands").len() > count);
+    assert_eq!(told(&d, "turn hands")[count], "haiku", "no one-time model is saved");
+    assert_eq!(std::fs::read_to_string(d.dir.join("settings.json")).unwrap(), "{}");
+}
+
 #[test]
 fn a_running_task_keeps_its_model_and_the_next_task_has_the_new_one() {
     let (d, mut s) = with_models(serde_json::json!({}), "");

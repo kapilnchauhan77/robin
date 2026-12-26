@@ -1864,7 +1864,7 @@ mod tests {
             assert_eq!((&f["type"], &f["id"], &f["exclude"]), (&json!("capture_screen"), &json!("l1"), &json!(["Signal", "1Password"])));
             assert!(v(&m, &Rules::default()).get("exclude").is_none());
         }
-        let step = Outgoing::Act { id: "h1.1".into(), task: "h1".into(), step: 1, snapshot: None, action: json!({"kind": "scroll"}) };
+        let step = Outgoing::Act { id: "h1.1".into(), task: "h1".into(), step: 1, snapshot: None, action: json!({"kind": "scroll"}), expect: None };
         assert_eq!(v(&step, &r)["exclude"], json!(["Signal", "1Password"]));
         assert!(v(&Outgoing::ClearInk, &r).get("exclude").is_none());
     }

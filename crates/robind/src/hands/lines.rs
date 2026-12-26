@@ -2172,6 +2172,56 @@ mod tests {
     }
 
     #[test]
+    fn task_picture_policy_blocks_a_late_reply_and_a_queued_turn_in_both_formats() {
+        for format in [Format::Json, Format::Lines] {
+            for when in ["before", "during", "queued"] {
+                let mut h = hands();
+                h.set_format(format);
+                h.set_picture_width(1024);
+                h.set_screenshots(if when == "before" { Screenshots::Never } else { Screenshots::Always });
+                let o = h.on_hook(1000.0, &Hook::Start { utt: 1, goal: "open a note".into(), speech_end: None, trust: Default::default() });
+                let (id, look) = cap(&o).unwrap();
+                assert_eq!(look.width, Some(1024), "{format:?}");
+                assert_eq!(look.picture, Some(if when == "before" { Picture::No } else { Picture::Yes }));
+                let mut sc = screen(&id, "Notes", notes_els());
+                if when == "before" {
+                    sc.image_b64 = None;
+                    (sc.width, sc.height) = (0.0, 0.0);
+                }
+                if when == "during" {
+                    h.set_screenshots(Screenshots::Never);
+                }
+                h.on_screen(1100.0, &sc);
+                if when == "queued" {
+                    h.set_screenshots(Screenshots::Never);
+                }
+                let job = h.take_jobs().pop().expect("the task can continue on its list");
+                for content in std::iter::once(&job.content).chain(job.fresh.as_ref()) {
+                    let blocks = content.as_array().unwrap();
+                    assert!(blocks.iter().all(|b| b["type"] == "text"), "{format:?} {when}");
+                    assert!(blocks.iter().any(|b| b["text"].as_str().is_some_and(|s| s.contains("Note body"))));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn task_picture_policy_offers_settings_for_a_canvas_without_sending_it() {
+        for format in [Format::Json, Format::Lines] {
+            let mut h = hands();
+            h.set_format(format);
+            h.set_screenshots(Screenshots::Never);
+            let request = h.on_hook(1000.0, &Hook::Start { utt: 1, goal: "inspect the chart".into(), speech_end: None, trust: Default::default() });
+            let mut sc = screen(&cap(&request).unwrap().0, "Chart", vec![]);
+            sc.image_b64 = None;
+            let out = h.on_screen(1100.0, &sc);
+            assert!(h.take_jobs().is_empty() && acts(&out).is_empty());
+            assert_eq!(card(&out).as_deref(), Some("I need to see the screen for this. Turn on Screenshots in Settings."));
+            assert_eq!(h.take_states(1100.0).last().and_then(|s| s.fix), Some(TaskFix::Screenshots));
+        }
+    }
+
+    #[test]
     fn the_settings_decide_the_picture_and_what_the_goal_asks_for() {
         for (setting, goal, want) in [
             (Screenshots::Auto, "tidy up", Picture::Auto),

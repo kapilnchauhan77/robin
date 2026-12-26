@@ -316,10 +316,10 @@ struct Brains {
     question: Option<Asked>,
     task: Option<Asked>,
     model_card: Option<ModelCard>,
-    /// The user's click: the models that the request asked again next runs on.
-    once: Option<providers::Once>,
-    /// A spoken pick waits for the next request of its role. Retrying another request has its own model.
-    spoken_once: Option<(Option<Role>, providers::Once)>,
+    /// The next request is a retry when present. Retry on the original model if the user chose Try Again.
+    retry: Option<Option<providers::Once>>,
+    /// Each local role can have its own pending choice. An unrelated question or retry leaves it in place.
+    spoken_once: std::collections::HashMap<Role, providers::Once>,
     /// The model picker's rows changed (a model, an AI): the engine learns them again ("use Sonnet").
     choices_dirty: bool,
     /// The live diagram, to tell it about another model (None while robind starts).
@@ -626,8 +626,8 @@ impl Brains {
     /// Remembers a request in case its model fails. The card about an older one goes, and so does its button.
     fn remember(&mut self, now: f64, role: Role, id: String, what: Option<(Out, Option<Subject>)>) -> Option<Out> {
         // A model for the next task is not for the question asked first.
-        let once = self.once.take().or_else(|| {
-            self.spoken_once.take_if(|(r, _)| r.is_none_or(|r| r == role)).map(|(_, model)| model)
+        let once = self.retry.take().unwrap_or_else(|| {
+            if id.is_empty() { None } else { self.spoken_once.remove(&role) }
         });
         let once = once.map(|o| match role {
             // Its own effort for the model of hard tasks, as `spawn_jobs` asks for.
@@ -712,7 +712,7 @@ impl Brains {
             (providers::Offer::TryAgain, _) => None,
         };
         let Some(a) = (if c.role == Role::Hands { self.task.take() } else { self.question.take() }) else { return (vec![], false) };
-        self.once = once;
+        self.retry = Some(once);
         let Some((what, subject)) = a.what else { return (outs, true) };
         if let Some(s) = subject {
             self.inbox.put(now, s);
@@ -730,6 +730,8 @@ impl Brains {
     fn apply_settings(&mut self, now: f64) -> Vec<Out> {
         let new = self.settings.get();
         let old = std::mem::replace(&mut self.applied, new.clone());
+        if old.model_hands.value != new.model_hands.value { self.spoken_once.remove(&Role::Hands); }
+        if old.model_answers.value != new.model_answers.value { self.spoken_once.remove(&Role::Answers); }
         let mut outs = vec![];
         self.apply_models(now);
         // With what is in effect, which "Robin, quiet" may have changed. The same file again changes nothing: the app may
@@ -2262,7 +2264,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // This looks up the apps on the ignore list: `ignored_seen` starts with all of their names.
     hands.set_context(rules_live.get(), me_live.get());
     let mut b = Brains {
-        look, pool, hands, fast, strong: None, strong_model, hands_brain, chains, found, hands_wait: None, provider_hub, provider_jobs: 0, question: None, task: None, model_card: None, once: None, spoken_once: None, choices_dirty: true, drawing: None, hub, tools_asked: false, mem, offers: Offers::new(),
+        look, pool, hands, fast, strong: None, strong_model, hands_brain, chains, found, hands_wait: None, provider_hub, provider_jobs: 0, question: None, task: None, model_card: None, retry: None, spoken_once: Default::default(), choices_dirty: true, drawing: None, hub, tools_asked: false, mem, offers: Offers::new(),
         ignored_seen: rules_live.get().ignored(), rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, front_sent: Default::default(), tool_call: None, ambient_job: None, ambient_check: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![], model_jobs: vec![], kept: Default::default(),
         notify: Notify::started(now_ms()), notify_card: None, notify_job: None, notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, agents: Agents::new(home_dir()), ev_tx: ev_tx.clone(),
         contacts: Contacts::start(applied.remember_people.value, names_dir.clone()), names_dir, stored_count: 0, names_dirty: true, forget_card: None,
@@ -2754,17 +2756,29 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     queue.push_back(Out::Send(Outgoing::SettingsSet { key: "speak_answers", value: on.into() }));
                 }
                 // "Use Sonnet", "go back to automatic", "which model are you using?" (route::model_reply).
-                Out::Model(said) => {
+                Out::Model(mut said) => {
                     let choices = providers::choices(&b.applied, &b.model_states(), &b.provider_hub.states());
+                    // Recognition uses a cached list. A sign-in or a provider's consent can have changed since.
+                    if let providers::Spoken::Use { choice, .. } = &mut said {
+                        match choices.iter().find(|c| c.value == choice.value) {
+                            Some(current) => *choice = current.clone(),
+                            None => choice.ready = false,
+                        }
+                    }
                     let running = b.hands.mode() != hands::Mode::Idle;
                     let r = robind::route::model_reply(&said, &b.models(), &choices, running);
                     eprintln!("robind: model by voice set={} once={} fix={}", r.set.len(), r.once.is_some(), r.fix);
                     for (key, value) in r.set {
+                        b.spoken_once.retain(|role, _| robind::route::model_key(*role) != key);
                         queue.push_back(Out::Send(Outgoing::SettingsSet { key, value }));
                     }
                     if let Some((value, role)) = r.once {
                         // The next request of that role on this model alone. Automatic takes an earlier pick back.
-                        b.spoken_once = value.and_then(|v| providers::picked(&v, &b.applied)).map(|model| (role, model));
+                        if let Some(model) = value.and_then(|v| providers::picked(&v, &b.applied)) {
+                            b.spoken_once.insert(role, model);
+                        } else {
+                            b.spoken_once.remove(&role);
+                        }
                     }
                     if r.fix {
                         // The bar offers Settings for a state that ended on a provider that is not ready.
@@ -3130,7 +3144,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             hands_hook(b, &h, subject, true, queue);
         }
         // For that task only.
-        b.once = None;
+        b.retry = None;
     }
 
     /// `task_state` for the app, when a task changed.

@@ -499,9 +499,9 @@ pub struct ModelReply {
     pub say: String,
     /// The settings the app writes: the key of the role and the model, or null for Automatic. They stay.
     pub set: Vec<(&'static str, serde_json::Value)>,
-    /// "This time": the model for the next request of the role (any role when None), kept for that one only. A None model
-    /// is Automatic: an earlier pick for the next request is taken back.
-    pub once: Option<(Option<String>, Option<Role>)>,
+    /// A one-time choice applies to the next local task unless the user names another role.
+    /// A missing model cancels an earlier choice for that role.
+    pub once: Option<(Option<String>, Role)>,
     /// The model is not set up: the bar offers Settings.
     pub fix: bool,
 }
@@ -514,7 +514,7 @@ fn noun(r: Role) -> &'static str {
     }
 }
 
-fn key(r: Role) -> &'static str {
+pub fn model_key(r: Role) -> &'static str {
     match r {
         Role::Hands => "model_hands",
         Role::Answers => "model_answers",
@@ -553,6 +553,7 @@ pub fn model_reply(said: &Spoken, models: &Models, choices: &[Choice], running: 
         }
         Spoken::Use { choice, role, once } => (choice, *role, *once),
     };
+    let role = role.or(once.then_some(Role::Hands));
     let name = &choice.name;
     if !choice.ready {
         return ModelReply { fix: true, ..reply(format!("{name} isn\u{2019}t set up.")) };
@@ -573,20 +574,24 @@ pub fn model_reply(said: &Spoken, models: &Models, choices: &[Choice], running: 
         if role == Some(Role::Drawing) {
             return reply("The drawing model can\u{2019}t be changed for one time.".into());
         }
-        let what = match role {
-            Some(Role::Hands) => "task",
-            Some(_) => "answer",
-            None => "request",
-        };
-        let note = keeps(role.unwrap_or(Role::Hands)).filter(|_| role != Some(Role::Answers)).map(|a| format!(" This task keeps {a}.")).unwrap_or_default();
+        let role = role.unwrap_or(Role::Hands);
+        let what = if role == Role::Hands { "task" } else { "answer" };
+        let note = keeps(role).filter(|_| role == Role::Hands).map(|a| format!(" This task keeps {a}.")).unwrap_or_default();
         let say = match &choice.value {
             Some(_) => format!("{name} for the next {what}, then back to what you picked.{note}"),
-            None => format!("Automatic for the next {what}.{note}"),
+            None => format!("Using your usual model for the next {what}.{note}"),
         };
         return ModelReply { once: Some((choice.value.clone(), role)), ..reply(say) };
     }
-    let roles: Vec<Role> = role.map_or_else(|| choice.roles.clone(), |r| vec![r]);
-    let set = roles.iter().map(|r| (key(*r), choice.value.clone().map_or(serde_json::Value::Null, serde_json::Value::String))).collect();
+    let roles: Vec<Role> = match role {
+        Some(r) => vec![r],
+        None if choice.value.is_none() => choice.roles.clone(),
+        None => choice.roles.iter().copied().filter(|r| *r != Role::Drawing).collect(),
+    };
+    if roles.is_empty() {
+        return reply(format!("{name} is only available for drawing."));
+    }
+    let set = roles.iter().map(|r| (model_key(*r), choice.value.clone().map_or(serde_json::Value::Null, serde_json::Value::String))).collect();
     let where_ = list(&roles);
     let note = if roles.contains(&Role::Hands) { keeps(Role::Hands).map(|a| format!(" The task that runs keeps {a}.")).unwrap_or_default() } else { String::new() };
     let say = match &choice.value {
@@ -1086,12 +1091,18 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_pick_is_the_default_of_every_role_the_model_can_do() {
+    fn a_plain_pick_leaves_drawing_alone() {
         let r = said("use Sonnet");
-        assert_eq!(r.set, [("model_hands", "claude/sonnet".into()), ("model_answers", "claude/sonnet".into()), ("model_drawing", "claude/sonnet".into())]);
+        assert_eq!(r.set, [("model_hands", "claude/sonnet".into()), ("model_answers", "claude/sonnet".into())]);
         assert_eq!((r.once, r.fix), (None, false));
-        assert_eq!(r.say, "Sonnet for tasks, answers and drawing from now on.");
-        // Opus does not draw: only the roles it has.
+        assert_eq!(r.say, "Sonnet for tasks and answers from now on.");
+        assert_eq!(said("use Sonnet for drawing").set, [("model_drawing", "claude/sonnet".into())]);
+        // A model offered only for drawing cannot become a task model.
+        let diagram = choice(Some("local/diagram"), "Diagram", true, &[Role::Drawing]);
+        for once in [true, false] {
+            let r = model_reply(&Spoken::Use { choice: diagram.clone(), role: None, once }, &models(), &choices(), false);
+            assert!(r.once.is_none() && r.set.is_empty());
+        }
         let r = model_reply(&Spoken::Use { choice: choice(Some("claude/opus"), "Opus", true, &[Role::Hands, Role::Answers]), role: None, once: false }, &models(), &choices(), false);
         assert_eq!(r.set.iter().map(|s| s.0).collect::<Vec<_>>(), ["model_hands", "model_answers"]);
         assert_eq!(r.say, "Opus for tasks and answers from now on.");
@@ -1108,13 +1119,13 @@ mod tests {
     }
 
     #[test]
-    fn this_time_keeps_the_next_request_only_and_saves_nothing() {
+    fn this_time_defaults_to_the_next_task_and_saves_nothing() {
         let r = said("use Sonnet this time");
-        assert_eq!((r.set.is_empty(), r.once.clone()), (true, Some((Some("claude/sonnet".into()), None))));
-        assert_eq!(r.say, "Sonnet for the next request, then back to what you picked.");
+        assert_eq!((r.set.is_empty(), r.once.clone()), (true, Some((Some("claude/sonnet".into()), Role::Hands))));
+        assert_eq!(r.say, "Sonnet for the next task, then back to what you picked.");
         let r = said("use Haiku for tasks this time");
-        assert_eq!(r.once, Some((Some("claude/haiku".into()), Some(Role::Hands))));
-        assert_eq!(said("use automatic this time").once, Some((None, None)));
+        assert_eq!(r.once, Some((Some("claude/haiku".into()), Role::Hands)));
+        assert_eq!(said("use automatic this time").once, Some((None, Role::Hands)));
         // The drawing runs all the time: there is no next one.
         let r = said("use Sonnet for drawing just this time");
         assert_eq!((r.once, r.set.len()), (None, 0));

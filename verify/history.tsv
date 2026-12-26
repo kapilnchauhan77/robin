@@ -403,5 +403,8 @@ ts	id	event	commit	hash	note	result
 2026-12-26T15:36:05Z	instant-window	run	16437d6	78877c9bff9c776a	exit 0, 132 s	holds
 2026-12-26T15:39:15Z	task-picture	mutate	1511d4c	8d149f5e18944380	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/task-picture.txt	killed 4 of 4
 2026-12-26T15:47:18Z	instant-window	mutate	16437d6	78877c9bff9c776a	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/instant-window.txt	killed 4 of 4
+2026-12-26T16:48:51Z	once-by-role	add	31fa2db	acaccc6b8eaa4ac3	A spoken one-time choice belongs to the next local task unless a different role is named. A question does not consume it. Stopping the task restores the normal model. A general pick leaves drawing unchanged and automatic clears outstanding choices.	unchecked
 2026-12-26T16:50:37Z	approved-jobs	sync	5cd7f57	6e0ecb2874a4beee	The approved project and email checks ran on 8be33f2. Six planted errors failed. The only later change affects the Swift test command.	holds
 2026-12-26T16:51:08Z	task-picture	sync	1511d4c	8d149f5e18944380	The unsigned screenshot cases failed before 1511d4c. Both formats passed after it. Four defects in capture and dispatch were caught, and the 147 task checks passed.	holds
+2026-12-26T17:36:34Z	once-by-role	run	31fa2db	acaccc6b8eaa4ac3	exit 0, 156.6 s	holds
+2026-12-26T17:45:05Z	once-by-role	mutate	31fa2db	acaccc6b8eaa4ac3	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/once-by-role.txt	killed 3 of 3

@@ -552,11 +552,7 @@ pub enum Outgoing {
         #[serde(skip_serializing_if = "Option::is_none")]
         expect: Option<Box<Expect>>,
     },
-    /// Stop typing, key presses, scrolling or dragging for `act{id}` now. The app answers that `act` with `interrupted`.
-    ActCancel {
-        id: String,
-    },
-    /// The task no longer waits for `act{id}`: what the app has not done of it yet, it leaves undone.
+    /// Stop the unfinished part of `act{id}`. The app answers an interrupted action with `interrupted`.
     ActCancel {
         id: String,
     },

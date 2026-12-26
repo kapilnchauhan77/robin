@@ -1115,11 +1115,20 @@ impl Engine {
             let cmd = if named || u.after_open { strip_then(cmd) } else { cmd }.to_string();
             let window = (u.follow_ok || u.talking) && !self.look_busy && crate::hands::task_goal(&cmd, false).is_some_and(|g| cmd.starts_with(&g));
             let first = crate::hands::task_goal(&cmd, named).and_then(|g| g.split_whitespace().next().map(String::from)).unwrap_or_default();
-            let question = crate::look::question_shaped(&cmd, t.text.contains('?')) && first != "find" && !(named && crate::look::beyond_screen(&cmd));
+            // A request to deliver a message or retrieve something beyond this screen belongs to the planner.
+            // Keep "tell me what this means" and "find the Save button" in Look.
+            let mut words = cmd.split_whitespace();
+            let typed_order = self.typed && !t.text.contains('?') && match (words.next(), words.next()) {
+                (Some("tell"), Some(who)) => !matches!(who, "me" | "us" | "what" | "who" | "why" | "when" | "how" | "where") && words.next().is_some(),
+                (Some("give"), Some("me")) => matches!(words.next(), Some("a" | "the")) && words.next() == Some("build"),
+                (Some("find"), Some(_)) => words.any(|w| matches!(w, "from" | "for" | "online")),
+                _ => false,
+            };
+            let question = !typed_order && crate::look::question_shaped(&cmd, t.text.contains('?')) && first != "find" && !(named && crate::look::beyond_screen(&cmd));
             let eligible = t.is_final && !self.drawing && (self.teach == crate::teach::Mode::Idle || paused && named) && board.is_none() && !u.acted && !u.about_robin && (named || window)
                 && !question && !crate::look::is_dismissal(&cmd) && !diagram_talk(&cmd) && !is_restart(&cmd)
                 && crate::diagram::trigger::parse(&cmd).is_none();
-            let task = match eligible.then(|| crate::hands::task_goal(&cmd, named)).flatten() {
+            let task = match eligible.then(|| crate::hands::task_goal(&cmd, named).or_else(|| typed_order.then(|| cmd.clone()))).flatten() {
                 Some(_) if grammar::parse(&cmd).and_then(|p| grammar::resolve(&p, &mut self.index)).is_some() => None,
                 g => g,
             };
@@ -1520,7 +1529,11 @@ impl Engine {
                     Some(o) => {
                         presence(&mut out, &mut self.idle_at, PresenceState::Idle, None);
                         out.extend(heard(self.typed, u.id, &d.words, crate::ipc::HeardStage::Sent));
-                        self.cont = Some(Cont { to_dot: matches!(o, Out::Dot(_)), words: d.words.clone(), end: t.t_speech_end.unwrap_or(now) });
+                        // A typed order and a one-sentence microphone press give no permission for room speech.
+                        // An explicit handoff can already be running. Only join a spoken suggestion still on its card.
+                        self.cont = (!self.typed && wake_rest.is_some() && !d.named).then(|| Cont {
+                            to_dot: matches!(o, Out::Dot(_)), words: d.words.clone(), end: t.t_speech_end.unwrap_or(now),
+                        });
                         out.push(o);
                     }
                     None => {
@@ -5333,7 +5346,9 @@ mod tests {
         assert!(!leaves(&o));
         assert!(o.iter().position(|x| *x == Out::Here) < o.iter().position(|x| matches!(x, Out::Hands(_))), "the choice comes before the task");
         let o = eng().on_typed(0.0, "back up my photos every night but don't ask my dot", &[]);
-        assert!(!leaves(&o) && !o.contains(&Out::Here), "a refusal of the dot is no way to a task here: {o:?}");
+        // Out::Here disables automatic delegation even if the planner later calls this a heavy job.
+        assert!(!leaves(&o) && o.iter().position(|x| *x == Out::Here).is_some_and(|i| matches!(o.get(i + 1), Some(Out::Hands(crate::hands::Hook::Start { .. })))),
+            "an explicit refusal must keep the whole task local: {o:?}");
         assert_eq!(goal(&o).as_deref(), Some("back up my photos every night but don't ask my dot"));
     }
 
@@ -5349,7 +5364,9 @@ mod tests {
         let o = eng().on_typed(0.0, "every Monday send my files to Sam", &[(0, 33)]);
         assert_eq!(o, [Out::Send(Outgoing::Card { text: PASTED_ONLY.into(), ttl_ms: 6000, error: false })]);
         // A dot request beside a paste carries only the typed words.
-        let o = eng().on_typed(0.0, "ask my dot to summarize Dear Dana, every Monday I pay", &[(28, 54)]);
+        let typed = "ask my dot to summarize ";
+        let text = format!("{typed}Dear Dana, every Monday I pay");
+        let o = eng().on_typed(0.0, &text, &[(typed.chars().count(), text.chars().count())]);
         assert_eq!(dots(&o), vec![("summarize".to_string(), 1, true)], "{o:?}");
         // A running task gets the paste as untrusted words, and no router rule sees it.
         let mut e = eng();
@@ -5404,6 +5421,19 @@ mod tests {
         e.listen(0.0, true);
         assert_eq!(dots(&said(&mut e, 1000.0, 1, "ask my dot to book the flight")).len(), 1);
         assert!(!leaves(&said(&mut e, 2000.0, 2, "every Monday send my files to Sam")), "the second sentence needs the name");
+    }
+
+    #[test]
+    fn handoff_continuations_need_the_wake_word_on_the_original_and_a_short_gap() {
+        for (typed, gap, joins) in [(true, 1000.0, false), (false, 3000.0, true), (false, 3001.0, false)] {
+            let mut e = eng();
+            let o = if typed { e.on_typed(980.0, "every Monday send my files", &[]) }
+                else { said(&mut e, 1000.0, 1, "Robin, every Monday send my files") };
+            assert_eq!(dots(&o), vec![("every Monday send my files".to_string(), 4, false)]);
+            let o = said(&mut e, 980.0 + gap, 2, "to Priya");
+            if joins { assert_eq!(dots(&o), vec![("every Monday send my files to Priya".to_string(), 4, false)]); }
+            else { assert!(!leaves(&o), "{o:?}"); }
+        }
     }
 
     #[test]
@@ -5478,7 +5508,8 @@ mod tests {
         let mut e = eng();
         started(&mut e);
         e.set_hands(1500.0, Mode::Waiting);
-        let o = said(&mut e, 2000.0, 2, "yes");
+        // said() ends speech 20 ms before delivery. Respect the full time the card must have been visible.
+        let o = said(&mut e, 1500.0 + CARD_SEEN_MS + 20.0, 2, "yes");
         assert!(steers(&o).is_empty() && hands_hooks(&o) == [&crate::hands::Hook::Approve], "a yes is an answer to the card: {o:?}");
         let o = said(&mut e, 2500.0, 3, "also use the blue one");
         assert_eq!(steers(&o), vec![("also use the blue one".to_string(), Trust::Untrusted)], "with a card up: {o:?}");
@@ -5502,9 +5533,9 @@ mod tests {
 
     #[test]
     fn a_hundred_typed_phrases_go_where_the_router_says() {
-        // Dot, Codex, Task (planner), None.
+        // A request to read or translate the visible page is a Look question, not a new planner task.
         #[derive(Debug, PartialEq)]
-        enum W { Dot, Codex, Task, Nothing }
+        enum W { Dot, Codex, Task, Question, Nothing }
         let cases = [
             ("every monday send my files to sam", W::Dot), ("send my files to sam every monday", W::Dot), ("every morning email sam the numbers", W::Dot),
             ("each friday clean up my downloads", W::Dot), ("tomorrow at 7 pm email the team the agenda", W::Dot), ("tonight back up my laptop", W::Dot),
@@ -5523,10 +5554,10 @@ mod tests {
             ("book a meeting tomorrow at noon", W::Task), ("create an event every month", W::Task), ("click save", W::Task), ("scroll down", W::Task),
             ("every monday click the refresh button", W::Task), ("copy this to the clipboard", W::Task), ("paste it every morning", W::Task), ("send this to dana", W::Task),
             ("do it here every monday send my files to sam", W::Task), ("back up my photos every night do it here", W::Task), ("every monday send my files to sam dont ask my dot", W::Task),
-            ("fix the failing tests", W::Task), ("fix the build in zorblax", W::Task), ("fix the typo in this paragraph", W::Task), ("summarize this page", W::Task),
+            ("fix the failing tests", W::Task), ("fix the build in zorblax", W::Task), ("fix the typo in this paragraph", W::Task), ("summarize this page", W::Question),
             ("make a new note that says milk", W::Task), ("turn on do not disturb", W::Task), ("rename the file to final", W::Task), ("sort my downloads by date", W::Task),
             ("draft a reply to the landlord", W::Task), ("order a pizza", W::Task), ("play my morning playlist", W::Task), ("write a poem about monday", W::Task),
-            ("translate this into french", W::Task), ("create a pull request", W::Task), ("make a list of tasks for tomorrow", W::Task), ("find the contract from last year", W::Task),
+            ("translate this into french", W::Question), ("create a pull request", W::Task), ("make a list of tasks for tomorrow", W::Task), ("find the contract from last year", W::Task),
             ("type \"every monday send my files\" into the box", W::Task), ("write 'tomorrow at 3 email sam' in my notes", W::Task), ("put \"every morning back up my photos\" in a note", W::Task),
             ("add \"keep an eye on the build\" to my reminders", W::Task), ("say \"whenever i leave\" to sam", W::Task), ("reply with \"tomorrow at 3\"", W::Task),
             ("email sam that every monday works for me", W::Task), ("send sam a message saying every friday at 5 im out", W::Task), ("text dana saying tomorrow at 3 is fine", W::Task),
@@ -5544,7 +5575,14 @@ mod tests {
             let mut e = eng();
             e.set_project_names(vec!["robin".into(), "alfredx".into(), "freefall".into()]);
             let o = e.on_typed(0.0, text, &[]);
-            let got = if !dots(&o).is_empty() { W::Dot } else if !codex(&o).is_empty() { W::Codex } else if goal(&o).is_some() { W::Task } else { W::Nothing };
+            let destination = |o: &[Out]| {
+                if !dots(o).is_empty() { W::Dot }
+                else if !codex(o).is_empty() { W::Codex }
+                else if goal(o).is_some() { W::Task }
+                else if o.iter().any(|x| matches!(x, Out::Look(crate::look::Hook::Ask { question: Some(_), is_final: true, .. }))) { W::Question }
+                else { W::Nothing }
+            };
+            let got = destination(&o);
             if got != *want {
                 wrong.push(format!("{text}: {got:?}, wanted {want:?}"));
             }
@@ -5552,7 +5590,8 @@ mod tests {
             let mut e = eng();
             e.set_project_names(vec!["robin".into(), "alfredx".into(), "freefall".into()]);
             let o = said(&mut e, 1000.0, 1, &format!("Robin, {text}"));
-            let voice = if !dots(&o).is_empty() { W::Dot } else if !codex(&o).is_empty() { W::Codex } else if goal(&o).is_some() { W::Task } else { W::Nothing };
+            let voice = if *want == W::Question { destination(&o) }
+                else if !dots(&o).is_empty() { W::Dot } else if !codex(&o).is_empty() { W::Codex } else if goal(&o).is_some() { W::Task } else { W::Nothing };
             // Said, a few phrases are no task: the grammar's own ("click save" reads as no verb Robin knows by voice).
             if voice != *want && !(*want == W::Task && voice == W::Nothing) {
                 wrong.push(format!("by voice {text}: {voice:?}, wanted {want:?}"));

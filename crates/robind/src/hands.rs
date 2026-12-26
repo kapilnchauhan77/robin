@@ -197,7 +197,7 @@ const TASK_VERBS: &[&str] = &[
     "type", "write", "enter", "fill", "click", "press", "tap", "select", "choose", "check", "uncheck", "toggle", "turn",
     "switch", "set", "change", "rename", "move", "drag", "scroll", "close", "minimise", "minimize", "maximise",
     "maximize", "create", "make", "add", "new", "delete", "remove", "clear", "reply", "send", "forward", "compose",
-    "email", "message", "schedule", "book", "save", "export", "copy", "paste", "find", "go", "navigate", "sign", "mute",
+    "email", "message", "schedule", "book", "save", "export", "copy", "paste", "find", "locate", "go", "navigate", "sign", "mute",
     "unmute", "play", "pause", "sort", "search", "remind", "draft", "download", "share", "undo",
 ];
 
@@ -2201,12 +2201,15 @@ impl Hands {
         }
         let ok_img = sc.image_b64.as_deref().is_some_and(|b| !b.is_empty()) && sc.width >= 1.0 && sc.height >= 1.0;
         let ok_display = sc.display.is_some_and(|d| d.w > 0.0 && d.h > 0.0);
+        // In a line task the app can answer with just the accessibility list. A supplied image still has to be valid.
+        let list_only = self.task.as_ref().is_some_and(|t| t.ln.on && sc.task.as_deref() == Some(&t.id))
+            && sc.image_b64.is_none() && !sc.elements.is_empty();
         let err = match sc.error.as_deref() {
             Some("denied") => Some(("no_screen", look::ERR_NO_SCREEN)),
             Some("no_display") => Some(("no_display", look::ERR_NO_DISPLAY)),
             Some("encode_failed") => Some(("encode_failed", look::ERR_ENCODE)),
             Some(_) => Some(("capture_failed", look::ERR_CAPTURE)),
-            None if !(ok_img && ok_display) => Some(("bad_screen", look::ERR_CAPTURE)),
+            None if !ok_display || !(ok_img || list_only) => Some(("bad_screen", look::ERR_CAPTURE)),
             None if look::wallpaper_only(sc) => Some(("restart_needed", look::ERR_RESTART)),
             None => None,
         };
@@ -2771,6 +2774,7 @@ impl Hands {
     /// `opened`: the action opened an app, so its window is read until it is ready.
     fn after_act(&mut self, now: f64, wait: f64, opened: bool, out: &mut Vec<Out>) {
         let t = self.task.as_mut().unwrap();
+        t.record_dropped_action();
         if let Some((kind, at, away)) = t.pause_after_act.take() {
             t.paused_by.push(kind);
             // What the action did still gets its time to show.
@@ -4996,17 +5000,23 @@ mod tests {
     #[test]
     fn typing_and_keys_name_the_control_with_the_focus_they_were_judged_by() {
         // "Next" has the focus: space presses it without the OK.
-        let into = |action: &str| {
+        let into = |action: &str, needs_ok: bool| {
+            let mut h = hands();
             let mut next = el("e1", "AXButton", "Next", 10.0, 10.0);
             next.focused = true;
-            let (_, wire) = act(&planned(&mut hands(), "", vec![next], action)).unwrap();
+            let mut out = planned(&mut h, "", vec![next], action);
+            if needs_ok {
+                assert!(act(&out).is_none() && h.mode() == Mode::Waiting, "{action}: {out:?}");
+                out = h.on_hook(2000.0, &Hook::Approve);
+            }
+            let (_, wire) = act(&out).unwrap_or_else(|| panic!("{action}: {out:?}"));
             wire["into"].as_str().map(String::from)
         };
-        assert_eq!(into(r#"{"kind":"key","keys":"space"}"#).as_deref(), Some("e1"));
-        assert_eq!(into(r#"{"kind":"type","text":"do it","src":"user"}"#).as_deref(), Some("e1"));
-        assert_eq!(into(r#"{"kind":"key","keys":"cmd+n"}"#), None, "a new window, whatever has the focus");
-        // A letter is text only while the field has the focus.
-        assert_eq!(into(r##"{"kind":"key","keys":"#"}"##).as_deref(), Some("e1"));
+        assert_eq!(into(r#"{"kind":"key","keys":"space"}"#, false).as_deref(), Some("e1"));
+        assert_eq!(into(r#"{"kind":"type","text":"do it","src":"user"}"#, false).as_deref(), Some("e1"));
+        assert_eq!(into(r#"{"kind":"key","keys":"cmd+n"}"#, false), None, "a new window, whatever has the focus");
+        // A bare letter needs approval and stays bound to the same control.
+        assert_eq!(into(r##"{"kind":"key","keys":"#"}"##, true).as_deref(), Some("e1"));
     }
 
     #[test]

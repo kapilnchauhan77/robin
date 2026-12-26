@@ -643,7 +643,7 @@ fn looks_like_link(s: &str) -> bool {
 
 /// `[src] text`. A missing source word is `screen`. Text without quotes is read to the end of the line, and only when a
 /// source word stands before it (G6): `Ok(None)` is prose, like "Type the name of the file". `to_word`: a `to` or `=`
-/// may stand between the source word and the text (`set`).
+/// may stand between the source word and quoted text (`set`). Unquoted words are literal.
 fn src_text(c: &mut Cur, to_word: bool) -> R<Option<(Src, String)>> {
     let src = match c.lower().as_deref() {
         Some("user") => Some(Src::User),
@@ -654,7 +654,11 @@ fn src_text(c: &mut Cur, to_word: bool) -> R<Option<(Src, String)>> {
     if src.is_some() {
         c.next();
         if to_word {
+            let start = c.i;
             c.skip_to();
+            if !matches!(c.peek(), Some(Tok::Text(_))) {
+                c.i = start;
+            }
         }
     }
     let text = match c.peek() {

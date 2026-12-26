@@ -123,6 +123,8 @@ pub(super) struct State {
     answers_sent: usize,
     /// How the last batch's lines ended (P10), and why the last one could not be used (P13). Sent once.
     did: Option<String>,
+    /// The user changed course with an action in flight. Its real outcome arrives after the queue was dropped.
+    pending_line: Option<u16>,
     note: Option<String>,
     /// The `hash` of the last look. Missing before the first.
     hash: Option<String>,
@@ -165,6 +167,7 @@ impl State {
             steers_sent: 0,
             answers_sent: 0,
             did: None,
+            pending_line: None,
             note: None,
             hash: None,
             // V7: the goal asks about looks.
@@ -459,10 +462,28 @@ impl Task {
     /// late line of its turn is dropped (the attempt number moved on).
     pub(super) fn drop_batch(&mut self) {
         if let Some(run) = self.run.take() {
+            if matches!(self.phase, Phase::Act { .. }) {
+                self.ln.pending_line = Some(run.line);
+            }
             self.ln.did = Some(run.did_text()).filter(|d| !d.is_empty());
             self.ln.sent_first |= self.ln.turns > 0;
             self.attempt += 1;
         }
+    }
+
+    pub(super) fn record_dropped_action(&mut self) {
+        let Some(line) = self.ln.pending_line.take() else { return };
+        let result = match self.steps.last() {
+            Some(step) if step.ok => "ok",
+            Some(step) if !step.unknown => "failed",
+            _ => "may have happened, do not repeat",
+        };
+        let mut did = format!("{line} {result}");
+        if let Some(rest) = self.ln.did.take() {
+            did.push_str(", ");
+            did.push_str(&rest);
+        }
+        self.ln.did = Some(did);
     }
 
     /// The lines that wait will not run (I12). What is in flight finishes.
@@ -691,13 +712,23 @@ struct Extra {
     keyboard: bool,
 }
 
-fn private_host(host: &str) -> bool {
-    let h = host.to_lowercase();
-    if h == "localhost" || h == "::1" || h == "[::1]" || h.ends_with(".local") {
-        return true;
+fn private_host(authority: &str) -> bool {
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        let Some((address, tail)) = v6.split_once(']') else { return false };
+        if !tail.is_empty() && !tail.starts_with(':') { return false; }
+        (address, tail.strip_prefix(':'))
+    } else {
+        authority.split_once(':').map_or((authority, None), |(h, p)| (h, Some(p)))
+    };
+    if port.is_some_and(|p| !p.bytes().all(|b| b.is_ascii_digit()) || !matches!(p.parse::<u16>(), Ok(1..))) {
+        return false;
     }
-    let p: Vec<u32> = h.split('.').map_while(|x| x.parse().ok()).collect();
-    matches!(p[..], [127, ..] | [10, ..] | [192, 168, ..]) || matches!(p[..], [172, b, ..] if (16..=31).contains(&b))
+    match host.parse::<std::net::IpAddr>() {
+        Ok(a) => a.is_loopback() || matches!(a, std::net::IpAddr::V4(v4) if v4.is_private()),
+        Err(_) => host == "localhost" || host.ends_with(".local") && host.split('.').all(|part| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        }),
+    }
 }
 
 /// A link as `open_url` takes it: `https`, `mailto`, `http` for this Mac and private networks, a bare domain as `https`.
@@ -711,7 +742,8 @@ fn url_of(what: &str) -> Option<String> {
         return Some(w.to_string());
     }
     if let Some(rest) = l.strip_prefix("http://") {
-        return private_host(&host_of(rest)).then(|| w.to_string());
+        let authority = rest.split(['/', '?', '#']).next()?;
+        return private_host(authority).then(|| w.to_string());
     }
     let bare = !w.contains("://") && !w.starts_with(['/', '~', '.']) && w.contains('.') && !w.ends_with('.');
     bare.then(|| format!("https://{w}"))
@@ -1056,9 +1088,15 @@ impl Hands {
             let run = t.run.as_mut().unwrap();
             if let Some((app, since)) = run.opened.clone() {
                 let front = run.cur.as_ref().map(|p| p.app.clone()).filter(|a| !a.is_empty()).or(front_now.clone()).unwrap_or_default();
-                if fronts(&front, &app) || front_now.as_deref().is_some_and(|f| fronts(f, &app)) {
+                if fronts(&front, &app) && front_now.as_deref().is_none_or(|f| fronts(f, &app)) {
                     run.opened = None;
                     run.front_until = None;
+                } else if front_now.as_deref().is_some_and(|f| fronts(f, &app)) {
+                    // The notification has an app name but no PID or focus. Read the new window before typing.
+                    run.results.push((n, Did::NotRun));
+                    run.note = Some(format!("line {n} needs a fresh look at the opened app"));
+                    self.drop_rest();
+                    return Flow::Next;
                 } else if now - since < FRONT_WAIT_MS {
                     run.front_until = Some(since + FRONT_WAIT_MS);
                     run.queue.push_front(Entry::Cmd(n, key_or_type(&action)));
@@ -1118,8 +1156,9 @@ impl Hands {
                 return Flow::Stop;
             }
             Checked::Bad(_) => {
-                // The model named something that is not there. It is told which line, and looks again.
+                // The model named something that is not there. V5 calls for a picture on the next look.
                 let t = self.task.as_mut().unwrap();
+                t.ln.picture = true;
                 t.ln.failed += 1;
                 let run = t.run.as_mut().unwrap();
                 run.results.push((n, Did::Failed(why_failed(Some("target")))));
@@ -1241,7 +1280,7 @@ impl Hands {
     fn finish_batch(&mut self, now: f64, out: &mut Vec<Out>) {
         let Some(t) = self.task.as_mut() else { return };
         let Some(run) = t.run.take() else { return };
-        t.attempt += 1;
+        // With no run, wants() and on_line() already reject late output. Only start_batch allocates the next id.
         t.ln.batches += 1;
         t.ln.prose += run.prose;
         let did = run.did_text();
@@ -1253,7 +1292,7 @@ impl Hands {
                 if !t.ln.retried {
                     t.ln.retried = true;
                     t.ln.retried_now = true;
-                    t.ln.turns = t.ln.turns.saturating_sub(0);
+                    t.ln.sent_first = false;
                     return self.start_batch(now, out);
                 }
                 let text = look::model_down(e).unwrap_or(ERR_MODEL);
@@ -1270,8 +1309,8 @@ impl Hands {
             }
             t.ln.last_batch = run.sigs.clone();
             if t.ln.batch_repeats >= 1 {
-                t.repeats += 1;
-                if t.repeats >= 2 {
+                // One repeated action in a one-line batch is one repeat, even when the batch also matches.
+                if t.ln.batch_repeats >= 2 {
                     return self.end(now, "failed", "loop", Some((ERR_LOOP, true)), out);
                 }
             }
@@ -1293,6 +1332,9 @@ impl Hands {
         if let Some(text) = run.done.clone() {
             // A batch that only said `done` is answered from the look the model had.
             if run.ran == 0 {
+                if t.ln.claims > 0 {
+                    return self.end(now, "failed", "unproven", Some((ERR_UNSURE, true)), out);
+                }
                 return self.finish_done(now, text, out);
             }
             let clean = run.results.iter().all(|(_, d)| *d == Did::Ok) && !run.ok_card && !run.data && run.queue.is_empty();
@@ -1652,7 +1694,8 @@ mod tests {
         let o = h.on_hook(now, &Hook::Start { utt: 1, goal: goal.into(), speech_end: Some(now), trust: Default::default() });
         let (id, look) = cap(&o).expect("a look");
         assert!(look.settle.is_none(), "the first look does not wait for a change");
-        assert_eq!((look.task.as_deref(), look.picture), (Some("h1"), Some(Picture::Auto)));
+        let picture = if h.cfg.images { Picture::Auto } else { Picture::No };
+        assert_eq!((look.task.as_deref(), look.picture), (Some("h1"), Some(picture)));
         h.on_screen(now + 50.0, &screen(&id, "Notes", notes_els()));
         let mut j = h.take_jobs();
         assert_eq!(j.len(), 1, "one job for the first batch");
@@ -1720,17 +1763,20 @@ mod tests {
         let job = start(&mut h, "make a new note that says buy milk", 1000.0);
         assert!(h.wants(&job.id, job.attempt));
         let text = job.content[1]["text"].as_str().unwrap();
-        assert!(text.contains("<goal>make a new note that says buy milk</goal>") && text.contains("e4 button \"New Note\"") && text.contains("e9 text area \"Note body\" empty focused"), "{text}");
+        assert!(text.contains("<goal>make a new note that says buy milk</goal>") && text.contains("e4 button \"New Note\"") && text.contains("e9 text area \"Note body\" [0,200,120,40] empty focused"), "{text}");
         assert!(job.content[0]["type"] == "image", "a picture came: it goes");
         // The model writes `open` and the rest comes later: the first line runs at once.
-        let o = write(&mut h, 1100.0, &job, "open \"Notes\"\n", 3);
+        let mut feed = Feed::new();
+        let mut part = |h: &mut Hands, at, text: &str| feed.push(text).into_iter()
+            .flat_map(|line| h.on_line(at, &job.id, job.attempt, line)).collect::<Vec<_>>();
+        let o = part(&mut h, 1100.0, "open \"Notes\"\n");
         let a = acts(&o);
         assert_eq!(a.len(), 1, "the line ran before the turn ended");
         assert_eq!(a[0].1["kind"], "open_app");
         let Some(Outgoing::Act { expect, .. }) = sends(&o).into_iter().find(|m| matches!(m, Outgoing::Act { .. })) else { panic!() };
         assert!(expect.is_some(), "lines say what they judged");
         // More lines wait while it is in flight.
-        let o = write(&mut h, 1110.0, &job, "open \"Notes\"\nclick e4\ntype user \"buy milk\"\ndone \"Made the note.\"\n", 5);
+        let o = part(&mut h, 1110.0, "open \"Notes\"\nclick e4\ntype user \"buy milk\"\ndone \"Made the note.\"\n");
         assert!(acts(&o).is_empty(), "nothing goes while an action is in flight");
         let o = result(&mut h, 1200.0, &a[0].0, Some(after("Notes", "All iCloud")));
         let a2 = acts(&o);
@@ -1763,7 +1809,7 @@ mod tests {
     fn done_that_the_look_cannot_prove_goes_to_the_model_once_more_with_a_picture_and_a_second_one_ends_unsure() {
         let mut h = hands();
         let job = start(&mut h, "send the report", 1000.0);
-        let o = write(&mut h, 1100.0, &job, "click e8\ndone\n", 100);
+        let o = write(&mut h, 1100.0, &job, "click e4\ndone\n", 100);
         let (id, _) = acts(&o).remove(0);
         result(&mut h, 1200.0, &id, Some(after("Notes", "All iCloud")));
         let o = end_stream(&mut h, 1210.0, &job);
@@ -1779,21 +1825,21 @@ mod tests {
         let o = end_stream(&mut h, 1510.0, &job2);
         assert!(acts(&o).is_empty() && cap(&o).is_none(), "a batch that only says done is answered from the look the model had");
         assert_eq!(h.mode(), Mode::Idle, "{o:?}");
-        assert_eq!(card(&o).as_deref(), Some("Sent."), "a batch with no action needs no check");
+        assert_eq!(card(&o).as_deref(), Some(ERR_UNSURE), "repeating done cannot prove the earlier action");
     }
 
     #[test]
     fn an_unproved_done_twice_ends_with_the_words_that_say_so() {
         let mut h = hands();
         let job = start(&mut h, "tidy up", 1000.0);
-        let o = write(&mut h, 1100.0, &job, "click e8\ndone\n", 100);
+        let o = write(&mut h, 1100.0, &job, "click e4\ndone\n", 100);
         let (id, _) = acts(&o).remove(0);
         result(&mut h, 1200.0, &id, Some(after("Notes", "All iCloud")));
         let o = end_stream(&mut h, 1210.0, &job);
         let (cid, _) = cap(&o).unwrap();
         h.on_screen(1400.0, &screen(&cid, "Notes", notes_els()));
         let job2 = h.take_jobs().pop().unwrap();
-        let o = write(&mut h, 1500.0, &job2, "click e8\ndone\n", 100);
+        let o = write(&mut h, 1500.0, &job2, "click e4\ndone\n", 100);
         let (id, _) = acts(&o).remove(0);
         result(&mut h, 1600.0, &id, Some(after("Notes", "All iCloud")));
         let o = end_stream(&mut h, 1610.0, &job2);
@@ -2105,13 +2151,13 @@ mod tests {
         // With a picture the positions come too, in the picture's pixels.
         let mut h = hands();
         let job = start(&mut h, "tidy up", 1000.0);
-        assert!(job.content[1]["text"].as_str().unwrap().contains("e4 button \"New Note\" [20,0,120,40]"), "{}", job.content[1]["text"]);
+        assert!(job.content[1]["text"].as_str().unwrap().contains("e4 button \"New Note\" [20,20,120,40]"), "{}", job.content[1]["text"]);
         // A model that cannot take pictures gets none, and always positions.
         let mut h = hands();
         h.set_sees_images(false);
         let job = start(&mut h, "tidy up", 1000.0);
         assert_eq!(job.content.as_array().unwrap().len(), 1);
-        assert!(job.content[0]["text"].as_str().unwrap().contains("[20,0,120,40]"));
+        assert!(job.content[0]["text"].as_str().unwrap().contains("[20,20,120,40]"));
     }
 
     #[test]
@@ -2169,12 +2215,13 @@ mod tests {
         let all = serde_json::to_string(&job.content).unwrap();
         assert!(!all.contains("hunter2"), "{all}");
         assert!(all.contains("e5 password field"));
+        // The password must not be retained even while the task is still alive.
+        assert!(!h.task.as_ref().unwrap().ln.seen.copied("hunter2hunter2", ""));
         // Typing into it is refused.
         let o = write(&mut h, 1100.0, &job, "set e5 user \"x\"\n", 100);
         assert!(acts(&o).is_empty());
         assert!(card(&o).is_some_and(|c| c.contains("password")), "{o:?}");
-        // What was in it is not in the origin check either.
-        assert!(!h.task.as_ref().map_or(true, |t| t.ln.seen.copied("hunter2hunter2", "")), "no task any more");
+        assert_eq!(h.mode(), Mode::Idle);
     }
 
     #[test]
@@ -2272,9 +2319,16 @@ mod tests {
         assert!(acts(&o).is_empty(), "{o:?}");
         assert!(h.next_deadline().is_some_and(|d| d <= 1100.0 + FRONT_WAIT_MS + 1.0));
         // Notes comes to the front before the limit.
-        h.set_front_app(1500.0, Some("Notes".into()));
-        let o = h.tick(1500.0);
-        assert_eq!(acts(&o).len(), 1, "{o:?}");
+        let o = h.set_front_app(1500.0, Some("Notes".into()));
+        assert!(acts(&o).is_empty(), "Safari's target cannot be reused");
+        let (cid, _) = cap(&o).expect("get the PID and focus in Notes");
+        let mut sc = screen(&cid, "Notes", notes_els());
+        sc.pid = Some(901);
+        h.on_screen(1530.0, &sc);
+        let j = h.take_jobs().pop().unwrap();
+        let o = write(&mut h, 1550.0, &j, "type user \"hi\"\n", 100);
+        assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Act { expect: Some(e), action, .. }
+            if e.pid == Some(901) && action["into"] == "e9" && action["text"] == "hi")), "{o:?}");
         // And once more: it never does.
         let mut h = hands();
         let job = start(&mut h, "write a note", 1000.0);
@@ -2352,7 +2406,7 @@ mod tests {
             h.set_people(vec!["Sam Rivera in Slack".into()]);
             h.set_history(Some("<user_history>Sam is a friend. ZQXHIST</user_history>\n".into()));
         }
-        let mut sc = |id: &str| {
+        let sc = |id: &str| {
             let mut els = notes_els();
             els.push(el("e12", "AXTextField", "Search", 10.0, 10.0));
             els[4].value = Some("recipes".into());
@@ -2409,10 +2463,18 @@ mod tests {
         let (id, _) = acts(&o).remove(0);
         result(&mut h, 1200.0, &id, Some(after("Notes", "All iCloud")));
         let o = end_stream(&mut h, 1210.0, &job);
-        h.on_hook(1220.0, &Hook::Steer { text: "and make it a list".into(), trust: Trust::User });
-        let _ = o;
-        let cid = cap_any(&h.on_hook(1230.0, &Hook::Steer { text: "bold".into(), trust: Trust::User }));
-        let _ = cid;
+        let cid = cap_any(&o);
+        for add in ["and make it a list", "bold"] {
+            let o = h.on_hook(1220.0, &Hook::Steer { text: add.into(), trust: Trust::User });
+            assert!(cap(&o).is_none(), "the current capture already covers it");
+        }
+        h.on_screen(1300.0, &screen(&cid, "Notes", notes_els()));
+        let j = h.take_jobs().pop().unwrap();
+        let (kept, fresh) = (j.content.to_string(), j.fresh.unwrap().to_string());
+        for message in [&kept, &fresh] {
+            assert!(message.contains("and make it a list") && message.contains("bold"), "{message}");
+        }
+        assert!(!kept.contains("write a note") && fresh.contains("write a note"));
     }
 
     #[test]
@@ -2508,6 +2570,10 @@ mod tests {
         assert_eq!(url_of("mailto:x@y.example"), Some("mailto:x@y.example".into()));
         assert!(url_of("http://localhost:3000/a").is_some() && url_of("http://192.168.1.4/").is_some() && url_of("http://10.0.0.2").is_some() && url_of("http://172.20.1.1").is_some());
         assert!(url_of("http://example.com").is_none() && url_of("http://172.32.0.1").is_none() && url_of("http://8.8.8.8").is_none());
+        for bad in ["10.attacker.test", "192.168.1.4.test", "www.localhost", "127.0.0.1@other.test", "localhost:65536", "127.0.0.1:0"] {
+            assert!(url_of(&format!("http://{bad}/")).is_none(), "{bad}");
+        }
+        assert!(url_of("http://[::1]:8000").is_some());
         assert!(url_of("javascript:alert(1)").is_none() && url_of("file:///etc/passwd").is_none() && url_of("/Users/me/a.pdf").is_none() && url_of("a b.example").is_none());
     }
 }

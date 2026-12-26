@@ -337,3 +337,4 @@ ts	id	event	commit	hash	note	result
 2026-12-26T11:56:01Z	bar-contrast	add	42c2272	75a57cb5cca494ff	Error messages and history labels maintain at least 4.5 to 1 contrast in the rendered command bar over light and dark windows.	unchecked
 2026-12-26T14:31:06Z	bar-contrast	run	f3cf27f	45072a5c5e2e1bc3	exit 0, 451.4 s	holds
 2026-12-26T18:38:04Z	bar-contrast	mutate	f3cf27f	45072a5c5e2e1bc3	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/bar-contrast.txt	killed 1 of 1
+2026-12-26T18:38:38Z	bar-contrast	sync	bc5ef27	45072a5c5e2e1bc3	The tint is a sublayer under the controls and follows the full bar frame. The offscreen regression caught its removal and both appearances exceed 4.5 to 1.	holds

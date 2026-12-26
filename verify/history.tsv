@@ -368,6 +368,9 @@ ts	id	event	commit	hash	note	result
 2026-12-26T10:37:40Z	line-tasks	mutate	7adde94	09461166299f16df	killed 10, survived 0, invalid 0. 10 planted. Report in verify/mutation/line-tasks.txt	killed 10 of 10
 2026-12-26T10:37:41Z	input-routes	run	7adde94	3e24f3bb86383b5e	exit 0, 20.6 s	holds
 2026-12-26T10:38:33Z	task-picture	add	8be33f2	d24c2e533f82c44e	A task uses the selected width. Never suppresses pictures at capture and before model dispatch in either format, including a late reply. Text remains usable and a blank canvas offers Settings.	unchecked
+2026-12-26T10:40:21Z	status-programs	add	04c8cd8	f5f88779f518bf13	A program path is written only as a full path and only the key of that AI changes, every other key and unknown field stays; a path that robind refuses is put back to what the file had and the field says so; an environment variable, an older robind and a missing robind change nothing; the program is never run	unchecked
+2026-12-26T10:40:21Z	status-dot	add	04c8cd8	263de50260088f9b	dot_confirmed is written only by the user's click, after a link that macOS opened for that request or after a test email was asked for, and is cleared with any change of channel, address or sender; the three email keys are written together or none; a reconnect, a late answer, a closed tab or an older robind opens, sends and confirms nothing	unchecked
+2026-12-26T10:40:22Z	status-dot-test	add	04c8cd8	6408079ae16c3cde	dot_test shows the card of an email to the dot with both addresses and the fixed text and sends nothing before its own click; without the email channel it starts no draft, no job and no entry; a reply to it sets nothing	unchecked
 2026-12-26T10:42:23Z	input-routes	mutate	7adde94	3e24f3bb86383b5e	killed 7, survived 0, invalid 0. 7 planted. Report in verify/mutation/input-routes.txt	killed 7 of 7
 2026-12-26T10:42:24Z	bar-and-voice	run	7adde94	858019a488c5d879	exit 0, 176.3 s	holds
 2026-12-26T10:49:03Z	lines-change-lists	add	e4a0b82	ed42e3c834557253	A kept conversation is sent only what changed since the list it was last told, with every string through one_line. The whole list goes out for a new window, app, title, alert, a cut list, more than 200 elements, the ninth change list in a row and when over 60% changed, and for a conversation that did not hear the message before. A password field is in neither list with its value, its emptiness or its length. Each message of a task is numbered and names the one it goes on from	unchecked
@@ -398,6 +401,9 @@ ts	id	event	commit	hash	note	result
 2026-12-26T11:53:05Z	provider-sheet	mutate	8be33f2	917de4f338545da6	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/provider-sheet.txt	killed 4 of 4
 2026-12-26T11:56:01Z	bar-contrast	add	42c2272	75a57cb5cca494ff	Error messages and history labels maintain at least 4.5 to 1 contrast in the rendered command bar over light and dark windows.	unchecked
 2026-12-26T11:56:19Z	mail-dispatch	amend	5cd7f57	7c746da5798ecbf6	was {"property":"Only a Dot task can ask Mail to send its message. A stopped task does nothing, a missing response leaves the send uncertain, and the reference cannot be sent again.","covers":"native/macos/Robin/Sources/Skills.swift,native/macos/Robin/Sources/Hands.swift","command":"./scripts/test-swift.sh","level":"sampled"} evidence: The second Swift compilation reached its 600 s limit. DotTests drives the complete simulated Mail handoff, including Hands and the script adapter.	unchecked
+2026-12-26T12:00:01Z	opencode-contained	add	7fb4028	a4322a0eb1a34887	OpenCode is never started by open; its server runs only in a private folder with a bare environment, a loopback port owned by its own process group and a password, denies every tool, answers only completed text of this turn (no tools, reasoning, errors, stale answers), and is killed with its folder removed when dropped; unverifiable isolation is refused	unchecked
+2026-12-26T12:00:03Z	local-password	add	7fb4028	b1d03e23d1715b8e	The local password is sent as Basic auth only to a loopback IP literal over plain http, never to a name or another host, and a key still goes only over a secure connection; a secure body framed by close ends whole, one with a length that is cut fails	unchecked
+2026-12-26T12:00:04Z	provider-effort-learned	add	7fb4028	6385e23829380ac6	reasoning_effort is sent only on the OpenAI-style wire, a refusal of its value raises the floor and an unknown field drops it (at most 4 lessons), a too-large answer halves a context of 4000 or more once per turn, lessons are kept per provider address and model, a changed address never gets the prior conversation, and hidden reasoning and tool fields are never an answer	unchecked
 2026-12-26T12:00:08Z	provider-destination	run	8be33f2	3dfa054f65215736	exit 0, 375.2 s	holds
 2026-12-26T12:00:47Z	voice-remainder	add	11b3ff7	3628ae141eb718df	Closing an answer drops the queued and later parts of its speech, reports them as stopped and lets the next answer play. A new daemon can reuse the answer id.	unchecked
 2026-12-26T12:08:00Z	acts-where-judged	mutate	7adde94	b8711c27d2eb4433	killed 7, survived 0, invalid 0. 7 planted. Report in verify/mutation/acts-where-judged.txt	killed 7 of 7
@@ -421,20 +427,44 @@ ts	id	event	commit	hash	note	result
 2026-12-26T14:09:21Z	lines-model-choice	mutate	e4a0b82	9f682d56968edd60	killed 5, survived 0, invalid 0. 5 planted. Report in verify/mutation/lines-model-choice.txt	killed 5 of 5
 2026-12-26T14:10:20Z	first-sentence-speech	run	7754e34	9a6b7a6e6a562b44	exit 0, 91.2 s	holds
 2026-12-26T14:19:34Z	mail-dispatch	run	5cd7f57	7c746da5798ecbf6	exit 0, 133.4 s	holds
+2026-12-26T14:19:52Z	tasks-app-notes-text	add	8be33f2	9da65caeb1b1f73c	An edit of apps.md changes only the heading and notes of its one app: text before the first heading, other sections, lines that are not notes and the line endings stay byte for byte, text typed as a heading stays a note, an app that is not as the user saw it, one that is there twice and an ID that is not one are refused, and 12 notes, 200 characters, 60 apps and 64 KiB are never passed	unchecked
+2026-12-26T14:19:55Z	tasks-app-notes-text	run	8be33f2	9da65caeb1b1f73c	exit 0, 2.7 s	holds
+2026-12-26T14:23:10Z	tasks-app-notes-text	mutate	8be33f2	9da65caeb1b1f73c	killed 21, survived 6, invalid 0. 27 planted. Report in verify/mutation/tasks-app-notes-text.txt	killed 21 of 27
+2026-12-26T14:26:30Z	tasks-app-notes-text	mutate	8be33f2	9da65caeb1b1f73c	killed 26, survived 1, invalid 0. 27 planted. Report in verify/mutation/tasks-app-notes-text.txt	killed 26 of 27
 2026-12-26T14:30:41Z	lines-kept-conversation	mutate	e4a0b82	82381adcfda53591	killed 5, survived 0, invalid 0. 5 planted. Report in verify/mutation/lines-kept-conversation.txt	killed 5 of 5
 2026-12-26T14:31:06Z	bar-contrast	run	f3cf27f	45072a5c5e2e1bc3	exit 0, 451.4 s	holds
 2026-12-26T14:35:06Z	mail-dispatch	mutate	5cd7f57	7c746da5798ecbf6	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/mail-dispatch.txt	killed 3 of 3
+2026-12-26T14:35:15Z	opencode-contained	run	7fb4028	a4322a0eb1a34887	timed out after 600 s, 600.2 s	broken
+2026-12-26T14:45:28Z	local-password	run	7fb4028	b1d03e23d1715b8e	timed out after 600 s, 600.1 s	broken
+2026-12-26T14:53:20Z	voice-language-choice	add	75e8562	b76874621a778312	The chosen language is written only after its model is installed and the recogniser started; a failed choice leaves the previous recogniser and the stored value, browsing and startup never download, only Download does, and nothing is approved by the app	unchecked
+2026-12-26T14:53:33Z	voice-words-at-cap	add	75e8562	c18330edd008c9e8	The contextual strings stay within the cap, a chosen language replaces the English command phrases and never adds yes words, and the wake word, apps, projects and sites keep their place under the same limit	unchecked
+2026-12-26T14:55:42Z	provider-effort-learned	run	7fb4028	6385e23829380ac6	timed out after 600 s, 600.1 s	broken
 2026-12-26T14:59:34Z	lines-change-lists	mutate	e4a0b82	ed42e3c834557253	killed 2 (2 by a timeout), survived 0, invalid 0. 2 planted. Report in verify/mutation/lines-change-lists.txt	killed 2 of 2
 2026-12-26T15:00:09Z	voice-remainder	run	11b3ff7	3628ae141eb718df	exit 0, 547.6 s	holds
+2026-12-26T15:24:59Z	status-dot-test	run	04c8cd8	6408079ae16c3cde	exit 0, 9.9 s	holds
+2026-12-26T15:25:11Z	status-programs	run	04c8cd8	d94e552620ccf094	exit 0, 123.1 s	holds
 2026-12-26T15:25:49Z	voice-remainder	mutate	11b3ff7	3628ae141eb718df	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/voice-remainder.txt	killed 2 of 2
+2026-12-26T15:27:16Z	status-dot	run	04c8cd8	1152fd63bb7c94f7	exit 0, 96 s	holds
 2026-12-26T15:32:46Z	task-picture	run	1511d4c	8d149f5e18944380	exit 0, 179.1 s	holds
 2026-12-26T15:36:05Z	instant-window	run	16437d6	78877c9bff9c776a	exit 0, 132 s	holds
 2026-12-26T15:39:15Z	task-picture	mutate	1511d4c	8d149f5e18944380	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/task-picture.txt	killed 4 of 4
 2026-12-26T15:47:18Z	instant-window	mutate	16437d6	78877c9bff9c776a	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/instant-window.txt	killed 4 of 4
+2026-12-26T15:52:13Z	voice-language-choice	run	75e8562	24d4854b566f68dd	exit 0, 3 s	holds
+2026-12-26T15:52:17Z	voice-words-at-cap	run	75e8562	75e97094a873c7c9	exit 0, 2.8 s	holds
+2026-12-26T15:53:30Z	voice-language-choice	mutate	75e8562	24d4854b566f68dd	killed 15, survived 5, invalid 0. 20 planted. Report in verify/mutation/voice-language-choice.txt	killed 15 of 20
+2026-12-26T15:53:46Z	voice-words-at-cap	mutate	75e8562	75e97094a873c7c9	killed 3, survived 1, invalid 0. 4 planted. Report in verify/mutation/voice-words-at-cap.txt	killed 3 of 4
+2026-12-26T15:56:08Z	voice-language-choice	mutate	75e8562	24d4854b566f68dd	killed 20, survived 0, invalid 0. 20 planted. Report in verify/mutation/voice-language-choice.txt	killed 20 of 20
+2026-12-26T15:56:25Z	voice-words-at-cap	mutate	75e8562	75e97094a873c7c9	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/voice-words-at-cap.txt	killed 4 of 4
+2026-12-26T15:56:53Z	ears-language	add	75e8562	e136a3bf015e796f	A non-English transcript carries the language it was heard in and an English one carries none; a result of an older recogniser or of another language is never sent under the running one; an answer in a language with no installed voice is not read in another	unchecked
+2026-12-26T15:56:59Z	ears-language	run	75e8562	e136a3bf015e796f	exit 0, 119.2 s	holds
+2026-12-26T16:13:20Z	ears-language	mutate	75e8562	e136a3bf015e796f	killed 5, survived 0, invalid 0. 5 planted. Report in verify/mutation/ears-language.txt	killed 5 of 5
+2026-12-26T16:13:36Z	voice-language-choice	sync	75e8562	24d4854b566f68dd	Read VoiceLanguage, Tongues, VoiceChoice as built: the value is written after install and probe, a failed choice keeps the old recogniser, only Download installs. 20 planted defects, all caught.	holds
+2026-12-26T16:13:37Z	voice-words-at-cap	sync	75e8562	75e97094a873c7c9	Read Vocabulary.compose and phrases: cap 300 kept, language phrases replace the English ones, no yes words, sites reserved. 4 of 4 planted defects caught.	holds
 2026-12-26T16:48:51Z	once-by-role	add	31fa2db	acaccc6b8eaa4ac3	A spoken one-time choice belongs to the next local task unless a different role is named. A question does not consume it. Stopping the task restores the normal model. A general pick leaves drawing unchanged and automatic clears outstanding choices.	unchecked
 2026-12-26T16:50:37Z	approved-jobs	sync	5cd7f57	6e0ecb2874a4beee	The approved project and email checks ran on 8be33f2. Six planted errors failed. The only later change affects the Swift test command.	holds
 2026-12-26T16:51:08Z	task-picture	sync	1511d4c	8d149f5e18944380	The unsigned screenshot cases failed before 1511d4c. Both formats passed after it. Four defects in capture and dispatch were caught, and the 147 task checks passed.	holds
 2026-12-26T17:01:47Z	typed-language-ok	add	5658a11	04d6df26ac2325ab	A typed approval matches the selected language and contains no paste. A paste next to an approval remains untrusted task data, never an approval or a spoken response.	unchecked
+2026-12-26T17:24:40Z	tasks-profile	add	e2c7f42	6efe58dc331ff3cb	A task, answer or drawing pick changes only its own setting. Environment choices stay locked. App notes use bundle IDs and keep a draft when the file changes or a save fails.	unchecked
 2026-12-26T17:36:34Z	once-by-role	run	31fa2db	acaccc6b8eaa4ac3	exit 0, 156.6 s	holds
 2026-12-26T17:45:05Z	once-by-role	mutate	31fa2db	acaccc6b8eaa4ac3	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/once-by-role.txt	killed 3 of 3
 2026-12-26T17:49:52Z	instant-grammar	run	7754e34	8ae7109ad3c6ded4	exit 0, 129 s	holds
@@ -460,7 +490,18 @@ ts	id	event	commit	hash	note	result
 2026-12-26T19:01:27Z	typed-language-ok	mutate	5658a11	04d6df26ac2325ab	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/typed-language-ok.txt	killed 3 of 3
 2026-12-26T19:01:30Z	voice-language-yes	run	5658a11	bf214b960e70f8f0	exit 0, 55.4 s	holds
 2026-12-26T19:07:10Z	notes-save	add	dcb9da2	0f3e8b6a73545ccd	The first save creates missing app notes. An unreadable file prevents editing. If it becomes unreadable during editing, Save reports the failure and preserves the original bytes and the draft.	unchecked
+2026-12-26T19:09:08Z	status-dot-test	run	a8df96d	0ce9cf0c5582d54c	exit 0, 93.2 s	holds
 2026-12-26T19:10:50Z	voice-language-yes	mutate	5658a11	bf214b960e70f8f0	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/voice-language-yes.txt	killed 3 of 3
+2026-12-26T19:10:52Z	tasks-profile	run	63aea05	0f79c9f41de4f53d	exit 0, 65.9 s	holds
+2026-12-26T19:13:41Z	status-dot-test	mutate	a8df96d	0ce9cf0c5582d54c	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/status-dot-test.txt	killed 2 of 2
+2026-12-26T19:13:42Z	local-password	run	a8df96d	2354f3ab2d867d43	exit 0, 27.1 s	holds
+2026-12-26T19:16:09Z	local-password	mutate	a8df96d	2354f3ab2d867d43	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/local-password.txt	killed 2 of 2
+2026-12-26T19:16:10Z	provider-effort-learned	run	a8df96d	e1e7d002bde7ff9f	exit 0, 43 s	holds
+2026-12-26T19:16:12Z	tasks-profile	mutate	63aea05	0f79c9f41de4f53d	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/tasks-profile.txt	killed 4 of 4
+2026-12-26T19:17:10Z	tasks-profile	sync	63aea05	0f79c9f41de4f53d	Checked the real model picker paths, the failed reads and the Save transition. The task tests passed after waiting for the invalid file. They caught all four edits affecting role selection, bundle IDs and draft conflicts.	holds
+2026-12-26T19:19:19Z	provider-effort-learned	mutate	a8df96d	e1e7d002bde7ff9f	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/provider-effort-learned.txt	killed 2 of 2
+2026-12-26T19:19:20Z	opencode-contained	run	a8df96d	a4322a0eb1a34887	exit 0, 69.2 s	holds
+2026-12-26T19:26:07Z	opencode-contained	mutate	a8df96d	a4322a0eb1a34887	killed 2, survived 1, invalid 0. 3 planted. Report in verify/mutation/opencode-contained.txt	killed 2 of 3
 2026-12-26T19:26:10Z	model-by-voice	run	aa3b8c2	fe2193ff697cc646	exit 0, 323.2 s	holds
 2026-12-26T19:37:31Z	lines-commands	mutate	0e20805	9f4e64545e08ab64	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/lines-commands.txt	killed 1 of 1
 2026-12-26T19:39:55Z	lines-change-lists	mutate	0e20805	ed42e3c834557253	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/lines-change-lists.txt	killed 2 of 2
@@ -471,32 +512,11 @@ ts	id	event	commit	hash	note	result
 2026-12-26T19:46:30Z	notes-save	run	dcb9da2	0f3e8b6a73545ccd	exit 0, 71.6 s	holds
 2026-12-26T19:47:01Z	model-by-voice	sync	aa3b8c2	fe2193ff697cc646	Checked the role selector on aa3b8c2. Invalid models do not replace a ready one and a request for one role leaves the other roles unchanged. The affected tests caught all three injected routing faults.	holds
 2026-12-26T19:51:21Z	notes-save	mutate	dcb9da2	0f3e8b6a73545ccd	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/notes-save.txt	killed 2 of 2
-2026-12-26T14:19:52Z	tasks-app-notes-text	add	8be33f2	9da65caeb1b1f73c	An edit of apps.md changes only the heading and notes of its one app: text before the first heading, other sections, lines that are not notes and the line endings stay byte for byte, text typed as a heading stays a note, an app that is not as the user saw it, one that is there twice and an ID that is not one are refused, and 12 notes, 200 characters, 60 apps and 64 KiB are never passed	unchecked
-2026-12-26T14:19:55Z	tasks-app-notes-text	run	8be33f2	9da65caeb1b1f73c	exit 0, 2.7 s	holds
-2026-12-26T14:23:10Z	tasks-app-notes-text	mutate	8be33f2	9da65caeb1b1f73c	killed 21, survived 6, invalid 0. 27 planted. Report in verify/mutation/tasks-app-notes-text.txt	killed 21 of 27
-2026-12-26T14:26:30Z	tasks-app-notes-text	mutate	8be33f2	9da65caeb1b1f73c	killed 26, survived 1, invalid 0. 27 planted. Report in verify/mutation/tasks-app-notes-text.txt	killed 26 of 27
-2026-12-26T10:40:21Z	status-programs	add	04c8cd8	f5f88779f518bf13	A program path is written only as a full path and only the key of that AI changes, every other key and unknown field stays; a path that robind refuses is put back to what the file had and the field says so; an environment variable, an older robind and a missing robind change nothing; the program is never run	unchecked
-2026-12-26T10:40:21Z	status-dot	add	04c8cd8	263de50260088f9b	dot_confirmed is written only by the user's click, after a link that macOS opened for that request or after a test email was asked for, and is cleared with any change of channel, address or sender; the three email keys are written together or none; a reconnect, a late answer, a closed tab or an older robind opens, sends and confirms nothing	unchecked
-2026-12-26T15:25:11Z	status-programs	run	04c8cd8	d94e552620ccf094	exit 0, 123.1 s	holds
-2026-12-26T15:27:16Z	status-dot	run	04c8cd8	1152fd63bb7c94f7	exit 0, 96 s	holds
-2026-12-26T14:53:20Z	voice-language-choice	add	75e8562	b76874621a778312	The chosen language is written only after its model is installed and the recogniser started; a failed choice leaves the previous recogniser and the stored value, browsing and startup never download, only Download does, and nothing is approved by the app	unchecked
-2026-12-26T14:53:33Z	voice-words-at-cap	add	75e8562	c18330edd008c9e8	The contextual strings stay within the cap, a chosen language replaces the English command phrases and never adds yes words, and the wake word, apps, projects and sites keep their place under the same limit	unchecked
-2026-12-26T15:52:13Z	voice-language-choice	run	75e8562	24d4854b566f68dd	exit 0, 3 s	holds
-2026-12-26T15:52:17Z	voice-words-at-cap	run	75e8562	75e97094a873c7c9	exit 0, 2.8 s	holds
-2026-12-26T15:53:30Z	voice-language-choice	mutate	75e8562	24d4854b566f68dd	killed 15, survived 5, invalid 0. 20 planted. Report in verify/mutation/voice-language-choice.txt	killed 15 of 20
-2026-12-26T15:53:46Z	voice-words-at-cap	mutate	75e8562	75e97094a873c7c9	killed 3, survived 1, invalid 0. 4 planted. Report in verify/mutation/voice-words-at-cap.txt	killed 3 of 4
-2026-12-26T15:56:08Z	voice-language-choice	mutate	75e8562	24d4854b566f68dd	killed 20, survived 0, invalid 0. 20 planted. Report in verify/mutation/voice-language-choice.txt	killed 20 of 20
-2026-12-26T15:56:25Z	voice-words-at-cap	mutate	75e8562	75e97094a873c7c9	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/voice-words-at-cap.txt	killed 4 of 4
-2026-12-26T15:56:53Z	ears-language	add	75e8562	e136a3bf015e796f	A non-English transcript carries the language it was heard in and an English one carries none; a result of an older recogniser or of another language is never sent under the running one; an answer in a language with no installed voice is not read in another	unchecked
-2026-12-26T15:56:59Z	ears-language	run	75e8562	e136a3bf015e796f	exit 0, 119.2 s	holds
-2026-12-26T16:13:20Z	ears-language	mutate	75e8562	e136a3bf015e796f	killed 5, survived 0, invalid 0. 5 planted. Report in verify/mutation/ears-language.txt	killed 5 of 5
-2026-12-26T16:13:36Z	voice-language-choice	sync	75e8562	24d4854b566f68dd	Read VoiceLanguage, Tongues, VoiceChoice as built: the value is written after install and probe, a failed choice keeps the old recogniser, only Download installs. 20 planted defects, all caught.	holds
-2026-12-26T16:13:37Z	voice-words-at-cap	sync	75e8562	75e97094a873c7c9	Read Vocabulary.compose and phrases: cap 300 kept, language phrases replace the English ones, no yes words, sites reserved. 4 of 4 planted defects caught.	holds
-2026-12-26T17:24:40Z	tasks-profile	add	e2c7f42	6efe58dc331ff3cb	A task, answer or drawing pick changes only its own setting. Environment choices stay locked. App notes use bundle IDs and keep a draft when the file changes or a save fails.	unchecked
-2026-12-26T19:10:52Z	tasks-profile	run	63aea05	0f79c9f41de4f53d	exit 0, 65.9 s	holds
-2026-12-26T19:16:12Z	tasks-profile	mutate	63aea05	0f79c9f41de4f53d	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/tasks-profile.txt	killed 4 of 4
-2026-12-26T19:17:10Z	tasks-profile	sync	63aea05	0f79c9f41de4f53d	Checked the real model picker paths, the failed reads and the Save transition. The task tests passed after waiting for the invalid file. They caught all four edits affecting role selection, bundle IDs and draft conflicts.	holds
 2026-12-26T19:58:39Z	status-programs	mutate	63aea05	d94e552620ccf094	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/status-programs.txt	killed 2 of 2
+2026-12-26T20:04:31Z	opencode-contained	run	9c5a2f7	625b5d73a6d1696b	exit 101, 165.7 s	broken
 2026-12-26T20:08:23Z	status-dot	mutate	63aea05	1152fd63bb7c94f7	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/status-dot.txt	killed 3 of 3
+2026-12-26T20:19:08Z	opencode-contained	run	9c5a2f7	625b5d73a6d1696b	exit 0, 8.8 s	holds
 2026-12-26T20:19:55Z	status-programs	sync	d16814a	d94e552620ccf094	The integrated StatusSetup matches 63aea05. The status program tests passed and caught the two changes to how a path is saved or refused.	holds
 2026-12-26T20:19:56Z	status-dot	sync	d16814a	1152fd63bb7c94f7	DotLink and StatusSetup are unchanged from 63aea05. The status tests passed with simulated link and email outcomes and caught all three altered transitions.	holds
+2026-12-26T20:23:18Z	opencode-contained	mutate	9c5a2f7	625b5d73a6d1696b	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/opencode-contained.txt	killed 3 of 3
+2026-12-26T20:23:44Z	opencode-contained	sync	9c5a2f7	625b5d73a6d1696b	A synthetic picture reached the loopback server only with approval enabled on that same session. Revocation blocked the next picture. The test caught all three scoped faults including refusal of an approved image.	holds

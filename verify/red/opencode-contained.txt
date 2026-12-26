@@ -1,0 +1,50 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- opencode::tests
+# defect: crates/robind/src/opencode.rs:433 edit: Let an existing conversation continue after permission is revoked.
+# exit: 101
+# digest: e054f0aa8d08a2c3
+FAIL  opencode-contained. a planted defect made the check fail at crates/robind/src/opencode.rs:433: edit: Let an existing conversation continue after permission is revoked. (exit 101)
+warning: field `started` is never read
+   --> crates/robind/src/hands/lines.rs:397:5
+    |
+377 | pub(super) struct Run {
+    |                   --- field in this struct
+...
+397 |     started: f64,
+    |     ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+
+running 16 tests
+..robind: provider opencode turn failed (unverified)
+.robind: provider opencode turn failed (down)
+.robind: provider opencode turn failed (unverified)
+robind: provider opencode turn failed (unverified)
+robind: provider opencode turn failed (unverified)
+robind: provider opencode turn failed (unverified)
+....robind: provider opencode turn failed (tool_refused)
+robind: provider opencode turn failed (model)
+robind: provider opencode turn failed (model)
+robind: provider opencode turn failed (model)
+.robind: provider opencode turn failed (model)
+.
+thread 'opencode::tests::consent_taken_back_between_turns_ends_the_next_one_before_any_request' (140422455) panicked at crates/robind/src/opencode.rs:1021:9:
+assertion `left == right` failed
+  left: Ok("reply 2")
+ right: Err("opencode_not_approved")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+ 10/16
+opencode::tests::consent_taken_back_between_turns_ends_the_next_one_before_any_request --- FAILED
+.robind: provider opencode turn failed (no_images)
+robind: provider opencode turn failed (no_images)
+robind: provider opencode turn failed (no_images)
+.i..
+failures:
+
+failures:
+    opencode::tests::consent_taken_back_between_turns_ends_the_next_one_before_any_request
+
+test result: FAILED. 14 passed; 1 failed; 1 ignored; 0 measured; 1547 filtered out; finished in 6.43s
+
+error: test failed, to rerun pass `-p robind --lib`

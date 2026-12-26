@@ -1,0 +1,44 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q --locked --offline -p robind --test smoke -- a_question_goes_to_the_provider an_address_nobody_allowed
+# defect: crates/robind/src/http_model.rs:49 edit: Treat a missing approval for a different loopback port as permission.
+# exit: 101
+# digest: 23be76697994c854
+FAIL  provider-destination. a planted defect made the check fail at crates/robind/src/http_model.rs:49: edit: Treat a missing approval for a different loopback port as permission. (exit 101)
+warning: constant `RUN_MS_PER_TURN` is never used
+  --> crates/robind/src/hands/lines.rs:32:7
+   |
+32 | const RUN_MS_PER_TURN: f64 = 8000.0;
+   |       ^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `started` is never read
+   --> crates/robind/src/hands/lines.rs:326:5
+    |
+306 | pub(super) struct Run {
+    |                   --- field in this struct
+...
+326 |     started: f64,
+    |     ^^^^^^^
+
+
+running 2 tests
+.test an_address_nobody_allowed_gets_no_request_and_the_card_says_where_to_mend_it has been running for over 60 seconds
+ 1/2
+an_address_nobody_allowed_gets_no_request_and_the_card_says_where_to_mend_it --- FAILED
+
+failures:
+
+---- an_address_nobody_allowed_gets_no_request_and_the_card_says_where_to_mend_it stdout ----
+
+thread 'an_address_nobody_allowed_gets_no_request_and_the_card_says_where_to_mend_it' (134336247) panicked at crates/robind/tests/smoke.rs:1566:5:
+never: the card
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    an_address_nobody_allowed_gets_no_request_and_the_card_says_where_to_mend_it
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 53 filtered out; finished in 61.74s
+
+error: test failed, to rerun pass `-p robind --test smoke`

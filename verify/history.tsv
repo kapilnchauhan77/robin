@@ -353,12 +353,15 @@ ts	id	event	commit	hash	note	result
 2026-12-26T10:42:23Z	input-routes	mutate	7adde94	3e24f3bb86383b5e	killed 7, survived 0, invalid 0. 7 planted. Report in verify/mutation/input-routes.txt	killed 7 of 7
 2026-12-26T10:42:24Z	bar-and-voice	run	7adde94	858019a488c5d879	exit 0, 176.3 s	holds
 2026-12-26T10:53:56Z	bar-and-voice	mutate	7adde94	858019a488c5d879	killed 5, survived 0, invalid 0. 5 planted. Report in verify/mutation/bar-and-voice.txt	killed 5 of 5
+2026-12-26T11:07:55Z	provider-destination	add	8be33f2	3dfa054f65215736	A question reaches the chosen local provider once. Changing the port without approval withholds the screen and directs the user to settings. Listing and testing a provider send no screen.	unchecked
 2026-12-26T11:11:58Z	drawing-spare	run	f13ee77	ff48df3f77fb2d64	exit 0, 120.9 s	holds
 2026-12-26T11:18:41Z	drawing-spare	mutate	f13ee77	ff48df3f77fb2d64	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/drawing-spare.txt	killed 1 of 1
 2026-12-26T11:19:08Z	drawing-spare	sync	f13ee77	ff48df3f77fb2d64	Checked the merged fallback and unexpected exit paths. The working drawing survives a failed spare. The model-change and recovery tests passed. Restoring per-turn retries after an exit failed the public session-count assertion.	holds
 2026-12-26T11:46:59Z	acts-where-judged	run	7adde94	b8711c27d2eb4433	exit 0, 304.3 s	holds
+2026-12-26T12:00:08Z	provider-destination	run	8be33f2	3dfa054f65215736	exit 0, 375.2 s	holds
 2026-12-26T12:08:00Z	acts-where-judged	mutate	7adde94	b8711c27d2eb4433	killed 7, survived 0, invalid 0. 7 planted. Report in verify/mutation/acts-where-judged.txt	killed 7 of 7
 2026-12-26T12:08:34Z	line-tasks	sync	7adde94	09461166299f16df	Inspected line parsing, task stops, source labels and the screen list. A failed stream drains no queued actions and an action already in flight keeps its result. The ten changed-line faults failed the tests.	holds
 2026-12-26T12:08:38Z	input-routes	sync	7adde94	3e24f3bb86383b5e	Read the routing and interruption changes. Room talk, quoted words, typed submissions and corrections stay distinct through the join window. Seven planted route faults failed the tests.	holds
 2026-12-26T12:08:40Z	bar-and-voice	sync	7adde94	858019a488c5d879	Read the typed submission, lost connection and retry paths, shortcut conflict handling and speech pause limits. The tests caught five changed-line faults.	holds
 2026-12-26T12:08:42Z	acts-where-judged	sync	7adde94	b8711c27d2eb4433	Read the target, focus, password, cancellation and partial-read checks. The Swift suite stopped each of seven faults, including stale focus and a late cancellation.	holds
+2026-12-26T12:19:31Z	provider-destination	mutate	8be33f2	3dfa054f65215736	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/provider-destination.txt	killed 2 of 2

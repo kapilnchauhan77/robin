@@ -435,6 +435,9 @@ pub enum Action {
     Scroll { dir: String, amount: u32, el: Option<String> },
     OpenApp { name: String },
     OpenUrl { url: String, src: Src },
+    /// A folder or a document by its full path (lines mode). `asked`: the app said `needs_ok` and the user clicked the card
+    /// of that. Only the daemon sets it, and only for that one action.
+    OpenPath { path: String, src: Src, asked: bool },
     Skill { name: String, args: Value },
     Tool { server: String, name: String, args: Value },
     Wait { ms: u64 },
@@ -470,6 +473,7 @@ impl Action {
             Action::Scroll { .. } => "scroll",
             Action::OpenApp { .. } => "open_app",
             Action::OpenUrl { .. } => "open_url",
+            Action::OpenPath { .. } => "open_path",
             Action::Skill { .. } => "skill",
             Action::Tool { .. } => "tool",
             Action::Wait { .. } => "wait",
@@ -843,6 +847,21 @@ fn users_url(url: &str, said: &[&str]) -> bool {
     let name: String = l[at].chars().filter(|c| c.is_alphanumeric()).collect();
     let path = path.split_once(['/', '\\']).map_or("", |(_, p)| p);
     asked_for_site(&name, said) && all_said(path) && all_said(&l[..at].join(" "))
+}
+
+/// A literal path, or a destination under home described in the user's words. Root paths and hidden names
+/// must be literal. "My documents" cannot silently become /Documents or ~/.Documents.
+fn users_path(path: &str, said: &[&str]) -> bool {
+    if said.iter().any(|s| s.strip_suffix(path).is_some_and(|before| before.is_empty() || before.ends_with(char::is_whitespace))) {
+        return true;
+    }
+    let Some(home) = path.strip_prefix("~/") else { return false };
+    if home.split('/').any(|part| part.starts_with('.')) {
+        return false;
+    }
+    let words: Vec<String> = said.iter().flat_map(|s| plain_words(s)).collect();
+    let named = plain_words(home);
+    !named.is_empty() && named.iter().all(|w| words.contains(w))
 }
 
 /// Whether text for a search field or an address bar is the user's: Return submits it there without an OK, so the
@@ -1470,6 +1489,8 @@ fn describe(p: &Planned, app: &str) -> (String, String) {
             (format!("Type \u{201C}{}\u{201D} into {into}{inapp}.", cut(text, 60)), "Type it".into())
         }
         Action::OpenUrl { url, .. } => (format!("Open {}.", cut(url, 60)), "Open".into()),
+        // The whole path: a cut one could hide where it leads.
+        Action::OpenPath { path, .. } => (format!("Open {path}."), "Open".into()),
         Action::Drag { .. } => (format!("Drag {label}{inapp}."), "Drag".into()),
         Action::Menu { .. } => (format!("Choose {label}{inapp}."), "Choose".into()),
         Action::Handoff { .. } => (format!("Hand this task over to {label}. What you asked for goes with it."), "Hand over".into()),
@@ -1582,6 +1603,7 @@ fn rule_words(p: &Planned, app: &str, window: &str, risk: Option<&str>, asked: O
         Action::Scroll { .. } => "scroll".into(),
         Action::OpenApp { name } => format!("open launch app {name}"),
         Action::OpenUrl { url, .. } => format!("open visit website page {url}"),
+        Action::OpenPath { path, .. } => format!("open show file folder document {path}"),
         Action::Skill { name, .. } => name.replace(['.', '_'], " "),
         Action::Tool { server, name, .. } => format!("{server} {}", name.replace(['_', '-', '.'], " ")),
         Action::Wait { .. } => String::new(),
@@ -1712,6 +1734,7 @@ fn status_label(p: &Planned) -> String {
         Action::Scroll { .. } => doing("Scrolling", ""),
         Action::OpenApp { name } => doing("Opening", name),
         Action::OpenUrl { .. } => doing("Opening the page", ""),
+        Action::OpenPath { .. } => doing("Opening it", ""),
         Action::Wait { .. } => doing("Waiting", ""),
         Action::Move { .. } => doing("Moving the pointer", ""),
         Action::Drag { .. } => doing("Dragging", ""),
@@ -2128,6 +2151,8 @@ impl Hands {
                 self.end(now, "stopped", "skipped", None, &mut out);
                 out.retain(|o| !matches!(o, Out::Send(Outgoing::Presence { .. })));
             }
+            // The card of a `needs_ok` answers to a click only.
+            Hook::Approve if self.task.as_ref().is_some_and(|t| matches!(&t.phase, Phase::Approve { planned, .. } if matches!(planned.action, Action::OpenPath { asked: true, .. }))) => {}
             Hook::Approve => self.approve(now, true, 0.0, &mut out),
             Hook::Deny => self.approve(now, false, 0.0, &mut out),
             Hook::Answer { text, named } => self.answer(now, text, *named, false, &mut out),
@@ -2285,6 +2310,9 @@ impl Hands {
             self.end(now, "stopped", "denied", Some((DENIED, false)), out);
             return;
         }
+        if now >= t.deadline && matches!(&t.phase, Phase::Approve { planned, .. } if matches!(planned.action, Action::OpenPath { .. })) {
+            return self.end(now, "stopped", "approval_timeout", Some((NO_ANSWER, false)), out);
+        }
         let Phase::Approve { planned, since, choice, touched } = std::mem::replace(&mut t.phase, Phase::Plan) else { unreachable!() };
         t.approvals += 1;
         t.budget_end += now - since;
@@ -2294,6 +2322,7 @@ impl Hands {
         // or switched to another one, Robin looks again and asks again.
         let on_screen_now = match &planned.action {
             Action::Key { .. } | Action::Type { .. } | Action::SetValue { .. } | Action::Click { .. } | Action::Press { .. } => true,
+            Action::OpenPath { .. } => true,
             a => on_the_page(a),
         };
         let seen = t.screen.as_ref().and_then(|s| s.front_app.as_deref());
@@ -2806,6 +2835,14 @@ impl Hands {
                 let src = if users_url(url, &t.said()) && !t.copies_a_screen(url) { *src } else { Src::Screen };
                 safety::judge(&Check::Url { src })
             }
+            Action::OpenPath { path, src, asked } => {
+                wire["path"] = json!(path);
+                if *asked {
+                    wire["asked"] = json!(true);
+                }
+                let src = if users_path(path, &t.said()) && !t.copies_a_screen(path) { *src } else { Src::Screen };
+                safety::judge(&Check::Path { src })
+            }
             Action::Skill { name, args } => {
                 let Some(risk) = safety::skill_risk(name) else { return Checked::Bad(format!("no skill {name}")) };
                 if name == "mail.send_draft" {
@@ -2828,7 +2865,7 @@ impl Hands {
         // Provenance (HANDS.md 1.4): after a tool result or dropped text reached the model, any text it passes on
         // may come from there, whatever `src` says.
         let carries_text = match &action {
-            Action::SetValue { .. } | Action::Type { .. } | Action::OpenUrl { .. } => true,
+            Action::SetValue { .. } | Action::Type { .. } | Action::OpenUrl { .. } | Action::OpenPath { .. } => true,
             Action::Key { keys } => safety::types_a_letter(keys),
             Action::Skill { args, .. } | Action::Tool { args, .. } => args.as_object().is_none_or(|o| !o.is_empty()),
             _ => false,
@@ -2856,6 +2893,7 @@ impl Hands {
                     Action::Key { keys } => keys.clone(),
                     Action::OpenApp { name } => normalize(name),
                     Action::OpenUrl { url, .. } => url.clone(),
+                    Action::OpenPath { path, .. } => path.clone(),
                     Action::Skill { name, args } => format!("{name}{args}"),
                     Action::Tool { server, name, args } => format!("{server}.{name}{args}"),
                     Action::Menu { path } => path.join(">"),
@@ -3006,11 +3044,16 @@ impl Hands {
         t.first_action.get_or_insert(now);
         let step = t.actions;
         let act = format!("{}.{step}", t.id);
-        let wait = if matches!(p.action, Action::OpenApp { .. } | Action::OpenUrl { .. }) { OPEN_WAIT_MS } else { STEP_WAIT_MS };
+        let wait = if matches!(p.action, Action::OpenApp { .. } | Action::OpenUrl { .. } | Action::OpenPath { .. }) { OPEN_WAIT_MS } else { STEP_WAIT_MS };
         // Memory (P5): the kind and a hash of the target, never its label or any text.
         out.push(Out::Timeline { kind: "action", app: kind.to_string(), detail_hash: detail_hash(&p.label) });
         t.writing = match &p.action {
             Action::Skill { name, args } if name == "mail.compose" => Some(json!({"to": args["to"], "subject": args["subject"]})),
+            _ => None,
+        };
+        // Only a `needs_ok` for this very action may bring the card that sends it again.
+        t.ln.reopen = match &p.action {
+            Action::OpenPath { asked: false, .. } if t.run.is_some() => Some((act.clone(), p.clone())),
             _ => None,
         };
         let deadline = match p.action {
@@ -3059,6 +3102,9 @@ impl Hands {
         if act != id {
             return out;
         }
+        if t.ln.reopen.is_some() && now >= t.deadline {
+            return self.tick(now);
+        }
         let (step, kind, sent, wait) = (*step, *kind, *sent, *wait);
         let harmless = t.steps.last().is_some_and(|s| s.harmless);
         let unknown = !ok && !harmless && error.is_some_and(|e| unknown_outcome(e) || kind == "tool" && unknown_tool_outcome(e));
@@ -3082,6 +3128,12 @@ impl Hands {
         // Only the app sees which window is under a point and which browser opens a page.
         if !ok && error == Some(IGNORED) {
             self.end(now, "stopped", "ignored_app", Some((ERR_IGNORED, false)), &mut out);
+            return out;
+        }
+        // `needs_ok` says nothing was opened. Only that answer, for the action still in flight, asks the user. Any other
+        // failure, and an unknown result, is never repeated.
+        if let (false, Some("needs_ok"), Some((_, planned))) = (ok, error, t.ln.reopen.take().filter(|(a, _)| a == id)) {
+            self.ask_to_open(now, planned, after, &mut out);
             return out;
         }
         // A tool's answer (or its error text), and any data a skill returned (mail, a page, calendar notes), came from

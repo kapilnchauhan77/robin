@@ -216,6 +216,9 @@ pub(super) struct State {
     pub(super) marks: u32,
     pub(super) says: u32,
     pub(super) noted: Vec<(String, String)>,
+    /// The `open_path` in flight (its act id and what was sent), until its answer or the end of the batch. Only a
+    /// `needs_ok` for exactly this one can bring the card that sends it again.
+    pub(super) reopen: Option<(String, Planned)>,
 }
 
 impl State {
@@ -259,6 +262,7 @@ impl State {
             marks: 0,
             says: 0,
             noted: vec![],
+            reopen: None,
         }
     }
 
@@ -530,6 +534,8 @@ impl Task {
     /// Ends the batch that runs: nothing of it goes on. What it did is told to the model with the next message, and a
     /// late line of its turn is dropped (the attempt number moved on).
     pub(super) fn drop_batch(&mut self) {
+        // What was planned for the old batch gets no card any more.
+        self.ln.reopen = None;
         if let Some(run) = self.run.take() {
             if matches!(self.phase, Phase::Act { .. }) && !run.results.iter().any(|(n, _)| *n == run.line) {
                 self.ln.pending_line = Some(run.line);
@@ -664,7 +670,7 @@ pub(super) fn note_sent(t: &mut Task, now: f64, action: &Action, wire: &Value) {
             run.stable = true;
             Effect::Opened(name.clone())
         }
-        Action::OpenUrl { .. } => {
+        Action::OpenUrl { .. } | Action::OpenPath { .. } => {
             run.stable = true;
             Effect::Other
         }
@@ -865,8 +871,25 @@ fn url_of(what: &str) -> Option<String> {
         let authority = rest.split(['/', '?', '#']).next()?;
         return private_host(authority).then(|| w.to_string());
     }
-    let bare = !w.contains("://") && !w.starts_with(['/', '~', '.']) && w.contains('.') && !w.ends_with('.');
+    // Do not turn a different scheme or a Windows network path into an HTTPS destination.
+    if w.contains([':', '\\']) {
+        return crate::sites::address(w);
+    }
+    let bare = !w.starts_with(['/', '~', '.']) && w.contains('.') && !w.ends_with('.');
     bare.then(|| format!("https://{w}"))
+}
+
+/// The longest path macOS takes.
+const MAX_PATH: usize = 1024;
+
+/// A folder or a document as `open_path` takes it: `/…` or `~/…`, spaces allowed. Never a link, a remote path, a path that
+/// climbs with `..` or one that carries a character that hides what it is: the card shows the path as it is.
+fn path_of(what: &str) -> Option<String> {
+    let p = what;
+    let rest = p.strip_prefix("~/").or_else(|| p.strip_prefix('/'))?;
+    let hidden = |c: char| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}');
+    let ok = p.len() <= MAX_PATH && !p.starts_with("//") && !p.contains('\\') && !p.chars().any(hidden) && !rest.split('/').any(|part| part == "..");
+    ok.then(|| p.to_string())
 }
 
 impl Hands {
@@ -922,9 +945,10 @@ impl Hands {
                 None => Plan::Not("no key"),
             },
             Cmd::OpenApp { name } => Plan::Act(Action::OpenApp { name: name.clone() }, Extra::default()),
-            Cmd::OpenLink { src, what } => match url_of(what) {
-                Some(url) => Plan::Act(Action::OpenUrl { url, src: *src }, Extra::default()),
-                None => Plan::Not("only links, as https, mailto or http on this network, open for now"),
+            Cmd::OpenLink { src, what } => match (path_of(what), url_of(what)) {
+                (Some(path), _) => Plan::Act(Action::OpenPath { path, src: *src, asked: false }, Extra::default()),
+                (_, Some(url)) => Plan::Act(Action::OpenUrl { url, src: *src }, Extra::default()),
+                _ => Plan::Not("only links (https, mailto, http on this network) and folders or documents by their full path open for now"),
             },
             Cmd::Wait { ms } => Plan::Wait(*ms),
             Cmd::Look { screenshot } => Plan::Look(*screenshot),
@@ -1539,6 +1563,32 @@ impl Hands {
         }
     }
 
+    /// The app did not open the path and said `needs_ok`: nothing ran. A card that only a click answers shows the whole path,
+    /// and that click alone sends the action again, once, with `asked`. Words, an earlier OK and the model cannot. What
+    /// the batch still had to do is dropped: it was planned before this.
+    pub(super) fn ask_to_open(&mut self, now: f64, mut planned: Planned, after: Option<&After>, out: &mut Vec<Out>) {
+        let Some(t) = self.task.as_mut() else { return };
+        let Some(run) = t.run.as_ref() else { return };
+        let switched = self.front_app.as_ref().is_some_and(|front| !run.place.app.is_empty() && front != &run.place.app);
+        if switched || after.is_some_and(|a| !same_place(&run.place, &place_after(a))) {
+            t.drop_batch();
+            return self.look(now, out);
+        }
+        let Action::OpenPath { path, src, .. } = &planned.action else { return };
+        let text = format!("Opening this path may run a program.\n{path}\nClick \u{201C}Open\u{201D} to continue.");
+        planned.action = Action::OpenPath { path: path.clone(), src: *src, asked: true };
+        self.next_choice += 1;
+        let choice = format!("c{}", self.next_choice);
+        t.clear_queue();
+        if let Some(run) = t.run.as_mut() {
+            run.ok_card = true;
+        }
+        presence(out, PresenceState::Acting, WAITING_OK);
+        send(out, Outgoing::ChoiceCard { id: choice.clone(), text, yes: "Open".into(), no: "Cancel".into(), ttl_ms: APPROVAL_MS as u64, options: vec![], click_only: true });
+        t.phase = Phase::Approve { choice, planned: Box::new(planned), since: now, touched: None };
+        t.deadline = now + APPROVAL_MS;
+    }
+
     fn end_loop(&mut self, now: f64, out: &mut Vec<Out>) -> Flow {
         self.end(now, "failed", "loop", Some((ERR_LOOP, true)), out);
         Flow::Stop
@@ -1729,6 +1779,7 @@ impl Hands {
                 }
                 // The user's click or key clears the queue at once, in every mode.
                 t.clear_queue();
+                t.ln.reopen = None;
                 if mode == TakeOver::Off && hand {
                     if akind != "tool" {
                         send(out, Outgoing::ActCancel { id: act });
@@ -2050,6 +2101,7 @@ drag TARGET TARGET           press at the first and let go at the second
 menu "File > Save As"        a menu item of the app in front, by its path
 open "Notes"                 an app by its name
 open SRC "https://example.com"   a link
+open SRC "~/Documents/notes"   a folder or a document, by its full path
 wait 500 ms                  at most 15000 ms
 look [screenshot]            look again; add screenshot when you need to see the picture
 say "text"                   tell the user something short while you work
@@ -3517,6 +3569,266 @@ mod tests {
             assert_eq!(j2.tier, Tier::Fast);
             let j3 = turn_on(&mut h, &mut now, &j2, "focus e4\nfocus e9\n", notes_els());
             assert_eq!(j3.tier, if auto { Tier::Strong } else { Tier::Fast }, "T3, auto={auto}");
+        }
+    }
+    /// A folder or a document by its full path (A14, B12). The app says what it will not open by itself with `needs_ok`.
+    /// Then a card that only a click answers shows the whole path, and only that click sends the action again.
+    mod opening_paths {
+        use super::*;
+
+        const DOCS: &str = "open my documents folder";
+
+        /// A task that wrote `lines` for `goal`, up to its first action.
+        fn writes(goal: &str, lines: &str) -> (Hands, Vec<Out>) {
+            let mut h = hands();
+            let job = start(&mut h, goal, 1000.0);
+            let o = write(&mut h, 1100.0, &job, lines, 100);
+            (h, o)
+        }
+
+        /// The id, the text, the yes label and whether only a click answers, of the card in `o`.
+        fn ask(o: &[Out]) -> Option<(String, String, String, bool)> {
+            sends(o).iter().find_map(|m| match m {
+                Outgoing::ChoiceCard { id, text, yes, click_only, .. } => Some((id.clone(), text.clone(), yes.clone(), *click_only)),
+                _ => None,
+            })
+        }
+
+        fn needs_ok(h: &mut Hands, now: f64, id: &str) -> Vec<Out> {
+            h.on_act_done(now, id, false, Some("needs_ok"), None, Some(&after("Notes", "All iCloud")))
+        }
+
+        fn first_act(o: &[Out]) -> (String, Value) {
+            acts(o).into_iter().next().unwrap_or_else(|| panic!("an action: {o:?}"))
+        }
+
+        #[test]
+        fn a_path_of_the_users_words_goes_to_the_app_as_open_path_and_without_asked() {
+            for (goal, line, path) in [
+                (DOCS, "open user \"~/Documents\"\n", "~/Documents"),
+                ("open project notes in my documents folder", "open user ~/Documents/project notes\n", "~/Documents/project notes"),
+                ("open /Documents/project notes", "open user \"/Documents/project notes\"\n", "/Documents/project notes"),
+            ] {
+                let (_, o) = writes(goal, line);
+                assert!(ask(&o).is_none(), "{path}: {o:?}");
+                let (_, wire) = first_act(&o);
+                assert_eq!(wire["kind"], "open_path", "{path}");
+                assert_eq!(wire["path"], path);
+                assert!(wire.get("asked").is_none(), "the model never says it was asked: {wire}");
+            }
+        }
+
+        #[test]
+        fn a_path_from_the_screen_or_not_in_the_users_words_asks_first_and_is_sent_after_the_ok() {
+            // The last: a path that shares one word with what the user said still has words that are the model's.
+            for (command, path) in [
+                ("open user", "/.Documents"), ("open user", "/Documents"), ("open user", "~/.Documents"),
+                ("open screen", "~/Downloads/invoice"), ("open user", "~/Downloads/invoice"),
+                ("open", "~/Downloads/invoice"), ("open user", "~/Documents/payroll"),
+            ] {
+                let line = format!("{command} \"{path}\"\n");
+                let (mut h, o) = writes(DOCS, &line);
+                assert!(acts(&o).is_empty(), "{line}");
+                let (cid, text, _, click_only) = ask(&o).unwrap_or_else(|| panic!("{line}: {o:?}"));
+                assert!(text.starts_with(&format!("Open {path}.")) && !click_only, "{text}");
+                let sent = acts(&h.on_choice(1200.0, &cid, true, None));
+                assert_eq!(sent.len(), 1);
+                assert_eq!(sent[0].1["path"], path);
+                assert!(sent[0].1["kind"] == "open_path" && sent[0].1.get("asked").is_none(), "an OK of the first card is no `asked`");
+            }
+        }
+
+        #[test]
+        fn links_scripts_remote_and_malformed_paths_never_reach_the_app() {
+            let long = format!("/{}", "a".repeat(1024));
+            for bad in [
+                "file:///etc/hosts", "file:/tmp/doc.pdf", "javascript:x.example", "codex:task.example", "codex://new?prompt=x", "javascript:alert(1)", "smb://server/share", "//server/share/a", "~root/Documents",
+                "~/Documents/../.ssh/id_rsa", "/Users/a/../b", "/tmp/a\u{202e}fdp.txt", "/tmp/a\u{200b}b", "/tmp/a\u{200f}b", "/tmp/a\u{202a}b", "/tmp/a\u{2060}b", "/tmp/a\u{2064}b", "/tmp/a\u{2066}b", "/tmp/a\u{2069}b", "/tmp/a\u{feff}b", "/tmp/a\u{7}b", "/tmp/a\tb", "~", "\\\\server\\share", &long,
+            ] {
+                let (_, o) = writes(DOCS, &format!("open user \"{bad}\"\n"));
+                assert!(acts(&o).is_empty() && ask(&o).is_none(), "{bad:?}: {o:?}");
+            }
+        }
+
+        #[test]
+        fn a_bare_domain_opens_as_a_website_even_without_a_source_tag() {
+            let (mut h, o) = writes("open GitHub", "open github.com\n");
+            let (id, text, ..) = ask(&o).expect("a link from the screen asks");
+            assert!(text.contains("https://github.com"));
+            let (_, wire) = first_act(&h.on_choice(1200.0, &id, true, None));
+            assert_eq!(wire["kind"], "open_url");
+            assert_eq!(wire["url"], "https://github.com");
+        }
+
+        #[test]
+        fn the_longest_path_macos_takes_is_still_a_path_and_asks_when_the_screen_gave_it() {
+            let longest = format!("/{}", "a".repeat(1023));
+            let (_, o) = writes(DOCS, &format!("open screen \"{longest}\"\n"));
+            assert!(acts(&o).is_empty() && ask(&o).is_some_and(|(_, text, ..)| text.contains(&longest)), "{o:?}");
+        }
+
+        #[test]
+        fn needs_ok_brings_one_click_only_card_with_the_whole_path_and_a_click_sends_it_again_once() {
+            let (mut h, o) = writes(DOCS, "open user \"~/Documents\"\n");
+            let (id, _) = first_act(&o);
+            let o = needs_ok(&mut h, 1200.0, &id);
+            let (cid, text, yes, click_only) = ask(&o).unwrap_or_else(|| panic!("a card: {o:?}"));
+            assert!(acts(&o).is_empty() && click_only && yes == "Open" && text.contains("~/Documents"), "{o:?}");
+            assert_eq!(h.mode(), Mode::Waiting);
+            // Words, a wrong card and a late copy of the first answer send nothing.
+            assert!(acts(&h.on_hook(1250.0, &Hook::Approve)).is_empty() && h.mode() == Mode::Waiting, "a spoken yes is no click");
+            assert!(acts(&h.on_choice(1260.0, "c99", true, None)).is_empty());
+            assert!(acts(&needs_ok(&mut h, 1270.0, &id)).is_empty() && h.mode() == Mode::Waiting);
+            let sent = acts(&h.on_choice(1300.0, &cid, true, None));
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert_eq!((sent[0].1["kind"].as_str(), sent[0].1["path"].as_str(), sent[0].1["asked"].as_bool()), (Some("open_path"), Some("~/Documents"), Some(true)));
+            assert_ne!(sent[0].0, id, "a new action of its own");
+            // A second click on the same card and the old answer again do nothing.
+            assert!(acts(&h.on_choice(1310.0, &cid, true, None)).is_empty() && acts(&needs_ok(&mut h, 1320.0, &id)).is_empty());
+            // The app says needs_ok once more for the approved action: no new card and no third try.
+            let o = needs_ok(&mut h, 1400.0, &sent[0].0);
+            assert!(ask(&o).is_none() && acts(&o).is_empty(), "{o:?}");
+        }
+
+        #[test]
+        fn an_earlier_ok_for_the_same_path_does_not_answer_the_card_of_needs_ok() {
+            let (mut h, o) = writes(DOCS, "open screen \"~/Downloads/run\"\n");
+            let (first, _, _, _) = ask(&o).expect("the path came from the screen");
+            let (id, wire) = first_act(&h.on_choice(1200.0, &first, true, None));
+            assert!(wire.get("asked").is_none());
+            let o = needs_ok(&mut h, 1300.0, &id);
+            let (second, text, _, click_only) = ask(&o).expect("a card of its own");
+            assert!(second != first && click_only && text.contains("~/Downloads/run") && acts(&o).is_empty(), "{o:?}");
+            assert!(acts(&h.on_choice(1310.0, &first, true, None)).is_empty(), "the old card is gone");
+            assert!(acts(&h.on_hook(1320.0, &Hook::Approve)).is_empty());
+            assert_eq!(first_act(&h.on_choice(1330.0, &second, true, None)).1["asked"], true);
+        }
+
+        #[test]
+        fn no_a_steer_a_timeout_or_a_new_task_ends_it_with_nothing_sent() {
+            let card = || {
+                let (mut h, o) = writes(DOCS, "open user \"~/Documents\"\n");
+                let (id, _) = first_act(&o);
+                let (cid, ..) = ask(&needs_ok(&mut h, 1200.0, &id)).expect("a card");
+                (h, cid)
+            };
+            let (mut h, cid) = card();
+            assert!(acts(&h.on_choice(1300.0, &cid, false, None)).is_empty() && h.mode() == Mode::Idle, "no");
+            assert!(acts(&h.on_choice(1310.0, &cid, true, None)).is_empty(), "a click after the no");
+            let (mut h, cid) = card();
+            let o = h.on_hook(1300.0, &Hook::Steer { text: "no, the downloads folder".into(), trust: Default::default() });
+            assert!(acts(&o).is_empty());
+            assert!(acts(&h.on_choice(1310.0, &cid, true, None)).is_empty(), "the card went with the steer");
+            let (mut h, cid) = card();
+            assert!(acts(&h.tick(1200.0 + crate::hands::APPROVAL_MS + 1.0)).is_empty() && h.mode() == Mode::Idle);
+            assert!(acts(&h.on_choice(1200.0 + crate::hands::APPROVAL_MS + 2.0, &cid, true, None)).is_empty(), "the card timed out");
+            let (mut h, cid) = card();
+            h.on_hook(1300.0, &Hook::Stop);
+            let _ = h.on_hook(1310.0, &Hook::Start { utt: 2, goal: "open my documents folder".into(), speech_end: None, trust: Default::default() });
+            assert!(acts(&h.on_choice(1320.0, &cid, true, None)).is_empty(), "a card of another task");
+        }
+
+        #[test]
+        fn only_a_needs_ok_for_an_action_that_is_still_wanted_brings_the_card() {
+            let flight = || {
+                let (h, o) = writes(DOCS, "open user \"~/Documents\"\n");
+                let (id, _) = first_act(&o);
+                (h, id)
+            };
+            // An unknown result may have opened it. Other refusals are final.
+            for error in ["unknown", "no such file", "could not open file", "needs_ok: x", "refused", "secure"] {
+                let (mut h, id) = flight();
+                let o = h.on_act_done(1200.0, &id, false, Some(error), None, None);
+                assert!(ask(&o).is_none() && acts(&o).is_empty() && h.mode() != Mode::Waiting, "{error}: {o:?}");
+            }
+            let (mut h, id) = flight();
+            assert!(ask(&h.on_act_done(1200.0, &id, true, Some("needs_ok"), None, None)).is_none(), "a success is no refusal");
+            // The user's words, a click, or no answer in time took the action away.
+            let (mut h, id) = flight();
+            h.on_hook(1150.0, &Hook::Steer { text: "no, the downloads folder".into(), trust: Default::default() });
+            assert!(ask(&needs_ok(&mut h, 1200.0, &id)).is_none(), "after a steer");
+            let (mut h, id) = flight();
+            h.on_user_input(1150.0, "click", None);
+            assert!(ask(&needs_ok(&mut h, 1200.0, &id)).is_none(), "after the user took over");
+            let (mut h, id) = flight();
+            h.tick(1100.0 + crate::hands::ACT_WAIT_MS + 1.0);
+            assert!(ask(&needs_ok(&mut h, 1100.0 + crate::hands::ACT_WAIT_MS + 2.0, &id)).is_none(), "after the time ran out");
+            // Another kind of action never does.
+            let mut h = hands();
+            let job = start(&mut h, "show the commands", 1000.0);
+            let (id, _) = first_act(&write(&mut h, 1100.0, &job, "click e4\n", 100));
+            assert!(ask(&needs_ok(&mut h, 1200.0, &id)).is_none());
+        }
+
+        #[test]
+        fn an_old_reply_cannot_open_a_path_after_a_change_or_before_the_timer_ticks() {
+            let flight = || {
+                let (h, o) = writes(DOCS, "open user \"~/Documents\"\n");
+                (h, first_act(&o).0)
+            };
+            let (mut h, id) = flight();
+            let changed = after("Notes", "Another note");
+            let o = h.on_act_done(1200.0, &id, false, Some("needs_ok"), None, Some(&changed));
+            assert!(ask(&o).is_none() && acts(&o).is_empty() && cap(&o).is_some(), "a different window needs a fresh look");
+
+            let (mut h, id) = flight();
+            let o = needs_ok(&mut h, 1100.0 + crate::hands::ACT_WAIT_MS + 1.0, &id);
+            assert!(ask(&o).is_none() && acts(&o).is_empty(), "a late result must not offer a second try");
+
+            let (mut h, id) = flight();
+            let (cid, ..) = ask(&needs_ok(&mut h, 1200.0, &id)).unwrap();
+            h.set_front_app(1210.0, Some("Calendar".into()));
+            let o = h.on_choice(1300.0, &cid, true, None);
+            assert!(acts(&o).is_empty() && cap(&o).is_some(), "a click after switching apps");
+
+            let (mut h, id) = flight();
+            let (cid, ..) = ask(&needs_ok(&mut h, 1200.0, &id)).unwrap();
+            let o = h.on_choice(1200.0 + crate::hands::APPROVAL_MS + 1.0, &cid, true, None);
+            assert!(acts(&o).is_empty() && h.mode() == Mode::Idle, "the click arrived after the deadline");
+        }
+
+        #[test]
+        fn the_lines_after_it_do_not_run_before_a_new_look() {
+            let (mut h, o) = writes(DOCS, "open user \"~/Documents\"\nopen \"Notes\"\nclick e4\n");
+            let (id, _) = first_act(&o);
+            let (cid, ..) = ask(&needs_ok(&mut h, 1200.0, &id)).expect("a card");
+            let sent = acts(&h.on_choice(1300.0, &cid, true, None));
+            let o = result(&mut h, 1400.0, &sent[0].0, Some(after("Preview", "Documents")));
+            assert!(acts(&o).is_empty() && cap(&o).is_some(), "the batch ends with a look: {o:?}");
+        }
+
+        #[test]
+        fn only_the_card_and_the_action_hold_the_path() {
+            let goal = "open zebra marker in my documents folder";
+            let (mut h, o) = writes(goal, "open user \"~/Documents/zebra marker\"\n");
+            let mut seen = o.clone();
+            let (id, _) = first_act(&o);
+            let o = needs_ok(&mut h, 1200.0, &id);
+            let (cid, ..) = ask(&o).expect("a card");
+            seen.extend(o);
+            let sent = h.on_choice(1300.0, &cid, true, None);
+            let (id2, _) = first_act(&sent);
+            seen.extend(sent);
+            seen.extend(result(&mut h, 1400.0, &id2, Some(after("Preview", "Documents"))));
+            seen.extend(h.tick(1500.0));
+            let states = h.take_states(1500.0);
+            let mut holds = vec![];
+            for x in seen.iter().filter(|x| !matches!(x, Out::Send(Outgoing::ChoiceCard { .. } | Outgoing::Act { .. }))) {
+                holds.push(format!("{x:?}"));
+            }
+            holds.push(format!("{states:?}"));
+            holds.extend(h.take_jobs().iter().map(|j| format!("{:?}", j.content)));
+            let all = holds.join("\n").to_lowercase();
+            assert!(!all.contains("documents/zebra") && !all.contains("zebra marker\""), "{all}");
+        }
+
+        #[test]
+        fn a_path_asks_on_a_task_that_read_outside_text() {
+            let mut h = hands();
+            let job = start(&mut h, DOCS, 1000.0);
+            h.task.as_mut().unwrap().tainted = true;
+            let o = write(&mut h, 1100.0, &job, "open user \"~/Documents\"\n", 100);
+            assert!(acts(&o).is_empty() && ask(&o).is_some_and(|(_, _, _, only)| !only), "{o:?}");
         }
     }
 }

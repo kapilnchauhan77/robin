@@ -639,6 +639,7 @@ fn end(c: &Cur) -> R<()> {
 fn looks_like_link(s: &str) -> bool {
     let l = s.to_lowercase();
     l.contains("://") || l.starts_with("www.") || l.starts_with("mailto:") || l.starts_with('/') || l.starts_with("~/")
+        || l.contains('.') && !l.chars().any(char::is_whitespace) && crate::sites::address(s).is_some()
 }
 
 /// `[src] text`. A missing source word is `screen`. Text without quotes is read to the end of the line, and only when a
@@ -1125,6 +1126,10 @@ mod tests {
         assert_eq!(one("open \"Visual Studio Code\""), Cmd::OpenApp { name: "Visual Studio Code".into() });
         assert_eq!(one("open \"https://example.com\""), Cmd::OpenLink { src: Src::Screen, what: "https://example.com".into() });
         assert_eq!(one("open \"~/Documents/a.pdf\""), Cmd::OpenLink { src: Src::Screen, what: "~/Documents/a.pdf".into() });
+        // A path with spaces, quoted or to the end of the line, stays one path and is no app.
+        assert_eq!(one("open user ~/My Documents/a b.pdf"), Cmd::OpenLink { src: Src::User, what: "~/My Documents/a b.pdf".into() });
+        assert_eq!(one("open /Users/me/Project Notes"), Cmd::OpenLink { src: Src::Screen, what: "/Users/me/Project Notes".into() });
+        assert_eq!(one("open robin \"/Users/me/Project Notes\""), Cmd::OpenLink { src: Src::Robin, what: "/Users/me/Project Notes".into() });
     }
 
     #[test]

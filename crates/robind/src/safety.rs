@@ -75,6 +75,8 @@ pub enum Check<'a> {
     Menu { path: &'a str },
     /// `open_url`.
     Url { src: Src },
+    /// `open_path`: a folder or a document by its path. What the app finds there is for the app to tell.
+    Path { src: Src },
     /// A skill or connector tool with its declared risk (`read`, `write`, `send`, `delete`, `pay`).
     Declared { risk: &'a str },
 }
@@ -778,7 +780,7 @@ pub fn judge(c: &Check) -> Verdict {
                 judge_text_keys(text, target, window, app)
             }
         }
-        Check::Url { src } => {
+        Check::Url { src } | Check::Path { src } => {
             if src == Src::Screen {
                 Verdict::Ask(Why::Provenance)
             } else {
@@ -1279,12 +1281,14 @@ mod tests {
         assert_eq!(judge(&Check::Text { src: Src::Screen, target: t("AXTextArea", "Message"), text: "x", window: "", app: "" }), Verdict::Ask(Why::Provenance));
         assert_eq!(judge(&Check::Text { src: Src::Screen, target: t("AXSearchField", ""), text: "x", window: "", app: "" }), Verdict::Ask(Why::Provenance));
         assert_eq!(judge(&Check::Url { src: Src::Screen }), Verdict::Ask(Why::Provenance));
+        assert_eq!(judge(&Check::Path { src: Src::Screen }), Verdict::Ask(Why::Provenance));
         // a missing or unknown tag counts as the screen
         assert_eq!(src_of(None), Src::Screen);
         assert_eq!(src_of(Some("trusted")), Src::Screen);
         assert_eq!(src_of(Some("user")), Src::User);
         assert_eq!(judge(&Check::Text { src: Src::Robin, target: None, text: "x", window: "", app: "" }), Verdict::Allow);
         assert_eq!(judge(&Check::Url { src: Src::User }), Verdict::Allow);
+        assert_eq!(judge(&Check::Path { src: Src::User }), Verdict::Allow);
     }
 
     #[test]

@@ -191,20 +191,38 @@ struct AXKey: Hashable, @unchecked Sendable {
     func hash(into h: inout Hasher) { h.combine(CFHash(el)) }
 }
 
+/// What an app says about the keyboard.
+enum KeyFocus: @unchecked Sendable {
+    case at(AXUIElement)
+    /// It answered that nothing has it, or does not talk about its controls at all.
+    case nobody
+    /// It did not answer in time: a password field may have it.
+    case silent
+
+    var element: AXUIElement? { if case .at(let el) = self { el } else { nil } }
+    var isNobody: Bool { if case .nobody = self { true } else { false } }
+}
+
 /// Every accessibility call of the hands and the reading goes through here, so the tests can bring a screen of their own.
 protocol AXAccess: Sendable {
     func node(_ el: AXUIElement) -> AXNode?
     func element(_ el: AXUIElement, _ attr: String) -> AXUIElement?
     func elements(_ el: AXUIElement, _ attr: String) -> [AXUIElement]
     func string(_ el: AXUIElement, _ attr: String) -> String?
+    /// What it is and whether it is for a password, in one question. nil: no answer.
+    func kind(_ el: AXUIElement) -> (role: String, secure: Bool)?
     func pid(_ el: AXUIElement) -> pid_t
     func app(_ pid: pid_t) -> AXUIElement
     /// What has the keyboard. `pid`: the app in front, asked when macOS as a whole does not say.
-    func focused(_ pid: pid_t?) -> AXUIElement?
+    func keyboard(_ pid: pid_t?) -> KeyFocus
     func at(_ p: CGPoint) -> AXUIElement?
     func press(_ el: AXUIElement) -> AXError
     func set(_ el: AXUIElement, _ attr: String, _ v: CFTypeRef) -> AXError
     func canSet(_ el: AXUIElement, _ attr: String) -> Bool
+}
+
+extension AXAccess {
+    func focused(_ pid: pid_t?) -> AXUIElement? { keyboard(pid).element }
 }
 
 /// The screen of this Mac.
@@ -224,8 +242,25 @@ struct MacAX: AXAccess {
     func string(_ el: AXUIElement, _ attr: String) -> String? { AXu.string(ready(el), attr) }
     func pid(_ el: AXUIElement) -> pid_t { var p: pid_t = 0; AXUIElementGetPid(el, &p); return p }
     func app(_ pid: pid_t) -> AXUIElement { ready(AXUIElementCreateApplication(pid)) }
-    func focused(_ pid: pid_t?) -> AXUIElement? {
-        element(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute) ?? pid.flatMap { element(app($0), kAXFocusedUIElementAttribute) }
+    func kind(_ el: AXUIElement) -> (role: String, secure: Bool)? {
+        var raw: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(ready(el), [kAXRoleAttribute, kAXSubroleAttribute] as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &raw) == .success,
+              let v = raw as? [AnyObject], v.count == 2, let role = v[0] as? String else { return nil }
+        // A subrole that did not come in time is not the same as none.
+        var e = AXError.success
+        if CFGetTypeID(v[1]) == AXValueGetTypeID(), AXValueGetValue(v[1] as! AXValue, .axError, &e), e == .cannotComplete { return nil }
+        return (role, [role, v[1] as? String].contains("AXSecureTextField"))
+    }
+    func keyboard(_ pid: pid_t?) -> KeyFocus {
+        for el in [AXUIElementCreateSystemWide()] + (pid.map { [app($0)] } ?? []) {
+            let t = CFAbsoluteTimeGetCurrent()
+            var v: CFTypeRef?
+            let r = AXUIElementCopyAttributeValue(ready(el), kAXFocusedUIElementAttribute as CFString, &v)
+            if r == .success, let v, CFGetTypeID(v) == AXUIElementGetTypeID() { return .at(v as! AXUIElement) }
+            // The same error at once comes from an app that says nothing of its controls. A busy one is not asked twice.
+            if r == .cannotComplete, CFAbsoluteTimeGetCurrent() - t > Double(wait) * 0.8 { return .silent }
+        }
+        return .nobody
     }
     func at(_ p: CGPoint) -> AXUIElement? {
         var hit: AXUIElement?
@@ -499,7 +534,8 @@ enum AXSnapshot {
         func element(_ el: AXUIElement, _ attr: String) -> AXUIElement? { ask(nil) { screen.element(el, attr) } }
         func elements(_ el: AXUIElement, _ attr: String) -> [AXUIElement] { ask([]) { screen.elements(el, attr) } }
         func string(_ el: AXUIElement, _ attr: String) -> String? { ask(nil) { screen.string(el, attr) } }
-        func focused(_ pid: pid_t?) -> AXUIElement? { ask(nil) { screen.focused(pid) } }
+        func kind(_ el: AXUIElement) -> (role: String, secure: Bool)? { ask(nil) { screen.kind(el) } }
+        func keyboard(_ pid: pid_t?) -> KeyFocus { ask(.silent) { screen.keyboard(pid) } }
         func at(_ p: CGPoint) -> AXUIElement? { ask(nil) { screen.at(p) } }
         func pid(_ el: AXUIElement) -> pid_t { screen.pid(el) }
         func app(_ pid: pid_t) -> AXUIElement { screen.app(pid) }

@@ -400,6 +400,7 @@ ts	id	event	commit	hash	note	result
 2026-12-26T12:08:42Z	acts-where-judged	sync	7adde94	b8711c27d2eb4433	Read the target, focus, password, cancellation and partial-read checks. The Swift suite stopped each of seven faults, including stale focus and a late cancellation.	holds
 2026-12-26T12:19:31Z	provider-destination	mutate	8be33f2	3dfa054f65215736	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/provider-destination.txt	killed 2 of 2
 2026-12-26T12:21:04Z	mark-returns	add	8be33f2	1e9979ae734c3ae5	When the command bar closes, the mark shows the latest state with the words of its latest heard or error message (also when they replaced others while it was covered), the step and time only while acting and from the latest task, and never an idle mark outside ambient rest. Covering or uncovering twice changes nothing more.	unchecked
+2026-12-26T12:22:30Z	voice-language-yes	add	7754e34	bf214b960e70f8f0	A spoken yes approves a card only when its whole sentence is in the yes list of its own language, with the name or as a listed yes_alone phrase, the table is checked, and the sentence, the recogniser at card time and the setting agree without a change (also away and back) while the card is up; English, an unknown or unchecked language, a typed paste, a partial, an echo and an old app that sent no speech never approve a non-English card	unchecked
 2026-12-26T12:32:17Z	instant-window	add	16437d6	78877c9bff9c776a	Tab shortcuts and scrolling check the original window. The app needs Accessibility but no screenshot, even over a canvas. No model request is made.	unchecked
 2026-12-26T13:49:10Z	instant-grammar	run	7754e34	8ae7109ad3c6ded4	timed out after 600 s, 600.2 s	broken
 2026-12-26T13:59:20Z	quick-phrase-path	run	7754e34	9eddf66b3902963e	exit 0, 495.8 s	holds
@@ -416,6 +417,7 @@ ts	id	event	commit	hash	note	result
 2026-12-26T16:48:51Z	once-by-role	add	31fa2db	acaccc6b8eaa4ac3	A spoken one-time choice belongs to the next local task unless a different role is named. A question does not consume it. Stopping the task restores the normal model. A general pick leaves drawing unchanged and automatic clears outstanding choices.	unchecked
 2026-12-26T16:50:37Z	approved-jobs	sync	5cd7f57	6e0ecb2874a4beee	The approved project and email checks ran on 8be33f2. Six planted errors failed. The only later change affects the Swift test command.	holds
 2026-12-26T16:51:08Z	task-picture	sync	1511d4c	8d149f5e18944380	The unsigned screenshot cases failed before 1511d4c. Both formats passed after it. Four defects in capture and dispatch were caught, and the 147 task checks passed.	holds
+2026-12-26T17:01:47Z	typed-language-ok	add	5658a11	04d6df26ac2325ab	A typed approval matches the selected language and contains no paste. A paste next to an approval remains untrusted task data, never an approval or a spoken response.	unchecked
 2026-12-26T17:36:34Z	once-by-role	run	31fa2db	acaccc6b8eaa4ac3	exit 0, 156.6 s	holds
 2026-12-26T17:45:05Z	once-by-role	mutate	31fa2db	acaccc6b8eaa4ac3	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/once-by-role.txt	killed 3 of 3
 2026-12-26T17:49:52Z	instant-grammar	run	7754e34	8ae7109ad3c6ded4	exit 0, 129 s	holds
@@ -427,7 +429,11 @@ ts	id	event	commit	hash	note	result
 2026-12-26T18:51:23Z	ignore-reload	run	dc7f031	120915841ee5670e	exit 0, 65.3 s	holds
 2026-12-26T18:51:58Z	mark-returns	run	c17d632	1e9979ae734c3ae5	exit 0, 44.4 s	holds
 2026-12-26T18:53:34Z	ignore-reload	mutate	dc7f031	120915841ee5670e	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/ignore-reload.txt	killed 1 of 1
+2026-12-26T18:55:56Z	typed-language-ok	run	5658a11	04d6df26ac2325ab	exit 0, 68.4 s	holds
 2026-12-26T18:57:27Z	mark-returns	mutate	c17d632	1e9979ae734c3ae5	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/mark-returns.txt	killed 3 of 3
 2026-12-26T18:57:29Z	bench-verdicts	run	c5e5223	bce0174c112f41d6	exit 0, 4.6 s	holds
 2026-12-26T18:57:51Z	bench-verdicts	mutate	c5e5223	bce0174c112f41d6	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/bench-verdicts.txt	killed 3 of 3
 2026-12-26T18:58:40Z	bench-verdicts	sync	c5e5223	bce0174c112f41d6	Checked that streams and JSON stay in separate paired rows, a mismatched Robin format stops the comparison, and model-free cases run only once. The format tests detected all three planted errors.	holds
+2026-12-26T19:01:27Z	typed-language-ok	mutate	5658a11	04d6df26ac2325ab	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/typed-language-ok.txt	killed 3 of 3
+2026-12-26T19:01:30Z	voice-language-yes	run	5658a11	bf214b960e70f8f0	exit 0, 55.4 s	holds
+2026-12-26T19:10:50Z	voice-language-yes	mutate	5658a11	bf214b960e70f8f0	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/voice-language-yes.txt	killed 3 of 3

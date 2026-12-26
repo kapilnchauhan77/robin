@@ -65,6 +65,10 @@ pub struct Settings {
     pub brain: Val<Ai>,
     pub speak_answers: Val<bool>,
     pub voice: Val<Option<String>>,
+    /// The language Robin listens in: absent (English), `system` or a locale such as `de-DE` that Robin offers
+    /// ([`crate::tongues`]). Anything else is a problem of this key and counts as absent: a language whose words nobody
+    /// has checked cannot be switched on by writing it into the file.
+    pub voice_language: Val<Option<String>>,
     pub ambient_help: Val<bool>,
     pub notification_summaries: Val<bool>,
     pub remember_people: Val<bool>,
@@ -381,6 +385,12 @@ pub fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Setting
             Value::Null => Ok(None),
             Value::String(s) if s.chars().count() > MAX_CHARS => Err(Problem::Value),
             Value::String(s) => Ok(Some(s.clone())),
+            _ => Err(Problem::Type),
+        }),
+        voice_language: key(&file, "voice_language", None, |v| match v {
+            Value::Null => Ok(None),
+            Value::String(s) if s == "system" || crate::tongues::Tables::shipped().locale(s).is_some() => Ok(Some(s.clone())),
+            Value::String(_) => Err(Problem::Value),
             _ => Err(Problem::Type),
         }),
         ambient_help: flag("ambient_help", false),
@@ -1232,5 +1242,18 @@ mod tests {
         assert_eq!(s.providers.value.keys().map(String::as_str).collect::<Vec<_>>(), ["groq", "ollama"]);
         assert!(s.providers.problem.is_some());
         assert!(read(json!({})).refused_providers.is_empty());
+    }
+
+    #[test]
+    fn the_voice_language_is_english_system_or_a_checked_locale_and_nothing_else() {
+        let v = |x| read(json!({"voice_language": x})).voice_language;
+        assert_eq!(read(json!({})).voice_language.value, None, "absent is English");
+        assert_eq!((v(json!("system")).value, v(json!("system")).problem), (Some("system".into()), None));
+        assert_eq!(v(json!(null)).value, None);
+        // No language of the shipped table is checked: a file that names one is a value Robin does not offer.
+        let de = v(json!("de-DE"));
+        assert_eq!((de.value, de.problem), (None, Some(Problem::Value)), "an unchecked language cannot be switched on by editing the file");
+        assert_eq!(v(json!("xx-XX")).problem, Some(Problem::Value));
+        assert_eq!(v(json!(5)).problem, Some(Problem::Type));
     }
 }

@@ -17,7 +17,8 @@
     "dot_draft": {"type": "dot_draft", "ref": "d7", "text": "Plan a dinner with Dana for eight"},
     "settings_set_text": {"type": "settings_set", "key": "model_hands", "value": "claude/sonnet"},
     "settings_set_number": {"type": "settings_set", "key": "max_steps", "value": 1},
-    "settings_set_object": {"type": "settings_set", "key": "providers", "value": {"gemini": {"model": "gemini-3-flash"}}}
+    "settings_set_object": {"type": "settings_set", "key": "providers", "value": {"gemini": {"model": "gemini-3-flash"}}},
+    "speak_in": {"type": "speak", "id": "an.l12", "text": "Auf dem Bildschirm ist eine Tabelle.", "lang": "de-DE"}
   },
   "to_daemon": {
     "screen": {"type": "screen", "id": "h3.c2", "task": "h3", "pid": 812, "bundle_id": "com.apple.mail", "window": 4411, "hash": "9f3a0c12", "cut": true, "settled": "changed", "waited_ms": 96, "walk_ms": 31, "alert": true, "menus": ["File", "Edit"], "running": ["Mail", "Safari"], "crop": {"x": 100, "y": 40, "w": 1100, "h": 760}, "elements": [{"id": "e12", "role": "AXCheckBox", "label": "All", "state": "on", "layer": "dialog", "dialog": "Delete this note?", "value_len": 412}]},
@@ -31,6 +32,8 @@
     "provider_key_changed": {"type": "provider_key_changed", "provider": "gemini"},
     "provider_test": {"type": "provider_test", "id": 4, "provider": "gemini", "model": "gemini-3-flash"},
     "provider_models": {"type": "provider_models", "id": 5, "provider": "ollama"},
-    "dot_drafted": {"type": "dot_drafted", "ref": "d7", "ok": false, "code": "typing"}
+    "dot_drafted": {"type": "dot_drafted", "ref": "d7", "ok": false, "code": "typing"},
+    "speech": {"type": "speech", "lang": "de-DE", "wanted": "de-DE"},
+    "transcript_in": {"type": "transcript", "utterance": 5, "text": "Robin, ja", "final": true, "t_speech_end": 1000.5, "t_heard": 1100.5, "lang": "de-DE"}
   }
 }

@@ -51,6 +51,10 @@ pub struct Transcript {
     /// Heard while Robin itself was speaking (C4): only wake-word control phrases count.
     #[serde(default)]
     pub speaking: bool,
+    /// The language the recogniser really ran in when it wrote this text (`de-DE`). Missing: English. The daemon never
+    /// guesses a language from the words (docs/PROTOCOL.md, "Voice language").
+    #[serde(default)]
+    pub lang: Option<String>,
 }
 
 #[derive(Deserialize, Debug, Clone, PartialEq)]
@@ -63,6 +67,14 @@ pub enum Incoming {
         pid: i64,
     },
     Transcript(Transcript),
+    /// Which language the recogniser listens in and which one is wanted (docs/PROTOCOL.md, "Voice language"). Sent when
+    /// the recogniser is ready and on each connection. `lang` empty: no recogniser runs. Unequal values forbid a spoken yes.
+    Speech {
+        #[serde(default)]
+        lang: String,
+        #[serde(default)]
+        wanted: String,
+    },
     /// `names`: every name the app has ("iTerm" is its file, "iTerm2" what runs), as in `screen` and `notification`.
     FrontApp {
         #[serde(default)]
@@ -343,6 +355,18 @@ pub enum Layer {
 pub enum ActOwner {
     Hands,
     Dot,
+}
+
+/// The answer of a question about the screen (`an.l12`, `an.l12.2`) said in `lang` (the locale the user speaks, `de-DE`):
+/// the model was told to write it in that language. Everything else Robin says keeps English, a fixed sentence of its own
+/// (`an.model…`), a history answer (`an.h…`) and a job's news (`jb.…`) included. None: nothing changes, not a byte.
+pub fn with_language(m: Outgoing, lang: Option<&str>) -> Outgoing {
+    match (m, lang) {
+        (Outgoing::Speak { id, text }, Some(l)) if id.strip_prefix("an.l").is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit())) => {
+            Outgoing::SpeakIn { id, text, lang: l.to_string() }
+        }
+        (m, _) => m,
+    }
 }
 
 pub fn act_owner(id: &str) -> Option<ActOwner> {
@@ -643,6 +667,14 @@ pub enum Outgoing {
         id: String,
         text: String,
     },
+    /// [`Outgoing::Speak`] in a language other than English, as `{"type":"speak","id","text","lang"}`. Built only by
+    /// [`with_language`] at the wire: English `speak` messages keep their bytes.
+    #[serde(rename = "speak")]
+    SpeakIn {
+        id: String,
+        text: String,
+        lang: String,
+    },
     /// Stop speaking now (C4).
     SpeakStop,
     /// What the settings window shows. Holds the user's rules: never logged or audited.
@@ -916,6 +948,7 @@ mod tests {
             ("settings_set_text", Outgoing::SettingsSet { key: "model_hands", value: "claude/sonnet".into() }),
             ("settings_set_number", Outgoing::SettingsSet { key: "max_steps", value: 1.into() }),
             ("settings_set_object", Outgoing::SettingsSet { key: "providers", value: json!({"gemini": {"model": "gemini-3-flash"}}) }),
+            ("speak_in", with_language(Outgoing::Speak { id: "an.l12".into(), text: "Auf dem Bildschirm ist eine Tabelle.".into() }, Some("de-DE"))),
         ];
         let sent = sent.into_iter().map(|(name, m)| (name.to_string(), serde_json::to_value(m).unwrap())).collect();
         assert_eq!(fixtures("to_app"), sent);
@@ -966,7 +999,28 @@ mod tests {
         assert_eq!(read("provider_test"), Incoming::ProviderTest { id: 4, provider: "gemini".into(), model: "gemini-3-flash".into() });
         assert_eq!(read("provider_models"), Incoming::ProviderModels { id: 5, provider: "ollama".into() });
         assert_eq!(read("dot_drafted"), Incoming::DotDrafted { reference: "d7".into(), ok: false, code: Some("typing".into()) });
+        assert_eq!(read("speech"), Incoming::Speech { lang: "de-DE".into(), wanted: "de-DE".into() });
+        let Incoming::Transcript(t) = read("transcript_in") else { panic!() };
+        assert_eq!((t.utterance, t.text.as_str(), t.is_final, t.lang.as_deref()), (5, "Robin, ja", true, Some("de-DE")));
         assert!(sent.is_empty(), "not read: {:?}", sent.keys());
+    }
+
+    #[test]
+    fn only_the_answers_to_a_screen_question_carry_the_language_they_are_said_in() {
+        let speak = |id: &str| Outgoing::Speak { id: id.into(), text: "Hallo".into() };
+        let wire = |m: Outgoing| serde_json::to_value(m).unwrap();
+        for id in ["an.l1", "an.l12.2"] {
+            assert_eq!(wire(with_language(speak(id), Some("de-DE")))["lang"], "de-DE", "{id}");
+        }
+        // Robin's own fixed sentences, a history answer and a job's news stay as they were.
+        for id in ["an.model", "an.h3", "jb.2", "an.l", "an.lx"] {
+            assert!(wire(with_language(speak(id), Some("de-DE"))).get("lang").is_none(), "{id}");
+        }
+        // English: the same bytes as before the field existed.
+        assert_eq!(wire(with_language(speak("an.l1"), None)), wire(speak("an.l1")));
+        assert_eq!(wire(speak("an.l1")), serde_json::json!({"type": "speak", "id": "an.l1", "text": "Hallo"}));
+        // A message that is no speech passes through.
+        assert_eq!(wire(with_language(Outgoing::SpeakStop, Some("de-DE"))), wire(Outgoing::SpeakStop));
     }
 
     /// A newer app can send a word this robind does not know. The message must still count.

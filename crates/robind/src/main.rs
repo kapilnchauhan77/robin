@@ -356,6 +356,8 @@ struct Brains {
     /// settings.json, and the version of it that is in effect.
     settings: Arc<Live<Settings>>,
     applied: Arc<Settings>,
+    /// The locale answers about the screen are written and spoken in, when it is not English (tongues.rs).
+    answer_locale: Option<String>,
     /// mcp.json for the settings window (its entries without a command), and its `rev` when the hub read it.
     connectors: Arc<Live<usize>>,
     connectors_rev: String,
@@ -2249,7 +2251,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         agent_runs: Vec::new(), job_wait: Vec::new(),
         jobs: Jobs::new(Some(jobs::history_path(&home_dir()))), job_runs: Vec::new(), recent: codemap::Recent::default(), speech: Default::default(), screen: Default::default(), later: Default::default(), next_job: 0,
         explain_glance: None, explain_card: None, folders: vec![], eval: eval_mode,
-        voice_on: applied.speak_answers.value, settings: settings_live, applied, connectors_rev: connectors.state().rev, connectors,
+        voice_on: applied.speak_answers.value, settings: settings_live, applied, answer_locale: None, connectors_rev: connectors.state().rev, connectors,
         codex_check: Checked::default(), claude_check: Checked::default(), sign_in: None, activity, watch: Watch::default(),
         // Region "dot".
         dot: Dot::open(home_run.then(|| home_dir().join("Robin/outbox")), now_ms()), pbcopy: home_run.then(pbcopy),
@@ -2832,6 +2834,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if let robind::ipc::Outgoing::Card { ttl_ms, .. } | robind::ipc::Outgoing::AnswerCard { ttl_ms, .. } = &m {
                         b.guide.hold(now_ms(), *ttl_ms);
                     }
+                    let m = robind::ipc::with_language(m, b.answer_locale.as_deref());
                     if let (Some(c), Ok(buf)) = (client, look::frame(&m, &b.rules.get())) {
                         let _ = c.tx.send(buf);
                     }
@@ -3200,7 +3203,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             // Robin's own voice (a late echo) goes to the engine only, for its wake-word controls; the rest hears the
             // user's words without the echo before them.
             let (outs, heard) = engine.hear(now, &p);
-            if let Some((t, robin)) = heard {
+            // Ambient help, the monitor and the drawing read English only: words in another language are the engine's alone.
+            if let Some((t, robin)) = heard.filter(|(t, _)| engine.is_english(t)) {
                 // P5 ambient help hears room talk too (RAM only, never logged).
                 b.ambient.on_transcript(now, t.utterance, &t.text, t.is_final);
                 b.monitor.on_transcript(&t.text, t.is_final, robin);
@@ -3301,6 +3305,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         engine.set_last_task_end(b.hands.last_ended_at());
         engine.set_front_app(b.front.as_deref());
         engine.set_instant(b.applied.instant_commands.value);
+        // Voice language (tongues.rs): what settings.json selects, and what the user's words are answered and spoken in.
+        engine.set_voice_language(b.applied.voice_language.value.as_deref());
+        b.answer_locale = engine.answer_lang().map(|(_, locale)| locale);
+        let line = engine.answer_line();
+        b.hands.set_voice_card(engine.card_words(), line.clone());
+        b.look.set_answer_line(line);
         if std::mem::take(&mut b.choices_dirty) {
             let choices = providers::choices(&b.applied, &b.model_states(), &b.provider_hub.states());
             engine.set_choices(choices);
@@ -3779,6 +3789,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let outs = match msg {
                             Incoming::Hello { version, pid } => {
                                 eprintln!("robind: hello version={version} pid={pid}");
+                                engine.on_hello();
                                 if let Ok(p) = i32::try_from(pid) {
                                     if p > 0 && p as u32 != std::process::id() {
                                         app_pid = Some(p);
@@ -3827,6 +3838,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             Incoming::Voice { t } => {
                                 let _ = dg.tx.send(DgIn::Voice { t, held_the: None });
+                                vec![]
+                            }
+                            // Region "words": the language the recogniser runs in (tongues.rs).
+                            Incoming::Speech { lang, wanted } => {
+                                engine.on_speech(&lang, &wanted);
                                 vec![]
                             }
                             Incoming::FrontApp { name, names, bundle_id } => {

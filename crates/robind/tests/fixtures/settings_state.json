@@ -7,6 +7,7 @@
     "brain": { "value": "codex", "source": "file", "problem": null },
     "speak_answers": { "value": true, "source": "default", "problem": null },
     "voice": { "value": null, "source": "default", "problem": null },
+    "voice_language": { "value": null, "source": "default", "problem": null },
     "ambient_help": { "value": false, "source": "default", "problem": "type" },
     "notification_summaries": { "value": true, "source": "file", "problem": null },
     "remember_people": { "value": true, "source": "default", "problem": null },

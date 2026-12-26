@@ -53,6 +53,9 @@ pub mod notify;
 pub mod monitor;
 pub mod guide;
 pub mod teach;
+pub mod tongues;
+#[cfg(test)]
+mod tongues_flow;
 pub mod contacts;
 pub mod history;
 pub mod history_build;

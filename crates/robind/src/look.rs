@@ -975,6 +975,8 @@ pub struct Look {
     subject: Option<Subject>,
     /// History facts for the next confirmed question (history.rs).
     history: Option<String>,
+    /// The line that tells the model which language to answer in, when the user speaks another one (tongues.rs).
+    answer_line: Option<String>,
 }
 
 fn send(out: &mut Vec<Out>, m: Outgoing) {
@@ -989,8 +991,13 @@ impl Look {
     pub fn new(model: &str) -> Self {
         Self {
             reqs: vec![], jobs: vec![], next: 0, idle_at: None, model: model.to_string(), answered: false, heavy: None,
-            rules: Arc::default(), me: Arc::default(), front_app: None, subject: None, history: None,
+            rules: Arc::default(), me: Arc::default(), front_app: None, subject: None, history: None, answer_line: None,
         }
+    }
+
+    /// The language line of the next questions (None: English, whose turns keep every byte).
+    pub fn set_answer_line(&mut self, line: Option<String>) {
+        self.answer_line = line;
     }
 
     /// The latest `rules.md` and `me.md`.
@@ -1067,6 +1074,9 @@ impl Look {
         r.deadline = now + MODEL_WAIT_MS;
         let mut content = user_content(s, &r.question);
         let mut ctx = String::new();
+        if let Some(l) = &self.answer_line {
+            ctx += &format!("{l}\n");
+        }
         if !self.me.text.is_empty() {
             ctx += &format!("About the user (their own notes):\n{}\n", self.me.text);
         }
@@ -1465,7 +1475,7 @@ mod tests {
     use super::*;
 
     fn tr(text: &str, fin: bool, se: Option<f64>) -> Transcript {
-        Transcript { utterance: 1, text: text.into(), is_final: fin, t_speech_end: se, t_heard: 0.0, speaking: false }
+        Transcript { utterance: 1, text: text.into(), is_final: fin, t_speech_end: se, t_heard: 0.0, speaking: false, lang: None }
     }
 
     #[test]

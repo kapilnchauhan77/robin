@@ -1,0 +1,173 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- tongues::tests tongues_flow::
+# defect: crates/robind/src/tongues.rs:533 edit: Reuse an approval after switching languages away and back.
+# exit: 101
+# digest: e8c9545c249d2ed6
+FAIL  voice-language-yes. a planted defect made the check fail at crates/robind/src/tongues.rs:533: edit: Reuse an approval after switching languages away and back. (exit 101)
+warning: constant `RUN_MS_PER_TURN` is never used
+  --> crates/robind/src/hands/lines.rs:32:7
+   |
+32 | const RUN_MS_PER_TURN: f64 = 8000.0;
+   |       ^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `started` is never read
+   --> crates/robind/src/hands/lines.rs:326:5
+    |
+306 | pub(super) struct Run {
+    |                   --- field in this struct
+...
+326 |     started: f64,
+    |     ^^^^^^^
+
+
+running 40 tests
+. 1/40
+tongues::tests::a_changed_setting_changes_the_card --- FAILED
+.. 4/40
+tongues::tests::a_spoken_yes_needs_three_languages_that_agree_and_that_agreed_when_the_card_came_up --- FAILED
+.. 7/40
+tongues::tests::english_is_as_before_for_the_default_and_for_an_older_app --- FAILED
+..........robind: speech language ready=true
+robind: speech language ready=true
+robind: other language lang=de said=yes typed=false
+.robind: speech language ready=true
+robind: other language lang=es said=yes typed=false
+.robind: speech language ready=true
+robind: other language lang=de said=yes typed=false
+robind: speech language ready=true
+robind: other language lang=de said=yes typed=false
+.robind: speech language ready=true
+robind: other language lang=de said=yes typed=false
+robind: speech language ready=true
+robind: other language lang=de said=yes typed=false
+robind: speech language ready=true
+robind: other language lang=de said=order typed=false
+.robind: speech language ready=true
+robind: other language lang=de said=bare_yes typed=false
+robind: speech language ready=true
+.robind: speech language ready=true
+robind: other language lang=de said=not_for_robin typed=false
+robind: speech language ready=true
+robind: other language lang=de said=no typed=false
+robind: speech language ready=true
+robind: other language lang=de said=order typed=false
+robind: speech language ready=true
+robind: other language lang=de said=order typed=false
+robind: speech language ready=true
+robind: other language lang=de said=stop typed=false
+.robind: speech language ready=true
+robind: other language lang=de said=not_for_robin typed=false
+.robind: speech language ready=true
+robind: speech language ready=true
+robind: other language lang=de said=yes typed=false
+robind: spoken yes refused: language utt=1
+robind: speech language ready=true
+robind: other language lang=de said=open typed=false
+robind: speech language ready=true
+robind: speech language ready=true
+robind: speech language ready=true
+robind: other language lang=de said=yes typed=false
+ 25/40
+tongues_flow::a_spoken_yes_needs_the_card_the_recogniser_and_the_setting_to_agree --- FAILED
+robind: speech language ready=true
+robind: other language lang=de said=open typed=false
+robind: speech language ready=true
+robind: other language lang=de said=open typed=false
+.robind: speech language ready=true
+robind: other language lang=de said=yes typed=false
+robind: approval begun before its card dropped utt=1
+.robind: other language lang=de said=yes typed=false
+robind: spoken yes refused: language utt=1
+.robind: speech language ready=true
+robind: other language lang=de said=not_for_robin typed=false
+robind: speech language ready=true
+robind: other language lang=de said=order typed=false
+robind: speech language ready=true
+robind: other language lang=de said=no typed=false
+robind: speech language ready=true
+robind: other language lang=de said=question typed=false
+robind: speech language ready=true
+.robind: speech language ready=true
+robind: speech language ready=true
+robind: other language lang=de said=stop typed=false
+robind: other language lang=de said=not_for_robin typed=false
+..robind: speech language ready=true
+robind: speech language ready=true
+robind: speech language ready=true
+robind: english yes refused: not the language of the card
+robind: other language lang=de said=order typed=false
+..robind: speech language ready=true
+robind: speech language ready=true
+.robind: echo of own speech dropped utt=1
+robind: speech language ready=true
+robind: speech language ready=true
+robind: other language lang=de said=no typed=false
+robind: echo of own speech dropped utt=1
+robind: speech language ready=true
+robind: other language lang=ja said=yes typed=false
+robind: speech language ready=true
+robind: other language lang=de said=stop typed=false
+.robind: speech language ready=true
+robind: other language lang=de said=wait typed=false
+robind: speech language ready=true
+robind: other language lang=de said=go_on typed=false
+robind: speech language ready=true
+.robind: speech language ready=true
+robind: other language lang=de said=stop typed=false
+.robind: speech language ready=true
+robind: speech language ready=true
+robind: other language lang=de said=yes typed=false
+.robind: speech language ready=true
+robind: other language lang=de said=yes typed=true
+robind: speech language ready=true
+robind: english yes refused: not the language of the card
+robind: speech language ready=true
+robind: speech language ready=true
+robind: other language lang=de said=yes typed=true
+robind: speech language ready=true
+robind: english yes refused: not the language of the card
+robind: speech language ready=true
+robind: other language lang=de said=stop typed=true
+robind: other language lang=de said=yes typed=true
+.
+failures:
+
+---- tongues::tests::a_changed_setting_changes_the_card stdout ----
+
+thread 'tongues::tests::a_changed_setting_changes_the_card' (139116309) panicked at crates/robind/src/tongues.rs:882:9:
+assertion `left == right` failed: away and back
+  left: Ok(())
+ right: Err(Changed)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tongues::tests::a_spoken_yes_needs_three_languages_that_agree_and_that_agreed_when_the_card_came_up stdout ----
+
+thread 'tongues::tests::a_spoken_yes_needs_three_languages_that_agree_and_that_agreed_when_the_card_came_up' (139116318) panicked at crates/robind/src/tongues.rs:802:9:
+assertion `left == right` failed
+  left: Err(Selection)
+ right: Err(Changed)
+
+---- tongues::tests::english_is_as_before_for_the_default_and_for_an_older_app stdout ----
+
+thread 'tongues::tests::english_is_as_before_for_the_default_and_for_an_older_app' (139116325) panicked at crates/robind/src/tongues.rs:862:9:
+assertion `left == right` failed
+  left: Ok(())
+ right: Err(Changed)
+
+---- tongues_flow::a_spoken_yes_needs_the_card_the_recogniser_and_the_setting_to_agree stdout ----
+
+thread 'tongues_flow::a_spoken_yes_needs_the_card_the_recogniser_and_the_setting_to_agree' (139116350) panicked at crates/robind/src/tongues_flow.rs:174:5:
+switched away and back
+
+
+failures:
+    tongues::tests::a_changed_setting_changes_the_card
+    tongues::tests::a_spoken_yes_needs_three_languages_that_agree_and_that_agreed_when_the_card_came_up
+    tongues::tests::english_is_as_before_for_the_default_and_for_an_older_app
+    tongues_flow::a_spoken_yes_needs_the_card_the_recogniser_and_the_setting_to_agree
+
+test result: FAILED. 36 passed; 4 failed; 0 ignored; 0 measured; 1449 filtered out; finished in 0.19s
+
+error: test failed, to rerun pass `-p robind --lib`

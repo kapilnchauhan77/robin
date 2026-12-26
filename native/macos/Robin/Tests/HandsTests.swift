@@ -167,7 +167,7 @@ extension Tests {
             let by = Dictionary(uniqueKeysWithValues: els.map { (Int($0.key.dropFirst())!, $0.value) })
             for i in 1...by.keys.max()! {
                 guard let el = by[i], let n = screen.node(el) else { w.rows.append(ListedElement(el: AXUIElementCreateApplication(pid_t(800_000 + i)))); continue }
-                w.rows.append(ListedElement(el: el, role: AXSnapshot.role(n), frame: n.frame ?? .zero, secure: n.secure))
+                w.rows.append(ListedElement(el: el, role: AXSnapshot.role(n), label: AXSnapshot.label(n, screen), frame: n.frame ?? .zero, secure: n.secure))
             }
             _ = ElementStore.shared.replace(w)
         }

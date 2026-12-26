@@ -430,6 +430,179 @@ fn what_did_i_miss_says_when_notification_summaries_are_off() {
     }
 }
 
+/// The next plain card's text, and when it came.
+fn card(s: &mut UnixStream, ms: u64) -> Option<(String, Instant)> {
+    next(s, "card", ms).map(|m| (m["text"].as_str().unwrap().to_string(), Instant::now()))
+}
+
+/// The next card of any kind.
+fn recv_card(s: &mut UnixStream, ms: u64) -> Option<serde_json::Value> {
+    let until = Instant::now() + Duration::from_millis(ms);
+    while let Some(left) = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
+        let m = recv(s, left)?;
+        if ["card", "choice_card", "ambient_card"].iter().any(|k| m["type"] == *k) {
+            return Some(m);
+        }
+    }
+    None
+}
+
+/// "A shopping list." is on screen for 8 s.
+const ANSWER_UP: Duration = Duration::from_millis(7500);
+
+#[test]
+fn a_card_nobody_asked_for_waits_until_the_answer_has_gone() {
+    let dir = temp_dir();
+    let child = robind(&dir).env("FAKE_SAY", "A shopping list.").spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    answer(&mut s, 1);
+    let shown = Instant::now();
+    std::fs::create_dir_all(d.dir.join("Robin")).unwrap();
+    std::fs::write(d.dir.join("Robin/rules.md"), "## Quiet hours\n- when I sleep\n").unwrap();
+    // The rules are read within 2 s. A message then wakes the daemon, which still waits, and after it nothing does.
+    std::thread::sleep(Duration::from_secs(3));
+    send(&mut s, serde_json::json!({"type":"settings_reload","id":2}));
+    let (text, at) = card(&mut s, 20_000).expect("it comes later");
+    assert_eq!(text, "I can\u{2019}t follow 1 line under Quiet hours in rules.md.");
+    assert!(at - shown > ANSWER_UP, "{:?}", at - shown);
+    assert_eq!(card(&mut s, 3000), None, "once");
+}
+
+#[test]
+fn an_agents_card_waits_until_the_error_of_a_question_that_ran_out_of_time_was_read() {
+    let (d, mut s, _) = start();
+    send(&mut s, transcript(1, "Robin, what does this window say?", true, Some(now_ms() - 50.0)));
+    next(&mut s, "capture_screen", 5000).expect("a look");
+    // The screen never comes. An agent asks for the user meanwhile.
+    let mut hook = UnixStream::connect(d.dir.join("agents.sock")).unwrap();
+    send(&mut hook, serde_json::json!({"type":"agent_event","agent":"codex","session":"s1","cwd":"/work/api","kind":"needs_input"}));
+    let error = recv_card(&mut s, 10_000).expect("the question ends");
+    let shown = Instant::now();
+    assert_eq!((&error["type"], &error["error"]), (&"card".into(), &true.into()), "{error}");
+    let agent = recv_card(&mut s, 20_000).expect("the agent's card comes later");
+    assert_eq!(agent["text"], "Codex in api is waiting for you.");
+    let up = Duration::from_millis(error["ttl_ms"].as_u64().unwrap() - 500);
+    assert!(shown.elapsed() > up, "{:?}", shown.elapsed());
+    assert_eq!(recv_card(&mut s, 3000), None, "once");
+}
+
+#[test]
+fn a_question_that_waits_for_its_answer_is_told_when_summaries_are_turned_off() {
+    let dir = temp_dir();
+    std::fs::write(dir.join("settings.json"), "{\"notification_summaries\": true}").unwrap();
+    let child = robind(&dir).env("FAKE_DELAY", "60").spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    send(&mut s, serde_json::json!({"type":"notification","app":"Mail","title":"Dana","body":"The slides, please.","t":now_ms()}));
+    send(&mut s, transcript(1, "Robin, what did I miss?", true, Some(now_ms() - 50.0)));
+    while next(&mut s, "presence", 5000).expect("it checks")["label"] != "Checking your notifications\u{2026}" {}
+    std::fs::write(d.dir.join("settings.json"), "{\"notification_summaries\": false}").unwrap();
+    send(&mut s, serde_json::json!({"type":"settings_reload","id":2}));
+    assert_eq!(next(&mut s, "presence", 5000).expect("the mark ends")["state"], "idle");
+    let (text, _) = card(&mut s, 5000).expect("an answer");
+    assert_eq!(text, "Notification summaries are off, so I can\u{2019}t tell. Turn them on in Settings, Privacy.");
+}
+
+#[test]
+fn a_notification_is_forgotten_when_its_app_comes_onto_the_ignore_list() {
+    let dir = temp_dir();
+    std::fs::write(dir.join("settings.json"), "{\"notification_summaries\": true}").unwrap();
+    let child = robind(&dir).env("FAKE_DELAY", "1").spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    let mut u = 0;
+    let mut miss = |s: &mut UnixStream| {
+        u += 1;
+        send(s, transcript(u, "Robin, what did I miss?", true, Some(now_ms() - 50.0)));
+        card(s, 20_000).expect("an answer").0
+    };
+    send(&mut s, serde_json::json!({"type":"notification","app":"Signal","title":"Dana","body":"See you at 8.","t":now_ms()}));
+    assert!(miss(&mut s).ends_with("\nSignal: Dana"));
+    std::fs::create_dir_all(d.dir.join("Robin")).unwrap();
+    std::fs::write(d.dir.join("Robin/rules.md"), "## Ignore apps\n- Signal\n").unwrap();
+    let t0 = Instant::now();
+    while miss(&mut s) != "Nothing needs you. No notifications since Robin started." {
+        assert!(t0.elapsed() < Duration::from_secs(20), "the rules are read within 2 s");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+#[test]
+fn a_notification_is_also_forgotten_when_the_list_has_an_everyday_name_of_its_app() {
+    let dir = temp_dir();
+    std::fs::write(dir.join("settings.json"), "{\"notification_summaries\": true}").unwrap();
+    let child = robind(&dir).spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    send(&mut s, serde_json::json!({"type":"notification","app":"Mail","title":"Dana","body":"The slides, please.","t":now_ms()}));
+    std::fs::create_dir_all(d.dir.join("Robin")).unwrap();
+    std::fs::write(d.dir.join("Robin/rules.md"), "## Ignore apps\n- the Mail app\n").unwrap();
+    // The rules are read within 2 s, while nothing else wakes the daemon.
+    std::thread::sleep(Duration::from_secs(3));
+    send(&mut s, transcript(1, "Robin, what did I miss?", true, Some(now_ms() - 50.0)));
+    assert_eq!(card(&mut s, 20_000).expect("an answer").0, "Nothing needs you. No notifications since Robin started.");
+}
+
+#[test]
+fn an_everyday_name_on_the_ignore_list_still_counts_after_another_line_changed() {
+    let dir = temp_dir();
+    std::fs::write(dir.join("settings.json"), "{\"notification_summaries\": true}").unwrap();
+    std::fs::create_dir_all(dir.join("Robin")).unwrap();
+    std::fs::write(dir.join("Robin/rules.md"), "## Ignore apps\n- the Mail app\n").unwrap();
+    let child = robind(&dir).spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    let ask = |s: &mut UnixStream, u: i64| {
+        send(s, transcript(u, "Robin, what did I miss?", true, Some(now_ms() - 50.0)));
+        card(s, 20_000).expect("an answer").0
+    };
+    // The answer shows that the rules of the start are in use.
+    assert_eq!(ask(&mut s, 1), "Nothing needs you. No notifications since Robin started.");
+    std::fs::write(d.dir.join("Robin/rules.md"), "## Ignore apps\n- the Mail app\n\n## Never\n- pay\n").unwrap();
+    // The rules are read within 2 s, and the banner is the first to wake the daemon after that.
+    std::thread::sleep(Duration::from_secs(3));
+    send(&mut s, serde_json::json!({"type":"notification","app":"Mail","title":"Dana","body":"The slides, please.","t":now_ms()}));
+    assert_eq!(ask(&mut s, 2), "Nothing needs you. No notifications since Robin started.");
+}
+
+#[test]
+fn a_notification_is_also_forgotten_while_the_rules_cannot_be_read() {
+    let dir = temp_dir();
+    std::fs::write(dir.join("settings.json"), "{\"notification_summaries\": true}").unwrap();
+    let child = robind(&dir).spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    let ask = |s: &mut UnixStream, u: i64| {
+        send(s, transcript(u, "Robin, what did I miss?", true, Some(now_ms() - 50.0)));
+        // Not the card about the file, which comes by itself.
+        std::iter::from_fn(|| card(s, 20_000)).map(|c| c.0).find(|t| !t.contains("Until you fix it")).expect("an answer")
+    };
+    send(&mut s, serde_json::json!({"type":"notification","app":"Signal","title":"Dana","body":"See you at 8.","t":now_ms()}));
+    assert!(ask(&mut s, 1).ends_with("\nSignal: Dana"));
+    // A folder in the file's place: a read error, also for root.
+    let rules = d.dir.join("Robin/rules.md");
+    std::fs::create_dir_all(&rules).unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(ask(&mut s, 2), "I can\u{2019}t read rules.md, so I skip notifications and can\u{2019}t tell.");
+    std::fs::remove_dir(&rules).unwrap();
+    std::fs::write(&rules, "## Never\n- pay\n").unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(ask(&mut s, 3), "Nothing needs you. No notifications since Robin started.");
+}
+
+#[test]
+fn turning_spoken_answers_off_stops_the_one_being_said() {
+    let dir = temp_dir();
+    let child = robind(&dir).env("FAKE_SAY", "A shopping list.").spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    assert!(answer_is_spoken(&mut s, 1));
+    std::fs::write(d.dir.join("settings.json"), "{\"speak_answers\": false}").unwrap();
+    send(&mut s, serde_json::json!({"type":"settings_reload","id":2}));
+    next(&mut s, "speak_stop", 5000).expect("the voice stops");
+}
+
 #[test]
 fn a_paused_task_still_says_so_after_another_command() {
     let (_d, mut s, _) = start();
@@ -703,6 +876,106 @@ fn an_ai_installed_while_robin_runs_answers_without_a_restart() {
     assert_eq!(answers(&m), ("codex".into(), true), "the picked one takes over");
 }
 
+/// The file `name` once it is there and `want` holds for it.
+fn file_when(path: &Path, want: impl Fn(&str) -> bool) -> String {
+    let until = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < until {
+        if let Some(t) = std::fs::read_to_string(path).ok().filter(|t| want(t)) {
+            return t;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("{path:?}: {:?}", std::fs::read_to_string(path));
+}
+
+#[test]
+fn codex_moved_to_another_folder_while_robin_runs_starts_from_there() {
+    let dir = temp_dir();
+    std::fs::create_dir(dir.join(".codex")).unwrap();
+    std::fs::write(dir.join(".codex/auth.json"), "new").unwrap();
+    // The app-server says its process id and where it is.
+    let script = CODEX_WITH_SERVER.replace("elif args == \"app-server\":\n", "elif args == \"app-server\":\n    with open(os.path.join(os.environ[\"HOME\"], \"servers\"), \"a\") as f:\n        f.write(f\"{os.getpid()} {sys.argv[0]}\\n\")\n");
+    let folders = ["a", "b"].map(|f| dir.join(f));
+    for f in &folders {
+        std::fs::create_dir(f).unwrap();
+    }
+    install(&folders[0], "codex", &script);
+    let path = std::env::join_paths(folders.iter().cloned().chain(["/usr/bin".into(), "/bin".into()])).unwrap();
+    let child = robind(&dir).env("ROBIN_BRAIN", "codex").env_remove("ROBIN_CODEX").env_remove("CODEX_HOME").env("PATH", path).arg("--audit").arg(dir.join("audit.jsonl")).spawn().unwrap();
+    let d = Daemon { child, dir };
+    let _s = connect(&d.dir.join("r.sock"));
+    let first = file_when(&d.dir.join("servers"), |t| t.ends_with('\n'));
+    let (pid, from) = first.trim().split_once(' ').unwrap();
+    assert_eq!(Path::new(from), folders[0].join("codex"));
+
+    // The new one is there first, so that Robin never looks further, for the user's own.
+    install(&folders[1], "codex", &script);
+    std::fs::remove_file(folders[0].join("codex")).unwrap();
+    // SAFETY: the fake app-server of this test.
+    unsafe { libc::kill(pid.parse().unwrap(), libc::SIGKILL) };
+    let all = file_when(&d.dir.join("servers"), |t| t.lines().count() > 1 && t.ends_with('\n'));
+    assert!(all.lines().nth(1).unwrap().ends_with("/b/codex"), "{all}");
+}
+
+#[test]
+fn a_robind_that_was_killed_leaves_no_agent_at_work_once_the_next_one_runs() {
+    let dir = temp_dir();
+    std::fs::create_dir_all(dir.join("Robin/docs")).unwrap();
+    std::fs::write(dir.join("Robin/docs/travel-guide.md"), "Book early.\n").unwrap();
+    program(&dir.join("codex"), &FAKE_CODEX.replace("\n*) exit 9", "\nexec*) sleep 300 & echo $$ $! > \"$HOME/pids.tmp\"; mv \"$HOME/pids.tmp\" \"$HOME/pids\"; wait ;;\n*) exit 9"));
+    let run = |dir: &Path| robind(dir).env_remove("CODEX_HOME").arg("--audit").arg(dir.join("audit.jsonl")).spawn().unwrap();
+    let child = run(&dir);
+    let mut d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    send(&mut s, transcript(1, "Robin, what does the travel guide say about booking?", true, Some(now_ms() - 50.0)));
+    let kids = pids(&d.dir);
+    let notes = d.dir.join("runs");
+    assert_eq!(std::fs::read_dir(&notes).unwrap().count(), 1);
+    // As the app does with one that is slow to go. Nothing in robind runs any more.
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+    assert!(kids.len() == 2 && kids.iter().all(|k| up(*k)), "the test needs a run that robind could not end");
+
+    d.child = run(&d.dir);
+    assert!(gone(&kids), "still works in the project");
+    let _s = connect(&d.dir.join("r.sock"));
+    assert_eq!(std::fs::read_dir(&notes).unwrap().count(), 0);
+}
+
+#[test]
+fn a_sign_in_that_a_slow_check_confirms_worked() {
+    let dir = temp_dir();
+    // The check is quick until the sign-in made an account.
+    program(&dir.join("codex"), &FAKE_CODEX.replace("if [ -e \"$HOME/account\" ]; then echo", "if [ -e \"$HOME/account\" ]; then sleep 13; echo"));
+    std::fs::write(dir.join("finish"), "").unwrap();
+    let child = robind(&dir).arg("--audit").arg(dir.join("audit.jsonl")).spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    send(&mut s, serde_json::json!({"type":"ai_sign_in","id":1,"ai":"codex"}));
+    // The window opens again during that check, later than it uses a check for.
+    std::thread::sleep(Duration::from_millis(10_800));
+    send(&mut s, serde_json::json!({"type":"settings_watch","id":2,"on":true}));
+    assert_eq!(done(&mut s, 1), DONE);
+    state_when(&mut s, "Codex is ready", |m| codex_is(m, "ready"));
+}
+
+#[test]
+fn a_sign_in_that_no_check_can_judge_ends_the_old_fault() {
+    let dir = temp_dir();
+    std::fs::create_dir(dir.join(".codex")).unwrap();
+    std::fs::write(dir.join(".codex/auth.json"), "old").unwrap();
+    install(&dir, "codex", &CODEX_WITH_SERVER.replace("Logged in using ChatGPT", "Signed in with something new"));
+    let child = robind(&dir).env("ROBIN_BRAIN", "codex").env_remove("CODEX_HOME").arg("--audit").arg(dir.join("audit.jsonl")).spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    send(&mut s, serde_json::json!({"type":"settings_watch","id":1,"on":true}));
+    // The app-server found no account.
+    state_when(&mut s, "Codex is signed out", |m| codex_is(m, "signed_out"));
+    send(&mut s, serde_json::json!({"type":"ai_sign_in","id":2,"ai":"codex"}));
+    assert_eq!(done(&mut s, 2), code("unknown"));
+    state_when(&mut s, "nothing says signed out any more", |m| codex_is(m, "unknown"));
+}
+
 fn sign_in_in_terminal(dir: &Path) {
     assert!(Command::new(dir.join("codex")).arg("login").env("HOME", dir).status().unwrap().success());
 }
@@ -750,6 +1023,31 @@ fn a_sign_in_in_terminal_counts_when_the_window_opens_for_the_first_time() {
     sign_in_in_terminal(&d.dir);
     send(&mut s, serde_json::json!({"type":"settings_watch","id":1,"on":true}));
     state_when(&mut s, "Codex is ready", |m| codex_is(m, "ready"));
+}
+
+#[test]
+fn news_that_comes_while_an_answer_is_on_its_way_waits_until_it_was_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir();
+    for (name, text) in SPLIT {
+        std::fs::create_dir_all(dir.join(name).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    // Codex finds its sign-in out of sync only once the question is there. Claude answers instead.
+    let wait = "elif args == \"app-server\":\n    import time\n    while not os.path.exists(os.path.join(os.environ[\"HOME\"], \"asked\")):\n        time.sleep(0.02)\n";
+    std::fs::write(dir.join("codex"), CODEX_WITH_SERVER.replace("elif args == \"app-server\":\n", wait)).unwrap();
+    std::fs::set_permissions(dir.join("codex"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let child = robind(&dir).env("ROBIN_BRAIN", "codex").env_remove("CODEX_HOME").env("FAKE_SAY", "A shopping list.").env("FAKE_DELAY", "2").spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    ask(&mut s, 1, "Robin, what does this window say?");
+    std::fs::write(d.dir.join("asked"), "").unwrap();
+    let (text, shown) = card(&mut s, 30_000).expect("the answer first");
+    assert_eq!(text, "A shopping list.");
+    let (text, at) = card(&mut s, 20_000).expect("then the news");
+    assert_eq!(text, "Robin\u{2019}s ChatGPT sign-in is out of sync. Run codex login, then ask again.");
+    assert!(at - shown > ANSWER_UP, "{:?}", at - shown);
+    assert_eq!(card(&mut s, 3000), None, "once");
 }
 
 #[test]
@@ -908,6 +1206,79 @@ mod home {
     }
 
     #[test]
+    fn names_that_cannot_be_read_are_not_taken_for_none() {
+        const GRAPH: &str = r#"{"relations": [{"properties": {"name": "Dana Holt", "app": "Slack", "last_seen_unix": 1000}}]}"#;
+        // A folder in the file's place: a read error, also for root.
+        let mut h = start(&[("Robin/history/interactions.jsonl/x", ""), ("Robin/history/contacts.json", GRAPH)]);
+        let (s, history) = (&mut h.s, h.d.dir.join("Robin/history"));
+        assert_eq!(state(s, 1)["people"]["state"], "damaged");
+        send(s, serde_json::json!({"type":"people_forget","id":2,"name":"Dana Holt"}));
+        assert_eq!(done(s, 2), code("io"));
+        send(s, transcript(1, "Robin, forget Dana Holt.", true, Some(now_ms() - 50.0)));
+        let card = next(s, "card", 5000).unwrap();
+        assert!(card["text"].as_str().unwrap().contains("Robin/history/interactions.jsonl"), "{card}");
+        assert_eq!(std::fs::read_to_string(history.join("contacts.json")).unwrap(), GRAPH);
+
+        std::fs::remove_dir_all(history.join("interactions.jsonl")).unwrap();
+        write(&history.join("interactions.jsonl"), &seen(&["Dana Holt"]));
+        assert_eq!(state(s, 3)["people"], serde_json::json!({"state": "on", "count": 1}), "repaired");
+        send(s, serde_json::json!({"type":"people_forget","id":4,"name":"Dana Holt"}));
+        assert_eq!(done(s, 4), DONE);
+    }
+
+    #[test]
+    fn files_that_cannot_be_read_at_start_are_told_once_and_nobody_is_remembered_meanwhile() {
+        const BROKEN: &str = r#"{"remember_people": false, "#;
+        let mut h = start(&[("Robin/settings.json", BROKEN), ("Robin/rules.md/x", "")]);
+        let s = &mut h.s;
+        let settings = h.d.dir.join("Robin/settings.json");
+        let card = next(s, "card", 5000).expect("a card says so");
+        let text = card["text"].as_str().unwrap();
+        assert!(text.contains("can\u{2019}t read settings.json") && text.contains("can\u{2019}t read rules.md"), "{text}");
+        let m = state(s, 1);
+        assert_eq!((&m["settings_file"]["in_use"], &m["rules"]["file"]["in_use"]), (&"none".into(), &"none".into()));
+        assert_eq!((&m["settings"]["remember_people"]["value"], &m["people"]["state"]), (&false.into(), &"off".into()));
+        // Damaged in another way: the user knows already.
+        write(&settings, "\u{0}");
+        state(s, 2);
+        assert_eq!(next(s, "card", 1000), None, "told once");
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), "\u{0}", "left as it is");
+
+        write(&settings, "{}");
+        let m = state(s, 3);
+        assert_eq!((&m["settings"]["remember_people"]["value"], &m["people"]["state"]), (&true.into(), &"on".into()), "repaired");
+    }
+
+    /// Any app may be one that the user told Robin to ignore.
+    #[test]
+    fn while_the_rules_cannot_be_read_no_app_is_read_unasked() {
+        let mut h = start(&[("Robin/rules.md/x", ""), ("Robin/settings.json", r#"{"ambient_help": true, "notification_summaries": true}"#)]);
+        let (s, home) = (&mut h.s, h.d.dir.join("Robin"));
+        let chat = |id: &str| serde_json::json!({"type":"screen","id":id,"front_app":"Slack","window_title":"Dana Holt (DM) - Acme - Slack"});
+        assert!(next(s, "card", 5000).unwrap()["text"].as_str().unwrap().contains("save no names, skip notifications"));
+        send(s, serde_json::json!({"type":"front_app","name":"Slack","bundle_id":null}));
+        send(s, transcript(1, "we could look at the new plan tomorrow", true, Some(now_ms() - 50.0)));
+        for title in ["Dana", "Mira"] {
+            send(s, serde_json::json!({"type":"notification","app":"Slack","title":title,"body":"hi","t":now_ms()}));
+        }
+        send(s, chat("x"));
+        // Ambient help looks every 5 s at most.
+        assert_eq!(next(s, "capture_screen", 7000), None);
+        assert_eq!(state(s, 1)["activity"]["app_switches"], 0);
+        assert!(!home.join("history/interactions.jsonl").exists(), "no name is saved");
+        let log = std::fs::read_to_string(&h.err).unwrap();
+        assert_eq!(log.matches("robind: notification (buffered 0)").count(), 2, "both dropped");
+        send(s, transcript(2, "Robin, what did I miss?", true, Some(now_ms() - 50.0)));
+        assert!(next(s, "card", 5000).unwrap()["text"].as_str().unwrap().contains("can\u{2019}t read rules.md"));
+
+        std::fs::remove_dir_all(home.join("rules.md")).unwrap();
+        write(&home.join("rules.md"), "## Ignore apps\n- Notes\n");
+        let look = next(s, "capture_screen", 10_000).expect("repaired: Slack is not on the list");
+        send(s, chat(look["id"].as_str().unwrap()));
+        file_when(&home.join("history/interactions.jsonl"), |t| t.contains("Dana Holt"));
+    }
+
+    #[test]
     fn a_long_list_of_people_says_how_many_it_left_out() {
         let many: Vec<String> = (0..503).map(|i| format!("Person {i:03}")).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
@@ -1009,7 +1380,7 @@ mod home {
         next(s, "rule_checked", 2000).unwrap();
         assert_eq!(names(s, 3).0.len(), 2);
         send(s, serde_json::json!({"type":"ai_sign_in","id":4,"ai":"codex"}));
-        assert_eq!(done(s, 4), code("not_signed_in"));
+        assert_eq!(done(s, 4), code("unknown"));
         send(s, serde_json::json!({"type":"people_forget","id":5,"name":name}));
         assert_eq!(done(s, 5), DONE);
         send(s, serde_json::json!({"type":"people_forget","id":6,"name":MARK}));

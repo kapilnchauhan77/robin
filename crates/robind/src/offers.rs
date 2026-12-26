@@ -27,9 +27,9 @@ const WEEK_SECS: i64 = 7 * 86_400;
 const REOPEN_MS: f64 = 30.0 * 60_000.0;
 
 /// The front app became `name` (was `prev`): a timeline row and an `app_opened` trigger, unless it is the same app or
-/// one on the `## Ignore apps` list (an ignored app leaves no trace).
+/// one on the `## Ignore apps` list (an ignored app leaves no trace), which any may be while the rules are unknown.
 pub fn records_app_switch(rules: &Rules, prev: Option<&str>, name: &str) -> bool {
-    !name.is_empty() && prev != Some(name) && !rules.ignores_app(name)
+    !name.is_empty() && prev != Some(name) && !rules.unknown && !rules.ignores_app(name)
 }
 
 struct Card {
@@ -51,7 +51,7 @@ pub struct Offers {
     last_check: Option<i64>,
     next_timer: f64,
     pruned_day: Option<i64>,
-    /// Triggers that fired in quiet hours, and clock times that came while Robin was busy or a card was up. A tick
+    /// Triggers that fired in quiet hours or under an answer, and clock times that came while Robin was busy or a card was up. A tick
     /// offers them one at a time once nothing is in the way.
     held: Held,
     /// Suggestion rows of cards that Robin's own work took down: they are offered again, so they start no cool-down.
@@ -171,6 +171,14 @@ impl Offers {
         // Highest score first; on a tie the user's own rule before a learned pattern (suggest lists rules first).
         found.sort_by(|a, b| b.score.total_cmp(&a.score));
         found.into_iter().next().map(|top| self.show(now, trig.clone(), top, mem)).unwrap_or_default()
+    }
+
+    /// A trigger that fired while only an answer was on screen: recorded, and offered by [`Offers::tick`] once the
+    /// answer has gone.
+    pub fn wait(&mut self, trig: &Trigger, mem: &Memory) {
+        let row = trig.timeline_row();
+        let _ = mem.record_event(row.t, &row.kind, &row.app, &row.detail_hash);
+        self.held.hold(trig.clone());
     }
 
     /// The suggestions of the last week that the user could answer.
@@ -410,6 +418,22 @@ mod tests {
         let q = rules("## When\n- when I open Zoom, mute Slack\n## Quiet hours\n- 08:00-10:00\n");
         let later = NINE + 2_100_000.0;
         assert!(card(&offers().on_trigger(later, &opened("Zoom", later), &q, &m, false)).is_none());
+    }
+
+    #[test]
+    fn a_trigger_under_an_answer_is_offered_once_when_the_answer_has_gone() {
+        let d = tempfile::tempdir().unwrap();
+        let m = mem(&d);
+        let r = rules("## When\n- when I open Zoom, mute Slack\n");
+        let mut of = offers();
+        of.wait(&opened("Zoom", NINE), &m);
+        assert_eq!(m.timeline_since(0).unwrap()[0].kind, "trigger");
+        assert!(card(&of.tick(NINE + 1000.0, &r, &m, true)).is_none(), "the answer is still up");
+        let t = NINE + 1000.0 + TIMER_MS;
+        let (id, text) = card(&of.tick(t, &r, &m, false)).expect("a card");
+        assert_eq!(text, "When I open Zoom, mute Slack?");
+        of.on_choice(t + 1000.0, &id, false, false, &m);
+        assert!(card(&of.tick(t + TIMER_MS, &r, &m, false)).is_none(), "once");
     }
 
     #[test]

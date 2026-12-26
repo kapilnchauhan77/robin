@@ -37,6 +37,21 @@ let appHasPart = "the app did not answer: it may have part of the text"
 
 let ownInFront = "Robin's own settings are in front"
 
+/// robind ends the task on it (`IGNORED` in hands.rs).
+let ignoredApp = "ignored app"
+/// What an older robind (one that sends no `expect`) is told for `wrong_app`.
+let otherInFront = "another app is in front"
+
+/// The task no longer waits for an act (Stop, or it took too long): what has not happened yet does not happen. Also read off
+/// the main actor, by what waits there (a permission prompt, a script in a queue, the next file).
+final class ActStop: @unchecked Sendable {
+    static let error = "stopped"
+    private let lock = NSLock()
+    private var on = false
+    func set() { lock.lock(); on = true; lock.unlock() }
+    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return on }
+}
+
 /// One `act` while it runs.
 @MainActor
 final class RunningAct {
@@ -59,14 +74,20 @@ final class RunningAct {
     /// When the windows were last looked through for a macOS alert.
     var alertAt = -Double.infinity
 
-    init(_ id: String = "", _ expect: Expect? = nil, pid: pid_t? = nil) {
+    init(_ id: String = "", _ expect: Expect? = nil, pid: pid_t? = nil, stop: ActStop = ActStop()) {
         self.id = id
         self.expect = expect
         self.pid = expect?.pid.map(pid_t.init) ?? pid
+        self.stop = stop
     }
 
+    /// What `act_cancel` sets, for the parts of the action that wait outside the main actor.
+    let stop: ActStop
     /// `act_cancel` came.
-    var cancelled = false
+    var cancelled: Bool {
+        get { stop.isSet }
+        set { if newValue { stop.set() } }
+    }
     var stopped: Bool { cancelled || UserTouch.count != touches }
 
     /// An error as this robind reads it: one that sends no `expect` knows only the older phrases.
@@ -209,6 +230,15 @@ final class Hands {
     var displays: () -> [CGRect] = { ScreenWindow.displays() }
     var secureInput: () -> Bool = { IsSecureEventInputEnabled() }
     var trusted: () -> Bool = { AXIsProcessTrusted() }
+    /// The names of the app whose window is at a point, nil for the app in front.
+    var owner: @MainActor (CGPoint?) -> [String] = Hands.names(at:)
+    /// The names of the app that would open a page or a file.
+    var browser: (URL) -> [String] = { NSWorkspace.shared.urlForApplication(toOpen: $0).map { AppNames(at: $0).all } ?? [] }
+    /// Tests bring an answer of their own for these three. Without one the accessibility calls above are asked: the element
+    /// at a point, the label an element has now, and whether it has the keyboard focus.
+    var hit: (@MainActor (CGPoint) -> AXUIElement?)?
+    var label: ((AXUIElement) -> String?)?
+    var focused: ((AXUIElement) -> Bool)?
     /// Waits this many milliseconds.
     var pause: (Double) async -> Void = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000)) }
     private var running: [String: RunningAct] = [:]
@@ -248,6 +278,7 @@ final class Hands {
         if let s = m["snapshot"] as? String { a["snapshot"] = s } // robind sends it beside the action
         a["task"] = m["task"]
         let kind = a["kind"] as? String ?? ""
+        let exclude = m["exclude"] as? [String] ?? []
         let act = RunningAct(id, (m["expect"] as? [String: Any]).map(Expect.init), pid: frontPid())
         act.task = m["task"] as? String
         act.step = m["step"] as? Int ?? 0
@@ -256,7 +287,7 @@ final class Hands {
         running[id] = act
         Task { @MainActor in
             var out: HOutcome
-            do { out = try await self.perform(kind, a, act) }
+            do { out = try await self.perform(kind, a, act, exclude) }
             catch let e as HErr { out = HOutcome(ok: false, error: e.msg) }
             catch { out = HOutcome(ok: false, error: "failed") }
             if !out.ok && act.typed > 0 { out.typed = act.typed }
@@ -296,7 +327,10 @@ final class Hands {
 
     // MARK: dispatch
 
-    private func perform(_ kind: String, _ a: [String: Any], _ act: RunningAct) async throws -> HOutcome {
+    /// `exclude`: the apps on the user's ignore list. Nothing goes to them.
+    private func perform(_ kind: String, _ a: [String: Any], _ act: RunningAct, _ exclude: [String]) async throws -> HOutcome {
+        // The stop came while the app was busy. What follows, up to the first event, runs in one go: no later stop fits in.
+        if act.cancelled { throw HErr(ActStop.error) }
         switch kind {
         case "wait":
             // A click of the user does not end it: robind decides whether the task goes on.
@@ -313,26 +347,36 @@ final class Hands {
                 actions.openApp(path: path) { ok, err in c.resume(returning: HOutcome(ok: ok, error: err)) }
             }
         case "open_url":
+            if !exclude.isEmpty, let u = (a["url"] as? String).flatMap(URL.init(string:)), ScreenLook.ignored(browser(u), exclude) { throw HErr(ignoredApp) }
             try actions.opener.link(a["url"] as? String ?? "", asked: a["asked"] as? Bool ?? false)
             return HOutcome(ok: true)
         case "open_path":
+            // The app that takes the file may be on the list as well.
+            if !exclude.isEmpty, let path = a["path"] as? String, ScreenLook.ignored(browser(URL(fileURLWithPath: (path as NSString).expandingTildeInPath)), exclude) { throw HErr(ignoredApp) }
             try actions.opener.path(a["path"] as? String ?? "", asked: a["asked"] as? Bool ?? false)
             return HOutcome(ok: true)
         case "skill":
             guard let name = a["name"] as? String else { throw HErr("missing name") }
             let args = a["args"] as? [String: Any] ?? [:]
             return await withCheckedContinuation { c in
-                Skills.run(name, args) { ok, err, data in c.resume(returning: HOutcome(ok: ok, error: err, data: data)) }
+                Skills.run(name, args, act.stop) { ok, err, data in c.resume(returning: HOutcome(ok: ok, error: err, data: data)) }
             }
         default: break
         }
-        try refuseOwn(kind, a)
+        let points = try refuseOwn(kind, a)
+        if !exclude.isEmpty, (points.isEmpty ? [owner(nil)] : points.map { owner($0) }).contains(where: { ScreenLook.ignored($0, exclude) }) { throw HErr(ignoredApp) }
         guard trusted() else { throw HErr("accessibility not allowed") }
+        // An older robind has no `expect.pid`: what goes to the app in front is for the one it saw there.
+        let task = a["task"] as? String
+        if act.expect == nil, ["type", "key", "click", "set_value"].contains(kind), a["snapshot"] as? String == store.snapshot(task: task),
+           let pid = store.pid(task: task), let front = frontPid(), front != pid {
+            throw HErr(otherInFront)
+        }
         switch kind {
         case "press":
             let e = try entry(a)
             try await inFront(act)
-            _ = try await place(e, act, pointer: false)
+            _ = try await place(e, act, pointer: false, labelled: true)
             try mayGoOn(act, keys: false)
             let r = ax.press(e.el)
             guard r == .success else { throw refused(r, act) }
@@ -347,6 +391,7 @@ final class Hands {
         case "type":
             guard let text = a["text"] as? String else { throw HErr("missing text") }
             try await inFront(act)
+            try focusStays(a, act)
             // Once a text went to several fields there is no telling what was typed where.
             let field = text.contains("\t") ? nil : ax.focused(frontPid()), old = field.flatMap(plainText)
             try await typeText(text, act)
@@ -362,6 +407,7 @@ final class Hands {
             let combos = names.compactMap { KeyParser.parse($0, layout) }
             guard !names.isEmpty, combos.count == names.count, names.count <= 50 else { throw HErr("unknown key") }
             try await inFront(act)
+            try focusStays(a, act)
             try mayGoOn(act, keys: true)
             try asJudged(act, nil)
             var now = Keyboard(field: nil, text: nil)
@@ -393,9 +439,11 @@ final class Hands {
         return HOutcome(ok: true)
     }
 
-    /// Robin must not change its own settings or answer its own cards.
-    private func refuseOwn(_ kind: String, _ a: [String: Any]) throws {
-        guard ["type", "key", "click", "scroll", "press", "focus", "set_value", "move", "drag", "menu", "undo"].contains(kind) else { return }
+    /// Robin must not change its own settings or answer its own cards. Gives the points on the screen where the action lands:
+    /// none for what goes to the app in front.
+    @discardableResult
+    private func refuseOwn(_ kind: String, _ a: [String: Any]) throws -> [CGPoint] {
+        guard ["type", "key", "click", "scroll", "press", "focus", "set_value", "move", "drag", "menu", "undo"].contains(kind) else { return [] }
         var own = frontPid() == getpid()
         // A panel of Robin's can have the keyboard while another app is in front (a lesson's answer field).
         if ["type", "key", "undo"].contains(kind) { own = own || NSApp?.keyWindow != nil }
@@ -403,21 +451,35 @@ final class Hands {
         let pointer = ["click", "scroll", "move", "drag"].contains(kind) || kind == "set_value" && a["el"] == nil
         // The X on a drawing is for the user.
         if pointer { Ink.live?.hideClose() }
+        var points: [CGPoint] = []
         for place in kind == "drag" ? ["from", "to"].map({ end(a, $0) }) : [a] {
             let target = try? entry(place)
             if let target { own = own || ax.pid(target.el) == getpid() }
-            if pointer, let p = target.flatMap({ spot($0, ax.node($0.el)?.frame ?? $0.frame, given(place)) }) ?? given(place) ?? (kind == "scroll" ? self.pointer() : nil) { own = own || ownsPoint(p) }
+            if pointer, let p = target.flatMap({ spot($0, ax.node($0.el)?.frame ?? $0.frame, given(place)) }) ?? given(place) ?? (kind == "scroll" ? self.pointer() : nil) {
+                own = own || ownsPoint(p)
+                points.append(p)
+            }
         }
         if own { throw HErr(ownInFront) }
+        return points
     }
 
     /// Replaced by the tests, whose points are on no real screen.
     var ownsPoint: @MainActor (CGPoint) -> Bool = { Hands.isOwn(at: $0) }
 
     /// A click there would land in a window of Robin's. The ink and the mark let clicks through and do not count.
-    private static func isOwn(at p: CGPoint) -> Bool {
-        let n = NSWindow.windowNumber(at: Coords.toAppKit(CGRect(origin: p, size: .zero)).origin, belowWindowWithWindowNumber: 0)
-        return NSApp?.window(withWindowNumber: n) != nil
+    private static func isOwn(at p: CGPoint) -> Bool { NSApp?.window(withWindowNumber: window(at: p)) != nil }
+
+    private static func window(at p: CGPoint) -> Int {
+        NSWindow.windowNumber(at: Coords.toAppKit(CGRect(origin: p, size: .zero)).origin, belowWindowWithWindowNumber: 0)
+    }
+
+    private static func names(at p: CGPoint?) -> [String] {
+        guard let p else { return NSWorkspace.shared.frontmostApplication.map { AppNames($0).all } ?? [] }
+        let n = window(at: p)
+        guard n > 0, let w = (CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(n)) as? [[String: Any]])?.first else { return [] }
+        let app = (w[kCGWindowOwnerPID as String] as? pid_t).flatMap(NSRunningApplication.init(processIdentifier:))
+        return [w[kCGWindowOwnerName as String] as? String ?? ""] + (app.map { AppNames($0).all } ?? [])
     }
 
     // MARK: before each event
@@ -433,7 +495,7 @@ final class Hands {
     private func mayGoOn(_ act: RunningAct, keys: Bool) throws {
         if act.stopped { throw HErr("interrupted") }
         if keys { try refuseOwn("type", [:]) }
-        if let pid = act.pid, frontPid() != pid { throw HErr("wrong_app") }
+        if let pid = act.pid, frontPid() != pid { throw act.error("wrong_app", old: otherInFront) }
         // An alert of macOS has the keyboard without being the app in front.
         if keys, nowMs() - act.alertAt > 100 {
             act.alertAt = nowMs()
@@ -459,8 +521,9 @@ final class Hands {
         (role ?? "").isEmpty || AXSnapshot.role(n) == role ? label.map { sameWords(AXSnapshot.label(n, ax), $0) } ?? true : false
     }
 
+    /// The same words, or the same but for a running clock ("Pause, 0:42").
     private func sameWords(_ a: String, _ b: String) -> Bool {
-        a.lowercased().split(whereSeparator: \.isWhitespace) == b.lowercased().split(whereSeparator: \.isWhitespace)
+        a.lowercased().split(whereSeparator: \.isWhitespace) == b.lowercased().split(whereSeparator: \.isWhitespace) || AXSnapshot.sameLabel(a, b)
     }
 
     /// The label of the button that Return presses in the front window.
@@ -471,7 +534,9 @@ final class Hands {
 
     /// Where to use the element now. Throws when it is not the judged one (`judged`), and when it cannot be used: greyed
     /// out for 300 ms (`enabled`), scrolled away, or under something. `at`: a point on it, from the look.
-    private func place(_ e: AXEntry, _ act: RunningAct, pointer: Bool, at: CGPoint? = nil, judged: Bool = true, enabled: Bool = true) async throws -> CGPoint {
+    /// `labelled`: an older robind, which sends no `expect`, also gets the label that robind listed compared (`unchanged`).
+    private func place(_ e: AXEntry, _ act: RunningAct, pointer: Bool, at: CGPoint? = nil, judged: Bool = true, enabled: Bool = true,
+                       labelled: Bool = false) async throws -> CGPoint {
         guard var n = ax.node(e.el) else { throw act.error("changed", old: "element is gone") }
         for _ in 0..<15 where enabled && !n.enabled {
             await pause(20)
@@ -479,9 +544,10 @@ final class Hands {
         }
         // After the wait: a button that wakes up can have another label.
         if judged { try asJudged(act, e.el) }
+        if labelled, act.expect == nil { try unchanged(e, act, n) }
         guard n.enabled || !enabled else { throw HErr("disabled") }
         guard let p = spot(e, n.frame ?? e.frame, at) else { throw HErr("off_screen") }
-        guard let hit = ax.at(p) else {
+        guard let hit = hitAt(p) else {
             if pointer { throw HErr("no element at point") }
             return p
         }
@@ -565,11 +631,34 @@ final class Hands {
 
     // MARK: elements
 
-    private func entry(_ a: [String: Any]) throws -> AXEntry {
+    /// `key`: which of the action's elements. `el` is the one it is about.
+    private func entry(_ a: [String: Any], _ key: String = "el") throws -> AXEntry {
         let task = a["task"] as? String
         if let s = a["snapshot"] as? String, s != store.snapshot(task: task) { throw HErr("stale snapshot") }
-        guard let id = a["el"] as? String, let e = store.entry(id, task: task) else { throw HErr("unknown element") }
+        guard let id = a[key] as? String, let e = store.entry(id, task: task) else { throw HErr("unknown element") }
         return e
+    }
+
+    /// The element at a point.
+    private func hitAt(_ p: CGPoint) -> AXUIElement? {
+        if let hit { return hit(p) }
+        return ax.at(p)
+    }
+
+    /// A button can acquire a label or change its label after robind checks it. Compare even an empty original label.
+    private func unchanged(_ e: AXEntry, _ act: RunningAct, _ n: AXNode? = nil) throws {
+        let now: String?
+        if let label { now = label(e.el) } else { now = (n ?? ax.node(e.el)).map { AXSnapshot.label($0, ax) } }
+        guard let now else { throw act.error("changed", old: "element is gone or its app did not respond") }
+        guard AXSnapshot.sameLabel(now, e.label) else { throw act.error("changed", old: "the control changed") }
+    }
+
+    /// `into`: the control that had the keyboard when robind judged a key or a text. It goes nowhere else.
+    private func focusStays(_ a: [String: Any], _ act: RunningAct) throws {
+        guard a["into"] != nil else { return }
+        let e = try entry(a, "into")
+        try unchanged(e, act)
+        guard focused?(e.el) ?? hasFocus(e.el) else { throw act.error("changed", old: "another control has the focus") }
     }
 
     private func focus(_ e: AXEntry, _ act: RunningAct) throws {
@@ -629,7 +718,7 @@ final class Hands {
         guard AXSnapshot.textRoles.contains(e.role) else { throw HErr("not a text field") }
         try await inFront(act)
         try mayGoOn(act, keys: true)
-        _ = try await place(e, act, pointer: false)
+        _ = try await place(e, act, pointer: false, labelled: true)
         act.compared = true
         try mayGoOn(act, keys: true)
         try focus(e, act)
@@ -797,6 +886,11 @@ final class Hands {
         }
     }
 
+    /// For what has only a stop: the text ends at the first part after it is set.
+    func typeText(_ text: String, _ stop: ActStop) async throws {
+        try await typeText(text, RunningAct(pid: frontPid(), stop: stop))
+    }
+
     private func typeParts(_ text: String, _ act: RunningAct) async throws {
         try guardSecureFocus(act)
         var br: CGEventFlags = [], oneLine = false
@@ -902,17 +996,24 @@ final class Hands {
         return e
     }
 
-    /// The place on the screen that an action means. `judged`: it is the one that robind judged.
-    private func point(_ a: [String: Any], _ act: RunningAct, judged: Bool = true) async throws -> CGPoint {
+    /// The place on the screen that an action means. `judged`: it is the one that robind judged. `labelled`: see `place`.
+    private func point(_ a: [String: Any], _ act: RunningAct, judged: Bool = true, labelled: Bool = false) async throws -> CGPoint {
         try await inFront(act)
         guard a["el"] != nil else {
             guard let p = given(a) else { throw HErr("missing point") }
             guard displays().contains(where: { $0.contains(p) }) else { throw HErr("off_screen") }
-            guard let hit = ax.at(p) else { throw HErr("no element at point") }
+            guard let hit = hitAt(p) else { throw HErr("no element at point") }
             if judged { try asJudged(act, self.judged(act, hit)) }
+            // `under`: an older robind judged the click by this element, and the model named only the point.
+            if labelled, a["under"] != nil {
+                let want = try entry(a, "under")
+                // Some apps answer with the group around a control: enough for a click by point.
+                guard inside(hit, want.el) || inside(want.el, hit) else { throw act.error("covered", old: "a different element is at that point") }
+                try unchanged(want, act)
+            }
             return p
         }
-        return try await place(try entry(a), act, pointer: true, at: given(a), judged: judged)
+        return try await place(try entry(a), act, pointer: true, at: given(a), judged: judged, labelled: labelled)
     }
 
     /// Moves the pointer there in small steps, when the user wants to see it.
@@ -940,11 +1041,11 @@ final class Hands {
             guard let f = KeyParser.modifiers[m.lowercased()] else { throw HErr("unknown key") }
             mods.insert(f)
         }
-        var p = try await point(a, act)
+        var p = try await point(a, act, labelled: true)
         if pointerSpeed != .instant {
             try await glide(to: p, act)
             // The screen had time to change.
-            p = try await point(a, act)
+            p = try await point(a, act, labelled: true)
         }
         for n in 1...min(3, max(1, a["count"] as? Int ?? 1)) {
             if n > 1 { await pause(40) }

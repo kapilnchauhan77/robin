@@ -58,7 +58,12 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
 
     /// "Play sample" in Settings. Also with answers set to silent: the user asked for this one.
     func playSample(_ text: String) {
-        if !silent { say(nil, text) }
+        if silent { return }
+        // One sample at a time: this one takes the place of the one before it, said or waiting.
+        let old = queue.filter { $0.id == nil }.map(\.utterance)
+        queue.removeAll { $0.id == nil }
+        if old.contains(where: { $0 === given }) { synth.stopSpeaking(at: .immediate) }
+        say(nil, text)
     }
 
     private func say(_ id: String?, _ text: String) {

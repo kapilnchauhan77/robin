@@ -120,6 +120,10 @@ extension Tests {
         stoppedNotifications(daemon, socket)
         robinsHandsStayOffItsOwnSettings(daemon, socket)
         typingThatSettingsCutOffSaysSo(daemon)
+        actionsLandOnlyWhereTheyWereJudged(daemon, socket)
+        aWindowThatWasNotReadInFullSaysSo()
+        nothingHappensInAnIgnoredApp(daemon, socket)
+        whatStillWaitsStopsWithTheTask(daemon, socket)
         keysInSettings(daemon, socket)
         restarts()
     }
@@ -634,8 +638,199 @@ extension Tests {
         check(error() == nil && typed == "The first part. The second part.", "all of it")
         hands.frontPid = { typed.isEmpty ? 1 : getpid() }
         check(error() == "the app did not answer: it may have part of the text" && typed == "The first part. ", "Settings came to the front halfway")
+        hands.frontPid = { typed.isEmpty ? 1 : 2 }
+        check(error() == "the app did not answer: it may have part of the text" && typed == "The first part. ", "another app came to the front halfway")
         hands.frontPid = { getpid() }
         check(error() == "Robin's own settings are in front" && typed.isEmpty, "nothing was typed")
+    }
+
+    /// Runs one act and gives its error. "none": it went well.
+    private static func outcome(_ hands: Hands, _ s: FakeSocket, _ action: [String: Any], snapshot: String = "", exclude: [String] = [], then: () -> Void = {}) -> String {
+        _ = s.take("act_result")
+        hands.handle(["type": "act", "id": "1", "action": action, "snapshot": snapshot, "exclude": exclude])
+        then()
+        var r: [[String: Any]] = []
+        check(wait { r = s.take("act_result"); return !r.isEmpty }, "an answer")
+        return r.first?["ok"] as? Bool == true ? "none" : r.first?["error"] as? String ?? ""
+    }
+
+    /// The real action handler replies on the test socket. Its screen and event targets belong to the test.
+    private static func testHands(_ d: Daemon, _ screen: FakeScreen) -> Hands {
+        let hands = Hands(daemon: d, actions: Actions(daemon: d))
+        hands.ax = screen
+        hands.quickAX = screen
+        hands.frontPid = { 1 }
+        hands.frontApp = { "com.example.test" }
+        hands.windows = { [] }
+        hands.displays = { [CGRect(x: 0, y: 0, width: 1024, height: 768)] }
+        hands.pointer = { CGPoint(x: 5, y: 5) }
+        hands.ownsPoint = { _ in false }
+        hands.trusted = { true }
+        hands.secureInput = { false }
+        hands.owner = { _ in [] }
+        hands.browser = { _ in [] }
+        hands.actions.opener.open = { _ in check(false, "a test must never open a link or a file"); return false }
+        hands.post = { screen.take($0) }
+        hands.ring = { _ in }
+        return hands
+    }
+
+    /// The elements are of processes that do not exist, and no event reaches the Mac.
+    static func actionsLandOnlyWhereTheyWereJudged(_ d: Daemon, _ s: FakeSocket) {
+        let screen = FakeScreen()
+        let hands = testHands(d, screen)
+        let frame = CGRect(x: 0, y: 0, width: 100, height: 24)
+        let button = screen.add("AXButton", "Continue", frame, of: 1)
+        let other = screen.add("AXButton", "Cancel", frame, of: 1)
+        var walk = AXWalk()
+        walk.pid = 1
+        walk.rows = [ListedElement(el: button, role: "AXButton", label: "Continue", frame: frame)]
+        var snapshot = ElementStore.shared.replace(walk).snapshot
+        var events: [CGEventType] = [], now: String? = "Continue", there = button, front: pid_t = 1
+        hands.post = { events.append($0.type) }
+        hands.hit = { _ in there }
+        hands.label = { _ in now }
+        hands.frontPid = { front }
+        func error(_ a: [String: Any]) -> String { events = []; return outcome(hands, s, a, snapshot: snapshot) }
+        let press: [String: Any] = ["kind": "press", "el": "e1"], byPoint: [String: Any] = ["kind": "click", "x": 5.0, "y": 5.0, "under": "e1"]
+        let click: [String: Any] = ["kind": "click", "x": 5.0, "y": 5.0, "el": "e1"], key: [String: Any] = ["kind": "key", "keys": "cmd+b"]
+
+        for a in [click, byPoint] { check(error(a) == "none" && events == [.mouseMoved, .leftMouseDown, .leftMouseUp], "the control that was judged is clicked") }
+        check(error(press) == "none" && screen.pressed == ["Continue"], "the same button was pressed once")
+        now = "Place order"
+        for a in [press, click, byPoint] { check(error(a) == "the control changed" && events.isEmpty, "the page gave the button another label") }
+        now = nil
+        for a in [press, click, byPoint] { check(error(a) == "element is gone or its app did not respond" && events.isEmpty, "nobody can say what the button is now") }
+        now = "Continue"
+        there = other
+        for a in [click, byPoint] { check(error(a) == "a different element is at that point" && events.isEmpty, "another control moved under the point") }
+        there = button
+        check(error(key) == "none" && events == [.keyDown, .keyUp], "a key for the app in front")
+        front = 2
+        for a in [key, click, byPoint, ["kind": "type", "text": "a"]] { check(error(a) == "another app is in front" && events.isEmpty, "another app came to the front") }
+
+        // A key that presses the focused button, and typing, go to the control robind saw with the focus.
+        front = 1
+        var hasFocus = true
+        hands.focused = { _ in hasFocus }
+        let into: [[String: Any]] = [["kind": "key", "keys": "space", "into": "e1"], ["kind": "type", "text": "a", "into": "e1"]]
+        for a in into { check(error(a) == "none" && events == [.keyDown, .keyUp], "it still has the focus") }
+        now = "Place order"
+        for a in into { check(error(a) == "the control changed" && events.isEmpty, "the page gave the focused button another label") }
+        now = "Continue"
+        hasFocus = false
+        for a in into { check(error(a) == "another control has the focus" && events.isEmpty, "the page moved the focus") }
+
+        check(AXSnapshot.sameLabel("Pause, 0:42", "Pause, 0:43") && AXSnapshot.sameLabel("1:59:59 left", "2:00 left"), "a clock in a label runs on")
+        check(!AXSnapshot.sameLabel("Pay 5 euros", "Pay 500 euros"), "an amount does not")
+
+        walk.rows[0].label = ""
+        snapshot = ElementStore.shared.replace(walk).snapshot
+        now = "Place order"
+        for a in [press, click, byPoint] {
+            check(error(a) == "the control changed" && events.isEmpty && screen.pressed == ["Continue"], "a previously unnamed button acquired a consequential label")
+        }
+    }
+
+    static func aWindowThatWasNotReadInFullSaysSo() {
+        // The last group contains a button and a second group with the question it answers.
+        func walk(depth: Int, groupY: CGFloat = 60, extra: Int = 0) -> AXWalk {
+            let screen = FakeScreen()
+            let display = CGRect(x: 0, y: 0, width: 1000, height: 1000)
+            let window = screen.add("AXWindow", "Page", display)
+            screen.link(screen.app(FakeScreen.app), kAXFocusedWindowAttribute, window)
+            var parent = window
+            for _ in 0..<depth { parent = screen.add("AXGroup", in: parent) }
+            screen.add("AXButton", "OK", in: parent)
+            let area = CGRect(x: 100, y: groupY, width: 200, height: 20)
+            let group = screen.add("AXGroup", nil, area, in: parent)
+            screen.add("AXStaticText", value: "Delete this repository?", area, in: group)
+            for _ in 0..<extra { screen.add("AXGroup", in: parent) }
+            return AXSnapshot.walk(display: display, pid: FakeScreen.app, reach: .task, ax: screen,
+                                   trusted: true, windows: { [] }, clock: { 0 })
+        }
+        let limit = AXSnapshot.maxDepth
+        let whole = walk(depth: limit - 2), deep = walk(depth: limit - 1)
+        check(!whole.cut && whole.rows.map(\.label) == ["OK", "Delete this repository?"], "all of it is there")
+        check(deep.cut && deep.rows.map(\.label) == ["OK"], "the question beside the button is nested too deep")
+        check(!walk(depth: limit - 1, groupY: 700).cut, "what is missing is far from any button")
+        check(!walk(depth: limit - 2, extra: 498).cut, "all 500 children fit")
+        check(walk(depth: limit - 2, extra: 499).cut, "more children than are read")
+    }
+
+    static func nothingHappensInAnIgnoredApp(_ d: Daemon, _ s: FakeSocket) {
+        let screen = FakeScreen()
+        let hands = testHands(d, screen)
+        screen.add("AXButton", "Continue", CGRect(x: 0, y: 0, width: 100, height: 24), of: 2)
+        var events = 0
+        hands.post = { _ in events += 1 }
+        // Its window lies beside the one in front.
+        hands.owner = { $0 == nil ? ["Safari"] : ["1Password 8", "1Password"] }
+        let scroll: [String: Any] = ["kind": "scroll", "dir": "down"], click: [String: Any] = ["kind": "click", "x": 5.0, "y": 5.0], key: [String: Any] = ["kind": "key", "keys": "cmd+b"]
+        for a in [scroll, click] { check(outcome(hands, s, a, exclude: ["1Password"]) == "ignored app" && events == 0, "the window at the point is an ignored app's") }
+        check(outcome(hands, s, key, exclude: ["1Password"]) == "none" && events == 2, "the app in front is another one")
+        check(outcome(hands, s, scroll, exclude: ["Mail"]) == "none" && events == 3, "a window of an app that is not on the list")
+        check(outcome(hands, s, key, exclude: ["Safari"]) == "ignored app" && events == 3, "the app in front is ignored")
+        // An ignored destination is refused before Robin might ask to open an HTTP page.
+        hands.browser = { _ in ["Google Chrome"] }
+        let page: [String: Any] = ["kind": "open_url", "url": "http://example.com"]
+        check(outcome(hands, s, page, exclude: ["Google Chrome"]) == "ignored app" && outcome(hands, s, page, exclude: ["Mail"]) == "needs_ok", "a page would open in an ignored browser")
+    }
+
+    static func whatStillWaitsStopsWithTheTask(_ d: Daemon, _ s: FakeSocket) {
+        let hands = testHands(d, FakeScreen())
+        // The step waits for the browser's extension, which is not there.
+        setenv("ROBIN_BROWSER_SOCK", dir.appendingPathComponent("b.sock").path, 1)
+        check(outcome(hands, s, ["kind": "skill", "name": "browser.tabs"]) { hands.cancel("1") } == "stopped", "a step that waits for the browser")
+
+        // The app was busy: the step and the stop both waited for it.
+        let button = AXUIElementCreateApplication(9_999_991)
+        var events = 0
+        hands.post = { _ in events += 1 }
+        hands.trusted = { true }
+        hands.owner = { _ in [] }
+        hands.hit = { _ in button }
+        hands.frontPid = { 1 }
+        for a: [String: Any] in [["kind": "click", "x": 5.0, "y": 5.0], ["kind": "key", "keys": "cmd+return"], ["kind": "open_url", "url": "http://example.com"]] {
+            check(outcome(hands, s, a) { hands.cancel("1") } == "stopped" && events == 0, "a step that has not begun")
+        }
+
+        var typed = 0, done = false, said: String?
+        let typing = ActStop()
+        hands.frontPid = { 1 }
+        hands.post = { ev in if ev.type == .keyDown { typed += 1; typing.set() } }
+        Task { @MainActor in
+            do { try await hands.typeText("The first part. The second part.", typing) } catch { said = (error as? HErr)?.msg }
+            done = true
+        }
+        check(wait { done } && typed == 1 && said == "the app did not answer: it may have part of the text", "the rest of a text")
+
+        var answers: [String] = []
+        let second = ActStop()
+        func script(_ text: String, _ stop: ActStop) {
+            AppleScriptCall.run("on go()\n\(text)\nend go", handler: "go", [], notAllowed: "", stop) { r in
+                switch r { case .success(let v): answers.append(v.stringValue ?? ""); case .failure(let e): answers.append(e.message) }
+            }
+        }
+        script("delay 0.3\nreturn \"first\"", ActStop())
+        script("return \"second\"", second)
+        second.set()
+        check(wait { answers.count == 2 } && answers == ["first", "stopped"], "a script behind a slow one")
+
+        final class Moves: @unchecked Sendable { var paths: [String] = [], onMain = false }
+        let moves = Moves(), trash = ActStop()
+        var result: (Bool, String?, [String: [String]]?)?
+        Skills.trash(["/a", "/b", "/c"], trash, refusal: { _ in nil }, move: { p in
+            moves.paths.append(p)
+            moves.onMain = moves.onMain || Thread.isMainThread
+            if p == "/b" { trash.set() }
+        }) { result = ($0, $1, $2 as? [String: [String]]) }
+        check(wait { result != nil } && moves.paths == ["/a", "/b"] && !moves.onMain, "the files after the stop stay, and the cards do not freeze")
+        check(result?.0 == false && result?.1 == "moved 2 of 3 to the Trash" && result?.2 == ["trashed": ["/a", "/b"], "failed": ["/c"]], "it says what is done")
+        // One path that must stay stops the whole step before anything moves. The move is a stand-in here.
+        var refused: String?
+        Skills.trash(["/a", "/System/Library"], ActStop(), move: { moves.paths.append($0) }) { _, e, _ in refused = e }
+        check(wait { refused != nil } && refused == "no such file or folder" && moves.paths == ["/a", "/b"], "nothing moves when one path is refused")
     }
 
     /// W9 and S3. The panels stay off the screen, and no key of the real keyboard counts.

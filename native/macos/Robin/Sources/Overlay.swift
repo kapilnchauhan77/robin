@@ -439,6 +439,12 @@ final class ChoiceButton: NSView {
         if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?() }
     }
 
+    // It draws itself, so VoiceOver has to be told what it is.
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .button }
+    override func accessibilityLabel() -> String? { title }
+    override func accessibilityPerformPress() -> Bool { onClick?(); return onClick != nil }
+
     override func draw(_ dirty: NSRect) {
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: bounds.height / 2, yRadius: bounds.height / 2)
         (primary ? NSColor.white.withAlphaComponent(hover ? 1 : 0.92) : NSColor.white.withAlphaComponent(hover ? 0.20 : 0.10)).setFill()

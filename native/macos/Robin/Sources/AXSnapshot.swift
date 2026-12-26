@@ -7,6 +7,8 @@ struct AXEntry {
     let role: String
     let secure: Bool
     let frame: CGRect
+    /// As the daemon got it.
+    var label = ""
 }
 
 /// One row of the list that robind gets.
@@ -22,7 +24,7 @@ struct ListedElement: @unchecked Sendable {
     /// The text of the dialog it is in.
     var dialog: String?
 
-    var entry: AXEntry { AXEntry(el: el, role: role, secure: secure, frame: frame) }
+    var entry: AXEntry { AXEntry(el: el, role: role, secure: secure, frame: frame, label: label) }
 
     func json(_ id: String) -> [String: Any] {
         var m: [String: Any] = [
@@ -62,7 +64,8 @@ struct Fnv {
 /// Result of one walk.
 struct AXWalk: @unchecked Sendable {
     var rows: [ListedElement] = []
-    /// There was more than the list holds, or than the walk had time for.
+    /// There was more than the list holds, or than the walk had time for, or some beside a button are nested too deep or
+    /// too many to read.
     var cut = false
     /// The titles in the menu bar.
     var menus: [String] = []
@@ -77,6 +80,10 @@ struct AXWalk: @unchecked Sendable {
     var document: String?
     /// The front window's frame (global points): a chat's sidebar is read only inside its left part.
     var frame: CGRect?
+    /// The process it read.
+    var pid: pid_t?
+    /// The role of the focused element, which `rows` may lack (a web page, a field of one point).
+    var focusedRole: String?
 
     /// Of role, label, value and state of all rows. `except`: a field that Robin typed into. Its text does not count
     /// then, and neither does where the keyboard is, which came along.
@@ -100,6 +107,8 @@ final class ElementStore {
         var ids: [AXKey: (id: String, role: String)] = [:]
         var previous: [(id: String, row: ListedElement)] = []
         var count = 0
+        /// The process its elements are from.
+        var pid: pid_t?
     }
     private var tasks: [(name: String, known: Known)] = []
     /// The latest look without a task.
@@ -127,6 +136,7 @@ final class ElementStore {
         let names = ids(w.rows, k)
         k.snapshot = "s\(Int(nowMs()))"
         k.last = w
+        k.pid = w.pid
         k.entries = Dictionary(uniqueKeysWithValues: zip(names, w.rows.map(\.entry)))
         k.previous = Array(zip(names, w.rows)).map { ($0, $1) }
         // Only a very long task gets here. Its older controls would get a new id.
@@ -157,13 +167,15 @@ final class ElementStore {
     /// The next robind counts its tasks from the start again.
     func forget() {
         tasks = []
-        (plain.snapshot, plain.entries, plain.last, plain.ids, plain.previous, plain.count) = ("", [:], AXWalk(), [:], [], 0)
+        (plain.snapshot, plain.entries, plain.last, plain.ids, plain.previous, plain.count, plain.pid) = ("", [:], AXWalk(), [:], [], 0, nil)
         latest = plain
     }
 
     /// `task`: whose look it was. nil, or a task without a look: the latest one.
     func entry(_ id: String, task: String? = nil) -> AXEntry? { (known(task) ?? latest).entries[id] }
     func snapshot(task: String? = nil) -> String { (known(task) ?? latest).snapshot }
+    /// The process the elements of a look are from.
+    func pid(task: String? = nil) -> pid_t? { (known(task) ?? latest).pid }
     /// The id of a control in the last look. nil: it was not listed.
     func id(of el: AXUIElement, task: String? = nil) -> String? { (known(task) ?? latest).entries.first { CFEqual($0.value.el, el) }?.key }
     /// The last look of a task.
@@ -413,6 +425,12 @@ enum AXSnapshot {
         String(parts.flatMap { $0.split(whereSeparator: \.isWhitespace) }.joined(separator: " ").prefix(200))
     }
 
+    /// Whether two labels are of the same control. A time in one ("Pause, 0:42") runs on.
+    nonisolated static func sameLabel(_ a: String, _ b: String) -> Bool {
+        func still(_ s: String) -> String { s.replacingOccurrences(of: #"\d+(:\d\d)+"#, with: "0:00", options: .regularExpression) }
+        return a == b || still(a) == still(b)
+    }
+
     /// Chromium and Electron apps build their tree only when asked.
     private nonisolated static func prepare(_ app: AXUIElement, pid: pid_t) -> Bool {
         lock.lock()
@@ -462,6 +480,7 @@ enum AXSnapshot {
         var out = AXWalk()
         guard trusted else { out.trusted = false; return out }
         guard let pid, pid != getpid() else { out.empty = "no_app"; return out }
+        out.pid = pid
         let app = ax.app(pid)
         if prepare(app, pid: pid) { Thread.sleep(forTimeInterval: 0.04) }
         let win = window(app, ax)
@@ -480,6 +499,7 @@ enum AXSnapshot {
         if let f = out.frame, w.found.isEmpty, display.intersection(f).width <= 1 || display.intersection(f).height <= 1 { out.empty = "off_display"; return out }
         (out.rows, out.cut) = w.list()
         out.menus = w.menus
+        out.focusedRole = w.focusedRole
         out.ms = Int((clock() - t0) * 1000)
         return out
     }
@@ -531,8 +551,12 @@ enum AXSnapshot {
         var found: [Found] = []
         var menus: [String] = []
         private var nodes = 0
-        /// The walk did not get everywhere.
+        /// The walk did not get everywhere: no time or room for it.
         private var short = false
+        /// Where it left children out (too many, or too deep), by the frame of their parent.
+        private var left: [CGRect] = []
+        /// The role of what has the keyboard, which the rows may lack (a web page, a field of one point).
+        private(set) var focusedRole: String?
         private var focus: AXUIElement?
         /// Read already, or to be read in another part.
         private var done = Set<AXKey>()
@@ -553,6 +577,7 @@ enum AXSnapshot {
                 if n.role == "AXWindow" { break }
                 cur = ax.element(el, kAXParentAttribute)
             }
+            focusedRole = focus.flatMap { f in atFocus.map(AXSnapshot.role) ?? ax.string(f, kAXRoleAttribute) }
             var titles: [(el: AXUIElement, node: AXNode)] = []
             if menuOpen {
                 titles = barTitles(app)
@@ -631,7 +656,7 @@ enum AXSnapshot {
                 if !seen.isEmpty { kids = seen }
             }
             if kids.isEmpty { return }
-            if depth >= maxDepth || kids.count > 500 { short = true }
+            if depth >= maxDepth || kids.count > 500 { left.append(a.frame ?? area) }
             if depth >= maxDepth { return }
             for c in kids.prefix(500) {
                 visit(c, depth + 1, area, place)
@@ -647,6 +672,19 @@ enum AXSnapshot {
                                                   selected: a.selected, secure: a.secure, value: !a.secure && textRoles.contains(role) ? a.value : nil,
                                                   state: AXSnapshot.state(a, el, ax), layer: place.layer),
                                place: place, rank: rank))
+        }
+
+        /// How far beside a confirm button robind looks for the text it confirms (`DIALOG_REACH` in hands.rs), in points.
+        private static let dialogReach: CGFloat = 300
+
+        /// Whether what the walk left out may be the text of a dialog beside one of its buttons.
+        private func leftBesideButton(_ rows: [ListedElement]) -> Bool {
+            if left.isEmpty { return false }
+            let reach = Walker.dialogReach
+            let buttons = rows.filter { $0.role == "AXButton" }.map(\.frame).map {
+                CGRect(x: $0.minX - reach, y: $0.minY - reach, width: $0.width + 2 * reach, height: $0.height + reach)
+            }
+            return left.contains { f in buttons.contains { $0.intersects(f) } }
         }
 
         /// The rows, what matters first, and whether some are missing. The element with the keyboard is always there.
@@ -667,7 +705,7 @@ enum AXSnapshot {
                 var r = f.row
                 r.dialog = f.place.dialog
                 return r
-            }, short || ax.refused || kept.count < sorted.count)
+            }, short || ax.refused || kept.count < sorted.count || leftBesideButton(sorted.map(\.row)))
         }
     }
 }

@@ -2,7 +2,7 @@
 //! "stop drawing" and "start a diagram", and where a new clause shows that the talk goes on. Words are normalised.
 //! Only what is clear is decided here, so that it is quick. The rest goes to the model (`asks_end` checks its answer).
 
-use super::graph::names;
+use super::graph::{label_words, same_thing, same_words, telling_words};
 use crate::apps::normalize;
 
 /// Sounds that are no words.
@@ -308,10 +308,6 @@ pub fn box_order(text: &str, opens: bool) -> BoxOrder {
 }
 
 fn clause_order(w: &[String], opens: bool) -> BoxOrder {
-    const BOXES: &[&str] = &["box", "boxes", "shape", "shapes", "node", "nodes", "block", "bubble"];
-    const DRAWS: &[&str] = &["draw", "create", "make", "sketch", "show", "bring", "restore"];
-    // These put a part into the picture, so the thing after them is no picture: "add the payment process".
-    const ADDS: &[&str] = &["add", "include", "insert", "put", "place"];
     const PICTURE: &[&str] = &["diagram", "drawing", "flowchart", "map", "chart", "picture", "whiteboard", "title"];
     const SUBJECT: &[&str] = &["flow", "process", "architecture", "overview"];
     const AWAY: &[&str] = &["remove", "delete", "drop", "erase", "hide", "take", "undo", "without", "dont", "not", "never"];
@@ -349,13 +345,337 @@ fn clause_order(w: &[String], opens: bool) -> BoxOrder {
 /// These words ask for the box `label`, which the model draws in its answer to them. `request`: they were said to Robin
 /// for sure.
 pub fn asks_for(text: &str, opens: bool, request: bool, label: &str) -> bool {
-    // "Draw a box for it": the model knows for what.
-    let it = || text.split_whitespace().any(|w| matches!(normalize(w).as_str(), "it" | "that" | "this"));
     match box_order(text, opens) {
-        BoxOrder::Yes => names(text, label) || it(),
-        BoxOrder::Perhaps => request && names(text, label),
+        BoxOrder::Yes => orders(text, label) || clauses(text).iter().any(|w| for_it(w)),
+        BoxOrder::Perhaps => request && clauses(text).iter().any(|w| names_box(w, label)),
         BoxOrder::No => false,
     }
+}
+
+const BOXES: &[&str] = &["box", "boxes", "shape", "shapes", "node", "nodes", "block", "bubble"];
+const DRAWS: &[&str] = &["draw", "create", "make", "sketch", "show", "bring", "restore", "duplicate", "copy"];
+/// These put a part into the picture, so the thing after them is no picture: "add the payment process".
+const ADDS: &[&str] = &["add", "include", "insert", "put", "place"];
+
+fn clauses(text: &str) -> Vec<Vec<&str>> {
+    text.split(['.', ',', ';', ':', '!', '?']).map(|c| c.split_whitespace().filter(|w| !normalize(w).is_empty()).collect()).collect()
+}
+
+/// How a box looks: "a green checkout box".
+const LOOKS: &[&str] = &[
+    "red", "green", "blue", "yellow", "orange", "purple", "violet", "pink", "brown", "black", "white", "gray", "grey", "big", "small", "large", "little", "tiny", "huge",
+    "wide", "tall", "long", "short", "round", "rounded", "square", "circle", "rectangle", "diamond", "oval", "light", "dark", "bright", "dashed", "dotted", "bold",
+];
+/// A word that is no part of a name: it says how many, where or how, or belongs to the order.
+fn plain(x: &str) -> bool {
+    const PLAIN: &[&str] = &[
+        "there", "here", "too", "again", "now", "please", "first", "then", "so", "back", "today", "right", "left", "top", "bottom", "side", "middle", "corner", "once", "twice",
+        "up", "down", "somewhere", "anywhere", "instead", "thanks", "thank", "connected", "linked", "joined", "attached", "colored", "coloured", "painted", "drawn", "placed",
+        "marked", "located", "yes", "exactly", "one", "new", "another", "second", "third", "extra", "additional", "more", "need", "want", "have", "get", "could", "should", "must",
+        "us", "me", "diagram", "drawing", "picture", "board", "whiteboard", "connect", "using", "underneath", "beneath", "onto", "upon", "toward", "till", "opposite", "among",
+        "amongst", "alongside", "throughout", "during", "besides", "except", "plus", "close", "closer", "pointing", "going", "leading", "connecting", "linking", "talking",
+        "feeding", "calling", "sending", "running", "sitting", "step", "part",
+    ];
+    let known = [PLAIN, LOOKS, BOXES, DRAWS, ADDS, TAKES, THE, WHO, IS, LEADS].iter().any(|l| l.contains(&x)) && !matches!(x, "message" | "note" | "text");
+    let how = x.ends_with("ly") && !matches!(x, "supply" | "assembly" | "family" | "reply" | "anomaly");
+    known || how || is_um(x) || is_name(x) || is_speaker(x) || takes_back(x)
+}
+
+/// The name `label` ends before the word at `i` of `w`: it says where or how ("underneath", "there"), or the clause goes
+/// on ("calls Stripe"). `whole`: all of the name was said, so "handling payments" is no part of it.
+fn ends_before(w: &[&str], i: usize, whole: bool) -> bool {
+    let x = normalize(w[i]);
+    let x = x.as_str();
+    let next = w.get(i + 1).map(|n| normalize(n)).filter(|n| !BOXES.contains(&n.as_str()));
+    let next = next.as_deref();
+    let things = next.is_some_and(|n| n.len() > 3 && n.ends_with('s') && !n.ends_with("ss"));
+    // "The checkout service calls Stripe" goes on, and "order returns" is a name. So is "order message".
+    let does = DOES.contains(&x) && next.is_some();
+    // "Validates the payment", "handling payments", "checkout service hosted on aws", but not "payment processing".
+    let verb = next.is_some_and(|n| THE.contains(&n)) || things && (x.ends_with("ing") || whole && x.ends_with('s'));
+    let formed = whole && next.is_some() && (x.ends_with("ing") || x.ends_with("ed"));
+    plain(x) || does || verb || formed
+}
+
+/// Which words of the clause `w` are of the name `label`. "Payment" in "payment gateway" is not of "Payment Service":
+/// the name there goes on to another thing.
+fn of_name(w: &[&str], label: &str) -> Vec<bool> {
+    let name = label_words(label);
+    let mut is: Vec<bool> = w.iter().map(|x| label_words(x)).map(|x| !x.is_empty() && x.iter().all(|x| name.contains(x))).collect();
+    let mut i = 0;
+    while i < w.len() {
+        let end = (i..w.len()).find(|&k| !is[k]).unwrap_or(w.len());
+        if end > i && end < w.len() {
+            let whole = same_words(&w[i..end].join(" "), label);
+            if !ends_before(w, end, whole) && !same_thing(&w[i..=end].join(" "), label) {
+                is[i..end].fill(false);
+            }
+        }
+        i = end + 1;
+    }
+    is
+}
+
+fn said(w: &[&str], is: &[bool]) -> Vec<String> {
+    w.iter().zip(is).filter(|(_, is)| **is).flat_map(|(x, _)| label_words(x)).collect()
+}
+
+/// The clause names the box `label`: all of its name is there, but for the generic words, and not a longer name.
+fn names_box(w: &[&str], label: &str) -> bool {
+    let (said, name) = (said(w, &of_name(w, label)), telling_words(label));
+    !name.is_empty() && name.iter().all(|x| said.contains(x))
+}
+
+/// The order `text` can mean the box `label`: it names it, or it says a word of the name as the thing to draw ("add a
+/// green checkout box" for "Checkout Flow", and not "add a checkout database" or "add a cart box next to checkout").
+pub fn orders(text: &str, label: &str) -> bool {
+    clauses(text).iter().any(|w| {
+        let is = of_name(w, label);
+        let tells = |i: usize| is[i] && telling_words(label).iter().any(|x| label_words(w[i]).contains(x));
+        names_box(w, label) || (0..w.len()).any(|i| tells(i) && to_draw(w, (0..i).rev().find(|&k| !is[k]).map_or(0, |k| k + 1)))
+    })
+}
+
+/// What the clause `c` says from `start` on is a thing to draw, and not the place for one or a part of a longer name.
+fn to_draw(c: &[&str], start: usize) -> bool {
+    const SIDES: &[&str] = &["left", "right", "top", "bottom", "side", "middle", "corner", "end"];
+    const PLACES: &[&str] = &[
+        "to", "in", "into", "on", "onto", "at", "by", "with", "from", "under", "underneath", "below", "beneath", "over", "above", "behind", "beside", "near", "around", "between",
+        "before", "after", "inside", "outside", "across", "through", "past", "towards", "toward", "along", "alongside", "opposite", "against", "as", "than", "like", "about", "that",
+        "which", "where", "when", "via", "without",
+    ];
+    const OTHERS: &[&str] = &["connect", "link", "join", "move", "rename", "remove", "delete", "highlight", "label", "change", "call", "point"];
+    let w: Vec<String> = c.iter().map(|x| normalize(x)).collect();
+    let is = |list: &[&str], i: usize| list.contains(&w[i].as_str());
+    let looks = |i: usize| is(LOOKS, i) || matches!(w[i].as_str(), "separate" | "simple" | "single" | "empty" | "main" | "extra") || w[i].ends_with("ish");
+    let start = (0..start).rev().find(|&k| !looks(k)).map_or(0, |k| k + 1);
+    if start == 0 {
+        return true;
+    }
+    // "A guest checkout box" is another box.
+    let known = |i: usize| plain(&w[i]) || is(OTHERS, i);
+    if !known(start - 1) {
+        return false;
+    }
+    // "… under the web box and a checkout box": one more thing.
+    if start > 1 && is(&["a", "an", "another"], start - 1) && w[start - 2] == "and" && !w[..start].iter().any(|x| x == "between") {
+        return true;
+    }
+    let mut i = start;
+    while i > 0 {
+        i -= 1;
+        if is(ADDS, i) || is(DRAWS, i) || is(&["need", "want", "have", "get", "called", "named", "titled", "labelled", "labeled"], i) {
+            return true;
+        } else if is(SIDES, i) {
+            // "On the left and": that place is said in full.
+            i = (0..i).rev().find(|&k| is(PLACES, k)).unwrap_or(i);
+        } else if is(&["for", "of"], i) {
+            // "A box for checkout", and not "a queue for checkout" or "a cart box for checkout".
+            let thing = i > 0 && (is(BOXES, i - 1) || is(LOOKS, i - 1) || is(&["one", "something", "step", "part"], i - 1));
+            return thing && (i < 2 || looks(i - 2) || known(i - 2));
+        } else if is(PLACES, i) || is(OTHERS, i) {
+            return false;
+        }
+    }
+    true
+}
+
+/// "Draw a box for it", "put that on the board": the model knows what is meant. Not "add a queue to this".
+fn for_it(c: &[&str]) -> bool {
+    let w: Vec<String> = c.iter().map(|x| normalize(x)).collect();
+    let is = |list: &[&str], i: Option<usize>| i.and_then(|i| w.get(i)).is_some_and(|x| list.contains(&x.as_str()));
+    (1..w.len()).filter(|&i| is(&["it", "that", "this"], Some(i))).any(|i| {
+        let object = is(DRAWS, Some(i - 1)) || is(ADDS, Some(i - 1));
+        let whose = is(&["for", "of"], Some(i - 1)) && (is(BOXES, i.checked_sub(2)) || is(&["one"], i.checked_sub(2)));
+        (object || whose) && (i + 1 == w.len() || ends_before(c, i + 1, true))
+    })
+}
+
+/// As digits: "two factor" is "2 factor".
+fn digit(w: &str) -> &str {
+    const NUMBERS: &[&str] = &["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
+    const DIGITS: &[&str] = &["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"];
+    NUMBERS.iter().position(|n| *n == w).map_or(w, |i| DIGITS[i])
+}
+
+/// How many more boxes of the name `label` the order `text` asks for, though the box `there` has a name like it: "add
+/// another box called Redis", "a second worker box", "add two more workers", "duplicate the worker". Also one by an exact
+/// name of its own: "add a box called Redis" beside "Redis Cache".
+pub fn orders_more(text: &str, label: &str, there: &str) -> usize {
+    const MORE: &[&str] = &["another", "second", "third", "fourth", "extra", "additional", "more"];
+    const COPY: &[&str] = &["duplicate", "copy", "clone"];
+    const SOME: usize = 5;
+    let count = |x: &str| match x {
+        "couple" => Some(2),
+        "few" | "several" | "some" => Some(SOME),
+        _ => digit(x).parse().ok().filter(|n| (1..=10).contains(n)),
+    };
+    let mut all = clauses(text);
+    // "Add another box, a worker": the name comes after a pause.
+    for i in (1..all.len()).rev() {
+        let of = |c: &[&str], at: Option<usize>, list: &[&str]| at.and_then(|k| c.get(k)).is_some_and(|x| list.contains(&normalize(x).as_str()));
+        if of(&all[i - 1], all[i - 1].len().checked_sub(1), BOXES) && of(&all[i], Some(0), &["a", "an", "called", "named"]) {
+            let name = all.remove(i);
+            all[i - 1].extend(name);
+        }
+    }
+    let of_clause = |c: &Vec<&str>| {
+        let w: Vec<String> = c.iter().map(|x| normalize(x)).collect();
+        let is = of_name(c, label);
+        // The name begins at `j`, with all of its words that tell: where it ends.
+        let name = |j: usize| {
+            let end = (j..w.len()).find(|&k| !is[k]).unwrap_or(w.len());
+            let words = said(&c[j..end], &is[j..end]);
+            (telling_words(label).iter().all(|x| words.contains(x))).then_some(end)
+        };
+        let (mut more, mut called, mut i) = (0, 0, 0);
+        while i < w.len() {
+            let x = w[i].as_str();
+            let before = i.checked_sub(1).map_or("", |k| w[k].as_str());
+            let counted = count(before).or_else(|| w.get(i + 1).and_then(|n| count(n)));
+            let asks = MORE.contains(&x) || COPY.contains(&x) || x == "new" && !matches!(before, "the" | "our" | "this" | "that");
+            let skip = |k: &usize| {
+                let x = w[*k].as_str();
+                BOXES.contains(&x) || MORE.contains(&x) || count(x).is_some() || matches!(x, "called" | "named" | "for" | "of" | "the" | "a" | "an" | "new")
+            };
+            let end = asks.then(|| (i + 1..w.len()).find(|k| is[*k] || !skip(k))).flatten().and_then(name);
+            if let Some(end) = end {
+                // "Add more workers" does not say how many.
+                more += counted.unwrap_or(if x == "more" && w[end - 1].ends_with('s') { SOME } else { 1 });
+                i = end;
+                continue;
+            }
+            if matches!(x, "called" | "named") && !same_words(label, there) && name(i + 1).is_some_and(|end| same_words(&c[i + 1..end].join(" "), label)) {
+                called = 1;
+            }
+            i += 1;
+        }
+        more.max(called)
+    };
+    all.iter().map(of_clause).sum()
+}
+
+/// A part of an order that gives a box a name.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    /// The box: by its name, or by one it had before.
+    Boxed,
+    /// The new name.
+    New,
+    /// Where a sentence ends.
+    End,
+    Word,
+}
+
+/// The words of `text`, with the names in it as one part each.
+fn parts(text: &str, now: &str, older: &[String], new: &str) -> Vec<(Part, String)> {
+    let mut w: Vec<String> = Vec::new();
+    for raw in text.split_whitespace() {
+        let plain = raw.to_lowercase().replace(['\'', '’'], "");
+        w.extend(plain.split(|c: char| !c.is_alphanumeric()).filter(|x| !x.is_empty()).map(String::from));
+        if raw.ends_with(['.', ';', '!', '?']) {
+            w.push(".".into());
+        }
+    }
+    // "Pay pal" is "PayPal", and "2 factor" is "Two Factor".
+    let whole = |words: Vec<String>| words.iter().map(|x| digit(x).to_string()).collect::<String>();
+    let end = |i: usize, name: &str| {
+        let (name, mut so_far) = (whole(label_words(name)), String::new());
+        (i..w.len()).take_while(|&k| w[k] != ".").find_map(|k| {
+            so_far += &whole(label_words(&w[k]));
+            (!so_far.is_empty() && so_far == name).then_some(k + 1)
+        })
+    };
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < w.len() {
+        // A name does not begin with an article.
+        let starts = !label_words(&w[i]).is_empty();
+        let of_box = older.iter().map(String::as_str).chain([now]).filter_map(|n| end(i, n)).max().filter(|_| starts);
+        let (part, to) = match (end(i, new).filter(|_| starts), of_box) {
+            (Some(n), b) if b.is_none_or(|b| b <= n) => (Part::New, n),
+            (_, Some(b)) => (Part::Boxed, b),
+            _ => (if w[i] == "." { Part::End } else { Part::Word }, i + 1),
+        };
+        out.push((part, w[i].clone()));
+        i = to;
+    }
+    out
+}
+
+/// `text` gives the box `now` the name `new`: "rename sign in to welcome", "sign in should say welcome", "use welcome for
+/// sign in". `older`: the names the box had, which people go on saying. Not "connect login to redis" or "make the login
+/// page red", when the model sends an old name along.
+pub fn renames(text: &str, now: &str, older: &[String], new: &str) -> bool {
+    const RENAMES: &[&str] = &["rename", "renamed", "relabel", "retitle"];
+    const CHANGES: &[&str] = &["change", "changed", "turn", "update", "switch", "replace", "set", "edit", "correct", "fix", "make", "convert", "modify", "call", "name", "label"];
+    const GIVES: &[&str] = &["use", "write", "put", "give", "set"];
+    const NAMES: &[&str] = &["name", "title", "label"];
+    const SAYS: &[&str] = &["say", "says", "read", "reads", "called", "named", "titled", "labelled", "labeled"];
+    // They add nothing between the parts of such an order.
+    const SMALL: &[&str] = &["the", "a", "an", "its", "of", "for", "from", "back", "now", "just", "simply", "please", "instead", "rather", "on", "at", "first", "last", "second", "third"];
+    let p = parts(text, now, older, new);
+    let word = |i: usize, lists: &[&[&str]]| p[i].0 == Part::Word && lists.iter().any(|l| l.contains(&p[i].1.as_str()));
+    let is_box = |i: usize| p[i].0 == Part::Boxed;
+    let it = |i: usize| word(i, &[&["it", "that", "this"]]) && !p[..i].iter().any(|(_, x)| ADDS.contains(&x.as_str()) || matches!(x.as_str(), "draw" | "create"));
+    // "It", "the left box", "the name".
+    let points = |i: usize| it(i) || word(i, &[BOXES, &["name", "label"]]);
+    let small = |i: usize| word(i, &[SMALL, LOOKS, &["left", "right", "top", "bottom", "middle"]]) && !word(i, &[&["new"]]);
+    // "The arrow from web to" the box.
+    let arrow = |i: usize| p[..i].iter().rev().take_while(|(p, x)| *p != Part::End && x != "and").any(|(_, x)| matches!(x.as_str(), "arrow" | "line" | "link" | "connection" | "edge"));
+    // Back from `end` over the box to one of `verbs`.
+    let after_verb = |end: usize, verbs: &[&[&str]]| {
+        let mut seen = false;
+        (0..end).rev().find_map(|i| {
+            if word(i, verbs) && (seen || !points(i)) {
+                return Some(seen);
+            }
+            seen |= is_box(i) || points(i);
+            (!is_box(i) && !points(i) && !small(i) && !word(i, &[NAMES])).then_some(false)
+        }) == Some(true)
+    };
+    let gives = |n: usize| {
+        // "… to be called", "… the name": before the new name.
+        let lead = (0..n).rev().find(|&i| !word(i, &[SMALL, NAMES, SAYS, &["be"]])).map_or(0, |i| i + 1);
+        let changed = lead > 0 && word(lead - 1, &[&["to", "as", "into", "with"]]) && after_verb(lead - 1, &[RENAMES, CHANGES]);
+        // "Call it welcome", "make sign in welcome", "give sign in the title welcome".
+        let bare = (0..n).rev().find(|&i| !small(i) && !word(i, &[BOXES, NAMES])).filter(|&i| is_box(i) || it(i));
+        let ends = n + 1 == p.len() || word(n + 1, &[SMALL, &["and"]]) || p[n + 1].0 == Part::End;
+        let titled = (lead..n).any(|i| word(i, &[NAMES]));
+        let named = bare.is_some_and(|i| {
+            after_verb(i + 1, &[RENAMES, &["call", "name", "label", "title"]]) || ends && after_verb(i + 1, &[&["make"]]) || titled && after_verb(i + 1, &[&["give"]])
+        });
+        // "Sign in should say welcome", "it is called welcome now".
+        const SHOULD: &[&str] = &["should", "must", "shall", "needs", "need", "has", "have", "ought", "will", "can", "better", "want", "wants"];
+        const IS: &[&str] = &["be", "is", "become", "becomes"];
+        let its = |i: usize| word(i, &[&["its"]]);
+        let to = (0..n).rev().find(|&i| its(i) || !word(i, &[SAYS, SHOULD, IS, SMALL, &["to"]]));
+        let says = to.is_some_and(|i| {
+            let any = |l: &[&str]| (i + 1..n).any(|k| word(k, &[l]));
+            let (calls, is) = (any(&["called", "named", "titled", "labelled", "labeled"]), any(IS));
+            let says = any(&["say", "says", "read", "reads"]) || calls && (is || any(SHOULD) || it(i) || its(i)) || is && (any(SHOULD) || any(&["now"]));
+            // "The box that says welcome" is only pointed at.
+            let which = i > 0 && word(i, &[&["that", "this"]]) && (is_box(i - 1) || word(i - 1, &[BOXES]));
+            // "The web box" is another one.
+            let other = i > 0 && p[i - 1].0 == Part::Word && !small(i - 1) && !points(i - 1);
+            says && !which && !arrow(i) && (is_box(i) || it(i) || its(i) || points(i) && !other && any(SHOULD))
+        });
+        // "Use welcome for sign in", "write welcome in sign in", "welcome as the name of sign in".
+        let more = |i: usize| word(i, &[SMALL, NAMES, BOXES, &["as", "in", "into", "inside", "to", "new", "is", "should", "be"]]);
+        let whose = (n + 1..p.len()).find(|&i| !more(i)).filter(|&i| i > n + 1 && (is_box(i) || it(i))).is_some_and(|i| {
+            let verb = (0..n).rev().find(|&k| !word(k, &[SMALL, NAMES, &["word", "words", "text"]])).is_some_and(|k| word(k, &[GIVES]));
+            verb || (n + 1..i).any(|k| word(k, &[NAMES]))
+        });
+        changed || named || says || whose
+    };
+    // "Rename sign in to …": the model spelled what was said another way. "Rename sign in back" gives it an old name.
+    let old = older.iter().any(|o| same_words(o, new));
+    let renamed = |i: usize| {
+        let Some(b) = (i + 1..p.len()).find(|&k| !small(k) && !word(k, &[NAMES, BOXES])).filter(|&k| is_box(k) || it(k)) else { return false };
+        let Some(t) = (b + 1..p.len()).find(|&k| !word(k, &[BOXES])) else { return false };
+        let last = |k: usize| k + 1 == p.len() || p[k + 1].0 == Part::End;
+        if old { word(t, &[&["back"]]) && last(t) } else { word(t, &[&["to", "as", "into"]]) && !last(t) }
+    };
+    (0..p.len()).any(|i| p[i].0 == Part::New && gives(i) || word(i, &[RENAMES]) && renamed(i))
 }
 
 /// Robin's name, a normalised word.
@@ -372,20 +692,20 @@ const TAKES: &[&str] = &[
     "those", "each", "every", "all", "both", "but", "towards", "without", "within", "per", "via", "off", "out", "along", "against", "showing", "show",
 ];
 const THE: &[&str] = &["the", "a", "an", "our", "my", "their", "each", "every", "all", "these", "those", "this", "some", "no", "its", "his", "her", "your"];
+const IS: &[&str] = &[
+    "is", "are", "was", "were", "has", "have", "had", "does", "did", "do", "will", "can", "could", "would", "may", "might", "isnt", "arent", "wasnt", "cant",
+    "wont", "doesnt", "never", "always",
+];
+const DOES: &[&str] = &[
+    "sends", "goes", "calls", "runs", "reads", "writes", "stores", "checks", "gets", "takes", "works", "opens", "finds", "comes", "keeps", "uses", "talks",
+    "handles", "feeds", "holds", "pulls", "pushes", "returns", "creates", "makes", "owns", "picks", "puts", "gives", "asks", "tells", "waits", "starts", "ends",
+    "shows", "moves", "looks", "needs", "wants", "says", "sits", "happens", "means",
+];
 const WHO: &[&str] = &["it", "we", "i", "they", "he", "she", "there", "you"];
 
 /// A clause of its own begins at `k`: "the balancer is managed by …", "and then the queue sends it", "it never writes".
 /// The words so far then end there. In doubt they stay together.
 pub fn clause(w: &[String], k: usize) -> bool {
-    const IS: &[&str] = &[
-        "is", "are", "was", "were", "has", "have", "had", "does", "did", "do", "will", "can", "could", "would", "may", "might", "isnt", "arent", "wasnt", "cant",
-        "wont", "doesnt", "never", "always",
-    ];
-    const DOES: &[&str] = &[
-        "sends", "goes", "calls", "runs", "reads", "writes", "stores", "checks", "gets", "takes", "works", "opens", "finds", "comes", "keeps", "uses", "talks",
-        "handles", "feeds", "holds", "pulls", "pushes", "returns", "creates", "makes", "owns", "picks", "puts", "gives", "asks", "tells", "waits", "starts", "ends",
-        "shows", "moves", "looks", "needs", "wants", "says", "sits", "happens", "means",
-    ];
     // A relative clause, or something else begins.
     const BREAKS: &[&str] = &["that", "which", "who", "where", "and", "or", "to", "from", "with", "called", "named", "the", "a", "an", "so", "if", "when", "while"];
     let word = |i: usize| w.get(i).map_or("", String::as_str);

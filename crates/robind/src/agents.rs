@@ -13,6 +13,7 @@ use crate::memory::detail_hash;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 /// Sessions older than this are not listed.
 pub const RECENT_MS: f64 = 48.0 * 3_600_000.0;
@@ -966,6 +967,10 @@ impl Agents {
             }
             Pending::Result { .. } => true,
         });
+        // An answer or ink is still up.
+        if !gate.screen_free {
+            return vec![];
+        }
         // A result was asked for: it shows even in quiet hours.
         if let Some(i) = self.pending.iter().position(|p| matches!(p, Pending::Result { .. })) {
             let Pending::Result { mut text, file, retried, ask, again } = self.pending.remove(i) else { unreachable!() };
@@ -986,7 +991,7 @@ impl Agents {
             self.set_card(now, id, shown);
             return m.map(GOut::Send).into_iter().collect();
         }
-        if gate.quiet || !gate.screen_free {
+        if gate.quiet {
             return vec![];
         }
         if !self.quiet.is_empty() {
@@ -1590,7 +1595,7 @@ fn who(a: Agent) -> &'static str {
 
 // MARK: runs
 
-/// Kills a run's whole process group when dropped: at the time limit, when the run is aborted, at shutdown.
+/// Kills a whole process group when dropped: at the time limit, when a run is aborted, at shutdown.
 pub(crate) struct Group(pub(crate) Option<i32>);
 
 impl Drop for Group {
@@ -1602,6 +1607,116 @@ impl Drop for Group {
             }
         }
     }
+}
+
+/// The process groups of the runs that go on now, for an end of robind that drops nothing.
+static RUNS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+/// Where each of them has a note for the next robind ([`keep_runs_in`]). Not set: no notes.
+static RUNS_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+fn runs() -> std::sync::MutexGuard<'static, Vec<i32>> {
+    RUNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Ends every run and what it started. For any thread, right before robind ends at once.
+pub fn end_runs() {
+    for pg in std::mem::take(&mut *runs()) {
+        drop(Group(Some(pg)));
+    }
+}
+
+/// Keeps the notes in `dir` from now on, and first ends the runs that an earlier robind left behind when it was killed:
+/// nobody could see or stop them. Returns how many. Only for the holder of the lock on that folder.
+pub fn keep_runs_in(dir: PathBuf) -> usize {
+    let ended = end_left_over(&dir);
+    let _ = RUNS_DIR.set(dir);
+    ended
+}
+
+/// A number is given to another process once its own is gone, so a group is ended only when its first process is still
+/// the one that the note was written for. Without that proof it is left alone. The notes go either way.
+fn end_left_over(dir: &Path) -> usize {
+    let mut ended = 0;
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let pg = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()).filter(|p| *p > 1);
+        let note = std::fs::read_to_string(e.path()).unwrap_or_default();
+        if let Some(pg) = pg.filter(|p| identity(*p).is_some_and(|i| i == note)) {
+            drop(Group(Some(pg)));
+            ended += 1;
+        }
+        let _ = std::fs::remove_file(e.path());
+    }
+    ended
+}
+
+/// What no other first process of a group has: this start of the Mac, and when the process started. None when it is gone
+/// or leads no group.
+fn identity(pid: i32) -> Option<String> {
+    // SAFETY: proc_bsdinfo is plain numbers, for which all zeros is a value. The kernel writes at most `size` bytes.
+    let (info, n, size) = unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+        let n = libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size);
+        (info, n, size)
+    };
+    if n != size || i32::try_from(info.pbi_pgid) != Ok(pid) {
+        return None;
+    }
+    Some(format!("{} {}.{:06}", boot_session()?, info.pbi_start_tvsec, info.pbi_start_tvusec))
+}
+
+/// The id that macOS makes at each start.
+fn boot_session() -> Option<String> {
+    let mut buf = [0u8; 64];
+    let mut len = buf.len();
+    // SAFETY: writes at most `len` bytes into `buf` and sets `len` to how many.
+    let r = unsafe { libc::sysctlbyname(c"kern.bootsessionuuid".as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) };
+    let id = std::str::from_utf8(buf.get(..len)?).ok()?.trim_end_matches('\0');
+    (r == 0 && !id.is_empty()).then(|| id.to_string())
+}
+
+/// A run's process group. Dropping it ends the group, and an end of robind without a drop does too: `RUNS` for a panic
+/// and the watchdog, the note for a kill.
+struct Run {
+    pg: Option<i32>,
+    kill: Group,
+}
+
+impl Run {
+    fn new(pg: Option<i32>) -> Run {
+        if let Some(pg) = pg {
+            runs().push(pg);
+            if let Some((dir, id)) = RUNS_DIR.get().zip(identity(pg)) {
+                let _ = write_note(dir, pg, &id);
+            }
+        }
+        Run { pg, kill: Group(pg) }
+    }
+
+    /// Ended by itself: whatever it left running in its group is its own business.
+    fn over(mut self) {
+        self.kill.0 = None;
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        // First, so that a robind that ends in between still has it in the note.
+        self.kill = Group(None);
+        if let Some(pg) = self.pg {
+            runs().retain(|p| *p != pg);
+            if let Some(dir) = RUNS_DIR.get() {
+                let _ = std::fs::remove_file(dir.join(pg.to_string()));
+            }
+        }
+    }
+}
+
+fn write_note(dir: &Path, pg: i32, id: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(dir.join(pg.to_string()))?;
+    std::io::Write::write_all(&mut f, id.as_bytes())
 }
 
 /// The card's reason when Robin's hand-off Codex home cannot use the user's sign-in (`codex::link_auth` codes).
@@ -1683,7 +1798,7 @@ pub async fn run_counting(job: &Job, bin: &Path, env: &[(&str, std::ffi::OsStrin
         cmd.env(k, v);
     }
     let mut child = cmd.spawn().map_err(|_| "could not start".to_string())?;
-    let mut group = Group(child.id().and_then(|p| i32::try_from(p).ok()));
+    let group = Run::new(child.id().and_then(|p| i32::try_from(p).ok()));
     let stdout = child.stdout.take().ok_or("could not run")?;
     let stdin = child.stdin.take();
     // The prompt, then end of file. An agent that ends without reading it says why itself.
@@ -1715,8 +1830,7 @@ pub async fn run_counting(job: &Job, bin: &Path, env: &[(&str, std::ffi::OsStrin
         Ok(Err(_)) => return Err("could not run".into()),
         Ok(Ok(o)) => o,
     };
-    // Ended by itself: whatever it left running in its group is its own business.
-    group.0 = None;
+    group.over();
     let stdout: String = String::from_utf8_lossy(&stdout).chars().take(1 << 20).collect();
     let (text, denied, is_error) = if job.claude_json { claude_result(&stdout) } else { (stdout, 0, false) };
     let from_file = std::fs::read_to_string(&job.answer_file).ok().filter(|t| !t.trim().is_empty() && !job.claude_json);
@@ -2125,6 +2239,21 @@ mod tests {
     }
 
     #[test]
+    fn a_result_waits_for_the_answer_on_screen_but_not_for_quiet_hours() {
+        let mut a = Agents::new(PathBuf::from("/h"));
+        let o = a.on_hook(0.0, Hook::Ask { agent: None, question: "a long enough question".into() }, Gate::default());
+        let o = a.on_scanned(1.0, scan_id(&o), vec![], None, Gate::default());
+        let job = run_of(&a.on_choice(2.0, &card_id(&o), pick(0), FREE));
+        let reading = Gate { screen_free: false, ..FREE };
+        assert!(sends(&a.on_job_done(3.0, &job.id, done("forty two"), reading)).is_empty(), "the user reads something else");
+        let at = a.next_deadline(3.0).expect("it looks again");
+        assert!(sends(&a.tick(at, reading)).is_empty());
+        let o = a.tick(at + 1.0, Gate { quiet: true, ..FREE });
+        assert!(card_text(&o).contains("forty two"));
+        assert!(sends(&a.tick(at + 2.0, FREE)).is_empty(), "once");
+    }
+
+    #[test]
     fn a_result_is_shown_again_once_when_missed() {
         let mut a = Agents::new(PathBuf::from("/h"));
         let o = a.on_hook(0.0, Hook::Ask { agent: None, question: "a long enough question".into() }, Gate::default());
@@ -2520,6 +2649,99 @@ mod tests {
         assert_eq!(run_sh("echo 'Not logged in'; exit 1", true, "q").await, Err("Not logged in".into()));
         assert_eq!(run_sh("echo '{\"type\":\"event\"}'; exit 3", false, "q").await, Err("it stopped with code 3".into()), "raw output is not shown");
         assert!(!d.path().join("answers/a.md").exists(), "an error is not saved as an answer");
+    }
+
+    /// An agent whose child does the work, in the folder `dir`. It says both process ids in the file `pids`.
+    fn long_run(dir: &Path) -> (Job, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("fake-agent");
+        std::fs::write(&bin, "#!/bin/sh\nsleep 300 &\necho $$ $! > pids.tmp\nmv pids.tmp pids\nwait\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let job = Job { id: "j".into(), agent: Agent::Claude, args: vec![], stdin: None, cwd: dir.into(), mkdir: false, answer_file: dir.join("a.md"), robin_codex_home: false, claude_json: false, timeout_ms: 3_600_000.0, track: None };
+        (job, bin)
+    }
+
+    async fn pids(dir: &Path) -> Vec<i32> {
+        loop {
+            if let Ok(t) = std::fs::read_to_string(dir.join("pids")) {
+                return t.split_whitespace().map(|p| p.parse().unwrap()).collect();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    fn up(pid: i32) -> bool {
+        // SAFETY: signal 0 only asks whether the process exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    async fn gone(pids: &[i32]) -> bool {
+        for _ in 0..250 {
+            if !pids.iter().any(|p| up(*p)) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn a_run_ends_with_a_robind_that_is_stuck_or_panics() {
+        // This test starts itself again as that robind.
+        if let (Ok(how), Some(dir)) = (std::env::var("ROBIN_TEST_END"), std::env::var_os("ROBIN_TEST_DIR").map(PathBuf::from)) {
+            crate::sign_in::end_on_panic();
+            // On another task, which a panic here does not drop before the process ends.
+            let (job, bin) = long_run(&dir);
+            std::mem::forget(tokio::spawn(async move { run(&job, &bin, &[]).await }));
+            pids(&dir).await;
+            if how == "watchdog" {
+                crate::watchdog::exit();
+            }
+            let hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |i| {
+                hook(i);
+                // As in a release build, where a panic drops nothing.
+                std::process::abort();
+            }));
+            panic!("the loop broke");
+        }
+        for how in ["watchdog", "panic"] {
+            let d = tempfile::tempdir().unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "agents::tests::a_run_ends_with_a_robind_that_is_stuck_or_panics"])
+                .env("ROBIN_TEST_END", how)
+                .env("ROBIN_TEST_DIR", d.path())
+                .output()
+                .unwrap();
+            assert!(!out.status.success(), "{how}");
+            let kids = pids(d.path()).await;
+            assert!(kids.len() == 2 && gone(&kids).await, "{how}: still runs");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_process_group_that_may_be_someone_elses_is_left_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let (job, bin) = long_run(d.path());
+        let run = tokio::spawn(async move { run(&job, &bin, &[]).await });
+        let kids = pids(d.path()).await;
+        let (pg, notes) = (kids[0], d.path().join("runs"));
+        let own = identity(pg).unwrap();
+        let (boot, start) = own.split_once(' ').unwrap();
+        let other_start = format!("{boot} {:.6}", start.parse::<f64>().unwrap() - 1.0);
+        let other_boot = format!("00000000-0000-0000-0000-000000000000 {start}");
+        for note in [other_start.as_str(), &other_boot, "", boot] {
+            write_note(&notes, pg, note).unwrap();
+            assert_eq!(end_left_over(&notes), 0, "{note:?}");
+            assert_eq!(std::fs::read_dir(&notes).unwrap().count(), 0, "a note is used once");
+        }
+        // The child is in the group and does not lead it.
+        write_note(&notes, kids[1], &own).unwrap();
+        assert_eq!(end_left_over(&notes), 0);
+        assert!(kids.iter().all(|k| up(*k)));
+        write_note(&notes, pg, &own).unwrap();
+        assert_eq!(end_left_over(&notes), 1);
+        assert!(run.await.unwrap().is_err() && gone(&kids).await);
     }
 
     #[tokio::test]

@@ -1,27 +1,112 @@
 # made by 100x verify mutate
-# command: PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- risk_words safety:: a_never_send
-# defect: crates/robind/src/safety.rs:246 edit: a label is read as the text a confirm button answers
+# command: PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- risk_words safety:: a_never_send a_dialog_that_deletes
+# defect: crates/robind/src/safety.rs:330 edit: Close beside unsaved changes counts as a refusal
 # exit: 101
-# digest: 36142cf78977154c
-FAIL  risk-words-languages. a planted defect made the check fail at crates/robind/src/safety.rs:246: edit: a label is read as the text a confirm button answers (exit 101)
-running 22 tests
-..................... 21/22
-risk_words::tests::a_button_that_sends_deletes_or_pays_asks_in_every_language --- FAILED
-
+# digest: 15800e7801102afc
+FAIL  risk-words-languages. a planted defect made the check fail at crates/robind/src/safety.rs:330: edit: Close beside unsaved changes counts as a refusal (exit 101)
+running 31 tests
+.......... 10/31
+risk_words::tests::a_dialog_about_unsaved_work_keeps_it_in_every_language --- FAILED
+........ 19/31
+safety::tests::leaving_unsaved_work_asks_and_staying_does_not --- FAILED
+...........
 failures:
 
----- risk_words::tests::a_button_that_sends_deletes_or_pays_asks_in_every_language stdout ----
+---- risk_words::tests::a_dialog_about_unsaved_work_keeps_it_in_every_language stdout ----
 
-thread 'risk_words::tests::a_button_that_sends_deletes_or_pays_asks_in_every_language' (90696794) panicked at crates/robind/src/risk_words.rs:458:9:
-assertion `left == right` failed
-  left: [("send", "Verwijderd bericht verzenden")]
- right: []
+thread 'risk_words::tests::a_dialog_about_unsaved_work_keeps_it_in_every_language' (101557166) panicked at crates/robind/src/risk_words.rs:849:9:
+[
+    (
+        "Deine Änderungen werden eventuell nicht gespeichert.",
+        "Schließen",
+    ),
+    (
+        "Nicht gespeicherte Änderungen gehen verloren.",
+        "Schließen",
+    ),
+    (
+        "Es posible que los cambios no se guarden.",
+        "Cerrar",
+    ),
+    (
+        "Se perderán los cambios.",
+        "Cerrar",
+    ),
+    (
+        "Les modifications que vous avez apportées ne seront peut-être pas enregistrées.",
+        "Fermer",
+    ),
+    (
+        "Vos modifications seront perdues.",
+        "Fermer",
+    ),
+    (
+        "Le modifiche apportate potrebbero non essere salvate.",
+        "Chiudi",
+    ),
+    (
+        "Le modifiche andranno perse.",
+        "Chiudi",
+    ),
+    (
+        "É possível que as alterações feitas não sejam salvas.",
+        "Fechar",
+    ),
+    (
+        "As alterações serão perdidas.",
+        "Fechar",
+    ),
+    (
+        "Wijzigingen die je hebt aangebracht, worden mogelijk niet opgeslagen.",
+        "Sluiten",
+    ),
+    (
+        "Je wijzigingen gaan verloren.",
+        "Sluiten",
+    ),
+    (
+        "行った変更が保存されない可能性があります。",
+        "閉じる",
+    ),
+    (
+        "変更内容は失われます。",
+        "閉じる",
+    ),
+    (
+        "변경사항이 저장되지 않을 수 있습니다.",
+        "닫기",
+    ),
+    (
+        "변경 사항이 손실됩니다.",
+        "닫기",
+    ),
+    (
+        "系统可能不会保存您所做的更改。",
+        "关闭",
+    ),
+    (
+        "हो सकता ह\u{948} कि किए गए बदलाव स\u{947}व ना हो\u{902}.",
+        "छोड\u{93c}\u{947}\u{902}",
+    ),
+    (
+        "हो सकता ह\u{948} कि किए गए बदलाव स\u{947}व ना हो\u{902}.",
+        "ब\u{902}द कर\u{947}\u{902}",
+    ),
+]
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
+---- safety::tests::leaving_unsaved_work_asks_and_staying_does_not stdout ----
+
+thread 'safety::tests::leaving_unsaved_work_asks_and_staying_does_not' (101557238) panicked at crates/robind/src/safety.rs:782:17:
+assertion `left == right` failed: Leave site?: Close
+  left: (Allow, None)
+ right: (Ask(Consequential), Some("delete"))
+
 
 failures:
-    risk_words::tests::a_button_that_sends_deletes_or_pays_asks_in_every_language
+    risk_words::tests::a_dialog_about_unsaved_work_keeps_it_in_every_language
+    safety::tests::leaving_unsaved_work_asks_and_staying_does_not
 
-test result: FAILED. 21 passed; 1 failed; 0 ignored; 0 measured; 983 filtered out; finished in 0.34s
+test result: FAILED. 29 passed; 2 failed; 0 ignored; 0 measured; 1037 filtered out; finished in 1.18s
 
 error: test failed, to rerun pass `-p robind --lib`

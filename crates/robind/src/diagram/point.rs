@@ -16,7 +16,7 @@ impl Names {
     pub fn of(g: &Graph) -> Names {
         Names {
             shapes: g.nodes.iter().map(|n| n.label.clone()).collect(),
-            others: g.groups.iter().map(|g| g.label.clone()).chain(g.title.clone()).collect(),
+            others: g.groups.iter().map(|g| g.label.clone()).chain(g.title.clone()).filter(|l| !l.is_empty()).collect(),
         }
     }
 }

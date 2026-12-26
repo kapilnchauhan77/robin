@@ -387,7 +387,9 @@ final class ScreenLook {
     /// Keeps the elements, and puts what was read of the front window into the message.
     private static func add(_ w: AXWalk, task: String? = nil, to m: inout [String: Any]) {
         (m["snapshot"], m["elements"]) = ElementStore.shared.replace(w, task: task)
+        if w.cut { m["elements_cut"] = true }
         if let d = w.document { m["document"] = d }
+        if let r = w.focusedRole { m["focused_role"] = r }
         if let t = w.title, !t.isEmpty { m["window_title"] = t }
         if let f = w.frame { m["window_frame"] = ["x": f.minX.rounded(), "y": f.minY.rounded(), "w": f.width.rounded(), "h": f.height.rounded()] }
         if !w.trusted { m["ax_error"] = "denied" }

@@ -133,7 +133,7 @@ impl Gate<'_> {
 }
 
 fn ignored_app(rules: &Rules, app: &str) -> bool {
-    app.eq_ignore_ascii_case("robin") || rules.ignores_app(app)
+    rules.unknown || app.eq_ignore_ascii_case("robin") || rules.ignores_app(app)
 }
 
 struct Heard {

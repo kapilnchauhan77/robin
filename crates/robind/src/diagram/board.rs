@@ -11,7 +11,7 @@ use tokio::sync::mpsc::{self, Sender};
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 use tokio_tungstenite::WebSocketStream;
 
 const MAX_HEAD: usize = 16 * 1024;
@@ -21,6 +21,8 @@ const MAX_WS_MESSAGE: usize = 64 << 20;
 const MAX_CONNECTIONS: usize = 8;
 /// Messages waiting for one page. A page this far behind is dropped; it reconnects and gets the latest graph.
 const PAGE_QUEUE: usize = 64;
+/// What a page that connects gets when no page has sent a scene yet.
+const NO_SCENE: &str = r#"{"type":"scene","data":null}"#;
 /// Events from pages waiting for the controller. Past this they are dropped.
 pub const EVENTS_QUEUE: usize = 256;
 /// A message this big is parsed off the async thread (scenes).
@@ -32,9 +34,11 @@ pub const CLOSE_REPLACED: u16 = 4001;
 pub enum BoardEvent {
     /// The page has painted revision `rev` at `t` (epoch ms).
     Drawn { rev: u64, t: f64 },
-    /// The page's whole scene as .excalidraw JSON, sent after changes (Robin's or the user's).
-    Scene(String),
-    /// The user changed one of Robin's shapes or arrows, or the title.
+    /// The page's whole scene as .excalidraw JSON, sent after changes (Robin's or the user's). `rev`: the last revision
+    /// of the graph that is drawn in it.
+    /// `asked`: it answers `{"type":"save"}`. `token`: the board it is of.
+    Scene { data: String, rev: u64, asked: bool, token: String },
+    /// The user changed one of Robin's shapes, arrows or groups, or the title.
     Edit(super::graph::UserEdit),
     /// "Open in editor" on the lesson's code panel (C3): a repo-relative path and a line, checked by teach.rs.
     OpenInEditor { path: String, line: u32 },
@@ -48,16 +52,28 @@ pub fn parse_open(v: &serde_json::Value) -> Option<(String, u32)> {
     (!path.is_empty() && path.len() <= 400 && (1..=10_000_000).contains(&line)).then(|| (path.to_string(), line as u32))
 }
 
-/// `{"type":"edit","id":..,"x":..,"y":..}` / `{.., "label":..}` / `{.., "deleted":true}` -> the edit. An arrow has
-/// `from` and `to` instead of `id` (an empty label removes it, `"deleted":false` undoes its deletion), the title
-/// `"title":true`.
+/// `{"type":"edit","id":..,"x":..,"y":..}` / `{.., "label":..}` / `{.., "deleted":true}` -> the edit. `"deleted":false`
+/// undoes a deletion. Instead of `id` an arrow has `from` and `to`, a group `group`, and the title `"title":true`. An
+/// empty label removes that of an arrow or a group.
 pub fn parse_edit(v: &serde_json::Value) -> Option<super::graph::UserEdit> {
     use super::graph::{clean_id, UserEdit};
     let undeleted = v.get("deleted").and_then(|x| x.as_bool()) == Some(false);
     let deleted = v.get("deleted").and_then(|x| x.as_bool()) == Some(true);
     let label = v.get("label").and_then(|x| x.as_str());
     if v.get("title").and_then(|x| x.as_bool()) == Some(true) {
-        return Some(UserEdit::Titled { label: label?.to_string() });
+        return match label {
+            _ if deleted => Some(UserEdit::TitleDeleted),
+            _ if undeleted => Some(UserEdit::TitleRestored),
+            l => Some(UserEdit::Titled { label: l?.to_string() }),
+        };
+    }
+    if let Some(g) = v.get("group") {
+        let id = clean_id(g.as_str()?).ok()?;
+        return match label {
+            _ if deleted => Some(UserEdit::GroupDeleted { id }),
+            _ if undeleted => Some(UserEdit::GroupRestored { id }),
+            l => Some(UserEdit::GroupLabelled { id, label: Some(l?.to_string()) }),
+        };
     }
     if let Some(from) = v.get("from") {
         let (from, to) = (clean_id(from.as_str()?).ok()?, clean_id(v.get("to")?.as_str()?).ok()?);
@@ -72,6 +88,9 @@ pub fn parse_edit(v: &serde_json::Value) -> Option<super::graph::UserEdit> {
     let id = clean_id(v.get("id")?.as_str()?).ok()?;
     if deleted {
         return Some(UserEdit::Deleted { id });
+    }
+    if undeleted {
+        return Some(UserEdit::Restored { id });
     }
     if let Some(l) = label {
         return Some(UserEdit::Renamed { id, label: l.to_string() });
@@ -88,6 +107,9 @@ struct Client {
 struct Shared {
     token: String,
     clients: Vec<Client>,
+    /// The newest scene message of a page, as it came, with its revision. Every page gets it first as it connects, so
+    /// what the user drew comes back.
+    last_scene: Option<(u64, Utf8Bytes)>,
     /// Sent to every page as it connects.
     last_graph: Option<String>,
     /// The lesson's current callout (C1) and code panel (C2), by type: sent after the graph to pages that connect
@@ -266,6 +288,7 @@ impl Board {
         for c in s.clients.drain(..) {
             let _ = c.tx.try_send(Message::Close(Some(CloseFrame { code: CloseCode::from(CLOSE_REPLACED), reason: "replaced".into() })));
         }
+        s.last_scene = None;
         s.last_graph = None;
         s.sticky.clear();
         s.token = token.clone();
@@ -302,6 +325,26 @@ impl Board {
             s.clients.retain(|c| c.tx.try_send(Message::text(m)).is_ok());
         }
         s.sticky.clear();
+    }
+
+    /// Keeps the scene message `t` of the page `from` and passes it on to the other pages. False when it shows an older
+    /// revision than the one kept, as from a tab in the background: only the other pages get it then.
+    fn take_scene(&self, token: &str, from: &Sender<Message>, rev: u64, t: Utf8Bytes) -> bool {
+        let mut s = self.shared.lock().unwrap();
+        // Only the current board may save: a page left open from an older board cannot overwrite.
+        if s.token != token {
+            return false;
+        }
+        s.clients.retain(|c| c.tx.same_channel(from) || c.tx.try_send(Message::Text(t.clone())).is_ok());
+        let new = s.last_scene.as_ref().is_none_or(|(r, _)| rev >= *r);
+        if new {
+            s.last_scene = Some((rev, t));
+        }
+        new
+    }
+
+    pub fn is_current(&self, token: &str) -> bool {
+        self.shared.lock().unwrap().token == token
     }
 
     pub fn page_count(&self) -> usize {
@@ -368,11 +411,15 @@ impl Board {
     {
         let (mut sink, mut stream) = ws.split();
         let (tx, mut rx) = mpsc::channel::<Message>(PAGE_QUEUE);
+        let me = tx.downgrade();
         {
             let mut s = self.shared.lock().unwrap();
             if s.token != token {
                 return;
             }
+            // Also when there is none: the page sends no scene before this message.
+            let scene = s.last_scene.as_ref().map_or(Utf8Bytes::from_static(NO_SCENE), |(_, t)| t.clone());
+            let _ = tx.try_send(Message::Text(scene));
             if let Some(g) = &s.last_graph {
                 let _ = tx.try_send(Message::text(g.clone()));
             }
@@ -411,6 +458,7 @@ impl Board {
             let Message::Text(t) = m else {
                 continue;
             };
+            let raw = t.clone();
             let parsed = if t.len() > BIG_MESSAGE {
                 tokio::task::spawn_blocking(move || serde_json::from_str::<serde_json::Value>(t.as_str())).await.ok()
             } else {
@@ -439,9 +487,10 @@ impl Board {
                 }
                 Some("scene") => {
                     if let Some(d) = v.get("data").and_then(|x| x.as_str()) {
-                        // Only the current board may save: a page left open from an older board cannot overwrite.
-                        if self.shared.lock().unwrap().token == token {
-                            let _ = events.try_send(BoardEvent::Scene(d.to_string()));
+                        let rev = v.get("rev").and_then(|x| x.as_u64()).unwrap_or(0);
+                        if me.upgrade().is_some_and(|tx| self.take_scene(&token, &tx, rev, raw)) {
+                            let asked = v.get("asked").and_then(|x| x.as_bool()) == Some(true);
+                            let _ = events.try_send(BoardEvent::Scene { data: d.to_string(), rev, asked, token: token.clone() });
                         }
                     }
                 }
@@ -496,6 +545,12 @@ mod tests {
         assert_eq!(e(r#"{"type":"edit","from":"api","to":"db","deleted":false}"#), Some(UserEdit::EdgeRestored { from: "api".into(), to: "db".into() }));
         assert_eq!(e(r#"{"type":"edit","from":"api","to":"db","label":"reads"}"#), Some(UserEdit::EdgeLabelled { from: "api".into(), to: "db".into(), label: Some("reads".into()) }));
         assert_eq!(e(r#"{"type":"edit","title":true,"label":"Shop"}"#), Some(UserEdit::Titled { label: "Shop".into() }));
+        assert_eq!(e(r#"{"type":"edit","id":"api","deleted":false}"#), Some(UserEdit::Restored { id: "api".into() }));
+        assert_eq!(e(r#"{"type":"edit","title":true,"deleted":true}"#), Some(UserEdit::TitleDeleted));
+        assert_eq!(e(r#"{"type":"edit","title":true,"deleted":false}"#), Some(UserEdit::TitleRestored));
+        assert_eq!(e(r#"{"type":"edit","group":"be","label":""}"#), Some(UserEdit::GroupLabelled { id: "be".into(), label: Some(String::new()) }));
+        assert_eq!(e(r#"{"type":"edit","group":"be","deleted":true}"#), Some(UserEdit::GroupDeleted { id: "be".into() }));
+        assert_eq!(e(r#"{"type":"edit","group":"be","deleted":false}"#), Some(UserEdit::GroupRestored { id: "be".into() }));
         assert_eq!(e(r#"{"type":"edit","from":"api","to":"db"}"#), None);
         assert_eq!(e(r#"{"type":"edit","id":"api"}"#), None);
         assert_eq!(e(r#"{"type":"edit","id":"api","x":1e9,"y":0}"#), None);
@@ -563,6 +618,50 @@ mod tests {
         assert!(!token_eq("ab", "abc"));
     }
 
+    async fn connect(board: Board, token: String, tx: Sender<BoardEvent>) -> WebSocketStream<tokio::io::DuplexStream> {
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let server = WebSocketStream::from_raw_socket(a, Role::Server, None).await;
+        tokio::spawn(async move { board.socket(server, token, tx).await });
+        WebSocketStream::from_raw_socket(b, Role::Client, None).await
+    }
+
+    async fn next(c: &mut WebSocketStream<tokio::io::DuplexStream>) -> Option<String> {
+        tokio::time::timeout(std::time::Duration::from_millis(300), c.next()).await.ok().flatten().and_then(Result::ok).map(|m| m.into_text().unwrap().to_string())
+    }
+
+    #[tokio::test]
+    async fn a_page_gets_what_the_last_one_had_before_the_graph_and_other_pages_get_each_scene() {
+        let (tx, mut rx) = mpsc::channel(EVENTS_QUEUE);
+        let board = Board::start(std::env::temp_dir(), tx.clone()).await.unwrap();
+        board.reset();
+        let token = board.shared.lock().unwrap().token.clone();
+        board.broadcast(r#"{"type":"graph"}"#.into(), true);
+        let open = || connect(board.clone(), token.clone(), tx.clone());
+        let mut first = open().await;
+        assert_eq!(next(&mut first).await.unwrap(), NO_SCENE);
+        assert_eq!(next(&mut first).await.unwrap(), r#"{"type":"graph"}"#);
+        let mut second = open().await;
+        assert_eq!((next(&mut second).await.unwrap().as_str(), next(&mut second).await.is_some()), (NO_SCENE, true));
+        let scene = |rev: u64, what: &str| format!(r#"{{"type":"scene","rev":{rev},"gone":{{"old":3}},"data":"{what}"}}"#);
+        first.send(Message::text(scene(4, "mine"))).await.unwrap();
+        assert!(matches!(rx.recv().await, Some(BoardEvent::Scene { data, rev: 4, asked: false, .. }) if data == "mine"));
+        assert_eq!(next(&mut second).await.unwrap(), scene(4, "mine"));
+        // A tab that is behind: the others get what is new on it, and the file keeps what shows more.
+        second.send(Message::text(scene(3, "late"))).await.unwrap();
+        assert_eq!(next(&mut first).await.unwrap(), scene(3, "late"));
+        assert!(rx.try_recv().is_err());
+        drop((first, second));
+        let mut again = open().await;
+        assert_eq!(next(&mut again).await.unwrap(), scene(4, "mine"));
+        // A new board starts empty, and what the page of the old one sends is dropped.
+        board.reset();
+        let token = board.shared.lock().unwrap().token.clone();
+        let _ = again.send(Message::text(scene(9, "old"))).await;
+        let mut new = connect(board.clone(), token, tx.clone()).await;
+        assert_eq!(next(&mut new).await.unwrap(), NO_SCENE);
+        assert!(rx.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn a_page_that_connects_late_gets_the_lessons_callout_and_code_and_can_ask_to_open_it() {
         let dir = std::env::temp_dir().join(format!("robin-board-test-{}", random_token()));
@@ -571,20 +670,12 @@ mod tests {
         let board = Board::start(dir.canonicalize().unwrap(), tx.clone()).await.unwrap();
         board.reset();
         let token = board.shared.lock().unwrap().token.clone();
-        let connect = |board: Board, token: String, tx: Sender<BoardEvent>| async move {
-            let (a, b) = tokio::io::duplex(1 << 16);
-            let server = WebSocketStream::from_raw_socket(a, Role::Server, None).await;
-            tokio::spawn(async move { board.socket(server, token, tx).await });
-            WebSocketStream::from_raw_socket(b, Role::Client, None).await
-        };
-        async fn next(c: &mut WebSocketStream<tokio::io::DuplexStream>) -> Option<String> {
-            tokio::time::timeout(std::time::Duration::from_millis(300), c.next()).await.ok().flatten().and_then(Result::ok).map(|m| m.into_text().unwrap().to_string())
-        }
         board.broadcast(r#"{"type":"graph"}"#.into(), true);
         board.broadcast_sticky(&serde_json::json!({"type": "callout", "node": "api", "text": "Takes requests"}));
         board.broadcast_sticky(&serde_json::json!({"type": "code", "path": "src/a.rs", "start": 1, "lines": ["x"]}));
         board.broadcast_sticky(&serde_json::json!({"type": "callout", "node": "db", "text": "Stores rows"}));
         let mut page = connect(board.clone(), token.clone(), tx.clone()).await;
+        assert_eq!(next(&mut page).await.unwrap(), NO_SCENE);
         assert_eq!(next(&mut page).await.unwrap(), r#"{"type":"graph"}"#);
         assert!(next(&mut page).await.unwrap().contains("src/a.rs"));
         assert!(next(&mut page).await.unwrap().contains("Stores rows"), "only the latest callout");
@@ -595,6 +686,7 @@ mod tests {
         // The panel closed: a new page gets no code; the lesson ended: no callout either.
         board.broadcast_sticky(&serde_json::json!({"type": "code", "path": null}));
         let mut late = connect(board.clone(), token.clone(), tx.clone()).await;
+        assert_eq!(next(&mut late).await.unwrap(), NO_SCENE);
         assert_eq!(next(&mut late).await.unwrap(), r#"{"type":"graph"}"#);
         assert!(next(&mut late).await.unwrap().contains("Stores rows"));
         assert_eq!(next(&mut late).await, None);
@@ -602,6 +694,7 @@ mod tests {
         assert_eq!(next(&mut late).await.unwrap(), r#"{"type":"code","path":null}"#, "an open page closes the panel");
         assert_eq!(next(&mut late).await.unwrap(), r#"{"type":"callout","node":null,"text":""}"#, "and the callout");
         let mut last = connect(board.clone(), token, tx).await;
+        assert_eq!(next(&mut last).await.unwrap(), NO_SCENE);
         assert_eq!(next(&mut last).await.unwrap(), r#"{"type":"graph"}"#);
         assert_eq!(next(&mut last).await, None);
         assert_eq!(parse_open(&serde_json::json!({"type": "open_in_editor", "path": "", "line": 3})), None);

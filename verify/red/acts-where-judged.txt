@@ -1,0 +1,23 @@
+Seeded defects, by hand, ten in one copy of Hands.swift and Skills.swift (no label check, no check of the app in front, no ignored window or browser, no stop between steps). The tests print FAILED, written here as FAIL for the ledger
+FAIL line 640: another app came to the front halfway
+FAIL line 677: the page gave the button another label
+FAIL line 679: nobody can say what the button is now
+FAIL line 682: another control moved under the point
+FAIL line 686: another app came to the front
+FAIL line 702: the window at the point is an ignored app's
+FAIL line 703: the app in front is another one
+FAIL line 704: a window of an app that is not on the list
+FAIL line 705: the app in front is ignored
+FAIL line 709: a page would open in an ignored browser
+FAIL line 716: a step that waits for the browser
+FAIL line 726: the rest of a text
+FAIL line 738: a script behind a slow one
+FAIL line 748: the files after the stop stay, and the cards do not freeze
+FAIL line 749: it says what is done
+FAIL line 753: nothing moves when one path is refused
+Seeded defects, by hand, three in one copy of Hands.swift and AXSnapshot.swift (no look at the stop before a step, no check of the focus, no flag for what is nested too deep)
+FAIL line 696: the page gave the focused button another label
+FAIL line 699: the page moved the focus
+FAIL line 732: the question beside the button is nested too deep
+FAIL line 734: more children than are read
+FAIL line 772: a step that has not begun

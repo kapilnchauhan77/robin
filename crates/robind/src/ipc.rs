@@ -540,7 +540,8 @@ pub enum Outgoing {
         ax_only: bool,
     },
     /// Do one task step (docs/HANDS.md 1.6). `action`: one row of the action table, `el` an element id of
-    /// `snapshot`, `x, y` in global screen points.
+    /// `snapshot`, `x, y` in global screen points, `under` the element a click by point was judged by. The frame also names
+    /// the ignored apps (`look::frame`).
     Act {
         id: String,
         task: String,
@@ -552,6 +553,10 @@ pub enum Outgoing {
         expect: Option<Box<Expect>>,
     },
     /// Stop typing, key presses, scrolling or dragging for `act{id}` now. The app answers that `act` with `interrupted`.
+    ActCancel {
+        id: String,
+    },
+    /// The task no longer waits for `act{id}`: what the app has not done of it yet, it leaves undone.
     ActCancel {
         id: String,
     },

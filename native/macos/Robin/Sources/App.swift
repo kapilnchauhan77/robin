@@ -119,6 +119,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
                 self?.screenLook.daemonGone()
             }
         }
+        daemon.onNotHeard = { [weak self] in
+            MainActor.assumeIsolated { self?.overlay.showCard("I didn\u{2019}t get that. Please ask again.", ttlMs: 8000, error: false) }
+        }
         daemon.onStuck = { [weak self] text in
             MainActor.assumeIsolated {
                 self?.model.helperStopped()
@@ -161,12 +164,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if model.saveBeforeQuit() { return .terminateNow }
+        guard let q = model.saveBeforeQuit() else { return .terminateNow }
         let a = NSAlert()
-        a.messageText = "Quit without saving About you?"
-        a.informativeText = "Robin can\u{2019}t write your text to me.md or anywhere else on this Mac."
+        a.messageText = q.title
+        a.informativeText = q.text
         a.addButton(withTitle: "Cancel")
-        a.addButton(withTitle: "Quit")
+        a.addButton(withTitle: q.button)
         NSApp.activate()
         return a.runModal() == .alertFirstButtonReturn ? .terminateCancel : .terminateNow
     }

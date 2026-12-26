@@ -43,7 +43,7 @@ pub enum Source {
     Default,
 }
 
-/// What is wrong with a key in the file. The key then uses its default.
+/// What is wrong with a key in the file. The key then uses its default, and `remember_people` is off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Problem {
@@ -361,6 +361,11 @@ pub fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Setting
     let (dot_address, dot_from) = (mail("dot_address"), mail("dot_from"));
     let addressed = dot_address.value.is_some() && dot_from.value.is_some();
     let dot_channel = key(&file, "dot_channel", DotChannel::Link, |v| word(v).and_then(|c| if c == DotChannel::Email && !addressed { Err(Problem::Value) } else { Ok(c) }));
+    let mut remember_people = flag("remember_people", true);
+    if remember_people.problem.is_some() {
+        // The user wrote something here, and it may have been "no".
+        remember_people.value = false;
+    }
     Ok(Settings {
         brain,
         speak_answers: flag("speak_answers", true),
@@ -372,7 +377,7 @@ pub fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Setting
         }),
         ambient_help: flag("ambient_help", false),
         notification_summaries: flag("notification_summaries", false),
-        remember_people: flag("remember_people", true),
+        remember_people,
         model_hands: model("model_hands", named.hands.is_some()),
         model_answers: model("model_answers", brain_set),
         model_drawing: model("model_drawing", brain_set),
@@ -410,8 +415,12 @@ pub fn without_file() -> Settings {
 
 /// settings.json for [`Live`](crate::rules::Live).
 pub fn format() -> Format<Settings> {
-    Format { parse: parse_env, empty: "{}", max_bytes: MAX_BYTES }
+    // The file may say that no names are to be saved.
+    Format { parse: parse_env, empty: "{}", max_bytes: MAX_BYTES, unread: |s| s.remember_people.value = false }
 }
+
+/// The card for a settings.json that cannot be read, with no version from before to go on with.
+pub const UNREAD: &str = "I can\u{2019}t read settings.json. Until you fix it, every setting is at its default and I save no names.";
 
 /// `ROBIN_SETTINGS` (tests), else the user's file in the app's own daemon (`home_run`). Any other run gets a path that
 /// names no file, so it never reads the user's settings.
@@ -429,7 +438,7 @@ pub fn robin_file(home_run: bool, name: &str) -> PathBuf {
 
 /// mcp.json for [`Live`](crate::rules::Live): only how many entries have no `command`, never what an entry says.
 pub fn connectors_format() -> Format<usize> {
-    Format { parse: skipped_connectors, empty: "{}", max_bytes: u64::MAX }
+    Format { parse: skipped_connectors, empty: "{}", max_bytes: u64::MAX, unread: |_| {} }
 }
 
 fn skipped_connectors(text: &str) -> Result<usize, FileStatus> {
@@ -577,6 +586,8 @@ pub struct RulesState {
     pub quiet_now: bool,
     pub unread_quiet: usize,
     pub unread_when: usize,
+    /// The lists that are longer in the file than here: "never", "ask_first" and "ignore_apps".
+    pub cut_lists: Vec<&'static str>,
 }
 
 impl RulesState {
@@ -591,6 +602,7 @@ impl RulesState {
             quiet_now,
             unread_quiet: r.unread.0,
             unread_when: r.unread.1,
+            cut_lists: vec![],
         }
     }
 }
@@ -626,7 +638,7 @@ pub struct Work {
 pub enum PeopleStatus {
     On,
     Off,
-    /// `forgotten.json` cannot be read.
+    /// `forgotten.json` or `interactions.jsonl` cannot be read.
     Damaged,
 }
 
@@ -818,8 +830,10 @@ impl State {
         self.connectors.servers.iter_mut().for_each(|s| cut(&mut s.name));
         self.work.jobs.iter_mut().for_each(|j| cut(&mut j.label));
         self.choices.iter_mut().for_each(|c| [&mut c.name, &mut c.note, &mut c.group].into_iter().for_each(cut));
+        let all = [("never", self.rules.never.len()), ("ask_first", self.rules.ask_first.len()), ("ignore_apps", self.rules.ignore_apps.len())];
         let mut keep = MAX_LIST;
         loop {
+            self.rules.cut_lists = all.iter().filter(|(_, n)| *n > keep).map(|(name, _)| *name).collect();
             self.rules.never.truncate(keep);
             self.rules.ask_first.truncate(keep);
             self.rules.ignore_apps.truncate(keep);
@@ -892,12 +906,13 @@ mod tests {
             ("voice", json!(long), "value"),
             ("ambient_help", json!(1), "type"),
             ("notification_summaries", json!([]), "type"),
-            ("remember_people", json!({}), "type"),
+            ("remember_people", json!("false"), "type"),
         ] {
             let mut file = good.clone();
             file[name] = bad;
             let mut want = all.clone();
-            want[name] = json!({"value": defaults[name]["value"], "source": "default", "problem": problem});
+            let value = if name == "remember_people" { json!(false) } else { defaults[name]["value"].clone() };
+            want[name] = json!({"value": value, "source": "default", "problem": problem});
             assert_eq!(serde_json::to_value(read(file)).unwrap(), want, "{name}");
         }
         assert_eq!(read(json!({"voice": "é".repeat(200)})).voice.problem, None, "characters are counted, not bytes");
@@ -1055,7 +1070,7 @@ mod tests {
         let p = dir.path().join("settings.json");
         let open = |bytes: &[u8]| {
             std::fs::write(&p, bytes).unwrap();
-            Live::open(&p, Format { parse: |t| parse(t, &no_env), empty: "{}", max_bytes: MAX_BYTES })
+            Live::open(&p, Format { parse: |t| parse(t, &no_env), ..format() })
         };
         let of_size = |n: usize| format!("{{\"speak_answers\":false{}}}", " ".repeat(n - 23)).into_bytes();
         assert_eq!(open(&of_size(65 * 1024)).state().state, FileStatus::TooBig);
@@ -1186,7 +1201,10 @@ mod tests {
         assert_eq!(all.rules.never[0].rule.text.chars().count(), 200);
         let sent = serde_json::to_value(&all.rules).unwrap();
         assert_eq!((&sent["never"][0]["cut"], &sent["ask_first"][0]["cut"]), (&json!(true), &Value::Null), "the window finds the whole line in the file");
+        assert_eq!(all.rules.cut_lists, ["never", "ignore_apps"], "and says which lists are longer there");
+        s.rules.ask_first = vec![s.rules.ask_first[0].clone(); 150];
         let small = s.fit(50_000);
+        assert_eq!(small.rules.cut_lists, ["never", "ask_first", "ignore_apps"], "also one that is cut only for the size of the frame");
         assert!(serde_json::to_vec(&small).unwrap().len() <= 50_000);
         assert!(!small.rules.never.is_empty());
         assert_eq!(small.people.count, 38, "only lists are cut");

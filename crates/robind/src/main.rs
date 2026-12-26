@@ -125,6 +125,8 @@ enum Ev {
     AgentNoWindow(Option<i32>, String),
     /// `robin-history refresh` ended: its exit code and when it started.
     HistoryDone(Option<i32>, f64),
+    /// News that nobody asked for: its card, and what is said with it.
+    News(Vec<Outgoing>),
     /// `graph.json` read and parsed on a worker thread (None: unreadable, the loaded graph stays).
     HistoryLoaded(Option<history::Loaded>),
     /// Explain tours (docs/TEACH.md section 9): the code to explain, found off the loop.
@@ -281,6 +283,8 @@ struct Brains {
     offers: Offers,
     /// P6: `rules.md`, `me.md`, a dropped subject, the phone link and the front app.
     rules: Arc<Live<Rules>>,
+    /// The apps that were ignored when [`Brains::follow_rules`] ran last.
+    ignored_seen: rules::Ignored,
     me: Arc<Live<Me>>,
     inbox: Inbox,
     remote: Option<(Remote, mpsc::UnboundedSender<Msg>)>,
@@ -342,6 +346,8 @@ struct Brains {
     /// Region "dot": the requests for the user's dot, and what puts text on the clipboard (None: not the app's own daemon).
     dot: Dot,
     pbcopy: Option<PathBuf>,
+    /// What waits for the screen ([`Brains::when_free`]).
+    later: std::collections::VecDeque<Ev>,
     next_job: u64,
     /// Explain tours: the glance that finds the project in front (its id and deadline), the "which project?" card,
     /// the user's project folders. `eval`: no tours that need code, no jobs.
@@ -391,13 +397,15 @@ impl Brains {
         outs
     }
 
-    /// Notification summaries were turned off: what was read so far goes, and an open card ends as expired.
+    /// Notification summaries were turned off: what was read so far goes, an open card ends as expired, and a question
+    /// that waits for them is told.
     fn drop_notifications(&mut self, now: f64) -> Vec<Out> {
         if let Some(h) = self.notify_job.take() {
             h.abort();
         }
         let card = self.notify_card.take().filter(|id| self.notify.owns(id));
-        let r = self.notify.replaced(now);
+        let mut r = self.notify.replaced(now);
+        r.extend(self.notify.turned_off(self.busy()));
         let mut outs = self.notify_outs(r);
         outs.extend(card.map(|id| Out::Send(Outgoing::DismissChoice { id })));
         self.notify = Notify::new();
@@ -615,6 +623,10 @@ impl Brains {
         if !Arc::ptr_eq(&new, &old) && new.speak_answers.value != self.voice_on {
             self.voice_on = new.speak_answers.value;
             eprintln!("robind: speak_answers changed");
+            // A lesson has its own mute.
+            if !self.voice_on && !self.teach.active() {
+                outs.push(Out::Send(Outgoing::SpeakStop));
+            }
         }
         if new.ambient_help.value != old.ambient_help.value {
             eprintln!("robind: ambient_help changed");
@@ -654,7 +666,7 @@ impl Brains {
             let last = brain.fault(ai).map_or(AiStatus::Ready, |code| AiStatus::of_error(&code));
             if !installed {
                 AiStatus::NotInstalled
-            } else if self.sign_in.as_ref().is_some_and(|s| s.ai == ai) {
+            } else if self.signing_in(ai) {
                 AiStatus::SigningIn
             } else {
                 check.min(last)
@@ -674,23 +686,28 @@ impl Brains {
 
     /// Asks the AI's own program whether it is signed in, beside the loop: the answer is `Ev::Account`. Returns the
     /// check's number.
-    fn check_account(&mut self, now: f64, ai: Ai) -> u32 {
+    fn check_account(&mut self, now: f64, ai: Ai, limit: Duration) -> u32 {
         let c = self.checked(ai);
         c.n += 1;
         c.at = now;
         let (n, tx) = (c.n, self.ev_tx.clone());
         let (program, env) = sign_in::program(ai);
         tokio::spawn(async move {
-            let _ = tx.send(Ev::Account(ai, n, sign_in::check(ai, program.as_deref(), &env).await));
+            let _ = tx.send(Ev::Account(ai, n, sign_in::check(ai, program.as_deref(), &env, limit).await));
         });
         n
+    }
+
+    /// A sign-in ends with a check of its own, and a newer one would make that answer an old one.
+    fn signing_in(&self, ai: Ai) -> bool {
+        self.sign_in.as_ref().is_some_and(|s| s.ai == ai)
     }
 
     /// The settings window opened: how both AIs are signed in, unless that was asked a moment ago.
     fn check_accounts(&mut self, now: f64) {
         for ai in [Ai::Codex, Ai::Claude] {
-            if now - self.checked(ai).at >= CHECK_AGAIN_MS {
-                self.check_account(now, ai);
+            if now - self.checked(ai).at >= CHECK_AGAIN_MS && !self.signing_in(ai) {
+                self.check_account(now, ai, sign_in::CHECK_LIMIT);
             }
         }
     }
@@ -699,9 +716,10 @@ impl Brains {
     /// time it opens.
     fn check_installed(&mut self, now: f64) {
         for ai in [Ai::Codex, Ai::Claude] {
+            let signing_in = self.signing_in(ai);
             let c = self.checked(ai);
-            if c.state == AiStatus::NotInstalled && now - c.at >= CHECK_AGAIN_MS && sign_in::program(ai).0.is_some() {
-                self.check_account(now, ai);
+            if c.state == AiStatus::NotInstalled && now - c.at >= CHECK_AGAIN_MS && !signing_in && sign_in::program(ai).0.is_some() {
+                self.check_account(now, ai, sign_in::CHECK_LIMIT);
             }
         }
     }
@@ -719,7 +737,9 @@ impl Brains {
         let no_account = |s: AiStatus| matches!(s, AiStatus::SignedOut | AiStatus::ApiKey);
         let brain = Brain::current();
         let outside = was.is_some_and(|s| no_account(s) || brain.fault(ai).is_some_and(|code| code == "codex_auth_split" || no_account(AiStatus::of_error(&code))));
-        if account == Account::SignedIn && (ended.is_some() || outside) {
+        // A sign-in that ended by itself, with no answer to whether it worked: what failed before it says nothing now.
+        let maybe = account == Account::Unknown && ended.as_ref().is_some_and(|s| s.ended.is_some_and(|e| e.0 == End::Finished));
+        if maybe || account == Account::SignedIn && (ended.is_some() || outside) {
             brain.signed_in(ai);
         }
         let Some((s, (end, _))) = ended.and_then(|s| s.ended.map(|e| (s, e))) else { return vec![] };
@@ -746,7 +766,8 @@ impl Brains {
     /// The program of the sign-in ended: now the check decides.
     fn on_sign_in_end(&mut self, now: f64, end: End) {
         let Some(ai) = self.sign_in.as_ref().map(|s| s.ai) else { return };
-        let n = self.check_account(now, ai);
+        let limit = if end == End::Finished { sign_in::CHECK_AFTER_LIMIT } else { sign_in::CHECK_LIMIT };
+        let n = self.check_account(now, ai, limit);
         if let Some(s) = &mut self.sign_in {
             s.ended = Some((end, n));
         }
@@ -803,8 +824,12 @@ impl Brains {
     /// "Forget Jonas" from that list, without the card of the spoken command: the window asked already.
     fn people_forget(&mut self, now: f64, id: i64, name: &str) -> Vec<Out> {
         let mut outs = vec![];
-        let stored = self.stored_names();
-        let code = match self.contacts.as_ref().or(stored.as_ref()).map(|c| history::forget_names(self.history.as_ref(), c, name)) {
+        let mut stored = self.stored_names();
+        let found = self.contacts.as_mut().or(stored.as_mut()).map(|c| match c.damaged() {
+            Some(_) => Err("io"),
+            None => history::forget_names(self.history.as_ref(), c, name),
+        });
+        let code = match found {
             None => Some("off"),
             Some(Err(code)) => Some(code),
             Some(Ok(names)) => {
@@ -860,7 +885,7 @@ impl Brains {
         jobs.sort_by(|a, b| a.started.total_cmp(&b.started));
         let people = match &self.contacts {
             None => People { state: PeopleStatus::Off, count: self.stored_count },
-            Some(c) => People { state: if history::read_forgotten(c.dir()).is_ok() { PeopleStatus::On } else { PeopleStatus::Damaged }, count: c.count() },
+            Some(c) => People { state: if c.loaded() && history::read_forgotten(c.dir()).is_ok() { PeopleStatus::On } else { PeopleStatus::Damaged }, count: c.count() },
         };
         let counts = self.mem.as_ref().and_then(|m| m.counts().ok());
         // What is in effect: after "Robin, quiet" the file says otherwise until the app wrote it, if it can.
@@ -900,8 +925,16 @@ impl Brains {
         .fit(robind::ipc::MAX_FRAME - 64)
     }
 
+    /// Names that could not be read may be readable by now.
+    fn retry_names(&mut self) {
+        if let Some(c) = self.contacts.as_mut().filter(|c| !c.loaded()) {
+            self.names_dirty |= c.ready().is_ok();
+        }
+    }
+
     /// `drawing`: a diagram is being drawn, which its own task does.
     fn send_state(&mut self, now: f64, drawing: bool, reply_to: Option<i64>) -> Out {
+        self.retry_names();
         let state = self.settings_state(now, drawing, reply_to);
         self.watch.sent = Some(State { reply_to: None, ..state.clone() });
         self.watch.next = now + WATCH_MS;
@@ -917,6 +950,7 @@ impl Brains {
         self.connectors.poll_now();
         self.check_installed(now);
         self.look_for_ais(now);
+        self.retry_names();
         let state = self.settings_state(now, drawing, None);
         if self.watch.sent.as_ref() == Some(&state) {
             return None;
@@ -943,9 +977,66 @@ impl Brains {
         }
     }
 
-    /// A busy Robin or another unasked card: `me` must not show its card now.
+    /// A busy Robin, another unasked card, or an answer or ink that is still on screen: `me` must not show its card now.
+    /// A demo's Run card counts the time of the answer itself ([`Guides::hold`]).
     fn held_back(&self, me: Unasked) -> bool {
+        self.taken(me) || (me != Unasked::Guide && !self.screen.free(now_ms()))
+    }
+
+    /// As [`Brains::held_back`], without the answer on screen.
+    fn taken(&self, me: Unasked) -> bool {
         self.busy() || self.cards_up().besides(me)
+    }
+
+    /// Something is on screen, or an answer is on its way there.
+    fn reading(&self, now: f64) -> bool {
+        self.look.busy() || !self.screen.free(now)
+    }
+
+    /// A card that nobody asked for never takes the place of what is on screen: `ev`, which would show one, waits here
+    /// until the screen is free. The loop then sends it again, one at a time, so each comes once.
+    fn when_free(&mut self, now: f64, ev: Ev) -> Option<Ev> {
+        let unasked = match &ev {
+            Ev::News(_) | Ev::AmbientAnswer(_, Ok(_)) => true,
+            Ev::MonitorChecked(id, Ok(_)) => !self.monitor.asked_for(*id),
+            _ => false,
+        };
+        if unasked && self.reading(now) {
+            self.later.push_back(ev);
+            return None;
+        }
+        Some(ev)
+    }
+
+    /// Sends the cards among `outs` once the screen is free, with what is said. The rest is for now.
+    fn news(&self, outs: Vec<Out>) -> Vec<Out> {
+        let (cards, rest): (Vec<Out>, Vec<Out>) = outs.into_iter().partition(|o| matches!(o, Out::Send(Outgoing::Card { .. } | Outgoing::Speak { .. })));
+        let cards: Vec<Outgoing> = cards.into_iter().filter_map(|o| if let Out::Send(m) = o { Some(m) } else { None }).collect();
+        if !cards.is_empty() {
+            let _ = self.ev_tx.send(Ev::News(cards));
+        }
+        rest
+    }
+
+    /// Runs before anything uses the rules: when more apps are ignored than before, what was already read from them goes.
+    /// That is after a new line, when an app of the list is found only now, and when the rules cannot be read any more.
+    fn follow_rules(&mut self, now: f64) -> Vec<Out> {
+        let rules = self.rules.get();
+        // This looks up the apps that the lines mean: "Zoom" is also what came from zoom.us. A file that was read again
+        // needs it whatever line changed.
+        self.hands.set_context(rules.clone(), self.me.get());
+        let ignored = rules.ignored();
+        let more = ignored.more_than(&self.ignored_seen);
+        self.ignored_seen = ignored;
+        if !more {
+            return vec![];
+        }
+        let (card, r) = self.notify.on_rules(now, &rules);
+        let mut outs = self.notify_outs(r);
+        outs.extend(card.map(|id| Out::Send(Outgoing::DismissChoice { id })));
+        let r = self.monitor.on_ignored(&rules);
+        outs.extend(self.monitor_outs(r));
+        outs
     }
 
     /// When `graph.json` changed (a refresh replaced it), reads and parses it on a worker thread: the result comes back
@@ -1071,7 +1162,7 @@ impl Brains {
         let s = (now / 1000.0) as i64;
         notify::Gate {
             busy: self.busy(),
-            card_up: self.cards_up().besides(Unasked::Notify),
+            card_up: self.cards_up().besides(Unasked::Notify) || !self.screen.free(now),
             quiet: proactive::in_quiet_hours(&self.rules.get(), s, proactive::local_offset_secs(s)),
         }
     }
@@ -1145,11 +1236,11 @@ impl Brains {
     }
 
     // Region "dot".
-    /// `screen`: with what is about to be sent.
-    fn dot_screen(&mut self, connected: bool, screen: &jobs::Screen) {
+    /// Use the cards already sent this tick, including updates from jobs.
+    fn dot_screen(&mut self, connected: bool) {
         let now = now_ms();
-        let free = connected && !self.teach.active() && screen.waiting(now).is_none_or(|id| self.dot.owns(id));
-        self.dot.set_screen(free, !self.busy() && !screen.reading(now));
+        let free = connected && !self.teach.active() && self.screen.waiting(now).is_none_or(|id| self.dot.owns(id));
+        self.dot.set_screen(free, !self.busy() && !self.screen.reading(now));
     }
 
     fn dot_outs(&mut self, outs: Vec<DOut>) -> Vec<Out> {
@@ -1865,6 +1956,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let _ = lock.set_len(0);
         let _ = (&lock).write_all(format!("{}\n", std::process::id()).as_bytes());
     }
+    // An earlier robind that was killed could not end its agents: they would go on in a project with nobody to stop them.
+    let left = agents::keep_runs_in(lock_path.with_file_name("runs"));
+    if left > 0 {
+        eprintln!("robind: ended {left} agent run(s) that an earlier robind left behind");
+    }
 
     let mut audit = Audit::open(&audit_path)?;
     let mut engine = Engine::new(AppIndex::scan(default_roots()));
@@ -1893,7 +1989,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Warmed on the first wake word, like Look's.
     let hands_brain = ais.brain(chains.strong.clone());
     let fast = Pool::with_options(ais.brain(chains.hands.clone()), &first_model(&chains.hands), hands::SYSTEM, 1, now_ms(), "low", hands::WARM);
-    let hands = Hands::new(AppIndex::scan(default_roots()));
+    let mut hands = Hands::new(AppIndex::scan(default_roots()));
     hands.apps().read_names_ahead();
     match fast.active() {
         ("codex", m) => eprintln!("robind: hands model codex {m} (strong tier at medium effort)"),
@@ -1916,6 +2012,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // P6: rules.md and me.md, reloaded on change (polled every 2 s). A missing file is empty.
     let rules_live = rules::watch_rules(&rules::default_rules_path());
     let me_live = rules::watch_me(&rules::default_me_path());
+    hands.watch(rules_live.clone());
     let etx = ev_tx.clone();
     let mut background = vec![
         rules_live.spawn_poller(rules::POLL_EVERY, || {}),
@@ -1995,14 +2092,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("robind: removed {swept} stale code map answer file(s)");
     }
     let names_dir = Contacts::default_dir().filter(|_| home_run);
+    // This looks up the apps on the ignore list: `ignored_seen` starts with all of their names.
+    hands.set_context(rules_live.get(), me_live.get());
     let mut b = Brains {
         look, pool, hands, fast, strong: None, strong_model, hands_brain, chains, found, hands_wait: None, question: None, task: None, model_card: None, once: None, drawing: None, hub, tools_asked: false, mem, offers: Offers::new(),
-        rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, front_sent: Default::default(), tool_call: None, ambient_job: None, ambient_check: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![], model_jobs: vec![],
-        notify: Notify::new(), notify_card: None, notify_job: None, notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, agents: Agents::new(home_dir()), ev_tx: ev_tx.clone(),
+        ignored_seen: rules_live.get().ignored(), rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, front_sent: Default::default(), tool_call: None, ambient_job: None, ambient_check: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![], model_jobs: vec![],
+        notify: Notify::started(now_ms()), notify_card: None, notify_job: None, notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, agents: Agents::new(home_dir()), ev_tx: ev_tx.clone(),
         contacts: Contacts::start(applied.remember_people.value, names_dir.clone()), names_dir, stored_count: 0, names_dirty: true, forget_card: None,
         history: History::start(home_run, history::default_dir()), history_job: None,
         agent_runs: Vec::new(),
-        jobs: Jobs::new(Some(jobs::history_path(&home_dir()))), job_runs: Vec::new(), recent: codemap::Recent::default(), speech: Default::default(), screen: Default::default(), next_job: 0,
+        jobs: Jobs::new(Some(jobs::history_path(&home_dir()))), job_runs: Vec::new(), recent: codemap::Recent::default(), speech: Default::default(), screen: Default::default(), later: Default::default(), next_job: 0,
         explain_glance: None, explain_card: None, folders: vec![], eval: eval_mode,
         voice_on: applied.speak_answers.value, settings: settings_live, applied, connectors_rev: connectors.state().rev, connectors,
         codex_check: Checked::default(), claude_check: Checked::default(), sign_in: None, activity, watch: Watch::default(),
@@ -2520,8 +2619,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Out::ForgetContact { name } => {
                     // "Robin, forget Siddarth": a click-only card first (Enter or Esc meant for an app never forgets).
                     // The history graph too (history.rs): resolved like a question, so the card names the entity it means.
-                    let stored = b.stored_names();
-                    match history::forget_ask(b.history.as_ref(), b.contacts.as_ref().or(stored.as_ref()), &name) {
+                    let mut stored = b.stored_names();
+                    let found = match b.contacts.as_mut().or(stored.as_mut()).and_then(Contacts::damaged) {
+                        Some(text) => Err(text),
+                        None => history::forget_ask(b.history.as_ref(), b.contacts.as_ref().or(stored.as_ref()), &name),
+                    };
+                    match found {
                         Ok((name, names, text)) => {
                             let id = format!("cf{}", (now_ms() as u64) % 1_000_000);
                             if let Some((old, ..)) = b.forget_card.replace((id.clone(), name, names)) {
@@ -2647,10 +2750,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("robind: notify {}", if h == notify::Hook::Ask { "ask" } else { "act" });
                     let now = now_ms();
                     let r = match &h {
-                        // Nothing was read: "Nothing needs you" could be false.
-                        notify::Hook::Ask if !b.applied.notification_summaries.value => {
-                            let text = "Notification summaries are off, so I can\u{2019}t tell. Turn them on in Settings, Privacy.".to_string();
-                            vec![NOut::Send(Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: false })]
+                        notify::Hook::Ask if !b.applied.notification_summaries.value => vec![notify::off_card()],
+                        // They were dropped.
+                        notify::Hook::Ask if b.rules.get().unknown => {
+                            vec![notify::unread_card()]
                         }
                         notify::Hook::Ask => {
                             let busy = b.busy();
@@ -2888,8 +2991,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut split = Splitter::default();
-    // The rules last checked for lines Robin cannot follow.
+    // The rules last checked for lines Robin cannot follow, and the settings last checked for a file it cannot read.
     let mut rules_told: std::sync::Weak<rules::Rules> = Default::default();
+    let mut settings_told: std::sync::Weak<settings::Settings> = Default::default();
     let outs = b.set_ambient(now_ms(), b.applied.ambient_help.value);
     flush(outs, &client, &mut audit, &mut b, &dg);
     robind::sign_in::end_on_panic();
@@ -2920,7 +3024,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         if client.is_some() && Brain::current().codex().is_some_and(|c| c.take_auth_split()) {
             let text = "Robin\u{2019}s ChatGPT sign-in is out of sync. Run codex login, then ask again.";
-            flush(vec![Out::Send(robind::ipc::Outgoing::Card { text: text.into(), ttl_ms: 15_000, error: true })], &client, &mut audit, &mut b, &dg);
+            b.news(vec![Out::Send(robind::ipc::Outgoing::Card { text: text.into(), ttl_ms: 15_000, error: true })]);
+        }
+        if client.is_some() && !b.reading(now_ms()) {
+            if let Some(ev) = b.later.pop_front() {
+                let _ = b.ev_tx.send(ev);
+            }
         }
         // A task, question or demo started: the monitor's card goes, so its "Show me" cannot replace that work.
         let busy = b.busy();
@@ -2933,12 +3042,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(o) = b.mem.as_ref().map(|m| b.offers.on_busy(now_ms(), busy, m)).filter(|o| !o.is_empty()) {
             flush(o, &client, &mut audit, &mut b, &dg);
         }
-        // rules.md was loaded or changed and has lines Robin cannot follow: say so once, when nothing else is up.
-        if client.is_some() && !std::ptr::eq(rules_told.as_ptr(), Arc::as_ptr(&b.rules.get())) && !b.held_back(Unasked::Suggestion) {
-            let r = b.rules.get();
-            rules_told = Arc::downgrade(&r);
-            if let Some(text) = r.problem() {
+        // rules.md was loaded or changed and has lines Robin cannot follow, or one of the two files cannot be read: say so
+        // once, on one card, when nothing else is up.
+        let (r, s) = (b.rules.get(), b.settings.get());
+        let news = (!std::ptr::eq(rules_told.as_ptr(), Arc::as_ptr(&r)), !std::ptr::eq(settings_told.as_ptr(), Arc::as_ptr(&s)));
+        if client.is_some() && (news.0 || news.1) && !b.held_back(Unasked::Suggestion) {
+            (rules_told, settings_told) = (Arc::downgrade(&r), Arc::downgrade(&s));
+            let rules = r.problem().filter(|_| news.0);
+            if rules.is_some() && !r.unknown {
                 eprintln!("robind: rules.md unread quiet={} when={}", r.unread.0, r.unread.1);
+            }
+            let settings = (news.1 && b.settings.unread()).then(|| settings::UNREAD.to_string());
+            let text = [settings, rules].into_iter().flatten().collect::<Vec<_>>().join(" ");
+            if !text.is_empty() {
                 flush(vec![Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: false })], &client, &mut audit, &mut b, &dg);
             }
         }
@@ -2958,8 +3074,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         engine.set_tour(b.teach.touring());
         engine.set_jobs(b.jobs.running() > 0);
         b.jobs.set_lesson(b.teach.active());
-        let screen = b.screen.clone();
-        b.dot_screen(client.is_some(), &screen);
+        b.dot_screen(client.is_some());
         engine.set_last_task_end(b.hands.last_ended_at());
         engine.set_front_app(b.front.as_deref());
         // The history graph is reloaded when a refresh replaced it (its mtime, checked at most once a minute).
@@ -2973,7 +3088,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let alone_at = alone_since.map(|t| t + ALONE_EXIT_MS);
         let strong_idle = b.strong.as_ref().and_then(Pool::idle_deadline);
         let offers_at = b.mem.as_ref().and(b.offers.next_deadline());
-        let deadline = [b.watch_deadline(), engine.next_deadline(), split.deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at, offers_at, b.inbox.next_deadline(), b.ambient.next_deadline(), b.monitor.next_deadline(), b.notify.next_deadline(), b.guide.next_deadline(), b.teach.next_deadline(), b.agents.next_deadline(now_ms()), b.jobs.next_deadline(), b.dot.next_deadline(), b.explain_glance.as_ref().map(|g| g.1)]
+        let deadline = [b.watch_deadline(), engine.next_deadline(), split.deadline(), b.look.next_deadline(), b.pool.idle_deadline(), b.hands.next_deadline(), b.fast.idle_deadline(), strong_idle, alone_at, pid_check_at, offers_at, b.inbox.next_deadline(), b.ambient.next_deadline(), b.monitor.next_deadline(), b.notify.next_deadline(), b.guide.next_deadline(), b.teach.next_deadline(), b.agents.next_deadline(now_ms()), b.jobs.next_deadline(), b.dot.next_deadline(), b.screen.frees_at(now_ms()), b.explain_glance.as_ref().map(|g| g.1)]
             .into_iter()
             .flatten()
             .reduce(f64::min);
@@ -3021,48 +3136,46 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let parts = split.tick(now, |t| engine.takes_part(now, t));
                     hear(now, parts, &mut engine, &client, &mut audit, &mut b, &dg);
                 }
-                let mut outs = engine.tick(now_ms());
+                // Each part's cards go out before the next part runs, so a card nobody asked for sees what is on screen by
+                // then, also an answer or an error of this very round.
+                let mut show = |b: &mut Brains, outs: Vec<Out>| flush(outs, &client, &mut audit, b, &dg);
+                let mut outs = b.follow_rules(now);
+                outs.extend(engine.tick(now_ms()));
                 outs.extend(b.look.tick(now_ms()));
                 outs.extend(b.hands.tick(now_ms()));
                 if b.inbox.tick(now_ms()) {
                     eprintln!("robind: dropped subject expired");
                 }
-                if let Some(m) = &b.mem {
-                    let busy = b.held_back(Unasked::Suggestion);
-                    outs.extend(b.offers.tick(now_ms(), &b.rules.get(), m, busy));
-                }
-                outs.extend(b.ambient(now_ms(), |a, g| a.tick(now_ms(), g)));
-                outs.extend(b.monitor(now_ms(), |m, g| m.tick(now_ms(), g)));
-                let g = b.notify_gate(now_ms());
-                let r = b.notify.tick(now_ms(), &g);
-                outs.extend(b.notify_outs(r));
                 let nt = b.hands.next_task_id();
                 let hands_busy = b.hands_busy();
                 outs.extend(b.guide.tick(now_ms(), hands_busy, &nt));
                 let r = b.teach.tick(now_ms());
                 outs.extend(teach_outs(&mut b, r, &dg));
+                show(&mut b, outs);
+                let busy = b.held_back(Unasked::Suggestion);
+                if let Some(outs) = b.mem.as_ref().map(|m| b.offers.tick(now_ms(), &b.rules.get(), m, busy)) {
+                    show(&mut b, outs);
+                }
+                let outs = b.ambient(now_ms(), |a, g| a.tick(now_ms(), g));
+                show(&mut b, outs);
+                let outs = b.monitor(now_ms(), |m, g| m.tick(now_ms(), g));
+                show(&mut b, outs);
+                let g = b.notify_gate(now_ms());
+                let r = b.notify.tick(now_ms(), &g);
+                let outs = b.notify_outs(r);
+                show(&mut b, outs);
                 let g = b.agents_gate(now_ms());
                 let r = b.agents.tick(now_ms(), g);
-                outs.extend(b.agents_outs(r));
+                let outs = b.agents_outs(r);
+                show(&mut b, outs);
                 let busy = b.busy();
-                // With what this round is about to send.
-                let mut screen = b.screen.clone();
-                for o in &outs {
-                    if let Out::Send(m) = o {
-                        screen.sent(now_ms(), m);
-                    }
-                }
-                b.jobs.set_screen_free(screen.free(now_ms()));
+                b.jobs.set_screen_free(b.screen.free(now_ms()));
                 let r = b.jobs.tick(now_ms(), busy);
-                outs.extend(b.jobs_outs(r));
-                for o in &outs {
-                    if let Out::Send(m) = o {
-                        screen.sent(now_ms(), m);
-                    }
-                }
-                b.dot_screen(client.is_some(), &screen);
+                let outs = b.jobs_outs(r);
+                show(&mut b, outs);
+                b.dot_screen(client.is_some());
                 let r = b.dot.tick(now_ms());
-                outs.extend(b.dot_outs(r));
+                let mut outs = b.dot_outs(r);
                 outs.extend(b.watch_tick(now_ms(), dg.active.load(std::sync::atomic::Ordering::SeqCst)));
                 // The front window never answered: ask which project.
                 if b.explain_glance.as_ref().is_some_and(|g| now_ms() + 0.5 >= g.1) {
@@ -3073,7 +3186,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             ev = ev_rx.recv() => {
                 let Some(ev) = ev else { break };
+                let outs = b.follow_rules(now_ms());
+                flush(outs, &client, &mut audit, &mut b, &dg);
+                let Some(ev) = b.when_free(now_ms(), ev) else { continue };
                 match ev {
+                    Ev::News(cards) => flush(cards.into_iter().map(Out::Send).collect(), &client, &mut audit, &mut b, &dg),
                     Ev::Connected { id, tx, reader, writer } => {
                         if let Some(old) = client.take() {
                             eprintln!("robind: connection {} replaced by {id}", old.id);
@@ -3284,8 +3401,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 None => {
                                     if let Some(text) = h.load_failed(client.is_some()) {
-                                        let card = Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: true });
-                                        flush(vec![card], &client, &mut audit, &mut b, &dg);
+                                        let _ = b.ev_tx.send(Ev::News(vec![robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: true }]));
                                     }
                                 }
                             }
@@ -3312,6 +3428,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             Out::Audit(serde_json::json!({"t": now, "kind": "history", "event": "refresh_done", "counts": counts, "ms": (now - t0).round(), "ok": done == history_build::Done::Ok})),
                             Out::Send(robind::ipc::Outgoing::Card { ttl_ms: look::card_ttl(&text), text, error: done == history_build::Done::Failed }),
                         ];
+                        let outs = b.news(outs);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                     Ev::AgentEventLive(e, live) => {
@@ -3332,10 +3449,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         b.agent_runs.retain(|(j, _)| *j != id);
                         let busy = b.busy();
                         let r = b.jobs.finish(now_ms(), &id, res.is_ok(), None, busy);
-                        let mut outs = b.jobs_outs(r);
+                        let outs = b.jobs_outs(r);
+                        // First, as it takes the job's start card down: the result can then show at once.
+                        flush(outs, &client, &mut audit, &mut b, &dg);
                         let g = b.agents_gate(now_ms());
                         let r = b.agents.on_job_done(now_ms(), &id, res, g);
-                        outs.extend(b.agents_outs(r));
+                        let outs = b.agents_outs(r);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                     Ev::AgentNoWindow(pid, cwd) => {
@@ -3375,7 +3494,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         // Nor over the user's own drawing: the tour would take every word said to it.
                         let busy = b.busy() || dg.active.load(std::sync::atomic::Ordering::SeqCst);
                         let r = b.jobs.finish(now_ms(), &id, why.is_none(), why.as_deref(), busy);
-                        let outs = b.jobs_outs(r);
+                        let mut outs = b.jobs_outs(r);
+                        if why.is_some() {
+                            outs = b.news(outs);
+                        }
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                     Ev::NotifyDecided(id, res) => {
@@ -3475,7 +3597,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     let _ = m.record_event(s, "app", &name, &memory::detail_hash(bundle_id.as_deref().unwrap_or("")));
                                     let busy = b.held_back(Unasked::Suggestion);
                                     let trig = Trigger { kind: TriggerKind::AppOpened, name, t: s };
-                                    if opened {
+                                    if opened && busy && !b.taken(Unasked::Suggestion) && !b.offers.showing() {
+                                        b.offers.wait(&trig, m);
+                                    } else if opened {
                                         outs.extend(b.offers.on_trigger(now, &trig, &b.rules.get(), m, busy));
                                     }
                                 }
@@ -3699,7 +3823,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 outs
                             }
                             Incoming::RuleCheck { id, text } => {
-                                let mut r = rules::check(&text, b.hands.apps());
+                                let mut r = b.hands.check_rule(&text);
                                 r.words.iter_mut().chain(&mut r.app).for_each(settings::cut);
                                 vec![Out::Send(Outgoing::RuleChecked { id, words: r.words, app: r.app })]
                             }
@@ -3721,7 +3845,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 // Counts only: the app name, title and text are never logged.
                                 eprintln!("robind: notification (buffered {})", b.notify.len());
                                 let g = b.notify_gate(now);
-                                let r = b.notify.on_note(now, &b.rules.get().name_of(&app, &names), &title, &body, &b.rules.get(), &g);
+                                let rules = b.rules.get();
+                                let app = rules.name_of(&app, &names);
+                                if !rules.unknown && !rules.ignores_app(&app) {
+                                    b.notify.app_names(&app, names);
+                                }
+                                let r = b.notify.on_note(now, &app, &title, &body, &rules, &g);
                                 b.notify_outs(r)
                             }
                             Incoming::ActionResult { id, ok, error, t_done } => {
@@ -3731,8 +3860,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             Incoming::Screen(mut sc) => {
                                 sc.front_app = sc.front_app.map(|a| b.rules.get().name_of(&a, &sc.names));
                                 eprintln!("robind: screen {} image={} elements={} error={}", sc.id, sc.image_b64.as_ref().map_or(0, String::len), sc.elements.len(), sc.error.is_some());
-                                // G2: a conversation on screen is remembered by name only (never an ignored app).
-                                let ignored = sc.front_app.as_deref().is_some_and(|a| b.rules.get().ignores_app(a));
+                                // G2: a conversation on screen is remembered by name only (never an ignored app, and
+                                // nobody while it is unknown which apps those are).
+                                let rules = b.rules.get();
+                                let ignored = rules.unknown || sc.front_app.as_deref().is_some_and(|a| rules.ignores_app(a));
                                 if let (Some(c), Some(seen), false) = (b.contacts.as_mut(), contacts::from_screen(&sc), ignored) {
                                     let n = c.len();
                                     if let Err(e) = c.record(now, &seen) {

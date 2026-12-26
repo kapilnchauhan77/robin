@@ -334,3 +334,31 @@ ts	id	event	commit	hash	note	result
 2026-12-26T07:51:13Z	hands-safety	sync	a804061	65968762cd7a8735	Read Hands.swift and HandsTests.swift. Type and Paste recheck the receiver, stop if focus becomes uncertain and keep the typed count. The Swift suite caught all five scoped edits.	holds
 2026-12-26T07:51:14Z	screen-reading	sync	a804061	8686f0ea37fc81f7	Read AXSnapshot.swift. Keyboard focus distinguishes a busy app, no field and a field with a secure role. A failed role read no longer means an ordinary text field.	holds
 2026-12-26T07:51:14Z	app-contracts	sync	a804061	cf8e9300ac16092e	Read the typed and changed responses in PROTOCOL.md and Hands.swift. Failed key sequences report keys already sent, typing stops when focus is unknown and the earlier wire form remains valid.	holds
+2026-12-26T07:57:14Z	drawing-spare	add	67e6ece	3bfab9093fd1059f	Changing the model preserves the running drawing, retires a spare for the old model and restarts a waiting drawing now. Failure of a spare leaves the current drawing usable without a warning or a retry on every turn.	unchecked
+2026-12-26T08:39:18Z	drawing-spare	run	de4ac82	3bfab9093fd1059f	exit 0, 476.2 s	holds
+2026-12-26T09:12:36Z	bar-logic	add	e4a0b82	5763739965e4511e	Only an eligible picker choice, a complete typed request, or an explicit answer can submit. Cancel and superseded task events cannot commit or rewrite the active request.	unchecked
+2026-12-26T09:18:01Z	bar-logic	amend	e4a0b82	5763739965e4511e	was {"property":"Only an eligible picker choice, a complete typed request, or an explicit answer can submit. Cancel and superseded task events cannot commit or rewrite the active request.","covers":"native/macos/Robin/Sources/BarLogic.swift","command":"./scripts/test-bar.sh","level":"sampled"} evidence: The standalone bar tests exercise BarLogic input, shortcut, history and timing rules. The picker and controller run in the app tests.	unchecked
+2026-12-26T09:18:06Z	line-tasks	add	e4a0b82	2c1074eb8082c713	Only a complete task line may act. A failure or missing follow-up screen ends the batch, screen text is untrusted, and an approved click keeps its button and target.	unchecked
+2026-12-26T09:18:07Z	input-routes	add	e4a0b82	197fde683f175f39	Only a trusted request can choose another destination. A continuation joins the right task during the allowed pause without promoting unnamed words to commands.	unchecked
+2026-12-26T09:18:09Z	bar-and-voice	add	e4a0b82	d9c50f76aa467d80	The controller tracks the current task and shortcut changes, sends a typed request once, and waits for the configured speech pause. Shortcuts that conflict recover without losing the working binding.	unchecked
+2026-12-26T09:25:34Z	drawing-spare	mutate	de4ac82	3bfab9093fd1059f	killed 3 (3 by a timeout), survived 0, invalid 0. 3 planted. Report in verify/mutation/drawing-spare.txt	killed 3 of 3
+2026-12-26T10:02:14Z	bar-logic	run	1baaf3d	5763739965e4511e	exit 0, 5.3 s	holds
+2026-12-26T10:02:21Z	bar-and-voice	run	1baaf3d	d9c50f76aa467d80	exit 1, 27.5 s	broken
+2026-12-26T10:03:24Z	bar-logic	mutate	1baaf3d	5763739965e4511e	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/bar-logic.txt	killed 3 of 3
+2026-12-26T10:20:03Z	bar-and-voice	run	1494642	858019a488c5d879	exit 1, 64.6 s	broken
+2026-12-26T10:25:34Z	drawing-spare	mutate	de4ac82	3bfab9093fd1059f	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/drawing-spare.txt	killed 3 of 3
+2026-12-26T10:31:19Z	line-tasks	run	7adde94	09461166299f16df	exit 0, 34.6 s	holds
+2026-12-26T10:37:40Z	line-tasks	mutate	7adde94	09461166299f16df	killed 10, survived 0, invalid 0. 10 planted. Report in verify/mutation/line-tasks.txt	killed 10 of 10
+2026-12-26T10:37:41Z	input-routes	run	7adde94	3e24f3bb86383b5e	exit 0, 20.6 s	holds
+2026-12-26T10:42:23Z	input-routes	mutate	7adde94	3e24f3bb86383b5e	killed 7, survived 0, invalid 0. 7 planted. Report in verify/mutation/input-routes.txt	killed 7 of 7
+2026-12-26T10:42:24Z	bar-and-voice	run	7adde94	858019a488c5d879	exit 0, 176.3 s	holds
+2026-12-26T10:53:56Z	bar-and-voice	mutate	7adde94	858019a488c5d879	killed 5, survived 0, invalid 0. 5 planted. Report in verify/mutation/bar-and-voice.txt	killed 5 of 5
+2026-12-26T11:11:58Z	drawing-spare	run	f13ee77	ff48df3f77fb2d64	exit 0, 120.9 s	holds
+2026-12-26T11:18:41Z	drawing-spare	mutate	f13ee77	ff48df3f77fb2d64	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/drawing-spare.txt	killed 1 of 1
+2026-12-26T11:19:08Z	drawing-spare	sync	f13ee77	ff48df3f77fb2d64	Checked the merged fallback and unexpected exit paths. The working drawing survives a failed spare. The model-change and recovery tests passed. Restoring per-turn retries after an exit failed the public session-count assertion.	holds
+2026-12-26T11:46:59Z	acts-where-judged	run	7adde94	b8711c27d2eb4433	exit 0, 304.3 s	holds
+2026-12-26T12:08:00Z	acts-where-judged	mutate	7adde94	b8711c27d2eb4433	killed 7, survived 0, invalid 0. 7 planted. Report in verify/mutation/acts-where-judged.txt	killed 7 of 7
+2026-12-26T12:08:34Z	line-tasks	sync	7adde94	09461166299f16df	Inspected line parsing, task stops, source labels and the screen list. A failed stream drains no queued actions and an action already in flight keeps its result. The ten changed-line faults failed the tests.	holds
+2026-12-26T12:08:38Z	input-routes	sync	7adde94	3e24f3bb86383b5e	Read the routing and interruption changes. Room talk, quoted words, typed submissions and corrections stay distinct through the join window. Seven planted route faults failed the tests.	holds
+2026-12-26T12:08:40Z	bar-and-voice	sync	7adde94	858019a488c5d879	Read the typed submission, lost connection and retry paths, shortcut conflict handling and speech pause limits. The tests caught five changed-line faults.	holds
+2026-12-26T12:08:42Z	acts-where-judged	sync	7adde94	b8711c27d2eb4433	Read the target, focus, password, cancellation and partial-read checks. The Swift suite stopped each of seven faults, including stale focus and a late cancellation.	holds

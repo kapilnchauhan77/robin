@@ -1,0 +1,90 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- route::tests engine::tests
+# defect: crates/robind/src/route.rs:373 edit: routes a goal nobody typed or said
+# exit: 101
+# digest: f2f3b7a807bac0be
+FAIL  input-routes. a planted defect made the check fail at crates/robind/src/route.rs:373: edit: routes a goal nobody typed or said (exit 101)
+warning: unused variable: `trust`
+   --> crates/robind/src/route.rs:368:65
+    |
+368 | pub fn decide(goal: &str, front_app: &str, projects: &[String], trust: Trust) -> Routed {
+    |                                                                 ^^^^^ help: if this is intentional, prefix it with an underscore: `_trust`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `RUN_MS_PER_TURN` is never used
+  --> crates/robind/src/hands/lines.rs:32:7
+   |
+32 | const RUN_MS_PER_TURN: f64 = 8000.0;
+   |       ^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `started` is never read
+   --> crates/robind/src/hands/lines.rs:326:5
+    |
+306 | pub(super) struct Run {
+    |                   --- field in this struct
+...
+326 |     started: f64,
+    |     ^^^^^^^
+
+
+running 159 tests
+.....................robind: approval begun before its card dropped utt=2
+robind: approval begun before its card dropped utt=2
+robind: approval begun before its card dropped utt=2
+robind: approval begun before its card dropped utt=2
+..........................................................robind: echo of own speech dropped utt=10
+robind: echo of own speech dropped utt=11
+robind: echo of own speech dropped utt=12
+robind: echo of own speech dropped utt=13
+robind: echo of own speech dropped utt=14
+robind: echo of own speech dropped utt=15
+robind: echo of own speech dropped utt=16
+robind: echo of own speech dropped utt=17
+robind: echo of own speech dropped utt=18
+robind: echo of own speech dropped utt=19
+robind: echo of own speech dropped utt=20
+robind: echo of own speech dropped utt=21
+robind: echo of own speech dropped utt=22
+robind: echo of own speech dropped utt=23
+robind: echo of own speech dropped utt=24
+robind: echo of own speech dropped utt=25
+robind: echo of own speech dropped utt=26
+robind: echo of own speech dropped utt=27
+.robind: echo of own speech dropped utt=28
+robind: echo of own speech dropped utt=29
+robind: echo of own speech dropped utt=30
+robind: echo of own speech dropped utt=31
+robind: echo of own speech dropped utt=32
+robind: echo of own speech dropped utt=33
+robind: echo of own speech dropped utt=34
+robind: echo of own speech dropped utt=35
+.robind: echo of own speech dropped utt=36
+robind: echo of own speech dropped utt=37
+robind: echo of own speech dropped utt=38
+robind: echo of own speech dropped utt=39
+...... 87/159
+.......................robind: echo of own speech dropped utt=6
+..................................... 147/159
+route::tests::nothing_but_the_users_own_words_leaves --- FAILED
+..........sentences cut by a pause: 84 of 96 runs were split, none lost
+.
+failures:
+
+---- route::tests::nothing_but_the_users_own_words_leaves stdout ----
+
+thread 'route::tests::nothing_but_the_users_own_words_leaves' (132760009) panicked at crates/robind/src/route.rs:792:17:
+assertion `left == right` failed: ask my dot to send the report
+  left: Dot { rule: 1 }
+ right: Here
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    route::tests::nothing_but_the_users_own_words_leaves
+
+test result: FAILED. 158 passed; 1 failed; 0 ignored; 0 measured; 1175 filtered out; finished in 0.09s
+
+error: test failed, to rerun pass `-p robind --lib`

@@ -1,0 +1,51 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- lang:: origin:: listing:: hands::lines::
+# defect: crates/robind/src/lang.rs:249 edit: Allow a last line cut off by a failed stream.
+# exit: 101
+# digest: d6d8e36d5d430034
+FAIL  line-tasks. a planted defect made the check fail at crates/robind/src/lang.rs:249: edit: Allow a last line cut off by a failed stream. (exit 101)
+warning: unused variable: `clean`
+   --> crates/robind/src/lang.rs:240:27
+    |
+240 |     pub fn end(&mut self, clean: bool) -> Vec<Line> {
+    |                           ^^^^^ help: if this is intentional, prefix it with an underscore: `_clean`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `RUN_MS_PER_TURN` is never used
+  --> crates/robind/src/hands/lines.rs:32:7
+   |
+32 | const RUN_MS_PER_TURN: f64 = 8000.0;
+   |       ^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `started` is never read
+   --> crates/robind/src/hands/lines.rs:326:5
+    |
+306 | pub(super) struct Run {
+    |                   --- field in this struct
+...
+326 |     started: f64,
+    |     ^^^^^^^
+
+
+running 74 tests
+............................................... 47/74
+lang::tests::g1_a_line_counts_after_its_newline_and_the_last_one_only_when_the_turn_ended_cleanly --- FAILED
+..........................
+failures:
+
+---- lang::tests::g1_a_line_counts_after_its_newline_and_the_last_one_only_when_the_turn_ended_cleanly stdout ----
+
+thread 'lang::tests::g1_a_line_counts_after_its_newline_and_the_last_one_only_when_the_turn_ended_cleanly' (132703468) panicked at crates/robind/src/lang.rs:1205:9:
+the turn broke off: the last line may be cut
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    lang::tests::g1_a_line_counts_after_its_newline_and_the_last_one_only_when_the_turn_ended_cleanly
+
+test result: FAILED. 73 passed; 1 failed; 0 ignored; 0 measured; 1260 filtered out; finished in 0.12s
+
+error: test failed, to rerun pass `-p robind --lib`

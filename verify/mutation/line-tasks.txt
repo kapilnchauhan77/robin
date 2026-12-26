@@ -1,0 +1,25 @@
+$ CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- lang:: origin:: listing:: hands::lines::
+mutate line-tasks
+files crates/robind/src/lang.rs, crates/robind/src/origin.rs, crates/robind/src/listing.rs, crates/robind/src/hands/lines.rs
+planted 10 edits from the list you wrote.
+killed    10. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     10 of 10 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    crates/robind/src/lang.rs:249  edit: Allow a last line cut off by a failed stream.. exit 101
+  killed    crates/robind/src/origin.rs:80  edit: Allow a code copied from the screen without treating it as copied.. exit 101
+  killed    crates/robind/src/listing.rs:90  edit: Expose the value of a password field.. exit 101
+  killed    crates/robind/src/hands/lines.rs:1268  edit: Keep acting when the old app sent no follow-up screen.. exit 101
+  killed    crates/robind/src/hands/lines.rs:1128  edit: Confirm a dialog on the screen from before the action.. exit 101
+  killed    crates/robind/src/hands/lines.rs:1339  edit: Report an action as successful on the second unproven claim.. exit 101
+  killed    crates/robind/src/hands/lines.rs:465  edit: Forget the possible side effect of the cancelled action.. exit 101
+  killed    crates/robind/src/hands/lines.rs:746  edit: Accept an external hostname over cleartext HTTP.. exit 101
+  killed    crates/robind/src/lang.rs:659  edit: Drop the first word from a literal unquoted value.. exit 101
+  killed    crates/robind/src/hands/lines.rs:929  edit: Allow queued clicks after a broken model stream.. exit 101

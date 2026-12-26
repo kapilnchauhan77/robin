@@ -2806,8 +2806,17 @@ impl Hands {
             }
             a => {
                 let snapshot = t.screen.as_ref().and_then(|s| s.snapshot.clone());
-                // Lines mode says what it judged, and the app answers with what it found (`after`).
-                let expect = t.run.is_some().then(|| Box::new(lines::expect_for(t, &p.wire, &p.label)));
+                // An instant action has no model run. Bind it to the window from its own fresh look so the app
+                // checks the destination and keeps the wheel over that window. Older replies lack a process id.
+                let expect = if t.run.is_some() {
+                    Some(Box::new(lines::expect_for(t, &p.wire, &p.label)))
+                } else if t.quick.is_some() && matches!(a, Action::Key { .. } | Action::Scroll { .. }) {
+                    t.screen.as_ref().filter(|s| s.pid.is_some()).map(|s| Box::new(crate::ipc::Expect {
+                        pid: s.pid, window: s.window, ..Default::default()
+                    }))
+                } else {
+                    None
+                };
                 lines::note_sent(t, now, &a, &p.wire);
                 // The app counts `amount` in steps of three lines. A phrase says lines.
                 let mut wire = p.wire;

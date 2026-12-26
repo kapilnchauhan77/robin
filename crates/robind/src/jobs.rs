@@ -14,6 +14,10 @@ use std::path::{Path, PathBuf};
 
 /// Jobs at once.
 pub const MAX_JOBS: usize = 2;
+/// Jobs that wait for a place. One more is refused.
+pub const MAX_WAITING: usize = 4;
+/// A request for the dot that Codex answers may wait this long for a place.
+const QUEUE_WAIT_MS: f64 = 900_000.0;
 /// Finished durations kept per kind and size (the ETA is their median).
 const HISTORY_KEEP: usize = 10;
 /// A late job gets a new ETA, and a card, at most this often (until the daemon's time limit ends it).
@@ -41,6 +45,8 @@ pub enum Kind {
     Docask,
     /// "Tell the robin agent to …": a message to a Claude or Codex session.
     Message,
+    /// Codex changes code in a copy of a project, after a card with the folder and the task was clicked.
+    Write,
 }
 
 impl Kind {
@@ -52,9 +58,10 @@ impl Kind {
             Kind::Docmap => "docmap",
             Kind::Docask => "docask",
             Kind::Message => "message",
+            Kind::Write => "write",
         }
     }
-    /// A kind a model may name for a heavy request. Never `Message`: that job can edit files and needs its Send card.
+    /// A kind a model may name for a heavy request. Never `Message` or `Write`: those jobs can edit files and need their card.
     pub fn parse(s: &str) -> Option<Kind> {
         match s {
             "codemap" => Some(Kind::Codemap),
@@ -71,7 +78,7 @@ impl Kind {
     pub fn read_only(self) -> bool {
         match self {
             Kind::Codemap | Kind::Docmap | Kind::Docask | Kind::Research | Kind::Handoff => true,
-            Kind::Message => false,
+            Kind::Message | Kind::Write => false,
         }
     }
 }
@@ -237,6 +244,7 @@ pub fn default_eta_ms(kind: Kind, files: u32) -> f64 {
         Kind::Codemap => (90_000.0 + 15_000.0 * (files as f64 / 100.0)).min(600_000.0),
         Kind::Research => 180_000.0,
         Kind::Handoff | Kind::Message => 120_000.0,
+        Kind::Write => 600_000.0,
         Kind::Docmap => (60_000.0 + 10_000.0 * (files as f64 / 100.0)).min(300_000.0),
         Kind::Docask => (40_000.0 + 3_000.0 * (files as f64 / 100.0)).min(120_000.0),
     }
@@ -413,6 +421,15 @@ pub struct Jobs {
     for_dot: Vec<ForDot>,
     /// The next job to start is for this one of them.
     claimed: Option<String>,
+    /// Jobs that found both places taken, in the order they came.
+    waiting: Vec<Waiting>,
+}
+
+/// A job that waits for a place: the daemon holds its run, this holds its name.
+struct Waiting {
+    id: String,
+    kind: Kind,
+    label: String,
 }
 
 /// What robind last put on screen, so a job's start card does not replace it: a choice card (in the app a new one
@@ -481,7 +498,7 @@ impl Jobs {
     /// `path`: the history file (None in tests): read now, written after each finished job.
     pub fn new(path: Option<PathBuf>) -> Jobs {
         let history = path.as_deref().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| parse_history(&t)).unwrap_or_default();
-        Jobs { jobs: vec![], history, path, eval: false, voice: true, next: 0, pending: None, answer: None, ready: None, cancel: None, offer: None, lesson: false, screen_free: true, for_dot: vec![], claimed: None }
+        Jobs { jobs: vec![], history, path, eval: false, voice: true, next: 0, pending: None, answer: None, ready: None, cancel: None, offer: None, lesson: false, screen_free: true, for_dot: vec![], claimed: None, waiting: vec![] }
     }
 
     /// An eval run: no jobs, no speech.
@@ -529,6 +546,31 @@ impl Jobs {
     /// Room for one more job.
     pub fn room(&self) -> bool {
         !self.eval && self.jobs.len() < MAX_JOBS
+    }
+
+    /// A job that finds no room may wait for it.
+    pub fn can_wait(&self) -> bool {
+        !self.eval && self.waiting.len() < MAX_WAITING
+    }
+
+    /// Jobs that wait for a place.
+    pub fn waiting(&self) -> usize {
+        self.waiting.len()
+    }
+
+    /// Job `id` found both places taken: it waits, and says so. Its run starts when [`Jobs::next_waiting`] hands it out.
+    pub fn wait(&mut self, now: f64, id: &str, kind: Kind, label: &str) -> Vec<JOut> {
+        let label: String = label.chars().take(60).collect();
+        self.waiting.push(Waiting { id: id.into(), kind, label: label.clone() });
+        vec![
+            JOut::Send(Outgoing::Card { text: format!("Both job places are busy. I\u{2019}ll start {label} when one is free."), ttl_ms: CARD_TTL_MS, error: false }),
+            JOut::Audit(json!({"t": now, "kind": "jobs", "event": "queued", "job": id, "job_kind": kind.as_str(), "waiting": self.waiting.len()})),
+        ]
+    }
+
+    /// The job that has waited longest, when there is room for it. Called after every job ended or was cancelled.
+    pub fn next_waiting(&mut self) -> Option<String> {
+        (self.room() && !self.waiting.is_empty()).then(|| self.waiting.remove(0).id)
     }
 
     pub fn get(&self, id: &str) -> Option<&Job> {
@@ -626,10 +668,12 @@ impl Jobs {
 
     /// Codex answers a request for the user's dot, read only. What becomes of it comes as [`JOut::Dot`].
     pub fn for_dot(&mut self, now: f64, reference: &str, words: &str) -> Vec<JOut> {
-        if !self.room() {
+        if !self.room() && !self.can_wait() {
             return vec![JOut::Dot { reference: reference.into(), end: DotJob::Refused }];
         }
-        self.for_dot.push(ForDot { reference: reference.into(), words: words.into(), until: now + ANSWER_KEEP_MS });
+        // With both places taken its job waits for one, and so does this claim.
+        let wait = if self.room() { ANSWER_KEEP_MS } else { QUEUE_WAIT_MS };
+        self.for_dot.push(ForDot { reference: reference.into(), words: words.into(), until: now + wait });
         vec![JOut::StartHeavy { goal: words.into(), kind: Kind::Research }]
     }
 
@@ -666,7 +710,7 @@ impl Jobs {
             self.save();
         }
         // A cancel card for jobs that all ended has nothing left to cancel.
-        if let Some((cid, _)) = self.cancel.take_if(|(_, ids)| !self.jobs.iter().any(|j| ids.contains(&j.id))) {
+        if let Some((cid, _)) = self.cancel.take_if(|(_, ids)| !self.jobs.iter().any(|j| ids.contains(&j.id)) && !self.waiting.iter().any(|w| ids.contains(&w.id))) {
             out.push(JOut::Send(Outgoing::DismissChoice { id: cid }));
         }
         match (ok, j.then) {
@@ -769,9 +813,10 @@ impl Jobs {
     }
 
     pub fn status_text(&self, now: f64) -> String {
-        if self.jobs.is_empty() {
+        if self.jobs.is_empty() && self.waiting.is_empty() {
             return "No jobs are running.".into();
         }
+        let waiting: Vec<String> = self.waiting.iter().map(|w| format!("\u{2022} {} \u{b7} waiting for a free place", capital(&w.label))).collect();
         let mut lines = vec![if self.jobs.len() == 1 { "Working on one job:".to_string() } else { format!("Working on {} jobs:", self.jobs.len()) }];
         for j in &self.jobs {
             let elapsed = now - j.started;
@@ -779,6 +824,7 @@ impl Jobs {
             let steps = if j.steps > 0 { format!(" \u{b7} {} steps", j.steps) } else { String::new() };
             lines.push(format!("\u{2022} {} \u{b7} {} so far \u{b7} {}{steps}", capital(&j.label), clock(elapsed), left_text(elapsed, left)));
         }
+        lines.extend(waiting);
         lines.join("\n")
     }
 
@@ -798,20 +844,22 @@ impl Jobs {
                 out.push(JOut::Audit(json!({"t": now, "kind": "jobs", "event": "status", "running": self.jobs.len()})));
             }
             Hook::Cancel => {
-                if self.jobs.is_empty() {
+                if self.jobs.is_empty() && self.waiting.is_empty() {
                     out.push(JOut::Send(Outgoing::Card { text: "No job is running.".into(), ttl_ms: 5000, error: false }));
                     return out;
                 }
                 self.next += 1;
                 let cid = format!("jb.c{}", self.next);
-                let ids: Vec<String> = self.jobs.iter().map(|j| j.id.clone()).collect();
+                // The jobs that run, then those that wait: a card has room for 4 buttons.
+                let all: Vec<(String, String)> = self.jobs.iter().map(|j| (j.id.clone(), j.label.clone())).chain(self.waiting.iter().map(|w| (w.id.clone(), w.label.clone()))).take(4).collect();
+                let ids: Vec<String> = all.iter().map(|a| a.0.clone()).collect();
                 // Click only: a key meant for another app never cancels a job.
-                let m = if self.jobs.len() == 1 {
-                    Outgoing::LessonCard { id: cid.clone(), text: format!("Cancel the job: {}?", self.jobs[0].label), yes: "Cancel job".into(), no: "Keep".into(), ttl_ms: ASK_TTL_MS, keys: false, input: false, options: vec![] }
+                let m = if all.len() == 1 {
+                    Outgoing::LessonCard { id: cid.clone(), text: format!("Cancel the job: {}?", all[0].1), yes: "Cancel job".into(), no: "Keep".into(), ttl_ms: ASK_TTL_MS, keys: false, input: false, options: vec![] }
                 } else {
                     // Two labels can start the same: numbered buttons, the full labels in the text.
-                    let options = (1..=self.jobs.len()).map(|n| format!("Job {n}")).collect();
-                    let list: String = self.jobs.iter().enumerate().map(|(i, j)| format!("\nJob {}: {}", i + 1, j.label)).collect();
+                    let options = (1..=all.len()).map(|n| format!("Job {n}")).collect();
+                    let list: String = all.iter().enumerate().map(|(i, j)| format!("\nJob {}: {}", i + 1, j.1)).collect();
                     Outgoing::LessonCard { id: cid.clone(), text: format!("Which job should I cancel?{list}"), yes: String::new(), no: "Keep".into(), ttl_ms: ASK_TTL_MS, keys: false, input: false, options }
                 };
                 if let Some((old, _)) = self.cancel.replace((cid, ids)) {
@@ -892,6 +940,13 @@ impl Jobs {
                 _ => None,
             };
             let Some(pick) = pick else { return out };
+            // One that has not started: it only leaves the line. Nothing ran, so nothing is left to undo.
+            if let Some(w) = self.waiting.iter().position(|w| w.id == pick).map(|i| self.waiting.remove(i)) {
+                out.push(JOut::Kill { id: w.id.clone() });
+                out.push(JOut::Send(Outgoing::Card { text: format!("Cancelled the job: {}.", w.label), ttl_ms: 5000, error: false }));
+                out.push(JOut::Audit(json!({"t": now, "kind": "jobs", "event": State::Cancelled.as_str(), "job": w.id, "job_kind": w.kind.as_str(), "ms": 0, "eta_ms": 0, "ok": false})));
+                return out;
+            }
             let Some(i) = self.jobs.iter().position(|j| j.id == pick) else {
                 out.push(JOut::Send(Outgoing::Card { text: "That job already finished.".into(), ttl_ms: 5000, error: false }));
                 return out;
@@ -947,7 +1002,7 @@ fn parse_history(text: &str) -> Vec<(Kind, u8, f64)> {
     a.iter()
         .filter_map(|v| {
             let k = v["kind"].as_str()?;
-            let k = if k == Kind::Message.as_str() { Kind::Message } else { Kind::parse(k)? };
+            let k = [Kind::Message, Kind::Write].into_iter().find(|m| m.as_str() == k).or_else(|| Kind::parse(k))?;
             let s = v["size"].as_u64().filter(|s| *s <= 3)? as u8;
             let ms = v["ms"].as_f64().filter(|m| m.is_finite() && *m > 0.0 && *m < 86_400_000.0)?;
             Some((k, s, ms))
@@ -1476,6 +1531,84 @@ mod tests {
         for id in ["e", "f"] {
             j.start(40_000.0, id, Kind::Research, "asking Codex", 0, Then::Agents, None);
         }
-        assert_eq!(j.for_dot(40_000.0, "R-3333", "book a table"), [JOut::Dot { reference: "R-3333".into(), end: DotJob::Refused }]);
+        // Both places are taken: it waits for one, for 15 minutes, and is told then if none came free.
+        assert_eq!(j.for_dot(40_000.0, "R-3333", "book a table"), [JOut::StartHeavy { goal: "book a table".into(), kind: Kind::Research }]);
+        assert!(end(&j.tick(40_000.0 + ANSWER_KEEP_MS + 1.0, false)).is_empty(), "still waiting after the time a free place keeps it");
+        assert_eq!(end(&j.tick(40_000.0 + QUEUE_WAIT_MS, false)), [("R-3333".into(), DotJob::Refused)]);
+        // The line is full: now it is refused at once.
+        for n in 0..MAX_WAITING {
+            j.wait(41_000.0, &format!("w{n}"), Kind::Research, "asking Codex");
+        }
+        assert_eq!(j.for_dot(42_000.0, "R-4444", "book a table"), [JOut::Dot { reference: "R-4444".into(), end: DotJob::Refused }]);
+    }
+
+    #[test]
+    fn a_third_job_waits_in_order_and_starts_when_a_place_is_free() {
+        let mut j = Jobs::new(None);
+        j.start(0.0, "a", Kind::Research, "asking ChatGPT", 0, Then::Agents, None);
+        j.start(0.0, "b", Kind::Message, "messaging Codex", 0, Then::Agents, None);
+        assert!(!j.room() && j.can_wait() && j.next_waiting().is_none());
+        let o = j.wait(1.0, "c", Kind::Handoff, "asking Claude about the build");
+        assert_eq!(cards(&o), ["Both job places are busy. I\u{2019}ll start asking Claude about the build when one is free."]);
+        assert!(o.iter().any(|x| matches!(x, JOut::Audit(v) if v["event"] == "queued" && v["job_kind"] == "handoff" && v.get("label").is_none())), "ids and kinds only: {o:?}");
+        j.wait(2.0, "d", Kind::Write, "changing billing in a copy");
+        assert_eq!(j.waiting(), 2);
+        assert!(j.status_text(3.0).contains("Asking Claude about the build \u{b7} waiting for a free place") && j.status_text(3.0).contains("Working on 2 jobs"));
+        // No place yet: nobody starts. One place: the one that waited longest, once.
+        assert_eq!(j.next_waiting(), None);
+        j.finish(10.0, "a", true, None, false);
+        assert_eq!(j.next_waiting().as_deref(), Some("c"));
+        assert_eq!(j.next_waiting(), None, "the place is taken again only when c starts");
+        j.start(11.0, "c", Kind::Handoff, "asking Claude about the build", 0, Then::Agents, None);
+        j.finish(12.0, "b", true, None, false);
+        assert_eq!(j.next_waiting().as_deref(), Some("d"));
+        assert_eq!(j.waiting(), 0);
+        // At most 4 wait.
+        let mut k = Jobs::new(None);
+        for id in ["a", "b"] {
+            k.start(0.0, id, Kind::Research, "asking ChatGPT", 0, Then::Agents, None);
+        }
+        for n in 0..MAX_WAITING {
+            assert!(k.can_wait(), "{n}");
+            k.wait(1.0, &format!("w{n}"), Kind::Research, "asking ChatGPT");
+        }
+        assert!(!k.can_wait());
+    }
+
+    #[test]
+    fn a_waiting_job_is_cancelled_by_the_same_words_and_never_runs() {
+        let mut j = Jobs::new(None);
+        j.start(0.0, "a", Kind::Research, "asking ChatGPT", 0, Then::Agents, None);
+        j.start(0.0, "b", Kind::Research, "asking Codex", 0, Then::Agents, None);
+        j.wait(1.0, "c", Kind::Handoff, "asking Claude");
+        let o = j.on_hook(2.0, &Hook::Cancel);
+        let cid = card_id(&o);
+        let text = o.iter().find_map(|x| if let JOut::Send(Outgoing::LessonCard { text, options, .. }) = x { Some((text.clone(), options.clone())) } else { None }).unwrap();
+        assert!(text.0.contains("Job 3: asking Claude") && text.1.len() == 3, "{text:?}");
+        let o = j.on_choice(3.0, &cid, true, Some(2));
+        assert!(o.iter().any(|x| matches!(x, JOut::Kill { id } if id == "c")) && cards(&o) == ["Cancelled the job: asking Claude."], "{o:?}");
+        assert_eq!(j.waiting(), 0);
+        j.finish(4.0, "a", true, None, false);
+        assert_eq!(j.next_waiting(), None, "it never starts");
+        // Only a waiting job: the words still find it.
+        let mut w = Jobs::new(None);
+        w.wait(0.0, "x", Kind::Write, "changing billing in a copy");
+        assert!(w.status_text(1.0).contains("waiting for a free place"));
+        assert!(!cards(&w.on_hook(1.0, &Hook::Cancel)).iter().any(|c| c == "No job is running."));
+        // An eval run queues nothing.
+        let mut e = Jobs::new(None);
+        e.set_eval(true);
+        assert!(!e.can_wait());
+    }
+
+    #[test]
+    fn a_write_job_is_not_a_models_choice_has_its_own_eta_and_history() {
+        assert_eq!(Kind::parse("write"), None, "a job that edits files needs its card");
+        assert!(!Kind::Write.read_only());
+        let mut j = Jobs::new(None);
+        assert_eq!(j.eta(Kind::Write, 0), 600_000.0);
+        assert_eq!(parse_history(r#"[{"kind":"write","size":0,"ms":7000},{"kind":"nonsense","size":0,"ms":1}]"#), vec![(Kind::Write, 0, 7000.0)]);
+        let o = j.start(0.0, "w1", Kind::Write, "changing billing in a copy", 0, Then::Agents, None);
+        assert_eq!(cards(&o), ["I\u{2019}ve started a job: changing billing in a copy. About 10 min."]);
     }
 }

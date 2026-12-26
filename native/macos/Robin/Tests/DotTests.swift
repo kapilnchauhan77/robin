@@ -6,6 +6,8 @@ import AppKit
 extension Tests {
     static func dotTests() {
         aDraftIsSentOnce()
+        theDotsEmailGoesOnceAndNeverStartsMail()
+        aReplyIsReturnedWithoutWhatItQuotes()
         aLinkOpensOnce()
         noLinkOpensWhen()
         theLinkHoldsTheWholeText()
@@ -186,5 +188,87 @@ extension Tests {
         // Mail was quit and gives the number of a sent draft to a new one.
         composed = Int32(id) - 1
         check(draft() == id && send(id)?.ok == true && sends == 6, "a new draft with an old number goes out")
+    }
+    static func theDotsEmailGoesOnceAndNeverStartsMail() {
+        typealias Answer = Result<NSAppleEventDescriptor, SkillScriptError>
+        var calls: [(handler: String, params: [String])] = []
+        var answer: (String) -> Answer = { _ in .success(NSAppleEventDescriptor(string: "sent")) }
+        var running = true
+        let (mail, was) = (Skills.mail, Skills.mailRunning)
+        defer { Skills.mail = mail; Skills.mailRunning = was }
+        Skills.mailRunning = { running }
+        Skills.mail = { _, handler, params, notAllowed, done in
+            calls.append((handler, params.map { $0.stringValue ?? "" }))
+            done(answer(notAllowed))
+        }
+        func run(_ name: String, _ args: [String: Any]) -> (ok: Bool, error: String?, data: [String: Any]?) {
+            var r: (ok: Bool, error: String?, data: [String: Any]?) = (false, "no answer", nil)
+            Skills.run(name, args) { ok, e, d in r = (ok, e, d as? [String: Any]) }
+            return r
+        }
+        let ask: [String: Any] = ["ref": "R-AB23", "to": "dot@example.com", "from": "me@example.com", "body": "Fix the footer."]
+
+        // A request that is not valid starts nothing.
+        for bad in [["ref": "R-ab23"], ["ref": "R-AB2"], ["ref": "R-AB2O"], ["to": "x"], ["to": "a@b.com, c@d.com"], ["from": "me"], ["body": ""], ["body": "x\u{0}y"]] as [[String: Any]] {
+            let r = run("mail.dot_send", ask.merging(bad) { $1 })
+            check(r.ok == false && r.error == "bad_args", "refused: \(bad)")
+        }
+        check(calls.isEmpty, "no script ran for a bad request: \(calls.count)")
+
+        // Mail is not open: it is not opened for this.
+        running = false
+        for (name, args) in [("mail.dot_send", ask), ("mail.dot_sent", ["ref": "R-AB23", "from": "me@example.com"]),
+                             ("mail.dot_replies", ["from": "dot@example.com", "refs": ["R-AB23"]]), ("mail.accounts", [:])] as [(String, [String: Any])] {
+            check(run(name, args).error == "not_running", "\(name) with Mail closed")
+        }
+        check(calls.isEmpty, "nothing was asked of a Mail that is not open")
+        running = true
+
+        // The click's message goes once, with the reference in the subject.
+        let first = run("mail.dot_send", ask)
+        check(first.ok && calls.count == 1 && calls[0].handler == "dotSend", "sent")
+        check(calls[0].params == ["Robin R-AB23", "Fix the footer.", "dot@example.com", "me@example.com"], "the subject, the words, to, from: \(calls[0].params)")
+        let twice = run("mail.dot_send", ask)
+        check(!twice.ok && twice.error == "already_handed" && calls.count == 1, "the same reference never goes twice")
+
+        // Mail said no before it took the message: the same message may be tried again. Nothing else may.
+        answer = { _ in .success(NSAppleEventDescriptor(string: "no_account")) }
+        var other = ask; other["ref"] = "R-CD45"
+        check(run("mail.dot_send", other).error == "no_account", "the sender is not an account")
+        answer = { .failure(.init(message: $0)) }
+        check(run("mail.dot_send", other).error == "not_allowed", "macOS did not allow it")
+        answer = { _ in .success(NSAppleEventDescriptor(string: "sent")) }
+        check(run("mail.dot_send", other).ok, "and after the user allowed it, it goes")
+        check(calls.filter { $0.handler == "dotSend" }.count == 3, "three scripts: one that went, two that did not")
+
+        // Mail took it and did not answer: nobody knows, so it stays closed to a second try.
+        var silent = ask; silent["ref"] = "R-EF67"
+        answer = { _ in .failure(.init(message: appSilent)) }
+        let r = run("mail.dot_send", silent)
+        check(!r.ok && r.error == appSilent, "no answer is not a refusal")
+        answer = { _ in .success(NSAppleEventDescriptor(string: "sent")) }
+        check(run("mail.dot_send", silent).error == "already_handed", "and it is not sent again")
+
+        // The look in Sent and Outbox only reads.
+        for found in ["outbox", "sent", "none"] {
+            answer = { _ in .success(NSAppleEventDescriptor(string: found)) }
+            check(run("mail.dot_sent", ["ref": "R-EF67", "from": "me@example.com"]).data?["found"] as? String == found, "found \(found)")
+        }
+        check(calls.map(\.handler).allSatisfy { ["dotSend", "dotSent"].contains($0) }, "only the fixed scripts ran: \(Set(calls.map(\.handler)))")
+    }
+
+    static func aReplyIsReturnedWithoutWhatItQuotes() {
+        let rows = [
+            (subject: "Re: Robin R-AB23", body: "Done. The footer is fixed.\n\nOn Mon, 21 Dec 2026 at 10:00, Me wrote:\n> Fix the footer."),
+            (subject: "Newsletter", body: "Nothing about it"),
+            (subject: "Re: something", body: "Thanks for R-CD45, shipped.\n> older"),
+        ]
+        let r = SkillArgs.dotReplies(rows, refs: ["R-AB23", "R-CD45", "R-EF67"])
+        check(r.count == 2, "one reply for each reference that has one: \(r.count)")
+        check(r.first?["ref"] == "R-AB23" && r.first?["text"] == "Done. The footer is fixed.", "the quoted message is cut: \(r.first?["text"] ?? "")")
+        check(r.last?["ref"] == "R-CD45" && r.last?["text"] == "Thanks for R-CD45, shipped.", "a reference in the text counts")
+        let long = SkillArgs.dotReplies([(subject: "Robin R-AB23", body: String(repeating: "x", count: 9000))], refs: ["R-AB23"])
+        check(long.first?["text"]?.count == 4000, "a long reply is cut at 4000")
+        check(SkillArgs.dotRef("R-AB23") == "R-AB23" && SkillArgs.dotRef("R-AB20") == nil && SkillArgs.dotRefs([]) == nil && SkillArgs.dotRefs(["R-AB23", "x"]) == nil, "references")
     }
 }

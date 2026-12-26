@@ -17,6 +17,7 @@ enum Skills {
     /// Declared risk per skill. The daemon needs the user's OK for write, send and delete.
     static let risk: [String: String] = [
         "mail.compose": "write", "mail.send_draft": "send", "mail.unread": "read",
+        "mail.accounts": "read", "mail.dot_send": "send", "mail.dot_sent": "read", "mail.dot_replies": "read",
         "calendar.today": "read", "calendar.create": "write",
         "finder.reveal": "read", "finder.find": "read", "finder.new_folder": "write", "finder.trash": "delete",
         "browser.tabs": "read", "browser.open": "write", "browser.read": "read",
@@ -42,6 +43,10 @@ enum Skills {
         fake(source, handler, params, mailNotAllowed, done)
     }
 
+    /// References of dot emails that went to Mail to be sent. One reference goes once, also when Mail gave no answer.
+    private static var dotHanded: Set<String> = []
+    /// Whether Mail is open. The dot skills never open it. Tests put an answer of their own here.
+    static var mailRunning: () -> Bool = { !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.mail").isEmpty }
     private static let store = EKEventStore()
 
     /// `stop`: what still waits when it is set (a permission prompt, another script, the next file) does not happen.
@@ -55,6 +60,10 @@ enum Skills {
         case "mail.compose": mailCompose(args, stop, finish)
         case "mail.send_draft": mailSendDraft(args, stop, finish)
         case "mail.unread": mailUnread(args, stop, finish)
+        case "mail.accounts": mailAccounts(stop, finish)
+        case "mail.dot_send": dotSend(args, stop, finish)
+        case "mail.dot_sent": dotSent(args, stop, finish)
+        case "mail.dot_replies": dotReplies(args, stop, finish)
         case "calendar.today": calendarToday(args, stop, finish)
         case "calendar.create": calendarCreate(args, stop, finish)
         case "finder.reveal": finderReveal(args, finish)
@@ -191,6 +200,142 @@ enum Skills {
                     }
                 }
                 done(true, nil, out)
+            }
+        }
+    }
+
+    // MARK: Mail for the dot (docs/JOBS.md section 6)
+    //
+    // Only robind asks for these, with `task: "dot"`, and only after the user clicked "Send email" on a card. Errors are
+    // codes: `not_allowed`, `no_account`, `not_running` and `bad_args` all mean that nothing left the Mac. Any other
+    // error, or none, means nobody knows. Mail is never started here, and what a reply says is only returned.
+
+    private static func dotMailReady(_ done: @escaping SkillDone) -> Bool {
+        guard mailRunning() else { done(false, "not_running", nil); return false }
+        return true
+    }
+
+    private static func mailAccounts(_ stop: ActStop, _ done: @escaping SkillDone) {
+        guard dotMailReady(done) else { return }
+        let src = """
+        on accounts()
+            set out to {}
+            tell application "Mail"
+                with timeout of 25 seconds
+                    repeat with a in accounts
+                        repeat with e in (email addresses of a)
+                            set end of out to (e as text)
+                        end repeat
+                    end repeat
+                end timeout
+            end tell
+            return out
+        end accounts
+        """
+        runMail(src, "accounts", [], stop) { r in
+            switch r {
+            case .failure(let e): done(false, e.message == mailNotAllowed ? "not_allowed" : e.message, nil)
+            case .success(let d):
+                var out: [String] = []
+                if d.numberOfItems > 0 { for i in 1...d.numberOfItems { if let a = d.atIndex(i)?.stringValue, SkillArgs.isEmail(a) { out.append(a) } } }
+                done(true, nil, ["accounts": out])
+            }
+        }
+    }
+
+    private static func dotSend(_ args: [String: Any], _ stop: ActStop, _ done: @escaping SkillDone) {
+        guard let ref = SkillArgs.dotRef(args["ref"]), let to = SkillArgs.string(args["to"], max: 254), SkillArgs.isEmail(to),
+              let from = SkillArgs.string(args["from"], max: 254), SkillArgs.isEmail(from),
+              let body = SkillArgs.string(args["body"], max: 20_000, multiline: true) else { return done(false, "bad_args", nil) }
+        guard dotMailReady(done) else { return }
+        guard !dotHanded.contains(ref) else { return done(false, "already_handed", nil) }
+        dotHanded.insert(ref)
+        let src = """
+        on dotSend(subj, bodyText, toAddr, fromAddr)
+            tell application "Mail"
+                with timeout of 25 seconds
+                    set known to false
+                    repeat with a in accounts
+                        if (email addresses of a) contains fromAddr then set known to true
+                    end repeat
+                    if not known then return "no_account"
+                    set m to make new outgoing message with properties {visible:false, subject:subj, content:bodyText, sender:fromAddr}
+                    tell m to make new to recipient at end of to recipients with properties {address:toAddr}
+                    send m
+                end timeout
+            end tell
+            return "sent"
+        end dotSend
+        """
+        let params = ["Robin \(ref)", body, to, from].map { NSAppleEventDescriptor(string: $0) }
+        runMail(src, "dotSend", params, stop) { r in
+            switch r {
+            case .failure(let e):
+                // macOS did not let Robin near Mail: nothing was sent.
+                if e.message == mailNotAllowed { dotHanded.remove(ref); return done(false, "not_allowed", nil) }
+                done(false, e.message, nil)
+            case .success(let d):
+                if d.stringValue == "no_account" { dotHanded.remove(ref); return done(false, "no_account", nil) }
+                done(true, nil, ["sent": true])
+            }
+        }
+    }
+
+    private static func dotSent(_ args: [String: Any], _ stop: ActStop, _ done: @escaping SkillDone) {
+        guard let ref = SkillArgs.dotRef(args["ref"]), let from = SkillArgs.string(args["from"], max: 254), SkillArgs.isEmail(from) else { return done(false, "bad_args", nil) }
+        guard dotMailReady(done) else { return }
+        let src = """
+        on dotSent(subj)
+            tell application "Mail"
+                with timeout of 25 seconds
+                    if (count of (messages of outbox whose subject is subj)) > 0 then return "outbox"
+                    if (count of (messages of sent mailbox whose subject is subj)) > 0 then return "sent"
+                end timeout
+            end tell
+            return "none"
+        end dotSent
+        """
+        runMail(src, "dotSent", [NSAppleEventDescriptor(string: "Robin \(ref)")], stop) { r in
+            switch r {
+            case .failure(let e): done(false, e.message == mailNotAllowed ? "not_allowed" : e.message, nil)
+            case .success(let d): done(true, nil, ["found": d.stringValue == "outbox" ? "outbox" : d.stringValue == "sent" ? "sent" : "none"])
+            }
+        }
+    }
+
+    private static func dotReplies(_ args: [String: Any], _ stop: ActStop, _ done: @escaping SkillDone) {
+        guard let from = SkillArgs.string(args["from"], max: 254), SkillArgs.isEmail(from), let refs = SkillArgs.dotRefs(args["refs"]) else { return done(false, "bad_args", nil) }
+        guard dotMailReady(done) else { return }
+        // The newest 30 messages from that address. Nothing is marked as read or moved.
+        let src = """
+        on dotReplies(fromAddr)
+            set out to {}
+            tell application "Mail"
+                with timeout of 25 seconds
+                    set msgs to (messages of inbox whose sender contains fromAddr)
+                    set n to count of msgs
+                    if n > 30 then set n to 30
+                    repeat with i from 1 to n
+                        set m to item i of msgs
+                        set end of out to {subject of m, content of m}
+                    end repeat
+                end timeout
+            end tell
+            return out
+        end dotReplies
+        """
+        runMail(src, "dotReplies", [NSAppleEventDescriptor(string: from)], stop) { r in
+            switch r {
+            case .failure(let e): done(false, e.message == mailNotAllowed ? "not_allowed" : e.message, nil)
+            case .success(let d):
+                var rows: [(subject: String, body: String)] = []
+                if d.numberOfItems > 0 {
+                    for i in 1...d.numberOfItems {
+                        guard let row = d.atIndex(i), row.numberOfItems >= 2 else { continue }
+                        rows.append((row.atIndex(1)?.stringValue ?? "", row.atIndex(2)?.stringValue ?? ""))
+                    }
+                }
+                done(true, nil, ["replies": SkillArgs.dotReplies(rows, refs: refs)])
             }
         }
     }
@@ -380,6 +525,39 @@ enum SkillArgs {
     static func httpsURL(_ v: Any?) -> String? {
         guard let s = string(v, max: 2000), let u = URL(string: s), u.scheme == "https", let h = u.host, !h.isEmpty else { return nil }
         return u.absoluteString
+    }
+
+    private static let refLetters = Set("23456789ABCDEFGHJKLMNPQRSTUVWXYZ")
+
+    /// `R-` and four letters or digits: the reference robind gives a request to the dot.
+    static func dotRef(_ v: Any?) -> String? {
+        guard let s = v as? String, s.count == 6, s.hasPrefix("R-"), s.dropFirst(2).allSatisfy({ refLetters.contains($0) }) else { return nil }
+        return s
+    }
+
+    /// One to four references.
+    static func dotRefs(_ v: Any?) -> [String]? {
+        guard let a = v as? [Any], (1...4).contains(a.count) else { return nil }
+        let r = a.compactMap(dotRef)
+        return r.count == a.count ? r : nil
+    }
+
+    /// The replies that carry one of `refs` in the subject or in the first 6000 characters, newest first, one for each
+    /// reference. The text is what the dot wrote, without the message it quotes, up to 4000 characters.
+    static func dotReplies(_ rows: [(subject: String, body: String)], refs: [String]) -> [[String: String]] {
+        var out: [[String: String]] = []
+        for ref in refs {
+            guard let row = rows.first(where: { $0.subject.contains(ref) || $0.body.prefix(6000).contains(ref) }) else { continue }
+            var kept: [Substring] = []
+            for line in row.body.split(separator: "\n", omittingEmptySubsequences: false) {
+                let t = line.trimmingCharacters(in: .whitespaces)
+                if t.hasPrefix(">") || (t.hasPrefix("On ") && t.hasSuffix("wrote:")) { break }
+                kept.append(line)
+            }
+            let text = String(kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines).prefix(4000))
+            if !text.isEmpty { out.append(["ref": ref, "text": text]) }
+        }
+        return out
     }
 
     /// 0 to 20 plain addresses. No names, lists, quotes or angle brackets.

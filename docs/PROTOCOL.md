@@ -185,7 +185,7 @@ Daemon to app:
 
 `choice_card` gains `click_only` (bool, sent only when true): neither Return nor a spoken yes answers it. Esc still says no. `ink` gains `add` (bool, sent only when true): keep the marks that are up. `settings_set.value` can be any JSON value.
 
-`act` with `task: "dot"` runs the skills `mail.accounts`, `mail.dot_send {ref,to,from,body}` and `mail.dot_replies {from,refs}`. The model that plans a task is never told of them.
+`act` with `task: "dot"` runs the skills `mail.accounts`, `mail.dot_send {ref,to,from,body}`, `mail.dot_sent {ref,from}` (answer `data.found`: `sent`, `outbox` or `none`) and `mail.dot_replies {from,refs}` (answer `data.replies`: `[{ref,text}]`). The model that plans a task is never told of them. They are sent only after the user clicked Send email. In `act_result` for them `error` is one of `not_allowed`, `no_account`, `not_running`, `bad_args` (nothing left the Mac) or anything else (not known). The app never starts Mail for them, and sends one `ref` once.
 
 `task_state`, every field always present:
 

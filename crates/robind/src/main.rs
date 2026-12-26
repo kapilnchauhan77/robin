@@ -331,6 +331,8 @@ struct Brains {
     agents: Agents,
     /// Agent runs in flight by job id, aborted when cancelled and at shutdown (which kills each run's process group).
     agent_runs: Vec<(String, tokio::task::AbortHandle)>,
+    /// Runs of jobs that wait for a place (jobs.rs holds their names): they start in the order they came.
+    job_wait: Vec<agents::Job>,
     /// Background jobs (docs/JOBS.md), their code map runs, and the maps just made (for the tours that wait on them).
     jobs: Jobs,
     job_runs: Vec<(String, tokio::task::AbortHandle)>,
@@ -634,6 +636,7 @@ impl Brains {
         }
         // Region "dot".
         self.dot.set_settings(new.dot_channel.value, new.dot_confirmed.value.as_deref());
+        self.dot.set_mail(new.dot_address.value.as_deref(), new.dot_from.value.as_deref());
         outs
     }
 
@@ -1092,6 +1095,11 @@ impl Brains {
                 JOut::Audit(v) => res.push(Out::Audit(v)),
                 JOut::Kill { id } => {
                     eprintln!("robind: jobs kill {id}");
+                    // A job that never started: its run is dropped, and nothing was written.
+                    if let Some(i) = self.job_wait.iter().position(|j| j.id == id) {
+                        self.job_wait.remove(i);
+                        self.agents.cancelled(now_ms(), &id);
+                    }
                     if let Some(i) = self.job_runs.iter().position(|(j, _)| *j == id) {
                         self.job_runs.remove(i).1.abort();
                     }
@@ -1148,6 +1156,7 @@ impl Brains {
     /// `screen`: with what is about to be sent.
     fn dot_screen(&mut self, connected: bool, screen: &jobs::Screen) {
         let now = now_ms();
+        self.dot.set_connected(connected);
         let free = connected && !self.teach.active() && screen.waiting(now).is_none_or(|id| self.dot.owns(id));
         self.dot.set_screen(free, !self.busy() && !screen.reading(now));
     }
@@ -1351,7 +1360,7 @@ impl Brains {
         let prompt = doc.as_deref().map_or_else(codemap::prompt, codemap::doc_prompt);
         let job = agents::Job {
             id: id.clone(), agent: agents::Agent::Codex, args: codemap::codex_args(&raw, prompt), stdin: None, cwd: root.clone(), mkdir: false, answer_file: raw.clone(),
-            robin_codex_home: true, claude_json: false, timeout_ms: CODEMAP_TIMEOUT_MS, track: None,
+            robin_codex_home: true, claude_json: false, timeout_ms: CODEMAP_TIMEOUT_MS, track: None, copy_of: None,
         };
         let tx = self.ev_tx.clone();
         let jid = id.clone();
@@ -1435,7 +1444,8 @@ impl Brains {
             card_up: self.cards_up().besides(Unasked::Agents),
             quiet: proactive::in_quiet_hours(&self.rules.get(), s, proactive::local_offset_secs(s)),
             screen_free: self.screen.free(now),
-            jobs_full: self.jobs.running() >= jobs::MAX_JOBS,
+            // A job that finds both places taken waits: only a full line refuses.
+            jobs_full: self.jobs.running() >= jobs::MAX_JOBS && !self.jobs.can_wait(),
         }
     }
 
@@ -1466,30 +1476,16 @@ impl Brains {
                         let _ = tx.send(Ev::AgentsScanned(id, sessions, project));
                     });
                 }
-                GOut::Run(job) => {
-                    eprintln!("robind: agents run {} {}", job.id, job.agent.as_str());
-                    // A hand-off or a message is a job (docs/JOBS.md): its card, ETA and status come from jobs.rs.
-                    if let Some((kind, label)) = &job.track {
-                        self.jobs.set_screen_free(!self.busy() && self.screen.free(now_ms()));
-                        self.jobs.claim(job.stdin.as_deref().filter(|_| *kind == jobs::Kind::Research));
-                        let r = self.jobs.start(now_ms(), &job.id, *kind, label, 0, jobs::Then::Agents, None);
-                        res.extend(self.jobs_outs(r));
-                        // jobs.rs refused it (no room): it never runs.
-                        if self.jobs.get(&job.id).is_none() {
-                            eprintln!("robind: agents run {} refused", job.id);
-                            self.agents.cancelled(now_ms(), &job.id);
-                            continue;
-                        }
-                    }
+                GOut::Run(job) => res.extend(self.run_agent(job)),
+                GOut::FindProject { id, name } => {
                     let tx = self.ev_tx.clone();
-                    self.agent_runs.retain(|(_, h)| !h.is_finished());
-                    let id = job.id.clone();
-                    let h = tokio::task::spawn_local(async move {
-                        let id = job.id.clone();
-                        let r = run_agent_job(job).await;
-                        let _ = tx.send(Ev::AgentJobDone(id, r));
+                    tokio::task::spawn_blocking(move || {
+                        let home = home_dir();
+                        let folders = project_folders(&home);
+                        let project = agents::exact_project(&name, &folders, &home).map(|path| agents::Project { path, new: false });
+                        eprintln!("robind: agents project found={}", project.is_some());
+                        let _ = tx.send(Ev::AgentsScanned(id, vec![], project));
                     });
-                    self.agent_runs.push((id, h.abort_handle()));
                 }
                 GOut::OpenSession { session, cwd } => {
                     let tx = self.ev_tx.clone();
@@ -1517,6 +1513,62 @@ impl Brains {
                     }
                 }
             }
+        }
+        res
+    }
+
+    /// Starts an agent run, or lets it wait for a place when both are taken. A hand-off or a message is a job
+    /// (docs/JOBS.md): its card, ETA and status come from jobs.rs.
+    fn run_agent(&mut self, job: agents::Job) -> Vec<Out> {
+        let mut res = vec![];
+        eprintln!("robind: agents run {} {}", job.id, job.agent.as_str());
+        if let Some((kind, label)) = &job.track {
+            self.jobs.set_screen_free(!self.busy() && self.screen.free(now_ms()));
+            if !self.jobs.room() && self.jobs.can_wait() {
+                eprintln!("robind: agents run {} waits", job.id);
+                let r = self.jobs.wait(now_ms(), &job.id, *kind, label);
+                res.extend(self.jobs_outs(r));
+                self.job_wait.push(job);
+                return res;
+            }
+            self.jobs.claim(job.stdin.as_deref().filter(|_| *kind == jobs::Kind::Research));
+            let r = self.jobs.start(now_ms(), &job.id, *kind, label, 0, jobs::Then::Agents, None);
+            res.extend(self.jobs_outs(r));
+            // jobs.rs refused it (no room and no line): it never runs.
+            if self.jobs.get(&job.id).is_none() {
+                eprintln!("robind: agents run {} refused", job.id);
+                self.agents.cancelled(now_ms(), &job.id);
+                return res;
+            }
+        }
+        let tx = self.ev_tx.clone();
+        self.agent_runs.retain(|(_, h)| !h.is_finished());
+        let id = job.id.clone();
+        let h = tokio::task::spawn_local(async move {
+            let id = job.id.clone();
+            let (steps_tx, sid) = (tx.clone(), id.clone());
+            let mut told = 0;
+            // `--json` events are the steps of the job. Nothing of them is kept.
+            let r = run_agent_job_counting(job, move |n| {
+                if n >= told + 5 {
+                    told = n;
+                    let _ = steps_tx.send(Ev::JobSteps(sid.clone(), n));
+                }
+            })
+            .await;
+            let _ = tx.send(Ev::AgentJobDone(id, r));
+        });
+        self.agent_runs.push((id, h.abort_handle()));
+        res
+    }
+
+    /// A place came free: the job that waited longest starts, after the same checks as any other.
+    fn start_waiting(&mut self) -> Vec<Out> {
+        let mut res = vec![];
+        while let Some(id) = self.jobs.next_waiting() {
+            let Some(i) = self.job_wait.iter().position(|j| j.id == id) else { continue };
+            let job = self.job_wait.remove(i);
+            res.extend(self.run_agent(job));
         }
         res
     }
@@ -2001,7 +2053,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         notify: Notify::new(), notify_card: None, notify_job: None, notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, agents: Agents::new(home_dir()), ev_tx: ev_tx.clone(),
         contacts: Contacts::start(applied.remember_people.value, names_dir.clone()), names_dir, stored_count: 0, names_dirty: true, forget_card: None,
         history: History::start(home_run, history::default_dir()), history_job: None,
-        agent_runs: Vec::new(),
+        agent_runs: Vec::new(), job_wait: Vec::new(),
         jobs: Jobs::new(Some(jobs::history_path(&home_dir()))), job_runs: Vec::new(), recent: codemap::Recent::default(), speech: Default::default(), screen: Default::default(), next_job: 0,
         explain_glance: None, explain_card: None, folders: vec![], eval: eval_mode,
         voice_on: applied.speak_answers.value, settings: settings_live, applied, connectors_rev: connectors.state().rev, connectors,
@@ -2011,7 +2063,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     b.count_stored();
     b.dot.set_eval(eval_mode);
+    if home_run {
+        b.agents.restore(now_ms());
+    }
     b.dot.set_settings(b.applied.dot_channel.value, b.applied.dot_confirmed.value.as_deref());
+    b.dot.set_mail(b.applied.dot_address.value.as_deref(), b.applied.dot_from.value.as_deref());
     eprintln!("robind: contacts {}", b.contacts.as_ref().map_or(0, Contacts::len));
     eprintln!("robind: history {}", b.history.as_ref().map_or(0, History::len));
     // An eval drives the desktop alone: no demo Run card, no guide over the socket.
@@ -2667,6 +2723,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         agents::Hook::Ask { .. } => "ask",
                         agents::Hook::DocAsk { .. } => "doc question",
                         agents::Hook::Reply(_) => "reply",
+                        agents::Hook::Code { .. } => "code",
                     });
                     if let agents::Hook::Ask { question, .. } = &h {
                         let hc = b.history_context(question, &mut queue);
@@ -3336,6 +3393,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let g = b.agents_gate(now_ms());
                         let r = b.agents.on_job_done(now_ms(), &id, res, g);
                         outs.extend(b.agents_outs(r));
+                        outs.extend(b.start_waiting());
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                     Ev::AgentNoWindow(pid, cwd) => {
@@ -3375,7 +3433,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         // Nor over the user's own drawing: the tour would take every word said to it.
                         let busy = b.busy() || dg.active.load(std::sync::atomic::Ordering::SeqCst);
                         let r = b.jobs.finish(now_ms(), &id, why.is_none(), why.as_deref(), busy);
-                        let outs = b.jobs_outs(r);
+                        let mut outs = b.jobs_outs(r);
+                        outs.extend(b.start_waiting());
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                     Ev::NotifyDecided(id, res) => {
@@ -3512,8 +3571,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 match act_owner(&id) {
                                     // Region "hands".
                                     Some(ActOwner::Hands) => b.hands.on_act_result(now, &id, ok, error.as_deref(), data.as_ref()),
-                                    // Region "dot".
-                                    Some(ActOwner::Dot) => vec![],
+                                    // Region "dot": what Mail did for an email to the dot, or found. Never logged.
+                                    Some(ActOwner::Dot) => {
+                                        let body = serde_json::json!({"error": error, "data": data});
+                                        let r = b.dot.on_act_result(now, &id, ok, &body);
+                                        b.dot_outs(r)
+                                    }
                                     None => vec![],
                                 }
                             }

@@ -46,6 +46,16 @@ const REQUEST_BACK: usize = 2000;
 const ANSWER_BACK: usize = 8000;
 /// An agent run Robin starts is stopped after this.
 pub const JOB_TIMEOUT_MS: f64 = 600_000.0;
+/// A job that changes code in a copy may take longer.
+pub const WRITE_TIMEOUT_MS: f64 = 1_800_000.0;
+/// The task on a write job's card is shown whole, so it is at most this long. A longer one is refused.
+const CODE_TASK_MAX: usize = 600;
+/// The same project and task again within this is the same request.
+const CODE_SAME_MS: f64 = 120_000.0;
+/// A message for a busy Codex session: how often its session is looked at, and how long it waits at most.
+const HELD_POLL_MS: f64 = 5000.0;
+const HELD_MAX_MS: f64 = 3_600_000.0;
+const HELD_MAX: usize = 4;
 pub const SUMMARY_MAX: usize = 400;
 /// Claude transcripts opened for their folder per listing, newest first.
 pub const MAX_STAT: usize = 200;
@@ -207,6 +217,9 @@ pub enum Hook {
     DocAsk { doc: String, question: String },
     /// What the user said to the question a hand-off's answer ended with (`Agents::open_question`).
     Reply(String),
+    /// Change code in a known project: `project` as the router resolved it (a folder's name), `task` the user's words.
+    /// It asks first, with the folder and the task, and works in a copy.
+    Code { project: String, task: String },
 }
 
 /// Words a document's name ends with when the user asks about it.
@@ -667,6 +680,24 @@ pub struct Job {
     pub timeout_ms: f64,
     /// The run is a job (jobs.rs): its kind and the label its cards show. None for one jobs.rs tracks itself (a map).
     pub track: Option<(crate::jobs::Kind, String)>,
+    /// The run works in a copy of this project, made first (never in the project itself).
+    pub copy_of: Option<CopyOf>,
+}
+
+/// The project a write job copies, and the branch the copy works on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CopyOf {
+    pub source: PathBuf,
+    pub branch: String,
+}
+
+/// What a write job changed in its copy: `files` as `M path`, `A path`, `D path`, at most 8, and how many in all.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Changes {
+    pub branch: String,
+    pub files: Vec<String>,
+    pub total: usize,
+    pub copy: PathBuf,
 }
 
 /// What a finished run gave back. `denied`: tool uses refused because they needed the user's OK.
@@ -675,6 +706,8 @@ pub struct Done {
     pub text: String,
     pub file: Option<PathBuf>,
     pub denied: usize,
+    /// A write job: what it changed in its copy. None when that could not be listed safely.
+    pub changes: Option<Changes>,
 }
 
 /// The app's answer to one of our cards (`choice`).
@@ -695,6 +728,9 @@ pub enum GOut {
     /// List the sessions (and, with a question, look for its project) off the loop, then call `on_scanned` with
     /// this id. A listing for an older request is dropped.
     Scan { id: u64, question: Option<String> },
+    /// The one project folder with exactly this name (a git repository under the project roots), off the loop: answered
+    /// by `on_scanned` with `Some` for one folder and `None` for none or several.
+    FindProject { id: u64, name: String },
     Run(Job),
     /// The lines of a document an answer rests on (`root` ~/Robin/docs): the code panel shows them while a tour runs.
     DocLines { root: PathBuf, file: String, start: u32, end: u32 },
@@ -710,7 +746,10 @@ enum Shown {
     /// `t`: when the event arrived, so a card that keeps coming back still expires after `HOLD_MAX_MS`.
     Event { ev: Event, live: bool, t: f64 },
     Summary,
-    Confirm { s: Session, msg: String, fork: bool },
+    /// `held`: the Codex session is working, so a yes keeps the message until it has finished.
+    Confirm { s: Session, msg: String, fork: bool, held: bool },
+    /// May Codex change this project, in a copy? The folder and the whole task are on the card.
+    CodeAsk { project: PathBuf, task: String },
     Pick { cands: Vec<Session>, msg: String },
     /// `options` index 2 and 3: the same agents in a new folder.
     /// `research`: no agent was named ("research …", a task Hands gave up on).
@@ -756,6 +795,21 @@ struct Running {
     request: Option<(String, bool)>,
     /// The question this run got a reply to: it opens again when the run gives no answer.
     replied: Option<Ask>,
+    /// A write job: the project it copies and the folder of the copy.
+    write: Option<(PathBuf, PathBuf)>,
+    /// The message to a busy session that this run delivers: its reference in the outbox.
+    held: Option<String>,
+}
+
+/// A message for a Codex session that is working: kept in `~/Robin/outbox/M-XXXX.json` until the session has finished,
+/// then sent once. `sending` is on disk before it goes, so a restart never sends it again.
+#[derive(Debug, Clone, PartialEq)]
+struct Held {
+    reference: String,
+    session: Session,
+    msg: String,
+    t: f64,
+    sending: bool,
 }
 
 /// The project a question goes to.
@@ -792,6 +846,15 @@ pub struct Agents {
     /// Facts from the user's history graph about names in the question (history.rs): set by the daemon just before
     /// `on_hook`/`offer`, which take them with that request (`want`, then the card). Never used by a later request.
     history: Option<String>,
+    /// A write job asked for: its scan, the project's name and the task.
+    code_want: Option<(u64, String, String)>,
+    /// Write jobs started lately (project and task, hashed): the same request again is not started again.
+    recent_code: Vec<(String, f64)>,
+    held: Vec<Held>,
+    held_scan: Option<u64>,
+    held_at: f64,
+    /// Things a restart found out about the outbox, said once when the screen is free.
+    notes: Vec<String>,
 }
 
 fn audit(now: f64, event: &str, extra: Value) -> GOut {
@@ -839,7 +902,7 @@ fn both_ends(s: &str, max: usize) -> String {
 
 /// The question an answer ends with ("Do you mean sent today, or on hold today?"): the last sentence with a question
 /// mark, when at most 200 characters follow it.
-fn ends_asking(text: &str) -> Option<String> {
+pub(crate) fn ends_asking(text: &str) -> Option<String> {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mark = |c: char| matches!(c, '*' | '_' | '`' | '"' | '\u{201d}' | '\u{2019}' | ')');
     let end = flat.char_indices().rev().filter(|(_, c)| *c == '?').map(|(i, _)| i + 1).find(|&i| flat[i..].trim_start_matches(mark).chars().next().is_none_or(|c| c == ' '))?;
@@ -858,7 +921,7 @@ fn ttl_ms(shown: &Shown) -> u64 {
         Shown::Event { ev, .. } if ev.kind == EventKind::NeedsInput => EVENT_TTL_MS,
         Shown::Event { .. } | Shown::Summary => DONE_TTL_MS,
         Shown::Result { .. } => RESULT_TTL_MS,
-        Shown::Confirm { .. } | Shown::Pick { .. } | Shown::Handoff { .. } | Shown::DocPick { .. } => ASK_TTL_MS,
+        Shown::Confirm { .. } | Shown::Pick { .. } | Shown::Handoff { .. } | Shown::DocPick { .. } | Shown::CodeAsk { .. } => ASK_TTL_MS,
     }
 }
 
@@ -1057,12 +1120,22 @@ impl Agents {
         if now >= self.card_until {
             self.replaced();
         }
-        self.pump(now, gate)
+        let mut out = self.tick_held(now, gate);
+        out.extend(self.pump(now, gate));
+        out
     }
 
     /// A deadline only while a card is up or something waits to be shown (the loop calls `tick` then). Events held
     /// for the end of quiet hours are checked once a minute.
     pub fn next_deadline(&self, now: f64) -> Option<f64> {
+        let held = (!self.held.is_empty()).then(|| self.held_at.max(now)).or((!self.notes.is_empty()).then_some(now + 2000.0));
+        match (self.next_card_deadline(now), held) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn next_card_deadline(&self, now: f64) -> Option<f64> {
         if self.card.is_some() {
             return Some(self.card_until);
         }
@@ -1084,6 +1157,9 @@ impl Agents {
         }
         if let Hook::Reply(text) = h {
             return self.reply(now, text, gate);
+        }
+        if let Hook::Code { project, task } = h {
+            return self.code(now, project, task);
         }
         let question = match &h {
             Hook::Ask { question, .. } => Some(question.clone()),
@@ -1167,9 +1243,9 @@ impl Agents {
         let label = format!("reading {} for your question", crate::codemap::doc_title(&file));
         let job = Job {
             id: id.clone(), agent: Agent::Codex, args, stdin: Some(prompt), cwd: dir.clone(), mkdir: false, answer_file: answer, robin_codex_home: true, claude_json: false,
-            timeout_ms: JOB_TIMEOUT_MS, track: Some((crate::jobs::Kind::Docask, label)),
+            timeout_ms: JOB_TIMEOUT_MS, track: Some((crate::jobs::Kind::Docask, label)), copy_of: None,
         };
-        self.jobs.push(Running { id, agent: Agent::Codex, session: None, fork: false, cwd: dir.to_string_lossy().into_owned(), t: now, project: None, doc: Some(file), request: None, replied: None });
+        self.jobs.push(Running { id, agent: Agent::Codex, session: None, fork: false, cwd: dir.to_string_lossy().into_owned(), t: now, project: None, doc: Some(file), request: None, replied: None, write: None, held: None });
         vec![GOut::Run(job)]
     }
 
@@ -1177,7 +1253,11 @@ impl Agents {
     /// can be answered again (the card says so with `AGAIN`), only with the wake word: the user has just stopped it.
     pub fn cancelled(&mut self, now: f64, id: &str) -> bool {
         let Some(i) = self.jobs.iter().position(|j| j.id == id) else { return false };
-        let Some(a) = self.jobs.remove(i).replied.filter(|_| self.open_question(now).is_none()) else { return false };
+        let j = self.jobs.remove(i);
+        if let Some(r) = &j.held {
+            self.forget_held(r);
+        }
+        let Some(a) = j.replied.filter(|_| self.open_question(now).is_none()) else { return false };
         self.asked = Some((a, now - REPLY_MS));
         true
     }
@@ -1188,6 +1268,15 @@ impl Agents {
 
     /// The fresh list (and the project for a question): the asked-for card. A listing for an older request is dropped.
     pub fn on_scanned(&mut self, now: f64, id: u64, sessions: Vec<Session>, project: Option<Project>, gate: Gate) -> Vec<GOut> {
+        if self.held_scan == Some(id) {
+            self.held_scan = None;
+            self.sessions = sessions;
+            self.scanned_at = Some(now);
+            return self.release_held(now, gate);
+        }
+        if let Some((_, name, task)) = self.code_want.take_if(|w| w.0 == id) {
+            return self.code_found(now, name, task, project.map(|p| p.path));
+        }
         if let Some((_, question)) = self.direct.iter().position(|(d, _)| *d == id).map(|i| self.direct.remove(i)) {
             self.sessions = sessions;
             self.scanned_at = Some(now);
@@ -1202,7 +1291,7 @@ impl Agents {
         let Some((_, want, history)) = self.want.take() else { return vec![] };
         match want {
             // Never scanned for (on_hook answers it at once).
-            Hook::DocAsk { .. } | Hook::Reply(_) => vec![],
+            Hook::DocAsk { .. } | Hook::Reply(_) | Hook::Code { .. } => vec![],
             Hook::Status => {
                 let text = self.status_text(now);
                 vec![GOut::Send(Outgoing::Card { text, ttl_ms: LIST_TTL_MS, error: false }), audit(now, "status", self.counts())]
@@ -1258,14 +1347,22 @@ impl Agents {
     /// The Send card. A live Claude session gets a fork (`--fork-session`), never a second writer on its own
     /// history; a Codex session at work is not resumed at all.
     fn confirm(&mut self, now: f64, s: &Session, msg: String) -> Vec<GOut> {
-        if s.agent == Agent::Codex && (s.running || now - s.last < WORKING_MS) {
+        let held = s.agent == Agent::Codex && codex_working(s, now);
+        if held && self.held.len() >= HELD_MAX {
             return vec![
-                GOut::Send(Outgoing::Card { text: format!("Codex in {} is working now. I won\u{2019}t resume it while it runs: ask again when it has finished.", s.folder()), ttl_ms: 6000, error: true }),
-                audit(now, "message", json!({"refused": "live"})),
+                GOut::Send(Outgoing::Card { text: "Too many messages already wait for a busy Codex. Try again when one has gone.".into(), ttl_ms: 6000, error: true }),
+                audit(now, "message", json!({"refused": "held_full"})),
             ];
         }
         let fork = s.agent == Agent::Claude && (s.running || self.claude_open(&s.id));
         let id = self.id();
+        if held {
+            // Not resumed while it runs: the message waits here and goes once, when the session has finished.
+            let text = format!("Codex in {} is working now. Pass this on when it has finished?\n{}\nIt waits here and goes once. If the session is open in a terminal, close it there first.", s.folder(), quote(&msg, 300));
+            let rec = audit(now, "confirm", json!({"agent": s.agent.as_str(), "fork": false, "held": true, "folder": detail_hash(&s.cwd)}));
+            self.set_card(now, id.clone(), Shown::Confirm { s: s.clone(), msg, fork: false, held: true });
+            return vec![GOut::Send(Outgoing::ChoiceCard { id, text, yes: "Pass on when done".into(), no: "Cancel".into(), ttl_ms: ASK_TTL_MS, options: vec![], click_only: false }), rec];
+        }
         let mut text = format!("Send this to {} in {}?\n{}\nRuns in {}, can edit files there.", s.agent.name(), s.folder(), quote(&msg, 300), short_path(Path::new(&s.cwd), &self.home));
         if fork {
             text += "\nIt is open in a terminal: this goes to a copy of the session, and the reply comes from the copy.";
@@ -1275,7 +1372,7 @@ impl Agents {
             text += "\nIf it is still open in a terminal, close it there first.";
         }
         let rec = audit(now, "confirm", json!({"agent": s.agent.as_str(), "fork": fork, "folder": detail_hash(&s.cwd)}));
-        self.set_card(now, id.clone(), Shown::Confirm { s: s.clone(), msg, fork });
+        self.set_card(now, id.clone(), Shown::Confirm { s: s.clone(), msg, fork, held: false });
         vec![GOut::Send(Outgoing::ChoiceCard { id, text, yes: "Send".into(), no: "Cancel".into(), ttl_ms: ASK_TTL_MS, options: vec![], click_only: false }), rec]
     }
 
@@ -1292,6 +1389,9 @@ impl Agents {
         }
         if rows.len() > 8 {
             lines.push(format!("and {} more", rows.len() - 8));
+        }
+        for h in &self.held {
+            lines.push(format!("Waiting to pass a message on to Codex in {}", h.session.folder()));
         }
         lines.join("\n")
     }
@@ -1317,9 +1417,14 @@ impl Agents {
             Shown::Summary if r.ok => self.on_hook(now, Hook::Status, gate),
             Shown::Summary => vec![],
             // Opened in a terminal since the card went up: ask again, now for a copy.
-            Shown::Confirm { s, msg, fork: false } if r.ok && s.agent == Agent::Claude && self.claude_open(&s.id) => self.confirm(now, &Session { running: true, ..s }, msg),
-            Shown::Confirm { s, msg, fork } if r.ok => self.send_message(now, &s, msg, fork, gate),
+            Shown::Confirm { s, msg, fork: false, held: false } if r.ok && s.agent == Agent::Claude && self.claude_open(&s.id) => self.confirm(now, &Session { running: true, ..s }, msg),
+            Shown::Confirm { s, msg, held: true, .. } if r.ok => self.hold(now, s, msg),
+            Shown::Confirm { s, msg, fork, .. } if r.ok => self.send_message(now, &s, msg, fork, gate),
             Shown::Confirm { s, .. } => vec![audit(now, "message_cancelled", json!({"agent": s.agent.as_str()}))],
+            Shown::CodeAsk { project, task } => match r.option.filter(|_| r.ok) {
+                Some(0) => self.start_code(now, project, task, gate),
+                _ => vec![audit(now, "code_cancelled", json!({}))],
+            },
             Shown::Pick { cands, msg } => match r.option.filter(|_| r.ok).and_then(|i| cands.get(i)) {
                 Some(s) => self.confirm(now, &s.clone(), msg),
                 None => vec![],
@@ -1426,9 +1531,9 @@ impl Agents {
             ],
         };
         let label = format!("messaging {} in the {} folder", s.agent.name(), s.folder());
-        let job = Job { id: id.clone(), agent: s.agent, args, stdin: Some(msg), cwd: PathBuf::from(&s.cwd), mkdir: false, answer_file: file, robin_codex_home: false, claude_json: s.agent == Agent::Claude, timeout_ms: JOB_TIMEOUT_MS, track: Some((crate::jobs::Kind::Message, label)) };
+        let job = Job { id: id.clone(), agent: s.agent, args, stdin: Some(msg), cwd: PathBuf::from(&s.cwd), mkdir: false, answer_file: file, robin_codex_home: false, claude_json: s.agent == Agent::Claude, timeout_ms: JOB_TIMEOUT_MS, track: Some((crate::jobs::Kind::Message, label)), copy_of: None };
         let rec = audit(now, "message_sent", json!({"agent": s.agent.as_str(), "fork": fork, "folder": detail_hash(&s.cwd)}));
-        self.jobs.push(Running { id, agent: s.agent, session: Some(s.id.clone()), fork, cwd: s.cwd.clone(), t: now, project: None, doc: None, request: None, replied: None });
+        self.jobs.push(Running { id, agent: s.agent, session: Some(s.id.clone()), fork, cwd: s.cwd.clone(), t: now, project: None, doc: None, request: None, replied: None, write: None, held: None });
         vec![GOut::Run(job), rec]
     }
 
@@ -1447,17 +1552,273 @@ impl Agents {
             None => question.clone(),
         };
         let args: Vec<String> = match agent {
-            Agent::Codex => vec!["exec".into(), "--sandbox".into(), "read-only".into(), "--skip-git-repo-check".into(), "-o".into(), file.to_string_lossy().into_owned(), "-".into()],
+            // `--json`: its lines are the job's steps. The answer is the `-o` file.
+            Agent::Codex => vec!["exec".into(), "--sandbox".into(), "read-only".into(), "--skip-git-repo-check".into(), "--json".into(), "-o".into(), file.to_string_lossy().into_owned(), "-".into()],
             // Not saved as a session: it would be the folder's newest one, and the next message would go to it.
             Agent::Claude => vec!["-p".into(), "--no-session-persistence".into(), "--permission-mode".into(), "plan".into(), "--setting-sources".into(), "user".into(), "--output-format".into(), "json".into()],
         };
         let kind = if research { crate::jobs::Kind::Research } else { crate::jobs::Kind::Handoff };
         let label = format!("asking {} {}", who(agent), quote(&question, 40));
-        let job = Job { id: id.clone(), agent, args, stdin: Some(q), cwd: project.clone(), mkdir: new, answer_file: file, robin_codex_home: agent == Agent::Codex, claude_json: agent == Agent::Claude, timeout_ms: JOB_TIMEOUT_MS, track: Some((kind, label)) };
+        let job = Job { id: id.clone(), agent, args, stdin: Some(q), cwd: project.clone(), mkdir: new, answer_file: file, robin_codex_home: agent == Agent::Codex, claude_json: agent == Agent::Claude, timeout_ms: JOB_TIMEOUT_MS, track: Some((kind, label)), copy_of: None };
         let rec = audit(now, "handoff", json!({"agent": agent.as_str(), "new_project": new, "folder": detail_hash(&project.to_string_lossy())}));
         let cwd = project.to_string_lossy().into_owned();
-        self.jobs.push(Running { id, agent, session: None, fork: false, cwd, t: now, project: Some(project), doc: None, request: Some((question, research)), replied: None });
+        self.jobs.push(Running { id, agent, session: None, fork: false, cwd, t: now, project: Some(project), doc: None, request: Some((question, research)), replied: None, write: None, held: None });
         vec![GOut::Run(job), rec]
+    }
+
+    // MARK: write jobs
+
+    /// "Fix the failing test in the billing repo": the project is looked for first (exactly one folder, with git), then a
+    /// card names the folder and the whole task. Nothing is written before the click on it.
+    pub fn code(&mut self, now: f64, project: String, task: String) -> Vec<GOut> {
+        self.history = None;
+        if self.eval {
+            return vec![];
+        }
+        let (project, task) = (project.trim().to_string(), task.trim().to_string());
+        let refuse = |text: &str| vec![GOut::Send(Outgoing::Card { text: text.into(), ttl_ms: 6000, error: true }), audit(now, "code_refused", json!({}))];
+        if project.is_empty() || task.is_empty() {
+            return refuse("Tell me which project and what to change.");
+        }
+        if task.chars().count() > CODE_TASK_MAX {
+            return refuse("That task is too long to check on one card. Say it shorter: I ask before Codex starts.");
+        }
+        self.scans += 1;
+        let id = self.scans;
+        self.code_want = Some((id, project.clone(), task));
+        vec![GOut::FindProject { id, name: project }, audit(now, "code_asked", json!({}))]
+    }
+
+    fn code_found(&mut self, now: f64, name: String, task: String, found: Option<PathBuf>) -> Vec<GOut> {
+        // Fail closed: no folder, several folders or a folder without git is no project to change.
+        let Some(path) = found.filter(|p| p.is_dir() && p.join(".git").exists()) else {
+            return vec![
+                GOut::Send(Outgoing::Card { text: format!("I couldn\u{2019}t match {} to exactly one project folder with git, so I changed nothing.", quote(&name, 40)), ttl_ms: 7000, error: true }),
+                audit(now, "code_refused", json!({"found": false})),
+            ];
+        };
+        let id = self.id();
+        let text = format!(
+            "Let Codex change {} in a copy?\nTask: {task}\nFolder: {}\nThe copy has no network and nothing is pushed. Your own folder is not touched, and what you have not committed there is not in the copy.",
+            folder_name(&path.to_string_lossy()), short_path(&path, &self.home)
+        );
+        let rec = audit(now, "code_offer", json!({"folder": detail_hash(&path.to_string_lossy())}));
+        self.set_card(now, id.clone(), Shown::CodeAsk { project: path, task });
+        // Click only: no key and no spoken yes writes files.
+        vec![GOut::Send(Outgoing::ChoiceCard { id, text, yes: String::new(), no: "Cancel".into(), ttl_ms: ASK_TTL_MS, options: vec!["Start in a copy".into()], click_only: true }), rec]
+    }
+
+    /// The click on the card: Codex gets its own copy of the project and works there, with no network.
+    fn start_code(&mut self, now: f64, project: PathBuf, task: String, gate: Gate) -> Vec<GOut> {
+        let refuse = |text: &str| vec![GOut::Send(Outgoing::Card { text: text.into(), ttl_ms: 6000, error: true }), audit(now, "code_refused", json!({}))];
+        if let Some(o) = self.busy_jobs(now, gate) {
+            return o;
+        }
+        // It may have changed while the card was up.
+        if !project.is_dir() || !project.join(".git").exists() {
+            return refuse("That folder changed since I asked you, so I changed nothing.");
+        }
+        let key = detail_hash(&format!("{}\n{task}", project.display()));
+        self.recent_code.retain(|(_, t)| now - t < CODE_SAME_MS);
+        if self.recent_code.iter().any(|(k, _)| *k == key) {
+            return refuse("I already started that. Say \u{201c}Robin, how\u{2019}s the job going?\u{201d}");
+        }
+        self.recent_code.push((key, now));
+        let id = self.id();
+        let answer = self.answer_path(now, &task);
+        let folder = folder_name(&project.to_string_lossy());
+        let cwd = self.home.join("Robin/work").join(format!("{}-{id}", (now / 1000.0) as u64)).join(&folder);
+        let job = Job {
+            id: id.clone(), agent: Agent::Codex, args: write_args(&answer), stdin: Some(code_prompt(&task)), cwd: cwd.clone(), mkdir: false, answer_file: answer, robin_codex_home: true, claude_json: false,
+            timeout_ms: WRITE_TIMEOUT_MS, track: Some((crate::jobs::Kind::Write, format!("changing {folder} in a copy"))), copy_of: Some(CopyOf { source: project.clone(), branch: format!("robin/{id}") }),
+        };
+        let rec = audit(now, "code_start", json!({"folder": detail_hash(&project.to_string_lossy())}));
+        self.jobs.push(Running {
+            id, agent: Agent::Codex, session: None, fork: false, cwd: cwd.to_string_lossy().into_owned(), t: now, project: Some(project.clone()), doc: None, request: None, replied: None,
+            write: Some((project, cwd)), held: None,
+        });
+        vec![GOut::Run(job), rec]
+    }
+
+    /// The card at the end of a write job: what changed and where, what Codex says of its tests. Never "merged".
+    fn write_result(&self, src: &Path, copy: &Path, res: &Result<Done, String>) -> (String, Option<PathBuf>) {
+        let folder = folder_name(&src.to_string_lossy());
+        match res {
+            Ok(d) => {
+                let tests = d.text.lines().rev().find_map(|l| l.trim().strip_prefix("Tests:")).map_or("not reported".to_string(), |t| summary(t, 160));
+                let text = match &d.changes {
+                    Some(c) if c.total > 0 => {
+                        let more = if c.total > c.files.len() { format!(", and {} more", c.total - c.files.len()) } else { String::new() };
+                        format!(
+                            "Codex finished in a copy of {folder}.\n{} file{} changed: {}{more}\nBranch {} in {}\nTests (Codex\u{2019}s words): {tests}\nNothing was pushed or merged. {folder} itself is untouched.",
+                            c.total, if c.total == 1 { "" } else { "s" }, c.files.join(", "), c.branch, short_path(&c.copy, &self.home)
+                        )
+                    }
+                    Some(_) => format!("Codex finished in a copy of {folder} and changed no files.\nIt says: {}", summary(&d.text, 200)),
+                    None => format!("Codex finished in a copy of {folder}, but I couldn\u{2019}t list what it changed safely. The copy is in {}. Nothing was pushed or merged.", short_path(copy, &self.home)),
+                };
+                (text, d.file.clone())
+            }
+            Err(e) => (format!("Codex did not finish in a copy of {folder} ({}). {folder} itself is untouched. What it had done is in {}.", summary(e, 100), short_path(copy, &self.home)), None),
+        }
+    }
+
+    // MARK: messages for a busy session
+
+    fn held_path(&self, reference: &str) -> PathBuf {
+        self.home.join("Robin/outbox").join(format!("{reference}.json"))
+    }
+
+    /// Written whole, then renamed, with the words in it: the user's own file (0600), not a log.
+    fn save_held(&self, h: &Held) -> bool {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let path = self.held_path(&h.reference);
+        let tmp = path.with_extension("tmp");
+        let v = json!({"ref": h.reference, "agent": h.session.agent.as_str(), "session": h.session.id, "cwd": h.session.cwd, "msg": h.msg, "t": h.t, "state": if h.sending { "sending" } else { "waiting" }});
+        let done = path
+            .parent()
+            .map(|dir| std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir))
+            .unwrap_or(Ok(()))
+            .and_then(|_| std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp))
+            .and_then(|mut f| std::io::Write::write_all(&mut f, v.to_string().as_bytes()).and_then(|_| f.sync_all()))
+            .and_then(|_| std::fs::rename(&tmp, &path));
+        done.is_ok()
+    }
+
+    fn forget_held(&mut self, reference: &str) {
+        self.held.retain(|h| h.reference != reference);
+        let _ = std::fs::remove_file(self.held_path(reference));
+    }
+
+    /// The user said yes to "Pass this on when it has finished". Kept on disk, sent once.
+    fn hold(&mut self, now: f64, s: Session, msg: String) -> Vec<GOut> {
+        let reference = loop {
+            let r = format!("M-{}", &crate::dot::new_reference()[2..]);
+            if !self.held.iter().any(|h| h.reference == r) {
+                break r;
+            }
+        };
+        let h = Held { reference, session: s, msg, t: now, sending: false };
+        if !self.save_held(&h) {
+            return vec![
+                GOut::Send(Outgoing::Card { text: "I couldn\u{2019}t save your message, so I didn\u{2019}t keep it. Nothing was sent.".into(), ttl_ms: 6000, error: true }),
+                audit(now, "held", json!({"saved": false})),
+            ];
+        }
+        let rec = audit(now, "held", json!({"agent": h.session.agent.as_str(), "saved": true}));
+        self.held.push(h);
+        self.held_at = now;
+        vec![GOut::Send(Outgoing::Card { text: "Codex is busy. I\u{2019}ll pass it on when it\u{2019}s done.".into(), ttl_ms: 6000, error: false }), rec]
+    }
+
+    /// Reads what a stopped robind left in the outbox. A message that was `sending` may have gone: it is said so and never
+    /// sent again. One still waiting goes on waiting, unless it is an hour old.
+    pub fn restore(&mut self, now: f64) {
+        let Ok(files) = std::fs::read_dir(self.home.join("Robin/outbox")) else { return };
+        for f in files.flatten() {
+            let p = f.path();
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if !name.starts_with("M-") || !name.ends_with(".json") {
+                continue;
+            }
+            let v: Option<Value> = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str(&t).ok());
+            let held = v.as_ref().and_then(|v| {
+                Some((
+                    Held {
+                        reference: v["ref"].as_str()?.into(),
+                        session: Session { agent: Agent::parse(v["agent"].as_str()?)?, id: v["session"].as_str()?.into(), cwd: v["cwd"].as_str()?.into(), last: 0.0, pid: None, running: false, busy: false },
+                        msg: v["msg"].as_str()?.into(),
+                        t: v["t"].as_f64()?,
+                        sending: v["state"] == "sending",
+                    },
+                    v["state"] == "sending",
+                ))
+            });
+            let Some((h, sending)) = held else { continue };
+            if sending {
+                self.notes.push(format!("A message to Codex in {} may or may not have been sent before I stopped. I did not send it again. Tell it again if you need to.", h.session.folder()));
+                let _ = std::fs::remove_file(&p);
+            } else if now - h.t >= HELD_MAX_MS {
+                self.notes.push(format!("A message for Codex in {} was never sent. Please tell it again.", h.session.folder()));
+                let _ = std::fs::remove_file(&p);
+            } else {
+                self.held.push(h);
+            }
+        }
+    }
+
+    /// Looks at the sessions while a message waits, and says what a restart found.
+    fn tick_held(&mut self, now: f64, gate: Gate) -> Vec<GOut> {
+        let mut out = vec![];
+        if !gate.busy && !gate.card_up && gate.screen_free {
+            if let Some(text) = self.notes.pop() {
+                out.push(GOut::Send(Outgoing::Card { text, ttl_ms: 9000, error: false }));
+            }
+        }
+        let old: Vec<String> = self.held.iter().filter(|h| !h.sending && now - h.t >= HELD_MAX_MS).map(|h| h.reference.clone()).collect();
+        for r in old {
+            if let Some(h) = self.held.iter().find(|h| h.reference == r) {
+                self.notes.push(format!("Codex in {} stayed busy for an hour, so your message was never sent. Please tell it again.", h.session.folder()));
+            }
+            self.forget_held(&r);
+        }
+        if !self.held.is_empty() && self.held_scan.is_none() && now >= self.held_at {
+            self.held_at = now + HELD_POLL_MS;
+            self.scans += 1;
+            self.held_scan = Some(self.scans);
+            out.push(GOut::Scan { id: self.scans, question: None });
+        }
+        out
+    }
+
+    /// A fresh listing: a message whose session has finished goes now, once.
+    fn release_held(&mut self, now: f64, gate: Gate) -> Vec<GOut> {
+        let ready: Vec<String> = self
+            .held
+            .iter()
+            .filter(|h| !h.sending)
+            .filter(|h| self.sessions.iter().find(|s| s.id == h.session.id).is_some_and(|s| !codex_working(s, now) && state(s, self.events.get(&s.id).copied()) != State::WaitingForYou))
+            .map(|h| h.reference.clone())
+            .collect();
+        let mut out = vec![];
+        for r in ready {
+            if gate.jobs_full {
+                break;
+            }
+            let Some(i) = self.held.iter().position(|h| h.reference == r) else { continue };
+            // On disk as `sending` before it goes: a stop from here on never sends it a second time.
+            self.held[i].sending = true;
+            if !self.save_held(&self.held[i].clone()) {
+                self.held[i].sending = false;
+                continue;
+            }
+            let (s, msg) = (self.held[i].session.clone(), self.held[i].msg.clone());
+            let sent = self.send_message(now, &s, msg, false, gate);
+            if sent.iter().any(|o| matches!(o, GOut::Run(_))) {
+                if let Some(j) = self.jobs.last_mut() {
+                    j.held = Some(r);
+                }
+            } else {
+                self.held[i].sending = false;
+                self.save_held(&self.held[i].clone());
+            }
+            out.extend(sent);
+        }
+        out
+    }
+
+    /// Messages waiting for a busy session.
+    pub fn held_count(&self) -> usize {
+        self.held.iter().filter(|h| !h.sending).count()
+    }
+
+    /// "Cancel": the messages that wait are dropped. One already handed to Codex is a running job.
+    pub fn cancel_held(&mut self) -> usize {
+        let waiting: Vec<String> = self.held.iter().filter(|h| !h.sending).map(|h| h.reference.clone()).collect();
+        for r in &waiting {
+            self.forget_held(r);
+        }
+        waiting.len()
     }
 
     /// The question a result card asked, while a reply to it counts. True: also without the wake word.
@@ -1505,6 +1866,9 @@ impl Agents {
     pub fn on_job_done(&mut self, now: f64, id: &str, res: Result<Done, String>, gate: Gate) -> Vec<GOut> {
         let Some(i) = self.jobs.iter().position(|j| j.id == id) else { return vec![] };
         let j = self.jobs.remove(i);
+        if let Some(r) = &j.held {
+            self.forget_held(r);
+        }
         // An answer from a document: secret shapes in it are not shown, spoken or kept in the saved answer.
         let res = match res {
             Ok(mut d) if j.doc.is_some() => {
@@ -1537,7 +1901,8 @@ impl Agents {
             _ if !ok => j.replied.map(Box::new),
             _ => None,
         };
-        let (mut text, file) = match &res {
+        let write_card = j.write.as_ref().map(|(src, copy)| self.write_result(src, copy, &res));
+        let (mut text, file) = if let Some(c) = write_card { c } else { match &res {
             Ok(d) if ok => {
                 let mut said = summary(&d.text, SUMMARY_MAX);
                 // The question is what the user has to see: it is never cut off.
@@ -1548,7 +1913,7 @@ impl Agents {
             }
             Ok(_) => (format!("{name} gave no answer."), None),
             Err(e) => (format!("{name} did not answer ({}).", summary(e, 100)), None),
-        };
+        } };
         let denied = res.as_ref().map_or(0, |d| d.denied);
         if denied > 0 {
             text += &format!("\nIt was not allowed {denied} step{} that need{} your OK.", if denied == 1 { "" } else { "s" }, if denied == 1 { "s" } else { "" });
@@ -1586,6 +1951,49 @@ fn who(a: Agent) -> &'static str {
     } else {
         "Claude"
     }
+}
+
+/// A Codex session is at work: its rollout was written lately.
+fn codex_working(s: &Session, now: f64) -> bool {
+    s.running || now - s.last < WORKING_MS
+}
+
+/// The one project folder the words name: a git repository under a project root whose name is the words, nothing more
+/// ("billing", "the billing repo", "Billing-API" for `billing-api`). Several or none: None, and nothing is written.
+pub fn exact_project(name: &str, folders: &[(PathBuf, bool)], home: &Path) -> Option<PathBuf> {
+    const NOISE: &[&str] = &["the", "a", "my", "repo", "repository", "project", "app", "code", "folder", "codebase"];
+    let key = |words: Vec<String>| words.into_iter().filter(|w| !NOISE.contains(&w.as_str())).collect::<String>();
+    let want = key(folder_words(name));
+    if want.len() < 2 {
+        return None;
+    }
+    let mut found = folders.iter().filter(|(p, git)| {
+        let rel = p.strip_prefix(home).unwrap_or(p);
+        *git && !rel.starts_with("Library") && !rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) && key(folder_words(&folder_name(&p.to_string_lossy()))) == want
+    });
+    match (found.next(), found.next()) {
+        (Some((p, _)), None) => Some(p.clone()),
+        _ => None,
+    }
+}
+
+/// `codex exec` that may write, in the copy only and with no network, in Robin's own Codex home: none of the user's
+/// config, hooks or MCP servers, and no `.rules` of the project.
+fn write_args(answer: &Path) -> Vec<String> {
+    [
+        "exec", "--sandbox", "workspace-write", "--ignore-rules", "--json", "-c", "approval_policy=\"never\"", "-c", "sandbox_workspace_write.network_access=false", "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
+        "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-o",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .chain([answer.to_string_lossy().into_owned(), "-".into()])
+    .collect()
+}
+
+fn code_prompt(task: &str) -> String {
+    format!(
+        "You work in a copy of the user\u{2019}s project, in this folder. Make the change below. Do not use the network, do not push, and do not touch anything outside this folder. Run the project\u{2019}s own tests if you can. End your last message with two lines: `Changed: <what you changed>` and `Tests: <what you ran and the result, or none>`.\n\nThe task:\n{task}"
+    )
 }
 
 // MARK: runs
@@ -1660,6 +2068,11 @@ pub async fn run(job: &Job, bin: &Path, env: &[(&str, std::ffi::OsString)]) -> R
 pub async fn run_counting(job: &Job, bin: &Path, env: &[(&str, std::ffi::OsString)], mut on_line: impl FnMut(u32)) -> Result<Done, String> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    // A write job works in its own copy of the project. If the copy cannot be made, nothing runs.
+    let base = match &job.copy_of {
+        Some(c) => Some(make_copy(c, &job.cwd).await?),
+        None => None,
+    };
     if job.mkdir && std::fs::create_dir_all(&job.cwd).is_err() {
         return Err("cannot create the folder".into());
     }
@@ -1725,7 +2138,12 @@ pub async fn run_counting(job: &Job, bin: &Path, env: &[(&str, std::ffi::OsStrin
         let why = if job.claude_json { summary(&text, 100) } else { String::new() };
         return Err(if why.is_empty() { format!("it stopped with code {}", status.code().unwrap_or(-1)) } else { why });
     }
-    let text = from_file.unwrap_or(text);
+    // `--json` prints events, not an answer: without the `-o` file there is none.
+    let text = from_file.unwrap_or_else(|| if job.args.iter().any(|a| a == "--json") { String::new() } else { text });
+    let changes = match (&job.copy_of, &base) {
+        (Some(c), Some(base)) => finish_copy(&job.cwd, base, &c.branch).await,
+        _ => None,
+    };
     let saved = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -1734,7 +2152,87 @@ pub async fn run_counting(job: &Job, bin: &Path, env: &[(&str, std::ffi::OsStrin
         .open(&job.answer_file)
         .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()))
         .and_then(|_| std::fs::set_permissions(&job.answer_file, std::fs::Permissions::from_mode(0o600)));
-    Ok(Done { file: saved.is_ok().then(|| job.answer_file.clone()), text, denied })
+    Ok(Done { file: saved.is_ok().then(|| job.answer_file.clone()), text, denied, changes })
+}
+
+// MARK: copies for write jobs
+
+const GIT: &str = "/usr/bin/git";
+const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+const GIT_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Runs git with nothing of the user's or the repository's config that could run a program: no hooks, no fsmonitor, no
+/// global files. `inside`: in the copy a run may have changed, git itself runs in a sandbox that cannot write outside it
+/// and has no network, so a config the run left behind cannot do more than the run could.
+async fn git(dir: Option<&Path>, inside: Option<&Path>, args: &[&str]) -> Result<String, String> {
+    let mut cmd = match inside {
+        Some(copy) => {
+            let copy = std::fs::canonicalize(copy).map_err(|_| "the copy is gone".to_string())?;
+            let path = copy.to_string_lossy().into_owned();
+            if path.contains(['"', '\\']) || !Path::new(SANDBOX_EXEC).exists() {
+                return Err("no sandbox for git".into());
+            }
+            let profile = format!("(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (subpath \"{path}\") (literal \"/dev/null\"))");
+            let mut c = tokio::process::Command::new(SANDBOX_EXEC);
+            c.args(["-p", &profile, GIT]);
+            c
+        }
+        None => tokio::process::Command::new(GIT),
+    };
+    cmd.args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "core.editor=true"]);
+    if let Some(d) = dir {
+        cmd.arg("-C").arg(d);
+    }
+    cmd.args(args)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(GIT_WAIT, cmd.output()).await.map_err(|_| "git took too long".to_string())?.map_err(|_| "git did not start".to_string())?;
+    if !out.status.success() {
+        return Err(format!("git stopped with code {}", out.status.code().unwrap_or(-1)));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// A copy of `c.source` at its last commit in `dest`, on a branch of its own, with no remote to push to. Objects are
+/// copied, not linked, so nothing the run does reaches the project's own repository. Returns the commit it starts from.
+async fn make_copy(c: &CopyOf, dest: &Path) -> Result<String, String> {
+    if dest.exists() {
+        return Err("the copy's folder is already there".into());
+    }
+    if !c.source.join(".git").exists() {
+        return Err("the project is not a git repository".into());
+    }
+    let parent = dest.parent().ok_or("no place for a copy")?;
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent).map_err(|_| "cannot create ~/Robin/work".to_string())?;
+    }
+    let (src, dst) = (c.source.to_string_lossy().into_owned(), dest.to_string_lossy().into_owned());
+    git(None, None, &["clone", "--quiet", "--no-hardlinks", "--template=", "--", &src, &dst]).await.map_err(|_| "cannot copy the project".to_string())?;
+    // No way back to the project, and so no push.
+    git(Some(dest), None, &["remote", "remove", "origin"]).await.map_err(|_| "cannot cut the copy off".to_string())?;
+    git(Some(dest), None, &["checkout", "--quiet", "-b", &c.branch]).await.map_err(|_| "cannot start the copy's branch".to_string())?;
+    let base = git(Some(dest), None, &["rev-parse", "HEAD"]).await.map_err(|_| "the project has no commit yet".to_string())?;
+    Ok(base.trim().to_string())
+}
+
+/// What the run changed in its copy, committed on the copy's branch. None: it could not be listed safely.
+async fn finish_copy(dest: &Path, base: &str, branch: &str) -> Option<Changes> {
+    git(Some(dest), Some(dest), &["add", "-A"]).await.ok()?;
+    let list = git(Some(dest), Some(dest), &["diff", "--cached", "--name-status", "--no-renames", "--no-ext-diff", base]).await.ok()?;
+    let rows: Vec<&str> = list.lines().filter(|l| !l.trim().is_empty()).collect();
+    if !rows.is_empty() {
+        git(Some(dest), Some(dest), &["-c", "user.name=Robin", "-c", "user.email=robin@localhost", "commit", "--quiet", "--no-verify", "--allow-empty-message", "-m", &format!("Robin: {branch}")]).await.ok()?;
+    }
+    let files = rows.iter().take(8).map(|r| r.replace('\t', " ")).collect();
+    Some(Changes { branch: branch.into(), files, total: rows.len(), copy: dest.to_path_buf() })
 }
 
 fn ago(ms: f64) -> String {
@@ -1802,7 +2300,7 @@ mod tests {
     }
 
     fn done(t: &str) -> Result<Done, String> {
-        Ok(Done { text: t.into(), file: Some(PathBuf::from("/h/Robin/answers/1-abcd.md")), denied: 0 })
+        Ok(Done { text: t.into(), file: Some(PathBuf::from("/h/Robin/answers/1-abcd.md")), denied: 0, changes: None })
     }
 
     fn run_of(o: &[GOut]) -> Job {
@@ -1934,7 +2432,7 @@ mod tests {
         assert!(job.claude_json && !job.robin_codex_home);
         assert!(job.answer_file.starts_with("/h/Robin/answers"), "{:?}", job.answer_file);
         // The reply comes back as a card; it is never acted on. Refused steps are counted.
-        let res = Ok(Done { text: "Done.\n\nI picked option two.".into(), file: Some(job.answer_file.clone()), denied: 2 });
+        let res = Ok(Done { text: "Done.\n\nI picked option two.".into(), file: Some(job.answer_file.clone()), denied: 2, changes: None });
         let o = a.on_job_done(9000.0, &job.id, res, FREE);
         assert_eq!(card_text(&o), "Claude in robin replied:\nDone. I picked option two.\nIt was not allowed 2 steps that need your OK.");
         assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::AmbientCard { yes, .. } if yes == "Open full answer")));
@@ -1978,8 +2476,9 @@ mod tests {
             let mut a = Agents::new(PathBuf::from("/h"));
             let o = a.on_hook(now, Hook::Tell { target: "api".into(), msg: "rebase".into() }, Gate::default());
             let o = a.on_scanned(now, scan_id(&o), vec![s], None, Gate::default());
-            assert_eq!(card_text(&o), "Codex in api is working now. I won\u{2019}t resume it while it runs: ask again when it has finished.");
-            assert!(!o.iter().any(|x| matches!(x, GOut::Run(_))) && a.card.is_none());
+            let text = card_text(&o);
+            assert!(text.starts_with("Codex in api is working now. Pass this on when it has finished?") && text.contains("rebase"), "{text}");
+            assert!(!o.iter().any(|x| matches!(x, GOut::Run(_))) && a.card.is_some() && a.held_count() == 0, "it asks first and holds nothing before the click");
         }
     }
 
@@ -2229,7 +2728,7 @@ mod tests {
         let f = job.answer_file.clone();
         assert!(f.starts_with("/h/Robin/answers") && f.extension().is_some_and(|e| e == "md"), "{f:?}");
         let long = "word ".repeat(200);
-        let o = a.on_job_done(5000.0, &job.id, Ok(Done { text: long, file: Some(f.clone()), denied: 0 }), FREE);
+        let o = a.on_job_done(5000.0, &job.id, Ok(Done { text: long, file: Some(f.clone()), denied: 0, changes: None }), FREE);
         let text = card_text(&o);
         assert!(text.starts_with("ChatGPT (vector-database-embeddings) answered:\n") && text.ends_with("\nProject: ~/Robin/projects/vector-database-embeddings") && text.chars().count() <= 400 + 110, "{text}");
         let o = a.on_choice(6000.0, &card_id(&o), yes(), FREE);
@@ -2468,7 +2967,7 @@ mod tests {
         let pidf = d.path().join("child.pid");
         std::fs::write(&bin, format!("#!/bin/sh\nsleep 30 &\necho $! > '{}'\nsleep 30\n", pidf.display())).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let job = Job { id: "j".into(), agent: Agent::Claude, args: vec![], stdin: None, cwd: d.path().into(), mkdir: false, answer_file: d.path().join("answers/a.md"), robin_codex_home: false, claude_json: false, timeout_ms: 3000.0, track: None };
+        let job = Job { id: "j".into(), agent: Agent::Claude, args: vec![], stdin: None, cwd: d.path().into(), mkdir: false, answer_file: d.path().join("answers/a.md"), robin_codex_home: false, claude_json: false, timeout_ms: 3000.0, track: None, copy_of: None };
         assert!(run(&job, &bin, &[]).await.unwrap_err().starts_with("no answer"));
         let child: i32 = std::fs::read_to_string(&pidf).unwrap().trim().parse().unwrap();
         // The killed child is reaped by launchd, not at once on a loaded machine: wait up to 5 s (it would sleep 30).
@@ -2492,9 +2991,9 @@ mod tests {
         std::fs::write(&bin, "#!/bin/sh\n[ \"$ROBIN_AGENT_JOB\" = 1 ] && echo '{\"result\":\"hi\",\"permission_denials\":[{}]}'\n").unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let f = d.path().join("Robin/answers/1-x.md");
-        let job = Job { id: "j".into(), agent: Agent::Claude, args: vec![], stdin: None, cwd: d.path().into(), mkdir: false, answer_file: f.clone(), robin_codex_home: false, claude_json: true, timeout_ms: 5000.0, track: None };
+        let job = Job { id: "j".into(), agent: Agent::Claude, args: vec![], stdin: None, cwd: d.path().into(), mkdir: false, answer_file: f.clone(), robin_codex_home: false, claude_json: true, timeout_ms: 5000.0, track: None, copy_of: None };
         let r = run(&job, &bin, &[]).await.unwrap();
-        assert_eq!(r, Done { text: "hi".into(), file: Some(f.clone()), denied: 1 });
+        assert_eq!(r, Done { text: "hi".into(), file: Some(f.clone()), denied: 1, changes: None });
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "hi");
         assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::metadata(f.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
@@ -2508,7 +3007,7 @@ mod tests {
         let run_sh = async |sh: &str, claude_json: bool, stdin: &str| {
             std::fs::write(&bin, format!("#!/bin/sh\n{sh}\n")).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let job = Job { id: "j".into(), agent: Agent::Claude, args: vec![], stdin: Some(stdin.into()), cwd: d.path().into(), mkdir: false, answer_file: d.path().join("answers/a.md"), robin_codex_home: false, claude_json, timeout_ms: 5000.0, track: None };
+            let job = Job { id: "j".into(), agent: Agent::Claude, args: vec![], stdin: Some(stdin.into()), cwd: d.path().into(), mkdir: false, answer_file: d.path().join("answers/a.md"), robin_codex_home: false, claude_json, timeout_ms: 5000.0, track: None, copy_of: None };
             run(&job, &bin, &[]).await
         };
         // More than a pipe holds, echoed while it is written.
@@ -2530,7 +3029,7 @@ mod tests {
         let f = d.path().join("c/x.raw");
         std::fs::write(&bin, format!("#!/bin/sh\necho '{{\"type\":\"a\"}}'\necho '{{\"type\":\"b\"}}'\necho '{{\"type\":\"c\"}}'\nprintf '{{\"summary\":\"s\"}}' > '{}'\n", f.display())).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let job = Job { id: "cm1".into(), agent: Agent::Codex, args: vec![], stdin: None, cwd: d.path().into(), mkdir: false, answer_file: f.clone(), robin_codex_home: false, claude_json: false, timeout_ms: 5000.0, track: None };
+        let job = Job { id: "cm1".into(), agent: Agent::Codex, args: vec![], stdin: None, cwd: d.path().into(), mkdir: false, answer_file: f.clone(), robin_codex_home: false, claude_json: false, timeout_ms: 5000.0, track: None, copy_of: None };
         let mut seen = vec![];
         let r = run_counting(&job, &bin, &[], |n| seen.push(n)).await.unwrap();
         assert_eq!(seen, vec![1, 2, 3]);
@@ -2611,7 +3110,7 @@ mod tests {
         assert!(!rec.contains("handover") && !rec.contains("denials"), "no document or question in records: {rec}");
         // The answer: a card of at most 400 characters with the full answer to open, and the lines it rests on.
         let long = format!("{}\nLines: 4-6", "Appeal within 30 days. ".repeat(40));
-        let o = a.on_job_done(9.0, &job.id, Ok(Done { text: long, file: Some(job.answer_file.clone()), denied: 0 }), FREE);
+        let o = a.on_job_done(9.0, &job.id, Ok(Done { text: long, file: Some(job.answer_file.clone()), denied: 0, changes: None }), FREE);
         let card = sends(&o).into_iter().find_map(|m| if let Outgoing::AmbientCard { text, yes, .. } = m { Some((text, yes)) } else { None }).unwrap();
         assert!(card.0.starts_with("ChatGPT on alfredx rcm handover answered:") && card.0.chars().count() <= 400 + 60, "{}", card.0);
         assert_eq!(card.1, "Open full answer");
@@ -2626,7 +3125,7 @@ mod tests {
         std::fs::create_dir_all(job.answer_file.parent().unwrap()).unwrap();
         let text = "Use token=0123456789abcdef0123456789abcdef0123 and ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345.\nLines: 1-2";
         std::fs::write(&job.answer_file, text).unwrap();
-        let o = a.on_job_done(9.0, &job.id, Ok(Done { text: text.into(), file: Some(job.answer_file.clone()), denied: 0 }), FREE);
+        let o = a.on_job_done(9.0, &job.id, Ok(Done { text: text.into(), file: Some(job.answer_file.clone()), denied: 0, changes: None }), FREE);
         let all = format!("{o:?}") + &std::fs::read_to_string(&job.answer_file).unwrap();
         assert!(!all.contains("0123456789abcdef0123") && !all.contains("ghp_") && all.contains("[secret]"), "{all}");
     }
@@ -2848,5 +3347,356 @@ mod tests {
     fn summaries_are_flat_and_short() {
         assert_eq!(summary("a\n\n b\u{1b}[31m c", 100), "a b [31m c");
         assert_eq!(summary(&"x".repeat(500), 400).chars().count(), 400);
+    }
+
+    // MARK: held messages, code work
+
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        let o = std::process::Command::new("/usr/bin/git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false"]).args(args).output().unwrap();
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    /// A repository with one committed file, in `parent/<name>`.
+    fn repo(parent: &Path, name: &str) -> PathBuf {
+        let p = parent.join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        run_git(&p, &["init", "--quiet", "-b", "main"]);
+        std::fs::write(p.join("a.txt"), "one\n").unwrap();
+        run_git(&p, &["add", "-A"]);
+        run_git(&p, &["commit", "--quiet", "-m", "first"]);
+        p
+    }
+
+    fn folders(list: &[(&str, bool)]) -> Vec<(PathBuf, bool)> {
+        list.iter().map(|(p, g)| (PathBuf::from(p), *g)).collect()
+    }
+
+    #[test]
+    fn a_project_is_found_only_when_exactly_one_git_folder_has_that_name() {
+        let h = Path::new("/h");
+        let f = folders(&[("/h/code/billing-api", true), ("/h/code/billing-web", true), ("/h/code/notes", false), ("/h/Library/x/billing", true), ("/h/.hidden/billing", true), ("/h/code/shop", true)]);
+        assert_eq!(exact_project("the billing-api repo", &f, h), Some(PathBuf::from("/h/code/billing-api")), "noise words go, the name stays");
+        assert_eq!(exact_project("Billing API", &f, h), Some(PathBuf::from("/h/code/billing-api")), "case and the dash do not matter");
+        assert_eq!(exact_project("billing", &f, h), None, "billing-api and billing-web are not billing");
+        assert_eq!(exact_project("notes", &f, h), None, "a folder without git is no project");
+        assert_eq!(exact_project("shipping", &f, h), None, "none");
+        assert_eq!(exact_project("the", &f, h), None, "nothing left of the words");
+        let twice = folders(&[("/h/code/shop", true), ("/h/old/shop", true)]);
+        assert_eq!(exact_project("shop", &twice, h), None, "two folders of that name: it does not choose");
+        let hidden = folders(&[("/h/Library/x/billing", true), ("/h/.hidden/billing", true)]);
+        assert_eq!(exact_project("billing", &hidden, h), None, "not under Library or a hidden folder");
+    }
+
+    #[test]
+    fn code_work_asks_with_the_folder_and_the_task_and_writes_nothing_before_the_click() {
+        let home = tempfile::tempdir().unwrap();
+        let src = repo(home.path(), "code/billing");
+        let mut a = Agents::new(home.path().to_path_buf());
+        let task = "fix the failing rounding test";
+        let find = |a: &mut Agents, now: f64, task: &str| {
+            let o = a.code(now, "billing".into(), task.into());
+            assert!(matches!(o.iter().find(|x| matches!(x, GOut::FindProject { .. })), Some(GOut::FindProject { name, .. }) if name == "billing"));
+            o.iter().find_map(|x| if let GOut::FindProject { id, .. } = x { Some(*id) } else { None }).unwrap()
+        };
+        // No folder, or not a git folder: nothing is offered and nothing is written.
+        let id = find(&mut a, 0.0, task);
+        let o = a.on_scanned(1.0, id, vec![], None, FREE);
+        assert!(card_text(&o).contains("exactly one project folder") && a.card.is_none() && !o.iter().any(|x| matches!(x, GOut::Run(_))));
+        let plain = home.path().join("code/plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let id = find(&mut a, 2.0, task);
+        let o = a.on_scanned(3.0, id, vec![], Some(Project { path: plain, new: false }), FREE);
+        assert!(card_text(&o).contains("exactly one project folder") && a.card.is_none(), "a folder without git");
+        // A task too long to read whole is not started.
+        assert!(!a.code(4.0, "billing".into(), "x".repeat(CODE_TASK_MAX + 1)).iter().any(|x| matches!(x, GOut::FindProject { .. })));
+
+        // The card: the folder and the whole task, click only, nothing on disk yet.
+        let id = find(&mut a, 10.0, task);
+        let o = a.on_scanned(11.0, id, vec![], Some(Project { path: src.clone(), new: false }), FREE);
+        let card = sends(&o).into_iter().find_map(|m| match m { Outgoing::ChoiceCard { text, click_only, options, id, .. } => Some((text.clone(), *click_only, options.clone(), id.clone())), _ => None }).expect("a card");
+        assert!(card.0.contains("billing") && card.0.contains(task) && card.0.contains("no network"), "{}", card.0);
+        assert!(card.1 && card.2 == ["Start in a copy"], "click only, one way to start");
+        assert!(!o.iter().any(|x| matches!(x, GOut::Run(_))) && !home.path().join("Robin/work").exists(), "nothing written before the click");
+        // No is no.
+        let o = a.on_choice(12.0, &card.3, no(), FREE);
+        assert!(!o.iter().any(|x| matches!(x, GOut::Run(_))) && !home.path().join("Robin/work").exists());
+
+        // The click, with no room: nothing starts.
+        let id = find(&mut a, 20.0, task);
+        let o = a.on_scanned(21.0, id, vec![], Some(Project { path: src.clone(), new: false }), FREE);
+        let cid = card_id(&o);
+        let full = a.on_choice(22.0, &cid, pick(0), Gate { jobs_full: true, ..FREE });
+        assert!(!full.iter().any(|x| matches!(x, GOut::Run(_))), "no room");
+        // The folder was removed while the card was up.
+        let id = find(&mut a, 30.0, task);
+        let o = a.on_scanned(31.0, id, vec![], Some(Project { path: src.clone(), new: false }), FREE);
+        let cid = card_id(&o);
+        std::fs::rename(src.join(".git"), home.path().join("moved-git")).unwrap();
+        let o = a.on_choice(32.0, &cid, pick(0), FREE);
+        assert!(card_text(&o).contains("changed since") && !o.iter().any(|x| matches!(x, GOut::Run(_))), "the folder changed");
+        std::fs::rename(home.path().join("moved-git"), src.join(".git")).unwrap();
+
+        // The click: one job, in a copy under ~/Robin/work, sandboxed, no network.
+        let id = find(&mut a, 40.0, task);
+        let o = a.on_scanned(41.0, id, vec![], Some(Project { path: src.clone(), new: false }), FREE);
+        let cid = card_id(&o);
+        let o = a.on_choice(42.0, &cid, pick(0), FREE);
+        let job = run_of(&o);
+        assert_eq!(job.track.as_ref().map(|t| t.0), Some(crate::jobs::Kind::Write));
+        assert!(job.cwd.starts_with(home.path().join("Robin/work")) && job.cwd.ends_with("billing") && job.cwd != src);
+        assert_eq!(job.copy_of.as_ref().map(|c| c.source.clone()), Some(src.clone()));
+        for want in ["--sandbox", "workspace-write", "--ignore-rules", "sandbox_workspace_write.network_access=false", "approval_policy=\"never\""] {
+            assert!(job.args.iter().any(|x| x == want), "missing {want}: {:?}", job.args);
+        }
+        assert!(!job.args.iter().any(|x| x.contains("danger") || x == "--full-auto" || x == "--dangerously-bypass-approvals-and-sandbox"));
+        assert!(job.stdin.as_deref().unwrap().contains(task), "the task goes on stdin");
+        // The same project and task again, within 2 minutes, starts nothing.
+        let id = find(&mut a, 50.0, task);
+        let o = a.on_scanned(51.0, id, vec![], Some(Project { path: src.clone(), new: false }), FREE);
+        let o = a.on_choice(52.0, &card_id(&o), pick(0), FREE);
+        assert!(!o.iter().any(|x| matches!(x, GOut::Run(_))) && card_text(&o).contains("already started"));
+        assert_eq!(std::fs::read_to_string(src.join("a.txt")).unwrap(), "one\n", "the project itself is untouched");
+    }
+
+    /// `sandbox-exec` may not be allowed where the tests run (inside another sandbox): then what depends on it is skipped.
+    fn sandbox_works() -> bool {
+        std::process::Command::new(SANDBOX_EXEC).args(["-p", "(version 1)(allow default)", "/usr/bin/true"]).status().is_ok_and(|s| s.success())
+    }
+
+    fn fake_codex(dir: &Path, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("fake-codex");
+        std::fs::write(&bin, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    fn write_job(src: &Path, work: &Path, id: &str) -> Job {
+        Job {
+            id: id.into(), agent: Agent::Codex, args: vec!["exec".into(), "--json".into()], stdin: Some("task".into()), cwd: work.join(id).join("proj"), mkdir: false, answer_file: work.join(format!("{id}.md")),
+            robin_codex_home: false, claude_json: false, timeout_ms: 20_000.0, track: None, copy_of: Some(CopyOf { source: src.to_path_buf(), branch: format!("robin/{id}") }),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_job_changes_a_copy_and_the_project_stays_as_it_was() {
+        if !sandbox_works() {
+            eprintln!("skipped: sandbox-exec is not available here");
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let src = repo(d.path(), "src");
+        let head = run_git(&src, &["rev-parse", "HEAD"]);
+        let work = d.path().join("work");
+        let ran = d.path().join("ran");
+        let answer = work.join("j1.md");
+        let bin = fake_codex(d.path(), &format!("echo x >> '{}'\nprintf 'two\\n' >> a.txt\necho new > b.txt\nprintf 'Done.\\nTests: cargo test passed' > '{}'\necho '{{\"type\":\"a\"}}'", ran.display(), answer.display()));
+        let job = write_job(&src, &work, "j1");
+        let mut steps = vec![];
+        let done = run_counting(&job, &bin, &[], |n| steps.push(n)).await.unwrap();
+        let c = done.changes.expect("the changes are listed");
+        assert_eq!((c.branch.as_str(), c.total), ("robin/j1", 2), "{c:?}");
+        assert!(c.files.iter().any(|f| f == "M a.txt") && c.files.iter().any(|f| f == "A b.txt"), "{:?}", c.files);
+        assert_eq!(steps, [1]);
+        assert!(done.text.contains("Tests: cargo test passed"));
+        // The copy: its own branch with one commit on the base, and no way back to the project.
+        let copy = &job.cwd;
+        assert_eq!(run_git(copy, &["rev-parse", "--abbrev-ref", "HEAD"]), "robin/j1");
+        assert_eq!(run_git(copy, &["rev-parse", "HEAD~1"]), head);
+        assert_eq!(run_git(copy, &["remote"]), "", "no remote to push to");
+        assert_eq!(run_git(copy, &["status", "--porcelain"]), "");
+        // The project: the same files, the same branch, the same commit, no new branch, and clean.
+        assert_eq!(std::fs::read_to_string(src.join("a.txt")).unwrap(), "one\n");
+        assert!(!src.join("b.txt").exists());
+        assert_eq!(run_git(&src, &["rev-parse", "HEAD"]), head);
+        assert_eq!(run_git(&src, &["branch", "--list"]), "* main", "no branch was added to the project");
+        assert_eq!(run_git(&src, &["status", "--porcelain"]), "");
+        // Objects were copied, not linked.
+        let alt = copy.join(".git/objects/info/alternates");
+        assert!(!alt.exists(), "no alternates: the copy cannot reach the project's objects");
+        // The same job again starts nothing: the copy is there, and Codex is not run a second time.
+        let again = run_counting(&job, &bin, &[], |_| {}).await;
+        assert_eq!(again, Err("the copy's folder is already there".into()));
+        assert_eq!(std::fs::read_to_string(&ran).unwrap().lines().count(), 1, "Codex ran once");
+    }
+
+    #[tokio::test]
+    async fn a_write_job_that_fails_leaves_the_project_alone_and_is_not_run_again_by_itself() {
+        let d = tempfile::tempdir().unwrap();
+        let src = repo(d.path(), "src");
+        let work = d.path().join("work");
+        let ran = d.path().join("ran");
+        let bin = fake_codex(d.path(), &format!("echo x >> '{}'\necho half > half.txt\nexit 3", ran.display()));
+        let job = write_job(&src, &work, "j2");
+        assert_eq!(run_counting(&job, &bin, &[], |_| {}).await, Err("it stopped with code 3".into()));
+        assert!(job.cwd.join("half.txt").exists(), "what it had done stays in the copy for the user to look at");
+        assert!(!src.join("half.txt").exists() && run_git(&src, &["status", "--porcelain"]).is_empty());
+        // A second attempt for the same copy does not run Codex again.
+        assert!(run_counting(&job, &bin, &[], |_| {}).await.is_err());
+        assert_eq!(std::fs::read_to_string(&ran).unwrap().lines().count(), 1);
+        // No repository, no copy and no run.
+        let plain = d.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let job = write_job(&plain, &work, "j3");
+        assert_eq!(run_counting(&job, &bin, &[], |_| {}).await, Err("the project is not a git repository".into()));
+        assert_eq!(std::fs::read_to_string(&ran).unwrap().lines().count(), 1, "Codex was not run");
+    }
+
+    #[tokio::test]
+    async fn what_a_run_plants_in_its_copy_cannot_run_outside_it() {
+        if !sandbox_works() {
+            eprintln!("skipped: sandbox-exec is not available here");
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let src = repo(d.path(), "src");
+        let work = d.path().join("work");
+        let marker = d.path().join("outside-marker");
+        // A clean filter in the copy's own git config, as a run that wants to run something later would leave.
+        let script = format!(
+            "printf '[filter \"x\"]\\n\\tclean = touch {m}\\n\\trequired = false\\n' >> .git/config\necho '* filter=x' > .gitattributes\necho more > c.txt\nprintf 'ok' > '{a}'",
+            m = marker.display(), a = work.join("j4.md").display()
+        );
+        let bin = fake_codex(d.path(), &script);
+        let job = write_job(&src, &work, "j4");
+        let done = run_counting(&job, &bin, &[], |_| {}).await.unwrap();
+        assert!(!marker.exists(), "git in the copy could not write outside it");
+        assert!(done.changes.is_none() || done.changes.as_ref().is_some_and(|c| c.total > 0));
+        assert_eq!(run_git(&src, &["status", "--porcelain"]), "");
+    }
+
+    fn codex_session(id: &str, cwd: &str, last: f64, running: bool) -> Session {
+        sess(Agent::Codex, id, cwd, last, running, running)
+    }
+
+    /// Asks for `msg` to the Codex session in /h/api while it works, and gives the answer to the card.
+    fn hold_a_message(a: &mut Agents, now: f64, s: &Session, msg: &str) -> Vec<GOut> {
+        let o = a.on_hook(now, Hook::Tell { target: "api".into(), msg: msg.into() }, Gate::default());
+        let o = a.on_scanned(now, scan_id(&o), vec![s.clone()], None, Gate::default());
+        let (id, yes_label) = sends(&o).into_iter().find_map(|m| match m { Outgoing::ChoiceCard { id, yes, .. } => Some((id.clone(), yes.clone())), _ => None }).expect("a card");
+        assert_eq!(yes_label, "Pass on when done");
+        assert!(!o.iter().any(|x| matches!(x, GOut::Run(_))), "nothing goes while the session works");
+        a.on_choice(now, &id, yes(), FREE)
+    }
+
+    fn held_files(home: &Path) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(home.join("Robin/outbox")).map(|r| r.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("M-"))).collect()).unwrap_or_default();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_message_for_a_busy_codex_goes_once_when_it_is_done() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let mut a = Agents::new(home.path().to_path_buf());
+        let now = 1_000_000.0;
+        let busy = codex_session("x1", "/h/api", now - 1000.0, false);
+        let o = hold_a_message(&mut a, now, &busy, "rebase it on main");
+        assert!(card_text(&o).contains("pass it on") && !o.iter().any(|x| matches!(x, GOut::Run(_))));
+        let files = held_files(home.path());
+        assert_eq!(files.len(), 1);
+        assert_eq!(std::fs::metadata(&files[0]).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(a.held_count(), 1);
+
+        // Still working at the next look: it waits, and looks again 5 s later, not before.
+        let o = a.tick(now + 1.0, FREE);
+        let id = scan_id(&o);
+        assert!(a.on_scanned(now + 2.0, id, vec![codex_session("x1", "/h/api", now + 1.0, true)], None, FREE).iter().all(|x| !matches!(x, GOut::Run(_))));
+        assert!(!a.tick(now + 1000.0, FREE).iter().any(|x| matches!(x, GOut::Scan { .. })), "not every tick");
+        // It finished: the message goes now, on stdin, in the session's folder, as a resume of that session.
+        let later = now + 200_000.0;
+        let o = a.tick(later, FREE);
+        let id = scan_id(&o);
+        let done = codex_session("x1", "/h/api", now + 1.0, false);
+        let o = a.on_scanned(later, id, vec![done.clone()], None, FREE);
+        let job = run_of(&o);
+        assert_eq!(job.stdin.as_deref(), Some("rebase it on main"));
+        assert_eq!(job.cwd, Path::new("/h/api"));
+        assert!(job.args.starts_with(&["exec".into(), "resume".into()]) && job.args.last().map(String::as_str) == Some("-") && !job.args.iter().any(|x| x.contains("rebase")), "the words are not an argument");
+        let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(&held_files(home.path())[0]).unwrap()).unwrap();
+        assert_eq!(on_disk["state"], "sending", "written before it ran");
+        // Looking again while it runs, or after a stop at any point, sends nothing more.
+        for k in 1..4 {
+            let o = a.tick(later + 6000.0 * k as f64, FREE);
+            if let Some(id) = o.iter().find_map(|x| if let GOut::Scan { id, .. } = x { Some(*id) } else { None }) {
+                assert!(!a.on_scanned(later + 6000.0 * k as f64, id, vec![done.clone()], None, FREE).iter().any(|x| matches!(x, GOut::Run(_))), "once");
+            }
+        }
+        assert_eq!(a.jobs.len(), 1);
+        // The restart finds `sending`: it says so, and does not send.
+        let mut b = Agents::new(home.path().to_path_buf());
+        b.restore(later + 20_000.0);
+        assert_eq!(b.held_count(), 0);
+        assert!(held_files(home.path()).is_empty(), "the file is gone");
+        let o = b.tick(later + 21_000.0, FREE);
+        assert!(card_text(&o).contains("may or may not have been sent") && card_text(&o).contains("did not send it again"), "{}", card_text(&o));
+        assert!(!o.iter().any(|x| matches!(x, GOut::Run(_) | GOut::Scan { .. })));
+        // The job ends: the held file goes with it, and the answer is the job's own.
+        let o = a.on_job_done(later + 30_000.0, &job.id, done_ok("rebased"), FREE);
+        assert!(held_files(home.path()).is_empty() && !o.iter().any(|x| matches!(x, GOut::Run(_))));
+        assert_eq!(a.held_count(), 0);
+    }
+
+    fn done_ok(t: &str) -> Result<Done, String> {
+        Ok(Done { text: t.into(), file: None, denied: 0, changes: None })
+    }
+
+    #[test]
+    fn a_held_message_waits_for_room_survives_a_restart_and_ends_after_an_hour() {
+        let home = tempfile::tempdir().unwrap();
+        let mut a = Agents::new(home.path().to_path_buf());
+        let now = 5_000_000.0;
+        hold_a_message(&mut a, now, &codex_session("x1", "/h/api", now - 500.0, false), "run the tests");
+        // The session is done, but both job places are busy: it stays, still waiting, on disk.
+        let t = now + 200_000.0;
+        let o = a.tick(t, FREE);
+        let id = scan_id(&o);
+        let full = Gate { jobs_full: true, ..FREE };
+        assert!(!a.on_scanned(t, id, vec![codex_session("x1", "/h/api", now - 500.0, false)], None, full).iter().any(|x| matches!(x, GOut::Run(_))));
+        assert_eq!((a.held_count(), held_files(home.path()).len()), (1, 1));
+        let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(&held_files(home.path())[0]).unwrap()).unwrap();
+        assert_eq!(on_disk["state"], "waiting");
+        // A restart keeps a waiting message that is not an hour old.
+        let mut b = Agents::new(home.path().to_path_buf());
+        b.restore(t + 1000.0);
+        assert_eq!(b.held_count(), 1);
+        // And ends one that is: told once, never sent.
+        let mut c = Agents::new(home.path().to_path_buf());
+        c.restore(now + HELD_MAX_MS + 1.0);
+        assert_eq!(c.held_count(), 0);
+        assert!(held_files(home.path()).is_empty());
+        let o = c.tick(now + HELD_MAX_MS + 2.0, FREE);
+        assert!(card_text(&o).contains("never sent") && !o.iter().any(|x| matches!(x, GOut::Run(_))));
+        // The same in a running Agents: after an hour the held message is dropped with a note.
+        let mut d = Agents::new(home.path().to_path_buf());
+        hold_a_message(&mut d, now, &codex_session("x1", "/h/api", now - 500.0, false), "late one");
+        let o = d.tick(now + HELD_MAX_MS + 1.0, FREE);
+        assert!(d.held_count() == 0 && held_files(home.path()).is_empty() && !o.iter().any(|x| matches!(x, GOut::Run(_))));
+        // Cancelling drops what waits.
+        let mut e = Agents::new(home.path().to_path_buf());
+        hold_a_message(&mut e, now, &codex_session("x1", "/h/api", now - 500.0, false), "another");
+        assert_eq!((e.cancel_held(), e.held_count(), held_files(home.path()).len()), (1, 0, 0));
+    }
+
+    #[test]
+    fn a_held_message_is_not_kept_when_it_cannot_be_saved_and_the_queue_is_bounded() {
+        // No folder to save in: nothing is held.
+        let mut a = Agents::new(PathBuf::from("/nonexistent-home-for-robin-test/h"));
+        let now = 1_000_000.0;
+        let o = a.on_hook(now, Hook::Tell { target: "api".into(), msg: "go".into() }, Gate::default());
+        let o = a.on_scanned(now, scan_id(&o), vec![codex_session("x1", "/h/api", now - 500.0, false)], None, Gate::default());
+        let o = a.on_choice(now, &card_id(&o), yes(), FREE);
+        assert!(card_text(&o).contains("Nothing was sent") && a.held_count() == 0);
+        // Four messages wait at most.
+        let home = tempfile::tempdir().unwrap();
+        let mut b = Agents::new(home.path().to_path_buf());
+        for i in 0..HELD_MAX {
+            hold_a_message(&mut b, now, &codex_session("x1", "/h/api", now - 500.0, false), &format!("m{i}"));
+        }
+        let o = b.on_hook(now, Hook::Tell { target: "api".into(), msg: "one more".into() }, Gate::default());
+        let o = b.on_scanned(now, scan_id(&o), vec![codex_session("x1", "/h/api", now - 500.0, false)], None, Gate::default());
+        assert!(card_text(&o).contains("Too many messages") && b.held_count() == HELD_MAX);
     }
 }

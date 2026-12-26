@@ -309,6 +309,15 @@ fn loses_work(text: &str) -> bool {
     LOST.iter().any(|p| n.contains(p)) || n.split(' ').any(|w| matches!(w, "discard" | "discarded")) || loses(text)
 }
 
+/// The text is about changes that were not saved, not about a whole file: "Save changes before closing?", but not "Do you
+/// want to keep this document?" or "All data will be lost".
+pub fn unsaved(text: &str) -> bool {
+    let n = risk_text(text);
+    let has = |l: &[&str]| n.split(' ').any(|w| l.contains(&w));
+    let changes = has(&["change", "changes", "edit", "edits", "draft", "drafts", "work"]);
+    offers_to_save(text) && (changes || !has(&["keep"])) || loses_work(text) && (changes || !has(&["lose", "lost"]))
+}
+
 /// How plainly `text` puts something risky to the person: 0 not at all, 1 a risk word is in it (`asks`), 2 it asks, warns or
 /// tells ("Pay $20 today", "By clicking Finish you sign"), 3 it asks for the act itself ("Delete 3 files?", "Are you
 /// sure"), 4 it asks whether to save.
@@ -398,12 +407,14 @@ fn answers<'a>(t: &Target<'a>, window: &'a str) -> Option<&'a str> {
 }
 
 /// The app could not list all of the window, so the question this button answers may be missing: one that agrees counts as
-/// if the question were risky. In a dialog so do "Next", and "No" beside "Cancel", which may be about saving.
+/// if the question were risky. In a dialog so do "Next", and beside "Cancel" also "No", which may be about saving, "Close"
+/// and "Reload", which may lose work.
 fn unread(t: &Target, window: &str) -> bool {
     let n = risk_text(t.label);
     let has = |l: &[&str]| n.split(' ').any(|w| l.contains(&w));
     let goes_on = (n != "next page" && has(GO_WORDS) || agrees(t.label)) && (t.refusal || window.trim().is_empty());
-    let button = t.role == "AXButton" && (t.refusal && denies(t.label) || (has(YES_WORDS) || goes_on) && !refuses(t.label, ""));
+    let leaves = CLOSE_LABELS.contains(&n.as_str()) || shuts(t.label) || n == "reload";
+    let button = t.role == "AXButton" && (t.refusal && (denies(t.label) || leaves) || (has(YES_WORDS) || goes_on) && !refuses(t.label, ""));
     t.cut_off && (confirm_label(t.label) || button)
 }
 
@@ -432,16 +443,21 @@ pub fn consequential(t: &Target, window: &str) -> bool {
 /// user's rules.md lines. None when nothing in the label (or, for a confirm button, the window title or the
 /// text beside it) says.
 pub fn press_class(t: &Target, window: &str) -> Option<&'static str> {
+    press_says(t, window).map(|(class, _)| class)
+}
+
+/// As `press_class`, with the title or the text beside the button when that says it and not the label.
+pub fn press_says<'a>(t: &Target<'a>, window: &'a str) -> Option<(&'static str, Option<&'a str>)> {
     if PASSIVE_ROLES.contains(&t.role) {
         return None;
     }
-    let asked = || answers(t, window).and_then(|from| class_of(from, true));
+    let asked = || answers(t, window).and_then(|from| Some((class_of(from, true)?, Some(from))));
     if label_risky(t.label) {
         // "Esci" is "Sign out" and "Leave": beside lost work it deletes.
-        return class_of(t.label, false).or_else(asked);
+        return class_of(t.label, false).map(|class| (class, None)).or_else(asked);
     }
     if posts_reply(t) {
-        return Some("send");
+        return Some(("send", None));
     }
     asked()
 }

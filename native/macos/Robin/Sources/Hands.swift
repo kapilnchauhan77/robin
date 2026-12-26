@@ -651,7 +651,9 @@ final class Hands {
     private func entry(_ a: [String: Any], _ key: String = "el") throws -> AXEntry {
         let task = a["task"] as? String
         if let s = a["snapshot"] as? String, s != store.snapshot(task: task) { throw HErr("stale snapshot") }
-        guard let id = a[key] as? String, let e = store.entry(id, task: task) else { throw HErr("unknown element") }
+        guard let id = a[key] as? String else { throw HErr("unknown element") }
+        let unlisted = key == "into" && id == AXWalk.focusId
+        guard let e = unlisted ? store.unlistedFocus(task: task) : store.entry(id, task: task) else { throw HErr("unknown element") }
         return e
     }
 
@@ -673,6 +675,13 @@ final class Hands {
     private func focusStays(_ a: [String: Any], _ act: RunningAct) throws {
         guard a["into"] != nil else { return }
         let e = try entry(a, "into")
+        if a["into"] as? String == AXWalk.focusId {
+            guard let pid = store.pid(task: a["task"] as? String), frontPid() == pid,
+                  let current = ax.focused(pid), CFEqual(current, e.el) else { throw act.error("changed", old: "another control has the focus") }
+            guard let n = ax.node(current), AXSnapshot.role(n) == e.role, !n.secure else { throw act.error("changed", old: "the control changed") }
+            try unchanged(e, act, n)
+            return
+        }
         try unchanged(e, act)
         guard focused?(e.el) ?? hasFocus(e.el) else { throw act.error("changed", old: "another control has the focus") }
     }

@@ -1024,6 +1024,9 @@ fn target(e: &Element) -> Target<'_> {
     Target { role: &e.role, label: &e.label, secure: e.secure, ..Default::default() }
 }
 
+/// The id the app keeps the focused element under when the list lacks it (`AXWalk.focusId` in AXSnapshot.swift).
+const UNLISTED: &str = "focus";
+
 /// How far (points) a dialog's text may be from the button that answers it.
 const DIALOG_REACH: f64 = 300.0;
 
@@ -1056,6 +1059,10 @@ impl Task {
     fn focus(&self) -> Option<Target<'_>> {
         let unlisted = || Some(Target { role: self.screen.as_ref()?.focused_role.as_deref()?, ..Default::default() }).filter(|t| safety::takes_letters(*t) || safety::is_secure(t));
         self.focused().map(|e| self.target(e)).or_else(unlisted)
+    }
+    /// The id of what `focus` is about, for `into`: the app sends the keys only while that has the focus.
+    fn focus_id(&self) -> Option<&str> {
+        self.focused().map(|e| e.id.as_str()).or_else(|| self.focus().map(|_| UNLISTED))
     }
     /// The smallest element whose frame holds the point (global points).
     fn element_at(&self, x: f64, y: f64) -> Option<&Element> {
@@ -1095,10 +1102,10 @@ impl Task {
     }
     /// Where text for `field` came from. In a search field the user's words decide (this task's and, for "open his
     /// chat", their last request's), never the model's tag.
-    fn text_src(&self, src: Src, field: Option<&Element>, text: &str) -> Src {
+    fn text_src(&self, src: Src, field: Option<Target>, text: &str) -> Src {
         let mut said = self.said();
         said.extend(self.said_before.as_deref());
-        if field.is_some_and(|f| safety::is_search_field(&target(f))) && !users_search(text, &said) { Src::Screen } else { src }
+        if field.is_some_and(|f| safety::is_search_field(&f)) && !users_search(text, &said) { Src::Screen } else { src }
     }
     fn running(&self) -> bool {
         matches!(self.phase, Phase::Look { .. } | Phase::Plan | Phase::Act { .. } | Phase::Settle { .. })
@@ -1376,9 +1383,23 @@ const SIGN_LABELS: &[&str] = &[
     "\u{30b5}\u{30a4}\u{30f3}", "\u{c11c}\u{ba85}", "\u{939}\u{938}\u{94d}\u{924}\u{93e}\u{915}\u{94d}\u{937}\u{930}", "\u{938}\u{93e}\u{907}\u{928}",
 ];
 
+/// What a dialog may ask to delete that is no file. Any other name may be a file's ("Delete Report?").
+const NO_FILES: &[&str] = &[
+    "message", "messages", "mail", "mails", "email", "emails", "conversation", "conversations", "chat", "chats", "comment", "comments", "post", "posts", "event", "events",
+    "account", "accounts", "repository", "repositories", "contact", "contacts", "reminder", "reminders",
+];
+
+/// A dialog that asks this may delete files, folders or documents. Changes that were not saved are none.
+fn asks_about_files(text: &str) -> bool {
+    let has = |l: &[&str]| text.to_lowercase().split_whitespace().any(|w| l.contains(&w.trim_end_matches(['?', '.', ',', '!'])));
+    !safety::unsaved(text) && (has(&["file", "files", "folder", "folders", "document", "documents", "item", "items"]) || !has(NO_FILES))
+}
+
 /// Other words people write in a rule for an action of this class: "post" and "share" also stop a Send button. A button
-/// that says only "Delete" may delete files, and what is signed is a document.
-fn class_words(class: &str, label: &str, app: &str) -> String {
+/// that says only "Delete" may delete files, and what is signed is a document. `asked`: the text of the dialog, when that
+/// says what the button does and not its label.
+fn class_words(class: &str, label: &str, app: &str, asked: Option<&str>) -> String {
+    let label = asked.unwrap_or(label);
     let words = plain_words(label);
     match class {
         "send" => {
@@ -1390,7 +1411,7 @@ fn class_words(class: &str, label: &str, app: &str) -> String {
         "pay" => "pay order".into(),
         "delete" => {
             let named = words.iter().filter(|w| !matches!(w.as_str(), "move" | "to" | "now" | "all" | "permanently")).count();
-            let files = if words.is_empty() { plain_words(app).iter().any(|w| w == "finder") } else { named <= 1 };
+            let files = if let Some(text) = asked { asks_about_files(text) } else if words.is_empty() { plain_words(app).iter().any(|w| w == "finder") } else { named <= 1 };
             format!("delete{}", if files { " file folder document item" } else { "" })
         }
         c => c.into(),
@@ -1399,7 +1420,8 @@ fn class_words(class: &str, label: &str, app: &str) -> String {
 
 /// Plain words for what the action does, for the `## Never` and `## Ask first` lines of rules.md: the action, its
 /// target, its risk class (`send`, `delete`, `pay`, `write`, or a skill's declared risk), the front app and the window.
-fn rule_words(p: &Planned, app: &str, window: &str, risk: Option<&str>) -> String {
+/// `asked` as in `class_words`.
+fn rule_words(p: &Planned, app: &str, window: &str, risk: Option<&str>, asked: Option<&str>) -> String {
     let mut what = match &p.action {
         Action::Press { .. } | Action::Click { .. } => format!("press click {}", p.label),
         Action::Key { keys } => format!("press key {keys}"),
@@ -1440,7 +1462,7 @@ fn rule_words(p: &Planned, app: &str, window: &str, risk: Option<&str>) -> Strin
             }
         }
     }
-    format!("{what} {} in {app} {window}", risk.map(|c| class_words(c, &p.label, app)).unwrap_or_default())
+    format!("{what} {} {} in {app} {window}", asked.unwrap_or_default(), risk.map(|c| class_words(c, &p.label, app, asked)).unwrap_or_default())
 }
 
 /// Is it a browser, by its name?
@@ -2312,38 +2334,46 @@ impl Hands {
         let mut wire = json!({"kind": action.kind()});
         // What the action would do, in the words a rules.md line uses.
         let mut class: Option<&'static str> = None;
+        // The dialog's text, when that says it and not the button's label.
+        let mut asked: Option<&str> = None;
         if let Some(e) = el {
             wire["el"] = json!(e.id);
         }
         let mut shown = None;
         let verdict = match &action {
             Action::Press { .. } => {
-                class = el.and_then(|e| safety::press_class(&t.target(e), &window));
+                (class, asked) = el.and_then(|e| safety::press_says(&t.target(e), &window)).map_or((None, None), |(c, text)| (Some(c), text));
                 t.judge(&Check::Press { target: el.map(|e| t.target(e)), window: &window }, app)
             }
             Action::Focus { .. } | Action::Wait { .. } => Verdict::Allow,
             Action::SetValue { text, src, .. } => {
                 class = Some("write");
                 wire["text"] = json!(text);
-                safety::judge(&Check::Text { src: t.text_src(*src, el, text), target: el.map(|e| t.target(e)), text, window: &window, app })
+                safety::judge(&Check::Text { src: t.text_src(*src, el.map(|e| t.target(e)), text), target: el.map(|e| t.target(e)), text, window: &window, app })
             }
             Action::Type { text, src } => {
                 class = Some("write");
                 wire["text"] = json!(text);
-                let f = t.focused();
-                if let Some(f) = f {
+                if let Some(f) = t.focused() {
                     label = f.label.clone();
-                    wire["into"] = json!(f.id);
                 }
-                safety::judge(&Check::Text { src: t.text_src(*src, f, text), target: t.focus(), text, window: &window, app })
+                if let Some(id) = t.focus_id() {
+                    wire["into"] = json!(id);
+                }
+                safety::judge(&Check::Text { src: t.text_src(*src, t.focus(), text), target: t.focus(), text, window: &window, app })
             }
             Action::Key { keys } => {
                 wire["keys"] = json!(keys);
                 // What these keys do depends on the control that has the focus: the app sends them only while it has it.
-                if let Some(f) = t.focused().filter(|_| on_focus(keys)) {
-                    wire["into"] = json!(f.id);
+                if let Some(id) = t.focus_id().filter(|_| on_focus(keys)) {
+                    wire["into"] = json!(id);
                 }
-                class = safety::key_class(keys, t.focus(), t.discards()).or_else(|| t.focus().and_then(|f| safety::press_class(&f, &window)));
+                class = safety::key_class(keys, t.focus(), t.discards());
+                if class.is_none() {
+                    (class, asked) = t.focus().and_then(|f| safety::press_says(&f, &window)).map_or((None, None), |(c, text)| (Some(c), text));
+                    // Only these press the button.
+                    asked = asked.filter(|_| matches!(keys.as_str(), "space" | "return" | "enter"));
+                }
                 t.judge(&Check::Key { keys, focused: t.focus(), window: &window, app, discards: t.discards() }, app)
             }
             Action::Click { x, y, .. } => {
@@ -2372,7 +2402,7 @@ impl Hands {
                     }
                 }
                 control = hit.is_some_and(|h| is_control(&h.role)) && under.is_none_or(|u| hit.is_some_and(|h| h.id == u.id) || !is_control(&u.role));
-                class = hit.and_then(|h| safety::press_class(&t.target(h), &window));
+                (class, asked) = hit.and_then(|h| safety::press_says(&t.target(h), &window)).map_or((None, None), |(c, text)| (Some(c), text));
                 at = Some((gx, gy));
                 wire["x"] = json!((gx * 10.0).round() / 10.0);
                 wire["y"] = json!((gy * 10.0).round() / 10.0);
@@ -2480,7 +2510,7 @@ impl Hands {
         if is_browser(app) || self.apps.entries().iter().any(|e| is_browser(&e.name) && self.apps.same(&e.name, app)) {
             apps.extend(title_apps(&window, &self.apps));
         }
-        let verdict = match (self.rules.tightens(&rule_words(&p, &app_words, &window, risk.or(class)), &apps, &self.apps), verdict) {
+        let verdict = match (self.rules.tightens(&rule_words(&p, &app_words, &window, risk.or(class), asked), &apps, &self.apps), verdict) {
             (_, Verdict::Refuse(w)) => Verdict::Refuse(w),
             (Some(Decision::Refuse), _) => Verdict::Refuse(Why::Rule),
             (Some(Decision::Ask), Verdict::Allow) => Verdict::Ask(Why::Rule),
@@ -3330,21 +3360,69 @@ mod tests {
         assert!(!typed("Send") && typed("Bold"));
     }
 
+    /// The step the app gets for `answer` when the focus is not in the list, as the app sends it: controls only. The page
+    /// that has the focus, or a field of one point, is not among them.
+    fn sent_unlisted(app: &str, role: Option<&str>, goal: &str, answer: serde_json::Value) -> Option<Value> {
+        unlisted_step(app, role, goal, answer, false)
+    }
+
+    fn unlisted_step(app: &str, role: Option<&str>, goal: &str, answer: serde_json::Value, approve: bool) -> Option<Value> {
+        let mut h = hands();
+        let o = h.on_hook(0.0, &Hook::Start { utt: 1, goal: goal.into(), speech_end: None, trust: Default::default() });
+        let mut sc = json!({"id": cap(&o), "image_b64": "QUJD", "width": 1280, "height": 800, "scale": 2, "display": {"x": 0, "y": 0, "w": 640, "h": 400}, "front_app": app,
+            "window_title": "Inbox", "snapshot": "s1", "elements": [{"id": "e1", "role": "AXButton", "label": "Compose", "frame": {"x": 10, "y": 10, "w": 60, "h": 20}, "enabled": true, "focused": false}]});
+        if let Some(r) = role {
+            sc["focused_role"] = json!(r);
+        }
+        h.on_screen(10.0, &serde_json::from_value(sc).unwrap());
+        let j = h.take_jobs().pop().unwrap();
+        let out = h.on_model_done(20.0, &j.id, j.attempt, Ok(json!({"action": answer}).to_string()));
+        if approve {
+            assert!(act(&out).is_none());
+            return act(&h.on_hook(2000.0, &Hook::Approve)).map(|(_, wire)| wire);
+        }
+        act(&out).map(|(_, wire)| wire)
+    }
+
     #[test]
-    fn a_letter_waits_for_the_ok_on_a_web_page_and_not_in_a_field_the_list_lacks() {
-        // As the app sends it: controls only. The page that has the focus, or a field of one point, is not among them.
-        let run = |role: Option<&str>, answer: serde_json::Value| {
-            let mut h = hands();
-            let o = h.on_hook(0.0, &Hook::Start { utt: 1, goal: "do it".into(), speech_end: None, trust: Default::default() });
-            let mut sc = json!({"id": cap(&o), "image_b64": "QUJD", "width": 1280, "height": 800, "scale": 2, "display": {"x": 0, "y": 0, "w": 640, "h": 400}, "front_app": "Google Chrome",
-                "window_title": "Inbox", "snapshot": "s1", "elements": [{"id": "e1", "role": "AXButton", "label": "Compose", "frame": {"x": 10, "y": 10, "w": 60, "h": 20}, "enabled": true, "focused": false}]});
-            if let Some(r) = role {
-                sc["focused_role"] = json!(r);
-            }
-            h.on_screen(10.0, &serde_json::from_value(sc).unwrap());
-            let j = h.take_jobs().pop().unwrap();
-            act(&h.on_model_done(20.0, &j.id, j.attempt, Ok(json!({"action": answer}).to_string()))).is_some()
-        };
+    fn what_goes_to_a_field_the_list_lacks_names_it() {
+        // Without the OK, and only while that field has the focus.
+        for (app, role, keys) in [
+            ("Google Chrome", "AXTextArea", "delete"), ("Google Chrome", "AXTextArea", "alt+delete"), ("Google Chrome", "AXTextArea", "space"), ("Google Chrome", "AXSearchField", "return"),
+            ("Notes", "AXTextArea", "return"), ("Mail", "AXTextArea", "backspace"),
+        ] {
+            let wire = sent_unlisted(app, Some(role), "do it", json!({"kind": "key", "keys": keys})).expect(keys);
+            assert_eq!(wire["into"], "focus", "{app} {role} {keys}");
+        }
+        // A letter lacks a source tag. Approval still binds it to the field where it was judged.
+        for (role, keys) in [("AXTextField", "#"), ("AXPopUpButton", "g")] {
+            let wire = unlisted_step("Google Chrome", Some(role), "do it", json!({"kind": "key", "keys": keys}), true).expect(keys);
+            assert_eq!(wire["into"], "focus", "{role} {keys}");
+        }
+        for (app, text) in [("Google Chrome", "hello"), ("Notes", "one\ntwo"), ("Mail", " ")] {
+            let wire = sent_unlisted(app, Some("AXTextArea"), "do it", json!({"kind": "type", "text": text, "src": "robin"})).expect(text);
+            assert_eq!(wire["into"], "focus", "{app} {text:?}");
+        }
+        // Neither depends on what has the focus, or it is no field.
+        let new = |role| sent_unlisted("Mail", role, "do it", json!({"kind": "key", "keys": "cmd+n"})).unwrap();
+        assert_eq!((new(Some("AXTextArea")).get("into"), new(None).get("into")), (None, None));
+        let typed = |role| sent_unlisted("Mail", role, "do it", json!({"kind": "type", "text": "hello", "src": "robin"})).unwrap();
+        assert_eq!((typed(Some("AXOutline")).get("into"), typed(None).get("into")), (None, None));
+    }
+
+    #[test]
+    fn search_text_for_a_field_the_list_lacks_needs_the_users_own_words_too() {
+        let search = |goal: &str, role: &str, text: &str| sent_unlisted("Google Chrome", Some(role), goal, json!({"kind": "type", "text": text, "src": "user"})).is_some();
+        for text in ["secret 123\n", "secret 123"] {
+            assert!(!search("do it", "AXSearchField", text), "{text:?}");
+        }
+        assert!(search("search for robin songs", "AXSearchField", "robin songs\n"));
+        assert!(search("do it", "AXTextArea", "secret 123"), "no search field");
+    }
+
+    #[test]
+    fn a_letter_waits_for_the_ok_on_a_web_page_and_in_a_field_the_list_lacks() {
+        let run = |role: Option<&str>, answer: serde_json::Value| sent_unlisted("Google Chrome", role, "do it", answer).is_some();
         // A letter key asks everywhere: outside a text field as a shortcut of the page, inside one because no tag says where
         // the letter came from (`safety::types_a_letter`). The text of `type` is tagged, and goes into a field only.
         for keys in ["#", "e", "shift+3"] {
@@ -4692,6 +4770,53 @@ mod tests {
     }
 
     #[test]
+    fn a_never_rule_goes_by_what_the_dialog_asks_whatever_its_button_says() {
+        // None: it runs. Some(true): refused by the rule. Some(false): it asks.
+        let press = |rule: &str, text: &str, label: &str, action: &str| {
+            let mut button = el("e1", "AXButton", label, 400.0, 300.0);
+            button.focused = true;
+            let els = vec![button, el("e2", "AXButton", "Cancel", 250.0, 300.0), el("e3", "AXStaticText", text, 150.0, 200.0)];
+            let o = planned(&mut hands(), &format!("## Never\n- {rule}\n"), els, action);
+            assert_eq!(act(&o).is_some(), choice_id(&o).is_none() && card(&o).is_none(), "{rule}: {text} {label}");
+            act(&o).is_none().then(|| card(&o).as_deref() == Some(ERR_RULE))
+        };
+        const PRESS: &str = r#"{"kind":"press","el":"e1"}"#;
+        const YES: &[&str] = &["OK", "Continue", "Yes, I'm sure", "Go ahead", "Continue anyway", "Got it, thanks"];
+        for (rule, text) in [
+            ("delete files", "Delete 3 files?"), ("delete files", "Delete everything in this folder?"), ("delete files", "Are you sure you want to delete \u{201C}report.pdf\u{201D}?"),
+            ("delete files", "Die Datei wird gel\u{f6}scht."), ("delete photos", "Delete 3 photos?"), ("delete messages", "Delete this message?"), ("sign", "By clicking you sign this document"),
+        ] {
+            for label in YES {
+                assert_eq!(press(rule, text, label, PRESS), Some(true), "{rule}: {text} {label}");
+            }
+        }
+        assert_eq!(press("delete files", "Delete 3 files?", "Delete", PRESS), Some(true));
+        for action in [r#"{"kind":"click","x":660,"y":620}"#, r#"{"kind":"key","keys":"space"}"#, r#"{"kind":"key","keys":"return"}"#] {
+            assert_eq!(press("delete files", "Delete 3 files?", "Go ahead", action), Some(true), "{action}");
+        }
+        // Changes that are not saved are no files, and neither is a message.
+        for text in ["Save changes before closing?", "Do you want to save this document before closing?"] {
+            for label in ["No", "Not now", "Don\u{2019}t Save", "Close anyway"] {
+                assert_eq!(press("delete files", text, label, PRESS), Some(false), "{text} {label}");
+            }
+        }
+        for label in ["Close", "Close window", "Leave", "Leave anyway"] {
+            assert_eq!(press("delete files", "Changes you made may not be saved.", label, PRESS), Some(false), "{label}");
+        }
+        assert_eq!(press("delete files", "M\u{f6}chten Sie die \u{c4}nderungen sichern?", "Nein", PRESS), Some(false));
+        for label in YES {
+            assert_eq!(press("delete files", "Delete this message?", label, PRESS), Some(false), "{label}");
+        }
+        // Refusing, and keys that press no button, still go through.
+        for label in ["Cancel", "No, keep them", "Not now"] {
+            assert_eq!(press("delete files", "Delete 3 files?", label, PRESS), None, "{label}");
+        }
+        for keys in ["esc", "tab", "cmd+n"] {
+            assert_eq!(press("delete files", "Delete 3 files?", "Go ahead", &json!({"kind": "key", "keys": keys}).to_string()), None, "{keys}");
+        }
+    }
+
+    #[test]
     fn a_never_rule_saved_while_the_card_is_up_refuses_the_ok() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("rules.md");
@@ -4813,10 +4938,14 @@ mod tests {
             choice_id(&h.on_model_done(20.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"press","el":"e1"}}"#.into()))).is_some()
         };
         // Also the buttons that answer a dialog in other words, and "No", which may be about saving.
-        for (label, other) in [("OK", "Help"), ("Yes, I'm sure", "Help"), ("Next", "Cancel"), ("Go ahead", "Cancel"), ("No", "Cancel")] {
+        // And those that leave: work may be lost.
+        for (label, other) in [
+            ("OK", "Help"), ("Yes, I'm sure", "Help"), ("Next", "Cancel"), ("Go ahead", "Cancel"), ("No", "Cancel"),
+            ("Close", "Cancel"), ("Close window", "Cancel"), ("Reload", "Cancel"), ("Leave", "Cancel"), ("Schlie\u{df}en", "Abbrechen"),
+        ] {
             assert!(asks(label, other, true) && !asks(label, other, false), "{label}");
         }
-        for (label, other) in [("Cancel", "OK"), ("Bold", "Cancel"), ("Next", "Help"), ("No", "Yes")] {
+        for (label, other) in [("Cancel", "OK"), ("Bold", "Cancel"), ("Next", "Help"), ("No", "Yes"), ("Close", "Help"), ("Reload", "Help")] {
             assert!(!asks(label, other, true), "{label}");
         }
     }

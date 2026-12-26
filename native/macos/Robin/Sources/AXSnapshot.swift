@@ -84,6 +84,9 @@ struct AXWalk: @unchecked Sendable {
     var pid: pid_t?
     /// The role of the focused element, which `rows` may lack (a web page, a field of one point).
     var focusedRole: String?
+    /// Only the destination of keys and text. This id never names a row.
+    static let focusId = "focus"
+    var unlistedFocus: AXEntry?
 
     /// Of role, label, value and state of all rows. `except`: a field that Robin typed into. Its text does not count
     /// then, and neither does where the keyboard is, which came along.
@@ -173,6 +176,7 @@ final class ElementStore {
 
     /// `task`: whose look it was. nil, or a task without a look: the latest one.
     func entry(_ id: String, task: String? = nil) -> AXEntry? { (known(task) ?? latest).entries[id] }
+    func unlistedFocus(task: String?) -> AXEntry? { (known(task) ?? latest).last.unlistedFocus }
     func snapshot(task: String? = nil) -> String { (known(task) ?? latest).snapshot }
     /// The process the elements of a look are from.
     func pid(task: String? = nil) -> pid_t? { (known(task) ?? latest).pid }
@@ -535,6 +539,7 @@ enum AXSnapshot {
         (out.rows, out.cut) = w.list()
         out.menus = w.menus
         out.focusedRole = w.focusedRole
+        if !out.rows.contains(where: { $0.focused }) { out.unlistedFocus = w.focusEntry() }
         out.ms = Int((clock() - t0) * 1000)
         return out
     }
@@ -594,6 +599,12 @@ enum AXSnapshot {
         /// The role of what has the keyboard, which the rows may lack (a web page, a field of one point).
         private(set) var focusedRole: String?
         private var focus: AXUIElement?
+        private var atFocus: AXNode?
+
+        func focusEntry() -> AXEntry? {
+            guard let focus, let n = atFocus, !n.role.isEmpty else { return nil }
+            return AXEntry(el: focus, role: AXSnapshot.role(n), secure: n.secure, frame: n.frame ?? .zero, label: AXSnapshot.label(n, ax))
+        }
         /// Read already, or to be read in another part.
         private var done = Set<AXKey>()
         private var focusListed = false
@@ -605,7 +616,7 @@ enum AXSnapshot {
         func read(_ app: AXUIElement, _ win: AXUIElement?, menuOpen: Bool) {
             focus = ax.element(app, kAXFocusedUIElementAttribute)
             // What lies on top around the keyboard. A dialog that is not found here is still read with its window.
-            var top: AXUIElement?, topLayer = Layer.window, cur = focus ?? win, atFocus: AXNode?
+            var top: AXUIElement?, topLayer = Layer.window, cur = focus ?? win
             for i in 0..<maxDepth where i == 0 || !soon() {
                 guard let el = cur, let n = ax.node(el) else { break }
                 if i == 0, focus != nil { atFocus = n }

@@ -721,6 +721,37 @@ extension Tests {
         hasFocus = false
         for a in into { check(error(a) == "another control has the focus" && events.isEmpty, "the page moved the focus") }
 
+        // The same for a field that the list lacks. It need not say itself that it has the focus.
+        front = FakeScreen.app
+        let display = CGRect(x: 0, y: 0, width: 800, height: 500)
+        let window = screen.add("AXWindow", "Page", display)
+        screen.link(screen.app(front), kAXFocusedWindowAttribute, window)
+        let tiny = screen.add("AXTextArea", "Message", CGRect(x: 1, y: 1, width: 1, height: 1), in: window)
+        screen.focus = tiny
+        hands.label = nil
+        func unlistedLook() -> AXWalk {
+            AXSnapshot.walk(display: display, pid: front, reach: .task, ax: screen, trusted: true, windows: { [] }, clock: { 0 })
+        }
+        let fieldWalk = unlistedLook()
+        check(fieldWalk.focusedRole == "AXTextArea" && fieldWalk.rows.isEmpty, "robind gets only its role")
+        let unlisted = ElementStore.shared.replace(fieldWalk).snapshot
+        let toField: [[String: Any]] = [["kind": "key", "keys": "delete", "into": "focus"], ["kind": "type", "text": "a", "into": "focus"]]
+        func toFieldError(_ a: [String: Any]) -> String { events = []; return outcome(hands, s, a, snapshot: unlisted) }
+        for a in toField { check(toFieldError(a) == "none" && events == [.keyDown, .keyUp], "the field still has the focus") }
+        for gone in [button, nil] {
+            screen.focus = gone
+            for a in toField { check(toFieldError(a) == "another control has the focus" && events.isEmpty, "the page moved the focus off the field") }
+        }
+        screen.focus = tiny
+        check(toFieldError(["kind": "press", "el": "focus"]) == "unknown element" && screen.pressed == ["Continue"], "the hidden field is not a button")
+        screen.change(tiny) { $0.title = "Search" }
+        for a in toField { check(toFieldError(a) == "the control changed" && events.isEmpty, "the page made another field of it") }
+        screen.change(tiny) { $0.title = "Message"; $0.subrole = "AXSecureTextField" }
+        for a in toField { check(toFieldError(a) == "the control changed" && events.isEmpty, "the same field now hides passwords") }
+        check(unlistedLook().focusedRole == "AXSecureTextField", "a password field")
+        front = 1
+        hands.label = { _ in now }
+
         check(AXSnapshot.sameLabel("Pause, 0:42", "Pause, 0:43") && AXSnapshot.sameLabel("1:59:59 left", "2:00 left"), "a clock in a label runs on")
         check(!AXSnapshot.sameLabel("Pay 5 euros", "Pay 500 euros"), "an amount does not")
 

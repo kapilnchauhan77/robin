@@ -305,8 +305,17 @@ fn typed_words_follow_the_chosen_language_and_a_paste_never_approves() {
     };
     assert_eq!(typed("ja", &[]), vec![H::Approve]);
     assert!(!typed("yes", &[]).contains(&H::Approve), "an English yes typed in a German session");
-    assert!(typed("ja x", &[(3, 4)]).is_empty(), "a paste beside it");
-    assert!(typed("ja", &[(0, 2)]).is_empty(), "only a paste");
+    // A paste during a task is data for that task, even when the user typed a yes beside it.
+    let untrusted = |text: &str| H::Steer { text: text.into(), trust: crate::hands::Trust::Untrusted };
+    assert_eq!(typed("ja", &[(0, 2)]), vec![untrusted("ja")]);
+    for (locale, text, start) in [("de-DE", "ja x", 3), ("en-US", "yes x", 4)] {
+        let mut e = session(locale);
+        card(&mut e);
+        let out = e.on_typed(1100.0, text, &[(start, start + 1)]);
+        assert_eq!(hooks(&out), vec![&untrusted("x")], "{locale}");
+        assert!(!out.iter().any(|o| matches!(o, Out::Send(Outgoing::Card { text, .. }) if text == crate::engine::NO_SPOKEN_YES)),
+            "a clipboard entry is not a spoken reply");
+    }
     let mut e = session("de-DE");
     e.set_hands(1000.0, Mode::Running);
     assert_eq!(hooks(&e.on_typed(1100.0, "stopp", &[])), vec![&H::Stop]);

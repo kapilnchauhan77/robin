@@ -1,0 +1,45 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q --locked --offline -p robind --lib -- route::tests
+# defect: crates/robind/src/route.rs:558 edit: Accept a model whose account is unavailable.
+# exit: 101
+# digest: 0af48ea2f6d1cb69
+FAIL  model-by-voice. a planted defect made the check fail at crates/robind/src/route.rs:558: edit: Accept a model whose account is unavailable. (exit 101)
+warning: constant `RUN_MS_PER_TURN` is never used
+  --> crates/robind/src/hands/lines.rs:32:7
+   |
+32 | const RUN_MS_PER_TURN: f64 = 8000.0;
+   |       ^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `started` is never read
+   --> crates/robind/src/hands/lines.rs:326:5
+    |
+306 | pub(super) struct Run {
+    |                   --- field in this struct
+...
+326 |     started: f64,
+    |     ^^^^^^^
+
+
+running 22 tests
+.... 4/22
+route::tests::a_model_that_is_not_ready_or_cannot_do_it_changes_nothing --- FAILED
+.................
+failures:
+
+---- route::tests::a_model_that_is_not_ready_or_cannot_do_it_changes_nothing stdout ----
+
+thread 'route::tests::a_model_that_is_not_ready_or_cannot_do_it_changes_nothing' (139595270) panicked at crates/robind/src/route.rs:1150:9:
+assertion `left == right` failed
+  left: ("Opus for tasks and answers from now on.", false, false, None)
+ right: ("Opus isn’t set up.", true, true, None)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    route::tests::a_model_that_is_not_ready_or_cannot_do_it_changes_nothing
+
+test result: FAILED. 21 passed; 1 failed; 0 ignored; 0 measured; 1424 filtered out; finished in 0.02s
+
+error: test failed, to rerun pass `-p robind --lib`

@@ -337,3 +337,8 @@ ts	id	event	commit	hash	note	result
 2026-12-26T16:48:51Z	once-by-role	add	31fa2db	acaccc6b8eaa4ac3	A spoken one-time choice belongs to the next local task unless a different role is named. A question does not consume it. Stopping the task restores the normal model. A general pick leaves drawing unchanged and automatic clears outstanding choices.	unchecked
 2026-12-26T17:36:34Z	once-by-role	run	31fa2db	acaccc6b8eaa4ac3	exit 0, 156.6 s	holds
 2026-12-26T17:45:05Z	once-by-role	mutate	31fa2db	acaccc6b8eaa4ac3	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/once-by-role.txt	killed 3 of 3
+2026-12-26T11:47:39Z	model-by-voice	add	7754e34	b5485d514264bb5b	A whole model phrase sets exactly the roles it names for a ready model, a one-time pick saves nothing and is refused for drawing, a running task keeps its model, and an unready or incapable model changes nothing	unchecked
+2026-12-26T14:07:38Z	model-by-voice	run	7754e34	b5485d514264bb5b	exit 0, 159.9 s	holds
+2026-12-26T19:26:10Z	model-by-voice	run	aa3b8c2	fe2193ff697cc646	exit 0, 323.2 s	holds
+2026-12-26T19:46:28Z	model-by-voice	mutate	aa3b8c2	fe2193ff697cc646	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/model-by-voice.txt	killed 3 of 3
+2026-12-26T19:47:01Z	model-by-voice	sync	aa3b8c2	fe2193ff697cc646	Checked the role selector on aa3b8c2. Invalid models do not replace a ready one and a request for one role leaves the other roles unchanged. The affected tests caught all three injected routing faults.	holds

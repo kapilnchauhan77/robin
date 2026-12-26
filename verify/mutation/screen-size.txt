@@ -1,0 +1,27 @@
+$ ./verify/screen-size.sh
+mutate screen-size
+files native/macos/Robin/Sources/Screen.swift
+planted 12 edits from the list you wrote.
+killed    12. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     12 of 12 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    native/macos/Robin/Sources/Screen.swift:346  edit: the crop branch runs for the whole display instead of a crop. exit 1
+  killed    native/macos/Robin/Sources/Screen.swift:346  edit: a crop is sized as before: its own scale, enlarged to the width setting. exit 1
+  killed    native/macos/Robin/Sources/Screen.swift:347  edit: a width setting above the display's pixels upsamples a crop. exit 1
+  killed    native/macos/Robin/Sources/Screen.swift:348  edit: the crop width rounds to the nearest block instead of down. exit 1
+  killed    native/macos/Robin/Sources/Screen.swift:348  edit: the crop width rounds up and can exceed the display scale. exit 1
+  killed    native/macos/Robin/Sources/Screen.swift:348  edit: blocks of 16 shrink a crop more than necessary. exit 1
+  killed    native/macos/Robin/Sources/Screen.swift:348  edit: blocks of 4 are not JPEG blocks. exit 1
+  killed    native/macos/Robin/Sources/Screen.swift:349  edit: a part smaller than one pixel gets an empty picture. exit 1
+  killed    native/macos/Robin/Sources/Screen.swift:349  edit: a part narrower than 8 pixels gets an empty picture. exit 1
+  killed    native/macos/Robin/Sources/Screen.swift:347  edit: the scale is applied twice. exit 1
+  killed    native/macos/Robin/Sources/Screen.swift:338  edit: capture sizes a crop without the display. exit 1
+  killed    native/macos/Robin/Sources/Screen.swift:338  edit: capture ignores the crop. exit 1

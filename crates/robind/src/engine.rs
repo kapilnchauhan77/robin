@@ -6211,6 +6211,8 @@ mod tests {
         for o in [
             at_front("Mail").on_injected(1000.0, "Robin, reload"),
             at_front("Notes").on_typed(1000.0, "reload", &[]),
+            at_front("DB Browser for SQLite").on_typed(1000.0, "reload", &[]),
+            say(&mut at_front("Arc Studio"), 1000.0, 1, "Robin, reload"),
             say(&mut eng(), 1000.0, 1, "Robin, reload"),
             say(&mut off, 1000.0, 1, "Robin, reload"),
         ] {

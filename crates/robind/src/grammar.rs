@@ -274,7 +274,15 @@ impl Where {
         let finder = n == "finder";
         match self {
             Where::Anywhere => true,
-            Where::Browser => crate::hands::is_browser(app),
+            // A browser-only key must not go to an editor like Arc Studio or DB Browser for SQLite.
+            Where::Browser => matches!(
+                n.as_str(),
+                "safari" | "safari technology preview" | "chrome" | "google chrome" | "google chrome beta" | "google chrome canary"
+                    | "google chrome dev" | "chromium" | "firefox" | "firefox developer edition" | "firefox nightly" | "edge"
+                    | "microsoft edge" | "microsoft edge beta" | "microsoft edge dev" | "microsoft edge canary" | "arc" | "brave"
+                    | "brave browser" | "brave browser beta" | "brave browser nightly" | "opera" | "opera gx" | "vivaldi" | "orion"
+                    | "zen" | "zen browser" | "dia" | "comet" | "atlas" | "chatgpt atlas" | "duckduckgo" | "duckduckgo browser"
+            ),
             Where::BrowserOrFinder => crate::hands::is_browser(app) || finder,
             Where::Tabbed => crate::hands::is_browser(app) || finder || matches!(n.as_str(), "terminal" | "iterm" | "iterm2"),
         }
@@ -620,6 +628,10 @@ mod tests {
         let at = |w: Where| apps.iter().filter(|a| w.holds(a)).copied().collect::<Vec<_>>();
         assert_eq!(at(Where::Anywhere).len(), apps.len());
         assert_eq!(at(Where::Browser), ["Safari", "Google Chrome", "Arc"]);
+        assert!(Where::Browser.holds("Safari Technology Preview.app"));
+        assert!(Where::Browser.holds("Brave Browser"));
+        assert!(!Where::Browser.holds("Browser"));
+        assert!(!Where::Browser.holds("Arc Studio"));
         assert_eq!(at(Where::BrowserOrFinder), ["Safari", "Google Chrome", "Arc", "Finder"]);
         assert_eq!(at(Where::Tabbed), ["Safari", "Google Chrome", "Arc", "Finder", "Terminal", "iTerm2"]);
     }

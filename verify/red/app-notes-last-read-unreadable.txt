@@ -1,0 +1,9 @@
+# made by 100x verify mutate
+# command: ./verify/tasks.sh
+# defect: native/macos/Robin/Sources/SettingsModel.swift:1853 edit: the last read turns a read error into a missing file (the old try?)
+# exit: 1
+# digest: 544dfcfc4f7cdde6
+FAIL  app-notes-last-read-unreadable. a planted defect made the check fail at native/macos/Robin/Sources/SettingsModel.swift:1853: edit: the last read turns a read error into a missing file (the old try?) (exit 1)
+FAILED line 298: a file that cannot be read at the last check is reported as unreadable, not as still missing
+FAILED line 300: the bytes that appeared are kept
+2 failed

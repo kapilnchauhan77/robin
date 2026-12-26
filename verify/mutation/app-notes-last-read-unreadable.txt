@@ -1,0 +1,19 @@
+$ ./verify/tasks.sh
+mutate app-notes-last-read-unreadable
+files native/macos/Robin/Sources/SettingsModel.swift
+planted 4 edits from the list you wrote.
+killed    4. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     4 of 4 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    native/macos/Robin/Sources/SettingsModel.swift:1853  edit: the last read turns a read error into a missing file (the old try?). exit 1
+  killed    native/macos/Robin/Sources/SettingsModel.swift:1853  edit: an error at the last read is reported as a changed section. exit 1
+  killed    native/macos/Robin/Sources/SettingsModel.swift:1853  edit: the last read ignores the reader that is passed in. exit 1
+  killed    native/macos/Robin/Sources/SettingsModel.swift:1844  edit: the first read turns a read error into a missing file. exit 1

@@ -549,6 +549,7 @@ ts	id	event	commit	hash	note	result
 2026-12-26T20:23:18Z	opencode-contained	mutate	9c5a2f7	625b5d73a6d1696b	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/opencode-contained.txt	killed 3 of 3
 2026-12-26T20:23:44Z	opencode-contained	sync	9c5a2f7	625b5d73a6d1696b	A synthetic picture reached the loopback server only with approval enabled on that same session. Revocation blocked the next picture. The test caught all three scoped faults including refusal of an approved image.	holds
 2026-12-26T20:23:44Z	voice-bench-refusals	mutate	f3d00e9	6d88938a5db8826f	killed 19, survived 0, invalid 0. 19 planted. Report in verify/mutation/voice-bench-refusals.txt	killed 19 of 19
+2026-12-26T20:23:59Z	stuck-no-progress	add	6b24425	a1630d972d023f07	A task whose action failed ends with the loop card on the third failed turn in a row that made no progress: the same line and error as last time, a fresh look that matches the one the action used, or a look that cannot be compared. A different failure on a changed screen, a turn whose UI action worked, new words from the user and a new task start the count again. A result that may have happened and a user takeover are never counted.	unchecked
 2026-12-26T20:26:56Z	waived-evals-voice-bench-tests-swift	retire	6ca308f		The command-line journey now exercises the shell entry point from another folder using the actual compiled CLI. The voice-folder property replaces this waiver.	retired
 2026-12-26T20:26:58Z	waived-evals-voice-transcribe-bench-sh	retire	6ca308f		The command-line journey now exercises the shell entry point from another folder using the actual compiled CLI. The voice-folder property replaces this waiver.	retired
 2026-12-26T20:27:02Z	waived-evals-voice-test-transcribe-bench-sh	retire	6ca308f		The command-line journey now exercises the shell entry point from another folder using the actual compiled CLI. The voice-folder property replaces this waiver.	retired
@@ -562,6 +563,7 @@ ts	id	event	commit	hash	note	result
 2026-12-26T21:15:03Z	quick-phrase-path	sync	03bc171	7fbc60e644224192	At 03bc171 direct web search, immediate paging, browser reload and explicit restart were exercised with synthetic input. Both changes to restart handling failed the tests. A separate test covers a missing app name between recognition and action.	holds
 2026-12-26T21:24:29Z	open-path-planner	mutate	109368c	2ed664d89d64d147	killed 8, survived 0, invalid 0. 8 planted. Report in verify/mutation/open-path-planner.txt	killed 8 of 8
 2026-12-26T21:24:55Z	sequence-order	mutate	3d3c803	8982e22fa1a17572	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/sequence-order.txt	killed 3 of 3
+2026-12-26T21:24:57Z	stuck-no-progress	run	6b24425	a1630d972d023f07	exit 0, 120.7 s	holds
 2026-12-26T21:28:27Z	bench-judge	run	6b8938c	18f1c50ad2530560	exit 0, 139.9 s	holds
 2026-12-26T21:30:50Z	bench-records	run	6b8938c	a995aa9ea60b73ed	exit 0, 10.5 s	holds
 2026-12-26T21:33:09Z	bench-judge	sync	6b8938c	18f1c50ad2530560	The 6b8938c benchmark uses a fresh engine for each case. The check covers load cutoffs, changed windows, incorrect actions, context-dependent repeats and approval at the end of Mail. Extra integration probes for missing app names and failed submits are separate product failures.	holds
@@ -581,6 +583,7 @@ ts	id	event	commit	hash	note	result
 2026-12-26T21:50:36Z	bench-instant-records	sync	d5fd429	a995aa9ea60b73ed	The command-line adapter and hands_tools tests are identical to the checked files. In the combined checkout the CLI exercises shipped, model-only and C7 routing. See the three passes in c7-next-journeys.log.	holds
 2026-12-26T21:59:37Z	reload-request	mutate	2bfbe9b	ef0547e05ee3be6a	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/reload-request.txt	killed 2 of 2
 2026-12-26T21:59:38Z	reload-request	run	2bfbe9b	ef0547e05ee3be6a	exit 0, 32.5 s	holds
+2026-12-26T22:00:58Z	stuck-no-progress	mutate	6b24425	a1630d972d023f07	killed 12, survived 4, invalid 0. 16 planted. Report in verify/mutation/stuck-no-progress.txt	killed 12 of 16
 2026-12-26T22:01:00Z	open-path-needs-ok	run	5f9204f	054d7a118da2985a	exit 0, 50.5 s	holds
 2026-12-26T22:01:05Z	bar-place-pure	mutate	da1cd64	7d77ff7c521f18e4	killed 20, survived 0, invalid 0. 20 planted. Report in verify/mutation/bar-place-pure.txt	killed 20 of 20
 2026-12-26T22:02:57Z	open-path-needs-ok	mutate	5f9204f	054d7a118da2985a	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/open-path-needs-ok.txt	killed 1 of 1
@@ -599,10 +602,16 @@ ts	id	event	commit	hash	note	result
 2026-12-26T22:26:27Z	bar-place-journeys	sync	da1cd64	0561687df1b8ce9e	Read Bar/BarControls/Presence/SettingsModel/Overlay changes against BarPlaceTests. 18 of 19 planted defects killed. Survivor Presence.swift:444 (mark keeps its display while it shows a task) needs two displays; this Mac has one.	holds
 2026-12-26T22:44:58Z	instant-window	mutate	d8961cf	c10174a861badb34	killed 1, survived 2, invalid 0. 3 planted. Report in verify/mutation/instant-window.txt	killed 1 of 3
 2026-12-26T22:44:59Z	instant-window	run	d8961cf	c10174a861badb34	exit 0, 78.2 s	holds
+2026-12-26T22:55:04Z	stuck-no-progress	mutate	6b24425	2c194ab65c9262fb	killed 17, survived 0, invalid 0. 17 planted. Report in verify/mutation/stuck-no-progress.txt	killed 17 of 17
 2026-12-26T22:56:46Z	bar-place-journeys	run	da1cd64	b3ec79a9057e31b0	exit 1, 33.3 s	broken
 2026-12-26T23:14:12Z	instant-window	mutate	d8961cf	d98b32e8bd8384dd	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/instant-window.txt	killed 3 of 3
 2026-12-26T23:14:13Z	instant-window	run	d8961cf	d98b32e8bd8384dd	exit 0, 97.1 s	holds
 2026-12-26T23:16:11Z	instant-window	sync	d8961cf	d98b32e8bd8384dd	Read the run_quick change and the new tests: a look naming no app, an empty app or a non-browser app stops with wrong_app; no cached-app fallback. Mutation on lines 2514-2517: 3 of 3 caught.	holds
+2026-12-26T23:16:26Z	stuck-no-progress	run	6b24425	2c194ab65c9262fb	exit 0, 0.7 s	holds
+2026-12-26T23:16:27Z	stuck-no-progress	sync	6b24425	2c194ab65c9262fb	Read the diff of lines.rs against 6b24425: stuck count, key, course reset and the look judgement; 13 tests pass, 17 of 17 scoped defects killed	holds
 2026-12-26T23:19:41Z	bar-place-journeys	run	da1cd64	3c8fec8a308da337	exit 0, 41.3 s	holds
 2026-12-26T23:22:11Z	bar-place-journeys	mutate	da1cd64	3c8fec8a308da337	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/bar-place-journeys.txt	killed 2 of 2
 2026-12-26T23:22:30Z	bar-place-journeys	sync	da1cd64	3c8fec8a308da337	Read the new display and drag paths in the da1cd64 diff. A hidden or resting dot can follow the pointer. An active task cannot. BarPlaceTests changes the simulated pointer between both displays. The idle case failed before the fix. The new run passed and both changed-line faults failed the check. The other controls keep the same model, level, draft and placement contracts.	holds
+2026-12-26T23:41:22Z	stuck-no-progress	run	6b24425	0408dc0669e3bc8b	exit 0, 37.6 s	holds
+2026-12-26T23:43:30Z	stuck-no-progress	mutate	6b24425	0408dc0669e3bc8b	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/stuck-no-progress.txt	killed 2 of 2
+2026-12-26T23:44:06Z	stuck-no-progress	sync	6b24425	0408dc0669e3bc8b	Checked the 6b24425 delta for resetting and advancing the failed-turn counter. Signed actions use the existing signature. Only unsigned actions need the wire encoding. Focused checks passed and both targeted variants failed when the identity logic was changed.	holds

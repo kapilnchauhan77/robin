@@ -536,6 +536,8 @@ pub struct SseEvent {
 #[derive(Default)]
 pub struct Sse {
     buf: Vec<u8>,
+    // CR is itself a complete line ending. A following LF merely completes the same delimiter.
+    after_cr: bool,
     event: String,
     data: Option<String>,
 }
@@ -545,15 +547,21 @@ const LINE_MAX: usize = 4 << 20;
 
 impl Sse {
     pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<SseEvent>, ()> {
-        self.buf.extend_from_slice(bytes);
+        if bytes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let split_crlf = std::mem::take(&mut self.after_cr) && bytes[0] == b'\n';
+        self.buf.extend_from_slice(&bytes[usize::from(split_crlf)..]);
         let mut events = Vec::new();
         let mut start = 0;
         let mut i = 0;
         while i < self.buf.len() {
             let (end, next) = match self.buf[i] {
                 b'\n' => (i, i + 1),
-                // A CR at the very end may be the first half of CR LF: it waits for the next piece.
-                b'\r' if i + 1 == self.buf.len() => break,
+                b'\r' if i + 1 == self.buf.len() => {
+                    self.after_cr = true;
+                    (i, i + 1)
+                }
                 b'\r' if self.buf[i + 1] == b'\n' => (i, i + 2),
                 b'\r' => (i, i + 1),
                 _ => {

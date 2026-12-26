@@ -544,10 +544,14 @@ impl Conv {
     }
 
     /// Keeps the request within what the model can hold: the oldest turns and the oldest pictures go first.
-    fn fit(&mut self) {
-        let budget = (self.context.saturating_sub(MAX_OUT.min(self.context / 4)) as usize).saturating_sub(estimate(&json!(self.system)));
+    fn fit(&mut self) -> Result<(), Failed> {
+        // Reserve the actual requested output allowance. Never truncate the user's newest request.
+        let budget = (self.context.saturating_sub(MAX_OUT) as usize).saturating_sub(estimate(&json!(self.system)));
         let size = |h: &[Value]| h.iter().map(estimate).sum::<usize>();
         let last_user = self.history.len().saturating_sub(1);
+        if size(&self.history[last_user..]) > budget {
+            return Err(Failed::of("too_large"));
+        }
         if size(&self.history) > budget {
             for m in &mut self.history[..last_user] {
                 drop_pictures(m);
@@ -560,6 +564,7 @@ impl Conv {
                 self.history.remove(0);
             }
         }
+        Ok(())
     }
 
     async fn turn(&mut self, content: Value, on: &mut dyn FnMut(TurnEv)) -> Result<String, String> {
@@ -619,7 +624,7 @@ impl Conv {
         if route.origin.canonical() != self.origin {
             return Err(Failed::of("not_approved"));
         }
-        self.fit();
+        self.fit()?;
         let body = encode(self.row, &self.model, &self.system, &self.history);
         let accept = if self.row.wire == Wire::Ollama { "application/x-ndjson" } else { "text/event-stream" };
         let path = match self.row.wire {
@@ -1095,6 +1100,8 @@ mod tests {
             Ok(c) => c,
             Err(e) => return (Err(e), vec![]),
         };
+        // This request has no fallback. The provider chain marks its last conversation the same way.
+        conv.alone(true);
         let mut evs = vec![];
         let r = conv.turn(json!([{"type": "text", "text": "hi"}]), &mut |ev| evs.push(match ev {
             TurnEv::FirstToken => "first".to_string(),
@@ -1302,7 +1309,8 @@ mod tests {
     }
 
     fn ok_stream(body: &str) -> Reply {
-        Reply::Raw(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}").into_bytes())
+        // Frame a complete response even when the test server closes without a TLS close_notify.
+        Reply::Raw(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes())
     }
 
     #[tokio::test]
@@ -1465,7 +1473,7 @@ mod tests {
     #[tokio::test]
     async fn a_twenty_step_task_on_a_model_of_16000_tokens_never_sends_more_than_it_holds() {
         let fake = Fake::start((0..20).map(|_| ok_stream(&anthropic_ok(&["step done. ".repeat(30).as_str()]))).collect());
-        let w = world(at(&fake, "custom"));
+        let w = world(json!({"providers": {"custom": {"base_url": fake.url(), "images": "on"}}}));
         approve(&w, &fake, "custom");
         let backend = HttpBackend::new(w.hub.clone(), providers::table("custom").unwrap());
         let mut conv = backend.open("m", "system ".repeat(300).as_str(), "", None).await.unwrap();
@@ -1482,11 +1490,20 @@ mod tests {
                 v["messages"].as_array().unwrap().iter().map(estimate).sum::<usize>() + estimate(&json!(v["system"][0]["text"].as_str().unwrap()))
             })
             .collect();
-        assert!(sizes.iter().all(|s| *s <= 16_000 - 4000), "{sizes:?}");
+        assert!(sizes.iter().all(|s| *s <= 16_000 - 4096), "{sizes:?}");
         // The newest message is always there, and old pictures were left out before old words.
         let last: Value = serde_json::from_slice(&fake.requests()[19].body).unwrap();
         assert!(last["messages"].as_array().unwrap().last().unwrap()["content"][0]["text"].as_str().unwrap().starts_with("step 19"));
         assert_eq!(last["messages"][0]["role"], "user");
+        assert_eq!(last["messages"].as_array().unwrap().last().unwrap()["content"][1]["type"], "image");
+        let too_big = json!([{"type": "text", "text": "x".repeat(36_000)}]);
+        assert_eq!(conv.turn(too_big, &mut |_| {}).await, Err("custom_too_large".into()));
+        assert_eq!(fake.requests().len(), 20, "a request that cannot fit is never sent");
+        conv.turn(json!([{"type": "text", "text": "shorter request"}]), &mut |_| {}).await.unwrap();
+        let next: Value = serde_json::from_slice(&fake.requests()[20].body).unwrap();
+        let messages = next["messages"].as_array().unwrap();
+        assert_eq!(messages.last().unwrap()["content"][0]["text"], "shorter request");
+        assert!(messages.iter().any(|m| m["content"][0]["text"].as_str().is_some_and(|t| t.starts_with("step 19"))));
     }
 
     #[tokio::test]

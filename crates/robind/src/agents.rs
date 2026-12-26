@@ -3795,7 +3795,12 @@ mod tests {
     /// Asks for `msg` to the Codex session in /h/api while it works, and gives the answer to the card.
     fn hold_a_message(a: &mut Agents, now: f64, s: &Session, msg: &str) -> Vec<GOut> {
         let o = a.on_hook(now, Hook::Tell { target: "api".into(), msg: msg.into() }, Gate::default());
-        let o = a.on_scanned(now, scan_id(&o), vec![s.clone()], None, Gate::default());
+        // A second request in the same instant uses the cached session, without another scan.
+        let o = if o.iter().any(|e| matches!(e, GOut::Scan { .. })) {
+            a.on_scanned(now, scan_id(&o), vec![s.clone()], None, Gate::default())
+        } else {
+            o
+        };
         let (id, yes_label) = sends(&o).into_iter().find_map(|m| match m { Outgoing::ChoiceCard { id, yes, .. } => Some((id.clone(), yes.clone())), _ => None }).expect("a card");
         assert_eq!(yes_label, "Pass on when done");
         assert!(!o.iter().any(|x| matches!(x, GOut::Run(_))), "nothing goes while the session works");
@@ -3918,7 +3923,7 @@ mod tests {
             hold_a_message(&mut b, now, &codex_session("x1", "/h/api", now - 500.0, false), &format!("m{i}"));
         }
         let o = b.on_hook(now, Hook::Tell { target: "api".into(), msg: "one more".into() }, Gate::default());
-        let o = b.on_scanned(now, scan_id(&o), vec![codex_session("x1", "/h/api", now - 500.0, false)], None, Gate::default());
+        assert!(!o.iter().any(|e| matches!(e, GOut::Scan { .. } | GOut::Run(_))));
         assert!(card_text(&o).contains("Too many messages") && b.held_count() == HELD_MAX);
     }
 }

@@ -633,7 +633,7 @@ impl Jobs {
         let eta = self.eta(kind, files);
         let label: String = label.chars().take(60).collect();
         self.jobs.push(Job { id: id.into(), kind, label: label.clone(), started: now, eta_ms: eta, steps: 0, state: State::Running, size: size_bucket(kind, files), then, key, half_told: false, late: 0, dot: dot.clone(), news: None });
-        let lead = if kind == Kind::Message { "I\u{2019}ve started a job" } else { "This needs a deeper look, so I\u{2019}ve started a job" };
+        let lead = if !kind.read_only() { "I\u{2019}ve started a job" } else { "This needs a deeper look, so I\u{2019}ve started a job" };
         let text = match dot {
             // The dot could have sent or booked something. The user hears that this cannot.
             Some(reference) => {
@@ -1558,8 +1558,9 @@ mod tests {
         assert_eq!(j.next_waiting(), None);
         j.finish(10.0, "a", true, None, false);
         assert_eq!(j.next_waiting().as_deref(), Some("c"));
-        assert_eq!(j.next_waiting(), None, "the place is taken again only when c starts");
+        // The daemon starts the returned job synchronously before asking for the next one.
         j.start(11.0, "c", Kind::Handoff, "asking Claude about the build", 0, Then::Agents, None);
+        assert_eq!(j.next_waiting(), None, "c is running and d must still wait");
         j.finish(12.0, "b", true, None, false);
         assert_eq!(j.next_waiting().as_deref(), Some("d"));
         assert_eq!(j.waiting(), 0);

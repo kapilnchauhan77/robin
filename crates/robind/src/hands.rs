@@ -5990,7 +5990,14 @@ mod tests {
 
     /// The look of a phrase has no picture, and the screen that answers it has none either.
     fn bare_screen(id: &str, front: &str, title: &str, els: Vec<Element>) -> Screen {
-        Screen { id: id.into(), front_app: Some(front.into()), elements: els, snapshot: Some("s1".into()), window_title: Some(title.into()), ..Default::default() }
+        Screen { id: id.into(), pid: Some(41), window: Some(209), front_app: Some(front.into()), elements: els, snapshot: Some("s1".into()), window_title: Some(title.into()), ..Default::default() }
+    }
+
+    fn instant_target(out: &[Out]) -> (Option<i64>, Option<i64>) {
+        sends(out).into_iter().find_map(|o| match o {
+            Outgoing::Act { expect: Some(e), .. } => Some((e.pid, e.window)),
+            _ => None,
+        }).expect("the app can reject a shortcut if its window changed")
     }
 
     fn quick_run(h: &mut Hands, hook: Hook, front: &str, title: &str, els: Vec<Element>) -> (Vec<Out>, Vec<Out>) {
@@ -6048,6 +6055,7 @@ mod tests {
                     } else {
                         let (aid, action) = act(&out).expect("a key needs the active window, not pixels");
                         assert_eq!(action["keys"], "cmd+shift+]");
+                        assert_eq!(instant_target(&out), (sc.pid, sc.window));
                         assert!(h.task.as_ref().unwrap().screen.as_ref().unwrap().image_b64.is_none());
                         let done = h.on_act_result(80.0, &aid, true, None, None);
                         assert_eq!(task_rec(&done).unwrap()["ended"], "done");
@@ -6137,7 +6145,8 @@ mod tests {
         let (_, then) = quick_run(&mut h, quick_hook("page down", down, crate::grammar::Where::Anywhere, false), "Safari", "GitHub", std_els());
         let (_, wire) = act(&then).unwrap();
         assert_eq!((wire["kind"].as_str(), wire["dir"].as_str(), wire["lines"].as_u64()), (Some("scroll"), Some("down"), Some(25)));
-        assert!(wire.get("amount").is_none() && wire.get("x").is_none(), "under the pointer, in lines: {wire}");
+        assert!(wire.get("amount").is_none() && wire.get("x").is_none(), "in lines, without an absolute point: {wire}");
+        assert_eq!(instant_target(&then), (Some(41), Some(209)), "the wheel stays over Safari even if the pointer is elsewhere");
     }
 
     #[test]

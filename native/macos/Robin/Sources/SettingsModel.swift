@@ -1848,7 +1848,9 @@ final class SettingsModel: ObservableObject {
         }
         if out == current { return .unchanged(readAppNotes(url)) }
         // Written over nothing that was not read: the file is the one that was.
-        guard ((try? SettingsFile.text(url)) ?? nil)?.rev ?? "" == rev else { return .refused(.changed) }
+        do {
+            guard try SettingsFile.text(url)?.rev ?? "" == rev else { return .refused(.changed) }
+        } catch { return .unreadable }
         do { try SettingsFile.write(Data(out.utf8), to: url, mode: nil) } catch { return .failed }
         let back = readAppNotes(url)
         let holds: Bool

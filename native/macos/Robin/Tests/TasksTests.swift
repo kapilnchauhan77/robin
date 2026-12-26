@@ -249,11 +249,28 @@ extension Tests {
         check(r.model.appDraft == nil && r.model.appsToAdd.count == 2 && !r.model.appsEditable && r.apps == big, "and nothing can be added to it")
         let bad = try Rig()
         defer { bad.remove() }
-        try Data([0x23, 0x23, 0x20, 0xFF, 0xFE, 0x0A]).write(to: bad.files.apps)
-        bad.load()
+        let invalid = Data([0x23, 0x23, 0x20, 0xFF, 0xFE, 0x0A])
+        try invalid.write(to: bad.files.apps)
+        // refreshSlow may already have read the missing file. Wait for the result of reading these bytes.
+        bad.model.loadApps()
+        check(within { bad.model.apps == .unreadable }, "an invalid UTF-8 file is reported as unreadable")
         bad.model.addApp("com.apple.mail")
         let kept = try Data(contentsOf: bad.files.apps)
-        check(bad.model.apps == .unreadable && bad.model.appDraft == nil && kept.count == 6, "text that is not UTF-8 is not read, and is not written over")
+        check(bad.model.appDraft == nil && kept == invalid, "an unreadable file cannot be edited")
+
+        let editing = try Rig()
+        defer { editing.remove() }
+        editing.load()
+        editing.model.addApp("com.apple.mail")
+        editing.model.changeAppDraft(lantern)
+        try invalid.write(to: editing.files.apps)
+        editing.model.saveApp()
+        check(within {
+            guard case .failed? = editing.model.notes[.appNotes] else { return false }
+            return editing.model.apps == .unreadable && editing.model.appDraft?.saving == false
+        }, "Save reports the newly unreadable file")
+        let afterSave = try Data(contentsOf: editing.files.apps)
+        check(afterSave == invalid && editing.model.appDraft?.text == lantern, "failed Save keeps both the original bytes and the draft")
         let away = try Rig(state: nil)
         defer { away.remove() }
         away.load()

@@ -472,6 +472,9 @@ ts	id	event	commit	hash	note	result
 2026-12-26T17:49:52Z	instant-grammar	run	7754e34	8ae7109ad3c6ded4	exit 0, 129 s	holds
 2026-12-26T18:01:29Z	instant-grammar	mutate	7754e34	8ae7109ad3c6ded4	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/instant-grammar.txt	killed 3 of 3
 2026-12-26T18:27:54Z	quick-phrase-path	mutate	7754e34	9eddf66b3902963e	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/quick-phrase-path.txt	killed 4 of 4
+2026-12-26T18:34:40Z	bar-place-pure	add	da1cd64	7d77ff7c521f18e4	A bar or mark place is one of three anchors (left, centre, right) kept inside the visible frame of the display, also at negative coordinates and on a display narrower than the bar, under the notch or menu bar; the nearest anchor to a let-go wins and a tie is the centre; a pull moves only after 4 points and never beyond the display; a kept anchor that is unknown reads as the centre; the display with the pointer follows NSMouseInRect edges; the dot scale is 1 at no sound, grows monotonically to 1.75, never changes with Reduce Motion or a non-finite level; the level feed starts measuring with the first user and stops with the last	unchecked
+2026-12-26T18:34:42Z	bar-place-journeys	add	da1cd64	42d4451cfc24d338	The bar pulled on its glass goes to the nearest of three anchors, keeps it across restarts in an isolated defaults suite, follows a display change, and never takes or gives the keyboard, nor sends to robind; a click on the glass changes nothing; the minimised mark and the cards sit at the same anchor; the listening dot of the bar and the mark asks for the level only while shown and open, resets when it stops and never grows with Reduce Motion; the model menu of the menu bar and the bar share one list; Try it fills the bar once without sending and never writes over a draft, a running task or an approval; the headline offers Try it only when both permissions are given and an AI answers, in the language of the table or not at all	unchecked
+2026-12-26T18:34:44Z	waived-native-macos-robin-sources-settingsstatus-swift	waive	da1cd64		Layout and copy of the Status tab. The shortcut line and Try it are decided in SettingsModel.shortcutLine and Headline.of, which bar-place-journeys covers.	waived
 2026-12-26T18:36:48Z	first-sentence-speech	mutate	7754e34	9a6b7a6e6a562b44	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/first-sentence-speech.txt	killed 3 of 3
 2026-12-26T18:38:04Z	bar-contrast	mutate	f3cf27f	45072a5c5e2e1bc3	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/bar-contrast.txt	killed 1 of 1
 2026-12-26T18:38:38Z	bar-contrast	sync	bc5ef27	45072a5c5e2e1bc3	The tint is a sublayer under the controls and follows the full bar frame. The offscreen regression caught its removal and both appearances exceed 4.5 to 1.	holds
@@ -564,6 +567,8 @@ ts	id	event	commit	hash	note	result
 2026-12-26T21:33:09Z	bench-judge	sync	6b8938c	18f1c50ad2530560	The 6b8938c benchmark uses a fresh engine for each case. The check covers load cutoffs, changed windows, incorrect actions, context-dependent repeats and approval at the end of Mail. Extra integration probes for missing app names and failed submits are separate product failures.	holds
 2026-12-26T21:33:11Z	bench-records	sync	6b8938c	a995aa9ea60b73ed	Compared the benchmark outputs with the unchanged cases. The record tests and three additional CLI checks passed. Timings from this development run are invalid.	holds
 2026-12-26T21:35:42Z	reload-request	add	01c97ae	ef0547e05ee3be6a	A complete reload with a name or polite words in Mail cannot start a task or trigger a key. It explains that a browser is needed. The next reload there works, and a longer request still goes to the planner.	unchecked
+2026-12-26T21:36:03Z	bar-place-pure	run	da1cd64	7d77ff7c521f18e4	exit 0, 2.7 s	holds
+2026-12-26T21:36:06Z	bar-place-journeys	run	da1cd64	42d4451cfc24d338	exit 0, 42.8 s	holds
 2026-12-26T21:38:22Z	bench-instant-engine	run	c5e5223	afbb2abd2469e2a2	exit 0, 58.5 s	holds
 2026-12-26T21:41:14Z	open-path-needs-ok	mutate	109368c	2ed664d89d64d147	killed 12, survived 1, invalid 0. 13 planted. Report in verify/mutation/open-path-needs-ok.txt	killed 12 of 13
 2026-12-26T21:41:28Z	voice-folder	mutate	6ca308f	e47a2895c7cd893b	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/voice-folder.txt	killed 1 of 1
@@ -577,6 +582,7 @@ ts	id	event	commit	hash	note	result
 2026-12-26T21:59:37Z	reload-request	mutate	2bfbe9b	ef0547e05ee3be6a	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/reload-request.txt	killed 2 of 2
 2026-12-26T21:59:38Z	reload-request	run	2bfbe9b	ef0547e05ee3be6a	exit 0, 32.5 s	holds
 2026-12-26T22:01:00Z	open-path-needs-ok	run	5f9204f	054d7a118da2985a	exit 0, 50.5 s	holds
+2026-12-26T22:01:05Z	bar-place-pure	mutate	da1cd64	7d77ff7c521f18e4	killed 20, survived 0, invalid 0. 20 planted. Report in verify/mutation/bar-place-pure.txt	killed 20 of 20
 2026-12-26T22:02:57Z	open-path-needs-ok	mutate	5f9204f	054d7a118da2985a	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/open-path-needs-ok.txt	killed 1 of 1
 2026-12-26T22:02:58Z	open-path-planner	run	5f9204f	054d7a118da2985a	exit 0, 30.5 s	holds
 2026-12-26T22:03:32Z	voice-folder	run	6ca308f	e47a2895c7cd893b	exit 0, 3.5 s	holds
@@ -588,8 +594,15 @@ ts	id	event	commit	hash	note	result
 2026-12-26T22:11:08Z	bench-instant-engine	run	d5fd429	18f1c50ad2530560	exit 0, 0.5 s	holds
 2026-12-26T22:11:22Z	sequence-order	sync	d5fd429	cc66380454d40af8	In the combined build, continue on the informational screen, risky actions and the reply up to Send all passed. The added path checks do not change the purchase guard.	holds
 2026-12-26T22:11:23Z	bench-instant-engine	sync	d5fd429	18f1c50ad2530560	The updated tests expect immediate paging and exercise refused actions on a changed window. They passed in the combined adapter. The previous mutation report still records two unchecked defensive output labels.	holds
+2026-12-26T22:12:48Z	bar-place-journeys	mutate	da1cd64	0561687df1b8ce9e	killed 18, survived 1, invalid 0. 19 planted. Report in verify/mutation/bar-place-journeys.txt	killed 18 of 19
+2026-12-26T22:25:07Z	bar-place-journeys	run	da1cd64	0561687df1b8ce9e	exit 0, 78.4 s	holds
+2026-12-26T22:26:27Z	bar-place-journeys	sync	da1cd64	0561687df1b8ce9e	Read Bar/BarControls/Presence/SettingsModel/Overlay changes against BarPlaceTests. 18 of 19 planted defects killed. Survivor Presence.swift:444 (mark keeps its display while it shows a task) needs two displays; this Mac has one.	holds
 2026-12-26T22:44:58Z	instant-window	mutate	d8961cf	c10174a861badb34	killed 1, survived 2, invalid 0. 3 planted. Report in verify/mutation/instant-window.txt	killed 1 of 3
 2026-12-26T22:44:59Z	instant-window	run	d8961cf	c10174a861badb34	exit 0, 78.2 s	holds
+2026-12-26T22:56:46Z	bar-place-journeys	run	da1cd64	b3ec79a9057e31b0	exit 1, 33.3 s	broken
 2026-12-26T23:14:12Z	instant-window	mutate	d8961cf	d98b32e8bd8384dd	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/instant-window.txt	killed 3 of 3
 2026-12-26T23:14:13Z	instant-window	run	d8961cf	d98b32e8bd8384dd	exit 0, 97.1 s	holds
 2026-12-26T23:16:11Z	instant-window	sync	d8961cf	d98b32e8bd8384dd	Read the run_quick change and the new tests: a look naming no app, an empty app or a non-browser app stops with wrong_app; no cached-app fallback. Mutation on lines 2514-2517: 3 of 3 caught.	holds
+2026-12-26T23:19:41Z	bar-place-journeys	run	da1cd64	3c8fec8a308da337	exit 0, 41.3 s	holds
+2026-12-26T23:22:11Z	bar-place-journeys	mutate	da1cd64	3c8fec8a308da337	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/bar-place-journeys.txt	killed 2 of 2
+2026-12-26T23:22:30Z	bar-place-journeys	sync	da1cd64	3c8fec8a308da337	Read the new display and drag paths in the da1cd64 diff. A hidden or resting dot can follow the pointer. An active task cannot. BarPlaceTests changes the simulated pointer between both displays. The idle case failed before the fix. The new run passed and both changed-line faults failed the check. The other controls keep the same model, level, draft and placement contracts.	holds

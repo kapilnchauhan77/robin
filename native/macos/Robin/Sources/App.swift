@@ -39,7 +39,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
     private var barUI: BarController!
     private let openItem = NSMenuItem(title: "Open Robin", action: #selector(openBar), keyEquivalent: "")
     private let stopItem = NSMenuItem(title: "Stop task", action: #selector(stopTask), keyEquivalent: "")
+    /// "Model" of the menu: the same list as the bar's model button.
+    private let modelItem = NSMenuItem(title: "Model", action: nil, keyEquivalent: "")
     private var taskRunning = false
+    /// Who looks at the microphone's level: the Status tab, a listening bar and a listening mark.
+    private let levels = LevelFeed()
     private var dot: DotLink!
     private var hands: Hands!
     private var choice: ChoiceCard!
@@ -65,8 +69,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         dot = DotLink { [weak self] in self?.daemon.send($0) }
         hands = Hands(daemon: daemon, actions: actions)
         choice = ChoiceCard(daemon: daemon)
-        barUI = BarController(link: bar, keys: CarbonKeys())
+        // A test run keeps no preference of the user's.
+        barUI = BarController(link: bar, keys: CarbonKeys(), defaults: flags.testRun ? nil : .standard)
         barUI.screen = { [weak self] in self?.presence.currentScreen }
+        barUI.beforeOpen = { [weak self] in self?.presence.followPointer() }
+        presence.anchor = { [weak self] in self?.barUI.anchor ?? .center }
+        levels.measuring = { [weak self] on in
+            self?.ears?.onLevel = on ? { v in MainActor.assumeIsolated { self?.levels.send(v) } } : nil
+        }
+        barUI.onWantsLevel = { [weak self] on in self?.levels.use("bar", on ? { v in self?.barUI.level(v) } : nil) }
+        presence.onWantsLevel = { [weak self] on in self?.levels.use("mark", on ? { v in self?.presence.level(v) } : nil) }
         barUI.onCover = { [weak self] on in self?.presence.covered = on }
         barUI.onTail = { [weak self] t in self?.presence.tail = t }
         barUI.onFrame = { [weak self] in self?.overlay.relayout(); self?.choice.relayout() }
@@ -75,6 +87,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         barUI.picker = BarPicker(rows: { [weak self] in self?.model.taskModels ?? [] }, picked: { [weak self] in self?.model.taskModel },
                                  pick: { [weak self] in self?.model.pickTaskModel($0) })
         choice.markHeight = { [weak self] in self?.barUI.coverHeight ?? 30 }
+        choice.anchor = { [weak self] in self?.barUI.anchor ?? .center }
         voice = Voice(daemon: daemon, silent: flags.audioFile != nil)
         choice.screen = { [weak self] in self?.presence.currentScreen }
         userInput = UserInputMonitor(daemon: daemon)
@@ -84,6 +97,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         notifications = NotificationWatcher(daemon: daemon)
         overlay.cardScreen = { [weak self] in self?.presence.currentScreen }
         overlay.markHeight = { [weak self] in self?.barUI.coverHeight ?? 30 }
+        overlay.anchor = { [weak self] in self?.barUI.anchor ?? .center }
         overlay.choice = choice
         choice.onGone = { [weak self] id in self?.overlay.choiceGone(id) }
         // The hot key takes Esc from the input monitor, and robind counts Esc presses to stop a task or lesson.
@@ -266,8 +280,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         model.valuesChanged = { [weak self] in self?.applySettings() }
         model.headlineChanged = { [weak self] h in self?.statusLine.title = h.title }
         model.visibleChanged = { [weak self] on in
-            self?.ears.onLevel = on ? { v in MainActor.assumeIsolated { self?.model.hearing(v) } } : nil
+            self?.levels.use("settings", on ? { v in self?.model.hearing(v) } : nil)
         }
+        model.tryBar = { [weak self] words in self?.barUI.prefill(words) }
         model.openWindow = { [weak self] in self?.settings.open($0) }
         model.tryKey = { [weak self] key, text in self?.applyKey(key == .shortcut ? .open : .talk, text, row: key) ?? false }
         settings = SettingsWindow(model: model, remembers: !flags.testRun)
@@ -299,7 +314,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
     private func applyKey(_ slot: BarKey, _ text: String?, row: SettingKey) -> Bool {
         switch barUI.applyKey(slot, text) {
         case .on:
-            if slot == .open { updateOpenItem(barUI.openKey) }
+            if slot == .open {
+                updateOpenItem(barUI.openKey)
+                model.shortcutIs(barUI.openKey?.text ?? "")
+            }
             return true
         case .refused: model.keyRefused(row, "Another app uses these keys.", text: text ?? "")
         case .notKeys: model.keyRefused(row, "Robin can\u{2019}t use these keys.", text: text ?? "")
@@ -416,6 +434,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         menu.addItem(statusLine)   // no action: never enabled
         menu.addItem(openItem)
         menu.addItem(stopItem)
+        modelItem.submenu = NSMenu(title: "Model")
+        menu.addItem(modelItem)
         add("Settings\u{2026}", #selector(openSettings), ",")
         menu.addItem(.separator())
         menu.addItem(pauseItem)
@@ -433,6 +453,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
 
     @objc private func openBar() { barUI.open(keyboard: true) }
     @objc private func stopTask() { barUI.stopTask() }
+
+    @objc private func modelPicked(_ i: NSMenuItem) {
+        let v = i.representedObject as? String
+        model.pickTaskModel(v?.isEmpty == false ? v : nil)
+        barUI.pickerChanged()
+    }
 
     /// The menu icon says that a task runs, when the mark may be covered or on another display.
     private func updateStatusIcon() {
@@ -479,5 +505,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         statusLine.title = model.headline.title
         ambientItem.state = model.isOn(.ambientHelp) ? .on : .off
         loginItem.state = model.login == .on ? .on : .off
+        // Nothing to pick before robind has said what there is.
+        let rows = model.taskModels
+        modelItem.isHidden = rows.isEmpty
+        if let sub = modelItem.submenu { ModelMenu.fill(sub, rows: rows, picked: model.taskModel, target: self, action: #selector(modelPicked(_:))) }
     }
 }

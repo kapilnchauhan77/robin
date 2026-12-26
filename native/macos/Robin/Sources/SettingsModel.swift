@@ -372,6 +372,8 @@ func counted(_ n: Int, _ one: String, _ many: String? = nil) -> String { "\(n) \
 enum Act: Equatable {
     case allowMicrophone, openMicrophone, showRules, showSettings, restartRobin
     case signIn(AIName), cancelSignIn, get(AIName)
+    /// "Try it" of the headline: the bar opens with a sample in its field.
+    case tryBar
 
     /// robind does it, so it needs a connection.
     var needsRobind: Bool {
@@ -407,6 +409,17 @@ struct Headline: Equatable {
         var earsProblem: String?
         var paused = false
         var minuteOfDay = 0
+        var screen = false
+        var accessibility = false
+        /// The sample "Try it" puts in the bar, in the language Robin hears. nil: none.
+        var tryWords: String?
+    }
+
+    /// The words "Try it" puts in the bar: opening Calculator, in the language of the table that Robin hears, or in English when it
+    /// hears English. nil when that table has no way to name an app: no English sample for someone who talks another language.
+    static func sample(in tongue: Tongue?) -> String? {
+        guard let tongue else { return "open Calculator" }
+        return tongue.open.first(where: { $0.contains("{}") })?.replacingOccurrences(of: "{}", with: "Calculator")
     }
 
     /// The first thing that applies wins.
@@ -470,14 +483,16 @@ struct Headline: Equatable {
                             button: ActButton(title: "Show settings.json", act: .showSettings))
         }
         let on = "Robin is listening"
+        // Ready: both permissions are given and an AI answers. Then the bar can be tried.
+        let tryIt = f.screen && f.accessibility && f.tryWords != nil ? ActButton(title: "Try it", act: .tryBar) : nil
         if answering != picked {
-            if s.restartNeeded.contains("brain") { return Headline(code: 12, title: on, line: picked.didNotRestart) }
-            return Headline(code: 12, title: on, line: (state.reason(picked).map { $0 + ", so " } ?? "") + "\(answering.title) answers.")
+            if s.restartNeeded.contains("brain") { return Headline(code: 12, title: on, line: picked.didNotRestart, button: tryIt) }
+            return Headline(code: 12, title: on, line: (state.reason(picked).map { $0 + ", so " } ?? "") + "\(answering.title) answers.", button: tryIt)
         }
         if s.rules.quietNow, let q = s.rules.quiet.first(where: { $0.contains(f.minuteOfDay) }) {
-            return Headline(code: 13, title: on, line: "Quiet hours until \(clock(q.end % 1440)). Robin still answers you.")
+            return Headline(code: 13, title: on, line: "Quiet hours until \(clock(q.end % 1440)). Robin still answers you.", button: tryIt)
         }
-        return Headline(code: 14, title: on, line: "Say “Robin”, then what you want.")
+        return Headline(code: 14, title: on, line: "Say “Robin”, then what you want.", button: tryIt)
     }
 
     /// A pause stops the microphone only.
@@ -861,8 +876,25 @@ final class SettingsModel: ObservableObject {
 
     var headline: Headline {
         Headline.of(Headline.Facts(state: state, mic: permissions.mic, restarting: restarting || switching != nil, stopped: stopped, offline: offline,
-                                   earsProblem: earsProblem, paused: paused, minuteOfDay: minuteOfDay))
+                                   earsProblem: earsProblem, paused: paused, minuteOfDay: minuteOfDay,
+                                   screen: permissions.screen, accessibility: permissions.accessibility, tryWords: tryWords))
     }
+
+    /// What "Try it" puts in the bar: the phrase the Status tab shows, in the language Robin hears. A language whose table has no
+    /// way to open an app gets no sample, and no English one.
+    var tryWords: String? { Headline.sample(in: language.sayingTongue) }
+
+    /// The shortcut as the bar has it on, or as the file says before the app has registered it. Empty: none.
+    @Published private(set) var shortcutApplied: String?
+    func shortcutIs(_ text: String) { if text != shortcutApplied { shortcutApplied = text } }
+
+    /// "Or press ⌃⌥Space and type.", or nil when there is no shortcut to teach.
+    var shortcutLine: String? {
+        (shortcutApplied ?? text(.shortcut)).flatMap(Shortcut.init).map { "Or press \($0.symbols) and type." }
+    }
+
+    /// Puts the sample in the bar. The bar writes over nothing of the user's (`BarController.prefill`).
+    var tryBar: (String) -> Void = { _ in }
 
     /// Robin acts on what it hears.
     var canHear: Bool { permissions.mic == .allowed && !paused && earsProblem == nil && !stopped && !restarting }
@@ -1482,6 +1514,7 @@ final class SettingsModel: ObservableObject {
         case .restartRobin: restart(.app)
         case .signIn(let a): signIn(a)
         case .cancelSignIn: Task { _ = await request("ai_sign_in_cancel") }
+        case .tryBar: if let w = tryWords { tryBar(w) }
         case .get(let a):
             if let u = URL(string: a == .codex ? "https://developers.openai.com/codex/cli" : "https://code.claude.com/docs/en/setup") { open(u) }
         }

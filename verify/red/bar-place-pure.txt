@@ -1,0 +1,8 @@
+# made by 100x verify mutate
+# command: ./scripts/test-bar.sh
+# defect: native/macos/Robin/Sources/BarLogic.swift:362 edit: Centre the bar on what the Dock leaves instead of under the notch.
+# exit: 1
+# digest: 74a5eb01907b70df
+FAIL  bar-place-pure. a planted defect made the check fail at native/macos/Robin/Sources/BarLogic.swift:362: edit: Centre the bar on what the Dock leaves instead of under the notch. (exit 1)
+FAILED line 167: the side places keep clear of a Dock on either side
+1 failed

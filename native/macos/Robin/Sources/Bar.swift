@@ -155,6 +155,7 @@ final class BarController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     // MARK: windows and timers
     let panel: BarPanel
     private let effect = NSVisualEffectView()
+    private let tint = CALayer()
     private let dot = CALayer()
     private let arc = CAShapeLayer()
     private let status = NSTextField(labelWithString: "")
@@ -269,10 +270,12 @@ final class BarController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         effect.wantsLayer = true
         effect.layer?.cornerRadius = BarController.radius
         effect.layer?.masksToBounds = true
-        effect.layer?.backgroundColor = glass.withAlphaComponent(0.55).cgColor
         effect.layer?.borderWidth = 1
         effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
         panel.contentView = effect
+        // AppKit repaints the material's backing layer. Keep the tint above it and below the controls.
+        tint.backgroundColor = glass.withAlphaComponent(0.55).cgColor
+        effect.layer?.addSublayer(tint)
         effect.addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
         panel.delegate = self
         panel.setAccessibilityLabel("Robin")
@@ -834,6 +837,7 @@ final class BarController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let centre = CGPoint(x: 20, y: total - BarController.row / 2)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        tint.frame = CGRect(x: 0, y: 0, width: W, height: total)
         dot.position = centre
         dot.backgroundColor = rgb(colors[f.dot] ?? 0x8A8D91).cgColor
         arc.position = centre

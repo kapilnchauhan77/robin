@@ -124,6 +124,7 @@ extension Tests {
             try theDotIsChosenAndItsConfirmationIsOnlyTheUsers()
             try tryItOpensTheFixedHelloOnceAndOnlyAClickConfirms()
             try anAnswerOfAnotherMomentConfirmsNothing()
+            try ignoredMailIsNeverQueried()
             try emailIsSavedAsAWholeOrNotAtAll()
             try aNewDestinationClearsTheConfirmation()
             try theTestEmailIsAskedForByAClickOnly()
@@ -389,6 +390,17 @@ extension Tests {
         let b = r.bytes
         r.setup.confirmThere(ref)
         check(r.bytes == b && r.setup.attempt == .none, "a closed tab confirms nothing")
+    }
+
+    private static func ignoredMailIsNeverQueried() throws {
+        let r = try Rig(file: [:])
+        defer { r.remove() }
+        r.ignoresMail = true
+        r.tell()
+        r.setup.choose(.email)
+        r.setup.lookUpAccounts()
+        check(r.accountAsks == 0 && r.setup.accountsNote == .ignored && r.setup.accounts == nil,
+              "When Mail is ignored, looking up accounts stops before Robin asks Mail")
     }
 
     private static func emailIsSavedAsAWholeOrNotAtAll() throws {

@@ -24,7 +24,9 @@ struct Tests {
             switch group {
             case "providers": providerTests()
             case "status": statusSetupTests()
-            case "tasks": tasksTests()
+            case "tasks":
+                appNames()
+                tasksTests()
             case "mark": markReturnTests()
             case "bar": barTests()
             case "dot": dotTests()

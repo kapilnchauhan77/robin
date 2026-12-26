@@ -476,6 +476,10 @@ extension Tests {
         let runs = app("zqfile", ["CFBundleIdentifier": "test.f", "CFBundleName": "zqbundle"])
         let all = InstalledApps.all(in: [d.path, "/none"], running: [(runs, "zqrunning"), (nil, "\u{200F}zqloose"), (nil, "Robin")]), list = all.map(\.name)
         check(list == ["zqchat", "zqcode", "zqkalender", "zqloose", "zqplain", "zqrunning", "zqterm2"], "the names of running apps, not of files: \(list)")
+        check(all.first { $0.name == "zqrunning" }?.bundleID == "test.f" &&
+              all.first { $0.name == "zqcode" }?.bundleID == "test.a" &&
+              all.first { $0.name == "zqloose" }?.bundleID == "",
+              "App notes use the bundle ID even when the app has a different display name or running name")
         check(ScreenLook.ignored(["\u{200E}ZQchat", nil], ["zqchat"]) && ScreenLook.ignored(["zqchat"], ["\u{200E}zqchat"]), "invisible marks and case hide no app from the list")
         check(!ScreenLook.ignored([nil, "zqcode"], ["zqchat"]), "another app stays in the picture")
         check(ScreenLook.ignored(["zq\u{2060}ch\u{AD}at"], ["zqchat"]), "any invisible format character")

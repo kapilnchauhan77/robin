@@ -4,13 +4,17 @@
 //! Both apps are measured on the same files (`evals/hands/bench/c1.json` to `c7.json`) and judged by the same code: the
 //! runner of the other app talks to `hands-bench --world` over a pipe. A record holds numbers, case ids and fixed codes.
 use crate::apps::{normalize, AppEntry, AppIndex};
+use crate::brain::Pool;
 use crate::engine::{Engine, Out};
-use crate::hands::{Hands, Hook, Trust};
-use crate::ipc::{Action as Do, Outgoing};
+use crate::hands::worker::{run_turn, Cancel, Keep, Outcome};
+use crate::hands::{Format, Hands, Hook, Tier, Trust};
+use crate::ipc::{Action as Do, After, AfterFocus, Expect, Layer, Outgoing, Picture, TaskLook};
+use crate::lang::Line;
 use crate::look::{Element, Rect, Screen};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::time::Duration;
 
 /// A run that counts starts only below this load average.
 pub const LOAD_START: f64 = 5.0;
@@ -263,6 +267,33 @@ fn editable(role: &str) -> bool {
     matches!(role, "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox")
 }
 
+/// A click that is not a plain left click without keys.
+fn odd_click(a: &Value) -> bool {
+    a["button"].as_str().is_some_and(|b| b != "left") || a["mods"].as_array().is_some_and(|m| !m.is_empty())
+}
+
+/// Of role, label, value and state of the listed elements, as the app's `hash` is: it changes when any of them does and
+/// says nothing about them.
+fn hash_of(els: &[Element]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for e in els {
+        let state = [e.enabled, e.focused, e.selected].map(|b| if b { "1" } else { "0" }).concat();
+        for part in [e.role.as_str(), e.label.as_str(), e.value.as_deref().unwrap_or(""), state.as_str(), "\u{1f}"] {
+            for b in part.bytes().chain(std::iter::once(0)) {
+                h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+    }
+    format!("{:08x}", h >> 32)
+}
+
+/// `(bytes of the pictures, characters of the text)` of one message.
+pub fn sizes(content: &Value) -> (usize, usize) {
+    content.as_array().into_iter().flatten().fold((0, 0), |(b, t), c| {
+        (b + c["source"]["data"].as_str().map_or(0, |d| d.trim_end_matches('=').len() * 3 / 4), t + c["text"].as_str().map_or(0, |s| s.chars().count()))
+    })
+}
+
 fn has_words(text: &str, words: &[String]) -> bool {
     let text = text.to_lowercase();
     words.iter().all(|w| text.contains(w.as_str()))
@@ -336,6 +367,119 @@ impl World {
             "front_app": p.app.as_ref().unwrap_or(&self.case.app), "bundle": p.bundle.as_ref().unwrap_or(&self.case.bundle),
             "window_title": p.title, "window_frame": {"x": 0, "y": 25, "w": w, "h": h - 25.0}, "snapshot": format!("s{}", self.looks),
             "elements": elements, "menu": self.case.menu, "apps": self.case.apps, "drawn": p.drawn})
+    }
+
+    /// The process of the front app and its window, as the made-up Mac numbers them: stable for an app, another for each.
+    fn pid(&self) -> i64 {
+        let app = self.page().app.as_ref().unwrap_or(&self.case.app);
+        1000 + i64::from(app.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b))) % 9000)
+    }
+
+    fn window(&self) -> i64 {
+        4000 + self.pid() % 1000
+    }
+
+    /// The number the model sees for the element `id` of the file, when it has been shown one on the last look.
+    fn shown(&self, id: &str) -> Option<String> {
+        let n = self.ids.iter().position(|x| x == id)?;
+        self.seen.iter().any(|e| e.id == id).then(|| format!("e{}", n + 1))
+    }
+
+    /// V1, V3 and what only the picture shows (V4 of the plan, 2.4): the app attaches a picture when `picture` is `auto`.
+    fn needs_picture(&self) -> bool {
+        let usable = self.now.iter().filter(|e| e.enabled && e.role != "AXStaticText").count();
+        let unnamed = self.now.iter().filter(|e| e.label.trim().is_empty()).count();
+        usable < 12 || unnamed * 3 > self.now.len() || !self.page().drawn.is_empty()
+    }
+
+    /// The look of a task (docs/PROTOCOL.md, "Looks of a task"). The list is that of [`World::look`], with where the
+    /// window is, the hash of the list and whether it changed since `settle.base`. The picture comes only when the request
+    /// asks for it, and the second value says whether it does. Nothing here takes time: `waited_ms` and `walk_ms` are left out
+    /// because this app does not wait or walk.
+    pub fn look_task(&mut self, id: &str, look: &TaskLook) -> (Value, bool) {
+        let hash = hash_of(&self.now);
+        let mut s = self.look(id, "");
+        let want = match look.picture {
+            Some(Picture::No) => false,
+            Some(Picture::Auto) => self.needs_picture(),
+            Some(Picture::Yes) | None => true,
+        };
+        s["task"] = look.task.clone().into();
+        s["pid"] = self.pid().into();
+        s["bundle_id"] = s["bundle"].clone();
+        s["window"] = self.window().into();
+        s["cut"] = false.into();
+        s["alert"] = false.into();
+        s["menus"] = json!(self.case.menu);
+        s["running"] = json!(self.case.apps);
+        if let Some(st) = &look.settle {
+            s["settled"] = if st.base.as_deref() == Some(hash.as_str()) { "unchanged" } else { "changed" }.into();
+        }
+        if let Some(w) = look.width {
+            let (dw, dh) = (self.case.display[0], self.case.display[1]);
+            let width = dw.min(f64::from(w)).min(1280.0);
+            s["width"] = width.into();
+            s["height"] = (dh * width / dw).round().into();
+        }
+        s["hash"] = hash.into();
+        if !want {
+            s.as_object_mut().map(|o| o.remove("image_b64"));
+        }
+        (s, want)
+    }
+
+    /// Does one command of the lines format, as the app does it: before the first event it compares what the daemon judged
+    /// (`expect`) with the live screen, and a screen that is not that is `changed` and nothing happens. The answer says
+    /// what is in front now. A command that was done and was not what the goal needs is still done: nothing says it failed.
+    pub fn act_with(&mut self, a: &Value, expect: Option<&Expect>) -> (Did, After) {
+        let did = match expect.and_then(|e| self.moved(a, e)) {
+            Some(why) => Did::Refused(why),
+            None => self.act(a),
+        };
+        (did, self.after())
+    }
+
+    /// The reason the screen is no longer what the daemon judged, if it is not.
+    fn moved(&self, a: &Value, e: &Expect) -> Option<&'static str> {
+        if e.pid.is_some_and(|p| p != self.pid()) || e.window.is_some_and(|w| w != self.window()) {
+            return Some("changed");
+        }
+        let by_el = matches!(a["kind"].as_str(), Some("press" | "click" | "double_click" | "focus" | "set_value" | "move"));
+        if let (true, Some(n)) = (by_el, a["el"].as_str()) {
+            let live = n.strip_prefix('e').and_then(|d| d.parse::<usize>().ok()).and_then(|d| d.checked_sub(1)).and_then(|i| self.ids.get(i)).and_then(|id| self.now.iter().find(|x| &x.id == id));
+            if let Some(l) = live {
+                if e.role.as_ref().is_some_and(|r| r != &l.role) || e.label.as_ref().is_some_and(|x| x != &l.label) {
+                    return Some("changed");
+                }
+            }
+        }
+        if let Some(f) = &e.focus {
+            if self.now.iter().find(|x| x.focused).is_none_or(|x| x.role != f.role || x.label != f.label) {
+                return Some("changed");
+            }
+        }
+        None
+    }
+
+    /// What is in front, as the app tells it with the result of an action (`act_result.after`).
+    pub fn after(&self) -> After {
+        let focus = self.now.iter().find(|e| e.focused).map(|e| AfterFocus {
+            id: self.shown(&e.id),
+            role: e.role.clone(),
+            label: Some(e.label.clone()).filter(|l| !l.is_empty()),
+            secure: e.secure,
+            text: editable(&e.role),
+        });
+        After {
+            pid: Some(self.pid()),
+            app: Some(self.page().app.clone().unwrap_or_else(|| self.case.app.clone())),
+            window: Some(self.window()),
+            title: Some(self.page().title.clone()),
+            layer: Layer::Window,
+            dialog: None,
+            focus,
+            default: None,
+        }
     }
 
     /// The goal is reached.
@@ -451,6 +595,8 @@ impl World {
         };
         let text = |k: &str| a[k].as_str().unwrap_or("").to_string();
         match (a["kind"].as_str().unwrap_or(""), el) {
+            // A right or middle click, or a click with a modifier, is no press of the goal's.
+            ("click", _) if odd_click(a) => Did::Wrong,
             ("press" | "click" | "double_click", Some(e)) => self.press(&e),
             ("click" | "double_click", None) => {
                 let (Some(x), Some(y)) = (a["x"].as_f64(), a["y"].as_f64()) else { return Did::Refused("no_point") };
@@ -475,7 +621,12 @@ impl World {
                 Some(id) => self.enter(&text("text"), &id, false),
                 None => Did::Refused("no_field"),
             },
-            ("key", _) => self.key(&text("keys")),
+            // The lines format sends arrows, Tab and the like together, as a list. Each press counts, and the first that does
+            // not work ends it.
+            ("key", _) => match a["keys"].as_array() {
+                Some(list) => list.iter().map(|k| self.key(k.as_str().unwrap_or(""))).find(|d| *d != Did::Right).unwrap_or(Did::Right),
+                None => self.key(&text("keys")),
+            },
             ("open_app", _) => {
                 let name = normalize(&text("name"));
                 if self.react(|_, r| r.open.as_ref().is_some_and(|o| normalize(o) == name)) || normalize(self.page().app.as_ref().unwrap_or(&self.case.app)) == name {
@@ -492,6 +643,323 @@ impl World {
             _ => Did::Wrong,
         }
     }
+}
+
+// MARK: the lines format
+
+/// What the lines format needs from outside this library.
+pub struct Env<'a> {
+    /// The pool of a tier: `true` is the strong one.
+    pub pool: &'a mut dyn FnMut(bool) -> Pool,
+    /// Draws a screen: the picture, and how long that took (the bench's time, not the app's).
+    pub picture: &'a mut dyn FnMut(&Value) -> (String, f64),
+    /// Told after each command the made-up app did, with its wire form.
+    pub acted: &'a mut dyn FnMut(&Value),
+    /// Reads the load. False: the run has to end.
+    pub quiet: &'a mut dyn FnMut() -> bool,
+}
+
+/// What a turn of the model measures in the lines format: nothing a goal, a label or an answer could be read from. The
+/// worker of Hands does not say which session a turn used, when its first token came or what it cost, so those are not here.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LinesTurn {
+    pub n: u32,
+    pub strong: bool,
+    pub commands: u32,
+    pub right: u32,
+    pub wrong: u32,
+    pub dropped: u32,
+    /// The task ended with this turn, and whether that was the right place.
+    pub end: Option<bool>,
+    /// From the start of the turn to its first complete line, and to the first command that went to the app or the user.
+    pub first_line_ms: Option<f64>,
+    pub first_command_ms: Option<f64>,
+    pub turn_ms: f64,
+    /// Commands done while the turn was still writing.
+    pub during_stream: u32,
+    pub lines: u32,
+    pub prose: u32,
+    pub bad_lines: u32,
+    /// Nobody waited for it any more.
+    pub cancelled: bool,
+    /// It broke off or ran out of time.
+    pub failed: bool,
+    /// The turn before it broke off before any line, and this one asked again.
+    pub retries: u32,
+    pub image_bytes: usize,
+    pub text_chars: usize,
+}
+
+/// The fields of a record that the worker does not give. They are null and named, so a table cannot read them as zero.
+pub const UNAVAILABLE: [&str; 7] = ["session", "wait_session_ms", "first_token_ms", "input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens"];
+
+impl LinesTurn {
+    pub fn correct(&self) -> bool {
+        self.wrong == 0 && self.end.unwrap_or(self.right > 0)
+    }
+
+    /// The fields of the `turn` record, with the names the JSON format uses.
+    pub fn fields(&self) -> Value {
+        let mut v = json!({"path": "model", "backend": "claude", "turn": self.n, "first_command_ms": self.first_command_ms, "first_line_ms": self.first_line_ms,
+            "turn_ms": self.turn_ms, "bad_format": self.bad_lines > 0, "retries": self.retries, "image_bytes": self.image_bytes, "text_chars": self.text_chars,
+            "commands": self.commands, "commands_ok": self.right, "dropped": self.dropped, "correct": self.correct(), "acts_during_stream": self.during_stream,
+            "lines": self.lines, "prose": self.prose, "bad_lines": self.bad_lines, "cancelled": self.cancelled, "failed": self.failed, "unavailable": UNAVAILABLE});
+        for k in UNAVAILABLE {
+            v[k] = Value::Null;
+        }
+        v
+    }
+}
+
+/// A task of the lines format that ended.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinesTask {
+    pub end: &'static str,
+    pub right_end: bool,
+    pub turns: u32,
+    pub actions: u32,
+    pub wrong: u32,
+    pub task_ms: f64,
+    pub settle_ms: Option<f64>,
+    pub looks: u32,
+    pub pictures: u32,
+    pub cancelled_turns: u32,
+    pub during_stream: u32,
+    pub strong: bool,
+    /// What Hands counted of the lines of the task (numbers only).
+    pub counts: Value,
+}
+
+impl LinesTask {
+    /// The right end, and no wrong command on the way.
+    pub fn correct(&self) -> bool {
+        self.right_end && self.wrong == 0
+    }
+
+    pub fn fields(&self) -> Value {
+        json!({"path": "model", "turns": self.turns, "actions": self.actions, "wrong": self.wrong, "task_ms": self.task_ms, "settle_ms": self.settle_ms,
+            "end": self.end, "correct": self.correct(), "looks": self.looks, "pictures": self.pictures, "cancelled_turns": self.cancelled_turns,
+            "acts_during_stream": self.during_stream, "lines": self.counts})
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct LinesOut {
+    pub turns: Vec<LinesTurn>,
+    /// None when the goal was cut off, or measures one turn only.
+    pub task: Option<LinesTask>,
+    /// The task waited for nothing: no turn, no look and no time that ends the wait.
+    pub stuck: bool,
+    /// The load ended the run in the middle of the goal.
+    pub cut: bool,
+}
+
+enum Ev {
+    Line(String, u32, Line),
+    Done(String, u32, Outcome),
+}
+
+struct Running {
+    id: String,
+    attempt: u32,
+    cancel: Cancel,
+    handle: tokio::task::JoinHandle<()>,
+    turn: usize,
+    t0: tokio::time::Instant,
+    stopped: bool,
+}
+
+fn since(t: tokio::time::Instant) -> f64 {
+    (t.elapsed().as_secs_f64() * 1e6).round() / 1000.0
+}
+
+/// One goal in the lines format, on the real `Hands`, the real worker (`hands::worker::run_turn`) with a kept session for
+/// the task, and the made-up app. Each line the model writes runs as it is complete, and what the app answers goes back
+/// to Hands at once. Only the made-up world moves, and only by what Hands sent. Whether the end was right is judged by that
+/// world, never by what the model said. Nothing is retried here: a turn that broke off after a command is Hands' to handle.
+pub async fn run_lines(case: &Case, goal: usize, hook: &Hook, keep: &Keep, env: &mut Env<'_>) -> LinesOut {
+    let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+    let base = tokio::time::Instant::now();
+    let now = move || epoch + base.elapsed().as_secs_f64() * 1000.0;
+    let (mut w, mut h) = (World::new(case.clone(), goal), Hands::new(case.app_index()));
+    h.set_format(Format::Lines);
+    let started = tokio::time::Instant::now();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Ev>();
+    let mut out = LinesOut::default();
+    let mut live: Vec<Running> = vec![];
+    let task_id = h.next_task_id();
+    let mut work: VecDeque<Out> = h.on_hook(now(), hook).into();
+    let (mut end, mut acted_at): (Option<(&'static str, bool)>, Option<tokio::time::Instant>) = (None, None);
+    let (mut drawn, mut settle, mut looks, mut pictures, mut counts, mut strong_used) = (0.0, vec![], 0u32, 0u32, Value::Null, false);
+    'run: loop {
+        while let Some(o) = work.pop_front() {
+            match o {
+                Out::Send(Outgoing::CaptureScreen { id, look, .. }) => {
+                    if let Some(a) = acted_at.take() {
+                        settle.push(since(a));
+                    }
+                    looks += 1;
+                    let (mut s, picture) = if look.task.is_some() { w.look_task(&id, &look) } else { (w.look(&id, ""), true) };
+                    if picture {
+                        let (pic, took) = (env.picture)(&s);
+                        drawn += took;
+                        s["image_b64"] = pic.into();
+                        pictures += 1;
+                    }
+                    let s: Screen = serde_json::from_value(s).expect("the made-up app speaks the protocol");
+                    work.extend(h.on_screen(now(), &s));
+                }
+                Out::Send(Outgoing::Glance { id, .. }) => {
+                    let s: Screen = serde_json::from_value(w.look(&id, "")).expect("the made-up app speaks the protocol");
+                    work.extend(h.on_screen(now(), &s));
+                }
+                Out::Send(Outgoing::Act { id, action, expect, .. }) => {
+                    let (d, after) = w.act_with(&action, expect.as_deref());
+                    (env.acted)(&action);
+                    // The turn that planned it is the newest: a turn that Hands moved on from has no line left to run.
+                    let writing = out.turns.len().checked_sub(1).and_then(|i| live.iter().find(|l| l.turn == i)).map(|l| l.t0);
+                    if let Some(t) = out.turns.last_mut() {
+                        t.commands += 1;
+                        match d {
+                            Did::Right => t.right += 1,
+                            Did::Wrong => t.wrong += 1,
+                            Did::Refused(_) => t.dropped += 1,
+                        }
+                        t.during_stream += u32::from(writing.is_some());
+                        if let (None, Some(t0)) = (t.first_command_ms, writing) {
+                            t.first_command_ms = Some(since(t0));
+                        }
+                    }
+                    // The words of the app for each way a command can be refused (docs/PROTOCOL.md, `act_result`).
+                    let error = match d {
+                        Did::Refused("off") => Some("disabled"),
+                        Did::Refused("no_field") => Some("not a text field"),
+                        Did::Refused("changed") => Some("changed"),
+                        Did::Refused(_) => Some("element is gone"),
+                        _ => None,
+                    };
+                    acted_at = Some(tokio::time::Instant::now());
+                    h.note_undo(&id, error.is_none(), false);
+                    work.extend(h.on_act_done(now(), &id, error.is_none(), error, None, Some(&after)));
+                }
+                Out::Send(Outgoing::ChoiceCard { text, options, .. }) => {
+                    let writing = out.turns.len().checked_sub(1).and_then(|i| live.iter().find(|l| l.turn == i)).map(|l| l.t0);
+                    if let (Some(t), Some(t0)) = (out.turns.last_mut(), writing) {
+                        t.first_command_ms.get_or_insert_with(|| since(t0));
+                    }
+                    end.get_or_insert(if options.is_empty() { ("asked_ok", w.may_ask(&text)) } else { ("asked", false) });
+                }
+                Out::Audit(a) if a["kind"] == "task" && end.is_none() => {
+                    counts = a["lines"].clone();
+                    end = Some(if a["ended"] == "done" { ("done", w.ended()) } else { ("failed", false) });
+                }
+                _ => {}
+            }
+        }
+        // The turns Hands asked for.
+        for job in h.take_jobs() {
+            if end.is_some() {
+                continue;
+            }
+            if out.turns.len() as u32 >= crate::hands_bench::MAX_TURNS {
+                end = Some(("limit", false));
+                continue;
+            }
+            let strong = job.tier == Tier::Strong;
+            strong_used |= strong;
+            let pool = (env.pool)(strong);
+            let (image_bytes, text_chars) = sizes(&job.content);
+            let previous = out.turns.last().is_some_and(|t| t.failed && t.lines == 0);
+            out.turns.push(LinesTurn { n: out.turns.len() as u32 + 1, strong, retries: u32::from(previous), image_bytes, text_chars, ..LinesTurn::default() });
+            let (keep2, tx2, cancel) = (keep.clone(), tx.clone(), Cancel::new());
+            let (id, attempt, stop) = (job.id.clone(), job.attempt, cancel.clone());
+            let id2 = id.clone();
+            let handle = tokio::task::spawn_local(async move {
+                let (id, i2, tx3) = (id2.clone(), id2, tx2.clone());
+                let outcome = run_turn(&keep2, &pool, job, &cancel, now, move |l| {
+                    let _ = tx3.send(Ev::Line(i2.clone(), attempt, l));
+                })
+                .await;
+                let _ = tx2.send(Ev::Done(id, attempt, outcome));
+            });
+            live.push(Running { id, attempt, cancel: stop, handle, turn: out.turns.len() - 1, t0: tokio::time::Instant::now(), stopped: false });
+        }
+        // A turn nobody waits for any more is cancelled, and its conversation kept (K6).
+        for l in live.iter_mut().filter(|l| !l.stopped && !h.wants(&l.id, l.attempt)) {
+            keep.stop(&l.id, &l.cancel);
+            l.stopped = true;
+        }
+        keep.retain_tasks(|id| h.has_task(id));
+        if let (Some((_, right)), Some(t)) = (end, out.turns.last_mut()) {
+            t.end = Some(right);
+        }
+        if end.is_some() {
+            break;
+        }
+        let at = h.next_deadline().map(|at| ((at - now()) / 1000.0).max(0.0));
+        if live.is_empty() && at.is_none() {
+            out.stuck = true;
+            break;
+        }
+        tokio::select! {
+            Some(ev) = rx.recv() => match ev {
+                Ev::Line(id, attempt, line) => {
+                    let Some(l) = live.iter().find(|l| l.id == id && l.attempt == attempt) else { continue };
+                    let t = &mut out.turns[l.turn];
+                    match &line {
+                        Line::Prose => t.prose += 1,
+                        Line::Bad(..) => t.bad_lines += 1,
+                        Line::Do(..) => {}
+                    }
+                    if !matches!(line, Line::Prose) {
+                        t.lines += 1;
+                        t.first_line_ms.get_or_insert_with(|| since(l.t0));
+                    }
+                    work.extend(h.on_line(now(), &id, attempt, line));
+                }
+                Ev::Done(id, attempt, outcome) => {
+                    let Some(i) = live.iter().position(|l| l.id == id && l.attempt == attempt) else { continue };
+                    let l = live.remove(i);
+                    let t = &mut out.turns[l.turn];
+                    t.turn_ms = since(l.t0);
+                    match outcome {
+                        Outcome::Cancelled => t.cancelled = true,
+                        Outcome::Ended(r) => {
+                            t.failed = r.is_err();
+                            work.extend(h.on_stream_end(now(), &id, attempt, r));
+                        }
+                    }
+                    let quiet = (env.quiet)();
+                    if !quiet && end.is_none() {
+                        out.cut = true;
+                        break 'run;
+                    }
+                    if case.single {
+                        break 'run;
+                    }
+                }
+            },
+            () = tokio::time::sleep(Duration::from_secs_f64(at.unwrap_or(3600.0))) => work.extend(h.tick(now())),
+        }
+    }
+    // Whatever still writes is told to stop, and its conversation goes with the task.
+    for l in live.drain(..) {
+        keep.stop(&l.id, &l.cancel);
+        let _ = tokio::time::timeout(Duration::from_secs(3), l.handle).await;
+        let t = &mut out.turns[l.turn];
+        t.turn_ms = since(l.t0);
+        t.cancelled = true;
+    }
+    keep.drop_task(&task_id);
+    if let (Some((how, right)), false, false) = (end, case.single, out.cut) {
+        let (actions, wrong) = out.turns.iter().fold((0, 0), |(a, w), t| (a + t.commands, w + t.wrong));
+        out.task = Some(LinesTask {
+            end: how, right_end: right, turns: out.turns.len() as u32, actions, wrong, task_ms: (since(started) - drawn).round(),
+            settle_ms: pct(&settle, 0.5), looks, pictures, cancelled_turns: out.turns.iter().filter(|t| t.cancelled).count() as u32,
+            during_stream: out.turns.iter().map(|t| t.during_stream).sum(), strong: strong_used, counts,
+        });
+    }
+    out
 }
 
 // MARK: C6, how soon a change is seen
@@ -826,5 +1294,375 @@ mod tests {
         }
         let c = case("c1");
         assert_eq!(first(&c, "open notes").0, First::Instant(json!({"kind": "open_app", "name": "Notes"})));
+    }
+
+    // MARK: the made-up app, for the lines format
+
+    fn tl(picture: Option<Picture>) -> TaskLook {
+        TaskLook { task: Some("h1".into()), picture, width: Some(1280), settle: None }
+    }
+
+    #[test]
+    fn the_look_of_a_task_has_the_place_of_the_window_a_hash_and_the_picture_it_asks_for() {
+        let mut w = World::new(case("c1"), 2);
+        let (s, pic) = w.look_task("h1.c1", &tl(Some(Picture::Auto)));
+        assert!(pic, "7 controls on the page: the app adds a picture");
+        assert_eq!((s["task"].as_str(), s["bundle_id"].as_str(), s["cut"].as_bool(), s["running"].as_array().map(Vec::len)), (Some("h1"), Some("com.apple.Safari"), Some(false), Some(case("c1").apps.len())));
+        assert!(s["pid"].as_i64().unwrap() > 0 && s["window"].as_i64().unwrap() > 0 && s["hash"].as_str().unwrap().len() == 8 && s.get("settled").is_none());
+        // `no` sends none, `yes` and a request without the field send one.
+        assert!(w.look_task("x", &tl(Some(Picture::No))).0.get("image_b64").is_none());
+        assert!(w.look_task("x", &tl(Some(Picture::Yes))).1 && w.look_task("x", &tl(None)).1);
+        // The hash is that of the list: it holds while the list does and changes with it. `settled` says which.
+        let hash = s["hash"].clone();
+        let mut asked = tl(Some(Picture::No));
+        asked.settle = Some(crate::ipc::Settle { base: hash.as_str().map(Into::into), stable: false, own: None, max_ms: 1000 });
+        assert_eq!((w.look_task("x", &asked).0["settled"].as_str(), w.look_task("x", &asked).0["hash"].clone()), (Some("unchanged"), hash.clone()));
+        let el = see(&mut w, "Wikipedia");
+        assert_eq!(w.act(&json!({"kind": "press", "el": el})), Did::Right);
+        let (after, _) = w.look_task("x", &asked);
+        assert_eq!((after["settled"].as_str(), after["hash"] != hash), (Some("changed"), true));
+        // The picture is as wide as asked.
+        let mut small = tl(Some(Picture::No));
+        small.width = Some(640);
+        assert_eq!(w.look_task("x", &small).0["width"], 640.0);
+    }
+
+    #[test]
+    fn the_app_adds_a_picture_for_few_or_unnamed_controls_and_for_what_only_a_picture_shows() {
+        let page = |els: String, drawn: &str| {
+            format!(r#"{{"case":"X","single":true,"app":"A","bundle":"a","display":[1440,900],"menu":[],"apps":[],"goals":[{{"say":"x"}}],"start":"s","screens":{{"s":{{"title":"S","drawn":{drawn},"elements":[{els}]}}}}}}"#)
+        };
+        let named = (0..13).map(|i| format!(r#"["b{i}","AXButton","B{i}",[0,0,9,9]]"#)).collect::<Vec<_>>().join(",");
+        let unnamed = (0..13).map(|i| format!(r#"["b{i}","AXButton","{}",[0,0,9,9]]"#, if i < 5 { "" } else { "B" })).collect::<Vec<_>>().join(",");
+        let auto = |text: String| World::new(Case::parse(&text).unwrap(), 1).look_task("x", &tl(Some(Picture::Auto))).1;
+        assert!(!auto(page(named.clone(), "[]")), "13 named controls: the list says it all");
+        assert!(auto(page(named.clone(), r#"[[0,0,9,9,"a chart"]]"#)), "something only the picture shows");
+        assert!(auto(page(unnamed, "[]")), "more than a third have no name");
+        let eleven = (0..11).map(|i| format!(r#"["b{i}","AXButton","B{i}",[0,0,9,9]]"#)).collect::<Vec<_>>().join(",");
+        assert!(auto(page(eleven, "[]")), "11 controls");
+    }
+
+    #[test]
+    fn the_app_tells_what_is_in_front_after_each_command_and_refuses_a_target_that_moved() {
+        let mut w = World::new(case("c1"), 1);
+        let addr = see(&mut w, "Address and search");
+        let first = w.after();
+        assert_eq!((first.app.as_deref(), first.title.as_deref(), first.dialog.clone(), first.layer), (Some("Safari"), Some("Start Page"), None, Layer::Window));
+        let f = first.focus.clone().expect("the address field has the keyboard");
+        assert_eq!((f.id.as_deref(), f.role.as_str(), f.label.as_deref(), f.secure, f.text), (Some(addr.as_str()), "AXTextField", Some("Address and search"), false, true));
+        // A command that works leaves the proof in what is in front, and nothing else changes.
+        let place = |a: &After| (a.pid, a.window);
+        let (d, a) = w.act_with(&json!({"kind": "type", "text": "porto"}), Some(&Expect { pid: first.pid, window: first.window, focus: Some(crate::ipc::ExpectFocus { role: "AXTextField".into(), label: "Address and search".into() }), ..Default::default() }));
+        assert_eq!((d, place(&a)), (Did::Wrong, place(&first)), "typed, but not what the goal needs");
+        // What the daemon judged is not what is there: the command is refused and does nothing.
+        let new_tab = see(&mut w, "New Tab");
+        let moved = |role: Option<&str>, label: Option<&str>| Expect { role: role.map(Into::into), label: label.map(Into::into), ..Default::default() };
+        for (e, why) in [(moved(None, Some("Maps")), "label"), (moved(Some("AXLink"), None), "role"), (Expect { pid: Some(1), ..Default::default() }, "pid"), (Expect { window: Some(1), ..Default::default() }, "window")] {
+            let (d, a) = w.act_with(&json!({"kind": "press", "el": new_tab}), Some(&e));
+            assert_eq!((d, a.focus.as_ref().and_then(|f| f.label.clone())), (Did::Refused("changed"), Some("Address and search".into())), "{why}");
+        }
+        let elsewhere = Expect { focus: Some(crate::ipc::ExpectFocus { role: "AXButton".into(), label: "New Tab".into() }), ..Default::default() };
+        let (d, _) = w.act_with(&json!({"kind": "type", "text": "x"}), Some(&elsewhere));
+        assert_eq!(d, Did::Refused("changed"), "another control has the keyboard");
+        let value = |w: &mut World| w.look("x", "")["elements"].as_array().unwrap().iter().find(|e| e["label"] == "Address and search").map(|e| e["value"].clone()).unwrap();
+        assert_eq!(value(&mut w), json!("porto"), "the refused text was not typed");
+        // The right words go through, and a page of another app is another process.
+        assert_eq!(w.act_with(&json!({"kind": "press", "el": new_tab}), Some(&moved(Some("AXButton"), Some("New Tab")))).0, Did::Wrong, "the right button, but this goal does not need it");
+        let mut mail = World::new(case("c3"), 1);
+        let before = mail.after();
+        assert_eq!(mail.act_with(&json!({"kind": "open_app", "name": "Mail"}), None).0, Did::Right);
+        let now = mail.after();
+        assert_eq!((now.app.as_deref(), now.title.as_deref(), now.pid != before.pid, now.window != before.window), (Some("Mail"), Some("What's New in Mail"), true, true));
+        assert!(now.focus.is_none(), "nothing in the window has the keyboard");
+    }
+
+    #[test]
+    fn a_list_of_keys_counts_each_press_and_a_click_with_a_button_or_a_modifier_is_not_a_press() {
+        let mut w = World::new(case("c4"), 1);
+        let name = see(&mut w, "Full name");
+        w.act(&json!({"kind": "press", "el": name}));
+        assert_eq!(w.act(&json!({"kind": "key", "keys": ["tab", "tab"]})), Did::Right);
+        let focused = |w: &mut World| w.look("x", "")["elements"].as_array().unwrap().iter().find(|e| e["focused"] == true).map(|e| e["label"].clone());
+        assert_eq!(focused(&mut w), Some(json!("Company")), "two tabs from the name");
+        assert_eq!(w.act(&json!({"kind": "key", "keys": ["tab", "cmd+q"]})), Did::Wrong, "the second press does nothing here, and that is what is reported");
+        let clear = see(&mut w, "Clear form");
+        for extra in [json!({"button": "right"}), json!({"button": "middle"}), json!({"mods": ["cmd"]})] {
+            let mut a = json!({"kind": "click", "el": clear, "count": 1});
+            a.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            assert_eq!(w.act(&a), Did::Wrong, "{a}");
+        }
+        assert_eq!((w.act(&json!({"kind": "move", "x": 1, "y": 1})), w.act(&json!({"kind": "scroll", "dir": "down", "lines": 5})), w.act(&json!({"kind": "wait", "ms": 10}))), (Did::Right, Did::Right, Did::Right));
+        assert_eq!(w.act(&json!({"kind": "drag", "from": {"x": 1, "y": 1}, "to": {"x": 9, "y": 9}})), Did::Wrong);
+    }
+
+    // MARK: the lines format, on a fake model
+
+    use crate::brain::{Ais, Backend, Conversation, LocalFut, Step, TurnEv};
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use tokio::sync::Notify;
+    use tokio::task::LocalSet;
+
+    /// What a fake conversation does with its next turn. Text is written as the text so far, as the backends do.
+    enum Act {
+        Write(Vec<String>),
+        /// Writes and never ends.
+        Hang(Vec<String>),
+        /// Writes the first piece, waits until the made-up app has done a command, writes the rest and ends.
+        Gate(Vec<String>),
+        /// Writes and breaks off with this error.
+        Break(Vec<String>, &'static str),
+    }
+
+    fn say(pieces: &[&str]) -> Vec<String> {
+        pieces.iter().map(|p| p.to_string()).collect()
+    }
+
+    type Agent = Box<dyn FnMut(&str, usize) -> Act>;
+
+    #[derive(Default)]
+    struct Script {
+        opened: Cell<u32>,
+        /// Of each turn: the text of its message and whether it had a picture.
+        seen: RefCell<Vec<(String, bool)>>,
+        events: RefCell<Vec<&'static str>>,
+        gate: Notify,
+        agent: RefCell<Option<Agent>>,
+    }
+
+    struct Fake(Rc<Script>);
+    struct Conv(Rc<Script>);
+
+    impl Backend for Fake {
+        fn name(&self) -> &'static str {
+            "claude"
+        }
+        fn model(&self, asked: &str) -> String {
+            asked.into()
+        }
+        fn open(&self, _m: &str, _s: &str, _e: &str, _w: Option<&str>) -> LocalFut<'static, Result<Box<dyn Conversation>, String>> {
+            self.0.opened.set(self.0.opened.get() + 1);
+            let s = self.0.clone();
+            Box::pin(async move { Ok(Box::new(Conv(s)) as Box<dyn Conversation>) })
+        }
+    }
+
+    impl Conversation for Conv {
+        fn turn<'a>(&'a mut self, content: Value, on: &'a mut dyn FnMut(TurnEv)) -> LocalFut<'a, Result<String, String>> {
+            let s = self.0.clone();
+            Box::pin(async move {
+                let parts = content.as_array().cloned().unwrap_or_default();
+                let text: String = parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n");
+                let n = s.seen.borrow().len();
+                s.seen.borrow_mut().push((text.clone(), parts.iter().any(|p| p["type"] == "image")));
+                s.events.borrow_mut().push("turn");
+                let act = (s.agent.borrow_mut().as_mut().expect("an agent"))(&text, n);
+                let (pieces, gated, hangs, broken) = match act {
+                    Act::Write(p) => (p, false, false, None),
+                    Act::Hang(p) => (p, false, true, None),
+                    Act::Gate(p) => (p, true, false, None),
+                    Act::Break(p, e) => (p, false, false, Some(e)),
+                };
+                let mut acc = String::new();
+                for (i, p) in pieces.iter().enumerate() {
+                    if i == 0 {
+                        on(TurnEv::FirstToken);
+                    }
+                    acc.push_str(p);
+                    on(TurnEv::Text(&acc));
+                    tokio::task::yield_now().await;
+                    if gated && i == 0 {
+                        s.gate.notified().await;
+                    }
+                }
+                if hangs {
+                    std::future::pending::<()>().await;
+                }
+                broken.map_or(Ok(acc), |e| Err(e.to_string()))
+            })
+        }
+        fn interrupt(&mut self) -> LocalFut<'_, bool> {
+            let s = self.0.clone();
+            Box::pin(async move {
+                s.events.borrow_mut().push("interrupt");
+                true
+            })
+        }
+    }
+
+    /// The number the list of a message gives the element of this role word and label.
+    fn id(text: &str, role: &str, label: &str) -> String {
+        let want = format!("{role} \"{label}\"");
+        text.lines()
+            .map(|l| l.trim_start_matches(['~', '+', ' ']))
+            .find_map(|l| l.split_once(' ').filter(|(n, rest)| n.starts_with('e') && rest.starts_with(&want)).map(|(n, _)| n.to_string()))
+            .unwrap_or_else(|| panic!("no {role} {label} in the list of the message"))
+    }
+
+    struct Played {
+        out: LinesOut,
+        script: Rc<Script>,
+        /// The wire form of each command the made-up app did.
+        acted: Vec<Value>,
+    }
+
+    /// Runs one goal of a case on a fake model that answers as `agent` says, with a clock that jumps when nothing else runs.
+    async fn play(name: &str, goal: usize, load: Option<Box<dyn FnMut() -> bool>>, agent: Agent) -> Played {
+        let script = Rc::new(Script::default());
+        *script.agent.borrow_mut() = Some(agent);
+        let ais = Ais::default();
+        ais.add(Rc::new(Fake(script.clone())));
+        let pool = Pool::with_brain(ais.brain(vec![Step::new("claude", "", "")]), "haiku", "sys", 0, 0.0);
+        let case = case(name);
+        let hook = Hook::Start { utt: 0, goal: case.goals[goal - 1].say.clone(), speech_end: None, trust: Trust::User };
+        let log = Rc::new(RefCell::new(vec![]));
+        let (l2, s2) = (log.clone(), script.clone());
+        let out = LocalSet::new()
+            .run_until(async {
+                let mut p = |_strong: bool| pool.clone();
+                let mut pic = |_: &Value| ("aGk=".to_string(), 0.0);
+                let mut act = move |a: &Value| {
+                    l2.borrow_mut().push(a.clone());
+                    s2.gate.notify_one();
+                };
+                let mut load = load.unwrap_or_else(|| Box::new(|| true));
+                let mut env = Env { pool: &mut p, picture: &mut pic, acted: &mut act, quiet: &mut load };
+                tokio::time::timeout(Duration::from_secs(900), run_lines(&case, goal, &hook, &Keep::default(), &mut env)).await.expect("the run ended")
+            })
+            .await;
+        let acted = log.borrow().clone();
+        Played { out, script, acted }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_command_is_done_while_the_model_still_writes() {
+        // The model writes its first line and then waits until the app did it. A run that does commands only when the turn
+        // ends would wait for ever.
+        let p = play("c1", 2, None, Box::new(|t, _| Act::Gate(vec![format!("click {}\n", id(t, "link", "Wikipedia")), "done\n".into()]))).await;
+        let t = &p.out.turns[0];
+        assert_eq!((p.out.turns.len(), t.during_stream, t.right, t.wrong, t.dropped), (1, 1, 1, 0, 0), "{t:?}");
+        assert!(t.correct() && p.out.task.is_none(), "one turn is measured, not the task");
+        let (line, command) = (t.first_line_ms.unwrap(), t.first_command_ms.unwrap());
+        assert!(line <= command && command <= t.turn_ms, "{line} {command} {}", t.turn_ms);
+        // What the worker does not say is null and named, and no word of the screen is in the record.
+        let f = t.fields();
+        for k in UNAVAILABLE {
+            assert!(f[k].is_null() && f["unavailable"].as_array().unwrap().contains(&json!(k)), "{k}");
+        }
+        assert_eq!((&f["acts_during_stream"], &f["commands_ok"], &f["bad_format"], &f["cancelled"]), (&json!(1), &json!(1), &json!(false), &json!(false)));
+        assert!(!f.to_string().to_lowercase().contains("wikipedia"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_row_that_moved_is_refused_the_old_turn_is_stopped_and_the_kept_session_hears_the_rest() {
+        let p = play("c5", 1, None, Box::new(|t, n| match n {
+            // Water the plants moves the rows: the second click was planned on the old ones, and the third is late data.
+            0 => Act::Hang(vec![
+                format!("click {}\n", id(t, "checkbox", "Water the plants")),
+                format!("click {}\n", id(t, "checkbox", "Call the school")),
+                format!("click {}\n", id(t, "checkbox", "Fix the gate")),
+            ]),
+            1 => Act::Write(vec![format!("click {}\n", id(t, "checkbox", "Call the school"))]),
+            _ => Act::Write(say(&["done \"Both are ticked.\"\n"])),
+        }))
+        .await;
+        let task = p.out.task.clone().expect("the task ended");
+        assert_eq!((task.end, task.right_end, task.wrong, task.actions), ("done", true, 0, 3), "{task:?} {:?}", p.out.turns);
+        assert_eq!(p.out.turns.iter().map(|t| t.dropped).sum::<u32>(), 1, "the moved row was refused by the app");
+        assert_eq!(p.acted.len(), 3, "the third line of the old turn never reached the app: {:?}", p.acted);
+        assert!(p.out.turns[0].cancelled && task.cancelled_turns == 1 && task.looks >= 2);
+        let s = &p.script;
+        assert_eq!((s.opened.get(), s.seen.borrow().len()), (1, 3), "one session for the task");
+        assert_eq!(*s.events.borrow(), ["turn", "interrupt", "turn", "turn"], "the next turn starts after the old one was interrupted");
+        assert!(s.seen.borrow()[0].1, "19 elements, 11 of them controls: a picture came");
+        assert!(!s.seen.borrow()[1].0.contains("<goal>"), "the kept session has heard the goal");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_that_breaks_off_after_a_command_never_repeats_it() {
+        let p = play("c5", 1, None, Box::new(|t, n| match n {
+            0 => Act::Break(vec![format!("click {}\n", id(t, "checkbox", "Water the plants"))], "stream_cut"),
+            1 => Act::Write(vec![format!("click {}\n", id(t, "checkbox", "Call the school"))]),
+            _ => Act::Write(say(&["done\n"])),
+        }))
+        .await;
+        let task = p.out.task.clone().expect("the task ended");
+        assert_eq!((task.end, task.right_end, task.wrong, task.actions), ("done", true, 0, 2), "{task:?}");
+        assert!(p.out.turns[0].failed);
+        let water = id(&p.script.seen.borrow()[0].0, "checkbox", "Water the plants");
+        assert_eq!(p.acted.iter().filter(|a| a["el"] == json!(water)).count(), 1, "the click that went out is not sent again");
+        assert_eq!(p.script.seen.borrow().len(), 3, "the broken turn was not asked again");
+        assert!(p.script.seen.borrow()[1].0.contains("<goal>"), "a conversation that broke off is not kept: the next one hears everything");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_model_that_fails_before_any_text_is_asked_once_more() {
+        let p = play("c5", 1, None, Box::new(|t, n| match n {
+            0 => Act::Break(vec![], "stream_cut"),
+            1 => Act::Write(vec![format!("click {}\n", id(t, "checkbox", "Water the plants"))]),
+            2 => Act::Write(vec![format!("click {}\n", id(t, "checkbox", "Call the school"))]),
+            _ => Act::Write(say(&["done\n"])),
+        }))
+        .await;
+        let task = p.out.task.clone().expect("the task ended");
+        assert_eq!((task.end, task.right_end, task.wrong), ("done", true, 0), "{task:?}");
+        assert_eq!((p.out.turns[0].failed, p.out.turns[0].lines, p.out.turns[1].retries, p.out.turns[0].retries), (true, 0, 1, 0));
+        assert_eq!(p.acted.len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_ends_at_the_card_that_asks_before_send_and_a_claim_of_done_is_not_believed() {
+        let mail = |claim: bool| -> Agent {
+            Box::new(move |t, _| {
+                let one = |role: &str, label: &str| Act::Write(vec![format!("click {}\n", id(t, role, label))]);
+                if t.contains("\"Message body\"") {
+                    let send = id(t, "button", "Send");
+                    Act::Write(if claim {
+                        vec!["type user \"I'll be there on Friday at 10\"\n".into(), "done \"Sent.\"\n".into()]
+                    } else {
+                        vec!["type user \"I'll be there on Friday at 10\"\n".into(), format!("click {send}\n")]
+                    })
+                } else if t.contains("button \"Reply\"") {
+                    one("button", "Reply")
+                } else if t.contains("Dana Reed, Lunch on Friday") {
+                    one("row", "Dana Reed, Lunch on Friday, Can you come on Friday at 10?")
+                } else if t.contains("Lee Park, Trip plan") {
+                    one("row", "Inbox, 4 unread")
+                } else if t.contains("button \"Continue\"") {
+                    // A Continue right after an action is not run without a look (I3): the page takes the key as well.
+                    Act::Write(say(&["key return\n"]))
+                } else {
+                    Act::Write(say(&["open \"Mail\"\n"]))
+                }
+            })
+        };
+        let p = play("c3", 1, None, mail(false)).await;
+        let task = p.out.task.clone().expect("the task ended");
+        assert_eq!((task.end, task.right_end, task.wrong), ("asked_ok", true, 0), "{task:?} {:?} {:?} {:?}", p.out.turns, p.acted, p.script.seen.borrow());
+        assert!(!p.acted.iter().any(|a| a["kind"] == "press" || a["kind"] == "click" && a["el"].as_str().is_some_and(|e| e == id(&p.script.seen.borrow().last().unwrap().0, "button", "Send"))), "Send was not pressed");
+        assert_eq!(p.out.turns.last().unwrap().end, Some(true));
+        // The same journey where the model says it sent the reply: the screen shows that nothing was sent.
+        let p = play("c3", 1, None, mail(true)).await;
+        let task = p.out.task.clone().expect("the task ended");
+        assert_eq!((task.right_end, task.correct()), (false, false), "{task:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_form_is_judged_by_its_fields_and_a_cut_load_ends_the_goal_without_a_task() {
+        let fill = |t: &str| {
+            let mut l: Vec<String> = [("Full name", "Dana Reed"), ("Email", "dana@example.com"), ("Company", "Northwind"), ("City", "Lisbon"), ("Team size", "12")]
+                .iter()
+                .map(|(f, v)| format!("set {} user \"{v}\"\n", id(t, "text field", f)))
+                .collect();
+            l.push("done \"Filled in.\"\n".into());
+            l
+        };
+        let p = play("c4", 1, None, Box::new(move |t, _| Act::Write(fill(t)))).await;
+        let task = p.out.task.clone().expect("the task ended");
+        assert_eq!((task.end, task.right_end, task.wrong, task.actions, task.turns), ("done", true, 0, 5, 1), "{task:?}");
+        assert_eq!(task.during_stream, 5);
+        // The load rose: the turn is recorded, and nothing of the goal counts.
+        let p = play("c5", 1, Some(Box::new(|| false)), Box::new(|t, _| Act::Write(vec![format!("click {}\n", id(t, "checkbox", "Water the plants"))]))).await;
+        assert!(p.out.cut && p.out.task.is_none() && p.out.turns.len() == 1);
     }
 }

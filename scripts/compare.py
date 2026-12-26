@@ -2,11 +2,15 @@
 """Runs Robin's speed bench and another app's runner in turn and prints one table (docs/HANDS.md, "Speed bench").
 
   compare.py run --robin target/release/hands-bench --other PATH --out FOLDER [--cases C1,C2] [--paths shipped,model]
-             [--goals 1] [--rounds 20] [--idle-ms 3000] [--draw PROGRAM] [--claude PATH] [--other-rev TEXT] [--valid]
+             [--formats json,lines] [--goals 1] [--rounds 20] [--idle-ms 3000] [--draw PROGRAM] [--claude PATH] [--other-rev TEXT] [--valid]
   compare.py table RECORDS.jsonl... [--against OLDER.jsonl]
 
 `run` starts each program once per round, in the order A B B A, and writes `records.jsonl` and `table.md` to a new
-folder in --out. The other runner takes the same options, reads the same case files and prints the same records.
+folder in --out. The other runner takes the same options, reads the same case files and prints the same records. `--formats` names the
+formats of Hands that Robin runs, one block of rounds for each (default json: the arguments are then exactly as before).
+Only Robin's program gets `--format`, never the other one. Each record belongs to one format: Robin's `format`, and for
+the other runner the format of the block it ran in (`pair`, added here). Rows, tables and the comparison with an older run
+are made per format, never across: a record without a format is JSON. C6 and C7 need no model and run once, with JSON.
 Each round of C1 to C5 makes model calls on the signed-in account. Without --draw it builds the program that draws the
 screens (evals/hands/bench/draw.swift). `--draw none` sends no pictures and is for tests: not together with --valid.
 `table` prints the table of older runs. With --against it ends with 1 when a time of Robin got more than 10% worse.
@@ -53,6 +57,12 @@ def verdict(low, high, other_p50):
     return "Loss" if low > 0 else "Open"
 
 
+def fmt(r):
+    """The format of Hands a record belongs to. Robin says it in `format`, and an older record has none: it is JSON. The
+    other runner has no format of its own: it belongs to the block it ran in, which `run` writes as `pair`."""
+    return (r.get("format") if r.get("app") == "robin" else r.get("pair")) or "json"
+
+
 def key(r):
     if r["kind"] == "settle":
         return ("C6", "change %g, walk %g" % (r["change_ms"], r["walk_ms"]), "-")
@@ -66,11 +76,11 @@ MEASURES = {"turn": ["first_command_ms", "turn_ms"], "task": ["task_ms"], "settl
 
 
 def cells(records):
-    """{(case, goal, mode, measure): {app: [record, ...]}}"""
+    """{(case, goal, mode, format, measure): {app: [record, ...]}}. Two formats are two rows, whatever else they share."""
     out = {}
     for r in records:
         for m in MEASURES.get(r["kind"], []):
-            out.setdefault(key(r) + (m,), {}).setdefault(r["app"], []).append(r)
+            out.setdefault(key(r) + (fmt(r), m), {}).setdefault(r["app"], []).append(r)
     return out
 
 
@@ -104,10 +114,10 @@ def side(rs, measure):
 
 def rows(records):
     out = []
-    for (case, goal, mode, measure), by in cells(records).items():
+    for (case, goal, mode, form, measure), by in cells(records).items():
         kind = next(iter(by.values()))[0]["kind"]
         a, b = side(by.get("robin"), measure), side(by.get("freefall"), measure)
-        row = {"case": case, "goal": goal, "mode": mode, "measure": measure, "robin": a, "other": b, "low": None, "high": None}
+        row = {"case": case, "goal": goal, "mode": mode, "format": form, "measure": measure, "robin": a, "other": b, "low": None, "high": None}
         if kind == "settle" and a["n"] and b["n"] and bool(a["times"]) != bool(b["times"]):
             row["verdict"] = "Win" if a["times"] else "Loss"  # one of them planned on the old screen
         elif not a["times"] or not b["times"]:
@@ -129,7 +139,7 @@ def rows(records):
             else:
                 row["verdict"] = verdict(row["low"], row["high"], pct(b["times"], 0.5))
         out.append(row)
-    return sorted(out, key=lambda r: (r["case"], r["goal"], r["mode"] != "shipped", r["measure"]))
+    return sorted(out, key=lambda r: (r["case"], r["goal"], r["format"] != "json", r["format"], r["mode"] != "shipped", r["measure"]))
 
 
 def show_ms(v):
@@ -146,10 +156,16 @@ def show_side(s):
 
 def table(records):
     head = ["Case", "Goal", "Run as", "Time", "Robin path", "p50 ms", "p95 ms", "right", "Freefall path", "p50 ms", "p95 ms", "right", "Robin minus Freefall, 95%", "Verdict"]
+    done = rows(records)
+    # A table of JSON records only is the one it always was. The format is a column as soon as another one is there.
+    several = any(r["format"] != "json" for r in done)
+    if several:
+        head.insert(3, "Format")
     lines = [head, ["---"] * len(head)]
-    for r in rows(records):
+    for r in done:
         diff = "-" if r["low"] is None else "%s to %s" % (show_ms(r["low"]), show_ms(r["high"]))
-        lines.append([r["case"], r["goal"], r["mode"], r["measure"][:-3].replace("_", " ")] + show_side(r["robin"]) + show_side(r["other"]) + [diff, r["verdict"]])
+        cols = [r["case"], r["goal"], r["mode"]] + ([r["format"]] if several else []) + [r["measure"][:-3].replace("_", " ")]
+        lines.append(cols + show_side(r["robin"]) + show_side(r["other"]) + [diff, r["verdict"]])
     text = "\n".join("| " + " | ".join(x) + " |" for x in lines) + "\n"
     share = []
     for app, name in (("robin", "Robin"), ("freefall", "Freefall")):
@@ -162,12 +178,12 @@ def table(records):
 
 def slower(now, before):
     """The rows where Robin's p50 is more than 10% worse than in an older run, with the same path."""
-    old = {(r["case"], r["goal"], r["mode"], r["measure"]): r["robin"] for r in rows(before)}
+    old = {(r["case"], r["goal"], r["mode"], r["format"], r["measure"]): r["robin"] for r in rows(before)}
     out = []
     for r in rows(now):
-        a, b = r["robin"], old.get((r["case"], r["goal"], r["mode"], r["measure"]))
+        a, b = r["robin"], old.get((r["case"], r["goal"], r["mode"], r["format"], r["measure"]))
         if b and a["times"] and b["times"] and a["path"] == b["path"] and pct(a["times"], 0.5) > WORSE * pct(b["times"], 0.5):
-            out.append("%s goal %s %s %s: %s ms, was %s ms" % (r["case"], r["goal"], r["mode"], r["measure"], show_ms(pct(a["times"], 0.5)), show_ms(pct(b["times"], 0.5))))
+            out.append("%s goal %s %s%s %s: %s ms, was %s ms" % (r["case"], r["goal"], r["mode"], "" if r["format"] == "json" else " " + r["format"], r["measure"], show_ms(pct(a["times"], 0.5)), show_ms(pct(b["times"], 0.5))))
     return out
 
 
@@ -190,20 +206,37 @@ def read(paths):
 
 
 def plan(a):
-    """Every start of a program, in order: (app, arguments)."""
+    """Every start of a program, in order: (app, arguments, format of the block). Only Robin's program gets `--format`, and
+    only for a format other than JSON. C6 and C7 need no model and no format: once, in the JSON block."""
     out = []
-    for case in a.cases.split(","):
-        still = case in ("C6", "C7")  # no model: once, one way
-        for mode in ["shipped"] if still else a.paths.split(","):
-            for i, who in enumerate(order(1 if still else a.rounds)):
-                for letter in who:
-                    args = ["--case", case, "--path", mode, "--round", str(i + 1), "--order", who, "--idle-ms", str(a.idle_ms), "--fixtures", os.path.abspath(a.fixtures)]
-                    if a.goals and not still:
-                        args += ["--goals", a.goals]
-                    if a.valid:
-                        args.append("--valid")
-                    out.append(("robin" if letter == "A" else "freefall", args))
+    for form in a.formats.split(","):
+        for case in a.cases.split(","):
+            still = case in ("C6", "C7")
+            if still and form != "json":
+                continue
+            for mode in ["shipped"] if still else a.paths.split(","):
+                for i, who in enumerate(order(1 if still else a.rounds)):
+                    for letter in who:
+                        args = ["--case", case, "--path", mode, "--round", str(i + 1), "--order", who, "--idle-ms", str(a.idle_ms), "--fixtures", os.path.abspath(a.fixtures)]
+                        if a.goals and not still:
+                            args += ["--goals", a.goals]
+                        if a.valid:
+                            args.append("--valid")
+                        if letter == "A" and form != "json":
+                            args += ["--format", form]
+                        out.append(("robin" if letter == "A" else "freefall", args, form))
     return out
+
+
+def tag(app, form, line):
+    """One record line of a block, with its format. The other runner's records get the block's (`pair`). Robin's must say
+    that format themselves: a record of another one is refused, so that two formats are never in one row."""
+    r = json.loads(line)
+    if app == "freefall":
+        r["pair"] = form
+    elif (r.get("format") or "json") != form:
+        raise ValueError("a record of format %s in a block of %s" % (r.get("format"), form))
+    return json.dumps(r)
 
 
 def drawing(folder):
@@ -220,7 +253,7 @@ def run(a):
     pictures = any(c not in ("C6", "C7") for c in a.cases.split(","))
     with tempfile.TemporaryDirectory() as empty, tempfile.TemporaryDirectory() as built, open(os.path.join(folder, "records.jsonl"), "w") as f:
         draw = a.draw or (drawing(built) if pictures else "none")
-        for app, args in plan(a):
+        for app, args, form in plan(a):
             if app == "robin":
                 cmd = [a.robin] + args + ["--draw", draw]
             else:
@@ -229,6 +262,11 @@ def run(a):
             p = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
             # An app keeps the records of the rounds it did.
             lines = [line for line in p.stdout.splitlines() if line.startswith("{")]
+            try:
+                lines = [tag(app, form, line) for line in lines]
+            except ValueError as e:
+                print("%s %s: %s" % (app, " ".join(args[:4]), e), file=sys.stderr)
+                lines, p.returncode = [], p.returncode or 4
             f.writelines(line + "\n" for line in lines)
             f.flush()
             if p.returncode:
@@ -251,6 +289,7 @@ def main():
         r.add_argument(name, required=True)
     r.add_argument("--cases", default="C1,C2,C3,C4,C5,C6,C7")
     r.add_argument("--paths", default="shipped,model")
+    r.add_argument("--formats", default="json")
     r.add_argument("--goals")
     r.add_argument("--rounds", type=int, default=20)
     r.add_argument("--idle-ms", type=int, default=3000)
@@ -266,6 +305,8 @@ def main():
     if a.do == "run":
         if a.valid and a.draw == "none":
             p.error("a run that counts needs pictures: leave --draw out, or name the program")
+        if not a.formats or not set(a.formats.split(",")) <= {"json", "lines"}:
+            p.error("--formats is json, lines or both")
         return run(a)
     now = read(a.records)
     print(table(now))

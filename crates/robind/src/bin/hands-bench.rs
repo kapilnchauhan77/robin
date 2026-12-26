@@ -1,6 +1,6 @@
 //! Measures how fast Hands is, on made-up apps, without touching the desktop (docs/HANDS.md, "Speed bench").
 //!
-//! `hands-bench --case C1 [--goals 1,3] [--path shipped|model] [--draw PROGRAM|none] [--idle-ms 3000] [--valid]`
+//! `hands-bench --case C1 [--goals 1,3] [--path shipped|model] [--format json|lines] [--draw PROGRAM|none] [--idle-ms 3000] [--valid]`
 //! prints one JSON line per turn, one per task and one summary. `shipped` says the goal to the engine first, as Robin
 //! does; `model` goes straight to Hands and stays on `--model` and `--effort` where Robin would change to its strong
 //! model. C1 to C5 use the real `Hands`, a real `Pool` and the signed-in `claude` (`--claude PATH`). C6 and C7 need no
@@ -8,6 +8,12 @@
 //! rises during the run ends it with 3: its records then say `"valid":false`. They are printed at the end, all at once.
 //! `--assume-load 1,1,60` is for tests: one number per reading in place of the real load, and the records say so. Records
 //! hold numbers, case ids and fixed codes, never a goal, a label or an answer.
+//!
+//! `--format lines` runs the lines format of Hands (one command per line, each run as it is written) through the real worker
+//! with a kept session for the task. The default is the JSON format, whose records are as they always were. Every record says
+//! its `format`, and a table never mixes the two. The worker does not say which session a turn used, when its first token came or
+//! what it cost: those fields are null in the lines format and named in `unavailable`. C6 measures the look schedule of the
+//! JSON format and C7 needs no model: both refuse `--format`.
 //!
 //! `hands-bench --world C1 --goal 1` is the made-up app for another runner: one JSON request per line on stdin
 //! (`{"do":"look","picture":true}`, `{"do":"act","action":{…}}`, `{"do":"ask","text":"…"}`), one answer per line.
@@ -17,7 +23,7 @@
 use robind::brain::{self, Brain, Pool, TurnEv};
 use robind::engine::Out;
 use robind::eprintln;
-use robind::hands::{self, Answer, Hands, Hook, Tier, Trust};
+use robind::hands::{self, worker::Keep, Answer, Format, Hands, Hook, Tier, Trust};
 use robind::hands_bench::{self as bench, Case, Did, First, World};
 use robind::ipc::Outgoing;
 use serde_json::{json, Value};
@@ -194,6 +200,7 @@ struct Opts {
     /// The records of a run that counts, until its end shows that it does.
     held: Option<RefCell<Vec<Value>>>,
     mode: String,
+    format: Format,
     round: u32,
     order: String,
     rev: String,
@@ -205,7 +212,7 @@ struct Opts {
 impl Opts {
     fn base(&self, kind: &str, case: &str) -> Value {
         let load = self.load.borrow();
-        let mut b = json!({"kind": kind, "app": "robin", "rev": self.rev, "case": case, "mode": self.mode, "round": self.round, "order": self.order,
+        let mut b = json!({"kind": kind, "app": "robin", "format": word(self.format), "rev": self.rev, "case": case, "mode": self.mode, "round": self.round, "order": self.order,
             "load1": (load.last() * 100.0).round() / 100.0, "valid": load.counts()});
         if self.assumed {
             b["assumed_load"] = true.into();
@@ -240,6 +247,14 @@ impl Opts {
     }
 }
 
+/// How the format is written in a record and on the command line.
+fn word(f: Format) -> &'static str {
+    match f {
+        Format::Json => "json",
+        Format::Lines => "lines",
+    }
+}
+
 fn with(mut base: Value, more: Value) -> Value {
     if let (Some(b), Value::Object(m)) = (base.as_object_mut(), more) {
         b.extend(m);
@@ -265,10 +280,12 @@ struct Pools {
     fast: Pool,
     strong: Option<Pool>,
     brain: Brain,
+    /// The kept conversations of the tasks of the lines format.
+    keep: Keep,
 }
 
-fn open_pool(brain: &Brain, model: &str, effort: &str) -> Pool {
-    let p = Pool::with_options(brain.clone(), model, hands::SYSTEM, 1, now_ms(), effort, hands::WARM);
+fn open_pool(brain: &Brain, model: &str, effort: &str, format: Format) -> Pool {
+    let p = Pool::with_options(brain.clone(), model, hands::system(format), hands::spares(format), now_ms(), effort, hands::WARM);
     p.fill();
     p
 }
@@ -306,13 +323,6 @@ impl Turn {
     }
 }
 
-/// `(bytes of the pictures, characters of the text)` of one message.
-fn sizes(content: &Value) -> (usize, usize) {
-    content.as_array().into_iter().flatten().fold((0, 0), |(b, t), c| {
-        (b + c["source"]["data"].as_str().map_or(0, |d| d.trim_end_matches('=').len() * 3 / 4), t + c["text"].as_str().map_or(0, |s| s.chars().count()))
-    })
-}
-
 async fn run_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw, case: &Case, goal: usize) -> Vec<Value> {
     let mut recs = vec![];
     let base = || {
@@ -344,6 +354,9 @@ async fn run_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw,
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     tokio::time::sleep(o.idle).await;
+    if o.format == Format::Lines {
+        return run_lines_goal(o, side, pools, draw, case, goal, &hook).await;
+    }
 
     let mut h = Hands::new(case.app_index());
     let started = Instant::now();
@@ -437,10 +450,10 @@ async fn run_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw,
         let strong = job.tier == Tier::Strong;
         let (model, effort) = if strong && o.mode == "shipped" { ("sonnet", "medium") } else { (o.model.as_str(), o.effort.as_str()) };
         if strong && pools.strong.is_none() {
-            pools.strong = Some(open_pool(&pools.brain, model, effort));
+            pools.strong = Some(open_pool(&pools.brain, model, effort, o.format));
         }
         let pool = if strong { pools.strong.as_ref().expect("made above") } else { &pools.fast };
-        let (image_bytes, text_chars) = sizes(&job.content);
+        let (image_bytes, text_chars) = bench::sizes(&job.content);
         let t0 = Instant::now();
         let (mut wait, mut first_token) = (None, None);
         let answer = async {
@@ -483,6 +496,56 @@ async fn run_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw,
         }
         bad_before = bad;
         cur = Some(t);
+    }
+    recs
+}
+
+/// One goal in the lines format: the library runs it, and this turns what it measured into records. What the worker does not
+/// give stays null. The model ids are those the `claude` in between saw in its init lines while the goal ran.
+async fn run_lines_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw, case: &Case, goal: usize, hook: &Hook) -> Vec<Value> {
+    side.read();
+    side.turns.clear();
+    let strong_cfg = if o.mode == "shipped" { ("sonnet", "medium") } else { (o.model.as_str(), o.effort.as_str()) };
+    let mut pool = |strong: bool| {
+        if strong && pools.strong.is_none() {
+            pools.strong = Some(open_pool(&pools.brain, strong_cfg.0, strong_cfg.1, o.format));
+        }
+        if strong { pools.strong.clone().expect("made above") } else { pools.fast.clone() }
+    };
+    let mut picture = |s: &Value| draw.picture(s);
+    let mut acted = |_: &Value| {};
+    let mut quiet = || o.quiet();
+    let mut env = bench::Env { pool: &mut pool, picture: &mut picture, acted: &mut acted, quiet: &mut quiet };
+    let run = bench::run_lines(case, goal, hook, &pools.keep, &mut env).await;
+    if run.stuck {
+        die(6, "the task waits for nothing");
+    }
+    side.read();
+    let warm = std::mem::take(&mut side.warm_tokens);
+    // "model effort", as the JSON format names them: the effort is that of the tier whose model the id names.
+    let mut models = BTreeSet::new();
+    for t in &side.turns {
+        let strong = !t.model.is_empty() && t.model.contains(strong_cfg.0) && !t.model.contains(o.model.as_str());
+        models.insert(format!("{} {}", t.model, if strong { strong_cfg.1 } else { o.effort.as_str() }));
+    }
+    side.turns.clear();
+    let one = (models.len() == 1).then(|| models.iter().next().and_then(|m| m.rsplit_once(' ')).map(|(m, _)| m.to_string())).flatten();
+    let mut recs = vec![];
+    for (i, t) in run.turns.iter().enumerate() {
+        let mut b = o.base("turn", &case.case);
+        b["goal"] = goal.into();
+        let mut f = t.fields();
+        f["effort"] = if t.strong { strong_cfg.1 } else { o.effort.as_str() }.into();
+        f["model"] = one.clone().into();
+        f["warm_tokens"] = if i == 0 { warm.into() } else { 0.into() };
+        recs.push(o.emit(b, f));
+    }
+    if let Some(t) = &run.task {
+        let mut b = o.base("task", &case.case);
+        b["goal"] = goal.into();
+        let mut f = t.fields();
+        f["models"] = json!(models);
+        recs.push(o.emit(b, f));
     }
     recs
 }
@@ -569,8 +632,13 @@ fn main() {
             v[(at - 1).min(v.len() - 1)]
         }
     };
+    let format = match get("--format").as_deref() {
+        None | Some("json") => Format::Json,
+        Some("lines") => Format::Lines,
+        Some(_) => die(2, "--format is json or lines"),
+    };
     let o = Opts {
-        load: RefCell::new(bench::Load::start(has("--valid"), average).unwrap_or_else(|e| die(3, &e))), assumed: is_assumed, held: has("--valid").then(RefCell::default), mode: get("--path").unwrap_or_else(|| "shipped".into()), round: num("--round", 1.0) as u32,
+        load: RefCell::new(bench::Load::start(has("--valid"), average).unwrap_or_else(|e| die(3, &e))), assumed: is_assumed, held: has("--valid").then(RefCell::default), format, mode: get("--path").unwrap_or_else(|| "shipped".into()), round: num("--round", 1.0) as u32,
         order: get("--order").unwrap_or_default(), rev: revision(), model: get("--model").unwrap_or_else(|| "haiku".into()),
         effort: get("--effort").unwrap_or_else(|| "low".into()), idle: Duration::from_millis(num("--idle-ms", 3000.0) as u64),
     };
@@ -578,6 +646,9 @@ fn main() {
         die(2, "--path is shipped or model");
     }
     let name = get("--case").unwrap_or_else(|| die(2, "--case C1 to C7 is needed"));
+    if format == Format::Lines && matches!(name.as_str(), "C6" | "C7") {
+        die(2, "C6 measures the look schedule of the JSON format and C7 needs no format: run them without --format");
+    }
     match name.as_str() {
         "C6" => {
             let s: bench::Settle = serde_json::from_str(&read(&name)).unwrap_or_else(|e| die(2, &e.to_string()));
@@ -628,7 +699,7 @@ fn drive(o: &Opts, case: &Case, goals: &[usize], draw: &mut Draw, real: &Path, s
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
     tokio::task::LocalSet::new().block_on(&rt, async {
         let brain = Brain::claude_only();
-        let mut pools = Pools { fast: open_pool(&brain, &o.model, &o.effort), strong: None, brain };
+        let mut pools = Pools { fast: open_pool(&brain, &o.model, &o.effort, o.format), strong: None, brain, keep: Keep::default() };
         let mut recs = vec![];
         for &g in goals {
             recs.extend(run_goal(o, &mut side, &mut pools, draw, case, g).await);

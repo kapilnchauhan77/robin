@@ -111,6 +111,7 @@ fn hands_settings(hands: &mut Hands, s: &Settings) {
     hands.set_max_steps(s.max_steps.value);
     hands.set_take_over(s.take_over.value);
     hands.set_screenshots(s.screenshots.value);
+    hands.set_picture_width(s.screenshot_width.value);
 }
 
 /// A message without its pictures, for a model that cannot see them.

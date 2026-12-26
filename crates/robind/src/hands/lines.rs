@@ -87,6 +87,19 @@ impl Hands {
     }
     pub fn set_screenshots(&mut self, s: Screenshots) {
         self.cfg.screenshots = s;
+        if s == Screenshots::Never {
+            // The choice may arrive after capture but before the worker takes its next turn.
+            if let Some(screen) = self.task.as_mut().and_then(|t| t.screen.as_mut()) {
+                screen.image_b64 = None;
+            }
+            for job in &mut self.jobs {
+                for content in std::iter::once(&mut job.content).chain(job.fresh.as_mut()) {
+                    if let Some(parts) = content.as_array_mut() {
+                        parts.retain(|part| part["type"] != "image");
+                    }
+                }
+            }
+        }
     }
     pub fn set_max_steps(&mut self, n: u32) {
         self.cfg.max_steps = n.clamp(5, 200);
@@ -538,12 +551,16 @@ pub(super) fn on_look(t: &mut Task, sc: &Screen) {
 
 /// The fields of a look of this task (3.1): ids that stay, a picture when needed, and the wait for a change.
 pub(super) fn task_look(t: &mut Task, cfg: &Config) -> TaskLook {
+    // The legacy default has no task-specific capture fields. An explicit setting must still apply.
+    if !t.ln.on && cfg.images && cfg.screenshots == Screenshots::Auto && cfg.width == 1280 {
+        return TaskLook::default();
+    }
     let first = t.ln.hash.is_none() && t.caps <= 1;
     let picture = match cfg.screenshots {
         _ if !cfg.images => Picture::No,
         Screenshots::Never => Picture::No,
         Screenshots::Always => Picture::Yes,
-        Screenshots::Auto if t.ln.picture => Picture::Yes,
+        Screenshots::Auto if !t.ln.on || t.ln.picture => Picture::Yes,
         Screenshots::Auto => Picture::Auto,
     };
     let stable = std::mem::take(&mut t.ln.stable);

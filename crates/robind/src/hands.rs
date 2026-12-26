@@ -2508,9 +2508,10 @@ impl Hands {
     }
 
     /// The one action of a [`Hook::Quick`], judged on the look that came for it. The app in front must still be one the phrase
-    /// is for: it was said about the app of that moment.
+    /// is for: it was said about the app of that moment. A look that names no app does not fall back to the app cached from
+    /// before it, which may be one the user has left.
     fn run_quick(&mut self, now: f64, q: Quick, sc: &Screen, out: &mut Vec<Out>) {
-        let front = sc.front_app.as_deref().or(self.front_app.as_deref()).unwrap_or("");
+        let front = sc.front_app.as_deref().unwrap_or("");
         if !q.at.holds(front) {
             return self.end(now, "stopped", "wrong_app", Some((QUICK_WRONG_APP, false)), out);
         }
@@ -6373,6 +6374,66 @@ mod tests {
         let mut h = hands();
         let (_, then) = quick_run(&mut h, quick_hook("next tab", key("cmd+shift+]"), crate::grammar::Where::Tabbed, false), "Safari", "GitHub", std_els());
         assert!(act(&then).is_some());
+    }
+
+    /// A look that names no app (or an empty one) is not a browser, whatever the cached front app still says.
+    #[test]
+    fn a_phrase_for_one_app_needs_the_look_to_name_it_even_when_the_cached_app_says_safari() {
+        use crate::grammar::Where;
+        for at in [Where::Browser, Where::Tabbed, Where::BrowserOrFinder] {
+            for seen in [None, Some(""), Some("Slack")] {
+                let mut h = hands();
+                h.set_front_app(0.0, Some("Safari".into()));
+                let first = h.on_hook(1.0, &quick_hook("reload", key("cmd+r"), at, false));
+                let mut sc = bare_screen(&cap(&first), "", "GitHub", std_els());
+                sc.front_app = seen.map(String::from);
+                let then = h.on_screen(50.0, &sc);
+                assert!(act(&then).is_none() && h.mode() == Mode::Idle && h.take_jobs().is_empty(), "{at:?} {seen:?}: no key, no retry, no model");
+                let rec = task_rec(&then).unwrap();
+                assert_eq!((rec["ended"].as_str(), rec["why"].as_str()), (Some("stopped"), Some("wrong_app")), "{at:?} {seen:?}");
+                assert!(
+                    sends(&then).iter().any(|m| matches!(m, Outgoing::Card { text, error: false, .. } if text == QUICK_WRONG_APP)),
+                    "{at:?} {seen:?}: the wrong app is said as a plain note, not as an error"
+                );
+                // Nothing later sends the key either.
+                let later = [h.tick(2000.0), h.on_screen(3000.0, &sc)].concat();
+                assert!(act(&later).is_none(), "{at:?} {seen:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_phrase_for_one_app_goes_by_the_look_and_not_by_the_cached_app() {
+        use crate::grammar::Where;
+        // The look names a browser: the key goes to that process and window, whatever was cached.
+        for cached in [None, Some("Slack")] {
+            let mut h = hands();
+            h.set_front_app(0.0, cached.map(String::from));
+            let (_, then) = quick_run(&mut h, quick_hook("reload", key("cmd+r"), Where::Browser, false), "Safari", "GitHub", std_els());
+            let (_, wire) = act(&then).unwrap_or_else(|| panic!("{cached:?}: the key goes"));
+            assert_eq!(wire["keys"], "cmd+r");
+            assert_eq!(instant_target(&then), (Some(41), Some(209)));
+        }
+        // A phrase for any app, such as paging or a search, does not need the look to name one.
+        for action in [Action::Scroll { dir: "down".into(), amount: 5, el: None }, key("cmd+z")] {
+            let mut h = hands();
+            h.set_front_app(0.0, Some("Safari".into()));
+            let first = h.on_hook(1.0, &quick_hook("page down", action, Where::Anywhere, false));
+            let mut sc = bare_screen(&cap(&first), "", "GitHub", std_els());
+            sc.front_app = None;
+            assert!(act(&h.on_screen(50.0, &sc)).is_some(), "an unnamed app still takes a phrase for any app");
+        }
+    }
+
+    #[test]
+    fn a_phrase_for_one_app_looks_again_when_another_app_came_to_the_front_after_the_look() {
+        let mut h = hands();
+        h.set_front_app(0.0, Some("Safari".into()));
+        let first = h.on_hook(1.0, &quick_hook("reload", key("cmd+r"), crate::grammar::Where::Browser, false));
+        h.set_front_app(10.0, Some("Slack".into()));
+        let then = h.on_screen(50.0, &bare_screen(&cap(&first), "Safari", "GitHub", std_els()));
+        assert!(act(&then).is_none(), "the look of Safari is not of the app in front now");
+        assert!(sends(&then).iter().any(|m| matches!(m, Outgoing::CaptureScreen { .. })), "it looks again");
     }
 
     #[test]

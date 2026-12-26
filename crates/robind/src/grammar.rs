@@ -274,7 +274,15 @@ impl Where {
         let finder = n == "finder";
         match self {
             Where::Anywhere => true,
-            Where::Browser => crate::hands::is_browser(app),
+            // A browser-only key must not go to an editor like Arc Studio or DB Browser for SQLite.
+            Where::Browser => matches!(
+                n.as_str(),
+                "safari" | "safari technology preview" | "chrome" | "google chrome" | "google chrome beta" | "google chrome canary"
+                    | "google chrome dev" | "chromium" | "firefox" | "firefox developer edition" | "firefox nightly" | "edge"
+                    | "microsoft edge" | "microsoft edge beta" | "microsoft edge dev" | "microsoft edge canary" | "arc" | "brave"
+                    | "brave browser" | "brave browser beta" | "brave browser nightly" | "opera" | "opera gx" | "vivaldi" | "orion"
+                    | "zen" | "zen browser" | "dia" | "comet" | "atlas" | "chatgpt atlas" | "duckduckgo" | "duckduckgo browser"
+            ),
             Where::BrowserOrFinder => crate::hands::is_browser(app) || finder,
             Where::Tabbed => crate::hands::is_browser(app) || finder || matches!(n.as_str(), "terminal" | "iterm" | "iterm2"),
         }
@@ -287,7 +295,7 @@ pub enum Instant {
     /// `asks`: paste and save can replace something, so they ask unless nothing can be lost ([`crate::hands`]).
     Key { keys: &'static str, at: Where, asks: bool },
     Scroll { dir: &'static str, lines: u32 },
-    /// "again", "more", "page down": only within [`REPEAT_MS`] of the last scroll. A direction or an amount left out is
+    /// "again" and "more": only within [`REPEAT_MS`] of the last scroll. A direction or an amount left out is
     /// the last one's.
     Repeat { dir: Option<&'static str>, lines: Option<u32> },
     /// An address, or the search page.
@@ -296,13 +304,13 @@ pub enum Instant {
     ClearArrow,
 }
 
-/// How long after a scroll "again", "more" and "page down" still mean it.
+/// How long after a scroll "again" and "more" still mean it.
 pub const REPEAT_MS: f64 = 15_000.0;
 
 const SCROLL_PLAIN: u32 = 5;
 const SCROLL_PAGE: u32 = 25;
 
-/// Phrases that press one key. Browsers say `reload` too: there it is the page's, elsewhere it is Robin's own restart.
+/// Phrases that press one key. Only a browser can handle `reload`.
 const KEYS: &[(&[&str], &str, Where, bool)] = &[
     (&["undo"], "cmd+z", Where::Anywhere, false),
     (&["redo"], "cmd+shift+z", Where::Anywhere, false),
@@ -357,8 +365,8 @@ pub fn instant(raw: &str) -> Option<Instant> {
         "again" => return Some(Instant::Repeat { dir: None, lines: None }),
         "more" => return Some(Instant::Repeat { dir: None, lines: Some(SCROLL_PLAIN) }),
         "a little more" | "a bit more" => return Some(Instant::Repeat { dir: None, lines: Some(2) }),
-        "page up" => return Some(Instant::Repeat { dir: Some("up"), lines: Some(SCROLL_PAGE) }),
-        "page down" => return Some(Instant::Repeat { dir: Some("down"), lines: Some(SCROLL_PAGE) }),
+        "page up" => return Some(Instant::Scroll { dir: "up", lines: SCROLL_PAGE }),
+        "page down" => return Some(Instant::Scroll { dir: "down", lines: SCROLL_PAGE }),
         "remove the arrow" | "remove arrow" | "clear the arrow" | "clear arrow" => return Some(Instant::ClearArrow),
         _ => {}
     }
@@ -620,6 +628,10 @@ mod tests {
         let at = |w: Where| apps.iter().filter(|a| w.holds(a)).copied().collect::<Vec<_>>();
         assert_eq!(at(Where::Anywhere).len(), apps.len());
         assert_eq!(at(Where::Browser), ["Safari", "Google Chrome", "Arc"]);
+        assert!(Where::Browser.holds("Safari Technology Preview.app"));
+        assert!(Where::Browser.holds("Brave Browser"));
+        assert!(!Where::Browser.holds("Browser"));
+        assert!(!Where::Browser.holds("Arc Studio"));
         assert_eq!(at(Where::BrowserOrFinder), ["Safari", "Google Chrome", "Arc", "Finder"]);
         assert_eq!(at(Where::Tabbed), ["Safari", "Google Chrome", "Arc", "Finder", "Terminal", "iTerm2"]);
     }
@@ -639,6 +651,8 @@ mod tests {
         assert_eq!(s("scroll up a lot"), Some(("up", 15)));
         assert_eq!(s("scroll down more"), Some(("down", 5)));
         assert_eq!(s("scroll down a page"), Some(("down", 25)));
+        assert_eq!(s("page up"), Some(("up", 25)));
+        assert_eq!(s("page down"), Some(("down", 25)));
         for no in ["scroll", "scroll sideways", "scroll down to the pricing section", "scroll down and click buy", "scroll down a few times", "scrolling down"] {
             assert_eq!(s(no), None, "{no}");
         }
@@ -654,8 +668,6 @@ mod tests {
         assert_eq!(r("more"), Some((None, Some(5))));
         assert_eq!(r("a little more"), Some((None, Some(2))));
         assert_eq!(r("a bit more"), Some((None, Some(2))));
-        assert_eq!(r("page down"), Some((Some("down"), Some(25))));
-        assert_eq!(r("page up"), Some((Some("up"), Some(25))));
         assert_eq!(r("again and again"), None);
         assert_eq!(r("more coffee"), None);
     }

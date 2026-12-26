@@ -308,7 +308,7 @@ pub const DRAWING_REQUEST: &str = "Drawing that\u{2026}";
 
 /// "Robin, restart": relaunch the app (and with it robind). Used after granting Screen Recording.
 pub fn is_restart(cmd: &str) -> bool {
-    matches!(cmd, "restart" | "restart yourself" | "restart robin" | "relaunch" | "relaunch yourself" | "reload" | "reload yourself" | "restart the app")
+    matches!(cmd, "restart" | "restart yourself" | "restart robin" | "relaunch" | "relaunch yourself" | "reload yourself" | "restart the app")
 }
 
 /// Capitalised words that name no person.
@@ -6200,21 +6200,46 @@ mod tests {
     }
 
     #[test]
-    fn reload_is_the_pages_in_a_browser_and_robins_own_restart_elsewhere() {
-        let o = say(&mut at_front("Safari"), 1000.0, 1, "Robin, reload");
-        assert_eq!(key_of(&o).as_deref(), Some("cmd+r"));
-        assert!(actions(&o).is_empty());
-        let o = say(&mut at_front("Notes"), 1000.0, 1, "Robin, reload");
-        assert!(quick(&o).is_none() && actions(&o).len() == 1, "{o:?}");
-        let o = say(&mut at_front("Safari"), 1000.0, 1, "Robin, reload yourself");
-        assert!(quick(&o).is_none() && actions(&o).len() == 1);
+    fn reload_is_the_browsers_refresh_and_only_reload_yourself_restarts_robin() {
+        for o in [say(&mut at_front("Safari"), 1000.0, 1, "Robin, reload"), at_front("Google Chrome").on_typed(1000.0, "reload", &[])] {
+            assert_eq!(key_of(&o).as_deref(), Some("cmd+r"));
+            assert_eq!(quick(&o).unwrap().at, grammar::Where::Browser);
+            assert!(actions(&o).is_empty());
+        }
+        let mut off = at_front("Safari");
+        off.set_instant(false);
+        for o in [
+            at_front("Mail").on_injected(1000.0, "Robin, reload"),
+            at_front("Notes").on_typed(1000.0, "reload", &[]),
+            at_front("DB Browser for SQLite").on_typed(1000.0, "reload", &[]),
+            say(&mut at_front("Arc Studio"), 1000.0, 1, "Robin, reload"),
+            say(&mut eng(), 1000.0, 1, "Robin, reload"),
+            say(&mut off, 1000.0, 1, "Robin, reload"),
+        ] {
+            assert!(quick(&o).is_none() && actions(&o).is_empty(), "{o:?}");
+        }
+        for o in [say(&mut at_front("Safari"), 1000.0, 1, "Robin, reload yourself"), at_front("Mail").on_typed(1000.0, "reload yourself", &[])] {
+            assert!(quick(&o).is_none());
+            assert!(matches!(actions(&o)[..], [Outgoing::Action { action: Action::RestartApp, .. }]), "{o:?}");
+        }
+    }
+
+    #[test]
+    fn a_whole_phrase_pages_immediately_even_before_the_first_scroll() {
+        let mut e = at_front("Mail");
+        assert_eq!(scroll_of(&e.on_injected(1000.0, "Robin, page down")), Some(("down".into(), 25)));
+        assert_eq!(scroll_of(&e.on_typed(1500.0, "again", &[])), Some(("down".into(), 25)));
+        assert_eq!(scroll_of(&eng().on_typed(1000.0, "page up", &[])), Some(("up".into(), 25)));
+        assert!(quick(&e.on_typed(2000.0, "page up", &[(0, 7)])).is_none());
+        assert!(quick(&say(&mut e, 2500.0, 2, "Robin, page down and read the next heading")).is_none());
+        e.set_instant(false);
+        assert!(quick(&e.on_typed(3000.0, "page down", &[])).is_none());
     }
 
     #[test]
     fn again_and_more_go_on_with_the_last_scroll_for_fifteen_seconds() {
         let mut e = at_front("Safari");
         assert!(quick(&say(&mut e, 500.0, 1, "Robin, again")).is_none(), "nothing to go on with");
-        assert!(quick(&say(&mut e, 800.0, 2, "Robin, page down")).is_none(), "nor a page before a scroll");
         assert_eq!(scroll_of(&say(&mut e, 1000.0, 3, "Robin, scroll up a lot")), Some(("up".into(), 15)));
         assert_eq!(scroll_of(&say(&mut e, 3000.0, 4, "Robin, again")), Some(("up".into(), 15)), "the same again");
         assert_eq!(scroll_of(&say(&mut e, 4000.0, 5, "Robin, more")), Some(("up".into(), 5)));
@@ -6274,6 +6299,8 @@ mod tests {
         assert_eq!(url(&say(&mut e, 4000.0, 4, "Robin, search the web for weather in Paris")).map(|u| u.0).as_deref(), Some("https://www.google.com/search?q=weather%20in%20Paris"));
         assert_eq!(url(&say(&mut e, 5000.0, 5, "Robin, google rust lifetimes")).map(|u| u.0).as_deref(), Some("https://www.google.com/search?q=rust%20lifetimes"));
         assert_eq!(url(&e.on_typed(6000.0, "go to 192.168.1.20:8080", &[])).map(|u| u.0).as_deref(), Some("http://192.168.1.20:8080"));
+        let search = e.on_typed(6500.0, "search the web for train times to porto", &[]);
+        assert_eq!(url(&search), Some(("https://www.google.com/search?q=train%20times%20to%20porto".into(), crate::safety::Src::User)));
         // A site or an app by its name: the grammar's own action, as before.
         let o = say(&mut e, 7000.0, 7, "Robin, go to GitHub.");
         assert!(quick(&o).is_none() && actions(&o).len() == 1, "{o:?}");

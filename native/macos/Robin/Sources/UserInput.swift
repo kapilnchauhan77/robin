@@ -50,8 +50,9 @@ final class UserInputMonitor {
     func own(_ e: NSEvent) {
         if !e.isRobins { UserTouch.happened() }
         let settings = e.window?.isSettings == true
-        // With an approval card up, Esc in Settings must not refuse it or stop the task that waits for it.
-        if e.type == .keyDown, UserInputMonitor.isUsersEsc(e), !(settings && ChoiceCard.takesEsc) { return sendEsc() }
+        // With an approval card up, Esc in Settings or in the command bar must not refuse it and also stop the task that waits
+        // for it: the card takes the key, once.
+        if e.type == .keyDown, UserInputMonitor.isUsersEsc(e), !((settings || e.window is BarPanel) && ChoiceCard.takesEsc) { return sendEsc() }
         if settings && !e.isRobins { report(e.type == .keyDown ? "key" : "click") }
     }
 

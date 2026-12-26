@@ -36,6 +36,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
     private var overlay: AnswerOverlay!
     private var ink: Ink { overlay.ink }
     private var bar: BarLink!
+    private var barUI: BarController!
+    private let openItem = NSMenuItem(title: "Open Robin", action: #selector(openBar), keyEquivalent: "")
+    private let stopItem = NSMenuItem(title: "Stop task", action: #selector(stopTask), keyEquivalent: "")
+    private var taskRunning = false
     private var dot: DotLink!
     private var hands: Hands!
     private var choice: ChoiceCard!
@@ -61,6 +65,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         dot = DotLink { [weak self] in self?.daemon.send($0) }
         hands = Hands(daemon: daemon, actions: actions)
         choice = ChoiceCard(daemon: daemon)
+        barUI = BarController(link: bar, keys: CarbonKeys())
+        barUI.screen = { [weak self] in self?.presence.currentScreen }
+        barUI.onCover = { [weak self] on in self?.presence.covered = on }
+        barUI.onTail = { [weak self] t in self?.presence.tail = t }
+        barUI.onFrame = { [weak self] in self?.overlay.relayout(); self?.choice.relayout() }
+        barUI.openSettings = { [weak self] in self?.settings.open(.tasks) }
+        barUI.onRunning = { [weak self] on in self?.taskRunning = on; self?.updateStatusIcon() }
+        barUI.picker = BarPicker(rows: { [weak self] in self?.model.taskModels ?? [] }, picked: { [weak self] in self?.model.taskModel },
+                                 pick: { [weak self] in self?.model.pickTaskModel($0) })
+        choice.markHeight = { [weak self] in self?.barUI.coverHeight ?? 30 }
         voice = Voice(daemon: daemon, silent: flags.audioFile != nil)
         choice.screen = { [weak self] in self?.presence.currentScreen }
         userInput = UserInputMonitor(daemon: daemon)
@@ -69,6 +83,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         // It runs while `notification_summaries` is on (applySettings).
         notifications = NotificationWatcher(daemon: daemon)
         overlay.cardScreen = { [weak self] in self?.presence.currentScreen }
+        overlay.markHeight = { [weak self] in self?.barUI.coverHeight ?? 30 }
         overlay.choice = choice
         choice.onGone = { [weak self] id in self?.overlay.choiceGone(id) }
         // The hot key takes Esc from the input monitor, and robind counts Esc presses to stop a task or lesson.
@@ -95,6 +110,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         }
         buildSettings()
         buildMenu()
+        // Before robind has said what the file holds: the shortcut that applies until then.
+        applySettingsKeys()
 
         daemon.onMessage = { [weak self] m in self?.route(m) }
         daemon.onConnect = { [weak self] in
@@ -108,12 +125,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
             let lost = self.daemon.takeLostCommand()
             self.overlay.newDaemon()
             self.bar.newDaemon()
+            self.barUI.daemonConnected()
             if let p = self.earsWatch.problem { self.presence.fromDaemon(state: "error", label: p) }
             else { self.presence.fromDaemon(state: "idle", label: nil) }
             if wasBusy || asked || lost { self.overlay.showCard("I restarted. Please ask again.", ttlMs: 8000, error: false) }
         }
         daemon.onDisconnect = { [weak self] in
             MainActor.assumeIsolated {
+                self?.barUI.robindAway()
                 self?.model.disconnected()
                 self?.hands.daemonGone()
                 self?.screenLook.daemonGone()
@@ -236,6 +255,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
             self?.ears.onLevel = on ? { v in MainActor.assumeIsolated { self?.model.hearing(v) } } : nil
         }
         model.openWindow = { [weak self] in self?.settings.open($0) }
+        model.tryKey = { [weak self] key, text in self?.applyKey(key == .shortcut ? .open : .talk, text, row: key) ?? false }
         settings = SettingsWindow(model: model, remembers: !flags.testRun)
         settings.installMenu()
         model.refresh()
@@ -247,9 +267,33 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         ears.pauseMs = model.number(.speechPauseMs)
         hands.pointerSpeed = model.text(.pointerSpeed).flatMap(Hands.PointerSpeed.init) ?? .instant
         ink.keepDrawings = model.isOn(.keepDrawings)
+        applySettingsKeys()
         voice.chosen = if case .text(let id) = model.value(.voice) { id } else { nil }
         // Not in the test modes, where the screen is not real.
         if model.isOn(.notificationSummaries) && flags.audioFile == nil && flags.screenImage == nil { notifications.start() } else { notifications.stop() }
+    }
+
+    private func applySettingsKeys() {
+        applyKey(.open, model.text(.shortcut), row: .shortcut)
+        applyKey(.talk, model.text(.talkKey), row: .talkKey)
+    }
+
+    /// The shortcut or the key to hold, as the file says it. A row says why it was refused.
+    @discardableResult
+    private func applyKey(_ slot: BarKey, _ text: String?, row: SettingKey) -> Bool {
+        switch barUI.applyKey(slot, text) {
+        case .on:
+            if slot == .open { updateOpenItem(barUI.openKey) }
+            return true
+        case .refused: model.keyRefused(row, "Another app uses these keys.", text: text ?? "")
+        case .notKeys: model.keyRefused(row, "Robin can\u{2019}t use these keys.", text: text ?? "")
+        }
+        return false
+    }
+
+    private func updateOpenItem(_ s: Shortcut?) {
+        openItem.keyEquivalent = s?.menuKey ?? ""
+        openItem.keyEquivalentModifierMask = NSEvent.ModifierFlags(rawValue: s?.menuMask ?? 0)
     }
 
     /// Opens by itself after a restart from the window, and once for someone who was never asked for the microphone.
@@ -312,6 +356,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
             overlay.growCard(id: id, t)
         case "act":
             if Hands.pressesEsc(m["action"] as? [String: Any]) { overlay.letEscThrough() }
+            // Robin's own click, scroll or drag must reach what is under the bar (Hands refuses a click on a window of Robin's).
+            if BarController.reachesScreen((m["action"] as? [String: Any])?["kind"] as? String) { barUI.letClicksThrough() }
             hands.handle(m)
         case "act_cancel":
             if let id = m["id"] as? String { hands.cancel(id) }
@@ -352,6 +398,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
             menu.addItem(NSMenuItem(title: title, action: s, keyEquivalent: key))
         }
         menu.addItem(statusLine)   // no action: never enabled
+        menu.addItem(openItem)
+        menu.addItem(stopItem)
         add("Settings\u{2026}", #selector(openSettings), ",")
         menu.addItem(.separator())
         menu.addItem(pauseItem)
@@ -364,6 +412,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         add("Quit Robin", #selector(quitApp), "q")
         for i in menu.items where i.action != nil { i.target = self }
         statusItem.menu = menu
+        updateOpenItem(Shortcut(model.text(.shortcut) ?? "ctrl+alt+space"))
+    }
+
+    @objc private func openBar() { barUI.open(keyboard: true) }
+    @objc private func stopTask() { barUI.stopTask() }
+
+    /// The menu icon says that a task runs, when the mark may be covered or on another display.
+    private func updateStatusIcon() {
+        guard let base = NSImage(named: "MenuIcon") ?? NSImage(systemSymbolName: "bird", accessibilityDescription: "Robin") else { return }
+        let img = taskRunning ? MenuIcon.withDot(base) : base
+        img.accessibilityDescription = taskRunning ? "Robin, working" : "Robin"
+        img.isTemplate = true
+        statusItem.button?.image = img
     }
 
     @objc private func openSettings() { settings.open() }
@@ -378,7 +439,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
     }
 
     /// Unknown until robind has said it: a press would write the opposite of nothing.
-    func validateMenuItem(_ i: NSMenuItem) -> Bool { i !== ambientItem || model.state != nil }
+    func validateMenuItem(_ i: NSMenuItem) -> Bool {
+        if i === stopItem { return taskRunning }
+        return i !== ambientItem || model.state != nil
+    }
 
     @objc private func openAudit() {
         let dir = supportDir()

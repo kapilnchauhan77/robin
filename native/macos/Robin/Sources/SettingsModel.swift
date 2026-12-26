@@ -175,12 +175,36 @@ struct SettingsState: Decodable, Equatable, Sendable {
         return doing == nil && signIn == nil ? nil : [doing, signIn].compactMap { $0 }.joined(separator: " ")
     }
 
-    /// The text below the two AIs. `handsOnCodex`: ROBIN_HANDS_BRAIN is `codex`.
+    /// robind applies a pick to the next request (docs/BRAINS.md): a running task, answer or drawing keeps its model, so
+    /// switching the AI stops nothing. An older robind, which says no `models`, restarts for it.
+    var appliesAtOnce: Bool { models != nil }
+    /// What a switch of the AI stops, as sentences. nil: nothing, so nothing is asked.
+    var switchStops: String? { appliesAtOnce ? nil : stops }
+
+    /// The name of a model as the picker has it, or the part behind the slash.
+    func modelName(_ value: String?) -> String? {
+        guard let value else { return nil }
+        if let c = choices?.first(where: { $0.value == value }) { return c.name }
+        return String(value.split(separator: "/", maxSplits: 1).last ?? Substring(value))
+    }
+
+    /// The text below the two AIs. `handsOnCodex`: ROBIN_HANDS_BRAIN is `codex`. A model picked for a role is the one that
+    /// runs it, so the sentence names it instead of the first AI that role would have asked.
     func whoAnswers(handsOnCodex: Bool) -> String {
         guard let fallback = ai.fallback else { return "" }
-        guard fallback else { return "Robin uses only \(picked.title)." }
-        let first = "If the one you pick can’t answer, Robin uses the other."
-        return handsOnCodex ? first : first + " Tasks that click and type go to Claude first."
+        var parts: [String] = []
+        if let a = models?.answers, a.value != nil, let name = modelName(a.active) {
+            parts.append("Answers use \(name).")
+            parts.append(fallback ? "If it can’t answer, Robin uses another AI." : "Robin asks no other AI.")
+        } else {
+            parts.append(fallback ? "If the one you pick can’t answer, Robin uses the other." : "Robin uses only \(picked.title).")
+        }
+        if let h = models?.hands, h.value != nil, let name = modelName(h.active) {
+            parts.append("Tasks that click and type use \(name).")
+        } else if fallback && !handsOnCodex {
+            parts.append("Tasks that click and type go to Claude first.")
+        }
+        return parts.joined(separator: " ")
     }
 }
 
@@ -683,7 +707,7 @@ final class SettingsModel: ObservableObject {
     private(set) var lastHeard: String? { willSet { if visible { objectWillChange.send() } } }
 
     enum Tab: String, CaseIterable, Sendable {
-        case status, general, privacy
+        case status, general, tasks, privacy
         var title: String { rawValue.capitalized }
     }
     enum MeProblem: Equatable, Sendable { case changed, unreadable }
@@ -1142,6 +1166,27 @@ final class SettingsModel: ObservableObject {
         Task { await saveSettings() }
     }
 
+    /// Registers a shortcut with macOS. False: another app has the keys, and the row says so (`keyRefused`).
+    var tryKey: (SettingKey, String) -> Bool = { _, _ in true }
+
+    /// The recorder of a shortcut or of the key to hold: nothing is saved that macOS refuses, so the old one stays on.
+    func setKey(_ k: SettingKey, _ text: String) {
+        guard files != nil, text != (self.text(k) ?? "") || notes[k.row] != nil else { return }
+        guard tryKey(k, text) else { return }
+        set(k, .text(text))
+    }
+
+    /// The keys of this row could not be taken: it says why, and the keys that were on stay on. "Try again" asks for them again.
+    func keyRefused(_ k: SettingKey, _ why: String, text: String) {
+        end(k.row, .failed(why))
+        onRetry(k.row) { m in m.setKey(k, text) }
+    }
+
+    /// The rows of the model picker for tasks, and the pick (`model_hands`). The bar draws the same ones.
+    var taskModels: [BarPick] { BarPick.rows(state?.choices ?? []) }
+    var taskModel: String? { text(.modelHands) }
+    func pickTaskModel(_ v: String?) { set(.modelHands, v.map { .text($0) } ?? .null) }
+
     /// One write at a time. What changes meanwhile goes in the next one.
     private func saveSettings() async {
         guard let files else { return }
@@ -1199,7 +1244,7 @@ final class SettingsModel: ObservableObject {
 
     func pick(_ a: AIName) {
         guard a != picked, live, !brainFixed, switching == nil, let state else { return }
-        if let stops = state.stops { sheet = .switchAI(a, stops: stops) } else { switchTo(a) }
+        if let stops = state.switchStops { sheet = .switchAI(a, stops: stops) } else { switchTo(a) }
     }
 
     private func switchTo(_ a: AIName) {

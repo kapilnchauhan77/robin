@@ -587,6 +587,8 @@ enum Sheet: Equatable, Identifiable {
     /// `stops`: what ends with it (`SettingsState.stops`).
     case switchAI(AIName, stops: String), restart(Restart, stops: String), replaceKey(AIName)
     case names, forget(String), clearNames(Int), eraseActivity(switches: Int, facts: Int, concepts: Int)
+    /// The sheet of one provider (`ProviderSetup`).
+    case provider(String)
     /// One sheet whose content changes, so "Forget Jonas?" does not close the list first.
     var id: Int { 0 }
 }
@@ -604,7 +606,7 @@ extension Sheet {
     /// nil for the list of names.
     var question: Question? {
         switch self {
-        case .names: return nil
+        case .names, .provider: return nil
         case .switchAI(let a, let stops): return Question(title: "Switch to \(a.title) now?", text: stops, button: "Switch now")
         case .restart(_, let stops): return Question(title: "Restart Robin now?", text: stops, button: "Restart now")
         case .replaceKey(let a):
@@ -671,6 +673,8 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var names: (list: [String], more: Int)?
     @Published private(set) var namesProblem: String?
     @Published var sheet: Sheet?
+    /// Counts the connections to robind: an answer that belongs to an earlier one is not used.
+    @Published private(set) var link = 0
     @Published var tab = Tab.status
     @Published private(set) var draft = RuleDraft()
     @Published private(set) var meText = ""
@@ -911,6 +915,7 @@ final class SettingsModel: ObservableObject {
 
     func connected() {
         fresh = false
+        link += 1
         lostCheck?.cancel()
         if offline { offline = false }
         if stopped { stopped = false }
@@ -921,6 +926,7 @@ final class SettingsModel: ObservableObject {
 
     func disconnected() {
         fresh = false
+        link += 1
         let open = replies
         replies = [:]
         for c in open.values { c.resume(returning: nil) }
@@ -982,6 +988,31 @@ final class SettingsModel: ObservableObject {
     }
 
     // MARK: providers
+
+    /// The sheet of one provider: its form, its Keychain item and its answers.
+    private(set) lazy var providerSetup = ProviderSetup(model: self)
+
+    enum ProviderWrite: Equatable, Sendable {
+        /// In the file. `confirmed`: robind says that it has read this version.
+        case saved(confirmed: Bool)
+        case cannotRead, cannotWrite
+        /// `providers` is something other than an object: it is left alone.
+        case notProviders
+    }
+
+    /// Changes the fields of one provider in settings.json and keeps every other provider and key. One write at a time
+    /// on the same queue as every other write of the file.
+    func writeProvider(_ id: String, set fields: [String: String], remove names: [String]) async -> ProviderWrite {
+        guard let url = files?.settings else { return .cannotWrite }
+        let (rev, failed) = await onDisk { () -> (String?, ProviderWrite?) in
+            do { return (try SettingsFile.setProvider(id, set: fields, remove: names, at: url), nil) }
+            catch SettingsFile.Problem.notProviders { return (nil, .notProviders) }
+            catch { return (nil, (try? SettingsFile.read(url)) != nil ? .cannotWrite : .cannotRead) }
+        }
+        if let failed { return failed }
+        return .saved(confirmed: await confirmed(rev, \.settingsFile))
+    }
+
 
     /// Asks this model one small question. nil: robind did not answer.
     func testProvider(_ provider: String, model: String) async -> ProviderDone? {
@@ -1739,7 +1770,7 @@ final class SettingsModel: ObservableObject {
         case .switchAI(let a, _): switchTo(a)
         case .restart(let r, _): restartWithoutAsking(r)
         case .replaceKey(let a): signIn(a, replacingKey: true)
-        case .names: break
+        case .names, .provider: break
         case .forget(let name):
             sheet = .names
             Task {
@@ -1900,6 +1931,8 @@ extension SettingsModel {
         /// The words of a rule being written, none of which counts.
         var otherWords: String?
         var asksToClearNames: Bool?
+        /// The id of a provider whose sheet is open.
+        var providerSheet: String?
     }
 
     /// A model that shows a file and does nothing: no closure is set, and without `files` nothing is written.
@@ -1943,6 +1976,7 @@ extension SettingsModel {
         }
         if let w = f.otherWords { m.draft = RuleDraft(action: "", other: w, words: []) }
         if f.asksToClearNames == true, let n = m.state?.people.count { m.sheet = .clearNames(n) }
+        if let id = f.providerSheet { m.providerSetup.open(id) }
         return m
     }
 }

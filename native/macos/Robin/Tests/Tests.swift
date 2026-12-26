@@ -15,6 +15,17 @@ struct Tests {
 
     static func main() {
         runAsHelper()
+        // A picture of the settings window from a fixture, drawn offscreen like `--settings-shot` (verify/provider-ui/).
+        if let f = ProcessInfo.processInfo.environment["ROBIN_SHOT_FIXTURE"], let png = ProcessInfo.processInfo.environment["ROBIN_SHOT_OUT"] {
+            let tab = ProcessInfo.processInfo.environment["ROBIN_SHOT_TAB"] ?? "general"
+            SettingsFixture.parse(["--settings", tab, "--settings-fixture", f, "--settings-shot", png, "--settings-size", "560x1000", "--settings-scale", "1"])?.run()
+        }
+        // ROBIN_ONLY=providers runs the tests of the provider sheet alone.
+        if ProcessInfo.processInfo.environment["ROBIN_ONLY"] == "providers" {
+            providerTests()
+            print(failed == 0 ? "ok" : "\(failed) failed")
+            exit(failed == 0 ? 0 : 1)
+        }
         shortcutsFollowTheLayout()
         approvalKeys()
         whoHasTheKeyboard()
@@ -28,6 +39,7 @@ struct Tests {
         aHeadsetThatSwitchesIsReopenedAtOnce()
         settingsFileTests()
         settingsTests()
+        providerTests()
         contractTests()
         dotTests()
         handsTests()

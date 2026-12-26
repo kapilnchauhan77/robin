@@ -188,11 +188,13 @@ struct SheetView: View {
                 .padding(.top, 9)
             } else if model.sheet == .names {
                 names
+            } else if case .provider(let id)? = model.sheet {
+                ProviderSheet(setup: model.providerSetup, id: id)
             }
         }
         .foregroundStyle(Look.text)
         .padding(18)
-        .frame(width: 300)
+        .frame(width: { if case .provider? = model.sheet { 400 } else { 300 } }())
         .background {
             // One button can have one key: this one gives Esc the same answer.
             Button("Cancel") { model.cancelSheet() }.keyboardShortcut(.cancelAction).opacity(0).accessibilityHidden(true)

@@ -4,7 +4,7 @@ import Foundation
 /// ~/Robin/settings.json, and the atomic write that every file of the settings window uses. Only the app writes these
 /// files. robind reads them. Nothing here logs a value, a name or a path.
 enum SettingsFile {
-    enum Problem: Error { case notText, notJSON, tooBig }
+    enum Problem: Error { case notText, notJSON, tooBig, notProviders }
 
     /// robind reads no more than this.
     static let limit = 65_536
@@ -38,6 +38,26 @@ enum SettingsFile {
         var json = try read(url).json
         json[key] = value
         return try save(json, to: url)
+    }
+
+    /// Changes one provider of `providers` as the file is now and keeps the others, and every other key. `set` and
+    /// `remove` are fields of that one entry: a field of it that is in neither stays. A `providers` that is not an object
+    /// is left alone (`notProviders`): what the user has there is not dropped. Returns the new `rev`.
+    static func setProvider(_ id: String, set fields: [String: Any], remove names: [String] = [], at url: URL) throws -> String {
+        var json = try read(url).json
+        var all = try providers(in: json)
+        var entry = all[id] as? [String: Any] ?? [:]
+        for name in names { entry[name] = nil }
+        for (k, v) in fields { entry[k] = v }
+        all[id] = entry
+        json["providers"] = all
+        return try save(json, to: url)
+    }
+
+    private static func providers(in json: [String: Any]) throws -> [String: Any] {
+        guard let v = json["providers"] else { return [:] }
+        guard let all = v as? [String: Any] else { throw Problem.notProviders }
+        return all
     }
 
     private static func save(_ json: [String: Any], to url: URL) throws -> String {

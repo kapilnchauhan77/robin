@@ -14,9 +14,9 @@ struct BarPick: Equatable {
     /// Why it can't be picked, as a sentence part ("Claude is signed out"). nil when it is ready.
     var reason: String?
 
-    /// The rows that can be picked for tasks.
-    static func rows(_ choices: [SettingsState.Choice]) -> [BarPick] {
-        choices.filter { $0.roles.contains("hands") }.map {
+    /// The rows that can be picked for a role: tasks (`hands`) unless it says another.
+    static func rows(_ choices: [SettingsState.Choice], for role: String = "hands") -> [BarPick] {
+        choices.filter { $0.roles.contains(role) }.map {
             BarPick(value: $0.value, name: $0.name, note: $0.note, group: $0.group, ready: $0.ready, reason: $0.ready ? nil : BarPick.whyNot($0))
         }
     }

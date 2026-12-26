@@ -533,3 +533,6 @@ ts	id	event	commit	hash	note	result
 2026-12-26T21:30:50Z	bench-records	run	6b8938c	a995aa9ea60b73ed	exit 0, 10.5 s	holds
 2026-12-26T21:33:09Z	bench-judge	sync	6b8938c	18f1c50ad2530560	The 6b8938c benchmark uses a fresh engine for each case. The check covers load cutoffs, changed windows, incorrect actions, context-dependent repeats and approval at the end of Mail. Extra integration probes for missing app names and failed submits are separate product failures.	holds
 2026-12-26T21:33:11Z	bench-records	sync	6b8938c	a995aa9ea60b73ed	Compared the benchmark outputs with the unchanged cases. The record tests and three additional CLI checks passed. Timings from this development run are invalid.	holds
+2026-12-26T21:35:42Z	reload-request	add	01c97ae	ef0547e05ee3be6a	A complete reload with a name or polite words in Mail cannot start a task or trigger a key. It explains that a browser is needed. The next reload there works, and a longer request still goes to the planner.	unchecked
+2026-12-26T21:59:37Z	reload-request	mutate	2bfbe9b	ef0547e05ee3be6a	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/reload-request.txt	killed 2 of 2
+2026-12-26T21:59:38Z	reload-request	run	2bfbe9b	ef0547e05ee3be6a	exit 0, 32.5 s	holds

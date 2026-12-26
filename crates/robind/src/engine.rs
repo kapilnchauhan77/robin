@@ -2387,9 +2387,8 @@ impl Engine {
         out
     }
 
-    /// The instant command that `goal` is the whole of, as a task of one action for Hands (which judges it as it judges a
-    /// model's line), or the removal of the newest arrow. None: it is no instant command here and now: another app is in
-    /// front, a task runs, "again" comes too late, an app or site goes by its name (the grammar's own), or the setting is off.
+    /// Handle a complete shortcut, clear the newest arrow or explain why a reload needs a browser.
+    /// Hands checks each action. Return None when another handler can take the request.
     fn quick_for(&mut self, now: f64, goal: &str, cmd: &str) -> Option<Out> {
         use crate::grammar::Instant;
         use crate::hands::{Action, Hook, Quick};
@@ -2398,6 +2397,10 @@ impl Engine {
         }
         let said = grammar::instant(goal)?;
         if !said.at().holds(&self.front_name) {
+            // A polite or named reload has enough words to start a typed task. Keep it browser-only.
+            if matches!(said, Instant::Key { keys: "cmd+r", at: grammar::Where::Browser, .. }) {
+                return Some(Out::Send(Outgoing::Card { text: "Switch to a browser to reload the page.".into(), ttl_ms: 4000, error: false }));
+            }
             return None;
         }
         // A link that names an app or a site the grammar knows is the grammar's, with its own pause and checks.
@@ -6222,6 +6225,23 @@ mod tests {
             assert!(quick(&o).is_none());
             assert!(matches!(actions(&o)[..], [Outgoing::Action { action: Action::RestartApp, .. }]), "{o:?}");
         }
+    }
+
+    #[test]
+    fn a_whole_phrase_to_reload_outside_a_browser_never_becomes_a_planner_request() {
+        for words in ["Robin, reload", "please reload", "reload the page"] {
+            let out = at_front("Mail").on_typed(1000.0, words, &[]);
+            assert_eq!(typed_as(&out), TypedAs::Refused, "{words}: {out:?}");
+            assert!(out.iter().any(|o| matches!(o, Out::Send(Outgoing::Card { text, .. }) if text.contains("browser"))), "{words}: {out:?}");
+        }
+        let mut e = at_front("Mail");
+        let out = say(&mut e, 1000.0, 1, "Robin, please reload the page");
+        assert!(hands_hooks(&out).is_empty() && actions(&out).is_empty());
+        assert!(out.iter().any(|o| matches!(o, Out::Send(Outgoing::Card { text, .. }) if text.contains("browser"))));
+        e.set_front_app(Some("Safari"));
+        assert_eq!(key_of(&e.on_typed(2000.0, "please reload", &[])).as_deref(), Some("cmd+r"));
+        let longer = e.on_typed(3000.0, "reload the document after saving it", &[]);
+        assert_eq!(typed_as(&longer), TypedAs::Task, "{longer:?}");
     }
 
     #[test]

@@ -990,6 +990,10 @@ pub struct Hands {
     drafts: Vec<(String, Value)>,
     /// Lines mode and the settings it reads.
     cfg: lines::Config,
+    /// What the OK card says about a spoken yes, and the line that tells the planner which language to answer in
+    /// (tongues.rs). English: the card and the prompt keep every byte.
+    voice_card: crate::tongues::CardWords,
+    answer_line: Option<String>,
 }
 
 /// The task that ended last.
@@ -1235,10 +1239,13 @@ fn is_nudge(kind: &str) -> bool {
 }
 
 /// The user message for one plan: the screenshot and the text around it.
-fn plan_content(t: &Task, sc: &Screen, me: &Me, tools: &[ToolInfo]) -> Value {
+fn plan_content(t: &Task, sc: &Screen, me: &Me, tools: &[ToolInfo], language: Option<&str>) -> Value {
     let (w, h) = (sc.width, sc.height);
     let d = sc.display.unwrap_or_default();
     let mut text = String::new();
+    if let Some(l) = language {
+        text += &format!("{l}\n");
+    }
     if !me.text.is_empty() {
         text += &format!("About the user (their own notes):\n{}\n", me.text);
     }
@@ -1426,6 +1433,18 @@ fn describe(p: &Planned, app: &str) -> (String, String) {
     };
     // Not "press Return": that answers only a card that has the keyboard.
     (format!("{what} Click \u{201C}{yes}\u{201D} or say \u{201C}yes\u{201D}."), yes)
+}
+
+/// The last line of an OK card says which words count as a yes. English: as ever. Another language: the words of its table,
+/// or, when a spoken yes cannot count here, only the click (tongues.rs).
+fn with_voice(text: String, yes: &str, words: &crate::tongues::CardWords) -> String {
+    use crate::tongues::CardWords;
+    let english = format!("Click \u{201C}{yes}\u{201D} or say \u{201C}yes\u{201D}.");
+    match (words, text.strip_suffix(&english)) {
+        (CardWords::English, _) | (_, None) => text,
+        (CardWords::Say(w), Some(head)) => format!("{head}Click \u{201C}{yes}\u{201D} or say \u{201C}{w}\u{201D}."),
+        (CardWords::ClickOnly, Some(head)) => format!("{head}Click \u{201C}{yes}\u{201D}. Robin can\u{2019}t take a spoken yes here."),
+    }
 }
 
 /// `path` is in the user's Downloads folder, as far as its text tells.
@@ -1636,8 +1655,15 @@ impl Hands {
             task: None, jobs: vec![], next: 0, next_choice: 0, idle_at: None, last_esc: None, apps, tools: vec![],
             rules: Arc::default(), me: Arc::default(), front_app: None, subject: None, pasted: vec![], last: None, last_said: None, people: vec![], history: None, gave_up: None, heavy: None, no_heavy: false,
             states: vec![], state: None, models: [None, None], cfg: lines::Config::default(),
-            live: None, looked_up: None, drafts: vec![],
+            live: None, looked_up: None, drafts: vec![], voice_card: Default::default(), answer_line: None,
         }
+    }
+
+    /// The last line of the OK cards that come up from now on, and the language line of the planner's turns. Both come
+    /// from the engine, which knows what the user speaks and whether a spoken yes can count now.
+    pub fn set_voice_card(&mut self, card: crate::tongues::CardWords, line: Option<String>) {
+        self.voice_card = card;
+        self.answer_line = line;
     }
 
     /// When the last task ended (the engine lets a correction refine it for a short while).
@@ -1837,7 +1863,7 @@ impl Hands {
         }
         t.tier_max = t.tier_max.max(t.tier);
         t.attempt += 1;
-        let content = plan_content(t, sc, &self.me, &self.tools);
+        let content = plan_content(t, sc, &self.me, &self.tools, self.answer_line.as_deref());
         t.note = None;
         self.jobs.push(Job { id: t.id.clone(), attempt: t.attempt, tier: t.tier, content, fresh: None });
         t.phase = Phase::Plan;
@@ -2736,6 +2762,7 @@ impl Hands {
                 let choice = format!("c{}", self.next_choice);
                 let app = t.screen.as_ref().and_then(|s| s.front_app.clone()).unwrap_or_default();
                 let (text, yes) = describe(&p, &app);
+                let text = with_voice(text, &yes, &self.voice_card);
                 presence(out, PresenceState::Acting, WAITING_OK);
                 send(out, Outgoing::ChoiceCard { id: choice.clone(), text, yes, no: "Cancel".into(), ttl_ms: APPROVAL_MS as u64, options: vec![], click_only: false });
                 t.phase = Phase::Approve { choice, planned: Box::new(p), since: now, touched: None };
@@ -6111,5 +6138,16 @@ mod tests {
         assert!(matches!(h.subject, Some(Subject::Text(_))), "the next task still has what was dropped");
         h.on_hook(200.0, &Hook::Start { utt: 2, goal: "type hello".into(), speech_end: None, trust: Trust::User });
         assert!(h.task.as_ref().is_some_and(|t| t.tainted), "and is tainted by it");
+    }
+    #[test]
+    fn the_last_line_of_an_ok_card_names_the_words_that_count() {
+        use crate::tongues::CardWords as W;
+        let en = "Send this to Dana? Click \u{201C}Send\u{201D} or say \u{201C}yes\u{201D}.";
+        assert_eq!(with_voice(en.into(), "Send", &W::English), en, "English: not a byte changes");
+        assert_eq!(with_voice(en.into(), "Send", &W::Say("Robin, ja".into())), "Send this to Dana? Click \u{201C}Send\u{201D} or say \u{201C}Robin, ja\u{201D}.");
+        assert_eq!(with_voice(en.into(), "Send", &W::ClickOnly), "Send this to Dana? Click \u{201C}Send\u{201D}. Robin can\u{2019}t take a spoken yes here.");
+        // A card that does not end in that line (a click-only card, another button) is left alone.
+        let other = "Delete it? Click \u{201C}Delete\u{201D}.";
+        assert_eq!(with_voice(other.into(), "Send", &W::Say("Robin, ja".into())), other);
     }
 }

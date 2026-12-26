@@ -1138,7 +1138,7 @@ mod tests {
             self.wait(now);
             self.engine.set_drawing(self.drawing);
             self.engine.set_board(&self.names);
-            let t = Transcript { utterance: u, text: text.into(), is_final: fin, t_speech_end: se, t_heard: now, speaking: false };
+            let t = Transcript { utterance: u, text: text.into(), is_final: fin, t_speech_end: se, t_heard: now, speaking: false, lang: None };
             let parts = self.split.on_transcript(now, &t, self.engine.view(now));
             self.parts(now, parts);
         }
@@ -1468,7 +1468,7 @@ mod tests {
         let mut r = Rig::new(&[]);
         r.drawing = false;
         for (u, said) in [(4, "Robin, open Notes. And then something."), (5, "It is slow. Robin, open Notes.")] {
-            let t = Transcript { utterance: u, text: said.into(), is_final: true, t_speech_end: Some(0.0), t_heard: 0.0, speaking: false };
+            let t = Transcript { utterance: u, text: said.into(), is_final: true, t_speech_end: Some(0.0), t_heard: 0.0, speaking: false, lang: None };
             let p = r.split.on_transcript(0.0, &t, r.engine.view(0.0));
             assert_eq!((p.len(), p[0].t.text.as_str(), p[0].cut), (1, said, false));
         }
@@ -1580,7 +1580,7 @@ mod tests {
                     while let Some(d) = alone.next_deadline().filter(|d| *d <= at) {
                         want.extend(alone.tick(d));
                     }
-                    want.extend(alone.on_transcript(at, &Transcript { utterance: 1, text: text.clone(), is_final: fin, t_speech_end: se, t_heard: at, speaking: false }));
+                    want.extend(alone.on_transcript(at, &Transcript { utterance: 1, text: text.clone(), is_final: fin, t_speech_end: se, t_heard: at, speaking: false, lang: None }));
                     r.say(at, 1, &text, fin, se);
                 }
                 assert_eq!(format!("{:?}", r.outs), format!("{want:?}"), "{said} {stop:?}");
@@ -1718,7 +1718,7 @@ mod tests {
         // Robin's voice, with the words of an order in it.
         let echo = "The web app calls the gateway every day. Drew three shapes for you. Robin, point at the gateway. It is done now.";
         r.wait(2600.0);
-        let t = Transcript { utterance: 1, text: echo.into(), is_final: false, t_speech_end: None, t_heard: 2600.0, speaking: true };
+        let t = Transcript { utterance: 1, text: echo.into(), is_final: false, t_speech_end: None, t_heard: 2600.0, speaking: true, lang: None };
         let parts = r.split.on_transcript(2600.0, &t, r.engine.view(2600.0));
         r.parts(2600.0, parts);
         let after = "The queue feeds the workers every single night. Robin, stop drawing. Now the budget for next year is large.";
@@ -1731,7 +1731,7 @@ mod tests {
         // The last thing heard with its voice is an order: the talk after it is drawn all the same.
         let mut r = Rig::new(&["API Gateway"]);
         let echo = "Drew three shapes. Robin, point at the gateway.";
-        let t = Transcript { utterance: 1, text: echo.into(), is_final: false, t_speech_end: None, t_heard: 0.0, speaking: true };
+        let t = Transcript { utterance: 1, text: echo.into(), is_final: false, t_speech_end: None, t_heard: 0.0, speaking: true, lang: None };
         let parts = r.split.on_transcript(0.0, &t, r.engine.view(0.0));
         r.parts(0.0, parts);
         for n in 1..=w.len() {
@@ -1745,7 +1745,7 @@ mod tests {
     fn an_order_begun_while_robin_spoke_still_runs_at_the_end() {
         let mut r = Rig::new(&["API Gateway"]);
         let said = "Robin, point at the gateway.";
-        let t = Transcript { utterance: 1, text: said.into(), is_final: false, t_speech_end: None, t_heard: 0.0, speaking: true };
+        let t = Transcript { utterance: 1, text: said.into(), is_final: false, t_speech_end: None, t_heard: 0.0, speaking: true, lang: None };
         let parts = r.split.on_transcript(0.0, &t, r.engine.view(0.0));
         r.parts(0.0, parts);
         r.say(600.0, 1, said, false, None);
@@ -2025,7 +2025,7 @@ mod tests {
                 Talk => orders.is_empty() && r.talk() == said,
                 Nothing => {
                     let mut alone = Rig::off().engine;
-                    let t = Transcript { utterance: 1, text: said.clone(), is_final: true, t_speech_end: Some(0.0), t_heard: 0.0, speaking: false };
+                    let t = Transcript { utterance: 1, text: said.clone(), is_final: true, t_speech_end: Some(0.0), t_heard: 0.0, speaking: false, lang: None };
                     let tasks = |o: &[Out]| o.iter().filter(|o| matches!(o, Out::Hands(_) | Out::Look(crate::look::Hook::Ask { question: Some(_), .. }))).count();
                     orders.is_empty() && !r.drawing && tasks(&r.outs) == tasks(&alone.on_transcript(0.0, &t))
                 }

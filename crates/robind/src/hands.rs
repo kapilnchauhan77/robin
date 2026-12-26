@@ -20,6 +20,9 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Instant;
 
+mod lines;
+pub use lines::{system, Format};
+
 /// Most actions in one task (waits not counted).
 pub const MAX_ACTIONS: u32 = 15;
 /// Longest a task may run (time paused or waiting for an OK not counted).
@@ -653,6 +656,8 @@ pub struct Job {
     pub attempt: u32,
     pub tier: Tier,
     pub content: Value,
+    /// Lines mode: the whole first message again, for a conversation that was replaced and has not heard the goal.
+    pub fresh: Option<Value>,
 }
 
 /// A checked action, ready to send.
@@ -820,6 +825,8 @@ struct Opening {
 enum Phase {
     Look { cap: String },
     Plan,
+    /// Lines mode: the model writes its lines of a batch and they run one by one. See `lines.rs`.
+    Run,
     Act { act: String, step: u32, kind: &'static str, sent: f64, wait: f64 },
     Settle { opening: Option<Opening> },
     /// `touched`: when the user first clicked or typed in an app since the card showed.
@@ -911,6 +918,10 @@ struct Task {
     people: Vec<String>,
     /// Facts from the user's history graph about names in the goal (history.rs): a `<user_history>` block.
     history: Option<String>,
+    /// Lines mode: the batch that runs now.
+    run: Option<lines::Run>,
+    /// Lines mode: what lasts from one batch to the next.
+    ln: lines::State,
 }
 
 pub struct Hands {
@@ -957,6 +968,8 @@ pub struct Hands {
     looked_up: Option<Instant>,
     /// The last drafts `mail.compose` made (RAM only): the id, and the recipient and subject for the card that sends it.
     drafts: Vec<(String, Value)>,
+    /// Lines mode and the settings it reads.
+    cfg: lines::Config,
 }
 
 /// The task that ended last.
@@ -1045,24 +1058,39 @@ impl Task {
         let near_by = |f: Rect| (f.y - (b.y + b.h)).max(b.y - (f.y + f.h)) <= reach && (f.x - (b.x + b.w)).max(b.x - (f.x + f.w)) <= reach;
         let refusal = all.iter().any(|x| x.role == "AXButton" && x.id != e.id && near_by(x.frame) && safety::refusal(&x.label));
         let typed = |x: &Element| matches!(x.role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox") && x.value.as_deref().is_some_and(|v| !v.trim().is_empty());
-        Target { near: near.map_or("", |x| &x.label), refusal, draft: all.iter().any(|x| typed(x) && !safety::is_search_field(&target(x))), cut_off, ..target(e) }
+        // I2: after a `type` or `set` of this batch the field holds a draft, whatever the old list shows.
+        let wrote = self.run.as_ref().is_some_and(|r| r.wrote);
+        Target { near: near.map_or("", |x| &x.label), refusal, draft: wrote || all.iter().any(|x| typed(x) && !safety::is_search_field(&target(x))), cut_off, ..target(e) }
     }
     /// A dialog on the screen has a button that deletes or discards, which Cmd-D presses.
     fn discards(&self) -> bool {
         let all = self.screen.as_ref().map_or(&[][..], |s| &s.elements[..]);
         all.iter().any(|e| e.role == "AXButton" && safety::press_class(&target(e), "") == Some("delete") && self.target(e).refusal)
     }
+    /// What has the keyboard. In lines mode the last `after` of the batch says so: an element of the old list may have
+    /// lost it, and an unknown focus is `None` (I19).
     fn focused(&self) -> Option<&Element> {
+        if let Some(r) = &self.run {
+            match &r.focus {
+                lines::Focus::Known(e) => return Some(e),
+                lines::Focus::Unknown => return None,
+                lines::Focus::Screen => {}
+            }
+        }
         self.screen.as_ref()?.elements.iter().find(|e| e.focused)
     }
     /// Where keys and typed text go: the focused element, or a field the list lacks. None: not a field, or not known.
     fn focus(&self) -> Option<Target<'_>> {
+        // A newer result with no focus invalidates the old screen's role, including an unlisted search field.
+        if self.run.as_ref().is_some_and(|r| matches!(r.focus, lines::Focus::Unknown)) {
+            return None;
+        }
         let unlisted = || Some(Target { role: self.screen.as_ref()?.focused_role.as_deref()?, ..Default::default() }).filter(|t| safety::takes_letters(*t) || safety::is_secure(t));
         self.focused().map(|e| self.target(e)).or_else(unlisted)
     }
     /// The id of what `focus` is about, for `into`: the app sends the keys only while that has the focus.
     fn focus_id(&self) -> Option<&str> {
-        self.focused().map(|e| e.id.as_str()).or_else(|| self.focus().map(|_| UNLISTED))
+        self.focused().map(|e| e.id.as_str()).filter(|id| !id.is_empty()).or_else(|| self.focus().map(|_| UNLISTED))
     }
     /// The smallest element whose frame holds the point (global points).
     fn element_at(&self, x: f64, y: f64) -> Option<&Element> {
@@ -1105,10 +1133,12 @@ impl Task {
     fn text_src(&self, src: Src, field: Option<Target>, text: &str) -> Src {
         let mut said = self.said();
         said.extend(self.said_before.as_deref());
-        if field.is_some_and(|f| safety::is_search_field(&f)) && !users_search(text, &said) { Src::Screen } else { src }
+        let src = if field.is_some_and(|f| safety::is_search_field(&f)) && !users_search(text, &said) { Src::Screen } else { src };
+        // I30: a text that copies this task's screens is the screen's, whatever the model tagged it with.
+        if src != Src::Screen && self.copies_a_screen(text) { Src::Screen } else { src }
     }
     fn running(&self) -> bool {
-        matches!(self.phase, Phase::Look { .. } | Phase::Plan | Phase::Act { .. } | Phase::Settle { .. })
+        matches!(self.phase, Phase::Look { .. } | Phase::Plan | Phase::Run | Phase::Act { .. } | Phase::Settle { .. })
     }
     /// How long the pointer rests before the look that decides about `held`.
     fn rest(&self) -> f64 {
@@ -1575,7 +1605,7 @@ impl Hands {
         Self {
             task: None, jobs: vec![], next: 0, next_choice: 0, idle_at: None, last_esc: None, apps, tools: vec![],
             rules: Arc::default(), me: Arc::default(), front_app: None, subject: None, pasted: vec![], last: None, last_said: None, people: vec![], history: None, gave_up: None, heavy: None, no_heavy: false,
-            states: vec![], state: None, models: [None, None],
+            states: vec![], state: None, models: [None, None], cfg: lines::Config::default(),
             live: None, looked_up: None, drafts: vec![],
         }
     }
@@ -1680,6 +1710,10 @@ impl Hands {
                 }
             }
         }
+        // I22: a line of a batch waits for this app to come to the front.
+        if self.task.as_ref().is_some_and(|t| matches!(t.phase, Phase::Run)) {
+            self.drive(now, &mut out);
+        }
         out
     }
 
@@ -1713,7 +1747,7 @@ impl Hands {
 
     /// The task still waits for this model answer (the daemon aborts a turn nobody waits for).
     pub fn wants(&self, id: &str, attempt: u32) -> bool {
-        self.task.as_ref().is_some_and(|t| t.id == id && t.attempt == attempt && matches!(t.phase, Phase::Plan))
+        self.task.as_ref().is_some_and(|t| t.id == id && t.attempt == attempt && (matches!(t.phase, Phase::Plan) || t.run.as_ref().is_some_and(lines::Run::streaming)))
     }
 
     /// The strong tier may take over soon, so it is worth warming.
@@ -1752,7 +1786,8 @@ impl Hands {
         t.caps += 1;
         t.front_moved = false;
         let cap = format!("{}.c{}", t.id, t.caps);
-        send(out, Outgoing::CaptureScreen { id: cap.clone(), ax: true, look: Default::default() });
+        let look = if t.ln.on { lines::task_look(t, &self.cfg) } else { Default::default() };
+        send(out, Outgoing::CaptureScreen { id: cap.clone(), ax: true, look });
         t.phase = Phase::Look { cap };
         t.deadline = now + SCREEN_WAIT_MS;
     }
@@ -1767,7 +1802,7 @@ impl Hands {
         t.attempt += 1;
         let content = plan_content(t, sc, &self.me, &self.tools);
         t.note = None;
-        self.jobs.push(Job { id: t.id.clone(), attempt: t.attempt, tier: t.tier, content });
+        self.jobs.push(Job { id: t.id.clone(), attempt: t.attempt, tier: t.tier, content, fresh: None });
         t.phase = Phase::Plan;
         t.deadline = now + MODEL_WAIT_MS;
     }
@@ -1839,11 +1874,16 @@ impl Hands {
             self.idle_at = Some(now + DONE_TO_IDLE_MS);
         }
         out.push(Out::Timeline { kind: "task", app: ended.to_string(), detail_hash: detail_hash(&t.goal) });
-        out.push(Out::Audit(json!({
+        let mut rec = json!({
             "t": now, "kind": "task", "id": t.id, "steps": t.actions, "ended": ended, "why": why,
             "tier_max": t.tier_max.as_str(), "approvals": t.approvals, "pauses": t.paused_by.len(), "paused_by": t.paused_by, "relooks": t.relooks, "asks": t.asks,
             "ms": {"total": (now - t.t_start).round(), "first_action": t.first_action.map(|f| (f - t.t_start).round())},
-        })));
+        });
+        if t.ln.on {
+            // Counts and kinds only: never a line, a label or an answer (I20).
+            rec["lines"] = t.ln.counts();
+        }
+        out.push(Out::Audit(rec));
     }
 
     pub fn on_hook(&mut self, now: f64, h: &Hook) -> Vec<Out> {
@@ -1872,6 +1912,8 @@ impl Hands {
                     people: std::mem::take(&mut self.people),
                     history: self.history.take(),
                     no_heavy: std::mem::take(&mut self.no_heavy),
+                    run: None,
+                    ln: lines::State::new(self.cfg.format == Format::Lines, goal),
                 });
                 let subject = self.subject.take();
                 if let Some(t) = self.task.as_mut() {
@@ -1935,6 +1977,7 @@ impl Hands {
         }
         (t.stale, t.held, t.note, t.last_sig, t.pause_after_act) = (None, None, None, None, None);
         (t.bad, t.repeats) = (0, 0);
+        t.drop_batch();
         self.jobs.retain(|j| j.id != t.id);
         match &t.phase {
             Phase::Act { act, kind, .. } => {
@@ -1950,7 +1993,7 @@ impl Hands {
                 t.budget_end += now - since;
             }
             Phase::Paused { since, .. } => t.budget_end += now - since,
-            Phase::Plan => {}
+            Phase::Plan | Phase::Run => {}
         }
         t.label = WORKING.into();
         presence(out, PresenceState::Acting, WORKING);
@@ -2006,9 +2049,9 @@ impl Hands {
             id: t.id.clone(),
             phase,
             label: label.to_string(),
-            step: t.attempt,
+            step: if t.ln.on { t.ln.turns } else { t.attempt },
             // One action a turn and the turn that says it is done. A turn that had to be asked again comes on top.
-            max: (MAX_ACTIONS + 1).max(t.attempt),
+            max: if t.ln.on { self.cfg.max_steps } else { (MAX_ACTIONS + 1).max(t.attempt) },
             actions: t.actions,
             ms: (now - t.t_start - paused).max(0.0).round() as u64,
             first_ms: t.first_action.map(|f| (f - t.t_start).max(0.0).round() as u64),
@@ -2059,11 +2102,18 @@ impl Hands {
         if on_screen_now && (switched || touched.is_some_and(|x| now - x > own_key_ms)) {
             t.last_sig = None; // the same action again is not a loop
             t.repeats = 0;
+            // The lines behind it were planned for the screen the card was about.
+            t.drop_batch();
             presence(out, PresenceState::Acting, WORKING);
             return self.look(now, out);
         }
         // rules.md may say more since the card came up.
-        if let Some((p, _)) = self.judged(now, planned.action, out) {
+        // Checking the base action again must not turn an approved right click into a button press.
+        let custom = t.run.is_some() && (planned.wire.get("button").is_some() || planned.wire["kind"] == "scroll");
+        if let Some((mut p, _)) = self.judged(now, planned.action, out) {
+            if custom {
+                p.wire = planned.wire;
+            }
             self.execute(now, p, out);
         }
     }
@@ -2190,6 +2240,13 @@ impl Hands {
                 t.repeats = 0;
             }
             t.screen = Some(sc.clone());
+            if t.ln.on {
+                lines::on_look(t, sc);
+            }
+        }
+        if self.task.as_ref().is_some_and(|t| t.ln.on) {
+            self.after_look(now, &mut out);
+            return out;
         }
         match held {
             Some(answer) => self.on_answer(now, answer, &mut out),
@@ -2318,8 +2375,11 @@ impl Hands {
     fn check(&self, action: Action) -> Checked {
         let t = self.task.as_ref().unwrap();
         let sc = t.screen.as_ref().unwrap();
-        let window = window_title(sc);
-        let d = sc.display.unwrap_or_default();
+        // Lines mode: what the app found after the last line is newer than the look the batch was planned on (I1).
+        let now_at = t.run.as_ref().and_then(|r| r.cur.as_ref());
+        let window = now_at.map(|p| p.title.clone()).filter(|x| !x.is_empty()).unwrap_or_else(|| window_title(sc));
+        // The picture may show only the front window (`crop`).
+        let d = sc.crop.or(sc.display).unwrap_or_default();
         let el = match action.el() {
             Some(id) => match t.element(id) {
                 Some(e) => Some(e),
@@ -2327,7 +2387,7 @@ impl Hands {
             },
             None => None,
         };
-        let app = sc.front_app.as_deref().or(self.front_app.as_deref()).unwrap_or("");
+        let app = now_at.map(|p| p.app.as_str()).filter(|a| !a.is_empty()).or(sc.front_app.as_deref()).or(self.front_app.as_deref()).unwrap_or("");
         let mut label = el.map(|e| e.label.clone()).unwrap_or_default();
         let mut control = el.is_some_and(|e| is_control(&e.role));
         let mut at = el.map(|e| center(e.frame));
@@ -2434,7 +2494,7 @@ impl Hands {
             }
             Action::OpenUrl { url, src } => {
                 wire["url"] = json!(url);
-                let src = if users_url(url, &t.said()) { *src } else { Src::Screen };
+                let src = if users_url(url, &t.said()) && !t.copies_a_screen(url) { *src } else { Src::Screen };
                 safety::judge(&Check::Url { src })
             }
             Action::Skill { name, args } => {
@@ -2639,7 +2699,10 @@ impl Hands {
             }
             a => {
                 let snapshot = t.screen.as_ref().and_then(|s| s.snapshot.clone());
-                send(out, Outgoing::Act { id: act.clone(), task: t.id.clone(), step, snapshot, action: p.wire, expect: None });
+                // Lines mode says what it judged, and the app answers with what it found (`after`).
+                let expect = t.run.is_some().then(|| Box::new(lines::expect_for(t, &p.wire, &p.label)));
+                lines::note_sent(t, now, &a, &p.wire);
+                send(out, Outgoing::Act { id: act.clone(), task: t.id.clone(), step, snapshot, action: p.wire, expect });
                 if matches!(a, Action::Skill { name, .. } if name.starts_with("mail.")) { MAIL_WAIT_MS } else { ACT_WAIT_MS }
             }
         };
@@ -2649,6 +2712,11 @@ impl Hands {
 
     /// The app did (or failed) one action.
     pub fn on_act_result(&mut self, now: f64, id: &str, ok: bool, error: Option<&str>, data: Option<&Value>) -> Vec<Out> {
+        self.on_act_done(now, id, ok, error, data, None)
+    }
+
+    /// As [`Self::on_act_result`], with what the app found in front right after the action (`after`).
+    pub fn on_act_done(&mut self, now: f64, id: &str, ok: bool, error: Option<&str>, data: Option<&Value>, after: Option<&crate::ipc::After>) -> Vec<Out> {
         let mut out = vec![];
         let Some(t) = self.task.as_mut() else { return out };
         let Phase::Act { act, step, kind, sent, wait } = &t.phase else { return out };
@@ -2690,6 +2758,12 @@ impl Hands {
             };
             s.chars().take(MAX_DATA).collect()
         });
+        if t.ln.on {
+            if let Some(d) = &t.data {
+                t.ln.seen.add(d);
+            }
+            lines::on_result(t, ok, unknown, error, kind == "tool" || data.is_some_and(|d| !d.is_null()), after);
+        }
         self.after_act(now, wait, ok && kind == "open_app", &mut out);
         out
     }
@@ -2700,9 +2774,14 @@ impl Hands {
         if let Some((kind, at, away)) = t.pause_after_act.take() {
             t.paused_by.push(kind);
             // What the action did still gets its time to show.
-            let resume_at = if is_nudge(kind) && !away { t.after_nudge((at + QUIET_MS).max(now + wait)) } else { None };
+            let rests = is_nudge(kind) || t.ln.on && self.cfg.take_over == crate::settings::TakeOver::Resume && matches!(kind, "click" | "key");
+            let resume_at = if rests && !away { t.after_nudge((at + QUIET_MS).max(now + wait)) } else { None };
+            t.drop_batch();
             t.pause(now, resume_at, out);
             return;
+        }
+        if t.run.is_some() {
+            return self.after_line(now, out);
         }
         let app = t.steps.last().map(|s| s.label.clone()).filter(|_| opened);
         let app = app.filter(|a| !is_browser(a));
@@ -2735,6 +2814,8 @@ impl Hands {
             "pointer" => "pointer",
             "scroll" => "scroll",
             "click" => "click",
+            // Esc pauses in every `take_over` mode: the one key that `off` does not take as a click or key.
+            _ if esc && self.task.as_ref().is_some_and(|t| t.run.is_some()) => "esc",
             _ => "key",
         };
         self.interrupt(now, kind, &mut out);
@@ -2746,6 +2827,9 @@ impl Hands {
     /// action they only make the look stale: the model's answer then waits for a new look. No action runs on a look from
     /// before the input.
     fn interrupt(&mut self, now: f64, kind: &'static str, out: &mut Vec<Out>) {
+        if self.task.as_ref().is_some_and(|t| t.ln.on) && self.interrupt_lines(now, kind, out) {
+            return;
+        }
         let Some(t) = self.task.as_mut() else { return };
         let nudge = is_nudge(kind);
         match &mut t.phase {
@@ -2756,6 +2840,8 @@ impl Hands {
                     t.pause_after_act = Some((kind, now, t.pause_after_act.is_some_and(|p| p.2)));
                 }
             }
+            // Lines mode handles its own batch in `interrupt_lines`.
+            Phase::Run => {}
             Phase::Look { .. } | Phase::Plan | Phase::Settle { .. } => {
                 if nudge && t.first_action.is_none() {
                     let settling = matches!(t.phase, Phase::Settle { .. });
@@ -2823,6 +2909,7 @@ impl Hands {
         match &t.phase {
             Phase::Look { .. } => self.end(now, "failed", "screen_timeout", Some((look::ERR_CAPTURE, true)), &mut out),
             Phase::Plan => self.on_answer(now, Err("no answer in time".into()), &mut out),
+            Phase::Run => self.on_run_deadline(now, &mut out),
             Phase::Act { act, step, kind, sent, wait } => {
                 let (step, kind, sent, wait) = (*step, *kind, *sent, *wait);
                 // The step counts as over, so the app must not do it later (a permission prompt still open).

@@ -222,11 +222,12 @@ extension Tests {
 
         /// Does one action. `expect`: nil for a robind that sends none.
         @discardableResult
-        func act(_ action: [String: Any], expect: [String: Any]? = [:], id: String = "h1.1", during: (() -> Void)? = nil) -> [String: Any] {
+        func act(_ action: [String: Any], expect: [String: Any]? = [:], id: String = "h1.1", snapshot: String? = nil, during: (() -> Void)? = nil) -> [String: Any] {
             answers = []
             pauses = 0
             var m: [String: Any] = ["type": "act", "id": id, "task": "h1", "step": 1, "action": action]
             m["expect"] = expect
+            m["snapshot"] = snapshot
             hands.handle(Tests.sent(m))
             during?()
             Tests.check(Tests.within { !self.answers.isEmpty }, "an answer to \(action["kind"] ?? "")")
@@ -261,6 +262,7 @@ extension Tests {
         aClickFollowsItsElement()
         theAnswerSaysWhatIsInFront()
         theAnswerWaitsForTheNewFocus()
+        aKeyAfterTabStaysWithTheReportedField()
         aNewRobindGetsNothingOfTheOldOne()
         aCancelStopsWhatTakesTime()
         everyClickIsTheOneThatWasAskedFor()
@@ -1047,6 +1049,26 @@ extension Tests {
         check(r.act(["kind": "click", "el": "e1", "x": 10.0, "y": 485.0])["ok"] as? Bool == true && s.events.contains("left down 10,485 x1"), "a point on the part that shows")
         s.events = []
         check(r.act(["kind": "click", "el": "e1", "x": 10.0, "y": 550.0])["error"] as? String == "off_screen" && s.events.isEmpty, "a point on the hidden part")
+    }
+
+    static func aKeyAfterTabStaysWithTheReportedField() {
+        let r = HandsRig(), s = r.screen
+        let first = s.add("AXButton", "Find")
+        let field = s.add("AXSearchField", "Search"), other = s.add("AXSearchField", "Search")
+        var w = AXWalk()
+        w.pid = r.front
+        w.rows = [ListedElement(el: first, role: "AXButton", label: "Find", focused: true)]
+        let snap = ElementStore.shared.replace(w, task: "h1").snapshot
+        defer { r.hands.daemonGone() }
+        s.focus = first
+        r.onPause = { i in if i == 2 { s.focus = field } }
+        let tab = r.act(["kind": "key", "keys": "tab"], snapshot: snap)
+        let look = tab["after"] as? [String: Any], dest = look?["focus"] as? [String: Any]
+        check(dest?["label"] as? String == "Search" && dest?["id"] as? String == nil, "Tab reached an unlisted search field")
+        let key: [String: Any] = ["kind": "key", "keys": "return", "into": "focus"]
+        check(r.act(key, id: "h1.2", snapshot: snap)["ok"] as? Bool == true && r.posted == 2, "Return goes to the same field")
+        s.focus = other
+        check(r.act(key, id: "h1.3", snapshot: snap)["error"] as? String == "changed" && r.posted == 2, "a different field with the same name gets no key")
     }
 
     static func theAnswerWaitsForTheNewFocus() {

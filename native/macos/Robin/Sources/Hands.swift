@@ -304,7 +304,7 @@ final class Hands {
             // An older robind, which sends no `expect`, does not read it.
             if act.expect != nil {
                 let arrived = await self.focusMoved(act)
-                out.after = self.inFrontNow(act.task, focus: arrived)
+                if !act.dropped { out.after = self.inFrontNow(act.task, snapshot: a["snapshot"] as? String, focus: arrived) }
             }
             if self.running[id] === act { self.running[id] = nil }
             if act.dropped { return }
@@ -612,7 +612,7 @@ final class Hands {
 
     /// What is in front right after an action, for robind to compare with what it planned on. nil when the app does not
     /// say within 15 ms. `focus` false: where the keyboard goes is not known yet, so nothing is said of it.
-    private func inFrontNow(_ task: String?, focus known: Bool) -> After? {
+    private func inFrontNow(_ task: String?, snapshot: String?, focus known: Bool) -> After? {
         let end = CFAbsoluteTimeGetCurrent() + 0.015, ax = quickAX
         guard let pid = frontPid() else { return nil }
         let app = ax.app(pid), win = ax.element(app, kAXFocusedWindowAttribute)
@@ -620,9 +620,13 @@ final class Hands {
         a.title = win.flatMap { ax.string($0, kAXTitleAttribute) }.map { String($0.prefix(120)) }
         a.defaultButton = defaultButton(ax)
         let focus = ax.element(app, kAXFocusedUIElementAttribute)
+        var unlisted: AXEntry?
         if known, let focus, let n = ax.node(focus) {
-            a.focus = .init(id: store.id(of: focus, task: task), role: AXSnapshot.role(n), label: AXSnapshot.label(n, ax, until: end), secure: n.secure,
-                            text: n.secure || AXSnapshot.textRoles.contains(n.role))
+            let id = store.id(of: focus, task: task), role = AXSnapshot.role(n), label = AXSnapshot.label(n, ax, until: end)
+            a.focus = .init(id: id, role: role, label: label, secure: n.secure, text: n.secure || AXSnapshot.textRoles.contains(n.role))
+            if id == nil, !role.isEmpty {
+                unlisted = AXEntry(el: focus, role: role, secure: n.secure, frame: n.frame ?? .zero, label: label)
+            }
         }
         // The dialog around the keyboard, or a sheet that did not take it.
         var cur = focus ?? win
@@ -642,7 +646,9 @@ final class Hands {
             }
             cur = ax.element(el, kAXParentAttribute)
         }
-        return CFAbsoluteTimeGetCurrent() < end ? a : nil
+        guard CFAbsoluteTimeGetCurrent() < end else { return nil }
+        store.updateFocus(unlisted, pid: pid, task: task, snapshot: snapshot)
+        return a
     }
 
     // MARK: elements

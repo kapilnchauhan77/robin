@@ -177,6 +177,11 @@ final class ElementStore {
     /// `task`: whose look it was. nil, or a task without a look: the latest one.
     func entry(_ id: String, task: String? = nil) -> AXEntry? { (known(task) ?? latest).entries[id] }
     func unlistedFocus(task: String?) -> AXEntry? { (known(task) ?? latest).last.unlistedFocus }
+    /// Tab can land on an unlisted field. Keep its identity only for the task and snapshot that received this result.
+    func updateFocus(_ field: AXEntry?, pid: pid_t, task: String?, snapshot: String?) {
+        guard let key = known(task), key.pid == pid, key.snapshot == snapshot else { return }
+        key.last.unlistedFocus = field
+    }
     func snapshot(task: String? = nil) -> String { (known(task) ?? latest).snapshot }
     /// The process the elements of a look are from.
     func pid(task: String? = nil) -> pid_t? { (known(task) ?? latest).pid }

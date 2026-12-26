@@ -142,21 +142,28 @@ final class Ears: @unchecked Sendable {
     private var pauses = 0
     /// What Robin waits for before it can listen (microphone access, the speech model): the status after a resume.
     private var waitingFor: String?
-    /// `speech_pause_ms`. Not used yet: `finalizeAfterMs` ends a sentence.
+    /// `speech_pause_ms`: how long a plain sentence or a task waits for more before it is sent ([`quietMs`]).
     var pauseMs: Double?
+    /// The talk key is down: quiet does not end the sentence, letting go does (`talkKey(down:)`).
+    private var holding = false
+    private var released = false
+    /// Hold to talk. While the key is down no pause ends a sentence. When it goes up, the sentence ends at once.
+    func talkKey(down: Bool) {
+        lock.withLock { holding = down; released = !down }
+    }
     /// The recogniser closes an utterance only after about 1.5 s of quiet. After this much quiet following speech the
     /// analyzer is told to finalise at once, so the final text (which quit needs) arrives soon after the speaker
     /// stops. Not sooner: a finalise freezes the text, and a short pause inside a sentence then locks in words the
     /// recogniser would have corrected from what came next. A wake word with nothing after it waits longer: the command usually follows a short pause.
     private let finalizeAfterMs: Double = Double(ProcessInfo.processInfo.environment["ROBIN_FINALIZE_MS"] ?? "") ?? 600
-    private let finalizeWakeOnlyMs: Double = 1000
+    /// ROBIN_FINALIZE_MS when it is set: it replaces `speech_pause_ms` (the recorded runs and the benches rely on it).
+    private let finalizeEnvMs: Double? = Double(ProcessInfo.processInfo.environment["ROBIN_FINALIZE_MS"] ?? "")
     /// Text of the shape "Robin open Calculator": wake word, verb, a target that is not an unfinished article.
     private let finalizeCommandMs: Double = Double(ProcessInfo.processInfo.environment["ROBIN_FINALIZE_CMD_MS"] ?? "") ?? 400
 
     /// Quit and close lose unsaved state, so they wait longer for the rest of the sentence. So does a question about
     /// the screen ("Robin, where is the… export button"): cut short, it asks about the wrong thing.
     private let finalizeQuitMs: Double = Double(ProcessInfo.processInfo.environment["ROBIN_FINALIZE_QUIT_MS"] ?? "") ?? 700
-    private let finalizeQuestionMs: Double = 900
     private static let quitVerbs: Set<String> = ["quit", "close", "quick", "quiz"]
     private static let questionWords: Set<String> = [
         "where", "wheres", "show", "point", "what", "whats", "how", "find", "help", "highlight", "circle",
@@ -704,12 +711,31 @@ final class Ears: @unchecked Sendable {
     /// letters or digits belongs to the text before it. A forced finalise can send the same one again.
     private static func hasWords(_ t: String) -> Bool { t.contains { $0.isLetter || $0.isNumber } }
 
-    /// Quiet after speech before the utterance is closed, by what it says so far.
+    /// Words after which a sentence is most likely not finished.
+    static let needsMore: Set<String> = ["and", "to", "the", "with", "that", "my"]
+    /// The longest a sentence waits, whatever the setting and the words.
+    static let longestQuietMs = 2000.0
+    private static let moreAfterNeedsMoreMs = 600.0
+
+    /// Quiet after speech before the sentence is sent, by what it says so far. `setting`: `speech_pause_ms`, kept
+    /// between 400 and 2000 ms, 700 without one. A plain sentence or a task waits that long, an exact "Robin, open X"
+    /// 400 ms, a quit or close the larger of 700 ms and the setting, a question the larger of 900 ms and the setting.
+    /// After a word that needs more ("and", "to", "the", "with", "that", "my") 600 ms are added, in all at most 2 s.
+    /// `plain`, `command` and `quit` replace the defaults (the environment overrides of tests and benches).
+    static func quietMs(_ text: String, setting: Double?, plain: Double? = nil, command: Double = 400, quit: Double = 700) -> Double {
+        let s = min(longestQuietMs, max(400, setting ?? 700))
+        if isWakeOnly(text) { return min(longestQuietMs, max(1000, s)) }
+        let base = isQuitShaped(text) ? max(quit, s)
+            : isQuestionShaped(text) ? max(900, s)
+            : isCommandShaped(text) ? command : (plain ?? s)
+        let more = words(text).last.map { needsMore.contains($0) } ?? false
+        return min(longestQuietMs, base + (more ? moreAfterNeedsMoreMs : 0))
+    }
+
+    /// Quiet after speech before the utterance is closed, by what it says so far. With the talk key down never.
     private func finalizeMs(_ text: String) -> Double {
-        Ears.isWakeOnly(text) ? finalizeWakeOnlyMs
-            : Ears.isQuitShaped(text) ? finalizeQuitMs
-            : Ears.isQuestionShaped(text) ? finalizeQuestionMs
-            : Ears.isCommandShaped(text) ? finalizeCommandMs : finalizeAfterMs
+        if holding { return 3_600_000 }
+        return Ears.quietMs(text, setting: pauseMs, plain: finalizeEnvMs, command: finalizeCommandMs, quit: finalizeQuitMs)
     }
 
     private static func parts(_ r: DictationTranscriber.Result) -> [Part] {
@@ -895,8 +921,11 @@ final class Ears: @unchecked Sendable {
         }
         lastEndSeen = end
         guard let end, !behind else { return }
-        if finalizeAfterMs > 0, !lastText.isEmpty, finalizedUtterance != utterance, let forceFinal,
-           nowMs() - end >= finalizeMs(lastText) {
+        // The talk key was let go: the sentence ends now. Held: quiet never ends it.
+        let letGo = released
+        released = false
+        if finalizeAfterMs > 0, !holding, !lastText.isEmpty, finalizedUtterance != utterance, let forceFinal,
+           letGo || nowMs() - end >= finalizeMs(lastText) {
             finalizedUtterance = utterance
             finalizing = true
             // Quiet for 400 ms or more by now, and the time given for a new word can be 0.1 s early.

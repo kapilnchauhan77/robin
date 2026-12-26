@@ -1,0 +1,194 @@
+[
+ {
+  "first": "Robin, make a new note",
+  "rest": "that says buy milk and eggs",
+  "gap_ms": 800,
+  "dangling": false
+ },
+ {
+  "first": "Robin, write to Sam",
+  "rest": "that I'll be late for the meeting",
+  "gap_ms": 700,
+  "dangling": false
+ },
+ {
+  "first": "Robin, reply to Priya",
+  "rest": "and say thanks for the update",
+  "gap_ms": 900,
+  "dangling": false
+ },
+ {
+  "first": "Robin, create a new folder",
+  "rest": "called Receipts on the desktop",
+  "gap_ms": 700,
+  "dangling": false
+ },
+ {
+  "first": "Robin, rename the file",
+  "rest": "to final report dot docx",
+  "gap_ms": 800,
+  "dangling": false
+ },
+ {
+  "first": "Robin, turn on dark mode",
+  "rest": "and then turn the volume down",
+  "gap_ms": 700,
+  "dangling": false
+ },
+ {
+  "first": "Robin, type the address",
+  "rest": "of the office into the box",
+  "gap_ms": 800,
+  "dangling": false
+ },
+ {
+  "first": "Robin, search for flights",
+  "rest": "from Lisbon to Amsterdam on Friday",
+  "gap_ms": 700,
+  "dangling": false
+ },
+ {
+  "first": "Robin, send the draft",
+  "rest": "to Dana with a short note",
+  "gap_ms": 800,
+  "dangling": false
+ },
+ {
+  "first": "Robin, move this window",
+  "rest": "to the left half of the screen",
+  "gap_ms": 900,
+  "dangling": false
+ },
+ {
+  "first": "Robin, add a reminder",
+  "rest": "for the dentist at three on Thursday",
+  "gap_ms": 700,
+  "dangling": false
+ },
+ {
+  "first": "Robin, set the volume",
+  "rest": "to thirty percent",
+  "gap_ms": 700,
+  "dangling": false
+ },
+ {
+  "first": "Robin, close this tab",
+  "rest": "and open the one next to it",
+  "gap_ms": 800,
+  "dangling": false
+ },
+ {
+  "first": "Robin, save this file",
+  "rest": "in the Documents folder as notes",
+  "gap_ms": 700,
+  "dangling": false
+ },
+ {
+  "first": "Robin, copy the total",
+  "rest": "into the sheet called budget",
+  "gap_ms": 800,
+  "dangling": false
+ },
+ {
+  "first": "Robin, locate the invoice",
+  "rest": "from Priya and open it",
+  "gap_ms": 700,
+  "dangling": false
+ },
+ {
+  "first": "Robin, draft a reply",
+  "rest": "saying I can meet on Tuesday",
+  "gap_ms": 800,
+  "dangling": false
+ },
+ {
+  "first": "Robin, schedule a call",
+  "rest": "with the design team next week",
+  "gap_ms": 700,
+  "dangling": false
+ },
+ {
+  "first": "Robin, click the blue button",
+  "rest": "at the bottom of the form",
+  "gap_ms": 800,
+  "dangling": false
+ },
+ {
+  "first": "Robin, play some jazz",
+  "rest": "on the kitchen speaker",
+  "gap_ms": 700,
+  "dangling": false
+ },
+ {
+  "first": "Robin, every Monday send my files",
+  "rest": "to Sam and Priya",
+  "gap_ms": 700,
+  "dangling": false
+ },
+ {
+  "first": "Robin, send the report to Sam",
+  "rest": "every Friday at five",
+  "gap_ms": 900,
+  "dangling": false
+ },
+ {
+  "first": "Robin, tomorrow at nine email the team",
+  "rest": "the agenda for the offsite",
+  "gap_ms": 700,
+  "dangling": false
+ },
+ {
+  "first": "Robin, keep an eye on the flight price",
+  "rest": "to Lisbon and tell me if it drops",
+  "gap_ms": 800,
+  "dangling": false
+ },
+ {
+  "first": "Robin, whenever a ticket comes in",
+  "rest": "label it and tell the team",
+  "gap_ms": 700,
+  "dangling": false
+ },
+ {
+  "first": "Robin, fix the failing tests in robin",
+  "rest": "and run them again",
+  "gap_ms": 800,
+  "dangling": false
+ },
+ {
+  "first": "Robin, review the changes in alfredx",
+  "rest": "before I commit them",
+  "gap_ms": 700,
+  "dangling": false
+ },
+ {
+  "first": "Robin, refactor the router in robin",
+  "rest": "so it takes fewer arguments",
+  "gap_ms": 800,
+  "dangling": false
+ },
+ {
+  "first": "Robin, write to Sam and",
+  "rest": "tell him I am running late",
+  "gap_ms": 800,
+  "dangling": true
+ },
+ {
+  "first": "Robin, make a note with",
+  "rest": "the three things I need to buy",
+  "gap_ms": 800,
+  "dangling": true
+ },
+ {
+  "first": "Robin, send my notes to",
+  "rest": "Dana and Priya",
+  "gap_ms": 700,
+  "dangling": true
+ },
+ {
+  "first": "Robin, open Notes and",
+  "rest": "write down the idea",
+  "gap_ms": 800,
+  "dangling": true
+ }
+]

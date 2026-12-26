@@ -2624,6 +2624,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     // The app writes it to settings.json, so it outlives a restart.
                     queue.push_back(Out::Send(Outgoing::SettingsSet { key: "speak_answers", value: on.into() }));
                 }
+                // "Do it here": the task that follows is not offered a job, whatever its size.
+                Out::Here => {
+                    eprintln!("robind: next task stays here");
+                    b.hands.set_no_heavy();
+                }
                 Out::Send(m) => {
                     b.speech.sent(&m);
                     b.screen.sent(now_ms(), &m);
@@ -3763,7 +3768,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 b.dot_outs(r)
                             }
                             // Region "words".
-                            Incoming::Listen { .. } => vec![],
+                            Incoming::Listen { on } => {
+                                eprintln!("robind: listen {on}");
+                                let outs = engine.listen(now, on);
+                                log_outs(&outs);
+                                outs
+                            }
                             Incoming::Typed { id, text, pasted, .. } => {
                                 engine.set_drawing(dg.active.load(std::sync::atomic::Ordering::SeqCst));
                                 engine.set_board(&dg.board_names());

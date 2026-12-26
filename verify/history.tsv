@@ -464,6 +464,8 @@ ts	id	event	commit	hash	note	result
 2026-12-26T16:50:37Z	approved-jobs	sync	5cd7f57	6e0ecb2874a4beee	The approved project and email checks ran on 8be33f2. Six planted errors failed. The only later change affects the Swift test command.	holds
 2026-12-26T16:51:08Z	task-picture	sync	1511d4c	8d149f5e18944380	The unsigned screenshot cases failed before 1511d4c. Both formats passed after it. Four defects in capture and dispatch were caught, and the 147 task checks passed.	holds
 2026-12-26T17:01:47Z	typed-language-ok	add	5658a11	04d6df26ac2325ab	A typed approval matches the selected language and contains no paste. A paste next to an approval remains untrusted task data, never an approval or a spoken response.	unchecked
+2026-12-26T17:08:16Z	bench-instant-engine	add	c5e5223	16c7203aec6e765d	C7 and the shipped C1 to C5 say each phrase to a fresh engine with the app in front that the bundle id of the phrase names (an unknown bundle id, a start screen of another app or an unknown target is an error), count a dispatched action wrong unless it is the one the file names, never count no action as wrong or as answered, and run a phrase done at once on Hands with the check of a model line, no model job, and the end the made-up app says is right	unchecked
+2026-12-26T17:08:18Z	bench-instant-records	add	c5e5223	a9dcc0789a0a8891	hands-bench as shipped does a phrase that Robin does at once with no warmed session and no claude and says whether it went direct or quick, one first_command_ms made of engine_ms and the Hands time up to its command, a model path that always asks the model, and C7 records that say what was dispatched, only as fixed codes	unchecked
 2026-12-26T17:24:40Z	tasks-profile	add	e2c7f42	6efe58dc331ff3cb	A task, answer or drawing pick changes only its own setting. Environment choices stay locked. App notes use bundle IDs and keep a draft when the file changes or a save fails.	unchecked
 2026-12-26T17:36:34Z	once-by-role	run	31fa2db	acaccc6b8eaa4ac3	exit 0, 156.6 s	holds
 2026-12-26T17:45:05Z	once-by-role	mutate	31fa2db	acaccc6b8eaa4ac3	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/once-by-role.txt	killed 3 of 3
@@ -522,16 +524,23 @@ ts	id	event	commit	hash	note	result
 2026-12-26T19:46:28Z	model-by-voice	mutate	aa3b8c2	fe2193ff697cc646	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/model-by-voice.txt	killed 3 of 3
 2026-12-26T19:46:30Z	notes-save	run	dcb9da2	0f3e8b6a73545ccd	exit 0, 71.6 s	holds
 2026-12-26T19:47:01Z	model-by-voice	sync	aa3b8c2	fe2193ff697cc646	Checked the role selector on aa3b8c2. Invalid models do not replace a ready one and a request for one role leaves the other roles unchanged. The affected tests caught all three injected routing faults.	holds
+2026-12-26T19:47:28Z	bench-instant-engine	run	c5e5223	324bdbff5adc7748	exit 0, 51.5 s	holds
+2026-12-26T19:48:21Z	bench-instant-records	run	c5e5223	a995aa9ea60b73ed	exit 0, 34.3 s	holds
 2026-12-26T19:51:21Z	notes-save	mutate	dcb9da2	0f3e8b6a73545ccd	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/notes-save.txt	killed 2 of 2
 2026-12-26T19:58:01Z	screen-size	add	0311c07	f205a16c8164a6a7	A task's picture of a window crop is never larger than the same part of the picture of the whole display (the width setting is a maximum, no upsampling), is a whole number of 8-pixel JPEG blocks wide, keeps the aspect ratio and is at least 1x1. A crop of 1100x760 points on a 1512x982 display at scale 2 and width 1280 is 928x641, 44.08% fewer pixels than the 1280x831 display. The whole display keeps its width	unchecked
 2026-12-26T19:58:39Z	status-programs	mutate	63aea05	d94e552620ccf094	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/status-programs.txt	killed 2 of 2
 2026-12-26T20:04:31Z	opencode-contained	run	9c5a2f7	625b5d73a6d1696b	exit 101, 165.7 s	broken
 2026-12-26T20:08:23Z	status-dot	mutate	63aea05	1152fd63bb7c94f7	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/status-dot.txt	killed 3 of 3
 2026-12-26T20:09:45Z	voice-bench-refusals	run	f3d00e9	6d88938a5db8826f	exit 0, 9.8 s	holds
+2026-12-26T20:14:30Z	bench-instant-engine	mutate	c5e5223	324bdbff5adc7748	killed 3, survived 0, invalid 0. 3 planted of 58 possible, seed 26. Report in verify/mutation/bench-instant-engine.txt	killed 3 of 3
 2026-12-26T20:14:46Z	screen-size	run	0311c07	f205a16c8164a6a7	exit 0, 42.3 s	holds
 2026-12-26T20:19:08Z	opencode-contained	run	9c5a2f7	625b5d73a6d1696b	exit 0, 8.8 s	holds
+2026-12-26T20:19:40Z	bench-instant-engine	mutate	c5e5223	324bdbff5adc7748	killed 4, survived 3, invalid 0. 7 planted of 368 possible, seed 26. Report in verify/mutation/bench-instant-engine.txt	killed 4 of 7
 2026-12-26T20:19:55Z	status-programs	sync	d16814a	d94e552620ccf094	The integrated StatusSetup matches 63aea05. The status program tests passed and caught the two changes to how a path is saved or refused.	holds
 2026-12-26T20:19:56Z	status-dot	sync	d16814a	1152fd63bb7c94f7	DotLink and StatusSetup are unchanged from 63aea05. The status tests passed with simulated link and email outcomes and caught all three altered transitions.	holds
+2026-12-26T20:20:39Z	bench-instant-records	mutate	c5e5223	a995aa9ea60b73ed	killed 3, survived 1, invalid 0. 4 planted of 154 possible, seed 26. Report in verify/mutation/bench-instant-records.txt	killed 3 of 4
+2026-12-26T20:21:58Z	bench-instant-records	mutate	c5e5223	a995aa9ea60b73ed	killed 1, survived 3, invalid 0. 4 planted of 197 possible, seed 26. Report in verify/mutation/bench-instant-records.txt	killed 1 of 4
+2026-12-26T20:21:59Z	sequence-order	add	7720895	8982e22fa1a17572	A normal Continue next to text that says steps run in order can proceed. A purchase or other consequential warning still asks, even next to that text. In the synthetic Mail journey Robin must first ask at Send. It cannot announce success in place of a reply.	unchecked
 2026-12-26T20:23:18Z	opencode-contained	mutate	9c5a2f7	625b5d73a6d1696b	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/opencode-contained.txt	killed 3 of 3
 2026-12-26T20:23:44Z	opencode-contained	sync	9c5a2f7	625b5d73a6d1696b	A synthetic picture reached the loopback server only with approval enabled on that same session. Revocation blocked the next picture. The test caught all three scoped faults including refusal of an approved image.	holds
 2026-12-26T20:23:44Z	voice-bench-refusals	mutate	f3d00e9	6d88938a5db8826f	killed 19, survived 0, invalid 0. 19 planted. Report in verify/mutation/voice-bench-refusals.txt	killed 19 of 19
@@ -547,13 +556,20 @@ ts	id	event	commit	hash	note	result
 2026-12-26T21:15:00Z	instant-grammar	sync	03bc171	5908727a6997a417	Page up and page down set a direction and a full page on the first request. Only a recognised browser accepts reload. The grammar tests caught all three changed-line faults at 03bc171.	holds
 2026-12-26T21:15:03Z	quick-phrase-path	sync	03bc171	7fbc60e644224192	At 03bc171 direct web search, immediate paging, browser reload and explicit restart were exercised with synthetic input. Both changes to restart handling failed the tests. A separate test covers a missing app name between recognition and action.	holds
 2026-12-26T21:24:29Z	open-path-planner	mutate	109368c	2ed664d89d64d147	killed 8, survived 0, invalid 0. 8 planted. Report in verify/mutation/open-path-planner.txt	killed 8 of 8
+2026-12-26T21:24:55Z	sequence-order	mutate	3d3c803	8982e22fa1a17572	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/sequence-order.txt	killed 3 of 3
 2026-12-26T21:28:27Z	bench-judge	run	6b8938c	18f1c50ad2530560	exit 0, 139.9 s	holds
 2026-12-26T21:30:50Z	bench-records	run	6b8938c	a995aa9ea60b73ed	exit 0, 10.5 s	holds
 2026-12-26T21:33:09Z	bench-judge	sync	6b8938c	18f1c50ad2530560	The 6b8938c benchmark uses a fresh engine for each case. The check covers load cutoffs, changed windows, incorrect actions, context-dependent repeats and approval at the end of Mail. Extra integration probes for missing app names and failed submits are separate product failures.	holds
 2026-12-26T21:33:11Z	bench-records	sync	6b8938c	a995aa9ea60b73ed	Compared the benchmark outputs with the unchanged cases. The record tests and three additional CLI checks passed. Timings from this development run are invalid.	holds
 2026-12-26T21:35:42Z	reload-request	add	01c97ae	ef0547e05ee3be6a	A complete reload with a name or polite words in Mail cannot start a task or trigger a key. It explains that a browser is needed. The next reload there works, and a longer request still goes to the planner.	unchecked
+2026-12-26T21:38:22Z	bench-instant-engine	run	c5e5223	afbb2abd2469e2a2	exit 0, 58.5 s	holds
 2026-12-26T21:41:14Z	open-path-needs-ok	mutate	109368c	2ed664d89d64d147	killed 12, survived 1, invalid 0. 13 planted. Report in verify/mutation/open-path-needs-ok.txt	killed 12 of 13
 2026-12-26T21:41:28Z	voice-folder	mutate	6ca308f	e47a2895c7cd893b	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/voice-folder.txt	killed 1 of 1
+2026-12-26T21:46:47Z	bench-instant-engine	mutate	c5e5223	afbb2abd2469e2a2	killed 6, survived 2, invalid 0. 8 planted of 354 possible, seed 26. Report in verify/mutation/bench-instant-engine.txt	killed 6 of 8
+2026-12-26T21:47:35Z	bench-instant-records	mutate	c5e5223	a995aa9ea60b73ed	killed 4, survived 0, invalid 0. 4 planted of 154 possible, seed 26. Report in verify/mutation/bench-instant-records.txt	killed 4 of 4
+2026-12-26T21:48:34Z	bench-instant-records	mutate	c5e5223	a995aa9ea60b73ed	killed 4, survived 0, invalid 0. 4 planted of 197 possible, seed 26. Report in verify/mutation/bench-instant-records.txt	killed 4 of 4
+2026-12-26T21:48:55Z	sequence-order	run	3d3c803	8982e22fa1a17572	exit 0, 49.1 s	holds
+2026-12-26T21:50:36Z	bench-instant-records	sync	d5fd429	a995aa9ea60b73ed	The command-line adapter and hands_tools tests are identical to the checked files. In the combined checkout the CLI exercises shipped, model-only and C7 routing. See the three passes in c7-next-journeys.log.	holds
 2026-12-26T21:59:37Z	reload-request	mutate	2bfbe9b	ef0547e05ee3be6a	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/reload-request.txt	killed 2 of 2
 2026-12-26T21:59:38Z	reload-request	run	2bfbe9b	ef0547e05ee3be6a	exit 0, 32.5 s	holds
 2026-12-26T22:01:00Z	open-path-needs-ok	run	5f9204f	054d7a118da2985a	exit 0, 50.5 s	holds
@@ -562,3 +578,7 @@ ts	id	event	commit	hash	note	result
 2026-12-26T22:03:32Z	voice-folder	run	6ca308f	e47a2895c7cd893b	exit 0, 3.5 s	holds
 2026-12-26T22:03:58Z	open-path-planner	sync	5f9204f	054d7a118da2985a	At 5f9204f the parser and path policy are unchanged. The added test checks the new folder after a superseded open. The parser tests and all eight targeted faults passed.	holds
 2026-12-26T22:03:59Z	open-path-needs-ok	sync	5f9204f	054d7a118da2985a	The updated test follows an interrupted open through the fresh screen request and new plan. It catches the former survivor at drop_batch. The other twelve changes were caught in the previous run on unchanged production code.	holds
+2026-12-26T22:10:31Z	sequence-order	run	d5fd429	cc66380454d40af8	exit 0, 36.5 s	holds
+2026-12-26T22:11:08Z	bench-instant-engine	run	d5fd429	18f1c50ad2530560	exit 0, 0.5 s	holds
+2026-12-26T22:11:22Z	sequence-order	sync	d5fd429	cc66380454d40af8	In the combined build, continue on the informational screen, risky actions and the reply up to Send all passed. The added path checks do not change the purchase guard.	holds
+2026-12-26T22:11:23Z	bench-instant-engine	sync	d5fd429	18f1c50ad2530560	The updated tests expect immediate paging and exercise refused actions on a changed window. They passed in the combined adapter. The previous mutation report still records two unchecked defensive output labels.	holds

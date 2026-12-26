@@ -48,9 +48,18 @@ extension Tests {
         func settle(_ ask: TaskLook.Settle, before: AXWalk? = nil, own: Bool = false) -> (walk: AXWalk, settled: TaskScreen.Settled, waited: Double) {
             walks = []
             sleeps = []
+            var lastProbe = -Double.infinity
             var out: (walk: AXWalk, settled: TaskScreen.Settled, waited: Double)?
             let s = Settle(ask: ask, before: before, own: own ? field : nil, now: { self.clock }, sleep: { self.sleeps.append($0); self.clock += $0; await Task.yield() },
-                           signs: { Settle.Signs(pid: 1, length: self.signs ? self.stage : 0) },
+                           signs: {
+                               // A stalled probe would otherwise spin on the main actor and block the test timeout.
+                               if self.clock <= lastProbe {
+                                   Tests.check(false, "screen probes must advance the clock")
+                                   self.clock = lastProbe + ask.maxMs
+                               }
+                               lastProbe = self.clock
+                               return Settle.Signs(pid: 1, length: self.signs ? self.stage : 0)
+                           },
                            noticed: { defer { self.askedAt = self.clock }; return self.told.contains { $0 > self.askedAt && $0 <= self.clock } },
                            walk: { _ in
                                let w = self.look()

@@ -11,6 +11,7 @@ extension Tests {
         whatRobinTypedIsNoChange()
         whatNeverStopsMovingEndsAtTheLimit()
         theSignsOfTheFrontApp()
+        aSlowWalkDoesNotDelayTheNextProbe()
     }
 
     /// A screen that shows `stages[i]` from its time on.
@@ -25,6 +26,8 @@ extension Tests {
         /// The signs show the stage.
         var signs = true
         private(set) var walks: [Double] = []
+        /// Every wait that was asked for.
+        private(set) var sleeps: [Double] = []
         private var askedAt = -1.0
         let field = AXUIElementCreateApplication(700_000)
 
@@ -44,8 +47,9 @@ extension Tests {
 
         func settle(_ ask: TaskLook.Settle, before: AXWalk? = nil, own: Bool = false) -> (walk: AXWalk, settled: TaskScreen.Settled, waited: Double) {
             walks = []
+            sleeps = []
             var out: (walk: AXWalk, settled: TaskScreen.Settled, waited: Double)?
-            let s = Settle(ask: ask, before: before, own: own ? field : nil, now: { self.clock }, sleep: { self.clock += $0; await Task.yield() },
+            let s = Settle(ask: ask, before: before, own: own ? field : nil, now: { self.clock }, sleep: { self.sleeps.append($0); self.clock += $0; await Task.yield() },
                            signs: { Settle.Signs(pid: 1, length: self.signs ? self.stage : 0) },
                            noticed: { defer { self.askedAt = self.clock }; return self.told.contains { $0 > self.askedAt && $0 <= self.clock } },
                            walk: { _ in
@@ -114,6 +118,21 @@ extension Tests {
         let s = SlowScreen((0..<200).map { (Double($0) * 50, ["Frame \($0)"]) })
         let r = s.settle(.init(base: s.look().hash(), stable: true, maxMs: 1500))
         check(r.settled == .cap && r.waited >= 1500 && r.waited < 1600, "it is answered with what is there: \(r.waited) ms")
+    }
+
+    /// C6: the screen changes once, a walk takes 24 or 110 ms. From the change to the answer: at most 40 ms and one walk.
+    static func aSlowWalkDoesNotDelayTheNextProbe() {
+        for change in [80.0, 300, 900] {
+            for walk in [24.0, 110] {
+                let s = SlowScreen([(0, ["Search"]), (change, ["Search", "Result"])])
+                s.costs = [walk]
+                let r = s.settle(.init(base: s.look().hash(), maxMs: 1000))
+                let delay = r.waited - change
+                check(r.settled == .changed && r.walk.rows.map(\.label) == ["Search", "Result"], "the change is the answer at \(change)/\(walk): \(r.walk.rows.map(\.label))")
+                check(delay <= 40 + walk, "answered \(delay) ms after the change at \(change) ms with a walk of \(walk) ms, walks at \(s.walks)")
+                check(s.sleeps.allSatisfy { $0 > 0 && $0 <= 40 }, "the probe waits for its turn and does not spin: \(s.sleeps.filter { $0 <= 0 || $0 > 40 })")
+            }
+        }
     }
 
     static func theSignsOfTheFrontApp() {

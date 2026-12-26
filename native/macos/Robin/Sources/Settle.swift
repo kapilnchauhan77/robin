@@ -38,6 +38,8 @@ struct Settle {
 
     /// An app that tells nothing and shows nothing in the signs is read in full at these times.
     private static let readAnyway = [150.0, 400, 800]
+    /// Milliseconds between two looks at the signs.
+    private static let probeEvery = 40.0
 
     func run() async -> (walk: AXWalk, settled: TaskScreen.Settled, waited: Double) {
         let start = now()
@@ -48,9 +50,13 @@ struct Settle {
         var w = await walk(!ask.stable && ask.base != nil)
         let same = unchanged(since: w)
         var full = Settle.readAnyway[...]
+        // The probe runs every 40 ms from the last probe. A slow walk has used that time already, so the next probe follows it at once.
+        var due = start + Settle.probeEvery
         while same(w) {
             guard waited < ask.maxMs else { return (w, .unchanged, waited) }
-            await sleep(min(40, ask.maxMs - waited))
+            let wait = min(due - now(), ask.maxMs - waited)
+            if wait > 0 { await sleep(wait) }
+            due = now() + Settle.probeEvery
             let s = await signs()
             var look = s != last || waited >= ask.maxMs
             last = s

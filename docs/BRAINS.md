@@ -98,7 +98,7 @@ Logs and audit hold no content. Errors are codes (`codex_down`, `codex_timeout`,
 
 ## Providers with a key or an address
 
-Claude and Codex sign in on their own and are not in this section. Every other model runs over HTTP from robind (`http.rs`, `http_model.rs`, table in `providers.rs`). All twelve rows are untested: nobody ran them with a real key, so `provider_state.tested` is `false` for all of them. The tests use a loopback fake and fake keys only.
+Claude and Codex sign in on their own and are not in this section. Every other model runs over HTTP from robind (`http.rs`, `http_model.rs`, table in `providers.rs`). All twelve rows, and OpenCode below, are untested: nobody ran them with a real key, so `provider_state.tested` is `false` for all of them. The tests use a loopback fake and fake keys only.
 
 | id | wire | base URL | key header | default model | pictures |
 | --- | --- | --- | --- | --- | --- |
@@ -135,9 +135,40 @@ The Keychain holds both. Service `Robin provider`, account `<id> <scheme://host:
 
 Codes are `<id>_<what>`: `no_key`, `bad_key`, `not_approved`, `no_credit`, `limit`, `busy`, `offline`, `moved`, `not_running`, `no_model`, `no_images`, `tls`, `too_large`, `model`. A request is retried only before any text came and only for `busy`, `limit` and `offline`: at most twice, after about 0.4 s and 1.2 s, within 6 s. `Retry-After` up to 3 s is waited for, a longer one is not. A request that has another model after it in the chain is retried once only, so the next model gets its turn sooner. A provider with its own address (`ollama`, `lmstudio`, `custom`, `custom-openai`) never falls back to another model without the user's click.
 
+### Effort and context, learned
+
+- `reasoning_effort` goes only on the OpenAI-style wire of `openai`, `gemini`, `groq` and `custom-openai`, and only when the caller or the setting `effort` asked for `low`, `medium` or `high`. Anthropic-style rows and Ollama have no such field in their body, and no other row is sent it.
+- A 400 or 422 whose text names `reasoning_effort` is asked again at once, in the same turn, and never counts as a retry. When it names the field as unknown or unsupported, the field is left out from then on. When it refuses the value, the next level is the lowest to try (`low`, `medium`, `high`, then none). What was learned is kept by provider, address and model, only for this run of robind, and holds ids and a level: no text. A new address or another model starts over.
+- A 400 that says the model cannot hold the request (`too_large` before any text) halves the context robind assumes for that model (16,000 to 8,000, and again at a later turn, down to 2,000 at the least), asks again once with the older turns left out, and remembers the number the same way. The context never goes up from a guess.
+- The context of a model is the table's number (`Row::context`), else 16,000. No row has a number from the provider's documents yet, so the table holds only Ollama's 16,384, which is what Ollama is asked for. A number goes into the table only when it comes from the provider's own document.
+
+### OpenCode (optional, untested)
+
+`opencode` is a provider the user can pick (`opencode/<model>` or `opencode/<company>/<model>`; the company is `opencode` when none is named). Nobody ran it with the real program. The code was written from the contract the parent read from opencode.ai (the CLI, permissions, build API and OpenAPI pages) and tested against a substitute server that is this repo's own test binary. It is in `opencode.rs` and not in `TABLE`, so nothing that walks the table asks it.
+
+When it runs:
+
+- Only inside a turn of a conversation whose model the user picked, after consent. Opening a conversation, a warm spare, `provider_models`, `provider_test`, setup, the state of Settings and a fallback never start it. No chain falls back to it, and a pick of it never falls back to another AI, with or without `model_fallback`.
+- Consent is a Keychain item of service `Robin provider`, account `opencode local:<company>`, value `none`. It is for one model company, and the app writes it as it writes the other items, then sends `provider_key_changed {provider:"opencode"}`. Any other value is no consent. It is read again at the start of each turn, so taking it back stops the next turn before any request.
+- The program is found without being run (`ROBIN_OPENCODE`, PATH, `~/.opencode/bin`, `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`) and only when no other user can change it (`safe_program`). It is never started with `--help` or `--version`.
+
+What contains it:
+
+- One `opencode serve --hostname 127.0.0.1 --port <port>` per robind, shared by its conversations, in its own process group, with stdin, stdout and stderr closed. Its folder is `$TMPDIR/robin-opencode-<random>`, mode 0700, with an empty working folder and its own `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME` and `TMPDIR`. Its environment is cleared and holds those, `PATH=/usr/bin:/bin`, `LANG` and `OPENCODE_PASSWORD`. It sees none of the user's files, configuration, credentials, plugins or MCP servers, and has no credentials of its own: only a model company that needs none can answer. Folders of an earlier robind that was killed are removed when one starts, when they are older than an hour.
+- The password is 32 random bytes in hex. It is in the child's environment and in an `Authorization: Basic` header (`opencode` is the user name) that only `Auth::Local` writes, and only to a loopback address written as an address. It is in no argument, file, log or error.
+- Before the password is sent, `lsof` must show that a process of the server's group listens on `127.0.0.1` on that port, and a request without the password must be answered 401. Otherwise the group is killed and the turn fails with `opencode_unverified`. A program that ends or never listens fails with `opencode_down` or `opencode_offline`.
+- Each session is created with `agent: "plan"`, `location.directory` the empty working folder, the model and company that were allowed, and `permissions` `[{"action":"*","resource":"*","effect":"deny"}]`. The session the server describes must show the same folder, the same deny rule and, when it names one, the same model. Otherwise the turn fails with `opencode_unverified` and no question is sent.
+- The question is sent with `prompt` (the system text only in the first one), then `wait`, then the messages are read. The answer is the last assistant message that is new in this turn and comes after this turn's own user message, is complete (`time.completed` set), has no `error`, and whose `finish` is `stop` or `end_turn` when it has one. Its `text` parts are the answer. `reasoning` parts are dropped. Any other kind of part (a tool, a file, a sub-task) fails the turn with `opencode_tool_refused`. A turn without such a message is `opencode_model`. The answer then goes through the same reader as the HTTP wires (`<think>` removed, DeepSeek markup unpacked) and the same parser as everything else. Nothing is parsed from a tool.
+- A turn whose caller went away is stopped with `interrupt` before the next question and by `Session::interrupt`. A conversation that failed is not used again. The server ends, with its whole process group, and its folder goes when the last conversation that used it is dropped. Pictures go as `data:` files only when `providers.opencode.images` is `on`, because how the real server takes them is not known.
+- A turn takes 120 s at most. Errors are `opencode_<what>` codes (`not_approved`, `not_running`, `no_model`, `no_images`, `unverified`, `down`, `offline`, `busy`, `limit`, `tool_refused`, `model`), and the log holds the code only.
+
+What the settings client sees: `providers` has an entry `{"id":"opencode","state":...,"has_key":false,"origin":null,"approved":...,"where":"internet","tested":false}`. `state` is `not_running` while no usable program is found, `not_approved` without the consent item, a code after a failed turn, else `ready`. `where` is `internet` because the model company is. The picker row is `opencode/<model>` in the group `OpenCode`, for drawing only unless `images` is `on`.
+
+Unproven until a live run: the field names of the session and message items that `opencode.rs` reads (`data.id`, `data.location.directory`, `data.permissions`, `data.model`, `time.completed`, `error`, `finish`, `content[].type`), that `plan` and the deny rule really stop every tool, that a server without any credentials answers a free model, that `lsof -g` sees the real server's listener, and that `--hostname 127.0.0.1` does not also open another address. A real server that words any of these differently is refused, not guessed.
+
 ### Not done yet
 
-No connection reuse (each turn pays a TCP and TLS handshake), no learned effort, no per-provider context sizes (16,000 tokens, Ollama 16,384), no OpenCode, and the settings state still reports two signed-in AIs.
+No connection reuse (each turn pays a TCP and TLS handshake), no context size from a provider's document (16,000 counts, Ollama 16,384), no learned effort for the Anthropic-style wires or for Ollama's `think`, learned effort and context are not saved over a restart, `provider_test` and `provider_models` refuse `opencode` (they would start it), and the settings state still reports two signed-in AIs in `ai`, with the providers in `providers`.
 
 ## Latency on this Mac (20 Dec 2026)
 

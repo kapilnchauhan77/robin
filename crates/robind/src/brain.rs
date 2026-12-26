@@ -11,6 +11,7 @@
 //! The Claude CLI must report `apiKeySource: "none"` (the subscription). Every API-key variable is removed from its env.
 use crate::codex::{self, Codex};
 use crate::http_model::{HttpBackend, ProviderHub};
+use crate::opencode::OpenCodeBackend;
 use crate::providers;
 use crate::settings::{safe_program, Ai};
 use crate::sign_in::RunEnv;
@@ -311,6 +312,10 @@ impl Ais {
                 self.add(Rc::new(HttpBackend::new(hub.clone(), row)));
                 moved |= there;
             }
+        }
+        // OpenCode has a backend from the start, and it starts nothing: its server runs only inside a turn the user asked for.
+        if !self.0.backends.borrow().contains_key(providers::OPENCODE.id) {
+            self.add(Rc::new(OpenCodeBackend::new(hub.clone())));
         }
         moved
     }

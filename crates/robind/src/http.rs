@@ -26,6 +26,19 @@ impl Secret {
     fn bytes(&self) -> &[u8] {
         &self.0
     }
+
+    /// 32 random bytes as 64 hex characters: the password of a server robind starts itself. None when the system has no
+    /// random bytes.
+    pub fn generate() -> Option<Secret> {
+        let mut raw = Wiped(vec![0u8; 32]);
+        getrandom::fill(&mut raw.0).ok()?;
+        Some(Secret(raw.0.iter().flat_map(|b| [b"0123456789abcdef"[usize::from(b >> 4)], b"0123456789abcdef"[usize::from(b & 15)]]).collect()))
+    }
+
+    /// The value for the environment of the one child that needs it. Not for logs, files or arguments.
+    pub fn for_child_env(&self) -> std::ffi::OsString {
+        std::os::unix::ffi::OsStringExt::from_vec(self.0.clone())
+    }
 }
 
 impl std::fmt::Debug for Secret {
@@ -46,6 +59,22 @@ fn wipe(v: &mut [u8]) {
         unsafe { std::ptr::write_volatile(b, 0) };
     }
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// `user:secret` in base64 (standard alphabet, padded), appended to `out`. The plain text lives only in a buffer that is
+/// wiped before this returns.
+fn basic(user: &str, secret: &Secret, out: &mut Vec<u8>) {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut plain = Wiped(Vec::with_capacity(user.len() + 1 + secret.bytes().len()));
+    plain.0.extend_from_slice(user.as_bytes());
+    plain.0.push(b':');
+    plain.0.extend_from_slice(secret.bytes());
+    for c in plain.0.chunks(3) {
+        let n = c.iter().enumerate().fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= c.len() { A[(n >> (18 - 6 * i) & 63) as usize] } else { b'=' });
+        }
+    }
 }
 
 /// The bytes of a request head that may hold a key: wiped when dropped.
@@ -188,6 +217,17 @@ pub enum Auth<'a> {
     XApiKey(&'a Secret),
     /// `Authorization: Bearer <key>`
     Bearer(&'a Secret),
+    /// `Authorization: Basic` for the user name [`LOCAL_USER`], for a server that robind started itself and that listens
+    /// on a loopback address of its own. Nothing else may carry it: not another host, not a name that resolves.
+    Local(&'a Secret),
+}
+
+/// The user name of a server that robind started (`opencode serve` takes it with `OPENCODE_PASSWORD`).
+pub const LOCAL_USER: &str = "opencode";
+
+/// A loopback address written as an address, not a name: nothing is looked up, so the password cannot go elsewhere.
+fn loopback_literal(o: &Origin) -> bool {
+    !o.tls && o.host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 pub struct Request<'a> {
@@ -287,6 +327,12 @@ fn write_request(origin: &Origin, req: &Request) -> Wiped {
         let (name, prefix, key) = match a {
             Auth::XApiKey(k) => ("x-api-key", "", k),
             Auth::Bearer(k) => ("Authorization", "Bearer ", k),
+            Auth::Local(k) => {
+                out.0.extend_from_slice(b"Authorization: Basic ");
+                basic(LOCAL_USER, k, &mut out.0);
+                out.0.extend_from_slice(b"\r\n");
+                continue;
+            }
         };
         out.0.extend_from_slice(format!("{name}: {prefix}").as_bytes());
         out.0.extend_from_slice(key.bytes());
@@ -316,7 +362,10 @@ impl Response {
 /// Makes the request and reads the head of the answer. Dropping what it returns closes the connection.
 pub async fn send(origin: &Origin, req: &Request<'_>, limits: &Limits) -> Result<Response, Fail> {
     // The last line of defence: whoever calls, a key does not leave over plain http.
-    if !origin.tls && !req.auth.is_empty() {
+    if req.auth.iter().any(|a| match a {
+        Auth::Local(_) => !loopback_literal(origin),
+        _ => !origin.tls,
+    }) {
         return Err(Fail::Refused);
     }
     let mut stream = connect(origin, limits).await?;
@@ -428,7 +477,15 @@ impl Body {
                 return Ok(None);
             }
             let mut chunk = vec![0u8; 16 << 10];
-            let n = tokio::time::timeout(self.limits.idle, self.stream.read(&mut chunk)).await.map_err(|_| Fail::Offline)?.map_err(|_| Fail::Offline)?;
+            let read = tokio::time::timeout(self.limits.idle, self.stream.read(&mut chunk)).await.map_err(|_| Fail::Offline)?;
+            let n = match read {
+                Ok(n) => n,
+                // A server that closes a secure connection without its close notice has ended a body that was framed by the
+                // close. Any other framing still says it was cut. What the end of the answer means is checked by its reader
+                // (the end mark of the stream).
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && matches!(self.mode, Mode::Eof) => 0,
+                Err(_) => return Err(Fail::Offline),
+            };
             if n == 0 {
                 if matches!(self.mode, Mode::Eof) {
                     self.done = true;
@@ -538,6 +595,8 @@ pub struct Sse {
     buf: Vec<u8>,
     event: String,
     data: Option<String>,
+    /// The last piece ended with a CR that already ended its line: a LF that opens the next piece belongs to it.
+    skip_lf: bool,
 }
 
 /// The longest line or event, so that a stream without line breaks does not grow without end.
@@ -545,6 +604,10 @@ const LINE_MAX: usize = 4 << 20;
 
 impl Sse {
     pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<SseEvent>, ()> {
+        let mut bytes = bytes;
+        if !bytes.is_empty() && std::mem::take(&mut self.skip_lf) && bytes[0] == b'\n' {
+            bytes = &bytes[1..];
+        }
         self.buf.extend_from_slice(bytes);
         let mut events = Vec::new();
         let mut start = 0;
@@ -552,8 +615,11 @@ impl Sse {
         while i < self.buf.len() {
             let (end, next) = match self.buf[i] {
                 b'\n' => (i, i + 1),
-                // A CR at the very end may be the first half of CR LF: it waits for the next piece.
-                b'\r' if i + 1 == self.buf.len() => break,
+                // A CR at the very end ends its line now. A LF at the start of the next piece is the other half of CR LF.
+                b'\r' if i + 1 == self.buf.len() => {
+                    self.skip_lf = true;
+                    (i, i + 1)
+                }
                 b'\r' if self.buf[i + 1] == b'\n' => (i, i + 2),
                 b'\r' => (i, i + 1),
                 _ => {
@@ -1025,6 +1091,41 @@ mod tests {
         assert!(text.ends_with("\r\n\r\n{\"x\":1}"));
         let o = origin("http://localhost:11434");
         assert!(String::from_utf8(write_request(&o, &get("/api/tags")).0.clone()).unwrap().starts_with("GET /api/tags HTTP/1.1\r\nHost: localhost:11434\r\n"));
+    }
+
+    #[test]
+    fn the_local_password_is_a_basic_header_for_every_length_of_secret() {
+        let o = origin("http://127.0.0.1:4096");
+        for (secret, want) in [("a", "b3BlbmNvZGU6YQ=="), ("ab", "b3BlbmNvZGU6YWI="), ("abc", "b3BlbmNvZGU6YWJj"), ("pass", "b3BlbmNvZGU6cGFzcw=="), ("xxxxxxxxxx", "b3BlbmNvZGU6eHh4eHh4eHh4eA==")] {
+            let key = Secret::new(secret).unwrap();
+            let req = Request { path: "/api/session", accept: "application/json", body: Some(b"{}"), headers: &[], auth: vec![Auth::Local(&key)] };
+            let text = String::from_utf8(write_request(&o, &req).0.clone()).unwrap();
+            assert!(text.contains(&format!("Authorization: Basic {want}\r\n")), "{secret}: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_local_password_goes_only_to_a_loopback_address_and_never_to_a_name_or_another_host() {
+        let fake = Fake::start(vec![ok("application/json", "{}")]);
+        let key = Secret::new("pw-1").unwrap();
+        let req = Request { path: "/", accept: "*/*", body: Some(b"{}"), headers: &[], auth: vec![Auth::Local(&key)] };
+        for refused in [format!("http://localhost:{}", fake.port), "http://192.168.1.2:4096".into(), "http://api.example.com".into(), format!("https://127.0.0.1:{}", fake.port)] {
+            assert_eq!(send(&origin(&refused), &req, &Limits::default()).await.err(), Some(Fail::Refused), "{refused}");
+        }
+        assert_eq!(fake.requests().len(), 0, "nothing was written to any of them");
+        let r = send(&origin(&fake.url()), &req, &Limits::default()).await.unwrap();
+        assert_eq!(r.status, 200);
+        assert!(fake.requests()[0].head.contains("Authorization: Basic "));
+    }
+
+    #[tokio::test]
+    async fn a_secure_body_that_ends_with_the_connection_is_whole_and_one_with_a_length_that_is_cut_is_not() {
+        let whole = Fake::start_tls(vec![Reply::Raw(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc".to_vec())]);
+        let mut r = send(&origin(&format!("https://localhost:{}", whole.port)), &get("/"), &Limits::default()).await.unwrap_or_else(|f| panic!("{f:?}"));
+        assert_eq!(r.body.all(100).await, Ok(b"abc".to_vec()));
+        let cut = Fake::start_tls(vec![Reply::Raw(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabc".to_vec())]);
+        let mut r = send(&origin(&format!("https://localhost:{}", cut.port)), &get("/"), &Limits::default()).await.unwrap_or_else(|f| panic!("{f:?}"));
+        assert_eq!(r.body.all(100).await.err(), Some(Fail::Offline));
     }
 
     #[tokio::test]

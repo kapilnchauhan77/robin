@@ -556,7 +556,7 @@ impl Brains {
 
     /// The app wrote or removed the Keychain item of a provider: what was read of it is dropped, and read again.
     fn provider_key_changed(&mut self, provider: &str) {
-        let Some(row) = providers::table(provider) else { return };
+        let Some(row) = providers::row_of(provider) else { return };
         self.provider_hub.forget(row.id);
         eprintln!("robind: provider {} item changed", row.id);
         self.read_providers(Some(row.id));

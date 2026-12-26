@@ -89,9 +89,20 @@ pub const TABLE: [Row; 12] = [
     row("custom-openai", "Custom address (OpenAI style)", Wire::OpenAi, None, KeyHeader::Bearer, "", Sees::ByName, 0),
 ];
 
+/// OpenCode, the one provider that is no HTTP wire of this table: a private `opencode serve` that `opencode.rs` starts only
+/// for a user who picked it (docs/BRAINS.md, "OpenCode"). It is not in [`TABLE`], so nothing that walks the table starts it
+/// or asks it. `wire` and `key` are not used. The model is `<providerID>/<model>` or just `<model>` (provider `opencode`).
+pub const OPENCODE: Row = Row { id: "opencode", name: "OpenCode", wire: Wire::Anthropic, base: None, key: KeyHeader::Never, model: "deepseek-v4.1-flash-free", sees: Sees::ByName, context: 0, tested: false };
+
 /// The row of a provider id. None for `codex`, `claude` and what is not a provider.
 pub fn table(id: &str) -> Option<&'static Row> {
     TABLE.iter().find(|r| r.id == id)
+}
+
+/// The row of a provider id, OpenCode included. For what only names a provider: the picker, a failure's card, the model's
+/// default. Anything that talks HTTP uses [`table`].
+pub fn row_of(id: &str) -> Option<&'static Row> {
+    table(id).or((id == OPENCODE.id).then_some(&OPENCODE))
 }
 
 /// Whether the model of `row` gets pictures. A text-only model is refused for tasks and answers.
@@ -101,11 +112,14 @@ pub fn sees_images(row: &Row, setting: Images, model: &str) -> bool {
         (Images::Off, _) => false,
         (Images::Auto, Sees::Yes) => true,
         (Images::Auto, Sees::No) => false,
-        (Images::Auto, Sees::ByName) => {
-            let m = model.to_lowercase();
-            ["-vl", "vl:", "vl-", "vision", "llava", "gemma3", "gemma4", "pixtral", "minicpm-v", "multimodal", "gpt-4o", "gpt-4.1", "gpt-5", "gemini", "claude"].iter().any(|k| m.contains(k))
-        }
+        (Images::Auto, Sees::ByName) => name_sees_images(model),
     }
+}
+
+/// A model whose name says it sees pictures.
+pub fn name_sees_images(model: &str) -> bool {
+    let m = model.to_lowercase();
+    ["-vl", "vl:", "vl-", "vision", "llava", "gemma3", "gemma4", "pixtral", "minicpm-v", "multimodal", "gpt-4o", "gpt-4.1", "gpt-5", "gemini", "claude"].iter().any(|k| m.contains(k))
 }
 
 /// What robind knows of the two signed-in AIs.
@@ -261,7 +275,8 @@ fn steps(role: Role, tier: Tier, s: &Settings, ready: &States) -> Vec<Step> {
             None => step(provider, model, s),
         }];
         // Only to an AI the user signed in to, and never from an address or a Mac of the user's own.
-        if s.model_fallback.value && !OWN_ADDRESS.contains(&provider) {
+        // OpenCode is no fallback of anything and nothing falls back from it: the user picked it alone.
+        if s.model_fallback.value && !OWN_ADDRESS.contains(&provider) && provider != OPENCODE.id {
             let mut others = automatic(role, s, ready);
             others.extend([Ai::Codex, Ai::Claude].into_iter().filter(|a| !others.contains(a)).collect::<Vec<_>>());
             v.extend(others.into_iter().filter(|a| Some(*a) != ai).map(usual));
@@ -316,7 +331,8 @@ fn provider_row(row: &Row, state: Option<&ProviderState>, model: &str, s: &Setti
         group: row.name.into(),
         ready: why.is_none(),
         why: why.map(Why::Provider),
-        roles: if sees_images(row, images, model) { ALL.into() } else { vec![Role::Drawing] },
+        // OpenCode's pictures are an assumption of the contract it was written from: only when the user says `on`.
+        roles: if (row.id == OPENCODE.id && images == Images::On) || (row.id != OPENCODE.id && sees_images(row, images, model)) { ALL.into() } else { vec![Role::Drawing] },
     }
 }
 
@@ -355,7 +371,7 @@ pub fn choices(s: &Settings, ready: &States, providers: &[ProviderState]) -> Vec
     ];
     // The models of the providers the user set up, and any other that a role picks.
     let state = |id: &str| providers.iter().find(|p| p.id == id);
-    for r in &TABLE {
+    for r in TABLE.iter().chain([&OPENCODE]) {
         let model = s.providers.value.get(r.id).and_then(|p| p.model.clone()).unwrap_or_else(|| r.model.to_string());
         let set_up = state(r.id).is_some_and(|p| p.approved);
         if set_up && !model.is_empty() {
@@ -367,7 +383,7 @@ pub fn choices(s: &Settings, ready: &States, providers: &[ProviderState]) -> Vec
         let Some(picked) = pick(role, s).value.as_deref() else { continue };
         let Some((provider, model)) = split_model(picked) else { continue };
         let found = v.iter().position(|c| c.value.as_deref() == Some(picked));
-        match (found, ai_of(provider), table(provider)) {
+        match (found, ai_of(provider), row_of(provider)) {
             (Some(i), ..) if !v[i].roles.contains(&role) => v[i].roles.push(role),
             (Some(_), ..) => {}
             (None, Some(ai), _) => v.push(row(ai, model, model, "", &[role])),
@@ -494,7 +510,7 @@ pub fn trouble(code: &str, ready: &States) -> Option<Trouble> {
         return fixed(look::ERR_NO_PROVIDER, ProviderCode::NoModel, Offer::PickModel);
     }
     let (name, what) = code.split_once('_')?;
-    if let Some(row) = table(name) {
+    if let Some(row) = row_of(name) {
         return of_provider(row, what, ready);
     }
     let (ai, other) = match ai_of(name)? {
@@ -526,7 +542,10 @@ fn of_provider(row: &Row, what: &str, ready: &States) -> Option<Trouble> {
         "no_credit" => (ProviderCode::NoCredit, format!("Your {n} account has no credit left."), instead),
         "offline" => (ProviderCode::Offline, format!("I can\u{2019}t reach {n}."), Offer::TryAgain),
         "moved" => (ProviderCode::Offline, format!("{n} answered from another address. Robin does not follow that."), Offer::TryAgain),
-        "not_running" => (ProviderCode::NotRunning, format!("{n} isn\u{2019}t running."), Offer::TryAgain),
+        "not_running" | "down" => (ProviderCode::NotRunning, format!("{n} isn\u{2019}t running."), Offer::TryAgain),
+        // OpenCode only: its private server could not be shown to be isolated and Robin's own, or it asked for a tool.
+        "unverified" => (ProviderCode::NotRunning, format!("Robin could not start {n} in a way that keeps it contained, so it was not used."), Offer::TryAgain),
+        "tool_refused" => (ProviderCode::NoModel, format!("{n} asked to use a tool. Robin does not allow that."), Offer::PickModel),
         "tls" => (ProviderCode::Tls, format!("Couldn\u{2019}t make a secure connection to {n}."), Offer::TryAgain),
         "no_model" => (ProviderCode::NoModel, format!("{n} doesn\u{2019}t know that model."), Offer::PickModel),
         "no_images" => (ProviderCode::NoImages, "This model can\u{2019}t see pictures.".into(), Offer::PickModel),
@@ -546,7 +565,8 @@ pub fn code_of(kind: &str) -> Option<ProviderCode> {
         "limit" => ProviderCode::Limit,
         "busy" => ProviderCode::Overloaded,
         "offline" | "moved" => ProviderCode::Offline,
-        "not_running" => ProviderCode::NotRunning,
+        // OpenCode: its program is not there, did not start, or could not be shown to be isolated and ours.
+        "not_running" | "down" | "unverified" => ProviderCode::NotRunning,
         "no_model" => ProviderCode::NoModel,
         "no_images" => ProviderCode::NoImages,
         "tls" => ProviderCode::Tls,
@@ -827,5 +847,54 @@ mod tests {
         assert!(!sees_images(r("anthropic"), Images::Off, "claude-haiku-5-5"));
         assert!(sees_images(r("ollama"), Images::Auto, "qwen3-vl:8b"));
         assert!(!sees_images(r("ollama"), Images::Auto, "llama3.3"));
+    }
+
+    #[test]
+    fn opencode_is_nobodys_fallback_and_nothing_falls_back_from_it() {
+        let on = read(json!({"model_hands": "opencode/m", "model_answers": "opencode/acme/m", "model_drawing": "claude/haiku", "model_fallback": true}), &[]);
+        assert_eq!(names(chain(Role::Hands, &on, &READY)), "opencode/m", "the pick stays alone");
+        assert_eq!(names(chain(Role::Answers, &on, &READY)), "opencode/acme/m");
+        // A pick of Claude that may fall back goes to Codex and never to OpenCode. Automatic never names it.
+        assert_eq!(names(chain(Role::Drawing, &on, &READY)), "claude/haiku codex/gpt-6.1-terra");
+        for chains in [all(&read(json!({"model_fallback": true}), &[]), &READY), all(&read(json!({"brain": "claude"}), &[]), &READY)] {
+            assert!(chains.iter().all(|c| !c.contains("opencode")), "{chains:?}");
+        }
+    }
+
+    #[test]
+    fn the_row_of_opencode_is_untested_for_drawing_only_and_ready_only_when_it_may_run() {
+        let state = |s: ProviderStatus, approved: bool| ProviderState { id: "opencode".into(), state: s, has_key: false, origin: None, approved, place: Some(crate::settings::Where::Internet), tested: false };
+        let row = |s: &Settings, p: &[ProviderState]| choices(s, &READY, p).into_iter().find(|c| c.group == "OpenCode");
+        let plain = read(json!({}), &[]);
+        assert!(row(&plain, &[]).is_none(), "nothing before the user allowed it");
+        assert!(row(&plain, &[state(ProviderStatus::Not(ProviderCode::NotApproved), false)]).is_none());
+        let ready = row(&plain, &[state(ProviderStatus::Ready, true)]).unwrap();
+        assert_eq!((ready.value.as_deref(), ready.ready, ready.roles.clone()), (Some("opencode/deepseek-v4.1-flash-free"), true, vec![Role::Drawing]));
+        assert!(ready.note.contains("Not tested"), "{}", ready.note);
+        let missing = row(&plain, &[state(ProviderStatus::Not(ProviderCode::NotRunning), true)]).unwrap();
+        assert_eq!((missing.ready, missing.why), (false, Some(Why::Provider(ProviderCode::NotRunning))));
+        // Pictures only on the user's word, and the model the user named.
+        let on = read(json!({"providers": {"opencode": {"model": "acme/m", "images": "on"}}}), &[]);
+        let c = row(&on, &[state(ProviderStatus::Ready, true)]).unwrap();
+        assert_eq!((c.value.as_deref(), c.roles.len()), (Some("opencode/acme/m"), 3));
+        let gemini_name = read(json!({"providers": {"opencode": {"model": "gemini-x"}}}), &[]);
+        assert_eq!(row(&gemini_name, &[state(ProviderStatus::Ready, true)]).unwrap().roles, [Role::Drawing], "a name that says it sees is not enough for this one");
+    }
+
+    #[test]
+    fn a_failure_of_opencode_says_what_the_user_can_do() {
+        for (code, say_has, offer) in [
+            ("opencode_not_running", "isn\u{2019}t running", Offer::TryAgain),
+            ("opencode_down", "isn\u{2019}t running", Offer::TryAgain),
+            ("opencode_unverified", "contained", Offer::TryAgain),
+            ("opencode_tool_refused", "tool", Offer::PickModel),
+            ("opencode_no_model", "know that model", Offer::PickModel),
+        ] {
+            let t = trouble(code, &READY).unwrap_or_else(|| panic!("{code}"));
+            assert!(t.say.contains(say_has) && t.say.contains("OpenCode"), "{code}: {}", t.say);
+            assert_eq!(t.offer, offer, "{code}");
+        }
+        // Consent is mended in Settings: no button here.
+        assert!(trouble("opencode_not_approved", &READY).is_none());
     }
 }

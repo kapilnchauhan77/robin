@@ -479,6 +479,53 @@ fn a_notification_is_also_forgotten_when_the_list_has_an_everyday_name_of_its_ap
 }
 
 #[test]
+fn an_everyday_name_on_the_ignore_list_still_counts_after_another_line_changed() {
+    let dir = temp_dir();
+    std::fs::write(dir.join("settings.json"), "{\"notification_summaries\": true}").unwrap();
+    std::fs::create_dir_all(dir.join("Robin")).unwrap();
+    std::fs::write(dir.join("Robin/rules.md"), "## Ignore apps\n- the Mail app\n").unwrap();
+    let child = robind(&dir).spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    let ask = |s: &mut UnixStream, u: i64| {
+        send(s, transcript(u, "Robin, what did I miss?", true, Some(now_ms() - 50.0)));
+        card(s, 20_000).expect("an answer").0
+    };
+    // The answer shows that the rules of the start are in use.
+    assert_eq!(ask(&mut s, 1), "Nothing needs you. No notifications since Robin started.");
+    std::fs::write(d.dir.join("Robin/rules.md"), "## Ignore apps\n- the Mail app\n\n## Never\n- pay\n").unwrap();
+    // The rules are read within 2 s, and the banner is the first to wake the daemon after that.
+    std::thread::sleep(Duration::from_secs(3));
+    send(&mut s, serde_json::json!({"type":"notification","app":"Mail","title":"Dana","body":"The slides, please.","t":now_ms()}));
+    assert_eq!(ask(&mut s, 2), "Nothing needs you. No notifications since Robin started.");
+}
+
+#[test]
+fn a_notification_is_also_forgotten_while_the_rules_cannot_be_read() {
+    let dir = temp_dir();
+    std::fs::write(dir.join("settings.json"), "{\"notification_summaries\": true}").unwrap();
+    let child = robind(&dir).spawn().unwrap();
+    let d = Daemon { child, dir };
+    let mut s = connect(&d.dir.join("r.sock"));
+    let ask = |s: &mut UnixStream, u: i64| {
+        send(s, transcript(u, "Robin, what did I miss?", true, Some(now_ms() - 50.0)));
+        // Not the card about the file, which comes by itself.
+        std::iter::from_fn(|| card(s, 20_000)).map(|c| c.0).find(|t| !t.contains("Until you fix it")).expect("an answer")
+    };
+    send(&mut s, serde_json::json!({"type":"notification","app":"Signal","title":"Dana","body":"See you at 8.","t":now_ms()}));
+    assert!(ask(&mut s, 1).ends_with("\nSignal: Dana"));
+    // A folder in the file's place: a read error, also for root.
+    let rules = d.dir.join("Robin/rules.md");
+    std::fs::create_dir_all(&rules).unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(ask(&mut s, 2), "I can\u{2019}t read rules.md, so I skip notifications and can\u{2019}t tell.");
+    std::fs::remove_dir(&rules).unwrap();
+    std::fs::write(&rules, "## Never\n- pay\n").unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(ask(&mut s, 3), "Nothing needs you. No notifications since Robin started.");
+}
+
+#[test]
 fn turning_spoken_answers_off_stops_the_one_being_said() {
     let dir = temp_dir();
     let child = robind(&dir).env("FAKE_SAY", "A shopping list.").spawn().unwrap();

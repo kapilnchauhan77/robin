@@ -118,6 +118,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
             guard let self else { return }
             self.front.report()
             self.model.connected()
+            self.model.language.connected()
             self.voice.newDaemon()
             // Nor does it know of the old one's task, question or drawing.
             let wasBusy = self.presence.isBusy
@@ -169,6 +170,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
             }
         }
         ears.onHeard = { [weak self] s in MainActor.assumeIsolated { self?.model.heard(s) } }
+        // The voice language: the recogniser follows the setting, robind is told what really listens, and the answers are said
+        // with a voice of their language.
+        let language = model.language
+        ears.tongues = language.tongues
+        language.listener = ears
+        language.send = { [weak self] in self?.daemon.send($0) }
+        ears.onLanguage = { [weak self] locale, why in MainActor.assumeIsolated { self?.model.language.recogniser(running: locale, why: why) } }
         if !flags.testRun && UserDefaults.standard.bool(forKey: AppController.pausedKey) { model.setPaused(true) }
         ears.start()
         openAtLaunch()
@@ -248,7 +256,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         // "Try it" opens the fixed hello with the same checks as a draft of robind, and never tells robind about it.
         model.tryDot = { [weak self] ref, text in await self?.dot.tryOpen(text, ref: ref) ?? .refused }
         model.mailAccounts = { Skills.run("mail.accounts", [:], ActStop(), $0) }
-        model.readVoices = { VoiceOption.installed() }
+        model.readVoices = { [language = model.language] in VoiceOption.installed(language: language.spokenLanguage) }
         model.readBestVoice = { Voice.voice(nil)?.name ?? "" }
         model.readApps = { InstalledApps.all() }
         model.announce = { text in
@@ -275,6 +283,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         ink.keepDrawings = model.isOn(.keepDrawings)
         applySettingsKeys()
         voice.chosen = if case .text(let id) = model.value(.voice) { id } else { nil }
+        model.language.setting(model.text(.voiceLanguage), daemonKnows: model.daemonKnowsLanguages)
+        model.refreshVoices()
         // Not in the test modes, where the screen is not real.
         if model.isOn(.notificationSummaries) && flags.audioFile == nil && flags.screenImage == nil { notifications.start() } else { notifications.stop() }
     }
@@ -375,7 +385,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
                         options: m["options"] as? [String] ?? [], input: m["input"] as? Bool ?? false)
         case "speak":
             guard let id = m["id"] as? String, let t = m["text"] as? String else { return }
-            voice.speak(id: id, text: t)
+            voice.speak(id: id, text: t, lang: m["lang"] as? String)
         case "speak_stop":
             voice.stop()
         case "clear_ink":

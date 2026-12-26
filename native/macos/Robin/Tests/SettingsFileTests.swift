@@ -410,8 +410,12 @@ extension Tests {
     }
 
     static func voices() {
-        guard let v = AVSpeechSynthesisVoice.speechVoices().first(where: { $0.identifier != Voice.voice(nil)?.identifier }) else { return check(false, "macOS has two voices") }
+        guard let v = AVSpeechSynthesisVoice.speechVoices().first(where: { $0.language.hasPrefix("en") && $0.identifier != Voice.voice(nil)?.identifier }) else { return check(false, "macOS has two English voices") }
         check(Voice.voice(v.identifier)?.identifier == v.identifier, "the voice that was picked")
+        // A fixed English sentence never takes a voice of another language, whichever was picked.
+        if let other = AVSpeechSynthesisVoice.speechVoices().first(where: { !$0.language.hasPrefix("en") }) {
+            check(Voice.voice(other.identifier)?.language.hasPrefix("en") == true, "an English sentence keeps an English voice")
+        }
         check(Voice.voice("com.example.gone")?.identifier == Voice.voice(nil)?.identifier, "one that is gone gives way to the best one")
     }
 

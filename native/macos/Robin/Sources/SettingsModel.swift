@@ -264,8 +264,10 @@ struct VoiceOption: Equatable, Sendable {
         }
     }
 
-    static func installed() -> [VoiceOption] {
-        AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix("en") }
+    /// The voices of the language that is spoken: `en` unless a language is set. A voice in another language would not say
+    /// the answers.
+    static func installed(language: String = "en") -> [VoiceOption] {
+        AVSpeechSynthesisVoice.speechVoices().filter { Tongues.base($0.language) == Tongues.base(language) }
             .sorted { ($0.quality.rawValue, $1.name) > ($1.quality.rawValue, $0.name) }
             .map { VoiceOption(id: $0.identifier, name: name($0.name, $0.quality)) }
     }
@@ -540,6 +542,7 @@ extension AIState {
 
 enum SettingKey: String, CaseIterable, Sendable {
     case brain, voice
+    case voiceLanguage = "voice_language"
     case speakAnswers = "speak_answers", ambientHelp = "ambient_help"
     case notificationSummaries = "notification_summaries", rememberPeople = "remember_people"
     case modelHands = "model_hands", modelAnswers = "model_answers", modelDrawing = "model_drawing"
@@ -553,6 +556,7 @@ enum SettingKey: String, CaseIterable, Sendable {
         switch self {
         case .brain: .brain
         case .voice: .voice
+        case .voiceLanguage: .voiceLanguage
         case .speakAnswers: .speak
         case .ambientHelp: .ambient
         case .notificationSummaries: .summaries
@@ -582,7 +586,7 @@ enum SettingKey: String, CaseIterable, Sendable {
 
 /// The rows that can say how a save went.
 enum RowID: String, CaseIterable, Sendable {
-    case brain, speak, voice, ambient, summaries, people, quiet, apps, rules, me, login, claudeCode, codexAlerts, activity
+    case brain, speak, voice, voiceLanguage, ambient, summaries, people, quiet, apps, rules, me, login, claudeCode, codexAlerts, activity
     case modelHands, modelAnswers, modelDrawing, modelFallback, effort, claudePath, codexPath, providers
     case speechPause, maxSteps, takeOver, instantCommands, screenshots, screenshotWidth, pointerSpeed, keepDrawings, shortcut, talkKey, dot
     case appNotes
@@ -837,11 +841,21 @@ final class SettingsModel: ObservableObject {
     private var headlineDue = false
     private var lastHeadline: Headline?
 
+    /// The voice language: its row, its download and the messages to robind (VoiceLanguage.swift).
+    let language = VoiceLanguageController(tongues: Tongues.shared(), models: AppleSpeechModels(),
+                                           systemLanguage: Locale.current.language.languageCode?.identifier)
+    private var followingLanguage: AnyCancellable?
+
     init(files: RobinFiles?) {
         self.files = files
         watching = objectWillChange.sink { [weak self] in self?.headlineMayChange() }
+        followingLanguage = language.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
+        language.write = { [weak self] v in self?.set(.voiceLanguage, v.map { .text($0) } ?? .null) }
         clockTick()
     }
+
+    /// robind has the key `voice_language`, so it has the word tables. An older robind does not: it only knows English.
+    var daemonKnowsLanguages: Bool { state?.settings.newer[.voiceLanguage] != nil }
 
     // MARK: headline
 
@@ -925,6 +939,15 @@ final class SettingsModel: ObservableObject {
         let l = readLogin()
         if l != login { login = l }
         if !visible { Task { _ = await request("settings_reload") } }
+    }
+
+    /// The list of voices again: the language that is spoken changed.
+    func refreshVoices() {
+        guard let v = readVoices else { return }
+        Task {
+            let all = await run(on: lookups, v)
+            if all != voices { voices = all }
+        }
     }
 
     /// What takes longer to ask: when the window opens and when the user comes back from System Settings.
@@ -1250,10 +1273,15 @@ final class SettingsModel: ObservableObject {
         guard pending[k] == nil, let state, state.problem(k) != nil else { return nil }
         // A model that can't be used is not set: the next row of docs/BRAINS.md decides.
         if k == .modelHands || k == .modelAnswers || k == .modelDrawing { return "settings.json has a model here that Robin can’t use, so it ignores it." }
+        let fallback: String = switch k {
+        case .voiceLanguage: "English"
+        case .voice: "the best installed voice"
+        default: "the standard value"
+        }
         let used = switch state.value(k) {
         case .bool(let on): on ? "On" : "Off"
-        case .text(let t): AIName(rawValue: t)?.title ?? (k == .voice ? "the best installed voice" : "the standard value")
-        case .null: k == .voice ? "the best installed voice" : "the standard value"
+        case .text(let t): AIName(rawValue: t)?.title ?? fallback
+        case .null: fallback
         case .number, .list, .object: "the standard value"
         }
         return "settings.json has a value here that Robin can’t use, so it uses \(used)."
@@ -2182,7 +2210,7 @@ extension SettingKey {
     var standard: SettingValue {
         switch self {
         case .brain: .text("codex")
-        case .voice: .null
+        case .voice, .voiceLanguage: .null
         case .speakAnswers, .rememberPeople: .bool(true)
         case .ambientHelp, .notificationSummaries: .bool(false)
         case .modelHands, .modelAnswers, .modelDrawing, .claudePath, .codexPath, .dotAddress, .dotFrom, .dotConfirmed: .null

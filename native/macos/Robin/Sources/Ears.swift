@@ -227,6 +227,20 @@ final class Ears: @unchecked Sendable {
     /// Tells the recogniser to finalise what it has. A test puts its own here. nil: no recogniser.
     var forceFinal: (@Sendable () async -> Void)?
     private var transcriber: DictationTranscriber?
+    /// The words of the languages Robin offers, for the vocabulary of a recogniser in one of them.
+    var tongues = Tongues()
+    /// What the recogniser listens in has changed (main queue): the locale that runs, empty while none does, and why the
+    /// language that is wanted is not the one that runs. The settings window and `speech` follow it.
+    var onLanguage: ((String, RecogniserPlan.Why?) -> Void)?
+    /// The language the settings ask for. nil: English for the region, as always. Under the lock.
+    private var wantedLocale: String?
+    /// What `wantedLocale` was when the last recogniser was chosen. Another one is a change to follow. Under the lock.
+    private var wantedAtStart: String??
+    /// The locale of the recogniser that runs, and the last one that did. Empty: none. Under the lock.
+    private var runningLocale = ""
+    private var lastRunning: String?
+    /// The first recogniser is up: a change of language restarts it. Under the lock.
+    private var up = false
     private var inputCont: AsyncStream<AnalyzerInput>.Continuation?
     private var reader: Task<Void, Never>?
     private var format: AVAudioFormat?
@@ -420,6 +434,7 @@ final class Ears: @unchecked Sendable {
             pause = min(pause * 2, 60)
         }
         waitOver()
+        followLanguage()
         if audioFile != nil {
             onStatus?("Listening (test audio)")
             await feeding?.value
@@ -448,18 +463,47 @@ final class Ears: @unchecked Sendable {
         return supported.first { $0.identifier(.bcp47) == want.identifier(.bcp47) } ?? us
     }
 
-    /// Checks the speech model (downloads it if needed), then builds analyzer + reader and keeps them on self.
-    private func prepareAnalyzer() async -> Bool {
-        let loc = await speechLocale()
-        if await prepareAnalyzer(loc) { return true }
-        // The region's model could not be had (offline, download failed): en-US, as before.
-        let us = Locale(identifier: "en-US")
-        guard loc.identifier(.bcp47) != us.identifier(.bcp47) else { return false }
-        log("falling back to en-US")
-        return await prepareAnalyzer(us)
+    /// Is the model of this locale on this Mac? Nothing is fetched.
+    private func isInstalledNow(_ loc: String) async -> Bool {
+        isInstalled(Locale(identifier: loc), Set(await DictationTranscriber.installedLocales))
     }
 
-    private func prepareAnalyzer(_ loc: Locale) async -> Bool {
+    /// Picks the recogniser: the language that is set when its model is here, else the one that listened until now, said
+    /// aloud (`onLanguage`) and never silently. English for the region, then en-US, when English is set. Builds analyzer and
+    /// reader and keeps them on self.
+    private func prepareAnalyzer() async -> Bool {
+        let (wanted, previous) = lock.withLock { () -> (String?, String?) in wantedAtStart = .some(wantedLocale); return (wantedLocale, lastRunning) }
+        let region = (await speechLocale()).identifier(.bcp47)
+        let steps = RecogniserPlan.steps(wanted: wanted, region: region, previous: previous)
+        let out = await RecogniserPlan.run(steps, wanted: wanted, installed: { await self.isInstalledNow($0) },
+                                           start: { await self.prepareAnalyzer(Locale(identifier: $0), mayDownload: $1) })
+        guard let running = out.running else { return false }
+        lock.withLock { lastRunning = running; up = true }
+        if out.why != nil { log("speech language \(wanted ?? "-") did not start: \(out.why == .notInstalled ? "not installed" : "start")") }
+        DispatchQueue.main.async { self.onLanguage?(running, out.why) }
+        return true
+    }
+
+    /// The language was changed while a recogniser was loading, or before the first one was up: another restart.
+    private func followLanguage() {
+        let again = lock.withLock { up && wantedAtStart != .some(wantedLocale) }
+        if again { scheduleAnalyzerRestart(urgent: true) }
+    }
+
+    /// The language to listen in (docs/PROTOCOL.md, "Voice language"). nil: English for the region. The recogniser starts again
+    /// with the model that is there: nothing is downloaded.
+    func listenIn(_ locale: String?) {
+        let restart = lock.withLock { () -> Bool in
+            let same = wantedLocale == locale
+            wantedLocale = locale
+            // The same language asked for again restarts when it is not what runs: its model was not there, and now it is.
+            let runs = locale.map { Tongues.canonical($0) == Tongues.canonical(runningLocale) } ?? Tongues.isEnglish(runningLocale)
+            return up && !(same && runs)
+        }
+        if restart { scheduleAnalyzerRestart(urgent: true) }
+    }
+
+    private func prepareAnalyzer(_ loc: Locale, mayDownload: Bool) async -> Bool {
         log("speech locale \(loc.identifier(.bcp47))")
         // DictationTranscriber, not SpeechTranscriber: only it honours AnalysisContext.contextualStrings
         // (measured: "Excalidraw" heard as "Excalidra"/"Excalibur" by SpeechTranscriber with or without context).
@@ -470,6 +514,8 @@ final class Ears: @unchecked Sendable {
         do {
             if let req = try await AssetInventory.assetInstallationRequest(supporting: [tr]) {
                 log("speech model download needed (installed=\(isInstalled(loc, Set(installed))))")
+                // Only English may fetch a model by itself. Another language comes with the Download button.
+                guard mayDownload else { log("speech model of \(loc.identifier(.bcp47)) is not installed, not downloaded"); return false }
                 let s = "Downloading speech model\u{2026}"
                 if audioFile == nil { wait(for: s) } else { status(s) }
                 try await req.downloadAndInstall()
@@ -488,6 +534,8 @@ final class Ears: @unchecked Sendable {
             format = fmt
             // The tap converter depends on the format: `openAudio` builds it again.
             if !same { converter = nil }
+            // The recogniser that runs is this one from here on: results of an older one in another language are dropped.
+            runningLocale = loc.identifier(.bcp47)
             return keepAudio(goOn: same && held != nil)
         }
         openAudio(fmt)
@@ -496,7 +544,7 @@ final class Ears: @unchecked Sendable {
         let an = SpeechAnalyzer(modules: [tr], options: .init(priority: .high, modelRetention: .processLifetime))
         // Load the model now, so the first command after launch is not slow.
         do { try await an.prepareToAnalyze(in: fmt) } catch { log("prepare failed: \(error.localizedDescription)") }
-        do { try await an.setContext(Vocabulary.context()) }
+        do { try await an.setContext(Vocabulary.context(language: tongues.offered(locale: loc.identifier(.bcp47)))) }
         catch { log("vocabulary context failed: \(error.localizedDescription)") }
         // The end of this range is the audio the analyzer has taken, also in silence, when no results come.
         await an.setVolatileRangeChangedHandler { [weak self] range, _, _ in self?.took(range.end.seconds, by: kept) }
@@ -504,13 +552,15 @@ final class Ears: @unchecked Sendable {
         do { try await an.start(inputSequence: stream) }
         catch {
             log("analyzer start failed: \(error.localizedDescription)"); status("Speech model unavailable")
+            lock.withLock { runningLocale = "" }
             return false
         }
 
         let live = audioFile == nil
         let task = Task { [self] in
             var failed = false
-            do { for try await r in tr.results { handle(String(r.text.characters), final: r.isFinal, parts: Ears.parts(r)) } }
+            let spoken = loc.identifier(.bcp47)
+            do { for try await r in tr.results { handle(String(r.text.characters), final: r.isFinal, parts: Ears.parts(r), from: spoken) } }
             catch { failed = true; log("results error: \(error.localizedDescription)") }
             if live && !Task.isCancelled {
                 if !failed { log("results stream ended unexpectedly") }
@@ -670,22 +720,26 @@ final class Ears: @unchecked Sendable {
     }
 
     /// Restart after 1 s, but never more than once per 10 s.
-    private func scheduleAnalyzerRestart() {
+    /// `urgent`: a change of language, which does not wait for the pause that keeps a failing recogniser from restarting in a loop.
+    private func scheduleAnalyzerRestart(urgent: Bool = false) {
         let sinceLast: Double? = lock.withLock {
             if restartScheduled { return nil }
             restartScheduled = true
             return Date().timeIntervalSince(lastRestart)
         }
         guard let sinceLast else { return }
-        let delay = max(1.0, 10.0 - sinceLast)
+        let delay = urgent ? 0.05 : max(1.0, 10.0 - sinceLast)
         Task { [self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1e9))
             let old = lock.withLock { () -> (AsyncStream<AnalyzerInput>.Continuation?, Task<Void, Never>?, SpeechAnalyzer?) in
                 let o = (inputCont, reader, analyzer)
                 lastRestart = Date(); flowing = false
                 inputCont = nil; reader = nil; analyzer = nil; transcriber = nil
+                runningLocale = ""
                 return o
             }
+            // robind learns that nothing listens, so a card that came up before does not take a yes of the next recogniser.
+            DispatchQueue.main.async { self.onLanguage?("", nil) }
             old.0?.finish(); old.1?.cancel()
             await old.2?.cancelAndFinishNow()
             log("restarting analyzer")
@@ -693,6 +747,7 @@ final class Ears: @unchecked Sendable {
                 lock.withLock { restartScheduled = false }
                 waitOver()
                 listening()
+                followLanguage()
             } else {
                 wait(for: "Speech model unavailable, retrying")
                 lock.withLock { restartScheduled = false }
@@ -785,11 +840,14 @@ final class Ears: @unchecked Sendable {
         keptUtterance = utterance
     }
 
-    func handle(_ text: String, final: Bool, parts: [Part] = []) {
+    /// `from`: the locale of the recogniser that made the result. What an older recogniser in another language still says
+    /// after a new one has started is dropped: it would be sent under the new language.
+    func handle(_ text: String, final: Bool, parts: [Part] = [], from locale: String? = nil) {
         let heard = nowMs()
         var t = text.trimmingCharacters(in: .whitespacesAndNewlines), words = parts
         let quiet = tracker.speechEndMs
         lock.lock(); defer { lock.unlock() }
+        if let locale, staleLanguage(locale) { return }
         if paused || heard < dropUntil { return }
         let end = utterance == keptUtterance ? nil : quiet
         if !t.isEmpty { results += 1 }
@@ -824,6 +882,24 @@ final class Ears: @unchecked Sendable {
         }
     }
 
+    /// A result of a recogniser in another language than the one that runs. While none runs, only English results pass, as
+    /// before. Under the lock.
+    private func staleLanguage(_ locale: String) -> Bool {
+        runningLocale.isEmpty ? !Tongues.isEnglish(locale) : Tongues.base(locale) != Tongues.base(runningLocale)
+    }
+
+    /// The language the recogniser runs in, in every transcript that is not English (`lang`, docs/PROTOCOL.md). English
+    /// carries none: the messages stay as they were. Under the lock.
+    private func tagged(_ m: [String: Any]) -> [String: Any] {
+        guard !runningLocale.isEmpty, !Tongues.isEnglish(runningLocale) else { return m }
+        var out = m
+        out["lang"] = runningLocale
+        return out
+    }
+
+    /// What listens now, for tests: the locale the transcripts say.
+    func running(_ locale: String) { lock.withLock { runningLocale = locale; up = true } }
+
     private func closeIfNothingNew(_ u: Int, _ seen: Int, after ms: Double) {
         Task { [self] in
             try? await Task.sleep(for: .milliseconds(ms))
@@ -841,8 +917,8 @@ final class Ears: @unchecked Sendable {
         sentEnd = end
         if traceText { log("trace u=\(utterance) final=false end=\(end.map { String(Int($0)) } ?? "-") heard=\(Int(heard)) text=\(full)") }
         log("transcript u=\(utterance) words=\(wordCount(full)) final=false")
-        daemon.send(["type": "transcript", "utterance": utterance, "text": full, "final": false,
-                     "t_speech_end": end as Any? ?? NSNull(), "t_heard": heard])
+        daemon.send(tagged(["type": "transcript", "utterance": utterance, "text": full, "final": false,
+                            "t_speech_end": end as Any? ?? NSNull(), "t_heard": heard]))
     }
 
     /// Ends the current utterance with everything heard in it. Under the lock. Sent under the lock (send never
@@ -867,8 +943,8 @@ final class Ears: @unchecked Sendable {
         if let s = Ears.toRobin(full) { DispatchQueue.main.async { self.onHeard?(s) } }
         if traceText { log("trace u=\(u) final=true end=\(end.map { String(Int($0)) } ?? "-") heard=\(Int(heard)) text=\(full)") }
         log("transcript u=\(u) words=\(wordCount(full)) final=true")
-        daemon.send(["type": "transcript", "utterance": u, "text": full, "final": true,
-                     "t_speech_end": end as Any? ?? NSNull(), "t_heard": heard])
+        daemon.send(tagged(["type": "transcript", "utterance": u, "text": full, "final": true,
+                            "t_speech_end": end as Any? ?? NSNull(), "t_heard": heard]))
     }
 
     /// The text from the first sentence that begins with the wake word: "Okay. Robin, quit Mail." gives "Robin, quit Mail."
@@ -942,8 +1018,8 @@ final class Ears: @unchecked Sendable {
         // Read and recheck under one lock: an utterance that was closed already has lastText == "".
         guard end != sentEnd, !lastText.isEmpty, utterance != keptUtterance else { return }
         sentEnd = end
-        daemon.send(["type": "transcript", "utterance": utterance, "text": lastText, "final": false,
-                     "t_speech_end": end, "t_heard": nowMs()])
+        daemon.send(tagged(["type": "transcript", "utterance": utterance, "text": lastText, "final": false,
+                            "t_speech_end": end, "t_heard": nowMs()]))
     }
 
     private func seconds(_ b: AVAudioPCMBuffer) -> Double { Double(b.frameLength) / b.format.sampleRate }
@@ -1161,4 +1237,8 @@ final class Ears: @unchecked Sendable {
             if newEngine { startMic() } else { installTapAndStart() }
         }
     }
+}
+
+extension Ears: LanguageListener {
+    @MainActor func listen(in locale: String?) { listenIn(locale) }
 }

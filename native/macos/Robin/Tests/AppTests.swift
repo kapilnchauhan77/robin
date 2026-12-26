@@ -47,6 +47,11 @@ struct AppTests {
         aCardButtonCanBePressedByVoiceOver()
         bannerOnScreenIsReportedOnce()
         repeatedBannersAreStillReported()
+        await englishTranscriptsCarryNoLanguage()
+        await aTranscriptSaysTheLanguageItWasHeardIn()
+        await whatAnOlderRecogniserSaysIsNotSentUnderTheNewLanguage()
+        await anAnswerInAnotherLanguageNeedsAVoiceOfIt()
+        failed += await voiceLanguageTests()
         print(failed == 0 ? "all passed" : "\(failed) failed")
         exit(failed == 0 ? 0 : 1)
     }
@@ -926,5 +931,72 @@ struct AppTests {
             for poll in 0..<4 { sent += w.fresh(poll < 3 ? b : [], now: Double(i) * 300_000 + Double(poll) * 2000).count }
         }
         check(sent == 12, "banners with the same text are reported again after 10 minutes (\(sent))")
+    }
+
+    // MARK: voice language
+
+    /// English as it was: no `lang` in any transcript, so the messages are the same bytes.
+    @MainActor static func englishTranscriptsCarryNoLanguage() async {
+        let w = await Wire()
+        let e = Ears(daemon: w.daemon, audioFile: nil)
+        hear(e, 0.2, at: nowMs())
+        e.handle("Robin open Mail", final: true)
+        await soon("a transcript of English reaches robind") { !w.transcripts.isEmpty }
+        check(w.transcripts.allSatisfy { $0["lang"] == nil }, "English transcripts have no `lang`")
+        e.running("en-GB")
+        e.handle("Robin open Mail now", final: true)
+        await soon("also in British English") { w.transcripts.count >= 2 }
+        check(w.transcripts.allSatisfy { $0["lang"] == nil }, "nor does another English")
+    }
+
+    /// Another language says which it was heard in, partial and final, as the recogniser really ran.
+    @MainActor static func aTranscriptSaysTheLanguageItWasHeardIn() async {
+        let w = await Wire()
+        let e = Ears(daemon: w.daemon, audioFile: nil)
+        e.running("de-DE")
+        hear(e, 0.2, at: nowMs())
+        e.handle("Robin, ja", final: true, from: "de-DE")
+        await soon("the partial text is sent") { !w.transcripts.isEmpty }
+        check(w.transcripts.allSatisfy { $0["lang"] as? String == "de-DE" }, "a German transcript says de-DE")
+        await soon("and the final") { w.transcripts.contains { $0["final"] as? Bool == true } }
+        check(w.transcripts.allSatisfy { $0["lang"] as? String == "de-DE" }, "the final too")
+    }
+
+    /// An older recogniser in another language that still reports after a new one began: its words are dropped, not labelled.
+    @MainActor static func whatAnOlderRecogniserSaysIsNotSentUnderTheNewLanguage() async {
+        let w = await Wire()
+        let e = Ears(daemon: w.daemon, audioFile: nil)
+        e.running("de-DE")
+        hear(e, 0.2, at: nowMs())
+        e.handle("Robin open Mail", final: true, from: "en-US")
+        e.handle("Robin, ja", final: false, from: "fr-FR")
+        e.running("")
+        e.handle("Robin, ja", final: false, from: "de-DE")
+        try? await Task.sleep(for: .milliseconds(300))
+        check(w.transcripts.isEmpty, "results of another language, and of German while nothing runs, send nothing")
+        e.running("en-US")
+        e.handle("Robin open Mail", final: false, from: "en-GB")
+        await soon("an English result of an older English recogniser still goes, as before") { !w.transcripts.isEmpty }
+        check(w.transcripts.allSatisfy { $0["lang"] == nil }, "without `lang`")
+    }
+
+    /// A text in a language with no voice on this Mac is shown, not read. A fixed English sentence keeps an English voice.
+    @MainActor static func anAnswerInAnotherLanguageNeedsAVoiceOfIt() async {
+        let w = await Wire(), synth = MuteSynth()
+        nonisolated(unsafe) var asked: [String] = []
+        let v = Voice(daemon: w.daemon, silent: false, synth: synth, voiceFor: { chosen, lang in
+            asked.append(lang ?? "en")
+            return lang == "ja-JP" ? nil : AVSpeechSynthesisVoice(language: "en-US")
+        })
+        v.speak(id: "an.l1", text: "画面に表の写真があります", lang: "ja-JP")
+        await soon("robind hears that it was handled") { w.spoke == ["an.l1 true"] }
+        check(synth.saying == nil, "no voice for Japanese: nothing is said")
+        v.speak(id: "an.l2", text: "Auf dem Bildschirm ist eine Tabelle.", lang: "de-DE")
+        await soon("a German answer with a voice is said") { synth.saying == "Auf dem Bildschirm ist eine Tabelle." }
+        check(asked.contains("de-DE"), "with the German voice asked for")
+        synth.finish()
+        v.speak(id: "an.l3", text: "Hello", lang: nil)
+        await soon("a fixed English sentence is said") { synth.saying == "Hello" }
+        check(asked.last == "en", "with an English voice")
     }
 }

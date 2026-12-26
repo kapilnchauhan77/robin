@@ -25,6 +25,8 @@ cp native/macos/Robin/Icon/AppIcon.icns native/macos/Robin/Icon/MenuIcon.pdf "$A
 [ -f target/release/robind ] && cp target/release/robind "$MACOS/robind"
 # Coding agents: the hook Claude Code and Codex call (installed by `robin-hook install`, never automatically).
 [ -f target/release/robin-hook ] && cp target/release/robin-hook "$MACOS/robin-hook"
+# The words of the voice languages: the one table robind compiles in, so both sides read the same words.
+cp crates/robind/src/tongues.json "$APP/Contents/Resources/tongues.json"
 # P3: Chrome native messaging host (installed for the user by scripts/install-browser-host.sh, never automatically).
 [ -f target/release/robin-native-host ] && cp target/release/robin-native-host "$MACOS/robin-native-host"
 # History graph refresh (docs/HISTORY.md): robind runs it on "refresh my history"; the nightly launchd agent is installed

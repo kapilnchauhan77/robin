@@ -209,14 +209,21 @@ struct StatusTab: View {
 
     // MARK: phrases
 
-    private var phrases: some View {
+    @ViewBuilder private var phrases: some View {
         let p = model.permissions
-        return SettingsGroup(title: "Say this, in English") {
-            phrase("open Calculator")
-            phrase("where is the search box?", p.screen ? nil : "Needs Screen Recording")
-            phrase("make a new note that says milk", p.accessibility ? nil : "Needs Accessibility")
-            phrase("what’s on my calendar today?", p.calendarDenied ? "Needs Calendar" : nil)
-            phrase("what can you do?")
+        // In another language: the words of its table, which are the ones robind takes without a model.
+        if let t = model.language.sayingTongue {
+            SettingsGroup(title: "Say this") {
+                ForEach(t.sayThis(), id: \.self) { SettingsRow(title: "\u{201C}\($0)\u{201D}", dim: !model.canHear, low: true) }
+            }
+        } else {
+            SettingsGroup(title: "Say this, in English") {
+                phrase("open Calculator")
+                phrase("where is the search box?", p.screen ? nil : "Needs Screen Recording")
+                phrase("make a new note that says milk", p.accessibility ? nil : "Needs Accessibility")
+                phrase("what’s on my calendar today?", p.calendarDenied ? "Needs Calendar" : nil)
+                phrase("what can you do?")
+            }
         }
     }
 

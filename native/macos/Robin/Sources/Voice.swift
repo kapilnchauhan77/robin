@@ -22,8 +22,13 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
     /// went ahead) is never said either.
     private var closedAnswers: Set<String> = []
 
+    /// The voice for a sentence. The tests bring their own list of voices.
+    private let voiceFor: (String?, String?) -> AVSpeechSynthesisVoice?
+
     /// `synth`: the tests bring one that makes no sound.
-    init(daemon: Daemon, silent: Bool, synth: AVSpeechSynthesizer = AVSpeechSynthesizer()) {
+    init(daemon: Daemon, silent: Bool, synth: AVSpeechSynthesizer = AVSpeechSynthesizer(),
+         voiceFor: @escaping (String?, String?) -> AVSpeechSynthesisVoice? = { Voice.voice($0, lang: $1) }) {
+        self.voiceFor = voiceFor
         self.daemon = daemon
         self.silent = silent
         self.synth = synth
@@ -32,9 +37,15 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     /// The voice for one sentence, looked up each time: voices are installed and removed while Robin runs. One that is gone
-    /// gives way to the best installed one.
-    nonisolated static func voice(_ identifier: String?) -> AVSpeechSynthesisVoice? {
-        identifier.flatMap { AVSpeechSynthesisVoice(identifier: $0) } ?? bestVoice()
+    /// gives way to the best installed one. `lang`: the language of the sentence (`de-DE`). nil, or English: one of Robin's
+    /// own English sentences, which keeps an English voice whatever voice is picked.
+    nonisolated static func voice(_ identifier: String?, lang: String? = nil) -> AVSpeechSynthesisVoice? {
+        if let lang, !Tongues.isEnglish(lang) {
+            let all = AVSpeechSynthesisVoice.speechVoices().map(VoiceInfo.init)
+            return VoiceChoice.pick(chosen: identifier, lang: lang, voices: all).flatMap { AVSpeechSynthesisVoice(identifier: $0.id) }
+        }
+        if let v = identifier.flatMap({ AVSpeechSynthesisVoice(identifier: $0) }), v.language.hasPrefix("en") { return v }
+        return bestVoice()
     }
 
     /// A premium or enhanced English voice when one is installed (the system language's first), else the system's
@@ -51,12 +62,15 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
         return good.max { rank($0) < rank($1) } ?? AVSpeechSynthesisVoice(language: lang)
     }
 
-    func speak(id: String, text: String) {
+    /// `lang`: the language of the text when it is not English (the `lang` of `speak`).
+    func speak(id: String, text: String, lang: String? = nil) {
         if closed.contains(id) || closedAnswers.contains(where: { id.hasPrefix($0) }) { log("speak \(id) dropped (closed by the user)"); return reply(id, false) }
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if silent || t.isEmpty { log("speak \(id) skipped"); return reply(id, true) }
+        // No voice for the language: the text is on the card, and Robin does not read it in another one.
+        if let lang, !Tongues.isEnglish(lang), voiceFor(chosen, lang) == nil { log("speak \(id) skipped (no voice for the language)"); return reply(id, true) }
         log("speak \(id) chars=\(t.count)")
-        say(id, t)
+        say(id, t, lang: lang)
     }
 
     /// "Play sample" in Settings. Also with answers set to silent: the user asked for this one.
@@ -69,9 +83,9 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
         say(nil, text)
     }
 
-    private func say(_ id: String?, _ text: String) {
+    private func say(_ id: String?, _ text: String, lang: String? = nil) {
         let u = AVSpeechUtterance(string: text)
-        u.voice = Voice.voice(chosen)
+        u.voice = voiceFor(chosen, lang)
         queue.append((id, u))
         next()
     }
@@ -159,4 +173,11 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
 private final class UtteranceBox: @unchecked Sendable {
     let u: AVSpeechUtterance
     init(_ u: AVSpeechUtterance) { self.u = u }
+}
+
+extension VoiceInfo {
+    init(_ v: AVSpeechSynthesisVoice) {
+        self.init(id: v.identifier, name: v.name, language: v.language,
+                  quality: v.quality == .premium ? .premium : v.quality == .enhanced ? .enhanced : .basic)
+    }
 }

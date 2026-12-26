@@ -1,0 +1,76 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- http_model::tests
+# defect: crates/robind/src/http_model.rs:311 edit: Skip the next lower effort even when only a value was refused.
+# exit: 101
+# digest: 9b01ba2959a02ca3
+FAIL  provider-effort-learned. a planted defect made the check fail at crates/robind/src/http_model.rs:311: edit: Skip the next lower effort even when only a value was refused. (exit 101)
+warning: unused variable: `value_refused`
+   --> crates/robind/src/http_model.rs:307:51
+    |
+307 |     fn learn_effort(&self, key: &str, sent: &str, value_refused: bool) {
+    |                                                   ^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_value_refused`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `at`
+   --> crates/robind/src/http_model.rs:308:13
+    |
+308 |         let at = EFFORTS.iter().position(|e| *e == sent).unwrap_or(2);
+    |             ^^ help: if this is intentional, prefix it with an underscore: `_at`
+
+warning: field `started` is never read
+   --> crates/robind/src/hands/lines.rs:397:5
+    |
+377 | pub(super) struct Run {
+    |                   --- field in this struct
+...
+397 |     started: f64,
+    |     ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+
+running 31 tests
+..robind: provider custom answered status 503 (busy)
+robind: provider custom answered status 429 (limit)
+robind: provider custom answered status 429 (limit)
+robind: provider custom answered status 429 (limit)
+..robind: provider custom-openai answered status 401 (bad_key)
+.robind: provider custom-openai answered status 400 (too_large)
+.robind: provider custom-openai refused its effort field (field)
+.robind: provider custom-openai refused its effort field (value)
+robind: provider custom-openai answered status 400 (model)
+ 7/31
+http_model::tests::a_model_that_refuses_the_value_is_given_the_next_level_and_at_last_none --- FAILED
+....robind: provider custom stream ended without its end mark
+robind: provider custom-openai stream ended without its end mark
+robind: provider ollama stream ended without its end mark
+...robind: provider custom-openai answered status 400 (model)
+.robind: provider custom answered status 401 (bad_key)
+robind: provider custom answered status 402 (no_credit)
+robind: provider custom answered status 403 (bad_key)
+robind: provider custom answered status 404 (no_model)
+robind: provider custom answered status 413 (too_large)
+robind: provider custom answered status 429 (no_credit)
+robind: provider custom answered status 400 (too_large)
+robind: provider custom answered status 400 (no_images)
+robind: provider custom answered status 400 (model)
+.........robind: provider custom-openai answered status 401 (bad_key)
+......
+failures:
+
+---- http_model::tests::a_model_that_refuses_the_value_is_given_the_next_level_and_at_last_none stdout ----
+
+thread 'http_model::tests::a_model_that_refuses_the_value_is_given_the_next_level_and_at_last_none' (139262127) panicked at crates/robind/src/http_model.rs:1806:9:
+assertion `left == right` failed
+  left: Err("custom-openai_model")
+ right: Ok("ok")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    http_model::tests::a_model_that_refuses_the_value_is_given_the_next_level_and_at_last_none
+
+test result: FAILED. 30 passed; 1 failed; 0 ignored; 0 measured; 1532 filtered out; finished in 5.69s
+
+error: test failed, to rerun pass `-p robind --lib`

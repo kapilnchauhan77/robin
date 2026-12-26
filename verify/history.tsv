@@ -405,3 +405,23 @@ ts	id	event	commit	hash	note	result
 2026-12-26T15:47:18Z	instant-window	mutate	16437d6	78877c9bff9c776a	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/instant-window.txt	killed 4 of 4
 2026-12-26T16:50:37Z	approved-jobs	sync	5cd7f57	6e0ecb2874a4beee	The approved project and email checks ran on 8be33f2. Six planted errors failed. The only later change affects the Swift test command.	holds
 2026-12-26T16:51:08Z	task-picture	sync	1511d4c	8d149f5e18944380	The unsigned screenshot cases failed before 1511d4c. Both formats passed after it. Four defects in capture and dispatch were caught, and the 147 task checks passed.	holds
+2026-12-26T12:00:01Z	opencode-contained	add	7fb4028	a4322a0eb1a34887	OpenCode is never started by open; its server runs only in a private folder with a bare environment, a loopback port owned by its own process group and a password, denies every tool, answers only completed text of this turn (no tools, reasoning, errors, stale answers), and is killed with its folder removed when dropped; unverifiable isolation is refused	unchecked
+2026-12-26T12:00:03Z	local-password	add	7fb4028	b1d03e23d1715b8e	The local password is sent as Basic auth only to a loopback IP literal over plain http, never to a name or another host, and a key still goes only over a secure connection; a secure body framed by close ends whole, one with a length that is cut fails	unchecked
+2026-12-26T12:00:04Z	provider-effort-learned	add	7fb4028	6385e23829380ac6	reasoning_effort is sent only on the OpenAI-style wire, a refusal of its value raises the floor and an unknown field drops it (at most 4 lessons), a too-large answer halves a context of 4000 or more once per turn, lessons are kept per provider address and model, a changed address never gets the prior conversation, and hidden reasoning and tool fields are never an answer	unchecked
+2026-12-26T14:35:15Z	opencode-contained	run	7fb4028	a4322a0eb1a34887	timed out after 600 s, 600.2 s	broken
+2026-12-26T14:45:28Z	local-password	run	7fb4028	b1d03e23d1715b8e	timed out after 600 s, 600.1 s	broken
+2026-12-26T14:55:42Z	provider-effort-learned	run	7fb4028	6385e23829380ac6	timed out after 600 s, 600.1 s	broken
+2026-12-26T10:40:22Z	status-dot-test	add	04c8cd8	6408079ae16c3cde	dot_test shows the card of an email to the dot with both addresses and the fixed text and sends nothing before its own click; without the email channel it starts no draft, no job and no entry; a reply to it sets nothing	unchecked
+2026-12-26T15:24:59Z	status-dot-test	run	04c8cd8	6408079ae16c3cde	exit 0, 9.9 s	holds
+2026-12-26T19:09:08Z	status-dot-test	run	a8df96d	0ce9cf0c5582d54c	exit 0, 93.2 s	holds
+2026-12-26T19:13:41Z	status-dot-test	mutate	a8df96d	0ce9cf0c5582d54c	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/status-dot-test.txt	killed 2 of 2
+2026-12-26T19:13:42Z	local-password	run	a8df96d	2354f3ab2d867d43	exit 0, 27.1 s	holds
+2026-12-26T19:16:09Z	local-password	mutate	a8df96d	2354f3ab2d867d43	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/local-password.txt	killed 2 of 2
+2026-12-26T19:16:10Z	provider-effort-learned	run	a8df96d	e1e7d002bde7ff9f	exit 0, 43 s	holds
+2026-12-26T19:19:19Z	provider-effort-learned	mutate	a8df96d	e1e7d002bde7ff9f	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/provider-effort-learned.txt	killed 2 of 2
+2026-12-26T19:19:20Z	opencode-contained	run	a8df96d	a4322a0eb1a34887	exit 0, 69.2 s	holds
+2026-12-26T19:26:07Z	opencode-contained	mutate	a8df96d	a4322a0eb1a34887	killed 2, survived 1, invalid 0. 3 planted. Report in verify/mutation/opencode-contained.txt	killed 2 of 3
+2026-12-26T20:04:31Z	opencode-contained	run	9c5a2f7	625b5d73a6d1696b	exit 101, 165.7 s	broken
+2026-12-26T20:19:08Z	opencode-contained	run	9c5a2f7	625b5d73a6d1696b	exit 0, 8.8 s	holds
+2026-12-26T20:23:18Z	opencode-contained	mutate	9c5a2f7	625b5d73a6d1696b	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/opencode-contained.txt	killed 3 of 3
+2026-12-26T20:23:44Z	opencode-contained	sync	9c5a2f7	625b5d73a6d1696b	A synthetic picture reached the loopback server only with approval enabled on that same session. Revocation blocked the next picture. The test caught all three scoped faults including refusal of an approved image.	holds

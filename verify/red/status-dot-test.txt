@@ -1,0 +1,36 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- dot::tests::the_test dot::tests::a_test_without ipc::tests::the_app_s_new
+# defect: crates/robind/src/dot.rs:569 edit: Let an inactive channel prepare a test request.
+# exit: 101
+# digest: aad66d93aef4eed1
+FAIL  status-dot-test. a planted defect made the check fail at crates/robind/src/dot.rs:569: edit: Let an inactive channel prepare a test request. (exit 101)
+warning: field `started` is never read
+   --> crates/robind/src/hands/lines.rs:397:5
+    |
+377 | pub(super) struct Run {
+    |                   --- field in this struct
+...
+397 |     started: f64,
+    |     ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+
+running 4 tests
+dot::tests::a_test_without_the_email_channel_starts_no_draft_no_job_and_no_entry --- FAILED
+...
+failures:
+
+---- dot::tests::a_test_without_the_email_channel_starts_no_draft_no_job_and_no_entry stdout ----
+
+thread 'dot::tests::a_test_without_the_email_channel_starts_no_draft_no_job_and_no_entry' (139193309) panicked at crates/robind/src/dot.rs:1962:13:
+Link true: [Audit(Object {"channel": String("link"), "event": String("state"), "kind": String("dot"), "ref": String("R-9EDK"), "rule": Number(0), "state": String("waiting_for_ok"), "t": Number(1798034700000.0)}), Send(ChoiceCard { id: "dot.c1", text: "This sounds like work for your dot.\n\nHello from Robin\n\nReply in this thread. [R-9EDK]", yes: "", no: "Cancel", ttl_ms: 60000, options: ["Open in ChatGPT", "Do it here", "Ask Codex"], click_only: true })]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    dot::tests::a_test_without_the_email_channel_starts_no_draft_no_job_and_no_entry
+
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 1559 filtered out; finished in 0.02s
+
+error: test failed, to rerun pass `-p robind --lib`

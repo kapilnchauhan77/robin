@@ -318,6 +318,10 @@ struct Brains {
     model_card: Option<ModelCard>,
     /// The user's click: the models that the request asked again next runs on.
     once: Option<providers::Once>,
+    /// A spoken pick waits for the next request of its role. Retrying another request has its own model.
+    spoken_once: Option<(Option<Role>, providers::Once)>,
+    /// The model picker's rows changed (a model, an AI): the engine learns them again ("use Sonnet").
+    choices_dirty: bool,
     /// The live diagram, to tell it about another model (None while robind starts).
     drawing: Option<mpsc::UnboundedSender<DgIn>>,
     /// P4: the MCP hub (only with `~/Robin/mcp.json`), and whether its tools were asked for.
@@ -506,6 +510,7 @@ impl Brains {
     /// The next request of each role goes to the model the settings name now. What did not change keeps its warm
     /// sessions, and a task keeps its models: another one for tasks waits for [`Brains::new_task_models`].
     fn apply_models(&mut self, now: f64) {
+        self.choices_dirty = true;
         let s = &self.applied;
         brain::choose_programs(s.codex_path.value.as_ref().map(PathBuf::from), s.claude_path.value.as_ref().map(PathBuf::from));
         self.found = States::found();
@@ -620,7 +625,11 @@ impl Brains {
 
     /// Remembers a request in case its model fails. The card about an older one goes, and so does its button.
     fn remember(&mut self, now: f64, role: Role, id: String, what: Option<(Out, Option<Subject>)>) -> Option<Out> {
-        let once = self.once.take().map(|o| match role {
+        // A model for the next task is not for the question asked first.
+        let once = self.once.take().or_else(|| {
+            self.spoken_once.take_if(|(r, _)| r.is_none_or(|r| r == role)).map(|(_, model)| model)
+        });
+        let once = once.map(|o| match role {
             // Its own effort for the model of hard tasks, as `spawn_jobs` asks for.
             Role::Hands => {
                 let strong = first_model(&o.strong);
@@ -2253,7 +2262,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // This looks up the apps on the ignore list: `ignored_seen` starts with all of their names.
     hands.set_context(rules_live.get(), me_live.get());
     let mut b = Brains {
-        look, pool, hands, fast, strong: None, strong_model, hands_brain, chains, found, hands_wait: None, provider_hub, provider_jobs: 0, question: None, task: None, model_card: None, once: None, drawing: None, hub, tools_asked: false, mem, offers: Offers::new(),
+        look, pool, hands, fast, strong: None, strong_model, hands_brain, chains, found, hands_wait: None, provider_hub, provider_jobs: 0, question: None, task: None, model_card: None, once: None, spoken_once: None, choices_dirty: true, drawing: None, hub, tools_asked: false, mem, offers: Offers::new(),
         ignored_seen: rules_live.get().ignored(), rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, front_sent: Default::default(), tool_call: None, ambient_job: None, ambient_check: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![], model_jobs: vec![], kept: Default::default(),
         notify: Notify::started(now_ms()), notify_card: None, notify_job: None, notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, agents: Agents::new(home_dir()), ev_tx: ev_tx.clone(),
         contacts: Contacts::start(applied.remember_people.value, names_dir.clone()), names_dir, stored_count: 0, names_dirty: true, forget_card: None,
@@ -2744,6 +2753,33 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     // The app writes it to settings.json, so it outlives a restart.
                     queue.push_back(Out::Send(Outgoing::SettingsSet { key: "speak_answers", value: on.into() }));
                 }
+                // "Use Sonnet", "go back to automatic", "which model are you using?" (route::model_reply).
+                Out::Model(said) => {
+                    let choices = providers::choices(&b.applied, &b.model_states(), &b.provider_hub.states());
+                    let running = b.hands.mode() != hands::Mode::Idle;
+                    let r = robind::route::model_reply(&said, &b.models(), &choices, running);
+                    eprintln!("robind: model by voice set={} once={} fix={}", r.set.len(), r.once.is_some(), r.fix);
+                    for (key, value) in r.set {
+                        queue.push_back(Out::Send(Outgoing::SettingsSet { key, value }));
+                    }
+                    if let Some((value, role)) = r.once {
+                        // The next request of that role on this model alone. Automatic takes an earlier pick back.
+                        b.spoken_once = value.and_then(|v| providers::picked(&v, &b.applied)).map(|model| (role, model));
+                    }
+                    if r.fix {
+                        // The bar offers Settings for a state that ended on a provider that is not ready.
+                        let state = robind::ipc::TaskState {
+                            id: format!("m{}", (now_ms() as u64) % 1_000_000), phase: robind::ipc::TaskPhase::Failed, label: String::new(), step: 0, max: 0, actions: 0, ms: 0, first_ms: None,
+                            model: None, say: Some(r.say), end: Some("model_not_ready".into()), fix: Some(robind::ipc::TaskFix::Provider),
+                        };
+                        queue.push_back(Out::Send(Outgoing::TaskState(Box::new(state))));
+                    } else {
+                        if matches!(said, providers::Spoken::Which) {
+                            queue.push_back(Out::Send(Outgoing::Speak { id: format!("an.model{}", (now_ms() as u64) % 1_000_000), text: r.say.clone() }));
+                        }
+                        queue.push_back(Out::Send(Outgoing::Card { ttl_ms: look::card_ttl(&r.say), text: r.say, error: false }));
+                    }
+                }
                 // "Do it here": the task that follows is not offered a job, whatever its size.
                 Out::Here => {
                     eprintln!("robind: next task stays here");
@@ -3069,6 +3105,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             hands::Hook::Start { goal, .. } => format!("start words={}", goal.split_whitespace().count()),
             hands::Hook::Answer { text, .. } => format!("answer words={}", text.split_whitespace().count()),
             hands::Hook::Steer { text, trust } => format!("steer words={} by_user={}", text.split_whitespace().count(), *trust == hands::Trust::User),
+            // The kind of action only: the words of a phrase and the address of a link are the user's.
+            hands::Hook::Quick { quick, .. } => format!("quick kind={}", quick.action.kind()),
             other => format!("{other:?}").to_lowercase(),
         });
         if let hands::Hook::Start { goal, .. } = h {
@@ -3288,6 +3326,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         b.dot_screen(client.is_some());
         engine.set_last_task_end(b.hands.last_ended_at());
         engine.set_front_app(b.front.as_deref());
+        engine.set_instant(b.applied.instant_commands.value);
+        if std::mem::take(&mut b.choices_dirty) {
+            let choices = providers::choices(&b.applied, &b.model_states(), &b.provider_hub.states());
+            engine.set_choices(choices);
+        }
         // The history graph is reloaded when a refresh replaced it (its mtime, checked at most once a minute).
         b.history_poll(now_ms(), false);
         if std::mem::take(&mut b.names_dirty) {

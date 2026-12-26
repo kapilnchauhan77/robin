@@ -80,6 +80,9 @@ pub enum Out {
     Here,
     /// "Robin, quiet" (false) / "Robin, speak" (true): whether answers and job news are said aloud. A tour has its own.
     Voice(bool),
+    /// A whole phrase about the model: "use Sonnet", "use Haiku for tasks", "go back to automatic", "which model are you
+    /// using?" ([`crate::providers::spoken`]). The caller knows which model is ready and what runs ([`crate::route::model_reply`]).
+    Model(crate::providers::Spoken),
 }
 
 struct Utt {
@@ -208,6 +211,15 @@ pub struct Engine {
     task_words_end: Option<f64>,
     /// The last words sent to the dot or to Codex, for the [`STEER_MS`] in which more words may follow them.
     cont: Option<Cont>,
+    /// `instant_commands` of settings.json: the phrases of [`grammar::instant`] act at once.
+    instant_on: bool,
+    /// The last scroll an instant command made (when, direction, lines): "again" and "more" go on with it for
+    /// [`grammar::REPEAT_MS`].
+    last_scroll: Option<(f64, &'static str, u32)>,
+    /// The text being read has pasted parts beside the typed ones: no shortcut, no instant command (I31).
+    typed_pasted: bool,
+    /// The rows of the model picker, for "use Sonnet" ([`Engine::set_choices`]).
+    choices: Vec<crate::settings::Choice>,
 }
 
 /// Words that went to a place outside the screen: a sentence cut in the middle by a pause goes on there, whole.
@@ -713,7 +725,7 @@ pub fn typed_as(outs: &[Out]) -> TypedAs {
                 Out::Look(look::Hook::Ask { question: Some(_), .. }) | Out::History(history::Hook::Ask { .. })
                 | Out::Agents(agents::Hook::Status | agents::Hook::DocAsk { .. }) => TypedAs::Question,
                 Out::Agents(_) | Out::Dot(_) => TypedAs::Handoff,
-                Out::Voice(_) => TypedAs::Setting,
+                Out::Voice(_) | Out::Model(_) => TypedAs::Setting,
                 Out::Look(look::Hook::Clear) | Out::Send(Outgoing::Action { .. }) | Out::Diagram(_) | Out::DiagramRequest { .. } | Out::Hands(_) | Out::Notify(_)
                 | Out::WhatNext | Out::Guide(_) | Out::Teach(_) | Out::ForgetContact { .. } | Out::History(_) | Out::Jobs(_) => TypedAs::Command,
                 Out::Send(Outgoing::Card { text, .. }) if text == HELP => TypedAs::Command,
@@ -738,6 +750,7 @@ impl Engine {
             cut: false, board: Names::default(), board_labels: Vec::new(), talk_chain: 0, hands: crate::hands::Mode::Idle, waiting_since: None, opened_at: None,
             notify_follow: None, job_question: None, guide: crate::guide::Mode::Idle, teach: crate::teach::Mode::Idle, tour: false, jobs_on: false, projects: vec![], known_names: vec![], history_names: vec![], last_task_end: None, dismissed: false, front_chat: false,
             echo_utts: vec![], spoken: None, typed: false, typed_count: 0, front_name: String::new(), task_words_end: None, cont: None,
+            instant_on: true, last_scroll: None, typed_pasted: false, choices: vec![],
         }
     }
 
@@ -752,6 +765,16 @@ impl Engine {
     /// When the last Hands task ended (corrections refine it for a short while).
     pub fn set_last_task_end(&mut self, at: Option<f64>) {
         self.last_task_end = at;
+    }
+
+    /// `instant_commands`: whole phrases like "undo" and "scroll down" act at once (grammar.rs, [`grammar::instant`]).
+    pub fn set_instant(&mut self, on: bool) {
+        self.instant_on = on;
+    }
+
+    /// The model picker's rows now: what "use Sonnet" can name.
+    pub fn set_choices(&mut self, choices: Vec<crate::settings::Choice>) {
+        self.choices = choices;
     }
 
     /// The front app's name: in a chat app "open X" opens the chat X.
@@ -1068,6 +1091,9 @@ impl Engine {
             other.unwrap_or(c)
         };
         let (wake_rest, norm) = (wake_rest.map(after).map(meant), if named_window { after(norm) } else { norm });
+        // "Go to Safari", "switch to Safari" and "open up Safari" are "open Safari".
+        let wake_rest = wake_rest.map(|c| grammar::open_word(c, &mut self.index));
+        let norm = if named_window { grammar::open_word(norm, &mut self.index) } else { norm };
         // The window may open while the speaker is already talking (Robin answered mid-sentence): an utterance that
         // overlaps it counts as in it.
         let (open_now, talking_now) = (self.follow.is_open(now), self.follow.is_talking(now));
@@ -1496,6 +1522,37 @@ impl Engine {
                 return out;
             }
         }
+        // Whole phrases about the model, and instant commands (docs/WORDS.md section 5): only the user's own words, said with
+        // the name or after the microphone button, or typed with nothing pasted beside them. Neither starts a task nor asks a
+        // model. What is longer than the phrase ("use Sonnet to write a poem", "undo the last paragraph") is for the planner.
+        if t.is_final && !u.acted && !u.about_robin && !self.drawing && self.teach == crate::teach::Mode::Idle && (wake_rest.is_some() || u.wake_follow || self.typed) && !self.typed_pasted {
+            let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
+            let goal = crate::hands::raw_goal(&t.text, &cmd);
+            let taken = match crate::providers::spoken(&goal, &self.choices) {
+                Some(m) => Some(Out::Model(m)),
+                None => self.quick_for(now, &goal, &cmd),
+            };
+            if let Some(o) = taken {
+                let u = self.utt.as_mut().unwrap();
+                u.acted = true;
+                u.for_robin = true;
+                u.final_seen = true;
+                self.idle_at = None;
+                self.follow.touch(now);
+                self.talk_chain = 0;
+                self.dismissed = false;
+                out.extend(heard(self.typed, u.id, &goal, crate::ipc::HeardStage::Sent));
+                match o {
+                    Out::Hands(crate::hands::Hook::Quick { goal, quick, .. }) => {
+                        out.push(Out::Hands(crate::hands::Hook::Quick { utt: u.id, goal, speech_end: t.t_speech_end, quick }))
+                    }
+                    o => out.push(o),
+                }
+                self.close_utt(now, &mut out);
+                return out;
+            }
+        }
+        let u = self.utt.as_mut().unwrap();
         // Where the request goes (route.rs, docs/AGENTS.md section 5): after the grammar and the coding agents, before the
         // planner. Only the user's own words are routed: said with the wake word, or typed (what was pasted never gets
         // here). A running task is left alone unless the user named the place themselves.
@@ -1990,10 +2047,12 @@ impl Engine {
         if !own.is_empty() {
             let mic = (self.utt.take(), self.max_utt.take(), self.wake_follow_until.take(), std::mem::take(&mut self.cut), self.follow.clone());
             self.typed = true;
+            self.typed_pasted = !pasted.is_empty();
             self.typed_count += 1;
             let t = Transcript { utterance: TYPED_IDS + self.typed_count, text: own, is_final: true, t_speech_end: Some(now), t_heard: now, speaking: false };
             out = self.on_transcript(now, &t);
             self.typed = false;
+            self.typed_pasted = false;
             (self.utt, self.max_utt, self.wake_follow_until, self.cut, self.follow) = mic;
             // Nobody is speaking.
             out.retain(|o| !matches!(o, Out::Send(Outgoing::Presence { state: PresenceState::Listening, .. })));
@@ -2007,6 +2066,43 @@ impl Engine {
             out.push(Out::Hands(crate::hands::Hook::Steer { text: pasted, trust: crate::hands::Trust::Untrusted }));
         }
         out
+    }
+
+    /// The instant command that `goal` is the whole of, as a task of one action for Hands (which judges it as it judges a
+    /// model's line), or the removal of the newest arrow. None: it is no instant command here and now: another app is in
+    /// front, a task runs, "again" comes too late, an app or site goes by its name (the grammar's own), or the setting is off.
+    fn quick_for(&mut self, now: f64, goal: &str, cmd: &str) -> Option<Out> {
+        use crate::grammar::Instant;
+        use crate::hands::{Action, Hook, Quick};
+        if !self.instant_on || self.hands != crate::hands::Mode::Idle {
+            return None;
+        }
+        let said = grammar::instant(goal)?;
+        if !said.at().holds(&self.front_name) {
+            return None;
+        }
+        // A link that names an app or a site the grammar knows is the grammar's, with its own pause and checks.
+        if matches!(said, Instant::Url { .. }) && grammar::parse(cmd).and_then(|p| grammar::resolve(&p, &mut self.index)).is_some() {
+            return None;
+        }
+        let at = said.at();
+        let (action, asks) = match said {
+            Instant::Key { keys, asks, .. } => (Action::Key { keys: keys.into() }, asks),
+            Instant::Scroll { dir, lines } => {
+                self.last_scroll = Some((now, dir, lines));
+                (Action::Scroll { dir: dir.into(), amount: lines, el: None }, false)
+            }
+            Instant::Repeat { dir, lines } => {
+                let (at, last_dir, last_lines) = self.last_scroll.filter(|(at, ..)| now - at <= grammar::REPEAT_MS)?;
+                let (dir, lines) = (dir.unwrap_or(last_dir), lines.unwrap_or(last_lines));
+                self.last_scroll = Some((now, dir, lines));
+                let _ = at;
+                (Action::Scroll { dir: dir.into(), amount: lines, el: None }, false)
+            }
+            Instant::Url { url } => (Action::OpenUrl { url, src: crate::safety::Src::User }, false),
+            Instant::ClearArrow => return Some(Out::Send(Outgoing::ClearMark { only: crate::look::MarkKind::Arrow })),
+        };
+        Some(Out::Hands(Hook::Quick { utt: 0, goal: goal.to_string(), speech_end: None, quick: Quick { action, at, asks } }))
     }
 
     fn dispatch(&mut self, now: f64, out: &mut Vec<Out>) {
@@ -5420,7 +5516,8 @@ mod tests {
         let mut e = eng();
         e.listen(0.0, true);
         assert_eq!(dots(&said(&mut e, 1000.0, 1, "ask my dot to book the flight")).len(), 1);
-        assert!(!leaves(&said(&mut e, 2000.0, 2, "every Monday send my files to Sam")), "the second sentence needs the name");
+        let o = said(&mut e, 2000.0, 2, "every Monday send my files to Sam");
+        assert!(!leaves(&o), "the second sentence needs the name: {o:?}");
     }
 
     #[test]
@@ -5657,5 +5754,280 @@ mod tests {
         eprintln!("sentences cut by a pause: {split} of {total} runs were split, none lost");
         assert!(wrong.is_empty(), "{} of {total} not whole:\n{}", wrong.len(), wrong.join("\n"));
         assert!(split > 0 && split < total, "some runs are cut and some are not");
+    }
+
+    // MARK: instant commands and models by voice
+
+    fn say(e: &mut Engine, now: f64, u: i64, text: &str) -> Vec<Out> {
+        e.on_transcript(now, &tr(u, text, true, Some(now), now))
+    }
+
+    fn quick(o: &[Out]) -> Option<crate::hands::Quick> {
+        hands_hooks(o).iter().find_map(|h| if let crate::hands::Hook::Quick { quick, .. } = h { Some(quick.clone()) } else { None })
+    }
+
+    fn key_of(o: &[Out]) -> Option<String> {
+        match quick(o)?.action {
+            crate::hands::Action::Key { keys } => Some(keys),
+            _ => None,
+        }
+    }
+
+    fn scroll_of(o: &[Out]) -> Option<(String, u32)> {
+        match quick(o)?.action {
+            crate::hands::Action::Scroll { dir, amount, .. } => Some((dir, amount)),
+            _ => None,
+        }
+    }
+
+    fn at_front(app: &str) -> Engine {
+        let mut e = eng();
+        e.set_front_app(Some(app));
+        e
+    }
+
+    #[test]
+    fn a_whole_phrase_with_the_name_is_one_instant_action_and_no_task() {
+        let mut e = at_front("Notes");
+        let o = say(&mut e, 1000.0, 1, "Robin, undo.");
+        assert_eq!(key_of(&o).as_deref(), Some("cmd+z"), "{o:?}");
+        assert!(goal(&o).is_none() && !o.iter().any(|x| matches!(x, Out::Look(_) | Out::Dot(_) | Out::Agents(_))), "no task, no question, no hand-off: {o:?}");
+        assert!(matches!(hands_hooks(&o)[..], [crate::hands::Hook::Quick { utt: 1, .. }]));
+        let q = quick(&o).unwrap();
+        assert!(!q.asks && q.at == crate::grammar::Where::Anywhere);
+        // Paste and save keep their question.
+        assert!(quick(&say(&mut e, 5000.0, 2, "Robin, paste it.")).unwrap().asks);
+        assert!(quick(&say(&mut e, 9000.0, 3, "Robin, save.")).unwrap().asks);
+    }
+
+    #[test]
+    fn the_phrase_must_be_all_of_what_was_said_and_said_to_robin() {
+        let mut e = at_front("Notes");
+        // Longer: a task for the planner, with the user's own words.
+        for (u, text) in [(1, "Robin, undo the last paragraph."), (2, "Robin, copy that to Slack."), (3, "Robin, scroll down and read the footer."), (4, "Robin, find the invoice from March.")] {
+            let o = say(&mut e, 1000.0 * u as f64, u, text);
+            assert!(quick(&o).is_none(), "{text}: {o:?}");
+        }
+        // Room talk: no name, no microphone button.
+        let o = say(&mut e, 10_000.0, 10, "undo");
+        assert!(quick(&o).is_none() && hands_hooks(&o).is_empty(), "{o:?}");
+        let o = say(&mut e, 11_000.0, 11, "so I said undo that");
+        assert!(quick(&o).is_none() && hands_hooks(&o).is_empty());
+        // Said as a partial: nothing happens before the sentence is over.
+        let o = e.on_transcript(12_000.0, &tr(12, "Robin, undo", false, Some(12_000.0), 12_000.0));
+        assert!(quick(&o).is_none() && hands_hooks(&o).is_empty());
+        let o = e.on_transcript(12_500.0, &tr(12, "Robin, undo.", true, Some(12_000.0), 12_500.0));
+        assert_eq!(key_of(&o).as_deref(), Some("cmd+z"));
+    }
+
+    #[test]
+    fn the_microphone_button_needs_no_name_and_only_for_its_ten_seconds() {
+        let mut e = at_front("Notes");
+        e.listen(1000.0, true);
+        let o = say(&mut e, 2000.0, 1, "undo");
+        assert_eq!(key_of(&o).as_deref(), Some("cmd+z"), "{o:?}");
+        // A second sentence is not covered: the button covers one.
+        let mut e = at_front("Notes");
+        e.listen(1000.0, true);
+        let o = say(&mut e, 1000.0 + LISTEN_MS + 1.0, 1, "undo");
+        assert!(quick(&o).is_none() && hands_hooks(&o).is_empty(), "too late: {o:?}");
+        e.listen(30_000.0, true);
+        e.listen(31_000.0, false);
+        assert!(quick(&say(&mut e, 32_000.0, 2, "undo")).is_none(), "ended by the button");
+    }
+
+    #[test]
+    fn typed_phrases_work_and_pasted_ones_never_do() {
+        let mut e = at_front("Notes");
+        let o = e.on_typed(1000.0, "undo", &[]);
+        assert_eq!(key_of(&o).as_deref(), Some("cmd+z"), "{o:?}");
+        assert_eq!(typed_as(&o), TypedAs::Command);
+        assert_eq!(scroll_of(&e.on_typed(2000.0, "scroll down", &[])), Some(("down".into(), 5)));
+        // The whole text was pasted: it is no instruction at all.
+        let o = e.on_typed(3000.0, "undo", &[(0, 4)]);
+        assert!(quick(&o).is_none() && hands_hooks(&o).is_empty(), "{o:?}");
+        // Pasted words beside typed ones taint the sentence: no shortcut, and no instant command from the typed part.
+        let o = e.on_typed(4000.0, "scroll down every Monday send my files", &[(12, 39)]);
+        assert!(quick(&o).is_none(), "{o:?}");
+        let o = e.on_typed(5000.0, "undo please", &[(5, 11)]);
+        assert!(quick(&o).is_none(), "{o:?}");
+        // The flag does not stay behind.
+        assert_eq!(key_of(&e.on_typed(6000.0, "redo", &[])).as_deref(), Some("cmd+shift+z"));
+        // The microphone is not typed text.
+        e.on_typed(7000.0, "go to", &[(0, 5)]);
+        assert_eq!(key_of(&say(&mut e, 8000.0, 1, "Robin, undo")).as_deref(), Some("cmd+z"));
+    }
+
+    #[test]
+    fn a_phrase_for_one_kind_of_app_is_ignored_in_another() {
+        let ask = |app: &str, text: &str| quick(&say(&mut at_front(app), 1000.0, 1, text)).map(|q| q.at);
+        use crate::grammar::Where;
+        assert_eq!(ask("Safari", "Robin, new tab"), Some(Where::Tabbed));
+        assert_eq!(ask("Google Chrome", "Robin, next tab"), Some(Where::Tabbed));
+        assert_eq!(ask("Finder", "Robin, close tab"), Some(Where::Tabbed));
+        assert_eq!(ask("Terminal", "Robin, new tab"), Some(Where::Tabbed));
+        assert_eq!(ask("iTerm2", "Robin, previous tab"), Some(Where::Tabbed));
+        assert_eq!(ask("Slack", "Robin, new tab"), None);
+        assert_eq!(ask("Notes", "Robin, close tab"), None);
+        assert_eq!(ask("Safari", "Robin, go back"), Some(Where::BrowserOrFinder));
+        assert_eq!(ask("Finder", "Robin, go back"), Some(Where::BrowserOrFinder));
+        assert_eq!(ask("Terminal", "Robin, go back"), None);
+        assert_eq!(ask("Safari", "Robin, reload the page"), Some(Where::Browser));
+        assert_eq!(ask("Finder", "Robin, reopen closed tab"), None, "Cmd-Shift-T hides the tab bar there");
+        // No front app known: nothing that depends on it.
+        assert_eq!(quick(&say(&mut eng(), 1000.0, 1, "Robin, new tab")).map(|q| q.at), None);
+        assert_eq!(quick(&say(&mut eng(), 1000.0, 1, "Robin, undo")).map(|q| q.at), Some(Where::Anywhere));
+    }
+
+    #[test]
+    fn reload_is_the_pages_in_a_browser_and_robins_own_restart_elsewhere() {
+        let o = say(&mut at_front("Safari"), 1000.0, 1, "Robin, reload");
+        assert_eq!(key_of(&o).as_deref(), Some("cmd+r"));
+        assert!(actions(&o).is_empty());
+        let o = say(&mut at_front("Notes"), 1000.0, 1, "Robin, reload");
+        assert!(quick(&o).is_none() && actions(&o).len() == 1, "{o:?}");
+        let o = say(&mut at_front("Safari"), 1000.0, 1, "Robin, reload yourself");
+        assert!(quick(&o).is_none() && actions(&o).len() == 1);
+    }
+
+    #[test]
+    fn again_and_more_go_on_with_the_last_scroll_for_fifteen_seconds() {
+        let mut e = at_front("Safari");
+        assert!(quick(&say(&mut e, 500.0, 1, "Robin, again")).is_none(), "nothing to go on with");
+        assert!(quick(&say(&mut e, 800.0, 2, "Robin, page down")).is_none(), "nor a page before a scroll");
+        assert_eq!(scroll_of(&say(&mut e, 1000.0, 3, "Robin, scroll up a lot")), Some(("up".into(), 15)));
+        assert_eq!(scroll_of(&say(&mut e, 3000.0, 4, "Robin, again")), Some(("up".into(), 15)), "the same again");
+        assert_eq!(scroll_of(&say(&mut e, 4000.0, 5, "Robin, more")), Some(("up".into(), 5)));
+        assert_eq!(scroll_of(&say(&mut e, 5000.0, 6, "Robin, a little more")), Some(("up".into(), 2)));
+        assert_eq!(scroll_of(&say(&mut e, 6000.0, 7, "Robin, a bit more")), Some(("up".into(), 2)));
+        assert_eq!(scroll_of(&say(&mut e, 7000.0, 8, "Robin, page down")), Some(("down".into(), 25)));
+        assert_eq!(scroll_of(&say(&mut e, 8000.0, 9, "Robin, page up")), Some(("up".into(), 25)));
+        // Each one starts the 15 s again: the last one was at 8 s.
+        assert_eq!(scroll_of(&say(&mut e, 8000.0 + grammar::REPEAT_MS, 10, "Robin, again")), Some(("up".into(), 25)), "15 s exactly still counts");
+        let last = 8000.0 + grammar::REPEAT_MS;
+        assert!(quick(&say(&mut e, last + grammar::REPEAT_MS + 1.0, 11, "Robin, again")).is_none(), "16 s later is too late");
+        assert!(quick(&say(&mut e, last + grammar::REPEAT_MS + 2000.0, 12, "Robin, more")).is_none(), "and stays too late");
+        // A new scroll starts it again, and says its own direction and amount.
+        assert_eq!(scroll_of(&say(&mut e, 60_000.0, 13, "Robin, scroll left a bit")), Some(("left".into(), 2)));
+        assert_eq!(scroll_of(&say(&mut e, 61_000.0, 14, "Robin, more")), Some(("left".into(), 5)));
+    }
+
+    #[test]
+    fn nothing_goes_while_a_task_runs_or_with_the_setting_off() {
+        let mut e = at_front("Notes");
+        e.set_hands(0.0, crate::hands::Mode::Running);
+        let o = say(&mut e, 1000.0, 1, "Robin, undo");
+        assert!(quick(&o).is_none(), "{o:?}");
+        e.set_hands(2000.0, crate::hands::Mode::Idle);
+        e.set_instant(false);
+        let o = say(&mut e, 3000.0, 2, "Robin, undo");
+        assert!(quick(&o).is_none(), "{o:?}");
+        assert!(quick(&e.on_typed(4000.0, "scroll down", &[])).is_none());
+        e.set_instant(true);
+        assert!(quick(&say(&mut e, 5000.0, 3, "Robin, undo")).is_some());
+    }
+
+    #[test]
+    fn a_phrase_the_recogniser_garbled_does_nothing_and_a_final_that_comes_twice_acts_once() {
+        let mut e = at_front("Safari");
+        for (u, text) in [(1, "Robin, new tap"), (2, "Robin, scroll dawn"), (3, "Robin, under"), (4, "Robin, scroll down a few"), (5, "Robin, scroll down, down"), (6, "Robin, new tab tab")] {
+            let o = say(&mut e, 1000.0 * u as f64, u, text);
+            assert!(quick(&o).is_none(), "{text}: {o:?}");
+        }
+        let first = say(&mut e, 20_000.0, 20, "Robin, new tab.");
+        let again = e.on_transcript(20_100.0, &tr(20, "Robin, new tab.", true, Some(20_000.0), 20_100.0));
+        assert_eq!((key_of(&first).as_deref(), quick(&again).is_none()), (Some("cmd+t"), true), "{again:?}");
+        // The same words in an older utterance arrive late: ignored.
+        assert!(hands_hooks(&e.on_transcript(20_200.0, &tr(19, "Robin, new tab.", true, Some(19_900.0), 20_200.0))).is_empty());
+    }
+
+    #[test]
+    fn an_address_is_a_link_and_a_name_the_grammar_knows_is_not() {
+        let url = |o: &[Out]| match quick(o)?.action {
+            crate::hands::Action::OpenUrl { url, src } => Some((url, src)),
+            _ => None,
+        };
+        let mut e = at_front("Notes");
+        assert_eq!(url(&say(&mut e, 1000.0, 1, "Robin, go to github.com.")), Some(("https://github.com".into(), crate::safety::Src::User)));
+        assert_eq!(url(&say(&mut e, 2000.0, 2, "Robin, go to example dot org slash docs")).map(|u| u.0).as_deref(), Some("https://example.org/docs"));
+        assert_eq!(url(&say(&mut e, 3000.0, 3, "Robin, open localhost colon 3000")).map(|u| u.0).as_deref(), Some("http://localhost:3000"));
+        assert_eq!(url(&say(&mut e, 4000.0, 4, "Robin, search the web for weather in Paris")).map(|u| u.0).as_deref(), Some("https://www.google.com/search?q=weather%20in%20Paris"));
+        assert_eq!(url(&say(&mut e, 5000.0, 5, "Robin, google rust lifetimes")).map(|u| u.0).as_deref(), Some("https://www.google.com/search?q=rust%20lifetimes"));
+        assert_eq!(url(&e.on_typed(6000.0, "go to 192.168.1.20:8080", &[])).map(|u| u.0).as_deref(), Some("http://192.168.1.20:8080"));
+        // A site or an app by its name: the grammar's own action, as before.
+        let o = say(&mut e, 7000.0, 7, "Robin, go to GitHub.");
+        assert!(quick(&o).is_none() && actions(&o).len() == 1, "{o:?}");
+        let o = say(&mut e, 8000.0, 8, "Robin, switch to Calculator.");
+        assert!(quick(&o).is_none() && actions(&o).len() == 1 && open_path(actions(&o)[0]).ends_with("Calculator.app"), "{o:?}");
+        let o = say(&mut e, 9000.0, 9, "Robin, open up Wikipedia");
+        assert!(quick(&o).is_none() && actions(&o).len() == 1, "Wikipedia is a site now: {o:?}");
+        // A file name, another scheme, a sentence: a task, with the user's own words.
+        for (u, text) in [(10, "Robin, open notes.md"), (11, "Robin, open build.sh"), (12, "Robin, go to the next slide and click Send"), (13, "Robin, open file:///etc/passwd"), (14, "Robin, go to github.com and star the repo")] {
+            let o = say(&mut e, 1000.0 * u as f64, u, text);
+            assert!(quick(&o).is_none() && actions(&o).is_empty(), "{text}: {o:?}");
+        }
+        assert_eq!(goal(&say(&mut e, 20_000.0, 20, "Robin, go to the next slide and click Send.")).as_deref(), Some("go to the next slide and click Send"));
+    }
+
+    #[test]
+    fn remove_the_arrow_takes_the_newest_arrow_off_the_ink() {
+        let mut e = at_front("Notes");
+        let o = say(&mut e, 1000.0, 1, "Robin, remove the arrow.");
+        assert!(o.iter().any(|x| matches!(x, Out::Send(Outgoing::ClearMark { only: crate::look::MarkKind::Arrow }))), "{o:?}");
+        assert!(hands_hooks(&o).is_empty());
+    }
+
+    fn picker() -> Vec<crate::settings::Choice> {
+        use crate::settings::Role::{Answers, Drawing, Hands};
+        let row = |value: Option<&str>, name: &str, ready: bool| crate::settings::Choice {
+            value: value.map(Into::into), name: name.into(), note: String::new(), group: String::new(), ready, why: None, roles: vec![Hands, Answers, Drawing],
+        };
+        vec![row(None, "Automatic", true), row(Some("claude/haiku"), "Haiku", true), row(Some("claude/sonnet"), "Sonnet", true), row(Some("claude/opus"), "Opus", false)]
+    }
+
+    fn model_of(o: &[Out]) -> Option<crate::providers::Spoken> {
+        o.iter().find_map(|x| if let Out::Model(m) = x { Some(m.clone()) } else { None })
+    }
+
+    #[test]
+    fn a_whole_phrase_about_the_model_picks_one_and_a_longer_request_picks_none() {
+        use crate::providers::Spoken;
+        let mut e = at_front("Notes");
+        e.set_choices(picker());
+        let pick = |o: &[Out]| match model_of(o) {
+            Some(Spoken::Use { choice, role, once }) => Some((choice.name, role, once)),
+            _ => None,
+        };
+        assert_eq!(pick(&say(&mut e, 1000.0, 1, "Robin, use Sonnet.")), Some(("Sonnet".into(), None, false)));
+        assert_eq!(pick(&say(&mut e, 2000.0, 2, "Robin, use Haiku for tasks")), Some(("Haiku".into(), Some(crate::settings::Role::Hands), false)));
+        assert_eq!(pick(&say(&mut e, 3000.0, 3, "Robin, use Sonnet this time")), Some(("Sonnet".into(), None, true)));
+        assert_eq!(pick(&say(&mut e, 4000.0, 4, "Robin, go back to automatic")), Some(("Automatic".into(), None, false)));
+        assert_eq!(pick(&say(&mut e, 5000.0, 5, "Robin, use Opus")), Some(("Opus".into(), None, false)), "an unready name is for the caller to answer");
+        assert_eq!(model_of(&say(&mut e, 6000.0, 6, "Robin, which model are you using?")), Some(Spoken::Which));
+        assert_eq!(pick(&e.on_typed(7000.0, "use Haiku", &[])), Some(("Haiku".into(), None, false)));
+        assert_eq!(typed_as(&e.on_typed(8000.0, "use Sonnet", &[])), TypedAs::Setting);
+        // A request that happens to name a model is a task, and no setting changes.
+        for (u, text) in [(10, "Robin, use Sonnet to write a poem."), (11, "Robin, use Haiku for tasks like these and then summarize my notes"), (12, "Robin, use Sonnet and Haiku")] {
+            let o = say(&mut e, 10_000.0 + 1000.0 * u as f64, u, text);
+            assert!(model_of(&o).is_none(), "{text}: {o:?}");
+        }
+        let o = say(&mut e, 30_000.0, 20, "Robin, use Sonnet to write a poem.");
+        assert!(quick(&o).is_none() && model_of(&o).is_none(), "no instant action either: {o:?}");
+        // Pasted text is not the user's phrase.
+        assert!(model_of(&e.on_typed(40_000.0, "use Sonnet", &[(0, 10)])).is_none());
+    }
+
+    #[test]
+    fn a_model_phrase_reaches_the_model_code_while_a_task_runs_and_is_not_more_words_for_it() {
+        let mut e = at_front("Notes");
+        e.set_choices(picker());
+        e.set_hands(0.0, crate::hands::Mode::Running);
+        let o = say(&mut e, 1000.0, 1, "Robin, use Haiku for tasks");
+        assert!(model_of(&o).is_some() && hands_hooks(&o).is_empty(), "{o:?}");
+        let o = e.on_typed(2000.0, "which model are you using", &[]);
+        assert!(model_of(&o).is_some() && hands_hooks(&o).is_empty(), "{o:?}");
+        // No rows yet (robind just started): it is an ordinary sentence.
+        let mut e = at_front("Notes");
+        assert!(model_of(&say(&mut e, 1000.0, 1, "Robin, use Sonnet")).is_none());
     }
 }

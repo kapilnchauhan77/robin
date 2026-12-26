@@ -896,6 +896,8 @@ struct Req {
     t_text: Option<f64>,
     /// Part of the answer is on the card: whatever ends the request must replace it or take it down.
     growing: bool,
+    /// The first full sentence of the answer, which was sent to be spoken while the rest still came ([`first_sentence`]).
+    said_first: Option<String>,
     marks: Option<Vec<Mark>>,
     say: Option<String>,
     error: Option<String>,
@@ -931,6 +933,29 @@ impl Req {
             Outgoing::Card { text, ttl_ms, error }
         }
     }
+}
+
+/// The first sentence of an answer that is still arriving, once it is surely over: its full stop, question mark or
+/// exclamation mark is followed by a space and more text, which begins like a new sentence. A full stop after an
+/// abbreviation ("Dr.", "e.g."), a single letter or a list number ("1.") does not end one.
+pub fn first_sentence(text: &str) -> Option<&str> {
+    const ABBR: &[&str] = &["dr", "mr", "mrs", "ms", "prof", "sr", "jr", "st", "vs", "etc", "inc", "ltd", "co", "no", "fig", "approx", "dept", "est", "cf"];
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    for (k, &(i, c)) in chars.iter().enumerate() {
+        if !matches!(c, '.' | '!' | '?') || !chars.get(k + 1).is_some_and(|x| x.1.is_whitespace()) {
+            continue;
+        }
+        let after = text[i + 1..].trim_start();
+        let Some(next) = after.chars().next() else { continue };
+        let head = &text[..i];
+        let word = head.rsplit(char::is_whitespace).next().unwrap_or("").trim_start_matches(['(', '"', '\'', '\u{201c}', '*']).to_lowercase();
+        let abbreviation = c == '.' && (ABBR.contains(&word.as_str()) || word.contains('.') || word.chars().count() == 1 && word.chars().all(char::is_alphabetic) || !word.is_empty() && word.chars().all(|d| d.is_ascii_digit()));
+        let starts_new = c != '.' || !next.is_alphabetic() || next.is_uppercase();
+        if !abbreviation && starts_new && head.chars().any(char::is_alphanumeric) {
+            return Some(&text[..=i]);
+        }
+    }
+    None
 }
 
 pub struct Look {
@@ -1019,7 +1044,7 @@ impl Look {
         let deadline = now + if confirmed { SCREEN_WAIT_MS } else { SPEC_KEEP_MS };
         self.reqs.push(Req {
             id, utt, question, confirmed, speech_end, screen: None, t_captured: None, asked: None, attempt: 0,
-            t_first: None, t_model_done: None, t_text: None, growing: false, marks: None, say: None, error: None, cut: None, ink_sent: false, shown: None,
+            t_first: None, t_model_done: None, t_text: None, growing: false, said_first: None, marks: None, say: None, error: None, cut: None, ink_sent: false, shown: None,
             card_sent: false, speculative: !confirmed, deadline, subject: None, history: None, ax: vec![],
         });
     }
@@ -1057,6 +1082,10 @@ impl Look {
 
     /// The question that runs or was just answered goes, with its answer, its ink and the job it asked for.
     fn drop_question(&mut self, out: &mut Vec<Out>) {
+        // An answer that is still arriving and has begun to be said: its first sentence goes quiet with it.
+        if self.reqs.iter().any(|r| r.confirmed && !r.card_sent && r.said_first.is_some()) {
+            send(out, Outgoing::SpeakStop);
+        }
         self.reqs.retain(|r| !r.confirmed);
         self.heavy = None;
         send(out, Outgoing::ClearInk);
@@ -1193,7 +1222,8 @@ impl Look {
         out
     }
 
-    /// The answer's text so far, while the rest still streams in. Only the card: speech waits for the whole answer.
+    /// The answer's text so far, while the rest still streams in. The card grows with it. The first full sentence is said
+    /// as soon as it is over, once: the rest is said when the answer is whole ([`Look::deliver`]).
     pub fn on_say(&mut self, now: f64, id: &str, attempt: u32, say: String) -> Vec<Out> {
         let mut out = vec![];
         if !self.wants(id, attempt) {
@@ -1203,6 +1233,10 @@ impl Look {
             let r = &mut self.reqs[i];
             r.t_text.get_or_insert(now);
             r.growing = true;
+            if let (None, Some(first)) = (&r.said_first, first_sentence(&say)) {
+                send(&mut out, Outgoing::Speak { id: format!("an.{}", r.id), text: crate::jobs::speech_text(first.trim()) });
+                r.said_first = Some(first.to_string());
+            }
             send(&mut out, Outgoing::CardText { id: r.id.clone(), text: say });
         }
         out
@@ -1325,8 +1359,17 @@ impl Look {
             r.card_sent = true;
             r.screen = None; // done with the screenshot
             if !say.is_empty() {
-                // Said aloud too unless muted (the daemon drops `an.` speech then, and during a lesson).
-                send(out, Outgoing::Speak { id: format!("an.{}", r.id), text: crate::jobs::speech_text(&say) });
+                // Said aloud too unless muted (the daemon drops `an.` speech then, and during a lesson). The first sentence may
+                // be said already: then only what follows it is left, under an id of the same answer that Esc closes too.
+                match r.said_first.as_deref() {
+                    None => send(out, Outgoing::Speak { id: format!("an.{}", r.id), text: crate::jobs::speech_text(&say) }),
+                    Some(first) => {
+                        let rest = say.strip_prefix(first).unwrap_or(&say).trim();
+                        if !rest.is_empty() {
+                            send(out, Outgoing::Speak { id: format!("an.{}.2", r.id), text: crate::jobs::speech_text(rest) });
+                        }
+                    }
+                }
                 let ttl = card_ttl(&say);
                 send(out, Outgoing::AnswerCard { id: r.id.clone(), text: say, ttl_ms: ttl, error: false });
                 r.t_text.get_or_insert(now);
@@ -2125,5 +2168,91 @@ mod tests {
             assert_eq!(fix_of(card), Some(crate::ipc::TaskFix::Provider));
         }
         assert_eq!(model_down("gemini_limit"), None, "a limit is the card with buttons, not this one");
+    }
+
+    // MARK: speech out as soon as the first sentence is over
+
+    fn speaks(o: &[Out]) -> Vec<(String, String)> {
+        sends(o).iter().filter_map(|m| if let Outgoing::Speak { id, text } = m { Some((id.clone(), text.clone())) } else { None }).collect()
+    }
+
+    #[test]
+    fn the_first_sentence_ends_where_the_next_one_surely_begins() {
+        assert_eq!(first_sentence("It is a calendar. Next"), Some("It is a calendar."));
+        assert_eq!(first_sentence("  Yes! Then"), Some("  Yes!"));
+        assert_eq!(first_sentence("Is it? No, it is"), Some("Is it?"));
+        assert_eq!(first_sentence("It is 3.5 inches. The"), Some("It is 3.5 inches."));
+        // Not over yet, or not an end.
+        for open in ["It is a calendar", "It is a calendar.", "It is a calendar. ", "It is a calendar.\n", "Version 3.5", "Dr. Smith wrote this", "See e.g. the second row", "Item 1. first thing", "Part A. then B", "It said hello. and then", "", "..."] {
+            assert_eq!(first_sentence(open), None, "{open:?}");
+        }
+        // After an abbreviation the sentence goes on to its own end.
+        assert_eq!(first_sentence("Ask Dr. Smith about it. Then"), Some("Ask Dr. Smith about it."));
+        assert_eq!(first_sentence("Click the “Save” button. Then"), Some("Click the “Save” button."));
+    }
+
+    #[test]
+    fn the_first_full_sentence_is_said_when_it_is_over_the_rest_when_the_answer_is_whole_and_nothing_twice() {
+        let mut l = Look::new("haiku");
+        let id = asked(&mut l, 1, "what am i looking at", 0.0);
+        assert!(speaks(&l.on_say(600.0, &id, 1, "It is a calen".into())).is_empty());
+        assert!(speaks(&l.on_say(650.0, &id, 1, "It is a calendar.".into())).is_empty(), "the next sentence may still prove it wrong: not over yet");
+        let o = l.on_say(700.0, &id, 1, "It is a calendar. Next week".into());
+        assert_eq!(speaks(&o), [(format!("an.{id}"), "It is a calendar.".to_string())]);
+        assert!(sends(&o).contains(&&text(&id, "It is a calendar. Next week")), "the card grows as before");
+        assert!(speaks(&l.on_say(800.0, &id, 1, "It is a calendar. Next week is busy. Two".into())).is_empty(), "once");
+        let whole = "It is a calendar. Next week is busy. Two calls on Monday.";
+        let o = l.on_model_done(900.0, &id, 1, Ok(json!({"marks": [], "say": whole}).to_string()));
+        assert_eq!(speaks(&o), [(format!("an.{id}.2"), "Next week is busy. Two calls on Monday.".to_string())], "{o:?}");
+        assert!(sends(&o).contains(&&end_card(&id, whole, card_ttl(whole), false)), "the card has all of it");
+    }
+
+    #[test]
+    fn an_answer_of_one_sentence_is_said_once_whole_and_so_is_one_that_changed_under_the_first() {
+        let mut l = Look::new("haiku");
+        let id = asked(&mut l, 1, "what is this", 0.0);
+        l.on_say(600.0, &id, 1, "It is a calendar".into());
+        let o = l.on_model_done(900.0, &id, 1, Ok(json!({"marks": [], "say": "It is a calendar."}).to_string()));
+        assert_eq!(speaks(&o), [(format!("an.{id}"), "It is a calendar.".to_string())]);
+        // The first sentence said was not the answer's: the answer is said whole, not cut at a guess.
+        let id = asked(&mut l, 2, "what is this", 2000.0);
+        l.on_say(2600.0, &id, 1, "It might be a table. Or".into());
+        let o = l.on_model_done(2900.0, &id, 1, Ok(json!({"marks": [], "say": "It is a calendar. Two calls."}).to_string()));
+        assert_eq!(speaks(&o), [(format!("an.{id}.2"), "It is a calendar. Two calls.".to_string())]);
+        // The whole answer is its first sentence: nothing is said again.
+        let id = asked(&mut l, 3, "what is this", 4000.0);
+        l.on_say(4600.0, &id, 1, "It is a calendar. T".into());
+        let o = l.on_model_done(4900.0, &id, 1, Ok(json!({"marks": [], "say": "It is a calendar."}).to_string()));
+        assert!(speaks(&o).is_empty() && sends(&o).iter().any(|m| matches!(m, Outgoing::AnswerCard { .. })), "{o:?}");
+    }
+
+    #[test]
+    fn closing_or_clearing_an_answer_that_is_arriving_says_no_more_and_stops_what_began() {
+        // The card is closed (Esc) while it arrives: the app stops `an.<id>`, and nothing more comes after.
+        let mut l = Look::new("haiku");
+        let id = asked(&mut l, 1, "what is this", 0.0);
+        let o = l.on_say(600.0, &id, 1, "It is a calendar. Next".into());
+        assert_eq!(speaks(&o).len(), 1);
+        let closed = l.on_card_closed(700.0, &id);
+        assert!(speaks(&closed).is_empty());
+        let late = l.on_model_done(900.0, &id, 1, Ok(json!({"marks": [], "say": "It is a calendar. Next week is busy."}).to_string()));
+        assert!(speaks(&late).is_empty() && !sends(&late).iter().any(|m| matches!(m, Outgoing::AnswerCard { .. } | Outgoing::Card { .. })), "{late:?}");
+        // "Robin, clear" while it arrives: what began to be said stops.
+        let mut l = Look::new("haiku");
+        let id = asked(&mut l, 2, "what is this", 2000.0);
+        l.on_say(2600.0, &id, 1, "It is a calendar. Next".into());
+        let o = l.on_hook(2700.0, &Hook::Clear);
+        assert!(sends(&o).contains(&&Outgoing::SpeakStop), "{o:?}");
+        assert!(speaks(&l.on_model_done(2900.0, &id, 1, Ok(json!({"marks": [], "say": "It is a calendar. Next."}).to_string())).as_slice()).is_empty());
+        // Cleared before anything was said: nothing to stop. Cleared after the whole answer went out: the app's Esc stops it.
+        let mut l = Look::new("haiku");
+        let id = asked(&mut l, 3, "what is this", 4000.0);
+        l.on_say(4600.0, &id, 1, "It is a cal".into());
+        assert!(!sends(&l.on_hook(4700.0, &Hook::Clear)).contains(&&Outgoing::SpeakStop));
+        let mut l = Look::new("haiku");
+        let id = asked(&mut l, 4, "what is this", 6000.0);
+        l.on_say(6600.0, &id, 1, "It is a calendar. Next".into());
+        l.on_model_done(6900.0, &id, 1, Ok(json!({"marks": [], "say": "It is a calendar. Next week."}).to_string()));
+        assert!(!sends(&l.on_hook(7000.0, &Hook::Clear)).contains(&&Outgoing::SpeakStop));
     }
 }

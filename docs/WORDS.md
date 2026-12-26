@@ -49,6 +49,42 @@ The time words must govern the order. Words after "that", "saying" or "says", wo
 
 While a task runs, only a place the user names is taken. Other typed words join the task.
 
-## 5. Not built here
+## 5. Instant commands
 
-Instant commands (undo, new tab, scroll, go to an address, search the web), "use Sonnet" by voice, speech out as soon as the first sentence is complete, the second transcription pass and `live` in `heard` belong to a follow-up unit. A sentence cut before its order is complete ("Robin, every Monday" … "send my files") is not joined: only the pause and the words that need more hold it.
+A whole phrase, and only the whole phrase, is done at once: no model, no plan. Code: `grammar::instant` (the table), `sites::address` and `sites::search_url` (links), `engine.rs` (`quick_for`: who said it, where, when), `hands.rs` (`Hook::Quick`: the check and the action).
+
+**Who.** The user's own words: said with the name, after the microphone button (`listen`), or typed. Never room talk without the name. Never pasted text: when any part of a typed text was pasted, no part of it is an instant command, and the router and shortcuts skip it too (I31). Not while a task runs (the words then join it as before), not while a lesson, a guide or a drawing takes the words, and not with `instant_commands` off.
+
+**What.** Keys, in any app: undo, redo, copy, copy that, select all, find, zoom in, zoom out, new window, open a new window. Paste, paste it, save and save it ask (below). In browsers, Finder, Terminal and iTerm: new tab, open a new tab, open new tab, close tab, close this tab, close the tab, next tab, previous tab. Only in browsers: reload, reload the page, refresh, refresh the page and reopen closed tab (Cmd-Shift-T hides the tab bar in Finder). In browsers and Finder: go back, go forward. The app in front when the sentence is final must be one of them, and the look that comes for the key must still show one: else nothing is pressed and the card says so. "Reload" in an app that is no browser is still Robin's own restart, and "reload yourself" always is.
+
+Scrolling: scroll up, down, left or right (5 lines), with a bit or a little (2), a lot (15), more (5) or a page (25). It scrolls what is under the pointer. Within 15 s of the last scroll (`REPEAT_MS`, inclusive, each scroll starts it again): again (the same), more (5), a little more and a bit more (2), page up and page down (25 in their own direction). After the 15 s they are ordinary words.
+
+Links: open, launch, start, go to, switch to or open up an address, with the same weight as "open X". A name that an app or a site of `sites.rs` has stays the grammar's own ("go to GitHub", "switch to Calculator", "open up Wikipedia"). `search the web for X` and `google X` open the search page of the default browser, with the user's words only.
+
+An address is a name with a known ending (`github.com`, or "github dot com" when spoken, with "slash" and "colon" for a path and a port), `localhost`, a `.local` name or an IP address. It opens with `https`, or with `http` for this Mac and the private networks (127, 10, 172.16 to 172.31, 192.168). An explicit `http` for a public name becomes `https`. It is no address, and so a task for the planner and its check, when it is: a name that can be a file (`notes.md`, `build.sh`, `Safari.app`, `logo.ai`, `Makefile.in`: the endings of `FILE_ENDINGS`, unless the site is one `sites.rs` knows), another scheme (`file:`, `javascript:`, `data:`, `ftp:`, `ssh:`, `smb:`, `mailto:`, `x-apple.systempreferences:`), a path on this Mac, a name with `@`, a space, a backslash, a letter outside ASCII or `xn--`, a doubtful number (`999.1.1.1`, `010.0.0.1`, port 0), or more words than the address.
+
+**The check.** Each command is a task of one action, `Hook::Quick`, which `Hands` judges as it judges a model's line: `check`, the rules of `rules.md`, ignored apps, the OK card and its invalidation (a touched card looks again and asks again, and a changed app, a click or a key withdraws it), `execute` and `act_cancel`. The look asks for no picture. It ends with the result of its action: a failure or an unknown result ends it with a card and is never tried again, and no model is asked at any point. A link is judged by the user's words: github.com after "go to github.com" goes, the same address after other words asks, and so does a private address (the card shows it). Paste asks unless the focus is an empty text field, and save asks unless the window is called "Untitled". The task is not what "again" or a correction refers to later, and it leaves what was dropped on the mark for the next task.
+
+`remove the arrow` takes the newest arrow off the ink (`clear_ink{only:"arrow"}`). It changes no app (I29).
+
+## 6. Models by voice
+
+Whole phrase only, with the name, after the microphone button, or typed (`providers::spoken` reads it, `route::model_reply` answers): "use Sonnet", "use Haiku for tasks", "use Sonnet for answers", "use Sonnet this time", "go back to automatic", "which model are you using?". The scope is in the words:
+
+| Said | Effect | Kept |
+|---|---|---|
+| "use X" | `model_hands`, `model_answers` and `model_drawing` for every role that X can do | settings.json, written by the app |
+| "use X for tasks / answers / drawing" | that role alone | settings.json |
+| "use X this time", "… for tasks this time" | the next request (of that role) alone, as one model with no fallback or escalation | until used. A pick of one role is not used up by another |
+| "go back to automatic" | null for the roles | settings.json |
+| "which model are you using?" | each role: the pick, or "automatic, now" and the model | |
+
+A running task keeps its model, and the card says which ("The task that runs keeps Haiku."). A model that is not set up changes nothing and answers "Opus isn't set up." with a Settings button (a `task_state` with `fix: "provider"`: there is no card with a Settings button yet). A model that cannot do the role answers "Opus can't do drawing." A one-time pick of the drawing model is refused: it runs all the time. A longer request that names a model ("use Sonnet to write a poem") is a task and changes nothing. The settings stay untouched until the app has written them: the card says what will hold.
+
+## 7. Speech out
+
+The first full sentence of an answer is said when it is over, which is when the text that follows it has begun (`look::first_sentence`: after a full stop, question mark or exclamation mark with a space and a capital or digit after it, not after "Dr.", "e.g.", a single letter or a list number). It goes as `speak{id: "an.<id>"}`. The rest goes when the answer is whole, as `an.<id>.2`, and nothing is said twice. An answer of one sentence is said whole as before. When the whole answer does not begin with the sentence that was said (another model took over), it is said whole under `.2`. Esc on the answer (`card_closed`) stops both ids in the app, also the second when it is still to come. "Robin, clear" while the answer arrives stops what began, with `speak_stop`.
+
+## 8. Not built here
+
+The second transcription pass and `live` in `heard`. The prepared look (`Hands::prepare`, I27) does not exist in `hands.rs` yet: an instant command takes its own look, without a picture, when it is said. A sentence cut before its order is complete ("Robin, every Monday" … "send my files") is not joined: only the pause and the words that need more hold it. A provider that is not in the picker (a Gemini row of PK3b) is not a model name yet, so "use Gemini" is an ordinary request.

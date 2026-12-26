@@ -24,6 +24,7 @@ def write(name, **app):
     d["app"] = dict({"apps": ["Mail=com.apple.mail", "Slack=com.tinyspeck.slackmacgap", "Notes=com.apple.notes", "Safari=com.apple.Safari"], "apps_md": apps}, **app)
     json.dump(d, open(f"{tmp}/{name}.json", "w"))
 write("tasks")
+write("general")
 write("tasks-editing", app_draft={"id": "com.apple.mail", "text": "Use the Send button, not Return.\nIgnore drafts."})
 write("tasks-too-long", app_draft={"id": "com.apple.notes", "text": "x" * 230})
 d = json.loads(json.dumps(base))
@@ -48,5 +49,5 @@ shot tasks-editing tasks
 shot tasks-too-long tasks
 shot tasks-locked tasks
 shot tasks-older tasks
-shot tasks general
+shot general general
 ls "$OUT"

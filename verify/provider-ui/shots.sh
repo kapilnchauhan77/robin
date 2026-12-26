@@ -49,8 +49,8 @@ shot() {
 }
 shot status status
 shot general general
-shot sheet-clear general
-shot sheet-gemini general
-shot sheet-custom general
-shot sheet-network general
+shot sheet-clear status
+shot sheet-gemini status
+shot sheet-custom status
+shot sheet-network status
 ls "$OUT"

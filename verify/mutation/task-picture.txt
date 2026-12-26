@@ -1,0 +1,19 @@
+$ CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q --locked --offline -p robind --lib --bin robind -- task_picture_policy
+mutate task-picture
+files crates/robind/src/main.rs, crates/robind/src/hands.rs, crates/robind/src/hands/lines.rs
+planted 4 edits from the list you wrote.
+killed    4. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     4 of 4 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    crates/robind/src/main.rs:114  edit: Ignore the configured image size when settings change.. exit 101
+  killed    crates/robind/src/hands.rs:2263  edit: Use a late screenshot after the user selected Never.. exit 101
+  killed    crates/robind/src/hands/lines.rs:98  edit: Send an already queued picture after consent was removed.. exit 101
+  killed    crates/robind/src/hands.rs:1848  edit: Leave the task stuck without a way to enable screenshots.. exit 101

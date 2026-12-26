@@ -120,9 +120,11 @@ struct KeyRecorder: View {
     var name: String
     var shown: String
     var record: (String) -> Void
-    @State private var recording = false
-    @State private var hint: String?
-    @State private var monitor: Any?
+    // Select the property wrapper on toolchains that ship the State macro declaration without its plugin.
+    private typealias RecorderState<Value> = SwiftUI.State<Value>
+    @RecorderState private var recording = false
+    @RecorderState private var hint: String?
+    @RecorderState private var monitor: Any?
 
     var body: some View {
         HStack(spacing: 8) {

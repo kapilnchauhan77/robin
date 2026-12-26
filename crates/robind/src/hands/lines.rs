@@ -917,11 +917,17 @@ impl Hands {
             Ok(()) => run.stream = Stream::Closed,
             Err(e) => {
                 // A model that is down ends the task at once, as for a JSON answer.
-                if let Some(text) = look::model_down(&e).filter(|_| run.ran == 0 && run.results.is_empty()) {
+                if let Some(text) = look::model_down(&e).filter(|_| run.ran == 0 && run.results.is_empty() && !matches!(t.phase, Phase::Act { .. })) {
                     self.end(now, "failed", "no_model", Some((text, true)), &mut out);
                     return out;
                 }
+                // I11: a partial turn cannot authorize later actions. Keep the one already sent
+                // until we know its result. Never accept a completion from a failed turn.
                 run.stream = Stream::Failed(e);
+                run.done = None;
+                run.wait_until = None;
+                run.front_until = None;
+                t.clear_queue();
             }
         }
         self.drive(now, &mut out);
@@ -951,10 +957,9 @@ impl Hands {
             run.abort = true;
             return self.drive(now, out);
         }
-        // The model did not finish: what it wrote runs, then a look.
+        // The model did not finish. Discard anything it has not started.
         run.stream = Stream::Failed("model_timeout".into());
-        run.shut = true;
-        run.abort = run.queue.is_empty();
+        t.clear_queue();
         self.drive(now, out);
     }
 
@@ -1791,7 +1796,9 @@ mod tests {
         let o = end_stream(&mut h, 1410.0, &job);
         let (id, look) = cap(&o).expect("a look follows the batch");
         let st = look.settle.expect("after an action the look waits for a change");
-        assert_eq!((st.base.as_deref(), st.own.as_deref(), st.stable), (Some("9f3a0c12"), Some("e9"), false));
+        assert_eq!((st.base.as_deref(), st.own.as_deref()), (Some("9f3a0c12"), Some("e9")));
+        assert!(st.stable, "opening an app requires two matching views even after typing");
+        assert_eq!(st.max_ms, 1500);
         // The look shows the text: done is proved without another model turn.
         let mut body = el("e9", "AXTextArea", "Note body", 100.0, 100.0);
         body.value = Some("buy milk".into());
@@ -2108,21 +2115,25 @@ mod tests {
         assert_eq!(turns(&h), 1, "a retry is not a new turn");
         end_failed(&mut h, 1200.0, &job2, "model");
         assert_eq!(h.mode(), Mode::Idle, "failed twice");
-        // A line ran, then the stream broke: a look, not the same turn again.
+        // A line ran, a second is in flight and a third is queued when the stream breaks.
         let mut h = hands();
         let job = start(&mut h, "tidy up", 1000.0);
-        let o = write(&mut h, 1100.0, &job, "click e4\nclick e9\n", 100);
+        let o = write(&mut h, 1100.0, &job, "click e4\nclick e9\nclick e4\n", 100);
         let (id, _) = acts(&o).remove(0);
-        result(&mut h, 1200.0, &id, Some(after("Notes", "All iCloud")));
-        let o = h.on_stream_end(1300.0, &job.id, job.attempt, Err("model".into()));
+        let o = result(&mut h, 1200.0, &id, Some(after("Notes", "All iCloud")));
         let a = acts(&o);
-        assert_eq!(a.len(), 1, "the line that was written still runs");
+        assert_eq!(a.len(), 1, "the second line starts when the first click succeeds");
+        assert_eq!(a[0].1["el"], "e9");
+        let lost = h.on_stream_end(1300.0, &job.id, job.attempt, Err("model".into()));
+        assert!(acts(&lost).is_empty() && cap(&lost).is_none(), "wait for the click already sent");
         let o = result(&mut h, 1400.0, &a[0].0, Some(after("Notes", "All iCloud")));
+        assert!(acts(&o).is_empty(), "the queued click must not run after the stream fails");
         assert!(h.take_jobs().is_empty(), "never the same turn again");
         let (cid, _) = cap(&o).expect("a look");
         h.on_screen(1600.0, &screen(&cid, "Notes", notes_els()));
         let job2 = h.take_jobs().pop().unwrap();
-        assert!(job2.content[1]["text"].as_str().unwrap().contains("note: your answer broke off"));
+        let prompt = job2.content[1]["text"].as_str().unwrap();
+        assert!(prompt.contains("note: your answer broke off") && prompt.contains("did: 1 ok, 2 ok, 3 not run"), "{prompt}");
     }
 
     fn end_failed(h: &mut Hands, now: f64, job: &Job, why: &str) -> Vec<Out> {

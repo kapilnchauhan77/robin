@@ -278,6 +278,7 @@ extension Tests {
     private static func returnEscAndUpInTheField() {
         let r = Rig()
         r.bar.open(keyboard: true)
+        check(!r.bar.control(r.bar.field, textView: r.bar.editor, doCommandBy: #selector(NSResponder.moveUp(_:))) && !r.bar.historyIsOpen, "Up with no rows is the field's")
         func esc() { _ = r.bar.control(r.bar.field, textView: r.bar.editor, doCommandBy: #selector(NSResponder.cancelOperation(_:))) }
         r.bar.field.stringValue = "half a thought"
         let n = r.sent.all.count
@@ -296,9 +297,8 @@ extension Tests {
         r.now = r.now.addingTimeInterval(3)
         esc()
         check(r.bar.currentFace.status == "Press Esc again to stop", "and one a long time later is a first again")
-        // Up opens the history once it has rows.
+        // The first working label has already created a history row.
         r.bar.field.stringValue = ""
-        check(!r.bar.control(r.bar.field, textView: r.bar.editor, doCommandBy: #selector(NSResponder.moveUp(_:))) && !r.bar.historyIsOpen, "Up with no rows is the field's")
         r.bar.field.stringValue = "x"
         _ = r.bar.control(r.bar.field, textView: r.bar.editor, doCommandBy: #selector(NSResponder.insertNewline(_:)))
         r.state("working", label: "Opening", id: "h5")

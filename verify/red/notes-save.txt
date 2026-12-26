@@ -1,0 +1,9 @@
+# made by 100x verify mutate
+# command: bash verify/tasks.sh
+# defect: native/macos/Robin/Sources/SettingsModel.swift:1843 edit: Silently lose the draft on an unreadable save.
+# exit: 1
+# digest: 50eb6f8106c29c65
+FAIL  notes-save. a planted defect made the check fail at native/macos/Robin/Sources/SettingsModel.swift:1843: edit: Silently lose the draft on an unreadable save. (exit 1)
+FAILED line 268: Save reports the newly unreadable file
+FAILED line 273: failed Save keeps both the original bytes and the draft
+2 failed

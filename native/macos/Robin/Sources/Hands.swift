@@ -303,6 +303,8 @@ final class Hands {
             if !out.ok && act.typed > 0 { out.typed = act.typed }
             // An older robind, which sends no `expect`, does not read it.
             if act.expect != nil {
+                // A cancellation before the first event and one mid-step have the same result on this protocol.
+                if out.error == ActStop.error { out.error = "interrupted" }
                 let arrived = await self.focusMoved(act)
                 if !act.dropped { out.after = self.inFrontNow(act.task, snapshot: a["snapshot"] as? String, focus: arrived) }
             }

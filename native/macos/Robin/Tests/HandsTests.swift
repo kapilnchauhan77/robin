@@ -636,6 +636,8 @@ extension Tests {
         s.focus = note
         var a = r.act(["kind": "wait", "ms": 15_000], id: "h2.3") { r.hands.cancel("h2.2"); r.hands.cancel("h2.3") }
         check(a["error"] as? String == "interrupted", "a wait ends at act_cancel")
+        let legacy = r.act(["kind": "wait", "ms": 15_000], expect: nil, id: "h2.8") { r.hands.cancel("h2.8") }
+        check(legacy["error"] as? String == "stopped" && legacy["after"] == nil, "an older daemon gets the original cancellation response")
         r.onPause = { n in if n == 2 { r.hands.cancel("h2.4") } }
         a = r.act(["kind": "type", "text": String(repeating: "abcd", count: 20)], id: "h2.4")
         check(a["error"] as? String == "interrupted" && a["typed"] as? Int == 32 && s.text(note)?.count == 32, "and so does a text")

@@ -26,6 +26,7 @@ use robind::monitor::{self, MOut, Monitor};
 use robind::notify::{self, Decide, NOut, Notify};
 use robind::offers::{CardsUp, Offers, Unasked};
 use robind::proactive::{self, Trigger, TriggerKind};
+use robind::http_model::ProviderHub;
 use robind::providers::{self, Chains, States};
 use robind::reach::endpoint::{self, Inbound};
 use robind::reach::Msg;
@@ -33,7 +34,7 @@ use robind::remote::{self, Remote};
 use robind::rules::{self, FileStatus, Live, Me, Rules};
 use robind::sign_in::{self, Account, End, SignIn};
 use robind::settings::{
-    self, Activity, ActivityStatus, Ai, AiStates, AiStatus, Connectors, JobState, MeState, Models, People, PeopleStatus, Role, RulesState, Server, Settings, State, Work,
+    self, Activity, ActivityStatus, Ai, AiStates, AiStatus, Connectors, JobState, MeState, Models, People, PeopleStatus, ProviderCode, Role, RulesState, Server, Settings, State, Work,
 };
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
@@ -182,6 +183,8 @@ enum Ev {
     Settings,
     /// A sign-in check answered: which AI, the check's number and what it found.
     Account(Ai, u32, Account),
+    /// A connection test or a model list of a provider ended: `provider_done`.
+    Provider(Outgoing),
 }
 
 /// The code an explain tour is about.
@@ -306,6 +309,10 @@ struct Brains {
     hands_wait: Option<String>,
     /// Which AIs were on this Mac when `chains` was made.
     found: States,
+    /// The providers over HTTP: their addresses, the user's consent and keys from the Keychain, and why each failed last.
+    provider_hub: ProviderHub,
+    /// Connection tests and model lists that are running.
+    provider_jobs: u32,
     question: Option<Asked>,
     task: Option<Asked>,
     model_card: Option<ModelCard>,
@@ -375,6 +382,8 @@ struct Brains {
     agents: Agents,
     /// Agent runs in flight by job id, aborted when cancelled and at shutdown (which kills each run's process group).
     agent_runs: Vec<(String, tokio::task::AbortHandle)>,
+    /// Runs of jobs that wait for a place (jobs.rs holds their names): they start in the order they came.
+    job_wait: Vec<agents::Job>,
     /// Background jobs (docs/JOBS.md), their code map runs, and the maps just made (for the tours that wait on them).
     jobs: Jobs,
     job_runs: Vec<(String, tokio::task::AbortHandle)>,
@@ -510,7 +519,13 @@ impl Brains {
         }
         let codex = new.ask_codex() || Chains { hands, strong, ..new.clone() }.ask_codex();
         let current = Brain::current();
-        let moved = current.ais().refresh(codex);
+        let mut moved = current.ais().refresh(codex);
+        // A provider whose address changed has no consent at the new one, and keeps no conversation at the old.
+        let changed = self.provider_hub.set(s);
+        moved |= current.ais().use_providers(&self.provider_hub, &changed);
+        if !changed.is_empty() {
+            self.read_providers(None);
+        }
         if new.background != self.chains.background {
             current.with_chain(new.background.clone()).install();
         }
@@ -530,6 +545,56 @@ impl Brains {
         self.strong_model = first_model(&new.strong);
         self.hands_brain = current.with_chain(new.strong.clone());
         self.chains = new;
+    }
+
+    /// Reads the Keychain items of one provider, or of all, beside the loop. The settings window shows the result at its
+    /// next look for changes.
+    fn read_providers(&self, only: Option<&str>) {
+        let (hub, only) = (self.provider_hub.clone(), only.map(str::to_string));
+        tokio::task::spawn_local(async move { hub.refresh(only.as_deref()).await });
+    }
+
+    /// The app wrote or removed the Keychain item of a provider: what was read of it is dropped, and read again.
+    fn provider_key_changed(&mut self, provider: &str) {
+        let Some(row) = providers::table(provider) else { return };
+        self.provider_hub.forget(row.id);
+        eprintln!("robind: provider {} item changed", row.id);
+        self.read_providers(Some(row.id));
+    }
+
+    /// A connection test (`test`) or a model list of a provider. The answer is `provider_done` with the same id. It asks
+    /// the provider only with what the user set up: a test holds one fixed question and nothing else.
+    fn provider_job(&mut self, id: i64, provider: String, model: String, test: bool) -> Vec<Out> {
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(45);
+        const MAX_JOBS: u32 = 4;
+        let done = |ok: bool, code: Option<ProviderCode>, first_ms: Option<u64>, models: Vec<String>| Out::Send(Outgoing::ProviderDone { id, ok, code, first_ms, models });
+        let valid = providers::table(&provider).is_some() && (model.is_empty() || settings::split_model(&format!("{provider}/{model}")).is_some());
+        if !valid {
+            return vec![done(false, Some(ProviderCode::NoModel), None, vec![])];
+        }
+        if self.provider_jobs >= MAX_JOBS {
+            return vec![done(false, Some(ProviderCode::Overloaded), None, vec![])];
+        }
+        self.provider_jobs += 1;
+        let (hub, tx) = (self.provider_hub.clone(), self.ev_tx.clone());
+        tokio::task::spawn_local(async move {
+            let ran = tokio::time::timeout(LIMIT, async {
+                if test { hub.test(&provider, &model).await.map(|ms| (Some(ms), vec![])) } else { hub.models(&provider).await.map(|m| (None, m)) }
+            })
+            .await;
+            let ran = ran.unwrap_or_else(|_| Err(format!("{provider}_offline")));
+            // A code, a time and names of models: never what the provider said.
+            let kind = |e: &str| e.split_once('_').and_then(|(_, k)| providers::code_of(k));
+            let msg = match ran {
+                Ok((first_ms, models)) => Outgoing::ProviderDone { id, ok: true, code: None, first_ms, models },
+                Err(e) => {
+                    eprintln!("robind: provider {} {} failed ({})", provider, if test { "test" } else { "model list" }, e.split_once('_').map_or("model", |(_, k)| k));
+                    Outgoing::ProviderDone { id, ok: false, code: kind(&e), first_ms: None, models: vec![] }
+                }
+            };
+            let _ = tx.send(Ev::Provider(msg));
+        });
+        vec![]
     }
 
     /// An AI was installed or Claude went since the last look: the roles ask the models they have with it. A Codex that
@@ -595,7 +660,7 @@ impl Brains {
         let card = outs.iter().position(|o| matches!(o, Out::Send(Outgoing::Card { error: true, .. } | Outgoing::AnswerCard { error: true, .. })));
         let ready = self.model_states();
         let (Some(at), Some(t)) = (card, providers::trouble(&code, &ready)) else { return outs };
-        if t.offer == providers::Offer::PickModel && providers::instead(role, &self.applied, &ready).is_empty() {
+        if t.offer == providers::Offer::PickModel && providers::instead(role, &self.applied, &ready, &self.provider_hub.states()).is_empty() {
             return outs;
         }
         // The half of an answer that is up already goes.
@@ -624,7 +689,7 @@ impl Brains {
         let mut outs = vec![];
         let once = match (c.offer, option.and_then(|i| c.models.get(i))) {
             (providers::Offer::PickModel, None) => {
-                let models = providers::instead(c.role, &self.applied, &self.model_states());
+                let models = providers::instead(c.role, &self.applied, &self.model_states(), &self.provider_hub.states());
                 let text = if c.role == Role::Hands { "Which model for tasks from now on?" } else { "Which model for questions from now on?" };
                 return (vec![self.model_choice(now, c.role, c.offer, text.into(), models)], false);
             }
@@ -687,6 +752,7 @@ impl Brains {
         hands_settings(&mut self.hands, &new);
         // Region "dot".
         self.dot.set_settings(new.dot_channel.value, new.dot_confirmed.value.as_deref());
+        self.dot.set_mail(new.dot_address.value.as_deref(), new.dot_from.value.as_deref());
         outs
     }
 
@@ -920,7 +986,8 @@ impl Brains {
         let connectors = self.connectors.state();
         let restart = [("connectors", connectors.rev != self.connectors_rev)];
         let ai = self.ai_states();
-        let choices = providers::choices(&self.applied, &States { codex: ai.codex.state, claude: ai.claude.state });
+        let provider_states = self.provider_hub.states();
+        let choices = providers::choices(&self.applied, &States { codex: ai.codex.state, claude: ai.claude.state }, &provider_states);
         let servers = self.hub.as_ref().map(Hub::states).unwrap_or_default();
         let mut jobs: Vec<&jobs::Job> = self.job_runs.iter().chain(&self.agent_runs).filter_map(|(id, _)| self.jobs.get(id)).collect();
         jobs.sort_by(|a, b| a.started.total_cmp(&b.started));
@@ -942,7 +1009,7 @@ impl Brains {
             ai,
             models: self.models(),
             choices,
-            providers: vec![],
+            providers: provider_states,
             connectors: Connectors::new(
                 connectors.state,
                 *self.connectors.get(),
@@ -1066,6 +1133,7 @@ impl Brains {
         // This looks up the apps that the lines mean: "Zoom" is also what came from zoom.us. A file that was read again
         // needs it whatever line changed.
         self.hands.set_context(rules.clone(), self.me.get());
+        self.dot.follow_rules(&rules);
         let ignored = rules.ignored();
         let more = ignored.more_than(&self.ignored_seen);
         self.ignored_seen = ignored;
@@ -1224,6 +1292,11 @@ impl Brains {
                 JOut::Audit(v) => res.push(Out::Audit(v)),
                 JOut::Kill { id } => {
                     eprintln!("robind: jobs kill {id}");
+                    // A job that never started: its run is dropped, and nothing was written.
+                    if let Some(i) = self.job_wait.iter().position(|j| j.id == id) {
+                        self.job_wait.remove(i);
+                        self.agents.cancelled(now_ms(), &id);
+                    }
                     if let Some(i) = self.job_runs.iter().position(|(j, _)| *j == id) {
                         self.job_runs.remove(i).1.abort();
                     }
@@ -1280,6 +1353,7 @@ impl Brains {
     /// Use the cards already sent this tick, including updates from jobs.
     fn dot_screen(&mut self, connected: bool) {
         let now = now_ms();
+        self.dot.set_connected(connected);
         let free = connected && !self.teach.active() && self.screen.waiting(now).is_none_or(|id| self.dot.owns(id));
         self.dot.set_screen(free, !self.busy() && !self.screen.reading(now));
     }
@@ -1483,7 +1557,7 @@ impl Brains {
         let prompt = doc.as_deref().map_or_else(codemap::prompt, codemap::doc_prompt);
         let job = agents::Job {
             id: id.clone(), agent: agents::Agent::Codex, args: codemap::codex_args(&raw, prompt), stdin: None, cwd: root.clone(), mkdir: false, answer_file: raw.clone(),
-            robin_codex_home: true, claude_json: false, timeout_ms: CODEMAP_TIMEOUT_MS, track: None,
+            robin_codex_home: true, claude_json: false, timeout_ms: CODEMAP_TIMEOUT_MS, track: None, copy_of: None,
         };
         let tx = self.ev_tx.clone();
         let jid = id.clone();
@@ -1567,7 +1641,8 @@ impl Brains {
             card_up: self.cards_up().besides(Unasked::Agents),
             quiet: proactive::in_quiet_hours(&self.rules.get(), s, proactive::local_offset_secs(s)),
             screen_free: self.screen.free(now),
-            jobs_full: self.jobs.running() >= jobs::MAX_JOBS,
+            // A job that finds both places taken waits: only a full line refuses.
+            jobs_full: self.jobs.running() >= jobs::MAX_JOBS && !self.jobs.can_wait(),
         }
     }
 
@@ -1598,30 +1673,16 @@ impl Brains {
                         let _ = tx.send(Ev::AgentsScanned(id, sessions, project));
                     });
                 }
-                GOut::Run(job) => {
-                    eprintln!("robind: agents run {} {}", job.id, job.agent.as_str());
-                    // A hand-off or a message is a job (docs/JOBS.md): its card, ETA and status come from jobs.rs.
-                    if let Some((kind, label)) = &job.track {
-                        self.jobs.set_screen_free(!self.busy() && self.screen.free(now_ms()));
-                        self.jobs.claim(job.stdin.as_deref().filter(|_| *kind == jobs::Kind::Research));
-                        let r = self.jobs.start(now_ms(), &job.id, *kind, label, 0, jobs::Then::Agents, None);
-                        res.extend(self.jobs_outs(r));
-                        // jobs.rs refused it (no room): it never runs.
-                        if self.jobs.get(&job.id).is_none() {
-                            eprintln!("robind: agents run {} refused", job.id);
-                            self.agents.cancelled(now_ms(), &job.id);
-                            continue;
-                        }
-                    }
+                GOut::Run(job) => res.extend(self.run_agent(job)),
+                GOut::FindProject { id, name } => {
                     let tx = self.ev_tx.clone();
-                    self.agent_runs.retain(|(_, h)| !h.is_finished());
-                    let id = job.id.clone();
-                    let h = tokio::task::spawn_local(async move {
-                        let id = job.id.clone();
-                        let r = run_agent_job(job).await;
-                        let _ = tx.send(Ev::AgentJobDone(id, r));
+                    tokio::task::spawn_blocking(move || {
+                        let home = home_dir();
+                        let folders = project_folders(&home);
+                        let project = agents::exact_project(&name, &folders, &home).map(|path| agents::Project { path, new: false });
+                        eprintln!("robind: agents project found={}", project.is_some());
+                        let _ = tx.send(Ev::AgentsScanned(id, vec![], project));
                     });
-                    self.agent_runs.push((id, h.abort_handle()));
                 }
                 GOut::OpenSession { session, cwd } => {
                     let tx = self.ev_tx.clone();
@@ -1649,6 +1710,62 @@ impl Brains {
                     }
                 }
             }
+        }
+        res
+    }
+
+    /// Starts an agent run, or lets it wait for a place when both are taken. A hand-off or a message is a job
+    /// (docs/JOBS.md): its card, ETA and status come from jobs.rs.
+    fn run_agent(&mut self, job: agents::Job) -> Vec<Out> {
+        let mut res = vec![];
+        eprintln!("robind: agents run {} {}", job.id, job.agent.as_str());
+        if let Some((kind, label)) = &job.track {
+            self.jobs.set_screen_free(!self.busy() && self.screen.free(now_ms()));
+            if !self.jobs.room() && self.jobs.can_wait() {
+                eprintln!("robind: agents run {} waits", job.id);
+                let r = self.jobs.wait(now_ms(), &job.id, *kind, label);
+                res.extend(self.jobs_outs(r));
+                self.job_wait.push(job);
+                return res;
+            }
+            self.jobs.claim(job.stdin.as_deref().filter(|_| *kind == jobs::Kind::Research));
+            let r = self.jobs.start(now_ms(), &job.id, *kind, label, 0, jobs::Then::Agents, None);
+            res.extend(self.jobs_outs(r));
+            // jobs.rs refused it (no room and no line): it never runs.
+            if self.jobs.get(&job.id).is_none() {
+                eprintln!("robind: agents run {} refused", job.id);
+                self.agents.cancelled(now_ms(), &job.id);
+                return res;
+            }
+        }
+        let tx = self.ev_tx.clone();
+        self.agent_runs.retain(|(_, h)| !h.is_finished());
+        let id = job.id.clone();
+        let h = tokio::task::spawn_local(async move {
+            let id = job.id.clone();
+            let (steps_tx, sid) = (tx.clone(), id.clone());
+            let mut told = 0;
+            // `--json` events are the steps of the job. Nothing of them is kept.
+            let r = run_agent_job_counting(job, move |n| {
+                if n >= told + 5 {
+                    told = n;
+                    let _ = steps_tx.send(Ev::JobSteps(sid.clone(), n));
+                }
+            })
+            .await;
+            let _ = tx.send(Ev::AgentJobDone(id, r));
+        });
+        self.agent_runs.push((id, h.abort_handle()));
+        res
+    }
+
+    /// A place came free: the job that waited longest starts, after the same checks as any other.
+    fn start_waiting(&mut self) -> Vec<Out> {
+        let mut res = vec![];
+        while let Some(id) = self.jobs.next_waiting() {
+            let Some(i) = self.job_wait.iter().position(|j| j.id == id) else { continue };
+            let job = self.job_wait.remove(i);
+            res.extend(self.run_agent(job));
         }
         res
     }
@@ -1724,13 +1841,6 @@ fn ps_parent(pid: i32) -> Option<(i32, String)> {
     Some((pp.trim().parse().ok()?, exe.trim().to_string()))
 }
 
-/// One agent run (docs/AGENTS.md): the agent's own CLI in the folder, prompt on stdin, with `ROBIN_AGENT_JOB` set so its hooks
-/// stay quiet, the usual tool folders on PATH (a login item gets a bare one), killed at the time limit. The answer:
-/// Codex's `-o` file or the standard output, saved to the answer file when there is one. Untrusted: shown only.
-async fn run_agent_job(job: agents::Job) -> Result<agents::Done, String> {
-    run_agent_job_counting(job, |_| {}).await
-}
-
 /// PATH with the usual tool folders first.
 fn tool_path(home: &std::path::Path) -> std::ffi::OsString {
     let mut path: Vec<PathBuf> = [".local/bin", ".cargo/bin", ".bun/bin"].iter().map(|d| home.join(d)).collect();
@@ -1739,7 +1849,9 @@ fn tool_path(home: &std::path::Path) -> std::ffi::OsString {
     std::env::join_paths(path).unwrap_or_default()
 }
 
-/// [`run_agent_job`], counting the output lines (Codex `--json` events) as the job's progress.
+/// One agent run (docs/AGENTS.md): the agent's own CLI in the folder, prompt on stdin, with `ROBIN_AGENT_JOB` set so its hooks
+/// stay quiet, the usual tool folders on PATH (a login item gets a bare one), killed at the time limit. The answer:
+/// Codex's `-o` file or the standard output, saved to the answer file when there is one. Untrusted: shown only.
 async fn run_agent_job_counting(job: agents::Job, on_line: impl FnMut(u32)) -> Result<agents::Done, String> {
     let bin = match job.agent {
         agents::Agent::Claude => robind::brain::find_claude(),
@@ -2021,6 +2133,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let chains = Chains::of(&applied, &found);
     let ais = brain::Ais::default();
     ais.refresh(chains.ask_codex());
+    let provider_hub = ProviderHub::real();
+    let changed = provider_hub.set(&applied);
+    ais.use_providers(&provider_hub, &changed);
     ais.brain(chains.background.clone()).install();
     let spares = std::env::var("ROBIN_LOOK_SPARES").ok().and_then(|s| s.parse().ok()).unwrap_or(2usize);
     let look_model = applied.named.look.clone().unwrap_or_else(|| "haiku".into());
@@ -2138,12 +2253,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // This looks up the apps on the ignore list: `ignored_seen` starts with all of their names.
     hands.set_context(rules_live.get(), me_live.get());
     let mut b = Brains {
-        look, pool, hands, fast, strong: None, strong_model, hands_brain, chains, found, hands_wait: None, question: None, task: None, model_card: None, once: None, drawing: None, hub, tools_asked: false, mem, offers: Offers::new(),
+        look, pool, hands, fast, strong: None, strong_model, hands_brain, chains, found, hands_wait: None, provider_hub, provider_jobs: 0, question: None, task: None, model_card: None, once: None, drawing: None, hub, tools_asked: false, mem, offers: Offers::new(),
         ignored_seen: rules_live.get().ignored(), rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, front_sent: Default::default(), tool_call: None, ambient_job: None, ambient_check: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![], model_jobs: vec![], kept: Default::default(),
         notify: Notify::started(now_ms()), notify_card: None, notify_job: None, notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, agents: Agents::new(home_dir()), ev_tx: ev_tx.clone(),
         contacts: Contacts::start(applied.remember_people.value, names_dir.clone()), names_dir, stored_count: 0, names_dirty: true, forget_card: None,
         history: History::start(home_run, history::default_dir()), history_job: None,
-        agent_runs: Vec::new(),
+        agent_runs: Vec::new(), job_wait: Vec::new(),
         jobs: Jobs::new(Some(jobs::history_path(&home_dir()))), job_runs: Vec::new(), recent: codemap::Recent::default(), speech: Default::default(), screen: Default::default(), later: Default::default(), next_job: 0,
         explain_glance: None, explain_card: None, folders: vec![], eval: eval_mode,
         voice_on: applied.speak_answers.value, settings: settings_live, applied, connectors_rev: connectors.state().rev, connectors,
@@ -2153,7 +2268,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     b.count_stored();
     b.dot.set_eval(eval_mode);
+    b.dot.follow_rules(&b.rules.get());
+    if home_run {
+        b.agents.restore(now_ms());
+    }
     b.dot.set_settings(b.applied.dot_channel.value, b.applied.dot_confirmed.value.as_deref());
+    b.dot.set_mail(b.applied.dot_address.value.as_deref(), b.applied.dot_from.value.as_deref());
     eprintln!("robind: contacts {}", b.contacts.as_ref().map_or(0, Contacts::len));
     eprintln!("robind: history {}", b.history.as_ref().map_or(0, History::len));
     // An eval drives the desktop alone: no demo Run card, no guide over the socket.
@@ -2860,6 +2980,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         agents::Hook::Ask { .. } => "ask",
                         agents::Hook::DocAsk { .. } => "doc question",
                         agents::Hook::Reply(_) => "reply",
+                        agents::Hook::Code { .. } => "code",
                     });
                     if let agents::Hook::Ask { question, .. } = &h {
                         let hc = b.history_context(question, &mut queue);
@@ -3559,7 +3680,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         flush(outs, &client, &mut audit, &mut b, &dg);
                         let g = b.agents_gate(now_ms());
                         let r = b.agents.on_job_done(now_ms(), &id, res, g);
-                        let outs = b.agents_outs(r);
+                        let mut outs = b.agents_outs(r);
+                        outs.extend(b.start_waiting());
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                     Ev::AgentNoWindow(pid, cwd) => {
@@ -3603,6 +3725,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         if why.is_some() {
                             outs = b.news(outs);
                         }
+                        outs.extend(b.start_waiting());
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
                     Ev::NotifyDecided(id, res) => {
@@ -3619,6 +3742,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Ev::Settings => {
                         let outs = b.apply_settings(now_ms());
                         flush(outs, &client, &mut audit, &mut b, &dg);
+                    }
+                    Ev::Provider(msg) => {
+                        b.provider_jobs = b.provider_jobs.saturating_sub(1);
+                        flush(vec![Out::Send(msg)], &client, &mut audit, &mut b, &dg);
                     }
                     Ev::Inject(text) => {
                         eprintln!("robind: injected transcript words={}", text.split_whitespace().count());
@@ -3741,8 +3868,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 match act_owner(&id) {
                                     // Region "hands".
                                     Some(ActOwner::Hands) => b.hands.on_act_done(now, &id, ok, error.as_deref(), data.as_ref(), after.as_deref()),
-                                    // Region "dot".
-                                    Some(ActOwner::Dot) => vec![],
+                                    // Region "dot": what Mail did for an email to the dot, or found. Never logged.
+                                    Some(ActOwner::Dot) => {
+                                        let body = serde_json::json!({"error": error, "data": data});
+                                        let r = b.dot.on_act_result(now, &id, ok, &body);
+                                        b.dot_outs(r)
+                                    }
                                     None => vec![],
                                 }
                             }
@@ -3798,9 +3929,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 outs
                             }
                             // Region "providers".
-                            Incoming::ProviderKeyChanged { .. } => vec![],
-                            Incoming::ProviderTest { .. } => vec![],
-                            Incoming::ProviderModels { .. } => vec![],
+                            Incoming::ProviderKeyChanged { provider } => {
+                                b.provider_key_changed(&provider);
+                                vec![]
+                            }
+                            Incoming::ProviderTest { id, provider, model } => b.provider_job(id, provider, model, true),
+                            Incoming::ProviderModels { id, provider } => b.provider_job(id, provider, String::new(), false),
                             Incoming::UserInput { kind, key, .. } => {
                                 // Pointer, click, scroll and key reports arrive up to ten a second each: not logged.
                                 if kind == "esc" || key.is_some() {
@@ -3920,6 +4054,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 b.watch.on = on;
                                 if on {
                                     b.check_accounts(now);
+                                    b.read_providers(None);
                                     vec![b.send_state(now, dg.active.load(std::sync::atomic::Ordering::SeqCst), Some(id))]
                                 } else {
                                     vec![]

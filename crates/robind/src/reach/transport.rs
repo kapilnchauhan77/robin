@@ -73,7 +73,7 @@ const ADDR_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// The first address that connects. A silently dropped address must not use up [`CONNECT_TIMEOUT`], so each but the
 /// last gets [`ADDR_TIMEOUT`]. The last has whatever is left.
-async fn first_ok<A, T, F>(addrs: Vec<A>, mut connect: impl FnMut(A) -> F) -> std::io::Result<T>
+pub(crate) async fn first_ok<A, T, F>(addrs: Vec<A>, mut connect: impl FnMut(A) -> F) -> std::io::Result<T>
 where
     F: std::future::Future<Output = std::io::Result<T>>,
 {
@@ -125,11 +125,11 @@ pub async fn dial(addr: &str) -> Result<(Reader, Writer), ReachError> {
 /// rustls marks it deprecated for lacking post-quantum key exchange. The frames inside are already sealed end to end
 /// (X25519, ChaCha20-Poly1305), so TLS here hides room ids and traffic shape, not task text.
 #[allow(deprecated)]
-fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-fn client_builder() -> Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>, ReachError> {
+pub(crate) fn client_builder() -> Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>, ReachError> {
     rustls::ClientConfig::builder_with_provider(provider()).with_safe_default_protocol_versions().map_err(|_| ReachError::Tls)
 }
 

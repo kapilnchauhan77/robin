@@ -222,10 +222,10 @@ extension Tests {
 
         /// Does one action. `expect`: nil for a robind that sends none.
         @discardableResult
-        func act(_ action: [String: Any], expect: [String: Any]? = [:], id: String = "h1.1", snapshot: String? = nil, during: (() -> Void)? = nil) -> [String: Any] {
+        func act(_ action: [String: Any], expect: [String: Any]? = [:], id: String = "h1.1", task: String = "h1", snapshot: String? = nil, during: (() -> Void)? = nil) -> [String: Any] {
             answers = []
             pauses = 0
-            var m: [String: Any] = ["type": "act", "id": id, "task": "h1", "step": 1, "action": action]
+            var m: [String: Any] = ["type": "act", "id": id, "task": task, "step": 1, "action": action]
             m["expect"] = expect
             m["snapshot"] = snapshot
             hands.handle(Tests.sent(m))

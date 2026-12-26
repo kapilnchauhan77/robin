@@ -4,7 +4,109 @@
 use crate::brain::{find_claude, Step};
 use crate::codex::{find_codex, DEFAULT_MODEL};
 use crate::look;
-use crate::settings::{split_model, Ai, AiStatus, Choice, Effort, ModelState, ProviderCode, Role, Settings, Source, Val, Why, OWN_ADDRESS};
+use crate::settings::{split_model, Ai, AiStatus, Choice, Effort, Images, ModelState, ProviderCode, ProviderState, ProviderStatus, Role, Settings, Source, Val, Why, OWN_ADDRESS};
+
+/// The three ways a provider talks (docs/BRAINS.md, "Providers").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wire {
+    /// `/v1/messages`
+    Anthropic,
+    /// `/chat/completions`
+    OpenAi,
+    /// `/api/chat`
+    Ollama,
+}
+
+/// How a provider wants its key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyHeader {
+    XApiKey,
+    Bearer,
+    /// Both headers: an address of the user's own that speaks the Anthropic way.
+    Both,
+    /// None: a key of this provider is never sent.
+    Never,
+}
+
+/// Whether a provider's models get pictures when `images` says `auto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sees {
+    Yes,
+    No,
+    /// By the name of the model, and no when the name says nothing.
+    ByName,
+}
+
+/// One row of the table of providers besides the two signed-in AIs. The addresses, header names and default models are
+/// the providers' own documents as Freefall's table has them (docs/PROVIDERS.md there). No row was run with a real key.
+#[derive(Debug, Clone, Copy)]
+pub struct Row {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub wire: Wire,
+    /// The fixed address. For an id of [`OWN_ADDRESS`] it is the default, if there is one.
+    pub base: Option<&'static str>,
+    pub key: KeyHeader,
+    /// The model of a pick that names none. Empty: the user names it.
+    pub model: &'static str,
+    pub sees: Sees,
+    /// Tokens the models can hold. 0: not known, and [`CONTEXT_UNKNOWN`] counts.
+    pub context: u32,
+    /// Robin's makers ran it with a real key.
+    pub tested: bool,
+}
+
+impl Row {
+    /// The user sets the address.
+    pub fn own_address(&self) -> bool {
+        OWN_ADDRESS.contains(&self.id)
+    }
+}
+
+/// What a model can hold while its provider's number is not in the table.
+pub const CONTEXT_UNKNOWN: u32 = 16_000;
+/// Ollama is asked for this much, and keeps the model for 30 minutes.
+pub const OLLAMA_CONTEXT: u32 = 16_384;
+
+const fn row(id: &'static str, name: &'static str, wire: Wire, base: Option<&'static str>, key: KeyHeader, model: &'static str, sees: Sees, context: u32) -> Row {
+    Row { id, name, wire, base, key, model, sees, context, tested: false }
+}
+
+/// Every provider that runs over HTTP. Codex and Claude are the two signed-in AIs (`brain::Ai`): `anthropic` is the API
+/// key of the first company and `claude` the plan, and the same holds for `openai` and `codex`.
+pub const TABLE: [Row; 12] = [
+    row("anthropic", "Anthropic", Wire::Anthropic, Some("https://api.anthropic.com"), KeyHeader::XApiKey, "claude-haiku-5-5", Sees::Yes, 0),
+    row("minimax", "MiniMax", Wire::Anthropic, Some("https://api.minimax.io/anthropic"), KeyHeader::XApiKey, "DeepSeek-Flash", Sees::Yes, 0),
+    row("deepseek", "DeepSeek", Wire::Anthropic, Some("https://api.deepseek.com/anthropic"), KeyHeader::XApiKey, "deepseek-flash", Sees::No, 0),
+    row("kimi", "Kimi", Wire::Anthropic, Some("https://api.moonshot.ai/anthropic"), KeyHeader::Bearer, "kimi-k2.7-code-highspeed", Sees::Yes, 0),
+    row("openrouter", "OpenRouter", Wire::Anthropic, Some("https://openrouter.ai/api"), KeyHeader::Bearer, "deepseek/deepseek-v4.1-flash", Sees::ByName, 0),
+    row("openai", "OpenAI", Wire::OpenAi, Some("https://api.openai.com/v1"), KeyHeader::Bearer, "gpt-5.4-mini", Sees::Yes, 0),
+    row("gemini", "Gemini", Wire::OpenAi, Some("https://generativelanguage.googleapis.com/v1beta/openai"), KeyHeader::Bearer, "gemini-3.8-flash", Sees::Yes, 0),
+    row("groq", "Groq", Wire::OpenAi, Some("https://api.groq.com/openai/v1"), KeyHeader::Bearer, "openai/gpt-oss-120b", Sees::ByName, 0),
+    row("ollama", "Ollama", Wire::Ollama, Some("http://localhost:11434"), KeyHeader::Never, "qwen3.6:27b-q4_K_M", Sees::ByName, OLLAMA_CONTEXT),
+    row("lmstudio", "LM Studio", Wire::OpenAi, Some("http://localhost:1234/v1"), KeyHeader::Never, "", Sees::ByName, 0),
+    row("custom", "Custom address", Wire::Anthropic, None, KeyHeader::Both, "", Sees::ByName, 0),
+    row("custom-openai", "Custom address (OpenAI style)", Wire::OpenAi, None, KeyHeader::Bearer, "", Sees::ByName, 0),
+];
+
+/// The row of a provider id. None for `codex`, `claude` and what is not a provider.
+pub fn table(id: &str) -> Option<&'static Row> {
+    TABLE.iter().find(|r| r.id == id)
+}
+
+/// Whether the model of `row` gets pictures. A text-only model is refused for tasks and answers.
+pub fn sees_images(row: &Row, setting: Images, model: &str) -> bool {
+    match (setting, row.sees) {
+        (Images::On, _) => true,
+        (Images::Off, _) => false,
+        (Images::Auto, Sees::Yes) => true,
+        (Images::Auto, Sees::No) => false,
+        (Images::Auto, Sees::ByName) => {
+            let m = model.to_lowercase();
+            ["-vl", "vl:", "vl-", "vision", "llava", "gemma3", "gemma4", "pixtral", "minicpm-v", "multimodal", "gpt-4o", "gpt-4.1", "gpt-5", "gemini", "claude"].iter().any(|k| m.contains(k))
+        }
+    }
+}
 
 /// What robind knows of the two signed-in AIs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,10 +169,10 @@ pub fn picked(value: &str, s: &Settings) -> Option<Once> {
 }
 
 /// The models to offer when the one of `role` cannot be used: name and value. At most as many as a card has buttons.
-pub fn instead(role: Role, s: &Settings, ready: &States) -> Vec<(String, String)> {
+pub fn instead(role: Role, s: &Settings, ready: &States, providers: &[ProviderState]) -> Vec<(String, String)> {
     const BUTTONS: usize = 4;
     let failed = pick(role, s).value.as_deref();
-    let good = choices(s, ready).into_iter().filter(|c| c.ready && c.roles.contains(&role) && c.value.as_deref() != failed);
+    let good = choices(s, ready, providers).into_iter().filter(|c| c.ready && c.roles.contains(&role) && c.value.as_deref() != failed);
     good.filter_map(|c| Some((c.name, c.value?))).take(BUTTONS).collect()
 }
 
@@ -197,8 +299,29 @@ pub fn state(role: Role, s: &Settings, active: Option<String>) -> ModelState {
     m
 }
 
-/// The rows of the model picker.
-pub fn choices(s: &Settings, ready: &States) -> Vec<Choice> {
+/// The row of a model of a provider. Ready when the provider is, and offered to the roles that can use it: a text-only model
+/// only to drawing.
+fn provider_row(row: &Row, state: Option<&ProviderState>, model: &str, s: &Settings) -> Choice {
+    const ALL: [Role; 3] = [Role::Hands, Role::Answers, Role::Drawing];
+    let images = s.providers.value.get(row.id).map(|p| p.images).unwrap_or_default();
+    let why = match state.map(|p| p.state) {
+        Some(ProviderStatus::Not(c)) => Some(c),
+        Some(ProviderStatus::Ready) => None,
+        None => Some(ProviderCode::NotApproved),
+    };
+    Choice {
+        value: Some(format!("{}/{model}", row.id)),
+        name: model.into(),
+        note: if row.tested { String::new() } else { "Not tested yet by Robin\u{2019}s makers".into() },
+        group: row.name.into(),
+        ready: why.is_none(),
+        why: why.map(Why::Provider),
+        roles: if sees_images(row, images, model) { ALL.into() } else { vec![Role::Drawing] },
+    }
+}
+
+/// The rows of the model picker. `providers`: what robind knows of each provider (empty until the Keychain was read).
+pub fn choices(s: &Settings, ready: &States, providers: &[ProviderState]) -> Vec<Choice> {
     const ALL: [Role; 3] = [Role::Hands, Role::Answers, Role::Drawing];
     let row = |ai: Ai, model: &str, name: &str, note: &str, roles: &[Role]| {
         let state = ready.of(ai);
@@ -230,14 +353,30 @@ pub fn choices(s: &Settings, ready: &States) -> Vec<Choice> {
         row(Ai::Claude, "opus", "Opus", "Best for hard tasks, slowest", &ALL[..2]),
         row(Ai::Codex, codex, "Codex", "Uses your ChatGPT account", &ALL),
     ];
+    // The models of the providers the user set up, and any other that a role picks.
+    let state = |id: &str| providers.iter().find(|p| p.id == id);
+    for r in &TABLE {
+        let model = s.providers.value.get(r.id).and_then(|p| p.model.clone()).unwrap_or_else(|| r.model.to_string());
+        let set_up = state(r.id).is_some_and(|p| p.approved);
+        if set_up && !model.is_empty() {
+            v.push(provider_row(r, state(r.id), &model, s));
+        }
+    }
     // A model the user wrote into the file: the picker shows what is picked.
     for role in ALL {
         let Some(picked) = pick(role, s).value.as_deref() else { continue };
-        let Some((ai, model)) = split_model(picked).and_then(|(p, m)| Some((ai_of(p)?, m))) else { continue };
-        match v.iter_mut().find(|c| c.value.as_deref() == Some(picked)) {
-            Some(c) if !c.roles.contains(&role) => c.roles.push(role),
-            Some(_) => {}
-            None => v.push(row(ai, model, model, "", &[role])),
+        let Some((provider, model)) = split_model(picked) else { continue };
+        let found = v.iter().position(|c| c.value.as_deref() == Some(picked));
+        match (found, ai_of(provider), table(provider)) {
+            (Some(i), ..) if !v[i].roles.contains(&role) => v[i].roles.push(role),
+            (Some(_), ..) => {}
+            (None, Some(ai), _) => v.push(row(ai, model, model, "", &[role])),
+            (None, None, Some(r)) => {
+                let mut c = provider_row(r, state(r.id), model, s);
+                c.roles = vec![role];
+                v.push(c);
+            }
+            _ => {}
         }
     }
     v
@@ -355,6 +494,9 @@ pub fn trouble(code: &str, ready: &States) -> Option<Trouble> {
         return fixed(look::ERR_NO_PROVIDER, ProviderCode::NoModel, Offer::PickModel);
     }
     let (name, what) = code.split_once('_')?;
+    if let Some(row) = table(name) {
+        return of_provider(row, what, ready);
+    }
     let (ai, other) = match ai_of(name)? {
         Ai::Codex => (Ai::Codex, Ai::Claude),
         Ai::Claude => (Ai::Claude, Ai::Codex),
@@ -370,6 +512,47 @@ pub fn trouble(code: &str, ready: &States) -> Option<Trouble> {
         _ => return None,
     };
     Some(Trouble { code, say, offer })
+}
+
+/// A failure of a provider. A missing key, a refused key and an address nobody allowed have no button here: they are
+/// mended in Settings, and their card says so (`look::model_down`).
+fn of_provider(row: &Row, what: &str, ready: &States) -> Option<Trouble> {
+    let n = row.name;
+    // The user's click may send this one request to the AI they signed in to.
+    let instead = [Ai::Claude, Ai::Codex].into_iter().find(|a| ready.of(*a).usable()).map_or(Offer::TryAgain, Offer::Use);
+    let (code, say, offer) = match what {
+        "limit" => (ProviderCode::Limit, format!("{n} is at its limit."), instead),
+        "busy" => (ProviderCode::Overloaded, format!("{n} is busy."), instead),
+        "no_credit" => (ProviderCode::NoCredit, format!("Your {n} account has no credit left."), instead),
+        "offline" => (ProviderCode::Offline, format!("I can\u{2019}t reach {n}."), Offer::TryAgain),
+        "moved" => (ProviderCode::Offline, format!("{n} answered from another address. Robin does not follow that."), Offer::TryAgain),
+        "not_running" => (ProviderCode::NotRunning, format!("{n} isn\u{2019}t running."), Offer::TryAgain),
+        "tls" => (ProviderCode::Tls, format!("Couldn\u{2019}t make a secure connection to {n}."), Offer::TryAgain),
+        "no_model" => (ProviderCode::NoModel, format!("{n} doesn\u{2019}t know that model."), Offer::PickModel),
+        "no_images" => (ProviderCode::NoImages, "This model can\u{2019}t see pictures.".into(), Offer::PickModel),
+        "too_large" => (ProviderCode::TooLarge, "The screen was too big for this model.".into(), Offer::PickModel),
+        _ => return None,
+    };
+    Some(Trouble { code, say, offer })
+}
+
+/// The code of a provider's failure (`gemini_no_key` has the kind `no_key`) as the app reads it.
+pub fn code_of(kind: &str) -> Option<ProviderCode> {
+    Some(match kind {
+        "no_key" => ProviderCode::NoKey,
+        "bad_key" => ProviderCode::BadKey,
+        "not_approved" => ProviderCode::NotApproved,
+        "no_credit" => ProviderCode::NoCredit,
+        "limit" => ProviderCode::Limit,
+        "busy" => ProviderCode::Overloaded,
+        "offline" | "moved" => ProviderCode::Offline,
+        "not_running" => ProviderCode::NotRunning,
+        "no_model" => ProviderCode::NoModel,
+        "no_images" => ProviderCode::NoImages,
+        "tls" => ProviderCode::Tls,
+        "too_large" => ProviderCode::TooLarge,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -490,7 +673,7 @@ mod tests {
     #[test]
     fn a_card_offers_only_other_models_that_are_ready_for_the_role() {
         let s = read(json!({"model_answers": "claude/opus", "model_drawing": "codex/sol", "model_fallback": true}), &[]);
-        let of = |role, ready: &States| instead(role, &s, ready).into_iter().map(|m| m.1).collect::<Vec<_>>().join(" ");
+        let of = |role, ready: &States| instead(role, &s, ready, &[]).into_iter().map(|m| m.1).collect::<Vec<_>>().join(" ");
         assert_eq!(of(Role::Answers, &READY), "claude/haiku claude/sonnet codex/gpt-6.1-terra");
         assert_eq!(of(Role::Drawing, &READY), "claude/haiku claude/sonnet codex/gpt-6.1-terra");
         assert_eq!(of(Role::Answers, &States { claude: AiStatus::SignedOut, ..READY }), "codex/gpt-6.1-terra");
@@ -531,7 +714,7 @@ mod tests {
     #[test]
     fn the_picker_says_which_models_are_ready_and_why_one_is_not() {
         let signed_out = States { claude: AiStatus::SignedOut, ..READY };
-        let v = serde_json::to_value(choices(&read(json!({"model_drawing": "claude/opus", "model_hands": "claude/x-1"}), &[]), &signed_out)).unwrap();
+        let v = serde_json::to_value(choices(&read(json!({"model_drawing": "claude/opus", "model_hands": "claude/x-1"}), &[]), &signed_out, &[])).unwrap();
         let row = |name: &str| v.as_array().unwrap().iter().find(|c| c["name"] == name).unwrap_or_else(|| panic!("no {name}")).clone();
         assert_eq!((&row("Automatic")["value"], &row("Automatic")["ready"]), (&json!(null), &json!(true)));
         assert_eq!((&row("Haiku")["value"], &row("Haiku")["ready"], &row("Haiku")["why"]), (&json!("claude/haiku"), &json!(false), &json!("signed_out")));
@@ -542,7 +725,7 @@ mod tests {
 
     #[test]
     fn a_whole_phrase_picks_a_model_and_a_longer_request_does_not() {
-        let rows = choices(&read(json!({}), &[]), &READY);
+        let rows = choices(&read(json!({}), &[]), &READY, &[]);
         let ask = |w: &str| match spoken(w, &rows) {
             Some(Spoken::Use { choice, role, once }) => format!("{} {role:?} {once}", choice.value.unwrap_or("auto".into())),
             Some(Spoken::Which) => "which".into(),
@@ -584,5 +767,65 @@ mod tests {
         for own_card in ["codex_signed_out", "no_claude", "model", "model_timeout"] {
             assert_eq!(told(own_card, &READY), None, "{own_card}");
         }
+    }
+
+    fn provider_at(id: &str, approved: bool) -> ProviderState {
+        ProviderState { id: id.into(), state: ProviderStatus::Ready, has_key: false, origin: Some("http://127.0.0.1:11434".into()), approved, place: Some(crate::settings::Where::ThisMac), tested: false }
+    }
+
+    #[test]
+    fn every_provider_has_one_row_a_known_wire_and_is_untested() {
+        let ids: Vec<&str> = TABLE.iter().map(|r| r.id).collect();
+        let mut once = ids.clone();
+        once.sort();
+        once.dedup();
+        assert_eq!(once.len(), TABLE.len(), "an id twice: {ids:?}");
+        for r in &TABLE {
+            assert!(table(r.id).is_some_and(|t| t.id == r.id));
+            assert!(!r.tested, "{} was never run with a real key", r.id);
+            assert!(r.base.map_or(true, |b| b.starts_with("https://") || crate::settings::OWN_ADDRESS.contains(&r.id)), "{} sends over plain http", r.id);
+        }
+        assert!(table("claude").is_none() && table("codex").is_none(), "the signed-in AIs are not keyed providers");
+        for own in crate::settings::OWN_ADDRESS {
+            assert!(table(own).is_some(), "{own} has no row");
+        }
+    }
+
+    #[test]
+    fn a_provider_is_on_the_picker_only_after_the_user_allowed_its_address_or_a_role_names_it() {
+        let none = read(json!({}), &[]);
+        let has = |v: &[Choice], value: &str| v.iter().any(|c| c.value.as_deref() == Some(value));
+        assert!(!has(&choices(&none, &READY, &[]), "ollama/qwen3.6:27b-q4_K_M"));
+        assert!(!has(&choices(&none, &READY, &[provider_at("ollama", false)]), "ollama/qwen3.6:27b-q4_K_M"), "an address nobody allowed");
+        assert!(has(&choices(&none, &READY, &[provider_at("ollama", true)]), "ollama/qwen3.6:27b-q4_K_M"));
+        let named = read(json!({"model_answers": "gemini/gemini-3.8-flash"}), &[]);
+        let v = choices(&named, &READY, &[]);
+        assert_eq!(v.iter().filter(|c| c.value.as_deref() == Some("gemini/gemini-3.8-flash")).map(|c| (c.ready, c.roles.clone())).collect::<Vec<_>>(), [(false, vec![Role::Answers])], "shown, with the reason it cannot run yet");
+    }
+
+    #[test]
+    fn a_provider_failure_says_who_and_offers_only_what_is_safe() {
+        let t = |code: &str| trouble(code, &READY).map(|t| (t.code, t.offer));
+        assert_eq!(t("gemini_limit"), Some((ProviderCode::Limit, Offer::Use(Ai::Claude))));
+        assert_eq!(t("ollama_not_running"), Some((ProviderCode::NotRunning, Offer::TryAgain)));
+        assert_eq!(t("custom_moved"), Some((ProviderCode::Offline, Offer::TryAgain)));
+        assert_eq!(t("openai_no_images"), Some((ProviderCode::NoImages, Offer::PickModel)));
+        for mended_in_settings in ["openai_no_key", "openai_bad_key", "ollama_not_approved", "openai_nonsense"] {
+            assert_eq!(t(mended_in_settings), None, "{mended_in_settings} has no button here");
+        }
+        let said = trouble("deepseek_no_credit", &READY).unwrap().say;
+        assert_eq!(said, "Your DeepSeek account has no credit left.");
+        assert_eq!(trouble("gemini_limit", &States { codex: AiStatus::SignedOut, claude: AiStatus::SignedOut }).map(|t| t.offer), Some(Offer::TryAgain), "no AI to offer");
+    }
+
+    #[test]
+    fn pictures_follow_the_setting_then_the_row_then_the_model_name() {
+        let r = |id| table(id).unwrap();
+        assert!(sees_images(r("anthropic"), Images::Auto, "x"));
+        assert!(!sees_images(r("deepseek"), Images::Auto, "x"));
+        assert!(sees_images(r("deepseek"), Images::On, "x"));
+        assert!(!sees_images(r("anthropic"), Images::Off, "claude-haiku-5-5"));
+        assert!(sees_images(r("ollama"), Images::Auto, "qwen3-vl:8b"));
+        assert!(!sees_images(r("ollama"), Images::Auto, "llama3.3"));
     }
 }

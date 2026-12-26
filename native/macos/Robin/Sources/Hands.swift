@@ -369,6 +369,10 @@ final class Hands {
             return HOutcome(ok: true)
         case "skill":
             guard let name = a["name"] as? String else { throw HErr("missing name") }
+            if name == "mail.accounts" || name.hasPrefix("mail.dot_") {
+                guard act.task == "dot", act.id.hasPrefix("dot") else { throw HErr("wrong_task") }
+                if ScreenLook.ignored(["Mail", "com.apple.mail"], exclude) { throw HErr(ignoredApp) }
+            }
             let args = a["args"] as? [String: Any] ?? [:]
             return await withCheckedContinuation { c in
                 Skills.run(name, args, act.stop) { ok, err, data in c.resume(returning: HOutcome(ok: ok, error: err, data: data)) }

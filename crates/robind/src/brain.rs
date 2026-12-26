@@ -10,6 +10,8 @@
 //! Either way a conversation holds one question: a screenshot is in exactly one conversation and gone when it ends.
 //! The Claude CLI must report `apiKeySource: "none"` (the subscription). Every API-key variable is removed from its env.
 use crate::codex::{self, Codex};
+use crate::http_model::{HttpBackend, ProviderHub};
+use crate::providers;
 use crate::settings::{safe_program, Ai};
 use crate::sign_in::RunEnv;
 use serde_json::{json, Value};
@@ -298,6 +300,21 @@ impl Ais {
         true
     }
 
+    /// The providers that ask over HTTP, as the settings have them now: each has its backend, and the ones whose address
+    /// or picture setting changed (`changed`) get a new one, so no warm conversation goes on to the old address. True
+    /// when one that was there changed.
+    pub fn use_providers(&self, hub: &ProviderHub, changed: &[&str]) -> bool {
+        let mut moved = false;
+        for row in &providers::TABLE {
+            let there = self.0.backends.borrow().contains_key(row.id);
+            if !there || changed.contains(&row.id) {
+                self.add(Rc::new(HttpBackend::new(hub.clone(), row)));
+                moved |= there;
+            }
+        }
+        moved
+    }
+
     /// Adds an AI, or puts another program in its place.
     pub fn add(&self, b: Rc<dyn Backend>) {
         let mut all = self.0.backends.borrow_mut();
@@ -414,7 +431,7 @@ thread_local! {
 
 /// The user can do something about it: such a reason is told rather than one of an AI that was asked after it.
 fn fixable(code: &str) -> bool {
-    ["_limit", "_signed_out", "_offline", "_no_model"].iter().any(|k| code.ends_with(k))
+    ["_limit", "_signed_out", "_offline", "_no_model", "_no_credit", "_bad_key", "_no_key", "_not_approved", "_tls", "_not_running"].iter().any(|k| code.ends_with(k))
 }
 
 impl Brain {

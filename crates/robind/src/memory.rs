@@ -41,7 +41,7 @@ impl KeyProvider for FixedKey {
 }
 
 /// Exit code of `security` when the keychain item does not exist (errSecItemNotFound).
-const SECURITY_NOT_FOUND: i32 = 44;
+pub(crate) const SECURITY_NOT_FOUND: i32 = 44;
 
 /// Runs `/usr/bin/security` with `args` and optional stdin. Returns `(exit code, stdout)`.
 pub type SecurityRunner = fn(&[&str], Option<&str>) -> Result<(i32, String), String>;
@@ -50,7 +50,7 @@ pub type SecurityRunner = fn(&[&str], Option<&str>) -> Result<(i32, String), Str
 /// a Keychain dialog is unanswered.
 const KEYCHAIN_WAIT: Duration = Duration::from_secs(10);
 
-fn run_security(args: &[&str], stdin: Option<&str>) -> Result<(i32, String), String> {
+pub(crate) fn run_security(args: &[&str], stdin: Option<&str>) -> Result<(i32, String), String> {
     // The socket tests put a fake in its place, so that they never ask the user's Keychain. Not in a release build:
     // there no variable can take the place of the program that reads the key.
     #[cfg(debug_assertions)]

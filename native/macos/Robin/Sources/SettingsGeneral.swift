@@ -17,6 +17,7 @@ struct GeneralTab: View {
             login
             quiet
         }
+        ProvidersGroup(model: model)
         agents
         about
     }

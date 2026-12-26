@@ -1,0 +1,63 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- http::tests http_model::tests providers::tests
+# defect: crates/robind/src/http.rs:562 edit: Treat the LF half of a split CRLF as an event boundary.
+# exit: 101
+# digest: 179b9a4a14784584
+FAIL  provider-requests. a planted defect made the check fail at crates/robind/src/http.rs:562: edit: Treat the LF half of a split CRLF as an event boundary. (exit 101)
+warning: constant `RUN_MS_PER_TURN` is never used
+  --> crates/robind/src/hands/lines.rs:32:7
+   |
+32 | const RUN_MS_PER_TURN: f64 = 8000.0;
+   |       ^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `started` is never read
+   --> crates/robind/src/hands/lines.rs:326:5
+    |
+306 | pub(super) struct Run {
+    |                   --- field in this struct
+...
+326 |     started: f64,
+    |     ^^^^^^^
+
+
+running 58 tests
+....... 7/58
+http::tests::a_server_sent_stream_reads_the_same_in_every_byte_split_and_line_ending --- FAILED
+........robind: provider custom answered status 503 (busy)
+robind: provider custom answered status 429 (limit)
+robind: provider custom answered status 429 (limit)
+robind: provider custom answered status 429 (limit)
+.....robind: provider custom-openai answered status 401 (bad_key)
+....robind: provider custom stream ended without its end mark
+robind: provider custom-openai stream ended without its end mark
+robind: provider ollama stream ended without its end mark
+...robind: provider custom answered status 401 (bad_key)
+robind: provider custom answered status 402 (no_credit)
+robind: provider custom answered status 403 (bad_key)
+robind: provider custom answered status 404 (no_model)
+robind: provider custom answered status 413 (too_large)
+robind: provider custom answered status 429 (no_credit)
+robind: provider custom answered status 400 (too_large)
+robind: provider custom answered status 400 (no_images)
+robind: provider custom answered status 400 (model)
+......robind: provider custom-openai answered status 401 (bad_key)
+........................
+failures:
+
+---- http::tests::a_server_sent_stream_reads_the_same_in_every_byte_split_and_line_ending stdout ----
+
+thread 'http::tests::a_server_sent_stream_reads_the_same_in_every_byte_split_and_line_ending' (133083864) panicked at crates/robind/src/http.rs:925:17:
+assertion `left == right` failed: "\r\n" split 1
+  left: [SseEvent { event: "message", data: "{\"a\":1}" }, SseEvent { event: "message", data: "one" }, SseEvent { event: "message", data: "two" }, SseEvent { event: "message", data: "café 😀" }]
+ right: [SseEvent { event: "message_start", data: "{\"a\":1}" }, SseEvent { event: "message", data: "one\ntwo" }, SseEvent { event: "message", data: "café 😀" }]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    http::tests::a_server_sent_stream_reads_the_same_in_every_byte_split_and_line_ending
+
+test result: FAILED. 57 passed; 1 failed; 0 ignored; 0 measured; 1343 filtered out; finished in 5.39s
+
+error: test failed, to rerun pass `-p robind --lib`

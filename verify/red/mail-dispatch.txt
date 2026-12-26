@@ -1,0 +1,94 @@
+# made by 100x verify mutate
+# command: ./scripts/test-swift.sh --dot
+# defect: native/macos/Robin/Sources/Hands.swift:373 edit: Allow a regular task to issue a private Dot email command.
+# exit: 1
+# digest: bc22ffa5fa6e5c5a
+FAIL  mail-dispatch. a planted defect made the check fail at native/macos/Robin/Sources/Hands.swift:373: edit: Allow a regular task to issue a private Dot email command. (exit 1)
+2026-12-26 19:56:33.533 [robin] skill mail.compose ok=true ms=3
+2026-12-26 19:56:33.601 [robin] skill mail.send_draft ok=false ms=0
+2026-12-26 19:56:33.601 [robin] skill mail.send_draft ok=false ms=0
+2026-12-26 19:56:33.602 [robin] skill mail.compose ok=true ms=0
+2026-12-26 19:56:33.602 [robin] skill mail.send_draft ok=true ms=0
+2026-12-26 19:56:33.602 [robin] skill mail.compose ok=true ms=0
+2026-12-26 19:56:33.602 [robin] skill mail.send_draft ok=false ms=0
+2026-12-26 19:56:33.602 [robin] skill mail.send_draft ok=true ms=0
+2026-12-26 19:56:33.602 [robin] skill mail.compose ok=true ms=0
+2026-12-26 19:56:33.602 [robin] skill mail.send_draft ok=false ms=0
+2026-12-26 19:56:33.602 [robin] skill mail.send_draft ok=true ms=0
+2026-12-26 19:56:33.602 [robin] skill mail.send_draft ok=false ms=0
+2026-12-26 19:56:33.602 [robin] skill mail.send_draft ok=false ms=0
+2026-12-26 19:56:33.602 [robin] skill mail.compose ok=true ms=0
+2026-12-26 19:56:33.602 [robin] skill mail.send_draft ok=true ms=0
+2026-12-26 19:56:33.642 [robin] skill mail.dot_send ok=true ms=0
+2026-12-26 19:56:33.648 [robin] act h1.1 kind=skill ok=true ms=7
+2026-12-26 19:56:33.648 [robin] act_cancel dot30
+2026-12-26 19:56:33.648 [robin] act dot30 kind=skill ok=false ms=0
+2026-12-26 19:56:33.649 [robin] skill mail.dot_send ok=false ms=0
+2026-12-26 19:56:33.649 [robin] act dot31 kind=skill ok=false ms=0
+2026-12-26 19:56:33.649 [robin] skill mail.dot_send ok=false ms=0
+2026-12-26 19:56:33.649 [robin] skill mail.dot_send ok=false ms=0
+2026-12-26 19:56:33.649 [robin] skill mail.dot_send ok=false ms=0
+2026-12-26 19:56:33.649 [robin] skill mail.dot_send ok=false ms=0
+2026-12-26 19:56:33.649 [robin] skill mail.dot_send ok=false ms=0
+2026-12-26 19:56:33.649 [robin] skill mail.dot_send ok=false ms=0
+2026-12-26 19:56:33.649 [robin] skill mail.dot_send ok=false ms=0
+2026-12-26 19:56:33.649 [robin] skill mail.dot_send ok=false ms=0
+2026-12-26 19:56:33.649 [robin] skill mail.dot_send ok=false ms=0
+2026-12-26 19:56:33.650 [robin] skill mail.dot_sent ok=false ms=0
+2026-12-26 19:56:33.650 [robin] skill mail.dot_replies ok=false ms=0
+2026-12-26 19:56:33.650 [robin] skill mail.accounts ok=false ms=0
+2026-12-26 19:56:33.651 [robin] skill mail.dot_send ok=true ms=0
+2026-12-26 19:56:33.651 [robin] skill mail.dot_send ok=false ms=0
+2026-12-26 19:56:33.651 [robin] skill mail.dot_send ok=false ms=0
+2026-12-26 19:56:33.651 [robin] skill mail.dot_send ok=false ms=0
+2026-12-26 19:56:33.651 [robin] skill mail.dot_send ok=true ms=0
+2026-12-26 19:56:33.651 [robin] skill mail.dot_send ok=false ms=0
+2026-12-26 19:56:33.651 [robin] skill mail.dot_send ok=false ms=0
+2026-12-26 19:56:33.651 [robin] skill mail.dot_send ok=false ms=0
+2026-12-26 19:56:33.651 [robin] skill mail.dot_send ok=false ms=0
+2026-12-26 19:56:33.651 [robin] skill mail.dot_send ok=false ms=0
+2026-12-26 19:56:33.651 [robin] skill mail.dot_sent ok=true ms=0
+2026-12-26 19:56:33.651 [robin] skill mail.dot_sent ok=true ms=0
+2026-12-26 19:56:33.651 [robin] skill mail.dot_sent ok=true ms=0
+2026-12-26 19:56:33.660 [robin] dot R-7K2Q opened
+2026-12-26 19:56:33.665 [robin] dot R-7K2Q not opened again
+2026-12-26 19:56:33.673 [robin] dot R-7K2Q not opened again
+2026-12-26 19:56:33.682 [robin] dot R-2222 opened
+2026-12-26 19:56:33.688 [robin] dot R-7K2Q no_app
+2026-12-26 19:56:33.700 [robin] dot R-7K2Q not_openai
+2026-12-26 19:56:33.706 [robin] dot R-7K2Q refused
+2026-12-26 19:56:33.715 [robin] dot R-7K2Q refused
+2026-12-26 19:56:33.718 [robin] dot R-7K2Q typing
+2026-12-26 19:56:33.725 [robin] dot R-7K2Q opened
+2026-12-26 19:56:33.792 [robin] dot chat1 opened
+2026-12-26 19:56:33.798 [robin] dot chat2 not_openai
+2026-12-26 19:56:33.807 [robin] dot chat3 no_app
+2026-12-26 19:56:34.068 [robin] card shown chars=200 at -1950,1418 60x192 ttl=60000ms
+2026-12-26 19:56:34.098 [robin] card shown chars=393 at -2180,1469 520x141 ttl=60000ms
+2026-12-26 19:56:34.107 [robin] card shown chars=355 at -2180,1469 520x141 ttl=60000ms
+2026-12-26 19:56:34.129 [robin] card shown chars=358 at -2180,1469 520x141 ttl=60000ms
+2026-12-26 19:56:34.132 [robin] card shown chars=355 at -2180,1469 520x141 ttl=60000ms
+2026-12-26 19:56:34.134 [robin] card shown chars=173 at -2180,1486 520x124 ttl=60000ms
+2026-12-26 19:56:34.136 [robin] card shown chars=259 at -2180,1452 520x158 ttl=60000ms
+2026-12-26 19:56:34.152 [robin] card shown chars=223 at -2180,1469 520x141 ttl=60000ms
+2026-12-26 19:56:34.168 [robin] card shown chars=193 at -2180,1469 520x141 ttl=60000ms
+2026-12-26 19:56:34.186 [robin] card shown chars=44 at -2035,1537 230x73 ttl=60000ms
+2026-12-26 19:56:34.216 [robin] card shown chars=170 at -2180,1486 520x124 ttl=60000ms
+2026-12-26 19:56:34.234 [robin] card shown chars=134 at -2180,1486 520x124 ttl=60000ms
+2026-12-26 19:56:34.252 [robin] card shown chars=76 at -2147,1503 453x107 ttl=60000ms
+2026-12-26 19:56:34.289 [robin] card shown chars=157 at -2180,1503 520x107 ttl=60000ms
+2026-12-26 19:56:34.353 [robin] card shown chars=121 at -2180,1503 520x107 ttl=60000ms
+2026-12-26 19:56:34.386 [robin] card shown chars=121 at -2180,1503 520x107 ttl=60000ms
+2026-12-26 19:56:34.435 [robin] card shown chars=81 at -2126,1503 412x107 ttl=60000ms
+2026-12-26 19:56:34.467 [robin] card shown chars=341 at -2180,1452 520x158 ttl=60000ms
+2026-12-26 19:56:34.485 [robin] card shown chars=283 at -2180,1469 520x141 ttl=60000ms
+2026-12-26 19:56:34.499 [robin] card shown chars=44 at -2035,1537 230x73 ttl=60000ms
+2026-12-26 19:56:34.532 [robin] card shown chars=127 at -2084,1452 328x158 ttl=60000ms
+2026-12-26 19:56:34.566 [robin] card shown chars=94 at -1979,1452 118x158 ttl=60000ms
+2026-12-26 19:56:34.584 [robin] card shown chars=97 at -1980,1452 119x158 ttl=60000ms
+2026-12-26 19:56:34.592 [robin] card shown chars=73 at -2035,1486 230x124 ttl=60000ms
+2026-12-26 19:56:34.598 [robin] card shown chars=1500 at -2180,1418 520x192 ttl=60000ms
+FAILED line 206: the planner cannot send mail as the dot
+FAILED line 208: a stopped hand-off never reached Mail
+FAILED line 210: the approved hand-off went once
+3 failed

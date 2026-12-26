@@ -1,0 +1,21 @@
+$ CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- --test-threads=2 agents::tests jobs::tests dot::tests
+mutate approved-jobs
+files crates/robind/src/jobs.rs, crates/robind/src/agents.rs, crates/robind/src/dot.rs
+planted 6 edits from the list you wrote.
+killed    6. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     6 of 6 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    crates/robind/src/jobs.rs:636  edit: Mislabel an approved write as a request for research.. exit 101
+  killed    crates/robind/src/agents.rs:1980  edit: Pick the first of two matching checkouts.. exit 101
+  killed    crates/robind/src/jobs.rs:573  edit: Start a third job before a running job ends.. exit 101
+  killed    crates/robind/src/dot.rs:605  edit: Send to an address other than the one approved.. exit 101
+  killed    crates/robind/src/dot.rs:624  edit: Keep using Mail after it is ignored.. exit 101
+  killed    crates/robind/src/dot.rs:723  edit: Send the same words another way after Mail is excluded.. exit 101

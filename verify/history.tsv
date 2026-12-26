@@ -399,6 +399,7 @@ ts	id	event	commit	hash	note	result
 2026-12-26T12:08:40Z	bar-and-voice	sync	7adde94	858019a488c5d879	Read the typed submission, lost connection and retry paths, shortcut conflict handling and speech pause limits. The tests caught five changed-line faults.	holds
 2026-12-26T12:08:42Z	acts-where-judged	sync	7adde94	b8711c27d2eb4433	Read the target, focus, password, cancellation and partial-read checks. The Swift suite stopped each of seven faults, including stale focus and a late cancellation.	holds
 2026-12-26T12:19:31Z	provider-destination	mutate	8be33f2	3dfa054f65215736	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/provider-destination.txt	killed 2 of 2
+2026-12-26T12:21:04Z	mark-returns	add	8be33f2	1e9979ae734c3ae5	When the command bar closes, the mark shows the latest state with the words of its latest heard or error message (also when they replaced others while it was covered), the step and time only while acting and from the latest task, and never an idle mark outside ambient rest. Covering or uncovering twice changes nothing more.	unchecked
 2026-12-26T12:32:17Z	instant-window	add	16437d6	78877c9bff9c776a	Tab shortcuts and scrolling check the original window. The app needs Accessibility but no screenshot, even over a canvas. No model request is made.	unchecked
 2026-12-26T13:49:10Z	instant-grammar	run	7754e34	8ae7109ad3c6ded4	timed out after 600 s, 600.2 s	broken
 2026-12-26T13:59:20Z	quick-phrase-path	run	7754e34	9eddf66b3902963e	exit 0, 495.8 s	holds
@@ -424,4 +425,6 @@ ts	id	event	commit	hash	note	result
 2026-12-26T18:38:04Z	bar-contrast	mutate	f3cf27f	45072a5c5e2e1bc3	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/bar-contrast.txt	killed 1 of 1
 2026-12-26T18:38:38Z	bar-contrast	sync	bc5ef27	45072a5c5e2e1bc3	The tint is a sublayer under the controls and follows the full bar frame. The offscreen regression caught its removal and both appearances exceed 4.5 to 1.	holds
 2026-12-26T18:51:23Z	ignore-reload	run	dc7f031	120915841ee5670e	exit 0, 65.3 s	holds
+2026-12-26T18:51:58Z	mark-returns	run	c17d632	1e9979ae734c3ae5	exit 0, 44.4 s	holds
 2026-12-26T18:53:34Z	ignore-reload	mutate	dc7f031	120915841ee5670e	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/ignore-reload.txt	killed 1 of 1
+2026-12-26T18:57:27Z	mark-returns	mutate	c17d632	1e9979ae734c3ae5	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/mark-returns.txt	killed 3 of 3

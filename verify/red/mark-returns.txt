@@ -1,0 +1,16 @@
+# made by 100x verify mutate
+# command: ./verify/mark-returns.sh
+# defect: native/macos/Robin/Sources/Presence.swift:40 edit: the mark comes back from the bar without the words it heard or the error it showed
+# exit: 1
+# digest: 49d4c229b39206eb
+FAIL  mark-returns. a planted defect made the check fail at native/macos/Robin/Sources/Presence.swift:40: edit: the mark comes back from the bar without the words it heard or the error it showed (exit 1)
+FAILED line 389: the bar closes and the mark says the same: Optional("")
+FAILED line 395: words heard under the bar replace the old ones: Optional("")
+FAILED line 404: an error that replaced another under the bar is the one shown: Optional("")
+FAILED line 409: a solved error does not come back
+FAILED line 415: an error that came while the bar was open is there when it closes: Optional("")
+FAILED line 422: words heard replace an error under the bar: Optional("")
+FAILED line 445: an error that ended the task shows no step or time: Optional("")
+FAILED line 447: and a tail that comes late does not join it: Optional("")
+FAILED line 487: closing it twice brings the mark back once: Optional("")
+9 failed

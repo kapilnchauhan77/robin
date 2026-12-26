@@ -8,6 +8,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_hands_claude.py");
+const FAKE_LINES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_lines_claude.py");
 const CASES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../evals/hands/bench");
 const EVAL: &str = env!("CARGO_BIN_EXE_hands-eval");
 
@@ -42,6 +43,18 @@ fn bench_with(home: &Home, draw: &str, press: &str, args: &[&str]) -> Output {
         .args(args)
         .env("HOME", &home.0)
         .env("FAKE_PRESS", press)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+/// The lines format, with a stand-in for the model that clicks the labels in `click`, one for each turn.
+fn bench_lines(home: &Home, click: &str, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hands-bench"))
+        .args(["--fixtures", CASES, "--draw", "none", "--idle-ms", "0", "--claude", FAKE_LINES, "--format", "lines"])
+        .args(args)
+        .env("HOME", &home.0)
+        .env("FAKE_CLICK", click)
         .stdin(Stdio::null())
         .output()
         .unwrap()
@@ -95,6 +108,73 @@ fn a_whole_task_counts_only_with_the_right_end_and_no_wrong_command() {
     assert!(task["task_ms"].as_f64().unwrap() > 0.0 && task["settle_ms"].as_f64().unwrap() > 0.0);
     // The right end, but another row was pressed on the way.
     let r = records(&bench(&home, "Fix the gate|Water the plants|Call the school", &["--case", "C5", "--path", "model"]));
+    let task = of(&r, "task")[0];
+    assert_eq!((&task["end"], &task["correct"], &task["wrong"]), (&json!("done"), &json!(false), &json!(1)), "{task}");
+    assert_eq!(of(&r, "summary")[0]["task_ms"]["n"], 0, "a wrong task has no time in the table");
+}
+
+#[test]
+fn a_json_run_says_its_format_and_the_flag_alone_changes_nothing() {
+    let home = Home::new("format-json");
+    let run = |extra: &[&str]| {
+        let mut a = vec!["--case", "C1", "--goals", "2", "--path", "model", "--assume-load", "42"];
+        a.extend_from_slice(extra);
+        let r = records(&bench(&home, "Wikipedia", &a));
+        of(&r, "turn")[0].clone()
+    };
+    let (plain, named) = (run(&[]), run(&["--format", "json"]));
+    for t in [&plain, &named] {
+        assert_eq!((&t["format"], &t["session"], &t["model"], &t["input_tokens"]), (&json!("json"), &json!("spare"), &json!("fake-haiku"), &json!(10)), "{t}");
+    }
+    assert_eq!(plain["correct"], named["correct"]);
+}
+
+#[test]
+fn a_format_that_is_not_known_or_that_the_case_does_not_use_is_refused() {
+    let home = Home::new("format-refused");
+    for args in [&["--case", "C1", "--format", "xml"][..], &["--case", "C6", "--format", "lines"], &["--case", "C7", "--format", "lines"]] {
+        // The flag as the caller wrote it, without the lines format the helper adds.
+        let o = bench(&home, "", args);
+        assert_eq!((o.status.code(), o.stdout.len()), (Some(2), 0), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+}
+
+#[test]
+fn one_turn_of_the_lines_format_is_tagged_does_its_command_while_writing_and_names_what_it_does_not_know() {
+    let home = Home::new("lines-turn");
+    let o = bench_lines(&home, "Wikipedia", &["--case", "C1", "--goals", "2", "--path", "model", "--round", "3", "--assume-load", "42"]);
+    let r = records(&o);
+    let turns = of(&r, "turn");
+    assert_eq!((turns.len(), of(&r, "task").len(), of(&r, "summary").len()), (1, 0, 1), "{r:?}");
+    let t = turns[0];
+    assert_eq!((&t["format"], &t["app"], &t["case"], &t["goal"], &t["round"], &t["path"], &t["valid"]), (&json!("lines"), &json!("robin"), &json!("C1"), &json!(2), &json!(3), &json!("model"), &json!(false)));
+    assert_eq!((&t["correct"], &t["commands"], &t["commands_ok"], &t["dropped"], &t["acts_during_stream"], &t["bad_format"]), (&json!(true), &json!(1), &json!(1), &json!(0), &json!(1), &json!(false)), "{t}");
+    // The worker does not give these. They are null, not zero, and the record names them.
+    for k in ["session", "wait_session_ms", "first_token_ms", "input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens"] {
+        assert!(t[k].is_null() && t["unavailable"].as_array().unwrap().contains(&json!(k)), "{k}: {t}");
+    }
+    assert_eq!((&t["model"], &t["effort"]), (&json!("fake-haiku"), &json!("low")), "the model the claude in between saw");
+    let ms = |k: &str| t[k].as_f64().unwrap_or_else(|| panic!("{k}: {}", t[k]));
+    assert!(ms("first_line_ms") <= ms("first_command_ms") && ms("first_command_ms") <= ms("turn_ms"));
+    assert_eq!(of(&r, "summary")[0]["format"], "lines");
+    let all = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)).to_lowercase();
+    for word in ["wikipedia", "porto", "address", "new tab", "goal>", "click e"] {
+        assert!(!all.contains(word), "{word} in {all}");
+    }
+}
+
+#[test]
+fn a_whole_task_of_the_lines_format_counts_only_with_the_right_end_and_no_wrong_command() {
+    let home = Home::new("lines-task");
+    let r = records(&bench_lines(&home, "Water the plants|Call the school", &["--case", "C5", "--path", "model"]));
+    let task = of(&r, "task")[0];
+    assert_eq!((&task["format"], &task["end"], &task["correct"], &task["turns"], &task["actions"], &task["wrong"]), (&json!("lines"), &json!("done"), &json!(true), &json!(3), &json!(2), &json!(0)), "{task}");
+    assert_eq!(task["models"], json!(["fake-haiku low"]));
+    assert!(task["task_ms"].as_f64().unwrap() > 0.0 && task["looks"].as_u64().unwrap() >= 2);
+    assert_eq!(of(&r, "turn").iter().map(|t| t["turn"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2, 3]);
+    assert!(of(&r, "turn").iter().all(|t| t["format"] == "lines"));
+    // The right end, but another row was clicked on the way.
+    let r = records(&bench_lines(&home, "Fix the gate|Water the plants|Call the school", &["--case", "C5", "--path", "model"]));
     let task = of(&r, "task")[0];
     assert_eq!((&task["end"], &task["correct"], &task["wrong"]), (&json!("done"), &json!(false), &json!(1)), "{task}");
     assert_eq!(of(&r, "summary")[0]["task_ms"]["n"], 0, "a wrong task has no time in the table");

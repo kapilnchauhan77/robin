@@ -147,6 +147,63 @@ class Compare(unittest.TestCase):
             with open(folder + "/table.md") as f:
                 self.assertIn("| C1 | 1 | model | first command | model: haiku low | 5 | 5 | 100% of 3 | model: haiku low | 5 | 5 | 100% of 3 | 0 to 0 | not valid |", f.read())
 
+    def test_two_formats_are_two_rows_and_never_pooled(self):
+        fast, slow = [900 + i for i in range(20)], [1500 + i for i in range(20)]
+        # Robin is faster in JSON and slower in lines. The other runner has one record set for each block it ran in.
+        rec = (turns("robin", fast, format="json") + turns("robin", slow, format="lines") + turns("freefall", [1200 + i for i in range(20)], pair="json")
+               + turns("freefall", [1200 + i for i in range(20)], pair="lines"))
+        done = [r for r in compare.rows(rec) if r["measure"] == "first_command_ms"]
+        self.assertEqual([(r["format"], r["verdict"], r["robin"]["n"], r["other"]["n"]) for r in done], [("json", "Win", 20, 20), ("lines", "Loss", 20, 20)])
+        self.assertIn("| Format |", compare.table(rec))
+        # A format with nobody to compare with is open, and borrows nothing from the others.
+        only = turns("robin", slow, format="lines") + turns("freefall", fast, pair="json")
+        self.assertEqual([(r["format"], r["verdict"]) for r in compare.rows(only) if r["measure"] == "first_command_ms"], [("json", "Open"), ("lines", "Open")])
+
+    def test_a_record_from_before_the_lines_format_is_json_and_its_table_is_unchanged(self):
+        old = turns("robin", [100] * 5) + turns("freefall", [100] * 5)
+        self.assertEqual({r["format"] for r in compare.rows(old)}, {"json"})
+        self.assertNotIn("Format", compare.table(old))
+        # JSON is compared with the older JSON, lines never with it.
+        self.assertEqual(len(compare.slower(turns("robin", [150] * 5, format="json"), old)), 2)
+        self.assertEqual(compare.slower(turns("robin", [150] * 5, format="lines"), old), [])
+        worse = compare.slower(turns("robin", [150] * 5, format="lines"), turns("robin", [100] * 5, format="lines"))
+        self.assertEqual(len(worse), 2)
+        self.assertIn("model lines first_command_ms", worse[0])
+
+    def test_only_robin_gets_the_format_and_the_models_of_no_format_run_once(self):
+        import types
+        a = types.SimpleNamespace(formats="json,lines", cases="C1,C6,C7", paths="model", goals=None, rounds=2, idle_ms=0, fixtures=".", valid=True)
+        steps = compare.plan(a)
+        self.assertTrue(all("--format" not in args for app, args, form in steps if app == "freefall"), "never a new flag for the other runner")
+        self.assertEqual({(app, form, args[args.index("--format") + 1] if "--format" in args else None) for app, args, form in steps if args[1] == "C1"},
+                         {("robin", "json", None), ("freefall", "json", None), ("robin", "lines", "lines"), ("freefall", "lines", None)})
+        self.assertEqual({(form, args[1]) for app, args, form in steps if args[1] in ("C6", "C7")}, {("json", "C6"), ("json", "C7")}, "no model, no format")
+        old = compare.plan(types.SimpleNamespace(formats="json", cases="C1", paths="model", goals=None, rounds=1, idle_ms=0, fixtures=".", valid=False))
+        self.assertTrue(all("--format" not in args for app, args, form in old), "the arguments of a run without --formats are as they were")
+
+    def test_a_block_tags_the_other_runners_records_and_refuses_a_record_of_another_format(self):
+        with tempfile.TemporaryDirectory() as d:
+            for app in ("robin", "freefall"):
+                with open(os.path.join(d, app), "w") as f:
+                    # Robin says the format it was asked for, or, with FAKE_WRONG, JSON whatever it was asked for.
+                    f.write("#!%s\nimport json, os, sys\na = sys.argv\nform = a[a.index('--format') + 1] if '--format' in a else 'json'\n" % sys.executable
+                            + "r = {'kind': 'turn', 'app': %r, 'case': 'C1', 'goal': 1, 'mode': 'model', 'path': 'model', 'valid': False, 'load1': 1, 'model': 'haiku', 'effort': 'low', 'first_command_ms': 5, 'turn_ms': 6, 'correct': True}\n" % app
+                            + "if %r == 'robin': r['format'] = 'json' if os.environ.get('FAKE_WRONG') else form\n" % app
+                            + "print(json.dumps(r))\n")
+                os.chmod(os.path.join(d, app), 0o755)
+            run = lambda env: subprocess.run([sys.executable, os.path.join(HERE, "compare.py"), "run", "--robin", d + "/robin", "--other", d + "/freefall", "--out", d + "/out" + env, "--cases", "C1", "--paths", "model",
+                                              "--formats", "lines", "--rounds", "1", "--draw", "none"], env=dict(os.environ, **({"FAKE_WRONG": "1"} if env else {})), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            p = run("")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            records = compare.read([p.stdout.strip().splitlines()[-1] + "/records.jsonl"])
+            self.assertEqual({(r["app"], compare.fmt(r)) for r in records}, {("robin", "lines"), ("freefall", "lines")})
+            self.assertEqual([r.get("pair") for r in records if r["app"] == "freefall"], ["lines"], "tagged by the block it ran in")
+            p = run("w")
+            self.assertEqual(p.returncode, 1)
+            self.assertIn("a record of format json in a block of lines", p.stderr)
+            folder = p.stdout.strip().splitlines()[-1]
+            self.assertEqual({r["app"] for r in compare.read([folder + "/records.jsonl"])}, {"freefall"}, "the wrong record is not kept")
+
 
 if __name__ == "__main__":
     unittest.main()

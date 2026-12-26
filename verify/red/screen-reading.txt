@@ -1,206 +1,206 @@
 # made by 100x verify mutate
 # command: ./scripts/test-swift.sh
-# defect: native/macos/Robin/Sources/Screen.swift:240 edit: the picture is taken with the wrong read
+# defect: native/macos/Robin/Sources/Screen.swift:255 edit: robind knows the app in front of a task by one name only
 # exit: 1
-# digest: acf0028dcf71239b
-FAIL  screen-reading. a planted defect made the check fail at native/macos/Robin/Sources/Screen.swift:240: edit: the picture is taken with the wrong read (exit 1)
-2026-12-25 08:36:52.960 [robin] act h1.1 kind=type ok=false ms=0
-2026-12-25 08:36:52.960 [robin] act h1.1 kind=type ok=true ms=0
-2026-12-25 08:36:52.960 [robin] act h1.1 kind=type ok=false ms=0
-2026-12-25 08:36:52.961 [robin] act h1.1 kind=type ok=false ms=0
-2026-12-25 08:36:52.961 [robin] act h1.1 kind=key ok=false ms=0
-2026-12-25 08:36:52.961 [robin] act h1.1 kind=key ok=true ms=0
-2026-12-25 08:36:52.962 [robin] act h1.1 kind=set_value ok=false ms=0
-2026-12-25 08:36:52.962 [robin] act h1.1 kind=set_value ok=true ms=0
-2026-12-25 08:36:52.962 [robin] act h1.1 kind=set_value ok=true ms=0
-2026-12-25 08:36:52.962 [robin] act h1.1 kind=set_value ok=true ms=0
-2026-12-25 08:36:52.963 [robin] act h1.1 kind=set_value ok=false ms=0
-2026-12-25 08:36:52.963 [robin] act h1.1 kind=press ok=true ms=0
-2026-12-25 08:36:52.963 [robin] act h1.1 kind=press ok=false ms=0
-2026-12-25 08:36:52.963 [robin] act h1.1 kind=press ok=false ms=0
-2026-12-25 08:36:52.963 [robin] act h1.1 kind=press ok=false ms=0
-2026-12-25 08:36:52.963 [robin] act h1.1 kind=press ok=false ms=0
-2026-12-25 08:36:52.963 [robin] act h1.1 kind=press ok=false ms=0
-2026-12-25 08:36:52.963 [robin] act h1.1 kind=press ok=false ms=0
-2026-12-25 08:36:52.963 [robin] act h1.1 kind=key ok=false ms=0
-2026-12-25 08:36:52.963 [robin] act h1.1 kind=type ok=false ms=0
-2026-12-25 08:36:52.964 [robin] act h1.1 kind=set_value ok=false ms=0
-2026-12-25 08:36:52.964 [robin] act h1.1 kind=click ok=false ms=0
-2026-12-25 08:36:52.964 [robin] act h1.1 kind=click ok=false ms=0
-2026-12-25 08:36:52.964 [robin] act h1.1 kind=click ok=true ms=0
-2026-12-25 08:36:52.964 [robin] act h1.1 kind=press ok=false ms=0
-2026-12-25 08:36:52.964 [robin] act h1.1 kind=press ok=false ms=0
-2026-12-25 08:36:52.965 [robin] act h1.1 kind=press ok=false ms=0
-2026-12-25 08:36:52.965 [robin] act h1.1 kind=press ok=true ms=0
-2026-12-25 08:36:52.965 [robin] act h1.1 kind=press ok=false ms=0
-2026-12-25 08:36:52.965 [robin] act h1.1 kind=click ok=false ms=0
-2026-12-25 08:36:52.965 [robin] act h1.1 kind=press ok=false ms=0
-2026-12-25 08:36:52.965 [robin] act h1.1 kind=click ok=false ms=0
-2026-12-25 08:36:52.966 [robin] act h1.1 kind=click ok=false ms=0
-2026-12-25 08:36:52.966 [robin] act h1.1 kind=press ok=true ms=0
-2026-12-25 08:36:52.966 [robin] act h1.1 kind=press ok=false ms=0
-2026-12-25 08:36:52.966 [robin] act h1.1 kind=press ok=false ms=0
-2026-12-25 08:36:52.966 [robin] act h1.1 kind=press ok=false ms=0
-2026-12-25 08:36:52.967 [robin] act h1.1 kind=click ok=false ms=0
-2026-12-25 08:36:52.967 [robin] act h1.1 kind=move ok=false ms=0
-2026-12-25 08:36:52.967 [robin] act h1.1 kind=drag ok=false ms=0
-2026-12-25 08:36:52.967 [robin] act h1.1 kind=press ok=true ms=0
-2026-12-25 08:36:52.968 [robin] act h1.1 kind=click ok=true ms=0
-2026-12-25 08:36:52.968 [robin] act h1.1 kind=press ok=true ms=0
-2026-12-25 08:36:52.968 [robin] act h1.1 kind=click ok=true ms=0
-2026-12-25 08:36:52.968 [robin] act h1.1 kind=click ok=true ms=0
-2026-12-25 08:36:52.968 [robin] act h1.1 kind=click ok=false ms=0
-2026-12-25 08:36:52.968 [robin] act h1.1 kind=click ok=true ms=0
-2026-12-25 08:36:52.968 [robin] act h1.1 kind=click ok=true ms=0
-2026-12-25 08:36:52.969 [robin] act h1.1 kind=key ok=true ms=0
-2026-12-25 08:36:52.969 [robin] act h1.1 kind=press ok=false ms=0
-2026-12-25 08:36:52.969 [robin] act h1.1 kind=key ok=true ms=0
-2026-12-25 08:36:52.975 [robin] act h1.1 kind=key ok=true ms=0
-2026-12-25 08:36:52.975 [robin] act h1.1 kind=key ok=true ms=0
-2026-12-25 08:36:52.976 [robin] act h1.1 kind=key ok=true ms=0
-2026-12-25 08:36:52.977 [robin] act h1.1 kind=key ok=true ms=0
-2026-12-25 08:36:52.977 [robin] act h1.1 kind=key ok=true ms=0
-2026-12-25 08:36:52.978 [robin] act h1.1 kind=key ok=true ms=0
-2026-12-25 08:36:52.978 [robin] act h1.1 kind=key ok=true ms=0
-2026-12-25 08:36:52.979 [robin] act h1.1 kind=key ok=true ms=1
-2026-12-25 08:36:52.980 [robin] act h1.1 kind=key ok=true ms=0
-2026-12-25 08:36:52.980 [robin] act h1.1 kind=set_value ok=true ms=0
-2026-12-25 08:36:52.982 [robin] act h1.2 kind=wait ok=true ms=0
-2026-12-25 08:36:52.982 [robin] act h1.1 kind=press ok=false ms=0
-2026-12-25 08:36:52.982 [robin] act h1.1 kind=undo ok=false ms=0
-2026-12-25 08:36:52.982 [robin] act_cancel h2.2
-2026-12-25 08:36:52.982 [robin] act_cancel h2.3
-2026-12-25 08:36:52.982 [robin] act h2.3 kind=wait ok=false ms=0
-2026-12-25 08:36:52.982 [robin] act_cancel h2.4
-2026-12-25 08:36:52.982 [robin] act h2.4 kind=type ok=false ms=0
-2026-12-25 08:36:52.982 [robin] act_cancel h2.5
-2026-12-25 08:36:52.997 [robin] act h2.5 kind=wait ok=true ms=15
-2026-12-25 08:36:52.998 [robin] act h1.1 kind=wait ok=true ms=0
-2026-12-25 08:36:52.998 [robin] act h1.1 kind=click ok=true ms=0
-2026-12-25 08:36:52.998 [robin] act h1.1 kind=click ok=true ms=0
-2026-12-25 08:36:52.998 [robin] act h1.1 kind=click ok=true ms=0
-2026-12-25 08:36:52.998 [robin] act h1.1 kind=click ok=false ms=0
-2026-12-25 08:36:52.999 [robin] act h1.1 kind=click ok=false ms=0
-2026-12-25 08:36:52.999 [robin] act h1.1 kind=click ok=false ms=0
-2026-12-25 08:36:52.999 [robin] act h1.1 kind=move ok=true ms=0
-2026-12-25 08:36:52.999 [robin] act h1.1 kind=click ok=true ms=0
-2026-12-25 08:36:53.000 [robin] act h1.1 kind=drag ok=true ms=0
-2026-12-25 08:36:53.000 [robin] act h1.1 kind=drag ok=false ms=0
-2026-12-25 08:36:53.000 [robin] act h1.1 kind=drag ok=false ms=0
-2026-12-25 08:36:53.001 [robin] act h1.1 kind=scroll ok=true ms=0
-2026-12-25 08:36:53.001 [robin] act h1.1 kind=scroll ok=true ms=0
-2026-12-25 08:36:53.001 [robin] act h1.1 kind=scroll ok=false ms=0
-2026-12-25 08:36:53.001 [robin] act h1.1 kind=scroll ok=true ms=0
-2026-12-25 08:36:53.001 [robin] act h1.1 kind=scroll ok=false ms=0
-2026-12-25 08:36:53.001 [robin] act h1.1 kind=scroll ok=false ms=0
-2026-12-25 08:36:53.002 [robin] act h1.1 kind=key ok=true ms=0
-2026-12-25 08:36:53.002 [robin] act h1.1 kind=key ok=false ms=0
-2026-12-25 08:36:53.002 [robin] act h1.1 kind=key ok=false ms=0
-2026-12-25 08:36:53.002 [robin] act h1.1 kind=key ok=false ms=0
-2026-12-25 08:36:53.009 [robin] act h1.1 kind=key ok=false ms=6
-2026-12-25 08:36:53.010 [robin] act h1.1 kind=key ok=false ms=0
-2026-12-25 08:36:53.010 [robin] act h1.1 kind=menu ok=true ms=0
-2026-12-25 08:36:53.010 [robin] act h1.1 kind=menu ok=true ms=0
-2026-12-25 08:36:53.011 [robin] act h1.1 kind=menu ok=false ms=0
-2026-12-25 08:36:53.011 [robin] act h1.1 kind=menu ok=false ms=0
-2026-12-25 08:36:53.011 [robin] act h1.1 kind=menu ok=false ms=0
-2026-12-25 08:36:53.011 [robin] act h1.1 kind=menu ok=false ms=0
-2026-12-25 08:36:53.012 [robin] act h1.1 kind=menu ok=false ms=0
-2026-12-25 08:36:53.012 [robin] act h1.1 kind=menu ok=false ms=0
-2026-12-25 08:36:53.013 [robin] act h1.1 kind=menu ok=false ms=0
-2026-12-25 08:36:53.014 [robin] act h1.1 kind=menu ok=false ms=0
-2026-12-25 08:36:53.014 [robin] act h1.1 kind=menu ok=false ms=0
-2026-12-25 08:36:53.015 [robin] act h1.1 kind=set_value ok=true ms=0
-2026-12-25 08:36:53.015 [robin] act h1.1 kind=set_value ok=false ms=0
-2026-12-25 08:36:53.016 [robin] act h1.1 kind=set_value ok=false ms=0
-2026-12-25 08:36:53.016 [robin] act h1.1 kind=set_value ok=true ms=0
-2026-12-25 08:36:53.017 [robin] act h1.1 kind=undo ok=true ms=0
-2026-12-25 08:36:53.017 [robin] act h1.1 kind=undo ok=false ms=0
-2026-12-25 08:36:53.017 [robin] act h1.1 kind=set_value ok=true ms=0
-2026-12-25 08:36:53.017 [robin] act h1.1 kind=undo ok=true ms=0
-2026-12-25 08:36:53.017 [robin] act h1.1 kind=undo ok=false ms=0
-2026-12-25 08:36:53.018 [robin] act h1.1 kind=type ok=true ms=0
-2026-12-25 08:36:53.018 [robin] act h1.1 kind=undo ok=true ms=0
-2026-12-25 08:36:53.018 [robin] act h1.1 kind=type ok=true ms=0
-2026-12-25 08:36:53.018 [robin] act h1.1 kind=undo ok=false ms=0
-2026-12-25 08:36:53.018 [robin] act h2.1 kind=wait ok=true ms=0
-2026-12-25 08:36:53.018 [robin] act h1.1 kind=undo ok=false ms=0
-2026-12-25 08:36:53.018 [robin] act h1.1 kind=undo ok=false ms=0
-2026-12-25 08:36:53.025 [robin] act h1.1 kind=click ok=false ms=0
-2026-12-25 08:36:53.025 [robin] act h1.1 kind=move ok=false ms=0
-2026-12-25 08:36:53.025 [robin] act h1.1 kind=drag ok=false ms=0
-2026-12-25 08:36:53.025 [robin] act h1.1 kind=drag ok=false ms=0
-2026-12-25 08:36:53.025 [robin] act h1.1 kind=set_value ok=false ms=0
-2026-12-25 08:36:53.025 [robin] act h1.1 kind=click ok=false ms=0
-2026-12-25 08:36:53.025 [robin] act h1.1 kind=menu ok=false ms=0
-2026-12-25 08:36:53.025 [robin] act h1.1 kind=undo ok=false ms=0
-2026-12-25 08:36:53.025 [robin] act h1.1 kind=key ok=false ms=0
-2026-12-25 08:36:53.082 [robin] look p1.c1 elements=20 cut=false walk=0 waited=0 settled=- picture=false
-2026-12-25 08:36:53.090 [robin] look p1.c1 elements=20 cut=true walk=0 waited=0 settled=- picture=true
-2026-12-25 08:36:53.110 [robin] look p1.c1 elements=20 cut=true walk=0 waited=0 settled=- picture=false
-2026-12-25 08:36:53.114 [robin] look p1.c1 elements=20 cut=true walk=0 waited=0 settled=- picture=true
-2026-12-25 08:36:53.164 [robin] look p1.c1 elements=20 cut=true walk=0 waited=21 settled=changed picture=false
-2026-12-25 08:36:53.379 [robin] look p1.c1 elements=20 cut=true walk=0 waited=212 settled=unchanged picture=false
-2026-12-25 08:36:54.216 [robin] look p1.c1 elements=20 cut=false walk=0 waited=669 settled=changed picture=true
-2026-12-25 08:36:54.478 [robin] look p1.c2 elements=20 cut=false walk=0 waited=68 settled=changed picture=true
-2026-12-25 08:36:55.150 [robin] look p1.c3 elements=20 cut=false walk=0 waited=648 settled=changed picture=false
-2026-12-25 08:36:55.315 [robin] look p2.c2 elements=20 cut=false walk=0 waited=0 settled=- picture=true
-2026-12-25 08:36:55.596 [robin] act h1.1 kind=open_url ok=true ms=0
-2026-12-25 08:36:55.596 [robin] act h1.1 kind=open_url ok=true ms=0
-2026-12-25 08:36:55.596 [robin] act h1.1 kind=open_url ok=true ms=0
-2026-12-25 08:36:55.597 [robin] act h1.1 kind=open_url ok=true ms=0
-2026-12-25 08:36:55.597 [robin] act h1.1 kind=open_url ok=true ms=0
-2026-12-25 08:36:55.597 [robin] act h1.1 kind=open_url ok=true ms=0
-2026-12-25 08:36:55.597 [robin] act h1.1 kind=open_url ok=true ms=0
-2026-12-25 08:36:55.598 [robin] act h1.1 kind=open_url ok=true ms=0
-2026-12-25 08:36:55.598 [robin] act h1.1 kind=open_url ok=true ms=0
-2026-12-25 08:36:55.598 [robin] act h1.1 kind=open_url ok=true ms=0
-2026-12-25 08:36:55.598 [robin] act h1.1 kind=open_url ok=true ms=0
-2026-12-25 08:36:55.598 [robin] act h1.1 kind=open_url ok=false ms=0
-2026-12-25 08:36:55.598 [robin] act h1.1 kind=open_url ok=false ms=0
-2026-12-25 08:36:55.598 [robin] act h1.1 kind=open_url ok=false ms=0
-2026-12-25 08:36:55.598 [robin] act h1.1 kind=open_url ok=false ms=0
-2026-12-25 08:36:55.598 [robin] act h1.1 kind=open_url ok=false ms=0
-2026-12-25 08:36:55.598 [robin] act h1.1 kind=open_url ok=false ms=0
-2026-12-25 08:36:55.598 [robin] act h1.1 kind=open_url ok=false ms=0
-2026-12-25 08:36:55.598 [robin] act h1.1 kind=open_url ok=false ms=0
-2026-12-25 08:36:55.599 [robin] act h1.1 kind=open_url ok=false ms=0
-2026-12-25 08:36:55.599 [robin] act h1.1 kind=open_url ok=false ms=0
-2026-12-25 08:36:55.599 [robin] act h1.1 kind=open_url ok=false ms=0
-2026-12-25 08:36:55.599 [robin] act h1.1 kind=open_url ok=true ms=0
-2026-12-25 08:36:55.599 [robin] act h1.1 kind=open_url ok=false ms=0
-2026-12-25 08:36:55.599 [robin] act h1.1 kind=open_url ok=false ms=0
-2026-12-25 08:36:55.603 [robin] act h1.1 kind=open_path ok=true ms=0
-2026-12-25 08:36:55.604 [robin] act h1.1 kind=open_path ok=true ms=0
-2026-12-25 08:36:55.604 [robin] act h1.1 kind=open_path ok=true ms=0
-2026-12-25 08:36:55.605 [robin] act h1.1 kind=open_path ok=true ms=0
-2026-12-25 08:36:55.607 [robin] act h1.1 kind=open_path ok=false ms=0
-2026-12-25 08:36:55.608 [robin] act h1.1 kind=open_path ok=false ms=0
-2026-12-25 08:36:55.609 [robin] act h1.1 kind=open_path ok=false ms=1
-2026-12-25 08:36:55.610 [robin] act h1.1 kind=open_path ok=false ms=0
-2026-12-25 08:36:55.611 [robin] act h1.1 kind=open_path ok=false ms=0
-2026-12-25 08:36:55.614 [robin] act h1.1 kind=open_path ok=false ms=0
-2026-12-25 08:36:55.615 [robin] act h1.1 kind=open_path ok=false ms=0
-2026-12-25 08:36:55.617 [robin] act h1.1 kind=open_path ok=false ms=0
-2026-12-25 08:36:55.618 [robin] act h1.1 kind=open_path ok=false ms=0
-2026-12-25 08:36:55.619 [robin] act h1.1 kind=open_path ok=false ms=1
-2026-12-25 08:36:55.619 [robin] act h1.1 kind=open_path ok=false ms=0
-2026-12-25 08:36:55.620 [robin] act h1.1 kind=open_path ok=false ms=0
-2026-12-25 08:36:55.620 [robin] act h1.1 kind=open_path ok=false ms=0
-2026-12-25 08:36:55.620 [robin] act h1.1 kind=open_path ok=false ms=0
-2026-12-25 08:36:55.621 [robin] act h1.1 kind=open_path ok=true ms=0
-2026-12-25 08:36:55.622 [robin] act h1.1 kind=open_path ok=false ms=0
-2026-12-25 08:36:55.622 [robin] act h1.1 kind=open_path ok=false ms=0
-2026-12-25 08:36:55.622 [robin] act h1.1 kind=open_path ok=false ms=0
-2026-12-25 08:36:57.009 [robin] act h1.1 kind=click ok=true ms=0
-2026-12-25 08:36:57.265 [robin] card shown chars=6 at -1958,1571 76x39 ttl=8000ms
-2026-12-25 08:36:57.265 [robin] card hidden
-2026-12-25 08:36:57.268 [robin] card shown chars=22 at -2180,1571 520x39 ttl=8000ms
-2026-12-25 08:36:57.268 [robin] card hidden
-2026-12-25 08:36:57.275 [robin] card shown chars=22 at -2180,-295 520x39 ttl=8000ms
-2026-12-25 08:36:57.275 [robin] card hidden
-2026-12-25 08:36:57.279 [robin] card shown chars=22 at -2180,646 520x39 ttl=8000ms
-2026-12-25 08:36:57.280 [robin] card shown chars=6 at -1958,1571 76x39 ttl=8000ms
-2026-12-25 08:36:57.811 [robin] card hidden
-FAILED line 300: a change that is there at once has its picture under way: [false]
+# digest: aa926a1464bec153
+FAIL  screen-reading. a planted defect made the check fail at native/macos/Robin/Sources/Screen.swift:255: edit: robind knows the app in front of a task by one name only (exit 1)
+2026-12-25 11:14:06.232 [robin] act h1.1 kind=type ok=false ms=0
+2026-12-25 11:14:06.232 [robin] act h1.1 kind=type ok=false ms=0
+2026-12-25 11:14:06.232 [robin] act h1.1 kind=key ok=false ms=0
+2026-12-25 11:14:06.232 [robin] act h1.1 kind=key ok=true ms=0
+2026-12-25 11:14:06.233 [robin] act h1.1 kind=set_value ok=false ms=0
+2026-12-25 11:14:06.233 [robin] act h1.1 kind=set_value ok=true ms=0
+2026-12-25 11:14:06.233 [robin] act h1.1 kind=set_value ok=true ms=0
+2026-12-25 11:14:06.233 [robin] act h1.1 kind=set_value ok=true ms=0
+2026-12-25 11:14:06.233 [robin] act h1.1 kind=set_value ok=false ms=0
+2026-12-25 11:14:06.236 [robin] act h1.1 kind=press ok=true ms=0
+2026-12-25 11:14:06.236 [robin] act h1.1 kind=press ok=false ms=0
+2026-12-25 11:14:06.236 [robin] act h1.1 kind=press ok=false ms=0
+2026-12-25 11:14:06.236 [robin] act h1.1 kind=press ok=false ms=0
+2026-12-25 11:14:06.236 [robin] act h1.1 kind=press ok=false ms=0
+2026-12-25 11:14:06.236 [robin] act h1.1 kind=press ok=false ms=0
+2026-12-25 11:14:06.236 [robin] act h1.1 kind=press ok=false ms=0
+2026-12-25 11:14:06.236 [robin] act h1.1 kind=key ok=false ms=0
+2026-12-25 11:14:06.236 [robin] act h1.1 kind=type ok=false ms=0
+2026-12-25 11:14:06.237 [robin] act h1.1 kind=set_value ok=false ms=0
+2026-12-25 11:14:06.237 [robin] act h1.1 kind=click ok=false ms=0
+2026-12-25 11:14:06.237 [robin] act h1.1 kind=click ok=false ms=0
+2026-12-25 11:14:06.237 [robin] act h1.1 kind=click ok=true ms=0
+2026-12-25 11:14:06.237 [robin] act h1.1 kind=press ok=false ms=0
+2026-12-25 11:14:06.237 [robin] act h1.1 kind=press ok=false ms=0
+2026-12-25 11:14:06.237 [robin] act h1.1 kind=press ok=false ms=0
+2026-12-25 11:14:06.238 [robin] act h1.1 kind=press ok=true ms=0
+2026-12-25 11:14:06.238 [robin] act h1.1 kind=press ok=false ms=0
+2026-12-25 11:14:06.238 [robin] act h1.1 kind=click ok=false ms=0
+2026-12-25 11:14:06.238 [robin] act h1.1 kind=press ok=false ms=0
+2026-12-25 11:14:06.238 [robin] act h1.1 kind=click ok=false ms=0
+2026-12-25 11:14:06.238 [robin] act h1.1 kind=click ok=false ms=0
+2026-12-25 11:14:06.238 [robin] act h1.1 kind=press ok=true ms=0
+2026-12-25 11:14:06.238 [robin] act h1.1 kind=press ok=false ms=0
+2026-12-25 11:14:06.238 [robin] act h1.1 kind=press ok=false ms=0
+2026-12-25 11:14:06.238 [robin] act h1.1 kind=press ok=false ms=0
+2026-12-25 11:14:06.238 [robin] act h1.1 kind=click ok=false ms=0
+2026-12-25 11:14:06.238 [robin] act h1.1 kind=move ok=false ms=0
+2026-12-25 11:14:06.239 [robin] act h1.1 kind=drag ok=false ms=0
+2026-12-25 11:14:06.239 [robin] act h1.1 kind=press ok=true ms=0
+2026-12-25 11:14:06.239 [robin] act h1.1 kind=click ok=true ms=0
+2026-12-25 11:14:06.239 [robin] act h1.1 kind=press ok=true ms=0
+2026-12-25 11:14:06.239 [robin] act h1.1 kind=click ok=true ms=0
+2026-12-25 11:14:06.239 [robin] act h1.1 kind=click ok=true ms=0
+2026-12-25 11:14:06.239 [robin] act h1.1 kind=click ok=false ms=0
+2026-12-25 11:14:06.239 [robin] act h1.1 kind=click ok=true ms=0
+2026-12-25 11:14:06.239 [robin] act h1.1 kind=click ok=true ms=0
+2026-12-25 11:14:06.240 [robin] act h1.1 kind=key ok=true ms=0
+2026-12-25 11:14:06.240 [robin] act h1.1 kind=press ok=false ms=0
+2026-12-25 11:14:06.240 [robin] act h1.1 kind=key ok=true ms=0
+2026-12-25 11:14:06.240 [robin] act h1.1 kind=key ok=true ms=0
+2026-12-25 11:14:06.241 [robin] act h1.1 kind=key ok=true ms=0
+2026-12-25 11:14:06.241 [robin] act h1.1 kind=key ok=true ms=0
+2026-12-25 11:14:06.241 [robin] act h1.1 kind=key ok=true ms=0
+2026-12-25 11:14:06.242 [robin] act h1.1 kind=key ok=true ms=0
+2026-12-25 11:14:06.242 [robin] act h1.1 kind=key ok=true ms=0
+2026-12-25 11:14:06.242 [robin] act h1.1 kind=key ok=true ms=0
+2026-12-25 11:14:06.242 [robin] act h1.1 kind=key ok=true ms=0
+2026-12-25 11:14:06.242 [robin] act h1.1 kind=key ok=true ms=0
+2026-12-25 11:14:06.243 [robin] act h1.1 kind=set_value ok=true ms=0
+2026-12-25 11:14:06.243 [robin] act h1.2 kind=wait ok=true ms=0
+2026-12-25 11:14:06.243 [robin] act h1.1 kind=press ok=false ms=0
+2026-12-25 11:14:06.243 [robin] act h1.1 kind=undo ok=false ms=0
+2026-12-25 11:14:06.243 [robin] act_cancel h2.2
+2026-12-25 11:14:06.243 [robin] act_cancel h2.3
+2026-12-25 11:14:06.243 [robin] act h2.3 kind=wait ok=false ms=0
+2026-12-25 11:14:06.243 [robin] act_cancel h2.4
+2026-12-25 11:14:06.243 [robin] act h2.4 kind=type ok=false ms=0
+2026-12-25 11:14:06.243 [robin] act_cancel h2.5
+2026-12-25 11:14:06.247 [robin] act h2.5 kind=wait ok=true ms=3
+2026-12-25 11:14:06.247 [robin] act h1.1 kind=wait ok=true ms=0
+2026-12-25 11:14:06.247 [robin] act h1.1 kind=click ok=true ms=0
+2026-12-25 11:14:06.247 [robin] act h1.1 kind=click ok=true ms=0
+2026-12-25 11:14:06.247 [robin] act h1.1 kind=click ok=true ms=0
+2026-12-25 11:14:06.247 [robin] act h1.1 kind=click ok=false ms=0
+2026-12-25 11:14:06.247 [robin] act h1.1 kind=click ok=false ms=0
+2026-12-25 11:14:06.247 [robin] act h1.1 kind=click ok=false ms=0
+2026-12-25 11:14:06.247 [robin] act h1.1 kind=move ok=true ms=0
+2026-12-25 11:14:06.247 [robin] act h1.1 kind=click ok=true ms=0
+2026-12-25 11:14:06.248 [robin] act h1.1 kind=drag ok=true ms=0
+2026-12-25 11:14:06.248 [robin] act h1.1 kind=drag ok=false ms=0
+2026-12-25 11:14:06.248 [robin] act h1.1 kind=drag ok=false ms=0
+2026-12-25 11:14:06.248 [robin] act h1.1 kind=scroll ok=true ms=0
+2026-12-25 11:14:06.249 [robin] act h1.1 kind=scroll ok=true ms=0
+2026-12-25 11:14:06.249 [robin] act h1.1 kind=scroll ok=false ms=0
+2026-12-25 11:14:06.249 [robin] act h1.1 kind=scroll ok=true ms=0
+2026-12-25 11:14:06.249 [robin] act h1.1 kind=scroll ok=false ms=0
+2026-12-25 11:14:06.249 [robin] act h1.1 kind=scroll ok=false ms=0
+2026-12-25 11:14:06.249 [robin] act h1.1 kind=key ok=true ms=0
+2026-12-25 11:14:06.249 [robin] act h1.1 kind=key ok=false ms=0
+2026-12-25 11:14:06.249 [robin] act h1.1 kind=key ok=false ms=0
+2026-12-25 11:14:06.249 [robin] act h1.1 kind=key ok=false ms=0
+2026-12-25 11:14:06.250 [robin] act h1.1 kind=key ok=false ms=0
+2026-12-25 11:14:06.250 [robin] act h1.1 kind=key ok=false ms=0
+2026-12-25 11:14:06.254 [robin] act h1.1 kind=menu ok=true ms=0
+2026-12-25 11:14:06.254 [robin] act h1.1 kind=menu ok=true ms=0
+2026-12-25 11:14:06.254 [robin] act h1.1 kind=menu ok=false ms=0
+2026-12-25 11:14:06.254 [robin] act h1.1 kind=menu ok=false ms=0
+2026-12-25 11:14:06.254 [robin] act h1.1 kind=menu ok=false ms=0
+2026-12-25 11:14:06.254 [robin] act h1.1 kind=menu ok=false ms=0
+2026-12-25 11:14:06.254 [robin] act h1.1 kind=menu ok=false ms=0
+2026-12-25 11:14:06.254 [robin] act h1.1 kind=menu ok=false ms=0
+2026-12-25 11:14:06.254 [robin] act h1.1 kind=menu ok=false ms=0
+2026-12-25 11:14:06.255 [robin] act h1.1 kind=menu ok=false ms=0
+2026-12-25 11:14:06.255 [robin] act h1.1 kind=menu ok=false ms=0
+2026-12-25 11:14:06.255 [robin] act h1.1 kind=set_value ok=true ms=0
+2026-12-25 11:14:06.255 [robin] act h1.1 kind=set_value ok=false ms=0
+2026-12-25 11:14:06.255 [robin] act h1.1 kind=set_value ok=false ms=0
+2026-12-25 11:14:06.256 [robin] act h1.1 kind=set_value ok=true ms=0
+2026-12-25 11:14:06.256 [robin] act h1.1 kind=undo ok=true ms=0
+2026-12-25 11:14:06.256 [robin] act h1.1 kind=undo ok=false ms=0
+2026-12-25 11:14:06.256 [robin] act h1.1 kind=set_value ok=true ms=0
+2026-12-25 11:14:06.256 [robin] act h1.1 kind=undo ok=true ms=0
+2026-12-25 11:14:06.256 [robin] act h1.1 kind=undo ok=false ms=0
+2026-12-25 11:14:06.256 [robin] act h1.1 kind=type ok=true ms=0
+2026-12-25 11:14:06.256 [robin] act h1.1 kind=undo ok=true ms=0
+2026-12-25 11:14:06.256 [robin] act h1.1 kind=type ok=true ms=0
+2026-12-25 11:14:06.256 [robin] act h1.1 kind=undo ok=false ms=0
+2026-12-25 11:14:06.256 [robin] act h2.1 kind=wait ok=true ms=0
+2026-12-25 11:14:06.256 [robin] act h1.1 kind=undo ok=false ms=0
+2026-12-25 11:14:06.256 [robin] act h1.1 kind=undo ok=false ms=0
+2026-12-25 11:14:06.256 [robin] act h1.1 kind=click ok=false ms=0
+2026-12-25 11:14:06.256 [robin] act h1.1 kind=move ok=false ms=0
+2026-12-25 11:14:06.257 [robin] act h1.1 kind=drag ok=false ms=0
+2026-12-25 11:14:06.257 [robin] act h1.1 kind=drag ok=false ms=0
+2026-12-25 11:14:06.257 [robin] act h1.1 kind=set_value ok=false ms=0
+2026-12-25 11:14:06.257 [robin] act h1.1 kind=click ok=false ms=0
+2026-12-25 11:14:06.257 [robin] act h1.1 kind=menu ok=false ms=0
+2026-12-25 11:14:06.257 [robin] act h1.1 kind=undo ok=false ms=0
+2026-12-25 11:14:06.257 [robin] act h1.1 kind=key ok=false ms=0
+2026-12-25 11:14:06.291 [robin] look p1.c1 elements=20 cut=false walk=0 waited=0 settled=- picture=false
+2026-12-25 11:14:06.296 [robin] look p1.c1 elements=20 cut=true walk=0 waited=0 settled=- picture=true
+2026-12-25 11:14:06.304 [robin] look p1.c1 elements=20 cut=true walk=0 waited=0 settled=- picture=false
+2026-12-25 11:14:06.306 [robin] look p1.c1 elements=20 cut=true walk=0 waited=0 settled=- picture=true
+2026-12-25 11:14:06.326 [robin] look p1.c1 elements=20 cut=true walk=0 waited=10 settled=changed picture=false
+2026-12-25 11:14:06.529 [robin] look p1.c1 elements=20 cut=true walk=0 waited=201 settled=unchanged picture=false
+2026-12-25 11:14:07.194 [robin] look p1.c1 elements=20 cut=false walk=0 waited=530 settled=changed picture=true
+2026-12-25 11:14:07.355 [robin] look p1.c2 elements=20 cut=false walk=0 waited=27 settled=changed picture=true
+2026-12-25 11:14:07.917 [robin] look p1.c3 elements=20 cut=false walk=0 waited=552 settled=changed picture=false
+2026-12-25 11:14:08.078 [robin] look p2.c2 elements=20 cut=false walk=0 waited=0 settled=- picture=true
+2026-12-25 11:14:08.097 [robin] look p1.c1 elements=20 cut=false walk=0 waited=0 settled=- picture=false
+2026-12-25 11:14:08.110 [robin] look p1.c1 elements=20 cut=false walk=0 waited=0 settled=- picture=false
+2026-12-25 11:14:08.140 [robin] act h1.1 kind=open_url ok=true ms=0
+2026-12-25 11:14:08.141 [robin] act h1.1 kind=open_url ok=true ms=0
+2026-12-25 11:14:08.141 [robin] act h1.1 kind=open_url ok=true ms=0
+2026-12-25 11:14:08.141 [robin] act h1.1 kind=open_url ok=true ms=0
+2026-12-25 11:14:08.141 [robin] act h1.1 kind=open_url ok=true ms=0
+2026-12-25 11:14:08.141 [robin] act h1.1 kind=open_url ok=true ms=0
+2026-12-25 11:14:08.141 [robin] act h1.1 kind=open_url ok=true ms=0
+2026-12-25 11:14:08.141 [robin] act h1.1 kind=open_url ok=true ms=0
+2026-12-25 11:14:08.141 [robin] act h1.1 kind=open_url ok=true ms=0
+2026-12-25 11:14:08.141 [robin] act h1.1 kind=open_url ok=true ms=0
+2026-12-25 11:14:08.141 [robin] act h1.1 kind=open_url ok=true ms=0
+2026-12-25 11:14:08.141 [robin] act h1.1 kind=open_url ok=false ms=0
+2026-12-25 11:14:08.141 [robin] act h1.1 kind=open_url ok=false ms=0
+2026-12-25 11:14:08.141 [robin] act h1.1 kind=open_url ok=false ms=0
+2026-12-25 11:14:08.142 [robin] act h1.1 kind=open_url ok=false ms=0
+2026-12-25 11:14:08.143 [robin] act h1.1 kind=open_url ok=false ms=1
+2026-12-25 11:14:08.144 [robin] act h1.1 kind=open_url ok=false ms=0
+2026-12-25 11:14:08.145 [robin] act h1.1 kind=open_url ok=false ms=0
+2026-12-25 11:14:08.145 [robin] act h1.1 kind=open_url ok=false ms=0
+2026-12-25 11:14:08.145 [robin] act h1.1 kind=open_url ok=false ms=0
+2026-12-25 11:14:08.146 [robin] act h1.1 kind=open_url ok=false ms=0
+2026-12-25 11:14:08.146 [robin] act h1.1 kind=open_url ok=false ms=0
+2026-12-25 11:14:08.146 [robin] act h1.1 kind=open_url ok=true ms=0
+2026-12-25 11:14:08.146 [robin] act h1.1 kind=open_url ok=false ms=0
+2026-12-25 11:14:08.146 [robin] act h1.1 kind=open_url ok=false ms=0
+2026-12-25 11:14:08.152 [robin] act h1.1 kind=open_path ok=true ms=0
+2026-12-25 11:14:08.153 [robin] act h1.1 kind=open_path ok=true ms=1
+2026-12-25 11:14:08.154 [robin] act h1.1 kind=open_path ok=true ms=0
+2026-12-25 11:14:08.154 [robin] act h1.1 kind=open_path ok=true ms=0
+2026-12-25 11:14:08.158 [robin] act h1.1 kind=open_path ok=false ms=0
+2026-12-25 11:14:08.159 [robin] act h1.1 kind=open_path ok=false ms=0
+2026-12-25 11:14:08.159 [robin] act h1.1 kind=open_path ok=false ms=0
+2026-12-25 11:14:08.160 [robin] act h1.1 kind=open_path ok=false ms=0
+2026-12-25 11:14:08.161 [robin] act h1.1 kind=open_path ok=false ms=0
+2026-12-25 11:14:08.162 [robin] act h1.1 kind=open_path ok=false ms=1
+2026-12-25 11:14:08.163 [robin] act h1.1 kind=open_path ok=false ms=0
+2026-12-25 11:14:08.164 [robin] act h1.1 kind=open_path ok=false ms=0
+2026-12-25 11:14:08.165 [robin] act h1.1 kind=open_path ok=false ms=0
+2026-12-25 11:14:08.165 [robin] act h1.1 kind=open_path ok=false ms=0
+2026-12-25 11:14:08.165 [robin] act h1.1 kind=open_path ok=false ms=0
+2026-12-25 11:14:08.166 [robin] act h1.1 kind=open_path ok=false ms=0
+2026-12-25 11:14:08.166 [robin] act h1.1 kind=open_path ok=false ms=0
+2026-12-25 11:14:08.166 [robin] act h1.1 kind=open_path ok=false ms=0
+2026-12-25 11:14:08.166 [robin] act h1.1 kind=open_path ok=true ms=0
+2026-12-25 11:14:08.166 [robin] act h1.1 kind=open_path ok=false ms=0
+2026-12-25 11:14:08.167 [robin] act h1.1 kind=open_path ok=false ms=0
+2026-12-25 11:14:08.167 [robin] act h1.1 kind=open_path ok=false ms=0
+2026-12-25 11:14:09.571 [robin] act h1.1 kind=click ok=true ms=0
+2026-12-25 11:14:09.830 [robin] card shown chars=6 at -1958,1571 76x39 ttl=8000ms
+2026-12-25 11:14:09.831 [robin] card hidden
+2026-12-25 11:14:09.848 [robin] card shown chars=22 at -2180,1571 520x39 ttl=8000ms
+2026-12-25 11:14:09.848 [robin] card hidden
+2026-12-25 11:14:09.861 [robin] card shown chars=22 at -2180,-295 520x39 ttl=8000ms
+2026-12-25 11:14:09.861 [robin] card hidden
+2026-12-25 11:14:09.866 [robin] card shown chars=22 at -2180,646 520x39 ttl=8000ms
+2026-12-25 11:14:09.866 [robin] card shown chars=6 at -1958,1571 76x39 ttl=8000ms
+2026-12-25 11:14:10.398 [robin] card hidden
+FAILED line 330: the app in front, with every name: none
 1 failed

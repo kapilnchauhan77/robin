@@ -3359,7 +3359,11 @@ mod tests {
         h.on_screen(1050.0, &screen(&id, "Notes", notes_els()));
         let j = h.take_jobs().remove(0);
         let o = write(&mut h, 1100.0, &j, "handoff dot\n", 100);
-        assert!(dot_of(&o).is_none() && h.take_heavy().is_none(), "{o:?}");
+        assert!(dot_of(&o).is_none() && h.take_heavy().is_none() && choice(&o).is_none(), "a request Robin read must never offer a handoff: {o:?}");
+        let (cid, _) = cap(&o).expect("a refused handoff returns to the task");
+        h.on_screen(1200.0, &screen(&cid, "Notes", notes_els()));
+        let next = h.take_jobs().pop().unwrap();
+        assert!(text_of(&next).contains("did: 1 not run"), "{}", text_of(&next));
         // The user's own goal, after the task read tool output: the hand-off asks.
         let mut h = hands();
         let j = start(&mut h, "remind me to call the dentist", 1000.0);

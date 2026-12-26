@@ -1,0 +1,45 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q --locked --offline -p robind --test smoke -- spoken_pick_
+# defect: crates/robind/src/main.rs:630 edit: Reapply a one-time choice on the task after a stop.
+# exit: 101
+# digest: 7307e00beb82f9b3
+FAIL  once-by-role. a planted defect made the check fail at crates/robind/src/main.rs:630: edit: Reapply a one-time choice on the task after a stop. (exit 101)
+warning: constant `RUN_MS_PER_TURN` is never used
+  --> crates/robind/src/hands/lines.rs:32:7
+   |
+32 | const RUN_MS_PER_TURN: f64 = 8000.0;
+   |       ^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `started` is never read
+   --> crates/robind/src/hands/lines.rs:326:5
+    |
+306 | pub(super) struct Run {
+    |                   --- field in this struct
+...
+326 |     started: f64,
+    |     ^^^^^^^
+
+
+running 2 tests
+. 1/2
+spoken_pick_waits_for_a_task_across_a_question_and_expires_when_the_task_stops --- FAILED
+
+failures:
+
+---- spoken_pick_waits_for_a_task_across_a_question_and_expires_when_the_task_stops stdout ----
+
+thread 'spoken_pick_waits_for_a_task_across_a_question_and_expires_when_the_task_stops' (137969567) panicked at crates/robind/tests/smoke.rs:1647:5:
+assertion `left == right` failed: no one-time model is saved
+  left: "sonnet"
+ right: "haiku"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    spoken_pick_waits_for_a_task_across_a_question_and_expires_when_the_task_stops
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 55 filtered out; finished in 8.99s
+
+error: test failed, to rerun pass `-p robind --test smoke`

@@ -334,3 +334,6 @@ ts	id	event	commit	hash	note	result
 2026-12-26T07:51:13Z	hands-safety	sync	a804061	65968762cd7a8735	Read Hands.swift and HandsTests.swift. Type and Paste recheck the receiver, stop if focus becomes uncertain and keep the typed count. The Swift suite caught all five scoped edits.	holds
 2026-12-26T07:51:14Z	screen-reading	sync	a804061	8686f0ea37fc81f7	Read AXSnapshot.swift. Keyboard focus distinguishes a busy app, no field and a field with a secure role. A failed role read no longer means an ordinary text field.	holds
 2026-12-26T07:51:14Z	app-contracts	sync	a804061	cf8e9300ac16092e	Read the typed and changed responses in PROTOCOL.md and Hands.swift. Failed key sequences report keys already sent, typing stops when focus is unknown and the earlier wire form remains valid.	holds
+2026-12-26T16:48:51Z	once-by-role	add	31fa2db	acaccc6b8eaa4ac3	A spoken one-time choice belongs to the next local task unless a different role is named. A question does not consume it. Stopping the task restores the normal model. A general pick leaves drawing unchanged and automatic clears outstanding choices.	unchecked
+2026-12-26T17:36:34Z	once-by-role	run	31fa2db	acaccc6b8eaa4ac3	exit 0, 156.6 s	holds
+2026-12-26T17:45:05Z	once-by-role	mutate	31fa2db	acaccc6b8eaa4ac3	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/once-by-role.txt	killed 3 of 3

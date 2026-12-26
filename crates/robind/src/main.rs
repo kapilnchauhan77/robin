@@ -3,7 +3,8 @@ use robind::ambient::{self, AOut, Ambient, Gate};
 use robind::apps::{default_roots, AppIndex};
 use robind::audit::Audit;
 use robind::brain::{self, Brain, Pool, Session, TurnEv};
-use robind::hands::{self, Hands, Tier};
+use robind::hands::{self, Format, Hands, Tier};
+use robind::lang;
 use robind::look::{self, Look};
 use robind::diagram::{self, DgIn};
 use robind::dot::{self, DOut, Dot};
@@ -85,6 +86,40 @@ fn now_ms() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
 }
 
+/// A task's conversation between two batches of lines.
+struct Kept {
+    session: Session,
+    tier: Tier,
+    opened: std::time::Instant,
+    turns: u32,
+}
+
+impl Kept {
+    /// Whether it can take the next batch: the same tier, alive, and not grown too long or too old (K1).
+    fn fits(&self, tier: Tier) -> bool {
+        self.tier == tier
+            && self.session.alive()
+            && self.turns < 20
+            && self.opened.elapsed() < Duration::from_secs(15 * 60)
+            && self.session.tokens().is_none_or(|t| t.input < 50_000)
+    }
+}
+
+/// Lines mode takes its limits from the settings: the steps, the picture rule and what the user's own use does.
+fn hands_settings(hands: &mut Hands, s: &Settings) {
+    hands.set_max_steps(s.max_steps.value);
+    hands.set_take_over(s.take_over.value);
+    hands.set_screenshots(s.screenshots.value);
+}
+
+/// A message without its pictures, for a model that cannot see them.
+fn without_images(content: serde_json::Value) -> serde_json::Value {
+    match content {
+        serde_json::Value::Array(parts) => serde_json::Value::Array(parts.into_iter().filter(|p| p["type"] != "image").collect()),
+        other => other,
+    }
+}
+
 enum Ev {
     Connected { id: u64, tx: mpsc::UnboundedSender<Vec<u8>>, reader: JoinHandle<()>, writer: JoinHandle<()> },
     Msg(u64, Incoming),
@@ -97,6 +132,9 @@ enum Ev {
     LookDone(String, u32, Result<String, String>),
     /// From a Hands model task: the whole answer to one plan.
     HandsDone(String, u32, Result<String, String>),
+    /// Lines mode: a line of the model's text, complete, and the end of its turn (`ROBIN_HANDS_FORMAT=lines`).
+    HandsLine(String, u32, lang::Line),
+    HandsStreamEnd(String, u32, Result<(), String>),
     /// Eval only: a final transcript from the eval socket.
     Inject(String),
     /// P4: a connector tool call finished (its text, or an error), and the hub's tool list with how many servers failed.
@@ -300,6 +338,8 @@ struct Brains {
     monitor_jobs: Vec<(u64, tokio::task::AbortHandle)>,
     /// Hands and Look model turns in flight (id, attempt), to abort when nobody waits for the answer any more.
     model_jobs: Vec<(String, u32, tokio::task::AbortHandle)>,
+    /// Lines mode: the conversation of each task between its batches. A turn that was dropped does not come back (K6).
+    kept: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, Kept>>>,
     /// P5 notification summary (its card on screen and its decision job, to end both when it is turned off), and the
     /// engine that decides priorities.
     notify: Notify,
@@ -511,7 +551,7 @@ impl Brains {
             // Its own effort for the model of hard tasks, as `spawn_jobs` asks for.
             Role::Hands => {
                 let strong = first_model(&o.strong);
-                (self.fast.once(o.first, now), Pool::with_options(self.hands_brain.with_chain(o.strong), &strong, hands::SYSTEM, 0, now, "medium", hands::WARM))
+                (self.fast.once(o.first, now), Pool::with_options(self.hands_brain.with_chain(o.strong), &strong, hands::system(Format::from_env()), 0, now, "medium", hands::WARM))
             }
             _ => (self.pool.once(o.first, now), self.pool.once(o.strong, now)),
         });
@@ -632,6 +672,7 @@ impl Brains {
             eprintln!("robind: remember_people changed");
             self.set_remember(now, new.remember_people.value);
         }
+        hands_settings(&mut self.hands, &new);
         // Region "dot".
         self.dot.set_settings(new.dot_channel.value, new.dot_confirmed.value.as_deref());
         outs
@@ -1892,8 +1933,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let strong_model = first_model(&chains.strong);
     // Warmed on the first wake word, like Look's.
     let hands_brain = ais.brain(chains.strong.clone());
-    let fast = Pool::with_options(ais.brain(chains.hands.clone()), &first_model(&chains.hands), hands::SYSTEM, 1, now_ms(), "low", hands::WARM);
-    let hands = Hands::new(AppIndex::scan(default_roots()));
+    let fast = Pool::with_options(ais.brain(chains.hands.clone()), &first_model(&chains.hands), hands::system(Format::from_env()), 1, now_ms(), "low", hands::WARM);
+    let mut hands = Hands::new(AppIndex::scan(default_roots()));
+    hands.set_format(Format::from_env());
+    hands_settings(&mut hands, &applied);
     hands.apps().read_names_ahead();
     match fast.active() {
         ("codex", m) => eprintln!("robind: hands model codex {m} (strong tier at medium effort)"),
@@ -1997,7 +2040,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let names_dir = Contacts::default_dir().filter(|_| home_run);
     let mut b = Brains {
         look, pool, hands, fast, strong: None, strong_model, hands_brain, chains, found, hands_wait: None, question: None, task: None, model_card: None, once: None, drawing: None, hub, tools_asked: false, mem, offers: Offers::new(),
-        rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, front_sent: Default::default(), tool_call: None, ambient_job: None, ambient_check: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![], model_jobs: vec![],
+        rules: rules_live, me: me_live, inbox: Inbox::default(), remote, front: None, front_sent: Default::default(), tool_call: None, ambient_job: None, ambient_check: None, ambient: Ambient::new(), monitor: Monitor::new(eval_mode), monitor_jobs: vec![], model_jobs: vec![], kept: Default::default(),
         notify: Notify::new(), notify_card: None, notify_job: None, notify_model: notify::ClaudeDecide::from_env().model, decider: std::rc::Rc::new(notify::ClaudeDecide::from_env()), guide: Guides::new(), teach: Teach::new(), teach_job: None, agents: Agents::new(home_dir()), ev_tx: ev_tx.clone(),
         contacts: Contacts::start(applied.remember_people.value, names_dir.clone()), names_dir, stored_count: 0, names_dirty: true, forget_card: None,
         history: History::start(home_run, history::default_dir()), history_job: None,
@@ -2170,13 +2213,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             wanted
         });
-        // Region "hands": the model turns of tasks.
+        // Region "hands": the model turns of tasks. A task that is over keeps no conversation.
+        b.kept.borrow_mut().retain(|id, _| b.hands.has_task(id));
         for job in b.hands.take_jobs() {
             let once = b.once_pools(&job.id).map(|(fast, strong)| if job.tier == Tier::Strong { strong.clone() } else { fast.clone() });
             let strong = once.is_none() && (b.hands.near_strong() || job.tier == Tier::Strong);
             if strong && b.strong.is_none() {
                 eprintln!("robind: hands strong model {} starting", b.strong_model);
-                b.strong = Some(Pool::with_options(b.hands_brain.clone(), &b.strong_model, hands::SYSTEM, 1, now_ms(), "medium", hands::WARM));
+                b.strong = Some(Pool::with_options(b.hands_brain.clone(), &b.strong_model, hands::system(b.hands.format()), 1, now_ms(), "medium", hands::WARM));
             }
             let pool = match (once, job.tier, &b.strong) {
                 (Some(p), ..) => p,
@@ -2191,6 +2235,47 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
             let tx = ev_tx.clone();
             let key = (job.id.clone(), job.attempt);
+            if b.hands.format() == Format::Lines {
+                // The lines the model writes run while it still writes: each complete line goes to Hands as an event.
+                let kept = b.kept.clone();
+                let h = tokio::task::spawn_local(async move {
+                    let (id, n) = (job.id.clone(), job.attempt);
+                    let mut feed = lang::Feed::new();
+                    let res = async {
+                        // The conversation of the task goes on when it can. Else a new one hears all of it again.
+                        let held = kept.borrow_mut().remove(&id).filter(|k| k.fits(job.tier));
+                        let (mut s, turns, opened, content) = match held {
+                            Some(k) => (k.session, k.turns, k.opened, job.content),
+                            None => (pool.take(now_ms()).await?, 0, std::time::Instant::now(), job.fresh.unwrap_or(job.content)),
+                        };
+                        let content = if s.sees_images() { content } else { without_images(content) };
+                        let turn = s.turn(content, |e| {
+                            if let TurnEv::Text(t) = e {
+                                for l in feed.push(t) {
+                                    let _ = tx.send(Ev::HandsLine(id.clone(), n, l));
+                                }
+                            }
+                        });
+                        tokio::time::timeout(Duration::from_secs_f64(hands::MODEL_WAIT_MS / 1000.0), turn).await.map_err(|_| "model_timeout".to_string())??;
+                        // The turn ended whole: what is left of the text is the last line.
+                        for l in feed.end(true) {
+                            let _ = tx.send(Ev::HandsLine(id.clone(), n, l));
+                        }
+                        kept.borrow_mut().insert(id.clone(), Kept { session: s, tier: job.tier, opened, turns: turns + 1 });
+                        Ok::<(), String>(())
+                    }
+                    .await;
+                    if res.is_err() {
+                        // What the model had written before it broke off: a line that is whole counts, the rest does not.
+                        for l in feed.end(false) {
+                            let _ = tx.send(Ev::HandsLine(id.clone(), n, l));
+                        }
+                    }
+                    let _ = tx.send(Ev::HandsStreamEnd(id, n, res));
+                });
+                b.model_jobs.push((key.0, key.1, h.abort_handle()));
+                continue;
+            }
             let h = tokio::task::spawn_local(async move {
                 let (id, n) = (job.id.clone(), job.attempt);
                 let res = async {
@@ -3159,6 +3244,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         let outs = b.model_failed(now_ms(), code.as_deref(), outs);
                         flush(outs, &client, &mut audit, &mut b, &dg);
                     }
+                    Ev::HandsLine(id, n, line) => {
+                        let outs = b.hands.on_line(now_ms(), &id, n, line);
+                        flush(outs, &client, &mut audit, &mut b, &dg);
+                    }
+                    Ev::HandsStreamEnd(id, n, res) => {
+                        eprintln!("robind: hands {id}.{n} stream {}", if res.is_ok() { "ok" } else { "failed" });
+                        // K6: a turn that nobody waits for any more is not kept. Its model thinks all its lines ran.
+                        if !b.hands.wants(&id, n) {
+                            b.kept.borrow_mut().remove(&id);
+                        }
+                        let code = res.as_ref().err().cloned();
+                        let outs = b.hands.on_stream_end(now_ms(), &id, n, res);
+                        let outs = b.model_failed(now_ms(), code.as_deref(), outs);
+                        flush(outs, &client, &mut audit, &mut b, &dg);
+                    }
                     Ev::ToolDone(id, res) => {
                         eprintln!("robind: tool {id} ok={}", res.is_ok());
                         if b.tool_call.as_ref().is_some_and(|(c, _)| *c == id) {
@@ -3507,11 +3607,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 outs
                             }
-                            Incoming::ActResult { id, ok, error, t_done: _, data, undo: _, after: _, typed: _ } => {
+                            Incoming::ActResult { id, ok, error, t_done: _, data, undo: _, after, typed: _ } => {
                                 eprintln!("robind: act_result {id} ok={ok}");
                                 match act_owner(&id) {
                                     // Region "hands".
-                                    Some(ActOwner::Hands) => b.hands.on_act_result(now, &id, ok, error.as_deref(), data.as_ref()),
+                                    Some(ActOwner::Hands) => b.hands.on_act_done(now, &id, ok, error.as_deref(), data.as_ref(), after.as_deref()),
                                     // Region "dot".
                                     Some(ActOwner::Dot) => vec![],
                                     None => vec![],

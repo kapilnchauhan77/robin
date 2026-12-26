@@ -334,3 +334,7 @@ ts	id	event	commit	hash	note	result
 2026-12-26T07:51:13Z	hands-safety	sync	a804061	65968762cd7a8735	Read Hands.swift and HandsTests.swift. Type and Paste recheck the receiver, stop if focus becomes uncertain and keep the typed count. The Swift suite caught all five scoped edits.	holds
 2026-12-26T07:51:14Z	screen-reading	sync	a804061	8686f0ea37fc81f7	Read AXSnapshot.swift. Keyboard focus distinguishes a busy app, no field and a field with a secure role. A failed role read no longer means an ordinary text field.	holds
 2026-12-26T07:51:14Z	app-contracts	sync	a804061	cf8e9300ac16092e	Read the typed and changed responses in PROTOCOL.md and Hands.swift. Failed key sequences report keys already sent, typing stops when focus is unknown and the earlier wire form remains valid.	holds
+2026-12-26T07:57:14Z	drawing-spare	add	67e6ece	3bfab9093fd1059f	Changing the model preserves the running drawing, retires a spare for the old model and restarts a waiting drawing now. Failure of a spare leaves the current drawing usable without a warning or a retry on every turn.	unchecked
+2026-12-26T08:39:18Z	drawing-spare	run	de4ac82	3bfab9093fd1059f	exit 0, 476.2 s	holds
+2026-12-26T09:25:34Z	drawing-spare	mutate	de4ac82	3bfab9093fd1059f	killed 3 (3 by a timeout), survived 0, invalid 0. 3 planted. Report in verify/mutation/drawing-spare.txt	killed 3 of 3
+2026-12-26T10:25:34Z	drawing-spare	mutate	de4ac82	3bfab9093fd1059f	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/drawing-spare.txt	killed 3 of 3

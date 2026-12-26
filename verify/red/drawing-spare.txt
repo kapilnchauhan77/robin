@@ -1,0 +1,75 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- diagram::tests::a_next_session_that_cannot_run diagram::tests::a_next_session_of_the_old_model diagram::tests::a_drawing_that_waits_for_a_crashed_codex
+# defect: crates/robind/src/diagram/mod.rs:1771 edit: Keep the next session on the old model after the user switches.
+# exit: 101
+# digest: 5a46a5f5e90b83b1
+FAIL  drawing-spare. a planted defect made the check fail at crates/robind/src/diagram/mod.rs:1771: edit: Keep the next session on the old model after the user switches. (exit 101)
+running 3 tests
+robind: board http://127.0.0.1:55562/8df1ab5da5d22460251e73e2f74b7f14/
+robind: board http://127.0.0.1:55561/4da34d18b58428c05606c041f23eeecd/
+robind: board http://127.0.0.1:55560/217104004971ac70f42e94410864b510/
+robind: diagram session 1 ready in 1 ms
+robind: diagram session 1 ready in 1 ms
+robind: diagram session 1 ready in 1 ms
+robind: diagram turn s1#11 ops=0 changed=0 first_op=null drawn=null
+robind: codex app-server stopped, restarting in 40 ms
+robind: diagram waits 40 ms for codex (codex_down)
+robind: diagram turn s1#1 ops=0 changed=0 first_op=null drawn=null
+robind: diagram turn s1#11 ops=0 changed=0 first_op=null drawn=null
+robind: claude account not usable (signed out): refusing
+diagram::tests::a_next_session_of_the_old_model_is_not_used_after_another_one_was_picked --- FAILED
+.robind: diagram turn s1#12 ops=0 changed=0 first_op=null drawn=null
+robind: diagram turn s1#13 ops=0 changed=0 first_op=null drawn=null
+robind: board http://127.0.0.1:55563/9d5404c4a37d11f311f4ff81e937dc6e/
+robind: diagram session 1 ready in 1 ms
+robind: diagram turn s1#11 ops=0 changed=0 first_op=null drawn=null
+robind: claude account not usable (API key or other provider): refusing
+robind: diagram turn s1#12 ops=0 changed=0 first_op=null drawn=null
+robind: diagram turn s1#13 ops=0 changed=0 first_op=null drawn=null
+robind: board http://127.0.0.1:55564/8be1b896ac2841e22c87f0e55584c665/
+robind: diagram session 1 ready in 1 ms
+robind: diagram turn s1#11 ops=0 changed=0 first_op=null drawn=null
+robind: claude reports apiKeySource=ANTHROPIC_API_KEY; refusing
+robind: diagram turn s1#12 ops=0 changed=0 first_op=null drawn=null
+robind: diagram turn s1#13 ops=0 changed=0 first_op=null drawn=null
+robind: board http://127.0.0.1:55565/5b19f833b77ac134fe7f11436a155e12/
+robind: diagram session 1 ready in 1 ms
+robind: diagram turn s1#11 ops=0 changed=0 first_op=null drawn=null
+robind: claude error: SignIn
+robind: diagram turn s1#12 ops=0 changed=0 first_op=null drawn=null
+robind: diagram turn s1#13 ops=0 changed=0 first_op=null drawn=null
+robind: board http://127.0.0.1:55566/e38fdb542cd94d8fa5c51bd26f57665f/
+robind: diagram session 1 ready in 1 ms
+robind: diagram turn s1#11 ops=0 changed=0 first_op=null drawn=null
+robind: claude error: Limit
+robind: diagram turn s1#12 ops=0 changed=0 first_op=null drawn=null
+robind: diagram turn s1#13 ops=0 changed=0 first_op=null drawn=null
+robind: board http://127.0.0.1:55567/91b98faa2fcdfe8a252db819971c186d/
+robind: diagram session 1 ready in 1 ms
+robind: diagram turn s1#11 ops=0 changed=0 first_op=null drawn=null
+robind: diagram turn s1#12 ops=0 changed=0 first_op=null drawn=null
+robind: diagram turn s1#13 ops=0 changed=0 first_op=null drawn=null
+robind: board http://127.0.0.1:55568/f0c4e2c4e0a78376ad41fb65e37439ed/
+robind: diagram session 1 ready in 1 ms
+robind: diagram turn s1#11 ops=0 changed=0 first_op=null drawn=null
+robind: codex error: Limit
+robind: diagram turn s1#12 ops=0 changed=0 first_op=null drawn=null
+robind: diagram turn s1#13 ops=0 changed=0 first_op=null drawn=null
+.
+failures:
+
+---- diagram::tests::a_next_session_of_the_old_model_is_not_used_after_another_one_was_picked stdout ----
+
+thread 'diagram::tests::a_next_session_of_the_old_model_is_not_used_after_another_one_was_picked' (132601455) panicked at crates/robind/src/diagram/mod.rs:4161:17:
+assertion `left == right` failed: [("claude", "sonnet")] warm=false
+  left: (Some(1), Some(2))
+ right: (Some(1), None)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    diagram::tests::a_next_session_of_the_old_model_is_not_used_after_another_one_was_picked
+
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 1167 filtered out; finished in 0.04s
+
+error: test failed, to rerun pass `-p robind --lib`

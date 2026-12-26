@@ -38,6 +38,8 @@ pub mod sites;
 pub mod mcp;
 pub mod memory;
 pub mod proactive;
+pub mod http;
+pub mod http_model;
 pub mod providers;
 pub mod usage;
 pub mod reach;

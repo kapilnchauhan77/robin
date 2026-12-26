@@ -96,6 +96,49 @@ A model the AI does not know (`codex_no_model`, `claude_no_model`) and a busy se
 
 Logs and audit hold no content. Errors are codes (`codex_down`, `codex_timeout`, `codex_signed_out`, `codex_api_key`, `codex_auth_split`, `codex_limit`, `codex_offline`, `codex_no_model`, `codex_busy`, `codex_missing`, `claude_no_model`, `claude_busy`, `no_provider`, `claude_limit`, `claude_signed_out`, `claude_offline`, `no_claude`, `tool_refused`, `model`), and the server's error text is never kept. Audit records of kind `look`, `task`, `ambient`, `monitor` and `notify` gain `backend` (`codex` or `claude`) and `model`.
 
+## Providers with a key or an address
+
+Claude and Codex sign in on their own and are not in this section. Every other model runs over HTTP from robind (`http.rs`, `http_model.rs`, table in `providers.rs`). All twelve rows are untested: nobody ran them with a real key, so `provider_state.tested` is `false` for all of them. The tests use a loopback fake and fake keys only.
+
+| id | wire | base URL | key header | default model | pictures |
+| --- | --- | --- | --- | --- | --- |
+| `anthropic` | Anthropic `/v1/messages` | `https://api.anthropic.com` | `x-api-key` | `claude-haiku-5-5` | yes |
+| `minimax` | Anthropic | `https://api.minimax.io/anthropic` | `x-api-key` | `DeepSeek-Flash` | yes |
+| `deepseek` | Anthropic | `https://api.deepseek.com/anthropic` | `x-api-key` | `deepseek-flash` | no |
+| `kimi` | Anthropic | `https://api.moonshot.ai/anthropic` | `Authorization: Bearer` | `kimi-k2.7-code-highspeed` | yes |
+| `openrouter` | Anthropic | `https://openrouter.ai/api` | Bearer | `deepseek/deepseek-v4.1-flash` | by model name |
+| `openai` | OpenAI `/chat/completions` | `https://api.openai.com/v1` | Bearer | `gpt-5.4-mini` | yes |
+| `gemini` | OpenAI | `https://generativelanguage.googleapis.com/v1beta/openai` | Bearer | `gemini-3.8-flash` | yes |
+| `groq` | OpenAI | `https://api.groq.com/openai/v1` | Bearer | `openai/gpt-oss-120b` | by model name |
+| `ollama` | Ollama `/api/chat` | `http://localhost:11434` | none | `qwen3.6:27b-q4_K_M` | by model name |
+| `lmstudio` | OpenAI | `http://localhost:1234/v1` | none | none | by model name |
+| `custom` | Anthropic | the user's address | `x-api-key` or Bearer | none | by model name |
+| `custom-openai` | OpenAI | the user's address | Bearer | none | by model name |
+
+"By model name" means pictures go to a model whose name says it sees them (`-vl`, `vision`, `gemma3`, `gemma4`, `gpt-5`, `gemini`, `claude` and similar). `providers.<id>.images` (`on`, `off`, `auto`) overrides it. A model that gets no pictures is refused for tasks and answers (`<id>_no_images`) and stays on drawing only.
+
+### Consent and the key
+
+The Keychain holds both. Service `Robin provider`, account `<id> <scheme://host:port>`, so a key or an approval belongs to one address. The value is the key, or `none` (the user approved this address without a key), or `network` (the user also allows plain http to a machine on their own network, never together with a key). No item for the current address means `not_approved`, or `no_key` for a provider whose address is fixed. A changed address in `settings.json` finds no item, so nothing is sent to it until the user approves it in Settings. The values `none` and `network` are this version's convention and the app (PK6) must write them the same way. robind reads the item with `/usr/bin/security` (the key is never in argv), keeps it 300 s, and drops it on a 401 and on `provider_key_changed`. An entry in `providers` that does not parse (bad address, userinfo, a scheme other than http or https) makes that provider unavailable. robind does not guess another address.
+
+### What robind sends and refuses
+
+- `https` goes anywhere. Plain `http` goes only to loopback, or to a private-network address with the `network` item, and never carries a key. A name that resolves to another place is refused after the lookup.
+- Redirects are not followed (`<id>_moved`). `Accept-Encoding` is `identity`. A response over 8 MiB is `<id>_too_large`.
+- Timeouts: connect 3 s, response head 30 s, 20 s without a byte.
+- An end mark is required: a stream that stops without `message_stop`, `[DONE]` or `done:true` is an error, as are an output-limit stop, an error inside a 200 and an empty answer.
+- `<think>` text and reasoning fields are never shown. DeepSeek `invoke name="..."` lines are unpacked.
+- Setup sends nothing. A conversation sends only when a question or task starts. `provider_test` sends the fixed line "Reply with the word ok.", never the user's content, and `provider_models` sends a GET.
+- Logs and audit hold the provider id, an error code, counts and times, never a key, address path, body or text.
+
+### Errors and retries
+
+Codes are `<id>_<what>`: `no_key`, `bad_key`, `not_approved`, `no_credit`, `limit`, `busy`, `offline`, `moved`, `not_running`, `no_model`, `no_images`, `tls`, `too_large`, `model`. A request is retried only before any text came and only for `busy`, `limit` and `offline`: at most twice, after about 0.4 s and 1.2 s, within 6 s. `Retry-After` up to 3 s is waited for, a longer one is not. A request that has another model after it in the chain is retried once only, so the next model gets its turn sooner. A provider with its own address (`ollama`, `lmstudio`, `custom`, `custom-openai`) never falls back to another model without the user's click.
+
+### Not done yet
+
+No connection reuse (each turn pays a TCP and TLS handshake), no learned effort, no per-provider context sizes (16,000 tokens, Ollama 16,384), no OpenCode, and the settings state still reports two signed-in AIs.
+
 ## Latency on this Mac (20 Dec 2026)
 
 Model `gpt-6.1-terra`, effort low, ChatGPT sign-in. Text is a one-line strict-JSON decision. Image is one 1500x1000 PNG with "where is the Compose button" (all answers correct: `{"x":1310,"y":125}`). Each warm call was a fresh thread started after the previous call ended.

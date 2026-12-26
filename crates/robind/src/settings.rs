@@ -8,7 +8,7 @@ use crate::mcp::ServerRun;
 use crate::rules::{FileState, FileStatus, Format, Me, Quiet, Rule, Rules, ME_CAP_BYTES};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub const MAX_BYTES: u64 = 64 * 1024;
@@ -86,6 +86,9 @@ pub struct Settings {
     pub claude_path: Val<Option<String>>,
     pub codex_path: Val<Option<String>>,
     pub providers: Val<BTreeMap<String, Provider>>,
+    /// The ids of `providers` whose entry was refused. Such a provider is not used: its address is not guessed.
+    #[serde(skip)]
+    pub refused_providers: BTreeSet<String>,
     /// The app's: how long a pause ends a sentence.
     pub speech_pause_ms: Val<u32>,
     /// Model turns of one task.
@@ -312,6 +315,11 @@ fn providers(file: &Map<String, Value>) -> Val<BTreeMap<String, Provider>> {
     Val { problem: v.problem.or(problem), ..v }
 }
 
+/// The ids of the entries of `providers` that [`provider`] refuses.
+fn refused_providers(file: &Map<String, Value>) -> BTreeSet<String> {
+    file.get("providers").and_then(Value::as_object).into_iter().flatten().filter(|(id, e)| provider(id, e).is_err()).map(|(id, _)| id.clone()).collect()
+}
+
 /// One key of the file: its value, or the default when it is missing or `read` refuses it.
 fn key<T>(file: &Map<String, Value>, name: &str, default: T, read: impl Fn(&Value) -> Result<T, Problem>) -> Val<T> {
     match file.get(name).map(read) {
@@ -387,6 +395,7 @@ pub fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Setting
         claude_path: program("claude_path"),
         codex_path: program("codex_path"),
         providers: providers(&file),
+        refused_providers: refused_providers(&file),
         speech_pause_ms: number("speech_pause_ms", 700, |n| (400..=2000).contains(&n)),
         max_steps: number("max_steps", 40, |n| (5..=200).contains(&n)),
         take_over: key(&file, "take_over", TakeOver::Wait, word),
@@ -516,7 +525,8 @@ impl AiStates {
     /// (`Brain::fallback`).
     pub fn new(codex: AiStatus, claude: AiStatus, order: &[&str], other: Option<Ai>) -> AiStates {
         let of = |name: &str| if name == Ai::Codex.name() { codex } else { claude };
-        let usable = |ai: &&&str| of(ai).usable();
+        // A provider that asks over HTTP is neither of the two: they have a list of their own.
+        let usable = |ai: &&&str| [Ai::Codex.name(), Ai::Claude.name()].contains(*ai) && of(ai).usable();
         let answering = match order.iter().find(usable) {
             Some(ai) if *ai == Ai::Codex.name() => Answering::Codex,
             Some(_) => Answering::Claude,
@@ -1208,5 +1218,19 @@ mod tests {
         assert!(serde_json::to_vec(&small).unwrap().len() <= 50_000);
         assert!(!small.rules.never.is_empty());
         assert_eq!(small.people.count, 38, "only lists are cut");
+    }
+
+    #[test]
+    fn a_provider_entry_that_does_not_parse_is_refused_by_id_and_the_rest_stay() {
+        let s = read(json!({"providers": {
+            "ollama": {"base_url": "http://127.0.0.1:11434"},
+            "custom": {"base_url": "http://user:secret@example.com"},
+            "openai": {"base_url": "https://api.example.com"},
+            "groq": {"model": "openai/gpt-oss-120b"},
+        }}));
+        assert_eq!(s.refused_providers.iter().map(String::as_str).collect::<Vec<_>>(), ["custom", "openai"], "a userinfo address, and an address for a provider whose address is fixed");
+        assert_eq!(s.providers.value.keys().map(String::as_str).collect::<Vec<_>>(), ["groq", "ollama"]);
+        assert!(s.providers.problem.is_some());
+        assert!(read(json!({})).refused_providers.is_empty());
     }
 }

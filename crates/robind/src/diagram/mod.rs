@@ -45,12 +45,18 @@ const SAVED_LABEL_MS: f64 = 2500.0;
 const SAVE_RETRY_MS: f64 = 10_000.0;
 /// No page connected this long after the board was opened: say so.
 const PAGE_WAIT_MS: f64 = 5000.0;
+/// The same when the page went away while Robin draws. A page that reloads is back sooner.
+const PAGE_GONE_MS: f64 = 3000.0;
+/// The end of a drawing waits this long for the page to send what it shows.
+const PAGE_SAVE_MS: f64 = 1500.0;
 const NO_PAGE_LABEL: &str = "No board page. Say “start a diagram”";
 /// The same for a lesson's board, which "start a diagram" would close.
 const NO_LESSON_PAGE_LABEL: &str = "The board page did not open";
 /// "Stop drawing" lets the turn in flight and what is queued finish, for at most this long.
 pub const STOP_FINISH_MS: f64 = 5000.0;
 pub const STOPPED_LABEL: &str = "Drawing stopped";
+/// The page did not send the last changes, so the file does not have them.
+const SAVED_PART_LABEL: &str = "Saved without the last changes";
 /// A session answers this many turns, then a fresh one (seeded with the graph) takes over.
 pub const ROTATE_TURNS: u32 = 12;
 /// The next session starts warming this many turns in, so it is ready by ROTATE_TURNS.
@@ -447,10 +453,20 @@ fn order_open(order: &str) -> bool {
 
 /// The order removes "them", which may be a misheard "the" whose last word is missing.
 fn removes_them(order: &str) -> bool {
+    removes_up_to(order, &["them"])
+}
+
+/// The order removes "the": the last word is missing.
+fn removes_the(order: &str) -> bool {
+    order_open(order) && removes_up_to(order, &["the", "a", "an"])
+}
+
+/// The order is a removal that ends on one of `ends`.
+fn removes_up_to(order: &str, ends: &[&str]) -> bool {
     let w = order_words(order);
     // "Add a queue and remove them": the last part counts.
     let last = w.iter().rposition(|x| matches!(x.as_str(), "and" | "then")).map_or(0, |i| i + 1);
-    w.last().is_some_and(|x| x == "them") && [0, last].iter().any(|&i| removed(&w[i..].join(" ")).is_some())
+    w.last().is_some_and(|x| ends.contains(&x.as_str())) && [0, last].iter().any(|&i| removed(&w[i..].join(" ")).is_some())
 }
 
 /// What an order to remove names, however it says "remove". `None`: it is another order.
@@ -747,7 +763,8 @@ impl Tracker {
         let end = h.speech_end.unwrap_or(now);
         // An order inside talk ("The gateway is slow, Robin, remove the" … ) is marked as cut too (`talk_without_name`).
         let w: Vec<&str> = text.split_whitespace().collect();
-        let cut = article && words.is_none() && w.iter().rposition(|x| phrase::is_name(&normalize(x))).is_some_and(|i| removes_them(&normalize(&w[i + 1..].join(" "))));
+        let order = w.iter().rposition(|x| phrase::is_name(&normalize(x))).map(|i| normalize(&w[i + 1..].join(" ")));
+        let cut = words.is_none() && order.is_some_and(|o| article && removes_them(&o) || removes_the(&o));
         h.waits += w.len();
         if note.is_some() || name(&w).is_some() {
             h.marked = h.taken.len();
@@ -944,8 +961,8 @@ impl Tracker {
             match speech_end.filter(|_| open || guessed) {
                 Some(end) => {
                     self.voice = None;
-                    let cut = guessed && the && removes_them(text);
-                    // It had "the" at its end: the word after that is likely to come, and nothing is deleted before.
+                    let cut = piece.request && (guessed && the && removes_them(text) || removes_the(text));
+                    // It has or had "the" at its end: the word after that is likely to come, and nothing is deleted before.
                     let wait = if cut { MAX_HOLD_MS } else { UNFINISHED_MS };
                     if cut {
                         piece.text = with_the(text);
@@ -1239,6 +1256,8 @@ struct Turn {
     end: bool,
     /// The model said a part of it is for something other than the drawing.
     elsewhere: bool,
+    /// The model sent another name for something the user named by hand, which nobody asked for.
+    kept_name: bool,
 }
 
 fn ms(a: Option<f64>, b: Option<f64>) -> Value {
@@ -1389,8 +1408,18 @@ struct Saver {
     scene: Option<Arc<str>>,
     graph: Value,
     due: Option<f64>,
-    /// The user was told that this file could not be written.
+    /// The revision of the last change that is not the user's, and the one the page's last scene shows.
+    need: u64,
+    has: u64,
+    /// The user was told that this file could not be written, or not with everything in it.
     told: bool,
+}
+
+/// A page was asked for what it shows: the board is written when that is here, or at `until`.
+struct Closing {
+    until: f64,
+    /// The save that ends a drawing.
+    last: bool,
 }
 
 struct SaveJob {
@@ -1399,19 +1428,22 @@ struct SaveJob {
     graph: Value,
     /// The save that ends a drawing: the mark says "Diagram saved" once it is written.
     last: bool,
+    /// The scene does not show the last changes.
+    missing: bool,
 }
 
 /// What became of a save job.
 struct Saved {
     file: PathBuf,
     last: bool,
+    missing: bool,
     ok: bool,
 }
 
 impl SaveJob {
     fn run(self) -> Saved {
         let ok = save_doc(&self.file, self.scene.as_deref(), self.graph);
-        Saved { file: self.file, last: self.last, ok }
+        Saved { file: self.file, last: self.last, missing: self.missing, ok }
     }
 }
 
@@ -1425,7 +1457,7 @@ impl Saver {
     fn write(&mut self, to: &std::sync::mpsc::Sender<SaveJob>, last: bool) {
         self.due = None;
         if let Some(file) = &self.file {
-            let _ = to.send(SaveJob { file: file.clone(), scene: self.scene.clone(), graph: self.graph.clone(), last });
+            let _ = to.send(SaveJob { file: file.clone(), scene: self.scene.clone(), graph: self.graph.clone(), last, missing: self.need > self.has });
         }
     }
 }
@@ -1484,6 +1516,9 @@ struct Ctl {
     board_tx: mpsc::Sender<BoardEvent>,
     board: Option<Board>,
     st: Option<Active>,
+    /// The graph of the last drawing while its board is still up: what the user changes there is kept and saved.
+    after: Option<Graph>,
+    closing: Option<Closing>,
     save: Saver,
     saver: std::sync::mpsc::Sender<SaveJob>,
     opened_tx: UnboundedSender<(String, bool)>,
@@ -1530,6 +1565,8 @@ async fn run(
         board_tx,
         board: None,
         st: None,
+        after: None,
+        closing: None,
         save: Saver::default(),
         saver,
         opened_tx,
@@ -1549,9 +1586,7 @@ async fn run(
         tokio::select! {
             m = rx.recv() => match m {
                 Some(DgIn::Shutdown) | None => {
-                    c.stop("shutdown", None);
-                    if c.save.due.is_some() { c.save.write(&c.saver, false); }
-                    c.drop_spare();
+                    c.quit(&mut board_rx).await;
                     break;
                 }
                 Some(m) => c.take(m).await,
@@ -1588,6 +1623,7 @@ impl Ctl {
             }
         };
         min(self.save.due);
+        min(self.closing.as_ref().map(|w| w.until));
         min(self.idle_at);
         if self.nobody_draws() {
             min(self.spare_at);
@@ -1793,14 +1829,24 @@ impl Ctl {
         }
     }
 
+    /// The last drawing still finishes, or its board is about to be saved.
+    fn ending(&self) -> bool {
+        self.closing.is_some() || self.st.as_ref().is_some_and(|st| st.stopping.is_some())
+    }
+
     /// A message for the drawing. A new drawing waits until the last one is saved, and so does all that comes after it.
     async fn take(&mut self, m: DgIn) {
-        let stopping = self.st.as_ref().is_some_and(|st| st.stopping.is_some());
-        if stopping && (!self.waiting.is_empty() || matches!(m, DgIn::Cmd(DiagramCmd::Start { .. }))) {
+        let opens = matches!(m, DgIn::Cmd(DiagramCmd::Start { .. })) || self.st.is_none() && matches!(m, DgIn::LessonOps(_) | DgIn::LessonMsg(_));
+        // A new board closes the page of the last one, which may show changes that are not saved yet.
+        if self.ending() && (opens || !self.waiting.is_empty()) || opens && self.st.is_none() && self.ask_page(now_ms(), false) {
             // The last drawing still gets what was said before its "stop drawing".
             self.waiting.push(m);
             return;
         }
+        self.handle(m).await;
+    }
+
+    async fn handle(&mut self, m: DgIn) {
         match m {
             DgIn::Cmd(DiagramCmd::Start { topic }) => self.start(topic).await,
             DgIn::Ais { claude, codex } => {
@@ -1838,10 +1884,15 @@ impl Ctl {
 
     /// The last drawing has finished: what waited for that is taken, in order.
     async fn go_on(&mut self) {
-        if self.waiting.is_empty() || self.st.as_ref().is_some_and(|st| st.stopping.is_some()) {
+        if self.waiting.is_empty() || self.ending() {
             return;
         }
-        for m in std::mem::take(&mut self.waiting) {
+        let mut waited = std::mem::take(&mut self.waiting).into_iter();
+        // The first one opens the new board. The page of the old one was asked already.
+        if let Some(m) = waited.next() {
+            self.handle(m).await;
+        }
+        for m in waited {
             self.take(m).await;
         }
     }
@@ -1867,6 +1918,7 @@ impl Ctl {
             let closed = self.board.as_ref().is_some_and(|b| b.page_count() == 0);
             if closed {
                 st.page_check_at = Some(now + PAGE_WAIT_MS);
+                st.no_page = false;
             }
             self.presence(PresenceState::Listening, None);
             let label = self.resting_label();
@@ -1910,6 +1962,7 @@ impl Ctl {
         }
         let file = new_board_file(&dir, self.save.file.as_deref());
         self.save = Saver { file: Some(file), ..Default::default() };
+        self.after = None;
         self.st = Some(Active::new(now, url.clone(), false));
         let slot = match self.take_spare(now) {
             Some(s) => {
@@ -1945,6 +1998,7 @@ impl Ctl {
     /// The label the mark rests on while drawing. The hint shows once a few turns drew nothing on an empty board.
     fn resting_label(&self) -> String {
         match &self.st {
+            Some(st) if st.no_page => NO_PAGE_LABEL.to_string(),
             Some(st) if st.turns >= HINT_AFTER_TURNS && st.graph.nodes.is_empty() => HINT_LABEL.to_string(),
             _ => DRAWING_LABEL.to_string(),
         }
@@ -1956,16 +2010,18 @@ impl Ctl {
         }
     }
 
-    /// After a turn: what it did, for a moment, then the resting label.
-    fn turn_label(&mut self, now: f64, shapes: i64) {
+    /// After a turn: what it did, for a moment, then the resting label. `kept_name`: a name the user gave by hand stayed.
+    fn turn_label(&mut self, now: f64, shapes: i64, kept_name: bool) {
         let resting = self.resting_label();
         self.set_resting(&resting);
         let Some(st) = self.st.as_mut() else { return };
-        if st.stopping.is_some() {
+        // Nobody sees what is drawn: the mark goes on saying that.
+        if st.stopping.is_some() || st.no_page {
             return;
         }
         let text = match shapes {
             0 if st.graph.nodes.is_empty() => "Nothing to draw yet".to_string(),
+            0 if kept_name => "Kept the name you typed".to_string(),
             0 => "Nothing new to draw".to_string(),
             1 => "Drew 1 shape".to_string(),
             n => format!("Drew {n} shapes"),
@@ -2017,8 +2073,7 @@ impl Ctl {
         st.notes.push(format!("Highlighted now, as asked: {}", ids.join(", ")));
         let first = ids[0].clone();
         if st.graph.apply(&graph::Op::Highlight { ids }).unwrap_or(false) {
-            self.push_graph();
-            self.save.mark(now);
+            self.changed(now);
         }
         self.ring(&first, true);
         eprintln!("robind: diagram pointed ms={}", audit::diff(speech_end, Some(now)));
@@ -2129,6 +2184,7 @@ impl Ctl {
         st.before_point = 0;
         st.wait_with_end(false);
         st.recent.clear();
+        st.missed.clear();
         if let Some(t) = st.turn.as_mut() {
             t.cleared = true;
         }
@@ -2137,8 +2193,7 @@ impl Ctl {
         if let Some(c) = st.cur.as_mut() {
             c.seed_rev = st.graph.rev;
         }
-        self.push_graph();
-        self.save.mark(now);
+        self.changed(now);
         if let Some(st) = self.st.as_mut() {
             st.status_until = Some(now + TURN_LABEL_MS);
         }
@@ -2169,7 +2224,9 @@ impl Ctl {
             s.s.kill();
         }
         self.save.graph = st.graph.to_json();
-        self.save.write(&self.saver, error.is_none());
+        if !self.ask_page(now, error.is_none()) {
+            self.save.write(&self.saver, error.is_none());
+        }
         self.audit(json!({
             "t": now, "kind": "diagram_end", "reason": reason, "error": error,
             "turns": st.turns, "skipped": st.skipped, "sessions": st.sessions,
@@ -2182,6 +2239,37 @@ impl Ctl {
         }
         self.idle_at = Some(now + SAVED_LABEL_MS);
         self.spare_at = Some(now);
+        self.after = Some(st.graph);
+    }
+
+    /// Asks the page for what it shows now. The board is written when that is here (`close`). False: nothing to wait for.
+    fn ask_page(&mut self, now: f64, last: bool) -> bool {
+        let Some(b) = self.board.as_ref().filter(|b| self.save.file.is_some() && b.page_count() > 0) else { return false };
+        b.broadcast(json!({"type": "save"}).to_string(), false);
+        self.closing = Some(Closing { until: now + PAGE_SAVE_MS, last });
+        true
+    }
+
+    /// robind quits: the drawing ends, and the file gets what the page shows.
+    async fn quit(&mut self, pages: &mut mpsc::Receiver<BoardEvent>) {
+        self.stop("shutdown", None);
+        self.drop_spare();
+        if self.closing.is_none() && !self.ask_page(now_ms(), false) && self.save.due.is_some() {
+            self.save.write(&self.saver, false);
+        }
+        while let Some(left) = self.closing.as_ref().map(|w| (w.until - now_ms()).max(0.0)) {
+            match tokio::time::timeout(Duration::from_secs_f64(left / 1000.0), pages.recv()).await {
+                Ok(Some(ev)) => self.on_board(ev),
+                _ => self.close(),
+            }
+        }
+    }
+
+    /// The page sent what it shows, or took too long.
+    fn close(&mut self) {
+        if let Some(w) = self.closing.take() {
+            self.save.write(&self.saver, w.last);
+        }
     }
 
     /// The writer thread finished a save. A failed one is tried again while its board is the current one.
@@ -2192,12 +2280,23 @@ impl Ctl {
             self.save.due.get_or_insert(now + SAVE_RETRY_MS);
         }
         if self.st.is_some() {
+            // The next drawing has the mark.
+            if s.last && (!s.ok || s.missing) {
+                let text = if s.ok { "The last diagram was saved without its last changes." } else { "Could not save the last diagram." };
+                self.send(Out::Send(Outgoing::Card { text: text.into(), ttl_ms: crate::look::card_ttl(text), error: true }));
+            }
             return;
         }
-        if let Some(b) = self.board.as_ref().filter(|_| current) {
+        if let Some(b) = self.board.as_ref().filter(|_| current && !(s.ok && s.missing)) {
             b.broadcast(json!({"type": "status", "text": if s.ok { "Saved" } else { "Not saved" }}).to_string(), false);
         }
-        if s.ok {
+        if s.ok && s.missing {
+            if !s.last {
+                return;
+            }
+            self.save.told |= current;
+            self.presence(PresenceState::Error, Some(SAVED_PART_LABEL));
+        } else if s.ok {
             // Said too when an earlier try failed and the user was told.
             let told = current && std::mem::take(&mut self.save.told);
             if !s.last && !told {
@@ -2214,15 +2313,28 @@ impl Ctl {
     }
 
     fn push_graph(&mut self) {
-        let Some(st) = &mut self.st else { return };
-        self.save.graph = st.graph.to_json();
-        let names = Names::of(&st.graph);
-        st.tracker.shapes.clone_from(&names.shapes);
-        if let Ok(mut l) = self.names.lock() {
-            *l = names;
+        if let Some(st) = &mut self.st {
+            let names = Names::of(&st.graph);
+            st.tracker.shapes.clone_from(&names.shapes);
+            if let Ok(mut l) = self.names.lock() {
+                *l = names;
+            }
         }
+        let Some(graph) = self.st.as_ref().map(|st| &st.graph).or(self.after.as_ref()) else { return };
+        self.save.graph = graph.to_json();
         if let Some(b) = &self.board {
-            b.broadcast(json!({"type": "graph", "rev": st.graph.rev, "graph": self.save.graph}).to_string(), true);
+            b.broadcast(json!({"type": "graph", "rev": graph.rev, "graph": self.save.graph}).to_string(), true);
+        }
+    }
+
+    /// Robin changed the drawing: the page shows it, and its scene is saved. Without a page neither happens.
+    fn changed(&mut self, now: f64) {
+        self.push_graph();
+        self.save.mark(now);
+        let Some(st) = self.st.as_mut() else { return };
+        self.save.need = st.graph.rev;
+        if !st.no_page && self.board.as_ref().is_some_and(|b| b.page_count() == 0) {
+            st.page_check_at.get_or_insert(now + PAGE_GONE_MS);
         }
     }
 
@@ -2360,10 +2472,10 @@ impl Ctl {
             no_mark,
             end: false,
             elsewhere: false,
+            kept_name: false,
         });
         if shown {
-            self.push_graph();
-            self.save.mark(now);
+            self.changed(now);
         }
         let Some(cur) = self.st.as_mut().and_then(|st| st.cur.as_mut()) else { return };
         if let Err(e) = cur.s.send(&text).await {
@@ -2386,6 +2498,8 @@ impl Ctl {
         }
         let slot = if is_cur { st.cur.as_mut().unwrap() } else { st.next.as_mut().unwrap() };
         match ev {
+            // The drawing goes on with the session it has.
+            Event::Init { ref api_key_source } if is_next && api_key_source != "none" => self.drop_next(),
             Event::Init { api_key_source } => {
                 if api_key_source != "none" {
                     // Refuse to run on an API key: drawing must use the user's subscription.
@@ -2423,6 +2537,7 @@ impl Ctl {
                         }
                     }
                 }
+                Err(_) if is_next => self.drop_next(),
                 // Codex is up or still starting: the drawing goes there, and Claude is not asked again.
                 Err(_) if is_cur && self.codex_comes(now) => {
                     let st = self.st.as_mut().unwrap();
@@ -2456,20 +2571,24 @@ impl Ctl {
                         }
                         return;
                     }
+                    if is_next {
+                        return self.drop_next();
+                    }
                     self.stop(why, Some(p.label(codex)));
                     return;
                 }
                 if !slot.ready {
                     if !slot.init_ok {
+                        if is_next {
+                            return self.drop_next();
+                        }
                         self.stop("no_init", Some("Claude did not start"));
                         return;
                     }
                     if is_error {
                         eprintln!("robind: diagram session {sid} failed its warm-up");
                         if is_next {
-                            if let Some(n) = st.next.take() {
-                                n.s.kill();
-                            }
+                            self.drop_next();
                         } else {
                             self.session_failed(now, "warm_error").await;
                         }
@@ -2511,7 +2630,7 @@ impl Ctl {
                     st.skipped += u32::from(turn.failed.is_none());
                 }
                 st.failures = 0;
-                let (changed, cleared) = (turn.changed, turn.cleared);
+                let (changed, cleared, kept_name) = (turn.changed, turn.cleared, turn.kept_name);
                 let shapes = if changed == 0 { 0 } else { turn.shapes.max(1) };
                 // Asked again whether it still holds: the user may have said more since.
                 // An end that a request stopped holds again when that request was not for the drawing, and nothing else was said to
@@ -2535,7 +2654,7 @@ impl Ctl {
                     return;
                 }
                 if !cleared {
-                    self.turn_label(now, shapes);
+                    self.turn_label(now, shapes, kept_name);
                 }
                 let st = self.st.as_mut().unwrap();
                 let cur = st.cur.as_mut().unwrap();
@@ -2576,6 +2695,13 @@ impl Ctl {
                 }
                 self.session_failed(now, "exited").await;
             }
+        }
+    }
+
+    /// The next session is of no use. Another one is made after a later turn.
+    fn drop_next(&mut self) {
+        if let Some(n) = self.st.as_mut().and_then(|st| st.next.take()) {
+            n.s.kill();
         }
     }
 
@@ -2693,6 +2819,7 @@ impl Ctl {
             self.save.write(&self.saver, false);
         }
         self.save = Saver::default();
+        self.after = None;
         self.st = Some(Active::new(now_ms(), url.clone(), true));
         self.open_board(&url);
         true
@@ -2747,8 +2874,15 @@ impl Ctl {
             Op::Node { label: Some(l), .. } => p.maybe && !l.trim().is_empty() && norm_words(l).iter().all(|w| norm_words(&p.text).contains(w)),
             _ => false,
         };
-        if turn.pieces.iter().any(|p| p.request || named(p)) {
+        let asks = turn.pieces.iter().filter(|p| p.request || named(p)).map(|p| p.text.as_str());
+        if asks.clone().next().is_some() {
             st.graph.allow(&op);
+            if let Some(note) = st.graph.allow_said(&op, asks) {
+                turn.kept_name = true;
+                if !st.notes.contains(&note) {
+                    st.notes.push(note);
+                }
+            }
         }
         let had = st.graph.shapes() as i64;
         let to_robin = || turn.pieces.iter().filter(|p| p.request || p.maybe);
@@ -2766,8 +2900,7 @@ impl Ctl {
                     turn.first_op = Some(now);
                     turn.first_rev = Some(st.graph.rev);
                 }
-                self.push_graph();
-                self.save.mark(now);
+                self.changed(now);
             }
             Ok(false) => {}
             Err(_) => turn.bad_lines += 1,
@@ -2797,23 +2930,31 @@ impl Ctl {
                     let _ = self.out.send(Out::Teach(crate::teach::Hook::OpenInEditor { path, line }));
                 }
             }
-            BoardEvent::Scene(s) => {
-                self.save.scene = Some(s.into());
+            BoardEvent::Scene { data, rev, asked, token } => {
+                // A scene of the last board that was still on its way.
+                if self.board.as_ref().is_some_and(|b| !b.is_current(&token)) {
+                    return;
+                }
+                self.save.scene = Some(data.into());
+                self.save.has = rev;
                 self.save.mark(now);
+                if asked && rev >= self.save.need {
+                    self.close();
+                }
             }
             BoardEvent::Edit(e) => {
-                let Some(st) = self.st.as_mut() else { return };
-                let rev = st.graph.rev;
-                if let Some(note) = st.graph.user_edit(&e) {
-                    st.notes.push(note);
-                }
-                if st.graph.rev != rev {
+                let Some(graph) = self.st.as_mut().map(|st| &mut st.graph).or(self.after.as_mut()) else { return };
+                let rev = graph.rev;
+                let note = graph.user_edit(&e);
+                let new = graph.rev;
+                if let Some(st) = self.st.as_mut() {
+                    st.notes.extend(note);
                     // The board redraws around the change; the model's view of the graph is only updated by notes.
-                    if let Some(c) = st.cur.as_mut() {
-                        if c.seed_rev == rev {
-                            c.seed_rev = st.graph.rev;
-                        }
+                    if let Some(c) = st.cur.as_mut().filter(|c| c.seed_rev == rev) {
+                        c.seed_rev = new;
                     }
+                }
+                if new != rev {
                     self.push_graph();
                     self.save.mark(now);
                 }
@@ -2844,6 +2985,9 @@ impl Ctl {
 
     async fn tick(&mut self) {
         let now = now_ms();
+        if self.closing.as_ref().is_some_and(|w| now + 0.5 >= w.until) {
+            self.close();
+        }
         if self.save.due.is_some_and(|d| now + 0.5 >= d) {
             self.save.write(&self.saver, false);
         }
@@ -3266,7 +3410,7 @@ mod tests {
         let cfg = Config { claude: None, codex: None, spare: true, model: "haiku".into(), boards_dir: std::env::temp_dir(), assets: None, no_open: true };
         let c = Ctl {
             cfg, out, active: Arc::new(AtomicBool::new(false)), label: Arc::new(std::sync::Mutex::new(String::new())),
-            names: Arc::new(std::sync::Mutex::new(Names::default())), sess_tx, board_tx, board: None, st: None, save: Saver::default(), saver,
+            names: Arc::new(std::sync::Mutex::new(Names::default())), sess_tx, board_tx, board: None, st: None, after: None, closing: None, save: Saver::default(), saver,
             opened_tx, next_sid: 0, idle_at: None, cwd: std::env::temp_dir(), codex_off_until: 0.0, waiting: Vec::new(),
             spare: None, spare_at: None, spare_fails: 0,
         };
@@ -3756,7 +3900,7 @@ mod tests {
     fn turn(pieces: Vec<Piece>) -> Turn {
         Turn {
             sid: 1, n: 1, sent: now_ms(), speech_end: None, pieces, first_token: None, first_op: None, first_rev: None, ops: 0, changed: 0,
-            shapes: 0, bad_lines: 0, done: None, drawn: None, failed: None, cleared: false, no_mark: false, end: false, elsewhere: false,
+            shapes: 0, bad_lines: 0, done: None, drawn: None, failed: None, cleared: false, no_mark: false, end: false, elsewhere: false, kept_name: false,
         }
     }
 
@@ -3797,11 +3941,12 @@ mod tests {
         st.tracker.on_transcript(0.0, &tr(1, "and the api calls the queue", true, Some(0.0)), false);
         c.st = Some(st);
         c.enqueue_pieces(vec![piece("the queue feeds the workers", false)]);
+        c.st.as_mut().unwrap().missed.push_back("the web app calls the api".into());
         c.on_line(1.0, r#"{"node":{"id":"web"}}"#);
         c.clear_board();
         c.on_line(2.0, r#"{"node":{"id":"api"}}"#);
         let st = c.st.as_mut().unwrap();
-        assert!(st.graph.nodes.is_empty() && st.queue.is_empty() && st.recent.is_empty());
+        assert!(st.graph.nodes.is_empty() && st.queue.is_empty() && st.recent.is_empty() && st.missed.is_empty());
         assert!(st.tracker.tick(now_ms()).is_empty());
         // Its session dies: the turn is not sent again.
         c.cfg.claude = Some("/usr/bin/true".into());
@@ -3865,6 +4010,55 @@ mod tests {
         c.st.as_mut().unwrap().turn = Some(turn(vec![Piece { maybe: true, ..piece("so Robin, bring payments back", false) }]));
         c.on_line(4.0, line);
         assert!(c.st.as_ref().unwrap().graph.has_node("payments"));
+    }
+
+    #[test]
+    fn a_box_renamed_by_hand_gets_the_name_robin_is_asked_to_give_it() {
+        let mut c = ctl();
+        c.st = Some(Active::new(now_ms(), "u".into(), false));
+        for (hand, order, sent, want) in [
+            ("Sign in", "rename sign in to welcome", "Welcome", "Welcome"),
+            ("Sign in", "connect login to redis", "Login", "Sign in"),
+            ("Sign in", "sign in should say entrance", "Entrance", "Entrance"),
+        ] {
+            let node = |l: &str| format!(r#"{{"node":{{"id":"login","label":"{l}"}}}}"#);
+            let st = c.st.as_mut().unwrap();
+            st.graph.clear();
+            st.graph.apply(&parse_line(&node("Login")).unwrap().unwrap()).unwrap();
+            st.turn = Some(turn(vec![piece(order, true)]));
+            c.on_board(BoardEvent::Edit(graph::UserEdit::Renamed { id: "login".into(), label: hand.into() }));
+            c.on_line(1.0, &node(sent));
+            assert_eq!(c.st.as_ref().unwrap().graph.nodes[0].label, want, "{order}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_person_and_the_model_hear_that_a_name_given_by_hand_stayed() {
+        let (mut c, mut seen) = asked(vec![piece("make the login page like login", true)]);
+        let st = c.st.as_mut().unwrap();
+        st.graph.apply(&parse_line(r#"{"node":{"id":"login","label":"Login"}}"#).unwrap().unwrap()).unwrap();
+        c.on_board(BoardEvent::Edit(graph::UserEdit::Renamed { id: "login".into(), label: "Login Page".into() }));
+        c.on_line(1.0, r#"{"node":{"id":"login","label":"Login"}}"#);
+        c.on_session(1, Event::Result { is_error: false, problem: None }).await;
+        assert_eq!(marks(&mut seen).last().and_then(|(_, t)| t.clone()).as_deref(), Some("Kept the name you typed"));
+        assert!(c.st.as_ref().unwrap().notes.iter().any(|n| n.contains("\"Login Page\" by hand")));
+    }
+
+    #[tokio::test]
+    async fn a_next_session_that_may_not_be_used_leaves_the_drawing_alone() {
+        use super::session::Account;
+        let signed_out = || Event::Result { is_error: true, problem: Some(Problem::SignIn) };
+        let key = || Event::Init { api_key_source: "ANTHROPIC_API_KEY".into() };
+        for ev in [Event::Account(Account::default()), key(), signed_out(), Event::Result { is_error: false, problem: None }] {
+            let (mut c, mut seen) = asked(vec![piece("payments go to stripe", false)]);
+            let codex = crate::codex::Codex::with_backoff(crate::codex::fake::Fake::new().launch(), std::env::temp_dir(), "m", "low", Duration::from_millis(40));
+            let mut next = Slot::new(Session::spawn_codex(2, codex, mpsc::unbounded_channel().0), WARM_TURN, 0);
+            next.first = None;
+            c.st.as_mut().unwrap().next = Some(next);
+            c.on_session(2, ev).await;
+            assert!(c.st.as_ref().is_some_and(|st| st.next.is_none() && st.cur.is_some() && st.turn.is_some()));
+            assert!(marks(&mut seen).is_empty());
+        }
     }
 
     #[tokio::test]
@@ -3937,20 +4131,189 @@ mod tests {
     const PART: &str = r#"{"node":{"id":"stripe","label":"Stripe"}}"#;
     const ARROW: &str = r#"{"edge":{"from":"checkout","to":"stripe"}}"#;
 
+    type Page = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+    /// A page on the board at `url`.
+    async fn open_page(url: &str) -> Page {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let host = url["http://".len()..].split('/').next().unwrap().to_string();
+        let mut req = format!("{}ws", url.replacen("http", "ws", 1)).into_client_request().unwrap();
+        req.headers_mut().insert("Origin", format!("http://{host}").parse().unwrap());
+        tokio_tungstenite::client_async(req, tokio::net::TcpStream::connect(&host).await.unwrap()).await.unwrap().0
+    }
+
+    /// A drawing with a box, the url of its board, an open page, what pages send, and the jobs for its file.
+    struct Drawing {
+        c: Ctl,
+        seen: UnboundedReceiver<Out>,
+        url: String,
+        page: Page,
+        pages: mpsc::Receiver<BoardEvent>,
+        jobs: std::sync::mpsc::Receiver<SaveJob>,
+        file: PathBuf,
+    }
+
+    impl Drawing {
+        async fn new() -> Drawing {
+            let (mut c, seen) = asked(vec![piece("payments go to stripe", false)]);
+            let (tx, pages) = mpsc::channel(8);
+            let b = Board::start(std::env::temp_dir(), tx).await.unwrap();
+            let url = b.reset();
+            c.board = Some(b);
+            let (saver, jobs) = std::sync::mpsc::channel();
+            c.saver = saver;
+            let file = std::env::temp_dir().join(format!("robin-page-{}.excalidraw", board::random_token()));
+            c.save = Saver { file: Some(file.clone()), ..Default::default() };
+            c.st.as_mut().unwrap().page_check_at = None;
+            let mut d = Drawing { c, seen, page: open_page(&url).await, url, pages, jobs, file };
+            assert_eq!(d.gets().await["type"], "scene");
+            d.draw(PART);
+            d
+        }
+        fn draw(&mut self, op: &str) {
+            self.c.on_line(now_ms(), op);
+        }
+        fn rev(&self) -> u64 {
+            self.c.save.need
+        }
+        /// The next message the page gets.
+        async fn gets(&mut self) -> Value {
+            use futures_util::StreamExt;
+            let m = tokio::time::timeout(Duration::from_secs(5), self.page.next()).await.unwrap().unwrap().unwrap();
+            serde_json::from_str(&m.into_text().unwrap()).unwrap()
+        }
+        /// The page sends the scene `what` of revision `rev`, and robind takes it.
+        async fn sends(&mut self, rev: u64, what: &str, asked: bool) {
+            use futures_util::SinkExt;
+            let m = json!({"type": "scene", "rev": rev, "asked": asked, "data": json!({"elements": [{"id": what}]}).to_string()});
+            self.page.send(tokio_tungstenite::tungstenite::Message::text(m.to_string())).await.unwrap();
+            let ev = tokio::time::timeout(Duration::from_secs(5), self.pages.recv()).await.unwrap().unwrap();
+            self.c.on_board(ev);
+        }
+        async fn close_page(&mut self) {
+            let _ = self.page.close(None).await;
+            while self.c.board.as_ref().unwrap().page_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        /// Writes the next file, and gives its first element and what the mark says.
+        fn saves(&mut self) -> (Value, Option<String>) {
+            let saved = self.jobs.try_recv().expect("nothing is written").run();
+            marks(&mut self.seen);
+            self.c.on_saved(saved);
+            let doc: Value = serde_json::from_slice(&std::fs::read(&self.file).unwrap()).unwrap();
+            let _ = std::fs::remove_file(&self.file);
+            (doc["elements"][0]["id"].clone(), marks(&mut self.seen).pop().and_then(|m| m.1))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_file_of_a_drawing_gets_its_last_shapes_before_the_next_one_opens() {
+        let mut d = Drawing::new().await;
+        let rev = d.rev();
+        d.sends(rev, "early", false).await;
+        d.draw(r#"{"node":{"id":"mail","label":"Mail"}}"#);
+        d.c.stop("asked", None);
+        // "Robin, start a diagram" right after that waits for the page, and so does what is said for it.
+        d.c.take(DgIn::Cmd(DiagramCmd::Start { topic: None })).await;
+        d.c.take(DgIn::Request { text: "add a queue".into(), speech_end: None }).await;
+        d.c.go_on().await;
+        assert_eq!(d.c.waiting.len(), 2);
+        while d.gets().await["type"] != "save" {}
+        // What was on its way already does not show the last shape.
+        d.sends(rev, "early", true).await;
+        d.sends(rev + 1, "early", false).await;
+        assert!(d.jobs.try_recv().is_err());
+        d.sends(rev + 1, "whole", true).await;
+        assert_eq!(d.saves(), (json!("whole"), Some("Diagram saved".into())));
+        d.c.go_on().await;
+        assert!(d.c.waiting.is_empty() && !d.c.ending());
+    }
+
+    #[tokio::test]
+    async fn robin_says_when_the_file_misses_the_last_changes_and_when_it_has_them_after_all() {
+        let mut d = Drawing::new().await;
+        d.c.stop("asked", None);
+        assert!(d.jobs.try_recv().is_err());
+        // The page does not answer.
+        d.c.closing.as_mut().unwrap().until = 0.0;
+        d.c.tick().await;
+        assert_eq!(d.saves(), (Value::Null, Some(SAVED_PART_LABEL.into())));
+        let rev = d.rev();
+        d.sends(rev, "whole", false).await;
+        d.c.save.due = Some(0.0);
+        d.c.tick().await;
+        assert_eq!(d.saves(), (json!("whole"), Some("Diagram saved".into())));
+        // The tab was closed: there is nobody to ask.
+        let mut d = Drawing::new().await;
+        d.close_page().await;
+        d.c.stop("asked", None);
+        assert_eq!(d.saves(), (Value::Null, Some(SAVED_PART_LABEL.into())));
+        // The next drawing has the mark by then: a card says it.
+        let mut d = Drawing::new().await;
+        d.close_page().await;
+        d.c.stop("asked", None);
+        d.c.st = Some(Active::new(now_ms(), "v".into(), false));
+        let saved = d.jobs.try_recv().unwrap().run();
+        let _ = std::fs::remove_file(&d.file);
+        while d.seen.try_recv().is_ok() {}
+        d.c.on_saved(saved);
+        assert!(matches!(d.seen.try_recv(), Ok(Out::Send(Outgoing::Card { error: true, .. }))));
+    }
+
+    #[tokio::test]
+    async fn a_board_tab_closed_while_robin_draws_is_said_until_a_page_draws_again() {
+        let mut d = Drawing::new().await;
+        d.close_page().await;
+        marks(&mut d.seen);
+        d.draw(r#"{"node":{"id":"mail","label":"Mail"}}"#);
+        let at = d.c.st.as_ref().unwrap().page_check_at.expect("robind looks for the page");
+        assert!(at > now_ms() + 1500.0, "a page that reloads is not gone");
+        d.c.st.as_mut().unwrap().page_check_at = Some(0.0);
+        d.c.tick().await;
+        assert_eq!(marks(&mut d.seen), [(PresenceState::Error, Some(NO_PAGE_LABEL.into()))]);
+        // The turn ends: the mark does not say "Drew 1 shape", which nobody sees.
+        d.c.turn_label(now_ms(), 1, false);
+        assert!(marks(&mut d.seen).is_empty());
+        assert_eq!(*d.c.label.lock().unwrap(), NO_PAGE_LABEL);
+        d.page = open_page(&d.url).await;
+        d.c.on_board(BoardEvent::Drawn { rev: 2, t: 0.0 });
+        assert_eq!(marks(&mut d.seen), [(PresenceState::Drawing, Some(DRAWING_LABEL.into()))]);
+    }
+
+    #[tokio::test]
+    async fn what_the_user_changes_after_stop_drawing_is_kept_for_the_next_page_and_the_file() {
+        let mut d = Drawing::new().await;
+        d.c.stop("asked", None);
+        d.c.closing = None;
+        d.c.on_board(BoardEvent::Edit(graph::UserEdit::Moved { id: "stripe".into(), x: 40.0, y: 700.0 }));
+        assert!(d.c.save.due.is_some());
+        d.page = open_page(&d.url).await;
+        d.gets().await;
+        assert_eq!(d.gets().await["graph"]["nodes"][0]["pin"], json!([40.0, 700.0]));
+        // Robin quits: the page is asked first.
+        let (page, whole) = (&mut d.page, json!({"type": "scene", "rev": 9, "asked": true, "data": r#"{"elements":[{"id":"whole"}]}"#}));
+        let answer = async {
+            use futures_util::{SinkExt, StreamExt};
+            while !page.next().await.unwrap().unwrap().to_string().contains(r#""save""#) {}
+            page.send(tokio_tungstenite::tungstenite::Message::text(whole.to_string())).await.unwrap();
+        };
+        tokio::join!(answer, d.c.quit(&mut d.pages));
+        assert_eq!(d.saves().0, json!("whole"));
+    }
+
     #[tokio::test]
     async fn the_page_the_file_and_the_model_see_the_same_boxes() {
         use futures_util::StreamExt;
-        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         let (mut c, _seen) = asked(vec![piece("so we are building a checkout service", false)]);
         let dir = std::env::temp_dir().join(format!("robin-title-{}", board::random_token()));
         std::fs::create_dir_all(&dir).unwrap();
         let b = Board::start(dir.canonicalize().unwrap(), c.board_tx.clone()).await.unwrap();
         let at = b.reset();
-        let host = at["http://".len()..].split('/').next().unwrap().to_string();
-        let mut req = format!("{}ws", at.replacen("http", "ws", 1)).into_client_request().unwrap();
-        req.headers_mut().insert("Origin", format!("http://{host}").parse().unwrap());
-        let (mut page, _) = tokio_tungstenite::client_async(req, tokio::net::TcpStream::connect(&host).await.unwrap()).await.unwrap();
+        let mut page = open_page(&at).await;
         c.board = Some(b);
+        // The scene there is comes first.
+        page.next().await.unwrap().unwrap();
         let mut on_page = Vec::new();
         for (ops, want) in [(OPENING.join("\n"), vec![]), (format!("{PART}\n{ARROW}"), vec!["Checkout Service", "Stripe"])] {
             answer(&mut c, 1, &ops).await;
@@ -4460,7 +4823,7 @@ mod tests {
             let (mut c, mut seen) = asked(vec![]);
             c.st.as_mut().unwrap().turn = None;
             let end = now_ms();
-            let partial = order.strip_suffix('m').unwrap();
+            let partial = order.strip_suffix('m').unwrap_or(order);
             c.on_transcript(&tr(5, &format!("Robin, {partial}"), false, None), true).await;
             c.on_transcript(&tr(5, &format!("Robin, {order}"), true, Some(end)), true).await;
             c.on_request(order, Some(end)).await;
@@ -4482,9 +4845,11 @@ mod tests {
             c.enqueue(p).await;
         }
         let resting = || vec![(PresenceState::Drawing, Some(DRAWING_LABEL.to_string()))];
-        assert_eq!(after("remove them", quiet).await, (vec![REMOVE_WHAT.to_string()], resting(), vec![]));
+        for order in ["remove them", "remove the", "also remove a"] {
+            assert_eq!(after(order, quiet).await, (vec![REMOVE_WHAT.to_string()], resting(), vec![]), "{order}");
+        }
         // The rest of the order is done.
-        for (order, rest) in [("add a queue and then remove them", vec!["add a queue"]), ("now then remove them", vec![]),
+        for (order, rest) in [("add a queue and then remove them", vec!["add a queue"]), ("add a queue and then remove the", vec!["add a queue"]), ("now then remove them", vec![]),
             // One removal: the part before "and" would remove another line, or more than was meant.
             ("remove the line between payments and them", vec![]), ("remove the connection between the gateway and them", vec![]), ("remove everything but payments and them", vec![])] {
             let (cards, _, sent) = after(order, quiet).await;
@@ -4494,12 +4859,14 @@ mod tests {
         let (cards, _, sent) = after("remove them", async |c| c.on_request("add a queue", Some(now_ms())).await).await;
         assert_eq!((cards, sent), (vec![REMOVE_WHAT.to_string()], vec!["add a queue".to_string()]));
         // Unless it is on the board: the model gets the order and the name.
-        let (cards, _, sent) = after("remove them", async |c| {
-            c.st.as_mut().unwrap().turn = Some(turn(vec![]));
-            answer(c, 1, r#"{"node":{"id":"a","label":"Label Printer"}}"#).await;
-            c.on_request("label printer", Some(now_ms())).await;
-        }).await;
-        assert_eq!((cards, sent), (vec![], vec!["remove the …".to_string(), "label printer".to_string()]));
+        for order in ["remove them", "remove the"] {
+            let (cards, _, sent) = after(order, async |c| {
+                c.st.as_mut().unwrap().turn = Some(turn(vec![]));
+                answer(c, 1, r#"{"node":{"id":"a","label":"Label Printer"}}"#).await;
+                c.on_request("label printer", Some(now_ms())).await;
+            }).await;
+            assert_eq!((cards, sent), (vec![], vec!["remove the …".to_string(), "label printer".to_string()]));
+        }
         // The drawing ends: no order is taken any more, so none is asked for.
         let (cards, marks, sent) = after("remove them", async |c| c.ask_stop().await).await;
         assert_eq!((cards, sent), (vec![NOT_REMOVED.to_string()], vec![]));
@@ -4512,7 +4879,7 @@ mod tests {
     async fn a_removal_inside_talk_whose_name_never_came_is_asked_for() {
         const TALK: &str = "The kiosk and the scanner feed the hub,";
         for (order, said, last, sent) in [
-            ("remove the", TALK.to_string(), "remove them.", vec![]), ("remove the", TALK.to_string(), "remove the scanner.", vec!["remove the scanner"]),
+            ("remove the", TALK.to_string(), "remove them.", vec![]), ("remove the", TALK.to_string(), "remove the.", vec![]), ("remove the", TALK.to_string(), "remove the scanner.", vec!["remove the scanner"]),
             ("add a queue and remove the", format!("{TALK} Robin, add a queue"), "add a queue and remove them.", vec![]),
         ] {
             let (mut c, mut seen) = asked(vec![]);

@@ -1,0 +1,30 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$HOME/.cache/robin-build/target-final-drawing} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- diagram::graph::tests a_page_gets_what_the_last_one the_file_of_a_drawing robin_says_when_the_file a_board_tab_closed what_the_user_changes_after a_box_renamed_by_hand a_next_session_that_may_not the_person_and_the_model_hear
+# defect: crates/robind/src/diagram/mod.rs:2881 edit: nobody hears that the name stayed
+# exit: 101
+# digest: 8bda7e89847e45ca
+FAIL  board-saved. a planted defect made the check fail at crates/robind/src/diagram/mod.rs:2881: edit: nobody hears that the name stayed (exit 101)
+running 41 tests
+................................robind: no board page connected
+..robind: codex error: SignIn
+..robind: diagram turn s1#1 ops=1 changed=0 first_op=null drawn=null
+. 37/41
+diagram::tests::the_person_and_the_model_hear_that_a_name_given_by_hand_stayed --- FAILED
+...
+failures:
+
+---- diagram::tests::the_person_and_the_model_hear_that_a_name_given_by_hand_stayed stdout ----
+
+thread 'diagram::tests::the_person_and_the_model_hear_that_a_name_given_by_hand_stayed' (104438790) panicked at crates/robind/src/diagram/mod.rs:4042:9:
+assertion `left == right` failed
+  left: Some("Nothing new to draw")
+ right: Some("Kept the name you typed")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    diagram::tests::the_person_and_the_model_hear_that_a_name_given_by_hand_stayed
+
+test result: FAILED. 40 passed; 1 failed; 0 ignored; 0 measured; 1033 filtered out; finished in 0.45s
+
+error: test failed, to rerun pass `-p robind --lib`

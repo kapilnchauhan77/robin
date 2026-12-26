@@ -119,6 +119,9 @@ fn wait_model(d: &Daemon, secs: f64, f: impl Fn(&[String]) -> bool) -> bool {
     false
 }
 
+/// The mark once a drawing has ended here. No page shows the board in these tests, so the file has no shapes, and Robin says so.
+const ENDED: &str = "Saved without the last changes";
+
 fn labels(p: &[Value]) -> Vec<String> {
     p.iter().filter(|m| m["type"] == "presence").filter_map(|m| m["label"].as_str().map(str::to_string)).collect()
 }
@@ -161,7 +164,7 @@ fn stop_drawing_finishes_the_turn_in_flight_and_talk_before_the_wake_word_is_dra
     // a request while it finishes is not drawn, and says so
     std::thread::sleep(Duration::from_millis(100));
     send(&mut s, said(5, "Robin, connect late things."));
-    assert!(wait_for(&mut s, &mut got, 8.0, |g| labels(g).iter().any(|l| l == "Diagram saved")), "{:?}", labels(&got));
+    assert!(wait_for(&mut s, &mut got, 8.0, |g| labels(g).iter().any(|l| l == ENDED)), "{:?}", labels(&got));
     assert!(labels(&got).iter().any(|l| l == "Drawing stopped"), "{:?}", labels(&got));
     let saw = model_saw(&d);
     assert!(saw.iter().any(|t| t.contains("Heard: The cache feeds the workers.")), "{saw:?}");
@@ -195,13 +198,13 @@ fn an_end_in_other_words_saves_the_drawing_and_a_new_one_can_start() {
     let mut got = Vec::new();
     start_drawing(&d, &mut s, &mut got);
     send(&mut s, said(2, "The warehouse ships the orders. I believe we are finished with this one Robin so thank you."));
-    assert!(wait_for(&mut s, &mut got, 8.0, |g| labels(g).iter().any(|l| l == "Diagram saved")), "{:?}", labels(&got));
+    assert!(wait_for(&mut s, &mut got, 8.0, |g| labels(g).iter().any(|l| l == ENDED)), "{:?}", labels(&got));
     assert!(saved_labels(&d).iter().any(|n| n == "The Warehouse Ships The"), "{:?}", saved_labels(&d));
     let before = got.len();
     send(&mut s, said(3, "Robin, start a diagram of payroll. Payroll reads the timesheets."));
     assert!(wait_model(&d, 10.0, |m| m.iter().any(|t| t.contains("Payroll reads the timesheets."))), "{:?}", model_saw(&d));
     send(&mut s, said(4, "Robin, stop drawing."));
-    assert!(wait_for(&mut s, &mut got, 8.0, |g| labels(&g[before..]).iter().any(|l| l == "Diagram saved")), "{:?}", labels(&got));
+    assert!(wait_for(&mut s, &mut got, 8.0, |g| labels(&g[before..]).iter().any(|l| l == ENDED)), "{:?}", labels(&got));
     assert_eq!(saved_boards(&d).len(), 2);
 }
 
@@ -218,7 +221,7 @@ fn a_new_drawing_waits_until_the_last_one_has_its_last_turn() {
     assert!(wait_model(&d, 12.0, |m| m.iter().any(|t| t.contains("add a box called wages"))), "{:?}", model_saw(&d));
     std::thread::sleep(Duration::from_millis(1500));
     send(&mut s, said(4, "Robin, stop drawing."));
-    assert!(wait_for(&mut s, &mut got, 8.0, |g| labels(g).iter().any(|l| l == "Diagram saved")), "{:?}", labels(&got));
+    assert!(wait_for(&mut s, &mut got, 8.0, |g| labels(g).iter().any(|l| l == ENDED)), "{:?}", labels(&got));
     let mut boards = saved_boards(&d);
     boards.sort_by_key(|b| b.len());
     assert_eq!(boards.len(), 2, "{boards:?}");
@@ -340,7 +343,7 @@ fn orders_inside_one_long_utterance_run_once_and_the_talk_around_them_is_drawn_o
     drop(s);
     let mut s = connect(&d, std::process::id());
     say(&mut s, "Robin, stop drawing. Lunch is at noon today.", false, true);
-    assert!(wait_for(&mut s, &mut got, 10.0, |g| labels(g).iter().any(|l| l == "Diagram saved")), "{:?}", labels(&got));
+    assert!(wait_for(&mut s, &mut got, 10.0, |g| labels(g).iter().any(|l| l == ENDED)), "{:?}", labels(&got));
 
     let saw = model_saw(&d).join("\n");
     for (words, times) in [("card order", 1), ("Invoices land in the ledger", 1), ("robin show tickets", 1), ("Lunch", 0), ("Calculator", 0), ("start a diagram", 0)] {

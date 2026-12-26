@@ -1,0 +1,38 @@
+# made by 100x verify mutate
+# command: cd board && { [ -e node_modules ] || ln -s "$BOARD_MODULES" node_modules; } && node build.mjs && node test/edit-fixture.mjs
+# defect: board/src/main.jsx:388 edit: Robin's redraw makes the user's elements newer
+# exit: 1
+# digest: 53ba0a179998908a
+FAIL  board-hand-work. a planted defect made the check fail at board/src/main.jsx:388: edit: Robin's redraw makes the user's elements newer (exit 1)
+board: built dist/
+ok   a deleted arrow is sent with its ends
+ok   a redraw does not bring it back
+ok   an arrow label edit is sent
+ok   a title edit is sent
+ok   an undone arrow deletion is sent
+ok   and sent again until robind has it
+ok   and the arrow stays
+ok   a deletion confirmed by a graph that was not drawn no longer hides the shape
+ok   a drag that goes on after the window lost focus is kept to its end
+ok   a press that ends in another app does not stop the drawing
+ok   a label is cut as robind cuts it
+ok   a confirmed edit no longer hides later changes
+ok   a shape under a moved one makes room
+ok   a press while Robin moves shapes pins none
+ok   a cancelled press does not stop the drawing
+ok   a hidden page still draws
+ok   what the user drew stays in front of a group
+ok   a title with nothing under it yet is drawn, in view
+ok   an edit and the scene made offline are sent on connecting again
+ok   an undone deletion of a shape is sent
+ok   and sent again until robind has it, once
+ok   and the shape and its arrow stay
+FAIL a shape moved with the keys is kept there  []
+file://<project>/board/test/edit-fixture.mjs:246
+check('also when Robin draws again', Math.abs((await scene()).find((e) => e.id === 'rb-n-mail').x - keyed.x) < 1);
+                                                                                                          ^
+
+TypeError: Cannot read properties of undefined (reading 'x')
+    at file://<project>/board/test/edit-fixture.mjs:246:107
+
+Node.js v26.13.1

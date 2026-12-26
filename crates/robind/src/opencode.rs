@@ -24,7 +24,7 @@
 use crate::brain::{Backend, Conversation, LocalFut, TurnEv};
 use crate::http::{self, Auth, Fail, Limits, Origin, Request, Secret};
 use crate::http_model::{blocks_of, classify, fail, visible, ProviderHub};
-use crate::providers::{self, OPENCODE};
+use crate::providers::OPENCODE;
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
@@ -684,6 +684,9 @@ mod tests {
                     ("GET", "/api/session/ses_1/message") => reply(200, json!({"data": s.messages})),
                     ("POST", "/api/session/ses_1/prompt") => {
                         s.n += 1;
+                        if body["files"] == json!([{"uri": "data:image/png;base64,AAAA"}]) {
+                            log("fixture picture received".into());
+                        }
                         let text = body["text"].as_str().unwrap_or("");
                         s.keyword = ["TOOL", "REASON", "CUT", "ERR", "STALE", "NOREPLY", "HANG"].iter().find(|k| text.contains(*k)).map_or("", |k| k).to_string();
                         s.hang = s.keyword == "HANG";
@@ -1037,8 +1040,17 @@ FAKE_OC_PORT="$5" FAKE_OC_REC="$REC" FAKE_OC_MODE='{mode}' exec '{me}' --exact o
         assert!(conv.sees_images());
         w.hub.set(&settings("off"));
         assert!(!conv.sees_images());
-        assert_eq!(conv.turn(picture, &mut |_| {}).await, Err("opencode_no_images".into()));
+        assert_eq!(conv.turn(picture.clone(), &mut |_| {}).await, Err("opencode_no_images".into()));
         assert!(!w.started());
+
+        // A running session must get the approved picture, and stop receiving pictures on revocation.
+        w.hub.set(&settings("on"));
+        assert_eq!(conv.turn(picture.clone(), &mut |_| {}).await.as_deref(), Ok("reply 1"));
+        let before = w.requests();
+        assert_eq!(before.iter().filter(|line| *line == "fixture picture received").count(), 1);
+        w.hub.set(&settings("off"));
+        assert_eq!(conv.turn(picture, &mut |_| {}).await, Err("opencode_no_images".into()));
+        assert_eq!(w.requests(), before);
     }
 
     #[tokio::test]
@@ -1055,7 +1067,7 @@ FAKE_OC_PORT="$5" FAKE_OC_REC="$REC" FAKE_OC_MODE='{mode}' exec '{me}' --exact o
         w.hub.find_opencode_with(Rc::new(|| None));
         assert_eq!(state().state, crate::settings::ProviderStatus::Not(crate::settings::ProviderCode::NotRunning));
         assert!(!w.started());
-        assert!(providers::table("opencode").is_none(), "no table walk reaches it");
+        assert!(crate::providers::table("opencode").is_none(), "no table walk reaches it");
     }
 
     #[test]

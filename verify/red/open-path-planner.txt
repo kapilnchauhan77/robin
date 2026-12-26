@@ -1,0 +1,25 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 SLOTS=2 SLOT_WAIT=43200 slot rtk bypass cargo test -q --offline -p robind --lib -- opening_paths::a_path_ opening_paths::links_scripts opening_paths::the_longest opening_paths::a_bare_domain links_are_https_mailto planted_instruction_text a_text_has_its_escapes
+# defect: crates/robind/src/hands/lines.rs:891 edit: a remote // path is let through
+# exit: 101
+# digest: 0b703cd2f9124f55
+FAIL  open-path-planner. a planted defect made the check fail at crates/robind/src/hands/lines.rs:891: edit: a remote // path is let through (exit 101)
+running 9 tests
+....... 7/9
+hands::lines::tests::opening_paths::links_scripts_remote_and_malformed_paths_never_reach_the_app --- FAILED
+.
+failures:
+
+---- hands::lines::tests::opening_paths::links_scripts_remote_and_malformed_paths_never_reach_the_app stdout ----
+
+thread 'hands::lines::tests::opening_paths::links_scripts_remote_and_malformed_paths_never_reach_the_app' (141238588) panicked at crates/robind/src/hands/lines.rs:3645:17:
+"//server/share/a": [Send(Presence { state: Acting, label: Some("Waiting for your OK") }), Send(ChoiceCard { id: "c1", text: "Open //server/share/a. Click “Open” or say “yes”.", yes: "Open", no: "Cancel", ttl_ms: 60000, options: [], click_only: false })]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hands::lines::tests::opening_paths::links_scripts_remote_and_malformed_paths_never_reach_the_app
+
+test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 1567 filtered out; finished in 0.04s
+
+error: test failed, to rerun pass `-p robind --lib`

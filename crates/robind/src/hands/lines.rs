@@ -3746,7 +3746,15 @@ mod tests {
             // The user's words, a click, or no answer in time took the action away.
             let (mut h, id) = flight();
             h.on_hook(1150.0, &Hook::Steer { text: "no, the downloads folder".into(), trust: Default::default() });
-            assert!(ask(&needs_ok(&mut h, 1200.0, &id)).is_none(), "after a steer");
+            let o = needs_ok(&mut h, 1200.0, &id);
+            assert!(ask(&o).is_none() && acts(&o).is_empty(), "after a steer");
+            // Ignoring the old refusal must not leave the new request waiting for the old action.
+            let now = 1200.0 + crate::hands::OPEN_WAIT_MS;
+            let (cid, _) = cap(&h.tick(now)).expect("a fresh look for the new folder");
+            h.on_screen(now + 10.0, &screen(&cid, "Notes", notes_els()));
+            let jobs = h.take_jobs();
+            assert_eq!(jobs.len(), 1);
+            assert!(jobs[0].content[1]["text"].as_str().unwrap().contains("no, the downloads folder"));
             let (mut h, id) = flight();
             h.on_user_input(1150.0, "click", None);
             assert!(ask(&needs_ok(&mut h, 1200.0, &id)).is_none(), "after the user took over");

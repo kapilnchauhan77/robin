@@ -1,0 +1,25 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 SLOTS=2 SLOT_WAIT=43200 slot rtk bypass cargo test -q --offline -p robind --lib -- opening_paths::needs_ok opening_paths::an_earlier opening_paths::no_a_steer opening_paths::only_a_needs_ok opening_paths::the_lines_after opening_paths::only_the_card opening_paths::an_old_reply
+# defect: crates/robind/src/hands/lines.rs:538 edit: A late refusal blocks the fresh look for the replacement folder.
+# exit: 101
+# digest: fffa72634997b88a
+FAIL  open-path-needs-ok. a planted defect made the check fail at crates/robind/src/hands/lines.rs:538: edit: A late refusal blocks the fresh look for the replacement folder. (exit 101)
+running 7 tests
+...... 6/7
+hands::lines::tests::opening_paths::only_a_needs_ok_for_an_action_that_is_still_wanted_brings_the_card --- FAILED
+
+failures:
+
+---- hands::lines::tests::opening_paths::only_a_needs_ok_for_an_action_that_is_still_wanted_brings_the_card stdout ----
+
+thread 'hands::lines::tests::opening_paths::only_a_needs_ok_for_an_action_that_is_still_wanted_brings_the_card' (141732097) panicked at crates/robind/src/hands/lines.rs:3749:46:
+a fresh look for the new folder
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hands::lines::tests::opening_paths::only_a_needs_ok_for_an_action_that_is_still_wanted_brings_the_card
+
+test result: FAILED. 6 passed; 1 failed; 0 ignored; 0 measured; 1569 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p robind --lib`

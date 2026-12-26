@@ -1,0 +1,23 @@
+$ CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 SLOTS=2 SLOT_WAIT=43200 slot rtk bypass cargo test -q --offline -p robind --lib -- opening_paths::a_path_ opening_paths::links_scripts opening_paths::the_longest opening_paths::a_bare_domain links_are_https_mailto planted_instruction_text a_text_has_its_escapes
+mutate open-path-planner
+files crates/robind/src/hands/lines.rs, crates/robind/src/hands.rs, crates/robind/src/lang.rs
+planted 8 edits from the list you wrote.
+killed    8. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     8 of 8 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    crates/robind/src/hands/lines.rs:891  edit: a remote // path is let through. exit 101
+  killed    crates/robind/src/hands/lines.rs:891  edit: a path of exactly 1024 bytes is refused. exit 101
+  killed    crates/robind/src/hands/lines.rs:890  edit: a hidden character of U+2060..2064 is let through. exit 101
+  killed    crates/robind/src/hands.rs:864  edit: one shared word makes a path the user's. exit 101
+  killed    crates/robind/src/hands.rs:2868  edit: a path on a task that read outside text no longer asks. exit 101
+  killed    crates/robind/src/hands.rs:2843  edit: the model's word on where a path came from counts. exit 101
+  killed    crates/robind/src/hands.rs:859  edit: Open a hidden home folder when the user named a visible one.. exit 101
+  killed    crates/robind/src/lang.rs:642  edit: Mistake a bare site for an app.. exit 101

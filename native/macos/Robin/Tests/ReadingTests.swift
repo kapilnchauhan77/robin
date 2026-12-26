@@ -17,6 +17,7 @@ extension Tests {
         aTaskKnowsAnAppByEachOfItsNames()
         theListTellsWhetherItIsEnough()
         thePictureShowsTheFrontWindow()
+        aCropIsSmallerThanThePictureOfTheDisplay()
     }
 
     private static let display = CGRect(x: 0, y: 0, width: 1440, height: 900)
@@ -365,4 +366,40 @@ extension Tests {
         let a = ScreenLook.size(front.frame, scale: 2, width: 1280), b = ScreenLook.size(front.frame, scale: 2, width: 1024)
         check(a.w == 1200 && a.h == 800 && b.w == 1024 && b.h == 683, "as wide as asked, and never wider than it is")
     }
+
+    // MARK: picture size
+    /// A picture of this part of the display (nil: all of it) as capture sizes it, then encoded as it is sent, decoded again for its pixels.
+    private static func sent(_ part: CGRect, _ shown: CGRect, scale: CGFloat = 2, width: Int = 1280) -> (w: Int, h: Int)? {
+        let s = ScreenLook.captureSize(crop: part == shown ? nil : part, display: shown, scale: scale, width: width)
+        guard let ctx = CGContext(data: nil, width: s.w, height: s.h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        ctx.setFillColor(CGColor(red: 0.2, green: 0.5, blue: 0.8, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: s.w, height: s.h))
+        guard let image = ctx.makeImage(), let (data, w, h) = ScreenLook.jpeg(image, maxWidth: width), let back = NSBitmapImageRep(data: data) else { return nil }
+        return back.pixelsWide == w && back.pixelsHigh == h ? (w, h) : nil
+    }
+
+    static func aCropIsSmallerThanThePictureOfTheDisplay() {
+        let shown = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let front = ScreenWindow(id: 2, pid: 5, frame: CGRect(x: 100, y: 100, width: 1100, height: 760))
+        let full = sent(shown, shown), part = ScreenLook.crop([front], pid: 5, display: shown).flatMap { sent($0, shown) }
+        check(full?.w == 1280 && full?.h == 831, "the whole display: \(full.map { "\($0.w)x\($0.h)" } ?? "none")")
+        check(part?.w == 928 && part?.h == 641, "a window of 1100x760 points, as wide as the display would show it, in blocks of 8: \(part.map { "\($0.w)x\($0.h)" } ?? "none")")
+        if let full, let part { check(1 - Double(part.w * part.h) / Double(full.w * full.h) >= 0.44, "at least 44 % fewer pixels than the display") }
+        let menu = ScreenWindow(id: 9, pid: 5, layer: 101, frame: CGRect(x: 900, y: 300, width: 400, height: 500))
+        let withMenu = ScreenLook.crop([menu, front], pid: 5, display: shown)
+        check(withMenu == CGRect(x: 100, y: 100, width: 1200, height: 760), "the window with its open menu")
+        let open = withMenu.flatMap { sent($0, shown) }
+        check(open?.w == 1008 && open?.h == 638, "which is no larger than the same part of the display: \(open.map { "\($0.w)x\($0.h)" } ?? "none")")
+        let narrow = sent(front.frame, shown, width: 1024), narrowFull = sent(shown, shown, width: 1024)
+        check(narrow?.w == 744 && narrow?.h == 514 && narrowFull?.w == 1024 && narrowFull?.h == 665, "a narrower setting scales both: \(narrow.map { "\($0.w)x\($0.h)" } ?? "none")")
+        let wide = sent(front.frame, shown, width: 4000), wideFull = sent(shown, shown, width: 4000)
+        check(wide?.w == 2200 && wide?.h == 1520 && wideFull?.w == 3024 && wideFull?.h == 1964, "a wider one never adds pixels: \(wide.map { "\($0.w)x\($0.h)" } ?? "none")")
+        check(sent(shown, shown, width: 1000)?.w == 1000, "the whole display is as wide as asked, not rounded to blocks")
+        let tiny = sent(CGRect(x: 10, y: 10, width: 5, height: 3), shown), strip = sent(CGRect(x: 0, y: 0, width: 1512, height: 20), shown)
+        let speck = sent(CGRect(x: 10, y: 10, width: 0.4, height: 0.4), shown)
+        check(speck?.w == 1 && speck?.h == 1, "never an empty picture")
+        check(tiny?.w == 4 && tiny?.h == 3 && strip?.w == 1280 && strip?.h == 17, "a small part keeps both sides: \(tiny.map { "\($0.w)x\($0.h)" } ?? "none")")
+    }
+    // MARK: end picture size
 }

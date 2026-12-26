@@ -1,0 +1,12 @@
+# made by 100x verify mutate
+# command: ./verify/screen-size.sh
+# defect: native/macos/Robin/Sources/Screen.swift:346 edit: the crop branch runs for the whole display instead of a crop
+# exit: 1
+# digest: 9bd284e1e5637ee2
+FAIL  screen-size. a planted defect made the check fail at native/macos/Robin/Sources/Screen.swift:346: edit: the crop branch runs for the whole display instead of a crop (exit 1)
+FAILED line 27: a window of 1100x760 points, as wide as the display would show it, in blocks of 8: 1280x884
+FAILED line 28: at least 44 % fewer pixels than the display
+FAILED line 33: which is no larger than the same part of the display: 1280x811
+FAILED line 35: a narrower setting scales both: 1024x707
+FAILED line 42: a small part keeps both sides: 10x6
+5 failed

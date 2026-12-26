@@ -305,8 +305,8 @@ final class ScreenLook {
         try Task.checkCancellation()
         guard let display = content.displays.first(where: { $0.displayID == did }) else { throw HErr("no_display") }
         let filter = SCContentFilter(display: display, excludingApplications: hidden(content, exclude), exceptingWindows: [])
-        let crop = ScreenLook.crop(all, pid: frontPid(), display: bounds), part = crop ?? bounds
-        let size = ScreenLook.size(part, scale: screen.backingScaleFactor, width: width ?? ScreenLook.maxWidth)
+        let crop = ScreenLook.crop(all, pid: frontPid(), display: bounds)
+        let size = ScreenLook.captureSize(crop: crop, display: bounds, scale: screen.backingScaleFactor, width: width ?? ScreenLook.maxWidth)
         let cfg = SCStreamConfiguration()
         if let crop { cfg.sourceRect = crop.offsetBy(dx: -bounds.minX, dy: -bounds.minY) }
         (cfg.width, cfg.height) = (size.w, size.h)
@@ -333,9 +333,21 @@ final class ScreenLook {
         }.count
     }
 
-    /// The pixels of a picture of this part of the screen: never more than there are.
-    nonisolated static func size(_ part: CGRect, scale: CGFloat, width: Int) -> (w: Int, h: Int) {
-        let w = max(1, min(CGFloat(width), part.width * scale))
+    /// What a task's capture asks for: the crop, or the whole display.
+    nonisolated static func captureSize(crop: CGRect?, display: CGRect, scale: CGFloat, width: Int) -> (w: Int, h: Int) {
+        size(crop ?? display, scale: scale, width: width, of: display)
+    }
+
+    /// The pixels of a picture of this part of the screen: never more than there are. A part of `display` has the scale of
+    /// the picture of the whole display and a width of whole JPEG blocks of 8 pixels (not less than one pixel), so it is
+    /// never larger than the same part of that picture.
+    nonisolated static func size(_ part: CGRect, scale: CGFloat, width: Int, of display: CGRect? = nil) -> (w: Int, h: Int) {
+        var w = max(1, min(CGFloat(width), part.width * scale))
+        if let display, part.size != display.size, display.width > 0 {
+            w = part.width * min(CGFloat(width), display.width * scale) / display.width
+            let blocks = (w / 8).rounded(.down) * 8
+            w = blocks > 0 ? blocks : max(1, w)
+        }
         return (Int(w.rounded()), max(1, Int((part.height * w / max(1, part.width)).rounded())))
     }
 

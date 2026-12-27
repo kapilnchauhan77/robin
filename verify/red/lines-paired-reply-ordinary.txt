@@ -1,0 +1,25 @@
+# made by 100x verify mutate
+# command: rtk bypass bash verify/lines-paired-reply.sh paired_reply_ordinary_
+# defect: crates/robind/src/hands/lines/reply_pair.rs:222 edit: Drop the ordinary pre-edit instruction for a valid named-recipient reply
+# exit: 101
+# digest: 80e27be949dd36f2
+FAIL  lines-paired-reply-ordinary. a planted defect made the check fail at crates/robind/src/hands/lines/reply_pair.rs:222: edit: Drop the ordinary pre-edit instruction for a valid named-recipient reply (exit 101)
+running 4 tests
+.. 2/4
+hands::lines::tests::paired_reply_ordinary_named_recipient_plans_edit_before_normal_confirmation --- FAILED
+.
+failures:
+
+---- hands::lines::tests::paired_reply_ordinary_named_recipient_plans_edit_before_normal_confirmation stdout ----
+
+thread 'hands::lines::tests::paired_reply_ordinary_named_recipient_plans_edit_before_normal_confirmation' (156221353) panicked at crates/robind/src/hands/lines.rs:2859:13:
+assertion failed: instructions.contains("Verify the conversation and recipient")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hands::lines::tests::paired_reply_ordinary_named_recipient_plans_edit_before_normal_confirmation
+
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 1763 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p robind --lib`

@@ -1,0 +1,25 @@
+# made by 100x verify mutate
+# command: rtk bypass bash verify/lines-paired-reply.sh paired_reply_and_say_
+# defect: crates/robind/src/hands/lines/reply_pair.rs:188 edit: Discard the user's explicit wording after and say
+# exit: 101
+# digest: 59b0053df4caf2ec
+FAIL  lines-paired-reply-and-say. a planted defect made the check fail at crates/robind/src/hands/lines/reply_pair.rs:188: edit: Discard the user's explicit wording after and say (exit 101)
+running 2 tests
+. 1/2
+hands::lines::tests::paired_reply_and_say_preserves_confirmation_and_checks_rules_after_click --- FAILED
+
+failures:
+
+---- hands::lines::tests::paired_reply_and_say_preserves_confirmation_and_checks_rules_after_click stdout ----
+
+thread 'hands::lines::tests::paired_reply_and_say_preserves_confirmation_and_checks_rules_after_click' (156232104) panicked at crates/robind/src/hands/lines.rs:2994:9:
+assertion failed: text_of(&job).contains("click e12")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hands::lines::tests::paired_reply_and_say_preserves_confirmation_and_checks_rules_after_click
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 1765 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p robind --lib`

@@ -1,0 +1,14 @@
+[
+  {
+    "file": "crates/robind/src/hands/lines/reply_pair.rs",
+    "find": "let body = wording.strip_prefix(\"and say \")?;",
+    "replace": "let body = wording.strip_prefix(\"and write \")?;",
+    "why": "Discard the user's explicit wording after and say"
+  },
+  {
+    "file": "crates/robind/src/hands/lines/reply_pair.rs",
+    "find": "confirmation: t.ln.confirm.take(),",
+    "replace": "confirmation: None,",
+    "why": "Drop the confirmation text before showing the paired Send card"
+  }
+]

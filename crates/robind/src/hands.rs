@@ -2364,6 +2364,11 @@ impl Hands {
     pub fn set_front_app(&mut self, now: f64, app: Option<String>) -> Vec<Out> {
         let before = std::mem::replace(&mut self.front_app, app);
         let mut out = vec![];
+        if let Some(t) = self.task.as_mut().filter(|t| {
+            matches!(t.ln.reply_flight, Some(lines::ReplyFlight::Review(_) | lines::ReplyFlight::Card(_) | lines::ReplyFlight::Approved(_)))
+        }) {
+            t.front_moved |= before.is_some() && before != self.front_app;
+        }
         if self.task.is_some() && self.ignored(self.front_app.as_deref()) {
             self.end(now, "stopped", "ignored_app", Some((ERR_IGNORED, false)), &mut out);
         } else if self.refinement_deadline().is_some() && before.as_deref().or_else(|| {
@@ -2673,7 +2678,10 @@ impl Hands {
                 out.retain(|o| !matches!(o, Out::Send(Outgoing::Presence { .. })));
             }
             // These cards require a click.
-            Hook::Approve if self.task.as_ref().is_some_and(|t| matches!(&t.phase, Phase::Approve { planned, .. } if matches!(planned.action, Action::OpenPath { asked: true, .. } | Action::Handoff { .. }))) => {}
+            Hook::Approve if self.task.as_ref().is_some_and(|t| {
+                matches!(t.ln.reply_flight, Some(lines::ReplyFlight::Card(_)))
+                    || matches!(&t.phase, Phase::Approve { planned, .. } if matches!(planned.action, Action::OpenPath { asked: true, .. } | Action::Handoff { .. }))
+            }) => {}
             Hook::Approve => self.approve(now, true, 0.0, &mut out),
             Hook::Deny => self.approve(now, false, 0.0, &mut out),
             Hook::Answer { text, named } => self.answer(now, text, *named, false, &mut out),
@@ -2842,7 +2850,8 @@ impl Hands {
             self.end(now, "stopped", "denied", Some((DENIED, false)), out);
             return;
         }
-        if now >= t.deadline && matches!(&t.phase, Phase::Approve { planned, .. } if matches!(planned.action, Action::OpenPath { .. } | Action::Handoff { .. }) || !t.ln.on && matches!(planned.action, Action::Move { .. } | Action::Drag { .. })) {
+        if now >= t.deadline && (matches!(t.ln.reply_flight, Some(lines::ReplyFlight::Card(_)))
+            || matches!(&t.phase, Phase::Approve { planned, .. } if matches!(planned.action, Action::OpenPath { .. } | Action::Handoff { .. }) || !t.ln.on && matches!(planned.action, Action::Move { .. } | Action::Drag { .. }))) {
             return self.end(now, "stopped", "approval_timeout", Some((NO_ANSWER, false)), out);
         }
         let Phase::Approve { planned, since, choice, touched } = std::mem::replace(&mut t.phase, Phase::Plan) else { unreachable!() };
@@ -2860,6 +2869,10 @@ impl Hands {
         };
         let seen = t.screen.as_ref().and_then(|s| s.front_app.as_deref());
         let switched = matches!((seen, self.front_app.as_deref()), (Some(a), Some(b)) if a != b);
+        if matches!(t.ln.reply_flight, Some(lines::ReplyFlight::Card(_))) {
+            let disturbed = t.front_moved || switched || touched.is_some_and(|x| now - x > own_key_ms);
+            return self.look_after_reply_approval(now, disturbed, out);
+        }
         if json_pointer && (t.front_moved || switched || touched.is_some())
             || on_screen_now && (switched || touched.is_some_and(|x| now - x > own_key_ms))
         {
@@ -3833,7 +3846,9 @@ impl Hands {
         if act != id {
             return out;
         }
-        if (t.ln.reopen.is_some() || json_settle.is_some()) && now >= t.deadline {
+        if (t.ln.reopen.is_some() || json_settle.is_some()
+            || t.run.as_ref().is_some_and(|run| run.awaiting_literal_reply_edit())
+            || matches!(t.ln.reply_flight, Some(lines::ReplyFlight::Sent))) && now >= t.deadline {
             return self.tick(now);
         }
         let settle = json_settle.take().filter(|_| ok && error.is_none() && data.is_none_or(Value::is_null) && !t.front_moved);
@@ -3900,6 +3915,9 @@ impl Hands {
     /// `opened`: the action opened an app, so its window is read until it is ready.
     fn after_act(&mut self, now: f64, wait: f64, opened: bool, settle: Option<crate::ipc::Settle>, out: &mut Vec<Out>) {
         let t = self.task.as_mut().unwrap();
+        if matches!(t.ln.reply_flight, Some(lines::ReplyFlight::Sent)) {
+            return self.finish_reply_send(now, out);
+        }
         t.record_dropped_action();
         if let Some((kind, at, away)) = t.pause_after_act.take() {
             t.paused_by.push(kind);
@@ -3938,6 +3956,9 @@ impl Hands {
             self.last_esc = Some(now);
         }
         if let Some(t) = self.task.as_mut() {
+            if kind == "scroll" && matches!(t.ln.reply_flight, Some(lines::ReplyFlight::Card(_))) {
+                t.front_moved = true;
+            }
             if let Phase::Approve { planned, touched, .. } = &mut t.phase {
                 // A scroll can change what is under a point or where a listed element is.
                 let pointer = !t.ln.on && matches!(planned.action, Action::Move { .. } | Action::Drag { .. });
@@ -3945,6 +3966,12 @@ impl Hands {
                     touched.get_or_insert(now);
                 }
             }
+        }
+        if kind != "pointer" && self.task.as_ref().is_some_and(|t| {
+            matches!(t.ln.reply_flight, Some(lines::ReplyFlight::Review(_) | lines::ReplyFlight::Approved(_)))
+        }) {
+            self.stop_paired_reply(now, &mut out);
+            return out;
         }
         let kind = match kind {
             "pointer" => "pointer",

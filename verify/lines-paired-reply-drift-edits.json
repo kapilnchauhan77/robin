@@ -1,0 +1,14 @@
+[
+  {
+    "file": "crates/robind/src/hands/lines/reply_pair.rs",
+    "find": "full_value(body)? != body_text",
+    "replace": "!full_value(body)?.contains(body_text)",
+    "why": "Accept extra words in the visible body"
+  },
+  {
+    "file": "crates/robind/src/hands/lines/reply_pair.rs",
+    "find": "composer.composer() != check.composer",
+    "replace": "!approved && composer.composer() != check.composer",
+    "why": "Ignore composer identity drift after the user approves"
+  }
+]

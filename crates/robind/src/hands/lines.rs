@@ -16,6 +16,9 @@ use crate::origin::Seen;
 use crate::settings::{Screenshots, TakeOver};
 use std::collections::VecDeque;
 
+mod reply_pair;
+pub(super) use reply_pair::ReplyFlight;
+
 /// Most lines that wait for their turn (G8). The 17th closes the batch.
 const MAX_QUEUE: usize = 16;
 /// How long a key or text waits for the app that was just opened to come to the front (I22).
@@ -195,6 +198,7 @@ pub(super) struct State {
     claims: u32,
     /// A `done` that waits for the next look to be proved.
     proof: Option<Proof>,
+    pub(super) reply_flight: Option<ReplyFlight>,
     /// A form claim that failed proof gets one review turn with no actions.
     form_recheck: bool,
     /// The last effect of a batch that ran an action the user approved, with no `done` in it. A press only acknowledges
@@ -267,6 +271,7 @@ impl State {
             course: 0,
             claims: 0,
             proof: None,
+            reply_flight: None,
             form_recheck: false,
             owed: None,
             had_dialog: false,
@@ -450,6 +455,7 @@ pub(super) struct Run {
     default: Option<String>,
     /// I2: a `type` or `set` of this batch holds a draft.
     pub(super) wrote: bool,
+    literal_reply_edit: bool,
     results: Vec<(u16, Did)>,
     /// The line that runs or waits for the OK.
     line: u16,
@@ -496,6 +502,7 @@ impl Run {
             focus: Focus::Screen,
             default: None,
             wrote: false,
+            literal_reply_edit: false,
             results: vec![],
             line: 0,
             ran: 0,
@@ -639,6 +646,9 @@ impl Task {
     pub(super) fn drop_batch(&mut self) {
         // What was planned for the old batch gets no card any more.
         self.ln.reopen = None;
+        if !matches!(self.ln.reply_flight, Some(ReplyFlight::Sent)) {
+            self.ln.reply_flight = None;
+        }
         if let Some(run) = self.run.take() {
             if matches!(self.phase, Phase::Act { .. }) && !run.results.iter().any(|(n, _)| *n == run.line) {
                 self.ln.pending_line = Some(run.line);
@@ -733,6 +743,9 @@ pub(super) fn task_look(t: &mut Task, cfg: &Config) -> TaskLook {
     t.ln.acted_was = std::mem::take(&mut t.ln.acted);
     t.ln.picture = false;
     t.ln.own = None;
+    if matches!(t.ln.reply_flight, Some(ReplyFlight::Review(_) | ReplyFlight::Approved(_))) {
+        return TaskLook { task: Some(t.id.clone()), picture: Some(Picture::No), ..Default::default() };
+    }
     TaskLook { task: Some(t.id.clone()), picture: Some(picture), width: Some(cfg.width), settle, front_window: None }
 }
 
@@ -839,6 +852,12 @@ fn action_text(a: &Action) -> Option<&str> {
 /// The app answered an action of the batch: what it found in front (`after`) is newer than the look.
 pub(super) fn on_result(t: &mut Task, ok: bool, unknown: bool, error: Option<&str>, data: bool, after: Option<&After>) {
     let Some(run) = t.run.as_mut() else { return };
+    run.literal_reply_edit = run.literal_reply_edit && ok && !unknown && error.is_none() && !data && after.is_some_and(|a| {
+        place_after(a) == run.place && a.focus.as_ref().is_some_and(|f| {
+            f.text && !f.secure && t.screen.as_ref().and_then(|sc| sc.elements.iter().find(|e| e.focused))
+                .is_some_and(|body| f.id.as_deref() == Some(body.id.as_str()) && f.role == body.role && f.label.as_deref() == Some(body.label.as_str()))
+        })
+    });
     run.data |= data;
     run.last_error = (!ok).then(|| if unknown { "unknown" } else { error.map_or("failed", error_code) });
     if !ok {
@@ -1357,6 +1376,11 @@ impl Hands {
                 }
                 run.wait_until = None;
             }
+            if run.literal_reply_edit && self.hold_reply_click(now, out) {
+                return;
+            }
+            let t = self.task.as_mut().unwrap();
+            let run = t.run.as_mut().unwrap();
             let Some(entry) = run.queue.pop_front() else {
                 // Nothing waits. The batch is over when the turn has ended or the batch was shut or aborted.
                 let over = run.abort || run.stream != Stream::Open;
@@ -1609,6 +1633,13 @@ impl Hands {
             Checked::Go(p) => (p, None),
             Checked::Ask(p, w) => (p, Some(w)),
         };
+        if planned.delivers && reply_pair::needs_new_delivery_look(self.task.as_ref().unwrap()) {
+            let run = self.task.as_mut().unwrap().run.as_mut().unwrap();
+            run.results.push((n, Did::NotRun));
+            run.note = Some("Send was not proposed for approval. Review the current draft and the user's request on the next look.".into());
+            self.drop_rest();
+            return Flow::Next;
+        }
         let mut why = why;
         // The model's own `confirm` only ever tightens the decision, and it shares the card the decision shows.
         let confirm_text = if acting { self.task.as_mut().unwrap().ln.confirm.take() } else { None };
@@ -1640,6 +1671,7 @@ impl Hands {
         if matches!(planned.action, Action::Scroll { .. }) {
             planned.gesture_lines();
         }
+        let literal_reply_edit = why.is_none() && reply_pair::literal_edit(self.task.as_ref().unwrap(), &planned);
         let t = self.task.as_mut().unwrap();
         t.bad = 0;
         if matches!(planned.action, Action::Undo { .. }) {
@@ -1669,26 +1701,32 @@ impl Hands {
         run.end_after |= extra.ends;
         match why {
             None => {
+                run.literal_reply_edit = literal_reply_edit;
                 self.execute(now, planned, out);
                 Flow::Stop
             }
             Some(_) => {
                 run.ok_card = true;
-                self.next_choice += 1;
-                let choice = format!("c{}", self.next_choice);
-                let t = self.task.as_mut().unwrap();
                 let app = t.screen.as_ref().and_then(|s| s.front_app.clone()).unwrap_or_default();
                 let (mut text, yes) = describe(&planned, &app);
                 if let Some(c) = &confirm_text {
                     text = format!("{text}\n{c}");
                 }
-                presence(out, PresenceState::Acting, WAITING_OK);
-                send(out, Outgoing::ChoiceCard { id: choice.clone(), text, yes, no: "Cancel".into(), ttl_ms: APPROVAL_MS as u64, options: vec![], click_only: false });
-                t.phase = Phase::Approve { choice, planned: Box::new(planned), since: now, touched: None };
-                t.deadline = now + APPROVAL_MS;
+                self.ask_line_action(now, planned, text, yes, out);
                 Flow::Stop
             }
         }
+    }
+
+    fn ask_line_action(&mut self, now: f64, planned: Planned, text: String, yes: String, out: &mut Vec<Out>) {
+        self.next_choice += 1;
+        let choice = format!("c{}", self.next_choice);
+        let t = self.task.as_mut().unwrap();
+        let click_only = matches!(t.ln.reply_flight, Some(ReplyFlight::Card(_)));
+        presence(out, PresenceState::Acting, WAITING_OK);
+        send(out, Outgoing::ChoiceCard { id: choice.clone(), text, yes, no: "Cancel".into(), ttl_ms: APPROVAL_MS as u64, options: vec![], click_only });
+        t.phase = Phase::Approve { choice, planned: Box::new(planned), since: now, touched: None };
+        t.deadline = now + APPROVAL_MS;
     }
 
     /// The app did not open the path and said `needs_ok`: nothing ran. A card that only a click answers shows the whole path,
@@ -1919,6 +1957,9 @@ impl Hands {
             if t.ln.stuck >= STUCK_TURNS {
                 return self.end(now, "failed", "loop", Some((ERR_LOOP, true)), out);
             }
+        }
+        if matches!(t.ln.reply_flight, Some(ReplyFlight::Review(_) | ReplyFlight::Approved(_))) {
+            return self.check_reply_look(now, out);
         }
         let Some(proof) = t.ln.proof.take() else { return self.start_batch(now, out) };
         let sc = sc.unwrap_or_default();
@@ -2375,6 +2416,9 @@ fn content(t: &Task, sc: &Screen, me: &Me, tools: &[ToolInfo], cfg: &Config, fre
         text += "Reply delivery is pending. Check the user's newest words, the recipients and the full message. \
                  Only if sending is still requested now, everything matches and the Send button is unambiguous, write just the click command with its current element id so Robin can ask for approval.\n";
     }
+    if let Some(guidance) = reply_pair::guidance(t, sc) {
+        text += &guidance;
+    }
     let turns = cfg.max_steps + t.ln.extra_turns;
     text += &format!("left: {} turns, {} actions", turns.saturating_sub(t.ln.turns), (ACTIONS_PER_TURN * turns).min(MAX_ACTIONS_TOTAL).saturating_sub(t.actions));
     let mut parts = vec![];
@@ -2620,6 +2664,449 @@ mod tests {
             out
         } else {
             h.on_model_done(1610.0, &job.id, job.attempt, Ok(json.into()))
+        }
+    }
+
+    fn paired_reply_screen(id: &str, recipient: &str) -> Screen {
+        let subject = "Re: Delivery window";
+        let mut fields = vec![
+            el("e7", "AXTextArea", "Reply body", 100.0, 180.0),
+            el("e12", "AXButton", "Send", 500.0, 10.0),
+        ];
+        fields[0].focused = true;
+        fields[0].value = Some(String::new());
+        for (index, (label, value)) in [("To", recipient), ("Cc", ""), ("Bcc", ""), ("Subject", subject)].into_iter().enumerate() {
+            let mut field = el(&format!("e{}", index + 20), "AXTextField", label, 100.0, 35.0 + index as f64 * 24.0);
+            field.value = Some(value.into());
+            field.value_len = value.encode_utf16().count() as u64;
+            fields.push(field);
+        }
+        let mut sc = screen(id, "Mail", fields);
+        sc.window_title = Some(subject.into());
+        sc.bundle_id = Some("com.apple.mail".into());
+        sc
+    }
+
+    fn paired_reply_start(h: &mut Hands, goal: &str, recipient: &str, trust: Trust) -> (Screen, Job) {
+        let start = h.on_hook(1000.0, &Hook::Start { utt: 1, goal: goal.into(), speech_end: None, trust });
+        let sc = paired_reply_screen(&cap(&start).unwrap().0, recipient);
+        h.on_screen(1050.0, &sc);
+        (sc, h.take_jobs().pop().unwrap())
+    }
+
+    fn paired_reply_after(sc: &Screen) -> After {
+        After {
+            focus: Some(crate::ipc::AfterFocus {
+                id: Some("e7".into()), role: "AXTextArea".into(), label: Some("Reply body".into()),
+                text: true, ..Default::default()
+            }),
+            ..after("Mail", sc.window_title.as_deref().unwrap())
+        }
+    }
+
+    fn paired_reply_capture(out: &[Out], sc: &mut Screen, snapshot: &str, send: &str, body: &str) {
+        sc.id = cap(out).expect("a fresh look before Send can proceed").0;
+        sc.snapshot = Some(snapshot.into());
+        let draft = sc.elements.iter_mut().find(|field| field.label == "Reply body").unwrap();
+        draft.id = format!("{send}0");
+        draft.value = Some(body.into());
+        draft.value_len = body.encode_utf16().count() as u64;
+        sc.elements.iter_mut().find(|field| field.label == "Send").unwrap().id = send.into();
+        sc.elements.reverse();
+    }
+
+    fn paired_reply_edit(h: &mut Hands, sc: &Screen, job: &Job, body: &str, ack: bool) -> Vec<Out> {
+        let out = write(h, 1100.0, job, &format!("type user {}\nclick e12\n", json!(body)), 12);
+        let actions = acts(&out);
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].1["kind"], "type");
+        assert_eq!(actions[0].1["text"], body);
+        assert!(choice(&out).is_none());
+        let after = paired_reply_after(sc);
+        let mut out = h.on_act_done(1150.0, &actions[0].0, ack, (!ack).then_some("interrupted"), None, Some(&after));
+        assert!(choice(&out).is_none());
+        out.extend(end_stream(h, 1160.0, job));
+        assert!(choice(&out).is_none());
+        assert!(acts(&out).is_empty());
+        out
+    }
+
+    #[test]
+    fn paired_reply_one_turn_then_one_exact_send() {
+        for (recipient, body, ack_first) in [
+            ("riley@example.test", "Tuesday at 3 works.", true),
+            ("quinn@example.test", "I can bring the café invoice.", false),
+        ] {
+            let mut h = hands();
+            let goal = format!("reply to {recipient} with \"{body}\"");
+            let (mut sc, job) = paired_reply_start(&mut h, &goal, recipient, Trust::User);
+            assert!(job.content.to_string().contains("type user"));
+            assert!(job.content.to_string().contains("click e12"));
+            let out = if ack_first {
+                paired_reply_edit(&mut h, &sc, &job, body, true)
+            } else {
+                let out = write(&mut h, 1100.0, &job, &format!("type user {}\nclick e12\n", json!(body)), 12);
+                let typed = acts(&out);
+                assert_eq!(typed.len(), 1);
+                assert_eq!(typed[0].1["kind"], "type");
+                assert!(acts(&end_stream(&mut h, 1140.0, &job)).is_empty());
+                result(&mut h, 1150.0, &typed[0].0, Some(paired_reply_after(&sc)))
+            };
+            let old = sc.clone();
+            paired_reply_capture(&out, &mut sc, "s2", "e36", body);
+            assert!(h.on_screen(1190.0, &old).is_empty());
+            let out = h.on_screen(1200.0, &sc);
+            assert!(acts(&out).is_empty());
+            assert!(h.take_jobs().is_empty());
+            let (choice, details) = choice(&out).expect("informed approval after the edit");
+            assert!(details.contains(recipient) && details.contains(body) && details.contains("Re: Delivery window"));
+            assert!(h.on_choice(1230.0, "stale-choice", true, None).is_empty());
+            let out = h.on_choice(1250.0, &choice, true, None);
+            assert!(acts(&out).is_empty());
+            paired_reply_capture(&out, &mut sc, "s3", "e44", body);
+            let out = h.on_screen(1300.0, &sc);
+            let actions = acts(&out);
+            assert_eq!(actions.len(), 1);
+            assert_eq!(actions[0].1, json!({"kind":"press", "el":"e44"}));
+            assert!(sends(&out).iter().any(|msg| matches!(msg, Outgoing::Act { snapshot: Some(id), .. } if id == "s3")));
+            assert!(h.on_choice(1310.0, &choice, true, None).is_empty());
+            assert!(h.on_screen(1320.0, &sc).is_empty());
+            let out = h.on_act_result(1330.0, &actions[0].0, ack_first, (!ack_first).then_some("interrupted"), None);
+            assert!(acts(&out).is_empty());
+            assert!(h.take_jobs().is_empty());
+            assert!(card(&out).is_some_and(|text| text.contains("verify")));
+        }
+    }
+
+    #[test]
+    fn paired_reply_rejects_drift_on_each_capture() {
+        let recipient = "riley@example.test";
+        let body = "Tuesday at 3 works.";
+        for (decision, field) in [false, true].into_iter().flat_map(|decision| {
+            ["body", "truncated", "to", "cc", "bcc", "subject", "focus", "overlay", "target", "duplicate", "snapshot", "window", "recipient-chip", "cut"]
+                .into_iter().map(move |field| (decision, field))
+        }) {
+            let mut h = hands();
+            let (mut sc, job) = paired_reply_start(&mut h, &format!("reply to {recipient} with \"{body}\""), recipient, Trust::User);
+            let out = paired_reply_edit(&mut h, &sc, &job, body, true);
+            paired_reply_capture(&out, &mut sc, "s2", "e36", body);
+            if decision {
+                let out = h.on_screen(1200.0, &sc);
+                let (id, _) = choice(&out).unwrap();
+                paired_reply_capture(&h.on_choice(1250.0, &id, true, None), &mut sc, "s3", "e44", body);
+            }
+            let set = |sc: &mut Screen, label: &str, value: &str| {
+                let row = sc.elements.iter_mut().find(|row| row.label == label).unwrap();
+                row.value = Some(value.into());
+                row.value_len = value.encode_utf16().count() as u64;
+            };
+            match field {
+                "body" => set(&mut sc, "Reply body", &format!("{body} Added words")),
+                "truncated" => sc.elements.iter_mut().find(|row| row.focused).unwrap().value_len += 1,
+                "to" => set(&mut sc, "To", "quinn@example.test"),
+                "cc" => set(&mut sc, "Cc", "quinn@example.test"),
+                "bcc" => set(&mut sc, "Bcc", "quinn@example.test"),
+                "subject" => set(&mut sc, "Subject", "Re: New subject"),
+                "focus" => sc.elements.iter_mut().for_each(|row| row.focused = false),
+                "overlay" => sc.elements[0].layer = Layer::Popover,
+                "target" => sc.elements.iter_mut().find(|row| row.label == "Send").unwrap().enabled = false,
+                "duplicate" => sc.elements.push(el("e82", "AXButton", "Send", 410.0, 10.0)),
+                "snapshot" => sc.snapshot = Some(if decision { "s2" } else { "s1" }.into()),
+                "window" => sc.window = Some(911),
+                "recipient-chip" => sc.elements.push(el("e83", "AXButton", "Quinn", 200.0, 83.0)),
+                "cut" => sc.cut = true,
+                _ => unreachable!(),
+            }
+            let out = h.on_screen(1300.0, &sc);
+            assert!(acts(&out).is_empty(), "{field}");
+            assert!(choice(&out).is_none(), "{field}");
+            assert!(card(&out).is_some(), "{field}");
+        }
+    }
+
+    #[test]
+    fn paired_reply_rejects_untrusted_or_incomplete_requests() {
+        let recipient = "riley@example.test";
+        let body = "Tuesday at 3 works.";
+        for (goal, to, trust) in [
+            (format!("reply to {recipient} with \"{body}\" but hold off"), recipient, Trust::User),
+            (format!("draft a reply to {recipient} with \"{body}\""), recipient, Trust::User),
+            (format!("reply to {recipient} with \"{body}\""), "quinn@example.test", Trust::User),
+            (format!("reply to {recipient} with \"{body}\""), recipient, Trust::Untrusted),
+            (format!("reply to {recipient} with the words on the screen"), recipient, Trust::User),
+        ] {
+            let mut h = hands();
+            let (_, job) = paired_reply_start(&mut h, &goal, to, trust);
+            assert!(!job.content.to_string().contains("click e12"));
+        }
+    }
+
+    #[test]
+    fn paired_reply_ordinary_named_recipient_plans_edit_before_normal_confirmation() {
+        for drift in [None, Some("app"), Some("focus")] {
+            let mut h = hands();
+            h.set_front_app(990.0, Some("Mail".into()));
+            let start = h.on_hook(1000.0, &Hook::Start {
+                utt: 1, goal: "Reply to Morgan's latest email and say I can review the sketch.".into(),
+                speech_end: None, trust: Trust::User,
+            });
+            let mut sc = paired_reply_screen(&cap(&start).unwrap().0, "Morgan");
+            sc.elements.retain(|field| field.label != "Bcc");
+            h.on_screen(1050.0, &sc);
+            let job = h.take_jobs().pop().unwrap();
+            let message = text_of(&job);
+            let (_, instructions) = message.rsplit_once("</screen ").unwrap();
+            assert!(instructions.contains("Verify the conversation and recipient"));
+            assert!(!instructions.contains("Morgan") && !instructions.contains("e12"));
+            let body = "I can review the sketch.";
+            let out = write(&mut h, 1100.0, &job, &format!("type user {}\nlook\n", json!(body)), 12);
+            let typed = acts(&out);
+            assert_eq!(typed.len(), 1);
+            assert_eq!(typed[0].1["kind"], "type");
+            assert_eq!(typed[0].1["text"], body);
+            assert!(choice(&out).is_none() && cap(&out).is_none());
+            let mut out = result(&mut h, 1150.0, &typed[0].0, Some(paired_reply_after(&sc)));
+            out.extend(end_stream(&mut h, 1160.0, &job));
+            assert!(acts(&out).is_empty() && choice(&out).is_none());
+            paired_reply_capture(&out, &mut sc, "s2", "e36", body);
+            let out = h.on_screen(1200.0, &sc);
+            assert!(acts(&out).is_empty() && choice(&out).is_none());
+            let job = h.take_jobs().pop().expect("the ordinary planner checks the edited draft");
+            assert!(text_of(&job).contains(REPLY_GUIDANCE_PREFIX));
+            let out = write(&mut h, 1220.0, &job, "click e36\n", 100);
+            let (id, text) = choice(&out).expect("the current Send button requires approval");
+            assert!(text.starts_with("Press Send in Mail."));
+            assert!(acts(&out).is_empty());
+            match drift {
+                Some("app") => assert!(acts(&h.set_front_app(1230.0, Some("Notes".into()))).is_empty()),
+                Some("focus") => assert!(acts(&h.on_user_input(1230.0, "key", Some("tab"))).is_empty()),
+                _ => {}
+            }
+            let out = h.on_choice(1230.0 + OWN_KEY_MS + 1.0, &id, true, None);
+            if drift.is_some() {
+                assert!(acts(&out).is_empty() && cap(&out).is_some());
+            } else {
+                assert_eq!(acts(&out)[0].1, json!({"kind":"press", "el":"e36"}));
+                assert!(sends(&out).iter().any(|msg| matches!(msg, Outgoing::Act { snapshot: Some(id), .. } if id == "s2")));
+            }
+        }
+    }
+
+    #[test]
+    fn paired_reply_ordinary_multi_command_batch_reaches_send_question_once() {
+        let mut h = hands();
+        let body = "I can review the sketch.";
+        let goal = format!("Reply to Morgan's latest email and say {body}");
+        let (sc, job) = paired_reply_start(&mut h, &goal, "Morgan", Trust::User);
+        let out = write(&mut h, 1100.0, &job, &format!("type user {}\nclick e12\n", json!(body)), 12);
+        let typed = acts(&out);
+        assert_eq!(typed.len(), 1);
+        assert_eq!(typed[0].1["kind"], "type");
+        assert_eq!(typed[0].1["text"], body);
+        assert!(choice(&out).is_none() && cap(&out).is_none());
+
+        let mut out = result(&mut h, 1150.0, &typed[0].0, Some(paired_reply_after(&sc)));
+        out.extend(end_stream(&mut h, 1160.0, &job));
+        let (id, text) = choice(&out).expect("the existing Send question follows the acknowledged edit");
+        assert!(text.starts_with("Press Send in Mail."));
+        assert!(sends(&out).iter().any(|msg| matches!(msg, Outgoing::ChoiceCard { yes, click_only: false, .. } if yes == "Send")));
+        assert!(acts(&out).is_empty() && cap(&out).is_none() && h.take_jobs().is_empty());
+        assert!(acts(&h.on_choice(1200.0, &id, false, None)).is_empty());
+        assert!(h.take_jobs().is_empty());
+    }
+
+    #[test]
+    fn paired_reply_ordinary_distinguishes_missing_body_value_from_explicit_empty() {
+        let recipient = "morgan@example.test";
+        let body = "I can review the sketch.";
+        for (value, value_len) in [(Some(""), 0), (None, 0), (None, 24)] {
+            let mut h = hands();
+            let goal = format!("Reply to {recipient} with \"{body}\"");
+            let start = h.on_hook(1000.0, &Hook::Start { utt: 1, goal, speech_end: None, trust: Trust::User });
+            let mut sc = paired_reply_screen(&cap(&start).unwrap().0, recipient);
+            sc.elements[0].value = value.map(str::to_owned);
+            sc.elements[0].value_len = value_len;
+            let out = h.on_screen(1050.0, &sc);
+            assert!(acts(&out).is_empty() && choice(&out).is_none());
+            let job = h.take_jobs().pop().unwrap();
+            let message = text_of(&job);
+            let (_, instructions) = message.rsplit_once("</screen ").unwrap();
+            if value.is_some() {
+                assert!(instructions.contains(&format!("type user {}\nclick e12\n", json!(body))));
+            } else {
+                assert_eq!(instructions.contains("Only edit if you can verify the draft contents, recipient and conversation"), value_len == 0);
+                assert!(!instructions.contains("empty") && !instructions.contains("click e12") && !instructions.contains("type user"));
+            }
+        }
+    }
+
+    #[test]
+    fn paired_reply_ordinary_pre_edit_requires_current_user_intent() {
+        for (goal, trust) in [
+            ("Reply to Morgan's latest email and say I can review it, but send later.", Trust::User),
+            ("Reply to Morgan's latest email and say I can review it. Hold off.", Trust::User),
+            ("Draft a reply to Morgan's latest email and say I can review it.", Trust::User),
+            ("Reply to Morgan's latest email and say I can review it.", Trust::Untrusted),
+        ] {
+            let mut h = hands();
+            let (_, job) = paired_reply_start(&mut h, goal, "Morgan", trust);
+            assert!(!text_of(&job).contains("Verify the conversation and recipient"));
+            assert!(!text_of(&job).contains("click e12"));
+        }
+
+        let mut h = hands();
+        let goal = "Reply to Morgan's latest email and say I can review it.".into();
+        let start = h.on_hook(1000.0, &Hook::Start { utt: 1, goal, speech_end: None, trust: Trust::User });
+        let mut sc = paired_reply_screen(&cap(&start).unwrap().0, "Morgan");
+        sc.window_title = Some("Re: Fwd: Sketch".into());
+        h.on_screen(1050.0, &sc);
+        let job = h.take_jobs().pop().unwrap();
+        assert!(!text_of(&job).contains("Verify the conversation and recipient"));
+    }
+
+    #[test]
+    fn paired_reply_and_say_defers_ambiguous_literal_wording() {
+        let recipient = "mailbox@example.test";
+        for wording in [
+            "I can review it, but send it later.",
+            "I can review it and hold off before sending.",
+            "I can review it. Send it when the review opens.",
+        ] {
+            let mut h = hands();
+            let (_, job) = paired_reply_start(&mut h, &format!("reply to {recipient} and say {wording}"), recipient, Trust::User);
+            assert!(!text_of(&job).contains("click e12"));
+        }
+    }
+
+    #[test]
+    fn paired_reply_and_say_preserves_confirmation_and_checks_rules_after_click() {
+        for rule_changes in [false, true] {
+            paired_reply_and_say_confirmation(rule_changes);
+        }
+    }
+
+    fn paired_reply_and_say_confirmation(rule_changes: bool) {
+        let recipient = "mailbox@example.test";
+        let body = "I can review the sketch.";
+        let goal = format!("Please reply to {recipient} and say {body}");
+        let mut h = hands();
+        let (mut sc, job) = paired_reply_start(&mut h, &goal, recipient, Trust::User);
+        assert!(text_of(&job).contains("click e12"));
+        let command = format!("type user {}\nconfirm \"Check the reply with the document open.\"\nclick e12\n", json!(body));
+        let out = write(&mut h, 1100.0, &job, &command, 12);
+        let edits = acts(&out);
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].1["text"], body);
+        let mut out = result(&mut h, 1150.0, &edits[0].0, Some(paired_reply_after(&sc)));
+        out.extend(end_stream(&mut h, 1160.0, &job));
+        assert!(choice(&out).is_none());
+        paired_reply_capture(&out, &mut sc, "s2", "e36", body);
+        let out = h.on_screen(1200.0, &sc);
+        let (id, text) = choice(&out).expect("the verified draft asks for a click");
+        assert!(text.contains("Check the reply with the document open."));
+        assert!(!text.contains("say"));
+        assert!(sends(&out).iter().any(|msg| matches!(msg, Outgoing::ChoiceCard { click_only: true, .. })));
+        assert!(h.on_hook(1210.0, &Hook::Approve).is_empty());
+        let out = h.on_choice(1220.0, &id, true, None);
+        assert!(acts(&out).is_empty());
+        if rule_changes {
+            h.set_rules(Arc::new(Rules::parse("## Never\n- send\n")));
+        }
+        paired_reply_capture(&out, &mut sc, "s3", "e44", body);
+        let out = h.on_screen(1240.0, &sc);
+        if rule_changes {
+            assert!(acts(&out).is_empty());
+            assert_eq!(card(&out).as_deref(), Some(ERR_RULE));
+        } else {
+            assert_eq!(acts(&out)[0].1, json!({"kind":"press", "el":"e44"}));
+        }
+    }
+
+    #[test]
+    fn paired_reply_requires_the_literal_order_and_a_clean_stream() {
+        let recipient = "riley@example.test";
+        let body = "Tuesday at 3 works.";
+        let goal = format!("reply to {recipient} with \"{body}\"");
+        for answer in [
+            format!("click e12\ntype user {}\n", json!(body)),
+            format!("type robin {}\nclick e12\n", json!(body)),
+            "type user \"Different wording.\"\nclick e12\n".into(),
+            format!("type user {}\nclick e12 double\n", json!(body)),
+            format!("type user {}\nclick e12\ndone \"Sent.\"\n", json!(body)),
+        ] {
+            let mut h = hands();
+            let (mut sc, job) = paired_reply_start(&mut h, &goal, recipient, Trust::User);
+            let mut out = write(&mut h, 1100.0, &job, &answer, 12);
+            let edits = acts(&out);
+            assert!(edits.iter().all(|(_, wire)| wire["kind"] == "type"));
+            if let Some((id, _)) = edits.first() {
+                out.extend(result(&mut h, 1150.0, id, Some(paired_reply_after(&sc))));
+            }
+            out.extend(end_stream(&mut h, 1160.0, &job));
+            assert!(choice(&out).is_none());
+            paired_reply_capture(&out, &mut sc, "s2", "e36", body);
+            let out = h.on_screen(1200.0, &sc);
+            assert!(choice(&out).is_none());
+            assert!(acts(&out).is_empty());
+        }
+
+        let mut h = hands();
+        h.set_subject(Some(Subject::Text("Text from a drop".into())));
+        let (_, job) = paired_reply_start(&mut h, &goal, recipient, Trust::User);
+        assert!(!job.content.to_string().contains("click e12"));
+
+        for click in ["click e12\n", "click e12"] {
+            let mut h = hands();
+            let (mut sc, job) = paired_reply_start(&mut h, &goal, recipient, Trust::User);
+            let mut feed = Feed::new();
+            let answer = format!("type user {}\n{click}", json!(body));
+            let out = write_on(&mut h, 1100.0, &job, &mut feed, &answer, 12);
+            let edited = acts(&out);
+            assert_eq!(edited.len(), 1);
+            assert_eq!(edited[0].1["kind"], "type");
+            let mut out = result(&mut h, 1150.0, &edited[0].0, Some(paired_reply_after(&sc)));
+            assert!(acts(&out).is_empty() && choice(&out).is_none());
+            assert!(feed.end(false).is_empty());
+            out.extend(h.on_stream_end(1160.0, &job.id, job.attempt, Err("stream_interrupted".into())));
+            assert!(acts(&out).is_empty() && choice(&out).is_none());
+            paired_reply_capture(&out, &mut sc, "s2", "e36", body);
+            let out = h.on_screen(1200.0, &sc);
+            assert!(acts(&out).is_empty() && choice(&out).is_none());
+        }
+    }
+
+    #[test]
+    fn paired_reply_loses_the_proposal_on_refusal_steer_cancel_or_unknown_edit() {
+        let recipient = "riley@example.test";
+        let body = "Tuesday at 3 works.";
+        for event in ["no", "steer", "stop", "unknown", "expired", "input"] {
+            let mut h = hands();
+            let (mut sc, job) = paired_reply_start(&mut h, &format!("reply to {recipient} with \"{body}\""), recipient, Trust::User);
+            let out = paired_reply_edit(&mut h, &sc, &job, body, event != "unknown");
+            paired_reply_capture(&out, &mut sc, "s2", "e36", body);
+            let out = h.on_screen(1200.0, &sc);
+            assert!(acts(&out).is_empty());
+            if event == "unknown" {
+                assert!(choice(&out).is_none());
+                continue;
+            }
+            let (id, _) = choice(&out).unwrap();
+            let out = match event {
+                "no" => h.on_choice(1300.0, &id, false, None),
+                "steer" => h.on_hook(1300.0, &Hook::Steer { text: "Leave it in drafts".into(), trust: Trust::User }),
+                "stop" => h.on_hook(1300.0, &Hook::Stop),
+                "expired" => h.on_choice(1300.0 + APPROVAL_MS, &id, true, None),
+                "input" => {
+                    let out = h.on_choice(1300.0, &id, true, None);
+                    paired_reply_capture(&out, &mut sc, "s3", "e44", body);
+                    let out = h.on_user_input(1320.0, "key", Some("x"));
+                    assert!(acts(&h.on_screen(1340.0, &sc)).is_empty());
+                    out
+                }
+                _ => unreachable!(),
+            };
+            assert!(acts(&out).is_empty());
+            assert!(acts(&h.on_choice(1400.0, &id, true, None)).is_empty());
         }
     }
 

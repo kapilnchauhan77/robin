@@ -1,0 +1,24 @@
+# made by 100x verify mutate
+# command: rtk bypass bash verify/lines-paired-reply.sh paired_reply_one_turn_then_one_exact_send
+# defect: crates/robind/src/hands/lines/reply_pair.rs:280 edit: Discard the pair even though the only edit succeeded
+# exit: 101
+# digest: 5c4f1512c1844f16
+FAIL  lines-paired-reply-turn. a planted defect made the check fail at crates/robind/src/hands/lines/reply_pair.rs:280: edit: Discard the pair even though the only edit succeeded (exit 101)
+running 1 test
+hands::lines::tests::paired_reply_one_turn_then_one_exact_send --- FAILED
+
+failures:
+
+---- hands::lines::tests::paired_reply_one_turn_then_one_exact_send stdout ----
+
+thread 'hands::lines::tests::paired_reply_one_turn_then_one_exact_send' (156207847) panicked at crates/robind/src/hands/lines.rs:2760:13:
+assertion failed: h.take_jobs().is_empty()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hands::lines::tests::paired_reply_one_turn_then_one_exact_send
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1766 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p robind --lib`

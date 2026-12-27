@@ -1,0 +1,26 @@
+[
+  {
+    "file": "crates/robind/src/hands/lines/reply_pair.rs",
+    "find": "Some(\"Verify the conversation and recipient against the user's request. Enter the intended wording with the correct source, then take a fresh look before proposing Send.\\n\".into())",
+    "replace": "None",
+    "why": "Drop the ordinary pre-edit instruction for a valid named-recipient reply"
+  },
+  {
+    "file": "crates/robind/src/hands/lines/reply_pair.rs",
+    "find": "Some(\"Only edit if you can verify the draft contents, recipient and conversation against the user's request and the draft still needs the edit.\\n\".into())",
+    "replace": "None",
+    "why": "Lose conditional advice when Mail omits the body value"
+  },
+  {
+    "file": "crates/robind/src/hands/lines/reply_pair.rs",
+    "find": "if full_value(body)? != body_text {",
+    "replace": "if full_value(body).unwrap_or_default() != body_text {",
+    "why": "Treat an unavailable body value as a verified empty draft"
+  },
+  {
+    "file": "crates/robind/src/hands/lines/reply_pair.rs",
+    "find": "request(t).is_some_and(|(recipient, _)| ComposerLook::read(t, sc, recipient, \"\").is_some())",
+    "replace": "t.run.as_ref().is_some_and(|run| run.wrote && sc.window_title.as_deref().is_some_and(reply_subject) && t.steps.iter().rev().take(run.ran as usize).any(|step| step.body_edit.is_some())) || request(t).is_some_and(|(recipient, _)| ComposerLook::read(t, sc, recipient, \"\").is_some())",
+    "why": "Drop the existing Send question after an acknowledged ordinary body edit"
+  }
+]

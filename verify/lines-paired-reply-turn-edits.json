@@ -1,0 +1,14 @@
+[
+  {
+    "file": "crates/robind/src/hands/lines/reply_pair.rs",
+    "find": "if run.stream == Stream::Closed {",
+    "replace": "if run.stream == Stream::Closed && run.ran == 0 {",
+    "why": "Discard the pair even though the only edit succeeded"
+  },
+  {
+    "file": "crates/robind/src/hands/lines/reply_pair.rs",
+    "find": "let text = (!approved).then(|| {",
+    "replace": "let text = approved.then(|| {",
+    "why": "Dispatch on the first fresh look before approval"
+  }
+]

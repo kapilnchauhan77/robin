@@ -56,12 +56,11 @@ const TELLS: &[&str] = &[
 /// `rest` (normalised, after the wake word) tells about Robin: a past-tense verb followed by more words, and not one
 /// of the exact misheard commands ("started a diagram", "stopped drawing").
 pub fn is_room_talk(rest: &str) -> bool {
-    let mut w = rest.split_whitespace();
-    let (Some(first), Some(_)) = (w.next(), w.next()) else { return false };
-    if crate::diagram::trigger::parse(rest).is_some() {
-        return false;
-    }
-    TELLS.contains(&first) || DESCRIBES.contains(&first)
+    let mut words = rest.split_whitespace();
+    let Some(first) = words.next() else { return false };
+    (TELLS.contains(&first) || DESCRIBES.contains(&first))
+        && words.next().is_some()
+        && crate::diagram::trigger::parse(rest).is_none()
 }
 
 /// Present-tense words that describe Robin ("Robin keeps mishearing me", "Robin can't hear me").
@@ -81,6 +80,25 @@ pub fn split_wake(text: &str) -> Option<(String, String)> {
 /// The utterance names Robin where a wake word would be, but tells about it ("Robin said the API is slow").
 pub fn tells_about_robin(text: &str) -> bool {
     split_any(text).is_some_and(|(_, rest, wake)| tells(&rest, wake))
+}
+
+pub(crate) enum Wake {
+    None,
+    Addressed(String),
+    Tells,
+    AboutPerson,
+}
+
+/// Classify the wake sentence once. A stronger room-talk match also rules out a trailing wake.
+pub(crate) fn classify_wake(text: &str, drawing: bool) -> Wake {
+    let Some((_, rest, wake)) = split_any(text) else { return Wake::None };
+    if tells(&rest, wake) {
+        Wake::Tells
+    } else if drawing && about_person_at_wake(&rest, wake) {
+        Wake::AboutPerson
+    } else {
+        Wake::Addressed(rest)
+    }
 }
 
 /// Words that also open a question to Robin ("Robin, did I miss anything?", "Robin, was that the right file?").
@@ -127,6 +145,9 @@ fn tells(rest: &str, wake: &str) -> bool {
 fn split_any(text: &str) -> Option<(String, String, &str)> {
     // The wake word must sit inside the first sentence: "Okay. Robin said ..." is not "okay Robin".
     let first = text.split(['.', '?', '!']).next().unwrap_or("");
+    if first.len() == text.len() {
+        return strip_wake_raw(text).map(|rest| (String::new(), rest, text));
+    }
     Some(if strip_wake_raw(first).is_some() {
         (String::new(), strip_wake_raw(text)?, text)
     } else {
@@ -151,8 +172,12 @@ fn split_any(text: &str) -> Option<(String, String, &str)> {
 /// reads it", "Robin owns the queue"). With a comma after the name, or a "?", it is said to Robin.
 pub fn about_person(text: &str) -> bool {
     let Some((_, rest, wake)) = split_any(text) else { return false };
+    about_person_at_wake(&rest, wake)
+}
+
+fn about_person_at_wake(rest: &str, wake: &str) -> bool {
     let end = wake.find(['.', '?', '!']).unwrap_or(wake.len());
-    if wake_with_comma(&wake[..end]) || wake[end..].starts_with('?') || crate::diagram::trigger::parse(&rest).is_some() {
+    if wake_with_comma(&wake[..end]) || wake[end..].starts_with('?') || crate::diagram::trigger::parse(rest).is_some() {
         return false;
     }
     let mut w = rest.split_whitespace();

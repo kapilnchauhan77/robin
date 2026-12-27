@@ -1,0 +1,26 @@
+[
+  {
+    "file": "crates/robind/src/attention.rs",
+    "find": "    if first.len() == text.len() {\n        return strip_wake_raw(text).map(|rest| (String::new(), rest, text));",
+    "replace": "    if first.len() <= text.len() {\n        return strip_wake_raw(first).map(|rest| (String::new(), rest, text));",
+    "why": "Discard the rest of the utterance after a wake in the first sentence."
+  },
+  {
+    "file": "crates/robind/src/attention.rs",
+    "find": "        && crate::diagram::trigger::parse(rest).is_none()",
+    "replace": "",
+    "why": "Classify an exact misheard diagram stop as room talk."
+  },
+  {
+    "file": "crates/robind/src/engine.rs",
+    "find": "            if self.drawing && addressed && !u.acted {",
+    "replace": "            if addressed && !u.acted {",
+    "why": "Let a stale board label intercept a screen question after drawing stops."
+  },
+  {
+    "file": "crates/robind/src/engine.rs",
+    "find": "            if plain {\n                let goal = crate::hands::raw_goal(&t.text, cmd);",
+    "replace": "            if plain || cmd.starts_with(\"start \") {\n                let goal = crate::hands::raw_goal(&t.text, cmd);",
+    "why": "Allow the handoff router to take a request that resolves to an installed app."
+  }
+]

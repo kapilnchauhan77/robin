@@ -189,7 +189,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         daemon.start(spawn: !flags.noDaemon)
 
         earsWatch.changed = { [weak self] in self?.model.ears($0) }
-        ears = Ears(daemon: daemon, audioFile: flags.audioFile, waitForVoiceSettings: !flags.testRun)
+        ears = Ears(daemon: daemon, audioFile: flags.audioFile, waitForVoiceSettings: !flags.testRun,
+                    refinementBackend: flags.testRun ? nil : .installedApple)
+        ears.onRefinementStatus = { [weak self] status in
+            MainActor.assumeIsolated { self?.model.voiceRefinementStatus = status }
+        }
         bar.onTalkKey = { [weak ears = self.ears] event in ears?.talkKey(event) }
         ears.onStatus = { [weak self] s in
             DispatchQueue.main.async {
@@ -314,10 +318,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         model.valuesChanged = { [weak self] in self?.applySettings() }
         model.headlineChanged = { [weak self] h in self?.statusLine.title = h.title }
         model.visibleChanged = { [weak self] on in
+            guard let self else { return }
+            ears?.configureRefinement(model.voiceAccuracy, checkAvailability: on)
             if on {
-                self?.levels.use("settings") { v in self?.model.hearing(v) }
+                levels.use("settings") { [weak self] v in self?.model.hearing(v) }
             } else {
-                self?.levels.use("settings", nil)
+                levels.use("settings", nil)
             }
         }
         model.tryBar = { [weak self] words in self?.barUI.prefill(words) }
@@ -337,6 +343,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         applySettingsKeys()
         voice.chosen = if case .text(let id) = model.value(.voice) { id } else { nil }
         if model.followVoiceLanguage() { ears.voiceSettingsReceived() }
+        ears.configureRefinement(model.voiceAccuracy, checkAvailability: model.visible)
         model.refreshVoices()
         // Not in the test modes, where the screen is not real.
         if model.isOn(.notificationSummaries) && flags.audioFile == nil && flags.screenImage == nil { notifications.start() } else { notifications.stop() }

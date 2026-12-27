@@ -14,6 +14,11 @@ struct AppTests {
 
     @MainActor static func main() async {
         #if ROBIN_COMPATIBILITY_TESTS
+        if CommandLine.arguments.contains("--speech-refinement") {
+            if #available(macOS 26, *) { await speechRefinement() }
+            else { check(false, "speech refinement fixture requires macOS 26") }
+            exit(failed == 0 ? 0 : 1)
+        }
         if CommandLine.arguments.contains("--held-only") {
             await heldKeyTests()
             exit(failed == 0 ? 0 : 1)
@@ -175,6 +180,12 @@ struct AppTests {
             lock.withLock { got.compactMap { $0["type"] as? String == "typed" ? $0["id"] as? String : nil } }
         }
         var transcripts: [[String: Any]] { lock.withLock { got.filter { $0["type"] as? String == "transcript" } } }
+        var refinementFrames: [[String: Any]] {
+            lock.withLock {
+                got.filter { ($0["type"] as? String == "transcript" && $0["final"] as? Bool == true) ||
+                    $0["type"] as? String == "transcript_better" }
+            }
+        }
         var speechFrames: [[String: Any]] {
             lock.withLock { got.filter { ["transcript", "held_transcript", "voice"].contains($0["type"] as? String ?? "") } }
         }
@@ -223,6 +234,304 @@ struct AppTests {
             }
         }
     }
+
+    #if ROBIN_COMPATIBILITY_TESTS
+    @available(macOS 26, *)
+    @MainActor static func speechRefinement() async {
+        await speechRefinementAssets()
+        let wire = await Wire()
+        let language = VoiceLanguageController(tongues: Tongues(), models: NoSpeechModels(), systemLanguage: "en")
+        guard let files = RobinFiles.test() else { check(false, "isolated settings path"); return }
+        let settings = SettingsModel(files: files, language: language)
+        let fixture = URL(fileURLWithPath: "native/macos/Robin/Tests/settings_state.json")
+        guard let encoded = try? Data(contentsOf: fixture),
+              var state = (try? JSONSerialization.jsonObject(with: encoded)) as? [String: Any],
+              var values = state["settings"] as? [String: Any] else {
+            check(false, "settings fixture is readable")
+            return
+        }
+        let initial = Data(#"{"future_option":true}"#.utf8)
+        do { try initial.write(to: files.settings) }
+        catch { check(false, "settings fixture writes to the temporary home"); return }
+        settings.connected()
+        state["type"] = "settings_state"
+        settings.voiceRefinementStatus = .ready("en-IN")
+        settings.receive(state)
+        check(settings.voiceAccuracy == nil && !settings.canSelectVoiceAccuracy(true), "older helper cannot enable refinement")
+        values["voice_accuracy"] = ["value": "apple", "source": "default"]
+        state["settings"] = values
+        settings.receive(state)
+        check(settings.voiceAccuracy == .apple && settings.canSelectVoiceAccuracy(true), "compatible settings allow explicit selection")
+        values["voice_accuracy"] = ["value": "BEST", "source": "file"]
+        state["settings"] = values
+        settings.receive(state)
+        check(settings.voiceAccuracy == nil && !settings.canSelectVoiceAccuracy(true), "unknown choice cannot enable refinement")
+        values["voice_accuracy"] = ["value": "apple", "source": "default"]
+        state["settings"] = values
+        settings.receive(state)
+        settings.voiceRefinementStatus = .missing("en-IN")
+        check(!settings.canSelectVoiceAccuracy(true), "missing exact locale cannot enable refinement")
+        settings.selectVoiceAccuracy(true)
+        check((try? Data(contentsOf: files.settings)) == initial, "reading settings or a refused selection writes nothing")
+        settings.voiceRefinementStatus = .ready("en-IN")
+        settings.set(.voiceAccuracy, .text("best"), bySpeech: true)
+        check(settings.text(.voiceAccuracy) == "apple", "a spoken settings message cannot opt in")
+        settings.send = { [weak settings] request in
+            guard request["type"] as? String == "settings_reload",
+                  let disk = try? SettingsFile.read(files.settings),
+                  let selected = disk.json["voice_accuracy"] as? String else { return }
+            var response = state
+            var reported = values
+            reported["voice_accuracy"] = ["value": selected, "source": "file"]
+            response["settings"] = reported
+            response["settings_file"] = ["state": "ok", "in_use": "file", "rev": disk.rev]
+            response["reply_to"] = request["id"]
+            settings?.receive(response)
+        }
+        @MainActor func checkSaveConfirmation(_ choice: String, after select: () -> Void) async {
+            select()
+            guard case .saving = settings.notes[.voiceAccuracy] else {
+                check(false, "\(choice) save did not start")
+                return
+            }
+            let (notes, continuation) = AsyncStream<Note>.makeStream()
+            // The model reports Saved only after the reload reply confirms the written revision.
+            settings.valuesChanged = { [weak settings] in
+                guard let note = settings?.notes[.voiceAccuracy] else { return }
+                if case .saving = note { return }
+                continuation.yield(note)
+            }
+            let timeout = Task {
+                try? await Task.sleep(for: .seconds(5))
+                continuation.finish()
+            }
+            defer {
+                timeout.cancel()
+                settings.valuesChanged = {}
+            }
+            var acknowledgments = notes.makeAsyncIterator()
+            let note = await acknowledgments.next()
+            check(note == .saved, note == nil ? "\(choice) save confirmation timed out after 5 seconds" : "helper confirms \(choice) save")
+        }
+        await checkSaveConfirmation("best") {
+            settings.selectVoiceAccuracy(true)
+            check(settings.voiceAccuracy == .apple, "selection waits for the helper to confirm the file")
+        }
+        let saved = try? SettingsFile.read(files.settings)
+        check(settings.voiceAccuracy == .best && saved?.json["voice_accuracy"] as? String == "best" &&
+              saved?.json["future_option"] as? Bool == true, "selection saves and applies while preserving unknown settings")
+        await checkSaveConfirmation("apple") {
+            settings.selectVoiceAccuracy(false)
+            check(settings.voiceAccuracy == .apple, "turning the switch off stops refinement before the save replies")
+        }
+        let disabled = try? SettingsFile.read(files.settings)
+        check(disabled?.json["voice_accuracy"] as? String == "apple", "off is saved")
+        check(disabled?.json["future_option"] as? Bool == true, "turning the switch off preserves unknown settings")
+
+        let original = "Robin write to Parvati the meeting starts now"
+        let candidate = "Robin write to Parvati the meeting starts tomorrow"
+        let words: [Ears.Part] = [(original, 0.01, 0.36)]
+        let probe = RefinementProbe()
+        wire.daemon.onTranscriptSent = { if $0 == candidate { probe.sentCorrectionAsPrimary() } }
+        let fixtureRecognition: @Sendable (String, RefinementAudio) async throws -> String? = { locale, audio in
+            probe.started()
+            guard locale == "en-IN", audio.duration > 0.3, audio.duration < 0.7 else { return nil }
+            var audibleFrames: AVAudioFrameCount = 0
+            try audio.feed { buffer in
+                if buffer.int16ChannelData?[0][0] == 900 { audibleFrames += buffer.frameLength }
+            }
+            return audibleFrames > 4_800 ? candidate : nil
+        }
+
+        for mode in ["missing", "other region", "non-English", "off", "available", "resumed", "reply", "room talk", "short",
+                     "legacy", "expired", "disabled", "disconnected", "failure", "echo"] {
+            let gate = RefinementGate()
+            let preparations = probe.preparations
+            let blocked = ["disabled", "disconnected", "failure"].contains(mode)
+            let backend = SpeechRefinementBackend(available: { mode != "missing" && $0 == "en-IN" }, prepare: { locale in
+                probe.prepared()
+                return .init { audio in
+                    if blocked {
+                        probe.started()
+                        await gate.wait()
+                        if mode == "failure" { throw SpeechRefinementBackend.Failure.audio }
+                        return candidate
+                    }
+                    return try await fixtureRecognition(locale, audio)
+                }
+            })
+            let ears = Ears(daemon: wire.daemon, audioFile: nil, usesLegacy: mode == "legacy",
+                            refinementBackend: backend, refinementNames: ["Parvati"])
+            let locale = mode == "other region" ? "en-GB" : mode == "non-English" ? "fr-FR" : "en-IN"
+            let id = ears.installHeldAnalyzerFixture(locale: locale, finalize: { _ in true })
+            ears.configureRefinement(mode == "off" ? .apple : .best, checkAvailability: true)
+            for _ in 0..<40 where ears.refinementStatus == .checking {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            if mode == "legacy" {
+                check(ears.refinementStatus == .unsupported && probe.preparations == preparations,
+                      "legacy voice cannot prepare refinement")
+                continue
+            }
+            let from = wire.refinementFrames.count
+            let text: String
+            switch mode {
+            case "reply", "room talk": text = "Write to Parvati the meeting starts now"
+            case "short": text = "Robin say hello"
+            default: text = original
+            }
+            let attemptsBefore = probe.count
+            if mode == "reply" {
+                wire.send(["type": "task_state", "id": "fixture", "phase": "working"])
+                for _ in 0..<30 where wire.daemon.refinementContext?.activeTask != true {
+                    try? await Task.sleep(for: .milliseconds(5))
+                }
+            }
+            if mode == "echo" { wire.daemon.setSpeaking(true) }
+            let start = nowMs() - 550
+            for i in 1...4 {
+                let arrival = start + Double(i * 100)
+                hear(ears, 0.2, at: arrival)
+                ears.yield(piece(900), arrivalMs: arrival)
+            }
+            ears.handle(text, final: false, parts: [(text, 0.01, 0.36)], from: locale, recognizerID: id)
+            hear(ears, 0, at: start + 500)
+            ears.yield(piece(0), arrivalMs: start + 500)
+            try? await Task.sleep(for: .milliseconds(35))
+            check(wire.refinementFrames.count == from, "\(mode) correction does not overtake its final")
+            if ["off", "missing", "other region", "non-English"].contains(mode) {
+                check(probe.preparations == preparations, "\(mode) prepares no model")
+            }
+            if blocked || ["available", "resumed", "reply", "expired"].contains(mode) {
+                check(probe.count == attemptsBefore + 1, "\(mode) starts during the pause")
+            } else {
+                check(probe.count == attemptsBefore, "\(mode) starts no optional recognition")
+            }
+            if mode == "resumed" {
+                let arrival = nowMs()
+                hear(ears, 0.2, at: arrival)
+                ears.yield(piece(900), arrivalMs: arrival)
+            }
+            let wait = mode == "expired" ? 690 : mode == "resumed" ? 620 : 465
+            try? await Task.sleep(for: .milliseconds(wait))
+            for i in 1...2 {
+                let arrival = mode == "resumed" ? nowMs() - Double(2 - i) * 100 : start + Double(500 + i * 100)
+                hear(ears, 0, at: arrival)
+                ears.yield(piece(0), arrivalMs: arrival)
+            }
+            ears.handle(text, final: true, parts: text == original ? words : [(text, 0.01, 0.36)],
+                        from: locale, recognizerID: id)
+            switch mode {
+            case "disabled":
+                ears.configureRefinement(.apple, checkAvailability: true)
+                await gate.release()
+            case "disconnected":
+                for _ in 0..<30 where wire.refinementFrames.count == from { try? await Task.sleep(for: .milliseconds(5)) }
+                await wire.restart()
+                ears.daemonConnectionChanged()
+                await gate.release()
+            case "failure":
+                await gate.release()
+            default: break
+            }
+            let expected = ["available", "reply", "disabled", "failure"].contains(mode) ? 2 : 1
+            for _ in 0..<30 where wire.refinementFrames.count < from + expected {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            let frames = Array(wire.refinementFrames.dropFirst(from))
+            check(frames.count == expected && frames.first?["text"] as? String == text,
+                  "\(mode) keeps primary text and sends the expected number of frames")
+            if frames.count == 2 {
+                let primary = frames[0], better = frames[1]
+                let replacement = mode == "disabled" || mode == "failure" ? "" : candidate
+                check(primary["refining"] as? String == "en-IN" && primary["lang"] == nil &&
+                      better["type"] as? String == "transcript_better" && better["lang"] as? String == "en-IN" &&
+                      better["utterance"] as? Int == primary["utterance"] as? Int &&
+                      better["t_heard"] as? Double == primary["t_heard"] as? Double &&
+                      better["text"] as? String == replacement, "\(mode) binds correction or release to the final and exact locale")
+            } else if mode == "disconnected" {
+                check(frames.first?["refining"] as? String == "en-IN", "old connection advertised before it closed")
+            } else {
+                check(frames.first?["refining"] == nil, "\(mode) does not advertise refinement")
+            }
+            if mode == "reply" {
+                wire.send(["type": "task_state", "id": "fixture", "phase": "done"])
+                for _ in 0..<30 where wire.daemon.refinementContext?.activeTask == true {
+                    try? await Task.sleep(for: .milliseconds(5))
+                }
+            }
+            if mode == "echo" { wire.daemon.setSpeaking(false) }
+        }
+        check(probe.primaryCorrections == 0, "correction never reaches the ordinary transcript callback")
+        check(SpeechRefinementText.accept("Robin write the meeting starts tomorrow", original: original,
+                                          names: ["Parvati"]) == nil, "keeps a name heard by the first pass")
+        check(SpeechRefinementText.accept("Don't send it.", original: original, names: ["Parvati"]) == "Don't send it.",
+              "a short refusal can correct the first pass")
+        check(SpeechRefinementText.accept("Robin yes please", original: "Robin please send the draft", names: []) == nil,
+              "standalone affirmatives cannot become corrections")
+        check(SpeechRefinementText.accept("send send send send", original: original, names: []) == nil,
+              "rejects repetitive output")
+    }
+
+    @available(macOS 26, *)
+    @MainActor private static func speechRefinementAssets() async {
+        for status in [AssetInventory.Status.supported, .installed] {
+            let local = await SpeechRefinementBackend.assetsReady(status: status) { false }
+            check(local, "\(status) with no download request permits the local model")
+            let pending = await SpeechRefinementBackend.assetsReady(status: status) { true }
+            check(!pending, "\(status) with a download request cannot use the model")
+        }
+        let probe = RefinementProbe()
+        for status in [AssetInventory.Status.unsupported, .downloading] {
+            let ready = await SpeechRefinementBackend.assetsReady(status: status) {
+                probe.started()
+                return false
+            }
+            check(!ready, "\(status) refuses the model even without a download request")
+        }
+        check(probe.count == 0, "unavailable models skip the download check")
+        let failed = await SpeechRefinementBackend.assetsReady(status: .supported) {
+            throw SpeechRefinementBackend.Failure.assets
+        }
+        check(!failed, "a failed download check cannot use the model")
+        let cancelled = await Task {
+            await SpeechRefinementBackend.assetsReady(status: .supported) {
+                withUnsafeCurrentTask { $0?.cancel() }
+                return false
+            }
+        }.value
+        check(!cancelled, "cancellation during the download check discards its result")
+    }
+
+    private final class RefinementProbe: @unchecked Sendable {
+        private let lock = NSLock()
+        private var attempts = 0
+        private var preparedModels = 0
+        private var corrections = 0
+        var count: Int { lock.withLock { attempts } }
+        var primaryCorrections: Int { lock.withLock { corrections } }
+        var preparations: Int { lock.withLock { preparedModels } }
+        func prepared() { lock.withLock { preparedModels += 1 } }
+        func started() { lock.withLock { attempts += 1 } }
+        func sentCorrectionAsPrimary() { lock.withLock { corrections += 1 } }
+    }
+
+    private actor RefinementGate {
+        private var released = false
+        private var waiter: CheckedContinuation<Void, Never>?
+
+        func wait() async {
+            guard !released else { return }
+            await withCheckedContinuation { waiter = $0 }
+        }
+
+        func release() {
+            released = true
+            waiter?.resume()
+            waiter = nil
+        }
+    }
+    #endif
 
     /// 100 ms of audio as the recogniser takes it, every sample `value`.
     private static func piece(_ value: Int16) -> AVAudioPCMBuffer {

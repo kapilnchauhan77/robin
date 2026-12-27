@@ -33,6 +33,7 @@ final class Daemon: @unchecked Sendable {
     private var connection = 0
     private var speechBoundary = 0
     private var heldBoundary = 0
+    private var refinementBoundary = 0
     private var quitting = false
     private var process: Process?
     private let writeLock = NSLock()          // held while writing to a socket, so close never races a write
@@ -53,6 +54,7 @@ final class Daemon: @unchecked Sendable {
     private var restarting = false            // the next exit is one we asked for (used on supervise)
     private var stopped: [HelperRestart] = [] // their robind is stopped, the next is not started yet (used on supervise)
     private var started: [HelperRestart] = [] // the next connection is to the new robind (guarded by lock)
+    private var activeHandsTask = false      // connection-scoped, guarded by lock
     private var speakingUntil = 0.0           // ms: Robin's voice is playing, or stopped less than 1500 ms ago (guarded by lock)
     private let supervise = DispatchQueue(label: "robin.daemon.supervise")
     /// robind writes its pid here once it holds the lock.
@@ -235,7 +237,7 @@ final class Daemon: @unchecked Sendable {
             let s = connectOnce()
             if s < 0 { Thread.sleep(forTimeInterval: backoff); backoff = min(backoff * 2, 2.0); continue }
             backoff = 0.1
-            lock.lock(); fd = s; connection += 1; let back = started; started = []; lock.unlock()
+            lock.lock(); fd = s; connection += 1; activeHandsTask = false; let back = started; started = []; lock.unlock()
             log("connected")
             send(["type": "hello", "version": appVersion(), "pid": Int(getpid())])
             DispatchQueue.main.async { self.onConnect?() }
@@ -274,6 +276,11 @@ final class Daemon: @unchecked Sendable {
                 if let kind = obj["type"] as? String, kind == "choice_card" || kind == "dismiss_choice" {
                     lock.withLock { speechBoundary += 1 }
                 }
+                if obj["type"] as? String == "task_state", let task = TaskState(obj) {
+                    lock.withLock {
+                        activeHandsTask = task.phase == .working || task.phase == .pausedShort || task.phase == .paused
+                    }
+                }
                 if obj["type"] as? String == "action" { lock.withLock { actedAt = nowMs() } }
                 if Daemon.answers(obj) { lock.withLock { answeredAt = nowMs(); unansweredAt = nil } }
                 let box = MessageBox(obj)
@@ -305,16 +312,18 @@ final class Daemon: @unchecked Sendable {
     /// than the audio, and here it would cut off a quick answer.
     var voiceInRoom: Bool { lock.lock(); defer { lock.unlock() }; return nowMs() < speakingUntil - 1000 }
 
-    struct SpeechContext: Equatable {
+    struct SpeechContext: Equatable, Sendable {
         let connection: Int
         let boundary: Int
         var heldBoundary: Int? = nil
+        var refinementBoundary: Int? = nil
     }
 
     // Called with the lock held, both at enqueue and just before writing.
     private func matches(_ speech: SpeechContext) -> Bool {
         speech.connection == connection && speech.boundary == speechBoundary &&
-            (speech.heldBoundary == nil || speech.heldBoundary == heldBoundary)
+            (speech.heldBoundary == nil || speech.heldBoundary == heldBoundary) &&
+            (speech.refinementBoundary == nil || speech.refinementBoundary == refinementBoundary)
     }
 
     static let heldFinalWindowMs = 3000.0
@@ -332,6 +341,16 @@ final class Daemon: @unchecked Sendable {
         lock.withLock { fd >= 0 ? SpeechContext(connection: connection, boundary: speechBoundary) : nil }
     }
 
+    var refinementContext: (context: SpeechContext, activeTask: Bool)? {
+        lock.withLock {
+            guard fd >= 0, nowMs() >= speakingUntil else { return nil }
+            return (SpeechContext(connection: connection, boundary: speechBoundary, refinementBoundary: refinementBoundary),
+                    activeHandsTask)
+        }
+    }
+
+    func cancelRefinement() { lock.withLock { refinementBoundary += 1 } }
+
     var currentConnection: Int? { lock.withLock { fd >= 0 ? connection : nil } }
 
     var connected: Bool { lock.withLock { fd >= 0 } }
@@ -346,28 +365,38 @@ final class Daemon: @unchecked Sendable {
     /// user has to say it again.
     func takeLostCommand() -> Bool { lock.withLock { defer { commandLost = false }; return commandLost } }
 
+    enum SendResult: Equatable { case dropped, queued, refining }
+
     /// Thread-safe and never blocks the caller: encodes here, writes on a private serial queue.
     /// Dropped (and counted) when the socket is down or the backlog is large.
-    func send(_ message: [String: Any], connection expected: Int? = nil, speech: SpeechContext? = nil) {
+    @discardableResult
+    func send(_ message: [String: Any], connection expected: Int? = nil, speech: SpeechContext? = nil,
+              correctionDeadline: Double? = nil) -> SendResult {
         let type = message["type"] as? String
         let held = type == "held_transcript"
+        if type == "transcript_better" {
+            guard let expected, let correctionDeadline, expected == currentConnection,
+                  nowMs() < correctionDeadline else { return .dropped }
+            if message["text"] as? String != "" {
+                guard let speech, speech == refinementContext?.context else { return .dropped }
+            }
+        }
         let heldUntil: Double?
         if held {
             guard let speech, speech.heldBoundary != nil, speech == heldSpeechContext,
                   message["final"] as? Bool == true, (message["utterance"] as? Int ?? 0) > 0,
                   let end = message["t_speech_end"] as? Double, let heard = message["t_heard"] as? Double,
-                  end.isFinite, end <= heard, heard <= nowMs(), nowMs() <= end + Self.heldFinalWindowMs else { return }
+                  end.isFinite, end <= heard, heard <= nowMs(), nowMs() <= end + Self.heldFinalWindowMs else { return .dropped }
             heldUntil = end + Self.heldFinalWindowMs
         } else {
             heldUntil = nil
-            if let expected, expected != currentConnection { return }
-            if let speech, speech != speechContext { return }
+            if let expected, expected != currentConnection { return .dropped }
+            if type != "transcript_better", let speech, speech != speechContext { return .dropped }
         }
-        if type == "choice" || type == "front_app" || type == "bar" ||
-            (type == "task" && message["do"] as? String == "stop") ||
-            (type == "user_input" && message["kind"] as? String == "esc") {
-            cancelHeldSpeech()
-        }
+        let interrupted = type == "choice" || (type == "task" && message["do"] as? String == "stop") ||
+            (type == "user_input" && message["kind"] as? String == "esc")
+        if interrupted || type == "front_app" || type == "bar" { cancelHeldSpeech() }
+        if interrupted { cancelRefinement() }
 
         var obj = message
         let text = obj["text"] as? String
@@ -377,9 +406,12 @@ final class Daemon: @unchecked Sendable {
             let speaking = nowMs() < speakingUntil
             if let u = obj["utterance"] as? Int, u != utterance { utterance = u; utteranceAt = nowMs() }
             lock.unlock()
-            if speaking { obj["speaking"] = true }
+            if speaking {
+                obj["speaking"] = true
+                obj["refining"] = nil
+            }
         }
-        guard let body = try? JSONSerialization.data(withJSONObject: obj) else { return }
+        guard let body = try? JSONSerialization.data(withJSONObject: obj) else { return .dropped }
         // Something said to Robin, whole.
         let command = held || (type == "transcript" && obj["final"] as? Bool == true && Ears.toRobin(text ?? "") != nil)
         var out = Data()
@@ -390,7 +422,7 @@ final class Daemon: @unchecked Sendable {
         lock.lock()
         if let heldUntil, speech.map(matches) != true || nowMs() > heldUntil || nowMs() < speakingUntil {
             lock.unlock()
-            return
+            return .dropped
         }
         if fd < 0 || expected.map({ $0 != connection }) == true ||
             speech.map({ !matches($0) }) == true || pending >= 512 {
@@ -400,7 +432,7 @@ final class Daemon: @unchecked Sendable {
             let d = dropped
             lock.unlock()
             if d == 1 || d % 100 == 0 { log("dropped \(d) message(s): daemon not reachable") }
-            return
+            return .dropped
         }
         pending += 1
         let began = utteranceAt, queuedFor = connection
@@ -410,7 +442,11 @@ final class Daemon: @unchecked Sendable {
             let (s, obsolete) = lock.withLock {
                 let contextChanged = speech.map { !matches($0) } ?? false
                 let heldObsolete = heldUntil.map { contextChanged || nowMs() > $0 || nowMs() < speakingUntil } ?? false
-                return (queuedFor == connection && !contextChanged && !heldObsolete ? fd : -1, heldObsolete)
+                let correctionObsolete = correctionDeadline.map {
+                    nowMs() >= $0 || (speech != nil && nowMs() < speakingUntil)
+                } ?? false
+                let obsolete = heldObsolete || correctionObsolete
+                return (queuedFor == connection && !contextChanged && !obsolete ? fd : -1, obsolete)
             }
             var ok = s >= 0
             var off = 0
@@ -427,5 +463,6 @@ final class Daemon: @unchecked Sendable {
             lock.unlock()
             if held, ok, let text { onTranscriptSent?(text) }
         }
+        return obj["refining"] == nil ? .queued : .refining
     }
 }

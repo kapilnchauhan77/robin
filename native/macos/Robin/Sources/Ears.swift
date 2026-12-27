@@ -175,6 +175,7 @@ final class Ears: @unchecked Sendable {
                 if heldSpeech != nil { invalidateHeldSpeech() }
                 guard canCaptureHeldSpeech(), let context = daemon?.heldSpeechContext else { return }
                 talkDown = true
+                resetRefinement()
                 if usesLegacy { cancelLegacyTurn() }
                 else {
                     startOver()
@@ -212,6 +213,7 @@ final class Ears: @unchecked Sendable {
 
     // These transitions run under the same lock as audio delivery and recognizer callbacks.
     private func invalidateHeldSpeech() {
+        resetRefinement()
         daemon?.cancelHeldSpeech()
         clearHeldSpeech()
     }
@@ -474,17 +476,50 @@ final class Ears: @unchecked Sendable {
     /// The tap is on an engine built for the current device. False: starting the engine alone would hear nothing.
     private var micReady = false
 
-    /// ROBIN_TRACE=1 also logs the recognised text to stderr. For tests only: the text is never stored otherwise.
-    private let traceText = ProcessInfo.processInfo.environment["ROBIN_TRACE"] == "1"
+    private let traceTiming = ProcessInfo.processInfo.environment["ROBIN_TRACE"] == "1"
+    private static let refinementWindowMs = 800.0
+    private let refinementBackend: SpeechRefinementBackend?
+    private var refinementNames: [String]
+    private var voiceAccuracy: VoiceAccuracy?
+    private var inspectRefinement = false
+    private var refinementCheck: Task<Void, Never>?
+    private var checkedRefinementLocale: String?
+    private var refinementState: SpeechRefinementStatus = .waiting
+    private var refinementAudioFrom = 0.0
+    private var refinementGivenAt = 0.0
+    private var refinementNeedsWordAfter: Double?
+    private var refinementFirstWord: Double?
+    private var refinementLastWord: Double?
+    private var preparedRefinement: Task<SpeechRefinementBackend.Prepared, any Error>?
+    private var refinementWork: Task<Void, Never>?
+    private var refinementDelivery: Task<Void, Never>?
+    private var refinementTimer: Task<Void, Never>?
+    private var attemptedRefinementEnd: Double?
+    private struct Refinement: Sendable {
+        let id = UUID()
+        let utterance: Int
+        let locale: String
+        let context: Daemon.SpeechContext
+        let end: Double
+        let audio: Range<Double>
+        var candidate: String?
+        var final: (text: String, heard: Double)?
+    }
+    private var refinement: Refinement?
+    var onRefinementStatus: ((SpeechRefinementStatus) -> Void)?
+    var refinementStatus: SpeechRefinementStatus { lock.withLock { refinementState } }
 
     init(daemon: Daemon, audioFile: String?, usesLegacy: Bool = false,
          legacyRecognizerFor: @escaping (String) -> (any LegacySpeechRecognizer)? = AppleLegacyRecognizer.init,
-         injectedLegacyInput: (() -> Void)? = nil, waitForVoiceSettings: Bool = false) {
+         injectedLegacyInput: (() -> Void)? = nil, waitForVoiceSettings: Bool = false,
+         refinementBackend: SpeechRefinementBackend? = .installedApple, refinementNames: [String] = []) {
         self.daemon = daemon
         self.audioFile = audioFile
         self.usesLegacy = usesLegacy || !SpeechBackend.usesAnalyzer
         self.legacyRecognizerFor = legacyRecognizerFor
         self.injectedLegacyInput = injectedLegacyInput
+        self.refinementBackend = refinementBackend
+        self.refinementNames = refinementNames
         voiceSettings = waitForVoiceSettings ? AsyncStream<Void>.makeStream() : nil
     }
 
@@ -679,6 +714,7 @@ final class Ears: @unchecked Sendable {
     }
 
     func daemonConnectionChanged() {
+        configureRefinement(nil, checkAvailability: false)
         if usesLegacy {
             lock.withLock { invalidateHeldSpeech(); cancelLegacyTurn() }
         } else if #available(macOS 26, *) {
@@ -1057,6 +1093,7 @@ final class Ears: @unchecked Sendable {
                     cancelLegacyTurn()
                 } else {
                     dropOpenUtterance()
+                    checkRefinement()
                 }
             }
             // The same language asked for again restarts when it is not what runs: its model was not there, and now it is.
@@ -1123,8 +1160,10 @@ final class Ears: @unchecked Sendable {
                 return false
             }
         }
-        do { try await an.setContext(Vocabulary.context(language: tongues.offered(locale: loc.identifier(.bcp47)))) }
-        catch { log("vocabulary context failed: \(error.localizedDescription)") }
+        let language = tongues.offered(locale: loc.identifier(.bcp47))
+        let context = Vocabulary.context(language: language)
+        do { try await an.setContext(context) }
+        catch { log("vocabulary context failed") }
         // The end of this range is the audio the analyzer has taken, also in silence, when no results come.
         await an.setVolatileRangeChangedHandler { [weak self] range, _, _ in self?.took(range.end.seconds, by: kept) }
         let (stream, cont) = AsyncStream<AnalyzerInput>.makeStream()
@@ -1132,7 +1171,10 @@ final class Ears: @unchecked Sendable {
         do { try await an.start(inputSequence: stream) }
         catch {
             log("analyzer start failed: \(error.localizedDescription)"); status("Speech model unavailable")
-            lock.withLock { runningLocale = "" }
+            lock.withLock {
+                runningLocale = ""
+                checkRefinement()
+            }
             return false
         }
 
@@ -1145,7 +1187,7 @@ final class Ears: @unchecked Sendable {
                     self.handle(text, final: final, parts: parts, from: spoken, recognizerID: kept)
                 }
             }
-            catch { failed = true; log("results error: \(error.localizedDescription)") }
+            catch { failed = true; log("speech results failed") }
             if live, !Task.isCancelled, recogniserFailed(only: kept) {
                 if !failed { log("results stream ended unexpectedly") }
                 status("Speech recognition stopped")
@@ -1165,7 +1207,9 @@ final class Ears: @unchecked Sendable {
                 } catch { return false }
             }
             reader = task
+            refinementNames = context.contextualStrings[.general] ?? []
             release(to: cont)
+            checkRefinement()
             return true
         }
         if !accepted {
@@ -1188,6 +1232,7 @@ final class Ears: @unchecked Sendable {
             forgetAudio()
             startOver()
         }
+        resetRefinement()
         recogniser += 1
         return recogniser
     }
@@ -1357,6 +1402,7 @@ final class Ears: @unchecked Sendable {
                 lastRestart = Date(); flowing = false
                 inputCont = nil; reader = nil; stopAnalyzer = nil; finishAnalyzer = nil; forceFinal = nil
                 runningLocale = ""
+                checkRefinement()
                 recogniser += 1
                 return old
             }
@@ -1524,7 +1570,17 @@ final class Ears: @unchecked Sendable {
         if committed.isEmpty && !Ears.hasWords(t) { t = "" }
         orderFrom = orderStart(committedParts + words)
         openEnd = words.last { Ears.hasWords($0.text) }?.end ?? openEnd
-        if daemon != nil && traceText { log("trace result u=\(utterance) final=\(final) end=\(end.map { String(Int($0)) } ?? "-") heard=\(Int(heard)) text=\(t)") }
+        if daemon != nil && traceTiming {
+            log("trace result u=\(utterance) final=\(final) end=\(end.map { String(Int($0)) } ?? "-") heard=\(Int(heard)) words=\(wordCount(t))")
+        }
+        if voiceAccuracy == .best, recognizerID != nil, locale != nil {
+            let timed = words.filter { Ears.hasWords($0.text) }
+            refinementFirstWord = (committedParts.first { Ears.hasWords($0.text) } ?? timed.first)?.start
+            refinementLastWord = (timed.last ?? committedParts.last { Ears.hasWords($0.text) })?.end
+            if let end {
+                beginRefinement(text: Ears.join(committed, t), end: end)
+            }
+        }
         if final {
             committed = Ears.join(committed, t)
             committedEnd = parts.last { Ears.hasWords($0.text) }?.end ?? committedEnd
@@ -1582,6 +1638,7 @@ final class Ears: @unchecked Sendable {
             runningLocale = locale
             finalizeHeldAnalyzer = finalize
             release(to: AudioSink(feed: { _ in }, finish: {}))
+            checkRefinement()
             return recogniser
         }
     }
@@ -1631,7 +1688,7 @@ final class Ears: @unchecked Sendable {
             return
         }
         #endif
-        if traceText { log("trace u=\(utterance) final=false end=\(end.map { String(Int($0)) } ?? "-") heard=\(Int(heard)) text=\(full)") }
+        traceTranscript(full, u: utterance, final: false, end: end, heard: heard)
         log("transcript u=\(utterance) words=\(wordCount(full)) final=false")
         daemon?.send(tagged(["type": "transcript", "utterance": utterance, "text": full, "final": false,
                             "t_speech_end": end as Any? ?? NSNull(), "t_heard": heard]), connection: analyzerConnection)
@@ -1668,11 +1725,13 @@ final class Ears: @unchecked Sendable {
         #endif
         committed = ""; volatileText = ""; committedParts = []; openEnd = nil; orderFrom = nil; finalizing = false
         if full.isEmpty && lastText.isEmpty { return }
-        sendFinal(wholeOrder(full, to: last), end: detectedEnd, heard: heard, to: finalized ?? given - 0.2)
+        sendFinal(wholeOrder(full, to: last), end: detectedEnd, heard: heard, to: finalized ?? given - 0.2,
+                  ordinaryClose: true)
     }
 
     /// `to`: the audio time up to which everything is sent. Under the lock.
-    private func sendFinal(_ full: String, end: Double?, heard: Double, to: Double, speech: Daemon.SpeechContext? = nil) {
+    private func sendFinal(_ full: String, end: Double?, heard: Double, to: Double, speech: Daemon.SpeechContext? = nil,
+                           ordinaryClose: Bool = false) {
         let u = utterance
         // With an order still to come, the quiet has to end the next one too, or nobody hears that it was lost.
         utterance += 1; lastText = orderAt == nil ? "" : lastText; sentEnd = end
@@ -1686,10 +1745,38 @@ final class Ears: @unchecked Sendable {
         }
         #endif
         if let s = Ears.toRobin(full) { DispatchQueue.main.async { self.onHeard?(s) } }
-        if traceText && speech == nil { log("trace u=\(u) final=true end=\(end.map { String(Int($0)) } ?? "-") heard=\(Int(heard)) text=\(full)") }
+        if speech == nil { traceTranscript(full, u: u, final: true, end: end, heard: heard) }
         log("transcript u=\(u) words=\(wordCount(full)) final=true")
-        daemon?.send(tagged(["type": "transcript", "utterance": u, "text": full, "final": true,
-                            "t_speech_end": end as Any? ?? NSNull(), "t_heard": heard]), connection: analyzerConnection, speech: speech)
+        var message = tagged(["type": "transcript", "utterance": u, "text": full, "final": true,
+                              "t_speech_end": end as Any? ?? NSNull(), "t_heard": heard])
+        if voiceAccuracy == .best {
+            if ordinaryClose, let turn = refinement, turn.utterance == u, turn.end == end,
+               let first = refinementFirstWord, first >= turn.audio.lowerBound - 0.02,
+               let last = refinementLastWord, last <= turn.audio.upperBound, nowMs() < turn.end + Self.refinementWindowMs,
+               !tracker.loud(since: turn.end), refinementContext(for: full) == turn.context {
+                message["refining"] = turn.locale
+            } else {
+                cancelRefinement()
+            }
+            refinementAudioFrom = max(refinementAudioFrom, refinementLastWord ?? given)
+            refinementFirstWord = nil
+            refinementLastWord = nil
+            refinementNeedsWordAfter = nil
+        }
+        let sent = daemon?.send(message, connection: analyzerConnection, speech: speech)
+        if message["refining"] != nil {
+            if sent == .refining {
+                refinement?.final = (full, heard)
+                if refinement?.candidate != nil { completeRefinement() }
+            } else {
+                cancelRefinement()
+            }
+        }
+    }
+
+    private func traceTranscript(_ text: String, u: Int, final: Bool, end: Double?, heard: Double) {
+        guard traceTiming else { return }
+        log("trace u=\(u) final=\(final) end=\(end.map { String(Int($0)) } ?? "-") heard=\(Int(heard)) words=\(wordCount(text))")
     }
 
     /// The text from the first sentence that begins with the wake word: "Okay. Robin, quit Mail." gives "Robin, quit Mail."
@@ -1734,6 +1821,199 @@ final class Ears: @unchecked Sendable {
     /// Read again on the main queue: a level that arrives after the window closed goes nowhere.
     private func sendLevel(_ v: Float) { DispatchQueue.main.async { self.onLevel?(v) } }
 
+    // MARK: on-device refinement
+
+    func configureRefinement(_ choice: VoiceAccuracy?, checkAvailability: Bool) {
+        lock.withLock {
+            if voiceAccuracy != choice {
+                resetRefinement()
+                stopPreparingRefinement()
+                voiceAccuracy = choice
+            }
+            if checkAvailability && !inspectRefinement {
+                switch refinementState {
+                case .failed, .missing: checkedRefinementLocale = nil
+                default: break
+                }
+            }
+            inspectRefinement = checkAvailability
+            checkRefinement()
+            prepareRefinementIfNeeded()
+        }
+    }
+
+    private func setRefinementStatus(_ status: SpeechRefinementStatus) {
+        guard refinementState != status else { return }
+        refinementState = status
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            onRefinementStatus?(refinementStatus)
+        }
+    }
+
+    // An availability probe runs only while Settings is open or the saved choice is Best.
+    private func checkRefinement() {
+        let status: SpeechRefinementStatus
+        let locale = runningLocale
+        if usesLegacy || audioFile != nil || refinementBackend == nil {
+            status = .unsupported
+        } else if voiceAccuracy == nil || (!inspectRefinement && voiceAccuracy != .best) {
+            status = .waiting
+        } else if locale.isEmpty || languageAtStart != languageRevision {
+            status = .waiting
+        } else if !Tongues.isEnglish(locale) || Locale(identifier: locale).region == nil ||
+                    wantedLocale.map({ !Tongues.isEnglish($0) }) == true {
+            status = .nonEnglish
+        } else if let wantedLocale, Locale(identifier: wantedLocale).identifier(.bcp47) != locale {
+            status = .waiting
+        } else {
+            guard checkedRefinementLocale != locale, let refinementBackend else { return }
+            refinementCheck?.cancel()
+            checkedRefinementLocale = locale
+            setRefinementStatus(.checking)
+            refinementCheck = Task { [weak self] in
+                let installed = await refinementBackend.available(locale)
+                guard let self, !Task.isCancelled else { return }
+                lock.withLock {
+                    guard !Task.isCancelled, checkedRefinementLocale == locale else { return }
+                    refinementCheck = nil
+                    setRefinementStatus(installed ? .ready(locale) : .missing(locale))
+                    prepareRefinementIfNeeded()
+                }
+            }
+            return
+        }
+        refinementCheck?.cancel()
+        refinementCheck = nil
+        checkedRefinementLocale = nil
+        stopPreparingRefinement()
+        setRefinementStatus(status)
+    }
+
+    // Prepare the exact installed model as soon as it is enabled. The analyzer
+    // stays idle until we have an eligible pause, then belongs to that attempt.
+    private func prepareRefinementIfNeeded() {
+        guard voiceAccuracy == .best, preparedRefinement == nil, refinementWork == nil,
+              refinementState == .ready(runningLocale), let refinementBackend else { return }
+        let locale = runningLocale
+        preparedRefinement = Task { try await refinementBackend.prepare(locale) }
+    }
+
+    private func stopPreparingRefinement() {
+        preparedRefinement?.cancel()
+        preparedRefinement = nil
+    }
+
+    private func refinementContext(for text: String) -> Daemon.SpeechContext? {
+        guard voiceAccuracy == .best, !paused, !usesLegacy, !behind, !restartScheduled, held == nil,
+              reviewPause == nil, !talkDown, heldSpeech == nil, utterance != keptUtterance, orderAt == nil,
+              languageAtStart == languageRevision, audioFile == nil,
+              refinementState == .ready(runningLocale),
+              let context = daemon?.refinementContext, context.context.connection == analyzerConnection,
+              text.split(whereSeparator: \.isWhitespace).filter({ $0.contains { $0.isLetter || $0.isNumber } }).count >= 4,
+              Ears.toRobin(text) != nil || context.activeTask else { return nil }
+        return context.context
+    }
+
+    private func beginRefinement(text: String, end: Double) {
+        guard refinement == nil, refinementWork == nil, attemptedRefinementEnd != end,
+              let prepared = preparedRefinement, let context = refinementContext(for: text),
+              let first = refinementFirstWord, let last = refinementLastWord,
+              first.isFinite, last.isFinite, last > first,
+              first >= refinementAudioFrom, first >= recentFrom, first >= openFrom,
+              refinementNeedsWordAfter.map({ last > $0 }) != false,
+              end <= nowMs(), !tracker.loud(since: end) else { return }
+        let remaining = end + Self.refinementWindowMs - nowMs()
+        // Check that the recognizer has got as far as the quiet pause. This also
+        // prevents a stalled recognizer from attaching audio of newer words.
+        let speechEndInAudio = given - (refinementGivenAt - end) / 1000
+        let upper = min(given, speechEndInAudio + 0.08)
+        guard remaining > 0, speechEndInAudio - last <= 0.35, last <= upper,
+              upper - first <= Self.heldMaxS, !recent.isEmpty else { return }
+
+        let turn = Refinement(utterance: utterance, locale: runningLocale, context: context, end: end, audio: first..<upper)
+        let audio = RefinementAudio(buffers: recent, bufferStart: recentFrom, range: turn.audio)
+        refinement = turn
+        preparedRefinement = nil
+        attemptedRefinementEnd = end
+        let id = turn.id, locale = turn.locale
+        refinementWork = Task { [weak self] in
+            var text: String?
+            var failure: SpeechRefinementStatus?
+            do {
+                text = try await withTaskCancellationHandler {
+                    let analyzer = try await prepared.value
+                    try Task.checkCancellation()
+                    return try await analyzer.recognize(audio)
+                } onCancel: {
+                    prepared.cancel()
+                }
+            }
+            catch SpeechRefinementBackend.Failure.assets { failure = .missing(locale) }
+            catch { failure = .failed(locale) }
+            guard let self else { return }
+            lock.withLock {
+                refinementWork = nil
+                defer { prepareRefinementIfNeeded() }
+                guard !Task.isCancelled, refinement?.id == id else { return }
+                refinement?.candidate = text ?? ""
+                if refinement?.final != nil { completeRefinement() }
+                if let failure { setRefinementStatus(failure) }
+            }
+        }
+        refinementTimer = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(remaining)) }
+            catch { return }
+            guard let self else { return }
+            lock.withLock { if refinement?.id == id { cancelRefinement() } }
+        }
+    }
+
+    private func completeRefinement() {
+        guard refinementDelivery == nil, let turn = refinement,
+              let final = turn.final, let candidate = turn.candidate else { return }
+        let names = refinementNames
+        // The primary final has already been enqueued. Text comparison and
+        // vocabulary scanning stay off both the audio thread and the final path.
+        refinementDelivery = Task { [weak self] in
+            let text = SpeechRefinementText.accept(candidate, original: final.text, names: names) ?? ""
+            guard let self else { return }
+            lock.withLock {
+                guard !Task.isCancelled, refinement?.id == turn.id else { return }
+                cancelRefinement(release: false)
+                sendRefinement(turn, text: tracker.loud(since: turn.end) ? "" : text)
+            }
+        }
+    }
+
+    private func sendRefinement(_ turn: Refinement, text: String) {
+        guard let final = turn.final, nowMs() < turn.end + Self.refinementWindowMs else { return }
+        daemon?.send(["type": "transcript_better", "utterance": turn.utterance, "text": text,
+                      "lang": turn.locale, "t_heard": final.heard], connection: turn.context.connection,
+                     speech: text.isEmpty ? nil : turn.context, correctionDeadline: turn.end + Self.refinementWindowMs)
+    }
+
+    private func cancelRefinement(release: Bool = true) {
+        guard let turn = refinement else { return }
+        refinement = nil
+        refinementTimer?.cancel()
+        refinementTimer = nil
+        refinementWork?.cancel()
+        refinementDelivery?.cancel()
+        refinementDelivery = nil
+        if release { sendRefinement(turn, text: "") }
+    }
+
+    private func resetRefinement() {
+        if voiceAccuracy == .best { daemon?.cancelRefinement() }
+        cancelRefinement()
+        refinementAudioFrom = given
+        attemptedRefinementEnd = nil
+        refinementFirstWord = nil
+        refinementLastWord = nil
+        refinementNeedsWordAfter = nil
+    }
+
     /// The recogniser often has the whole command before 100 ms of quiet has passed, so the text it sent carried no
     /// speech-end time. When that time becomes known, the same text goes again with it.
     private func speechEndChanged() {
@@ -1742,6 +2022,10 @@ final class Ears: @unchecked Sendable {
         guard !paused, !talkDown, heldSpeech == nil else { return }
         if behind && inputCont != nil && nowMs() > behindUntil { workedThrough() }
         if end == nil {
+            if let turn = refinement, tracker.loud(since: turn.end) {
+                refinementNeedsWordAfter = given
+                cancelRefinement()
+            }
             // Speech started again after a pause: tell the daemon now, before any words are recognised.
             if lastEndSeen != nil {
                 lastEndSeen = nil
@@ -1749,8 +2033,10 @@ final class Ears: @unchecked Sendable {
             }
             return
         }
+        let newPause = end != lastEndSeen
         lastEndSeen = end
         guard let end, !behind else { return }
+        if voiceAccuracy == .best, newPause { beginRefinement(text: lastText, end: end) }
         #if ROBIN_PACKAGED_VOICE_BENCH
         if let capture = replayCapture, end > (capture.detectedEnds.last ?? -.infinity) {
             replayCapture?.detectedEnds.append(end)
@@ -1804,7 +2090,7 @@ final class Ears: @unchecked Sendable {
     }
 
     func yield(_ buf: AVAudioPCMBuffer, captured: ClosedRange<Double>? = nil,
-               tapTime: AVAudioTime? = nil, tapBuffer: AVAudioPCMBuffer? = nil) {
+               tapTime: AVAudioTime? = nil, tapBuffer: AVAudioPCMBuffer? = nil, arrivalMs: Double? = nil) {
         lock.lock(); defer { lock.unlock() }
         guard !paused else { return }
         if talkDown {
@@ -1820,6 +2106,13 @@ final class Ears: @unchecked Sendable {
         }
         if usesLegacy { feedLegacy(buf); return }
         given += seconds(buf); givenAt = nowMs()
+        if voiceAccuracy == .best {
+            refinementGivenAt = arrivalMs ?? givenAt
+            if daemon?.refinementContext == nil {
+                cancelRefinement()
+                refinementAudioFrom = given
+            }
+        }
         // The text of kept audio is sent seconds later, when robind cannot tell any more that it was Robin's own voice.
         var keep = buf
         if daemon?.voiceInRoom == true, let quiet = AVAudioPCMBuffer(pcmFormat: buf.format, frameCapacity: buf.frameLength) {
@@ -1905,6 +2198,8 @@ final class Ears: @unchecked Sendable {
     private var replayCapture: ReplayCapture?
 
     private init(recordedReplay: ReplayCapture) {
+        refinementBackend = nil
+        refinementNames = []
         daemon = nil
         audioFile = nil
         usesLegacy = false
@@ -2124,7 +2419,10 @@ final class Ears: @unchecked Sendable {
             // Starting the engine with voice processing posts a change of its own: not a new device. A real change stops
             // the engine, so look again a little later.
             let early = Date().timeIntervalSince(self.lock.withLock { self.micStartedAt }) < MicSwitch.earlyS
-            let looks = self.lock.withLock { self.micSwitch.changed(early: early) }
+            let looks = self.lock.withLock {
+                if early && self.voiceAccuracy == .best { self.resetRefinement() }
+                return self.micSwitch.changed(early: early)
+            }
             if early {
                 log("audio configuration changed just after the start")
                 for s in looks {
@@ -2246,7 +2544,7 @@ final class Ears: @unchecked Sendable {
             let first = !flowing; flowing = true
             lock.unlock()
             if first { listening(); log("mic audio flowing") }
-            if let c, let fm, let out = convert(buf, c, fm) { yield(out, tapTime: time, tapBuffer: buf) }
+            if let c, let fm, let out = convert(buf, c, fm) { yield(out, tapTime: time, tapBuffer: buf, arrivalMs: arrival) }
         }
         micReady = true
         // Paused: the microphone stays off. The resume starts this engine.

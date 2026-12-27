@@ -9,6 +9,7 @@ struct GeneralTab: View {
             speak
             voice
             voiceLanguage
+            voiceAccuracy
             SpeechPauseRow(model: model)
         }
         SettingsGroup {
@@ -81,6 +82,16 @@ struct GeneralTab: View {
             }
             PopUp(name: "Voice language", shown: title, picked: shown, choices: choices) { lang.pick($0) }
                 .disabled(!model.voiceLanguageEditable)
+        }
+    }
+
+    private var voiceAccuracy: some View {
+        let on = model.text(.voiceAccuracy) == "best"
+        return SettingsRow(title: "Refine spoken text", sub: model.voiceAccuracyCaption,
+                           error: model.fault(.voiceAccuracy) ?? model.problem(.voiceAccuracy)) {
+            SaveLabel(model: model, row: .voiceAccuracy)
+            SwitchControl("Refine spoken text", on) { model.selectVoiceAccuracy($0) }
+                .disabled(!model.canSelectVoiceAccuracy(!on))
         }
     }
 

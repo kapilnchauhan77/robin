@@ -1,0 +1,14 @@
+[
+  {
+    "file": "native/macos/Robin/Sources/SpeechRefinement.swift",
+    "find": "status == .installed || status == .supported",
+    "replace": "status == .installed",
+    "why": "Reject an installed locale reported as supported even when it needs no download"
+  },
+  {
+    "file": "native/macos/Robin/Sources/SpeechRefinement.swift",
+    "find": "return (try? await needsDownload()) == false && !Task.isCancelled",
+    "replace": "return !Task.isCancelled",
+    "why": "Allow a model without checking for a pending download or inventory error"
+  }
+]

@@ -16,7 +16,7 @@ func log(_ s: String) {
 
 /// Started from Finder or `open`, stderr goes nowhere. Then it goes (ours, and robind's, which inherits it) to
 /// ~/Library/Logs/Robin/robin.log, kept near 5 MB: at launch and every hour a larger file is copied to robin.1.log and
-/// emptied. Lines carry counts and timings, never what was said (only the ROBIN_TRACE flags print text).
+/// emptied. Lines carry counts and timings, never what was said.
 enum LogFile {
     nonisolated(unsafe) private static var timer: DispatchSourceTimer?
 

@@ -1,0 +1,44 @@
+[
+  {
+    "file": "native/macos/Robin/Sources/SettingsModel.swift",
+    "find": "return on ? voiceRefinementStatus.canEnable : text(.voiceAccuracy) == \"best\"",
+    "replace": "return on || text(.voiceAccuracy) == \"best\"",
+    "why": "Allow the switch to enable a missing locale"
+  },
+  {
+    "file": "native/macos/Robin/Sources/Ears.swift",
+    "find": "private static let refinementWindowMs = 800.0",
+    "replace": "private static let refinementWindowMs = 1_200.0",
+    "why": "Accept a correction after the original speech deadline"
+  },
+  {
+    "file": "native/macos/Robin/Sources/Ears.swift",
+    "find": "Ears.toRobin(text) != nil || context.activeTask else { return nil }",
+    "replace": "true else { return nil }",
+    "why": "Run refinement for unaddressed room talk outside a task"
+  },
+  {
+    "file": "native/macos/Robin/Sources/Ears.swift",
+    "find": "heard=\\(Int(heard)) words=\\(wordCount(text))",
+    "replace": "heard=\\(Int(heard)) text=\\(text)",
+    "why": "Write the spoken words to the diagnostic log"
+  },
+  {
+    "file": "native/macos/Robin/Sources/SpeechRefinement.swift",
+    "find": "if phrase.count > 2, oldPhrase.contains(phrase), !newPhrase.contains(phrase) { return nil }",
+    "replace": "if phrase.count > 2, oldPhrase.contains(phrase), !newPhrase.contains(phrase) { continue }",
+    "why": "Accept a correction that removes a known name"
+  },
+  {
+    "file": "native/macos/Robin/Sources/Daemon.swift",
+    "find": "        if type == \"transcript_better\" {",
+    "replace": "        if type == \"transcript_better\" {\n            if let text = message[\"text\"] as? String { onTranscriptSent?(text) }",
+    "why": "Route a correction through the ordinary transcript callback"
+  },
+  {
+    "file": "native/macos/Robin/Sources/Ears.swift",
+    "find": "guard voiceAccuracy == .best, preparedRefinement == nil, refinementWork == nil,",
+    "replace": "guard voiceAccuracy != nil, preparedRefinement == nil, refinementWork == nil,",
+    "why": "Prepare an extra model while the switch is off"
+  }
+]

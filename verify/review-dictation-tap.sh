@@ -13,7 +13,7 @@ rtk proxy /usr/bin/swiftc -frontend -emit-silgen -module-name ReviewTapCheck \
     -sdk "$(rtk proxy xcrun --sdk macosx --show-sdk-path)" \
     -swift-version 6 -parse-as-library -suppress-warnings \
     -module-cache-path "$CARGO_TARGET_DIR/swift-cache" \
-    "$src"/Sources/{BarLogic,Contracts,Util,Tongues,VoiceLanguage,Vocabulary,Daemon,Ears,LegacySpeech,ReviewDictation,ReviewDictationLegacyRecorder,ReviewDictationPanel}.swift \
+    "$src"/Sources/{BarLogic,Contracts,Util,Tongues,VoiceLanguage,Vocabulary,Daemon,Ears,SpeechRefinement,LegacySpeech,ReviewDictation,ReviewDictationLegacyRecorder,ReviewDictationPanel}.swift \
     "$src/Tests/ReviewDictationTests.swift" -o "$sil"
 
 rtk proxy python3 -I - "$sil" <<'PY'

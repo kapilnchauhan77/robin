@@ -564,7 +564,7 @@ extension AIState {
 
 enum SettingKey: String, CaseIterable, Sendable {
     case brain, voice
-    case voiceLanguage = "voice_language"
+    case voiceLanguage = "voice_language", voiceAccuracy = "voice_accuracy"
     case speakAnswers = "speak_answers", ambientHelp = "ambient_help"
     case notificationSummaries = "notification_summaries", rememberPeople = "remember_people"
     case modelHands = "model_hands", modelAnswers = "model_answers", modelDrawing = "model_drawing"
@@ -580,6 +580,7 @@ enum SettingKey: String, CaseIterable, Sendable {
         case .brain: .brain
         case .voice: .voice
         case .voiceLanguage: .voiceLanguage
+        case .voiceAccuracy: .voiceAccuracy
         case .speakAnswers: .speak
         case .ambientHelp: .ambient
         case .notificationSummaries: .summaries
@@ -610,7 +611,7 @@ enum SettingKey: String, CaseIterable, Sendable {
 
 /// The rows that can say how a save went.
 enum RowID: String, CaseIterable, Sendable {
-    case brain, speak, voice, voiceLanguage, ambient, summaries, people, quiet, apps, rules, me, login, claudeCode, codexAlerts, activity
+    case brain, speak, voice, voiceLanguage, voiceAccuracy, ambient, summaries, people, quiet, apps, rules, me, login, claudeCode, codexAlerts, activity
     case modelHands, modelAnswers, modelDrawing, modelFallback, effort, claudePath, codexPath, providers
     case speechPause, maxSteps, takeOver, instantCommands, screenshots, screenshotWidth, pointerSpeed, keepDrawings, shortcut, talkKey, dot
     case appNotes
@@ -891,6 +892,46 @@ final class SettingsModel: ObservableObject {
     }
 
     var voiceLanguageEditable: Bool { live && fresh }
+
+    @Published var voiceRefinementStatus: SpeechRefinementStatus = .waiting
+
+    /// Only an acknowledged setting enables the second pass. A local off
+    /// selection cancels capture at once, while its save is still in progress.
+    var voiceAccuracy: VoiceAccuracy? {
+        guard fresh, let state, state.reports(.voiceAccuracy),
+              case .text(let value) = state.value(.voiceAccuracy),
+              let confirmed = VoiceAccuracy(rawValue: value) else { return nil }
+        return pending[.voiceAccuracy] == .text("apple") ? .apple : confirmed
+    }
+
+    var voiceAccuracyCaption: String {
+        guard fresh else { return "Waiting for Robin’s helper. Standard dictation still works." }
+        guard state?.reports(.voiceAccuracy) == true else {
+            return "Requires a newer Robin helper. Standard dictation still works."
+        }
+        guard voiceAccuracy != nil else { return "Robin couldn’t read this choice. Standard dictation still works." }
+        switch voiceRefinementStatus {
+        case .unsupported: return "Requires Apple silicon, macOS 26 or later, and current dictation."
+        case .nonEnglish: return "Available only for an installed English voice language. Standard dictation still works."
+        case .waiting: return "Available when Robin is listening in the selected English voice language."
+        case .checking: return "Checking for Apple’s on-device recognizer."
+        case .missing(let locale):
+            return "Apple’s recognizer for \(VoiceLanguageController.localeName(locale)) isn’t installed. Reopen Settings to check again."
+        case .failed:
+            return "Apple’s recognizer couldn’t refine the text. Reopen Settings to try again. Standard dictation still works."
+        case .ready:
+            return "Refines text Robin types using Apple’s installed on-device recognizer. If refinement fails, Robin uses standard dictation."
+        }
+    }
+
+    func canSelectVoiceAccuracy(_ on: Bool) -> Bool {
+        guard files != nil, live, voiceAccuracy != nil else { return false }
+        return on ? voiceRefinementStatus.canEnable : text(.voiceAccuracy) == "best"
+    }
+
+    func selectVoiceAccuracy(_ on: Bool) {
+        set(.voiceAccuracy, .text(on ? "best" : "apple"))
+    }
 
     // MARK: headline
 
@@ -1388,6 +1429,7 @@ final class SettingsModel: ObservableObject {
         if k == .modelHands || k == .modelAnswers || k == .modelDrawing { return "settings.json has a model here that Robin can’t use, so it ignores it." }
         let fallback: String = switch k {
         case .voiceLanguage: "English"
+        case .voiceAccuracy: "standard dictation"
         case .voice: "the best installed voice"
         default: "the standard value"
         }
@@ -1401,6 +1443,10 @@ final class SettingsModel: ObservableObject {
     }
 
     func set(_ k: SettingKey, _ v: SettingValue, bySpeech: Bool = false) {
+        if k == .voiceAccuracy {
+            guard !bySpeech, case .text(let value) = v, let choice = VoiceAccuracy(rawValue: value),
+                  canSelectVoiceAccuracy(choice == .best) else { return }
+        }
         if k == .plannerPreview {
             guard !bySpeech, plannerPreviewEditable, case .bool = v else { return }
         }
@@ -1463,7 +1509,8 @@ final class SettingsModel: ObservableObject {
             for k in written where waiting[k] == nil {
                 if k == .brain { finishSwitch(confirmed: ok); continue }
                 spoken.remove(k)
-                let confirmed = ok && (k != .plannerPreview || holds(k.row))
+                let confirmed = ok && (k != .plannerPreview || holds(k.row)) &&
+                    (k != .voiceAccuracy || (state?.reports(k) == true && state?.value(k) == batch[k]))
                 if confirmed { pending[k] = nil }
                 end(k.row, confirmed ? .saved : .unconfirmed)
             }
@@ -2335,6 +2382,7 @@ extension SettingKey {
         switch self {
         case .brain: .text("codex")
         case .voice, .voiceLanguage: .null
+        case .voiceAccuracy: .text("apple")
         case .speakAnswers, .rememberPeople: .bool(true)
         case .ambientHelp, .notificationSummaries: .bool(false)
         case .modelHands, .modelAnswers, .modelDrawing, .claudePath, .codexPath, .dotAddress, .dotFrom, .dotConfirmed: .null

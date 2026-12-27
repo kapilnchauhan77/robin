@@ -1,0 +1,191 @@
+# made by 100x verify mutate
+# command: bash verify/speech-refinement.sh
+# defect: native/macos/Robin/Sources/SettingsModel.swift:929 edit: Allow the switch to enable a missing locale
+# exit: 1
+# digest: 7583e7dc72411319
+FAIL  speech-refinement-swift. a planted defect made the check fail at native/macos/Robin/Sources/SettingsModel.swift:929: edit: Allow the switch to enable a missing locale (exit 1)
+native/macos/Robin/Sources/Ears.swift:2385:56: warning: capture of 'buf' with non-Sendable type 'AVAudioPCMBuffer' in a '@Sendable' closure [#SendableClosureCaptures]
+2383 |         let status = conv.convert(to: out, error: nil) { _, st in
+2384 |             if fed { st.pointee = .noDataNow; return nil }
+2385 |             fed = true; st.pointee = .haveData; return buf
+     |                                                        `- warning: capture of 'buf' with non-Sendable type 'AVAudioPCMBuffer' in a '@Sendable' closure [#SendableClosureCaptures]
+2386 |         }
+2387 |         if status == .error { failure?() }
+
+/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk/System/Library/Frameworks/AVFAudio.framework/Headers/AVAudioBuffer.h:67:12: note: class 'AVAudioPCMBuffer' does not conform to the 'Sendable' protocol
+ 65 | */
+ 66 | API_AVAILABLE(macos(10.10), ios(8.0), watchos(2.0), tvos(9.0))
+ 67 | @interface AVAudioPCMBuffer : AVAudioBuffer
+    |            `- note: class 'AVAudioPCMBuffer' does not conform to the 'Sendable' protocol
+ 68 | 
+ 69 | /*!	@method initWithPCMFormat:frameCapacity:
+
+native/macos/Robin/Sources/Ears.swift:2:1: warning: add '@preconcurrency' to treat 'Sendable'-related errors from module 'AVFAudio' as warnings [#AddPreconcurrencyImport]
+   1 | import Foundation
+   2 | import AVFoundation
+     | `- warning: add '@preconcurrency' to treat 'Sendable'-related errors from module 'AVFAudio' as warnings [#AddPreconcurrencyImport]
+   3 | import Speech
+   4 | 
+
+native/macos/Robin/Sources/Ears.swift:2384:16: warning: reference to captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+2382 |         var fed = false
+2383 |         let status = conv.convert(to: out, error: nil) { _, st in
+2384 |             if fed { st.pointee = .noDataNow; return nil }
+     |                `- warning: reference to captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+2385 |             fed = true; st.pointee = .haveData; return buf
+2386 |         }
+
+native/macos/Robin/Sources/Ears.swift:2385:13: warning: mutation of captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+2383 |         let status = conv.convert(to: out, error: nil) { _, st in
+2384 |             if fed { st.pointee = .noDataNow; return nil }
+2385 |             fed = true; st.pointee = .haveData; return buf
+     |             `- warning: mutation of captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+2386 |         }
+2387 |         if status == .error { failure?() }
+
+native/macos/Robin/Sources/ReviewDictationRecorder.swift:204:24: warning: capture of 'buffer' with non-Sendable type 'AVAudioPCMBuffer' in a '@Sendable' closure [#SendableClosureCaptures]
+202 |                 fed = true
+203 |                 status.pointee = .haveData
+204 |                 return buffer
+    |                        `- warning: capture of 'buffer' with non-Sendable type 'AVAudioPCMBuffer' in a '@Sendable' closure [#SendableClosureCaptures]
+205 |             }
+206 |             if outcome != .error, converted.frameLength > 0 { continuation.yield(AnalyzerInput(buffer: converted)) }
+
+/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk/System/Library/Frameworks/AVFAudio.framework/Headers/AVAudioBuffer.h:67:12: note: class 'AVAudioPCMBuffer' does not conform to the 'Sendable' protocol
+ 65 | */
+ 66 | API_AVAILABLE(macos(10.10), ios(8.0), watchos(2.0), tvos(9.0))
+ 67 | @interface AVAudioPCMBuffer : AVAudioBuffer
+    |            `- note: class 'AVAudioPCMBuffer' does not conform to the 'Sendable' protocol
+ 68 | 
+ 69 | /*!	@method initWithPCMFormat:frameCapacity:
+
+native/macos/Robin/Sources/ReviewDictationRecorder.swift:1:1: warning: add '@preconcurrency' to treat 'Sendable'-related errors from module 'AVFAudio' as warnings [#AddPreconcurrencyImport]
+  1 | import AVFoundation
+    | `- warning: add '@preconcurrency' to treat 'Sendable'-related errors from module 'AVFAudio' as warnings [#AddPreconcurrencyImport]
+  2 | import Speech
+  3 | 
+
+native/macos/Robin/Sources/ReviewDictationRecorder.swift:201:20: warning: reference to captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+199 |             var fed = false
+200 |             let outcome = converter.convert(to: converted, error: nil) { _, status in
+201 |                 if fed { status.pointee = .noDataNow; return nil }
+    |                    `- warning: reference to captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+202 |                 fed = true
+203 |                 status.pointee = .haveData
+
+native/macos/Robin/Sources/ReviewDictationRecorder.swift:202:17: warning: mutation of captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+200 |             let outcome = converter.convert(to: converted, error: nil) { _, status in
+201 |                 if fed { status.pointee = .noDataNow; return nil }
+202 |                 fed = true
+    |                 `- warning: mutation of captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+203 |                 status.pointee = .haveData
+204 |                 return buffer
+
+native/macos/Robin/Sources/VoiceLanguage.swift:102:9: warning: 'nonisolated(unsafe)' is unnecessary for a constant with 'Sendable' type 'Progress', consider removing it
+100 |     func install(_ locale: String, progress: @escaping @Sendable (Double) -> Void) async throws {
+101 |         guard let req = try await AssetInventory.assetInstallationRequest(supporting: [transcriber(locale)]) else { return }
+102 |         nonisolated(unsafe) let p = req.progress
+    |         `- warning: 'nonisolated(unsafe)' is unnecessary for a constant with 'Sendable' type 'Progress', consider removing it
+103 |         let watch = Task { while !Task.isCancelled { progress(p.fractionCompleted); try? await Task.sleep(for: .milliseconds(250)) } }
+104 |         defer { watch.cancel() }
+
+native/macos/Robin/Tests/AppTests.swift:1048:68: warning: 'AppTests.MuteSynth' inherits an unavailable 'Sendable' conformance; conforming here risks data races [#UnavailableSendableConformance]
+1046 |     /// A synthesizer without a sound. As the real one, it starts a moment after it was given something, ignores a stop
+1047 |     /// before that, and a later stop cancels all it was given.
+1048 |     private final class MuteSynth: AVSpeechSynthesizer, @unchecked Sendable {
+     |                         |                                          `- warning: 'AppTests.MuteSynth' inherits an unavailable 'Sendable' conformance; conforming here risks data races [#UnavailableSendableConformance]
+     |                         `- note: 'AppTests.MuteSynth' inherits unavailable conformance to protocol 'Sendable' from superclass here
+1049 |         private var given: [AVSpeechUtterance] = []
+1050 |         private(set) var saying: String?
+
+[#AddPreconcurrencyImport]: <https://docs.swift.org/compiler/documentation/diagnostics/add-preconcurrency-import>
+[#SendableClosureCaptures]: <https://docs.swift.org/compiler/documentation/diagnostics/sendable-closure-captures>
+[#UnavailableSendableConformance]: <https://docs.swift.org/compiler/documentation/diagnostics/unavailable-sendable-conformance>
+ok    supported with no download request permits the local model
+ok    supported with a download request cannot use the model
+ok    installed with no download request permits the local model
+ok    installed with a download request cannot use the model
+ok    unsupported refuses the model even without a download request
+ok    downloading refuses the model even without a download request
+ok    unavailable models skip the download check
+ok    a failed download check cannot use the model
+ok    cancellation during the download check discards its result
+ok    older helper cannot enable refinement
+ok    compatible settings allow explicit selection
+ok    unknown choice cannot enable refinement
+FAIL  missing exact locale cannot enable refinement
+ok    reading settings or a refused selection writes nothing
+FAIL  a spoken settings message cannot opt in
+ok    selection waits for the helper to confirm the file
+ok    helper confirms best save
+ok    selection saves and applies while preserving unknown settings
+ok    turning the switch off stops refinement before the save replies
+ok    helper confirms apple save
+ok    off is saved
+ok    turning the switch off preserves unknown settings
+ok    missing correction does not overtake its final
+ok    missing prepares no model
+ok    missing starts no optional recognition
+ok    missing keeps primary text and sends the expected number of frames
+ok    missing does not advertise refinement
+ok    other region correction does not overtake its final
+ok    other region prepares no model
+ok    other region starts no optional recognition
+ok    other region keeps primary text and sends the expected number of frames
+ok    other region does not advertise refinement
+ok    non-English correction does not overtake its final
+ok    non-English prepares no model
+ok    non-English starts no optional recognition
+ok    non-English keeps primary text and sends the expected number of frames
+ok    non-English does not advertise refinement
+ok    off correction does not overtake its final
+ok    off prepares no model
+ok    off starts no optional recognition
+ok    off keeps primary text and sends the expected number of frames
+ok    off does not advertise refinement
+ok    available correction does not overtake its final
+ok    available starts during the pause
+ok    available keeps primary text and sends the expected number of frames
+ok    available binds correction or release to the final and exact locale
+ok    resumed correction does not overtake its final
+ok    resumed starts during the pause
+ok    resumed keeps primary text and sends the expected number of frames
+ok    resumed does not advertise refinement
+ok    reply correction does not overtake its final
+ok    reply starts during the pause
+ok    reply keeps primary text and sends the expected number of frames
+ok    reply binds correction or release to the final and exact locale
+ok    room talk correction does not overtake its final
+ok    room talk starts no optional recognition
+ok    room talk keeps primary text and sends the expected number of frames
+ok    room talk does not advertise refinement
+ok    short correction does not overtake its final
+ok    short starts no optional recognition
+ok    short keeps primary text and sends the expected number of frames
+ok    short does not advertise refinement
+ok    legacy voice cannot prepare refinement
+ok    expired correction does not overtake its final
+ok    expired starts during the pause
+ok    expired keeps primary text and sends the expected number of frames
+ok    expired does not advertise refinement
+ok    disabled correction does not overtake its final
+ok    disabled starts during the pause
+ok    disabled keeps primary text and sends the expected number of frames
+ok    disabled binds correction or release to the final and exact locale
+ok    disconnected correction does not overtake its final
+ok    disconnected starts during the pause
+ok    disconnected keeps primary text and sends the expected number of frames
+ok    old connection advertised before it closed
+ok    failure correction does not overtake its final
+ok    failure starts during the pause
+ok    failure keeps primary text and sends the expected number of frames
+ok    failure binds correction or release to the final and exact locale
+ok    echo correction does not overtake its final
+ok    echo starts no optional recognition
+ok    echo keeps primary text and sends the expected number of frames
+ok    echo does not advertise refinement
+ok    correction never reaches the ordinary transcript callback
+ok    keeps a name heard by the first pass
+ok    a short refusal can correct the first pass
+ok    standalone affirmatives cannot become corrections
+ok    rejects repetitive output

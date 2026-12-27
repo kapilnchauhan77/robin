@@ -837,6 +837,8 @@ struct Planned {
     sig: Option<Sig>,
     /// What the card shows in place of the arguments, when they do not say what will happen.
     shown: Option<Value>,
+    /// A press, click or key that sends, posts or pays on the screen. Nothing the app reports shows that it went through.
+    delivers: bool,
 }
 
 impl Planned {
@@ -871,6 +873,8 @@ struct StepRec {
     /// It changes nothing (a read, scrolling, focus): without an answer it failed, and may be tried again.
     harmless: bool,
     error: Option<String>,
+    /// [`Planned::delivers`].
+    delivers: bool,
 }
 
 impl StepRec {
@@ -1328,6 +1332,19 @@ impl Task {
     fn user_steers(&self) -> impl DoubleEndedIterator<Item = &str> {
         self.steers.iter().filter(|(_, by)| *by == Trust::User).map(|(x, _)| x.as_str())
     }
+    /// A press can be acknowledged without sending anything. A later edit proves only that edit.
+    /// If any attempt might have gone through, a refusal on a later try cannot rule it out.
+    fn delivery_issue(&self) -> Option<(&'static str, &'static str)> {
+        let mut failure = None;
+        for step in self.steps.iter().filter(|s| s.delivers) {
+            if step.ok || step.unknown {
+                return Some(("unproven", lines::ERR_UNSURE));
+            }
+            failure = Some(("action_failed", QUICK_FAILED));
+        }
+        failure
+    }
+
     /// The goal, then the words the user added to it.
     fn asked(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.goal.as_str()).chain(self.user_steers())
@@ -2748,8 +2765,11 @@ impl Hands {
                 };
                 self.end(now, "failed", "gave_up", Some((&text, true)), out);
             }
-            // Always on a fresh look: every plan follows a capture made after the last action (L6).
+            // Every plan follows a capture after the last action (L6). An error page is a fresh look too.
             Ok(Answer::Done { say }) => {
+                if let Some((why, message)) = t.delivery_issue() {
+                    return self.end(now, "failed", why, Some((message, true)), out);
+                }
                 let say = if say.is_empty() { "Done.".to_string() } else { say };
                 self.end(now, "done", "done", Some((&say, false)), out);
             }
@@ -2803,6 +2823,7 @@ impl Hands {
         let mut wire = json!({"kind": action.kind()});
         // What the action would do, in the words a rules.md line uses.
         let mut class: Option<&'static str> = None;
+        let mut activates = matches!(action, Action::Press { .. } | Action::Click { .. });
         // The dialog's text, when that says it and not the button's label.
         let mut asked: Option<&str> = None;
         if let Some(e) = el {
@@ -2838,10 +2859,11 @@ impl Hands {
                     wire["into"] = json!(id);
                 }
                 class = safety::key_class(keys, t.focus(), t.discards());
+                activates = class.is_some() || matches!(keys.as_str(), "space" | "return" | "enter");
                 if class.is_none() {
                     (class, asked) = t.focus().and_then(|f| safety::press_says(&f, &window)).map_or((None, None), |(c, text)| (Some(c), text));
                     // Only these press the button.
-                    asked = asked.filter(|_| matches!(keys.as_str(), "space" | "return" | "enter"));
+                    asked = asked.filter(|_| activates);
                 }
                 t.judge(&Check::Key { keys, focused: t.focus(), window: &window, app, discards: t.discards() }, app)
             }
@@ -3046,7 +3068,9 @@ impl Hands {
                 },
             }),
         };
-        let p = Planned { action, wire, label, sig, shown };
+        // The same class the card and rules.md use. A switch has a state the next look reads, so it is not a delivery.
+        let delivers = activates && matches!(class, Some("send" | "pay")) && !el.is_some_and(|e| matches!(e.role.as_str(), "AXCheckBox" | "AXSwitch" | "AXRadioButton"));
+        let p = Planned { action, wire, label, sig, shown, delivers };
         if self.in_ignored_app(&p) {
             return Checked::Ignored;
         }
@@ -3189,7 +3213,7 @@ impl Hands {
         t.label = status_label(&p);
         presence(out, PresenceState::Acting, &t.label.clone());
         let kind = p.action.kind();
-        t.steps.push(StepRec { kind, label: p.label.clone(), text: p.action.text().map(String::from), ok: true, unknown: false, harmless, error: None });
+        t.steps.push(StepRec { kind, label: p.label.clone(), text: p.action.text().map(String::from), ok: true, unknown: false, harmless, error: None, delivers: p.delivers });
         if let Action::Wait { ms } = p.action {
             t.phase = Phase::Settle { opening: None };
             t.deadline = now + ms as f64;
@@ -6696,6 +6720,183 @@ mod tests {
         h.on_hook(200.0, &Hook::Start { utt: 2, goal: "type hello".into(), speech_end: None, trust: Trust::User });
         assert!(h.task.as_ref().is_some_and(|t| t.tainted), "and is tainted by it");
     }
+
+    /// The task presses Send with the user's OK and the app answers (`error`: its error). The look after it shows `sc`.
+    /// Returns the plan that follows.
+    fn pressed_send(h: &mut Hands, error: Option<&str>, sc: impl FnOnce(&str) -> Screen) -> Job {
+        let j = started(h, 0.0);
+        let o = h.on_model_done(10.0, &j.id, j.attempt, Ok(r#"{"say":"Sending","action":{"kind":"press","el":"e1"}}"#.into()));
+        let cid = choice_id(&o).expect("a send asks");
+        let (id, a) = act(&h.on_choice(20.0, &cid, true, None)).expect("the OK sends the press");
+        assert_eq!(a["el"], "e1");
+        h.on_act_result(100.0, &id, error.is_none(), error, None);
+        let c = cap(&h.tick(100.0 + STEP_WAIT_MS));
+        h.on_screen(500.0, &sc(&c));
+        h.take_jobs().pop().expect("a plan on the new look")
+    }
+
+    const SAID_DONE: &str = r#"{"say":"Submitted.","done":true}"#;
+
+    /// What the user hears and what the audit says when the model's `done` came: no action, one card, one record.
+    fn ended_unsure(o: &[Out]) {
+        assert!(act(o).is_none(), "nothing is pressed again");
+        assert_eq!(sends(o).iter().filter(|m| matches!(m, Outgoing::Card { .. })).count(), 1);
+        assert!(sends(o).iter().any(|m| matches!(m, Outgoing::Card { text, error: true, .. } if text == lines::ERR_UNSURE)), "{o:?}");
+        assert!(!sends(o).iter().any(|m| matches!(m, Outgoing::Card { text, .. } if text == "Submitted.")));
+        let r = task_rec(o).expect("the task ended");
+        assert_eq!((r["ended"].as_str(), r["why"].as_str(), r["approvals"].as_u64()), (Some("failed"), Some("unproven"), Some(1)));
+    }
+
+    #[test]
+    fn a_done_after_an_approved_send_press_is_not_a_success_whatever_the_screen_shows() {
+        let unchanged = |id: &str| screen(id, std_els());
+        let invalid = |id: &str| {
+            let mut els = std_els();
+            els.push(el("e5", "AXStaticText", "Choose a date", 100.0, 60.0));
+            screen(id, els)
+        };
+        let failed_sheet = |id: &str| {
+            let mut els = std_els();
+            els.push(Element { layer: crate::ipc::Layer::Sheet, ..el("e6", "AXSheet", "Could not submit", 100.0, 60.0) });
+            Screen { alert: true, ..screen(id, els) }
+        };
+        let other_page = |id: &str| Screen { window_title: Some("Error".into()), ..screen(id, vec![el("e7", "AXHeading", "Request failed", 100.0, 60.0)]) };
+        let screens: [(&str, &dyn Fn(&str) -> Screen); 4] = [("unchanged", &unchanged), ("invalid", &invalid), ("sheet", &failed_sheet), ("other page", &other_page)];
+        for (name, sc) in screens {
+            let mut h = hands();
+            let j = pressed_send(&mut h, None, sc);
+            let o = h.on_model_done(600.0, &j.id, j.attempt, Ok(SAID_DONE.into()));
+            ended_unsure(&o);
+            assert_eq!(h.mode(), Mode::Idle, "{name}");
+            assert!(h.take_jobs().is_empty() && act(&h.tick(5000.0)).is_none(), "{name}: it does not try again");
+        }
+    }
+
+    #[test]
+    fn a_send_press_the_app_could_not_confirm_is_not_a_success_either() {
+        let mut h = hands();
+        let err = "the app did not answer: it may or may not have happened. Do not repeat it; check the page first";
+        let j = pressed_send(&mut h, Some(err), |id| screen(id, std_els()));
+        ended_unsure(&h.on_model_done(600.0, &j.id, j.attempt, Ok(SAID_DONE.into())));
+    }
+
+    #[test]
+    fn a_send_press_the_app_could_not_make_is_reported_as_a_failure() {
+        let mut h = hands();
+        let j = pressed_send(&mut h, Some("changed"), |id| screen(id, std_els()));
+        let o = h.on_model_done(600.0, &j.id, j.attempt, Ok(SAID_DONE.into()));
+        assert_eq!(card(&o).as_deref(), Some(QUICK_FAILED));
+        assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Card { error: true, .. })));
+        assert_eq!(task_rec(&o).unwrap()["ended"], "failed");
+        assert!(act(&o).is_none() && h.take_jobs().is_empty());
+    }
+
+    #[test]
+    fn done_still_ends_a_task_that_tabbed_away_from_send() {
+        let mut h = hands();
+        let o = h.on_hook(0.0, &Hook::Start { utt: 1, goal: "move to the next field".into(), speech_end: None, trust: Default::default() });
+        let mut els = std_els();
+        for e in &mut els {
+            e.focused = e.id == "e1";
+        }
+        h.on_screen(50.0, &screen(&cap(&o), els));
+        let j = h.take_jobs().pop().unwrap();
+        let (o, next) = step(&mut h, 100.0, &j, r#"{"action":{"kind":"key","keys":"tab"}}"#);
+        assert_eq!(act(&o).unwrap().1["keys"], "tab");
+        let next = next.unwrap();
+        let o = h.on_model_done(2200.0, &next.id, next.attempt, Ok(r#"{"done":true,"say":"Moved."}"#.into()));
+        assert_eq!(card(&o).as_deref(), Some("Moved."));
+        assert_eq!(task_rec(&o).unwrap()["ended"], "done");
+    }
+
+    #[test]
+    fn an_unrelated_step_or_new_words_do_not_prove_a_send_press() {
+        // Another action after the press, which the app did well.
+        let mut h = hands();
+        let j = pressed_send(&mut h, None, |id| screen(id, std_els()));
+        let o = h.on_model_done(600.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"press","el":"e2"}}"#.into()));
+        let (id, _) = act(&o).expect("Bold needs no OK");
+        h.on_act_result(700.0, &id, true, None, None);
+        let c = cap(&h.tick(700.0 + STEP_WAIT_MS));
+        h.on_screen(1200.0, &screen(&c, std_els()));
+        let j = h.take_jobs().pop().unwrap();
+        ended_unsure(&h.on_model_done(1300.0, &j.id, j.attempt, Ok(SAID_DONE.into())));
+        // Words added after the press.
+        let mut h = hands();
+        pressed_send(&mut h, None, |id| screen(id, std_els()));
+        let o = h.on_hook(550.0, &steer("it did go, I saw it"));
+        let j = look_after(&mut h, &o, 600.0);
+        ended_unsure(&h.on_model_done(700.0, &j.id, j.attempt, Ok(SAID_DONE.into())));
+    }
+
+    #[test]
+    fn a_new_request_after_an_unsure_send_is_judged_on_its_own() {
+        let mut h = hands();
+        let j = pressed_send(&mut h, None, |id| screen(id, std_els()));
+        ended_unsure(&h.on_model_done(600.0, &j.id, j.attempt, Ok(SAID_DONE.into())));
+        let j = started(&mut h, 10_000.0);
+        let (id, _) = act(&h.on_model_done(10_100.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"press","el":"e2"}}"#.into()))).unwrap();
+        h.on_act_result(10_200.0, &id, true, None, None);
+        let c = cap(&h.tick(10_200.0 + STEP_WAIT_MS));
+        h.on_screen(10_700.0, &screen(&c, std_els()));
+        let j = h.take_jobs().pop().unwrap();
+        let o = h.on_model_done(10_800.0, &j.id, j.attempt, Ok(r#"{"say":"Bold on.","done":true}"#.into()));
+        assert_eq!((card(&o).as_deref(), task_rec(&o).unwrap()["ended"].as_str()), (Some("Bold on."), Some("done")));
+    }
+
+    /// A task whose first look has `els`: the model presses `el` (with the user's OK when it asks), the app answers well
+    /// and the model says `done` on the next look. Returns what that `done` brings.
+    fn pressed_then_done(els: Vec<Element>, el: &str) -> Vec<Out> {
+        let mut h = hands();
+        let o = h.on_hook(0.0, &Hook::Start { utt: 1, goal: "press it".into(), speech_end: Some(0.0), trust: Default::default() });
+        h.on_screen(50.0, &screen(&cap(&o), els.clone()));
+        let j = h.take_jobs().pop().unwrap();
+        let mut o = h.on_model_done(10.0, &j.id, j.attempt, Ok(format!(r#"{{"action":{{"kind":"press","el":"{el}"}}}}"#)));
+        if let Some(cid) = choice_id(&o) {
+            o = h.on_choice(20.0, &cid, true, None);
+        }
+        let (id, _) = act(&o).expect("the press goes out");
+        h.on_act_result(100.0, &id, true, None, None);
+        let c = cap(&h.tick(100.0 + STEP_WAIT_MS));
+        h.on_screen(500.0, &screen(&c, els));
+        let j = h.take_jobs().pop().unwrap();
+        h.on_model_done(600.0, &j.id, j.attempt, Ok(r#"{"say":"Done it.","done":true}"#.into()))
+    }
+
+    #[test]
+    fn done_still_ends_a_task_whose_steps_were_no_send_or_were_not_made() {
+        // A step that asks for the OK but sends nothing, and a switch the next look reads, whatever its label says.
+        let mut els = std_els();
+        els.push(el("e8", "AXButton", "Delete", 300.0, 10.0));
+        let o = pressed_then_done(els, "e8");
+        assert_eq!(task_rec(&o).unwrap()["ended"], "done");
+        let mut els = std_els();
+        els.push(Element { state: Some("off".into()), ..el("e9", "AXCheckBox", "Subscribe to updates", 300.0, 60.0) });
+        let o = pressed_then_done(els, "e9");
+        assert_eq!(task_rec(&o).unwrap()["ended"], "done");
+        // A send the user refused: the task ends with the refusal, and no later done is needed.
+        let mut h = hands();
+        let j = started(&mut h, 0.0);
+        let cid = choice_id(&h.on_model_done(10.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"press","el":"e1"}}"#.into()))).unwrap();
+        let o = h.on_choice(20.0, &cid, false, None);
+        assert_eq!((card(&o).as_deref(), task_rec(&o).unwrap()["why"].as_str()), (Some(DENIED), Some("denied")));
+        // A send that went through a connector tool, whose answer says so.
+        use crate::mcp::ToolRisk;
+        let mut h = hands();
+        h.set_tools(vec![tool("post_comment", ToolRisk::Send)]);
+        let j = started(&mut h, 0.0);
+        let o = h.on_model_done(10.0, &j.id, j.attempt, Ok(r#"{"action":{"kind":"tool","server":"gh","name":"post_comment","args":{"repo":"robin"}}}"#.into()));
+        let cid = choice_id(&o).expect("a send tool asks");
+        let o = h.on_choice(20.0, &cid, true, None);
+        let id = o.iter().find_map(|x| if let Out::Tool { id, .. } = x { Some(id.clone()) } else { None }).expect("a tool call");
+        h.on_act_result(100.0, &id, true, None, Some(&json!({"posted": true})));
+        let c = cap(&h.tick(100.0 + STEP_WAIT_MS));
+        h.on_screen(500.0, &screen(&c, std_els()));
+        let j = h.take_jobs().pop().unwrap();
+        let o = h.on_model_done(600.0, &j.id, j.attempt, Ok(r#"{"say":"Posted.","done":true}"#.into()));
+        assert_eq!((card(&o).as_deref(), task_rec(&o).unwrap()["ended"].as_str()), (Some("Posted."), Some("done")));
+    }
+
     #[test]
     fn the_last_line_of_an_ok_card_names_the_words_that_count() {
         use crate::tongues::CardWords as W;

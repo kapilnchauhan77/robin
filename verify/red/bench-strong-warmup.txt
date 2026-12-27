@@ -1,0 +1,28 @@
+# made by 100x verify mutate
+# command: SLOTS=2 SLOT_WAIT=43200 slot rtk proxy bash -ec 'test_home=$(mktemp -d); trap '\''rm -rf -- "$test_home"'\'' EXIT; HOME="$test_home" rtk bypass cargo test -q -p robind --lib bench_warms_strong'
+# defect: crates/robind/src/hands_bench.rs:689 edit: Skip the warm-up before a strong job.
+# exit: 101
+# digest: 491f27aa775e9933
+FAIL  bench-strong-warmup. a planted defect made the check fail at crates/robind/src/hands_bench.rs:689: edit: Skip the warm-up before a strong job. (exit 101)
+[slot] all 2 slots busy, waiting in line
+
+running 1 test
+hands_bench::tests::bench_warms_strong_on_the_fourth_plan_and_uses_a_spare_on_the_sixth --- FAILED
+
+failures:
+
+---- hands_bench::tests::bench_warms_strong_on_the_fourth_plan_and_uses_a_spare_on_the_sixth stdout ----
+
+thread 'hands_bench::tests::bench_warms_strong_on_the_fourth_plan_and_uses_a_spare_on_the_sixth' (144057355) panicked at crates/robind/src/hands_bench.rs:2283:9:
+assertion `left == right` failed
+  left: Some((5, true))
+ right: Some((3, true))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hands_bench::tests::bench_warms_strong_on_the_fourth_plan_and_uses_a_spare_on_the_sixth
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1689 filtered out; finished in 0.08s
+
+error: test failed, to rerun pass `-p robind --lib`

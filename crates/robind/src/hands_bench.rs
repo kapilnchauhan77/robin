@@ -683,6 +683,15 @@ pub struct Env<'a> {
     pub quiet: &'a mut dyn FnMut() -> bool,
 }
 
+/// Select the job's tier and warm the strong pool under the same condition as the daemon.
+pub fn pool_for_job(hands: &Hands, tier: Tier, mut pool: impl FnMut(bool) -> Pool, now: impl FnOnce() -> f64) -> Pool {
+    let strong = tier == Tier::Strong;
+    if !strong && hands.near_strong() {
+        pool(true).wake(now());
+    }
+    pool(strong)
+}
+
 /// What a turn of the model measures in the lines format: nothing a goal, a label or an answer could be read from. The
 /// worker of Hands does not say which session a turn used, when its first token came or what it cost, so those are not here.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -904,7 +913,7 @@ pub async fn run_lines(case: &Case, goal: usize, hook: &Hook, keep: &Keep, env: 
             }
             let strong = job.tier == Tier::Strong;
             strong_used |= strong;
-            let pool = (env.pool)(strong);
+            let pool = pool_for_job(&h, job.tier, &mut env.pool, now);
             let (image_bytes, text_chars) = sizes(&job.content);
             let previous = out.turns.last().is_some_and(|t| t.failed && t.lines == 0);
             out.turns.push(LinesTurn { n: out.turns.len() as u32 + 1, strong, retries: u32::from(previous), image_bytes, text_chars, ..LinesTurn::default() });
@@ -2115,6 +2124,7 @@ mod tests {
     #[derive(Default)]
     struct Script {
         opened: Cell<u32>,
+        strong_opens: RefCell<Vec<(usize, bool)>>,
         /// Of each turn: the text of its message and whether it had a picture.
         seen: RefCell<Vec<(String, bool)>>,
         events: RefCell<Vec<&'static str>>,
@@ -2132,8 +2142,11 @@ mod tests {
         fn model(&self, asked: &str) -> String {
             asked.into()
         }
-        fn open(&self, _m: &str, _s: &str, _e: &str, _w: Option<&str>) -> LocalFut<'static, Result<Box<dyn Conversation>, String>> {
+        fn open(&self, model: &str, _s: &str, _e: &str, warm: Option<&str>) -> LocalFut<'static, Result<Box<dyn Conversation>, String>> {
             self.0.opened.set(self.0.opened.get() + 1);
+            if model == "sonnet" {
+                self.0.strong_opens.borrow_mut().push((self.0.seen.borrow().len(), warm.is_some()));
+            }
             let s = self.0.clone();
             Box::pin(async move { Ok(Box::new(Conv(s)) as Box<dyn Conversation>) })
         }
@@ -2224,6 +2237,51 @@ mod tests {
             .await;
         let acted = log.borrow().clone();
         Played { out, script, acted }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bench_warms_strong_on_the_fourth_plan_and_uses_a_spare_on_the_sixth() {
+        let case = case("c4");
+        let hook = Hook::Start { utt: 0, goal: case.goals[0].say.clone(), speech_end: None, trust: Trust::User };
+        let script = Rc::new(Script::default());
+        let mut field_ids = Vec::new();
+        *script.agent.borrow_mut() = Some(Box::new(move |text, turn| {
+            let fields = [("Full name", "Dana Reed"), ("Email", "dana@example.com"), ("Company", "Northwind"), ("City", "Lisbon"), ("Team size", "12")];
+            if turn == 0 {
+                field_ids.extend(fields.iter().map(|(field, _)| id(text, "text field", field)));
+            }
+            let line = if let Some((_, value)) = fields.get(turn) {
+                format!("set {} user \"{value}\"\n", field_ids[turn])
+            } else {
+                "done\n".into()
+            };
+            Act::Write(vec![line])
+        }));
+        let ais = Ais::default();
+        ais.add(Rc::new(Fake(script.clone())));
+        let brain = ais.brain(vec![Step::new("claude", "", "")]);
+        let fast = Pool::with_brain(brain.clone(), "haiku", "sys", 0, 0.0);
+        let mut strong = None;
+        let out = LocalSet::new().run_until(async {
+            let mut pool = |is_strong| {
+                if is_strong {
+                    strong.get_or_insert_with(|| {
+                        let pool = Pool::with_brain(brain.clone(), "sonnet", "sys", 1, 0.0);
+                        pool.fill();
+                        pool
+                    }).clone()
+                } else {
+                    fast.clone()
+                }
+            };
+            let mut env = Env { pool: &mut pool, picture: &mut |_| ("aGk=".into(), 0.0), acted: &mut |_| {}, quiet: &mut || true };
+            run_lines(&case, 1, &hook, &Keep::default(), &mut env).await
+        }).await;
+        assert!(out.task.unwrap().correct());
+        assert_eq!(out.turns.iter().map(|turn| turn.strong).collect::<Vec<_>>(), [false, false, false, false, false, true]);
+        let opens = script.strong_opens.borrow();
+        assert_eq!(opens.first(), Some(&(3, true)));
+        assert!(opens.iter().all(|(_, warm)| *warm), "every strong open should be a warm-up");
     }
 
     #[tokio::test(start_paused = true)]

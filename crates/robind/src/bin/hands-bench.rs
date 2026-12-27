@@ -507,11 +507,16 @@ async fn run_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw,
 
         before.turn_started();
         let strong = job.tier == Tier::Strong;
-        let (model, effort) = if strong && o.mode == "shipped" { ("sonnet", "medium") } else { (o.model.as_str(), o.effort.as_str()) };
-        if strong && pools.strong.is_none() {
-            pools.strong = Some(open_pool(&pools.brain, model, effort, o.format));
-        }
-        let pool = if strong { pools.strong.as_ref().expect("made above") } else { &pools.fast };
+        let fast_cfg = (o.model.as_str(), o.effort.as_str());
+        let strong_cfg = if o.mode == "shipped" { ("sonnet", "medium") } else { fast_cfg };
+        let (model, effort) = if strong { strong_cfg } else { fast_cfg };
+        let pool = bench::pool_for_job(&h, job.tier, |strong| {
+            if strong {
+                pools.strong.get_or_insert_with(|| open_pool(&pools.brain, strong_cfg.0, strong_cfg.1, o.format)).clone()
+            } else {
+                pools.fast.clone()
+            }
+        }, now_ms);
         let (image_bytes, text_chars) = bench::sizes(&job.content);
         let t0 = Instant::now();
         let (mut wait, mut first_token) = (None, None);

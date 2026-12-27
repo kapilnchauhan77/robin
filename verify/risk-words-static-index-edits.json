@@ -1,0 +1,8 @@
+[
+  {
+    "file": "crates/robind/build.rs",
+    "find": "let (written, bare, apart) = (word.written, word.bare, word.apart);",
+    "replace": "let (written, bare, apart) = (word.written, word.bare, false);",
+    "why": "The generated index loses Korean spacing flags"
+  }
+]

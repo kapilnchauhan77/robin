@@ -1,0 +1,41 @@
+# made by 100x verify mutate
+# command: SLOTS=2 SLOT_WAIT=43200 slot rtk bypass cargo test --offline --locked -p robind --lib -- generated_index_matches_direct_construction first_sidebar_label_only_tokenizes_the_label
+# defect: crates/robind/build.rs:36 edit: The generated index loses Korean spacing flags
+# exit: 101
+# digest: 6c2db830c1bbec02
+FAIL  risk-words-static-index. a planted defect made the check fail at crates/robind/build.rs:36: edit: The generated index loses Korean spacing flags (exit 101)
+Compiling robind v0.1.0 (<project>/crates/robind)
+warning: field `apart` is never read
+   --> crates/robind/src/risk_words_dictionary.rs:336:16
+    |
+330 | pub(super) struct Word<Text = String> {
+    |                   ---- field in this struct
+...
+336 |     pub(super) apart: bool,
+    |                ^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `robind` (build script) generated 1 warning
+    Finished `test` profile [unoptimized] target(s) in 46.83s
+     Running unittests src/lib.rs (/Volumes/Elements/offload/robin-build/resume-26dec/target-risk-start26/debug/build/robind/e4b1148d0515b3a7/out/robind-e4b1148d0515b3a7)
+
+running 2 tests
+test risk_words::tests::first_sidebar_label_only_tokenizes_the_label ... ok
+test risk_words::tests::generated_index_matches_direct_construction ... FAILED
+
+failures:
+
+---- risk_words::tests::generated_index_matches_direct_construction stdout ----
+
+thread 'risk_words::tests::generated_index_matches_direct_construction' (144246516) panicked at crates/robind/src/risk_words.rs:343:17:
+word forms or spacing differ at bucket 38, entry 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    risk_words::tests::generated_index_matches_direct_construction
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 1699 filtered out; finished in 0.07s
+
+error: test failed, to rerun pass `-p robind --lib`

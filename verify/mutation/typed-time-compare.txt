@@ -1,0 +1,27 @@
+$ python3 -B scripts/test_compare.py
+mutate typed-time-compare
+files scripts/compare.py (lines 163 to 164)
+planted 12 of 20 possible edits (sampled, seed 3, at most 12).
+killed    12. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     12 of 12 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    scripts/compare.py:163  word: "verdict" becomes "Open". exit 1
+  killed    scripts/compare.py:163  word: "Win" becomes "verdict". exit 1
+  killed    scripts/compare.py:163  word: "Win" becomes "Loss". exit 1
+  killed    scripts/compare.py:163  word: "Loss" becomes "Open". exit 1
+  killed    scripts/compare.py:163  word: "Open" becomes "verdict". exit 1
+  killed    scripts/compare.py:163  word: "Open" becomes "Win". exit 1
+  killed    scripts/compare.py:164  word: "verdict" becomes "Win". exit 1
+  killed    scripts/compare.py:164  word: "verdict" becomes "Open". exit 1
+  killed    scripts/compare.py:164  arithmetic: + becomes -. exit 1
+  killed    scripts/compare.py:164  word: "verdict" becomes "Win". exit 1
+  killed    scripts/compare.py:164  word: "verdict" becomes "Loss". exit 1
+  killed    scripts/compare.py:164  word: "verdict" becomes "Open". exit 1

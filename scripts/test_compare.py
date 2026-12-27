@@ -18,6 +18,11 @@ def turns(app, times, path="model", valid=True, right=None, **more):
             for t, ok in zip(times, right)]
 
 
+def typed(app, times, looks, **more):
+    """Turns of C1 that carry the two typed fields. A time that is None stands for a first turn that dispatched nothing."""
+    return [dict(r, typed_dispatch_ms=t, typed_looks=n) for r, t, n in zip(turns(app, [t or 1 for t in times], **more), times, looks)]
+
+
 def row(records, measure="first_command_ms"):
     return next(r for r in compare.rows(records) if r["measure"] == measure)
 
@@ -109,6 +114,62 @@ class Compare(unittest.TestCase):
             with open(log) as f:
                 drawn = [json.loads(line) for line in f]
             self.assertEqual((len(drawn), drawn[0], drawn[0][1]), (2, drawn[1], True), "one program, built from draw.swift")
+
+    def test_a_typed_dispatch_is_a_row_only_for_records_that_carry_the_fields(self):
+        old = turns("robin", [100] * 20) + turns("freefall", [100] * 20)
+        self.assertEqual({r["measure"] for r in compare.rows(old)}, {"first_command_ms", "turn_ms"}, "a result without the fields is as it was")
+        new = typed("robin", [300] * 20, [1] * 20) + typed("freefall", [280] * 20, [3] * 20)
+        self.assertEqual({r["measure"] for r in compare.rows(new)}, {"first_command_ms", "turn_ms", "typed_dispatch_ms", "typed_simulated_ms"})
+        self.assertEqual(row(typed("robin", [300] * 20, [1] * 20), "typed_dispatch_ms")["verdict"], "Open", "one side only")
+        # One field alone is no measure of a typed dispatch: a count without a time makes no row, a time without a count no simulated row.
+        count = [dict(r, typed_looks=1) for r in turns("robin", [100] * 20)]
+        self.assertEqual({r["measure"] for r in compare.rows(count)}, {"first_command_ms", "turn_ms"})
+        time_ = [{k: v for k, v in r.items() if k != "typed_looks"} for r in typed("robin", [300] * 20, [1] * 20)]
+        self.assertEqual({r["measure"] for r in compare.rows(time_)}, {"first_command_ms", "turn_ms", "typed_dispatch_ms"})
+
+    def test_the_simulated_row_prices_every_counted_look_at_24_ms_and_is_never_a_win(self):
+        fast = typed("robin", [300 + i % 3 for i in range(20)], [1] * 20) + typed("freefall", [280 + i % 3 for i in range(20)], [3] * 20)
+        self.assertEqual(row(fast, "typed_dispatch_ms")["verdict"], "No worse", "raw: 20 ms slower")
+        sim = row(fast, "typed_simulated_ms")
+        self.assertEqual(sim["verdict"], "simulated win", "300 + 24 against 280 + 72")
+        self.assertEqual((sim["robin"]["times"][:3], sim["other"]["times"][:3]), ([324, 325, 326], [352, 353, 354]))
+        # Whatever the simulated row says, it says as simulated: a loss, a tie and an open row too.
+        slow = typed("robin", [900] * 20, [1] * 20) + typed("freefall", [280] * 20, [3] * 20)
+        self.assertEqual(row(slow, "typed_simulated_ms")["verdict"], "simulated loss")
+        self.assertEqual(row(typed("robin", [300] * 20, [1] * 20) + typed("freefall", [300] * 20, [1] * 20), "typed_simulated_ms")["verdict"], "simulated no worse")
+        self.assertEqual(row(typed("robin", [300] * 20, [1] * 20), "typed_simulated_ms")["verdict"], "simulated open")
+        table = compare.table(fast).splitlines()
+        priced = [l for l in table if "simulated: typed dispatch + 24 ms a look" in l]
+        raw = [l for l in table if "| typed dispatch |" in l]
+        self.assertEqual((len(priced), len(raw)), (1, 1))
+        self.assertTrue(priced[0].rstrip().endswith("| simulated win |") and "| Win |" not in priced[0])
+        self.assertTrue(raw[0].rstrip().endswith("| No worse |"), "the raw row says what it measured")
+
+    def test_a_missing_value_or_count_of_a_right_run_decides_no_typed_row(self):
+        fast, slow = typed("robin", [300] * 20, [1] * 20), typed("freefall", [900] * 20, [1] * 20)
+        self.assertEqual((row(fast + slow, "typed_dispatch_ms")["verdict"], row(fast + slow, "typed_simulated_ms")["verdict"]), ("Win", "simulated win"))
+        for name in ("typed_dispatch_ms", "typed_looks"):
+            gap = [dict(r, **{name: None}) if i == 0 else r for i, r in enumerate(slow)]
+            for a, b in ((fast, gap), (gap, fast)):
+                self.assertEqual(row(a + b, "typed_simulated_ms")["verdict"], "missing values", name)
+            self.assertEqual(row(fast + gap, "typed_dispatch_ms")["verdict"], "missing values" if name == "typed_dispatch_ms" else "Win", name)
+        # A run that was not right says nothing, and its missing values do not hold the others back.
+        wrong = [dict(r, typed_dispatch_ms=None, typed_looks=None, correct=False) if i == 0 else r for i, r in enumerate(typed("freefall", [900] * 21, [1] * 21))]
+        self.assertEqual((row(fast + wrong, "typed_dispatch_ms")["verdict"], row(fast + wrong, "typed_simulated_ms")["verdict"]), ("Win", "simulated win"))
+        self.assertEqual(row(fast + wrong, "typed_simulated_ms")["other"]["n"], 21)
+        self.assertEqual(len(row(fast + wrong, "typed_simulated_ms")["other"]["times"]), 20)
+
+    def test_typed_rows_are_never_pooled_across_paths_formats_models_or_loads(self):
+        fast, slow = typed("robin", [300] * 20, [1] * 20), typed("freefall", [900] * 20, [1] * 20)
+        for measure in ("typed_dispatch_ms", "typed_simulated_ms"):
+            self.assertEqual(row(typed("robin", [3] * 20, [0] * 20, path="instant") + slow, measure)["verdict"], "other path", measure)
+            self.assertEqual(row(typed("robin", [300] * 20, [1] * 20, effort="high") + slow, measure)["verdict"], "other model", measure)
+            self.assertEqual(row(typed("robin", [300] * 20, [1] * 20, valid=False) + slow, measure)["verdict"], "not valid", measure)
+            self.assertEqual(row(typed("robin", [300] * 20, [1] * 20, assumed_load=True) + slow, measure)["verdict"], "not valid", measure)
+            self.assertEqual(row(fast[1:] + slow, measure)["verdict"], "too few rounds", measure)
+        lines = typed("robin", [300] * 20, [1] * 20, format="lines")
+        rows_ = [r for r in compare.rows(lines + slow) if r["measure"] == "typed_dispatch_ms"]
+        self.assertEqual([(r["format"], r["verdict"]) for r in rows_], [("json", "Open"), ("lines", "Open")], "the other runner has no lines records here")
 
     def test_slower_than_before(self):
         before = turns("robin", [100] * 5)

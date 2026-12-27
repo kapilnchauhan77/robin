@@ -17,6 +17,11 @@
 //! what it cost: those fields are null in the lines format and named in `unavailable`. C6 measures the look schedule of the
 //! JSON format and C7 needs no model: both refuse `--format`.
 //!
+//! C1 and C2 say each goal to the engine as typed (`Engine::on_typed`, the plain words) and their first turn also gives
+//! `typed_dispatch_ms` and `typed_looks`: the time from the typed words to the first action dispatched to the made-up app
+//! (before it does it), and the looks Hands asked for before it. Both are null when that turn dispatched nothing or the app
+//! refused its command. Idle time, the warm-up, drawing pictures and the made-up app's own time are not in it.
+//!
 //! `hands-bench --world C1 --goal 1` is the made-up app for another runner: one JSON request per line on stdin
 //! (`{"do":"look","picture":true}`, `{"do":"act","action":{…}}`, `{"do":"ask","text":"…"}`), one answer per line.
 //!
@@ -302,6 +307,9 @@ struct Turn {
     dropped: u32,
     /// The task ended with this turn, and whether that was the right place.
     end: Option<bool>,
+    /// The engine's time for a first turn of C1 or C2, which then carries the typed fields, and its first dispatched action.
+    typed_engine: Option<f64>,
+    typed: Option<bench::Dispatched>,
 }
 
 impl Turn {
@@ -320,6 +328,9 @@ impl Turn {
 
     fn emit(&self, o: &Opts, base: Value) -> Value {
         let mut b = with(base, self.rec.clone());
+        if let Some(engine) = self.typed_engine {
+            b = with(b, bench::typed_fields(engine, self.typed));
+        }
         b["turn"] = self.n.into();
         o.emit(b, json!({"commands": self.commands, "commands_ok": self.right, "dropped": self.dropped, "correct": self.correct()}))
     }
@@ -328,7 +339,8 @@ impl Turn {
 /// The records of a goal that Robin does without a model, as shipped: an action of its own, or a phrase that Hands runs as a task
 /// of one action on a look and judges as it judges a model's line. None: it needs a model. `first_command_ms` is one interval,
 /// the engine's own time and, for a phrase, Hands' time up to its command. `engine_ms` and `hands_ms` are its parts and are
-/// never added to it again. The time of the made-up app and of the real one are not in it.
+/// never added to it again. The time of the made-up app and of the real one are not in it. In C1 and C2 the first turn also
+/// says how long it took from the typed words to the first action dispatched, and how many looks came first.
 fn instant_goal(o: &Opts, case: &Case, goal: usize, first: &First, first_ms: f64) -> Option<Vec<Value>> {
     let base = || {
         let mut b = o.base("turn", &case.case);
@@ -338,7 +350,10 @@ fn instant_goal(o: &Opts, case: &Case, goal: usize, first: &First, first_ms: f64
     let t = match first {
         First::Instant(a) => {
             let mut t = Turn { n: 1, rec: json!({"path": "instant", "via": "direct", "first_command_ms": first_ms, "turn_ms": first_ms}), ..Turn::default() };
-            t.did(World::new(case.clone(), goal).act(a));
+            let did = World::new(case.clone(), goal).act(a);
+            t.did(did);
+            // The grammar's own action needs no look.
+            t.typed = (!matches!(did, Did::Refused(_))).then_some(bench::Dispatched { ms: 0.0, looks: 0 });
             t
         }
         First::Quick(hook) => {
@@ -347,14 +362,15 @@ fn instant_goal(o: &Opts, case: &Case, goal: usize, first: &First, first_ms: f64
                 "turn_ms": first_ms + r.hands_ms, "ended": r.end.map(|e| e.0), "why": r.why, "model_jobs": r.jobs});
             // A phrase that asks for a model, or does not end, is not a phrase done at once.
             let end = Some(r.end.is_some_and(|e| e.1) && r.jobs == 0);
-            Turn { n: 1, rec, commands: r.commands, right: r.right, wrong: r.wrong, dropped: r.dropped, end }
+            Turn { n: 1, rec, commands: r.commands, right: r.right, wrong: r.wrong, dropped: r.dropped, end, typed: r.typed, ..Turn::default() }
         }
         _ => return None,
     };
+    let t = Turn { typed_engine: bench::typed_case(&case.case).then_some(first_ms), ..t };
     Some(vec![t.emit(o, base())])
 }
 
-async fn run_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw, case: &Case, goal: usize) -> Vec<Value> {
+async fn run_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw, case: &Case, goal: usize, said: &(First, f64)) -> Vec<Value> {
     let mut recs = vec![];
     let base = || {
         let mut b = o.base("turn", &case.case);
@@ -363,7 +379,7 @@ async fn run_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw,
     };
     let say = &case.goals[goal - 1].say;
     let mut w = World::new(case.clone(), goal);
-    let (first, first_ms) = bench::first(case, say).unwrap_or_else(|e| die(2, &e));
+    let (first, first_ms) = said.clone();
     if o.mode == "shipped" {
         if let Some(r) = instant_goal(o, case, goal, &first, first_ms) {
             return r;
@@ -386,7 +402,7 @@ async fn run_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw,
     }
     tokio::time::sleep(o.idle).await;
     if o.format == Format::Lines {
-        return run_lines_goal(o, side, pools, draw, case, goal, &hook).await;
+        return run_lines_goal(o, side, pools, draw, case, goal, &hook, first_ms).await;
     }
 
     let mut h = Hands::new(case.app_index());
@@ -397,7 +413,8 @@ async fn run_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw,
     // Every model and effort that took a part, as "model effort".
     let mut models = BTreeSet::new();
     let mut end: Option<(&'static str, bool)> = None;
-    let mut out = h.on_hook(now_ms(), &hook);
+    let mut before = bench::Before::default();
+    let mut out = before.time(|| h.on_hook(now_ms(), &hook));
     let close = |cur: &mut Option<Turn>, totals: &mut (u32, u32, u32), recs: &mut Vec<Value>| {
         if let Some(t) = cur.take() {
             *totals = (totals.0 + 1, totals.1 + t.commands, totals.2 + t.wrong);
@@ -412,17 +429,22 @@ async fn run_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw,
                     if let Some(a) = acted.take() {
                         settle.push(ms(a));
                     }
+                    before.look();
                     let mut s = w.look(&id, "");
                     let (pic, took) = draw.picture(&s);
                     drawn += took;
                     s["image_b64"] = pic.into();
                     let s = serde_json::from_value(s).expect("the made-up app speaks the protocol");
-                    next.extend(h.on_screen(now_ms(), &s));
+                    next.extend(before.time(|| h.on_screen(now_ms(), &s)));
                 }
                 Out::Send(Outgoing::Act { id, action, .. }) => {
                     let d = w.act(&action);
                     if let Some(t) = &mut cur {
                         t.did(d);
+                        // The app refused the first command: it was dropped, not dispatched.
+                        if t.commands == 1 && matches!(d, Did::Refused(_)) {
+                            t.typed = None;
+                        }
                     }
                     // The words of the app for the same case (docs/PROTOCOL.md, `act_result`).
                     let error = match d {
@@ -478,6 +500,7 @@ async fn run_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw,
             continue;
         };
 
+        before.turn_started();
         let strong = job.tier == Tier::Strong;
         let (model, effort) = if strong && o.mode == "shipped" { ("sonnet", "medium") } else { (o.model.as_str(), o.effort.as_str()) };
         if strong && pools.strong.is_none() {
@@ -503,7 +526,10 @@ async fn run_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw,
         let failed = answer.is_err();
         out = h.on_model_done(now_ms(), &job.id, job.attempt, answer);
         let sent = out.iter().any(|x| matches!(x, Out::Send(Outgoing::Act { .. } | Outgoing::ChoiceCard { .. })));
-        let first_command = sent.then(|| ms(t0));
+        let at = ms(t0);
+        let first_command = sent.then_some(at);
+        // The first turn's first action, before the app does it. A card, a question and a wait (which sends nothing) are not one.
+        let typed = (totals.0 == 0 && out.iter().any(|x| matches!(x, Out::Send(Outgoing::Act { .. })))).then(|| before.reached(at));
         side.read();
         let k = if failed { Tokens::default() } else { side.turns.pop().unwrap_or_default() };
         side.turns.clear();
@@ -519,6 +545,8 @@ async fn run_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw,
                 "wait_session_ms": wait, "first_token_ms": first_token, "first_command_ms": first_command, "turn_ms": turn_ms, "bad_format": bad,
                 "retries": u32::from(bad_before), "input_tokens": k.input, "cache_read_tokens": k.read, "cache_write_tokens": k.write,
                 "output_tokens": k.output, "warm_tokens": std::mem::take(&mut side.warm_tokens), "image_bytes": image_bytes, "text_chars": text_chars}),
+            typed_engine: (totals.0 == 0 && bench::typed_case(&case.case)).then_some(first_ms),
+            typed,
             ..Turn::default()
         };
         // A wait is a command that nothing is sent for.
@@ -533,7 +561,8 @@ async fn run_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw,
 
 /// One goal in the lines format: the library runs it, and this turns what it measured into records. What the worker does not
 /// give stays null. The model ids are those the `claude` in between saw in its init lines while the goal ran.
-async fn run_lines_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw, case: &Case, goal: usize, hook: &Hook) -> Vec<Value> {
+#[allow(clippy::too_many_arguments)]
+async fn run_lines_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut Draw, case: &Case, goal: usize, hook: &Hook, engine_ms: f64) -> Vec<Value> {
     side.read();
     side.turns.clear();
     let strong_cfg = if o.mode == "shipped" { ("sonnet", "medium") } else { (o.model.as_str(), o.effort.as_str()) };
@@ -569,6 +598,9 @@ async fn run_lines_goal(o: &Opts, side: &mut Side, pools: &mut Pools, draw: &mut
         f["effort"] = if t.strong { strong_cfg.1 } else { o.effort.as_str() }.into();
         f["model"] = one.clone().into();
         f["warm_tokens"] = if i == 0 { warm.into() } else { 0.into() };
+        if i == 0 && bench::typed_case(&case.case) {
+            f = with(f, bench::typed_fields(engine_ms, run.typed));
+        }
         recs.push(o.emit(b, f));
     }
     if let Some(t) = &run.task {
@@ -726,13 +758,13 @@ fn main() {
 
 fn drive(o: &Opts, case: &Case, goals: &[usize], draw: &mut Draw, real: Option<&Path>, side: &Path) {
     case.front().unwrap_or_else(|e| die(2, &e));
+    // Each goal is said to a fresh engine once, as the case says it (typed for C1 and C2), and that is what runs.
+    let said: Vec<(First, f64)> = goals.iter().map(|&g| bench::entry(case, &case.goals[g - 1].say).unwrap_or_else(|e| die(2, &e))).collect();
     // What Robin does without a model needs no session, no warm-up and no `claude`.
-    let instant = |g: usize| matches!(bench::first(case, &case.goals[g - 1].say), Ok((First::Instant(_) | First::Quick(_), _)));
-    if o.mode == "shipped" && goals.iter().all(|&g| instant(g)) {
+    if o.mode == "shipped" && said.iter().all(|(f, _)| matches!(f, First::Instant(_) | First::Quick(_))) {
         let mut recs = vec![];
-        for &g in goals {
-            let (first, ms) = bench::first(case, &case.goals[g - 1].say).unwrap_or_else(|e| die(2, &e));
-            recs.extend(instant_goal(o, case, g, &first, ms).unwrap_or_default());
+        for (&g, (first, ms)) in goals.iter().zip(&said) {
+            recs.extend(instant_goal(o, case, g, first, *ms).unwrap_or_default());
             if !o.quiet() {
                 break;
             }
@@ -750,8 +782,8 @@ fn drive(o: &Opts, case: &Case, goals: &[usize], draw: &mut Draw, real: Option<&
         let brain = Brain::claude_only();
         let mut pools = Pools { fast: open_pool(&brain, &o.model, &o.effort, o.format), strong: None, brain, keep: Keep::default() };
         let mut recs = vec![];
-        for &g in goals {
-            recs.extend(run_goal(o, &mut side, &mut pools, draw, case, g).await);
+        for (&g, said) in goals.iter().zip(&said) {
+            recs.extend(run_goal(o, &mut side, &mut pools, draw, case, g, said).await);
             if !o.quiet() {
                 break;
             }

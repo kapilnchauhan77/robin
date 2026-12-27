@@ -13,6 +13,9 @@ the other runner the format of the block it ran in (`pair`, added here). Rows, t
 are made per format, never across: a record without a format is JSON. C6 and C7 need no model and run once, with JSON.
 Each round of C1 to C5 makes model calls on the signed-in account. Without --draw it builds the program that draws the
 screens (evals/hands/bench/draw.swift). `--draw none` sends no pictures and is for tests: not together with --valid.
+The first turn of C1 and C2 may carry `typed_dispatch_ms` and `typed_looks` (typed words to the first action dispatched). They make
+a row of their own, and a second row, labelled simulated, that adds 24 ms for each counted look. Only records that have the fields
+get them. A right run without a time or count in it gives its row no verdict.
 `table` prints the table of older runs. With --against it ends with 1 when a time of Robin got more than 10% worse.
 """
 import argparse
@@ -71,15 +74,35 @@ def key(r):
     return (r["case"], str(r["goal"]), r["mode"])
 
 
+# What each counted look costs in the simulated typed row. It is a price put on a count, not a time that was measured.
+READ_MS = 24
+# Typed, Return to the first action (PLAN row 35): the first turn of C1 and C2 carries `typed_dispatch_ms` and `typed_looks`, both
+# numbers or both null. A row exists only for records that have the keys, so a result without them is as it was.
+TYPED = ["typed_dispatch_ms", "typed_simulated_ms"]
+SIMULATED = "typed_simulated_ms"
+LABELS = {SIMULATED: "simulated: typed dispatch + %g ms a look" % READ_MS}
+
 # What is measured for each kind of record.
-MEASURES = {"turn": ["first_command_ms", "turn_ms"], "task": ["task_ms"], "settle": ["delay_ms"], "phrase": ["dispatch_ms"]}
+MEASURES = {"turn": ["first_command_ms", "turn_ms"] + TYPED, "task": ["task_ms"], "settle": ["delay_ms"], "phrase": ["dispatch_ms"]}
+
+
+def priced(r):
+    """The record with the time of its first action plus READ_MS for each look counted before it. Only a record that has both
+    numbers gets one: a missing count is not 0 looks."""
+    if "typed_dispatch_ms" not in r or "typed_looks" not in r:
+        return r
+    t, n = r["typed_dispatch_ms"], r["typed_looks"]
+    ok = all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (t, n))
+    return dict(r, **{SIMULATED: t + READ_MS * n if ok else None})
 
 
 def cells(records):
     """{(case, goal, mode, format, measure): {app: [record, ...]}}. Two formats are two rows, whatever else they share."""
     out = {}
-    for r in records:
+    for r in map(priced, records):
         for m in MEASURES.get(r["kind"], []):
+            if m in TYPED and m not in r:
+                continue
             out.setdefault(key(r) + (fmt(r), m), {}).setdefault(r["app"], []).append(r)
     return out
 
@@ -120,6 +143,8 @@ def rows(records):
         row = {"case": case, "goal": goal, "mode": mode, "format": form, "measure": measure, "robin": a, "other": b, "low": None, "high": None}
         if kind == "settle" and a["n"] and b["n"] and bool(a["times"]) != bool(b["times"]):
             row["verdict"] = "Win" if a["times"] else "Loss"  # one of them planned on the old screen
+        elif measure in TYPED and any(r["correct"] and r.get(measure) is None for rs in by.values() for r in rs):
+            row["verdict"] = "missing values"  # a right run with no time or count is not left out of the row
         elif not a["times"] or not b["times"]:
             row["verdict"] = "Open"
         elif a["path"] != b["path"]:
@@ -138,6 +163,8 @@ def rows(records):
                 row["verdict"] = "too few rounds"
             else:
                 row["verdict"] = verdict(row["low"], row["high"], pct(b["times"], 0.5))
+        if measure == SIMULATED and row["verdict"] in ("Win", "No worse", "Loss", "Open"):
+            row["verdict"] = "simulated " + row["verdict"].lower()
         out.append(row)
     return sorted(out, key=lambda r: (r["case"], r["goal"], r["format"] != "json", r["format"], r["mode"] != "shipped", r["measure"]))
 
@@ -164,7 +191,7 @@ def table(records):
     lines = [head, ["---"] * len(head)]
     for r in done:
         diff = "-" if r["low"] is None else "%s to %s" % (show_ms(r["low"]), show_ms(r["high"]))
-        cols = [r["case"], r["goal"], r["mode"]] + ([r["format"]] if several else []) + [r["measure"][:-3].replace("_", " ")]
+        cols = [r["case"], r["goal"], r["mode"]] + ([r["format"]] if several else []) + [LABELS.get(r["measure"], r["measure"][:-3].replace("_", " "))]
         lines.append(cols + show_side(r["robin"]) + show_side(r["other"]) + [diff, r["verdict"]])
     text = "\n".join("| " + " | ".join(x) + " |" for x in lines) + "\n"
     share = []

@@ -302,6 +302,88 @@ fn the_model_path_asks_a_model_even_for_a_phrase_that_robin_does_at_once() {
     assert_eq!(of(&r, "turn")[0]["via"], "quick");
 }
 
+/// The two typed fields of a first turn of C1 or C2: both numbers (time, looks) or both null. A record without the keys fails here.
+fn typed(t: &Value) -> Option<(f64, u64)> {
+    assert!(t.get("typed_dispatch_ms").is_some() && t.get("typed_looks").is_some(), "no typed fields: {t}");
+    match (t["typed_dispatch_ms"].as_f64(), t["typed_looks"].as_u64()) {
+        (Some(ms), Some(looks)) => Some((ms, looks)),
+        (None, None) => None,
+        _ => panic!("one typed field alone: {t}"),
+    }
+}
+
+fn no_private_words(r: &[Value], o: &Output) {
+    let all = format!("{}{}", r.iter().map(Value::to_string).collect::<String>(), String::from_utf8_lossy(&o.stderr)).to_lowercase();
+    for word in ["wikipedia", "porto", "train", "new tab", "pressing", "goal:"] {
+        assert!(!all.contains(word), "{word} in {all}");
+    }
+}
+
+#[test]
+fn a_typed_goal_done_at_once_says_how_long_to_its_first_action_and_how_many_looks_came_first() {
+    let home = Home::new("typed-instant");
+    for format in ["json", "lines"] {
+        let o = bench_without_claude(&home, &["--case", "C1", "--path", "shipped", "--format", format]);
+        let r = records(&o);
+        let turns = of(&r, "turn");
+        // Search the web and open a new tab are tasks of one action on a look. Go to Wikipedia is the grammar's own: no look.
+        let got: Vec<_> = turns.iter().map(|t| typed(t).unwrap_or_else(|| panic!("{format}: dispatched, so measured: {t}"))).collect();
+        assert_eq!(got.iter().map(|g| g.1).collect::<Vec<_>>(), [1, 0, 1], "{format}: each goal counts its own looks");
+        for (t, (ms, _)) in turns.iter().zip(&got) {
+            // The engine, then Hands up to its command: the same interval as first_command_ms, not added to it again.
+            assert_eq!(*ms, t["first_command_ms"].as_f64().unwrap(), "{format}: {t}");
+            assert!(*ms > 0.0 && *ms <= t["turn_ms"].as_f64().unwrap() + 1e-6, "{format}: {t}");
+        }
+        no_private_words(&r, &o);
+    }
+}
+
+#[test]
+fn a_typed_goal_of_the_model_path_counts_the_look_and_the_turn_and_leaves_the_other_cases_alone() {
+    let home = Home::new("typed-model");
+    for (case, goal, label, name) in [("C1", "2", "Wikipedia", "link"), ("C2", "3", "New Tab", "button")] {
+        let o = bench(&home, label, &["--case", case, "--goals", goal, "--path", "model", "--assume-load", "4"]);
+        let r = records(&o);
+        let t = of(&r, "turn")[0];
+        let (ms, looks) = typed(t).unwrap_or_else(|| panic!("{case} {name}: {t}"));
+        assert_eq!((looks, &t["correct"]), (1, &json!(true)), "{case}: one look, then the plan");
+        // The engine, Hands before the turn and the turn itself: never less than the turn alone.
+        assert!(ms >= t["first_command_ms"].as_f64().unwrap() && ms.is_finite(), "{case}: {t}");
+        no_private_words(&r, &o);
+        let o = bench_lines(&home, label, &["--case", case, "--goals", goal, "--path", "model", "--assume-load", "4"]);
+        let r = records(&o);
+        let t = of(&r, "turn")[0];
+        let (ms, looks) = typed(t).unwrap_or_else(|| panic!("{case} lines: {t}"));
+        assert!(looks == 1 && ms > 0.0 && ms.is_finite(), "{case} lines: {t}");
+        if let Some(c) = t["first_command_ms"].as_f64() {
+            assert!(ms >= c, "{case} lines: the turn alone is less than the whole: {t}");
+        }
+    }
+    // Only the first turn of C1 and C2 has them.
+    let rows = "Water the plants|Call the school";
+    for r in [records(&bench(&home, rows, &["--case", "C5", "--path", "model"])), records(&bench_lines(&home, rows, &["--case", "C5", "--path", "model"]))] {
+        assert!(of(&r, "turn").len() >= 3 && of(&r, "turn").iter().all(|t| t.get("typed_dispatch_ms").is_none() && t.get("typed_looks").is_none()), "{r:?}");
+    }
+}
+
+#[test]
+fn a_typed_goal_that_dispatches_nothing_or_whose_command_is_dropped_has_two_nulls_and_no_zero() {
+    let home = Home::new("typed-none");
+    // The model finds nothing to press ("Zzz" is on no screen): no action at all, in three goals one after the other.
+    let r = records(&bench(&home, "Zzz", &["--case", "C1", "--path", "model", "--assume-load", "4"]));
+    let turns = of(&r, "turn");
+    assert_eq!(turns.len(), 3);
+    assert!(turns.iter().all(|t| typed(t).is_none() && t["commands"] == 0), "nothing dispatched in any goal, and none carries over from another: {turns:?}");
+    let r = records(&bench(&home, "Wikipedia", &["--case", "C2", "--goals", "2", "--path", "model", "--assume-load", "4"]));
+    assert!(typed(of(&r, "turn")[0]).is_none(), "the made-up link is a picture: the fake model has no element to press");
+    // Back is switched off on the start page: the app refuses the command, and a refused command is not a dispatch.
+    let r = records(&bench(&home, "Back", &["--case", "C1", "--goals", "1", "--path", "model", "--assume-load", "4"]));
+    let t = of(&r, "turn")[0];
+    assert_eq!((t["commands"].as_u64(), t["dropped"].as_u64(), typed(t)), (Some(1), Some(1), None), "{t}");
+    let r = records(&bench_lines(&home, "", &["--case", "C1", "--goals", "1", "--path", "model", "--assume-load", "4"]));
+    assert!(typed(of(&r, "turn")[0]).is_none(), "the lines format: done, and no command");
+}
+
 #[test]
 fn the_phrases_of_c7_are_heard_with_the_app_in_front_and_say_what_was_dispatched() {
     let home = Home::new("c7");

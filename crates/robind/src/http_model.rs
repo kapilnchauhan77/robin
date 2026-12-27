@@ -81,6 +81,8 @@ pub struct Route {
     pub row: &'static Row,
     pub origin: Origin,
     key: Option<Rc<Secret>>,
+    /// The user allowed plain `http` to this machine of their network.
+    network: bool,
 }
 
 impl Route {
@@ -174,7 +176,20 @@ struct Inner {
     /// What refusals taught, by provider, address and model: the lowest effort a model took, and the context it held. Ids
     /// and numbers only, and only for this run of robind.
     learned: RefCell<HashMap<String, Learned>>,
+    /// The connection made at the wake word, or the task making it, by provider.
+    warm: RefCell<HashMap<&'static str, Warm>>,
+    /// When each provider and address was last dialed ahead of a request.
+    dialed: RefCell<HashMap<String, Instant>>,
 }
+
+/// A connection made ahead of the request of one provider, and the task that makes it, waits with it, and closes it.
+struct Warm {
+    task: tokio::task::AbortHandle,
+    ahead: Option<http::Preconnect>,
+}
+
+/// At most one connection ahead of a request for each provider and address in this time.
+const WARM_EVERY: Duration = http::PRECONNECT_LIFE;
 
 /// What one model at one address told robind about itself by refusing a request.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -222,6 +237,8 @@ impl ProviderHub {
             retry: Cell::new(Retry::default()),
             opencode_at: RefCell::new(Rc::new(crate::opencode::find_opencode)),
             learned: RefCell::default(),
+            warm: RefCell::default(),
+            dialed: RefCell::default(),
         }))
     }
 
@@ -275,7 +292,9 @@ impl ProviderHub {
         let signature = |hub: &ProviderHub, row: &Row| (hub.address(row).map(|o| format!("{}{}", o.canonical(), o.base)), hub.images(row));
         let before: Vec<_> = TABLE.iter().map(|r| signature(self, r)).collect();
         *self.0.cfg.borrow_mut() = Cfg { map: s.providers.value.clone(), refused: s.refused_providers.clone() };
-        TABLE.iter().zip(before).filter(|(r, b)| signature(self, r) != *b).map(|(r, _)| r.id).collect()
+        let changed: Vec<&'static str> = TABLE.iter().zip(before).filter(|(r, b)| signature(self, r) != *b).map(|(r, _)| r.id).collect();
+        changed.iter().for_each(|id| self.drop_warm(id));
+        changed
     }
 
     /// The address a provider is asked at: its fixed one, or the user's. None: there is none, and none is guessed.
@@ -355,6 +374,7 @@ impl ProviderHub {
         let prefix = format!("{id} ");
         self.0.items.borrow_mut().retain(|k, _| !k.starts_with(&prefix));
         self.0.faults.borrow_mut().retain(|k, _| *k != id);
+        self.drop_warm(id);
     }
 
     /// Reads the items of one provider, or of every one, again. The first call marks the Keychain as read.
@@ -376,6 +396,14 @@ impl ProviderHub {
     /// Whether a request to `id` may go out now, and with what. The Keychain item of the address in use is looked up
     /// each time (from memory while fresh), so a new address has no consent and the old key stays where it was.
     pub async fn route(&self, id: &str) -> Result<Route, &'static str> {
+        let r = self.route_now(id).await;
+        if r.is_err() {
+            self.drop_warm(id);
+        }
+        r
+    }
+
+    async fn route_now(&self, id: &str) -> Result<Route, &'static str> {
         let row = providers::table(id).ok_or("no_provider")?;
         let origin = self.address(row).ok_or("not_approved")?;
         let Some(item) = self.item(&account(row, &origin)).await? else {
@@ -401,7 +429,61 @@ impl ProviderHub {
         if needs_key && key.is_none() {
             return Err("no_key");
         }
-        Ok(Route { row, origin, key })
+        Ok(Route { row, origin, key, network })
+    }
+
+    /// The wake word was heard for the provider the next request goes to: one connection to its address is made now, so
+    /// that request needs no handshake. Nothing is written to it. It is made only if a request would be allowed now, at
+    /// most once in [`WARM_EVERY`] for an address, and it is closed when it is not used within [`http::PRECONNECT_LIFE`]
+    /// or when the key, the address or the consent changes. A failure leaves nothing behind. Needs a `LocalSet`.
+    pub fn warm(&self, row: &'static Row) {
+        if self.0.warm.borrow().contains_key(row.id) {
+            return;
+        }
+        let hub = self.clone();
+        let task = tokio::task::spawn_local(async move { hub.dial_ahead(row).await });
+        self.0.warm.borrow_mut().insert(row.id, Warm { task: task.abort_handle(), ahead: None });
+    }
+
+    async fn dial_ahead(&self, row: &'static Row) {
+        if let Ok(route) = self.route(row.id).await {
+            let at = format!("{} {}", row.id, route.origin.canonical());
+            let due = {
+                let mut dialed = self.0.dialed.borrow_mut();
+                dialed.retain(|_, t| t.elapsed() < WARM_EVERY);
+                let due = !dialed.contains_key(&at);
+                if due {
+                    dialed.insert(at, Instant::now());
+                }
+                due
+            };
+            if due {
+                if let Ok(ahead) = http::preconnect(&route.origin, route.key.is_some(), route.network, &self.0.limits.get()).await {
+                    if let Some(w) = self.0.warm.borrow_mut().get_mut(row.id) {
+                        w.ahead = Some(ahead);
+                    }
+                    tokio::time::sleep(http::PRECONNECT_LIFE).await;
+                }
+            }
+        }
+        // Done or nothing to do. When the request or a change took the slot first, this task is already gone.
+        self.0.warm.borrow_mut().remove(row.id);
+    }
+
+    /// Closes the connection ahead of a request, or stops the one being made.
+    pub fn drop_warm(&self, id: &str) {
+        let gone = self.0.warm.borrow_mut().remove(id);
+        if let Some(w) = gone {
+            w.task.abort();
+        }
+    }
+
+    /// The connection ahead of a request to `route`, if one is ready. One still being made is stopped: the request does
+    /// not wait for it.
+    fn take_ahead(&self, route: &Route) -> Option<http::Preconnect> {
+        let w = self.0.warm.borrow_mut().remove(route.row.id)?;
+        w.task.abort();
+        w.ahead.filter(|a| *a.origin() == route.origin)
     }
 
     pub(crate) fn fault(&self, row: &Row, what: &str) {
@@ -530,6 +612,7 @@ impl ProviderHub {
         if what == "bad_key" {
             // The key is read again from the Keychain at the next request.
             self.0.items.borrow_mut().remove(&account(route.row, &route.origin));
+            self.drop_warm(route.row.id);
         }
         self.fault(route.row, what);
     }
@@ -606,6 +689,14 @@ impl Backend for HttpBackend {
 
     fn model(&self, _asked: &str) -> String {
         self.hub.default_model(self.row.id)
+    }
+
+    fn wake(&self) {
+        self.hub.warm(self.row);
+    }
+
+    fn cool(&self) {
+        self.hub.drop_warm(self.row.id);
     }
 
     /// A conversation that opens makes no request, so a warm-up message is not sent: nothing of the user's leaves until
@@ -784,7 +875,8 @@ impl Conv {
         };
         let req = Request { path, accept, body: Some(&body), headers: route.headers(), auth: route.auth() };
         let limits = self.hub.0.limits.get();
-        let mut resp = http::send(&route.origin, &req, &limits).await.map_err(|f| Failed::of(fail(f)))?;
+        let ahead = self.hub.take_ahead(&route);
+        let mut resp = http::send_on(&route.origin, &req, &limits, ahead).await.map_err(|f| Failed::of(fail(f)))?;
         if resp.status != 200 {
             let raw = resp.body.all(8192).await.unwrap_or_default();
             let text = String::from_utf8_lossy(&raw);
@@ -1184,6 +1276,10 @@ fn unpack(text: &str, end: bool) -> String {
     }
     out
 }
+
+#[cfg(test)]
+#[path = "http_warm_tests.rs"]
+mod warm_tests;
 
 #[cfg(test)]
 mod tests {

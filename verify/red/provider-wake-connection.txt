@@ -1,0 +1,29 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- http_model::warm_tests
+# defect: crates/robind/src/brain.rs:1040 edit: Drop the head instead of the warm fallback when it is removed.
+# exit: 101
+# digest: 6d020ed2929591b3
+FAIL  provider-wake-connection. a planted defect made the check fail at crates/robind/src/brain.rs:1040: edit: Drop the head instead of the warm fallback when it is removed. (exit 101)
+running 12 tests
+robind: provider custom-openai stream ended without its end mark
+.......robind: brain custom-openai unavailable (custom), using custom
+ 7/12
+http_model::warm_tests::removing_a_fallback_closes_its_wake_connection_without_a_request --- FAILED
+....
+failures:
+
+---- http_model::warm_tests::removing_a_fallback_closes_its_wake_connection_without_a_request stdout ----
+
+thread 'http_model::warm_tests::removing_a_fallback_closes_its_wake_connection_without_a_request' (143639181) panicked at crates/robind/src/http_warm_tests.rs:450:9:
+assertion `left == right` failed: a removed fallback must lose its connection
+  left: 1
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    http_model::warm_tests::removing_a_fallback_closes_its_wake_connection_without_a_request
+
+test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 1573 filtered out; finished in 0.64s
+
+error: test failed, to rerun pass `-p robind --lib`

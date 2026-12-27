@@ -9,6 +9,7 @@ use crate::settings::Where;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use tokio::time::Instant;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -273,12 +274,18 @@ pub fn allowed(origin: &Origin, has_key: bool, network_ok: bool) -> Result<(), F
     }
 }
 
-async fn connect(origin: &Origin, limits: &Limits) -> Result<Box<dyn Stream>, Fail> {
+/// Plain `http` goes only where its name says: this Mac to this Mac, the user's network to this Mac or the network.
+fn address_ok(place: Where, ip: IpAddr) -> bool {
+    matches!((place, ip_place(ip)), (Where::ThisMac, Where::ThisMac) | (Where::Network, Where::ThisMac | Where::Network))
+}
+
+/// The connection, and the address it reached.
+async fn connect(origin: &Origin, limits: &Limits) -> Result<(Box<dyn Stream>, IpAddr), Fail> {
     let place = origin.place();
     let work = async {
         let addrs: Vec<SocketAddr> = tokio::net::lookup_host((origin.host.as_str(), origin.port)).await.map_err(|_| Fail::Offline)?.collect();
         // Plain `http` goes only where its name says: a name that resolves elsewhere is refused before any connection.
-        if !origin.tls && addrs.iter().any(|a| !matches!((place, ip_place(a.ip())), (Where::ThisMac, Where::ThisMac) | (Where::Network, Where::ThisMac | Where::Network))) {
+        if !origin.tls && addrs.iter().any(|a| !address_ok(place, a.ip())) {
             return Err(Fail::Refused);
         }
         let tcp = first_ok(addrs, TcpStream::connect::<SocketAddr>)
@@ -286,15 +293,51 @@ async fn connect(origin: &Origin, limits: &Limits) -> Result<Box<dyn Stream>, Fa
             .map_err(|e| if e.kind() == std::io::ErrorKind::ConnectionRefused && place == Where::ThisMac { Fail::NotRunning } else { Fail::Offline })?;
         let _ = tcp.set_nodelay(true);
         keepalive(&tcp);
+        let peer = tcp.peer_addr().map_err(|_| Fail::Offline)?.ip();
         if !origin.tls {
-            return Ok(Box::new(tcp) as Box<dyn Stream>);
+            return Ok((Box::new(tcp) as Box<dyn Stream>, peer));
         }
         let name = rustls::pki_types::ServerName::try_from(origin.host.clone()).map_err(|_| Fail::Protocol)?;
         let connector = tokio_rustls::TlsConnector::from(tls_config().ok_or(Fail::Tls)?);
         let tls = connector.connect(name, tcp).await.map_err(|e| if e.get_ref().is_some_and(|i| i.is::<rustls::Error>()) { Fail::Tls } else { Fail::Offline })?;
-        Ok(Box::new(tls) as Box<dyn Stream>)
+        Ok((Box::new(tls) as Box<dyn Stream>, peer))
     };
     tokio::time::timeout(limits.connect, work).await.map_err(|_| Fail::Offline)?
+}
+
+/// How long a connection made ahead of its request waits for it, then is closed.
+pub const PRECONNECT_LIFE: Duration = Duration::from_secs(20);
+
+/// One connection made before its request, with nothing written to it: no key, no head, no body. [`send_on`] uses it
+/// only for the origin it was made for, while it is young, and only if the other side has sent nothing and not closed.
+pub struct Preconnect {
+    origin: Origin,
+    stream: Box<dyn Stream>,
+    peer: IpAddr,
+    made: Instant,
+}
+
+impl Preconnect {
+    pub fn origin(&self) -> &Origin {
+        &self.origin
+    }
+
+    /// The stream, if a request to `origin` may still have it. Else it is dropped and so closed.
+    async fn reuse(mut self, origin: &Origin) -> Option<Box<dyn Stream>> {
+        if self.origin != *origin || self.made.elapsed() >= PRECONNECT_LIFE || !(origin.tls || address_ok(origin.place(), self.peer)) {
+            return None;
+        }
+        // A read that finds a byte or the end of the connection means it is not a fresh one. Pending means it is.
+        let mut probe = [0u8; 1];
+        tokio::time::timeout(Duration::ZERO, self.stream.read(&mut probe)).await.is_err().then_some(self.stream)
+    }
+}
+
+/// Opens a connection for a request to come, with the checks `send` makes before it dials, and sends nothing over it.
+pub async fn preconnect(origin: &Origin, has_key: bool, network_ok: bool, limits: &Limits) -> Result<Preconnect, Fail> {
+    allowed(origin, has_key, network_ok)?;
+    let (stream, peer) = connect(origin, limits).await?;
+    Ok(Preconnect { origin: origin.clone(), stream, peer, made: Instant::now() })
 }
 
 /// The request as bytes. It may hold the key, so it is wiped when dropped.
@@ -361,6 +404,11 @@ impl Response {
 
 /// Makes the request and reads the head of the answer. Dropping what it returns closes the connection.
 pub async fn send(origin: &Origin, req: &Request<'_>, limits: &Limits) -> Result<Response, Fail> {
+    send_on(origin, req, limits, None).await
+}
+
+/// [`send`] over `ahead` when it is still good for `origin`. Otherwise it dials as `send` does, and `ahead` is closed.
+pub async fn send_on(origin: &Origin, req: &Request<'_>, limits: &Limits, ahead: Option<Preconnect>) -> Result<Response, Fail> {
     // The last line of defence: whoever calls, a key does not leave over plain http.
     if req.auth.iter().any(|a| match a {
         Auth::Local(_) => !loopback_literal(origin),
@@ -368,7 +416,14 @@ pub async fn send(origin: &Origin, req: &Request<'_>, limits: &Limits) -> Result
     }) {
         return Err(Fail::Refused);
     }
-    let mut stream = connect(origin, limits).await?;
+    let reused = match ahead {
+        Some(a) => a.reuse(origin).await,
+        None => None,
+    };
+    let mut stream = match reused {
+        Some(s) => s,
+        None => connect(origin, limits).await?.0,
+    };
     {
         let bytes = write_request(origin, req);
         stream.write_all(&bytes.0).await.map_err(|_| Fail::Offline)?;

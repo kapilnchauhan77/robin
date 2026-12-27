@@ -1,0 +1,29 @@
+# made by 100x verify mutate
+# command: bash verify/intent-cost.sh
+# defect: crates/robind/src/engine.rs:361 edit: Refuse named stops using cancel or end before reaching the existing matcher.
+# exit: 1
+# digest: d2b45866f76c7dd7
+FAIL  intent-cost-routing. a planted defect made the check fail at crates/robind/src/engine.rs:361: edit: Refuse named stops using cancel or end before reaching the existing matcher. (exit 1)
+[slot] all 2 slots busy, waiting in line
+
+running 4 tests
+.. 2/4
+engine::tests::intent_cost_named_stop_boundaries --- FAILED
+.
+failures:
+
+---- engine::tests::intent_cost_named_stop_boundaries stdout ----
+
+thread 'engine::tests::intent_cost_named_stop_boundaries' (156393382) panicked at crates/robind/src/engine.rs:5043:13:
+assertion `left == right` failed: case 1
+  left: false
+ right: true
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    engine::tests::intent_cost_named_stop_boundaries
+
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 1756 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p robind --lib`

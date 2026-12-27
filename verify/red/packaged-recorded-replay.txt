@@ -1,0 +1,105 @@
+# made by 100x verify mutate
+# command: rtk proxy bash verify/headless.sh bench
+# defect: native/macos/Robin/Sources/Ears.swift:1505 edit: A repeated analyzer final for the same audio is scored a second time.
+# exit: 1
+# digest: dd49275451c14693
+FAIL  packaged-recorded-replay. a planted defect made the check fail at native/macos/Robin/Sources/Ears.swift:1505: edit: A repeated analyzer final for the same audio is scored a second time. (exit 1)
+native/macos/Robin/Sources/Ears.swift:1502:16: warning: immutable value 'capture' was never used; consider replacing with '_' or removing it [#NoUsage]
+1500 |         if paused || heard < dropUntil { return }
+1501 |         #if ROBIN_PACKAGED_VOICE_BENCH
+1502 |         if let capture = replayCapture, final, let end = parts.last(where: { Ears.hasWords($0.text) })?.end,
+     |                `- warning: immutable value 'capture' was never used; consider replacing with '_' or removing it [#NoUsage]
+1503 |            end.isFinite, end > 0 {
+1504 |             // A forced finalization can repeat a result whose audio is already committed.
+
+native/macos/Robin/Sources/Ears.swift:2089:56: warning: capture of 'buf' with non-Sendable type 'AVAudioPCMBuffer' in a '@Sendable' closure [#SendableClosureCaptures]
+2087 |         let status = conv.convert(to: out, error: nil) { _, st in
+2088 |             if fed { st.pointee = .noDataNow; return nil }
+2089 |             fed = true; st.pointee = .haveData; return buf
+     |                                                        `- warning: capture of 'buf' with non-Sendable type 'AVAudioPCMBuffer' in a '@Sendable' closure [#SendableClosureCaptures]
+2090 |         }
+2091 |         if status == .error { failure?() }
+
+/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk/System/Library/Frameworks/AVFAudio.framework/Headers/AVAudioBuffer.h:67:12: note: class 'AVAudioPCMBuffer' does not conform to the 'Sendable' protocol
+ 65 | */
+ 66 | API_AVAILABLE(macos(10.10), ios(8.0), watchos(2.0), tvos(9.0))
+ 67 | @interface AVAudioPCMBuffer : AVAudioBuffer
+    |            `- note: class 'AVAudioPCMBuffer' does not conform to the 'Sendable' protocol
+ 68 | 
+ 69 | /*!	@method initWithPCMFormat:frameCapacity:
+
+native/macos/Robin/Sources/Ears.swift:2:1: warning: add '@preconcurrency' to treat 'Sendable'-related errors from module 'AVFAudio' as warnings [#AddPreconcurrencyImport]
+   1 | import Foundation
+   2 | import AVFoundation
+     | `- warning: add '@preconcurrency' to treat 'Sendable'-related errors from module 'AVFAudio' as warnings [#AddPreconcurrencyImport]
+   3 | import Speech
+   4 | 
+
+native/macos/Robin/Sources/Ears.swift:2088:16: warning: reference to captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+2086 |         var fed = false
+2087 |         let status = conv.convert(to: out, error: nil) { _, st in
+2088 |             if fed { st.pointee = .noDataNow; return nil }
+     |                `- warning: reference to captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+2089 |             fed = true; st.pointee = .haveData; return buf
+2090 |         }
+
+native/macos/Robin/Sources/Ears.swift:2089:13: warning: mutation of captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+2087 |         let status = conv.convert(to: out, error: nil) { _, st in
+2088 |             if fed { st.pointee = .noDataNow; return nil }
+2089 |             fed = true; st.pointee = .haveData; return buf
+     |             `- warning: mutation of captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+2090 |         }
+2091 |         if status == .error { failure?() }
+
+native/macos/Robin/Sources/ReviewDictationRecorder.swift:204:24: warning: capture of 'buffer' with non-Sendable type 'AVAudioPCMBuffer' in a '@Sendable' closure [#SendableClosureCaptures]
+202 |                 fed = true
+203 |                 status.pointee = .haveData
+204 |                 return buffer
+    |                        `- warning: capture of 'buffer' with non-Sendable type 'AVAudioPCMBuffer' in a '@Sendable' closure [#SendableClosureCaptures]
+205 |             }
+206 |             if outcome != .error, converted.frameLength > 0 { continuation.yield(AnalyzerInput(buffer: converted)) }
+
+/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk/System/Library/Frameworks/AVFAudio.framework/Headers/AVAudioBuffer.h:67:12: note: class 'AVAudioPCMBuffer' does not conform to the 'Sendable' protocol
+ 65 | */
+ 66 | API_AVAILABLE(macos(10.10), ios(8.0), watchos(2.0), tvos(9.0))
+ 67 | @interface AVAudioPCMBuffer : AVAudioBuffer
+    |            `- note: class 'AVAudioPCMBuffer' does not conform to the 'Sendable' protocol
+ 68 | 
+ 69 | /*!	@method initWithPCMFormat:frameCapacity:
+
+native/macos/Robin/Sources/ReviewDictationRecorder.swift:1:1: warning: add '@preconcurrency' to treat 'Sendable'-related errors from module 'AVFAudio' as warnings [#AddPreconcurrencyImport]
+  1 | import AVFoundation
+    | `- warning: add '@preconcurrency' to treat 'Sendable'-related errors from module 'AVFAudio' as warnings [#AddPreconcurrencyImport]
+  2 | import Speech
+  3 | 
+
+native/macos/Robin/Sources/ReviewDictationRecorder.swift:201:20: warning: reference to captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+199 |             var fed = false
+200 |             let outcome = converter.convert(to: converted, error: nil) { _, status in
+201 |                 if fed { status.pointee = .noDataNow; return nil }
+    |                    `- warning: reference to captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+202 |                 fed = true
+203 |                 status.pointee = .haveData
+
+native/macos/Robin/Sources/ReviewDictationRecorder.swift:202:17: warning: mutation of captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+200 |             let outcome = converter.convert(to: converted, error: nil) { _, status in
+201 |                 if fed { status.pointee = .noDataNow; return nil }
+202 |                 fed = true
+    |                 `- warning: mutation of captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+203 |                 status.pointee = .haveData
+204 |                 return buffer
+
+native/macos/Robin/Sources/VoiceLanguage.swift:102:9: warning: 'nonisolated(unsafe)' is unnecessary for a constant with 'Sendable' type 'Progress', consider removing it
+100 |     func install(_ locale: String, progress: @escaping @Sendable (Double) -> Void) async throws {
+101 |         guard let req = try await AssetInventory.assetInstallationRequest(supporting: [transcriber(locale)]) else { return }
+102 |         nonisolated(unsafe) let p = req.progress
+    |         `- warning: 'nonisolated(unsafe)' is unnecessary for a constant with 'Sendable' type 'Progress', consider removing it
+103 |         let watch = Task { while !Task.isCancelled { progress(p.fractionCompleted); try? await Task.sleep(for: .milliseconds(250)) } }
+104 |         defer { watch.cancel() }
+
+[#AddPreconcurrencyImport]: <https://docs.swift.org/compiler/documentation/diagnostics/add-preconcurrency-import>
+[#NoUsage]: <https://docs.swift.org/compiler/documentation/diagnostics/no-usage>
+[#SendableClosureCaptures]: <https://docs.swift.org/compiler/documentation/diagnostics/sendable-closure-captures>
+Traceback (most recent call last):
+  File "<stdin>", line 14, in <module>
+AssertionError

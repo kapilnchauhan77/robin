@@ -6,7 +6,10 @@ enum Headless {
         let version = "--version"
         let list = "--list-models"
         let bench = "--transcribe-bench"
-        if arguments.contains(where: { $0 == bench || $0.hasPrefix(bench + "=") || $0 == "--locale" || $0.hasPrefix("--locale=") }) {
+        if arguments.contains(where: {
+            $0 == bench || $0.hasPrefix(bench + "=") || $0 == "--locale" || $0.hasPrefix("--locale=") ||
+                $0 == "--live" || $0.hasPrefix("--live=")
+        }) {
             runTranscribeBench(arguments)
         }
         guard arguments.contains(where: {

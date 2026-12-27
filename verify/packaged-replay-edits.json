@@ -1,0 +1,8 @@
+[
+  {
+    "file": "native/macos/Robin/Sources/Ears.swift",
+    "find": "            guard end > capture.lastResultEnd else { return }\n",
+    "replace": "",
+    "why": "A repeated analyzer final for the same audio is scored a second time."
+  }
+]

@@ -97,7 +97,7 @@ struct MicSwitch {
 
 /// Live mic or test file -> SpeechAnalyzer -> protocol transcript messages.
 final class Ears: @unchecked Sendable {
-    let daemon: Daemon
+    private let daemon: Daemon?
     let audioFile: String?
     var onStatus: ((String) -> Void)?
     /// Why Robin cannot hear at all, for the mark (at most 40 characters). nil: it can again.
@@ -173,7 +173,7 @@ final class Ears: @unchecked Sendable {
             case .press(let time):
                 guard !talkDown, time.isFinite, time > 0, time <= nowMs() else { return }
                 if heldSpeech != nil { invalidateHeldSpeech() }
-                guard canCaptureHeldSpeech(), let context = daemon.heldSpeechContext else { return }
+                guard canCaptureHeldSpeech(), let context = daemon?.heldSpeechContext else { return }
                 talkDown = true
                 if usesLegacy { cancelLegacyTurn() }
                 else {
@@ -207,12 +207,12 @@ final class Ears: @unchecked Sendable {
             (flowing && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized) else { return false }
         if usesLegacy { return legacyEnabled && legacyReady && !legacyMicChanging && legacyRecognizer?.ready == true }
         return inputCont != nil && !behind && held == nil && !restartScheduled && nowMs() >= dropUntil &&
-            analyzerConnection == daemon.currentConnection && languageAtStart == languageRevision && finalizeHeldAnalyzer != nil
+            analyzerConnection == daemon?.currentConnection && languageAtStart == languageRevision && finalizeHeldAnalyzer != nil
     }
 
     // These transitions run under the same lock as audio delivery and recognizer callbacks.
     private func invalidateHeldSpeech() {
-        daemon.cancelHeldSpeech()
+        daemon?.cancelHeldSpeech()
         clearHeldSpeech()
     }
 
@@ -230,7 +230,7 @@ final class Ears: @unchecked Sendable {
     private func releaseHeldSpeech(at time: Double) {
         guard let turn = heldSpeech, let audioEnd = turn.audioEnd, time.isFinite,
               time >= audioEnd, time > turn.pressed, time <= nowMs(), nowMs() <= time + Daemon.heldFinalWindowMs,
-              heldTracker.loud(since: turn.pressed), canCaptureHeldSpeech(), turn.context == daemon.heldSpeechContext else {
+              heldTracker.loud(since: turn.pressed), canCaptureHeldSpeech(), turn.context == daemon?.heldSpeechContext else {
             clearHeldSpeech()
             return
         }
@@ -250,7 +250,7 @@ final class Ears: @unchecked Sendable {
                 completeHeldSpeech(Ears.join(turn.text, fragment))
             case .incomplete?:
                 clearHeldSpeech()
-                daemon.notHeard()
+                daemon?.notHeard()
             case nil:
                 completeHeldSpeech(turn.text)
             case .ending?:
@@ -269,7 +269,7 @@ final class Ears: @unchecked Sendable {
                 let waiting = lock.withLock {
                     guard let current = heldSpeech, current.id == id else { return false }
                     guard finalized, nowMs() <= time + Daemon.heldFinalWindowMs,
-                          current.context == daemon.heldSpeechContext else {
+                          current.context == daemon?.heldSpeechContext else {
                         clearHeldSpeech()
                         return false
                     }
@@ -289,11 +289,11 @@ final class Ears: @unchecked Sendable {
         let heard = nowMs()
         clearHeldSpeech()
         guard Ears.hasWords(text), heard >= end, heard <= end + Daemon.heldFinalWindowMs,
-              canCaptureHeldSpeech(), turn.context == daemon.heldSpeechContext else { return }
+              canCaptureHeldSpeech(), turn.context == daemon?.heldSpeechContext else { return }
         let id = utterance
         utterance += 1
         log("held transcript u=\(id) words=\(wordCount(text))")
-        daemon.send(tagged(["type": "held_transcript", "utterance": id, "text": text, "final": true,
+        daemon?.send(tagged(["type": "held_transcript", "utterance": id, "text": text, "final": true,
                             "t_speech_end": end, "t_heard": heard]), speech: turn.context)
     }
 
@@ -683,7 +683,7 @@ final class Ears: @unchecked Sendable {
             lock.withLock { invalidateHeldSpeech(); cancelLegacyTurn() }
         } else if #available(macOS 26, *) {
             let restart = lock.withLock {
-                guard stopAnalyzer != nil, analyzerConnection != daemon.currentConnection else { return false }
+                guard stopAnalyzer != nil, analyzerConnection != daemon?.currentConnection else { return false }
                 dropOpenUtterance()
                 recogniser += 1
                 return true
@@ -792,7 +792,7 @@ final class Ears: @unchecked Sendable {
     private func feedLegacy(_ buffer: AVAudioPCMBuffer) {
         guard !legacyMicChanging, legacyReady, let recognizer = legacyRecognizer else { return }
         let now = nowMs()
-        guard !daemon.voiceInRoom, let context = daemon.speechContext else {
+        guard daemon?.voiceInRoom != true, let context = daemon?.speechContext else {
             if legacyTurn != nil { cancelLegacyTurn() }
             return
         }
@@ -828,7 +828,7 @@ final class Ears: @unchecked Sendable {
     }
 
     private func feedHeldLegacy(_ buffer: AVAudioPCMBuffer, end: Double, loud: Bool) {
-        guard let recognizer = legacyRecognizer, let context = daemon.speechContext else { return }
+        guard let recognizer = legacyRecognizer, let context = daemon?.speechContext else { return }
         if case .earlyFinal(let fragment)? = legacyTurn?.state {
             if heldTracker.speechEndMs != nil { heldSpeech?.legacyGap = true }
             guard loud else { return }
@@ -872,7 +872,7 @@ final class Ears: @unchecked Sendable {
         case .ending: return
         }
         guard force || now - endpoint >= quietMs else { return }
-        guard legacyEnabled, turn.context == daemon.speechContext, !daemon.voiceInRoom else {
+        guard legacyEnabled, turn.context == daemon?.speechContext, daemon?.voiceInRoom != true else {
             cancelLegacyTurn()
             return
         }
@@ -898,20 +898,20 @@ final class Ears: @unchecked Sendable {
     private func finishLegacyTurn(_ turn: LegacySpeechTurn, text: String, end: Double, askAgain: Bool = false) {
         legacyTurn = nil; legacyCapture = nil
         tracker.reset()
-        guard legacyEnabled, legacyRecognizer?.ready == true, !daemon.voiceInRoom,
-              turn.context == daemon.speechContext,
+        guard legacyEnabled, legacyRecognizer?.ready == true, daemon?.voiceInRoom != true,
+              turn.context == daemon?.speechContext,
               audioFile != nil || injectedLegacyInput != nil ||
                   AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
-        if askAgain { daemon.notHeard() }
+        if askAgain { daemon?.notHeard() }
         else if Ears.hasWords(text) { sendFinal(text, end: end, heard: nowMs(), to: 0, speech: turn.context) }
     }
 
     private func receiveLegacy(id: Int, text: String, final: Bool, failure: LegacySpeechFailure?) {
         lock.withLock {
             guard !paused, legacyCapture != nil, let turn = legacyTurn, turn.id == id,
-                  turn.context == daemon.speechContext else { return }
+                  turn.context == daemon?.speechContext else { return }
             if let held = heldSpeech {
-                guard held.context == daemon.heldSpeechContext else { clearHeldSpeech(); return }
+                guard held.context == daemon?.heldSpeechContext else { clearHeldSpeech(); return }
                 if failure == nil {
                     if final {
                         let fragment = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1074,9 +1074,7 @@ final class Ears: @unchecked Sendable {
         log("speech locale \(loc.identifier(.bcp47))")
         // DictationTranscriber, not SpeechTranscriber: only it honours AnalysisContext.contextualStrings
         // (measured: "Excalidraw" heard as "Excalidra"/"Excalibur" by SpeechTranscriber with or without context).
-        var preset = DictationTranscriber.Preset.progressiveShortDictation
-        preset.attributeOptions.insert(.audioTimeRange)     // for `endEarlier`
-        let tr = DictationTranscriber(locale: loc, preset: preset)
+        let tr = Self.dictationTranscriber(loc)
         let installed = await DictationTranscriber.installedLocales
         do {
             if let req = try await AssetInventory.assetInstallationRequest(supporting: [tr]) {
@@ -1104,7 +1102,7 @@ final class Ears: @unchecked Sendable {
             // Audio kept since the last recogniser failed is for this one.
             let same = format == fmt
             discardAnalyzerThrough = nil
-            analyzerConnection = daemon.currentConnection
+            analyzerConnection = daemon?.currentConnection
             format = fmt
             // The tap converter depends on the format: `openAudio` builds it again.
             if !same { converter = nil }
@@ -1116,7 +1114,7 @@ final class Ears: @unchecked Sendable {
         openAudio(fmt)
         // High priority: the forced finalise takes 53 ms instead of 85 (p50), and far less when the Mac is busy. Its result
         // is then more often still on its way when it returns: see `speechEndChanged`.
-        let an = SpeechAnalyzer(modules: [tr], options: .init(priority: .high, modelRetention: .processLifetime))
+        let an = Self.streamingAnalyzer(tr)
         // Load the model now, so the first command after launch is not slow.
         do { try await an.prepareToAnalyze(in: fmt) } catch {
             log("analyzer prepare failed")
@@ -1143,9 +1141,8 @@ final class Ears: @unchecked Sendable {
             var failed = false
             let spoken = loc.identifier(.bcp47)
             do {
-                for try await r in tr.results {
-                    if Task.isCancelled { return }
-                    handle(String(r.text.characters), final: r.isFinal, parts: Ears.parts(r), from: spoken, recognizerID: kept)
+                try await Self.readDictation(tr) { text, final, parts in
+                    self.handle(text, final: final, parts: parts, from: spoken, recognizerID: kept)
                 }
             }
             catch { failed = true; log("results error: \(error.localizedDescription)") }
@@ -1235,7 +1232,7 @@ final class Ears: @unchecked Sendable {
         log("open order lost")
         held = []; given = heldFrom
         forgetAudio()
-        if !daemon.acted(on: utterance) { daemon.notHeard() }
+        if daemon?.acted(on: utterance) != true { daemon?.notHeard() }
         utterance += 1; lastText = ""; sentEnd = nil
         keptUtterance = utterance; keptSince = nowMs()
     }
@@ -1247,8 +1244,8 @@ final class Ears: @unchecked Sendable {
     private func wholeOrder(_ text: String, to: Double?) -> String {
         guard let at = orderAt, Ears.toRobin(text) != nil || to ?? .infinity > at + Ears.wordSlackS else { return text }
         orderAt = nil
-        if Ears.toRobin(text) != nil || daemon.acted(on: utterance) { return text }
-        daemon.notHeard()
+        if Ears.toRobin(text) != nil || daemon?.acted(on: utterance) == true { return text }
+        daemon?.notHeard()
         return ""
     }
 
@@ -1384,6 +1381,27 @@ final class Ears: @unchecked Sendable {
 
     // MARK: results
 
+    @available(macOS 26, *)
+    private static func dictationTranscriber(_ locale: Locale) -> DictationTranscriber {
+        var preset = DictationTranscriber.Preset.progressiveShortDictation
+        preset.attributeOptions.insert(.audioTimeRange)
+        return DictationTranscriber(locale: locale, preset: preset)
+    }
+
+    @available(macOS 26, *)
+    private static func streamingAnalyzer(_ transcriber: DictationTranscriber) -> SpeechAnalyzer {
+        SpeechAnalyzer(modules: [transcriber], options: .init(priority: .high, modelRetention: .processLifetime))
+    }
+
+    @available(macOS 26, *)
+    private static func readDictation(_ transcriber: DictationTranscriber,
+                                      receive: (String, Bool, [Part]) -> Void) async throws {
+        for try await result in transcriber.results {
+            if Task.isCancelled { return }
+            receive(String(result.text.characters), result.isFinal, parts(result))
+        }
+    }
+
     private static func join(_ a: String, _ b: String) -> String {
         a.isEmpty ? b : b.isEmpty ? a : hasWords(b) ? a + " " + b : a.hasSuffix(b) ? a : a + b
     }
@@ -1415,6 +1433,7 @@ final class Ears: @unchecked Sendable {
 
     /// Quiet after ordinary speech before the utterance is closed, by what it says so far.
     private func finalizeMs(_ text: String) -> Double {
+        if daemon == nil { return Ears.quietMs(text, setting: nil) }
         return Ears.quietMs(text, setting: pauseMs, plain: finalizeEnvMs, command: finalizeCommandMs, quit: finalizeQuitMs)
     }
 
@@ -1475,10 +1494,18 @@ final class Ears: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         if let recognizerID {
             guard recognizerID == recogniser, languageAtStart == languageRevision,
-                  analyzerConnection == daemon.currentConnection else { return }
+                  analyzerConnection == daemon?.currentConnection else { return }
         }
         if let locale, staleLanguage(locale) { return }
         if paused || heard < dropUntil { return }
+        #if ROBIN_PACKAGED_VOICE_BENCH
+        if let capture = replayCapture, final, let end = parts.last(where: { Ears.hasWords($0.text) })?.end,
+           end.isFinite, end > 0 {
+            // A forced finalization can repeat a result whose audio is already committed.
+            guard end > capture.lastResultEnd else { return }
+            replayCapture?.lastResultEnd = end
+        }
+        #endif
         if talkDown || heldSpeech != nil {
             if recognizerID != nil, locale != nil { receiveHeldAnalyzer(t, final: final, parts: parts) }
             return
@@ -1497,7 +1524,7 @@ final class Ears: @unchecked Sendable {
         if committed.isEmpty && !Ears.hasWords(t) { t = "" }
         orderFrom = orderStart(committedParts + words)
         openEnd = words.last { Ears.hasWords($0.text) }?.end ?? openEnd
-        if traceText { log("trace result u=\(utterance) final=\(final) end=\(end.map { String(Int($0)) } ?? "-") heard=\(Int(heard)) text=\(t)") }
+        if daemon != nil && traceText { log("trace result u=\(utterance) final=\(final) end=\(end.map { String(Int($0)) } ?? "-") heard=\(Int(heard)) text=\(t)") }
         if final {
             committed = Ears.join(committed, t)
             committedEnd = parts.last { Ears.hasWords($0.text) }?.end ?? committedEnd
@@ -1521,7 +1548,7 @@ final class Ears: @unchecked Sendable {
     }
 
     private func receiveHeldAnalyzer(_ text: String, final: Bool, parts: [Part]) {
-        guard let turn = heldSpeech, turn.context == daemon.heldSpeechContext else { clearHeldSpeech(); return }
+        guard let turn = heldSpeech, turn.context == daemon?.heldSpeechContext else { clearHeldSpeech(); return }
         let words = parts.filter { Self.hasWords($0.text) }
         guard let end = words.last?.end, end > (turn.finalEnd ?? turn.analyzerStart) else { return }
         guard words.allSatisfy({
@@ -1550,7 +1577,7 @@ final class Ears: @unchecked Sendable {
     func installHeldAnalyzerFixture(locale: String, finalize: @escaping @Sendable (Double) async -> Bool) -> Int {
         lock.withLock {
             heldAnalyzerFixture = true
-            analyzerConnection = daemon.currentConnection
+            analyzerConnection = daemon?.currentConnection
             languageAtStart = languageRevision
             runningLocale = locale
             finalizeHeldAnalyzer = finalize
@@ -1578,12 +1605,18 @@ final class Ears: @unchecked Sendable {
     func running(_ locale: String) { lock.withLock { runningLocale = locale; up = true } }
 
     private func closeIfNothingNew(_ u: Int, _ seen: Int, after ms: Double) {
-        Task { [self] in
+        let task = Task { [self] in
             try? await Task.sleep(for: .milliseconds(ms))
+            if Task.isCancelled { return }
             lock.withLock {
+                if daemon == nil && paused { return }
                 if utterance == u && results == seen && !finalizing && !behind { close(end: tracker.speechEndMs, heard: nowMs()) }
             }
         }
+        #if ROBIN_PACKAGED_VOICE_BENCH
+        replayCapture?.idleClose?.cancel()
+        replayCapture?.idleClose = task
+        #endif
     }
 
     /// Under the lock.
@@ -1592,9 +1625,15 @@ final class Ears: @unchecked Sendable {
         if full.isEmpty || full == lastText || !ended.isEmpty { return }
         lastText = full
         sentEnd = end
+        #if ROBIN_PACKAGED_VOICE_BENCH
+        if replayCapture != nil {
+            replayCapture?.result.partials += 1
+            return
+        }
+        #endif
         if traceText { log("trace u=\(utterance) final=false end=\(end.map { String(Int($0)) } ?? "-") heard=\(Int(heard)) text=\(full)") }
         log("transcript u=\(utterance) words=\(wordCount(full)) final=false")
-        daemon.send(tagged(["type": "transcript", "utterance": utterance, "text": full, "final": false,
+        daemon?.send(tagged(["type": "transcript", "utterance": utterance, "text": full, "final": false,
                             "t_speech_end": end as Any? ?? NSNull(), "t_heard": heard]), connection: analyzerConnection)
     }
 
@@ -1603,12 +1642,33 @@ final class Ears: @unchecked Sendable {
     /// `finalized`: the audio time that a finalise covered. A not-final result that came after the finalise's own results
     /// is new speech, and the recogniser reports it again in the next utterance, so it is left out.
     private func close(end: Double?, heard: Double, finalized: Double? = nil) {
-        let alone = finalized != nil && !committed.isEmpty
+        if daemon == nil && committed.isEmpty {
+            finalizing = false
+            return
+        }
+        let alone = daemon == nil || (finalized != nil && !committed.isEmpty)
         let full = alone ? committed : Ears.join(committed, volatileText)
         let last = alone ? committedEnd : openEnd
+        #if ROBIN_PACKAGED_VOICE_BENCH
+        var detectedEnd = end
+        if let capture = replayCapture, let end {
+            // Match an energy-detected end to this utterance, and consume it at most once.
+            let last = committedParts.last(where: { Ears.hasWords($0.text) })
+            if let last, let index = capture.detectedEnds.firstIndex(of: end),
+               end >= capture.startedAt + last.start * 1000 - 20,
+               index == 0 || capture.startedAt + last.end * 1000 > capture.detectedEnds[index - 1],
+               end > capture.lastTimedEnd, end <= heard {
+                replayCapture?.lastTimedEnd = end
+            } else {
+                detectedEnd = nil
+            }
+        }
+        #else
+        let detectedEnd = end
+        #endif
         committed = ""; volatileText = ""; committedParts = []; openEnd = nil; orderFrom = nil; finalizing = false
         if full.isEmpty && lastText.isEmpty { return }
-        sendFinal(wholeOrder(full, to: last), end: end, heard: heard, to: finalized ?? given - 0.2)
+        sendFinal(wholeOrder(full, to: last), end: detectedEnd, heard: heard, to: finalized ?? given - 0.2)
     }
 
     /// `to`: the audio time up to which everything is sent. Under the lock.
@@ -1617,10 +1677,18 @@ final class Ears: @unchecked Sendable {
         // With an order still to come, the quiet has to end the next one too, or nobody hears that it was lost.
         utterance += 1; lastText = orderAt == nil ? "" : lastText; sentEnd = end
         openFrom = max(openFrom, to)
+        #if ROBIN_PACKAGED_VOICE_BENCH
+        if replayCapture != nil {
+            if Ears.hasWords(full) {
+                replayCapture?.result.finals.append(.init(text: full, latencyMs: end.map { Int((heard - $0).rounded()) }))
+            }
+            return
+        }
+        #endif
         if let s = Ears.toRobin(full) { DispatchQueue.main.async { self.onHeard?(s) } }
         if traceText && speech == nil { log("trace u=\(u) final=true end=\(end.map { String(Int($0)) } ?? "-") heard=\(Int(heard)) text=\(full)") }
         log("transcript u=\(u) words=\(wordCount(full)) final=true")
-        daemon.send(tagged(["type": "transcript", "utterance": u, "text": full, "final": true,
+        daemon?.send(tagged(["type": "transcript", "utterance": u, "text": full, "final": true,
                             "t_speech_end": end as Any? ?? NSNull(), "t_heard": heard]), connection: analyzerConnection, speech: speech)
     }
 
@@ -1677,31 +1745,52 @@ final class Ears: @unchecked Sendable {
             // Speech started again after a pause: tell the daemon now, before any words are recognised.
             if lastEndSeen != nil {
                 lastEndSeen = nil
-                daemon.send(["type": "voice", "t": nowMs()])
+                daemon?.send(["type": "voice", "t": nowMs()])
             }
             return
         }
         lastEndSeen = end
         guard let end, !behind else { return }
-        if finalizeAfterMs > 0, !lastText.isEmpty, finalizedUtterance != utterance, let forceFinal,
+        #if ROBIN_PACKAGED_VOICE_BENCH
+        if let capture = replayCapture, end > (capture.detectedEnds.last ?? -.infinity) {
+            replayCapture?.detectedEnds.append(end)
+        }
+        #endif
+        if (daemon == nil || finalizeAfterMs > 0), !lastText.isEmpty, finalizedUtterance != utterance, let forceFinal,
            nowMs() - end >= finalizeMs(lastText) {
             finalizedUtterance = utterance
             finalizing = true
             // Quiet for 400 ms or more by now, and the time given for a new word can be 0.1 s early.
             let u = utterance, new = given - 0.2
-            Task { [self] in
+            let task = Task { [self] in
                 await forceFinal()
                 // Its final result has been handled by now, or is late (some ms, once 0.5 s on a busy Mac): closed without
                 // it, the utterance would come once more, and the order would run twice. Then close it with all of it.
                 // A new word: the speaker goes on, and all results of the finalise are here.
-                for _ in 0..<100 where lock.withLock({ utterance == u && !volatileText.isEmpty && (committed.isEmpty || volatileStart < new) }) { try? await Task.sleep(for: .milliseconds(10)) }
-                lock.withLock { if utterance == u && finalizing { close(end: end, heard: nowMs(), finalized: new) } }
+                for _ in 0..<100 where lock.withLock({ utterance == u && !volatileText.isEmpty && (committed.isEmpty || volatileStart < new) }) {
+                    do { try await Task.sleep(for: .milliseconds(10)) }
+                    catch { return }
+                }
+                if Task.isCancelled { return }
+                lock.withLock {
+                    if daemon == nil && paused { return }
+                    if utterance == u && finalizing { close(end: end, heard: nowMs(), finalized: new) }
+                }
             }
+            #if ROBIN_PACKAGED_VOICE_BENCH
+            replayCapture?.finalization = task
+            #endif
         }
         // Read and recheck under one lock: an utterance that was closed already has lastText == "".
         guard end != sentEnd, !lastText.isEmpty, utterance != keptUtterance else { return }
         sentEnd = end
-        daemon.send(tagged(["type": "transcript", "utterance": utterance, "text": lastText, "final": false,
+        #if ROBIN_PACKAGED_VOICE_BENCH
+        if replayCapture != nil {
+            replayCapture?.result.partials += 1
+            return
+        }
+        #endif
+        daemon?.send(tagged(["type": "transcript", "utterance": utterance, "text": lastText, "final": false,
                             "t_speech_end": end, "t_heard": nowMs()]), connection: analyzerConnection)
     }
 
@@ -1733,7 +1822,7 @@ final class Ears: @unchecked Sendable {
         given += seconds(buf); givenAt = nowMs()
         // The text of kept audio is sent seconds later, when robind cannot tell any more that it was Robin's own voice.
         var keep = buf
-        if daemon.voiceInRoom, let quiet = AVAudioPCMBuffer(pcmFormat: buf.format, frameCapacity: buf.frameLength) {
+        if daemon?.voiceInRoom == true, let quiet = AVAudioPCMBuffer(pcmFormat: buf.format, frameCapacity: buf.frameLength) {
             quiet.frameLength = buf.frameLength
             for b in UnsafeMutableAudioBufferListPointer(quiet.mutableAudioBufferList) { if let d = b.mData { memset(d, 0, Int(b.mDataByteSize)) } }
             keep = quiet
@@ -1764,7 +1853,7 @@ final class Ears: @unchecked Sendable {
 
     private func feedHeldSpeech(_ buffer: AVAudioPCMBuffer, meter: AVAudioPCMBuffer, captured: ClosedRange<Double>?) {
         guard let turn = heldSpeech else { return }
-        guard turn.context == daemon.heldSpeechContext else { clearHeldSpeech(); return }
+        guard turn.context == daemon?.heldSpeechContext else { clearHeldSpeech(); return }
         guard let captured, captured.lowerBound >= turn.pressed, captured.upperBound <= nowMs(),
               let samples = meter.floatChannelData?[0], meter.frameLength > 0 else { return }
         let wasQuiet = heldTracker.speechEndMs != nil
@@ -1782,38 +1871,225 @@ final class Ears: @unchecked Sendable {
 
     // MARK: file
 
+    #if ROBIN_PACKAGED_VOICE_BENCH
+    struct ReplayRecognition: Sendable {
+        let text: String
+        let final: Bool
+        let parts: [Part]
+    }
+
+    // The benchmark supplies a fresh stream per file. Tests replace only the recognition stream.
+    struct ReplayAnalyzer: @unchecked Sendable {
+        let format: AVAudioFormat
+        let start: @Sendable (AVAudioFormat) async throws -> Void
+        let feed: @Sendable (AVAudioPCMBuffer) -> Void
+        let endInput: @Sendable () -> Void
+        let read: @Sendable (@Sendable (ReplayRecognition) -> Void) async throws -> Void
+        let forceFinal: @Sendable () async throws -> Void
+        let finish: @Sendable () async throws -> Void
+        let cancel: @Sendable () async -> Void
+    }
+
+    private struct ReplayCapture {
+        var result = Bench.ReplayResult()
+        var startedAt = Double.infinity
+        var detectedEnds: [Double] = []
+        var lastTimedEnd = -Double.infinity
+        var lastResultEnd = -Double.infinity
+        var finalization: Task<Void, Never>?
+        var idleClose: Task<Void, Never>?
+        var inputEnded = false
+        var forceFailed = false
+    }
+
+    private var replayCapture: ReplayCapture?
+
+    private init(recordedReplay: ReplayCapture) {
+        daemon = nil
+        audioFile = nil
+        usesLegacy = false
+        legacyRecognizerFor = { _ in nil }
+        injectedLegacyInput = nil
+        voiceSettings = nil
+        replayCapture = recordedReplay
+    }
+
+    @available(macOS 26, *)
+    static func replay(_ audio: Bench.ReplayAudio, locale: Locale) async throws -> Bench.ReplayResult {
+        try Task.checkCancellation()
+        // Recheck after the offline pass. The installed model catalog can change while it runs.
+        let installed = await DictationTranscriber.installedLocales
+        guard installed.contains(where: { $0.identifier(.bcp47) == locale.identifier(.bcp47) }) else {
+            throw Bench.ReplayError.model
+        }
+        let transcriber = dictationTranscriber(locale)
+        let analyzer = streamingAnalyzer(transcriber)
+        guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
+            throw Bench.ReplayError.model
+        }
+        let (input, continuation) = AsyncStream<AnalyzerInput>.makeStream()
+        let stream = ReplayAnalyzer(
+            format: format,
+            start: { format in
+                try Task.checkCancellation()
+                try await analyzer.prepareToAnalyze(in: format)
+                try Task.checkCancellation()
+                try await analyzer.start(inputSequence: input)
+            },
+            feed: { continuation.yield(AnalyzerInput(buffer: $0)) },
+            endInput: { continuation.finish() },
+            read: { receive in
+                try await readDictation(transcriber) { text, final, parts in
+                    receive(.init(text: text, final: final, parts: parts))
+                }
+            },
+            forceFinal: { try await analyzer.finalize(through: nil) },
+            finish: { try await analyzer.finalizeAndFinishThroughEndOfInput() },
+            cancel: { await analyzer.cancelAndFinishNow() })
+        return try await replay(audio, analyzer: stream)
+    }
+
+    private enum ReplayStep: Sendable { case started, drained, read }
+
+    static func replay(_ audio: Bench.ReplayAudio, analyzer: ReplayAnalyzer,
+                       timeout: Duration? = nil) async throws -> Bench.ReplayResult {
+        let ears = Ears(recordedReplay: ReplayCapture())
+        ears.inputCont = AudioSink(feed: analyzer.feed, finish: analyzer.endInput)
+        ears.forceFinal = { [weak ears] in
+            do { try await analyzer.forceFinal() }
+            catch {
+                guard let ears, !Task.isCancelled else { return }
+                ears.lock.withLock { ears.replayCapture?.forceFailed = true }
+            }
+        }
+        let duration = Double(audio.samples.frameLength) / audio.samples.format.sampleRate
+        let silence = 1.2
+        return try await withThrowingTaskGroup(of: ReplayStep.self) { group in
+            group.addTask {
+                try await Task.sleep(for: timeout ?? .seconds(duration + silence + 15))
+                throw Bench.ReplayError.timeout
+            }
+            group.addTask {
+                try await analyzer.start(analyzer.format)
+                return .started
+            }
+            do {
+                _ = try await group.next() // Only startup can return before the deadline.
+                try Task.checkCancellation()
+                group.addTask {
+                    try await analyzer.read { result in
+                        ears.handle(result.text, final: result.final, parts: result.parts)
+                    }
+                    guard ears.lock.withLock({ ears.replayCapture?.inputEnded == true }) else {
+                        throw FileFeedError.recognition
+                    }
+                    return .read
+                }
+                group.addTask {
+                    ears.lock.withLock { ears.replayCapture?.startedAt = nowMs() }
+                    try await ears.feedFile(audio.samples, fmt: analyzer.format, silence: silence)
+                    ears.lock.withLock { ears.replayCapture?.inputEnded = true }
+                    analyzer.endInput()
+                    let finalization = ears.lock.withLock { ears.replayCapture?.finalization }
+                    try await analyzer.finish()
+                    await finalization?.value
+                    return .drained
+                }
+                _ = try await group.next()
+                _ = try await group.next()
+                try Task.checkCancellation()
+                let result = try ears.lock.withLock {
+                    guard ears.replayCapture?.forceFailed == false else { throw FileFeedError.recognition }
+                    ears.close(end: ears.tracker.speechEndMs, heard: nowMs())
+                    return ears.replayCapture!.result
+                }
+                group.cancelAll()
+                await ears.stopReplay()
+                return result
+            } catch {
+                group.cancelAll()
+                await ears.stopReplay {
+                    analyzer.endInput()
+                    await analyzer.cancel()
+                }
+                throw error
+            }
+        }
+    }
+
+    private func stopReplay(cancel: (() async -> Void)? = nil) async {
+        let (force, idle) = lock.withLock {
+            paused = true
+            inputCont = nil
+            forceFinal = nil
+            return (replayCapture?.finalization, replayCapture?.idleClose)
+        }
+        force?.cancel()
+        idle?.cancel()
+        await cancel?()
+        await force?.value
+        await idle?.value
+    }
+    #endif
+
     private func feedFile(_ path: String, fmt: AVAudioFormat) async {
         guard let file = try? AVAudioFile(forReading: URL(fileURLWithPath: path)),
               let all = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)),
-              (try? file.read(into: all)) != nil, let conv = AVAudioConverter(from: file.processingFormat, to: fmt),
-              let d = all.floatChannelData?[0] else { log("cannot read audio file"); return }
-        let src = file.processingFormat
-        let step = AVAudioFrameCount(src.sampleRate * 0.02)
-        let t0 = Date()
-        var pos: AVAudioFrameCount = 0
-        while pos < all.frameLength {
-            let n = min(step, all.frameLength - pos)
-            if !isPaused, let chunk = AVAudioPCMBuffer(pcmFormat: src, frameCapacity: n) {
-                chunk.frameLength = n
-                memcpy(chunk.floatChannelData![0], d + Int(pos), Int(n) * 4)
-                hear(chunk.floatChannelData![0], count: Int(n), rate: src.sampleRate, arrivalMs: nowMs())
-                if let out = convert(chunk, conv, fmt) { yield(out) }
-            }
-            pos += n
-            let wait = Double(pos) / src.sampleRate - Date().timeIntervalSince(t0)
-            if wait > 0 { try? await Task.sleep(nanoseconds: UInt64(wait * 1e9)) }
-        }
+              (try? file.read(into: all)) != nil else { log("cannot read audio file"); return }
+        do { try await feedFile(all, fmt: fmt) }
+        catch { log("cannot feed audio file"); return }
         log("file fed")
     }
 
-    private func convert(_ buf: AVAudioPCMBuffer, _ conv: AVAudioConverter, _ fmt: AVAudioFormat) -> AVAudioPCMBuffer? {
+    private enum FileFeedError: Error { case format, conversion, recognition }
+
+    private func feedFile(_ all: AVAudioPCMBuffer, fmt: AVAudioFormat, silence: Double = 0) async throws {
+        let src = all.format
+        guard let conv = AVAudioConverter(from: src, to: fmt),
+              let d = all.floatChannelData?[0] else { throw FileFeedError.format }
+        let step = AVAudioFrameCount(src.sampleRate * 0.02)
+        guard step > 0 else { throw FileFeedError.format }
+        let total = all.frameLength + AVAudioFrameCount(src.sampleRate * silence)
+        let clock = ContinuousClock()
+        let start = clock.now
+        var pos: AVAudioFrameCount = 0
+        while pos < total {
+            let n = min(step, total - pos)
+            let deadline = start.advanced(by: .seconds(Double(pos + n) / src.sampleRate))
+            if silence > 0 {
+                try await clock.sleep(until: deadline, tolerance: .zero)
+                #if ROBIN_PACKAGED_VOICE_BENCH
+                if lock.withLock({ replayCapture?.forceFailed == true }) { throw FileFeedError.recognition }
+                #endif
+            }
+            if !isPaused, let chunk = AVAudioPCMBuffer(pcmFormat: src, frameCapacity: n) {
+                chunk.frameLength = n
+                let channel = chunk.floatChannelData![0]
+                let frames = pos < all.frameLength ? min(all.frameLength - pos, n) : 0
+                if frames > 0 { memcpy(channel, d + Int(pos), Int(frames) * MemoryLayout<Float>.size) }
+                if frames < n { memset(channel + Int(frames), 0, Int(n - frames) * MemoryLayout<Float>.size) }
+                hear(channel, count: Int(n), rate: src.sampleRate, arrivalMs: nowMs())
+                var failed = false
+                if let out = convert(chunk, conv, fmt, failure: { failed = true }) { yield(out) }
+                if silence > 0 && failed { throw FileFeedError.conversion }
+            } else if silence > 0 {
+                throw FileFeedError.conversion
+            }
+            pos += n
+            if silence == 0 { try? await clock.sleep(until: deadline, tolerance: .zero) }
+        }
+    }
+
+    private func convert(_ buf: AVAudioPCMBuffer, _ conv: AVAudioConverter, _ fmt: AVAudioFormat,
+                         failure: (() -> Void)? = nil) -> AVAudioPCMBuffer? {
         let cap = AVAudioFrameCount(Double(buf.frameLength) * fmt.sampleRate / buf.format.sampleRate) + 16
-        guard let out = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: cap) else { return nil }
+        guard let out = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: cap) else { failure?(); return nil }
         var fed = false
-        _ = conv.convert(to: out, error: nil) { _, st in
+        let status = conv.convert(to: out, error: nil) { _, st in
             if fed { st.pointee = .noDataNow; return nil }
             fed = true; st.pointee = .haveData; return buf
         }
+        if status == .error { failure?() }
         return out.frameLength > 0 ? out : nil
     }
 

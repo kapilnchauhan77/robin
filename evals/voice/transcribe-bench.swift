@@ -13,7 +13,11 @@ enum TranscribeBench {
     #if ROBIN_PACKAGED_VOICE_BENCH
     static func packagedSpeech() -> Bench.Speech? {
         #if arch(arm64)
-        if #available(macOS 26, *) { return speech() }
+        if #available(macOS 26, *) {
+            var packaged = speech()
+            packaged.replay = { audio, locale in try await Ears.replay(audio, locale: locale) }
+            return packaged
+        }
         #endif
         return nil
     }
@@ -43,8 +47,15 @@ enum TranscribeBench {
                     for try await r in transcriber.results where r.isFinal { texts.append(String(r.text.characters)) }
                     return texts
                 }
-                do { try await analyzer.start(inputAudioFile: file, finishAfterFile: true) } catch { finals.cancel(); throw error }
-                return try await finals.value.joined(separator: " ")
+                do {
+                    try await analyzer.start(inputAudioFile: file, finishAfterFile: true)
+                    return try await finals.value.joined(separator: " ")
+                } catch {
+                    finals.cancel()
+                    await analyzer.cancelAndFinishNow()
+                    _ = await finals.result
+                    throw error
+                }
             })
     }
 }

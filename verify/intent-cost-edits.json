@@ -1,0 +1,26 @@
+[
+  {
+    "file": "crates/robind/src/engine.rs",
+    "find": "if !cmd.split_whitespace().any(|word| VERBS.contains(&word)) {",
+    "replace": "if !cmd.split_whitespace().any(|word| VERBS[..1].contains(&word)) {",
+    "why": "Refuse named stops using cancel or end before reaching the existing matcher."
+  },
+  {
+    "file": "crates/robind/src/hands.rs",
+    "find": "REQUEST_STARTS.iter().any(|p| c.strip_prefix(*p).is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')))",
+    "replace": "REQUEST_STARTS.iter().any(|p| c.starts_with(*p))",
+    "why": "Allow a reading verb followed by punctuation, other letters or non-ASCII-space whitespace to count as a request start."
+  },
+  {
+    "file": "crates/robind/src/look.rs",
+    "find": "|| c.contains(p)",
+    "replace": "|| c.contains(&p[1..end])",
+    "why": "Let an interior source phrase match without its ASCII space delimiters."
+  },
+  {
+    "file": "crates/robind/src/look.rs",
+    "find": "\"this\" | \"that\" | \"here\" | \"these\" | \"screen\" => return false,",
+    "replace": "\"this\" | \"that\" | \"here\" | \"these\" | \"screen\" => {},",
+    "why": "Let source phrases and nouns override words that point at the screen."
+  }
+]

@@ -357,8 +357,12 @@ fn goes_on(c: &str) -> bool {
 
 /// "Stop everything", "end the lesson", said when that may not run: whole phrases only ("cancel the order" is a request).
 fn stops_by_name(cmd: &str) -> bool {
+    const VERBS: &[&str] = &["stop", "cancel", "end"];
+    if !cmd.split_whitespace().any(|word| VERBS.contains(&word)) {
+        return false;
+    }
     const THINGS: &[&str] = &["everything", "the lesson", "the tour", "the quiz", "the research", "the task", "the demo", "the guide", "the interview"];
-    THINGS.iter().any(|t| ["stop", "cancel", "end"].iter().any(|v| crate::hands::only_says(cmd, &[&format!("{v} {t}")])))
+    THINGS.iter().any(|t| VERBS.iter().any(|v| crate::hands::only_says(cmd, &[&format!("{v} {t}")])))
 }
 
 /// The label for a quit that did not run: why, when the app exists.
@@ -5022,6 +5026,47 @@ mod tests {
         let mut e = paused();
         e.on_transcript(0.0, &tr(1, "Robin, open Notes.", true, Some(0.0), 0.0));
         assert!(!e.on_transcript(5000.0, &tr(2, "Make a new note.", true, Some(5000.0), 5000.0)).contains(&card(LESSON_PAUSED)));
+    }
+
+    #[test]
+    fn intent_cost_named_stop_boundaries() {
+        for (id, words, expected) in [
+            (1, "\tplease \u{a0}cancel the interview \tthanks\n", true),
+            (2, "end the lesson \tend the lesson", true),
+            (3, "stop the guide\n", true),
+            (4, "nonstop the lesson", false),
+            (5, "stop\tthe lesson", false),
+            (6, "stop the lesson\tthanks", false),
+            (7, "stop the lesson!", false),
+            (8, "stop the lesson and stop the tour", false),
+        ] {
+            assert_eq!(stops_by_name(words), expected, "case {id}");
+        }
+    }
+
+    #[test]
+    fn intent_cost_read_then_stop_by_typing_and_voice() {
+        use crate::hands::{Hook, Mode, Trust};
+
+        for typed in [false, true] {
+            let mut e = eng();
+            let out = if typed {
+                e.on_typed(0.0, "read my older reminders", &[])
+            } else {
+                e.on_transcript(0.0, &tr(1, "Robin, read my older reminders", true, Some(0.0), 0.0))
+            };
+            assert_eq!(goal(&out).as_deref(), Some("read my older reminders"), "typed {typed}");
+            assert!(matches!(hands_hooks(&out).as_slice(), [Hook::Start { trust: Trust::User, .. }]), "typed {typed}");
+            assert!(!looks(&out).iter().any(|h| matches!(h, crate::look::Hook::Ask { question: Some(_), .. })), "typed {typed}");
+
+            e.set_hands(100.0, Mode::Running);
+            let out = if typed {
+                e.on_typed(1000.0, "please end the task then end the task", &[])
+            } else {
+                e.on_transcript(1000.0, &tr(2, "Robin, please end the task then end the task", true, Some(1000.0), 1000.0))
+            };
+            assert_eq!(hands_hooks(&out), [&Hook::Stop], "typed {typed}");
+        }
     }
 
     #[test]

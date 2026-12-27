@@ -381,7 +381,9 @@ pub fn task_goal(cmd: &str, named: bool) -> Option<String> {
     let c = c.strip_suffix(" please").unwrap_or(c);
     let w: Vec<&str> = c.split_whitespace().collect();
     let first = *w.first()?;
-    let source = named && crate::look::beyond_screen(c) && REQUEST_STARTS.iter().any(|p| c == *p || c.starts_with(&format!("{p} ")));
+    let source = named
+        && REQUEST_STARTS.iter().any(|p| c.strip_prefix(*p).is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')))
+        && crate::look::beyond_screen(c);
     // Room talk where the verb is a noun: "email is down again", "message from Dana just came in".
     if !named && w.get(1).is_some_and(|x| matches!(*x, "is" | "are" | "was" | "were" | "from" | "of" | "goes" | "went")) {
         return None;
@@ -4233,6 +4235,23 @@ mod tests {
         assert_eq!(reply("yes", Mode::Running), None);
         assert_eq!(reply("go on", Mode::Waiting), None);
         assert_eq!(reply("yes I think so too", Mode::Waiting), None);
+    }
+
+    #[test]
+    fn intent_cost_request_start_boundaries() {
+        for (id, words, named, expected) in [
+            (1, "read my older reminders", true, Some("read my older reminders")),
+            (2, "read my older reminders", false, None),
+            (3, "read\tmy older reminders", true, None),
+            (4, "read \tmy older reminders", true, Some("read \tmy older reminders")),
+            (5, "do i have  my older reminders", true, Some("do i have  my older reminders")),
+            (6, "do i have\u{a0}my older reminders", true, None),
+            (7, "reads my older reminders", true, None),
+            (8, "review my older reminders", true, None),
+            (9, "read my older reminders here", true, None),
+        ] {
+            assert_eq!(task_goal(words, named).as_deref(), expected, "case {id}");
+        }
     }
 
     #[test]

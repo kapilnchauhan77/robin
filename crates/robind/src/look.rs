@@ -413,11 +413,12 @@ pub fn follow_question(cmd: &str) -> Option<String> {
 /// Names a source a skill or connector reads, not the screen: "summarise my unread mail", "what's on my calendar",
 /// "create an issue in the robin repo". These go to Hands. GitHub phrases are narrow on purpose: "what's the issue"
 /// is a screen question.
+/// Each phrase includes its ASCII space delimiters for matches inside a sentence.
 const BEYOND_SCREEN: &[&str] = &[
-    "my unread", "my mail", "my inbox", "my email", "my emails", "my calendar", "my schedule", "my meetings",
-    "my reminders", "my pull requests", "any new mail", "any new email", "any new emails", "any unread mail",
-    "any unread email", "any unread emails", "create an issue", "open an issue", "file an issue", "an issue in",
-    "issues in", "issues on", "pull request in", "pull requests in",
+    " my unread ", " my mail ", " my inbox ", " my email ", " my emails ", " my calendar ", " my schedule ", " my meetings ",
+    " my reminders ", " my pull requests ", " any new mail ", " any new email ", " any new emails ", " any unread mail ",
+    " any unread email ", " any unread emails ", " create an issue ", " open an issue ", " file an issue ", " an issue in ",
+    " issues in ", " issues on ", " pull request in ", " pull requests in ",
 ];
 
 /// Nouns for a source outside the screen. With "my" before them anywhere ("summarise my hundred email", as the
@@ -427,13 +428,20 @@ const SOURCE_NOUNS: &[&str] = &["mail", "email", "emails", "mails", "inbox", "ca
 /// Mail, calendar or GitHub, and nothing pointing at the screen ("this email", "my inbox on screen", "the issue
 /// here" stay with Look).
 pub fn beyond_screen(c: &str) -> bool {
-    let w: Vec<&str> = c.split_whitespace().collect();
-    if w.iter().any(|x| matches!(*x, "this" | "that" | "here" | "these" | "screen")) {
-        return false;
+    let mut saw_my = false;
+    let mut source = false;
+    for word in c.split_whitespace() {
+        match word {
+            "this" | "that" | "here" | "these" | "screen" => return false,
+            "my" => saw_my = true,
+            _ if saw_my && !source => source = SOURCE_NOUNS.contains(&word),
+            _ => {}
+        }
     }
-    let padded = format!(" {c} ");
-    BEYOND_SCREEN.iter().any(|p| padded.contains(&format!(" {p} ")))
-        || w.iter().enumerate().any(|(i, x)| SOURCE_NOUNS.contains(x) && w[..i].contains(&"my"))
+    source || BEYOND_SCREEN.iter().any(|p| {
+        let end = p.len() - 1;
+        c == &p[1..end] || c.starts_with(&p[1..]) || c.ends_with(&p[..end]) || c.contains(p)
+    })
 }
 
 /// In a conversation with Robin (it just answered), without the wake word: a question, which may start with a
@@ -2159,6 +2167,30 @@ mod tests {
         let o = l.on_screen(30_100.0, &Screen { front_app: Some("Signal".into()), ..screen(&id) });
         assert!(l.take_jobs().is_empty());
         assert!(sends(&o).iter().any(|m| matches!(m, Outgoing::Card { text, .. } if text == ERR_IGNORED)));
+    }
+
+    #[test]
+    fn intent_cost_source_boundaries() {
+        for (id, words, expected) in [
+            (1, "my pull requests", true),
+            (2, "my pull requests today", true),
+            (3, "list  my pull requests", true),
+            (4, "list  my pull requests  today", true),
+            (5, "list\tmy pull requests", false),
+            (6, "my pull requests\u{a0}today", false),
+            (7, "my  pull requests", false),
+            (8, "list somemy pull requests", false),
+            (9, "list my pull requests!", false),
+            (10, "read my\tolder\u{a0}reminders", true),
+            (11, "reminders before my lunch", false),
+            (12, "my pull requests\there", false),
+            (13, "my older reminders\u{a0}screen", false),
+            (14, "list My older reminders", false),
+            (15, "", false),
+            (16, "my pull requests here", false),
+        ] {
+            assert_eq!(beyond_screen(words), expected, "case {id}");
+        }
     }
 
     #[test]

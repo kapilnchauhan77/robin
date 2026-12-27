@@ -51,7 +51,8 @@ for name in required:
 
   "${SWIFTC:-swiftc}" -O -parse-as-library -swift-version 6 \
     -target "$arch-apple-macosx$MACOSX_DEPLOYMENT_TARGET" \
-    -o "$out/Robin" native/macos/Robin/Sources/*.swift
+    -D ROBIN_PACKAGED_VOICE_BENCH -o "$out/Robin" native/macos/Robin/Sources/*.swift \
+    evals/voice/bench.swift evals/voice/transcribe-bench.swift
   for executable in "${executables[@]}"; do
     if [ "$(lipo -archs "$out/$executable")" != "$arch" ]; then
       echo "error: expected a $arch slice for $executable" >&2

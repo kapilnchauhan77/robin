@@ -1048,6 +1048,7 @@ ts	id	event	commit	hash	note	result
 2026-12-27T13:33:28Z	json-action-settle	run	9ea329f	909eddd020fb48a9	exit 101, 194 s	broken
 2026-12-27T13:40:49Z	held-transcript	run	9ea329f	cb7119eb5fc1d3b3	exit 0, 193.7 s	holds
 2026-12-27T13:44:05Z	held-nudge	run	9ea329f	6621177bf3409822	exit 0, 4.3 s	holds
+2026-12-27T13:46:04Z	packaged-voice-bench	add	71abf64	df7e48c7879a2557	The app entry dispatches an offline folder benchmark before normal startup. Malformed and mixed arguments exit 2 before probing speech. A valid request without platform support exits 2 with macOS and Apple Silicon guidance. With the simulated catalog, an omitted locale uses en-US, a supplied de-DE scores with de-DE, and an absent locale model exits 2. Successful stdout contains the requested locale, clip counts, errors and timings. Refusals leave stdout empty and their stderr contains no input path, clip name or text. The fake home stays empty and other headless commands keep their behavior.	unchecked
 2026-12-27T13:47:15Z	held-transcript	mutate	9ea329f	cb7119eb5fc1d3b3	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/held-transcript.txt	killed 1 of 1
 2026-12-27T13:49:29Z	held-nudge	mutate	9ea329f	6621177bf3409822	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/held-nudge.txt	killed 1 of 1
 2026-12-27T13:50:14Z	held-transcript	sync	9ea329f	cb7119eb5fc1d3b3	One released phrase reached the daemon without waking it for the next phrase. Removing held attention lost the expected new tab. The alternate transcript and socket checks used synthetic data.	holds
@@ -1055,9 +1056,19 @@ ts	id	event	commit	hash	note	result
 2026-12-27T13:54:23Z	json-action-settle	run	9ea329f	d1dd730ee16adcb6	exit 0, 77.8 s	holds
 2026-12-27T13:58:22Z	json-action-settle	mutate	9ea329f	d1dd730ee16adcb6	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/json-action-settle.txt	killed 1 of 1
 2026-12-27T13:58:39Z	json-action-settle	sync	9ea329f	d1dd730ee16adcb6	The default planner waited for a matching task screen and used its new state. Restoring the fixed wait failed nine checks covering the next read, coordinate safety, interruptions and simulated replies.	holds
+2026-12-27T14:18:41Z	packaged-voice-bench	run	71abf64	df7e48c7879a2557	exit 1, 108.7 s	broken
 2026-12-27T14:22:28Z	held-transcript	run	71abf64	70cf59fb3a160d01	exit 0, 170.5 s	holds
 2026-12-27T14:25:20Z	explicit-english-approval	run	71abf64	35ea4d85084fb8a9	exit 0, 0.8 s	holds
 2026-12-27T14:25:23Z	explicit-english-daemon	run	71abf64	ffd1736bab7e666e	exit 0, 2.6 s	holds
 2026-12-27T14:25:55Z	held-transcript	sync	71abf64	70cf59fb3a160d01	Reconciled the held key and selected English checks. The integrated engine and socket fixtures passed. Recorded failures detect held approvals, mismatched English state and changed settings on reload.	holds
 2026-12-27T14:25:58Z	explicit-english-approval	sync	71abf64	35ea4d85084fb8a9	Reconciled the held key and selected English checks. The integrated engine and socket fixtures passed. Recorded failures detect held approvals, mismatched English state and changed settings on reload.	holds
 2026-12-27T14:26:01Z	explicit-english-daemon	sync	71abf64	ffd1736bab7e666e	Reconciled the held key and selected English checks. The integrated engine and socket fixtures passed. Recorded failures detect held approvals, mismatched English state and changed settings on reload.	holds
+2026-12-27T14:53:37Z	packaged-voice-bench	run	71abf64	7ffccf89fc698638	exit 0, 92.1 s	holds
+2026-12-27T14:58:09Z	packaged-voice-bench	mutate	71abf64	7ffccf89fc698638	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/packaged-voice-bench.txt	killed 1 of 1
+2026-12-27T14:58:12Z	headless-app-entry	run	71abf64	230ef73e7e63b35a	exit 0, 60.1 s	holds
+2026-12-27T14:59:14Z	robin-f13-packaging	run	71abf64	831e504c5682eb5d	exit 0, 27 s	holds
+2026-12-27T14:59:42Z	voice-bench-refusals	run	71abf64	1d13783f5121c417	exit 0, 14.2 s	holds
+2026-12-27T15:00:26Z	packaged-voice-bench	sync	71abf64	7ffccf89fc698638	The packaged benchmark dispatch and simulated scoring, standalone refusals and packaging passed together with Swift SDK 26.5. Substituting another installed locale for the default failed the strict JSON report test.	holds
+2026-12-27T15:00:28Z	headless-app-entry	sync	71abf64	230ef73e7e63b35a	The packaged benchmark dispatch and simulated scoring, standalone refusals and packaging passed together with Swift SDK 26.5. Substituting another installed locale for the default failed the strict JSON report test.	holds
+2026-12-27T15:00:29Z	robin-f13-packaging	sync	71abf64	831e504c5682eb5d	The packaged benchmark dispatch and simulated scoring, standalone refusals and packaging passed together with Swift SDK 26.5. Substituting another installed locale for the default failed the strict JSON report test.	holds
+2026-12-27T15:00:31Z	voice-bench-refusals	sync	71abf64	1d13783f5121c417	The packaged benchmark dispatch and simulated scoring, standalone refusals and packaging passed together with Swift SDK 26.5. Substituting another installed locale for the default failed the strict JSON report test.	holds

@@ -77,8 +77,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         levels.measuring = { [weak self] on in
             self?.ears?.onLevel = on ? { v in MainActor.assumeIsolated { self?.levels.send(v) } } : nil
         }
-        barUI.onWantsLevel = { [weak self] on in self?.levels.use("bar", on ? { v in self?.barUI.level(v) } : nil) }
-        presence.onWantsLevel = { [weak self] on in self?.levels.use("mark", on ? { v in self?.presence.level(v) } : nil) }
+        barUI.onWantsLevel = { [weak self] on in
+            if on {
+                self?.levels.use("bar") { v in self?.barUI.level(v) }
+            } else {
+                self?.levels.use("bar", nil)
+            }
+        }
+        presence.onWantsLevel = { [weak self] on in
+            if on {
+                self?.levels.use("mark") { v in self?.presence.level(v) }
+            } else {
+                self?.levels.use("mark", nil)
+            }
+        }
         barUI.onCover = { [weak self] on in self?.presence.covered = on }
         barUI.onTail = { [weak self] t in self?.presence.tail = t }
         barUI.onFrame = { [weak self] in self?.overlay.relayout(); self?.choice.relayout() }
@@ -280,7 +292,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         model.valuesChanged = { [weak self] in self?.applySettings() }
         model.headlineChanged = { [weak self] h in self?.statusLine.title = h.title }
         model.visibleChanged = { [weak self] on in
-            self?.levels.use("settings", on ? { v in self?.model.hearing(v) } : nil)
+            if on {
+                self?.levels.use("settings") { v in self?.model.hearing(v) }
+            } else {
+                self?.levels.use("settings", nil)
+            }
         }
         model.tryBar = { [weak self] words in self?.barUI.prefill(words) }
         model.openWindow = { [weak self] in self?.settings.open($0) }

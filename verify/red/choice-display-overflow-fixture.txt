@@ -1,0 +1,51 @@
+# made by 100x verify mutate
+# command: SLOTS=2 SLOT_WAIT=43200 slot rtk proxy bash scripts/test-swift.sh --choice
+# defect: native/macos/Robin/Tests/Tests.swift:310 edit: Use the default mark height instead of constraining the overflow cases.
+# exit: 1
+# digest: cd76bf53cabf4a59
+FAIL  choice-display-overflow-fixture. a planted defect made the check fail at native/macos/Robin/Tests/Tests.swift:310: edit: Use the default mark height instead of constraining the overflow cases. (exit 1)
+2026-12-27 09:16:26.865 [robin] connected
+2026-12-27 09:16:26.980 [robin] card shown chars=38 at 709,949 293x81 ttl=61000ms
+2026-12-27 09:16:26.980 [robin] choice card d0 shown chars=38 ttl=60000ms
+2026-12-27 09:16:26.981 [robin] card hidden
+2026-12-27 09:16:26.994 [robin] card shown chars=1057 at 597,626 516x404 ttl=61000ms
+2026-12-27 09:16:26.994 [robin] choice card dA shown chars=1057 ttl=60000ms
+2026-12-27 09:16:27.596 [robin] card hidden
+2026-12-27 09:16:27.596 [robin] choice dA ok=true
+2026-12-27 09:16:27.629 [robin] card shown chars=1057 at 596,490 519x540 ttl=61000ms
+2026-12-27 09:16:27.629 [robin] choice card dB shown chars=1057 ttl=60000ms
+2026-12-27 09:16:28.238 [robin] card hidden
+2026-12-27 09:16:28.238 [robin] choice dB ok=true
+2026-12-27 09:16:28.271 [robin] card shown chars=852 at 602,745 506x285 ttl=61000ms
+2026-12-27 09:16:28.271 [robin] choice card dC0 shown chars=852 ttl=60000ms
+2026-12-27 09:16:28.340 [robin] card hidden
+2026-12-27 09:16:28.340 [robin] choice dC0 ok=false why=replaced
+2026-12-27 09:16:28.354 [robin] card shown chars=74 at 727,881 257x149 ttl=61000ms
+2026-12-27 09:16:28.354 [robin] choice card dC1 shown chars=74 ttl=60000ms
+2026-12-27 09:16:28.377 [robin] card hidden
+2026-12-27 09:16:28.377 [robin] choice dC1 ok=false why=replaced
+2026-12-27 09:16:28.381 [robin] card shown chars=1030 at 16,283 1678x217 ttl=61000ms
+2026-12-27 09:16:28.381 [robin] choice card dWide shown chars=1030 ttl=60000ms
+2026-12-27 09:16:28.995 [robin] card hidden
+2026-12-27 09:16:28.995 [robin] choice dWide ok=false
+2026-12-27 09:16:28.997 [robin] card shown chars=67 at 625,87 460x39 ttl=6000ms
+2026-12-27 09:16:29.027 [robin] card shown chars=1057 at 597,626 516x404 ttl=61000ms
+2026-12-27 09:16:29.027 [robin] choice card dD shown chars=1057 ttl=60000ms
+2026-12-27 09:16:29.027 [robin] card hidden
+2026-12-27 09:16:29.027 [robin] choice dD ok=false why=replaced
+2026-12-27 09:16:29.037 [robin] card shown chars=38 at 709,949 293x81 ttl=61000ms
+2026-12-27 09:16:29.038 [robin] choice card dE shown chars=38 ttl=60000ms
+2026-12-27 09:16:29.651 [robin] card hidden
+2026-12-27 09:16:29.651 [robin] choice dE ok=true
+2026-12-27 09:16:29.684 [robin] card shown chars=1057 at 596,490 519x540 ttl=61000ms
+2026-12-27 09:16:29.684 [robin] choice card dF shown chars=1057 ttl=60000ms
+2026-12-27 09:16:29.684 [robin] card hidden
+2026-12-27 09:16:29.707 [robin] card shown chars=9 at -1967,1571 94x39 ttl=8000ms
+2026-12-27 09:16:29.710 [robin] card shown chars=2400 at -2180,1418 520x192 ttl=8000ms
+FAILED line 321: C: the daemon gets one no when the full text cannot fit
+FAILED line 322: C: no approval is pending
+FAILED line 323: C: all controls have gone
+FAILED line 321: C: the daemon gets one no when the full text cannot fit
+FAILED line 322: C: no approval is pending
+FAILED line 323: C: all controls have gone
+6 failed

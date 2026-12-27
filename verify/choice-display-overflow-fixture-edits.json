@@ -1,0 +1,8 @@
+[
+  {
+    "file": "native/macos/Robin/Tests/Tests.swift",
+    "find": "card.markHeight = { left - 2 * lineHeight }",
+    "replace": "card.markHeight = { 30 }",
+    "why": "Use the default mark height instead of constraining the overflow cases."
+  }
+]

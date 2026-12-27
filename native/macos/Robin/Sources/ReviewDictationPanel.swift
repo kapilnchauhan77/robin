@@ -20,8 +20,8 @@ final class ReviewDictationPanel: NSObject, NSWindowDelegate {
     init(tongues: Tongues, testMode: Bool, listening: any ReviewDictationListening) {
         choices = ReviewDictation.choices(tongues)
         session = ReviewDictation(testMode: testMode, listening: listening) {
-            if #available(macOS 26.0, *) { return ReviewDictationRecorder() }
-            return nil
+            if #available(macOS 26.0, *), SpeechBackend.usesAnalyzer { return ReviewDictationRecorder() }
+            return ReviewDictationLegacyRecorder()
         }
         super.init()
 
@@ -154,11 +154,13 @@ final class ReviewDictationPanel: NSObject, NSWindowDelegate {
         case .unavailable(let issue):
             switch issue {
             case .testMode: "Recording is unavailable in test mode."
-            case .systemVersion: "Dictation for Review requires macOS 26 or later."
+            case .systemVersion: "Dictation for Review is unavailable on this Mac."
             case .microphone: "Allow Robin to use the microphone in System Settings, then try again."
+            case .speechPermission: "Allow Speech Recognition in Robin’s Settings, then try again."
             case .languageMissing: "On-device dictation for this language is unavailable. Choose an installed language."
             case .paused: "Listening is paused. Resume listening from Robin’s menu to start dictation."
             case .listeningBusy: "Robin couldn’t start recording. Clear any pending approval, check the connection, then try again."
+            case .incomplete: "Dictation did not finish. Try a shorter recording and choose Stop Recording when you finish speaking."
             case .failed: "Dictation stopped. Check your microphone and try again."
             }
         }

@@ -1,0 +1,56 @@
+# made by 100x verify mutate
+# command: bash verify/review-dictation-legacy.sh
+# defect: native/macos/Robin/Sources/ReviewDictationLegacyRecorder.swift:267 edit: Permit an unsolicited final received before Stop
+# exit: 1
+# digest: bf733675c70ea5a9
+FAIL  review-dictation-legacy. a planted defect made the check fail at native/macos/Robin/Sources/ReviewDictationLegacyRecorder.swift:267: edit: Permit an unsolicited final received before Stop (exit 1)
+native/macos/Robin/Sources/VoiceLanguage.swift:94:9: warning: 'nonisolated(unsafe)' is unnecessary for a constant with 'Sendable' type 'Progress', consider removing it
+ 92 |     func install(_ locale: String, progress: @escaping @Sendable (Double) -> Void) async throws {
+ 93 |         guard let req = try await AssetInventory.assetInstallationRequest(supporting: [transcriber(locale)]) else { return }
+ 94 |         nonisolated(unsafe) let p = req.progress
+    |         `- warning: 'nonisolated(unsafe)' is unnecessary for a constant with 'Sendable' type 'Progress', consider removing it
+ 95 |         let watch = Task { while !Task.isCancelled { progress(p.fractionCompleted); try? await Task.sleep(for: .milliseconds(250)) } }
+ 96 |         defer { watch.cancel() }
+
+native/macos/Robin/Sources/Ears.swift:1472:56: warning: capture of 'buf' with non-Sendable type 'AVAudioPCMBuffer' in a '@Sendable' closure [#SendableClosureCaptures]
+1470 |         _ = conv.convert(to: out, error: nil) { _, st in
+1471 |             if fed { st.pointee = .noDataNow; return nil }
+1472 |             fed = true; st.pointee = .haveData; return buf
+     |                                                        `- warning: capture of 'buf' with non-Sendable type 'AVAudioPCMBuffer' in a '@Sendable' closure [#SendableClosureCaptures]
+1473 |         }
+1474 |         return out.frameLength > 0 ? out : nil
+
+/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk/System/Library/Frameworks/AVFAudio.framework/Headers/AVAudioBuffer.h:67:12: note: class 'AVAudioPCMBuffer' does not conform to the 'Sendable' protocol
+ 65 | */
+ 66 | API_AVAILABLE(macos(10.10), ios(8.0), watchos(2.0), tvos(9.0))
+ 67 | @interface AVAudioPCMBuffer : AVAudioBuffer
+    |            `- note: class 'AVAudioPCMBuffer' does not conform to the 'Sendable' protocol
+ 68 | 
+ 69 | /*!	@method initWithPCMFormat:frameCapacity:
+
+native/macos/Robin/Sources/Ears.swift:2:1: warning: add '@preconcurrency' to treat 'Sendable'-related errors from module 'AVFAudio' as warnings [#AddPreconcurrencyImport]
+   1 | import Foundation
+   2 | import AVFoundation
+     | `- warning: add '@preconcurrency' to treat 'Sendable'-related errors from module 'AVFAudio' as warnings [#AddPreconcurrencyImport]
+   3 | import Speech
+   4 | 
+
+native/macos/Robin/Sources/Ears.swift:1471:16: warning: reference to captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+1469 |         var fed = false
+1470 |         _ = conv.convert(to: out, error: nil) { _, st in
+1471 |             if fed { st.pointee = .noDataNow; return nil }
+     |                `- warning: reference to captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+1472 |             fed = true; st.pointee = .haveData; return buf
+1473 |         }
+
+native/macos/Robin/Sources/Ears.swift:1472:13: warning: mutation of captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+1470 |         _ = conv.convert(to: out, error: nil) { _, st in
+1471 |             if fed { st.pointee = .noDataNow; return nil }
+1472 |             fed = true; st.pointee = .haveData; return buf
+     |             `- warning: mutation of captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+1473 |         }
+1474 |         return out.frameLength > 0 ? out : nil
+
+[#AddPreconcurrencyImport]: <https://docs.swift.org/compiler/documentation/diagnostics/add-preconcurrency-import>
+[#SendableClosureCaptures]: <https://docs.swift.org/compiler/documentation/diagnostics/sendable-closure-captures>
+FAIL: interrupted or incomplete capture never enters review

@@ -1,0 +1,20 @@
+[
+  {
+    "file": "native/macos/Robin/Sources/ReviewDictationLegacyRecorder.swift",
+    "find": "                guard case .finishing(let limit) = phase, ContinuousClock().now < limit else {",
+    "replace": "                if case .finishing(let limit) = phase, ContinuousClock().now >= limit {",
+    "why": "Permit an unsolicited final received before Stop"
+  },
+  {
+    "file": "native/macos/Robin/Sources/ReviewDictationLegacyRecorder.swift",
+    "find": "                guard case .finishing(let limit) = phase, ContinuousClock().now < limit else {",
+    "replace": "                guard case .finishing = phase else {",
+    "why": "Permit a final callback that arrives after the finalization deadline"
+  },
+  {
+    "file": "native/macos/Robin/Sources/ReviewDictationLegacyRecorder.swift",
+    "find": "                interrupted = true\n                finish(throwing: ReviewDictation.Issue.failed)",
+    "replace": "                interrupted = false",
+    "why": "Ignore an input route change while recording"
+  }
+]

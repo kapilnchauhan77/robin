@@ -16,7 +16,7 @@ slot rtk proxy bash -ec '
   trap '\''rm -rf -- "$out"'\'' EXIT
   HOME="$out" CFFIXED_USER_HOME="$out" TMPDIR="$out" \
     rtk bypass swiftc -whole-module-optimization -Onone -parse-as-library -swift-version 6 -module-cache-path "$CARGO_TARGET_DIR/swift-cache" \
-    -o "$out/tests" "$src"/Sources/{BarLogic,Contracts,Util,Tongues,VoiceLanguage,Vocabulary,Daemon,Ears,LegacySpeech,ReviewDictation,ReviewDictationPanel,ReviewDictationRecorder}.swift \
+    -o "$out/tests" "$src"/Sources/{BarLogic,Contracts,Util,Tongues,VoiceLanguage,Vocabulary,Daemon,Ears,LegacySpeech,ReviewDictation,ReviewDictationLegacyRecorder,ReviewDictationPanel,ReviewDictationRecorder}.swift \
     "$src/Tests/ReviewDictationTests.swift"
   tongues="$PWD/crates/robind/src/tongues.json"
   cd "$out"

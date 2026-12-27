@@ -25,7 +25,7 @@ final class ReviewDictation {
     }
 
     enum Issue: Error {
-        case testMode, systemVersion, microphone, languageMissing, listeningBusy, paused, failed
+        case testMode, systemVersion, microphone, speechPermission, languageMissing, listeningBusy, paused, incomplete, failed
     }
 
     enum State: Equatable {

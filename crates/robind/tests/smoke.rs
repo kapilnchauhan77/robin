@@ -1911,10 +1911,12 @@ fn a_task_that_goes_on_with_another_model_has_the_words_that_were_added_to_it() 
 
 // MARK: providers over HTTP (docs/BRAINS.md, "Providers")
 
+type SeenRequest = (String, Vec<u8>);
+
 /// A provider on this Mac: the answer for each path, and the head and body of every request.
 struct Loopback {
     port: u16,
-    seen: std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<SeenRequest>>>,
 }
 
 fn loopback(answers: Vec<(&'static str, String)>) -> Loopback {

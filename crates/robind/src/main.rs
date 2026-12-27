@@ -4127,7 +4127,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 eprintln!("robind: notification (buffered {})", b.notify.len());
                                 let g = b.notify_gate(now);
                                 let rules = b.rules.get();
-                                let r = take_note(&mut b.notify, &rules, now, &app, names, &title, &body, &g);
+                                let r = take_note(&mut b.notify, &rules, now, &app, names, (&title, &body), &g);
                                 b.notify_outs(r)
                             }
                             Incoming::ActionResult { id, ok, error, t_done } => {
@@ -4293,7 +4293,7 @@ fn follow(now: f64, rules: &Arc<Rules>, me: Arc<Me>, hands: &mut Hands, seen: &m
 }
 
 /// A banner from the app, by the name that the rules of now have for it. Where it goes unseen is [`Notify::on_note`].
-fn take_note(notify: &mut Notify, rules: &Rules, now: f64, app: &str, names: Vec<String>, title: &str, body: &str, gate: &notify::Gate) -> Vec<NOut> {
+fn take_note(notify: &mut Notify, rules: &Rules, now: f64, app: &str, names: Vec<String>, (title, body): (&str, &str), gate: &notify::Gate) -> Vec<NOut> {
     let app = rules.name_of(app, &names);
     if !rules.unknown && !rules.ignores_app(&app) {
         notify.app_names(&app, names);
@@ -4390,7 +4390,7 @@ mod reload_tests {
             let rules = self.live.get();
             follow(now, &rules, Arc::new(Me::default()), &mut self.hands, &mut self.seen, &mut self.notify, &mut self.monitor);
             let rules = self.live.get();
-            take_note(&mut self.notify, &rules, now, app, vec![app.to_string()], "Dana", "Join in 5", &notify::Gate::default());
+            take_note(&mut self.notify, &rules, now, app, vec![app.to_string()], ("Dana", "Join in 5"), &notify::Gate::default());
         }
 
         fn glance(&mut self, app: &str) {
@@ -4408,7 +4408,14 @@ mod reload_tests {
         assert_eq!(d.notify.len(), 0, "kept a banner of an ignored app");
         // The same event keeps what is not ignored.
         d.banner(T0 + 2000.0, "Mail");
-        assert_eq!(d.notify.len(), 1);
+        let out = d.notify.ask(T0 + 2000.0, false);
+        let notes = out.iter().find_map(|out| match out {
+            notify::NOut::Decide { notes, .. } => Some(notes),
+            _ => None,
+        }).expect("an allowed banner reaches the summary");
+        assert_eq!(notes.len(), 1);
+        let note = &notes[0];
+        assert!(note.app == "Mail" && note.title == "Dana" && note.body == "Join in 5", "the summary gets the original banner fields");
     }
 
     #[test]

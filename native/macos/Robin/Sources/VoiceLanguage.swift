@@ -59,6 +59,7 @@ enum RecogniserPlan {
 
 /// What Apple's speech models do. The tests bring one that touches nothing.
 protocol SpeechModels: Sendable {
+    var canInstall: Bool { get }
     func installed(_ locale: String) async -> Bool
     /// Downloads and installs. `progress` is 0 to 1. Only the Download button calls this.
     func install(_ locale: String, progress: @escaping @Sendable (Double) -> Void) async throws
@@ -69,9 +70,15 @@ protocol SpeechModels: Sendable {
     func release(_ locale: String) async
 }
 
+extension SpeechModels {
+    var canInstall: Bool { true }
+}
+
+struct SpeechModelUnavailable: Error {}
+
 /// Apple's models, for the running app. Never called by a test.
+@available(macOS 26, *)
 struct AppleSpeechModels: SpeechModels {
-    struct Unavailable: Error {}
 
     private func transcriber(_ locale: String) -> DictationTranscriber {
         DictationTranscriber(locale: Locale(identifier: locale), preset: .progressiveShortDictation)
@@ -92,7 +99,7 @@ struct AppleSpeechModels: SpeechModels {
 
     func probe(_ locale: String) async throws {
         let tr = transcriber(locale)
-        guard let fmt = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [tr]) else { throw Unavailable() }
+        guard let fmt = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [tr]) else { throw SpeechModelUnavailable() }
         let an = SpeechAnalyzer(modules: [tr])
         do { try await an.prepareToAnalyze(in: fmt) } catch { await an.cancelAndFinishNow(); throw error }
         await an.cancelAndFinishNow()
@@ -105,8 +112,8 @@ struct AppleSpeechModels: SpeechModels {
 /// A model that is never there, for a window that has no app behind it.
 struct NoSpeechModels: SpeechModels {
     func installed(_ locale: String) async -> Bool { false }
-    func install(_ locale: String, progress: @escaping @Sendable (Double) -> Void) async throws { throw AppleSpeechModels.Unavailable() }
-    func probe(_ locale: String) async throws { throw AppleSpeechModels.Unavailable() }
+    func install(_ locale: String, progress: @escaping @Sendable (Double) -> Void) async throws { throw SpeechModelUnavailable() }
+    func probe(_ locale: String) async throws { throw SpeechModelUnavailable() }
     func reserve(_ locale: String) async -> Bool { false }
     func release(_ locale: String) async {}
 }
@@ -223,12 +230,13 @@ final class VoiceLanguageController: ObservableObject {
         lock.withLock { spoken = w.map(Tongues.base) ?? "en" }
         if asked == nil || asked! != w {
             asked = .some(w)
+            listener?.listen(in: w)
             Task { [self] in
-                // A place only for a model that is here: reserving must not be a way to fetch one.
-                if let w, !reserved.contains(w), await models.installed(w) { _ = await models.reserve(w); noteReserved(w) }
-                // Changed again while the place was reserved: the newer change has its own task.
-                guard let a = asked, a == w else { return }
-                listener?.listen(in: w)
+                // Changing the listener must not wait for Apple's asset lookup.
+                guard let w, !reserved.contains(w), await models.installed(w),
+                      asked == .some(w), !reserved.contains(w), await models.reserve(w) else { return }
+                if asked == .some(w) || active == w { noteReserved(w) }
+                else { await models.release(w) }
             }
         }
         refreshRow()
@@ -299,7 +307,7 @@ final class VoiceLanguageController: ObservableObject {
     func download() {
         guard let a = awaiting else { return }
         failure = nil; attemptFailed = false
-        activate(a, install: true)
+        activate(a, install: models.canInstall)
     }
 
     func cancel() {
@@ -350,7 +358,7 @@ final class VoiceLanguageController: ObservableObject {
                         Task { @MainActor [weak self] in self?.progress(p, token: t, name: name) }
                     }
                     guard token == t else { return }
-                    guard await models.installed(loc) else { throw AppleSpeechModels.Unavailable() }
+                    guard await models.installed(loc) else { throw SpeechModelUnavailable() }
                 }
                 kind = .start
                 guard token == t else { return }
@@ -358,7 +366,7 @@ final class VoiceLanguageController: ObservableObject {
                 refreshRow()
                 try await models.probe(loc)
                 guard token == t else { return }
-                guard await models.reserve(loc) else { throw AppleSpeechModels.Unavailable() }
+                guard await models.reserve(loc) else { throw SpeechModelUnavailable() }
                 guard token == t else { await models.release(loc); return }
                 noteReserved(loc)
                 awaiting = nil; failure = nil; attemptFailed = false; phase = nil; job = nil
@@ -388,7 +396,9 @@ final class VoiceLanguageController: ObservableObject {
     private func refreshRow() {
         let next: Row
         if let p = phase { next = p }
-        else if let a = awaiting {
+        else if let a = awaiting, !models.canInstall {
+            next = .note("On-device speech for \(a.tongue.englishName) is unavailable. You can still type.")
+        } else if let a = awaiting {
             next = attemptFailed || failure == .start ? .failed(a.tongue.englishName) : .needsModel(a.tongue.englishName)
         } else if case .language(let t) = wanted, let f = failure {
             next = f == .notInstalled ? .needsModel(t.englishName) : .failed(t.englishName)

@@ -13,6 +13,11 @@ struct AppTests {
     }
 
     @MainActor static func main() async {
+        #if ROBIN_COMPATIBILITY_TESTS
+        await whatAnOlderRecogniserSaysIsNotSentUnderTheNewLanguage()
+        await compatibilityTests()
+        exit(failed == 0 ? 0 : 1)
+        #else
         steadySoundDoesNotHideTheEndOfSpeech()
         gapsInSpeechStaySpeech()
         await finalWithoutQuietClosesTheUtterance()
@@ -54,6 +59,7 @@ struct AppTests {
         failed += await voiceLanguageTests()
         print(failed == 0 ? "all passed" : "\(failed) failed")
         exit(failed == 0 ? 0 : 1)
+        #endif
     }
 
     /// Feeds 20 ms frames of one level at 16 kHz. Returns the time after the last one.
@@ -143,7 +149,7 @@ struct AppTests {
     }
 
     /// What robind gets from one Ears, read from a real socket at ROBIN_SOCKET.
-    private final class Wire: @unchecked Sendable {
+    final class Wire: @unchecked Sendable {
         private let lock = NSLock()
         private var got: [[String: Any]] = []
         private var conn: Int32 = -1
@@ -161,6 +167,9 @@ struct AppTests {
                 daemon.onConnect = { [daemon] in daemon.onConnect = nil; c.resume() }
                 _ = Darwin.shutdown(lock.withLock { conn }, SHUT_RDWR)
             }
+        }
+        var typedIDs: [String] {
+            lock.withLock { got.compactMap { $0["type"] as? String == "typed" ? $0["id"] as? String : nil } }
         }
         var transcripts: [[String: Any]] { lock.withLock { got.filter { $0["type"] as? String == "transcript" } } }
         /// What robind hears of the speech, such as "an.l1 true".
@@ -976,7 +985,10 @@ struct AppTests {
         check(w.transcripts.isEmpty, "results of another language, and of German while nothing runs, send nothing")
         e.running("en-US")
         e.handle("Robin open Mail", final: false, from: "en-GB")
-        await soon("an English result of an older English recogniser still goes, as before") { !w.transcripts.isEmpty }
+        try? await Task.sleep(for: .milliseconds(100))
+        check(w.transcripts.isEmpty, "a result in the previous English region is also dropped")
+        e.handle("Robin open Mail", final: false, from: "en-US")
+        await soon("the current English recogniser still reaches the daemon") { !w.transcripts.isEmpty }
         check(w.transcripts.allSatisfy { $0["lang"] == nil }, "without `lang`")
     }
 

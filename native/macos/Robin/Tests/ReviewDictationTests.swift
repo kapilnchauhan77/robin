@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 
 @main
@@ -89,6 +90,7 @@ struct ReviewDictationTests {
         try require(session.state == .ready && recorder.checks == checks && listening.releases - releasesBeforeCapture == 2, "close before preparation")
         try await interruptedAcknowledgments(choices[0])
         try await ordinaryListener(choices[0])
+        try await reviewInterruptsLegacyFinal(choices[0])
         print("Review dictation checks passed")
     }
 
@@ -237,6 +239,95 @@ struct ReviewDictationTests {
 
     struct Failure: Error { let check: String }
 
+    @MainActor private static func reviewInterruptsLegacyFinal(_ language: ReviewDictation.Language) async throws {
+        // The executable runs in a temporary directory; the daemon connects only to this local socket.
+        try require(ProcessInfo.processInfo.environment["ROBIN_SOCKET"] == "fixture.sock", "isolated legacy fixture path")
+        let server = socket(AF_UNIX, SOCK_STREAM, 0)
+        try require(server >= 0, "legacy fixture socket")
+        defer { close(server) }
+        var address = sockaddr_un()
+        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        address.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &address.sun_path) {
+            $0.copyBytes(from: "fixture.sock".utf8CString.map { UInt8(bitPattern: $0) })
+        }
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(server, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        try require(bound == 0, "legacy fixture binds")
+        defer { unlink("fixture.sock") }
+        try require(listen(server, 1) == 0, "legacy fixture listens")
+
+        let daemon = Daemon()
+        daemon.start(spawn: false)
+        defer { daemon.shutdown() }
+        let recognizer = ReviewLegacyRecognizer()
+        var ready = false
+        var sent: [String] = []
+        daemon.onTranscriptSent = { sent.append($0) }
+        let ears = Ears(daemon: daemon, audioFile: nil, usesLegacy: true, legacyRecognizerFor: { _ in recognizer },
+                        injectedLegacyInput: { ready = true })
+        ears.enableLegacySpeech(true)
+        ears.start()
+        let recorder = FakeRecorder()
+        let review = ReviewDictation(testMode: false, listening: ears, makeRecorder: { recorder })
+        review.canRecord = { true }
+        defer { review.cancel() }
+
+        func waitFor(_ condition: () -> Bool) async -> Bool {
+            let deadline = ContinuousClock.now + .seconds(3)
+            while !condition() && ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            return condition()
+        }
+        try require(await waitFor { ready && daemon.connected }, "legacy fixture ready")
+        let format = try unwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let buffer = try unwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 320))
+        buffer.frameLength = 320
+        let samples = try unwrap(buffer.floatChannelData?[0])
+        samples.initialize(repeating: 0.2, count: 320)
+        func feed() {
+            ears.hear(samples, count: 320, rate: 16_000, arrivalMs: nowMs())
+            ears.yield(buffer)
+        }
+
+        ears.talkKey(down: true)
+        feed()
+        let interrupted = try unwrap(recognizer.captures.last)
+        ears.talkKey(down: false)
+        try require(interrupted.finished && interrupted.frames == 320, "ordinary turn awaits its final")
+
+        let recording = try unwrap(review.start(language, foreground: true, paused: false))
+        try require(await waitFor { review.state == .recording }, "review takes the microphone")
+        interrupted.final("discard this sample")
+        feed()
+        review.stop()
+        await recording.value
+        feed()
+        try require(review.state == .review("yes") && recognizer.captures.count == 1 && interrupted.frames == 320,
+                    "recording and review keep new input away from ordinary speech")
+
+        ears.setPaused(true)
+        review.cancel()
+        feed()
+        try require(ears.isPaused && recognizer.captures.count == 1, "closing review respects a later user pause")
+        ears.setPaused(false)
+        interrupted.final("discard this sample")
+        try require(sent.isEmpty && interrupted.cancelled, "review cancels the pending ordinary final across resume")
+
+        ears.talkKey(down: true)
+        feed()
+        let fresh = try unwrap(recognizer.captures.last)
+        try require(fresh !== interrupted && fresh.frames == 320, "resuming opens a fresh ordinary turn")
+        ears.talkKey(down: false)
+        interrupted.final("discard this sample")
+        fresh.final("fresh sample")
+        try require(sent == ["fresh sample"], "only the fresh final reaches the daemon send path")
+    }
+
     static func require(_ condition: Bool, _ check: String) throws {
         if !condition { throw Failure(check: check) }
     }
@@ -245,6 +336,31 @@ struct ReviewDictationTests {
         guard let value else { throw Failure(check: "expected a result") }
         return value
     }
+}
+
+private final class ReviewLegacyRecognizer: LegacySpeechRecognizer {
+    let locale = Locale(identifier: "en-US")
+    let ready = true
+    private(set) var captures: [ReviewLegacyCapture] = []
+
+    func capture(context: [String], result: @escaping @Sendable (String, Bool, LegacySpeechFailure?) -> Void) -> any LegacySpeechCapture {
+        let capture = ReviewLegacyCapture(result: result)
+        captures.append(capture)
+        return capture
+    }
+}
+
+private final class ReviewLegacyCapture: LegacySpeechCapture {
+    private let result: @Sendable (String, Bool, LegacySpeechFailure?) -> Void
+    private(set) var frames: AVAudioFrameCount = 0
+    private(set) var finished = false
+    private(set) var cancelled = false
+
+    init(result: @escaping @Sendable (String, Bool, LegacySpeechFailure?) -> Void) { self.result = result }
+    func append(_ buffer: AVAudioPCMBuffer) { frames += buffer.frameLength }
+    func finish() { finished = true }
+    func cancel() { cancelled = true }
+    func final(_ text: String) { result(text, true, nil) }
 }
 
 @available(macOS 26.0, *)

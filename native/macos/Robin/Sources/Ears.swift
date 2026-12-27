@@ -151,7 +151,16 @@ final class Ears: @unchecked Sendable {
     private var released = false
     /// Hold to talk. While the key is down no pause ends a sentence. When it goes up, the sentence ends at once.
     func talkKey(down: Bool) {
-        lock.withLock { holding = down; released = !down }
+        lock.withLock {
+            let wasHolding = holding
+            holding = down
+            if usesLegacy {
+                if down, !wasHolding { cancelLegacyTurn() }
+                if wasHolding, !down { endLegacyTurnIfNeeded(tracker.speechEndMs, keyReleased: true) }
+            } else {
+                released = !down
+            }
+        }
     }
     /// The recogniser closes an utterance only after about 1.5 s of quiet. After this much quiet following speech the
     /// analyzer is told to finalise at once, so the final text (which quit needs) arrives soon after the speaker
@@ -219,16 +228,31 @@ final class Ears: @unchecked Sendable {
     private var lastRestart = Date.distantPast
     private var restartScheduled = false
 
-    // Kept for the whole session so the analyzer is not torn down when run() returns.
-    private var analyzer: SpeechAnalyzer? {
-        didSet {
-            guard let an = analyzer else { forceFinal = nil; return }
-            forceFinal = { try? await an.finalize(through: nil) }
-        }
+    private struct AudioSink {
+        let feed: (AVAudioPCMBuffer) -> Void
+        let finish: @Sendable () -> Void
     }
+
+    private var stopAnalyzer: (@Sendable () async -> Void)?
+    private var finishAnalyzer: (@Sendable () async -> Void)?
     /// Tells the recogniser to finalise what it has. A test puts its own here. nil: no recogniser.
     var forceFinal: (@Sendable () async -> Void)?
-    private var transcriber: DictationTranscriber?
+    private var discardAnalyzerThrough: Double?
+    private var analyzerConnection: Int?
+    private let usesLegacy: Bool
+    private let legacyRecognizerFor: (String) -> (any LegacySpeechRecognizer)?
+    private let injectedLegacyInput: (() -> Void)?
+    private var legacyEnabled = false
+    private var legacyStarted = false
+    private var legacyReady = false
+    private var legacyMicChanging = false
+    private var legacyConfiguration = 0
+    private var legacyRecognizer: (any LegacySpeechRecognizer)?
+    private var legacyCapture: (any LegacySpeechCapture)?
+    private var legacyTurn: LegacySpeechTurn?
+    private var legacyRetryAt = 0.0
+    private var legacyID = 0
+    private var legacyContext: [String] = []
     /// The words of the languages Robin offers, for the vocabulary of a recogniser in one of them.
     var tongues = Tongues()
     /// What the recogniser listens in has changed (main queue): the locale that runs, empty while none does, and why the
@@ -243,7 +267,7 @@ final class Ears: @unchecked Sendable {
     private var lastRunning: String?
     /// The first recogniser is up: a change of language restarts it. Under the lock.
     private var up = false
-    private var inputCont: AsyncStream<AnalyzerInput>.Continuation?
+    private var inputCont: AudioSink?
     private var reader: Task<Void, Never>?
     private var format: AVAudioFormat?
     private var converter: AVAudioConverter?
@@ -315,7 +339,15 @@ final class Ears: @unchecked Sendable {
     /// ROBIN_TRACE=1 also logs the recognised text to stderr. For tests only: the text is never stored otherwise.
     private let traceText = ProcessInfo.processInfo.environment["ROBIN_TRACE"] == "1"
 
-    init(daemon: Daemon, audioFile: String?) { self.daemon = daemon; self.audioFile = audioFile }
+    init(daemon: Daemon, audioFile: String?, usesLegacy: Bool = false,
+         legacyRecognizerFor: @escaping (String) -> (any LegacySpeechRecognizer)? = AppleLegacyRecognizer.init,
+         injectedLegacyInput: (() -> Void)? = nil) {
+        self.daemon = daemon
+        self.audioFile = audioFile
+        self.usesLegacy = usesLegacy || !SpeechBackend.usesAnalyzer
+        self.legacyRecognizerFor = legacyRecognizerFor
+        self.injectedLegacyInput = injectedLegacyInput
+    }
 
     func start() { Task { await run() } }
 
@@ -365,7 +397,14 @@ final class Ears: @unchecked Sendable {
     private func applyPause(_ p: Bool, stopEngine: Bool = false) {
         paused = p
         let waiting = waitingFor
-        if p { dropOpenUtterance() } else {
+        if p {
+            if usesLegacy {
+                cancelLegacyTurn()
+            } else {
+                discardAnalyzerThrough = given
+            }
+            dropOpenUtterance()
+        } else {
             flowing = false
             if dropUntil == .infinity {
                 // A finalise that never returns must not keep Robin deaf.
@@ -380,6 +419,7 @@ final class Ears: @unchecked Sendable {
                 return
             }
             guard !isPaused else { return }
+            guard !usesLegacy || canRunLegacyMic() else { return }
             if micDeferred { rebuildMic(); return }
             guard let e = engine else { return }
             guard micReady else { scheduleMicRebuild(); return }
@@ -417,11 +457,11 @@ final class Ears: @unchecked Sendable {
 
     /// Results until this finalise returns are from before the pause. Under the lock.
     private func finaliseDropped() {
-        guard let an = analyzer else { return }
+        guard let forceFinal, !usesLegacy else { return }
         let n = pauses
         dropUntil = paused ? .infinity : nowMs() + 1000
         Task { [self] in
-            try? await an.finalize(through: nil)
+            await forceFinal()
             // Its last result can come some ms after it returns.
             lock.withLock { if pauses == n { dropUntil = nowMs() + 50 } }
         }
@@ -434,7 +474,7 @@ final class Ears: @unchecked Sendable {
     private func listening() {
         let s: String? = lock.withLock {
             guard flowing, waitingFor == nil else { return nil }
-            return behind || analyzer == nil ? "Listening, still loading" : "Listening"
+            return behind || (usesLegacy ? !legacyReady : stopAnalyzer == nil) ? "Listening, still loading" : "Listening"
         }
         if let s { status(s) }
     }
@@ -451,7 +491,7 @@ final class Ears: @unchecked Sendable {
     var isPaused: Bool { lock.lock(); defer { lock.unlock() }; return paused }
 
     private func run() async {
-        if audioFile == nil {
+        if audioFile == nil && injectedLegacyInput == nil {
             // Never asked, or refused: the settings window offers the button for each.
             if AVCaptureDevice.authorizationStatus(for: .audio) != .authorized {
                 log("microphone not allowed")
@@ -466,6 +506,16 @@ final class Ears: @unchecked Sendable {
                 onProblem?(nil)
             }
         }
+        if usesLegacy {
+            lock.withLock { legacyStarted = true }
+            refreshLegacy()
+        } else if #available(macOS 26, *) {
+            await runAnalyzer()
+        }
+    }
+
+    @available(macOS 26, *)
+    private func runAnalyzer() async {
         var pause = 5.0
         while !(await prepareAnalyzer()) {
             if audioFile != nil { return }
@@ -478,12 +528,245 @@ final class Ears: @unchecked Sendable {
         if audioFile != nil {
             onStatus?("Listening (test audio)")
             await feeding?.value
-            let (c, a, r) = lock.withLock { (inputCont, analyzer, reader) }
+            let (c, finish, r) = lock.withLock { (inputCont, finishAnalyzer, reader) }
             c?.finish()
-            try? await a?.finalizeAndFinishThroughEndOfInput()
+            await finish?()
             await r?.value
             lock.withLock { close(end: tracker.speechEndMs, heard: nowMs()) }
         } else { listening() }
+    }
+
+    func daemonConnectionChanged() {
+        if usesLegacy {
+            lock.withLock { cancelLegacyTurn() }
+        } else if #available(macOS 26, *) {
+            let restart = lock.withLock {
+                guard stopAnalyzer != nil, analyzerConnection != daemon.currentConnection else { return false }
+                dropOpenUtterance()
+                recogniser += 1
+                return true
+            }
+            if restart { scheduleAnalyzerRestart(urgent: true) }
+        }
+    }
+
+    func enableLegacySpeech(_ enabled: Bool) {
+        lock.withLock { legacyEnabled = enabled }
+        refreshLegacy()
+    }
+
+    /// Re-evaluate the explicitly authorized local route. No Apple permission prompt originates here.
+    private func refreshLegacy() {
+        let info: (Int, String?, String?)? = lock.withLock {
+            guard legacyStarted else { return nil }
+            cancelLegacyTurn()
+            legacyReady = false
+            legacyRecognizer = nil
+            runningLocale = ""
+            up = false
+            legacyConfiguration += 1
+            return (legacyConfiguration, wantedLocale, lastRunning)
+        }
+        guard let (id, wanted, previous) = info else { return }
+        let allowed = lock.withLock { legacyEnabled }
+        var chosen: (any LegacySpeechRecognizer)?
+        var why: RecogniserPlan.Why?
+        if allowed {
+            let region = Locale.current.region.map { Locale(languageCode: .english, languageRegion: $0).identifier(.bcp47) } ?? "en-US"
+            for step in RecogniserPlan.steps(wanted: wanted, region: region, previous: previous) {
+                guard Tongues.isEnglish(step.locale) || tongues.offered(locale: step.locale) != nil else { continue }
+                if let recognizer = legacyRecognizerFor(step.locale), recognizer.ready {
+                    chosen = recognizer
+                    break
+                }
+            }
+            if let wanted, Tongues.canonical(chosen?.locale.identifier(.bcp47) ?? "") != Tongues.canonical(wanted) {
+                why = .notInstalled
+            }
+        }
+        let locale = chosen?.locale.identifier(.bcp47) ?? ""
+        let context = chosen == nil ? [] : Vocabulary.phrases(for: tongues.offered(locale: locale))
+        let accepted = lock.withLock {
+            guard legacyConfiguration == id else { return false }
+            legacyRecognizer = chosen
+            legacyContext = context
+            return true
+        }
+        guard accepted else { return }
+        let reason = why
+        DispatchQueue.main.async { [self] in
+            guard lock.withLock({ legacyConfiguration == id }) else { return }
+            onLanguage?("", nil)
+            guard let fmt = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1), !locale.isEmpty else {
+                micQueue.async { [self] in
+                    if !lock.withLock({ legacyReady }) { engine?.pause() }
+                }
+                wait(for: allowed ? "On-device speech unavailable. You can still type." : "Allow Speech Recognition in Settings, or type in the bar.")
+                return
+            }
+            onLanguage?(locale, reason)
+            let ready = lock.withLock {
+                guard legacyConfiguration == id else { return false }
+                format = fmt
+                runningLocale = locale; lastRunning = locale
+                legacyReady = true; up = true; flowing = false
+                return true
+            }
+            guard ready else { return }
+            waitOver()
+            if let injectedLegacyInput { injectedLegacyInput(); return }
+            openAudio(fmt)
+            if let feeding {
+                Task { [self] in
+                    await feeding.value
+                    lock.withLock { endLegacyTurnIfNeeded(nowMs(), force: true) }
+                }
+            }
+            micQueue.async { [self] in
+                guard !isPaused, !micDeferred, micReady, canRunLegacyMic(), let engine, !engine.isRunning else { return }
+                do { try engine.start() } catch { scheduleMicRebuild() }
+            }
+        }
+    }
+
+    /// All turn operations run under the Ears lock, including synthetic and Apple callbacks.
+    private func cancelLegacyTurn() {
+        legacyID += 1
+        legacyTurn = nil
+        legacyCapture?.cancel()
+        legacyCapture = nil
+        tracker.reset()
+    }
+
+    private func feedLegacy(_ buffer: AVAudioPCMBuffer) {
+        guard !legacyMicChanging, legacyReady, let recognizer = legacyRecognizer else { return }
+        let now = nowMs()
+        guard !daemon.voiceInRoom, let context = daemon.speechContext else {
+            if legacyTurn != nil { cancelLegacyTurn() }
+            return
+        }
+        if let turn = legacyTurn {
+            if turn.context != context { cancelLegacyTurn(); return }
+            if case .capturing = turn.state, now - turn.started > 30_000 { cancelLegacyTurn(); return }
+        } else {
+            guard now >= legacyRetryAt, tracker.loud(since: now - seconds(buffer) * 1000 - 80) else { return }
+            guard recognizer.ready else {
+                legacyReady = false
+                DispatchQueue.main.async { self.refreshLegacy() }
+                return
+            }
+            legacyID += 1
+            let id = legacyID
+            legacyTurn = LegacySpeechTurn(id: id, context: context, started: now)
+            legacyCapture = recognizer.capture(context: legacyContext) { [weak self] text, final, failure in
+                self?.receiveLegacy(id: id, text: text, final: final, failure: failure)
+            }
+        }
+        if case .capturing? = legacyTurn?.state {
+            legacyTurn?.appendedAt = now
+            legacyCapture?.append(buffer)
+        }
+    }
+
+    private func endLegacyTurnIfNeeded(_ end: Double?, force: Bool = false, keyReleased: Bool = false) {
+        guard !paused, let turn = legacyTurn else { return }
+        let now = nowMs()
+        var state = turn.state
+        if case .earlyFinal = state, tracker.loud(since: turn.appendedAt) || now - turn.started > 30_000 {
+            // The task is already closed. Discard the prefix and keep this turn until the speaker stops.
+            state = .incomplete
+            legacyTurn?.state = state
+        }
+        if case .ending(let endpoint) = state, tracker.loud(since: endpoint) {
+            // The closed request missed these words. Keep tracking the resumed speech until we can ask for a retry.
+            state = .incomplete
+            legacyTurn?.state = state
+            legacyCapture?.cancel()
+            legacyCapture = nil
+        }
+        guard !holding || force, let endpoint = end ?? (keyReleased || force ? now : nil) else { return }
+        let quietMs: Double
+        switch state {
+        case .capturing: quietMs = finalizeMs(turn.partial)
+        case .earlyFinal(let text): quietMs = finalizeMs(text)
+        case .incomplete: quietMs = Ears.longestQuietMs
+        case .ending: return
+        }
+        guard force || keyReleased || now - endpoint >= quietMs else { return }
+        guard legacyEnabled, turn.context == daemon.speechContext, !daemon.voiceInRoom else {
+            cancelLegacyTurn()
+            return
+        }
+        switch state {
+        case .capturing:
+            legacyTurn?.state = .ending(endpoint)
+            legacyCapture?.finish()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                guard let self else { return }
+                lock.withLock {
+                    if legacyTurn?.id == turn.id, case .ending? = legacyTurn?.state { cancelLegacyTurn() }
+                }
+            }
+        case .earlyFinal(let text):
+            finishLegacyTurn(turn, text: text, end: endpoint)
+        case .incomplete:
+            finishLegacyTurn(turn, text: "", end: endpoint, askAgain: true)
+        case .ending:
+            break
+        }
+    }
+
+    private func finishLegacyTurn(_ turn: LegacySpeechTurn, text: String, end: Double, askAgain: Bool = false) {
+        legacyTurn = nil; legacyCapture = nil
+        tracker.reset()
+        guard legacyEnabled, legacyRecognizer?.ready == true, !daemon.voiceInRoom,
+              turn.context == daemon.speechContext,
+              audioFile != nil || injectedLegacyInput != nil ||
+                  AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
+        if askAgain { daemon.notHeard() }
+        else if Ears.hasWords(text) { sendFinal(text, end: end, heard: nowMs(), to: 0, speech: turn.context) }
+    }
+
+    private func receiveLegacy(id: Int, text: String, final: Bool, failure: LegacySpeechFailure?) {
+        lock.withLock {
+            guard !paused, legacyCapture != nil, let turn = legacyTurn, turn.id == id,
+                  turn.context == daemon.speechContext else { return }
+            if let failure {
+                cancelLegacyTurn()
+                if case .unavailable = failure {
+                    legacyConfiguration += 1
+                    legacyReady = false
+                    runningLocale = ""
+                    let configuration = legacyConfiguration
+                    DispatchQueue.main.async { [self] in
+                        guard lock.withLock({ legacyConfiguration == configuration }) else { return }
+                        onLanguage?("", nil)
+                        wait(for: "On-device speech unavailable. You can still type.")
+                    }
+                    micQueue.async { [self] in
+                        if lock.withLock({ legacyConfiguration == configuration }) { engine?.pause() }
+                    }
+                } else {
+                    legacyRetryAt = nowMs() + 1000
+                }
+                return
+            }
+            guard final else {
+                if case .capturing = turn.state { legacyTurn?.partial = text }
+                return
+            }
+            let full = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            switch turn.state {
+            case .ending(let end):
+                finishLegacyTurn(turn, text: full, end: end)
+            case .capturing:
+                legacyCapture = nil
+                legacyTurn?.partial = ""
+                legacyTurn?.state = Ears.hasWords(full) ? .earlyFinal(full) : .incomplete
+            case .earlyFinal, .incomplete:
+                break
+            }
+        }
     }
 
     // MARK: analyzer
@@ -494,6 +777,7 @@ final class Ears: @unchecked Sendable {
 
     /// English for the region set in System Settings (en-IN for India, en-GB for the UK) when the recogniser has
     /// it, else en-US. ROBIN_LOCALE overrides (e.g. "en-US").
+    @available(macOS 26, *)
     private func speechLocale() async -> Locale {
         let us = Locale(identifier: "en-US")
         if let s = ProcessInfo.processInfo.environment["ROBIN_LOCALE"], !s.isEmpty { return Locale(identifier: s) }
@@ -504,6 +788,7 @@ final class Ears: @unchecked Sendable {
     }
 
     /// Is the model of this locale on this Mac? Nothing is fetched.
+    @available(macOS 26, *)
     private func isInstalledNow(_ loc: String) async -> Bool {
         isInstalled(Locale(identifier: loc), Set(await DictationTranscriber.installedLocales))
     }
@@ -511,6 +796,7 @@ final class Ears: @unchecked Sendable {
     /// Picks the recogniser: the language that is set when its model is here, else the one that listened until now, said
     /// aloud (`onLanguage`) and never silently. English for the region, then en-US, when English is set. Builds analyzer and
     /// reader and keeps them on self.
+    @available(macOS 26, *)
     private func prepareAnalyzer() async -> Bool {
         let (wanted, previous) = lock.withLock { () -> (String?, String?) in wantedAtStart = .some(wantedLocale); return (wantedLocale, lastRunning) }
         let region = (await speechLocale()).identifier(.bcp47)
@@ -525,9 +811,11 @@ final class Ears: @unchecked Sendable {
     }
 
     /// The language was changed while a recogniser was loading, or before the first one was up: another restart.
+    @available(macOS 26, *)
     private func followLanguage() {
         let again = lock.withLock { up && wantedAtStart != .some(wantedLocale) }
         if again { scheduleAnalyzerRestart(urgent: true) }
+        else { daemonConnectionChanged() }
     }
 
     /// The language to listen in (docs/PROTOCOL.md, "Voice language"). nil: English for the region. The recogniser starts again
@@ -536,13 +824,24 @@ final class Ears: @unchecked Sendable {
         let restart = lock.withLock { () -> Bool in
             let same = wantedLocale == locale
             wantedLocale = locale
+            if !same {
+                if usesLegacy {
+                    legacyReady = false
+                    cancelLegacyTurn()
+                } else {
+                    dropOpenUtterance()
+                }
+            }
             // The same language asked for again restarts when it is not what runs: its model was not there, and now it is.
             let runs = locale.map { Tongues.canonical($0) == Tongues.canonical(runningLocale) } ?? Tongues.isEnglish(runningLocale)
             return up && !(same && runs)
         }
-        if restart { scheduleAnalyzerRestart(urgent: true) }
+        if usesLegacy {
+            if restart || lock.withLock({ !legacyReady }) { refreshLegacy() }
+        } else if #available(macOS 26, *), restart { scheduleAnalyzerRestart(urgent: true) }
     }
 
+    @available(macOS 26, *)
     private func prepareAnalyzer(_ loc: Locale, mayDownload: Bool) async -> Bool {
         log("speech locale \(loc.identifier(.bcp47))")
         // DictationTranscriber, not SpeechTranscriber: only it honours AnalysisContext.contextualStrings
@@ -571,6 +870,8 @@ final class Ears: @unchecked Sendable {
         let kept = lock.withLock { () -> Int in
             // Audio kept since the last recogniser failed is for this one.
             let same = format == fmt
+            discardAnalyzerThrough = nil
+            analyzerConnection = daemon.currentConnection
             format = fmt
             // The tap converter depends on the format: `openAudio` builds it again.
             if !same { converter = nil }
@@ -600,17 +901,24 @@ final class Ears: @unchecked Sendable {
         let task = Task { [self] in
             var failed = false
             let spoken = loc.identifier(.bcp47)
-            do { for try await r in tr.results { handle(String(r.text.characters), final: r.isFinal, parts: Ears.parts(r), from: spoken) } }
+            do {
+                for try await r in tr.results {
+                    if Task.isCancelled { return }
+                    handle(String(r.text.characters), final: r.isFinal, parts: Ears.parts(r), from: spoken, recognizerID: kept)
+                }
+            }
             catch { failed = true; log("results error: \(error.localizedDescription)") }
-            if live && !Task.isCancelled {
+            if live, !Task.isCancelled, recogniserFailed(only: kept) {
                 if !failed { log("results stream ended unexpectedly") }
                 status("Speech recognition stopped")
-                recogniserFailed()
                 scheduleAnalyzerRestart()
             }
         }
         lock.withLock {
-            analyzer = an; transcriber = tr; reader = task
+            stopAnalyzer = { await an.cancelAndFinishNow() }
+            finishAnalyzer = { try? await an.finalizeAndFinishThroughEndOfInput() }
+            forceFinal = { try? await an.finalize(through: nil) }
+            reader = task
             release(to: cont)
         }
         return true
@@ -641,8 +949,11 @@ final class Ears: @unchecked Sendable {
     }
 
     /// The recogniser ended by itself. From now on the audio is kept for the next one, with that of the open utterance.
-    func recogniserFailed() {
+    @discardableResult
+    func recogniserFailed(only id: Int? = nil) -> Bool {
         lock.lock(); defer { lock.unlock() }
+        if let id, id != recogniser { return false }
+        recogniser += 1
         inputCont?.finish(); inputCont = nil
         var order: Double?
         if held == nil {
@@ -659,6 +970,7 @@ final class Ears: @unchecked Sendable {
         startOver()
         orderAt = order
         if let order, order < -Ears.wordSlackS { loseOrder() }
+        return true
     }
 
     /// The start of the order is no longer in the kept audio. The rest is no order, so nothing of it is sent, and the user
@@ -692,6 +1004,7 @@ final class Ears: @unchecked Sendable {
         }
         micQueue.async { [self] in
             guard canConfigureMic() else { return }
+            if usesLegacy && (micDeferred || (engine != nil && !micReady)) { rebuildMic(); return }
             if engine != nil { rebuildConverter(); return }
             status("Starting microphone")
             startMic()
@@ -699,9 +1012,14 @@ final class Ears: @unchecked Sendable {
     }
 
     /// The analysis runs: it gets the kept audio first. Under the lock.
+    @available(macOS 26, *)
     func release(to cont: AsyncStream<AnalyzerInput>.Continuation) {
+        release(to: AudioSink(feed: { cont.yield(AnalyzerInput(buffer: $0)) }, finish: { cont.finish() }))
+    }
+
+    private func release(to cont: AudioSink) {
         recent = held ?? []; recentFrom = heldFrom; openFrom = heldFrom
-        for b in recent { cont.yield(AnalyzerInput(buffer: b)) }
+        for b in recent { cont.feed(b) }
         log("recogniser started, \(Int((given - heldFrom) * 1000)) ms of audio kept, \(heldDropped) pieces dropped")
         held = nil; inputCont = cont; dropUntil = 0
         behindUntil = nowMs() + behindMaxMs
@@ -762,6 +1080,7 @@ final class Ears: @unchecked Sendable {
 
     /// Restart after 1 s, but never more than once per 10 s.
     /// `urgent`: a change of language, which does not wait for the pause that keeps a failing recogniser from restarting in a loop.
+    @available(macOS 26, *)
     private func scheduleAnalyzerRestart(urgent: Bool = false) {
         let sinceLast: Double? = lock.withLock {
             if restartScheduled { return nil }
@@ -772,17 +1091,18 @@ final class Ears: @unchecked Sendable {
         let delay = urgent ? 0.05 : max(1.0, 10.0 - sinceLast)
         Task { [self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1e9))
-            let old = lock.withLock { () -> (AsyncStream<AnalyzerInput>.Continuation?, Task<Void, Never>?, SpeechAnalyzer?) in
-                let o = (inputCont, reader, analyzer)
+            let (sink, task, stop) = lock.withLock {
+                let old = (inputCont, reader, stopAnalyzer)
                 lastRestart = Date(); flowing = false
-                inputCont = nil; reader = nil; analyzer = nil; transcriber = nil
+                inputCont = nil; reader = nil; stopAnalyzer = nil; finishAnalyzer = nil; forceFinal = nil
                 runningLocale = ""
-                return o
+                recogniser += 1
+                return old
             }
             // robind learns that nothing listens, so a card that came up before does not take a yes of the next recogniser.
             DispatchQueue.main.async { self.onLanguage?("", nil) }
-            old.0?.finish(); old.1?.cancel()
-            await old.2?.cancelAndFinishNow()
+            sink?.finish(); task?.cancel()
+            await stop?()
             log("restarting analyzer")
             if await prepareAnalyzer() {
                 lock.withLock { restartScheduled = false }
@@ -834,6 +1154,7 @@ final class Ears: @unchecked Sendable {
         return Ears.quietMs(text, setting: pauseMs, plain: finalizeEnvMs, command: finalizeCommandMs, quit: finalizeQuitMs)
     }
 
+    @available(macOS 26, *)
     private static func parts(_ r: DictationTranscriber.Result) -> [Part] {
         var at = r.range.start.seconds
         return r.text.runs.map {
@@ -883,11 +1204,19 @@ final class Ears: @unchecked Sendable {
 
     /// `from`: the locale of the recogniser that made the result. What an older recogniser in another language still says
     /// after a new one has started is dropped: it would be sent under the new language.
-    func handle(_ text: String, final: Bool, parts: [Part] = [], from locale: String? = nil) {
+    func handle(_ text: String, final: Bool, parts: [Part] = [], from locale: String? = nil, recognizerID: Int? = nil) {
         let heard = nowMs()
         var t = text.trimmingCharacters(in: .whitespacesAndNewlines), words = parts
         let quiet = tracker.speechEndMs
         lock.lock(); defer { lock.unlock() }
+        if let recognizerID {
+            guard recognizerID == recogniser, wantedAtStart == .some(wantedLocale),
+                  analyzerConnection == daemon.currentConnection else { return }
+            if let discardAnalyzerThrough {
+                let words = parts.filter { Ears.hasWords($0.text) }
+                guard !words.isEmpty, words.allSatisfy({ $0.start >= discardAnalyzerThrough }) else { return }
+            }
+        }
         if let locale, staleLanguage(locale) { return }
         if paused || heard < dropUntil { return }
         let end = utterance == keptUtterance ? nil : quiet
@@ -923,10 +1252,9 @@ final class Ears: @unchecked Sendable {
         }
     }
 
-    /// A result of a recogniser in another language than the one that runs. While none runs, only English results pass, as
-    /// before. Under the lock.
+    /// The result must come from the exact locale that is running. Under the lock.
     private func staleLanguage(_ locale: String) -> Bool {
-        runningLocale.isEmpty ? !Tongues.isEnglish(locale) : Tongues.base(locale) != Tongues.base(runningLocale)
+        runningLocale.isEmpty || Tongues.canonical(locale) != Tongues.canonical(runningLocale)
     }
 
     /// The language the recogniser runs in, in every transcript that is not English (`lang`, docs/PROTOCOL.md). English
@@ -959,7 +1287,7 @@ final class Ears: @unchecked Sendable {
         if traceText { log("trace u=\(utterance) final=false end=\(end.map { String(Int($0)) } ?? "-") heard=\(Int(heard)) text=\(full)") }
         log("transcript u=\(utterance) words=\(wordCount(full)) final=false")
         daemon.send(tagged(["type": "transcript", "utterance": utterance, "text": full, "final": false,
-                            "t_speech_end": end as Any? ?? NSNull(), "t_heard": heard]))
+                            "t_speech_end": end as Any? ?? NSNull(), "t_heard": heard]), connection: analyzerConnection)
     }
 
     /// Ends the current utterance with everything heard in it. Under the lock. Sent under the lock (send never
@@ -976,16 +1304,16 @@ final class Ears: @unchecked Sendable {
     }
 
     /// `to`: the audio time up to which everything is sent. Under the lock.
-    private func sendFinal(_ full: String, end: Double?, heard: Double, to: Double) {
+    private func sendFinal(_ full: String, end: Double?, heard: Double, to: Double, speech: Daemon.SpeechContext? = nil) {
         let u = utterance
         // With an order still to come, the quiet has to end the next one too, or nobody hears that it was lost.
         utterance += 1; lastText = orderAt == nil ? "" : lastText; sentEnd = end
         openFrom = max(openFrom, to)
         if let s = Ears.toRobin(full) { DispatchQueue.main.async { self.onHeard?(s) } }
-        if traceText { log("trace u=\(u) final=true end=\(end.map { String(Int($0)) } ?? "-") heard=\(Int(heard)) text=\(full)") }
+        if traceText && speech == nil { log("trace u=\(u) final=true end=\(end.map { String(Int($0)) } ?? "-") heard=\(Int(heard)) text=\(full)") }
         log("transcript u=\(u) words=\(wordCount(full)) final=true")
         daemon.send(tagged(["type": "transcript", "utterance": u, "text": full, "final": true,
-                            "t_speech_end": end as Any? ?? NSNull(), "t_heard": heard]))
+                            "t_speech_end": end as Any? ?? NSNull(), "t_heard": heard]), connection: analyzerConnection, speech: speech)
     }
 
     /// The text from the first sentence that begins with the wake word: "Okay. Robin, quit Mail." gives "Robin, quit Mail."
@@ -1004,9 +1332,17 @@ final class Ears: @unchecked Sendable {
 
     /// The sound level of the audio that goes to the recogniser.
     func hear(_ p: UnsafePointer<Float>, count: Int, rate: Double, arrivalMs: Double) {
-        tracker.feed(p, count: count, rate: rate, arrivalMs: arrivalMs)
-        speechEndChanged()
+        if !usesLegacy {
+            tracker.feed(p, count: count, rate: rate, arrivalMs: arrivalMs)
+            speechEndChanged()
+        }
         let due = lock.withLock { () -> Bool in
+            if usesLegacy {
+                guard !paused, !legacyMicChanging else { return false }
+                // Retire a superseded result before its callback can acquire the same lock.
+                tracker.feed(p, count: count, rate: rate, arrivalMs: arrivalMs)
+                endLegacyTurnIfNeeded(tracker.speechEndMs)
+            }
             guard levelTo != nil, count > 0, arrivalMs - levelAt >= 66 else { return false }
             levelAt = arrivalMs
             return true
@@ -1061,7 +1397,7 @@ final class Ears: @unchecked Sendable {
         guard end != sentEnd, !lastText.isEmpty, utterance != keptUtterance else { return }
         sentEnd = end
         daemon.send(tagged(["type": "transcript", "utterance": utterance, "text": lastText, "final": false,
-                            "t_speech_end": end, "t_heard": nowMs()]))
+                            "t_speech_end": end, "t_heard": nowMs()]), connection: analyzerConnection)
     }
 
     private func seconds(_ b: AVAudioPCMBuffer) -> Double { Double(b.frameLength) / b.format.sampleRate }
@@ -1076,6 +1412,7 @@ final class Ears: @unchecked Sendable {
     func yield(_ buf: AVAudioPCMBuffer) {
         lock.lock(); defer { lock.unlock() }
         guard !paused else { return }
+        if usesLegacy { feedLegacy(buf); return }
         given += seconds(buf); givenAt = nowMs()
         // The text of kept audio is sent seconds later, when robind cannot tell any more that it was Robin's own voice.
         var keep = buf
@@ -1085,7 +1422,7 @@ final class Ears: @unchecked Sendable {
             keep = quiet
         }
         if held == nil {
-            inputCont?.yield(AnalyzerInput(buffer: buf))
+            inputCont?.feed(buf)
             recent.append(keep)
             trimRecent()
             return
@@ -1139,9 +1476,18 @@ final class Ears: @unchecked Sendable {
 
     // MARK: mic (all on micQueue)
 
+    private func canRunLegacyMic() -> Bool {
+        injectedLegacyInput == nil && audioFile == nil && lock.withLock { legacyReady && legacyEnabled } &&
+            AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+    }
+
     // In particular, changing voice processing can reconfigure the device while the review recorder uses it.
     private func canConfigureMic() -> Bool {
-        guard lock.withLock({ reviewPause == nil }) else { micDeferred = true; return false }
+        guard lock.withLock({ reviewPause == nil && (!usesLegacy || !paused) }),
+              !usesLegacy || canRunLegacyMic() else {
+            micDeferred = true
+            return false
+        }
         return true
     }
 
@@ -1178,7 +1524,13 @@ final class Ears: @unchecked Sendable {
     }
 
     private func scheduleMicRebuild() {
-        lock.lock(); flowing = false; lock.unlock()
+        lock.withLock {
+            flowing = false
+            if usesLegacy {
+                legacyMicChanging = true
+                cancelLegacyTurn()
+            }
+        }
         micQueue.async { [self] in rebuildMic() }
     }
 
@@ -1246,7 +1598,7 @@ final class Ears: @unchecked Sendable {
         }
         // Voice processing can give several channels with the processed voice on the first: take that one.
         if inFmt.channelCount > 1 && f.channelCount == 1 { conv.channelMap = [0] }
-        lock.lock(); converter = conv; flowing = false; lock.unlock()
+        lock.withLock { converter = conv; flowing = false; legacyMicChanging = false }
         input.installTap(onBus: 0, bufferSize: 1024, format: inFmt) { [self] buf, _ in
             if isPaused { return }
             let arrival = nowMs()
@@ -1254,6 +1606,7 @@ final class Ears: @unchecked Sendable {
                 hear(ch, count: Int(buf.frameLength), rate: buf.format.sampleRate, arrivalMs: arrival)
             }
             lock.lock()
+            guard !legacyMicChanging else { lock.unlock(); return }
             let c = converter, fm = format
             let first = !flowing; flowing = true
             lock.unlock()
@@ -1262,7 +1615,7 @@ final class Ears: @unchecked Sendable {
         }
         micReady = true
         // Paused: the microphone stays off. The resume starts this engine.
-        if isPaused { return }
+        if isPaused || (usesLegacy && !canRunLegacyMic()) { return }
         e.prepare()
         lock.withLock { micStartedAt = Date() }
         do { try e.start(); lock.withLock { micStartedAt = Date(); micSwitch.started() }; log("mic started (\(Int(inFmt.sampleRate)) Hz, \(inFmt.channelCount) ch)") }

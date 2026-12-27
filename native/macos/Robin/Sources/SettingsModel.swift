@@ -780,6 +780,7 @@ final class SettingsModel: ObservableObject {
     var send: ([String: Any]) -> Void = { _ in }
     var open: (URL) -> Void = { _ in }
     var reveal: (URL) -> Void = { _ in }
+    var legacySpeechPermission: LegacySpeechPermission?
     var requestMicrophone: () -> Void = {}
     var requestScreen: () -> Void = {}
     var requestAccessibility: () -> Void = {}
@@ -866,7 +867,7 @@ final class SettingsModel: ObservableObject {
     private var lastHeadline: Headline?
 
     /// The voice language: its row, its download and the messages to robind (VoiceLanguage.swift).
-    let language = VoiceLanguageController(tongues: Tongues.shared(), models: AppleSpeechModels(),
+    let language = VoiceLanguageController(tongues: Tongues.shared(), models: SpeechBackendModels.current,
                                            systemLanguage: Locale.current.language.languageCode?.identifier)
     private var followingLanguage: AnyCancellable?
 

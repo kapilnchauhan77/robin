@@ -8,8 +8,8 @@ slot rtk proxy bash -ec '
   out=$(mktemp -d "$CARGO_TARGET_DIR/review-dictation-use.XXXXXX")
   trap '\''rm -rf -- "$out"'\'' EXIT
   HOME="$out" CFFIXED_USER_HOME="$out" TMPDIR="$out" \
-    rtk bypass swiftc -Onone -parse-as-library -swift-version 6 -module-cache-path "$CARGO_TARGET_DIR/swift-cache" \
-    -o "$out/tests" "$src"/Sources/{BarLogic,Contracts,Util,Tongues,VoiceLanguage,Vocabulary,Daemon,Ears,ReviewDictation,ReviewDictationPanel,ReviewDictationRecorder}.swift \
+    rtk bypass swiftc -whole-module-optimization -Onone -parse-as-library -swift-version 6 -module-cache-path "$CARGO_TARGET_DIR/swift-cache" \
+    -o "$out/tests" "$src"/Sources/{BarLogic,Contracts,Util,Tongues,VoiceLanguage,Vocabulary,Daemon,Ears,LegacySpeech,ReviewDictation,ReviewDictationPanel,ReviewDictationRecorder}.swift \
     "$src/Tests/ReviewDictationUseTests.swift"
   HOME="$out" CFFIXED_USER_HOME="$out" TMPDIR="$out" "$out/tests"
 '

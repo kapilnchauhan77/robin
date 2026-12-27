@@ -21,8 +21,19 @@ enum SettingsFile {
     static func text(_ url: URL) throws -> (text: String, rev: String)? {
         if missing(url) { return nil }
         let data = try Data(contentsOf: url)
-        guard let s = String(validating: data, as: UTF8.self) else { throw Problem.notText }
+        let s: String?
+        if #available(macOS 15, *) {
+            s = String(validating: data, as: UTF8.self)
+        } else {
+            s = legacyUTF8(data)
+        }
+        guard let s else { throw Problem.notText }
         return (s, rev(data))
+    }
+
+    static func legacyUTF8(_ data: Data) -> String? {
+        let decoded = String(decoding: data, as: UTF8.self)
+        return decoded.utf8.elementsEqual(data) ? decoded : nil
     }
 
     /// No file reads as no settings, with an empty `rev`.

@@ -147,6 +147,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
             self.front.report()
             self.model.connected()
             self.model.language.connected()
+            self.ears?.daemonConnectionChanged()
             self.voice.newDaemon()
             // Nor does it know of the old one's task, question or drawing.
             let wasBusy = self.presence.isBusy
@@ -161,6 +162,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         }
         daemon.onDisconnect = { [weak self] in
             MainActor.assumeIsolated {
+                self?.ears?.daemonConnectionChanged()
                 self?.reviewDictation?.session.connectionLost()
                 self?.barUI.robindAway()
                 self?.model.disconnected()
@@ -207,6 +209,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         language.send = { [weak self] in self?.daemon.send($0) }
         ears.onLanguage = { [weak self] locale, why in MainActor.assumeIsolated { self?.model.language.recogniser(running: locale, why: why) } }
         if !flags.testRun && UserDefaults.standard.bool(forKey: AppController.pausedKey) { model.setPaused(true) }
+        if !SpeechBackend.usesAnalyzer && !flags.testRun {
+            let permission = LegacySpeechPermission()
+            permission.changed = { [weak ears] in ears?.enableLegacySpeech($0) }
+            model.legacySpeechPermission = permission
+            ears.enableLegacySpeech(permission.enabled)
+        }
         ears.start()
         openAtLaunch()
 

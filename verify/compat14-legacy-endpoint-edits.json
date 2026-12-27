@@ -1,0 +1,20 @@
+[
+  {
+    "file": "native/macos/Robin/Sources/Ears.swift",
+    "find": "                legacyTurn?.state = Ears.hasWords(full) ? .earlyFinal(full) : .incomplete",
+    "replace": "                legacyTurn?.state = .incomplete",
+    "why": "Discard a valid recognizer final before the audio endpoint or talk-key release."
+  },
+  {
+    "file": "native/macos/Robin/Sources/Ears.swift",
+    "find": "        if case .earlyFinal = state, tracker.loud(since: turn.appendedAt) || now - turn.started > 30_000 {",
+    "replace": "        if case .earlyFinal = state, now - turn.started > 30_000 {",
+    "why": "Send an early final as a complete command although the speaker kept talking after the recognizer closed."
+  },
+  {
+    "file": "native/macos/Robin/Sources/Ears.swift",
+    "find": "            if usesLegacy, wasHolding, !down { endLegacyTurnIfNeeded(tracker.speechEndMs) }",
+    "replace": "            if usesLegacy, wasHolding, !down { _ = tracker.speechEndMs }",
+    "why": "Releasing the talk key during silence no longer ends the held utterance."
+  }
+]

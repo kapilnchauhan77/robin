@@ -1,0 +1,14 @@
+[
+  {
+    "file": "native/macos/Robin/Sources/Ears.swift",
+    "find": "if wasHolding, !down { endLegacyTurnIfNeeded(tracker.speechEndMs, keyReleased: true) }",
+    "replace": "if !down { endLegacyTurnIfNeeded(tracker.speechEndMs, keyReleased: true) }",
+    "why": "Let a duplicate key-up end an ordinary legacy turn."
+  },
+  {
+    "file": "native/macos/Robin/Sources/Ears.swift",
+    "find": "if case .ending(let endpoint) = state, tracker.loud(since: endpoint) {",
+    "replace": "if case .ending(let endpoint) = state, tracker.loud(since: endpoint + 2_000) {",
+    "why": "Ignore renewed loud audio during the pending final's two-second wait."
+  }
+]

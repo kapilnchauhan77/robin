@@ -1,0 +1,8 @@
+[
+  {
+    "file": "native/macos/Robin/Sources/SettingsRows.swift",
+    "find": "        if #available(macOS 15, *) {\n            Group(subviews: rows)",
+    "replace": "        if true {\n            Group(subviews: rows)",
+    "why": "Expose the macOS 15-only Group initializer to the macOS 14 target."
+  }
+]

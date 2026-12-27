@@ -14,8 +14,11 @@ slot rtk proxy bash -ec '
   src=native/macos/Robin
   out=$(mktemp -d "$CARGO_TARGET_DIR/review-dictation.XXXXXX")
   trap '\''rm -rf -- "$out"'\'' EXIT
-  rtk bypass swiftc -Onone -parse-as-library -swift-version 6 -module-cache-path "$CARGO_TARGET_DIR/swift-cache" \
-    -o "$out/tests" "$src"/Sources/{BarLogic,Contracts,Util,Tongues,VoiceLanguage,Vocabulary,Daemon,Ears,ReviewDictation,ReviewDictationPanel,ReviewDictationRecorder}.swift \
+  HOME="$out" CFFIXED_USER_HOME="$out" TMPDIR="$out" \
+    rtk bypass swiftc -whole-module-optimization -Onone -parse-as-library -swift-version 6 -module-cache-path "$CARGO_TARGET_DIR/swift-cache" \
+    -o "$out/tests" "$src"/Sources/{BarLogic,Contracts,Util,Tongues,VoiceLanguage,Vocabulary,Daemon,Ears,LegacySpeech,ReviewDictation,ReviewDictationPanel,ReviewDictationRecorder}.swift \
     "$src/Tests/ReviewDictationTests.swift"
-  HOME="$out" CFFIXED_USER_HOME="$out" TMPDIR="$out" ROBIN_SOCKET="$out/unused.sock" ROBIN_TRACE=0 "$out/tests" crates/robind/src/tongues.json
+  tongues="$PWD/crates/robind/src/tongues.json"
+  cd "$out"
+  HOME="$out" CFFIXED_USER_HOME="$out" TMPDIR="$out" ROBIN_SOCKET=fixture.sock ROBIN_TRACE=0 "$out/tests" "$tongues"
 '

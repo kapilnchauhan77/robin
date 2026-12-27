@@ -30,6 +30,8 @@ final class Daemon: @unchecked Sendable {
     private let path = socketPath()
     private let lock = NSLock()
     private var fd: Int32 = -1
+    private var connection = 0
+    private var speechBoundary = 0
     private var quitting = false
     private var process: Process?
     private let writeLock = NSLock()          // held while writing to a socket, so close never races a write
@@ -232,7 +234,7 @@ final class Daemon: @unchecked Sendable {
             let s = connectOnce()
             if s < 0 { Thread.sleep(forTimeInterval: backoff); backoff = min(backoff * 2, 2.0); continue }
             backoff = 0.1
-            lock.lock(); fd = s; let back = started; started = []; lock.unlock()
+            lock.lock(); fd = s; connection += 1; let back = started; started = []; lock.unlock()
             log("connected")
             send(["type": "hello", "version": appVersion(), "pid": Int(getpid())])
             DispatchQueue.main.async { self.onConnect?() }
@@ -268,6 +270,9 @@ final class Daemon: @unchecked Sendable {
             if len > 1_048_576 { return }
             guard let body = len == 0 ? Data() : readExact(s, len) else { return }
             if let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] {
+                if let kind = obj["type"] as? String, kind == "choice_card" || kind == "dismiss_choice" {
+                    lock.withLock { speechBoundary += 1 }
+                }
                 if obj["type"] as? String == "action" { lock.withLock { actedAt = nowMs() } }
                 if Daemon.answers(obj) { lock.withLock { answeredAt = nowMs(); unansweredAt = nil } }
                 let box = MessageBox(obj)
@@ -289,12 +294,26 @@ final class Daemon: @unchecked Sendable {
     /// The recogniser finalises an utterance 400 to 1000 ms after quiet, plus its own latency, so the tail covers the
     /// final of an echo that began during the speech (robind also drops later parts of a flagged utterance).
     func setSpeaking(_ on: Bool) {
-        lock.lock(); speakingUntil = on ? .infinity : nowMs() + 1500; lock.unlock()
+        lock.withLock {
+            speakingUntil = on ? .infinity : nowMs() + 1500
+            if on { speechBoundary += 1 }
+        }
     }
 
     /// Audio that arrives now can hold Robin's voice. 500 ms after it, not 1500: that is for the text, which comes later
     /// than the audio, and here it would cut off a quick answer.
     var voiceInRoom: Bool { lock.lock(); defer { lock.unlock() }; return nowMs() < speakingUntil - 1000 }
+
+    struct SpeechContext: Equatable {
+        let connection: Int
+        let boundary: Int
+    }
+
+    var speechContext: SpeechContext? {
+        lock.withLock { fd >= 0 ? SpeechContext(connection: connection, boundary: speechBoundary) : nil }
+    }
+
+    var currentConnection: Int? { lock.withLock { fd >= 0 ? connection : nil } }
 
     var connected: Bool { lock.withLock { fd >= 0 } }
 
@@ -310,7 +329,9 @@ final class Daemon: @unchecked Sendable {
 
     /// Thread-safe and never blocks the caller: encodes here, writes on a private serial queue.
     /// Dropped (and counted) when the socket is down or the backlog is large.
-    func send(_ message: [String: Any]) {
+    func send(_ message: [String: Any], connection expected: Int? = nil, speech: SpeechContext? = nil) {
+        if let expected, expected != currentConnection { return }
+        if let speech, speech != speechContext { return }
         var obj = message
         if obj["type"] as? String == "transcript" {
             if let t = obj["text"] as? String { onTranscriptSent?(t) }
@@ -329,7 +350,8 @@ final class Daemon: @unchecked Sendable {
         out.append(body)
         let frame = out
         lock.lock()
-        if fd < 0 || pending >= 512 {
+        if fd < 0 || expected.map({ $0 != connection }) == true ||
+            speech.map({ $0.connection != connection || $0.boundary != speechBoundary }) == true || pending >= 512 {
             dropped += 1
             // robind runs, but does not read: no new connection comes that would tell the user.
             if command { if fd < 0 { commandLost = true } else { notHeard() } }
@@ -339,11 +361,13 @@ final class Daemon: @unchecked Sendable {
             return
         }
         pending += 1
-        let began = utteranceAt
+        let began = utteranceAt, queuedFor = connection
         lock.unlock()
         sendQueue.async { [self] in
             writeLock.lock()
-            lock.lock(); let s = fd; lock.unlock()   // read under writeLock so close() cannot slip in between
+            let s = lock.withLock {
+                queuedFor == connection && (speech == nil || speech?.boundary == speechBoundary) ? fd : -1
+            }
             var ok = s >= 0
             var off = 0
             while ok && off < frame.count {

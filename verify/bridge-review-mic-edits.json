@@ -1,0 +1,8 @@
+[
+  {
+    "file": "native/macos/Robin/Sources/Ears.swift",
+    "find": "            if usesLegacy {\n                cancelLegacyTurn()\n            } else {\n                discardAnalyzerThrough = given\n            }",
+    "replace": "            if !usesLegacy { discardAnalyzerThrough = given }",
+    "why": "Leave the pending ordinary legacy final alive when review takes the microphone"
+  }
+]

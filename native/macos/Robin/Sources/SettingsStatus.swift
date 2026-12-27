@@ -67,6 +67,9 @@ struct StatusTab: View {
                 case .denied: StateLabel(.bad, "Blocked")
                 }
             }
+            if let permission = model.legacySpeechPermission {
+                LegacySpeechPermissionRow(permission: permission) { model.openPrivacy("SpeechRecognition") }
+            }
             if model.canHear {
                 SettingsRow(title: "Last heard") {
                     Text(model.lastHeard.map { "“\($0)”" } ?? "Nothing yet. Say “Robin, what can you do?”")
@@ -240,5 +243,31 @@ struct StatusTab: View {
         SettingsRow(title: "“Robin, \(words)”", dim: needs != nil || !model.canHear, low: true) {
             if let needs, model.canHear { Text(needs).font(.subheadline).foregroundStyle(Look.quiet) }
         }
+    }
+}
+
+private struct LegacySpeechPermissionRow: View {
+    @ObservedObject var permission: LegacySpeechPermission
+    let openSettings: () -> Void
+
+    var body: some View {
+        SettingsRow(title: "Speech Recognition", sub: detail) {
+            if permission.pending {
+                PushButton("Cancel") { permission.cancel() }
+            } else if permission.status == .denied || permission.status == .restricted {
+                PushButton("Open System Settings") { openSettings() }
+                PushButton("Check again") { permission.allow() }
+            } else {
+                PushButton(permission.enabled ? "Check again" : "Allow Speech Recognition") { permission.allow() }
+                    .disabled(permission.waitingForSystem)
+            }
+        }
+    }
+
+    private var detail: String {
+        if permission.pending { return "Waiting for macOS. You can still type." }
+        if permission.waitingForSystem { return "Canceled in Robin. Dismiss the macOS prompt to try again." }
+        if permission.enabled { return "Robin uses on-device speech when available." }
+        return "Allow on-device speech here, or type in the bar."
     }
 }

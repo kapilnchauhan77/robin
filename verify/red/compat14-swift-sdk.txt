@@ -1,0 +1,85 @@
+# made by 100x verify mutate
+# command: rtk proxy bash verify/compat14-swift.sh typecheck
+# defect: native/macos/Robin/Sources/SettingsRows.swift:77 edit: Expose the macOS 15-only Group initializer to the macOS 14 target.
+# exit: 1
+# digest: ae373ad1e72af7be
+FAIL  compat14-swift-sdk. a planted defect made the check fail at native/macos/Robin/Sources/SettingsRows.swift:77: edit: Expose the macOS 15-only Group initializer to the macOS 14 target. (exit 1)
++ case "${1:-behavior}" in
++ slot rtk proxy bash -ec '
+            set -x
+            for target in x86_64-apple-macosx14.0 arm64-apple-macosx14.0 arm64-apple-macosx26.0; do
+                rtk proxy /usr/bin/swiftc -typecheck -parse-as-library -swift-version 6 -sdk "$1" -target "$target" \
+                    -module-cache-path "$CARGO_TARGET_DIR/cache" -whole-module-optimization native/macos/Robin/Sources/*.swift
+            done
+        ' _ /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
++ for target in x86_64-apple-macosx14.0 arm64-apple-macosx14.0 arm64-apple-macosx26.0
++ rtk proxy /usr/bin/swiftc -typecheck -parse-as-library -swift-version 6 -sdk /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk -target x86_64-apple-macosx14.0 -module-cache-path /Volumes/Elements/offload/robin-build/resume-26dec/target-compat1426/cache -whole-module-optimization native/macos/Robin/Sources/AXSnapshot.swift native/macos/Robin/Sources/Actions.swift native/macos/Robin/Sources/AgentAlerts.swift native/macos/Robin/Sources/App.swift native/macos/Robin/Sources/AppNames.swift native/macos/Robin/Sources/AppNotes.swift native/macos/Robin/Sources/Bar.swift native/macos/Robin/Sources/BarControls.swift native/macos/Robin/Sources/BarLogic.swift native/macos/Robin/Sources/Contracts.swift native/macos/Robin/Sources/Daemon.swift native/macos/Robin/Sources/DotLink.swift native/macos/Robin/Sources/Ears.swift native/macos/Robin/Sources/EarsWatch.swift native/macos/Robin/Sources/Hands.swift native/macos/Robin/Sources/Ink.swift native/macos/Robin/Sources/LegacySpeech.swift native/macos/Robin/Sources/Notifications.swift native/macos/Robin/Sources/Overlay.swift native/macos/Robin/Sources/Presence.swift native/macos/Robin/Sources/ProviderKeychain.swift native/macos/Robin/Sources/ProviderRules.swift native/macos/Robin/Sources/ProviderSetup.swift native/macos/Robin/Sources/RulesFile.swift native/macos/Robin/Sources/Screen.swift native/macos/Robin/Sources/SettingsDot.swift native/macos/Robin/Sources/SettingsFile.swift native/macos/Robin/Sources/SettingsGeneral.swift native/macos/Robin/Sources/SettingsModel.swift native/macos/Robin/Sources/SettingsPrivacy.swift native/macos/Robin/Sources/SettingsProviders.swift native/macos/Robin/Sources/SettingsRows.swift native/macos/Robin/Sources/SettingsStatus.swift native/macos/Robin/Sources/SettingsTasks.swift native/macos/Robin/Sources/SettingsWindow.swift native/macos/Robin/Sources/Settle.swift native/macos/Robin/Sources/Skills.swift native/macos/Robin/Sources/StatusSetup.swift native/macos/Robin/Sources/Tongues.swift native/macos/Robin/Sources/UserInput.swift native/macos/Robin/Sources/Util.swift native/macos/Robin/Sources/Vocabulary.swift native/macos/Robin/Sources/Voice.swift native/macos/Robin/Sources/VoiceChoice.swift native/macos/Robin/Sources/VoiceLanguage.swift
+native/macos/Robin/Sources/Ears.swift:1358:56: warning: capture of 'buf' with non-Sendable type 'AVAudioPCMBuffer' in a '@Sendable' closure [#SendableClosureCaptures]
+1356 |         _ = conv.convert(to: out, error: nil) { _, st in
+1357 |             if fed { st.pointee = .noDataNow; return nil }
+1358 |             fed = true; st.pointee = .haveData; return buf
+     |                                                        `- warning: capture of 'buf' with non-Sendable type 'AVAudioPCMBuffer' in a '@Sendable' closure [#SendableClosureCaptures]
+1359 |         }
+1360 |         return out.frameLength > 0 ? out : nil
+
+/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk/System/Library/Frameworks/AVFAudio.framework/Headers/AVAudioBuffer.h:67:12: note: class 'AVAudioPCMBuffer' does not conform to the 'Sendable' protocol
+ 65 | */
+ 66 | API_AVAILABLE(macos(10.10), ios(8.0), watchos(2.0), tvos(9.0))
+ 67 | @interface AVAudioPCMBuffer : AVAudioBuffer
+    |            `- note: class 'AVAudioPCMBuffer' does not conform to the 'Sendable' protocol
+ 68 | 
+ 69 | /*!	@method initWithPCMFormat:frameCapacity:
+
+native/macos/Robin/Sources/Ears.swift:2:1: warning: add '@preconcurrency' to treat 'Sendable'-related errors from module 'AVFAudio' as warnings [#AddPreconcurrencyImport]
+   1 | import Foundation
+   2 | import AVFoundation
+     | `- warning: add '@preconcurrency' to treat 'Sendable'-related errors from module 'AVFAudio' as warnings [#AddPreconcurrencyImport]
+   3 | import Speech
+   4 | 
+
+native/macos/Robin/Sources/Ears.swift:1357:16: warning: reference to captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+1355 |         var fed = false
+1356 |         _ = conv.convert(to: out, error: nil) { _, st in
+1357 |             if fed { st.pointee = .noDataNow; return nil }
+     |                `- warning: reference to captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+1358 |             fed = true; st.pointee = .haveData; return buf
+1359 |         }
+
+native/macos/Robin/Sources/Ears.swift:1358:13: warning: mutation of captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+1356 |         _ = conv.convert(to: out, error: nil) { _, st in
+1357 |             if fed { st.pointee = .noDataNow; return nil }
+1358 |             fed = true; st.pointee = .haveData; return buf
+     |             `- warning: mutation of captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+1359 |         }
+1360 |         return out.frameLength > 0 ? out : nil
+
+native/macos/Robin/Sources/SettingsRows.swift:78:13: error: 'init(subviews:transform:)' is only available in macOS 15.0 or newer
+ 57 | 
+ 58 | /// A heading, rows on one grey plate with lines between them, and a footnote.
+ 59 | struct SettingsGroup<Rows: View>: View {
+    |        `- note: add '@available' attribute to enclosing generic struct
+ 60 |     var title = ""
+ 61 |     var foot = ""
+    :
+ 74 |     }
+ 75 | 
+ 76 |     @ViewBuilder private var groupRows: some View {
+    |                              `- note: add '@available' attribute to enclosing property
+ 77 |         if true {
+ 78 |             Group(subviews: rows) { list in
+    |             |- error: 'init(subviews:transform:)' is only available in macOS 15.0 or newer
+    |             `- note: add 'if #available' version check
+ 79 |                 VStack(spacing: 0) {
+ 80 |                     ForEach(list) { row in
+
+native/macos/Robin/Sources/VoiceLanguage.swift:94:9: warning: 'nonisolated(unsafe)' is unnecessary for a constant with 'Sendable' type 'Progress', consider removing it
+ 92 |     func install(_ locale: String, progress: @escaping @Sendable (Double) -> Void) async throws {
+ 93 |         guard let req = try await AssetInventory.assetInstallationRequest(supporting: [transcriber(locale)]) else { return }
+ 94 |         nonisolated(unsafe) let p = req.progress
+    |         `- warning: 'nonisolated(unsafe)' is unnecessary for a constant with 'Sendable' type 'Progress', consider removing it
+ 95 |         let watch = Task { while !Task.isCancelled { progress(p.fractionCompleted); try? await Task.sleep(for: .milliseconds(250)) } }
+ 96 |         defer { watch.cancel() }
+
+[#AddPreconcurrencyImport]: <https://docs.swift.org/compiler/documentation/diagnostics/add-preconcurrency-import>
+[#SendableClosureCaptures]: <https://docs.swift.org/compiler/documentation/diagnostics/sendable-closure-captures>
++ rm -rf <tmp>//c.JD9SUw

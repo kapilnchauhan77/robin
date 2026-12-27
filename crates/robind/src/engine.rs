@@ -2287,11 +2287,11 @@ impl Engine {
                             self.dispatch(now, out);
                             acted = true;
                         }
-                        None => acted = self.to_model(now, t, id, mode, words, false, out),
+                        None => acted = self.dispatch_model_request(now, t, id, mode, words, false, out),
                     }
                 }
-                Said::Question(q) => acted = self.to_model(now, t, id, mode, q, true, out),
-                Said::Order(o) => acted = self.to_model(now, t, id, mode, o, false, out),
+                Said::Question(q) => acted = self.dispatch_model_request(now, t, id, mode, q, true, out),
+                Said::Order(o) => acted = self.dispatch_model_request(now, t, id, mode, o, false, out),
             }
         }
         let u = self.utt.as_mut().unwrap();
@@ -2308,7 +2308,8 @@ impl Engine {
     /// The words of an order or a question in another language, said to Robin: a question goes to Look, a task to Hands,
     /// the words of the running task to its steering. They keep the user's own spelling. False: nothing could take them
     /// (a lesson, a demo or a drawing is up: those are English by voice).
-    fn to_model(&mut self, now: f64, t: &Transcript, id: i64, mode: crate::hands::Mode, words: String, question: bool, out: &mut Vec<Out>) -> bool {
+    #[expect(clippy::too_many_arguments, reason = "Dispatch uses the original transcript and the routed request separately")]
+    fn dispatch_model_request(&mut self, now: f64, t: &Transcript, id: i64, mode: crate::hands::Mode, words: String, question: bool, out: &mut Vec<Out>) -> bool {
         use crate::hands::{Hook as H, Mode as M};
         if words.trim().is_empty() || self.drawing || self.teach != crate::teach::Mode::Idle || self.guide != crate::guide::Mode::Idle {
             return false;

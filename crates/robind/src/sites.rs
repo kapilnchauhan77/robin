@@ -74,7 +74,7 @@ pub fn address(words: &str) -> Option<String> {
     }
     // "github dot com slash newest": words and the symbols between them, nothing else.
     let toks: Vec<&str> = w.split_whitespace().collect();
-    if toks.len() % 2 == 0 || toks.iter().enumerate().any(|(i, t)| spoken_symbol(t).is_some() != (i % 2 == 1)) {
+    if toks.len().is_multiple_of(2) || toks.iter().enumerate().any(|(i, t)| spoken_symbol(t).is_some() != (i % 2 == 1)) {
         return None;
     }
     let s: String = toks.iter().map(|t| spoken_symbol(t).unwrap_or(t)).collect();

@@ -2089,6 +2089,7 @@ pub(super) fn shortcut_line(instruction: &str) -> String {
 }
 
 /// `delta`: the change list that stands in for the whole list in a message to a kept conversation.
+#[expect(clippy::too_many_arguments, reason = "Fresh and kept prompts share the same screen, task and configuration inputs")]
 fn content(t: &Task, sc: &Screen, me: &Me, tools: &[ToolInfo], cfg: &Config, fresh: bool, delta: Option<&str>, notes: &[(String, String)]) -> Value {
     let picture = sc.image_b64.as_deref().is_some_and(|b| !b.is_empty()) && cfg.images && sc.width >= 1.0 && sc.height >= 1.0;
     let px = px_of(sc, cfg);

@@ -6885,7 +6885,7 @@ mod tests {
             Screen { alert: true, ..screen(id, els) }
         };
         let other_page = |id: &str| Screen { window_title: Some("Error".into()), ..screen(id, vec![el("e7", "AXHeading", "Request failed", 100.0, 60.0)]) };
-        let screens: [(&str, &dyn Fn(&str) -> Screen); 4] = [("unchanged", &unchanged), ("invalid", &invalid), ("sheet", &failed_sheet), ("other page", &other_page)];
+        let screens = [("unchanged", unchanged as fn(&str) -> Screen), ("invalid", invalid), ("sheet", failed_sheet), ("other page", other_page)];
         for (name, sc) in screens {
             let mut h = hands();
             let j = pressed_send(&mut h, None, sc);

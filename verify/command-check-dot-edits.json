@@ -1,0 +1,8 @@
+[
+  {
+    "file": "crates/robind/src/dot.rs",
+    "find": "(Look::Replies, _) if ok => {",
+    "replace": "(Look::Replies, _) if !ok => {",
+    "why": "Accept a failed poll response and discard a successful poll response"
+  }
+]

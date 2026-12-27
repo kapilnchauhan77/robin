@@ -211,13 +211,13 @@ fn repeat_at(w: &[&str]) -> usize {
     match w.first().copied() {
         Some("every" | "each") => match w.get(1).copied() {
             Some(x) if unit(x) => 2,
-            Some("other") if w.get(2).is_some_and(|x| unit(*x)) => 3,
-            Some(x) if is_number(x) && w.get(2).is_some_and(|u| unit(*u) || matches!(*u, "minutes" | "hours" | "days" | "weeks" | "months")) => 3,
+            Some("other") if w.get(2).is_some_and(|x| unit(x)) => 3,
+            Some(x) if is_number(x) && w.get(2).is_some_and(|u| unit(u) || matches!(*u, "minutes" | "hours" | "days" | "weeks" | "months")) => 3,
             _ => 0,
         },
         Some("daily" | "weekly" | "monthly" | "hourly" | "nightly" | "weekdays" | "weekends") => 1,
         Some("on") if w.get(1).is_some_and(|d| DAYS.iter().any(|x| d.strip_suffix('s') == Some(*x))) => 2,
-        Some("once" | "twice") if w.get(1) == Some(&"a") && w.get(2).is_some_and(|x| unit(*x)) => 3,
+        Some("once" | "twice") if w.get(1) == Some(&"a") && w.get(2).is_some_and(|x| unit(x)) => 3,
         _ => 0,
     }
 }

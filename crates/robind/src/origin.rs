@@ -158,7 +158,7 @@ mod tests {
         let s = seen("請 確認 這 個 付款 今天 完成");
         assert!(s.copied("請 確認 這 個 付款", ""));
         let s = seen("Größe: neunundvierzig Stück liegen noch im Lager");
-        assert!(s.copied("GRÖSSE neunundvierzig Stück liegen noch", "") == false, "ss is not ß: another word");
+        assert!(!s.copied("GRÖSSE neunundvierzig Stück liegen noch", ""), "ss is not ß: another word");
         assert!(s.copied("GRÖßE neunundvierzig STÜCK liegen noch", ""));
     }
 }

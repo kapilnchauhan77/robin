@@ -9,7 +9,7 @@
 use crate::apps::{normalize, AppEntry, AppIndex};
 use crate::dropped::Subject;
 use crate::engine::Out;
-use crate::ipc::{Outgoing, PresenceState, TaskFix, TaskPhase, TaskState};
+use crate::ipc::{Outgoing, Picture, PresenceState, TaskFix, TaskPhase, TaskState};
 use crate::listing::{one_line, Block};
 use crate::look::{self, Element, Rect, Screen};
 use crate::mcp::ToolInfo;
@@ -530,6 +530,8 @@ For a move target or either drag endpoint, use an element id or a complete {"x":
 - {"kind":"wait","ms":1000} when the screen is still loading (at most 3000)
 - {"kind":"tool","server":"github","name":"create_issue","args":{...}} a connector tool, only one from the list you are given
 - {"kind":"ask","question":"Which repo should the issue go in?","options":["robin","notchling"]} ask the user one short question and wait for the answer
+To refresh the view, reply with only `{"action":{"kind":"look"}}`. Use `{"action":{"kind":"look","screenshot":true}}` when you need a picture and the user's settings allow it.
+To display a short message and continue the task, reply with only `{"action":{"kind":"say","text":"Choose Dark here."}}`. Keep the message to 300 plain characters. Wait for the next view after either action.
 For a temporary screen annotation, reply with only {"action":{...}}. Examples of the action:
 {"kind":"circle","el":"e1","label":"Start here"} or {"kind":"arrow","el":"e2","label":"Next"}
 {"kind":"box","el":"e3"} or {"kind":"box","x":40,"y":80,"w":120,"h":40}
@@ -703,6 +705,7 @@ pub enum Answer {
     /// One action. `done: true` alongside an action is ignored: done is decided on the next look (L6).
     Act { say: String, action: Action, done: bool, how: Option<Gesture> },
     Ink(Ink),
+    View(ViewAction),
     Done { say: String },
     /// `missing`: what the planner could not tell ("which repo"), for the card.
     Fail { reason: String, missing: Option<String> },
@@ -710,6 +713,39 @@ pub enum Answer {
     Ask { question: String, options: Vec<String> },
     /// Not a task for the screen: it needs a job (docs/JOBS.md), e.g. reading a whole codebase or long research.
     Heavy { why: String, kind: crate::jobs::Kind },
+}
+
+/// An explicit screen read or a display-only message in the JSON planner.
+#[derive(serde::Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ViewAction {
+    Look {
+        #[serde(default)]
+        screenshot: bool,
+    },
+    Say { text: String },
+}
+
+fn parse_view_action(text: &str) -> Result<Answer, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reply {
+        action: ViewAction,
+    }
+
+    if !text.trim_start().starts_with('{') {
+        return Err("invalid look or say action".into());
+    }
+    let mut reply: Reply = serde_json::from_str(text).map_err(|_| "invalid look or say action")?;
+    if let ViewAction::Say { text } = &mut reply.action {
+        if text.trim().is_empty() || text.chars().count() > crate::lang::MAX_SAY
+            || text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') || crate::listing::invisible(c))
+        {
+            return Err("say needs a short, plain message".into());
+        }
+        *text = text.trim().into();
+    }
+    Ok(Answer::View(reply.action))
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -889,8 +925,10 @@ fn first_object(text: &str) -> Option<(Value, &str)> {
 /// Parses the model's whole answer (section 1.3).
 pub fn parse_answer(text: &str) -> Result<Answer, String> {
     let (v, raw, rest) = first_object_with_tail(text).ok_or("no json")?;
-    if json_ink::in_reply(raw, rest) {
-        return json_ink::parse(text).map(Answer::Ink).map_err(String::from);
+    match json_ink::strict_action_in_reply(raw, rest) {
+        Some(json_ink::StrictAction::Ink) => return json_ink::parse(text).map(Answer::Ink).map_err(String::from),
+        Some(json_ink::StrictAction::View) => return parse_view_action(text),
+        None => {}
     }
     let whole_reply = || {
         let trimmed = text.trim();
@@ -1292,7 +1330,7 @@ struct Opening {
 
 #[derive(Debug)]
 enum Phase {
-    Look { cap: String, front_window: bool, json_settle: bool },
+    Look { cap: String, front_window: bool, json_settle: bool, json_picture: Option<Picture> },
     Plan,
     /// Lines mode: the model writes its lines of a batch and they run one by one. See `lines.rs`.
     Run,
@@ -1738,7 +1776,7 @@ impl Task {
             Err(_) | Ok(Answer::Act { action: Action::OpenApp { .. }, .. }) => true,
             // A point in the picture: the elements do not tell what a canvas or a page shows there now.
             Ok(Answer::Act { action: Action::Click { el, .. }, .. }) => same && el.as_ref().and_then(|e| self.element(e)).is_some_and(|e| is_control(&e.role)),
-            Ok(Answer::Act { action: Action::Move { .. } | Action::Drag { .. }, .. } | Answer::Ink(_)) => false,
+            Ok(Answer::Act { action: Action::Move { .. } | Action::Drag { .. }, .. } | Answer::Ink(_) | Answer::View(_)) => false,
             Ok(_) => same,
         }
     }
@@ -2493,10 +2531,10 @@ impl Hands {
     }
 
     fn look(&mut self, now: f64, out: &mut Vec<Out>) {
-        self.look_after(now, None, out);
+        self.look_after(now, None, None, out);
     }
 
-    fn look_after(&mut self, now: f64, json_settle: Option<crate::ipc::Settle>, out: &mut Vec<Out>) {
+    fn look_after(&mut self, now: f64, json_settle: Option<crate::ipc::Settle>, explicit_picture: Option<bool>, out: &mut Vec<Out>) {
         let rules_allow = self.rules_allow_front_window();
         let Some(t) = self.task.as_mut() else { return };
         t.caps += 1;
@@ -2511,12 +2549,16 @@ impl Hands {
         } else {
             lines::task_look(t, &self.cfg)
         };
+        if explicit_picture == Some(false) && look.picture == Some(Picture::Yes) && self.cfg.screenshots == crate::settings::Screenshots::Auto {
+            look.picture = Some(Picture::Auto);
+        }
+        let json_picture = explicit_picture.and(look.picture);
         let settling = json_settle.is_some();
         if settling {
             look.settle = json_settle;
         }
         send(out, Outgoing::CaptureScreen { id: cap.clone(), ax: true, look });
-        t.phase = Phase::Look { cap, front_window, json_settle: settling };
+        t.phase = Phase::Look { cap, front_window, json_settle: settling, json_picture };
         t.deadline = now + SCREEN_WAIT_MS;
     }
 
@@ -3032,14 +3074,23 @@ impl Hands {
         } else if !t.ln.on && t.quick.is_none() && sc.task.as_deref().is_some_and(|task| task != t.id) {
             return out;
         }
+        let json_picture = match t.phase {
+            Phase::Look { json_picture, .. } => json_picture,
+            _ => None,
+        };
+        if json_picture.is_some() && now >= t.deadline.min(t.budget_end) {
+            return self.tick(now);
+        }
         // A phrase done at once asked for no picture.
         let quick = self.task.as_ref().is_some_and(|t| t.quick.is_some());
         let ok_img = quick || sc.image_b64.as_deref().is_some_and(|b| !b.is_empty()) && sc.width >= 1.0 && sc.height >= 1.0;
         let ok_display = quick || sc.display.is_some_and(|d| d.w > 0.0 && d.h > 0.0);
         // Only an answer to this task can omit the picture. An old app may still supply one.
         let never = self.cfg.screenshots == crate::settings::Screenshots::Never;
-        let list_only = self.task.as_ref().is_some_and(|t| (t.ln.on || never || !self.cfg.images) && sc.task.as_deref() == Some(&t.id))
-            && sc.image_b64.is_none() && (!sc.elements.is_empty() || never);
+        let list_only = (t.ln.on || never || !self.cfg.images || matches!(json_picture, Some(Picture::Auto | Picture::No)))
+            && sc.task.as_deref() == Some(&t.id) && sc.image_b64.is_none() && (!sc.elements.is_empty() || never);
+        let wrong_front = json_picture.is_some()
+            && matches!((self.front_app.as_deref(), sc.front_app.as_deref()), (Some(front), Some(seen)) if front != seen);
         let err = match sc.error.as_deref() {
             Some("denied") => Some(("no_screen", look::ERR_NO_SCREEN)),
             Some("no_display") => Some(("no_display", look::ERR_NO_DISPLAY)),
@@ -3054,8 +3105,11 @@ impl Hands {
             return out;
         }
         // The app came to the front after the task started: the screenshot never goes to the model.
-        if self.ignored(sc.front_app.as_deref()) {
+        if self.ignored(sc.front_app.as_deref()) || json_picture.is_some() && self.ignored(self.front_app.as_deref()) {
             self.end(now, "stopped", "ignored_app", Some((ERR_IGNORED, false)), &mut out);
+            return out;
+        }
+        if wrong_front {
             return out;
         }
         // Without Accessibility there are no elements and no action would work: say what to allow.
@@ -3109,7 +3163,7 @@ impl Hands {
                 t.repeats = 0;
             }
             let mut latest = sc.clone();
-            if never || quick || !t.ln.on && !self.cfg.images {
+            if never || quick || json_picture == Some(Picture::No) || !t.ln.on && !self.cfg.images {
                 // A late or legacy reply may include an image this task cannot use.
                 latest.image_b64 = None;
             }
@@ -3214,6 +3268,7 @@ impl Hands {
         match answer {
             Err(e) => self.bad_answer(now, &e, out),
             Ok(Answer::Ink(ink)) => self.on_ink(now, ink, out),
+            Ok(Answer::View(action)) => self.on_view_action(now, action, out),
             Ok(Answer::Ask { question, options }) => self.ask(now, question, options, out),
             Ok(Answer::Act { action: Action::Handoff { to, why }, .. }) => self.suggest_handoff(now, to, why, out),
             Ok(Answer::Heavy { why, kind }) => {
@@ -3249,6 +3304,50 @@ impl Hands {
             }
             Ok(Answer::Act { action, how, .. }) => self.on_action(now, action, how, out),
         }
+    }
+
+    fn on_view_action(&mut self, now: f64, action: ViewAction, out: &mut Vec<Out>) {
+        self.reread_rules();
+        let t = self.task.as_ref().unwrap();
+        if t.ln.on {
+            return;
+        }
+        if now >= t.deadline.min(t.budget_end) {
+            out.extend(self.tick(now));
+            return;
+        }
+        let seen = t.screen.as_ref().and_then(|sc| sc.front_app.as_deref());
+        if self.ignored(self.front_app.as_deref()) || self.ignored(seen) {
+            return self.end(now, "stopped", "ignored_app", Some((ERR_IGNORED, false)), out);
+        }
+        if t.front_moved || matches!((seen, self.front_app.as_deref()), (Some(a), Some(b)) if a != b) {
+            return self.look(now, out);
+        }
+        if t.actions >= MAX_ACTIONS {
+            let text = format!("I couldn’t finish in {MAX_ACTIONS} steps.");
+            return self.end(now, "failed", "limit", Some((&text, true)), out);
+        }
+        let (kind, text, screenshot) = match action {
+            ViewAction::Look { screenshot } => ("look", None, Some(screenshot)),
+            ViewAction::Say { text } => {
+                if t.unattempted_delivery_claim(&text) {
+                    return self.bad_answer(now, "say cannot claim a delivery that has not been attempted", out);
+                }
+                send(out, Outgoing::Card { ttl_ms: look::card_ttl(&text), text: text.clone(), error: false });
+                ("say", Some(text), None)
+            }
+        };
+
+        let t = self.task.as_mut().unwrap();
+        t.bad = 0;
+        t.actions += 1;
+        t.nudges = 0;
+        t.first_action.get_or_insert(now);
+        t.steps.push(StepRec {
+            kind, label: String::new(), text, body_edit: None, ok: true, unknown: false,
+            harmless: true, error: None, delivers: false,
+        });
+        self.look_after(now, None, screenshot, out);
     }
 
     /// A filled composer proves drafting only. Replan once without changing the draft or dispatching an action.
@@ -3935,7 +4034,7 @@ impl Hands {
             return self.after_line(now, out);
         }
         if settle.is_some() {
-            return self.look_after(now, settle, out);
+            return self.look_after(now, settle, None, out);
         }
         let app = t.steps.last().map(|s| s.label.clone()).filter(|_| opened);
         let app = app.filter(|a| !is_browser(a));
@@ -4190,6 +4289,244 @@ mod tests {
         let mut j = h.take_jobs();
         assert_eq!(j.len(), 1);
         j.remove(0)
+    }
+
+    fn json_view_start(h: &mut Hands, goal: &str) -> (Screen, Job) {
+        let start = h.on_hook(1000.0, &Hook::Start { utt: 1, goal: goal.into(), speech_end: None, trust: Trust::User });
+        let mut sc = screen(&cap(&start), std_els());
+        sc.task = Some(sc.id.split_once('.').unwrap().0.into());
+        let job = json_view_next(h, 1050.0, &sc);
+        (sc, job)
+    }
+
+    fn json_view_next(h: &mut Hands, now: f64, sc: &Screen) -> Job {
+        h.on_screen(now, sc);
+        let jobs = h.take_jobs();
+        assert_eq!(jobs.len(), 1);
+        let job = jobs.into_iter().next().unwrap();
+        assert_eq!(job.list, 0);
+        job
+    }
+
+    fn json_view_reply(h: &mut Hands, job: &Job, now: f64, text: &str) -> Vec<Out> {
+        h.on_model_done(now, &job.id, job.attempt, Ok(text.into()))
+    }
+
+    #[test]
+    fn json_view_prompt_and_strict_parser() {
+        let examples: Vec<_> = SYSTEM.lines().flat_map(|line| line.split('`').skip(1).step_by(2))
+            .filter(|object| object.starts_with(r#"{"action":{"kind":"look""#) || object.starts_with(r#"{"action":{"kind":"say""#))
+            .collect();
+        assert_eq!(examples.len(), 3);
+        for example in examples {
+            assert!(parse_answer(example).is_ok());
+        }
+        assert!(parse_answer(r#" {"action":{"screenshot":false,"kind":"look"}} "#).is_ok());
+        assert!(parse_answer(r#"{"\u0061ction":{"kind":"s\u0061y","text":"Keep this open."}}"#).is_ok());
+        assert!(parse_answer(&json!({"action":{"kind":"say","text":"é".repeat(300)}}).to_string()).is_ok());
+        for reply in [
+            r#"{"say":"Choose Dark here."}"#,
+            r#"{"say":"Choose Dark here.","action":{"kind":"look"}}"#,
+            r#"{"say":null,"action":{"kind":"say","text":"Choose Dark here."}}"#,
+            r#"{"action":{"kind":"look"},"done":false}"#,
+            r#"{"action":{"kind":"look"},"handoff":"dot"}"#,
+            r#"{"action":{"kind":"say","text":"Open it."},"fail":"no file"}"#,
+            r#"{"action":{"kind":"look"},"extra":null}"#,
+            r#"{"action":{"kind":"look","screenshot":"true"}}"#,
+            r#"{"action":{"kind":"look","screenshot":null}}"#,
+            r#"{"action":{"kind":"look","screenshot":false,"screenshot":true}}"#,
+            r#"{"action":{"kind":"say","text":"One.","text":"Two."}}"#,
+            r#"{"action":{"kind":"say","text":"One.","screenshot":true}}"#,
+            r#"{"action":{"kind":"say","text":true}}"#,
+            r#"{"action":{"kind":"say","text":"   "}}"#,
+            r#"{"action":{"kind":"say","text":"Line\nBreak"}}"#,
+            r#"{"action":{"kind":"say","text":"Line\u2028Break"}}"#,
+            r#"{"action":{"kind":"say","text":"\u202eHidden order"}}"#,
+            r#"{"action":{"kind":"look","kind":"press","el":"e1"}}"#,
+            r#"{"action":{"kind":"l\u006fok"},"action":{"kind":"press","el":"e1"}}"#,
+            r#"{"action":{"kind":"press","el":"e1"}} {"action":{"kind":"look"}}"#,
+            r#"{"action":{"kind":"key","keys":"return"}} {"action":{"kind":"wait"}} {"action":{"kind":"s\u0061y","text":"Hi"}}"#,
+            r#"{"action":{"kind":"look"}} {"done":true}"#,
+            r#"Here is a look: {"action":{"kind":"look"}}"#,
+            "```json\n{\"action\":{\"kind\":\"look\"}}\n```",
+        ] {
+            assert!(parse_answer(reply).is_err(), "{reply}");
+        }
+        assert!(parse_answer(&json!({"action":{"kind":"say","text":"é".repeat(301)}}).to_string()).is_err());
+        assert!(parse_answer(r#"{"say":"Opening it.","action":{"kind":"press","el":"e1"}}"#).is_ok());
+    }
+
+    #[test]
+    fn json_view_look_requests_one_fresh_capture_with_the_configured_picture_policy() {
+        use crate::ipc::Picture;
+        use crate::settings::Screenshots::{Always, Auto, Never};
+        for (setting, images, request, picture) in [
+            (Auto, true, None, Picture::Auto),
+            (Auto, true, Some(false), Picture::Auto),
+            (Auto, true, Some(true), Picture::Yes),
+            (Always, true, Some(false), Picture::Yes),
+            (Never, true, Some(true), Picture::No),
+            (Always, false, Some(true), Picture::No),
+        ] {
+            let mut h = hands();
+            h.set_screenshots(setting);
+            h.set_sees_images(images);
+            h.set_picture_width(1568);
+            let (mut sc, job) = json_view_start(&mut h, "Inspect the controls");
+            let mut action = json!({"kind":"look"});
+            if let Some(screenshot) = request {
+                action["screenshot"] = json!(screenshot);
+            }
+            let out = json_view_reply(&mut h, &job, 1060.0, &json!({"action":action}).to_string());
+            let messages = sends(&out);
+            let [Outgoing::CaptureScreen { id, ax: true, look }] = messages.as_slice() else {
+                panic!("expected one capture request");
+            };
+            assert_ne!(id, &sc.id);
+            assert_eq!(look.task.as_deref(), Some(job.id.as_str()));
+            assert_eq!(look.picture, Some(picture));
+            assert_eq!(look.width, Some(1568));
+            assert!(look.settle.is_none() && out.len() == 1 && h.take_jobs().is_empty());
+            assert!(h.on_screen(1070.0, &sc).is_empty() && h.take_jobs().is_empty());
+
+            sc.id = id.clone();
+            sc.task = Some("another-task".into());
+            assert!(h.on_screen(1080.0, &sc).is_empty() && h.take_jobs().is_empty());
+            sc.task.clone_from(&look.task);
+            sc.snapshot = Some("s2".into());
+            sc.elements[1].label = "Fresh control".into();
+            if picture == Picture::Auto {
+                sc.image_b64 = None;
+            }
+            let next = json_view_next(&mut h, 1090.0, &sc);
+            assert_eq!(next.id, job.id);
+            assert_ne!(next.attempt, job.attempt);
+            let content = next.content.to_string();
+            assert!(content.contains("Fresh control") && content.contains("1. look ok"));
+            assert_eq!(content.contains("base64"), picture == Picture::Yes);
+        }
+    }
+
+    #[test]
+    fn json_view_look_respects_front_app_and_snapshot_checks() {
+        let reply = r#"{"action":{"kind":"look","screenshot":true}}"#;
+        for case in ["ignored", "moved", "reserved snapshot"] {
+            let mut h = hands();
+            h.set_context(Arc::new(Rules::parse("## Ignore apps\n- Excluded\n")), Arc::default());
+            h.set_front_app(900.0, Some("Mail".into()));
+            let (mut sc, job) = json_view_start(&mut h, "Inspect the controls");
+            sc.id = cap(&json_view_reply(&mut h, &job, 1060.0, reply));
+            let why = match case {
+                "ignored" => {
+                    sc.front_app = Some("Excluded".into());
+                    "ignored_app"
+                }
+                "moved" => {
+                    h.set_front_app(1061.0, Some("Notes".into()));
+                    assert!(h.on_screen(1070.0, &sc).is_empty() && h.take_jobs().is_empty());
+                    let expired = h.tick(1060.0 + SCREEN_WAIT_MS);
+                    assert_eq!(task_rec(&expired).unwrap()["why"], "screen_timeout");
+                    continue;
+                }
+                _ => {
+                    sc.snapshot = Some(crate::ipc::FRONT_WINDOW_SNAPSHOT.into());
+                    "bad_screen"
+                }
+            };
+            let out = h.on_screen(1070.0, &sc);
+            assert_eq!(task_rec(&out).unwrap()["why"], why);
+            assert!(h.take_jobs().is_empty());
+        }
+    }
+
+    #[test]
+    fn json_view_say_displays_once_and_continues_from_a_fresh_screen() {
+        let mut h = hands();
+        let (mut sc, job) = json_view_start(&mut h, "Describe the controls");
+        let reply = r#"{"action":{"kind":"say","text":"Choose Dark here."}}"#;
+        let out = json_view_reply(&mut h, &job, 1060.0, reply);
+        let messages = sends(&out);
+        let [Outgoing::Card { text, error: false, .. }, Outgoing::CaptureScreen { id, ax: true, look }] = messages.as_slice() else {
+            panic!("expected a display card followed by one capture");
+        };
+        assert_eq!(text, "Choose Dark here.");
+        assert_eq!(look.task.as_deref(), Some(job.id.as_str()));
+        assert_ne!(id, &sc.id);
+        assert_eq!(out.len(), 2);
+        assert!(json_view_reply(&mut h, &job, 1061.0, reply).is_empty());
+        assert!(h.take_jobs().is_empty());
+        sc.id = id.clone();
+        sc.snapshot = Some("s2".into());
+        sc.elements[1].label = "Changed appearance".into();
+        let next = json_view_next(&mut h, 1070.0, &sc);
+        let content = next.content.to_string();
+        assert!(content.contains("1. say ok") && content.contains("Choose Dark here.") && content.contains("Changed appearance"));
+        let done = json_view_reply(&mut h, &next, 1080.0, r#"{"done":true}"#);
+        assert_eq!(task_rec(&done).unwrap()["why"], "done");
+    }
+
+    #[test]
+    fn json_view_refusals_do_not_dispatch_and_retries_are_bounded() {
+        let mut h = hands();
+        let (_, mut job) = json_view_start(&mut h, "Send a message");
+        let bad_replies = [
+            r#"{"action":{"kind":"press","el":"e2"}} {"action":{"kind":"look"}}"#,
+            r#"{"action":{"kind":"say","text":"I sent it."}}"#,
+        ];
+        for n in 0..4 {
+            let out = json_view_reply(&mut h, &job, 1060.0 + f64::from(n), bad_replies[(n % 2) as usize]);
+            if n == 3 {
+                assert_eq!(task_rec(&out).unwrap()["why"], "model");
+                assert_ne!(card(&out).as_deref(), Some("I sent it."));
+                assert!(act(&out).is_none());
+                assert!(h.take_jobs().is_empty());
+            } else {
+                assert!(out.is_empty());
+                let jobs = h.take_jobs();
+                assert_eq!(jobs.len(), 1);
+                job = jobs.into_iter().next().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn json_view_drops_stale_cancelled_and_expired_work_and_counts_each_request() {
+        let say = r#"{"action":{"kind":"say","text":"Choose Dark here."}}"#;
+        let look = r#"{"action":{"kind":"look"}}"#;
+        let mut h = hands();
+        let (mut sc, job) = json_view_start(&mut h, "Inspect the controls");
+        h.on_user_input(1060.0, "scroll", None);
+        assert!(json_view_reply(&mut h, &job, 1070.0, say).is_empty());
+        let next_id = cap(&h.tick(1060.0 + STEP_WAIT_MS));
+        assert!(h.on_screen(1065.0 + STEP_WAIT_MS, &sc).is_empty() && h.take_jobs().is_empty());
+        sc.id = next_id;
+        let before = h.on_screen(1070.0 + STEP_WAIT_MS, &sc);
+        assert!(card(&before).is_none());
+        let next = h.take_jobs().pop().unwrap();
+        assert!(json_view_reply(&mut h, &job, 1080.0 + STEP_WAIT_MS, look).is_empty());
+        h.on_hook(1090.0 + STEP_WAIT_MS, &Hook::Stop);
+        assert!(json_view_reply(&mut h, &next, 1100.0 + STEP_WAIT_MS, look).is_empty());
+
+        let mut h = hands();
+        let (mut sc, job) = json_view_start(&mut h, "Inspect the controls");
+        sc.id = cap(&json_view_reply(&mut h, &job, 1060.0, look));
+        let late = h.on_screen(1060.0 + SCREEN_WAIT_MS, &sc);
+        assert_eq!(task_rec(&late).unwrap()["why"], "screen_timeout");
+        assert!(h.take_jobs().is_empty());
+
+        let mut h = hands();
+        let (mut sc, mut job) = json_view_start(&mut h, "Inspect the controls");
+        for n in 0..MAX_ACTIONS {
+            let now = 1060.0 + f64::from(n) * 20.0;
+            let out = json_view_reply(&mut h, &job, now, if n % 2 == 0 { look } else { say });
+            sc.id = cap(&out);
+            sc.snapshot = Some(format!("s{}", n + 2));
+            job = json_view_next(&mut h, now + 10.0, &sc);
+        }
+        let out = json_view_reply(&mut h, &job, 1600.0, say);
+        assert_eq!(task_rec(&out).unwrap()["why"], "limit");
+        assert_ne!(card(&out).as_deref(), Some("Choose Dark here."));
+        assert!(!sends(&out).iter().any(|message| matches!(message, Outgoing::CaptureScreen { .. })));
     }
 
     fn json_ink_screen(h: &mut Hands, hook: &Hook) -> Screen {

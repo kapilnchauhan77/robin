@@ -1,0 +1,8 @@
+[
+  {
+    "file": "crates/robind/src/hands.rs",
+    "find": "            look.picture = Some(Picture::Auto);",
+    "replace": "            look.picture = Some(Picture::Yes);",
+    "why": "Always request a screenshot for an ordinary explicit look under Auto."
+  }
+]

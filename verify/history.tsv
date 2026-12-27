@@ -1194,3 +1194,4 @@ ts	id	event	commit	hash	note	result
 2026-12-27T18:40:05Z	json-ink-overlay-flow	run	9284deb	c72ed1f2e23cf23c	exit 0, 11.4 s	holds
 2026-12-27T18:42:14Z	json-ink-single-action	mutate	9284deb	8074faab6cd7b172	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/json-ink-single-action.txt	killed 1 of 1
 2026-12-27T18:44:44Z	json-ink-overlay-flow	mutate	9284deb	c72ed1f2e23cf23c	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/json-ink-overlay-flow.txt	killed 1 of 1
+2026-12-27T18:59:31Z	json-view-flow	add	fca8255	8d60ebe31302cabd	Strict JSON look and say replies produce only their permitted effects and advance the current task on a fresh capture within its budget.	unchecked

@@ -6,9 +6,10 @@
 //! policy through [`Rules::tightens`]. Nothing here creates either file. A missing file is an empty rule set.
 //! [`Live`] also reads settings.json and mcp.json (settings.rs). Nothing here logs the content of a file.
 use crate::apps::{normalize, AppIndex};
+use crate::listing::one_line;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -521,22 +522,76 @@ pub struct Me {
     pub text: String,
     /// The length of the whole text, before the cap.
     pub bytes: usize,
+    /// Instructions stay out of general prompts. A repeated name has no unambiguous instruction.
+    shortcuts: HashMap<String, Option<String>>,
 }
 
 pub const ME_CAP_BYTES: usize = 16 * 1024;
+const MAX_SHORTCUTS: usize = 40;
+const MAX_SHORTCUT_NAME: usize = 40;
+const MAX_SHORTCUT_TEXT: usize = 400;
+
+/// Words as a name is compared: one space between them, lower case.
+fn fold(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// A name and instruction must both fit. A truncated instruction could lose a restriction.
+fn shortcut_line(line: &str) -> Option<(String, String)> {
+    let item = line.strip_prefix("- ").or_else(|| line.strip_prefix("* "))?;
+    let (name, said) = item.split_once(':')?;
+    let name = fold(name);
+    let said = one_line(said, MAX_SHORTCUT_TEXT + 1);
+    let plain = name.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '\'' | '_'));
+    if name.is_empty() || name.chars().count() > MAX_SHORTCUT_NAME || !plain || said.is_empty() || said.chars().count() > MAX_SHORTCUT_TEXT {
+        return None;
+    }
+    Some((name, said))
+}
 
 impl Me {
     pub fn parse(text: &str) -> Me {
-        let mut t = text.trim().to_string();
-        let bytes = t.len();
-        if t.len() > ME_CAP_BYTES {
-            let mut cut = ME_CAP_BYTES;
-            while !t.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            t.truncate(cut);
+        let text = text.trim();
+        let bytes = text.len();
+        let mut cut = bytes.min(ME_CAP_BYTES);
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
         }
-        Me { text: t, bytes }
+        let mut me = Me { bytes, ..Me::default() };
+        let mut inside = false;
+        let mut definitions = 0;
+        for raw in text[..cut].split_inclusive('\n') {
+            let line = raw.trim();
+            if line.starts_with('#') {
+                inside = line.strip_prefix("## ").is_some_and(|h| h.trim().eq_ignore_ascii_case("shortcuts"));
+            }
+            if !inside {
+                me.text.push_str(raw);
+                continue;
+            }
+            if !raw.ends_with('\n') && cut < bytes {
+                break;
+            }
+            let Some((name, said)) = shortcut_line(line) else { continue };
+            // Beyond the limit a repeated definition still makes an earlier one ambiguous.
+            if let Some(old) = me.shortcuts.get_mut(&name) {
+                *old = None;
+            } else if definitions < MAX_SHORTCUTS {
+                me.shortcuts.insert(name, Some(said));
+            }
+            definitions += 1;
+        }
+        me.text.truncate(me.text.trim_end().len());
+        me
+    }
+
+    /// What the saved shortcut stands for when `goal`, all of it, is its name, with or without "Robin," before it
+    /// ("Robin, standup."). Any other words, a part of a name or an unknown name give nothing. What it stands for is not
+    /// looked up again: a shortcut cannot start another.
+    pub fn shortcut(&self, goal: &str) -> Option<String> {
+        let said = fold(goal.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '!' | '?')));
+        let bare = said.strip_prefix("robin").filter(|r| r.starts_with([',', ' '])).map(|r| r.trim_start_matches([',', ' ']));
+        self.shortcuts.get(&said).or_else(|| bare.and_then(|s| self.shortcuts.get(s))).cloned().flatten()
     }
 }
 
@@ -1163,5 +1218,48 @@ mod tests {
         assert_eq!(r.when[0], ("I open Zoom".to_string(), "mute Slack".to_string()));
         assert_eq!(r.problem(), None, "every shipped line does something");
         assert!(!Me::parse(include_str!("../../../docs/me.example.md")).text.is_empty());
+    }
+
+    #[test]
+    fn shortcuts_come_only_from_complete_lines_within_the_file_cap() {
+        let lines = "\n## Shortcuts\n- today: list tasks\n- invoice: prepare a bill";
+        let text = format!("{}{lines}, but do not send", "x".repeat(ME_CAP_BYTES - lines.len()));
+        let me = Me::parse(&text);
+        assert_eq!(me.shortcut("today").as_deref(), Some("list tasks"));
+        assert_eq!(me.shortcut("invoice"), None, "a cut-off restriction must not become a different instruction");
+        assert_eq!(Me::parse(&text[..ME_CAP_BYTES]).shortcut("invoice").as_deref(), Some("prepare a bill"));
+    }
+
+    #[test]
+    fn shortcuts_come_only_from_unambiguous_names_even_at_the_limit() {
+        let mut text = "## Shortcuts\n- inbox: list mail\n".to_string();
+        for i in 1..MAX_SHORTCUTS {
+            text += &format!("- name{i}: list notes\n");
+        }
+        text += "- INBOX: send mail\n";
+        assert_eq!(Me::parse(&text).shortcut("inbox"), None);
+    }
+
+    #[test]
+    fn shortcuts_come_only_from_bulleted_name_lines_under_their_own_heading_and_what_does_not_fit_is_left_out() {
+        let (long_name, long_text) = ("n".repeat(41), "t".repeat(401));
+        let many: String = (0..50).map(|i| format!("- name{i}: text {i}\n")).collect();
+        let me = Me::parse(&format!(
+            "- before: not yet\n## Shortcuts\n- Good  Name: do <b>it</b> \"now\"\nno bullet: x\n- no colon here\n- : no name\n- no text:\n- {long_name}: x\n- long text: {long_text}\n- bad \"name\": x\n- twice: one\n* twice: two\n{many}### Sub\n- after: the heading ended it\n"
+        ));
+        assert_eq!(me.shortcut("good name").as_deref(), Some("do \u{2039}b>it\u{2039}/b> 'now'"));
+        for none in ["before", "no bullet", "no colon here", "no name", "no text", &long_name, "long text", "bad \"name\"", "twice", "after", "name37", "name49"] {
+            assert_eq!(me.shortcut(none), None, "{none}");
+        }
+        // 40 lines at most, the two "twice" among them: Good Name, twice, twice and name0 to name36.
+        assert_eq!((me.shortcut("name0").as_deref(), me.shortcut("name36").as_deref()), (Some("text 0"), Some("text 36")));
+        // A name may have a hyphen, an underscore, an apostrophe and letters of any language.
+        let named = Me::parse("## Shortcuts\n- stand-up: a\n- to_do: b\n- it's mine: c\n- caf\u{e9} ma\u{f1}ana: d\n");
+        assert_eq!(["Stand-Up", "to_do", "IT'S mine!", "CAF\u{c9} MA\u{d1}ANA"].map(|g| named.shortcut(g).unwrap_or_default()), ["a", "b", "c", "d"].map(String::from));
+        assert_eq!(Me::parse("# Shortcuts\n- a: b\n").shortcut("a"), None, "only a heading of the second level");
+        assert_eq!(Me::parse("## SHORTCUTS\r\n* standup: x\r\n").shortcut("Robin, standup.").as_deref(), Some("x"));
+        // The part of a file that is cut off holds no shortcut.
+        let late = format!("{}\n## Shortcuts\n- standup: x\n", "a".repeat(ME_CAP_BYTES));
+        assert_eq!(Me::parse(&late).shortcut("standup"), None);
     }
 }

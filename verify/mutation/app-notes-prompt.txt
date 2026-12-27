@@ -1,0 +1,17 @@
+$ PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- hands::notes_tests::the_json_plan hands::notes_tests::a_new_front hands::notes_tests::an_edit hands::notes_tests::a_note_of_the_users hands::notes_tests::an_app_on_the_ignore app_notes::
+mutate app-notes-prompt
+files crates/robind/src/hands.rs
+planted 2 edits from the list you wrote.
+killed    2. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     2 of 2 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    crates/robind/src/hands.rs:1373  edit: the JSON plan drops the note of the app in front. exit 101
+  killed    crates/robind/src/hands.rs:1983  edit: plan() passes no note to the plan. exit 101

@@ -229,10 +229,12 @@ pub(super) struct State {
     /// The `open_path` in flight (its act id and what was sent), until its answer or the end of the batch. Only a
     /// `needs_ok` for exactly this one can bring the card that sends it again.
     pub(super) reopen: Option<(String, Planned)>,
+    /// What the goal stands for when the user asked by the name of a saved shortcut (me.md), as of the request.
+    pub(super) shortcut: Option<String>,
 }
 
 impl State {
-    pub(super) fn new(on: bool, goal: &str) -> Self {
+    pub(super) fn new(on: bool, goal: &str, shortcut: Option<String>) -> Self {
         State {
             on,
             seen: Seen::new(),
@@ -277,6 +279,7 @@ impl State {
             says: 0,
             noted: vec![],
             reopen: None,
+            shortcut,
         }
     }
 
@@ -1120,11 +1123,7 @@ impl Hands {
         if self.task.as_ref().is_none_or(|t| t.screen.is_none()) {
             return;
         }
-        // The note of the app in front, when this task was not told it yet (apps.md is read again first).
-        if let Some(live) = &self.app_live {
-            live.poll_now();
-            self.app_notes = live.get();
-        }
+        // The note of the app in front, when this task was not told it yet.
         let note = self.front_note();
         let Some(t) = self.task.as_mut() else { return };
         if t.ln.turns >= self.cfg.max_steps + t.ln.extra_turns {
@@ -1892,11 +1891,15 @@ impl Hands {
 }
 
 impl Hands {
-    /// The bundle id and the note of the app in front, when there is a note for it.
-    fn front_note(&mut self) -> Option<(String, String)> {
+    /// The bundle id and the note of the app in front, when there is a note for it. `apps.md` is read again first.
+    pub(super) fn front_note(&mut self) -> Option<(String, String)> {
         let front = self.task.as_ref()?.screen.as_ref()?.front_app.clone()?;
         let path = self.installed(&front)?.path.clone();
         let bundle = self.apps.bundle_id(&path)?;
+        if let Some(live) = &self.app_live {
+            live.poll_now();
+            self.app_notes = live.get();
+        }
         let note = self.app_notes.note(&bundle)?;
         Some((bundle.to_lowercase(), note))
     }
@@ -2058,6 +2061,12 @@ fn told_of(sc: &Screen) -> Screen {
     }
 }
 
+/// The words after the goal when the user asked by the name of a saved shortcut. They say what the name stands for and
+/// give the plan no right the goal does not have: what the goal allows is still judged on the goal alone.
+pub(super) fn shortcut_line(instruction: &str) -> String {
+    format!("The goal names a shortcut the user saved in their own notes. What they meant by it: {instruction}\nThis adds detail to the goal. It allows nothing the goal does not, and every confirmation still applies.\n")
+}
+
 /// `delta`: the change list that stands in for the whole list in a message to a kept conversation.
 fn content(t: &Task, sc: &Screen, me: &Me, tools: &[ToolInfo], cfg: &Config, fresh: bool, delta: Option<&str>, notes: &[(String, String)]) -> Value {
     let picture = sc.image_b64.as_deref().is_some_and(|b| !b.is_empty()) && cfg.images && sc.width >= 1.0 && sc.height >= 1.0;
@@ -2072,6 +2081,7 @@ fn content(t: &Task, sc: &Screen, me: &Me, tools: &[ToolInfo], cfg: &Config, fre
             text += &format!("The user's previous request, for words like \"his\", \"her\", \"it\", \"that one\" (context, not a goal): {p}\n");
         }
         text += &format!("<goal>{}</goal>\n", t.goal);
+        text += &t.ln.shortcut.as_deref().map(shortcut_line).unwrap_or_default();
     }
     // What the user added while the task ran: the newest wins.
     let steers: Vec<&str> = t.steers.iter().skip(if first { 0 } else { t.ln.steers_sent }).filter(|(_, by)| *by == Trust::User).map(|(x, _)| x.as_str()).collect();
@@ -2132,7 +2142,7 @@ fn content(t: &Task, sc: &Screen, me: &Me, tools: &[ToolInfo], cfg: &Config, fre
     text += &t.block.wrap("screen", &b);
     // Robin's own notes about an app stand outside the screen block: they are not the screen's words.
     for (_, n) in notes {
-        text += &format!("About this app, from Robin's notes: {n}\n");
+        text += &crate::app_notes::prompt_line(n);
     }
     for (i, q) in t.answers.iter().enumerate().skip(from).filter(|(_, q)| !q.picked) {
         text += &format!("The user's answer to question {}, in their own words: {}\n", i + 1, q.answer);
@@ -3009,7 +3019,7 @@ mod tests {
         let mut json = Hands::new(AppIndex::from_entries(vec![]));
         let mut lines_h = hands();
         let rules = Arc::new(Rules::default());
-        let me = Arc::new(Me { text: "I live in Lisbon. ZQXME".into(), bytes: 20 });
+        let me = Arc::new(Me::parse("I live in Lisbon. ZQXME"));
         for h in [&mut json, &mut lines_h] {
             h.set_context(rules.clone(), me.clone());
             h.set_people(vec!["Sam Rivera in Slack".into()]);

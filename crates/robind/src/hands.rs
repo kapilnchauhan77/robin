@@ -21,6 +21,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod lines;
+#[cfg(test)]
+mod notes_tests;
 pub(crate) use lines::private_host;
 pub use lines::{spares, system, Format};
 pub mod worker;
@@ -1007,7 +1009,7 @@ pub struct Hands {
     /// `rules.md` and `me.md` (P6), as last loaded.
     rules: Arc<Rules>,
     me: Arc<Me>,
-    /// `apps.md`, as last loaded: what the model is told about an app it sees (lines mode).
+    /// `apps.md`, as last loaded: what the model is told about the app in front, in both formats.
     app_notes: Arc<crate::app_notes::AppNotes>,
     app_live: Option<Arc<Live<crate::app_notes::AppNotes>>>,
     /// The front app as the app last reported it.
@@ -1292,7 +1294,7 @@ fn is_nudge(kind: &str) -> bool {
 }
 
 /// The user message for one plan: the screenshot and the text around it.
-fn plan_content(t: &Task, sc: &Screen, me: &Me, tools: &[ToolInfo], language: Option<&str>) -> Value {
+fn plan_content(t: &Task, sc: &Screen, me: &Me, tools: &[ToolInfo], language: Option<&str>, note: Option<&str>) -> Value {
     let (w, h) = (sc.width, sc.height);
     let d = sc.crop.or(sc.display).unwrap_or_default();
     let picture = sc.image_b64.as_deref().filter(|b| !b.is_empty());
@@ -1307,6 +1309,7 @@ fn plan_content(t: &Task, sc: &Screen, me: &Me, tools: &[ToolInfo], language: Op
         text += &format!("The user's previous request, for words like \"his\", \"her\", \"it\", \"that one\" (context, not a goal): {p}\n");
     }
     text += &format!("Goal: {}\n", t.goal);
+    text += &t.ln.shortcut.as_deref().map(lines::shortcut_line).unwrap_or_default();
     if t.user_steers().next().is_some() {
         text += "What the user added to the goal while you worked, newest last. The newest wins:\n";
         for x in t.user_steers() {
@@ -1385,6 +1388,8 @@ fn plan_content(t: &Task, sc: &Screen, me: &Me, tools: &[ToolInfo], language: Op
         b += &format!("Why your last answer could not be used: {}\n", one_line(nt, 120));
     }
     text += &t.block.wrap("screen", &b);
+    // Robin's own notes about an app stand outside the screen block: they are not the screen's words.
+    text += &note.map(crate::app_notes::prompt_line).unwrap_or_default();
     for (i, q) in t.answers.iter().enumerate().filter(|(_, q)| !q.picked) {
         text += &format!("The user's answer to question {}, in their own words: {}\n", i + 1, q.answer);
     }
@@ -1826,7 +1831,7 @@ impl Hands {
         self.me = me;
     }
 
-    /// apps.md, read again before each batch of lines.
+    /// apps.md, read again before each plan or batch of lines that tells a note.
     pub fn watch_app_notes(&mut self, live: Arc<Live<crate::app_notes::AppNotes>>) {
         self.app_notes = live.get();
         self.app_live = Some(live);
@@ -1990,6 +1995,7 @@ impl Hands {
     }
 
     fn plan(&mut self, now: f64) {
+        let note = self.front_note();
         let Some(t) = self.task.as_mut() else { return };
         let Some(sc) = &t.screen else { return };
         if t.actions >= STRONG_AFTER {
@@ -1997,7 +2003,7 @@ impl Hands {
         }
         t.tier_max = t.tier_max.max(t.tier);
         t.attempt += 1;
-        let content = plan_content(t, sc, &self.me, &self.tools, self.answer_line.as_deref());
+        let content = plan_content(t, sc, &self.me, &self.tools, self.answer_line.as_deref(), note.as_ref().map(|(_, n)| n.as_str()));
         t.note = None;
         self.jobs.push(Job { id: t.id.clone(), attempt: t.attempt, tier: t.tier, content, fresh: None, list: 0, after: None });
         t.phase = Phase::Plan;
@@ -2126,7 +2132,8 @@ impl Hands {
                     history: if is_quick { None } else { self.history.take() },
                     no_heavy: !is_quick && std::mem::take(&mut self.no_heavy),
                     run: None,
-                    ln: lines::State::new(self.cfg.format == Format::Lines, goal),
+                    // Only the user's own request names a shortcut: not a goal Robin built, and not a phrase done at once.
+                    ln: lines::State::new(self.cfg.format == Format::Lines, goal, (!is_quick && *trust == Trust::User).then(|| self.me.shortcut(goal)).flatten()),
                 });
                 // What was dropped waits for the task it was dropped for.
                 let subject = if is_quick { None } else { self.subject.take() };

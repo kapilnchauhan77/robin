@@ -93,6 +93,11 @@ impl AppNotes {
     }
 }
 
+/// The line of a prompt that tells a note: Robin's own words, so after the screen block and not in it.
+pub fn prompt_line(note: &str) -> String {
+    format!("About this app, from Robin's notes: {note}\n")
+}
+
 pub fn default_path() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Robin").join("apps.md")
 }

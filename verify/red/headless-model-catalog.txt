@@ -1,0 +1,39 @@
+# made by 100x verify mutate
+# command: bash verify/headless.sh rust
+# defect: crates/robind/src/headless.rs:42 edit: Silently return an empty list for an offline model-list request.
+# exit: 101
+# digest: 518ddc1079b29f04
+FAIL  headless-model-catalog. a planted defect made the check fail at crates/robind/src/headless.rs:42: edit: Silently return an empty list for an offline model-list request. (exit 101)
+Compiling robind v0.1.0 (<project>/crates/robind)
+warning: function `built_in` is never used
+  --> crates/robind/src/headless.rs:52:4
+   |
+52 | fn built_in() -> String {
+   |    ^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `robind` (bin "robind") generated 1 warning
+    Finished `test` profile [unoptimized] target(s) in 8.39s
+     Running tests/headless.rs (/Volumes/Elements/offload/robin-build/resume-26dec/target-headless26/debug/build/robind/d707f106c03806c0/out/headless-d707f106c03806c0)
+
+running 3 tests
+test built_in_choices_and_refused_arguments_do_not_read_settings_or_credentials ... FAILED
+test a_denied_address_and_a_hosted_preset_without_a_key_fail_safely ... ok
+test an_explicit_preset_lists_ids_at_its_saved_address ... ok
+
+failures:
+
+---- built_in_choices_and_refused_arguments_do_not_read_settings_or_credentials stdout ----
+
+thread 'built_in_choices_and_refused_arguments_do_not_read_settings_or_credentials' (146683581) panicked at crates/robind/tests/headless.rs:56:5:
+assertion failed: list.lines().any(|line| line == "claude/haiku")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    built_in_choices_and_refused_arguments_do_not_read_settings_or_credentials
+
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.56s
+
+error: test failed, to rerun pass `-p robind --test headless`

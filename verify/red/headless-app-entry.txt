@@ -1,0 +1,7 @@
+# made by 100x verify mutate
+# command: bash verify/headless.sh swift
+# defect: native/macos/Robin/Sources/App.swift:8 edit: Skip early dispatch so a version request falls through to normal startup.
+# exit: 1
+# digest: 554f81b75a47896d
+FAIL  headless-app-entry. a planted defect made the check fail at native/macos/Robin/Sources/App.swift:8: edit: Skip early dispatch so a version request falls through to normal startup. (exit 1)
+version did not come from the bundle

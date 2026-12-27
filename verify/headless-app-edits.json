@@ -1,0 +1,8 @@
+[
+  {
+    "file": "native/macos/Robin/Sources/App.swift",
+    "find": "        Headless.runIfRequested(Array(CommandLine.arguments.dropFirst()))\n",
+    "replace": "",
+    "why": "Skip early dispatch so a version request falls through to normal startup."
+  }
+]

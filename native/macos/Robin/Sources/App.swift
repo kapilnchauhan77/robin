@@ -5,6 +5,7 @@ import ServiceManagement
 @main
 struct RobinMain {
     @MainActor static func main() {
+        Headless.runIfRequested(Array(CommandLine.arguments.dropFirst()))
         if let f = SettingsFixture.parse(CommandLine.arguments) { f.run() }
         // A test run keeps the stderr it was given.
         if !Flags.parse().testRun { LogFile.redirectStderr() }

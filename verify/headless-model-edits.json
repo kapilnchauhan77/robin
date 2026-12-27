@@ -1,0 +1,8 @@
+[
+  {
+    "file": "crates/robind/src/headless.rs",
+    "find": "List::BuiltIn => Ok(built_in()),",
+    "replace": "List::BuiltIn => Ok(String::new()),",
+    "why": "Silently return an empty list for an offline model-list request."
+  }
+]

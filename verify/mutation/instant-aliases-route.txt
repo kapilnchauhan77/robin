@@ -1,0 +1,19 @@
+$ SLOTS=2 SLOT_WAIT=43200 slot rtk proxy bash -ec 'export PATH="$HOME/.cargo/bin:$PATH" CARGO_HOME="${CARGO_HOME:-$HOME/.cache/robin-build/offline-26}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:?assigned target required}" CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0; test_home=$(mktemp -d "$PWD/.instant-aliases-home.XXXXXX"); trap "rm -r -- \"$test_home\"" EXIT; HOME="$test_home" rtk bypass cargo test -q --locked --offline -p robind --lib instant_aliases_'
+mutate instant-aliases-route
+files crates/robind/src/grammar.rs
+planted 4 edits from the list you wrote.
+killed    4. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     4 of 4 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    crates/robind/src/grammar.rs:334  edit: Restore the base grammar that misses both new reopen phrases.. exit 101
+  killed    crates/robind/src/grammar.rs:321  edit: Restore the base grammar that misses undo that.. exit 101
+  killed    crates/robind/src/grammar.rs:322  edit: Restore the base grammar that misses redo that.. exit 101
+  killed    crates/robind/src/grammar.rs:324  edit: Restore the base grammar that misses select everything.. exit 101

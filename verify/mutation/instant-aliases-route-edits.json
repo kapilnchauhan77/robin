@@ -1,0 +1,26 @@
+[
+  {
+    "file": "crates/robind/src/grammar.rs",
+    "find": "    (&[\"reopen closed tab\", \"reopen the last tab\", \"reopen last tab\"], \"cmd+shift+t\", Where::Browser, false),",
+    "replace": "    (&[\"reopen closed tab\"], \"cmd+shift+t\", Where::Browser, false),",
+    "why": "Restore the base grammar that misses both new reopen phrases."
+  },
+  {
+    "file": "crates/robind/src/grammar.rs",
+    "find": "    (&[\"undo\", \"undo that\"], \"cmd+z\", Where::Anywhere, false),",
+    "replace": "    (&[\"undo\"], \"cmd+z\", Where::Anywhere, false),",
+    "why": "Restore the base grammar that misses undo that."
+  },
+  {
+    "file": "crates/robind/src/grammar.rs",
+    "find": "    (&[\"redo\", \"redo that\"], \"cmd+shift+z\", Where::Anywhere, false),",
+    "replace": "    (&[\"redo\"], \"cmd+shift+z\", Where::Anywhere, false),",
+    "why": "Restore the base grammar that misses redo that."
+  },
+  {
+    "file": "crates/robind/src/grammar.rs",
+    "find": "    (&[\"select all\", \"select everything\"], \"cmd+a\", Where::Anywhere, false),",
+    "replace": "    (&[\"select all\"], \"cmd+a\", Where::Anywhere, false),",
+    "why": "Restore the base grammar that misses select everything."
+  }
+]

@@ -1,0 +1,33 @@
+# made by 100x verify mutate
+# command: SLOTS=2 SLOT_WAIT=43200 slot rtk proxy bash -ec 'export PATH="$HOME/.cargo/bin:$PATH" CARGO_HOME="${CARGO_HOME:-$HOME/.cache/robin-build/offline-26}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:?assigned target required}" CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0; test_home=$(mktemp -d "$PWD/.instant-aliases-home.XXXXXX"); trap "rm -r -- \"$test_home\"" EXIT; HOME="$test_home" rtk bypass cargo test -q --locked --offline -p robind --lib instant_aliases_'
+# defect: crates/robind/src/grammar.rs:334 edit: Restore the base grammar that misses both new reopen phrases.
+# exit: 101
+# digest: 724b82650a7a9baa
+FAIL  instant-aliases-route. a planted defect made the check fail at crates/robind/src/grammar.rs:334: edit: Restore the base grammar that misses both new reopen phrases. (exit 101)
+running 3 tests
+engine::tests::instant_aliases_route_to_one_shortcut_on_final_user_input --- FAILED
+engine::tests::instant_aliases_reopen_checks_the_fresh_browser_target --- FAILED
+.
+failures:
+
+---- engine::tests::instant_aliases_route_to_one_shortcut_on_final_user_input stdout ----
+
+thread 'engine::tests::instant_aliases_route_to_one_shortcut_on_final_user_input' (147305496) panicked at crates/robind/src/engine.rs:6147:40:
+called `Option::unwrap()` on a `None` value
+
+---- engine::tests::instant_aliases_reopen_checks_the_fresh_browser_target stdout ----
+
+thread 'engine::tests::instant_aliases_reopen_checks_the_fresh_browser_target' (147305495) panicked at crates/robind/src/engine.rs:6203:21:
+assertion `left == right` failed
+  left: None
+ right: Some(No)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    engine::tests::instant_aliases_reopen_checks_the_fresh_browser_target
+    engine::tests::instant_aliases_route_to_one_shortcut_on_final_user_input
+
+test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 1704 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p robind --lib`

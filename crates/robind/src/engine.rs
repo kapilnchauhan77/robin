@@ -6125,6 +6125,112 @@ mod tests {
     }
 
     #[test]
+    fn instant_aliases_route_to_one_shortcut_on_final_user_input() {
+        use crate::grammar::Where;
+
+        let mut e = at_front("Notes");
+        let partial = e.on_transcript(1000.0, &tr(1, "Robin, select everything", false, Some(1000.0), 1000.0));
+        assert!(hands_hooks(&partial).is_empty() && actions(&partial).is_empty());
+        let tick = e.tick(2000.0);
+        assert!(hands_hooks(&tick).is_empty() && actions(&tick).is_empty());
+        let selected = say(&mut e, 2100.0, 1, "Robin, select everything.");
+        assert_eq!(key_of(&selected).as_deref(), Some("cmd+a"));
+        assert!(matches!(hands_hooks(&selected)[..], [crate::hands::Hook::Quick { .. }]));
+        assert!(actions(&selected).is_empty());
+
+        e.listen(3000.0, true);
+        assert_eq!(key_of(&say(&mut e, 3100.0, 2, "undo that")).as_deref(), Some("cmd+z"));
+        assert_eq!(key_of(&e.on_typed(4000.0, "redo that", &[])).as_deref(), Some("cmd+shift+z"));
+
+        for phrase in ["reopen the last tab", "reopen last tab"] {
+            let out = at_front("Safari").on_typed(5000.0, phrase, &[]);
+            let shortcut = quick(&out).unwrap();
+            assert_eq!(key_of(&out).as_deref(), Some("cmd+shift+t"));
+            assert_eq!(shortcut.at, Where::Browser);
+            assert!(!shortcut.asks);
+            assert!(matches!(hands_hooks(&out)[..], [crate::hands::Hook::Quick { .. }]));
+        }
+    }
+
+    #[test]
+    fn instant_aliases_keep_phrase_trust_and_drawing_boundaries() {
+        for (phrase, pasted) in [
+            ("select everything on this page", None),
+            ("undo that after saving", None),
+            ("redo that last edit", None),
+            ("reopen the last tab and read it", None),
+            ("select everything", Some((0, 17))),
+            ("reopen last tab please", Some((16, 22))),
+            ("redo that please", Some((10, 16))),
+        ] {
+            let pasted = pasted.into_iter().collect::<Vec<_>>();
+            let out = at_front("Safari").on_typed(1000.0, phrase, &pasted);
+            assert!(quick(&out).is_none() && actions(&out).is_empty(), "{phrase}");
+        }
+        for app in ["Finder", "Terminal", "Arc Studio", ""] {
+            let out = at_front(app).on_typed(1000.0, "reopen last tab", &[]);
+            let old_phrase = at_front(app).on_typed(1000.0, "reopen closed tab", &[]);
+            assert!(quick(&out).is_none() && key_of(&out).is_none() && actions(&out).is_empty(), "{app}");
+            assert_eq!(typed_as(&out), typed_as(&old_phrase), "{app}");
+        }
+        let room = say(&mut at_front("Safari"), 1000.0, 1, "reopen the last tab");
+        assert!(hands_hooks(&room).is_empty() && actions(&room).is_empty());
+
+        let mut e = at_front("Notes");
+        e.set_instant(false);
+        assert!(quick(&e.on_typed(1000.0, "select everything", &[])).is_none());
+        e.set_instant(true);
+        e.set_drawing(true);
+        let out = say(&mut e, 2000.0, 1, "Robin, undo that");
+        assert!(quick(&out).is_none() && actions(&out).is_empty());
+        assert!(out.iter().any(|o| matches!(o, Out::DiagramRequest { .. })));
+        let out = say(&mut e, 3000.0, 2, "Robin, redo that");
+        assert!(quick(&out).is_none() && actions(&out).is_empty());
+    }
+
+    #[test]
+    fn instant_aliases_reopen_checks_the_fresh_browser_target() {
+        use crate::hands::Hands;
+
+        let out = at_front("Safari").on_typed(1000.0, "reopen the last tab", &[]);
+        let hooks = hands_hooks(&out);
+        let [hook] = hooks.as_slice() else { panic!("expected one shortcut") };
+        for front in ["Safari", "Finder"] {
+            let mut h = Hands::new(AppIndex::from_entries(vec![]));
+            let started = h.on_hook(1000.0, hook);
+            let id = started.iter().find_map(|out| match out {
+                Out::Send(Outgoing::CaptureScreen { id, look, .. }) => {
+                    assert_eq!(look.picture, Some(crate::ipc::Picture::No));
+                    Some(id.clone())
+                }
+                _ => None,
+            }).unwrap();
+            let screen = crate::look::Screen {
+                id,
+                front_app: Some(front.into()),
+                pid: Some(41),
+                window: Some(209),
+                snapshot: Some("s1".into()),
+                ..Default::default()
+            };
+            let routed = h.on_screen(1010.0, &screen);
+            let actions: Vec<_> = routed.iter().filter_map(|out| match out {
+                Out::Send(Outgoing::Act { action, expect, .. }) => Some((action, expect)),
+                _ => None,
+            }).collect();
+            if front == "Safari" {
+                let [(action, Some(expect))] = actions.as_slice() else { panic!("expected one targeted action") };
+                assert_eq!(action["keys"], "cmd+shift+t");
+                assert_eq!((expect.pid, expect.window), (screen.pid, screen.window));
+            } else {
+                assert!(actions.is_empty());
+                assert_eq!(h.mode(), crate::hands::Mode::Idle);
+            }
+            assert!(h.take_jobs().is_empty());
+        }
+    }
+
+    #[test]
     fn a_whole_phrase_with_the_name_is_one_instant_action_and_no_task() {
         let mut e = at_front("Notes");
         let o = say(&mut e, 1000.0, 1, "Robin, undo.");

@@ -318,10 +318,10 @@ const SCROLL_PAGE: u32 = 25;
 
 /// Phrases that press one key. Only a browser can handle `reload`.
 const KEYS: &[(&[&str], &str, Where, bool)] = &[
-    (&["undo"], "cmd+z", Where::Anywhere, false),
-    (&["redo"], "cmd+shift+z", Where::Anywhere, false),
+    (&["undo", "undo that"], "cmd+z", Where::Anywhere, false),
+    (&["redo", "redo that"], "cmd+shift+z", Where::Anywhere, false),
     (&["copy", "copy that"], "cmd+c", Where::Anywhere, false),
-    (&["select all"], "cmd+a", Where::Anywhere, false),
+    (&["select all", "select everything"], "cmd+a", Where::Anywhere, false),
     (&["find"], "cmd+f", Where::Anywhere, false),
     (&["zoom in"], "cmd+=", Where::Anywhere, false),
     (&["zoom out"], "cmd+-", Where::Anywhere, false),
@@ -331,7 +331,7 @@ const KEYS: &[(&[&str], &str, Where, bool)] = &[
     (&["new tab", "open a new tab", "open new tab"], "cmd+t", Where::Tabbed, false),
     (&["close tab", "close this tab", "close the tab"], "cmd+w", Where::Tabbed, false),
     // Cmd-Shift-T hides the tab bar in Finder: a closed tab comes back only in a browser.
-    (&["reopen closed tab"], "cmd+shift+t", Where::Browser, false),
+    (&["reopen closed tab", "reopen the last tab", "reopen last tab"], "cmd+shift+t", Where::Browser, false),
     (&["next tab"], "cmd+shift+]", Where::Tabbed, false),
     (&["previous tab"], "cmd+shift+[", Where::Tabbed, false),
     (&["reload", "reload the page", "refresh", "refresh the page"], "cmd+r", Where::Browser, false),

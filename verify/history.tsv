@@ -1007,6 +1007,7 @@ ts	id	event	commit	hash	note	result
 2026-12-27T11:15:21Z	review-dictation	run	90b3968	3d5212cd5e402b15	timed out after 600 s, 600 s	broken
 2026-12-27T11:24:34Z	compat14-speech-and-values	sync	2b75a96	e788ab8b122db98c	Read the Ears.swift and LegacySpeech.swift changes of the legacy endpoint work against this row. Permission cancel, current-final-only capture, pause and card boundaries and typed input still hold in the rerun (exit 0). The earlier planted defect on delayed callbacks was caught before this edit; the new early-final paths are covered by compat14-legacy-endpoint.	holds
 2026-12-27T11:52:07Z	held-transcript	add	9ea329f	72bbd8cd09b47be3	On the app socket, one fresh held final may address an ordinary spoken command without the name. Invalid finals, prior IDs, replay after cancellation, echoes and interrupted or approval-waiting task commands have no effects. A held final grants no follow-up attention, no planner trust and no approval. Ordinary listen and wake-word speech remain available.	unchecked
+2026-12-27T11:55:08Z	english-voice-locales	add	2281a4a	fe17d5747d6f59d9	Only announced US and UK English add picker choices. Exact installed choices reach the settings file and listener. Missing or stale choices cannot appear active or trigger an automatic download. With an installed model, confirmed settings and a current listener callback, retry reports the exact match.	unchecked
 2026-12-27T12:02:58Z	review-dictation-tap	sync	90b3968	4bd4c1990ba22470	The compiler check passed after adding a single-run lifecycle. Both AVAudioEngine callbacks still run without a main-actor assertion.	holds
 2026-12-27T12:10:41Z	explicit-english-settings	run	9ea329f	01d19eb21274121f	exit 0, 182.5 s	holds
 2026-12-27T12:13:44Z	explicit-english-approval	run	9ea329f	e0ed279dffacb23b	exit 0, 5.6 s	holds
@@ -1016,16 +1017,19 @@ ts	id	event	commit	hash	note	result
 2026-12-27T12:19:11Z	compat14-legacy-endpoint	mutate	2b75a96	41c734c1f94386fd	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/compat14-legacy-endpoint.txt	killed 3 of 3
 2026-12-27T12:19:11Z	compat14-legacy-endpoint	sync	2b75a96	41c734c1f94386fd	Endpoint behavior and the shared Swift checks passed after retaining an early result. The test rejects dropping it, acting on a prefix after more speech, and ignoring release during silence.	holds
 2026-12-27T12:19:13Z	held-transcript	run	9ea329f	8095fdfa71312ce2	exit 101, 235.8 s	broken
+2026-12-27T12:23:10Z	english-voice-locales	run	2281a4a	7c1726aee18db98d	timed out after 600 s, 600 s	broken
 2026-12-27T12:32:52Z	json-action-settle	add	9ea329f	3a0689c3339cb097	A successful ordinary JSON action on a task screen can replan early only on a fresh matching settle reply. Invalid or interrupted replies cannot drive the next action, and the legacy, approval, crop and picture rules still apply.	unchecked
 2026-12-27T12:36:19Z	held-transcript	run	9ea329f	173863bbb307a8ef	exit 101, 1.3 s	broken
 2026-12-27T12:36:23Z	json-action-settle	run	9ea329f	afbe95c3b4dd665a	exit 1, 0 s	broken
 2026-12-27T12:36:31Z	json-action-settle	amend	9ea329f	afbe95c3b4dd665a	was {"property":"A successful ordinary JSON action on a task screen can replan early only on a fresh matching settle reply. Invalid or interrupted replies cannot drive the next action, and the legacy, approval, crop and picture rules still apply.","covers":"crates/robind/src/hands.rs,crates/robind/src/hands/lines.rs","command":"export PATH=\"$HOME/.cargo/bin:$PATH\" CARGO_HOME=\"${CARGO_HOME:-$HOME/.cargo}\" RUSTUP_HOME=\"${RUSTUP_HOME:-$HOME/.rustup}\" CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 && robin_test_home=$(mktemp -d \"${TMPDIR:-/tmp}/robin-settle27.XXXXXX\") && trap 'rmdir \"$robin_test_home\" 2>/dev/null || true' EXIT && HOME=\"$robin_test_home\" SLOTS=2 SLOT_WAIT=43200 slot rtk bypass cargo test --locked --offline -q -p robind --lib -- hands::tests::json_settle_ hands::tests::a_task_acts_waits_looks_again_and_ends_on_done hands::tests::open_app_looks_when_the_window_is_ready hands::tests::tab_focus_wire_is_reserved_for_the_exact_quick_key hands::tests::a_done_after_an_approved_send_press_is_not_a_success_whatever_the_screen_shows hands::lines::tests::a_task_with_the_json_format_is_untouched_by_all_this hands::lines::tests::task_picture_policy","level":"sampled"} evidence: Keep the assigned target mandatory when set, and run the existing Mail draft tests against the compatibility fixture.	unchecked
 2026-12-27T12:37:23Z	json-action-settle	run	9ea329f	afbe95c3b4dd665a	exit 1, 0.1 s	broken
+2026-12-27T12:37:26Z	english-voice-locales	run	2281a4a	7c1726aee18db98d	exit 1, 0.3 s	broken
 2026-12-27T12:40:29Z	legacy-close27-boundaries	run	2281a4a	e251ad4d028ad19f	exit 0, 22.8 s	holds
 2026-12-27T12:42:17Z	legacy-close27-boundaries	mutate	2281a4a	e251ad4d028ad19f	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/legacy-close27-boundaries.txt	killed 2 of 2
 2026-12-27T12:43:43Z	review-dictation-use	run	90b3968	1351ad6d8cee8343	exit 0, 4.1 s	holds
 2026-12-27T12:43:57Z	review-dictation-use	mutate	90b3968	1351ad6d8cee8343	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/review-dictation-use.txt	killed 1 of 1
 2026-12-27T12:43:58Z	review-dictation	run	90b3968	b24b9b18593b8b94	exit 0, 6 s	holds
+2026-12-27T12:44:06Z	english-voice-locales	run	2281a4a	7c1726aee18db98d	exit 1, 0.5 s	broken
 2026-12-27T12:44:23Z	review-dictation	sync	90b3968	b24b9b18593b8b94	Tested the current listener handoff and protected draft with a simulated recorder. Blank text and overlong text stay in the editor with distinct recovery. No live microphone or language downloads.	holds
 2026-12-27T12:53:13Z	explicit-english-settings	mutate	9ea329f	01d19eb21274121f	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/explicit-english-settings.txt	killed 1 of 1
 2026-12-27T12:56:31Z	explicit-english-approval	mutate	9ea329f	e0ed279dffacb23b	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/explicit-english-approval.txt	killed 1 of 1
@@ -1034,6 +1038,7 @@ ts	id	event	commit	hash	note	result
 2026-12-27T13:10:15Z	held-transcript	run	9ea329f	173863bbb307a8ef	exit 101, 181.7 s	broken
 2026-12-27T13:13:51Z	compat14-speech-and-values	run	2b75a96	973f32bdf9eea972	exit 0, 58.8 s	holds
 2026-12-27T13:14:52Z	compat14-legacy-endpoint	run	2b75a96	03dac95b464a342e	exit 0, 49.7 s	holds
+2026-12-27T13:19:08Z	english-voice-locales	run	2281a4a	7c1726aee18db98d	exit 1, 115.4 s	broken
 2026-12-27T13:19:33Z	compat14-speech-and-values	sync	2b75a96	973f32bdf9eea972	Tested with an injected legacy recognizer. Quiet release and language changes discard incomplete text and permit safe recovery. Typechecking passed on Intel and Apple Silicon macOS 14 targets and Apple Silicon macOS 26.	holds
 2026-12-27T13:19:34Z	compat14-legacy-endpoint	sync	2b75a96	03dac95b464a342e	A normal pause and one deliberate release produce a single complete utterance. Early and late finals cannot submit speech superseded by further sound. This used synthetic audio and a fake recognizer.	holds
 2026-12-27T13:21:26Z	held-nudge	add	9ea329f	77601f660b621c2f	A fresh held stop on the app socket survives a screen-only pointer or scroll nudge or an ignored pointer before the initial action. An actual interruption invalidates the earlier held final. A nudge that queues a pause during an action blocks older held speech before the task reports Paused.	unchecked
@@ -1046,6 +1051,7 @@ ts	id	event	commit	hash	note	result
 2026-12-27T13:28:52Z	review-dictation-tap	sync	44a0e0b	2793c707969b2918	The integrated dependency list compiles the Swift 6 audio tap and conversion callback. The check found both callbacks nonisolated.	holds
 2026-12-27T13:28:53Z	review-dictation-legacy	add	20faa0d	a7b7f96439ff2a77	In sampled review sessions using the legacy recorder, unauthorized or inexact local speech cannot claim the microphone. After the listener acknowledges its pause, Stop closes input and permits only a timely final from the same uninterrupted run with audio. Failed and cancelled runs release their claim and cannot provide text to a retry. A successful final reaches review, which retains its own claim until closed.	unchecked
 2026-12-27T13:28:54Z	review-dictation-use	sync	44a0e0b	eb54e7c1b2e20fc2	The new list of legacy and modern input sources builds. Valid manual transfers and the distinct empty, whitespace and overlong recoveries passed.	holds
+2026-12-27T13:30:18Z	english-voice-locales	run	2281a4a	7c1726aee18db98d	exit 1, 187.1 s	broken
 2026-12-27T13:33:28Z	json-action-settle	run	9ea329f	909eddd020fb48a9	exit 101, 194 s	broken
 2026-12-27T13:40:49Z	held-transcript	run	9ea329f	cb7119eb5fc1d3b3	exit 0, 193.7 s	holds
 2026-12-27T13:44:05Z	held-nudge	run	9ea329f	6621177bf3409822	exit 0, 4.3 s	holds
@@ -1055,6 +1061,9 @@ ts	id	event	commit	hash	note	result
 2026-12-27T13:49:52Z	review-dictation-legacy	run	20faa0d	a7b7f96439ff2a77	exit 1, 99.9 s	broken
 2026-12-27T13:50:14Z	held-transcript	sync	9ea329f	cb7119eb5fc1d3b3	One released phrase reached the daemon without waking it for the next phrase. Removing held attention lost the expected new tab. The alternate transcript and socket checks used synthetic data.	holds
 2026-12-27T13:50:16Z	held-nudge	sync	9ea329f	6621177bf3409822	The simulated socket test lost an explicit stop after a pointer event when the former cutoff was restored. A queued pause still blocks the older final.	holds
+2026-12-27T13:52:08Z	english-voice-locales	run	2281a4a	e7e5da1e6a24c3af	exit 0, 39.2 s	holds
+2026-12-27T13:54:19Z	english-voice-locales	mutate	2281a4a	e7e5da1e6a24c3af	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/english-voice-locales.txt	killed 1 of 1
+2026-12-27T13:54:20Z	english-voice-locales	sync	2281a4a	e7e5da1e6a24c3af	Settings to the synthetic recognizer, switch races, fallback, retry, explicit download and the targeted automatic download mutation were exercised in the temporary home.	holds
 2026-12-27T13:54:23Z	json-action-settle	run	9ea329f	d1dd730ee16adcb6	exit 0, 77.8 s	holds
 2026-12-27T13:58:22Z	json-action-settle	mutate	9ea329f	d1dd730ee16adcb6	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/json-action-settle.txt	killed 1 of 1
 2026-12-27T13:58:39Z	json-action-settle	sync	9ea329f	d1dd730ee16adcb6	The default planner waited for a matching task screen and used its new state. Restoring the fixed wait failed nine checks covering the next read, coordinate safety, interruptions and simulated replies.	holds
@@ -1062,9 +1071,15 @@ ts	id	event	commit	hash	note	result
 2026-12-27T14:22:28Z	held-transcript	run	71abf64	70cf59fb3a160d01	exit 0, 170.5 s	holds
 2026-12-27T14:25:20Z	explicit-english-approval	run	71abf64	35ea4d85084fb8a9	exit 0, 0.8 s	holds
 2026-12-27T14:25:23Z	explicit-english-daemon	run	71abf64	ffd1736bab7e666e	exit 0, 2.6 s	holds
+2026-12-27T14:25:28Z	english-voice-locales	run	71abf64	7298dbe620b559db	exit 0, 66.9 s	holds
 2026-12-27T14:25:55Z	held-transcript	sync	71abf64	70cf59fb3a160d01	Reconciled the held key and selected English checks. The integrated engine and socket fixtures passed. Recorded failures detect held approvals, mismatched English state and changed settings on reload.	holds
 2026-12-27T14:25:58Z	explicit-english-approval	sync	71abf64	35ea4d85084fb8a9	Reconciled the held key and selected English checks. The integrated engine and socket fixtures passed. Recorded failures detect held approvals, mismatched English state and changed settings on reload.	holds
 2026-12-27T14:26:01Z	explicit-english-daemon	sync	71abf64	ffd1736bab7e666e	Reconciled the held key and selected English checks. The integrated engine and socket fixtures passed. Recorded failures detect held approvals, mismatched English state and changed settings on reload.	holds
+2026-12-27T14:26:38Z	bridge-review-mic	run	71abf64	7d5305ba44d9b944	exit 0, 120.8 s	holds
+2026-12-27T14:28:40Z	legacy-close27-boundaries	run	71abf64	b0ddd719a320f263	exit 0, 158.8 s	holds
+2026-12-27T14:31:59Z	english-voice-locales	sync	71abf64	7298dbe620b559db	Passed alongside explicit US and UK English selection on the macOS 14 integration. Recorded failures detect unwanted fallback installation, microphone overlap and duplicate release ending ordinary speech.	holds
+2026-12-27T14:32:01Z	bridge-review-mic	sync	71abf64	7d5305ba44d9b944	Passed alongside explicit US and UK English selection on the macOS 14 integration. Recorded failures detect unwanted fallback installation, microphone overlap and duplicate release ending ordinary speech.	holds
+2026-12-27T14:32:03Z	legacy-close27-boundaries	sync	71abf64	b0ddd719a320f263	Passed alongside explicit US and UK English selection on the macOS 14 integration. Recorded failures detect unwanted fallback installation, microphone overlap and duplicate release ending ordinary speech.	holds
 2026-12-27T14:53:37Z	packaged-voice-bench	run	71abf64	7ffccf89fc698638	exit 0, 92.1 s	holds
 2026-12-27T14:58:09Z	packaged-voice-bench	mutate	71abf64	7ffccf89fc698638	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/packaged-voice-bench.txt	killed 1 of 1
 2026-12-27T14:58:12Z	headless-app-entry	run	71abf64	230ef73e7e63b35a	exit 0, 60.1 s	holds

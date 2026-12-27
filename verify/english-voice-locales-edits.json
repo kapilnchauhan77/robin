@@ -1,0 +1,8 @@
+[
+  {
+    "file": "native/macos/Robin/Sources/VoiceLanguage.swift",
+    "find": "return out + fallbacks.map { Step(locale: $0, mayDownload: false) }",
+    "replace": "return out + fallbacks.map { Step(locale: $0, mayDownload: true) }",
+    "why": "Let a named locale trigger an automatic fallback download"
+  }
+]

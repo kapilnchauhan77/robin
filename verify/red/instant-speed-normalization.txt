@@ -1,0 +1,26 @@
+# made by 100x verify mutate
+# command: PATH="$HOME/.cargo/bin:$PATH" CARGO_HOME="${CARGO_HOME:-$HOME/.cache/robin-build/offline-26}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" SLOT_DIR="${SLOT_DIR:-$HOME/.cache/slots}" ROBIN_SECURITY="${ROBIN_SECURITY:-/Users/kapil/Desktop/open/robin/.claude/audit/resume-26dec/no-provider-store}" CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 SLOTS=2 SLOT_WAIT=43200 slot rtk bypass cargo test -q --offline --locked -p robind --lib instant_speed_preserves_normalization
+# defect: crates/robind/src/apps.rs:24 edit: drop vertical tab during command normalization
+# exit: 101
+# digest: dc4d4fb6aa23de08
+FAIL  instant-speed-normalization. a planted defect made the check fail at crates/robind/src/apps.rs:24: edit: drop vertical tab during command normalization (exit 101)
+running 1 test
+grammar::tests::instant_speed_preserves_normalization_at_the_command_boundary --- FAILED
+
+failures:
+
+---- grammar::tests::instant_speed_preserves_normalization_at_the_command_boundary stdout ----
+
+thread 'grammar::tests::instant_speed_preserves_normalization_at_the_command_boundary' (143970647) panicked at crates/robind/src/grammar.rs:576:9:
+assertion `left == right` failed
+  left: "pagedown"
+ right: "page down"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    grammar::tests::instant_speed_preserves_normalization_at_the_command_boundary
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1688 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p robind --lib`

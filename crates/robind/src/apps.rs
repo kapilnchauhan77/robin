@@ -9,6 +9,24 @@ const RESCAN_MIN: Duration = Duration::from_secs(60);
 /// Lowercase, one Unicode form (the file system may give an accent as its own character), drop ".app", drop punctuation,
 /// collapse spaces.
 pub fn normalize(s: &str) -> String {
+    if s.is_ascii() {
+        let (name, suffix) = s.split_at(s.len().saturating_sub(4));
+        let text = if suffix.eq_ignore_ascii_case(".app") { name } else { s };
+        let mut out = String::with_capacity(text.len());
+        let mut space = false;
+        for byte in text.bytes() {
+            if byte.is_ascii_alphanumeric() {
+                if space {
+                    out.push(' ');
+                    space = false;
+                }
+                out.push(byte.to_ascii_lowercase() as char);
+            } else if char::from(byte).is_whitespace() {
+                space = !out.is_empty();
+            }
+        }
+        return out;
+    }
     let lower: String = s.to_lowercase().nfc().collect();
     let lower = lower.strip_suffix(".app").unwrap_or(&lower);
     let cleaned: String = lower

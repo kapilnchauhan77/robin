@@ -1,27 +1,25 @@
 # made by 100x verify mutate
 # command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q --locked --offline -p robind --lib -- a_done_after_an_approved_send_press a_send_press_the_app_could_not an_unrelated_step_or_new_words a_new_request_after_an_unsure done_still_ends_a_task approval_approve_deny
-# defect: crates/robind/src/hands.rs:2917 word: "AXCheckBox" becomes "pay"
+# defect: crates/robind/src/hands.rs:1203 edit: Forget an unanswered press and tell the user it definitely failed.
 # exit: 101
-# digest: 29ec032843d5ebf8
-FAIL  json-done-after-send. a planted defect made the check fail at crates/robind/src/hands.rs:2917: word: "AXCheckBox" becomes "pay" (exit 101)
-running 6 tests
-..... 5/6
-hands::tests::done_still_ends_a_task_whose_steps_were_no_send_or_were_not_made --- FAILED
-
+# digest: bd8f4e0feb7e5713
+FAIL  json-done-after-send. a planted defect made the check fail at crates/robind/src/hands.rs:1203: edit: Forget an unanswered press and tell the user it definitely failed. (exit 101)
+running 8 tests
+. 1/8
+hands::tests::a_send_press_the_app_could_not_confirm_is_not_a_success_either --- FAILED
+......
 failures:
 
----- hands::tests::done_still_ends_a_task_whose_steps_were_no_send_or_were_not_made stdout ----
+---- hands::tests::a_send_press_the_app_could_not_confirm_is_not_a_success_either stdout ----
 
-thread 'hands::tests::done_still_ends_a_task_whose_steps_were_no_send_or_were_not_made' (143269781) panicked at crates/robind/src/hands.rs:6605:9:
-assertion `left == right` failed
-  left: String("failed")
- right: "done"
+thread 'hands::tests::a_send_press_the_app_could_not_confirm_is_not_a_success_either' (143570570) panicked at crates/robind/src/hands.rs:6515:9:
+[Send(Card { text: "That didn’t work.", ttl_ms: 8000, error: true }), Send(Presence { state: Error, label: Some("Couldn’t finish") }), Timeline { kind: "task", app: "failed", detail_hash: "90beef31e763c3ed" }, Audit(Object {"approvals": Number(1), "asks": Number(0), "ended": String("failed"), "id": String("h1"), "kind": String("task"), "ms": Object {"first_action": Number(20.0), "total": Number(600.0)}, "paused_by": Array [], "pauses": Number(0), "relooks": Number(0), "steps": Number(1), "t": Number(600.0), "tier_max": String("fast"), "why": String("action_failed")})]
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
 
 failures:
-    hands::tests::done_still_ends_a_task_whose_steps_were_no_send_or_were_not_made
+    hands::tests::a_send_press_the_app_could_not_confirm_is_not_a_success_either
 
-test result: FAILED. 5 passed; 1 failed; 0 ignored; 0 measured; 1597 filtered out; finished in 0.16s
+test result: FAILED. 7 passed; 1 failed; 0 ignored; 0 measured; 1602 filtered out; finished in 0.08s
 
 error: test failed, to rerun pass `-p robind --lib`

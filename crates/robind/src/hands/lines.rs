@@ -1695,6 +1695,14 @@ impl Hands {
             t.ln.owed = Some(run.effect.clone().unwrap_or(Effect::Other));
         }
         if let Some(text) = run.done.clone() {
+            // A later action can be proved without proving the delivery. Ask for one more look, never another press.
+            if let Some((why, message)) = t.delivery_issue() {
+                if t.ln.claims > 0 {
+                    return self.end(now, "failed", why, Some((message, true)), out);
+                }
+                doubt_done(t);
+                return self.look(now, out);
+            }
             // A batch that only said `done` is answered from the look the model had.
             if run.ran == 0 {
                 if t.ln.claims > 0 {
@@ -2432,6 +2440,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_deferred_done_cannot_use_a_later_edit_as_proof_that_share_worked() {
+        let mut h = hands();
+        let job = approved_click_then_look(&mut h, "share this note then set its text to Sam", notes_els(), false);
+        let o = write(&mut h, 1600.0, &job, "set e9 user \"Sam\"\ndone \"Shared.\"\n", 100);
+        let (id, act) = acts(&o).pop().expect("the requested edit");
+        assert_eq!((act["kind"].as_str(), act["text"].as_str()), (Some("set_value"), Some("Sam")));
+        result(&mut h, 1700.0, &id, Some(after("Notes", "All iCloud")));
+        let o = end_stream(&mut h, 1710.0, &job);
+        let (cid, _) = cap(&o).expect("a look after editing");
+        let mut els = notes_els();
+        els.iter_mut().find(|e| e.id == "e9").unwrap().value = Some("Sam".into());
+        let o = h.on_screen(1800.0, &screen(&cid, "Notes", els));
+        assert!(card(&o).is_none(), "the edit worked but there is no evidence of sharing: {o:?}");
+        let next = h.take_jobs().pop().expect("one last check");
+        write(&mut h, 1900.0, &next, "done \"Shared.\"\n", 100);
+        let o = end_stream(&mut h, 1910.0, &next);
+        assert_eq!(card(&o).as_deref(), Some(ERR_UNSURE));
+        assert!(acts(&o).is_empty());
+    }
+
     /// Recovery: after the doubt the model may try again, and that needs a new OK. Nothing is sent on its own.
     #[test]
     fn after_the_doubt_a_second_try_needs_its_own_ok_and_nothing_is_resent_alone() {
@@ -2474,30 +2503,37 @@ mod tests {
         assert_eq!((card(&o).as_deref(), h.mode()), (Some("A note."), Mode::Idle), "{o:?}");
     }
 
-    /// An approved action whose effect the look the model had shows is evidence: the deferred `done` is accepted.
     #[test]
-    fn a_deferred_done_after_an_approved_switch_the_look_shows_in_its_new_state_ends_the_task() {
-        let mut share = el("e8", "AXCheckBox", "Share", 400.0, 10.0);
-        share.state = Some("off".into());
-        let mut on = share.clone();
-        on.state = Some("on".into());
-        let mut h = hands();
-        let o = h.on_hook(1000.0, &Hook::Start { utt: 1, goal: "turn sharing on".into(), speech_end: Some(1000.0), trust: Default::default() });
-        let (first, _) = cap(&o).expect("a look");
-        h.on_screen(1050.0, &screen(&first, "Notes", vec![share]));
-        let job = h.take_jobs().pop().expect("the first batch");
-        let o = write(&mut h, 1100.0, &job, "click e8\n", 100);
-        let (cid, _) = choice(&o).expect("share asks, whatever the control");
-        let o = h.on_choice(1200.0, &cid, true, None);
-        let (id, _) = acts(&o).remove(0);
-        result(&mut h, 1300.0, &id, Some(after("Notes", "All iCloud")));
-        let o = end_stream(&mut h, 1310.0, &job);
-        let (look_id, _) = cap(&o).unwrap();
-        h.on_screen(1500.0, &screen(&look_id, "Notes", vec![on]));
-        let job2 = h.take_jobs().pop().unwrap();
-        write(&mut h, 1600.0, &job2, "done \"Sharing is on.\"\n", 100);
-        let o = end_stream(&mut h, 1610.0, &job2);
-        assert_eq!((card(&o).as_deref(), h.mode()), (Some("Sharing is on."), Mode::Idle), "{o:?}");
+    fn a_deferred_done_after_an_approved_switch_needs_the_new_state_without_an_alert() {
+        for (state, alert, proved) in [("on", false, true), ("off", false, false), ("on", true, false)] {
+            let mut share = el("e8", "AXCheckBox", "Share", 400.0, 10.0);
+            share.state = Some("off".into());
+            let mut seen = share.clone();
+            seen.state = Some(state.into());
+            let mut h = hands();
+            let o = h.on_hook(1000.0, &Hook::Start { utt: 1, goal: "turn sharing on".into(), speech_end: Some(1000.0), trust: Default::default() });
+            let (first, _) = cap(&o).expect("a look");
+            h.on_screen(1050.0, &screen(&first, "Notes", vec![share]));
+            let job = h.take_jobs().pop().expect("the first batch");
+            let o = write(&mut h, 1100.0, &job, "click e8\n", 100);
+            let (cid, _) = choice(&o).expect("share asks, whatever the control");
+            let o = h.on_choice(1200.0, &cid, true, None);
+            let (id, _) = acts(&o).remove(0);
+            result(&mut h, 1300.0, &id, Some(after("Notes", "All iCloud")));
+            let o = end_stream(&mut h, 1310.0, &job);
+            let (look_id, _) = cap(&o).unwrap();
+            let mut sc = screen(&look_id, "Notes", vec![seen]);
+            sc.alert = alert;
+            h.on_screen(1500.0, &sc);
+            let job2 = h.take_jobs().pop().unwrap();
+            write(&mut h, 1600.0, &job2, "done \"Sharing is on.\"\n", 100);
+            let o = end_stream(&mut h, 1610.0, &job2);
+            if proved {
+                assert_eq!((card(&o).as_deref(), h.mode()), (Some("Sharing is on."), Mode::Idle), "{o:?}");
+            } else {
+                assert!(card(&o).is_none() && cap(&o).is_some(), "state {state}, alert {alert}: {o:?}");
+            }
+        }
     }
 
     #[test]

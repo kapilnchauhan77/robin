@@ -865,3 +865,7 @@ ts	id	event	commit	hash	note	result
 2026-12-27T04:06:18Z	legacy-language-approval	add	a6a2383	7fe7895c09f6a9a3	An untagged transcript from an older English app can answer a pending card. A German selection without a recogniser cannot approve by voice. While drawing, an approval for a waiting task stays out of the drawing.	unchecked
 2026-12-27T04:06:18Z	legacy-language-approval	run	a6a2383	7fe7895c09f6a9a3	exit 0, 20.9 s	holds
 2026-12-27T04:07:13Z	legacy-language-approval	mutate	a6a2383	7fe7895c09f6a9a3	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/legacy-language-approval.txt	killed 1 of 1
+2026-12-27T04:07:18Z	bench-records	run	72d0719	32de9e413a8ad7e4	exit 0, 16.2 s	holds
+2026-12-27T04:07:35Z	bench-records	sync	72d0719	32de9e413a8ad7e4	Check the fake model, typed command and load records after the shipped runner began waiting once before each selected goal. The new bench-rest-shipped check covers nonzero idle intervals.	holds
+2026-12-27T04:07:36Z	bench-instant-records	run	72d0719	32de9e413a8ad7e4	exit 0, 4.2 s	holds
+2026-12-27T04:07:40Z	bench-instant-records	sync	72d0719	32de9e413a8ad7e4	Check the fake model, typed command and load records after the shipped runner began waiting once before each selected goal. The new bench-rest-shipped check covers nonzero idle intervals.	holds

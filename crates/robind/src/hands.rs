@@ -1394,6 +1394,7 @@ pub struct Hands {
     app_live: Option<Arc<Live<crate::app_notes::AppNotes>>>,
     /// The front app as the app last reported it.
     front_app: Option<String>,
+    project_names: Arc<[String]>,
     /// A dropped subject for the next task (P6 drag-in).
     subject: Option<Subject>,
     /// What was pasted into the task that is done again, for the next Start (`again`).
@@ -1630,13 +1631,13 @@ impl Task {
         self.asked().collect::<Vec<_>>().join("\n")
     }
     /// All planner routes out use the same trust and locality checks.
-    fn handoff_words(&self, front: Option<&str>) -> Option<String> {
+    fn handoff_words(&self, front: Option<&str>, projects: &[String]) -> Option<String> {
         if self.no_heavy || self.trust != Trust::User || self.tainted || self.subject.is_some() || self.quick.is_some() {
             return None;
         }
         let front = front.or_else(|| self.screen.as_ref()?.front_app.as_deref()).unwrap_or("");
         let words = self.whole_goal();
-        (!words.is_empty() && words.lines().all(|part| crate::route::planner_handoff(part, front))).then_some(words)
+        (!words.is_empty() && words.lines().all(|part| crate::route::planner_handoff(part, front, projects))).then_some(words)
     }
     /// The verdict on `c` in `app`, by whatever name the look has for it. What the user's own newest words ask for needs no
     /// OK ([`safety::goal_allows`]).
@@ -2202,7 +2203,7 @@ impl Hands {
     pub fn new(apps: AppIndex) -> Self {
         Self {
             task: None, jobs: vec![], next: 0, next_choice: 0, idle_at: None, last_esc: None, apps, tools: vec![],
-            rules: Arc::default(), me: Arc::default(), app_notes: Arc::default(), app_live: None, front_app: None, subject: None, pasted: vec![], last: None, last_said: None, people: vec![], history: None, gave_up: None, heavy: None, no_heavy: false,
+            rules: Arc::default(), me: Arc::default(), app_notes: Arc::default(), app_live: None, front_app: None, project_names: Arc::default(), subject: None, pasted: vec![], last: None, last_said: None, people: vec![], history: None, gave_up: None, heavy: None, no_heavy: false,
             states: vec![], state: None, models: [None, None], cfg: lines::Config::default(),
             live: None, looked_up: None, drafts: vec![], voice_card: Default::default(), answer_line: None,
         }
@@ -2461,6 +2462,11 @@ impl Hands {
     /// "Do it here" on a job offer: the next task does not offer a job again.
     pub fn set_no_heavy(&mut self) {
         self.no_heavy = true;
+    }
+
+    /// Use the engine's current normalized project names for handoff eligibility.
+    pub fn set_project_names(&mut self, names: Arc<[String]>) {
+        self.project_names = names;
     }
 
     /// Ends the task: card, presence, the audit record.
@@ -3072,7 +3078,7 @@ impl Hands {
                 // Not for a missing detail (the user can say it) or a goal Robin read: only the user's own request
                 // may go on to another model.
                 if missing.is_none() {
-                    self.gave_up = t.handoff_words(self.front_app.as_deref());
+                    self.gave_up = t.handoff_words(self.front_app.as_deref(), &self.project_names);
                 }
                 let text = match missing {
                     Some(m) => format!("I couldn\u{2019}t tell {}.", cut(m.trim_end_matches(['.', '?']), 60)),
@@ -6232,6 +6238,137 @@ mod tests {
             Outgoing::ChoiceCard { id, click_only: true, .. } => Some(id.as_str()),
             _ => None,
         }).expect("a click-only handoff card")
+    }
+
+    fn planner_reply(h: &mut Hands, format: Format, now: f64, job: &Job, json: &str, lines: &str) -> Vec<Out> {
+        if format == Format::Lines {
+            let mut feed = crate::lang::Feed::new();
+            let mut out: Vec<_> = feed.push(lines).into_iter()
+                .flat_map(|line| h.on_line(now, &job.id, job.attempt, line)).collect();
+            out.extend(h.on_stream_end(now, &job.id, job.attempt, Ok(())));
+            out
+        } else {
+            h.on_model_done(now, &job.id, job.attempt, Ok(json.into()))
+        }
+    }
+
+    fn assert_no_handoff(h: &mut Hands, out: &[Out]) {
+        assert!(!out.iter().any(|o| matches!(o, Out::Dot(_) | Out::Agents(_))), "unexpected dispatch");
+        assert!(!sends(out).iter().any(|msg| matches!(msg, Outgoing::ChoiceCard { .. })), "unexpected offer");
+        assert!(h.take_heavy().is_none() && h.take_gave_up().is_none(), "unexpected fallback");
+    }
+
+    #[test]
+    fn planner_handoff_known_project_steer_stays_local() {
+        for format in [Format::Json, Format::Lines] {
+            for reload_after_offer in [false, true] {
+                let mut h = hands();
+                h.set_format(format);
+                let mut engine = crate::engine::Engine::new(AppIndex::from_entries(vec![]));
+                let code_request = "fix the build for Sample Project";
+                if !reload_after_offer {
+                    engine.set_project_names(vec![" Sample  PROJECT ".into()]);
+                    h.set_project_names(engine.project_names().clone());
+                }
+                let _ = handoff_job(&mut h, 1000.0, "Compare vendor pricing across several sources", Trust::User);
+                engine.set_hands(1050.0, h.mode());
+                let mut steer = None;
+                for out in engine.on_typed(1060.0, code_request, &[]) {
+                    match out {
+                        Out::Hands(hook @ Hook::Steer { trust: Trust::User, .. }) => steer = Some(hook),
+                        Out::Dot(_) | Out::Agents(_) => panic!("the steer started another task"),
+                        _ => {}
+                    }
+                }
+                let out = h.on_hook(1060.0, &steer.expect("the engine steers the running task"));
+                assert_no_handoff(&mut h, &out);
+                let job = look_after(&mut h, &out, 1070.0);
+                let out = planner_reply(&mut h, format, 1100.0, &job, DOT_HANDOFF, "handoff dot\n");
+                let out = if reload_after_offer {
+                    let id = handoff_choice(&out);
+                    engine.set_project_names(vec![" Sample  PROJECT ".into()]);
+                    h.set_project_names(engine.project_names().clone());
+                    let out = h.on_pick(1110.0, id, 0);
+                    assert!(sends(&out).contains(&&Outgoing::DismissChoice { id: id.into() }));
+                    assert!(h.on_pick(1111.0, id, 0).is_empty());
+                    out
+                } else {
+                    out
+                };
+                assert_no_handoff(&mut h, &out);
+                let next = h.take_jobs().pop().unwrap_or_else(|| look_after(&mut h, &out, 1120.0));
+                let out = planner_reply(&mut h, format, 1130.0, &next, r#"{"fail":"no app can do that"}"#, "fail \"no app can do that\"\n");
+                assert_no_handoff(&mut h, &out);
+                assert!(h.mode() == Mode::Idle);
+            }
+        }
+    }
+
+    #[test]
+    fn planner_handoff_pick_at_or_after_deadline_expires() {
+        for format in [Format::Json, Format::Lines] {
+            for late_by in [0.0, 1.0] {
+                let mut h = hands();
+                h.set_format(format);
+                let job = handoff_job(&mut h, 1000.0, ORCHESTRATION, Trust::User);
+                let out = planner_reply(&mut h, format, 1100.0, &job, DOT_HANDOFF, "handoff dot\n");
+                let id = handoff_choice(&out);
+                let expires = 1100.0 + APPROVAL_MS + late_by;
+                let out = h.on_pick(expires, id, 0);
+                assert_no_handoff(&mut h, &out);
+                assert!(act(&out).is_none());
+                assert_eq!(audits(&out)[0]["why"], "approval_timeout");
+                assert!(h.mode() == Mode::Idle);
+                assert!(h.on_pick(expires + 1.0, id, 0).is_empty());
+                assert!(h.take_jobs().is_empty());
+
+                let job = handoff_job(&mut h, expires + 10.0, ORCHESTRATION, Trust::User);
+                let out = planner_reply(&mut h, format, expires + 110.0, &job, DOT_HANDOFF, "handoff dot\n");
+                let next_id = handoff_choice(&out);
+                assert_ne!(next_id, id);
+                assert!(h.on_pick(expires + 111.0, id, 0).is_empty());
+                assert!(h.on_pick(expires + 112.0, next_id, 0).iter().any(|o| matches!(o, Out::Dot(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn planner_handoff_again_keeps_do_it_here_for_the_repeated_task() {
+        for format in [Format::Json, Format::Lines] {
+            let mut h = hands();
+            h.set_format(format);
+            let job = handoff_job(&mut h, 1000.0, ORCHESTRATION, Trust::User);
+            let out = planner_reply(&mut h, format, 1100.0, &job, DOT_HANDOFF, "handoff dot\n");
+            let id = handoff_choice(&out);
+            let out = h.on_pick(1101.0, id, 1);
+            assert_no_handoff(&mut h, &out);
+            assert!(act(&out).is_none());
+            assert!(h.on_pick(1102.0, id, 0).is_empty());
+            let job = look_after(&mut h, &out, 1150.0);
+            let out = planner_reply(&mut h, format, 1200.0, &job, r#"{"fail":"no app can do that"}"#, "fail \"no app can do that\"\n");
+            assert_no_handoff(&mut h, &out);
+            assert!(h.mode() == Mode::Idle);
+
+            let (hook, subject) = h.again().expect("the previous task can be repeated");
+            h.set_subject(subject);
+            let out = h.on_hook(1300.0, &hook);
+            let job = look_after(&mut h, &out, 1350.0);
+            let out = planner_reply(&mut h, format, 1400.0, &job, DOT_HANDOFF, "handoff dot\n");
+            assert_no_handoff(&mut h, &out);
+            assert!(act(&out).is_none());
+            h.on_hook(1500.0, &Hook::Stop);
+
+            let _ = handoff_job(&mut h, 2000.0, ORCHESTRATION, Trust::User);
+            let added = "Group discrepancies by vendor";
+            let out = h.on_hook(2060.0, &steer(added));
+            let job = look_after(&mut h, &out, 2070.0);
+            let out = planner_reply(&mut h, format, 2100.0, &job, DOT_HANDOFF, "handoff dot\n");
+            let id = handoff_choice(&out);
+            let expected = format!("{ORCHESTRATION}\n{added}");
+            assert!(h.on_pick(2101.0, id, 0).iter().any(|o| matches!(o,
+                Out::Dot(crate::dot::Hook::Ask { words, rule: 5, named: false }) if words == &expected
+            )));
+        }
     }
 
     #[test]

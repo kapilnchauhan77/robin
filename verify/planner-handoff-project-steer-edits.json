@@ -1,0 +1,8 @@
+[
+  {
+    "file": "crates/robind/src/route.rs",
+    "find": "    decide_with_planner(goal, front_app, projects, Trust::User, true).1",
+    "replace": "    decide_with_planner(goal, front_app, &[], Trust::User, true).1",
+    "why": "Ignore known projects when a planner offers or executes a handoff"
+  }
+]

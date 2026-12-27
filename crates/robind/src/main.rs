@@ -3718,6 +3718,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     Ev::Projects(folders) => {
                         engine.set_project_names(folders.iter().filter(|(_, git)| *git).filter_map(|(p, _)| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect());
+                        b.hands.set_project_names(engine.project_names().clone());
                         b.folders = folders;
                     }
                     Ev::ExplainFound(found) => {

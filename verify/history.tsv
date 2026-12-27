@@ -922,3 +922,12 @@ ts	id	event	commit	hash	note	result
 2026-12-27T09:37:17Z	planner-handoff-locality	sync	132321a	c31aebdb8fe9591b	Reviewed the 32 focused Rust tests. Removing the local-choice guard failed the JSON and Lines regressions.	holds
 2026-12-27T09:37:19Z	planner-handoff-payload	sync	132321a	c31aebdb8fe9591b	Reviewed the 32 focused Rust tests. Removing the JSON unknown-fields check failed the payload rejection test.	holds
 2026-12-27T09:37:20Z	planner-handoff-click	sync	132321a	c31aebdb8fe9591b	Reviewed the 32 focused Rust tests. Marking the planner Dot offer as named failed both planner journey tests.	holds
+2026-12-27T09:46:11Z	planner-handoff-project-steer	add	ebd561a	10a5b86c25c87920	A known-project steer stays local, even if the project list arrives after the offer. JSON and Lines check current eligibility before dispatch. An expired click sends nothing, and Again preserves Do it here for the repeated task while a fresh eligible task can offer.	unchecked
+2026-12-27T09:50:49Z	planner-handoff-project-steer	run	ebd561a	10a5b86c25c87920	exit 0, 78.6 s	holds
+2026-12-27T10:07:26Z	planner-handoff-project-steer	mutate	ebd561a	10a5b86c25c87920	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/planner-handoff-project-steer.txt	killed 1 of 1
+2026-12-27T10:12:56Z	planner-handoff-locality	run	ebd561a	ee34b35371ba402b	exit 0, 65.4 s	holds
+2026-12-27T10:14:02Z	planner-handoff-payload	run	ebd561a	ee34b35371ba402b	exit 0, 6.9 s	holds
+2026-12-27T10:14:09Z	planner-handoff-click	run	ebd561a	ee34b35371ba402b	exit 0, 0.3 s	holds
+2026-12-27T10:14:14Z	planner-handoff-locality	sync	ebd561a	ee34b35371ba402b	Rerun after project-list wiring: passed. Red evidence unchanged from earlier mutation, not re-mutated.	holds
+2026-12-27T10:14:14Z	planner-handoff-payload	sync	ebd561a	ee34b35371ba402b	Rerun after project-list wiring: passed. Red evidence unchanged from earlier mutation, not re-mutated.	holds
+2026-12-27T10:14:15Z	planner-handoff-click	sync	ebd561a	ee34b35371ba402b	Rerun after project-list wiring: passed. Red evidence unchanged from earlier mutation, not re-mutated.	holds

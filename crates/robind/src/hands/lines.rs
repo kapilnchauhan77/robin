@@ -1055,7 +1055,7 @@ impl Hands {
                 None => Plan::Refuse("cannot_undo", Some("I can't undo that.")),
             },
             Cmd::Handoff { to } => {
-                if t.handoff_words(self.front_app.as_deref()).is_some() {
+                if t.handoff_words(self.front_app.as_deref(), &self.project_names).is_some() {
                     Plan::Handoff(*to)
                 } else {
                     Plan::Not("keep working on this task here")
@@ -1437,7 +1437,7 @@ impl Hands {
                 // Not for a missing detail (the user can say it) or a goal Robin read: only the user's own request may go on.
                 let t = self.task.as_mut().unwrap();
                 if missing.is_none() {
-                    self.gave_up = t.handoff_words(self.front_app.as_deref());
+                    self.gave_up = t.handoff_words(self.front_app.as_deref(), &self.project_names);
                 }
                 let text = match missing {
                     Some(m) => format!("I couldn\u{2019}t tell {}.", cut(m.trim_end_matches(['.', '?']), 60)),
@@ -2011,7 +2011,7 @@ impl Hands {
     // MARK: handoff
 
     pub(super) fn suggest_handoff(&mut self, now: f64, to: To, why: Option<String>, out: &mut Vec<Out>) {
-        let Some(words) = self.task.as_ref().and_then(|t| t.handoff_words(self.front_app.as_deref())) else {
+        let Some(words) = self.task.as_ref().and_then(|t| t.handoff_words(self.front_app.as_deref(), &self.project_names)) else {
             return self.bad_answer(now, "keep working on this task here", out);
         };
         let Some((planned, _)) = self.judged(now, Action::Handoff { to, why }, out) else { return };
@@ -2031,8 +2031,14 @@ impl Hands {
 
     /// The selected destination receives only the user's own task.
     pub(super) fn hand_over(&mut self, now: f64, to: To, why: Option<String>, out: &mut Vec<Out>) {
-        let Some(words) = self.task.as_ref().and_then(|t| t.handoff_words(self.front_app.as_deref())) else {
-            return self.bad_answer(now, "keep working on this task here", out);
+        let Some(t) = self.task.as_mut() else { return };
+        let Some(words) = t.handoff_words(self.front_app.as_deref(), &self.project_names) else {
+            // A project update can invalidate an offer while the card is open. Continue in the current planner format.
+            t.drop_batch();
+            let note = if t.ln.on { &mut t.ln.note } else { &mut t.note };
+            *note = Some("keep working on this task here".into());
+            presence(out, PresenceState::Acting, WORKING);
+            return self.look(now, out);
         };
         match to {
             To::Dot => {

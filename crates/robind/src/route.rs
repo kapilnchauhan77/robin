@@ -370,8 +370,8 @@ pub fn decide(goal: &str, front_app: &str, projects: &[String], trust: Trust) ->
 }
 
 /// Whether a planner may offer a handoff under rule 5. Earlier named routes, local work and automatic jobs take priority.
-pub(crate) fn planner_handoff(goal: &str, front_app: &str) -> bool {
-    decide_with_planner(goal, front_app, &[], Trust::User, true).1
+pub(crate) fn planner_handoff(goal: &str, front_app: &str, projects: &[String]) -> bool {
+    decide_with_planner(goal, front_app, projects, Trust::User, true).1
 }
 
 fn decide_with_planner(goal: &str, front_app: &str, projects: &[String], trust: Trust, planner: bool) -> (Routed, bool) {

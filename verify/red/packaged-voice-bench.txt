@@ -1,0 +1,9 @@
+# made by 100x verify mutate
+# command: rtk proxy bash verify/headless.sh bench
+# defect: evals/voice/bench.swift:163 edit: A packaged benchmark without --locale silently scores with a different installed model.
+# exit: 1
+# digest: 0a9746581a41d4ba
+FAIL  packaged-voice-bench. a planted defect made the check fail at evals/voice/bench.swift:163: edit: A packaged benchmark without --locale silently scores with a different installed model. (exit 1)
+Traceback (most recent call last):
+  File "<stdin>", line 11, in <module>
+AssertionError: benchmark emitted an unexpected report

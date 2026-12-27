@@ -1,0 +1,8 @@
+[
+  {
+    "file": "evals/voice/bench.swift",
+    "find": "        guard let folder, let locale = locale ?? (packaged ? \"en-US\" : nil) else {",
+    "replace": "        guard let folder, let locale = locale ?? (packaged ? \"de-DE\" : nil) else {",
+    "why": "A packaged benchmark without --locale silently scores with a different installed model."
+  }
+]

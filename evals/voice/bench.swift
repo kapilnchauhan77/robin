@@ -16,6 +16,7 @@ enum Bench {
     struct Refusal: Error { let text: String }
 
     static let usage = "usage: --transcribe-bench <clipdir> --locale <id, for example en-IN>"
+    private static let packagedUsage = "usage: Robin --transcribe-bench <folder> [--locale <id>] (default en-US)"
 
     // MARK: scoring
 
@@ -129,21 +130,62 @@ enum Bench {
 
     // MARK: run
 
-    /// `--transcribe-bench <clipdir> --locale <id>`. Returns the exit code and the text for stdout (0) or stderr (otherwise).
+    struct Request: Sendable {
+        let folder: String
+        let locale: String
+    }
+
+    // The script requires an explicit locale and accepts either order of the two options.
+    static func request(_ args: [String], packaged: Bool = false) throws(Refusal) -> Request {
+        let syntax = packaged ? packagedUsage : usage
+        if packaged, args.first != "--transcribe-bench" { throw Refusal(text: syntax) }
+        var folder: String?, locale: String?, i = 0
+        while i < args.count {
+            guard args[i] == "--transcribe-bench" || args[i] == "--locale" else {
+                throw Refusal(text: "unrecognised option\n" + syntax)
+            }
+            guard i + 1 < args.count else {
+                throw Refusal(text: "an option lacks its value\n" + syntax)
+            }
+            let value = args[i + 1]
+            if packaged, value.isEmpty || value.hasPrefix("-") {
+                throw Refusal(text: "an option lacks its value\n" + syntax)
+            }
+            if args[i] == "--locale" {
+                guard locale == nil else { throw Refusal(text: "--locale is given twice") }
+                locale = value
+            } else {
+                guard folder == nil else { throw Refusal(text: "--transcribe-bench is given twice") }
+                folder = value
+            }
+            i += 2
+        }
+        guard let folder, let locale = locale ?? (packaged ? "en-US" : nil) else {
+            throw Refusal(text: "both options are required\n" + syntax)
+        }
+        if packaged {
+            let normalized = locale.replacingOccurrences(of: "_", with: "-").lowercased()
+            guard locale.range(of: #"^[A-Za-z]{2,8}([-_][A-Za-z0-9]{1,8})*\z"#, options: .regularExpression) != nil,
+                  Locale(identifier: locale).identifier(.bcp47).lowercased() == normalized else {
+                throw Refusal(text: "invalid locale ID\n" + syntax)
+            }
+        }
+        return Request(folder: folder, locale: locale)
+    }
+
     static func run(_ args: [String], speech: Speech) async -> (code: Int32, text: String) {
         do {
-            var folder: String?, locale: String?, i = 0
-            while i < args.count {
-                guard i + 1 < args.count, args[i] == "--transcribe-bench" || args[i] == "--locale" else {
-                    throw Refusal(text: (args[i] == "--transcribe-bench" || args[i] == "--locale" ? "an option lacks its value" : "unrecognised option") + "\n" + usage)
-                }
-                if args[i] == "--locale" { guard locale == nil else { throw Refusal(text: "--locale is given twice") }; locale = args[i + 1] }
-                else { guard folder == nil else { throw Refusal(text: "--transcribe-bench is given twice") }; folder = args[i + 1] }
-                i += 2
-            }
-            guard let folder, let locale else { throw Refusal(text: "both options are required\n" + usage) }
-            let jobs = try jobs(in: URL(fileURLWithPath: folder, isDirectory: true))
-            let loc = Locale(identifier: locale), id = loc.identifier(.bcp47)
+            return await run(try request(args), speech: speech)
+        } catch {
+            return (2, error.text)
+        }
+    }
+
+    /// Returns the exit code and the text for stdout (0) or stderr (otherwise).
+    static func run(_ request: Request, speech: Speech) async -> (code: Int32, text: String) {
+        do {
+            let jobs = try jobs(in: URL(fileURLWithPath: request.folder, isDirectory: true))
+            let loc = Locale(identifier: request.locale), id = loc.identifier(.bcp47)
             guard await speech.installed().contains(id) else {
                 throw Refusal(text: "the speech model for this locale is not installed on this Mac, and nothing is downloaded. Install it yourself (System Settings, Keyboard, Dictation), then run again")
             }
@@ -167,5 +209,11 @@ enum Bench {
         } catch {
             return (1, "the bench failed")
         }
+    }
+
+    static func finish(_ result: (code: Int32, text: String)) -> Never {
+        let output = result.code == 0 ? FileHandle.standardOutput : FileHandle.standardError
+        output.write(Data((result.text + "\n").utf8))
+        exit(result.code)
     }
 }

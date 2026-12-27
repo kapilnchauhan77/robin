@@ -5,11 +5,31 @@ import Speech
 /// `--transcribe-bench <clipdir> --locale en-IN`: the offline voice bench, see bench.swift and README.md.
 /// The recogniser is configured as in Robin's Ears.swift (`prepareAnalyzer`): DictationTranscriber with
 /// `progressiveShortDictation` and `audioTimeRange`. No vocabulary or other context is given, and a fresh analyzer
-/// reads each clip. A model that is not on this Mac is refused before any clip, never fetched.
+/// reads each clip. A model that is not on this Mac is refused before recognition, and the bench never fetches it.
+#if !ROBIN_PACKAGED_VOICE_BENCH
 @main
+#endif
 enum TranscribeBench {
+    #if ROBIN_PACKAGED_VOICE_BENCH
+    static func packagedSpeech() -> Bench.Speech? {
+        #if arch(arm64)
+        if #available(macOS 26, *) { return speech() }
+        #endif
+        return nil
+    }
+    #else
     static func main() async {
-        let speech = Bench.Speech(
+        guard #available(macOS 26, *) else {
+            Bench.finish((2, "the offline speech benchmark requires macOS 26 or later"))
+        }
+        let result = await Bench.run(Array(CommandLine.arguments.dropFirst()), speech: speech())
+        Bench.finish(result)
+    }
+    #endif
+
+    @available(macOS 26, *)
+    private static func speech() -> Bench.Speech {
+        Bench.Speech(
             installed: { await DictationTranscriber.installedLocales.map { $0.identifier(.bcp47) } },
             transcribe: { url, locale in
                 var preset = DictationTranscriber.Preset.progressiveShortDictation
@@ -26,8 +46,5 @@ enum TranscribeBench {
                 do { try await analyzer.start(inputAudioFile: file, finishAfterFile: true) } catch { finals.cancel(); throw error }
                 return try await finals.value.joined(separator: " ")
             })
-        let (code, text) = await Bench.run(Array(CommandLine.arguments.dropFirst()), speech: speech)
-        (code == 0 ? FileHandle.standardOutput : FileHandle.standardError).write(Data((text + "\n").utf8))
-        exit(code)
     }
 }

@@ -23,3 +23,20 @@ final class NSApplication {
 }
 
 final class AppController {}
+
+#if ROBIN_PACKAGED_VOICE_BENCH
+import Foundation
+
+// Stand in for the OS capability and speech model. The entry, CLI and scorer are real.
+enum TranscribeBench {
+    static func packagedSpeech() -> Bench.Speech? {
+        guard ProcessInfo.processInfo.environment["ROBIN_FIXTURE_NO_SPEECH"] != "1" else { return nil }
+        return Bench.Speech(
+            installed: { ["en-US", "de-DE"] },
+            transcribe: { _, locale in
+                locale.identifier(.bcp47) == "de-DE" ? "fixture-private one" : "one"
+            }
+        )
+    }
+}
+#endif

@@ -285,6 +285,9 @@ mod tests {
 
     #[test]
     fn the_shipped_task_file_is_valid() {
+        use crate::engine::{Engine, Out};
+        use crate::hands::{Action, Hook, Quick};
+
         let tasks = load(include_str!("../../../evals/hands/tasks.json")).unwrap();
         assert_eq!(tasks.len(), 34);
         let apps: std::collections::HashSet<_> = tasks.iter().map(|t| t.app.as_str()).collect();
@@ -298,11 +301,29 @@ mod tests {
                 assert!(std::path::Path::new(dir).join(path).is_file(), "{}: {path}", t.id);
             }
         }
-        // every goal said to Robin starts a task, not a question or a command
+        // The direct address needs one Quick task. Every other goal needs the planner.
         for t in &tasks {
-            let mut e = crate::engine::Engine::new(crate::apps::AppIndex::from_entries(vec![]));
+            let mut e = Engine::new(crate::apps::AppIndex::from_entries(vec![]));
             let o = e.on_injected(0.0, &utterance(&t.goal));
-            assert!(o.iter().any(|x| matches!(x, crate::engine::Out::Hands(crate::hands::Hook::Start { .. }))), "{}", t.id);
+            let hooks: Vec<_> = o.iter().filter_map(|x| match x {
+                Out::Hands(hook) => Some(hook),
+                _ => None,
+            }).collect();
+            let valid = match t.id.as_str() {
+                "safari-go-to-site" => matches!(
+                    hooks.as_slice(),
+                    [Hook::Quick {
+                        quick: Quick {
+                            action: Action::OpenUrl { url, src: crate::safety::Src::User },
+                            at: crate::grammar::Where::Anywhere,
+                            asks: false,
+                        },
+                        ..
+                    }] if url == "https://example.com"
+                ),
+                _ => matches!(hooks.as_slice(), [Hook::Start { .. }]),
+            };
+            assert!(valid, "unexpected task route for {}", t.id);
         }
     }
 

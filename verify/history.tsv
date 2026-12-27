@@ -832,3 +832,9 @@ ts	id	event	commit	hash	note	result
 2026-12-27T03:30:27Z	risk-words-languages	sync	794af0e	447bed2c78c235fc	Reviewed the Dutch forwarding class, narrow Hindi dismissal, and the existing English and multilingual checks. The former Hindi misclassification still fails the check when planted.	holds
 2026-12-27T03:30:28Z	risk-words-static-index	sync	794af0e	d03c277c0e2c4825	Reviewed the dictionary changes. Every generated bucket still matches direct construction and the first Sidebar lookup still tokenizes only the label.	holds
 2026-12-27T03:30:28Z	risk-label-hindi-dismissal	sync	794af0e	948883e4a0408bb4	Reviewed the refusal and quit-check boundaries. The scoped test catches clipped-context misclassification and the restored quit override.	holds
+2026-12-27T03:40:52Z	eval-routes-scroll	add	051162f	4cb2a63b72fee3f2	Typed and spoken scroll down emit one immediate five-line downward scroll without an element or approval. The existing route expectations still apply to the other sampled phrases.	unchecked
+2026-12-27T03:40:53Z	eval-routes-shipped-goals	add	051162f	bda7a8d3aba6a832	Of the 34 shipped Hands goals, the Safari address emits one direct HTTPS open of example.com with user origin and every other injected goal emits a planner start.	unchecked
+2026-12-27T03:41:25Z	eval-routes-scroll	run	051162f	4cb2a63b72fee3f2	exit 0, 47.2 s	holds
+2026-12-27T03:42:13Z	eval-routes-shipped-goals	run	051162f	bda7a8d3aba6a832	exit 0, 7 s	holds
+2026-12-27T03:44:18Z	eval-routes-scroll	mutate	051162f	4cb2a63b72fee3f2	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/eval-routes-scroll.txt	killed 1 of 1
+2026-12-27T03:45:22Z	eval-routes-shipped-goals	mutate	051162f	bda7a8d3aba6a832	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/eval-routes-shipped-goals.txt	killed 1 of 1

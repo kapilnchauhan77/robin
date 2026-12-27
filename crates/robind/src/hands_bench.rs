@@ -1873,6 +1873,7 @@ mod tests {
         let run = run_quick_with(&c, 1, &hook, &mut |w| w.show("t")).unwrap();
         assert_eq!((run.commands, run.right, run.wrong, run.dropped, run.jobs), (1, 0, 0, 1, 0), "{run:?}");
         assert_eq!((run.end, run.why.as_deref()), (Some(("failed", false)), Some("quick_failed")));
+        assert_eq!(run.typed, None, "the changed window refused the key before dispatch");
     }
 
     #[test]
@@ -2257,9 +2258,9 @@ mod tests {
         // Nothing to do: the model says it is done. There is no dispatch, and no 0.
         let p = play("c1", 2, None, Box::new(|_, _| Act::Write(say(&["done\n"])))).await;
         assert_eq!((p.out.turns[0].commands, p.out.typed), (0, None));
-        // The start page switches Back off: the app refuses the command, which is dropped. A later turn that works is not the first.
-        let p = play("c1", 2, None, Box::new(|t, n| if n == 0 { Act::Write(vec![format!("click {}\n", id(t, "button", "Back"))]) } else { Act::Write(say(&["done\n"])) })).await;
-        assert_eq!((p.out.turns[0].dropped, p.out.typed), (1, None));
+        // The start page switches Back off: the app refuses the command, which is dropped. The key behind it must not supply a dispatch time.
+        let p = play("c1", 2, None, Box::new(|t, n| if n == 0 { Act::Write(vec![format!("click {}\nkey cmd+t\n", id(t, "button", "Back"))]) } else { Act::Write(say(&["done\n"])) })).await;
+        assert_eq!((p.out.turns[0].commands, p.out.turns[0].dropped, p.out.typed), (1, 1, None));
     }
 
     #[tokio::test(start_paused = true)]

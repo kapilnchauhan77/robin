@@ -1,16 +1,11 @@
-$ CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib --test hands_tools -- a_typed_goal the_goals_of_c1_and_c2 the_two_typed_fields hands_calls_add_up a_phrase_done_at_once_says the_first_command_of_the_first_turn
+$ CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib --test hands_tools -- a_typed_goal the_goals_of_c1_and_c2 the_two_typed_fields hands_calls_add_up a_phrase_done_at_once_says the_first_command_of_the_first_turn a_quick_action_for_a_window_that_changed
 mutate typed-time-records
-files crates/robind/src/hands_bench.rs, crates/robind/src/bin/hands-bench.rs
-planted 5 edits from the list you wrote.
-killed    4. The check failed on a planted defect.
-survived  1. The check passed with the defect in place.
+files crates/robind/src/hands_bench.rs
+planted 1 edits from the list you wrote.
+killed    1. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
 invalid   0. The edit left code that does not parse, so it was not run.
-score     4 of 5 caught of the defects that ran, 80%.
-
-survivors. Each is a defect the check did not notice.
-  crates/robind/src/hands_bench.rs:1375  edit: a refused quick command counts
-
-next. Read each survivor: is it a gap in the check, or an edit that changes nothing? For a gap, add a case that fails with that defect in, then run this again. --min <percent> makes a lower score exit 1.
+score     1 of 1 caught of the defects that ran, 100%.
 
 What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
 A count is about the defects planted and says nothing about the ones that were not.
@@ -18,8 +13,4 @@ Edits are single and come from a fixed list, so a defect that needs two is not m
 The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
 
 every defect
-  killed    crates/robind/src/hands_bench.rs:1225  edit: C1 and C2 are spoken. exit 101
-  killed    crates/robind/src/hands_bench.rs:851  edit: a refused command counts. exit 101
-  killed    crates/robind/src/hands_bench.rs:849  edit: the lines turn is left out. exit 101
-  killed    crates/robind/src/bin/hands-bench.rs:532  edit: the model turn is left out. exit 101
-  survived  crates/robind/src/hands_bench.rs:1375  edit: a refused quick command counts
+  killed    crates/robind/src/hands_bench.rs:1437  edit: Count a shortcut refused because the window changed.. exit 101

@@ -1,0 +1,20 @@
+[
+  {
+    "file": "crates/robind/src/engine.rs",
+    "find": "                    goal.or_else(|| typed_order.then(|| cmd.to_string()))",
+    "replace": "                    goal",
+    "why": "Drop the typed order when it needs the fallback goal."
+  },
+  {
+    "file": "crates/robind/src/engine.rs",
+    "find": "                        && g.split_whitespace().next() != Some(\"find\") && !(named && crate::look::beyond_screen(cmd));",
+    "replace": "                        && !(named && crate::look::beyond_screen(cmd));",
+    "why": "Treat a find task with a second order as a screen question."
+  },
+  {
+    "file": "crates/robind/src/engine.rs",
+    "find": "            let unnamed = if can_select && task.is_none() && !named && u.talking && !self.look_busy {\n                opens(cmd)",
+    "replace": "            let unnamed = if can_select && task.is_none() && !named && u.talking && !self.look_busy {\n                None",
+    "why": "Drop the known-name open request after an answer."
+  }
+]

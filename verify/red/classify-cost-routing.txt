@@ -1,0 +1,30 @@
+# made by 100x verify mutate
+# command: bash verify/classify-cost-check.sh all
+# defect: crates/robind/src/engine.rs:1334 edit: Drop the typed order when it needs the fallback goal.
+# exit: 101
+# digest: 73e96f73f99bd072
+FAIL  classify-cost-routing. a planted defect made the check fail at crates/robind/src/engine.rs:1334: edit: Drop the typed order when it needs the fallback goal. (exit 101)
+Predator hands classify33 2026-12-27T20:54:02Z logs/hands.pm1Bf4
+    Finished `test` profile [unoptimized] target(s) in 13.55s
+test engine::tests::classify_cost_tell_order_requires_typing_without_question_mark ... FAILED
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 1792 filtered out; finished in 0.01s
+error: test failed, to rerun pass `-p robind --lib`
+real	0m13.606s
+user	0m0.002s
+sys	0m0.003s
+    [Hook::Start { goal, trust: Trust::User, .. }] if goal ==
+    "Tell Casey the samples arrived")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    engine::tests::classify_cost_tell_order_requires_typing_without_question_mark
+
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 1792 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p robind --lib`
+
+real	0m13.606s
+user	0m0.002s
+sys	0m0.003s
+Remote hands exited 101

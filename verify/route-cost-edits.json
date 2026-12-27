@@ -1,0 +1,26 @@
+[
+  {
+    "file": "crates/robind/src/route.rs",
+    "find": "HERE_PHRASES.iter().copied().find(|p| find(w, p).is_some())",
+    "replace": "HERE_PHRASES.iter().copied().rfind(|p| find(w, p).is_some())",
+    "why": "Prefer the last matching phrase in the list."
+  },
+  {
+    "file": "crates/robind/src/route.rs",
+    "find": "HERE_PHRASES.iter().copied().find(|p| find(w, p).is_some())",
+    "replace": "HERE_PHRASES.iter().copied().find(|p| find(w, &p[..p.len() - 1]).is_some())",
+    "why": "Accept a local instruction even when its last word differs."
+  },
+  {
+    "file": "crates/robind/src/route.rs",
+    "find": "HERE_PHRASES.iter().copied().find(|p| find(w, p).is_some())",
+    "replace": "HERE_PHRASES.iter().copied().find(|p| {\n        let norms: Vec<&str> = toks.iter().map(|t| t.norm.as_str()).collect();\n        find(&norms, p).is_some()\n    })",
+    "why": "Accept local instructions from quoted words or message payloads."
+  },
+  {
+    "file": "crates/robind/src/route.rs",
+    "find": "if matches!(phrase[0], \"do\" | \"handle\" | \"keep\") {",
+    "replace": "if matches!(phrase[0], \"do\" | \"handle\" | \"keep\" | \"dont\") {",
+    "why": "Remove a negative delegation phrase from the planner's input."
+  }
+]

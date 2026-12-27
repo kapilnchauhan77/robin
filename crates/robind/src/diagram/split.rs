@@ -828,6 +828,16 @@ impl Splitter {
         parts
     }
 
+    /// The final kept its whole text and has one unambiguous engine number.
+    pub fn refining_part(&self, raw: &Transcript, parts: &[Part]) -> bool {
+        let ([part], Some(open)) = (parts, &self.open) else { return false };
+        raw.is_final && !raw.speaking && open.id == raw.utterance && open.done
+            && !open.window && !open.view.window && !open.speaking && open.ran.is_empty()
+            && open.view.ran != Some(open.number) && open.used.is_empty()
+            && !part.cut && !part.goes_on && part.t.is_final && part.t.utterance == open.number
+            && part.t.text == raw.text && part.t.t_heard == raw.t_heard
+    }
+
     fn hear(&mut self, now: f64, t: &Transcript, view: View, o: &mut Open) -> Vec<Part> {
         if o.done {
             // Said after its end: the engine drops it, as it always did.

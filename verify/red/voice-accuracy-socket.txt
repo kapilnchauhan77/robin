@@ -1,0 +1,30 @@
+# made by 100x verify mutate
+# command: PATH="$HOME/.cargo/bin:$PATH" CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 SLOTS=2 SLOT_WAIT=43200 slot rtk bypass cargo test --offline --locked -p robind --test smoke voice_accuracy_better_frame_reaches_only_the_matching_literal_write
+# defect: crates/robind/src/main.rs:3886 edit: Wire the refinement offer to the wrong settings choice.
+# exit: 101
+# digest: 0a65237b7dd079bb
+FAIL  voice-accuracy-socket. a planted defect made the check fail at crates/robind/src/main.rs:3886: edit: Wire the refinement offer to the wrong settings choice. (exit 101)
+Compiling robind v0.1.0 (<project>/crates/robind)
+    Finished `test` profile [unoptimized] target(s) in 1.46s
+     Running tests/smoke.rs (/private/tmp/robin-swift27.kLRvFHW3/rust-checks/debug/build/robind/0b8dad800a4f37fd/out/smoke-0b8dad800a4f37fd)
+
+running 1 test
+test voice_accuracy_better_frame_reaches_only_the_matching_literal_write ... FAILED
+
+failures:
+
+---- voice_accuracy_better_frame_reaches_only_the_matching_literal_write stdout ----
+
+thread 'voice_accuracy_better_frame_reaches_only_the_matching_literal_write' (155696061) panicked at crates/robind/tests/smoke.rs:338:9:
+assertion `left == right` failed
+  left: String("the colur looks good")
+ right: "the colour looks good"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    voice_accuracy_better_frame_reaches_only_the_matching_literal_write
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 60 filtered out; finished in 1.46s
+
+error: test failed, to rerun pass `-p robind --test smoke`

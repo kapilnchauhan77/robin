@@ -1,0 +1,61 @@
+# made by 100x verify mutate
+# command: PATH="$HOME/.cargo/bin:$PATH" CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 SLOTS=2 SLOT_WAIT=43200 slot rtk bypass cargo test --offline --locked -p robind --lib -- hands::refinement::tests::voice_accuracy
+# defect: crates/robind/src/hands/refinement.rs:43 edit: Accept a correction for another raw utterance on the same connection.
+# exit: 101
+# digest: bc422619dfaa290b
+FAIL  voice-accuracy-hands. a planted defect made the check fail at crates/robind/src/hands/refinement.rs:43: edit: Accept a correction for another raw utterance on the same connection. (exit 101)
+Compiling robind v0.1.0 (<project>/crates/robind)
+warning: field `raw` is never read
+ --> crates/robind/src/hands/refinement.rs:9:5
+  |
+7 | pub struct RefiningFinal {
+  |            ------------- field in this struct
+8 |     connection: u64,
+9 |     raw: i64,
+  |     ^^^
+  |
+  = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `robind` (lib test) generated 1 warning
+    Finished `test` profile [unoptimized] target(s) in 18.61s
+     Running unittests src/lib.rs (/private/tmp/robin-swift27.kLRvFHW3/rust-checks/debug/build/robind/e4b1148d0515b3a7/out/robind-e4b1148d0515b3a7)
+
+running 4 tests
+robind: speech language ready=true
+robind: speech language ready=true
+robind: speech language ready=true
+robind: speech language ready=true
+robind: speech language ready=true
+robind: speech language ready=true
+robind: speech language ready=true
+robind: speech language ready=true
+robind: speech language ready=true
+robind: speech language ready=true
+robind: speech language ready=true
+robind: speech language ready=true
+robind: speech language ready=true
+robind: speech language ready=true
+robind: speech language ready=true
+robind: speech language ready=true
+test hands::refinement::tests::voice_accuracy_keeps_names_and_requires_the_same_literal ... ok
+test hands::refinement::tests::voice_accuracy_refusals_and_invalidation ... FAILED
+robind: speech language ready=true
+test hands::refinement::tests::voice_accuracy_set_order_and_approval ... ok
+robind: speech language ready=true
+test hands::refinement::tests::voice_accuracy_dispatch_and_deadline ... ok
+
+failures:
+
+---- hands::refinement::tests::voice_accuracy_refusals_and_invalidation stdout ----
+
+thread 'hands::refinement::tests::voice_accuracy_refusals_and_invalidation' (155685382) panicked at crates/robind/src/hands/refinement/tests.rs:156:13:
+assertion failed: better(&mut hands, 1300.0, client, BETTER, raw, locale, heard).is_empty()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hands::refinement::tests::voice_accuracy_refusals_and_invalidation
+
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 1749 filtered out; finished in 0.02s
+
+error: test failed, to rerun pass `-p robind --lib`

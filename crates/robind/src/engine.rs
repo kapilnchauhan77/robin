@@ -846,6 +846,14 @@ impl Engine {
         eprintln!("robind: speech language ready={}", !tongues::base(lang).is_empty());
     }
 
+    pub fn refining_locale(&self, locale: &str) -> bool {
+        self.voice.refining_locale(locale)
+    }
+
+    pub fn refinement_names(&self) -> impl Iterator<Item = &str> + Clone {
+        self.known_names.iter().chain(&self.history_names).map(String::as_str)
+    }
+
     /// A connection began: its recogniser is unknown until it says (W6).
     pub fn on_hello(&mut self) {
         self.voice.reset();

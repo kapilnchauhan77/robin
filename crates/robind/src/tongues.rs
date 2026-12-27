@@ -520,6 +520,19 @@ impl Voice {
         self.epoch += 1;
     }
 
+    /// The second pass must match the full English locale on both recognisers.
+    pub fn refining_locale(&self, locale: &str) -> bool {
+        let Some((active, wanted)) = &self.speech else { return false };
+        let Some(region) = locale.strip_prefix("en-") else { return false };
+        let region_tag = region.len() == 2 && region.bytes().all(|b| b.is_ascii_uppercase())
+            || region.len() == 3 && region.bytes().all(|b| b.is_ascii_digit());
+        region_tag && locale == self.active_sent && active == wanted && match &self.selected {
+            Selected::English | Selected::System => true,
+            Selected::EnglishLocale(selected) => locale == *selected,
+            Selected::Code(_) => false,
+        }
+    }
+
     pub fn stamp(&self) -> Stamp {
         Stamp { epoch: self.epoch, speech: self.speech.clone(), selected: self.selected.clone() }
     }

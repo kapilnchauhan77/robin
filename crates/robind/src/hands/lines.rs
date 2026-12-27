@@ -1296,6 +1296,7 @@ impl Hands {
                 // I11: a partial turn cannot authorize later actions. Keep the one already sent
                 // until we know its result. Never accept a completion from a failed turn.
                 run.stream = Stream::Failed(e);
+                t.refinement = None;
                 run.done = None;
                 run.wait_until = None;
                 run.front_until = None;
@@ -1340,6 +1341,7 @@ impl Hands {
     /// Judges and runs the lines that wait, one at a time, while nothing is in flight.
     pub(super) fn drive(&mut self, now: f64, out: &mut Vec<Out>) {
         loop {
+            if self.lines_refinement_waiting() { return; }
             let Some(t) = self.task.as_mut() else { return };
             let Some(run) = t.run.as_mut() else { return };
             if !matches!(t.phase, Phase::Run) {
@@ -1503,7 +1505,7 @@ impl Hands {
                 self.ask(now, question, answers, out);
                 Flow::Stop
             }
-            Plan::Act(action, extra) => self.run_action(now, n, action, extra, out),
+            Plan::Act(action, extra) => self.run_action(now, n, cmd, action, extra, out),
         }
     }
 
@@ -1514,7 +1516,7 @@ impl Hands {
         }
     }
 
-    fn run_action(&mut self, now: f64, n: u16, action: Action, extra: Extra, out: &mut Vec<Out>) -> Flow {
+    fn run_action(&mut self, now: f64, n: u16, cmd: Cmd, action: Action, extra: Extra, out: &mut Vec<Out>) -> Flow {
         // I22: a key or text waits until the app that was opened is in front, at most 1.5 s. Else the batch ends.
         if extra.keyboard {
             let front_now = self.front_app.clone();
@@ -1612,6 +1614,16 @@ impl Hands {
         let confirm_text = if acting { self.task.as_mut().unwrap().ln.confirm.take() } else { None };
         if confirm_text.is_some() && why.is_none() {
             why = Some(Why::Consequential);
+        }
+        if why.is_none() {
+            if self.wait_for_refinement(now, &planned.action) {
+                let t = self.task.as_mut().unwrap();
+                t.ln.lines -= 1;
+                t.run.as_mut().unwrap().queue.push_front(Entry::Cmd(n, cmd));
+                self.hold_lines_refinement();
+                return Flow::Stop;
+            }
+            planned = self.correct_literal(planned);
         }
         // The wire of a click that is not a plain one.
         if let Some((button, count, mods)) = &extra.click {
@@ -2327,6 +2339,7 @@ fn content(t: &Task, sc: &Screen, me: &Me, tools: &[ToolInfo], cfg: &Config, fre
             b += &format!("What the steps so far named, typed and got back, by number:\n{steps}");
         }
     }
+    t.add_dictated_edit(&mut b);
     text += &t.block.wrap("screen", &b);
     // Robin's own notes about an app stand outside the screen block: they are not the screen's words.
     for (_, n) in notes {

@@ -58,6 +58,22 @@ pub struct Transcript {
 }
 
 #[derive(Deserialize, Debug, Clone, PartialEq)]
+pub struct TranscriptFrame {
+    #[serde(flatten)]
+    pub transcript: Transcript,
+    /// A malformed optional signal must not discard the original transcript.
+    pub refining: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+pub struct TranscriptBetter {
+    pub utterance: i64,
+    pub text: String,
+    pub lang: String,
+    pub t_heard: f64,
+}
+
+#[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Incoming {
     Hello {
@@ -66,7 +82,8 @@ pub enum Incoming {
         #[serde(default)]
         pid: i64,
     },
-    Transcript(Transcript),
+    Transcript(TranscriptFrame),
+    TranscriptBetter(TranscriptBetter),
     HeldTranscript(Transcript),
     /// Which language the recogniser listens in and which one is wanted (docs/PROTOCOL.md, "Voice language"). Sent when
     /// the recogniser is ready and on each connection. `lang` empty: no recogniser runs. Unequal values forbid a spoken yes.
@@ -794,7 +811,7 @@ mod tests {
         )
         .unwrap();
         match m {
-            Incoming::Transcript(t) => {
+            Incoming::Transcript(TranscriptFrame { transcript: t, .. }) => {
                 assert_eq!(t.utterance, 3);
                 assert!(t.is_final);
                 assert_eq!(t.t_speech_end, None);
@@ -838,9 +855,9 @@ mod tests {
         let m: Incoming = serde_json::from_str(r#"{"type":"spoke","id":"l1.s3","ok":true}"#).unwrap();
         assert_eq!(m, Incoming::Spoke { id: "l1.s3".into(), ok: true });
         let m: Incoming = serde_json::from_str(r#"{"type":"transcript","utterance":4,"text":"Robin, quiet","final":true,"speaking":true}"#).unwrap();
-        assert!(matches!(m, Incoming::Transcript(t) if t.speaking));
+        assert!(matches!(m, Incoming::Transcript(TranscriptFrame { transcript: t, .. }) if t.speaking));
         let m: Incoming = serde_json::from_str(r#"{"type":"transcript","utterance":4,"text":"hi","final":true}"#).unwrap();
-        assert!(matches!(m, Incoming::Transcript(t) if !t.speaking), "speaking defaults to false");
+        assert!(matches!(m, Incoming::Transcript(TranscriptFrame { transcript: t, .. }) if !t.speaking), "speaking defaults to false");
     }
 
     #[test]
@@ -1010,7 +1027,7 @@ mod tests {
         assert_eq!(read("provider_models"), Incoming::ProviderModels { id: 5, provider: "ollama".into() });
         assert_eq!(read("dot_drafted"), Incoming::DotDrafted { reference: "d7".into(), ok: false, code: Some("typing".into()) });
         assert_eq!(read("speech"), Incoming::Speech { lang: "de-DE".into(), wanted: "de-DE".into() });
-        let Incoming::Transcript(t) = read("transcript_in") else { panic!() };
+        let Incoming::Transcript(TranscriptFrame { transcript: t, .. }) = read("transcript_in") else { panic!() };
         assert_eq!((t.utterance, t.text.as_str(), t.is_final, t.lang.as_deref()), (5, "Robin, ja", true, Some("de-DE")));
         assert_eq!(read("dot_test"), Incoming::DotTest);
         assert!(sent.is_empty(), "not read: {:?}", sent.keys());

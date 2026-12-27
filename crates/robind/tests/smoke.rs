@@ -281,6 +281,77 @@ fn typed_words_are_answered_and_every_new_message_is_taken() {
 }
 
 #[test]
+fn voice_accuracy_better_frame_reaches_only_the_matching_literal_write() {
+    use serde_json::json;
+    let home = tempfile::Builder::new().prefix("va").tempdir().unwrap();
+    let dir = home.path();
+    let sock = dir.join("r.sock");
+    let audit = dir.join("audit");
+    let log = dir.join("daemon.log");
+    let child = Command::new(env!("CARGO_BIN_EXE_robind"))
+        .arg("--socket").arg(&sock).arg("--audit").arg(&audit)
+        .env_clear()
+        .env("PATH", "/opt/homebrew/bin:/usr/bin:/bin")
+        .env("HOME", dir)
+        .env("CFFIXED_USER_HOME", dir)
+        .env("ROBIN_SETTINGS", dir.join("settings.json"))
+        .env("ROBIN_EVAL", "1")
+        .env("ROBIN_BRAIN", "claude")
+        .env("ROBIN_CLAUDE", Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_claude.py"))
+        .env("ROBIN_CODEX", dir.join("no-codex"))
+        .env("ROBIN_SECURITY", dir.join("no-keychain"))
+        .env("ROBIN_LOOK_SPARES", "0")
+        .env("ROBIN_HANDS_FORMAT", "json")
+        .env("FAKE_TASK", "the colur looks good")
+        .stderr(std::fs::File::create(&log).unwrap())
+        .spawn().unwrap();
+    let daemon = Daemon { child, dir: home.keep() };
+    let mut stream = connect(&sock);
+    let state = next(&mut stream, "settings_state", 2500).expect("connect state");
+    assert_eq!(state["settings"]["voice_accuracy"]["value"], "apple");
+    send(&mut stream, json!({"type":"hello","version":"test"}));
+    send(&mut stream, json!({"type":"speech","lang":"en-IN","wanted":"en-IN"}));
+
+    for (utterance, setting, expect) in [(47, "apple", "the colur looks good"), (53, "best", "the colour looks good")] {
+        std::fs::write(daemon.dir.join("settings.json"), json!({"voice_accuracy":setting}).to_string()).unwrap();
+        send(&mut stream, json!({"type":"settings_reload","id":utterance}));
+        let state = next(&mut stream, "settings_state", 2500).expect("settings reload");
+        assert_eq!(state["reply_to"], utterance);
+        assert_eq!(state["settings"]["voice_accuracy"]["value"], setting);
+
+        let mut first = transcript(utterance, "Robin, write to Dana that the colur looks good", true, Some(now_ms() - 100.0));
+        first["refining"] = json!("en-IN");
+        send(&mut stream, first.clone());
+        // A candidate may arrive before the first model response. Neither an old raw ID nor an engine ID may match.
+        send(&mut stream, json!({"type":"transcript_better","utterance":utterance - 1,
+            "text":"Robin, stop","lang":"en-IN","t_heard":first["t_heard"]}));
+        send(&mut stream, json!({"type":"transcript_better","utterance":utterance,
+            "text":"Robin, write to Dana that the colour looks good","lang":"en-IN","t_heard":first["t_heard"]}));
+        let capture = next(&mut stream, "capture_screen", 2500).expect("the first final starts the task");
+        send(&mut stream, json!({"type":"screen","id":capture["id"],"task":capture["task"],
+            "image_b64":"QUJDRA==","media_type":"image/jpeg","width":100,"height":100,"scale":1,
+            "display":{"x":0,"y":0,"w":100,"h":100},"front_app":"Notes","window_title":"Untitled",
+            "snapshot":"s1","t_captured":now_ms(),
+            "elements":[{"id":"e1","role":"AXTextArea","label":"Body","frame":{"x":0,"y":0,"w":90,"h":90},"focused":true}]}));
+        let act = next(&mut stream, "act", 5000).expect("one act sent to the fake app");
+        assert_eq!(act["action"]["kind"], "type");
+        assert_eq!(act["action"]["text"], expect);
+        send(&mut stream, json!({"type":"task","do":"stop"}));
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            let left = until.checked_duration_since(Instant::now()).expect("task stopped");
+            let frame = recv(&mut stream, left).expect("stopped state");
+            assert_ne!(frame["type"], "act");
+            if frame["type"] == "task_state" && frame["phase"] == "stopped" { break; }
+        }
+    }
+    for path in [audit, log] {
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(!text.contains("colur") && !text.contains("colour") && !text.contains("Dana"), "private words reached a record");
+    }
+}
+
+#[test]
 fn explicit_english_reload_reaches_daemon_approvals() {
     use serde_json::json;
 

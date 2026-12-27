@@ -1,0 +1,8 @@
+[
+  {
+    "file": "crates/robind/src/engine.rs",
+    "find": "action: HandsAction::Scroll { dir, amount: 5, el: None },",
+    "replace": "action: HandsAction::Scroll { dir, amount: 25, el: None },",
+    "why": "The route check must distinguish a five-line scroll from a page scroll."
+  }
+]

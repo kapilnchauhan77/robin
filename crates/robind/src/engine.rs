@@ -5953,9 +5953,11 @@ mod tests {
 
     #[test]
     fn a_hundred_typed_phrases_go_where_the_router_says() {
+        use crate::hands::{Action as HandsAction, Hook, Quick};
+
         // A request to read or translate the visible page is a Look question, not a new planner task.
         #[derive(Debug, PartialEq)]
-        enum W { Dot, Codex, Task, Question, Nothing }
+        enum W { Dot, Codex, Task, ScrollDown, UnexpectedQuick, Question, Nothing }
         let cases = [
             ("every monday send my files to sam", W::Dot), ("send my files to sam every monday", W::Dot), ("every morning email sam the numbers", W::Dot),
             ("each friday clean up my downloads", W::Dot), ("tomorrow at 7 pm email the team the agenda", W::Dot), ("tonight back up my laptop", W::Dot),
@@ -5971,7 +5973,7 @@ mod tests {
             ("text dana that i am running late", W::Task), ("tell sam i will be in every tuesday", W::Task), ("tell sam that every tuesday is fine", W::Task),
             ("let sam know i am out tomorrow at 3", W::Task), ("write a note every monday", W::Task), ("add milk to my list", W::Task), ("put a reminder every day at nine", W::Task),
             ("remind me tomorrow at 3 to call dana", W::Task), ("set an alarm for tomorrow at 7", W::Task), ("schedule a call with priya every friday", W::Task),
-            ("book a meeting tomorrow at noon", W::Task), ("create an event every month", W::Task), ("click save", W::Task), ("scroll down", W::Task),
+            ("book a meeting tomorrow at noon", W::Task), ("create an event every month", W::Task), ("click save", W::Task), ("scroll down", W::ScrollDown),
             ("every monday click the refresh button", W::Task), ("copy this to the clipboard", W::Task), ("paste it every morning", W::Task), ("send this to dana", W::Task),
             ("do it here every monday send my files to sam", W::Task), ("back up my photos every night do it here", W::Task), ("every monday send my files to sam dont ask my dot", W::Task),
             ("fix the failing tests", W::Task), ("fix the build in zorblax", W::Task), ("fix the typo in this paragraph", W::Task), ("summarize this page", W::Question),
@@ -5995,14 +5997,27 @@ mod tests {
             let mut e = eng();
             e.set_project_names(vec!["robin".into(), "alfredx".into(), "freefall".into()]);
             let o = e.on_typed(0.0, text, &[]);
-            let destination = |o: &[Out]| {
+            let destination = |o: &[Out], check_question: bool| {
+                let hooks = hands_hooks(o);
                 if !dots(o).is_empty() { W::Dot }
                 else if !codex(o).is_empty() { W::Codex }
+                else if matches!(
+                    hooks.as_slice(),
+                    [Hook::Quick {
+                        quick: Quick {
+                            action: HandsAction::Scroll { dir, amount: 5, el: None },
+                            at: grammar::Where::Anywhere,
+                            asks: false,
+                        },
+                        ..
+                    }] if dir == "down"
+                ) { W::ScrollDown }
+                else if hooks.iter().any(|h| matches!(h, Hook::Quick { .. })) { W::UnexpectedQuick }
                 else if goal(o).is_some() { W::Task }
-                else if o.iter().any(|x| matches!(x, Out::Look(crate::look::Hook::Ask { question: Some(_), is_final: true, .. }))) { W::Question }
+                else if check_question && o.iter().any(|x| matches!(x, Out::Look(crate::look::Hook::Ask { question: Some(_), is_final: true, .. }))) { W::Question }
                 else { W::Nothing }
             };
-            let got = destination(&o);
+            let got = destination(&o, true);
             if got != *want {
                 wrong.push(format!("{text}: {got:?}, wanted {want:?}"));
             }
@@ -6010,8 +6025,7 @@ mod tests {
             let mut e = eng();
             e.set_project_names(vec!["robin".into(), "alfredx".into(), "freefall".into()]);
             let o = said(&mut e, 1000.0, 1, &format!("Robin, {text}"));
-            let voice = if *want == W::Question { destination(&o) }
-                else if !dots(&o).is_empty() { W::Dot } else if !codex(&o).is_empty() { W::Codex } else if goal(&o).is_some() { W::Task } else { W::Nothing };
+            let voice = destination(&o, *want == W::Question);
             // Said, a few phrases are no task: the grammar's own ("click save" reads as no verb Robin knows by voice).
             if voice != *want && !(*want == W::Task && voice == W::Nothing) {
                 wrong.push(format!("by voice {text}: {voice:?}, wanted {want:?}"));

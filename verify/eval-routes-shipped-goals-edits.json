@@ -1,0 +1,8 @@
+[
+  {
+    "file": "crates/robind/src/hands_eval.rs",
+    "find": "}] if url == \"https://example.com\"",
+    "replace": "}] if url == \"https://example.org\"",
+    "why": "The shipped address task must open the exact URL."
+  }
+]

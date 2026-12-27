@@ -1,0 +1,8 @@
+[
+  {
+    "file": "crates/robind/src/hands.rs",
+    "find": "        if settle.is_some() {\n            return self.look_after(now, settle, out);\n        }\n",
+    "replace": "        drop(settle);\n",
+    "why": "Restore the fixed wait even after a successful identifiable action."
+  }
+]

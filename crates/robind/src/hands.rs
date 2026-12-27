@@ -1269,11 +1269,11 @@ struct Opening {
 
 #[derive(Debug)]
 enum Phase {
-    Look { cap: String, front_window: bool },
+    Look { cap: String, front_window: bool, json_settle: bool },
     Plan,
     /// Lines mode: the model writes its lines of a batch and they run one by one. See `lines.rs`.
     Run,
-    Act { act: String, step: u32, kind: &'static str, sent: f64, wait: f64 },
+    Act { act: String, step: u32, kind: &'static str, sent: f64, wait: f64, json_settle: Option<crate::ipc::Settle> },
     Settle { opening: Option<Opening> },
     /// `touched`: when the user first clicked or typed in an app since the card showed.
     Approve { choice: String, planned: Box<Planned>, since: f64, touched: Option<f64> },
@@ -1530,6 +1530,35 @@ impl Task {
         let all = self.screen.as_ref().map_or(&[][..], |s| &s.elements[..]);
         all.iter().any(|e| e.role == "AXButton" && safety::press_class(&target(e), "") == Some("delete") && self.target(e).refusal)
     }
+    fn wait_for_screen(&mut self, now: f64) {
+        self.phase = Phase::Settle { opening: None };
+        self.deadline = now + STEP_WAIT_MS;
+    }
+
+    /// Build the wait from the screen and field ids used to judge this action.
+    fn json_settle_after(&self, planned: &Planned) -> Option<crate::ipc::Settle> {
+        let sc = self.screen.as_ref()?;
+        if self.ln.on || self.quick.is_some() || planned.delivers || sc.task.as_deref() != Some(self.id.as_str())
+            || sc.snapshot.as_deref().is_none_or(str::is_empty)
+        {
+            return None;
+        }
+        let hash = sc.hash.as_ref().filter(|hash| !hash.is_empty())?;
+        let front = sc.front_app.as_deref().filter(|app| !app.trim().is_empty() && *app != "Robin")?;
+        let (stable, own) = match &planned.action {
+            Action::Press { .. } | Action::Click { .. } => {
+                let target = planned.wire["el"].as_str().or_else(|| planned.wire["under"].as_str());
+                (is_browser(front) || target.and_then(|id| self.element(id)).is_some_and(|e| e.role == "AXLink"), None)
+            }
+            Action::Key { keys } => (matches!(keys.rsplit('+').next().map(str::trim), Some("return" | "enter")), None),
+            Action::Type { .. } => (false, self.focused().map(|e| e.id.clone())),
+            Action::SetValue { el, .. } => (false, Some(el.clone())),
+            Action::Focus { .. } | Action::Scroll { .. } => (false, None),
+            _ => return None,
+        };
+        Some(lines::settle_after(Some(hash.clone()), stable, own))
+    }
+
     /// What has the keyboard. In lines mode the last `after` of the batch says so: an element of the old list may have
     /// lost it, and an unknown focus is `None` (I19).
     fn focused(&self) -> Option<&Element> {
@@ -2427,6 +2456,10 @@ impl Hands {
     }
 
     fn look(&mut self, now: f64, out: &mut Vec<Out>) {
+        self.look_after(now, None, out);
+    }
+
+    fn look_after(&mut self, now: f64, json_settle: Option<crate::ipc::Settle>, out: &mut Vec<Out>) {
         let rules_allow = self.rules_allow_front_window();
         let Some(t) = self.task.as_mut() else { return };
         t.caps += 1;
@@ -2434,15 +2467,19 @@ impl Hands {
         let cap = format!("{}.c{}", t.id, t.caps);
         let front_window = rules_allow && t.allows_front_window();
         // A phrase done at once doesn't need a picture. Exact Cmd-T can also omit the element list.
-        let look = if t.quick.is_some() {
+        let mut look = if t.quick.is_some() {
             crate::ipc::TaskLook {
                 task: Some(t.id.clone()), picture: Some(crate::ipc::Picture::No), front_window: front_window.then_some(true), ..Default::default()
             }
         } else {
             lines::task_look(t, &self.cfg)
         };
+        let settling = json_settle.is_some();
+        if settling {
+            look.settle = json_settle;
+        }
         send(out, Outgoing::CaptureScreen { id: cap.clone(), ax: true, look });
-        t.phase = Phase::Look { cap, front_window };
+        t.phase = Phase::Look { cap, front_window, json_settle: settling };
         t.deadline = now + SCREEN_WAIT_MS;
     }
 
@@ -2670,20 +2707,25 @@ impl Hands {
         (t.bad, t.repeats) = (0, 0);
         t.drop_batch();
         self.jobs.retain(|j| j.id != t.id);
-        match &t.phase {
-            Phase::Act { act, kind, .. } => {
+        match &mut t.phase {
+            Phase::Act { act, kind, json_settle, .. } => {
+                *json_settle = None;
                 if *kind != "tool" {
                     send(out, Outgoing::ActCancel { id: act.clone() });
                 }
+                return;
+            }
+            Phase::Look { json_settle: true, .. } => {
+                t.wait_for_screen(now);
                 return;
             }
             // The look on its way is from now.
             Phase::Look { .. } | Phase::Settle { .. } => return,
             Phase::Approve { choice, since, .. } | Phase::Ask { choice, since, .. } => {
                 send(out, Outgoing::DismissChoice { id: choice.clone() });
-                t.budget_end += now - since;
+                t.budget_end += now - *since;
             }
-            Phase::Paused { since, .. } => t.budget_end += now - since,
+            Phase::Paused { since, .. } => t.budget_end += now - *since,
             Phase::Plan | Phase::Run => {}
         }
         t.label = WORKING.into();
@@ -2923,6 +2965,31 @@ impl Hands {
             self.on_reading(now, sc, &mut out);
             return out;
         }
+        let t = self.task.as_mut().unwrap();
+        if matches!(t.phase, Phase::Look { json_settle: true, .. }) {
+            if now >= t.deadline.min(t.budget_end) {
+                return self.tick(now);
+            }
+            // The client may have ignored the settle fields. Ask for a new look after the old delay.
+            // A changed status is not evidence that the action accomplished its goal.
+            let changed = sc.settled == Some(look::Settled::Changed);
+            let past_fixed_wait = now >= t.deadline - SCREEN_WAIT_MS + STEP_WAIT_MS;
+            let fresh = sc.task.as_deref() == Some(t.id.as_str()) && sc.settled.is_some()
+                && (changed || past_fixed_wait)
+                && sc.hash.as_deref().is_some_and(|hash| !hash.is_empty())
+                && sc.snapshot.as_deref().is_some_and(|snapshot| !snapshot.is_empty()
+                    && snapshot != crate::ipc::FRONT_WINDOW_SNAPSHOT)
+                && sc.front_app.as_deref().is_some_and(|app| !app.trim().is_empty())
+                && t.screen.as_ref().is_some_and(|before| before.snapshot != sc.snapshot
+                    && (!changed || before.hash != sc.hash))
+                && (!t.front_moved || self.front_app.as_deref() == sc.front_app.as_deref());
+            if !fresh {
+                t.wait_for_screen(now);
+                return out;
+            }
+        } else if !t.ln.on && t.quick.is_none() && sc.task.as_deref().is_some_and(|task| task != t.id) {
+            return out;
+        }
         // A phrase done at once asked for no picture.
         let quick = self.task.as_ref().is_some_and(|t| t.quick.is_some());
         let ok_img = quick || sc.image_b64.as_deref().is_some_and(|b| !b.is_empty()) && sc.width >= 1.0 && sc.height >= 1.0;
@@ -3000,8 +3067,8 @@ impl Hands {
                 t.repeats = 0;
             }
             let mut latest = sc.clone();
-            if never || quick {
-                // A late reply may include an image this task cannot use.
+            if never || quick || !t.ln.on && !self.cfg.images {
+                // A late or legacy reply may include an image this task cannot use.
                 latest.image_b64 = None;
             }
             t.screen = Some(latest);
@@ -3258,6 +3325,11 @@ impl Hands {
                 let (mut gx, mut gy) = if sc.image_b64.is_none() {
                     let Some(e) = el else { return Checked::Bad("a click without a picture needs an element".into()) };
                     center(e.frame)
+                } else if !t.ln.on && sc.crop.is_some() && el.is_none() {
+                    let Some(point) = pointer_point(sc, d, *x, *y) else {
+                        return Checked::Bad("use a point inside the current screenshot".into());
+                    };
+                    point
                 } else {
                     to_global(*x, *y, sc.width, sc.height, d)
                 };
@@ -3665,6 +3737,7 @@ impl Hands {
             Action::OpenPath { asked: false, .. } if t.run.is_some() => Some((act.clone(), p.clone())),
             _ => None,
         };
+        let json_settle = t.json_settle_after(&p);
         let deadline = match p.action {
             Action::Tool { server, name, args } => {
                 out.push(Out::Tool { id: act.clone(), server, name, args });
@@ -3673,19 +3746,18 @@ impl Hands {
             a => {
                 let snapshot = t.screen.as_ref().and_then(|s| s.snapshot.as_ref())
                     .filter(|s| s.as_str() != crate::ipc::FRONT_WINDOW_SNAPSHOT).cloned();
-                // An instant action has no model run. Bind it to the window from its own fresh look so the app
-                // checks the destination and keeps the wheel over that window. Older replies lack a process id.
+                // Bind quick keys and scrolls, and clicks on a task screen, to the window they were judged on.
+                // Older replies lack a process id.
                 let mut expect = if t.run.is_some() {
                     Some(Box::new(lines::expect_for(t, &p.wire, &p.label)))
                 } else if matches!(a, Action::Move { .. } | Action::Drag { .. }) {
                     let sc = t.screen.as_ref().unwrap();
                     Some(Box::new(crate::ipc::Expect { pid: sc.pid, window: sc.window, ..Default::default() }))
-                } else if t.quick.is_some() && matches!(a, Action::Key { .. } | Action::Scroll { .. }) {
-                    t.screen.as_ref().filter(|s| s.pid.is_some()).map(|s| Box::new(crate::ipc::Expect {
-                        pid: s.pid, window: s.window, ..Default::default()
-                    }))
                 } else {
-                    None
+                    t.screen.as_ref().filter(|s| s.pid.is_some() && (
+                        t.quick.is_some() && matches!(a, Action::Key { .. } | Action::Scroll { .. })
+                        || matches!(a, Action::Click { .. }) && s.task.as_deref() == Some(t.id.as_str())
+                    )).map(|s| Box::new(crate::ipc::Expect { pid: s.pid, window: s.window, ..Default::default() }))
                 };
                 // Native drag checks the source identity. The approval card describes both endpoints.
                 let pointer_source = match a {
@@ -3710,7 +3782,7 @@ impl Hands {
                 if matches!(a, Action::Skill { name, .. } if name.starts_with("mail.")) { MAIL_WAIT_MS } else { ACT_WAIT_MS }
             }
         };
-        t.phase = Phase::Act { act, step, kind, sent: now, wait };
+        t.phase = Phase::Act { act, step, kind, sent: now, wait, json_settle };
         t.deadline = now + deadline;
     }
 
@@ -3723,13 +3795,14 @@ impl Hands {
     pub fn on_act_done(&mut self, now: f64, id: &str, ok: bool, error: Option<&str>, data: Option<&Value>, after: Option<&crate::ipc::After>) -> Vec<Out> {
         let mut out = vec![];
         let Some(t) = self.task.as_mut() else { return out };
-        let Phase::Act { act, step, kind, sent, wait } = &t.phase else { return out };
+        let Phase::Act { act, step, kind, sent, wait, json_settle } = &mut t.phase else { return out };
         if act != id {
             return out;
         }
-        if t.ln.reopen.is_some() && now >= t.deadline {
+        if (t.ln.reopen.is_some() || json_settle.is_some()) && now >= t.deadline {
             return self.tick(now);
         }
+        let settle = json_settle.take().filter(|_| ok && error.is_none() && data.is_none_or(Value::is_null) && !t.front_moved);
         let (step, kind, sent, wait) = (*step, *kind, *sent, *wait);
         let harmless = t.steps.last().is_some_and(|s| s.harmless);
         let unknown = !ok && !harmless && error.is_some_and(|e| unknown_outcome(e) || kind == "tool" && unknown_tool_outcome(e));
@@ -3786,12 +3859,12 @@ impl Hands {
             }
             return out;
         }
-        self.after_act(now, wait, ok && kind == "open_app", &mut out);
+        self.after_act(now, wait, ok && kind == "open_app", settle, &mut out);
         out
     }
 
     /// `opened`: the action opened an app, so its window is read until it is ready.
-    fn after_act(&mut self, now: f64, wait: f64, opened: bool, out: &mut Vec<Out>) {
+    fn after_act(&mut self, now: f64, wait: f64, opened: bool, settle: Option<crate::ipc::Settle>, out: &mut Vec<Out>) {
         let t = self.task.as_mut().unwrap();
         t.record_dropped_action();
         if let Some((kind, at, away)) = t.pause_after_act.take() {
@@ -3805,6 +3878,9 @@ impl Hands {
         }
         if t.run.is_some() {
             return self.after_line(now, out);
+        }
+        if settle.is_some() {
+            return self.look_after(now, settle, out);
         }
         let app = t.steps.last().map(|s| s.label.clone()).filter(|_| opened);
         let app = app.filter(|a| !is_browser(a));
@@ -3946,10 +4022,11 @@ impl Hands {
             }
         }
         match &t.phase {
+            Phase::Look { json_settle: true, .. } => t.wait_for_screen(now),
             Phase::Look { .. } => self.end(now, "failed", "screen_timeout", Some((look::ERR_CAPTURE, true)), &mut out),
             Phase::Plan => self.on_answer(now, Err("no answer in time".into()), &mut out),
             Phase::Run => self.on_run_deadline(now, &mut out),
-            Phase::Act { act, step, kind, sent, wait } => {
+            Phase::Act { act, step, kind, sent, wait, .. } => {
                 let (step, kind, sent, wait) = (*step, *kind, *sent, *wait);
                 // The step counts as over, so the app must not do it later (a permission prompt still open).
                 if kind != "tool" {
@@ -3967,7 +4044,7 @@ impl Hands {
                     st.unknown = unknown; // it may still happen: never repeat it blindly
                     st.error = Some("no answer from the app".into());
                 }
-                self.after_act(now, wait, false, &mut out);
+                self.after_act(now, wait, false, None, &mut out);
             }
             Phase::Settle { .. } => self.look(now, &mut out),
             Phase::Approve { .. } => self.end(now, "stopped", "approval_timeout", Some((NO_ANSWER, false)), &mut out),
@@ -4218,6 +4295,187 @@ mod tests {
         assert_eq!((r["ms"]["total"].as_f64(), r["ms"]["first_action"].as_f64()), (Some(1500.0), Some(500.0)));
         assert!(!r.to_string().contains("hello"));
         assert_eq!(h.mode(), Mode::Idle);
+    }
+
+    fn json_settle_start(h: &mut Hands, elements: Vec<Element>) -> (Job, Screen) {
+        let out = h.on_hook(1000.0, &Hook::Start { utt: 1, goal: "type hello".into(), speech_end: None, trust: Trust::User });
+        let capture = tab_focus_capture(&out);
+        let id = capture["id"].as_str().unwrap();
+        let mut sc = Screen { task: Some(id.split_once('.').unwrap().0.into()), hash: Some("a1".into()), ..screen(id, elements) };
+        if capture["picture"] == "no" {
+            sc.image_b64 = None;
+            (sc.width, sc.height) = (0.0, 0.0);
+        }
+        h.on_screen(1050.0, &sc);
+        (h.take_jobs().pop().unwrap(), sc)
+    }
+
+    #[test]
+    fn json_settle_plans_early_only_after_its_fresh_task_reply() {
+        let mut h = hands();
+        let (job, before) = json_settle_start(&mut h, std_els());
+        let out = h.on_model_done(1100.0, &job.id, job.attempt, Ok(TYPE_USER.into()));
+        let (id, _) = act(&out).unwrap();
+        let out = h.on_act_result(1200.0, &id, true, None, None);
+        let capture = tab_focus_capture(&out);
+        assert_eq!(capture["task"], job.id);
+        assert_eq!(capture["settle"], json!({"base":"a1","stable":false,"own":"e3","max_ms":1000}));
+        assert!(act(&out).is_none() && h.take_jobs().is_empty());
+
+        let fresh = Screen {
+            id: capture["id"].as_str().unwrap().into(), snapshot: Some("s2".into()), hash: Some("a2".into()),
+            settled: Some(crate::look::Settled::Changed), elements: vec![el("e5", "AXButton", "Next", 200.0, 10.0)],
+            ..before.clone()
+        };
+        h.on_screen(1250.0, &Screen { id: before.id, ..fresh.clone() });
+        assert!(h.take_jobs().is_empty());
+        h.on_screen(1300.0, &fresh);
+        let next = h.take_jobs().pop().expect("a fresh reply can plan before the old fixed wait");
+        assert!(next.content[1]["text"].as_str().unwrap().contains("e5 AXButton"));
+        assert!(h.tick(1200.0 + STEP_WAIT_MS).is_empty());
+        h.on_screen(1501.0, &fresh);
+        assert!(h.take_jobs().is_empty());
+    }
+
+    #[test]
+    fn json_settle_uses_a_delayed_new_capture_when_the_reply_cannot_be_verified() {
+        for case in ["legacy", "wrong_task", "old_snapshot", "old_hash", "early_unchanged", "timeout"] {
+            let mut h = hands();
+            let (job, before) = json_settle_start(&mut h, std_els());
+            let out = h.on_model_done(1100.0, &job.id, job.attempt, Ok(TYPE_USER.into()));
+            let (id, _) = act(&out).unwrap();
+            let out = h.on_act_result(1200.0, &id, true, None, None);
+            let mut reply = Screen {
+                id: cap(&out), snapshot: Some("s2".into()), hash: Some("a2".into()),
+                settled: Some(look::Settled::Changed), ..before.clone()
+            };
+            let now = if case == "timeout" { 1200.0 + SCREEN_WAIT_MS } else { 1250.0 };
+            match case {
+                "legacy" => { reply.task = None; reply.settled = None; }
+                "wrong_task" => reply.task = Some("h9".into()),
+                "old_snapshot" => reply.snapshot.clone_from(&before.snapshot),
+                "old_hash" => reply.hash.clone_from(&before.hash),
+                "early_unchanged" => reply.settled = Some(look::Settled::Unchanged),
+                "timeout" => {}
+                _ => unreachable!(),
+            }
+            let out = h.on_screen(now, &reply);
+            assert!(sends(&out).is_empty() && h.take_jobs().is_empty(), "{case}");
+            assert!(h.tick(now + STEP_WAIT_MS - 1.0).is_empty(), "{case}");
+            let capture = tab_focus_capture(&h.tick(now + STEP_WAIT_MS));
+            assert!(capture["settle"].is_null(), "{case}");
+            assert_ne!(capture["id"], reply.id, "{case}");
+            h.on_screen(now + STEP_WAIT_MS + 10.0, &reply);
+            assert!(h.take_jobs().is_empty(), "{case}");
+            let fresh = Screen {
+                id: capture["id"].as_str().unwrap().into(), snapshot: Some("s3".into()), ..before
+            };
+            h.on_screen(now + STEP_WAIT_MS + 20.0, &fresh);
+            assert_eq!(h.take_jobs().len(), 1, "{case}");
+        }
+    }
+
+    #[test]
+    fn json_settle_discards_an_interrupted_look_and_resumes_with_a_new_one() {
+        let mut h = hands();
+        let (job, before) = json_settle_start(&mut h, std_els());
+        let out = h.on_model_done(1100.0, &job.id, job.attempt, Ok(TYPE_USER.into()));
+        let (id, _) = act(&out).unwrap();
+        let old = cap(&h.on_act_result(1200.0, &id, true, None, None));
+        h.on_user_input(1250.0, "click", None);
+        assert_eq!(h.mode(), Mode::Paused);
+        let capture = tab_focus_capture(&h.on_hook(1500.0, &Hook::Resume));
+        assert!(capture["settle"].is_null());
+        let mut fresh = Screen {
+            id: old, snapshot: Some("s2".into()), hash: Some("a2".into()), settled: Some(look::Settled::Changed),
+            ..before
+        };
+        assert!(h.on_screen(1550.0, &fresh).is_empty() && h.take_jobs().is_empty());
+        fresh.id = capture["id"].as_str().unwrap().into();
+        fresh.settled = None;
+        h.on_screen(1600.0, &fresh);
+        assert_eq!(h.take_jobs().len(), 1);
+    }
+
+    #[test]
+    fn json_settle_return_requests_stable_text_only_look() {
+        let mut h = hands();
+        h.set_sees_images(false);
+        h.set_picture_width(1024);
+        let (job, before) = json_settle_start(&mut h, vec![el("e1", "AXList", "Results", 200.0, 10.0)]);
+        let out = h.on_model_done(1100.0, &job.id, job.attempt, Ok(r#"{"action":{"kind":"key","keys":"return"}}"#.into()));
+        // Return without a known focus is consequential.
+        let choice = choice_id(&out).expect("Return needs approval with an unknown focus");
+        let out = h.on_choice(1150.0, &choice, true, None);
+        let (id, _) = act(&out).unwrap();
+        let capture = tab_focus_capture(&h.on_act_result(1200.0, &id, true, None, None));
+        assert_eq!((capture["picture"].as_str(), capture["width"].as_u64()), (Some("no"), Some(1024)));
+        assert_eq!(capture["settle"], json!({"base":"a1","stable":true,"own":null,"max_ms":1500}));
+        let sc = Screen {
+            id: capture["id"].as_str().unwrap().into(), snapshot: Some("s2".into()), settled: Some(look::Settled::Unchanged),
+            image_b64: Some("QUJD".into()), width: 1024.0, height: 640.0, ..before
+        };
+        h.on_screen(2700.0, &sc);
+        let next = h.take_jobs().pop().unwrap();
+        assert!(next.content.as_array().unwrap().iter().all(|part| part["type"] == "text"));
+    }
+
+    #[test]
+    fn json_settle_failed_or_unanswered_actions_keep_the_fixed_wait() {
+        for mode in ["failed", "timeout"] {
+            let mut h = hands();
+            let (job, _) = json_settle_start(&mut h, std_els());
+            let out = h.on_model_done(1100.0, &job.id, job.attempt, Ok(TYPE_USER.into()));
+            let (id, _) = act(&out).unwrap();
+            let (now, out) = if mode == "failed" {
+                (1200.0, h.on_act_result(1200.0, &id, false, Some("interrupted"), None))
+            } else {
+                let now = 1100.0 + ACT_WAIT_MS;
+                (now, h.on_act_result(now, &id, true, None, None))
+            };
+            assert!(!sends(&out).iter().any(|m| matches!(m, Outgoing::CaptureScreen { .. })));
+            assert!(h.tick(now + STEP_WAIT_MS - 1.0).is_empty());
+            let capture = tab_focus_capture(&h.tick(now + STEP_WAIT_MS));
+            assert!(capture["settle"].is_null());
+            assert!(h.take_jobs().is_empty());
+        }
+    }
+
+    #[test]
+    fn json_settle_cropped_click_uses_fresh_coordinates_and_snapshot() {
+        for (x, element, dispatch) in [(200, None, true), (1280, None, false), (200, Some("e3"), false)] {
+            let mut h = hands();
+            let (job, before) = json_settle_start(&mut h, std_els());
+            let out = h.on_model_done(1100.0, &job.id, job.attempt, Ok(TYPE_USER.into()));
+            let (id, _) = act(&out).unwrap();
+            let follow = h.on_act_result(1200.0, &id, true, None, None);
+            let fresh = Screen {
+                id: cap(&follow), snapshot: Some("s2".into()), hash: Some("a2".into()),
+                crop: Some(Rect { x: 200.0, y: 100.0, w: 320.0, h: 200.0 }), pid: Some(41), window: Some(209),
+                settled: Some(look::Settled::Changed), elements: vec![el("e5", "AXLink", "Next", 245.0, 105.0)],
+                ..before
+            };
+            h.on_screen(1250.0, &fresh);
+            let job = h.take_jobs().pop().unwrap();
+            let answer = json!({"action":{"kind":"click","x":x,"y":40,"el":element}});
+            let out = h.on_model_done(1300.0, &job.id, job.attempt, Ok(answer.to_string()));
+            if dispatch {
+                let wire = sends(&out).into_iter().find_map(|msg| match msg {
+                    Outgoing::Act { .. } => Some(serde_json::to_value(msg).unwrap()),
+                    _ => None,
+                }).expect("the click hits the fresh listed control");
+                assert_eq!((wire["action"]["x"].as_f64(), wire["action"]["y"].as_f64()), (Some(250.0), Some(110.0)));
+                assert_eq!(wire["action"]["under"], "e5");
+                assert_eq!(wire["snapshot"], "s2");
+                assert_eq!(wire["expect"]["window"], 209);
+                let result = h.on_act_result(1350.0, wire["id"].as_str().unwrap(), true, None, None);
+                let capture = tab_focus_capture(&result);
+                assert_eq!(capture["settle"], json!({"base":"a2","stable":true,"own":null,"max_ms":1500}));
+            } else {
+                assert!(act(&out).is_none() && choice_id(&out).is_none());
+                assert_eq!(h.take_jobs().len(), 1);
+            }
+        }
     }
 
     #[test]

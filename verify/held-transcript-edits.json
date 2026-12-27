@@ -1,0 +1,8 @@
+[
+  {
+    "file": "crates/robind/src/engine.rs",
+    "find": "wake_follow: held || self.wake_follow_until.is_some_and(|t| now <= t),",
+    "replace": "wake_follow: self.wake_follow_until.is_some_and(|t| now <= t),",
+    "why": "A held final without a separate listen frame loses attention."
+  }
+]

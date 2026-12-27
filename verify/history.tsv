@@ -588,3 +588,7 @@ ts	id	event	commit	hash	note	result
 2026-12-26T22:11:08Z	bench-instant-engine	run	d5fd429	18f1c50ad2530560	exit 0, 0.5 s	holds
 2026-12-26T22:11:22Z	sequence-order	sync	d5fd429	cc66380454d40af8	In the combined build, continue on the informational screen, risky actions and the reply up to Send all passed. The added path checks do not change the purchase guard.	holds
 2026-12-26T22:11:23Z	bench-instant-engine	sync	d5fd429	18f1c50ad2530560	The updated tests expect immediate paging and exercise refused actions on a changed window. They passed in the combined adapter. The previous mutation report still records two unchecked defensive output labels.	holds
+2026-12-27T00:49:52Z	json-gestures	add	660e65c	859b8a9f57ef49dc	A one-action JSON reply keeps the click button, count and modifiers and the exact scroll lines it names through the check and the OK card. A right click that names no element asks first. A gesture field the reply cannot carry, or that conflicts, is refused and the planner is asked again, never run as a plain click, press, key or default scroll.	unchecked
+2026-12-27T00:49:53Z	json-gestures	run	660e65c	859b8a9f57ef49dc	exit 0, 40.5 s	holds
+2026-12-27T01:13:54Z	json-gestures	mutate	660e65c	859b8a9f57ef49dc	killed 10, survived 0, invalid 0. 10 planted. Report in verify/mutation/json-gestures.txt	killed 10 of 10
+2026-12-27T01:14:14Z	waived-crates-robind-src-hands-json-gestures-rs	waive	660e65c		Test-only module: it is the check of the json-gestures row and holds no product logic.	waived

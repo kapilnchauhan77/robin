@@ -757,7 +757,7 @@ fn area_of(w: &str) -> Option<Area> {
     }
 }
 
-fn modifier(w: &str) -> Option<&'static str> {
+pub(crate) fn modifier(w: &str) -> Option<&'static str> {
     Some(match w.to_lowercase().as_str() {
         "cmd" | "command" | "meta" => "cmd",
         "shift" => "shift",

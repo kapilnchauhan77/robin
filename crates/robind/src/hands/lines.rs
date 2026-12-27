@@ -1494,17 +1494,9 @@ impl Hands {
         }
         // The wire of a click that is not a plain one.
         if let Some((button, count, mods)) = &extra.click {
-            let mut wire = json!({"kind": "click", "button": button, "count": count, "mods": mods});
-            for k in ["el", "x", "y", "under"] {
-                if !planned.wire[k].is_null() {
-                    wire[k] = planned.wire[k].clone();
-                }
-            }
-            // A right click opens a menu of the app: it needs a name to be judged by, and a bare point asks.
-            if *button == "right" && (planned.label.trim().is_empty() || planned.wire["el"].is_null()) && why.is_none() {
+            if planned.gesture_click(button, *count, mods) && why.is_none() {
                 why = Some(Why::Consequential);
             }
-            planned.wire = wire;
         }
         if let Some((x, y)) = extra.scroll_at {
             let sc = self.task.as_ref().unwrap().screen.as_ref().unwrap();
@@ -1513,7 +1505,7 @@ impl Hands {
             planned.wire["y"] = json!(gy);
         }
         if matches!(planned.action, Action::Scroll { .. }) {
-            planned.wire["lines"] = planned.wire["amount"].clone();
+            planned.gesture_lines();
         }
         let t = self.task.as_mut().unwrap();
         t.bad = 0;

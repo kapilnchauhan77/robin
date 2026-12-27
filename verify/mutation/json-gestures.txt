@@ -1,0 +1,25 @@
+$ CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- hands::json_gestures hands::lines::
+mutate json-gestures
+files crates/robind/src/hands.rs
+planted 10 edits from the list you wrote.
+killed    10. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     10 of 10 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    crates/robind/src/hands.rs:600  edit: a double or triple click with the right button is accepted. exit 101
+  killed    crates/robind/src/hands.rs:591  edit: a count of 4 is accepted. exit 101
+  killed    crates/robind/src/hands.rs:3114  edit: a right click that names no element no longer asks. exit 101
+  killed    crates/robind/src/hands.rs:3121  edit: a double click on the place of a single click counts as a loop. exit 101
+  killed    crates/robind/src/hands.rs:3117  edit: an exact scroll goes out in steps of three. exit 101
+  killed    crates/robind/src/hands.rs:636  edit: a gesture on another action is dropped. exit 101
+  killed    crates/robind/src/hands.rs:2474  edit: an approved exact scroll loses its lines. exit 101
+  killed    crates/robind/src/hands.rs:843  edit: a right click never asks. exit 101
+  killed    crates/robind/src/hands.rs:609  edit: a plain click on an element alone is accepted. exit 101
+  killed    crates/robind/src/hands.rs:622  edit: amount and lines together give a default scroll. exit 101

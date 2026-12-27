@@ -1,0 +1,26 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- hands::json_gestures hands::lines::
+# defect: crates/robind/src/hands.rs:600 edit: a double or triple click with the right button is accepted
+# exit: 101
+# digest: c90b4ef4030c45bf
+FAIL  json-gestures. a planted defect made the check fail at crates/robind/src/hands.rs:600: edit: a double or triple click with the right button is accepted (exit 101)
+running 91 tests
+. 1/91
+hands::json_gestures::a_click_variant_that_is_not_understood_is_never_a_plain_click --- FAILED
+....................................................................................... 89/91
+..
+failures:
+
+---- hands::json_gestures::a_click_variant_that_is_not_understood_is_never_a_plain_click stdout ----
+
+thread 'hands::json_gestures::a_click_variant_that_is_not_understood_is_never_a_plain_click' (143464402) panicked at crates/robind/src/hands/json_gestures.rs:81:5:
+parsed: {"action":{"kind":"click","x":260,"y":40,"el":"e2","button":"right","count":2}}
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hands::json_gestures::a_click_variant_that_is_not_understood_is_never_a_plain_click
+
+test result: FAILED. 90 passed; 1 failed; 0 ignored; 0 measured; 1523 filtered out; finished in 0.22s
+
+error: test failed, to rerun pass `-p robind --lib`

@@ -1,0 +1,30 @@
+# made by 100x verify mutate
+# command: bash verify/lookup-cost-check.sh all
+# defect: crates/robind/src/apps.rs:271 edit: Let a partial word in Asterix turn the unique Aster prefix into an ambiguity.
+# exit: 101
+# digest: 921c319c56bc1cd0
+FAIL  lookup-cost-resolution. a planted defect made the check fail at crates/robind/src/apps.rs:271: edit: Let a partial word in Asterix turn the unique Aster prefix into an ambiguity. (exit 101)
+Predator hands lookup33 2026-12-27T20:52:35Z logs/hands.sSOfHP
+    Finished `test` profile [unoptimized] target(s) in 10.66s
+test apps::tests::lookup_cost_loose_keeps_word_boundaries_and_prefix_priority ... FAILED
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 1792 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p robind --lib`
+real	0m10.720s
+user	0m0.001s
+sys	0m0.003s
+  left: None
+ right: Some("Aster Studio")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    apps::tests::lookup_cost_loose_keeps_word_boundaries_and_prefix_priority
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 1792 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p robind --lib`
+
+real	0m10.720s
+user	0m0.001s
+sys	0m0.003s
+Remote hands exited 101

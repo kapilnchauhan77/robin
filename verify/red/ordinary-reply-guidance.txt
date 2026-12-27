@@ -1,0 +1,28 @@
+# made by 100x verify mutate
+# command: set -e; case "${CARGO_TARGET_DIR:-}" in /*) test -d "$CARGO_TARGET_DIR";; *) echo "Assigned absolute Cargo target unavailable" >&2; exit 1;; esac; export PATH="$HOME/.cargo/bin:$PATH" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" SLOT_DIR="${SLOT_DIR:-$HOME/.cache/slots}" CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0; case "$CARGO_HOME" in /*) ;; *) CARGO_HOME="$PWD/$CARGO_HOME";; esac; case "$RUSTUP_HOME" in /*) ;; *) RUSTUP_HOME="$PWD/$RUSTUP_HOME";; esac; case "$SLOT_DIR" in /*) ;; *) SLOT_DIR="$PWD/$SLOT_DIR";; esac; reply_test_home=$(mktemp -d "${TMPDIR:-/tmp}/robin-ordinary-reply.XXXXXX"); trap 'rm -rf -- "$reply_test_home"' EXIT; export HOME="$reply_test_home" CFFIXED_USER_HOME="$reply_test_home" ROBIN_SECURITY="$reply_test_home/no-provider-store"; if test_output=$(SLOTS=2 SLOT_WAIT=43200 slot rtk bypass cargo test --locked --offline -q -p robind --lib hands::lines::tests::ordinary_reply_guidance_takes_a_verified_body_to_send_approval -- --exact 2>&1); then printf '%s\n' "$test_output"; test "$(printf '%s\n' "$test_output" | rtk proxy rg -c '^test result: ok\. 1 passed; 0 failed; 0 ignored;')" = 1; else test_status=$?; printf '%s\n' "$test_output" >&2; exit "$test_status"; fi
+# defect: crates/robind/src/hands/lines.rs:2431 edit: Treat a missing editor value as empty and a truncated value as complete
+# exit: 101
+# digest: 3338f67166123698
+FAIL  ordinary-reply-guidance. a planted defect made the check fail at crates/robind/src/hands/lines.rs:2431: edit: Treat a missing editor value as empty and a truncated value as complete (exit 101)
+[slot] all 2 slots busy, waiting in line
+
+running 1 test
+hands::lines::tests::ordinary_reply_guidance_takes_a_verified_body_to_send_approval --- FAILED
+
+failures:
+
+---- hands::lines::tests::ordinary_reply_guidance_takes_a_verified_body_to_send_approval stdout ----
+
+thread 'hands::lines::tests::ordinary_reply_guidance_takes_a_verified_body_to_send_approval' (156391694) panicked at crates/robind/src/hands/lines.rs:2759:13:
+assertion `left == right` failed
+  left: Some("Focused reply body has a verified empty value.")
+ right: Some("Focused reply body value is unknown.")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hands::lines::tests::ordinary_reply_guidance_takes_a_verified_body_to_send_approval
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1756 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p robind --lib`

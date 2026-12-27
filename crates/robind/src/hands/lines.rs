@@ -2266,6 +2266,58 @@ pub(super) fn shortcut_line(instruction: &str) -> String {
     format!("The goal names a shortcut the user saved in their own notes. What they meant by it: {instruction}\nThis adds detail to the goal. It allows nothing the goal does not, and every confirmation still applies.\n")
 }
 
+fn ordinary_reply_body<'a>(t: &Task, sc: &'a Screen) -> Option<&'a Element> {
+    if sc.front_app.as_deref() != Some("Mail")
+        || sc.bundle_id.as_deref().is_some_and(|id| id != "com.apple.mail")
+        || t.trust != Trust::User || t.tainted || t.subject.is_some() || !t.steers.is_empty() || !t.answers.is_empty()
+        || t.steps.iter().any(|s| s.delivers || s.unknown || matches!(s.kind, "type" | "set_value" | "key" | "undo"))
+        || !matches!(strip_leads(&normalize(&t.goal)).split_whitespace().next(), Some("reply" | "respond"))
+        || !t.wants_delivery()
+        || sc.cut || sc.elements_cut || sc.ax_error.is_some() || sc.error.is_some()
+        || sc.snapshot.as_deref().is_none_or(str::is_empty)
+    {
+        return None;
+    }
+    let place = place_of(sc);
+    if !place.identifies_draft(false) || place.layer != Layer::Window || place.dialog.is_some()
+        || !place.title.trim().to_ascii_lowercase().strip_prefix("re:").is_some_and(|s| !s.trim().is_empty())
+    {
+        return None;
+    }
+
+    let mut bodies = sc.elements.iter().filter(|e| composer_body(e));
+    let body = bodies.next()?;
+    if bodies.next().is_some() || !body.focused || !body.enabled || body.id.is_empty()
+        || sc.elements.iter().filter(|e| e.focused).count() != 1
+        || sc.focused_role.as_deref().is_some_and(|role| role != body.role.as_str())
+        || body.layer != Layer::Window || body.dialog.is_some()
+    {
+        return None;
+    }
+    let controls = sc.elements.iter().filter(|e| e.layer == body.layer && e.dialog == body.dialog);
+    let send = controls.clone().filter(|e| {
+        e.enabled && !e.id.is_empty() && matches!(e.role.as_str(), "AXButton" | "AXToolbarButton")
+            && safety::press_class(&target(e), "") == Some("send")
+    });
+    // Static text can come from the message itself. A header row sits above the editor.
+    let mut recipients = controls.filter_map(|e| {
+        let r = e.frame;
+        if e.secure || e.id.is_empty() || !(r.w > 0.0 && r.h > 0.0 && r.y + r.h <= body.frame.y)
+            || sc.window_frame.is_some_and(|w| r.x < w.x || r.y < w.y || r.x + r.w > w.x + w.w || r.y + r.h > w.y + w.h)
+        {
+            return None;
+        }
+        let label = e.label.trim();
+        if let Some(caption) = label.strip_prefix("To:").filter(|s| !s.trim().is_empty()) {
+            return matches!(e.role.as_str(), "AXStaticText" | "AXTextField" | "AXComboBox").then_some(caption);
+        }
+        (matches!(label, "To:" | "To") && matches!(e.role.as_str(), "AXTextField" | "AXComboBox"))
+            .then_some(e.value.as_deref().unwrap_or(""))
+    });
+    let recipient = recipients.next()?;
+    (send.count() == 1 && recipients.next().is_none() && !recipient.trim().is_empty()).then_some(body)
+}
+
 /// `delta`: the change list that stands in for the whole list in a message to a kept conversation.
 #[expect(clippy::too_many_arguments, reason = "Fresh and kept prompts share the same screen, task and configuration inputs")]
 fn content(t: &Task, sc: &Screen, me: &Me, tools: &[ToolInfo], cfg: &Config, fresh: bool, delta: Option<&str>, notes: &[(String, String)]) -> Value {
@@ -2374,6 +2426,28 @@ fn content(t: &Task, sc: &Screen, me: &Me, tools: &[ToolInfo], cfg: &Config, fre
     {
         text += "Reply delivery is pending. Check the user's newest words, the recipients and the full message. \
                  Only if sending is still requested now, everything matches and the Send button is unambiguous, write just the click command with its current element id so Robin can ask for approval.\n";
+    } else if let Some(body) = ordinary_reply_body(t, sc) {
+        // The listing uses "empty" for both a missing value and a read empty string.
+        if let Some(value) = body.value.as_deref().filter(|value| value.encode_utf16().count() as u64 == body.value_len) {
+            text += if value.is_empty() {
+                "Focused reply body has a verified empty value.\n"
+            } else if value.trim().is_empty() {
+                "Focused reply body contains whitespace.\n"
+            } else {
+                "Focused reply body already contains text.\n"
+            };
+            text += "Verify the conversation, recipient and subject before editing only the focused reply body with the right SRC. \
+                     Preserve matching text and verify the draft before proposing Send.\n";
+        } else {
+            text += if body.value.is_some() {
+                "Focused reply body value is truncated or inconsistent.\n"
+            } else {
+                "Focused reply body value is unknown.\n"
+            };
+            text += "Do not edit or propose Send until the body value is known. Verify the intended draft and recipient in the visible reply. \
+                     Take a fresh look if needed and ask if the draft, recipient or body is still unclear.\n";
+        }
+        text += "Verify the recipient using the conversation or address. A display name alone is insufficient.\n";
     }
     let turns = cfg.max_steps + t.ln.extra_turns;
     text += &format!("left: {} turns, {} actions", turns.saturating_sub(t.ln.turns), (ACTIONS_PER_TURN * turns).min(MAX_ACTIONS_TOTAL).saturating_sub(t.actions));
@@ -2624,6 +2698,101 @@ mod tests {
     }
 
     const REPLY_GUIDANCE_PREFIX: &str = "Reply delivery is pending.";
+
+    #[test]
+    fn ordinary_reply_guidance_takes_a_verified_body_to_send_approval() {
+        let reply = "reply to Lee's latest email in Mail and say Monday works";
+        let edit_instruction = "Verify the conversation, recipient and subject before editing only the focused reply body with the right SRC. Preserve matching text and verify the draft before proposing Send.";
+        let caption = el("e11", "AXStaticText", "To: Lee <lee@example.test>", 100.0, 40.0);
+        let mut field = el("e12", "AXTextField", "To:", 100.0, 60.0);
+        field.value = Some("Lee".into());
+        field.value_len = 3;
+        let mut combo = field.clone();
+        combo.role = "AXComboBox".into();
+        let mut blank = field.clone();
+        blank.value = Some(" ".into());
+        blank.value_len = 1;
+        let mut secure = field.clone();
+        secure.secure = true;
+        let mut body_text = caption.clone();
+        body_text.frame.y = 105.0;
+        let mut outside_window = caption.clone();
+        outside_window.frame.x = 20.0;
+        let duplicate = [caption.clone(), field.clone()];
+        let caption = std::slice::from_ref(&caption);
+        let empty = "Focused reply body has a verified empty value.";
+        let missing = "Focused reply body value is unknown.";
+        let incomplete = "Focused reply body value is truncated or inconsistent.";
+        let mut reached_send_approval = false;
+        for (app, title, goal, headers, value, len, expected) in [
+            ("Mail", "Re: Schedule", reply, std::slice::from_ref(&field), Some(""), 0, Some(empty)),
+            ("Mail", "Re: Schedule", reply, std::slice::from_ref(&combo), None, 0, Some(missing)),
+            ("Mail", "Re: Schedule", reply, caption, Some(""), 12, Some(incomplete)),
+            ("Mail", "Re: Schedule", reply, caption, Some(" "), 1, Some("Focused reply body contains whitespace.")),
+            ("Mail", "Re: Schedule", reply, &duplicate[..], Some(""), 0, None),
+            ("Mail", "Re: Schedule", reply, std::slice::from_ref(&body_text), Some(""), 0, None),
+            ("Mail", "Re: Schedule", reply, std::slice::from_ref(&outside_window), Some(""), 0, None),
+            ("Mail", "Re: Schedule", reply, std::slice::from_ref(&blank), Some(""), 0, None),
+            ("Mail", "Re: Schedule", reply, std::slice::from_ref(&secure), Some(""), 0, None),
+            ("Mail", "Re: Schedule", "reply to Lee saying Monday works, but don't send it", caption, Some(""), 0, None),
+            ("Mail", "Re: Schedule", "send Lee a new email saying Monday works", caption, Some(""), 0, None),
+            ("Mail", "New Message", reply, caption, Some(""), 0, None),
+            ("Safari", "Support", "send this support request", &[], Some(""), 0, None),
+        ] {
+            let mut h = hands();
+            let out = h.on_hook(1000.0, &Hook::Start {
+                utt: 1, goal: goal.into(), speech_end: None, trust: Trust::User,
+            });
+            let mut body = el("e9", "AXTextArea", "Body", 100.0, 100.0);
+            body.focused = true;
+            body.value = value.map(String::from);
+            body.value_len = len;
+            let mut fields = vec![body, el("e10", "AXButton", "Send", 500.0, 10.0)];
+            fields.extend_from_slice(headers);
+            let mut sc = screen(&cap(&out).unwrap().0, app, fields);
+            sc.window_title = Some(title.into());
+            sc.window_frame = sc.display;
+            h.on_screen(1050.0, &sc);
+            let job = h.take_jobs().pop().expect("first model request");
+            let message = text_of(&job);
+            let (_, notes) = message.rsplit_once("</screen ").expect("screen block");
+            assert_eq!(notes.lines().find(|line| line.starts_with("Focused reply body")), expected);
+            let unknown = expected == Some(missing) || expected == Some(incomplete);
+            assert_eq!(notes.contains("Do not edit or propose Send until the body value is known."), unknown);
+            assert_eq!(notes.contains("Take a fresh look if needed and ask if the draft, recipient or body is still unclear."), unknown);
+            assert_eq!(notes.contains(edit_instruction), expected.is_some() && !unknown);
+            assert!(!notes.contains(REPLY_GUIDANCE_PREFIX));
+
+            if expected != Some(empty) {
+                continue;
+            }
+            let out = write(&mut h, 1100.0, &job, "type user \"Monday works\"\n", 100);
+            let actions = acts(&out);
+            assert_eq!(actions.len(), 1);
+            assert_eq!(actions[0].1["kind"], "type");
+            assert_eq!(actions[0].1["text"], "Monday works");
+            assert!(choice(&out).is_none() && card(&out).is_none());
+            let mut out = result(&mut h, 1200.0, &actions[0].0, Some(after("Mail", "Re: Schedule")));
+            out.extend(end_stream(&mut h, 1210.0, &job));
+            sc.id = cap(&out).expect("normal look after the edit").0;
+            sc.elements[0].value = Some("Monday works".into());
+            sc.elements[0].value_len = 12;
+            h.on_screen(1500.0, &sc);
+            let job = h.take_jobs().pop().expect("model request after the edit");
+            for message in [text_of(&job), fresh_of(&job)] {
+                assert!(message.contains(REPLY_GUIDANCE_PREFIX) && message.contains("write just the click command"));
+                assert!(!message.contains("Focused reply body") && !message.contains(edit_instruction));
+            }
+            let out = write(&mut h, 1600.0, &job, "click e10\n", 100);
+            let (id, _) = choice(&out).expect("the usual Send approval");
+            assert!(sends(&out).iter().any(|m| matches!(m, Outgoing::ChoiceCard { yes, no, .. } if yes == "Send" && no == "Cancel")));
+            assert!(acts(&out).is_empty() && card(&out).is_none());
+            assert!(acts(&h.on_choice(1630.0, &id, false, None)).is_empty());
+            assert_eq!(h.mode(), Mode::Idle);
+            reached_send_approval = true;
+        }
+        assert!(reached_send_approval, "the separate recipient field must reach Send approval");
+    }
 
     #[test]
     fn reply_guidance_reaches_both_sessions_before_prose_and_retries() {

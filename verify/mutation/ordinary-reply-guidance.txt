@@ -1,0 +1,22 @@
+$ set -e; case "${CARGO_TARGET_DIR:-}" in /*) test -d "$CARGO_TARGET_DIR";; *) echo "Assigned absolute Cargo target unavailable" >&2; exit 1;; esac; export PATH="$HOME/.cargo/bin:$PATH" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" SLOT_DIR="${SLOT_DIR:-$HOME/.cache/slots}" CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0; case "$CARGO_HOME" in /*) ;; *) CARGO_HOME="$PWD/$CARGO_HOME";; esac; case "$RUSTUP_HOME" in /*) ;; *) RUSTUP_HOME="$PWD/$RUSTUP_HOME";; esac; case "$SLOT_DIR" in /*) ;; *) SLOT_DIR="$PWD/$SLOT_DIR";; esac; reply_test_home=$(mktemp -d "${TMPDIR:-/tmp}/robin-ordinary-reply.XXXXXX"); trap 'rm -rf -- "$reply_test_home"' EXIT; export HOME="$reply_test_home" CFFIXED_USER_HOME="$reply_test_home" ROBIN_SECURITY="$reply_test_home/no-provider-store"; if test_output=$(SLOTS=2 SLOT_WAIT=43200 slot rtk bypass cargo test --locked --offline -q -p robind --lib hands::lines::tests::ordinary_reply_guidance_takes_a_verified_body_to_send_approval -- --exact 2>&1); then printf '%s\n' "$test_output"; test "$(printf '%s\n' "$test_output" | rtk proxy rg -c '^test result: ok\. 1 passed; 0 failed; 0 ignored;')" = 1; else test_status=$?; printf '%s\n' "$test_output" >&2; exit "$test_status"; fi
+mutate ordinary-reply-guidance
+files crates/robind/src/hands/lines.rs
+planted 7 edits from the list you wrote.
+killed    7. The check failed on a planted defect.
+survived  0. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     7 of 7 caught of the defects that ran, 100%.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    crates/robind/src/hands/lines.rs:2431  edit: Treat a missing editor value as empty and a truncated value as complete. exit 101
+  killed    crates/robind/src/hands/lines.rs:2274  edit: Add reply guidance to an unrelated delivery request when Mail has a reply open. exit 101
+  killed    crates/robind/src/hands/lines.rs:2275  edit: Add delivery guidance to a reply the user wants to keep as a draft. exit 101
+  killed    crates/robind/src/hands/lines.rs:2440  edit: Propose Send before verifying the intended draft. exit 101
+  killed    crates/robind/src/hands/lines.rs:2315  edit: Ignore the separate AX recipient value. exit 101
+  killed    crates/robind/src/hands/lines.rs:2318  edit: Allow the reply hint with more than one To row. exit 101
+  killed    crates/robind/src/hands/lines.rs:2305  edit: Accept static message body text as a To header. exit 101

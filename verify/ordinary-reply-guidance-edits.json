@@ -1,0 +1,44 @@
+[
+  {
+    "file": "crates/robind/src/hands/lines.rs",
+    "find": "body.value.as_deref().filter(|value| value.encode_utf16().count() as u64 == body.value_len)",
+    "replace": "Some(body.value.as_deref().unwrap_or(\"\"))",
+    "why": "Treat a missing editor value as empty and a truncated value as complete"
+  },
+  {
+    "file": "crates/robind/src/hands/lines.rs",
+    "find": "        || !matches!(strip_leads(&normalize(&t.goal)).split_whitespace().next(), Some(\"reply\" | \"respond\"))\n",
+    "replace": "",
+    "why": "Add reply guidance to an unrelated delivery request when Mail has a reply open"
+  },
+  {
+    "file": "crates/robind/src/hands/lines.rs",
+    "find": "        || !t.wants_delivery()\n",
+    "replace": "",
+    "why": "Add delivery guidance to a reply the user wants to keep as a draft"
+  },
+  {
+    "file": "crates/robind/src/hands/lines.rs",
+    "find": "Preserve matching text and verify the draft before proposing Send.\\n",
+    "replace": "Propose Send once you find its button.\\n",
+    "why": "Propose Send before verifying the intended draft"
+  },
+  {
+    "file": "crates/robind/src/hands/lines.rs",
+    "find": ".then_some(e.value.as_deref().unwrap_or(\"\"))",
+    "replace": ".then_some(\"\")",
+    "why": "Ignore the separate AX recipient value"
+  },
+  {
+    "file": "crates/robind/src/hands/lines.rs",
+    "find": " && recipients.next().is_none() && !recipient.trim().is_empty()",
+    "replace": " && !recipient.trim().is_empty()",
+    "why": "Allow the reply hint with more than one To row"
+  },
+  {
+    "file": "crates/robind/src/hands/lines.rs",
+    "find": " && r.y + r.h <= body.frame.y",
+    "replace": "",
+    "why": "Accept static message body text as a To header"
+  }
+]

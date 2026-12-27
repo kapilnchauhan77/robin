@@ -1,0 +1,49 @@
+# made by 100x verify mutate
+# command: SLOTS=2 SLOT_WAIT=43200 slot rtk proxy bash -ec 'bash verify/robin-hear.sh'
+# defect: native/macos/RobinHear/Sources/RobinHear/Session.swift:76 edit: Treat a partial length header as a clean EOF.
+# exit: 1
+# digest: 1168a35110dca71f
+FAIL  robin-hear-stream. a planted defect made the check fail at native/macos/RobinHear/Sources/RobinHear/Session.swift:76: edit: Treat a partial length header as a clean EOF. (exit 1)
+..FF.
+======================================================================
+FAIL: test_rejects_bad_frames_without_adopting_trailing_bytes (__main__.StreamTests.test_rejects_bad_frames_without_adopting_trailing_bytes) (kind='short header', after_success=False)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<project>/verify/robin-hear/stream.py", line 94, in test_rejects_bad_frames_without_adopting_trailing_bytes
+    self.assertEqual((result.returncode, result.stderr), (65, b""))
+AssertionError: Tuples differ: (0, b'') != (65, b'')
+
+First differing element 0:
+0
+65
+
+- (0, b'')
+?  ^
+
++ (65, b'')
+?  ^^
+
+
+======================================================================
+FAIL: test_rejects_bad_frames_without_adopting_trailing_bytes (__main__.StreamTests.test_rejects_bad_frames_without_adopting_trailing_bytes) (kind='short header', after_success=True)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<project>/verify/robin-hear/stream.py", line 94, in test_rejects_bad_frames_without_adopting_trailing_bytes
+    self.assertEqual((result.returncode, result.stderr), (65, b""))
+AssertionError: Tuples differ: (0, b'') != (65, b'')
+
+First differing element 0:
+0
+65
+
+- (0, b'')
+?  ^
+
++ (65, b'')
+?  ^^
+
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.528s
+
+FAILED (failures=2)

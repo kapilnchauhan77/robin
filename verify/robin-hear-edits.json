@@ -1,0 +1,26 @@
+[
+  {
+    "file": "native/macos/RobinHear/Sources/RobinHear/Session.swift",
+    "find": "guard header.count == 4 else { throw InputError.malformedFrame }",
+    "replace": "guard header.count == 4 else { return nil }",
+    "why": "Treat a partial length header as a clean EOF."
+  },
+  {
+    "file": "native/macos/RobinHear/Sources/RobinHear/Session.swift",
+    "find": "length > 0, length <= maxBytes, length.isMultiple(of: 2)",
+    "replace": "length <= maxBytes, length.isMultiple(of: 2)",
+    "why": "Pass zero-length frames to recognition and resume on their suffix."
+  },
+  {
+    "file": "native/macos/RobinHear/Sources/RobinHear/Session.swift",
+    "find": "response = [\"error\": \"transcription_failed\"]",
+    "replace": "response = [\"error\": String(reflecting: error)]",
+    "why": "Put the private detail from a recognition error on the response pipe."
+  },
+  {
+    "file": "native/macos/RobinHear/Package.swift",
+    "find": "traits: []",
+    "replace": "traits: [\"TTS\"]",
+    "why": "Enable an unrelated FluidAudio feature."
+  }
+]

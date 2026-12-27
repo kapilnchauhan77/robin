@@ -873,3 +873,7 @@ ts	id	event	commit	hash	note	result
 2026-12-27T04:18:24Z	app-swift6-level-callbacks	run	950a83d	6b13c862f325d34b	exit 0, 10.9 s	holds
 2026-12-27T04:18:59Z	app-swift6-level-callbacks	mutate	950a83d	6b13c862f325d34b	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/app-swift6-level-callbacks.txt	killed 1 of 1
 2026-12-27T04:20:50Z	waived-native-macos-robin-sources-app-swift	retire	950a83d		The entry point now has an executable Swift 6 compile rule, app-swift6-level-callbacks. A wiring-only waiver no longer describes the level subscriptions in App.swift.	retired
+2026-12-27T07:43:20Z	robin-hear-stream	add	2b75a96	491519aed9399558	The pinned arm64 helper emits readiness once after startup, accepts only complete nonempty even 16 kHz PCM frames up to 35 seconds, preserves sample values and request order, returns one fixed error per recognition failure and resumes, and exits with no further output on EOF or a malformed frame. FluidAudio is pinned with no enabled traits.	unchecked
+2026-12-27T07:46:14Z	robin-hear-stream	run	2b75a96	b160abd47ff4a3fc	exit 0, 15.6 s	holds
+2026-12-27T07:46:52Z	robin-hear-stream	mutate	2b75a96	b160abd47ff4a3fc	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/robin-hear-stream.txt	killed 4 of 4
+2026-12-27T07:46:59Z	robin-hear-stream	sync	2b75a96	b160abd47ff4a3fc	Reviewed the helper loop and sampled pipe tests, the SwiftPM manifest and lock checks, and all four mutation outcomes. The partial-header red run matched the original regression.	holds

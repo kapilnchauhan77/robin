@@ -862,3 +862,6 @@ ts	id	event	commit	hash	note	result
 2026-12-27T04:00:41Z	bench-rest-shipped	sync	fdeba12	45581d92ecf44d40	Reviewed the one-entry path, the green CLI regression, and the early C1 record when the changed sleep was removed.	holds
 2026-12-27T04:01:40Z	command-check-dot	mutate	fdeba12	d9f4bd2b54afdd18	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/command-check-dot.txt	killed 1 of 1
 2026-12-27T04:02:13Z	integration-check-notification-provider	mutate	fdeba12	cabd29a3ae863b9e	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/integration-check-notification-provider.txt	killed 1 of 1
+2026-12-27T04:06:18Z	legacy-language-approval	add	a6a2383	7fe7895c09f6a9a3	An untagged transcript from an older English app can answer a pending card. A German selection without a recogniser cannot approve by voice. While drawing, an approval for a waiting task stays out of the drawing.	unchecked
+2026-12-27T04:06:18Z	legacy-language-approval	run	a6a2383	7fe7895c09f6a9a3	exit 0, 20.9 s	holds
+2026-12-27T04:07:13Z	legacy-language-approval	mutate	a6a2383	7fe7895c09f6a9a3	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/legacy-language-approval.txt	killed 1 of 1

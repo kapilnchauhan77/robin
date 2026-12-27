@@ -1,0 +1,30 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 SLOTS=2 SLOT_WAIT=43200 slot rtk bypass cargo test -q -p robind --offline --locked --lib -- tongues_flow::english_is_unchanged_by_default tongues_flow::an_old_app_with_a_german_setting diagram::split::tests::what_may_be_a_command
+# defect: crates/robind/src/engine.rs:899 edit: Reject an older English app’s spoken approval when the transcript has no language field.
+# exit: 101
+# digest: a484d43001310019
+FAIL  legacy-language-approval. a planted defect made the check fail at crates/robind/src/engine.rs:899: edit: Reject an older English app’s spoken approval when the transcript has no language field. (exit 101)
+running 3 tests
+robind: english yes refused: not the language of the card
+robind: other language lang=de said=yes typed=false
+robind: spoken yes refused: language utt=1
+. 1/3
+tongues_flow::english_is_unchanged_by_default_with_an_old_app_and_with_a_british_recogniser --- FAILED
+.
+failures:
+
+---- tongues_flow::english_is_unchanged_by_default_with_an_old_app_and_with_a_british_recogniser stdout ----
+
+thread 'tongues_flow::english_is_unchanged_by_default_with_an_old_app_and_with_a_british_recogniser' (144533232) panicked at crates/robind/src/tongues_flow.rs:274:5:
+assertion `left == right` failed
+  left: []
+ right: [Approve]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tongues_flow::english_is_unchanged_by_default_with_an_old_app_and_with_a_british_recogniser
+
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 1700 filtered out; finished in 0.03s
+
+error: test failed, to rerun pass `-p robind --lib`

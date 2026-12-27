@@ -1194,3 +1194,11 @@ ts	id	event	commit	hash	note	result
 2026-12-27T18:40:05Z	json-ink-overlay-flow	run	9284deb	c72ed1f2e23cf23c	exit 0, 11.4 s	holds
 2026-12-27T18:42:14Z	json-ink-single-action	mutate	9284deb	8074faab6cd7b172	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/json-ink-single-action.txt	killed 1 of 1
 2026-12-27T18:44:44Z	json-ink-overlay-flow	mutate	9284deb	c72ed1f2e23cf23c	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/json-ink-overlay-flow.txt	killed 1 of 1
+2026-12-27T18:59:31Z	json-view-flow	add	fca8255	8d60ebe31302cabd	Strict JSON look and say replies produce only their permitted effects and advance the current task on a fresh capture within its budget.	unchecked
+2026-12-27T19:26:39Z	json-view-flow	run	fca8255	8d60ebe31302cabd	exit 101, 37.6 s	broken
+2026-12-27T19:28:35Z	json-view-flow	run	fca8255	f900dfa293a88ae7	exit 0, 66 s	holds
+2026-12-27T19:30:58Z	json-view-flow	mutate	fca8255	f900dfa293a88ae7	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/json-view-flow.txt	killed 1 of 1
+2026-12-27T19:33:08Z	json-view-flow	sync	fca8255	f900dfa293a88ae7	Six JSON parser and task tests passed in a locked synthetic Linux test environment. A seventh injected change that always requested the full screenshot under Auto made the correct test fail. No live apps were involved.	holds
+2026-12-27T19:39:18Z	json-view-flow	run	fca8255	b52a8e58b1468947	exit 0, 74.3 s	holds
+2026-12-27T19:42:12Z	json-view-flow	mutate	fca8255	b52a8e58b1468947	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/json-view-flow.txt	killed 1 of 1
+2026-12-27T19:42:40Z	json-view-flow	sync	fca8255	b52a8e58b1468947	All six JSON tests passed, including stopping late or mismatched screen replies after Say. Restoring that defect triggered both assertions. The earlier screen-policy fault and seven affected existing tests also passed their checks on Predator with synthetic screens.	holds

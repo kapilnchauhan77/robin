@@ -1,0 +1,14 @@
+[
+  {
+    "file": "crates/robind/src/hands.rs",
+    "find": "            look.picture = Some(Picture::Auto);",
+    "replace": "            look.picture = Some(Picture::Yes);",
+    "why": "Always request a screenshot for an ordinary explicit look under Auto."
+  },
+  {
+    "file": "crates/robind/src/hands.rs",
+    "find": "                (\"say\", Some(text), Some(false))",
+    "replace": "                (\"say\", Some(text), None)",
+    "why": "Let the follow-up capture after Say bypass the explicit Look guards."
+  }
+]

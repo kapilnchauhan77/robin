@@ -1,0 +1,8 @@
+[
+  {
+    "file": "crates/robind/src/settings.rs",
+    "find": "Some(\"best\") => Ok(VoiceAccuracy::Best),",
+    "replace": "Some(\"best\") => Ok(VoiceAccuracy::Apple),",
+    "why": "Ignore a valid opt-in."
+  }
+]

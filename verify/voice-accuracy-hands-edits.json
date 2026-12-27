@@ -1,0 +1,38 @@
+[
+  {
+    "file": "crates/robind/src/hands/refinement.rs",
+    "find": "&& better.utterance == self.raw",
+    "replace": "",
+    "why": "Accept a correction for another raw utterance on the same connection."
+  },
+  {
+    "file": "crates/robind/src/hands/refinement.rs",
+    "find": "&& now <= self.until",
+    "replace": "",
+    "why": "Accept an update at 900 ms before the queued write gets its timer callback."
+  },
+  {
+    "file": "crates/robind/src/hands/refinement.rs",
+    "find": "|| protected(a)",
+    "replace": "",
+    "why": "Allow replacing a known name heard in the first transcript."
+  },
+  {
+    "file": "crates/robind/src/hands/refinement.rs",
+    "find": "let cmd = normalize(text);",
+    "replace": "let cmd = normalize(text);\n            if cmd == \"yes\" { return self.on_hook(now, &Hook::Approve); }",
+    "why": "Treat a second-pass yes as an approval."
+  },
+  {
+    "file": "crates/robind/src/hands.rs",
+    "find": "if self.wait_for_refinement(now, &planned.0.action) {",
+    "replace": "if false && self.wait_for_refinement(now, &planned.0.action) {",
+    "why": "Dispatch the JSON literal before the recogniser has a chance to correct it."
+  },
+  {
+    "file": "crates/robind/src/hands/lines.rs",
+    "find": "if self.wait_for_refinement(now, &planned.action) {",
+    "replace": "if false && self.wait_for_refinement(now, &planned.action) {",
+    "why": "Dispatch the streaming literal before the recogniser has a chance to correct it."
+  }
+]

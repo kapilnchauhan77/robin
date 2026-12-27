@@ -21,6 +21,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod lines;
+mod refinement;
+pub use refinement::{RefinementTarget, RefiningFinal};
 #[cfg(test)]
 mod json_gestures;
 #[cfg(test)]
@@ -1055,6 +1057,7 @@ pub struct Job {
 #[derive(Debug, Clone)]
 struct Planned {
     action: Action,
+    refined: bool,
     wire: Value,
     /// The target's label (for the model, the presence mark and the card; never logged).
     label: String,
@@ -1355,6 +1358,8 @@ struct Task {
     answers: Vec<Answered>,
     /// What was added to the goal while it ran, oldest first (`Hook::Steer`).
     steers: Vec<(String, Trust)>,
+    refinement: Option<refinement::Refinement>,
+    dictated_edit: Option<String>,
     /// Its blocks in the prompt.
     block: Block,
     /// An answer came without the wake word: room talk may have answered. On a tainted or untrusted task every action
@@ -1859,6 +1864,7 @@ fn plan_content(t: &Task, sc: &Screen, me: &Me, tools: &[ToolInfo], language: Op
     if let Some(nt) = &t.note {
         b += &format!("Why your last answer could not be used: {}\n", one_line(nt, 120));
     }
+    t.add_dictated_edit(&mut b);
     text += &t.block.wrap("screen", &b);
     // Robin's own notes about an app stand outside the screen block: they are not the screen's words.
     text += &note.map(crate::app_notes::prompt_line).unwrap_or_default();
@@ -2360,6 +2366,10 @@ impl Hands {
         let mut out = vec![];
         if self.task.is_some() && self.ignored(self.front_app.as_deref()) {
             self.end(now, "stopped", "ignored_app", Some((ERR_IGNORED, false)), &mut out);
+        } else if self.refinement_deadline().is_some() && before.as_deref().or_else(|| {
+            self.task.as_ref()?.screen.as_ref()?.front_app.as_deref()
+        }) != self.front_app.as_deref() {
+            self.discard_refinement(now, &mut out);
         } else if let (Some(t), Some(before), Some(front)) = (self.task.as_mut(), before, self.front_app.as_deref()) {
             t.front_moved |= before != front;
             if before != front && !t.brings(front) {
@@ -2454,7 +2464,7 @@ impl Hands {
 
     pub fn next_deadline(&self) -> Option<f64> {
         let t = self.task.as_ref().map(|t| if t.running() && !(t.ln.on && matches!(t.phase, Phase::Act { .. })) { t.deadline.min(t.budget_end) } else { t.deadline });
-        t.into_iter().chain(self.idle_at).reduce(f64::min)
+        t.into_iter().chain(self.idle_at).chain(self.refinement_deadline()).reduce(f64::min)
     }
 
     /// Rules can match the window title or words derived from the focused control.
@@ -2633,6 +2643,8 @@ impl Hands {
                     history: if is_quick { None } else { self.history.take() },
                     no_heavy: !is_quick && std::mem::take(&mut self.no_heavy),
                     run: None,
+                    refinement: None,
+                    dictated_edit: None,
                     draft_claim: false,
                     // Only the user's own request names a shortcut: not a goal Robin built, and not a phrase done at once.
                     ln: lines::State::new(self.cfg.format == Format::Lines, goal, (!is_quick && *trust == Trust::User).then(|| self.me.shortcut(goal)).flatten()),
@@ -2708,6 +2720,8 @@ impl Hands {
         } else if t.draft_claim && !continues_goal(&text) && !asks_to_deliver(&text) {
             t.draft_claim = false;
         }
+        t.refinement = None;
+        t.dictated_edit = None;
         t.steers.push((text, trust));
         t.ln.clear_deferred_done();
         (t.stale, t.held, t.note, t.last_sig, t.pause_after_act) = (None, None, None, None, None);
@@ -2877,6 +2891,7 @@ impl Hands {
         }
         t.unnamed_answer |= !named;
         let Phase::Ask { choice, question, since, .. } = std::mem::replace(&mut t.phase, Phase::Plan) else { unreachable!() };
+        t.refinement = None;
         t.answers.push(Answered { question, answer: cut(text.trim(), MAX_TEXT), picked });
         t.budget_end += now - since;
         send(out, Outgoing::DismissChoice { id: choice });
@@ -3148,6 +3163,7 @@ impl Hands {
     /// The model finished a plan: its whole text, or an error code (see [`look::model_down`], `model`, `model_timeout`).
     pub fn on_model_done(&mut self, now: f64, id: &str, attempt: u32, result: Result<String, String>) -> Vec<Out> {
         let mut out = vec![];
+        if self.json_refinement_waiting() { return out; }
         let Some(t) = self.task.as_mut() else { return out };
         if t.id != id || t.attempt != attempt || !matches!(t.phase, Phase::Plan) {
             return out;
@@ -3550,7 +3566,7 @@ impl Hands {
         };
         // The same class the card and rules.md use. A switch has a state the next look reads, so it is not a delivery.
         let delivers = activates && matches!(class, Some("send" | "pay")) && !el.is_some_and(|e| matches!(e.role.as_str(), "AXCheckBox" | "AXSwitch" | "AXRadioButton"));
-        let p = Planned { action, wire, label, sig, shown, delivers };
+        let p = Planned { action, refined: false, wire, label, sig, shown, delivers };
         if self.in_ignored_app(&p) {
             return Checked::Ignored;
         }
@@ -3634,6 +3650,13 @@ impl Hands {
             self.rescan_apps();
         }
         let Some(mut planned) = self.judged(now, action, out) else { return };
+        if planned.1.is_none() && how.is_none() {
+            if self.wait_for_refinement(now, &planned.0.action) {
+                self.hold_json_refinement(planned.0.action, how);
+                return;
+            }
+            planned.0 = self.correct_literal(planned.0);
+        }
         // What the model asked beyond the plain action goes on the wire after the check, which judged the action itself.
         match &how {
             Some(Gesture::Click { button, count, mods }) => {
@@ -3703,7 +3726,11 @@ impl Hands {
             Action::Scroll { .. } | Action::Focus { .. } | Action::Wait { .. } | Action::Move { .. } => true,
             a => self.declared_risk(a) == Some("read"),
         };
+        let refined = p.refined;
         let t = self.task.as_mut().unwrap();
+        if refined {
+            t.remember_dictated_edit(p.action.text().unwrap());
+        }
         t.label = status_label(&p);
         presence(out, PresenceState::Acting, &t.label.clone());
         let kind = p.action.kind();
@@ -3762,7 +3789,7 @@ impl Hands {
                     Some(Box::new(crate::ipc::Expect { pid: sc.pid, window: sc.window, ..Default::default() }))
                 } else {
                     t.screen.as_ref().filter(|s| s.pid.is_some() && (
-                        t.quick.is_some() && matches!(a, Action::Key { .. } | Action::Scroll { .. })
+                        refined || t.quick.is_some() && matches!(a, Action::Key { .. } | Action::Scroll { .. })
                         || matches!(a, Action::Click { .. }) && s.task.as_deref() == Some(t.id.as_str())
                     )).map(|s| Box::new(crate::ipc::Expect { pid: s.pid, window: s.window, ..Default::default() }))
                 };
@@ -3936,6 +3963,7 @@ impl Hands {
     /// action they only make the look stale: the model's answer then waits for a new look. No action runs on a look from
     /// before the input.
     fn interrupt(&mut self, now: f64, kind: &'static str, out: &mut Vec<Out>) {
+        self.discard_refinement(now, out);
         if self.task.as_ref().is_some_and(|t| t.ln.on) && self.interrupt_lines(now, kind, out) {
             return;
         }
@@ -4015,6 +4043,8 @@ impl Hands {
                 return out;
             }
         }
+        if self.expire_refinement(now, &mut out) { return out; }
+        let Some(t) = self.task.as_mut() else { return out };
         if now < t.deadline {
             return out;
         }

@@ -1,0 +1,31 @@
+# made by 100x verify mutate
+# command: PATH="$HOME/.cargo/bin:$PATH" CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 SLOTS=2 SLOT_WAIT=43200 slot rtk bypass cargo test --offline --locked -p robind --lib -- settings::tests::voice_accuracy_accepts_only_exact_strings settings::tests::settings_state_is_written_as_the_contract_says
+# defect: crates/robind/src/settings.rs:411 edit: Ignore a valid opt-in.
+# exit: 101
+# digest: 857d0ee5d26739e0
+FAIL  voice-accuracy-settings. a planted defect made the check fail at crates/robind/src/settings.rs:411: edit: Ignore a valid opt-in. (exit 101)
+Compiling robind v0.1.0 (<project>/crates/robind)
+    Finished `test` profile [unoptimized] target(s) in 21.16s
+     Running unittests src/lib.rs (/private/tmp/robin-swift27.kLRvFHW3/rust-checks/debug/build/robind/e4b1148d0515b3a7/out/robind-e4b1148d0515b3a7)
+
+running 2 tests
+test settings::tests::voice_accuracy_accepts_only_exact_strings ... FAILED
+test settings::tests::settings_state_is_written_as_the_contract_says ... ok
+
+failures:
+
+---- settings::tests::voice_accuracy_accepts_only_exact_strings stdout ----
+
+thread 'settings::tests::voice_accuracy_accepts_only_exact_strings' (155679139) panicked at crates/robind/src/settings.rs:1321:9:
+assertion `left == right` failed
+  left: Apple
+ right: Best
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    settings::tests::voice_accuracy_accepts_only_exact_strings
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 1751 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p robind --lib`

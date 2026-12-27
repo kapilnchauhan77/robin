@@ -1,0 +1,8 @@
+[
+  {
+    "file": "crates/robind/src/main.rs",
+    "find": "let refining = if b.applied.voice_accuracy.value == settings::VoiceAccuracy::Best {",
+    "replace": "let refining = if b.applied.voice_accuracy.value == settings::VoiceAccuracy::Apple {",
+    "why": "Wire the refinement offer to the wrong settings choice."
+  }
+]

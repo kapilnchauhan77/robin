@@ -62,6 +62,13 @@ pub struct Val<T> {
     pub problem: Option<Problem>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceAccuracy {
+    Apple,
+    Best,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Settings {
     pub brain: Val<Ai>,
@@ -71,6 +78,7 @@ pub struct Settings {
     /// ([`crate::tongues`]). Anything else is a problem of this key and counts as absent: a language whose words nobody
     /// has checked cannot be switched on by writing it into the file.
     pub voice_language: Val<Option<String>>,
+    pub voice_accuracy: Val<VoiceAccuracy>,
     pub ambient_help: Val<bool>,
     pub notification_summaries: Val<bool>,
     pub remember_people: Val<bool>,
@@ -397,6 +405,12 @@ pub fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Setting
             Value::String(s) if s == "system" || crate::tongues::Tables::shipped().locale(s).is_some() => Ok(Some(s.clone())),
             Value::String(s) => crate::tongues::english_locale(s).map(|locale| Some(locale.to_owned())).ok_or(Problem::Value),
             _ => Err(Problem::Type),
+        }),
+        voice_accuracy: key(&file, "voice_accuracy", VoiceAccuracy::Apple, |v| match v.as_str() {
+            Some("apple") => Ok(VoiceAccuracy::Apple),
+            Some("best") => Ok(VoiceAccuracy::Best),
+            Some(_) => Err(Problem::Value),
+            None => Err(Problem::Type),
         }),
         ambient_help: flag("ambient_help", false),
         notification_summaries: flag("notification_summaries", false),
@@ -1297,6 +1311,19 @@ mod tests {
             work: Work { busy: false, jobs: vec![JobState { label: "Code map of robin".into(), started_ms: 1_766_500_000_000, eta_ms: 1_766_500_240_000 }] },
             people: People { state: PeopleStatus::On, count: 38 },
             activity: Activity { state: ActivityStatus::On, app_switches: 412, facts: 9, lesson_concepts: 23 },
+        }
+    }
+
+    #[test]
+    fn voice_accuracy_accepts_only_exact_strings() {
+        let accuracy = |value| read(json!({"voice_accuracy": value})).voice_accuracy;
+        assert_eq!(read(json!({})).voice_accuracy.value, VoiceAccuracy::Apple);
+        assert_eq!(accuracy(json!("best")).value, VoiceAccuracy::Best);
+        assert_eq!(accuracy(json!("apple")).problem, None);
+        for (input, problem) in [(json!("Best"), Problem::Value), (json!(" best"), Problem::Value), (json!(null), Problem::Type), (json!(true), Problem::Type)] {
+            let setting = accuracy(input);
+            assert_eq!(setting.value, VoiceAccuracy::Apple);
+            assert_eq!(setting.problem, Some(problem));
         }
     }
 

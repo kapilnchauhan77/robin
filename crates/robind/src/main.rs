@@ -723,7 +723,13 @@ impl Brains {
         }
         if old.model_hands.value != new.model_hands.value { self.spoken_once.remove(&Role::Hands); }
         if old.model_answers.value != new.model_answers.value { self.spoken_once.remove(&Role::Answers); }
-        let mut outs = vec![];
+        let mut outs = if old.voice_language.value != new.voice_language.value
+            || old.voice_accuracy.value != new.voice_accuracy.value
+        {
+            self.hands.clear_refinement(now)
+        } else {
+            vec![]
+        };
         self.apply_models(now);
         // With what is in effect, which "Robin, quiet" may have changed. The same file again changes nothing: the app may
         // not have written that yet.
@@ -3206,7 +3212,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     /// The parts of what was said (diagram/split.rs), one after the other: what an order changes, such as drawing being
     /// on, counts for the words after it.
-    fn hear(now: f64, parts: Vec<Part>, held: bool, engine: &mut Engine, client: &Option<Client>, audit: &mut Audit, b: &mut Brains, dg: &diagram::Handle) {
+    fn hear(now: f64, parts: Vec<Part>, held: bool, engine: &mut Engine, client: &Option<Client>, audit: &mut Audit, b: &mut Brains, dg: &diagram::Handle, mut refining: Option<hands::RefiningFinal>) {
         for p in parts {
             if p.cut && p.t.is_final {
                 eprintln!("robind: part utt={} words={}", p.t.utterance, p.t.text.split_whitespace().count());
@@ -3217,6 +3223,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             // Robin's own voice (a late echo) goes to the engine only, for its wake-word controls; the rest hears the
             // user's words without the echo before them.
             let (outs, heard) = if held { engine.hear_held(now, &p) } else { engine.hear(now, &p) };
+            let refinement = refining.take().and_then(|source| {
+                let (whole, _) = heard.as_ref()?;
+                if whole != &p.t { return None; }
+                b.hands.refinement_target(source, whole, &outs)
+            });
             // Ambient help, the monitor and the drawing read English only: words in another language are the engine's alone.
             if let Some((t, robin)) = heard.filter(|(t, _)| engine.is_english(t)) {
                 // P5 ambient help hears room talk too (RAM only, never logged).
@@ -3228,6 +3239,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             log_outs(&outs);
             flush(outs, client, audit, b, dg);
+            if let Some(target) = refinement {
+                b.hands.begin_refinement(target);
+            }
         }
     }
 
@@ -3390,7 +3404,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     engine.set_drawing(dg.active.load(std::sync::atomic::Ordering::SeqCst));
                     engine.set_board(&dg.board_names());
                     let parts = split.tick(now, |t| engine.takes_part(now, t));
-                    hear(now, parts, false, &mut engine, &client, &mut audit, &mut b, &dg);
+                    hear(now, parts, false, &mut engine, &client, &mut audit, &mut b, &dg, None);
                 }
                 // Each part's cards go out before the next part runs, so a card nobody asked for sees what is on screen by
                 // then, also an answer or an error of this very round.
@@ -3472,7 +3486,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         b.close_settings();
                         // A new app numbers its utterances from the start: what the drawing heard so far goes now.
                         let held = split.reset();
-                        hear(now_ms(), held, false, &mut engine, &client, &mut audit, &mut b, &dg);
+                        hear(now_ms(), held, false, &mut engine, &client, &mut audit, &mut b, &dg, None);
                         let _ = dg.tx.send(DgIn::Reset);
                         // The app forgot the mark when it went away: while drawing, show its drawing label again.
                         if dg.active.load(std::sync::atomic::Ordering::SeqCst) {
@@ -3497,7 +3511,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             // The app's pid stays watched: if it died, there is no need to wait the 5 s.
                             alone_since = Some(now_ms());
                             let held = split.reset();
-                            hear(now_ms(), held, false, &mut engine, &client, &mut audit, &mut b, &dg);
+                            hear(now_ms(), held, false, &mut engine, &client, &mut audit, &mut b, &dg, None);
                             let _ = dg.tx.send(DgIn::Reset);
                             let mut outs = engine.on_disconnect(now_ms());
                             b.model_card = None;
@@ -3816,7 +3830,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         pid_check_at = Some(now + PID_CHECK_MS);
                                     }
                                 }
-                                vec![]
+                                b.hands.clear_refinement(now)
                             }
                             Incoming::Spoke { id, ok } => {
                                 eprintln!("robind: spoke {id} ok={ok}");
@@ -3836,9 +3850,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 teach_outs(&mut b, r, &dg)
                             }
                             msg @ (Incoming::Transcript(_) | Incoming::HeldTranscript(_)) => {
-                                let (t, held) = match msg {
-                                    Incoming::Transcript(t) => (t, false),
-                                    Incoming::HeldTranscript(t) => (t, true),
+                                let (t, held, refining) = match msg {
+                                    Incoming::Transcript(frame) => (frame.transcript, false, frame.refining),
+                                    Incoming::HeldTranscript(t) => (t, true, None),
                                     _ => unreachable!(),
                                 };
                                 // Partials arrive many times a second: only the final text is logged.
@@ -3861,7 +3875,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     let after = held_after.max(b.hands.last_ended_at().unwrap_or(0.0));
                                     if let Some(part) = split.held_final(now, after, t) {
                                         let previous = b.look.asking().map(str::to_owned);
-                                        hear(now, vec![part], true, &mut engine, &client, &mut audit, &mut b, &dg);
+                                        hear(now, vec![part], true, &mut engine, &client, &mut audit, &mut b, &dg, None);
                                         if let Some(id) = b.look.asking().filter(|id| Some(*id) != previous.as_deref()) {
                                             held_looks.retain(|held| b.speech.has_answer(held));
                                             held_looks.push(id.to_owned());
@@ -3869,13 +3883,26 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 } else {
                                     let parts = split.on_transcript(now, &t, engine.view(now));
-                                    hear(now, parts, false, &mut engine, &client, &mut audit, &mut b, &dg);
+                                    let refining = if b.applied.voice_accuracy.value == settings::VoiceAccuracy::Best {
+                                        refining.as_ref().and_then(serde_json::Value::as_str)
+                                            .filter(|locale| engine.refining_locale(locale) && split.refining_part(&t, &parts))
+                                            .and_then(|locale| hands::RefiningFinal::new(now, id, &t, locale))
+                                    } else { None };
+                                    hear(now, parts, false, &mut engine, &client, &mut audit, &mut b, &dg, refining);
                                 }
                                 // The drawing does not see an order that is held back until it is whole: it learns that somebody speaks.
                                 if !held && split.holds_order() {
                                     let _ = dg.tx.send(DgIn::Voice { t: now, held_the: split.held_the() });
                                 }
                                 vec![]
+                            }
+                            Incoming::TranscriptBetter(better) => {
+                                if b.applied.voice_accuracy.value == settings::VoiceAccuracy::Best
+                                    && b.hands.refinement_locale() == Some(better.lang.as_str())
+                                    && engine.refining_locale(&better.lang)
+                                {
+                                    b.hands.on_transcript_better(now, id, better, engine.refinement_names())
+                                } else { vec![] }
                             }
                             Incoming::Voice { t } => {
                                 let _ = dg.tx.send(DgIn::Voice { t, held_the: None });
@@ -3884,7 +3911,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             // Region "words": the language the recogniser runs in (tongues.rs).
                             Incoming::Speech { lang, wanted } => {
                                 engine.on_speech(&lang, &wanted);
-                                vec![]
+                                if b.hands.refinement_locale().is_some_and(|locale| !engine.refining_locale(locale)) {
+                                    b.hands.clear_refinement(now)
+                                } else { vec![] }
                             }
                             Incoming::FrontApp { name, names, bundle_id } => {
                                 eprintln!("robind: front_app");

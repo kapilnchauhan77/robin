@@ -111,7 +111,12 @@ enum Annotation {
     Arrow(ElementMark),
     Box(BoxMark),
     Highlight(ElementMark),
-    Note { el: String, text: String, color: Option<String> },
+    Note {
+        #[serde(default, deserialize_with = "note_element")]
+        el: Option<String>,
+        text: String,
+        color: Option<String>,
+    },
     Draw { points: Vec<[u32; 2]>, color: Option<String> },
     Clear {},
 }
@@ -136,6 +141,11 @@ fn element(id: String) -> Result<At, &'static str> {
         return Err(INVALID);
     }
     Ok(At::El(id))
+}
+
+// Only an omitted field defaults to None. A supplied field must be a string.
+fn note_element<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 fn ink_text(text: String) -> Result<String, &'static str> {
@@ -177,7 +187,7 @@ pub(super) fn parse(text: &str) -> Result<Ink, &'static str> {
         }
         Annotation::Highlight(at) => at.mark(Shape::Highlight)?,
         Annotation::Note { el, text, color } => {
-            Cmd::Note { text: ink_text(text)?, at: Some(element(el)?), color: ink_color(color)? }
+            Cmd::Note { text: ink_text(text)?, at: el.map(element).transpose()?, color: ink_color(color)? }
         }
         Annotation::Draw { points, color } => {
             if !(2..=INK_POINT_LIMIT).contains(&points.len()) {
@@ -193,6 +203,17 @@ pub(super) fn parse(text: &str) -> Result<Ink, &'static str> {
 fn valid_frame(r: Rect) -> bool {
     [r.x, r.y, r.x + r.w, r.y + r.h].into_iter().all(f64::is_finite)
         && r.x + r.w > r.x && r.y + r.h > r.y
+}
+
+fn standalone_note_anchor(display: Option<Rect>) -> Result<(f64, f64), &'static str> {
+    const NO_ANCHOR: &str = "there is no safe place for a note on this display";
+    let d = display.filter(|r| valid_frame(*r)).ok_or(NO_ANCHOR)?;
+    let (x, y) = (d.x + 24.0, d.y + 24.0);
+    // A zero rectangle tells the native overlay to fall back to the main display.
+    if !(x > d.x && x < d.x + d.w && y > d.y && y < d.y + d.h) || (x, y) == (0.0, 0.0) {
+        return Err(NO_ANCHOR);
+    }
+    Ok((x, y))
 }
 
 fn in_display(r: Rect, display: Rect) -> bool {
@@ -223,6 +244,14 @@ impl Hands {
                 if !valid_frame(r) || r.x >= d.x + d.w || r.y >= d.y + d.h || r.x + r.w <= d.x || r.y + r.h <= d.y {
                     return Err("the annotation target is outside the display");
                 }
+            }
+            Cmd::Note { at: None, .. } => {
+                let (x, y) = standalone_note_anchor(sc.display)?;
+                let mut marks = self.ink_marks(&ink.0)?;
+                // Lines uses the picture crop when present. A standalone JSON note belongs to the display.
+                marks[0].x = x;
+                marks[0].y = y;
+                return Ok(self.ink_message(marks));
             }
             Cmd::Mark { at: Where::Area(Area(x, y, w, h)), .. } => {
                 let frame = picture(sc)?;

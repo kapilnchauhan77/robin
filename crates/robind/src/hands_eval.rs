@@ -256,6 +256,7 @@ impl Plan {
         let parsed = hands::parse_answer(answer);
         let out = self.hands.on_model_done(0.0, &self.job.id, self.job.attempt, Ok(answer.to_string()));
         let tabs = matches!(&parsed, Ok(Answer::Tabs { .. }));
+        let note = matches!(&parsed, Ok(Answer::Ink(ink)) if ink.kind() == "note");
         let line = match &parsed {
             Err(e) => return vec![format!("(not understood: {e:?})")],
             Ok(Answer::Act { action, .. }) => format!("{action:?}"),
@@ -280,6 +281,7 @@ impl Plan {
             Some(v) => v,
             None if again => "not possible here, the model is asked again".into(),
             None if tabs => "no Tab dispatched".into(),
+            None if note => "no note dispatched".into(),
             // A wait: nothing is sent and the task goes on.
             None => "allowed".into(),
         };
@@ -452,6 +454,22 @@ mod tests {
         };
         assert_eq!(verdict(task_screen), ["tabs × 3  ->  first Tab allowed; later presses need a new checked focus"]);
         assert_eq!(verdict(screen()), ["tabs × 3  ->  refused: tabs_focus"]);
+    }
+
+    #[test]
+    fn json_note_dry_run_reports_whether_ink_was_dispatched() {
+        let reply = r#"{"action":{"kind":"note","text":"Back in five"}}"#;
+        let start = |screen| {
+            let hands = Hands::new(crate::apps::AppIndex::from_entries(vec![]));
+            Plan::start(hands, "Display a temporary note", screen).unwrap()
+        };
+        let mut plan = start(screen());
+        assert_eq!(plan.verdicts(reply), ["overlay note  ->  allowed"]);
+        assert_eq!(plan.verdicts(reply), ["overlay note  ->  no note dispatched"]);
+
+        let mut small = screen();
+        small.display.as_mut().unwrap().w = 24.0;
+        assert_eq!(start(small).verdicts(reply), ["overlay note  ->  not possible here, the model is asked again"]);
     }
 
     #[test]

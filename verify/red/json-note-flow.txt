@@ -1,0 +1,33 @@
+# made by 100x verify mutate
+# command: bash verify/json-note-check.sh all
+# defect: crates/robind/src/hands/json_ink.rs:148 edit: Treat an explicit null target as an omitted target
+# exit: 101
+# digest: 35cb020422470cd6
+FAIL  json-note-flow. a planted defect made the check fail at crates/robind/src/hands/json_ink.rs:148: edit: Treat an explicit null target as an omitted target (exit 101)
+Predator hands note33 2026-12-27T21:07:52Z logs/hands.Kjd9DK
+    Finished `test` profile [unoptimized] target(s) in 9.63s
+test hands::tests::json_note_refuses_explicit_or_ambiguous_invalid_targets ... FAILED
+test hands::tests::json_note_renders_once_at_the_display_origin_then_relooks ... ok
+test hands_eval::tests::json_note_dry_run_reports_whether_ink_was_dispatched ... ok
+test hands::tests::json_note_requires_a_display_with_a_representable_interior_anchor ... ok
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 1792 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p robind --lib`
+real	0m9.681s
+user	0m0.002s
+sys	0m0.003s
+thread 'hands::tests::json_note_refuses_explicit_or_ambiguous_invalid_targets' (288) panicked at crates/robind/src/hands.rs:5044:13:
+invalid reply case 0 drew ink
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hands::tests::json_note_refuses_explicit_or_ambiguous_invalid_targets
+
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 1792 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p robind --lib`
+
+real	0m9.681s
+user	0m0.002s
+sys	0m0.003s
+Remote hands exited 101

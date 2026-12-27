@@ -1,0 +1,20 @@
+[
+  {
+    "file": "crates/robind/src/hands/json_ink.rs",
+    "find": "String::deserialize(deserializer).map(Some)",
+    "replace": "Option::<String>::deserialize(deserializer)",
+    "why": "Treat an explicit null target as an omitted target"
+  },
+  {
+    "file": "crates/robind/src/hands/json_ink.rs",
+    "find": "x < d.x + d.w",
+    "replace": "x <= d.x + d.w",
+    "why": "Allow the anchor to land on the display's right edge"
+  },
+  {
+    "file": "crates/robind/src/hands/json_ink.rs",
+    "find": "marks[0].x = x;",
+    "replace": "let _ = x;",
+    "why": "Leave the note's horizontal anchor relative to the screenshot crop"
+  }
+]

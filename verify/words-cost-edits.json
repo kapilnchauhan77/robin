@@ -1,0 +1,26 @@
+[
+  {
+    "file": "crates/robind/src/hands.rs",
+    "find": "    let Some(start) = words.windows(goal_words.len()).rposition(|window| {",
+    "replace": "    let Some(start) = words.windows(goal_words.len()).position(|window| {",
+    "why": "Return the first matching wording when the user repeats the goal."
+  },
+  {
+    "file": "crates/robind/src/hands.rs",
+    "find": "        (!norm.is_empty()).then_some((raw, norm))",
+    "replace": "        Some((raw, norm))",
+    "why": "Let a punctuation-only token break a contiguous goal match."
+  },
+  {
+    "file": "crates/robind/src/sites.rs",
+    "find": "            if spoken_symbol(symbol).is_none() || spoken_symbol(tokens.next()?).is_some() {",
+    "replace": "            if spoken_symbol(symbol).is_none() || tokens.next().is_none() {",
+    "why": "Allow a second spoken symbol where the address requires a literal word."
+  },
+  {
+    "file": "crates/robind/src/sites.rs",
+    "find": "FILE_ENDINGS.contains(&last) && known_host(&host)",
+    "replace": "FILE_ENDINGS.contains(&last)",
+    "why": "Treat an unknown host with a file ending as an instant web address."
+  }
+]

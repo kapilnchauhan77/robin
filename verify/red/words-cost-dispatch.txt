@@ -1,0 +1,31 @@
+# made by 100x verify mutate
+# command: bash verify/words-cost-check.sh all
+# defect: crates/robind/src/hands.rs:423 edit: Return the first matching wording when the user repeats the goal.
+# exit: 101
+# digest: 59a8adf4798d6049
+FAIL  words-cost-dispatch. a planted defect made the check fail at crates/robind/src/hands.rs:423: edit: Return the first matching wording when the user repeats the goal. (exit 101)
+Predator hands words33 2026-12-27T20:39:24Z logs/hands.vqnnu8
+    Finished `test` profile [unoptimized] target(s) in 9.84s
+test hands::tests::words_cost_answer_returns_the_original_reply_spelling ... FAILED
+test hands::tests::words_cost_goal_recovers_the_last_matching_words ... FAILED
+test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 1780 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p robind --lib`
+real	0m9.902s
+user	0m0.003s
+sys	0m0.004s
+thread 'hands::tests::words_cost_goal_recovers_the_last_matching_words' (289) panicked at crates/robind/src/hands.rs:4856:13:
+case 0
+
+
+failures:
+    hands::tests::words_cost_answer_returns_the_original_reply_spelling
+    hands::tests::words_cost_goal_recovers_the_last_matching_words
+
+test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 1780 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p robind --lib`
+
+real	0m9.902s
+user	0m0.003s
+sys	0m0.004s
+Remote hands exited 101

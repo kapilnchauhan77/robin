@@ -82,7 +82,8 @@ const PID_CHECK_MS: f64 = 1000.0;
 /// The process `pid` is gone (not merely someone else's).
 fn pid_gone(pid: i32) -> bool {
     // SAFETY: kill with signal 0 only checks that the process exists; it sends nothing.
-    unsafe { libc::kill(pid, 0) != 0 && *libc::__error() == libc::ESRCH }
+    let result = unsafe { libc::kill(pid, 0) };
+    result != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 fn now_ms() -> f64 {

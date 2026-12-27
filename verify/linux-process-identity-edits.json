@@ -1,0 +1,20 @@
+[
+  {
+    "file": "crates/robind/src/agents.rs",
+    "find": "if pid <= 0 || !state.is_ascii_alphabetic() || pgrp != pid_text {",
+    "replace": "if pid <= 0 || !state.is_ascii_alphabetic() || pgrp.is_empty() {",
+    "why": "Accept the identity of a process that does not lead its group."
+  },
+  {
+    "file": "crates/robind/src/agents.rs",
+    "find": "let ticks = fields.nth(16)?;",
+    "replace": "let ticks = fields.nth(15)?;",
+    "why": "Use field 21 as the start time instead of field 22."
+  },
+  {
+    "file": "crates/robind/src/agents.rs",
+    "find": "Some(format!(\"{boot} {start}\"))",
+    "replace": "Some(format!(\"00000000-0000-0000-0000-000000000000 {start}\"))",
+    "why": "Replace the current boot ID with a constant, allowing notes to match across boots."
+  }
+]

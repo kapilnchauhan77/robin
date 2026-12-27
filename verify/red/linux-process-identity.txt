@@ -1,0 +1,42 @@
+# made by 100x verify mutate
+# command: sh verify/linux-process-identity.sh
+# defect: crates/robind/src/agents.rs:2106 edit: Accept the identity of a process that does not lead its group.
+# exit: 101
+# digest: 1877088405d362bb
+FAIL  linux-process-identity. a planted defect made the check fail at crates/robind/src/agents.rs:2106: edit: Accept the identity of a process that does not lead its group. (exit 101)
+Predator process identity 2026-12-27T19:23:38Z logs/process.djiq9x
+   Compiling robind v0.1.0 (/home/kapil/Work/robin-ff31-linux/identity/crates/robind)
+    Finished `test` profile [unoptimized] target(s) in 52.91s
+     Running unittests src/lib.rs (/home/kapil/Work/robin-ff31-linux/targets/process/debug/build/robind/8f82842c4da39db9/out/robind-8f82842c4da39db9)
+
+running 3 tests
+test agents::tests::linux_process_identity_reads_ticks_after_an_arbitrary_comm ... ok
+test agents::tests::linux_process_identity_refuses_incomplete_or_unowned_records ... FAILED
+test agents::tests::a_process_group_that_may_be_someone_elses_is_left_alone ... FAILED
+
+failures:
+
+---- agents::tests::linux_process_identity_refuses_incomplete_or_unowned_records stdout ----
+
+thread 'agents::tests::linux_process_identity_refuses_incomplete_or_unowned_records' (55) panicked at crates/robind/src/agents.rs:3292:13:
+"42 (worker) S 1 41 7 0 -1 0 0 0 0 0 0 0 0 0 1 0 0 91 92\n"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- agents::tests::a_process_group_that_may_be_someone_elses_is_left_alone stdout ----
+
+thread 'agents::tests::a_process_group_that_may_be_someone_elses_is_left_alone' (53) panicked at crates/robind/src/agents.rs:3325:9:
+assertion failed: identity(kids[1]).is_none()
+
+
+failures:
+    agents::tests::a_process_group_that_may_be_someone_elses_is_left_alone
+    agents::tests::linux_process_identity_refuses_incomplete_or_unowned_records
+
+test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 1763 filtered out; finished in 0.02s
+
+error: test failed, to rerun pass `-p robind --lib`
+
+real	0m53.008s
+user	0m0.003s
+sys	0m0.005s
+Remote process exited 101

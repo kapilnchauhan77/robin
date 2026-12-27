@@ -623,7 +623,8 @@ pub fn no_window_text(pid: Option<i32>, cwd: &str, home: &Path) -> String {
 /// The process exists (someone else's counts too).
 fn pid_alive(pid: i32) -> bool {
     // SAFETY: kill with signal 0 only checks that the process exists; it sends nothing.
-    unsafe { libc::kill(pid, 0) == 0 || *libc::__error() != libc::ESRCH }
+    let result = unsafe { libc::kill(pid, 0) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 /// The app that hosts process `pid` (its terminal or editor): the first ancestor whose executable is inside a
@@ -2059,6 +2060,7 @@ fn end_left_over(dir: &Path) -> usize {
 
 /// What no other first process of a group has: this start of the Mac, and when the process started. None when it is gone
 /// or leads no group.
+#[cfg(target_os = "macos")]
 fn identity(pid: i32) -> Option<String> {
     // SAFETY: proc_bsdinfo is plain numbers, for which all zeros is a value. The kernel writes at most `size` bytes.
     let (info, n, size) = unsafe {
@@ -2074,6 +2076,7 @@ fn identity(pid: i32) -> Option<String> {
 }
 
 /// The id that macOS makes at each start.
+#[cfg(target_os = "macos")]
 fn boot_session() -> Option<String> {
     let mut buf = [0u8; 64];
     let mut len = buf.len();
@@ -2081,6 +2084,45 @@ fn boot_session() -> Option<String> {
     let r = unsafe { libc::sysctlbyname(c"kern.bootsessionuuid".as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) };
     let id = std::str::from_utf8(buf.get(..len)?).ok()?.trim_end_matches('\0');
     (r == 0 && !id.is_empty()).then(|| id.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn identity(pid: i32) -> Option<String> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    linux_identity_from_proc(pid, &stat, &boot)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_identity_from_proc(pid: i32, stat: &[u8], boot: &str) -> Option<String> {
+    let pid_text = pid.to_string();
+    let comm_and_fields = stat.strip_prefix(pid_text.as_bytes())?.strip_prefix(b" (")?;
+    // Only comm can contain a closing parenthesis or non-UTF-8 bytes.
+    let comm_end = comm_and_fields.iter().rposition(|&byte| byte == b')')?;
+    let suffix = comm_and_fields[comm_end + 1..].strip_prefix(b" ")?;
+    let mut fields = std::str::from_utf8(suffix).ok()?.split_ascii_whitespace();
+    let [state] = fields.next()?.as_bytes() else { return None };
+    let pgrp = fields.nth(1)?; // field 5, after state (3) and ppid (4)
+    if pid <= 0 || !state.is_ascii_alphabetic() || pgrp != pid_text {
+        return None;
+    }
+    let ticks = fields.nth(16)?; // field 22, after fields 6 through 21
+    if !ticks.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let start = ticks.parse::<u64>().ok()?;
+    let boot = boot.strip_suffix('\n').unwrap_or(boot);
+    if start == 0
+        || boot.len() != 36
+        || boot == "00000000-0000-0000-0000-000000000000"
+        || !boot.bytes().enumerate().all(|(i, byte)| match i {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+    {
+        return None;
+    }
+    Some(format!("{boot} {start}"))
 }
 
 /// A run's process group. Dropping it ends the group, and an end of robind without a drop does too: `RUNS` for a panic
@@ -3218,16 +3260,61 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_process_identity_reads_ticks_after_an_arbitrary_comm() {
+        let boot = "12345678-1234-1234-1234-123456789abc";
+        // Fields 4 and 6 differ from pgrp. Fields 21 and 23 differ from starttime.
+        let stat = b"42 (worker) S 9 9\xff\n () R 1 42 7 0 -1 0 0 0 0 0 0 0 0 0 1 0 0 91 18446744073709551615 93\n";
+        let identity = linux_identity_from_proc(42, stat, &format!("{boot}\n"));
+        assert_eq!(identity.as_deref(), Some("12345678-1234-1234-1234-123456789abc 18446744073709551615"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_process_identity_refuses_incomplete_or_unowned_records() {
+        let boot = "12345678-1234-1234-1234-123456789abc";
+        let stat = |pid, pgrp, start| format!("{pid} (worker) S 1 {pgrp} 7 0 -1 0 0 0 0 0 0 0 0 0 1 0 0 91 {start}\n");
+        let leader = stat(42, 42, "92");
+        for (pid, record) in [
+            (0, stat(0, 0, "92")),
+            (-42, stat(-42, -42, "92")),
+            (43, leader.clone()),
+            (42, stat(42, 41, "92")),
+            (42, stat(42, 42, "0")),
+            (42, stat(42, 42, "-92")),
+            (42, stat(42, 42, "+92")),
+            (42, stat(42, 42, "18446744073709551616")),
+            (42, "42 (worker) S 1 42".into()),
+            (42, leader.replacen("(worker)", "worker)", 1)),
+            (42, leader.replacen(") S ", ") SS ", 1)),
+        ] {
+            assert!(linux_identity_from_proc(pid, record.as_bytes(), boot).is_none(), "{record:?}");
+        }
+        for bad_boot in [
+            "",
+            "00000000-0000-0000-0000-000000000000",
+            "12345678-1234-1234-1234-123456789abz",
+            "12345678123412341234123456789abc",
+            "12345678-1234-1234-1234-123456789abc\n\n",
+        ] {
+            assert!(linux_identity_from_proc(42, leader.as_bytes(), bad_boot).is_none(), "{bad_boot:?}");
+        }
+    }
+
     #[tokio::test]
     async fn a_process_group_that_may_be_someone_elses_is_left_alone() {
         let d = tempfile::tempdir().unwrap();
         let (job, bin) = long_run(d.path());
         let run = tokio::spawn(async move { run(&job, &bin, &[]).await });
-        let kids = pids(d.path()).await;
+        let kids = tokio::time::timeout(std::time::Duration::from_secs(10), pids(d.path())).await.unwrap();
         let (pg, notes) = (kids[0], d.path().join("runs"));
         let own = identity(pg).unwrap();
         let (boot, start) = own.split_once(' ').unwrap();
+        #[cfg(target_os = "macos")]
         let other_start = format!("{boot} {:.6}", start.parse::<f64>().unwrap() - 1.0);
+        #[cfg(target_os = "linux")]
+        let other_start = format!("{boot} {}", start.parse::<u64>().unwrap() + 1);
         let other_boot = format!("00000000-0000-0000-0000-000000000000 {start}");
         for note in [other_start.as_str(), &other_boot, "", boot] {
             write_note(&notes, pg, note).unwrap();
@@ -3235,12 +3322,15 @@ mod tests {
             assert_eq!(std::fs::read_dir(&notes).unwrap().count(), 0, "a note is used once");
         }
         // The child is in the group and does not lead it.
+        assert!(identity(kids[1]).is_none());
         write_note(&notes, kids[1], &own).unwrap();
         assert_eq!(end_left_over(&notes), 0);
         assert!(kids.iter().all(|k| up(*k)));
+        assert!(pid_alive(pg));
         write_note(&notes, pg, &own).unwrap();
         assert_eq!(end_left_over(&notes), 1);
         assert!(run.await.unwrap().is_err() && gone(&kids).await);
+        assert!(!pid_alive(pg));
     }
 
     #[tokio::test]

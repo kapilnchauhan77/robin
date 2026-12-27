@@ -463,6 +463,24 @@ mod tests {
         assert_eq!(i.loose("zoom").unwrap().name, "zoom.us");
     }
 
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn scan_uses_the_app_filename_without_macos() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("File Name.app");
+        std::fs::create_dir_all(app.join("Contents")).unwrap();
+        let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundleName</key><string>Bundle Name</string></dict></plist>"#;
+        std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+
+        let index = AppIndex::scan(vec![dir.path().into()]);
+        assert_eq!(index.entries().len(), 1);
+        assert_eq!(index.entries()[0].path, app);
+        assert!(index.has("file name"));
+        assert!(!index.has("bundle name"));
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn an_app_is_known_by_the_name_it_runs_under() {
         let dir = tempfile::tempdir().unwrap();

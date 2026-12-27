@@ -1197,3 +1197,7 @@ ts	id	event	commit	hash	note	result
 2026-12-27T18:42:14Z	json-ink-single-action	mutate	9284deb	8074faab6cd7b172	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/json-ink-single-action.txt	killed 1 of 1
 2026-12-27T18:44:44Z	json-ink-overlay-flow	mutate	9284deb	c72ed1f2e23cf23c	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/json-ink-overlay-flow.txt	killed 1 of 1
 2026-12-27T18:47:55Z	open-shortcut-presets	mutate	9284deb	9de55e92243f61ed	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/open-shortcut-presets.txt	killed 1 of 1
+2026-12-27T19:20:35Z	linux-process-identity	add	471da97	9879bb3b55dfc2bd	After a restart on Linux, only a matching leader, current boot ID and exact start ticks authorize ending the recorded group. An unowned or malformed record leaves the group alive.	unchecked
+2026-12-27T19:20:48Z	linux-process-identity	run	471da97	9879bb3b55dfc2bd	exit 0, 119.5 s	holds
+2026-12-27T19:26:08Z	linux-process-identity	mutate	471da97	9879bb3b55dfc2bd	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/linux-process-identity.txt	killed 3 of 3
+2026-12-27T19:28:44Z	waived-docs-settings-example-json	waive	471da97		Pure JSON fixture without executable logic. The existing Rust test settings::tests::the_example_file_changes_nothing compares it with the real defaults.	waived

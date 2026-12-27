@@ -67,6 +67,7 @@ pub enum Incoming {
         pid: i64,
     },
     Transcript(Transcript),
+    HeldTranscript(Transcript),
     /// Which language the recogniser listens in and which one is wanted (docs/PROTOCOL.md, "Voice language"). Sent when
     /// the recogniser is ready and on each connection. `lang` empty: no recogniser runs. Unequal values forbid a spoken yes.
     Speech {

@@ -1,0 +1,8 @@
+[
+  {
+    "file": "crates/robind/src/main.rs",
+    "find": "if cancels_held || matches!(kind.as_str(), \"scroll\" | \"pointer\") && b.hands.nudge_blocks_held() {",
+    "replace": "if cancels_held || matches!(kind.as_str(), \"scroll\" | \"pointer\") && b.hands.mode() != hands::Mode::Idle {",
+    "why": "Restore the cutoff for a screen-only or ignored nudge and discard the fresh held stop."
+  }
+]

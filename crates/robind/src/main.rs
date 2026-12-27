@@ -3206,7 +3206,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     /// The parts of what was said (diagram/split.rs), one after the other: what an order changes, such as drawing being
     /// on, counts for the words after it.
-    fn hear(now: f64, parts: Vec<Part>, engine: &mut Engine, client: &Option<Client>, audit: &mut Audit, b: &mut Brains, dg: &diagram::Handle) {
+    fn hear(now: f64, parts: Vec<Part>, held: bool, engine: &mut Engine, client: &Option<Client>, audit: &mut Audit, b: &mut Brains, dg: &diagram::Handle) {
         for p in parts {
             if p.cut && p.t.is_final {
                 eprintln!("robind: part utt={} words={}", p.t.utterance, p.t.text.split_whitespace().count());
@@ -3216,7 +3216,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             engine.set_hands(now, b.hands.mode());
             // Robin's own voice (a late echo) goes to the engine only, for its wake-word controls; the rest hears the
             // user's words without the echo before them.
-            let (outs, heard) = engine.hear(now, &p);
+            let (outs, heard) = if held { engine.hear_held(now, &p) } else { engine.hear(now, &p) };
             // Ambient help, the monitor and the drawing read English only: words in another language are the engine's alone.
             if let Some((t, robin)) = heard.filter(|(t, _)| engine.is_english(t)) {
                 // P5 ambient help hears room talk too (RAM only, never logged).
@@ -3232,6 +3232,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut split = Splitter::default();
+    let mut held_after = now_ms();
+    // A screen answer to a held question cannot open a conversation, even after speech finishes.
+    let mut held_looks = Vec::<String>::new();
+    let mut answering_held = false;
     // The rules last checked for lines Robin cannot follow, and the settings last checked for a file it cannot read.
     let mut rules_told: std::sync::Weak<rules::Rules> = Default::default();
     let mut settings_told: std::sync::Weak<settings::Settings> = Default::default();
@@ -3300,7 +3304,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         let answered = b.look.take_answered();
-        engine.set_look_busy(now_ms(), b.look.busy(), answered);
+        engine.set_look_busy(now_ms(), b.look.busy(), answered && !answering_held);
+        answering_held = !held_looks.is_empty()
+            && b.look.asking().is_some_and(|id| held_looks.iter().any(|held| held == id));
         engine.set_hands(now_ms(), b.hands.mode());
         // P6: a phone task that now waits for someone at the Mac says so on the phone (not a pause that ends by itself).
         if let Some((r, tx)) = b.remote.as_mut().filter(|_| !b.hands.resumes_itself()) {
@@ -3384,7 +3390,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     engine.set_drawing(dg.active.load(std::sync::atomic::Ordering::SeqCst));
                     engine.set_board(&dg.board_names());
                     let parts = split.tick(now, |t| engine.takes_part(now, t));
-                    hear(now, parts, &mut engine, &client, &mut audit, &mut b, &dg);
+                    hear(now, parts, false, &mut engine, &client, &mut audit, &mut b, &dg);
                 }
                 // Each part's cards go out before the next part runs, so a card nobody asked for sees what is on screen by
                 // then, also an answer or an error of this very round.
@@ -3458,6 +3464,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             eprintln!("robind: connection {id}");
                         }
                         client = Some(Client { id, tx, reader, writer });
+                        held_after = now_ms();
                         alone_since = None;
                         connected = true;
                         app_pid = None;
@@ -3465,7 +3472,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         b.close_settings();
                         // A new app numbers its utterances from the start: what the drawing heard so far goes now.
                         let held = split.reset();
-                        hear(now_ms(), held, &mut engine, &client, &mut audit, &mut b, &dg);
+                        hear(now_ms(), held, false, &mut engine, &client, &mut audit, &mut b, &dg);
                         let _ = dg.tx.send(DgIn::Reset);
                         // The app forgot the mark when it went away: while drawing, show its drawing label again.
                         if dg.active.load(std::sync::atomic::Ordering::SeqCst) {
@@ -3490,7 +3497,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             // The app's pid stays watched: if it died, there is no need to wait the 5 s.
                             alone_since = Some(now_ms());
                             let held = split.reset();
-                            hear(now_ms(), held, &mut engine, &client, &mut audit, &mut b, &dg);
+                            hear(now_ms(), held, false, &mut engine, &client, &mut audit, &mut b, &dg);
                             let _ = dg.tx.send(DgIn::Reset);
                             let mut outs = engine.on_disconnect(now_ms());
                             b.model_card = None;
@@ -3817,14 +3824,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     engine.spoke(now, &text);
                                     // A spoken answer used up some of the follow-up window: it runs from the speech's end.
                                     // One that was stopped opens nothing.
-                                    if ok && id.starts_with("an.") {
+                                    let held_answer = id.strip_prefix("an.").is_some_and(|answer| {
+                                        let question = answer.strip_suffix(".2").unwrap_or(answer);
+                                        held_looks.iter().any(|held| held == question)
+                                    });
+                                    if ok && id.starts_with("an.") && !held_answer {
                                         engine.answer_spoken(now);
                                     }
                                 }
                                 let r = b.teach.on_spoke(now, &id);
                                 teach_outs(&mut b, r, &dg)
                             }
-                            Incoming::Transcript(t) => {
+                            msg @ (Incoming::Transcript(_) | Incoming::HeldTranscript(_)) => {
+                                let (t, held) = match msg {
+                                    Incoming::Transcript(t) => (t, false),
+                                    Incoming::HeldTranscript(t) => (t, true),
+                                    _ => unreachable!(),
+                                };
                                 // Partials arrive many times a second: only the final text is logged.
                                 if t.is_final {
                                     let own = if t.speaking { " speaking" } else { "" };
@@ -3834,17 +3850,29 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 engine.set_board(&dg.board_names());
                                 // An answer that just went out opens the conversation before this text is judged.
                                 let answered = b.look.take_answered();
-                                engine.set_look_busy(now, b.look.busy(), answered);
+                                engine.set_look_busy(now, b.look.busy(), answered && !answering_held);
                                 engine.set_notify_follow(b.notify.follow_who(now));
                                 engine.set_job_question(b.agents.open_question(now));
                                 engine.set_guide(b.guide.mode());
                                 engine.set_teach(b.teach.mode());
                                 engine.set_tour(b.teach.touring());
                                 engine.set_jobs(b.jobs.running() > 0);
-                                let parts = split.on_transcript(now, &t, engine.view(now));
-                                hear(now, parts, &mut engine, &client, &mut audit, &mut b, &dg);
+                                if held {
+                                    let after = held_after.max(b.hands.last_ended_at().unwrap_or(0.0));
+                                    if let Some(part) = split.held_final(now, after, t) {
+                                        let previous = b.look.asking().map(str::to_owned);
+                                        hear(now, vec![part], true, &mut engine, &client, &mut audit, &mut b, &dg);
+                                        if let Some(id) = b.look.asking().filter(|id| Some(*id) != previous.as_deref()) {
+                                            held_looks.retain(|held| b.speech.has_answer(held));
+                                            held_looks.push(id.to_owned());
+                                        }
+                                    }
+                                } else {
+                                    let parts = split.on_transcript(now, &t, engine.view(now));
+                                    hear(now, parts, false, &mut engine, &client, &mut audit, &mut b, &dg);
+                                }
                                 // The drawing does not see an order that is held back until it is whole: it learns that somebody speaks.
-                                if split.holds_order() {
+                                if !held && split.holds_order() {
                                     let _ = dg.tx.send(DgIn::Voice { t: now, held_the: split.held_the() });
                                 }
                                 vec![]
@@ -3924,11 +3952,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             // Region "hands": the bar and its buttons.
                             Incoming::Prepare => vec![],
-                            Incoming::Bar { focus } => b.hands.on_bar(now, focus),
+                            Incoming::Bar { focus } => {
+                                if focus {
+                                    held_after = now;
+                                }
+                                b.hands.on_bar(now, focus)
+                            }
                             Incoming::Task { what } => {
                                 eprintln!("robind: task {what:?}");
                                 match what {
-                                    TaskDo::Stop => vec![Out::Hands(hands::Hook::Stop)],
+                                    TaskDo::Stop => {
+                                        held_after = now;
+                                        vec![Out::Hands(hands::Hook::Stop)]
+                                    }
                                     TaskDo::GoOn => vec![Out::Hands(hands::Hook::Resume)],
                                     TaskDo::Again => {
                                         let mut queue = std::collections::VecDeque::new();
@@ -3985,6 +4021,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             Incoming::ProviderTest { id, provider, model } => b.provider_job(id, provider, model, true),
                             Incoming::ProviderModels { id, provider } => b.provider_job(id, provider, String::new(), false),
                             Incoming::UserInput { kind, key, .. } => {
+                                let cancels_held = matches!(kind.as_str(), "esc" | "stop")
+                                    || key.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("esc") || k.eq_ignore_ascii_case("escape"))
+                                    || b.hands.mode() != hands::Mode::Idle && matches!(kind.as_str(), "click" | "key");
                                 // Pointer, click, scroll and key reports arrive up to ten a second each: not logged.
                                 if kind == "esc" || key.is_some() {
                                     eprintln!("robind: user_input {kind}");
@@ -3996,6 +4035,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 let mut o = teach_outs(&mut b, r, &dg);
                                 o.extend(b.guide.on_user_input(now, &kind, key.as_deref()));
                                 o.extend(b.hands.on_user_input(now, &kind, key.as_deref()));
+                                // A nudge can just make the look stale, or be ignored with take-over off.
+                                if cancels_held || matches!(kind.as_str(), "scroll" | "pointer") && b.hands.nudge_blocks_held() {
+                                    held_after = now;
+                                }
                                 o
                             }
                             Incoming::CardClosed { id } => {
@@ -4012,6 +4055,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 b.screen.answered(&id);
                                 // Another card took this one's place: the user never answered it, so it is not a dismissal.
                                 let replaced = why.as_deref() == Some("replaced");
+                                if !ok && !replaced {
+                                    held_after = now;
+                                }
                                 eprintln!("robind: choice {id} ok={ok}{}{}", option.map(|i| format!(" option={i}")).unwrap_or_default(), if text.is_some() { " typed" } else { "" });
                                 match &b.mem {
                                     _ if b.forget_card.as_ref().is_some_and(|f| f.0 == id) => {

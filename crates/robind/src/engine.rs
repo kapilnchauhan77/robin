@@ -275,6 +275,10 @@ impl Speech {
         }
     }
 
+    pub fn has_answer(&self, question: &str) -> bool {
+        self.0.iter().any(|(id, _)| id.strip_prefix("an.").is_some_and(|answer| answer == question || answer.strip_suffix(".2") == Some(question)))
+    }
+
     /// Speech `id` ended: its text, once.
     pub fn done(&mut self, id: &str) -> Option<String> {
         let i = self.0.iter().position(|(s, _)| s == id)?;
@@ -1092,6 +1096,10 @@ impl Engine {
     }
 
     pub fn on_transcript(&mut self, now: f64, t: &Transcript) -> Vec<Out> {
+        self.process_transcript(now, t, false)
+    }
+
+    fn process_transcript(&mut self, now: f64, t: &Transcript, held: bool) -> Vec<Out> {
         let mut out = Vec::new();
         // A late message of an older utterance must not act or change anything.
         if self.max_utt.is_some_and(|m| t.utterance < m) {
@@ -1146,7 +1154,7 @@ impl Engine {
                 for_robin: false,
                 woke: false,
                 wake_only: false,
-                wake_follow: self.wake_follow_until.is_some_and(|t| now <= t),
+                wake_follow: held || self.wake_follow_until.is_some_and(|t| now <= t),
                 acted: false,
                 closed: false,
                 final_seen: false,
@@ -1172,12 +1180,12 @@ impl Engine {
         // Another language than English has its own short path: the English code below never sees its words (D3). Typed
         // words go on to the English path when they are no short word of the chosen language ("Typed English works").
         let lang = self.sentence_lang(t);
-        if lang != "en" && self.on_other_language(now, t, &lang, &mut out) {
+        if lang != "en" && self.on_other_language(now, t, &lang, held, &mut out) {
             return out;
         }
         // W8: the English readers of a yes (the OK card, a job's question, a notification's "do it") take one only where
         // English is what is selected, wanted, heard and was heard when the card came up.
-        let yes_ok = t.is_final && self.english_yes_ok(t);
+        let yes_ok = !held && t.is_final && self.english_yes_ok(t);
         let norm = normalize(&t.text);
         // A stop, or a no to the OK it waits for, while a task is up.
         let ends_task = |r: &str| matches!(crate::hands::reply(r, self.hands), Some(crate::hands::Hook::Stop | crate::hands::Hook::Deny));
@@ -1189,6 +1197,16 @@ impl Engine {
                 || (crate::attention::is_correction(&r) && !crate::look::is_dismissal(&r) && self.task_recent(now, CORRECTION_MS));
             ok.then_some(r)
         });
+        // The frame has no speech start time. It cannot answer a card or resume a paused task.
+        if held && self.held_task_blocked() {
+            use crate::hands::{self, Hook};
+            let cmd = wake_rest.as_deref().unwrap_or(&norm);
+            if let Some(h @ (Hook::Stop | Hook::Deny)) = hands::reply(cmd, self.hands) {
+                out.push(Out::Hands(h));
+            }
+            self.close_utt(now, &mut out);
+            return out;
+        }
         // "Robin, never mind, open Notes": the request after the thank-you or dismissal counts. So it does in the window a
         // bare "Robin." opened.
         let after = |c: String| {
@@ -1327,7 +1345,7 @@ impl Engine {
             // "No, it's right there": a new plan with the previous task as context (hands.rs passes it to the planner).
             // With the wake word: while a task runs or up to 5 minutes after it. Without: only up to 60 s after, never
             // after a dismissal, and as untrusted words (effects need the OK).
-            let by_name = wake_rest.is_some() || u.wake_follow;
+            let by_name = wake_rest.is_some() || !held && u.wake_follow;
             let correction = t.is_final && (named || u.follow_ok || u.talking) && !self.drawing && self.teach == crate::teach::Mode::Idle
                 && board.is_none() && !u.acted && !u.about_robin && task.is_none() && !crate::look::is_dismissal(&cmd)
                 && crate::attention::is_correction(&cmd)
@@ -1342,7 +1360,7 @@ impl Engine {
                 Some(cmd.clone())
             } else {
                 // In the window it may be room talk ("close the door").
-                untrusted = task.is_some() && !by_name && !u.after_open;
+                untrusted = task.is_some() && !by_name && (held || !u.after_open);
                 task
             }
         };
@@ -1388,7 +1406,7 @@ impl Engine {
         }
         // Jobs (jobs.rs, docs/JOBS.md): "Robin, how's the job going?", "Robin, cancel the job". With the wake word; the
         // general ones ("status", "what are you working on") only while a job runs.
-        if t.is_final && !u.acted && !u.about_robin && (wake_rest.is_some() || u.wake_follow) {
+        if t.is_final && !u.acted && !u.about_robin && (wake_rest.is_some() || !held && u.wake_follow) {
             let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
             if let Some(h) = crate::jobs::hook(&cmd).filter(|_| self.jobs_on || cmd.contains("job")) {
                 u.acted = true;
@@ -1655,7 +1673,7 @@ impl Engine {
             let joins = cmd.split_whitespace().count() >= 2 && matches!(cmd.split_whitespace().next(), Some("and" | "then" | "also" | "but" | "or" | "with"));
             let recent = self.task_words_end.is_some_and(|e| u.first - e <= STEER_MS && u.first >= e);
             let order = grammar::command(&cmd, &mut self.index).is_some() || crate::look::question_shaped(&cmd, t.text.contains('?')) || crate::look::is_dismissal(&cmd);
-            let trust = if named { crate::hands::Trust::User } else { crate::hands::Trust::Untrusted };
+            let trust = if named && (!held || wake_rest.is_some()) { crate::hands::Trust::User } else { crate::hands::Trust::Untrusted };
             if (named && joins || !named && recent && !asks_nothing(&cmd) && !order) && !asks_only_fillers(&cmd) {
                 u.acted = true;
                 u.for_robin = true;
@@ -1704,7 +1722,7 @@ impl Engine {
         // Where the request goes (route.rs, docs/AGENTS.md section 5): after the grammar and the coding agents, before the
         // planner. Only the user's own words are routed: said with the wake word, or typed (what was pasted never gets
         // here). A running task is left alone unless the user named the place themselves.
-        if t.is_final && !u.acted && !u.about_robin && !self.drawing && self.teach == crate::teach::Mode::Idle && (wake_rest.is_some() || u.wake_follow || self.typed) {
+        if t.is_final && !u.acted && !u.about_robin && !self.drawing && self.teach == crate::teach::Mode::Idle && (wake_rest.is_some() || !held && u.wake_follow || self.typed) {
             use crate::route::{self, Route};
             let cmd = wake_rest.clone().unwrap_or_else(|| norm.clone());
             let goal = crate::hands::raw_goal(&t.text, &cmd);
@@ -1736,7 +1754,7 @@ impl Engine {
                         out.extend(heard(self.typed, u.id, &d.words, crate::ipc::HeardStage::Sent));
                         // A typed order and a one-sentence microphone press give no permission for room speech.
                         // An explicit handoff can already be running. Only join a spoken suggestion still on its card.
-                        self.cont = (!self.typed && wake_rest.is_some() && !d.named).then(|| Cont {
+                        self.cont = (!held && !self.typed && wake_rest.is_some() && !d.named).then(|| Cont {
                             to_dot: matches!(o, Out::Dot(_)), words: d.words.clone(), end: t.t_speech_end.unwrap_or(now),
                         });
                         out.push(o);
@@ -1846,7 +1864,7 @@ impl Engine {
         u.final_seen |= t.is_final;
         u.words = t.text.split_whitespace().count();
         u.woke = wake_rest.is_some();
-        u.wake_only = wake_rest.as_deref() == Some("");
+        u.wake_only = !held && wake_rest.as_deref() == Some("");
         // Room talk while a question about the screen runs must not replace "Looking…" or show its words.
         let mute = self.look_busy && !u.woke && !u.wake_follow;
         if !u.for_robin && (u.woke || u.follow_ok || u.wake_follow) {
@@ -2063,7 +2081,11 @@ impl Engine {
                 let text = if self.typed { t.text.clone() } else { crate::hands::raw_goal(&t.text, &goal) };
                 self.task_words_end = Some(t.t_speech_end.unwrap_or(now));
                 out.extend(heard(self.typed, u.id, &text, crate::ipc::HeardStage::Joined));
-                out.push(steer(&text));
+                if held && !had_wake {
+                    out.push(Out::Hands(crate::hands::Hook::Steer { text, trust: crate::hands::Trust::Untrusted }));
+                } else {
+                    out.push(steer(&text));
+                }
                 self.close_utt(now, &mut out);
                 return out;
             }
@@ -2176,7 +2198,7 @@ impl Engine {
     /// Stop, no, wait and go on work with no model. A yes counts under W1 to W8: the table says it is a yes
     /// ([`tongues::read`]), and the card, the recogniser and the settings still agree as they did when the card came up
     /// ([`Voice::spoken_yes`]). Everything else with the name is a question for Look, an app to open, or a task for Hands.
-    fn on_other_language(&mut self, now: f64, t: &Transcript, lang: &str, out: &mut Vec<Out>) -> bool {
+    fn on_other_language(&mut self, now: f64, t: &Transcript, lang: &str, held: bool, out: &mut Vec<Out>) -> bool {
         use crate::hands::{Hook as H, Mode as M};
         let tables = self.tables.clone();
         let Some(tab) = tables.get(lang) else {
@@ -2200,6 +2222,14 @@ impl Engine {
             said = Said::NotForRobin;
         }
         let by_name = tab.is_named(&t.text);
+        if held && self.held_task_blocked() {
+            if let Some(h @ (H::Stop | H::Deny)) = control_hook(&said, self.hands) {
+                out.push(Out::Hands(h));
+            }
+            self.close_utt(now, out);
+            return true;
+        }
+        let trust = if held && !by_name { crate::hands::Trust::Untrusted } else { crate::hands::Trust::User };
         if self.typed && !matches!(said, Said::Stop | Said::No | Said::Wait | Said::GoOn | Said::Yes { .. }) {
             return false;
         }
@@ -2233,7 +2263,7 @@ impl Engine {
                 Said::NotForRobin => {}
                 Said::NameOnly => {
                     // "Robin." alone: the words come in the next utterance (`close_utt` opens the window).
-                    u.wake_only = true;
+                    u.wake_only = !held;
                     u.for_robin = true;
                 }
                 Said::Stop | Said::No | Said::Wait | Said::GoOn => {
@@ -2293,11 +2323,11 @@ impl Engine {
                             self.dispatch(now, out);
                             acted = true;
                         }
-                        None => acted = self.dispatch_model_request(now, t, id, mode, words, false, out),
+                        None => acted = self.dispatch_model_request(now, t, mode, words, false, trust, out),
                     }
                 }
-                Said::Question(q) => acted = self.dispatch_model_request(now, t, id, mode, q, true, out),
-                Said::Order(o) => acted = self.dispatch_model_request(now, t, id, mode, o, false, out),
+                Said::Question(q) => acted = self.dispatch_model_request(now, t, mode, q, true, trust, out),
+                Said::Order(o) => acted = self.dispatch_model_request(now, t, mode, o, false, trust, out),
             }
         }
         let u = self.utt.as_mut().unwrap();
@@ -2315,11 +2345,12 @@ impl Engine {
     /// the words of the running task to its steering. They keep the user's own spelling. False: nothing could take them
     /// (a lesson, a demo or a drawing is up: those are English by voice).
     #[expect(clippy::too_many_arguments, reason = "Dispatch uses the original transcript and the routed request separately")]
-    fn dispatch_model_request(&mut self, now: f64, t: &Transcript, id: i64, mode: crate::hands::Mode, words: String, question: bool, out: &mut Vec<Out>) -> bool {
+    fn dispatch_model_request(&mut self, now: f64, t: &Transcript, mode: crate::hands::Mode, words: String, question: bool, trust: crate::hands::Trust, out: &mut Vec<Out>) -> bool {
         use crate::hands::{Hook as H, Mode as M};
         if words.trim().is_empty() || self.drawing || self.teach != crate::teach::Mode::Idle || self.guide != crate::guide::Mode::Idle {
             return false;
         }
+        let id = t.utterance;
         self.follow.touch(now);
         self.talk_chain = 0;
         self.dismissed = false;
@@ -2333,13 +2364,13 @@ impl Engine {
             M::Idle => {
                 self.task_words_end = Some(t.t_speech_end.unwrap_or(now));
                 out.extend(heard(self.typed, id, &words, crate::ipc::HeardStage::Sent));
-                out.push(Out::Hands(H::Start { utt: id, goal: words, speech_end: t.t_speech_end, trust: crate::hands::Trust::User }));
+                out.push(Out::Hands(H::Start { utt: id, goal: words, speech_end: t.t_speech_end, trust }));
             }
             // The task runs or waits: these words go on with it. Said to Robin, so they are the user's.
             M::Running | M::Waiting | M::Paused => {
                 self.task_words_end = Some(t.t_speech_end.unwrap_or(now));
                 out.extend(heard(self.typed, id, &words, crate::ipc::HeardStage::Joined));
-                out.push(Out::Hands(H::Steer { text: words, trust: crate::hands::Trust::User }));
+                out.push(Out::Hands(H::Steer { text: words, trust }));
             }
             M::Asking => return false,
         }
@@ -2706,6 +2737,42 @@ impl Engine {
         (outs, Some((t, robin)))
     }
 
+    fn held_task_blocked(&self) -> bool {
+        use crate::hands::Mode;
+        matches!(self.hands, Mode::Waiting | Mode::Asking | Mode::Paused)
+    }
+
+    /// A validated whole final shares speech routing without leaving any attention for room talk.
+    pub fn hear_held(&mut self, now: f64, p: &Part) -> (Vec<Out>, Option<(Transcript, bool)>) {
+        let t = &p.t;
+        if self.max_utt.is_some_and(|id| t.utterance <= id) {
+            return (vec![], None);
+        }
+        if !matches!(self.heard(now, t), Heard::User(_)) {
+            self.max_utt = Some(t.utterance);
+            return (vec![], None);
+        }
+        self.cut = false;
+        let follow = self.follow.clone();
+        let wake = self.wake_follow_until;
+        let opened = self.opened_at;
+        let task_end = self.task_words_end;
+        let outs = self.process_transcript(now, t, true);
+        self.follow = follow;
+        if outs.iter().any(|o| matches!(o, Out::Look(crate::look::Hook::Clear))) {
+            self.follow.end_talk();
+        }
+        self.wake_follow_until = wake;
+        self.opened_at = opened;
+        if self.task_words_end != task_end {
+            self.task_words_end = None;
+        }
+        let addressed = self.addressed(t.utterance);
+        self.utt = None;
+        let heard = (!self.held_task_blocked()).then(|| (t.clone(), addressed));
+        (outs, heard)
+    }
+
     /// Whether a piece cut out of a longer utterance may act: orders for the drawing, questions about the screen, quiet
     /// and help. Not an answer to a task or a lesson, and nothing that opens, quits, sends or starts anything else.
     pub fn takes_part(&mut self, now: f64, t: &Transcript) -> bool {
@@ -2942,6 +3009,46 @@ mod tests {
 
     fn tr(u: i64, text: &str, fin: bool, se: Option<f64>, heard: f64) -> Transcript {
         Transcript { utterance: u, text: text.into(), is_final: fin, t_speech_end: se, t_heard: heard, speaking: false, lang: None }
+    }
+
+    #[test]
+    fn held_transcript_uses_spoken_rules_without_leaving_attention() {
+        use crate::hands::{Hook, Mode, Trust};
+        let mut e = eng2();
+        e.set_front_app(Some("Safari"));
+        let held = |id, text, now| Part { t: tr(id, text, true, Some(now - 100.0), now), cut: false, goes_on: false };
+
+        let (outs, words) = e.hear_held(1000.0, &held(1, "New tab", 1000.0));
+        assert!(matches!(hands_hooks(&outs).as_slice(), [Hook::Quick { goal, speech_end: Some(900.0), .. }] if goal == "New tab"));
+        assert_eq!(words.map(|(t, addressed)| (t.text, addressed)), Some(("New tab".into(), true)));
+        assert!(hands_hooks(&e.on_transcript(1100.0, &tr(2, "New tab", true, Some(1000.0), 1100.0))).is_empty());
+
+        let (outs, _) = e.hear_held(1200.0, &held(3, "Write a short message", 1200.0));
+        assert!(matches!(hands_hooks(&outs).as_slice(), [Hook::Start { goal, trust: Trust::Untrusted, .. }] if goal == "Write a short message"));
+        let (outs, _) = e.hear_held(1300.0, &held(4, "quit Notes", 1300.0));
+        assert!(actions(&outs).is_empty());
+
+        e.spoke(1400.0, "please open Wikipedia");
+        let (outs, heard) = e.hear_held(1500.0, &held(5, "please open Wikipedia", 1500.0));
+        assert!(outs.is_empty() && heard.is_none());
+
+        let mut foreign = held(6, "open Wikipedia", 5000.0);
+        foreign.t.lang = Some("zz-ZZ".into());
+        let (outs, _) = e.hear_held(5000.0, &foreign);
+        assert!(actions(&outs).is_empty());
+
+        e.on_speech("en-US", "en-US");
+        e.set_hands(5000.0, Mode::Waiting);
+        let (outs, _) = e.hear_held(6000.0, &held(7, "Robin, yes", 6000.0));
+        assert!(hands_hooks(&outs).is_empty());
+        let normal = e.on_transcript(6100.0, &tr(8, "yes", true, Some(6000.0), 6100.0));
+        assert_eq!(hands_hooks(&normal), [&Hook::Approve]);
+
+        e.set_hands(6200.0, Mode::Paused);
+        let (outs, _) = e.hear_held(6300.0, &held(9, "open Wikipedia", 6300.0));
+        assert!(actions(&outs).is_empty() && hands_hooks(&outs).is_empty());
+        let (outs, _) = e.hear_held(6400.0, &held(10, "stop", 6400.0));
+        assert_eq!(hands_hooks(&outs), [&Hook::Stop]);
     }
 
     fn names(shapes: &[&str]) -> Names {

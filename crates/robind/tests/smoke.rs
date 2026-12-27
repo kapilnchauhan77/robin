@@ -96,6 +96,76 @@ fn transcript(u: i64, text: &str, fin: bool, se: Option<f64>) -> serde_json::Val
 }
 
 #[test]
+fn held_transcript_is_one_spoken_order_on_bare_ipc() {
+    use serde_json::json;
+    let home = tempfile::Builder::new().prefix("ht").tempdir().unwrap();
+    let dir = home.path();
+    let socket = dir.join("r.sock");
+    let child = Command::new(env!("CARGO_BIN_EXE_robind"))
+        .args(["--socket", socket.to_str().unwrap(), "--audit", dir.join("audit").to_str().unwrap()])
+        .env_clear()
+        .env("HOME", dir)
+        .env("CFFIXED_USER_HOME", dir)
+        .env("ROBIN_SETTINGS", dir.join("settings.json"))
+        .env("ROBIN_EVAL", "1")
+        .env("ROBIN_CLAUDE", dir.join("no-claude"))
+        .env("ROBIN_CODEX", dir.join("no-codex"))
+        .env("ROBIN_SECURITY", dir.join("no-provider-store"))
+        .env("ROBIN_LOOK_SPARES", "0")
+        .stderr(std::process::Stdio::null())
+        .spawn().unwrap();
+    let _daemon = Daemon { child, dir: home.keep() };
+    let mut stream = connect(&socket);
+    send(&mut stream, json!({"type":"hello","version":"test"}));
+
+    let held = |id, final_seen, endpoint| {
+        let mut v = transcript(id, "open Wikipedia", final_seen, endpoint);
+        v["type"] = json!("held_transcript");
+        v
+    };
+    let command = |id| transcript(id, "open Wikipedia", true, Some(now_ms()));
+    let mut round = |frames: Vec<serde_json::Value>, expected: usize| {
+        for frame in frames {
+            send(&mut stream, frame);
+        }
+        send(&mut stream, json!({"type":"rule_check","id":77,"text":""}));
+        let mut actions = Vec::new();
+        loop {
+            let frame = recv(&mut stream, Duration::from_secs(3)).expect("IPC barrier");
+            match frame["type"].as_str() {
+                Some("rule_checked") => break,
+                Some("action") => {
+                    assert_eq!(frame["kind"], "open_url");
+                    assert_eq!(frame["url"], "https://www.wikipedia.org");
+                    actions.push(frame["id"].clone());
+                    // The daemon sees an interrupted action. There is no client that can open the URL.
+                    send(&mut stream, json!({"type":"action_result","id":frame["id"],"ok":false,"error":"interrupted","t_done":now_ms()}));
+                }
+                Some("capture_screen" | "act" | "choice_card") => panic!("unexpected effect during held IPC"),
+                _ => {}
+            }
+        }
+        assert_eq!(actions.len(), expected);
+    };
+
+    // Establish the connection before using its clock to stamp speech.
+    round(vec![], 0);
+    round(vec![held(1, false, Some(now_ms()))], 0);
+    let final_frame = held(1, true, Some(now_ms()));
+    round(vec![final_frame.clone()], 1);
+    round(vec![json!({"type":"user_input","kind":"esc"}), final_frame, command(1), command(2)], 0);
+    let mut speaking = held(5, true, Some(now_ms()));
+    speaking["speaking"] = json!(true);
+    let mut blank = held(6, true, Some(now_ms()));
+    blank["text"] = json!("  ... ");
+    round(vec![held(3, true, None), held(4, true, Some(now_ms() - 60_000.0)), speaking, blank,
+        held(7, true, Some(now_ms() + 60_000.0)), command(8)], 0);
+    round(vec![held(3, true, Some(now_ms())), held(8, true, Some(now_ms()))], 0);
+    round(vec![json!({"type":"listen","on":true}), command(9)], 1);
+    round(vec![json!({"type":"listen","on":false}), transcript(10, "Robin, open Wikipedia", true, Some(now_ms()))], 1);
+}
+
+#[test]
 fn wake_word_opens_calculator_and_others_are_ignored() {
     assert!(Path::new("/System/Applications/Calculator.app").exists(), "needs Calculator.app");
     let (_d, mut s, audit) = start();

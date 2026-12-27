@@ -22,6 +22,8 @@ use std::time::Instant;
 
 mod lines;
 #[cfg(test)]
+mod json_gestures;
+#[cfg(test)]
 mod notes_tests;
 pub(crate) use lines::private_host;
 pub use lines::{spares, system, Format};
@@ -403,7 +405,9 @@ Actions (one per turn):
 - {"kind":"type","text":"...","src":"user"} type into the focused element
 - {"kind":"key","keys":"cmd+n"} keys: "return", "esc", "tab", "down", "cmd+n", "cmd+shift+s"
 - {"kind":"click","x":100,"y":200,"el":"e3"} click at screenshot pixels, only when no element id works (canvas, web content)
-- {"kind":"scroll","dir":"down","amount":3,"el":"e9"}
+- {"kind":"click","el":"e3","button":"right"} right and middle buttons allow only a single click
+- {"kind":"click","el":"e3","count":2} left clicks allow a count of 1, 2 or 3. Add "mods":["cmd"] for a modifier (cmd, shift, alt, ctrl, fn)
+- {"kind":"scroll","dir":"down","amount":3,"el":"e9"} amount counts steps of three lines. For an exact number use "lines" (1 to 100) instead of "amount"
 - {"kind":"open_app","name":"Notes"}
 - {"kind":"open_url","url":"https://example.com","src":"user"}
 - {"kind":"wait","ms":1000} when the screen is still loading (at most 3000)
@@ -501,10 +505,29 @@ impl Action {
     }
 }
 
+/// What the model asked for beyond a plain click or a scroll counted in steps of three, checked before it gets here.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Gesture {
+    /// A button other than left, a count above 1 or modifiers: the wire of the same click in lines mode.
+    Click { button: &'static str, count: u8, mods: Vec<&'static str> },
+    /// A scroll of exactly this many lines.
+    Lines(u32),
+}
+
+impl Gesture {
+    /// Tells a double click from a single one when the same place is acted on twice (L7).
+    fn tag(&self) -> String {
+        match self {
+            Gesture::Click { button, count, mods } => format!("{button}{count}{}", mods.join("+")),
+            Gesture::Lines(n) => format!("lines{n}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Answer {
     /// One action. `done: true` alongside an action is ignored: done is decided on the next look (L6).
-    Act { say: String, action: Action, done: bool },
+    Act { say: String, action: Action, done: bool, how: Option<Gesture> },
     Done { say: String },
     /// `missing`: what the planner could not tell ("which repo"), for the card.
     Fail { reason: String, missing: Option<String> },
@@ -530,11 +553,95 @@ fn text_arg(v: &Value) -> Result<(String, Src), String> {
     Ok((text.to_string(), safety::src_of(v.get("src").and_then(Value::as_str))))
 }
 
-/// Validates one action object.
-pub fn parse_action(a: &Value) -> Result<Action, String> {
+/// The fields of a click variant. Another action that carries one would run without it.
+const CLICK_FIELDS: &[&str] = &["button", "count", "mods"];
+/// Other spellings of a click variant: no click takes them, and no other action may carry them.
+const CLICK_ALIASES: &[&str] = &["clicks", "click_count", "modifiers", "modifier", "double", "triple", "right", "middle"];
+/// Fields that ask for a key to be pressed more than once. One action presses one key.
+const REPEAT_FIELDS: &[&str] = &["times", "repeat", "repeats"];
+
+/// The value of a field that is there and not null.
+fn field<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
+    v.get(k).filter(|x| !x.is_null())
+}
+
+/// A whole number from `lo` to `hi`.
+fn whole(v: &Value, lo: f64, hi: f64) -> Option<u32> {
+    v.as_f64().filter(|x| x.fract() == 0.0 && (lo..=hi).contains(x)).map(|x| x as u32)
+}
+
+/// `el` of a click or a scroll: no value, or a name. Another type is no target, so it is no default one either.
+fn target_arg(a: &Value) -> Result<Option<String>, String> {
+    match field(a, "el") {
+        None | Some(Value::String(_)) => Ok(s(a, "el")),
+        Some(_) => Err("bad el".into()),
+    }
+}
+
+/// A click and what it asks beyond a plain left click, or the element alone when it has a variant.
+fn parse_click(a: &Value) -> Result<(Action, Option<Gesture>), String> {
+    let button = match field(a, "button") {
+        None => "left",
+        Some(v) => match v.as_str().map(|b| b.trim().to_lowercase()).as_deref() {
+            Some("left") => "left",
+            Some("right") => "right",
+            Some("middle") => "middle",
+            _ => return Err("button is left, right or middle".into()),
+        },
+    };
+    let count = match field(a, "count") {
+        None => 1,
+        Some(v) => whole(v, 1.0, 3.0).ok_or("count is 1, 2 or 3")? as u8,
+    };
+    let mut mods: Vec<&'static str> = vec![];
+    for m in field(a, "mods").map_or(Ok(&[][..]), |v| v.as_array().map(Vec::as_slice).ok_or("mods is a list"))? {
+        let m = m.as_str().and_then(|m| crate::lang::modifier(m.trim())).ok_or("a modifier is cmd, shift, alt, ctrl or fn")?;
+        if !mods.contains(&m) {
+            mods.push(m);
+        }
+    }
+    if button != "left" && count > 1 {
+        return Err("only a left click can be a double or triple click".into());
+    }
+    let how = (button != "left" || count > 1 || !mods.is_empty()).then_some(Gesture::Click { button, count, mods });
+    let el = target_arg(a)?;
+    let absent = |k| field(a, k).is_none();
+    match (n(a, "x"), n(a, "y"), el) {
+        (Some(x), Some(y), el) => Ok((Action::Click { x, y, el }, how)),
+        // A variant of a click on a listed element needs no point. Without a target it has nothing to go to.
+        (None, None, Some(el)) if how.is_some() && absent("x") && absent("y") => Ok((Action::Press { el }, how)),
+        (None, _, _) => Err("no x".into()),
+        _ => Err("no y".into()),
+    }
+}
+
+/// A scroll: in steps of three (`amount`, 1 to 10) or in lines (`lines`, 1 to 100), never a default for what was meant.
+fn parse_scroll(a: &Value) -> Result<(Action, Option<Gesture>), String> {
+    let dir = match field(a, "dir") {
+        None => "down".to_string(),
+        Some(v) => v.as_str().map(|d| d.trim().to_lowercase()).filter(|d| matches!(d.as_str(), "up" | "down")).ok_or("bad dir")?,
+    };
+    let (amount, how) = match (field(a, "amount"), field(a, "lines")) {
+        (Some(_), Some(_)) => return Err("scroll takes amount or lines, not both".into()),
+        (None, Some(v)) => {
+            let lines = whole(v, 1.0, 100.0).ok_or("lines is 1 to 100")?;
+            (lines, Some(Gesture::Lines(lines)))
+        }
+        (amount, None) => (amount.map_or(Some(3.0), Value::as_f64).ok_or("amount is a number")?.clamp(1.0, 10.0) as u32, None),
+    };
+    Ok((Action::Scroll { dir, amount, el: target_arg(a)? }, how))
+}
+
+/// Validates one action object, with the gesture it names when that is not a plain click or a scroll in steps of three.
+pub fn parse_action(a: &Value) -> Result<(Action, Option<Gesture>), String> {
     let kind = s(a, "kind").ok_or("no kind")?;
+    let named = |k: &&str| field(a, k).is_some();
+    if CLICK_ALIASES.iter().any(named) || kind != "click" && CLICK_FIELDS.iter().any(named) {
+        return Err("button, count and mods belong to click only".into());
+    }
     let el = || s(a, "el").ok_or_else(|| "no el".to_string());
-    Ok(match kind.as_str() {
+    let mut how = None;
+    let action = match kind.as_str() {
         "press" => Action::Press { el: el()? },
         "focus" => Action::Focus { el: el()? },
         "set_value" => {
@@ -550,16 +657,22 @@ pub fn parse_action(a: &Value) -> Result<Action, String> {
             if keys.len() > 40 {
                 return Err("bad keys".into());
             }
+            // "tab tab tab" and "tab*3" are several presses: one key would be a different action.
+            let repeated = keys.rsplit_once('*').is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if REPEAT_FIELDS.iter().any(named) || repeated || keys.split_whitespace().nth(1).is_some() {
+                return Err("one key per action".into());
+            }
             Action::Key { keys }
         }
-        "click" => Action::Click { x: n(a, "x").ok_or("no x")?, y: n(a, "y").ok_or("no y")?, el: s(a, "el") },
+        "click" => {
+            let (action, g) = parse_click(a)?;
+            how = g;
+            action
+        }
         "scroll" => {
-            let dir = s(a, "dir").unwrap_or_else(|| "down".into()).to_lowercase();
-            if !matches!(dir.as_str(), "up" | "down") {
-                return Err("bad dir".into());
-            }
-            let amount = n(a, "amount").unwrap_or(3.0).clamp(1.0, 10.0) as u32;
-            Action::Scroll { dir, amount, el: s(a, "el") }
+            let (action, g) = parse_scroll(a)?;
+            how = g;
+            action
         }
         "open_app" => Action::OpenApp { name: s(a, "name").ok_or("no name")? },
         "open_url" => {
@@ -577,7 +690,8 @@ pub fn parse_action(a: &Value) -> Result<Action, String> {
         },
         "wait" => Action::Wait { ms: (n(a, "ms").unwrap_or(1000.0).max(0.0) as u64).min(MAX_WAIT_MS) },
         _ => return Err("unknown kind".into()),
-    })
+    };
+    Ok((action, how))
 }
 
 /// The first JSON object in `text` (prose and code fences around it are skipped).
@@ -614,7 +728,7 @@ pub fn parse_answer(text: &str) -> Result<Answer, String> {
         return Ok(Answer::Ask { question, options });
     }
     match action {
-        Some(a) => Ok(Answer::Act { say, action: parse_action(a)?, done }),
+        Some(a) => parse_action(a).map(|(action, how)| Answer::Act { say, action, done, how }),
         None if done => Ok(Answer::Done { say }),
         None => Err("no action".into()),
     }
@@ -723,6 +837,27 @@ struct Planned {
     sig: Option<Sig>,
     /// What the card shows in place of the arguments, when they do not say what will happen.
     shown: Option<Value>,
+}
+
+impl Planned {
+    /// The wire of a click that is not a plain left click. True when it must ask: a right click opens a menu of the app,
+    /// so it needs a name to be judged by, and a bare point asks.
+    fn gesture_click(&mut self, button: &str, count: u8, mods: &[&str]) -> bool {
+        let asks = button == "right" && (self.label.trim().is_empty() || self.wire["el"].is_null());
+        let mut wire = json!({"kind": "click", "button": button, "count": count, "mods": mods});
+        for k in ["el", "x", "y", "under"] {
+            if !self.wire[k].is_null() {
+                wire[k] = self.wire[k].clone();
+            }
+        }
+        self.wire = wire;
+        asks
+    }
+
+    /// A scroll counted in lines: the app counts `amount` in steps of three.
+    fn gesture_lines(&mut self) {
+        self.wire["lines"] = self.wire["amount"].clone();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2344,7 +2479,7 @@ impl Hands {
         }
         // rules.md may say more since the card came up.
         // Checking the base action again must not turn an approved right click into a button press.
-        let custom = t.run.is_some() && (planned.wire.get("button").is_some() || planned.wire["kind"] == "scroll");
+        let custom = planned.wire.get("button").is_some() || planned.wire.get("lines").is_some() || t.run.is_some() && planned.wire["kind"] == "scroll";
         if let Some((mut p, _)) = self.judged(now, planned.action, out) {
             if custom {
                 p.wire = planned.wire;
@@ -2522,7 +2657,7 @@ impl Hands {
         if !q.at.holds(front) {
             return self.end(now, "stopped", "wrong_app", Some((QUICK_WRONG_APP, false)), out);
         }
-        self.on_action(now, q.action, out);
+        self.on_action(now, q.action, None, out);
     }
 
     /// A read of the window `open_app` opened. The look comes at once when the app is in front and two reads show the same
@@ -2618,7 +2753,7 @@ impl Hands {
                 let say = if say.is_empty() { "Done.".to_string() } else { say };
                 self.end(now, "done", "done", Some((&say, false)), out);
             }
-            Ok(Answer::Act { action, .. }) => self.on_action(now, action, out),
+            Ok(Answer::Act { action, how, .. }) => self.on_action(now, action, how, out),
         }
     }
 
@@ -2960,7 +3095,7 @@ impl Hands {
         None
     }
 
-    fn on_action(&mut self, now: f64, action: Action, out: &mut Vec<Out>) {
+    fn on_action(&mut self, now: f64, action: Action, how: Option<Gesture>, out: &mut Vec<Out>) {
         // Robin's own settings are in front (a look at them has no elements): the app would refuse this step, and an OK
         // for it would lead nowhere. A click or typing in the web page would ask for the OK again after each OK: this look
         // is not of the page. Opening an app, a page or another skill still works.
@@ -2980,7 +3115,20 @@ impl Hands {
         if matches!(&action, Action::OpenApp { name } if self.installed(name).is_none()) {
             self.rescan_apps();
         }
-        let Some(planned) = self.judged(now, action, out) else { return };
+        let Some(mut planned) = self.judged(now, action, out) else { return };
+        // What the model asked beyond the plain action goes on the wire after the check, which judged the action itself.
+        match &how {
+            Some(Gesture::Click { button, count, mods }) => {
+                if planned.0.gesture_click(button, *count, mods) && planned.1.is_none() {
+                    planned.1 = Some(Why::Consequential);
+                }
+            }
+            Some(Gesture::Lines(_)) => planned.0.gesture_lines(),
+            None => {}
+        }
+        if let (Some(sig), Some(how)) = (&mut planned.0.sig, &how) {
+            sig.arg = how.tag();
+        }
         let t = self.task.as_mut().unwrap();
         t.bad = 0;
         // L7: the same thing again. The fast model hands over at the first repeat, the second one ends the task.
@@ -3511,9 +3659,22 @@ mod tests {
     }
 
     #[test]
+    fn the_default_prompt_offers_clicks_the_planner_can_execute() {
+        let mut example = false;
+        for line in SYSTEM.lines().filter_map(|s| s.strip_prefix("- ")).filter(|s| s.starts_with(r#"{"kind":"click","#)) {
+            let action = first_object(line).expect("the example is a JSON action");
+            let answer = parse_answer(&json!({"action": action}).to_string()).unwrap_or_else(|e| panic!("{line}: {e}"));
+            if matches!(answer, Answer::Act { how: Some(Gesture::Click { .. }), .. }) {
+                example = true;
+            }
+        }
+        assert!(example, "show how to ask for a specific mouse gesture");
+    }
+
+    #[test]
     fn parse_tolerates_prose_and_fences() {
         let a = parse_answer("Sure.\n```json\n{\"say\":\"Pressing\",\"action\":{\"kind\":\"press\",\"el\":\"e12\"},\"done\":false}\n```\nok").unwrap();
-        assert_eq!(a, Answer::Act { say: "Pressing".into(), action: Action::Press { el: "e12".into() }, done: false });
+        assert_eq!(a, Answer::Act { say: "Pressing".into(), action: Action::Press { el: "e12".into() }, done: false, how: None });
         assert_eq!(parse_answer("{\"say\":\"All set.\",\"done\":true}").unwrap(), Answer::Done { say: "All set.".into() });
         assert_eq!(parse_answer("{\"fail\":\"no such app\"}").unwrap(), Answer::Fail { reason: "no such app".into(), missing: None });
         // a brace in prose before the JSON

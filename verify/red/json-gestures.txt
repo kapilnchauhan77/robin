@@ -1,0 +1,26 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q -p robind --lib -- hands::json_gestures hands::lines:: hands::tests::the_default_prompt_offers_clicks
+# defect: crates/robind/src/hands.rs:406 edit: Show the model a right double-click that the parser cannot execute.
+# exit: 101
+# digest: 7f70cb850e043c52
+FAIL  json-gestures. a planted defect made the check fail at crates/robind/src/hands.rs:406: edit: Show the model a right double-click that the parser cannot execute. (exit 101)
+running 92 tests
+....................................................................................... 87/92
+. 88/92
+hands::tests::the_default_prompt_offers_clicks_the_planner_can_execute --- FAILED
+...
+failures:
+
+---- hands::tests::the_default_prompt_offers_clicks_the_planner_can_execute stdout ----
+
+thread 'hands::tests::the_default_prompt_offers_clicks_the_planner_can_execute' (143652795) panicked at crates/robind/src/hands.rs:3658:98:
+{"kind":"click","el":"e3","button":"right","count":2} right and middle buttons allow only a single click: only a left click can be a double or triple click
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hands::tests::the_default_prompt_offers_clicks_the_planner_can_execute
+
+test result: FAILED. 91 passed; 1 failed; 0 ignored; 0 measured; 1523 filtered out; finished in 0.10s
+
+error: test failed, to rerun pass `-p robind --lib`

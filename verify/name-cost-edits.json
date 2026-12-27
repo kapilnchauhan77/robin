@@ -1,0 +1,26 @@
+[
+  {
+    "file": "crates/robind/src/grammar.rs",
+    "find": "current[j] = current[j].min(older[j - 2] + 1);",
+    "replace": "current[j] = current[j].min(older[j - 2] + 2);",
+    "why": "Charge two edits for an adjacent transposition and lose the GitHub match."
+  },
+  {
+    "file": "crates/robind/src/grammar.rs",
+    "find": "let limit = 2.min(target_len.max(name_len) / 4);",
+    "replace": "let limit = 2;",
+    "why": "Accept a two-edit typo of the six-character GitHub name."
+  },
+  {
+    "file": "crates/robind/src/grammar.rs",
+    "find": "if matches!(candidate, Candidate::Site { .. }) && index.exact(key).is_some() {",
+    "replace": "if matches!(candidate, Candidate::Site { .. }) && index.exact(key).is_some() && score == 0 {",
+    "why": "Count a site twice when a typo matches an installed app of the same name."
+  },
+  {
+    "file": "crates/robind/src/grammar.rs",
+    "find": "runner_up = previous_score;",
+    "replace": "runner_up = runner_up.max(previous_score);",
+    "why": "Forget the first candidate when a better one appears and open an ambiguous app."
+  }
+]

@@ -1214,3 +1214,6 @@ ts	id	event	commit	hash	note	result
 2026-12-27T20:04:00Z	phrase-cost-dispatch	run	8b16e1c	ec8efea62fc87717	exit 0, 39.9 s	holds
 2026-12-27T20:08:31Z	phrase-cost-dispatch	mutate	8b16e1c	ec8efea62fc87717	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/phrase-cost-dispatch.txt	killed 4 of 4
 2026-12-27T20:09:02Z	phrase-cost-dispatch	sync	8b16e1c	ec8efea62fc87717	Read all four focused failures on Predator for the changed exit, topic, history and provider checks. The three sampled cases and eight neighboring regressions passed. The release comparison preserved all 200 outcomes.	holds
+2026-12-27T20:12:00Z	name-cost-resolution	add	f4ac414	f423e20faf4c357f	Fuzzy open resolution returns the expected app or site for a unique match and refuses matches beyond the cutoff or with a close runner-up.	unchecked
+2026-12-27T20:12:04Z	name-cost-resolution	run	f4ac414	f423e20faf4c357f	exit 0, 47.6 s	holds
+2026-12-27T20:14:01Z	name-cost-resolution	mutate	f4ac414	f423e20faf4c357f	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/name-cost-resolution.txt	killed 4 of 4

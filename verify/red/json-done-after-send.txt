@@ -1,0 +1,27 @@
+# made by 100x verify mutate
+# command: CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target} PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 cargo test -q --locked --offline -p robind --lib -- a_done_after_an_approved_send_press a_send_press_the_app_could_not an_unrelated_step_or_new_words a_new_request_after_an_unsure done_still_ends_a_task approval_approve_deny
+# defect: crates/robind/src/hands.rs:2917 word: "AXCheckBox" becomes "pay"
+# exit: 101
+# digest: 29ec032843d5ebf8
+FAIL  json-done-after-send. a planted defect made the check fail at crates/robind/src/hands.rs:2917: word: "AXCheckBox" becomes "pay" (exit 101)
+running 6 tests
+..... 5/6
+hands::tests::done_still_ends_a_task_whose_steps_were_no_send_or_were_not_made --- FAILED
+
+failures:
+
+---- hands::tests::done_still_ends_a_task_whose_steps_were_no_send_or_were_not_made stdout ----
+
+thread 'hands::tests::done_still_ends_a_task_whose_steps_were_no_send_or_were_not_made' (143269781) panicked at crates/robind/src/hands.rs:6605:9:
+assertion `left == right` failed
+  left: String("failed")
+ right: "done"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hands::tests::done_still_ends_a_task_whose_steps_were_no_send_or_were_not_made
+
+test result: FAILED. 5 passed; 1 failed; 0 ignored; 0 measured; 1597 filtered out; finished in 0.16s
+
+error: test failed, to rerun pass `-p robind --lib`

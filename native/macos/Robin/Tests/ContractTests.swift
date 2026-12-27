@@ -131,18 +131,27 @@ extension Tests {
     // MARK: settings
 
     static func newSettings() throws {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../../../crates/robind/tests/fixtures/settings_state.json")
+        guard let message = (try? JSONSerialization.jsonObject(with: Data(contentsOf: url))) as? [String: Any] else {
+            return check(false, "could not read the Rust settings_state.json fixture as a JSON object")
+        }
         let m = SettingsModel(files: nil)
-        m.receive(fixture)
+        m.receive(message)
         check(m.number(.speechPauseMs) == 900 && m.text(.pointerSpeed) == "instant" && !m.isOn(.keepDrawings) && m.isOn(.instantCommands), "the new settings")
         check(m.value(.providers) == .object(["custom": .object(["base_url": .text("https://llm.example.com/v1"), "model": .text("org/model"), "images": .text("auto")])]), "a provider keeps the names of its fields")
-        let s = try decoded(fixture)
+        check(m.voiceAccuracy == .apple, "the reported voice_accuracy selects standard dictation")
+        let s = try decoded(message)
         check(s.problem(.talkKey) == "value", "what is wrong with a value")
-        for k in SettingKey.allCases where ![.brain, .speakAnswers, .voice, .ambientHelp, .notificationSummaries, .rememberPeople, .modelHands, .modelAnswers, .modelDrawing].contains(k) {
+        for k in SettingKey.allCases where ![.brain, .speakAnswers, .voice, .ambientHelp, .notificationSummaries, .rememberPeople, .modelHands, .modelAnswers, .modelDrawing, .plannerPreview].contains(k) {
             check(s.settings.newer[k] != nil, "\(k.rawValue) is read")
         }
-        let models = (fixture["models"] as? [String: [String: Any]]) ?? [:]
+        check(s.handsPlanner == .init(saved: .init(value: true, source: "file", problem: nil), active: false, overridden: false),
+              "hands_planner reports a saved choice of on, an active choice of off, and no override")
+        check(m.isOn(.plannerPreview) && m.plannerPreviewStatus == "The preview is off now. Restart Robin to turn it on.",
+              "the preview control shows the saved choice and explains when it takes effect")
+        let models = (message["models"] as? [String: [String: Any]]) ?? [:]
         check(s.models?.hands.active == models["hands"]?["active"] as? String && s.models?.hands.active != nil, "the model that runs")
-        check(s.choices?.count == (fixture["choices"] as? [Any])?.count && s.providers?.count == (fixture["providers"] as? [Any])?.count, "the choices and the providers")
+        check(s.choices?.count == (message["choices"] as? [Any])?.count && s.providers?.count == (message["providers"] as? [Any])?.count, "the choices and the providers")
 
         // An older robind sends none of it.
         let old = try decoded(change(fixture) { s in

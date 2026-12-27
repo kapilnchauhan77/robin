@@ -1188,9 +1188,12 @@ ts	id	event	commit	hash	note	result
 2026-12-27T18:17:01Z	intent-cost-routing	add	9284deb	d2f2777c5928a8f6	Typed and spoken source requests still start one trusted Hands task without a screen question and a repeated named stop reaches it once. At the matcher boundary, stop targets, literal ASCII phrase delimiters, the my-before-source rule and the screen-word veto keep accepting and refusing the same inputs.	unchecked
 2026-12-27T18:18:46Z	intent-cost-routing	run	9284deb	d2f2777c5928a8f6	exit 0, 42.4 s	holds
 2026-12-27T18:26:10Z	intent-cost-routing	mutate	9284deb	d2f2777c5928a8f6	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/intent-cost-routing.txt	killed 4 of 4
+2026-12-27T18:30:22Z	open-shortcut-presets	add	9284deb	9de55e92243f61ed	Only Open Robin with offers the four presets. Constructing the menu preserves the default or saved shortcut without registering or saving. Selecting an available preset updates only the open shortcut after confirmation. A refusal retains the working choice and supports retry. Custom open and hold recordings still use their own keys.	unchecked
+2026-12-27T18:31:54Z	open-shortcut-presets	run	9284deb	9de55e92243f61ed	exit 0, 179.4 s	holds
 2026-12-27T18:38:55Z	json-ink-single-action	add	9284deb	8074faab6cd7b172	Only a complete JSON annotation with one known action, supported colors and no duplicate, extra or conflicting fields can enter the overlay path, and mixed replies retry without emitting any bundled effects.	unchecked
 2026-12-27T18:38:56Z	json-ink-overlay-flow	add	9284deb	c72ed1f2e23cf23c	A current JSON mark or clear sends exactly one overlay message and requests the next task look within the action budget, while invalid targets and stale or cancelled replies send no overlay.	unchecked
 2026-12-27T18:39:10Z	json-ink-single-action	run	9284deb	8074faab6cd7b172	exit 0, 54.3 s	holds
 2026-12-27T18:40:05Z	json-ink-overlay-flow	run	9284deb	c72ed1f2e23cf23c	exit 0, 11.4 s	holds
 2026-12-27T18:42:14Z	json-ink-single-action	mutate	9284deb	8074faab6cd7b172	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/json-ink-single-action.txt	killed 1 of 1
 2026-12-27T18:44:44Z	json-ink-overlay-flow	mutate	9284deb	c72ed1f2e23cf23c	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/json-ink-overlay-flow.txt	killed 1 of 1
+2026-12-27T18:47:55Z	open-shortcut-presets	mutate	9284deb	9de55e92243f61ed	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/open-shortcut-presets.txt	killed 1 of 1

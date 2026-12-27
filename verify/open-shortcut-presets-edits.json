@@ -1,0 +1,8 @@
+[
+  {
+    "file": "native/macos/Robin/Sources/SettingsTasks.swift",
+    "find": "            if let chosen { model.setKey(key, chosen) }",
+    "replace": "            if let chosen { model.set(key, .text(chosen)) }",
+    "why": "Bypass key validation and registration when applying a preset."
+  }
+]

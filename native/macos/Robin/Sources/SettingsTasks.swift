@@ -414,11 +414,34 @@ struct KeyRow: View {
     /// What a row with no key says.
     var none = "Not set"
 
+    private static let openPresets: [Shortcut] = [
+        Shortcut(mods: [.ctrl, .alt], key: "space"),
+        Shortcut(mods: .ctrl, key: "space"),
+        Shortcut(mods: .alt, key: "space"),
+        Shortcut(mods: [.cmd, .shift], key: "space")
+    ]
+
+    var recorder: KeyRecorder {
+        let current = Shortcut(model.text(key) ?? "")
+        return KeyRecorder(name: title, shown: current?.symbols ?? none, presets: presetMenu(current)) {
+            model.setKey(key, $0)
+        }
+    }
+
+    private func presetMenu(_ current: Shortcut?) -> PopUp<String?>? {
+        guard key == .shortcut else { return nil }
+        let choices = Self.openPresets.map { (value: Optional($0.text), title: $0.symbols) }
+        let picked = current.flatMap { Self.openPresets.contains($0) ? $0.text : nil }
+        return PopUp(name: "\(title) presets", shown: "Presets", picked: picked, choices: choices) { chosen in
+            if let chosen { model.setKey(key, chosen) }
+        }
+    }
+
     var body: some View {
         let text = model.text(key) ?? ""
         SettingsRow(title: title, sub: sub, error: model.fault(row) ?? model.problem(key)) {
             SaveLabel(model: model, row: row)
-            KeyRecorder(name: title, shown: Shortcut(text)?.symbols ?? none) { model.setKey(key, $0) }
+            recorder
                 .disabled(!model.live)
             PushButton("Clear") { model.setKey(key, "") }
                 .disabled(!model.live || text.isEmpty)
@@ -432,6 +455,7 @@ struct KeyRow: View {
 struct KeyRecorder: View {
     var name: String
     var shown: String
+    var presets: PopUp<String?>?
     var record: (String) -> Void
     // Select the property wrapper on toolchains that ship the State macro declaration without its plugin.
     private typealias RecorderState<Value> = SwiftUI.State<Value>
@@ -445,6 +469,7 @@ struct KeyRecorder: View {
             PushButton(recording ? "Press the keys\u{2026}" : shown) { recording ? stop() : start() }
                 .accessibilityLabel("\(name), \(shown)")
                 .accessibilityHint(recording ? "Press the new keys, or Esc to cancel" : "Starts recording a new key combination")
+            if let presets { presets.disabled(recording) }
         }
         .onDisappear(perform: stop)
     }

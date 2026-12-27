@@ -714,12 +714,12 @@ pub(super) fn on_look(t: &mut Task, sc: &Screen) {
     }
 }
 
+pub(super) fn settle_after(base: Option<String>, stable: bool, own: Option<String>) -> Settle {
+    Settle { base, stable, own, max_ms: if stable { SETTLE_STABLE_MS } else { SETTLE_MS } }
+}
+
 /// The fields of a look of this task (3.1): ids that stay, a picture when needed, and the wait for a change.
 pub(super) fn task_look(t: &mut Task, cfg: &Config) -> TaskLook {
-    // The legacy default has no task-specific capture fields. An explicit setting must still apply.
-    if !t.ln.on && cfg.images && cfg.screenshots == Screenshots::Auto && cfg.width == 1280 {
-        return TaskLook::default();
-    }
     let first = t.ln.hash.is_none() && t.caps <= 1;
     let picture = match cfg.screenshots {
         _ if !cfg.images => Picture::No,
@@ -729,7 +729,7 @@ pub(super) fn task_look(t: &mut Task, cfg: &Config) -> TaskLook {
         Screenshots::Auto => Picture::Auto,
     };
     let stable = std::mem::take(&mut t.ln.stable);
-    let settle = (!first && t.ln.acted).then(|| Settle { base: t.ln.hash.clone(), stable, own: t.ln.own.take(), max_ms: if stable { SETTLE_STABLE_MS } else { SETTLE_MS } });
+    let settle = (!first && t.ln.acted).then(|| settle_after(t.ln.hash.clone(), stable, t.ln.own.take()));
     t.ln.acted_was = std::mem::take(&mut t.ln.acted);
     t.ln.picture = false;
     t.ln.own = None;
@@ -2528,14 +2528,14 @@ mod tests {
         if label != "Body" {
             fields.push(el("e11", "AXTextArea", "Body", 100.0, 200.0));
         }
-        let (id, look) = cap(&start).unwrap();
+        let (id, _) = cap(&start).unwrap();
         let mut sc = screen(&id, "Mail", fields);
         sc.window_title = Some("Re: Meeting".into());
         if legacy {
-            assert!(look.task.is_none());
             sc.task = None;
             sc.pid = None;
             sc.window = None;
+            sc.hash = None;
         }
         h.on_screen(1050.0, &sc);
         let job = h.take_jobs().remove(0);
@@ -2556,16 +2556,38 @@ mod tests {
         edited.pid = sc.pid;
         edited.window = sc.window;
         let mut out = result(h, 1200.0, &actions[0].0, Some(edited));
-        if h.format() == Format::Lines {
+        let screen_at = if h.format() == Format::Lines {
             out.extend(end_stream(h, 1210.0, &job));
-        } else {
+            1500.0
+        } else if legacy {
+            assert!(cap(&out).is_none(), "legacy Mail waits before looking again");
             out.extend(h.tick(1200.0 + STEP_WAIT_MS));
+            1500.0
+        } else {
+            1250.0
+        };
+        let (id, look) = cap(&out).expect("look after typing");
+        assert_ne!(id, sc.id);
+        sc.id = id;
+        if h.format() == Format::Json {
+            if legacy {
+                assert!(look.settle.is_none());
+            } else {
+                assert_eq!(look.task, sc.task);
+                let settle = look.settle.expect("task-scoped Mail settles before replanning");
+                assert_eq!(settle.base, sc.hash);
+                assert_eq!(settle.own.as_deref(), Some("e9"));
+                // The new status changes the screen even when the typed field's value is ignored.
+                sc.elements.push(el("e12", "AXStaticText", "Saving draft", 200.0, 10.0));
+                sc.snapshot = Some("s2".into());
+                sc.hash = Some("9f3a0c13".into());
+                sc.settled = Some(Settled::Changed);
+            }
         }
-        sc.id = cap(&out).expect("look after typing").0;
         sc.elements[0].value = Some(body.into());
         sc.elements[0].value_len = body.chars().count() as u64;
         before_look(h, &mut sc);
-        let out = h.on_screen(1500.0, &sc);
+        let out = h.on_screen(screen_at, &sc);
         (sc, out)
     }
 
@@ -3971,7 +3993,9 @@ mod tests {
         let mut h = Hands::new(AppIndex::from_entries(vec![]));
         let o = h.on_hook(1000.0, &Hook::Start { utt: 1, goal: "type hello".into(), speech_end: None, trust: Default::default() });
         let (id, look) = cap(&o).unwrap();
-        assert_eq!(look, TaskLook::default(), "a look as every other part asks for it");
+        assert_eq!(look.picture, Some(Picture::Yes));
+        assert_eq!(look.width, Some(1280));
+        assert!(look.task.is_some() && look.settle.is_none());
         h.on_screen(1050.0, &screen(&id, "Notes", notes_els()));
         let job = h.take_jobs().pop().unwrap();
         assert!(job.fresh.is_none());

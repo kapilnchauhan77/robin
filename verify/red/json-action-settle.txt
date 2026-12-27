@@ -1,0 +1,86 @@
+# made by 100x verify mutate
+# command: if test -n "${CARGO_TARGET_DIR:-}" && ! test -d "$CARGO_TARGET_DIR"; then echo "Assigned Cargo target unavailable" >&2; exit 1; fi; export PATH="$HOME/.cargo/bin:$PATH" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 && robin_test_home=$(mktemp -d "${TMPDIR:-/tmp}/robin-settle27.XXXXXX") && trap 'rmdir "$robin_test_home" 2>/dev/null || true' EXIT && HOME="$robin_test_home" SLOTS=2 SLOT_WAIT=43200 slot rtk bypass cargo test --locked --offline -q -p robind --lib -- hands::tests::json_settle_ hands::tests::a_task_acts_waits_looks_again_and_ends_on_done hands::tests::open_app_looks_when_the_window_is_ready hands::tests::tab_focus_wire_is_reserved_for_the_exact_quick_key hands::tests::a_done_after_an_approved_send_press_is_not_a_success_whatever_the_screen_shows hands::lines::tests::a_task_with_the_json_format_is_untouched_by_all_this hands::lines::tests::task_picture_policy hands::lines::tests::pending_reply hands::lines::tests::reply_wording
+# defect: crates/robind/src/hands.rs:3882 edit: Restore the fixed wait even after a successful identifiable action.
+# exit: 101
+# digest: d68ccf4cf27ba1fc
+FAIL  json-action-settle. a planted defect made the check fail at crates/robind/src/hands.rs:3882: edit: Restore the fixed wait even after a successful identifiable action. (exit 101)
+running 23 tests
+.. 2/23
+hands::lines::tests::pending_reply_stops_after_a_second_bare_done --- FAILED
+. 4/23
+hands::lines::tests::pending_reply_requires_an_edit_in_the_body --- FAILED
+.. 7/23
+hands::lines::tests::reply_wording_delivery_modifiers_keep_the_draft --- FAILED
+. 9/23
+hands::lines::tests::reply_wording_unattempted_delivery_is_never_reported_as_sent --- FAILED
+.... 14/23
+hands::tests::json_settle_cropped_click_uses_fresh_coordinates_and_snapshot --- FAILED
+hands::tests::json_settle_discards_an_interrupted_look_and_resumes_with_a_new_one --- FAILED
+. 17/23
+hands::tests::json_settle_plans_early_only_after_its_fresh_task_reply --- FAILED
+hands::tests::json_settle_return_requests_stable_text_only_look --- FAILED
+hands::tests::json_settle_uses_a_delayed_new_capture_when_the_reply_cannot_be_verified --- FAILED
+...
+failures:
+
+---- hands::lines::tests::pending_reply_stops_after_a_second_bare_done stdout ----
+
+thread 'hands::lines::tests::pending_reply_stops_after_a_second_bare_done' (152671128) panicked at crates/robind/src/hands/lines.rs:2569:36:
+look after typing
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- hands::lines::tests::pending_reply_requires_an_edit_in_the_body stdout ----
+
+thread 'hands::lines::tests::pending_reply_requires_an_edit_in_the_body' (152671120) panicked at crates/robind/src/hands/lines.rs:2569:36:
+look after typing
+
+---- hands::lines::tests::reply_wording_delivery_modifiers_keep_the_draft stdout ----
+
+thread 'hands::lines::tests::reply_wording_delivery_modifiers_keep_the_draft' (152671134) panicked at crates/robind/src/hands/lines.rs:2569:36:
+look after typing
+
+---- hands::lines::tests::reply_wording_unattempted_delivery_is_never_reported_as_sent stdout ----
+
+thread 'hands::lines::tests::reply_wording_unattempted_delivery_is_never_reported_as_sent' (152671135) panicked at crates/robind/src/hands/lines.rs:2569:36:
+look after typing
+
+---- hands::tests::json_settle_cropped_click_uses_fresh_coordinates_and_snapshot stdout ----
+
+thread 'hands::tests::json_settle_cropped_click_uses_fresh_coordinates_and_snapshot' (152671142) panicked at crates/robind/src/hands.rs:4114:130:
+capture
+
+---- hands::tests::json_settle_discards_an_interrupted_look_and_resumes_with_a_new_one stdout ----
+
+thread 'hands::tests::json_settle_discards_an_interrupted_look_and_resumes_with_a_new_one' (152671144) panicked at crates/robind/src/hands.rs:4114:130:
+capture
+
+---- hands::tests::json_settle_plans_early_only_after_its_fresh_task_reply stdout ----
+
+thread 'hands::tests::json_settle_plans_early_only_after_its_fresh_task_reply' (152671147) panicked at crates/robind/src/hands.rs:7453:12:
+a fresh capture
+
+---- hands::tests::json_settle_return_requests_stable_text_only_look stdout ----
+
+thread 'hands::tests::json_settle_return_requests_stable_text_only_look' (152671149) panicked at crates/robind/src/hands.rs:7453:12:
+a fresh capture
+
+---- hands::tests::json_settle_uses_a_delayed_new_capture_when_the_reply_cannot_be_verified stdout ----
+
+thread 'hands::tests::json_settle_uses_a_delayed_new_capture_when_the_reply_cannot_be_verified' (152671150) panicked at crates/robind/src/hands.rs:4114:130:
+capture
+
+
+failures:
+    hands::lines::tests::pending_reply_requires_an_edit_in_the_body
+    hands::lines::tests::pending_reply_stops_after_a_second_bare_done
+    hands::lines::tests::reply_wording_delivery_modifiers_keep_the_draft
+    hands::lines::tests::reply_wording_unattempted_delivery_is_never_reported_as_sent
+    hands::tests::json_settle_cropped_click_uses_fresh_coordinates_and_snapshot
+    hands::tests::json_settle_discards_an_interrupted_look_and_resumes_with_a_new_one
+    hands::tests::json_settle_plans_early_only_after_its_fresh_task_reply
+    hands::tests::json_settle_return_requests_stable_text_only_look
+    hands::tests::json_settle_uses_a_delayed_new_capture_when_the_reply_cannot_be_verified
+
+test result: FAILED. 14 passed; 9 failed; 0 ignored; 0 measured; 1720 filtered out; finished in 0.03s
+
+error: test failed, to rerun pass `-p robind --lib`

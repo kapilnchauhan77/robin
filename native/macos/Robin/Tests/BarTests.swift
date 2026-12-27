@@ -6,8 +6,8 @@ import AppKit
 
 @MainActor
 final class BarFakeKeys: GlobalKeys {
-    var onPress: (BarKey) -> Void = { _ in }
-    var onRelease: (BarKey) -> Void = { _ in }
+    var onPress: (BarKey, Double) -> Void = { _, _ in }
+    var onRelease: (BarKey, Double) -> Void = { _, _ in }
     var on: [BarKey: Shortcut] = [:]
     /// Combinations that "another app" has.
     var taken: Set<String> = []
@@ -101,21 +101,18 @@ extension Tests {
 
     private static func theShortcut() {
         let r = BarRig()
-        r.keys.onPress(.open)
+        r.keys.onPress(.open, nowMs())
         check(r.bar.mode == .open && r.panel.keyed == 1 && r.bar.hasKeyboard && r.covers == [true], "the shortcut opens the bar with the keyboard")
         check(r.types == ["bar"] && r.sent.all[0]["focus"] as? Bool == true, "and robind hears that the bar has it")
-        r.keys.onPress(.open)
+        r.keys.onPress(.open, nowMs())
         check(r.bar.mode == .closed && !r.panel.key && !r.bar.hasKeyboard && r.covers == [true, false], "again: it closes and the keyboard goes back")
         check(r.sent.all.last?["focus"] as? Bool == false && r.types == ["bar", "bar"], "robind hears that too, once")
         r.bar.open(keyboard: false)
         check(r.panel.keyed == 1 && !r.bar.hasKeyboard, "the menu or a finished task can open it without the keyboard")
-        r.keys.onPress(.open)
+        r.keys.onPress(.open, nowMs())
         check(r.bar.mode == .open && r.panel.keyed == 2 && r.bar.hasKeyboard, "an open bar without the keyboard is given it")
-        r.keys.onPress(.talk)
-        r.keys.onRelease(.talk)
-        check(r.sent.all.suffix(2).map { $0["type"] as? String } == ["listen", "listen"] && r.sent.all.suffix(2).map { $0["on"] as? Bool } == [true, false], "the key to hold listens while it is held")
         let sent = r.sent.all.count
-        r.keys.onRelease(.open)
+        r.keys.onRelease(.open, nowMs())
         check(r.sent.all.count == sent, "letting go of the shortcut does nothing")
     }
 

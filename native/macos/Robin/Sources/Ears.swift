@@ -146,22 +146,157 @@ final class Ears: @unchecked Sendable {
     private var waitingFor: String?
     /// `speech_pause_ms`: how long a plain sentence or a task waits for more before it is sent ([`quietMs`]).
     var pauseMs: Double?
-    /// The talk key is down: quiet does not end the sentence, letting go does (`talkKey(down:)`).
-    private var holding = false
-    private var released = false
-    /// Hold to talk. While the key is down no pause ends a sentence. When it goes up, the sentence ends at once.
-    func talkKey(down: Bool) {
+    private struct HeldSpeech {
+        let id = UUID()
+        let pressed: Double
+        let context: Daemon.SpeechContext
+        let analyzerStart: Double
+        var released: Double?
+        var audioEnd: Double?
+        var text = ""
+        var volatileEnd: Double?
+        var finalEnd: Double?
+        var legacyGap = false
+        var latestVoiceStart: Double?
+    }
+
+    private let heldTracker = EnergyTracker()
+    private var heldSpeech: HeldSpeech?
+    // A cancelled capture stays silent until the corresponding physical key comes up.
+    private var talkDown = false
+    private var audioAfterHold: Double?
+    private var finalizeHeldAnalyzer: (@Sendable (Double) async -> Bool)?
+
+    func talkKey(_ event: TalkKeyEvent) {
         lock.withLock {
-            let wasHolding = holding
-            holding = down
-            if usesLegacy {
-                if down, !wasHolding { cancelLegacyTurn() }
-                if wasHolding, !down { endLegacyTurnIfNeeded(tracker.speechEndMs, keyReleased: true) }
-            } else {
-                released = !down
+            switch event {
+            case .press(let time):
+                guard !talkDown, time.isFinite, time > 0, time <= nowMs() else { return }
+                if heldSpeech != nil { invalidateHeldSpeech() }
+                guard canCaptureHeldSpeech(), let context = daemon.heldSpeechContext else { return }
+                talkDown = true
+                if usesLegacy { cancelLegacyTurn() }
+                else {
+                    startOver()
+                    forgetAudio()
+                    lastText = ""; sentEnd = nil; lastEndSeen = nil
+                    utterance += 1
+                }
+                tracker.reset()
+                heldTracker.reset()
+                heldSpeech = HeldSpeech(pressed: time, context: context, analyzerStart: given)
+            case .release(let time):
+                guard talkDown else { return }
+                talkDown = false
+                audioAfterHold = time.isFinite ? time : nowMs()
+                releaseHeldSpeech(at: time)
+            case .cancel:
+                if talkDown || heldSpeech != nil { audioAfterHold = nowMs() }
+                talkDown = false
+                invalidateHeldSpeech()
             }
         }
     }
+
+    private func canCaptureHeldSpeech() -> Bool {
+        guard !paused, reviewPause == nil, audioFile == nil, !runningLocale.isEmpty else { return false }
+        #if ROBIN_COMPATIBILITY_TESTS
+        if heldAnalyzerFixture && !usesLegacy { return finalizeHeldAnalyzer != nil }
+        #endif
+        guard injectedLegacyInput != nil ||
+            (flowing && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized) else { return false }
+        if usesLegacy { return legacyEnabled && legacyReady && !legacyMicChanging && legacyRecognizer?.ready == true }
+        return inputCont != nil && !behind && held == nil && !restartScheduled && nowMs() >= dropUntil &&
+            analyzerConnection == daemon.currentConnection && languageAtStart == languageRevision && finalizeHeldAnalyzer != nil
+    }
+
+    // These transitions run under the same lock as audio delivery and recognizer callbacks.
+    private func invalidateHeldSpeech() {
+        daemon.cancelHeldSpeech()
+        clearHeldSpeech()
+    }
+
+    private func clearHeldSpeech() {
+        guard heldSpeech != nil else { return }
+        heldSpeech = nil
+        if usesLegacy { cancelLegacyTurn() }
+        else {
+            discardAnalyzerThrough = given
+            forgetAudio()
+            tracker.reset()
+        }
+    }
+
+    private func releaseHeldSpeech(at time: Double) {
+        guard let turn = heldSpeech, let audioEnd = turn.audioEnd, time.isFinite,
+              time >= audioEnd, time > turn.pressed, time <= nowMs(), nowMs() <= time + Daemon.heldFinalWindowMs,
+              heldTracker.loud(since: turn.pressed), canCaptureHeldSpeech(), turn.context == daemon.heldSpeechContext else {
+            clearHeldSpeech()
+            return
+        }
+        heldSpeech?.released = time
+        let id = turn.id
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, (time + Daemon.heldFinalWindowMs - nowMs()) / 1000)) { [weak self] in
+            guard let self else { return }
+            lock.withLock { if heldSpeech?.id == id { clearHeldSpeech() } }
+        }
+
+        if usesLegacy {
+            switch legacyTurn?.state {
+            case .capturing?:
+                legacyTurn?.state = .ending(time)
+                legacyCapture?.finish()
+            case .earlyFinal(let fragment)?:
+                completeHeldSpeech(Ears.join(turn.text, fragment))
+            case .incomplete?:
+                clearHeldSpeech()
+                daemon.notHeard()
+            case nil:
+                completeHeldSpeech(turn.text)
+            case .ending?:
+                clearHeldSpeech()
+            }
+            return
+        }
+
+        guard let finalizeHeldAnalyzer else { clearHeldSpeech(); return }
+        let through = given
+        Task { [weak self] in
+            let finalized = await finalizeHeldAnalyzer(through)
+            // Final results are delivered on the reader task, independently of the finalize call.
+            try? await Task.sleep(for: .milliseconds(50))
+            while let self {
+                let waiting = lock.withLock {
+                    guard let current = heldSpeech, current.id == id else { return false }
+                    guard finalized, nowMs() <= time + Daemon.heldFinalWindowMs,
+                          current.context == daemon.heldSpeechContext else {
+                        clearHeldSpeech()
+                        return false
+                    }
+                    guard current.volatileEnd == nil, let finalEnd = current.finalEnd,
+                          let lastVoice = current.latestVoiceStart, finalEnd > lastVoice else { return true }
+                    completeHeldSpeech(current.text)
+                    return false
+                }
+                if !waiting { return }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
+    }
+
+    private func completeHeldSpeech(_ text: String) {
+        guard let turn = heldSpeech, let end = turn.released else { return }
+        let heard = nowMs()
+        clearHeldSpeech()
+        guard Ears.hasWords(text), heard >= end, heard <= end + Daemon.heldFinalWindowMs,
+              canCaptureHeldSpeech(), turn.context == daemon.heldSpeechContext else { return }
+        let id = utterance
+        utterance += 1
+        log("held transcript u=\(id) words=\(wordCount(text))")
+        daemon.send(tagged(["type": "held_transcript", "utterance": id, "text": text, "final": true,
+                            "t_speech_end": end, "t_heard": heard]), speech: turn.context)
+    }
+
     /// The recogniser closes an utterance only after about 1.5 s of quiet. After this much quiet following speech the
     /// analyzer is told to finalise at once, so the final text (which quit needs) arrives soon after the speaker
     /// stops. Not sooner: a finalise freezes the text, and a short pause inside a sentence then locks in words the
@@ -438,6 +573,7 @@ final class Ears: @unchecked Sendable {
 
     /// Paused: what was being said is not acted on, now or after the resume. Under the lock.
     private func dropOpenUtterance() {
+        invalidateHeldSpeech()
         committed = ""; volatileText = ""; lastText = ""; ended = []
         lastEndSeen = nil; sentEnd = nil; finalizing = false
         utterance += 1
@@ -544,7 +680,7 @@ final class Ears: @unchecked Sendable {
 
     func daemonConnectionChanged() {
         if usesLegacy {
-            lock.withLock { cancelLegacyTurn() }
+            lock.withLock { invalidateHeldSpeech(); cancelLegacyTurn() }
         } else if #available(macOS 26, *) {
             let restart = lock.withLock {
                 guard stopAnalyzer != nil, analyzerConnection != daemon.currentConnection else { return false }
@@ -569,6 +705,7 @@ final class Ears: @unchecked Sendable {
             if retryAfterMicRebuild {
                 guard !paused, reviewPause == nil, legacyEnabled, legacyReady, needsEnglishRetry() else { return nil }
             }
+            invalidateHeldSpeech()
             cancelLegacyTurn()
             legacyReady = false
             legacyRecognizer = nil
@@ -669,20 +806,48 @@ final class Ears: @unchecked Sendable {
                 DispatchQueue.main.async { self.refreshLegacy() }
                 return
             }
-            legacyID += 1
-            let id = legacyID
-            legacyTurn = LegacySpeechTurn(id: id, context: context, started: now)
-            legacyCapture = recognizer.capture(context: legacyContext) { [weak self] text, final, failure in
-                self?.receiveLegacy(id: id, text: text, final: final, failure: failure)
-            }
+            startLegacyCapture(recognizer, context: context, at: now)
         }
+        appendLegacy(buffer, at: now)
+    }
+
+    private func startLegacyCapture(_ recognizer: any LegacySpeechRecognizer, context: Daemon.SpeechContext, at time: Double) {
+        legacyID += 1
+        let id = legacyID
+        legacyTurn = LegacySpeechTurn(id: id, context: context, started: time)
+        legacyCapture = recognizer.capture(context: legacyContext) { [weak self] text, final, failure in
+            self?.receiveLegacy(id: id, text: text, final: final, failure: failure)
+        }
+    }
+
+    private func appendLegacy(_ buffer: AVAudioPCMBuffer, at time: Double) {
         if case .capturing? = legacyTurn?.state {
-            legacyTurn?.appendedAt = now
+            legacyTurn?.appendedAt = time
             legacyCapture?.append(buffer)
         }
     }
 
-    private func endLegacyTurnIfNeeded(_ end: Double?, force: Bool = false, keyReleased: Bool = false) {
+    private func feedHeldLegacy(_ buffer: AVAudioPCMBuffer, end: Double, loud: Bool) {
+        guard let recognizer = legacyRecognizer, let context = daemon.speechContext else { return }
+        if case .earlyFinal(let fragment)? = legacyTurn?.state {
+            if heldTracker.speechEndMs != nil { heldSpeech?.legacyGap = true }
+            guard loud else { return }
+            guard heldSpeech?.legacyGap == true else {
+                legacyTurn?.state = .incomplete
+                return
+            }
+            let prefix = heldSpeech?.text ?? ""
+            heldSpeech?.text = Ears.join(prefix, fragment)
+            heldSpeech?.legacyGap = false
+            startLegacyCapture(recognizer, context: context, at: end)
+        } else if legacyTurn == nil {
+            guard loud, nowMs() >= legacyRetryAt else { return }
+            startLegacyCapture(recognizer, context: context, at: end)
+        }
+        appendLegacy(buffer, at: end)
+    }
+
+    private func endLegacyTurnIfNeeded(_ end: Double?, force: Bool = false) {
         guard !paused, let turn = legacyTurn else { return }
         let now = nowMs()
         var state = turn.state
@@ -698,7 +863,7 @@ final class Ears: @unchecked Sendable {
             legacyCapture?.cancel()
             legacyCapture = nil
         }
-        guard !holding || force, let endpoint = end ?? (keyReleased || force ? now : nil) else { return }
+        guard let endpoint = end ?? (force ? now : nil) else { return }
         let quietMs: Double
         switch state {
         case .capturing: quietMs = finalizeMs(turn.partial)
@@ -706,7 +871,7 @@ final class Ears: @unchecked Sendable {
         case .incomplete: quietMs = Ears.longestQuietMs
         case .ending: return
         }
-        guard force || keyReleased || now - endpoint >= quietMs else { return }
+        guard force || now - endpoint >= quietMs else { return }
         guard legacyEnabled, turn.context == daemon.speechContext, !daemon.voiceInRoom else {
             cancelLegacyTurn()
             return
@@ -745,6 +910,27 @@ final class Ears: @unchecked Sendable {
         lock.withLock {
             guard !paused, legacyCapture != nil, let turn = legacyTurn, turn.id == id,
                   turn.context == daemon.speechContext else { return }
+            if let held = heldSpeech {
+                guard held.context == daemon.heldSpeechContext else { clearHeldSpeech(); return }
+                if failure == nil {
+                    if final {
+                        let fragment = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        switch turn.state {
+                        case .ending:
+                            if Ears.hasWords(fragment) { completeHeldSpeech(Ears.join(held.text, fragment)) }
+                            else { clearHeldSpeech() }
+                        case .capturing:
+                            legacyCapture = nil
+                            legacyTurn?.state = Ears.hasWords(fragment) ? .earlyFinal(fragment) : .incomplete
+                            heldSpeech?.legacyGap = heldTracker.speechEndMs != nil
+                        case .earlyFinal, .incomplete:
+                            break
+                        }
+                    }
+                    return
+                }
+                clearHeldSpeech()
+            }
             if let failure {
                 cancelLegacyTurn()
                 if case .unavailable = failure {
@@ -865,6 +1051,7 @@ final class Ears: @unchecked Sendable {
             if !same {
                 languageRevision += 1
                 if usesLegacy {
+                    invalidateHeldSpeech()
                     legacyConfiguration += 1
                     legacyReady = false
                     cancelLegacyTurn()
@@ -973,6 +1160,13 @@ final class Ears: @unchecked Sendable {
             stopAnalyzer = { await an.cancelAndFinishNow() }
             finishAnalyzer = { try? await an.finalizeAndFinishThroughEndOfInput() }
             forceFinal = { try? await an.finalize(through: nil) }
+            let sampleRate = CMTimeScale(fmt.sampleRate)
+            finalizeHeldAnalyzer = { through in
+                do {
+                    try await an.finalize(through: CMTime(seconds: through, preferredTimescale: sampleRate))
+                    return true
+                } catch { return false }
+            }
             reader = task
             release(to: cont)
             return true
@@ -1014,6 +1208,7 @@ final class Ears: @unchecked Sendable {
     func recogniserFailed(only id: Int? = nil) -> Bool {
         lock.lock(); defer { lock.unlock() }
         if let id, id != recogniser { return false }
+        invalidateHeldSpeech()
         recogniser += 1
         inputCont?.finish(); inputCont = nil
         var order: Double?
@@ -1160,6 +1355,8 @@ final class Ears: @unchecked Sendable {
                     restartScheduled = true
                 }
                 let old = (inputCont, reader, stopAnalyzer)
+                invalidateHeldSpeech()
+                finalizeHeldAnalyzer = nil
                 lastRestart = Date(); flowing = false
                 inputCont = nil; reader = nil; stopAnalyzer = nil; finishAnalyzer = nil; forceFinal = nil
                 runningLocale = ""
@@ -1216,9 +1413,8 @@ final class Ears: @unchecked Sendable {
         return min(longestQuietMs, base + (more ? moreAfterNeedsMoreMs : 0))
     }
 
-    /// Quiet after speech before the utterance is closed, by what it says so far. With the talk key down never.
+    /// Quiet after ordinary speech before the utterance is closed, by what it says so far.
     private func finalizeMs(_ text: String) -> Double {
-        if holding { return 3_600_000 }
         return Ears.quietMs(text, setting: pauseMs, plain: finalizeEnvMs, command: finalizeCommandMs, quit: finalizeQuitMs)
     }
 
@@ -1280,13 +1476,17 @@ final class Ears: @unchecked Sendable {
         if let recognizerID {
             guard recognizerID == recogniser, languageAtStart == languageRevision,
                   analyzerConnection == daemon.currentConnection else { return }
-            if let discardAnalyzerThrough {
-                let words = parts.filter { Ears.hasWords($0.text) }
-                guard !words.isEmpty, words.allSatisfy({ $0.start >= discardAnalyzerThrough }) else { return }
-            }
         }
         if let locale, staleLanguage(locale) { return }
         if paused || heard < dropUntil { return }
+        if talkDown || heldSpeech != nil {
+            if recognizerID != nil, locale != nil { receiveHeldAnalyzer(t, final: final, parts: parts) }
+            return
+        }
+        if recognizerID != nil, let discardAnalyzerThrough {
+            let words = parts.filter { Ears.hasWords($0.text) }
+            guard !words.isEmpty, words.allSatisfy({ $0.start >= discardAnalyzerThrough }) else { return }
+        }
         let end = utterance == keptUtterance ? nil : quiet
         if !t.isEmpty { results += 1 }
         if utterance == keptUtterance && !t.isEmpty && !parts.isEmpty {
@@ -1319,6 +1519,46 @@ final class Ears: @unchecked Sendable {
             sendPartial(Ears.join(committed, t), end: end, heard: heard)
         }
     }
+
+    private func receiveHeldAnalyzer(_ text: String, final: Bool, parts: [Part]) {
+        guard let turn = heldSpeech, turn.context == daemon.heldSpeechContext else { clearHeldSpeech(); return }
+        let words = parts.filter { Self.hasWords($0.text) }
+        guard let end = words.last?.end, end > (turn.finalEnd ?? turn.analyzerStart) else { return }
+        guard words.allSatisfy({
+            $0.start.isFinite && $0.end.isFinite && $0.start >= turn.analyzerStart && $0.start < $0.end && $0.end <= given
+        }) else {
+            // There is no reliable way to extract only held speech from this result.
+            clearHeldSpeech()
+            return
+        }
+        // An overlapping final cannot safely be joined to already committed text.
+        if let committedEnd = turn.finalEnd, words.contains(where: { $0.start < committedEnd }) {
+            clearHeldSpeech()
+        } else if final {
+            heldSpeech?.text = Self.join(turn.text, text)
+            heldSpeech?.finalEnd = end
+            if let pending = turn.volatileEnd, end >= pending { heldSpeech?.volatileEnd = nil }
+        } else {
+            heldSpeech?.volatileEnd = end
+        }
+    }
+
+    #if ROBIN_COMPATIBILITY_TESTS
+    private var heldAnalyzerFixture = false
+
+    /// Model-free input and results use the same capture gate and callbacks as the analyzer.
+    func installHeldAnalyzerFixture(locale: String, finalize: @escaping @Sendable (Double) async -> Bool) -> Int {
+        lock.withLock {
+            heldAnalyzerFixture = true
+            analyzerConnection = daemon.currentConnection
+            languageAtStart = languageRevision
+            runningLocale = locale
+            finalizeHeldAnalyzer = finalize
+            release(to: AudioSink(feed: { _ in }, finish: {}))
+            return recogniser
+        }
+    }
+    #endif
 
     /// The result must come from the exact locale that is running. Under the lock.
     private func staleLanguage(_ locale: String) -> Bool {
@@ -1409,7 +1649,7 @@ final class Ears: @unchecked Sendable {
                 guard !paused, !legacyMicChanging else { return false }
                 // Retire a superseded result before its callback can acquire the same lock.
                 tracker.feed(p, count: count, rate: rate, arrivalMs: arrivalMs)
-                endLegacyTurnIfNeeded(tracker.speechEndMs)
+                if !talkDown, heldSpeech == nil { endLegacyTurnIfNeeded(tracker.speechEndMs) }
             }
             guard levelTo != nil, count > 0, arrivalMs - levelAt >= 66 else { return false }
             levelAt = arrivalMs
@@ -1431,7 +1671,7 @@ final class Ears: @unchecked Sendable {
     private func speechEndChanged() {
         let end = tracker.speechEndMs
         lock.lock(); defer { lock.unlock() }
-        guard !paused else { return }
+        guard !paused, !talkDown, heldSpeech == nil else { return }
         if behind && inputCont != nil && nowMs() > behindUntil { workedThrough() }
         if end == nil {
             // Speech started again after a pause: tell the daemon now, before any words are recognised.
@@ -1443,11 +1683,8 @@ final class Ears: @unchecked Sendable {
         }
         lastEndSeen = end
         guard let end, !behind else { return }
-        // The talk key was let go: the sentence ends now. Held: quiet never ends it.
-        let letGo = released
-        released = false
-        if finalizeAfterMs > 0, !holding, !lastText.isEmpty, finalizedUtterance != utterance, let forceFinal,
-           letGo || nowMs() - end >= finalizeMs(lastText) {
+        if finalizeAfterMs > 0, !lastText.isEmpty, finalizedUtterance != utterance, let forceFinal,
+           nowMs() - end >= finalizeMs(lastText) {
             finalizedUtterance = utterance
             finalizing = true
             // Quiet for 400 ms or more by now, and the time given for a new word can be 0.1 s early.
@@ -1477,9 +1714,21 @@ final class Ears: @unchecked Sendable {
         }
     }
 
-    func yield(_ buf: AVAudioPCMBuffer) {
+    func yield(_ buf: AVAudioPCMBuffer, captured: ClosedRange<Double>? = nil,
+               tapTime: AVAudioTime? = nil, tapBuffer: AVAudioPCMBuffer? = nil) {
         lock.lock(); defer { lock.unlock() }
         guard !paused else { return }
+        if talkDown {
+            let meter = tapBuffer ?? buf
+            feedHeldSpeech(buf, meter: meter, captured: captured ?? captureRange(tapTime, in: meter))
+            return
+        }
+        if heldSpeech != nil { return }
+        if let after = audioAfterHold {
+            guard let captured = captured ?? captureRange(tapTime, in: tapBuffer ?? buf),
+                  captured.lowerBound >= after else { return }
+            audioAfterHold = nil
+        }
         if usesLegacy { feedLegacy(buf); return }
         given += seconds(buf); givenAt = nowMs()
         // The text of kept audio is sent seconds later, when robind cannot tell any more that it was Robin's own voice.
@@ -1502,6 +1751,32 @@ final class Ears: @unchecked Sendable {
                 orderAt = at - seconds(old)
                 if at - seconds(old) < -Ears.wordSlackS { loseOrder() }
             }
+        }
+    }
+
+    // The tap can deliver a buffer after a key edge. The audio host time marks its first sample.
+    private func captureRange(_ time: AVAudioTime?, in buffer: AVAudioPCMBuffer) -> ClosedRange<Double>? {
+        guard let time, time.isHostTimeValid else { return nil }
+        let age = AVAudioTime.seconds(forHostTime: mach_absolute_time()) - AVAudioTime.seconds(forHostTime: time.hostTime)
+        let start = nowMs() - age * 1000
+        return start...(start + seconds(buffer) * 1000)
+    }
+
+    private func feedHeldSpeech(_ buffer: AVAudioPCMBuffer, meter: AVAudioPCMBuffer, captured: ClosedRange<Double>?) {
+        guard let turn = heldSpeech else { return }
+        guard turn.context == daemon.heldSpeechContext else { clearHeldSpeech(); return }
+        guard let captured, captured.lowerBound >= turn.pressed, captured.upperBound <= nowMs(),
+              let samples = meter.floatChannelData?[0], meter.frameLength > 0 else { return }
+        let wasQuiet = heldTracker.speechEndMs != nil
+        heldSpeech?.audioEnd = max(turn.audioEnd ?? turn.pressed, captured.upperBound)
+        heldTracker.feed(samples, count: Int(meter.frameLength), rate: meter.format.sampleRate, arrivalMs: captured.upperBound)
+        let loud = heldTracker.loud(since: captured.lowerBound)
+        if usesLegacy {
+            feedHeldLegacy(buffer, end: captured.upperBound, loud: loud)
+        } else {
+            if loud && (wasQuiet || turn.latestVoiceStart == nil) { heldSpeech?.latestVoiceStart = given }
+            given += seconds(buffer)
+            inputCont?.feed(buffer)
         }
     }
 
@@ -1594,6 +1869,7 @@ final class Ears: @unchecked Sendable {
     private func scheduleMicRebuild() {
         lock.withLock {
             flowing = false
+            invalidateHeldSpeech()
             if usesLegacy {
                 legacyMicChanging = true
                 cancelLegacyTurn()
@@ -1610,6 +1886,7 @@ final class Ears: @unchecked Sendable {
         // device's format. Reusing the engine can report a stale format, and a tap with the wrong format throws
         // an Objective-C exception that ends the app.
         if let old = engine {
+            lock.withLock { invalidateHeldSpeech() }
             old.inputNode.removeTap(onBus: 0)
             micReady = false
             old.stop()
@@ -1645,6 +1922,7 @@ final class Ears: @unchecked Sendable {
         guard let e = engine else { return }
         let gen = micGeneration
         let input = e.inputNode
+        lock.withLock { invalidateHeldSpeech() }
         input.removeTap(onBus: 0)
         micReady = false
         e.stop()
@@ -1680,7 +1958,7 @@ final class Ears: @unchecked Sendable {
         // Voice processing can give several channels with the processed voice on the first: take that one.
         if inFmt.channelCount > 1 && f.channelCount == 1 { conv.channelMap = [0] }
         lock.withLock { converter = conv; flowing = false; legacyMicChanging = false }
-        input.installTap(onBus: 0, bufferSize: 1024, format: inFmt) { [self] buf, _ in
+        input.installTap(onBus: 0, bufferSize: 1024, format: inFmt) { [self] buf, time in
             if isPaused { return }
             let arrival = nowMs()
             if let ch = buf.floatChannelData?[0] {
@@ -1692,7 +1970,7 @@ final class Ears: @unchecked Sendable {
             let first = !flowing; flowing = true
             lock.unlock()
             if first { listening(); log("mic audio flowing") }
-            if let c, let fm, let out = convert(buf, c, fm) { yield(out) }
+            if let c, let fm, let out = convert(buf, c, fm) { yield(out, tapTime: time, tapBuffer: buf) }
         }
         micReady = true
         // Paused: the microphone stays off. The resume starts this engine.

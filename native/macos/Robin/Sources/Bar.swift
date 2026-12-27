@@ -56,39 +56,40 @@ struct BarPicker {
 /// The two keys of the bar that work in every app: the shortcut, and a key to hold while talking.
 @MainActor
 protocol GlobalKeys: AnyObject {
-    var onPress: (BarKey) -> Void { get set }
-    var onRelease: (BarKey) -> Void { get set }
+    var onPress: (BarKey, Double) -> Void { get set }
+    var onRelease: (BarKey, Double) -> Void { get set }
     /// nil takes the key off. False: macOS refused it (another app has it), and the key that was set stays.
     func set(_ s: Shortcut?, for slot: BarKey) -> Bool
 }
 
-/// The two global keys. The ids are Carbon's, apart from EscKey's 1.
-enum BarKey: UInt32 { case open = 2, talk = 3 }
+enum BarKey { case open, talk }
 
 /// Carbon hot keys, which need no permission. One handler for both keys. EscKey's handler (Overlay.swift) is told apart by id.
 @MainActor
 final class CarbonKeys: GlobalKeys {
     nonisolated(unsafe) private static var target: CarbonKeys?
-    var onPress: (BarKey) -> Void = { _ in }
-    var onRelease: (BarKey) -> Void = { _ in }
-    private var refs: [BarKey: EventHotKeyRef] = [:]
+    var onPress: (BarKey, Double) -> Void = { _, _ in }
+    var onRelease: (BarKey, Double) -> Void = { _, _ in }
+    private var refs: [BarKey: (ref: EventHotKeyRef, id: UInt32)] = [:]
+    private var nextID: UInt32 = 1  // EscKey owns 1. Each new binding gets its own id.
     private var installed = false
 
     func set(_ s: Shortcut?, for slot: BarKey) -> Bool {
         install()
         guard let s else {
-            if let r = refs.removeValue(forKey: slot) { UnregisterEventHotKey(r) }
+            if let r = refs.removeValue(forKey: slot) { UnregisterEventHotKey(r.ref) }
             return true
         }
+        nextID += 1
         var ref: EventHotKeyRef?
-        let rc = RegisterEventHotKey(UInt32(s.keyCode), s.carbonModifiers, EventHotKeyID(signature: OSType(0x524F_424E), id: slot.rawValue),
+        let rc = RegisterEventHotKey(UInt32(s.keyCode), s.carbonModifiers, EventHotKeyID(signature: OSType(0x524F_424E), id: nextID),
                                      GetApplicationEventTarget(), 0, &ref)
         guard rc == noErr, let ref else {
             log("hot key \(slot) unavailable (\(rc))")
             return false
         }
-        if let old = refs[slot] { UnregisterEventHotKey(old) }
-        refs[slot] = ref
+        if let old = refs[slot] { UnregisterEventHotKey(old.ref) }
+        refs[slot] = (ref, nextID)
         return true
     }
 
@@ -102,11 +103,68 @@ final class CarbonKeys: GlobalKeys {
             var id = EventHotKeyID()
             GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
             // Esc is EscKey's, with id 1.
-            guard id.signature == OSType(0x524F_424E), let slot = BarKey(rawValue: id.id) else { return OSStatus(eventNotHandledErr) }
+            guard id.signature == OSType(0x524F_424E), id.id > 1 else { return OSStatus(eventNotHandledErr) }
+            let registration = id.id
             let pressed = GetEventKind(event) == UInt32(kEventHotKeyPressed)
-            DispatchQueue.main.async { MainActor.assumeIsolated { pressed ? CarbonKeys.target?.onPress(slot) : CarbonKeys.target?.onRelease(slot) } }
+            let time = nowMs() - (GetCurrentEventTime() - GetEventTime(event)) * 1000
+            DispatchQueue.main.async {
+                guard let keys = CarbonKeys.target, let slot = keys.refs.first(where: { $0.value.id == registration })?.key else { return }
+                if pressed { keys.onPress(slot, time) } else { keys.onRelease(slot, time) }
+            }
             return noErr
         }, 2, &specs, nil, nil)
+    }
+}
+
+/// Owns physical key bindings independently of the panel and the bar's microphone button.
+@MainActor
+final class BarShortcuts {
+    enum KeyResult: Equatable { case on, refused, notKeys }
+    private let keys: GlobalKeys
+    private let link: BarLink
+    private var applied: [BarKey: String] = [:]
+    private var talkDown = false
+    var open: () -> Void
+
+    init(keys: GlobalKeys, link: BarLink, open: @escaping () -> Void) {
+        self.keys = keys
+        self.link = link
+        self.open = open
+        keys.onPress = { [weak self] slot, time in self?.press(slot, at: time) }
+        keys.onRelease = { [weak self] slot, time in self?.release(slot, at: time) }
+    }
+
+    func apply(_ slot: BarKey, _ text: String?) -> KeyResult {
+        let text = text ?? ""
+        if applied[slot] == text { return .on }
+        let shortcut = Shortcut(text)
+        guard shortcut != nil || text.isEmpty else { return .notKeys }
+        guard keys.set(shortcut, for: slot) else { return .refused }
+        applied[slot] = text
+        if slot == .talk {
+            talkDown = false
+            link.onTalkKey(.cancel)
+        }
+        return .on
+    }
+
+    var openKey: Shortcut? { applied[.open].flatMap(Shortcut.init) }
+
+    private func press(_ slot: BarKey, at time: Double) {
+        switch slot {
+        case .open:
+            open()
+        case .talk:
+            guard applied[.talk]?.isEmpty == false, !talkDown else { return }
+            talkDown = true
+            link.onTalkKey(.press(time))
+        }
+    }
+
+    private func release(_ slot: BarKey, at time: Double) {
+        guard slot == .talk, talkDown else { return }
+        talkDown = false
+        link.onTalkKey(.release(time))
     }
 }
 
@@ -117,7 +175,7 @@ final class BarController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     // MARK: what it works with
     private let link: BarLink
-    private let keys: GlobalKeys
+    private let shortcuts: BarShortcuts
     var picker = BarPicker()
     /// "Settings…" of the model menu, of a failed task, and Command-comma.
     var openSettings: () -> Void = {}
@@ -200,7 +258,7 @@ final class BarController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     init(link: BarLink, keys: GlobalKeys, panel: BarPanel = BarController.makePanel(), now: @escaping () -> Date = Date.init,
          defaults: UserDefaults? = nil, reduceMotion: @escaping () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }) {
         self.link = link
-        self.keys = keys
+        shortcuts = BarShortcuts(keys: keys, link: link, open: {})
         self.panel = panel
         self.now = now
         self.defaults = defaults
@@ -213,8 +271,7 @@ final class BarController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         link.onTyped = { [weak self] id, how in self?.typedTaken(id, how) }
         effect.onPull = { [weak self] phase, x in self?.pull(phase, x: x) }
         panel.setAccessibilityCustomActions(accessibilityActions())
-        keys.onPress = { [weak self] slot in self?.keyPressed(slot) }
-        keys.onRelease = { [weak self] slot in self?.keyReleased(slot) }
+        shortcuts.open = { [weak self] in self?.toggle() }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.place() }
         }
@@ -243,35 +300,9 @@ final class BarController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     // MARK: shortcut keys
 
-    enum KeyResult: Equatable { case on, refused, notKeys }
-    /// What settings.json holds for a key, as it was registered last. The same text is registered once.
-    private var applied: [BarKey: String] = [:]
+    func applyKey(_ slot: BarKey, _ text: String?) -> BarShortcuts.KeyResult { shortcuts.apply(slot, text) }
 
-    /// The shortcut or the key to hold, as settings.json writes it (`""`: none). `refused`: another app has the keys, and the
-    /// ones before stay on. `notKeys`: the text is no shortcut, and nothing changes.
-    func applyKey(_ slot: BarKey, _ text: String?) -> KeyResult {
-        let t = text ?? ""
-        if applied[slot] == t { return .on }
-        let s = Shortcut(t)
-        guard s != nil || t.isEmpty else { return .notKeys }
-        guard keys.set(s, for: slot) else { return .refused }
-        applied[slot] = t
-        return .on
-    }
-
-    /// The shortcut that is on, for the menu.
-    var openKey: Shortcut? { applied[.open].flatMap(Shortcut.init) }
-
-    private func keyPressed(_ slot: BarKey) {
-        switch slot {
-        case .open: toggle()
-        case .talk: link.listen(true)
-        }
-    }
-
-    private func keyReleased(_ slot: BarKey) {
-        if slot == .talk { link.listen(false) }
-    }
+    var openKey: Shortcut? { shortcuts.openKey }
 
     /// The shortcut: open with the keyboard, take the keyboard, or close and give it back.
     func toggle() {

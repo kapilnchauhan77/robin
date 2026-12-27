@@ -259,6 +259,12 @@ struct TaskScreen: Equatable, Sendable {
 
 private func orNull(_ v: Any?) -> Any { v ?? NSNull() }
 
+enum TalkKeyEvent {
+    case press(Double)
+    case release(Double)
+    case cancel
+}
+
 /// What robind and the bar say to each other. The bar sets the closures and calls the methods.
 @MainActor
 final class BarLink {
@@ -271,6 +277,7 @@ final class BarLink {
     var onHeard: (HeardWords) -> Void = { _ in }
     /// The id that `type` returned, and what the words were taken for.
     var onTyped: (String, TypedAs) -> Void = { _, _ in }
+    var onTalkKey: (TalkKeyEvent) -> Void = { _ in }
 
     init(send: @escaping ([String: Any]) -> Void) { self.send = send }
 

@@ -1,0 +1,146 @@
+# made by 100x verify mutate
+# command: SLOTS=2 SLOT_WAIT=43200 slot rtk proxy bash verify/held-native-swift.sh held
+# defect: native/macos/Robin/Sources/Bar.swift:167 edit: Send a listen frame at physical key-up and leave Ears waiting.
+# exit: 1
+# digest: 8183f40f87215beb
+FAIL  held-native-wire. a planted defect made the check fail at native/macos/Robin/Sources/Bar.swift:167: edit: Send a listen frame at physical key-up and leave Ears waiting. (exit 1)
+native/macos/Robin/Sources/Ears.swift:1815:56: warning: capture of 'buf' with non-Sendable type 'AVAudioPCMBuffer' in a '@Sendable' closure [#SendableClosureCaptures]
+1813 |         _ = conv.convert(to: out, error: nil) { _, st in
+1814 |             if fed { st.pointee = .noDataNow; return nil }
+1815 |             fed = true; st.pointee = .haveData; return buf
+     |                                                        `- warning: capture of 'buf' with non-Sendable type 'AVAudioPCMBuffer' in a '@Sendable' closure [#SendableClosureCaptures]
+1816 |         }
+1817 |         return out.frameLength > 0 ? out : nil
+
+/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk/System/Library/Frameworks/AVFAudio.framework/Headers/AVAudioBuffer.h:67:12: note: class 'AVAudioPCMBuffer' does not conform to the 'Sendable' protocol
+ 65 | */
+ 66 | API_AVAILABLE(macos(10.10), ios(8.0), watchos(2.0), tvos(9.0))
+ 67 | @interface AVAudioPCMBuffer : AVAudioBuffer
+    |            `- note: class 'AVAudioPCMBuffer' does not conform to the 'Sendable' protocol
+ 68 | 
+ 69 | /*!	@method initWithPCMFormat:frameCapacity:
+
+native/macos/Robin/Sources/Ears.swift:2:1: warning: add '@preconcurrency' to treat 'Sendable'-related errors from module 'AVFAudio' as warnings [#AddPreconcurrencyImport]
+   1 | import Foundation
+   2 | import AVFoundation
+     | `- warning: add '@preconcurrency' to treat 'Sendable'-related errors from module 'AVFAudio' as warnings [#AddPreconcurrencyImport]
+   3 | import Speech
+   4 | 
+
+native/macos/Robin/Sources/Ears.swift:1814:16: warning: reference to captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+1812 |         var fed = false
+1813 |         _ = conv.convert(to: out, error: nil) { _, st in
+1814 |             if fed { st.pointee = .noDataNow; return nil }
+     |                `- warning: reference to captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+1815 |             fed = true; st.pointee = .haveData; return buf
+1816 |         }
+
+native/macos/Robin/Sources/Ears.swift:1815:13: warning: mutation of captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+1813 |         _ = conv.convert(to: out, error: nil) { _, st in
+1814 |             if fed { st.pointee = .noDataNow; return nil }
+1815 |             fed = true; st.pointee = .haveData; return buf
+     |             `- warning: mutation of captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+1816 |         }
+1817 |         return out.frameLength > 0 ? out : nil
+
+native/macos/Robin/Sources/ReviewDictationRecorder.swift:204:24: warning: capture of 'buffer' with non-Sendable type 'AVAudioPCMBuffer' in a '@Sendable' closure [#SendableClosureCaptures]
+202 |                 fed = true
+203 |                 status.pointee = .haveData
+204 |                 return buffer
+    |                        `- warning: capture of 'buffer' with non-Sendable type 'AVAudioPCMBuffer' in a '@Sendable' closure [#SendableClosureCaptures]
+205 |             }
+206 |             if outcome != .error, converted.frameLength > 0 { continuation.yield(AnalyzerInput(buffer: converted)) }
+
+/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk/System/Library/Frameworks/AVFAudio.framework/Headers/AVAudioBuffer.h:67:12: note: class 'AVAudioPCMBuffer' does not conform to the 'Sendable' protocol
+ 65 | */
+ 66 | API_AVAILABLE(macos(10.10), ios(8.0), watchos(2.0), tvos(9.0))
+ 67 | @interface AVAudioPCMBuffer : AVAudioBuffer
+    |            `- note: class 'AVAudioPCMBuffer' does not conform to the 'Sendable' protocol
+ 68 | 
+ 69 | /*!	@method initWithPCMFormat:frameCapacity:
+
+native/macos/Robin/Sources/ReviewDictationRecorder.swift:1:1: warning: add '@preconcurrency' to treat 'Sendable'-related errors from module 'AVFAudio' as warnings [#AddPreconcurrencyImport]
+  1 | import AVFoundation
+    | `- warning: add '@preconcurrency' to treat 'Sendable'-related errors from module 'AVFAudio' as warnings [#AddPreconcurrencyImport]
+  2 | import Speech
+  3 | 
+
+native/macos/Robin/Sources/ReviewDictationRecorder.swift:201:20: warning: reference to captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+199 |             var fed = false
+200 |             let outcome = converter.convert(to: converted, error: nil) { _, status in
+201 |                 if fed { status.pointee = .noDataNow; return nil }
+    |                    `- warning: reference to captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+202 |                 fed = true
+203 |                 status.pointee = .haveData
+
+native/macos/Robin/Sources/ReviewDictationRecorder.swift:202:17: warning: mutation of captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+200 |             let outcome = converter.convert(to: converted, error: nil) { _, status in
+201 |                 if fed { status.pointee = .noDataNow; return nil }
+202 |                 fed = true
+    |                 `- warning: mutation of captured var 'fed' in concurrently-executing code [#SendableClosureCaptures]
+203 |                 status.pointee = .haveData
+204 |                 return buffer
+
+native/macos/Robin/Sources/VoiceLanguage.swift:102:9: warning: 'nonisolated(unsafe)' is unnecessary for a constant with 'Sendable' type 'Progress', consider removing it
+100 |     func install(_ locale: String, progress: @escaping @Sendable (Double) -> Void) async throws {
+101 |         guard let req = try await AssetInventory.assetInstallationRequest(supporting: [transcriber(locale)]) else { return }
+102 |         nonisolated(unsafe) let p = req.progress
+    |         `- warning: 'nonisolated(unsafe)' is unnecessary for a constant with 'Sendable' type 'Progress', consider removing it
+103 |         let watch = Task { while !Task.isCancelled { progress(p.fractionCompleted); try? await Task.sleep(for: .milliseconds(250)) } }
+104 |         defer { watch.cancel() }
+
+native/macos/Robin/Tests/AppTests.swift:739:68: warning: 'AppTests.MuteSynth' inherits an unavailable 'Sendable' conformance; conforming here risks data races [#UnavailableSendableConformance]
+ 737 |     /// A synthesizer without a sound. As the real one, it starts a moment after it was given something, ignores a stop
+ 738 |     /// before that, and a later stop cancels all it was given.
+ 739 |     private final class MuteSynth: AVSpeechSynthesizer, @unchecked Sendable {
+     |                         |                                          `- warning: 'AppTests.MuteSynth' inherits an unavailable 'Sendable' conformance; conforming here risks data races [#UnavailableSendableConformance]
+     |                         `- note: 'AppTests.MuteSynth' inherits unavailable conformance to protocol 'Sendable' from superclass here
+ 740 |         private var given: [AVSpeechUtterance] = []
+ 741 |         private(set) var saying: String?
+
+[#AddPreconcurrencyImport]: <https://docs.swift.org/compiler/documentation/diagnostics/add-preconcurrency-import>
+[#SendableClosureCaptures]: <https://docs.swift.org/compiler/documentation/diagnostics/sendable-closure-captures>
+[#UnavailableSendableConformance]: <https://docs.swift.org/compiler/documentation/diagnostics/unavailable-sendable-conformance>
+2026-12-27 20:19:53.990 [robin] connected
+2026-12-27 20:19:54.034 [robin] disconnected
+2026-12-27 20:19:54.036 [robin] connected
+2026-12-27 20:19:54.039 [robin] recogniser started, 0 ms of audio kept, 0 pieces dropped
+2026-12-27 20:19:54.039 [robin] kept audio worked through
+2026-12-27 20:19:56.820 [robin] disconnected
+2026-12-27 20:19:56.854 [robin] connected
+2026-12-27 20:19:57.299 [robin] transcript u=1 words=3 final=true
+2026-12-27 20:19:57.314 [robin] held transcript u=2 words=3
+2026-12-27 20:19:57.773 [robin] transcript u=3 words=3 final=true
+2026-12-27 20:19:57.822 [robin] disconnected
+2026-12-27 20:19:57.822 [robin] connected
+2026-12-27 20:19:58.334 [robin] transcript u=5 words=3 final=true
+2026-12-27 20:20:01.295 [robin] transcript u=6 words=3 final=true
+ok    pre-press audio never reaches the held recognizer
+ok    quiet and repeating the key produce no speech, listen or endpoint frame
+FAIL  release ends capture before room speech
+FAIL  release sends the entire original utterance and exact speech wire fields once
+FAIL  cancellation case has a fresh capture
+ok    the analyzer keeps both fragments local
+FAIL  the analyzer sends one completed release frame without pre-press or post-release speech
+FAIL  post-release room speech uses the ordinary route
+ok    the active analyzer ended
+FAIL  a late result from the failed analyzer cannot submit
+ok    normal silent buffers ask the recognizer to finalize
+ok    normal silence sends the detected speech endpoint
+ok    silence keeps an early final local while the key is held
+ok    release during silence sends the early final once
+ok    a hands-free early final stays local before the quiet threshold
+ok    quiet closes a hands-free early final at the audio endpoint
+ok    continued speech asks for a retry without sending the prefix or opening a second request
+ok    the card changes the live speech context
+ok    the card boundary rejects an early final and its duplicate
+ok    the pause boundary rejects an early final and its duplicate
+ok    the permission boundary rejects an early final and its duplicate
+ok    the reconnect boundary rejects an early final and its duplicate
+ok    a silent hold leaves the next ordinary speech buffers open
+ok    a duplicate key-up leaves the ordinary turn open
+ok    ordinary speech reaches the daemon only at its own endpoint
+ok    the engine requests a final before the speaker resumes
+ok    new loud audio retires the pending final and its duplicate before any command or retry
+ok    the resumed stretch asks once for a retry without sending a command
+ok    extra quiet and a trailing callback allow one legitimate recovery final at its audio endpoint

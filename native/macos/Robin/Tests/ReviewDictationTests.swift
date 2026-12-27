@@ -265,7 +265,7 @@ struct ReviewDictationTests {
         defer { daemon.shutdown() }
         let recognizer = ReviewLegacyRecognizer()
         var ready = false
-        var sent: [String] = []
+        let sent = ReviewSpeechFrames()
         daemon.onTranscriptSent = { sent.append($0) }
         let ears = Ears(daemon: daemon, audioFile: nil, usesLegacy: true, legacyRecognizerFor: { _ in recognizer },
                         injectedLegacyInput: { ready = true })
@@ -290,15 +290,16 @@ struct ReviewDictationTests {
         let samples = try unwrap(buffer.floatChannelData?[0])
         samples.initialize(repeating: 0.2, count: 320)
         func feed() {
-            ears.hear(samples, count: 320, rate: 16_000, arrivalMs: nowMs())
-            ears.yield(buffer)
+            let time = nowMs()
+            ears.hear(samples, count: 320, rate: 16_000, arrivalMs: time)
+            ears.yield(buffer, captured: (time - 20)...time)
         }
 
-        ears.talkKey(down: true)
+        ears.talkKey(.press(nowMs() - 25))
         feed()
         let interrupted = try unwrap(recognizer.captures.last)
-        ears.talkKey(down: false)
-        try require(interrupted.finished && interrupted.frames == 320, "ordinary turn awaits its final")
+        ears.talkKey(.release(nowMs()))
+        try require(interrupted.finished && interrupted.frames == 320, "held turn awaits its final")
 
         let recording = try unwrap(review.start(language, foreground: true, paused: false))
         try require(await waitFor { review.state == .recording }, "review takes the microphone")
@@ -316,16 +317,16 @@ struct ReviewDictationTests {
         try require(ears.isPaused && recognizer.captures.count == 1, "closing review respects a later user pause")
         ears.setPaused(false)
         interrupted.final("discard this sample")
-        try require(sent.isEmpty && interrupted.cancelled, "review cancels the pending ordinary final across resume")
+        try require(sent.texts.isEmpty && interrupted.cancelled, "review cancels the pending held final across resume")
 
-        ears.talkKey(down: true)
+        ears.talkKey(.press(nowMs() - 25))
         feed()
         let fresh = try unwrap(recognizer.captures.last)
-        try require(fresh !== interrupted && fresh.frames == 320, "resuming opens a fresh ordinary turn")
-        ears.talkKey(down: false)
+        try require(fresh !== interrupted && fresh.frames == 320, "resuming opens a fresh held turn")
+        ears.talkKey(.release(nowMs()))
         interrupted.final("discard this sample")
         fresh.final("fresh sample")
-        try require(sent == ["fresh sample"], "only the fresh final reaches the daemon send path")
+        try require(await waitFor { sent.texts == ["fresh sample"] }, "only the fresh final reaches the daemon send path")
     }
 
     static func require(_ condition: Bool, _ check: String) throws {
@@ -336,6 +337,13 @@ struct ReviewDictationTests {
         guard let value else { throw Failure(check: "expected a result") }
         return value
     }
+}
+
+private final class ReviewSpeechFrames: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String] = []
+    var texts: [String] { lock.withLock { values } }
+    func append(_ text: String) { lock.withLock { values.append(text) } }
 }
 
 private final class ReviewLegacyRecognizer: LegacySpeechRecognizer {

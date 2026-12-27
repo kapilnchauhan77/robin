@@ -32,6 +32,7 @@ final class Daemon: @unchecked Sendable {
     private var fd: Int32 = -1
     private var connection = 0
     private var speechBoundary = 0
+    private var heldBoundary = 0
     private var quitting = false
     private var process: Process?
     private let writeLock = NSLock()          // held while writing to a socket, so close never races a write
@@ -307,7 +308,25 @@ final class Daemon: @unchecked Sendable {
     struct SpeechContext: Equatable {
         let connection: Int
         let boundary: Int
+        var heldBoundary: Int? = nil
     }
+
+    // Called with the lock held, both at enqueue and just before writing.
+    private func matches(_ speech: SpeechContext) -> Bool {
+        speech.connection == connection && speech.boundary == speechBoundary &&
+            (speech.heldBoundary == nil || speech.heldBoundary == heldBoundary)
+    }
+
+    static let heldFinalWindowMs = 3000.0
+
+    var heldSpeechContext: SpeechContext? {
+        lock.withLock {
+            guard fd >= 0, nowMs() >= speakingUntil else { return nil }
+            return SpeechContext(connection: connection, boundary: speechBoundary, heldBoundary: heldBoundary)
+        }
+    }
+
+    func cancelHeldSpeech() { lock.withLock { heldBoundary += 1 } }
 
     var speechContext: SpeechContext? {
         lock.withLock { fd >= 0 ? SpeechContext(connection: connection, boundary: speechBoundary) : nil }
@@ -330,11 +349,30 @@ final class Daemon: @unchecked Sendable {
     /// Thread-safe and never blocks the caller: encodes here, writes on a private serial queue.
     /// Dropped (and counted) when the socket is down or the backlog is large.
     func send(_ message: [String: Any], connection expected: Int? = nil, speech: SpeechContext? = nil) {
-        if let expected, expected != currentConnection { return }
-        if let speech, speech != speechContext { return }
+        let type = message["type"] as? String
+        let held = type == "held_transcript"
+        let heldUntil: Double?
+        if held {
+            guard let speech, speech.heldBoundary != nil, speech == heldSpeechContext,
+                  message["final"] as? Bool == true, (message["utterance"] as? Int ?? 0) > 0,
+                  let end = message["t_speech_end"] as? Double, let heard = message["t_heard"] as? Double,
+                  end.isFinite, end <= heard, heard <= nowMs(), nowMs() <= end + Self.heldFinalWindowMs else { return }
+            heldUntil = end + Self.heldFinalWindowMs
+        } else {
+            heldUntil = nil
+            if let expected, expected != currentConnection { return }
+            if let speech, speech != speechContext { return }
+        }
+        if type == "choice" || type == "front_app" || type == "bar" ||
+            (type == "task" && message["do"] as? String == "stop") ||
+            (type == "user_input" && message["kind"] as? String == "esc") {
+            cancelHeldSpeech()
+        }
+
         var obj = message
-        if obj["type"] as? String == "transcript" {
-            if let t = obj["text"] as? String { onTranscriptSent?(t) }
+        let text = obj["text"] as? String
+        if type == "transcript" || held {
+            if !held, let text { onTranscriptSent?(text) }
             lock.lock()
             let speaking = nowMs() < speakingUntil
             if let u = obj["utterance"] as? Int, u != utterance { utterance = u; utteranceAt = nowMs() }
@@ -343,15 +381,19 @@ final class Daemon: @unchecked Sendable {
         }
         guard let body = try? JSONSerialization.data(withJSONObject: obj) else { return }
         // Something said to Robin, whole.
-        let command = obj["type"] as? String == "transcript" && obj["final"] as? Bool == true && Ears.toRobin(obj["text"] as? String ?? "") != nil
+        let command = held || (type == "transcript" && obj["final"] as? Bool == true && Ears.toRobin(text ?? "") != nil)
         var out = Data()
         let n = UInt32(body.count)
         out.append(contentsOf: [UInt8(n >> 24 & 255), UInt8(n >> 16 & 255), UInt8(n >> 8 & 255), UInt8(n & 255)])
         out.append(body)
         let frame = out
         lock.lock()
+        if let heldUntil, speech.map(matches) != true || nowMs() > heldUntil || nowMs() < speakingUntil {
+            lock.unlock()
+            return
+        }
         if fd < 0 || expected.map({ $0 != connection }) == true ||
-            speech.map({ $0.connection != connection || $0.boundary != speechBoundary }) == true || pending >= 512 {
+            speech.map({ !matches($0) }) == true || pending >= 512 {
             dropped += 1
             // robind runs, but does not read: no new connection comes that would tell the user.
             if command { if fd < 0 { commandLost = true } else { notHeard() } }
@@ -365,8 +407,10 @@ final class Daemon: @unchecked Sendable {
         lock.unlock()
         sendQueue.async { [self] in
             writeLock.lock()
-            let s = lock.withLock {
-                queuedFor == connection && (speech == nil || speech?.boundary == speechBoundary) ? fd : -1
+            let (s, obsolete) = lock.withLock {
+                let contextChanged = speech.map { !matches($0) } ?? false
+                let heldObsolete = heldUntil.map { contextChanged || nowMs() > $0 || nowMs() < speakingUntil } ?? false
+                return (queuedFor == connection && !contextChanged && !heldObsolete ? fd : -1, heldObsolete)
             }
             var ok = s >= 0
             var off = 0
@@ -377,10 +421,11 @@ final class Daemon: @unchecked Sendable {
             writeLock.unlock()
             lock.lock()
             pending -= 1
-            if !ok { dropped += 1; if command { commandLost = true } }
+            if !ok && !obsolete { dropped += 1; if command { commandLost = true } }
             // The connection can have ended since the write: then the same.
-            else if command, answeredAt < began { if fd == s { unansweredAt = nowMs() } else { commandLost = true } }
+            else if ok, command, answeredAt < began { if fd == s { unansweredAt = nowMs() } else { commandLost = true } }
             lock.unlock()
+            if held, ok, let text { onTranscriptSent?(text) }
         }
     }
 }

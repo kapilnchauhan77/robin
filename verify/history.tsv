@@ -1067,6 +1067,7 @@ ts	id	event	commit	hash	note	result
 2026-12-27T13:54:23Z	json-action-settle	run	9ea329f	d1dd730ee16adcb6	exit 0, 77.8 s	holds
 2026-12-27T13:58:22Z	json-action-settle	mutate	9ea329f	d1dd730ee16adcb6	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/json-action-settle.txt	killed 1 of 1
 2026-12-27T13:58:39Z	json-action-settle	sync	9ea329f	d1dd730ee16adcb6	The default planner waited for a matching task screen and used its new state. Restoring the fixed wait failed nine checks covering the next read, coordinate safety, interruptions and simulated replies.	holds
+2026-12-27T14:14:43Z	held-native-wire	add	98d76e2	4c0d5d7ba83e22ee	A registered physical key sends one complete timestamped speech frame only on release. Ineligible, cancelled, duplicate and expired captures produce no command. The ordinary microphone wire message is unchanged.	unchecked
 2026-12-27T14:18:41Z	packaged-voice-bench	run	71abf64	df7e48c7879a2557	exit 1, 108.7 s	broken
 2026-12-27T14:22:28Z	held-transcript	run	71abf64	70cf59fb3a160d01	exit 0, 170.5 s	holds
 2026-12-27T14:25:20Z	explicit-english-approval	run	71abf64	35ea4d85084fb8a9	exit 0, 0.8 s	holds
@@ -1080,6 +1081,9 @@ ts	id	event	commit	hash	note	result
 2026-12-27T14:31:59Z	english-voice-locales	sync	71abf64	7298dbe620b559db	Passed alongside explicit US and UK English selection on the macOS 14 integration. Recorded failures detect unwanted fallback installation, microphone overlap and duplicate release ending ordinary speech.	holds
 2026-12-27T14:32:01Z	bridge-review-mic	sync	71abf64	7d5305ba44d9b944	Passed alongside explicit US and UK English selection on the macOS 14 integration. Recorded failures detect unwanted fallback installation, microphone overlap and duplicate release ending ordinary speech.	holds
 2026-12-27T14:32:03Z	legacy-close27-boundaries	sync	71abf64	b0ddd719a320f263	Passed alongside explicit US and UK English selection on the macOS 14 integration. Recorded failures detect unwanted fallback installation, microphone overlap and duplicate release ending ordinary speech.	holds
+2026-12-27T14:42:34Z	held-native-wire	run	98d76e2	fdd72407d61569db	exit 0, 205.6 s	holds
+2026-12-27T14:50:01Z	held-native-wire	mutate	98d76e2	fdd72407d61569db	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/held-native-wire.txt	killed 1 of 1
+2026-12-27T14:50:32Z	held-native-wire	sync	98d76e2	fdd72407d61569db	A synthetic key and recognizer drove the production socket client through pauses, release, interruption and subsequent speech. The old listen(false) on release failed the expected complete release and late-callback assertions.	holds
 2026-12-27T14:53:37Z	packaged-voice-bench	run	71abf64	7ffccf89fc698638	exit 0, 92.1 s	holds
 2026-12-27T14:58:09Z	packaged-voice-bench	mutate	71abf64	7ffccf89fc698638	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/packaged-voice-bench.txt	killed 1 of 1
 2026-12-27T14:58:12Z	headless-app-entry	run	71abf64	230ef73e7e63b35a	exit 0, 60.1 s	holds
@@ -1093,11 +1097,17 @@ ts	id	event	commit	hash	note	result
 2026-12-27T15:12:04Z	review-dictation-legacy	mutate	20faa0d	a61cfd122253e0d5	killed 3, survived 0, invalid 0. 3 planted. Report in verify/mutation/review-dictation-legacy.txt	killed 3 of 3
 2026-12-27T15:12:53Z	review-dictation-legacy	sync	20faa0d	a61cfd122253e0d5	The sandboxed manual session passed with fake local recognition. Premature text, late recognition after Stop and a microphone route loss each failed when allowed to reach review. No device or microphone was used.	holds
 2026-12-27T15:17:54Z	held-nudge	run	8270caa	10850f8580030f51	exit 0, 367 s	holds
+2026-12-27T15:21:35Z	bridge-review-mic	run	98d76e2	50d336e5afaa2c92	exit 0, 101.9 s	holds
+2026-12-27T15:23:17Z	legacy-close27-boundaries	run	98d76e2	645d9f76e5b5f91f	exit 0, 142.4 s	holds
 2026-12-27T15:24:01Z	json-action-settle	run	8270caa	7a8e8b9e94438e3e	exit 0, 38.9 s	holds
 2026-12-27T15:25:04Z	held-nudge	sync	8270caa	10850f8580030f51	Integrated language and held speech with the default planner at 8270caa. Synthetic pointer nudges, interrupted actions and event timing passed. The recorded mutations lost a stop and made nine early settlement scenarios fail.	holds
 2026-12-27T15:25:05Z	json-action-settle	sync	8270caa	7a8e8b9e94438e3e	Integrated language and held speech with the default planner at 8270caa. Synthetic pointer nudges, interrupted actions and event timing passed. The recorded mutations lost a stop and made nine early settlement scenarios fail.	holds
+2026-12-27T15:25:40Z	bar-place-journeys	run	98d76e2	dd59448d48d2f913	exit 0, 0.4 s	holds
 2026-12-27T15:25:42Z	review-dictation-wiring	run	20faa0d	80fe6ed4eff59d4f	exit 0, 0 s	holds
 2026-12-27T15:25:42Z	review-dictation	run	20faa0d	35c94198881e81d5	exit 0, 55 s	holds
+2026-12-27T15:26:06Z	bridge-review-mic	sync	98d76e2	50d336e5afaa2c92	The older listener, dictation microphone handoff and bar tests passed with the held key routed to speech. Inputs were synthetic, with hidden panels and fake registration.	holds
+2026-12-27T15:26:07Z	legacy-close27-boundaries	sync	98d76e2	645d9f76e5b5f91f	The older listener, dictation microphone handoff and bar tests passed with the held key routed to speech. Inputs were synthetic, with hidden panels and fake registration.	holds
+2026-12-27T15:26:07Z	bar-place-journeys	sync	98d76e2	dd59448d48d2f913	The older listener, dictation microphone handoff and bar tests passed with the held key routed to speech. Inputs were synthetic, with hidden panels and fake registration.	holds
 2026-12-27T15:26:38Z	review-dictation-use	run	20faa0d	b1de411ec4321db6	exit 0, 69.1 s	holds
 2026-12-27T15:27:48Z	review-dictation-tap	run	20faa0d	f5b1acb7e9b697d6	exit 0, 80.3 s	holds
 2026-12-27T15:29:22Z	review-dictation-wiring	sync	20faa0d	80fe6ed4eff59d4f	Passed with the older on-device recorder linked. The tests cover review microphone ownership, cancellation, manual text transfer and Swift callback isolation in fixtures.	holds

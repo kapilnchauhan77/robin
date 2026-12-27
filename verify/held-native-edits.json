@@ -1,0 +1,8 @@
+[
+  {
+    "file": "native/macos/Robin/Sources/Bar.swift",
+    "find": "        link.onTalkKey(.release(time))",
+    "replace": "        link.listen(false)",
+    "why": "Send a listen frame at physical key-up and leave Ears waiting."
+  }
+]

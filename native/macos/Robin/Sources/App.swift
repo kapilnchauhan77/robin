@@ -113,7 +113,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         overlay.markHeight = { [weak self] in self?.barUI.coverHeight ?? 30 }
         overlay.anchor = { [weak self] in self?.barUI.anchor ?? .center }
         overlay.choice = choice
-        choice.onGone = { [weak self] id in self?.overlay.choiceGone(id) }
+        choice.onGone = { [weak self] id in
+            self?.daemon.cancelHeldSpeech()
+            self?.overlay.choiceGone(id)
+        }
         // The hot key takes Esc from the input monitor, and robind counts Esc presses to stop a task or lesson.
         overlay.onEsc = { [weak self] in UserTouch.happened(); self?.daemon.send(["type": "user_input", "kind": "esc", "t": nowMs()]) }
         overlay.onAnswerClosed = { [weak self] id in
@@ -187,6 +190,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
 
         earsWatch.changed = { [weak self] in self?.model.ears($0) }
         ears = Ears(daemon: daemon, audioFile: flags.audioFile, waitForVoiceSettings: !flags.testRun)
+        bar.onTalkKey = { [weak ears = self.ears] event in ears?.talkKey(event) }
         ears.onStatus = { [weak self] s in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { self?.earsWatch.status(s) }

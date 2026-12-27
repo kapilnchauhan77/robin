@@ -14,6 +14,10 @@ struct AppTests {
 
     @MainActor static func main() async {
         #if ROBIN_COMPATIBILITY_TESTS
+        if CommandLine.arguments.contains("--held-only") {
+            await heldKeyTests()
+            exit(failed == 0 ? 0 : 1)
+        }
         await whatAnOlderRecogniserSaysIsNotSentUnderTheNewLanguage()
         await compatibilityTests()
         exit(failed == 0 ? 0 : 1)
@@ -42,7 +46,6 @@ struct AppTests {
         await lateFinalIsNotASecondOrder()
         await speakerGoingOnDoesNotHoldTheOrder()
         await theSentenceIsSentAfterTheSettingsPause()
-        await theTalkKeyHoldsTheSentenceUntilItIsLetGo()
         await aClosedAnswerIsNotSaid()
         await otherSpeechIsSaidInFull()
         await aNewSampleTakesThePlaceOfTheOld()
@@ -172,6 +175,10 @@ struct AppTests {
             lock.withLock { got.compactMap { $0["type"] as? String == "typed" ? $0["id"] as? String : nil } }
         }
         var transcripts: [[String: Any]] { lock.withLock { got.filter { $0["type"] as? String == "transcript" } } }
+        var speechFrames: [[String: Any]] {
+            lock.withLock { got.filter { ["transcript", "held_transcript", "voice"].contains($0["type"] as? String ?? "") } }
+        }
+        var listenFrames: [[String: Any]] { lock.withLock { got.filter { $0["type"] as? String == "listen" } } }
         /// What robind hears of the speech, such as "an.l1 true".
         var spoke: [String] {
             lock.withLock { got.filter { $0["type"] as? String == "spoke" }.map { "\($0["id"] as? String ?? "") \($0["ok"] as? Bool ?? false)" } }
@@ -694,20 +701,17 @@ struct AppTests {
     }
 
     /// `text` said, then quiet: how many ms later the recogniser is told to finalise (nil: not within `within` ms).
-    private static func finalisedAfter(_ text: String, pause: Double?, key: Bool = false, letGoAt: Double? = nil, within: Double = 2700) async -> Double? {
+    private static func finalisedAfter(_ text: String, pause: Double?, within: Double = 2700) async -> Double? {
         let (e, _) = ears()
         e.pauseMs = pause
         nonisolated(unsafe) var asked: Double?
         e.forceFinal = { asked = nowMs() }
         hear(e, 0.2, at: nowMs())
         e.handle(text, final: false)
-        if key { e.talkKey(down: true) }
         let start = nowMs()
-        var released = false
         while nowMs() - start < within && asked == nil {
             try? await Task.sleep(for: .milliseconds(20))
             hear(e, 0, at: nowMs())
-            if let at = letGoAt, !released, nowMs() - start >= at { released = true; e.talkKey(down: false) }
         }
         return asked.map { $0 - start }
     }
@@ -728,16 +732,6 @@ struct AppTests {
         check(near(more, 1300), "'and' at the end gives 600 ms more (\(more.map { Int($0) } ?? -1) ms)")
         let capped = await finalisedAfter("Robin write to Sam and", pause: 1700)
         check(near(capped, 2000), "never more than 2 s (\(capped.map { Int($0) } ?? -1) ms)")
-    }
-
-    /// With the talk key down, quiet ends nothing. Letting go ends the sentence at once.
-    static func theTalkKeyHoldsTheSentenceUntilItIsLetGo() async {
-        let held = await finalisedAfter("Robin make a new note that says milk", pause: nil, key: true, within: 1800)
-        check(held == nil, "no pause ends a sentence while the talk key is down")
-        let letGo = await finalisedAfter("Robin make a new note that says milk", pause: nil, key: true, letGoAt: 1500)
-        check(letGo.map { $0 >= 1450 && $0 <= 1800 } ?? false, "letting go ends it at once (\(letGo.map { Int($0) } ?? -1) ms)")
-        let after = await finalisedAfter("Robin make a new note that says milk", pause: nil)
-        check(after.map { $0 >= 640 && $0 <= 1150 } ?? false, "and with the key up the pause is back (\(after.map { Int($0) } ?? -1) ms)")
     }
 
     /// A synthesizer without a sound. As the real one, it starts a moment after it was given something, ignores a stop

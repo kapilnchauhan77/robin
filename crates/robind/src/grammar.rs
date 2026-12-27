@@ -143,7 +143,7 @@ fn try_target(verb: Verb, target: &str, index: &AppIndex) -> Option<Resolved> {
     }
     // Same letters, different spacing ("text edit" for TextEdit, "photobooth" for Photo Booth): the same name.
     let compact: String = target.split(' ').collect();
-    let mut same = index.entries().iter().filter(|e| e.norm.split(' ').collect::<String>() == compact);
+    let mut same = index.entries().iter().filter(|e| e.norm.bytes().filter(|&b| b != b' ').eq(compact.bytes()));
     if let (Some(e), None) = (same.next(), same.next()) {
         return Some(entry_resolved(verb, e, true));
     }
@@ -210,7 +210,8 @@ const FUZZY_MIN_LEN: usize = 5;
 
 /// Last resort for `open`: a unique name within 2 edits (and 25% of the longer name). Never acts on a tie.
 fn near_miss(target: &str, index: &AppIndex) -> Option<Resolved> {
-    if target.chars().count() < FUZZY_MIN_LEN {
+    let target_len = target.chars().count();
+    if target_len < FUZZY_MIN_LEN {
         return None;
     }
     // Installed apps first so that an app and a site with the same name count once, as an app.
@@ -227,8 +228,13 @@ fn near_miss(target: &str, index: &AppIndex) -> Option<Resolved> {
     let mut scored: Vec<(usize, Resolved)> = cands
         .into_iter()
         .filter_map(|(norm, r)| {
+            let name_len = norm.chars().count();
+            // A single edit can change the length by at most one.
+            if target_len.abs_diff(name_len) > 2 {
+                return None;
+            }
             let d = distance(target, &norm);
-            let longer = target.chars().count().max(norm.chars().count());
+            let longer = target_len.max(name_len);
             (d <= 2 && d * 4 <= longer).then_some((d, r))
         })
         .collect();
@@ -562,6 +568,36 @@ mod tests {
         ]);
         let p = parse("open notey").unwrap();
         assert!(resolve(&p, &mut i).is_none());
+    }
+
+    #[test]
+    fn instant_speed_preserves_normalization_at_the_command_boundary() {
+        let command = " \tPa!ge\x0bDOWN\u{0} ";
+        assert_eq!(normalize(command), "page down");
+        assert_eq!(normalize("Viewer.APP"), "viewer");
+        assert_eq!(normalize("Viewer.APP!"), "viewerapp");
+        assert_eq!(normalize("CAFE\u{301}\u{2003}ΟΣ"), "café ος");
+        assert_eq!(instant(command), Some(Instant::Scroll { dir: "down", lines: 25 }));
+        assert_eq!(instant("Google CAFÉ\tau lait!"), Some(Instant::Url { url: "https://www.google.com/search?q=CAF%C3%89%20au%20lait%21".into() }));
+        assert_eq!(instant("Open ./Viewer.APP"), None);
+        assert_eq!(instant("Page down and read it"), None);
+    }
+
+    #[test]
+    fn instant_speed_preserves_fuzzy_guards_and_whole_results() {
+        let name = "Axéptumix";
+        let path = PathBuf::from("/Fake/Axéptumix.app");
+        let mut index = AppIndex::from_entries(vec![crate::apps::AppEntry::new(path.clone(), None)]);
+        let mut open = |words| parse(&normalize(words)).and_then(|p| resolve(&p, &mut index));
+
+        // Both ends are missing, at the two-edit limit. Byte lengths differ by three for the second case.
+        assert_eq!(open("open xéptumi"), Some(Resolved::OpenApp { name: name.into(), path: path.clone(), exact: false }));
+        assert_eq!(open("open axptumi"), Some(Resolved::OpenApp { name: name.into(), path: path.clone(), exact: false }));
+        assert_eq!(open("open axéptu"), None);
+        assert_eq!(open("quit xéptumi"), None);
+        assert_eq!(open("open xéptumi chat"), None);
+        assert_eq!(open("open AXÉP TU MIX"), Some(Resolved::OpenApp { name: name.into(), path: path.clone(), exact: true }));
+        assert_eq!(open("open AXE\u{301}PTUMIX"), Some(Resolved::OpenApp { name: name.into(), path, exact: true }));
     }
 
     #[test]

@@ -767,3 +767,18 @@ ts	id	event	commit	hash	note	result
 2026-12-27T02:02:30Z	bench-c7-target	sync	79027a9	6d25f3ac357c6976	Read the CLI change. With neither of the two new frame switches, pass-through and the current bench modes still receive their original arguments. The affected cases passed using fake providers.	holds
 2026-12-27T02:02:30Z	typed-time-records	sync	79027a9	6d25f3ac357c6976	Read the CLI change. With neither of the two new frame switches, pass-through and the current bench modes still receive their original arguments. The affected cases passed using fake providers.	holds
 2026-12-27T02:02:55Z	panel-snapshot-args	sync	2f07ee1	e3f9d1c6a6ae148f	The merged dispatcher retains --choice, --panelshots and --panel-snapshot. The refusal script passed, the real offline flag wrote 26 PNGs, and the isolated choice checks passed on the same executable.	holds
+2026-12-27T02:11:08Z	instant-speed-normalization	add	8b0d4c0	f4b0645d1afc79b8	Normalization preserves Unicode spelling rules and ASCII whitespace, punctuation, case and suffix behavior across exact command, search and refused file inputs.	unchecked
+2026-12-27T02:11:08Z	instant-speed-resolution	add	8b0d4c0	f4b0645d1afc79b8	App resolution preserves full exact and fuzzy results, Unicode character edit limits and refusals for quit and conversation.	unchecked
+2026-12-27T02:12:21Z	instant-speed-normalization	run	8b0d4c0	f4b0645d1afc79b8	exit 0, 59.4 s	holds
+2026-12-27T02:13:20Z	instant-speed-resolution	run	8b0d4c0	f4b0645d1afc79b8	exit 0, 8.7 s	holds
+2026-12-27T02:14:45Z	instant-speed-normalization	mutate	8b0d4c0	f4b0645d1afc79b8	killed 0, survived 1, invalid 0. 1 planted. Report in verify/mutation/instant-speed-normalization.txt	killed 0 of 1
+2026-12-27T02:15:04Z	instant-speed-normalization	run	8b0d4c0	bfc3a5e9a292a804	exit 0, 60.6 s	holds
+2026-12-27T02:16:05Z	instant-speed-resolution	run	8b0d4c0	bfc3a5e9a292a804	exit 0, 7.4 s	holds
+2026-12-27T02:17:12Z	instant-speed-normalization	mutate	8b0d4c0	bfc3a5e9a292a804	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/instant-speed-normalization.txt	killed 1 of 1
+2026-12-27T02:18:45Z	instant-speed-resolution	mutate	8b0d4c0	bfc3a5e9a292a804	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/instant-speed-resolution.txt	killed 2 of 2
+2026-12-27T02:18:57Z	instant-speed-normalization	sync	8b0d4c0	bfc3a5e9a292a804	Reviewed the same ASCII command result on both builds, the unchanged Unicode branch, the passing focused check and the test failure when vertical-tab separation is removed.	holds
+2026-12-27T02:18:58Z	instant-speed-resolution	sync	8b0d4c0	bfc3a5e9a292a804	Reviewed exact spacing and fuzzy Unicode outcomes, matching C7 dispatch records and both caught changed-line defects.	holds
+2026-12-27T02:22:19Z	app-rules	run	8b0d4c0	b4ba99051ddbc5d2	exit 0, 51.2 s	holds
+2026-12-27T02:23:10Z	instant-grammar	run	8b0d4c0	8c052b5171ce83e0	exit 0, 6.4 s	holds
+2026-12-27T02:23:49Z	app-rules	sync	8b0d4c0	b4ba99051ddbc5d2	The ASCII fast path retains the existing case, punctuation, suffix and whitespace rules. Unicode continues through NFC. App restrictions still apply to normalized aliases and browser targets. The app rule tests passed on the integrated shortcut code.	holds
+2026-12-27T02:23:49Z	instant-grammar	sync	8b0d4c0	8c052b5171ce83e0	The same-name path ignores spaces only. The edit bound compares Unicode scalar lengths. Grammar and site tests pass for whole phrases, app ambiguity, compound speech, direct search, paging and browser-only reload. The seeded near-match and normalization defects were caught.	holds

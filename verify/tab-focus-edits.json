@@ -1,0 +1,14 @@
+[
+  {
+    "file": "crates/robind/src/hands.rs",
+    "find": "front_window: front_window.then_some(true), ..Default::default()",
+    "replace": "front_window: None, ..Default::default()",
+    "why": "The exact user shortcut no longer requests the lightweight capture."
+  },
+  {
+    "file": "native/macos/Robin/Sources/Screen.swift",
+    "find": "if look.allowsFrontWindow(id: id) { return captureFrontWindow(id, task, exclude) }",
+    "replace": "if false { return captureFrontWindow(id, task, exclude) }",
+    "why": "The native capture queues the full task look for a compatible front-window request."
+  }
+]

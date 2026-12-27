@@ -1,0 +1,7 @@
+# made by 100x verify mutate
+# command: /bin/bash verify/tab-focus-swift.sh
+# defect: native/macos/Robin/Sources/Screen.swift:138 edit: The native capture queues the full task look for a compatible front-window request.
+# exit: 1
+# digest: d987301ff276dd8f
+FAIL  tab-focus-capture. a planted defect made the check fail at native/macos/Robin/Sources/Screen.swift:138: edit: The native capture queues the full task look for a compatible front-window request. (exit 1)
+Expected a synchronous front-window reply

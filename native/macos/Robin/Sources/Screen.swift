@@ -72,6 +72,7 @@ final class ScreenLook {
     private var connection = 0
     var windows: () -> [ScreenWindow] = { ScreenWindow.all() }
     var frontPid: () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+    var accessibilityTrusted: () -> Bool = { AXIsProcessTrusted() }
     /// Every name of a running app. None: it is not there.
     var names: (pid_t?) -> AppNames = { $0.flatMap(NSRunningApplication.init(processIdentifier:)).map { AppNames($0) } ?? AppNames(name: "") }
     private let listener = ChangeListener()
@@ -133,7 +134,10 @@ final class ScreenLook {
 
     /// `look`: what a task asks for. Without one a look is answered at once, with a picture `maxWidth` wide.
     func capture(id: String, ax: Bool = false, axOnly: Bool = false, exclude: [String] = [], look: TaskLook = TaskLook()) {
-        if ax, !axOnly, let task = look.task { return capture(id, task, exclude, look) }
+        if ax, !axOnly, let task = look.task {
+            if look.allowsFrontWindow(id: id) { return captureFrontWindow(id, task, exclude) }
+            return capture(id, task, exclude, look)
+        }
         let pointer = NSEvent.mouseLocation
         // A task (ax) looks at the display with the front app's window, where it acts and where the element walk reads;
         // a question looks at the display the pointer is on.
@@ -211,6 +215,25 @@ final class ScreenLook {
 
     /// robind is gone. No look of its tasks is answered any more.
     func daemonGone() { connection += 1 }
+
+    /// A fresh snapshot for Cmd-T. It has no element references and leaves the task's element store alone.
+    private func captureFrontWindow(_ id: String, _ task: String, _ exclude: [String]) {
+        var reply: [String: Any] = ["type": "screen", "id": id, "task": task, "snapshot": "front_window"]
+        guard accessibilityTrusted() else {
+            reply["ax_error"] = "denied"
+            return answer(reply)
+        }
+        guard let pid = frontPid(), pid > 0, pid != getpid() else { return fail(id, "changed", reply) }
+        let all = windows()
+        let app = names(pid)
+        guard let window = ScreenWindow.front(of: pid, all), window.id > 0,
+              !app.name.isEmpty, !app.bundleID.isEmpty, frontPid() == pid else { return fail(id, "changed", reply) }
+        let aliases = app.all
+        guard !ScreenLook.ignored(aliases, exclude) else { return fail(id, "ignored_app", reply) }
+        reply.merge(["front_app": app.name, "names": aliases, "bundle_id": app.bundleID,
+                     "pid": Int(pid), "window": window.id, "alert": ScreenWindow.alert(all)]) { _, fresh in fresh }
+        answer(reply)
+    }
 
     /// The display with the front app's window, or the one the pointer is on.
     private func display() -> NSScreen {

@@ -60,6 +60,7 @@ struct TaskLook: Equatable, Sendable {
     var picture = Picture.yes
     var width: Int?
     var settle: Settle?
+    private let frontWindow: Bool
 
     init(_ m: [String: Any] = [:]) {
         task = m["task"] as? String
@@ -68,6 +69,21 @@ struct TaskLook: Equatable, Sendable {
         settle = (m["settle"] as? [String: Any]).map {
             Settle(base: $0["base"] as? String, stable: $0["stable"] as? Bool ?? false, own: $0["own"] as? String, maxMs: $0["max_ms"] as? Double ?? 0)
         }
+        if let flag = m["front_window"] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID(), flag.boolValue {
+            frontWindow = picture == .no && m["width"] == nil && m["settle"] == nil
+        } else {
+            frontWindow = false
+        }
+    }
+
+    /// Private to Hands captures: both ids must name this specific task and look.
+    func allowsFrontWindow(id: String) -> Bool {
+        guard frontWindow, let task, task.hasPrefix("h"), id.hasPrefix(task + ".c") else { return false }
+        func positiveDecimal(_ digits: Substring) -> Bool {
+            guard let first = digits.utf8.first, (49...57).contains(first) else { return false }
+            return digits.utf8.allSatisfy { (48...57).contains($0) }
+        }
+        return positiveDecimal(task.dropFirst()) && positiveDecimal(id.dropFirst(task.count + 2))
     }
 }
 

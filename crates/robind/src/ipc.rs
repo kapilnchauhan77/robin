@@ -418,7 +418,13 @@ pub struct TaskLook {
     pub width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub settle: Option<Settle>,
+    /// Request only a fresh front process and window for the checked new-tab shortcut.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub front_window: Option<bool>,
 }
+
+/// Reserved snapshot id for a front-window reply, which contains no element references.
+pub(crate) const FRONT_WINDOW_SNAPSHOT: &str = "front_window";
 
 #[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -927,7 +933,7 @@ mod tests {
             ("capture_screen", Outgoing::CaptureScreen {
                 id: "h3.c2".into(),
                 ax: true,
-                look: TaskLook { task: Some("h3".into()), picture: Some(Picture::Auto), width: Some(1280), settle: Some(Settle { base: Some("9f3a0c12".into()), stable: true, own: Some("e9".into()), max_ms: 1500 }) },
+                look: TaskLook { task: Some("h3".into()), picture: Some(Picture::Auto), width: Some(1280), settle: Some(Settle { base: Some("9f3a0c12".into()), stable: true, own: Some("e9".into()), max_ms: 1500 }), front_window: None },
             }),
             ("act", act("h3.7", 7, Some("s12"), json!({"kind": "click", "el": "e12", "button": "left", "count": 1, "mods": []}), Expect { role: Some("AXButton".into()), label: Some("Send".into()), ..place.clone() })),
             ("act_key", act("h3.8", 8, None, json!({"kind": "key", "keys": ["down", "down"]}), Expect { focus: Some(ExpectFocus { role: "AXTextArea".into(), label: "Body".into() }), default: Some("Send".into()), ..place })),

@@ -1,0 +1,56 @@
+# made by 100x verify mutate
+# command: PATH="$HOME/.cargo/bin:$PATH" CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 SLOTS=2 SLOT_WAIT=43200 slot rtk proxy env RUST_TEST_THREADS=2 rtk bypass cargo test --offline --locked -p robind --lib -- tongues_flow::explicit_english tongues_flow::english_is_unchanged_by_default
+# defect: crates/robind/src/tongues.rs:557 edit: Allow an English recogniser in fallback to approve an explicit English card.
+# exit: 101
+# digest: 7c9f8e9946a93103
+FAIL  explicit-english-approval. a planted defect made the check fail at crates/robind/src/tongues.rs:557: edit: Allow an English recogniser in fallback to approve an explicit English card. (exit 101)
+Compiling robind v0.1.0 (<project>/crates/robind)
+    Finished `test` profile [unoptimized] target(s) in 1m 36s
+     Running unittests src/lib.rs (/Volumes/Elements/offload/robin-build/resume-26dec/target-english-tags2726/debug/build/robind/e4b1148d0515b3a7/out/robind-e4b1148d0515b3a7)
+
+running 3 tests
+robind: speech language ready=true
+robind: speech language ready=true
+robind: speech language ready=true
+robind: speech language ready=true
+robind: speech language ready=true
+robind: english yes refused: not the language of the card
+robind: speech language ready=true
+robind: english yes refused: not the language of the card
+robind: speech language ready=true
+robind: other language lang=de said=not_for_robin typed=false
+robind: speech language ready=true
+test tongues_flow::explicit_english_requires_the_selected_recogniser_and_a_matching_transcript ... FAILED
+robind: speech language ready=true
+robind: english yes refused: not the language of the card
+test tongues_flow::english_is_unchanged_by_default_with_an_old_app_and_with_a_british_recogniser ... ok
+robind: speech language ready=true
+robind: speech language ready=true
+robind: speech language ready=true
+robind: english yes refused: not the language of the card
+robind: speech language ready=true
+robind: english yes refused: not the language of the card
+robind: speech language ready=true
+robind: speech language ready=true
+robind: english yes refused: not the language of the card
+robind: speech language ready=true
+robind: english yes refused: not the language of the card
+test tongues_flow::explicit_english_stamps_survive_equivalent_settings_but_refuse_changes_and_reconnects ... ok
+
+failures:
+
+---- tongues_flow::explicit_english_requires_the_selected_recogniser_and_a_matching_transcript stdout ----
+
+thread 'tongues_flow::explicit_english_requires_the_selected_recogniser_and_a_matching_transcript' (150699763) panicked at crates/robind/src/tongues_flow.rs:479:13:
+assertion `left == right` failed: en-GB Some(("en-US", "en-GB")) None
+  left: true
+ right: false
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tongues_flow::explicit_english_requires_the_selected_recogniser_and_a_matching_transcript
+
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 1737 filtered out; finished in 0.02s
+
+error: test failed, to rerun pass `-p robind --lib`

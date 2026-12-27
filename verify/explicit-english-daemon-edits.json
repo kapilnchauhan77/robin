@@ -1,0 +1,8 @@
+[
+  {
+    "file": "crates/robind/src/main.rs",
+    "find": "if old.voice_language.value != new.voice_language.value {",
+    "replace": "if old.voice_language.value == new.voice_language.value {",
+    "why": "Skip engine updates for changed voice selections."
+  }
+]

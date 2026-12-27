@@ -17,6 +17,14 @@ use std::sync::OnceLock;
 /// The table that ships with the daemon.
 const TABLE: &str = include_str!("tongues.json");
 
+pub const ENGLISH_LOCALES: [&str; 2] = ["en-US", "en-GB"];
+
+/// The canonical spelling of an explicit English choice.
+pub fn english_locale(locale: &str) -> Option<&'static str> {
+    let locale = key(locale);
+    ENGLISH_LOCALES.into_iter().find(|tag| tag.eq_ignore_ascii_case(&locale))
+}
+
 /// What a sentence says in one language ([`read`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Said {
@@ -414,6 +422,8 @@ pub enum Selected {
     /// Absent, or a value that cannot be used: English, as ever.
     #[default]
     English,
+    /// A specific English recogniser, which must report this exact locale.
+    EnglishLocale(&'static str),
     /// "Same as this Mac": the app decides, and says so in `speech.wanted`.
     System,
     /// A language that is offered, by its base (`de`).
@@ -427,10 +437,15 @@ impl Selected {
         match value {
             None => (Selected::English, true),
             Some("system") => (Selected::System, true),
-            Some(code) => match tables.locale(code) {
-                Some(l) => (Selected::Code(l.code.clone()), true),
-                None => (Selected::English, false),
-            },
+            Some(code) => {
+                if let Some(locale) = english_locale(code) {
+                    (Selected::EnglishLocale(locale), true)
+                } else if let Some(l) = tables.locale(code) {
+                    (Selected::Code(l.code.clone()), true)
+                } else {
+                    (Selected::English, false)
+                }
+            }
         }
     }
 }
@@ -533,6 +548,18 @@ impl Voice {
         if self.stamp() != *card {
             return Err(Refused::Changed);
         }
+        if let Selected::EnglishLocale(locale) = self.selected {
+            let (active, wanted) = self.speech.as_ref().ok_or(Refused::Unidentified)?;
+            if !wanted.eq_ignore_ascii_case(locale) {
+                return Err(Refused::Selection);
+            }
+            let sentence = key(sentence);
+            return if active == wanted && (sentence == "en" || sentence == *active) {
+                Ok(())
+            } else {
+                Err(Refused::Mismatch)
+            };
+        }
         let sentence = if sentence.is_empty() { "en".to_string() } else { base(sentence) };
         let Some((active, wanted)) = &self.speech else {
             return if sentence == "en" && self.selected == Selected::English { Ok(()) } else { Err(Refused::Unidentified) };
@@ -543,6 +570,7 @@ impl Voice {
         }
         let agrees = match &self.selected {
             Selected::English => wanted == "en",
+            Selected::EnglishLocale(_) => unreachable!("explicit English was checked by locale"),
             Selected::Code(c) => wanted == *c,
             Selected::System => true,
         };
@@ -772,7 +800,7 @@ mod tests {
         assert_eq!(Selected::from_setting(Some("system"), &all), (Selected::System, true));
         assert_eq!(Selected::from_setting(Some("de-DE"), &all), (Selected::Code("de".into()), true));
         assert_eq!(Selected::from_setting(Some("de-DE"), &shipped), (Selected::English, false), "unchecked: not a choice");
-        for bad in ["", "de", "de-AT", "xx-XX", "en-US", "DE-de-", "\u{0}"] {
+        for bad in ["", "de", "de-AT", "xx-XX", "en", "en-AU", "DE-de-", "\u{0}"] {
             assert_eq!(Selected::from_setting(Some(bad), &all).0, Selected::English, "{bad}");
         }
         assert_eq!(Selected::from_setting(Some("DE-de"), &all).0, Selected::Code("de".into()), "case is no difference");

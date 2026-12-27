@@ -210,6 +210,80 @@ fn typed_words_are_answered_and_every_new_message_is_taken() {
     assert!(!log.contains("Dana") && !log.contains("9f3a0c12") && !log.contains("Delete this note"), "{log}");
 }
 
+#[test]
+fn explicit_english_reload_reaches_daemon_approvals() {
+    use serde_json::json;
+
+    let dir = tempfile::Builder::new().prefix("r-en-").tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("Robin")).unwrap();
+    std::fs::write(dir.path().join("Robin/rules.md"), "## Ask first\n- type hello\n").unwrap();
+    let child = robind(dir.path())
+        .arg("--audit").arg(dir.path().join("audit.jsonl"))
+        .env("ROBIN_EVAL", "1")
+        .env("ROBIN_HANDS_FORMAT", "json")
+        .env("FAKE_TASK", "hello")
+        .spawn().unwrap();
+    let d = Daemon { child, dir: dir.keep() };
+    let mut s = connect(&d.dir.join("r.sock"));
+    let first = next(&mut s, "settings_state", 2000).expect("sent on connect");
+    assert_eq!(first["english_locales"], json!(["en-US", "en-GB"]));
+    assert_eq!(first["settings"]["voice_language"]["value"], json!(null));
+
+    for (id, input, value, problem) in [
+        (1, "en-AU", None, Some("value")),
+        (2, "de-DE", None, Some("value")),
+        (3, "EN_us", Some("en-US"), None),
+        (4, "EN_gb", Some("en-GB"), None),
+    ] {
+        let state = set(&d, &mut s, id, json!({"voice_language": input}));
+        let source = if problem.is_some() { "default" } else { "file" };
+        assert_eq!(state["settings"]["voice_language"], json!({"value": value, "source": source, "problem": problem}));
+    }
+
+    send(&mut s, json!({"type":"speech","lang":"en-GB","wanted":"en-GB"}));
+    let start_task = |s: &mut UnixStream, id: &str| {
+        send(s, json!({"type":"typed","id":id,"text":"open Notes and write hello","pasted":[],"t":now_ms()}));
+        let capture = next(s, "capture_screen", 5000).expect("task requests its screen");
+        send(s, json!({"type":"screen","id":capture["id"],"task":capture["task"],"image_b64":"QUJDRA==",
+            "media_type":"image/jpeg","width":100,"height":100,"scale":1,"display":{"x":0,"y":0,"w":100,"h":100},
+            "front_app":"Notes","window_title":"Untitled","snapshot":"s1","t_captured":now_ms(),
+            "elements":[{"id":"e1","role":"AXTextArea","label":"Body","frame":{"x":0,"y":0,"w":90,"h":90},"focused":true,"enabled":true}]}));
+        next(s, "choice_card", 5000).expect("the action needs approval")
+    };
+    let say_yes = |s: &mut UnixStream, utterance, lang: Option<&str>| {
+        let mut t = transcript(utterance, "Robin, yes", true, Some(now_ms()));
+        if let Some(lang) = lang {
+            t["lang"] = json!(lang);
+        }
+        send(s, t);
+    };
+    let refuse = |s: &mut UnixStream| {
+        let card = next(s, "card", 2000).expect("the daemon asks for a click");
+        assert!(card["text"].as_str().unwrap().contains("spoken yes"));
+    };
+
+    let card = start_task(&mut s, "t1");
+    set(&d, &mut s, 5, json!({"voice_language":"en-US"}));
+    set(&d, &mut s, 6, json!({"voice_language":"en-GB"}));
+    say_yes(&mut s, 1, Some("en-GB"));
+    refuse(&mut s);
+    send(&mut s, json!({"type":"choice","id":card["id"],"ok":false}));
+    play(&mut s, "the stale card can still be cancelled", |m| m["type"] == "task_state" && m["phase"] == "stopped");
+
+    send(&mut s, json!({"type":"speech","lang":"en-US","wanted":"en-GB"}));
+    let card = start_task(&mut s, "t2");
+    say_yes(&mut s, 2, None);
+    refuse(&mut s);
+    send(&mut s, json!({"type":"choice","id":card["id"],"ok":false}));
+    play(&mut s, "the fallback card can still be cancelled", |m| m["type"] == "task_state" && m["phase"] == "stopped");
+
+    send(&mut s, json!({"type":"speech","lang":"en-GB","wanted":"en-GB"}));
+    start_task(&mut s, "t3");
+    say_yes(&mut s, 3, None);
+    let act = next(&mut s, "act", 2000).expect("matching speech approves the new card");
+    assert_eq!((act["action"]["kind"].as_str(), act["action"]["text"].as_str()), (Some("type"), Some("hello")));
+}
+
 /// A whole task that types "hello": `ask` starts it. Returns the states it told of, by phase.
 fn typed_hello(ask: serde_json::Value) -> Vec<String> {
     let dir = temp_dir();

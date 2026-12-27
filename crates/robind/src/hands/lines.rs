@@ -337,6 +337,17 @@ pub(super) struct Place {
     dialog: Option<String>,
 }
 
+impl Place {
+    /// A later look must still match this place exactly. Legacy JSON screens omit both identifiers.
+    pub(super) fn identifies_draft(&self, json: bool) -> bool {
+        match (self.window, self.pid) {
+            (Some(_), Some(_)) => true,
+            (None, None) => json && !self.app.trim().is_empty() && !self.title.trim().is_empty(),
+            _ => false,
+        }
+    }
+}
+
 /// What the screen shows as the front. The top layer is that of a dialog or sheet, a popover or a menu when one is there.
 pub(super) fn place_of(sc: &Screen) -> Place {
     let rank = |l: Layer| match l {
@@ -2369,10 +2380,10 @@ mod tests {
     }
 
     fn fill_reply(h: &mut Hands, goal: &str, inline_done: Option<&str>) -> (Screen, Vec<Out>) {
-        fill_reply_field(h, goal, inline_done, ("AXTextArea", "Body"), |_, _| {})
+        fill_reply_field(h, goal, inline_done, ("AXTextArea", "Body"), false, |_, _| {})
     }
 
-    fn fill_reply_field(h: &mut Hands, goal: &str, inline_done: Option<&str>, (role, label): (&str, &str), before_look: impl FnOnce(&mut Hands, &mut Screen)) -> (Screen, Vec<Out>) {
+    fn fill_reply_field(h: &mut Hands, goal: &str, inline_done: Option<&str>, (role, label): (&str, &str), legacy: bool, before_look: impl FnOnce(&mut Hands, &mut Screen)) -> (Screen, Vec<Out>) {
         let start = h.on_hook(1000.0, &Hook::Start { utt: 1, goal: goal.into(), speech_end: None, trust: Default::default() });
         let mut field = el("e9", role, label, 100.0, 100.0);
         field.focused = true;
@@ -2380,8 +2391,15 @@ mod tests {
         if label != "Body" {
             fields.push(el("e11", "AXTextArea", "Body", 100.0, 200.0));
         }
-        let mut sc = screen(&cap(&start).unwrap().0, "Mail", fields);
+        let (id, look) = cap(&start).unwrap();
+        let mut sc = screen(&id, "Mail", fields);
         sc.window_title = Some("Re: Meeting".into());
+        if legacy {
+            assert!(look.task.is_none());
+            sc.task = None;
+            sc.pid = None;
+            sc.window = None;
+        }
         h.on_screen(1050.0, &sc);
         let job = h.take_jobs().remove(0);
         let out = if h.format() == Format::Lines {
@@ -2396,7 +2414,10 @@ mod tests {
         let actions = acts(&out);
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0].1["kind"], "type");
-        let mut out = result(h, 1200.0, &actions[0].0, Some(after("Mail", "Re: Meeting")));
+        let mut edited = after("Mail", "Re: Meeting");
+        edited.pid = sc.pid;
+        edited.window = sc.window;
+        let mut out = result(h, 1200.0, &actions[0].0, Some(edited));
         if h.format() == Format::Lines {
             out.extend(end_stream(h, 1210.0, &job));
         } else {
@@ -2439,11 +2460,55 @@ mod tests {
     }
 
     #[test]
+    fn pending_reply_with_default_json_screens_asks_once() {
+        for second_claim in [false, true] {
+            let mut h = Hands::new(AppIndex::from_entries(vec![]));
+            let (_, out) = fill_reply_field(&mut h, "reply to this email", None, ("AXTextArea", "Body"), true, |_, _| {});
+            assert!(card(&out).is_none());
+            let out = answer_reply(&mut h, "", r#"{"done":true,"say":"Sent."}"#);
+            assert!(card(&out).is_none() && acts(&out).is_empty() && choice(&out).is_none());
+            if second_claim {
+                let out = answer_reply(&mut h, "", r#"{"done":true,"say":"Sent."}"#);
+                assert_eq!(card(&out).as_deref(), Some(ERR_UNSURE));
+                assert!(acts(&out).is_empty() && choice(&out).is_none());
+            } else {
+                let out = answer_reply(&mut h, "", r#"{"action":{"kind":"press","el":"e10"}}"#);
+                let (id, text) = choice(&out).expect("the usual approval card");
+                assert!(text.contains("Send") && acts(&out).is_empty());
+                assert!(acts(&h.on_choice(1700.0, &id, false, None)).is_empty());
+            }
+            assert_eq!(h.mode(), Mode::Idle);
+            assert!(h.take_jobs().is_empty());
+        }
+    }
+
+    #[test]
+    fn pending_reply_legacy_identity_requires_matching_context() {
+        let changes: [fn(&mut Screen); 6] = [
+            |sc| sc.window = Some(4411),
+            |sc| sc.pid = Some(812),
+            |sc| sc.front_app = Some("Notes".into()),
+            |sc| sc.window_title = Some("Re: Another meeting".into()),
+            |sc| sc.window_title = None,
+            |sc| sc.elements[0].dialog = Some("Another dialog".into()),
+        ];
+        for change in changes {
+            let mut h = Hands::new(AppIndex::from_entries(vec![]));
+            fill_reply_field(&mut h, "reply to this email", None, ("AXTextArea", "Body"), true, |_, sc| change(sc));
+            let out = answer_reply(&mut h, "", r#"{"done":true,"say":"Field updated."}"#);
+            assert_eq!(card(&out).as_deref(), Some("Field updated."));
+            assert!(acts(&out).is_empty() && choice(&out).is_none() && h.take_jobs().is_empty());
+        }
+    }
+
+    #[test]
     fn pending_reply_stops_after_a_second_bare_done() {
         for (format, goal) in [
             (Format::Lines, "open Mail and reply to Alice"),
             (Format::Json, "fix the typo and send it"),
             (Format::Json, "reply with \"Don't send it until Thursday\""),
+            (Format::Json, "reply to Alice that I will not be there"),
+            (Format::Json, "open Mail, reply to Alice"),
         ] {
             let mut h = hands();
             h.set_format(format);
@@ -2479,6 +2544,7 @@ mod tests {
         for goal in [
             "edit the reply to say 'Send the report'",
             "reply to the organizers' email with \"Thursday works\" but do not send it",
+            "reply to Alice that I will not be there but do not send",
             "reply to this email, keep it in drafts",
             "reply later",
             "send the reply tomorrow",
@@ -2510,7 +2576,7 @@ mod tests {
             for (case, field, after_edit) in cases {
                 let mut h = hands();
                 h.set_format(format);
-                let (_, out) = fill_reply_field(&mut h, "reply to this email", None, field, after_edit);
+                let (_, out) = fill_reply_field(&mut h, "reply to this email", None, field, false, after_edit);
                 assert!(card(&out).is_none());
                 let out = answer_reply(&mut h, "done \"Field updated.\"\n", r#"{"done":true,"say":"Field updated."}"#);
                 assert_eq!(card(&out).as_deref(), Some("Field updated."), "{format:?} {case}");
@@ -2523,6 +2589,7 @@ mod tests {
     fn pending_reply_uses_the_new_goal_after_the_user_steers() {
         for (steer, claim, expected) in [
             ("leave it as a draft", "done \"Draft ready.\"\n", "Draft ready."),
+            ("but do not send", "done \"Draft ready.\"\n", "Draft ready."),
             ("reply to this email now", "done \"Sent.\"\n", ERR_UNSURE),
             ("go ahead", "done \"Sent.\"\n", ERR_UNSURE),
         ] {
@@ -2540,7 +2607,7 @@ mod tests {
         }
 
         let mut h = hands();
-        let (_, out) = fill_reply_field(&mut h, "reply to this email", Some("Sent."), ("AXTextArea", "Body"), |h, _| {
+        let (_, out) = fill_reply_field(&mut h, "reply to this email", Some("Sent."), ("AXTextArea", "Body"), false, |h, _| {
             let out = h.on_hook(1450.0, &Hook::Steer { text: "keep it in drafts".into(), trust: Trust::User });
             assert!(acts(&out).is_empty() && choice(&out).is_none());
         });

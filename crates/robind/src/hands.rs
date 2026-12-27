@@ -273,16 +273,17 @@ fn asks_to_deliver(goal: &str) -> bool {
         previous = c;
     }
 
-    let command = normalize(&command);
+    let command = command.split(',').map(normalize).collect::<Vec<_>>().join(" , ");
     let words: Vec<_> = strip_leads(&command).split_whitespace().collect();
-    if words.iter().any(|w| matches!(*w, "draft" | "drafts" | "unsent" | "dont" | "not" | "never" | "without" | "hold" | "later" | "defer" | "wait" | "schedule")) {
+    if words.iter().any(|w| matches!(*w, "draft" | "drafts" | "unsent" | "without" | "hold" | "later" | "defer" | "wait" | "schedule")) {
         return false;
     }
 
     // Stop looking for new instructions where the wording starts to describe the message.
     let end = words.iter().position(|w| matches!(*w, "say" | "saying" | "with" | "that" | "quoted")).unwrap_or(words.len());
     let instruction = &words[..end];
-    if instruction.iter().any(|w| matches!(*w, "tomorrow" | "tonight" | "after" | "when" | "until")) {
+    let negation = |word: &str| matches!(word, "dont" | "not" | "never");
+    if instruction.iter().any(|w| negation(w) || matches!(*w, "tomorrow" | "tonight" | "after" | "when" | "until")) {
         return false;
     }
 
@@ -292,8 +293,19 @@ fn asks_to_deliver(goal: &str) -> bool {
         ["reply" | "respond" | "send" | "forward" | "email" | "message", ..] => true,
         _ => false,
     };
+    // Negation can be part of the message. Still honor a negative delivery instruction after it.
+    let message = words.get(end + 1..).unwrap_or_default();
+    let clauses = message.split(|w| matches!(*w, "and" | "but" | "then" | ","));
+    for clause in clauses {
+        let clause = clause.strip_prefix(&["please"]).unwrap_or(clause);
+        if matches!(clause, ["do", "not", ..] | ["dont" | "not" | "never", ..])
+            || clause.iter().any(|w| negation(w)) && (0..clause.len()).any(|i| names_delivery(&clause[i..]))
+        {
+            return false;
+        }
+    }
     names_delivery(instruction)
-        || instruction.iter().enumerate().any(|(i, &w)| matches!(w, "and" | "then") && names_delivery(&instruction[i + 1..]))
+        || instruction.iter().enumerate().any(|(i, &w)| matches!(w, "and" | "then" | ",") && names_delivery(&instruction[i + 1..]))
 }
 
 /// Acknowledging or resuming the task does not replace its goal.
@@ -1000,6 +1012,7 @@ impl Planned {
 struct BodyEdit {
     place: lines::Place,
     layer: crate::ipc::Layer,
+    dialog: Option<String>,
     before: String,
 }
 
@@ -1506,7 +1519,7 @@ impl Task {
             let Some(text) = step.text.as_deref().map(str::trim).filter(|text| !text.is_empty()) else { return false };
             let mut bodies = sc.elements.iter().filter(|e| composer_body(e) && e.label == step.label && e.layer == edit.layer);
             let Some(body) = bodies.next() else { return false };
-            if bodies.next().is_some() {
+            if bodies.next().is_some() || body.dialog != edit.dialog {
                 return false;
             }
             body.value.as_deref().is_some_and(|value| value.contains(text) && detail_hash(value) != edit.before)
@@ -3441,10 +3454,10 @@ impl Hands {
             _ => None,
         };
         let body_edit = field.filter(|e| composer_body(e)).and_then(|e| {
-            let sc = t.screen.as_ref()?;
-            // A different window with the same title is not evidence about this edit.
-            sc.window?;
-            Some(Box::new(BodyEdit { place: lines::place_of(sc), layer: e.layer, before: detail_hash(e.value.as_deref().unwrap_or("")) }))
+            let place = lines::place_of(t.screen.as_ref()?);
+            place.identifies_draft(!t.ln.on).then(|| Box::new(BodyEdit {
+                place, layer: e.layer, dialog: e.dialog.clone(), before: detail_hash(e.value.as_deref().unwrap_or("")),
+            }))
         });
         t.steps.push(StepRec {
             kind, label: p.label.clone(), text: p.action.text().map(String::from), body_edit,

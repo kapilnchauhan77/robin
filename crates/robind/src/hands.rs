@@ -262,50 +262,89 @@ fn asks_to_deliver(goal: &str) -> bool {
             _ => None,
         };
         match quote {
-            Some(open) if delimiter == Some(open) => quote = None,
+            Some(open) if delimiter == Some(open) => {
+                quote = None;
+                command.push_str(" , ");
+            }
             None if delimiter.is_some() => {
                 quote = delimiter;
                 command.push_str(" quoted ");
             }
+            None if matches!(c, ',' | ';' | '.' | '!' | '?') => command.push_str(" , "),
+            None if c == ':' => command.push_str(" : "),
             None => command.push(c),
             _ => {}
         }
         previous = c;
     }
 
-    let command = command.split(',').map(normalize).collect::<Vec<_>>().join(" , ");
+    let command = command.split_whitespace().map(|word| match word {
+        "," | ":" => word.to_string(),
+        _ => normalize(word),
+    }).collect::<Vec<_>>().join(" ");
     let words: Vec<_> = strip_leads(&command).split_whitespace().collect();
-    if words.iter().any(|w| matches!(*w, "draft" | "drafts" | "unsent" | "without" | "hold" | "later" | "defer" | "wait" | "schedule")) {
+    let body = words.iter().position(|w| matches!(*w, "say" | "saying" | "tell" | "telling" | "with" | "that" | "quoted" | ":")).unwrap_or(words.len());
+    let separator = |w: &&str| matches!(*w, "and" | "but" | "then" | ",");
+    let before_body = words[..body].split(separator);
+    // In the body, consider only clauses that explicitly qualify delivery. A time or negation by itself
+    // belongs to the message, as in "and call her later" or "but don't wait for me".
+    let after_body = words[body..].split(separator).skip(1);
+    if before_body.clone().chain(after_body).any(holds_delivery) {
         return false;
     }
+    before_body.map(delivery_clause).any(names_delivery)
+}
 
-    // Stop looking for new instructions where the wording starts to describe the message.
-    let end = words.iter().position(|w| matches!(*w, "say" | "saying" | "with" | "that" | "quoted")).unwrap_or(words.len());
-    let instruction = &words[..end];
-    let negation = |word: &str| matches!(word, "dont" | "not" | "never");
-    if instruction.iter().any(|w| negation(w) || matches!(*w, "tomorrow" | "tonight" | "after" | "when" | "until")) {
-        return false;
+fn delivery_clause<'a>(mut clause: &'a [&'a str]) -> &'a [&'a str] {
+    while let ["please" | "actually" | "just" | "only", rest @ ..] = clause {
+        clause = rest;
     }
+    clause
+}
 
-    let names_delivery = |clause: &[&str]| match clause {
+fn names_delivery(clause: &[&str]) -> bool {
+    match clause {
         ["email" | "message", "subject" | "body" | "header" | "field", ..]
         | ["email" | "message", "the", "subject" | "body" | "header" | "field", ..] => false,
         ["reply" | "respond" | "send" | "forward" | "email" | "message", ..] => true,
         _ => false,
-    };
-    // Negation can be part of the message. Still honor a negative delivery instruction after it.
-    let message = words.get(end + 1..).unwrap_or_default();
-    let clauses = message.split(|w| matches!(*w, "and" | "but" | "then" | ","));
-    for clause in clauses {
-        let clause = clause.strip_prefix(&["please"]).unwrap_or(clause);
-        if matches!(clause, ["do", "not", ..] | ["dont" | "not" | "never", ..])
-            || clause.iter().any(|w| negation(w)) && (0..clause.len()).any(|i| names_delivery(&clause[i..]))
-        {
+    }
+}
+
+fn holds_delivery(clause: &[&str]) -> bool {
+    if matches!(clause, ["just" | "only", "draft" | "edit", ..]) {
+        return true;
+    }
+    let clause = delivery_clause(clause);
+    match clause {
+        ["do", "not", rest @ ..] | ["dont" | "never" | "not", rest @ ..] => names_delivery(delivery_clause(rest)),
+        ["hold", "off"] | ["hold", "off", "on", "sending", ..] | ["draft", "it" | "only", ..] | ["without", "sending", ..]
+        | ["leave" | "keep" | "save" | "put", "it" | "this", "in" | "as", "a" | "the", "draft" | "drafts", ..]
+        | ["leave" | "keep" | "save" | "put", "it" | "this", "in", "drafts", ..]
+        | ["leave" | "keep" | "save" | "put", .., "draft" | "drafts" | "unsent"] => true,
+        ["wait" | "defer" | "schedule", rest @ ..] => rest.iter().any(|w| matches!(*w, "send" | "sending" | "delivery")),
+        _ => names_delivery(clause) && (clause.windows(2).any(|pair| matches!(pair, ["without", "sending"]))
+            || clause.iter().any(|w| matches!(*w, "later" | "tomorrow" | "tonight" | "after" | "when" | "until"))),
+    }
+}
+
+fn claims_delivery(say: &str) -> bool {
+    say.split(['.', '!', '?', ';', ',']).any(|part| {
+        let part = normalize(part);
+        let words: Vec<_> = part.split_whitespace().collect();
+        if words.iter().any(|w| matches!(*w, "not" | "never" | "unsent" | "havent" | "hasnt" | "wasnt" | "didnt" | "yet")) {
             return false;
         }
-    }
-    names_delivery(instruction)
-        || instruction.iter().enumerate().any(|(i, &w)| matches!(w, "and" | "then" | ",") && names_delivery(&instruction[i + 1..]))
+        match words.as_slice() {
+            ["sent"] | ["sent", "it" | "the" | "your" | "successfully" | "to", ..]
+            | ["delivered" | "replied" | "forwarded" | "emailed", ..]
+            | ["i" | "ive" | "successfully", "sent" | "delivered" | "replied" | "forwarded" | "emailed", ..]
+            | ["i", "have" | "just", "sent" | "delivered" | "replied" | "forwarded" | "emailed", ..] => true,
+            _ => words.iter().any(|w| matches!(*w, "email" | "message" | "reply"))
+                && (matches!(words.as_slice(), [.., "sent" | "delivered"] | [.., "sent" | "delivered", "successfully"])
+                    || words.windows(2).any(|pair| matches!(pair, ["was" | "been", "sent" | "delivered"]))),
+        }
+    })
 }
 
 /// Acknowledging or resuming the task does not replace its goal.
@@ -1507,12 +1546,20 @@ impl Task {
         failure
     }
 
-    fn pending_outgoing_draft(&self) -> bool {
-        let Some(sc) = &self.screen else { return false };
+    fn wants_delivery(&self) -> bool {
         let goal = self.user_steers().rfind(|text| !continues_goal(text)).unwrap_or(&self.goal);
-        if self.trust != Trust::User || !asks_to_deliver(goal) {
-            return false;
-        }
+        self.trust == Trust::User && asks_to_deliver(goal)
+    }
+
+    fn unattempted_delivery_claim(&self, say: &str) -> bool {
+        claims_delivery(say) && !self.steps.iter().any(|step| step.delivers)
+            && (self.steps.iter().any(|step| step.body_edit.is_some())
+                || self.screen.as_ref().is_some_and(|sc| sc.elements.iter().any(composer_body))
+                || self.wants_delivery())
+    }
+
+    fn has_visible_draft_edit(&self) -> bool {
+        let Some(sc) = &self.screen else { return false };
         let place = lines::place_of(sc);
         self.steps.iter().rev().any(|step| {
             let Some(edit) = step.body_edit.as_ref().filter(|edit| step.ok && !step.unknown && edit.place == place) else { return false };
@@ -2964,7 +3011,7 @@ impl Hands {
                 if let Some((why, message)) = t.delivery_issue() {
                     return self.end(now, "failed", why, Some((message, true)), out);
                 }
-                if self.check_draft_done(now, out) {
+                if self.check_draft_done(now, &say, out) {
                     return;
                 }
                 let say = if say.is_empty() { "Done.".to_string() } else { say };
@@ -2975,11 +3022,11 @@ impl Hands {
     }
 
     /// A filled composer proves drafting only. Replan once without changing the draft or dispatching an action.
-    fn check_draft_done(&mut self, now: f64, out: &mut Vec<Out>) -> bool {
+    fn check_draft_done(&mut self, now: f64, say: &str, out: &mut Vec<Out>) -> bool {
         let Some(t) = self.task.as_mut() else { return false };
         if t.draft_claim {
             self.end(now, "failed", "unproven", Some((lines::ERR_UNSURE, true)), out);
-        } else if t.pending_outgoing_draft() {
+        } else if t.has_visible_draft_edit() && t.wants_delivery() {
             t.draft_claim = true;
             let note = "The text you wrote is still visible in the message body. That only shows the edit. Keep the draft intact and follow the user's goal and the usual approval rules.";
             if t.ln.on {
@@ -2988,6 +3035,8 @@ impl Hands {
                 t.note = Some(note.into());
                 self.plan(now);
             }
+        } else if t.unattempted_delivery_claim(say) {
+            self.end(now, "failed", "unproven", Some((lines::ERR_UNSURE, true)), out);
         } else {
             return false;
         }

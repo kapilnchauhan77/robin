@@ -1383,8 +1383,11 @@ impl Hands {
             Plan::Say(text) => {
                 let t = self.task.as_mut().unwrap();
                 t.ln.says += 1;
-                let id = format!("an.{}s{}", t.id, t.ln.says);
                 t.run.as_mut().unwrap().results.push((n, Did::Ok));
+                if t.unattempted_delivery_claim(&text) {
+                    return Flow::Next;
+                }
+                let id = format!("an.{}s{}", t.id, t.ln.says);
                 send(out, Outgoing::Card { text: text.clone(), ttl_ms: look::card_ttl(&text), error: false });
                 // The spoken words never name the product. A line that does is shown and not spoken.
                 if !text.to_lowercase().contains("robin") {
@@ -1792,7 +1795,7 @@ impl Hands {
                         return self.look(now, out);
                     }
                 }
-                if self.check_draft_done(now, out) {
+                if self.check_draft_done(now, text.as_deref().unwrap_or_default(), out) {
                     return;
                 }
                 return self.finish_done(now, text, out);
@@ -1849,7 +1852,7 @@ impl Hands {
         let sc = sc.unwrap_or_default();
         let new_dialog = has_dialog(&sc) && !dialog_before;
         let proven = proof.clean && !new_dialog && proof.effect.as_ref().is_some_and(|e| proves(e, &sc, t));
-        if self.check_draft_done(now, out) {
+        if self.check_draft_done(now, proof.text.as_deref().unwrap_or_default(), out) {
             return;
         }
         let _ = proof.ran;
@@ -2384,6 +2387,10 @@ mod tests {
     }
 
     fn fill_reply_field(h: &mut Hands, goal: &str, inline_done: Option<&str>, (role, label): (&str, &str), legacy: bool, before_look: impl FnOnce(&mut Hands, &mut Screen)) -> (Screen, Vec<Out>) {
+        fill_reply_text(h, goal, inline_done, (role, label, "Friday at 10 works"), legacy, before_look)
+    }
+
+    fn fill_reply_text(h: &mut Hands, goal: &str, inline_done: Option<&str>, (role, label, body): (&str, &str, &str), legacy: bool, before_look: impl FnOnce(&mut Hands, &mut Screen)) -> (Screen, Vec<Out>) {
         let start = h.on_hook(1000.0, &Hook::Start { utt: 1, goal: goal.into(), speech_end: None, trust: Default::default() });
         let mut field = el("e9", role, label, 100.0, 100.0);
         field.focused = true;
@@ -2403,13 +2410,14 @@ mod tests {
         h.on_screen(1050.0, &sc);
         let job = h.take_jobs().remove(0);
         let out = if h.format() == Format::Lines {
-            let mut answer = "type robin \"Friday at 10 works\"\n".to_string();
+            let mut answer = format!("type robin {}\n", serde_json::json!(body));
             if let Some(say) = inline_done {
                 answer += &format!("done \"{say}\"\n");
             }
             write(h, 1100.0, &job, &answer, 100)
         } else {
-            h.on_model_done(1100.0, &job.id, job.attempt, Ok(r#"{"action":{"kind":"type","text":"Friday at 10 works","src":"robin"}}"#.into()))
+            let answer = serde_json::json!({"action":{"kind":"type","text":body,"src":"robin"}});
+            h.on_model_done(1100.0, &job.id, job.attempt, Ok(answer.to_string()))
         };
         let actions = acts(&out);
         assert_eq!(actions.len(), 1);
@@ -2424,8 +2432,8 @@ mod tests {
             out.extend(h.tick(1200.0 + STEP_WAIT_MS));
         }
         sc.id = cap(&out).expect("look after typing").0;
-        sc.elements[0].value = Some("Friday at 10 works".into());
-        sc.elements[0].value_len = 18;
+        sc.elements[0].value = Some(body.into());
+        sc.elements[0].value_len = body.chars().count() as u64;
         before_look(h, &mut sc);
         let out = h.on_screen(1500.0, &sc);
         (sc, out)
@@ -2439,6 +2447,76 @@ mod tests {
             out
         } else {
             h.on_model_done(1610.0, &job.id, job.attempt, Ok(json.into()))
+        }
+    }
+
+    #[test]
+    fn reply_wording_body_text_keeps_delivery_pending() {
+        for (format, inline, goal, body, repeat) in [
+            (Format::Lines, Some("Sent."), "reply to Dana's last email in Mail and say I will be there on Friday at 10 and call her later", "I will be there on Friday at 10 and call her later", false),
+            (Format::Json, None, "reply to Dana's last email in Mail and say I will be there on Friday at 10 and call her later", "I will be there on Friday at 10 and call her later", true),
+            (Format::Lines, None, "reply to Dana: Friday works, but don't wait for me.", "Friday works, but don't wait for me.", false),
+            (Format::Json, None, "reply to Dana, saying ‘Keep the draft and send it later.’", "Keep the draft and send it later.", false),
+        ] {
+            let legacy = format == Format::Json;
+            let mut h = if legacy { Hands::new(AppIndex::from_entries(vec![])) } else { hands() };
+            let (mut sc, mut out) = fill_reply_text(&mut h, goal, inline, ("AXTextArea", "Body", body), legacy, |_, _| {});
+            if inline.is_none() {
+                out = answer_reply(&mut h, "done \"Sent.\"\n", r#"{"done":true,"say":"Sent."}"#);
+            }
+            assert!(card(&out).is_none() && acts(&out).is_empty() && choice(&out).is_none(), "{format:?}");
+            if let Some((id, _)) = cap(&out) {
+                sc.id = id;
+                h.on_screen(1650.0, &sc);
+            }
+            if repeat {
+                let out = answer_reply(&mut h, "", r#"{"done":true,"say":"Sent."}"#);
+                assert_eq!(card(&out).as_deref(), Some(ERR_UNSURE));
+                assert!(acts(&out).is_empty() && choice(&out).is_none());
+            } else {
+                let out = answer_reply(&mut h, "click e10\n", r#"{"action":{"kind":"press","el":"e10"}}"#);
+                let (id, _) = choice(&out).expect("Send approval");
+                assert!(acts(&out).is_empty());
+                assert!(acts(&h.on_choice(1700.0, &id, false, None)).is_empty());
+            }
+            assert_eq!(h.mode(), Mode::Idle);
+            assert!(h.take_jobs().is_empty());
+        }
+    }
+
+    #[test]
+    fn reply_wording_delivery_modifiers_keep_the_draft() {
+        for (i, goal) in [
+            "reply saying Friday at 10 works, and send it later",
+            "reply that Friday at 10 works. Hold off on sending.",
+            "reply with ‘Friday at 10 works’, but don’t send it",
+            "reply to Dana saying Friday at 10 works, but just draft it",
+            "reply with ‘Friday at 10 works’ don’t send it",
+            "reply saying Friday at 10 works but leave it in drafts for now",
+        ].into_iter().enumerate() {
+            let mut h = hands();
+            if i % 2 == 0 {
+                h.set_format(Format::Json);
+            }
+            fill_reply(&mut h, goal, None);
+            let out = answer_reply(&mut h, "done \"Draft ready.\"\n", r#"{"done":true,"say":"Draft ready."}"#);
+            assert_eq!(card(&out).as_deref(), Some("Draft ready."), "case {i}");
+            assert!(acts(&out).is_empty() && choice(&out).is_none() && h.take_jobs().is_empty());
+        }
+    }
+
+    #[test]
+    fn reply_wording_unattempted_delivery_is_never_reported_as_sent() {
+        for (format, inline) in [(Format::Lines, Some("Sent.")), (Format::Lines, None), (Format::Json, None)] {
+            let mut h = hands();
+            h.set_format(format);
+            let (_, mut out) = fill_reply(&mut h, "edit the reply to say Friday at 10 works", inline);
+            if inline.is_none() {
+                out = answer_reply(&mut h, "say \"I've sent the reply.\"\ndone \"I've sent the reply.\"\n", r#"{"done":true,"say":"I've sent the reply."}"#);
+            }
+            assert_eq!(card(&out).as_deref(), Some(ERR_UNSURE), "{format:?}");
+            assert!(!sends(&out).iter().any(|m| matches!(m, Outgoing::Speak { .. })));
+            assert!(acts(&out).is_empty() && choice(&out).is_none() && h.take_jobs().is_empty());
         }
     }
 

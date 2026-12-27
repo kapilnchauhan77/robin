@@ -186,11 +186,12 @@ fn try_target(verb: Verb, target: &str, index: &AppIndex) -> Option<Resolved> {
 #[cfg(test)]
 fn distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
-    distance_with_rows(&a, b, &mut Vec::new())
+    distance_with_rows(&a, b, &mut Vec::new(), usize::MAX)
 }
 
 /// Optimal string alignment needs only the current row and two preceding rows.
-fn distance_with_rows(a: &[char], b: &str, rows: &mut Vec<usize>) -> usize {
+/// Distances above `limit` may be returned as `limit + 1`.
+fn distance_with_rows(a: &[char], b: &str, rows: &mut Vec<usize>, limit: usize) -> usize {
     let width = a.len() + 1;
     rows.resize(3 * width, 0);
     let (mut previous, rest) = rows.split_at_mut(width);
@@ -208,6 +209,11 @@ fn distance_with_rows(a: &[char], b: &str, rows: &mut Vec<usize>) -> usize {
             if j > 1 && a[j - 2] == b_char && previous_char == Some(a[j - 1]) {
                 current[j] = current[j].min(older[j - 2] + 1);
             }
+        }
+        // A swap that skips this row costs one edit from the previous row.
+        // Any such starting cell could also reach this row for one edit by inserting b_char.
+        if current.iter().all(|&cell| cell > limit) {
+            return limit + 1;
         }
         std::mem::swap(&mut older, &mut previous);
         std::mem::swap(&mut previous, &mut current);
@@ -243,7 +249,7 @@ fn near_miss(target: &str, index: &AppIndex) -> Option<Resolved> {
             continue;
         }
         let target_chars = target_chars.get_or_insert_with(|| target.chars().collect::<Vec<_>>());
-        let score = distance_with_rows(target_chars, key, &mut rows);
+        let score = distance_with_rows(target_chars, key, &mut rows, limit);
         if score > limit {
             continue;
         }
@@ -652,6 +658,28 @@ mod tests {
         );
         // The runner-up is two edits away and appears before the one-edit winner.
         assert_eq!(resolve_with("open zéphryos", &["/Fake/Zéphryzz.app", zephyros]), None);
+    }
+
+    #[test]
+    fn lookup_cost_fuzzy_applies_each_candidates_limit_after_a_miss() {
+        let short = "/Fake/Féldrux.app";
+        let long = "/Fake/Véldraqx.app";
+        let distractor = "/Fake/Zzzzzzzz.app";
+        let open_app = |name: &str, path: &str| Some(Resolved::OpenApp { name: name.into(), path: path.into(), exact: false });
+
+        // Exercise scratch reuse with misses on both sides of the two-edit match.
+        for paths in [[distractor, short, long], [long, short, distractor]] {
+            let mut index = AppIndex::from_entries(paths.into_iter().map(|path| AppEntry::new(path.into(), None)).collect());
+            for (words, expected) in [
+                ("open féldrxu", open_app("Féldrux", short)), // One swap, seven scalars.
+                ("open féldxru", None), // Two edits exceed the proportional limit.
+                ("open wéldraxq", open_app("Véldraqx", long)), // One substitution and a final swap.
+                ("open wéldroxq", None), // A second substitution exceeds the absolute limit.
+            ] {
+                let parsed = parse(words).unwrap();
+                assert_eq!(resolve(&parsed, &mut index), expected, "{words}");
+            }
+        }
     }
 
     #[test]

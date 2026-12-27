@@ -268,11 +268,11 @@ impl AppIndex {
                 return Some(e);
             }
         }
-        let mut starts = self.entries.iter().filter(|e| e.norm.starts_with(&format!("{norm} ")));
+        let mut starts = self.entries.iter().filter(|e| e.norm.strip_prefix(norm).is_some_and(|rest| rest.starts_with(' ')));
         if let Some(e) = starts.next() {
             return starts.next().is_none().then_some(e);
         }
-        let mut ends = self.entries.iter().filter(|e| e.norm.ends_with(&format!(" {norm}")));
+        let mut ends = self.entries.iter().filter(|e| e.norm.strip_suffix(norm).is_some_and(|rest| rest.ends_with(' ')));
         ends.next().filter(|_| ends.next().is_none())
     }
 
@@ -461,6 +461,32 @@ mod tests {
         ]);
         assert!(i.loose("word").is_none(), "two apps");
         assert_eq!(i.loose("zoom").unwrap().name, "zoom.us");
+    }
+
+    #[test]
+    fn lookup_cost_loose_keeps_word_boundaries_and_prefix_priority() {
+        let index = AppIndex::from_entries(
+            [
+                "/Fake/Studio Aster.app",
+                "/Fake/Aster Studio.app",
+                "/Fake/Asterix.app",
+                "/Fake/Deep Bronze.app",
+                "/Fake/Bronze Lab.app",
+                "/Fake/Bronze Tools.app",
+            ]
+            .into_iter()
+            .map(|path| AppEntry::new(path.into(), None))
+            .collect(),
+        );
+        for (target, expected) in [
+            ("aster", Some("Aster Studio")),
+            ("aster ", None),
+            ("bronze", None), // Two prefixes block the unique suffix.
+            ("lab", Some("Bronze Lab")),
+            ("ab", None),
+        ] {
+            assert_eq!(index.loose(target).map(|entry| entry.name.as_str()), expected, "{target:?}");
+        }
     }
 
     #[cfg(not(target_os = "macos"))]

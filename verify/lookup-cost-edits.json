@@ -1,0 +1,26 @@
+[
+  {
+    "file": "crates/robind/src/apps.rs",
+    "find": "e.norm.strip_prefix(norm).is_some_and(|rest| rest.starts_with(' '))",
+    "replace": "e.norm.starts_with(norm)",
+    "why": "Let a partial word in Asterix turn the unique Aster prefix into an ambiguity."
+  },
+  {
+    "file": "crates/robind/src/apps.rs",
+    "find": "e.norm.strip_suffix(norm).is_some_and(|rest| rest.ends_with(' '))",
+    "replace": "e.norm.ends_with(norm)",
+    "why": "Let the partial word ab open Bronze Lab."
+  },
+  {
+    "file": "crates/robind/src/grammar.rs",
+    "find": "if current.iter().all(|&cell| cell > limit) {",
+    "replace": "if current.iter().all(|&cell| cell >= limit) {",
+    "why": "Reject a name that needs exactly the allowed number of edits."
+  },
+  {
+    "file": "crates/robind/src/grammar.rs",
+    "find": "if current.iter().all(|&cell| cell > limit) {",
+    "replace": "if current[width - 1] > limit {",
+    "why": "Reject a candidate while an earlier column still permits a match."
+  }
+]

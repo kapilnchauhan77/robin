@@ -877,3 +877,7 @@ ts	id	event	commit	hash	note	result
 2026-12-27T08:05:13Z	keypress-discard-scan	run	2b75a96	a6da7e2d57df0648	exit 0, 62.1 s	holds
 2026-12-27T08:09:09Z	keypress-discard-scan	mutate	2b75a96	a6da7e2d57df0648	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/keypress-discard-scan.txt	killed 2 of 2
 2026-12-27T08:09:25Z	keypress-discard-scan	sync	2b75a96	a6da7e2d57df0648	Reviewed the key arm and shared predicate. Eight focused tests passed. Both edits to the guard on line 2946 failed their tests without timeouts. Coverage is sampled on synthetic windows and fake application responses.	holds
+2026-12-27T08:23:59Z	lines-form-completion	add	697adf8	2043b07dab929ca7	A clean Lines batch of ordinary form replacements proves completion on a fresh look only when every original target on the same form shows its final full value. An unsupported form claim gets one review turn without edits or delivery. Steering invalidates the old claim.	unchecked
+2026-12-27T08:28:25Z	lines-form-completion	run	697adf8	4d9cf1bed292cd31	exit 0, 338.4 s	holds
+2026-12-27T09:09:56Z	lines-form-completion	mutate	697adf8	4d9cf1bed292cd31	killed 2, survived 0, invalid 0. 2 planted. Report in verify/mutation/lines-form-completion.txt	killed 2 of 2
+2026-12-27T09:17:32Z	lines-form-completion	sync	697adf8	4d9cf1bed292cd31	Reviewed passing synthetic Hands workflow tests and exact-line mutation evidence. Both planted edits on lines 2130 and 2137 failed the tests without timeouts. Coverage is sampled on fake screens.	holds

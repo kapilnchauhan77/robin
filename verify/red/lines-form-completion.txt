@@ -1,0 +1,41 @@
+# made by 100x verify mutate
+# command: form_home="$(mktemp -d "${TMPDIR:?}/form-home.XXXXXXXX")" && PATH="$HOME/.cargo/bin:$PATH" CARGO_HOME="$HOME/.cargo" RUSTUP_HOME="$HOME/.rustup" SLOT_DIR="${SLOT_DIR:-$HOME/.cache/slots}" HOME="$form_home" SLOTS=2 SLOT_WAIT=43200 CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 slot rtk bypass cargo test -p robind --lib form_completion
+# defect: crates/robind/src/hands/lines.rs:2130 edit: Check only the last replacement and miss an earlier field.
+# exit: 101
+# digest: c4b3fa45d870137f
+FAIL  lines-form-completion. a planted defect made the check fail at crates/robind/src/hands/lines.rs:2130: edit: Check only the last replacement and miss an earlier field. (exit 101)
+[slot] all 2 slots busy, waiting in line
+   Compiling robind v0.1.0 (<project>/crates/robind)
+    Finished `test` profile [unoptimized] target(s) in 1m 08s
+     Running unittests src/lib.rs (/Volumes/Elements/offload/robin-build/resume-26dec/target-form-check26/debug/build/robind/e4b1148d0515b3a7/out/robind-e4b1148d0515b3a7)
+
+running 7 tests
+test hands::lines::tests::form_completion_cannot_prove_a_mixed_batch_or_submit_in_its_recheck ... ok
+test hands::lines::tests::form_completion_cannot_reissue_an_acknowledged_submit ... ok
+test hands::lines::tests::form_completion_proves_final_replacements_in_one_turn ... ok
+test hands::lines::tests::form_completion_drops_the_old_claim_when_the_user_steers_during_the_look ... ok
+test hands::lines::tests::form_completion_doubts_an_earlier_edit_that_did_not_stick ... FAILED
+test hands::lines::tests::form_completion_rejects_a_capture_from_before_the_front_app_changed ... ok
+test hands::lines::tests::form_completion_rejects_ambiguous_fields_values_and_captures ... FAILED
+
+failures:
+
+---- hands::lines::tests::form_completion_doubts_an_earlier_edit_that_did_not_stick stdout ----
+
+thread 'hands::lines::tests::form_completion_doubts_an_earlier_edit_that_did_not_stick' (147246035) panicked at crates/robind/src/hands/lines.rs:2509:9:
+a matching final field cannot prove the earlier edit
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- hands::lines::tests::form_completion_rejects_ambiguous_fields_values_and_captures stdout ----
+
+thread 'hands::lines::tests::form_completion_rejects_ambiguous_fields_values_and_captures' (147246039) panicked at crates/robind/src/hands/lines.rs:2568:13:
+substrings
+
+
+failures:
+    hands::lines::tests::form_completion_doubts_an_earlier_edit_that_did_not_stick
+    hands::lines::tests::form_completion_rejects_ambiguous_fields_values_and_captures
+
+test result: FAILED. 5 passed; 2 failed; 0 ignored; 0 measured; 1704 filtered out; finished in 0.04s
+
+error: test failed, to rerun pass `-p robind --lib`

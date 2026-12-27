@@ -1,0 +1,14 @@
+[
+  {
+    "file": "crates/robind/src/hands/lines.rs",
+    "find": "&& edits.iter().all(|edit| {",
+    "replace": "&& edits.iter().take(1).all(|edit| {",
+    "why": "Check only the last replacement and miss an earlier field."
+  },
+  {
+    "file": "crates/robind/src/hands/lines.rs",
+    "find": "&& field.value_len == edit.text.encode_utf16().count() as u64",
+    "replace": "",
+    "why": "Accept a matching prefix whose reported full value is longer."
+  }
+]

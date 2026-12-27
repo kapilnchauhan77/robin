@@ -107,6 +107,11 @@ pub trait Backend {
     /// A new conversation on `model` with `system` as its instructions. `warm` is a first message some backends send so the next
     /// turn starts hot (Claude); Codex threads are ready without one.
     fn open(&self, model: &str, system: &str, effort: &str, warm: Option<&str>) -> LocalFut<'static, Result<Box<dyn Conversation>, String>>;
+    /// The wake word was heard and this is the backend the next request goes to. It may prepare the connection that
+    /// request will use, never send anything over it.
+    fn wake(&self) {}
+    /// Another model was chosen: drops what `wake` prepared.
+    fn cool(&self) {}
 }
 
 /// One conversation with a backend.
@@ -494,10 +499,15 @@ impl Brain {
         self.ais.codex()
     }
 
+    /// The last working fallback can be the one preconnected at wake.
+    fn active_target<'a>(&self, targets: &'a [Target]) -> Option<&'a Target> {
+        targets.get(self.at.borrow().0).or_else(|| targets.last())
+    }
+
     /// The backend and model the next conversation will use, for audit records.
     pub fn active(&self, asked: &str) -> (&'static str, String) {
         let t = self.targets();
-        t.get(self.at.borrow().0.min(t.len().saturating_sub(1))).map_or(("none", String::new()), |t| (t.name(), t.model(asked)))
+        self.active_target(&t).map_or(("none", String::new()), |t| (t.name(), t.model(asked)))
     }
 
     /// The AIs a question can go to, in the order they are tried.
@@ -522,6 +532,14 @@ impl Brain {
         self.ais.0.faults.0.borrow_mut().remove(ai.name());
         if let Some(c) = self.codex().filter(|_| ai == Ai::Codex) {
             c.signed_in();
+        }
+    }
+
+    /// The wake word was heard: the backend the next conversation will use may prepare its connection.
+    pub fn wake(&self) {
+        let t = self.targets();
+        if let Some(t) = self.active_target(&t) {
+            t.backend.wake();
         }
     }
 
@@ -988,6 +1006,8 @@ impl Pool {
             i.asleep = false;
         }
         self.fill();
+        let brain = self.inner.borrow().brain.clone();
+        brain.wake();
     }
 
     /// Stops the warm sessions after IDLE_SLEEP_MS without use. True when it went to sleep now.
@@ -1015,6 +1035,12 @@ impl Pool {
             i.chain = new;
             if unchanged {
                 return;
+            }
+            // The new chain starts at its head. Drop the connection the old one actually warmed.
+            if let Some(t) = i.brain.active_target(&old) {
+                if i.chain.first().is_none_or(|next| !t.same(next)) {
+                    t.backend.cool();
+                }
             }
             i.brain = brain.clone();
             if head {

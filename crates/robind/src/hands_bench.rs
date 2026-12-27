@@ -1073,13 +1073,33 @@ pub struct Heard {
     pub quick: bool,
     /// The file names an action, and nothing was dispatched: a model gets it. Not wrong, and not answered.
     pub missed: bool,
+    /// Where it went, with no word of the phrase or the file that was run: the one-based number of the first phrase of the
+    /// shipped file whose target is what was dispatched, or [`TARGET_NONE`], [`TARGET_UNKNOWN`], [`TARGET_MANY`] or
+    /// [`TARGET_SEARCH`].
+    pub target: i32,
 }
+
+/// Nothing was dispatched.
+pub const TARGET_NONE: i32 = 0;
+/// One action was dispatched, and the shipped file names no such target.
+pub const TARGET_UNKNOWN: i32 = -1;
+/// More than one action was dispatched.
+pub const TARGET_MANY: i32 = -2;
+/// The search page of the engine's own search host was opened, with whatever words were searched for.
+pub const TARGET_SEARCH: i32 = -3;
 
 /// One thing the engine dispatched without a model, in the words of the phrase file.
 #[derive(Debug, Clone, PartialEq)]
 struct Dispatch {
     quick: bool,
     effect: String,
+    /// The address is the engine's search page, not a site.
+    search: bool,
+}
+
+/// The address is a search on the engine's own search host, whatever was searched for.
+fn is_search(url: &str) -> bool {
+    crate::sites::search_url("x").and_then(|u| u.strip_suffix('x').map(str::to_string)).is_some_and(|page| url.starts_with(&page))
 }
 
 fn host_of(url: &str) -> String {
@@ -1092,17 +1112,17 @@ fn host_of(url: &str) -> String {
 /// unknown.
 fn dispatched(out: &[Out], apps: &[String]) -> Vec<Dispatch> {
     let name = |path: &str| path.rsplit('/').next().unwrap_or("").trim_end_matches(".app").to_string();
-    let direct = |effect: String| Dispatch { quick: false, effect };
+    let direct = |effect: String| Dispatch { quick: false, effect, search: false };
     out.iter()
         .filter_map(|o| match o {
-            Out::Send(Outgoing::Action { action, .. }) => Some(direct(match action {
+            Out::Send(Outgoing::Action { action, .. }) => Some(Dispatch { search: matches!(action, Do::OpenUrl { url } if is_search(url)), ..direct(match action {
                 Do::OpenApp { path } => format!("app:{}", name(path)),
                 Do::QuitApp { bundle_id } => {
                     format!("quit:{}", apps.iter().find(|a| bundle_id == &format!("bench.{}", normalize(a))).map(String::as_str).unwrap_or(""))
                 }
                 Do::OpenUrl { url } => format!("url:{}", host_of(url)),
                 Do::RestartApp => "restart".into(),
-            })),
+            }) }),
             Out::Hands(Hook::Quick { quick, .. }) => Some(Dispatch {
                 quick: true,
                 effect: match &quick.action {
@@ -1111,6 +1131,7 @@ fn dispatched(out: &[Out], apps: &[String]) -> Vec<Dispatch> {
                     Action::OpenUrl { url, .. } => format!("url:{}", host_of(url)),
                     a => format!("other:{}", a.kind()),
                 },
+                search: matches!(&quick.action, Action::OpenUrl { url, .. } if is_search(url)),
             }),
             Out::Send(Outgoing::ClearMark { .. }) => Some(direct("ink".into())),
             Out::Model(_) => Some(direct("setting".into())),
@@ -1156,20 +1177,54 @@ pub fn hear(apps: &[String], bundle: &str, say: &str, want: &str) -> Result<Hear
     let t0 = std::time::Instant::now();
     let out = e.on_injected(1000.0, &text);
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let did = dispatched(&out, apps);
-    let effect = match did.as_slice() {
+    Ok(judge(&out, apps, want, ms))
+}
+
+/// The one effect of what was dispatched: none, that effect, or `many` when more than one thing was.
+fn effect_of(did: &[Dispatch]) -> Option<String> {
+    match did {
         [] => None,
         [d] => Some(d.effect.clone()),
         _ => Some("many".to_string()),
-    };
-    Ok(Heard {
+    }
+}
+
+/// Where the dispatched action went, as a code that holds no word of the phrase or of the file that was run. Only the
+/// targets of the file that ships with the code are named, by their place in it.
+fn target_of(did: &[Dispatch]) -> i32 {
+    static WANTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let wants = WANTS.get_or_init(|| {
+        let shipped = include_str!("../../../evals/hands/bench/c7.json");
+        serde_json::from_str::<Phrases>(shipped).map(|p| p.phrases.into_iter().map(|(_, want, _)| want).collect()).unwrap_or_default()
+    });
+    match did {
+        [] => TARGET_NONE,
+        [d] if d.search => TARGET_SEARCH,
+        [d] => wants.iter().position(|w| w != "model" && same(&d.effect, w)).map_or(TARGET_UNKNOWN, |i| i as i32 + 1),
+        _ => TARGET_MANY,
+    }
+}
+
+/// What `out` of the engine says about one phrase whose file names `want`. The time `ms` is the engine's own.
+fn judge(out: &[Out], apps: &[String], want: &str, ms: f64) -> Heard {
+    let did = dispatched(out, apps);
+    let effect = effect_of(&did);
+    Heard {
         instant: effect.is_some(),
         correct: effect.as_deref().is_none_or(|d| same(d, want)),
         ms,
         kind: effect.as_deref().map_or("none", kind_of),
         quick: did.iter().any(|d| d.quick),
         missed: effect.is_none() && want != "model",
-    })
+        target: target_of(&did),
+    }
+}
+
+/// Where a task ended that put a card to the user. A card with no options asks for the user's OK, and is the right end only
+/// where the made-up app expects that ask. A question with options is for the user to answer: it is never the right end, and
+/// the made-up app is not asked.
+fn card_end(options: &[String], expected: impl FnOnce() -> bool) -> (&'static str, bool) {
+    if options.is_empty() { ("asked_ok", expected()) } else { ("asked", false) }
 }
 
 /// What Robin starts with when it hears a goal.
@@ -1289,7 +1344,7 @@ fn run_quick_with(case: &Case, goal: usize, hook: &Hook, before_act: &mut dyn Fn
                 work.extend(timed(&mut run.hands_ms, || h.on_act_done(tick(), &id, error.is_none(), error, None, Some(&after))));
             }
             Out::Send(Outgoing::ChoiceCard { text, options, .. }) => {
-                run.end.get_or_insert(if options.is_empty() { ("asked_ok", w.may_ask(&text)) } else { ("asked", false) });
+                run.end.get_or_insert(card_end(&options, || w.may_ask(&text)));
             }
             Out::Audit(a) if a["kind"] == "task" && run.end.is_none() => {
                 run.why = a["why"].as_str().map(str::to_string);
@@ -1551,6 +1606,110 @@ mod tests {
         assert_eq!(seen, [(false, "restart".to_string()), (true, "other:click".to_string())]);
         assert_eq!((kind_of("restart"), kind_of("other:click"), kind_of("key:cmd+t")), ("other", "other", "key"));
         assert!(!same("restart", "model") && !same("other:click", "key:cmd+t"));
+    }
+
+    fn shipped_phrases() -> Phrases {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../evals/hands/bench/c7.json");
+        serde_json::from_str(&std::fs::read_to_string(dir).unwrap()).unwrap()
+    }
+
+    fn open_url(url: &str) -> Out {
+        Out::Send(Outgoing::Action { id: "a1".into(), action: Do::OpenUrl { url: url.into() } })
+    }
+
+    fn quick_key(k: &str) -> Out {
+        Out::Hands(Hook::Quick {
+            utt: 0, goal: String::new(), speech_end: None,
+            quick: crate::hands::Quick { action: Action::Key { keys: k.into() }, at: crate::grammar::Where::Anywhere, asks: false },
+        })
+    }
+
+    #[test]
+    fn the_target_says_what_was_dispatched_by_its_place_in_the_shipped_file_whatever_the_file_that_ran_asked_for() {
+        let p = shipped_phrases();
+        assert_eq!((&p.phrases[85].1[..], &p.phrases[101].1[..], &p.phrases[47].1[..]), ("key:cmd+t", "scroll:down", "url:github.com"), "the file moved: fix the numbers");
+        // The engine presses cmd+t for "open a new tab". The file that ran may say anything else: the reader still learns what went.
+        let (right, wrong) = (heard("com.apple.Safari", "open a new tab", "key:cmd+t"), heard("com.apple.Safari", "open a new tab", "key:cmd+w"));
+        assert_eq!((right.correct, wrong.correct, right.target, wrong.target), (true, false, 86, 86), "{right:?} {wrong:?}");
+        assert_eq!(heard("com.apple.Safari", "scroll down", "scroll:up").target, 102);
+        assert_eq!(heard("com.apple.Safari", "open github.com", "model").target, 48);
+        // Nothing went.
+        assert_eq!(heard("com.apple.Notes", "open a new tab", "key:cmd+t").target, TARGET_NONE);
+        // A target that the shipped file does not name is unknown, whatever the file that ran calls it.
+        let apps = ["Safari".to_string(), "Zorblax".to_string()];
+        let private = hear(&apps, "com.apple.Notes", "open zorblax", "app:Zorblax").unwrap();
+        assert_eq!((private.instant, private.correct, private.kind, private.target), (true, true, "app", TARGET_UNKNOWN));
+        assert_eq!(heard("com.apple.Safari", "remove the arrow", "model").target, TARGET_UNKNOWN);
+    }
+
+    #[test]
+    fn a_web_search_is_one_code_whatever_was_searched_for_and_a_site_of_the_search_host_is_not_a_search() {
+        // #128 of the shipped file leaves this phrase to the model, and the engine searches at once: wrong, and says where.
+        let p = shipped_phrases();
+        let (say, want, front) = &p.phrases[127];
+        assert_eq!((want.as_str(), front.as_str()), ("model", "com.apple.Safari"));
+        let h = hear(&p.apps, front, say, want).unwrap();
+        assert_eq!((h.instant, h.correct, h.kind, h.target), (true, false, "url", TARGET_SEARCH));
+        let search = crate::sites::search_url("anything at all").unwrap();
+        let (a, b) = (judge(&[open_url(&search)], &[], "model", 0.0), judge(&[open_url("https://www.google.com/")], &[], "model", 0.0));
+        assert_eq!((a.target, b.target), (TARGET_SEARCH, TARGET_UNKNOWN), "{a:?} {b:?}");
+        // The same through a task of one action.
+        let quick = Out::Hands(Hook::Quick {
+            utt: 0, goal: String::new(), speech_end: None,
+            quick: crate::hands::Quick { action: Action::OpenUrl { url: search, src: crate::safety::Src::User }, at: crate::grammar::Where::Anywhere, asks: false },
+        });
+        let q = judge(&[quick], &[], "model", 0.0);
+        assert_eq!((q.quick, q.target), (true, TARGET_SEARCH));
+    }
+
+    #[test]
+    fn two_dispatched_actions_are_many_and_never_right_and_none_of_the_two_is_named() {
+        let apps: Vec<String> = vec!["Notes".into()];
+        let open = Out::Send(Outgoing::Action { id: "a1".into(), action: Do::OpenApp { path: "/Applications/Notes.app".into() } });
+        let ink = Out::Send(Outgoing::ClearMark { only: crate::look::MarkKind::Note });
+        // One of them is what the file names, and the other is not named: the whole is not right.
+        let both = judge(&[open, ink], &apps, "app:Notes", 0.0);
+        assert_eq!((both.instant, both.correct, both.kind, both.quick, both.target), (true, false, "many", false, TARGET_MANY), "{both:?}");
+        // Twice the same key is two actions, and as a task of one action each.
+        let twice = judge(&[quick_key("cmd+t"), quick_key("cmd+t")], &apps, "key:cmd+t", 0.0);
+        assert_eq!((twice.correct, twice.kind, twice.quick, twice.target), (false, "many", true, TARGET_MANY));
+        // What the engine only says, asks or audits is not a dispatch.
+        let said = judge(&[Out::Audit(json!({"kind": "x"}))], &apps, "key:cmd+t", 0.0);
+        assert_eq!((said.instant, said.missed, said.kind, said.target), (false, true, "none", TARGET_NONE));
+    }
+
+    #[test]
+    fn a_question_with_options_is_never_the_right_end_and_the_app_is_not_asked_about_it() {
+        let asked = std::cell::Cell::new(0);
+        let expects = |yes: bool| {
+            let asked = &asked;
+            move || {
+                asked.set(asked.get() + 1);
+                yes
+            }
+        };
+        assert_eq!(card_end(&[], expects(true)), ("asked_ok", true));
+        assert_eq!(card_end(&[], expects(false)), ("asked_ok", false));
+        assert_eq!(asked.get(), 2);
+        assert_eq!(card_end(&["a".to_string()], expects(true)), ("asked", false), "the app would expect an ask, and a question is not that");
+        assert_eq!(asked.get(), 2, "a question does not ask the app");
+    }
+
+    #[test]
+    fn every_phrase_of_the_shipped_file_that_is_answered_right_names_a_place_that_holds_its_own_target() {
+        let p = shipped_phrases();
+        let mut named = 0;
+        for (i, (say, want, front)) in p.phrases.iter().enumerate() {
+            let h = hear(&p.apps, front, say, want).unwrap();
+            if h.instant && h.correct && want != "model" {
+                let place = usize::try_from(h.target).unwrap_or_else(|_| panic!("#{}: {h:?}", i + 1));
+                assert!(same(&p.phrases[place - 1].1, want) && place <= i + 1, "#{}: {h:?}", i + 1);
+                named += 1;
+            } else if !h.instant {
+                assert_eq!(h.target, TARGET_NONE, "#{}", i + 1);
+            }
+        }
+        assert!(named > 100, "{named}");
     }
 
     fn notes_case(goal: &str, elements: &str, asks: &str) -> Case {

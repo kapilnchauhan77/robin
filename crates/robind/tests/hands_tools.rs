@@ -320,6 +320,52 @@ fn the_phrases_of_c7_are_heard_with_the_app_in_front_and_say_what_was_dispatched
     assert!(t["n"].as_u64().unwrap() > 0 && t["p50"].is_number() && t["p95"].as_f64() >= t["p50"].as_f64(), "{s}");
 }
 
+#[test]
+fn a_wrong_dispatch_of_a_custom_c7_file_names_the_actual_target_and_leaks_none_of_the_file() {
+    let home = Home::new("c7-target");
+    let fixtures = home.0.join("fixtures");
+    std::fs::create_dir_all(&fixtures).unwrap();
+    let phrases = json!([
+        // The engine presses cmd+t, the file wants cmd+w: wrong, and the record says which key went.
+        ["open a new tab", "key:cmd+w", "com.apple.Safari"],
+        // The same phrase done as the file wants.
+        ["open a new tab", "key:cmd+t", "com.apple.Safari"],
+        // Nothing goes in Notes, and the file names an action.
+        ["open a new tab", "key:cmd+t", "com.apple.Notes"],
+        // A search of the engine's own, and a site and an app that only this file knows.
+        ["search the web for zorblax quarterly numbers", "model", "com.apple.Safari"],
+        ["open zorblax-internal.org", "url:zorblax-internal.org", "com.apple.Safari"],
+        ["open zorblax", "app:Zorblax", "com.apple.Notes"],
+        ["open calculator", "app:Calculator", "com.apple.Notes"]
+    ]);
+    let case = json!({"case": "C7", "apps": ["Safari", "Notes", "Calculator", "Zorblax"], "phrases": phrases});
+    std::fs::write(fixtures.join("c7.json"), case.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_hands-bench"))
+        .args(["--fixtures", fixtures.to_str().unwrap(), "--draw", "none", "--idle-ms", "0", "--claude", "/nonexistent/claude", "--assume-load", "4", "--case", "C7"])
+        .env("HOME", &home.0)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let r = records(&out);
+    let seen: Vec<(Value, Value, Value, Value)> = of(&r, "phrase").iter().map(|p| (p["did"].clone(), p["correct"].clone(), p["missed"].clone(), p["target"].clone())).collect();
+    assert_eq!(
+        seen,
+        [
+            (json!("key"), json!(false), json!(false), json!(86)),
+            (json!("key"), json!(true), json!(false), json!(86)),
+            (json!("none"), json!(true), json!(true), json!(0)),
+            (json!("url"), json!(false), json!(false), json!(-3)),
+            (json!("url"), json!(true), json!(false), json!(-1)),
+            (json!("app"), json!(true), json!(false), json!(-1)),
+            (json!("app"), json!(true), json!(false), json!(1)),
+        ]
+    );
+    for private in ["zorblax", "quarterly", "internal", "google", "cmd+w", "cmd+t", "calculator"] {
+        assert!(!text.to_lowercase().contains(private), "the records name {private}");
+    }
+}
+
 // MARK: hands-eval look and plan
 
 fn saved(home: &Path) -> String {

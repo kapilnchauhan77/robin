@@ -1,0 +1,24 @@
+# made by 100x verify mutate
+# command: set -e; if test -n "${CARGO_TARGET_DIR:-}" && ! test -d "$CARGO_TARGET_DIR"; then echo "Assigned Cargo target unavailable" >&2; exit 1; fi; export PATH="$HOME/.cargo/bin:$PATH" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" SLOT_DIR="${SLOT_DIR:-$HOME/.cache/slots}" CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0; reply_test_home=$(mktemp -d "${TMPDIR:-/tmp}/robin-reply-guidance.XXXXXX"); trap 'rmdir "$reply_test_home" 2>/dev/null || true' EXIT; export HOME="$reply_test_home" CFFIXED_USER_HOME="$reply_test_home" ROBIN_SECURITY="$reply_test_home/no-provider-store"; SLOTS=2 SLOT_WAIT=43200 slot rtk bypass cargo test --locked --offline -q -p robind --lib hands::lines::tests::reply_guidance_
+# defect: crates/robind/src/hands/lines.rs:2362 edit: Build the reminder without adding it to the planner message
+# exit: 101
+# digest: 58e1c69843fe052a
+FAIL  lines-reply-guidance. a planted defect made the check fail at crates/robind/src/hands/lines.rs:2362: edit: Build the reminder without adding it to the planner message (exit 101)
+running 3 tests
+hands::lines::tests::reply_guidance_reaches_both_sessions_before_prose_and_retries --- FAILED
+..
+failures:
+
+---- hands::lines::tests::reply_guidance_reaches_both_sessions_before_prose_and_retries stdout ----
+
+thread 'hands::lines::tests::reply_guidance_reaches_both_sessions_before_prose_and_retries' (155518648) panicked at crates/robind/src/hands/lines.rs:2625:13:
+assertion failed: instructions.contains(REPLY_GUIDANCE_PREFIX)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hands::lines::tests::reply_guidance_reaches_both_sessions_before_prose_and_retries
+
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 1748 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p robind --lib`

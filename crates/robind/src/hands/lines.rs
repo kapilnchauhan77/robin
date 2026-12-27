@@ -2354,6 +2354,14 @@ fn content(t: &Task, sc: &Screen, me: &Me, tools: &[ToolInfo], cfg: &Config, fre
     if let Some(n) = &t.ln.note {
         text += &format!("note: {n}\n");
     }
+    if t.steps.iter().any(|step| step.body_edit.is_some())
+        && t.delivery_issue().is_none()
+        && t.has_visible_draft_edit()
+        && t.wants_delivery()
+    {
+        text += "Reply delivery is pending. Check the user's newest words, the recipients and the full message. \
+                 Only if sending is still requested now, everything matches and the Send button is unambiguous, write just the click command with its current element id so Robin can ask for approval.\n";
+    }
     let turns = cfg.max_steps + t.ln.extra_turns;
     text += &format!("left: {} turns, {} actions", turns.saturating_sub(t.ln.turns), (ACTIONS_PER_TURN * turns).min(MAX_ACTIONS_TOTAL).saturating_sub(t.actions));
     let mut parts = vec![];
@@ -2599,6 +2607,84 @@ mod tests {
             out
         } else {
             h.on_model_done(1610.0, &job.id, job.attempt, Ok(json.into()))
+        }
+    }
+
+    const REPLY_GUIDANCE_PREFIX: &str = "Reply delivery is pending.";
+
+    #[test]
+    fn reply_guidance_reaches_both_sessions_before_prose_and_retries() {
+        let mut h = hands();
+        let (_, out) = fill_reply_field(&mut h, "reply to this email and say Friday at 10 works", None, ("AXTextArea", "Body"), false, |_, sc| {
+            sc.elements[1].id = "e42".into();
+        });
+        assert!(acts(&out).is_empty() && choice(&out).is_none() && card(&out).is_none());
+        let job = h.take_jobs().pop().expect("the plan after the edit");
+        for message in [text_of(&job), fresh_of(&job)] {
+            let (_, instructions) = message.rsplit_once("</screen ").expect("screen block");
+            assert!(instructions.contains(REPLY_GUIDANCE_PREFIX));
+            assert!(instructions.contains("newest words") && instructions.contains("recipients") && instructions.contains("full message"));
+            assert!(instructions.contains("click") && instructions.contains("element id") && instructions.contains("approval"));
+            assert!(!instructions.contains("e42") && !instructions.contains("Friday at 10 works"));
+        }
+
+        write(&mut h, 1600.0, &job, "The reply is ready.\n", 100);
+        end_stream(&mut h, 1610.0, &job);
+        let retry = h.take_jobs().pop().expect("the plan after the prose reply");
+        let message = text_of(&retry);
+        assert!(message.contains(REPLY_GUIDANCE_PREFIX) && message.contains("note: your last answer had no command"));
+
+        let out = write(&mut h, 1620.0, &retry, "click e42\n", 100);
+        let (id, _) = choice(&out).expect("the usual Send approval");
+        assert!(acts(&out).is_empty() && card(&out).is_none());
+        assert!(acts(&h.on_choice(1630.0, &id, false, None)).is_empty());
+    }
+
+    #[test]
+    fn reply_guidance_requires_a_visible_edit_and_current_user_delivery_goal() {
+        type LookChange = fn(&mut Screen);
+        let cases: [(&str, LookChange); 3] = [
+            ("no Send control", |sc| sc.elements.truncate(1)),
+            ("another window", |sc| sc.window = Some(4412)),
+            ("edit no longer visible", |sc| sc.elements[0].value = Some("Different text".into())),
+        ];
+        for (case, change) in cases {
+            let mut h = hands();
+            fill_reply_field(&mut h, "reply to this email", None, ("AXTextArea", "Body"), false, |_, sc| change(sc));
+            let job = h.take_jobs().pop().expect("the next plan");
+            assert!(!text_of(&job).contains(REPLY_GUIDANCE_PREFIX) && !fresh_of(&job).contains(REPLY_GUIDANCE_PREFIX), "{case}");
+        }
+
+        for (words, trust) in [
+            ("leave it as a draft", Trust::User),
+            ("send it later", Trust::User),
+            ("send it now", Trust::Untrusted),
+        ] {
+            let mut h = hands();
+            let (mut sc, _) = fill_reply(&mut h, "reply to this email", None);
+            let out = h.on_hook(1560.0, &Hook::Steer { text: words.into(), trust });
+            sc.id = cap(&out).expect("look after the steer").0;
+            h.on_screen(1580.0, &sc);
+            let job = h.take_jobs().pop().expect("the plan after the steer");
+            assert!(!text_of(&job).contains(REPLY_GUIDANCE_PREFIX) && !fresh_of(&job).contains(REPLY_GUIDANCE_PREFIX), "{trust:?}");
+        }
+    }
+
+    #[test]
+    fn reply_guidance_stops_after_any_delivery_attempt() {
+        for error in [None, Some("changed"), Some("the app did not answer: it may have happened")] {
+            let mut h = hands();
+            let (mut sc, _) = fill_reply(&mut h, "reply to this email", None);
+            let job = h.take_jobs().pop().expect("the plan after the edit");
+            let out = write(&mut h, 1600.0, &job, "click e10\n", 100);
+            let (id, _) = choice(&out).expect("Send approval");
+            let (act, _) = acts(&h.on_choice(1610.0, &id, true, None)).remove(0);
+            let mut out = h.on_act_done(1620.0, &act, error.is_none(), error, None, Some(&after("Mail", "Re: Meeting")));
+            out.extend(end_stream(&mut h, 1630.0, &job));
+            sc.id = cap(&out).expect("look after the simulated delivery attempt").0;
+            h.on_screen(1650.0, &sc);
+            let job = h.take_jobs().pop().expect("the plan after the attempt");
+            assert!(!text_of(&job).contains(REPLY_GUIDANCE_PREFIX) && !fresh_of(&job).contains(REPLY_GUIDANCE_PREFIX));
         }
     }
 

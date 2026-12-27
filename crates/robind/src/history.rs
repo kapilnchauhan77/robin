@@ -638,7 +638,7 @@ pub fn is_refresh(cmd: &str) -> bool {
     let c = c.strip_suffix(" please").unwrap_or(c).trim();
     let c = c.strip_suffix(" now").unwrap_or(c).trim();
     let c = c.strip_suffix(" graph").unwrap_or(c);
-    ["refresh", "update", "rebuild"].iter().any(|v| ["my history", "your history", "the history", "history"].iter().any(|o| c == format!("{v} {o}")))
+    matches!(c.split_once(' '), Some(("refresh" | "update" | "rebuild", "my history" | "your history" | "the history" | "history")))
 }
 
 /// What the engine sends for history (main.rs answers it).
@@ -1129,6 +1129,37 @@ pub fn forget_ask(h: Option<&History>, c: Option<&Contacts>, said: &str) -> Resu
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn phrase_cost_history_preserves_suffix_order_and_shortcut_dispatch() {
+        use crate::apps::AppIndex;
+        use crate::engine::{Engine, Out};
+        use crate::{hands, ipc::Transcript};
+
+        assert!(is_refresh("\u{2003}update the history graph now please robin robin\u{2003}"));
+        assert!(!is_refresh("update the history graph please now"));
+        assert!(!is_refresh("update  the history"));
+
+        let mut engine = Engine::new(AppIndex::from_entries(vec![]));
+        engine.set_front_app(Some("Safari"));
+        let out = engine.on_transcript(1000.0, &Transcript {
+            utterance: 1,
+            text: "Robin, update the history graph now please".into(),
+            is_final: true,
+            t_speech_end: Some(1000.0),
+            t_heard: 1000.0,
+            speaking: false,
+            lang: None,
+        });
+        assert_eq!(out.iter().filter(|o| matches!(o, Out::History(Hook::Refresh))).count(), 1);
+
+        let out = engine.on_typed(2000.0, "refresh the page", &[]);
+        assert!(out.iter().any(|o| matches!(o,
+            Out::Hands(hands::Hook::Quick { quick, .. })
+                if matches!(&quick.action, hands::Action::Key { keys } if keys == "cmd+r") && !quick.asks
+        )));
+        assert!(!out.iter().any(|o| matches!(o, Out::History(_) | Out::Diagram(_) | Out::Model(_))));
+    }
 
     fn ent(id: &str, kind: &str, name: &str, src: &str) -> Entity {
         Entity { id: id.into(), kind: kind.into(), name: name.into(), provenance: vec![Prov { source: src.into(), line: Some(3), evidence: None }], ..Default::default() }

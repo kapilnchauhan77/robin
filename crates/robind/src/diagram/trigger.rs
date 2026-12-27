@@ -72,18 +72,21 @@ fn topic(w: &[&str]) -> Option<Option<String>> {
         Some((!NO_TOPIC.contains(&t.as_str())).then_some(t))
     };
     for p in START_TOPIC {
-        let pw: Vec<&str> = p.split(' ').collect();
-        if w.len() <= pw.len() || w[..pw.len()] != pw[..] {
+        let Some(rest) = p.split(' ').try_fold(w, |words, word| words.strip_prefix(&[word])) else {
             continue;
-        }
-        let rest = &w[pw.len()..];
-        let rest = match rest.first() {
-            Some(x) if TOPIC_PREP.contains(x) => &rest[1..],
-            _ if START_TOPIC_BARE.contains(p) => rest,
-            _ => continue,
+        };
+        let Some(first) = rest.first() else {
+            continue;
+        };
+        let rest = if TOPIC_PREP.contains(first) {
+            &rest[1..]
+        } else if START_TOPIC_BARE.contains(p) {
+            rest
+        } else {
+            continue;
         };
         if !rest.is_empty() {
-            return named(rest, w[pw.len()]);
+            return named(rest, first);
         }
     }
     // "diagram our onboarding flow"
@@ -115,7 +118,7 @@ pub fn parse(norm: &str) -> Option<DiagramCmd> {
     let s = w.join(" ");
     if START.contains(&s.as_str()) || START_TOPIC.contains(&s.as_str()) {
         Some(DiagramCmd::Start { topic: None })
-    } else if STOP.contains(&s.as_str()) || is_exit(&s) {
+    } else if exit_phrase(&s) {
         Some(DiagramCmd::Stop)
     } else if misheard {
         None
@@ -173,6 +176,11 @@ pub fn screen_mark(norm: &str) -> Option<String> {
 /// Ways out of drawing mode besides STOP: "get out of drawing mode", "exit drawing", "turn off drawing mode", "we're
 /// done with the diagram". The whole text must be the phrase, so talk that only mentions drawing does not end it.
 pub fn is_exit(norm: &str) -> bool {
+    exit_phrase(&strip_fillers(norm, false).join(" "))
+}
+
+// parse has already stripped fillers and joined the words before checking for a stop.
+fn exit_phrase(s: &str) -> bool {
     const VERBS: &[&str] = &[
         "get out of", "get me out of", "take me out of", "exit", "exit out of", "leave", "quit", "stop", "end", "close",
         "finish", "turn off", "switch off", "cancel", "done with", "done", "im done with", "im done", "were done with",
@@ -182,8 +190,7 @@ pub fn is_exit(norm: &str) -> bool {
         "drawing", "drawing mode", "the drawing", "the drawing mode", "a drawing mode", "draw mode", "the draw mode",
         "diagram", "the diagram", "diagram mode", "the diagram mode", "diagramming", "the board", "board",
     ];
-    let s = strip_fillers(norm, false).join(" ");
-    if STOP.contains(&s.as_str()) || matches!(s.as_str(), "drawing mode off" | "drawing off" | "no more drawing") {
+    if STOP.contains(&s) || matches!(s, "drawing mode off" | "drawing off" | "no more drawing") {
         return true;
     }
     VERBS.iter().any(|v| s.strip_prefix(v).and_then(|r| r.strip_prefix(' ')).is_some_and(|r| THINGS.contains(&r)))
@@ -219,6 +226,15 @@ mod tests {
     }
     fn start(t: Option<&str>) -> Option<DiagramCmd> {
         Some(DiagramCmd::Start { topic: t.map(str::to_string) })
+    }
+
+    #[test]
+    fn phrase_cost_diagram_preserves_topics_and_addressed_exits() {
+        assert_eq!(parse("please\tstart drawing about\u{2003}café   orders for us"), start(Some("café orders")));
+        assert_eq!(parse("start drawing of"), None);
+        let exit = "please lets get me out of\u{2003}drawing mode now";
+        assert_eq!(parse(exit), Some(DiagramCmd::Stop));
+        assert!(!is_exit(exit));
     }
 
     #[test]

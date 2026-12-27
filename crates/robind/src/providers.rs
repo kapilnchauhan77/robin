@@ -425,43 +425,44 @@ pub enum Spoken {
 /// caller looks at `choice.ready` and `choice.roles` before it uses one.
 pub fn spoken(words: &str, choices: &[Choice]) -> Option<Spoken> {
     let clean: String = words.to_lowercase().chars().map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '/') { c } else { ' ' }).collect();
-    let mut t: Vec<&str> = clean.split_whitespace().map(|w| w.trim_matches('.')).filter(|w| !w.is_empty()).collect();
-    let starts = |t: &mut Vec<&str>, p: &str| {
-        let p: Vec<&str> = p.split(' ').collect();
-        let yes = t.starts_with(&p);
-        if yes {
-            t.drain(..p.len());
+    let tokens: Vec<&str> = clean.split_whitespace().map(|w| w.trim_matches('.')).filter(|w| !w.is_empty()).collect();
+    let mut t = tokens.as_slice();
+    let starts = |t: &mut &[&str], p: &[&str]| {
+        if !t.starts_with(p) {
+            return false;
         }
-        yes
+        *t = &t[p.len()..];
+        true
     };
-    let ends = |t: &mut Vec<&str>, p: &str| {
-        let p: Vec<&str> = p.split(' ').collect();
-        let yes = t.ends_with(&p);
-        if yes {
-            t.truncate(t.len() - p.len());
+    let ends = |t: &mut &[&str], p: &[&str]| {
+        if !t.ends_with(p) {
+            return false;
         }
-        yes
+        *t = &t[..t.len() - p.len()];
+        true
     };
     for p in ["hey", "robin", "please"] {
-        starts(&mut t, p);
+        starts(&mut t, &[p]);
     }
-    ends(&mut t, "please");
-    if ["which model are you using", "what model are you using", "which model are you on", "what model are you on"].contains(&t.join(" ").as_str()) {
+    ends(&mut t, &["please"]);
+    if matches!(t, ["which" | "what", "model", "are", "you", "using" | "on"]) {
         return Some(Spoken::Which);
     }
-    let _ = ["go back to", "switch back to", "switch to", "change to", "use"].iter().any(|p| starts(&mut t, p));
+    let _ = [&["go", "back", "to"][..], &["switch", "back", "to"], &["switch", "to"], &["change", "to"], &["use"]]
+        .iter().any(|p| starts(&mut t, p));
     let (mut once, mut role) = (false, None);
     // In either order: "use Sonnet for tasks this time".
     for _ in 0..2 {
-        once |= ["just this time", "this time", "just once", "once"].iter().any(|p| ends(&mut t, p));
-        for (p, r) in [("for tasks", Role::Hands), ("for answers", Role::Answers), ("for questions", Role::Answers), ("for drawing", Role::Drawing), ("for drawings", Role::Drawing)] {
-            if role.is_none() && ends(&mut t, p) {
+        once |= [&["just", "this", "time"][..], &["this", "time"], &["just", "once"], &["once"]]
+            .iter().any(|p| ends(&mut t, p));
+        for (word, r) in [("tasks", Role::Hands), ("answers", Role::Answers), ("questions", Role::Answers), ("drawing", Role::Drawing), ("drawings", Role::Drawing)] {
+            if role.is_none() && ends(&mut t, &["for", word]) {
                 role = Some(r);
             }
         }
     }
-    starts(&mut t, "the");
-    ends(&mut t, "model");
+    starts(&mut t, &["the"]);
+    ends(&mut t, &["model"]);
     let name = t.join(" ");
     let value = match name.as_str() {
         "fast" | "fastest" => Some("claude/haiku"),
@@ -586,6 +587,27 @@ mod tests {
 
     fn read(file: Value, env: &[(&str, &str)]) -> Settings {
         parse(&file.to_string(), &|k| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())).unwrap()
+    }
+
+    #[test]
+    fn phrase_cost_spoken_preserves_prefix_and_suffix_order() {
+        let choice = Choice {
+            value: Some("claude/custom".into()),
+            name: "ΝΕΟΣ 2".into(),
+            note: String::new(),
+            group: String::new(),
+            ready: true,
+            why: None,
+            roles: vec![Role::Answers],
+        };
+        let rows = std::slice::from_ref(&choice);
+        assert_eq!(
+            spoken("Hey, Robin, please switch back to the ...ΝΕΟΣ\u{2003}2. model just this time for answers, please!", rows),
+            Some(Spoken::Use { choice: choice.clone(), role: Some(Role::Answers), once: true })
+        );
+        assert_eq!(spoken("please Robin switch back to ΝΕΟΣ 2", rows), None);
+        assert_eq!(spoken("ΝΕΟΣ 2", rows), Some(Spoken::Use { choice, role: None, once: false }));
+        assert_eq!(spoken("what ...model are you on, please?", &[]), Some(Spoken::Which));
     }
 
     /// The chain as text: `claude/haiku codex/gpt-6.1-terra`.

@@ -1209,3 +1209,8 @@ ts	id	event	commit	hash	note	result
 2026-12-27T19:39:18Z	json-view-flow	run	fca8255	b52a8e58b1468947	exit 0, 74.3 s	holds
 2026-12-27T19:42:12Z	json-view-flow	mutate	fca8255	b52a8e58b1468947	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/json-view-flow.txt	killed 1 of 1
 2026-12-27T19:42:40Z	json-view-flow	sync	fca8255	b52a8e58b1468947	All six JSON tests passed, including stopping late or mismatched screen replies after Say. Restoring that defect triggered both assertions. The earlier screen-policy fault and seven affected existing tests also passed their checks on Predator with synthetic screens.	holds
+2026-12-27T20:01:19Z	phrase-cost-dispatch	add	8b16e1c	c0d9663d53c5bf61	Sampled phrase recognition preserves the exact diagram, history and model outcomes and lets an unrelated shortcut reach its normal dispatch.	unchecked
+2026-12-27T20:01:23Z	phrase-cost-dispatch	run	8b16e1c	c0d9663d53c5bf61	exit 101, 41.6 s	broken
+2026-12-27T20:04:00Z	phrase-cost-dispatch	run	8b16e1c	ec8efea62fc87717	exit 0, 39.9 s	holds
+2026-12-27T20:08:31Z	phrase-cost-dispatch	mutate	8b16e1c	ec8efea62fc87717	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/phrase-cost-dispatch.txt	killed 4 of 4
+2026-12-27T20:09:02Z	phrase-cost-dispatch	sync	8b16e1c	ec8efea62fc87717	Read all four focused failures on Predator for the changed exit, topic, history and provider checks. The three sampled cases and eight neighboring regressions passed. The release comparison preserved all 200 outcomes.	holds

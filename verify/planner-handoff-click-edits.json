@@ -1,0 +1,8 @@
+[
+  {
+    "file": "crates/robind/src/hands/lines.rs",
+    "find": "out.push(Out::Dot(crate::dot::Hook::Ask { words, rule: 5, named: false }));",
+    "replace": "out.push(Out::Dot(crate::dot::Hook::Ask { words, rule: 5, named: true }));",
+    "why": "Treat a planner suggestion like an explicit user route"
+  }
+]

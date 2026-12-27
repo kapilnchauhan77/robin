@@ -1,0 +1,8 @@
+[
+  {
+    "file": "crates/robind/src/hands.rs",
+    "find": "#[serde(deny_unknown_fields)]\n        struct HandoffReply",
+    "replace": "struct HandoffReply",
+    "why": "Allow a reply to carry model-owned fields alongside the handoff"
+  }
+]

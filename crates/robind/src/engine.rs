@@ -12,6 +12,7 @@ use crate::safety::{self, Risk};
 use crate::tongues::{self, CardWords, Said, Stamp, Tables, Voice};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 pub const STABLE_MS: f64 = 100.0;
 pub const IDLE_MS: f64 = 1200.0;
@@ -185,7 +186,7 @@ pub struct Engine {
     /// A job runs: "Robin, status" and "what are you working on" are about it.
     jobs_on: bool,
     /// The user's project folder names (normalised), for "how does <name> work".
-    projects: Vec<String>,
+    projects: Arc<[String]>,
     /// People and chats the user talks with (contacts.rs), normalised: "open Siddarth" is a chat, not an app.
     known_names: Vec<String>,
     /// Names in the history graph (history.rs), normalised: "Robin, who is X" asks it only for these.
@@ -792,7 +793,7 @@ impl Engine {
             index, utt: None, max_utt: None, follow: Follow::default(), idle_at: None, pending: HashMap::new(),
             finished: Vec::new(), next_id: 0, wake_follow_until: None, look_busy: false, drawing: false,
             cut: false, board: Names::default(), board_labels: Vec::new(), talk_chain: 0, hands: crate::hands::Mode::Idle, waiting_since: None, opened_at: None,
-            notify_follow: None, job_question: None, guide: crate::guide::Mode::Idle, teach: crate::teach::Mode::Idle, tour: false, jobs_on: false, projects: vec![], known_names: vec![], history_names: vec![], last_task_end: None, dismissed: false, front_chat: false,
+            notify_follow: None, job_question: None, guide: crate::guide::Mode::Idle, teach: crate::teach::Mode::Idle, tour: false, jobs_on: false, projects: Arc::default(), known_names: vec![], history_names: vec![], last_task_end: None, dismissed: false, front_chat: false,
             echo_utts: vec![], spoken: None, typed: false, typed_count: 0, front_name: String::new(), task_words_end: None, cont: None,
             instant_on: true, last_scroll: None, typed_pasted: false, choices: vec![],
             tables: tongues::Tables::shipped_arc(), voice: Voice::default(), card: None,
@@ -952,6 +953,11 @@ impl Engine {
     /// The user's project folder names, for "Robin, how does <name> work".
     pub fn set_project_names(&mut self, names: Vec<String>) {
         self.projects = names.iter().map(|n| normalize(n)).filter(|n| !n.is_empty()).collect();
+    }
+
+    /// The normalized project names used for routing.
+    pub fn project_names(&self) -> &Arc<[String]> {
+        &self.projects
     }
 
     /// A notification summary is on screen or was just shown: who its top item is from (notify.rs `follow_who`).

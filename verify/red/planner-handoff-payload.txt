@@ -1,0 +1,25 @@
+# made by 100x verify mutate
+# command: PATH="$HOME/.cargo/bin:$PATH" CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 SLOTS=2 SLOT_WAIT=43200 slot rtk bypass cargo test -q -p robind --lib -- planner_handoff route::tests a_heavy_goal_becomes_a_job_offer_once a_goal_the_planner_cannot_do_is_kept_for_the_hand_off what_the_user_added_goes_with_the_goal_wherever_it_goes
+# defect: crates/robind/src/hands.rs:880 edit: Allow a reply to carry model-owned fields alongside the handoff
+# exit: 101
+# digest: 860c802d83f13f2d
+FAIL  planner-handoff-payload. a planted defect made the check fail at crates/robind/src/hands.rs:880: edit: Allow a reply to carry model-owned fields alongside the handoff (exit 101)
+running 32 tests
+...... 6/32
+hands::tests::planner_handoff_refuses_conflicts_payloads_and_local_or_untrusted_requests --- FAILED
+.........................
+failures:
+
+---- hands::tests::planner_handoff_refuses_conflicts_payloads_and_local_or_untrusted_requests stdout ----
+
+thread 'hands::tests::planner_handoff_refuses_conflicts_payloads_and_local_or_untrusted_requests' (147578984) panicked at crates/robind/src/hands.rs:6282:13:
+assertion failed: parse_answer(bad).is_err()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hands::tests::planner_handoff_refuses_conflicts_payloads_and_local_or_untrusted_requests
+
+test result: FAILED. 31 passed; 1 failed; 0 ignored; 0 measured; 1687 filtered out; finished in 0.26s
+
+error: test failed, to rerun pass `-p robind --lib`

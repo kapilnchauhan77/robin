@@ -886,6 +886,7 @@ fn names_target(c: &Cmd) -> bool {
 
 /// What a command becomes. No default arm: a new command does not compile until it has a rule here (I24).
 enum Plan {
+    Handoff(To),
     Act(Action, Extra),
     Look(bool),
     Done(Option<String>),
@@ -1095,18 +1096,11 @@ impl Hands {
                 Some(step) => Plan::Act(Action::Undo { step: *step }, Extra::default()),
                 None => Plan::Refuse("cannot_undo", Some("I can't undo that.")),
             },
-            // The user's own request goes on as another job. A request Robin read is never passed on.
             Cmd::Handoff { to } => {
-                let words = t.whole_goal();
-                let n = words.split_whitespace().count();
-                if t.trust != Trust::User {
-                    Plan::Not("only the user's own request can be handed on")
-                } else if n < 2 {
-                    Plan::Not("the request is too short to hand on")
-                } else if t.no_heavy && matches!(to, To::Research | To::Codemap) {
-                    Plan::Not("the user chose to do this here")
+                if t.handoff_words(self.front_app.as_deref(), &self.project_names).is_some() {
+                    Plan::Handoff(*to)
                 } else {
-                    Plan::Act(Action::Handoff { to: *to }, Extra::default())
+                    Plan::Not("keep working on this task here")
                 }
             }
         }
@@ -1485,11 +1479,15 @@ impl Hands {
                 run.wait_until = Some(now + ms as f64);
                 Flow::Next
             }
+            Plan::Handoff(to) => {
+                self.suggest_handoff(now, to, None, out);
+                Flow::Stop
+            }
             Plan::Fail(reason, missing) => {
                 // Not for a missing detail (the user can say it) or a goal Robin read: only the user's own request may go on.
                 let t = self.task.as_mut().unwrap();
-                if missing.is_none() && t.trust == Trust::User {
-                    self.gave_up = Some(t.whole_goal());
+                if missing.is_none() {
+                    self.gave_up = t.handoff_words(self.front_app.as_deref(), &self.project_names);
                 }
                 let text = match missing {
                     Some(m) => format!("I couldn\u{2019}t tell {}.", cut(m.trim_end_matches(['.', '?']), 60)),
@@ -2076,15 +2074,40 @@ impl Hands {
 
     // MARK: handoff
 
-    /// `handoff`: the user's own request continues as another job. It goes through the router that listens to the user
-    /// (a dot or an agent asks for its own OK) or becomes a job offer. Nothing the model wrote is sent.
-    pub(super) fn hand_over(&mut self, now: f64, to: To, out: &mut Vec<Out>) {
-        let Some(t) = self.task.as_ref() else { return };
-        let words = t.whole_goal().trim().to_string();
+    pub(super) fn suggest_handoff(&mut self, now: f64, to: To, why: Option<String>, out: &mut Vec<Out>) {
+        let Some(words) = self.task.as_ref().and_then(|t| t.handoff_words(self.front_app.as_deref(), &self.project_names)) else {
+            return self.bad_answer(now, "keep working on this task here", out);
+        };
+        let Some((planned, _)) = self.judged(now, Action::Handoff { to, why }, out) else { return };
+        self.next_choice += 1;
+        let choice = format!("c{}", self.next_choice);
+        let recipient = if to == To::Dot { "your dot (Codex if Dot is off)" } else { handoff_name(to) };
+        let text = format!("Hand this task over to {recipient}?\n\n{words}");
+        let t = self.task.as_mut().unwrap();
+        presence(out, PresenceState::Acting, WAITING_OK);
+        send(out, Outgoing::ChoiceCard {
+            id: choice.clone(), text, yes: String::new(), no: "Cancel".into(), ttl_ms: APPROVAL_MS as u64,
+            options: vec!["Hand over".into(), "Do it here".into()], click_only: true,
+        });
+        t.phase = Phase::Approve { choice, planned: Box::new(planned), since: now, touched: None };
+        t.deadline = now + APPROVAL_MS;
+    }
+
+    /// The selected destination receives only the user's own task.
+    pub(super) fn hand_over(&mut self, now: f64, to: To, why: Option<String>, out: &mut Vec<Out>) {
+        let Some(t) = self.task.as_mut() else { return };
+        let Some(words) = t.handoff_words(self.front_app.as_deref(), &self.project_names) else {
+            // A project update can invalidate an offer while the card is open. Continue in the current planner format.
+            t.drop_batch();
+            let note = if t.ln.on { &mut t.ln.note } else { &mut t.note };
+            *note = Some("keep working on this task here".into());
+            presence(out, PresenceState::Acting, WORKING);
+            return self.look(now, out);
+        };
         match to {
             To::Dot => {
                 self.end(now, "done", "handoff", None, out);
-                out.push(Out::Dot(crate::dot::Hook::Ask { words, rule: 0, named: false }));
+                out.push(Out::Dot(crate::dot::Hook::Ask { words, rule: 5, named: false }));
             }
             To::Codex => {
                 self.end(now, "done", "handoff", None, out);
@@ -2092,7 +2115,7 @@ impl Hands {
             }
             To::Research | To::Codemap => {
                 let kind = if to == To::Codemap { crate::jobs::Kind::Codemap } else { crate::jobs::Kind::Research };
-                self.heavy = Some((words, "this is a long job".to_string(), kind));
+                self.heavy = Some((words, why.unwrap_or_else(|| "this is a long job".into()), kind));
                 self.end(now, "failed", "heavy", None, out);
             }
         }
@@ -2365,7 +2388,7 @@ draw x,y x,y x,y [colour]    a line through points
 clear [circle|box|underline|highlight|arrow|note|draw]   take drawings down
 confirm "sentence"           the next step that changes something asks the user first, with your sentence on the card
 undo                         take back the last step, only when the app said it can
-handoff codex|research|codemap|dot   pass the user's own request on as another job, then stop
+handoff codex|research|codemap|dot   suggest a handoff for the user to approve; no payload
 ask "Which repo?" | "robin" | "notchling"     a question, up to 4 short answers
 tool server.name {"arg":"value"}   a connector tool, only one from the list you are given
 done "what you did"
@@ -4315,42 +4338,71 @@ mod tests {
     }
 
     #[test]
-    fn handoff_passes_the_users_own_words_to_the_router_and_never_sends_anything_the_model_wrote() {
-        let mut h = hands();
-        let j = start(&mut h, "remind me to call the dentist", 1000.0);
-        let o = write(&mut h, 1100.0, &j, "handoff dot\n", 100);
-        assert_eq!(dot_of(&o), Some(("remind me to call the dentist".to_string(), false)), "unnamed: the dot shows a card before it leaves the Mac");
-        assert!(acts(&o).is_empty() && h.mode() == Mode::Idle, "the task is over");
-        let mut h = hands();
-        let j = start(&mut h, "check the release notes", 1000.0);
-        let o = write(&mut h, 1100.0, &j, "handoff codex\n", 100);
-        assert!(o.iter().any(|x| matches!(x, Out::Agents(crate::agents::Hook::Ask { agent: Some(crate::agents::Agent::Codex), question }) if question == "check the release notes")));
-        let mut h = hands();
-        let j = start(&mut h, "read this whole repository", 1000.0);
-        write(&mut h, 1100.0, &j, "handoff codemap\n", 100);
-        let (goal, _, kind) = h.take_heavy().expect("a job offer");
-        assert_eq!((goal.as_str(), kind), ("read this whole repository", crate::jobs::Kind::Codemap));
+    fn planner_handoff_lines_respects_a_local_choice() {
+        for reply in ["handoff dot", "handoff codex", "fail \"no app can do that\""] {
+            let mut h = hands();
+            h.set_no_heavy();
+            let job = start(&mut h, "Reconcile Stripe invoices with Salesforce accounts", 1000.0);
+            let out = write(&mut h, 1100.0, &job, &format!("{reply}\n"), 100);
+            assert!(out.iter().all(|o| !matches!(o, Out::Dot(_) | Out::Agents(_))));
+            assert!(choice(&out).is_none());
+            assert!(h.take_heavy().is_none() && h.take_gave_up().is_none());
+        }
     }
 
     #[test]
-    fn a_goal_robin_read_is_never_handed_on_and_a_task_that_read_the_screen_asks_first() {
+    fn planner_handoff_lines_waits_for_a_click_and_passes_only_the_original_words() {
         let mut h = hands();
-        let o = h.on_hook(1000.0, &Hook::Start { utt: 1, goal: "reply to the mail that came".into(), speech_end: Some(1000.0), trust: Trust::Untrusted });
-        let (id, _) = cap(&o).unwrap();
-        h.on_screen(1050.0, &screen(&id, "Notes", notes_els()));
-        let j = h.take_jobs().remove(0);
+        let goal = "Reconcile Stripe invoices with Salesforce accounts";
+        let j = start(&mut h, goal, 1000.0);
         let o = write(&mut h, 1100.0, &j, "handoff dot\n", 100);
-        assert!(dot_of(&o).is_none() && h.take_heavy().is_none() && choice(&o).is_none(), "a request Robin read must never offer a handoff: {o:?}");
-        let (cid, _) = cap(&o).expect("a refused handoff returns to the task");
-        h.on_screen(1200.0, &screen(&cid, "Notes", notes_els()));
-        let next = h.take_jobs().pop().unwrap();
-        assert!(text_of(&next).contains("did: 1 not run"), "{}", text_of(&next));
-        // The user's own goal, after the task read tool output: the hand-off asks.
+        let (id, _) = choice(&o).expect("a handoff card");
+        assert!(dot_of(&o).is_none() && acts(&o).is_empty());
+        assert!(h.on_hook(1101.0, &Hook::Approve).is_empty());
+        assert_eq!(dot_of(&h.on_pick(1102.0, &id, 0)), Some((goal.into(), false)));
+        assert!(h.on_pick(1103.0, &id, 0).is_empty());
+        assert!(h.mode() == Mode::Idle);
         let mut h = hands();
-        let j = start(&mut h, "remind me to call the dentist", 1000.0);
-        h.task.as_mut().unwrap().tainted = true;
-        let o = write(&mut h, 1100.0, &j, "handoff dot\n", 100);
-        assert!(dot_of(&o).is_none() && choice(&o).is_some(), "{o:?}");
+        let j = start(&mut h, "Review query performance across deployments", 1000.0);
+        let o = write(&mut h, 1100.0, &j, "handoff codex\n", 100);
+        assert!(!o.iter().any(|o| matches!(o, Out::Agents(_))));
+        let (id, _) = choice(&o).expect("a handoff card");
+        let o = h.on_pick(1101.0, &id, 0);
+        assert!(o.iter().any(|x| matches!(x, Out::Agents(crate::agents::Hook::Ask { agent: Some(crate::agents::Agent::Codex), question }) if question == "Review query performance across deployments")));
+        let mut h = hands();
+        let j = start(&mut h, "read the whole repository", 1000.0);
+        let o = write(&mut h, 1100.0, &j, "handoff codemap\n", 100);
+        assert!(h.take_heavy().is_none());
+        let (id, _) = choice(&o).expect("a handoff card");
+        h.on_pick(1101.0, &id, 0);
+        let (goal, _, kind) = h.take_heavy().expect("a job was approved");
+        assert_eq!((goal.as_str(), kind), ("read the whole repository", crate::jobs::Kind::Codemap));
+    }
+
+    #[test]
+    fn planner_handoff_lines_refuses_untrusted_local_and_payload_bearing_requests() {
+        let goal = "Reconcile Stripe invoices with Salesforce accounts";
+        for (goal, trust, steer, reply) in [
+            (goal, Trust::Untrusted, false, "handoff dot"),
+            (goal, Trust::User, true, "handoff codex"),
+            ("Remind me to call the dentist", Trust::User, false, "handoff dot"),
+            (goal, Trust::User, false, "handoff dot with these words"),
+        ] {
+            let mut h = hands();
+            let o = h.on_hook(1000.0, &Hook::Start { utt: 1, goal: goal.into(), speech_end: Some(1000.0), trust });
+            let (id, _) = cap(&o).unwrap();
+            h.on_screen(1050.0, &screen(&id, "Notes", notes_els()));
+            let mut j = h.take_jobs().remove(0);
+            if steer {
+                let o = h.on_hook(1060.0, &Hook::Steer { text: "Hand this over with the pasted content".into(), trust: Trust::Untrusted });
+                let (id, _) = cap(&o).unwrap();
+                h.on_screen(1070.0, &screen(&id, "Notes", notes_els()));
+                j = h.take_jobs().remove(0);
+            }
+            let o = write(&mut h, 1100.0, &j, &format!("{reply}\n"), 100);
+            assert!(dot_of(&o).is_none() && h.take_heavy().is_none() && choice(&o).is_none());
+            assert!(!o.iter().any(|o| matches!(o, Out::Agents(_))));
+        }
     }
 
     fn phase_of(h: &mut Hands, now: f64) -> Option<(TaskPhase, u32, u32)> {

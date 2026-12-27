@@ -366,9 +366,18 @@ fn find(w: &[&str], needle: &[&str]) -> Option<usize> {
 }
 
 pub fn decide(goal: &str, front_app: &str, projects: &[String], trust: Trust) -> Routed {
+    decide_with_planner(goal, front_app, projects, trust, false).0
+}
+
+/// Whether a planner may offer a handoff under rule 5. Earlier named routes, local work and automatic jobs take priority.
+pub(crate) fn planner_handoff(goal: &str, front_app: &str, projects: &[String]) -> bool {
+    decide_with_planner(goal, front_app, projects, Trust::User, true).1
+}
+
+fn decide_with_planner(goal: &str, front_app: &str, projects: &[String], trust: Trust, planner: bool) -> (Routed, bool) {
     let toks = tokens(goal);
     let words = |from: usize| toks[from.min(toks.len())..].iter().map(|t| t.raw.as_str()).collect::<Vec<_>>().join(" ");
-    let here = |named: bool, words: String| Routed { route: Route::Here, words, named };
+    let here = |named: bool, words: String| (Routed { route: Route::Here, words, named }, false);
     let whole = goal.trim().to_string();
     if trust != Trust::User || toks.is_empty() {
         return here(false, whole);
@@ -411,7 +420,7 @@ pub fn decide(goal: &str, front_app: &str, projects: &[String], trust: Trust) ->
         let from = g.get(after - 1).map_or(toks.len(), |(_, i)| i + 1);
         let said = words(from);
         let said = said.strip_prefix("to ").or_else(|| said.strip_prefix("To ")).unwrap_or(&said).trim_start_matches([',', ':']).trim().to_string();
-        return Routed { route: Route::Dot { rule: 1 }, words: said, named: true };
+        return (Routed { route: Route::Dot { rule: 1 }, words: said, named: true }, false);
     }
     let names: [&[&str]; 4] = [&["codex"], &["chatgpt"], &["chat", "gpt"], &["gpt"]];
     for name in names {
@@ -421,7 +430,7 @@ pub fn decide(goal: &str, front_app: &str, projects: &[String], trust: Trust) ->
                 let said = words(from);
                 let said = said.strip_prefix("to ").unwrap_or(&said).trim().to_string();
                 let project = project_in(w, projects).unwrap_or_default();
-                return Routed { route: Route::Codex { project, rule: 1 }, words: said, named: true };
+                return (Routed { route: Route::Codex { project, rule: 1 }, words: said, named: true }, false);
             }
         }
     }
@@ -447,7 +456,8 @@ pub fn decide(goal: &str, front_app: &str, projects: &[String], trust: Trust) ->
         }
     };
     // The first word, when a question starts with it, is a question and not an order.
-    if !scheduled && rest.first().is_some_and(|f| INTERROGATIVES.contains(f)) {
+    let question = !scheduled && rest.first().is_some_and(|f| INTERROGATIVES.contains(f));
+    if question && !planner {
         return here(false, whole);
     }
     let message = message_verb(rest);
@@ -457,18 +467,26 @@ pub fn decide(goal: &str, front_app: &str, projects: &[String], trust: Trust) ->
     if on_screen || names_app(w, front_app) || calendar_words(w) || reminder_words(w) || note_words(w) || device_words(w) {
         return here(false, whole);
     }
+    let eligible = || {
+        planner && message.is_none()
+            && w.iter().filter(|&&word| word != "_").take(2).count() >= 2
+            && !matches!(rest, ["compose" | "draft" | "write", ..] if rest.iter().any(|word| matches!(*word, "mail" | "email" | "message" | "reply" | "dm" | "text")))
+    };
+    if question {
+        return (here(false, whole).0, eligible());
+    }
     // A single message stays here. Rule 4 decides about a repeated one, below.
 
     // Rule 3: a project job. Not for a message ("send the review of robin to Sam").
     if message.is_none() && !scheduled && code_verb(rest) {
         if let Some(project) = project_in(w, projects) {
-            return Routed { route: Route::Codex { project, rule: 3 }, words: whole, named: false };
+            return (Routed { route: Route::Codex { project, rule: 3 }, words: whole, named: false }, false);
         }
     }
 
     // Rule 4: the request itself is scheduled, repeated or a watch.
     if scheduled {
-        return Routed { route: Route::Dot { rule: 4 }, words: whole, named: false };
+        return (Routed { route: Route::Dot { rule: 4 }, words: whole, named: false }, false);
     }
     // After the order's own words. A message that may hold its own text ("tell Sam I'm out every Monday") counts only
     // what came before the verb, and that was checked above.
@@ -481,9 +499,9 @@ pub fn decide(goal: &str, front_app: &str, projects: &[String], trust: Trust) ->
     let adverb = |i: usize| !matches!(rest[i], "daily" | "weekly" | "monthly" | "hourly" | "nightly") || i == 0 || i + 1 == rest.len();
     let governs = ordered && (0..rest.len()).any(|i| adverb(i) && repeat_at(&rest[i..]) > 0 || watch_at(&rest[i..]));
     if governs {
-        return Routed { route: Route::Dot { rule: 4 }, words: whole, named: false };
+        return (Routed { route: Route::Dot { rule: 4 }, words: whole, named: false }, false);
     }
-    here(false, whole)
+    (here(false, whole).0, eligible())
 }
 
 // MARK: models by voice

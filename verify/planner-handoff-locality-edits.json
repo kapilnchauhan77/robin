@@ -1,0 +1,8 @@
+[
+  {
+    "file": "crates/robind/src/hands.rs",
+    "find": "if self.no_heavy || self.trust != Trust::User || self.tainted || self.subject.is_some() || self.quick.is_some() {",
+    "replace": "if self.trust != Trust::User || self.tainted || self.subject.is_some() || self.quick.is_some() {",
+    "why": "Allow the planner to offer another handoff after Do it here"
+  }
+]

@@ -1,0 +1,35 @@
+# made by 100x verify mutate
+# command: PATH="$HOME/.cargo/bin:$PATH" CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 SLOTS=2 SLOT_WAIT=43200 slot rtk bypass cargo test -q -p robind --lib -- planner_handoff a_known_project_job_goes_to_codex_through_the_hand_off_card a_heavy_goal_becomes_a_job_offer_once a_goal_the_planner_cannot_do_is_kept_for_the_hand_off
+# defect: crates/robind/src/route.rs:374 edit: Ignore known projects when a planner offers or executes a handoff
+# exit: 101
+# digest: 285192841d986ac7
+FAIL  planner-handoff-project-steer. a planted defect made the check fail at crates/robind/src/route.rs:374: edit: Ignore known projects when a planner offers or executes a handoff (exit 101)
+[slot] all 2 slots busy, waiting in line
+warning: unused variable: `projects`
+   --> crates/robind/src/route.rs:373:60
+    |
+373 | pub(crate) fn planner_handoff(goal: &str, front_app: &str, projects: &[String]) -> bool {
+    |                                                            ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_projects`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+
+running 13 tests
+....... 7/13
+hands::tests::planner_handoff_known_project_steer_stays_local --- FAILED
+.....
+failures:
+
+---- hands::tests::planner_handoff_known_project_steer_stays_local stdout ----
+
+thread 'hands::tests::planner_handoff_known_project_steer_stays_local' (148141992) panicked at crates/robind/src/hands.rs:6257:9:
+unexpected offer
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hands::tests::planner_handoff_known_project_steer_stays_local
+
+test result: FAILED. 12 passed; 1 failed; 0 ignored; 0 measured; 1709 filtered out; finished in 0.13s
+
+error: test failed, to rerun pass `-p robind --lib`

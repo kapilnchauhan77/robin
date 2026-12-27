@@ -1,0 +1,30 @@
+# made by 100x verify mutate
+# command: rtk proxy python3 verify/robin-packaging.py
+# defect: scripts/build.sh:48 edit: Package a stale executable from the default Cargo output directory.
+# exit: 1
+# digest: 012acbff6a14c768
+FAIL  robin-f13-packaging. a planted defect made the check fail at scripts/build.sh:48: edit: Package a stale executable from the default Cargo output directory. (exit 1)
+.FF.
+======================================================================
+FAIL: test_host (__main__.Packaging.test_host)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<project>/verify/robin-packaging.py", line 185, in test_host
+    self.check_app({os.uname().machine}, "Robin Local")
+  File "<project>/verify/robin-packaging.py", line 153, in check_app
+    self.assertIn(marker.encode(), binary.read_bytes())
+AssertionError: b'cargo-arm64-robind' not found in b'\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00stale'
+
+======================================================================
+FAIL: test_universal (__main__.Packaging.test_universal)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<project>/verify/robin-packaging.py", line 161, in test_universal
+    self.assertEqual(result.returncode, 0, result.stderr)
+AssertionError: 1 != 0 : error: expected a x86_64 slice for robind
+
+
+----------------------------------------------------------------------
+Ran 4 tests in 12.927s
+
+FAILED (failures=2)

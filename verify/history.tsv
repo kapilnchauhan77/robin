@@ -934,7 +934,10 @@ ts	id	event	commit	hash	note	result
 2026-12-27T09:16:25Z	planner-handoff-payload	run	132321a	c31aebdb8fe9591b	exit 0, 0.3 s	holds
 2026-12-27T09:16:26Z	planner-handoff-click	run	132321a	c31aebdb8fe9591b	exit 0, 0.3 s	holds
 2026-12-27T09:17:32Z	lines-form-completion	sync	697adf8	4d9cf1bed292cd31	Reviewed passing synthetic Hands workflow tests and exact-line mutation evidence. Both planted edits on lines 2130 and 2137 failed the tests without timeouts. Coverage is sampled on fake screens.	holds
+2026-12-27T09:24:33Z	robin-f13-packaging	add	132321a	c7c8c21d803aaa80	The host build publishes one slice and the explicit offline universal build publishes both macOS 14 slices for the GUI and every required helper from Cargo-reported paths. The verified bundle preserves board resources and replaces the prior app only on success.	unchecked
+2026-12-27T09:24:41Z	robin-f13-packaging	run	132321a	c7c8c21d803aaa80	exit 0, 30 s	holds
 2026-12-27T09:25:18Z	review-dictation	mutate	90b3968	5e59f023eab2b3da	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/review-dictation.txt	killed 1 of 1
+2026-12-27T09:26:44Z	robin-f13-packaging	mutate	132321a	c7c8c21d803aaa80	killed 4, survived 0, invalid 0. 4 planted. Report in verify/mutation/robin-f13-packaging.txt	killed 4 of 4
 2026-12-27T09:29:13Z	planner-handoff-locality	mutate	132321a	c31aebdb8fe9591b	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/planner-handoff-locality.txt	killed 1 of 1
 2026-12-27T09:29:35Z	review-dictation	sync	90b3968	5e59f023eab2b3da	Sampled synthetic checks; live capture unavailable on this base.	holds
 2026-12-27T09:32:50Z	planner-handoff-payload	mutate	132321a	c31aebdb8fe9591b	killed 1, survived 0, invalid 0. 1 planted. Report in verify/mutation/planner-handoff-payload.txt	killed 1 of 1

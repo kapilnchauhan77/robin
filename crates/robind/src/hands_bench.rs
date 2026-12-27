@@ -2000,7 +2000,7 @@ mod tests {
     // MARK: the made-up app, for the lines format
 
     fn tl(picture: Option<Picture>) -> TaskLook {
-        TaskLook { task: Some("h1".into()), picture, width: Some(1280), settle: None }
+        TaskLook { task: Some("h1".into()), picture, width: Some(1280), settle: None, front_window: None }
     }
 
     #[test]

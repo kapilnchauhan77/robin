@@ -1,0 +1,46 @@
+# made by 100x verify mutate
+# command: /bin/bash verify/tab-focus-rust.sh
+# defect: crates/robind/src/hands.rs:2388 edit: The exact user shortcut no longer requests the lightweight capture.
+# exit: 101
+# digest: 349ff15429b7dd4f
+FAIL  tab-focus-wire. a planted defect made the check fail at crates/robind/src/hands.rs:2388: edit: The exact user shortcut no longer requests the lightweight capture. (exit 101)
+Compiling robind v0.1.0 (<project>/crates/robind)
+    Finished `test` profile [unoptimized] target(s) in 52.16s
+     Running unittests src/lib.rs (/Volumes/Elements/offload/robin-build/resume-26dec/target-tab-focus2726/debug/build/robind/e4b1148d0515b3a7/out/robind-e4b1148d0515b3a7)
+
+running 9 tests
+test hands::tests::a_phrase_for_one_app_looks_again_when_another_app_came_to_the_front_after_the_look ... ok
+test hands::tests::a_phrase_for_one_app_needs_the_look_to_name_it_even_when_the_cached_app_says_safari ... ok
+test hands::tests::a_phrase_for_one_app_does_nothing_in_another ... ok
+test hands::tests::a_phrase_for_one_app_goes_by_the_look_and_not_by_the_cached_app ... ok
+test hands::tests::tab_focus_uses_a_full_look_for_rules_that_can_read_the_window_title ... FAILED
+test hands::tests::tab_focus_reply_binds_the_key_or_stops_before_dispatch ... ok
+test hands::tests::tab_focus_wire_is_reserved_for_the_exact_quick_key ... FAILED
+test hands::tests::instant_keys_on_a_canvas_need_accessibility_but_never_a_picture ... ok
+test ipc::tests::the_app_gets_every_new_message_as_the_contract_says ... ok
+
+failures:
+
+---- hands::tests::tab_focus_uses_a_full_look_for_rules_that_can_read_the_window_title stdout ----
+
+thread 'hands::tests::tab_focus_uses_a_full_look_for_rules_that_can_read_the_window_title' (148201951) panicked at crates/robind/src/hands.rs:6956:17:
+assertion `left == right` failed
+  left: Null
+ right: true
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- hands::tests::tab_focus_wire_is_reserved_for_the_exact_quick_key stdout ----
+
+thread 'hands::tests::tab_focus_wire_is_reserved_for_the_exact_quick_key' (148201952) panicked at crates/robind/src/hands.rs:6880:13:
+assertion `left == right` failed: cmd+t Tabbed false
+  left: None
+ right: Some(true)
+
+
+failures:
+    hands::tests::tab_focus_uses_a_full_look_for_rules_that_can_read_the_window_title
+    hands::tests::tab_focus_wire_is_reserved_for_the_exact_quick_key
+
+test result: FAILED. 7 passed; 2 failed; 0 ignored; 0 measured; 1718 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p robind --lib`

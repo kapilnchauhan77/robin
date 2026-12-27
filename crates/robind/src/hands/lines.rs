@@ -733,7 +733,7 @@ pub(super) fn task_look(t: &mut Task, cfg: &Config) -> TaskLook {
     t.ln.acted_was = std::mem::take(&mut t.ln.acted);
     t.ln.picture = false;
     t.ln.own = None;
-    TaskLook { task: Some(t.id.clone()), picture: Some(picture), width: Some(cfg.width), settle }
+    TaskLook { task: Some(t.id.clone()), picture: Some(picture), width: Some(cfg.width), settle, front_window: None }
 }
 
 /// What robind judged, for the app to compare with the live screen just before the first event (3.1).

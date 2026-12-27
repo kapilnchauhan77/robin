@@ -1229,7 +1229,7 @@ struct Opening {
 
 #[derive(Debug)]
 enum Phase {
-    Look { cap: String },
+    Look { cap: String, front_window: bool },
     Plan,
     /// Lines mode: the model writes its lines of a batch and they run one by one. See `lines.rs`.
     Run,
@@ -1615,6 +1615,10 @@ impl Task {
     }
     fn running(&self) -> bool {
         matches!(self.phase, Phase::Look { .. } | Phase::Plan | Phase::Run | Phase::Act { .. } | Phase::Settle { .. })
+    }
+    fn allows_front_window(&self) -> bool {
+        self.actions == 0 && self.trust == Trust::User && !self.tainted && self.steers.is_empty()
+            && matches!(&self.quick, Some(Quick { action: Action::Key { keys }, at: crate::grammar::Where::Tabbed, asks: false }) if keys == "cmd+t")
     }
     /// How long the pointer rests before the look that decides about `held`.
     fn rest(&self) -> f64 {
@@ -2343,7 +2347,7 @@ impl Hands {
     /// The screen `id` was asked for by a task.
     pub fn owns_screen(&self, id: &str) -> bool {
         match self.task.as_ref().map(|t| &t.phase) {
-            Some(Phase::Look { cap }) => cap == id,
+            Some(Phase::Look { cap, .. }) => cap == id,
             Some(Phase::Settle { opening: Some(o) }) => o.reading.as_deref() == Some(id),
             _ => false,
         }
@@ -2366,19 +2370,28 @@ impl Hands {
         t.into_iter().chain(self.idle_at).reduce(f64::min)
     }
 
+    /// Rules can match the window title or words derived from the focused control.
+    fn rules_allow_front_window(&self) -> bool {
+        !self.rules.unknown && self.rules.never.is_empty() && self.rules.ask_first.is_empty()
+    }
+
     fn look(&mut self, now: f64, out: &mut Vec<Out>) {
+        let rules_allow = self.rules_allow_front_window();
         let Some(t) = self.task.as_mut() else { return };
         t.caps += 1;
         t.front_moved = false;
         let cap = format!("{}.c{}", t.id, t.caps);
-        // A phrase done at once needs the focus and the window, not a picture: no screen recording, no wait for one.
+        let front_window = rules_allow && t.allows_front_window();
+        // A phrase done at once doesn't need a picture. Exact Cmd-T can also omit the element list.
         let look = if t.quick.is_some() {
-            crate::ipc::TaskLook { task: Some(t.id.clone()), picture: Some(crate::ipc::Picture::No), ..Default::default() }
+            crate::ipc::TaskLook {
+                task: Some(t.id.clone()), picture: Some(crate::ipc::Picture::No), front_window: front_window.then_some(true), ..Default::default()
+            }
         } else {
             lines::task_look(t, &self.cfg)
         };
         send(out, Outgoing::CaptureScreen { id: cap.clone(), ax: true, look });
-        t.phase = Phase::Look { cap };
+        t.phase = Phase::Look { cap, front_window };
         t.deadline = now + SCREEN_WAIT_MS;
     }
 
@@ -2862,6 +2875,32 @@ impl Hands {
         if sc.ax_denied() {
             self.end(now, "failed", "ax_denied", Some((look::ERR_AX_DENIED, false)), &mut out);
             return out;
+        }
+        if sc.snapshot.as_deref() == Some(crate::ipc::FRONT_WINDOW_SNAPSHOT) {
+            let t = self.task.as_ref().expect("the capture belongs to a task");
+            if !matches!(t.phase, Phase::Look { front_window: true, .. }) || now >= t.deadline
+                || sc.task.as_deref() != Some(t.id.as_str())
+                || sc.pid.is_none_or(|pid| !(1..=i64::from(i32::MAX)).contains(&pid))
+                || sc.window.is_none_or(|window| !(1..=i64::from(u32::MAX)).contains(&window))
+                || sc.front_app.as_deref().is_none_or(|app| app.trim().is_empty())
+                || sc.bundle_id.as_deref().is_none_or(|id| id.trim().is_empty())
+                || sc.image_b64.is_some() || !sc.elements.is_empty() || !sc.running.is_empty() || sc.settled.is_some()
+            {
+                self.end(now, "failed", "bad_screen", Some((look::ERR_CAPTURE, true)), &mut out);
+                return out;
+            }
+            if sc.alert {
+                self.end(now, "stopped", "alert", Some((QUICK_FAILED, true)), &mut out);
+                return out;
+            }
+            if t.front_moved && self.front_app.as_deref() != sc.front_app.as_deref() {
+                self.end(now, "stopped", "wrong_app", Some((QUICK_WRONG_APP, false)), &mut out);
+                return out;
+            }
+            if !t.allows_front_window() {
+                self.look(now, &mut out);
+                return out;
+            }
         }
         if !quick && never && sc.elements.is_empty() {
             self.end(now, "failed", "screenshots", Some(("I need to see the screen for this. Turn on Screenshots in Settings.", true)), &mut out);
@@ -3392,6 +3431,18 @@ impl Hands {
     /// Checks an action by rules.md as it is now. None: it must not run, and the task has ended or plans again.
     fn judged(&mut self, now: f64, action: Action, out: &mut Vec<Out>) -> Option<(Planned, Option<Why>)> {
         self.reread_rules();
+        if let Some(sc) = self.task.as_ref().and_then(|t| t.screen.as_ref())
+            .filter(|sc| sc.snapshot.as_deref() == Some(crate::ipc::FRONT_WINDOW_SNAPSHOT))
+        {
+            if self.ignored(sc.front_app.as_deref()) || sc.names.iter().any(|name| self.ignored(Some(name))) {
+                self.end(now, "stopped", "ignored_app", Some((ERR_IGNORED, false)), out);
+                return None;
+            }
+            if !self.rules_allow_front_window() {
+                self.look(now, out);
+                return None;
+            }
+        }
         match self.check(action) {
             Checked::Go(p) => return Some((p, None)),
             Checked::Ask(p, w) => return Some((p, Some(w))),
@@ -3544,7 +3595,8 @@ impl Hands {
                 TOOL_WAIT_MS
             }
             a => {
-                let snapshot = t.screen.as_ref().and_then(|s| s.snapshot.clone());
+                let snapshot = t.screen.as_ref().and_then(|s| s.snapshot.as_ref())
+                    .filter(|s| s.as_str() != crate::ipc::FRONT_WINDOW_SNAPSHOT).cloned();
                 // An instant action has no model run. Bind it to the window from its own fresh look so the app
                 // checks the destination and keeps the wheel over that window. Older replies lack a process id.
                 let mut expect = if t.run.is_some() {
@@ -6803,6 +6855,122 @@ mod tests {
             Outgoing::Act { expect: Some(e), .. } => Some((e.pid, e.window)),
             _ => None,
         }).expect("the app can reject a shortcut if its window changed")
+    }
+
+    fn tab_focus_capture(out: &[Out]) -> Value {
+        sends(out).into_iter().find_map(|m| match m {
+            Outgoing::CaptureScreen { .. } => Some(serde_json::to_value(m).unwrap()),
+            _ => None,
+        }).expect("a fresh capture")
+    }
+
+    #[test]
+    fn tab_focus_wire_is_reserved_for_the_exact_quick_key() {
+        use crate::grammar::Where;
+        for (keys, at, asks, optimized) in [
+            ("cmd+t", Where::Tabbed, false, true),
+            ("cmd+t", Where::Tabbed, true, false),
+            ("cmd+t", Where::Anywhere, false, false),
+            ("cmd+shift+t", Where::Tabbed, false, false),
+            ("command+t", Where::Tabbed, false, false),
+        ] {
+            let mut h = hands();
+            let out = h.on_hook(10.0, &quick_hook("new tab", key(keys), at, asks));
+            let req = tab_focus_capture(&out);
+            assert_eq!(req["front_window"].as_bool(), optimized.then_some(true), "{keys} {at:?} {asks}");
+            assert_eq!((req["ax"].as_bool(), req["picture"].as_str()), (Some(true), Some("no")));
+            assert!(req["settle"].is_null() && act(&out).is_none());
+        }
+    }
+
+    #[test]
+    fn tab_focus_reply_binds_the_key_or_stops_before_dispatch() {
+        use crate::grammar::Where;
+        for (case, field, changed) in [
+            ("current", "", Value::Null),
+            ("old", "snapshot", json!("s1")),
+            ("old without identity", "snapshot", json!("s1")),
+            ("late", "id", json!("h1.c9")),
+            ("wrong task", "task", json!("h2")),
+            ("wrong app", "front_app", json!("Notes")),
+            ("missing pid", "pid", Value::Null),
+            ("missing window", "window", Value::Null),
+            ("invalid window", "window", json!(0)),
+            ("alert", "alert", json!(true)),
+            ("denied", "ax_error", json!("denied")),
+            ("changed front", "", Value::Null),
+            ("ignored alias", "names", json!(["Excluded"])),
+            ("steered", "", Value::Null),
+        ] {
+            let mut h = hands();
+            if case == "ignored alias" { h.rules = Arc::new(Rules::parse("## Ignore apps\n- Excluded")); }
+            h.set_front_app(0.0, Some("Safari".into()));
+            let out = h.on_hook(10.0, &quick_hook("new tab", key("cmd+t"), Where::Tabbed, false));
+            let req = tab_focus_capture(&out);
+            let mut reply = json!({"type":"screen", "id":req["id"], "task":req["task"], "front_app":"Safari",
+                "names":["Safari"], "bundle_id":"com.example.Tabbed", "pid":41, "window":209, "snapshot":"front_window", "alert":false});
+            if !field.is_empty() { reply[field] = changed; }
+            if case == "old without identity" {
+                for name in ["pid", "window", "task", "bundle_id"] { reply.as_object_mut().unwrap().remove(name); }
+            }
+            if case == "changed front" { h.set_front_app(20.0, Some("Terminal".into())); }
+            if case == "steered" { h.on_hook(20.0, &Hook::Steer { text: "use the other one".into(), trust: Trust::Untrusted }); }
+            let crate::ipc::Incoming::Screen(sc) = serde_json::from_value(reply).unwrap() else { panic!("screen reply") };
+            let out = h.on_screen(30.0, &sc);
+            if matches!(case, "current" | "old" | "old without identity") {
+                let (id, action) = act(&out).expect("one key for the fresh window");
+                assert_eq!(action, json!({"kind":"key", "keys":"cmd+t"}));
+                if case == "old without identity" {
+                    assert!(sends(&out).iter().any(|m| matches!(m, Outgoing::Act { expect: None, .. })));
+                } else {
+                    assert_eq!(instant_target(&out), (Some(41), Some(209)));
+                }
+                if case == "current" {
+                    assert!(sends(&out).iter().any(|m| matches!(m, Outgoing::Act { snapshot: None, .. })));
+                }
+                assert!(act(&h.on_screen(31.0, &sc)).is_none(), "no second key");
+                let end = h.on_act_result(40.0, &id, true, None, None);
+                assert_eq!(task_rec(&end).unwrap()["ended"], "done");
+            } else {
+                assert!(act(&out).is_none(), "{case}");
+                assert_eq!(h.owns_screen(req["id"].as_str().unwrap()), case == "late", "{case}");
+                if case == "steered" {
+                    assert!(tab_focus_capture(&out)["front_window"].is_null());
+                }
+            }
+            assert!(h.take_jobs().is_empty(), "{case}");
+        }
+    }
+
+    #[test]
+    fn tab_focus_uses_a_full_look_for_rules_that_can_read_the_window_title() {
+        use crate::grammar::Where;
+        let rules = Arc::new(Rules::parse("## Never\n- press key cmd+t in Locked"));
+        for rule_arrives_during_capture in [false, true] {
+            let mut h = hands();
+            if !rule_arrives_during_capture { h.rules = rules.clone(); }
+            let hook = quick_hook("new tab", key("cmd+t"), Where::Tabbed, false);
+            let start = h.on_hook(10.0, &hook);
+            let req = tab_focus_capture(&start);
+            let id = if rule_arrives_during_capture {
+                assert_eq!(req["front_window"], true);
+                h.rules = rules.clone();
+                let mut sc = bare_screen(&cap(&start), "Safari", "", vec![]);
+                sc.task = req["task"].as_str().map(str::to_string);
+                sc.bundle_id = Some("com.example.Tabbed".into());
+                sc.snapshot = Some("front_window".into());
+                let retry = h.on_screen(20.0, &sc);
+                assert!(act(&retry).is_none());
+                assert!(tab_focus_capture(&retry)["front_window"].is_null());
+                cap(&retry)
+            } else {
+                assert!(req["front_window"].is_null());
+                cap(&start)
+            };
+            let out = h.on_screen(30.0, &bare_screen(&id, "Safari", "Locked", vec![]));
+            assert!(act(&out).is_none());
+            assert_eq!(task_rec(&out).unwrap()["why"], "rule");
+        }
     }
 
     fn quick_run(h: &mut Hands, hook: Hook, front: &str, title: &str, els: Vec<Element>) -> (Vec<Out>, Vec<Out>) {

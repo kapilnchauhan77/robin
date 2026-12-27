@@ -1,0 +1,8 @@
+[
+  {
+    "file": "native/macos/Robin/Sources/ReviewDictationRecorder.swift",
+    "find": "private nonisolated static func makeAudioTap(",
+    "replace": "private static func makeAudioTap(",
+    "why": "Inherit the recorder's main actor in both audio callbacks"
+  }
+]

@@ -1,0 +1,7 @@
+# made by 100x verify mutate
+# command: bash verify/review-dictation.sh wiring
+# defect: native/macos/Robin/Sources/App.swift:484 edit: Give the panel a separate listener instead of pausing the one App started
+# exit: 1
+# digest: ffc7862090b201bd
+FAIL  review-dictation-wiring. a planted defect made the check fail at native/macos/Robin/Sources/App.swift:484: edit: Give the panel a separate listener instead of pausing the one App started (exit 1)
+FAIL: App must give the review panel the ordinary listener

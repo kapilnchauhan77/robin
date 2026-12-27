@@ -1,0 +1,8 @@
+[
+  {
+    "file": "native/macos/Robin/Sources/App.swift",
+    "find": "testMode: flags.testRun, listening: ears)",
+    "replace": "testMode: flags.testRun, listening: Ears(daemon: daemon, audioFile: nil))",
+    "why": "Give the panel a separate listener instead of pausing the one App started"
+  }
+]

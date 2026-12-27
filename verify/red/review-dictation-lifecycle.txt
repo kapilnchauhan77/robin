@@ -1,0 +1,32 @@
+# made by 100x verify mutate
+# command: bash verify/review-dictation.sh
+# defect: native/macos/Robin/Sources/ReviewDictationRecorder.swift:238 edit: Treat direct cancellation during finalization as a successful Stop
+# exit: 1
+# digest: cc32fad63c7241bd
+FAIL  review-dictation-lifecycle. a planted defect made the check fail at native/macos/Robin/Sources/ReviewDictationRecorder.swift:238: edit: Treat direct cancellation during finalization as a successful Stop (exit 1)
+native/macos/Robin/Sources/VoiceLanguage.swift:87:9: warning: 'nonisolated(unsafe)' is unnecessary for a constant with 'Sendable' type 'Progress', consider removing it
+ 85 |     func install(_ locale: String, progress: @escaping @Sendable (Double) -> Void) async throws {
+ 86 |         guard let req = try await AssetInventory.assetInstallationRequest(supporting: [transcriber(locale)]) else { return }
+ 87 |         nonisolated(unsafe) let p = req.progress
+    |         `- warning: 'nonisolated(unsafe)' is unnecessary for a constant with 'Sendable' type 'Progress', consider removing it
+ 88 |         let watch = Task { while !Task.isCancelled { progress(p.fractionCompleted); try? await Task.sleep(for: .milliseconds(250)) } }
+ 89 |         defer { watch.cancel() }
+
+native/macos/Robin/Sources/Ears.swift:1250:15: warning: 'installTap(onBus:bufferSize:format:block:)' was deprecated in macOS 27.0 [#DeprecatedDeclaration]
+1248 |         if inFmt.channelCount > 1 && f.channelCount == 1 { conv.channelMap = [0] }
+1249 |         lock.lock(); converter = conv; flowing = false; lock.unlock()
+1250 |         input.installTap(onBus: 0, bufferSize: 1024, format: inFmt) { [self] buf, _ in
+     |               `- warning: 'installTap(onBus:bufferSize:format:block:)' was deprecated in macOS 27.0 [#DeprecatedDeclaration]
+1251 |             if isPaused { return }
+1252 |             let arrival = nowMs()
+
+native/macos/Robin/Sources/ReviewDictationRecorder.swift:174:15: warning: 'installTap(onBus:bufferSize:format:block:)' was deprecated in macOS 27.0 [#DeprecatedDeclaration]
+172 |             converter: converter, format: format, sourceSampleRate: source.sampleRate, continuation: continuation
+173 |         )
+174 |         input.installTap(onBus: 0, bufferSize: 1024, format: source, block: tap)
+    |               `- warning: 'installTap(onBus:bufferSize:format:block:)' was deprecated in macOS 27.0 [#DeprecatedDeclaration]
+175 |         self.engine = engine
+176 |         engine.prepare()
+
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
+FAIL: direct cancel returned a transcript

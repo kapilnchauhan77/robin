@@ -1,0 +1,14 @@
+[
+  {
+    "file": "native/macos/Robin/Sources/ReviewDictationRecorder.swift",
+    "find": "        state = .cancelled\n        closeInput()",
+    "replace": "        state = .stopping\n        closeInput()",
+    "why": "Treat direct cancellation during finalization as a successful Stop"
+  },
+  {
+    "file": "native/macos/Robin/Sources/ReviewDictationRecorder.swift",
+    "find": "            self.cancelAnalysis = nil\n            analyzerCancellation = Task",
+    "replace": "            analyzerCancellation = Task",
+    "why": "Let the group and outer error handlers cancel the same analyzer separately"
+  }
+]

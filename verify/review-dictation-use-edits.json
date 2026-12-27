@@ -1,0 +1,8 @@
+[
+  {
+    "file": "native/macos/Robin/Sources/ReviewDictationPanel.swift",
+    "find": "case .empty: return \"Enter text to use in Robin.\"",
+    "replace": "case .empty: return \"Enter a shorter transcript to use it in Robin, or choose Copy.\"",
+    "why": "Restore the length warning for empty or whitespace-only edits"
+  }
+]

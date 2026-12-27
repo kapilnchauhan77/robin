@@ -1,0 +1,41 @@
+# made by 100x verify mutate
+# command: bash verify/review-dictation.sh
+# defect: native/macos/Robin/Sources/ReviewDictation.swift:98 edit: Start recording when the ordinary engine did not acknowledge its pause
+# exit: 1
+# digest: 7e10b0c47d6d421c
+FAIL  review-dictation. a planted defect made the check fail at native/macos/Robin/Sources/ReviewDictation.swift:98: edit: Start recording when the ordinary engine did not acknowledge its pause (exit 1)
+native/macos/Robin/Sources/VoiceLanguage.swift:87:9: warning: 'nonisolated(unsafe)' is unnecessary for a constant with 'Sendable' type 'Progress', consider removing it
+ 85 |     func install(_ locale: String, progress: @escaping @Sendable (Double) -> Void) async throws {
+ 86 |         guard let req = try await AssetInventory.assetInstallationRequest(supporting: [transcriber(locale)]) else { return }
+ 87 |         nonisolated(unsafe) let p = req.progress
+    |         `- warning: 'nonisolated(unsafe)' is unnecessary for a constant with 'Sendable' type 'Progress', consider removing it
+ 88 |         let watch = Task { while !Task.isCancelled { progress(p.fractionCompleted); try? await Task.sleep(for: .milliseconds(250)) } }
+ 89 |         defer { watch.cancel() }
+
+native/macos/Robin/Sources/Ears.swift:1250:15: warning: 'installTap(onBus:bufferSize:format:block:)' was deprecated in macOS 27.0 [#DeprecatedDeclaration]
+1248 |         if inFmt.channelCount > 1 && f.channelCount == 1 { conv.channelMap = [0] }
+1249 |         lock.lock(); converter = conv; flowing = false; lock.unlock()
+1250 |         input.installTap(onBus: 0, bufferSize: 1024, format: inFmt) { [self] buf, _ in
+     |               `- warning: 'installTap(onBus:bufferSize:format:block:)' was deprecated in macOS 27.0 [#DeprecatedDeclaration]
+1251 |             if isPaused { return }
+1252 |             let arrival = nowMs()
+
+native/macos/Robin/Sources/ReviewDictation.swift:96:21: warning: initialization of immutable value 'paused' was never used; consider replacing with assignment to '_' or removing it [#NoUsage]
+ 94 |                 guard self?.operation == id else { return }
+ 95 |                 guard let listening = self?.claimMicrophone(id) else { throw Issue.listeningBusy }
+ 96 |                 let paused = await listening.reviewMicIsPaused(id)
+    |                     `- warning: initialization of immutable value 'paused' was never used; consider replacing with assignment to '_' or removing it [#NoUsage]
+ 97 |                 guard self?.operation == id else { return }
+ 98 |                 guard self?.canRecord() == true else { throw Issue.listeningBusy }
+
+native/macos/Robin/Sources/ReviewDictationRecorder.swift:116:15: warning: 'installTap(onBus:bufferSize:format:block:)' was deprecated in macOS 27.0 [#DeprecatedDeclaration]
+114 |         }
+115 |         if source.channelCount > 1 && format.channelCount == 1 { converter.channelMap = [0] }
+116 |         input.installTap(onBus: 0, bufferSize: 1024, format: source) { buffer, _ in
+    |               `- warning: 'installTap(onBus:bufferSize:format:block:)' was deprecated in macOS 27.0 [#DeprecatedDeclaration]
+117 |             let frames = AVAudioFrameCount(Double(buffer.frameLength) * format.sampleRate / source.sampleRate) + 16
+118 |             guard let converted = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return }
+
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
+[#NoUsage]: <https://docs.swift.org/compiler/documentation/diagnostics/no-usage>
+FAIL: busy engine releases the claim without recording

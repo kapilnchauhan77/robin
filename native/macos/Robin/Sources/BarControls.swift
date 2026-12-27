@@ -152,12 +152,33 @@ extension NSImage {
 final class BarFieldEditor: NSTextView {
     static let mark = NSAttributedString.Key("robin.pasted")
     static let grey = NSColor.white.withAlphaComponent(0.22)
+    var reviewDraft: ReviewDictationDraft?
+
+    func markReviewSuffix() {
+        guard let draft = reviewDraft, draft.matchesSuffix(in: string) else { return }
+        let range = NSRange(location: string.utf16.count - draft.suffix.utf16.count, length: draft.suffix.utf16.count)
+        textStorage?.addAttributes([Self.mark: true, .backgroundColor: Self.grey], range: range)
+    }
+
+    override func shouldChangeText(in affectedCharRange: NSRange, replacementString: String?) -> Bool {
+        guard reviewDraft?.permitsEdit(in: string, range: affectedCharRange) != false else { return false }
+        return super.shouldChangeText(in: affectedCharRange, replacementString: replacementString)
+    }
+
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        if let reviewDraft {
+            let range = replacementRange.location == NSNotFound
+                ? (hasMarkedText() ? markedRange() : self.selectedRange()) : replacementRange
+            guard reviewDraft.permitsEdit(in: self.string, range: range) else { return }
+        }
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+    }
 
     override var readablePasteboardTypes: [NSPasteboard.PasteboardType] { [.string] }
     override var acceptableDragTypes: [NSPasteboard.PasteboardType] { [.string] }
 
     override func readSelection(from pboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
-        guard type == .string, let s = pboard.string(forType: .string), !s.isEmpty else { return false }
+        guard reviewDraft == nil, type == .string, let s = pboard.string(forType: .string), !s.isEmpty else { return false }
         // One line: a line break of the clipboard is a space (Return would send).
         let line = s.replacingOccurrences(of: "\r\n", with: " ").replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
         let at = selectedRange()

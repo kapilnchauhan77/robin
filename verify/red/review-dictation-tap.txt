@@ -1,0 +1,8 @@
+# made by 100x verify mutate
+# command: bash verify/review-dictation-tap.sh
+# defect: native/macos/Robin/Sources/ReviewDictationRecorder.swift:135 edit: Inherit the recorder's main actor in both audio callbacks
+# exit: 1
+# digest: 0f0d66a10f623bf3
+FAIL  review-dictation-tap. a planted defect made the check fail at native/macos/Robin/Sources/ReviewDictationRecorder.swift:135: edit: Inherit the recorder's main actor in both audio callbacks (exit 1)
+FAIL: audio tap must be nonisolated with no actor or executor check
+FAIL: converter input block must be nonisolated with no actor or executor check

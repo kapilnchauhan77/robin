@@ -1,0 +1,8 @@
+[
+  {
+    "file": "native/macos/Robin/Sources/ReviewDictation.swift",
+    "find": "guard paused, self?.canRecord() == true else { throw Issue.listeningBusy }",
+    "replace": "guard self?.canRecord() == true else { throw Issue.listeningBusy }",
+    "why": "Start recording when the ordinary engine did not acknowledge its pause"
+  }
+]

@@ -304,6 +304,22 @@ final class BarController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         return .put
     }
 
+    /// Transfer reviewed text without replacing the user's draft or using the clipboard.
+    func prefillReviewedDictation(_ draft: ReviewDictationDraft) -> Bool {
+        guard !running, !approvalUp(), !reconnecting,
+              field.stringValue.isEmpty, editor.string.isEmpty, editor.reviewDraft == nil else { return false }
+        open(keyboard: true)
+        guard panel.firstResponder === editor,
+              field.stringValue.isEmpty, editor.string.isEmpty else { return false }
+        editor.reviewDraft = draft
+        field.stringValue = draft.suffix
+        editor.string = draft.suffix
+        editor.markReviewSuffix()
+        editor.setSelectedRange(NSRange(location: 0, length: 0))
+        refresh()
+        return true
+    }
+
     /// An approval card is up.
     var approvalUp: () -> Bool = { ChoiceCard.takesEsc }
 
@@ -454,6 +470,7 @@ final class BarController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         guard mode == .open else { return }
         panel.makeKey()
         panel.makeFirstResponder(field)
+        editor.markReviewSuffix()
     }
 
     /// The keyboard goes back to the user's app at once: Robin may type into it next.
@@ -657,6 +674,7 @@ final class BarController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             armWork?.cancel()
             refresh()
         case .clear:
+            editor.reviewDraft = nil
             field.stringValue = ""
             editor.string = ""
             refresh()
@@ -668,7 +686,15 @@ final class BarController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     func sendTyped() {
         let raw = field.stringValue
         guard BarKeys.returnKey(text: raw, reconnecting: reconnecting) == .send else { return }
-        let (text, pasted) = BarText.prepare(raw, pasted: editor.pastedRanges)
+        let words: (text: String, pasted: [Range<Int>])
+        if let draft = editor.reviewDraft {
+            guard !approvalUp(), let prepared = draft.submission(in: raw, pasted: editor.pastedRanges) else { return }
+            words = prepared
+        } else {
+            words = BarText.prepare(raw, pasted: editor.pastedRanges)
+        }
+        let (text, pasted) = words
+        editor.reviewDraft = nil
         field.stringValue = ""
         editor.string = ""
         giveBack()

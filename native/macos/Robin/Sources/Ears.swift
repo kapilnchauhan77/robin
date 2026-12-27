@@ -119,6 +119,8 @@ final class Ears: @unchecked Sendable {
     /// The pause between two looks at the microphone permission, cut short by requestMicrophone().
     private var permissionWait: Task<Void, Never>?
     private var paused = false
+    private var userPaused = false
+    private var reviewPause: UUID?
     private var utterance = 1
     private var lastText = ""
     /// Text the recogniser already finalised inside the current utterance. It commits pieces on its own, sometimes
@@ -305,6 +307,7 @@ final class Ears: @unchecked Sendable {
     private var engine: AVAudioEngine?
     private var configObserver: NSObjectProtocol?
     private var micGeneration = 0
+    private var micDeferred = false
     private var micSwitch = MicSwitch()     // under the lock
     /// The tap is on an engine built for the current device. False: starting the engine alone would hear nothing.
     private var micReady = false
@@ -328,6 +331,38 @@ final class Ears: @unchecked Sendable {
 
     func setPaused(_ p: Bool) {
         lock.lock()
+        userPaused = p
+        guard reviewPause == nil else { lock.unlock(); return }
+        applyPause(p)
+    }
+
+    func claimReviewMic(_ id: UUID) -> Bool {
+        lock.lock()
+        guard !paused, audioFile == nil else { lock.unlock(); return false }
+        reviewPause = id
+        applyPause(true, stopEngine: true)
+        return true
+    }
+
+    func reviewMicIsPaused(_ id: UUID) async -> Bool {
+        await withCheckedContinuation { reply in
+            micQueue.async { [self] in
+                let ownsPause = lock.withLock { paused && reviewPause == id }
+                reply.resume(returning: ownsPause && engine?.isRunning != true)
+            }
+        }
+    }
+
+    func releaseReviewMic(_ id: UUID) {
+        lock.lock()
+        guard reviewPause == id else { lock.unlock(); return }
+        reviewPause = nil
+        guard !userPaused else { lock.unlock(); return }
+        applyPause(false)
+    }
+
+    // Called with the lock held. Enqueue the engine transition before another caller can change the pause.
+    private func applyPause(_ p: Bool, stopEngine: Bool = false) {
         paused = p
         let waiting = waitingFor
         if p { dropOpenUtterance() } else {
@@ -339,13 +374,18 @@ final class Ears: @unchecked Sendable {
                 else if held == nil { held = []; heldFrom = given; heldDropped = 0; keptUtterance = utterance; keptSince = nowMs() }
             }
         }
-        lock.unlock()
         micQueue.async { [self] in
+            if p {
+                if stopEngine { engine?.stop() } else { engine?.pause() }
+                return
+            }
+            guard !isPaused else { return }
+            if micDeferred { rebuildMic(); return }
             guard let e = engine else { return }
-            if p { e.pause(); return }
             guard micReady else { scheduleMicRebuild(); return }
             do { try e.start() } catch { log("resume failed: \(error.localizedDescription)"); scheduleMicRebuild() }
         }
+        lock.unlock()
         if p { sendLevel(0); onStatus?("Paused") }
         else { onStatus?(audioFile != nil ? "Listening (test audio)" : waiting ?? "Starting microphone") }
     }
@@ -408,7 +448,7 @@ final class Ears: @unchecked Sendable {
     private func waitOver() {
         if lock.withLock({ let w = waitingFor; waitingFor = nil; return w != nil }) { onProblem?(nil) }
     }
-    private var isPaused: Bool { lock.lock(); defer { lock.unlock() }; return paused }
+    var isPaused: Bool { lock.lock(); defer { lock.unlock() }; return paused }
 
     private func run() async {
         if audioFile == nil {
@@ -651,6 +691,7 @@ final class Ears: @unchecked Sendable {
             return
         }
         micQueue.async { [self] in
+            guard canConfigureMic() else { return }
             if engine != nil { rebuildConverter(); return }
             status("Starting microphone")
             startMic()
@@ -986,6 +1027,7 @@ final class Ears: @unchecked Sendable {
     private func speechEndChanged() {
         let end = tracker.speechEndMs
         lock.lock(); defer { lock.unlock() }
+        guard !paused else { return }
         if behind && inputCont != nil && nowMs() > behindUntil { workedThrough() }
         if end == nil {
             // Speech started again after a pause: tell the daemon now, before any words are recognised.
@@ -1033,6 +1075,7 @@ final class Ears: @unchecked Sendable {
 
     func yield(_ buf: AVAudioPCMBuffer) {
         lock.lock(); defer { lock.unlock() }
+        guard !paused else { return }
         given += seconds(buf); givenAt = nowMs()
         // The text of kept audio is sent seconds later, when robind cannot tell any more that it was Robin's own voice.
         var keep = buf
@@ -1096,7 +1139,14 @@ final class Ears: @unchecked Sendable {
 
     // MARK: mic (all on micQueue)
 
+    // In particular, changing voice processing can reconfigure the device while the review recorder uses it.
+    private func canConfigureMic() -> Bool {
+        guard lock.withLock({ reviewPause == nil }) else { micDeferred = true; return false }
+        return true
+    }
+
     private func startMic() {
+        micDeferred = false
         micGeneration += 1
         let gen = micGeneration
         let e = AVAudioEngine()
@@ -1129,18 +1179,21 @@ final class Ears: @unchecked Sendable {
 
     private func scheduleMicRebuild() {
         lock.lock(); flowing = false; lock.unlock()
-        micQueue.async { [self] in
-            status("Switching microphone")
-            // A new device: tear the old engine down and build a fresh one, so the tap is installed with the new
-            // device's format. Reusing the engine can report a stale format, and a tap with the wrong format throws
-            // an Objective-C exception that ends the app.
-            if let old = engine {
-                old.inputNode.removeTap(onBus: 0)
-                micReady = false
-                old.stop()
-            }
-            startMic()
+        micQueue.async { [self] in rebuildMic() }
+    }
+
+    private func rebuildMic() {
+        guard canConfigureMic() else { return }
+        status("Switching microphone")
+        // A new device: tear the old engine down and build a fresh one, so the tap is installed with the new
+        // device's format. Reusing the engine can report a stale format, and a tap with the wrong format throws
+        // an Objective-C exception that ends the app.
+        if let old = engine {
+            old.inputNode.removeTap(onBus: 0)
+            micReady = false
+            old.stop()
         }
+        startMic()
     }
 
     private func rebuildConverter() {
@@ -1233,7 +1286,7 @@ final class Ears: @unchecked Sendable {
 
     private func retryMic(_ gen: Int, after s: Double = MicSwitch.slowS, newEngine: Bool = false) {
         micQueue.asyncAfter(deadline: .now() + s) { [self] in
-            guard gen == micGeneration, !isPaused, !micReady else { return }
+            guard gen == micGeneration, !isPaused, !micReady, canConfigureMic() else { return }
             if newEngine { startMic() } else { installTapAndStart() }
         }
     }

@@ -25,6 +25,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
     private var actions: Actions!
     private var front: FrontApp!
     private var ears: Ears!
+    private var reviewDictation: ReviewDictationPanel?
     private var statusItem: NSStatusItem!
     /// The headline of the settings window.
     private let statusLine = NSMenuItem(title: "Starting…", action: nil, keyEquivalent: "")
@@ -160,6 +161,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         }
         daemon.onDisconnect = { [weak self] in
             MainActor.assumeIsolated {
+                self?.reviewDictation?.session.connectionLost()
                 self?.barUI.robindAway()
                 self?.model.disconnected()
                 self?.hands.daemonGone()
@@ -214,8 +216,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
     }
 
     func applicationWillTerminate(_ n: Notification) {
+        if let reviewDictation {
+            ears.setPaused(true)
+            reviewDictation.close()
+        }
         daemon.shutdown()
     }
+
+    func applicationDidResignActive(_ n: Notification) { reviewDictation?.session.focusLost() }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let q = model.saveBeforeQuit() else { return .terminateNow }
@@ -262,6 +270,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
             if !self.flags.testRun { UserDefaults.standard.set(on, forKey: AppController.pausedKey) }
             self.pauseItem.title = on ? "Resume listening" : "Pause listening"
             self.ears.setPaused(on)
+            if on { self.reviewDictation?.session.userPaused() }
             self.presence.paused = on
         }
         model.playSample = { [weak self] in self?.voice.playSample("Hello, I\u{2019}m Robin.") }
@@ -450,6 +459,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         }
         menu.addItem(statusLine)   // no action: never enabled
         menu.addItem(openItem)
+        add("Dictate for Review…", #selector(openReviewDictation))
         menu.addItem(stopItem)
         modelItem.submenu = NSMenu(title: "Model")
         menu.addItem(modelItem)
@@ -469,6 +479,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
     }
 
     @objc private func openBar() { barUI.open(keyboard: true) }
+    @objc private func openReviewDictation() {
+        if reviewDictation == nil {
+            let review = ReviewDictationPanel(tongues: model.language.tongues, testMode: flags.testRun, listening: ears)
+            review.paused = { [weak self] in self?.model.paused ?? true }
+            review.session.canRecord = { [weak self] in
+                guard let self else { return false }
+                return NSApp.isActive && self.daemon.connected && !self.model.paused && !self.barUI.approvalUp()
+            }
+            review.use = { [weak self] draft in
+                guard let self, self.daemon.connected else { return false }
+                return self.barUI.prefillReviewedDictation(draft)
+            }
+            reviewDictation = review
+        }
+        reviewDictation?.open()
+    }
     @objc private func stopTask() { barUI.stopTask() }
 
     @objc private func modelPicked(_ i: NSMenuItem) {
